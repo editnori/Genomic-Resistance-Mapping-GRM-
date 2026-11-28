@@ -220,6 +220,15 @@ pub struct GenomeRecord {
     pub biosample_accession: Option<String>,
     #[serde(default, deserialize_with = "opt_text")]
     pub assembly_accession: Option<String>,
+    /// BV-BRC BioProject accession when present in `genomes.jsonl`. Omitted
+    /// from `GENOME_FIELDS` and skipped when `None`, so existing fetches and
+    /// serialized files stay unchanged.
+    #[serde(
+        default,
+        deserialize_with = "opt_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub bioproject_accession: Option<String>,
 }
 
 const GENOME_FIELDS: &str = "genome_id,genome_name,species,genus,taxon_id,genome_status,genome_quality,genome_length,\
