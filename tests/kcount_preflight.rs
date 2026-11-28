@@ -622,3 +622,35 @@ fn cli_preflight_json_output_default_sample_name_no_leak_and_error_cases() {
         "preflight must reject malformed FASTQ"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 6. Continuous ULEB128 `.kset` v1 size estimator avoids byte-width step jump
+//    near exact 7-bit gap multiples (e.g., k = 19, F0 = 130,000 where
+//    low_bits - log2(avg_per_bucket) = 21.01 caused a +19% ceil() jump).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn preflight_kset_v1_estimator_is_smooth_across_uleb_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(19_130_000);
+    let k = 19usize;
+    let space = KmerSpace::new(k);
+
+    let seq = rand_dna(&mut rng, 130_000 + k - 1);
+    let fa = dir.path().join("boundary_k19.fna");
+    fs::write(&fa, [b">c1\n".as_slice(), &seq, b"\n"].concat()).unwrap();
+
+    let (vals, _) = kset::count_file(&fa, &space, 1).unwrap();
+    let v1_path = dir.path().join("boundary_k19.kset");
+    kset::write(&v1_path, DEFAULT_SAMPLE_NAME, &space, &vals).unwrap();
+    let actual_bytes = fs::metadata(&v1_path).unwrap().len();
+
+    let pf = preflight_inputs(&[fa], k, 0).unwrap();
+    let est_bytes = pf.est_kset_v1_bytes.unwrap();
+    let rel_err = (est_bytes as f64 - actual_bytes as f64).abs() / actual_bytes as f64;
+    assert!(
+        rel_err < 0.04,
+        "continuous .kset v1 estimate {est_bytes} diverged from actual {actual_bytes} ({:.2}%)",
+        rel_err * 100.0
+    );
+}

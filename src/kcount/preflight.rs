@@ -571,7 +571,15 @@ pub fn preflight_inputs_with_options(
     let est_gr_kset_bytes = gr_overhead + ((f0_est as f64 * gr_bits_per_kmer) / 8.0).ceil() as u64;
 
     let est_kset_v1_bytes = (k <= 32).then(|| {
-        let leb_bytes = ((low_bits - avg_per_bucket.log2()).max(1.0) / 7.0).ceil();
+        // Continuous expected ULEB128 byte length for exponentially distributed
+        // intra-bucket gaps with mean 2^low_bits / (f0 / BUCKETS + 1):
+        // E[bytes(G)] = 1 + sum_{b=1..=9} P(G >= 2^(7b)).
+        let mean_gap = 2.0f64.powf(low_bits) / ((f0_est as f64 / BUCKETS as f64) + 1.0);
+        let mut leb_bytes = 1.0f64;
+        for b in 1..=9u32 {
+            let thresh = (1u64 << (7 * b)) as f64;
+            leb_bytes += (-thresh / mean_gap).exp();
+        }
         let v1_overhead =
             24 + opts.sample.len() as u64 + (BUCKETS as u64 + 1) * 8 + (BUCKETS as u64) * 4;
         v1_overhead + (f0_est as f64 * leb_bytes).ceil() as u64
