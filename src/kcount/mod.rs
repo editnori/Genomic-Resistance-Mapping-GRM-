@@ -237,8 +237,14 @@ struct ConvertReport {
     counts_dropped: bool,
 }
 
-/// Writes `val` as pretty-printed JSON atomically via `<path>.part` and rename.
+/// Writes `val` as pretty-printed JSON atomically via `<path>.part` and rename,
+/// creating missing parent directories when needed.
 pub fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
     let mut bytes = serde_json::to_vec_pretty(val)?;
     bytes.push(b'\n');
     confine::write_atomic(path, &bytes, false)

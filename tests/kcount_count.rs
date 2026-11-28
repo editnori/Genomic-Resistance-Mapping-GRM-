@@ -21,12 +21,10 @@ use flate2::write::GzEncoder;
 use grm::dna::KmerSpace;
 use grm::kcount::format::{
     DEFAULT_SAMPLE_NAME, GrKsetReader, InputModality, KtabReader, convert_to_v1, hex_bytes,
-    read_profiles_verified,
+    read_profiles_verified, write_ktab,
 };
 use grm::kcount::key::{KmerSpace64, KmerSpace128, MAX_K_U64};
-use grm::kcount::superkmer::{
-    CountConfig, InputTypeChoice, count_inputs, finalize_u32_count, merge_counted_runs,
-};
+use grm::kcount::superkmer::{CountConfig, InputTypeChoice, count_inputs, finalize_u32_count};
 use grm::kset::{self, KsetReader};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -91,7 +89,7 @@ fn slow_count_records(
     min_count: u32,
 ) -> SlowRefResult {
     let mut counts: BTreeMap<String, u32> = BTreeMap::new();
-    let qual_floor = 33u8.saturating_add(min_qual);
+    let qual_floor = 33u16 + u16::from(min_qual);
     let mut total_bases = 0u64;
     let mut valid_bases = 0u64;
     let mut gc_bases = 0u64;
@@ -109,7 +107,7 @@ fn slow_count_records(
         let mut rec_valid = 0u64;
         for (i, &b) in sb.iter().enumerate() {
             let up = b.to_ascii_uppercase();
-            let low_q = min_qual > 0 && qb.is_some_and(|q| q[i] < qual_floor);
+            let low_q = min_qual > 0 && qb.is_some_and(|q| u16::from(q[i]) < qual_floor);
             if !low_q && matches!(up, b'A' | b'C' | b'G' | b'T') {
                 rec_valid += 1;
                 valid_bases += 1;
@@ -148,7 +146,7 @@ fn slow_count_records(
         let mut clean: Vec<Option<u8>> = Vec::with_capacity(sb.len());
         for (i, &b) in sb.iter().enumerate() {
             let up = b.to_ascii_uppercase();
-            let low_q = min_qual > 0 && qb.is_some_and(|q| q[i] < qual_floor);
+            let low_q = min_qual > 0 && qb.is_some_and(|q| u16::from(q[i]) < qual_floor);
             if !low_q && matches!(up, b'A' | b'C' | b'G' | b'T') {
                 clean.push(Some(up));
             } else {
@@ -607,29 +605,29 @@ fn qc_metrics_and_peak_coverage_match_slow_reference_exactly() {
     assert_eq!(s_only_sum.histogram.peak_coverage, 1);
 
     // Long single FASTA contig exceeding the 256 KiB chunk split threshold at
-    // `--max-memory-mb 1` verifies overlap continuity and exact QC totals.
+    // `--max-memory-mb 1` in BOTH wrapped multi-line (80 bp) and unwrapped
+    // single-line forms verifies cross-slice `k - 1` overlap continuity and
+    // exact QC totals (kills M17 and verifies FU-2 single-line splitting).
     let long_seq = format!(
         "{}NNNN{}",
         random_dna(&mut rng, 350_000),
         random_dna(&mut rng, 350_000)
     );
-    let long_fa = dir.path().join("long_contig.fa");
-    fs::write(&long_fa, format!(">long1\n{long_seq}\n")).unwrap();
-    let long_ktab_spill = dir.path().join("long_spill.ktab");
+    let expected_long_occ: u64 = 2 * (350_000 - 31 + 1);
+    let long_single_fa = dir.path().join("long_contig_single.fa");
+    fs::write(&long_single_fa, format!(">long1\n{long_seq}\n")).unwrap();
+
+    let long_wrapped_fa = dir.path().join("long_contig_wrapped.fa");
+    let mut wrapped_text = String::from(">long1\n");
+    for line in long_seq.as_bytes().chunks(80) {
+        wrapped_text.push_str(std::str::from_utf8(line).unwrap());
+        wrapped_text.push('\n');
+    }
+    fs::write(&long_wrapped_fa, wrapped_text).unwrap();
+
     let long_ktab_mem = dir.path().join("long_mem.ktab");
-    let s_long_spill = count_inputs(
-        std::slice::from_ref(&long_fa),
-        &CountConfig {
-            k: 31,
-            input_type: InputTypeChoice::Assembly,
-            max_memory_mb: 1,
-            out_path: long_ktab_spill.clone(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
     let s_long_mem = count_inputs(
-        std::slice::from_ref(&long_fa),
+        std::slice::from_ref(&long_wrapped_fa),
         &CountConfig {
             k: 31,
             input_type: InputTypeChoice::Assembly,
@@ -639,14 +637,41 @@ fn qc_metrics_and_peak_coverage_match_slow_reference_exactly() {
         },
     )
     .unwrap();
-    assert_eq!(s_long_spill.qc.total_reads, 1);
-    assert_eq!(s_long_spill.qc.total_bases, 700_004);
-    assert_eq!(s_long_spill.qc.valid_bases, 700_000);
-    assert_eq!(s_long_spill.qc.masked_bases, 4);
-    assert_eq!(s_long_spill.qc.n50, 700_004);
-    assert_eq!(s_long_spill.qc, s_long_mem.qc);
-    assert_eq!(s_long_spill.histogram, s_long_mem.histogram);
-    assert_eq!(sha256_file(&long_ktab_spill), sha256_file(&long_ktab_mem));
+    assert_eq!(s_long_mem.histogram.total_occurrences, expected_long_occ);
+
+    for (label, fa_path) in [
+        ("wrapped", &long_wrapped_fa),
+        ("single_line", &long_single_fa),
+    ] {
+        let long_ktab_spill = dir.path().join(format!("long_spill_{label}.ktab"));
+        let s_long_spill = count_inputs(
+            std::slice::from_ref(fa_path),
+            &CountConfig {
+                k: 31,
+                input_type: InputTypeChoice::Assembly,
+                max_memory_mb: 1,
+                out_path: long_ktab_spill.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(s_long_spill.qc.total_reads, 1, "{label}");
+        assert_eq!(s_long_spill.qc.total_bases, 700_004, "{label}");
+        assert_eq!(s_long_spill.qc.valid_bases, 700_000, "{label}");
+        assert_eq!(s_long_spill.qc.masked_bases, 4, "{label}");
+        assert_eq!(s_long_spill.qc.n50, 700_004, "{label}");
+        assert_eq!(
+            s_long_spill.histogram.total_occurrences, expected_long_occ,
+            "{label}: split overlap lost boundary k-mers"
+        );
+        assert_eq!(s_long_spill.qc, s_long_mem.qc, "{label}");
+        assert_eq!(s_long_spill.histogram, s_long_mem.histogram, "{label}");
+        assert_eq!(
+            sha256_file(&long_ktab_spill),
+            sha256_file(&long_ktab_mem),
+            "{label}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -667,23 +692,23 @@ fn u32_max_saturation_refuses_by_default_and_clamps_when_enabled() {
         (u32::MAX, true)
     );
 
-    let runs_u64: Vec<Vec<(u64, u64)>> = vec![
-        vec![(11, 3_000_000_000), (22, 100)],
-        vec![(11, 2_000_000_000), (22, 50)],
-    ];
-    assert!(merge_counted_runs(&runs_u64, false).is_err());
-    let (merged64, sat64) = merge_counted_runs(&runs_u64, true).unwrap();
-    assert_eq!(sat64, 1);
-    assert_eq!(merged64, vec![(11, u32::MAX), (22, 150)]);
-
-    let runs_u128: Vec<Vec<(u128, u64)>> = vec![
-        vec![(1u128 << 90, 3_000_000_000)],
-        vec![(1u128 << 90, 2_000_000_000)],
-    ];
-    assert!(merge_counted_runs(&runs_u128, false).is_err());
-    let (merged128, sat128) = merge_counted_runs(&runs_u128, true).unwrap();
-    assert_eq!(sat128, 1);
-    assert_eq!(merged128, vec![(1u128 << 90, u32::MAX)]);
+    let dir = tempfile::tempdir().unwrap();
+    let ktab_path = dir.path().join("sat_check.ktab");
+    let entries: Vec<(u64, u32)> = vec![(11, u32::MAX), (22, 150)];
+    write_ktab(
+        &ktab_path,
+        "sample",
+        31,
+        InputModality::Reads,
+        1,
+        1,
+        &entries,
+    )
+    .unwrap();
+    let reader = KtabReader::open_verified(&ktab_path).unwrap();
+    assert_eq!(reader.saturated_counts, 1);
+    assert_eq!(reader.max_count_observed, u32::MAX);
+    assert_eq!(reader.read_all::<u64>().unwrap(), entries);
 }
 
 // ---------------------------------------------------------------------------
@@ -973,6 +998,8 @@ fn profile_bin_matches_slow_reference_and_anonymizes_ids_by_default() {
     let mut rng = ChaCha8Rng::seed_from_u64(777);
 
     let shared = random_dna(&mut rng, 80);
+    // Include a > 300 bp homopolymer to exercise MAX_PROFILE_RUN (256) run splitting.
+    let hom400 = "A".repeat(400);
     let records: Vec<(String, String, Option<String>)> = vec![
         (
             "SECRET_READ_ALPHA".into(),
@@ -984,6 +1011,11 @@ fn profile_bin_matches_slow_reference_and_anonymizes_ids_by_default() {
             shared.clone(),
             Some("I".repeat(80)),
         ),
+        (
+            "SECRET_HOM400".into(),
+            hom400.clone(),
+            Some("I".repeat(hom400.len())),
+        ),
         ("SECRET_SHORT".into(), "ACGT".into(), Some("IIII".into())),
         ("SECRET_EMPTY".into(), String::new(), Some(String::new())),
     ];
@@ -994,7 +1026,9 @@ fn profile_bin_matches_slow_reference_and_anonymizes_ids_by_default() {
     }
     fs::write(&fq_path, fq_text).unwrap();
 
-    for &k in &[21usize, 31, 45, 64] {
+    // Test k = 5..=8 as well as 9, 21, 31, 45, 64 to cover the 10-bit vs 18-bit
+    // sub-bucket threshold in CompactKmerIndex (kills M11).
+    for &k in &[5usize, 6, 7, 8, 9, 21, 31, 45, 64] {
         let slow = slow_count_records(&records, k, 0, 2);
         let ktab = dir.path().join(format!("p_{k}.ktab"));
         let prof_anon = dir.path().join(format!("p_{k}_anon.prof.bin"));
@@ -1015,6 +1049,8 @@ fn profile_bin_matches_slow_reference_and_anonymizes_ids_by_default() {
 
         let (hdr, got_anon) = read_profiles_verified(&prof_anon).unwrap();
         assert_eq!(hdr.k, k);
+        assert_eq!(hdr.modality, InputModality::Reads);
+        assert_eq!(hdr.saturated_counts, 0);
         assert_eq!(got_anon.len(), records.len());
         for (i, (got, (_, want_len, want_counts))) in
             got_anon.iter().zip(&slow.per_seq_profiles).enumerate()
@@ -1060,6 +1096,8 @@ fn profile_bin_matches_slow_reference_and_anonymizes_ids_by_default() {
         let j: serde_json::Value = serde_json::from_slice(&insp_out.stdout).unwrap();
         assert_eq!(j["verified"], true);
         assert_eq!(j["k"], k);
+        assert_eq!(j["modality"], "reads");
+        assert_eq!(j["saturated_counts"], 0);
         assert_eq!(j["n_sequences"], records.len());
         assert_eq!(j["total_bases"], slow.total_bases);
     }
@@ -1300,12 +1338,236 @@ fn cli_count_contracts_no_filename_leak_modality_minimizer_and_extensions() {
 }
 
 // ---------------------------------------------------------------------------
-// 9. Stale dead-PID spill cleanup & SIGTERM/SIGINT cleanup (Finding 12)
+// 9. Regression tests for mixed FASTA/FASTQ, --presence-only summary,
+//    duplicate output paths, --max-memory-mb 0, --min-qual > 222, empty reads
+// ---------------------------------------------------------------------------
+
+#[test]
+fn review_regressions_mixed_inputs_presence_only_duplicates_min_qual_and_empty_qc() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // MF-1: Mixed FASTA-then-FASTQ (non-empty and empty FASTA) and FASTQ-then-FASTA must error.
+    let mixed_fa_fq = dir.path().join("mixed_fa_fq.fa");
+    fs::write(
+        &mixed_fa_fq,
+        ">c1\nACGTACGTACGT\n@r1\nACGTACGTACGT\n+\nIIIIIIIIIIII\n",
+    )
+    .unwrap();
+    let mixed_empty_fa_fq = dir.path().join("mixed_empty_fa_fq.fa");
+    fs::write(
+        &mixed_empty_fa_fq,
+        ">c1\n@r1\nACGTACGTACGT\n+\nIIIIIIIIIIII\n",
+    )
+    .unwrap();
+    let mixed_fq_fa = dir.path().join("mixed_fq_fa.fq");
+    fs::write(
+        &mixed_fq_fa,
+        "@r1\nACGTACGTACGT\n+\nIIIIIIIIIIII\n>c1\nACGTACGTACGT\n",
+    )
+    .unwrap();
+    for (idx, p) in [&mixed_fa_fq, &mixed_empty_fa_fq, &mixed_fq_fa]
+        .iter()
+        .enumerate()
+    {
+        let err = count_inputs(
+            std::slice::from_ref(*p),
+            &CountConfig {
+                k: 7,
+                out_path: dir.path().join(format!("mixed_{idx}.ktab")),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("mixed FASTA and FASTQ"),
+            "case {idx}: unexpected error {err:#}"
+        );
+    }
+
+    // MF-2: --presence-only must report presence_only == true in stdout JSON and --meta-out
+    // even when underlying k-mer counts are > 1, matching `grm kcount inspect`.
+    let rep_fa = dir.path().join("rep.fa");
+    let mut rep_text = String::new();
+    for i in 0..5 {
+        rep_text.push_str(&format!(">c{i}\nACGTACGTACGTACGTACGTACGTACGTACGT\n"));
+    }
+    fs::write(&rep_fa, rep_text).unwrap();
+    let pres_grk = dir.path().join("pres.grk");
+    let pres_meta = dir.path().join("pres.meta.json");
+    let pres_run = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            rep_fa.to_str().unwrap(),
+            "--k",
+            "11",
+            "--presence-only",
+            "--out",
+            pres_grk.to_str().unwrap(),
+            "--meta-out",
+            pres_meta.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        pres_run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pres_run.stderr)
+    );
+    let pres_stdout: serde_json::Value = serde_json::from_slice(&pres_run.stdout).unwrap();
+    let pres_meta_j: serde_json::Value =
+        serde_json::from_slice(&fs::read(&pres_meta).unwrap()).unwrap();
+    let pres_insp: serde_json::Value = serde_json::from_slice(
+        &grm_bin()
+            .args(["kcount", "inspect", "--input", pres_grk.to_str().unwrap()])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(pres_stdout["presence_only"], true);
+    assert_eq!(pres_meta_j["presence_only"], true);
+    assert_eq!(pres_insp["presence_only"], true);
+
+    // MF-6: Reject --max-memory-mb 0 and duplicate / colliding output paths upfront.
+    let zero_mem = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            rep_fa.to_str().unwrap(),
+            "--k",
+            "11",
+            "--max-memory-mb",
+            "0",
+            "--out",
+            dir.path().join("zmem.ktab").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!zero_mem.status.success());
+    assert!(
+        String::from_utf8_lossy(&zero_mem.stderr).contains("max_memory_mb must be >= 1"),
+        "{}",
+        String::from_utf8_lossy(&zero_mem.stderr)
+    );
+
+    let dup_grk = dir.path().join("dup.grk");
+    let dup_run = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            rep_fa.to_str().unwrap(),
+            "--k",
+            "11",
+            "--presence-only",
+            "--out",
+            dup_grk.to_str().unwrap(),
+            "--gr-kset-out",
+            dup_grk.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!dup_run.status.success());
+    assert!(
+        String::from_utf8_lossy(&dup_run.stderr).contains("duplicate output path"),
+        "{}",
+        String::from_utf8_lossy(&dup_run.stderr)
+    );
+
+    let dup_rel_err = count_inputs(
+        std::slice::from_ref(&rep_fa),
+        &CountConfig {
+            k: 11,
+            out_path: dir.path().join("same.ktab"),
+            meta_out: Some(dir.path().join(".").join("same.ktab")),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{dup_rel_err:#}").contains("duplicate output path"));
+
+    let part_collision_err = count_inputs(
+        std::slice::from_ref(&rep_fa),
+        &CountConfig {
+            k: 11,
+            out_path: dir.path().join("collide.ktab"),
+            meta_out: Some(dir.path().join("collide.ktab.part")),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{part_collision_err:#}").contains(".part"));
+
+    // FU-4: --min-qual > 222 (e.g. 223) must mask byte 0xFF (Phred 222),
+    // while --min-qual 222 keeps byte 0xFF.
+    let hi_q_fq = dir.path().join("hi_q.fq");
+    let mut raw_fq = Vec::new();
+    raw_fq.extend_from_slice(b"@r1\nACGTACGTACGT\n+\n");
+    raw_fq.extend_from_slice(&[0xffu8; 12]);
+    raw_fq.push(b'\n');
+    fs::write(&hi_q_fq, &raw_fq).unwrap();
+
+    let prof_223 = dir.path().join("q223.prof.bin");
+    let sum_223 = count_inputs(
+        std::slice::from_ref(&hi_q_fq),
+        &CountConfig {
+            k: 7,
+            min_qual: 223,
+            out_path: dir.path().join("q223.ktab"),
+            profile_out: Some(prof_223.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sum_223.qc.valid_bases, 0);
+    assert_eq!(sum_223.qc.masked_bases, 12);
+    assert_eq!(sum_223.distinct_retained, 0);
+    let (_, p223) = read_profiles_verified(&prof_223).unwrap();
+    assert_eq!(p223[0].counts, vec![0u32; 6]);
+
+    let sum_222 = count_inputs(
+        std::slice::from_ref(&hi_q_fq),
+        &CountConfig {
+            k: 7,
+            min_qual: 222,
+            out_path: dir.path().join("q222.ktab"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sum_222.qc.valid_bases, 12);
+    assert_eq!(sum_222.qc.masked_bases, 0);
+    assert!(sum_222.distinct_retained > 0);
+
+    // FU-5: Empty input with --input-type reads keeps qc.is_fastq == false.
+    let empty_fq = dir.path().join("empty_reads.fq");
+    fs::write(&empty_fq, b"").unwrap();
+    let empty_sum = count_inputs(
+        &[empty_fq],
+        &CountConfig {
+            k: 11,
+            input_type: InputTypeChoice::Reads,
+            out_path: dir.path().join("empty_reads.ktab"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(empty_sum.modality, InputModality::Reads);
+    assert!(!empty_sum.qc.is_fastq);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Stale dead-PID spill cleanup & anonymous unlinked spills under signals
 // ---------------------------------------------------------------------------
 
 #[cfg(unix)]
 #[test]
-fn stale_dead_pid_spill_cleaned_and_signals_remove_active_spill_dirs() {
+fn stale_dead_pid_spill_cleaned_and_signals_leave_zero_spill_files() {
+    use std::os::unix::process::ExitStatusExt;
+
     let dir = tempfile::tempdir().unwrap();
     let spill_root = dir.path().join("spills");
     fs::create_dir_all(&spill_root).unwrap();
@@ -1359,19 +1621,23 @@ fn stale_dead_pid_spill_cleaned_and_signals_remove_active_spill_dirs() {
         let mut f = File::create(&big_fq).unwrap();
         let qual = "I".repeat(150);
         let pool: Vec<String> = (0..64).map(|_| random_dna(&mut rng, 150)).collect();
-        for i in 0..120_000 {
+        for i in 0..200_000 {
             let s = &pool[i & 63];
             writeln!(f, "@r{i}\n{s}\n+\n{qual}").unwrap();
         }
     }
 
-    for (sig_name, sig_num) in [("SIGTERM", libc::SIGTERM), ("SIGINT", libc::SIGINT)] {
+    for (sig_name, sig_num) in [
+        ("SIGTERM", libc::SIGTERM),
+        ("SIGINT", libc::SIGINT),
+        ("SIGKILL", libc::SIGKILL),
+    ] {
         let sig_spills = dir.path().join(format!("sig_spills_{sig_name}"));
         fs::create_dir_all(&sig_spills).unwrap();
+        let sig_spills_canon = fs::canonicalize(&sig_spills).unwrap();
         let sig_out = dir.path().join(format!("sig_{sig_name}.ktab"));
 
         let mut child = grm_bin()
-            .env("RAYON_NUM_THREADS", "1")
             .args([
                 "kcount",
                 "count",
@@ -1391,17 +1657,30 @@ fn stale_dead_pid_spill_cleaned_and_signals_remove_active_spill_dirs() {
             .spawn()
             .unwrap();
         let cpid = child.id();
-        let prefix = format!("grm-kcount-{cpid}-");
+        let proc_fd = PathBuf::from(format!("/proc/{cpid}/fd"));
+        let needle = format!("{}/grm-kcount-{cpid}-", sig_spills_canon.display());
 
         let deadline = Instant::now() + Duration::from_secs(15);
-        let mut saw_spill = false;
+        let mut saw_anon_spill_fd = false;
         while Instant::now() < deadline {
-            let found = fs::read_dir(&sig_spills)
-                .unwrap()
-                .flatten()
-                .any(|e| e.file_name().to_string_lossy().starts_with(&prefix));
-            if found {
-                saw_spill = true;
+            if let Ok(entries) = fs::read_dir(&proc_fd) {
+                for entry in entries.flatten() {
+                    if let Ok(target) = fs::read_link(entry.path()) {
+                        let s = target.to_string_lossy();
+                        if s.starts_with(&needle) && s.contains("(deleted)") {
+                            saw_anon_spill_fd = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if saw_anon_spill_fd {
+                // Even while actively spilling, zero spill files or dirs appear on disk.
+                assert_eq!(
+                    fs::read_dir(&sig_spills).unwrap().count(),
+                    0,
+                    "{sig_name}: visible spill entry on disk while spilling"
+                );
                 // SAFETY: Deliver test termination signal to our spawned child process.
                 unsafe {
                     libc::kill(cpid as libc::pid_t, sig_num);
@@ -1411,17 +1690,19 @@ fn stale_dead_pid_spill_cleaned_and_signals_remove_active_spill_dirs() {
             if child.try_wait().unwrap().is_some() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            std::thread::sleep(Duration::from_millis(2));
         }
 
         let output = child.wait_with_output().unwrap();
         assert!(
-            saw_spill,
-            "{sig_name}: spill directory never appeared before child exited"
+            saw_anon_spill_fd,
+            "{sig_name}: anonymous unlinked spill FD never appeared before child exited"
         );
-        assert!(
-            !output.status.success(),
-            "{sig_name}: expected non-zero exit after signal"
+        assert_eq!(
+            output.status.signal(),
+            Some(sig_num),
+            "{sig_name}: expected native OS signal termination {sig_num}, got {:?}",
+            output.status
         );
         let leftovers: Vec<PathBuf> = fs::read_dir(&sig_spills)
             .unwrap()

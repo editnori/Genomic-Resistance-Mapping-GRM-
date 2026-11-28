@@ -314,10 +314,12 @@ src/lib.rs kcount::key::tests::u128_for_each_canonical_restarts_window_on_intern
 src/lib.rs kcount::key::tests::u128_golden_mix_unmix_vectors_for_k33_45_61_64
 src/lib.rs kcount::key::tests::u128_mixer_balances_top_bits_at_k61
 src/lib.rs kcount::key::tests::u128_round_trips_511_values_at_every_k_from_33_to_64
-src/lib.rs kcount::superkmer::tests::count_saturation_refuses_by_default_and_clamps_when_allowed
+src/lib.rs kcount::superkmer::tests::count_saturation_propagates_through_merge_ktab_and_profile_headers
 src/lib.rs kcount::superkmer::tests::len_histogram_matches_sorted_vec_quantiles_and_n50
+src/lib.rs kcount::superkmer::tests::profile_seq_reader_rejects_mixed_fasta_fastq_and_streams_fasta
 src/lib.rs kcount::superkmer::tests::spill_dir_name_parser_validates_strict_format
-src/lib.rs kcount::superkmer::tests::streaming_run_encoder_matches_profile_decoder_roundtrip
+src/lib.rs kcount::superkmer::tests::stage1_partition_store_spills_during_ingest_when_budget_exceeded
+src/lib.rs kcount::superkmer::tests::streaming_run_encoder_matches_format_encoder_and_bounds_runs_to_256
 src/lib.rs kcount::superkmer::tests::streaming_writers_match_in_memory_format_writers_byte_for_byte
 src/lib.rs kset::tests::a_file_shorter_than_the_header_is_named_in_the_error
 src/lib.rs kset::tests::dedup_respects_min_count
@@ -810,9 +812,10 @@ tests/kcount_count.rs kset_v1_parity_against_grm_count_at_k_5_21_31_32
 tests/kcount_count.rs min_qual_20_exact_boundary_q19_masked_q20_q21_kept
 tests/kcount_count.rs profile_bin_matches_slow_reference_and_anonymizes_ids_by_default
 tests/kcount_count.rs qc_metrics_and_peak_coverage_match_slow_reference_exactly
+tests/kcount_count.rs review_regressions_mixed_inputs_presence_only_duplicates_min_qual_and_empty_qc
 tests/kcount_count.rs slow_reference_parity_across_k_5_to_64_and_edge_inputs
 tests/kcount_count.rs spill_vs_in_memory_and_1_vs_8_threads_are_byte_for_byte_identical
-tests/kcount_count.rs stale_dead_pid_spill_cleaned_and_signals_remove_active_spill_dirs
+tests/kcount_count.rs stale_dead_pid_spill_cleaned_and_signals_leave_zero_spill_files
 tests/kcount_count.rs u32_max_saturation_refuses_by_default_and_clamps_when_enabled
 tests/kcount_formats.rs cli_convert_v1_and_inspect_end_to_end
 tests/kcount_formats.rs cli_inspect_and_convert_v1_field_precision

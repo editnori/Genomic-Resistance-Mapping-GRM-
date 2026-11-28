@@ -3,27 +3,32 @@
 //! Architecture:
 //! 1. **Stage 1 (Parallel ingest and minimizer partitioning):** Reads plain or
 //!    `.gz` (including multi-member gzip) FASTA/FASTQ inputs in record-aligned
-//!    chunks sized to `--max-memory-mb`, extracts canonical minimizer
-//!    super-k-mers across Rayon workers with amortized reusable worker buffers,
-//!    collects exact read/contig QC via length-frequency histograms, and spills
-//!    packed 2-bit super-k-mer partition files (`p0000.skm`..) whenever buffered
-//!    bytes reach the ingest budget.
+//!    chunks sized to `--max-memory-mb` (splitting both wrapped and unwrapped
+//!    single-line FASTA contigs with `k - 1` base overlap), extracts canonical
+//!    minimizer super-k-mers with amortized reusable worker buffers, collects
+//!    exact read/contig QC via length-frequency histograms, and spills packed
+//!    2-bit super-k-mer partition chunks into a single open-and-unlinked
+//!    anonymous spill file whenever buffered bytes reach the ingest budget.
 //! 2. **Stage 2 (Bounded-concurrency partition counting):** Processes minimizer
 //!    partitions with concurrency and per-worker key expansion capped to
-//!    `--max-memory-mb`, sub-chunking and k-way merging any skewed partition
-//!    with checked `u64` counts, enforcing the `u32::MAX` (`2^32 - 1`) count cap
-//!    unless `--allow-saturation` is set, accumulating exact abundance histograms,
-//!    and routing retained `(mixed_key, count)` entries into 256 super-bucket
-//!    shards (each covering 4 of the 1,024 output buckets).
+//!    `--max-memory-mb` on Rayon's pool (or on the calling thread for
+//!    `--max-memory-mb <= 96`), sub-chunking and k-way merging any skewed
+//!    partition through a single packed anonymous sub-run file with checked
+//!    `u64` counts, enforcing the `u32::MAX` (`2^32 - 1`) count cap unless
+//!    `--allow-saturation` is set, accumulating exact abundance histograms, and
+//!    routing retained `(mixed_key, count)` entries into a single packed
+//!    anonymous shard file indexed across 256 super-buckets (each covering 4 of
+//!    the 1,024 output buckets).
 //! 3. **Stage 3 (Streaming single-super-bucket table finalization):** Loads one
 //!    super-bucket at a time, sorts its 4 output buckets, computes FNV-1a64,
 //!    key/count SHA-256 digests, and bottom-`s` MinHash sketch, and streams
 //!    Golomb-Rice encoded payloads directly to verified `.ktab` (`GRMKTB1\0`)
 //!    and/or `.grk` (`GRMKGR1\0`) files via atomic `<path>.part` renames.
 //! 4. **Optional indexed parallel profile pass (`--profile-out`):** Loads a
-//!    compact sorted-key lookup index with an 18-bit sub-bucket directory and
-//!    streams per-sequence RLE + zigzag-delta `.prof.bin` (`GRMPRF1\0`) records
-//!    encoded in parallel chunks in exact input order.
+//!    compact sorted-key lookup index with an 18-bit sub-bucket directory (or
+//!    10-bit when `k < 9`) and streams per-sequence RLE (runs capped at
+//!    `MAX_PROFILE_RUN = 256`) + zigzag-delta `.prof.bin` (`GRMPRF1\0`) records
+//!    encoded in chunk order with modality and `saturated_counts` headers.
 
 use crate::confine;
 use crate::dna::CODE;
@@ -31,10 +36,11 @@ use crate::fasta;
 use crate::fnv::Fnv;
 use crate::kcount::format::{
     DEFAULT_SAMPLE_NAME, GrKsetReader, InputModality, KtabReader, MAGIC_GRKSET, MAGIC_KTAB,
-    MAGIC_PROF1, MAX_COUNT, TableFormat, check_output_extension, encode_bucket_counts,
-    encode_bucket_keys, hex_bytes, put_uleb,
+    MAGIC_PROF1, MAX_COUNT, MAX_PROFILE_RUN, TableFormat, check_output_extension,
+    encode_bucket_counts, encode_bucket_keys, hex_bytes, put_uleb,
 };
 use crate::kcount::key::{KmerKey, KmerSpace64, KmerSpace128, MAX_K, MAX_K_U64, MIN_K};
+use crate::kcount::write_json_atomic;
 use crate::kset::{BUCKET_BITS, BUCKETS};
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
@@ -42,22 +48,23 @@ use ring::digest::{Context as Sha256Context, SHA256};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufWriter, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum bases per packed 2-bit super-k-mer (fits in a single `u8` length).
 const MAX_SUPERKMER_LEN: usize = 255;
 
-/// Number of super-bucket shard files used in Stage 2 -> Stage 3 streaming.
+/// Number of super-bucket shards used in Stage 2 -> Stage 3 streaming.
 /// Each super-bucket holds `BUCKETS / SUPER_BUCKETS = 4` consecutive output
-/// buckets, bounding Stage 3 working memory to 1/256 of retained k-mers while
-/// avoiding high file-descriptor counts.
+/// buckets, bounding Stage 3 working memory to 1/256 of retained k-mers.
 const SUPER_BUCKETS: usize = 256;
 const BUCKETS_PER_SUPER: usize = BUCKETS / SUPER_BUCKETS;
 
@@ -75,11 +82,37 @@ const PROF_DIGEST_END: usize = 72;
 
 const FLAG_PRESENCE_ONLY: u8 = 0x01;
 const FLAG_SATURATED_COUNTS: u8 = 0x02;
+const FLAG_PROF_SATURATED_COUNTS: u8 = 0x01;
 
 /// Public-domain SplitMix64 finalizer multipliers (Steele, Lea, and Flood,
 /// OOPSLA 2014, public domain) used for strand-invariant minimizer ordering.
 const SPLITMIX64_MUL_1: u64 = 0xbf58_476d_1ce4_e5b9;
 const SPLITMIX64_MUL_2: u64 = 0x94d0_49bb_1331_11eb;
+
+/// Internal sorting dispatch for `u64` (LSD radix sort via `crate::kset`) and
+/// `u128` (in-place unstable sort, matching #218's removal of slow `u128` radix
+/// sort).
+trait SortableKmerKey: KmerKey {
+    const SORT_BYTES_PER_KEY: usize;
+
+    fn sort_keys(values: &mut Vec<Self>, scratch: &mut Vec<Self>);
+}
+
+impl SortableKmerKey for u64 {
+    const SORT_BYTES_PER_KEY: usize = 2 * std::mem::size_of::<u64>();
+
+    fn sort_keys(values: &mut Vec<Self>, scratch: &mut Vec<Self>) {
+        crate::kset::radix_sort(values, scratch);
+    }
+}
+
+impl SortableKmerKey for u128 {
+    const SORT_BYTES_PER_KEY: usize = std::mem::size_of::<u128>();
+
+    fn sort_keys(values: &mut Vec<Self>, _scratch: &mut Vec<Self>) {
+        values.sort_unstable();
+    }
+}
 
 /// User-selected input modality policy for `grm kcount count`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -220,133 +253,23 @@ pub struct CountSummary {
 }
 
 // ---------------------------------------------------------------------------
-// Async-signal-safe SIGINT / SIGTERM cancellation guard & stale spill cleanup
+// Anonymous open-and-unlinked spill files & pure-safe stale-PID cleanup
 // ---------------------------------------------------------------------------
 
-#[cfg(unix)]
-mod signal_guard {
-    use super::*;
-
-    static INTERRUPTED_SIGNAL: AtomicI32 = AtomicI32::new(0);
-
-    struct InstallState {
-        active: usize,
-        prev_int: libc::sigaction,
-        prev_term: libc::sigaction,
+/// Checks whether a PID is definitely dead using `/proc/{pid}` on Linux
+/// (pure safe Rust). On non-Linux systems returns `false` conservatively so
+/// live processes' spill folders are never touched.
+fn is_pid_dead(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/proc").is_dir() && !Path::new(&format!("/proc/{pid}")).exists()
     }
-
-    static INSTALL_LOCK: Mutex<Option<InstallState>> = Mutex::new(None);
-
-    extern "C" fn handle_termination_signal(sig: libc::c_int) {
-        INTERRUPTED_SIGNAL.store(sig, Ordering::SeqCst);
-    }
-
-    pub(super) struct SignalGuard;
-
-    impl SignalGuard {
-        pub(super) fn install() -> Self {
-            let mut guard = INSTALL_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(state) = guard.as_mut() {
-                state.active += 1;
-                return Self;
-            }
-            INTERRUPTED_SIGNAL.store(0, Ordering::SeqCst);
-            // SAFETY: Zeroed `sigaction` structs are valid initializers before
-            // filling `sa_sigaction` and calling `sigemptyset`/`sigaction`.
-            let (prev_int, prev_term) = unsafe {
-                let mut action: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = handle_termination_signal as *const () as usize;
-                action.sa_flags = libc::SA_RESTART;
-                libc::sigemptyset(&mut action.sa_mask);
-
-                let mut old_int: libc::sigaction = std::mem::zeroed();
-                let mut old_term: libc::sigaction = std::mem::zeroed();
-                let _ = libc::sigaction(libc::SIGINT, &action, &mut old_int);
-                let _ = libc::sigaction(libc::SIGTERM, &action, &mut old_term);
-                (old_int, old_term)
-            };
-            *guard = Some(InstallState {
-                active: 1,
-                prev_int,
-                prev_term,
-            });
-            Self
-        }
-    }
-
-    impl Drop for SignalGuard {
-        fn drop(&mut self) {
-            let mut guard = INSTALL_LOCK
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some(state) = guard.as_mut() {
-                state.active = state.active.saturating_sub(1);
-                if state.active == 0 {
-                    let prev_int = state.prev_int;
-                    let prev_term = state.prev_term;
-                    // SAFETY: Restores the previous signal dispositions saved
-                    // when the guard was installed.
-                    unsafe {
-                        let _ = libc::sigaction(libc::SIGINT, &prev_int, std::ptr::null_mut());
-                        let _ = libc::sigaction(libc::SIGTERM, &prev_term, std::ptr::null_mut());
-                    }
-                    *guard = None;
-                }
-            }
-        }
-    }
-
-    #[inline]
-    pub(super) fn check_cancelled() -> Result<()> {
-        let sig = INTERRUPTED_SIGNAL.load(Ordering::Relaxed);
-        if sig != 0 {
-            bail!("kcount interrupted by signal {sig}; temporary spill files cleaned up");
-        }
-        Ok(())
-    }
-
-    pub(super) fn is_pid_dead(pid: u32) -> bool {
-        let Ok(pid_t) = libc::pid_t::try_from(pid) else {
-            return false;
-        };
-        if pid_t <= 0 {
-            return false;
-        }
-        // SAFETY: `kill(pid, 0)` performs only an existence/permission check
-        // and delivers no signal to the target process.
-        let rc = unsafe { libc::kill(pid_t, 0) };
-        if rc == 0 {
-            return false;
-        }
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-    }
-}
-
-#[cfg(not(unix))]
-mod signal_guard {
-    use super::*;
-
-    pub(super) struct SignalGuard;
-
-    impl SignalGuard {
-        pub(super) fn install() -> Self {
-            Self
-        }
-    }
-
-    #[inline]
-    pub(super) fn check_cancelled() -> Result<()> {
-        Ok(())
-    }
-
-    pub(super) fn is_pid_dead(_pid: u32) -> bool {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
         false
     }
 }
-
-use signal_guard::{SignalGuard, check_cancelled, is_pid_dead};
 
 /// Parses a `grm-kcount-<pid>-<nonce>` directory name, returning `Some(pid)`
 /// only when both `<pid>` and `<nonce>` are strictly decimal digits and
@@ -398,54 +321,165 @@ pub fn cleanup_stale_spill_dirs(parent: &Path) -> usize {
     removed
 }
 
-/// RAII temporary spill directory named `grm-kcount-<pid>-<nonce>`, removed
-/// cleanly on drop (including early error return and `SIGINT`/`SIGTERM`).
-struct SpillDir {
-    path: PathBuf,
-}
-
-impl SpillDir {
-    fn create(base: Option<&Path>) -> Result<Self> {
-        let parent = base.map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-        fs::create_dir_all(&parent)
-            .with_context(|| format!("create spill parent {}", parent.display()))?;
-        let pid = std::process::id();
-        for _ in 0..4096 {
-            let n = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate = parent.join(format!("grm-kcount-{pid}-{n}"));
-            match fs::create_dir(&candidate) {
-                Ok(()) => return Ok(Self { path: candidate }),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(e)
-                        .with_context(|| format!("create spill dir {}", candidate.display()));
+/// Allocates a temporary spill file inside `grm-kcount-<pid>-<nonce>`, then
+/// immediately unlinks the file and removes the empty directory while holding
+/// the open `File` descriptor.
+///
+/// The OS kernel reclaims the unlinked inode and disk blocks automatically when
+/// the `File` drops or on any abrupt termination (`SIGINT`, `SIGTERM`,
+/// `SIGKILL`), leaving zero visible spill files or directories on disk without
+/// installing custom signal handlers.
+fn create_anonymous_spill_file(base: Option<&Path>, label: &str) -> Result<File> {
+    let parent = base.map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    fs::create_dir_all(&parent)
+        .with_context(|| format!("create spill parent {}", parent.display()))?;
+    let pid = std::process::id();
+    for _ in 0..4096 {
+        let n = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir_path = parent.join(format!("grm-kcount-{pid}-{n}"));
+        match fs::create_dir(&dir_path) {
+            Ok(()) => {
+                let file_path = dir_path.join(format!("{label}.tmp"));
+                let open_res = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&file_path);
+                match open_res {
+                    Ok(file) => {
+                        let _ = fs::remove_file(&file_path);
+                        let _ = fs::remove_dir(&dir_path);
+                        return Ok(file);
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_dir_all(&dir_path);
+                        return Err(e)
+                            .with_context(|| format!("create spill file {}", file_path.display()));
+                    }
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("create spill dir {}", dir_path.display()));
+            }
         }
-        bail!("could not allocate unique spill directory")
     }
-
-    fn partition_path(&self, p: usize) -> PathBuf {
-        self.path.join(format!("p{p:04}.skm"))
-    }
-
-    fn shard_path(&self, sb: usize) -> PathBuf {
-        self.path.join(format!("s{sb:03}.shd"))
-    }
-
-    fn subrun_path(&self, p: usize, run: usize) -> PathBuf {
-        self.path.join(format!("p{p:04}_r{run:04}.run"))
-    }
-
-    fn counts_tmp_path(&self) -> PathBuf {
-        self.path.join("ktab_counts.tmp")
-    }
+    bail!("could not allocate unique anonymous spill file")
 }
 
-impl Drop for SpillDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+// ---------------------------------------------------------------------------
+// Output path collision validation & memory-scaled worker concurrency
+// ---------------------------------------------------------------------------
+
+/// Normalizes an output path lexically and canonicalizes its longest existing
+/// ancestor so duplicate paths (including relative/`.`/`..`/symlinked parents)
+/// are detected reliably before Stage 1 begins.
+fn normalize_output_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut lex = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                lex.pop();
+            }
+            other => lex.push(other.as_os_str()),
+        }
     }
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cur = lex.as_path();
+    let base = loop {
+        if cur.exists()
+            && let Ok(canon) = fs::canonicalize(cur)
+        {
+            break canon;
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(p), Some(name)) => {
+                tail.push(name.to_os_string());
+                cur = p;
+            }
+            _ => break cur.to_path_buf(),
+        }
+    };
+    let mut out = base;
+    for seg in tail.into_iter().rev() {
+        out.push(seg);
+    }
+    out
+}
+
+fn check_duplicate_outputs(cfg: &CountConfig) -> Result<()> {
+    let mut outputs: Vec<(&'static str, &Path)> = vec![("--out", cfg.out_path.as_path())];
+    if let Some(p) = cfg.gr_kset_out.as_deref() {
+        outputs.push(("--gr-kset-out", p));
+    }
+    if let Some(p) = cfg.profile_out.as_deref() {
+        outputs.push(("--profile-out", p));
+    }
+    if let Some(p) = cfg.hist_out.as_deref() {
+        outputs.push(("--hist-out", p));
+    }
+    if let Some(p) = cfg.meta_out.as_deref() {
+        outputs.push(("--meta-out", p));
+    }
+
+    let mut seen_targets: HashMap<PathBuf, &'static str> = HashMap::new();
+    let mut seen_parts: HashMap<PathBuf, &'static str> = HashMap::new();
+    let mut normalized: Vec<(&'static str, &Path, PathBuf, PathBuf)> =
+        Vec::with_capacity(outputs.len());
+
+    for (flag, raw) in outputs {
+        let norm = normalize_output_path(raw);
+        let part_norm = confine::suffixed(&norm, ".part");
+        if let Some(prev_flag) = seen_targets.insert(norm.clone(), flag) {
+            bail!(
+                "duplicate output path for {prev_flag} and {flag}: {}",
+                raw.display()
+            );
+        }
+        seen_parts.insert(part_norm.clone(), flag);
+        normalized.push((flag, raw, norm, part_norm));
+    }
+
+    for (flag, raw, norm, _) in &normalized {
+        if let Some(part_owner) = seen_parts.get(norm)
+            && part_owner != flag
+        {
+            bail!(
+                "output path for {flag} ({}) collides with temporary .part file for {part_owner}",
+                raw.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Scales worker concurrency to `--max-memory-mb` so low memory budgets stay
+/// strictly below their target RSS even on high-core machines.
+///
+/// For `max_memory_mb <= 96`, returns `1` immediately without touching Rayon's
+/// global thread pool so no background worker threads or per-thread allocator
+/// arenas are spawned.
+#[inline]
+fn effective_workers(max_memory_mb: usize) -> usize {
+    let mem_cap = if max_memory_mb <= 96 {
+        return 1;
+    } else if max_memory_mb <= 192 {
+        2
+    } else if max_memory_mb <= 384 {
+        4
+    } else {
+        usize::MAX
+    };
+    rayon::current_num_threads().max(1).min(mem_cap)
 }
 
 // ---------------------------------------------------------------------------
@@ -475,7 +509,7 @@ impl LenHistogram {
     #[inline]
     fn add(&mut self, len: u64) {
         self.total_count += 1;
-        if (len as usize) < INLINE_LEN_BUCKETS {
+        if len < INLINE_LEN_BUCKETS as u64 {
             self.small[len as usize] += 1;
         } else {
             *self.large.entry(len).or_insert(0) += 1;
@@ -561,7 +595,7 @@ impl LenHistogram {
 }
 
 // ---------------------------------------------------------------------------
-// Record-aligned chunked FASTA/FASTQ reader with amortized buffer reuse
+// Record-aligned chunked FASTA/FASTQ reader with single-line contig splitting
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
@@ -607,6 +641,8 @@ struct ChunkedSeqReader {
     line_buf: Vec<u8>,
     plus_buf: Vec<u8>,
     in_fasta: bool,
+    at_line_start: bool,
+    pending_crs: usize,
     fasta_seq: Vec<u8>,
     fasta_overlap: usize,
     fasta_split_id: Option<u64>,
@@ -626,6 +662,8 @@ impl ChunkedSeqReader {
             line_buf: Vec::with_capacity(512),
             plus_buf: Vec::with_capacity(64),
             in_fasta: false,
+            at_line_start: true,
+            pending_crs: 0,
             fasta_seq: Vec::with_capacity(1 << 16),
             fasta_overlap: 0,
             fasta_split_id: None,
@@ -633,6 +671,21 @@ impl ChunkedSeqReader {
             saw_fastq: false,
             eof: false,
         })
+    }
+
+    fn discard_rest_of_line(&mut self) -> Result<()> {
+        loop {
+            let avail = self.reader.fill_buf()?;
+            if avail.is_empty() {
+                return Ok(());
+            }
+            if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+                self.reader.consume(nl + 1);
+                return Ok(());
+            }
+            let len = avail.len();
+            self.reader.consume(len);
+        }
     }
 
     fn fill_chunk(&mut self, chunk: &mut IngestChunk, target_bytes: usize) -> Result<bool> {
@@ -643,6 +696,101 @@ impl ChunkedSeqReader {
             if chunk.approx_bytes() >= target_bytes && !self.in_fasta {
                 break;
             }
+            if self.in_fasta {
+                let avail = self.reader.fill_buf()?;
+                if avail.is_empty() {
+                    self.eof = true;
+                    self.pending_crs = 0;
+                    break;
+                }
+                if self.at_line_start {
+                    match avail[0] {
+                        b'\r' | b'\n' => {
+                            self.reader.consume(1);
+                            continue;
+                        }
+                        b'>' => {
+                            self.pending_crs = 0;
+                            self.flush_fasta_to_chunk(chunk, true);
+                            self.discard_rest_of_line()?;
+                            self.saw_fasta = true;
+                            self.in_fasta = true;
+                            self.at_line_start = true;
+                            if chunk.approx_bytes() >= target_bytes {
+                                return Ok(true);
+                            }
+                            continue;
+                        }
+                        b'@' => {
+                            bail!(
+                                "{}: mixed FASTA and FASTQ records in one file",
+                                self.path_display
+                            );
+                        }
+                        _ => {
+                            self.at_line_start = false;
+                        }
+                    }
+                }
+
+                // Stream FASTA sequence bytes directly from the underlying
+                // BufRead buffer in bounded slices so unwrapped single-line
+                // chromosomes split cleanly at `split_threshold`.
+                let room = split_threshold.saturating_sub(self.fasta_seq.len()).max(1);
+                let avail = self.reader.fill_buf()?;
+                let take_max = avail.len().min(room);
+                let slice = &avail[..take_max];
+                if let Some(nl) = slice.iter().position(|&b| b == b'\n') {
+                    let mut seg = &slice[..nl];
+                    while seg.last() == Some(&b'\r') {
+                        seg = &seg[..seg.len() - 1];
+                    }
+                    if seg.is_empty() {
+                        self.pending_crs = 0;
+                    } else {
+                        if self.pending_crs > 0 {
+                            self.fasta_seq
+                                .resize(self.fasta_seq.len() + self.pending_crs, b'\r');
+                            self.pending_crs = 0;
+                        }
+                        self.fasta_seq.extend_from_slice(seg);
+                    }
+                    self.reader.consume(nl + 1);
+                    self.at_line_start = true;
+                } else {
+                    let mut end = slice.len();
+                    let mut trailing_crs = 0usize;
+                    while end > 0 && slice[end - 1] == b'\r' {
+                        end -= 1;
+                        trailing_crs += 1;
+                    }
+                    if end > 0 {
+                        if self.pending_crs > 0 {
+                            self.fasta_seq
+                                .resize(self.fasta_seq.len() + self.pending_crs, b'\r');
+                            self.pending_crs = 0;
+                        }
+                        self.fasta_seq.extend_from_slice(&slice[..end]);
+                        self.pending_crs = trailing_crs;
+                    } else {
+                        self.pending_crs += trailing_crs;
+                    }
+                    self.reader.consume(take_max);
+                }
+
+                if self.fasta_seq.len() >= split_threshold {
+                    if self.fasta_split_id.is_none() {
+                        self.fasta_split_id = Some(self.next_split_id);
+                        self.next_split_id += 1;
+                    }
+                    self.flush_fasta_to_chunk(chunk, false);
+                    if chunk.approx_bytes() >= target_bytes {
+                        return Ok(true);
+                    }
+                }
+                continue;
+            }
+
             self.line_buf.clear();
             let n = read_line_trimmed(&mut self.reader, &mut self.line_buf)?;
             if n == 0 {
@@ -651,28 +799,25 @@ impl ChunkedSeqReader {
             }
             match self.line_buf.first() {
                 Some(b'>') => {
-                    if self.in_fasta {
-                        self.flush_fasta_to_chunk(chunk, true);
-                        if chunk.approx_bytes() >= target_bytes {
-                            self.saw_fasta = true;
-                            self.in_fasta = true;
-                            self.fasta_seq.clear();
-                            self.fasta_overlap = 0;
-                            self.fasta_split_id = None;
-                            return Ok(true);
-                        }
-                    }
+                    ensure!(
+                        !self.saw_fastq,
+                        "{}: mixed FASTA and FASTQ records in one file",
+                        self.path_display
+                    );
                     self.saw_fasta = true;
                     self.in_fasta = true;
+                    self.at_line_start = true;
+                    self.pending_crs = 0;
                     self.fasta_seq.clear();
                     self.fasta_overlap = 0;
                     self.fasta_split_id = None;
                 }
-                Some(b'@') if !self.in_fasta || self.fasta_seq.is_empty() => {
-                    if self.in_fasta {
-                        self.flush_fasta_to_chunk(chunk, true);
-                        self.in_fasta = false;
-                    }
+                Some(b'@') => {
+                    ensure!(
+                        !self.saw_fasta,
+                        "{}: mixed FASTA and FASTQ records in one file",
+                        self.path_display
+                    );
                     self.saw_fastq = true;
 
                     let seq_start = chunk.seq_data.len();
@@ -715,19 +860,6 @@ impl ChunkedSeqReader {
                         split_contig_id: None,
                         split_final: true,
                     });
-                }
-                Some(_) if self.in_fasta => {
-                    self.fasta_seq.extend_from_slice(&self.line_buf);
-                    if self.fasta_seq.len() >= split_threshold {
-                        if self.fasta_split_id.is_none() {
-                            self.fasta_split_id = Some(self.next_split_id);
-                            self.next_split_id += 1;
-                        }
-                        self.flush_fasta_to_chunk(chunk, false);
-                        if chunk.approx_bytes() >= target_bytes {
-                            return Ok(true);
-                        }
-                    }
                 }
                 Some(_) => bail!("{}: sequence data before any header", self.path_display),
                 None => {}
@@ -785,7 +917,7 @@ fn read_line_trimmed(reader: &mut dyn BufRead, dst: &mut Vec<u8>) -> Result<usiz
 }
 
 /// Streaming reader used by `--profile-out` to preserve exact record order and
-/// optional original header IDs with amortized buffer reuse.
+/// optional original header IDs without double-buffering FASTA contigs.
 struct ProfileChunkRecord {
     global_idx: u64,
     name_start: usize,
@@ -825,8 +957,14 @@ struct ProfileSeqReader {
     line_buf: Vec<u8>,
     plus_buf: Vec<u8>,
     in_fasta: bool,
-    fasta_name: Vec<u8>,
-    fasta_seq: Vec<u8>,
+    at_line_start: bool,
+    pending_crs: usize,
+    fasta_name_start: usize,
+    fasta_name_len: usize,
+    fasta_seq_start: usize,
+    pending_fasta_name: Option<Vec<u8>>,
+    saw_fasta: bool,
+    saw_fastq: bool,
     eof: bool,
 }
 
@@ -841,18 +979,143 @@ impl ProfileSeqReader {
             line_buf: Vec::with_capacity(512),
             plus_buf: Vec::with_capacity(64),
             in_fasta: false,
-            fasta_name: Vec::with_capacity(256),
-            fasta_seq: Vec::with_capacity(1 << 16),
+            at_line_start: true,
+            pending_crs: 0,
+            fasta_name_start: 0,
+            fasta_name_len: 0,
+            fasta_seq_start: 0,
+            pending_fasta_name: None,
+            saw_fasta: false,
+            saw_fastq: false,
             eof: false,
         })
     }
 
+    fn begin_fasta_in_chunk(&mut self, chunk: &mut ProfileChunk, name_bytes: &[u8]) {
+        self.fasta_name_start = chunk.name_data.len();
+        if self.keep_record_ids {
+            chunk.name_data.extend_from_slice(name_bytes);
+        }
+        self.fasta_name_len = chunk.name_data.len() - self.fasta_name_start;
+        self.fasta_seq_start = chunk.seq_data.len();
+        self.in_fasta = true;
+        self.at_line_start = true;
+        self.pending_crs = 0;
+    }
+
+    fn finish_fasta_in_chunk(&mut self, chunk: &mut ProfileChunk) {
+        let seq_len = chunk.seq_data.len() - self.fasta_seq_start;
+        let global_idx = self.next_global_idx;
+        self.next_global_idx += 1;
+        chunk.records.push(ProfileChunkRecord {
+            global_idx,
+            name_start: self.fasta_name_start,
+            name_len: self.fasta_name_len,
+            seq_start: self.fasta_seq_start,
+            seq_len,
+            qual_start: 0,
+            has_qual: false,
+        });
+        self.in_fasta = false;
+        self.pending_crs = 0;
+    }
+
     fn fill_chunk(&mut self, chunk: &mut ProfileChunk, target_bytes: usize) -> Result<bool> {
         chunk.clear();
+        if let Some(name) = self.pending_fasta_name.take() {
+            self.begin_fasta_in_chunk(chunk, &name);
+        }
+
         while !self.eof {
             if chunk.approx_bytes() >= target_bytes && !self.in_fasta {
                 break;
             }
+            if self.in_fasta {
+                let avail = self.reader.fill_buf()?;
+                if avail.is_empty() {
+                    self.eof = true;
+                    self.pending_crs = 0;
+                    break;
+                }
+                if self.at_line_start {
+                    match avail[0] {
+                        b'\r' | b'\n' => {
+                            self.reader.consume(1);
+                            continue;
+                        }
+                        b'>' => {
+                            self.finish_fasta_in_chunk(chunk);
+                            self.line_buf.clear();
+                            let _ = read_line_trimmed(&mut self.reader, &mut self.line_buf)?;
+                            let mut hdr_id = Vec::new();
+                            if self.keep_record_ids && !self.line_buf.is_empty() {
+                                append_header_id(&self.line_buf[1..], &mut hdr_id);
+                            }
+                            if chunk.approx_bytes() >= target_bytes {
+                                self.pending_fasta_name = Some(hdr_id);
+                                return Ok(true);
+                            }
+                            self.begin_fasta_in_chunk(chunk, &hdr_id);
+                            continue;
+                        }
+                        b'@' => {
+                            bail!(
+                                "{}: mixed FASTA and FASTQ records in one file",
+                                self.path_display
+                            );
+                        }
+                        _ => {
+                            self.at_line_start = false;
+                        }
+                    }
+                }
+
+                // Append FASTA sequence bytes directly into `chunk.seq_data` so
+                // long contigs are never double-buffered.
+                let avail = self.reader.fill_buf()?;
+                if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+                    let mut seg = &avail[..nl];
+                    while seg.last() == Some(&b'\r') {
+                        seg = &seg[..seg.len() - 1];
+                    }
+                    if seg.is_empty() {
+                        self.pending_crs = 0;
+                    } else {
+                        if self.pending_crs > 0 {
+                            chunk
+                                .seq_data
+                                .resize(chunk.seq_data.len() + self.pending_crs, b'\r');
+                            self.pending_crs = 0;
+                        }
+                        chunk.seq_data.extend_from_slice(seg);
+                    }
+                    self.reader.consume(nl + 1);
+                    self.at_line_start = true;
+                } else {
+                    let len = avail.len();
+                    let mut end = len;
+                    let mut trailing_crs = 0usize;
+                    while end > 0 && avail[end - 1] == b'\r' {
+                        end -= 1;
+                        trailing_crs += 1;
+                    }
+                    if end > 0 {
+                        if self.pending_crs > 0 {
+                            chunk
+                                .seq_data
+                                .resize(chunk.seq_data.len() + self.pending_crs, b'\r');
+                            self.pending_crs = 0;
+                        }
+                        chunk.seq_data.extend_from_slice(&avail[..end]);
+                        self.pending_crs = trailing_crs;
+                    } else {
+                        self.pending_crs += trailing_crs;
+                    }
+                    self.reader.consume(len);
+                }
+                continue;
+            }
+
             self.line_buf.clear();
             let n = read_line_trimmed(&mut self.reader, &mut self.line_buf)?;
             if n == 0 {
@@ -861,20 +1124,25 @@ impl ProfileSeqReader {
             }
             match self.line_buf.first() {
                 Some(b'>') => {
-                    if self.in_fasta {
-                        self.push_fasta(chunk);
-                        if chunk.approx_bytes() >= target_bytes {
-                            self.start_fasta_header();
-                            return Ok(true);
-                        }
+                    ensure!(
+                        !self.saw_fastq,
+                        "{}: mixed FASTA and FASTQ records in one file",
+                        self.path_display
+                    );
+                    self.saw_fasta = true;
+                    let mut hdr_id = Vec::new();
+                    if self.keep_record_ids {
+                        append_header_id(&self.line_buf[1..], &mut hdr_id);
                     }
-                    self.start_fasta_header();
+                    self.begin_fasta_in_chunk(chunk, &hdr_id);
                 }
-                Some(b'@') if !self.in_fasta || self.fasta_seq.is_empty() => {
-                    if self.in_fasta {
-                        self.push_fasta(chunk);
-                        self.in_fasta = false;
-                    }
+                Some(b'@') => {
+                    ensure!(
+                        !self.saw_fasta,
+                        "{}: mixed FASTA and FASTQ records in one file",
+                        self.path_display
+                    );
+                    self.saw_fastq = true;
                     let name_start = chunk.name_data.len();
                     if self.keep_record_ids {
                         append_header_id(&self.line_buf[1..], &mut chunk.name_data);
@@ -924,49 +1192,14 @@ impl ProfileSeqReader {
                         has_qual: true,
                     });
                 }
-                Some(_) if self.in_fasta => {
-                    self.fasta_seq.extend_from_slice(&self.line_buf);
-                }
                 Some(_) => bail!("{}: sequence data before any header", self.path_display),
                 None => {}
             }
         }
         if self.eof && self.in_fasta {
-            self.push_fasta(chunk);
-            self.in_fasta = false;
+            self.finish_fasta_in_chunk(chunk);
         }
         Ok(!chunk.records.is_empty())
-    }
-
-    fn start_fasta_header(&mut self) {
-        self.fasta_name.clear();
-        if self.keep_record_ids {
-            append_header_id(&self.line_buf[1..], &mut self.fasta_name);
-        }
-        self.fasta_seq.clear();
-        self.in_fasta = true;
-    }
-
-    fn push_fasta(&mut self, chunk: &mut ProfileChunk) {
-        let name_start = chunk.name_data.len();
-        chunk.name_data.extend_from_slice(&self.fasta_name);
-        let name_len = self.fasta_name.len();
-        let seq_start = chunk.seq_data.len();
-        chunk.seq_data.extend_from_slice(&self.fasta_seq);
-        let seq_len = self.fasta_seq.len();
-        let global_idx = self.next_global_idx;
-        self.next_global_idx += 1;
-        chunk.records.push(ProfileChunkRecord {
-            global_idx,
-            name_start,
-            name_len,
-            seq_start,
-            seq_len,
-            qual_start: 0,
-            has_qual: false,
-        });
-        self.fasta_name.clear();
-        self.fasta_seq.clear();
     }
 }
 
@@ -980,7 +1213,7 @@ fn append_header_id(raw: &[u8], out: &mut Vec<u8>) {
 }
 
 // ---------------------------------------------------------------------------
-// Minimizer super-k-mer extraction & partition store
+// Minimizer super-k-mer extraction & packed anonymous Stage 1 partition store
 // ---------------------------------------------------------------------------
 
 /// Deterministic SplitMix64 mixer (Steele, Lea, and Flood, OOPSLA 2014, public
@@ -1065,7 +1298,7 @@ impl WorkerExtractBuf {
     }
 
     fn process_chunk(&mut self, chunk: &IngestChunk, min_qual: u8) {
-        let qual_floor = 33u8.saturating_add(min_qual);
+        let qual_floor = 33u16 + u16::from(min_qual);
         for rec in &chunk.records {
             let seq = &chunk.seq_data[rec.seq_start..rec.seq_start + rec.seq_len];
             let qual = if rec.has_qual {
@@ -1083,7 +1316,7 @@ impl WorkerExtractBuf {
             self.run_codes.clear();
             for (idx, &b) in seq.iter().enumerate() {
                 let c = CODE[b as usize];
-                let low_q = use_qual && qslice[idx] < qual_floor;
+                let low_q = use_qual && u16::from(qslice[idx]) < qual_floor;
                 let count_qc = idx >= rec.overlap;
                 if c > 3 || low_q {
                     if count_qc {
@@ -1211,16 +1444,19 @@ impl WorkerExtractBuf {
     }
 }
 
-/// Bounded-memory partition store accumulating packed super-k-mers across Stage 1
-/// and spilling to disk whenever buffered bytes reach `budget_bytes`.
+/// Bounded-memory Stage 1 partition store packing spilled partition chunks
+/// into a single open-and-unlinked anonymous `File` (1 FD total across all
+/// partitions).
 struct PartitionStore {
     buffers: Vec<Vec<u8>>,
     part_total_bytes: Vec<u64>,
+    part_chunks: Vec<Vec<(u64, u64)>>,
     buffered_bytes: usize,
     total_bytes: u64,
     budget_bytes: usize,
-    spill_dir: Option<SpillDir>,
-    spilled_flags: Vec<bool>,
+    spill_writer: Option<BufWriter<File>>,
+    spill_pos: u64,
+    stage1_spill_flushes: usize,
     tmp_base: Option<PathBuf>,
 }
 
@@ -1229,11 +1465,13 @@ impl PartitionStore {
         Self {
             buffers: vec![Vec::new(); partitions],
             part_total_bytes: vec![0u64; partitions],
+            part_chunks: vec![Vec::new(); partitions],
             buffered_bytes: 0,
             total_bytes: 0,
             budget_bytes: budget_bytes.max(64 * 1024),
-            spill_dir: None,
-            spilled_flags: vec![false; partitions],
+            spill_writer: None,
+            spill_pos: 0,
+            stage1_spill_flushes: 0,
             tmp_base,
         }
     }
@@ -1252,40 +1490,59 @@ impl PartitionStore {
         }
         if self.buffered_bytes >= self.budget_bytes {
             self.spill_all()?;
+            self.stage1_spill_flushes += 1;
         }
         Ok(())
     }
 
     fn spill_all(&mut self) -> Result<()> {
-        check_cancelled()?;
-        if self.spill_dir.is_none() {
-            self.spill_dir = Some(SpillDir::create(self.tmp_base.as_deref())?);
+        if self.buffered_bytes == 0 {
+            return Ok(());
         }
-        let dir = self.spill_dir.as_ref().unwrap();
+        if self.spill_writer.is_none() {
+            let file = create_anonymous_spill_file(self.tmp_base.as_deref(), "stage1")?;
+            self.spill_writer = Some(BufWriter::with_capacity(64 * 1024, file));
+        }
+        let writer = self.spill_writer.as_mut().unwrap();
         for (p, buf) in self.buffers.iter_mut().enumerate() {
             if buf.is_empty() {
                 continue;
             }
-            let path = dir.partition_path(p);
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .with_context(|| format!("open spill partition {}", path.display()))?;
-            file.write_all(buf)?;
+            let off = self.spill_pos;
+            let len = buf.len() as u64;
+            writer.write_all(buf)?;
+            self.spill_pos = self
+                .spill_pos
+                .checked_add(len)
+                .context("Stage 1 spill file offset overflow")?;
+            self.part_chunks[p].push((off, len));
             buf.clear();
             if buf.capacity() > 32 * 1024 {
                 *buf = Vec::new();
             }
-            self.spilled_flags[p] = true;
         }
         self.buffered_bytes = 0;
         Ok(())
     }
+
+    fn finish(mut self) -> Result<Stage1SpillOutput> {
+        let file = match self.spill_writer.take() {
+            Some(mut w) => {
+                w.flush()?;
+                Some(w.into_inner().map_err(|e| e.into_error())?)
+            }
+            None => None,
+        };
+        Ok((file, self.part_chunks, self.buffers))
+    }
 }
 
+type SpillChunkIndex = Vec<Vec<(u64, u64)>>;
+type Stage1SpillOutput = (Option<File>, SpillChunkIndex, Vec<Vec<u8>>);
+type Stage2ShardOutput = (Option<File>, SpillChunkIndex);
+
 // ---------------------------------------------------------------------------
-// Count saturation & checked u64 run-merging helpers (Finding 5)
+// Count saturation enforcement
 // ---------------------------------------------------------------------------
 
 /// Converts an exact `u64` occurrence count into a `u32` table count capped at
@@ -1303,49 +1560,8 @@ pub fn finalize_u32_count(raw: u64, allow_saturation: bool) -> Result<(u32, bool
     }
 }
 
-/// Merges multiple strictly sorted `(key, u64_count)` runs using checked `u64`
-/// addition and enforces [`finalize_u32_count`], returning `(key, u32_count)`
-/// entries and the number of saturated keys.
-pub fn merge_counted_runs<K: KmerKey>(
-    runs: &[Vec<(K, u64)>],
-    allow_saturation: bool,
-) -> Result<(Vec<(K, u32)>, u64)> {
-    let mut heap: BinaryHeap<Reverse<(K, usize, usize)>> = BinaryHeap::new();
-    for (r_idx, run) in runs.iter().enumerate() {
-        if let Some(&(k0, _)) = run.first() {
-            heap.push(Reverse((k0, r_idx, 0)));
-        }
-    }
-    let mut out = Vec::new();
-    let mut saturated = 0u64;
-    while let Some(Reverse((key, r_idx, pos))) = heap.pop() {
-        let mut total = runs[r_idx][pos].1;
-        if pos + 1 < runs[r_idx].len() {
-            heap.push(Reverse((runs[r_idx][pos + 1].0, r_idx, pos + 1)));
-        }
-        while let Some(&Reverse((next_key, nr, np))) = heap.peek() {
-            if next_key != key {
-                break;
-            }
-            heap.pop();
-            total = total
-                .checked_add(runs[nr][np].1)
-                .context("k-mer occurrence count overflowed u64")?;
-            if np + 1 < runs[nr].len() {
-                heap.push(Reverse((runs[nr][np + 1].0, nr, np + 1)));
-            }
-        }
-        let (c32, is_sat) = finalize_u32_count(total, allow_saturation)?;
-        if is_sat {
-            saturated += 1;
-        }
-        out.push((key, c32));
-    }
-    Ok((out, saturated))
-}
-
 // ---------------------------------------------------------------------------
-// Stage 2: Bounded-memory partition counting & 256-super-bucket shard pool
+// Stage 2: Bounded-memory partition counting & packed anonymous shard pool
 // ---------------------------------------------------------------------------
 
 struct PartitionStats {
@@ -1396,30 +1612,35 @@ impl PartitionStats {
     }
 }
 
-/// Sink for Stage 2 retained `(K, u32)` pairs: either 256 super-bucket disk
-/// shard files (bounded streaming path) or 1,024 in-memory bucket vectors (fast
-/// path when the entire dataset fits comfortably below `--max-memory-mb`).
-enum Stage2Sink<'a, K: KmerKey> {
-    Sharded(Box<Mutex<ShardWriterPool<'a>>>),
+/// Sink for Stage 2 retained `(K, u32)` pairs: either one packed anonymous
+/// shard file indexed by 256 super-buckets (bounded streaming path) or 1,024
+/// in-memory bucket vectors (fast path when the dataset fits comfortably below
+/// `--max-memory-mb`).
+enum Stage2Sink<K: KmerKey> {
+    Sharded(Box<Mutex<ShardWriterPool>>),
     InMemory(Mutex<Vec<Vec<(K, u32)>>>),
 }
 
-struct ShardWriterPool<'a> {
-    spill_dir: &'a SpillDir,
+struct ShardWriterPool {
+    tmp_base: Option<PathBuf>,
+    spill_writer: Option<BufWriter<File>>,
+    spill_pos: u64,
     buffers: Vec<Vec<u8>>,
     buffered_bytes: usize,
     budget_bytes: usize,
-    written_flags: [bool; SUPER_BUCKETS],
+    shard_chunks: Vec<Vec<(u64, u64)>>,
 }
 
-impl<'a> ShardWriterPool<'a> {
-    fn new(spill_dir: &'a SpillDir, budget_bytes: usize) -> Self {
+impl ShardWriterPool {
+    fn new(tmp_base: Option<PathBuf>, budget_bytes: usize) -> Self {
         Self {
-            spill_dir,
+            tmp_base,
+            spill_writer: None,
+            spill_pos: 0,
             buffers: vec![Vec::new(); SUPER_BUCKETS],
             buffered_bytes: 0,
             budget_bytes: budget_bytes.max(256 * 1024),
-            written_flags: [false; SUPER_BUCKETS],
+            shard_chunks: vec![Vec::new(); SUPER_BUCKETS],
         }
     }
 
@@ -1439,31 +1660,50 @@ impl<'a> ShardWriterPool<'a> {
     }
 
     fn flush_all(&mut self) -> Result<()> {
-        check_cancelled()?;
+        if self.buffered_bytes == 0 {
+            return Ok(());
+        }
+        if self.spill_writer.is_none() {
+            let file = create_anonymous_spill_file(self.tmp_base.as_deref(), "stage2_shards")?;
+            self.spill_writer = Some(BufWriter::with_capacity(64 * 1024, file));
+        }
+        let writer = self.spill_writer.as_mut().unwrap();
         for (sb, buf) in self.buffers.iter_mut().enumerate() {
             if buf.is_empty() {
                 continue;
             }
-            let path = self.spill_dir.shard_path(sb);
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .with_context(|| format!("open output shard {}", path.display()))?;
-            file.write_all(buf)?;
+            let off = self.spill_pos;
+            let len = buf.len() as u64;
+            writer.write_all(buf)?;
+            self.spill_pos = self
+                .spill_pos
+                .checked_add(len)
+                .context("Stage 2 shard file offset overflow")?;
+            self.shard_chunks[sb].push((off, len));
             buf.clear();
             if buf.capacity() > 32 * 1024 {
                 *buf = Vec::new();
             }
-            self.written_flags[sb] = true;
         }
         self.buffered_bytes = 0;
         Ok(())
     }
+
+    fn finish(mut self) -> Result<Stage2ShardOutput> {
+        self.flush_all()?;
+        let file = match self.spill_writer.take() {
+            Some(mut w) => {
+                w.flush()?;
+                Some(w.into_inner().map_err(|e| e.into_error())?)
+            }
+            None => None,
+        };
+        Ok((file, self.shard_chunks))
+    }
 }
 
 fn push_batch_to_sink<K: KmerKey>(
-    sink: &Stage2Sink<'_, K>,
+    sink: &Stage2Sink<K>,
     k: usize,
     batch: &mut Vec<(K, u32)>,
 ) -> Result<()> {
@@ -1496,6 +1736,7 @@ struct Stage2WorkerScratch<K: KmerKey> {
     keys: Vec<K>,
     radix_scratch: Vec<K>,
     emit_batch: Vec<(K, u32)>,
+    read_buf: Vec<u8>,
 }
 
 impl<K: KmerKey> Stage2WorkerScratch<K> {
@@ -1504,58 +1745,105 @@ impl<K: KmerKey> Stage2WorkerScratch<K> {
             keys: Vec::new(),
             radix_scratch: Vec::new(),
             emit_batch: Vec::with_capacity(16_384),
+            read_buf: vec![0u8; 64 * 1024],
         }
     }
 }
 
-/// Reads packed super-k-mers sequentially from an optional spill file followed
-/// by an optional in-memory buffer without loading an entire spill file at once.
-struct PartitionStream {
-    file: Option<BufReader<File>>,
-    file_path: Option<PathBuf>,
+/// Reads packed super-k-mers sequentially from indexed chunks of the shared
+/// Stage 1 anonymous spill file followed by any residual in-memory buffer.
+struct PartitionStream<'a> {
+    spill_file: Option<&'a File>,
+    chunks: Vec<(u64, u64)>,
+    chunk_idx: usize,
+    chunk_pos: u64,
+    chunk_rem: u64,
+    read_buf: &'a mut [u8],
+    buf_pos: usize,
+    buf_len: usize,
     mem: Vec<u8>,
     mem_pos: usize,
 }
 
-impl PartitionStream {
-    fn new(spill_path: Option<PathBuf>, mem: Vec<u8>) -> Result<Self> {
-        let file = match &spill_path {
-            Some(path) => Some(BufReader::with_capacity(
-                64 * 1024,
-                File::open(path).with_context(|| format!("read spill {}", path.display()))?,
-            )),
-            None => None,
-        };
-        Ok(Self {
-            file,
-            file_path: spill_path,
+impl<'a> PartitionStream<'a> {
+    fn new(
+        spill_file: Option<&'a File>,
+        chunks: Vec<(u64, u64)>,
+        mem: Vec<u8>,
+        read_buf: &'a mut [u8],
+    ) -> Self {
+        Self {
+            spill_file,
+            chunks,
+            chunk_idx: 0,
+            chunk_pos: 0,
+            chunk_rem: 0,
+            read_buf,
+            buf_pos: 0,
+            buf_len: 0,
             mem,
             mem_pos: 0,
-        })
+        }
+    }
+
+    fn refill_spill_buf(&mut self) -> Result<bool> {
+        let Some(file) = self.spill_file else {
+            return Ok(false);
+        };
+        while self.chunk_rem == 0 {
+            if self.chunk_idx >= self.chunks.len() {
+                return Ok(false);
+            }
+            let (off, len) = self.chunks[self.chunk_idx];
+            self.chunk_idx += 1;
+            self.chunk_pos = off;
+            self.chunk_rem = len;
+        }
+        let take = self.chunk_rem.min(self.read_buf.len() as u64) as usize;
+        file.read_exact_at(&mut self.read_buf[..take], self.chunk_pos)
+            .context("read packed Stage 1 spill chunk")?;
+        self.chunk_pos += take as u64;
+        self.chunk_rem -= take as u64;
+        self.buf_pos = 0;
+        self.buf_len = take;
+        Ok(true)
+    }
+
+    fn read_spill_byte(&mut self) -> Result<Option<u8>> {
+        if self.buf_pos == self.buf_len && !self.refill_spill_buf()? {
+            return Ok(None);
+        }
+        let b = self.read_buf[self.buf_pos];
+        self.buf_pos += 1;
+        Ok(Some(b))
+    }
+
+    fn read_spill_exact(&mut self, mut dst: &mut [u8]) -> Result<()> {
+        while !dst.is_empty() {
+            if self.buf_pos == self.buf_len {
+                ensure!(
+                    self.refill_spill_buf()?,
+                    "truncated super-k-mer partition spill chunk"
+                );
+            }
+            let avail = self.buf_len - self.buf_pos;
+            let take = avail.min(dst.len());
+            dst[..take].copy_from_slice(&self.read_buf[self.buf_pos..self.buf_pos + take]);
+            self.buf_pos += take;
+            dst = &mut dst[take..];
+        }
+        Ok(())
     }
 
     /// Reads the next packed super-k-mer into `packed_buf`, returning `Ok(Some(sk_len))`
     /// or `Ok(None)` at EOF.
     fn next_superkmer(&mut self, k: usize, packed_buf: &mut [u8; 64]) -> Result<Option<usize>> {
-        if let Some(ref mut f) = self.file {
-            let mut len_byte = [0u8; 1];
-            match f.read(&mut len_byte)? {
-                0 => {
-                    self.file = None;
-                    if let Some(path) = self.file_path.take() {
-                        let _ = fs::remove_file(&path);
-                    }
-                }
-                1 => {
-                    let sk_len = len_byte[0] as usize;
-                    ensure!(sk_len >= k, "corrupt super-k-mer length {sk_len} < k={k}");
-                    let nbytes = sk_len.div_ceil(4);
-                    f.read_exact(&mut packed_buf[..nbytes])
-                        .context("truncated super-k-mer partition file")?;
-                    return Ok(Some(sk_len));
-                }
-                _ => unreachable!(),
-            }
+        if let Some(len_byte) = self.read_spill_byte()? {
+            let sk_len = len_byte as usize;
+            ensure!(sk_len >= k, "corrupt super-k-mer length {sk_len} < k={k}");
+            let nbytes = sk_len.div_ceil(4);
+            self.read_spill_exact(&mut packed_buf[..nbytes])?;
+            return Ok(Some(sk_len));
         }
         if self.mem_pos < self.mem.len() {
             let sk_len = self.mem[self.mem_pos] as usize;
@@ -1573,43 +1861,46 @@ impl PartitionStream {
     }
 }
 
-impl Drop for PartitionStream {
-    fn drop(&mut self) {
-        self.file = None;
-        if let Some(path) = self.file_path.take() {
-            let _ = fs::remove_file(&path);
-        }
-    }
+/// Pending sub-run produced while chunking a skewed Stage 2 partition, either
+/// in RAM or packed into the partition's single anonymous sub-run spill file.
+enum SubRunSpec<K: KmerKey> {
+    Mem(Vec<(K, u64)>),
+    Disk { offset: u64, len: u64 },
 }
 
-/// Writes a sorted `(K, u64)` sub-run to disk in compact little-endian pairs.
-fn write_subrun_file<K: KmerKey>(path: &Path, run: &[(K, u64)]) -> Result<()> {
-    let mut w = BufWriter::with_capacity(
-        64 * 1024,
-        File::create(path).with_context(|| format!("create subrun {}", path.display()))?,
-    );
-    for &(key, count) in run {
-        key.with_le_bytes(|kb| w.write_all(kb))?;
-        w.write_all(&count.to_le_bytes())?;
-    }
-    w.flush()?;
-    Ok(())
-}
-
-/// Streaming reader over one sorted `(K, u64)` sub-run (either in-memory or on disk).
+/// Streaming reader over one sorted `(K, u64)` sub-run (either in-memory or a
+/// byte range within the partition's single shared anonymous sub-run `File`).
 enum SubRunReader<K: KmerKey> {
     Mem {
         data: Vec<(K, u64)>,
         pos: usize,
     },
     Disk {
-        reader: BufReader<File>,
-        path: PathBuf,
+        pos: u64,
+        end: u64,
+        buf: Vec<u8>,
+        buf_pos: usize,
+        buf_len: usize,
+        buf_cap: usize,
     },
 }
 
 impl<K: KmerKey> SubRunReader<K> {
-    fn next_pair(&mut self) -> Result<Option<(K, u64)>> {
+    fn from_spec(spec: SubRunSpec<K>, disk_buf_cap: usize) -> Self {
+        match spec {
+            SubRunSpec::Mem(data) => Self::Mem { data, pos: 0 },
+            SubRunSpec::Disk { offset, len } => Self::Disk {
+                pos: offset,
+                end: offset + len,
+                buf: Vec::new(),
+                buf_pos: 0,
+                buf_len: 0,
+                buf_cap: disk_buf_cap,
+            },
+        }
+    }
+
+    fn next_pair(&mut self, spill_file: Option<&File>) -> Result<Option<(K, u64)>> {
         match self {
             Self::Mem { data, pos } => {
                 if *pos < data.len() {
@@ -1620,32 +1911,97 @@ impl<K: KmerKey> SubRunReader<K> {
                     Ok(None)
                 }
             }
-            Self::Disk { reader, .. } => {
-                let mut buf = [0u8; 24];
+            Self::Disk {
+                pos,
+                end,
+                buf,
+                buf_pos,
+                buf_len,
+                buf_cap,
+            } => {
                 let entry_len = K::WIDTH_BYTES + 8;
-                let mut filled = 0usize;
-                while filled < entry_len {
-                    let n = reader.read(&mut buf[filled..entry_len])?;
-                    if n == 0 {
-                        ensure!(filled == 0, "truncated sub-run spill file");
+                if *buf_pos == *buf_len {
+                    if *pos >= *end {
+                        buf.clear();
+                        buf.shrink_to_fit();
                         return Ok(None);
                     }
-                    filled += n;
+                    let file = spill_file.context("missing sub-run spill file handle")?;
+                    let rem = *end - *pos;
+                    let take = rem.min(*buf_cap as u64) as usize;
+                    ensure!(
+                        take >= entry_len && take.is_multiple_of(entry_len),
+                        "truncated sub-run spill range"
+                    );
+                    if buf.len() < take {
+                        buf.resize(take, 0);
+                    }
+                    file.read_exact_at(&mut buf[..take], *pos)
+                        .context("read packed sub-run spill range")?;
+                    *pos += take as u64;
+                    *buf_pos = 0;
+                    *buf_len = take;
                 }
-                let key = decode_le_key::<K>(&buf[..K::WIDTH_BYTES]);
-                let count = u64::from_le_bytes(buf[K::WIDTH_BYTES..entry_len].try_into().unwrap());
+                let rec = &buf[*buf_pos..*buf_pos + entry_len];
+                *buf_pos += entry_len;
+                let key = decode_le_key::<K>(&rec[..K::WIDTH_BYTES]);
+                let count = u64::from_le_bytes(rec[K::WIDTH_BYTES..entry_len].try_into().unwrap());
                 Ok(Some((key, count)))
             }
         }
     }
 }
 
-impl<K: KmerKey> Drop for SubRunReader<K> {
-    fn drop(&mut self) {
-        if let Self::Disk { path, .. } = self {
-            let _ = fs::remove_file(path);
+#[allow(clippy::too_many_arguments)]
+fn merge_subruns_to_sink<K: KmerKey>(
+    sub_runs: &mut [SubRunReader<K>],
+    subrun_file: Option<&File>,
+    k: usize,
+    min_count: u32,
+    max_count: Option<u32>,
+    allow_saturation: bool,
+    stats: &mut PartitionStats,
+    emit_batch: &mut Vec<(K, u32)>,
+    sink: &Stage2Sink<K>,
+) -> Result<()> {
+    let mut heap: BinaryHeap<Reverse<(K, usize, u64)>> = BinaryHeap::new();
+    for (r_idx, sr) in sub_runs.iter_mut().enumerate() {
+        if let Some((key, count)) = sr.next_pair(subrun_file)? {
+            heap.push(Reverse((key, r_idx, count)));
         }
     }
+    while let Some(Reverse((key, r_idx, first_count))) = heap.pop() {
+        let mut total = first_count;
+        if let Some((nk, nc)) = sub_runs[r_idx].next_pair(subrun_file)? {
+            heap.push(Reverse((nk, r_idx, nc)));
+        }
+        while let Some(&Reverse((peek_key, _, _))) = heap.peek() {
+            if peek_key != key {
+                break;
+            }
+            let Reverse((_, nr, nc_val)) = heap.pop().unwrap();
+            total = total
+                .checked_add(nc_val)
+                .context("k-mer occurrence count overflowed u64")?;
+            if let Some((nk, nc)) = sub_runs[nr].next_pair(subrun_file)? {
+                heap.push(Reverse((nk, nr, nc)));
+            }
+        }
+        record_counted_kmer(
+            key,
+            total,
+            min_count,
+            max_count,
+            allow_saturation,
+            stats,
+            emit_batch,
+        )?;
+        if emit_batch.len() >= 16_384 {
+            push_batch_to_sink(sink, k, emit_batch)?;
+        }
+    }
+    push_batch_to_sink(sink, k, emit_batch)?;
+    Ok(())
 }
 
 #[inline]
@@ -1660,8 +2016,7 @@ fn decode_le_key<K: KmerKey>(bytes: &[u8]) -> K {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn process_partition_bounded<K: KmerKey>(
-    part_idx: usize,
+fn process_partition_bounded<K: SortableKmerKey>(
     space: &K::Space,
     k: usize,
     min_count: u32,
@@ -1669,23 +2024,30 @@ fn process_partition_bounded<K: KmerKey>(
     allow_saturation: bool,
     max_keys_per_chunk: usize,
     subrun_mem_cap_bytes: usize,
-    spill_dir: Option<&SpillDir>,
-    spill_path: Option<PathBuf>,
+    allow_subrun_spill: bool,
+    tmp_base: Option<&Path>,
+    stage1_spill_file: Option<&File>,
+    part_chunks: Vec<(u64, u64)>,
     mem_buf: Vec<u8>,
     worker: &mut Stage2WorkerScratch<K>,
-    sink: &Stage2Sink<'_, K>,
+    sink: &Stage2Sink<K>,
 ) -> Result<PartitionStats> {
-    check_cancelled()?;
-    let mut stream = PartitionStream::new(spill_path, mem_buf)?;
+    let mut stream = PartitionStream::new(
+        stage1_spill_file,
+        part_chunks,
+        mem_buf,
+        &mut worker.read_buf,
+    );
     let mut stats = PartitionStats::new();
     let mut packed_buf = [0u8; 64];
-    let mut sub_runs: Vec<SubRunReader<K>> = Vec::new();
+    let mut sub_run_specs: Vec<SubRunSpec<K>> = Vec::new();
+    let mut subrun_writer: Option<BufWriter<File>> = None;
+    let mut subrun_file_pos = 0u64;
+    let mut n_disk_runs = 0usize;
     let mut mem_subrun_bytes = 0usize;
-    let mut disk_subrun_seq = 0usize;
     let mut reached_eof = false;
 
     loop {
-        check_cancelled()?;
         worker.keys.clear();
         while worker.keys.len() < max_keys_per_chunk {
             match stream.next_superkmer(k, &mut packed_buf)? {
@@ -1706,9 +2068,9 @@ fn process_partition_bounded<K: KmerKey>(
             break;
         }
         stats.total_occurrences += worker.keys.len() as u64;
-        K::radix_sort(&mut worker.keys, &mut worker.radix_scratch);
+        K::sort_keys(&mut worker.keys, &mut worker.radix_scratch);
 
-        if reached_eof && sub_runs.is_empty() {
+        if reached_eof && sub_run_specs.is_empty() {
             let mut i = 0usize;
             while i < worker.keys.len() {
                 let key = worker.keys[i];
@@ -1747,28 +2109,33 @@ fn process_partition_bounded<K: KmerKey>(
             i = j;
         }
         let run_bytes = collapsed.len() * std::mem::size_of::<(K, u64)>();
-        if let Some(dir) = spill_dir
-            && mem_subrun_bytes + run_bytes > subrun_mem_cap_bytes
-        {
-            let run_path = dir.subrun_path(part_idx, disk_subrun_seq);
-            disk_subrun_seq += 1;
-            write_subrun_file(&run_path, &collapsed)?;
+        if allow_subrun_spill && mem_subrun_bytes + run_bytes > subrun_mem_cap_bytes {
+            if subrun_writer.is_none() {
+                let f = create_anonymous_spill_file(tmp_base, "stage2_subruns")?;
+                subrun_writer = Some(BufWriter::with_capacity(64 * 1024, f));
+            }
+            let w = subrun_writer.as_mut().unwrap();
+            let offset = subrun_file_pos;
+            let entry_len = (K::WIDTH_BYTES + 8) as u64;
+            let byte_len = (collapsed.len() as u64)
+                .checked_mul(entry_len)
+                .context("sub-run byte length overflow")?;
+            for &(key, count) in &collapsed {
+                key.with_le_bytes(|kb| w.write_all(kb))?;
+                w.write_all(&count.to_le_bytes())?;
+            }
+            subrun_file_pos = subrun_file_pos
+                .checked_add(byte_len)
+                .context("sub-run spill offset overflow")?;
             drop(collapsed);
-            let reader = BufReader::with_capacity(
-                32 * 1024,
-                File::open(&run_path)
-                    .with_context(|| format!("reopen subrun {}", run_path.display()))?,
-            );
-            sub_runs.push(SubRunReader::Disk {
-                reader,
-                path: run_path,
+            n_disk_runs += 1;
+            sub_run_specs.push(SubRunSpec::Disk {
+                offset,
+                len: byte_len,
             });
         } else {
             mem_subrun_bytes += run_bytes;
-            sub_runs.push(SubRunReader::Mem {
-                data: collapsed,
-                pos: 0,
-            });
+            sub_run_specs.push(SubRunSpec::Mem(collapsed));
         }
 
         if reached_eof {
@@ -1785,44 +2152,36 @@ fn process_partition_bounded<K: KmerKey>(
         worker.radix_scratch = Vec::new();
     }
 
-    if !sub_runs.is_empty() {
-        let mut heap: BinaryHeap<Reverse<(K, usize, u64)>> = BinaryHeap::new();
-        for (r_idx, sr) in sub_runs.iter_mut().enumerate() {
-            if let Some((key, count)) = sr.next_pair()? {
-                heap.push(Reverse((key, r_idx, count)));
+    if !sub_run_specs.is_empty() {
+        let subrun_file = match subrun_writer.take() {
+            Some(mut w) => {
+                w.flush()?;
+                Some(w.into_inner().map_err(|e| e.into_error())?)
             }
-        }
-        while let Some(Reverse((key, r_idx, first_count))) = heap.pop() {
-            let mut total = first_count;
-            if let Some((nk, nc)) = sub_runs[r_idx].next_pair()? {
-                heap.push(Reverse((nk, r_idx, nc)));
-            }
-            while let Some(&Reverse((peek_key, _, _))) = heap.peek() {
-                if peek_key != key {
-                    break;
-                }
-                let Reverse((_, nr, nc_val)) = heap.pop().unwrap();
-                total = total
-                    .checked_add(nc_val)
-                    .context("k-mer occurrence count overflowed u64")?;
-                if let Some((nk, nc)) = sub_runs[nr].next_pair()? {
-                    heap.push(Reverse((nk, nr, nc)));
-                }
-            }
-            record_counted_kmer(
-                key,
-                total,
-                min_count,
-                max_count,
-                allow_saturation,
-                &mut stats,
-                &mut worker.emit_batch,
-            )?;
-            if worker.emit_batch.len() >= 16_384 {
-                push_batch_to_sink(sink, k, &mut worker.emit_batch)?;
-            }
-        }
-        push_batch_to_sink(sink, k, &mut worker.emit_batch)?;
+            None => None,
+        };
+        let entry_len = K::WIDTH_BYTES + 8;
+        let disk_buf_cap = if n_disk_runs == 0 {
+            0
+        } else {
+            let raw = (subrun_mem_cap_bytes / (2 * n_disk_runs)).clamp(4096, 32 * 1024);
+            (raw / entry_len).max(1) * entry_len
+        };
+        let mut readers: Vec<SubRunReader<K>> = sub_run_specs
+            .into_iter()
+            .map(|spec| SubRunReader::from_spec(spec, disk_buf_cap))
+            .collect();
+        merge_subruns_to_sink(
+            &mut readers,
+            subrun_file.as_ref(),
+            k,
+            min_count,
+            max_count,
+            allow_saturation,
+            &mut stats,
+            &mut worker.emit_batch,
+            sink,
+        )?;
     }
 
     Ok(stats)
@@ -1883,7 +2242,7 @@ fn hash_file_excluding_slot(path: &Path, slot_start: usize, slot_end: usize) -> 
     let mut pos = 0u64;
     let prefix_end = slot_start as u64;
     while pos < prefix_end {
-        let take = ((prefix_end - pos) as usize).min(buf.len());
+        let take = (prefix_end - pos).min(buf.len() as u64) as usize;
         file.read_exact(&mut buf[..take])?;
         sha.update(&buf[..take]);
         pos += take as u64;
@@ -1892,7 +2251,7 @@ fn hash_file_excluding_slot(path: &Path, slot_start: usize, slot_end: usize) -> 
     file.seek(SeekFrom::Start(slot_end as u64))?;
     pos = slot_end as u64;
     while pos < file_len {
-        let take = ((file_len - pos) as usize).min(buf.len());
+        let take = (file_len - pos).min(buf.len() as u64) as usize;
         file.read_exact(&mut buf[..take])?;
         sha.update(&buf[..take]);
         pos += take as u64;
@@ -1930,9 +2289,15 @@ impl StreamingGrkWriter {
         let part = confine::suffixed(path, ".part");
         let file = confine::create_part(&part)?;
         let mut writer = BufWriter::with_capacity(128 * 1024, file);
-        let table_len = (BUCKETS + 1) * 8 + BUCKETS * 4;
-        let data_start = GRK_HEADER_LEN + name.len() + table_len;
-        writer.seek(SeekFrom::Start(data_start as u64))?;
+        let table_len = ((BUCKETS + 1) as u64)
+            .checked_mul(8)
+            .and_then(|v| v.checked_add((BUCKETS as u64).checked_mul(4)?))
+            .context("grk table length overflow")?;
+        let data_start = (GRK_HEADER_LEN as u64)
+            .checked_add(name.len() as u64)
+            .and_then(|v| v.checked_add(table_len))
+            .context("grk header length overflow")?;
+        writer.seek(SeekFrom::Start(data_start))?;
         Ok(Self {
             target: path.to_path_buf(),
             part,
@@ -2018,7 +2383,6 @@ struct StreamingKtabWriter {
     target: PathBuf,
     part: PathBuf,
     writer: Option<BufWriter<File>>,
-    counts_tmp_path: Option<PathBuf>,
     counts_tmp_writer: Option<BufWriter<File>>,
     counts_mem_buf: Vec<u8>,
     name: String,
@@ -2047,7 +2411,7 @@ impl StreamingKtabWriter {
         max_count_observed: u32,
         saturated_counts: u64,
         presence_only: bool,
-        counts_spill_path: Option<PathBuf>,
+        spill_counts_tmp_base: Option<Option<&Path>>,
     ) -> Result<Self> {
         ensure!((MIN_K..=MAX_K).contains(&k), "unsupported k {k}");
         let _ = u32::try_from(name.len()).context("sample name exceeds u32 length")?;
@@ -2060,27 +2424,31 @@ impl StreamingKtabWriter {
         let part = confine::suffixed(path, ".part");
         let file = confine::create_part(&part)?;
         let mut writer = BufWriter::with_capacity(128 * 1024, file);
-        let table_len = 2 * (BUCKETS + 1) * 8 + BUCKETS * 4;
-        let key_data_start = KTAB_HEADER_LEN + name.len() + table_len;
-        writer.seek(SeekFrom::Start(key_data_start as u64))?;
+        let table_len = ((BUCKETS + 1) as u64)
+            .checked_mul(16)
+            .and_then(|v| v.checked_add((BUCKETS as u64).checked_mul(4)?))
+            .context("ktab table length overflow")?;
+        let key_data_start = (KTAB_HEADER_LEN as u64)
+            .checked_add(name.len() as u64)
+            .and_then(|v| v.checked_add(table_len))
+            .context("ktab header length overflow")?;
+        writer.seek(SeekFrom::Start(key_data_start))?;
 
-        let (counts_tmp_path, counts_tmp_writer) = if !presence_only {
-            if let Some(cp) = counts_spill_path {
-                let f = File::create(&cp)
-                    .with_context(|| format!("create temporary counts file {}", cp.display()))?;
-                (Some(cp), Some(BufWriter::with_capacity(64 * 1024, f)))
+        let counts_tmp_writer = if !presence_only {
+            if let Some(tmp_base) = spill_counts_tmp_base {
+                let f = create_anonymous_spill_file(tmp_base, "stage3_counts")?;
+                Some(BufWriter::with_capacity(64 * 1024, f))
             } else {
-                (None, None)
+                None
             }
         } else {
-            (None, None)
+            None
         };
 
         Ok(Self {
             target: path.to_path_buf(),
             part,
             writer: Some(writer),
-            counts_tmp_path,
             counts_tmp_writer,
             counts_mem_buf: Vec::new(),
             name: name.to_string(),
@@ -2152,21 +2520,17 @@ impl StreamingKtabWriter {
         if !self.presence_only {
             if let Some(mut cw) = self.counts_tmp_writer.take() {
                 cw.flush()?;
-                drop(cw);
-                if let Some(cp) = self.counts_tmp_path.take() {
-                    let mut cf = File::open(&cp)
-                        .with_context(|| format!("reopen temporary counts {}", cp.display()))?;
-                    let mut copy_buf = [0u8; 64 * 1024];
-                    loop {
-                        let n = cf.read(&mut copy_buf)?;
-                        if n == 0 {
-                            break;
-                        }
-                        w.write_all(&copy_buf[..n])?;
+                let mut cf = cw.into_inner().map_err(|e| e.into_error())?;
+                cf.seek(SeekFrom::Start(0))?;
+                let mut copy_buf = [0u8; 64 * 1024];
+                loop {
+                    let n = cf.read(&mut copy_buf)?;
+                    if n == 0 {
+                        break;
                     }
-                    drop(cf);
-                    let _ = fs::remove_file(&cp);
+                    w.write_all(&copy_buf[..n])?;
                 }
+                drop(cf);
             } else if !self.counts_mem_buf.is_empty() {
                 w.write_all(&self.counts_mem_buf)?;
                 self.counts_mem_buf.clear();
@@ -2229,9 +2593,6 @@ impl Drop for StreamingKtabWriter {
     fn drop(&mut self) {
         self.writer = None;
         self.counts_tmp_writer = None;
-        if let Some(cp) = self.counts_tmp_path.take() {
-            let _ = fs::remove_file(&cp);
-        }
         if !self.finished && confine::regular_or_absent(&self.part).unwrap_or(false) {
             let _ = fs::remove_file(&self.part);
         }
@@ -2267,7 +2628,6 @@ impl<K: KmerKey> CompactKmerIndex<K> {
                 .context("profile index key allocation failed")?;
             let mut buf = Vec::new();
             for b in 0..BUCKETS {
-                check_cancelled()?;
                 reader.read_bucket(b, &mut buf, &mut keys)?;
             }
         } else {
@@ -2280,7 +2640,6 @@ impl<K: KmerKey> CompactKmerIndex<K> {
             let mut cbuf = Vec::new();
             if reader.presence_only {
                 for b in 0..BUCKETS {
-                    check_cancelled()?;
                     reader.read_bucket_keys(b, &mut kbuf, &mut keys)?;
                 }
             } else {
@@ -2288,7 +2647,6 @@ impl<K: KmerKey> CompactKmerIndex<K> {
                     .try_reserve_exact(n)
                     .context("profile index count allocation failed")?;
                 for b in 0..BUCKETS {
-                    check_cancelled()?;
                     reader.read_bucket(b, &mut kbuf, &mut cbuf, &mut keys, &mut counts)?;
                 }
             }
@@ -2354,8 +2712,9 @@ impl<K: KmerKey> CompactKmerIndex<K> {
     }
 }
 
-/// Streaming O(1)-memory RLE + zigzag-delta ULEB128 encoder matching
-/// `format::encode_profile_runs` byte for byte without allocating a `Vec<u32>`.
+/// Streaming O(1)-memory RLE (capped at [`MAX_PROFILE_RUN`] = 256) +
+/// zigzag-delta ULEB128 encoder matching `format::encode_profile_runs` byte for
+/// byte without allocating a `Vec<u32>`.
 struct RunEncoder {
     prev: i64,
     cur_val: u32,
@@ -2382,7 +2741,7 @@ impl RunEncoder {
         if self.cur_run == 0 {
             self.cur_val = val;
             self.cur_run = 1;
-        } else if val == self.cur_val {
+        } else if val == self.cur_val && self.cur_run < MAX_PROFILE_RUN {
             self.cur_run += 1;
         } else {
             self.flush_run(out);
@@ -2437,7 +2796,7 @@ fn encode_single_profile_record<K: KmerKey>(
         (0u64, 0u32)
     } else {
         let n_pos = (seq.len() - k + 1) as u64;
-        let qual_floor = 33u8.saturating_add(min_qual);
+        let qual_floor = 33u16 + u16::from(min_qual);
         let use_qual = min_qual > 0 && qual.is_some();
         let qslice = qual.unwrap_or(&[]);
         let shift = 2 * (k - 1);
@@ -2448,7 +2807,7 @@ fn encode_single_profile_record<K: KmerKey>(
             let (mut fwd, mut rev, mut filled) = (0u64, 0u64, 0usize);
             for (i, &b) in seq.iter().enumerate() {
                 let c = CODE[b as usize];
-                if c > 3 || (use_qual && qslice[i] < qual_floor) {
+                if c > 3 || (use_qual && u16::from(qslice[i]) < qual_floor) {
                     filled = 0;
                     if i + 1 >= k {
                         runner.push(0, enc_buf);
@@ -2475,7 +2834,7 @@ fn encode_single_profile_record<K: KmerKey>(
             let (mut fwd, mut rev, mut filled) = (0u128, 0u128, 0usize);
             for (i, &b) in seq.iter().enumerate() {
                 let c = CODE[b as usize];
-                if c > 3 || (use_qual && qslice[i] < qual_floor) {
+                if c > 3 || (use_qual && u16::from(qslice[i]) < qual_floor) {
                     filled = 0;
                     if i + 1 >= k {
                         runner.push(0, enc_buf);
@@ -2532,8 +2891,11 @@ fn write_profiles_indexed_streaming<K: KmerKey>(
     table_is_grk: bool,
     prof_path: &Path,
     k: usize,
+    modality: InputModality,
+    saturated_counts: u64,
     min_qual: u8,
     keep_record_ids: bool,
+    max_memory_mb: usize,
     budget_bytes: usize,
 ) -> Result<()> {
     if let Some(parent) = prof_path.parent()
@@ -2547,7 +2909,7 @@ fn write_profiles_indexed_streaming<K: KmerKey>(
     let index = CompactKmerIndex::<K>::load_from_table(table_path, table_is_grk)?;
     let space64 = (k <= MAX_K_U64).then(|| KmerSpace64::new(k));
     let space128 = (k > MAX_K_U64).then(|| KmerSpace128::new(k));
-    let n_threads = rayon::current_num_threads().max(1);
+    let n_threads = effective_workers(max_memory_mb);
     let chunk_target_bytes = (budget_bytes / 16).clamp(512 * 1024, 4 * 1024 * 1024);
 
     let file = confine::create_part(&part)?;
@@ -2559,65 +2921,104 @@ fn write_profiles_indexed_streaming<K: KmerKey>(
         let mut total_bases = 0u64;
         let mut max_count_observed = 0u32;
         let mut chunk = ProfileChunk::default();
+        let mut seq_enc_buf = Vec::with_capacity(512);
+        let mut seq_out_buf = Vec::with_capacity(64 * 1024);
 
         for path in inputs {
             let mut reader = ProfileSeqReader::open(path, keep_record_ids, total_sequences)?;
             while reader.fill_chunk(&mut chunk, chunk_target_bytes)? {
-                check_cancelled()?;
                 let n_recs = chunk.records.len();
-                let group_size = n_recs.div_ceil(n_threads).max(1);
-                let chunk_ref = &chunk;
-
-                let parts: Vec<(Vec<u8>, u64, u32)> = chunk
-                    .records
-                    .par_chunks(group_size)
-                    .map(|slice| -> Result<(Vec<u8>, u64, u32)> {
-                        let mut enc_buf = Vec::with_capacity(512);
-                        let mut out_buf = Vec::with_capacity(slice.len() * 48);
-                        let mut sub_bases = 0u64;
-                        let mut sub_max = 0u32;
-                        for rec in slice {
-                            let (sl, mv) = encode_single_profile_record(
-                                rec,
-                                chunk_ref,
-                                &index,
-                                min_qual,
-                                keep_record_ids,
-                                space64,
-                                space128,
-                                &mut enc_buf,
-                                &mut out_buf,
-                            )?;
-                            sub_bases = sub_bases
-                                .checked_add(sl)
-                                .context("profile total_bases overflow")?;
-                            if mv > sub_max {
-                                sub_max = mv;
-                            }
+                if n_threads <= 1 || n_recs <= 1 {
+                    seq_out_buf.clear();
+                    for rec in &chunk.records {
+                        let (sl, mv) = encode_single_profile_record(
+                            rec,
+                            &chunk,
+                            &index,
+                            min_qual,
+                            keep_record_ids,
+                            space64,
+                            space128,
+                            &mut seq_enc_buf,
+                            &mut seq_out_buf,
+                        )?;
+                        total_bases = total_bases
+                            .checked_add(sl)
+                            .context("profile total_bases overflow")?;
+                        if mv > max_count_observed {
+                            max_count_observed = mv;
                         }
-                        Ok((out_buf, sub_bases, sub_max))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                    }
+                    writer.write_all(&seq_out_buf)?;
+                } else {
+                    let group_size = n_recs.div_ceil(n_threads).max(1);
+                    let chunk_ref = &chunk;
+                    let parts: Vec<(Vec<u8>, u64, u32)> = chunk
+                        .records
+                        .par_chunks(group_size)
+                        .map(|slice| -> Result<(Vec<u8>, u64, u32)> {
+                            let mut enc_buf = Vec::with_capacity(512);
+                            let mut out_buf = Vec::with_capacity(slice.len() * 48);
+                            let mut sub_bases = 0u64;
+                            let mut sub_max = 0u32;
+                            for rec in slice {
+                                let (sl, mv) = encode_single_profile_record(
+                                    rec,
+                                    chunk_ref,
+                                    &index,
+                                    min_qual,
+                                    keep_record_ids,
+                                    space64,
+                                    space128,
+                                    &mut enc_buf,
+                                    &mut out_buf,
+                                )?;
+                                sub_bases = sub_bases
+                                    .checked_add(sl)
+                                    .context("profile total_bases overflow")?;
+                                if mv > sub_max {
+                                    sub_max = mv;
+                                }
+                            }
+                            Ok((out_buf, sub_bases, sub_max))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
 
-                for (out_buf, sub_bases, sub_max) in parts {
-                    writer.write_all(&out_buf)?;
-                    total_bases = total_bases
-                        .checked_add(sub_bases)
-                        .context("profile total_bases overflow")?;
-                    if sub_max > max_count_observed {
-                        max_count_observed = sub_max;
+                    for (out_buf, sub_bases, sub_max) in parts {
+                        writer.write_all(&out_buf)?;
+                        total_bases = total_bases
+                            .checked_add(sub_bases)
+                            .context("profile total_bases overflow")?;
+                        if sub_max > max_count_observed {
+                            max_count_observed = sub_max;
+                        }
                     }
                 }
                 total_sequences += n_recs as u64;
             }
         }
 
+        let prof_saturated = if table_is_grk || total_sequences == 0 {
+            0
+        } else {
+            saturated_counts
+        };
+        let flags: u8 = if prof_saturated > 0 {
+            FLAG_PROF_SATURATED_COUNTS
+        } else {
+            0
+        };
+
         let mut prefix = [0u8; PROF_DIGEST_START];
         prefix[0..8].copy_from_slice(MAGIC_PROF1);
         prefix[8] = k as u8;
+        prefix[9] = modality.as_byte();
+        prefix[10] = flags;
+        // prefix[11] reserved = 0
         prefix[12..16].copy_from_slice(&max_count_observed.to_le_bytes());
         prefix[16..24].copy_from_slice(&total_sequences.to_le_bytes());
         prefix[24..32].copy_from_slice(&total_bases.to_le_bytes());
+        prefix[32..40].copy_from_slice(&prof_saturated.to_le_bytes());
 
         writer.flush()?;
         writer.seek(SeekFrom::Start(0))?;
@@ -2664,6 +3065,7 @@ pub fn count_inputs(inputs: &[PathBuf], cfg: &CountConfig) -> Result<CountSummar
             cfg.min_count
         );
     }
+    ensure!(cfg.max_memory_mb >= 1, "max_memory_mb must be >= 1");
     ensure!(
         cfg.partitions.is_power_of_two() && (16..=1024).contains(&cfg.partitions),
         "partitions must be a power of 2 in 16..=1024, got {}",
@@ -2687,8 +3089,8 @@ pub fn count_inputs(inputs: &[PathBuf], cfg: &CountConfig) -> Result<CountSummar
     if let Some(gr_path) = &cfg.gr_kset_out {
         check_output_extension(gr_path, TableFormat::GrKset)?;
     }
+    check_duplicate_outputs(cfg)?;
 
-    let _sig_guard = SignalGuard::install();
     let spill_parent = cfg.tmp_dir.clone().unwrap_or_else(std::env::temp_dir);
     let _ = cleanup_stale_spill_dirs(&spill_parent);
 
@@ -2734,20 +3136,20 @@ fn resolve_modality(
     }
 }
 
-fn count_inputs_generic<K: KmerKey>(
+fn count_inputs_generic<K: SortableKmerKey>(
     inputs: &[PathBuf],
     cfg: &CountConfig,
     m: usize,
 ) -> Result<CountSummary> {
-    let budget_bytes = cfg.max_memory_mb.max(1).saturating_mul(1024 * 1024);
-    let n_threads = rayon::current_num_threads().max(1);
+    let budget_bytes = cfg.max_memory_mb.saturating_mul(1024 * 1024);
+    let max_workers = effective_workers(cfg.max_memory_mb);
 
     // -----------------------------------------------------------------------
     // Stage 1: Parallel record-aligned ingest & minimizer partitioning
     // -----------------------------------------------------------------------
     let ingest_budget = (budget_bytes / 3).max(256 * 1024);
     let batch_raw_cap = (budget_bytes / 8).clamp(512 * 1024, 32 * 1024 * 1024);
-    let w_ingest = n_threads.min((batch_raw_cap / (256 * 1024)).max(1));
+    let w_ingest = max_workers.min((batch_raw_cap / (256 * 1024)).max(1));
     let chunk_target_bytes = (batch_raw_cap / w_ingest).clamp(256 * 1024, 4 * 1024 * 1024);
 
     let mut store = PartitionStore::new(cfg.partitions, ingest_budget, cfg.tmp_dir.clone());
@@ -2767,7 +3169,6 @@ fn count_inputs_generic<K: KmerKey>(
     for path in inputs {
         let mut reader = ChunkedSeqReader::open(path, cfg.k, next_split_id)?;
         loop {
-            check_cancelled()?;
             let mut filled_chunks = 0usize;
             for ch in chunks.iter_mut().take(w_ingest) {
                 if reader.fill_chunk(ch, chunk_target_bytes)? {
@@ -2836,7 +3237,7 @@ fn count_inputs_generic<K: KmerKey>(
     // -----------------------------------------------------------------------
     // Decide bounded streaming path vs fast in-memory path for Stages 2 & 3
     // -----------------------------------------------------------------------
-    let sort_bytes_per_key = 2 * std::mem::size_of::<K>();
+    let sort_bytes_per_key = K::SORT_BYTES_PER_KEY;
     let max_part_bytes = store.part_total_bytes.iter().copied().max().unwrap_or(0);
     let est_distinct_upper = valid_bases.min(store.total_bytes.saturating_mul(4));
     let est_in_mem_bytes = est_distinct_upper
@@ -2847,20 +3248,14 @@ fn count_inputs_generic<K: KmerKey>(
                 .saturating_mul(sort_bytes_per_key as u64),
         );
     let use_sharded_streaming =
-        store.spill_dir.is_some() || est_in_mem_bytes > (budget_bytes / 2) as u64;
+        store.spill_writer.is_some() || est_in_mem_bytes > (budget_bytes / 2) as u64;
 
     if use_sharded_streaming {
         store.spill_all()?;
-        if store.spill_dir.is_none() {
-            store.spill_dir = Some(SpillDir::create(cfg.tmp_dir.as_deref())?);
-        }
     }
 
-    let spilled_to_disk = store.spill_dir.is_some();
-    let spill_dir = store.spill_dir.take();
-    let spilled_flags = std::mem::take(&mut store.spilled_flags);
-    let mem_buffers = std::mem::take(&mut store.buffers);
-    drop(store);
+    let (stage1_spill_file, part_chunks, mem_buffers) = store.finish()?;
+    let spilled_to_disk = stage1_spill_file.is_some() || use_sharded_streaming;
 
     // -----------------------------------------------------------------------
     // Stage 2: Bounded-concurrency partition counting
@@ -2872,44 +3267,32 @@ fn count_inputs_generic<K: KmerKey>(
     } else {
         (budget_bytes / 2).max(4 * 1024 * 1024)
     };
-    let w_stage2 = if budget_bytes <= 64 * 1024 * 1024 {
-        n_threads.min(2)
+    let w_stage2 = if max_workers <= 1 {
+        1
     } else {
-        n_threads.min((stage2_work_budget / (16 * 1024 * 1024)).max(1))
+        max_workers.min((stage2_work_budget / (16 * 1024 * 1024)).max(1))
     };
     let per_worker_budget = (stage2_work_budget / w_stage2).max(2 * 1024 * 1024);
     let max_keys_per_chunk = (per_worker_budget / sort_bytes_per_key).max(65_536);
     let subrun_mem_cap = (per_worker_budget / 2).max(1024 * 1024);
 
-    let sink: Stage2Sink<'_, K> = if use_sharded_streaming {
+    let sink: Stage2Sink<K> = if use_sharded_streaming {
         Stage2Sink::Sharded(Box::new(Mutex::new(ShardWriterPool::new(
-            spill_dir.as_ref().unwrap(),
+            cfg.tmp_dir.clone(),
             shard_buf_budget,
         ))))
     } else {
         Stage2Sink::InMemory(Mutex::new((0..BUCKETS).map(|_| Vec::new()).collect()))
     };
 
-    type PartitionTask = (usize, Option<PathBuf>, Vec<u8>);
-    let part_tasks: Vec<PartitionTask> = mem_buffers
-        .into_iter()
-        .enumerate()
-        .map(|(p, mem_buf)| {
-            let sp = if spilled_flags[p] {
-                spill_dir.as_ref().map(|d| d.partition_path(p))
-            } else {
-                None
-            };
-            (p, sp, mem_buf)
-        })
-        .collect();
+    type PartitionTask = (Vec<(u64, u64)>, Vec<u8>);
+    let part_tasks: Vec<PartitionTask> = part_chunks.into_iter().zip(mem_buffers).collect();
 
     let combined_stats = if w_stage2 <= 1 {
         let mut worker = Stage2WorkerScratch::<K>::new();
         let mut total_stats = PartitionStats::new();
-        for (p, sp, mem_buf) in part_tasks {
+        for (chunks_p, mem_buf) in part_tasks {
             let st = process_partition_bounded(
-                p,
                 &space,
                 cfg.k,
                 cfg.min_count,
@@ -2917,8 +3300,10 @@ fn count_inputs_generic<K: KmerKey>(
                 cfg.allow_saturation,
                 max_keys_per_chunk,
                 subrun_mem_cap,
-                spill_dir.as_ref(),
-                sp,
+                use_sharded_streaming,
+                cfg.tmp_dir.as_deref(),
+                stage1_spill_file.as_ref(),
+                chunks_p,
                 mem_buf,
                 &mut worker,
                 &sink,
@@ -2927,60 +3312,52 @@ fn count_inputs_generic<K: KmerKey>(
         }
         total_stats
     } else {
+        // Reuse Rayon's existing worker pool with at most `w_stage2` concurrent
+        // tasks rather than spawning separate `std::thread::scope` OS threads
+        // and extra allocator arenas.
         let task_slots: Vec<Mutex<Option<PartitionTask>>> = part_tasks
             .into_iter()
             .map(|t| Mutex::new(Some(t)))
             .collect();
         let next_idx = AtomicUsize::new(0);
-        let worker_results: Vec<Result<PartitionStats>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(w_stage2);
-            for _ in 0..w_stage2 {
-                let slots_ref = &task_slots;
-                let next_ref = &next_idx;
-                let sink_ref = &sink;
-                let spill_ref = spill_dir.as_ref();
-                handles.push(scope.spawn(move || -> Result<PartitionStats> {
-                    let mut worker = Stage2WorkerScratch::<K>::new();
-                    let mut local_stats = PartitionStats::new();
-                    loop {
-                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if idx >= slots_ref.len() {
-                            break;
-                        }
-                        let task = slots_ref[idx]
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .take()
-                            .unwrap();
-                        let (p, sp, mem_buf) = task;
-                        let st = process_partition_bounded(
-                            p,
-                            &space,
-                            cfg.k,
-                            cfg.min_count,
-                            cfg.max_count,
-                            cfg.allow_saturation,
-                            max_keys_per_chunk,
-                            subrun_mem_cap,
-                            spill_ref,
-                            sp,
-                            mem_buf,
-                            &mut worker,
-                            sink_ref,
-                        )?;
-                        local_stats.merge_from(st);
+        let stage1_ref = stage1_spill_file.as_ref();
+        let tmp_ref = cfg.tmp_dir.as_deref();
+        let worker_results: Vec<Result<PartitionStats>> = (0..w_stage2)
+            .into_par_iter()
+            .map(|_| -> Result<PartitionStats> {
+                let mut worker = Stage2WorkerScratch::<K>::new();
+                let mut local_stats = PartitionStats::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= task_slots.len() {
+                        break;
                     }
-                    Ok(local_stats)
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("Stage 2 worker panicked")))
-                })
-                .collect()
-        });
+                    let (chunks_p, mem_buf) = task_slots[idx]
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .take()
+                        .unwrap();
+                    let st = process_partition_bounded(
+                        &space,
+                        cfg.k,
+                        cfg.min_count,
+                        cfg.max_count,
+                        cfg.allow_saturation,
+                        max_keys_per_chunk,
+                        subrun_mem_cap,
+                        use_sharded_streaming,
+                        tmp_ref,
+                        stage1_ref,
+                        chunks_p,
+                        mem_buf,
+                        &mut worker,
+                        &sink,
+                    )?;
+                    local_stats.merge_from(st);
+                }
+                Ok(local_stats)
+            })
+            .collect();
         let mut total_stats = PartitionStats::new();
         for res in worker_results {
             total_stats.merge_from(res?);
@@ -2988,13 +3365,15 @@ fn count_inputs_generic<K: KmerKey>(
         total_stats
     };
 
-    let (shard_written_flags, mut in_mem_buckets) = match sink {
+    // Release Stage 1 anonymous spill file immediately once Stage 2 finishes.
+    drop(stage1_spill_file);
+
+    let (shard_spill, mut in_mem_buckets) = match sink {
         Stage2Sink::Sharded(pool_mtx) => {
-            let mut pool = pool_mtx
+            let pool = pool_mtx
                 .into_inner()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            pool.flush_all()?;
-            (Some(pool.written_flags), None)
+            (Some(pool.finish()?), None)
         }
         Stage2Sink::InMemory(buckets_mtx) => {
             let buckets = buckets_mtx
@@ -3031,8 +3410,9 @@ fn count_inputs_generic<K: KmerKey>(
     // -----------------------------------------------------------------------
     // Stage 3: Stream final .ktab / .grk one super-bucket (4 buckets) at a time
     // -----------------------------------------------------------------------
-    let counts_spill_path = if !cfg.presence_only_out && !presence_only {
-        spill_dir.as_ref().map(|d| d.counts_tmp_path())
+    let spill_counts_tmp_base = if !cfg.presence_only_out && !presence_only && use_sharded_streaming
+    {
+        Some(cfg.tmp_dir.as_deref())
     } else {
         None
     };
@@ -3047,7 +3427,7 @@ fn count_inputs_generic<K: KmerKey>(
             max_count_retained,
             saturated_retained,
             presence_only,
-            counts_spill_path,
+            spill_counts_tmp_base,
         )?)
     } else {
         None
@@ -3085,61 +3465,83 @@ fn count_inputs_generic<K: KmerKey>(
     let entry_bytes = K::WIDTH_BYTES + 4;
 
     for sb in 0..SUPER_BUCKETS {
-        check_cancelled()?;
         let base_bucket = sb * BUCKETS_PER_SUPER;
         let mut sub_buckets: [Vec<(K, u32)>; BUCKETS_PER_SUPER] =
             [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
 
-        if let Some(flags) = shard_written_flags {
-            if flags[sb] {
-                let path = spill_dir.as_ref().unwrap().shard_path(sb);
-                let mut f = File::open(&path)
-                    .with_context(|| format!("read output shard {}", path.display()))?;
-                let mut carry = [0u8; 20];
-                let mut carry_len = 0usize;
-                loop {
-                    let n = f.read(&mut shard_read_buf)?;
-                    if n == 0 {
-                        ensure!(carry_len == 0, "truncated output shard {}", path.display());
-                        break;
-                    }
-                    let mut slice = &shard_read_buf[..n];
-                    if carry_len > 0 {
-                        let need = entry_bytes - carry_len;
-                        let take = need.min(slice.len());
-                        carry[carry_len..carry_len + take].copy_from_slice(&slice[..take]);
-                        carry_len += take;
-                        slice = &slice[take..];
-                        if carry_len == entry_bytes {
-                            let key = decode_le_key::<K>(&carry[..K::WIDTH_BYTES]);
+        if let Some((ref shard_file_opt, ref shard_chunks)) = shard_spill {
+            if let Some(shard_file) = shard_file_opt.as_ref() {
+                for &(chunk_off, chunk_len) in &shard_chunks[sb] {
+                    ensure!(
+                        chunk_len.is_multiple_of(entry_bytes as u64),
+                        "truncated output shard chunk in super-bucket {sb}"
+                    );
+                    let mut pos = chunk_off;
+                    let end = chunk_off + chunk_len;
+                    let mut carry = [0u8; 20];
+                    let mut carry_len = 0usize;
+                    while pos < end {
+                        let take = (end - pos).min(shard_read_buf.len() as u64) as usize;
+                        shard_file
+                            .read_exact_at(&mut shard_read_buf[..take], pos)
+                            .with_context(|| format!("read output shard super-bucket {sb}"))?;
+                        pos += take as u64;
+                        let mut slice = &shard_read_buf[..take];
+                        if carry_len > 0 {
+                            let need = entry_bytes - carry_len;
+                            let fill = need.min(slice.len());
+                            carry[carry_len..carry_len + fill].copy_from_slice(&slice[..fill]);
+                            carry_len += fill;
+                            slice = &slice[fill..];
+                            if carry_len == entry_bytes {
+                                let key = decode_le_key::<K>(&carry[..K::WIDTH_BYTES]);
+                                let count = u32::from_le_bytes(
+                                    carry[K::WIDTH_BYTES..entry_bytes].try_into().unwrap(),
+                                );
+                                let bucket = key.bucket_of(cfg.k, BUCKET_BITS);
+                                let rel = bucket
+                                    .checked_sub(base_bucket)
+                                    .filter(|&r| r < BUCKETS_PER_SUPER)
+                                    .with_context(|| {
+                                        format!(
+                                            "corrupt output shard entry: bucket {bucket} outside super-bucket {sb}"
+                                        )
+                                    })?;
+                                sub_buckets[rel].push((key, count));
+                                carry_len = 0;
+                            }
+                        }
+                        let full_len = (slice.len() / entry_bytes) * entry_bytes;
+                        let mut off = 0usize;
+                        while off < full_len {
+                            let rec = &slice[off..off + entry_bytes];
+                            let key = decode_le_key::<K>(&rec[..K::WIDTH_BYTES]);
                             let count = u32::from_le_bytes(
-                                carry[K::WIDTH_BYTES..entry_bytes].try_into().unwrap(),
+                                rec[K::WIDTH_BYTES..entry_bytes].try_into().unwrap(),
                             );
-                            let rel = key.bucket_of(cfg.k, BUCKET_BITS) - base_bucket;
+                            let bucket = key.bucket_of(cfg.k, BUCKET_BITS);
+                            let rel = bucket
+                                .checked_sub(base_bucket)
+                                .filter(|&r| r < BUCKETS_PER_SUPER)
+                                .with_context(|| {
+                                    format!(
+                                        "corrupt output shard entry: bucket {bucket} outside super-bucket {sb}"
+                                    )
+                                })?;
                             sub_buckets[rel].push((key, count));
-                            carry_len = 0;
+                            off += entry_bytes;
+                        }
+                        let rem = &slice[full_len..];
+                        if !rem.is_empty() {
+                            carry[..rem.len()].copy_from_slice(rem);
+                            carry_len = rem.len();
                         }
                     }
-                    let full_len = (slice.len() / entry_bytes) * entry_bytes;
-                    let mut pos = 0usize;
-                    while pos < full_len {
-                        let rec = &slice[pos..pos + entry_bytes];
-                        let key = decode_le_key::<K>(&rec[..K::WIDTH_BYTES]);
-                        let count = u32::from_le_bytes(
-                            rec[K::WIDTH_BYTES..entry_bytes].try_into().unwrap(),
-                        );
-                        let rel = key.bucket_of(cfg.k, BUCKET_BITS) - base_bucket;
-                        sub_buckets[rel].push((key, count));
-                        pos += entry_bytes;
-                    }
-                    let rem = &slice[full_len..];
-                    if !rem.is_empty() {
-                        carry[..rem.len()].copy_from_slice(rem);
-                        carry_len = rem.len();
-                    }
+                    ensure!(
+                        carry_len == 0,
+                        "truncated output shard chunk in super-bucket {sb}"
+                    );
                 }
-                drop(f);
-                let _ = fs::remove_file(&path);
             }
         } else if let Some(ref mut all_buckets) = in_mem_buckets {
             for r in 0..BUCKETS_PER_SUPER {
@@ -3200,6 +3602,7 @@ fn count_inputs_generic<K: KmerKey>(
         }
     }
 
+    drop(shard_spill);
     drop(in_mem_buckets);
     drop(keys_buf);
     drop(counts_buf);
@@ -3216,7 +3619,6 @@ fn count_inputs_generic<K: KmerKey>(
     if let Some(sg) = sidecar_grk {
         sg.finish()?;
     }
-    drop(spill_dir);
 
     // -----------------------------------------------------------------------
     // Optional indexed parallel streaming .prof.bin pass
@@ -3228,8 +3630,11 @@ fn count_inputs_generic<K: KmerKey>(
             cfg.presence_only_out,
             prof_path,
             cfg.k,
+            modality,
+            saturated_retained,
             cfg.min_qual,
             cfg.keep_record_ids,
+            cfg.max_memory_mb,
             budget_bytes,
         )?;
     }
@@ -3242,7 +3647,7 @@ fn count_inputs_generic<K: KmerKey>(
         masked_bases,
         &usable_lens,
         &raw_lens,
-        modality == InputModality::Reads,
+        saw_fastq,
         cfg.min_qual,
         if distinct_total == 0 {
             0.0
@@ -3278,7 +3683,7 @@ fn count_inputs_generic<K: KmerKey>(
         distinct_retained,
         max_count_retained,
         saturated_counts: saturated_retained,
-        presence_only,
+        presence_only: cfg.presence_only_out || presence_only,
         spilled_to_disk,
         partitions: cfg.partitions,
         minimizer_len: m,
@@ -3342,21 +3747,12 @@ fn finalize_qc(
     }
 }
 
-fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let mut bytes = serde_json::to_vec_pretty(val)?;
-    bytes.push(b'\n');
-    confine::write_atomic(path, &bytes, false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kcount::format::{decode_profile_runs, write_gr_kset, write_ktab};
+    use crate::kcount::format::{
+        decode_profile_runs, encode_profile_runs, read_profiles_verified, write_gr_kset, write_ktab,
+    };
 
     #[test]
     fn len_histogram_matches_sorted_vec_quantiles_and_n50() {
@@ -3380,12 +3776,9 @@ mod tests {
             h.quantile(0.9),
             sorted[(11.0 * 0.9f64).round() as usize] as f64
         );
-        // 25_000 * 2 = 50_000 >= total_bases (48_861) -> N50 is 25_000.
         assert_eq!(total_bases, 48_861);
         assert_eq!(h.n50(total_bases), 25_000);
 
-        // Second case where N50 lands in the second-largest entry (10_000) and
-        // third case where N50 crosses from large down into small (< 4096).
         let mut h2 = LenHistogram::new();
         for &s in &[2_000u64, 5_000, 10_000, 10_000, 15_000] {
             h2.add(s);
@@ -3411,7 +3804,7 @@ mod tests {
     }
 
     #[test]
-    fn count_saturation_refuses_by_default_and_clamps_when_allowed() {
+    fn count_saturation_propagates_through_merge_ktab_and_profile_headers() {
         assert_eq!(
             finalize_u32_count(u32::MAX as u64, false).unwrap(),
             (u32::MAX, false)
@@ -3423,23 +3816,211 @@ mod tests {
             (u32::MAX, true)
         );
 
-        let runs: Vec<Vec<(u64, u64)>> = vec![
-            vec![(10, 3_000_000_000), (20, 5)],
-            vec![(10, 2_000_000_000), (30, 7)],
+        let dir = tempfile::tempdir().unwrap();
+        let k = 11usize;
+        let space = KmerSpace64::new(k);
+        let kmer_str = "ACGTACGTACG";
+        let k1 = space.mix(space.canonical(kmer_str).unwrap());
+        let k2 = space.mix(space.canonical("TTTTTTTTTTT").unwrap());
+        let k3 = space.mix(space.canonical("GGGGGGGGGGG").unwrap());
+        let mut r1 = vec![(k1, 3_000_000_000u64), (k2, 5)];
+        let mut r2 = vec![(k1, 2_000_000_000u64), (k3, 7)];
+        r1.sort_unstable_by_key(|&(key, _)| key);
+        r2.sort_unstable_by_key(|&(key, _)| key);
+
+        // Default (allow_saturation = false) refuses overflowing merge counts.
+        let sink_err: Stage2Sink<u64> =
+            Stage2Sink::InMemory(Mutex::new((0..BUCKETS).map(|_| Vec::new()).collect()));
+        let mut stats_err = PartitionStats::new();
+        let mut emit_err = Vec::new();
+        let mut readers_err = vec![
+            SubRunReader::Mem {
+                data: r1.clone(),
+                pos: 0,
+            },
+            SubRunReader::Mem {
+                data: r2.clone(),
+                pos: 0,
+            },
         ];
-        assert!(merge_counted_runs(&runs, false).is_err());
-        let (merged, sat) = merge_counted_runs(&runs, true).unwrap();
-        assert_eq!(sat, 1);
-        assert_eq!(merged, vec![(10, u32::MAX), (20, 5), (30, 7)]);
+        assert!(
+            merge_subruns_to_sink(
+                &mut readers_err,
+                None,
+                k,
+                1,
+                None,
+                false,
+                &mut stats_err,
+                &mut emit_err,
+                &sink_err,
+            )
+            .is_err()
+        );
+
+        // With allow_saturation = true, `stats.saturated_retained` increments
+        // and propagates to `.ktab` and `.prof.bin` verified headers (kills M05).
+        let sink_ok: Stage2Sink<u64> =
+            Stage2Sink::InMemory(Mutex::new((0..BUCKETS).map(|_| Vec::new()).collect()));
+        let mut stats_ok = PartitionStats::new();
+        let mut emit_ok = Vec::new();
+        let mut readers_ok = vec![
+            SubRunReader::Mem { data: r1, pos: 0 },
+            SubRunReader::Mem { data: r2, pos: 0 },
+        ];
+        merge_subruns_to_sink(
+            &mut readers_ok,
+            None,
+            k,
+            1,
+            None,
+            true,
+            &mut stats_ok,
+            &mut emit_ok,
+            &sink_ok,
+        )
+        .unwrap();
+        assert_eq!(stats_ok.saturated_total, 1);
+        assert_eq!(stats_ok.saturated_retained, 1);
+        assert_eq!(stats_ok.max_obs, u32::MAX);
+        assert_eq!(stats_ok.max_retained, u32::MAX);
+
+        // If `max_count` excludes `u32::MAX`, `saturated_total` counts it while
+        // `saturated_retained` remains 0.
+        let mut stats_filtered = PartitionStats::new();
+        let mut emit_filtered = Vec::new();
+        record_counted_kmer(
+            k1,
+            u32::MAX as u64 + 5,
+            1,
+            Some(100),
+            true,
+            &mut stats_filtered,
+            &mut emit_filtered,
+        )
+        .unwrap();
+        assert_eq!(stats_filtered.saturated_total, 1);
+        assert_eq!(stats_filtered.saturated_retained, 0);
+        assert!(emit_filtered.is_empty());
+
+        // Write verified `.ktab` and `.prof.bin` from the saturated sink and
+        // confirm headers and verified readers report `saturated_counts == 1`.
+        let Stage2Sink::InMemory(buckets_mtx) = sink_ok else {
+            unreachable!();
+        };
+        let mut buckets = buckets_mtx.into_inner().unwrap();
+        let ktab_path = dir.path().join("sat.ktab");
+        let mut kw = StreamingKtabWriter::create(
+            &ktab_path,
+            "sample",
+            k,
+            InputModality::Assembly,
+            1,
+            stats_ok.max_retained,
+            stats_ok.saturated_retained,
+            false,
+            None,
+        )
+        .unwrap();
+        let mut kb = Vec::new();
+        let mut cb = Vec::new();
+        let mut kp = Vec::new();
+        let mut cp = Vec::new();
+        for (b, entries) in buckets.iter_mut().enumerate() {
+            entries.sort_unstable_by_key(|&(key, _)| key);
+            kb.clear();
+            cb.clear();
+            for &(key, c) in entries.iter() {
+                kb.push(key);
+                cb.push(c);
+            }
+            kp.clear();
+            cp.clear();
+            encode_bucket_keys(k, b, &kb, &mut kp);
+            if !cb.is_empty() {
+                encode_bucket_counts(&cb, &mut cp);
+            }
+            kw.write_bucket(b, kb.len() as u32, &kp, &cp).unwrap();
+        }
+        kw.finish().unwrap();
+
+        let kr = KtabReader::open(&ktab_path).unwrap();
+        assert_eq!(kr.saturated_counts, 1);
+        assert_eq!(kr.max_count_observed, u32::MAX);
+        assert_eq!(kr.read_all::<u64>().unwrap().len(), 3);
+
+        let fa_path = dir.path().join("sat.fa");
+        fs::write(&fa_path, format!(">c1\n{kmer_str}\n")).unwrap();
+        let prof_path = dir.path().join("sat.prof.bin");
+        write_profiles_indexed_streaming::<u64>(
+            &[fa_path],
+            &ktab_path,
+            false,
+            &prof_path,
+            k,
+            InputModality::Assembly,
+            stats_ok.saturated_retained,
+            0,
+            false,
+            64,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let (phdr, profs) = read_profiles_verified(&prof_path).unwrap();
+        assert_eq!(phdr.modality, InputModality::Assembly);
+        assert_eq!(phdr.saturated_counts, 1);
+        assert_eq!(phdr.max_count_observed, u32::MAX);
+        assert_eq!(profs.len(), 1);
+        assert_eq!(profs[0].counts, vec![u32::MAX]);
     }
 
     #[test]
-    fn streaming_run_encoder_matches_profile_decoder_roundtrip() {
+    fn stage1_partition_store_spills_during_ingest_when_budget_exceeded() {
+        let dir = tempfile::tempdir().unwrap();
+        let spill_root = dir.path().join("spills");
+        fs::create_dir_all(&spill_root).unwrap();
+
+        let mut store = PartitionStore::new(16, 64 * 1024, Some(spill_root.clone()));
+        let mut worker_bufs = vec![Vec::new(); 16];
+        for b in &mut worker_bufs {
+            b.resize(8 * 1024, 0xab);
+        }
+        // 16 * 8 KiB = 128 KiB >= 64 KiB budget -> must spill during absorb_worker (kills M10).
+        store.absorb_worker(&mut worker_bufs).unwrap();
+        assert_eq!(store.stage1_spill_flushes, 1);
+        assert_eq!(store.buffered_bytes, 0);
+        assert!(store.spill_writer.is_some());
+        assert!(store.part_chunks.iter().all(|c| c.len() == 1));
+        // Open-and-unlinked anonymous spill file leaves zero visible entries in spill_root.
+        assert_eq!(fs::read_dir(&spill_root).unwrap().count(), 0);
+
+        let (file_opt, chunks, mems) = store.finish().unwrap();
+        let file = file_opt.unwrap();
+        assert!(mems.iter().all(Vec::is_empty));
+        let mut check = vec![0u8; 8 * 1024];
+        for p_chunks in &chunks {
+            let (off, len) = p_chunks[0];
+            assert_eq!(len, 8 * 1024);
+            file.read_exact_at(&mut check, off).unwrap();
+            assert!(check.iter().all(|&b| b == 0xab));
+        }
+    }
+
+    #[test]
+    fn streaming_run_encoder_matches_format_encoder_and_bounds_runs_to_256() {
+        let long_const = vec![42u32; 700];
+        let edge_255 = vec![7u32; 255];
+        let edge_256 = vec![7u32; 256];
+        let edge_257 = vec![7u32; 257];
         let cases: &[&[u32]] = &[
             &[],
             &[0],
             &[0, 0, 0, 0],
             &[1, 1, 2, 2, 2, 0, 0, 300, 65_535, 65_536, u32::MAX, 1, 1],
+            &edge_255,
+            &edge_256,
+            &edge_257,
+            &long_const,
         ];
         for &seq in cases {
             let mut enc = Vec::new();
@@ -3449,6 +4030,11 @@ mod tests {
             }
             let max_v = r.finish(&mut enc);
             assert_eq!(max_v, seq.iter().copied().max().unwrap_or(0));
+
+            let mut ref_enc = Vec::new();
+            encode_profile_runs(seq, &mut ref_enc);
+            assert_eq!(enc, ref_enc, "len={}", seq.len());
+
             let dec = decode_profile_runs(&enc, seq.len()).unwrap();
             assert_eq!(dec, seq);
         }
@@ -3486,7 +4072,7 @@ mod tests {
             u32::MAX,
             1,
             false,
-            Some(dir.path().join("counts.tmp")),
+            Some(Some(dir.path())),
         )
         .unwrap();
 
@@ -3528,5 +4114,42 @@ mod tests {
         assert_eq!(parse_spill_dir_pid("grm-kcount-123-"), None);
         assert_eq!(parse_spill_dir_pid("grm-kcount-123-4-5"), None);
         assert_eq!(parse_spill_dir_pid("other-123-0"), None);
+    }
+
+    #[test]
+    fn profile_seq_reader_rejects_mixed_fasta_fastq_and_streams_fasta() {
+        let dir = tempfile::tempdir().unwrap();
+        let mixed = dir.path().join("mixed.fa");
+        fs::write(&mixed, ">c1\nACGTACGT\n@r1\nACGTACGT\n+\nIIIIIIII\n").unwrap();
+        let mut r = ProfileSeqReader::open(&mixed, true, 0).unwrap();
+        let mut chunk = ProfileChunk::default();
+        let err = r.fill_chunk(&mut chunk, 1024).unwrap_err();
+        assert!(format!("{err:#}").contains("mixed FASTA and FASTQ"));
+
+        let fa = dir.path().join("multi.fa");
+        fs::write(&fa, ">c1 desc\r\nACGT\r\nTGCA\r\n>c2\nGGGGCCCC\n>empty\n").unwrap();
+        let mut r2 = ProfileSeqReader::open(&fa, true, 0).unwrap();
+        let mut recs = Vec::new();
+        while r2.fill_chunk(&mut chunk, 4).unwrap() {
+            for rec in &chunk.records {
+                let name = String::from_utf8(
+                    chunk.name_data[rec.name_start..rec.name_start + rec.name_len].to_vec(),
+                )
+                .unwrap();
+                let seq = String::from_utf8(
+                    chunk.seq_data[rec.seq_start..rec.seq_start + rec.seq_len].to_vec(),
+                )
+                .unwrap();
+                recs.push((rec.global_idx, name, seq));
+            }
+        }
+        assert_eq!(
+            recs,
+            vec![
+                (0, "c1".to_string(), "ACGTTGCA".to_string()),
+                (1, "c2".to_string(), "GGGGCCCC".to_string()),
+                (2, "empty".to_string(), String::new()),
+            ]
+        );
     }
 }
