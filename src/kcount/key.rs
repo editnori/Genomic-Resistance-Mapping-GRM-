@@ -152,8 +152,8 @@ impl KmerSpace64 {
 /// Full `u128` k-mer space supporting `k = 5..=64`.
 ///
 /// For `k <= 32`, `mix` and `unmix` match [`KmerSpace64`] bit-for-bit.
-/// For `k = 33..=64`, a 3-round bijective `2k`-bit mixer provides balanced
-/// avalanche across all `2k` bits while preserving exact inversion.
+/// For `k = 33..=64`, applies a 3-round odd-multiply and right-xorshift
+/// bijection across all `2k` bits with exact inversion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KmerSpace128 {
     pub k: usize,
@@ -342,7 +342,6 @@ pub trait KmerKey:
     fn from_u128(v: u128) -> Self;
     fn with_le_bytes<R>(self, f: impl FnOnce(&[u8]) -> R) -> R;
     fn to_hex(self) -> String;
-    fn radix_sort(values: &mut Vec<Self>, scratch: &mut Vec<Self>);
 }
 
 impl KmerKey for u64 {
@@ -418,10 +417,6 @@ impl KmerKey for u64 {
     fn to_hex(self) -> String {
         format!("{self:016x}")
     }
-
-    fn radix_sort(values: &mut Vec<Self>, scratch: &mut Vec<Self>) {
-        crate::kset::radix_sort(values, scratch);
-    }
 }
 
 impl KmerKey for u128 {
@@ -496,45 +491,6 @@ impl KmerKey for u128 {
 
     fn to_hex(self) -> String {
         format!("{self:032x}")
-    }
-
-    fn radix_sort(values: &mut Vec<Self>, scratch: &mut Vec<Self>) {
-        radix_sort_u128(values, scratch);
-    }
-}
-
-/// LSD 8-bit radix sort for `u128`, skipping constant byte positions.
-pub fn radix_sort_u128(values: &mut Vec<u128>, scratch: &mut Vec<u128>) {
-    let n = values.len();
-    if n < 256 {
-        values.sort_unstable();
-        return;
-    }
-    let mut hist = vec![[0usize; 256]; 16];
-    for &v in values.iter() {
-        for (d, h) in hist.iter_mut().enumerate() {
-            h[((v >> (8 * d)) & 0xff) as usize] += 1;
-        }
-    }
-    scratch.clear();
-    scratch.resize(n, 0);
-    for (d, h) in hist.iter().enumerate() {
-        if h.contains(&n) {
-            continue;
-        }
-        let mut offsets = [0usize; 256];
-        let mut running = 0;
-        for (o, &c) in offsets.iter_mut().zip(h.iter()) {
-            *o = running;
-            running += c;
-        }
-        let shift = 8 * d;
-        for &v in values.iter() {
-            let digit = ((v >> shift) & 0xff) as usize;
-            scratch[offsets[digit]] = v;
-            offsets[digit] += 1;
-        }
-        std::mem::swap(values, scratch);
     }
 }
 
@@ -867,16 +823,38 @@ mod tests {
     }
 
     #[test]
-    fn u128_radix_sort_matches_std_sort() {
+    fn u128_for_each_canonical_restarts_window_on_internal_n() {
         let mut rng = ChaCha8Rng::seed_from_u64(404);
-        for n in [0, 17, 255, 256, 5_000] {
-            let mut v: Vec<u128> = (0..n)
-                .map(|_| ((rng.random::<u64>() as u128) << 64) | (rng.random::<u64>() as u128))
-                .collect();
-            let mut want = v.clone();
-            want.sort_unstable();
-            radix_sort_u128(&mut v, &mut Vec::new());
-            assert_eq!(v, want, "n={n}");
+        let rand_bases = |rng: &mut ChaCha8Rng, len: usize| -> Vec<u8> {
+            (0..len).map(|_| b"ACGT"[rng.random_range(0..4)]).collect()
+        };
+        for k in [33usize, 61, 64] {
+            let space = KmerSpace128::new(k);
+            let mut seq = Vec::new();
+            seq.extend_from_slice(&rand_bases(&mut rng, k + 5));
+            seq.push(b'N');
+            seq.extend_from_slice(&rand_bases(&mut rng, k + 4));
+            seq.push(b'n');
+            seq.extend_from_slice(&rand_bases(&mut rng, k - 1));
+            seq.push(b'N');
+            seq.extend_from_slice(&rand_bases(&mut rng, k));
+
+            let mut got = Vec::new();
+            space.for_each_canonical(&seq, |v| got.push(v));
+
+            // Slow reference scan restarting at every non-ACGT byte.
+            let mut want = Vec::new();
+            for chunk in seq.split(|&b| CODE[b as usize] > 3) {
+                if chunk.len() < k {
+                    continue;
+                }
+                for start in 0..=(chunk.len() - k) {
+                    let text = std::str::from_utf8(&chunk[start..start + k]).unwrap();
+                    want.push(space.canonical(text).unwrap());
+                }
+            }
+            assert_eq!(want.len(), 6 + 5 + 1);
+            assert_eq!(got, want, "k={k}: internal N window reset mismatch");
         }
     }
 }

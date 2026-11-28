@@ -427,9 +427,7 @@ pub fn write_spss_from_mixed<K: KmerKey>(
         y.with_le_bytes(|b| fnv.bytes(b));
         raw.push(K::unmix(&space, y));
     }
-    let mut scratch = Vec::new();
-    K::radix_sort(&mut raw, &mut scratch);
-    drop(scratch);
+    raw.par_sort_unstable();
     debug_assert!(raw.windows(2).all(|w| w[0] < w[1]));
 
     finish_archive_from_raw(dst, name, k, modality, &raw, fnv, false, t0)
@@ -537,11 +535,10 @@ pub fn archive_from_fasta(
         fasta::for_each_record(src, |_, seq| {
             space.for_each_canonical(seq, |x| raw.push(x));
         })?;
-        let mut scratch = Vec::new();
-        u64::radix_sort(&mut raw, &mut scratch);
+        raw.par_sort_unstable();
         raw.dedup();
         let mut mixed: Vec<u64> = raw.iter().map(|&x| space.mix(x)).collect();
-        u64::radix_sort(&mut mixed, &mut scratch);
+        mixed.par_sort_unstable();
         let mut fnv = Fnv::new();
         for &y in &mixed {
             y.with_le_bytes(|b| fnv.bytes(b));
@@ -554,11 +551,10 @@ pub fn archive_from_fasta(
         fasta::for_each_record(src, |_, seq| {
             space.for_each_canonical(seq, |x| raw.push(x));
         })?;
-        let mut scratch = Vec::new();
-        u128::radix_sort(&mut raw, &mut scratch);
+        raw.par_sort_unstable();
         raw.dedup();
         let mut mixed: Vec<u128> = raw.iter().map(|&x| space.mix(x)).collect();
-        u128::radix_sort(&mut mixed, &mut scratch);
+        mixed.par_sort_unstable();
         let mut fnv = Fnv::new();
         for &y in &mixed {
             y.with_le_bytes(|b| fnv.bytes(b));
