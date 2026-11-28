@@ -491,6 +491,87 @@ class FailClosedStops(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("exists", se.getvalue())
 
+    def test_corrupted_scores_fail_closed_with_stop_instead_of_left_out(self):
+        # Verify every corrupted numeric/blank score row raises Stop (exit 2, writes nothing),
+        # while legitimate folds_without_breakpoint > 0 blank category counts still succeed.
+        def run_mutated(mutate, suite="stage2"):
+            with tempfile.TemporaryDirectory() as tmp:
+                sdir = write_species(
+                    os.path.join(tmp, "in"),
+                    "synthia_a",
+                    self._sets(),
+                    draw_arms=STAGE2_DRAW_ARMS,
+                    include_twin=False,
+                )
+                spath = os.path.join(sdir, "scores.tsv")
+                with open(spath, encoding="utf-8") as f:
+                    head, rows = tsv(f.read())
+                mutate(rows)
+                with open(spath, "w", encoding="utf-8", newline="\n") as f:
+                    f.write("\t".join(head) + "\n")
+                    for r in rows:
+                        f.write("\t".join(str(r[c]) for c in head) + "\n")
+                out = os.path.join(tmp, "out")
+                so, se = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+                    code = compare.main(["--out", out, "--suite", suite, sdir])
+                files = os.listdir(out) if os.path.isdir(out) else []
+                return code, so.getvalue(), se.getvalue(), files
+
+        bad_cases = [
+            ("neg_folds_undefined", "negative folds_undefined", lambda rs: rs[0].__setitem__("folds_undefined", "-1")),
+            ("neg_ea_exact_n", "negative", lambda rs: rs[0].__setitem__("ea_exact_n", "-5")),
+            ("neg_interval_nll", "negative interval_nll",
+             lambda rs: next(r for r in rs if r["arm"] == "aft").__setitem__("interval_nll", "-0.001000000")),
+            ("category_gt_n", "outside", lambda rs: rs[0].__setitem__("category_count", "999")),
+            ("vme_negative", "outside", lambda rs: rs[0].__setitem__("very_major_count", "-1")),
+            ("blank_ea_exact_count", "blank ea_exact_count",
+             lambda rs: next(r for r in rs if r["arm"] == "aft").__setitem__("ea_exact_count", "")),
+            ("blank_ea_atmost_count", "blank ea_atmost_count",
+             lambda rs: next(r for r in rs if r["arm"] == "aft").__setitem__("ea_atmost_count", "")),
+            ("blank_interval_nll", "blank interval_nll",
+             lambda rs: next(r for r in rs if r["arm"] == "aft").__setitem__("interval_nll", "")),
+            ("blank_interval_nll_n", "blank interval_nll_n",
+             lambda rs: next(r for r in rs if r["arm"] == "aft").__setitem__("interval_nll_n", "")),
+            ("blank_category_with_bp", "blank category_count",
+             lambda rs: next(r for r in rs if r["arm"] == "aft").__setitem__("category_count", "")),
+        ]
+        for label, needle, mutate in bad_cases:
+            code, out_s, err_s, files = run_mutated(mutate)
+            self.assertEqual(code, 2, (label, err_s))
+            self.assertIn(needle, err_s, label)
+            self.assertEqual((out_s, files), ("", []), label)
+
+        # Legitimate no-breakpoint fold: blank category_count with folds_without_breakpoint=1 passes!
+        def no_bp(rs):
+            r = next(r for r in rs if r["arm"] == "aft")
+            r["folds_without_breakpoint"] = "1"
+            r["category_count"] = ""
+            r["category_agreement"] = ""
+
+        code, _, err_s, files = run_mutated(no_bp)
+        self.assertEqual(code, 0, err_s)
+        self.assertIn("pairs.tsv", files)
+
+    def test_invalid_tsv_cell_stops_cleanly_before_writing_any_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = write_species(os.path.join(tmp, "in"), "synthia_a", self._sets())
+            out = os.path.join(tmp, "out")
+            orig_set_row = compare.set_row
+
+            def inject_cr(r, suite):
+                row = orig_set_row(r, suite)
+                row["antibiotic"] = "drug\ra"
+                return row
+
+            so, se = io.StringIO(), io.StringIO()
+            with mock.patch.object(compare, "set_row", side_effect=inject_cr), \
+                 contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+                code = compare.main(["--out", out, "--suite", "all", sdir])
+            self.assertEqual(code, 2)
+            self.assertIn("tab or newline", se.getvalue())
+            self.assertFalse(os.path.exists(out))
+
 
 class EndToEndScoreToCompare(unittest.TestCase):
     def test_score_py_feeds_compare_py_directly(self):

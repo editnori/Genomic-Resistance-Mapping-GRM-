@@ -315,6 +315,63 @@ class ZeroTreeCheck(unittest.TestCase):
         self.assertEqual((code, checks[0]["zero_tree_check"]), (1, "differs"))
         self.assertIsNone(scores)
 
+    def test_zero_tree_rejects_signed_zero_and_one_ulp_difference(self):
+        # Fold 0 has residual_trees == 0. Set aft_amr to +0.0 and amr_plus_k31_resid to -0.0
+        # on row 0; float(-0.0) == float(0.0) is True, but IEEE-754 bits differ!
+        rows = cohort_a()
+        rows[0]["aft_amr"] = 0.0
+        rows[0]["amr_plus_k31_resid"] = 0.0
+        bad_neg_zero = common.result(rows, residual_trees=(0, 2, 0, 3, 0))
+        bad_neg_zero["tested"][0]["amr_plus_k31_resid"] = -0.0
+        code, checks, scores, folds = run([(common.expect_row(), bad_neg_zero)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["nll_check"], checks[0]["zero_tree_check"], checks[0]["ok"]),
+                         (1, "ok", "differs", "no"))
+        self.assertIsNone(scores)
+        self.assertIsNone(folds)
+
+        # 1 ULP difference via math.nextafter on a residual_trees == 0 fold.
+        bad_ulp = common.result(cohort_a(), residual_trees=(0, 2, 0, 3, 0))
+        bad_ulp["tested"][0]["amr_plus_k31_resid"] = math.nextafter(
+            bad_ulp["tested"][0]["aft_amr"], math.inf
+        )
+        code, checks, scores, folds = run([(common.expect_row(), bad_ulp)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["nll_check"], checks[0]["zero_tree_check"], checks[0]["ok"]),
+                         (1, "ok", "differs", "no"))
+        self.assertIsNone(scores)
+        self.assertIsNone(folds)
+
+    def test_zero_tree_rejects_mismatched_base_trees_and_val_nlls(self):
+        # base_trees != aft_amr.trees
+        bad_bt = common.result(cohort_a())
+        bad_bt["folds"][1]["amr_plus_k31_resid"]["base_trees"] += 1
+        code, checks, scores, _ = run([(common.expect_row(), bad_bt)])
+        self.assertEqual((code, checks[0]["zero_tree_check"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+        # base_val_nll != aft_amr.val_nll
+        bad_bvn = common.result(cohort_a())
+        bad_bvn["folds"][1]["amr_plus_k31_resid"]["base_val_nll"] = math.nextafter(0.85, math.inf)
+        code, checks, scores, _ = run([(common.expect_row(), bad_bvn)])
+        self.assertEqual((code, checks[0]["nll_check"], checks[0]["zero_tree_check"]), (1, "ok", "differs"))
+        self.assertIsNone(scores)
+
+        # residual_trees == 0 with val_nll != aft_amr.val_nll
+        bad_rvn = common.result(cohort_a(), residual_trees=(0, 2, 0, 3, 0))
+        bad_rvn["folds"][0]["amr_plus_k31_resid"]["val_nll"] = 0.84
+        code, checks, scores, _ = run([(common.expect_row(), bad_rvn)])
+        self.assertEqual((code, checks[0]["nll_check"], checks[0]["zero_tree_check"]), (1, "ok", "differs"))
+        self.assertIsNone(scores)
+
+    def test_zero_tree_kills_m10_aft_amr_unavailable_while_resid_available(self):
+        # Mutant M10: aft-amr is in arms and marked unavailable while amr-plus-k31-resid stays available.
+        doc = common.result(cohort_a(), arm_unavailable={"aft-amr": "fold 0 failed"})
+        code, checks, scores, folds = run([(common.expect_row(), doc)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["predictions"], checks[0]["nll_check"],
+                          checks[0]["zero_tree_check"], checks[0]["ok"]),
+                         (1, "whole", "ok", "differs", "no"))
+        self.assertIsNone(scores)
+        self.assertIsNone(folds)
+
     def test_zero_tree_not_applicable_without_residual_arm(self):
         arms = ("released", "grouped-holdout", "censored-screen", "aft")
         doc = common.result(cohort_a(), arms=arms)
@@ -337,6 +394,44 @@ class NllAndProgramChecks(unittest.TestCase):
             self.assertEqual(checks[0]["ok"], "no", arm)
             self.assertIsNone(scores, arm)
             self.assertIsNone(folds, arm)
+
+    def test_nll_check_rejects_null_missing_negative_val_nll_base_val_nll_and_bad_lambda(self):
+        # val_nll: None (serde_json NaN/Inf), missing val_nll, negative val_nll
+        for label, mutate in [
+            ("val_nll_null", lambda d: d["folds"][0]["aft"].__setitem__("val_nll", None)),
+            ("val_nll_missing", lambda d: d["folds"][0]["aft"].pop("val_nll")),
+            ("val_nll_neg", lambda d: d["folds"][0]["aft"].__setitem__("val_nll", -0.01)),
+            ("lambda_missing", lambda d: d["folds"][0]["linear_aft_amr"].pop("lambda")),
+            ("lambda_null", lambda d: d["folds"][0]["linear_aft_amr"].__setitem__("lambda", None)),
+            ("lambda_nan", lambda d: d["folds"][0]["linear_aft_amr"].__setitem__("lambda", float("nan"))),
+            ("lambda_zero", lambda d: d["folds"][0]["linear_aft_amr"].__setitem__("lambda", 0.0)),
+            ("lambda_neg", lambda d: d["folds"][0]["linear_aft_amr"].__setitem__("lambda", -0.1)),
+            ("base_val_nll_null", lambda d: d["folds"][0]["amr_plus_k31_resid"].__setitem__("base_val_nll", None)),
+            ("base_val_nll_missing", lambda d: d["folds"][0]["amr_plus_k31_resid"].pop("base_val_nll")),
+            ("base_val_nll_neg", lambda d: d["folds"][0]["amr_plus_k31_resid"].__setitem__("base_val_nll", -1e-6)),
+        ]:
+            doc = common.result(cohort_a())
+            mutate(doc)
+            code, checks, scores, folds = run([(common.expect_row(), doc)], preseed_stale=True)
+            self.assertEqual((code, checks[0]["nll_check"], checks[0]["ok"]), (1, "differs", "no"), label)
+            self.assertIsNone(scores, label)
+            self.assertIsNone(folds, label)
+
+    def test_program_check_requires_all_four_counts_and_rejects_extra_keys(self):
+        for key in score.PROGRAM_REQUIRED_COUNTS:
+            doc = common.result(cohort_a())
+            del doc["program_inputs"][key]
+            code, checks, scores, folds = run([(common.expect_row(), doc)], preseed_stale=True)
+            self.assertEqual((code, checks[0]["program_check"], checks[0]["ok"]), (1, "differs", "no"), key)
+            self.assertIsNone(scores, key)
+            self.assertIsNone(folds, key)
+
+        doc_extra = common.result(cohort_a())
+        doc_extra["program_inputs"]["leaked_gene_names"] = ["SYNTHETIC"]
+        code, checks, scores, folds = run([(common.expect_row(), doc_extra)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["program_check"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+        self.assertIsNone(folds)
 
     def test_nll_check_not_applicable_when_only_non_probabilistic_arms(self):
         arms = ("released", "ordered", "grouped-holdout", "censored-screen")
@@ -466,6 +561,127 @@ class NllAndProgramChecks(unittest.TestCase):
                          (1, "partial", "differs", "no"))
         self.assertIsNone(scores)
         self.assertIsNone(folds)
+
+
+class StrictTypesAndContainers(unittest.TestCase):
+    def test_bool_masquerading_as_int_or_float_rejected_everywhere(self):
+        # Kills mutant M5: every bool below equals the true numeric value under Python ==
+        # (True == 1 == 1.0, False == 0), so only strict bool rejection catches it.
+        cases = [
+            ("pred_released_bool", "predictions", lambda d: d["tested"][0].__setitem__("released", True)),
+            ("pred_ordered_bool", "predictions", lambda d: d["tested"][0].__setitem__("ordered", True)),
+            ("pred_aft_bool", "predictions", lambda d: d["tested"][0].__setitem__("aft", True)),
+            ("pred_median_bool", "predictions", lambda d: d["tested"][4].__setitem__("median", True)),
+            ("sigma_bool", "nll_check", lambda d: d["folds"][0]["aft_amr"].__setitem__("sigma", True)),
+            ("test_exact_bool", "fold_counts", lambda d: d["folds"][0].__setitem__("test_exact", True)),
+            ("test_resistant_bool", "fold_counts", lambda d: d["folds"][0].__setitem__("test_resistant", False)),
+            ("fold_median_bool", "median_check", lambda d: d["folds"][2].__setitem__("median", True)),
+            ("r_above_bool", "fold_counts", lambda d: d["folds"][0]["breakpoint"].__setitem__("r_above", True)),
+            ("breakpoint_empty_dict", "fold_counts", lambda d: d["folds"][0].__setitem__("breakpoint", {})),
+            ("released_trees_bool", "fold_counts", lambda d: d["folds"][0].__setitem__("released_trees", True)),
+            ("grouped_trees_bool", "fold_counts", lambda d: d["folds"][0]["grouped_holdout"].__setitem__("trees", True)),
+            ("resid_trees_bool", "fold_counts", lambda d: d["folds"][0]["amr_plus_k31_resid"].__setitem__("residual_trees", False)),
+            ("holdout_groups_bool", "fold_counts", lambda d: d["folds"][0]["aft"]["holdout"].__setitem__("groups", True)),
+            ("program_collapsed_bool", "program_check",
+             lambda d: d["program_inputs"].__setitem__("program_names_collapsed", True)),
+            ("tables_read_bool", "program_check", lambda d: (
+                d.__setitem__("samples", 1),
+                d["program_inputs"].__setitem__("tables_read", True),
+            )),
+            ("plan_seed_bool", "plan_and_arms", lambda d: d["plan"].__setitem__("seed", True)),
+        ]
+        for label, check_col, mutate in cases:
+            doc = common.result(cohort_a(), r_above=(1, 2, 2, 2, 2))
+            mutate(doc)
+            code, checks, scores, folds = run([(common.expect_row(), doc)], preseed_stale=True)
+            self.assertEqual(code, 1, label)
+            self.assertEqual(checks[0]["ok"], "no", label)
+            self.assertNotIn(checks[0][check_col], ("ok", "equal", "whole"), (label, checks[0][check_col]))
+            self.assertIsNone(scores, label)
+            self.assertIsNone(folds, label)
+
+        # Also test train_exact / train_mic as bool matching exact 1 / 1 on a 2-genome 2-fold cohort.
+        tiny = [
+            R(0, 1, "Exact", False, released=1.0, ordered=1, grouped_holdout=1.0, censored_screen=1.0,
+              aft=1.0, aft_amr=1.0, linear_aft_amr=1.0, amr_plus_k31_resid=1.0),
+            R(1, 2, "Exact", True, released=2.0, ordered=2, grouped_holdout=2.0, censored_screen=2.0,
+              aft=2.0, aft_amr=2.0, linear_aft_amr=2.0, amr_plus_k31_resid=2.0),
+        ]
+        for field in ("train_exact", "train_mic"):
+            doc = common.result(tiny, folds=2, r_above=(1, 1), residual_trees=(0, 0),
+                                sigmas={"aft": (1.0, 1.0), "aft-amr": (1.0, 1.0),
+                                        "linear-aft-amr": (1.0, 1.0), "amr-plus-k31-resid": (1.0, 1.0)},
+                                lambdas=(0.1, 0.1))
+            doc["folds"][0][field] = True  # True == 1, matches true count 1!
+            code, checks, scores, _ = run([(common.expect_row(), doc)])
+            self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (1, "differs", "no"), field)
+            self.assertIsNone(scores, field)
+
+    def test_malformed_containers_and_huge_integers_fail_closed_into_checks_tsv(self):
+        cases = [
+            ("top_level_list", []),
+            ("eval_config_list", lambda d: d.__setitem__("eval_config", [])),
+            ("plan_list", lambda d: d.__setitem__("plan", [])),
+            ("arms_unhashable", lambda d: d.__setitem__("arms", [{}])),
+            ("folds_str", lambda d: d.__setitem__("folds", "bad")),
+            ("tested_non_dict", lambda d: d.__setitem__("tested", [123])),
+            ("program_inputs_list", lambda d: d.__setitem__("program_inputs", [])),
+            ("huge_int_pred", lambda d: d["tested"][0].__setitem__("aft", 10 ** 400)),
+            ("huge_int_sigma", lambda d: d["folds"][0]["aft"].__setitem__("sigma", 10 ** 400)),
+        ]
+        self.assertFalse(score.is_finite_number(10 ** 400))
+        for label, spec in cases:
+            if callable(spec):
+                doc = common.result(cohort_a())
+                spec(doc)
+            else:
+                doc = spec
+            code, checks, scores, folds = run([(common.expect_row(), doc)], preseed_stale=True)
+            self.assertEqual((code, checks[0]["ok"]), (1, "no"), label)
+            self.assertIsNone(scores, label)
+            self.assertIsNone(folds, label)
+
+    def test_empty_input_fingerprint_rejected(self):
+        exp42 = common.expect_row(seed=42, plan="lineage-s42")
+        exp43 = common.expect_row(seed=43, plan="lineage-s43")
+        s42_ok = common.result(cohort_a(), seed=42)
+        s43_empty = common.result(cohort_a(), seed=43, fingerprint="")
+        code, checks, scores, _ = run([(exp42, s42_ok), (exp43, s43_empty)])
+        self.assertEqual((code, checks[1]["fingerprint"], checks[1]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+        # Empty fingerprint on seed-42 must also fail probe confirmation
+        s42_empty = common.result(cohort_a(), seed=42, fingerprint="")
+        probe_doc = common.result(cohort_a(), seed=42, fingerprint="f00d")
+        code, checks, scores, _ = run(
+            [(exp42, s42_empty)],
+            probe={"synthia_coli__drug_a.lineage-s42.mic.json": probe_doc},
+        )
+        self.assertEqual((code, checks[0]["fingerprint"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+    def test_median_check_impossibility_guards(self):
+        # Bool n_mic
+        doc_bool = common.result(cohort_a())
+        doc_bool["n_mic"] = False
+        code, checks, scores, _ = run([(common.expect_row(), doc_bool)])
+        self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+        # sum(test_mic) > n_mic (10 > 5)
+        doc_gt = common.result(cohort_a())
+        doc_gt["n_mic"] = 5
+        code, checks, scores, _ = run([(common.expect_row(), doc_gt)])
+        self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+        # Not unavailable, yet folds is empty
+        doc_empty = common.result(cohort_a())
+        doc_empty["folds"] = []
+        doc_empty["tested"] = []
+        code, checks, scores, _ = run([(common.expect_row(), doc_empty)])
+        self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
 
 
 if __name__ == "__main__":

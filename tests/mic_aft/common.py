@@ -103,12 +103,11 @@ def _holdout(unit, groups, fit_mic, val_mic, fallback=None):
     return out
 
 
-def _screen(candidates=10):
+def _screen(fit_samples=6):
     return {
-        "candidates_in": candidates,
-        "candidates_scored": candidates,
-        "candidates_selected": min(5, candidates),
-        "comparable_pairs": 20,
+        "fit_samples": fit_samples,
+        "comparable_samples": fit_samples,
+        "comparable_pairs": max(0, fit_samples * (fit_samples - 1) // 2),
         "fallback": None,
     }
 
@@ -189,21 +188,21 @@ def result(
                 doc["grouped_holdout"] = {"trees": 6 + f, "candidates": 20, "holdout": hinfo}
             if "censored-screen" in arms and not arm_unavailable.get("censored-screen"):
                 doc["censored_screen"] = {
-                    "trees": 5 + f, "candidates": 20, "holdout": hinfo, "screen": _screen(20),
+                    "trees": 5 + f, "candidates": 20, "holdout": hinfo, "screen": _screen(hinfo["fit_mic"]),
                 }
             if "aft" in arms and not arm_unavailable.get("aft"):
                 s = default_sigmas["aft"][f]
                 doc["aft"] = {
                     "trees": 8 + f, "candidates": 20, "sigma": s,
                     "val_nll": 0.9, "test_nll": mean_nll(mine, "aft", s),
-                    "holdout": hinfo, "screen": _screen(20),
+                    "holdout": hinfo, "screen": _screen(hinfo["fit_mic"]),
                 }
             if "aft-amr" in arms and not arm_unavailable.get("aft-amr"):
                 s = default_sigmas["aft-amr"][f]
                 doc["aft_amr"] = {
                     "trees": 4 + f, "candidates": 9, "sigma": s,
                     "val_nll": 0.85, "test_nll": mean_nll(mine, "aft_amr", s),
-                    "holdout": hinfo, "screen": _screen(9),
+                    "holdout": hinfo, "screen": _screen(hinfo["fit_mic"]),
                 }
             if "linear-aft-amr" in arms and not arm_unavailable.get("linear-aft-amr"):
                 s = default_sigmas["linear-aft-amr"][f]
@@ -230,7 +229,7 @@ def result(
                     "val_nll": 0.85 if rt == 0 else 0.80,
                     "test_nll": mean_nll(mine, "amr_plus_k31_resid", s),
                     "holdout": hinfo,
-                    "base_screen": _screen(9),
+                    "base_screen": _screen(hinfo["fit_mic"]),
                 }
         fold_docs.append(doc)
 

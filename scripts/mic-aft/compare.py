@@ -310,6 +310,7 @@ def read_species(score_dir, suite: str):
             )
         if r["draw"] != ("draw" if seed in DRAW_SEEDS else "twin"):
             raise Stop(f"{scores_path}: {d} {s} seed {seed} {arm} is marked {r['draw']}")
+        validate_score_row(r, f"{scores_path}: {d} {s} seed {seed} {arm}")
         by_set.setdefault((d, s), {})[(seed, arm)] = r
     for (d, s), rows in by_set.items():
         names = {r["antibiotic"] for r in rows.values()}
@@ -353,17 +354,86 @@ def exact_decimal(cell, what):
         raise Stop(f"{what}: {cell!r} is not a finite number") from None
 
 
+def validate_score_row(row, where):
+    """Fail-closed validation of numeric invariants on every scores.tsv row."""
+    for col in ("folds", "folds_scored", "folds_undefined", "folds_without_breakpoint"):
+        val = integer(row[col], where)
+        if val < 0:
+            raise Stop(f"{where}: negative {col}={val}")
+    folds_undef = integer(row["folds_undefined"], where)
+    folds_no_bp = integer(row["folds_without_breakpoint"], where)
+    avail = (not row["unavailable"]) and folds_undef == 0
+    for c_col, n_col in (
+        ("ea_exact_count", "ea_exact_n"),
+        ("ea_all_count", "ea_all_n"),
+        ("ea_atmost_count", "ea_atmost_n"),
+        ("ea_above_count", "ea_above_n"),
+    ):
+        n = integer(row[n_col], where)
+        if n < 0:
+            raise Stop(f"{where}: negative {n_col}={n}")
+        if avail and n > 0:
+            if row[c_col] == "":
+                raise Stop(f"{where}: blank {c_col} with {n_col}={n}")
+            c = integer(row[c_col], where)
+            if c < 0 or c > n:
+                raise Stop(f"{where}: {c_col}={c} outside [0, {n}]")
+    for c_col, n_col in (
+        ("category_count", "category_n"),
+        ("very_major_count", "very_major_n"),
+        ("major_count", "major_n"),
+    ):
+        n = integer(row[n_col], where)
+        if n < 0:
+            raise Stop(f"{where}: negative {n_col}={n}")
+        if avail and n > 0:
+            if row[c_col] == "":
+                if folds_no_bp == 0:
+                    raise Stop(f"{where}: blank {c_col} with {n_col}={n}")
+            else:
+                c = integer(row[c_col], where)
+                if c < 0 or c > n:
+                    raise Stop(f"{where}: {c_col}={c} outside [0, {n}]")
+    if row["arm"] in PROBABILISTIC_ARMS:
+        for nll_col, n_col in (
+            ("interval_nll", "interval_nll_n"),
+            ("interval_nll_exact", "interval_nll_exact_n"),
+            ("interval_nll_atmost", "interval_nll_atmost_n"),
+            ("interval_nll_above", "interval_nll_above_n"),
+        ):
+            if row[n_col] == "":
+                if avail:
+                    raise Stop(f"{where}: blank {n_col} for available probabilistic arm")
+                continue
+            n = integer(row[n_col], where)
+            if n < 0:
+                raise Stop(f"{where}: negative {n_col}={n}")
+            if avail and n > 0:
+                if row[nll_col] == "":
+                    raise Stop(f"{where}: blank {nll_col} with {n_col}={n}")
+                val = exact_decimal(row[nll_col], where)
+                if val < 0:
+                    raise Stop(f"{where}: negative {nll_col}={row[nll_col]}")
+
+
 def draw_fraction(row, count_col, n_col, empty_reason):
     where = f"{row['dataset']} {row['split']} seed {row['seed']} {row['arm']}"
+    folds_undef = integer(row["folds_undefined"], where)
+    if folds_undef < 0:
+        raise Stop(f"{where}: negative folds_undefined={folds_undef}")
     if row["unavailable"]:
+        if row[n_col] != "" and integer(row[n_col], where) < 0:
+            raise Stop(f"{where}: negative {n_col}={row[n_col]}")
         return None, f"unavailable at seed {row['seed']}"
-    if integer(row["folds_undefined"], where) > 0:
+    if folds_undef > 0:
         return None, f"{row['folds_undefined']} fold(s) undefined at seed {row['seed']}"
     n = integer(row[n_col], where)
-    if n <= 0:
+    if n < 0:
+        raise Stop(f"{where}: negative {n_col}={n}")
+    if n == 0:
         return None, f"{empty_reason} at seed {row['seed']}"
     if row[count_col] == "":
-        return None, f"blank {count_col} at seed {row['seed']}"
+        raise Stop(f"{where}: blank {count_col} with {n_col}={n}")
     c = integer(row[count_col], where)
     if c < 0 or c > n:
         raise Stop(f"{where}: {count_col}={c} outside [0, {n}]")
@@ -397,23 +467,30 @@ def arm_nll_value(rows, arm, seeds, nll_col="interval_nll", n_col="interval_nll_
     for seed in seeds:
         row = rows[(seed, arm)]
         where = f"{row['dataset']} {row['split']} seed {seed} {arm}"
+        folds_undef = integer(row["folds_undefined"], where)
+        if folds_undef < 0:
+            raise Stop(f"{where}: negative folds_undefined={folds_undef}")
         if row["unavailable"]:
+            if row[n_col] != "" and integer(row[n_col], where) < 0:
+                raise Stop(f"{where}: negative {n_col}={row[n_col]}")
             why.append(f"unavailable at seed {seed}")
             continue
-        if integer(row["folds_undefined"], where) > 0:
+        if folds_undef > 0:
             why.append(f"{row['folds_undefined']} fold(s) undefined at seed {seed}")
             continue
         if row[n_col] == "":
-            why.append(f"missing {n_col} at seed {seed}")
-            continue
+            raise Stop(f"{where}: blank {n_col} for available probabilistic arm")
         n = integer(row[n_col], where)
-        if n <= 0:
+        if n < 0:
+            raise Stop(f"{where}: negative {n_col}={n}")
+        if n == 0:
             why.append(f"no tested rows for {nll_col} at seed {seed}")
             continue
         if row[nll_col] == "":
-            why.append(f"blank {nll_col} at seed {seed}")
-            continue
+            raise Stop(f"{where}: blank {nll_col} with {n_col}={n}")
         val = exact_decimal(row[nll_col], where)
+        if val < 0:
+            raise Stop(f"{where}: negative {nll_col}={row[nll_col]}")
         values.append(val)
         weighted += val * n
         n_total += n
@@ -428,11 +505,26 @@ def beside_value(rows, arm, seeds, count_col, n_col):
     for seed in seeds:
         row = rows[(seed, arm)]
         where = f"{row['dataset']} {row['split']} seed {seed} {arm}"
-        if row["unavailable"] or integer(row["folds_undefined"], where) > 0:
+        folds_undef = integer(row["folds_undefined"], where)
+        if folds_undef < 0:
+            raise Stop(f"{where}: negative folds_undefined={folds_undef}")
+        folds_no_bp = integer(row["folds_without_breakpoint"], where)
+        if folds_no_bp < 0:
+            raise Stop(f"{where}: negative folds_without_breakpoint={folds_no_bp}")
+        if row["unavailable"] or folds_undef > 0:
             return None, None, None
-        if row[count_col] == "" or integer(row[n_col], where) <= 0:
+        d = integer(row[n_col], where)
+        if d < 0:
+            raise Stop(f"{where}: negative {n_col}={d}")
+        if d == 0:
             return None, None, None
-        c, d = integer(row[count_col], where), integer(row[n_col], where)
+        if row[count_col] == "":
+            if folds_no_bp > 0:
+                return None, None, None
+            raise Stop(f"{where}: blank {count_col} with {n_col}={d}")
+        c = integer(row[count_col], where)
+        if c < 0 or c > d:
+            raise Stop(f"{where}: {count_col}={c} outside [0, {d}]")
         values.append(Fraction(c, d))
         count, n = count + c, n + d
     return sum(values) / len(values), count, n
@@ -509,8 +601,14 @@ def sign_word(x):
 # ---------------------------------------------------------------- aggregation
 
 def one_count(rows, col):
-    vals = sorted({integer(r[col], f"{r['dataset']} {r['split']} {col}") for r in rows.values()})
-    return str(vals[0]) if len(vals) == 1 else f"{vals[0]}-{vals[-1]}"
+    vals = []
+    for r in rows.values():
+        v = integer(r[col], f"{r['dataset']} {r['split']} {col}")
+        if v < 0:
+            raise Stop(f"{r['dataset']} {r['split']} {col}: negative count {v}")
+        vals.append(v)
+    uniq = sorted(set(vals))
+    return str(uniq[0]) if len(uniq) == 1 else f"{uniq[0]}-{uniq[-1]}"
 
 
 def read_sets(by_set, suite: str):
@@ -925,17 +1023,23 @@ def left_out_rows(pairs, nll_pairs):
     return rows
 
 
+def format_tsv(path, columns, rows):
+    lines = ["\t".join(columns)]
+    for r in rows:
+        cells = []
+        for c in columns:
+            text = str(r[c])
+            if any(ch in text for ch in ("\t", "\n", "\r")):
+                raise Stop(f"{path}: cell for {c} contains tab or newline")
+            cells.append(text)
+        lines.append("\t".join(cells))
+    return "\n".join(lines) + "\n"
+
+
 def write_tsv(path, columns, rows):
+    payload = format_tsv(path, columns, rows)
     with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\t".join(columns) + "\n")
-        for r in rows:
-            cells = []
-            for c in columns:
-                text = str(r[c])
-                if any(ch in text for ch in ("\t", "\n", "\r")):
-                    raise Stop(f"{path}: cell for {c} contains tab or newline")
-                cells.append(text)
-            f.write("\t".join(cells) + "\n")
+        f.write(payload)
 
 
 def summary(suite, species, results, by_set, sets, pairs, nll_pairs, censor_rows, beside, left_rows):
@@ -1051,20 +1155,46 @@ def main(argv=None):
         censor_rows = read_censor_summary(sets, args.suite)
         beside = read_beside(sets, args.suite)
         left_rows = left_out_rows(pairs, nll_pairs)
+        outputs = {
+            "datasets.tsv": format_tsv(
+                os.path.join(args.out, "datasets.tsv"),
+                set_columns(args.suite),
+                [set_row(r, args.suite) for r in sets],
+            ),
+            "pairs.tsv": format_tsv(
+                os.path.join(args.out, "pairs.tsv"),
+                PAIR_COLUMNS,
+                [pair_row(r) for r in pairs],
+            ),
+            "nll_pairs.tsv": format_tsv(
+                os.path.join(args.out, "nll_pairs.tsv"),
+                NLL_PAIR_COLUMNS,
+                [nll_pair_row(r) for r in nll_pairs],
+            ),
+            "censor_summary.tsv": format_tsv(
+                os.path.join(args.out, "censor_summary.tsv"),
+                CENSOR_COLUMNS,
+                [censor_row(r) for r in censor_rows],
+            ),
+            "left_out.tsv": format_tsv(
+                os.path.join(args.out, "left_out.tsv"),
+                LEFT_OUT_COLUMNS,
+                left_rows,
+            ),
+            "summary.txt": summary(
+                args.suite, species, results, by_set, sets, pairs,
+                nll_pairs, censor_rows, beside, left_rows,
+            ),
+        }
     except Stop as e:
         print(f"stop: {e}", file=sys.stderr)
         return 2
 
     os.makedirs(args.out, exist_ok=True)
-    write_tsv(os.path.join(args.out, "datasets.tsv"), set_columns(args.suite), [set_row(r, args.suite) for r in sets])
-    write_tsv(os.path.join(args.out, "pairs.tsv"), PAIR_COLUMNS, [pair_row(r) for r in pairs])
-    write_tsv(os.path.join(args.out, "nll_pairs.tsv"), NLL_PAIR_COLUMNS, [nll_pair_row(r) for r in nll_pairs])
-    write_tsv(os.path.join(args.out, "censor_summary.tsv"), CENSOR_COLUMNS, [censor_row(r) for r in censor_rows])
-    write_tsv(os.path.join(args.out, "left_out.tsv"), LEFT_OUT_COLUMNS, left_rows)
-    text = summary(args.suite, species, results, by_set, sets, pairs, nll_pairs, censor_rows, beside, left_rows)
-    with open(os.path.join(args.out, "summary.txt"), "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
-    print(text, end="")
+    for name, payload in outputs.items():
+        with open(os.path.join(args.out, name), "w", encoding="utf-8", newline="\n") as f:
+            f.write(payload)
+    print(outputs["summary.txt"], end="")
     return 0
 
 

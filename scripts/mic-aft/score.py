@@ -49,6 +49,7 @@ import json
 import math
 import os
 import re
+import struct
 import sys
 
 FORMAT = "grm-mic-plan-result-v1"
@@ -86,6 +87,20 @@ AMR_ARMS = frozenset(spec.cli_name for spec in ARM_SPECS if spec.amr)
 VALID_CENSORS = frozenset({"Exact", "AtMost", "Above"})
 VALID_PROGRAM_COLUMNS = frozenset({"symbol", "subclass", "class"})
 VALID_PROGRAM_ROWS = frozenset({"amr", "all"})
+PROGRAM_REQUIRED_COUNTS = (
+    "program_names_seen",
+    "program_names_out_of_range",
+    "program_names_collapsed",
+    "program_rows",
+)
+PROGRAM_ALLOWED_KEYS = frozenset({
+    "column",
+    "rows",
+    "tables_read",
+    "tables_sha256",
+    *PROGRAM_REQUIRED_COUNTS,
+    "catalog_version",
+})
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 NLL_TOL = 1e-9
 
@@ -133,8 +148,32 @@ def is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def is_nonneg_int(value) -> bool:
+    return is_int(value) and value >= 0
+
+
+def is_nonempty_str(value) -> bool:
+    return isinstance(value, str) and bool(value)
+
+
 def is_finite_number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except OverflowError:
+        return False
+
+
+def f64_bits_equal(a, b) -> bool:
+    """Exact IEEE-754 64-bit equality (matching Rust f64::to_bits(), distinguishing -0.0 and +0.0)."""
+    if not (is_finite_number(a) and is_finite_number(b)):
+        return False
+    return struct.pack("!d", float(a)) == struct.pack("!d", float(b))
+
+
+def valid_arm_list(arms) -> bool:
+    return isinstance(arms, list) and all(isinstance(a, str) for a in arms)
 
 
 def rround(x: float) -> int:
@@ -236,16 +275,21 @@ def read_report(release_dir, dataset):
         return None
     with open(path, encoding="utf-8") as f:
         doc = json.load(f)
+    if not isinstance(doc, dict):
+        return None
     return {"eval_config": doc.get("eval_config"), "input_fingerprint": doc.get("input_fingerprint")}
 
 
 def at_release_settings(result, report):
     return (
-        report is not None
-        and report["eval_config"] is not None
-        and bool(report["input_fingerprint"])
-        and result.get("eval_config") == report["eval_config"]
-        and result.get("input_fingerprint") == report["input_fingerprint"]
+        isinstance(result, dict)
+        and report is not None
+        and isinstance(report.get("eval_config"), dict)
+        and is_nonempty_str(report.get("input_fingerprint"))
+        and isinstance(result.get("eval_config"), dict)
+        and is_nonempty_str(result.get("input_fingerprint"))
+        and result["eval_config"] == report["eval_config"]
+        and result["input_fingerprint"] == report["input_fingerprint"]
     )
 
 
@@ -258,7 +302,7 @@ def probe_confirms(result, report, probe_dir, dataset):
     """`result`, the run's seed-42 lineage result, read the release's inputs
     but the dataset breakpoint: its probe holds the release's settings and
     fingerprint and is the same result otherwise."""
-    if not probe_dir or report is None:
+    if not probe_dir or report is None or not isinstance(result, dict):
         return False
     path = os.path.join(probe_dir, f"{dataset}.lineage-s42.mic.json")
     if not os.path.isfile(path):
@@ -266,9 +310,12 @@ def probe_confirms(result, report, probe_dir, dataset):
     with open(path, encoding="utf-8") as f:
         probe = json.load(f)
     return (
-        at_release_settings(probe, report)
-        and result.get("eval_config") == report["eval_config"]
-        and result.get("input_fingerprint") != report["input_fingerprint"]
+        isinstance(probe, dict)
+        and at_release_settings(probe, report)
+        and isinstance(result.get("eval_config"), dict)
+        and result["eval_config"] == report["eval_config"]
+        and is_nonempty_str(result.get("input_fingerprint"))
+        and result["input_fingerprint"] != report["input_fingerprint"]
         and strip(probe) == strip(result)
     )
 
@@ -276,6 +323,8 @@ def probe_confirms(result, report, probe_dir, dataset):
 def cohort(result):
     """What a result reads of its dataset apart from the plan: its counts and
     each tested genome's MIC, censor and call, in sample order."""
+    if not isinstance(result, dict):
+        return None
     tested = result.get("tested")
     if not isinstance(tested, list):
         return None
@@ -287,7 +336,7 @@ def cohort(result):
 
 
 def but_seed(cfg):
-    return {k: v for k, v in (cfg or {}).items() if k != "seed"}
+    return {k: v for k, v in cfg.items() if k != "seed"}
 
 
 def fingerprint_check(result, exp, report, anchor, rebuilt=None):
@@ -295,20 +344,25 @@ def fingerprint_check(result, exp, report, anchor, rebuilt=None):
     at 42', 'differs' or 'no report'."""
     if report is None:
         return "no report"
-    if result.get("eval_config") == report["eval_config"]:
+    cfg = result.get("eval_config")
+    rep_cfg = report.get("eval_config")
+    fp = result.get("input_fingerprint")
+    if not (isinstance(cfg, dict) and isinstance(rep_cfg, dict) and is_nonempty_str(fp)):
+        return "differs"
+    if cfg == rep_cfg:
         if at_release_settings(result, report):
             return "equal"
-        if rebuilt is not None and result.get("input_fingerprint") == rebuilt:
+        if rebuilt is not None and fp == rebuilt:
             return "equal with the release's breakpoint"
         return "differs"
-    cfg = result.get("eval_config") or {}
+    seed_val = cfg.get("seed")
     if (
         exp["split"] == "lineage"
         and anchor is not None
-        and report["eval_config"] is not None
-        and but_seed(cfg) == but_seed(report["eval_config"])
-        and str(cfg.get("seed")) == exp["seed"]
-        and result.get("input_fingerprint") not in (None, report["input_fingerprint"], rebuilt)
+        and but_seed(cfg) == but_seed(rep_cfg)
+        and is_int(seed_val)
+        and str(seed_val) == exp["seed"]
+        and fp not in (report["input_fingerprint"], rebuilt)
         and (c := cohort(result)) is not None
         and c == cohort(anchor)
     ):
@@ -330,19 +384,78 @@ def plan_matches(result, exp):
     if exp_arms is None:
         return False
     res_arms = result.get("arms")
-    if not isinstance(res_arms, list) or len(res_arms) != len(set(res_arms)):
+    if not valid_arm_list(res_arms):
         return False
-    if not all(isinstance(a, str) and a in FITTABLE_ARMS for a in res_arms):
+    if len(res_arms) != len(set(res_arms)) or not all(a in FITTABLE_ARMS for a in res_arms):
         return False
-    plan = result.get("plan") or {}
+    plan = result.get("plan")
+    if not isinstance(plan, dict):
+        return False
     if exp["split"] == "lineage":
-        ok = plan.get("kind") == "lineage" and exp["plan"] == f"lineage-s{plan.get('seed')}"
-        ok = ok and str(plan.get("seed")) == exp["seed"]
+        plan_seed = plan.get("seed")
+        ok = (
+            plan.get("kind") == "lineage"
+            and is_int(plan_seed)
+            and exp["plan"] == f"lineage-s{plan_seed}"
+            and str(plan_seed) == exp["seed"]
+        )
     elif exp["split"] == "study":
-        ok = plan.get("kind") == "fold-file" and plan.get("scheme") == exp["plan"]
+        ok = (
+            plan.get("kind") == "fold-file"
+            and isinstance(plan.get("scheme"), str)
+            and plan["scheme"] == exp["plan"]
+        )
     else:
         return False
     return ok and sorted(res_arms) == sorted(exp_arms)
+
+
+def _valid_holdout(holdout) -> bool:
+    if not isinstance(holdout, dict):
+        return False
+    if not isinstance(holdout.get("unit"), str):
+        return False
+    if not is_nonneg_int(holdout.get("groups")):
+        return False
+    fb = holdout.get("fallback")
+    if fb is not None and not isinstance(fb, str):
+        return False
+    return True
+
+
+def _valid_fold_metadata(fold: dict) -> bool:
+    bp = fold.get("breakpoint")
+    if bp is not None and (not isinstance(bp, dict) or not is_int(bp.get("r_above"))):
+        return False
+    rel_trees = fold.get("released_trees")
+    if rel_trees is not None and not is_nonneg_int(rel_trees):
+        return False
+    ordered = fold.get("ordered")
+    if ordered is not None and not isinstance(ordered, dict):
+        return False
+    for key in ("grouped_holdout", "censored_screen", "aft", "aft_amr"):
+        arm_fold = fold.get(key)
+        if arm_fold is not None:
+            if (
+                not isinstance(arm_fold, dict)
+                or not is_nonneg_int(arm_fold.get("trees"))
+                or not _valid_holdout(arm_fold.get("holdout"))
+            ):
+                return False
+    lin_fold = fold.get("linear_aft_amr")
+    if lin_fold is not None:
+        if not isinstance(lin_fold, dict) or not _valid_holdout(lin_fold.get("holdout")):
+            return False
+    res_fold = fold.get("amr_plus_k31_resid")
+    if res_fold is not None:
+        if (
+            not isinstance(res_fold, dict)
+            or not is_nonneg_int(res_fold.get("base_trees"))
+            or not is_nonneg_int(res_fold.get("residual_trees"))
+            or not _valid_holdout(res_fold.get("holdout"))
+        ):
+            return False
+    return True
 
 
 def fold_counts_equal(result):
@@ -361,12 +474,19 @@ def fold_counts_equal(result):
     for f, fold in enumerate(folds):
         if not isinstance(fold, dict):
             return False
+        test_mic = fold.get("test_mic")
+        test_exact = fold.get("test_exact")
+        test_resistant = fold.get("test_resistant")
+        if not (is_nonneg_int(test_mic) and is_nonneg_int(test_exact) and is_nonneg_int(test_resistant)):
+            return False
         mine = [r for r in rows if r["fold"] == f]
         if (
-            fold.get("test_mic") != len(mine)
-            or fold.get("test_exact") != sum(1 for r in mine if r["censor"] == "Exact")
-            or fold.get("test_resistant") != sum(1 for r in mine if r["resistant"])
+            test_mic != len(mine)
+            or test_exact != sum(1 for r in mine if r["censor"] == "Exact")
+            or test_resistant != sum(1 for r in mine if r["resistant"])
         ):
+            return False
+        if not _valid_fold_metadata(fold):
             return False
     return True
 
@@ -374,21 +494,45 @@ def fold_counts_equal(result):
 def median_check(result):
     """'equal', 'differs' or 'not possible': each fold's training median
     against micbase's B2 on the other folds' tested exact MICs."""
-    rows, folds = result.get("tested") or [], result.get("folds") or []
-    if result.get("unavailable") or not folds:
+    rows, folds = result.get("tested"), result.get("folds")
+    if not isinstance(rows, list) or not isinstance(folds, list):
+        return "differs"
+    if result.get("unavailable"):
         return "not possible"
-    if sum(f["test_mic"] for f in folds) != result.get("n_mic"):
+    if not folds:
+        return "differs"
+    n_mic = result.get("n_mic")
+    if not is_nonneg_int(n_mic):
+        return "differs"
+    total_test_mic = sum(f["test_mic"] for f in folds)
+    if total_test_mic > n_mic:
+        return "differs"
+    if total_test_mic != n_mic:
         return "not possible"
     for f, fold in enumerate(folds):
+        train_exact = fold.get("train_exact")
+        train_mic = fold.get("train_mic")
+        if not (is_nonneg_int(train_exact) and is_nonneg_int(train_mic)):
+            return "differs"
         train = [r["log2"] for r in rows if r["fold"] != f and r["censor"] == "Exact"]
-        if fold.get("train_exact") != len(train) or fold.get("train_mic") != sum(1 for r in rows if r["fold"] != f):
+        if train_exact != len(train) or train_mic != sum(1 for r in rows if r["fold"] != f):
             return "differs"
         want = lower_median(train) if fold["test_mic"] > 0 else None
-        if fold.get("median") != want:
+        fold_med = fold.get("median")
+        if want is None:
+            if fold_med is not None:
+                return "differs"
+        elif not is_int(fold_med) or fold_med != want:
             return "differs"
         mine = [r for r in rows if r["fold"] == f]
-        if result.get("median_unavailable") is None and any(r.get("median") != fold.get("median") for r in mine):
-            return "differs"
+        if result.get("median_unavailable") is None:
+            for r in mine:
+                r_med = r.get("median")
+                if want is None:
+                    if r_med is not None:
+                        return "differs"
+                elif not is_int(r_med) or r_med != want:
+                    return "differs"
     return "equal"
 
 
@@ -407,8 +551,13 @@ def valid_prediction(arm: str, value) -> bool:
 def predictions_whole(result):
     """Every available requested arm predicts every tested row with a valid
     finite value, and every unavailable or unrequested arm predicts none."""
-    res_arms = set(result.get("arms") or [])
-    rows = result.get("tested") or []
+    raw_arms = result.get("arms")
+    if not valid_arm_list(raw_arms):
+        return False
+    res_arms = set(raw_arms)
+    rows = result.get("tested")
+    if not isinstance(rows, list):
+        return False
     for spec in ARM_SPECS:
         in_run = spec.cli_name == "median" or spec.cli_name in res_arms
         vals = [r.get(spec.json_key) for r in rows]
@@ -422,17 +571,24 @@ def predictions_whole(result):
 
 
 def zero_tree_check(result):
-    """Verify frozen Stage-1 scale and exact zero-tree equality for amr-plus-k31-resid."""
-    res_arms = set(result.get("arms") or [])
+    """Verify frozen Stage-1 scale and exact IEEE-754 bit-level zero-tree equality for amr-plus-k31-resid."""
+    raw_arms = result.get("arms")
+    if not valid_arm_list(raw_arms):
+        return "differs"
+    res_arms = set(raw_arms)
     if "amr-plus-k31-resid" not in res_arms or arm_unavailable(result, "amr-plus-k31-resid"):
         return "not applicable"
     has_aft_amr = "aft-amr" in res_arms
     if has_aft_amr and arm_unavailable(result, "aft-amr"):
         return "differs"
-    rows = result.get("tested") or []
-    folds = result.get("folds") or []
+    rows = result.get("tested")
+    folds = result.get("folds")
+    if not isinstance(rows, list) or not isinstance(folds, list):
+        return "differs"
     for f, fold in enumerate(folds):
-        if fold.get("test_mic", 0) <= 0:
+        if not isinstance(fold, dict) or not is_nonneg_int(fold.get("test_mic")):
+            return "differs"
+        if fold["test_mic"] == 0:
             continue
         res_fold = fold.get("amr_plus_k31_resid")
         if not isinstance(res_fold, dict):
@@ -443,7 +599,15 @@ def zero_tree_check(result):
         if not is_finite_number(sigma) or float(sigma) <= 0.0:
             return "differs"
         resid_trees = res_fold.get("residual_trees")
-        if not is_int(resid_trees) or resid_trees < 0:
+        base_trees = res_fold.get("base_trees")
+        if not (is_nonneg_int(resid_trees) and is_nonneg_int(base_trees)):
+            return "differs"
+        res_base_val = res_fold.get("base_val_nll")
+        res_val = res_fold.get("val_nll")
+        if not (
+            is_finite_number(res_base_val) and float(res_base_val) >= 0.0
+            and is_finite_number(res_val) and float(res_val) >= 0.0
+        ):
             return "differs"
         if has_aft_amr:
             base_fold = fold.get("aft_amr")
@@ -452,31 +616,43 @@ def zero_tree_check(result):
             base_sigma = base_fold.get("sigma")
             if not is_finite_number(base_sigma) or float(base_sigma) <= 0.0:
                 return "differs"
-            if float(sigma) != float(base_sigma):
+            if not f64_bits_equal(sigma, base_sigma):
+                return "differs"
+            if not is_nonneg_int(base_fold.get("trees")) or base_trees != base_fold["trees"]:
+                return "differs"
+            base_val = base_fold.get("val_nll")
+            if not (is_finite_number(base_val) and float(base_val) >= 0.0):
+                return "differs"
+            if not f64_bits_equal(res_base_val, base_val):
                 return "differs"
             if resid_trees == 0:
+                if not f64_bits_equal(res_val, base_val):
+                    return "differs"
                 mine = [r for r in rows if r["fold"] == f]
                 for r in mine:
                     p_resid = r.get("amr_plus_k31_resid")
                     p_base = r.get("aft_amr")
-                    if not (is_finite_number(p_resid) and is_finite_number(p_base)):
-                        return "differs"
-                    if float(p_resid) != float(p_base):
+                    if not f64_bits_equal(p_resid, p_base):
                         return "differs"
     return "ok"
 
 
 def nll_check(result):
     """Independently recompute held-out interval NLL for every available probabilistic arm."""
-    res_arms = set(result.get("arms") or [])
+    raw_arms = result.get("arms")
+    if not valid_arm_list(raw_arms):
+        return "differs"
+    res_arms = set(raw_arms)
     active = [
         spec for spec in ARM_SPECS
         if spec.probabilistic and spec.cli_name in res_arms and not arm_unavailable(result, spec.cli_name)
     ]
     if not active:
         return "not applicable"
-    rows = result.get("tested") or []
-    folds = result.get("folds") or []
+    rows = result.get("tested")
+    folds = result.get("folds")
+    if not isinstance(rows, list) or not isinstance(folds, list):
+        return "differs"
     for spec in active:
         for f, fold in enumerate(folds):
             if fold.get("test_mic", 0) <= 0:
@@ -486,10 +662,21 @@ def nll_check(result):
                 return "differs"
             sigma = arm_fold.get("sigma")
             reported = arm_fold.get("test_nll")
-            if not (is_finite_number(sigma) and float(sigma) > 0.0 and is_finite_number(reported)):
+            val_nll = arm_fold.get("val_nll")
+            if not (
+                is_finite_number(sigma) and float(sigma) > 0.0
+                and is_finite_number(reported) and float(reported) >= 0.0
+                and is_finite_number(val_nll) and float(val_nll) >= 0.0
+            ):
                 return "differs"
-            if "val_nll" in arm_fold and arm_fold["val_nll"] is not None and not is_finite_number(arm_fold["val_nll"]):
-                return "differs"
+            if spec.cli_name == "linear-aft-amr":
+                lam = arm_fold.get("lambda")
+                if not (is_finite_number(lam) and float(lam) > 0.0):
+                    return "differs"
+            if spec.cli_name == "amr-plus-k31-resid":
+                base_val_nll = arm_fold.get("base_val_nll")
+                if not (is_finite_number(base_val_nll) and float(base_val_nll) >= 0.0):
+                    return "differs"
             mine = [r for r in rows if r["fold"] == f]
             if not mine:
                 return "differs"
@@ -513,12 +700,15 @@ def nll_check(result):
 
 def program_check(result, exp):
     """Validate program_inputs provenance whenever any AMR arm is listed in arms."""
-    res_arms = set(result.get("arms") or [])
+    raw_arms = result.get("arms")
+    res_arms = set(raw_arms) if valid_arm_list(raw_arms) else set()
     exp_arms = set(parse_exp_arms(exp["arms"]) or [])
     if not ((res_arms | exp_arms) & AMR_ARMS):
         return "not applicable"
     pi = result.get("program_inputs")
     if not isinstance(pi, dict):
+        return "differs"
+    if not set(pi.keys()).issubset(PROGRAM_ALLOWED_KEYS):
         return "differs"
     if pi.get("column") not in VALID_PROGRAM_COLUMNS:
         return "differs"
@@ -526,16 +716,13 @@ def program_check(result, exp):
         return "differs"
     tables_read = pi.get("tables_read")
     samples = result.get("samples")
-    if not (is_int(tables_read) and is_int(samples) and tables_read >= 0 and tables_read == samples):
+    if not (is_nonneg_int(tables_read) and is_nonneg_int(samples) and tables_read == samples):
         return "differs"
     sha = pi.get("tables_sha256")
     if not (isinstance(sha, str) and SHA256_RE.fullmatch(sha)):
         return "differs"
-    for count_key in (
-        "program_names_seen", "program_names_out_of_range",
-        "program_names_collapsed", "program_rows",
-    ):
-        if count_key in pi and (not is_int(pi[count_key]) or pi[count_key] < 0):
+    for count_key in PROGRAM_REQUIRED_COUNTS:
+        if count_key not in pi or not is_nonneg_int(pi[count_key]):
             return "differs"
     if "catalog_version" in pi and pi["catalog_version"] is not None:
         if not isinstance(pi["catalog_version"], str) or not pi["catalog_version"].strip():
@@ -738,10 +925,14 @@ def check_one(exp, results_dir, release_dir, anchors, rebuilt):
         result = json.load(f)
     row["format"] = "ok" if (
         isinstance(result, dict)
-        and result.get("format") == FORMAT
-        and result.get("evaluation_revision") == REVISION
-        and result.get("id") == exp["dataset"]
-        and result.get("species_slug") == exp["species_slug"]
+        and isinstance(result.get("format"), str)
+        and result["format"] == FORMAT
+        and is_int(result.get("evaluation_revision"))
+        and result["evaluation_revision"] == REVISION
+        and isinstance(result.get("id"), str)
+        and result["id"] == exp["dataset"]
+        and isinstance(result.get("species_slug"), str)
+        and result["species_slug"] == exp["species_slug"]
     ) else "differs"
     if not isinstance(result, dict):
         row["ok"] = "no"
