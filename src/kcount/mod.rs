@@ -15,12 +15,12 @@ pub mod key;
 use crate::confine;
 use crate::fnv::Fnv;
 use crate::kcount::format::{
-    AnyTableReader, DEFAULT_SAMPLE_NAME, InputModality, MAGIC_PROF1, TableFormat, convert_to_gr,
-    convert_to_ktab, convert_to_v1, detect_format, hex_bytes, read_profile_header,
-    read_profiles_verified,
+    AnyTableReader, DEFAULT_SAMPLE_NAME, InputModality, MAGIC_PROF1, MAX_COUNT, TableFormat,
+    convert_to_gr, convert_to_ktab, convert_to_v1, detect_format, hex_bytes, read_grk_header,
+    read_ktab_header, read_profile_header, read_profiles_verified,
 };
 use crate::kcount::key::{KmerKey, MAX_K_U64};
-use crate::kset::BUCKETS;
+use crate::kset::{BUCKETS, KsetReader};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand, ValueEnum};
 use ring::digest::{Context as Sha256Context, SHA256};
@@ -238,14 +238,14 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
                 file_bytes,
                 k: hdr.k,
                 sample: None,
-                modality: None,
+                modality: Some(hdr.modality),
                 n_kmers: None,
                 bytes_per_kmer: None,
                 total_bases: Some(total_bases),
                 n_sequences: Some(profs.len()),
                 presence_only: None,
                 max_count_observed: Some(max_obs),
-                saturated_counts: None,
+                saturated_counts: Some(hdr.saturated_counts),
                 verified: true,
                 header_sha256: Some(hex_bytes(&hdr.digest_sha256)),
                 fnv64: None,
@@ -260,14 +260,14 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
             file_bytes,
             k: hdr.k,
             sample: None,
-            modality: None,
+            modality: Some(hdr.modality),
             n_kmers: None,
             bytes_per_kmer: None,
             total_bases: Some(hdr.total_bases),
             n_sequences: Some(n_seq),
             presence_only: None,
             max_count_observed: Some(hdr.max_count_observed),
-            saturated_counts: None,
+            saturated_counts: Some(hdr.saturated_counts),
             verified: false,
             header_sha256: Some(hex_bytes(&hdr.digest_sha256)),
             fnv64: None,
@@ -276,30 +276,93 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
         });
     }
 
-    let reader = AnyTableReader::open(path)?;
-    let fmt_str = match reader.format() {
+    struct TableMeta {
+        format: TableFormat,
+        k: usize,
+        sample: String,
+        modality: Option<InputModality>,
+        n_kmers: u64,
+        ktab_counts: Option<(bool, u32, u64)>,
+        digest_sha256: Option<[u8; 32]>,
+    }
+
+    let (meta, reader) = if !verify && sketch.is_none() {
+        let meta = match detect_format(path)? {
+            TableFormat::KsetV1 => {
+                let r = KsetReader::open(path)?;
+                TableMeta {
+                    format: TableFormat::KsetV1,
+                    k: r.k,
+                    sample: r.name,
+                    modality: None,
+                    n_kmers: r.n_kmers,
+                    ktab_counts: None,
+                    digest_sha256: None,
+                }
+            }
+            TableFormat::GrKset => {
+                let h = read_grk_header(path)?;
+                TableMeta {
+                    format: TableFormat::GrKset,
+                    k: h.k,
+                    sample: h.name,
+                    modality: Some(h.modality),
+                    n_kmers: h.n_kmers,
+                    ktab_counts: None,
+                    digest_sha256: Some(h.digest_sha256),
+                }
+            }
+            TableFormat::Ktab => {
+                let h = read_ktab_header(path)?;
+                TableMeta {
+                    format: TableFormat::Ktab,
+                    k: h.k,
+                    sample: h.name,
+                    modality: Some(h.modality),
+                    n_kmers: h.n_kmers,
+                    ktab_counts: Some((h.presence_only, h.max_count_observed, h.saturated_counts)),
+                    digest_sha256: Some(h.digest_sha256),
+                }
+            }
+        };
+        (meta, None)
+    } else {
+        let reader = AnyTableReader::open(path)?;
+        let ktab_counts = match &reader {
+            AnyTableReader::V1(_) | AnyTableReader::Gr(_) => None,
+            AnyTableReader::Tab(r) => {
+                Some((r.presence_only, r.max_count_observed, r.saturated_counts))
+            }
+        };
+        let meta = TableMeta {
+            format: reader.format(),
+            k: reader.k(),
+            sample: reader.name().to_string(),
+            modality: reader.modality(),
+            n_kmers: reader.n_kmers(),
+            ktab_counts,
+            digest_sha256: reader.digest_sha256(),
+        };
+        (meta, Some(reader))
+    };
+
+    let fmt_str = match meta.format {
         TableFormat::KsetV1 => "kset-v1 (GRMKSET1)",
         TableFormat::GrKset => "gr-kset (GRMKGR1)",
         TableFormat::Ktab => "ktab (GRMKTB1)",
     };
-    let n_kmers = reader.n_kmers();
-    let (presence_only, max_obs, saturated_counts) = match &reader {
-        AnyTableReader::V1(_) | AnyTableReader::Gr(_) => {
-            (Some(true), Some(if n_kmers == 0 { 0 } else { 1 }), None)
-        }
-        AnyTableReader::Tab(r) => (
-            Some(r.presence_only),
-            Some(r.max_count_observed),
-            Some(r.saturated_counts),
-        ),
+    let n_kmers = meta.n_kmers;
+    let (presence_only, max_obs, saturated_counts) = match meta.ktab_counts {
+        None => (Some(true), Some(if n_kmers == 0 { 0 } else { 1 }), None),
+        Some((po, max_c, sat)) => (Some(po), Some(max_c), Some(sat)),
     };
     let bpk = if n_kmers == 0 {
         0.0
     } else {
         file_bytes as f64 / n_kmers as f64
     };
-    let sketch_hex = match sketch {
-        Some(s) => {
+    let sketch_hex = match (sketch, reader.as_ref()) {
+        (Some(s), Some(reader)) => {
             if reader.k() <= MAX_K_U64 {
                 Some(
                     reader
@@ -318,14 +381,15 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
                 )
             }
         }
-        None => None,
+        _ => None,
     };
     let (verified, fnv64, keys_sha256) = if verify {
+        let reader = reader.as_ref().context("verified reader missing")?;
         let digest_matched = reader.verify_integrity()?;
         let (f, s) = if reader.k() <= MAX_K_U64 {
-            verify_table_digests::<u64>(&reader)?
+            verify_table_digests::<u64>(reader)?
         } else {
-            verify_table_digests::<u128>(&reader)?
+            verify_table_digests::<u128>(reader)?
         };
         (digest_matched, Some(f), Some(s))
     } else {
@@ -334,9 +398,9 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
     Ok(InspectReport {
         format: fmt_str.to_string(),
         file_bytes,
-        k: reader.k(),
-        sample: Some(reader.name().to_string()),
-        modality: reader.modality(),
+        k: meta.k,
+        sample: Some(meta.sample),
+        modality: meta.modality,
         n_kmers: Some(n_kmers),
         bytes_per_kmer: Some(bpk),
         total_bases: None,
@@ -345,7 +409,7 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
         max_count_observed: max_obs,
         saturated_counts,
         verified,
-        header_sha256: reader.digest_sha256().map(|d| hex_bytes(&d)),
+        header_sha256: meta.digest_sha256.map(|d| hex_bytes(&d)),
         fnv64,
         keys_sha256,
         sketch_hex,
@@ -360,6 +424,7 @@ fn verify_table_digests<K: KmerKey>(reader: &AnyTableReader) -> Result<(String, 
     let mut keys = Vec::new();
     let mut counts = Vec::new();
     let mut observed_max = 0u32;
+    let mut at_cap = 0u64;
     for b in 0..BUCKETS {
         keys.clear();
         counts.clear();
@@ -370,6 +435,9 @@ fn verify_table_digests<K: KmerKey>(reader: &AnyTableReader) -> Result<(String, 
         if let Some(&m) = counts.iter().max() {
             observed_max = observed_max.max(m);
         }
+        at_cap = at_cap
+            .checked_add(counts.iter().filter(|&&c| c == MAX_COUNT).count() as u64)
+            .context("saturated_counts overflow")?;
         for &key in &keys {
             key.with_le_bytes(|b| {
                 fnv.bytes(b);
@@ -382,6 +450,11 @@ fn verify_table_digests<K: KmerKey>(reader: &AnyTableReader) -> Result<(String, 
             observed_max == r.max_count_observed,
             "ktab header max_count_observed ({}) != decoded max ({observed_max})",
             r.max_count_observed
+        );
+        ensure!(
+            r.saturated_counts <= at_cap,
+            "ktab header saturated_counts ({}) exceeds decoded counts at u32::MAX ({at_cap})",
+            r.saturated_counts
         );
     }
     Ok((fnv.hex(), hex_bytes(sha.finish().as_ref())))

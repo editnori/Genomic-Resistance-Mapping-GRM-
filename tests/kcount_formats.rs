@@ -730,8 +730,11 @@ fn rehashed_reader_validation_checks_reject_every_malformed_field() {
     let prof_cases: &[Mutator] = &[
         ("bad_magic", |b| b[0] = b'Z'),
         ("bad_k", |b| b[8] = 65),
-        ("nonzero_reserved0", |b| b[9] = 1),
-        ("nonzero_reserved1", |b| b[32] = 1),
+        ("bad_modality", |b| b[9] = 3),
+        ("bad_flags", |b| b[10] = 0x02),
+        ("sat_flag_without_count", |b| b[10] = 0x01),
+        ("nonzero_reserved", |b| b[11] = 1),
+        ("sat_count_without_flag", |b| b[32] = 1),
         ("wrong_max_count", |b| {
             b[12..16].copy_from_slice(&99u32.to_le_bytes());
         }),
