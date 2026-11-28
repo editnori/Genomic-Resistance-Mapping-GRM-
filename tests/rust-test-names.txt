@@ -317,6 +317,7 @@ src/lib.rs kcount::key::tests::u128_round_trips_511_values_at_every_k_from_33_to
 src/lib.rs kcount::preflight::tests::nthash64_is_strictly_strand_invariant_across_k
 src/lib.rs kcount::preflight::tests::nthash_seeds_match_sha256_derivation
 src/lib.rs kcount::spss::tests::sketch_spss_u64_matches_kset_v1_and_refuses_k33
+src/lib.rs kcount::spss::tests::sketch_spss_u64_rejects_bad_fnv64_and_non_consecutive_duplicates
 src/lib.rs kcount::spss::tests::spss_archive_and_expand_match_kset_v1_bit_for_bit
 src/lib.rs kcount::spss::tests::spss_empty_set_round_trips_for_u64_and_u128
 src/lib.rs kset::tests::a_file_shorter_than_the_header_is_named_in_the_error
@@ -754,6 +755,7 @@ src/main.rs tests::changed_ksets_rebuild_structure_and_matrix
 src/main.rs tests::collection_dates_leave_every_curated_file_as_it_was
 src/main.rs tests::collection_dates_leave_every_report_file_as_it_was
 src/main.rs tests::count_takes_only_a_k_the_kmer_space_supports
+src/main.rs tests::count_to_matrix_reads_kset_explicitly_past_leftover_grk
 src/main.rs tests::counting_and_building_the_matrix_by_hand_leave_an_old_structure_refused
 src/main.rs tests::counting_stops_when_the_catalog_does_not_load_unless_allowed
 src/main.rs tests::counts_from_before_kset_digests_are_redone_and_keep_structure_and_matrix

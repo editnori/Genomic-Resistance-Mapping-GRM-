@@ -1278,14 +1278,22 @@ fn count_to_matrix_with_mode(
     }
     // Structure and matrix each record the counts they were built from, so
     // comparing them with the new counts alone decides each rebuild.
+    // `count_with` writes `.kset` files, so read `.kset` explicitly rather
+    // than failing on any leftover `.grk` or `.spss` files in `ksets/`.
     let stale = stale_stages();
     if stale.structure {
-        structure(layout, slug)?;
+        structure_with(layout, slug, grm::species::KmerInputFormat::Kset)?;
     } else {
         eprintln!("{slug}: structure matches the counted genomes, k, and ksets; reusing it");
     }
     if stale.matrix {
-        matrix(layout, slug, PIPELINE_MIN_SUPPORT)
+        matrix_with(
+            layout,
+            slug,
+            PIPELINE_MIN_SUPPORT,
+            None,
+            grm::species::KmerInputFormat::Kset,
+        )
     } else {
         eprintln!("{slug}: matrix matches the counted genomes, k, and ksets; reusing it");
         Ok(())
@@ -1339,6 +1347,7 @@ fn count_with(layout: &Layout, slug: &str, k: usize, catalog: Option<&Catalog>) 
     Ok(())
 }
 
+#[cfg(test)]
 fn structure(layout: &Layout, slug: &str) -> Result<()> {
     structure_with(layout, slug, grm::species::KmerInputFormat::Auto)
 }
@@ -1381,6 +1390,7 @@ fn parse_column_blocks(s: &str) -> std::result::Result<usize, String> {
     Ok(width)
 }
 
+#[cfg(test)]
 fn matrix(layout: &Layout, slug: &str, min_support: u32) -> Result<()> {
     matrix_with(
         layout,
@@ -3565,6 +3575,20 @@ mod tests {
         assert_eq!(still_marked(&layout), (false, false));
         let m = FeatureMatrix::load(&layout.matrix_dir(SLUG)).unwrap();
         assert_eq!(m.summary.genomes, ["g0", "g1", "g2", "g3", "g4"]);
+    }
+
+    #[test]
+    fn count_to_matrix_reads_kset_explicitly_past_leftover_grk() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = fixture(dir.path());
+        // Seed a leftover .grk beside where `count_with` will write g0.kset;
+        // `grm pipeline` (`count_to_matrix`) must read its freshly written
+        // `.kset` files rather than tripping on auto-mode ambiguity.
+        std::fs::create_dir_all(layout.kset_dir(SLUG)).unwrap();
+        std::fs::write(layout.kset_dir(SLUG).join("g0.grk"), b"GRMKGR1\0leftover").unwrap();
+        count_to_matrix(&layout, SLUG, PIPELINE_K).unwrap();
+        assert!(layout.species_dir(SLUG).join("structure.json").exists());
+        assert!(layout.matrix_dir(SLUG).join("matrix.json").exists());
     }
 
     #[test]

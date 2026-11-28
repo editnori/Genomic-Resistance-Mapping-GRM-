@@ -31,7 +31,6 @@ use rayon::prelude::*;
 use ring::digest::{Context as Sha256Context, SHA256};
 use rustc_hash::{FxBuildHasher, FxHashSet};
 use serde::{Deserialize, Serialize};
-use std::collections::BinaryHeap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::os::unix::fs::FileExt;
@@ -1040,12 +1039,12 @@ pub fn expand_spss_buckets<K: KmerKey>(path: &Path) -> Result<(SpssHeader, Vec<V
 }
 
 /// Computes the ascending bottom-`s` MinHash sketch of mixed `u64` k-mers from
-/// a verified `spss-archive` (`GRMSPS1\0`) with `k <= 32` in a single
-/// streaming pass using a bounded `s`-element max-heap.
+/// a verified `spss-archive` (`GRMSPS1\0`) with `k <= 32`.
 ///
-/// Refuses `k > 32` before payload verification or decoding, verifies the full
-/// 32-byte SHA-256 digest and `n_kmers`, and rejects duplicate k-mers along
-/// simplitigs or within the retained bottom-`s` set.
+/// Refuses `k > 32` before SHA-256 verification or payload decode, then
+/// expands and verifies the full archive (SHA-256, global strict uniqueness,
+/// `n_kmers`, and `header.fnv64_digest`) via [`expand_spss_buckets`] and
+/// extracts the first `s` keys in ascending bucket order.
 pub fn sketch_spss_u64(path: &Path, s: usize) -> Result<(SpssHeader, Vec<u64>)> {
     let preview = read_spss_header(path)?;
     ensure!(
@@ -1054,85 +1053,19 @@ pub fn sketch_spss_u64(path: &Path, s: usize) -> Result<(SpssHeader, Vec<u64>)> 
         path.display(),
         preview.k
     );
-    let VerifiedSpssStream {
-        header,
-        lengths,
-        file,
-        packed_off,
-        packed_len,
-    } = open_verified_spss_stream(path)?;
-    let k = header.k;
-    ensure!(
-        k <= MAX_K_U64,
-        "{}: cannot sketch SPSS k={k} into u64 keys (max k is {MAX_K_U64})",
-        path.display()
-    );
-    let _ = usize::try_from(header.total_bases)
-        .context("SPSS total_bases exceeds addressable memory")?;
-
-    let cap = s
-        .min(usize::try_from(header.n_kmers).unwrap_or(MAX_EAGER_CAP))
-        .min(MAX_EAGER_CAP);
-    let mut heap_buf = Vec::new();
-    heap_buf
-        .try_reserve_exact(cap)
+    let (header, buckets) = expand_spss_buckets::<u64>(path)?;
+    let cap = s.min(usize::try_from(header.n_kmers).unwrap_or(usize::MAX));
+    let mut out = Vec::new();
+    out.try_reserve_exact(cap)
         .context("SPSS sketch buffer allocation failed")?;
-    let mut heap: BinaryHeap<u64> = BinaryHeap::from(heap_buf);
-
-    let space = KmerSpace64::new(k);
-    let mask = space.mask();
-    let shift = 2 * (k as u32 - 1);
-
-    let mut decoded_len = 0u64;
-    {
-        let mut stream = PackedBaseStream::new(&file, packed_off, packed_len);
-        let mut base_off = 0usize;
-        for &slen in &lengths {
-            let mut fwd = 0u64;
-            let mut rev = 0u64;
-            let mut prev_canon: Option<u64> = None;
-            for j in 0..slen {
-                let c = stream.base_at(base_off + j)? as u64;
-                fwd = ((fwd << 2) | c) & mask;
-                rev = (rev >> 2) | ((3 - c) << shift);
-                if j + 1 >= k {
-                    let canon = fwd.min(rev);
-                    if prev_canon == Some(canon) {
-                        bail!("duplicate k-mer decoded from SPSS archive");
-                    }
-                    prev_canon = Some(canon);
-                    decoded_len = decoded_len
-                        .checked_add(1)
-                        .context("SPSS decoded k-mer count overflow")?;
-                    if s > 0 {
-                        let mixed = space.mix(canon);
-                        if heap.len() < s {
-                            heap.push(mixed);
-                        } else if let Some(&top) = heap.peek() {
-                            ensure!(mixed != top, "duplicate k-mer decoded from SPSS archive");
-                            if mixed < top {
-                                heap.pop();
-                                heap.push(mixed);
-                            }
-                        }
-                    }
-                }
-            }
-            base_off = base_off
-                .checked_add(slen)
-                .context("SPSS base offset overflow")?;
+    for bucket in buckets {
+        let rem = s.saturating_sub(out.len());
+        if rem == 0 {
+            break;
         }
+        let take = rem.min(bucket.len());
+        out.extend_from_slice(&bucket[..take]);
     }
-    ensure!(
-        decoded_len == header.n_kmers,
-        "decoded {decoded_len} k-mers, expected {}",
-        header.n_kmers
-    );
-    let out = heap.into_sorted_vec();
-    ensure!(
-        out.windows(2).all(|w| w[0] < w[1]),
-        "duplicate k-mer decoded from SPSS archive"
-    );
     Ok((header, out))
 }
 
@@ -1494,9 +1427,103 @@ mod tests {
 
         let spss_k33 = dir.path().join("g_33.spss");
         archive_from_fasta(&fna, &spss_k33, 33, "g1", InputModality::Assembly).unwrap();
+        // Flip a payload byte to ensure k = 33 is refused before SHA-256 verification.
+        let mut bad_k33 = fs::read(&spss_k33).unwrap();
+        *bad_k33.last_mut().unwrap() ^= 0xff;
+        fs::write(&spss_k33, &bad_k33).unwrap();
         let err = sketch_spss_u64(&spss_k33, 100).unwrap_err();
-        assert!(format!("{err:#}").contains("k=33"), "{err:#}");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("k=33") && !msg.contains("SHA-256"), "{msg}");
         let err = expand_spss_buckets::<u64>(&spss_k33).unwrap_err();
-        assert!(format!("{err:#}").contains("k=33"), "{err:#}");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("k=33") && !msg.contains("SHA-256"), "{msg}");
+    }
+
+    #[test]
+    fn sketch_spss_u64_rejects_bad_fnv64_and_non_consecutive_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = 15usize;
+        let space = KmerSpace64::new(k);
+        let mut rng = ChaCha8Rng::seed_from_u64(777);
+        let seq: Vec<u8> = (0..600).map(|_| b"ACGT"[rng.random_range(0..4)]).collect();
+        let mut raw = Vec::new();
+        space.for_each_canonical(&seq, |x| raw.push(x));
+        raw.sort_unstable();
+        raw.dedup();
+        assert!(raw.len() >= 20);
+        let mut mixed: Vec<u64> = raw.iter().map(|&x| space.mix(x)).collect();
+        mixed.sort_unstable();
+
+        // (a) Valid-SHA-256 .spss with mutated header fnv64_digest must be rejected
+        // for both s > 0 and s == 0.
+        let valid_path = dir.path().join("valid.spss");
+        write_spss_from_mixed::<u64>(&valid_path, "g1", k, InputModality::Assembly, &mixed)
+            .unwrap();
+        let mut mutated = fs::read(&valid_path).unwrap();
+        mutated[40] ^= 0x01; // flip 1 bit in header.fnv64_digest [40..48]
+        let mut sha = Sha256Context::new(&SHA256);
+        sha.update(&mutated[..SPSS_DIGEST_START]);
+        sha.update(&mutated[SPSS_DIGEST_END..]);
+        mutated[SPSS_DIGEST_START..SPSS_DIGEST_END].copy_from_slice(sha.finish().as_ref());
+        let bad_fnv_path = dir.path().join("bad_fnv.spss");
+        fs::write(&bad_fnv_path, &mutated).unwrap();
+        for s in [0usize, 10] {
+            let err = sketch_spss_u64(&bad_fnv_path, s).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("SPSS digest mismatch"),
+                "s={s}: {err:#}"
+            );
+        }
+
+        // Helper writing a valid-SHA-256 .spss from explicit k-base simplitigs.
+        let write_simplitig_kmers = |path: &Path, kmers_raw: &[u64]| {
+            let mut packed = PackedBases::with_capacity_bases(kmers_raw.len() * k);
+            let mut lengths = Vec::with_capacity(kmers_raw.len());
+            let mut sorted_mixed: Vec<u64> = kmers_raw.iter().map(|&x| space.mix(x)).collect();
+            sorted_mixed.sort_unstable();
+            let mut fnv = Fnv::new();
+            for &y in &sorted_mixed {
+                fnv.u64(y);
+            }
+            for &x in kmers_raw {
+                for i in (0..k).rev() {
+                    packed.push(((x >> (2 * i)) & 3) as u8);
+                }
+                lengths.push(k);
+            }
+            write_spss_file(
+                path,
+                &SpssPayload {
+                    name: "g1",
+                    k,
+                    modality: InputModality::Assembly,
+                    n_kmers: kmers_raw.len() as u64,
+                    fnv64_digest: fnv.0,
+                    lengths: &lengths,
+                    packed_bases: &packed.bytes,
+                    total_bases: packed.len as u64,
+                },
+            )
+            .unwrap();
+        };
+
+        // (b) Duplicate k-mer across simplitigs when s == 0.
+        let dup_s0 = dir.path().join("dup_s0.spss");
+        write_simplitig_kmers(&dup_s0, &[raw[0], raw[0]]);
+        let err = sketch_spss_u64(&dup_s0, 0).unwrap_err();
+        assert!(format!("{err:#}").contains("duplicate k-mer"), "{err:#}");
+
+        // (c) Non-consecutive duplicate strictly outside bottom-s (s = 3).
+        let largest_raw = space.unmix(*mixed.last().unwrap());
+        let mut with_dup: Vec<u64> = mixed[..10].iter().map(|&y| space.unmix(y)).collect();
+        // Place the largest mixed k-mer twice, separated by another distinct k-mer,
+        // both well above the bottom-3 threshold.
+        with_dup.push(largest_raw);
+        with_dup.push(space.unmix(mixed[10]));
+        with_dup.push(largest_raw);
+        let dup_outside = dir.path().join("dup_outside.spss");
+        write_simplitig_kmers(&dup_outside, &with_dup);
+        let err = sketch_spss_u64(&dup_outside, 3).unwrap_err();
+        assert!(format!("{err:#}").contains("duplicate k-mer"), "{err:#}");
     }
 }

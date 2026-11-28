@@ -399,6 +399,137 @@ pub fn sketch_file(path: &Path, s: usize) -> Result<(usize, Vec<u64>)> {
     }
 }
 
+/// Reads the ascending bottom-`s` MinHash sketch of mixed `u64` k-mers from a
+/// presence-only `.grk` (`GRMKGR1\0`), `.spss` (`GRMSPS1\0`), or `.kset` v1
+/// (`GRMKSET1`) file while enforcing `counted.json` expectations (`expected_k`,
+/// `expected_name`, and `expected_digest` FNV-1a64 hex).
+///
+/// Refuses `k > 32`, `.ktab`, and `.prof.bin` before payload decode, verifies
+/// full 32-byte SHA-256 digests on `.grk`/`.spss`, checks `k` and header name
+/// (with the default `"sample"` hint) before full bucket digesting, and
+/// verifies FNV-1a64 against `expected_digest`.
+pub(crate) fn sketch_file_checked(
+    path: &Path,
+    s: usize,
+    expected_k: usize,
+    expected_name: &str,
+    expected_digest: &str,
+) -> Result<Vec<u64>> {
+    let check_name = |got: &str| -> Result<()> {
+        if got != expected_name {
+            let hint = sample_name_hint(got);
+            anyhow::bail!(
+                "{} expects genome {expected_name}, but its header holds {got}{hint}",
+                path.display()
+            );
+        }
+        Ok(())
+    };
+    let check_digest = |fnv: u64| -> Result<()> {
+        let found = Fnv(fnv).hex();
+        ensure!(
+            found == expected_digest,
+            "the kset of {expected_name} ({}) has digest {found}, not the expected {expected_digest}: it was counted from other contents",
+            path.display()
+        );
+        Ok(())
+    };
+    match sniff_source_kind(path)? {
+        SourceKind::V1 => {
+            let r = KsetReader::open(path)?;
+            ensure!(
+                r.k == expected_k,
+                "{} holds {}-mers, not the counted {expected_k}-mers",
+                path.display(),
+                r.k
+            );
+            check_name(&r.name)?;
+            let cap = s.min(usize::try_from(r.n_kmers).unwrap_or(usize::MAX));
+            let mut sketch = Vec::new();
+            sketch
+                .try_reserve_exact(cap)
+                .context("sketch buffer allocation failed")?;
+            let (mut bytes, mut values) = (Vec::new(), Vec::new());
+            let mut h = Fnv::new();
+            for b in 0..BUCKETS {
+                values.clear();
+                r.read_bucket(b, &mut bytes, &mut values)?;
+                for &v in &values {
+                    h.u64(v);
+                    if sketch.len() < s {
+                        sketch.push(v);
+                    }
+                }
+            }
+            check_digest(h.0)?;
+            Ok(sketch)
+        }
+        SourceKind::Grk => {
+            let hdr = read_grk_header(path)?;
+            ensure!(
+                (MIN_K..=MAX_K).contains(&hdr.k) && hdr.key_width == 8,
+                "{}: .grk has k={} (key_width={}); grm supports k in {MIN_K}..={MAX_K} with 8-byte keys only",
+                path.display(),
+                hdr.k,
+                hdr.key_width
+            );
+            let r = GrKsetReader::open_verified(path)?;
+            ensure!(
+                (MIN_K..=MAX_K).contains(&r.k) && r.key_width == 8,
+                "{}: .grk has k={} (key_width={}); grm supports k in {MIN_K}..={MAX_K} with 8-byte keys only",
+                path.display(),
+                r.k,
+                r.key_width
+            );
+            ensure!(
+                r.k == expected_k,
+                "{} holds {}-mers, not the counted {expected_k}-mers",
+                path.display(),
+                r.k
+            );
+            check_name(&r.name)?;
+            let cap = s.min(usize::try_from(r.n_kmers).unwrap_or(usize::MAX));
+            let mut sketch = Vec::new();
+            sketch
+                .try_reserve_exact(cap)
+                .context("sketch buffer allocation failed")?;
+            let (mut bytes, mut values) = (Vec::new(), Vec::new());
+            let mut h = Fnv::new();
+            for b in 0..BUCKETS {
+                values.clear();
+                r.read_bucket::<u64>(b, &mut bytes, &mut values)?;
+                for &v in &values {
+                    h.u64(v);
+                    if sketch.len() < s {
+                        sketch.push(v);
+                    }
+                }
+            }
+            check_digest(h.0)?;
+            Ok(sketch)
+        }
+        SourceKind::Spss => {
+            let hdr = spss::read_spss_header(path)?;
+            ensure!(
+                (MIN_K..=MAX_K).contains(&hdr.k),
+                "{}: .spss has k={}; grm supports k in {MIN_K}..={MAX_K} only",
+                path.display(),
+                hdr.k
+            );
+            let (h, sketch) = spss::sketch_spss_u64(path, s)?;
+            ensure!(
+                h.k == expected_k,
+                "{} holds {}-mers, not the counted {expected_k}-mers",
+                path.display(),
+                h.k
+            );
+            check_name(&h.name)?;
+            check_digest(h.fnv64_digest)?;
+            Ok(sketch)
+        }
+    }
+}
+
 /// Merges ksets (one per genome, in column order) into a pattern matrix.
 /// Accepts `.kset` v1 (`GRMKSET1`), `.grk` (`GRMKGR1\0`), and `.spss`
 /// (`GRMSPS1\0`) presence-only files with `k in 5..=32`. A k-mer is kept when
@@ -434,19 +565,20 @@ pub(crate) fn build_checked(
     let (sources, k) = open_sources(
         kset_paths,
         "merge in column blocks with grm matrix --column-blocks 64",
+        Some(expected_k),
     )?;
-    ensure!(
-        k == expected_k,
-        "k-mer inputs hold {k}-mers, but counted.json records {expected_k}-mers"
-    );
     verify_source_columns(&sources, columns, 0)?;
     merge_sources(&sources, k, min_support, threads_chunk, None)
 }
 
 /// Opens one presence-only k-mer source per genome, all with the same `k` in
-/// `5..=32` and distinct names. `instead` ends the open-file hint: what to do
-/// other than raise the limit.
-fn open_sources(kset_paths: &[PathBuf], instead: &str) -> Result<(Vec<KmerSource>, usize)> {
+/// `5..=32` (matching `expected_k` when given) and distinct names. `instead`
+/// ends the open-file hint: what to do other than raise the limit.
+fn open_sources(
+    kset_paths: &[PathBuf],
+    instead: &str,
+    expected_k: Option<usize>,
+) -> Result<(Vec<KmerSource>, usize)> {
     ensure!(!kset_paths.is_empty(), "no ksets to merge");
     let n = kset_paths.len();
     let open_hint = || {
@@ -471,6 +603,14 @@ fn open_sources(kset_paths: &[PathBuf], instead: &str) -> Result<(Vec<KmerSource
                     hdr.k,
                     hdr.key_width
                 );
+                if let Some(want_k) = expected_k {
+                    ensure!(
+                        hdr.k == want_k,
+                        "{} holds {}-mers, but counted.json records {want_k}-mers",
+                        p.display(),
+                        hdr.k
+                    );
+                }
             }
             SourceKind::Spss => {
                 has_non_v1 = true;
@@ -483,6 +623,14 @@ fn open_sources(kset_paths: &[PathBuf], instead: &str) -> Result<(Vec<KmerSource
                     p.display(),
                     hdr.k
                 );
+                if let Some(want_k) = expected_k {
+                    ensure!(
+                        hdr.k == want_k,
+                        "{} holds {}-mers, but counted.json records {want_k}-mers",
+                        p.display(),
+                        hdr.k
+                    );
+                }
             }
         }
         kinds.push(kind);
@@ -537,6 +685,12 @@ fn open_sources(kset_paths: &[PathBuf], instead: &str) -> Result<(Vec<KmerSource
         sources.iter().all(|r| r.k() == k),
         "ksets mix different k values"
     );
+    if let Some(want_k) = expected_k {
+        ensure!(
+            k == want_k,
+            "k-mer inputs hold {k}-mers, but counted.json records {want_k}-mers"
+        );
+    }
     ensure_unique_names(sources.iter().map(KmerSource::name))?;
     let reads_count = sources
         .iter()
@@ -555,11 +709,7 @@ fn verify_source_columns(
     columns: &[Column],
     first_col: usize,
 ) -> Result<Vec<u64>> {
-    let digests: Vec<u64> = sources
-        .par_iter()
-        .map(KmerSource::fnv_digest)
-        .collect::<Result<_>>()?;
-    for (i, ((r, c), &d)) in sources.iter().zip(columns).zip(&digests).enumerate() {
+    for (i, (r, c)) in sources.iter().zip(columns).enumerate() {
         let col = first_col + i;
         if r.name() != c.name {
             let hint = sample_name_hint(r.name());
@@ -569,6 +719,13 @@ fn verify_source_columns(
                 r.name()
             );
         }
+    }
+    let digests: Vec<u64> = sources
+        .par_iter()
+        .map(KmerSource::fnv_digest)
+        .collect::<Result<_>>()?;
+    for (i, (c, &d)) in columns.iter().zip(&digests).enumerate() {
+        let col = first_col + i;
         let found = Fnv(d).hex();
         ensure!(
             found == c.kset_digest,
@@ -593,6 +750,7 @@ fn build_with(
     let (sources, k) = open_sources(
         kset_paths,
         "merge in column blocks with grm matrix --column-blocks 64",
+        None,
     )?;
     merge_sources(&sources, k, min_support, threads_chunk, force)
 }
@@ -1199,6 +1357,7 @@ pub fn write_partial(
     write_partial_as(
         kset_paths,
         columns,
+        None,
         first_col,
         out,
         threads_chunk,
@@ -1221,6 +1380,7 @@ pub fn write_partial_confined(
     write_partial_as(
         kset_paths,
         columns,
+        None,
         first_col,
         out,
         threads_chunk,
@@ -1229,9 +1389,34 @@ pub fn write_partial_confined(
     )
 }
 
+/// `write_partial` that also verifies `k == expected_k` upfront before
+/// expanding `.spss` archives or hashing bucket digests.
+pub(crate) fn write_partial_for_k(
+    kset_paths: &[PathBuf],
+    columns: &[Column],
+    expected_k: usize,
+    first_col: usize,
+    out: &Path,
+    threads_chunk: usize,
+    reserve_bytes: u64,
+) -> Result<PartialReceipt> {
+    write_partial_as(
+        kset_paths,
+        columns,
+        Some(expected_k),
+        first_col,
+        out,
+        threads_chunk,
+        reserve_bytes,
+        Writes::Stock,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn write_partial_as(
     kset_paths: &[PathBuf],
     columns: &[Column],
+    expected_k: Option<usize>,
     first_col: usize,
     out: &Path,
     threads_chunk: usize,
@@ -1245,12 +1430,41 @@ fn write_partial_as(
         sync: &no_fault,
         writes,
     };
-    write_partial_with(kset_paths, columns, first_col, out, threads_chunk, &limits)
+    write_partial_with_k(
+        kset_paths,
+        columns,
+        expected_k,
+        first_col,
+        out,
+        threads_chunk,
+        &limits,
+    )
 }
 
+#[cfg(test)]
 fn write_partial_with(
     kset_paths: &[PathBuf],
     columns: &[Column],
+    first_col: usize,
+    out: &Path,
+    threads_chunk: usize,
+    limits: &Limits,
+) -> Result<PartialReceipt> {
+    write_partial_with_k(
+        kset_paths,
+        columns,
+        None,
+        first_col,
+        out,
+        threads_chunk,
+        limits,
+    )
+}
+
+fn write_partial_with_k(
+    kset_paths: &[PathBuf],
+    columns: &[Column],
+    expected_k: Option<usize>,
     first_col: usize,
     out: &Path,
     threads_chunk: usize,
@@ -1273,7 +1487,7 @@ fn write_partial_with(
             c.name.len()
         );
     }
-    let (readers, k) = open_sources(kset_paths, "write narrower blocks")?;
+    let (readers, k) = open_sources(kset_paths, "write narrower blocks", expected_k)?;
     let width = readers.len();
     // Each column must be the expected genome, counted from the expected
     // contents; reading every value also checks each kset's data.

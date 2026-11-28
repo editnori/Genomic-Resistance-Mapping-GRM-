@@ -699,7 +699,8 @@ fn structure_as(
     let sketches: Vec<Vec<u64>> = counted
         .genomes
         .par_iter()
-        .map(|g| {
+        .zip(&kset_digests)
+        .map(|(g, expected_digest)| {
             let Some((path, resolved)) = resolve_kmer_path_if_present(&kdir, &g.genome_id, format)?
             else {
                 match (&g.sketch, writes) {
@@ -719,16 +720,20 @@ fn structure_as(
                     }
                 }
             };
-            let (k, sketch) = matrix::sketch_file(&path, SKETCH)?;
-            if writes == Writes::Confined || resolved != ResolvedFormat::Kset {
-                anyhow::ensure!(
-                    k == counted.k,
-                    "{} holds {k}-mers, not the counted {}-mers",
-                    path.display(),
-                    counted.k
-                );
+            if resolved == ResolvedFormat::Kset {
+                let (k, sketch) = matrix::sketch_file(&path, SKETCH)?;
+                if writes == Writes::Confined {
+                    anyhow::ensure!(
+                        k == counted.k,
+                        "{} holds {k}-mers, not the counted {}-mers",
+                        path.display(),
+                        counted.k
+                    );
+                }
+                Ok(sketch)
+            } else {
+                matrix::sketch_file_checked(&path, SKETCH, counted.k, &g.genome_id, expected_digest)
             }
-            Ok(sketch)
         })
         .collect::<Result<_>>()?;
     let n = sketches.len();
@@ -1010,15 +1015,14 @@ fn build_in_blocks(
         let out = dir.join(format!("block-{block:04}.kpart"));
         let first = block * width;
         // A full disk shows up here: the block and its file say where.
-        let r = matrix::write_partial(paths, columns, first, &out, threads_chunk, 0).with_context(
-            || {
+        let r = matrix::write_partial_for_k(paths, columns, k, first, &out, threads_chunk, 0)
+            .with_context(|| {
                 format!(
                     "write column block {block} (columns {first}..{}) to {}",
                     first + columns.len(),
                     out.display()
                 )
-            },
-        )?;
+            })?;
         eprintln!(
             "  block {block}: columns {first}..{}, {} k-mers ({} in every genome of the block), {} bytes",
             first + columns.len(),

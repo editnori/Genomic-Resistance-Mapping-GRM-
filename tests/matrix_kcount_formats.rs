@@ -632,6 +632,14 @@ fn rejects_swapped_name_digest_and_default_sample_with_hint() {
                 "{fmt} blocks={blocks:?}: {msg}"
             );
         }
+        let err = species::structure(&swapped, SLUG).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("expects genome g000, but its header holds g001")
+                || msg.contains("expects genome g001, but its header holds g000"),
+            "{fmt} structure swapped: {msg}"
+        );
+        assert!(!swapped.species_dir(SLUG).join("structure.json").exists());
 
         // 2. Right genome name, wrong k-mer contents (digest mismatch vs counted.json).
         let wrong_digest =
@@ -654,6 +662,18 @@ fn rejects_swapped_name_digest_and_default_sample_with_hint() {
                 "{fmt} blocks={blocks:?}: {msg}"
             );
         }
+        let err = species::structure(&wrong_digest, SLUG).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("the kset of g002") && msg.contains("has digest"),
+            "{fmt} structure wrong digest: {msg}"
+        );
+        assert!(
+            !wrong_digest
+                .species_dir(SLUG)
+                .join("structure.json")
+                .exists()
+        );
 
         // 3. Duplicate default "sample" name rejected with actionable --name hint.
         let dup_sample =
@@ -679,6 +699,13 @@ fn rejects_swapped_name_digest_and_default_sample_with_hint() {
                 "{fmt} blocks={blocks:?}: {msg}"
             );
         }
+        let err = species::structure(&dup_sample, SLUG).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("holds sample") && msg.contains("--name <genome_id>"),
+            "{fmt} structure dup sample: {msg}"
+        );
+        assert!(!dup_sample.species_dir(SLUG).join("structure.json").exists());
 
         // 4. Single genome with default "sample" name (not duplicated) rejected
         // against counted.json with actionable --name hint.
@@ -710,6 +737,14 @@ fn rejects_swapped_name_digest_and_default_sample_with_hint() {
                 "{fmt} blocks={blocks:?}: {msg}"
             );
         }
+        let err = species::structure(&one_sample, SLUG).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("expects genome g000, but its header holds sample")
+                && msg.contains("--name <genome_id>"),
+            "{fmt} structure one sample: {msg}"
+        );
+        assert!(!one_sample.species_dir(SLUG).join("structure.json").exists());
 
         // 5. Wrong k (k = 21 file in a k = 31 counted species).
         let wrong_k = clone_species_metadata(&base, &dir.path().join(format!("{fmt}_wrong_k")));
@@ -729,13 +764,18 @@ fn rejects_swapped_name_digest_and_default_sample_with_hint() {
             let err = species::build_matrix(&wrong_k, SLUG, 2, blocks)
                 .err()
                 .unwrap();
+            let msg = format!("{err:#}");
             assert!(
-                format!("{err:#}").contains("21"),
-                "{fmt} {blocks:?}: {err:#}"
+                msg.contains("21-mers") && msg.contains("31-mers"),
+                "{fmt} {blocks:?}: {msg}"
             );
         }
         let err = species::structure(&wrong_k, SLUG).unwrap_err();
-        assert!(format!("{err:#}").contains("21-mers"), "{fmt}: {err:#}");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("21-mers") && msg.contains("31-mers"),
+            "{fmt}: {msg}"
+        );
     }
 }
 
