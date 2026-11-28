@@ -177,6 +177,14 @@ src/lib.rs baselines::tests::the_summary_pins_the_index_bytes_and_each_report_an
 src/lib.rs baselines::tests::write_covers_the_indexed_datasets_writes_the_same_bytes_twice_and_leaves_reports_untouched
 src/lib.rs baselines::tests::write_waits_while_another_writer_holds_the_report_directory_s_lock
 src/lib.rs bits::tests::set_algebra_and_counts
+src/lib.rs breakpoints::tests::all_five_inequality_operators_and_ambiguous_censoring
+src/lib.rs breakpoints::tests::atu_overlap_is_isolated_and_strictly_distinct_from_intermediate
+src/lib.rs breakpoints::tests::combination_drugs_require_matching_formulation_rule
+src/lib.rs breakpoints::tests::exact_mg_l_precision_preserves_etest_half_dilutions
+src/lib.rs breakpoints::tests::method_specific_lookup_and_conflicting_measurement_field_fail_closed
+src/lib.rs breakpoints::tests::multi_record_consolidation_marks_discordance_and_opposing_censors_conflict
+src/lib.rs breakpoints::tests::parser_fails_closed_on_bad_units_signs_and_conflicting_signs
+src/lib.rs breakpoints::tests::tsv_validation_pins_sha256_and_refuses_schema_or_bound_errors
 src/lib.rs bvbrc::tests::a_full_page_that_holds_only_the_bound_stops_the_download
 src/lib.rs bvbrc::tests::a_repeated_id_is_written_once_and_an_id_out_of_order_stops_the_download
 src/lib.rs bvbrc::tests::a_run_after_a_failed_one_starts_again_from_the_first_page
@@ -216,6 +224,8 @@ src/lib.rs confine::tests::lane_directories_are_real_and_stay_below_the_root
 src/lib.rs confine::tests::writes_never_follow_or_replace_links
 src/lib.rs curate::tests::a_singleton_group_leaves_every_other_groups_draws_alone
 src/lib.rs curate::tests::breakpoint_respects_censoring
+src/lib.rs curate::tests::curate_with_breakpoints_populates_public_mic_fields_and_preserves_reported
+src/lib.rs curate::tests::curate_without_breakpoint_table_omits_all_public_mic_fields
 src/lib.rs curate::tests::curated_files_without_min_class_read_as_the_old_learn_gate_of_25
 src/lib.rs curate::tests::datasets_admit_a_class_of_exactly_min_class
 src/lib.rs curate::tests::evaluation_targets_require_unconflicted_reported_labels
@@ -741,6 +751,7 @@ src/main.rs tests::count_takes_only_a_k_the_kmer_space_supports
 src/main.rs tests::counting_and_building_the_matrix_by_hand_leave_an_old_structure_refused
 src/main.rs tests::counting_stops_when_the_catalog_does_not_load_unless_allowed
 src/main.rs tests::counts_from_before_kset_digests_are_redone_and_keep_structure_and_matrix
+src/main.rs tests::curate_breakpoint_table_cli_pins_sha256_and_none_preserves_exact_bytes
 src/main.rs tests::curate_checks_the_class_minimum_before_reading_input
 src/main.rs tests::curate_draws_round_robin_across_mlst_groups_and_records_the_plan
 src/main.rs tests::curate_records_the_legacy_rule_and_its_cap_without_changing_its_choice
