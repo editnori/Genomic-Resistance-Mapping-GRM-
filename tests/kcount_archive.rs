@@ -7,21 +7,24 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use grm::dna::KmerSpace;
 use grm::kcount::format::{
-    DEFAULT_SAMPLE_NAME, GrKsetReader, InputModality, KtabReader, write_gr_kset, write_ktab,
+    DEFAULT_SAMPLE_NAME, GrKsetReader, InputModality, KtabReader, KtabWriteMeta,
+    encode_bucket_counts, encode_bucket_keys, write_gr_kset, write_ktab, write_ktab_from_buckets,
 };
-use grm::kcount::key::{KmerSpace64, KmerSpace128};
+use grm::kcount::key::{KmerKey, KmerSpace64, KmerSpace128};
 use grm::kcount::spss::{
     MAGIC_SPSS1, archive_from_fasta, archive_from_table, expand_spss_keys, expand_to_gr,
     expand_to_kset_v1, expand_to_ktab, read_spss_header, verify_spss, write_spss_from_mixed,
 };
-use grm::kset;
+use grm::kset::{self, BUCKET_BITS, BUCKETS};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use ring::digest::{Context as Sha256Context, SHA256};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
+use std::time::Instant;
 
 const SPSS_DIGEST_START: usize = 48;
 const SPSS_DIGEST_END: usize = 80;
@@ -951,4 +954,402 @@ fn cli_archive_expand_inspect_drop_counts_and_no_filename_leak() {
         !out.status.success(),
         "inspect without --verify must reject n_simplitigs = 1<<63"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 7. Regression for F220-M1: valid-SHA-256 crafted k = 64 all-A and periodic
+//    simplitig bombs (including the exact 40 MB / 160,000,000-base repro)
+//    must fail cleanly on duplicate k-mer in < 1 s with low RAM (zero SIGABRT).
+// ---------------------------------------------------------------------------
+
+fn put_uleb_test(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push((v as u8) | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+
+fn write_crafted_single_simplitig_spss(path: &Path, k: usize, total_bases: u64, fill_byte: u8) {
+    let n_kmers = total_bases - (k as u64 - 1);
+    let n_simplitigs = 1u64;
+    let name = b"sample";
+    let mut len_bytes = Vec::new();
+    put_uleb_test(&mut len_bytes, total_bases - k as u64);
+    let lengths_byte_len = len_bytes.len() as u64;
+    let packed_len = total_bases.div_ceil(4) as usize;
+
+    let mut prefix = [0u8; SPSS_DIGEST_START];
+    prefix[0..8].copy_from_slice(MAGIC_SPSS1);
+    prefix[8] = k as u8;
+    prefix[9] = InputModality::Assembly.as_byte();
+    prefix[12..16].copy_from_slice(&(name.len() as u32).to_le_bytes());
+    prefix[16..24].copy_from_slice(&n_kmers.to_le_bytes());
+    prefix[24..32].copy_from_slice(&n_simplitigs.to_le_bytes());
+    prefix[32..40].copy_from_slice(&total_bases.to_le_bytes());
+    prefix[40..48].copy_from_slice(&0u64.to_le_bytes());
+
+    let mut sha = Sha256Context::new(&SHA256);
+    sha.update(&prefix);
+    sha.update(name);
+    sha.update(&lengths_byte_len.to_le_bytes());
+    sha.update(&len_bytes);
+
+    let mut f = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    f.write_all(&prefix).unwrap();
+    f.write_all(&[0u8; 32]).unwrap();
+    f.write_all(name).unwrap();
+    f.write_all(&lengths_byte_len.to_le_bytes()).unwrap();
+    f.write_all(&len_bytes).unwrap();
+
+    let chunk = [fill_byte; 64 * 1024];
+    let mut rem = packed_len;
+    while rem > 0 {
+        let take = rem.min(chunk.len());
+        let slice = &chunk[..take];
+        sha.update(slice);
+        f.write_all(slice).unwrap();
+        rem -= take;
+    }
+    let digest = sha.finish();
+    f.write_all_at(digest.as_ref(), SPSS_DIGEST_START as u64)
+        .unwrap();
+    f.flush().unwrap();
+}
+
+#[test]
+fn crafted_homopolymer_and_periodic_spss_bombs_fail_fast_without_oom() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1) Small valid-SHA-256 k = 64 all-A simplitig (100 bases -> 37 duplicate k-mers).
+    let small_bomb = dir.path().join("bomb_small_k64.spss");
+    write_crafted_single_simplitig_spss(&small_bomb, 64, 100, 0x00);
+
+    // 2) Exact F220-M1 repro: 40 MB valid-SHA-256 k = 64 all-A simplitig
+    //    (160,000,000 bases, 159,999,937 k-mers -> 40,000,098 bytes on disk).
+    let huge_bomb = dir.path().join("bomb_160m_k64.spss");
+    write_crafted_single_simplitig_spss(&huge_bomb, 64, 160_000_000, 0x00);
+    assert_eq!(fs::metadata(&huge_bomb).unwrap().len(), 40_000_098);
+
+    // 3) Valid-SHA-256 k = 64 period-2 ACAC... simplitig (4,000,000 bases;
+    //    packed byte 0b01_00_01_00 = 0x44 repeats A,C,A,C).
+    let periodic_bomb = dir.path().join("bomb_periodic_k64.spss");
+    write_crafted_single_simplitig_spss(&periodic_bomb, 64, 4_000_000, 0x44);
+
+    for (label, bomb) in [
+        ("small_all_a", &small_bomb),
+        ("huge_160m_all_a", &huge_bomb),
+        ("periodic_ac_4m", &periodic_bomb),
+    ] {
+        let t0 = Instant::now();
+        let err = expand_spss_keys::<u128>(bomb).unwrap_err();
+        let dt = t0.elapsed();
+        assert!(
+            format!("{err:#}").contains("duplicate k-mer"),
+            "{label}: expected duplicate k-mer error from expand_spss_keys, got: {err:#}"
+        );
+        assert!(
+            dt.as_secs_f64() < 1.0,
+            "{label}: expand_spss_keys took {:.3}s (expected < 1.0s)",
+            dt.as_secs_f64()
+        );
+
+        let t0 = Instant::now();
+        let err = verify_spss(bomb).unwrap_err();
+        let dt = t0.elapsed();
+        assert!(
+            format!("{err:#}").contains("duplicate k-mer"),
+            "{label}: expected duplicate k-mer error from verify_spss, got: {err:#}"
+        );
+        assert!(
+            dt.as_secs_f64() < 1.0,
+            "{label}: verify_spss took {:.3}s (expected < 1.0s)",
+            dt.as_secs_f64()
+        );
+
+        let out_grk = dir.path().join(format!("{label}.grk"));
+        let t0 = Instant::now();
+        let out = grm_bin()
+            .args([
+                "kcount",
+                "expand",
+                "--input",
+                bomb.to_str().unwrap(),
+                "--out",
+                out_grk.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        let dt = t0.elapsed();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{label}: expand CLI must exit cleanly with status 1 (not signal), got {:?}",
+            out.status
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("duplicate k-mer"),
+            "{label}: expand stderr missing duplicate k-mer: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out_grk.exists(),
+            "{label}: expand must not leave output file"
+        );
+        assert!(
+            dt.as_secs_f64() < 1.0,
+            "{label}: expand CLI took {:.3}s (expected < 1.0s)",
+            dt.as_secs_f64()
+        );
+
+        let t0 = Instant::now();
+        let out = grm_bin()
+            .args([
+                "kcount",
+                "inspect",
+                "--input",
+                bomb.to_str().unwrap(),
+                "--verify",
+            ])
+            .output()
+            .unwrap();
+        let dt = t0.elapsed();
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{label}: inspect --verify must exit cleanly with status 1, got {:?}",
+            out.status
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("duplicate k-mer"),
+            "{label}: inspect --verify stderr missing duplicate k-mer: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            dt.as_secs_f64() < 1.0,
+            "{label}: inspect --verify took {:.3}s (expected < 1.0s)",
+            dt.as_secs_f64()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Follow-up regressions (F220-F1, F220-F2, F220-F4):
+//    - `grm kcount archive` rejects non-`.spss` output extensions
+//    - `grm kcount inspect file.spss --sketch <S>` without `--verify` verifies
+//      SHA-256 and returns the exact sketch with `verified: false`, while
+//      header-only `inspect` compares no digest and returns `verified: false`
+//    - non-presence_only `.ktab` with all counts == 1 still triggers the
+//      header `--drop-counts` guard
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_archive_extension_non_po_ktab_guard_and_inspect_sketch_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21usize;
+    let space = KmerSpace::new(k);
+    let mut rng = ChaCha8Rng::seed_from_u64(220_021);
+    let seq = rand_dna(&mut rng, 1_500);
+
+    let fna = dir.path().join("sample.fna");
+    fs::write(&fna, [b">c1\n".as_slice(), &seq, b"\n"].concat()).unwrap();
+    let (values, _) = kset::count_file(&fna, &space, 1).unwrap();
+
+    // 1) F220-F1: archive refuses non-.spss extensions both via CLI and library.
+    for bad_name in ["wrong.kset", "wrong.grk", "wrong.ktab", "no_extension"] {
+        let bad_out = dir.path().join(bad_name);
+        let out = grm_bin()
+            .args([
+                "kcount",
+                "archive",
+                "--input",
+                fna.to_str().unwrap(),
+                "--out",
+                bad_out.to_str().unwrap(),
+                "--k",
+                "21",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "archive CLI must refuse non-.spss output {bad_name}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("disagrees") && stderr.contains(".spss"),
+            "archive bad-extension stderr for {bad_name} unexpected: {stderr}"
+        );
+        assert!(!bad_out.exists(), "archive must not create {bad_name}");
+    }
+    assert!(
+        write_spss_from_mixed::<u64>(
+            &dir.path().join("lib_bad.kset"),
+            "sample",
+            k,
+            InputModality::Assembly,
+            &values,
+        )
+        .is_err()
+    );
+
+    // 2) F220-F2: inspect .spss --sketch <S> without --verify matches .grk sketch
+    //    with verified: false, rejects 1-byte-flipped .spss, while header-only
+    //    inspect compares no digest and returns verified: false.
+    let spss = dir.path().join("valid.spss");
+    archive_from_fasta(&fna, &spss, k, "sample", InputModality::Assembly).unwrap();
+    let grk = dir.path().join("valid.grk");
+    expand_to_gr(&spss, &grk).unwrap();
+
+    let grk_sketch_out = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            grk.to_str().unwrap(),
+            "--sketch",
+            "8",
+        ])
+        .output()
+        .unwrap();
+    assert!(grk_sketch_out.status.success());
+    let grk_j: serde_json::Value = serde_json::from_slice(&grk_sketch_out.stdout).unwrap();
+    assert_eq!(grk_j["verified"], false);
+
+    let spss_sketch_out = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            spss.to_str().unwrap(),
+            "--sketch",
+            "8",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        spss_sketch_out.status.success(),
+        "inspect .spss --sketch failed: {}",
+        String::from_utf8_lossy(&spss_sketch_out.stderr)
+    );
+    let spss_j: serde_json::Value = serde_json::from_slice(&spss_sketch_out.stdout).unwrap();
+    assert_eq!(spss_j["verified"], false);
+    assert!(spss_j["fnv64"].is_null());
+    assert!(spss_j["keys_sha256"].is_null());
+    assert_eq!(spss_j["sketch_hex"], grk_j["sketch_hex"]);
+    assert_eq!(spss_j["sketch_hex"].as_array().unwrap().len(), 8);
+
+    // Flip 1 packed-base byte in the body:
+    // - header-only `inspect` compares no digest -> succeeds with verified: false
+    // - `inspect --sketch 8` verifies SHA-256 -> fails cleanly
+    // - `inspect --verify` verifies SHA-256 -> fails cleanly
+    let mut body_flipped = fs::read(&spss).unwrap();
+    let last = body_flipped.len() - 1;
+    body_flipped[last] ^= 0x01;
+    let body_flipped_path = dir.path().join("body_flipped.spss");
+    fs::write(&body_flipped_path, &body_flipped).unwrap();
+
+    let header_only = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            body_flipped_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        header_only.status.success(),
+        "header-only inspect should read header without comparing body digest"
+    );
+    let ho_j: serde_json::Value = serde_json::from_slice(&header_only.stdout).unwrap();
+    assert_eq!(ho_j["verified"], false);
+    assert!(ho_j["sketch_hex"].is_null());
+    assert!(ho_j["fnv64"].is_null());
+    assert!(ho_j["keys_sha256"].is_null());
+
+    let flipped_sketch = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            body_flipped_path.to_str().unwrap(),
+            "--sketch",
+            "8",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !flipped_sketch.status.success(),
+        "inspect --sketch must reject 1-byte-flipped .spss"
+    );
+
+    // 3) F220-F4: non-presence_only .ktab whose decoded counts are all 1
+    //    must still be refused by the header --drop-counts guard (kills M220-05).
+    let mut bucket_counts = [0u32; BUCKETS];
+    let mut key_payloads = vec![Vec::new(); BUCKETS];
+    let mut count_payloads = vec![Vec::new(); BUCKETS];
+    let mut i = 0usize;
+    for b in 0..BUCKETS {
+        let start = i;
+        while i < values.len() && values[i].bucket_of(k, BUCKET_BITS) == b {
+            i += 1;
+        }
+        let slice = &values[start..i];
+        bucket_counts[b] = slice.len() as u32;
+        encode_bucket_keys(k, b, slice, &mut key_payloads[b]);
+        let ones = vec![1u32; slice.len()];
+        encode_bucket_counts(&ones, &mut count_payloads[b]);
+    }
+    let non_po_tab = dir.path().join("non_po_all_ones.ktab");
+    let meta = KtabWriteMeta {
+        name: "sample",
+        k,
+        modality: InputModality::Reads,
+        min_count: 1,
+        max_count_observed: 1,
+        saturated_counts: 0,
+        presence_only: false,
+    };
+    write_ktab_from_buckets(
+        &non_po_tab,
+        &meta,
+        &bucket_counts,
+        &key_payloads,
+        &count_payloads,
+    )
+    .unwrap();
+    let r = KtabReader::open(&non_po_tab).unwrap();
+    assert!(!r.presence_only);
+    assert_eq!(r.max_count_observed, 1);
+
+    let refused = archive_from_table(
+        &non_po_tab,
+        &dir.path().join("non_po_refused.spss"),
+        "sample",
+        None,
+        false,
+    );
+    assert!(
+        refused.is_err(),
+        "non-presence_only .ktab with all-1 counts must require --drop-counts"
+    );
+    assert!(format!("{:#}", refused.unwrap_err()).contains("--drop-counts"));
+
+    let allowed = archive_from_table(
+        &non_po_tab,
+        &dir.path().join("non_po_allowed.spss"),
+        "sample",
+        None,
+        true,
+    )
+    .unwrap();
+    assert!(!allowed.counts_dropped);
+    assert_eq!(allowed.n_kmers as usize, values.len());
 }

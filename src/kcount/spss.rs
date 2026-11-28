@@ -20,12 +20,13 @@ use crate::dna::KmerSpace;
 use crate::fasta;
 use crate::fnv::Fnv;
 use crate::kcount::format::{
-    AnyTableReader, InputModality, MAGIC_GRKSET, MAGIC_KTAB, TableFormat, check_output_extension,
-    get_uleb, hex_bytes, put_uleb, write_gr_kset, write_ktab,
+    AnyTableReader, InputModality, KtabWriteMeta, MAGIC_GRKSET, MAGIC_KTAB, TableFormat,
+    check_output_extension, encode_bucket_keys, get_uleb, hex_bytes, put_uleb,
+    write_gr_kset_from_buckets, write_ktab_from_buckets,
 };
 use crate::kcount::key::{KmerKey, KmerSpace64, KmerSpace128, MAX_K, MAX_K_U64, MIN_K};
 use crate::kset::{self, BUCKET_BITS, BUCKETS};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use ring::digest::{Context as Sha256Context, SHA256};
 use rustc_hash::{FxBuildHasher, FxHashSet};
@@ -284,7 +285,21 @@ struct SpssPayload<'a> {
     total_bases: u64,
 }
 
+/// Ensures `path` carries the `.spss` extension so an SPSS archive
+/// (`GRMSPS1\0`) is never written under another format's suffix.
+pub fn check_spss_output_extension(path: &Path) -> Result<()> {
+    let got = path.extension().and_then(|s| s.to_str());
+    ensure!(
+        got == Some("spss"),
+        "output path {} has extension {:?}, which disagrees with GRMSPS1 (expected .spss)",
+        path.display(),
+        got
+    );
+    Ok(())
+}
+
 fn write_spss_file(dst: &Path, p: &SpssPayload<'_>) -> Result<(u64, [u8; 32])> {
+    check_spss_output_extension(dst)?;
     ensure!((MIN_K..=MAX_K).contains(&p.k), "unsupported k {}", p.k);
     let name_len = u32::try_from(p.name.len()).context("sample name exceeds u32 length")?;
     let mut len_bytes = Vec::with_capacity(p.lengths.len().saturating_mul(2));
@@ -413,6 +428,7 @@ pub fn write_spss_from_mixed<K: KmerKey>(
     mixed_sorted: &[K],
 ) -> Result<ArchiveSummary> {
     let t0 = Instant::now();
+    check_spss_output_extension(dst)?;
     ensure!((MIN_K..=MAX_K).contains(&k), "unsupported k {k}");
     ensure!(
         mixed_sorted.windows(2).all(|w| w[0] < w[1]),
@@ -447,6 +463,7 @@ pub fn archive_from_table(
     drop_counts: bool,
 ) -> Result<ArchiveSummary> {
     let t0 = Instant::now();
+    check_spss_output_extension(dst)?;
     let reader = AnyTableReader::open(src)?;
     reader.verify_integrity()?;
     let k = reader.k();
@@ -528,6 +545,7 @@ pub fn archive_from_fasta(
     modality: InputModality,
 ) -> Result<ArchiveSummary> {
     let t0 = Instant::now();
+    check_spss_output_extension(dst)?;
     ensure!((MIN_K..=MAX_K).contains(&k), "unsupported k {k}");
     if k <= MAX_K_U64 {
         let space = KmerSpace64::new(k);
@@ -537,7 +555,13 @@ pub fn archive_from_fasta(
         })?;
         raw.par_sort_unstable();
         raw.dedup();
-        let mut mixed: Vec<u64> = raw.iter().map(|&x| space.mix(x)).collect();
+        let mut mixed = Vec::new();
+        mixed
+            .try_reserve_exact(raw.len())
+            .context("SPSS mixed key buffer allocation failed")?;
+        for &x in &raw {
+            mixed.push(space.mix(x));
+        }
         mixed.par_sort_unstable();
         let mut fnv = Fnv::new();
         for &y in &mixed {
@@ -553,7 +577,13 @@ pub fn archive_from_fasta(
         })?;
         raw.par_sort_unstable();
         raw.dedup();
-        let mut mixed: Vec<u128> = raw.iter().map(|&x| space.mix(x)).collect();
+        let mut mixed = Vec::new();
+        mixed
+            .try_reserve_exact(raw.len())
+            .context("SPSS mixed key buffer allocation failed")?;
+        for &x in &raw {
+            mixed.push(space.mix(x));
+        }
         mixed.par_sort_unstable();
         let mut fnv = Fnv::new();
         for &y in &mixed {
@@ -575,6 +605,7 @@ pub fn archive_auto(
     modality_override: Option<InputModality>,
     drop_counts: bool,
 ) -> Result<ArchiveSummary> {
+    check_spss_output_extension(dst)?;
     let mut magic = [0u8; 8];
     let n = File::open(src)
         .with_context(|| format!("open {}", src.display()))?
@@ -765,7 +796,51 @@ pub fn read_spss_header(path: &Path) -> Result<SpssHeader> {
     Ok(layout.header)
 }
 
-fn read_spss_body(path: &Path) -> Result<(SpssHeader, Vec<usize>, Vec<u8>)> {
+struct PackedBaseStream<'a> {
+    file: &'a File,
+    packed_off: u64,
+    packed_len: usize,
+    buf: [u8; 64 * 1024],
+    buf_start: usize,
+    buf_end: usize,
+}
+
+impl<'a> PackedBaseStream<'a> {
+    fn new(file: &'a File, packed_off: u64, packed_len: usize) -> Self {
+        Self {
+            file,
+            packed_off,
+            packed_len,
+            buf: [0u8; 64 * 1024],
+            buf_start: 0,
+            buf_end: 0,
+        }
+    }
+
+    #[inline]
+    fn base_at(&mut self, base_idx: usize) -> Result<u128> {
+        let byte_idx = base_idx >> 2;
+        if byte_idx < self.buf_start || byte_idx >= self.buf_end {
+            let take = (self.packed_len - byte_idx).min(self.buf.len());
+            self.file
+                .read_exact_at(&mut self.buf[..take], self.packed_off + byte_idx as u64)?;
+            self.buf_start = byte_idx;
+            self.buf_end = byte_idx + take;
+        }
+        let byte = self.buf[byte_idx - self.buf_start];
+        Ok(((byte >> ((base_idx & 3) * 2)) & 3) as u128)
+    }
+}
+
+struct VerifiedSpssStream {
+    header: SpssHeader,
+    lengths: Vec<usize>,
+    file: File,
+    packed_off: u64,
+    packed_len: usize,
+}
+
+fn open_verified_spss_stream(path: &Path) -> Result<VerifiedSpssStream> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let file_len = file.metadata()?.len();
     let layout = parse_spss_header_and_layout(path, &file, file_len)?;
@@ -817,28 +892,42 @@ fn read_spss_body(path: &Path) -> Result<(SpssHeader, Vec<usize>, Vec<u8>)> {
         path.display()
     );
 
-    let mut packed_bases = alloc_zeroed_checked(layout.packed_len, "GRMSPS1 packed bases")?;
-    if !packed_bases.is_empty() {
-        file.read_exact_at(&mut packed_bases, layout.packed_off)?;
-    }
     let rem_bases = (layout.header.total_bases % 4) as u32;
-    if rem_bases != 0 {
+    if rem_bases != 0 && layout.packed_len > 0 {
+        let mut last_byte = [0u8; 1];
+        file.read_exact_at(
+            &mut last_byte,
+            layout.packed_off + (layout.packed_len as u64 - 1),
+        )?;
         let valid_mask = (1u8 << (rem_bases * 2)) - 1;
         ensure!(
-            (packed_bases[layout.packed_len - 1] & !valid_mask) == 0,
+            (last_byte[0] & !valid_mask) == 0,
             "{}: non-zero trailing padding bits in GRMSPS1 packed bases",
             path.display()
         );
     }
 
-    Ok((layout.header, lengths, packed_bases))
+    Ok(VerifiedSpssStream {
+        header: layout.header,
+        lengths,
+        file,
+        packed_off: layout.packed_off,
+        packed_len: layout.packed_len,
+    })
 }
 
-/// Expands a verified `spss-archive` (`GRMSPS1\0`) into sorted mixed keys in
-/// parallel across the 1,024 output buckets, verifying SHA-256, strict
-/// uniqueness, `n_kmers`, and `fnv64`.
-pub fn expand_spss_keys<K: KmerKey>(path: &Path) -> Result<(SpssHeader, Vec<K>)> {
-    let (header, lengths, packed_bases) = read_spss_body(path)?;
+/// Expands a verified `spss-archive` (`GRMSPS1\0`) into 1,024 sorted, strictly
+/// unique mixed-key buckets, streaming packed bases in fixed 64 KiB chunks,
+/// rejecting immediate consecutive/in-bucket duplicates during decoding, and
+/// guarding every bucket growth with fallible `try_reserve`.
+fn expand_spss_buckets<K: KmerKey>(path: &Path) -> Result<(SpssHeader, Vec<Vec<K>>)> {
+    let VerifiedSpssStream {
+        header,
+        lengths,
+        file,
+        packed_off,
+        packed_len,
+    } = open_verified_spss_stream(path)?;
     let k = header.k;
     let want_width = if k <= MAX_K_U64 { 8 } else { 16 };
     ensure!(
@@ -846,6 +935,8 @@ pub fn expand_spss_keys<K: KmerKey>(path: &Path) -> Result<(SpssHeader, Vec<K>)>
         "cannot decode SPSS k={k} into {}-byte key",
         K::WIDTH_BYTES
     );
+    let _ = usize::try_from(header.total_bases)
+        .context("SPSS total_bases exceeds addressable memory")?;
 
     let space = K::new_space(k);
     let mask: u128 = if 2 * k == 128 {
@@ -855,25 +946,50 @@ pub fn expand_spss_keys<K: KmerKey>(path: &Path) -> Result<(SpssHeader, Vec<K>)>
     };
     let shift = 2 * (k as u32 - 1);
 
-    let mut buckets: Vec<Vec<K>> = (0..BUCKETS).map(|_| Vec::new()).collect();
-    let mut base_off = 0usize;
-    for &slen in &lengths {
-        let mut fwd = 0u128;
-        let mut rev = 0u128;
-        for j in 0..slen {
-            let idx = base_off + j;
-            let c = ((packed_bases[idx >> 2] >> ((idx & 3) * 2)) & 3) as u128;
-            fwd = ((fwd << 2) | c) & mask;
-            rev = (rev >> 2) | ((3 - c) << shift);
-            if j + 1 >= k {
-                let canon = K::from_u128(fwd.min(rev));
-                let mixed = K::mix(&space, canon);
-                let b = mixed.bucket_of(k, BUCKET_BITS);
-                buckets[b].push(mixed);
-            }
-        }
-        base_off += slen;
+    let mut buckets: Vec<Vec<K>> = Vec::new();
+    buckets
+        .try_reserve_exact(BUCKETS)
+        .context("SPSS bucket directory allocation failed")?;
+    for _ in 0..BUCKETS {
+        buckets.push(Vec::new());
     }
+
+    {
+        let mut stream = PackedBaseStream::new(&file, packed_off, packed_len);
+        let mut base_off = 0usize;
+        for &slen in &lengths {
+            let mut fwd = 0u128;
+            let mut rev = 0u128;
+            let mut prev_canon: Option<K> = None;
+            for j in 0..slen {
+                let c = stream.base_at(base_off + j)?;
+                fwd = ((fwd << 2) | c) & mask;
+                rev = (rev >> 2) | ((3 - c) << shift);
+                if j + 1 >= k {
+                    let canon = K::from_u128(fwd.min(rev));
+                    if prev_canon == Some(canon) {
+                        bail!("duplicate k-mer decoded from SPSS archive");
+                    }
+                    prev_canon = Some(canon);
+                    let mixed = K::mix(&space, canon);
+                    let b = mixed.bucket_of(k, BUCKET_BITS);
+                    let bucket = &mut buckets[b];
+                    if bucket.last() == Some(&mixed) {
+                        bail!("duplicate k-mer decoded from SPSS archive");
+                    }
+                    if bucket.len() == bucket.capacity() {
+                        bucket
+                            .try_reserve(1)
+                            .with_context(|| format!("SPSS bucket {b} allocation failed"))?;
+                    }
+                    bucket.push(mixed);
+                }
+            }
+            base_off += slen;
+        }
+    }
+    drop(lengths);
+    drop(file);
 
     // Sort all 1,024 buckets in parallel and verify strict uniqueness.
     buckets
@@ -887,22 +1003,19 @@ pub fn expand_spss_keys<K: KmerKey>(path: &Path) -> Result<(SpssHeader, Vec<K>)>
             Ok(())
         })?;
 
-    let n_kmers_usize =
-        usize::try_from(header.n_kmers).context("SPSS n_kmers exceeds addressable memory")?;
-    let mut all = Vec::new();
-    all.try_reserve(n_kmers_usize)
-        .context("SPSS expanded key buffer allocation failed")?;
+    let mut decoded_len = 0u64;
     let mut fnv = Fnv::new();
-    for bucket in buckets {
-        for y in bucket {
+    for bucket in &buckets {
+        decoded_len = decoded_len
+            .checked_add(bucket.len() as u64)
+            .context("SPSS decoded k-mer count overflow")?;
+        for &y in bucket {
             y.with_le_bytes(|b| fnv.bytes(b));
-            all.push(y);
         }
     }
     ensure!(
-        all.len() as u64 == header.n_kmers,
-        "decoded {} k-mers, expected {}",
-        all.len(),
+        decoded_len == header.n_kmers,
+        "decoded {decoded_len} k-mers, expected {}",
         header.n_kmers
     );
     ensure!(
@@ -912,7 +1025,68 @@ pub fn expand_spss_keys<K: KmerKey>(path: &Path) -> Result<(SpssHeader, Vec<K>)>
         header.fnv64_digest,
         fnv.hex()
     );
+    Ok((header, buckets))
+}
+
+/// Expands a verified `spss-archive` (`GRMSPS1\0`) into sorted mixed keys in
+/// parallel across the 1,024 output buckets, verifying SHA-256, strict
+/// uniqueness, `n_kmers`, and `fnv64`.
+pub fn expand_spss_keys<K: KmerKey>(path: &Path) -> Result<(SpssHeader, Vec<K>)> {
+    let (header, buckets) = expand_spss_buckets::<K>(path)?;
+    let n_kmers_usize =
+        usize::try_from(header.n_kmers).context("SPSS n_kmers exceeds addressable memory")?;
+    let mut all = Vec::new();
+    all.try_reserve_exact(n_kmers_usize)
+        .context("SPSS expanded key buffer allocation failed")?;
+    for bucket in buckets {
+        all.extend(bucket);
+    }
     Ok((header, all))
+}
+
+fn write_buckets_to_gr<K: KmerKey>(
+    dst: &Path,
+    header: &SpssHeader,
+    buckets: Vec<Vec<K>>,
+) -> Result<()> {
+    let mut bucket_counts = [0u32; BUCKETS];
+    let mut bucket_payloads = vec![Vec::new(); BUCKETS];
+    for (b, bucket) in buckets.into_iter().enumerate() {
+        bucket_counts[b] = u32::try_from(bucket.len()).context("bucket count exceeds u32")?;
+        encode_bucket_keys(header.k, b, &bucket, &mut bucket_payloads[b]);
+    }
+    write_gr_kset_from_buckets(
+        dst,
+        &header.name,
+        header.k,
+        header.modality,
+        &bucket_counts,
+        &bucket_payloads,
+    )
+}
+
+fn write_buckets_to_ktab<K: KmerKey>(
+    dst: &Path,
+    header: &SpssHeader,
+    buckets: Vec<Vec<K>>,
+) -> Result<()> {
+    let mut bucket_counts = [0u32; BUCKETS];
+    let mut key_payloads = vec![Vec::new(); BUCKETS];
+    let count_payloads = vec![Vec::new(); BUCKETS];
+    for (b, bucket) in buckets.into_iter().enumerate() {
+        bucket_counts[b] = u32::try_from(bucket.len()).context("bucket count exceeds u32")?;
+        encode_bucket_keys(header.k, b, &bucket, &mut key_payloads[b]);
+    }
+    let meta = KtabWriteMeta {
+        name: &header.name,
+        k: header.k,
+        modality: header.modality,
+        min_count: 1,
+        max_count_observed: if header.n_kmers == 0 { 0 } else { 1 },
+        saturated_counts: 0,
+        presence_only: true,
+    };
+    write_ktab_from_buckets(dst, &meta, &bucket_counts, &key_payloads, &count_payloads)
 }
 
 /// Expands a verified `spss-archive` (`GRMSPS1\0`) with `k <= 32` back into a
@@ -965,12 +1139,12 @@ pub fn expand_to_gr(src: &Path, dst: &Path) -> Result<ExpandSummary> {
         fs::create_dir_all(parent)?;
     }
     let header = if header_preview.k <= MAX_K_U64 {
-        let (h, vals) = expand_spss_keys::<u64>(src)?;
-        write_gr_kset(dst, &h.name, h.k, h.modality, &vals)?;
+        let (h, buckets) = expand_spss_buckets::<u64>(src)?;
+        write_buckets_to_gr(dst, &h, buckets)?;
         h
     } else {
-        let (h, vals) = expand_spss_keys::<u128>(src)?;
-        write_gr_kset(dst, &h.name, h.k, h.modality, &vals)?;
+        let (h, buckets) = expand_spss_buckets::<u128>(src)?;
+        write_buckets_to_gr(dst, &h, buckets)?;
         h
     };
     let output_bytes = fs::metadata(dst)?.len();
@@ -1003,14 +1177,12 @@ pub fn expand_to_ktab(src: &Path, dst: &Path) -> Result<ExpandSummary> {
         fs::create_dir_all(parent)?;
     }
     let header = if header_preview.k <= MAX_K_U64 {
-        let (h, vals) = expand_spss_keys::<u64>(src)?;
-        let entries: Vec<(u64, u32)> = vals.into_iter().map(|v| (v, 1)).collect();
-        write_ktab(dst, &h.name, h.k, h.modality, 1, 0, &entries)?;
+        let (h, buckets) = expand_spss_buckets::<u64>(src)?;
+        write_buckets_to_ktab(dst, &h, buckets)?;
         h
     } else {
-        let (h, vals) = expand_spss_keys::<u128>(src)?;
-        let entries: Vec<(u128, u32)> = vals.into_iter().map(|v| (v, 1)).collect();
-        write_ktab(dst, &h.name, h.k, h.modality, 1, 0, &entries)?;
+        let (h, buckets) = expand_spss_buckets::<u128>(src)?;
+        write_buckets_to_ktab(dst, &h, buckets)?;
         h
     };
     let output_bytes = fs::metadata(dst)?.len();
@@ -1037,43 +1209,47 @@ pub fn verify_spss(path: &Path) -> Result<SpssHeader> {
     Ok(verify_spss_with_digests(path, None)?.header)
 }
 
+fn verify_buckets_with_digests<K: KmerKey>(
+    path: &Path,
+    sketch: Option<usize>,
+) -> Result<SpssVerifyResult> {
+    let (h, buckets) = expand_spss_buckets::<K>(path)?;
+    let mut sha = Sha256Context::new(&SHA256);
+    let mut sketch_out = match sketch {
+        Some(s) => {
+            let cap = s.min(usize::try_from(h.n_kmers).unwrap_or(usize::MAX));
+            let mut v = Vec::new();
+            v.try_reserve_exact(cap)
+                .context("SPSS sketch buffer allocation failed")?;
+            Some((s, v))
+        }
+        None => None,
+    };
+    for bucket in &buckets {
+        for &v in bucket {
+            v.with_le_bytes(|b| sha.update(b));
+            if let Some((limit, ref mut out)) = sketch_out
+                && out.len() < limit
+            {
+                out.push(v.to_hex());
+            }
+        }
+    }
+    Ok(SpssVerifyResult {
+        header: h,
+        keys_sha256: hex_bytes(sha.finish().as_ref()),
+        sketch_hex: sketch_out.map(|(_, out)| out),
+    })
+}
+
 /// Verifies an `spss-archive` (`GRMSPS1\0`) and also returns `keys_sha256` and
 /// an optional bottom-`s` MinHash sketch prefix.
 pub fn verify_spss_with_digests(path: &Path, sketch: Option<usize>) -> Result<SpssVerifyResult> {
     let header = read_spss_header(path)?;
-    let mut sha = Sha256Context::new(&SHA256);
     if header.k <= MAX_K_U64 {
-        let (h, vals) = expand_spss_keys::<u64>(path)?;
-        for &v in &vals {
-            v.with_le_bytes(|b| sha.update(b));
-        }
-        let sketch_hex = sketch.map(|s| {
-            vals.iter()
-                .take(s)
-                .map(|v| v.to_hex())
-                .collect::<Vec<String>>()
-        });
-        Ok(SpssVerifyResult {
-            header: h,
-            keys_sha256: hex_bytes(sha.finish().as_ref()),
-            sketch_hex,
-        })
+        verify_buckets_with_digests::<u64>(path, sketch)
     } else {
-        let (h, vals) = expand_spss_keys::<u128>(path)?;
-        for &v in &vals {
-            v.with_le_bytes(|b| sha.update(b));
-        }
-        let sketch_hex = sketch.map(|s| {
-            vals.iter()
-                .take(s)
-                .map(|v| v.to_hex())
-                .collect::<Vec<String>>()
-        });
-        Ok(SpssVerifyResult {
-            header: h,
-            keys_sha256: hex_bytes(sha.finish().as_ref()),
-            sketch_hex,
-        })
+        verify_buckets_with_digests::<u128>(path, sketch)
     }
 }
 

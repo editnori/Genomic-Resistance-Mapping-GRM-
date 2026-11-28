@@ -60,7 +60,7 @@ pub enum KcountCommand {
         /// Input `.kset` v1, `.grk`, `.ktab`, or FASTA/FASTQ file (plain or `.gz`).
         #[arg(long)]
         input: PathBuf,
-        /// Output `.spss` archive path.
+        /// Output `.spss` archive path; extension must be `.spss`.
         #[arg(long)]
         out: PathBuf,
         /// K-mer length (`5..=64`; defaults to `31` for FASTA/FASTQ, validated
@@ -369,7 +369,7 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
         .len();
 
     if is_spss_file(path)? {
-        if verify {
+        if verify || sketch.is_some() {
             let res = verify_spss_with_digests(path, sketch)?;
             let h = res.header;
             let bpk = if h.n_kmers == 0 {
@@ -391,10 +391,10 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
                 presence_only: Some(true),
                 max_count_observed: Some(if h.n_kmers == 0 { 0 } else { 1 }),
                 saturated_counts: None,
-                verified: true,
+                verified: verify,
                 header_sha256: Some(hex_bytes(&h.digest_sha256)),
-                fnv64: Some(format!("{:016x}", h.fnv64_digest)),
-                keys_sha256: Some(res.keys_sha256),
+                fnv64: verify.then(|| format!("{:016x}", h.fnv64_digest)),
+                keys_sha256: verify.then_some(res.keys_sha256),
                 sketch_hex: res.sketch_hex,
             });
         }
