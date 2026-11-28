@@ -274,7 +274,6 @@ src/lib.rs export::tests::screens_are_matrix_rows_ranked_on_training_samples_onl
 src/lib.rs export::tests::the_screen_keeps_the_lower_row_of_a_tie_at_the_cut
 src/lib.rs fasta::tests::for_each_record_reuses_buffers_across_fasta_and_fastq
 src/lib.rs fasta::tests::gzip_reads_every_member_and_rejects_truncation
-src/lib.rs fasta::tests::open_handles_plain_gzip_short_and_rejects_non_seekable
 src/lib.rs fasta::tests::reads_fastq
 src/lib.rs fasta::tests::reads_multiline_fasta_and_gzip
 src/lib.rs fasta::tests::stats_report_n50_and_gc
