@@ -47,14 +47,16 @@ use serde::{Deserialize, Serialize};
 
 /// Absolute floor on the working Hessian for `Objective::AftInterval`.
 ///
-/// In addition, `aft_working_hessian_floor(sigma) = (0.25 / sigma).max(AFT_H_MIN)`
-/// bounds the working Hessian below in the linear tails of the Logistic-AFT NLL:
-/// exact logistic curvature `F(z)(1 - F(z)) / sigma^2` decays exponentially for
-/// large `|z|`, which would otherwise push genuine high-MIC resistance splits
-/// below `min_child_weight = 1.0` and cause large undamped Newton steps. Near
-/// each bin center `h_exact` exceeds this floor and drives exact Newton updates;
-/// in the tails the floor acts as a strictly positive convex majorizer with
-/// bounded step `<= 4 * learning_rate` per round.
+/// `aft_working_hessian_floor(sigma) = (0.25 / sigma).max(AFT_H_MIN)` bounds
+/// the working Hessian below in the linear tails of the Logistic-AFT NLL:
+/// exact logistic curvature (peak `0.25 / sigma^2` for one-sided censored rows)
+/// decays exponentially for large `|z|`, which would otherwise push genuine
+/// high-MIC resistance splits below `min_child_weight = 1.0` and cause large
+/// undamped Newton steps. For `sigma < 1`, exact curvature exceeds `0.25 / sigma`
+/// near bin centers and drives exact Newton updates; in the tails (and for
+/// `sigma >= 1`) `0.25 / sigma` acts as a strictly positive convex majorizer
+/// bounding per-round tail steps to `<= 4 * learning_rate`. `AFT_H_MIN = 1e-6`
+/// only activates for extreme scales `sigma > 250_000`.
 pub const AFT_H_MIN: f64 = 1e-6;
 
 /// Strictly positive working Hessian floor used in GBT updates for
@@ -243,17 +245,18 @@ fn sigmoid_deriv(z: f64) -> f64 {
 /// For `Exact`, uses `F(b) - F(a) = (1 - F(a)) * F(b) * (1 - exp(-(b - a)))`
 /// with `b - a = 1 / sigma`, so extreme tails stay finite without underflow.
 pub fn aft_interval_nll(f: f64, value: f64, censor: Censor, sigma: f64) -> f64 {
-    assert!(
-        sigma.is_finite() && sigma > 0.0,
-        "sigma must be finite and positive"
-    );
     let inv = 1.0 / sigma;
+    assert!(
+        sigma.is_finite() && sigma > 0.0 && inv.is_finite(),
+        "sigma must be finite and positive with finite reciprocal"
+    );
     match censor {
         Censor::AtMost => softplus(-((value + 0.5 - f) * inv)),
         Censor::Above => softplus((value + 0.5 - f) * inv),
         Censor::Exact => {
             let (a, b) = ((value - 0.5 - f) * inv, (value + 0.5 - f) * inv);
-            (softplus(a) + softplus(-b) - (-(-inv).exp_m1()).ln()).max(0.0)
+            let nll = softplus(a) + softplus(-b) - (-(-inv).exp_m1()).ln();
+            if nll < 0.0 { 0.0 } else { nll }
         }
     }
 }
@@ -262,11 +265,12 @@ pub fn aft_interval_nll(f: f64, value: f64, censor: Censor, sigma: f64) -> f64 {
 /// (unclipped Hessian; `gbt` floors the working Hessian via
 /// `aft_working_hessian_floor`).
 pub fn aft_interval_grad_hess(f: f64, value: f64, censor: Censor, sigma: f64) -> (f64, f64) {
+    let inv = 1.0 / sigma;
+    let inv2 = inv * inv;
     assert!(
-        sigma.is_finite() && sigma > 0.0,
-        "sigma must be finite and positive"
+        sigma.is_finite() && sigma > 0.0 && inv.is_finite() && inv2.is_finite(),
+        "sigma must be finite and positive with finite inverse square"
     );
-    let (inv, inv2) = (1.0 / sigma, 1.0 / (sigma * sigma));
     match censor {
         Censor::AtMost => {
             let b = (value + 0.5 - f) * inv;
@@ -318,8 +322,9 @@ fn aft_interval_base(value: &[f64], censor: &[Censor], sigma: f64, fit_mask: &Bi
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &(v, _)| {
             (a.min(v), b.max(v))
         });
-    lo -= 1.0;
-    hi += 1.0;
+    let scale = sigma.max(1.0);
+    lo -= scale;
+    hi += scale;
     let grad_sum = |c: f64| -> f64 {
         items
             .iter()
@@ -327,7 +332,7 @@ fn aft_interval_base(value: &[f64], censor: &[Censor], sigma: f64, fit_mask: &Bi
             .sum()
     };
     for (dir, bound) in [(-1.0, &mut lo), (1.0, &mut hi)] {
-        let mut step = 1.0;
+        let mut step = scale;
         for _ in 0..12 {
             if dir * grad_sum(*bound) >= 0.0 {
                 break;
@@ -1071,7 +1076,8 @@ mod tests {
                 }
             }
         }
-        // Extreme tails (|z| > 30 and +-500) stay finite and clip Hessian at AFT_H_MIN.
+        // Extreme tails (|z| > 30 and +-500) stay finite and floor the working
+        // Hessian at aft_working_hessian_floor(sigma).
         let value = [-2.0, 0.0, 3.0];
         let censor = [Censor::AtMost, Censor::Exact, Censor::Above];
         let f_extreme = [500.0, -500.0, -500.0];
@@ -1084,9 +1090,15 @@ mod tests {
         let grad = gradients(&obj, &f_extreme, &w);
         let l = loss(&obj, &f_extreme, &Bits::ones(3), &w);
         assert!(l.is_finite() && l >= 0.0);
+        let floor = aft_working_hessian_floor(0.5);
         for i in 0..3 {
             assert!(grad.g[i].is_finite());
-            assert!(grad.h[i].is_finite() && grad.h[i] >= AFT_H_MIN);
+            assert!(grad.h[i].is_finite() && grad.h[i] >= floor);
+        }
+        // NaN inputs must propagate as NaN rather than being masked to 0.0.
+        for c in [Censor::Exact, Censor::AtMost, Censor::Above] {
+            assert!(aft_interval_nll(f64::NAN, 0.0, c, 1.0).is_nan());
+            assert!(aft_interval_nll(0.0, f64::NAN, c, 1.0).is_nan());
         }
     }
 

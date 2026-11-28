@@ -781,7 +781,7 @@ pub fn read_jsonl<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
 
 // BV-BRC returns the same field as a string in one record and a number in
 // another (taxon_id, testing_standard_year, measurement_value). Accept both.
-fn value_text(v: serde_json::Value) -> Option<String> {
+pub(crate) fn value_text(v: serde_json::Value) -> Option<String> {
     match v {
         serde_json::Value::Null => None,
         serde_json::Value::String(s) => {

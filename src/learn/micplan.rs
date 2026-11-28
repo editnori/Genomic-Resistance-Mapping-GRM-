@@ -5,8 +5,8 @@
 //! The released model's MIC regression (`eval::evaluate_mic`) draws its own
 //! stratified folds over the genomes with an MIC, so a copy or a relative of
 //! a test genome may train its fold. Here the folds come from a plan: the
-//! lineage split `grm learn --seed` draws, or a fold file. Two arms can be
-//! fitted on it, and a third is always computed:
+//! lineage split `grm learn --seed` draws, or a fold file. Five arms can be
+//! fitted on it, and a median baseline is always computed:
 //!
 //! - `released`: `evaluate_mic`'s computation, fold for fold, on the plan's
 //!   folds: candidates, holdout, screen and censored boosting as there. On
@@ -1703,5 +1703,197 @@ mod tests {
             assert!(one_sided.censored_screen[i].unwrap().is_finite());
             assert!(one_sided.aft[i].unwrap().is_finite());
         }
+    }
+
+    #[test]
+    fn grouped_arms_end_to_end_kill_val_candidate_screen_and_sigma_leaks() {
+        let n = 160;
+        let roles: Vec<Role> = (0..n)
+            .map(|i| if i < 50 { Role::Test(0) } else { Role::Train })
+            .collect();
+        let groups: Vec<u32> = (0..n).map(|i| (i / 10) as u32).collect();
+        let y = Bits::from_indices(n, (0..n).filter(|i| i % 2 == 0));
+        let grouping = HoldoutGrouping {
+            primary: &groups,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &[],
+        };
+        let train0 = Bits::from_indices(n, 50..n);
+        let mut cfg = config(42);
+        cfg.screened_features = 1;
+        let (fit_m, val, info0) =
+            mic_grouped_holdout(&train0, &y, Some(&grouping), 0.15, cfg.seed).unwrap();
+        assert_eq!(info0.unit, "lineage");
+        assert_eq!(info0.fallback, None);
+        let fit_list: Vec<usize> = fit_m.iter_ones().collect();
+        let val_list: Vec<usize> = val.iter_ones().collect();
+        let m4 = (fit_list.len() / 4) * 4;
+        let v4 = (val_list.len() / 4) * 4;
+        assert!(m4 >= 80 && v4 >= 8, "fit={m4} val={v4}");
+
+        // Feature 0: genuine signal on fit_m (and gentle signal on val).
+        // Feature 1: strictly orthogonal to MIC on fit_m, strongly correlated on val_mut.
+        // Feature 2: support 4 (< min_support=5) on fit_m; 0 in val_base, 5 in val_mut
+        // (crosses min_support on train ONLY via val).
+        let mut f0 = Bits::zeros(n);
+        let mut f1 = Bits::zeros(n);
+        let mut f2_base = Bits::zeros(n);
+        let mut f2_mut = Bits::zeros(n);
+        for i in 0..50 {
+            if i % 2 == 0 {
+                f0.insert(i);
+            }
+            if (i / 2) % 2 == 0 {
+                f1.insert(i);
+            }
+        }
+        for (k, &i) in fit_list[..m4].iter().enumerate() {
+            if k % 2 == 0 {
+                f0.insert(i);
+            }
+            if (k / 2) % 2 == 0 {
+                f1.insert(i);
+            }
+        }
+        for (k, &i) in val_list[..v4].iter().enumerate() {
+            if k % 2 == 0 {
+                f0.insert(i);
+            }
+            if (k / 2) % 2 == 0 {
+                f1.insert(i);
+            }
+        }
+        for &i in &fit_list[..4] {
+            f2_base.insert(i);
+            f2_mut.insert(i);
+        }
+        for &i in &val_list[..5] {
+            f2_mut.insert(i);
+        }
+
+        let make_matrix = |f2: &Bits| {
+            let mut x = BitMatrix::with_cols(n);
+            x.push_row(f0.words());
+            x.push_row(f1.words());
+            x.push_row(f2.words());
+            x
+        };
+        let x_base = make_matrix(&f2_base);
+        let x_mut = make_matrix(&f2_mut);
+
+        // On fit_m: first 8 balanced rows carry +-1 for f0 (perfectly balanced across f1),
+        // remaining fit_m rows are Exact(0). Thus f1 has exact 0 signal on fit_m.
+        let mut mics_base = vec![Some(mic(0, Censor::Exact)); n];
+        for (i, slot) in mics_base.iter_mut().enumerate().take(50) {
+            *slot = Some(mic(if f0.contains(i) { 1 } else { -1 }, Censor::Exact));
+        }
+        for (k, &i) in fit_list[..8].iter().enumerate() {
+            mics_base[i] = Some(mic(if k % 2 == 0 { 1 } else { -1 }, Censor::Exact));
+        }
+        let mut mics_mut = mics_base.clone();
+        for &i in &val_list[..v4] {
+            mics_base[i] = Some(mic(if f0.contains(i) { 1 } else { -1 }, Censor::Exact));
+            let v = match (f1.contains(i), f0.contains(i)) {
+                (true, true) => 4,
+                (true, false) => 3,
+                (false, true) => -3,
+                (false, false) => -4,
+            };
+            mics_mut[i] = Some(mic(v, Censor::Exact));
+        }
+
+        let arms = [Arm::GroupedHoldout, Arm::CensoredScreen, Arm::Aft];
+        let base_fit = fit_plan_with_groups(
+            &x_base,
+            &y,
+            &mics_base,
+            &roles,
+            1,
+            5,
+            &cfg,
+            &arms,
+            Some(&grouping),
+        );
+        let mut_fit = fit_plan_with_groups(
+            &x_mut,
+            &y,
+            &mics_mut,
+            &roles,
+            1,
+            5,
+            &cfg,
+            &arms,
+            Some(&grouping),
+        );
+
+        let (bf, mf) = (&base_fit.folds[0], &mut_fit.folds[0]);
+        let (bg, mg) = (
+            bf.grouped_holdout.as_ref().unwrap(),
+            mf.grouped_holdout.as_ref().unwrap(),
+        );
+        let (bc, mc) = (
+            bf.censored_screen.as_ref().unwrap(),
+            mf.censored_screen.as_ref().unwrap(),
+        );
+        let (ba, ma) = (bf.aft.as_ref().unwrap(), mf.aft.as_ref().unwrap());
+
+        // Candidate count ignores val-only support boost (f2 dropped in both).
+        assert_eq!(bg.candidates, 2);
+        assert_eq!(mg.candidates, 2);
+        assert_eq!(bc.candidates, 2);
+        assert_eq!(mc.candidates, 2);
+        assert_eq!(ba.candidates, 2);
+        assert_eq!(ma.candidates, 2);
+
+        // Censored screening reads strictly fit_m (bit-identical under val mutation).
+        assert_eq!(bc.screen, mc.screen);
+        assert_eq!(ba.screen, ma.screen);
+        assert_eq!(bc.screen.fit_samples, bc.holdout.fit_mic);
+        assert_eq!(ba.screen.fit_samples, ba.holdout.fit_mic);
+
+        // Even under strong val-only correlation on f1, all three arms screen f0 on fit_m
+        // (trees >= 1 and strictly separate test f0 carriers from non-carriers).
+        assert!(mg.trees >= 1 && mc.trees >= 1 && ma.trees >= 1);
+        assert!(mut_fit.grouped_holdout[0].unwrap() > mut_fit.grouped_holdout[1].unwrap());
+        assert!(mut_fit.censored_screen[0].unwrap() > mut_fit.censored_screen[1].unwrap());
+        assert!(mut_fit.aft[0].unwrap() > mut_fit.aft[1].unwrap());
+
+        // Sigma selection must minimize interval NLL on val, not fit_m:
+        // noiseless fit_m (+2/-2) prefers sigma=0.5, while high-spread val (+-4 around +-2)
+        // strictly prefers sigma=1.5.
+        let mut x_sig = BitMatrix::with_cols(n);
+        x_sig.push_row(f0.words());
+        let mut mics_sig = vec![Some(mic(0, Censor::Exact)); n];
+        for (i, slot) in mics_sig.iter_mut().enumerate().take(50) {
+            *slot = Some(mic(if f0.contains(i) { 2 } else { -2 }, Censor::Exact));
+        }
+        for &i in &fit_list {
+            mics_sig[i] = Some(mic(if f0.contains(i) { 2 } else { -2 }, Censor::Exact));
+        }
+        for (k, &i) in val_list.iter().enumerate() {
+            let base_v = if f0.contains(i) { 2 } else { -2 };
+            let jitter = if (k / 2) % 2 == 0 { 4 } else { -4 };
+            mics_sig[i] = Some(mic(base_v + jitter, Censor::Exact));
+        }
+        let sig_fit = fit_plan_with_groups(
+            &x_sig,
+            &y,
+            &mics_sig,
+            &roles,
+            1,
+            5,
+            &cfg,
+            &[Arm::Aft],
+            Some(&grouping),
+        );
+        let aft_sig = sig_fit.folds[0].aft.as_ref().unwrap();
+        assert_eq!(aft_sig.sigma, 1.5);
+        assert!(
+            aft_sig.val_nll > 2.0,
+            "val_nll={} should reflect high-spread val, not noiseless fit_m",
+            aft_sig.val_nll
+        );
     }
 }

@@ -118,6 +118,7 @@ src/lib.rs analysis::tests::learn_refuses_a_structure_or_matrix_not_built_from_t
 src/lib.rs analysis::tests::learn_refuses_counts_recorded_before_kset_digests
 src/lib.rs analysis::tests::learn_refuses_gene_calls_from_another_catalog_or_one_that_no_longer_loads
 src/lib.rs analysis::tests::learn_writes_reports_through_a_linked_results_or_species_directory
+src/lib.rs analysis::tests::load_study_groups_validates_formats_gzip_duplicates_and_cohort_overlap
 src/lib.rs analysis::tests::mutant_majority_cohorts_keep_wild_type_calls
 src/lib.rs analysis::tests::probe_assays_fail_instead_of_dropping_their_panel_without_ksets
 src/lib.rs analysis::tests::probe_assays_fail_on_a_kset_counted_at_another_k
@@ -456,6 +457,7 @@ src/lib.rs learn::micplan::tests::a_fold_without_an_mic_test_genome_is_not_fitte
 src/lib.rs learn::micplan::tests::aft_tunes_sigma_emits_nlls_and_survives_all_one_sided_training_folds
 src/lib.rs learn::micplan::tests::copy_connected_groups_merge_bridged_groups_and_holdout_keeps_them_intact
 src/lib.rs learn::micplan::tests::fold_breakpoints_and_medians_read_no_test_genome
+src/lib.rs learn::micplan::tests::grouped_arms_end_to_end_kill_val_candidate_screen_and_sigma_leaks
 src/lib.rs learn::micplan::tests::grouped_arms_split_before_screening_and_keep_released_and_ordered_bit_identical
 src/lib.rs learn::micplan::tests::one_dilution_step_gives_its_step_and_no_threshold
 src/lib.rs learn::micplan::tests::ordered_predictions_are_steps_inside_the_training_range

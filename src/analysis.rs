@@ -1347,8 +1347,11 @@ pub struct MicPlanResult {
 }
 
 /// Loads a genome-to-study/BioProject mapping from JSONL (plain or `.gz`,
-/// reading `genome_id` and `bioproject_accession` / `study` / `group`) or
-/// two-column TSV (`genome_id\tgroup`, skipping an optional header line).
+/// including multi-member `.gz`, reading `genome_id` and
+/// `bioproject_accession` / `study` / `group` with BV-BRC `value_text`
+/// semantics) or strict two-column TSV (`genome_id\tgroup`, skipping an
+/// optional header on the first non-empty line). Rejects malformed rows,
+/// conflicting duplicate `genome_id` entries, and empty mappings.
 fn load_study_groups(path: &std::path::Path) -> Result<HashMap<String, String>> {
     use std::io::{BufRead, BufReader};
     let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
@@ -1356,49 +1359,75 @@ fn load_study_groups(path: &std::path::Path) -> Result<HashMap<String, String>> 
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"))
     {
-        Box::new(BufReader::new(flate2::read::GzDecoder::new(file)))
+        Box::new(BufReader::new(flate2::read::MultiGzDecoder::new(file)))
     } else {
         Box::new(BufReader::new(file))
     };
+    let insert_unique = |map: &mut HashMap<String, String>,
+                         line_no: usize,
+                         id: String,
+                         group: String|
+     -> Result<()> {
+        if let Some(prev) = map.insert(id.clone(), group.clone()) {
+            anyhow::ensure!(
+                prev == group,
+                "{} line {line_no}: conflicting group for genome_id {id:?}: {prev:?} vs {group:?}",
+                path.display()
+            );
+        }
+        Ok(())
+    };
     let mut map = HashMap::new();
     let mut jsonl = None;
+    let mut first_non_empty = true;
     for (idx, line) in reader.lines().enumerate() {
-        let line = line.with_context(|| format!("read {} line {}", path.display(), idx + 1))?;
-        let trimmed = line.trim();
+        let line_no = idx + 1;
+        let line = line.with_context(|| format!("read {} line {line_no}", path.display()))?;
+        let raw = line.trim_end_matches(&['\r', '\n'][..]);
+        let trimmed = raw.trim();
         if trimmed.is_empty() {
             continue;
         }
+        let is_first = std::mem::replace(&mut first_non_empty, false);
         if *jsonl.get_or_insert_with(|| trimmed.starts_with('{')) {
             let v: serde_json::Value = serde_json::from_str(trimmed)
-                .with_context(|| format!("parse {} line {}", path.display(), idx + 1))?;
+                .with_context(|| format!("parse {} line {line_no}", path.display()))?;
             let id = v
                 .get("genome_id")
-                .and_then(|s| s.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .with_context(|| {
-                    format!("{} line {}: missing genome_id", path.display(), idx + 1)
-                })?;
+                .cloned()
+                .and_then(crate::bvbrc::value_text)
+                .with_context(|| format!("{} line {line_no}: missing genome_id", path.display()))?;
             if let Some(g) = ["bioproject_accession", "study", "group"]
                 .into_iter()
-                .find_map(|k| v.get(k)?.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .find_map(|k| v.get(k).cloned().and_then(crate::bvbrc::value_text))
             {
-                map.insert(id.to_string(), g.to_string());
+                insert_unique(&mut map, line_no, id, g)?;
             }
         } else {
-            let mut cols = trimmed.split('\t');
-            let (id, group) = (
-                cols.next().unwrap_or("").trim(),
-                cols.next().unwrap_or("").trim(),
+            let cols: Vec<&str> = raw.split('\t').collect();
+            anyhow::ensure!(
+                cols.len() == 2,
+                "{} line {line_no}: expected 2 tab-separated columns, got {}",
+                path.display(),
+                cols.len()
             );
-            if !(idx == 0 && id.eq_ignore_ascii_case("genome_id"))
-                && !id.is_empty()
-                && !group.is_empty()
-            {
-                map.insert(id.to_string(), group.to_string());
+            let (id, group) = (cols[0].trim(), cols[1].trim());
+            anyhow::ensure!(
+                !id.is_empty() && !group.is_empty(),
+                "{} line {line_no}: empty genome_id or group",
+                path.display()
+            );
+            if is_first && id.eq_ignore_ascii_case("genome_id") {
+                continue;
             }
+            insert_unique(&mut map, line_no, id.to_string(), group.to_string())?;
         }
     }
+    anyhow::ensure!(
+        !map.is_empty(),
+        "{}: no genome-to-study group entries found",
+        path.display()
+    );
     Ok(map)
 }
 
@@ -1702,6 +1731,13 @@ pub fn mic_plan_fold_file_with_groups(
         })
         .collect();
     let (primary_groups, primary_unit, primary_note) = if let Some(ref map) = external_groups {
+        anyhow::ensure!(
+            sample_ids.iter().any(|id| map.contains_key(id)),
+            "study groups file {} matches 0 of {} cohort genomes for {}",
+            study_groups_path.unwrap().display(),
+            sample_ids.len(),
+            spec.id
+        );
         (study_base_groups(&sample_ids, map), "study", None)
     } else if !genome_bioprojects.is_empty() {
         (
@@ -5985,5 +6021,120 @@ mod tests {
                 "no_study_groups_used_outer_folds"
             );
         }
+    }
+
+    #[test]
+    fn load_study_groups_validates_formats_gzip_duplicates_and_cohort_overlap() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+
+        // Multi-member .gz (concatenated gzip streams): both members must be read.
+        let gz_path = dir.path().join("multi.jsonl.gz");
+        let mut raw = Vec::new();
+        for chunk in [
+            "{\"genome_id\":\"g0\",\"bioproject_accession\":\"PRJ1\"}\n",
+            "{\"genome_id\":\"g1\",\"bioproject_accession\":[\"PRJ2\",\"PRJ3\"]}\n",
+        ] {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(chunk.as_bytes()).unwrap();
+            raw.extend_from_slice(&enc.finish().unwrap());
+        }
+        std::fs::write(&gz_path, &raw).unwrap();
+        let gz_map = load_study_groups(&gz_path).unwrap();
+        assert_eq!(gz_map.get("g0").map(String::as_str), Some("PRJ1"));
+        assert_eq!(gz_map.get("g1").map(String::as_str), Some("PRJ2;PRJ3"));
+
+        // 2-column TSV with leading blank lines, header on first non-empty line,
+        // and idempotent duplicate row.
+        let tsv_path = dir.path().join("studies.tsv");
+        std::fs::write(
+            &tsv_path,
+            "\n  \ngenome_id\tstudy\ng0\tS1\ng0\tS1\ng1\tS2\n",
+        )
+        .unwrap();
+        let tsv_map = load_study_groups(&tsv_path).unwrap();
+        assert_eq!(tsv_map.len(), 2);
+        assert_eq!(tsv_map.get("g0").map(String::as_str), Some("S1"));
+        assert_eq!(tsv_map.get("g1").map(String::as_str), Some("S2"));
+
+        // JSONL with string, array, and null accessions plus idempotent duplicate.
+        let jsonl_path = dir.path().join("studies.jsonl");
+        std::fs::write(
+            &jsonl_path,
+            "{\"genome_id\":\"g0\",\"bioproject_accession\":\"PRJ1\"}\n\
+             {\"genome_id\":\"g0\",\"bioproject_accession\":\"PRJ1\"}\n\
+             {\"genome_id\":\"g1\",\"bioproject_accession\":[\"PRJ2\",\"PRJ3\"]}\n\
+             {\"genome_id\":\"g2\",\"bioproject_accession\":null}\n",
+        )
+        .unwrap();
+        let jsonl_map = load_study_groups(&jsonl_path).unwrap();
+        assert_eq!(jsonl_map.len(), 2);
+        assert_eq!(jsonl_map.get("g1").map(String::as_str), Some("PRJ2;PRJ3"));
+
+        // Malformed CSV, 3-col TSV, empty columns, conflicting duplicates, empty files -> Err.
+        for (name, body, needle) in [
+            ("csv.tsv", "g0,S1\n", "expected 2 tab-separated columns"),
+            (
+                "three_col.tsv",
+                "g0\tS1\textra\n",
+                "expected 2 tab-separated columns",
+            ),
+            (
+                "three_hdr.tsv",
+                "genome_id\tgroup\textra\n",
+                "expected 2 tab-separated columns",
+            ),
+            ("empty_group.tsv", "g0\t\n", "empty genome_id or group"),
+            ("empty_id.tsv", "\tS1\n", "empty genome_id or group"),
+            ("dup_tsv.tsv", "g0\tS1\ng0\tS2\n", "conflicting group"),
+            (
+                "dup_jsonl.jsonl",
+                "{\"genome_id\":\"g0\",\"study\":\"S1\"}\n{\"genome_id\":\"g0\",\"study\":\"S2\"}\n",
+                "conflicting group",
+            ),
+            ("empty.tsv", "\n   \n", "no genome-to-study group entries"),
+            (
+                "null_only.jsonl",
+                "{\"genome_id\":\"g0\",\"bioproject_accession\":null}\n",
+                "no genome-to-study group entries",
+            ),
+        ] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            let err = load_study_groups(&p).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(needle),
+                "{name}: expected {needle:?} in {err:#}"
+            );
+        }
+
+        // Explicitly supplied --exp-mic-groups matching 0 cohort genomes must error
+        // without silently falling back to sample-level singletons.
+        let root = dir.path().join("data");
+        let layout = Layout::new(&root);
+        let input = mic_inputs();
+        write_inputs(&layout, &input, "");
+        let folds: Vec<Vec<usize>> = (0..5)
+            .map(|f| (0..150).filter(|i| i % 5 == f).collect())
+            .collect();
+        let fpath = dir.path().join("folds.json");
+        std::fs::write(&fpath, fold_file_text(&folds, &[], &[])).unwrap();
+        let disjoint = dir.path().join("disjoint.tsv");
+        std::fs::write(&disjoint, "genome_id\tstudy\nother_0\tS1\nother_1\tS2\n").unwrap();
+        let out = dir.path().join("disjoint_out");
+        let err = mic_plan_fold_file_with_groups(
+            &layout,
+            "fixture",
+            &fpath,
+            &out,
+            false,
+            &fold_file_config(),
+            &[micplan::Arm::Aft],
+            Some(&disjoint),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("matches 0 of"), "{err:#}");
+        assert!(!out.exists());
     }
 }

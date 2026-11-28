@@ -1614,9 +1614,9 @@ fn learn_fold_file(
 
 /// `grm learn --exp-mic`: the MIC models on the lineage split at `seed`
 /// (`analysis::mic_plan_species`), or on a fold file's folds at the
-/// release's seeds (`analysis::mic_plan_fold_file`; the parser refuses
-/// `--seed` beside `--fold-file`). Ends with lines of its own, which do not
-/// begin with the release line `learn_end_line` writes.
+/// release's seeds (`analysis::mic_plan_fold_file_with_groups`; the parser
+/// refuses `--seed` beside `--fold-file`). Ends with lines of its own, which
+/// do not begin with the release line `learn_end_line` writes.
 #[allow(clippy::too_many_arguments)]
 fn learn_mic(
     layout: &Layout,
