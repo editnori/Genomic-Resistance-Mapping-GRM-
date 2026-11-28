@@ -48,6 +48,12 @@ pub struct LinearAftModel {
 impl LinearAftModel {
     /// Predicts log2 MIC location for every column in `x`.
     pub fn predict(&self, x: &BitMatrix) -> Vec<f64> {
+        assert!(
+            self.features.len() == self.weights.len()
+                && self.features.len() == self.means.len()
+                && self.features.len() == self.inv_stds.len(),
+            "linear AFT parameter lengths must match"
+        );
         let mut offset = self.intercept;
         for ((&w, &mean), &inv_std) in self.weights.iter().zip(&self.means).zip(&self.inv_stds) {
             offset -= w * mean * inv_std;
@@ -111,14 +117,23 @@ pub fn fit_linear_aft(
         "fit_mask length must match sample count"
     );
 
-    let base = gbt::aft_interval_base(value, censor, sigma, fit_mask);
     let fit_indices: Vec<usize> = fit_mask.iter_ones().collect();
-    let has_lower = fit_indices
+    // Extract and validate fit_mask targets before aft_interval_base or early returns;
+    // samples outside fit_mask are never read.
+    let fit_value: Vec<f64> = fit_indices.iter().map(|&i| value[i]).collect();
+    let fit_censor: Vec<Censor> = fit_indices.iter().map(|&i| censor[i]).collect();
+    assert!(
+        fit_value.iter().all(|v| v.is_finite()),
+        "target MIC values on fit_mask must be finite"
+    );
+
+    let base = gbt::aft_interval_base(value, censor, sigma, fit_mask);
+    let has_lower = fit_censor
         .iter()
-        .any(|&i| matches!(censor[i], Censor::Exact | Censor::Above));
-    let has_upper = fit_indices
+        .any(|&c| matches!(c, Censor::Exact | Censor::Above));
+    let has_upper = fit_censor
         .iter()
-        .any(|&i| matches!(censor[i], Censor::Exact | Censor::AtMost));
+        .any(|&c| matches!(c, Censor::Exact | Censor::AtMost));
     if fit_indices.is_empty() || !has_lower || !has_upper {
         return LinearAftModel {
             intercept: base,
@@ -135,14 +150,6 @@ pub fn fit_linear_aft(
     let m_len = fit_indices.len();
     let m = m_len as f64;
     let inv_m = 1.0 / m;
-
-    // Extract fit_mask targets only; outside samples are never read.
-    let fit_value: Vec<f64> = fit_indices.iter().map(|&i| value[i]).collect();
-    let fit_censor: Vec<Censor> = fit_indices.iter().map(|&i| censor[i]).collect();
-    assert!(
-        fit_value.iter().all(|v| v.is_finite()),
-        "target MIC values on fit_mask must be finite"
-    );
 
     let mut kept_features = Vec::new();
     let mut means = Vec::new();
@@ -331,6 +338,9 @@ pub fn fit_linear_aft(
         let y: Vec<f64> = g_new.iter().zip(&g).map(|(&a, &b)| a - b).collect();
         let sy = dot(&s, &y);
         let s_norm = dot(&s, &s).sqrt();
+        if s_norm == 0.0 {
+            break;
+        }
         let y_norm = dot(&y, &y).sqrt();
         if sy.is_finite()
             && s_norm.is_finite()
@@ -629,5 +639,29 @@ mod tests {
                     .all(|v| v.is_finite() && *v == expected)
             );
         }
+
+        // Non-finite value on fit_mask panics even on a one-sided fold.
+        let mut bad_vals = vec![-2.0; n];
+        bad_vals[0] = f64::NAN;
+        let bad_cens = vec![Censor::AtMost; n];
+        assert!(
+            std::panic::catch_unwind(|| {
+                fit_linear_aft(&x, &bad_vals, &bad_cens, &fit_mask, &[0], 1.0, 0.1)
+            })
+            .is_err()
+        );
+
+        // Mismatched parameter lengths panic in predict.
+        let bad_model = LinearAftModel {
+            intercept: 0.0,
+            features: vec![0, 1],
+            means: vec![0.5],
+            inv_stds: vec![2.0, 2.0],
+            weights: vec![0.1, 0.2],
+            sigma: 1.0,
+            lambda: 0.1,
+            iterations: 1,
+        };
+        assert!(std::panic::catch_unwind(|| bad_model.predict(&x)).is_err());
     }
 }

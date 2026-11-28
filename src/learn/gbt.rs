@@ -701,7 +701,7 @@ fn fit_inner(
     let mut tally = Tally::default();
     let mut grown = 0;
 
-    if !(features.is_empty() && early_stop) {
+    if !(features.is_empty() && init.is_some()) {
         let mut rng = ChaCha8Rng::seed_from_u64(params.seed);
         let per_tree = ((features.len() as f64 * params.colsample).ceil() as usize).max(1);
         for _ in 0..params.rounds {
@@ -715,6 +715,13 @@ fn fit_inner(
                     .collect()
             };
             let tree = grow(x, fit_mask, &grad, &candidates, params, traced, &mut tally);
+            if init.is_some() && tree.nodes[0].feature.is_none() {
+                since_best += 1;
+                if early_stop && since_best >= params.patience {
+                    break;
+                }
+                continue;
+            }
             grown += 1;
             tree.add_to(x, &mut f);
             trees.push(tree);
@@ -805,6 +812,10 @@ pub fn screen_aft_residuals(
     let (mut gt, mut ht) = (0.0, 0.0);
     for i in fit_mask.iter_ones() {
         assert!(
+            value[i].is_finite(),
+            "target MIC value must be finite on fit_mask"
+        );
+        assert!(
             base_margin[i].is_finite(),
             "base_margin must be finite on fit_mask"
         );
@@ -831,9 +842,14 @@ pub fn screen_aft_residuals(
                 && hl + lambda > 0.0
                 && hr + lambda > 0.0
             {
-                0.5 * (gl * gl / (hl + lambda) + gr * gr / (hr + lambda) - parent_score)
+                let gain = 0.5 * (gl * gl / (hl + lambda) + gr * gr / (hr + lambda) - parent_score);
+                if gain.is_finite() {
+                    gain
+                } else {
+                    f64::NEG_INFINITY
+                }
             } else {
-                0.0
+                f64::NEG_INFINITY
             };
             (score, f as u32)
         })
@@ -1571,41 +1587,45 @@ mod tests {
         let n = 40;
         let x = BitMatrix::with_cols(n);
         let y = Bits::from_indices(n, (0..n).filter(|i| i % 2 == 0));
+        // Asymmetric targets so Censored median != mean and one-sided AFT has
+        // nonzero root gradient, exercising bit-for-bit parity with fit_traced.
         let value: Vec<f64> = (0..n)
-            .map(|i| if i % 2 == 0 { 2.0 } else { -1.0 })
+            .map(|i| if i % 4 == 0 { 4.0 } else { -1.0 })
             .collect();
         let censor = vec![Censor::Exact; n];
+        let one_sided_val = vec![-2.0; n];
+        let one_sided_cen = vec![Censor::AtMost; n];
         let fit_mask = Bits::from_indices(n, 0..30);
         let valid = Bits::from_indices(n, 30..n);
         let params = GbtParams {
             rounds: 20,
-            patience: 5,
+            patience: 20,
             ..Default::default()
         };
 
-        let m_log = fit(
-            &x,
-            &Objective::Logistic { y: &y },
-            &fit_mask,
-            &valid,
-            &[],
-            &params,
-        );
+        let check_parity = |obj: &Objective| {
+            let m_fit = fit(&x, obj, &fit_mask, &valid, &[], &params);
+            let (mut m_full, trace) = fit_traced(&x, obj, &fit_mask, &valid, &[], &params, false);
+            assert_eq!(trace.len(), params.rounds + 1);
+            m_full.trees.truncate(best_round(&trace));
+            assert_eq!(m_fit.base.to_bits(), m_full.base.to_bits());
+            assert_eq!(m_fit.trees.len(), m_full.trees.len());
+            let p_fit = m_fit.margin(&x);
+            let p_full = m_full.margin(&x);
+            for i in 0..n {
+                assert_eq!(p_fit[i].to_bits(), p_full[i].to_bits(), "sample {i}");
+            }
+            m_fit
+        };
+
+        let m_log = check_parity(&Objective::Logistic { y: &y });
         assert!(m_log.trees.is_empty());
         assert!(m_log.predict_proba(&x).iter().all(|&p| p == 0.5));
 
-        let m_cen = fit(
-            &x,
-            &Objective::Censored {
-                value: &value,
-                censor: &censor,
-            },
-            &fit_mask,
-            &valid,
-            &[],
-            &params,
-        );
-        assert!(m_cen.trees.is_empty());
+        let m_cen = check_parity(&Objective::Censored {
+            value: &value,
+            censor: &censor,
+        });
         assert!(m_cen.margin(&x).iter().all(|v| v.is_finite()));
 
         let aft_obj = Objective::AftInterval {
@@ -1613,9 +1633,16 @@ mod tests {
             censor: &censor,
             sigma: 1.0,
         };
-        let m_aft = fit(&x, &aft_obj, &fit_mask, &valid, &[], &params);
-        assert!(m_aft.trees.is_empty());
+        let m_aft = check_parity(&aft_obj);
         assert!(m_aft.margin(&x).iter().all(|v| v.is_finite()));
+
+        let one_sided_obj = Objective::AftInterval {
+            value: &one_sided_val,
+            censor: &one_sided_cen,
+            sigma: 1.0,
+        };
+        let m_one = check_parity(&one_sided_obj);
+        assert!(m_one.margin(&x).iter().all(|v| v.is_finite()));
 
         let init: Vec<f64> = (0..n).map(|i| i as f64 * 0.125 - 2.0).collect();
         let m_res = fit_with_init_margin(&x, &aft_obj, &fit_mask, &valid, &[], &params, &init);
@@ -1624,6 +1651,108 @@ mod tests {
         for i in 0..n {
             assert_eq!(pred[i].to_bits(), init[i].to_bits());
         }
+    }
+
+    #[test]
+    fn fit_with_init_margin_skips_zero_split_constant_trees_and_preserves_init_margin() {
+        let n = 60;
+        // Feature 0 is present on only 1 fit sample, so hl < min_child_weight = 1.0
+        // at sigma = 1.5 and no feature split is possible. Targets sit +3 above
+        // init_margin on both fit and valid, so a 0-split constant leaf tree would
+        // lower valid loss if allowed.
+        let x = matrix(&[vec![0]], n);
+        let fit_mask = Bits::from_indices(n, 0..40);
+        let valid = Bits::from_indices(n, 40..n);
+        let init_margin = vec![-1.0; n];
+        let value = vec![2.0; n];
+        let censor = vec![Censor::Exact; n];
+        let obj = Objective::AftInterval {
+            value: &value,
+            censor: &censor,
+            sigma: 1.5,
+        };
+        let model = fit_with_init_margin(
+            &x,
+            &obj,
+            &fit_mask,
+            &valid,
+            &[0],
+            &GbtParams {
+                rounds: 30,
+                patience: 5,
+                max_depth: 2,
+                min_child_weight: 1.0,
+                ..Default::default()
+            },
+            &init_margin,
+        );
+        assert!(model.trees.is_empty());
+        assert_eq!(model.base, 0.0);
+        let pred = model.margin_from(&x, &init_margin);
+        for i in 0..n {
+            assert_eq!(pred[i].to_bits(), init_margin[i].to_bits(), "sample {i}");
+        }
+    }
+
+    #[test]
+    fn screen_aft_residuals_ranks_splittable_negative_gain_above_unsplittable_features() {
+        // n = 100, sigma = 1.5, lambda = 1.0, min_child_weight = 1.0:
+        // h_floor = 0.25 / 1.5 = 0.1667, and uniform residual shift yields gt != 0.
+        // Feature 0 has 3 carriers (hl < 1.0 -> unsplittable); feature 1 has 50
+        // carriers (hl, hr >= 1.0 -> valid split, with negative exact gain due to
+        // lambda > 0 and equal child mean gradients). limit = 1 must pick [1], not [0].
+        let n = 100;
+        let fit_mask = Bits::ones(n);
+        let f0: Vec<usize> = vec![0, 1, 2];
+        let f1: Vec<usize> = (0..50).collect();
+        let x = matrix(&[f0, f1], n);
+        let base_margin = vec![0.0; n];
+        let value = vec![3.0; n];
+        let censor = vec![Censor::Exact; n];
+        assert_eq!(
+            screen_aft_residuals(
+                &x,
+                &value,
+                &censor,
+                &base_margin,
+                1.5,
+                &fit_mask,
+                1.0,
+                1.0,
+                1,
+            ),
+            vec![1]
+        );
+        assert_eq!(
+            screen_aft_residuals(
+                &x,
+                &value,
+                &censor,
+                &base_margin,
+                1.5,
+                &fit_mask,
+                1.0,
+                1.0,
+                2,
+            ),
+            vec![1, 0]
+        );
+        // When all features are unsplittable, tie-breaking stays lowest index first.
+        let x_bad = matrix(&[vec![0], vec![1], vec![2]], n);
+        assert_eq!(
+            screen_aft_residuals(
+                &x_bad,
+                &value,
+                &censor,
+                &base_margin,
+                1.5,
+                &fit_mask,
+                1.0,
+                1.0,
+                3,
+            ),
+            vec![0, 1, 2]
+        );
     }
 
     #[test]

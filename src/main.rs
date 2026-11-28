@@ -4456,6 +4456,37 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("is not a directory"), "{err:#}");
         assert!(!dir.path().join("data").exists());
+
+        // Passing --exp-mic-program-tables without any AMR arm fails closed before reading data.
+        let real_tables = dir.path().join("real_tables");
+        std::fs::create_dir_all(&real_tables).unwrap();
+        let prog_ok = grm::analysis::MicProgramConfig {
+            tables: real_tables,
+            column: grm::input_arms::Column::Symbol,
+            rows: grm::input_arms::Rows::Amr,
+            catalog_version: None,
+        };
+        for arm in [MicArmArg::Released, MicArmArg::Ordered, MicArmArg::Aft] {
+            let err = learn_mic(
+                &layout,
+                &species,
+                &[],
+                false,
+                10,
+                42,
+                None,
+                Some(&out_dir),
+                None,
+                Some(&prog_ok),
+                &[arm],
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("requires at least one AMR arm"),
+                "{arm:?}: {err:#}"
+            );
+            assert!(!dir.path().join("data").exists());
+        }
     }
 
     #[test]

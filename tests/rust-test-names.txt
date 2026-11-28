@@ -409,11 +409,13 @@ src/lib.rs learn::gbt::tests::early_stopping_can_keep_the_unboosted_baseline
 src/lib.rs learn::gbt::tests::equal_counts_on_other_samples_follow_the_rounded_gain_under_both_rules
 src/lib.rs learn::gbt::tests::fit_and_fit_with_init_margin_handle_empty_features_cleanly
 src/lib.rs learn::gbt::tests::fit_with_init_margin_recovers_orthogonal_residual_shift_and_lowers_val_nll
+src/lib.rs learn::gbt::tests::fit_with_init_margin_skips_zero_split_constant_trees_and_preserves_init_margin
 src/lib.rs learn::gbt::tests::fit_with_init_margin_with_no_improving_tree_preserves_init_margin_bit_for_bit
 src/lib.rs learn::gbt::tests::logistic_boosting_learns_an_interaction
 src/lib.rs learn::gbt::tests::pure_xor_keeps_no_tree
 src/lib.rs learn::gbt::tests::rounding_puts_the_mirrored_feature_first_unless_the_rule_is_exact
 src/lib.rs learn::gbt::tests::screen_aft_residuals_ranks_residual_signal_strictly_from_fit_mask
+src/lib.rs learn::gbt::tests::screen_aft_residuals_ranks_splittable_negative_gain_above_unsplittable_features
 src/lib.rs learn::gbt::tests::the_exact_rule_moves_a_split_only_to_the_same_two_groups
 src/lib.rs learn::gbt::tests::the_exact_rule_takes_the_same_groups_where_rounding_turns_them_away
 src/lib.rs learn::inner_pick::tests::a_supplied_split_writes_its_pick_with_no_default

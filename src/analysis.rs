@@ -1393,6 +1393,11 @@ pub fn validate_mic_program_config(
             "--exp-mic arms aft-amr, linear-aft-amr, and amr-plus-k31-resid require --exp-mic-program-tables DIR"
         );
     }
+    if !needs_program && program.is_some() {
+        anyhow::bail!(
+            "--exp-mic-program-tables requires at least one AMR arm (aft-amr, linear-aft-amr, or amr-plus-k31-resid)"
+        );
+    }
     if let Some(cfg) = program {
         anyhow::ensure!(
             cfg.tables.is_dir(),
@@ -1410,13 +1415,21 @@ pub fn validate_mic_program_config(
 }
 
 fn validate_program_genome_id(id: &str) -> Result<()> {
+    let file_name = format!("{id}.tsv");
+    let mut components = std::path::Path::new(&file_name).components();
+    let single_normal = matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
     anyhow::ensure!(
         !id.is_empty()
             && id != "."
             && id != ".."
             && !id.contains('/')
             && !id.contains('\\')
-            && !id.contains('\0'),
+            && !id.contains(':')
+            && !id.contains('\0')
+            && single_normal,
         "invalid cohort genome id for program table lookup"
     );
     Ok(())
@@ -1427,8 +1440,9 @@ fn update_len_prefixed(ctx: &mut ring::digest::Context, bytes: &[u8]) {
     ctx.update(bytes);
 }
 
-/// Loads AMRFinderPlus per-genome tables for a cohort via `input_arms`,
-/// pins their raw bytes with SHA-256, and builds the label-free program matrix.
+/// Loads AMRFinderPlus per-genome tables for a cohort in a single pass per
+/// file, hashes the exact raw bytes with SHA-256, parses calls from the same
+/// buffer via `input_arms::read_table`, and builds the label-free program matrix.
 fn load_mic_program_block(
     cfg: &MicProgramConfig,
     sample_ids: &[String],
@@ -1453,17 +1467,33 @@ fn load_mic_program_block(
     for id in sample_ids {
         validate_program_genome_id(id)?;
     }
-    let calls = crate::input_arms::cohort_calls(&cfg.tables, sample_ids, cfg.column, cfg.rows)?;
+    let missing = sample_ids
+        .iter()
+        .filter(|id| !cfg.tables.join(format!("{id}.tsv")).is_file())
+        .count();
+    if missing > 0 {
+        anyhow::bail!(
+            "{missing} of {} cohort genomes have no program table in {}; the arm fills no row",
+            sample_ids.len(),
+            cfg.tables.display()
+        );
+    }
+    let mut order: Vec<usize> = (0..sample_ids.len()).collect();
+    order.sort_unstable_by(|&a, &b| sample_ids[a].cmp(&sample_ids[b]));
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     update_len_prefixed(&mut ctx, cfg.column.name().as_bytes());
     update_len_prefixed(&mut ctx, cfg.rows.name().as_bytes());
-    let mut sorted_ids: Vec<&str> = sample_ids.iter().map(String::as_str).collect();
-    sorted_ids.sort_unstable();
-    for id in sorted_ids {
+    let mut calls: Vec<BTreeSet<String>> = vec![BTreeSet::new(); sample_ids.len()];
+    for idx in order {
+        let id = &sample_ids[idx];
         let path = cfg.tables.join(format!("{id}.tsv"));
         let raw = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
         update_len_prefixed(&mut ctx, id.as_bytes());
         update_len_prefixed(&mut ctx, &raw);
+        let text =
+            String::from_utf8(raw).with_context(|| format!("read UTF-8 {}", path.display()))?;
+        calls[idx] = crate::input_arms::read_table(&text, cfg.column, cfg.rows)
+            .with_context(|| format!("table {}", path.display()))?;
     }
     let digest = ctx.finish();
     let tables_sha256: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
@@ -6354,8 +6384,18 @@ mod tests {
         write_inputs(&layout, &input, "");
         let cfg = fold_file_config();
 
-        // Path-traversal genome ids are rejected before joining `<id>.tsv`.
-        for bad in ["", ".", "..", "../secret", "a/b", "a\\b", "g0\0x"] {
+        // Path-traversal and colon/ADS genome ids are rejected before joining `<id>.tsv`.
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../secret",
+            "a/b",
+            "a\\b",
+            "C:evil",
+            "g0:ads",
+            "g0\0x",
+        ] {
             assert!(validate_program_genome_id(bad).is_err(), "accepted {bad:?}");
         }
         assert!(validate_program_genome_id("g0").is_ok());
@@ -6563,6 +6603,25 @@ mod tests {
         let ff_doc: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&ff_path).unwrap()).unwrap();
         assert_eq!(ff_doc["program_inputs"]["tables_sha256"], sha_b);
+
+        // Reject --exp-mic-program-tables when no AMR arm is requested.
+        let non_amr_out = dir.path().join("non_amr_with_prog");
+        let err = mic_plan_species_with_options(
+            &layout,
+            "fixture",
+            &[],
+            false,
+            &cfg,
+            &[micplan::Arm::Released, micplan::Arm::Aft],
+            &non_amr_out,
+            Some(&prog_cfg),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("requires at least one AMR arm"),
+            "{err:#}"
+        );
+        assert!(!non_amr_out.exists());
 
         let bad_ver = MicProgramConfig {
             catalog_version: Some("   ".into()),
