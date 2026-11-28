@@ -71,6 +71,11 @@ enum Command {
         /// object {genome_ids, reason, label_dependent}; none when omitted.
         #[arg(long)]
         stratum: Option<PathBuf>,
+        /// Versioned clinical breakpoint TSV table for opt-in exact-mg/L MIC
+        /// interpretation (`grm::breakpoints`). When omitted, curated outputs
+        /// are unchanged.
+        #[arg(long)]
+        breakpoint_table: Option<PathBuf>,
     },
     /// Compare each curated species' selected genomes with the species'
     /// reference genome (Mash distance and GC) and record the genomes whose
@@ -744,6 +749,7 @@ fn run(cli: Cli) -> Result<()> {
             label_rule,
             selection_seed,
             stratum,
+            breakpoint_table,
         } => {
             let rule = selection_rule(selection, selection_seed, stratum)?;
             run_curate_with(
@@ -753,6 +759,7 @@ fn run(cli: Cli) -> Result<()> {
                 sigdrug_vocabulary,
                 &rule,
                 label_rule.into(),
+                breakpoint_table.as_deref(),
             )
         }
         Command::SpeciesCheck { sketch_only, reset } => species_check(&layout, sketch_only, reset),
@@ -2335,6 +2342,7 @@ fn run_curate(
         sigdrug,
         &Selector::Legacy,
         curate::LabelRule::default(),
+        None,
     )
 }
 
@@ -2345,6 +2353,7 @@ fn run_curate_with(
     sigdrug: Option<PathBuf>,
     selector: &Selector,
     label_rule: curate::LabelRule,
+    breakpoint_table: Option<&std::path::Path>,
 ) -> Result<()> {
     // `grm learn` gates each dataset at this minimum; below the outer fold
     // count, a random-split fold lacks a class and `grm learn` stops with an
@@ -2356,6 +2365,9 @@ fn run_curate_with(
         min_class >= folds,
         "--min-class {min_class} is below {folds}: each of the {folds} random-split folds needs a resistant and a susceptible genome"
     );
+    let table = breakpoint_table
+        .map(grm::breakpoints::BreakpointTable::from_file)
+        .transpose()?;
     let records: Vec<AmrRecord> = bvbrc::read_jsonl(&layout.amr())?;
     let genomes: Vec<GenomeRecord> = bvbrc::read_jsonl(&layout.genomes())?;
     let mlst: HashMap<&str, &str> = genomes
@@ -2365,6 +2377,7 @@ fn run_curate_with(
     let cfg = QcConfig {
         min_class,
         label_rule,
+        breakpoint_table: table.as_ref().map(grm::breakpoints::BreakpointTable::meta),
         ..Default::default()
     };
     let vocab = match &sigdrug {
@@ -2388,7 +2401,14 @@ fn run_curate_with(
         None
     };
     let wrong_species = check.as_ref().map(|c| c.failures()).unwrap_or_default();
-    let mut curated = curate::curate(&records, &genomes, &cfg, &wrong_species, &mut resolver)?;
+    let mut curated = curate::curate_with_breakpoints(
+        &records,
+        &genomes,
+        &cfg,
+        &wrong_species,
+        &mut resolver,
+        table.as_ref(),
+    )?;
 
     let dir = layout.curated();
     std::fs::create_dir_all(&dir)?;
@@ -2709,9 +2729,133 @@ mod tests {
             None,
             &Selector::Legacy,
             curate::LabelRule::IntermediateAside,
+            None,
         )
         .unwrap();
         assert_eq!(qc(&layout)[0]["label_rule"], "intermediate-aside");
+    }
+
+    #[test]
+    fn curate_breakpoint_table_cli_pins_sha256_and_none_preserves_exact_bytes() {
+        // Default CLI parses breakpoint_table as None; --breakpoint-table wires Some.
+        let cli_none = Cli::try_parse_from(["grm", "curate"]).unwrap();
+        let Command::Curate {
+            breakpoint_table: bp_none,
+            ..
+        } = cli_none.command
+        else {
+            panic!("not curate");
+        };
+        assert!(bp_none.is_none());
+
+        let cli_some =
+            Cli::try_parse_from(["grm", "curate", "--breakpoint-table", "bp.tsv"]).unwrap();
+        let Command::Curate {
+            breakpoint_table: bp_some,
+            ..
+        } = cli_some.command
+        else {
+            panic!("not curate");
+        };
+        assert_eq!(bp_some.as_deref(), Some(Path::new("bp.tsv")));
+
+        // Byte-for-byte parity when --breakpoint-table is omitted.
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        species_check_fixture(dir_a.path());
+        species_check_fixture(dir_b.path());
+        let layout_a = Layout::new(dir_a.path());
+        let layout_b = Layout::new(dir_b.path());
+        let folds = grm::learn::eval::EvalConfig::default().folds;
+        run_curate(&layout_a, 30, folds, None).unwrap();
+        run_curate_with(
+            &layout_b,
+            30,
+            folds,
+            None,
+            &Selector::Legacy,
+            curate::LabelRule::default(),
+            None,
+        )
+        .unwrap();
+
+        for name in [
+            "qc.json",
+            "phenotypes.jsonl",
+            "datasets.json",
+            "funnel.json",
+        ] {
+            let bytes_a = std::fs::read(layout_a.curated().join(name)).unwrap();
+            let bytes_b = std::fs::read(layout_b.curated().join(name)).unwrap();
+            assert_eq!(
+                bytes_a, bytes_b,
+                "{name} bytes drifted without breakpoint table"
+            );
+            let text = String::from_utf8(bytes_a).unwrap();
+            assert!(
+                !text.contains("breakpoint_table"),
+                "{name} leaked breakpoint_table"
+            );
+            assert!(!text.contains("public_mic_"), "{name} leaked public_mic_");
+        }
+
+        // Valid TSV pins SHA-256 in qc.json and writes public_mic_summary in funnel.json
+        // without changing datasets.json.
+        let tsv_content = concat!(
+            "species\tantibiotic\tformulation\tmethod\tunits\tindication\ts_le_mg_l\tr_gt_mg_l\tatu_lo_mg_l\tatu_hi_mg_l\tauthority\tedition\tnotes\n",
+            "Escherichia coli\tmeropenem\tsingle\tmic\tmg/L\tsystemic\t2\t8\t\t\tSYNTHETIC\tv1\tfixture\n",
+        );
+        let bp_path = dir_b.path().join("synthetic_bp.tsv");
+        std::fs::write(&bp_path, tsv_content).unwrap();
+        let expected_table = grm::breakpoints::BreakpointTable::from_file(&bp_path).unwrap();
+
+        run_curate_with(
+            &layout_b,
+            30,
+            folds,
+            None,
+            &Selector::Legacy,
+            curate::LabelRule::default(),
+            Some(&bp_path),
+        )
+        .unwrap();
+
+        let qc_b = curated_json(&layout_b, "qc.json");
+        assert_eq!(
+            qc_b[0]["breakpoint_table"],
+            serde_json::to_value(expected_table.meta()).unwrap()
+        );
+        let funnel_b = curated_json(&layout_b, "funnel.json");
+        assert!(funnel_b.get("public_mic_summary").is_some());
+        assert_eq!(
+            std::fs::read(layout_a.curated().join("datasets.json")).unwrap(),
+            std::fs::read(layout_b.curated().join("datasets.json")).unwrap(),
+            "datasets.json must remain unchanged when --breakpoint-table is supplied"
+        );
+
+        // Invalid TSV (duplicate key) fails closed.
+        let bad_path = dir_b.path().join("bad_bp.tsv");
+        std::fs::write(
+            &bad_path,
+            concat!(
+                "species\tantibiotic\tformulation\tmethod\tunits\tindication\ts_le_mg_l\tr_gt_mg_l\tatu_lo_mg_l\tatu_hi_mg_l\tauthority\tedition\tnotes\n",
+                "Escherichia coli\tmeropenem\tsingle\tmic\tmg/L\tsystemic\t2\t8\t\t\tSYNTHETIC\tv1\t\n",
+                "Escherichia coli\tmeropenem\tsingle\tmic\tmg/L\tsystemic\t2\t8\t\t\tSYNTHETIC\tv1\t\n",
+            ),
+        )
+        .unwrap();
+        assert!(
+            run_curate_with(
+                &layout_b,
+                30,
+                folds,
+                None,
+                &Selector::Legacy,
+                curate::LabelRule::default(),
+                Some(&bad_path),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -4764,6 +4908,7 @@ mod tests {
             None,
             &rule,
             curate::LabelRule::default(),
+            None,
         )
         .unwrap();
         let species_dir = layout.species_dir("escherichia_coli");
@@ -5109,6 +5254,9 @@ mod tests {
                 methods: vec![],
                 standards: vec![],
                 n_records: 1,
+                public_mic_call: None,
+                public_mic_atu: None,
+                public_mic_status: None,
             });
         }
         let names: Vec<&str> = ids.iter().map(String::as_str).collect();
