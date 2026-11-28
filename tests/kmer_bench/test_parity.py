@@ -342,7 +342,7 @@ class ParityReferenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "inconsistent bucket table"):
                 parity.read_kset(bad_tot)
 
-            # Corrupt varint gap spilling past bucket range must be rejected (catches F14).
+            # Corrupt varint gap spilling past bucket range must be rejected.
             space6 = parity.KmerSpace(6)
             valid6 = root / "valid6.kset"
             # At k=6 (12 bits, 10 bucket bits), each bucket holds 4 values (0..3).
@@ -354,6 +354,37 @@ class ParityReferenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not match count and range"):
                 parity.read_kset(bad_rng)
 
+            # Backward bucket offsets (end < start) and count > slice len must be rejected (catches F14).
+            # Start from valid6 (1 k-mer in bucket 0, 1 varint byte = 0x01).
+            # Set bucket 0: [0,1] count=1; bucket 1: [1,0] count=0 (end < start!); bucket 2: [0,1] count=1;
+            # total n_kmers = 2, offsets[0] = 0, offsets[BUCKETS] = 1 -> only line 318 catches this!
+            raw_back = bytearray(valid6.read_bytes())
+            name_len = struct.unpack_from("<I", raw_back, 20)[0]
+            off_start = 24 + name_len
+            cnt_start = off_start + (parity.BUCKETS + 1) * 8
+            struct.pack_into("<Q", raw_back, 12, 2)  # n_kmers = 2
+            struct.pack_into("<Q", raw_back, off_start + 0 * 8, 0)
+            struct.pack_into("<Q", raw_back, off_start + 1 * 8, 1)
+            struct.pack_into("<Q", raw_back, off_start + 2 * 8, 0)  # end < start for bucket 1!
+            for bi in range(3, parity.BUCKETS + 1):
+                struct.pack_into("<Q", raw_back, off_start + bi * 8, 1)
+            struct.pack_into("<I", raw_back, cnt_start + 0 * 4, 1)
+            struct.pack_into("<I", raw_back, cnt_start + 1 * 4, 0)
+            struct.pack_into("<I", raw_back, cnt_start + 2 * 4, 1)
+            bad_back = root / "bad_back_offset.kset"
+            bad_back.write_bytes(raw_back)
+            with self.assertRaisesRegex(ValueError, "inconsistent bucket 1 bounds"):
+                parity.read_kset(bad_back)
+
+            # More k-mers claimed in bucket 0 than bytes in slice (counts[0] > end - start).
+            raw_over = bytearray(valid6.read_bytes())
+            struct.pack_into("<Q", raw_over, 12, 2)
+            struct.pack_into("<I", raw_over, cnt_start + 0 * 4, 2)
+            bad_over = root / "bad_count_over.kset"
+            bad_over.write_bytes(raw_over)
+            with self.assertRaisesRegex(ValueError, "inconsistent bucket 0 bounds"):
+                parity.read_kset(bad_over)
+
             # Corrupt magic must be rejected.
             raw_magic = bytearray(valid_path.read_bytes())
             raw_magic[0:8] = b"BADMAGIC"
@@ -361,6 +392,51 @@ class ParityReferenceTests(unittest.TestCase):
             bad_magic.write_bytes(raw_magic)
             with self.assertRaisesRegex(ValueError, "invalid kset magic"):
                 parity.read_kset(bad_magic)
+
+    def test_read_kset_verifies_sidecar_digest_and_rejects_bit_flip(self):
+        # Covers Finding 18: a flipped varint byte that decodes to a different valid k-mer set
+        # must fail against the sibling <id>.json sidecar's kset_digest.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            space = parity.KmerSpace(21)
+            vals = sorted({space.mix(i * 17 + 3) for i in range(40)})
+            kset_path = root / "syn_g0000.kset"
+            sidecar_path = root / "syn_g0000.json"
+            parity.write_kset(kset_path, "syn_g0000", space, vals)
+            good_digest = parity.kset_digest(vals)
+            sidecar_path.write_text(
+                json.dumps({"genome_id": "syn_g0000", "n_kmers": len(vals), "kset_digest": good_digest}),
+                encoding="utf-8",
+            )
+            loaded = parity.read_kset(kset_path)
+            self.assertEqual(loaded.digest, good_digest)
+
+            # Flip 1 bit in the last varint byte so the file still parses cleanly with a different value.
+            raw = bytearray(kset_path.read_bytes())
+            raw[-1] ^= 0x01
+            kset_path.write_bytes(raw)
+            unchecked = parity.read_kset(kset_path, check_sidecar=False)
+            self.assertNotEqual(unchecked.digest, good_digest)
+            with self.assertRaisesRegex(ValueError, "sidecar kset_digest mismatch"):
+                parity.read_kset(kset_path)
+
+            # Restore valid .kset, corrupt sidecar n_kmers -> rejected.
+            parity.write_kset(kset_path, "syn_g0000", space, vals)
+            sidecar_path.write_text(
+                json.dumps({"genome_id": "syn_g0000", "n_kmers": len(vals) + 1, "kset_digest": good_digest}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "sidecar n_kmers mismatch"):
+                parity.read_kset(kset_path)
+
+            # Corrupt sidecar JSON syntax -> rejected.
+            sidecar_path.write_text("{not valid json", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "unreadable sidecar json"):
+                parity.read_kset(kset_path)
+
+            # Without a sidecar file, read_kset still succeeds cleanly.
+            sidecar_path.unlink()
+            self.assertEqual(parity.read_kset(kset_path).digest, good_digest)
 
     def test_external_dump_parsers_tsv_fasta_and_sum_both_strands(self):
         # Verifies TSV and FASTA dump parsing AND summing counts across reverse-complement strands (catches F18).
@@ -478,18 +554,21 @@ class ParityReferenceTests(unittest.TestCase):
                 fastas = builder()
                 gids = list(fastas.keys())
                 sets = []
+                got_digests = []
                 for gid, raw in fastas.items():
                     fp = root / f"{label}_{gid}.fna"
                     fp.write_bytes(raw)
-                    sets.append(set(parity.count_file(fp, k=k, min_abundance=1).counts))
+                    cres = parity.count_file(fp, k=k, min_abundance=1)
+                    sets.append(set(cres.counts))
+                    got_digests.append(cres.fnv1a64_digest)
 
+                self.assertEqual(got_digests, fx["kset_digests"], label)
                 ref = parity.build_reference_matrix(sets, k=k, min_support=fx["min_support"])
                 self.assertEqual(ref.kmers_distinct, fx["kmers_distinct"], label)
                 self.assertEqual(ref.kmers_kept, fx["kmers_kept"], label)
                 self.assertEqual(ref.kmers_rare, fx["kmers_rare"], label)
                 self.assertEqual(ref.kmers_core, fx["kmers_core"], label)
                 self.assertEqual(ref.n_patterns, fx["n_patterns"], label)
-                self.assertEqual(ref.digest_sha256, fx["digest_sha256"], label)
 
                 # Explicitly assert no rare (< min_support) or core/near-core (> n - min_support) k-mers are kept (F23).
                 max_sup = len(gids) - fx["min_support"]
@@ -499,15 +578,19 @@ class ParityReferenceTests(unittest.TestCase):
                 self.assertGreater(ref.kmers_core, 0)
                 self.assertGreater(ref.kmers_rare, 0)
 
-                # Verify little-endian digest differs from big-endian digest on 10-genome (2-byte mask) matrix (F24).
+                # Verify little-endian digest matches independent LE calculation and differs from BE on 10-genome (F24).
                 space = parity.KmerSpace(k)
                 n_bytes = (len(gids) + 7) // 8
+                h_le = hashlib.sha256()
                 h_be = hashlib.sha256()
                 for mv in sorted(space.mix(km) for km in ref.kmer_to_mask):
                     mask = ref.kmer_to_mask[space.unmix(mv)]
+                    h_le.update(struct.pack("<Q", mv))
+                    h_le.update(mask.to_bytes(n_bytes, "little"))
                     h_be.update(struct.pack(">Q", mv))
                     h_be.update(mask.to_bytes(n_bytes, "big"))
-                self.assertNotEqual(ref.digest_sha256, h_be.hexdigest())
+                self.assertEqual(ref.digest_sha256, h_le.hexdigest(), label)
+                self.assertNotEqual(ref.digest_sha256, h_be.hexdigest(), label)
 
                 # Write binary GRM matrix files and verify read_grm_matrix round-trip and exact binary SHA-256.
                 mat_dir = root / f"mat_{label}"
@@ -530,6 +613,77 @@ class ParityReferenceTests(unittest.TestCase):
                 )
                 loaded = parity.read_grm_matrix(mat_dir)
                 self.assertTrue(parity.verify_matrix_parity(ref, loaded.kmer_to_mask).ok)
+
+    def test_read_grm_matrix_rejects_corrupt_binary_files(self):
+        # Catches N75, N76, N77, N78, N79, N80 in parity.read_grm_matrix.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            fastas = _build_6genome_fastas()
+            gids = list(fastas.keys())
+            sets = []
+            for gid, raw in fastas.items():
+                fp = root / f"{gid}.fna"
+                fp.write_bytes(raw)
+                sets.append(set(parity.count_file(fp, k=31, min_abundance=1).counts))
+            ref = parity.build_reference_matrix(sets, k=31, min_support=2)
+
+            def _fresh_dir(tag: str) -> pathlib.Path:
+                d = root / f"mat_{tag}"
+                _write_synthetic_grm_matrix(d, ref, gids)
+                return d
+
+            # N75: patterns.bin length mismatch (too short and too long).
+            d_pat_short = _fresh_dir("pat_short")
+            (d_pat_short / "patterns.bin").write_bytes((d_pat_short / "patterns.bin").read_bytes()[:-1])
+            with self.assertRaisesRegex(ValueError, "patterns.bin length mismatch"):
+                parity.read_grm_matrix(d_pat_short)
+            d_pat_long = _fresh_dir("pat_long")
+            (d_pat_long / "patterns.bin").write_bytes((d_pat_long / "patterns.bin").read_bytes() + b"\x00" * 8)
+            with self.assertRaisesRegex(ValueError, "patterns.bin length mismatch"):
+                parity.read_grm_matrix(d_pat_long)
+
+            # N76: kmers.bin length mismatch (too short and too long).
+            d_km_short = _fresh_dir("km_short")
+            (d_km_short / "kmers.bin").write_bytes((d_km_short / "kmers.bin").read_bytes()[:-8])
+            with self.assertRaisesRegex(ValueError, "kmers.bin length mismatch"):
+                parity.read_grm_matrix(d_km_short)
+            d_km_long = _fresh_dir("km_long")
+            (d_km_long / "kmers.bin").write_bytes((d_km_long / "kmers.bin").read_bytes() + b"\x00" * 8)
+            with self.assertRaisesRegex(ValueError, "kmers.bin length mismatch"):
+                parity.read_grm_matrix(d_km_long)
+
+            # N77: last kmer_offsets.bin entry != kmers_kept.
+            d_off_end = _fresh_dir("off_end")
+            offs = list(struct.unpack(f"<{ref.n_patterns + 1}Q", (d_off_end / "kmer_offsets.bin").read_bytes()))
+            offs[-1] = ref.kmers_kept - 1
+            (d_off_end / "kmer_offsets.bin").write_bytes(struct.pack(f"<{len(offs)}Q", *offs))
+            with self.assertRaisesRegex(ValueError, "inconsistent kmer_offsets.bin bounds"):
+                parity.read_grm_matrix(d_off_end)
+
+            # N78: support.bin disagrees with pattern bit_count.
+            d_sup = _fresh_dir("sup")
+            sups = list(struct.unpack(f"<{ref.n_patterns}I", (d_sup / "support.bin").read_bytes()))
+            sups[0] += 1
+            (d_sup / "support.bin").write_bytes(struct.pack(f"<{len(sups)}I", *sups))
+            with self.assertRaisesRegex(ValueError, "support mismatch"):
+                parity.read_grm_matrix(d_sup)
+
+            # N79: reversed slice in kmer_offsets.bin (offsets[2] < offsets[1]).
+            d_rev = _fresh_dir("rev")
+            offs_rev = list(struct.unpack(f"<{ref.n_patterns + 1}Q", (d_rev / "kmer_offsets.bin").read_bytes()))
+            self.assertGreaterEqual(len(offs_rev), 4)
+            offs_rev[1], offs_rev[2] = offs_rev[2], offs_rev[1]
+            (d_rev / "kmer_offsets.bin").write_bytes(struct.pack(f"<{len(offs_rev)}Q", *offs_rev))
+            with self.assertRaisesRegex(ValueError, "invalid kmer slice"):
+                parity.read_grm_matrix(d_rev)
+
+            # N80: duplicate k-mer in kmers.bin.
+            d_dup = _fresh_dir("dup")
+            kms = list(struct.unpack(f"<{ref.kmers_kept}Q", (d_dup / "kmers.bin").read_bytes()))
+            kms[1] = kms[0]
+            (d_dup / "kmers.bin").write_bytes(struct.pack(f"<{len(kms)}Q", *kms))
+            with self.assertRaisesRegex(ValueError, "duplicate k-mer in kmers.bin"):
+                parity.read_grm_matrix(d_dup)
 
     def test_golden_grm_unitigs_k31_and_snp_equality(self):
         golden = _load_golden()
@@ -561,53 +715,198 @@ class ParityReferenceTests(unittest.TestCase):
 
             bdir = root / "grm_unitigs"
             _write_synthetic_grm_matrix(bdir / "matrix", u_mat, gids)
+            self.assertEqual(
+                hashlib.sha256((bdir / "matrix" / "patterns.bin").read_bytes()).hexdigest(),
+                ufx["matrix_patterns_bin_sha256"],
+            )
+            self.assertEqual(
+                hashlib.sha256((bdir / "matrix" / "support.bin").read_bytes()).hexdigest(),
+                ufx["matrix_support_bin_sha256"],
+            )
+            self.assertEqual(
+                hashlib.sha256((bdir / "matrix" / "kmer_offsets.bin").read_bytes()).hexdigest(),
+                ufx["matrix_kmer_offsets_bin_sha256"],
+            )
+            self.assertEqual(
+                hashlib.sha256((bdir / "matrix" / "kmers.bin").read_bytes()).hexdigest(),
+                ufx["matrix_kmers_bin_sha256"],
+            )
             tsv_lines = ["genome\tunitigs_held\tunitigs_in_part\tkmers_without_unitig"]
             for row in ufx["genomes_tsv_rows"]:
                 tsv_lines.append("\t".join(str(x) for x in row))
             (bdir / "genomes.tsv").write_text("\n".join(tsv_lines) + "\n", encoding="utf-8")
-            (bdir / "build.json").write_text(
-                json.dumps({
-                    "kind": "unitigs",
-                    "graph_kmers": ufx["graph_kmers"],
-                    "unitigs": ufx["unitigs"],
-                    "pairs_held": ufx["pairs_held"],
-                    "pairs_in_part": ufx["pairs_in_part"],
-                    "kmers_without_unitig": ufx["kmers_without_unitig"],
-                }),
-                encoding="utf-8",
-            )
+            good_build = {
+                "kind": "unitigs",
+                "graph_kmers": ufx["graph_kmers"],
+                "unitigs": ufx["unitigs"],
+                "pairs_held": ufx["pairs_held"],
+                "pairs_in_part": ufx["pairs_in_part"],
+                "kmers_without_unitig": ufx["kmers_without_unitig"],
+            }
+            (bdir / "build.json").write_text(json.dumps(good_build), encoding="utf-8")
             rep = parity.verify_grm_unitig_build(bdir, sets, gids, k=31)
             self.assertTrue(rep.ok)
 
-            # Corrupt build.json unitig count -> verify_grm_unitig_build MUST fail.
+            # Corrupt build.json unitig count -> verify_grm_unitig_build MUST fail (N89).
+            (bdir / "build.json").write_text(json.dumps({**good_build, "unitigs": ufx["unitigs"] + 1}), encoding="utf-8")
+            self.assertFalse(parity.verify_grm_unitig_build(bdir, sets, gids, k=31).ok)
+
+            # N81: wrong build kind -> ValueError.
+            (bdir / "build.json").write_text(json.dumps({**good_build, "kind": "counts"}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "expected unitigs build"):
+                parity.verify_grm_unitig_build(bdir, sets, gids, k=31)
+
+            # N87: non-zero kmers_without_unitig -> fail.
+            (bdir / "build.json").write_text(json.dumps({**good_build, "kmers_without_unitig": 1}), encoding="utf-8")
+            self.assertFalse(parity.verify_grm_unitig_build(bdir, sets, gids, k=31).ok)
+
+            # N90: wrong pairs_in_part -> fail.
+            (bdir / "build.json").write_text(json.dumps({**good_build, "pairs_in_part": 1}), encoding="utf-8")
+            self.assertFalse(parity.verify_grm_unitig_build(bdir, sets, gids, k=31).ok)
+            (bdir / "build.json").write_text(json.dumps(good_build), encoding="utf-8")
+
+            # N84: wrong genomes.tsv row -> fail with genomes_tsv_ok=False.
+            bad_tsv = list(tsv_lines)
+            bad_tsv[1] = "syn_g0000\t99\t0\t0"
+            (bdir / "genomes.tsv").write_text("\n".join(bad_tsv) + "\n", encoding="utf-8")
+            rep_bad_tsv = parity.verify_grm_unitig_build(bdir, sets, gids, k=31)
+            self.assertFalse(rep_bad_tsv.ok)
+            self.assertFalse(rep_bad_tsv.genomes_tsv_ok)
+            (bdir / "genomes.tsv").write_text("\n".join(tsv_lines) + "\n", encoding="utf-8")
+
+            # N86: unitig matrix with k != 16 -> fail with matrix_ok=False.
+            mjson_path = bdir / "matrix" / "matrix.json"
+            orig_mjson = mjson_path.read_text(encoding="utf-8")
+            m_bad_k = json.loads(orig_mjson)
+            m_bad_k["k"] = 15
+            mjson_path.write_text(json.dumps(m_bad_k), encoding="utf-8")
+            rep_bad_k = parity.verify_grm_unitig_build(bdir, sets, gids, k=31)
+            self.assertFalse(rep_bad_k.ok)
+            self.assertFalse(rep_bad_k.matrix_ok)
+            mjson_path.write_text(orig_mjson, encoding="utf-8")
+
+            # N88: unitig matrix with flipped pattern mask (metadata and support unchanged) -> fail with matrix_ok=False.
+            pat_path = bdir / "matrix" / "patterns.bin"
+            orig_pat = pat_path.read_bytes()
+            pats = list(struct.unpack(f"<{u_mat.n_patterns}Q", orig_pat))
+            # Swap two bits within pattern 0 so bit_count stays equal to support.bin, but mask differs.
+            p0 = pats[0]
+            low_one = (p0 & -p0).bit_length() - 1
+            low_zero = ((~p0) & -(~p0)).bit_length() - 1
+            pats[0] = p0 ^ (1 << low_one) ^ (1 << low_zero)
+            pat_path.write_bytes(struct.pack(f"<{len(pats)}Q", *pats))
+            rep_bad_mask = parity.verify_grm_unitig_build(bdir, sets, gids, k=31)
+            self.assertFalse(rep_bad_mask.ok)
+            self.assertFalse(rep_bad_mask.matrix_ok)
+            pat_path.write_bytes(orig_pat)
+
+            # Verify 1-SNP k=31 golden unitig equality fixture (100% grm-written values).
+            sfx = golden["unitig_snp_equality"]
+            rng = synthetic.DeterministicRng(sfx["seed"])
+            back = rng.random_dna(sfx["length"])
+            var_chars = list(back)
+            pos = sfx["snp_pos"]
+            var_chars[pos] = "C" if var_chars[pos] == "A" else "A"
+            var_s = "".join(var_chars)
+            space31 = parity.KmerSpace(31)
+            back_set = set(space31.iter_canonical(back))
+            var_set = set(space31.iter_canonical(var_s))
+            union_snp = back_set | var_set
+            py_u = parity.compact_unitigs(union_snp, k=31)
+            self.assertEqual(len(union_snp), sfx["graph_kmers"])
+            self.assertEqual(len(py_u), sfx["unitigs"])
+            self.assertEqual(sfx["equality"]["kmers_grm"], sfx["graph_kmers"])
+            self.assertEqual(sfx["equality"]["unitigs_grm"], 4)
+            self.assertEqual(sfx["equality"]["unitigs_both"], 4)
+            self.assertEqual(sfx["equality"]["unitigs_grm_only"], 0)
+            self.assertEqual(sfx["equality"]["unitigs_outside_only"], 0)
+            self.assertEqual(sorted(len(u) for u in py_u), [31, 31, 79, 80])
+
+            # Confirm parity.py matches grm's exact unitig matrix binary SHA-256 on the 4-genome SNP cohort.
+            snp_ordered = sorted(py_u, key=lambda u: min(space31.mix(km) for km in u))
+            snp_gids = ["syn_ref_0", "syn_ref_1", "syn_var_0", "syn_var_1"]
+            snp_sets = [back_set, back_set, var_set, var_set]
+            snp_held = [{uid for uid, u in enumerate(snp_ordered) if u.issubset(gs)} for gs in snp_sets]
+            snp_mat = parity.build_reference_matrix(snp_held, k=16, min_support=2)
+            snp_dir = root / "snp_unitigs"
+            _write_synthetic_grm_matrix(snp_dir / "matrix", snp_mat, snp_gids)
+            self.assertEqual(
+                hashlib.sha256((snp_dir / "matrix" / "patterns.bin").read_bytes()).hexdigest(),
+                sfx["matrix_patterns_bin_sha256"],
+            )
+            self.assertEqual(
+                hashlib.sha256((snp_dir / "matrix" / "support.bin").read_bytes()).hexdigest(),
+                sfx["matrix_support_bin_sha256"],
+            )
+            self.assertEqual(
+                hashlib.sha256((snp_dir / "matrix" / "kmer_offsets.bin").read_bytes()).hexdigest(),
+                sfx["matrix_kmer_offsets_bin_sha256"],
+            )
+            self.assertEqual(
+                hashlib.sha256((snp_dir / "matrix" / "kmers.bin").read_bytes()).hexdigest(),
+                sfx["matrix_kmers_bin_sha256"],
+            )
+            snp_tsv = ["genome\tunitigs_held\tunitigs_in_part\tkmers_without_unitig"]
+            for row in sfx["genomes_tsv_rows"]:
+                snp_tsv.append("\t".join(str(x) for x in row))
+            (snp_dir / "genomes.tsv").write_text("\n".join(snp_tsv) + "\n", encoding="utf-8")
+            (snp_dir / "build.json").write_text(
+                json.dumps({
+                    "kind": "unitigs",
+                    "graph_kmers": sfx["graph_kmers"],
+                    "unitigs": sfx["unitigs"],
+                    "pairs_held": sfx["pairs_held"],
+                    "pairs_in_part": sfx["pairs_in_part"],
+                    "kmers_without_unitig": sfx["kmers_without_unitig"],
+                }),
+                encoding="utf-8",
+            )
+            self.assertTrue(parity.verify_grm_unitig_build(snp_dir, snp_sets, snp_gids, k=31).ok)
+
+    def test_verify_grm_unitig_build_tracks_partly_held_unitigs(self):
+        # Catches N83: a genome containing only part of a unitig's k-mers counts as in_part, NOT held.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            rng = synthetic.DeterministicRng(4111)
+            full_seq = rng.random_dna(90)  # 60 31-mers forming 1 linear unitig
+            part_seq = full_seq[:50]       # 20 of those 60 31-mers (partly held!)
+            extra_seq = rng.random_dna(60)  # 30 distinct 31-mers forming a second unitig
+            space = parity.KmerSpace(31)
+            s_full = set(space.iter_canonical(full_seq))
+            s_part = set(space.iter_canonical(part_seq))
+            s_extra = set(space.iter_canonical(extra_seq))
+            gids = ["syn_g0", "syn_g1", "syn_g2", "syn_g3"]
+            sets = [s_full | s_extra, s_full | s_extra, s_part | s_extra, s_part]
+            union_k = set().union(*sets)
+            ref_u = sorted(parity.compact_unitigs(union_k, k=31), key=lambda u: min(space.mix(km) for km in u))
+            self.assertEqual(len(ref_u), 2)
+            held_sets = [{uid for uid, u in enumerate(ref_u) if u.issubset(gs)} for gs in sets]
+            u_mat = parity.build_reference_matrix(held_sets, k=16, min_support=2)
+            bdir = root / "part_build"
+            _write_synthetic_grm_matrix(bdir / "matrix", u_mat, gids)
+            (bdir / "genomes.tsv").write_text(
+                "genome\tunitigs_held\tunitigs_in_part\tkmers_without_unitig\n"
+                "syn_g0\t2\t0\t0\n"
+                "syn_g1\t2\t0\t0\n"
+                "syn_g2\t1\t1\t0\n"
+                "syn_g3\t0\t1\t0\n",
+                encoding="utf-8",
+            )
             (bdir / "build.json").write_text(
                 json.dumps({
                     "kind": "unitigs",
-                    "graph_kmers": ufx["graph_kmers"],
-                    "unitigs": ufx["unitigs"] + 1,
-                    "pairs_held": ufx["pairs_held"],
-                    "pairs_in_part": ufx["pairs_in_part"],
+                    "graph_kmers": len(union_k),
+                    "unitigs": 2,
+                    "pairs_held": 5,
+                    "pairs_in_part": 2,
                     "kmers_without_unitig": 0,
                 }),
                 encoding="utf-8",
             )
-            self.assertFalse(parity.verify_grm_unitig_build(bdir, sets, gids, k=31).ok)
-
-        # Verify 1-SNP k=31 golden unitig equality fixture.
-        sfx = golden["unitig_snp_equality"]
-        rng = synthetic.DeterministicRng(sfx["seed"])
-        back = rng.random_dna(sfx["length"])
-        var_chars = list(back)
-        pos = sfx["snp_pos"]
-        var_chars[pos] = "C" if var_chars[pos] == "A" else "A"
-        var_s = "".join(var_chars)
-        space31 = parity.KmerSpace(31)
-        union_snp = set(space31.iter_canonical(back)) | set(space31.iter_canonical(var_s))
-        py_u = parity.compact_unitigs(union_snp, k=31)
-        self.assertEqual(len(union_snp), sfx["kmers_grm"])
-        self.assertEqual(len(py_u), sfx["unitigs_grm"])
-        self.assertEqual(sorted(len(u) for u in py_u), sfx["unitig_sizes_sorted"])
-        self.assertEqual(sorted(min(u) for u in py_u), sfx["unitig_min_kmers_sorted"])
+            rep = parity.verify_grm_unitig_build(bdir, sets, gids, k=31)
+            self.assertTrue(rep.ok, rep)
+            self.assertEqual(rep.pairs_held_expected, 5)
+            self.assertEqual(rep.pairs_in_part_expected, 2)
 
     def test_planted_fault_matrix_parity_fails_on_flipped_bit(self):
         rng = synthetic.DeterministicRng(31)

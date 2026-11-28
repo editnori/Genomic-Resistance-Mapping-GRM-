@@ -42,16 +42,31 @@ class Wiring(unittest.TestCase):
         data = json.loads(common.GOLDEN_GRM.read_text(encoding="utf-8"))
         self.assertEqual(data.get("format"), "grm-kmer-bench-golden-v1")
         self.assertEqual(runners.scan_json_for_leaks(data), [])
+        # Finding 4: generator script exists, uses stdlib only, and does not import parity.
+        gen_path = common.SCRIPT_DIR / "generate_golden.py"
+        self.assertTrue(gen_path.is_file())
+        gen_tree = ast.parse(gen_path.read_text(encoding="utf-8"))
+        gen_imports = {a.name.split(".")[0] for n in ast.walk(gen_tree) if isinstance(n, ast.Import) for a in n.names}
+        gen_imports |= {n.module.split(".")[0] for n in ast.walk(gen_tree) if isinstance(n, ast.ImportFrom) and n.module}
+        self.assertNotIn("parity", gen_imports)
+        self.assertNotIn("synthetic", gen_imports)
+        for label, fx in data["matrix_fixtures"].items():
+            self.assertNotIn("digest_sha256", fx, label)
+            self.assertIn("kset_digests", fx, label)
+        sfx = data["unitig_snp_equality"]
+        self.assertNotIn("unitig_sizes_sorted", sfx)
+        self.assertNotIn("unitig_min_kmers_sorted", sfx)
+        self.assertIn("equality", sfx)
 
     def test_scripts_and_tests_use_standard_library_only(self):
         allowed = {
             "argparse", "ast", "collections", "contextlib", "dataclasses", "gzip", "hashlib",
             "importlib", "io", "json", "os", "pathlib", "re", "shutil", "statistics",
             "struct", "subprocess", "sys", "tempfile", "threading", "time",
-            "typing", "unittest", "tests",
+            "typing", "unittest", "zlib", "tests",
         }
         py_files = sorted(common.SCRIPT_DIR.glob("*.py")) + sorted((common.ROOT / common.SUITE).glob("*.py"))
-        self.assertGreaterEqual(len(py_files), 8)
+        self.assertGreaterEqual(len(py_files), 9)
         for path in py_files:
             with self.subTest(file=path.relative_to(common.ROOT).as_posix()):
                 tree = ast.parse(path.read_text(encoding="utf-8"))

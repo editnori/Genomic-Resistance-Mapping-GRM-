@@ -49,7 +49,6 @@
   },
   "matrix_fixtures": {
     "cohort10_k21": {
-      "digest_sha256": "13ddf6607fd3950b58210704951d9660f5ce43f481ed1642603b99ba82fb4a23",
       "k": 21,
       "kmer_offsets_bin_sha256": "a851185843102f372fbe9a9832e4b8cf94111dab3a1d35c11864d7c269c1d1b9",
       "kmers_bin_sha256": "6e956e7f0cfabbebdab0dd9cf51cc96b7df5c5c78a136dfb77e16114cec9d7fb",
@@ -57,6 +56,19 @@
       "kmers_distinct": 780,
       "kmers_kept": 240,
       "kmers_rare": 400,
+      "kset_digests": [
+        "0d7ba156f9c5a75d",
+        "ea6a4e70762bf361",
+        "93e4de2d89f42f95",
+        "86fda7b39ca01b78",
+        "d4d63cd4a9c6a121",
+        "5c8c0b7198f76264",
+        "cdbd1dc116c94632",
+        "7622cff83af4ef1e",
+        "f7ea88b3aaf19db6",
+        "3653eb0192995527"
+      ],
+      "matrix_json_sha256": "0cb7ac05b786f6a7c21b7ab0b6fd057dda38b78b5a388c39aaea54385b0e5c42",
       "min_support": 2,
       "n_genomes": 10,
       "n_patterns": 4,
@@ -65,7 +77,6 @@
       "support_bin_sha256": "b6b25a45f3ec670d1da12ba086e9a85f95609fdce369086ebb20b2b0be2d81c7"
     },
     "cohort6_k31": {
-      "digest_sha256": "8d577d25d90a44eb5ab4570e6537b74acee66647a1e60f77327cb139190b28b7",
       "k": 31,
       "kmer_offsets_bin_sha256": "cadb4cc0f243a1e271ee94ad28516770d8542fc1f84e98b4b5171292ca85c2e3",
       "kmers_bin_sha256": "a4496bd039556238a0dbe606ea8c1e3c10392a3c40110bb6be7a48427e791708",
@@ -73,6 +84,15 @@
       "kmers_distinct": 810,
       "kmers_kept": 240,
       "kmers_rare": 360,
+      "kset_digests": [
+        "adf4a8b49143c0ab",
+        "bc6c1f091abbf8e8",
+        "de043dd998b34239",
+        "ba18610acedcd6c2",
+        "9451d813ac0f3855",
+        "f5c09646bd9f9a9d"
+      ],
+      "matrix_json_sha256": "bebe3b49a20761915dcdb3db78f347e31b296a1f14db27fc648c6625115069d5",
       "min_support": 2,
       "n_genomes": 6,
       "n_patterns": 3,
@@ -360,7 +380,11 @@
     "graph_kmers": 810,
     "k": 31,
     "kmers_without_unitig": 0,
+    "matrix_kmer_offsets_bin_sha256": "a1e03200f1f82ad2c1cec8795c271aaecf98f5aa2d151d2229ec5fa0c177cf77",
+    "matrix_kmers_bin_sha256": "7b1be6c96d841c8d95c62d1cf461bc3abbccd6ad9fef3ff73a402200ade456b3",
     "matrix_patterns": 3,
+    "matrix_patterns_bin_sha256": "59c28e6dd8fe5d90e92ff180e0e36832b373b9c1b07f92a713296cce3a4b97c0",
+    "matrix_support_bin_sha256": "e41659c3f066029f160aa1a8aba885f6bc0730bedbb4a787a8f0522c61a37f48",
     "matrix_values_core": 2,
     "matrix_values_kept": 3,
     "matrix_values_rare": 6,
@@ -370,23 +394,60 @@
     "unitigs": 11
   },
   "unitig_snp_equality": {
+    "equality": {
+      "kmers_both": 221,
+      "kmers_grm": 221,
+      "kmers_grm_only": 0,
+      "kmers_outside": 221,
+      "kmers_outside_only": 0,
+      "unitigs_both": 4,
+      "unitigs_grm": 4,
+      "unitigs_grm_only": 0,
+      "unitigs_outside": 4,
+      "unitigs_outside_only": 0
+    },
+    "genomes_tsv_rows": [
+      [
+        "syn_ref_0",
+        3,
+        0,
+        0
+      ],
+      [
+        "syn_ref_1",
+        3,
+        0,
+        0
+      ],
+      [
+        "syn_var_0",
+        3,
+        0,
+        0
+      ],
+      [
+        "syn_var_1",
+        3,
+        0,
+        0
+      ]
+    ],
+    "graph_kmers": 221,
     "k": 31,
-    "kmers_grm": 221,
+    "kmers_without_unitig": 0,
     "length": 220,
+    "matrix_kmer_offsets_bin_sha256": "ab25350e3e65efebe24584461683ecda68725576e825e550038b90e7b1479946",
+    "matrix_kmers_bin_sha256": "5f25d318f3f48772c445a7f9fb9c5a2a1f21d713a95d68d3f9ddafc6919ecca6",
+    "matrix_patterns": 2,
+    "matrix_patterns_bin_sha256": "c252f34e71f6453ee8bf5159e007267c58791dd983ba73edfdd02299b0182701",
+    "matrix_support_bin_sha256": "41d805e613efbe1acb36eaa0127a35da4a1faa1ac97985d078e50d1fd96055fd",
+    "matrix_values_core": 2,
+    "matrix_values_kept": 2,
+    "matrix_values_rare": 0,
+    "pairs_held": 12,
+    "pairs_in_part": 0,
     "seed": 4001,
     "snp_pos": 110,
-    "unitig_min_kmers_sorted": [
-      4542544678068825,
-      23475241114294156,
-      23475241115080588,
-      93045611090332083
-    ],
-    "unitig_sizes_sorted": [
-      31,
-      31,
-      79,
-      80
-    ],
-    "unitigs_grm": 4
+    "unitigs": 4
   }
 }

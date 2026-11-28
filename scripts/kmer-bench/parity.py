@@ -288,8 +288,15 @@ def write_kset(path: pathlib.Path, name: str, space: KmerSpace, sorted_mixed: Se
     return len(out)
 
 
-def read_kset(path: pathlib.Path) -> KsetData:
-    """Reads and validates a GRM .kset v1 file (src/kset.rs:285-392)."""
+def read_kset(path: pathlib.Path, *, check_sidecar: bool = True) -> KsetData:
+    """Reads and validates a GRM .kset v1 file (src/kset.rs:285-392).
+
+    When a sibling `<id>.json` sidecar written by `grm count` exists and
+    `check_sidecar` is True, verifies its `kset_digest` (and `n_kmers` when
+    present) against the parsed values so corrupted `.kset` files read as
+    damaged instead of silently decoding a different k-mer set.
+    """
+    path = pathlib.Path(path)
     raw = path.read_bytes()
     if len(raw) < 24:
         raise ValueError(f"{path}: truncated kset header")
@@ -330,7 +337,34 @@ def read_kset(path: pathlib.Path) -> KsetData:
             values.append(prev)
         if pos != len(chunk) or (counts[b] > 0 and _bucket_of(prev, bits) != b):
             raise ValueError(f"{path}: bucket {b} does not match count and range")
-    return KsetData(k=k, name=name, values=tuple(values), digest=kset_digest(values))
+    digest = kset_digest(values)
+    if check_sidecar and path.suffix == ".kset":
+        sidecar_path = path.with_suffix(".json")
+        if sidecar_path.is_file():
+            try:
+                sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, json.JSONDecodeError) as exc:
+                raise ValueError(f"{path}: unreadable sidecar json: {exc}") from exc
+            if not isinstance(sidecar, dict):
+                raise ValueError(f"{path}: malformed sidecar json")
+            expected_digest = sidecar.get("kset_digest")
+            if expected_digest is not None:
+                if not isinstance(expected_digest, str) or expected_digest.lower() != digest:
+                    raise ValueError(
+                        f"{path}: sidecar kset_digest mismatch "
+                        f"(expected {expected_digest!r}, got {digest!r})"
+                    )
+            expected_n = sidecar.get("n_kmers")
+            if expected_n is not None:
+                try:
+                    exp_n_int = int(expected_n)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{path}: invalid sidecar n_kmers: {expected_n!r}") from exc
+                if exp_n_int != len(values):
+                    raise ValueError(
+                        f"{path}: sidecar n_kmers mismatch (expected {exp_n_int}, got {len(values)})"
+                    )
+    return KsetData(k=k, name=name, values=tuple(values), digest=digest)
 
 
 def _is_gzip(path: pathlib.Path) -> bool:
