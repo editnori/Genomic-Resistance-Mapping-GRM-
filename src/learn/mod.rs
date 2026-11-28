@@ -10,6 +10,7 @@ pub mod foldfile;
 pub mod gbt;
 pub mod inner_pick;
 pub mod lasso;
+pub mod mic_aft_linear;
 pub mod micplan;
 pub mod null_refit;
 pub mod planned;

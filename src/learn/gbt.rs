@@ -61,7 +61,7 @@ pub const AFT_H_MIN: f64 = 1e-6;
 
 /// Strictly positive working Hessian floor used in GBT updates for
 /// `Objective::AftInterval` at scale `sigma`.
-fn aft_working_hessian_floor(sigma: f64) -> f64 {
+pub(crate) fn aft_working_hessian_floor(sigma: f64) -> f64 {
     (0.25 / sigma).max(AFT_H_MIN)
 }
 
@@ -193,6 +193,22 @@ impl Gbt {
         out
     }
 
+    /// Raw margins starting from a fixed initial margin vector `init_margin`
+    /// without adding `self.base`. When `self.trees.is_empty()`, every output
+    /// value equals `init_margin[i]` bit-for-bit.
+    pub fn margin_from(&self, x: &BitMatrix, init_margin: &[f64]) -> Vec<f64> {
+        assert_eq!(
+            init_margin.len(),
+            x.cols,
+            "init_margin length must match sample count"
+        );
+        let mut out = init_margin.to_vec();
+        for t in &self.trees {
+            t.add_to(x, &mut out);
+        }
+        out
+    }
+
     /// Resistant probability (logistic objective).
     pub fn predict_proba(&self, x: &BitMatrix) -> Vec<f64> {
         self.margin(x).into_iter().map(sigmoid).collect()
@@ -295,7 +311,12 @@ pub fn aft_interval_grad_hess(f: f64, value: f64, censor: Censor, sigma: f64) ->
 /// (`Exact`/`Above`) and upper-bounded (`Exact`/`AtMost`) rows exist; finite
 /// median of observed step bounds (`v` for `AtMost`, `v + 1` for `Above`) on
 /// all-one-sided folds.
-fn aft_interval_base(value: &[f64], censor: &[Censor], sigma: f64, fit_mask: &Bits) -> f64 {
+pub(crate) fn aft_interval_base(
+    value: &[f64],
+    censor: &[Censor],
+    sigma: f64,
+    fit_mask: &Bits,
+) -> f64 {
     let items: Vec<(f64, Censor)> = fit_mask
         .iter_ones()
         .map(|i| (value[i], censor[i]))
@@ -578,6 +599,33 @@ pub fn fit(
     fit_traced(x, obj, fit_mask, valid, features, params, true).0
 }
 
+/// Additive residual boosting starting from a frozen `init_margin` vector
+/// (sets `base = 0.0` and evaluates validation loss at 0 trees before growing
+/// any tree). Early-stopping truncates to `best_len`, so when no residual tree
+/// lowers validation loss by more than `1e-9`, `trees.is_empty()` is true and
+/// `margin_from(x, init_margin)` reproduces `init_margin` bit-for-bit.
+pub fn fit_with_init_margin(
+    x: &BitMatrix,
+    obj: &Objective,
+    fit_mask: &Bits,
+    valid: &Bits,
+    features: &[u32],
+    params: &GbtParams,
+    init_margin: &[f64],
+) -> Gbt {
+    fit_inner(
+        x,
+        obj,
+        fit_mask,
+        valid,
+        features,
+        params,
+        true,
+        Some(init_margin),
+    )
+    .0
+}
+
 /// `fit`, with the validation loss of the unboosted prior and after each
 /// round. With `early_stop` false, the null-fold experiment's setting
 /// (`learn::null_refit`, off by default), it grows every one of
@@ -591,63 +639,101 @@ pub(crate) fn fit_traced(
     params: &GbtParams,
     early_stop: bool,
 ) -> (Gbt, Vec<f64>) {
+    fit_inner(x, obj, fit_mask, valid, features, params, early_stop, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_inner(
+    x: &BitMatrix,
+    obj: &Objective,
+    fit_mask: &Bits,
+    valid: &Bits,
+    features: &[u32],
+    params: &GbtParams,
+    early_stop: bool,
+    init: Option<&[f64]>,
+) -> (Gbt, Vec<f64>) {
+    if let Objective::AftInterval { sigma, .. } = obj {
+        assert!(
+            sigma.is_finite() && *sigma > 0.0,
+            "sigma must be finite and positive"
+        );
+    }
     let weight = sample_weights(obj, fit_mask);
-    let base = match obj {
-        Objective::Logistic { .. } => 0.0, // balanced weights put the prior at 1:1
-        Objective::Censored { value, censor } => {
-            let mut v: Vec<f64> = fit_mask
-                .iter_ones()
-                .filter(|&i| censor[i] == Censor::Exact)
-                .map(|i| value[i])
-                .collect();
-            v.sort_by(f64::total_cmp);
-            v.get(v.len() / 2).copied().unwrap_or(0.0)
-        }
-        Objective::AftInterval {
-            value,
-            censor,
-            sigma,
-        } => {
-            assert!(
-                sigma.is_finite() && *sigma > 0.0,
-                "sigma must be finite and positive"
+    let (base, mut f) = match init {
+        Some(m) => {
+            assert_eq!(
+                m.len(),
+                x.cols,
+                "init_margin length must match sample count"
             );
-            aft_interval_base(value, censor, *sigma, fit_mask)
+            assert!(
+                fit_mask.or(valid).iter_ones().all(|i| m[i].is_finite()),
+                "init_margin must be finite on fitting and validation samples"
+            );
+            (0.0, m.to_vec())
+        }
+        None => {
+            let base = match obj {
+                Objective::Logistic { .. } => 0.0, // balanced weights put the prior at 1:1
+                Objective::Censored { value, censor } => {
+                    let mut v: Vec<f64> = fit_mask
+                        .iter_ones()
+                        .filter(|&i| censor[i] == Censor::Exact)
+                        .map(|i| value[i])
+                        .collect();
+                    v.sort_by(f64::total_cmp);
+                    v.get(v.len() / 2).copied().unwrap_or(0.0)
+                }
+                Objective::AftInterval {
+                    value,
+                    censor,
+                    sigma,
+                } => aft_interval_base(value, censor, *sigma, fit_mask),
+            };
+            (base, vec![base; x.cols])
         }
     };
-    let mut f = vec![base; x.cols];
-    let mut rng = ChaCha8Rng::seed_from_u64(params.seed);
     let mut trees = Vec::new();
     let (mut best_loss, mut best_len, mut since_best) = (loss(obj, &f, valid, &weight), 0, 0);
     let mut trace = vec![best_loss];
-    let per_tree = ((features.len() as f64 * params.colsample).ceil() as usize).max(1);
     let traced = tie::tracing();
     let mut tally = Tally::default();
     let mut grown = 0;
 
-    for _ in 0..params.rounds {
-        let grad = gradients(obj, &f, &weight);
-        let pick = sample_indices(features.len(), per_tree, &mut rng);
-        let candidates: Vec<u32> = pick.into_iter().map(|i| features[i as usize]).collect();
-        let tree = grow(x, fit_mask, &grad, &candidates, params, traced, &mut tally);
-        grown += 1;
-        tree.add_to(x, &mut f);
-        trees.push(tree);
-        let l = loss(obj, &f, valid, &weight);
-        trace.push(l);
-        if l < best_loss - 1e-9 {
-            best_loss = l;
-            best_len = trees.len();
-            since_best = 0;
-        } else {
-            since_best += 1;
-            if early_stop && since_best >= params.patience {
-                break;
+    if !(features.is_empty() && early_stop) {
+        let mut rng = ChaCha8Rng::seed_from_u64(params.seed);
+        let per_tree = ((features.len() as f64 * params.colsample).ceil() as usize).max(1);
+        for _ in 0..params.rounds {
+            let grad = gradients(obj, &f, &weight);
+            let candidates: Vec<u32> = if features.is_empty() {
+                Vec::new()
+            } else {
+                sample_indices(features.len(), per_tree, &mut rng)
+                    .into_iter()
+                    .map(|i| features[i as usize])
+                    .collect()
+            };
+            let tree = grow(x, fit_mask, &grad, &candidates, params, traced, &mut tally);
+            grown += 1;
+            tree.add_to(x, &mut f);
+            trees.push(tree);
+            let l = loss(obj, &f, valid, &weight);
+            trace.push(l);
+            if l < best_loss - 1e-9 {
+                best_loss = l;
+                best_len = trees.len();
+                since_best = 0;
+            } else {
+                since_best += 1;
+                if early_stop && since_best >= params.patience {
+                    break;
+                }
             }
         }
-    }
-    if early_stop {
-        trees.truncate(best_len);
+        if early_stop {
+            trees.truncate(best_len);
+        }
     }
     if traced {
         tie::record(&tie::FitRecord {
@@ -674,6 +760,91 @@ pub(crate) fn fit_traced(
         },
         trace,
     )
+}
+
+/// Screens features strictly on `fit_mask` by exact second-order Logistic-AFT
+/// root split gain against residuals from `base_margin` at scale `sigma`.
+///
+/// Never reads `value`, `censor`, or `base_margin` outside `fit_mask`. Uses
+/// `aft_working_hessian_floor(sigma)` for working Hessians (no invented
+/// midpoints) and breaks ties deterministically by lowest feature index.
+#[allow(clippy::too_many_arguments)]
+pub fn screen_aft_residuals(
+    x: &BitMatrix,
+    value: &[f64],
+    censor: &[Censor],
+    base_margin: &[f64],
+    sigma: f64,
+    fit_mask: &Bits,
+    lambda: f64,
+    min_child_weight: f64,
+    limit: usize,
+) -> Vec<u32> {
+    assert_eq!(x.cols, fit_mask.len());
+    assert_eq!(value.len(), x.cols);
+    assert_eq!(censor.len(), x.cols);
+    assert_eq!(base_margin.len(), x.cols);
+    assert!(
+        sigma.is_finite() && sigma > 0.0,
+        "sigma must be finite and positive"
+    );
+    assert!(
+        lambda.is_finite() && lambda >= 0.0,
+        "lambda must be finite and non-negative"
+    );
+    assert!(
+        min_child_weight.is_finite() && min_child_weight >= 0.0,
+        "min_child_weight must be finite and non-negative"
+    );
+    if limit == 0 || x.rows == 0 {
+        return Vec::new();
+    }
+    let h_floor = aft_working_hessian_floor(sigma);
+    let mut g = vec![0.0; x.cols];
+    let mut h = vec![0.0; x.cols];
+    let (mut gt, mut ht) = (0.0, 0.0);
+    for i in fit_mask.iter_ones() {
+        assert!(
+            base_margin[i].is_finite(),
+            "base_margin must be finite on fit_mask"
+        );
+        let (gi, hi) = aft_interval_grad_hess(base_margin[i], value[i], censor[i], sigma);
+        let hi = hi.max(h_floor);
+        g[i] = gi;
+        h[i] = hi;
+        gt += gi;
+        ht += hi;
+    }
+    let grad = Grad { g, h };
+    let parent_score = if ht + lambda > 0.0 {
+        gt * gt / (ht + lambda)
+    } else {
+        0.0
+    };
+    let mut scored: Vec<(f64, u32)> = (0..x.rows)
+        .into_par_iter()
+        .map(|f| {
+            let (gl, hl) = masked_sums(fit_mask.words(), x.row(f), &grad);
+            let (gr, hr) = (gt - gl, ht - hl);
+            let score = if hl >= min_child_weight
+                && hr >= min_child_weight
+                && hl + lambda > 0.0
+                && hr + lambda > 0.0
+            {
+                0.5 * (gl * gl / (hl + lambda) + gr * gr / (hr + lambda) - parent_score)
+            } else {
+                0.0
+            };
+            (score, f as u32)
+        })
+        .collect();
+    let k = limit.min(scored.len());
+    if k < scored.len() {
+        scored.select_nth_unstable_by(k, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        scored.truncate(k);
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    scored.into_iter().map(|(_, f)| f).collect()
 }
 
 /// The number of leading trees early stopping with no patience limit keeps,
@@ -1266,5 +1437,292 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fit_with_init_margin_with_no_improving_tree_preserves_init_margin_bit_for_bit() {
+        let n = 80;
+        let x = matrix(&[(0..n).filter(|i| i % 2 == 0).collect()], n);
+        let fit_mask = Bits::from_indices(n, 0..50);
+        let valid = Bits::from_indices(n, 50..n);
+        // Feature 0 shifts targets opposite in fit vs valid; init_margin is
+        // already exact on valid, so no residual tree can lower valid loss.
+        let value: Vec<f64> = (0..n)
+            .map(|i| {
+                if i < 50 {
+                    if i % 2 == 0 { 3.0 } else { -2.0 }
+                } else if i % 2 == 0 {
+                    -2.0
+                } else {
+                    3.0
+                }
+            })
+            .collect();
+        let censor = vec![Censor::Exact; n];
+        let init_margin: Vec<f64> = (0..n)
+            .map(|i| {
+                if i < 50 {
+                    0.5
+                } else if i % 2 == 0 {
+                    -2.0
+                } else {
+                    3.0
+                }
+            })
+            .collect();
+        let obj = Objective::AftInterval {
+            value: &value,
+            censor: &censor,
+            sigma: 1.0,
+        };
+        let model = fit_with_init_margin(
+            &x,
+            &obj,
+            &fit_mask,
+            &valid,
+            &[0],
+            &GbtParams {
+                rounds: 30,
+                patience: 10,
+                max_depth: 2,
+                ..Default::default()
+            },
+            &init_margin,
+        );
+        assert!(model.trees.is_empty());
+        assert_eq!(model.base, 0.0);
+        let pred = model.margin_from(&x, &init_margin);
+        for i in 0..n {
+            assert_eq!(pred[i].to_bits(), init_margin[i].to_bits(), "sample {i}");
+        }
+    }
+
+    #[test]
+    fn fit_with_init_margin_recovers_orthogonal_residual_shift_and_lowers_val_nll() {
+        let n = 160;
+        let f0: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
+        let f1: Vec<usize> = (0..n).filter(|i| (i / 2) % 2 == 0).collect();
+        let f2: Vec<usize> = (0..n).filter(|i| i % 7 == 0).collect();
+        let x = matrix(&[f0, f1, f2], n);
+        // Frozen init_margin captures f0 (+2); f1 adds an orthogonal +3 shift.
+        let init_margin: Vec<f64> = (0..n)
+            .map(|i| if i % 2 == 0 { 0.0 } else { -2.0 })
+            .collect();
+        let mut value = vec![0.0; n];
+        let mut censor = vec![Censor::Exact; n];
+        for i in 0..n {
+            let resid = if (i / 2) % 2 == 0 { 3.0 } else { 0.0 };
+            let target = init_margin[i] + resid;
+            if target <= -2.0 && i % 5 == 0 {
+                value[i] = -2.0;
+                censor[i] = Censor::AtMost;
+            } else if target >= 3.0 && i % 5 == 1 {
+                value[i] = 2.0;
+                censor[i] = Censor::Above;
+            } else {
+                value[i] = target;
+                censor[i] = Censor::Exact;
+            }
+        }
+        let fit_mask = Bits::from_indices(n, 0..100);
+        let valid = Bits::from_indices(n, 100..130);
+        let obj = Objective::AftInterval {
+            value: &value,
+            censor: &censor,
+            sigma: 1.0,
+        };
+        let w = sample_weights(&obj, &fit_mask);
+        let base_val_loss = loss(&obj, &init_margin, &valid, &w);
+        let model = fit_with_init_margin(
+            &x,
+            &obj,
+            &fit_mask,
+            &valid,
+            &[0, 1, 2],
+            &GbtParams {
+                rounds: 80,
+                patience: 20,
+                max_depth: 2,
+                colsample: 1.0,
+                ..Default::default()
+            },
+            &init_margin,
+        );
+        assert!(!model.trees.is_empty());
+        let pred = model.margin_from(&x, &init_margin);
+        let new_val_loss = loss(&obj, &pred, &valid, &w);
+        assert!(
+            new_val_loss < base_val_loss - 0.5,
+            "new_val_loss={new_val_loss} base_val_loss={base_val_loss}"
+        );
+        // Check held-out test samples (130..n) recover the +3 residual shift on f1.
+        for i in 130..n {
+            let expected = init_margin[i] + if (i / 2) % 2 == 0 { 3.0 } else { 0.0 };
+            assert!(
+                (pred[i] - expected).abs() < 0.75,
+                "sample {i}: pred={} expected={expected}",
+                pred[i]
+            );
+        }
+    }
+
+    #[test]
+    fn fit_and_fit_with_init_margin_handle_empty_features_cleanly() {
+        let n = 40;
+        let x = BitMatrix::with_cols(n);
+        let y = Bits::from_indices(n, (0..n).filter(|i| i % 2 == 0));
+        let value: Vec<f64> = (0..n)
+            .map(|i| if i % 2 == 0 { 2.0 } else { -1.0 })
+            .collect();
+        let censor = vec![Censor::Exact; n];
+        let fit_mask = Bits::from_indices(n, 0..30);
+        let valid = Bits::from_indices(n, 30..n);
+        let params = GbtParams {
+            rounds: 20,
+            patience: 5,
+            ..Default::default()
+        };
+
+        let m_log = fit(
+            &x,
+            &Objective::Logistic { y: &y },
+            &fit_mask,
+            &valid,
+            &[],
+            &params,
+        );
+        assert!(m_log.trees.is_empty());
+        assert!(m_log.predict_proba(&x).iter().all(|&p| p == 0.5));
+
+        let m_cen = fit(
+            &x,
+            &Objective::Censored {
+                value: &value,
+                censor: &censor,
+            },
+            &fit_mask,
+            &valid,
+            &[],
+            &params,
+        );
+        assert!(m_cen.trees.is_empty());
+        assert!(m_cen.margin(&x).iter().all(|v| v.is_finite()));
+
+        let aft_obj = Objective::AftInterval {
+            value: &value,
+            censor: &censor,
+            sigma: 1.0,
+        };
+        let m_aft = fit(&x, &aft_obj, &fit_mask, &valid, &[], &params);
+        assert!(m_aft.trees.is_empty());
+        assert!(m_aft.margin(&x).iter().all(|v| v.is_finite()));
+
+        let init: Vec<f64> = (0..n).map(|i| i as f64 * 0.125 - 2.0).collect();
+        let m_res = fit_with_init_margin(&x, &aft_obj, &fit_mask, &valid, &[], &params, &init);
+        assert!(m_res.trees.is_empty());
+        let pred = m_res.margin_from(&x, &init);
+        for i in 0..n {
+            assert_eq!(pred[i].to_bits(), init[i].to_bits());
+        }
+    }
+
+    #[test]
+    fn screen_aft_residuals_ranks_residual_signal_strictly_from_fit_mask() {
+        let n = 120;
+        let fit_mask = Bits::from_indices(n, 0..80);
+        // f0: captured perfectly by base_margin -> zero residual signal on fit_mask.
+        // f1: strong residual signal (+3) on fit_mask.
+        // f2: moderate residual signal (+1 on half of fit_mask).
+        // f3: strictly balanced/orthogonal to residual on fit_mask, strong on val/test.
+        let f0: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
+        let f1: Vec<usize> = (0..n).filter(|i| (i / 2) % 2 == 0).collect();
+        let f2: Vec<usize> = (0..n).filter(|i| (i / 4) % 2 == 0).collect();
+        let f3: Vec<usize> = (0..n).filter(|i| (i / 8) % 2 == 0).collect();
+        let x = matrix(&[f0, f1, f2, f3], n);
+        let base_margin: Vec<f64> = (0..n)
+            .map(|i| if i % 2 == 0 { 1.0 } else { -1.0 })
+            .collect();
+        let mut value = vec![0.0; n];
+        let mut censor = vec![Censor::Exact; n];
+        for i in 0..80 {
+            let r1 = if (i / 2) % 2 == 0 { 3.0 } else { 0.0 };
+            let r2 = if (i / 4) % 2 == 0 { 1.0 } else { 0.0 };
+            value[i] = base_margin[i] + r1 + r2;
+            censor[i] = if i % 16 == 0 {
+                Censor::Above
+            } else if i % 16 == 15 {
+                Censor::AtMost
+            } else {
+                Censor::Exact
+            };
+        }
+        let ranked = screen_aft_residuals(
+            &x,
+            &value,
+            &censor,
+            &base_margin,
+            1.0,
+            &fit_mask,
+            1.0,
+            1.0,
+            4,
+        );
+        assert_eq!(
+            ranked[0], 1,
+            "expected strong residual feature 1 first: {ranked:?}"
+        );
+        assert_eq!(
+            ranked[1], 2,
+            "expected moderate residual feature 2 second: {ranked:?}"
+        );
+        assert_eq!(
+            screen_aft_residuals(
+                &x,
+                &value,
+                &censor,
+                &base_margin,
+                1.0,
+                &fit_mask,
+                1.0,
+                1.0,
+                2
+            ),
+            vec![1, 2]
+        );
+
+        // Mutating val/test features, targets, censors, and base_margin (even NaN)
+        // must not change the ranking at all.
+        let mut value_mut = value.clone();
+        let mut censor_mut = censor.clone();
+        let mut base_mut = base_margin.clone();
+        for i in 80..n {
+            value_mut[i] = f64::NAN;
+            censor_mut[i] = Censor::Above;
+            base_mut[i] = f64::NAN;
+        }
+        let mut x_mut = BitMatrix::with_cols(n);
+        for f in 0..x.rows {
+            let mut b = Bits::from_indices(n, (0..n).filter(|&i| crate::bits::get(x.row(f), i)));
+            for i in 80..n {
+                if f == 3 {
+                    b.insert(i);
+                } else {
+                    b.remove(i);
+                }
+            }
+            x_mut.push_row(b.words());
+        }
+        let ranked_mut = screen_aft_residuals(
+            &x_mut,
+            &value_mut,
+            &censor_mut,
+            &base_mut,
+            1.0,
+            &fit_mask,
+            1.0,
+            1.0,
+            4,
+        );
+        assert_eq!(ranked, ranked_mut);
     }
 }
