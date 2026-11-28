@@ -1037,3 +1037,351 @@ fn cli_build_core_panel_dosage_and_matrix_export_dosage_end_to_end() {
     assert!(!sp_mat.contains("NA"));
     assert!(sp_mat.contains("10.000000"));
 }
+
+#[test]
+fn build_core_panel_reads_noisy_singletons_solid_median_and_presence_only_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+
+    // Realistic reads .ktab composition:
+    // - 75% (150 k-mers) sequencing-error singletons at count == 1
+    // - 20% (40 k-mers) single-copy chromosome core k-mers at count == 20
+    // - 5%  (10 k-mers) multicopy plasmid k-mers at count == 200
+    // Total = 200 k-mers per table (solid median = 20.0, all-kmer median would collapse to 1.0!).
+    let pool = gen_distinct_kmers_u64(22101, k, 320);
+    let core: Vec<String> = pool[0..40].to_vec();
+    let plasmid: Vec<String> = pool[40..50].to_vec();
+    let shared_singletons: Vec<String> = pool[50..80].to_vec();
+    let unique_singletons_a: Vec<String> = pool[80..200].to_vec();
+    let unique_singletons_b: Vec<String> = pool[200..320].to_vec();
+
+    let mut items_a: Vec<(String, u32)> = Vec::with_capacity(200);
+    let mut items_b: Vec<(String, u32)> = Vec::with_capacity(200);
+    for s in &core {
+        items_a.push((s.clone(), 20));
+        items_b.push((s.clone(), 20));
+    }
+    for s in &plasmid {
+        items_a.push((s.clone(), 200));
+        items_b.push((s.clone(), 200));
+    }
+    for s in &shared_singletons {
+        items_a.push((s.clone(), 1));
+        items_b.push((s.clone(), 1));
+    }
+    for s in &unique_singletons_a {
+        items_a.push((s.clone(), 1));
+    }
+    for s in &unique_singletons_b {
+        items_b.push((s.clone(), 1));
+    }
+    assert_eq!(items_a.len(), 200);
+    assert_eq!(items_b.len(), 200);
+
+    let tab_a = dir.path().join("noisy_reads_a.ktab");
+    let tab_b = dir.path().join("noisy_reads_b.ktab");
+    write_ktab_u64(&tab_a, "sample", k, InputModality::Reads, &items_a);
+    write_ktab_u64(&tab_b, "sample", k, InputModality::Reads, &items_b);
+
+    let mut want_core = core.clone();
+    want_core.sort();
+
+    // 1) CLI build-core-panel --input-type reads on 2 noisy tables (including 30 shared count==1 singletons):
+    //    must retain all 40 count==20 core k-mers and exclude all 150 singletons and all 10 count==200 plasmids.
+    let panel_two_path = dir.path().join("reads_noisy_two.json");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "build-core-panel",
+            "--input",
+            tab_a.to_str().unwrap(),
+            "--input",
+            tab_b.to_str().unwrap(),
+            "--k",
+            "21",
+            "--input-type",
+            "reads",
+            "--min-prevalence",
+            "0.95",
+            "--max-copy-factor",
+            "1.5",
+            "--fold-id",
+            "noisy-reads-fold",
+            "--out",
+            panel_two_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "CLI build-core-panel failed on noisy min_count=1 reads: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let panel_two = CorePanel::load(&panel_two_path).unwrap();
+    assert_eq!(panel_two.kmers, want_core);
+    for s in shared_singletons
+        .iter()
+        .chain(unique_singletons_a.iter())
+        .chain(unique_singletons_b.iter())
+        .chain(plasmid.iter())
+    {
+        assert!(!panel_two.kmers.contains(s));
+    }
+
+    // 2) Single-table CLI build-core-panel --input-type reads on 75% singleton / 20% core / 5% plasmid:
+    //    still excludes every count==1 singleton and every count==200 plasmid, keeping exact 40 core k-mers.
+    let panel_one_path = dir.path().join("reads_noisy_one.json");
+    let res_one = grm_bin()
+        .args([
+            "kcount",
+            "build-core-panel",
+            "--input",
+            tab_a.to_str().unwrap(),
+            "--k",
+            "21",
+            "--input-type",
+            "reads",
+            "--min-prevalence",
+            "0.95",
+            "--max-copy-factor",
+            "1.5",
+            "--out",
+            panel_one_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res_one.status.success(),
+        "single-table CLI build-core-panel failed on noisy reads: {}",
+        String::from_utf8_lossy(&res_one.stderr)
+    );
+    let panel_one = CorePanel::load(&panel_one_path).unwrap();
+    assert_eq!(panel_one.kmers, want_core);
+
+    // 3) F221-F3: Reads-tagged .grk and presence-only .ktab MUST be refused for --input-type reads.
+    let sp = KmerSpace64::new(k);
+    let mut keys: Vec<u64> = core
+        .iter()
+        .map(|s| sp.mix(sp.canonical(s).unwrap()))
+        .collect();
+    keys.sort_unstable();
+    let reads_grk = dir.path().join("reads_only.grk");
+    write_gr_kset(&reads_grk, "sample", k, InputModality::Reads, &keys).unwrap();
+    let reads_po_items: Vec<(String, u32)> = core.iter().map(|s| (s.clone(), 1)).collect();
+    let reads_po_ktab = dir.path().join("reads_po.ktab");
+    write_ktab_u64(
+        &reads_po_ktab,
+        "sample",
+        k,
+        InputModality::Reads,
+        &reads_po_items,
+    );
+
+    let reads_cfg = CorePanelBuildConfig {
+        k,
+        input_type: InputType::Reads,
+        min_prevalence: 0.95,
+        max_copy_factor: 1.5,
+        max_kmers: 100,
+        fold_id: None,
+    };
+    let err_grk = build_training_fold_core_panel(&[reads_grk], &reads_cfg).unwrap_err();
+    assert!(
+        format!("{err_grk:#}").contains("counted .ktab"),
+        "expected counted .ktab error for reads .grk, got: {err_grk:#}"
+    );
+    let err_po = build_training_fold_core_panel(&[reads_po_ktab], &reads_cfg).unwrap_err();
+    assert!(
+        format!("{err_po:#}").contains("presence-only"),
+        "expected presence-only refusal for reads .ktab, got: {err_po:#}"
+    );
+
+    // 4) InputType::Assembly keeps count >= 1 (both .grk and counted assembly .ktab with repeats).
+    let asm_grk = dir.path().join("asm_only.grk");
+    write_gr_kset(&asm_grk, "sample", k, InputModality::Assembly, &keys).unwrap();
+    let asm_cfg = CorePanelBuildConfig {
+        k,
+        input_type: InputType::Assembly,
+        min_prevalence: 0.95,
+        max_copy_factor: 1.5,
+        max_kmers: 100,
+        fold_id: Some("asm-fold".to_string()),
+    };
+    let asm_panel = build_training_fold_core_panel(&[asm_grk], &asm_cfg).unwrap();
+    assert_eq!(asm_panel.kmers, want_core);
+
+    let mut asm_items: Vec<(String, u32)> = core.iter().map(|s| (s.clone(), 1)).collect();
+    for p in &plasmid {
+        asm_items.push((p.clone(), 3)); // 3x > 1.5x assembly median (1.0) -> excluded
+    }
+    let asm_ktab = dir.path().join("asm_counted.ktab");
+    write_ktab_u64(&asm_ktab, "sample", k, InputModality::Assembly, &asm_items);
+    let asm_counted_panel = build_training_fold_core_panel(&[asm_ktab], &asm_cfg).unwrap();
+    assert_eq!(asm_counted_panel.kmers, want_core);
+}
+
+#[test]
+fn fold_id_tampering_rejected_by_panel_load_and_cli_dosage() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let core = gen_distinct_kmers_u64(22102, k, 10);
+    let panel = CorePanel::new(
+        k,
+        InputType::Reads,
+        Some("fold-A".to_string()),
+        core.clone(),
+    )
+    .unwrap();
+    let panel_path = dir.path().join("panel_fold_a.json");
+    fs::write(&panel_path, serde_json::to_vec_pretty(&panel).unwrap()).unwrap();
+
+    let tab_items: Vec<(String, u32)> = core.iter().map(|s| (s.clone(), 20)).collect();
+    let tab_path = dir.path().join("sample.ktab");
+    write_ktab_u64(&tab_path, "sample", k, InputModality::Reads, &tab_items);
+
+    // Baseline valid panel succeeds in CorePanel::load() and CLI dosage --expected-fold-id fold-A.
+    CorePanel::load(&panel_path).unwrap();
+    let ok_res = grm_bin()
+        .args([
+            "kcount",
+            "dosage",
+            "--table",
+            tab_path.to_str().unwrap(),
+            "--core-panel",
+            panel_path.to_str().unwrap(),
+            "--expected-fold-id",
+            "fold-A",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_res.status.success(),
+        "baseline CLI dosage failed: {}",
+        String::from_utf8_lossy(&ok_res.stderr)
+    );
+
+    // Tamper "fold_id": "fold-A" -> "fold-TAMPERED" WITHOUT updating panel_sha256.
+    let tampered_path = dir.path().join("panel_fold_tampered.json");
+    let raw_json = fs::read_to_string(&panel_path).unwrap();
+    assert!(raw_json.contains("\"fold-A\""));
+    fs::write(
+        &tampered_path,
+        raw_json.replace("\"fold-A\"", "\"fold-TAMPERED\""),
+    )
+    .unwrap();
+
+    let err_load = CorePanel::load(&tampered_path).unwrap_err();
+    assert!(
+        format!("{err_load:#}").contains("sha256 mismatch"),
+        "CorePanel::load did not reject tampered fold_id: {err_load:#}"
+    );
+
+    let bad_cli = grm_bin()
+        .args([
+            "kcount",
+            "dosage",
+            "--table",
+            tab_path.to_str().unwrap(),
+            "--core-panel",
+            tampered_path.to_str().unwrap(),
+            "--expected-fold-id",
+            "fold-TAMPERED",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_cli.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_cli.stderr).contains("sha256 mismatch"),
+        "CLI dosage did not reject tampered fold_id: {}",
+        String::from_utf8_lossy(&bad_cli.stderr)
+    );
+
+    // Also verify null vs "" distinction in panel_sha256.
+    let stripped_path = dir.path().join("panel_fold_null.json");
+    fs::write(&stripped_path, raw_json.replace("\"fold-A\"", "null")).unwrap();
+    assert!(
+        format!("{:#}", CorePanel::load(&stripped_path).unwrap_err()).contains("sha256 mismatch")
+    );
+
+    let panel_none = CorePanel::new(k, InputType::Reads, None, core).unwrap();
+    let none_json = serde_json::to_string_pretty(&panel_none).unwrap();
+    let empty_fold_path = dir.path().join("panel_fold_empty.json");
+    fs::write(
+        &empty_fold_path,
+        none_json.replace("\"fold_id\": null", "\"fold_id\": \"\""),
+    )
+    .unwrap();
+    assert!(
+        format!("{:#}", CorePanel::load(&empty_fold_path).unwrap_err()).contains("sha256 mismatch")
+    );
+}
+
+#[test]
+fn rehashed_ktab_forged_saturated_counts_rejected_by_dosage_and_panel_build() {
+    use grm::kcount::format::MAX_COUNT;
+    use ring::digest::{Context as Sha256Context, SHA256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let sp = KmerSpace64::new(k);
+    let core = gen_distinct_kmers_u64(22103, k, 6);
+    let panel = CorePanel::new(k, InputType::Reads, None, core.clone()).unwrap();
+
+    // Build a valid .ktab with 1 saturated count at u32::MAX and 5 normal counts at 20.
+    let mut entries: Vec<(u64, u32)> = core
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            (
+                sp.mix(sp.canonical(s).unwrap()),
+                if i == 0 { MAX_COUNT } else { 20 },
+            )
+        })
+        .collect();
+    entries.sort_unstable_by_key(|&(key, _)| key);
+    let forged_path = dir.path().join("forged_sat_dosage.ktab");
+    write_ktab(
+        &forged_path,
+        "sample",
+        k,
+        InputModality::Reads,
+        1,
+        1,
+        &entries,
+    )
+    .unwrap();
+
+    // Forge header saturated_counts [32..40] from 1 -> 2 (> counts_at_cap=1) and recompute SHA-256 [48..80].
+    let mut raw = fs::read(&forged_path).unwrap();
+    raw[32..40].copy_from_slice(&2u64.to_le_bytes());
+    let mut sha = Sha256Context::new(&SHA256);
+    sha.update(&raw[0..48]);
+    sha.update(&raw[80..]);
+    raw[48..80].copy_from_slice(sha.finish().as_ref());
+    fs::write(&forged_path, &raw).unwrap();
+
+    let err_dosage =
+        extract_sample_dosage(&forged_path, &panel, None, None, &DosageConfig::default())
+            .unwrap_err();
+    assert!(
+        format!("{err_dosage:#}").contains("saturated_counts"),
+        "extract_sample_dosage did not reject forged saturated_counts: {err_dosage:#}"
+    );
+
+    let err_build = build_training_fold_core_panel(
+        &[forged_path],
+        &CorePanelBuildConfig {
+            k,
+            input_type: InputType::Reads,
+            min_prevalence: 0.95,
+            max_copy_factor: 1.5,
+            max_kmers: 100,
+            fold_id: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err_build:#}").contains("saturated_counts"),
+        "build_training_fold_core_panel did not reject forged saturated_counts: {err_build:#}"
+    );
+}

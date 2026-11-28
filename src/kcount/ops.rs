@@ -68,6 +68,11 @@ impl Default for SetOpConfig {
 }
 
 /// Summary returned by [`run_set_op`]. Contains no input or output paths.
+///
+/// `saturated_counts` counts keys whose summed count exceeded `2^32 - 1`
+/// during this operation; an input `.ktab` that already carried a saturated
+/// `u32::MAX` entry passed through unchanged does not propagate
+/// `saturated_counts` because `.ktab` stores no per-key saturation bit.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SetOpSummary {
     pub op: SetOp,
@@ -253,7 +258,6 @@ fn open_and_verify_tables(inputs: &[PathBuf]) -> Result<(Vec<AnyTableReader>, us
     let mut readers = Vec::with_capacity(inputs.len());
     for p in inputs {
         let r = AnyTableReader::open(p)?;
-        r.verify_integrity()?;
         readers.push(r);
     }
     let k = readers[0].k();
@@ -265,6 +269,30 @@ fn open_and_verify_tables(inputs: &[PathBuf]) -> Result<(Vec<AnyTableReader>, us
         );
     }
     Ok((readers, k))
+}
+
+fn validate_ktab_input_totals(
+    readers: &[AnyTableReader],
+    observed_max: &[u32],
+    at_cap: &[u64],
+) -> Result<()> {
+    for (i, reader) in readers.iter().enumerate() {
+        if let AnyTableReader::Tab(t) = reader {
+            ensure!(
+                observed_max[i] == t.max_count_observed,
+                "input #{i} ktab header max_count_observed ({}) != decoded max ({})",
+                t.max_count_observed,
+                observed_max[i]
+            );
+            ensure!(
+                t.saturated_counts <= at_cap[i],
+                "input #{i} ktab header saturated_counts ({}) exceeds decoded counts at u32::MAX ({})",
+                t.saturated_counts,
+                at_cap[i]
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Runs a streaming bucket-by-bucket merge-join set operation (`union`,
@@ -320,6 +348,8 @@ fn run_set_op_generic<K: KmerKey>(
     let mut cbuf = Vec::new();
     let mut per_input_keys: Vec<Vec<K>> = (0..n_inputs).map(|_| Vec::new()).collect();
     let mut per_input_counts: Vec<Vec<u32>> = (0..n_inputs).map(|_| Vec::new()).collect();
+    let mut in_observed_max = vec![0u32; n_inputs];
+    let mut in_at_cap = vec![0u64; n_inputs];
     let mut cursors = vec![0usize; n_inputs];
     let mut heap: BinaryHeap<Reverse<(K, usize)>> = BinaryHeap::with_capacity(n_inputs);
     let mut out_keys: Vec<K> = Vec::new();
@@ -337,6 +367,17 @@ fn run_set_op_generic<K: KmerKey>(
                 &mut per_input_keys[i],
                 &mut per_input_counts[i],
             )?;
+            if let Some(&m) = per_input_counts[i].iter().max() {
+                in_observed_max[i] = in_observed_max[i].max(m);
+            }
+            in_at_cap[i] = in_at_cap[i]
+                .checked_add(
+                    per_input_counts[i]
+                        .iter()
+                        .filter(|&&c| c == MAX_COUNT)
+                        .count() as u64,
+                )
+                .context("input saturated_counts overflow")?;
             cursors[i] = 0;
             if let Some(&first_key) = per_input_keys[i].first() {
                 heap.push(Reverse((first_key, i)));
@@ -427,6 +468,8 @@ fn run_set_op_generic<K: KmerKey>(
         }
     }
 
+    validate_ktab_input_totals(readers, &in_observed_max, &in_at_cap)?;
+
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -482,6 +525,13 @@ fn run_set_op_generic<K: KmerKey>(
 /// Streams a bounded feature matrix (`pa`, `counts`, or `dosage`; `sparse` or
 /// `dense`) plus `features.tsv`, `missing_mask.tsv`, and `manifest.json` under
 /// `out_dir`.
+///
+/// `support` and prevalence filters (`min_support`, `max_support`,
+/// `min_prevalence`, `max_prevalence`) reflect raw table presence across all
+/// input tables, including samples flagged `missing_core_coverage` in
+/// `--mode dosage`. `missing_mask.tsv`, `features.tsv`, and `matrix.tsv` are
+/// all staged via `.part` files and finalized only after streaming and input
+/// `.ktab` header checks succeed.
 ///
 /// In `--mode dosage`:
 /// - Every input must be a verified counted `.ktab` whose stored
@@ -584,32 +634,29 @@ fn export_matrix_generic<K: KmerKey>(
     fs::create_dir_all(out_dir)
         .with_context(|| format!("create matrix export dir {}", out_dir.display()))?;
 
-    let sha256_missing_mask = {
-        let mut mw = HashedPartWriter::create(out_dir.join("missing_mask.tsv"))?;
-        mw.write_all(
-            b"sample_idx\tsample\tmissing_core_coverage\tdosage_status\td_core\tcore_breadth\n",
-        )?;
-        for s in &samples {
-            let status_str = s.dosage_status.map_or("na", DosageStatus::as_str);
-            let d_str = s
-                .d_core
-                .map_or_else(|| "NA".to_string(), |v| format!("{v:.6}"));
-            let b_str = s
-                .core_breadth
-                .map_or_else(|| "NA".to_string(), |v| format!("{v:.6}"));
-            let line = format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\n",
-                s.sample_idx,
-                s.sample,
-                if s.missing_core_coverage { 1 } else { 0 },
-                status_str,
-                d_str,
-                b_str
-            );
-            mw.write_all(line.as_bytes())?;
-        }
-        mw.finish()?
-    };
+    let mut mw = HashedPartWriter::create(out_dir.join("missing_mask.tsv"))?;
+    mw.write_all(
+        b"sample_idx\tsample\tmissing_core_coverage\tdosage_status\td_core\tcore_breadth\n",
+    )?;
+    for s in &samples {
+        let status_str = s.dosage_status.map_or("na", DosageStatus::as_str);
+        let d_str = s
+            .d_core
+            .map_or_else(|| "NA".to_string(), |v| format!("{v:.6}"));
+        let b_str = s
+            .core_breadth
+            .map_or_else(|| "NA".to_string(), |v| format!("{v:.6}"));
+        let line = format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\n",
+            s.sample_idx,
+            s.sample,
+            if s.missing_core_coverage { 1 } else { 0 },
+            status_str,
+            d_str,
+            b_str
+        );
+        mw.write_all(line.as_bytes())?;
+    }
 
     let mut feat_w = HashedPartWriter::create(out_dir.join("features.tsv"))?;
     let mut mat_w = HashedPartWriter::create(out_dir.join("matrix.tsv"))?;
@@ -634,6 +681,8 @@ fn export_matrix_generic<K: KmerKey>(
     let mut cbuf = Vec::new();
     let mut per_keys: Vec<Vec<K>> = (0..n_samples).map(|_| Vec::new()).collect();
     let mut per_counts: Vec<Vec<u32>> = (0..n_samples).map(|_| Vec::new()).collect();
+    let mut in_observed_max = vec![0u32; n_samples];
+    let mut in_at_cap = vec![0u64; n_samples];
     let mut cursors = vec![0usize; n_samples];
     let mut heap: BinaryHeap<Reverse<(K, usize)>> = BinaryHeap::with_capacity(n_samples);
     let mut present_row: Vec<(usize, u32)> = Vec::with_capacity(n_samples);
@@ -652,6 +701,12 @@ fn export_matrix_generic<K: KmerKey>(
                 &mut per_keys[i],
                 &mut per_counts[i],
             )?;
+            if let Some(&m) = per_counts[i].iter().max() {
+                in_observed_max[i] = in_observed_max[i].max(m);
+            }
+            in_at_cap[i] = in_at_cap[i]
+                .checked_add(per_counts[i].iter().filter(|&&c| c == MAX_COUNT).count() as u64)
+                .context("input saturated_counts overflow")?;
             cursors[i] = 0;
             if let Some(&first_key) = per_keys[i].first() {
                 heap.push(Reverse((first_key, i)));
@@ -742,6 +797,9 @@ fn export_matrix_generic<K: KmerKey>(
         }
     }
 
+    validate_ktab_input_totals(readers, &in_observed_max, &in_at_cap)?;
+
+    let sha256_missing_mask = mw.finish()?;
     let sha256_features = feat_w.finish()?;
     let sha256_matrix = mat_w.finish()?;
 

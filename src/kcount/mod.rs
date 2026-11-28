@@ -38,6 +38,7 @@ use crate::kcount::ops::{
     MatrixExportConfig, MatrixLayout, MatrixMode, SetOp, SetOpConfig, export_matrix, run_set_op,
 };
 use crate::kset::{BUCKETS, KsetReader};
+use crate::matrix::{REVIEWED_COLUMNS, ensure_reviewed};
 use anyhow::{Context, Result, bail, ensure};
 use clap::builder::RangedU64ValueParser;
 use clap::{Args, Subcommand, ValueEnum};
@@ -164,9 +165,11 @@ pub enum KcountCommand {
     },
     /// Build a single-copy core k-mer panel JSON with canonical `panel_sha256`
     /// from 1 to 4,096 training-fold tables (caller must exclude held-out test
-    /// genomes).
+    /// genomes). `--input-type reads` requires counted `.ktab` tables and
+    /// computes baseline depth over solid k-mers (`count >= 2`).
     BuildCorePanel {
-        /// One to 4,096 training-fold `.ktab` or `.grk` tables.
+        /// One to 4,096 training-fold tables (counted `.ktab` for `reads`;
+        /// `.ktab` or `.grk` for `assembly`).
         #[arg(long, required = true)]
         input: Vec<PathBuf>,
         /// K-mer length (`5..=64`), validated against every input table.
@@ -539,6 +542,8 @@ pub fn run_cli(args: KcountArgs) -> Result<()> {
             min_core_depth,
             min_core_breadth,
         } => {
+            ensure!(!input.is_empty(), "matrix-export requires at least 1 input");
+            ensure_reviewed(input.len(), REVIEWED_COLUMNS)?;
             let names = if sample_names.is_empty() {
                 None
             } else {

@@ -4,7 +4,8 @@
 //! What this module checks in code:
 //! - Core-panel schema version (`1`), `k` range (`5..=64`), non-empty unique
 //!   canonical k-mers, and mandatory canonical `panel_sha256` computed over
-//!   schema version, `k`, `input_type`, and sorted canonical k-mers.
+//!   schema version, `k`, `input_type`, tagged length-prefixed `fold_id`, and
+//!   sorted canonical k-mers.
 //! - Stored `.ktab` header integrity (SHA-256) and stored `InputModality`
 //!   (`reads` vs `assembly`) directly against `panel.input_type`, rejecting
 //!   `InputModality::Unknown` and any cross-modality mismatch even when a CLI
@@ -19,6 +20,10 @@
 //! - Optional QC vector (`DosageQcVector`) where every field is `Option<...>`,
 //!   serializing as JSON `null` when `--qc-json` is omitted or a field is
 //!   absent.
+//! - In [`build_training_fold_core_panel`], `InputType::Reads` requires
+//!   counted `.ktab` inputs, computes baseline depth medians over solid k-mers
+//!   (`count >= 2`), and excludes singletons (`count < 2`) from candidate
+//!   support; `InputType::Assembly` keeps `count >= 1`.
 //!
 //! What the caller must supply:
 //! - When constructing a training-fold core panel with
@@ -27,7 +32,7 @@
 //!   training input list.
 
 use crate::kcount::format::{
-    AnyTableReader, DEFAULT_SAMPLE_NAME, InputModality, KtabReader, hex_bytes,
+    AnyTableReader, DEFAULT_SAMPLE_NAME, InputModality, KtabReader, MAX_COUNT, hex_bytes,
 };
 use crate::kcount::key::{KmerKey, KmerSpace64, KmerSpace128, MAX_K, MAX_K_U64, MIN_K};
 use crate::kset::{BUCKET_BITS, BUCKETS};
@@ -82,11 +87,13 @@ impl InputType {
 }
 
 /// Computes the canonical SHA-256 digest of a core panel over its domain tag,
-/// `schema_version`, `k`, `input_type`, and sorted canonical k-mers.
+/// `schema_version`, `k`, `input_type`, tagged length-prefixed `fold_id`, and
+/// sorted canonical k-mers.
 pub fn compute_panel_sha256(
     schema_version: u32,
     k: usize,
     input_type: InputType,
+    fold_id: Option<&str>,
     sorted_canonical_kmers: &[String],
 ) -> String {
     let mut ctx = Sha256Context::new(&SHA256);
@@ -94,6 +101,14 @@ pub fn compute_panel_sha256(
     ctx.update(format!("schema_version={schema_version}\n").as_bytes());
     ctx.update(format!("k={k}\n").as_bytes());
     ctx.update(format!("input_type={}\n", input_type.as_str()).as_bytes());
+    match fold_id {
+        None => ctx.update(b"fold_id=none\n"),
+        Some(id) => {
+            ctx.update(format!("fold_id=some:{}:", id.len()).as_bytes());
+            ctx.update(id.as_bytes());
+            ctx.update(b"\n");
+        }
+    }
     for s in sorted_canonical_kmers {
         ctx.update(s.as_bytes());
         ctx.update(b"\n");
@@ -115,7 +130,8 @@ pub struct CorePanel {
 impl CorePanel {
     /// Builds a validated `CorePanel` with canonicalized, sorted, deduplicated
     /// k-mers and a mandatory canonical SHA-256 digest covering schema
-    /// version, `k`, `input_type`, and sorted k-mers.
+    /// version, `k`, `input_type`, tagged length-prefixed `fold_id`, and
+    /// sorted k-mers.
     pub fn new(
         k: usize,
         input_type: InputType,
@@ -128,8 +144,13 @@ impl CorePanel {
             "core panel must contain at least 1 k-mer"
         );
         let canonical_kmers = canonicalize_panel_strings(k, &kmers)?;
-        let panel_sha256 =
-            compute_panel_sha256(CORE_PANEL_SCHEMA_VERSION, k, input_type, &canonical_kmers);
+        let panel_sha256 = compute_panel_sha256(
+            CORE_PANEL_SCHEMA_VERSION,
+            k,
+            input_type,
+            fold_id.as_deref(),
+            &canonical_kmers,
+        );
         Ok(Self {
             schema_version: CORE_PANEL_SCHEMA_VERSION,
             k,
@@ -152,7 +173,7 @@ impl CorePanel {
     }
 
     /// Validates schema version, `k`, non-empty unique canonical k-mers, and
-    /// mandatory `panel_sha256`.
+    /// mandatory `panel_sha256` (including `fold_id`).
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.schema_version == CORE_PANEL_SCHEMA_VERSION,
@@ -177,8 +198,13 @@ impl CorePanel {
             canonical.len() == self.kmers.len(),
             "core panel contains duplicate canonical k-mers"
         );
-        let actual_sha =
-            compute_panel_sha256(self.schema_version, self.k, self.input_type, &canonical);
+        let actual_sha = compute_panel_sha256(
+            self.schema_version,
+            self.k,
+            self.input_type,
+            self.fold_id.as_deref(),
+            &canonical,
+        );
         ensure!(
             actual_sha == self.panel_sha256,
             "core panel sha256 mismatch (expected {}, got {actual_sha})",
@@ -464,6 +490,14 @@ pub fn extract_sample_dosage(
         );
     }
 
+    if reader.saturated_counts > 0 {
+        if reader.k <= MAX_K_U64 {
+            verify_ktab_saturated_and_max::<u64>(&reader)?;
+        } else {
+            verify_ktab_saturated_and_max::<u128>(&reader)?;
+        }
+    }
+
     let PanelLookup {
         core_counts,
         target_results,
@@ -594,6 +628,14 @@ pub fn evaluate_table_core_coverage(
     );
     verify_modality_and_fold(Some(tab.modality), core_panel, cfg)?;
 
+    if tab.saturated_counts > 0 {
+        if tab.k <= MAX_K_U64 {
+            verify_ktab_saturated_and_max::<u64>(tab)?;
+        } else {
+            verify_ktab_saturated_and_max::<u128>(tab)?;
+        }
+    }
+
     let counts = if tab.k <= MAX_K_U64 {
         lookup_core_counts::<u64>(tab, core_panel)?
     } else {
@@ -613,6 +655,37 @@ pub fn evaluate_table_core_coverage(
         DosageStatus::InsufficientCoreCoverage
     };
     Ok((status, d_core, breadth))
+}
+
+fn verify_ktab_saturated_and_max<K: KmerKey>(reader: &KtabReader) -> Result<()> {
+    let mut kbuf = Vec::new();
+    let mut cbuf = Vec::new();
+    let mut keys: Vec<K> = Vec::new();
+    let mut counts: Vec<u32> = Vec::new();
+    let mut observed_max = 0u32;
+    let mut at_cap = 0u64;
+    for b in 0..BUCKETS {
+        keys.clear();
+        counts.clear();
+        reader.read_bucket(b, &mut kbuf, &mut cbuf, &mut keys, &mut counts)?;
+        if let Some(&m) = counts.iter().max() {
+            observed_max = observed_max.max(m);
+        }
+        at_cap = at_cap
+            .checked_add(counts.iter().filter(|&&c| c == MAX_COUNT).count() as u64)
+            .context("saturated_counts overflow")?;
+    }
+    ensure!(
+        observed_max == reader.max_count_observed,
+        "ktab header max_count_observed ({}) != decoded max ({observed_max})",
+        reader.max_count_observed
+    );
+    ensure!(
+        reader.saturated_counts <= at_cap,
+        "ktab header saturated_counts ({}) exceeds decoded counts at u32::MAX ({at_cap})",
+        reader.saturated_counts
+    );
+    Ok(())
 }
 
 struct PanelLookup {
@@ -668,6 +741,13 @@ fn lookup_panel_counts<K: KmerKey>(
         keys.clear();
         counts.clear();
         reader.read_bucket(b, &mut kbuf, &mut cbuf, &mut keys, &mut counts)?;
+        if let Some(&bmax) = counts.iter().max() {
+            ensure!(
+                bmax <= reader.max_count_observed,
+                "ktab header max_count_observed ({}) < decoded count ({bmax}) in bucket {b}",
+                reader.max_count_observed
+            );
+        }
         for q in qkeys {
             if let Ok(idx) = keys.binary_search(&q) {
                 found.insert(q.to_u128(), counts[idx]);
@@ -718,6 +798,13 @@ fn lookup_core_counts<K: KmerKey>(reader: &KtabReader, core_panel: &CorePanel) -
         keys.clear();
         counts.clear();
         reader.read_bucket(b, &mut kbuf, &mut cbuf, &mut keys, &mut counts)?;
+        if let Some(&bmax) = counts.iter().max() {
+            ensure!(
+                bmax <= reader.max_count_observed,
+                "ktab header max_count_observed ({}) < decoded count ({bmax}) in bucket {b}",
+                reader.max_count_observed
+            );
+        }
         for q in qkeys {
             if let Ok(idx) = keys.binary_search(&q) {
                 found.insert(q.to_u128(), counts[idx]);
@@ -768,19 +855,49 @@ pub(crate) fn median_u32(vals: &[u32]) -> f64 {
     }
 }
 
-/// Computes the exact median k-mer count of one table from a sorted count
-/// histogram without retaining all k-mer counts in memory.
-fn table_median_count<K: KmerKey>(reader: &AnyTableReader) -> Result<f64> {
+/// Computes the exact baseline single-copy median k-mer count of one table from
+/// a sorted count histogram without retaining all k-mer counts in memory.
+///
+/// For [`InputType::Reads`], only solid k-mers (`count >= 2`) enter the median
+/// so sequencing-error singletons (`count == 1`) exceeding 50% of distinct
+/// k-mers cannot collapse the baseline depth to `1.0`; returns an error if no
+/// solid k-mers exist. For [`InputType::Assembly`], all k-mers (`count >= 1`)
+/// enter the median.
+fn table_median_count<K: KmerKey>(reader: &AnyTableReader, input_type: InputType) -> Result<f64> {
     let total = reader.n_kmers();
     if total == 0 {
+        ensure!(
+            input_type != InputType::Reads,
+            "reads training table is empty and has no solid k-mers (count >= 2) for depth estimation"
+        );
         return Ok(0.0);
     }
     match reader {
-        AnyTableReader::V1(_) | AnyTableReader::Gr(_) => return Ok(1.0),
-        AnyTableReader::Tab(t) if t.presence_only => return Ok(1.0),
+        AnyTableReader::V1(_) | AnyTableReader::Gr(_) => {
+            ensure!(
+                input_type != InputType::Reads,
+                "reads core-panel construction requires counted .ktab tables (got {})",
+                reader.format().magic_label()
+            );
+            return Ok(1.0);
+        }
+        AnyTableReader::Tab(t) if t.presence_only => {
+            ensure!(
+                input_type != InputType::Reads,
+                "reads core-panel construction requires counted .ktab tables, not presence-only .ktab"
+            );
+            return Ok(1.0);
+        }
         AnyTableReader::Tab(_) => {}
     }
+    let min_solid = match input_type {
+        InputType::Reads => 2u32,
+        InputType::Assembly => 1u32,
+    };
     let mut hist: BTreeMap<u32, u64> = BTreeMap::new();
+    let mut hist_total = 0u64;
+    let mut observed_max = 0u32;
+    let mut at_cap = 0u64;
     let mut kbuf = Vec::new();
     let mut cbuf = Vec::new();
     let mut keys: Vec<K> = Vec::new();
@@ -790,10 +907,37 @@ fn table_median_count<K: KmerKey>(reader: &AnyTableReader) -> Result<f64> {
         counts.clear();
         reader.read_bucket(b, &mut kbuf, &mut cbuf, &mut keys, &mut counts)?;
         for &c in &counts {
-            *hist.entry(c).or_insert(0) += 1;
+            if c > observed_max {
+                observed_max = c;
+            }
+            if c == MAX_COUNT {
+                at_cap = at_cap.checked_add(1).context("saturated_counts overflow")?;
+            }
+            if c >= min_solid {
+                *hist.entry(c).or_insert(0) += 1;
+                hist_total = hist_total
+                    .checked_add(1)
+                    .context("histogram k-mer count overflow")?;
+            }
         }
     }
-    Ok(median_from_histogram(&hist, total))
+    if let AnyTableReader::Tab(t) = reader {
+        ensure!(
+            observed_max == t.max_count_observed,
+            "ktab header max_count_observed ({}) != decoded max ({observed_max})",
+            t.max_count_observed
+        );
+        ensure!(
+            t.saturated_counts <= at_cap,
+            "ktab header saturated_counts ({}) exceeds decoded counts at u32::MAX ({at_cap})",
+            t.saturated_counts
+        );
+    }
+    ensure!(
+        hist_total > 0,
+        "reads training table has no solid k-mers (count >= {min_solid}) for baseline depth estimation"
+    );
+    Ok(median_from_histogram(&hist, hist_total))
 }
 
 fn median_from_histogram(hist: &BTreeMap<u32, u64>, total: u64) -> f64 {
@@ -836,6 +980,12 @@ pub struct CorePanelBuildConfig {
 /// Builds a training-fold single-copy core k-mer panel from 1 to
 /// `REVIEWED_COLUMNS` verified training tables.
 ///
+/// For [`InputType::Reads`], every training table must be a counted
+/// (non-presence-only) `.ktab` table; baseline depth medians are computed over
+/// solid k-mers (`count >= 2`) and only solid occurrences (`count >= 2`) count
+/// toward prevalence. For [`InputType::Assembly`], all occurrences
+/// (`count >= 1`) enter both the median and prevalence.
+///
 /// A k-mer is retained when:
 /// 1. Its prevalence across the supplied training tables is at least
 ///    `cfg.min_prevalence`.
@@ -866,7 +1016,6 @@ pub fn build_training_fold_core_panel(
     let mut readers = Vec::with_capacity(tables.len());
     for (idx, p) in tables.iter().enumerate() {
         let r = AnyTableReader::open(p)?;
-        r.verify_integrity()?;
         ensure!(
             r.k() == cfg.k,
             "k mismatch: training table #{idx} has k={}, expected {}",
@@ -885,6 +1034,18 @@ pub fn build_training_fold_core_panel(
             stored.as_str(),
             want_modality.as_str()
         );
+        if cfg.input_type == InputType::Reads {
+            match &r {
+                AnyTableReader::Tab(t) if !t.presence_only => {}
+                AnyTableReader::Tab(_) => bail!(
+                    "training table #{idx} is presence-only; reads core-panel construction requires counted .ktab tables"
+                ),
+                _ => bail!(
+                    "training table #{idx} has format {}; reads core-panel construction requires counted .ktab tables",
+                    r.format().magic_label()
+                ),
+            }
+        }
         readers.push(r);
     }
 
@@ -901,10 +1062,14 @@ fn build_panel_generic<K: KmerKey>(
 ) -> Result<CorePanel> {
     let n_tables = readers.len();
     let space = K::new_space(cfg.k);
+    let min_solid = match cfg.input_type {
+        InputType::Reads => 2u32,
+        InputType::Assembly => 1u32,
+    };
 
     let mut max_allowed = Vec::with_capacity(n_tables);
     for r in readers {
-        let med = table_median_count::<K>(r)?;
+        let med = table_median_count::<K>(r, cfg.input_type)?;
         max_allowed.push(med * cfg.max_copy_factor);
     }
 
@@ -948,7 +1113,9 @@ fn build_panel_generic<K: KmerKey>(
                 if let Some(&next_key) = per_keys[idx].get(pos + 1) {
                     heap.push(Reverse((next_key, idx)));
                 }
-                support += 1;
+                if c >= min_solid {
+                    support += 1;
+                }
                 if (c as f64) > max_allowed[idx] {
                     exceeded_copy_cap = true;
                 }
@@ -1032,10 +1199,29 @@ mod tests {
         assert!(format!("{err:#}").contains("sha256 mismatch"));
 
         // Editing input_type without recomputing panel_sha256 fails validate().
-        let mut swapped_mod = panel;
+        let mut swapped_mod = panel.clone();
         swapped_mod.input_type = InputType::Assembly;
         let err = swapped_mod.validate().unwrap_err();
         assert!(format!("{err:#}").contains("sha256 mismatch"));
+
+        // Editing or clearing fold_id without recomputing panel_sha256 fails validate().
+        let mut tampered_fold = panel.clone();
+        tampered_fold.fold_id = Some("fold-TAMPERED".to_string());
+        let err = tampered_fold.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("sha256 mismatch"));
+
+        let mut cleared_fold = panel.clone();
+        cleared_fold.fold_id = None;
+        let err = cleared_fold.validate().unwrap_err();
+        assert!(format!("{err:#}").contains("sha256 mismatch"));
+
+        // None vs Some("") and embedded newlines produce distinct hashes.
+        let h_none = compute_panel_sha256(1, 21, InputType::Reads, None, &panel.kmers);
+        let h_empty = compute_panel_sha256(1, 21, InputType::Reads, Some(""), &panel.kmers);
+        let h_fold = compute_panel_sha256(1, 21, InputType::Reads, Some("fold-0"), &panel.kmers);
+        assert_ne!(h_none, h_empty);
+        assert_ne!(h_empty, h_fold);
+        assert_ne!(h_none, h_fold);
     }
 
     #[test]

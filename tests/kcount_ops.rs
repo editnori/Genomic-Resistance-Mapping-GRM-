@@ -692,13 +692,16 @@ fn matrix_export_exact_cells_sparse_and_dense_prevalence_and_cap() {
     let too_many: Vec<PathBuf> = (0..=REVIEWED_COLUMNS)
         .map(|i| dir.path().join(format!("missing_path_{i}.ktab")))
         .collect();
+    let err_cap = export_matrix(
+        &too_many,
+        &dir.path().join("never"),
+        &MatrixExportConfig::default(),
+    )
+    .unwrap_err();
+    let cap_msg = format!("{err_cap:#}");
     assert!(
-        export_matrix(
-            &too_many,
-            &dir.path().join("never"),
-            &MatrixExportConfig::default()
-        )
-        .is_err()
+        cap_msg.contains("4096"),
+        "expected REVIEWED_COLUMNS (4096) rejection before opening files, got: {cap_msg}"
     );
     assert!(!dir.path().join("never").exists());
 }
@@ -915,4 +918,145 @@ fn cli_op_and_matrix_export_end_to_end() {
     }
     let mat_text = fs::read_to_string(mat_dir.join("matrix.tsv")).unwrap();
     assert!(mat_text.starts_with("feature_idx\ts000001\ts000002\n"));
+}
+
+#[test]
+fn cli_matrix_export_4097_preopen_cap_atomicity_and_ktab_header_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let k1 = "AAAAAAAAAAAAAAAAAAAAA";
+    let k2 = "CCCCCCCCCCCCCCCCCCCCC";
+
+    // 1) F221-F1 + F221-F2: CLI matrix-export --mode dosage with 4,097 nonexistent
+    //    inputs AND a nonexistent --core-panel rejects via REVIEWED_COLUMNS (4096)
+    //    before opening the core panel or any input file.
+    let never_dir = dir.path().join("cli_never_created");
+    let missing_panel = dir.path().join("does_not_exist_panel.json");
+    let mut cmd = grm_bin();
+    cmd.args([
+        "kcount",
+        "matrix-export",
+        "--mode",
+        "dosage",
+        "--core-panel",
+        missing_panel.to_str().unwrap(),
+        "--out-dir",
+        never_dir.to_str().unwrap(),
+    ]);
+    for i in 0..=REVIEWED_COLUMNS {
+        cmd.arg("--input").arg(format!("no_{i}"));
+    }
+    let res = cmd.output().unwrap();
+    assert!(!res.status.success());
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(
+        stderr.contains("4096"),
+        "expected REVIEWED_COLUMNS (4096) refusal before opening core panel, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("read core panel"),
+        "core panel should not be opened before REVIEWED_COLUMNS check: {stderr}"
+    );
+    assert!(!never_dir.exists());
+
+    // 2) F221-F5: Mid-stream bucket failure on a damaged .kset v1 must leave ZERO
+    //    output files behind (no stale missing_mask.tsv, features.tsv, matrix.tsv,
+    //    manifest.json, or .part files).
+    let damaged_v1 = dir.path().join("damaged.kset");
+    build_v1_u64(&damaged_v1, "v1", k, &[k1, k2]);
+    let mut v1_bytes = fs::read(&damaged_v1).unwrap();
+    // Flip high continuation bit on last payload byte so KsetReader::open succeeds
+    // and read_bucket fails mid-stream with truncated varint.
+    *v1_bytes.last_mut().unwrap() |= 0x80;
+    fs::write(&damaged_v1, &v1_bytes).unwrap();
+
+    let good_ktab = dir.path().join("good.ktab");
+    build_ktab_u64(&good_ktab, "sample", k, InputModality::Reads, &[(k1, 5)]);
+
+    let atomic_dir = dir.path().join("atomic_err_out");
+    let err = export_matrix(
+        &[good_ktab.clone(), damaged_v1],
+        &atomic_dir,
+        &MatrixExportConfig::default(),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("varint"),
+        "expected mid-stream varint error on damaged .kset v1, got: {err:#}"
+    );
+    for fname in [
+        "missing_mask.tsv",
+        "missing_mask.tsv.part",
+        "features.tsv",
+        "features.tsv.part",
+        "matrix.tsv",
+        "matrix.tsv.part",
+        "manifest.json",
+        "manifest.json.part",
+    ] {
+        assert!(
+            !atomic_dir.join(fname).exists(),
+            "mid-stream error left behind partial file {fname}"
+        );
+    }
+
+    // 3) Rehashed .ktab with forged saturated_counts > counts_at_cap passes open()
+    //    SHA-256 check but must be rejected by both run_set_op and export_matrix
+    //    before writing any output file.
+    let forged_ktab = dir.path().join("forged_sat.ktab");
+    build_ktab_u64(
+        &forged_ktab,
+        "sample",
+        k,
+        InputModality::Reads,
+        &[(k1, 5), (k2, MAX_COUNT)],
+    );
+    let mut raw = fs::read(&forged_ktab).unwrap();
+    // Patch saturated_counts [32..40] from 1 -> 2 (<= n_kmers=2, but > at_cap=1) and rehash [48..80].
+    raw[32..40].copy_from_slice(&2u64.to_le_bytes());
+    let mut sha = Sha256Context::new(&SHA256);
+    sha.update(&raw[0..48]);
+    sha.update(&raw[80..]);
+    raw[48..80].copy_from_slice(sha.finish().as_ref());
+    fs::write(&forged_ktab, &raw).unwrap();
+
+    let forged_op_out = dir.path().join("forged_union.ktab");
+    let err_op = run_set_op(
+        SetOp::Union,
+        &[good_ktab.clone(), forged_ktab.clone()],
+        &forged_op_out,
+        &SetOpConfig {
+            allow_saturation: true,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err_op:#}").contains("saturated_counts"),
+        "run_set_op did not reject forged saturated_counts: {err_op:#}"
+    );
+    assert!(!forged_op_out.exists());
+
+    let forged_mat_dir = dir.path().join("forged_mat");
+    let err_mat = export_matrix(
+        &[good_ktab, forged_ktab],
+        &forged_mat_dir,
+        &MatrixExportConfig::default(),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err_mat:#}").contains("saturated_counts"),
+        "export_matrix did not reject forged saturated_counts: {err_mat:#}"
+    );
+    for fname in [
+        "missing_mask.tsv",
+        "features.tsv",
+        "matrix.tsv",
+        "manifest.json",
+    ] {
+        assert!(
+            !forged_mat_dir.join(fname).exists(),
+            "forged ktab failure left behind {fname}"
+        );
+    }
 }
