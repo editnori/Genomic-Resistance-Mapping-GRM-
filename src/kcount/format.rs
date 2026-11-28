@@ -10,8 +10,10 @@
 //!   presence-only mode with 8,208 bytes of extra header/table overhead over
 //!   `.grk` and zero count-payload bytes.
 //! - Per-sequence positional k-mer count profile (`.prof.bin`, magic
-//!   `GRMPRF1\0`): run-length and zigzag-delta encoded counts along each
-//!   sequence, with summary totals and a 32-byte SHA-256 header/body digest.
+//!   `GRMPRF1\0`): run-length (capped at [`MAX_PROFILE_RUN`] = 256) and
+//!   zigzag-delta encoded counts along each sequence, with input modality,
+//!   `saturated_counts`, summary totals, and a 32-byte SHA-256 header/body
+//!   digest.
 //! - Unified read interop with untouched `.kset` v1 (`GRMKSET1`) via
 //!   [`AnyTableReader`].
 
@@ -42,6 +44,18 @@ const FLAG_PRESENCE_ONLY: u8 = 0x01;
 const FLAG_SATURATED_COUNTS: u8 = 0x02;
 const VALID_KTAB_FLAGS: u8 = FLAG_PRESENCE_ONLY | FLAG_SATURATED_COUNTS;
 
+const FLAG_PROF_SATURATED_COUNTS: u8 = 0x01;
+const VALID_PROF_FLAGS: u8 = FLAG_PROF_SATURATED_COUNTS;
+
+/// Maximum run length emitted in a single `.prof.bin` RLE entry; longer
+/// constant runs are split into consecutive chunks of at most this length.
+pub const MAX_PROFILE_RUN: u64 = 256;
+
+/// Tight upper bound on decoded `.prof.bin` positions per payload byte
+/// (`ceil(256 / 3) = 86`, since runs of `1..=128` take at least 2 bytes and
+/// runs of `129..=256` take at least 3 bytes).
+pub const MAX_PROFILE_POSITIONS_PER_PAYLOAD_BYTE: u64 = 86;
+
 const COUNT_MODE_ALL_ONE: u8 = 0;
 const COUNT_MODE_TIERED: u8 = 1;
 const COUNT_MODE_U16_ESC: u8 = 2;
@@ -63,8 +77,9 @@ const PROF_MIN_RECORD_BYTES: u64 = 4 + 8 + 8 + 8;
 /// grow safely via validated per-bucket/per-record reserves.
 const MAX_EAGER_CAP: usize = 1 << 20;
 
-/// Input sequencing modality stored as a 1-byte field in `.grk` and `.ktab`
-/// headers so downstream analyses verify the table's recorded modality directly.
+/// Input sequencing modality stored as a 1-byte field in `.grk`, `.ktab`, and
+/// `.prof.bin` headers so downstream analyses verify the recorded modality
+/// directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InputModality {
@@ -855,6 +870,22 @@ pub fn write_ktab_from_buckets(
             "empty ktab must have max_count_observed == 0"
         );
     }
+    if !meta.presence_only && meta.saturated_counts > 0 {
+        let mut at_cap = 0u64;
+        let mut dec_counts = Vec::new();
+        for (b, payload) in count_payloads.iter().enumerate() {
+            dec_counts.clear();
+            decode_bucket_counts(b, bucket_counts[b], false, payload, &mut dec_counts)?;
+            at_cap = at_cap
+                .checked_add(dec_counts.iter().filter(|&&c| c == MAX_COUNT).count() as u64)
+                .context("saturated_counts overflow")?;
+        }
+        ensure!(
+            meta.saturated_counts <= at_cap,
+            "saturated_counts {} exceeds counts at u32::MAX ({at_cap})",
+            meta.saturated_counts
+        );
+    }
 
     let key_width: u8 = if meta.k <= MAX_K_U64 { 8 } else { 16 };
     let mut flags: u8 = 0;
@@ -1009,6 +1040,32 @@ pub fn write_ktab<K: KmerKey>(
     write_ktab_from_buckets(path, &meta, &bucket_counts, &key_payloads, &count_payloads)
 }
 
+/// Header metadata for a `.grk` (`GRMKGR1\0`) file read without verifying the
+/// stored SHA-256 digest or decoding bucket payloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GrKsetHeader {
+    pub k: usize,
+    pub key_width: u8,
+    pub modality: InputModality,
+    pub name: String,
+    pub n_kmers: u64,
+    pub digest_sha256: [u8; 32],
+}
+
+/// Reads and structurally validates a `.grk` (`GRMKGR1\0`) header and bucket
+/// table without comparing the stored SHA-256 digest or decoding any buckets.
+pub fn read_grk_header(path: &Path) -> Result<GrKsetHeader> {
+    let r = GrKsetReader::open_unverified(path)?;
+    Ok(GrKsetHeader {
+        k: r.k,
+        key_width: r.key_width,
+        modality: r.modality,
+        name: r.name,
+        n_kmers: r.n_kmers,
+        digest_sha256: r.digest_sha256,
+    })
+}
+
 /// Random-access reader for verified Golomb-Rice sorted-key tables (`GRMKGR1\0`).
 pub struct GrKsetReader {
     file: File,
@@ -1025,9 +1082,7 @@ pub struct GrKsetReader {
 }
 
 impl GrKsetReader {
-    /// Opens a `.grk` file and validates all header fields and bucket table
-    /// bounds against the file length without scanning the payload body.
-    pub fn open(path: &Path) -> Result<Self> {
+    fn open_unverified(path: &Path) -> Result<Self> {
         let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let file_len = file.metadata()?.len();
         ensure!(
@@ -1154,11 +1209,19 @@ impl GrKsetReader {
         })
     }
 
-    /// Opens a `.grk` file and immediately verifies its full SHA-256 digest.
-    pub fn open_verified(path: &Path) -> Result<Self> {
-        let reader = Self::open(path)?;
+    /// Opens a `.grk` file, validates all header fields and bucket table
+    /// bounds, and verifies the full 32-byte SHA-256 digest before returning
+    /// the reader.
+    pub fn open(path: &Path) -> Result<Self> {
+        let reader = Self::open_unverified(path)?;
         reader.verify_integrity()?;
         Ok(reader)
+    }
+
+    /// Opens a `.grk` file and immediately verifies its full SHA-256 digest
+    /// (identical to [`Self::open`]).
+    pub fn open_verified(path: &Path) -> Result<Self> {
+        Self::open(path)
     }
 
     /// Recomputes the SHA-256 digest over header metadata, bucket tables, and
@@ -1212,9 +1275,9 @@ impl GrKsetReader {
         decode_bucket_keys(self.k, bucket, self.counts[bucket], buf, out)
     }
 
-    /// Verifies the stored SHA-256 digest and decodes every bucket in order.
+    /// Decodes every bucket in order from a reader whose SHA-256 digest was
+    /// verified on open.
     pub fn read_all<K: KmerKey>(&self) -> Result<Vec<K>> {
-        self.verify_integrity()?;
         let cap = usize::try_from(self.n_kmers)
             .context("n_kmers exceeds addressable memory")?
             .min(MAX_EAGER_CAP);
@@ -1249,6 +1312,40 @@ impl GrKsetReader {
     }
 }
 
+/// Header metadata for a `.ktab` (`GRMKTB1\0`) file read without verifying the
+/// stored SHA-256 digest or decoding bucket payloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KtabHeader {
+    pub k: usize,
+    pub key_width: u8,
+    pub modality: InputModality,
+    pub presence_only: bool,
+    pub min_count: u32,
+    pub max_count_observed: u32,
+    pub saturated_counts: u64,
+    pub name: String,
+    pub n_kmers: u64,
+    pub digest_sha256: [u8; 32],
+}
+
+/// Reads and structurally validates a `.ktab` (`GRMKTB1\0`) header and bucket
+/// tables without comparing the stored SHA-256 digest or decoding any buckets.
+pub fn read_ktab_header(path: &Path) -> Result<KtabHeader> {
+    let r = KtabReader::open_unverified(path)?;
+    Ok(KtabHeader {
+        k: r.k,
+        key_width: r.key_width,
+        modality: r.modality,
+        presence_only: r.presence_only,
+        min_count: r.min_count,
+        max_count_observed: r.max_count_observed,
+        saturated_counts: r.saturated_counts,
+        name: r.name,
+        n_kmers: r.n_kmers,
+        digest_sha256: r.digest_sha256,
+    })
+}
+
 /// Random-access reader for verified counted `.ktab` (`GRMKTB1\0`) tables.
 pub struct KtabReader {
     file: File,
@@ -1271,9 +1368,7 @@ pub struct KtabReader {
 }
 
 impl KtabReader {
-    /// Opens a `.ktab` file and validates all header fields and bucket table
-    /// bounds against the file length without scanning the payload body.
-    pub fn open(path: &Path) -> Result<Self> {
+    fn open_unverified(path: &Path) -> Result<Self> {
         let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
         let file_len = file.metadata()?.len();
         ensure!(
@@ -1484,11 +1579,19 @@ impl KtabReader {
         })
     }
 
-    /// Opens a `.ktab` file and immediately verifies its full SHA-256 digest.
-    pub fn open_verified(path: &Path) -> Result<Self> {
-        let reader = Self::open(path)?;
+    /// Opens a `.ktab` file, validates all header fields and bucket table
+    /// bounds, and verifies the full 32-byte SHA-256 digest before returning
+    /// the reader.
+    pub fn open(path: &Path) -> Result<Self> {
+        let reader = Self::open_unverified(path)?;
         reader.verify_integrity()?;
         Ok(reader)
+    }
+
+    /// Opens a `.ktab` file and immediately verifies its full SHA-256 digest
+    /// (identical to [`Self::open`]).
+    pub fn open_verified(path: &Path) -> Result<Self> {
+        Self::open(path)
     }
 
     /// Recomputes the SHA-256 digest over header metadata, bucket tables, and
@@ -1574,9 +1677,10 @@ impl KtabReader {
         )
     }
 
-    /// Verifies the stored SHA-256 digest and decodes every bucket in order.
+    /// Decodes every bucket in order from a reader whose SHA-256 digest was
+    /// verified on open, validating `max_count_observed` and
+    /// `saturated_counts` against decoded counts.
     pub fn read_all<K: KmerKey>(&self) -> Result<Vec<(K, u32)>> {
-        self.verify_integrity()?;
         let cap = usize::try_from(self.n_kmers)
             .context("n_kmers exceeds addressable memory")?
             .min(MAX_EAGER_CAP);
@@ -1597,6 +1701,12 @@ impl KtabReader {
             observed_max == self.max_count_observed,
             "ktab header max_count_observed ({}) != decoded max ({observed_max})",
             self.max_count_observed
+        );
+        let at_cap = counts.iter().filter(|&&c| c == MAX_COUNT).count() as u64;
+        ensure!(
+            self.saturated_counts <= at_cap,
+            "ktab header saturated_counts ({}) exceeds decoded counts at u32::MAX ({at_cap})",
+            self.saturated_counts
         );
         Ok(keys.into_iter().zip(counts).collect())
     }
@@ -1779,7 +1889,6 @@ pub fn convert_to_gr(
 ) -> Result<ConvertOutcome> {
     check_output_extension(dst, TableFormat::GrKset)?;
     let reader = AnyTableReader::open(src)?;
-    reader.verify_integrity()?;
     let k = reader.k();
     let out_modality = modality.unwrap_or_else(|| reader.modality().unwrap_or_default());
     let mut bucket_counts = [0u32; BUCKETS];
@@ -1836,7 +1945,6 @@ pub fn convert_to_ktab(
 ) -> Result<ConvertOutcome> {
     check_output_extension(dst, TableFormat::Ktab)?;
     let reader = AnyTableReader::open(src)?;
-    reader.verify_integrity()?;
     let k = reader.k();
     let out_modality = modality.unwrap_or_else(|| reader.modality().unwrap_or_default());
     let (min_count, saturated_counts, presence_only) = match &reader {
@@ -1910,7 +2018,6 @@ pub fn convert_to_ktab(
 pub fn convert_to_v1(src: &Path, dst: &Path, name: &str) -> Result<ConvertOutcome> {
     check_output_extension(dst, TableFormat::KsetV1)?;
     let reader = AnyTableReader::open(src)?;
-    reader.verify_integrity()?;
     let k = reader.k();
     ensure!(
         k <= MAX_K_U64,
@@ -1957,13 +2064,22 @@ pub struct SequenceProfile {
     pub counts: Vec<u32>,
 }
 
-/// Header metadata for a verified `.prof.bin` (`GRMPRF1\0`) file.
+/// Header metadata passed to [`write_profiles_with_meta`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProfileWriteMeta {
+    pub modality: InputModality,
+    pub saturated_counts: u64,
+}
+
+/// Header metadata for a `.prof.bin` (`GRMPRF1\0`) file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProfileHeader {
     pub k: usize,
+    pub modality: InputModality,
     pub max_count_observed: u32,
     pub n_sequences: u64,
     pub total_bases: u64,
+    pub saturated_counts: u64,
     pub digest_sha256: [u8; 32],
 }
 
@@ -2006,14 +2122,20 @@ fn zigzag_decode(z: u64) -> i64 {
     ((z >> 1) as i64) ^ -((z & 1) as i64)
 }
 
-fn encode_profile_runs(counts: &[u32], out: &mut Vec<u8>) {
+/// Encodes a sequence's positional `u32` k-mer counts as run-length plus
+/// zigzag-delta ULEB128 entries, splitting any constant run longer than
+/// [`MAX_PROFILE_RUN`] (256) into consecutive chunks of at most 256.
+pub fn encode_profile_runs(counts: &[u32], out: &mut Vec<u8>) {
     out.clear();
     let mut prev: i64 = 0;
     let mut i = 0usize;
     while i < counts.len() {
         let val = counts[i];
         let mut run = 1u64;
-        while i + (run as usize) < counts.len() && counts[i + (run as usize)] == val {
+        while run < MAX_PROFILE_RUN
+            && i + (run as usize) < counts.len()
+            && counts[i + (run as usize)] == val
+        {
             run += 1;
         }
         let delta = (val as i64) - prev;
@@ -2024,9 +2146,11 @@ fn encode_profile_runs(counts: &[u32], out: &mut Vec<u8>) {
     }
 }
 
-/// Decodes a run-length + zigzag-delta ULEB128 profile stream into `n_positions`
-/// counts, checking overflow and growing fallibly so crafted lengths never panic
-/// or abort.
+/// Decodes a run-length + zigzag-delta ULEB128 profile stream into
+/// `n_positions` counts. Each run is capped at [`MAX_PROFILE_RUN`] (256),
+/// bounding decoded positions to at most
+/// [`MAX_PROFILE_POSITIONS_PER_PAYLOAD_BYTE`] (86) per payload byte before
+/// allocation, and dynamic allocations use fallible `try_reserve`.
 pub fn decode_profile_runs(bytes: &[u8], n_positions: usize) -> Result<Vec<u32>> {
     if n_positions == 0 {
         ensure!(
@@ -2039,6 +2163,14 @@ pub fn decode_profile_runs(bytes: &[u8], n_positions: usize) -> Result<Vec<u32>>
         !bytes.is_empty(),
         "non-empty profile sequence has empty payload"
     );
+    let max_positions = (bytes.len() as u64)
+        .checked_mul(MAX_PROFILE_POSITIONS_PER_PAYLOAD_BYTE)
+        .context("profile max_positions overflow")?;
+    ensure!(
+        (n_positions as u64) <= max_positions,
+        "profile declares {n_positions} positions, exceeding {max_positions} allowed for {} payload bytes",
+        bytes.len()
+    );
     let init_cap = n_positions.min(65_536);
     let mut out = Vec::new();
     out.try_reserve(init_cap)
@@ -2050,6 +2182,10 @@ pub fn decode_profile_runs(bytes: &[u8], n_positions: usize) -> Result<Vec<u32>>
         let run = get_uleb(bytes, &mut pos)?
             .checked_add(1)
             .context("profile run overflow")?;
+        ensure!(
+            run <= MAX_PROFILE_RUN,
+            "profile run length {run} exceeds maximum {MAX_PROFILE_RUN}"
+        );
         let val = prev
             .checked_add(delta)
             .and_then(|v| u32::try_from(v).ok())
@@ -2077,11 +2213,18 @@ pub fn decode_profile_runs(bytes: &[u8], n_positions: usize) -> Result<Vec<u32>>
 }
 
 /// Writes per-sequence positional k-mer count profiles into a verified
-/// run-length + zigzag-delta binary file (`GRMPRF1\0`).
-pub fn write_profiles(path: &Path, k: usize, profiles: &[SequenceProfile]) -> Result<()> {
+/// run-length + zigzag-delta binary file (`GRMPRF1\0`) with explicit input
+/// modality and saturated-count metadata.
+pub fn write_profiles_with_meta(
+    path: &Path,
+    k: usize,
+    profiles: &[SequenceProfile],
+    meta: ProfileWriteMeta,
+) -> Result<()> {
     ensure!((MIN_K..=MAX_K).contains(&k), "unsupported k {k}");
     let mut total_bases = 0u64;
     let mut max_count_observed = 0u32;
+    let mut at_cap = 0u64;
     let mut body = Vec::new();
     let mut enc = Vec::new();
     for p in profiles {
@@ -2098,6 +2241,9 @@ pub fn write_profiles(path: &Path, k: usize, profiles: &[SequenceProfile]) -> Re
         if let Some(&m) = p.counts.iter().max() {
             max_count_observed = max_count_observed.max(m);
         }
+        at_cap = at_cap
+            .checked_add(p.counts.iter().filter(|&&c| c == MAX_COUNT).count() as u64)
+            .context("profile saturated_counts overflow")?;
         encode_profile_runs(&p.counts, &mut enc);
         body.extend_from_slice(&name_len.to_le_bytes());
         body.extend_from_slice(p.name.as_bytes());
@@ -2106,16 +2252,35 @@ pub fn write_profiles(path: &Path, k: usize, profiles: &[SequenceProfile]) -> Re
         body.extend_from_slice(&(enc.len() as u64).to_le_bytes());
         body.extend_from_slice(&enc);
     }
+    if meta.saturated_counts > 0 {
+        ensure!(
+            max_count_observed == MAX_COUNT,
+            "profile saturated_counts > 0 requires max_count_observed == u32::MAX"
+        );
+    }
+    ensure!(
+        meta.saturated_counts <= at_cap,
+        "profile saturated_counts {} exceeds counts at u32::MAX ({at_cap})",
+        meta.saturated_counts
+    );
+
+    let flags = if meta.saturated_counts > 0 {
+        FLAG_PROF_SATURATED_COUNTS
+    } else {
+        0
+    };
 
     // Fixed header prefix [0..40]; bytes [40..72] hold SHA-256([0..40] || body).
     let mut prefix = [0u8; PROF_DIGEST_START];
     prefix[0..8].copy_from_slice(MAGIC_PROF1);
     prefix[8] = k as u8;
-    // [9..12] reserved0 = 0
+    prefix[9] = meta.modality.as_byte();
+    prefix[10] = flags;
+    // [11] reserved = 0
     prefix[12..16].copy_from_slice(&max_count_observed.to_le_bytes());
     prefix[16..24].copy_from_slice(&(profiles.len() as u64).to_le_bytes());
     prefix[24..32].copy_from_slice(&total_bases.to_le_bytes());
-    // [32..40] reserved1 = 0
+    prefix[32..40].copy_from_slice(&meta.saturated_counts.to_le_bytes());
 
     let mut sha = Sha256Context::new(&SHA256);
     sha.update(&prefix);
@@ -2139,6 +2304,13 @@ pub fn write_profiles(path: &Path, k: usize, profiles: &[SequenceProfile]) -> Re
     written
 }
 
+/// Writes per-sequence positional k-mer count profiles into a verified
+/// run-length + zigzag-delta binary file (`GRMPRF1\0`) with default metadata
+/// (`InputModality::Unknown`, `saturated_counts: 0`).
+pub fn write_profiles(path: &Path, k: usize, profiles: &[SequenceProfile]) -> Result<()> {
+    write_profiles_with_meta(path, k, profiles, ProfileWriteMeta::default())
+}
+
 fn parse_profile_header(path: &Path, file: &File, file_len: u64) -> Result<ProfileHeader> {
     ensure!(
         file_len >= PROF_HEADER_LEN as u64,
@@ -2155,16 +2327,44 @@ fn parse_profile_header(path: &Path, file: &File, file_len: u64) -> Result<Profi
     );
     let k = head[8] as usize;
     ensure!((MIN_K..=MAX_K).contains(&k), "unsupported profile k {k}");
+    let modality = InputModality::from_byte(head[9])
+        .with_context(|| format!("{}: invalid profile modality", path.display()))?;
+    let flags = head[10];
     ensure!(
-        head[9..12] == [0u8; 3] && head[32..40] == [0u8; 8],
-        "{}: non-zero reserved header bytes in GRMPRF1",
+        (flags & !VALID_PROF_FLAGS) == 0,
+        "{}: unrecognized GRMPRF1 flags {flags:#04x}",
         path.display()
     );
+    ensure!(
+        head[11] == 0,
+        "{}: non-zero reserved header byte in GRMPRF1",
+        path.display()
+    );
+    let saturated_flag = (flags & FLAG_PROF_SATURATED_COUNTS) != 0;
     let max_count_observed = u32::from_le_bytes(head[12..16].try_into()?);
     let n_sequences = u64::from_le_bytes(head[16..24].try_into()?);
     let total_bases = u64::from_le_bytes(head[24..32].try_into()?);
+    let saturated_counts = u64::from_le_bytes(head[32..40].try_into()?);
     let mut digest_sha256 = [0u8; 32];
     digest_sha256.copy_from_slice(&head[PROF_DIGEST_START..PROF_DIGEST_END]);
+
+    ensure!(
+        saturated_flag == (saturated_counts > 0),
+        "{}: profile saturated_counts flag disagrees with saturated_counts={saturated_counts}",
+        path.display()
+    );
+    ensure!(
+        saturated_counts <= total_bases,
+        "{}: profile saturated_counts ({saturated_counts}) exceeds total_bases ({total_bases})",
+        path.display()
+    );
+    if saturated_counts > 0 {
+        ensure!(
+            max_count_observed == MAX_COUNT,
+            "{}: profile saturated_counts > 0 requires max_count_observed == u32::MAX",
+            path.display()
+        );
+    }
 
     let body_bytes = file_len - PROF_HEADER_LEN as u64;
     let max_possible_seqs = body_bytes / PROF_MIN_RECORD_BYTES;
@@ -2175,7 +2375,7 @@ fn parse_profile_header(path: &Path, file: &File, file_len: u64) -> Result<Profi
     );
     if n_sequences == 0 {
         ensure!(
-            body_bytes == 0 && total_bases == 0 && max_count_observed == 0,
+            body_bytes == 0 && total_bases == 0 && max_count_observed == 0 && saturated_counts == 0,
             "{}: empty profile file has inconsistent header or trailing bytes",
             path.display()
         );
@@ -2183,15 +2383,17 @@ fn parse_profile_header(path: &Path, file: &File, file_len: u64) -> Result<Profi
 
     Ok(ProfileHeader {
         k,
+        modality,
         max_count_observed,
         n_sequences,
         total_bases,
+        saturated_counts,
         digest_sha256,
     })
 }
 
 /// Reads and structurally validates a `.prof.bin` (`GRMPRF1\0`) header without
-/// scanning or verifying the payload body.
+/// comparing the stored SHA-256 digest or decoding the payload body.
 pub fn read_profile_header(path: &Path) -> Result<ProfileHeader> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let file_len = file.metadata()?.len();
@@ -2226,6 +2428,7 @@ pub fn read_profiles_verified(path: &Path) -> Result<(ProfileHeader, Vec<Sequenc
     let mut remaining = file_len - pos;
     let mut sum_bases = 0u64;
     let mut obs_max = 0u32;
+    let mut at_cap = 0u64;
 
     for idx in 0..n_seq {
         ensure!(
@@ -2272,6 +2475,14 @@ pub fn read_profiles_verified(path: &Path) -> Result<(ProfileHeader, Vec<Sequenc
             "{}: sequence {idx} n_positions ({n_pos_u64}) exceeds seq_len ({seq_len})",
             path.display()
         );
+        let max_positions = payload_len_u64
+            .checked_mul(MAX_PROFILE_POSITIONS_PER_PAYLOAD_BYTE)
+            .context("profile max_positions overflow")?;
+        ensure!(
+            n_pos_u64 <= max_positions,
+            "{}: sequence {idx} n_positions ({n_pos_u64}) exceeds {max_positions} allowed for {payload_len_u64} payload bytes",
+            path.display()
+        );
         let n_pos = usize::try_from(n_pos_u64).context("profile n_positions overflow")?;
         let payload_len =
             usize::try_from(payload_len_u64).context("profile payload_len overflow")?;
@@ -2289,6 +2500,9 @@ pub fn read_profiles_verified(path: &Path) -> Result<(ProfileHeader, Vec<Sequenc
         if let Some(&m) = counts.iter().max() {
             obs_max = obs_max.max(m);
         }
+        at_cap = at_cap
+            .checked_add(counts.iter().filter(|&&c| c == MAX_COUNT).count() as u64)
+            .context("profile saturated_counts overflow")?;
         profiles.push(SequenceProfile {
             name,
             seq_len,
@@ -2312,6 +2526,12 @@ pub fn read_profiles_verified(path: &Path) -> Result<(ProfileHeader, Vec<Sequenc
         "{}: decoded max_count_observed ({obs_max}) != header ({})",
         path.display(),
         hdr.max_count_observed
+    );
+    ensure!(
+        hdr.saturated_counts <= at_cap,
+        "{}: header saturated_counts ({}) exceeds decoded counts at u32::MAX ({at_cap})",
+        path.display(),
+        hdr.saturated_counts
     );
     Ok((hdr, profiles))
 }
