@@ -1,0 +1,924 @@
+//! Direct `.grk` and `.spss` ingestion parity, format guards, bounded-RAM
+//! auto-routing, name/digest integrity, ambiguity refusal, and CLI tests for
+//! `grm matrix` and `grm structure`.
+
+use grm::bvbrc::fasta_path;
+use grm::dna::KmerSpace;
+use grm::fasta::SeqStats;
+use grm::kcount::format::{
+    DEFAULT_SAMPLE_NAME, InputModality, KtabWriteMeta, SequenceProfile, convert_to_gr, hex_bytes,
+    write_gr_kset, write_ktab_from_buckets, write_profiles,
+};
+use grm::kcount::key::KmerSpace128;
+use grm::kcount::spss::{archive_from_fasta, archive_from_table};
+use grm::kset::{self, BUCKETS};
+use grm::layout::Layout;
+use grm::matrix::{self, REVIEWED_COLUMNS, SPSS_DIRECT_LIMIT};
+use grm::species::{self, CountSummary, Counted, KmerInputFormat};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use ring::digest::{Context as Sha256Context, SHA256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const SLUG: &str = "synth";
+const MATRIX_FILES: [&str; 5] = [
+    "matrix.json",
+    "patterns.bin",
+    "support.bin",
+    "kmer_offsets.bin",
+    "kmers.bin",
+];
+
+fn grm_bin() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_grm"))
+}
+
+fn sha256_file(path: &Path) -> String {
+    let bytes = fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let mut ctx = Sha256Context::new(&SHA256);
+    ctx.update(&bytes);
+    hex_bytes(ctx.finish().as_ref())
+}
+
+fn matrix_sha256s(layout: &Layout) -> [String; 5] {
+    let mx = layout.matrix_dir(SLUG);
+    MATRIX_FILES.map(|name| sha256_file(&mx.join(name)))
+}
+
+fn structure_sha256(layout: &Layout) -> String {
+    sha256_file(&layout.species_dir(SLUG).join("structure.json"))
+}
+
+fn rand_dna(rng: &mut ChaCha8Rng, len: usize) -> String {
+    (0..len)
+        .map(|_| b"ACGT"[rng.random_range(0..4)] as char)
+        .collect()
+}
+
+/// Builds a synthetic counted species cohort of `n` genomes at `k` with core,
+/// lineage-group, and unique k-mers.
+fn build_counted_cohort(root: &Path, n: usize, k: usize, seed: u64) -> (Layout, Vec<String>) {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let core = rand_dna(&mut rng, 420);
+    let groups = [
+        rand_dna(&mut rng, 180),
+        rand_dna(&mut rng, 180),
+        rand_dna(&mut rng, 180),
+    ];
+    let layout = Layout::new(root);
+    fs::create_dir_all(layout.fasta_dir()).unwrap();
+    fs::create_dir_all(layout.species_dir(SLUG)).unwrap();
+    let ids: Vec<String> = (0..n).map(|g| format!("g{g:03}")).collect();
+    for (g, id) in ids.iter().enumerate() {
+        let seq = format!("{core}N{}N{}", groups[g % 3], rand_dna(&mut rng, 80));
+        fs::write(fasta_path(&layout.fasta_dir(), id), format!(">c\n{seq}\n")).unwrap();
+    }
+    fs::write(layout.species_dir(SLUG).join("genomes.txt"), ids.join("\n")).unwrap();
+    species::count(&layout, SLUG, k, None).unwrap();
+    (layout, ids)
+}
+
+/// Copies a counted species directory (without `ksets/`, `matrix/`,
+/// `partials/`, or `structure.json`) into a fresh root so each format layout
+/// can be built in complete isolation.
+fn clone_species_metadata(src: &Layout, dst_root: &Path) -> Layout {
+    let dst = Layout::new(dst_root);
+    fs::create_dir_all(dst.kset_dir(SLUG)).unwrap();
+    for name in ["genomes.txt", "counted.json"] {
+        fs::copy(
+            src.species_dir(SLUG).join(name),
+            dst.species_dir(SLUG).join(name),
+        )
+        .unwrap();
+    }
+    dst
+}
+
+fn convert_kset_to_grk(src_kset: &Path, dst_grk: &Path, name: &str, modality: InputModality) {
+    convert_to_gr(src_kset, dst_grk, name, Some(modality)).unwrap();
+}
+
+fn convert_kset_to_spss(src_kset: &Path, dst_spss: &Path, name: &str, modality: InputModality) {
+    archive_from_table(src_kset, dst_spss, name, Some(modality), false).unwrap();
+}
+
+#[test]
+fn matrix_and_structure_sha256_parity_small_direct_and_blocks() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, ids) = build_counted_cohort(dir.path().join("base").as_path(), 12, 31, 20261128);
+
+    // Baseline .kset v1 matrix (direct + column-blocks) and structure.
+    let base_struct = species::structure(&base, SLUG).unwrap();
+    let want_struct_sha = structure_sha256(&base);
+    let base_m2 = species::build_matrix(&base, SLUG, 2, None).unwrap();
+    assert!(base_m2.n_patterns >= 3 && base_m2.kmers_kept > 0);
+    let want_m2_sha = matrix_sha256s(&base);
+    let base_m2_blocks = species::build_matrix(&base, SLUG, 2, Some(64)).unwrap();
+    assert_eq!(base_m2_blocks.n_patterns, base_m2.n_patterns);
+    assert_eq!(matrix_sha256s(&base), want_m2_sha);
+
+    let base_m1 = species::build_matrix(&base, SLUG, 1, None).unwrap();
+    assert!(base_m1.kmers_kept > base_m2.kmers_kept);
+    let want_m1_sha = matrix_sha256s(&base);
+
+    // (a) Pure .grk with InputModality::Unknown (as produced by convert-v1).
+    let grk_unknown = clone_species_metadata(&base, &dir.path().join("grk_unknown"));
+    for id in &ids {
+        convert_kset_to_grk(
+            &base.kset_dir(SLUG).join(format!("{id}.kset")),
+            &grk_unknown.kset_dir(SLUG).join(format!("{id}.grk")),
+            id,
+            InputModality::Unknown,
+        );
+    }
+
+    // (b) Pure .grk with InputModality::Assembly.
+    let grk_asm = clone_species_metadata(&base, &dir.path().join("grk_asm"));
+    for id in &ids {
+        convert_kset_to_grk(
+            &base.kset_dir(SLUG).join(format!("{id}.kset")),
+            &grk_asm.kset_dir(SLUG).join(format!("{id}.grk")),
+            id,
+            InputModality::Assembly,
+        );
+    }
+
+    // (c) Pure .spss with InputModality::Assembly.
+    let spss_layout = clone_species_metadata(&base, &dir.path().join("spss"));
+    for id in &ids {
+        convert_kset_to_spss(
+            &base.kset_dir(SLUG).join(format!("{id}.kset")),
+            &spss_layout.kset_dir(SLUG).join(format!("{id}.spss")),
+            id,
+            InputModality::Assembly,
+        );
+    }
+
+    // (d) Mixed .kset + .grk (Assembly, Unknown, Reads) + .spss.
+    let mixed = clone_species_metadata(&base, &dir.path().join("mixed"));
+    for (i, id) in ids.iter().enumerate() {
+        let src = base.kset_dir(SLUG).join(format!("{id}.kset"));
+        match i % 3 {
+            0 => {
+                fs::copy(&src, mixed.kset_dir(SLUG).join(format!("{id}.kset"))).unwrap();
+            }
+            1 => {
+                let modality = if i == 1 {
+                    InputModality::Reads
+                } else {
+                    InputModality::Unknown
+                };
+                convert_kset_to_grk(
+                    &src,
+                    &mixed.kset_dir(SLUG).join(format!("{id}.grk")),
+                    id,
+                    modality,
+                );
+            }
+            _ => {
+                convert_kset_to_spss(
+                    &src,
+                    &mixed.kset_dir(SLUG).join(format!("{id}.spss")),
+                    id,
+                    InputModality::Assembly,
+                );
+            }
+        }
+    }
+
+    for (label, layout, explicit_fmt) in [
+        ("grk-unknown", &grk_unknown, KmerInputFormat::Grk),
+        ("grk-assembly", &grk_asm, KmerInputFormat::Grk),
+        ("spss", &spss_layout, KmerInputFormat::Spss),
+        ("mixed", &mixed, KmerInputFormat::Auto),
+    ] {
+        let s = species::structure(layout, SLUG).unwrap();
+        assert_eq!(s.genomes, base_struct.genomes, "{label}");
+        assert_eq!(
+            structure_sha256(layout),
+            want_struct_sha,
+            "{label} structure auto"
+        );
+        if explicit_fmt != KmerInputFormat::Auto {
+            species::structure_with_format(layout, SLUG, explicit_fmt).unwrap();
+            assert_eq!(
+                structure_sha256(layout),
+                want_struct_sha,
+                "{label} structure explicit"
+            );
+        }
+
+        for blocks in [None, Some(64)] {
+            species::build_matrix_with_format(layout, SLUG, 2, blocks, KmerInputFormat::Auto)
+                .unwrap();
+            assert_eq!(
+                matrix_sha256s(layout),
+                want_m2_sha,
+                "{label} auto blocks={blocks:?} min_support=2"
+            );
+            assert!(
+                !layout.partials_dir(SLUG).exists(),
+                "{label} partials cleaned"
+            );
+
+            if explicit_fmt != KmerInputFormat::Auto {
+                species::build_matrix_with_format(layout, SLUG, 2, blocks, explicit_fmt).unwrap();
+                assert_eq!(
+                    matrix_sha256s(layout),
+                    want_m2_sha,
+                    "{label} explicit blocks={blocks:?} min_support=2"
+                );
+            }
+
+            species::build_matrix_with_format(layout, SLUG, 1, blocks, KmerInputFormat::Auto)
+                .unwrap();
+            assert_eq!(
+                matrix_sha256s(layout),
+                want_m1_sha,
+                "{label} auto blocks={blocks:?} min_support=1"
+            );
+        }
+    }
+}
+
+#[test]
+fn matrix_and_structure_sha256_parity_multiword_and_spss_auto_routing() {
+    let dir = tempfile::tempdir().unwrap();
+    // 130 genomes: 3 bitset words (64 + 64 + 2) and > SPSS_DIRECT_LIMIT (64).
+    let (base, ids) = build_counted_cohort(dir.path().join("base").as_path(), 130, 31, 90210);
+
+    species::structure(&base, SLUG).unwrap();
+    let want_struct_sha = structure_sha256(&base);
+    species::build_matrix(&base, SLUG, 2, None).unwrap();
+    let want_mx_sha = matrix_sha256s(&base);
+    species::build_matrix(&base, SLUG, 2, Some(64)).unwrap();
+    assert_eq!(matrix_sha256s(&base), want_mx_sha);
+
+    let grk = clone_species_metadata(&base, &dir.path().join("grk"));
+    let spss = clone_species_metadata(&base, &dir.path().join("spss"));
+    let mixed = clone_species_metadata(&base, &dir.path().join("mixed"));
+
+    for (i, id) in ids.iter().enumerate() {
+        let src = base.kset_dir(SLUG).join(format!("{id}.kset"));
+        let g_out = grk.kset_dir(SLUG).join(format!("{id}.grk"));
+        let s_out = spss.kset_dir(SLUG).join(format!("{id}.spss"));
+        convert_kset_to_grk(&src, &g_out, id, InputModality::Assembly);
+        convert_kset_to_spss(&src, &s_out, id, InputModality::Assembly);
+        match i % 3 {
+            0 => {
+                fs::copy(&src, mixed.kset_dir(SLUG).join(format!("{id}.kset"))).unwrap();
+            }
+            1 => {
+                fs::copy(&g_out, mixed.kset_dir(SLUG).join(format!("{id}.grk"))).unwrap();
+            }
+            _ => {
+                fs::copy(&s_out, mixed.kset_dir(SLUG).join(format!("{id}.spss"))).unwrap();
+            }
+        }
+    }
+
+    // Pure .grk (direct + blocks), pure .spss (auto-routed from None + explicit 64),
+    // and mixed (auto-routed from None because .spss is present and n > 64 + explicit 64).
+    for (label, layout) in [
+        ("grk-130", &grk),
+        ("spss-130", &spss),
+        ("mixed-130", &mixed),
+    ] {
+        species::structure(layout, SLUG).unwrap();
+        assert_eq!(
+            structure_sha256(layout),
+            want_struct_sha,
+            "{label} structure"
+        );
+        for blocks in [None, Some(64)] {
+            species::build_matrix(layout, SLUG, 2, blocks).unwrap();
+            assert_eq!(
+                matrix_sha256s(layout),
+                want_mx_sha,
+                "{label} blocks={blocks:?}"
+            );
+            assert!(
+                !layout.partials_dir(SLUG).exists(),
+                "{label} blocks={blocks:?}"
+            );
+        }
+    }
+
+    // Direct library call matrix::build must fail fast above SPSS_DIRECT_LIMIT (64).
+    let spss_paths: Vec<PathBuf> = ids
+        .iter()
+        .map(|id| spss.kset_dir(SLUG).join(format!("{id}.spss")))
+        .collect();
+    assert_eq!(spss_paths.len(), 130);
+    let err = matrix::build(&spss_paths, 2, 4).err().unwrap();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains(&format!("{SPSS_DIRECT_LIMIT}-archive direct memory limit")),
+        "{msg}"
+    );
+    assert!(msg.contains("--column-blocks 64"), "{msg}");
+
+    // Explicit --column-blocks 128 on 130 .spss files must also fail fast on
+    // block 0 (128 > 64) and leave no scratch partials behind.
+    let err = species::build_matrix(&spss, SLUG, 2, Some(128))
+        .err()
+        .unwrap();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains(&format!("{SPSS_DIRECT_LIMIT}-archive direct memory limit")),
+        "{msg}"
+    );
+    assert!(!spss.partials_dir(SLUG).exists());
+}
+
+#[test]
+fn auto_routed_spss_preserves_linked_partials_and_sparse_run_refusals() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, ids) = build_counted_cohort(dir.path().join("base").as_path(), 70, 31, 7711);
+    let spss = clone_species_metadata(&base, &dir.path().join("spss"));
+    for id in &ids {
+        convert_kset_to_spss(
+            &base.kset_dir(SLUG).join(format!("{id}.kset")),
+            &spss.kset_dir(SLUG).join(format!("{id}.spss")),
+            id,
+            InputModality::Assembly,
+        );
+    }
+
+    // 1. Symlinked partials directory is refused before writing or deleting.
+    let target = dir.path().join("external-partials");
+    fs::create_dir_all(&target).unwrap();
+    fs::write(target.join("keep.txt"), "keep").unwrap();
+    let partials = spss.partials_dir(SLUG);
+    std::os::unix::fs::symlink(&target, &partials).unwrap();
+    let err = species::build_matrix(&spss, SLUG, 2, None).err().unwrap();
+    assert!(format!("{err:#}").contains("is a symbolic link"), "{err:#}");
+    assert!(
+        fs::symlink_metadata(&partials)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert!(target.join("keep.txt").exists());
+    fs::remove_file(&partials).unwrap();
+
+    // 2. Existing disk-sparse run directory (64 lowercase hex digits) is refused.
+    let sparse_dir = partials.join("0".repeat(64));
+    fs::create_dir_all(&sparse_dir).unwrap();
+    fs::write(sparse_dir.join("run.json"), "{}").unwrap();
+    let err = species::build_matrix(&spss, SLUG, 2, None).err().unwrap();
+    assert!(format!("{err:#}").contains("--disk-sparse"), "{err:#}");
+    assert!(sparse_dir.join("run.json").exists());
+}
+
+#[test]
+fn matrix_k32_parity_across_kset_grk_and_spss() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, ids) = build_counted_cohort(dir.path().join("base").as_path(), 8, 32, 3232);
+    species::structure(&base, SLUG).unwrap();
+    let want_struct = structure_sha256(&base);
+    species::build_matrix(&base, SLUG, 2, None).unwrap();
+    let want_mx = matrix_sha256s(&base);
+
+    let mixed = clone_species_metadata(&base, &dir.path().join("mixed_k32"));
+    for (i, id) in ids.iter().enumerate() {
+        let src = base.kset_dir(SLUG).join(format!("{id}.kset"));
+        match i % 3 {
+            0 => {
+                fs::copy(&src, mixed.kset_dir(SLUG).join(format!("{id}.kset"))).unwrap();
+            }
+            1 => {
+                convert_kset_to_grk(
+                    &src,
+                    &mixed.kset_dir(SLUG).join(format!("{id}.grk")),
+                    id,
+                    InputModality::Assembly,
+                );
+            }
+            _ => {
+                convert_kset_to_spss(
+                    &src,
+                    &mixed.kset_dir(SLUG).join(format!("{id}.spss")),
+                    id,
+                    InputModality::Assembly,
+                );
+            }
+        }
+    }
+
+    species::structure(&mixed, SLUG).unwrap();
+    assert_eq!(structure_sha256(&mixed), want_struct);
+    for blocks in [None, Some(64)] {
+        species::build_matrix(&mixed, SLUG, 2, blocks).unwrap();
+        assert_eq!(matrix_sha256s(&mixed), want_mx, "k=32 blocks={blocks:?}");
+    }
+}
+
+#[test]
+fn refuses_ktab_prof_and_k33_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, ids) = build_counted_cohort(dir.path().join("base").as_path(), 4, 31, 555);
+
+    // Write a presence-only .ktab and a .prof.bin.
+    let ktab_path = dir.path().join("g000.ktab");
+    let meta = KtabWriteMeta {
+        name: "g000",
+        k: 31,
+        modality: InputModality::Assembly,
+        min_count: 1,
+        max_count_observed: 0,
+        saturated_counts: 0,
+        presence_only: true,
+    };
+    write_ktab_from_buckets(
+        &ktab_path,
+        &meta,
+        &[0u32; BUCKETS],
+        &vec![Vec::new(); BUCKETS],
+        &vec![Vec::new(); BUCKETS],
+    )
+    .unwrap();
+    let err = matrix::build(std::slice::from_ref(&ktab_path), 1, 2)
+        .err()
+        .unwrap();
+    assert!(format!("{err:#}").contains(".ktab"), "{err:#}");
+    let err = matrix::sketch_file(&ktab_path, 100).unwrap_err();
+    assert!(format!("{err:#}").contains(".ktab"), "{err:#}");
+
+    let prof_path = dir.path().join("g000.prof.bin");
+    write_profiles(
+        &prof_path,
+        31,
+        &[SequenceProfile {
+            name: "c1".to_string(),
+            seq_len: 33,
+            counts: vec![1, 1, 2],
+        }],
+    )
+    .unwrap();
+    let err = matrix::build(std::slice::from_ref(&prof_path), 1, 2)
+        .err()
+        .unwrap();
+    assert!(format!("{err:#}").contains(".prof.bin"), "{err:#}");
+    let err = matrix::sketch_file(&prof_path, 100).unwrap_err();
+    assert!(format!("{err:#}").contains(".prof.bin"), "{err:#}");
+
+    // Species directory with only .ktab files fails cleanly.
+    let ktab_species = clone_species_metadata(&base, &dir.path().join("ktab_species"));
+    for id in &ids {
+        fs::copy(
+            &ktab_path,
+            ktab_species.kset_dir(SLUG).join(format!("{id}.ktab")),
+        )
+        .unwrap();
+    }
+    let err = species::build_matrix(&ktab_species, SLUG, 2, None)
+        .err()
+        .unwrap();
+    assert!(format!("{err:#}").contains(".ktab"), "{err:#}");
+
+    // Mislabelled file: .kset bytes stored under a .grk suffix.
+    let mislabelled = clone_species_metadata(&base, &dir.path().join("mislabelled"));
+    for id in &ids {
+        fs::copy(
+            base.kset_dir(SLUG).join(format!("{id}.kset")),
+            mislabelled.kset_dir(SLUG).join(format!("{id}.grk")),
+        )
+        .unwrap();
+    }
+    let err = species::build_matrix(&mislabelled, SLUG, 2, None)
+        .err()
+        .unwrap();
+    assert!(
+        format!("{err:#}").contains("does not match .grk extension"),
+        "{err:#}"
+    );
+
+    // k = 33 .grk and .spss must be refused cleanly before payload decode.
+    let mut rng = ChaCha8Rng::seed_from_u64(3333);
+    let seq = rand_dna(&mut rng, 400);
+    let fna = dir.path().join("k33.fna");
+    fs::write(&fna, format!(">c1\n{seq}\n")).unwrap();
+
+    let sp33 = KmerSpace128::new(33);
+    let mut vals = Vec::new();
+    sp33.for_each_canonical(seq.as_bytes(), |x| vals.push(sp33.mix(x)));
+    vals.sort_unstable();
+    vals.dedup();
+    let grk33 = dir.path().join("g000_k33.grk");
+    write_gr_kset(&grk33, "g000", 33, InputModality::Assembly, &vals).unwrap();
+    // Corrupt last payload byte to prove k=33 refusal fires BEFORE SHA-256 / payload decode.
+    let mut grk33_bytes = fs::read(&grk33).unwrap();
+    *grk33_bytes.last_mut().unwrap() ^= 0xff;
+    fs::write(&grk33, &grk33_bytes).unwrap();
+    let err = matrix::build(std::slice::from_ref(&grk33), 1, 2)
+        .err()
+        .unwrap();
+    assert!(format!("{err:#}").contains("k=33"), "{err:#}");
+    let err = matrix::sketch_file(&grk33, 100).unwrap_err();
+    assert!(format!("{err:#}").contains("k=33"), "{err:#}");
+
+    let spss33 = dir.path().join("g000_k33.spss");
+    archive_from_fasta(&fna, &spss33, 33, "g000", InputModality::Assembly).unwrap();
+    let mut spss33_bytes = fs::read(&spss33).unwrap();
+    *spss33_bytes.last_mut().unwrap() ^= 0xff;
+    fs::write(&spss33, &spss33_bytes).unwrap();
+    let err = matrix::build(std::slice::from_ref(&spss33), 1, 2)
+        .err()
+        .unwrap();
+    assert!(format!("{err:#}").contains("k=33"), "{err:#}");
+    let err = matrix::sketch_file(&spss33, 100).unwrap_err();
+    assert!(format!("{err:#}").contains("k=33"), "{err:#}");
+}
+
+#[test]
+fn rejects_single_byte_bit_flips_in_grk_and_spss() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, ids) = build_counted_cohort(dir.path().join("base").as_path(), 4, 31, 8888);
+
+    // 1-byte bit flip in .grk payload.
+    let grk = clone_species_metadata(&base, &dir.path().join("grk"));
+    for id in &ids {
+        convert_kset_to_grk(
+            &base.kset_dir(SLUG).join(format!("{id}.kset")),
+            &grk.kset_dir(SLUG).join(format!("{id}.grk")),
+            id,
+            InputModality::Assembly,
+        );
+    }
+    let bad_grk = grk.kset_dir(SLUG).join("g001.grk");
+    let mut bytes = fs::read(&bad_grk).unwrap();
+    let flip_at = bytes.len() - 1;
+    bytes[flip_at] ^= 0x01;
+    fs::write(&bad_grk, &bytes).unwrap();
+    for blocks in [None, Some(64)] {
+        let err = species::build_matrix(&grk, SLUG, 2, blocks).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("SHA-256"),
+            "{blocks:?}: {err:#}"
+        );
+    }
+    let err = species::structure(&grk, SLUG).unwrap_err();
+    assert!(format!("{err:#}").contains("SHA-256"), "{err:#}");
+    let err = matrix::sketch_file(&bad_grk, 100).unwrap_err();
+    assert!(format!("{err:#}").contains("SHA-256"), "{err:#}");
+
+    // 1-byte bit flip in .spss payload.
+    let spss = clone_species_metadata(&base, &dir.path().join("spss"));
+    for id in &ids {
+        convert_kset_to_spss(
+            &base.kset_dir(SLUG).join(format!("{id}.kset")),
+            &spss.kset_dir(SLUG).join(format!("{id}.spss")),
+            id,
+            InputModality::Assembly,
+        );
+    }
+    let bad_spss = spss.kset_dir(SLUG).join("g002.spss");
+    let mut bytes = fs::read(&bad_spss).unwrap();
+    let flip_at = bytes.len() - 1;
+    bytes[flip_at] ^= 0x01;
+    fs::write(&bad_spss, &bytes).unwrap();
+    for blocks in [None, Some(64)] {
+        let err = species::build_matrix(&spss, SLUG, 2, blocks).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("SHA-256"),
+            "{blocks:?}: {err:#}"
+        );
+    }
+    let err = species::structure(&spss, SLUG).unwrap_err();
+    assert!(format!("{err:#}").contains("SHA-256"), "{err:#}");
+    let err = matrix::sketch_file(&bad_spss, 100).unwrap_err();
+    assert!(format!("{err:#}").contains("SHA-256"), "{err:#}");
+}
+
+#[test]
+fn rejects_swapped_name_digest_and_default_sample_with_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, ids) = build_counted_cohort(dir.path().join("base").as_path(), 6, 31, 4444);
+
+    for fmt in ["grk", "spss"] {
+        let make_file = |src_kset: &Path, dst: &Path, name: &str| {
+            if fmt == "grk" {
+                convert_kset_to_grk(src_kset, dst, name, InputModality::Assembly);
+            } else {
+                convert_kset_to_spss(src_kset, dst, name, InputModality::Assembly);
+            }
+        };
+
+        // 1. Swapped genome files (g000 and g001 swapped): rejected by name mismatch.
+        let swapped = clone_species_metadata(&base, &dir.path().join(format!("{fmt}_swapped")));
+        for id in &ids {
+            make_file(
+                &base.kset_dir(SLUG).join(format!("{id}.kset")),
+                &swapped.kset_dir(SLUG).join(format!("{id}.{fmt}")),
+                id,
+            );
+        }
+        let p0 = swapped.kset_dir(SLUG).join(format!("g000.{fmt}"));
+        let p1 = swapped.kset_dir(SLUG).join(format!("g001.{fmt}"));
+        let b0 = fs::read(&p0).unwrap();
+        let b1 = fs::read(&p1).unwrap();
+        fs::write(&p0, &b1).unwrap();
+        fs::write(&p1, &b0).unwrap();
+        for blocks in [None, Some(64)] {
+            let err = species::build_matrix(&swapped, SLUG, 2, blocks)
+                .err()
+                .unwrap();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("column 0 expects genome g000, but its kset holds g001"),
+                "{fmt} blocks={blocks:?}: {msg}"
+            );
+        }
+
+        // 2. Right genome name, wrong k-mer contents (digest mismatch vs counted.json).
+        let wrong_digest =
+            clone_species_metadata(&base, &dir.path().join(format!("{fmt}_wrong_digest")));
+        for id in &ids {
+            let src_id = if id == "g002" { "g003" } else { id.as_str() };
+            make_file(
+                &base.kset_dir(SLUG).join(format!("{src_id}.kset")),
+                &wrong_digest.kset_dir(SLUG).join(format!("{id}.{fmt}")),
+                id,
+            );
+        }
+        for blocks in [None, Some(64)] {
+            let err = species::build_matrix(&wrong_digest, SLUG, 2, blocks)
+                .err()
+                .unwrap();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("the kset of g002 (column 2) has digest"),
+                "{fmt} blocks={blocks:?}: {msg}"
+            );
+        }
+
+        // 3. Duplicate default "sample" name rejected with actionable --name hint.
+        let dup_sample =
+            clone_species_metadata(&base, &dir.path().join(format!("{fmt}_dup_sample")));
+        for id in &ids {
+            make_file(
+                &base.kset_dir(SLUG).join(format!("{id}.kset")),
+                &dup_sample.kset_dir(SLUG).join(format!("{id}.{fmt}")),
+                DEFAULT_SAMPLE_NAME,
+            );
+        }
+        for blocks in [None, Some(64)] {
+            let err = species::build_matrix(&dup_sample, SLUG, 2, blocks)
+                .err()
+                .unwrap();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("genome sample is in two columns"),
+                "{fmt} blocks={blocks:?}: {msg}"
+            );
+            assert!(
+                msg.contains("--name <genome_id>"),
+                "{fmt} blocks={blocks:?}: {msg}"
+            );
+        }
+
+        // 4. Single genome with default "sample" name (not duplicated) rejected
+        // against counted.json with actionable --name hint.
+        let one_sample =
+            clone_species_metadata(&base, &dir.path().join(format!("{fmt}_one_sample")));
+        for id in &ids {
+            let header_name = if id == "g000" {
+                DEFAULT_SAMPLE_NAME
+            } else {
+                id.as_str()
+            };
+            make_file(
+                &base.kset_dir(SLUG).join(format!("{id}.kset")),
+                &one_sample.kset_dir(SLUG).join(format!("{id}.{fmt}")),
+                header_name,
+            );
+        }
+        for blocks in [None, Some(64)] {
+            let err = species::build_matrix(&one_sample, SLUG, 2, blocks)
+                .err()
+                .unwrap();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("column 0 expects genome g000, but its kset holds sample"),
+                "{fmt} blocks={blocks:?}: {msg}"
+            );
+            assert!(
+                msg.contains("--name <genome_id>"),
+                "{fmt} blocks={blocks:?}: {msg}"
+            );
+        }
+
+        // 5. Wrong k (k = 21 file in a k = 31 counted species).
+        let wrong_k = clone_species_metadata(&base, &dir.path().join(format!("{fmt}_wrong_k")));
+        let space21 = KmerSpace::new(21);
+        for id in &ids {
+            let fasta = fasta_path(&base.fasta_dir(), id);
+            let (vals, _) = kset::count_file(&fasta, &space21, 1).unwrap();
+            let tmp_v1 = dir.path().join(format!("tmp21_{fmt}_{id}.kset"));
+            kset::write(&tmp_v1, id, &space21, &vals).unwrap();
+            make_file(
+                &tmp_v1,
+                &wrong_k.kset_dir(SLUG).join(format!("{id}.{fmt}")),
+                id,
+            );
+        }
+        for blocks in [None, Some(64)] {
+            let err = species::build_matrix(&wrong_k, SLUG, 2, blocks)
+                .err()
+                .unwrap();
+            assert!(
+                format!("{err:#}").contains("21"),
+                "{fmt} {blocks:?}: {err:#}"
+            );
+        }
+        let err = species::structure(&wrong_k, SLUG).unwrap_err();
+        assert!(format!("{err:#}").contains("21-mers"), "{fmt}: {err:#}");
+    }
+}
+
+#[test]
+fn ambiguity_refusal_under_auto_and_explicit_input_format_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, ids) = build_counted_cohort(dir.path().join("base").as_path(), 8, 31, 6161);
+
+    species::structure(&base, SLUG).unwrap();
+    let want_struct = structure_sha256(&base);
+    species::build_matrix(&base, SLUG, 2, None).unwrap();
+    let want_mx = matrix_sha256s(&base);
+
+    // Populate a directory with .kset, .grk, and .spss side by side.
+    let ambig = clone_species_metadata(&base, &dir.path().join("ambig"));
+    for id in &ids {
+        let src = base.kset_dir(SLUG).join(format!("{id}.kset"));
+        fs::copy(&src, ambig.kset_dir(SLUG).join(format!("{id}.kset"))).unwrap();
+        convert_kset_to_grk(
+            &src,
+            &ambig.kset_dir(SLUG).join(format!("{id}.grk")),
+            id,
+            InputModality::Assembly,
+        );
+        convert_kset_to_spss(
+            &src,
+            &ambig.kset_dir(SLUG).join(format!("{id}.spss")),
+            id,
+            InputModality::Assembly,
+        );
+    }
+
+    // Auto mode must refuse immediately in both matrix and structure.
+    let err = species::build_matrix(&ambig, SLUG, 2, None).err().unwrap();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("ambiguous k-mer inputs"), "{msg}");
+    assert!(msg.contains("--input-format"), "{msg}");
+
+    let err = species::structure(&ambig, SLUG).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("ambiguous k-mer inputs"), "{msg}");
+    assert!(msg.contains("--input-format"), "{msg}");
+
+    // Explicit formats succeed and match baseline SHA-256.
+    for fmt in [
+        KmerInputFormat::Kset,
+        KmerInputFormat::Grk,
+        KmerInputFormat::Spss,
+    ] {
+        species::structure_with_format(&ambig, SLUG, fmt).unwrap();
+        assert_eq!(structure_sha256(&ambig), want_struct, "{fmt:?}");
+        species::build_matrix_with_format(&ambig, SLUG, 2, None, fmt).unwrap();
+        assert_eq!(matrix_sha256s(&ambig), want_mx, "{fmt:?}");
+    }
+
+    // End-to-end CLI checks via the compiled `grm` binary.
+    let ambig_root = dir.path().join("ambig");
+    let out = grm_bin()
+        .args([
+            "--data",
+            ambig_root.to_str().unwrap(),
+            "matrix",
+            "--species",
+            SLUG,
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("ambiguous k-mer inputs"), "{stderr}");
+
+    let out = grm_bin()
+        .args([
+            "--data",
+            ambig_root.to_str().unwrap(),
+            "matrix",
+            "--species",
+            SLUG,
+            "--input-format",
+            "grk",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(matrix_sha256s(&ambig), want_mx);
+
+    let out = grm_bin()
+        .args([
+            "--data",
+            ambig_root.to_str().unwrap(),
+            "structure",
+            "--species",
+            SLUG,
+            "--input-format",
+            "spss",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(structure_sha256(&ambig), want_struct);
+
+    // CLI parser must refuse `--disk-sparse --input-format grk`.
+    let out = grm_bin()
+        .args([
+            "--data",
+            ambig_root.to_str().unwrap(),
+            "matrix",
+            "--species",
+            SLUG,
+            "--disk-sparse",
+            "--input-format",
+            "grk",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot be used with") || stderr.contains("--disk-sparse"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn reviewed_columns_cap_enforced_before_opening_or_expanding_any_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = REVIEWED_COLUMNS + 1;
+
+    // 1. Direct matrix::build enforces REVIEWED_COLUMNS before sniffing/opening.
+    let fake_paths: Vec<PathBuf> = (0..n)
+        .map(|g| dir.path().join(format!("missing_{g:04}.spss")))
+        .collect();
+    let err = matrix::build(&fake_paths, 2, 4).err().unwrap();
+    let cap_msg = format!("{n} genomes exceed the {REVIEWED_COLUMNS} matrix columns");
+    assert!(format!("{err:#}").contains(&cap_msg), "{err:#}");
+
+    // 2. species::build_matrix_with_format enforces REVIEWED_COLUMNS before resolving paths.
+    let layout = Layout::new(dir.path());
+    fs::create_dir_all(layout.species_dir(SLUG)).unwrap();
+    let counted = CountSummary {
+        k: 31,
+        genomes: (0..n)
+            .map(|g| Counted {
+                genome_id: format!("g{g:04}"),
+                n_kmers: 1,
+                stats: SeqStats::default(),
+                catalog_version: String::new(),
+                kset_digest: Some(format!("{g:016x}")),
+                sketch: None,
+                genes: Vec::new(),
+            })
+            .collect(),
+        missing_fasta: Vec::new(),
+        failed: Vec::new(),
+        pending: Vec::new(),
+    };
+    fs::write(
+        layout.species_dir(SLUG).join("counted.json"),
+        serde_json::to_vec(&counted).unwrap(),
+    )
+    .unwrap();
+
+    for fmt in [
+        KmerInputFormat::Auto,
+        KmerInputFormat::Grk,
+        KmerInputFormat::Spss,
+    ] {
+        for blocks in [None, Some(64)] {
+            let err = species::build_matrix_with_format(&layout, SLUG, 2, blocks, fmt)
+                .err()
+                .unwrap();
+            assert!(
+                format!("{err:#}").contains(&cap_msg),
+                "{fmt:?} {blocks:?}: {err:#}"
+            );
+        }
+    }
+}
