@@ -181,7 +181,10 @@ src/lib.rs breakpoints::tests::all_five_inequality_operators_and_ambiguous_censo
 src/lib.rs breakpoints::tests::atu_overlap_is_isolated_and_strictly_distinct_from_intermediate
 src/lib.rs breakpoints::tests::combination_drugs_require_matching_formulation_rule
 src/lib.rs breakpoints::tests::exact_mg_l_precision_preserves_etest_half_dilutions
+src/lib.rs breakpoints::tests::measurement_field_rejects_noncanonical_operators_and_discordant_values
+src/lib.rs breakpoints::tests::method_override_merges_indications_tightens_methods_ratio_overflow_and_unicode_units
 src/lib.rs breakpoints::tests::method_specific_lookup_and_conflicting_measurement_field_fail_closed
+src/lib.rs breakpoints::tests::mixed_no_entry_and_matched_records_conflict_and_all_no_entry_stays_no_entry
 src/lib.rs breakpoints::tests::multi_record_consolidation_marks_discordance_and_opposing_censors_conflict
 src/lib.rs breakpoints::tests::parser_fails_closed_on_bad_units_signs_and_conflicting_signs
 src/lib.rs breakpoints::tests::tsv_validation_pins_sha256_and_refuses_schema_or_bound_errors
@@ -224,6 +227,7 @@ src/lib.rs confine::tests::lane_directories_are_real_and_stay_below_the_root
 src/lib.rs confine::tests::writes_never_follow_or_replace_links
 src/lib.rs curate::tests::a_singleton_group_leaves_every_other_groups_draws_alone
 src/lib.rs curate::tests::breakpoint_respects_censoring
+src/lib.rs curate::tests::curate_with_breakpoints_admits_malformed_and_disk_quant_records_fail_closed
 src/lib.rs curate::tests::curate_with_breakpoints_populates_public_mic_fields_and_preserves_reported
 src/lib.rs curate::tests::curate_without_breakpoint_table_omits_all_public_mic_fields
 src/lib.rs curate::tests::curated_files_without_min_class_read_as_the_old_learn_gate_of_25

@@ -86,7 +86,10 @@ impl Formulation {
             (Formulation::Single, ExactMicValue::Single(v)) => Some(v),
             (Formulation::Ratio { first, second }, ExactMicValue::Pair(a, b)) => {
                 let (lhs, rhs) = (a * second, b * first);
-                ((lhs - rhs).abs() <= RELATIVE_TOLERANCE * lhs.abs().max(rhs.abs())).then_some(a)
+                (lhs.is_finite()
+                    && rhs.is_finite()
+                    && (lhs - rhs).abs() <= RELATIVE_TOLERANCE * lhs.abs().max(rhs.abs()))
+                .then_some(a)
             }
             (Formulation::FixedSecond { second_mg_l }, ExactMicValue::Pair(a, b)) => {
                 ((b - second_mg_l).abs() <= RELATIVE_TOLERANCE * b.abs().max(second_mg_l.abs()))
@@ -376,7 +379,7 @@ impl BreakpointTable {
         };
 
         let method = classify_record_method(record);
-        if method == RecordMicMethod::Disk {
+        if method == RecordMicMethod::DiskOrUnsupported {
             return Some((PublicMicOutcome::UnsupportedMeasurement, None));
         }
         let Some(mic) = parse_record_mic_exact(record) else {
@@ -402,50 +405,44 @@ impl BreakpointTable {
     }
 
     /// Consolidates every raw measurement record for one `(genome_id, antibiotic)`
-    /// pair. Returns `None` if no record carries a measurement. Discordant
-    /// non-entry outcomes or opposing censor directions resolve to `Conflict`.
+    /// pair. Returns `None` if no record carries a measurement. Any discordant
+    /// outcomes (including mixed `NoEntry` and matched records) or opposing
+    /// censor directions resolve to `Conflict`.
     pub fn interpret_pair(
         &self,
         species: &str,
         antibiotic: &str,
         records: &[&AmrRecord],
     ) -> Option<PublicMicOutcome> {
-        let mut evaluated = 0usize;
-        let mut non_entry: BTreeSet<PublicMicOutcome> = BTreeSet::new();
+        let mut outcomes: BTreeSet<PublicMicOutcome> = BTreeSet::new();
         let (mut has_left_censor, mut has_right_censor) = (false, false);
 
         for record in records {
             let Some((outcome, op)) = self.interpret_record(species, antibiotic, record) else {
                 continue;
             };
-            evaluated += 1;
-            if outcome == PublicMicOutcome::NoEntry {
-                continue;
-            }
             if let Some(op) = op {
                 has_left_censor |= op.is_left_censor();
                 has_right_censor |= op.is_right_censor();
             }
-            non_entry.insert(outcome);
+            outcomes.insert(outcome);
         }
 
-        if evaluated == 0 {
+        if outcomes.is_empty() {
             return None;
         }
-        if non_entry.is_empty() {
-            return Some(PublicMicOutcome::NoEntry);
-        }
-        if (has_left_censor && has_right_censor) || non_entry.len() > 1 {
+        if (has_left_censor && has_right_censor) || outcomes.len() > 1 {
             return Some(PublicMicOutcome::Conflict);
         }
-        non_entry.into_iter().next()
+        outcomes.into_iter().next()
     }
 }
 
 /// Parses an exact MIC measurement in `mg/L` without log2 rounding or silent
-/// fallbacks. Accepts only `mg/L` and `ug/mL` (`1 ug/mL == 1 mg/L`), parses
-/// `""` / `"="` / `"=="`, `"<="`, `"<"`, `">"`, `">="` strictly, fails closed
-/// on unrecognized or conflicting signs, and keeps `a/b` pairs distinct.
+/// fallbacks. Accepts only `mg/L`, `ug/mL`, and UTF-8 micro-sign equivalents
+/// (`1 ug/mL == 1 mg/L`), parses `""` / `"="` / `"=="`, `"<="`, `"<"`, `">"`,
+/// `">="` strictly, fails closed on unrecognized or conflicting signs, and
+/// keeps `a/b` pairs distinct.
 pub fn parse_mic_exact(
     raw_value: Option<&str>,
     raw_sign: Option<&str>,
@@ -469,30 +466,16 @@ pub fn parse_mic_exact(
         (Some(_), Some(_)) => return None,
     };
 
-    let number = number_part.trim();
-    if number.is_empty() {
-        return None;
-    }
-    let value = if number.contains('/') {
-        let mut parts = number.split('/');
-        let first = parse_strict_positive_f64(parts.next()?.trim()).ok()?;
-        let second = parse_strict_positive_f64(parts.next()?.trim()).ok()?;
-        if parts.next().is_some() {
-            return None;
-        }
-        ExactMicValue::Pair(first, second)
-    } else {
-        ExactMicValue::Single(parse_strict_positive_f64(number).ok()?)
-    };
+    let value = parse_mic_value(number_part)?;
     Some(ExactMic { op, value })
 }
 
 /// Parses an exact MIC measurement from an `AmrRecord`, rejecting disk
-/// diffusion / Kirby-Bauer records (except E-test gradient strips) and failing
-/// closed if `measurement` carries an inequality operator that conflicts with
-/// `(measurement_value, measurement_sign)`.
+/// diffusion / Kirby-Bauer / agar-diffusion records (except E-test gradient
+/// strips) and failing closed if `measurement` carries an unrecognized or
+/// conflicting operator or a value that disagrees with `measurement_value`.
 pub fn parse_record_mic_exact(record: &AmrRecord) -> Option<ExactMic> {
-    if classify_record_method(record) == RecordMicMethod::Disk {
+    if classify_record_method(record) == RecordMicMethod::DiskOrUnsupported {
         return None;
     }
     let mv = non_empty(record.measurement_value.as_deref());
@@ -504,14 +487,53 @@ pub fn parse_record_mic_exact(record: &AmrRecord) -> Option<ExactMic> {
         record.measurement_unit.as_deref(),
     )?;
     if let (Some(_), Some(m_str)) = (mv, meas) {
-        let (m_prefix, _) = split_leading_operator(m_str);
-        if let Some(m_op) = parse_nonempty_op(m_prefix)
-            && m_op != parsed.op
-        {
+        let (m_prefix, m_num) = split_leading_operator(m_str);
+        if !m_prefix.is_empty() {
+            let m_op = parse_nonempty_op(m_prefix)?;
+            if m_op != parsed.op {
+                return None;
+            }
+        }
+        let m_val = parse_mic_value(m_num)?;
+        if !exact_values_match(parsed.value, m_val) {
             return None;
         }
     }
     Some(parsed)
+}
+
+fn parse_mic_value(raw: &str) -> Option<ExactMicValue> {
+    let number = raw.trim();
+    if number.is_empty() {
+        return None;
+    }
+    if number.contains('/') {
+        let mut parts = number.split('/');
+        let first = parse_strict_positive_f64(parts.next()?.trim()).ok()?;
+        let second = parse_strict_positive_f64(parts.next()?.trim()).ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(ExactMicValue::Pair(first, second))
+    } else {
+        Some(ExactMicValue::Single(
+            parse_strict_positive_f64(number).ok()?,
+        ))
+    }
+}
+
+fn approx_eq_pos(x: f64, y: f64) -> bool {
+    x.is_finite() && y.is_finite() && (x - y).abs() <= RELATIVE_TOLERANCE * x.abs().max(y.abs())
+}
+
+fn exact_values_match(a: ExactMicValue, b: ExactMicValue) -> bool {
+    match (a, b) {
+        (ExactMicValue::Single(x), ExactMicValue::Single(y)) => approx_eq_pos(x, y),
+        (ExactMicValue::Pair(x1, x2), ExactMicValue::Pair(y1, y2)) => {
+            approx_eq_pos(x1, y1) && approx_eq_pos(x2, y2)
+        }
+        _ => false,
+    }
 }
 
 /// Strict two-bound clinical breakpoint interpreter over exact `mg/L` values.
@@ -546,7 +568,7 @@ pub fn interpret_public_breakpoint(mic: ExactMic, entry: &BreakpointEntry) -> Pu
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RecordMicMethod {
-    Disk,
+    DiskOrUnsupported,
     BrothDilution,
     AgarDilution,
     GradientStrip,
@@ -567,7 +589,10 @@ fn classify_record_method(record: &AmrRecord) -> RecordMicMethod {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    if platform == "e-test"
+    if platform.contains("disk") || platform.contains("disc") || platform.contains("kirby") {
+        return RecordMicMethod::DiskOrUnsupported;
+    }
+    if platform.contains("e-test")
         || platform.contains("etest")
         || method.contains("gradient")
         || method.contains("e-test")
@@ -575,19 +600,19 @@ fn classify_record_method(record: &AmrRecord) -> RecordMicMethod {
     {
         return RecordMicMethod::GradientStrip;
     }
-    if method.contains("disk") || method.contains("disc") || method.contains("kirby") {
-        return RecordMicMethod::Disk;
+    if method.contains("disk")
+        || method.contains("disc")
+        || method.contains("kirby")
+        || method.contains("diffusion")
+    {
+        return RecordMicMethod::DiskOrUnsupported;
     }
-    if method.contains("broth") {
-        return RecordMicMethod::BrothDilution;
-    }
-    if method.contains("agar") {
-        return RecordMicMethod::AgarDilution;
-    }
-    if method.is_empty() {
-        RecordMicMethod::Unspecified
-    } else {
-        RecordMicMethod::GenericMic
+    match (method.contains("broth"), method.contains("agar")) {
+        (true, true) => RecordMicMethod::GenericMic,
+        (true, false) => RecordMicMethod::BrothDilution,
+        (false, true) => RecordMicMethod::AgarDilution,
+        (false, false) if method.is_empty() => RecordMicMethod::Unspecified,
+        (false, false) => RecordMicMethod::GenericMic,
     }
 }
 
@@ -612,17 +637,23 @@ fn resolve_method_entries<'a>(
         RecordMicMethod::AgarDilution => Some(BreakpointMethod::AgarDilution),
         RecordMicMethod::GradientStrip => Some(BreakpointMethod::GradientStrip),
         RecordMicMethod::GenericMic | RecordMicMethod::Unspecified => None,
-        RecordMicMethod::Disk => return MethodLookup::Ambiguous,
+        RecordMicMethod::DiskOrUnsupported => return MethodLookup::Ambiguous,
     };
     if let Some(target) = target {
-        let exact: Vec<_> = all.iter().copied().filter(|e| e.method == target).collect();
-        if !exact.is_empty() {
-            return MethodLookup::Matches(exact);
-        }
-        return if generic.is_empty() {
+        let mut combined: Vec<_> = all.iter().copied().filter(|e| e.method == target).collect();
+        let covered: BTreeSet<String> = combined
+            .iter()
+            .map(|e| e.indication.to_ascii_lowercase())
+            .collect();
+        combined.extend(
+            generic
+                .into_iter()
+                .filter(|e| !covered.contains(&e.indication.to_ascii_lowercase())),
+        );
+        return if combined.is_empty() {
             MethodLookup::NoEntry
         } else {
-            MethodLookup::Matches(generic)
+            MethodLookup::Matches(combined)
         };
     }
     if all.iter().any(|e| e.method != BreakpointMethod::Mic) {
@@ -663,10 +694,11 @@ fn ensure_consistent(
     Ok(())
 }
 
-/// Normalizes MIC units to canonical `"mg/L"` (`1 ug/mL == 1 mg/L`).
+/// Normalizes MIC units to canonical `"mg/L"` (`1 ug/mL == 1 mg/L`), accepting
+/// ASCII `"mg/L"` / `"ug/mL"` and UTF-8 micro-sign `"µg/mL"` / `"μg/mL"`.
 fn normalize_units(raw: &str) -> Result<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "mg/l" | "ug/ml" => Ok("mg/L"),
+        "mg/l" | "ug/ml" | "\u{00b5}g/ml" | "\u{03bc}g/ml" => Ok("mg/L"),
         _ => bail!("expected mg/L or ug/mL"),
     }
 }
@@ -1319,5 +1351,178 @@ mod tests {
             table.interpret_pair("Escherichia coli", "meropenem", &[&conflicting]),
             Some(PublicMicOutcome::UnsupportedMeasurement)
         );
+    }
+
+    #[test]
+    fn measurement_field_rejects_noncanonical_operators_and_discordant_values() {
+        for bad_meas in ["=>4", "=<4", "~4", "!=4", "<=4"] {
+            let mut rec = amr_rec(Some("4"), None, Some("mg/L"), Some("Broth dilution"));
+            rec.measurement = Some(bad_meas.into());
+            assert_eq!(
+                parse_record_mic_exact(&rec),
+                None,
+                "expected refusal for measurement={bad_meas:?}"
+            );
+        }
+
+        for discordant in ["2/38", "16", "2 mg/L"] {
+            let mut rec = amr_rec(Some("2"), None, Some("mg/L"), Some("Broth dilution"));
+            rec.measurement = Some(discordant.into());
+            assert_eq!(
+                parse_record_mic_exact(&rec),
+                None,
+                "expected refusal for discordant measurement={discordant:?}"
+            );
+        }
+
+        let mut ok_with_op = amr_rec(Some("4"), Some("<="), Some("mg/L"), Some("Broth dilution"));
+        ok_with_op.measurement = Some("<=4".into());
+        assert_eq!(
+            parse_record_mic_exact(&ok_with_op),
+            Some(ExactMic {
+                op: MicOp::AtMost,
+                value: ExactMicValue::Single(4.0),
+            })
+        );
+
+        let mut ok_plain = amr_rec(Some("4"), Some("<="), Some("mg/L"), Some("Broth dilution"));
+        ok_plain.measurement = Some("4".into());
+        assert_eq!(
+            parse_record_mic_exact(&ok_plain),
+            Some(ExactMic {
+                op: MicOp::AtMost,
+                value: ExactMicValue::Single(4.0),
+            })
+        );
+
+        let mut ok_pair = amr_rec(Some("2/38"), None, Some("mg/L"), Some("Broth dilution"));
+        ok_pair.measurement = Some("2/38".into());
+        assert_eq!(
+            parse_record_mic_exact(&ok_pair),
+            Some(ExactMic {
+                op: MicOp::Exact,
+                value: ExactMicValue::Pair(2.0, 38.0),
+            })
+        );
+    }
+
+    #[test]
+    fn mixed_no_entry_and_matched_records_conflict_and_all_no_entry_stays_no_entry() {
+        let text = tsv(&[
+            "Escherichia coli\tmeropenem\tsingle\tbroth_dilution\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t",
+        ]);
+        let table = BreakpointTable::from_bytes(text.as_bytes()).unwrap();
+
+        let broth_s = amr_rec(Some("0.5"), None, Some("mg/L"), Some("Broth dilution"));
+        let agar_high = amr_rec(Some("32"), Some(">"), Some("mg/L"), Some("Agar dilution"));
+        let agar_low = amr_rec(Some("0.5"), None, Some("mg/L"), Some("Agar dilution"));
+
+        // Mixed matched + NoEntry fails closed to Conflict.
+        assert_eq!(
+            table.interpret_pair("Escherichia coli", "meropenem", &[&broth_s, &agar_high]),
+            Some(PublicMicOutcome::Conflict)
+        );
+        // All-NoEntry stays NoEntry.
+        assert_eq!(
+            table.interpret_pair("Escherichia coli", "meropenem", &[&agar_low]),
+            Some(PublicMicOutcome::NoEntry)
+        );
+        let unmapped_a = amr_rec(
+            Some("0.5"),
+            Some("<="),
+            Some("mg/L"),
+            Some("Broth dilution"),
+        );
+        let unmapped_b = amr_rec(Some("32"), Some(">"), Some("mg/L"), Some("Broth dilution"));
+        assert_eq!(
+            table.interpret_pair(
+                "Escherichia coli",
+                "ampicillin",
+                &[&unmapped_a, &unmapped_b]
+            ),
+            Some(PublicMicOutcome::NoEntry)
+        );
+    }
+
+    #[test]
+    fn method_override_merges_indications_tightens_methods_ratio_overflow_and_unicode_units() {
+        // Cross-indication ambiguity: broth_dilution/meningitis + mic/non_meningitis.
+        let cross = tsv(&[
+            "Streptococcus pneumoniae\tpenicillin\tsingle\tbroth_dilution\tmg/L\tmeningitis\t0.06\t0.06\t\t\tSYNTHETIC\tv1\t",
+            "Streptococcus pneumoniae\tpenicillin\tsingle\tmic\tmg/L\tnon_meningitis\t2\t4\t\t\tSYNTHETIC\tv1\t",
+        ]);
+        let cross_table = BreakpointTable::from_bytes(cross.as_bytes()).unwrap();
+        let pen_broth = amr_rec(Some("0.5"), None, Some("mg/L"), Some("Broth dilution"));
+        let pen_agar = amr_rec(Some("0.5"), None, Some("mg/L"), Some("Agar dilution"));
+        assert_eq!(
+            cross_table.interpret_pair("Streptococcus pneumoniae", "penicillin", &[&pen_broth]),
+            Some(PublicMicOutcome::UnsupportedMeasurement)
+        );
+        assert_eq!(
+            cross_table.interpret_pair("Streptococcus pneumoniae", "penicillin", &[&pen_agar]),
+            Some(PublicMicOutcome::S)
+        );
+
+        // Same-indication override: broth_dilution/systemic overrides mic/systemic.
+        let same = tsv(&[
+            "Escherichia coli\tmeropenem\tsingle\tbroth_dilution\t\u{00b5}g/mL\tsystemic\t1\t2\t\t\tSYNTHETIC\tv1\t",
+            "Escherichia coli\tmeropenem\tsingle\tmic\t\u{03bc}g/mL\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+        ]);
+        let same_table = BreakpointTable::from_bytes(same.as_bytes()).unwrap();
+        assert_eq!(same_table.entries()[0].units, "mg/L");
+        assert_eq!(same_table.entries()[1].units, "mg/L");
+
+        let broth2 = amr_rec(
+            Some("2"),
+            None,
+            Some("\u{00b5}g/mL"),
+            Some("Broth dilution"),
+        );
+        let agar2 = amr_rec(Some("2"), None, Some("\u{03bc}g/mL"), Some("Agar dilution"));
+        let both_methods = amr_rec(
+            Some("2"),
+            None,
+            Some("mg/L"),
+            Some("Broth and agar dilution"),
+        );
+        let agar_diff = amr_rec(Some("2"), None, Some("mg/L"), Some("Agar diffusion"));
+        let mut disk_platform = amr_rec(Some("0.5"), None, Some("mg/L"), Some("Broth dilution"));
+        disk_platform.laboratory_typing_platform = Some("Kirby-Bauer disk".into());
+        let mut biomerieux_etest = amr_rec(Some("2"), None, Some("mg/L"), Some("Disk diffusion"));
+        biomerieux_etest.laboratory_typing_platform = Some("bioMerieux E-test".into());
+
+        assert_eq!(
+            same_table.interpret_pair("Escherichia coli", "meropenem", &[&broth2]),
+            Some(PublicMicOutcome::I)
+        );
+        assert_eq!(
+            same_table.interpret_pair("Escherichia coli", "meropenem", &[&agar2]),
+            Some(PublicMicOutcome::S)
+        );
+        assert_eq!(
+            same_table.interpret_pair("Escherichia coli", "meropenem", &[&both_methods]),
+            Some(PublicMicOutcome::UnsupportedMeasurement)
+        );
+        assert_eq!(
+            same_table.interpret_pair("Escherichia coli", "meropenem", &[&agar_diff]),
+            Some(PublicMicOutcome::UnsupportedMeasurement)
+        );
+        assert_eq!(
+            same_table.interpret_pair("Escherichia coli", "meropenem", &[&disk_platform]),
+            Some(PublicMicOutcome::UnsupportedMeasurement)
+        );
+        assert_eq!(
+            same_table.interpret_pair("Escherichia coli", "meropenem", &[&biomerieux_etest]),
+            Some(PublicMicOutcome::S)
+        );
+
+        // Ratio overflow guard: huge first component overflowing a*second -> inf must fail closed.
+        let ratio = Formulation::Ratio {
+            first: 1.0,
+            second: 19.0,
+        };
+        assert_eq!(ratio.extract_mg_l(ExactMicValue::Pair(1e308, 1.0)), None);
+        assert!(parse_mic_exact(Some("1.5"), None, Some("\u{00b5}g/mL")).is_some());
+        assert!(parse_mic_exact(Some("1.5"), None, Some("\u{03bc}g/mL")).is_some());
     }
 }
