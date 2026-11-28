@@ -50,9 +50,9 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{BufRead, BufWriter, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -256,13 +256,25 @@ pub struct CountSummary {
 // Anonymous open-and-unlinked spill files & pure-safe stale-PID cleanup
 // ---------------------------------------------------------------------------
 
+/// Checks whether a PID is definitely dead under `proc_root`, requiring
+/// `<proc_root>/self` to be a directory (procfs mounted) and treating a PID as
+/// dead only on `ErrorKind::NotFound` (failing closed on `EACCES`/`EMFILE`/etc.).
+#[cfg(target_os = "linux")]
+fn is_pid_dead_in_proc(proc_root: &Path, pid: u32) -> bool {
+    proc_root.join("self").is_dir()
+        && matches!(
+            fs::metadata(proc_root.join(pid.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
+}
+
 /// Checks whether a PID is definitely dead using `/proc/{pid}` on Linux
-/// (pure safe Rust). On non-Linux systems returns `false` conservatively so
-/// live processes' spill folders are never touched.
+/// (pure safe Rust). Fails closed when procfs is unmounted or unreadable and
+/// on non-Linux systems so live processes' spill folders are never touched.
 fn is_pid_dead(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
-        Path::new("/proc").is_dir() && !Path::new(&format!("/proc/{pid}")).exists()
+        is_pid_dead_in_proc(Path::new("/proc"), pid)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -288,42 +300,56 @@ fn parse_spill_dir_pid(name: &str) -> Option<u32> {
     (pid > 0).then_some(pid)
 }
 
-/// Removes stale `grm-kcount-<old_pid>-<nonce>` spill folders in `parent` whose
-/// owning `<old_pid>` is no longer alive, leaving any live process's spill
-/// folders untouched.
+/// Removes stale `grm-kcount-<old_pid>-<nonce>` spill folders in `parent`
+/// owned by the current user whose `<old_pid>` is no longer alive, leaving any
+/// live process's or other user's spill folders untouched.
 pub fn cleanup_stale_spill_dirs(parent: &Path) -> usize {
-    let Ok(entries) = fs::read_dir(parent) else {
-        return 0;
-    };
-    let my_pid = std::process::id();
-    let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        let Some(pid) = parse_spill_dir_pid(&name) else {
-            continue;
-        };
-        if pid == my_pid || !is_pid_dead(pid) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_dir()
-            && !meta.file_type().is_symlink()
-            && fs::remove_dir_all(&path).is_ok()
-        {
-            removed += 1;
-        }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = parent;
+        0
     }
-    removed
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(self_meta) = fs::metadata("/proc/self") else {
+            return 0;
+        };
+        let my_uid = self_meta.uid();
+        let Ok(entries) = fs::read_dir(parent) else {
+            return 0;
+        };
+        let my_pid = std::process::id();
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let Some(pid) = parse_spill_dir_pid(&name) else {
+                continue;
+            };
+            if pid == my_pid || !is_pid_dead(pid) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.uid() == my_uid
+                && meta.file_type().is_dir()
+                && !meta.file_type().is_symlink()
+                && fs::remove_dir_all(&path).is_ok()
+            {
+                removed += 1;
+            }
+        }
+        removed
+    }
 }
 
-/// Allocates a temporary spill file inside `grm-kcount-<pid>-<nonce>`, then
-/// immediately unlinks the file and removes the empty directory while holding
-/// the open `File` descriptor.
+/// Allocates a private (`0o700` dir / `0o600` file) temporary spill file
+/// inside `grm-kcount-<pid>-<nonce>`, then immediately unlinks the file and
+/// removes the empty directory while holding the open `File` descriptor.
 ///
 /// The OS kernel reclaims the unlinked inode and disk blocks automatically when
 /// the `File` drops or on any abrupt termination (`SIGINT`, `SIGTERM`,
@@ -334,16 +360,19 @@ fn create_anonymous_spill_file(base: Option<&Path>, label: &str) -> Result<File>
     fs::create_dir_all(&parent)
         .with_context(|| format!("create spill parent {}", parent.display()))?;
     let pid = std::process::id();
+    let mut dir_builder = DirBuilder::new();
+    dir_builder.mode(0o700);
     for _ in 0..4096 {
         let n = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir_path = parent.join(format!("grm-kcount-{pid}-{n}"));
-        match fs::create_dir(&dir_path) {
+        match dir_builder.create(&dir_path) {
             Ok(()) => {
                 let file_path = dir_path.join(format!("{label}.tmp"));
                 let open_res = OpenOptions::new()
                     .read(true)
                     .write(true)
                     .create_new(true)
+                    .mode(0o600)
                     .custom_flags(libc::O_NOFOLLOW)
                     .open(&file_path);
                 match open_res {
@@ -2522,14 +2551,7 @@ impl StreamingKtabWriter {
                 cw.flush()?;
                 let mut cf = cw.into_inner().map_err(|e| e.into_error())?;
                 cf.seek(SeekFrom::Start(0))?;
-                let mut copy_buf = [0u8; 64 * 1024];
-                loop {
-                    let n = cf.read(&mut copy_buf)?;
-                    if n == 0 {
-                        break;
-                    }
-                    w.write_all(&copy_buf[..n])?;
-                }
+                std::io::copy(&mut cf, w)?;
                 drop(cf);
             } else if !self.counts_mem_buf.is_empty() {
                 w.write_all(&self.counts_mem_buf)?;
@@ -4114,6 +4136,50 @@ mod tests {
         assert_eq!(parse_spill_dir_pid("grm-kcount-123-"), None);
         assert_eq!(parse_spill_dir_pid("grm-kcount-123-4-5"), None);
         assert_eq!(parse_spill_dir_pid("other-123-0"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_pid_liveness_and_stale_spill_cleanup_fail_closed() {
+        use std::os::unix::fs::MetadataExt;
+
+        // Current process is alive under real /proc.
+        let my_pid = std::process::id();
+        assert!(!is_pid_dead(my_pid));
+
+        let dir = tempfile::tempdir().unwrap();
+        // Empty/unmounted procfs (missing `self` dir) fails closed (never reports dead).
+        let unmounted = dir.path().join("empty_proc");
+        fs::create_dir(&unmounted).unwrap();
+        assert!(!is_pid_dead_in_proc(&unmounted, 999_999));
+
+        // Mounted procfs (`self/` exists): present PID is alive, absent PID is dead.
+        fs::create_dir(unmounted.join("self")).unwrap();
+        fs::create_dir(unmounted.join("4242")).unwrap();
+        assert!(!is_pid_dead_in_proc(&unmounted, 4242));
+        assert!(is_pid_dead_in_proc(&unmounted, 999_999));
+
+        // Anonymous spill file has mode 0o600 and leaves zero visible entries.
+        let spill_root = dir.path().join("spills");
+        fs::create_dir(&spill_root).unwrap();
+        let anon = create_anonymous_spill_file(Some(&spill_root), "modecheck").unwrap();
+        assert_eq!(anon.metadata().unwrap().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(&spill_root).unwrap().count(), 0);
+
+        // Live PID directory owned by current UID is preserved; dead PID dir owned by
+        // current UID is removed.
+        let live_dir = spill_root.join(format!("grm-kcount-{my_pid}-0"));
+        fs::create_dir(&live_dir).unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        let _ = child.wait().unwrap();
+        let dead_dir = spill_root.join(format!("grm-kcount-{dead_pid}-0"));
+        fs::create_dir(&dead_dir).unwrap();
+
+        let removed = cleanup_stale_spill_dirs(&spill_root);
+        assert_eq!(removed, 1);
+        assert!(live_dir.exists());
+        assert!(!dead_dir.exists());
     }
 
     #[test]

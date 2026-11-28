@@ -1563,7 +1563,7 @@ fn review_regressions_mixed_inputs_presence_only_duplicates_min_qual_and_empty_q
 // 10. Stale dead-PID spill cleanup & anonymous unlinked spills under signals
 // ---------------------------------------------------------------------------
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn stale_dead_pid_spill_cleaned_and_signals_leave_zero_spill_files() {
     use std::os::unix::process::ExitStatusExt;

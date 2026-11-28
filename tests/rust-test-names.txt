@@ -316,6 +316,7 @@ src/lib.rs kcount::key::tests::u128_mixer_balances_top_bits_at_k61
 src/lib.rs kcount::key::tests::u128_round_trips_511_values_at_every_k_from_33_to_64
 src/lib.rs kcount::superkmer::tests::count_saturation_propagates_through_merge_ktab_and_profile_headers
 src/lib.rs kcount::superkmer::tests::len_histogram_matches_sorted_vec_quantiles_and_n50
+src/lib.rs kcount::superkmer::tests::proc_pid_liveness_and_stale_spill_cleanup_fail_closed
 src/lib.rs kcount::superkmer::tests::profile_seq_reader_rejects_mixed_fasta_fastq_and_streams_fasta
 src/lib.rs kcount::superkmer::tests::spill_dir_name_parser_validates_strict_format
 src/lib.rs kcount::superkmer::tests::stage1_partition_store_spills_during_ingest_when_budget_exceeded
