@@ -107,6 +107,11 @@ enum Command {
     Structure {
         #[arg(long, value_delimiter = ',', required = true)]
         species: Vec<String>,
+        /// Which per-genome k-mer file format to read from
+        /// `species/<slug>/ksets/` when `counted.json` has no cached sketch
+        /// (`auto`, `kset`, `grk`, or `spss`).
+        #[arg(long, value_enum, default_value_t = MatrixInputFormatArg::Auto)]
+        input_format: MatrixInputFormatArg,
     },
     /// Merge ksets into the species pattern matrix.
     Matrix {
@@ -123,6 +128,13 @@ enum Command {
         /// counted.json (docs/matrix-scaling.md).
         #[arg(long, value_parser = parse_column_blocks)]
         column_blocks: Option<usize>,
+        /// Which per-genome k-mer file format to read from
+        /// `species/<slug>/ksets/` (`auto`, `kset`, `grk`, or `spss`). Under
+        /// `auto`, each genome must have a single format on disk; if two or
+        /// more formats exist for the same genome, the command stops and asks
+        /// for an explicit `--input-format`.
+        #[arg(long, value_enum, default_value_t = MatrixInputFormatArg::Auto, conflicts_with = "disk_sparse")]
+        input_format: MatrixInputFormatArg,
         /// Count and merge one column block at a time, keeping 30 GiB free.
         #[arg(long, conflicts_with = "column_blocks")]
         disk_sparse: bool,
@@ -767,11 +779,17 @@ fn run(cli: Cli) -> Result<()> {
             require_catalog(&layout, k, allow_missing_catalog)?;
             species.iter().try_for_each(|s| count(&layout, s, k))
         }
-        Command::Structure { species } => species.iter().try_for_each(|s| structure(&layout, s)),
+        Command::Structure {
+            species,
+            input_format,
+        } => species
+            .iter()
+            .try_for_each(|s| structure_with(&layout, s, input_format.into())),
         Command::Matrix {
             species,
             min_support,
             column_blocks,
+            input_format,
             disk_sparse,
             block_width,
             allow_missing_catalog,
@@ -782,9 +800,9 @@ fn run(cli: Cli) -> Result<()> {
                     matrix_sparse(&layout, s, min_support, width, allow_missing_catalog)
                 })
             } else {
-                species
-                    .iter()
-                    .try_for_each(|s| matrix_with(&layout, s, min_support, column_blocks))
+                species.iter().try_for_each(|s| {
+                    matrix_with(&layout, s, min_support, column_blocks, input_format.into())
+                })
             }
         }
         Command::Learn {
@@ -1322,8 +1340,16 @@ fn count_with(layout: &Layout, slug: &str, k: usize, catalog: Option<&Catalog>) 
 }
 
 fn structure(layout: &Layout, slug: &str) -> Result<()> {
+    structure_with(layout, slug, grm::species::KmerInputFormat::Auto)
+}
+
+fn structure_with(
+    layout: &Layout,
+    slug: &str,
+    format: grm::species::KmerInputFormat,
+) -> Result<()> {
     let started = std::time::Instant::now();
-    let s = grm::species::structure(layout, slug)?;
+    let s = grm::species::structure_with_format(layout, slug, format)?;
     log_structure(slug, &s, started);
     Ok(())
 }
@@ -1356,7 +1382,13 @@ fn parse_column_blocks(s: &str) -> std::result::Result<usize, String> {
 }
 
 fn matrix(layout: &Layout, slug: &str, min_support: u32) -> Result<()> {
-    matrix_with(layout, slug, min_support, None)
+    matrix_with(
+        layout,
+        slug,
+        min_support,
+        None,
+        grm::species::KmerInputFormat::Auto,
+    )
 }
 
 fn matrix_with(
@@ -1364,9 +1396,11 @@ fn matrix_with(
     slug: &str,
     min_support: u32,
     column_blocks: Option<usize>,
+    format: grm::species::KmerInputFormat,
 ) -> Result<()> {
     let started = std::time::Instant::now();
-    let s = grm::species::build_matrix(layout, slug, min_support, column_blocks)?;
+    let s =
+        grm::species::build_matrix_with_format(layout, slug, min_support, column_blocks, format)?;
     log_matrix(slug, &s, started);
     Ok(())
 }
@@ -1826,6 +1860,25 @@ struct DrugNameRow<'a> {
     class: String,
     #[serde(flatten)]
     resolution: &'a drugs::Resolution,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum MatrixInputFormatArg {
+    Auto,
+    Kset,
+    Grk,
+    Spss,
+}
+
+impl From<MatrixInputFormatArg> for grm::species::KmerInputFormat {
+    fn from(f: MatrixInputFormatArg) -> Self {
+        match f {
+            MatrixInputFormatArg::Auto => Self::Auto,
+            MatrixInputFormatArg::Kset => Self::Kset,
+            MatrixInputFormatArg::Grk => Self::Grk,
+            MatrixInputFormatArg::Spss => Self::Spss,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -3164,9 +3217,62 @@ mod tests {
                 "--column-blocks",
                 "64",
             ][..],
+            &[
+                "grm",
+                "matrix",
+                "--species",
+                "s",
+                "--disk-sparse",
+                "--input-format",
+                "grk",
+            ][..],
+            &[
+                "grm",
+                "matrix",
+                "--species",
+                "s",
+                "--disk-sparse",
+                "--input-format",
+                "spss",
+            ][..],
             &["grm", "pipeline", "--disk-sparse", "--drop-ksets"][..],
         ] {
             assert_eq!(kind(args), Some(ArgumentConflict), "{args:?}");
+        }
+        // `--disk-sparse` alone keeps working alongside `--input-format`'s default.
+        let sparse = parse(&["grm", "matrix", "--species", "s", "--disk-sparse"]).unwrap();
+        let Command::Matrix {
+            disk_sparse,
+            input_format,
+            ..
+        } = sparse.command
+        else {
+            panic!("parsed another command");
+        };
+        assert!(disk_sparse);
+        assert_eq!(input_format, MatrixInputFormatArg::Auto);
+        for (flag, expect) in [
+            ("auto", MatrixInputFormatArg::Auto),
+            ("kset", MatrixInputFormatArg::Kset),
+            ("grk", MatrixInputFormatArg::Grk),
+            ("spss", MatrixInputFormatArg::Spss),
+        ] {
+            let Command::Matrix { input_format, .. } =
+                parse(&["grm", "matrix", "--species", "s", "--input-format", flag])
+                    .unwrap()
+                    .command
+            else {
+                panic!("parsed another command");
+            };
+            assert_eq!(input_format, expect, "matrix {flag}");
+            let Command::Structure { input_format, .. } =
+                parse(&["grm", "structure", "--species", "s", "--input-format", flag])
+                    .unwrap()
+                    .command
+            else {
+                panic!("parsed another command");
+            };
+            assert_eq!(input_format, expect, "structure {flag}");
         }
     }
 
