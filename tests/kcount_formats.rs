@@ -5,10 +5,12 @@
 use grm::dna::KmerSpace;
 use grm::kcount::format::{
     AnyTableReader, DEFAULT_SAMPLE_NAME, GrKsetReader, InputModality, KtabReader, KtabWriteMeta,
+    MAX_COUNT, MAX_PROFILE_POSITIONS_PER_PAYLOAD_BYTE, MAX_PROFILE_RUN, ProfileWriteMeta,
     SequenceProfile, TableFormat, check_output_extension, convert_to_gr, convert_to_ktab,
     convert_to_v1, decode_bucket_counts, decode_bucket_keys, decode_profile_runs,
-    encode_bucket_counts, encode_bucket_keys, read_profile_header, read_profiles,
-    read_profiles_verified, write_gr_kset, write_ktab, write_ktab_from_buckets, write_profiles,
+    encode_bucket_counts, encode_bucket_keys, encode_profile_runs, hex_bytes, read_grk_header,
+    read_ktab_header, read_profile_header, read_profiles, read_profiles_verified, write_gr_kset,
+    write_ktab, write_ktab_from_buckets, write_profiles, write_profiles_with_meta,
 };
 use grm::kcount::key::{KmerKey, KmerSpace128};
 use grm::kset::{self, BUCKET_BITS, BUCKETS, KsetReader};
@@ -520,7 +522,7 @@ fn damaged_files_stress_zero_panics_across_grk_ktab_and_prof() {
 
 // ---------------------------------------------------------------------------
 // 3. Exact 65,535 / 65,536 / u32::MAX counts across BOTH tiered and u16-escape
-//    modes (kills format.rs:383 and :462 planted faults!)
+//    modes (covers encode_bucket_counts and decode_bucket_counts boundaries)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -588,7 +590,8 @@ fn ktab_exact_65535_65536_u32_max_and_both_count_modes() {
 
 // ---------------------------------------------------------------------------
 // 4. Every reader and decoder validation check tested directly & via rehashed
-//    malformed files (kills format.rs:301, :332, :338 and all header checks)
+//    malformed files (covers decode_bucket_keys, BitReader::verify_exhausted,
+//    and all header checks)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -601,14 +604,13 @@ fn rehashed_reader_validation_checks_reject_every_malformed_field() {
     assert!(decode_bucket_keys::<u64>(31, 0, 0, &[0], &mut out64).is_err());
     // Non-empty bucket with empty payload
     assert!(decode_bucket_keys::<u64>(31, 0, 1, &[], &mut out64).is_err());
-    // r > low_bits (format.rs:301): for k=31, low_bits = 52 -> r = 53 must fail!
-    assert!(
-        decode_bucket_keys::<u64>(31, 0, 1, &[53, 0, 0, 0, 0, 0, 0, 0, 0], &mut out64).is_err()
-    );
-    // Decoded key exceeds bucket upper bound max_val (format.rs:332):
+    // r > low_bits in decode_bucket_keys: for k=31, low_bits = 52 -> r = 53 must fail
+    // (7 zero payload bytes hold 54 bits with 2 zero padding bits, so no other fault fires).
+    assert!(decode_bucket_keys::<u64>(31, 0, 1, &[53, 0, 0, 0, 0, 0, 0, 0], &mut out64).is_err());
+    // Decoded key exceeds bucket upper bound max_val in decode_bucket_keys:
     // k = 5 has low_bits = 0, so floor == max_val; gap = 1 (unary 1 = 0b01) exceeds max_val!
     assert!(decode_bucket_keys::<u64>(5, 0, 1, &[0, 0b0000_0001], &mut out64).is_err());
-    // Trailing non-zero padding bits in last byte (format.rs:338):
+    // Trailing non-zero padding bits in last byte (BitReader::verify_exhausted):
     let mut valid_b0 = Vec::new();
     encode_bucket_keys::<u64>(31, 0, &[0, 5, 19], &mut valid_b0);
     out64.clear();
@@ -754,7 +756,7 @@ fn rehashed_reader_validation_checks_reject_every_malformed_field() {
 
 // ---------------------------------------------------------------------------
 // 5. Fixed-size regression test on deterministic synthetic k=31 and k=61 sets
-//    (kills format.rs:237 Golomb-Rice parameter size fault!)
+//    (covers encode_bucket_keys Golomb-Rice parameter choice)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1291,4 +1293,825 @@ fn cli_convert_v1_and_inspect_end_to_end() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Golomb-Rice encoder/decoder edge tests (F04, F06, F08, F09)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn golomb_rice_decoder_and_encoder_edge_checks() {
+    // F04: payload cut 1 bit short inside the last remainder must return a clean
+    // truncation error without underflowing BitReader::bits.
+    // k = 31, r = 8, count = 1, 2 data bytes (16 bits >= min_bits = 9):
+    // q = 8 consumes 9 bits (8 ones + 1 zero), leaving 7 bits for an 8-bit remainder.
+    let mut out64 = Vec::new();
+    let err = decode_bucket_keys::<u64>(31, 0, 1, &[8, 0xff, 0x00], &mut out64).unwrap_err();
+    assert!(
+        err.to_string().contains("truncated Golomb-Rice bitstream"),
+        "unexpected F04 (u64) error: {err}"
+    );
+    // Wide u128 path: k = 61, r = 70, count = 1, 9 data bytes (72 bits >= min_bits = 71):
+    // q = 2 consumes 3 bits (0b011), read_u64(64) consumes 64 bits, leaving 5 bits for 6-bit high remainder.
+    let mut out128 = Vec::new();
+    let err = decode_bucket_keys::<u128>(
+        61,
+        0,
+        1,
+        &[70, 0b0000_0011, 0, 0, 0, 0, 0, 0, 0, 0],
+        &mut out128,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("truncated Golomb-Rice bitstream"),
+        "unexpected F04 (u128) error: {err}"
+    );
+
+    // F06: dense bucket where subtracting (n - 1) from (last - floor) yields
+    // span/n = 2.04 (base_r = 0 -> searches r in 0..=1 -> picks r = 1),
+    // whereas dropping (n - 1) raises span/n to 3.03 (base_r = 1 -> picks r = 2).
+    let dense_keys: Vec<u64> = (0..100u64).map(|i| 6 + 3 * i).collect();
+    let mut enc = Vec::new();
+    encode_bucket_keys(31, 0, &dense_keys, &mut enc);
+    assert_eq!(enc[0], 1, "expected best_r == 1 for dense bucket");
+
+    // Pin exact encoded bytes for r = 1: gap[0] = 6 (1110 + 0 = 5 bits),
+    // followed by 99 gaps of 2 (10 + 0 = 3 bits each) => 302 bits = 38 bytes + 1 header byte.
+    let mut want_bits = Vec::new();
+    want_bits.extend_from_slice(&[1u8, 1, 1, 0, 0]);
+    for _ in 1..100 {
+        want_bits.extend_from_slice(&[1u8, 0, 0]);
+    }
+    assert_eq!(want_bits.len(), 302);
+    let mut want_bytes = vec![1u8];
+    for chunk in want_bits.chunks(8) {
+        let mut byte = 0u8;
+        for (bit_idx, &bit) in chunk.iter().enumerate() {
+            byte |= bit << bit_idx;
+        }
+        want_bytes.push(byte);
+    }
+    assert_eq!(enc.len(), 39);
+    assert_eq!(enc, want_bytes);
+    out64.clear();
+    decode_bucket_keys(31, 0, 100, &enc, &mut out64).unwrap();
+    assert_eq!(out64, dense_keys);
+
+    // F08: bucket coded at r == low_bits + 1 with zero spare-bit error must fail
+    // specifically on the r <= low_bits check.
+    out64.clear();
+    let err =
+        decode_bucket_keys::<u64>(31, 0, 1, &[53, 0, 0, 0, 0, 0, 0, 0], &mut out64).unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds low width"),
+        "unexpected F08 (k=31) error: {err}"
+    );
+    out64.clear();
+    let err = decode_bucket_keys::<u64>(5, 0, 1, &[1, 0], &mut out64).unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds low width"),
+        "unexpected F08 (k=5) error: {err}"
+    );
+
+    // F09: r == 0 with count > 8 * payload_bytes must fail before allocating out.
+    let mut fresh: Vec<u64> = Vec::new();
+    let err = decode_bucket_keys::<u64>(31, 0, 9, &[0, 0], &mut fresh).unwrap_err();
+    assert!(
+        err.to_string().contains("cannot hold"),
+        "unexpected F09 (count=9) error: {err}"
+    );
+    assert_eq!(fresh.capacity(), 0, "F09 must refuse before reserving out");
+
+    let mut fresh_huge: Vec<u64> = Vec::new();
+    let err = decode_bucket_keys::<u64>(31, 0, u32::MAX, &[0, 0], &mut fresh_huge).unwrap_err();
+    assert!(
+        err.to_string().contains("cannot hold"),
+        "unexpected F09 (count=u32::MAX) error: {err}"
+    );
+    assert_eq!(
+        fresh_huge.capacity(),
+        0,
+        "F09 must refuse huge count before reserving out"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 9. Writer and rehashed reader invariants (F17, F21, F22, F24, F26, F28, F31,
+//    plus Finding 22 saturated_counts <= counts_at_cap)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn writer_and_rehashed_header_invariants_for_grk_ktab_and_prof() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // F17: write_ktab must reject saturated_counts > n_kmers with "exceeds n_kmers".
+    let two_cap: Vec<(u64, u32)> = vec![(10, MAX_COUNT), (20, MAX_COUNT)];
+    let err = write_ktab(
+        &dir.path().join("f17.ktab"),
+        "sample",
+        31,
+        InputModality::Reads,
+        1,
+        3,
+        &two_cap,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds n_kmers"),
+        "unexpected F17 error: {err}"
+    );
+
+    // Finding 22: writer must reject saturated_counts > counts at u32::MAX,
+    // and KtabReader::read_all + CLI inspect --verify must reject rehashed files
+    // whose header saturated_counts exceeds decoded counts at u32::MAX.
+    let one_cap: Vec<(u64, u32)> = vec![(10, 5), (20, 6), (30, MAX_COUNT)];
+    for bad_sat in [2u64, 3u64] {
+        let err = write_ktab(
+            &dir.path().join(format!("sat_bad_{bad_sat}.ktab")),
+            "sample",
+            31,
+            InputModality::Reads,
+            1,
+            bad_sat,
+            &one_cap,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds counts at u32::MAX"),
+            "unexpected Finding 22 writer error: {err}"
+        );
+    }
+    let valid_sat_path = dir.path().join("sat_ok.ktab");
+    write_ktab(
+        &valid_sat_path,
+        "sample",
+        31,
+        InputModality::Reads,
+        1,
+        1,
+        &one_cap,
+    )
+    .unwrap();
+    let mut bad_sat_bytes = fs::read(&valid_sat_path).unwrap();
+    bad_sat_bytes[32..40].copy_from_slice(&2u64.to_le_bytes());
+    rehash_slot(&mut bad_sat_bytes, KTAB_DIGEST_START, KTAB_DIGEST_END);
+    let bad_sat_path = dir.path().join("sat_rehashed_bad.ktab");
+    fs::write(&bad_sat_path, &bad_sat_bytes).unwrap();
+    let r_bad_sat = KtabReader::open(&bad_sat_path).unwrap();
+    let err = r_bad_sat.read_all::<u64>().unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("exceeds decoded counts at u32::MAX"),
+        "unexpected Finding 22 read_all error: {err}"
+    );
+    let cli_bad_sat = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            bad_sat_path.to_str().unwrap(),
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !cli_bad_sat.status.success(),
+        "inspect --verify must reject ktab with saturated_counts > counts_at_cap"
+    );
+    assert!(
+        String::from_utf8_lossy(&cli_bad_sat.stderr).contains("exceeds decoded counts at u32::MAX")
+    );
+
+    // F21: rehashed .grk with non-empty bucket 0 and offsets[0] == 1 must fail on open and header read.
+    let f21_path = dir.path().join("f21_base.grk");
+    write_gr_kset(
+        &f21_path,
+        "ok",
+        31,
+        InputModality::Assembly,
+        &[1_000_000u64],
+    )
+    .unwrap();
+    let mut f21_bytes = fs::read(&f21_path).unwrap();
+    let off0_pos = 72 + "ok".len();
+    f21_bytes[off0_pos..off0_pos + 8].copy_from_slice(&1u64.to_le_bytes());
+    rehash_slot(&mut f21_bytes, GRK_DIGEST_START, GRK_DIGEST_END);
+    let f21_bad = dir.path().join("f21_bad.grk");
+    fs::write(&f21_bad, &f21_bytes).unwrap();
+    assert!(
+        GrKsetReader::open(&f21_bad).is_err(),
+        "F21: open must refuse offsets[0] == 1"
+    );
+    assert!(
+        read_grk_header(&f21_bad).is_err(),
+        "F21: read_grk_header must refuse offsets[0] == 1"
+    );
+
+    // F22: rehashed .grk with header n_kmers == sum_counts - 1 must fail on open and header read.
+    let keys10 = sorted_u64_keys(2201, 31, 10);
+    let f22_path = dir.path().join("f22_base.grk");
+    write_gr_kset(&f22_path, "ok", 31, InputModality::Assembly, &keys10).unwrap();
+    let mut f22_bytes = fs::read(&f22_path).unwrap();
+    let reduced_n = (keys10.len() as u64) - 1;
+    f22_bytes[16..24].copy_from_slice(&reduced_n.to_le_bytes());
+    rehash_slot(&mut f22_bytes, GRK_DIGEST_START, GRK_DIGEST_END);
+    let f22_bad = dir.path().join("f22_bad.grk");
+    fs::write(&f22_bad, &f22_bytes).unwrap();
+    assert!(
+        GrKsetReader::open(&f22_bad).is_err(),
+        "F22: open must refuse header n_kmers < sum_counts"
+    );
+    assert!(
+        read_grk_header(&f22_bad).is_err(),
+        "F22: read_grk_header must refuse header n_kmers < sum_counts"
+    );
+
+    // F24: rehashed presence-only .ktab with max_count_observed == 2 must fail on open and header read.
+    let ones5: Vec<(u64, u32)> = keys10[..5].iter().map(|&k| (k, 1)).collect();
+    let f24_path = dir.path().join("f24_base.ktab");
+    write_ktab(&f24_path, "ok", 31, InputModality::Assembly, 1, 0, &ones5).unwrap();
+    let mut f24_bytes = fs::read(&f24_path).unwrap();
+    f24_bytes[20..24].copy_from_slice(&2u32.to_le_bytes());
+    rehash_slot(&mut f24_bytes, KTAB_DIGEST_START, KTAB_DIGEST_END);
+    let f24_bad = dir.path().join("f24_bad.ktab");
+    fs::write(&f24_bad, &f24_bytes).unwrap();
+    assert!(
+        KtabReader::open(&f24_bad).is_err(),
+        "F24: open must refuse presence-only ktab with max_count_observed == 2"
+    );
+    assert!(
+        read_ktab_header(&f24_bad).is_err(),
+        "F24: read_ktab_header must refuse presence-only ktab with max_count_observed == 2"
+    );
+
+    // F26: converting a .ktab with max_count_observed == 2 must set counts_dropped == true
+    // for both convert_to_gr (u64 and u128) and convert_to_v1.
+    let max2_31: Vec<(u64, u32)> = keys10
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| (k, if i == 0 { 2 } else { 1 }))
+        .collect();
+    let tab_max2_31 = dir.path().join("max2_31.ktab");
+    write_ktab(
+        &tab_max2_31,
+        "sample",
+        31,
+        InputModality::Reads,
+        1,
+        0,
+        &max2_31,
+    )
+    .unwrap();
+    let out_gr31 = convert_to_gr(
+        &tab_max2_31,
+        &dir.path().join("max2_31.grk"),
+        "sample",
+        None,
+    )
+    .unwrap();
+    assert!(
+        out_gr31.counts_dropped,
+        "F26: convert_to_gr (k=31) must report counts_dropped=true for max count 2"
+    );
+    let out_v1 = convert_to_v1(&tab_max2_31, &dir.path().join("max2_31.kset"), "sample").unwrap();
+    assert!(
+        out_v1.counts_dropped,
+        "F26: convert_to_v1 must report counts_dropped=true for max count 2"
+    );
+    let keys61 = sorted_u128_keys(2601, 61, 10);
+    let max2_61: Vec<(u128, u32)> = keys61
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| (k, if i == 0 { 2 } else { 1 }))
+        .collect();
+    let tab_max2_61 = dir.path().join("max2_61.ktab");
+    write_ktab(
+        &tab_max2_61,
+        "sample",
+        61,
+        InputModality::Reads,
+        1,
+        0,
+        &max2_61,
+    )
+    .unwrap();
+    let out_gr61 = convert_to_gr(
+        &tab_max2_61,
+        &dir.path().join("max2_61.grk"),
+        "sample",
+        None,
+    )
+    .unwrap();
+    assert!(
+        out_gr61.counts_dropped,
+        "F26: convert_to_gr (k=61) must report counts_dropped=true for max count 2"
+    );
+
+    // F28: 10-byte ULEB128 varints ending in 0x02 or 0x03 must fail with "varint overflow".
+    for last_byte in [0x02u8, 0x03u8] {
+        let payload = [
+            0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, last_byte, 0x00,
+        ];
+        let err = decode_profile_runs(&payload, 1).unwrap_err();
+        assert!(
+            err.to_string().contains("varint overflow"),
+            "F28: last byte {last_byte:#04x} expected varint overflow, got: {err}"
+        );
+    }
+
+    // F31: write_profiles must refuse counts.len() == seq_len + 1.
+    let bad_prof = vec![SequenceProfile {
+        name: "too_many".to_string(),
+        seq_len: 5,
+        counts: vec![1; 6],
+    }];
+    assert!(
+        write_profiles(&dir.path().join("f31.prof.bin"), 31, &bad_prof).is_err(),
+        "F31: write_profiles must refuse counts.len() == seq_len + 1"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 10. Finding 1: SHA-256 verified on open and inspect --sketch; header-only
+//     inspect compares no digest and prints verified: false
+// ---------------------------------------------------------------------------
+
+#[test]
+fn finding_1_sha256_verified_on_open_and_inspect_sketch() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = sorted_u64_keys(1101, 31, 200);
+    let grk_path = dir.path().join("intact.grk");
+    write_gr_kset(&grk_path, "sample", 31, InputModality::Assembly, &keys).unwrap();
+
+    let entries: Vec<(u64, u32)> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| (k, (i % 17 + 1) as u32))
+        .collect();
+    let ktab_path = dir.path().join("intact.ktab");
+    write_ktab(
+        &ktab_path,
+        "sample",
+        31,
+        InputModality::Reads,
+        1,
+        0,
+        &entries,
+    )
+    .unwrap();
+
+    // Flip 1 bit in .grk payload without rehashing.
+    let mut bad_grk_bytes = fs::read(&grk_path).unwrap();
+    let grk_flip_idx = bad_grk_bytes.len() - 3;
+    bad_grk_bytes[grk_flip_idx] ^= 0x01;
+    let bad_grk = dir.path().join("flipped_payload.grk");
+    fs::write(&bad_grk, &bad_grk_bytes).unwrap();
+
+    // Flip 1 bit in .ktab key payload and another in .ktab count payload without rehashing.
+    let ktab_orig = fs::read(&ktab_path).unwrap();
+    let ktab_header_and_tables = 80 + "sample".len() + 2 * (BUCKETS + 1) * 8 + BUCKETS * 4;
+    let mut bad_ktab_key_bytes = ktab_orig.clone();
+    bad_ktab_key_bytes[ktab_header_and_tables + 2] ^= 0x01;
+    let bad_ktab_key = dir.path().join("flipped_key.ktab");
+    fs::write(&bad_ktab_key, &bad_ktab_key_bytes).unwrap();
+
+    let mut bad_ktab_cnt_bytes = ktab_orig.clone();
+    let ktab_last = bad_ktab_cnt_bytes.len() - 1;
+    bad_ktab_cnt_bytes[ktab_last] ^= 0x01;
+    let bad_ktab_cnt = dir.path().join("flipped_cnt.ktab");
+    fs::write(&bad_ktab_cnt, &bad_ktab_cnt_bytes).unwrap();
+
+    // Library open MUST reject all three immediately on SHA-256 mismatch.
+    let err = GrKsetReader::open(&bad_grk).err().unwrap();
+    assert!(err.to_string().contains("SHA-256"), "got: {err}");
+    let err = KtabReader::open(&bad_ktab_key).err().unwrap();
+    assert!(err.to_string().contains("SHA-256"), "got: {err}");
+    let err = KtabReader::open(&bad_ktab_cnt).err().unwrap();
+    assert!(err.to_string().contains("SHA-256"), "got: {err}");
+    assert!(AnyTableReader::open(&bad_grk).is_err());
+    assert!(AnyTableReader::open(&bad_ktab_key).is_err());
+    assert!(AnyTableReader::open(&bad_ktab_cnt).is_err());
+
+    // CLI inspect --sketch MUST reject corrupted .grk and .ktab with SHA-256 error.
+    for bad_path in [&bad_grk, &bad_ktab_key, &bad_ktab_cnt] {
+        let res = grm_bin()
+            .args([
+                "kcount",
+                "inspect",
+                "--input",
+                bad_path.to_str().unwrap(),
+                "--sketch",
+                "8",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !res.status.success(),
+            "inspect --sketch must fail on corrupted {}",
+            bad_path.display()
+        );
+        assert!(
+            String::from_utf8_lossy(&res.stderr).contains("SHA-256"),
+            "expected SHA-256 error in stderr: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    // Header-only read on intact files succeeds with verified: false;
+    // inspect --sketch on intact files also keeps verified: false (only --verify sets true).
+    for intact in [&grk_path, &ktab_path] {
+        let out_hdr = grm_bin()
+            .args(["kcount", "inspect", "--input", intact.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out_hdr.status.success());
+        let j_hdr: serde_json::Value = serde_json::from_slice(&out_hdr.stdout).unwrap();
+        assert_eq!(j_hdr["verified"], false);
+        assert!(j_hdr["sketch_hex"].is_null());
+
+        let out_sk = grm_bin()
+            .args([
+                "kcount",
+                "inspect",
+                "--input",
+                intact.to_str().unwrap(),
+                "--sketch",
+                "8",
+            ])
+            .output()
+            .unwrap();
+        assert!(out_sk.status.success());
+        let j_sk: serde_json::Value = serde_json::from_slice(&out_sk.stdout).unwrap();
+        assert_eq!(j_sk["verified"], false);
+        assert_eq!(j_sk["sketch_hex"].as_array().unwrap().len(), 8);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Finding 2 (bounded .prof.bin RLE runs) and Finding 23 (.prof.bin
+//     modality and saturated_counts header fields)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn finding_2_and_23_profile_rle_bound_and_metadata_headers() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Finding 2: craft exact 107-byte rehashed .prof.bin claiming 2^29 positions
+    // from a 6-byte RLE payload; both library and CLI must refuse before allocating.
+    let n_pos_bomb = 1u64 << 29;
+    let bomb_payload: [u8; 6] = [0x00, 0xff, 0xff, 0xff, 0xff, 0x01];
+    let mut bomb = Vec::with_capacity(107);
+    bomb.extend_from_slice(b"GRMPRF1\0");
+    bomb.push(31); // k
+    bomb.push(0); // modality = unknown
+    bomb.push(0); // flags = 0
+    bomb.push(0); // reserved = 0
+    bomb.extend_from_slice(&0u32.to_le_bytes()); // max_count_observed
+    bomb.extend_from_slice(&1u64.to_le_bytes()); // n_sequences
+    bomb.extend_from_slice(&n_pos_bomb.to_le_bytes()); // total_bases
+    bomb.extend_from_slice(&0u64.to_le_bytes()); // saturated_counts
+    bomb.extend_from_slice(&[0u8; 32]); // digest slot
+    bomb.extend_from_slice(&1u32.to_le_bytes()); // name_len = 1
+    bomb.push(b'x'); // name = "x"
+    bomb.extend_from_slice(&n_pos_bomb.to_le_bytes()); // seq_len
+    bomb.extend_from_slice(&n_pos_bomb.to_le_bytes()); // n_positions
+    bomb.extend_from_slice(&(bomb_payload.len() as u64).to_le_bytes()); // payload_len
+    bomb.extend_from_slice(&bomb_payload);
+    assert_eq!(bomb.len(), 107);
+    rehash_slot(&mut bomb, PROF_DIGEST_START, PROF_DIGEST_END);
+
+    let bomb_path = dir.path().join("bomb_107b.prof.bin");
+    fs::write(&bomb_path, &bomb).unwrap();
+    assert!(
+        read_profiles_verified(&bomb_path).is_err(),
+        "Finding 2: read_profiles_verified must reject 107-byte 2^29-position bomb"
+    );
+    let cli_bomb = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            bomb_path.to_str().unwrap(),
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !cli_bomb.status.success(),
+        "Finding 2: inspect --verify must reject 107-byte 2^29-position bomb"
+    );
+    assert!(decode_profile_runs(&bomb_payload, n_pos_bomb as usize).is_err());
+
+    // Direct run-cap check: single run of MAX_PROFILE_RUN + 1 (257) fits within
+    // 3 * 86 = 258 positions, so it specifically hits the run <= MAX_PROFILE_RUN check.
+    let over_cap_run = [0x00u8, 0x80, 0x02]; // delta = 0, run - 1 = 256 => run = 257
+    let err = decode_profile_runs(&over_cap_run, (MAX_PROFILE_RUN + 1) as usize).unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds maximum"),
+        "expected MAX_PROFILE_RUN refusal, got: {err}"
+    );
+
+    // Valid long constant run of 1,000 positions (> MAX_PROFILE_RUN = 256) splits
+    // cleanly into 4 chunks (256, 256, 256, 232) and round-trips through file I/O.
+    let long_counts = vec![7u32; 1_000];
+    let mut enc = Vec::new();
+    encode_profile_runs(&long_counts, &mut enc);
+    assert_eq!(enc.len(), 12);
+    assert!(1_000u64 <= (enc.len() as u64) * MAX_PROFILE_POSITIONS_PER_PAYLOAD_BYTE);
+    assert_eq!(decode_profile_runs(&enc, 1_000).unwrap(), long_counts);
+    let long_prof = vec![SequenceProfile {
+        name: "long_run".to_string(),
+        seq_len: 1_050,
+        counts: long_counts.clone(),
+    }];
+    let long_path = dir.path().join("long_run.prof.bin");
+    write_profiles(&long_path, 31, &long_prof).unwrap();
+    let (_, got_long) = read_profiles_verified(&long_path).unwrap();
+    assert_eq!(got_long, long_prof);
+
+    // Finding 23: .prof.bin modality and saturated_counts round-trip, CLI reporting,
+    // writer bounds, and rehashed reader validation.
+    let sat_profs = vec![SequenceProfile {
+        name: "read_seq".to_string(),
+        seq_len: 100,
+        counts: vec![1, 5, MAX_COUNT, 2],
+    }];
+    // Writer must refuse saturated_counts > counts at u32::MAX.
+    assert!(
+        write_profiles_with_meta(
+            &dir.path().join("bad_prof_sat.prof.bin"),
+            31,
+            &sat_profs,
+            ProfileWriteMeta {
+                modality: InputModality::Reads,
+                saturated_counts: 2,
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        write_profiles_with_meta(
+            &dir.path().join("bad_prof_nocap.prof.bin"),
+            31,
+            &[SequenceProfile {
+                name: "s".to_string(),
+                seq_len: 20,
+                counts: vec![1, 2, 3],
+            }],
+            ProfileWriteMeta {
+                modality: InputModality::Assembly,
+                saturated_counts: 1,
+            },
+        )
+        .is_err()
+    );
+
+    let meta_path = dir.path().join("meta.prof.bin");
+    write_profiles_with_meta(
+        &meta_path,
+        31,
+        &sat_profs,
+        ProfileWriteMeta {
+            modality: InputModality::Reads,
+            saturated_counts: 1,
+        },
+    )
+    .unwrap();
+    let hdr = read_profile_header(&meta_path).unwrap();
+    assert_eq!(hdr.modality, InputModality::Reads);
+    assert_eq!(hdr.saturated_counts, 1);
+    let (vhdr, vprofs) = read_profiles_verified(&meta_path).unwrap();
+    assert_eq!(vhdr, hdr);
+    assert_eq!(vprofs, sat_profs);
+
+    for verify_flag in [false, true] {
+        let mut args = vec!["kcount", "inspect", "--input", meta_path.to_str().unwrap()];
+        if verify_flag {
+            args.push("--verify");
+        }
+        let out = grm_bin().args(&args).output().unwrap();
+        assert!(out.status.success());
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["modality"], "reads");
+        assert_eq!(j["saturated_counts"], 1);
+        assert_eq!(j["verified"], verify_flag);
+    }
+
+    // Rehashed .prof.bin with saturated_counts = 2 when only 1 count is at u32::MAX
+    // must be refused by read_profiles_verified and CLI inspect --verify.
+    let mut bad_prof_sat = fs::read(&meta_path).unwrap();
+    bad_prof_sat[32..40].copy_from_slice(&2u64.to_le_bytes());
+    rehash_slot(&mut bad_prof_sat, PROF_DIGEST_START, PROF_DIGEST_END);
+    let bad_prof_sat_path = dir.path().join("rehashed_bad_sat.prof.bin");
+    fs::write(&bad_prof_sat_path, &bad_prof_sat).unwrap();
+    let err = read_profiles_verified(&bad_prof_sat_path).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("exceeds decoded counts at u32::MAX"),
+        "unexpected Finding 23 reader error: {err}"
+    );
+    let cli_bad = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            bad_prof_sat_path.to_str().unwrap(),
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(!cli_bad.status.success());
+}
+
+// ---------------------------------------------------------------------------
+// 12. CLI inspect and convert-v1 field precision (M08, M09, M10, M11, M18,
+//     M20, M25)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_inspect_and_convert_v1_field_precision() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // M08: inspect WITHOUT --verify on .prof.bin must report exact non-zero total_bases.
+    let prof_path = dir.path().join("m08.prof.bin");
+    let profs = vec![
+        SequenceProfile {
+            name: "s1".to_string(),
+            seq_len: 100,
+            counts: vec![1, 2, 3],
+        },
+        SequenceProfile {
+            name: "s2".to_string(),
+            seq_len: 45,
+            counts: vec![4, 5],
+        },
+    ];
+    write_profiles(&prof_path, 31, &profs).unwrap();
+    let out_m08 = grm_bin()
+        .args(["kcount", "inspect", "--input", prof_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out_m08.status.success());
+    let j_m08: serde_json::Value = serde_json::from_slice(&out_m08.stdout).unwrap();
+    assert_eq!(j_m08["verified"], false);
+    assert_eq!(j_m08["total_bases"], 145);
+
+    // M09: inspect on empty .grk and empty .kset must report max_count_observed == 0.
+    let empty_grk = dir.path().join("empty.grk");
+    write_gr_kset::<u64>(&empty_grk, "sample", 31, InputModality::Assembly, &[]).unwrap();
+    let empty_kset = dir.path().join("empty.kset");
+    kset::write(&empty_kset, "sample", &KmerSpace::new(31), &[]).unwrap();
+    for p in [&empty_grk, &empty_kset] {
+        let out = grm_bin()
+            .args(["kcount", "inspect", "--input", p.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["n_kmers"], 0);
+        assert_eq!(j["max_count_observed"], 0);
+    }
+
+    // M10 & M20 & M25: bytes_per_kmer exact ratio, keys_sha256 exact digest,
+    // and convert-v1 output_bytes == file metadata length.
+    let keys31 = sorted_u64_keys(1020, 31, 250);
+    let kset_in = dir.path().join("in31.kset");
+    kset::write(&kset_in, "sample", &KmerSpace::new(31), &keys31).unwrap();
+    let grk_out = dir.path().join("out31.grk");
+    let conv_out = grm_bin()
+        .args([
+            "kcount",
+            "convert-v1",
+            "--input",
+            kset_in.to_str().unwrap(),
+            "--out",
+            grk_out.to_str().unwrap(),
+            "--modality",
+            "assembly",
+        ])
+        .output()
+        .unwrap();
+    assert!(conv_out.status.success());
+    let conv_j: serde_json::Value = serde_json::from_slice(&conv_out.stdout).unwrap();
+    let grk_file_len = fs::metadata(&grk_out).unwrap().len();
+    assert!(grk_file_len > 0);
+    assert_eq!(
+        conv_j["output_bytes"].as_u64().unwrap(),
+        grk_file_len,
+        "M25: convert-v1 output_bytes must equal actual file size"
+    );
+
+    let mut sha31 = Sha256Context::new(&SHA256);
+    for &key in &keys31 {
+        sha31.update(&key.to_le_bytes());
+    }
+    let want_sha31 = hex_bytes(sha31.finish().as_ref());
+
+    let insp31 = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            grk_out.to_str().unwrap(),
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(insp31.status.success());
+    let j31: serde_json::Value = serde_json::from_slice(&insp31.stdout).unwrap();
+    let want_bpk = grk_file_len as f64 / keys31.len() as f64;
+    let got_bpk = j31["bytes_per_kmer"].as_f64().unwrap();
+    assert!(
+        (got_bpk - want_bpk).abs() < 1e-9,
+        "M10: bytes_per_kmer got {got_bpk}, expected {want_bpk}"
+    );
+    assert_eq!(
+        j31["keys_sha256"].as_str().unwrap(),
+        want_sha31,
+        "M20: keys_sha256 mismatch at k=31"
+    );
+
+    // Also pin keys_sha256 on wide u128 path (k = 61).
+    let keys61 = sorted_u128_keys(6120, 61, 80);
+    let grk61 = dir.path().join("out61.grk");
+    write_gr_kset(&grk61, "sample", 61, InputModality::Reads, &keys61).unwrap();
+    let mut sha61 = Sha256Context::new(&SHA256);
+    for &key in &keys61 {
+        sha61.update(&key.to_le_bytes());
+    }
+    let want_sha61 = hex_bytes(sha61.finish().as_ref());
+    let insp61 = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            grk61.to_str().unwrap(),
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(insp61.status.success());
+    let j61: serde_json::Value = serde_json::from_slice(&insp61.stdout).unwrap();
+    assert_eq!(j61["keys_sha256"].as_str().unwrap(), want_sha61);
+
+    // M11: inspect --sketch at k = 32 must take u64 path and print exact 16-hex-char values.
+    let keys32 = sorted_u64_keys(3211, 32, 40);
+    let grk32 = dir.path().join("k32.grk");
+    write_gr_kset(&grk32, "sample", 32, InputModality::Assembly, &keys32).unwrap();
+    let insp32 = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            grk32.to_str().unwrap(),
+            "--sketch",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    assert!(insp32.status.success());
+    let j32: serde_json::Value = serde_json::from_slice(&insp32.stdout).unwrap();
+    let want_sketch32: Vec<String> = keys32[..5].iter().map(|v| format!("{v:016x}")).collect();
+    let got_sketch32: Vec<String> = j32["sketch_hex"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(got_sketch32, want_sketch32);
+    assert!(got_sketch32.iter().all(|s| s.len() == 16));
+
+    // M18: CLI inspect --verify must reject a rehashed .ktab whose header
+    // max_count_observed is lower than the actual decoded maximum count.
+    let entries_m18: Vec<(u64, u32)> = vec![(10, 1), (20, 5), (30, 10)];
+    let m18_base = dir.path().join("m18_base.ktab");
+    write_ktab(
+        &m18_base,
+        "sample",
+        31,
+        InputModality::Reads,
+        1,
+        0,
+        &entries_m18,
+    )
+    .unwrap();
+    let mut m18_bytes = fs::read(&m18_base).unwrap();
+    m18_bytes[20..24].copy_from_slice(&5u32.to_le_bytes()); // lower than decoded max 10
+    rehash_slot(&mut m18_bytes, KTAB_DIGEST_START, KTAB_DIGEST_END);
+    let m18_bad = dir.path().join("m18_low_max.ktab");
+    fs::write(&m18_bad, &m18_bytes).unwrap();
+    let insp_m18 = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            m18_bad.to_str().unwrap(),
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !insp_m18.status.success(),
+        "M18: inspect --verify must fail when header max_count_observed < decoded max"
+    );
 }
