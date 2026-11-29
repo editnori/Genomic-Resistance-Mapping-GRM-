@@ -14,8 +14,9 @@
 //! fails closed as `PublicMicOutcome::UnsupportedMeasurement` at call time.
 //!
 //! Table loading requires valid UTF-8, a trailing `\n`, and rejects any data
-//! cell containing an ASCII control byte (`0x00..=0x1F` or `0x7F`) before
-//! trimming (after stripping normal LF or CRLF line endings).
+//! cell containing a control character (`char::is_control`: ASCII
+//! `0x00..=0x1F`, `0x7F`, and Unicode C1 `U+0080..=U+009F`) before trimming
+//! (after stripping normal LF or CRLF line endings).
 
 use crate::bvbrc::AmrRecord;
 use crate::curate::Call;
@@ -288,8 +289,9 @@ impl BreakpointTable {
     /// Duplicate `(species, antibiotic, method, indication)` keys are rejected;
     /// rows differing only in `indication` load and fail closed at call time
     /// when a record matches more than one indication. Any data cell containing
-    /// an ASCII control byte (`0x00..=0x1F` or `0x7F`) is rejected before
-    /// trimming (after normal LF or CRLF line endings are stripped).
+    /// a control character (`char::is_control`: ASCII `0x00..=0x1F`, `0x7F`,
+    /// and Unicode C1 `U+0080..=U+009F`) is rejected before trimming (after
+    /// normal LF or CRLF line endings are stripped).
     pub fn from_bytes_with_vocab(bytes: &[u8], vocab: &Vocabulary) -> Result<Self> {
         let sha256 = sha256_hex(bytes);
         let text = std::str::from_utf8(bytes).context("breakpoint table must be valid UTF-8")?;
@@ -327,8 +329,8 @@ impl BreakpointTable {
             );
             for (&col_name, &cell) in header.iter().zip(&cols) {
                 ensure!(
-                    !cell.bytes().any(|b| b.is_ascii_control()),
-                    "line {line_no}: {col_name} contains a control byte"
+                    !cell.chars().any(char::is_control),
+                    "line {line_no}: {col_name} contains a control character"
                 );
             }
             let field = |name: &str| cols[col_index[name]].trim();
@@ -1669,6 +1671,7 @@ mod tests {
         assert!(write_and_load("valid_crlf.tsv", &valid_crlf).is_ok());
 
         // F11 (b55): mg/dL unit rejected on table load.
+        // Synthetic made-up table values.
         let bad_unit = tsv(&[
             "Species alpha\tdrug-alpha\tsingle\tmic\tmg/dL\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
         ]);
@@ -1676,6 +1679,7 @@ mod tests {
         assert!(write_and_load("bad_unit.tsv", &bad_unit).is_err());
 
         // F17 (b17): two editions under the same authority fail closed.
+        // Synthetic made-up table values.
         let mixed_edition = tsv(&[
             "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
             "Species alpha\tdrug-beta\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv2\t",
@@ -1684,12 +1688,14 @@ mod tests {
         assert!(write_and_load("mixed_edition.tsv", &mixed_edition).is_err());
 
         // F18 (b15): S cut = 1.5 * R cut fails closed.
+        // Synthetic made-up table values.
         let inverted_1_5x = tsv(&[
             "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t3\t2\t\t\tSYNTHETIC\tv1\t",
         ]);
         assert!(BreakpointTable::from_bytes(inverted_1_5x.as_bytes()).is_err());
 
         // F19 (b54): duplicated column name in header fails closed.
+        // Synthetic made-up table values.
         let dup_header = format!(
             "{HEADER}\tnotes\nSpecies alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t\t\n"
         );
@@ -1699,6 +1705,7 @@ mod tests {
         // F21 (b56): leading '+' as cut fails closed.
         // F22 (b59): half an ATU band fails closed for both halves (blank low + set high, set low + blank high).
         // F23 (b03): ratio with three parts (ratio:1:2:3) fails closed.
+        // Synthetic made-up table values.
         for bad_row in [
             "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\tinf\t4\t\t\tSYNTHETIC\tv1\t",
             "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\tinf\t\t\tSYNTHETIC\tv1\t",
@@ -1718,6 +1725,7 @@ mod tests {
         }
 
         // F24 (b02): first_component row loads from file and interprets an a/b record cleanly.
+        // Synthetic made-up table values.
         let first_comp_tsv = tsv(&[
             "Species alpha\tdrug-combo-first\tfirst_component\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
         ]);
@@ -1876,6 +1884,237 @@ mod tests {
             strip_table.interpret_pair("Species alpha", "drug-alpha", &[&etest_platform]),
             Some(PublicMicOutcome::I)
         );
+    }
+
+    #[test]
+    fn method_classification_rules_cover_all_four_steps() {
+        // Synthetic made-up table values.
+        let text = tsv(&[
+            "Species alpha\tdrug-mic\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-broth\tsingle\tbroth_dilution\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-agar\tsingle\tagar_dilution\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-grad\tsingle\tgradient_strip\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+        ]);
+        let table = BreakpointTable::from_bytes(text.as_bytes()).unwrap();
+
+        let s = Some(PublicMicOutcome::S);
+        let ne = Some(PublicMicOutcome::NoEntry);
+        let unsup = Some(PublicMicOutcome::UnsupportedMeasurement);
+        let expected_outcomes = |class: RecordMicMethod| match class {
+            RecordMicMethod::DiskOrUnsupported => [unsup, unsup, unsup, unsup],
+            RecordMicMethod::GradientStrip => [s, ne, ne, s],
+            RecordMicMethod::BrothDilution => [s, s, ne, ne],
+            RecordMicMethod::AgarDilution => [s, ne, s, ne],
+            RecordMicMethod::GenericOrUnspecified => [s, unsup, unsup, unsup],
+        };
+
+        let cases: &[(Option<&str>, Option<&str>, RecordMicMethod)] = &[
+            // Step 1: platform disk words ("disk", "disc", "kirby") refuse first.
+            (
+                Some("disk reader"),
+                Some("broth dilution"),
+                RecordMicMethod::DiskOrUnsupported,
+            ),
+            (
+                Some("DISK READER"),
+                Some("broth dilution"),
+                RecordMicMethod::DiskOrUnsupported,
+            ),
+            (
+                Some("disc dispenser"),
+                Some("broth dilution"),
+                RecordMicMethod::DiskOrUnsupported,
+            ),
+            (
+                Some("DISC DISPENSER"),
+                Some("broth dilution"),
+                RecordMicMethod::DiskOrUnsupported,
+            ),
+            (
+                Some("Kirby-Bauer station"),
+                Some("broth dilution"),
+                RecordMicMethod::DiskOrUnsupported,
+            ),
+            (
+                Some("disk reader"),
+                Some("E-test"),
+                RecordMicMethod::DiskOrUnsupported,
+            ),
+            (
+                Some("disc dispenser"),
+                Some("gradient strip"),
+                RecordMicMethod::DiskOrUnsupported,
+            ),
+            (
+                Some("Kirby station"),
+                Some("etest"),
+                RecordMicMethod::DiskOrUnsupported,
+            ),
+            (
+                Some("disk e-test combo"),
+                Some("broth dilution"),
+                RecordMicMethod::DiskOrUnsupported,
+            ),
+            // Step 1 boundary: "diffusion" in platform alone does not refuse.
+            (
+                Some("diffusion plate"),
+                Some("broth dilution"),
+                RecordMicMethod::BrothDilution,
+            ),
+            (
+                Some("DIFFUSION PLATE"),
+                Some("agar dilution"),
+                RecordMicMethod::AgarDilution,
+            ),
+            // Step 2: gradient strip ("e-test", "etest" in platform; "gradient", "e-test", "etest" in method).
+            (
+                Some("e-test strip"),
+                Some("broth dilution"),
+                RecordMicMethod::GradientStrip,
+            ),
+            (
+                Some("E-TEST STRIP"),
+                Some("broth dilution"),
+                RecordMicMethod::GradientStrip,
+            ),
+            (
+                Some("etest reader"),
+                Some("broth dilution"),
+                RecordMicMethod::GradientStrip,
+            ),
+            (
+                Some("ETEST READER"),
+                Some("agar dilution"),
+                RecordMicMethod::GradientStrip,
+            ),
+            (None, Some("e-test"), RecordMicMethod::GradientStrip),
+            (None, Some("E-TEST"), RecordMicMethod::GradientStrip),
+            (None, Some("etest"), RecordMicMethod::GradientStrip),
+            (None, Some("gradient strip"), RecordMicMethod::GradientStrip),
+            (None, Some("GRADIENT"), RecordMicMethod::GradientStrip),
+            // Step 2 boundary: "gradient" in platform alone does not make a gradient strip.
+            (
+                Some("gradient reader"),
+                Some("broth dilution"),
+                RecordMicMethod::BrothDilution,
+            ),
+            (
+                Some("GRADIENT READER"),
+                Some("agar dilution"),
+                RecordMicMethod::AgarDilution,
+            ),
+            (
+                Some("gradient reader"),
+                None,
+                RecordMicMethod::GenericOrUnspecified,
+            ),
+            // Step 2 precedes Step 3: gradient strip wins over method disk words.
+            (
+                None,
+                Some("E-test diffusion"),
+                RecordMicMethod::GradientStrip,
+            ),
+            (
+                None,
+                Some("gradient disk diffusion"),
+                RecordMicMethod::GradientStrip,
+            ),
+            (
+                Some("e-test"),
+                Some("disk diffusion"),
+                RecordMicMethod::GradientStrip,
+            ),
+            (
+                Some("etest"),
+                Some("kirby disc"),
+                RecordMicMethod::GradientStrip,
+            ),
+            // Step 3: method disk words ("disk", "disc", "kirby", "diffusion") refuse.
+            (None, Some("disk assay"), RecordMicMethod::DiskOrUnsupported),
+            (None, Some("broth disk"), RecordMicMethod::DiskOrUnsupported),
+            (None, Some("DISK ASSAY"), RecordMicMethod::DiskOrUnsupported),
+            (None, Some("broth disc"), RecordMicMethod::DiskOrUnsupported),
+            (None, Some("DISC ASSAY"), RecordMicMethod::DiskOrUnsupported),
+            (
+                None,
+                Some("agar diffusion"),
+                RecordMicMethod::DiskOrUnsupported,
+            ),
+            (None, Some("DIFFUSION"), RecordMicMethod::DiskOrUnsupported),
+            (
+                None,
+                Some("kirby method"),
+                RecordMicMethod::DiskOrUnsupported,
+            ),
+            (None, Some("KIRBY"), RecordMicMethod::DiskOrUnsupported),
+            // Step 4: broth, agar, broth+agar, generic "MIC", None, case, and spacing.
+            (None, Some("broth dilution"), RecordMicMethod::BrothDilution),
+            (
+                None,
+                Some("  BROTH Microdilution  "),
+                RecordMicMethod::BrothDilution,
+            ),
+            (None, Some("agar dilution"), RecordMicMethod::AgarDilution),
+            (
+                None,
+                Some("  AGAR Dilution  "),
+                RecordMicMethod::AgarDilution,
+            ),
+            (
+                None,
+                Some("broth and agar"),
+                RecordMicMethod::GenericOrUnspecified,
+            ),
+            (
+                None,
+                Some("  AGAR or BROTH  "),
+                RecordMicMethod::GenericOrUnspecified,
+            ),
+            (None, Some("MIC"), RecordMicMethod::GenericOrUnspecified),
+            (None, Some("mic"), RecordMicMethod::GenericOrUnspecified),
+            (None, None, RecordMicMethod::GenericOrUnspecified),
+            (
+                Some("  standard reader  "),
+                Some("  broth dilution  "),
+                RecordMicMethod::BrothDilution,
+            ),
+            (
+                None,
+                Some("Bauer method"),
+                RecordMicMethod::GenericOrUnspecified,
+            ),
+        ];
+
+        let drugs = ["drug-mic", "drug-broth", "drug-agar", "drug-grad"];
+        for &(platform, method, expected_class) in cases {
+            let mut rec = amr_rec(Some("1"), None, Some("mg/L"), method);
+            rec.laboratory_typing_platform = platform.map(Into::into);
+            assert_eq!(
+                classify_record_method(&rec),
+                expected_class,
+                "classify_record_method mismatch for platform={platform:?} method={method:?}"
+            );
+            if matches!(expected_class, RecordMicMethod::DiskOrUnsupported) {
+                assert_eq!(
+                    parse_record_mic_exact(&rec),
+                    None,
+                    "expected parse_record_mic_exact refusal for platform={platform:?} method={method:?}"
+                );
+            } else {
+                assert!(
+                    parse_record_mic_exact(&rec).is_some(),
+                    "expected parse_record_mic_exact acceptance for platform={platform:?} method={method:?}"
+                );
+            }
+            for (drug, want) in drugs.iter().zip(expected_outcomes(expected_class)) {
+                rec.antibiotic = (*drug).into();
+                let got = table.interpret_pair("Species alpha", drug, &[&rec]);
+                assert_eq!(
+                    got, want,
+                    "platform={platform:?} method={method:?} drug={drug}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2523,114 +2762,179 @@ mod tests {
             "malformed-table error must name path: {malformed_err}"
         );
 
-        // Every species, drug, and cut value in these tables is made up for tests.
-        // Control bytes (0x00..=0x1F and 0x7F) in any cell are rejected before trimming.
-        let control_cases: [(&str, &str); 15] = [
-            // NUL byte inside species cell (damaged table case 0627).
-            (
-                "species",
-                "Species\0alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t",
-            ),
-            // Edge whitespace control bytes that .trim() would strip.
-            (
-                "species",
-                "Species alpha\x0b\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t",
-            ),
-            (
-                "formulation",
-                "Species alpha\tdrug-alpha\t\x0bsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t",
-            ),
-            (
-                "antibiotic",
-                "Species alpha\tdrug-alpha\x0b\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t",
-            ),
-            (
-                "s_le_mg_l",
-                "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t\x0c1\t4\t\t\tSYNTHETIC\tv1\t",
-            ),
-            (
-                "units",
-                "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\x0c\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t",
-            ),
-            (
-                "species",
-                "Species\ralpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t",
-            ),
-            // Non-NUL low control bytes.
-            (
-                "antibiotic",
-                "Species alpha\tdrug-\x01alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t",
-            ),
-            (
-                "authority",
-                "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTH\x1fETIC\tv1\t",
-            ),
-            // DEL (0x7F).
-            (
-                "species",
-                "Species alpha\x7f\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t",
-            ),
-            // Control bytes inside the dropped `notes` column (column 13).
-            (
-                "notes",
-                "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\tnote\0tail",
-            ),
-            (
-                "notes",
-                "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t\x0b",
-            ),
-            (
-                "notes",
-                "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t\x0c",
-            ),
-            (
-                "notes",
-                "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t\x01",
-            ),
-            (
-                "notes",
-                "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\tnote\x7f",
-            ),
+        // Synthetic made-up table values.
+        // Exhaustively reject all 31 single-cell ASCII control codes (0x00..=0x1F and 0x7F
+        // excluding tab and LF) and all 32 Unicode C1 control codes (U+0080..=U+009F,
+        // including U+0085 NEL) across all 13 columns on both data row 1 (line 2) and
+        // data row 2 (line 3), at start, inner, and end positions before trimming.
+        let base_rows: [[&str; 13]; 2] = [
+            [
+                "Species alpha",
+                "drug-alpha",
+                "single",
+                "mic",
+                "mg/L",
+                "systemic",
+                "10",
+                "40",
+                "20",
+                "20",
+                "SYNTHETIC",
+                "v1",
+                "note alpha",
+            ],
+            [
+                "Species beta",
+                "drug-beta",
+                "single",
+                "broth_dilution",
+                "\u{00b5}g/mL",
+                "systemic",
+                "10",
+                "40",
+                "20",
+                "20",
+                "SYNTHETIC",
+                "v1",
+                "note beta",
+            ],
         ];
-        // Every species, drug, and cut value in these synthetic tables is made up for tests.
-        for (expected_col, bad_row) in control_cases {
-            let text = tsv(&[bad_row]);
-            let err = BreakpointTable::from_bytes(text.as_bytes()).unwrap_err();
-            let msg = err.to_string();
-            assert!(
-                msg.contains("line 2") && msg.contains(expected_col),
-                "expected line 2 and {expected_col} in control-byte error for {bad_row:?}, got: {msg}"
-            );
+        let render_two_rows = |rows: &[Vec<String>; 2]| -> String {
+            let first = rows[0].join("\t");
+            let second = rows[1].join("\t");
+            tsv(&[&first, &second])
+        };
+        let clean_rows: [Vec<String>; 2] = [
+            base_rows[0].iter().map(|s| (*s).to_string()).collect(),
+            base_rows[1].iter().map(|s| (*s).to_string()).collect(),
+        ];
+        let clean_table =
+            BreakpointTable::from_bytes(render_two_rows(&clean_rows).as_bytes()).unwrap();
+        assert_eq!(clean_table.entries().len(), 2);
+
+        let control_chars: Vec<char> = (0x00u8..=0x1Fu8)
+            .filter(|&b| b != b'\t' && b != b'\n')
+            .chain(std::iter::once(0x7Fu8))
+            .map(char::from)
+            .chain('\u{0080}'..='\u{009F}')
+            .collect();
+        assert_eq!(control_chars.len(), 63);
+
+        for (row_idx, expected_line) in [(0usize, "line 2"), (1usize, "line 3")] {
+            for (col_idx, &col_name) in REQUIRED_COLUMNS.iter().enumerate() {
+                let base_cell = base_rows[row_idx][col_idx];
+                let split_at = base_cell.chars().next().map_or(0, char::len_utf8);
+                let (head, tail) = base_cell.split_at(split_at);
+                for &ctrl in &control_chars {
+                    let placements: [(&str, String); 3] = [
+                        ("start", format!("{ctrl}{base_cell}")),
+                        ("inner", format!("{head}{ctrl}{tail}")),
+                        ("end", format!("{base_cell}{ctrl}")),
+                    ];
+                    for (place, injected) in placements {
+                        let mut mutated = clean_rows.clone();
+                        mutated[row_idx][col_idx] = injected;
+                        let candidate = render_two_rows(&mutated);
+                        // A single trailing CR at the end of column 12 (notes) before LF is a
+                        // valid CRLF line ending; verify it loads cleanly and reject double CR.
+                        if col_idx == 12 && place == "end" && ctrl == '\r' {
+                            let crlf_row_table =
+                                BreakpointTable::from_bytes(candidate.as_bytes()).unwrap();
+                            assert_eq!(crlf_row_table.entries(), clean_table.entries());
+                            let mut double_cr = clean_rows.clone();
+                            double_cr[row_idx][col_idx] = format!("{base_cell}\r\r");
+                            let err =
+                                BreakpointTable::from_bytes(render_two_rows(&double_cr).as_bytes())
+                                    .unwrap_err();
+                            let msg = err.to_string();
+                            assert!(
+                                msg.contains(expected_line)
+                                    && msg.contains(col_name)
+                                    && msg.contains("control character"),
+                                "expected {expected_line}, {col_name}, and control character for double-CR, got: {msg}"
+                            );
+                            continue;
+                        }
+                        let err = BreakpointTable::from_bytes(candidate.as_bytes()).unwrap_err();
+                        let msg = err.to_string();
+                        assert!(
+                            msg.contains(expected_line)
+                                && msg.contains(col_name)
+                                && msg.contains("control character"),
+                            "expected {expected_line}, {col_name}, and control character for U+{:04X} at {place}, got: {msg}",
+                            ctrl as u32
+                        );
+                    }
+                    // Control-only notes cell (including whitespace controls that .trim() would
+                    // empty out) must also be rejected on both data rows.
+                    if col_idx == 12 {
+                        let mut only_ctrl = clean_rows.clone();
+                        only_ctrl[row_idx][col_idx] = if ctrl == '\r' {
+                            "\r\r".to_string()
+                        } else {
+                            ctrl.to_string()
+                        };
+                        let err =
+                            BreakpointTable::from_bytes(render_two_rows(&only_ctrl).as_bytes())
+                                .unwrap_err();
+                        let msg = err.to_string();
+                        assert!(
+                            msg.contains(expected_line)
+                                && msg.contains("notes")
+                                && msg.contains("control character"),
+                            "expected {expected_line}, notes, and control character for control-only U+{:04X}, got: {msg}",
+                            ctrl as u32
+                        );
+                    }
+                }
+            }
         }
 
-        // Every species, drug, and cut value in this table is made up for tests.
-        // Double CR before LF on a data row leaves a stray CR in the notes cell and stops.
-        let double_cr_row = format!(
-            "{HEADER}\nSpecies alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\tnote\r\r\n"
-        );
-        let double_cr_err = BreakpointTable::from_bytes(double_cr_row.as_bytes()).unwrap_err();
-        let double_cr_msg = double_cr_err.to_string();
-        assert!(
-            double_cr_msg.contains("line 2") && double_cr_msg.contains("notes"),
-            "expected line 2 and notes in double-CR error, got: {double_cr_msg}"
-        );
-
-        // Every species, drug, and cut value in this synthetic table is made up for tests.
-        // Control-byte load error through from_file_with_vocab names path, line, and column.
+        // Synthetic made-up table values.
+        // Control-character load errors through from_file_with_vocab name path, line, and column
+        // on both row 1 (ASCII NUL) and row 2 (Unicode C1 controls U+0085 NEL and U+0080).
+        let mut nul_first_row = clean_rows.clone();
+        nul_first_row[0][0] = "Species\0alpha".to_string();
         let nul_path = dir.path().join("nul_species_table.tsv");
-        let nul_tsv = tsv(&[control_cases[0].1]);
-        std::fs::write(&nul_path, &nul_tsv).unwrap();
+        std::fs::write(&nul_path, render_two_rows(&nul_first_row)).unwrap();
         let nul_err = BreakpointTable::from_file_with_vocab(&nul_path, &vocab).unwrap_err();
         assert!(
             nul_err
                 .to_string()
                 .contains(&nul_path.display().to_string()),
-            "control-byte file error must name path: {nul_err}"
+            "control-character file error must name path: {nul_err}"
         );
         let full_chain = format!("{nul_err:#}");
         assert!(
-            full_chain.contains("line 2") && full_chain.contains("species"),
-            "control-byte error chain must name line and column: {full_chain}"
+            full_chain.contains("line 2")
+                && full_chain.contains("species")
+                && full_chain.contains("control character"),
+            "control-character error chain must name line and column: {full_chain}"
         );
+
+        for (file_name, bad_species) in [
+            (
+                "c1_nel_second_row_table.tsv",
+                "\u{0085}Species beta\u{0085}",
+            ),
+            ("c1_pad_second_row_table.tsv", "Species\u{0080}beta"),
+        ] {
+            let mut c1_second_row = clean_rows.clone();
+            c1_second_row[1][0] = bad_species.to_string();
+            let c1_path = dir.path().join(file_name);
+            std::fs::write(&c1_path, render_two_rows(&c1_second_row)).unwrap();
+            let c1_err = BreakpointTable::from_file_with_vocab(&c1_path, &vocab).unwrap_err();
+            assert!(
+                c1_err.to_string().contains(&c1_path.display().to_string()),
+                "C1 control file error must name path: {c1_err}"
+            );
+            let c1_chain = format!("{c1_err:#}");
+            assert!(
+                c1_chain.contains("line 3")
+                    && c1_chain.contains("species")
+                    && c1_chain.contains("control character"),
+                "C1 control error chain must name line 3 and species: {c1_chain}"
+            );
+        }
     }
 }

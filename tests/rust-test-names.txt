@@ -184,6 +184,7 @@ src/lib.rs breakpoints::tests::double_mg_l_precision_preserves_etest_half_diluti
 src/lib.rs breakpoints::tests::generic_mic_and_broth_agar_records_match_mic_only_rows
 src/lib.rs breakpoints::tests::measurement_field_rejects_noncanonical_operators_and_discordant_values
 src/lib.rs breakpoints::tests::measurement_only_spaced_ops_pair_second_value_and_censor_operators
+src/lib.rs breakpoints::tests::method_classification_rules_cover_all_four_steps
 src/lib.rs breakpoints::tests::method_override_merges_indications_tightens_methods_ratio_overflow_and_unicode_units
 src/lib.rs breakpoints::tests::method_platform_and_gradient_strip_rules_fail_closed
 src/lib.rs breakpoints::tests::method_specific_agar_etest_gradient_and_indication_case_rules

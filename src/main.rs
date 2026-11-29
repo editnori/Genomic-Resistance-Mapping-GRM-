@@ -2843,17 +2843,14 @@ mod tests {
         );
 
         // Invalid TSV (duplicate key) fails closed.
-        // Every species, drug, and cut value in this table is made up for tests.
         let bad_path = dir_b.path().join("bad_bp.tsv");
-        std::fs::write(
-            &bad_path,
-            concat!(
-                "species\tantibiotic\tformulation\tmethod\tunits\tindication\ts_le_mg_l\tr_gt_mg_l\tatu_lo_mg_l\tatu_hi_mg_l\tauthority\tedition\tnotes\n",
-                "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t8\t\t\tSYNTHETIC\tv1\t\n",
-                "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t8\t\t\tSYNTHETIC\tv1\t\n",
-            ),
-        )
-        .unwrap();
+        // Synthetic made-up table values.
+        let bad_tsv = concat!(
+            "species\tantibiotic\tformulation\tmethod\tunits\tindication\ts_le_mg_l\tr_gt_mg_l\tatu_lo_mg_l\tatu_hi_mg_l\tauthority\tedition\tnotes\n",
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t8\t\t\tSYNTHETIC\tv1\t\n",
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t8\t\t\tSYNTHETIC\tv1\t\n",
+        );
+        std::fs::write(&bad_path, bad_tsv).unwrap();
         assert!(
             run_curate_with(
                 &layout_b,
