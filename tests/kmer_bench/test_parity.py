@@ -119,7 +119,7 @@ def _write_synthetic_grm_matrix(matrix_dir: pathlib.Path, ref_mat, genome_names)
     (matrix_dir / "matrix.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
 
-class ParityReferenceTests(unittest.TestCase):
+class ParityReferenceTests(common.GuardedTestCase):
     def test_fnv1a64_matches_published_vectors_and_little_endian_u64(self):
         # Exact reference vectors from src/fnv.rs:41-49.
         vectors = (

@@ -1,8 +1,10 @@
 """Wiring and hygiene tests for tests/kmer_bench and scripts/kmer-bench."""
 
 import ast
-import importlib
+from dataclasses import dataclass
+import pathlib
 import re
+import tempfile
 from typing import Any, List, Mapping, Optional, Sequence, Tuple
 import unittest
 
@@ -12,17 +14,41 @@ parity = common.load_module("parity")
 runners = common.load_module("runners")
 generate_golden = common.load_module("generate_golden")
 
-# Character-class patterns cover every archive-assigned registry prefix without holding literal prefixes:
-# assembly (2), run/archive families (15), BioSample (4 + EG), and all 5 BioProject prefixes.
-_REGISTRY_PREFIX_BODY = r"(?:GC[AF]_|[SED]R[RXSPA]|SAM(?:E[AG]?|[ND])|PRJ(?:NA|E[AB]|D[AB]))"
-_P1_RE = re.compile(r"(?<![A-Za-z0-9_])" + _REGISTRY_PREFIX_BODY + r"(?:\d|\{)")
-_P2_RE = re.compile(r"(?<![A-Za-z0-9_])" + _REGISTRY_PREFIX_BODY + r"%")
-_P3_RAW_RE = re.compile(r"""(['"])""" + _REGISTRY_PREFIX_BODY + r"""\1""")
-_EXACT_PREFIX_RE = re.compile(_REGISTRY_PREFIX_BODY)
-_BOUNDARY_PREFIX_RE = re.compile(r"(?<![A-Za-z0-9_])" + _REGISTRY_PREFIX_BODY + r"(?![A-Za-z0-9_])")
-_BARE_ASM_PREFIX_RE = re.compile(r"(?<![A-Za-z0-9_])GC[AF]_")
-_RUNTIME_REGISTRY_RE = re.compile(r"(?<![A-Za-z0-9_])" + _REGISTRY_PREFIX_BODY + r"\d+")
-_RUNTIME_STANDIN_RE = re.compile(r"(?<![A-Za-z0-9_])(?:GCZ_|ZRR|SAM[NED]Z|PRJ[NED]Z)\d+")
+
+@dataclass(frozen=True)
+class _StaticPatterns:
+    p1_re: re.Pattern
+    p2_re: re.Pattern
+    p3_raw_re: re.Pattern
+    exact_prefix_re: re.Pattern
+    boundary_prefix_re: re.Pattern
+    bare_asm_prefix_re: Optional[re.Pattern]
+
+
+def _build_static_patterns(
+    prefix_body: str,
+    bare_asm_body: Optional[str] = None,
+) -> _StaticPatterns:
+    return _StaticPatterns(
+        p1_re=re.compile(r"(?<![A-Za-z0-9_])" + prefix_body + r"(?:\d|\{)"),
+        p2_re=re.compile(r"(?<![A-Za-z0-9_])" + prefix_body + r"%"),
+        p3_raw_re=re.compile(r"""(['"])""" + prefix_body + r"""\1"""),
+        exact_prefix_re=re.compile(prefix_body),
+        boundary_prefix_re=re.compile(r"(?<![A-Za-z0-9_])" + prefix_body + r"(?![A-Za-z0-9_])"),
+        bare_asm_prefix_re=(
+            re.compile(r"(?<![A-Za-z0-9_])" + bare_asm_body) if bare_asm_body is not None else None
+        ),
+    )
+
+
+_REGISTRY_STATIC_PATTERNS = _build_static_patterns(
+    common.REGISTRY_PREFIX_BODY,
+    bare_asm_body=r"GC[AF]_",
+)
+_STANDIN_STATIC_PATTERNS = _build_static_patterns(
+    common.STANDIN_PREFIX_BODY,
+    bare_asm_body=r"GCZ_",
+)
 
 
 def _from_codes(*codes: int) -> str:
@@ -40,7 +66,7 @@ def _const_str(node: ast.AST) -> Optional[str]:
             elif (
                 isinstance(item, ast.FormattedValue)
                 and isinstance(item.value, ast.Constant)
-                and isinstance(item.value, str)
+                and isinstance(item.value.value, str)
             ):
                 parts.append(item.value.value)
             elif isinstance(item, ast.FormattedValue):
@@ -55,7 +81,13 @@ def _flatten_add_operands(node: ast.AST) -> List[ast.AST]:
     return [node]
 
 
-def _check_piece_sequence(pieces: Sequence[Optional[str]], hits: List[str], tag: str) -> None:
+def _check_piece_sequence(
+    pieces: Sequence[Optional[str]],
+    hits: List[str],
+    tag: str,
+    *,
+    patterns: _StaticPatterns = _REGISTRY_STATIC_PATTERNS,
+) -> None:
     run: List[str] = []
 
     def _flush() -> None:
@@ -67,17 +99,17 @@ def _check_piece_sequence(pieces: Sequence[Optional[str]], hits: List[str], tag:
             for j in range(i + 2, min(n, i + 4) + 1):
                 window = run[i:j]
                 joined = "".join(window)
-                if _EXACT_PREFIX_RE.fullmatch(joined):
+                if patterns.exact_prefix_re.fullmatch(joined):
                     hits.append(f"{tag}:exact")
                     continue
-                if _P1_RE.search(joined):
+                if patterns.p1_re.search(joined):
                     hits.append(f"{tag}:p1")
                     continue
-                if _P2_RE.search(joined):
+                if patterns.p2_re.search(joined):
                     hits.append(f"{tag}:p2")
                     continue
                 boundaries = [sum(len(p) for p in window[:k]) for k in range(1, len(window))]
-                for m in _BOUNDARY_PREFIX_RE.finditer(joined):
+                for m in patterns.boundary_prefix_re.finditer(joined):
                     if any(m.start() < b < m.end() for b in boundaries):
                         hits.append(f"{tag}:join")
                         break
@@ -91,34 +123,21 @@ def _check_piece_sequence(pieces: Sequence[Optional[str]], hits: List[str], tag:
     _flush()
 
 
-def _walk_json_strings(obj: Any) -> List[str]:
-    out: List[str] = []
-
-    def _visit(val: Any) -> None:
-        if isinstance(val, str):
-            out.append(val)
-        elif isinstance(val, Mapping):
-            for k, v in val.items():
-                _visit(str(k))
-                _visit(v)
-        elif isinstance(val, (list, tuple)):
-            for item in val:
-                _visit(item)
-
-    _visit(obj)
-    return out
-
-
-def _scan_source_for_registry_prefixes(text: str, *, suffix: str = ".py") -> List[str]:
-    """Scans source text (P1..P4) for any archive-assigned registry prefix."""
+def _scan_source_for_registry_prefixes(
+    text: str,
+    *,
+    suffix: str = ".py",
+    patterns: _StaticPatterns = _REGISTRY_STATIC_PATTERNS,
+) -> List[str]:
+    """Scans source or data text (P1..P4) for any prefix matching `patterns`."""
     hits: List[str] = []
-    if _P1_RE.search(text):
+    if patterns.p1_re.search(text):
         hits.append("P1")
-    if _BARE_ASM_PREFIX_RE.search(text):
+    if patterns.bare_asm_prefix_re is not None and patterns.bare_asm_prefix_re.search(text):
         hits.append("P1_asm")
-    if _P2_RE.search(text):
+    if patterns.p2_re.search(text):
         hits.append("P2")
-    if _P3_RAW_RE.search(text):
+    if patterns.p3_raw_re.search(text):
         hits.append("P3_raw")
 
     if suffix == ".py":
@@ -126,11 +145,11 @@ def _scan_source_for_registry_prefixes(text: str, *, suffix: str = ".py") -> Lis
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 s = node.value
-                if _EXACT_PREFIX_RE.fullmatch(s):
+                if patterns.exact_prefix_re.fullmatch(s):
                     hits.append(f"P3:{node.lineno}")
-                if _P1_RE.search(s):
+                if patterns.p1_re.search(s):
                     hits.append(f"P1_ast:{node.lineno}")
-                if _P2_RE.search(s):
+                if patterns.p2_re.search(s):
                     hits.append(f"P2_ast:{node.lineno}")
             elif isinstance(node, ast.JoinedStr):
                 f_pieces: List[Optional[str]] = []
@@ -145,33 +164,53 @@ def _scan_source_for_registry_prefixes(text: str, *, suffix: str = ".py") -> Lis
                         f_pieces.append(item.value.value)
                     else:
                         f_pieces.append("{}")
-                _check_piece_sequence(f_pieces, hits, f"P4_fstr:{node.lineno}")
+                _check_piece_sequence(f_pieces, hits, f"P4_fstr:{node.lineno}", patterns=patterns)
             elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
                 ops = _flatten_add_operands(node)
-                _check_piece_sequence([_const_str(op) for op in ops], hits, f"P4_add:{node.lineno}")
+                _check_piece_sequence(
+                    [_const_str(op) for op in ops],
+                    hits,
+                    f"P4_add:{node.lineno}",
+                    patterns=patterns,
+                )
             elif isinstance(node, (ast.Tuple, ast.List)):
-                _check_piece_sequence([_const_str(el) for el in node.elts], hits, f"P4_seq:{node.lineno}")
+                _check_piece_sequence(
+                    [_const_str(el) for el in node.elts],
+                    hits,
+                    f"P4_seq:{node.lineno}",
+                    patterns=patterns,
+                )
             elif isinstance(node, ast.Call):
-                _check_piece_sequence([_const_str(arg) for arg in node.args], hits, f"P4_args:{node.lineno}")
+                _check_piece_sequence(
+                    [_const_str(arg) for arg in node.args],
+                    hits,
+                    f"P4_args:{node.lineno}",
+                    patterns=patterns,
+                )
     elif suffix == ".json":
         data = runners.loads_strict_json(text)
 
         def _visit_json(val: Any) -> None:
             if isinstance(val, str):
-                if _EXACT_PREFIX_RE.fullmatch(val):
+                if patterns.exact_prefix_re.fullmatch(val):
                     hits.append("P3_json")
-                if _P1_RE.search(val):
+                if patterns.p1_re.search(val):
                     hits.append("P1_json")
-                if _P2_RE.search(val):
+                if patterns.p2_re.search(val):
                     hits.append("P2_json")
-                if _BARE_ASM_PREFIX_RE.search(val):
+                if patterns.bare_asm_prefix_re is not None and patterns.bare_asm_prefix_re.search(val):
                     hits.append("P1_asm_json")
             elif isinstance(val, Mapping):
                 for k, v in val.items():
                     _visit_json(str(k))
                     _visit_json(v)
             elif isinstance(val, list):
-                _check_piece_sequence([el if isinstance(el, str) else None for el in val], hits, "P4_json")
+                _check_piece_sequence(
+                    [el if isinstance(el, str) else None for el in val],
+                    hits,
+                    "P4_json",
+                    patterns=patterns,
+                )
                 for item in val:
                     _visit_json(item)
 
@@ -180,34 +219,93 @@ def _scan_source_for_registry_prefixes(text: str, *, suffix: str = ".py") -> Lis
     return hits
 
 
-def _discover_scanner_tests() -> List[Tuple[str, str, str]]:
-    """Finds every test method in sibling test modules that invokes a leak scanner."""
-    scanner_names = frozenset({
-        "scan_for_leaks",
-        "scan_json_for_leaks",
-        "scan_tsv_for_leaks",
-        "scan_markdown_for_leaks",
-    })
-    found: List[Tuple[str, str, str]] = []
-    suite_dir = common.ROOT / common.SUITE
-    for path in sorted(suite_dir.glob("test_*.py")):
-        if path.name == "test_wiring.py":
+def _iter_suite_files(suite_dir: pathlib.Path) -> List[pathlib.Path]:
+    """Returns every non-bytecode file under suite_dir at any depth, sorted deterministically."""
+    files: List[pathlib.Path] = []
+    for path in sorted(suite_dir.rglob("*")):
+        if not path.is_file():
             continue
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        for node in tree.body:
-            if not isinstance(node, ast.ClassDef):
-                continue
-            for item in node.body:
-                if not isinstance(item, ast.FunctionDef) or not item.name.startswith("test_"):
-                    continue
-                uses_scanner = any(
-                    (isinstance(sub, ast.Attribute) and sub.attr in scanner_names)
-                    or (isinstance(sub, ast.Name) and sub.id in scanner_names)
-                    for sub in ast.walk(item)
-                )
-                if uses_scanner:
-                    found.append((f"tests.kmer_bench.{path.stem}", node.name, item.name))
-    return found
+        rel_parts = path.relative_to(suite_dir).parts
+        if "__pycache__" in rel_parts:
+            continue
+        if path.suffix.lower() in (".pyc", ".pyo"):
+            continue
+        files.append(path)
+    return files
+
+
+def _read_text_file(path: pathlib.Path) -> str:
+    """Reads a file as UTF-8, falling back to latin-1 for non-UTF-8 files."""
+    raw = path.read_bytes()
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return raw.decode("latin-1")
+
+
+def _scan_directory(
+    root_dir: pathlib.Path,
+    *,
+    patterns: _StaticPatterns = _REGISTRY_STATIC_PATTERNS,
+) -> Tuple[List[str], List[Tuple[str, List[str]]]]:
+    """Recursively scans every non-bytecode file under root_dir for matching prefix forms."""
+    scanned: List[str] = []
+    findings: List[Tuple[str, List[str]]] = []
+    for path in _iter_suite_files(root_dir):
+        rel = path.relative_to(root_dir).as_posix()
+        scanned.append(rel)
+        text = _read_text_file(path)
+        hits = _scan_source_for_registry_prefixes(
+            text,
+            suffix=path.suffix.lower(),
+            patterns=patterns,
+        )
+        if hits:
+            findings.append((rel, hits))
+    return scanned, findings
+
+
+def _flatten_suite(suite: unittest.TestSuite) -> List[unittest.TestCase]:
+    cases: List[unittest.TestCase] = []
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            cases.extend(_flatten_suite(item))
+        else:
+            cases.append(item)
+    return cases
+
+
+def _discover_sibling_tests() -> List[unittest.TestCase]:
+    """Discovers every non-wiring TestCase under tests/kmer_bench/ in deterministic order."""
+    loader = unittest.TestLoader()
+    discovered = loader.discover(
+        start_dir=str(common.ROOT / common.SUITE),
+        top_level_dir=str(common.ROOT),
+    )
+    excluded_modules = {"tests.kmer_bench.test_wiring", __name__}
+    siblings = [
+        case
+        for case in _flatten_suite(discovered)
+        if case.__class__.__module__ not in excluded_modules
+    ]
+    siblings.sort(key=lambda c: c.id())
+    return siblings
+
+
+def _run_cases_under_guard(
+    cases: Sequence[unittest.TestCase],
+    guard: common.ScannerGuard,
+) -> unittest.TestResult:
+    """Runs each TestCase while recording its context on `guard`."""
+    res = unittest.TestResult()
+    for case in cases:
+        prev_ctx = guard.set_context(case.id())
+        try:
+            case.run(res)
+        finally:
+            guard.set_context(prev_ctx)
+            guard.observed_tests.add(case.id())
+    return res
 
 
 def suite_count() -> int:
@@ -215,7 +313,7 @@ def suite_count() -> int:
     return loader.discover(start_dir=str(common.ROOT / common.SUITE), top_level_dir=str(common.ROOT)).countTestCases()
 
 
-class Wiring(unittest.TestCase):
+class Wiring(common.GuardedTestCase):
     def test_in_the_python_job(self):
         text = common.WORKFLOW.read_text(encoding="utf-8")
         job = text.split("\n  python:\n", 1)[1].split("\n    steps:", 1)[0]
@@ -285,12 +383,9 @@ class Wiring(unittest.TestCase):
                 self.assertNotIn("unittest." + "skip", text, rel)
 
     def test_no_registry_accession_prefixes_in_test_suite(self):
-        # Ruling 90 Finding 1: complete static scan (P1..P4 across all .py and .json files) covering
-        # all 2 assembly, 15 run/archive, 4 BioSample, and 5 BioProject prefixes, paired with a
-        # dynamic runtime check over every string handed to scan_for_leaks / scan_json_for_leaks.
-
-        # 1. Self-check static P1..P4 and runtime matcher against all 26 registry prefixes built
-        #    from ASCII codes (never passed to runners.scan_for_leaks / scan_json_for_leaks).
+        # Ruling 94 Findings 1 & 3 + recursive static scan:
+        # 1. Self-check static P1..P4 against all 26 registry prefixes built from ASCII codes on
+        #    digit-free forms ONLY (zero registry prefix + digit strings constructed anywhere).
         asm_base = _from_codes(71, 67)
         sam_base = _from_codes(83, 65, 77)
         prj_base = _from_codes(80, 82, 74)
@@ -302,21 +397,22 @@ class Wiring(unittest.TestCase):
         )
         self.assertEqual(len(all_registry_prefixes), 26)
         for pfx in all_registry_prefixes:
-            p1_digit = f'x = "{pfx}000123456"\n'
-            p1_brace = f'x = f"{pfx}{{i}}"\n'
-            p1_comment = f"# {pfx}000123456\n"
-            p2_pct = f'x = "{pfx}%08d"\n'
-            p2_comment = f"# {pfx}%08d\n"
+            p1_brace = f'x = f"{pfx}{{x}}"\n'
+            p1_brace_comment = f"# {pfx}{{x}}\n"
+            p2_pct = f'x = "{pfx}%d"\n'
+            p2_comment = f"# {pfx}%d\n"
             p3_lit = f'x = "{pfx}"\n'
             p3_comment = f'# "{pfx}"\n'
             p4_add = f'x = "{pfx[:2]}" + "{pfx[2:]}"\n'
             p4_seq = f'x = "".join(("{pfx[:2]}", "{pfx[2:]}"))\n'
             p4_fstr = f'x = f"{{\'{pfx[:2]}\'}}{{\'{pfx[2:]}\'}}"\n'
-            p_json = f'{{"tag": "{pfx}000123456"}}\n'
+            p_json_lit = f'{{"tag": "{pfx}"}}\n'
+            p_json_brace = f'{{"tag": "{pfx}{{x}}"}}\n'
+            p_json_parts = f'{{"parts": ["{pfx[:2]}", "{pfx[2:]}"]}}\n'
+            p_tsv_brace = f"col\t{pfx}{{x}}\n"
             for form_name, snippet, sfx in (
-                ("P1_digit", p1_digit, ".py"),
                 ("P1_brace", p1_brace, ".py"),
-                ("P1_comment", p1_comment, ".py"),
+                ("P1_brace_comment", p1_brace_comment, ".py"),
                 ("P2_pct", p2_pct, ".py"),
                 ("P2_comment", p2_comment, ".py"),
                 ("P3_lit", p3_lit, ".py"),
@@ -324,95 +420,256 @@ class Wiring(unittest.TestCase):
                 ("P4_add", p4_add, ".py"),
                 ("P4_seq", p4_seq, ".py"),
                 ("P4_fstr", p4_fstr, ".py"),
-                ("JSON", p_json, ".json"),
+                ("JSON_lit", p_json_lit, ".json"),
+                ("JSON_brace", p_json_brace, ".json"),
+                ("JSON_parts", p_json_parts, ".json"),
+                ("TSV_brace", p_tsv_brace, ".tsv"),
             ):
                 self.assertTrue(
                     _scan_source_for_registry_prefixes(snippet, suffix=sfx),
                     f"static scan missed {form_name} for prefix family",
                 )
-            self.assertIsNotNone(_RUNTIME_REGISTRY_RE.search(f"id {pfx}123456"))
+            self.assertIsNotNone(_REGISTRY_STATIC_PATTERNS.exact_prefix_re.fullmatch(pfx))
 
-        # Confirm stand-in non-registry prefixes do not false-positive in P1..P4 or runtime matcher.
-        for standin in (
+        # Confirm stand-in non-registry prefixes do not false-positive in registry static or runtime matchers.
+        standin_prefixes = (
             asm_base + _from_codes(90, 95),
             _from_codes(90, 82, 82),
             sam_base + _from_codes(78, 90),
             prj_base + _from_codes(78, 90),
-        ):
+        )
+        for standin in standin_prefixes:
             self.assertEqual(_scan_source_for_registry_prefixes(f'x = "{standin}000123456"\n'), [])
             self.assertEqual(_scan_source_for_registry_prefixes(f'x = "{standin}"\n'), [])
             self.assertEqual(
                 _scan_source_for_registry_prefixes(f'x = "{standin[:2]}" + "{standin[2:]}"\n'),
                 [],
             )
-            self.assertIsNone(_RUNTIME_REGISTRY_RE.search(f"id {standin}123456"))
+            self.assertIsNone(common.RUNTIME_REGISTRY_RE.search(f"id {standin}123456"))
 
-        # 2. Static scan of every .py and .json file under tests/kmer_bench/ (including this file).
+        # 2. Recursive static scan of EVERY non-bytecode file under tests/kmer_bench/ at any depth.
         suite_dir = common.ROOT / common.SUITE
-        checked_files = sorted(suite_dir.glob("*.py")) + sorted(suite_dir.glob("*.json"))
-        self.assertGreaterEqual(len(checked_files), 6)
-        for path in checked_files:
-            text = path.read_text(encoding="utf-8")
-            rel = path.relative_to(common.ROOT).as_posix()
+        scanned, findings = _scan_directory(suite_dir, patterns=_REGISTRY_STATIC_PATTERNS)
+        self.assertGreaterEqual(len(scanned), 7)
+        for rel, hits in findings:
             with self.subTest(static_file=rel):
-                self.assertEqual(
-                    _scan_source_for_registry_prefixes(text, suffix=path.suffix),
-                    [],
-                    f"registry prefix pattern found in {rel}",
-                )
+                self.assertEqual(hits, [], f"registry prefix pattern found in {rel}")
+        self.assertEqual(findings, [])
 
-        # 3. Dynamic runtime check: wrap runners.scan_for_leaks and runners.scan_json_for_leaks
-        #    while running every scanner-calling test method in sibling test modules plus golden JSON.
-        discovered = _discover_scanner_tests()
-        self.assertGreaterEqual(len(discovered), 5)
+        # 3. Dynamic runtime check across ALL non-wiring sibling tests plus golden_grm.json under the
+        #    suite-wide scanner guard (runs any sibling tests not already observed in this process,
+        #    so running test_wiring.py alone still covers every test in parity, runners, synthetic).
+        guard = common.get_suite_scanner_guard()
+        sibling_cases = _discover_sibling_tests()
+        self.assertGreaterEqual(len(sibling_cases), 60)
 
-        runtime_hits: List[Tuple[str, str]] = []
-        counters = {"strings": 0, "standins": 0}
-        active_test = ["<init>"]
-
-        orig_scan = runners.scan_for_leaks
-        orig_scan_json = runners.scan_json_for_leaks
-
-        def _inspect_str(value: str, fn_name: str) -> None:
-            counters["strings"] += 1
-            if _RUNTIME_REGISTRY_RE.search(value):
-                runtime_hits.append((active_test[0], fn_name))
-            if _RUNTIME_STANDIN_RE.search(value):
-                counters["standins"] += 1
-
-        def _wrapped_scan(text: str, *args: Any, **kwargs: Any):
-            if isinstance(text, str):
-                _inspect_str(text, "scan_for_leaks")
-            return orig_scan(text, *args, **kwargs)
-
-        def _wrapped_scan_json(obj: Any, *args: Any, **kwargs: Any):
-            for s in _walk_json_strings(obj):
-                _inspect_str(s, "scan_json_for_leaks")
-            return orig_scan_json(obj, *args, **kwargs)
-
-        runners.scan_for_leaks = _wrapped_scan
-        runners.scan_json_for_leaks = _wrapped_scan_json
-        res = unittest.TestResult()
+        prev_ctx = guard.set_context("golden_grm.json")
         try:
-            active_test[0] = "golden_grm.json"
-            runners.scan_json_for_leaks(runners.loads_strict_json(common.GOLDEN_GRM.read_text(encoding="utf-8")))
-            for mod_name, cls_name, method_name in discovered:
-                mod = importlib.import_module(mod_name)
-                cls = getattr(mod, cls_name)
-                active_test[0] = f"{mod_name}.{cls_name}.{method_name}"
-                cls(method_name).run(res)
+            runners.scan_json_for_leaks(
+                runners.loads_strict_json(common.GOLDEN_GRM.read_text(encoding="utf-8"))
+            )
         finally:
-            runners.scan_for_leaks = orig_scan
-            runners.scan_json_for_leaks = orig_scan_json
+            guard.set_context(prev_ctx)
+
+        unobserved = [case for case in sibling_cases if case.id() not in guard.observed_tests]
+        res = _run_cases_under_guard(unobserved, guard)
 
         self.assertEqual(
-            runtime_hits,
+            guard.hits,
             [],
-            f"registry accession shape handed to leak scanner at runtime: {runtime_hits[:5]}",
+            f"registry accession shape handed to leak scanner at runtime: {guard.hits[:5]}",
         )
-        self.assertTrue(res.wasSuccessful(), f"wrapped scanner tests failed: {res.failures + res.errors}")
-        self.assertGreater(counters["strings"], 0)
-        self.assertGreaterEqual(counters["standins"], 40)
+        self.assertTrue(res.wasSuccessful(), f"wrapped sibling tests failed: {res.failures + res.errors}")
+        missing_after = [case.id() for case in sibling_cases if case.id() not in guard.observed_tests]
+        self.assertEqual(missing_after, [], f"sibling tests not observed under scanner guard: {missing_after[:5]}")
+        self.assertGreater(guard.strings_checked, 0)
+        self.assertGreater(guard.scan_calls, 0)
+        self.assertGreater(guard.scan_json_calls, 0)
+        self.assertGreaterEqual(guard.standin_hits, 40)
+
+    def test_scanner_guard_records_and_raises_on_standin_shapes(self):
+        # Ruling 94 Finding 2 (kills W20 and wrapper removal): verify the active suite guard wraps
+        # BOTH scan_for_leaks and scan_json_for_leaks, and run the exact same ScannerGuard wrap
+        # with the stand-in matcher on stand-in shapes (zero registry shapes built).
+        self.assertEqual(
+            common.ScannerGuard().pattern.pattern,
+            common.RUNTIME_REGISTRY_RE.pattern,
+        )
+        self.assertEqual(
+            common.RUNTIME_REGISTRY_RE.pattern,
+            common.build_runtime_accession_re(common.REGISTRY_PREFIX_BODY).pattern,
+        )
+
+        suite_guard = common.get_suite_scanner_guard()
+        self.assertEqual(suite_guard.pattern.pattern, common.RUNTIME_REGISTRY_RE.pattern)
+        scan_before = suite_guard.scan_calls
+        json_before = suite_guard.scan_json_calls
+        self.assertEqual(runners.scan_for_leaks("clean synthetic probe"), [])
+        self.assertEqual(runners.scan_json_for_leaks({"probe": "clean"}), [])
+        self.assertGreater(suite_guard.scan_calls, scan_before)
+        self.assertGreater(suite_guard.scan_json_calls, json_before)
+        self.assertEqual(suite_guard.hits, [])
+
+        asm_standin = "".join(("GC", "Z_", "000123456"))
+        run_standin = "".join(("Z", "RR", "123456"))
+        sam_standin = "".join(("SAM", "NZ", "00123456"))
+        prj_standin = "".join(("PRJ", "NZ", "0123456"))
+
+        # 1. Direct scan_for_leaks, indirect _sanitize_stderr_tail, and _run_cases_under_guard.
+        with common.scanner_guard_scope(
+            runners,
+            pattern=common.RUNTIME_STANDIN_RE,
+            standin_pattern=None,
+        ) as guard:
+            guard.set_context("standin_direct")
+            self.assertEqual(runners.scan_for_leaks("clean line"), [])
+            self.assertEqual(guard.hits, [])
+
+            with self.assertRaises(AssertionError) as cm_direct:
+                runners.scan_for_leaks(f"asm {asm_standin} here")
+            self.assertEqual(len(guard.hits), 1)
+            self.assertEqual(guard.hits[0], ("standin_direct", "scan_for_leaks"))
+            self.assertNotIn(asm_standin, str(cm_direct.exception))
+
+            with self.assertRaises(AssertionError) as cm_stderr:
+                runners._sanitize_stderr_tail(
+                    f"stderr line with {run_standin}",
+                    common.ROOT,
+                    common.ROOT,
+                )
+            self.assertEqual(len(guard.hits), 2)
+            self.assertEqual(guard.hits[1], ("standin_direct", "scan_for_leaks"))
+            self.assertNotIn(run_standin, str(cm_stderr.exception))
+
+            class _StandinProbeCase(unittest.TestCase):
+                def test_probe(self_inner):
+                    runners._sanitize_stderr_tail(
+                        f"nested call with {run_standin}",
+                        common.ROOT,
+                        common.ROOT,
+                    )
+
+            probe_case = _StandinProbeCase("test_probe")
+            probe_res = _run_cases_under_guard([probe_case], guard)
+            self.assertFalse(probe_res.wasSuccessful())
+            self.assertEqual(len(guard.hits), 3)
+            self.assertEqual(guard.hits[2], (probe_case.id(), "scan_for_leaks"))
+            self.assertIn(probe_case.id(), guard.observed_tests)
+
+        # 2. Wrapped scan_json_for_leaks catches nested JSON values AND JSON keys directly.
+        with common.scanner_guard_scope(
+            runners,
+            pattern=common.RUNTIME_STANDIN_RE,
+            standin_pattern=None,
+        ) as guard:
+            guard.set_context("standin_json")
+            self.assertEqual(runners.scan_json_for_leaks({"nested": ["clean"]}), [])
+            self.assertEqual(guard.hits, [])
+            self.assertEqual(guard.scan_json_calls, 1)
+
+            with self.assertRaises(AssertionError) as cm_json_val:
+                runners.scan_json_for_leaks({"outer": [{"inner": f"sample {sam_standin}"}]})
+            self.assertEqual(len(guard.hits), 1)
+            self.assertEqual(guard.hits[0], ("standin_json", "scan_json_for_leaks"))
+            self.assertEqual(guard.scan_json_calls, 2)
+            self.assertNotIn(sam_standin, str(cm_json_val.exception))
+
+            with self.assertRaises(AssertionError) as cm_json_key:
+                runners.scan_json_for_leaks({prj_standin: "clean"})
+            self.assertEqual(len(guard.hits), 2)
+            self.assertEqual(guard.hits[1], ("standin_json", "scan_json_for_leaks"))
+            self.assertEqual(guard.scan_json_calls, 3)
+            self.assertNotIn(prj_standin, str(cm_json_key.exception))
+
+        # 3. Digit-length, version suffix, and negative boundary checks on stand-in prefixes only.
+        for standin in (
+            "".join(("GC", "Z_")),
+            "".join(("Z", "RR")),
+            "".join(("SAM", "NZ")),
+            "".join(("PRJ", "NZ")),
+        ):
+            for n_digits in (6, 7, 9):
+                digits = "1" * n_digits
+                self.assertIsNotNone(common.RUNTIME_STANDIN_RE.search(f"id {standin}{digits}"))
+                self.assertIsNotNone(common.RUNTIME_STANDIN_RE.search(f"id {standin}{digits}.1"))
+            for bad_prefix in ("X", "_", "9"):
+                self.assertIsNone(common.RUNTIME_STANDIN_RE.search(f"{bad_prefix}{standin}123456"))
+            self.assertIsNone(common.RUNTIME_STANDIN_RE.search(f"id {standin}abc"))
+
+        self.assertEqual(suite_guard.hits, [])
+
+    def test_static_scan_walks_all_text_files_recursively(self):
+        # Ruling 94 Finding 3 + recursive scan (kills reverting rglob back to top-level *.py/*.json):
+        # verify digit forms, version suffixes, negative boundary controls, and recursive text-file
+        # walking across arbitrary depths and extensions using stand-in prefixes only.
+        standins = (
+            "".join(("GC", "Z_")),
+            "".join(("Z", "RR")),
+            "".join(("SAM", "NZ")),
+            "".join(("PRJ", "NZ")),
+        )
+        for standin in standins:
+            for n_digits in (6, 7, 9):
+                digits = "2" * n_digits
+                for form_name, snippet, sfx in (
+                    ("py_digit", f'x = "{standin}{digits}"\n', ".py"),
+                    ("py_ver", f'x = "{standin}{digits}.1"\n', ".py"),
+                    ("py_comment", f"# {standin}{digits}\n", ".py"),
+                    ("json_digit", f'{{"tag": "{standin}{digits}"}}\n', ".json"),
+                    ("tsv_digit", f"sample\t{standin}{digits}\n", ".tsv"),
+                    ("txt_ver", f"entry {standin}{digits}.1\n", ".txt"),
+                ):
+                    with self.subTest(standin=standin, n_digits=n_digits, form=form_name):
+                        self.assertTrue(
+                            _scan_source_for_registry_prefixes(
+                                snippet,
+                                suffix=sfx,
+                                patterns=_STANDIN_STATIC_PATTERNS,
+                            )
+                        )
+            for bad_prefix in ("X", "_", "9"):
+                self.assertEqual(
+                    _scan_source_for_registry_prefixes(
+                        f'x = "{bad_prefix}{standin}123456"\n',
+                        suffix=".py",
+                        patterns=_STANDIN_STATIC_PATTERNS,
+                    ),
+                    [],
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "top.tsv").write_text(
+                f"col1\t{''.join(('SAM', 'NZ', '00123456'))}\n",
+                encoding="utf-8",
+            )
+            (root / "data").mkdir()
+            (root / "data" / "nested.json").write_text(
+                f'{{"run": "{"".join(("Z", "RR", "00123456"))}"}}\n',
+                encoding="utf-8",
+            )
+            (root / "deep" / "sub").mkdir(parents=True)
+            (root / "deep" / "sub" / "notes.txt").write_text(
+                f"assembly {''.join(('GC', 'Z_', '000123456'))}.1\n",
+                encoding="utf-8",
+            )
+            (root / "clean.py").write_text('TAG = "syn_g0001"\n', encoding="utf-8")
+            (root / "__pycache__").mkdir()
+            (root / "__pycache__" / "cached.pyc").write_bytes(
+                "".join(("GC", "Z_", "000123456")).encode("ascii")
+            )
+
+            scanned, standin_findings = _scan_directory(root, patterns=_STANDIN_STATIC_PATTERNS)
+            self.assertEqual(
+                scanned,
+                ["clean.py", "data/nested.json", "deep/sub/notes.txt", "top.tsv"],
+            )
+            self.assertEqual(
+                {rel for rel, _ in standin_findings},
+                {"top.tsv", "data/nested.json", "deep/sub/notes.txt"},
+            )
+            _, reg_findings = _scan_directory(root, patterns=_REGISTRY_STATIC_PATTERNS)
+            self.assertEqual(reg_findings, [])
 
     def test_all_json_reads_refuse_nonfinite_constants(self):
         # Ruling 90 Finding 9: every json.load/json.loads call in scripts/kmer-bench/ must pass a

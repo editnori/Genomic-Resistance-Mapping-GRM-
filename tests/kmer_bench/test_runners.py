@@ -117,7 +117,7 @@ def _write_grm_unitig_build_dir(build_dir: pathlib.Path, sets, genome_names, k: 
     )
 
 
-class RunnersAndCliTests(unittest.TestCase):
+class RunnersAndCliTests(common.GuardedTestCase):
     def _make_cohort(self, root: pathlib.Path, **overrides):
         params = dict(
             seed=17,

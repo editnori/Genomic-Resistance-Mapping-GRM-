@@ -25,7 +25,7 @@ def _tree_hashes(root: pathlib.Path):
     return out
 
 
-class SyntheticCohortTests(unittest.TestCase):
+class SyntheticCohortTests(common.GuardedTestCase):
     def _small_spec(self, **overrides):
         params = dict(
             seed=42,
