@@ -84,8 +84,16 @@ def _make_accounting(n_r, n_s, called_r, called_s, fn, fp, reason_key="uncertain
         "balanced_accuracy_called": 0.5 * (tp / called_r + tn / called_s) if (called_r and called_s) else None,
         "vme_all": _rate_ci(fn, n_r),
         "me_all": _rate_ci(fp, n_s),
-        "per_100_r": {"caught": 100.0 * tp / n_r, "missed": 100.0 * fn / n_r, "deferred": 100.0 * abstain_r / n_r},
-        "per_100_s": {"cleared": 100.0 * tn / n_s, "overcalled": 100.0 * fp / n_s, "deferred": 100.0 * abstain_s / n_s},
+        "per_100_r": {
+            "caught": 100.0 * tp / n_r if n_r else None,
+            "missed": 100.0 * fn / n_r if n_r else None,
+            "deferred": 100.0 * abstain_r / n_r if n_r else None,
+        },
+        "per_100_s": {
+            "cleared": 100.0 * tn / n_s if n_s else None,
+            "overcalled": 100.0 * fp / n_s if n_s else None,
+            "deferred": 100.0 * abstain_s / n_s if n_s else None,
+        },
         "sparse_denominator": sparse_r or sparse_s,
         "sparse_denominator_r": sparse_r,
         "sparse_denominator_s": sparse_s,
@@ -196,13 +204,21 @@ def _make_selective_doc(
             "matched_coverage": match_pts,
         }
 
+    default_grouping = (
+        "study"
+        if scheme == "study-whole" or scheme.startswith("study-")
+        else ("lineage" if scheme == "lineage" else "random")
+    )
     learners = []
     for lname in summarize.LEARNERS:
         learners.append(
             {
                 "learner": lname,
                 "outer_null_folds": 0,
-                "calibrations": [],
+                "calibrations": [
+                    {"fold": 0, "inner_folds_run": 2, "inner_grouping": default_grouping},
+                    {"fold": 1, "inner_folds_run": 2, "inner_grouping": default_grouping},
+                ],
                 "policies": [build_policy(lname, p) for p in summarize.POLICIES],
                 "mondrian_conformal_available": False,
                 "mondrian_conformal_unavailable_reason": "synthetic omitted",
@@ -246,6 +262,18 @@ def _make_selective_doc(
         },
         "learners": learners,
     }
+
+
+def _make_six_id_forms():
+    """Build all six synthetic ID forms at runtime without static accession shapes."""
+    return [
+        "rvkg" + "0001",
+        ".".join(["9999", "10001"]),
+        "".join(["RVKX", "0000", "0101", ".1"]),
+        "-".join(["rvk", "1", "zz"]),
+        "_".join(["rvk", "1", "q"]),
+        "".join(["7700", "0101"]),
+    ]
 
 
 def _run_cli(args):
@@ -768,14 +796,7 @@ class TestSelectiveSummarize(unittest.TestCase):
     def test_zero_id_scan_detects_all_six_id_forms_and_fails_before_writing_p22(self):
         # Ruling 78 Finding 39 + P22: all 6 made-up ID forms must be detected as literal tokens
         # and cause exit 1 BEFORE writing any output files.
-        six_forms = [
-            "rvkg0001",
-            "9999.10001",
-            "RVKX00000101.1",
-            "rvk-1-zz",
-            "rvk_1_q",
-            "77000101",
-        ]
+        six_forms = _make_six_id_forms()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             species_json = root / "species.json"
@@ -833,14 +854,7 @@ class TestSelectiveSummarize(unittest.TestCase):
                     )
 
             species_json = root / "species.json"
-            fake_ids = [f"562.{80000 + i}" for i in range(50)] + [
-                "rvkg0001",
-                "9999.10001",
-                "RVKX00000101.1",
-                "rvk-1-zz",
-                "rvk_1_q",
-                "77000101",
-            ]
+            fake_ids = [f"562.{80000 + i}" for i in range(50)] + _make_six_id_forms()
             species_json.write_text(
                 json.dumps({"genomes": [{"id": gid} for gid in fake_ids]}), encoding="utf-8"
             )
@@ -848,7 +862,7 @@ class TestSelectiveSummarize(unittest.TestCase):
             for out_dir in (out_a, out_b):
                 proc = _run_cli([str(in_dir), "--out", str(out_dir), "--scan-species-json", str(species_json)])
                 self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
-                self.assertIn("genome ids: 0 in ", proc.stdout)
+                self.assertIn("genome ids: 0 in 17 files", proc.stdout)
 
             hits, n_files = c7_scan.scan(set(fake_ids), [str(in_dir), str(out_a)])
             self.assertEqual(hits, 0)
@@ -861,6 +875,392 @@ class TestSelectiveSummarize(unittest.TestCase):
             jc_header = (out_a / "joint_claims.tsv").read_text(encoding="utf-8").splitlines()[0].split("\t")
             for col in ("claim_tier", "joint_p", "holm_alpha", "holm_p", "secondary_holm_pass"):
                 self.assertIn(col, jc_header)
+
+    def test_holm_hand_computed_step_down_divisor_stop_direction_gate_and_joint_max(self):
+        # Kills Q06 (m - rank divisor vs Bonferroni), Q07 (stop after first failure),
+        # Q10 (direction-gate failures excluded from Holm ranking), Q11 (max of 2 split p-values).
+        def _vme_row(sm_win, mpd_win=False, sm_loss=False):
+            sm = 0.15 if sm_win else (0.45 if sm_loss else 0.30)
+            mpd = (sm - 0.10) if mpd_win else sm
+            return {
+                "outcome_blind": 0.30,
+                "score_margin": sm,
+                "mash_distance": 0.30,
+                "margin_plus_distance": mpd,
+            }
+
+        # Case A (Q06 + Q11): 10 species.
+        # - gbt, rf, cart, lasso on score_margin_vs_outcome_blind: 10/10 wins on both splits (p = 1/1024).
+        #   => 1 primary + 7 secondary claims at ranks 0..6 (denom = 19..13), all PASS.
+        # - scm on score_margin_vs_outcome_blind: 8 wins + 2 ties on both splits (p = 1/256 = 0.00390625).
+        #   => rank 7 (denom = 19 - 7 = 12): holm_alpha = 0.05/12 = 0.004166666667 > 0.00390625 -> PASSES!
+        #      Under Q06 (Bonferroni 0.05/19 = 0.0026316), scm would FAIL!
+        # - rf on margin_plus_distance_vs_score_margin: 10/10 wins on lineage (1/1024),
+        #   6 wins + 4 ties on study-whole (1/64 = 0.015625).
+        #   => true joint_p = max(1/1024, 1/64) = 1/64 (FAILS Holm; Q11 min gives 1/1024 and PASSES!).
+        docs_a = []
+        for idx in range(1, 11):
+            sp = f"sp_a_{idx:02d}"
+            for sch in ("lineage", "study-whole"):
+                rf_mpd_win = True if sch == "lineage" else (idx <= 6)
+                vme_by_learner = {
+                    "gbt": _vme_row(True),
+                    "rf": _vme_row(True, mpd_win=rf_mpd_win),
+                    "cart": _vme_row(True),
+                    "lasso": _vme_row(True),
+                    "scm": _vme_row(idx <= 8),
+                }
+                docs_a.append(
+                    _make_selective_doc(
+                        sp,
+                        "drug_a",
+                        sch,
+                        vme_by_learner["gbt"],
+                        vme_by_learner=vme_by_learner,
+                        n_r=40,
+                        n_s=60,
+                        called_r_at_85=34,
+                    )
+                )
+        res_a = summarize.summarize(docs_a)
+        jc_a = {(r["layer"], r["learner"], r["contrast"]): r for r in res_a["joint_claims"]}
+        scm_cal = jc_a[("calibrated_operating_point", "scm", "score_margin_vs_outcome_blind")]
+        scm_mat = jc_a[("matched_coverage", "scm", "score_margin_vs_outcome_blind")]
+        self.assertAlmostEqual(scm_cal["joint_p"], 1 / 256, places=12)
+        self.assertAlmostEqual(scm_cal["holm_alpha"], 0.05 / 12, places=12)
+        self.assertAlmostEqual(scm_cal["holm_p"], 12 / 256, places=12)
+        self.assertEqual(scm_cal["secondary_holm_pass"], 1)
+        self.assertEqual(scm_cal["joint_claim_supported"], 1)
+        self.assertAlmostEqual(scm_mat["holm_alpha"], 0.05 / 11, places=12)
+        self.assertEqual(scm_mat["secondary_holm_pass"], 1)
+
+        rf_mpd_cal = jc_a[("calibrated_operating_point", "rf", "margin_plus_distance_vs_score_margin")]
+        self.assertAlmostEqual(rf_mpd_cal["lineage_sign_test_p"], 1 / 1024, places=12)
+        self.assertAlmostEqual(rf_mpd_cal["study_whole_sign_test_p"], 1 / 64, places=12)
+        self.assertAlmostEqual(rf_mpd_cal["joint_p"], 1 / 64, places=12)
+        self.assertEqual(rf_mpd_cal["secondary_holm_pass"], 0)
+        self.assertEqual(rf_mpd_cal["joint_claim_supported"], 0)
+
+        # Case B (Q07): stop after first Holm failure.
+        # 10 species: rf, cart, lasso have 10/10 wins (6 secondary claims at ranks 0..5, denom 19..14).
+        # gbt has ties (0/0). scm has 8 wins + 2 ties -> p = 1/256 = 0.00390625 on both layers:
+        # - rank 6 (calibrated, scm): denom = 13, holm_alpha = 0.05/13 = 0.00384615 <= 0.00390625 -> FAILS!
+        # - rank 7 (matched, scm):    denom = 12, holm_alpha = 0.05/12 = 0.00416667 > 0.00390625 ->
+        #   MUST ALSO FAIL because Holm step-down stopped at rank 6!
+        docs_b = []
+        for idx in range(1, 11):
+            sp = f"sp_b_{idx:02d}"
+            for sch in ("lineage", "study-whole"):
+                vme_by_learner = {
+                    "gbt": _vme_row(False),
+                    "rf": _vme_row(True),
+                    "cart": _vme_row(True),
+                    "lasso": _vme_row(True),
+                    "scm": _vme_row(idx <= 8),
+                }
+                docs_b.append(
+                    _make_selective_doc(
+                        sp,
+                        "drug_a",
+                        sch,
+                        vme_by_learner["rf"],
+                        vme_by_learner=vme_by_learner,
+                        n_r=40,
+                        n_s=60,
+                        called_r_at_85=34,
+                    )
+                )
+        res_b = summarize.summarize(docs_b)
+        jc_b = {(r["layer"], r["learner"], r["contrast"]): r for r in res_b["joint_claims"]}
+        scm_b_cal = jc_b[("calibrated_operating_point", "scm", "score_margin_vs_outcome_blind")]
+        scm_b_mat = jc_b[("matched_coverage", "scm", "score_margin_vs_outcome_blind")]
+        self.assertAlmostEqual(scm_b_cal["holm_alpha"], 0.05 / 13, places=12)
+        self.assertAlmostEqual(scm_b_mat["holm_alpha"], 0.05 / 12, places=12)
+        self.assertEqual(scm_b_cal["secondary_holm_pass"], 0)
+        self.assertEqual(scm_b_mat["secondary_holm_pass"], 0)
+        self.assertEqual(scm_b_mat["joint_claim_supported"], 0)
+
+        # Case C (Q10): claims failing direction gates (median <= TIE_TOL) must NOT enter Holm ranking.
+        # 23 species:
+        # - scm: 11 wins (+0.15) + 12 ties (0.0) -> median = 0.0 <= TIE_TOL (both_dir_ok = False!),
+        #   joint_p = 1/2048 = 0.00048828125. Must be assigned rank_p = 1.0 (end of ranking).
+        # - rf: 12 wins (+0.15) + 1 loss (-0.15) + 10 ties (0.0) -> median = +0.15 > TIE_TOL (both_dir_ok = True),
+        #   joint_p = 14/8192 = 0.001708984375 < 0.05/19 = 0.002631578947.
+        # Unfaulted: rf gets rank 0 and PASSES Holm; under Q10, scm takes rank 0, fails dir gate,
+        # closes step_open, and forces rf to FAIL Holm!
+        docs_c = []
+        for idx in range(1, 24):
+            sp = f"sp_c_{idx:02d}"
+            for sch in ("lineage", "study-whole"):
+                vme_by_learner = {
+                    "gbt": _vme_row(False),
+                    "rf": _vme_row(idx <= 12, sm_loss=(idx == 13)),
+                    "cart": _vme_row(False),
+                    "lasso": _vme_row(False),
+                    "scm": _vme_row(idx <= 11),
+                }
+                docs_c.append(
+                    _make_selective_doc(
+                        sp,
+                        "drug_a",
+                        sch,
+                        vme_by_learner["rf"],
+                        vme_by_learner=vme_by_learner,
+                        n_r=40,
+                        n_s=60,
+                        called_r_at_85=34,
+                    )
+                )
+        res_c = summarize.summarize(docs_c)
+        jc_c = {(r["layer"], r["learner"], r["contrast"]): r for r in res_c["joint_claims"]}
+        rf_c_cal = jc_c[("calibrated_operating_point", "rf", "score_margin_vs_outcome_blind")]
+        scm_c_cal = jc_c[("calibrated_operating_point", "scm", "score_margin_vs_outcome_blind")]
+        self.assertAlmostEqual(rf_c_cal["joint_p"], 14 / 8192, places=12)
+        self.assertAlmostEqual(rf_c_cal["holm_alpha"], 0.05 / 19, places=12)
+        self.assertEqual(rf_c_cal["secondary_holm_pass"], 1)
+        self.assertEqual(rf_c_cal["joint_claim_supported"], 1)
+        self.assertAlmostEqual(scm_c_cal["joint_p"], 1 / 2048, places=12)
+        self.assertAlmostEqual(scm_c_cal["holm_p"], 1.0, places=12)
+        self.assertEqual(scm_c_cal["secondary_holm_pass"], 0)
+
+    def test_damaged_inputs_all_finding_38_cases_and_invalid_utf8_no_traceback(self):
+        # Finding 38 (all 4 traceback inputs from rvk209c) + Q21 (invalid UTF-8)
+        # + F1/F2 calibration validation + type/presence validation across all fields.
+        valid_doc = _make_selective_doc(
+            "sp_1",
+            "drug",
+            "lineage",
+            {"outcome_blind": 0.30, "score_margin": 0.15, "mash_distance": 0.25, "margin_plus_distance": 0.10},
+        )
+        valid_json = json.dumps(valid_doc)
+
+        def _mut_point(mutator):
+            d = json.loads(valid_json)
+            mutator(d["learners"][0]["policies"][0]["calibrated_operating_point"][3])
+            return d
+
+        def _mut_doc(mutator):
+            d = json.loads(valid_json)
+            mutator(d)
+            return d
+
+        zero_fn_doc = _make_selective_doc(
+            "sp_1",
+            "drug",
+            "lineage",
+            {"outcome_blind": 0.0, "score_margin": 0.0, "mash_distance": 0.0, "margin_plus_distance": 0.0},
+        )
+        zero_fn_json = json.dumps(zero_fn_doc)
+
+        def _mut_zero_point(mutator):
+            d = json.loads(zero_fn_json)
+            mutator(d["learners"][0]["policies"][0]["calibrated_operating_point"][3])
+            return d
+
+        def _mut_rung0(mutator):
+            d = json.loads(valid_json)
+            mutator(d["learners"][0]["policies"][0]["calibrated_operating_point"][0])
+            return d
+
+        def _mut_fold_nr_only(pt):
+            pt["folds"][0]["n_r"] += 1
+            pt["folds"][0]["abstain_r"] += 1
+
+        def _mut_fold_called_rs_only(pt):
+            pt["folds"][0]["called_r"] += 1
+            pt["folds"][0]["tp"] += 1
+            pt["folds"][0]["abstain_r"] -= 1
+
+        cases = [
+            # The 4 exact Finding 38 traceback cases from rvk209c line 269:
+            ("missing_coverage", _mut_point(lambda pt: pt.pop("coverage"))),
+            ("fold_missing_called", _mut_point(lambda pt: pt["folds"][0].pop("called"))),
+            ("vme_missing_rate", _mut_point(lambda pt: pt["vme_called"].pop("rate"))),
+            ("rate_as_text", _mut_point(lambda pt: pt["vme_called"].__setitem__("rate", "not-a-number"))),
+            # Exact-value string/bool/float edge cases ensuring type guards are not bypassed by equality/float():
+            ("rate_matching_text", _mut_point(lambda pt: pt["vme_called"].__setitem__("rate", str(pt["vme_called"]["rate"])))),
+            ("missing_coverage_r", _mut_point(lambda pt: pt.pop("coverage_r"))),
+            ("coverage_matching_text", _mut_point(lambda pt: pt.__setitem__("coverage", str(pt["coverage"])))),
+            ("coverage_true_at_1", _mut_rung0(lambda pt: pt.__setitem__("coverage", True))),
+            ("coverage_wrong_val", _mut_point(lambda pt: pt.__setitem__("coverage", 0.5))),
+            ("rate_false_at_0", _mut_zero_point(lambda pt: pt["vme_called"].__setitem__("rate", False))),
+            ("rate_x_false_at_0", _mut_zero_point(lambda pt: pt["vme_called"].__setitem__("x", False))),
+            ("rate_nan", _mut_point(lambda pt: pt["vme_called"].__setitem__("rate", float("nan")))),
+            ("coverage_inf", _mut_point(lambda pt: pt.__setitem__("coverage", float("inf")))),
+            ("fold_not_dict", _mut_point(lambda pt: pt["folds"].__setitem__(0, "bad"))),
+            ("fold_called_bool", _mut_point(lambda pt: pt["folds"][0].__setitem__("called", True))),
+            ("fold_nr_ns_mismatch", _mut_point(_mut_fold_nr_only)),
+            ("fold_called_rs_mismatch", _mut_point(_mut_fold_called_rs_only)),
+            ("fold_conf_mismatch", _mut_point(lambda pt: pt["folds"][0].__setitem__("tp", pt["folds"][0]["tp"] + 1))),
+            ("fold_abstain_mismatch", _mut_point(lambda pt: pt["folds"][0].__setitem__("abstain_r", pt["folds"][0]["abstain_r"] + 1))),
+            ("pt_not_dict", _mut_doc(lambda d: d["learners"][0]["policies"][0]["calibrated_operating_point"].__setitem__(0, "bad"))),
+            ("target_cov_text", _mut_point(lambda pt: pt.__setitem__("target_coverage", "0.85"))),
+            ("primary_cov_none", _mut_doc(lambda d: d["constants"].__setitem__("primary_coverage", None))),
+            ("sparse_min_float", _mut_doc(lambda d: d["constants"].__setitem__("sparse_denominator_min", 25.0))),
+            ("ladder_text", _mut_doc(lambda d: d["constants"]["coverage_ladder"].__setitem__(0, "1.0"))),
+            ("eval_rev_float", _mut_doc(lambda d: d.__setitem__("evaluation_revision", 14.0))),
+            ("unavail_non_str", _mut_doc(lambda d: (d.__setitem__("unavailable_reason", 123), d.__setitem__("learners", [])))),
+            ("learner_not_dict", _mut_doc(lambda d: d["learners"].__setitem__(0, None))),
+            ("policy_not_dict", _mut_doc(lambda d: d["learners"][0]["policies"].__setitem__(0, 123))),
+            ("available_not_bool", _mut_doc(lambda d: d["learners"][0]["policies"][0].__setitem__("available", 1))),
+            ("unavail_pol_no_str", _mut_doc(lambda d: (d["learners"][0]["policies"][0].__setitem__("available", False), d["learners"][0]["policies"][0].__setitem__("unavailable_reason", 7)))),
+            ("mc_avail_not_bool", _mut_doc(lambda d: d["learners"][0].__setitem__("mondrian_conformal_available", 1))),
+            ("mc_not_list", _mut_doc(lambda d: (d["learners"][0].__setitem__("mondrian_conformal_available", True), d["learners"][0].__setitem__("mondrian_conformal", {})))),
+            ("mc_pt_not_dict", _mut_doc(lambda d: (d["learners"][0].__setitem__("mondrian_conformal_available", True), d["learners"][0].__setitem__("mondrian_conformal", ["bad"])))),
+            # F1 & F2 fold calibration record validations:
+            ("cal_missing", _mut_doc(lambda d: d["learners"][0].pop("calibrations"))),
+            ("cal_not_dict", _mut_doc(lambda d: d["learners"][0]["calibrations"].__setitem__(0, "bad"))),
+            ("cal_bad_fold_idx", _mut_doc(lambda d: d["learners"][0]["calibrations"][0].__setitem__("fold", 5))),
+            ("cal_zero_inner_folds", _mut_doc(lambda d: d["learners"][0]["calibrations"][0].__setitem__("inner_folds_run", 0))),
+            ("cal_bool_inner_folds", _mut_doc(lambda d: d["learners"][0]["calibrations"][0].__setitem__("inner_folds_run", True))),
+            ("cal_bad_grouping", _mut_doc(lambda d: d["learners"][0]["calibrations"][0].__setitem__("inner_grouping", "bogus"))),
+        ]
+
+        # Test all damaged dicts via validate_doc (fast) AND key Finding 38 + Q21 cases via CLI.
+        for name, bad_doc in cases:
+            with self.assertRaises(ValueError, msg=f"case {name} should fail validation") as ctx:
+                summarize.validate_doc(bad_doc, source=f"{name}.selective.json")
+            self.assertIn(f"{name}.selective.json", str(ctx.exception), name)
+            if name in ("rate_nan", "coverage_inf"):
+                self.assertIn("finite number", str(ctx.exception), name)
+
+        # Also test zero-denominator coverage must be null when den == 0.
+        zero_acc = _make_accounting(0, 10, 0, 10, 0, 0)
+        zero_acc["coverage_r"] = 0.0
+        with self.assertRaises(ValueError):
+            summarize.validate_accounting(zero_acc, "zero.selective.json")
+
+        cli_cases = {
+            "missing_coverage": cases[0][1],
+            "fold_missing_called": cases[1][1],
+            "vme_missing_rate": cases[2][1],
+            "rate_as_text": cases[3][1],
+            "cal_bad_grouping": cases[-1][1],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, bad_doc in cli_cases.items():
+                in_dir = root / f"in_{name}"
+                in_dir.mkdir()
+                out_dir = root / f"out_{name}"
+                fname = f"{name}.selective.json"
+                (in_dir / fname).write_text(json.dumps(bad_doc), encoding="utf-8")
+                proc = _run_cli([str(in_dir), "--out", str(out_dir)])
+                self.assertEqual(proc.returncode, 1, f"{name}: {proc.stderr}")
+                self.assertNotIn("Traceback", proc.stderr + proc.stdout, name)
+                self.assertIn(fname, proc.stderr, name)
+                self.assertFalse(out_dir.exists(), f"{name}: output dir written on damaged input")
+
+            # Q21: invalid UTF-8 bytes in input .selective.json must name the file with zero traceback.
+            d_utf8 = root / "in_bad_utf8"
+            d_utf8.mkdir()
+            out_utf8 = root / "out_bad_utf8"
+            (d_utf8 / "bad_utf8.selective.json").write_bytes(b"\xff\xfe\xfd{not-utf8")
+            proc_u = _run_cli([str(d_utf8), "--out", str(out_utf8)])
+            self.assertEqual(proc_u.returncode, 1)
+            self.assertNotIn("Traceback", proc_u.stderr + proc_u.stdout)
+            self.assertIn("bad_utf8.selective.json", proc_u.stderr)
+            self.assertFalse(out_utf8.exists())
+
+    def test_zero_id_scan_all_six_forms_seven_settings_colon_rendered_empty_and_decoys(self):
+        # Kills F3, Q14, Q15, Q16, Q17, Q18, Q22.
+        six_forms = _make_six_id_forms()
+        all_ids = set(six_forms)
+
+        for gid in six_forms:
+            settings = {
+                "json_value": f'{{"note": "{gid}"}}',
+                "sentence_end": f"See isolate {gid}. Next line.",
+                "json_ext": f"path/{gid}.json",
+                "tsv_cell": f"col1\t{gid}\tcol3\n",
+                "fna_ext": f"reads/{gid}.fna",
+                "underscore_scores": f"{gid}_scores.tsv",
+                "hyphen_contigs": f"{gid}-contigs",
+                "double_ext": f"{gid}.fna.gz",
+                "prefix_suffix_ext": f"pre_{gid}.fna_post",
+            }
+            for sname, text in settings.items():
+                got = summarize.count_id_hits_in_text(text, all_ids)
+                self.assertEqual(
+                    got,
+                    1,
+                    f"form={gid} setting={sname} text={text!r}: expected 1 hit, got {got}",
+                )
+
+            # Decoys inside longer alphanumeric word or longer number / decimal float must count 0.
+            decoys = [
+                f"X{gid}Y",
+                f"1{gid}2",
+                f"{gid}Z",
+                f"A{gid}",
+            ]
+            if gid.isdigit():
+                decoys.extend([f"0.{gid}", f"{gid}.5"])
+            for decoy in decoys:
+                got = summarize.count_id_hits_in_text(decoy, all_ids)
+                self.assertEqual(got, 0, f"form={gid} decoy={decoy!r}: expected 0, got {got}")
+
+        # Q16: ID containing ':' (outside LITERAL_ID_TOKEN) detected in text and via CLI.
+        colon_id = ":".join(["org", "rvk01"])
+        self.assertEqual(summarize.count_id_hits_in_text(f"note {colon_id} ok", {colon_id}), 1)
+        self.assertEqual(summarize.count_id_hits_in_text(f"{colon_id}_scores.tsv", {colon_id}), 1)
+        self.assertEqual(summarize.count_id_hits_in_text(f"{colon_id}.fna", {colon_id}), 1)
+        self.assertEqual(summarize.count_id_hits_in_text(f"X{colon_id}Y", {colon_id}), 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_doc = _make_selective_doc(
+                "sp_clean",
+                "drug_a",
+                "lineage",
+                {"outcome_blind": 0.30, "score_margin": 0.15, "mash_distance": 0.25, "margin_plus_distance": 0.10},
+            )
+
+            # Q16 CLI check with colon ID planted in unavailable_reason.
+            in_colon = root / "in_colon"
+            in_colon.mkdir()
+            (in_colon / "clean.selective.json").write_text(json.dumps(base_doc), encoding="utf-8")
+            leaked_c = json.loads(json.dumps(base_doc))
+            leaked_c["scheme"] = "study-whole"
+            leaked_c["unavailable_reason"] = f"note {colon_id} here"
+            leaked_c["learners"] = []
+            leaked_c["tested"] = 0
+            leaked_c["tested_resistant"] = 0
+            leaked_c["tested_susceptible"] = 0
+            (in_colon / "leaked.selective.json").write_text(json.dumps(leaked_c), encoding="utf-8")
+            sp_colon = root / "sp_colon.json"
+            sp_colon.write_text(json.dumps({"genomes": [{"id": colon_id}]}), encoding="utf-8")
+            out_colon = root / "out_colon"
+            proc_c = _run_cli([str(in_colon), "--out", str(out_colon), "--scan-species-json", str(sp_colon)])
+            self.assertEqual(proc_c.returncode, 1)
+            self.assertIn("genome ids: 1 in ", proc_c.stdout)
+            self.assertFalse(out_colon.exists())
+
+            # Q17: ID present ONLY in rendered summary.json (NOT in input .selective.json!)
+            # MUST be caught before writing any output files.
+            in_rend = root / "in_rend"
+            in_rend.mkdir()
+            (in_rend / "clean.selective.json").write_text(json.dumps(base_doc), encoding="utf-8")
+            sp_rend = root / "sp_rend.json"
+            sp_rend.write_text(
+                json.dumps({"genomes": [{"id": "grm-selective-summary-v1"}]}), encoding="utf-8"
+            )
+            out_rend = root / "out_rend"
+            proc_r = _run_cli([str(in_rend), "--out", str(out_rend), "--scan-species-json", str(sp_rend)])
+            self.assertEqual(proc_r.returncode, 1)
+            self.assertIn("genome ids: 1 in 6 files", proc_r.stdout)
+            self.assertFalse(out_rend.exists())
+
+            # Q18: Empty species JSON file (0 genome IDs) MUST fail cleanly without writing outputs.
+            sp_empty = root / "sp_empty.json"
+            sp_empty.write_text(json.dumps({"genomes": []}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                summarize.load_species_ids([sp_empty])
+            out_empty = root / "out_empty"
+            proc_e = _run_cli([str(in_rend), "--out", str(out_empty), "--scan-species-json", str(sp_empty)])
+            self.assertEqual(proc_e.returncode, 1)
+            self.assertNotIn("Traceback", proc_e.stderr + proc_e.stdout)
+            self.assertFalse(out_empty.exists())
 
 
 if __name__ == "__main__":

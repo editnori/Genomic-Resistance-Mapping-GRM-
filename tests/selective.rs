@@ -13,9 +13,10 @@ use grm::learn::fold_masks;
 use grm::learn::gbt::GbtParams;
 use grm::learn::selective::{
     AbstainReason, COVERAGE_LADDER, CallTally, ConformalThresholds, CoverageThresholds,
-    DistanceMatrix, FORMAT, FoldCalibration, JointModelParams, LoadedDistances, POLICIES,
-    PRIMARY_COVERAGE, SPARSE_DENOMINATOR_MIN, SelectiveResult, blind_confidence, evaluate_split,
-    retention_count, select_matched_coverage, strip_seconds_sha256, write_sketches_bin,
+    DistanceMatrix, FORMAT, FoldCalibration, JointModelParams, LoadedDistances, MASH_DISTANCE_CAP,
+    POLICIES, PRIMARY_COVERAGE, SPARSE_DENOMINATOR_MIN, SelectiveResult, blind_confidence,
+    evaluate_split, outer_nearest_distances, retention_count, select_matched_coverage,
+    strip_seconds_sha256, write_sketches_bin,
 };
 use grm::learn::tree::ForestParams;
 use grm::matrix::{FeatureMatrix, MatrixSummary};
@@ -101,10 +102,23 @@ fn assert_opt_f64_bits_eq(a: Option<f64>, b: Option<f64>, ctx: &str) {
 fn assert_calibration_bit_identical(a: &FoldCalibration, b: &FoldCalibration, ctx: &str) {
     assert_eq!(a.fold, b.fold, "{ctx}: fold");
     assert_eq!(
-        (a.train_n, a.train_r, a.train_s, a.inner_null_fits),
-        (b.train_n, b.train_r, b.train_s, b.inner_null_fits),
+        (
+            a.train_n,
+            a.train_r,
+            a.train_s,
+            a.inner_folds_run,
+            a.inner_null_fits
+        ),
+        (
+            b.train_n,
+            b.train_r,
+            b.train_s,
+            b.inner_folds_run,
+            b.inner_null_fits
+        ),
         "{ctx}: train counts"
     );
+    assert_eq!(a.inner_grouping, b.inner_grouping, "{ctx}: inner grouping");
     assert_eq!(
         a.inner_unavailable_reason, b.inner_unavailable_reason,
         "{ctx}: inner reason"
@@ -2076,4 +2090,718 @@ fn cli_end_to_end_drawn_fold_file_current_report_resumed_determinism_and_stale_i
             "Finding 3: stale selective file {name} was not rewritten to match fresh default run"
         );
     }
+}
+
+/// F6 integration test: on a study-split layout with cap distances (d = 1.0)
+/// matching the review's 180-tested / 30-of-150-at-cap scenario, verifies:
+/// 1. `tau_distance < 1.0` on every fold and coverage rung (including c = 1.0).
+/// 2. Neither `mash_distance` nor `margin_plus_distance` EVER calls any cap
+///    genome (`d >= 1.0`), even at `c = 1.0` or with maximal score margin.
+/// 3. Non-cap distance ties spanning the keep rank are declined (never over-calling).
+#[test]
+fn f6_tied_cap_study_split_and_margin_plus_distance_never_call_cap_or_overcall_ties() {
+    // 240 genomes in 16 studies of 15 (matching review study layout):
+    // 12 studies in 3 test folds of 60, 2 studies (30 genomes) train-only, 2 studies (30) unused.
+    // Studies only share non-cap Mash distances with adjacent studies (|s_a - s_b| <= 1),
+    // and distant studies take the cap distance 1.0 — producing a large tied block at 1.0
+    // inside T_f (e.g. >= 30 of 150 genomes at cap) as well as cap genomes in E_f.
+    let n = 240usize;
+    let y = Bits::from_indices(n, (0..n).filter(|i| i % 3 == 0));
+    let groups: Vec<u32> = (0..n as u32).map(|i| i / 15).collect(); // 16 studies of 15
+    let mut rng = ChaCha8Rng::seed_from_u64(20261130);
+    let mut x = BitMatrix::with_cols(n);
+    for f in 0..10 {
+        let present: Vec<usize> = (0..n)
+            .filter(|&i| {
+                if f < 4 {
+                    y.contains(i) != rng.random_bool(0.16)
+                } else {
+                    rng.random_bool(0.45)
+                }
+            })
+            .collect();
+        x.push_row(Bits::from_indices(n, present).words());
+    }
+
+    // Fold assignment:
+    // Fold 0: studies 0, 1, 2, 3 (60 genomes)
+    // Fold 1: studies 4, 5, 6, 7 (60 genomes)
+    // Fold 2: studies 8, 9, 10, 11 (60 genomes)
+    // Train-only: studies 12, 13 (30 genomes)
+    // Unused: studies 14, 15 (30 genomes)
+    // Distance matrix:
+    // - Within same study: ~0.005
+    // - Between study s and s +/- 1 (adjacent studies): smooth in [0.04, 0.28]
+    // - Between studies with |s_a - s_b| >= 2 (no shared hashes): CAP = 1.0!
+    // In particular:
+    // - For outer fold 0 (studies 0..4), T_0 has fold 1 (4..8), fold 2 (8..12), train (12..14).
+    //   Inside T_0, studies 5, 6 (30 genomes) are NOT adjacent to fold 2 or train-only -> d_inner = 1.0!
+    //   And in E_0, studies 0, 1, 2 (45 genomes) are NOT adjacent to T_0 (studies 4..14) -> d_outer = 1.0!
+    let mut values = vec![0.0f32; n * n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let si = groups[i] as i32;
+            let sj = groups[j] as i32;
+            let d = if si == sj {
+                0.004 + 0.001 * ((i + j) % 5) as f32
+            } else if (si - sj).abs() == 1 {
+                0.04 + 0.015 * ((i * 7 + j * 11) % 16) as f32
+            } else {
+                1.0f32
+            };
+            values[i * n + j] = d;
+            values[j * n + i] = d;
+        }
+    }
+    let dist = DistanceMatrix::from_dense(n, species_check::K, species_check::SKETCH, values)
+        .expect("dense cap matrix");
+    let loaded = LoadedDistances::from_matrix(dist.clone(), "synthetic-cap");
+    let cfg = EvalConfig {
+        folds: 3,
+        inner_folds: 3,
+        forest: ForestParams {
+            n_trees: 8,
+            ..Default::default()
+        },
+        gbt: GbtParams {
+            rounds: 8,
+            ..Default::default()
+        },
+        screened_features: 10,
+        lasso_lambdas: 5,
+        ..Default::default()
+    };
+
+    let roles: Vec<Role> = groups
+        .iter()
+        .map(|&s| match s {
+            0..=3 => Role::Test(0),
+            4..=7 => Role::Test(1),
+            8..=11 => Role::Test(2),
+            12..=13 => Role::Train,
+            _ => Role::Unused,
+        })
+        .collect();
+    let eval_out = evaluate_assigned(
+        "capstudy__drug",
+        "study-whole",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &roles,
+        3,
+        &cfg,
+    )
+    .unwrap();
+    let trains: Vec<Bits> = (0..3)
+        .map(|f| {
+            Bits::from_indices(
+                n,
+                (0..n).filter(|&i| {
+                    matches!(roles[i], Role::Test(g) if g != f) || roles[i] == Role::Train
+                }),
+            )
+        })
+        .collect();
+
+    // Force cap outer test genomes on fold 0 for `rf`:
+    // - u = 0 (study 0, d_outer = 1.0): maximal score 0.999 so margin alone strongly prefers calling it.
+    // - other cap genomes on fold 0 (studies 0..3, d_outer = 1.0): exact boundary score 0.500
+    //   (margin = 0.0) so cap decline MUST still attribute to OodMashDistance rather than UncertainScore!
+    // - sub-cap genomes on fold 0 (study 3, d_outer < 1.0): high score 0.999 so all 15 are called.
+    let mut outer_learners = eval_out.result.learners.clone();
+    for lr in &mut outer_learners {
+        if lr.learner == "rf" {
+            for (p, &u) in eval_out.tested.iter().enumerate() {
+                if eval_out.result.test_fold[p] == 0 {
+                    lr.scores[p] = if u == 0 || groups[u] == 3 {
+                        0.999
+                    } else {
+                        0.500
+                    };
+                }
+            }
+        }
+    }
+
+    let res = evaluate_split(
+        "capstudy__drug",
+        "capstudy",
+        "drug",
+        "study-whole",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &trains,
+        &eval_out.tested,
+        &eval_out.result.test_fold,
+        &outer_learners,
+        None,
+        Some("f".repeat(64)),
+        eval_out.min_support,
+        &cfg,
+        &loaded,
+    )
+    .unwrap();
+
+    // Compute exact per-fold sub-cap outer test counts so we can verify 0 cap genomes are called.
+    let mut sub_cap_by_fold = [0usize; 3];
+    let mut cap_by_fold = [0usize; 3];
+    for f in 0..3 {
+        let positions: Vec<usize> = (0..eval_out.tested.len())
+            .filter(|&p| eval_out.result.test_fold[p] == f)
+            .collect();
+        let test_bits = Bits::from_indices(n, positions.iter().map(|&p| eval_out.tested[p]));
+        let d_out = outer_nearest_distances(&dist, &trains[f], &test_bits).unwrap();
+        for &p in &positions {
+            let u = eval_out.tested[p];
+            if d_out[u] < MASH_DISTANCE_CAP {
+                sub_cap_by_fold[f] += 1;
+            } else {
+                cap_by_fold[f] += 1;
+            }
+        }
+    }
+    assert!(
+        cap_by_fold[0] >= 45 && cap_by_fold[1] >= 30 && cap_by_fold[2] >= 30,
+        "test setup must contain cap outer test genomes on every fold: {cap_by_fold:?}"
+    );
+    let total_sub_cap: usize = sub_cap_by_fold.iter().sum();
+
+    for lr in &res.learners {
+        for cal in &lr.calibrations {
+            assert_eq!(cal.inner_folds_run, 3);
+            assert_eq!(cal.inner_grouping, "study");
+            for thr in &cal.thresholds {
+                let tau_d = thr.tau_distance.expect("tau_distance present");
+                assert!(
+                    tau_d < MASH_DISTANCE_CAP,
+                    "F6: {} fold {} c={} tau_distance={} must be < 1.0",
+                    lr.learner,
+                    cal.fold,
+                    thr.target_coverage,
+                    tau_d
+                );
+            }
+        }
+        for pname in ["mash_distance", "margin_plus_distance"] {
+            let pol = lr.policies.iter().find(|p| p.policy == pname).unwrap();
+            assert!(pol.available);
+            // Check BOTH c = 1.0 (rung 0) AND c = 0.85 (rung 3) AND every rung!
+            for pt in &pol.calibrated_operating_point {
+                assert!(
+                    pt.accounting.called <= total_sub_cap,
+                    "F6: {} {pname} c={} called {} > {} sub-cap genomes (cap genome was called!)",
+                    lr.learner,
+                    pt.target_coverage,
+                    pt.accounting.called,
+                    total_sub_cap
+                );
+                for f in 0..3 {
+                    let fc = &pt.folds[f];
+                    assert!(
+                        fc.called <= sub_cap_by_fold[f],
+                        "F6: {} {pname} c={} fold {f} called {} > {} sub-cap",
+                        lr.learner,
+                        pt.target_coverage,
+                        fc.called,
+                        sub_cap_by_fold[f]
+                    );
+                    // On every non-null fold and every coverage rung, every cap genome must be
+                    // declined as ood_mash_distance (never called and never attributed to uncertain_score).
+                    if fc.abstain_reasons.null_fit == 0 {
+                        assert!(
+                            fc.abstain_reasons.ood_mash_distance >= cap_by_fold[f],
+                            "F6: {} {pname} c={} fold {f} ood_mash_distance={} < cap count {}",
+                            lr.learner,
+                            pt.target_coverage,
+                            fc.abstain_reasons.ood_mash_distance,
+                            cap_by_fold[f]
+                        );
+                    }
+                    // On c = 1.0 for non-null folds, every sub-cap genome is called and every cap genome declined.
+                    if pt.target_coverage >= 1.0 && fc.abstain_reasons.null_fit == 0 {
+                        assert_eq!(
+                            fc.called, sub_cap_by_fold[f],
+                            "F6: {} {pname} c=1.0 fold {f} should call all sub-cap genomes and 0 cap genomes",
+                            lr.learner
+                        );
+                        assert_eq!(
+                            fc.abstain_reasons.ood_mash_distance, cap_by_fold[f],
+                            "F6: {} {pname} c=1.0 fold {f} must attribute every cap decline to ood_mash_distance",
+                            lr.learner
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Also verify non-cap tied block spanning keep rank inside evaluate_split:
+    // Set all between-study distances to a constant non-cap value 0.25 so every
+    // training genome's d_inner == 0.25 (tied block starting at index 0!).
+    // At c = 0.85, mash_distance MUST decline the tied block (0 called, never 180!).
+    let mut tied_vals = vec![0.0f32; n * n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let d = if groups[i] == groups[j] { 0.005 } else { 0.25 };
+            tied_vals[i * n + j] = d;
+            tied_vals[j * n + i] = d;
+        }
+    }
+    let tied_dist =
+        DistanceMatrix::from_dense(n, species_check::K, species_check::SKETCH, tied_vals)
+            .expect("dense tied matrix");
+    let loaded_tied = LoadedDistances::from_matrix(tied_dist, "synthetic-tied");
+    let res_tied = evaluate_split(
+        "capstudy__drug",
+        "capstudy",
+        "drug",
+        "study-whole",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &trains,
+        &eval_out.tested,
+        &eval_out.result.test_fold,
+        &outer_learners,
+        None,
+        Some("e".repeat(64)),
+        eval_out.min_support,
+        &cfg,
+        &loaded_tied,
+    )
+    .unwrap();
+    let scm_tied = res_tied
+        .learners
+        .iter()
+        .find(|l| l.learner == "scm")
+        .unwrap();
+    for pname in ["mash_distance", "margin_plus_distance"] {
+        let pt85 = &scm_tied
+            .policies
+            .iter()
+            .find(|p| p.policy == pname)
+            .unwrap()
+            .calibrated_operating_point[3];
+        assert_eq!(
+            pt85.accounting.called, 0,
+            "F6: {pname} non-cap tied block spanning keep rank from index 0 must call 0, not over-call"
+        );
+    }
+}
+
+/// F1, F2, N24, N25, N27, N28, N29 integration test:
+/// Tests all 3 study-fold layouts from rvk209c (study-whole with train-only studies,
+/// 3 study test folds with no train-only study, 2 study test folds with no train-only
+/// study) plus lineage, random, and random-with-duplicates end-to-end through `evaluate_split`.
+#[test]
+fn study_split_layouts_record_inner_folds_run_and_grouping_end_to_end() {
+    let (x, y, groups, dist) = synthetic_cohort();
+    let n = x.cols; // 150 genomes in 30 lineages of 5
+    let loaded = LoadedDistances::from_matrix(dist, "synthetic");
+    let cfg = EvalConfig {
+        folds: 3,
+        inner_folds: 3,
+        forest: ForestParams {
+            n_trees: 6,
+            ..Default::default()
+        },
+        gbt: GbtParams {
+            rounds: 6,
+            ..Default::default()
+        },
+        screened_features: 8,
+        lasso_lambdas: 4,
+        ..Default::default()
+    };
+
+    // Layout 1: study-whole with 3 test folds (lineages 0..24) + train-only studies (24..30).
+    // Expect inner_folds_run == 3, inner_grouping == "study" on every outer fold (kills N25, N28).
+    let roles1: Vec<Role> = groups
+        .iter()
+        .map(|&g| {
+            if g < 8 {
+                Role::Test(0)
+            } else if g < 16 {
+                Role::Test(1)
+            } else if g < 24 {
+                Role::Test(2)
+            } else {
+                Role::Train
+            }
+        })
+        .collect();
+    let eval1 = evaluate_assigned(
+        "s1__drug",
+        "study-whole",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &roles1,
+        3,
+        &cfg,
+    )
+    .unwrap();
+    let trains1: Vec<Bits> = (0..3)
+        .map(|f| {
+            Bits::from_indices(
+                n,
+                (0..n).filter(|&i| {
+                    matches!(roles1[i], Role::Test(g) if g != f) || roles1[i] == Role::Train
+                }),
+            )
+        })
+        .collect();
+    let res1 = evaluate_split(
+        "s1__drug",
+        "s1",
+        "drug",
+        "study-whole",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &trains1,
+        &eval1.tested,
+        &eval1.result.test_fold,
+        &eval1.result.learners,
+        None,
+        Some("1".repeat(64)),
+        eval1.min_support,
+        &cfg,
+        &loaded,
+    )
+    .unwrap();
+    for lr in &res1.learners {
+        assert_eq!(lr.calibrations.len(), 3);
+        for cal in &lr.calibrations {
+            assert_eq!(cal.inner_folds_run, 3, "layout 1 fold {}", cal.fold);
+            assert_eq!(cal.inner_grouping, "study", "layout 1 fold {}", cal.fold);
+            assert!(cal.inner_unavailable_reason.is_none());
+        }
+    }
+
+    // Layout 2: `study-no-train3` (`study-*`) with 3 study test folds and NO train-only study.
+    // Expect step-down to inner_folds_run == 2, inner_grouping == "study" (kills N24, N27, F1).
+    let roles2: Vec<Role> = groups
+        .iter()
+        .map(|&g| Role::Test((g / 10) as usize))
+        .collect();
+    let eval2 = evaluate_assigned(
+        "s2__drug",
+        "study-no-train3",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &roles2,
+        3,
+        &cfg,
+    )
+    .unwrap();
+    let trains2: Vec<Bits> = (0..3)
+        .map(|f| {
+            Bits::from_indices(
+                n,
+                (0..n).filter(|&i| matches!(roles2[i], Role::Test(g) if g != f)),
+            )
+        })
+        .collect();
+    let res2 = evaluate_split(
+        "s2__drug",
+        "s2",
+        "drug",
+        "study-no-train3",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &trains2,
+        &eval2.tested,
+        &eval2.result.test_fold,
+        &eval2.result.learners,
+        None,
+        Some("2".repeat(64)),
+        eval2.min_support,
+        &cfg,
+        &loaded,
+    )
+    .unwrap();
+    for lr in &res2.learners {
+        assert_eq!(lr.calibrations.len(), 3);
+        for cal in &lr.calibrations {
+            assert_eq!(cal.inner_folds_run, 2, "layout 2 fold {}", cal.fold);
+            assert_eq!(cal.inner_grouping, "study", "layout 2 fold {}", cal.fold);
+            assert!(cal.inner_unavailable_reason.is_none());
+        }
+    }
+
+    // Layout 3: `study-no-train2` (`study-*`) with 2 study test folds and NO train-only study.
+    // Expect fallback to lineage groups with inner_folds_run == 3, inner_grouping == "lineage",
+    // and all policies available (kills N24, N29, F2).
+    let roles3: Vec<Role> = groups
+        .iter()
+        .map(|&g| Role::Test((g / 15) as usize))
+        .collect();
+    let eval3 = evaluate_assigned(
+        "s3__drug",
+        "study-no-train2",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &roles3,
+        2,
+        &cfg,
+    )
+    .unwrap();
+    let trains3: Vec<Bits> = (0..2)
+        .map(|f| {
+            Bits::from_indices(
+                n,
+                (0..n).filter(|&i| matches!(roles3[i], Role::Test(g) if g != f)),
+            )
+        })
+        .collect();
+    let res3 = evaluate_split(
+        "s3__drug",
+        "s3",
+        "drug",
+        "study-no-train2",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &trains3,
+        &eval3.tested,
+        &eval3.result.test_fold,
+        &eval3.result.learners,
+        None,
+        Some("3".repeat(64)),
+        eval3.min_support,
+        &cfg,
+        &loaded,
+    )
+    .unwrap();
+    for lr in &res3.learners {
+        assert_eq!(lr.calibrations.len(), 2);
+        for cal in &lr.calibrations {
+            assert_eq!(cal.inner_folds_run, 3, "layout 3 fold {}", cal.fold);
+            assert_eq!(cal.inner_grouping, "lineage", "layout 3 fold {}", cal.fold);
+            assert!(
+                cal.inner_unavailable_reason.is_none(),
+                "N29: fallback to lineage must succeed without error: {:?}",
+                cal.inner_unavailable_reason
+            );
+        }
+        assert!(lr.policies.iter().all(|p| p.available));
+    }
+}
+
+/// CLI tests for N17 (data change with current report), N18 (older format with
+/// current report), and N20 (truncated unparsable selective file with current report).
+#[test]
+fn cli_rewrites_stale_data_old_format_and_truncated_selective_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("r");
+    let root_fresh_changed = tmp.path().join("r_fresh_changed");
+    write_cli_fixture(&root);
+    write_cli_fixture(&root_fresh_changed);
+
+    let sel = tmp.path().join("sel");
+    let out_init = run_grm(
+        &[
+            "--data",
+            root.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--exp-selective",
+            sel.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_init.status.success(),
+        "initial run failed: {}",
+        String::from_utf8_lossy(&out_init.stderr)
+    );
+
+    let mero_lin = sel.join("synth__meropenem.lineage-s42.selective.json");
+    let mero_rnd = sel.join("synth__meropenem.random-s42.selective.json");
+    let orig_lin = std::fs::read(&mero_lin).unwrap();
+    let orig_rnd = std::fs::read(&mero_rnd).unwrap();
+
+    // N18: Older format ("grm-selective-v0") beside current report MUST be rewritten.
+    let mut old_fmt: serde_json::Value = serde_json::from_slice(&orig_lin).unwrap();
+    old_fmt["format"] = serde_json::Value::String("grm-selective-v0".into());
+    std::fs::write(&mero_lin, serde_json::to_vec(&old_fmt).unwrap()).unwrap();
+
+    let out_n18 = run_grm(
+        &[
+            "--data",
+            root.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--exp-selective",
+            sel.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_n18.status.success(),
+        "N18 rerun failed: {}",
+        String::from_utf8_lossy(&out_n18.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&mero_lin).unwrap(),
+        orig_lin,
+        "N18: older-format selective file was not rewritten against current report"
+    );
+
+    // N20: Truncated/unparsable file (100 bytes) beside current report MUST be rewritten.
+    std::fs::write(&mero_rnd, &orig_rnd[..100]).unwrap();
+    let out_n20 = run_grm(
+        &[
+            "--data",
+            root.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--exp-selective",
+            sel.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_n20.status.success(),
+        "N20 rerun failed: {}",
+        String::from_utf8_lossy(&out_n20.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&mero_rnd).unwrap(),
+        orig_rnd,
+        "N20: truncated selective file was not rewritten against current report"
+    );
+
+    // N17: Data change (swap 4 R and 4 S labels on meropenem with identical settings),
+    // followed by a flag-off run (updates report, leaves selective dir untouched per F4),
+    // followed by a flag-on run (current report, identical run_settings, DIFFERENT
+    // companion_report_sha256 -> MUST rewrite both meropenem selective files!).
+    let mutate_mero_labels = |data_root: &std::path::Path| {
+        let p_path = Layout::new(data_root).curated().join("phenotypes.jsonl");
+        let text = std::fs::read_to_string(&p_path).unwrap();
+        let mut r_swapped = 0usize;
+        let mut s_swapped = 0usize;
+        let mut out_lines = Vec::new();
+        for line in text.lines() {
+            let mut rec: Phenotype = serde_json::from_str(line).unwrap();
+            if rec.antibiotic == "meropenem" {
+                match rec.label {
+                    Some(Call::R) if r_swapped < 4 => {
+                        rec.label = Some(Call::S);
+                        rec.reported = Some(Call::S);
+                        r_swapped += 1;
+                    }
+                    Some(Call::S) if s_swapped < 4 => {
+                        rec.label = Some(Call::R);
+                        rec.reported = Some(Call::R);
+                        s_swapped += 1;
+                    }
+                    _ => {}
+                }
+            }
+            out_lines.push(serde_json::to_string(&rec).unwrap());
+        }
+        assert_eq!((r_swapped, s_swapped), (4, 4));
+        std::fs::write(&p_path, out_lines.join("\n")).unwrap();
+    };
+    mutate_mero_labels(&root);
+    mutate_mero_labels(&root_fresh_changed);
+
+    // Flag-off run updates the standard report on the mutated data while leaving `sel` untouched.
+    let out_off = run_grm(
+        &[
+            "--data",
+            root.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_off.status.success(),
+        "N17 flag-off run failed: {}",
+        String::from_utf8_lossy(&out_off.stderr)
+    );
+    // Confirm F4: flag-off left old selective files in place.
+    assert_eq!(std::fs::read(&mero_lin).unwrap(), orig_lin);
+    assert_eq!(std::fs::read(&mero_rnd).unwrap(), orig_rnd);
+
+    // Flag-on rerun against the now-current updated report MUST detect companion_report_sha256 mismatch.
+    let out_n17 = run_grm(
+        &[
+            "--data",
+            root.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--exp-selective",
+            sel.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_n17.status.success(),
+        "N17 flag-on rerun failed: {}",
+        String::from_utf8_lossy(&out_n17.stderr)
+    );
+
+    // Fresh run on the mutated data for byte-for-byte comparison.
+    let sel_fresh = tmp.path().join("sel_fresh");
+    let out_fresh = run_grm(
+        &[
+            "--data",
+            root_fresh_changed.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--exp-selective",
+            sel_fresh.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_fresh.status.success(),
+        "fresh changed run failed: {}",
+        String::from_utf8_lossy(&out_fresh.stderr)
+    );
+
+    let new_lin = std::fs::read(&mero_lin).unwrap();
+    let new_rnd = std::fs::read(&mero_rnd).unwrap();
+    assert_ne!(
+        new_lin, orig_lin,
+        "N17: stale lineage file was not rewritten after data change"
+    );
+    assert_ne!(
+        new_rnd, orig_rnd,
+        "N17: stale random file was not rewritten after data change"
+    );
+    assert_eq!(
+        new_lin,
+        std::fs::read(sel_fresh.join("synth__meropenem.lineage-s42.selective.json")).unwrap(),
+        "N17: rewritten lineage file differs from fresh run on changed data"
+    );
+    assert_eq!(
+        new_rnd,
+        std::fs::read(sel_fresh.join("synth__meropenem.random-s42.selective.json")).unwrap(),
+        "N17: rewritten random file differs from fresh run on changed data"
+    );
 }

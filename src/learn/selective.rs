@@ -69,6 +69,9 @@ pub const SPARSE_DENOMINATOR_MIN: usize = 25;
 pub const CI_ALPHA: f64 = INTERVAL_ALPHA;
 /// L2 penalty for the strictly convex monotone joint margin+distance logistic model.
 pub const JOINT_L2_LAMBDA: f64 = 0.05;
+/// Mash distance cap: sketches sharing zero hashes take distance `1.0` and are
+/// never called by calibrated distance rules.
+pub const MASH_DISTANCE_CAP: f64 = 1.0;
 /// Deterministic, label-blind tie-breaking rule identifier.
 pub const TIE_RULE: &str = "splitmix64(fnv1a64(selective-tie/<seed>/<scheme>/<fold>/<sample_pos>))";
 /// The four auditable selection/abstention policies in fixed output order.
@@ -650,8 +653,9 @@ pub fn blind_confidence(seed: u64, scheme: &str, fold: usize, sample_pos: usize)
     1.0 - (top53 as f64) * SCALE
 }
 
-/// Exact integer `floor(c * n)` avoiding floating-point underflow on ladder
-/// percentages (e.g. `0.95 * 140 = 133`, not `132`).
+/// Exact integer `floor(c * n)` avoiding floating-point rounding on ladder
+/// percentages (e.g. `0.70 * 90 = 62.99999999999999` in IEEE-754 floats,
+/// whereas exact integer arithmetic gives `63`, not `62`).
 pub fn retention_count(coverage: f64, n: usize) -> usize {
     if coverage >= 1.0 {
         return n;
@@ -719,23 +723,106 @@ fn calibrate_confidence_threshold(values: &[f64], target_coverage: f64) -> f64 {
     }
 }
 
+/// Midpoint strictly below `hi` given `lo < hi`, falling back to `lo` if
+/// floating-point rounding collapses the midpoint onto `hi`.
+fn strict_lower_midpoint(lo: f64, hi: f64) -> f64 {
+    let mid = 0.5 * (lo + hi);
+    if mid < hi { mid } else { lo }
+}
+
+/// Midpoint strictly above `lo` given `hi > lo`, falling back to `hi` if
+/// floating-point rounding collapses the midpoint onto `lo`.
+fn strict_upper_midpoint(hi: f64, lo: f64) -> f64 {
+    let mid = 0.5 * (hi + lo);
+    if mid > lo { mid } else { hi }
+}
+
 /// Threshold `tau_d` calibrated on ascending Mash distances over `T_f` so
-/// `d <= tau_d` retains `retention_count(c, values.len())` calibration samples.
+/// `d < MASH_DISTANCE_CAP && d <= tau_d` calls at most `retention_count(c, n)`
+/// calibration samples, never calls a cap-distance genome (`d >= 1.0`), and
+/// declines any tied block spanning across the keep rank.
 fn calibrate_distance_threshold(distances: &[f64], target_coverage: f64) -> f64 {
-    let m = distances.len();
-    let k_keep = retention_count(target_coverage, m);
-    if target_coverage >= 1.0 || m == 0 || k_keep >= m {
-        return 1.0;
-    }
+    let k_keep = retention_count(target_coverage, distances.len());
     if k_keep == 0 {
         return -1.0;
     }
     let mut sorted = distances.to_vec();
     sorted.sort_by(f64::total_cmp);
+    let m = sorted.partition_point(|&d| d < MASH_DISTANCE_CAP);
+    if m == 0 {
+        return -1.0;
+    }
+    if k_keep >= m {
+        return strict_lower_midpoint(sorted[m - 1], MASH_DISTANCE_CAP);
+    }
     if sorted[k_keep - 1] < sorted[k_keep] {
-        0.5 * (sorted[k_keep - 1] + sorted[k_keep])
+        strict_lower_midpoint(sorted[k_keep - 1], sorted[k_keep])
     } else {
-        sorted[k_keep - 1]
+        let tied_val = sorted[k_keep - 1];
+        let mut start = k_keep - 1;
+        while start > 0 && sorted[start - 1] == tied_val {
+            start -= 1;
+        }
+        if start == 0 {
+            -1.0
+        } else {
+            strict_lower_midpoint(sorted[start - 1], tied_val)
+        }
+    }
+}
+
+/// Threshold `tau_joint` calibrated on descending joint-model confidences of
+/// sub-cap (`d < MASH_DISTANCE_CAP`) training samples over `T_f` so calibrated
+/// `margin_plus_distance` never calls a cap-distance genome (`d >= 1.0`). When
+/// `decline_ties` is true (distance leg active or margin inactive), any tied
+/// block spanning the keep rank `retention_count(c, n)` is declined so ties
+/// never over-call.
+fn calibrate_joint_threshold(
+    joint_confs: &[f64],
+    distances: &[f64],
+    target_coverage: f64,
+    decline_ties: bool,
+) -> f64 {
+    let k_keep = retention_count(target_coverage, joint_confs.len());
+    let mut callable: Vec<f64> = joint_confs
+        .iter()
+        .zip(distances)
+        .filter_map(|(&conf, &d)| (d < MASH_DISTANCE_CAP).then_some(conf))
+        .collect();
+    let m = callable.len();
+    if k_keep == 0 || m == 0 {
+        let max_all = joint_confs
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        return if max_all.is_finite() {
+            max_all + 1.0
+        } else {
+            1.0
+        };
+    }
+    callable.sort_by(|a, b| b.total_cmp(a));
+    if target_coverage >= 1.0 {
+        return callable[m - 1] - 1.0;
+    }
+    if k_keep >= m {
+        return callable[m - 1];
+    }
+    if callable[k_keep - 1] > callable[k_keep] {
+        strict_upper_midpoint(callable[k_keep - 1], callable[k_keep])
+    } else if !decline_ties {
+        callable[k_keep - 1]
+    } else {
+        let tied_val = callable[k_keep - 1];
+        let mut start = k_keep - 1;
+        while start > 0 && callable[start - 1] == tied_val {
+            start -= 1;
+        }
+        if start == 0 {
+            tied_val + 1.0
+        } else {
+            strict_upper_midpoint(callable[start - 1], tied_val)
+        }
     }
 }
 
@@ -1372,6 +1459,8 @@ pub struct FoldCalibration {
     pub train_n: usize,
     pub train_r: usize,
     pub train_s: usize,
+    pub inner_folds_run: usize,
+    pub inner_grouping: String,
     pub inner_null_fits: usize,
     pub inner_unavailable_reason: Option<String>,
     pub thresholds: Vec<CoverageThresholds>,
@@ -1465,6 +1554,8 @@ fn calibrate_fold(
     seed: u64,
     y: &Bits,
     train: &Bits,
+    inner_folds_run: usize,
+    inner_grouping: &str,
     inner_scores: Option<&[f64]>,
     inner_null_fits: usize,
     inner_error: Option<String>,
@@ -1545,18 +1636,13 @@ fn calibrate_fold(
                 .as_ref()
                 .map(|d_vals| calibrate_distance_threshold(d_vals, c));
 
-            let tau_joint = joint_confs.as_ref().map(|j_vals| {
-                if c >= 1.0 {
-                    j_vals.iter().copied().fold(f64::INFINITY, f64::min) - 1.0
-                } else {
-                    let t = calibrate_confidence_threshold(j_vals, c);
-                    if t.is_finite() {
-                        t
-                    } else {
-                        j_vals.iter().copied().fold(f64::NEG_INFINITY, f64::max) + 1.0
-                    }
+            let tau_joint = match (&joint_model, &joint_confs, &dist_vals) {
+                (Some(jm), Some(j_vals), Some(d_vals)) => {
+                    let decline_ties = jm.weight_distance > 0.0 || jm.weight_margin == 0.0;
+                    Some(calibrate_joint_threshold(j_vals, d_vals, c, decline_ties))
                 }
-            });
+                _ => None,
+            };
 
             CoverageThresholds {
                 target_coverage: c,
@@ -1607,6 +1693,8 @@ fn calibrate_fold(
         train_n,
         train_r,
         train_s,
+        inner_folds_run,
+        inner_grouping: inner_grouping.to_string(),
         inner_null_fits,
         inner_unavailable_reason: inner_error,
         thresholds,
@@ -1807,20 +1895,22 @@ fn select_inner_partition<'a>(
     study_groups: Option<&'a [u32]>,
     f: usize,
     cfg: &EvalConfig,
-) -> (Option<&'a [u32]>, usize) {
+) -> (Option<&'a [u32]>, usize, &'static str) {
     if let Some(sg) = study_groups {
         for k in (2..=cfg.inner_folds).rev() {
             let fold = inner_partition_with(y, train, Some(sg), k, cfg.seed, f);
             if validate_folds(y, train, &fold, k).is_ok() {
-                return (Some(sg), k);
+                return (Some(sg), k, "study");
             }
         }
-        return (Some(groups), cfg.inner_folds);
+        return (Some(groups), cfg.inner_folds, "lineage");
     }
     if scheme == "lineage" {
-        (Some(groups), cfg.inner_folds)
+        (Some(groups), cfg.inner_folds, "lineage")
+    } else if tuning.is_some() {
+        (tuning, cfg.inner_folds, "duplicate_group")
     } else {
-        (tuning, cfg.inner_folds)
+        (None, cfg.inner_folds, "random")
     }
 }
 
@@ -1908,6 +1998,7 @@ pub fn evaluate_split(
     // distances d_inner (inside T_f only) and d_outer (E_f vs T_f only).
     let mut fold_test_pos: Vec<Vec<usize>> = Vec::with_capacity(n_folds);
     let mut fold_oofs: Vec<InnerOof> = Vec::with_capacity(n_folds);
+    let mut fold_inner_meta: Vec<(usize, &'static str)> = Vec::with_capacity(n_folds);
     let mut fold_d_inner: Vec<Option<Vec<f64>>> = Vec::with_capacity(n_folds);
     let mut fold_d_outer: Vec<Option<Vec<f64>>> = Vec::with_capacity(n_folds);
     let mut dist_fold_error: Option<String> = None;
@@ -1919,7 +2010,7 @@ pub fn evaluate_split(
             test.and(train).count() == 0,
             "outer fold {f} trains on a sample it tests"
         );
-        let (part_groups, k_inner) = select_inner_partition(
+        let (part_groups, k_inner, inner_grouping) = select_inner_partition(
             scheme,
             y,
             train,
@@ -1929,6 +2020,7 @@ pub fn evaluate_split(
             f,
             cfg,
         );
+        fold_inner_meta.push((k_inner, inner_grouping));
         let oof = collect_inner_oof(
             dataset,
             scheme,
@@ -2024,12 +2116,15 @@ pub fn evaluate_split(
             if let Some(ref e) = err_opt {
                 inner_score_unavailable.get_or_insert_with(|| format!("fold {f}: {e}"));
             }
+            let (inner_folds_run, inner_grouping) = fold_inner_meta[f];
             calibrations.push(calibrate_fold(
                 f,
                 scheme,
                 cfg.seed,
                 y,
                 &trains[f],
+                inner_folds_run,
+                inner_grouping,
                 scores_opt,
                 null_fits,
                 err_opt,
@@ -2133,7 +2228,7 @@ pub fn evaluate_split(
                             "mash_distance" => {
                                 let d = fold_d_outer[f].as_ref().unwrap()[u];
                                 let tau_d = thr.tau_distance.unwrap();
-                                if target_c >= 1.0 || d <= tau_d {
+                                if d < MASH_DISTANCE_CAP && (target_c >= 1.0 || d <= tau_d) {
                                     cal_fold.record_call(truth_r, pred_r);
                                 } else {
                                     cal_fold
@@ -2144,17 +2239,22 @@ pub fn evaluate_split(
                                 if outer_null {
                                     cal_fold.record_abstain(truth_r, AbstainReason::NullFit);
                                 } else {
+                                    let d = fold_d_outer[f].as_ref().unwrap()[u];
                                     let tau_j = thr.tau_joint.unwrap();
-                                    if target_c >= 1.0 || conf >= tau_j {
+                                    if d < MASH_DISTANCE_CAP && (target_c >= 1.0 || conf >= tau_j) {
                                         cal_fold.record_call(truth_r, pred_r);
                                     } else {
-                                        let reason = classify_joint_abstain(
-                                            (s - 0.5).abs(),
-                                            fold_d_outer[f].as_ref().unwrap()[u],
-                                            thr.tau_margin,
-                                            thr.tau_distance.unwrap(),
-                                            cal.joint_model.as_ref().unwrap(),
-                                        );
+                                        let reason = if d >= MASH_DISTANCE_CAP {
+                                            AbstainReason::OodMashDistance
+                                        } else {
+                                            classify_joint_abstain(
+                                                (s - 0.5).abs(),
+                                                d,
+                                                thr.tau_margin,
+                                                thr.tau_distance.unwrap(),
+                                                cal.joint_model.as_ref().unwrap(),
+                                            )
+                                        };
                                         cal_fold.record_abstain(truth_r, reason);
                                     }
                                 }
@@ -2743,13 +2843,36 @@ mod tests {
         x.push_row(Bits::from_indices(n, (0..n).filter(|i| i % 2 == 0)).words());
         let sample_ids: Vec<String> = (0..n).map(|i| format!("562.{}", 70000 + i)).collect();
         let cfg = EvalConfig {
-            folds: 2,
+            folds: 4,
             inner_folds: 2,
+            screened_features: 123,
+            scm_max_rules: 7,
+            cart_max_depth: 6,
+            forest: crate::learn::tree::ForestParams {
+                n_trees: 19,
+                subsample: 0.75,
+                max_depth: 9,
+                min_leaf: 4,
+                ..Default::default()
+            },
+            gbt: crate::learn::gbt::GbtParams {
+                rounds: 17,
+                learning_rate: 0.08,
+                max_depth: 5,
+                lambda: 2.5,
+                min_child_weight: 3.0,
+                colsample: 0.6,
+                patience: 4,
+                ..Default::default()
+            },
+            lasso_lambdas: 11,
+            seed: 42,
             ..Default::default()
         };
+        let min_support = 7u32;
         let unavail_split = SplitResult {
             scheme: "lineage".into(),
-            folds: 2,
+            folds: 4,
             n_groups: 12,
             test_fold: vec![],
             learners: vec![],
@@ -2767,7 +2890,7 @@ mod tests {
                 &y,
                 &groups,
                 &[],
-                3,
+                min_support,
                 &cfg,
                 &[unavail_split],
                 None,
@@ -2784,6 +2907,33 @@ mod tests {
             Some("synthetic unavailable")
         );
         assert!(parsed.learners.is_empty());
+        // N10, N12-N15: verify every recorded run_settings field matches cfg and min_support.
+        assert_eq!(parsed.run_settings.folds, 4);
+        assert_eq!(parsed.run_settings.inner_folds, 2);
+        assert_eq!(parsed.run_settings.min_support, 7);
+        assert_eq!(parsed.run_settings.screened_features, 123);
+        assert_eq!(parsed.run_settings.scm_max_rules, 7);
+        assert_eq!(parsed.run_settings.cart_max_depth, 6);
+        assert_eq!(parsed.run_settings.rf_n_trees, 19);
+        assert_eq!(parsed.run_settings.rf_subsample, 0.75);
+        assert_eq!(parsed.run_settings.rf_max_depth, 9);
+        assert_eq!(parsed.run_settings.rf_min_leaf, 4);
+        assert_eq!(parsed.run_settings.gbt_rounds, 17);
+        assert_eq!(parsed.run_settings.gbt_learning_rate, 0.08);
+        assert_eq!(parsed.run_settings.gbt_max_depth, 5);
+        assert_eq!(parsed.run_settings.gbt_lambda, 2.5);
+        assert_eq!(parsed.run_settings.gbt_min_child_weight, 3.0);
+        assert_eq!(parsed.run_settings.gbt_colsample, 0.6);
+        assert_eq!(parsed.run_settings.gbt_patience, 4);
+        assert_eq!(parsed.run_settings.lasso_lambdas, 11);
+        assert_eq!(parsed.run_settings.seed, 42);
+        assert_eq!(
+            parsed.run_settings.learners,
+            LEARNERS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect::<Vec<_>>()
+        );
         for id in &sample_ids {
             assert!(!files[0].1.contains(id));
         }
@@ -2854,6 +3004,68 @@ mod tests {
                 );
             }
         }
+
+        // N01, N02, N03, N05: pin exact FNV-1a + SplitMix64 tie_rank and
+        // blind_confidence reference vectors across seed, scheme, fold, and pos.
+        let golden = [
+            (
+                42u64,
+                "random",
+                0usize,
+                0usize,
+                0x5ada_afc1_8c68_f2c4u64,
+                0x3fe4_a4aa_07ce_72e2u64,
+            ),
+            (
+                42,
+                "lineage",
+                0,
+                0,
+                0x8086_5978_2d6e_0eb6,
+                0x3fdf_de69_a1f4_a47e,
+            ),
+            (
+                42,
+                "study-whole",
+                1,
+                7,
+                0x16ca_d33d_6142_1984,
+                0x3fed_26a5_9853_d7bd,
+            ),
+            (
+                42,
+                "time",
+                2,
+                13,
+                0xb8b1_760b_ca38_6ea5,
+                0x3fd1_d3a2_7d0d_71e6,
+            ),
+            (
+                7,
+                "lineage",
+                0,
+                0,
+                0xa9f5_c7d3_944a_4e3b,
+                0x3fd5_828e_0b1a_ed6e,
+            ),
+        ];
+        for (seed, scheme, fold, pos, want_rank, want_conf_bits) in golden {
+            assert_eq!(
+                tie_rank(seed, scheme, fold, pos),
+                want_rank,
+                "tie_rank mismatch for ({seed}, {scheme}, {fold}, {pos})"
+            );
+            assert_eq!(
+                blind_confidence(seed, scheme, fold, pos).to_bits(),
+                want_conf_bits,
+                "blind_confidence mismatch for ({seed}, {scheme}, {fold}, {pos})"
+            );
+        }
+        assert_ne!(
+            tie_rank(42, "random", 0, 0),
+            tie_rank(42, "lineage", 0, 0),
+            "N05: tie_rank must depend on scheme"
+        );
 
         // S06: tie_rank must depend on fold.
         for pos in 0..20 {
@@ -2942,9 +3154,19 @@ mod tests {
             "expected midpoint 0.175, got {tau}"
         );
 
-        // S11: distance cut-off at c = 1.0 must be 1.0 (not 0.0).
-        let dists = [0.01, 0.05, 0.12, 0.25];
-        assert_eq!(calibrate_distance_threshold(&dists, 1.0), 1.0);
+        // S10 & S11 & F6: distance cut-off sorts ascending, stays strictly below
+        // cap 1.0, and exceeds 0.0 at full coverage (0.5 * (0.25 + 1.0) = 0.625).
+        let dists = [0.25, 0.01, 0.12, 0.05];
+        assert!(
+            (calibrate_distance_threshold(&dists, 1.0) - 0.625).abs() < 1e-12,
+            "expected 0.625 at c=1.0, got {}",
+            calibrate_distance_threshold(&dists, 1.0)
+        );
+        assert!(
+            (calibrate_distance_threshold(&dists, 0.50) - 0.085).abs() < 1e-12,
+            "S10: expected ascending midpoint 0.085 at c=0.50, got {}",
+            calibrate_distance_threshold(&dists, 0.50)
+        );
 
         // S33 & S54 via calibrate_fold:
         // Scores at 0.01 and 0.99 give margin 0.49 (> 0.40); clamping at 0.5 keeps 0.49, not 0.40.
@@ -2969,14 +3191,19 @@ mod tests {
             42,
             &y,
             &train,
+            3,
+            "lineage",
             Some(&scores),
             0,
             None,
             Some(&d_inner),
         );
+        assert_eq!(cal.inner_folds_run, 3);
+        assert_eq!(cal.inner_grouping, "lineage");
         // Rung 0 is c = 1.00; rung 3 is c = 0.85.
+        // max(d_inner) = 0.20 => midpoint with cap 1.0 is 0.60 (< 1.0, > 0.0).
         assert_eq!(cal.thresholds[0].target_coverage, 1.0);
-        assert_eq!(cal.thresholds[0].tau_distance, Some(1.0));
+        assert!((cal.thresholds[0].tau_distance.unwrap() - 0.60).abs() < 1e-12);
         let jm = cal.joint_model.as_ref().unwrap();
         let min_j = (0..n)
             .map(|i| jm.confidence((scores[i] - 0.5).abs(), d_inner[i]))
@@ -3039,6 +3266,8 @@ mod tests {
             42,
             &y,
             &train,
+            3,
+            "lineage",
             Some(&scores),
             0,
             None,
@@ -3129,5 +3358,249 @@ mod tests {
             "{} vs {rwd}",
             jm.weight_distance
         );
+    }
+
+    #[test]
+    fn distance_and_joint_thresholds_exclude_cap_and_decline_spanning_ties() {
+        // 1. Study-like tied-at-cap layout: 120 sub-cap in [0.01, 0.248] + 30 at cap 1.0.
+        // At c = 0.85, k = retention_count(0.85, 150) = 127 >= m = 120.
+        // Threshold must stay strictly below 1.0 and call <= 120 (0 cap genomes), never 150.
+        let mut study_dists: Vec<f64> = (0..120).map(|i| 0.01 + 0.002 * i as f64).collect();
+        study_dists.extend(std::iter::repeat_n(1.0, 30));
+        let max_sub = 0.01 + 0.002 * 119.0;
+        let tau_study = calibrate_distance_threshold(&study_dists, 0.85);
+        assert!(tau_study < MASH_DISTANCE_CAP, "tau_study={tau_study}");
+        assert!(
+            (tau_study - 0.5 * (max_sub + MASH_DISTANCE_CAP)).abs() < 1e-12,
+            "tau_study={tau_study}"
+        );
+        let called_study = study_dists
+            .iter()
+            .filter(|&&d| d < MASH_DISTANCE_CAP && d <= tau_study)
+            .count();
+        assert_eq!(called_study, 120);
+
+        // 2. Non-cap tied block spanning keep rank:
+        // [0.1, 0.2, 0.5, 0.5, 0.5, 0.8], c = 0.50, k = 3 -> decline tied block (call 2, not 5).
+        let tied_mid = [0.8, 0.5, 0.1, 0.5, 0.2, 0.5];
+        let tau_mid = calibrate_distance_threshold(&tied_mid, 0.50);
+        assert!((tau_mid - 0.35).abs() < 1e-12, "tau_mid={tau_mid}");
+        assert_eq!(tied_mid.iter().filter(|&&d| d <= tau_mid).count(), 2);
+
+        // 3. Tied block starting at index 0: [0.2, 0.2, 0.2, 0.5], c = 0.50, k = 2 -> call 0, not 3.
+        let tied_zero = [0.2, 0.5, 0.2, 0.2];
+        let tau_zero = calibrate_distance_threshold(&tied_zero, 0.50);
+        assert_eq!(tau_zero, -1.0);
+        assert_eq!(tied_zero.iter().filter(|&&d| d <= tau_zero).count(), 0);
+
+        // 4. All-cap distances, k == 0, and empty input all return -1.0 (call 0).
+        let all_cap = [1.0, 1.0, 1.0, 1.0];
+        assert_eq!(calibrate_distance_threshold(&all_cap, 0.85), -1.0);
+        assert_eq!(calibrate_distance_threshold(&all_cap, 1.0), -1.0);
+        assert_eq!(calibrate_distance_threshold(&tied_mid, 0.0), -1.0);
+        assert_eq!(calibrate_distance_threshold(&[], 0.85), -1.0);
+
+        // 5. ULP adjacency guard in strict_lower_midpoint keeps threshold strictly below hi.
+        let just_below_one = f64::from_bits(MASH_DISTANCE_CAP.to_bits() - 1);
+        assert!(just_below_one < MASH_DISTANCE_CAP);
+        assert_eq!(
+            strict_lower_midpoint(just_below_one, MASH_DISTANCE_CAP),
+            just_below_one
+        );
+        assert!(calibrate_distance_threshold(&[just_below_one, 1.0], 0.85) < MASH_DISTANCE_CAP);
+        let just_below_half = f64::from_bits(0.5_f64.to_bits() - 1);
+        assert_eq!(
+            calibrate_distance_threshold(&[just_below_half, 0.5, 0.5, 0.8], 0.50),
+            just_below_half
+        );
+
+        // 6. Joint threshold: excludes cap genomes even with high confidence, declines
+        // spanning ties, and respects c = 1.0 / k == 0 / empty / all-cap / ULP adjacency.
+        // 4 samples: 2 sub-cap (confs 0.8, 0.4) and 2 at cap 1.0 (huge conf 5.0, 4.0).
+        // At c = 0.75, k = 3 >= m = 2 => tau_joint = 0.4 (lowest sub-cap conf), calling 2 sub-cap.
+        let j_confs = [5.0, 0.4, 4.0, 0.8];
+        let j_dists = [1.0, 0.2, 1.0, 0.1];
+        let tau_j_cap = calibrate_joint_threshold(&j_confs, &j_dists, 0.75, true);
+        assert!((tau_j_cap - 0.4).abs() < 1e-12, "tau_j_cap={tau_j_cap}");
+        let called_j_cap = j_confs
+            .iter()
+            .zip(&j_dists)
+            .filter(|&(&conf, &d)| d < MASH_DISTANCE_CAP && conf >= tau_j_cap)
+            .count();
+        assert_eq!(called_j_cap, 2);
+
+        // At c = 0.50, k = 2 == m = 2 => still 0.4; at c = 0.25, k = 1 < m = 2 => midpoint 0.6.
+        let tau_j_one = calibrate_joint_threshold(&j_confs, &j_dists, 0.25, true);
+        assert!((tau_j_one - 0.6).abs() < 1e-12, "tau_j_one={tau_j_one}");
+
+        // Non-cap tied block spanning keep rank: [0.9, 0.8, 0.5, 0.5, 0.5, 0.1], k = 3:
+        // - decline_ties=true  -> 0.65 (calls 2, not 5)
+        // - decline_ties=false -> 0.50 (matches score_margin when weight_distance == 0)
+        let j_tied = [0.1, 0.5, 0.9, 0.5, 0.8, 0.5];
+        let j_sub_dists = [0.1; 6];
+        let tau_j_mid = calibrate_joint_threshold(&j_tied, &j_sub_dists, 0.50, true);
+        assert!((tau_j_mid - 0.65).abs() < 1e-12, "tau_j_mid={tau_j_mid}");
+        assert_eq!(j_tied.iter().filter(|&&c| c >= tau_j_mid).count(), 2);
+        let tau_j_margin_tie = calibrate_joint_threshold(&j_tied, &j_sub_dists, 0.50, false);
+        assert!((tau_j_margin_tie - 0.5).abs() < 1e-12);
+
+        // Tied block starting at index 0: [0.5, 0.5, 0.5, 0.1], k = 2 -> 1.5 (calls 0, not 3).
+        let j_tied0 = [0.5, 0.1, 0.5, 0.5];
+        let tau_j0 = calibrate_joint_threshold(&j_tied0, &[0.1; 4], 0.50, true);
+        assert!((tau_j0 - 1.5).abs() < 1e-12, "tau_j0={tau_j0}");
+        assert_eq!(j_tied0.iter().filter(|&&c| c >= tau_j0).count(), 0);
+
+        // All-cap, k == 0, and empty slice return strictly above max_all (or 1.0 when empty).
+        assert_eq!(
+            calibrate_joint_threshold(&[2.0, 3.0], &[1.0, 1.0], 0.85, true),
+            4.0
+        );
+        assert_eq!(
+            calibrate_joint_threshold(&[2.0, 3.0], &[0.1, 0.2], 0.0, true),
+            4.0
+        );
+        assert_eq!(calibrate_joint_threshold(&[], &[], 0.85, true), 1.0);
+
+        // ULP adjacency guard in strict_upper_midpoint keeps threshold strictly above lo.
+        let just_above_half = f64::from_bits(0.5_f64.to_bits() + 1);
+        assert!(just_above_half > 0.5);
+        assert_eq!(strict_upper_midpoint(just_above_half, 0.5), just_above_half);
+        assert_eq!(
+            calibrate_joint_threshold(&[just_above_half, 0.5, 0.5, 0.1], &[0.1; 4], 0.50, true),
+            just_above_half
+        );
+    }
+
+    #[test]
+    fn study_inner_partition_records_step_down_and_lineage_fallback() {
+        assert!(is_study_scheme("study-whole"));
+        assert!(is_study_scheme("study-no-train"));
+        assert!(!is_study_scheme("lineage"));
+        assert!(!is_study_scheme("random"));
+        assert!(!is_study_scheme("time"));
+
+        // 120 samples in 12 lineages of 10, balanced 5 R / 5 S per lineage.
+        let n = 120usize;
+        let y = Bits::from_indices(n, (0..n).filter(|i| i % 2 == 0));
+        let groups: Vec<u32> = (0..n as u32).map(|i| i / 10).collect();
+        let cfg = EvalConfig {
+            folds: 3,
+            inner_folds: 3,
+            ..Default::default()
+        };
+
+        // Layout 1: study-whole with 3 test folds (lineages 0..9) + train-only studies (lineages 9..12).
+        // Every outer train fold has 2 other test study-folds + 1 train-only study group => 3 inner folds, "study".
+        let tested1: Vec<usize> = (0..90).collect();
+        let test_fold1: Vec<usize> = (0..90).map(|i| i / 30).collect();
+        let trains1: Vec<Bits> = (0..3)
+            .map(|f| Bits::from_indices(n, (0..n).filter(|&i| i >= 90 || i / 30 != f)))
+            .collect();
+        let sg1 = outer_study_groups(n, &trains1, &tested1, &test_fold1);
+        // N25: train-only samples (90..120) must get group ID 3 (= trains.len()), NEVER 0!
+        for (i, &g_id) in sg1.iter().enumerate().skip(90) {
+            assert_eq!(g_id, 3, "N25: train-only sample {i} must not join fold 0");
+        }
+        for (f, train) in trains1.iter().enumerate() {
+            let (part, k, grp) = select_inner_partition(
+                "study-whole",
+                &y,
+                train,
+                &groups,
+                None,
+                Some(&sg1),
+                f,
+                &cfg,
+            );
+            assert_eq!((k, grp), (3, "study"), "layout 1 fold {f}");
+            assert_eq!(part, Some(sg1.as_slice()));
+            let inner = inner_partition_with(&y, train, part, k, cfg.seed, f);
+            // Verify zero outer study groups are split across inner folds.
+            let mut seen_fold = HashMap::new();
+            for i in train.iter_ones() {
+                let prev = *seen_fold.entry(sg1[i]).or_insert(inner[i]);
+                assert_eq!(prev, inner[i], "study group {} split on fold {f}", sg1[i]);
+            }
+        }
+
+        // Layout 2: study-no-train3 (`study-*`) with 3 test folds and NO train-only study.
+        // Every outer train fold has 2 study groups => steps down to k = 2, keeping "study".
+        let tested2: Vec<usize> = (0..n).collect();
+        let test_fold2: Vec<usize> = (0..n).map(|i| i / 40).collect();
+        let trains2: Vec<Bits> = (0..3)
+            .map(|f| Bits::from_indices(n, (0..n).filter(|&i| i / 40 != f)))
+            .collect();
+        let sg2 = outer_study_groups(n, &trains2, &tested2, &test_fold2);
+        for (f, train) in trains2.iter().enumerate() {
+            let (part, k, grp) = select_inner_partition(
+                "study-no-train3",
+                &y,
+                train,
+                &groups,
+                None,
+                Some(&sg2),
+                f,
+                &cfg,
+            );
+            assert_eq!((k, grp), (2, "study"), "layout 2 fold {f}");
+            assert_eq!(part, Some(sg2.as_slice()));
+        }
+
+        // Layout 3: study-no-train2 (`study-*`) with 2 test folds and NO train-only study.
+        // Every outer train fold has only 1 study group => falls back to lineage groups, k = 3, "lineage".
+        let tested3: Vec<usize> = (0..n).collect();
+        let test_fold3: Vec<usize> = (0..n).map(|i| i / 60).collect();
+        let trains3: Vec<Bits> = (0..2)
+            .map(|f| Bits::from_indices(n, (0..n).filter(|&i| i / 60 != f)))
+            .collect();
+        let sg3 = outer_study_groups(n, &trains3, &tested3, &test_fold3);
+        for (f, train) in trains3.iter().enumerate() {
+            let (part, k, grp) = select_inner_partition(
+                "study-no-train2",
+                &y,
+                train,
+                &groups,
+                None,
+                Some(&sg3),
+                f,
+                &cfg,
+            );
+            assert_eq!((k, grp), (3, "lineage"), "layout 3 fold {f}");
+            assert_eq!(part, Some(groups.as_slice()));
+        }
+
+        // Non-study schemes: lineage -> "lineage", duplicate tuning -> "duplicate_group", ungrouped -> "random".
+        let dup_tuning: Vec<u32> = (0..n as u32).map(|i| i / 2).collect();
+        let (p_lin, k_lin, g_lin) = select_inner_partition(
+            "lineage",
+            &y,
+            &trains1[0],
+            &groups,
+            Some(&groups),
+            None,
+            0,
+            &cfg,
+        );
+        assert_eq!(
+            (p_lin, k_lin, g_lin),
+            (Some(groups.as_slice()), 3, "lineage")
+        );
+        let (p_dup, k_dup, g_dup) = select_inner_partition(
+            "random",
+            &y,
+            &trains1[0],
+            &groups,
+            Some(&dup_tuning),
+            None,
+            0,
+            &cfg,
+        );
+        assert_eq!(
+            (p_dup, k_dup, g_dup),
+            (Some(dup_tuning.as_slice()), 3, "duplicate_group")
+        );
+        let (p_rnd, k_rnd, g_rnd) =
+            select_inner_partition("random", &y, &trains1[0], &groups, None, None, 0, &cfg);
+        assert_eq!((p_rnd, k_rnd, g_rnd), (None, 3, "random"));
     }
 }

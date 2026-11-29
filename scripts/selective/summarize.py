@@ -78,7 +78,10 @@ SIGN_TEST_ANNOTATION = (
 )
 # General literal identifier token rule plus the numeric dot-token rule from scripts/c7-outside/scan.py.
 LITERAL_ID_TOKEN = re.compile(r"[A-Za-z0-9_.-]+")
-GENOME_ID_TOKEN = re.compile(r"(?<![\w.])\d+\.\d+(?!\d)")
+ID_SEGMENT_RE = re.compile(r"[^_-]+")
+GENOME_ID_TOKEN = re.compile(r"(?<![\w.])\d+\.\d+(?![A-Za-z0-9])")
+VALID_INNER_GROUPINGS = ("study", "lineage", "duplicate_group", "random")
+_UNSET = object()
 
 
 def r12(value):
@@ -108,7 +111,13 @@ def _is_nonneg_int(val):
     return isinstance(val, int) and not isinstance(val, bool) and val >= 0
 
 
+def _is_finite_number(val):
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+
+
 def validate_accounting(acc, context, require_conformal=False):
+    if not isinstance(acc, dict):
+        raise ValueError(f"{context}: expected accounting object")
     for key in ("n", "n_r", "n_s", "called", "called_r", "called_s", "abstain_r", "abstain_s", "tp", "fp", "tn", "fn"):
         if not _is_nonneg_int(acc.get(key)):
             raise ValueError(f"{context}: invalid count field {key!r}")
@@ -136,20 +145,44 @@ def validate_accounting(acc, context, require_conformal=False):
     if sum(reasons.values()) != acc["abstain_r"] + acc["abstain_s"]:
         raise ValueError(f"{context}: abstain_reasons sum != abstain_r + abstain_s")
 
+    for cname, num, den in (
+        ("coverage", acc["called"], acc["n"]),
+        ("coverage_r", acc["called_r"], acc["n_r"]),
+        ("coverage_s", acc["called_s"], acc["n_s"]),
+    ):
+        if cname not in acc:
+            raise ValueError(f"{context}: missing {cname}")
+        cval = acc[cname]
+        if den == 0:
+            if cval is not None:
+                raise ValueError(f"{context}: {cname} must be null when denominator is 0")
+        else:
+            if not _is_finite_number(cval):
+                raise ValueError(f"{context}: {cname} must be a finite number")
+            if not math.isclose(float(cval), num / den, abs_tol=1e-12):
+                raise ValueError(f"{context}: {cname} differs from {num} / {den}")
+
     def check_rate(name, want_x, want_n):
         obj = acc.get(name)
         if not isinstance(obj, dict):
             raise ValueError(f"{context}: missing rate object {name}")
-        if obj.get("x") != want_x or obj.get("n") != want_n:
-            raise ValueError(f"{context}: {name} counts ({obj.get('x')}/{obj.get('n')}) != ({want_x}/{want_n})")
+        if not _is_nonneg_int(obj.get("x")) or not _is_nonneg_int(obj.get("n")):
+            raise ValueError(f"{context}: {name} has invalid integer counts")
+        if obj["x"] != want_x or obj["n"] != want_n:
+            raise ValueError(f"{context}: {name} counts ({obj['x']}/{obj['n']}) != ({want_x}/{want_n})")
         want_sparse = want_n < SPARSE_DENOMINATOR_MIN
         if obj.get("sparse_denominator") is not want_sparse:
             raise ValueError(f"{context}: {name}.sparse_denominator mismatch")
+        if "rate" not in obj:
+            raise ValueError(f"{context}: {name} missing rate")
+        rate = obj["rate"]
         if want_n == 0:
-            if obj.get("rate") is not None:
+            if rate is not None:
                 raise ValueError(f"{context}: {name}.rate must be null when n == 0")
         else:
-            if not math.isclose(obj["rate"], want_x / want_n, abs_tol=1e-12):
+            if not _is_finite_number(rate):
+                raise ValueError(f"{context}: {name}.rate must be a finite number")
+            if not math.isclose(float(rate), want_x / want_n, abs_tol=1e-12):
                 raise ValueError(f"{context}: {name}.rate differs from x / n")
 
     check_rate("vme_called", acc["fn"], acc["called_r"])
@@ -180,7 +213,7 @@ def validate_doc(doc, source="<memory>"):
         raise ValueError(f"{source}: unexpected wall-clock field 'seconds'")
     if doc.get("format") != FORMAT:
         raise ValueError(f"{source}: format {doc.get('format')!r} != {FORMAT!r}")
-    if doc.get("evaluation_revision") != EVALUATION_REVISION:
+    if not _is_nonneg_int(doc.get("evaluation_revision")) or doc["evaluation_revision"] != EVALUATION_REVISION:
         raise ValueError(f"{source}: evaluation_revision {doc.get('evaluation_revision')!r} != {EVALUATION_REVISION}")
     for key in ("dataset", "species_slug", "antibiotic", "scheme"):
         if not isinstance(doc.get(key), str) or not doc[key]:
@@ -194,17 +227,26 @@ def validate_doc(doc, source="<memory>"):
     consts = doc.get("constants")
     if not isinstance(consts, dict):
         raise ValueError(f"{source}: missing constants metadata")
-    if not math.isclose(float(consts.get("primary_coverage", -1.0)), PRIMARY_COVERAGE, abs_tol=1e-12):
+    pc = consts.get("primary_coverage")
+    if not _is_finite_number(pc) or not math.isclose(float(pc), PRIMARY_COVERAGE, abs_tol=1e-12):
         raise ValueError(f"{source}: primary_coverage != {PRIMARY_COVERAGE}")
-    if consts.get("sparse_denominator_min") != SPARSE_DENOMINATOR_MIN:
+    sdm = consts.get("sparse_denominator_min")
+    if not _is_nonneg_int(sdm) or sdm != SPARSE_DENOMINATOR_MIN:
         raise ValueError(f"{source}: sparse_denominator_min != {SPARSE_DENOMINATOR_MIN}")
     ladder = consts.get("coverage_ladder")
-    if not isinstance(ladder, list) or len(ladder) != len(COVERAGE_LADDER) or not all(
-        math.isclose(float(a), b, abs_tol=1e-12) for a, b in zip(ladder, COVERAGE_LADDER)
+    if (
+        not isinstance(ladder, list)
+        or len(ladder) != len(COVERAGE_LADDER)
+        or not all(
+            _is_finite_number(a) and math.isclose(float(a), b, abs_tol=1e-12)
+            for a, b in zip(ladder, COVERAGE_LADDER)
+        )
     ):
         raise ValueError(f"{source}: coverage_ladder mismatch")
 
     if doc.get("unavailable_reason") is not None:
+        if not isinstance(doc["unavailable_reason"], str) or not doc["unavailable_reason"]:
+            raise ValueError(f"{source}: unavailable_reason must be a non-empty string")
         if doc.get("learners"):
             raise ValueError(f"{source}: unavailable split must have empty learners")
         return
@@ -213,18 +255,42 @@ def validate_doc(doc, source="<memory>"):
         raise ValueError(f"{source}: tested_resistant + tested_susceptible != tested")
 
     learners = doc.get("learners")
-    if not isinstance(learners, list) or [lr.get("learner") for lr in learners] != list(LEARNERS):
+    if (
+        not isinstance(learners, list)
+        or not all(isinstance(lr, dict) for lr in learners)
+        or [lr.get("learner") for lr in learners] != list(LEARNERS)
+    ):
         raise ValueError(f"{source}: learners must match {list(LEARNERS)} in pipeline order")
 
     for lr in learners:
         lname = lr["learner"]
+        cals = lr.get("calibrations")
+        if not isinstance(cals, list) or len(cals) != doc["folds"]:
+            raise ValueError(f"{source} {lname}: expected {doc['folds']} fold calibration records")
+        for fi, cal in enumerate(cals):
+            cctx = f"{source} {lname} calibrations[{fi}]"
+            if not isinstance(cal, dict):
+                raise ValueError(f"{cctx}: calibration record must be an object")
+            if not _is_nonneg_int(cal.get("fold")) or cal["fold"] != fi:
+                raise ValueError(f"{cctx}: invalid fold index")
+            if not _is_nonneg_int(cal.get("inner_folds_run")) or cal["inner_folds_run"] < 1:
+                raise ValueError(f"{cctx}: inner_folds_run must be a positive integer")
+            if cal.get("inner_grouping") not in VALID_INNER_GROUPINGS:
+                raise ValueError(f"{cctx}: invalid inner_grouping {cal.get('inner_grouping')!r}")
+
         policies = lr.get("policies")
-        if not isinstance(policies, list) or [p.get("policy") for p in policies] != list(POLICIES):
+        if (
+            not isinstance(policies, list)
+            or not all(isinstance(p, dict) for p in policies)
+            or [p.get("policy") for p in policies] != list(POLICIES)
+        ):
             raise ValueError(f"{source} {lname}: policies must match {list(POLICIES)} in order")
         for pol in policies:
             pname = pol["policy"]
-            if not pol.get("available"):
-                if not pol.get("unavailable_reason"):
+            if not isinstance(pol.get("available"), bool):
+                raise ValueError(f"{source} {lname} {pname}: available must be a boolean")
+            if not pol["available"]:
+                if not isinstance(pol.get("unavailable_reason"), str) or not pol["unavailable_reason"]:
                     raise ValueError(f"{source} {lname} {pname}: unavailable policy must state unavailable_reason")
                 continue
             for layer in LAYERS:
@@ -233,14 +299,35 @@ def validate_doc(doc, source="<memory>"):
                     raise ValueError(f"{source} {lname} {pname} {layer}: expected {len(COVERAGE_LADDER)} rungs")
                 for idx, (pt, want_c) in enumerate(zip(pts, COVERAGE_LADDER)):
                     ctx = f"{source} {lname} {pname} {layer}[{idx}]"
-                    if not math.isclose(float(pt.get("target_coverage", -1.0)), want_c, abs_tol=1e-12):
+                    if not isinstance(pt, dict):
+                        raise ValueError(f"{ctx}: operating point must be an object")
+                    tc = pt.get("target_coverage")
+                    if not _is_finite_number(tc) or not math.isclose(float(tc), want_c, abs_tol=1e-12):
                         raise ValueError(f"{ctx}: target_coverage mismatch")
                     validate_accounting(pt, ctx, require_conformal=False)
                     if pt["n"] != doc["tested"] or pt["n_r"] != doc["tested_resistant"]:
                         raise ValueError(f"{ctx}: accounting totals differ from split tested counts")
-                    folds = pt.get("folds", [])
+                    folds = pt.get("folds")
                     if not isinstance(folds, list) or len(folds) != doc["folds"]:
                         raise ValueError(f"{ctx}: expected {doc['folds']} fold records")
+                    for fi, f in enumerate(folds):
+                        fctx = f"{ctx} fold[{fi}]"
+                        if not isinstance(f, dict):
+                            raise ValueError(f"{fctx}: fold record must be an object")
+                        for fkey in (
+                            "fold", "n", "n_r", "n_s", "called", "called_r", "called_s",
+                            "abstain_r", "abstain_s", "tp", "fp", "tn", "fn",
+                        ):
+                            if not _is_nonneg_int(f.get(fkey)):
+                                raise ValueError(f"{fctx}: invalid integer field {fkey!r}")
+                        if f["n_r"] + f["n_s"] != f["n"]:
+                            raise ValueError(f"{fctx}: n_r + n_s != n")
+                        if f["called_r"] + f["called_s"] != f["called"]:
+                            raise ValueError(f"{fctx}: called_r + called_s != called")
+                        if f["tp"] + f["fn"] != f["called_r"] or f["tn"] + f["fp"] != f["called_s"]:
+                            raise ValueError(f"{fctx}: confusion counts mismatch")
+                        if f["called_r"] + f["abstain_r"] != f["n_r"] or f["called_s"] + f["abstain_s"] != f["n_s"]:
+                            raise ValueError(f"{fctx}: called + abstain != class total")
                     if sum(f["called"] for f in folds) != pt["called"] or sum(f["n"] for f in folds) != pt["n"]:
                         raise ValueError(f"{ctx}: fold counts do not sum to pooled counts")
                     if layer == "matched_coverage":
@@ -251,8 +338,14 @@ def validate_doc(doc, source="<memory>"):
                                     f"{ctx} fold {f['fold']}: matched_coverage called={f['called']} "
                                     f"!= floor({want_c} * {f['n']})={want_keep}"
                                 )
-        if lr.get("mondrian_conformal_available"):
-            for ci, pt in enumerate(lr.get("mondrian_conformal", [])):
+        mc_avail = lr.get("mondrian_conformal_available")
+        if not isinstance(mc_avail, bool):
+            raise ValueError(f"{source} {lname}: mondrian_conformal_available must be a boolean")
+        if mc_avail:
+            mc_pts = lr.get("mondrian_conformal")
+            if not isinstance(mc_pts, list):
+                raise ValueError(f"{source} {lname}: mondrian_conformal must be a list")
+            for ci, pt in enumerate(mc_pts):
                 validate_accounting(pt, f"{source} {lname} mondrian_conformal[{ci}]", require_conformal=True)
 
 
@@ -812,35 +905,72 @@ def _compile_extra_id_pattern(ids):
     if not extra:
         return None
     return re.compile(
-        r"(?<![A-Za-z0-9_.-])(?:"
+        r"(?<![A-Za-z0-9.])(?:"
         + "|".join(re.escape(gid) for gid in sorted(extra, key=len, reverse=True))
-        + r")(?![A-Za-z0-9_-])"
+        + r")(?![A-Za-z0-9])"
     )
 
 
-def count_id_hits_in_text(text, ids, extra_pattern=None):
-    """Count occurrences of any genome ID in `ids` as a literal token in `text`."""
+def _strip_file_endings(token):
+    """Yield token, trailing-dot-stripped token, and stems with letter file endings removed."""
+    yield token
+    cur = token.rstrip(".")
+    if cur and cur != token:
+        yield cur
+    while "." in cur:
+        stem, ext = cur.rsplit(".", 1)
+        if not stem or not ext or not any(ch.isalpha() for ch in ext):
+            break
+        cur = stem
+        yield cur
+
+
+def _max_id_parts(ids):
+    return max((len(ID_SEGMENT_RE.findall(gid)) or 1 for gid in ids), default=1)
+
+
+def count_id_hits_in_text(text, ids, extra_pattern=_UNSET, max_parts=None):
+    """Count occurrences of any genome ID in `ids` as a literal token or `_`/`-` segment in `text`."""
+    if extra_pattern is _UNSET:
+        extra_pattern = _compile_extra_id_pattern(ids)
+    if max_parts is None:
+        max_parts = _max_id_parts(ids)
     hits = 0
     matched_spans = set()
     for m in LITERAL_ID_TOKEN.finditer(text):
         tok = m.group(0)
-        if tok in ids:
-            hits += 1
-            matched_spans.add((m.start(), m.end()))
+        matched_whole = False
+        for cand in _strip_file_endings(tok):
+            if cand in ids:
+                hits += 1
+                matched_spans.add((m.start(), m.start() + len(cand)))
+                matched_whole = True
+                break
+        if matched_whole:
             continue
-        stripped = tok.rstrip(".")
-        if stripped and stripped in ids:
-            hits += 1
-            matched_spans.add((m.start(), m.start() + len(stripped)))
-            continue
-        if "." in tok:
-            for ext in (".json", ".tsv", ".txt", ".bin", ".gz"):
-                if tok.endswith(ext):
-                    stem = tok[: -len(ext)]
-                    if stem in ids:
-                        hits += 1
-                        matched_spans.add((m.start(), m.start() + len(stem)))
+        if "_" in tok or "-" in tok:
+            segs = [(s.start(), s.end()) for s in ID_SEGMENT_RE.finditer(tok)]
+            i = 0
+            while i < len(segs):
+                found = False
+                max_j = min(len(segs), i + max_parts)
+                for j in range(max_j, i, -1):
+                    seg_start = segs[i][0]
+                    seg_end = segs[j - 1][1]
+                    sub = tok[seg_start:seg_end]
+                    for cand in _strip_file_endings(sub):
+                        if cand in ids:
+                            hits += 1
+                            matched_spans.add(
+                                (m.start() + seg_start, m.start() + seg_start + len(cand))
+                            )
+                            i = j
+                            found = True
+                            break
+                    if found:
                         break
+                if not found:
+                    i += 1
     for m in GENOME_ID_TOKEN.finditer(text):
         if m.group(0) in ids and (m.start(), m.end()) not in matched_spans:
             hits += 1
@@ -853,6 +983,7 @@ def scan_ids_against_species_json(species_json_paths, target_paths, extra_texts=
     """Verify zero-ID hygiene by scanning every genome ID in the species JSON as a literal token."""
     ids = load_species_ids(species_json_paths)
     extra_pattern = _compile_extra_id_pattern(ids)
+    max_parts = _max_id_parts(ids)
 
     files_to_scan = []
     for raw in target_paths:
@@ -872,12 +1003,12 @@ def scan_ids_against_species_json(species_json_paths, target_paths, extra_texts=
             text = fp.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             raise ValueError(f"{fp}: failed to read file during ID scan ({exc})") from exc
-        hits += count_id_hits_in_text(text, ids, extra_pattern=extra_pattern)
+        hits += count_id_hits_in_text(text, ids, extra_pattern=extra_pattern, max_parts=max_parts)
 
     n_scanned = len(files_to_scan)
     if extra_texts:
         for text in extra_texts:
-            hits += count_id_hits_in_text(text, ids, extra_pattern=extra_pattern)
+            hits += count_id_hits_in_text(text, ids, extra_pattern=extra_pattern, max_parts=max_parts)
             n_scanned += 1
     return hits, n_scanned
 
