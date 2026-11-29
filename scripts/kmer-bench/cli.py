@@ -214,13 +214,36 @@ def _cmd_run(args: argparse.Namespace) -> int:
         )
         for p in plans
     ]
-    report = runners.build_bench_report(results, manifest, strict_hygiene=not args.no_hygiene_check)
-    json_path, tsv_path = runners.write_bench_outputs(
-        out_dir, report, strict_hygiene=not args.no_hygiene_check
+    cohort_ids = [str(g["genome"]) for g in manifest.get("genomes", []) if g.get("genome")]
+    report = runners.build_bench_report(
+        results,
+        manifest,
+        strict_hygiene=not args.no_hygiene_check,
+        forbidden_ids=cohort_ids,
     )
-    print(f"wrote {json_path} and {tsv_path} ({len(results)} cases, mode={mode})", flush=True)
-    failed = [r for r in results if r["status"].startswith("failed") or r["status"] == "parity_failed"]
-    return 1 if failed else 0
+    json_path, tsv_path = runners.write_bench_outputs(
+        out_dir,
+        report,
+        strict_hygiene=not args.no_hygiene_check,
+        forbidden_ids=cohort_ids,
+    )
+    checked = [r for r in results if (r.get("parity") or {}).get("checked") is True]
+    unchecked = [r for r in results if r.get("status") == "unchecked"]
+    failed = [
+        r
+        for r in results
+        if r["status"].startswith("failed") or r["status"] in ("parity_failed", "self_check_failed")
+    ]
+    print(
+        f"wrote {json_path} and {tsv_path} ({len(results)} cases, mode={mode}, "
+        f"checked={len(checked)}, unchecked={len(unchecked)}, failed={len(failed)})",
+        flush=True,
+    )
+    if failed:
+        return 1
+    if mode == "real" and len(checked) == 0:
+        return 1
+    return 0
 
 
 def _cmd_summarize(args: argparse.Namespace) -> int:
@@ -234,16 +257,18 @@ def _cmd_summarize(args: argparse.Namespace) -> int:
         combined,
         include_mock=args.include_mock,
         include_not_comparable=args.include_not_comparable,
+        include_non_ok=args.include_non_ok,
     )
     md_text = runners.render_summary_markdown(
         combined,
         include_mock=args.include_mock,
         include_not_comparable=args.include_not_comparable,
+        include_non_ok=args.include_non_ok,
     )
     tsv_leaks = runners.scan_tsv_for_leaks(tsv_text)
     if tsv_leaks:
         raise ValueError(f"summary tsv failed hygiene scan: {', '.join(tsv_leaks)}")
-    md_leaks = runners.scan_for_leaks(md_text)
+    md_leaks = runners.scan_markdown_for_leaks(md_text)
     if md_leaks:
         raise ValueError(f"summary md failed hygiene scan: {', '.join(md_leaks)}")
     if args.tsv_out:
@@ -362,6 +387,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-not-comparable",
         action="store_true",
         help="Include not_comparable rows (excluded from real comparison summaries by default).",
+    )
+    p_sum.add_argument(
+        "--include-non-ok",
+        action="store_true",
+        help="Include unchecked, failed, and skipped rows (excluded from default comparisons).",
     )
     p_sum.set_defaults(func=_cmd_summarize)
 

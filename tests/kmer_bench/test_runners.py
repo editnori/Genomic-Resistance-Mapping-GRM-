@@ -546,7 +546,8 @@ out_fa.write_text(''.join(f'>{{n}}\\n{{s}}\\n' for n, s in seqs), encoding='asci
             self.assertIn("`mock_self_check`", md_with_mock)
 
     def test_mock_planted_faults_fail_parity_and_tsv_parity_column_tracks_false(self):
-        # Covers mock fault injection AND F44 (TSV parity column reflects true/false/empty accurately).
+        # Covers Finding 6 (self_check_failed status, self_check_ok column with parity_ok blank for mock rows)
+        # AND F44 (TSV parity_ok tracks true/false/empty accurately for real rows).
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             cdir = root / "cohort"
@@ -565,22 +566,36 @@ out_fa.write_text(''.join(f'>{{n}}\\n{{s}}\\n' for n, s in seqs), encoding='asci
                 with self.subTest(workload=wl, tool=tool, fault=fault):
                     plan = runners.build_command_plan(tool, wl, cdir, root / "work", k=21, cohort_manifest=manifest)
                     rec = runners.execute_case(plan, manifest, cdir, mode="mock", inject_fault=fault)
-                    self.assertEqual(rec["status"], "parity_failed")
+                    self.assertEqual(rec["status"], "self_check_failed")
+                    self.assertFalse(rec["self_check_ok"])
                     self.assertFalse(rec["parity"]["ok"])
                     failed_recs.append(rec)
 
-            # F44: TSV parity_ok column must be 'false' for failed rows, 'true' for passing, '' for None.
+            # Finding 6: mock rows write self_check_ok ('false'/'true'/'') and leave parity_ok blank ('').
             ok_plan = runners.build_command_plan("kmc3", "T1", cdir, root / "work", k=21, cohort_manifest=manifest)
             ok_rec = runners.execute_case(ok_plan, manifest, cdir, mode="mock")
             nc_plan = runners.build_command_plan("grm", "T2", cdir, root / "work", k=21, cohort_manifest=manifest)
             nc_rec = runners.execute_case(nc_plan, manifest, cdir, mode="mock")
-            tsv = runners.render_summary_tsv([failed_recs[0], ok_rec, nc_rec])
+            # F44: real rows write parity_ok ('true'/'false'/'') and leave self_check_ok blank ('').
+            real_ok = {**ok_rec, "mode": "real", "self_check_ok": None, "parity": {"ok": True, "self_check": False}}
+            real_fail = {**ok_rec, "mode": "real", "status": "parity_failed", "self_check_ok": None, "parity": {"ok": False, "self_check": False}}
+            real_unch = {**ok_rec, "mode": "real", "status": "unchecked", "self_check_ok": None, "parity": {"ok": None, "self_check": False}}
+
+            tsv = runners.render_summary_tsv([failed_recs[0], ok_rec, nc_rec, real_ok, real_fail, real_unch])
             par_idx = runners.TSV_COLUMNS.index("parity_ok")
+            sc_idx = runners.TSV_COLUMNS.index("self_check_ok")
+            mode_idx = runners.TSV_COLUMNS.index("mode")
             stat_idx = runners.TSV_COLUMNS.index("status")
-            by_status = {ln.split("\t")[stat_idx]: ln.split("\t")[par_idx] for ln in tsv.splitlines()[1:]}
-            self.assertEqual(by_status["parity_failed"], "false")
-            self.assertEqual(by_status["ok"], "true")
-            self.assertEqual(by_status["not_comparable"], "")
+            by_key = {
+                (ln.split("\t")[mode_idx], ln.split("\t")[stat_idx]): (ln.split("\t")[par_idx], ln.split("\t")[sc_idx])
+                for ln in tsv.splitlines()[1:]
+            }
+            self.assertEqual(by_key[("mock_self_check", "self_check_failed")], ("", "false"))
+            self.assertEqual(by_key[("mock_self_check", "ok")], ("", "true"))
+            self.assertEqual(by_key[("mock_self_check", "not_comparable")], ("", ""))
+            self.assertEqual(by_key[("real", "ok")], ("true", ""))
+            self.assertEqual(by_key[("real", "parity_failed")], ("false", ""))
+            self.assertEqual(by_key[("real", "unchecked")], ("", ""))
 
     def test_cli_subcommands_generate_verify_plan_run_summarize_and_flags(self):
         # Covers F55 (generate collapses plasmids by default), F56 (verify-parity rejects mismatched kset k),

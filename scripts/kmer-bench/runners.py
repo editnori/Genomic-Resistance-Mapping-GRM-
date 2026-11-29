@@ -145,9 +145,14 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
 # Genome-id, accession, dash, and private-detail hygiene regexes (aligned with
 # scripts/c7-outside/scan.py and tests/public_words/rules.py).
 GENOME_ID_TOKEN = re.compile(r"(?<![A-Za-z0-9_.])[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)?(?![A-Za-z0-9_.])")
-BVBRC_ID_SHAPE = re.compile(r"(?<![\w.:/\-+])[1-9]\d{0,6}\.[1-9]\d{2,6}(?![\w.:/\-%])")
+BVBRC_ID_SHAPE = re.compile(
+    r"(?<![A-Za-z0-9.:+\-])[1-9]\d{0,6}\.[1-9]\d{2,6}(?!(?:[A-Za-z0-9:%\-]|\.\d))"
+)
 BVBRC_CONTEXT_SHORT = re.compile(
-    r"(?i)\b(?:genome(?:_id)?|isolate|sample|strain|taxon|bvbrc|id)[ \t]*[:=#]?[ \t]*([1-9]\d{0,6}\.[1-9]\d{0,6})(?![\w.:/\-%])"
+    r"(?i)\b(?:genome(?:_id)?|isolate|sample|strain|taxon|bvbrc|id)[ \t]*[:=#]?[ \t]*([1-9]\d{0,6}\.[1-9]\d{0,6})(?!(?:[A-Za-z0-9:%\-]|\.\d))"
+)
+BVBRC_PATH_SHORT = re.compile(
+    r"(?:^|[\s\"'(=/\\])([1-9]\d{0,6}\.[1-9]\d{0,6})(?=(?:\.(?:fna|fa|fasta|fastq|fq|kset|gz|tsv|json)\b|_[A-Za-z0-9]))"
 )
 ASSEMBLY_ACC_RE = re.compile(r"(?<![A-Za-z0-9_])GC[AF]_\d+(?:\.\d+)?(?![A-Za-z0-9_])")
 RUN_ACC_RE = re.compile(r"(?<![A-Za-z0-9_])[SED]RR\d{5,}(?![A-Za-z0-9_])")
@@ -202,7 +207,32 @@ _NUMERIC_TSV_COLUMNS = frozenset({
     "final_artifact_bytes",
     "bytes_per_kmer",
 })
+_NUMERIC_MD_COLUMNS = frozenset({
+    "Wall (s)",
+    "Max RSS (KB)",
+    "Artifact (B)",
+    "B/k-mer",
+}) | _NUMERIC_TSV_COLUMNS
+_NUMERIC_JSON_KEYS = frozenset({
+    "wall_seconds",
+    "user_seconds",
+    "sys_seconds",
+    "cpu_percent",
+    "bytes_per_kmer",
+    "read_coverage",
+    "error_rate",
+})
 _PLAIN_NUMBER_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
+_MD_SEP_CELL_RE = re.compile(r"^:?-{3,}:?$")
+
+
+def _has_forbidden_id(text: str, id_set: Iterable[str]) -> bool:
+    hits = [fid for fid in id_set if fid and fid in text]
+    for fid in hits:
+        pat = re.compile(r"(?<![A-Za-z0-9])(?<!\d\.)" + re.escape(fid) + r"(?!(?:[A-Za-z0-9]|\.\d))")
+        if pat.search(text):
+            return True
+    return False
 
 
 def _has_bvbrc_id_shape(text: str) -> bool:
@@ -219,6 +249,8 @@ def _has_bvbrc_id_shape(text: str) -> bool:
             continue
         return True
     if BVBRC_CONTEXT_SHORT.search(text):
+        return True
+    if BVBRC_PATH_SHORT.search(text):
         return True
     return False
 
@@ -255,7 +287,7 @@ def scan_for_leaks(
         violations.append("bioproject_accession")
     if forbidden_ids is not None:
         id_set = {str(x) for x in forbidden_ids if str(x)}
-        if id_set and any(m.group(0) in id_set for m in GENOME_ID_TOKEN.finditer(text)):
+        if id_set and _has_forbidden_id(text, id_set):
             violations.append("known_genome_id")
     if check_bvbrc_shape and _has_bvbrc_id_shape(text):
         violations.append("bvbrc_id_shape")
@@ -268,24 +300,36 @@ def scan_json_for_leaks(
     forbidden_ids: Optional[Iterable[str]] = None,
     check_bvbrc_shape: bool = True,
 ) -> List[str]:
-    """Scans all decoded string keys and values in a JSON-compatible object."""
+    """Scans all decoded string keys/values and unexpected numeric values in a JSON object."""
     id_set = {str(x) for x in forbidden_ids if str(x)} if forbidden_ids is not None else None
     found: List[str] = []
     seen = set()
 
-    def _visit(val: Any) -> None:
+    def _add(tag: str) -> None:
+        if tag not in seen:
+            seen.add(tag)
+            found.append(tag)
+
+    def _visit(val: Any, parent_key: Optional[str] = None) -> None:
         if isinstance(val, str):
             for tag in scan_for_leaks(val, forbidden_ids=id_set, check_bvbrc_shape=check_bvbrc_shape):
-                if tag not in seen:
-                    seen.add(tag)
-                    found.append(tag)
+                _add(tag)
+        elif isinstance(val, (int, float)) and not isinstance(val, bool):
+            s = str(val)
+            if id_set and _has_forbidden_id(s, id_set):
+                _add("known_genome_id")
+            if check_bvbrc_shape and isinstance(val, float) and parent_key not in _NUMERIC_JSON_KEYS:
+                probe = f"{parent_key}: {s}" if parent_key else s
+                if _has_bvbrc_id_shape(probe):
+                    _add("bvbrc_id_shape")
         elif isinstance(val, Mapping):
             for k, v in val.items():
-                _visit(str(k))
-                _visit(v)
+                k_str = str(k)
+                _visit(k_str, parent_key=None)
+                _visit(v, parent_key=k_str)
         elif isinstance(val, (list, tuple)):
             for item in val:
-                _visit(item)
+                _visit(item, parent_key=None)
 
     _visit(obj)
     return found
@@ -325,6 +369,60 @@ def scan_tsv_for_leaks(
             if col in _NUMERIC_TSV_COLUMNS and (not cell or _PLAIN_NUMBER_RE.fullmatch(cell)):
                 continue
             _add(scan_for_leaks(cell, forbidden_ids=id_set, check_bvbrc_shape=True))
+    return found
+
+
+def scan_markdown_for_leaks(
+    md_text: str,
+    *,
+    forbidden_ids: Optional[Iterable[str]] = None,
+    check_bvbrc_shape: bool = True,
+) -> List[str]:
+    """Scans Markdown summary text without false alarms on plain numeric metric table cells."""
+    id_set = {str(x) for x in forbidden_ids if str(x)} if forbidden_ids is not None else None
+    found: List[str] = []
+    seen = set()
+
+    def _add(tags: Iterable[str]) -> None:
+        for tag in tags:
+            if tag not in seen:
+                seen.add(tag)
+                found.append(tag)
+
+    _add(scan_for_leaks(md_text, forbidden_ids=id_set, check_bvbrc_shape=False))
+    if not check_bvbrc_shape:
+        return found
+
+    lines = md_text.splitlines()
+    active_headers: Optional[List[str]] = None
+    i = 0
+    while i < len(lines):
+        stripped = lines[i].strip()
+        if stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 2:
+            cells = [c.strip() for c in stripped[1:-1].split("|")]
+            if active_headers is None:
+                if i + 1 < len(lines):
+                    nxt = lines[i + 1].strip()
+                    if nxt.startswith("|") and nxt.endswith("|") and nxt.count("|") >= 2:
+                        sep_cells = [c.strip() for c in nxt[1:-1].split("|")]
+                        if sep_cells and all(_MD_SEP_CELL_RE.fullmatch(c) for c in sep_cells):
+                            active_headers = cells
+                            _add(scan_for_leaks(lines[i], forbidden_ids=id_set, check_bvbrc_shape=True))
+                            i += 2
+                            continue
+                _add(scan_for_leaks(lines[i], forbidden_ids=id_set, check_bvbrc_shape=True))
+                i += 1
+                continue
+            for idx, cell in enumerate(cells):
+                col = active_headers[idx] if idx < len(active_headers) else ""
+                if col in _NUMERIC_MD_COLUMNS and (not cell or cell == "-" or _PLAIN_NUMBER_RE.fullmatch(cell)):
+                    continue
+                _add(scan_for_leaks(cell, forbidden_ids=id_set, check_bvbrc_shape=True))
+            i += 1
+            continue
+        active_headers = None
+        _add(scan_for_leaks(lines[i], forbidden_ids=id_set, check_bvbrc_shape=True))
+        i += 1
     return found
 
 
@@ -1070,8 +1168,9 @@ def _display_commands(
     steps: Sequence[Sequence[str]],
     cohort_dir: pathlib.Path,
     run_dir: pathlib.Path,
+    genome_ids: Optional[Sequence[str]] = None,
 ) -> List[List[str]]:
-    """Normalizes absolute host paths to neutral placeholders for deterministic, leak-free reports."""
+    """Normalizes absolute host paths and sample genome IDs to neutral placeholders for leak-free reports."""
     c_str = str(cohort_dir)
     r_str = str(run_dir)
     c_res = str(cohort_dir.resolve())
@@ -1080,6 +1179,15 @@ def _display_commands(
         [(c_str, "<cohort>"), (c_res, "<cohort>"), (r_str, "<work>"), (r_res, "<work>")],
         key=lambda kv: len(kv[0]),
         reverse=True,
+    )
+    id_map = (
+        sorted(
+            [(str(gid), f"<genome_{idx}>") for idx, gid in enumerate(genome_ids) if str(gid)],
+            key=lambda kv: len(kv[0]),
+            reverse=True,
+        )
+        if genome_ids
+        else []
     )
     out: List[List[str]] = []
     for step in steps:
@@ -1092,6 +1200,10 @@ def _display_commands(
             val = val.replace("\\", "/")
             if idx == 0 and ("/" in val) and not val.startswith("<"):
                 val = pathlib.Path(val).name
+            if idx > 0 and id_map and ("<cohort>" in val or "<work>" in val):
+                for gid, placeholder in id_map:
+                    if gid in val:
+                        val = val.replace(gid, placeholder)
             norm_step.append(val)
         out.append(norm_step)
     return out
@@ -1958,11 +2070,12 @@ def execute_case(
         "comparable": plan.comparable,
         "synthetic_placeholder": mode == "mock",
         "provenance": asdict(prov),
-        "commands": _display_commands(plan.steps, cohort_abs, run_parent),
+        "commands": _display_commands(plan.steps, cohort_abs, run_parent, genome_ids=genome_ids),
         "status": "planned",
         "timing": None,
         "disk": None,
         "parity": None,
+        "self_check_ok": None,
         "stderr_tail": None,
         "notes": plan.notes,
     }
@@ -1990,7 +2103,8 @@ def execute_case(
         artifact_bytes = max(1, ref_kmers * (6 if plan.tool == "grm" else 5))
         temp_bytes = max(1, ref_kmers * 16)
         disk = compute_disk_metrics(temp_bytes, artifact_bytes, ref_kmers)
-        base_record["status"] = "ok" if parity_result["ok"] else "parity_failed"
+        base_record["self_check_ok"] = bool(parity_result["ok"])
+        base_record["status"] = "ok" if parity_result["ok"] else "self_check_failed"
         base_record["timing"] = asdict(timing)
         base_record["disk"] = asdict(disk)
         base_record["parity"] = parity_result
@@ -2272,7 +2386,9 @@ def build_bench_report(
         "results": ordered,
     }
     if strict_hygiene:
-        leaks = scan_json_for_leaks(report, forbidden_ids=forbidden_ids)
+        cohort_ids = {str(g["genome"]) for g in cohort_manifest.get("genomes", []) if g.get("genome")}
+        merged_ids = cohort_ids | ({str(x) for x in forbidden_ids if str(x)} if forbidden_ids is not None else set())
+        leaks = scan_json_for_leaks(report, forbidden_ids=merged_ids)
         if leaks:
             raise ValueError(f"benchmark report failed hygiene scan: {', '.join(leaks)}")
     return report
@@ -2297,18 +2413,19 @@ TSV_COLUMNS = (
     "final_artifact_bytes",
     "bytes_per_kmer",
     "parity_ok",
+    "self_check_ok",
     "binary_sha256",
 )
 
 
 def filter_real_comparable_results(results: Sequence[Mapping[str, Any]]) -> List[Mapping[str, Any]]:
-    """Returns only real-mode, comparable benchmark rows (excluding mock_self_check and not_comparable)."""
+    """Returns only real-mode, comparable, verified-ok benchmark rows."""
     return [
         r
         for r in results
         if r.get("mode") == "real"
         and r.get("comparable", True) is True
-        and r.get("status") != "not_comparable"
+        and r.get("status") == "ok"
     ]
 
 
@@ -2317,6 +2434,7 @@ def render_summary_tsv(
     *,
     include_mock: bool = True,
     include_not_comparable: bool = True,
+    include_non_ok: bool = True,
 ) -> str:
     """Renders deterministic TSV rows ordered by (workload, tool, variant, mode)."""
     rows_in = list(results)
@@ -2324,6 +2442,13 @@ def render_summary_tsv(
         rows_in = [r for r in rows_in if r.get("mode") == "real"]
     if not include_not_comparable:
         rows_in = [r for r in rows_in if r.get("comparable", True) is True and r.get("status") != "not_comparable"]
+    if not include_non_ok:
+        rows_in = [
+            r
+            for r in rows_in
+            if r.get("status") == "ok"
+            or (include_not_comparable and r.get("status") == "not_comparable")
+        ]
     ordered = sorted(rows_in, key=lambda r: (r["workload"], r["tool"], r["variant"], r.get("mode", "")))
     lines = ["\t".join(TSV_COLUMNS)]
     for r in ordered:
@@ -2331,6 +2456,13 @@ def render_summary_tsv(
         d = r.get("disk") or {}
         p = r.get("parity") or {}
         prov = r.get("provenance") or {}
+        is_mock = r.get("mode") == "mock_self_check" or bool(p.get("self_check"))
+        if is_mock:
+            parity_ok_val = None
+            self_check_val = r.get("self_check_ok") if r.get("self_check_ok") is not None else p.get("ok")
+        else:
+            parity_ok_val = p.get("ok")
+            self_check_val = None
 
         def _fmt(v: Any) -> str:
             if v is None:
@@ -2359,7 +2491,8 @@ def render_summary_tsv(
             _fmt(d.get("peak_temp_bytes")),
             _fmt(d.get("final_artifact_bytes")),
             _fmt(d.get("bytes_per_kmer")),
-            _fmt(p.get("ok")),
+            _fmt(parity_ok_val),
+            _fmt(self_check_val),
             _fmt(prov.get("binary_sha256")),
         ]
         lines.append("\t".join(row))
@@ -2371,21 +2504,42 @@ def render_summary_markdown(
     *,
     include_mock: bool = False,
     include_not_comparable: bool = False,
+    include_non_ok: bool = False,
 ) -> str:
     """Renders a neutral Markdown benchmark summary table.
 
-    By default excludes mock_self_check, dry_run, and not_comparable rows so synthetic
-    placeholder metrics never appear in real comparison tables (C3, C12).
+    By default keeps real, comparable, verified-ok rows alone so synthetic placeholder,
+    not_comparable, unchecked, and failed rows never enter default comparisons (C3, C12, F15).
     """
     filtered = list(results)
-    excluded_mock = sum(1 for r in filtered if r.get("mode") != "real")
-    excluded_nc = sum(
-        1 for r in filtered if r.get("mode") == "real" and (r.get("comparable", True) is False or r.get("status") == "not_comparable")
-    )
+    excluded_mock = 0
     if not include_mock:
+        excluded_mock = sum(1 for r in filtered if r.get("mode") != "real")
         filtered = [r for r in filtered if r.get("mode") == "real"]
+
+    excluded_nc = 0
     if not include_not_comparable:
+        excluded_nc = sum(
+            1 for r in filtered if r.get("comparable", True) is False or r.get("status") == "not_comparable"
+        )
         filtered = [r for r in filtered if r.get("comparable", True) is True and r.get("status") != "not_comparable"]
+
+    excluded_unchecked = 0
+    excluded_failed = 0
+    excluded_other = 0
+    if not include_non_ok:
+        kept: List[Mapping[str, Any]] = []
+        for r in filtered:
+            st = str(r.get("status", ""))
+            if st == "ok" or (include_not_comparable and st == "not_comparable"):
+                kept.append(r)
+            elif st == "unchecked":
+                excluded_unchecked += 1
+            elif st.startswith("failed") or st in ("parity_failed", "self_check_failed"):
+                excluded_failed += 1
+            else:
+                excluded_other += 1
+        filtered = kept
 
     ordered = sorted(filtered, key=lambda r: (r["workload"], r["tool"], r["variant"], r.get("mode", "")))
     header = "| Workload | Tool | Variant | Mode | Status | Wall (s) | Max RSS (KB) | Artifact (B) | B/k-mer | Parity |"
@@ -2400,7 +2554,8 @@ def render_summary_markdown(
         art = str(d["final_artifact_bytes"]) if "final_artifact_bytes" in d and d["final_artifact_bytes"] is not None else "-"
         bpk = f"{d['bytes_per_kmer']:.2f}" if d.get("bytes_per_kmer") is not None else "-"
         if r.get("mode") == "mock_self_check":
-            par = "self_check_pass" if p.get("ok") is True else ("self_check_fail" if p.get("ok") is False else "-")
+            sc_ok = r.get("self_check_ok") if r.get("self_check_ok") is not None else p.get("ok")
+            par = "self_check_pass" if sc_ok is True else ("self_check_fail" if sc_ok is False else "-")
         else:
             par = "pass" if p.get("ok") is True else ("fail" if p.get("ok") is False else "unchecked")
         rows.append(
@@ -2411,6 +2566,16 @@ def render_summary_markdown(
         notes.append(f"Excluded {excluded_mock} non-real (mock_self_check/dry_run) row(s) from comparison.")
     if not include_not_comparable and excluded_nc > 0:
         notes.append(f"Excluded {excluded_nc} not_comparable row(s) from comparison.")
+    excluded_non_ok = excluded_unchecked + excluded_failed + excluded_other
+    if not include_non_ok and excluded_non_ok > 0:
+        parts = []
+        if excluded_unchecked:
+            parts.append(f"{excluded_unchecked} unchecked")
+        if excluded_failed:
+            parts.append(f"{excluded_failed} failed")
+        if excluded_other:
+            parts.append(f"{excluded_other} other")
+        notes.append(f"Excluded {excluded_non_ok} non-ok row(s) ({', '.join(parts)}) from comparison.")
     body = "\n".join(rows) + "\n"
     if notes:
         body += "\n" + " ".join(notes) + "\n"
@@ -2427,7 +2592,12 @@ def write_bench_outputs(
     out_dir = pathlib.Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     json_text = json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-    tsv_text = render_summary_tsv(report["results"], include_mock=True, include_not_comparable=True)
+    tsv_text = render_summary_tsv(
+        report["results"],
+        include_mock=True,
+        include_not_comparable=True,
+        include_non_ok=True,
+    )
     if strict_hygiene:
         json_leaks = scan_json_for_leaks(report, forbidden_ids=forbidden_ids)
         if json_leaks:
