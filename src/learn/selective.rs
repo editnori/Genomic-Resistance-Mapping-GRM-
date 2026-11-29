@@ -2787,5 +2787,347 @@ mod tests {
         for id in &sample_ids {
             assert!(!files[0].1.contains(id));
         }
+        assert!(
+            !files[0].1.contains("\"seconds\""),
+            "selective JSON must not contain wall-clock seconds"
+        );
+    }
+
+    #[test]
+    fn blind_confidence_uniform_spread_and_matched_coverage_hand_computed_sets() {
+        // Finding 1: blind_confidence must be well-mixed across positions 0..500
+        // (no clustering by 1-digit or 2-digit position count) on every split kind.
+        for scheme in ["random", "lineage", "study-whole", "time"] {
+            for fold in [0usize, 1, 2] {
+                let vals: Vec<f64> = (0..500)
+                    .map(|pos| blind_confidence(42, scheme, fold, pos))
+                    .collect();
+                assert!(vals.iter().all(|&v| v > 0.0 && v <= 1.0));
+
+                // 1-digit positions (0..10) must be distinct and spread, not clustered.
+                let mut d1 = vals[0..10].to_vec();
+                d1.sort_by(f64::total_cmp);
+                assert!(
+                    d1.windows(2).all(|w| (w[1] - w[0]).abs() > 1e-9),
+                    "{scheme} fold {fold}: 1-digit blind_confidence collision"
+                );
+                assert!(
+                    d1[9] - d1[0] > 0.40,
+                    "{scheme} fold {fold}: 1-digit positions clustered (range={})",
+                    d1[9] - d1[0]
+                );
+
+                // 2-digit positions (10..100) must span > 0.80 (not within 0.0008).
+                let mut d2 = vals[10..100].to_vec();
+                d2.sort_by(f64::total_cmp);
+                assert!(
+                    d2[89] - d2[0] > 0.80,
+                    "{scheme} fold {fold}: 2-digit positions clustered (range={})",
+                    d2[89] - d2[0]
+                );
+
+                // KS distance against Uniform(0, 1) over 0..500 must be < 0.10.
+                let mut sorted = vals.clone();
+                sorted.sort_by(f64::total_cmp);
+                let n = sorted.len() as f64;
+                let mut ks = 0.0f64;
+                for (i, &u) in sorted.iter().enumerate() {
+                    let hi = ((i + 1) as f64 / n - u).abs();
+                    let lo = (u - i as f64 / n).abs();
+                    ks = ks.max(hi).max(lo);
+                }
+                assert!(
+                    ks < 0.10,
+                    "{scheme} fold {fold}: KS distance {ks:.4} >= 0.10"
+                );
+
+                // At least 80 of 100 width-0.01 bins occupied over 500 positions.
+                let mut bins = [false; 100];
+                for &u in &vals {
+                    let b = ((u * 100.0).floor() as usize).min(99);
+                    bins[b] = true;
+                }
+                let occupied = bins.iter().filter(|&&b| b).count();
+                assert!(
+                    occupied >= 80,
+                    "{scheme} fold {fold}: only {occupied}/100 bins occupied"
+                );
+            }
+        }
+
+        // S06: tie_rank must depend on fold.
+        for pos in 0..20 {
+            assert_ne!(
+                tie_rank(42, "lineage", 0, pos),
+                tie_rank(42, "lineage", 1, pos),
+                "tie_rank must change with fold (pos={pos})"
+            );
+        }
+        let tied20: Vec<(usize, f64)> = (0..20).map(|p| (p, 0.5)).collect();
+        assert_ne!(
+            select_matched_coverage(&tied20, 0.50, 42, "lineage", 0),
+            select_matched_coverage(&tied20, 0.50, 42, "lineage", 1),
+            "tied matched selection must depend on fold"
+        );
+
+        // S07: blind_confidence direction matches tie_rank (smaller tie_rank => larger blind_confidence).
+        const SCALE: f64 = 1.0 / ((1u64 << 53) as f64);
+        for pos in 0..50 {
+            let r = tie_rank(42, "lineage", 1, pos);
+            let want = 1.0 - ((r >> 11) as f64) * SCALE;
+            assert_eq!(
+                blind_confidence(42, "lineage", 1, pos).to_bits(),
+                want.to_bits()
+            );
+        }
+        let blind_cands: Vec<(usize, f64)> = (0..20)
+            .map(|p| (p, blind_confidence(42, "lineage", 1, p)))
+            .collect();
+        assert_eq!(
+            select_matched_coverage(&blind_cands, 0.50, 42, "lineage", 1),
+            select_matched_coverage(&tied20, 0.50, 42, "lineage", 1),
+            "outcome_blind ordering must match tie_rank tie-breaking"
+        );
+
+        // S03: matched coverage keeps the highest confidence entries.
+        let distinct = [
+            (0, 0.10),
+            (1, 0.90),
+            (2, 0.40),
+            (3, 0.80),
+            (4, 0.25),
+            (5, 0.95),
+        ];
+        assert_eq!(
+            select_matched_coverage(&distinct, 0.50, 42, "lineage", 0),
+            vec![false, true, false, true, false, true]
+        );
+
+        // S04: tied confidences broken by smallest tie_rank first.
+        let tied_pos = [10usize, 11, 12, 13, 14, 15];
+        let tied_cands: Vec<(usize, f64)> = tied_pos.iter().map(|&p| (p, 0.7)).collect();
+        let mut by_rank: Vec<(usize, u64)> = tied_pos
+            .iter()
+            .enumerate()
+            .map(|(idx, &p)| (idx, tie_rank(42, "lineage", 2, p)))
+            .collect();
+        by_rank.sort_by_key(|&(_, r)| r);
+        let mut want_mask = vec![false; tied_pos.len()];
+        for &(idx, _) in by_rank.iter().take(3) {
+            want_mask[idx] = true;
+        }
+        assert_eq!(
+            select_matched_coverage(&tied_cands, 0.50, 42, "lineage", 2),
+            want_mask
+        );
+    }
+
+    #[test]
+    fn calibrated_cutoffs_ladder_and_full_coverage_match_hand_computed_reference() {
+        // S49: frozen ladder includes 0.70 at index 5.
+        assert_eq!(
+            COVERAGE_LADDER,
+            [1.00, 0.95, 0.90, 0.85, 0.80, 0.70, 0.60, 0.50]
+        );
+
+        // S08 & S09: calibrate_confidence_threshold sorts descending and takes exact midpoint.
+        // 20 distinct values 0.05..=1.00 in scrambled order; at c = 0.85, k_keep = 17,
+        // descending[16] = 0.20, descending[17] = 0.15 => midpoint = 0.175.
+        let vals: Vec<f64> = (0..20)
+            .map(|i| (((i * 7 + 3) % 20) + 1) as f64 * 0.05)
+            .collect();
+        let tau = calibrate_confidence_threshold(&vals, 0.85);
+        assert!(
+            (tau - 0.175).abs() < 1e-12,
+            "expected midpoint 0.175, got {tau}"
+        );
+
+        // S11: distance cut-off at c = 1.0 must be 1.0 (not 0.0).
+        let dists = [0.01, 0.05, 0.12, 0.25];
+        assert_eq!(calibrate_distance_threshold(&dists, 1.0), 1.0);
+
+        // S33 & S54 via calibrate_fold:
+        // Scores at 0.01 and 0.99 give margin 0.49 (> 0.40); clamping at 0.5 keeps 0.49, not 0.40.
+        let n = 20;
+        let y = Bits::from_indices(n, (0..n).filter(|i| i % 2 == 0));
+        let train = Bits::ones(n);
+        let scores: Vec<f64> = (0..n)
+            .map(|i| {
+                if i == 0 {
+                    0.01 // intentional error for R so joint model has non-degenerate error label
+                } else if y.contains(i) {
+                    0.99
+                } else {
+                    0.01
+                }
+            })
+            .collect();
+        let d_inner: Vec<f64> = (0..n).map(|i| 0.01 + 0.01 * i as f64).collect();
+        let cal = calibrate_fold(
+            0,
+            "lineage",
+            42,
+            &y,
+            &train,
+            Some(&scores),
+            0,
+            None,
+            Some(&d_inner),
+        );
+        // Rung 0 is c = 1.00; rung 3 is c = 0.85.
+        assert_eq!(cal.thresholds[0].target_coverage, 1.0);
+        assert_eq!(cal.thresholds[0].tau_distance, Some(1.0));
+        let jm = cal.joint_model.as_ref().unwrap();
+        let min_j = (0..n)
+            .map(|i| jm.confidence((scores[i] - 0.5).abs(), d_inner[i]))
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            (cal.thresholds[0].tau_joint.unwrap() - (min_j - 1.0)).abs() < 1e-12,
+            "c=1.0 tau_joint must equal min_j - 1.0"
+        );
+
+        let t85 = &cal.thresholds[3];
+        assert_eq!(t85.target_coverage, 0.85);
+        assert!(
+            (t85.tau_margin - 0.49).abs() < 1e-12,
+            "expected tau_margin=0.49 (clamped at 0.5, not 0.4), got {}",
+            t85.tau_margin
+        );
+        assert!((t85.t_lo - 0.01).abs() < 1e-12);
+        assert!((t85.t_hi - 0.99).abs() < 1e-12);
+    }
+
+    #[test]
+    fn sigmoid_and_joint_risk_fit_match_hand_computed_reference() {
+        // S16: sigmoid on negative and positive inputs matches 1 / (1 + exp(-x)).
+        for x in [
+            -20.0f64, -10.0, -2.5, -1.0, -0.25, 0.0, 0.25, 1.0, 2.5, 10.0,
+        ] {
+            let want = 1.0 / (1.0 + (-x).exp());
+            let got = sigmoid(x);
+            assert!(
+                (got - want).abs() < 1e-12,
+                "sigmoid({x}): got {got}, want {want}"
+            );
+            assert!(
+                (sigmoid(-x) - (1.0 - got)).abs() < 1e-12,
+                "sigmoid symmetry failed at {x}"
+            );
+        }
+        assert!(sigmoid(-50.0) > 0.0 && sigmoid(-50.0) < 1e-20);
+
+        // S29 & S30: calibrate_fold centers margins at 0.5 (not 0.4) and marks
+        // wrong predictions as error=1 (not flipped), matching KKT optimality
+        // and an independent projected-gradient reference fit on a 12-sample fold.
+        let n = 12;
+        // 9 correct (high margin, low distance), 3 errors (low margin, high distance).
+        let truth_r = [
+            true, false, true, false, true, false, true, false, true, true, false, true,
+        ];
+        let scores = [
+            0.95, 0.05, 0.90, 0.10, 0.88, 0.12, 0.85, 0.15, 0.82, 0.45, 0.58, 0.42,
+        ];
+        let d_inner = [
+            0.010, 0.020, 0.015, 0.025, 0.020, 0.030, 0.025, 0.020, 0.030, 0.150, 0.180, 0.200,
+        ];
+        let y = Bits::from_indices(n, (0..n).filter(|&i| truth_r[i]));
+        let train = Bits::ones(n);
+
+        let cal = calibrate_fold(
+            0,
+            "lineage",
+            42,
+            &y,
+            &train,
+            Some(&scores),
+            0,
+            None,
+            Some(&d_inner),
+        );
+        let jm = cal.joint_model.as_ref().unwrap();
+        assert!(!jm.fallback_equal_weights);
+
+        // Exact hand-computed margin mean and sd centered at 0.5 (catches S29).
+        let margins: Vec<f64> = scores.iter().map(|&s| (s - 0.5).abs()).collect();
+        let mean_m = margins.iter().sum::<f64>() / n as f64;
+        let sd_m = (margins.iter().map(|&v| (v - mean_m).powi(2)).sum::<f64>() / n as f64).sqrt();
+        let mean_d = d_inner.iter().sum::<f64>() / n as f64;
+        let sd_d = (d_inner.iter().map(|&v| (v - mean_d).powi(2)).sum::<f64>() / n as f64).sqrt();
+        assert!((jm.mean_margin - mean_m).abs() < 1e-12);
+        assert!((jm.sd_margin - sd_m).abs() < 1e-12);
+        assert!((jm.mean_distance - mean_d).abs() < 1e-12);
+        assert!((jm.sd_distance - sd_d).abs() < 1e-12);
+
+        // Error indicator: 1 for wrong, 0 for right (3 errors out of 12 => negative intercept, positive weights; catches S30).
+        let z_m: Vec<f64> = margins.iter().map(|&v| (v - mean_m) / sd_m).collect();
+        let z_d: Vec<f64> = d_inner.iter().map(|&v| (v - mean_d) / sd_d).collect();
+        let err: Vec<f64> = (0..n)
+            .map(|i| {
+                if (scores[i] >= 0.5) != truth_r[i] {
+                    1.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        assert!(
+            jm.intercept < 0.0,
+            "expected negative intercept for 25% error rate, got {}",
+            jm.intercept
+        );
+        assert!(jm.weight_margin > 0.1, "{jm:?}");
+        assert!(jm.weight_distance > 0.1, "{jm:?}");
+
+        // Verify KKT stationarity of the convex objective at (b0, w_m, w_d).
+        let (mut g0, mut gm, mut gd) = (0.0, 0.0, 0.0);
+        for i in 0..n {
+            let eta = jm.intercept - jm.weight_margin * z_m[i] + jm.weight_distance * z_d[i];
+            let p = 1.0 / (1.0 + (-eta).exp());
+            g0 += p - err[i];
+            gm += -(p - err[i]) * z_m[i];
+            gd += (p - err[i]) * z_d[i];
+        }
+        let nf = n as f64;
+        assert!((g0 / nf).abs() < 1e-8, "g0 KKT residual {}", g0 / nf);
+        assert!(
+            (gm / nf + JOINT_L2_LAMBDA * jm.weight_margin).abs() < 1e-8,
+            "gm KKT residual"
+        );
+        assert!(
+            (gd / nf + JOINT_L2_LAMBDA * jm.weight_distance).abs() < 1e-8,
+            "gd KKT residual"
+        );
+
+        // Independent projected gradient reference fit must match closely.
+        let (mut rb0, mut rwm, mut rwd) = (0.0f64, 0.0f64, 0.0f64);
+        let lr = 0.5;
+        for _ in 0..5000 {
+            let (mut rg0, mut rgm, mut rgd) = (0.0, 0.0, 0.0);
+            for i in 0..n {
+                let eta = rb0 - rwm * z_m[i] + rwd * z_d[i];
+                let p = 1.0 / (1.0 + (-eta).exp());
+                rg0 += p - err[i];
+                rgm += -(p - err[i]) * z_m[i];
+                rgd += (p - err[i]) * z_d[i];
+            }
+            rb0 -= lr * (rg0 / nf);
+            rwm = (rwm - lr * (rgm / nf + JOINT_L2_LAMBDA * rwm)).max(0.0);
+            rwd = (rwd - lr * (rgd / nf + JOINT_L2_LAMBDA * rwd)).max(0.0);
+        }
+        assert!(
+            (jm.intercept - rb0).abs() < 1e-6,
+            "{} vs {rb0}",
+            jm.intercept
+        );
+        assert!(
+            (jm.weight_margin - rwm).abs() < 1e-6,
+            "{} vs {rwm}",
+            jm.weight_margin
+        );
+        assert!(
+            (jm.weight_distance - rwd).abs() < 1e-6,
+            "{} vs {rwd}",
+            jm.weight_distance
+        );
     }
 }

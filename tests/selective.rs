@@ -2,6 +2,10 @@
 //! (`grm::learn::selective`).
 
 use grm::bits::{BitMatrix, Bits};
+use grm::bvbrc::GenomeRecord;
+use grm::cluster::Lineages;
+use grm::curate::{Call, DatasetSpec, Phenotype};
+use grm::fasta::SeqStats;
 use grm::intervals::{self, ALPHA};
 use grm::layout::Layout;
 use grm::learn::eval::{EvalConfig, Role, evaluate, evaluate_assigned};
@@ -10,13 +14,16 @@ use grm::learn::gbt::GbtParams;
 use grm::learn::selective::{
     AbstainReason, COVERAGE_LADDER, CallTally, ConformalThresholds, CoverageThresholds,
     DistanceMatrix, FORMAT, FoldCalibration, JointModelParams, LoadedDistances, POLICIES,
-    PRIMARY_COVERAGE, SPARSE_DENOMINATOR_MIN, SelectiveResult, evaluate_split, retention_count,
-    select_matched_coverage, write_sketches_bin,
+    PRIMARY_COVERAGE, SPARSE_DENOMINATOR_MIN, SelectiveResult, blind_confidence, evaluate_split,
+    retention_count, select_matched_coverage, strip_seconds_sha256, write_sketches_bin,
 };
 use grm::learn::tree::ForestParams;
+use grm::matrix::{FeatureMatrix, MatrixSummary};
+use grm::species::{self, CountSummary, Counted, Structure};
 use grm::species_check::{self, GenomeSketch};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
+use std::process::Command;
 
 /// SYNTHETIC cohort: 150 genomes in 30 lineages of 5, a third resistant,
 /// informative + noisy features, and a symmetric pairwise Mash distance matrix
@@ -631,7 +638,7 @@ fn critical_matched_coverage_retains_exact_floor_c_n_under_ties_and_label_flips(
 /// CRITICAL TEST 3:
 /// Verify `coverage_r`, `coverage_s`, `vme_called`, `vme_all`, `me_called`,
 /// `me_all`, `npv`, `for_s`, `ppv`, `balanced_accuracy_called`, per-100
-/// clinical accounting, sparse-denominator threshold (25), Clopper-Pearson
+/// accounting, sparse-denominator threshold (25), Clopper-Pearson
 /// 95% CIs, and `conformal_both` vs `conformal_empty` math against exact
 /// hand-computed reference cases.
 #[test]
@@ -696,7 +703,7 @@ fn critical_accounting_and_conformal_math_matches_hand_computed_reference() {
     assert!((acc.for_s.ci_lo.unwrap() - (1.0 - n_hi)).abs() < 1e-12);
     assert!((acc.for_s.ci_hi.unwrap() - (1.0 - n_lo)).abs() < 1e-12);
 
-    // Per-100 clinical accounting sums to 100.0 for each class.
+    // Per-100 accounting sums to 100.0 for each class.
     assert!((acc.per_100_r.caught.unwrap() - 70.0).abs() < 1e-12);
     assert!((acc.per_100_r.missed.unwrap() - 10.0).abs() < 1e-12);
     assert!((acc.per_100_r.deferred.unwrap() - 20.0).abs() < 1e-12);
@@ -913,6 +920,1160 @@ fn missing_sketches_fallback_and_zero_id_hygiene() {
         assert!(
             !json_ok.contains(id),
             "genome ID {id} leaked into distance-enabled selective JSON"
+        );
+    }
+}
+
+/// Verifies calibrated boundary inclusivity (`score_margin` >= at exact cutoff, S36),
+/// `outcome_blind` high-side direction (>= tau_blind, S37), and null lasso fold
+/// handling (`fold_complexity == 0.0` abstains as `null_fit`, S40).
+#[test]
+fn calibrated_calls_boundary_inclusive_direction_and_null_lasso_fold() {
+    let (x, y, groups, dist) = synthetic_cohort();
+    let cfg = fast_cfg();
+    let out = evaluate("synth__drug", &x, &y, &groups, &[], 3, None, &cfg).unwrap();
+    let loaded = LoadedDistances::from_matrix(dist, "synthetic");
+    let n = x.cols;
+    let all: Vec<usize> = (0..n).collect();
+    let lineage = out.splits.iter().find(|s| s.scheme == "lineage").unwrap();
+    let trains: Vec<Bits> = fold_masks(&lineage.test_fold, lineage.folds)
+        .into_iter()
+        .map(|(tr, _)| tr)
+        .collect();
+
+    let res = evaluate_split(
+        "synth__drug",
+        "synth",
+        "drug",
+        "lineage",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &trains,
+        &all,
+        &lineage.test_fold,
+        &lineage.learners,
+        None,
+        None,
+        3,
+        &cfg,
+        &loaded,
+    )
+    .unwrap();
+
+    // S36: Binary `scm` has inner margin == 0.50 everywhere, so tau_margin == 0.50 at c = 0.85,
+    // and every outer test sample also has |s - 0.5| == 0.50 == tau_margin.
+    // Inclusive >= MUST call every test sample (0 abstentions); strict > calls 0!
+    let scm = res.learners.iter().find(|l| l.learner == "scm").unwrap();
+    for cal in &scm.calibrations {
+        assert!(
+            (cal.thresholds[3].tau_margin - 0.5).abs() < 1e-12,
+            "scm tau_margin at 0.85 should be 0.5, got {}",
+            cal.thresholds[3].tau_margin
+        );
+    }
+    let scm_margin = scm
+        .policies
+        .iter()
+        .find(|p| p.policy == "score_margin")
+        .unwrap();
+    let scm_pt85 = &scm_margin.calibrated_operating_point[3];
+    assert_eq!(
+        scm_pt85.accounting.called, n,
+        "S36: inclusive >= at exact tau_margin=0.5 must call all {n} scm samples"
+    );
+
+    // S36 (continuous learner exact boundary check): set every fold-0 rf outer score to
+    // 0.5 + tau_margin_f0 and confirm all fold-0 samples are called under >=.
+    let rf_tau0 = res
+        .learners
+        .iter()
+        .find(|l| l.learner == "rf")
+        .unwrap()
+        .calibrations[0]
+        .thresholds[3]
+        .tau_margin;
+    let mut learners_boundary = lineage.learners.clone();
+    let rf_outer = learners_boundary
+        .iter_mut()
+        .find(|l| l.learner == "rf")
+        .unwrap();
+    for (p, &f) in lineage.test_fold.iter().enumerate() {
+        if f == 0 {
+            rf_outer.scores[p] = 0.5 + rf_tau0;
+        }
+    }
+    // S40: Also set lasso fold 0 to null (fold_complexity[0] = 0.0) with high outer margin scores (0.95).
+    let lasso_outer = learners_boundary
+        .iter_mut()
+        .find(|l| l.learner == "lasso")
+        .unwrap();
+    lasso_outer.fold_complexity[0] = 0.0;
+    for (p, &f) in lineage.test_fold.iter().enumerate() {
+        if f == 0 {
+            lasso_outer.scores[p] = 0.95;
+        }
+    }
+
+    let res_mod = evaluate_split(
+        "synth__drug",
+        "synth",
+        "drug",
+        "lineage",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &trains,
+        &all,
+        &lineage.test_fold,
+        &learners_boundary,
+        None,
+        None,
+        3,
+        &cfg,
+        &loaded,
+    )
+    .unwrap();
+
+    // S36 continuous check on rf fold 0.
+    let rf_mod = res_mod.learners.iter().find(|l| l.learner == "rf").unwrap();
+    let rf_margin_f0 = &rf_mod
+        .policies
+        .iter()
+        .find(|p| p.policy == "score_margin")
+        .unwrap()
+        .calibrated_operating_point[3]
+        .folds[0];
+    assert_eq!(
+        rf_margin_f0.called, rf_margin_f0.n,
+        "S36: exact boundary |s - 0.5| == tau_margin must be called"
+    );
+
+    // S37: Recompute exact fold counts for calibrated `outcome_blind` at c = 0.85 from
+    // `blind_confidence >= tau_blind` and verify exact equality on every fold.
+    let gbt_sel = res.learners.iter().find(|l| l.learner == "gbt").unwrap();
+    let gbt_outer = lineage
+        .learners
+        .iter()
+        .find(|l| l.learner == "gbt")
+        .unwrap();
+    let blind_pt85 = &gbt_sel
+        .policies
+        .iter()
+        .find(|p| p.policy == "outcome_blind")
+        .unwrap()
+        .calibrated_operating_point[3];
+    for f in 0..lineage.folds {
+        let tau_b = gbt_sel.calibrations[f].thresholds[3].tau_blind;
+        let mut want = CallTally::default();
+        for p in 0..n {
+            if lineage.test_fold[p] == f {
+                let truth_r = y.contains(p);
+                let pred_r = gbt_outer.scores[p] >= 0.5;
+                if blind_confidence(cfg.seed, "lineage", f, p) >= tau_b {
+                    want.record_call(truth_r, pred_r);
+                } else {
+                    want.record_abstain(truth_r, AbstainReason::RandomThinning);
+                }
+            }
+        }
+        assert_eq!(
+            blind_pt85.folds[f],
+            want.fold_counts(f),
+            "S37: calibrated outcome_blind fold {f} must keep conf >= tau_blind"
+        );
+    }
+
+    // S40: Null lasso fold (fold_complexity[0] == 0.0) must abstain with null_fit on
+    // score_margin, margin_plus_distance, and mondrian_conformal, while outcome_blind
+    // and mash_distance still call normally.
+    let lasso_mod = res_mod
+        .learners
+        .iter()
+        .find(|l| l.learner == "lasso")
+        .unwrap();
+    assert!(
+        lasso_mod.outer_null_folds >= 1,
+        "S40: lasso outer_null_folds must count fold_complexity == 0.0"
+    );
+    let fold0_n = lineage.test_fold.iter().filter(|&&f| f == 0).count();
+    for pname in ["score_margin", "margin_plus_distance"] {
+        let pol = lasso_mod
+            .policies
+            .iter()
+            .find(|p| p.policy == pname)
+            .unwrap();
+        for rung in [0usize, 3] {
+            let f0 = &pol.calibrated_operating_point[rung].folds[0];
+            assert_eq!(
+                f0.called, 0,
+                "S40: null lasso fold must not call on {pname}"
+            );
+            assert_eq!(
+                f0.abstain_reasons.null_fit, fold0_n,
+                "S40: null lasso fold must record null_fit abstentions on {pname}"
+            );
+        }
+    }
+    let mc_f0 = &lasso_mod.mondrian_conformal[0].folds[0];
+    assert_eq!(mc_f0.called, 0);
+    assert_eq!(mc_f0.abstain_reasons.null_fit, fold0_n);
+    for pname in ["outcome_blind", "mash_distance"] {
+        let pol = lasso_mod
+            .policies
+            .iter()
+            .find(|p| p.policy == pname)
+            .unwrap();
+        let f0 = &pol.calibrated_operating_point[0].folds[0];
+        assert_eq!(f0.abstain_reasons.null_fit, 0);
+        assert_eq!(f0.called, fold0_n);
+    }
+}
+
+/// Findings 1 & 6: On a made-up multi-study cohort (240 genomes in 24 studies/lineages),
+/// verifies calibrated coverage at c = 0.85 sits near 0.85 across random, lineage,
+/// 3-fold and 5-fold study-whole (NOT 0 of 180 on mash_distance / margin_plus_distance!),
+/// and time splits (NOT 72 of 72 on outcome_blind!).
+#[test]
+fn calibrated_coverage_near_target_on_all_four_split_kinds_including_study_whole() {
+    let n = 240usize;
+    let y = Bits::from_indices(n, (0..n).filter(|i| i % 3 == 0));
+    let groups: Vec<u32> = (0..n as u32).map(|i| i / 10).collect(); // 24 studies/lineages of 10
+    let mut rng = ChaCha8Rng::seed_from_u64(20261128);
+    let mut x = BitMatrix::with_cols(n);
+    for f in 0..12 {
+        let present: Vec<usize> = (0..n)
+            .filter(|&i| {
+                if f < 4 {
+                    y.contains(i) != rng.random_bool(0.18)
+                } else {
+                    rng.random_bool(0.45)
+                }
+            })
+            .collect();
+        x.push_row(Bits::from_indices(n, present).words());
+    }
+    // Realistic multi-study Mash distance matrix:
+    // within-study distances vary smoothly across [0.002, 0.014];
+    // cross-study distances vary smoothly across [0.025, 0.125].
+    let mut values = vec![0.0f32; n * n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let d = if groups[i] == groups[j] {
+                let mut h = ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                    ^ ((j as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+                h ^= h >> 30;
+                h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+                h ^= h >> 31;
+                0.002 + 0.012 * ((h % 1000) as f32 / 1000.0)
+            } else {
+                // Symmetric pseudo-random cross-study distances independent of study index ordering
+                // so any held-out study has the same distance distribution as training studies.
+                let a = groups[i].min(groups[j]) as u64;
+                let b = groups[i].max(groups[j]) as u64;
+                let mut h = (a.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                    ^ (b.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+                h ^= h >> 30;
+                h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+                h ^= h >> 31;
+                let base = 0.025 + 0.10 * ((h % 1000) as f32 / 1000.0);
+                base + 0.002 * ((i * 5 + j * 11) % 13) as f32
+            };
+            values[i * n + j] = d;
+            values[j * n + i] = d;
+        }
+    }
+    let dist = DistanceMatrix::from_dense(n, species_check::K, species_check::SKETCH, values)
+        .expect("dense matrix");
+    let loaded = LoadedDistances::from_matrix(dist, "synthetic");
+    let cfg = EvalConfig {
+        folds: 3,
+        inner_folds: 3,
+        forest: ForestParams {
+            n_trees: 8,
+            ..Default::default()
+        },
+        gbt: GbtParams {
+            rounds: 8,
+            ..Default::default()
+        },
+        screened_features: 10,
+        lasso_lambdas: 5,
+        ..Default::default()
+    };
+
+    let check_coverage = |label: &str, res: &SelectiveResult| {
+        for lr in &res.learners {
+            for pname in ["outcome_blind", "mash_distance", "margin_plus_distance"] {
+                let pol = lr.policies.iter().find(|p| p.policy == pname).unwrap();
+                assert!(pol.available, "{label} {} {pname} unavailable", lr.learner);
+                let pt85 = &pol.calibrated_operating_point[3];
+                assert_eq!(pt85.target_coverage, PRIMARY_COVERAGE);
+                let cov = pt85.accounting.coverage.unwrap();
+                assert!(
+                    (0.55..=0.98).contains(&cov),
+                    "{label} {} {pname}: calibrated coverage at 0.85 is {cov:.3} (called {}/{})",
+                    lr.learner,
+                    pt85.accounting.called,
+                    pt85.accounting.n
+                );
+            }
+        }
+    };
+
+    // 1. Drawn random and lineage splits.
+    let drawn = evaluate("multi__drug", &x, &y, &groups, &[], 3, None, &cfg).unwrap();
+    let all: Vec<usize> = (0..n).collect();
+    for split in &drawn.splits {
+        let trains: Vec<Bits> = fold_masks(&split.test_fold, split.folds)
+            .into_iter()
+            .map(|(tr, _)| tr)
+            .collect();
+        let res = evaluate_split(
+            "multi__drug",
+            "multi",
+            "drug",
+            &split.scheme,
+            &x,
+            &y,
+            &groups,
+            &[],
+            &trains,
+            &all,
+            &split.test_fold,
+            &split.learners,
+            None,
+            None,
+            3,
+            &cfg,
+            &loaded,
+        )
+        .unwrap();
+        check_coverage(&split.scheme, &res);
+    }
+
+    // 2. 3-fold study-whole with 30 train + 30 unused (matching review fixture: 180 tested).
+    let study3_roles: Vec<Role> = groups
+        .iter()
+        .map(|&g| {
+            if g < 6 {
+                Role::Test(0)
+            } else if g < 12 {
+                Role::Test(1)
+            } else if g < 18 {
+                Role::Test(2)
+            } else if g < 21 {
+                Role::Train
+            } else {
+                Role::Unused
+            }
+        })
+        .collect();
+    let study3_eval = evaluate_assigned(
+        "multi__drug",
+        "study-whole",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &study3_roles,
+        3,
+        &cfg,
+    )
+    .unwrap();
+    let study3_trains: Vec<Bits> = (0..3)
+        .map(|f| {
+            Bits::from_indices(
+                n,
+                (0..n).filter(|&i| {
+                    matches!(study3_roles[i], Role::Test(g) if g != f)
+                        || study3_roles[i] == Role::Train
+                }),
+            )
+        })
+        .collect();
+    let study3_res = evaluate_split(
+        "multi__drug",
+        "multi",
+        "drug",
+        "study-whole",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &study3_trains,
+        &study3_eval.tested,
+        &study3_eval.result.test_fold,
+        &study3_eval.result.learners,
+        None,
+        Some("1".repeat(64)),
+        study3_eval.min_support,
+        &cfg,
+        &loaded,
+    )
+    .unwrap();
+    check_coverage("study-whole-3fold", &study3_res);
+
+    // 3. 5-fold study-whole with empty train (matching real 5-fold study-whole plan).
+    let study5_roles: Vec<Role> = groups
+        .iter()
+        .map(|&g| Role::Test((g % 5) as usize))
+        .collect();
+    let study5_eval = evaluate_assigned(
+        "multi__drug",
+        "study-whole",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &study5_roles,
+        5,
+        &cfg,
+    )
+    .unwrap();
+    let study5_trains: Vec<Bits> = (0..5)
+        .map(|f| {
+            Bits::from_indices(
+                n,
+                (0..n).filter(|&i| matches!(study5_roles[i], Role::Test(g) if g != f)),
+            )
+        })
+        .collect();
+    let study5_res = evaluate_split(
+        "multi__drug",
+        "multi",
+        "drug",
+        "study-whole",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &study5_trains,
+        &study5_eval.tested,
+        &study5_eval.result.test_fold,
+        &study5_eval.result.learners,
+        None,
+        Some("2".repeat(64)),
+        study5_eval.min_support,
+        &cfg,
+        &loaded,
+    )
+    .unwrap();
+    check_coverage("study-whole-5fold", &study5_res);
+
+    // 4. 2-fold time split (72 tested across 2 folds of 36, 168 train across all studies).
+    let time_roles: Vec<Role> = (0..n)
+        .map(|i| match i % 10 {
+            7 | 8 if i < 180 => Role::Test(0),
+            9 if i < 240 => Role::Test(1),
+            8 if i >= 180 => Role::Test(1),
+            _ => Role::Train,
+        })
+        .collect();
+    let time_eval = evaluate_assigned(
+        "multi__drug",
+        "time",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &time_roles,
+        2,
+        &cfg,
+    )
+    .unwrap();
+    let time_trains: Vec<Bits> = (0..2)
+        .map(|f| {
+            Bits::from_indices(
+                n,
+                (0..n).filter(|&i| {
+                    matches!(time_roles[i], Role::Test(g) if g != f) || time_roles[i] == Role::Train
+                }),
+            )
+        })
+        .collect();
+    let time_res = evaluate_split(
+        "multi__drug",
+        "multi",
+        "drug",
+        "time",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &time_trains,
+        &time_eval.tested,
+        &time_eval.result.test_fold,
+        &time_eval.result.learners,
+        None,
+        Some("3".repeat(64)),
+        time_eval.min_support,
+        &cfg,
+        &loaded,
+    )
+    .unwrap();
+    // Specifically assert outcome_blind does NOT call 72/72 on time split (Finding 1)!
+    let gbt_blind = &time_res
+        .learners
+        .iter()
+        .find(|l| l.learner == "gbt")
+        .unwrap()
+        .policies
+        .iter()
+        .find(|p| p.policy == "outcome_blind")
+        .unwrap()
+        .calibrated_operating_point[3];
+    assert!(
+        gbt_blind.accounting.called < gbt_blind.accounting.n,
+        "Finding 1: time split outcome_blind must thin, not call {}/{}",
+        gbt_blind.accounting.called,
+        gbt_blind.accounting.n
+    );
+    check_coverage("time-2fold", &time_res);
+}
+
+struct CliFixture {
+    genomes: Vec<String>,
+    x: BitMatrix,
+    y_mero: Bits,
+    groups: Vec<u32>,
+    duplicates: Vec<Vec<usize>>,
+}
+
+/// Writes a self-contained offline synthetic species layout (`synth`, 90 genomes in
+/// 18 lineages of 5, 2 drugs `meropenem` and `ciprofloxacin`, 10 features, one
+/// k-mer-identical duplicate pair `(1, 2)` in lineage 0, and `sketches.bin`).
+fn write_cli_fixture(root: &std::path::Path) -> CliFixture {
+    let layout = Layout::new(root);
+    let slug = "synth";
+    let n = 90usize;
+    let genomes: Vec<String> = (0..n).map(|i| format!("syn{i:03}")).collect();
+    let groups: Vec<u32> = (0..n as u32).map(|i| i / 5).collect(); // 18 lineages of 5
+    // Genomes 1 and 2 share both lineage 0, label S, and identical k-mer columns/digest.
+    let mut kset_digests: Vec<String> = (0..n).map(|i| format!("digest-{i:03}")).collect();
+    kset_digests[2] = kset_digests[1].clone();
+
+    let y_mero = Bits::from_indices(n, (0..n).filter(|i| i % 3 == 0));
+    let y_cipro = Bits::from_indices(n, (0..n).filter(|i| i % 3 == 0));
+
+    let mut rng = ChaCha8Rng::seed_from_u64(20261129);
+    let mut patterns = BitMatrix::with_cols(n);
+    let mut support = Vec::new();
+    for f in 0..10 {
+        let mut present = vec![false; n];
+        for (i, slot) in present.iter_mut().enumerate() {
+            *slot = if f < 4 {
+                y_mero.contains(i) != rng.random_bool(0.18)
+            } else {
+                rng.random_bool(0.42)
+            };
+        }
+        // Make genome 2 k-mer-identical to genome 1 across every pattern row.
+        present[2] = present[1];
+        let row = Bits::from_indices(n, (0..n).filter(|&i| present[i]));
+        support.push(row.count());
+        patterns.push_row(row.words());
+    }
+    let rows = patterns.rows;
+    let matrix = FeatureMatrix {
+        summary: MatrixSummary {
+            k: 7,
+            genomes: genomes.clone(),
+            min_support: 1,
+            n_patterns: rows,
+            kmers_distinct: rows as u64,
+            kmers_kept: rows as u64,
+            kmers_rare: 0,
+            kmers_core: 0,
+            kset_digests: kset_digests.clone(),
+        },
+        patterns: patterns.clone(),
+        support,
+        kmer_offsets: (0..=rows as u64).collect(),
+        kmers: (0x21..0x21 + rows as u64).collect(),
+    };
+    matrix.save(&layout.matrix_dir(slug)).unwrap();
+
+    let counted = CountSummary {
+        k: 7,
+        genomes: genomes
+            .iter()
+            .zip(&kset_digests)
+            .map(|(g, d)| Counted {
+                genome_id: g.clone(),
+                n_kmers: 0,
+                stats: SeqStats {
+                    contigs: 20,
+                    ..Default::default()
+                },
+                catalog_version: String::new(),
+                kset_digest: Some(d.clone()),
+                sketch: Some(vec![]),
+                genes: vec![],
+            })
+            .collect(),
+        missing_fasta: vec![],
+        failed: vec![],
+        pending: vec![],
+    };
+    let sp_dir = layout.species_dir(slug);
+    std::fs::create_dir_all(&sp_dir).unwrap();
+    std::fs::write(sp_dir.join("genomes.txt"), genomes.join("\n")).unwrap();
+    std::fs::create_dir_all(layout.fasta_dir()).unwrap();
+    for g in &genomes {
+        let fp = grm::bvbrc::fasta_path(&layout.fasta_dir(), g);
+        std::fs::write(fp, ">c1\nNNNNNNNNNN\n").unwrap();
+    }
+    std::fs::write(
+        sp_dir.join("counted.json"),
+        serde_json::to_vec(&counted).unwrap(),
+    )
+    .unwrap();
+
+    let structure = Structure {
+        genomes: genomes.clone(),
+        k: 7,
+        kset_digests,
+        lineages: Lineages {
+            threshold: 0.005,
+            labels: groups.clone(),
+            n_clusters: 18,
+            largest_share: 5.0 / n as f64,
+        },
+        merges: vec![],
+        leaf_order: vec![],
+        coords: vec![],
+        nearest: vec![],
+        sketch_size: species::SKETCH,
+    };
+    std::fs::write(
+        sp_dir.join("structure.json"),
+        serde_json::to_vec(&structure).unwrap(),
+    )
+    .unwrap();
+
+    // Write sketches.bin so distance policies run cleanly.
+    let bin_entries: Vec<(String, Vec<u64>)> = genomes
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let base = (groups[i] as u64) * 500 + (i as u64 % 5) * 3;
+            let hashes: Vec<u64> = (0..25).map(|k| base + k * 7 + 1).collect();
+            (id.clone(), hashes)
+        })
+        .collect();
+    write_sketches_bin(
+        &sp_dir.join("sketches.bin"),
+        species_check::K,
+        species_check::SKETCH,
+        &bin_entries,
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(layout.curated()).unwrap();
+    let make_spec = |ab: &str| DatasetSpec {
+        id: format!("{slug}__{ab}"),
+        species: "Synthetic species".into(),
+        species_slug: slug.into(),
+        antibiotic: ab.into(),
+        drug_class: "test".into(),
+        n_resistant: y_mero.count() as usize,
+        n_susceptible: n - y_mero.count() as usize,
+        n_intermediate: 0,
+        n_with_mic: 0,
+        n_labels_from_mic: 0,
+        breakpoint: None,
+        min_class: 25,
+        selection: None,
+    };
+    std::fs::write(
+        layout.curated().join("datasets.json"),
+        serde_json::to_vec(&[make_spec("meropenem"), make_spec("ciprofloxacin")]).unwrap(),
+    )
+    .unwrap();
+
+    let mut pheno_lines = Vec::new();
+    for (ab, y_bits) in [("meropenem", &y_mero), ("ciprofloxacin", &y_cipro)] {
+        for (i, g) in genomes.iter().enumerate() {
+            let call = if y_bits.contains(i) { Call::R } else { Call::S };
+            let p = Phenotype {
+                genome_id: g.clone(),
+                species: "Synthetic species".into(),
+                antibiotic: ab.into(),
+                reported: Some(call),
+                conflict: false,
+                mic: None,
+                mic_spread: 0,
+                label: Some(call),
+                label_from_mic: false,
+                methods: vec![],
+                standards: vec![],
+                n_records: 1,
+            };
+            pheno_lines.push(serde_json::to_string(&p).unwrap());
+        }
+    }
+    std::fs::write(
+        layout.curated().join("phenotypes.jsonl"),
+        pheno_lines.join("\n"),
+    )
+    .unwrap();
+
+    let genome_lines: Vec<String> = genomes
+        .iter()
+        .map(|g| {
+            serde_json::to_string(&GenomeRecord {
+                genome_id: g.clone(),
+                ..Default::default()
+            })
+            .unwrap()
+        })
+        .collect();
+    grm::layout::ensure_parent(&layout.genomes()).unwrap();
+    std::fs::write(layout.genomes(), genome_lines.join("\n")).unwrap();
+
+    CliFixture {
+        genomes,
+        x: patterns,
+        y_mero,
+        groups,
+        duplicates: vec![vec![1, 2]],
+    }
+}
+
+fn run_grm(args: &[&str], threads: Option<&str>) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_grm"));
+    cmd.args(args);
+    if let Some(t) = threads {
+        cmd.env("RAYON_NUM_THREADS", t);
+    }
+    cmd.output().expect("spawn grm binary")
+}
+
+/// End-to-end CLI test verifying:
+/// - Finding 2: no `seconds` field and byte-for-byte identical `*.selective.json` across 1 vs 8 threads and repeated runs
+/// - Finding 3: stale selective outputs from `--screened-features 5` are invalidated and rewritten on default rerun
+/// - Planted faults `M01`, `M02`, `A02`, `A04`, `A05`, `A06`, `A08`, `S46`, `S50`
+#[test]
+fn cli_end_to_end_drawn_fold_file_current_report_resumed_determinism_and_stale_invalidation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root1 = tmp.path().join("r1");
+    let root2 = tmp.path().join("r2");
+    let root3 = tmp.path().join("r3");
+    let root4 = tmp.path().join("r4");
+    let fx = write_cli_fixture(&root1);
+    write_cli_fixture(&root2);
+    write_cli_fixture(&root3);
+    write_cli_fixture(&root4);
+
+    let drawn_names = [
+        "synth__meropenem.random-s42.selective.json",
+        "synth__meropenem.lineage-s42.selective.json",
+        "synth__ciprofloxacin.random-s42.selective.json",
+        "synth__ciprofloxacin.lineage-s42.selective.json",
+    ];
+
+    // 1. Drawn runs at 1 thread vs 8 threads (M02, A02, Finding 2).
+    let sel_1t = tmp.path().join("sel_1t");
+    let sel_8t = tmp.path().join("sel_8t");
+    let out1 = run_grm(
+        &[
+            "--data",
+            root1.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--exp-selective",
+            sel_1t.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(
+        out1.status.success(),
+        "drawn 1t failed: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    let out8 = run_grm(
+        &[
+            "--data",
+            root2.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--exp-selective",
+            sel_8t.to_str().unwrap(),
+        ],
+        Some("8"),
+    );
+    assert!(
+        out8.status.success(),
+        "drawn 8t failed: {}",
+        String::from_utf8_lossy(&out8.stderr)
+    );
+
+    for name in &drawn_names {
+        let b1 = std::fs::read(sel_1t.join(name))
+            .unwrap_or_else(|e| panic!("missing {name} in sel_1t: {e}"));
+        let b8 = std::fs::read(sel_8t.join(name))
+            .unwrap_or_else(|e| panic!("missing {name} in sel_8t: {e}"));
+        assert_eq!(b1, b8, "Finding 2: 1t vs 8t bytes differ for {name}");
+        let val: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+        assert!(
+            val.get("seconds").is_none(),
+            "Finding 2: {name} must not contain wall-clock seconds"
+        );
+        let parsed: SelectiveResult = serde_json::from_slice(&b1).unwrap();
+        assert_eq!(parsed.run_settings.screened_features, 4000);
+        assert!(parsed.companion_report_sha256.is_some());
+    }
+
+    // Companion report SHA-256 check on meropenem.
+    let mero_rep: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            Layout::new(&root1)
+                .results_dir("synth")
+                .join("synth__meropenem.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mero_sha = strip_seconds_sha256(&mero_rep);
+    let mero_sel: SelectiveResult = serde_json::from_slice(
+        &std::fs::read(sel_1t.join("synth__meropenem.lineage-s42.selective.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        mero_sel.companion_report_sha256.as_deref(),
+        Some(mero_sha.as_str())
+    );
+
+    // 2. Fold-file runs: study-whole AND time with duplicate pair in train (M01, S46, A04, A05).
+    // Keep genomes 1 and 2 (lineage 0, duplicate pair) together in `train`.
+    let study_file = tmp.path().join("study-whole.json");
+    let study_doc = serde_json::json!({
+        "format": "grm-fold-file-v1",
+        "dataset": "synth__meropenem",
+        "scheme": "study-whole",
+        "test": [
+            fx.genomes[15..40],
+            fx.genomes[40..65],
+            fx.genomes[65..90],
+        ],
+        "train": fx.genomes[0..15],
+        "unused": []
+    });
+    std::fs::write(&study_file, serde_json::to_vec(&study_doc).unwrap()).unwrap();
+
+    let time_file = tmp.path().join("time.json");
+    let time_doc = serde_json::json!({
+        "format": "grm-fold-file-v1",
+        "dataset": "synth__meropenem",
+        "scheme": "time",
+        "test": [
+            fx.genomes[15..40],
+            fx.genomes[40..65],
+        ],
+        "train": fx.genomes[0..15].iter().chain(&fx.genomes[65..90]).cloned().collect::<Vec<_>>(),
+        "unused": []
+    });
+    std::fs::write(&time_file, serde_json::to_vec(&time_doc).unwrap()).unwrap();
+
+    let fold_out = tmp.path().join("fold_out");
+    let sel_fold = tmp.path().join("sel_fold");
+    for (ff, scheme) in [(&study_file, "study-whole"), (&time_file, "time")] {
+        let out = run_grm(
+            &[
+                "--data",
+                root1.to_str().unwrap(),
+                "learn",
+                "--species",
+                "synth",
+                "--fold-file",
+                ff.to_str().unwrap(),
+                "--fold-out",
+                fold_out.to_str().unwrap(),
+                "--exp-selective",
+                sel_fold.to_str().unwrap(),
+            ],
+            Some("1"),
+        );
+        assert!(
+            out.status.success(),
+            "fold-file {scheme} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let sel_path = sel_fold.join(format!("synth__meropenem.{scheme}-s42.selective.json"));
+        let sel_bytes = std::fs::read(&sel_path)
+            .unwrap_or_else(|e| panic!("M01/S46: missing {scheme} selective file: {e}"));
+        let sel_res: SelectiveResult = serde_json::from_slice(&sel_bytes).unwrap();
+        let fold_res_val: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(fold_out.join(format!("synth__meropenem.{scheme}.json"))).unwrap(),
+        )
+        .unwrap();
+        // A05: min_support passed unchanged from FoldFileResult.
+        let want_min_support = fold_res_val["min_support"].as_u64().unwrap() as u32;
+        assert_eq!(
+            sel_res.min_support, want_min_support,
+            "A05: {scheme} min_support mismatch"
+        );
+        assert_eq!(sel_res.run_settings.min_support, want_min_support);
+        assert_eq!(
+            sel_res.companion_report_sha256.as_deref(),
+            Some(strip_seconds_sha256(&fold_res_val).as_str())
+        );
+        // S46: each fold's train_n excludes its own test fold (90 - 25 = 65).
+        for cal in &sel_res.learners[0].calibrations {
+            assert_eq!(cal.train_n, 65, "S46: fold {} train_n wrong", cal.fold);
+        }
+    }
+
+    // A04: verify duplicate groups were preserved into inner folds on the `time` fold-file run.
+    let time_sel_cli: SelectiveResult = serde_json::from_slice(
+        &std::fs::read(sel_fold.join("synth__meropenem.time-s42.selective.json")).unwrap(),
+    )
+    .unwrap();
+    let time_roles: Vec<Role> = (0..90)
+        .map(|i| {
+            if (15..40).contains(&i) {
+                Role::Test(0)
+            } else if (40..65).contains(&i) {
+                Role::Test(1)
+            } else {
+                Role::Train
+            }
+        })
+        .collect();
+    let cfg_def = EvalConfig::default();
+    let assigned_time = evaluate_assigned(
+        "synth__meropenem",
+        "time",
+        &fx.x,
+        &fx.y_mero,
+        &fx.groups,
+        &fx.duplicates,
+        &time_roles,
+        2,
+        &cfg_def,
+    )
+    .unwrap();
+    let time_trains: Vec<Bits> = (0..2)
+        .map(|f| {
+            Bits::from_indices(
+                90,
+                (0..90).filter(|&i| {
+                    matches!(time_roles[i], Role::Test(g) if g != f) || time_roles[i] == Role::Train
+                }),
+            )
+        })
+        .collect();
+    let loaded_dist = grm::learn::selective::load_cohort_distances(
+        &Layout::new(&root1),
+        "synth",
+        &fx.genomes,
+        &Bits::ones(90),
+    )
+    .unwrap();
+    let with_dup = evaluate_split(
+        "synth__meropenem",
+        "synth",
+        "meropenem",
+        "time",
+        &fx.x,
+        &fx.y_mero,
+        &fx.groups,
+        &fx.duplicates,
+        &time_trains,
+        &assigned_time.tested,
+        &assigned_time.result.test_fold,
+        &assigned_time.result.learners,
+        None,
+        time_sel_cli.fold_file_sha256.clone(),
+        assigned_time.min_support,
+        &cfg_def,
+        &loaded_dist,
+    )
+    .unwrap();
+    let without_dup = evaluate_split(
+        "synth__meropenem",
+        "synth",
+        "meropenem",
+        "time",
+        &fx.x,
+        &fx.y_mero,
+        &fx.groups,
+        &[],
+        &time_trains,
+        &assigned_time.tested,
+        &assigned_time.result.test_fold,
+        &assigned_time.result.learners,
+        None,
+        time_sel_cli.fold_file_sha256.clone(),
+        assigned_time.min_support,
+        &cfg_def,
+        &loaded_dist,
+    )
+    .unwrap();
+    assert_ne!(
+        with_dup.learners, without_dup.learners,
+        "test setup error: duplicate group must affect time inner folds"
+    );
+    assert_eq!(
+        time_sel_cli.learners, with_dup.learners,
+        "A04: fold-file hook must preserve duplicate groups into selective inner folds"
+    );
+
+    // 3. Current-report run (A06, A08) and resumed run after deleting one split file (S50).
+    let out_off = run_grm(
+        &[
+            "--data",
+            root3.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_off.status.success(),
+        "flag-off run failed: {}",
+        String::from_utf8_lossy(&out_off.stderr)
+    );
+    let rep_dir3 = Layout::new(&root3).results_dir("synth");
+    let rep_mero_before = std::fs::read(rep_dir3.join("synth__meropenem.json")).unwrap();
+    let rep_cipro_before = std::fs::read(rep_dir3.join("synth__ciprofloxacin.json")).unwrap();
+
+    let sel_cur = tmp.path().join("sel_cur");
+    let out_cur = run_grm(
+        &[
+            "--data",
+            root3.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--exp-selective",
+            sel_cur.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_cur.status.success(),
+        "current-report run failed: {}",
+        String::from_utf8_lossy(&out_cur.stderr)
+    );
+    // Standard reports must be completely untouched byte-for-byte.
+    assert_eq!(
+        std::fs::read(rep_dir3.join("synth__meropenem.json")).unwrap(),
+        rep_mero_before
+    );
+    assert_eq!(
+        std::fs::read(rep_dir3.join("synth__ciprofloxacin.json")).unwrap(),
+        rep_cipro_before
+    );
+    for name in &drawn_names {
+        let cur_b = std::fs::read(sel_cur.join(name))
+            .unwrap_or_else(|e| panic!("A06/A08: current-report run missed {name}: {e}"));
+        let fresh_b = std::fs::read(sel_1t.join(name)).unwrap();
+        assert_eq!(
+            cur_b, fresh_b,
+            "current-report selective output differs from fresh run for {name}"
+        );
+    }
+
+    // S50: Delete ONE split file (`lineage`), rerun with --exp-selective -> must rewrite it!
+    let deleted_one = sel_cur.join("synth__meropenem.lineage-s42.selective.json");
+    std::fs::remove_file(&deleted_one).unwrap();
+    let out_resume = run_grm(
+        &[
+            "--data",
+            root3.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--exp-selective",
+            sel_cur.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(out_resume.status.success());
+    assert!(
+        deleted_one.exists(),
+        "S50: resumed run failed to rewrite deleted lineage selective file"
+    );
+    assert_eq!(
+        std::fs::read(&deleted_one).unwrap(),
+        std::fs::read(sel_1t.join("synth__meropenem.lineage-s42.selective.json")).unwrap()
+    );
+
+    // 4. Finding 3: Stale selective output invalidation across settings changes.
+    // Run with --screened-features 5 --exp-selective -> run default without flag ->
+    // rerun default with --exp-selective -> all 4 files MUST be rewritten to match fresh default!
+    let sel_stale = tmp.path().join("sel_stale");
+    let out_sf5 = run_grm(
+        &[
+            "--data",
+            root4.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--screened-features",
+            "5",
+            "--exp-selective",
+            sel_stale.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_sf5.status.success(),
+        "sf=5 run failed: {}",
+        String::from_utf8_lossy(&out_sf5.stderr)
+    );
+    for name in &drawn_names {
+        let sf5_res: SelectiveResult =
+            serde_json::from_slice(&std::fs::read(sel_stale.join(name)).unwrap()).unwrap();
+        assert_eq!(sf5_res.run_settings.screened_features, 5);
+    }
+
+    let out_def_off = run_grm(
+        &[
+            "--data",
+            root4.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_def_off.status.success(),
+        "default flag-off run failed: {}",
+        String::from_utf8_lossy(&out_def_off.stderr)
+    );
+
+    let out_def_on = run_grm(
+        &[
+            "--data",
+            root4.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--exp-selective",
+            sel_stale.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_def_on.status.success(),
+        "default flag-on rerun failed: {}",
+        String::from_utf8_lossy(&out_def_on.stderr)
+    );
+    for name in &drawn_names {
+        let rewritten = std::fs::read(sel_stale.join(name)).unwrap();
+        let fresh = std::fs::read(sel_1t.join(name)).unwrap();
+        assert_eq!(
+            rewritten, fresh,
+            "Finding 3: stale selective file {name} was not rewritten to match fresh default run"
         );
     }
 }
