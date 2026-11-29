@@ -1,14 +1,14 @@
 """Species-level cross-split aggregator for nested selective calling (`grm-selective-v1`).
 
 Usage:
-  python3 -I scripts/selective/summarize.py <input...> --out <out_dir> [--alpha 0.05]
-      [--tie-tol 1e-12] [--scan-species-json <species.json>...]
+  python3 -I scripts/selective/summarize.py <input...> --out <out_dir>
+      [--scan-species-json <species.json>...]
 
 Reads `grm-selective-v1` JSON outputs written by `grm learn --exp-selective <DIR>`
 across `lineage` and `study-whole` splits (as well as any other splits present),
 validates schema, pre-committed constants, and raw count accounting, and computes:
 
-1. Pre-committed primary contrasts on `vme_called` at target coverage c = 0.85:
+1. Pre-committed contrasts on `vme_called` at target coverage c = 0.85:
    - `score_margin_vs_outcome_blind`: vme_called(outcome_blind) - vme_called(score_margin)
    - `margin_plus_distance_vs_score_margin`: vme_called(score_margin) - vme_called(margin_plus_distance)
    Positive values indicate an incremental reduction in `vme_called` by the arm.
@@ -20,9 +20,21 @@ validates schema, pre-committed constants, and raw count accounting, and compute
    differences, wins/ties/losses, and the one-sided exact binomial sign test on
    non-tied species (explicitly annotated as testing direction across species, not
    mean magnitude).
-4. Cross-split joint criterion: a joint claim requires success on BOTH `lineage`
-   and `study-whole` splits (direction positive, wins > losses, sign test p < alpha).
-5. Zero-ID hygiene verification using the exact token rule of `scripts/c7-outside/scan.py`.
+4. Frozen pass rule (`ALPHA = 0.05`, `TIE_TOL = 1e-4`, constants with no CLI override):
+   a split passes iff non_ties > 0, wins > losses, species median > TIE_TOL, and
+   exact binomial sign-test p < ALPHA.
+5. Primary vs secondary claim tiers:
+   - Primary claim (`claim_tier = "primary"`): calibrated layer
+     (`calibrated_operating_point`), `gbt`, `score_margin_vs_outcome_blind` at c = 0.85,
+     requiring a pass on BOTH `lineage` and `study-whole` at `ALPHA = 0.05`.
+   - Secondary claims (`claim_tier = "secondary"`): all remaining 19 joint claims
+     (other learners, `margin_plus_distance_vs_score_margin`, and ALL `matched_coverage`
+     claims), evaluated under Holm-Bonferroni step-down correction across all 19
+     secondary claims (`holm_alpha`, `holm_p`, `secondary_holm_pass`). The
+     `matched_coverage` layer stays out of the primary pass rule.
+6. Zero-ID hygiene verification: when `--scan-species-json` is passed, every genome ID
+   in the species JSON is scanned as a literal token across inputs and generated
+   outputs before any output file is written; any hit exits 1 without writing outputs.
 """
 
 import argparse
@@ -40,10 +52,15 @@ EVALUATION_REVISION = 14
 PRIMARY_COVERAGE = 0.85
 COVERAGE_LADDER = (1.0, 0.95, 0.9, 0.85, 0.8, 0.7, 0.6, 0.5)
 SPARSE_DENOMINATOR_MIN = 25
+ALPHA = 0.05
+TIE_TOL = 1e-4
 LEARNERS = ("scm", "cart", "rf", "gbt", "lasso")
 POLICIES = ("outcome_blind", "score_margin", "mash_distance", "margin_plus_distance")
 LAYERS = ("matched_coverage", "calibrated_operating_point")
 REQUIRED_SPLITS = ("lineage", "study-whole")
+PRIMARY_LAYER = "calibrated_operating_point"
+PRIMARY_LEARNER = "gbt"
+PRIMARY_CONTRAST = "score_margin_vs_outcome_blind"
 PRIMARY_CONTRASTS = (
     ("score_margin_vs_outcome_blind", "score_margin", "outcome_blind"),
     ("margin_plus_distance_vs_score_margin", "margin_plus_distance", "score_margin"),
@@ -59,7 +76,8 @@ SIGN_TEST_ANNOTATION = (
     "One-sided exact binomial sign test on non-tied species (H0: P(win) <= 0.5); "
     "tests direction of paired differences across species, not mean magnitude."
 )
-# Exact genome-id token rule from scripts/c7-outside/scan.py.
+# General literal identifier token rule plus the numeric dot-token rule from scripts/c7-outside/scan.py.
+LITERAL_ID_TOKEN = re.compile(r"[A-Za-z0-9_.-]+")
 GENOME_ID_TOKEN = re.compile(r"(?<![\w.])\d+\.\d+(?!\d)")
 
 
@@ -158,6 +176,8 @@ def validate_accounting(acc, context, require_conformal=False):
 def validate_doc(doc, source="<memory>"):
     if not isinstance(doc, dict):
         raise ValueError(f"{source}: top-level JSON must be an object")
+    if "seconds" in doc:
+        raise ValueError(f"{source}: unexpected wall-clock field 'seconds'")
     if doc.get("format") != FORMAT:
         raise ValueError(f"{source}: format {doc.get('format')!r} != {FORMAT!r}")
     if doc.get("evaluation_revision") != EVALUATION_REVISION:
@@ -254,14 +274,26 @@ def discover_result_files(paths):
 def load_results(paths):
     files = discover_result_files(paths)
     docs = []
-    seen = set()
+    seen = {}
     for path in files:
-        doc = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"{path}: failed to read file ({exc})") from exc
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{path}: invalid UTF-8 ({exc})") from exc
+        try:
+            doc = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{path}: invalid JSON ({exc})") from exc
         validate_doc(doc, source=str(path))
         key = (doc["dataset"], doc["scheme"], doc["seed"])
         if key in seen:
-            raise ValueError(f"duplicate result for dataset={key[0]}, scheme={key[1]}, seed={key[2]}")
-        seen.add(key)
+            raise ValueError(
+                f"{path}: duplicate result for dataset={key[0]}, scheme={key[1]}, seed={key[2]} "
+                f"(already loaded from {seen[key]})"
+            )
+        seen[key] = path
         docs.append(doc)
     return docs
 
@@ -273,13 +305,14 @@ def _find_coverage_point(points, target_c):
     return None
 
 
-def summarize(docs, alpha=0.05, tie_tol=1e-12):
-    """Compute dataset paired rows, species differences, exact sign tests, and joint claims."""
-    if not (0.0 < alpha < 1.0):
-        raise ValueError(f"alpha must lie in (0, 1), not {alpha}")
-    if tie_tol < 0.0:
-        raise ValueError(f"tie_tol must be non-negative, not {tie_tol}")
+def summarize(docs):
+    """Compute dataset paired rows, species differences, exact sign tests, and joint claims.
 
+    Uses the frozen constants ALPHA = 0.05 and TIE_TOL = 1e-4, marks the single
+    primary claim `(calibrated_operating_point, gbt, score_margin_vs_outcome_blind)`
+    at c = 0.85, and evaluates all 19 remaining claims under Holm-Bonferroni
+    step-down correction.
+    """
     # Group docs by (dataset, scheme) to handle single-seed and multi-seed cleanly.
     grouped = collections.defaultdict(list)
     for doc in docs:
@@ -418,9 +451,9 @@ def summarize(docs, alpha=0.05, tie_tol=1e-12):
             med_cov_base = r12(statistics.median(r["base_coverage"] for r in elig))
             med_cov_r_arm = r12(statistics.median(r["arm_coverage_r"] for r in elig))
             med_cov_r_base = r12(statistics.median(r["base_coverage_r"] for r in elig))
-            if med_red > tie_tol:
+            if med_red > TIE_TOL:
                 direction = "win"
-            elif med_red < -tie_tol:
+            elif med_red < -TIE_TOL:
                 direction = "loss"
             else:
                 direction = "tie"
@@ -455,6 +488,7 @@ def summarize(docs, alpha=0.05, tie_tol=1e-12):
     # Exact one-sided binomial sign test across species per (layer, scheme, learner, contrast).
     sign_test_rows = []
     sign_index = {}
+    sign_raw_p = {}
     for layer in LAYERS:
         for scheme in schemes_seen:
             for learner in LEARNERS:
@@ -473,7 +507,8 @@ def summarize(docs, alpha=0.05, tie_tol=1e-12):
                     med_species = (
                         r12(statistics.median(r["median_vme_reduction"] for r in elig_sp)) if elig_sp else None
                     )
-                    p_val = r12(exact_one_sided_sign_test(wins, losses))
+                    raw_p = exact_one_sided_sign_test(wins, losses)
+                    p_val = r12(raw_p)
                     ds_total = sum(r["datasets_total"] for r in sp_rows)
                     ds_elig = sum(r["datasets_eligible"] for r in sp_rows)
                     ds_sparse = sum(r["datasets_sparse_excluded"] for r in sp_rows)
@@ -482,8 +517,8 @@ def summarize(docs, alpha=0.05, tie_tol=1e-12):
                         non_ties > 0
                         and wins > losses
                         and med_species is not None
-                        and med_species > tie_tol
-                        and p_val < alpha
+                        and med_species > TIE_TOL
+                        and raw_p < ALPHA
                     )
                     row = {
                         "layer": layer,
@@ -505,23 +540,58 @@ def summarize(docs, alpha=0.05, tie_tol=1e-12):
                         "non_ties": non_ties,
                         "median_species_vme_reduction": med_species,
                         "sign_test_p": p_val,
-                        "alpha": alpha,
+                        "alpha": ALPHA,
                         "split_pass": int(split_pass),
                         "sign_test_note": SIGN_TEST_ANNOTATION,
                     }
                     sign_test_rows.append(row)
                     sign_index[(layer, scheme, learner, contrast_name)] = row
+                    sign_raw_p[(layer, scheme, learner, contrast_name)] = raw_p
 
     # Joint cross-split verdict requiring BOTH lineage AND study-whole to pass.
+    # Primary claim: calibrated_operating_point / gbt / score_margin_vs_outcome_blind at ALPHA.
+    # Secondary claims: all remaining 19 claims under Holm-Bonferroni step-down correction.
     joint_rows = []
+    joint_dir_ok = []
+    joint_rank_p = []
     for layer in LAYERS:
         for learner in LEARNERS:
             for contrast_name, arm_policy, base_policy in PRIMARY_CONTRASTS:
                 lin = sign_index.get((layer, "lineage", learner, contrast_name))
                 stu = sign_index.get((layer, "study-whole", learner, contrast_name))
+                lin_raw_p = sign_raw_p.get((layer, "lineage", learner, contrast_name))
+                stu_raw_p = sign_raw_p.get((layer, "study-whole", learner, contrast_name))
+                lin_dir_ok = bool(
+                    lin
+                    and lin["non_ties"] > 0
+                    and lin["wins"] > lin["losses"]
+                    and lin["median_species_vme_reduction"] is not None
+                    and lin["median_species_vme_reduction"] > TIE_TOL
+                )
+                stu_dir_ok = bool(
+                    stu
+                    and stu["non_ties"] > 0
+                    and stu["wins"] > stu["losses"]
+                    and stu["median_species_vme_reduction"] is not None
+                    and stu["median_species_vme_reduction"] > TIE_TOL
+                )
+                both_dir_ok = lin_dir_ok and stu_dir_ok
                 lin_pass = bool(lin and lin["split_pass"])
                 stu_pass = bool(stu and stu["split_pass"])
-                joint_ok = lin_pass and stu_pass
+                joint_p_raw = (
+                    max(lin_raw_p, stu_raw_p)
+                    if (lin_raw_p is not None and stu_raw_p is not None)
+                    else None
+                )
+                rank_p = joint_p_raw if (both_dir_ok and joint_p_raw is not None) else 1.0
+
+                is_primary = (
+                    layer == PRIMARY_LAYER
+                    and learner == PRIMARY_LEARNER
+                    and contrast_name == PRIMARY_CONTRAST
+                )
+                claim_tier = "primary" if is_primary else "secondary"
+
                 reasons = []
                 if lin is None:
                     reasons.append("lineage split missing")
@@ -531,16 +601,19 @@ def summarize(docs, alpha=0.05, tie_tol=1e-12):
                     reasons.append("study-whole split missing")
                 elif not stu_pass:
                     reasons.append("study-whole did not pass")
-                reason = "both lineage and study-whole passed" if joint_ok else "; ".join(reasons)
+                unadj_ok = lin_pass and stu_pass
+                reason = "both lineage and study-whole passed" if unadj_ok else "; ".join(reasons)
+
                 joint_rows.append(
                     {
+                        "claim_tier": claim_tier,
                         "layer": layer,
                         "learner": learner,
                         "contrast": contrast_name,
                         "arm_policy": arm_policy,
                         "base_policy": base_policy,
                         "target_coverage": PRIMARY_COVERAGE,
-                        "alpha": alpha,
+                        "alpha": ALPHA,
                         "lineage_present": int(lin is not None),
                         "lineage_species_eligible": lin["species_eligible"] if lin else 0,
                         "lineage_wins": lin["wins"] if lin else 0,
@@ -557,11 +630,53 @@ def summarize(docs, alpha=0.05, tie_tol=1e-12):
                         "study_whole_median_vme_reduction": stu["median_species_vme_reduction"] if stu else None,
                         "study_whole_sign_test_p": stu["sign_test_p"] if stu else None,
                         "study_whole_pass": int(stu_pass),
-                        "joint_claim_supported": int(joint_ok),
+                        "joint_p": r12(joint_p_raw),
+                        "holm_alpha": None,
+                        "holm_p": None,
+                        "secondary_holm_pass": None,
+                        "joint_claim_supported": int(unadj_ok),
                         "reason": reason,
                         "sign_test_note": SIGN_TEST_ANNOTATION,
                     }
                 )
+                joint_dir_ok.append(both_dir_ok)
+                joint_rank_p.append(rank_p)
+
+    # Holm-Bonferroni step-down across all secondary claims (intersection-union joint p-values).
+    sec_indices = [idx for idx, r in enumerate(joint_rows) if r["claim_tier"] == "secondary"]
+    m_sec = len(sec_indices)
+    ranked_sec = sorted(
+        sec_indices,
+        key=lambda idx: (
+            joint_rank_p[idx],
+            joint_rows[idx]["layer"],
+            joint_rows[idx]["learner"],
+            joint_rows[idx]["contrast"],
+        ),
+    )
+    prev_holm_p = 0.0
+    step_open = True
+    for rank, idx in enumerate(ranked_sec):
+        denom = m_sec - rank
+        h_alpha = ALPHA / denom
+        p_raw = joint_rank_p[idx]
+        h_p = min(1.0, max(prev_holm_p, denom * p_raw))
+        prev_holm_p = h_p
+        passed = step_open and joint_dir_ok[idx] and (p_raw < h_alpha)
+        if not passed:
+            step_open = False
+        row = joint_rows[idx]
+        row["holm_alpha"] = r12(h_alpha)
+        row["holm_p"] = r12(h_p)
+        row["secondary_holm_pass"] = int(passed)
+        row["joint_claim_supported"] = int(passed)
+        if passed:
+            row["reason"] = "both lineage and study-whole passed under secondary Holm-Bonferroni correction"
+        elif row["lineage_pass"] and row["study_whole_pass"]:
+            row["reason"] = (
+                f"both splits passed unadjusted alpha={ALPHA}, "
+                f"but secondary claim failed Holm-Bonferroni correction"
+            )
 
     return {
         "format": "grm-selective-summary-v1",
@@ -569,8 +684,16 @@ def summarize(docs, alpha=0.05, tie_tol=1e-12):
         "evaluation_revision": EVALUATION_REVISION,
         "primary_coverage": PRIMARY_COVERAGE,
         "sparse_denominator_min": SPARSE_DENOMINATOR_MIN,
-        "alpha": alpha,
-        "tie_tol": tie_tol,
+        "alpha": ALPHA,
+        "tie_tol": TIE_TOL,
+        "primary_claim": {
+            "layer": PRIMARY_LAYER,
+            "learner": PRIMARY_LEARNER,
+            "contrast": PRIMARY_CONTRAST,
+            "target_coverage": PRIMARY_COVERAGE,
+        },
+        "secondary_claim_count": m_sec,
+        "secondary_correction": "holm-bonferroni",
         "required_joint_splits": list(REQUIRED_SPLITS),
         "sign_test_note": SIGN_TEST_ANNOTATION,
         "datasets": dataset_rows,
@@ -590,11 +713,15 @@ def _fmt(value):
     return str(value)
 
 
+def format_tsv(rows, columns):
+    lines = ["\t".join(columns)]
+    for row in rows:
+        lines.append("\t".join(_fmt(row.get(c)) for c in columns))
+    return "\n".join(lines) + "\n"
+
+
 def write_tsv(path, rows, columns):
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write("\t".join(columns) + "\n")
-        for row in rows:
-            f.write("\t".join(_fmt(row.get(c)) for c in columns) + "\n")
+    Path(path).write_text(format_tsv(rows, columns), encoding="utf-8")
 
 
 DATASET_COLUMNS = [
@@ -621,38 +748,111 @@ SIGN_TEST_COLUMNS = [
     "sign_test_note",
 ]
 JOINT_COLUMNS = [
-    "layer", "learner", "contrast", "arm_policy", "base_policy", "target_coverage",
-    "alpha", "lineage_present", "lineage_species_eligible", "lineage_wins",
-    "lineage_ties", "lineage_losses", "lineage_median_vme_reduction",
+    "claim_tier", "layer", "learner", "contrast", "arm_policy", "base_policy",
+    "target_coverage", "alpha", "lineage_present", "lineage_species_eligible",
+    "lineage_wins", "lineage_ties", "lineage_losses", "lineage_median_vme_reduction",
     "lineage_sign_test_p", "lineage_pass", "study_whole_present",
     "study_whole_species_eligible", "study_whole_wins", "study_whole_ties",
     "study_whole_losses", "study_whole_median_vme_reduction",
-    "study_whole_sign_test_p", "study_whole_pass", "joint_claim_supported",
-    "reason", "sign_test_note",
+    "study_whole_sign_test_p", "study_whole_pass", "joint_p", "holm_alpha",
+    "holm_p", "secondary_holm_pass", "joint_claim_supported", "reason",
+    "sign_test_note",
 ]
 
 
+def render_summary_files(summary):
+    return {
+        "datasets.tsv": format_tsv(summary["datasets"], DATASET_COLUMNS),
+        "species_differences.tsv": format_tsv(summary["species_differences"], SPECIES_COLUMNS),
+        "sign_tests.tsv": format_tsv(summary["sign_tests"], SIGN_TEST_COLUMNS),
+        "joint_claims.tsv": format_tsv(summary["joint_claims"], JOINT_COLUMNS),
+        "summary.json": json.dumps(summary, indent=2, sort_keys=True) + "\n",
+    }
+
+
 def write_summary(out_dir, summary):
+    write_rendered_summary(out_dir, render_summary_files(summary))
+
+
+def write_rendered_summary(out_dir, rendered):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
-    write_tsv(out / "datasets.tsv", summary["datasets"], DATASET_COLUMNS)
-    write_tsv(out / "species_differences.tsv", summary["species_differences"], SPECIES_COLUMNS)
-    write_tsv(out / "sign_tests.tsv", summary["sign_tests"], SIGN_TEST_COLUMNS)
-    write_tsv(out / "joint_claims.tsv", summary["joint_claims"], JOINT_COLUMNS)
-    (out / "summary.json").write_text(
-        json.dumps(summary, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
+    for name, text in rendered.items():
+        (out / name).write_text(text, encoding="utf-8")
+
+
+def load_species_ids(species_json_paths):
+    ids = set()
+    for sp in species_json_paths:
+        p = Path(sp)
+        try:
+            raw = p.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise ValueError(f"{p}: failed to read species JSON ({exc})") from exc
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{p}: invalid UTF-8 in species JSON ({exc})") from exc
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{p}: invalid JSON in species JSON ({exc})") from exc
+        genomes = data.get("genomes") if isinstance(data, dict) else None
+        if not isinstance(genomes, list):
+            raise ValueError(f"{p}: species JSON missing 'genomes' list")
+        for g in genomes:
+            if not isinstance(g, dict) or not isinstance(g.get("id"), str) or not g["id"]:
+                raise ValueError(f"{p}: invalid genome entry in species JSON")
+            ids.add(g["id"])
+    if not ids:
+        raise ValueError("species json files list no genome ids")
+    return ids
+
+
+def _compile_extra_id_pattern(ids):
+    extra = [gid for gid in ids if not LITERAL_ID_TOKEN.fullmatch(gid)]
+    if not extra:
+        return None
+    return re.compile(
+        r"(?<![A-Za-z0-9_.-])(?:"
+        + "|".join(re.escape(gid) for gid in sorted(extra, key=len, reverse=True))
+        + r")(?![A-Za-z0-9_-])"
     )
 
 
-def scan_ids_against_species_json(species_json_paths, target_paths):
-    """Verify zero-ID hygiene using the exact token rule of scripts/c7-outside/scan.py."""
-    ids = set()
-    for sp in species_json_paths:
-        with open(sp, encoding="utf-8") as f:
-            ids.update(g["id"] for g in json.load(f)["genomes"])
-    if not ids:
-        raise ValueError("species json files list no genome ids")
+def count_id_hits_in_text(text, ids, extra_pattern=None):
+    """Count occurrences of any genome ID in `ids` as a literal token in `text`."""
+    hits = 0
+    matched_spans = set()
+    for m in LITERAL_ID_TOKEN.finditer(text):
+        tok = m.group(0)
+        if tok in ids:
+            hits += 1
+            matched_spans.add((m.start(), m.end()))
+            continue
+        stripped = tok.rstrip(".")
+        if stripped and stripped in ids:
+            hits += 1
+            matched_spans.add((m.start(), m.start() + len(stripped)))
+            continue
+        if "." in tok:
+            for ext in (".json", ".tsv", ".txt", ".bin", ".gz"):
+                if tok.endswith(ext):
+                    stem = tok[: -len(ext)]
+                    if stem in ids:
+                        hits += 1
+                        matched_spans.add((m.start(), m.start() + len(stem)))
+                        break
+    for m in GENOME_ID_TOKEN.finditer(text):
+        if m.group(0) in ids and (m.start(), m.end()) not in matched_spans:
+            hits += 1
+    if extra_pattern is not None:
+        hits += sum(1 for _ in extra_pattern.finditer(text))
+    return hits
+
+
+def scan_ids_against_species_json(species_json_paths, target_paths, extra_texts=None):
+    """Verify zero-ID hygiene by scanning every genome ID in the species JSON as a literal token."""
+    ids = load_species_ids(species_json_paths)
+    extra_pattern = _compile_extra_id_pattern(ids)
 
     files_to_scan = []
     for raw in target_paths:
@@ -663,12 +863,23 @@ def scan_ids_against_species_json(species_json_paths, target_paths):
             for root, _, names in os.walk(p):
                 for name in sorted(names):
                     files_to_scan.append(Path(root) / name)
+        else:
+            raise FileNotFoundError(f"scan path does not exist: {p}")
 
     hits = 0
     for fp in sorted(files_to_scan, key=lambda x: x.as_posix()):
-        text = fp.read_text(encoding="utf-8", errors="replace")
-        hits += sum(1 for m in GENOME_ID_TOKEN.finditer(text) if m.group(0) in ids)
-    return hits, len(files_to_scan)
+        try:
+            text = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            raise ValueError(f"{fp}: failed to read file during ID scan ({exc})") from exc
+        hits += count_id_hits_in_text(text, ids, extra_pattern=extra_pattern)
+
+    n_scanned = len(files_to_scan)
+    if extra_texts:
+        for text in extra_texts:
+            hits += count_id_hits_in_text(text, ids, extra_pattern=extra_pattern)
+            n_scanned += 1
+    return hits, n_scanned
 
 
 def main(argv=None):
@@ -677,29 +888,37 @@ def main(argv=None):
     )
     parser.add_argument("inputs", nargs="+", help="Input .selective.json files or directories.")
     parser.add_argument("--out", required=True, type=Path, help="Output directory for TSV and JSON summaries.")
-    parser.add_argument("--alpha", type=float, default=0.05, help="One-sided sign-test threshold (default: 0.05).")
-    parser.add_argument("--tie-tol", type=float, default=1e-12, help="Absolute tie tolerance on paired differences.")
     parser.add_argument(
         "--scan-species-json",
         action="append",
         default=[],
-        help="Optional release species JSON file(s) to run scripts/c7-outside/scan.py zero-ID verification.",
+        help="Optional species JSON file(s) to scan inputs and outputs for every listed genome ID as a literal token.",
     )
     args = parser.parse_args(argv)
 
-    docs = load_results(args.inputs)
-    if not docs:
-        print("no grm-selective-v1 files found", file=sys.stderr)
-        return 1
-
-    summary = summarize(docs, alpha=args.alpha, tie_tol=args.tie_tol)
-    write_summary(args.out, summary)
-
-    if args.scan_species_json:
-        hits, n_files = scan_ids_against_species_json(args.scan_species_json, [*args.inputs, args.out])
-        print(f"genome ids: {hits} in {n_files} files")
-        if hits != 0:
+    try:
+        docs = load_results(args.inputs)
+        if not docs:
+            print("no grm-selective-v1 files found", file=sys.stderr)
             return 1
+
+        summary = summarize(docs)
+        rendered = render_summary_files(summary)
+
+        if args.scan_species_json:
+            hits, n_files = scan_ids_against_species_json(
+                args.scan_species_json,
+                args.inputs,
+                extra_texts=[rendered[k] for k in sorted(rendered)],
+            )
+            print(f"genome ids: {hits} in {n_files} files")
+            if hits != 0:
+                return 1
+
+        write_rendered_summary(args.out, rendered)
+    except (ValueError, OSError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
     supported = sum(r["joint_claim_supported"] for r in summary["joint_claims"])
     print(
