@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "selective" / "summarize.py"
@@ -1261,6 +1262,238 @@ class TestSelectiveSummarize(unittest.TestCase):
             self.assertEqual(proc_e.returncode, 1)
             self.assertNotIn("Traceback", proc_e.stderr + proc_e.stdout)
             self.assertFalse(out_empty.exists())
+
+    def test_extra_id_pattern_right_boundary_rejects_near_misses_and_catches_exact_e17(self):
+        # Ruling 92 Finding 7 (kills E17): IDs holding characters outside [A-Za-z0-9_.-]
+        # must keep their right boundary so a letter or digit immediately after the ID
+        # produces 0 hits and exits 0 cleanly, while exact bounded IDs are caught.
+        plus_a = "+".join(["syn", "401"])
+        plus_b = "+".join(["mup", "812"])
+        colon_id = ":".join(["org", "rvk01"])
+        ids = {plus_a, plus_b, colon_id}
+
+        # Right-boundary and left-boundary near misses must count 0.
+        for near_miss in (
+            f"note {plus_a}x here",
+            f"note {plus_a}a here",
+            f"note {plus_a}9 here",
+            f"note {plus_b}z here",
+            f"note {colon_id}Y here",
+            f"note x{plus_a} here",
+        ):
+            self.assertEqual(
+                summarize.count_id_hits_in_text(near_miss, ids),
+                0,
+                f"near miss {near_miss!r} should not match",
+            )
+
+        # Exact bounded occurrences must count 1 each.
+        for exact in (
+            f"note {plus_a} here",
+            f"note {plus_a}. Next sentence.",
+            f"note {plus_a}, next item",
+            f"{plus_a}_scores.tsv",
+            f"note {plus_b}.",
+            f"note {colon_id}, ok",
+        ):
+            self.assertEqual(
+                summarize.count_id_hits_in_text(exact, ids),
+                1,
+                f"exact bounded {exact!r} should match once",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sp_file = root / "species_plus.json"
+            sp_file.write_text(
+                json.dumps({"genomes": [{"id": plus_a}, {"id": plus_b}]}),
+                encoding="utf-8",
+            )
+            base_doc = _make_selective_doc(
+                "sp_clean",
+                "drug_a",
+                "lineage",
+                {"outcome_blind": 0.30, "score_margin": 0.15, "mash_distance": 0.25, "margin_plus_distance": 0.10},
+            )
+
+            # Clean input holding only right-suffixed near misses must exit 0 and write outputs.
+            in_clean = root / "in_clean"
+            in_clean.mkdir()
+            (in_clean / "clean.selective.json").write_text(json.dumps(base_doc), encoding="utf-8")
+            near_doc = json.loads(json.dumps(base_doc))
+            near_doc["scheme"] = "study-whole"
+            near_doc["unavailable_reason"] = f"clean note {plus_a}x and {plus_b}a only"
+            near_doc["learners"] = []
+            near_doc["tested"] = 0
+            near_doc["tested_resistant"] = 0
+            near_doc["tested_susceptible"] = 0
+            (in_clean / "near.selective.json").write_text(json.dumps(near_doc), encoding="utf-8")
+            out_clean = root / "out_clean"
+            proc_clean = _run_cli([str(in_clean), "--out", str(out_clean), "--scan-species-json", str(sp_file)])
+            self.assertEqual(proc_clean.returncode, 0, proc_clean.stderr + proc_clean.stdout)
+            self.assertIn("genome ids: 0 in ", proc_clean.stdout)
+            self.assertTrue((out_clean / "summary.json").exists())
+
+            # Input holding exact bounded IDs (with '.' and ',') must exit 1 and write 0 outputs.
+            in_hit = root / "in_hit"
+            in_hit.mkdir()
+            (in_hit / "clean.selective.json").write_text(json.dumps(base_doc), encoding="utf-8")
+            hit_doc = json.loads(json.dumps(base_doc))
+            hit_doc["scheme"] = "study-whole"
+            hit_doc["unavailable_reason"] = f"leaked {plus_a}. and {plus_b}, here"
+            hit_doc["learners"] = []
+            hit_doc["tested"] = 0
+            hit_doc["tested_resistant"] = 0
+            hit_doc["tested_susceptible"] = 0
+            (in_hit / "hit.selective.json").write_text(json.dumps(hit_doc), encoding="utf-8")
+            out_hit = root / "out_hit"
+            proc_hit = _run_cli([str(in_hit), "--out", str(out_hit), "--scan-species-json", str(sp_file)])
+            self.assertEqual(proc_hit.returncode, 1, proc_hit.stderr + proc_hit.stdout)
+            self.assertIn("genome ids: 2 in ", proc_hit.stdout)
+            self.assertNotIn(plus_a, proc_hit.stdout + proc_hit.stderr)
+            self.assertNotIn(plus_b, proc_hit.stdout + proc_hit.stderr)
+            self.assertFalse(out_hit.exists())
+
+    def test_deep_nesting_lone_surrogates_and_atomic_write_staging_finding_8(self):
+        # Ruling 92 Finding 8:
+        # 1. 100,000 nested arrays in either a flag file or species JSON must exit 1 with
+        #    0 tracebacks, name the file path, and write 0 outputs.
+        # 2. Lone UTF-16 surrogate escapes (\ud800) in dataset, another text field, a key,
+        #    or species JSON must exit 1 with 0 tracebacks, name the file path, and write 0 outputs.
+        # 3. write_rendered_summary must stage into a temporary directory and leave 0 partial
+        #    files in --out on encoding or mid-write I/O failure.
+        valid_doc = _make_selective_doc(
+            "sp_1",
+            "drug_a",
+            "lineage",
+            {"outcome_blind": 0.30, "score_margin": 0.15, "mash_distance": 0.25, "margin_plus_distance": 0.10},
+        )
+        valid_text = json.dumps(valid_doc)
+        deep_nested = "[" * 100000 + "]" * 100000
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1a. 100,000 nested arrays in a flag file.
+            in_nest = root / "in_nest"
+            in_nest.mkdir()
+            (in_nest / "deep_nest.selective.json").write_text(deep_nested, encoding="utf-8")
+            out_nest = root / "out_nest"
+            proc_n = _run_cli([str(in_nest), "--out", str(out_nest)])
+            self.assertEqual(proc_n.returncode, 1)
+            self.assertNotIn("Traceback", proc_n.stderr + proc_n.stdout)
+            self.assertIn("deep_nest.selective.json", proc_n.stderr)
+            self.assertFalse(out_nest.exists())
+
+            # 1b. 100,000 nested arrays in a species JSON file.
+            in_ok = root / "in_ok"
+            in_ok.mkdir()
+            (in_ok / "ok.selective.json").write_text(valid_text, encoding="utf-8")
+            sp_nest = root / "deep_species.json"
+            sp_nest.write_text(deep_nested, encoding="utf-8")
+            out_sp_nest = root / "out_sp_nest"
+            proc_sn = _run_cli([str(in_ok), "--out", str(out_sp_nest), "--scan-species-json", str(sp_nest)])
+            self.assertEqual(proc_sn.returncode, 1)
+            self.assertNotIn("Traceback", proc_sn.stderr + proc_sn.stdout)
+            self.assertIn("deep_species.json", proc_sn.stderr)
+            self.assertFalse(out_sp_nest.exists())
+
+            # 2a. Lone surrogate escape in dataset value.
+            in_surr_ds = root / "in_surr_ds"
+            in_surr_ds.mkdir()
+            surr_ds_text = valid_text.replace('"sp_1__drug_a"', '"sp_1\\ud800__drug_a"', 1)
+            self.assertIn("\\ud800", surr_ds_text)
+            (in_surr_ds / "surr_dataset.selective.json").write_text(surr_ds_text, encoding="utf-8")
+            out_surr_ds = root / "out_surr_ds"
+            proc_sds = _run_cli([str(in_surr_ds), "--out", str(out_surr_ds)])
+            self.assertEqual(proc_sds.returncode, 1)
+            self.assertNotIn("Traceback", proc_sds.stderr + proc_sds.stdout)
+            self.assertIn("surr_dataset.selective.json", proc_sds.stderr)
+            self.assertFalse(out_surr_ds.exists())
+
+            # 2b. Lone surrogate escape in another text field (antibiotic) and in an unavailable_reason.
+            in_surr_abx = root / "in_surr_abx"
+            in_surr_abx.mkdir()
+            surr_abx_text = valid_text.replace('"drug_a"', '"drug_\\ud800a"', 1)
+            (in_surr_abx / "surr_abx.selective.json").write_text(surr_abx_text, encoding="utf-8")
+            out_surr_abx = root / "out_surr_abx"
+            proc_sabx = _run_cli([str(in_surr_abx), "--out", str(out_surr_abx)])
+            self.assertEqual(proc_sabx.returncode, 1)
+            self.assertNotIn("Traceback", proc_sabx.stderr + proc_sabx.stdout)
+            self.assertIn("surr_abx.selective.json", proc_sabx.stderr)
+            self.assertFalse(out_surr_abx.exists())
+
+            # 2c. Lone surrogate escape inside an extra JSON key.
+            in_surr_key = root / "in_surr_key"
+            in_surr_key.mkdir()
+            surr_key_text = '{"extra_\\ud800": 1, ' + valid_text[1:]
+            (in_surr_key / "surr_key.selective.json").write_text(surr_key_text, encoding="utf-8")
+            out_surr_key = root / "out_surr_key"
+            proc_sk = _run_cli([str(in_surr_key), "--out", str(out_surr_key)])
+            self.assertEqual(proc_sk.returncode, 1)
+            self.assertNotIn("Traceback", proc_sk.stderr + proc_sk.stdout)
+            self.assertIn("surr_key.selective.json", proc_sk.stderr)
+            self.assertFalse(out_surr_key.exists())
+
+            # 2d. Lone surrogate escape inside a species JSON file.
+            sp_surr = root / "surr_species.json"
+            sp_surr.write_text('{"genomes": [{"id": "syn\\ud800"}]}', encoding="utf-8")
+            out_sp_surr = root / "out_sp_surr"
+            proc_ss = _run_cli([str(in_ok), "--out", str(out_sp_surr), "--scan-species-json", str(sp_surr)])
+            self.assertEqual(proc_ss.returncode, 1)
+            self.assertNotIn("Traceback", proc_ss.stderr + proc_ss.stdout)
+            self.assertIn("surr_species.json", proc_ss.stderr)
+            self.assertFalse(out_sp_surr.exists())
+
+            # 3a. Direct write_rendered_summary with bad UTF-8 in 2nd file leaves 0 files in --out.
+            out_bad_enc = root / "out_bad_enc"
+            with self.assertRaises(ValueError):
+                summarize.write_rendered_summary(
+                    out_bad_enc,
+                    {"datasets.tsv": "ok\n", "species_differences.tsv": "bad\ud800\n"},
+                )
+            self.assertFalse(out_bad_enc.exists())
+
+            # 3b. Mid-write I/O failure on 2nd of 5 files leaves 0 files (and no staging dir) in --out.
+            rendered = {
+                "datasets.tsv": "a\n",
+                "species_differences.tsv": "b\n",
+                "sign_tests.tsv": "c\n",
+                "joint_claims.tsv": "d\n",
+                "summary.json": "{}\n",
+            }
+            orig_write_bytes = Path.write_bytes
+            orig_write_text = Path.write_text
+
+            for label, precreate in (("new_dir", False), ("existing_empty_dir", True)):
+                out_io = root / f"out_io_{label}"
+                if precreate:
+                    out_io.mkdir()
+                calls = {"n": 0}
+
+                def _flaky_write_bytes(self_path, data):
+                    calls["n"] += 1
+                    if calls["n"] == 2:
+                        raise OSError("simulated disk write failure")
+                    return orig_write_bytes(self_path, data)
+
+                def _flaky_write_text(self_path, data, *args, **kwargs):
+                    calls["n"] += 1
+                    if calls["n"] == 2:
+                        raise OSError("simulated disk write failure")
+                    return orig_write_text(self_path, data, *args, **kwargs)
+
+                with (
+                    mock.patch.object(Path, "write_bytes", _flaky_write_bytes),
+                    mock.patch.object(Path, "write_text", _flaky_write_text),
+                ):
+                    with self.assertRaises(OSError):
+                        summarize.write_rendered_summary(out_io, rendered)
+
+                if precreate:
+                    self.assertEqual(list(out_io.iterdir()), [], f"{label}: partial files left behind")
+                else:
+                    self.assertFalse(out_io.exists(), f"{label}: partial out dir left behind")
 
 
 if __name__ == "__main__":

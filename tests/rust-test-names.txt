@@ -495,6 +495,7 @@ src/lib.rs learn::screen_arm::tests::the_strata_do_not_change_with_the_labels
 src/lib.rs learn::screen_arm::tests::ties_break_by_the_lower_row_and_the_budget_fills_with_zeros
 src/lib.rs learn::screen_arm::tests::with_one_stratum_the_statistic_is_the_chi_square_times_n_less_one_over_n
 src/lib.rs learn::selective::tests::blind_confidence_uniform_spread_and_matched_coverage_hand_computed_sets
+src/lib.rs learn::selective::tests::calibrate_fold_joint_declines_spanning_ties_for_every_weight
 src/lib.rs learn::selective::tests::calibrated_cutoffs_ladder_and_full_coverage_match_hand_computed_reference
 src/lib.rs learn::selective::tests::capture_records_drawn_and_assigned_selective_json_files
 src/lib.rs learn::selective::tests::distance_and_joint_thresholds_exclude_cap_and_decline_spanning_ties
@@ -821,4 +822,5 @@ tests/selective.rs critical_leakage_mutating_outer_test_labels_and_distances_pre
 tests/selective.rs critical_matched_coverage_retains_exact_floor_c_n_under_ties_and_label_flips
 tests/selective.rs f6_tied_cap_study_split_and_margin_plus_distance_never_call_cap_or_overcall_ties
 tests/selective.rs missing_sketches_fallback_and_zero_id_hygiene
+tests/selective.rs study_split_cap_shift_and_matched_layer_cap_behavior
 tests/selective.rs study_split_layouts_record_inner_folds_run_and_grouping_end_to_end

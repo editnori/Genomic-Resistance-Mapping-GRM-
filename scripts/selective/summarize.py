@@ -43,8 +43,10 @@ import json
 import math
 import os
 import re
+import shutil
 import statistics
 import sys
+import tempfile
 from pathlib import Path
 
 FORMAT = "grm-selective-v1"
@@ -206,7 +208,26 @@ def validate_accounting(acc, context, require_conformal=False):
         raise ValueError(f"{context}: conformal point missing set_true_label_coverage")
 
 
+def _check_utf8_strings(obj, source):
+    """Iteratively verify every string key and value in a decoded JSON structure encodes to UTF-8."""
+    stack = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, str):
+            try:
+                cur.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError(f"{source}: invalid UTF-8 string value ({exc})") from exc
+        elif isinstance(cur, dict):
+            for k, v in cur.items():
+                stack.append(v)
+                stack.append(k)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+
+
 def validate_doc(doc, source="<memory>"):
+    _check_utf8_strings(doc, source)
     if not isinstance(doc, dict):
         raise ValueError(f"{source}: top-level JSON must be an object")
     if "seconds" in doc:
@@ -377,7 +398,7 @@ def load_results(paths):
             raise ValueError(f"{path}: invalid UTF-8 ({exc})") from exc
         try:
             doc = json.loads(text)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, RecursionError) as exc:
             raise ValueError(f"{path}: invalid JSON ({exc})") from exc
         validate_doc(doc, source=str(path))
         key = (doc["dataset"], doc["scheme"], doc["seed"])
@@ -869,9 +890,34 @@ def write_summary(out_dir, summary):
 
 def write_rendered_summary(out_dir, rendered):
     out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
+    encoded = {}
     for name, text in rendered.items():
-        (out / name).write_text(text, encoding="utf-8")
+        try:
+            encoded[name] = text.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"{name}: cannot encode output as UTF-8 ({exc})") from exc
+
+    out_existed = out.exists()
+    out.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(prefix=".selective-summary-tmp-", dir=str(out)))
+    try:
+        staged = []
+        for name, raw in encoded.items():
+            dst = stage_dir / name
+            dst.write_bytes(raw)
+            staged.append((dst, out / name))
+        for src, dst in staged:
+            os.replace(src, dst)
+    except Exception:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        if not out_existed:
+            try:
+                out.rmdir()
+            except OSError:
+                pass
+        raise
+    else:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def load_species_ids(species_json_paths):
@@ -886,8 +932,9 @@ def load_species_ids(species_json_paths):
             raise ValueError(f"{p}: invalid UTF-8 in species JSON ({exc})") from exc
         try:
             data = json.loads(raw)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, RecursionError) as exc:
             raise ValueError(f"{p}: invalid JSON in species JSON ({exc})") from exc
+        _check_utf8_strings(data, str(p))
         genomes = data.get("genomes") if isinstance(data, dict) else None
         if not isinstance(genomes, list):
             raise ValueError(f"{p}: species JSON missing 'genomes' list")

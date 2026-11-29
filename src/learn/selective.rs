@@ -773,16 +773,10 @@ fn calibrate_distance_threshold(distances: &[f64], target_coverage: f64) -> f64 
 
 /// Threshold `tau_joint` calibrated on descending joint-model confidences of
 /// sub-cap (`d < MASH_DISTANCE_CAP`) training samples over `T_f` so calibrated
-/// `margin_plus_distance` never calls a cap-distance genome (`d >= 1.0`). When
-/// `decline_ties` is true (distance leg active or margin inactive), any tied
-/// block spanning the keep rank `retention_count(c, n)` is declined so ties
-/// never over-call.
-fn calibrate_joint_threshold(
-    joint_confs: &[f64],
-    distances: &[f64],
-    target_coverage: f64,
-    decline_ties: bool,
-) -> f64 {
+/// `margin_plus_distance` never calls a cap-distance genome (`d >= 1.0`), and
+/// declines any tied block spanning the keep rank `retention_count(c, n)` for
+/// every weight so ties never over-call.
+fn calibrate_joint_threshold(joint_confs: &[f64], distances: &[f64], target_coverage: f64) -> f64 {
     let k_keep = retention_count(target_coverage, joint_confs.len());
     let mut callable: Vec<f64> = joint_confs
         .iter()
@@ -810,8 +804,6 @@ fn calibrate_joint_threshold(
     }
     if callable[k_keep - 1] > callable[k_keep] {
         strict_upper_midpoint(callable[k_keep - 1], callable[k_keep])
-    } else if !decline_ties {
-        callable[k_keep - 1]
     } else {
         let tied_val = callable[k_keep - 1];
         let mut start = k_keep - 1;
@@ -1636,11 +1628,8 @@ fn calibrate_fold(
                 .as_ref()
                 .map(|d_vals| calibrate_distance_threshold(d_vals, c));
 
-            let tau_joint = match (&joint_model, &joint_confs, &dist_vals) {
-                (Some(jm), Some(j_vals), Some(d_vals)) => {
-                    let decline_ties = jm.weight_distance > 0.0 || jm.weight_margin == 0.0;
-                    Some(calibrate_joint_threshold(j_vals, d_vals, c, decline_ties))
-                }
+            let tau_joint = match (&joint_confs, &dist_vals) {
+                (Some(j_vals), Some(d_vals)) => Some(calibrate_joint_threshold(j_vals, d_vals, c)),
                 _ => None,
             };
 
@@ -3415,12 +3404,12 @@ mod tests {
         );
 
         // 6. Joint threshold: excludes cap genomes even with high confidence, declines
-        // spanning ties, and respects c = 1.0 / k == 0 / empty / all-cap / ULP adjacency.
+        // spanning ties for every weight, and respects c = 1.0 / k == 0 / empty / all-cap / ULP adjacency.
         // 4 samples: 2 sub-cap (confs 0.8, 0.4) and 2 at cap 1.0 (huge conf 5.0, 4.0).
         // At c = 0.75, k = 3 >= m = 2 => tau_joint = 0.4 (lowest sub-cap conf), calling 2 sub-cap.
         let j_confs = [5.0, 0.4, 4.0, 0.8];
         let j_dists = [1.0, 0.2, 1.0, 0.1];
-        let tau_j_cap = calibrate_joint_threshold(&j_confs, &j_dists, 0.75, true);
+        let tau_j_cap = calibrate_joint_threshold(&j_confs, &j_dists, 0.75);
         assert!((tau_j_cap - 0.4).abs() < 1e-12, "tau_j_cap={tau_j_cap}");
         let called_j_cap = j_confs
             .iter()
@@ -3430,45 +3419,244 @@ mod tests {
         assert_eq!(called_j_cap, 2);
 
         // At c = 0.50, k = 2 == m = 2 => still 0.4; at c = 0.25, k = 1 < m = 2 => midpoint 0.6.
-        let tau_j_one = calibrate_joint_threshold(&j_confs, &j_dists, 0.25, true);
+        let tau_j_one = calibrate_joint_threshold(&j_confs, &j_dists, 0.25);
         assert!((tau_j_one - 0.6).abs() < 1e-12, "tau_j_one={tau_j_one}");
 
-        // Non-cap tied block spanning keep rank: [0.9, 0.8, 0.5, 0.5, 0.5, 0.1], k = 3:
-        // - decline_ties=true  -> 0.65 (calls 2, not 5)
-        // - decline_ties=false -> 0.50 (matches score_margin when weight_distance == 0)
+        // Non-tied case: [0.9, 0.7, 0.5, 0.3], c = 0.50, k = 2 -> midpoint 0.6, calls exact k = 2.
+        let j_distinct = [0.5, 0.9, 0.3, 0.7];
+        let tau_j_dist = calibrate_joint_threshold(&j_distinct, &[0.1; 4], 0.50);
+        assert!((tau_j_dist - 0.6).abs() < 1e-12, "tau_j_dist={tau_j_dist}");
+        assert_eq!(j_distinct.iter().filter(|&&c| c >= tau_j_dist).count(), 2);
+
+        // Tied block strictly below keep rank: [0.9, 0.9, 0.9, 0.4, 0.3, 0.2], c = 0.50, k = 3 ->
+        // callable[2] = 0.9 > callable[3] = 0.4 => midpoint 0.65, keeps all 3 (called == k).
+        let j_below = [0.2, 0.9, 0.4, 0.9, 0.3, 0.9];
+        let tau_j_below = calibrate_joint_threshold(&j_below, &[0.1; 6], 0.50);
+        assert!(
+            (tau_j_below - 0.65).abs() < 1e-12,
+            "tau_j_below={tau_j_below}"
+        );
+        assert_eq!(j_below.iter().filter(|&&c| c >= tau_j_below).count(), 3);
+
+        // Non-cap tied block spanning keep rank: [0.9, 0.8, 0.5, 0.5, 0.5, 0.1], k = 3 ->
+        // always declines the tied block (0.65 -> calls 2, never 5).
         let j_tied = [0.1, 0.5, 0.9, 0.5, 0.8, 0.5];
         let j_sub_dists = [0.1; 6];
-        let tau_j_mid = calibrate_joint_threshold(&j_tied, &j_sub_dists, 0.50, true);
+        let tau_j_mid = calibrate_joint_threshold(&j_tied, &j_sub_dists, 0.50);
         assert!((tau_j_mid - 0.65).abs() < 1e-12, "tau_j_mid={tau_j_mid}");
         assert_eq!(j_tied.iter().filter(|&&c| c >= tau_j_mid).count(), 2);
-        let tau_j_margin_tie = calibrate_joint_threshold(&j_tied, &j_sub_dists, 0.50, false);
-        assert!((tau_j_margin_tie - 0.5).abs() < 1e-12);
 
         // Tied block starting at index 0: [0.5, 0.5, 0.5, 0.1], k = 2 -> 1.5 (calls 0, not 3).
         let j_tied0 = [0.5, 0.1, 0.5, 0.5];
-        let tau_j0 = calibrate_joint_threshold(&j_tied0, &[0.1; 4], 0.50, true);
+        let tau_j0 = calibrate_joint_threshold(&j_tied0, &[0.1; 4], 0.50);
         assert!((tau_j0 - 1.5).abs() < 1e-12, "tau_j0={tau_j0}");
         assert_eq!(j_tied0.iter().filter(|&&c| c >= tau_j0).count(), 0);
 
         // All-cap, k == 0, and empty slice return strictly above max_all (or 1.0 when empty).
         assert_eq!(
-            calibrate_joint_threshold(&[2.0, 3.0], &[1.0, 1.0], 0.85, true),
+            calibrate_joint_threshold(&[2.0, 3.0], &[1.0, 1.0], 0.85),
             4.0
         );
         assert_eq!(
-            calibrate_joint_threshold(&[2.0, 3.0], &[0.1, 0.2], 0.0, true),
+            calibrate_joint_threshold(&[2.0, 3.0], &[0.1, 0.2], 0.0),
             4.0
         );
-        assert_eq!(calibrate_joint_threshold(&[], &[], 0.85, true), 1.0);
+        assert_eq!(calibrate_joint_threshold(&[], &[], 0.85), 1.0);
 
         // ULP adjacency guard in strict_upper_midpoint keeps threshold strictly above lo.
         let just_above_half = f64::from_bits(0.5_f64.to_bits() + 1);
         assert!(just_above_half > 0.5);
         assert_eq!(strict_upper_midpoint(just_above_half, 0.5), just_above_half);
         assert_eq!(
-            calibrate_joint_threshold(&[just_above_half, 0.5, 0.5, 0.1], &[0.1; 4], 0.50, true),
+            calibrate_joint_threshold(&[just_above_half, 0.5, 0.5, 0.1], &[0.1; 4], 0.50),
             just_above_half
         );
+    }
+
+    #[test]
+    fn calibrate_fold_joint_declines_spanning_ties_for_every_weight() {
+        // Ruling 92 Finding 2: calibrate_joint_threshold must decline any tied block
+        // spanning k = retention_count(c, n) for EVERY weight combination, including
+        // w_d == 0.0 && w_m > 0.0 (both constant and non-constant distances).
+        let n = 20usize;
+        let train = Bits::ones(n);
+        let y = Bits::from_indices(n, 0..n); // all R so error iff score < 0.5
+
+        let count_joint_calls =
+            |cal: &FoldCalibration, scores: &[f64], d_in: &[f64], rung: usize| {
+                let jm = cal.joint_model.as_ref().unwrap();
+                let tau_j = cal.thresholds[rung].tau_joint.unwrap();
+                (0..scores.len())
+                    .filter(|&i| {
+                        d_in[i] < MASH_DISTANCE_CAP
+                            && jm.confidence((scores[i] - 0.5).abs(), d_in[i]) >= tau_j
+                    })
+                    .count()
+            };
+
+        // Case 1a: w_d == 0.0 && w_m > 0.0 via constant d_inner; tied margin block [6..14] spans k=10 at c=0.50.
+        // 6 high-margin correct (0.98), 8 tied-margin (7 at 0.80 correct, 1 at 0.20 error -> same margin 0.30!),
+        // 6 low-margin (5 at 0.45 error, 1 at 0.55 correct -> margin 0.05).
+        let scores_mid: Vec<f64> = (0..n)
+            .map(|i| match i {
+                0..6 => 0.98,
+                6..13 => 0.80,
+                13 => 0.20,
+                14..19 => 0.45,
+                _ => 0.55,
+            })
+            .collect();
+        let d_const = vec![0.15; n];
+        let cal_1a = calibrate_fold(
+            0,
+            "lineage",
+            42,
+            &y,
+            &train,
+            3,
+            "lineage",
+            Some(&scores_mid),
+            0,
+            None,
+            Some(&d_const),
+        );
+        let jm_1a = cal_1a.joint_model.as_ref().unwrap();
+        assert_eq!(jm_1a.weight_distance, 0.0, "Case 1a must have w_d == 0");
+        assert!(
+            jm_1a.weight_margin > 0.1,
+            "Case 1a must have w_m > 0: {jm_1a:?}"
+        );
+        // Rung 7 is c = 0.50 (k = 10): tied block [6..14] spans k = 10 -> must call 6 (< 10), never 14.
+        let tied_conf_1a = jm_1a.confidence(0.30, 0.15);
+        let high_conf_1a = jm_1a.confidence(0.48, 0.15);
+        let tau_1a_50 = cal_1a.thresholds[7].tau_joint.unwrap();
+        assert!(
+            tau_1a_50 > tied_conf_1a && tau_1a_50 < high_conf_1a,
+            "tau_joint={tau_1a_50} must sit strictly above tied_conf={tied_conf_1a}"
+        );
+        assert_eq!(count_joint_calls(&cal_1a, &scores_mid, &d_const, 7), 6);
+        // Rung 5 is c = 0.70 (k = 14): tied block [6..14] ends at index 13 (strictly below k) -> calls exact 14.
+        assert_eq!(count_joint_calls(&cal_1a, &scores_mid, &d_const, 5), 14);
+        for (rung, thr) in cal_1a.thresholds.iter().enumerate() {
+            if thr.target_coverage < 1.0 {
+                let k = retention_count(thr.target_coverage, n);
+                assert!(count_joint_calls(&cal_1a, &scores_mid, &d_const, rung) <= k);
+            }
+        }
+
+        // Case 1b: w_d == 0.0 && w_m > 0.0 via non-constant d_inner inversely related to error
+        // (smaller distances on errors so non-negative logistic projects w_d = 0.0 while sd_d > 0).
+        let d_inv: Vec<f64> = (0..n)
+            .map(|i| {
+                if i < 6 {
+                    0.35
+                } else if i < 14 {
+                    0.20 + 0.005 * (i - 6) as f64
+                } else {
+                    0.02
+                }
+            })
+            .collect();
+        let cal_1b = calibrate_fold(
+            0,
+            "lineage",
+            42,
+            &y,
+            &train,
+            3,
+            "lineage",
+            Some(&scores_mid),
+            0,
+            None,
+            Some(&d_inv),
+        );
+        let jm_1b = cal_1b.joint_model.as_ref().unwrap();
+        assert!(jm_1b.sd_distance > 0.01);
+        assert_eq!(jm_1b.weight_distance, 0.0, "Case 1b must project w_d == 0");
+        assert!(
+            jm_1b.weight_margin > 0.1,
+            "Case 1b must have w_m > 0: {jm_1b:?}"
+        );
+        assert_eq!(count_joint_calls(&cal_1b, &scores_mid, &d_inv, 7), 6);
+        assert_eq!(count_joint_calls(&cal_1b, &scores_mid, &d_inv, 5), 14);
+
+        // Case 2: w_d == 0.0 && w_m > 0.0 with tied block starting at index 0 ([0..14] at margin 0.45).
+        // At c = 0.50 (k = 10) -> declines all (calls 0, never 14); at c = 0.70 (k = 14) -> keeps all 14.
+        let scores_zero: Vec<f64> = (0..n)
+            .map(|i| match i {
+                0..14 => 0.95,
+                14..19 => 0.45,
+                _ => 0.55,
+            })
+            .collect();
+        let cal_2 = calibrate_fold(
+            0,
+            "lineage",
+            42,
+            &y,
+            &train,
+            3,
+            "lineage",
+            Some(&scores_zero),
+            0,
+            None,
+            Some(&d_const),
+        );
+        let jm_2 = cal_2.joint_model.as_ref().unwrap();
+        assert_eq!(jm_2.weight_distance, 0.0);
+        assert!(jm_2.weight_margin > 0.1);
+        assert_eq!(count_joint_calls(&cal_2, &scores_zero, &d_const, 7), 0);
+        assert_eq!(count_joint_calls(&cal_2, &scores_zero, &d_const, 5), 14);
+
+        // Case 3: w_d > 0.0 && w_m == 0.0 (SCM-like binary scores with margin 0.50 everywhere, tied distances).
+        let scores_scm: Vec<f64> = (0..n)
+            .map(|i| if i < 13 || i == 19 { 1.0 } else { 0.0 })
+            .collect();
+        let d_tied: Vec<f64> = (0..n)
+            .map(|i| match i {
+                0..6 => 0.02,
+                6..14 => 0.15,
+                _ => 0.40,
+            })
+            .collect();
+        let cal_3 = calibrate_fold(
+            0,
+            "lineage",
+            42,
+            &y,
+            &train,
+            3,
+            "lineage",
+            Some(&scores_scm),
+            0,
+            None,
+            Some(&d_tied),
+        );
+        let jm_3 = cal_3.joint_model.as_ref().unwrap();
+        assert_eq!(jm_3.weight_margin, 0.0);
+        assert!(jm_3.weight_distance > 0.1);
+        assert_eq!(count_joint_calls(&cal_3, &scores_scm, &d_tied, 7), 6);
+        assert_eq!(count_joint_calls(&cal_3, &scores_scm, &d_tied, 5), 14);
+
+        // Case 4: w_d > 0.0 && w_m > 0.0 with tied (margin, distance) block spanning k = 10.
+        let cal_4 = calibrate_fold(
+            0,
+            "lineage",
+            42,
+            &y,
+            &train,
+            3,
+            "lineage",
+            Some(&scores_mid),
+            0,
+            None,
+            Some(&d_tied),
+        );
+        let jm_4 = cal_4.joint_model.as_ref().unwrap();
+        assert!(jm_4.weight_margin > 0.1);
+        assert!(jm_4.weight_distance > 0.1);
+        assert_eq!(count_joint_calls(&cal_4, &scores_mid, &d_tied, 7), 6);
+        assert_eq!(count_joint_calls(&cal_4, &scores_mid, &d_tied, 5), 14);
     }
 
     #[test]

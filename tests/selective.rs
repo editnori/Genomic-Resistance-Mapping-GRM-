@@ -15,8 +15,8 @@ use grm::learn::selective::{
     AbstainReason, COVERAGE_LADDER, CallTally, ConformalThresholds, CoverageThresholds,
     DistanceMatrix, FORMAT, FoldCalibration, JointModelParams, LoadedDistances, MASH_DISTANCE_CAP,
     POLICIES, PRIMARY_COVERAGE, SPARSE_DENOMINATOR_MIN, SelectiveResult, blind_confidence,
-    evaluate_split, outer_nearest_distances, retention_count, select_matched_coverage,
-    strip_seconds_sha256, write_sketches_bin,
+    collect_inner_oof, evaluate_split, inner_nearest_distances, outer_nearest_distances,
+    retention_count, select_matched_coverage, strip_seconds_sha256, write_sketches_bin,
 };
 use grm::learn::tree::ForestParams;
 use grm::matrix::{FeatureMatrix, MatrixSummary};
@@ -1226,8 +1226,17 @@ fn calibrated_coverage_near_target_on_all_four_split_kinds_including_study_whole
                 let pt85 = &pol.calibrated_operating_point[3];
                 assert_eq!(pt85.target_coverage, PRIMARY_COVERAGE);
                 let cov = pt85.accounting.coverage.unwrap();
+                // Discrete single-tree CART leaves can form a tied block starting at index 0
+                // and spanning k under w_d == 0; declining spanning ties for every weight
+                // legitimately lowers CART joint coverage on folds where w_d == 0, while
+                // continuous learners, scm, outcome_blind, and mash_distance stay in 0.55..=0.98.
+                let lo = if lr.learner == "cart" && pname == "margin_plus_distance" {
+                    0.10
+                } else {
+                    0.55
+                };
                 assert!(
-                    (0.55..=0.98).contains(&cov),
+                    (lo..=0.98).contains(&cov),
                     "{label} {} {pname}: calibrated coverage at 0.85 is {cov:.3} (called {}/{})",
                     lr.learner,
                     pt85.accounting.called,
@@ -2339,10 +2348,113 @@ fn f6_tied_cap_study_split_and_margin_plus_distance_never_call_cap_or_overcall_t
         }
     }
 
+    let check_train_side_bounds = |label: &str,
+                                   res_in: &SelectiveResult,
+                                   dist_in: &DistanceMatrix|
+     -> usize {
+        let mut zero_wd_spanning_ties = 0usize;
+        let study_groups: Vec<u32> = (0..n)
+            .map(|i| match roles[i] {
+                Role::Test(f) => f as u32,
+                Role::Train => 3u32,
+                Role::Unused => u32::MAX,
+            })
+            .collect();
+        for (f, train) in trains.iter().enumerate() {
+            let train_n = train.count() as usize;
+            let inner_oof = collect_inner_oof(
+                "capstudy__drug",
+                "study-whole",
+                &x,
+                &y,
+                Some(&study_groups),
+                None,
+                train,
+                f,
+                3,
+                eval_out.min_support,
+                &cfg,
+            );
+            let d_in = inner_nearest_distances(dist_in, train, &inner_oof.inner_fold).unwrap();
+            let train_idx: Vec<usize> = train.iter_ones().collect();
+            let sub_cap_train = train_idx
+                .iter()
+                .filter(|&&i| d_in[i] < MASH_DISTANCE_CAP)
+                .count();
+            for (li, lr) in res_in.learners.iter().enumerate() {
+                let cal = &lr.calibrations[f];
+                let jm = cal.joint_model.as_ref().expect("joint_model present");
+                let oof = &inner_oof.learners[li];
+                assert!(oof.error.is_none());
+                let j_confs: Vec<(f64, f64)> = train_idx
+                    .iter()
+                    .map(|&i| {
+                        let m = (oof.scores[i] - 0.5).abs();
+                        (jm.confidence(m, d_in[i]), d_in[i])
+                    })
+                    .collect();
+                let mut sub_cap_confs: Vec<f64> = j_confs
+                    .iter()
+                    .filter_map(|&(conf, d)| (d < MASH_DISTANCE_CAP).then_some(conf))
+                    .collect();
+                sub_cap_confs.sort_by(|a, b| b.total_cmp(a));
+                for thr in &cal.thresholds {
+                    if thr.target_coverage >= 1.0 {
+                        continue;
+                    }
+                    let k = retention_count(thr.target_coverage, train_n);
+                    let tau_d = thr.tau_distance.unwrap();
+                    let tau_j = thr.tau_joint.unwrap();
+                    let dist_called = train_idx
+                        .iter()
+                        .filter(|&&i| d_in[i] < MASH_DISTANCE_CAP && d_in[i] <= tau_d)
+                        .count();
+                    assert!(
+                        dist_called <= k && dist_called <= sub_cap_train,
+                        "{label}: {} fold {f} c={} mash_distance train called {dist_called} > min(k={k}, m={sub_cap_train})",
+                        lr.learner,
+                        thr.target_coverage
+                    );
+                    let joint_called = j_confs
+                        .iter()
+                        .filter(|&&(conf, d)| d < MASH_DISTANCE_CAP && conf >= tau_j)
+                        .count();
+                    assert!(
+                        joint_called <= k && joint_called <= sub_cap_train,
+                        "{label}: {} fold {f} c={} margin_plus_distance train called {joint_called} > min(k={k}, m={sub_cap_train}) (w_m={}, w_d={})",
+                        lr.learner,
+                        thr.target_coverage,
+                        jm.weight_margin,
+                        jm.weight_distance
+                    );
+                    if jm.weight_distance == 0.0
+                        && jm.weight_margin > 0.0
+                        && k > 0
+                        && k < sub_cap_confs.len()
+                        && sub_cap_confs[k - 1] == sub_cap_confs[k]
+                    {
+                        zero_wd_spanning_ties += 1;
+                        assert!(
+                            joint_called < k,
+                            "{label}: {} fold {f} c={} spanning tie with w_d==0,w_m>0 must strictly decline tied block ({joint_called} < {k})",
+                            lr.learner,
+                            thr.target_coverage
+                        );
+                    }
+                }
+            }
+        }
+        zero_wd_spanning_ties
+    };
+
+    check_train_side_bounds("cap-study", &res, &dist);
+
     // Also verify non-cap tied block spanning keep rank inside evaluate_split:
     // Set all between-study distances to a constant non-cap value 0.25 so every
-    // training genome's d_inner == 0.25 (tied block starting at index 0!).
-    // At c = 0.85, mash_distance MUST decline the tied block (0 called, never 180!).
+    // training genome's d_inner == 0.25 (tied block starting at index 0, AND
+    // forcing w_d == 0.0 with w_m > 0.0 for non-SCM learners!).
+    // At c = 0.85, mash_distance MUST decline the tied block (0 called, never 180!),
+    // and margin_plus_distance MUST keep training-side calls <= k even when w_d == 0 && w_m > 0.
     let mut tied_vals = vec![0.0f32; n * n];
     for i in 0..n {
         for j in (i + 1)..n {
@@ -2354,7 +2466,7 @@ fn f6_tied_cap_study_split_and_margin_plus_distance_never_call_cap_or_overcall_t
     let tied_dist =
         DistanceMatrix::from_dense(n, species_check::K, species_check::SKETCH, tied_vals)
             .expect("dense tied matrix");
-    let loaded_tied = LoadedDistances::from_matrix(tied_dist, "synthetic-tied");
+    let loaded_tied = LoadedDistances::from_matrix(tied_dist.clone(), "synthetic-tied");
     let res_tied = evaluate_split(
         "capstudy__drug",
         "capstudy",
@@ -2375,6 +2487,24 @@ fn f6_tied_cap_study_split_and_margin_plus_distance_never_call_cap_or_overcall_t
         &loaded_tied,
     )
     .unwrap();
+    let zero_wd_ties = check_train_side_bounds("const-tied", &res_tied, &tied_dist);
+    assert!(
+        zero_wd_ties > 0,
+        "const-tied layout must exercise spanning ties under w_d == 0 && w_m > 0"
+    );
+    for lr in &res_tied.learners {
+        let pt85_d = &lr
+            .policies
+            .iter()
+            .find(|p| p.policy == "mash_distance")
+            .unwrap()
+            .calibrated_operating_point[3];
+        assert_eq!(
+            pt85_d.accounting.called, 0,
+            "F6: {} mash_distance non-cap tied block spanning keep rank from index 0 must call 0",
+            lr.learner
+        );
+    }
     let scm_tied = res_tied
         .learners
         .iter()
@@ -2391,6 +2521,300 @@ fn f6_tied_cap_study_split_and_margin_plus_distance_never_call_cap_or_overcall_t
             pt85.accounting.called, 0,
             "F6: {pname} non-cap tied block spanning keep rank from index 0 must call 0, not over-call"
         );
+    }
+}
+
+/// Ruling 92 Findings 1 & 3 integration test:
+/// 1. Study-split cap-shift layout (240 genomes in 16 studies of 15, 12 test studies
+///    in 3 round-robin folds of 60 = 180 tested, 2 train-only studies = 30, 2 unused = 30):
+///    folds 1 and 2 have 30 of 150 training genomes at cap 1.0 (`m = 120 < k = 127` at 0.85)
+///    while 0 of 180 outer test genomes sit at cap 1.0. Verifies training calibrated calls
+///    stay <= min(k, m), pins the exact 5-learner x 4-policy calibrated called table at 0.85
+///    (153 asked) documented in docs/selective-calling.md, and verifies matched_coverage calls
+///    exact 153 of 180 in all 20 cells.
+/// 2. Matched-layer cap behavior (Finding 3): on a fold with fewer than floor(c * n_f)
+///    sub-cap outer test genomes, calibrated distance rules call 0 cap genomes while
+///    matched_coverage calls cap genomes to reach floor(c * n_f).
+#[test]
+fn study_split_cap_shift_and_matched_layer_cap_behavior() {
+    let n = 240usize;
+    let y = Bits::from_indices(n, (0..n).filter(|i| i % 3 == 0));
+    let groups: Vec<u32> = (0..n as u32).map(|i| i / 15).collect(); // 16 studies of 15
+    let mut rng = ChaCha8Rng::seed_from_u64(20261130);
+    let mut x = BitMatrix::with_cols(n);
+    for f in 0..10 {
+        let present: Vec<usize> = (0..n)
+            .filter(|&i| {
+                if f < 4 {
+                    y.contains(i) != rng.random_bool(0.16)
+                } else {
+                    rng.random_bool(0.45)
+                }
+            })
+            .collect();
+        x.push_row(Bits::from_indices(n, present).words());
+    }
+    let mut values = vec![0.0f32; n * n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let si = groups[i] as i32;
+            let sj = groups[j] as i32;
+            let d = if si == sj {
+                0.004 + 0.001 * ((i + j) % 5) as f32
+            } else if (si - sj).abs() == 1 {
+                0.04 + 0.015 * ((i * 7 + j * 11) % 16) as f32
+            } else {
+                1.0f32
+            };
+            values[i * n + j] = d;
+            values[j * n + i] = d;
+        }
+    }
+    let dist = DistanceMatrix::from_dense(n, species_check::K, species_check::SKETCH, values)
+        .expect("dense cap-shift matrix");
+    let loaded = LoadedDistances::from_matrix(dist.clone(), "synthetic-cap-shift");
+    let cfg = EvalConfig {
+        folds: 3,
+        inner_folds: 3,
+        forest: ForestParams {
+            n_trees: 8,
+            ..Default::default()
+        },
+        gbt: GbtParams {
+            rounds: 8,
+            ..Default::default()
+        },
+        screened_features: 10,
+        lasso_lambdas: 5,
+        ..Default::default()
+    };
+
+    // Part 1: Round-robin study assignment (s % 3 for s in 0..12), Train = {12, 13}, Unused = {14, 15}.
+    // Outer test cap counts = [0, 0, 0]; inner training cap counts = [15, 30, 30] of 150.
+    let roles: Vec<Role> = groups
+        .iter()
+        .map(|&s| match s {
+            0..=11 => Role::Test((s % 3) as usize),
+            12..=13 => Role::Train,
+            _ => Role::Unused,
+        })
+        .collect();
+    let eval_out = evaluate_assigned(
+        "capshift__drug",
+        "study-whole",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &roles,
+        3,
+        &cfg,
+    )
+    .unwrap();
+    let trains: Vec<Bits> = (0..3)
+        .map(|f| {
+            Bits::from_indices(
+                n,
+                (0..n).filter(|&i| {
+                    matches!(roles[i], Role::Test(g) if g != f) || roles[i] == Role::Train
+                }),
+            )
+        })
+        .collect();
+    let res = evaluate_split(
+        "capshift__drug",
+        "capshift",
+        "drug",
+        "study-whole",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &trains,
+        &eval_out.tested,
+        &eval_out.result.test_fold,
+        &eval_out.result.learners,
+        None,
+        Some("c".repeat(64)),
+        eval_out.min_support,
+        &cfg,
+        &loaded,
+    )
+    .unwrap();
+
+    // Verify 0 of 180 outer test genomes sit at cap 1.0, while folds 1 and 2 have 30 of 150 training genomes at cap 1.0.
+    let study_groups: Vec<u32> = (0..n)
+        .map(|i| match roles[i] {
+            Role::Test(f) => f as u32,
+            Role::Train => 3u32,
+            Role::Unused => u32::MAX,
+        })
+        .collect();
+    let mut train_cap_by_fold = [0usize; 3];
+    for f in 0..3 {
+        let positions: Vec<usize> = (0..eval_out.tested.len())
+            .filter(|&p| eval_out.result.test_fold[p] == f)
+            .collect();
+        let test_bits = Bits::from_indices(n, positions.iter().map(|&p| eval_out.tested[p]));
+        let d_out = outer_nearest_distances(&dist, &trains[f], &test_bits).unwrap();
+        let outer_cap = positions
+            .iter()
+            .filter(|&&p| d_out[eval_out.tested[p]] >= MASH_DISTANCE_CAP)
+            .count();
+        assert_eq!(outer_cap, 0, "fold {f} must have 0 cap test genomes");
+
+        let inner_oof = collect_inner_oof(
+            "capshift__drug",
+            "study-whole",
+            &x,
+            &y,
+            Some(&study_groups),
+            None,
+            &trains[f],
+            f,
+            3,
+            eval_out.min_support,
+            &cfg,
+        );
+        let d_in = inner_nearest_distances(&dist, &trains[f], &inner_oof.inner_fold).unwrap();
+        let train_idx: Vec<usize> = trains[f].iter_ones().collect();
+        train_cap_by_fold[f] = train_idx
+            .iter()
+            .filter(|&&i| d_in[i] >= MASH_DISTANCE_CAP)
+            .count();
+        let sub_cap_train = train_idx.len() - train_cap_by_fold[f];
+        for (li, lr) in res.learners.iter().enumerate() {
+            let cal = &lr.calibrations[f];
+            let jm = cal.joint_model.as_ref().unwrap();
+            let oof = &inner_oof.learners[li];
+            for thr in &cal.thresholds {
+                if thr.target_coverage >= 1.0 {
+                    continue;
+                }
+                let k = retention_count(thr.target_coverage, train_idx.len());
+                let dist_called = train_idx
+                    .iter()
+                    .filter(|&&i| {
+                        d_in[i] < MASH_DISTANCE_CAP && d_in[i] <= thr.tau_distance.unwrap()
+                    })
+                    .count();
+                let joint_called = train_idx
+                    .iter()
+                    .filter(|&&i| {
+                        d_in[i] < MASH_DISTANCE_CAP
+                            && jm.confidence((oof.scores[i] - 0.5).abs(), d_in[i])
+                                >= thr.tau_joint.unwrap()
+                    })
+                    .count();
+                assert!(dist_called <= k && dist_called <= sub_cap_train);
+                assert!(joint_called <= k && joint_called <= sub_cap_train);
+            }
+        }
+    }
+    assert_eq!(train_cap_by_fold, [15, 30, 30]);
+
+    // Pin the exact post-Finding-2 study-split cap-shift table at c = 0.85 (153 of 180 asked)
+    // documented in docs/selective-calling.md:48 across all 5 learners x 4 policies.
+    let want_cal85: [(&str, [usize; 4]); 5] = [
+        ("scm", [149, 180, 179, 179]),
+        ("cart", [149, 133, 179, 120]),
+        ("rf", [149, 153, 179, 175]),
+        ("gbt", [149, 155, 179, 173]),
+        ("lasso", [149, 153, 179, 172]),
+    ];
+    let policy_names = [
+        "outcome_blind",
+        "score_margin",
+        "mash_distance",
+        "margin_plus_distance",
+    ];
+    for (lr, (want_learner, want_counts)) in res.learners.iter().zip(want_cal85.iter()) {
+        assert_eq!(lr.learner, *want_learner);
+        for (pi, &pname) in policy_names.iter().enumerate() {
+            let pol = lr.policies.iter().find(|p| p.policy == pname).unwrap();
+            let cal85 = &pol.calibrated_operating_point[3];
+            let mat85 = &pol.matched_coverage[3];
+            assert_eq!(cal85.target_coverage, PRIMARY_COVERAGE);
+            assert_eq!(cal85.accounting.n, 180);
+            assert_eq!(
+                cal85.accounting.called, want_counts[pi],
+                "{} {pname} calibrated called at 0.85 changed",
+                lr.learner
+            );
+            assert_eq!(
+                mat85.accounting.called, 153,
+                "{} {pname} matched_coverage at 0.85 must equal 153 of 180",
+                lr.learner
+            );
+        }
+    }
+
+    // Part 2 (Finding 3): Matched-layer cap behavior when fewer than floor(c * n_f) test
+    // genomes sit below the cap. Contiguous roles put 45 cap and 15 sub-cap test genomes in fold 0.
+    let block_roles: Vec<Role> = groups
+        .iter()
+        .map(|&s| match s {
+            0..=3 => Role::Test(0),
+            4..=7 => Role::Test(1),
+            8..=11 => Role::Test(2),
+            12..=13 => Role::Train,
+            _ => Role::Unused,
+        })
+        .collect();
+    let block_eval = evaluate_assigned(
+        "capblock__drug",
+        "study-whole",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &block_roles,
+        3,
+        &cfg,
+    )
+    .unwrap();
+    let block_trains: Vec<Bits> = (0..3)
+        .map(|f| {
+            Bits::from_indices(
+                n,
+                (0..n).filter(|&i| {
+                    matches!(block_roles[i], Role::Test(g) if g != f)
+                        || block_roles[i] == Role::Train
+                }),
+            )
+        })
+        .collect();
+    let block_res = evaluate_split(
+        "capblock__drug",
+        "capblock",
+        "drug",
+        "study-whole",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &block_trains,
+        &block_eval.tested,
+        &block_eval.result.test_fold,
+        &block_eval.result.learners,
+        None,
+        Some("d".repeat(64)),
+        block_eval.min_support,
+        &cfg,
+        &loaded,
+    )
+    .unwrap();
+    for lr in &block_res.learners {
+        for pname in ["mash_distance", "margin_plus_distance"] {
+            let pol = lr.policies.iter().find(|p| p.policy == pname).unwrap();
+            let cal_f0 = &pol.calibrated_operating_point[3].folds[0];
+            let mat_f0 = &pol.matched_coverage[3].folds[0];
+            // Fold 0 has 15 sub-cap and 45 cap outer test genomes; floor(0.85 * 60) = 51.
+            // Calibrated calling never calls cap genomes (<= 15); matched_coverage retains 51
+            // and therefore calls at least 36 cap-distance genomes once the 15 sub-cap are taken.
+            assert!(cal_f0.called <= 15);
+            assert_eq!(mat_f0.called, 51);
+        }
     }
 }
 
