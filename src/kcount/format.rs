@@ -193,13 +193,14 @@ fn alloc_zeroed_checked(len: usize, label: &str) -> Result<Vec<u8>> {
 const VERIFY_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Streams a file in fixed 64 KiB chunks through SHA-256, covering every byte
-/// of the file except the 32-byte digest slot `[slot_start..slot_end]`.
+/// of the file except the 32-byte digest slot `[slot_start..slot_end]`, and
+/// returns `(computed_digest, disk_slot)`.
 fn compute_file_sha256_excluding_slot(
     file: &File,
     file_len: u64,
     slot_start: usize,
     slot_end: usize,
-) -> Result<[u8; 32]> {
+) -> Result<([u8; 32], [u8; 32])> {
     ensure!(
         slot_start <= slot_end && (slot_end as u64) <= file_len,
         "file truncated before digest slot"
@@ -216,6 +217,9 @@ fn compute_file_sha256_excluding_slot(
         pos += take as u64;
     }
 
+    let mut disk_slot = [0u8; 32];
+    file.read_exact_at(&mut disk_slot, prefix_end)?;
+
     pos = slot_end as u64;
     while pos < file_len {
         let take = ((file_len - pos) as usize).min(buf.len());
@@ -227,7 +231,7 @@ fn compute_file_sha256_excluding_slot(
     let digest = sha.finish();
     let mut out = [0u8; 32];
     out.copy_from_slice(digest.as_ref());
-    Ok(out)
+    Ok((out, disk_slot))
 }
 
 /// Streams a contiguous `BUCKETS`-bucket payload region in 64 KiB chunks,
@@ -917,8 +921,9 @@ pub fn write_ktab_from_buckets(
         meta.saturated_counts
     );
     if meta.presence_only {
+        let expected_max = u32::from(n_kmers > 0);
         ensure!(
-            meta.saturated_counts == 0 && meta.max_count_observed <= 1,
+            meta.saturated_counts == 0 && meta.max_count_observed == expected_max,
             "presence-only ktab cannot carry counts above 1 or saturated counts"
         );
     }
@@ -928,12 +933,7 @@ pub fn write_ktab_from_buckets(
             "saturated_counts > 0 requires max_count_observed == u32::MAX"
         );
     }
-    if n_kmers == 0 {
-        ensure!(
-            meta.max_count_observed == 0,
-            "empty ktab must have max_count_observed == 0"
-        );
-    } else {
+    if n_kmers > 0 {
         ensure!(
             meta.min_count <= meta.max_count_observed,
             "ktab min_count ({}) exceeds max_count_observed ({})",
@@ -941,34 +941,40 @@ pub fn write_ktab_from_buckets(
             meta.max_count_observed
         );
     }
-    if !meta.presence_only && n_kmers > 0 && meta.min_count > 0 {
+    if !meta.presence_only {
+        let mut observed_max = 0u32;
+        let mut at_cap = 0u64;
         let mut dec_counts = Vec::new();
         for (b, payload) in count_payloads.iter().enumerate() {
             dec_counts.clear();
             decode_bucket_counts(b, bucket_counts[b], false, payload, &mut dec_counts)?;
-            if let Some(&min_c) = dec_counts.iter().min() {
+            if meta.min_count > 0
+                && let Some(&min_c) = dec_counts.iter().min()
+            {
                 ensure!(
                     min_c >= meta.min_count,
                     "ktab min_count ({}) exceeds decoded count ({min_c}) in bucket {b}",
                     meta.min_count
                 );
             }
-        }
-    }
-    if !meta.presence_only && meta.saturated_counts > 0 {
-        let mut at_cap = 0u64;
-        let mut dec_counts = Vec::new();
-        for (b, payload) in count_payloads.iter().enumerate() {
-            dec_counts.clear();
-            decode_bucket_counts(b, bucket_counts[b], false, payload, &mut dec_counts)?;
+            if let Some(&max_c) = dec_counts.iter().max() {
+                observed_max = observed_max.max(max_c);
+            }
             at_cap = at_cap
                 .checked_add(dec_counts.iter().filter(|&&c| c == MAX_COUNT).count() as u64)
                 .context("saturated_counts overflow")?;
         }
+        if meta.saturated_counts > 0 {
+            ensure!(
+                meta.saturated_counts <= at_cap,
+                "saturated_counts {} exceeds counts at u32::MAX ({at_cap})",
+                meta.saturated_counts
+            );
+        }
         ensure!(
-            meta.saturated_counts <= at_cap,
-            "saturated_counts {} exceeds counts at u32::MAX ({at_cap})",
-            meta.saturated_counts
+            meta.max_count_observed == observed_max,
+            "ktab max_count_observed ({}) != decoded max ({observed_max})",
+            meta.max_count_observed
         );
     }
 
@@ -1365,7 +1371,8 @@ impl GrKsetReader {
     }
 
     /// Recomputes the SHA-256 digest over header metadata, bucket tables, and
-    /// payload bytes and ensures it matches the digest stored in the header.
+    /// payload bytes and ensures the file length, on-disk digest slot, and
+    /// recomputed digest match the values verified on open.
     pub fn verify_integrity(&self) -> Result<[u8; 32]> {
         let cur_len = self.file.metadata()?.len();
         ensure!(
@@ -1373,12 +1380,18 @@ impl GrKsetReader {
             "GRMKGR1 SHA-256 integrity check failed: file length changed ({} -> {cur_len})",
             self.file_len
         );
-        let got = compute_file_sha256_excluding_slot(
+        let (got, disk_slot) = compute_file_sha256_excluding_slot(
             &self.file,
             self.file_len,
             GRK_DIGEST_START,
             GRK_DIGEST_END,
         )?;
+        ensure!(
+            disk_slot == self.digest_sha256,
+            "GRMKGR1 SHA-256 integrity check failed: digest slot changed on disk ({} -> {})",
+            hex_bytes(&self.digest_sha256),
+            hex_bytes(&disk_slot)
+        );
         ensure!(
             got == self.digest_sha256,
             "GRMKGR1 SHA-256 integrity check failed: header has {}, computed {}",
@@ -1834,7 +1847,8 @@ impl KtabReader {
     }
 
     /// Recomputes the SHA-256 digest over header metadata, bucket tables, and
-    /// key/count payloads and ensures it matches the digest stored in the header.
+    /// key/count payloads and ensures the file length, on-disk digest slot,
+    /// and recomputed digest match the values verified on open.
     pub fn verify_integrity(&self) -> Result<[u8; 32]> {
         let cur_len = self.file.metadata()?.len();
         ensure!(
@@ -1842,12 +1856,18 @@ impl KtabReader {
             "GRMKTB1 SHA-256 integrity check failed: file length changed ({} -> {cur_len})",
             self.file_len
         );
-        let got = compute_file_sha256_excluding_slot(
+        let (got, disk_slot) = compute_file_sha256_excluding_slot(
             &self.file,
             self.file_len,
             KTAB_DIGEST_START,
             KTAB_DIGEST_END,
         )?;
+        ensure!(
+            disk_slot == self.digest_sha256,
+            "GRMKTB1 SHA-256 integrity check failed: digest slot changed on disk ({} -> {})",
+            hex_bytes(&self.digest_sha256),
+            hex_bytes(&disk_slot)
+        );
         ensure!(
             got == self.digest_sha256,
             "GRMKTB1 SHA-256 integrity check failed: header has {}, computed {}",
@@ -2836,6 +2856,9 @@ pub fn read_profiles_verified(path: &Path) -> Result<(ProfileHeader, Vec<Sequenc
         hex_bytes(computed.as_ref())
     );
 
+    #[cfg(test)]
+    run_after_profile_open_hook(path);
+
     let mut reader = VerifiedChunkReader {
         file: &file,
         base_offset: PROF_HEADER_LEN as u64,
@@ -2967,6 +2990,46 @@ pub fn read_profiles_verified(path: &Path) -> Result<(ProfileHeader, Vec<Sequenc
 pub fn read_profiles(path: &Path) -> Result<(usize, Vec<SequenceProfile>)> {
     let (hdr, profiles) = read_profiles_verified(path)?;
     Ok((hdr.k, profiles))
+}
+
+#[cfg(test)]
+type OpenHookFn = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_PROFILE_OPEN_HOOK: std::cell::RefCell<Option<OpenHookFn>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_after_profile_open_hook(path: &Path) {
+    AFTER_PROFILE_OPEN_HOOK.with(|slot| {
+        if let Some(f) = slot.borrow_mut().as_mut() {
+            f(path);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) struct ProfileOpenHookGuard;
+
+#[cfg(test)]
+impl Drop for ProfileOpenHookGuard {
+    fn drop(&mut self) {
+        AFTER_PROFILE_OPEN_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_after_profile_open_hook<F: FnMut(&Path) + 'static>(
+    hook: F,
+) -> ProfileOpenHookGuard {
+    AFTER_PROFILE_OPEN_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    ProfileOpenHookGuard
 }
 
 #[cfg(test)]

@@ -319,6 +319,8 @@ src/lib.rs kcount::key::tests::u128_for_each_canonical_restarts_window_on_intern
 src/lib.rs kcount::key::tests::u128_golden_mix_unmix_vectors_for_k33_45_61_64
 src/lib.rs kcount::key::tests::u128_mixer_balances_top_bits_at_k61
 src/lib.rs kcount::key::tests::u128_round_trips_511_values_at_every_k_from_33_to_64
+src/lib.rs kcount::tests::inspect_verify_rejects_post_open_digest_slot_mutation_on_grk_and_ktab
+src/lib.rs kcount::tests::profile_post_open_chunk_mutation_rejected_on_all_paths
 src/lib.rs kset::tests::a_file_shorter_than_the_header_is_named_in_the_error
 src/lib.rs kset::tests::count_into_summary_matches_separate_stats_including_ambiguous_bases
 src/lib.rs kset::tests::dedup_respects_min_count
@@ -824,6 +826,10 @@ tests/kcount_formats.rs ktab_saturation_cap_and_header_only_field_checks
 tests/kcount_formats.rs modality_header_round_trip_and_v1_interop
 tests/kcount_formats.rs profile_bounds_multirecord_max_and_saturation_checks
 tests/kcount_formats.rs rehashed_reader_validation_checks_reject_every_malformed_field
+tests/kcount_formats.rs ruling_83_grk_and_ktab_open_structural_boundary_checks
+tests/kcount_formats.rs ruling_83_ktab_read_bucket_rollback_and_writer_count_invariants
+tests/kcount_formats.rs ruling_83_profile_three_chunk_round_trip_and_inspect_sketch_refusal
+tests/kcount_formats.rs ruling_83_verify_integrity_growth_and_digest_slot_mutation_checks
 tests/kcount_formats.rs writer_and_rehashed_header_invariants_for_grk_ktab_and_prof
 tests/kmer_space_extended.rs multi_k_mixer_bijection_large [ignored]
 tests/kmer_space_extended.rs multi_k_space_vectors

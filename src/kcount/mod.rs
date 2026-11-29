@@ -45,7 +45,8 @@ pub enum KcountCommand {
         /// File to inspect.
         #[arg(long)]
         input: PathBuf,
-        /// Optional bottom-`s` MinHash sketch prefix length to include.
+        /// Optional bottom-`s` MinHash sketch prefix length to include
+        /// (tables only; refused on `.prof.bin`).
         #[arg(long)]
         sketch: Option<usize>,
         /// Recompute stored header SHA-256 digests and decode every bucket or
@@ -224,6 +225,10 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
         .with_context(|| format!("open {}", path.display()))?
         .read(&mut magic)?;
     if n_read == 8 && &magic == MAGIC_PROF1 {
+        ensure!(
+            sketch.is_none(),
+            "--sketch is not supported for .prof.bin profile files"
+        );
         if verify {
             let (hdr, profs) = read_profiles_verified(path)?;
             let total_bases = profs
@@ -330,6 +335,8 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
         (meta, None)
     } else {
         let reader = AnyTableReader::open(path)?;
+        #[cfg(test)]
+        run_after_table_open_hook(path);
         let ktab_counts = match &reader {
             AnyTableReader::V1(_) | AnyTableReader::Gr(_) => None,
             AnyTableReader::Tab(r) => {
@@ -464,4 +471,288 @@ fn verify_table_digests<K: KmerKey>(reader: &AnyTableReader) -> Result<(String, 
         );
     }
     Ok((fnv.hex(), hex_bytes(sha.finish().as_ref())))
+}
+
+#[cfg(test)]
+type TableOpenHookFn = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_TABLE_OPEN_HOOK: std::cell::RefCell<Option<TableOpenHookFn>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_after_table_open_hook(path: &Path) {
+    AFTER_TABLE_OPEN_HOOK.with(|slot| {
+        if let Some(f) = slot.borrow_mut().as_mut() {
+            f(path);
+        }
+    });
+}
+
+#[cfg(test)]
+struct TableOpenHookGuard;
+
+#[cfg(test)]
+impl Drop for TableOpenHookGuard {
+    fn drop(&mut self) {
+        AFTER_TABLE_OPEN_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn set_after_table_open_hook<F: FnMut(&Path) + 'static>(hook: F) -> TableOpenHookGuard {
+    AFTER_TABLE_OPEN_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    TableOpenHookGuard
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kcount::format::{
+        SequenceProfile, read_profiles, set_after_profile_open_hook, write_gr_kset, write_ktab,
+        write_profiles,
+    };
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::FileExt;
+
+    fn xor_byte_in_place(path: &Path, offset: u64, mask: u8) {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let mut b = [0u8; 1];
+        f.read_exact_at(&mut b, offset).unwrap();
+        b[0] ^= mask;
+        f.write_all_at(&b, offset).unwrap();
+        f.sync_data().unwrap();
+    }
+
+    #[test]
+    fn profile_post_open_chunk_mutation_rejected_on_all_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        // Construct a 3-chunk .prof.bin (body > 131,072 bytes) whose alternating
+        // counts [20, 10, 20, 10, ...] encode as [0x14, 0x00, 0x13, 0x00, ...]
+        // below max_count_observed = 500. XORing any 0x14 byte with 0x02 yields
+        // 0x16 (+11 instead of +10), shifting later counts to [21, 11, ...] while
+        // preserving run lengths, position count, total_bases, and max = 500 so
+        // only the post-open per-chunk SHA-256 check detects the mutation.
+        let n_pos = 90_000usize;
+        let mut counts = Vec::with_capacity(n_pos);
+        counts.push(500);
+        counts.push(10);
+        for i in 2..n_pos {
+            counts.push(if i % 2 == 0 { 20 } else { 10 });
+        }
+        let profs = vec![SequenceProfile {
+            name: "seq0".to_string(),
+            seq_len: n_pos as u64,
+            counts,
+        }];
+        let base_path = dir.path().join("three_chunk.prof.bin");
+        write_profiles(&base_path, 31, &profs).unwrap();
+        let raw = fs::read(&base_path).unwrap();
+        assert!(
+            raw.len() > 72 + 2 * 65_536,
+            "expected 3-chunk profile body > 131072 bytes, got {}",
+            raw.len() - 72
+        );
+
+        // Sanity: intact file succeeds on all three entry points.
+        let (_, got_v) = read_profiles_verified(&base_path).unwrap();
+        assert_eq!(got_v, profs);
+        let (k_r, got_r) = read_profiles(&base_path).unwrap();
+        assert_eq!(k_r, 31);
+        assert_eq!(got_r, profs);
+        let rep = inspect_file(&base_path, None, true).unwrap();
+        assert!(rep.verified);
+        assert_eq!(rep.max_count_observed, Some(500));
+
+        // Locate one 0x14 delta byte inside each of chunks 0, 1, and 2:
+        // body starts at file offset 72; record header is 4 + 4 + 24 = 32 bytes;
+        // counts[0..2] take 6 bytes => alternating pattern starts at 72 + 38 = 110.
+        let pattern_start = 72 + 32 + 6;
+        let targets: [(usize, usize); 3] = [
+            (0, pattern_start + 4 * 100),
+            (1, pattern_start + 4 * 20_000),
+            (2, pattern_start + 4 * 35_000),
+        ];
+
+        for (chunk_idx, file_off) in targets {
+            let body_off = file_off - 72;
+            assert_eq!(
+                body_off / 65_536,
+                chunk_idx,
+                "offset {file_off} is not in chunk {chunk_idx}"
+            );
+            assert_eq!(
+                raw[file_off], 0x14,
+                "expected 0x14 delta byte at file offset {file_off}"
+            );
+
+            // 1) read_profiles_verified
+            let p_ver = dir.path().join(format!("chunk{chunk_idx}_ver.prof.bin"));
+            fs::write(&p_ver, &raw).unwrap();
+            let err = {
+                let mut flipped = false;
+                let _guard = set_after_profile_open_hook(move |p| {
+                    if !flipped {
+                        flipped = true;
+                        xor_byte_in_place(p, file_off as u64, 0x02);
+                    }
+                });
+                read_profiles_verified(&p_ver).unwrap_err()
+            };
+            assert!(
+                err.to_string()
+                    .contains(&format!("chunk {chunk_idx} SHA-256")),
+                "read_profiles_verified chunk {chunk_idx} unexpected err: {err}"
+            );
+
+            // 2) read_profiles
+            let p_read = dir.path().join(format!("chunk{chunk_idx}_read.prof.bin"));
+            fs::write(&p_read, &raw).unwrap();
+            let err = {
+                let mut flipped = false;
+                let _guard = set_after_profile_open_hook(move |p| {
+                    if !flipped {
+                        flipped = true;
+                        xor_byte_in_place(p, file_off as u64, 0x02);
+                    }
+                });
+                read_profiles(&p_read).unwrap_err()
+            };
+            assert!(
+                err.to_string()
+                    .contains(&format!("chunk {chunk_idx} SHA-256")),
+                "read_profiles chunk {chunk_idx} unexpected err: {err}"
+            );
+
+            // 3) inspect --verify (via inspect_file and run_cli)
+            let p_insp = dir.path().join(format!("chunk{chunk_idx}_insp.prof.bin"));
+            fs::write(&p_insp, &raw).unwrap();
+            let out_json = dir.path().join(format!("chunk{chunk_idx}_insp.json"));
+            let err = {
+                let mut flipped = false;
+                let _guard = set_after_profile_open_hook(move |p| {
+                    if !flipped {
+                        flipped = true;
+                        xor_byte_in_place(p, file_off as u64, 0x02);
+                    }
+                });
+                run_cli(KcountArgs {
+                    command: KcountCommand::Inspect {
+                        input: p_insp,
+                        sketch: None,
+                        verify: true,
+                        out: Some(out_json.clone()),
+                    },
+                })
+                .unwrap_err()
+            };
+            assert!(
+                err.to_string()
+                    .contains(&format!("chunk {chunk_idx} SHA-256")),
+                "inspect --verify chunk {chunk_idx} unexpected err: {err}"
+            );
+            assert!(
+                !out_json.exists(),
+                "inspect --verify must not write output JSON on chunk hash failure"
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_verify_rejects_post_open_digest_slot_mutation_on_grk_and_ktab() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys: Vec<u64> = (0..16u64).map(|i| 100 + i * 17).collect();
+        let entries: Vec<(u64, u32)> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| (k, (i + 1) as u32))
+            .collect();
+
+        let grk_base = dir.path().join("slot_base.grk");
+        write_gr_kset(&grk_base, "sample", 31, InputModality::Assembly, &keys).unwrap();
+        let grk_raw = fs::read(&grk_base).unwrap();
+        assert!(inspect_file(&grk_base, None, true).unwrap().verified);
+
+        for slot_byte in [40u64, 71u64] {
+            let p = dir.path().join(format!("grk_slot_{slot_byte}.grk"));
+            fs::write(&p, &grk_raw).unwrap();
+            let out_json = dir.path().join(format!("grk_slot_{slot_byte}.json"));
+            let err = {
+                let mut flipped = false;
+                let _guard = set_after_table_open_hook(move |path| {
+                    if !flipped {
+                        flipped = true;
+                        xor_byte_in_place(path, slot_byte, 0x01);
+                    }
+                });
+                run_cli(KcountArgs {
+                    command: KcountCommand::Inspect {
+                        input: p,
+                        sketch: None,
+                        verify: true,
+                        out: Some(out_json.clone()),
+                    },
+                })
+                .unwrap_err()
+            };
+            assert!(
+                err.to_string().contains("digest slot"),
+                "grk slot byte {slot_byte} unexpected err: {err}"
+            );
+            assert!(!out_json.exists());
+        }
+
+        let ktab_base = dir.path().join("slot_base.ktab");
+        write_ktab(
+            &ktab_base,
+            "sample",
+            31,
+            InputModality::Reads,
+            1,
+            0,
+            &entries,
+        )
+        .unwrap();
+        let ktab_raw = fs::read(&ktab_base).unwrap();
+        assert!(inspect_file(&ktab_base, None, true).unwrap().verified);
+
+        for slot_byte in [48u64, 79u64] {
+            let p = dir.path().join(format!("ktab_slot_{slot_byte}.ktab"));
+            fs::write(&p, &ktab_raw).unwrap();
+            let out_json = dir.path().join(format!("ktab_slot_{slot_byte}.json"));
+            let err = {
+                let mut flipped = false;
+                let _guard = set_after_table_open_hook(move |path| {
+                    if !flipped {
+                        flipped = true;
+                        xor_byte_in_place(path, slot_byte, 0x01);
+                    }
+                });
+                run_cli(KcountArgs {
+                    command: KcountCommand::Inspect {
+                        input: p,
+                        sketch: None,
+                        verify: true,
+                        out: Some(out_json.clone()),
+                    },
+                })
+                .unwrap_err()
+            };
+            assert!(
+                err.to_string().contains("digest slot"),
+                "ktab slot byte {slot_byte} unexpected err: {err}"
+            );
+            assert!(!out_json.exists());
+        }
+    }
 }
