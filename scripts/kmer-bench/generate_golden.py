@@ -471,7 +471,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     payload = generate_golden(pathlib.Path(args.grm_bin))
-    rendered = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    rendered = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
     out_path = pathlib.Path(args.out)
     if args.check:
         if not out_path.is_file():

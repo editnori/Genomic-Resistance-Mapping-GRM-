@@ -364,6 +364,30 @@ class ParityReferenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "overflows k=6 mask"):
                 parity.read_kset(bad_ov)
 
+            # Y04: k=31 .kset storing a value above the 62-bit mask (bit 62 or 63), even with a
+            # matching sidecar digest, must fail specifically with the mask check message (not range).
+            for bit in (62, 63):
+                bad_val = 1 << bit
+                varint = bytearray()
+                parity._put_varint(varint, bad_val)
+                offsets = [0] + [len(varint)] * parity.BUCKETS
+                counts = [1] + [0] * (parity.BUCKETS - 1)
+                name_b = b"g"
+                raw31 = bytearray(parity.KSET_MAGIC)
+                raw31.extend(struct.pack("<BBHQI", 31, parity.BUCKET_BITS, 0, 1, len(name_b)))
+                raw31.extend(name_b)
+                raw31.extend(struct.pack(f"<{parity.BUCKETS + 1}Q", *offsets))
+                raw31.extend(struct.pack(f"<{parity.BUCKETS}I", *counts))
+                raw31.extend(varint)
+                bad31 = root / f"bad_k31_bit{bit}.kset"
+                bad31.write_bytes(raw31)
+                bad31.with_suffix(".json").write_text(
+                    json.dumps({"genome_id": "g", "n_kmers": 1, "kset_digest": parity.kset_digest([bad_val])}),
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(ValueError, "overflows k=31 mask"):
+                    parity.read_kset(bad31, require_sidecar=True)
+
             # Backward bucket offsets (end < start) and count > slice len must be rejected (catches F14).
             # Start from valid6 (1 k-mer in bucket 0, 1 varint byte = 0x01).
             # Set bucket 0: [0,1] count=1; bucket 1: [1,0] count=0 (end < start!); bucket 2: [0,1] count=1;

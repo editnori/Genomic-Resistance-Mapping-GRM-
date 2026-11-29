@@ -1,6 +1,7 @@
 """Unit, planted-fault, stub real-mode, and end-to-end tests for runners.py and cli.py."""
 
 import contextlib
+import dataclasses
 import gzip
 import io
 import json
@@ -939,21 +940,21 @@ out_fa.write_text(''.join(f'>{{n}}\\n{{s}}\\n' for n, s in seqs), encoding='asci
             t_short = 11 + i
             g_num2 = 1000 + rng.randrange(89000)
             planted_cases.append(("bvbrc_id_shape", f"entry {t_short}.{g_num2} found"))
-            # GCA_ assembly accession
-            acc_a = 900000000 + rng.randrange(99999999)
-            planted_cases.append(("assembly_accession", f"asm GCA_{acc_a}.1 here"))
-            # GCF_ assembly accession
-            acc_f = 900000000 + rng.randrange(99999999)
-            planted_cases.append(("assembly_accession", f"asm GCF_{acc_f}.2 here"))
-            # Run accession ([SED]RR)
-            pfx = ("SRR", "ERR", "DRR")[i % 3]
-            planted_cases.append(("run_accession", f"run {pfx}{9000000 + i * 37} here"))
-            # BioSample (SAM[NED])
-            spfx = ("SAMN", "SAMEA", "SAMD")[i % 3]
-            planted_cases.append(("biosample_accession", f"biosample {spfx}{90000000 + i * 53} here"))
-            # BioProject (PRJ[NED])
-            ppfx = ("PRJNA", "PRJEB", "PRJDB")[i % 3]
-            planted_cases.append(("bioproject_accession", f"project {ppfx}{900000 + i * 19} here"))
+            # Synthetic assembly accession (unassigned non-registry prefix and 12-digit range)
+            acc_z = 999_999_900_000 + rng.randrange(99_999)
+            planted_cases.append(("assembly_accession", f"asm {''.join(('GC', 'Z_', str(acc_z), '.', str((i % 2) + 1)))} here"))
+            # Synthetic run accession (unassigned non-registry prefix and 12-digit range)
+            planted_cases.append(("run_accession", f"run {''.join(('Z', 'RR', str(999_999_900_000 + i * 37)))} here"))
+            # Synthetic BioSample accession (unassigned non-registry prefix and 12-digit range)
+            ssfx = ("NZ", "EZ", "DZ")[i % 3]
+            planted_cases.append(("biosample_accession", f"biosample {''.join(('SAM', ssfx, str(999_999_900_000 + i * 53)))} here"))
+            # Synthetic BioProject accession (unassigned non-registry prefix and 12-digit range)
+            psfx = ("NZ", "EZ", "DZ")[i % 3]
+            planted_cases.append(("bioproject_accession", f"project {''.join(('PRJ', psfx, str(999_999_900_000 + i * 19)))} here"))
+
+        # Confirm real registry character classes remain intact alongside synthetic Z prefixes.
+        self.assertIn("GC[AFZ]_", runners.ASSEMBLY_ACC_RE.pattern)
+        self.assertIn("[SEDZ]RR", runners.RUN_ACC_RE.pattern)
 
         for want_tag, sample in planted_cases:
             with self.subTest(tag=want_tag):
@@ -1023,11 +1024,12 @@ out_fa.write_text(''.join(f'>{{n}}\\n{{s}}\\n' for n, s in seqs), encoding='asci
             runners.write_bench_outputs(root / "clean_out", rep_ok, strict_hygiene=True)
 
             syn_id = f"{9999991}.{12345}"
+            syn_acc = "".join(("GC", "Z_", str(999_999_900_001), ".1"))
             for label, bad_note in (
                 ("em_dash", "note with \u2014 dash"),
                 ("en_dash", "note with \u2013 dash"),
                 ("bvbrc_id_shape", f"leaked {syn_id}"),
-                ("assembly_accession", f"leaked GCA_{901234567}.1"),
+                ("assembly_accession", f"leaked {syn_acc}"),
             ):
                 with self.subTest(poison=label):
                     bad_rec = dict(clean_rec)
@@ -1967,7 +1969,9 @@ if '-p' in args:
                 runners.build_bench_report([bad_rec], manifest, strict_hygiene=True)
 
     def test_corrupt_step_time_fails_single_case_without_aborting_run(self):
-        # Covers R4: a damaged step.time fails ONLY that case cleanly while sibling cases succeed.
+        # Covers R4 and kills Y18..Y37: a damaged step.time fails ONLY that case cleanly while sibling
+        # cases succeed, preserving disk/bytes_per_kmer, sanitized stderr_tail, checked/self_check/
+        # check_type, full error detail, and scrubbed grm_data_dir paths and cohort genome IDs.
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             cdir = root / "cohort"
@@ -1975,6 +1979,9 @@ if '-p' in args:
                 cdir, n_genomes=2, k=15, core_len=180, n_core_contigs=2,
                 n_accessory_genes=1, accessory_len=60, n_plasmids=0, generate_reads=False,
             )
+            g0_id = manifest["genomes"][0]["genome"]
+            g0_kmers = int(manifest["genomes"][0]["assembly_truth"]["distinct_kmers_min1"])
+            self.assertGreater(g0_kmers, 0)
             good_grm = _write_exec_script(
                 root / "bins" / "good_grm",
                 f"""import json, pathlib, sys
@@ -2009,6 +2016,7 @@ if '-o' in args:
     jf = pathlib.Path(args[args.index('-o') + 1])
     jf.parent.mkdir(parents=True, exist_ok=True)
     jf.write_bytes(b'\\x00JF\\x00')
+    sys.stderr.write('jellyfish notice: timing glitch\\n')
     tf = pathlib.Path('step.time')
     if tf.exists():
         tf.unlink()
@@ -2017,9 +2025,10 @@ if '-o' in args:
             )
             old_path = os.environ.get("PATH", "")
             os.environ["PATH"] = f"{root / 'bins'}{os.pathsep}{old_path}"
+            run_buf = io.StringIO()
             try:
                 out_dir = root / "out_r4"
-                with contextlib.redirect_stdout(io.StringIO()):
+                with contextlib.redirect_stdout(run_buf):
                     rc = cli.main([
                         "run", "--cohort-dir", str(cdir), "--out-dir", str(out_dir),
                         "--workloads", "T1", "--tools", "grm,jellyfish", "--k", "15",
@@ -2029,17 +2038,74 @@ if '-o' in args:
                 os.environ["PATH"] = old_path
 
             self.assertEqual(rc, 1)
+            self.assertIn("checked=2, unchecked=0, failed=1", run_buf.getvalue())
             doc = json.loads((out_dir / "bench.json").read_text(encoding="utf-8"))
             by_tool = {r["tool"]: r for r in doc["results"]}
             self.assertEqual(by_tool["grm"]["status"], "ok")
             self.assertTrue(by_tool["grm"]["parity"]["ok"])
-            self.assertEqual(by_tool["jellyfish"]["status"], "failed_time_parse")
-            self.assertEqual(by_tool["jellyfish"]["parity"]["kind"], "time_parse_error")
-            self.assertFalse(by_tool["jellyfish"]["parity"]["ok"])
-            self.assertIn("corrupt step.time", by_tool["jellyfish"]["parity"]["reason"])
-            self.assertIsNone(by_tool["jellyfish"]["timing"])
 
-            # Damaged step.time containing a leak token in its malformed line is redacted cleanly.
+            jf_rec = by_tool["jellyfish"]
+            self.assertEqual(jf_rec["status"], "failed_time_parse")
+            self.assertIsNone(jf_rec["timing"])
+            self.assertEqual(jf_rec["parity"]["kind"], "time_parse_error")
+            self.assertEqual(jf_rec["parity"]["check_type"], "real_tool_output")
+            self.assertIs(jf_rec["parity"]["self_check"], False)
+            self.assertIs(jf_rec["parity"]["ok"], False)
+            self.assertIs(jf_rec["parity"]["checked"], True)
+            self.assertIn("corrupt step.time:", jf_rec["parity"]["reason"])
+            self.assertIn("unrecognized elapsed time format", jf_rec["parity"]["reason"])
+            self.assertIn("corrupt_not_a_time", jf_rec["parity"]["reason"])
+            self.assertIsInstance(jf_rec["disk"], dict)
+            self.assertEqual(jf_rec["disk"]["final_artifact_bytes"], 4)
+            self.assertEqual(jf_rec["disk"]["kmers_counted"], g0_kmers)
+            self.assertIsNotNone(jf_rec["disk"]["bytes_per_kmer"])
+            self.assertAlmostEqual(jf_rec["disk"]["bytes_per_kmer"], round(4 / g0_kmers, 6), places=6)
+            self.assertGreaterEqual(jf_rec["disk"]["peak_temp_bytes"], 0)
+            self.assertGreaterEqual(jf_rec["disk"]["peak_total_bytes"], 4)
+            self.assertEqual(jf_rec["stderr_tail"], "jellyfish notice: timing glitch")
+
+            # Confirm summary.tsv marks failed_time_parse as real parity_ok=false and self_check_ok="".
+            tsv_rows = [ln.split("\t") for ln in (out_dir / "summary.tsv").read_text(encoding="utf-8").splitlines()[1:]]
+            tool_idx = runners.TSV_COLUMNS.index("tool")
+            par_idx = runners.TSV_COLUMNS.index("parity_ok")
+            sc_idx = runners.TSV_COLUMNS.index("self_check_ok")
+            jf_tsv = next(r for r in tsv_rows if r[tool_idx] == "jellyfish")
+            self.assertEqual(jf_tsv[par_idx], "false")
+            self.assertEqual(jf_tsv[sc_idx], "")
+
+            # Y22 & Y24: separate grm_data_dir path and cohort genome ID in step.time and stderr are
+            # relativized to <work> and <genome_0> (preserving the error detail rather than redacting it).
+            sep_grm_data = (root / "isolated_grm_data").resolve()
+            grm_time_err = _write_exec_script(
+                root / "bins_grm_err" / "grm_err",
+                f"""import pathlib, sys
+sep = {str(sep_grm_data)!r}
+gid = {g0_id!r}
+sys.stderr.write(f'error staging {{sep}}/species/synthetic_sp/ksets/{{gid}}.kset\\n')
+tf = pathlib.Path('step.time')
+if tf.exists():
+    tf.unlink()
+tf.write_text(f'Elapsed (wall clock) time (h:mm:ss or m:ss): {{sep}}/species/{{gid}}\\n', encoding='utf-8')
+""",
+            )
+            p_grm = runners.build_command_plan(
+                "grm", "T1", cdir, root / "w_grm_time_err", k=15,
+                binary_override=str(grm_time_err), cohort_manifest=manifest,
+            )
+            p_grm_sep = dataclasses.replace(p_grm, grm_data_dir=str(sep_grm_data))
+            rec_grm_err = runners.execute_case(p_grm_sep, manifest, cdir, mode="real", skip_missing=False)
+            self.assertEqual(rec_grm_err["status"], "failed_time_parse")
+            self.assertNotIn(str(sep_grm_data), rec_grm_err["parity"]["reason"])
+            self.assertNotIn(g0_id, rec_grm_err["parity"]["reason"])
+            self.assertNotIn("redacted by hygiene scan", rec_grm_err["parity"]["reason"])
+            self.assertIn("<work>/species/<genome_0>", rec_grm_err["parity"]["reason"])
+            self.assertIsNotNone(rec_grm_err["stderr_tail"])
+            self.assertNotIn(str(sep_grm_data), rec_grm_err["stderr_tail"])
+            self.assertNotIn(g0_id, rec_grm_err["stderr_tail"])
+            self.assertIn("<work>/species/synthetic_sp/ksets/<genome_0>.kset", rec_grm_err["stderr_tail"])
+            self.assertEqual(runners.scan_json_for_leaks(rec_grm_err, forbidden_ids=[g0_id]), [])
+
+            # Damaged step.time containing a leak token in its malformed line is redacted cleanly (Y25, Y26).
             leak_syn = f"{9999909}.{12345}"
             leak_jf = _write_exec_script(
                 root / "bins_leak" / "jellyfish",
@@ -2064,6 +2130,7 @@ if '-o' in args:
             rec_leak = runners.execute_case(p_leak, manifest, cdir, mode="real", skip_missing=False)
             self.assertEqual(rec_leak["status"], "failed_time_parse")
             self.assertNotIn(leak_syn, rec_leak["parity"]["reason"])
+            self.assertEqual(rec_leak["parity"]["reason"], "corrupt step.time: [time parse error redacted by hygiene scan]")
             self.assertEqual(runners.scan_json_for_leaks(rec_leak), [])
 
     def test_stale_dump_mtime_guard_and_pre_run_dump_cleanup(self):
@@ -2346,7 +2413,7 @@ elif 'exp-input-build' in args:
             self.assertIn("<path>/other/input.fna", rel_home)
 
             # X17: _sanitize_stderr_tail redacts a tail that still fails scan_for_leaks after relativization.
-            raw_acc = "".join(("GCA", "_", str(900000321), ".1"))
+            raw_acc = "".join(("GC", "Z_", str(999_999_900_321), ".1"))
             raw_syn = f"{9999907}.{12345}"
             redacted = runners._sanitize_stderr_tail(
                 f"worker failed on {raw_syn} and {raw_acc}",
@@ -2450,29 +2517,55 @@ elif 'exp-input-build' in args:
             self.assertEqual(seen_build_fids, [[cid0, cid1]])
             self.assertEqual(seen_write_fids, [[cid0, cid1]])
 
-            # X44 (end-to-end without spies): a cohort genome ID matching TSV's 6-decimal formatted bytes_per_kmer
-            # (not JSON's 1-decimal str() and not bvbrc_id_shape) is caught ONLY because cli.py:228
-            # passes forbidden_ids=cohort_ids to write_bench_outputs.
+            # X44 (end-to-end without spies): a cohort genome ID from the suite's unassigned 9,999,900+ base
+            # matching TSV's 6-decimal formatted bytes_per_kmer (not JSON's 1-decimal str() and not
+            # bvbrc_id_shape) is caught ONLY because cli.py:228 passes forbidden_ids=cohort_ids to write_bench_outputs.
             cdir_x44 = root / "cohort_x44"
             (cdir_x44 / "assemblies").mkdir(parents=True)
-            bpk_id = f"{5}.{'0' * 6}"
-            (cdir_x44 / "assemblies" / "g0.fna").write_text(f">c0\n{s0}\n", encoding="ascii")
+            bpk_base = 9_999_900 + 8
+            bpk_id = f"{bpk_base}.{'0' * 6}"
+            seq15 = s0[:15]
+            space15 = parity.KmerSpace(15)
+            kmer15 = space15.decode(space15.canonical(seq15))
+            (cdir_x44 / "assemblies" / "g0.fna").write_text(f">c0\n{seq15}\n", encoding="ascii")
             (cdir_x44 / "assemblies" / "g1.fna").write_text(f">c1\n{s1}\n", encoding="ascii")
             manifest_x44 = {
                 "format": synthetic.COHORT_FORMAT,
-                "spec": {"seed": 1, "n_genomes": 2, "k": 15, "min_support": 2, "core_len": 100, "n_plasmids": 0, "generate_reads": False, "read_coverage": 0, "error_rate": 0},
+                "spec": {"seed": 1, "n_genomes": 2, "k": 15, "min_support": 2, "core_len": 15, "n_plasmids": 0, "generate_reads": False, "read_coverage": 0, "error_rate": 0},
                 "cohort_truth": {"assembly_matrix": {"kmers_kept": 0}},
                 "genomes": [
-                    {"genome": bpk_id, "fasta": "assemblies/g0.fna", "assembly_truth": {"distinct_kmers_min1": 86}},
+                    {"genome": bpk_id, "fasta": "assemblies/g0.fna", "assembly_truth": {"distinct_kmers_min1": 1}},
                     {"genome": cid1, "fasta": "assemblies/g1.fna", "assembly_truth": {"distinct_kmers_min1": 86}},
                 ],
             }
             (cdir_x44 / "manifest.json").write_text(json.dumps(manifest_x44), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "summary.tsv failed hygiene scan: known_genome_id"):
-                cli.main([
-                    "run", "--cohort-dir", str(cdir_x44), "--out-dir", str(root / "out_x44"),
-                    "--workloads", "T1", "--tools", "kmc3", "--k", "15", "--mock",
-                ])
+            _write_exec_script(
+                root / "x44_bins" / "jellyfish",
+                f"""import pathlib, sys
+args = sys.argv[1:]
+if args == ['--version']:
+    print('jellyfish 2.3.0')
+    sys.exit(0)
+if '-o' in args:
+    jf = pathlib.Path(args[args.index('-o') + 1])
+    jf.parent.mkdir(parents=True, exist_ok=True)
+    with jf.open('wb') as fh:
+        fh.write(b'\\x00JF\\x00')
+        fh.seek({bpk_base - 1})
+        fh.write(b'\\x00')
+    (jf.parent / 'dump.tsv').write_text({(kmer15 + chr(9) + '1' + chr(10))!r}, encoding='ascii')
+""",
+            )
+            old_path_x44 = os.environ.get("PATH", "")
+            os.environ["PATH"] = f"{root / 'x44_bins'}{os.pathsep}{old_path_x44}"
+            try:
+                with self.assertRaisesRegex(ValueError, "summary.tsv failed hygiene scan: known_genome_id"):
+                    cli.main([
+                        "run", "--cohort-dir", str(cdir_x44), "--out-dir", str(root / "out_x44"),
+                        "--workloads", "T1", "--tools", "jellyfish", "--k", "15", "--fail-missing",
+                    ])
+            finally:
+                os.environ["PATH"] = old_path_x44
 
     def test_execute_case_catches_non_oserror_read_errors_from_verify_real_output(self):
         # Covers X49: execute_case catches _READ_ERRORS (including zlib.error and EOFError, neither of which
@@ -2533,6 +2626,331 @@ if '-o' in args:
                     self.assertEqual(rec["parity"]["kind"], "read_error")
                     self.assertFalse(rec["parity"]["ok"])
                     self.assertIn("unreadable tool output", rec["parity"]["reason"])
+
+    def test_parse_gnu_time_v_rejects_nonfinite_negative_overbound_and_json_disallows_nan(self):
+        # Covers Ruling 85 Finding 1 + Lead addition on 1: finite, non-negative, and bounded checks on
+        # every numeric field in parse_gnu_time_v (directly and end-to-end via cli.py run) plus allow_nan=False.
+        def _build_time_text(**overrides: str) -> str:
+            fields = {
+                "user": "1.25",
+                "sys": "0.50",
+                "cpu": "100%",
+                "wall": "0:01.75",
+                "minor": "128",
+                "major": "2",
+                "rss": "4096",
+                "fs_in": "16",
+                "fs_out": "32",
+                "exit": "0",
+            }
+            fields.update(overrides)
+            return (
+                f"\tUser time (seconds): {fields['user']}\n"
+                f"\tSystem time (seconds): {fields['sys']}\n"
+                f"\tPercent of CPU this job got: {fields['cpu']}\n"
+                f"\tElapsed (wall clock) time (h:mm:ss or m:ss): {fields['wall']}\n"
+                f"\tMinor (reclaiming a frame) page faults: {fields['minor']}\n"
+                f"\tMajor (requiring I/O) page faults: {fields['major']}\n"
+                f"\tMaximum resident set size (kbytes): {fields['rss']}\n"
+                f"\tFile system inputs: {fields['fs_in']}\n"
+                f"\tFile system outputs: {fields['fs_out']}\n"
+                f"\tExit status: {fields['exit']}\n"
+            )
+
+        # Exact lower-bound (zero) and upper-bound (MAX_*) valid passes.
+        tm_zero = runners.parse_gnu_time_v(
+            _build_time_text(
+                user="0.0", sys="0.0", cpu="?", wall="0:00.00",
+                minor="0", major="0", rss="0", fs_in="0", fs_out="0", exit="0",
+            )
+        )
+        self.assertEqual(tm_zero.wall_seconds, 0.0)
+        self.assertEqual(tm_zero.user_seconds, 0.0)
+        self.assertEqual(tm_zero.sys_seconds, 0.0)
+        self.assertIsNone(tm_zero.cpu_percent)
+        self.assertEqual(tm_zero.max_rss_kb, 0)
+        self.assertEqual(tm_zero.exit_status, 0)
+        self.assertEqual(tm_zero.minor_page_faults, 0)
+        self.assertEqual(tm_zero.major_page_faults, 0)
+        self.assertEqual(tm_zero.fs_inputs, 0)
+        self.assertEqual(tm_zero.fs_outputs, 0)
+
+        tm_max_mmss = runners.parse_gnu_time_v(
+            _build_time_text(
+                user=f"{runners.MAX_TIME_SECONDS}",
+                sys=f"{runners.MAX_TIME_SECONDS}",
+                cpu=f"{runners.MAX_CPU_PERCENT}%",
+                wall="16666:40.00",
+                minor=str(runners.MAX_PAGE_FAULTS),
+                major=str(runners.MAX_PAGE_FAULTS),
+                rss=str(runners.MAX_RSS_KB),
+                fs_in=str(runners.MAX_IO_OPS),
+                fs_out=str(runners.MAX_IO_OPS),
+                exit=str(runners.MAX_EXIT_STATUS),
+            )
+        )
+        self.assertEqual(tm_max_mmss.wall_seconds, runners.MAX_TIME_SECONDS)
+        self.assertEqual(tm_max_mmss.user_seconds, runners.MAX_TIME_SECONDS)
+        self.assertEqual(tm_max_mmss.sys_seconds, runners.MAX_TIME_SECONDS)
+        self.assertEqual(tm_max_mmss.cpu_percent, runners.MAX_CPU_PERCENT)
+        self.assertEqual(tm_max_mmss.max_rss_kb, runners.MAX_RSS_KB)
+        self.assertEqual(tm_max_mmss.exit_status, runners.MAX_EXIT_STATUS)
+        self.assertEqual(tm_max_mmss.minor_page_faults, runners.MAX_PAGE_FAULTS)
+        self.assertEqual(tm_max_mmss.major_page_faults, runners.MAX_PAGE_FAULTS)
+        self.assertEqual(tm_max_mmss.fs_inputs, runners.MAX_IO_OPS)
+        self.assertEqual(tm_max_mmss.fs_outputs, runners.MAX_IO_OPS)
+
+        tm_max_hhmmss = runners.parse_gnu_time_v(_build_time_text(wall="277:46:40"))
+        self.assertEqual(tm_max_hhmmss.wall_seconds, runners.MAX_TIME_SECONDS)
+
+        # Reject non-finite, negative (including -0.0 and -0:05), and over-bound values on every field.
+        bad_cases = (
+            ("user_nan", {"user": "NaN"}, "must be finite"),
+            ("user_inf", {"user": "inf"}, "must be finite"),
+            ("user_ninf", {"user": "-inf"}, "must be finite"),
+            ("user_1e400", {"user": "1e400"}, "must be finite"),
+            ("user_neg", {"user": "-0.01"}, "must be non-negative"),
+            ("user_neg_zero", {"user": "-0.0"}, "must be non-negative"),
+            ("user_over", {"user": str(runners.MAX_TIME_SECONDS + 0.1)}, "exceeds bound"),
+            ("user_25d", {"user": "9" * 25}, "exceeds bound"),
+            ("sys_nan", {"sys": "nan"}, "must be finite"),
+            ("sys_inf", {"sys": "+inf"}, "must be finite"),
+            ("sys_neg", {"sys": "-1.0"}, "must be non-negative"),
+            ("sys_over", {"sys": str(runners.MAX_TIME_SECONDS + 0.1)}, "exceeds bound"),
+            ("wall_mmss_nan", {"wall": "0:NaN"}, "must be finite"),
+            ("wall_mmss_inf", {"wall": "0:inf"}, "must be finite"),
+            ("wall_hhmmss_nan", {"wall": "0:00:nan"}, "must be finite"),
+            ("wall_neg_min", {"wall": "-5:00"}, "must be non-negative"),
+            ("wall_neg_zero_min", {"wall": "-0:05"}, "must be non-negative"),
+            ("wall_neg_sec", {"wall": "1:-10"}, "must be non-negative"),
+            ("wall_neg_zero_sec", {"wall": "0:-0.0"}, "must be non-negative"),
+            ("wall_hhmmss_neg_hr", {"wall": "-1:00:00"}, "must be non-negative"),
+            ("wall_hhmmss_neg_zero_hr", {"wall": "-0:01:00"}, "must be non-negative"),
+            ("wall_hhmmss_neg_min", {"wall": "0:-1:00"}, "must be non-negative"),
+            ("wall_hhmmss_neg_sec", {"wall": "0:00:-1.0"}, "must be non-negative"),
+            ("wall_mmss_over_total", {"wall": "16666:40.01"}, "exceeds bound"),
+            ("wall_mmss_over_min", {"wall": f"{int(runners.MAX_TIME_SECONDS) + 1}:00"}, "exceeds bound"),
+            ("wall_mmss_400d_min", {"wall": f"{'9' * 400}:00"}, "exceeds bound"),
+            ("wall_hhmmss_over_total", {"wall": "277:46:41"}, "exceeds bound"),
+            ("wall_hhmmss_over_hr", {"wall": f"{int(runners.MAX_TIME_SECONDS) + 1}:00:00"}, "exceeds bound"),
+            ("wall_hhmmss_over_min", {"wall": f"0:{int(runners.MAX_TIME_SECONDS) + 1}:00"}, "exceeds bound"),
+            ("rss_neg", {"rss": "-1"}, "must be non-negative"),
+            ("rss_neg_zero", {"rss": "-0"}, "must be non-negative"),
+            ("rss_over", {"rss": str(runners.MAX_RSS_KB + 1)}, "exceeds bound"),
+            ("rss_25d", {"rss": "9" * 25}, "exceeds bound"),
+            ("exit_neg", {"exit": "-1"}, "must be non-negative"),
+            ("exit_over", {"exit": str(runners.MAX_EXIT_STATUS + 1)}, "exceeds bound"),
+            ("cpu_nan", {"cpu": "NaN%"}, "must be finite"),
+            ("cpu_inf", {"cpu": "inf%"}, "must be finite"),
+            ("cpu_neg", {"cpu": "-10%"}, "must be non-negative"),
+            ("cpu_over", {"cpu": f"{runners.MAX_CPU_PERCENT + 0.1}%"}, "exceeds bound"),
+            ("minor_neg", {"minor": "-1"}, "must be non-negative"),
+            ("minor_over", {"minor": str(runners.MAX_PAGE_FAULTS + 1)}, "exceeds bound"),
+            ("major_neg", {"major": "-1"}, "must be non-negative"),
+            ("major_over", {"major": str(runners.MAX_PAGE_FAULTS + 1)}, "exceeds bound"),
+            ("fs_in_neg", {"fs_in": "-1"}, "must be non-negative"),
+            ("fs_in_over", {"fs_in": str(runners.MAX_IO_OPS + 1)}, "exceeds bound"),
+            ("fs_out_neg", {"fs_out": "-1"}, "must be non-negative"),
+            ("fs_out_over", {"fs_out": str(runners.MAX_IO_OPS + 1)}, "exceeds bound"),
+        )
+        for label, ov, err_re in bad_cases:
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(ValueError, err_re):
+                    runners.parse_gnu_time_v(_build_time_text(**ov))
+
+        # End-to-end through cli.py run: odd values yield exit 1, status=failed_time_parse, and strict JSON.
+        def _reject_json_constant(tok: str):
+            raise ValueError(f"non-standard JSON token: {tok}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort"
+            manifest = self._make_cohort(
+                cdir, n_genomes=2, k=15, core_len=180, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=60, n_plasmids=0, generate_reads=False,
+            )
+            e2e_cases = (
+                ("nan_user", _build_time_text(user="NaN")),
+                ("neg_wall", _build_time_text(wall="-5:00")),
+                ("inf_sys", _build_time_text(sys="inf")),
+                ("huge_rss", _build_time_text(rss="9" * 25)),
+            )
+            for tag, time_payload in e2e_cases:
+                with self.subTest(e2e=tag):
+                    bdir = root / f"bins_{tag}"
+                    _write_exec_script(
+                        bdir / "jellyfish",
+                        f"""import pathlib, sys
+args = sys.argv[1:]
+if args == ['--version']:
+    print('jellyfish 2.3.0')
+    sys.exit(0)
+if '-o' in args:
+    jf = pathlib.Path(args[args.index('-o') + 1])
+    jf.parent.mkdir(parents=True, exist_ok=True)
+    jf.write_bytes(b'\\x00JF\\x00')
+    tf = pathlib.Path('step.time')
+    if tf.exists():
+        tf.unlink()
+    tf.write_text({time_payload!r}, encoding='utf-8')
+""",
+                    )
+                    out_dir = root / f"out_{tag}"
+                    old_path = os.environ.get("PATH", "")
+                    os.environ["PATH"] = f"{bdir}{os.pathsep}{old_path}"
+                    try:
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            rc = cli.main([
+                                "run", "--cohort-dir", str(cdir), "--out-dir", str(out_dir),
+                                "--workloads", "T1", "--tools", "jellyfish", "--k", "15", "--fail-missing",
+                            ])
+                    finally:
+                        os.environ["PATH"] = old_path
+                    self.assertEqual(rc, 1)
+                    raw_json = (out_dir / "bench.json").read_text(encoding="utf-8")
+                    doc = json.loads(raw_json, parse_constant=_reject_json_constant)
+                    self.assertEqual(len(doc["results"]), 1)
+                    rec = doc["results"][0]
+                    self.assertEqual(rec["status"], "failed_time_parse")
+                    self.assertIs(rec["parity"]["ok"], False)
+                    self.assertIsNone(rec["timing"])
+
+            # Lead addition on 1: write_bench_outputs refuses NaN, +inf, and -inf via allow_nan=False.
+            plan = runners.build_command_plan("grm", "T1", cdir, root / "w_nan", k=15, cohort_manifest=manifest)
+            clean_rec = runners.execute_case(plan, manifest, cdir, mode="mock")
+            for label, bad_float in (
+                ("nan", float("nan")),
+                ("pos_inf", float("inf")),
+                ("neg_inf", float("-inf")),
+            ):
+                with self.subTest(json_nonfinite=label):
+                    bad_rec = {
+                        **clean_rec,
+                        "timing": {**clean_rec["timing"], "wall_seconds": bad_float},
+                    }
+                    rep = runners.build_bench_report([bad_rec], manifest, strict_hygiene=False)
+                    with self.assertRaises(ValueError):
+                        runners.write_bench_outputs(root / f"nan_out_{label}", rep, strict_hygiene=False)
+
+            # synthetic.generate_cohort also uses allow_nan=False on manifest.json.
+            with self.assertRaises(ValueError):
+                synthetic.generate_cohort(
+                    root / "nan_cohort",
+                    synthetic.CohortSpec(
+                        seed=1, n_genomes=2, k=15, core_len=180, n_core_contigs=2,
+                        n_accessory_genes=1, accessory_len=60, n_plasmids=0,
+                        generate_reads=False, read_coverage=float("nan"),
+                    ),
+                )
+
+    def test_no_reads_cohort_skips_t2_and_t5_cleanly_and_writes_bench_json(self):
+        # Covers Ruling 85 Finding 7: cohorts generated with --no-reads (or missing read files)
+        # never crash with KeyError on T2/T5, write bench.json cleanly, and mark T2/T5 skipped_no_reads.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort_noreads"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_gen = cli.main([
+                    "generate", "--out", str(cdir), "--seed", "23", "--n-genomes", "3",
+                    "--k", "21", "--core-len", "450", "--n-core-contigs", "2",
+                    "--n-accessory-genes", "2", "--accessory-len", "120",
+                    "--n-plasmids", "1", "--plasmid-len", "180", "--plasmid-copies", "4",
+                    "--no-reads",
+                ])
+            self.assertEqual(rc_gen, 0)
+
+            out_mock = root / "out_mock_noreads"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_mock = cli.main([
+                    "run", "--cohort-dir", str(cdir), "--out-dir", str(out_mock),
+                    "--workloads", "all", "--tools", "all", "--k", "21", "--mock",
+                ])
+            self.assertEqual(rc_mock, 0)
+            self.assertTrue((out_mock / "bench.json").is_file())
+            self.assertTrue((out_mock / "summary.tsv").is_file())
+            doc = json.loads((out_mock / "bench.json").read_text(encoding="utf-8"))
+            self.assertEqual(runners.scan_json_for_leaks(doc), [])
+            by_key = {(r["workload"], r["tool"]): r for r in doc["results"]}
+            self.assertEqual(len(by_key), 20)
+
+            # Comparable read workloads (T2 external tools and T5 external tools) are cleanly skipped.
+            for key in (
+                ("T2", "fastk"), ("T2", "kmc3"), ("T2", "jellyfish"), ("T2", "ntcard"),
+                ("T5", "kmtricks"), ("T5", "ggcat"),
+            ):
+                rec = by_key[key]
+                self.assertEqual(rec["status"], "skipped_no_reads", key)
+                self.assertEqual(rec["parity"]["kind"], "no_reads", key)
+                self.assertEqual(rec["parity"]["check_type"], "mock_self_check", key)
+                self.assertIs(rec["parity"]["self_check"], True, key)
+                self.assertIsNone(rec["parity"]["ok"], key)
+                self.assertIs(rec["parity"]["checked"], False, key)
+                self.assertIn(key[0], rec["parity"]["reason"], key)
+                self.assertEqual(rec["notes"], rec["parity"]["reason"], key)
+                self.assertIsNone(rec["timing"], key)
+                self.assertIsNone(rec["disk"], key)
+
+            # Assembly workloads (T1, T3, comparable T4) still pass; non-comparable grm rows stay not_comparable.
+            for key in (
+                ("T1", "grm"), ("T1", "fastk"), ("T1", "kmc3"), ("T1", "jellyfish"), ("T1", "ntcard"),
+                ("T3", "grm"), ("T3", "kmtricks"), ("T3", "ggcat"),
+                ("T4", "bcalm2"), ("T4", "cuttlefish2"), ("T4", "ggcat"),
+            ):
+                self.assertEqual(by_key[key]["status"], "ok", key)
+                self.assertIs(by_key[key]["parity"]["ok"], True, key)
+            for key in (("T2", "grm"), ("T4", "grm"), ("T5", "grm")):
+                self.assertEqual(by_key[key]["status"], "not_comparable", key)
+
+            # Mismatched k on a --no-reads cohort in --dry-run also never KeyErrors in _reference_kmer_count.
+            out_dry = root / "out_dry_noreads"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_dry = cli.main([
+                    "run", "--cohort-dir", str(cdir), "--out-dir", str(out_dry),
+                    "--workloads", "all", "--tools", "all", "--k", "15", "--dry-run",
+                ])
+            self.assertEqual(rc_dry, 0)
+
+            # Real mode on T2 and T5 with --no-reads skips cleanly (self_check=False) even with skip_missing=False.
+            manifest = json.loads((cdir / "manifest.json").read_text(encoding="utf-8"))
+            for wl, tool in (("T2", "kmc3"), ("T5", "kmtricks")):
+                plan = runners.build_command_plan(tool, wl, cdir, root / "w_real_nr", k=21, cohort_manifest=manifest)
+                rec = runners.execute_case(plan, manifest, cdir, mode="real", skip_missing=False)
+                self.assertEqual(rec["status"], "skipped_no_reads", (wl, tool))
+                self.assertEqual(rec["parity"]["check_type"], "real", (wl, tool))
+                self.assertIs(rec["parity"]["self_check"], False, (wl, tool))
+
+            # _cohort_has_reads edge cases: empty genomes, generate_reads=False with files on disk,
+            # missing reads_r2 key, and absent read files on disk.
+            self.assertFalse(runners._cohort_has_reads({"spec": {"generate_reads": True}, "genomes": []}, cdir))
+            cdir_rd = root / "cohort_with_reads"
+            m_rd = self._make_cohort(
+                cdir_rd, n_genomes=2, k=15, core_len=180, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=60, n_plasmids=0,
+                read_coverage=6.0, read_length=50, insert_size=90,
+            )
+            self.assertTrue(runners._cohort_has_reads(m_rd, cdir_rd))
+            m_flag_false = {**m_rd, "spec": {**m_rd["spec"], "generate_reads": False}}
+            self.assertFalse(runners._cohort_has_reads(m_flag_false, cdir_rd))
+            m_missing_r1 = {
+                **m_rd,
+                "genomes": [{k: v for k, v in m_rd["genomes"][0].items() if k != "reads_r1"}, *m_rd["genomes"][1:]],
+            }
+            self.assertFalse(runners._cohort_has_reads(m_missing_r1, cdir_rd))
+            m_missing_r2 = {
+                **m_rd,
+                "genomes": [{k: v for k, v in m_rd["genomes"][0].items() if k != "reads_r2"}, *m_rd["genomes"][1:]],
+            }
+            self.assertFalse(runners._cohort_has_reads(m_missing_r2, cdir_rd))
+            r1_file = cdir_rd / m_rd["genomes"][0]["reads_r1"]
+            r1_bytes = r1_file.read_bytes()
+            r1_file.unlink()
+            self.assertFalse(runners._cohort_has_reads(m_rd, cdir_rd))
+            r1_file.write_bytes(r1_bytes)
+            (cdir_rd / m_rd["genomes"][0]["reads_r2"]).unlink()
+            self.assertFalse(runners._cohort_has_reads(m_rd, cdir_rd))
+            plan_t2 = runners.build_command_plan("kmc3", "T2", cdir_rd, root / "w_del_r2", k=15, cohort_manifest=m_rd)
+            rec_del = runners.execute_case(plan_t2, m_rd, cdir_rd, mode="mock")
+            self.assertEqual(rec_del["status"], "skipped_no_reads")
 
 
 if __name__ == "__main__":

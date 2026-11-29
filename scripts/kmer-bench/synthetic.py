@@ -431,5 +431,5 @@ def generate_cohort(out_dir: pathlib.Path, spec: Optional[CohortSpec] = None) ->
         "genomes": genome_records,
     }
     manifest_path = out_dir / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
     return manifest

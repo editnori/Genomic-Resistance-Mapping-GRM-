@@ -129,7 +129,7 @@ def _cmd_verify_parity(args: argparse.Namespace) -> int:
     else:
         raise ValueError(f"unsupported parity mode: {args.mode!r}")
 
-    text = json.dumps(result, indent=2, sort_keys=True) + "\n"
+    text = json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n"
     if args.json_out:
         out_path = pathlib.Path(args.json_out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -185,7 +185,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
         "format": "grm-kmer-bench-plan-v1",
         "cases": [asdict(p) for p in plans],
     }
-    text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    text = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
     if args.json_out:
         out_path = pathlib.Path(args.json_out)
         out_path.parent.mkdir(parents=True, exist_ok=True)

@@ -9,6 +9,7 @@ import gzip
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import pathlib
 import re
@@ -154,8 +155,9 @@ BVBRC_CONTEXT_SHORT = re.compile(
 BVBRC_PATH_SHORT = re.compile(
     r"(?:^|[\s\"'(=/\\])([1-9]\d{0,6}\.[1-9]\d{0,6})(?=(?:\.(?:fna|fa|fasta|fastq|fq|kset|gz|tsv|json)\b|_[A-Za-z0-9]))"
 )
-ASSEMBLY_ACC_RE = re.compile(r"(?<![A-Za-z0-9_])GC[AF]_\d+(?:\.\d+)?(?![A-Za-z0-9_])")
-RUN_ACC_RE = re.compile(r"(?<![A-Za-z0-9_])[SED]RR\d{5,}(?![A-Za-z0-9_])")
+# Synthetic Z-series prefixes (GCZ_, ZRR) let tests cover all four accession tags off real registries.
+ASSEMBLY_ACC_RE = re.compile(r"(?<![A-Za-z0-9_])GC[AFZ]_\d+(?:\.\d+)?(?![A-Za-z0-9_])")
+RUN_ACC_RE = re.compile(r"(?<![A-Za-z0-9_])[SEDZ]RR\d{5,}(?![A-Za-z0-9_])")
 BIOSAMPLE_RE = re.compile(r"(?<![A-Za-z0-9_])SAM[NED][A-Z]?\d{5,}(?![A-Za-z0-9_])")
 BIOPROJECT_RE = re.compile(r"(?<![A-Za-z0-9_])PRJ[NED][A-Z]\d{4,}(?![A-Za-z0-9_])")
 
@@ -440,18 +442,52 @@ class TimeMetrics:
     fs_outputs: Optional[int] = None
 
 
+# Upper bounds enforced by parse_gnu_time_v so damaged step.time files fail closed.
+MAX_TIME_SECONDS = 1_000_000.0
+MAX_RSS_KB = 10**12
+MAX_EXIT_STATUS = 255
+MAX_CPU_PERCENT = 1_000_000.0
+MAX_PAGE_FAULTS = 10**15
+MAX_IO_OPS = 10**15
+
+
+def _parse_float_metric(name: str, raw: str, ceiling: float) -> float:
+    val = float(raw.strip())
+    if not math.isfinite(val):
+        raise ValueError(f"{name} must be finite: {val!r}")
+    if math.copysign(1.0, val) < 0.0:
+        raise ValueError(f"{name} must be non-negative: {val!r}")
+    if val > ceiling:
+        raise ValueError(f"{name} exceeds bound {ceiling}: {val!r}")
+    return val
+
+
+def _parse_int_metric(name: str, raw: str, ceiling: int) -> int:
+    token = raw.strip()
+    if token.startswith("-"):
+        raise ValueError(f"{name} must be non-negative: {token!r}")
+    val = int(token)
+    if val > ceiling:
+        raise ValueError(f"{name} exceeds bound {ceiling}: {val!r}")
+    return val
+
+
 def _parse_elapsed_seconds(raw: str) -> float:
     parts = raw.strip().split(":")
     if len(parts) == 2:
-        minutes = int(parts[0])
-        seconds = float(parts[1])
-        return minutes * 60.0 + seconds
-    if len(parts) == 3:
-        hours = int(parts[0])
-        minutes = int(parts[1])
-        seconds = float(parts[2])
-        return hours * 3600.0 + minutes * 60.0 + seconds
-    raise ValueError(f"unrecognized elapsed time format: {raw!r}")
+        minutes = _parse_int_metric("elapsed_minutes", parts[0], int(MAX_TIME_SECONDS))
+        seconds = _parse_float_metric("elapsed_seconds", parts[1], MAX_TIME_SECONDS)
+        total = minutes * 60.0 + seconds
+    elif len(parts) == 3:
+        hours = _parse_int_metric("elapsed_hours", parts[0], int(MAX_TIME_SECONDS))
+        minutes = _parse_int_metric("elapsed_minutes", parts[1], int(MAX_TIME_SECONDS))
+        seconds = _parse_float_metric("elapsed_seconds", parts[2], MAX_TIME_SECONDS)
+        total = hours * 3600.0 + minutes * 60.0 + seconds
+    else:
+        raise ValueError(f"unrecognized elapsed time format: {raw!r}")
+    if total > MAX_TIME_SECONDS:
+        raise ValueError(f"wall_seconds exceeds bound {MAX_TIME_SECONDS}: {total!r}")
+    return total
 
 
 def parse_gnu_time_v(text: str) -> TimeMetrics:
@@ -470,30 +506,30 @@ def parse_gnu_time_v(text: str) -> TimeMetrics:
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if line.startswith("User time (seconds):"):
-            user_s = float(line.split(":", 1)[1].strip())
+            user_s = _parse_float_metric("user_seconds", line.split(":", 1)[1], MAX_TIME_SECONDS)
         elif line.startswith("System time (seconds):"):
-            sys_s = float(line.split(":", 1)[1].strip())
+            sys_s = _parse_float_metric("sys_seconds", line.split(":", 1)[1], MAX_TIME_SECONDS)
         elif line.startswith("Elapsed (wall clock) time"):
             idx = line.rfind("):")
             if idx < 0:
                 raise ValueError(f"malformed elapsed line: {line!r}")
             wall_s = _parse_elapsed_seconds(line[idx + 2 :].strip())
         elif line.startswith("Maximum resident set size (kbytes):"):
-            max_rss_kb = int(line.split(":", 1)[1].strip())
+            max_rss_kb = _parse_int_metric("max_rss_kb", line.split(":", 1)[1], MAX_RSS_KB)
         elif line.startswith("Exit status:"):
-            exit_status = int(line.split(":", 1)[1].strip())
+            exit_status = _parse_int_metric("exit_status", line.split(":", 1)[1], MAX_EXIT_STATUS)
         elif line.startswith("Percent of CPU this job got:"):
             val = line.split(":", 1)[1].strip().rstrip("%")
             if val and val != "?":
-                cpu_pct = float(val)
+                cpu_pct = _parse_float_metric("cpu_percent", val, MAX_CPU_PERCENT)
         elif line.startswith("Minor (reclaiming a frame) page faults:"):
-            minor_pf = int(line.split(":", 1)[1].strip())
+            minor_pf = _parse_int_metric("minor_page_faults", line.split(":", 1)[1], MAX_PAGE_FAULTS)
         elif line.startswith("Major (requiring I/O) page faults:"):
-            major_pf = int(line.split(":", 1)[1].strip())
+            major_pf = _parse_int_metric("major_page_faults", line.split(":", 1)[1], MAX_PAGE_FAULTS)
         elif line.startswith("File system inputs:"):
-            fs_in = int(line.split(":", 1)[1].strip())
+            fs_in = _parse_int_metric("fs_inputs", line.split(":", 1)[1], MAX_IO_OPS)
         elif line.startswith("File system outputs:"):
-            fs_out = int(line.split(":", 1)[1].strip())
+            fs_out = _parse_int_metric("fs_outputs", line.split(":", 1)[1], MAX_IO_OPS)
 
     missing = [
         name
@@ -1209,6 +1245,23 @@ def _display_commands(
     return out
 
 
+def _cohort_has_reads(cohort_manifest: Mapping[str, Any], cohort_dir: pathlib.Path) -> bool:
+    """Returns True when the cohort declares and contains paired FASTQ files for every genome."""
+    if cohort_manifest.get("spec", {}).get("generate_reads") is False:
+        return False
+    genomes = cohort_manifest.get("genomes") or []
+    if not genomes:
+        return False
+    for g in genomes:
+        r1 = g.get("reads_r1")
+        r2 = g.get("reads_r2")
+        if not r1 or not r2:
+            return False
+        if not (cohort_dir / r1).is_file() or not (cohort_dir / r2).is_file():
+            return False
+    return True
+
+
 def _reference_kmer_count(
     plan: CommandPlan,
     cohort_manifest: Mapping[str, Any],
@@ -1232,9 +1285,9 @@ def _reference_kmer_count(
         return parity.count_file((cohort_dir / genomes[0]["fasta"]).resolve(), k=plan.k, min_abundance=1).distinct_kept
 
     if plan.workload == "T2":
-        if "reads_truth" not in genomes[0]:
+        if not _cohort_has_reads(cohort_manifest, cohort_dir):
             return 0
-        if plan.k == manifest_k and plan.min_abundance == 2:
+        if "reads_truth" in genomes[0] and plan.k == manifest_k and plan.min_abundance == 2:
             return int(genomes[0]["reads_truth"]["distinct_kmers_min2"])
         return parity.count_files(
             [(cohort_dir / genomes[0]["reads_r1"]).resolve(), (cohort_dir / genomes[0]["reads_r2"]).resolve()],
@@ -1256,6 +1309,8 @@ def _reference_kmer_count(
             union_kmers.update(parity.count_file((cohort_dir / g["fasta"]).resolve(), k=plan.k, min_abundance=1).counts)
         return len(union_kmers)
 
+    if not _cohort_has_reads(cohort_manifest, cohort_dir):
+        return 0
     if plan.k == manifest_k and plan.min_abundance == 2 and plan.min_support == manifest_support:
         return int(cohort_manifest["cohort_truth"].get("reads_matrix_min2", {}).get("kmers_kept", 0))
     sets = [
@@ -2084,19 +2139,48 @@ def execute_case(
         base_record["status"] = "dry_run" if plan.comparable else "not_comparable"
         return base_record
 
+    if mode == "mock" and not plan.comparable:
+        base_record["status"] = "not_comparable"
+        base_record["notes"] = plan.not_comparable_reason or plan.notes
+        base_record["parity"] = {
+            "kind": "not_comparable",
+            "check_type": record_mode,
+            "self_check": True,
+            "ok": None,
+            "checked": False,
+            "reason": plan.not_comparable_reason,
+        }
+        return base_record
+
+    # Real execution mode: skip non-executable not_comparable plans (e.g. grm T2/T5 or grm T4 off k=31).
+    if mode == "real" and not plan.executable:
+        base_record["status"] = "not_comparable"
+        base_record["notes"] = plan.not_comparable_reason or plan.notes
+        base_record["parity"] = {
+            "kind": "not_comparable",
+            "check_type": record_mode,
+            "self_check": False,
+            "ok": None,
+            "checked": False,
+            "reason": plan.not_comparable_reason,
+        }
+        return base_record
+
+    if plan.workload in ("T2", "T5") and not _cohort_has_reads(cohort_manifest, cohort_abs):
+        reason = f"cohort manifest has no paired reads for {plan.workload}"
+        base_record["status"] = "skipped_no_reads"
+        base_record["notes"] = reason
+        base_record["parity"] = {
+            "kind": "no_reads",
+            "check_type": record_mode,
+            "self_check": mode == "mock",
+            "ok": None,
+            "checked": False,
+            "reason": reason,
+        }
+        return base_record
+
     if mode == "mock":
-        if not plan.comparable:
-            base_record["status"] = "not_comparable"
-            base_record["notes"] = plan.not_comparable_reason or plan.notes
-            base_record["parity"] = {
-                "kind": "not_comparable",
-                "check_type": record_mode,
-                "self_check": True,
-                "ok": None,
-                "checked": False,
-                "reason": plan.not_comparable_reason,
-            }
-            return base_record
         timing = _mock_timing(plan.tool, plan.workload, ref_kmers, plan.threads)
         # Self-check only: both sides come from parity.py, not an external tool binary (C3).
         parity_result = _run_mock_self_check(plan, cohort_manifest, cohort_abs, inject_fault=inject_fault)
@@ -2111,20 +2195,6 @@ def execute_case(
         base_record["notes"] = (
             f"[mock_self_check: synthetic placeholder timings/sizes; self-check only] {plan.notes}"
         )
-        return base_record
-
-    # Real execution mode: skip non-executable not_comparable plans (e.g. grm T2/T5 or grm T4 off k=31).
-    if not plan.executable:
-        base_record["status"] = "not_comparable"
-        base_record["notes"] = plan.not_comparable_reason or plan.notes
-        base_record["parity"] = {
-            "kind": "not_comparable",
-            "check_type": record_mode,
-            "self_check": False,
-            "ok": None,
-            "checked": False,
-            "reason": plan.not_comparable_reason,
-        }
         return base_record
 
     if not prov.installed:
@@ -2631,7 +2701,7 @@ def write_bench_outputs(
 ) -> Tuple[pathlib.Path, pathlib.Path]:
     out_dir = pathlib.Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    json_text = json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    json_text = json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False, allow_nan=False) + "\n"
     tsv_text = render_summary_tsv(
         report["results"],
         include_mock=True,
