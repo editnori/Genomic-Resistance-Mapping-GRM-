@@ -66,8 +66,10 @@ pub enum KcountCommand {
         /// (`.grk`, `.ktab`, or `.kset`).
         #[arg(long)]
         out: PathBuf,
-        /// Target conversion direction (`to-gr`, `to-ktab`, or `to-v1`;
-        /// inferred from source format and `--out` extension when omitted).
+        /// Target conversion direction (`to-gr`, `to-ktab`, or `to-v1`). When
+        /// omitted: from `.kset` v1, selects `to-ktab` for a `.ktab` `--out`
+        /// extension and `to-gr` otherwise; from `.grk` or `.ktab`, defaults
+        /// to `to-v1`.
         #[arg(long, value_enum)]
         direction: Option<ConvertDirectionArg>,
         /// Sample name written into the output header (defaults to `"sample"`
@@ -346,6 +348,10 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
         (meta, Some(reader))
     };
 
+    let file_bytes = reader
+        .as_ref()
+        .and_then(|r| r.file_len())
+        .unwrap_or(file_bytes);
     let fmt_str = match meta.format {
         TableFormat::KsetV1 => "kset-v1 (GRMKSET1)",
         TableFormat::GrKset => "gr-kset (GRMKGR1)",
