@@ -4,6 +4,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import pathlib
 import tempfile
 import unittest
 from fractions import Fraction
@@ -54,23 +55,41 @@ def score_row(
     nll_exact=None,
     nll_atmost=None,
     nll_above=None,
-    unavailable="",
+    unavailable="no",
     folds_undefined=0,
-    category=(100, 140),
-    very_major=(5, 40),
-    major=(4, 100),
+    category=None,
+    very_major=None,
+    major=None,
+    antibiotic=None,
 ):
-    blank = bool(unavailable)
+    unavail = unavailable == "yes"
     is_prob = arm in compare.PROBABILISTIC_ARMS
     ea_c, ea_n = ea
     am_c, am_n = atmost
     ab_c, ab_n = above
     all_c, all_n = ea_c + am_c + ab_c, ea_n + am_n + ab_n
 
+    if very_major is None and major is None:
+        if all_n >= 20:
+            vm_n = max(10, min(40, all_n // 3))
+            m_n = all_n - vm_n
+            vm_c = min(5, vm_n)
+            m_c = min(4, m_n)
+            very_major = (vm_c, vm_n)
+            major = (m_c, m_n)
+        else:
+            very_major = (0, 0)
+            major = (0, all_n)
+    if category is None:
+        vm_c, vm_n = very_major
+        m_c, m_n = major
+        cat_c = (vm_n - vm_c) + (m_n - m_c)
+        category = (cat_c, all_n)
+
     row = {
         "dataset": dataset,
         "species_slug": slug,
-        "antibiotic": "drug " + dataset.split("__")[1],
+        "antibiotic": ("drug " + dataset.split("__")[1]) if antibiotic is None else antibiotic,
         "split": split,
         "plan": plan(split, seed),
         "seed": seed,
@@ -93,24 +112,19 @@ def score_row(
         ("very_major", "very_major_rate", very_major),
         ("major", "major_rate", major),
     ]:
-        row[f"{prefix}_count"] = "" if blank else c
+        hide = unavail or n < compare.MIN_FIGURE_N
+        row[f"{prefix}_count"] = "" if hide else c
         row[f"{prefix}_n"] = n
-        row[rate_col] = "" if blank or n == 0 else f"{c / n:.6f}"
+        row[rate_col] = "" if hide else f"{c / n:.6f}"
 
     if not is_prob:
-        for col in (
-            "interval_nll", "interval_nll_n",
-            "interval_nll_exact", "interval_nll_exact_n",
-            "interval_nll_atmost", "interval_nll_atmost_n",
-            "interval_nll_above", "interval_nll_above_n",
-        ):
+        for col in compare.NLL_COLS:
             row[col] = ""
     else:
         base_nll = 1.0 if nll is None else nll
         ne = base_nll if nll_exact is None else nll_exact
         nam = (base_nll * 0.5) if nll_atmost is None else nll_atmost
         nab = (base_nll * 0.7) if nll_above is None else nll_above
-        # Weighted total when caller didn't override nll explicitly
         if nll is None and all_n > 0:
             ntot = (ne * ea_n + nam * am_n + nab * ab_n) / all_n
         else:
@@ -119,10 +133,10 @@ def score_row(
         row["interval_nll_exact_n"] = ea_n
         row["interval_nll_atmost_n"] = am_n
         row["interval_nll_above_n"] = ab_n
-        row["interval_nll"] = "" if blank or all_n == 0 else f"{ntot:.9f}"
-        row["interval_nll_exact"] = "" if blank or ea_n == 0 else f"{ne:.9f}"
-        row["interval_nll_atmost"] = "" if blank or am_n == 0 else f"{nam:.9f}"
-        row["interval_nll_above"] = "" if blank or ab_n == 0 else f"{nab:.9f}"
+        row["interval_nll"] = "" if (unavail or all_n < compare.MIN_FIGURE_N) else f"{ntot:.9f}"
+        row["interval_nll_exact"] = "" if (unavail or ea_n < compare.MIN_FIGURE_N) else f"{ne:.9f}"
+        row["interval_nll_atmost"] = "" if (unavail or am_n < compare.MIN_FIGURE_N) else f"{nam:.9f}"
+        row["interval_nll_above"] = "" if (unavail or ab_n < compare.MIN_FIGURE_N) else f"{nab:.9f}"
     return row
 
 
@@ -147,7 +161,8 @@ def write_species(
             arms_str = draw_arms if seed in compare.DRAW_SEEDS else "released"
             arm_list = ["median"] + (draw_arm_list if seed in compare.DRAW_SEEDS else ["released"])
             file = f"{split}/{dataset}.{plan(split, seed)}.mic.json"
-            expect.append([dataset, slug, split, plan(split, seed), seed, arms_str, file])
+            ab = "drug " + dataset.split("__")[1]
+            expect.append([dataset, slug, ab, split, plan(split, seed), seed, arms_str, file])
             ok = "no" if check_not_ok == (dataset, split, seed) else "yes"
             checks.append([
                 dataset, split, plan(split, seed), seed, file,
@@ -225,6 +240,25 @@ def find_row(files, fname, split, pair_id):
     return next(r for r in rows if r["split"] == split and r["pair"] == pair_id)
 
 
+def run_mutated_files(sets, mutate_fn, *, suite="all", draw_arms=ALL_DRAW_ARMS, include_twin=True):
+    """Write one synthetic species, let mutate_fn edit files on disk, run compare.main."""
+    with tempfile.TemporaryDirectory() as tmp:
+        sdir = write_species(
+            os.path.join(tmp, "in"),
+            "synthia_a",
+            sets,
+            draw_arms=draw_arms,
+            include_twin=include_twin,
+        )
+        mutate_fn(os.path.dirname(sdir), sdir)
+        out = os.path.join(tmp, "out")
+        so, se = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+            code = compare.main(["--out", out, "--suite", suite, sdir])
+        files = os.listdir(out) if os.path.isdir(out) else []
+        return code, so.getvalue(), se.getvalue(), files
+
+
 class SchemaParity(unittest.TestCase):
     def test_columns_match_score_py_exactly(self):
         self.assertEqual(compare.EXPECT_COLUMNS, score.EXPECT_COLUMNS)
@@ -234,14 +268,12 @@ class SchemaParity(unittest.TestCase):
 
 class BoundariesAndFractions(unittest.TestCase):
     def test_exact_002_and_0020001_boundaries(self):
-        # Use denominator 1_000_000 so +0.020001 is exact Fraction(20001, 1000000).
-        # Also verify the classic IEEE float trap 0.51 - 0.49 > 0.02 stays "same".
         self.assertGreater(0.51 - 0.49, 0.02)
         sets = {
-            ("synthia_a__d1", "lineage"): arm_table({"released": 490000, "grouped-holdout": 510000}, denom=1000000),  # +0.02 exact -> same
-            ("synthia_a__d2", "lineage"): arm_table({"released": 490000, "grouped-holdout": 510001}, denom=1000000),  # +0.020001 -> better
-            ("synthia_a__d3", "lineage"): arm_table({"released": 490000, "grouped-holdout": 470000}, denom=1000000),  # -0.02 exact -> same
-            ("synthia_a__d4", "lineage"): arm_table({"released": 490000, "grouped-holdout": 469999}, denom=1000000),  # -0.020001 -> worse
+            ("synthia_a__d1", "lineage"): arm_table({"released": 490000, "grouped-holdout": 510000}, denom=1000000),
+            ("synthia_a__d2", "lineage"): arm_table({"released": 490000, "grouped-holdout": 510001}, denom=1000000),
+            ("synthia_a__d3", "lineage"): arm_table({"released": 490000, "grouped-holdout": 470000}, denom=1000000),
+            ("synthia_a__d4", "lineage"): arm_table({"released": 490000, "grouped-holdout": 469999}, denom=1000000),
         }
         code, _, _, files = run([("synthia_a", sets, {"draw_arms": STAGE1_DRAW_ARMS})], "stage1")
         self.assertEqual(code, 0)
@@ -258,48 +290,48 @@ class BoundariesAndFractions(unittest.TestCase):
 
 
 class SuitesHolmAndSeededCI(unittest.TestCase):
-    def test_stage1_stage2_and_all_suites_holm_and_retrospective_label(self):
-        # 6 datasets across 2 species on lineage, 2 on study.
+    def test_stage1_stage2_and_all_suites_one_deciding_holm_family_and_scope_label(self):
         def mk(idx):
             return arm_table(
                 {
                     "median": 40,
                     "released": 50,
                     "twin": 50,
-                    "grouped-holdout": 55,       # C1: +0.05 better (6/6)
-                    "censored-screen": 59,       # C2: +0.04 better (6/6)
-                    "aft": 64 if idx < 5 else 59,  # C3: +0.05 on 5/6, 0 on 1
-                    "aft-amr": 70,               # C5: +0.06/+0.11 better (6/6)
-                    "linear-aft-amr": 66,        # C6: -0.04 worse (0 better, 6 worse)
-                    "amr-plus-k31-resid": 74 if idx < 4 else 70,  # C7: +0.04 on 4/6
+                    "grouped-holdout": 55,
+                    "censored-screen": 59,
+                    "aft": 64 if idx < 5 else 59,
+                    "aft-amr": 70,
+                    "linear-aft-amr": 66,
+                    "amr-plus-k31-resid": 74 if idx < 4 else 70,
                 },
                 nll_map={
                     "aft": 1.20,
-                    "aft-amr": 0.90,             # C5 nll_reduction = 1.20 - 0.90 = +0.30 (improved)
-                    "linear-aft-amr": 1.05,      # C6 nll_reduction = 0.90 - 1.05 = -0.15 (worsened)
-                    "amr-plus-k31-resid": 0.85 if idx < 4 else 0.90,  # C7: 4 improved, 2 tied
+                    "aft-amr": 0.90,
+                    "linear-aft-amr": 1.05,
+                    "amr-plus-k31-resid": 0.85 if idx < 4 else 0.90,
                 },
             )
 
-        sp1 = {
-            (f"synthia_a__d{i}", "lineage"): mk(i) for i in range(3)
-        }
+        sp1 = {(f"synthia_a__d{i}", "lineage"): mk(i) for i in range(3)}
         sp1[("synthia_a__d0", "study")] = mk(0)
-        sp2 = {
-            (f"synthia_b__d{i}", "lineage"): mk(i + 3) for i in range(3)
-        }
+        sp2 = {(f"synthia_b__d{i}", "lineage"): mk(i + 3) for i in range(3)}
         sp2[("synthia_b__d0", "study")] = mk(3)
 
-        # Stage 1
+        # Stage 1: diagnostic subset — no deciding Holm p-value (Finding 5).
         code1, out1, _, files1 = run([("synthia_a", sp1, {}), ("synthia_b", sp2, {})], "stage1")
         self.assertEqual(code1, 0)
         _, p1_rows = tsv(files1["pairs.tsv"])
-        self.assertEqual([r["pair"] for r in p1_rows if r["split"] == "lineage"], ["C0", "C1", "C2", "C3", "C4"])
+        lin1 = [r for r in p1_rows if r["split"] == "lineage"]
+        self.assertEqual([r["pair"] for r in lin1], ["C0", "C1", "C2", "C3", "C4"])
+        for r in lin1:
+            self.assertEqual((r["holm_p"], r["holm_below_0.05"], r["decides"]),
+                             ("", "", "no, stage subset"))
         _, nll1_rows = tsv(files1["nll_pairs.tsv"])
-        self.assertEqual(nll1_rows, [])  # No stage1 contrast has probabilistic arms on both sides
-        self.assertIn("retrospective internal splits, not external validation", out1)
+        self.assertEqual(nll1_rows, [])
+        # Finding 51 + Fault 99: exact retrospective scope and research-use wording.
+        self.assertIn("a retrospective split inside one database, for research use, not external validation", out1)
 
-        # Stage 2 on a Stage 2-only run (seeds 42-44 only, no twin!)
+        # Stage 2 on a Stage 2-only run (seeds 42-44 only, no twin!): no deciding Holm p-value.
         code2, _, _, files2 = run(
             [
                 ("synthia_a", sp1, {"draw_arms": STAGE2_DRAW_ARMS, "include_twin": False}),
@@ -309,12 +341,14 @@ class SuitesHolmAndSeededCI(unittest.TestCase):
         )
         self.assertEqual(code2, 0)
         _, p2_rows = tsv(files2["pairs.tsv"])
-        self.assertEqual([r["pair"] for r in p2_rows if r["split"] == "lineage"], ["C5", "C6", "C7"])
-        # Study split has empty holm_p and decides nothing
+        lin2 = [r for r in p2_rows if r["split"] == "lineage"]
+        self.assertEqual([r["pair"] for r in lin2], ["C5", "C6", "C7"])
+        for r in lin2:
+            self.assertEqual((r["holm_p"], r["holm_below_0.05"], r["decides"]),
+                             ("", "", "no, stage subset"))
         study_c5 = find_row(files2, "pairs.tsv", "study", "C5")
         self.assertEqual((study_c5["holm_p"], study_c5["decides"]), ("", "no, shown beside"))
 
-        # Check secondary nll_pairs.tsv sign convention: lower NLL = positive nll_reduction!
         nll_c5 = find_row(files2, "nll_pairs.tsv", "lineage", "C5")
         nll_c6 = find_row(files2, "nll_pairs.tsv", "lineage", "C6")
         nll_c7 = find_row(files2, "nll_pairs.tsv", "lineage", "C7")
@@ -326,17 +360,28 @@ class SuitesHolmAndSeededCI(unittest.TestCase):
         self.assertEqual((nll_c7["improved"], nll_c7["tied"], nll_c7["worsened"]), ("4", "2", "0"))
         self.assertEqual(nll_c7["seed_string"], "micaft-20261128|stage2|lineage|C7|interval_nll")
 
-        # All suite: C0..C7 in ONE 8-contrast Holm family on lineage!
+        # All suite: the ONE deciding Holm family is C0..C7 on lineage at constant level 0.05!
         code_all, _, _, files_all = run([("synthia_a", sp1, {}), ("synthia_b", sp2, {})], "all")
         self.assertEqual(code_all, 0)
         _, pall_rows = tsv(files_all["pairs.tsv"])
         lin_all = [r for r in pall_rows if r["split"] == "lineage"]
+        stu_all = [r for r in pall_rows if r["split"] == "study"]
         self.assertEqual([r["pair"] for r in lin_all], ["C0", "C1", "C2", "C3", "C4", "C5", "C6", "C7"])
-        # Verify Holm adjustment manually on the 8 raw sign_p values
         raw_ps = [compare.sign_p(int(r["better"]), int(r["worse"])) for r in lin_all]
         want_holm = [compare.p6(p) for p in compare.holm(raw_ps)]
         self.assertEqual([r["holm_p"] for r in lin_all], want_holm)
-        # Reproducibility: running again gives identical pairs.tsv and nll_pairs.tsv byte for byte.
+        self.assertEqual({r["decides"] for r in lin_all}, {"Holm family (C0-C7, 0.05)"})
+        for r in stu_all:
+            self.assertEqual((r["holm_p"], r["holm_below_0.05"], r["decides"]),
+                             ("", "", "no, shown beside"))
+
+        # Constant 0.05 level: no CLI flag to override alpha.
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                compare.main(["--out", "unused", "--suite", "all", "--alpha", "0.10", "unused_dir"])
+        self.assertEqual(cm.exception.code, 2)
+
+        # Deterministic reproducibility byte-for-byte.
         code_all2, _, _, files_all2 = run([("synthia_a", sp1, {}), ("synthia_b", sp2, {})], "all")
         self.assertEqual(code_all2, 0)
         self.assertEqual(files_all["pairs.tsv"], files_all2["pairs.tsv"])
@@ -356,7 +401,6 @@ class SuitesHolmAndSeededCI(unittest.TestCase):
 
     def test_holm_step_down_ordering(self):
         ps = [Fraction(1, 100), Fraction(4, 100), Fraction(3, 100), Fraction(2, 100)]
-        # Sorted: p0=0.01 (*4=0.04), p3=0.02 (*3=0.06), p2=0.03 (*2=0.06), p1=0.04 (*1=0.04 -> max 0.06)
         self.assertEqual(
             compare.holm(ps),
             [Fraction(4, 100), Fraction(6, 100), Fraction(6, 100), Fraction(6, 100)],
@@ -372,7 +416,6 @@ class CensorSummaryAndLeftOut(unittest.TestCase):
             }
 
         def d2(seed, arm):
-            # Zero Above rows on d2: tests clean exclusion from Above while keeping Exact & AtMost.
             return {
                 "ea": (30, 50), "atmost": (8, 10), "above": (0, 0),
                 "nll_exact": 1.20, "nll_atmost": 0.50, "nll_above": 0.0,
@@ -387,10 +430,6 @@ class CensorSummaryAndLeftOut(unittest.TestCase):
         _, crows = tsv(files["censor_summary.tsv"])
         by_key = {(r["split"], r["arm"], r["censor"]): r for r in crows}
 
-        # Exact for aft: d1 = 0.80 (300 rows across 3 draws, 240 agree, NLL 0.60),
-        #                d2 = 0.60 (150 rows across 3 draws, 90 agree, NLL 1.20).
-        # Median EA = 0.70, pooled EA = 330/450 = 0.733333.
-        # Median NLL = 0.90, weighted pooled NLL = (0.60*300 + 1.20*150)/450 = 360/450 = 0.800000.
         ex = by_key[("lineage", "aft", "Exact")]
         self.assertEqual(ex["ea_defined"], "2")
         self.assertEqual(ex["ea_median"], "0.700000")
@@ -401,32 +440,33 @@ class CensorSummaryAndLeftOut(unittest.TestCase):
         self.assertEqual(ex["nll_pooled"], "0.800000")
         self.assertEqual(ex["nll_pooled_n"], "450")
 
-        # Above for aft: only d1 defined (1 of 2 datasets).
         ab = by_key[("lineage", "aft", "Above")]
         self.assertEqual(ab["ea_defined"], "1")
         self.assertEqual((ab["ea_pooled_count"], ab["ea_pooled_n"]), ("36", "60"))
         self.assertEqual(ab["nll_defined"], "1")
         self.assertEqual(ab["nll_pooled"], "0.400000")
 
-    def test_partial_seed_unavailable_or_row_mismatch_logs_left_out_without_imputing(self):
+    def test_partial_seed_unavailable_and_small_n_stratum_log_left_out_without_imputing(self):
         base = arm_table({"aft": 60, "aft-amr": 70, "linear-aft-amr": 68, "amr-plus-k31-resid": 72},
                          nll_map={"aft": 1.0, "aft-amr": 0.8, "linear-aft-amr": 0.85, "amr-plus-k31-resid": 0.78})
 
         def partial_unavail(seed, arm):
             kw = base(seed, arm)
             if (seed, arm) == ("43", "amr-plus-k31-resid"):
-                kw["unavailable"] = "fold 1 failed"
+                kw["unavailable"] = "yes"
             return kw
 
-        def mismatched_rows(seed, arm):
+        def small_exact_stratum(seed, arm):
             kw = base(seed, arm)
-            if (seed, arm) == ("44", "linear-aft-amr"):
-                kw["ea"] = (68, 99)  # differs from aft-amr's 100 test rows at seed 44!
+            # Only 5 Exact rows (< 10 floor) while AtMost/Above are >= 10 -> ea_exact blanked -> left out.
+            kw["ea"] = (3, 5)
+            kw["atmost"] = (16, 20)
+            kw["above"] = (14, 20)
             return kw
 
         sets = {
             ("synthia_a__d1", "lineage"): partial_unavail,
-            ("synthia_a__d2", "lineage"): mismatched_rows,
+            ("synthia_a__d2", "lineage"): small_exact_stratum,
             ("synthia_a__d3", "lineage"): base,
         }
         code, _, _, files = run(
@@ -434,20 +474,15 @@ class CensorSummaryAndLeftOut(unittest.TestCase):
             "stage2",
         )
         self.assertEqual(code, 0)
-        # C5 (aft-amr - aft) has all 3 compared
-        self.assertEqual(find_row(files, "pairs.tsv", "lineage", "C5")["compared"], "3")
-        # C6 excludes d2 (mismatched test rows at seed 44)
-        self.assertEqual((find_row(files, "pairs.tsv", "lineage", "C6")["compared"],
-                          find_row(files, "pairs.tsv", "lineage", "C6")["left_out"]), ("2", "1"))
-        # C7 excludes d1 (unavailable at seed 43)
+        self.assertEqual((find_row(files, "pairs.tsv", "lineage", "C5")["compared"],
+                          find_row(files, "pairs.tsv", "lineage", "C5")["left_out"]), ("2", "1"))
         self.assertEqual((find_row(files, "pairs.tsv", "lineage", "C7")["compared"],
-                          find_row(files, "pairs.tsv", "lineage", "C7")["left_out"]), ("2", "1"))
+                          find_row(files, "pairs.tsv", "lineage", "C7")["left_out"]), ("1", "2"))
         _, lrows = tsv(files["left_out.tsv"])
         reasons = {(r["pair"], r["metric"], r["dataset"]): r["reason"] for r in lrows}
         self.assertIn("unavailable at seed 43", reasons[("C7", "ea_exact", "synthia_a__d1")])
         self.assertIn("unavailable at seed 43", reasons[("C7", "interval_nll", "synthia_a__d1")])
-        self.assertIn("test rows differ", reasons[("C6", "ea_exact", "synthia_a__d2")])
-        self.assertIn("test rows differ", reasons[("C6", "interval_nll", "synthia_a__d2")])
+        self.assertIn("fewer than 10 genomes", reasons[("C5", "ea_exact", "synthia_a__d2")])
 
 
 class FailClosedStops(unittest.TestCase):
@@ -491,32 +526,86 @@ class FailClosedStops(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("exists", se.getvalue())
 
-    def test_corrupted_scores_fail_closed_with_stop_instead_of_left_out(self):
-        # Verify every corrupted numeric/blank score row raises Stop (exit 2, writes nothing),
-        # while legitimate folds_without_breakpoint > 0 blank category counts still succeed.
-        def run_mutated(mutate, suite="stage2"):
-            with tempfile.TemporaryDirectory() as tmp:
-                sdir = write_species(
-                    os.path.join(tmp, "in"),
-                    "synthia_a",
-                    self._sets(),
-                    draw_arms=STAGE2_DRAW_ARMS,
-                    include_twin=False,
-                )
+    def test_finding3_invalid_utf8_files_stop_cleanly_without_traceback(self):
+        for target_rel in ("expect.tsv", os.path.join("score", "checks.tsv"), os.path.join("score", "scores.tsv")):
+            code, out_s, err_s, files = run_mutated_files(
+                self._sets(),
+                lambda top, sdir, rel=target_rel: pathlib.Path(top, rel).write_bytes(b"\xff\xfe\x00"),
+                suite="all",
+            )
+            self.assertEqual(code, 2, target_rel)
+            self.assertIn("cannot read", err_s, target_rel)
+            self.assertEqual((out_s, files), ("", []), target_rel)
+
+    def test_finding50_cross_count_and_cross_arm_consistency_stops(self):
+        def mutate_scores(mut):
+            def fn(top, sdir):
                 spath = os.path.join(sdir, "scores.tsv")
-                with open(spath, encoding="utf-8") as f:
-                    head, rows = tsv(f.read())
+                head, rows = tsv(pathlib.Path(spath).read_text(encoding="utf-8"))
+                mut(rows)
+                pathlib.Path(spath).write_text(
+                    "\t".join(head) + "\n" + "\n".join("\t".join(str(r[c]) for c in head) for r in rows) + "\n",
+                    encoding="utf-8",
+                )
+            return fn
+
+        # 1. Inflating ea_exact_n 10x without updating ea_all_n fails stratum sum check!
+        code, _, err, files = run_mutated_files(
+            self._sets(),
+            mutate_scores(lambda rs: next(r for r in rs if r["seed"] == "45" and r["arm"] == "released").__setitem__("ea_exact_n", "1000")),
+            suite="all",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("stratum denominators", err)
+        self.assertEqual(files, [])
+
+        # 2. Stratum counts not summing to ea_all_count fails!
+        code, _, err, files = run_mutated_files(
+            self._sets(),
+            mutate_scores(lambda rs: next(r for r in rs if r["seed"] == "42" and r["arm"] == "aft").__setitem__("ea_all_count", "99")),
+            suite="all",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("stratum counts", err)
+        self.assertEqual(files, [])
+
+        # 3. Cross-arm cohort count mismatch at same (dataset, split, seed) fails even when each row's own sums balance!
+        def mismatch_one_arm(rs):
+            r = next(r for r in rs if r["seed"] == "44" and r["arm"] == "linear-aft-amr")
+            r["ea_exact_n"] = "99"
+            r["ea_all_n"] = "139"
+            r["interval_nll_n"] = "139"
+            r["interval_nll_exact_n"] = "99"
+            r["category_n"] = "139"
+            r["major_n"] = "99"
+            r["category_count"] = str((int(r["very_major_n"]) - int(r["very_major_count"])) + (99 - int(r["major_count"])))
+
+        code, _, err, files = run_mutated_files(self._sets(), mutate_scores(mismatch_one_arm), suite="all")
+        self.assertEqual(code, 2)
+        self.assertIn("cohort counts differ", err)
+        self.assertEqual(files, [])
+
+        # 4. Free-text unavailable value (not "yes"/"no") fails!
+        code, _, err, files = run_mutated_files(
+            self._sets(),
+            mutate_scores(lambda rs: rs[0].__setitem__("unavailable", "fold 0 failed")),
+            suite="all",
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("must be 'yes' or 'no'", err)
+        self.assertEqual(files, [])
+
+    def test_corrupted_scores_fail_closed_with_stop_instead_of_left_out(self):
+        def run_mutated(mutate, suite="stage2"):
+            def fn(top, sdir):
+                spath = os.path.join(sdir, "scores.tsv")
+                head, rows = tsv(pathlib.Path(spath).read_text(encoding="utf-8"))
                 mutate(rows)
-                with open(spath, "w", encoding="utf-8", newline="\n") as f:
-                    f.write("\t".join(head) + "\n")
-                    for r in rows:
-                        f.write("\t".join(str(r[c]) for c in head) + "\n")
-                out = os.path.join(tmp, "out")
-                so, se = io.StringIO(), io.StringIO()
-                with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
-                    code = compare.main(["--out", out, "--suite", suite, sdir])
-                files = os.listdir(out) if os.path.isdir(out) else []
-                return code, so.getvalue(), se.getvalue(), files
+                pathlib.Path(spath).write_text(
+                    "\t".join(head) + "\n" + "\n".join("\t".join(str(r[c]) for c in head) for r in rows) + "\n",
+                    encoding="utf-8",
+                )
+            return run_mutated_files(self._sets(), fn, suite=suite, draw_arms=STAGE2_DRAW_ARMS, include_twin=False)
 
         bad_cases = [
             ("neg_folds_undefined", "negative folds_undefined", lambda rs: rs[0].__setitem__("folds_undefined", "-1")),
@@ -542,7 +631,6 @@ class FailClosedStops(unittest.TestCase):
             self.assertIn(needle, err_s, label)
             self.assertEqual((out_s, files), ("", []), label)
 
-        # Legitimate no-breakpoint fold: blank category_count with folds_without_breakpoint=1 passes!
         def no_bp(rs):
             r = next(r for r in rs if r["arm"] == "aft")
             r["folds_without_breakpoint"] = "1"
@@ -571,6 +659,385 @@ class FailClosedStops(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("tab or newline", se.getvalue())
             self.assertFalse(os.path.exists(out))
+
+
+class PlantedFaultKillersCompare(unittest.TestCase):
+    def _base_sets(self):
+        return {("synthia_a__d1", "lineage"): arm_table({
+            "median": 40, "released": 50, "twin": 50,
+            "grouped-holdout": 55, "censored-screen": 58,
+            "aft": 60, "aft-amr": 65, "linear-aft-amr": 62, "amr-plus-k31-resid": 68,
+        })}
+
+    def test_f26_fault61_holm_p_0_07_marks_holm_below_0_05_no(self):
+        # Direct unit check at exact holm_p = 0.07.
+        fake = {
+            "suite": "all", "split": "lineage", "pair": "C1", "first": "grouped-holdout",
+            "second": "released", "datasets": 10, "compared": 10, "left_out": 0,
+            "better": 9, "same": 0, "worse": 1, "species": 2,
+            "median": Fraction(1, 20), "low": 0.01, "high": 0.09,
+            "sign_p": Fraction(11, 1024), "holm_p": Fraction(7, 100),
+            "seed_string": "s", "left": [],
+        }
+        self.assertEqual(compare.pair_row(fake)["holm_below_0.05"], "no")
+
+        # End-to-end --suite all check: 10 datasets where C1 has 9 better and 1 worse
+        # (and C0, C2..C7 have 0 better / 0 worse): sign_p(9, 1) = 11/1024, Holm * 8 = 11/128 = 0.0859375.
+        # 0.05 < 0.0859375 < 0.10 -> MUST be "no" (kills ALPHA = Fraction(1, 10)).
+        sets = {}
+        for i in range(10):
+            g = 60 if i < 9 else 40
+            sets[(f"synthia_a__d{i}", "lineage")] = arm_table({
+                "median": g, "released": 50, "twin": 50,
+                "grouped-holdout": g, "censored-screen": g,
+                "aft": g, "aft-amr": g, "linear-aft-amr": g, "amr-plus-k31-resid": g,
+            })
+        code, _, err, files = run([("synthia_a", sets, {})], "all")
+        self.assertEqual(code, 0, err)
+        c1 = find_row(files, "pairs.tsv", "lineage", "C1")
+        self.assertEqual(c1["holm_p"], compare.p6(Fraction(11, 128)))
+        self.assertEqual(c1["holm_below_0.05"], "no")
+
+    def test_f27_fault65_c0_on_differing_twin_gives_nonzero_difference(self):
+        sets = {("synthia_a__d1", "lineage"): arm_table({"released": 50, "twin": 70})}
+        code, _, err, files = run([("synthia_a", sets, {"draw_arms": STAGE1_DRAW_ARMS})], "stage1")
+        self.assertEqual(code, 0, err)
+        c0 = find_row(files, "pairs.tsv", "lineage", "C0")
+        self.assertEqual((c0["median_difference"], c0["better"], c0["worse"]), ("0.200000", "1", "0"))
+
+    def test_f28_fault66_c4_sign_aft_minus_median(self):
+        sets = {("synthia_a__d1", "lineage"): arm_table({"aft": 80, "median": 40})}
+        for suite, kw in (("stage1", {"draw_arms": STAGE1_DRAW_ARMS}), ("all", {})):
+            code, _, err, files = run([("synthia_a", sets, kw)], suite)
+            self.assertEqual(code, 0, err)
+            c4 = find_row(files, "pairs.tsv", "lineage", "C4")
+            self.assertEqual((c4["median_difference"], c4["better"], c4["worse"]), ("0.400000", "1", "0"), suite)
+
+    def test_f29_fault67_c7_sign_resid_minus_aft_amr_under_all(self):
+        sets = {("synthia_a__d1", "lineage"): arm_table({"aft-amr": 60, "amr-plus-k31-resid": 80})}
+        code, _, err, files = run([("synthia_a", sets, {})], "all")
+        self.assertEqual(code, 0, err)
+        c7 = find_row(files, "pairs.tsv", "lineage", "C7")
+        self.assertEqual((c7["median_difference"], c7["better"], c7["worse"]), ("0.200000", "1", "0"))
+
+    def test_f30_fault71_exact_sign_p_7_better_3_worse_is_0_171875(self):
+        self.assertEqual(compare.sign_p(7, 3), Fraction(11, 64))
+        self.assertEqual(compare.p6(compare.sign_p(7, 3)), "0.171875")
+        sets = {
+            (f"synthia_a__d{i}", "lineage"): arm_table({"released": 50, "grouped-holdout": 60 if i < 7 else 40})
+            for i in range(10)
+        }
+        code, _, err, files = run([("synthia_a", sets, {"draw_arms": STAGE1_DRAW_ARMS})], "stage1")
+        self.assertEqual(code, 0, err)
+        c1 = find_row(files, "pairs.tsv", "lineage", "C1")
+        self.assertEqual((c1["better"], c1["worse"], c1["sign_p_one_sided"]), ("7", "3", "0.171875"))
+
+    def test_f31_fault79_even_count_median_averages_two_middle_values(self):
+        sets = {
+            ("synthia_a__d1", "lineage"): arm_table({"released": 50, "grouped-holdout": 60}),  # +0.10
+            ("synthia_a__d2", "lineage"): arm_table({"released": 50, "grouped-holdout": 80}),  # +0.30
+        }
+        code, _, err, files = run([("synthia_a", sets, {"draw_arms": STAGE1_DRAW_ARMS})], "stage1")
+        self.assertEqual(code, 0, err)
+        c1 = find_row(files, "pairs.tsv", "lineage", "C1")
+        self.assertEqual((c1["median_difference"], c1["median_exact"]), ("0.200000", "1/5"))
+
+    def test_f32_fault86_dataset_with_one_undefined_fold_is_left_out(self):
+        base = arm_table({"aft": 60, "aft-amr": 70, "linear-aft-amr": 68, "amr-plus-k31-resid": 72})
+
+        def one_undef(seed, arm):
+            kw = base(seed, arm)
+            if (seed, arm) == ("42", "aft-amr"):
+                kw["folds_undefined"] = 1
+            return kw
+
+        sets = {
+            ("synthia_a__d1", "lineage"): one_undef,
+            ("synthia_a__d2", "lineage"): base,
+        }
+        code, _, err, files = run(
+            [("synthia_a", sets, {"draw_arms": STAGE2_DRAW_ARMS, "include_twin": False})],
+            "stage2",
+        )
+        self.assertEqual(code, 0, err)
+        c5 = find_row(files, "pairs.tsv", "lineage", "C5")
+        self.assertEqual((c5["compared"], c5["left_out"]), ("1", "1"))
+        _, lrows = tsv(files["left_out.tsv"])
+        reasons = {(r["pair"], r["metric"], r["dataset"]): r["reason"] for r in lrows}
+        self.assertIn("1 fold(s) undefined at seed 42", reasons[("C5", "ea_exact", "synthia_a__d1")])
+
+    def test_f33_fault87_three_draw_mean_differs_from_pooled_rate_on_unequal_denominators(self):
+        # Study split with unequal ea_exact_n across seeds 42, 43, 44 (20, 20, 100), identical across arms per seed!
+        # aft: 10/20 (0.5), 10/20 (0.5), 80/100 (0.8) -> mean of 3 = 3/5 = 0.600000; pooled = 100/140 = 0.714286.
+        # median: 10/20 (0.5), 10/20 (0.5), 50/100 (0.5) -> mean of 3 = 0.500000.
+        denoms = {"42": 20, "43": 20, "44": 100, "45": 100, "46": 100, "47": 100}
+
+        def over(seed, arm):
+            d = denoms[seed]
+            if arm == "aft":
+                c = 10 if seed in ("42", "43") else 80
+            else:
+                c = d // 2
+            return {"ea": (c, d)}
+
+        sets = {("synthia_a__d1", "study"): over}
+        code, _, err, files = run([("synthia_a", sets, {"draw_arms": STAGE1_DRAW_ARMS})], "stage1")
+        self.assertEqual(code, 0, err)
+        _, drows = tsv(files["datasets.tsv"])
+        self.assertEqual(drows[0]["aft_ea_exact"], "0.600000")
+        c4 = find_row(files, "pairs.tsv", "study", "C4")
+        self.assertEqual((c4["median_difference"], c4["median_exact"]), ("0.100000", "1/10"))
+
+    def test_f34_fault92_score_row_of_another_plan_stops(self):
+        def mutate(top, sdir):
+            spath = os.path.join(sdir, "scores.tsv")
+            head, rows = tsv(pathlib.Path(spath).read_text(encoding="utf-8"))
+            rows[0]["plan"] = "lineage-s99"
+            pathlib.Path(spath).write_text(
+                "\t".join(head) + "\n" + "\n".join("\t".join(str(r[c]) for c in head) for r in rows) + "\n",
+                encoding="utf-8",
+            )
+
+        code, out_s, err_s, files = run_mutated_files(self._base_sets(), mutate, suite="all")
+        self.assertEqual(code, 2)
+        self.assertIn("has plan lineage-s99", err_s)
+        self.assertEqual((out_s, files), ("", []))
+
+    def test_f38_fault76_species_sorted_alphabetically_apart_from_dataset_id_order(self):
+        # Dataset IDs sort ds00..ds12 while species slugs sort in scrambled order, with
+        # varied multi-dataset species and distinct values on denom=1000 so the 101st and
+        # 3,900th resample medians change if species keep dataset order instead of sorted order!
+        import random as _random
+        import statistics as _statistics
+
+        # (species_slug, list of (dataset_id, grouped_holdout_count_out_of_1000))
+        # Released is 500/1000, so diff = (g - 500) / 1000.
+        spec = [
+            ("synthia_g", [("ds00__d1", 511), ("ds01__d2", 597)]),
+            ("synthia_a", [("ds02__d1", 523), ("ds03__d2", 641), ("ds04__d3", 799)]),
+            ("synthia_f", [("ds05__d1", 537)]),
+            ("synthia_b", [("ds06__d1", 553), ("ds07__d2", 733)]),
+            ("synthia_e", [("ds08__d1", 571), ("ds09__d2", 781), ("ds10__d3", 912)]),
+            ("synthia_c", [("ds11__d1", 589)]),
+            ("synthia_d", [("ds12__d1", 613), ("ds13__d2", 879)]),
+        ]
+        species_args = [
+            (
+                slug,
+                {(ds, "lineage"): arm_table({"released": 500, "grouped-holdout": g}, denom=1000) for ds, g in items},
+                {"draw_arms": STAGE1_DRAW_ARMS},
+            )
+            for slug, items in spec
+        ]
+        code, _, err, files = run(species_args, "stage1")
+        self.assertEqual(code, 0, err)
+        c1 = find_row(files, "pairs.tsv", "lineage", "C1")
+
+        # Independent oracle explicitly sorting species alphabetically before rng.randrange draws.
+        seed_str = compare.seed_string("stage1", "lineage", "C1", "ea_exact")
+        by_sp = {slug: [Fraction(g - 500, 1000) for _, g in items] for slug, items in spec}
+        sp_sorted = sorted(by_sp)
+        rng = _random.Random(seed_str)
+        meds = []
+        for _ in range(compare.RESAMPLES):
+            xs = []
+            for _ in range(len(sp_sorted)):
+                s = sp_sorted[rng.randrange(len(sp_sorted))]
+                xs.extend(float(v) for v in by_sp[s])
+            meds.append(_statistics.median(xs))
+        meds.sort()
+        want_low, want_high = meds[compare.LOW_RANK], meds[compare.RESAMPLES - 1 - compare.LOW_RANK]
+        self.assertEqual((c1["interval_low"], c1["interval_high"]), (compare.f6(want_low), compare.f6(want_high)))
+        # Insertion order into by_species must not change species_interval!
+        rev = {slug: by_sp[slug] for slug in reversed(sp_sorted)}
+        fwd = {slug: by_sp[slug] for slug in sp_sorted}
+        self.assertEqual(compare.species_interval(rev, seed_str), compare.species_interval(fwd, seed_str))
+
+    def test_f39_fault89_score_row_unlisted_in_expect_stops(self):
+        def add_unlisted(top, sdir):
+            spath = os.path.join(sdir, "scores.tsv")
+            head, rows = tsv(pathlib.Path(spath).read_text(encoding="utf-8"))
+            extra = dict(rows[0])
+            extra["arm"] = "ordered"  # unlisted arm on an existing (dataset, split, seed)!
+            for col in compare.NLL_COLS:
+                extra[col] = ""
+            rows.append(extra)
+            pathlib.Path(spath).write_text(
+                "\t".join(head) + "\n" + "\n".join("\t".join(str(r[c]) for c in head) for r in rows) + "\n",
+                encoding="utf-8",
+            )
+
+        code, out_s, err_s, files = run_mutated_files(self._base_sets(), add_unlisted, suite="all")
+        self.assertEqual(code, 2)
+        self.assertIn("which expect.tsv does not list", err_s)
+        self.assertEqual((out_s, files), ("", []))
+
+    def test_f40_fault90_seed42_row_marked_twin_stops(self):
+        def mark_twin(top, sdir):
+            spath = os.path.join(sdir, "scores.tsv")
+            head, rows = tsv(pathlib.Path(spath).read_text(encoding="utf-8"))
+            next(r for r in rows if r["seed"] == "42")["draw"] = "twin"
+            pathlib.Path(spath).write_text(
+                "\t".join(head) + "\n" + "\n".join("\t".join(str(r[c]) for c in head) for r in rows) + "\n",
+                encoding="utf-8",
+            )
+
+        code, out_s, err_s, files = run_mutated_files(self._base_sets(), mark_twin, suite="all")
+        self.assertEqual(code, 2)
+        self.assertIn("is marked twin", err_s)
+        self.assertEqual((out_s, files), ("", []))
+
+    def test_f41_fault91_two_antibiotics_in_one_dataset_stops(self):
+        # Change antibiotic on seed 43 in BOTH expect.tsv and scores.tsv so per-seed match passes
+        # and ONLY `len(names) != 1 or "" in names` catches the two antibiotics in one dataset!
+        def two_ab(top, sdir):
+            epath = os.path.join(top, "expect.tsv")
+            ehead, erows = tsv(pathlib.Path(epath).read_text(encoding="utf-8"))
+            for r in erows:
+                if r["seed"] == "43":
+                    r["antibiotic"] = "drug other"
+            pathlib.Path(epath).write_text(
+                "\t".join(ehead) + "\n" + "\n".join("\t".join(str(r[c]) for c in ehead) for r in erows) + "\n",
+                encoding="utf-8",
+            )
+            spath = os.path.join(sdir, "scores.tsv")
+            shead, srows = tsv(pathlib.Path(spath).read_text(encoding="utf-8"))
+            for r in srows:
+                if r["seed"] == "43":
+                    r["antibiotic"] = "drug other"
+            pathlib.Path(spath).write_text(
+                "\t".join(shead) + "\n" + "\n".join("\t".join(str(r[c]) for c in shead) for r in srows) + "\n",
+                encoding="utf-8",
+            )
+
+        code, out_s, err_s, files = run_mutated_files(self._base_sets(), two_ab, suite="all")
+        self.assertEqual(code, 2)
+        self.assertIn("has antibiotic", err_s)
+        self.assertEqual((out_s, files), ("", []))
+
+    def test_f42_fault93_count_above_denominator_on_unread_twin_seed_arm_stops(self):
+        # On seed 45 (twin) of unread arm `median`, set ea_exact_count = 101 (> ea_exact_n = 100)
+        # while keeping 101 + 15 + 14 == 130 == ea_all_count (<= 140), so ONLY `c > n` catches it!
+        def bad_unread(top, sdir):
+            spath = os.path.join(sdir, "scores.tsv")
+            head, rows = tsv(pathlib.Path(spath).read_text(encoding="utf-8"))
+            r = next(r for r in rows if r["seed"] == "45" and r["arm"] == "median")
+            r["ea_exact_count"] = "101"
+            r["ea_atmost_count"] = "15"
+            r["ea_above_count"] = "14"
+            r["ea_all_count"] = "130"
+            pathlib.Path(spath).write_text(
+                "\t".join(head) + "\n" + "\n".join("\t".join(str(r[c]) for c in head) for r in rows) + "\n",
+                encoding="utf-8",
+            )
+
+        code, out_s, err_s, files = run_mutated_files(self._base_sets(), bad_unread, suite="all")
+        self.assertEqual(code, 2)
+        self.assertIn("outside [0, 100]", err_s)
+        self.assertEqual((out_s, files), ("", []))
+
+    def test_f43_fault100_nll_cell_1e400_stops(self):
+        def bad_nll(top, sdir):
+            spath = os.path.join(sdir, "scores.tsv")
+            head, rows = tsv(pathlib.Path(spath).read_text(encoding="utf-8"))
+            next(r for r in rows if r["arm"] == "aft")["interval_nll"] = "1e400"
+            pathlib.Path(spath).write_text(
+                "\t".join(head) + "\n" + "\n".join("\t".join(str(r[c]) for c in head) for r in rows) + "\n",
+                encoding="utf-8",
+            )
+
+        code, out_s, err_s, files = run_mutated_files(self._base_sets(), bad_nll, suite="all")
+        self.assertEqual(code, 2)
+        self.assertIn("is not a finite number", err_s)
+        self.assertEqual((out_s, files), ("", []))
+
+    def test_f44_fault101_count_cell_fractional_stops(self):
+        for bad_val in ("50.5", "0.5"):
+            def bad_cnt(top, sdir, v=bad_val):
+                spath = os.path.join(sdir, "scores.tsv")
+                head, rows = tsv(pathlib.Path(spath).read_text(encoding="utf-8"))
+                next(r for r in rows if r["seed"] == "42" and r["arm"] == "aft")["ea_exact_count"] = v
+                pathlib.Path(spath).write_text(
+                    "\t".join(head) + "\n" + "\n".join("\t".join(str(r[c]) for c in head) for r in rows) + "\n",
+                    encoding="utf-8",
+                )
+
+            code, out_s, err_s, files = run_mutated_files(self._base_sets(), bad_cnt, suite="all")
+            self.assertEqual(code, 2, bad_val)
+            self.assertIn("is not a count", err_s, bad_val)
+            self.assertEqual((out_s, files), ("", []), bad_val)
+
+    def test_f45_fault104_seed_48_and_third_split_stop(self):
+        # Case 1: seed 48 added consistently to expect.tsv, checks.tsv, and scores.tsv.
+        def add_seed48(top, sdir):
+            epath = os.path.join(top, "expect.tsv")
+            ehead, erows = tsv(pathlib.Path(epath).read_text(encoding="utf-8"))
+            e48 = dict(erows[-1])
+            e48["seed"] = "48"
+            e48["plan"] = "lineage-s48"
+            e48["file"] = "lineage/synthia_a__d1.lineage-s48.mic.json"
+            erows.append(e48)
+            pathlib.Path(epath).write_text(
+                "\t".join(ehead) + "\n" + "\n".join("\t".join(str(r[c]) for c in ehead) for r in erows) + "\n",
+                encoding="utf-8",
+            )
+            cpath = os.path.join(sdir, "checks.tsv")
+            chead, crows = tsv(pathlib.Path(cpath).read_text(encoding="utf-8"))
+            c48 = dict(crows[-1])
+            c48["seed"] = "48"
+            c48["plan"] = "lineage-s48"
+            c48["file"] = e48["file"]
+            crows.append(c48)
+            pathlib.Path(cpath).write_text(
+                "\t".join(chead) + "\n" + "\n".join("\t".join(str(r[c]) for c in chead) for r in crows) + "\n",
+                encoding="utf-8",
+            )
+            spath = os.path.join(sdir, "scores.tsv")
+            shead, srows = tsv(pathlib.Path(spath).read_text(encoding="utf-8"))
+            for arm in ("median", "released"):
+                r = dict(next(x for x in srows if x["seed"] == "47" and x["arm"] == arm))
+                r["seed"] = "48"
+                r["plan"] = "lineage-s48"
+                srows.append(r)
+            pathlib.Path(spath).write_text(
+                "\t".join(shead) + "\n" + "\n".join("\t".join(str(r[c]) for c in shead) for r in srows) + "\n",
+                encoding="utf-8",
+            )
+
+        code, out_s, err_s, files = run_mutated_files(self._base_sets(), add_seed48, suite="all")
+        self.assertEqual(code, 2)
+        self.assertIn("is not in the reading", err_s)
+        self.assertEqual((out_s, files), ("", []))
+
+        # Case 2: a third split name ("time") in expect.tsv.
+        def bad_split(top, sdir):
+            epath = os.path.join(top, "expect.tsv")
+            ehead, erows = tsv(pathlib.Path(epath).read_text(encoding="utf-8"))
+            erows[0]["split"] = "time"
+            pathlib.Path(epath).write_text(
+                "\t".join(ehead) + "\n" + "\n".join("\t".join(str(r[c]) for c in ehead) for r in erows) + "\n",
+                encoding="utf-8",
+            )
+
+        code, out_s, err_s, files = run_mutated_files(self._base_sets(), bad_split, suite="all")
+        self.assertEqual(code, 2)
+        self.assertIn("is not in the reading", err_s)
+        self.assertEqual((out_s, files), ("", []))
+
+    def test_f46_fault105_expect_listing_arm_twice_stops(self):
+        def dup_arm(top, sdir):
+            epath = os.path.join(top, "expect.tsv")
+            ehead, erows = tsv(pathlib.Path(epath).read_text(encoding="utf-8"))
+            erows[0]["arms"] = "released," + erows[0]["arms"]
+            pathlib.Path(epath).write_text(
+                "\t".join(ehead) + "\n" + "\n".join("\t".join(str(r[c]) for c in ehead) for r in erows) + "\n",
+                encoding="utf-8",
+            )
+
+        code, out_s, err_s, files = run_mutated_files(self._base_sets(), dup_arm, suite="all")
+        self.assertEqual(code, 2)
+        self.assertIn("invalid arms", err_s)
+        self.assertEqual((out_s, files), ("", []))
 
 
 class EndToEndScoreToCompare(unittest.TestCase):

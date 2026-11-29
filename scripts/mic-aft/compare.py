@@ -17,19 +17,25 @@ Predeclared contrast suites:
       C6: linear-aft-amr - aft-amr
       C7: amr-plus-k31-resid - aft-amr
   - all:
-      C0 through C7 combined in one predeclared Holm family on the lineage split.
+      C0 through C7 combined; the ONE deciding Holm family is these 8 lineage
+      contrasts read together at constant level 0.05 (no CLI option changes
+      the level). Stage-only suites report raw one-sided sign-test p-values
+      without deciding.
 
 Rules:
   1. Primary metric is EA-exact as an exact Fraction three-draw mean over paired
      seeds 42, 43 and 44 (and 45, 46 and 47 for twin).
   2. A dataset enters a contrast only when both sides are defined at all three
-     paired draws on identical test rows. Excluded datasets are logged in
-     left_out.tsv with explicit reasons; no seed is dropped or imputed.
+     paired draws on identical test rows (with at least 10 genomes per draw).
+     Excluded datasets are logged in left_out.tsv with explicit reasons; no
+     seed is dropped or imputed.
   3. Per contrast: compared, better (> +0.02), same ([-0.02, +0.02]), worse
      (< -0.02), exact median difference, 4,000-resample species-cluster 95% CI
-     seeded deterministically with "micaft-20261128|<suite>|<split>|<pair>|<metric>",
-     one-sided exact binomial sign test, and Holm adjustment over the
-     predeclared lineage family (study split shown beside without deciding).
+     seeded deterministically with "micaft-20261128|<suite>|<split>|<pair>|<metric>"
+     using rng.randrange over the sorted species list (one draw per species),
+     one-sided exact binomial sign test, and Holm step-down adjustment at
+     constant level 0.05 over the one deciding 8-contrast lineage family
+     (--suite all; stage-only runs and study split do not decide).
   4. Secondary probabilistic contrasts (nll_pairs.tsv) for contrasts where both
      sides are probabilistic (C5, C6, C7): reports nll_reduction = second - first
      (positive means the first arm has lower held-out interval NLL), median,
@@ -37,9 +43,11 @@ Rules:
   5. Censor-type summary (censor_summary.tsv): per arm and split, pooled and
      median agreement and interval NLL broken down by All, Exact, AtMost and Above.
   6. Reused 100-lineage and 28-study BV-BRC cohorts are explicitly labeled as
-     retrospective internal splits, not external validation.
+     a retrospective split inside one database, for research use, not external
+     validation.
   7. Outputs hold aggregates only: zero genome IDs, zero sequences, zero
-     gene/element names. Standard library only; run with python3 -I.
+     gene/element names, and zero figures over fewer than 10 genomes. Standard
+     library only; run with python3 -I.
 """
 
 import argparse
@@ -54,7 +62,8 @@ from fractions import Fraction
 SAME = Fraction(1, 50)
 RESAMPLES = 4000
 LOW_RANK = round(0.025 * (RESAMPLES - 1))  # 100: 101st and 3,900th sorted resamples
-ALPHA = Fraction(1, 20)
+ALPHA = Fraction(1, 20)  # Constant decision level 0.05 (no CLI override).
+MIN_FIGURE_N = 10
 SEED_TEMPLATE = "micaft-20261128|<suite>|<split>|<pair>|<metric>"
 
 SPLITS = ["lineage", "study"]
@@ -117,8 +126,19 @@ CENSOR_SPECS = [
     ("AtMost", "ea_atmost_count", "ea_atmost_n", "interval_nll_atmost", "interval_nll_atmost_n"),
     ("Above", "ea_above_count", "ea_above_n", "interval_nll_above", "interval_nll_above_n"),
 ]
+COHORT_COUNT_COLS = (
+    "folds", "folds_scored",
+    "ea_all_n", "ea_exact_n", "ea_atmost_n", "ea_above_n",
+    "category_n", "very_major_n", "major_n",
+)
+NLL_COLS = (
+    "interval_nll", "interval_nll_n",
+    "interval_nll_exact", "interval_nll_exact_n",
+    "interval_nll_atmost", "interval_nll_atmost_n",
+    "interval_nll_above", "interval_nll_above_n",
+)
 
-EXPECT_COLUMNS = ["dataset", "species_slug", "split", "plan", "seed", "arms", "file"]
+EXPECT_COLUMNS = ["dataset", "species_slug", "antibiotic", "split", "plan", "seed", "arms", "file"]
 CHECK_COLUMNS = [
     "dataset", "split", "plan", "seed", "file",
     "exists", "format", "fingerprint", "plan_and_arms",
@@ -170,8 +190,8 @@ EA_READS = "MIC values only"
 NLL_READS = "MIC values and censor bounds only"
 BESIDE_READS = "R and S labels and the training breakpoint"
 COHORT_SCOPE = (
-    "reused 100-lineage and 28-study BV-BRC cohorts are retrospective internal splits, "
-    "not external validation"
+    "reused 100-lineage and 28-study BV-BRC cohorts: a retrospective split inside one database, "
+    "for research use, not external validation"
 )
 
 
@@ -218,9 +238,12 @@ def seed_string(suite: str, split: str, pair: str, metric: str) -> str:
 def read_tsv(path, columns):
     if not os.path.isfile(path):
         raise Stop(f"{path}: missing")
-    with open(path, newline="", encoding="utf-8") as f:
-        reader = csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE)
-        rows = list(reader)
+    try:
+        with open(path, newline="", encoding="utf-8") as f:
+            reader = csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE)
+            rows = list(reader)
+    except (OSError, UnicodeDecodeError, csv.Error) as e:
+        raise Stop(f"{path}: cannot read ({e})") from None
     if not rows or rows[0] != columns:
         raise Stop(f"{path}: columns {rows[0] if rows else []}, want {columns}")
     out = []
@@ -265,12 +288,14 @@ def read_species(score_dir, suite: str):
 
     exp = keyed(expect, ["dataset", "split", "seed"], expect_path)
     plan_of = {}
+    ab_of = {}
     want_scores = set()
     for (dataset, split, seed), r in exp.items():
         if split not in SPLITS or seed not in SEEDS:
             raise Stop(f"{expect_path}: {dataset} {split} seed {seed} is not in the reading")
         arms = parse_arms(r["arms"], f"{expect_path}: {dataset} {split} seed {seed}")
         plan_of[(dataset, split, seed)] = r["plan"]
+        ab_of[(dataset, split, seed)] = r["antibiotic"]
         for arm in ["median"] + arms:
             want_scores.add((dataset, split, seed, arm))
 
@@ -308,14 +333,33 @@ def read_species(score_dir, suite: str):
                 f"{scores_path}: {d} {s} seed {seed} {arm} has plan {r['plan']}, "
                 f"expect.tsv {plan_of[(d, s, seed)]}"
             )
+        if r["antibiotic"] != ab_of[(d, s, seed)]:
+            raise Stop(
+                f"{scores_path}: {d} {s} seed {seed} {arm} has antibiotic {r['antibiotic']!r}, "
+                f"expect.tsv {ab_of[(d, s, seed)]!r}"
+            )
         if r["draw"] != ("draw" if seed in DRAW_SEEDS else "twin"):
             raise Stop(f"{scores_path}: {d} {s} seed {seed} {arm} is marked {r['draw']}")
         validate_score_row(r, f"{scores_path}: {d} {s} seed {seed} {arm}")
         by_set.setdefault((d, s), {})[(seed, arm)] = r
+
     for (d, s), rows in by_set.items():
         names = {r["antibiotic"] for r in rows.values()}
         if len(names) != 1 or "" in names:
             raise Stop(f"{scores_path}: {d} {s} has antibiotic {sorted(names)}")
+        by_seed = {}
+        for (seed, arm), r in rows.items():
+            by_seed.setdefault(seed, []).append((arm, r))
+        for seed, arm_rows in sorted(by_seed.items()):
+            ref_arm, ref = arm_rows[0]
+            ref_counts = tuple(ref[c] for c in COHORT_COUNT_COLS)
+            for arm, r in arm_rows[1:]:
+                got_counts = tuple(r[c] for c in COHORT_COUNT_COLS)
+                if got_counts != ref_counts:
+                    raise Stop(
+                        f"{scores_path}: {d} {s} seed {seed} cohort counts differ between "
+                        f"{ref_arm} and {arm}"
+                    )
     return slug, by_set, len(expect)
 
 
@@ -350,19 +394,39 @@ def exact_decimal(cell, what):
         if not math.isfinite(val):
             raise ValueError("non-finite")
         return Fraction(cell)
-    except ValueError:
+    except (ValueError, OverflowError, ZeroDivisionError):
         raise Stop(f"{what}: {cell!r} is not a finite number") from None
 
 
 def validate_score_row(row, where):
-    """Fail-closed validation of numeric invariants on every scores.tsv row."""
+    """Fail-closed validation of numeric and cross-count invariants on every scores.tsv row."""
+    if row["unavailable"] not in ("yes", "no"):
+        raise Stop(f"{where}: unavailable={row['unavailable']!r} must be 'yes' or 'no'")
+    is_unavail = row["unavailable"] == "yes"
+    fold_vals = {}
     for col in ("folds", "folds_scored", "folds_undefined", "folds_without_breakpoint"):
         val = integer(row[col], where)
         if val < 0:
             raise Stop(f"{where}: negative {col}={val}")
-    folds_undef = integer(row["folds_undefined"], where)
-    folds_no_bp = integer(row["folds_without_breakpoint"], where)
-    avail = (not row["unavailable"]) and folds_undef == 0
+        fold_vals[col] = val
+    if fold_vals["folds_scored"] > fold_vals["folds"]:
+        raise Stop(f"{where}: folds_scored={fold_vals['folds_scored']} exceeds folds={fold_vals['folds']}")
+    if fold_vals["folds_undefined"] > fold_vals["folds_scored"]:
+        raise Stop(
+            f"{where}: folds_undefined={fold_vals['folds_undefined']} "
+            f"exceeds folds_scored={fold_vals['folds_scored']}"
+        )
+    if fold_vals["folds_without_breakpoint"] > fold_vals["folds_scored"]:
+        raise Stop(
+            f"{where}: folds_without_breakpoint={fold_vals['folds_without_breakpoint']} "
+            f"exceeds folds_scored={fold_vals['folds_scored']}"
+        )
+    folds_undef = fold_vals["folds_undefined"]
+    folds_no_bp = fold_vals["folds_without_breakpoint"]
+    avail = (not is_unavail) and folds_undef == 0
+
+    ea_ns = {}
+    ea_cs = {}
     for c_col, n_col in (
         ("ea_exact_count", "ea_exact_n"),
         ("ea_all_count", "ea_all_n"),
@@ -372,12 +436,54 @@ def validate_score_row(row, where):
         n = integer(row[n_col], where)
         if n < 0:
             raise Stop(f"{where}: negative {n_col}={n}")
-        if avail and n > 0:
-            if row[c_col] == "":
-                raise Stop(f"{where}: blank {c_col} with {n_col}={n}")
+        ea_ns[n_col] = n
+        if avail:
+            if n >= MIN_FIGURE_N:
+                if row[c_col] == "":
+                    raise Stop(f"{where}: blank {c_col} with {n_col}={n}")
+                c = integer(row[c_col], where)
+                if c < 0 or c > n:
+                    raise Stop(f"{where}: {c_col}={c} outside [0, {n}]")
+                ea_cs[c_col] = c
+            else:
+                if row[c_col] != "":
+                    raise Stop(f"{where}: non-blank {c_col} with {n_col}={n} < {MIN_FIGURE_N}")
+        elif is_unavail:
+            if row[c_col] != "":
+                raise Stop(f"{where}: non-blank {c_col} on unavailable arm")
+        elif row[c_col] != "":
             c = integer(row[c_col], where)
             if c < 0 or c > n:
                 raise Stop(f"{where}: {c_col}={c} outside [0, {n}]")
+
+    if ea_ns["ea_exact_n"] + ea_ns["ea_atmost_n"] + ea_ns["ea_above_n"] != ea_ns["ea_all_n"]:
+        raise Stop(
+            f"{where}: stratum denominators "
+            f"{ea_ns['ea_exact_n']}+{ea_ns['ea_atmost_n']}+{ea_ns['ea_above_n']} != ea_all_n={ea_ns['ea_all_n']}"
+        )
+    if avail and ea_ns["ea_all_n"] >= MIN_FIGURE_N:
+        known_c = 0
+        blank_n = 0
+        for c_col, n_col in (
+            ("ea_exact_count", "ea_exact_n"),
+            ("ea_atmost_count", "ea_atmost_n"),
+            ("ea_above_count", "ea_above_n"),
+        ):
+            if ea_ns[n_col] >= MIN_FIGURE_N:
+                known_c += ea_cs[c_col]
+            elif ea_ns[n_col] > 0:
+                blank_n += ea_ns[n_col]
+        c_all = ea_cs["ea_all_count"]
+        if blank_n == 0:
+            if known_c != c_all:
+                raise Stop(f"{where}: stratum counts sum to {known_c} != ea_all_count={c_all}")
+        elif not (known_c <= c_all <= known_c + blank_n):
+            raise Stop(
+                f"{where}: ea_all_count={c_all} inconsistent with strata [{known_c}, {known_c + blank_n}]"
+            )
+
+    cat_ns = {}
+    cat_cs = {}
     for c_col, n_col in (
         ("category_count", "category_n"),
         ("very_major_count", "very_major_n"),
@@ -386,34 +492,78 @@ def validate_score_row(row, where):
         n = integer(row[n_col], where)
         if n < 0:
             raise Stop(f"{where}: negative {n_col}={n}")
-        if avail and n > 0:
-            if row[c_col] == "":
-                if folds_no_bp == 0:
-                    raise Stop(f"{where}: blank {c_col} with {n_col}={n}")
+        cat_ns[n_col] = n
+        if avail:
+            if n >= MIN_FIGURE_N:
+                if row[c_col] == "":
+                    if folds_no_bp == 0:
+                        raise Stop(f"{where}: blank {c_col} with {n_col}={n}")
+                else:
+                    c = integer(row[c_col], where)
+                    if c < 0 or c > n:
+                        raise Stop(f"{where}: {c_col}={c} outside [0, {n}]")
+                    cat_cs[c_col] = c
             else:
-                c = integer(row[c_col], where)
-                if c < 0 or c > n:
-                    raise Stop(f"{where}: {c_col}={c} outside [0, {n}]")
+                if row[c_col] != "":
+                    raise Stop(f"{where}: non-blank {c_col} with {n_col}={n} < {MIN_FIGURE_N}")
+        elif is_unavail:
+            if row[c_col] != "":
+                raise Stop(f"{where}: non-blank {c_col} on unavailable arm")
+        elif row[c_col] != "":
+            c = integer(row[c_col], where)
+            if c < 0 or c > n:
+                raise Stop(f"{where}: {c_col}={c} outside [0, {n}]")
+
+    if cat_ns["category_n"] != ea_ns["ea_all_n"]:
+        raise Stop(f"{where}: category_n={cat_ns['category_n']} != ea_all_n={ea_ns['ea_all_n']}")
+    if cat_ns["very_major_n"] + cat_ns["major_n"] != cat_ns["category_n"]:
+        raise Stop(
+            f"{where}: very_major_n+major_n="
+            f"{cat_ns['very_major_n'] + cat_ns['major_n']} != category_n={cat_ns['category_n']}"
+        )
+    if (
+        avail
+        and folds_no_bp == 0
+        and len(cat_cs) == 3
+        and cat_cs["category_count"] != (cat_ns["very_major_n"] - cat_cs["very_major_count"])
+        + (cat_ns["major_n"] - cat_cs["major_count"])
+    ):
+        raise Stop(f"{where}: category_count inconsistent with very_major_count and major_count")
+
     if row["arm"] in PROBABILISTIC_ARMS:
-        for nll_col, n_col in (
-            ("interval_nll", "interval_nll_n"),
-            ("interval_nll_exact", "interval_nll_exact_n"),
-            ("interval_nll_atmost", "interval_nll_atmost_n"),
-            ("interval_nll_above", "interval_nll_above_n"),
+        for nll_col, n_col, ea_n_col in (
+            ("interval_nll", "interval_nll_n", "ea_all_n"),
+            ("interval_nll_exact", "interval_nll_exact_n", "ea_exact_n"),
+            ("interval_nll_atmost", "interval_nll_atmost_n", "ea_atmost_n"),
+            ("interval_nll_above", "interval_nll_above_n", "ea_above_n"),
         ):
             if row[n_col] == "":
-                if avail:
-                    raise Stop(f"{where}: blank {n_col} for available probabilistic arm")
-                continue
+                raise Stop(f"{where}: blank {n_col} for probabilistic arm")
             n = integer(row[n_col], where)
             if n < 0:
                 raise Stop(f"{where}: negative {n_col}={n}")
-            if avail and n > 0:
-                if row[nll_col] == "":
-                    raise Stop(f"{where}: blank {nll_col} with {n_col}={n}")
+            if n != ea_ns[ea_n_col]:
+                raise Stop(f"{where}: {n_col}={n} != {ea_n_col}={ea_ns[ea_n_col]}")
+            if avail:
+                if n >= MIN_FIGURE_N:
+                    if row[nll_col] == "":
+                        raise Stop(f"{where}: blank {nll_col} with {n_col}={n}")
+                    val = exact_decimal(row[nll_col], where)
+                    if val < 0:
+                        raise Stop(f"{where}: negative {nll_col}={row[nll_col]}")
+                elif row[nll_col] != "":
+                    raise Stop(f"{where}: non-blank {nll_col} with {n_col}={n} < {MIN_FIGURE_N}")
+            elif is_unavail:
+                if row[nll_col] != "":
+                    raise Stop(f"{where}: non-blank {nll_col} on unavailable arm")
+            elif row[nll_col] != "":
                 val = exact_decimal(row[nll_col], where)
                 if val < 0:
                     raise Stop(f"{where}: negative {nll_col}={row[nll_col]}")
+    else:
+        for col in NLL_COLS:
+            if row[col] != "":
+                raise Stop(f"{where}: non-blank {col} on non-probabilistic arm")
 
 
 def draw_fraction(row, count_col, n_col, empty_reason):
@@ -421,7 +571,7 @@ def draw_fraction(row, count_col, n_col, empty_reason):
     folds_undef = integer(row["folds_undefined"], where)
     if folds_undef < 0:
         raise Stop(f"{where}: negative folds_undefined={folds_undef}")
-    if row["unavailable"]:
+    if row["unavailable"] == "yes":
         if row[n_col] != "" and integer(row[n_col], where) < 0:
             raise Stop(f"{where}: negative {n_col}={row[n_col]}")
         return None, f"unavailable at seed {row['seed']}"
@@ -432,6 +582,8 @@ def draw_fraction(row, count_col, n_col, empty_reason):
         raise Stop(f"{where}: negative {n_col}={n}")
     if n == 0:
         return None, f"{empty_reason} at seed {row['seed']}"
+    if n < MIN_FIGURE_N:
+        return None, f"fewer than {MIN_FIGURE_N} genomes ({n}) at seed {row['seed']}"
     if row[count_col] == "":
         raise Stop(f"{where}: blank {count_col} with {n_col}={n}")
     c = integer(row[count_col], where)
@@ -470,7 +622,7 @@ def arm_nll_value(rows, arm, seeds, nll_col="interval_nll", n_col="interval_nll_
         folds_undef = integer(row["folds_undefined"], where)
         if folds_undef < 0:
             raise Stop(f"{where}: negative folds_undefined={folds_undef}")
-        if row["unavailable"]:
+        if row["unavailable"] == "yes":
             if row[n_col] != "" and integer(row[n_col], where) < 0:
                 raise Stop(f"{where}: negative {n_col}={row[n_col]}")
             why.append(f"unavailable at seed {seed}")
@@ -485,6 +637,9 @@ def arm_nll_value(rows, arm, seeds, nll_col="interval_nll", n_col="interval_nll_
             raise Stop(f"{where}: negative {n_col}={n}")
         if n == 0:
             why.append(f"no tested rows for {nll_col} at seed {seed}")
+            continue
+        if n < MIN_FIGURE_N:
+            why.append(f"fewer than {MIN_FIGURE_N} genomes ({n}) for {nll_col} at seed {seed}")
             continue
         if row[nll_col] == "":
             raise Stop(f"{where}: blank {nll_col} with {n_col}={n}")
@@ -511,12 +666,12 @@ def beside_value(rows, arm, seeds, count_col, n_col):
         folds_no_bp = integer(row["folds_without_breakpoint"], where)
         if folds_no_bp < 0:
             raise Stop(f"{where}: negative folds_without_breakpoint={folds_no_bp}")
-        if row["unavailable"] or folds_undef > 0:
+        if row["unavailable"] == "yes" or folds_undef > 0:
             return None, None, None
         d = integer(row[n_col], where)
         if d < 0:
             raise Stop(f"{where}: negative {n_col}={d}")
-        if d == 0:
+        if d < MIN_FIGURE_N:
             return None, None, None
         if row[count_col] == "":
             if folds_no_bp > 0:
@@ -528,24 +683,6 @@ def beside_value(rows, arm, seeds, count_col, n_col):
         values.append(Fraction(c, d))
         count, n = count + c, n + d
     return sum(values) / len(values), count, n
-
-
-def paired_rows_match(rows, first_name, second_name, check_nll=False):
-    """Verify paired-seed contrasts compare arms on identical test row counts."""
-    first_arm, first_seeds = VALUE_BY_NAME[first_name]
-    second_arm, second_seeds = VALUE_BY_NAME[second_name]
-    if first_seeds != second_seeds:
-        return None  # twin vs draw compares different seed draws (45-47 vs 42-44)
-    cols = ["plan", "folds", "folds_scored", "ea_exact_n", "ea_all_n", "ea_atmost_n", "ea_above_n"]
-    if check_nll:
-        cols += ["interval_nll_n", "interval_nll_exact_n", "interval_nll_atmost_n", "interval_nll_above_n"]
-    bad = []
-    for seed in first_seeds:
-        ra = rows[(seed, first_arm)]
-        rb = rows[(seed, second_arm)]
-        if any(ra[c] != rb[c] for c in cols):
-            bad.append(f"test rows differ between {first_name} and {second_name} at seed {seed}")
-    return "; ".join(bad) if bad else None
 
 
 def count_class(diff: Fraction) -> str:
@@ -658,10 +795,6 @@ def read_sets(by_set, suite: str):
                 why.append(f"{first}: {a[3]}")
             if b[0] is None:
                 why.append(f"{second}: {b[3]}")
-            if not why:
-                mismatch = paired_rows_match(rows, first, second, check_nll=False)
-                if mismatch:
-                    why.append(mismatch)
             if why:
                 rec["pairs"][pair] = (None, "left out", "; ".join(why))
             else:
@@ -675,10 +808,6 @@ def read_sets(by_set, suite: str):
                 why.append(f"{first}: {a[3]}")
             if b[0] is None:
                 why.append(f"{second}: {b[3]}")
-            if not why:
-                mismatch = paired_rows_match(rows, first, second, check_nll=True)
-                if mismatch:
-                    why.append(mismatch)
             if why:
                 rec["nll_pairs"][pair] = (None, "; ".join(why))
             else:
@@ -727,9 +856,11 @@ def read_pairs(sets, suite: str):
                     by_species.setdefault(r["species_slug"], []).append(d)
                 row["low"], row["high"] = species_interval(by_species, row["seed_string"])
             out.append(row)
-    lineage = [r for r in out if r["split"] == "lineage"]
-    for r, p in zip(lineage, holm([r["sign_p"] for r in lineage])):
-        r["holm_p"] = p
+    # One deciding Holm family: the 8 lineage contrasts C0..C7 read together (--suite all).
+    if suite == "all":
+        lineage = [r for r in out if r["split"] == "lineage"]
+        for r, p in zip(lineage, holm([r["sign_p"] for r in lineage])):
+            r["holm_p"] = p
     return out
 
 
@@ -920,7 +1051,13 @@ def set_row(r, suite: str):
 
 
 def pair_row(r):
-    lineage = r["split"] == "lineage"
+    decides_family = r["suite"] == "all" and r["split"] == "lineage"
+    if decides_family:
+        decides = "Holm family (C0-C7, 0.05)"
+    elif r["split"] == "lineage":
+        decides = "no, stage subset"
+    else:
+        decides = "no, shown beside"
     return {
         "suite": r["suite"],
         "split": r["split"],
@@ -942,7 +1079,7 @@ def pair_row(r):
         "sign_p_one_sided": p6(r["sign_p"]),
         "holm_p": p6(r["holm_p"]),
         "holm_below_0.05": "" if r["holm_p"] is None else ("yes" if r["holm_p"] < ALPHA else "no"),
-        "decides": "Holm family" if lineage else "no, shown beside",
+        "decides": decides,
         "seed_string": r["seed_string"],
         "reads": EA_READS,
     }
@@ -1054,13 +1191,18 @@ def summary(suite, species, results, by_set, sets, pairs, nll_pairs, censor_rows
         "primary EA-exact contrasts (better > 0.02, same within 0.02, worse < -0.02; difference = first minus second)",
     ]
     for r in pairs:
+        if r["holm_p"] is not None:
+            holm_tail = f", Holm p {p6(r['holm_p'])} (level 0.05)"
+        elif r["split"] == "lineage":
+            holm_tail = ", decides nothing (stage subset)"
+        else:
+            holm_tail = ", decides nothing"
         lines.append(
             f"{r['split']} {r['pair']} {r['first']} - {r['second']}: compared {r['compared']} of {r['datasets']}, "
             f"left out {r['left_out']}, better {r['better']}, same {r['same']}, worse {r['worse']}; "
             f"median {f6(r['median'])} ({f6(r['low'])} to {f6(r['high'])}) over {r['species']} species, "
             f"sign {sign_word(r['median']) if r['median'] is not None else 'none'}; "
-            f"one-sided sign p {p6(r['sign_p'])}"
-            + (f", Holm p {p6(r['holm_p'])}" if r["holm_p"] is not None else ", decides nothing")
+            f"one-sided sign p {p6(r['sign_p'])}{holm_tail}"
         )
     lines += [
         "",
@@ -1190,10 +1332,14 @@ def main(argv=None):
         print(f"stop: {e}", file=sys.stderr)
         return 2
 
-    os.makedirs(args.out, exist_ok=True)
-    for name, payload in outputs.items():
-        with open(os.path.join(args.out, name), "w", encoding="utf-8", newline="\n") as f:
-            f.write(payload)
+    try:
+        os.makedirs(args.out, exist_ok=True)
+        for name, payload in outputs.items():
+            with open(os.path.join(args.out, name), "w", encoding="utf-8", newline="\n") as f:
+                f.write(payload)
+    except OSError as e:
+        print(f"stop: {e}", file=sys.stderr)
+        return 2
     print(outputs["summary.txt"], end="")
     return 0
 

@@ -116,6 +116,7 @@ def result(
     rows,
     *,
     dataset="synthia_coli__drug_a",
+    antibiotic=None,
     seed=42,
     arms=ALL_FITTABLE_ARMS,
     r_above=(2, 2, 2, 2, 2),
@@ -267,7 +268,7 @@ def result(
         "eval_config": settings(cfg_seed),
         "id": dataset,
         "species_slug": dataset.split("__")[0],
-        "antibiotic": dataset.split("__")[1].replace("_", " "),
+        "antibiotic": dataset.split("__")[1].replace("_", " ") if antibiotic is None else antibiotic,
         "plan": plan or {"kind": "lineage", "seed": seed},
         "arms": sorted(arms),
         "min_support": 3,
@@ -311,11 +312,13 @@ def expect_row(
     plan="lineage-s42",
     seed=42,
     arms=",".join(ALL_FITTABLE_ARMS),
+    antibiotic=None,
 ):
     sub = "lineage" if split == "lineage" else "study"
     return {
         "dataset": dataset,
         "species_slug": dataset.split("__")[0],
+        "antibiotic": dataset.split("__")[1].replace("_", " ") if antibiotic is None else antibiotic,
         "split": split,
         "plan": plan,
         "seed": str(seed),
@@ -324,24 +327,36 @@ def expect_row(
     }
 
 
-def write_run(tmp, entries, fingerprint="f00d"):
+def write_run(tmp, entries, fingerprint="f00d", report_n_mic=None):
     tmp = pathlib.Path(tmp)
     results, release = tmp / "results", tmp / "release"
     (release / "datasets").mkdir(parents=True, exist_ok=True)
     cols = SCORE.EXPECT_COLUMNS
     lines = ["\t".join(cols)]
+    inferred_n_mic = {}
+    for exp, doc in entries:
+        ds = exp["dataset"]
+        if isinstance(doc, dict) and isinstance(doc.get("tested"), list):
+            inferred_n_mic[ds] = max(inferred_n_mic.get(ds, 0), len(doc["tested"]))
     for exp, doc in entries:
         lines.append("\t".join(exp[c] for c in cols))
-        report = release / "datasets" / f"{exp['dataset']}.json"
-        report.write_text(
-            json.dumps({
-                "id": exp["dataset"],
-                "input_fingerprint": fingerprint,
-                "eval_config": settings(42),
-                "samples": [{"id": "SYNTHETIC"}],
-            }),
-            encoding="utf-8",
-        )
+        ds = exp["dataset"]
+        if isinstance(report_n_mic, dict) and ds in report_n_mic:
+            rep_n = report_n_mic[ds]
+        elif isinstance(report_n_mic, int):
+            rep_n = report_n_mic
+        else:
+            rep_n = inferred_n_mic.get(ds, 0)
+        report_doc = {
+            "id": ds,
+            "input_fingerprint": fingerprint,
+            "eval_config": settings(42),
+            "samples": [{"id": "SYNTHETIC"}],
+        }
+        if rep_n is not None:
+            report_doc["mic"] = {"n": rep_n}
+        report = release / "datasets" / f"{ds}.json"
+        report.write_text(json.dumps(report_doc), encoding="utf-8")
         if doc is not None:
             path = results / exp["file"]
             path.parent.mkdir(parents=True, exist_ok=True)

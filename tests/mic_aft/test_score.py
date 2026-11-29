@@ -1,6 +1,8 @@
 """Tests for scripts/mic-aft/score.py on SYNTHETIC cohorts across all 9 arms.
 
-Cohort A has 5 folds of 2 genomes (6 Exact, 2 AtMost, 2 Above; 5 R, 5 S):
+Base 10-row pattern (replicated 5x in cohort_a so each fold has 10 genomes and
+every censor/category stratum has >= 10 genomes: 30 Exact, 10 AtMost, 10 Above;
+25 R, 25 S):
 
   fold  MIC        call  rel   ord  grp   cens  aft   aft_amr lin_amr resid
   0     exact 1    S     1.4    1   1.2   1.1   1.0   1.0     1.2     1.0   (resid trees=0)
@@ -21,6 +23,7 @@ import io
 import json
 import math
 import os
+import pathlib
 import tempfile
 import unittest
 
@@ -30,10 +33,11 @@ except ModuleNotFoundError:
     import common
 
 score = common.SCORE
+compare = common.load("compare")
 R = common.row
 
 
-def cohort_a():
+def _base_rows():
     return [
         R(0, 1, "Exact", False, released=1.4, ordered=1, grouped_holdout=1.2, censored_screen=1.1,
           aft=1.0, aft_amr=1.0, linear_aft_amr=1.2, amr_plus_k31_resid=1.0),
@@ -58,10 +62,15 @@ def cohort_a():
     ]
 
 
-def run(entries, probe=None, preseed_stale=False):
+def cohort_a():
+    """50-row SYNTHETIC cohort (5 folds x 10 genomes; 30 Exact, 10 AtMost, 10 Above; 25 R, 25 S)."""
+    return [dict(r) for _ in range(5) for r in _base_rows()]
+
+
+def run(entries, probe=None, preseed_stale=False, report_n_mic=None):
     """Run score.main on a SYNTHETIC fixture: (code, checks, scores_or_None, folds_or_None)."""
     with tempfile.TemporaryDirectory() as tmp:
-        expect, results, release = common.write_run(tmp, entries)
+        expect, results, release = common.write_run(tmp, entries, report_n_mic=report_n_mic)
         out = os.path.join(tmp, "out")
         if preseed_stale:
             os.makedirs(out, exist_ok=True)
@@ -76,9 +85,10 @@ def run(entries, probe=None, preseed_stale=False):
                 with open(os.path.join(pdir, name), "w", encoding="utf-8") as f:
                     json.dump(doc, f)
             args.append(pdir)
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             code = score.main(args)
-        _, checks = common.read_tsv(os.path.join(out, "checks.tsv"))
+        cp = os.path.join(out, "checks.tsv")
+        checks = common.read_tsv(cp)[1] if os.path.exists(cp) else None
         sp = os.path.join(out, "scores.tsv")
         fp = os.path.join(out, "folds.tsv")
         scores = common.read_tsv(sp) if os.path.exists(sp) else None
@@ -105,23 +115,18 @@ class AftIntervalNllParity(unittest.TestCase):
             a = (dv - half - df) / ds
             b = (dv + half - df) / ds
             if censor == "AtMost":
-                # -ln(1 / (1 + exp(-b))) = ln(1 + exp(-b))
                 if b >= 0:
                     return float((one + (-b).exp()).ln())
                 return float(-b + (one + b.exp()).ln())
             if censor == "Above":
-                # -ln(1 / (1 + exp(b))) = ln(1 + exp(b))
                 if b <= 0:
                     return float((one + b.exp()).ln())
                 return float(b + (one + (-b).exp()).ln())
             if censor == "Exact":
-                # F(b) - F(a) computed directly in 80-digit precision
                 fb = one / (one + (-b).exp()) if b >= 0 else b.exp() / (one + b.exp())
                 fa = one / (one + (-a).exp()) if a >= 0 else a.exp() / (one + a.exp())
                 if fb - fa > 0:
                     return float(-(fb - fa).ln())
-                # For extreme |a|, |b| > 180 where even 80 digits underflow F(b) - F(a),
-                # use the exact algebraic factorization in 80-digit precision.
                 inv = one / ds
                 sp_a = a + (one + (-a).exp()).ln() if a > 0 else (one + a.exp()).ln()
                 sp_nb = -b + (one + b.exp()).ln() if -b > 0 else (one + (-b).exp()).ln()
@@ -138,8 +143,6 @@ class AftIntervalNllParity(unittest.TestCase):
                         self.assertAlmostEqual(got, want, places=12, msg=(sigma, v, f, censor))
 
     def test_extreme_tails_stay_finite_and_match_asymptotics(self):
-        # At |f| = 50 (and 500), naive float CDF subtraction underflows to 0.0,
-        # while the overflow-free softplus identity matches the 80-digit oracle.
         for sigma in (0.1, 0.5, 1.0, 1.5, 5.0, 50.0):
             inv = 1.0 / sigma
             exact_const = -math.log(-math.expm1(-inv))
@@ -150,7 +153,6 @@ class AftIntervalNllParity(unittest.TestCase):
                     self.assertGreaterEqual(val, 0.0, (sigma, f, censor))
                     oracle = self._analytic_nll(f, 0.0, censor, sigma)
                     self.assertAlmostEqual(val, oracle, places=10, msg=(sigma, f, censor))
-            # Symmetry for Exact around v, and AtMost/Above mirror around v + 0.5.
             self.assertAlmostEqual(
                 score.aft_interval_nll(50.0, 0.0, "Exact", sigma),
                 score.aft_interval_nll(-50.0, 0.0, "Exact", sigma),
@@ -161,10 +163,8 @@ class AftIntervalNllParity(unittest.TestCase):
                 score.aft_interval_nll(-49.5, 0.0, "Above", sigma),
                 places=12,
             )
-            # AtMost far left and Above far right have NLL ~ 0.
             self.assertLess(score.aft_interval_nll(-500.0, 0.0, "AtMost", 0.5), 1e-12)
             self.assertLess(score.aft_interval_nll(500.0, 0.0, "Above", 0.5), 1e-12)
-            # Exact constant term is exact at the center f = 0.
             center = score.aft_interval_nll(0.0, 0.0, "Exact", sigma)
             self.assertAlmostEqual(center, 2.0 * score.softplus(-0.5 * inv) + exact_const, places=12)
 
@@ -184,7 +184,7 @@ class AllNineArmsEndToEnd(unittest.TestCase):
     def test_all_nine_arms_score_and_fold_breakdown(self):
         doc = common.result(
             cohort_a(),
-            holdout_fallbacks=(None, "fewer than 2 lineage groups; fell back to copy groups", None, None, None),
+            holdout_fallbacks=(None, "few_groups_fallback_copy_groups", None, None, None),
         )
         code, checks, scores, folds = run([(common.expect_row(), doc)])
         self.assertEqual(code, 0)
@@ -198,35 +198,32 @@ class AllNineArmsEndToEnd(unittest.TestCase):
         self.assertEqual([r["arm"] for r in srows], score.ARMS)
         arm = by_arm(scores)
 
-        # Released: steps [1,-3 | 1,6 | 3,1 | -1,-2 | 6,5]
-        # Exact (6): 1,2,4,3,0,5 vs 1,1,3,1,-1,6 -> 5/6
-        # AtMost (2): -3,-3 vs -3,-2 -> both <= -2 -> 2/2
-        # Above (2): 6,6 vs 6,5 -> 6>=6 (ok), 5>=6 (miss) -> 1/2
-        # All (10): 8/10
+        # Released (5x base pattern):
+        # Exact (30): 25/30; AtMost (10): 10/10; Above (10): 5/10; All (50): 40/50.
         self.assertEqual(
             (arm["released"]["ea_exact_count"], arm["released"]["ea_exact_n"],
              arm["released"]["ea_atmost_count"], arm["released"]["ea_atmost_n"],
              arm["released"]["ea_above_count"], arm["released"]["ea_above_n"],
              arm["released"]["ea_all_count"], arm["released"]["ea_all_n"]),
-            ("5", "6", "2", "2", "1", "2", "8", "10"),
+            ("25", "30", "10", "10", "5", "10", "40", "50"),
         )
+        self.assertEqual(arm["released"]["unavailable"], "no")
+        self.assertEqual(arm["released"]["antibiotic"], "drug a")
+
         # Non-probabilistic arms have blank NLL columns.
         for non_prob in ("released", "ordered", "median", "grouped-holdout", "censored-screen"):
             for col in ("interval_nll", "interval_nll_n", "interval_nll_exact",
                         "interval_nll_atmost", "interval_nll_above"):
                 self.assertEqual(arm[non_prob][col], "", (non_prob, col))
 
-        # linear-aft-amr: steps [1,-3 | 2,6 | 4,3 | 0,-1 | 5,4]
-        # AtMost: fold 0 (-3 <= -2 ok), fold 3 (-1 <= -2 miss) -> 1/2
-        # Above: fold 1 (6 >= 6 ok), fold 4 (4 >= 6 miss) -> 1/2
-        # Exact: 6/6
+        # linear-aft-amr (5x): Exact 30/30, AtMost 5/10, Above 5/10, All 40/50.
         self.assertEqual(
             (arm["linear-aft-amr"]["ea_exact_count"], arm["linear-aft-amr"]["ea_atmost_count"],
              arm["linear-aft-amr"]["ea_above_count"], arm["linear-aft-amr"]["ea_all_count"]),
-            ("6", "1", "1", "8"),
+            ("30", "5", "5", "40"),
         )
 
-        # Probabilistic arms record exact recomputed NLL overall and by censor type.
+        # Probabilistic arms record exact recomputed NLL pooled over test rows overall and by censor.
         for prob in ("aft", "aft-amr", "linear-aft-amr", "amr-plus-k31-resid"):
             spec = score.ARM_BY_NAME[prob]
             nlls = [
@@ -238,29 +235,36 @@ class AllNineArmsEndToEnd(unittest.TestCase):
             atmost_nlls = [v for r, v in zip(doc["tested"], nlls) if r["censor"] == "AtMost"]
             above_nlls = [v for r, v in zip(doc["tested"], nlls) if r["censor"] == "Above"]
             self.assertEqual(arm[prob]["interval_nll"], f"{sum(nlls) / len(nlls):.9f}")
-            self.assertEqual(arm[prob]["interval_nll_n"], "10")
+            self.assertEqual(arm[prob]["interval_nll_n"], "50")
             self.assertEqual(arm[prob]["interval_nll_exact"], f"{sum(exact_nlls) / len(exact_nlls):.9f}")
-            self.assertEqual(arm[prob]["interval_nll_exact_n"], "6")
+            self.assertEqual(arm[prob]["interval_nll_exact_n"], "30")
             self.assertEqual(arm[prob]["interval_nll_atmost"], f"{sum(atmost_nlls) / len(atmost_nlls):.9f}")
-            self.assertEqual(arm[prob]["interval_nll_atmost_n"], "2")
+            self.assertEqual(arm[prob]["interval_nll_atmost_n"], "10")
             self.assertEqual(arm[prob]["interval_nll_above"], f"{sum(above_nlls) / len(above_nlls):.9f}")
-            self.assertEqual(arm[prob]["interval_nll_above_n"], "2")
+            self.assertEqual(arm[prob]["interval_nll_above_n"], "10")
 
-        # folds.tsv has 5 folds * 9 arms = 45 rows with exact metadata.
+        # folds.tsv has 5 folds * 9 arms = 45 rows, ZERO censor-stratum columns, and exact fold metadata.
         fhead, frows = folds
         self.assertEqual(fhead, score.FOLD_COLUMNS)
+        for banned in ("test_exact", "test_atmost", "test_above", "ea_exact_count", "ea_exact_n"):
+            self.assertNotIn(banned, fhead)
         self.assertEqual(len(frows), 5 * 9)
         by_fa = {(int(r["fold"]), r["arm"]): r for r in frows}
         self.assertEqual(by_fa[(0, "released")]["trees"], "7")
         self.assertEqual(by_fa[(0, "released")]["sigma"], "")
+        self.assertEqual(by_fa[(0, "released")]["unavailable"], "no")
+        self.assertEqual(by_fa[(0, "released")]["test_mic"], "10")
+        self.assertEqual(by_fa[(0, "released")]["ea_all_count"], "10")
+        self.assertEqual(by_fa[(0, "released")]["ea_all"], "1.000000")
         self.assertEqual(by_fa[(1, "grouped-holdout")]["holdout_fallback"],
-                         "fewer than 2 lineage groups; fell back to copy groups")
+                         "few_groups_fallback_copy_groups")
         self.assertEqual(by_fa[(1, "grouped-holdout")]["holdout_unit"], "lineage")
         self.assertEqual(by_fa[(2, "linear-aft-amr")]["lambda"], "1")
         self.assertEqual(by_fa[(4, "linear-aft-amr")]["lambda"], "0.01")
         self.assertEqual(by_fa[(0, "amr-plus-k31-resid")]["residual_trees"], "0")
         self.assertEqual(by_fa[(1, "amr-plus-k31-resid")]["residual_trees"], "2")
         self.assertEqual(by_fa[(0, "amr-plus-k31-resid")]["interval_nll"], by_fa[(0, "aft-amr")]["interval_nll"])
+        self.assertNotEqual(by_fa[(0, "amr-plus-k31-resid")]["interval_nll"], "")
 
         # Outputs hold aggregates only: no genome IDs, sequences, or gene names.
         for col in head + fhead:
@@ -275,8 +279,6 @@ class ZeroTreeCheck(unittest.TestCase):
         self.assertIsNotNone(scores)
         self.assertIsNotNone(folds)
 
-        # Perturb one tested row in fold 0 (where residual_trees == 0) by 1e-9.
-        # Also update fold 0's test_nll so nll_check still passes and isolates zero_tree_check!
         bad = common.result(cohort_a(), residual_trees=(0, 2, 0, 3, 0))
         bad["tested"][0]["amr_plus_k31_resid"] += 1e-9
         sigma0 = bad["folds"][0]["amr_plus_k31_resid"]["sigma"]
@@ -294,7 +296,6 @@ class ZeroTreeCheck(unittest.TestCase):
         self.assertIsNone(folds)
 
     def test_zero_tree_fails_on_unfrozen_sigma_or_wrong_base_arm(self):
-        # Different sigma from aft-amr even on a fold with residual_trees > 0.
         bad_sigma = common.result(
             cohort_a(),
             sigmas={
@@ -308,7 +309,6 @@ class ZeroTreeCheck(unittest.TestCase):
         self.assertIsNone(scores)
         self.assertIsNone(folds)
 
-        # Wrong base_arm string.
         bad_base = common.result(cohort_a())
         bad_base["folds"][1]["amr_plus_k31_resid"]["base_arm"] = "aft"
         code, checks, scores, _ = run([(common.expect_row(), bad_base)])
@@ -316,8 +316,6 @@ class ZeroTreeCheck(unittest.TestCase):
         self.assertIsNone(scores)
 
     def test_zero_tree_rejects_signed_zero_and_one_ulp_difference(self):
-        # Fold 0 has residual_trees == 0. Set aft_amr to +0.0 and amr_plus_k31_resid to -0.0
-        # on row 0; float(-0.0) == float(0.0) is True, but IEEE-754 bits differ!
         rows = cohort_a()
         rows[0]["aft_amr"] = 0.0
         rows[0]["amr_plus_k31_resid"] = 0.0
@@ -329,7 +327,6 @@ class ZeroTreeCheck(unittest.TestCase):
         self.assertIsNone(scores)
         self.assertIsNone(folds)
 
-        # 1 ULP difference via math.nextafter on a residual_trees == 0 fold.
         bad_ulp = common.result(cohort_a(), residual_trees=(0, 2, 0, 3, 0))
         bad_ulp["tested"][0]["amr_plus_k31_resid"] = math.nextafter(
             bad_ulp["tested"][0]["aft_amr"], math.inf
@@ -341,31 +338,42 @@ class ZeroTreeCheck(unittest.TestCase):
         self.assertIsNone(folds)
 
     def test_zero_tree_rejects_mismatched_base_trees_and_val_nlls(self):
-        # base_trees != aft_amr.trees
         bad_bt = common.result(cohort_a())
         bad_bt["folds"][1]["amr_plus_k31_resid"]["base_trees"] += 1
         code, checks, scores, _ = run([(common.expect_row(), bad_bt)])
         self.assertEqual((code, checks[0]["zero_tree_check"], checks[0]["ok"]), (1, "differs", "no"))
         self.assertIsNone(scores)
 
-        # base_val_nll != aft_amr.val_nll
         bad_bvn = common.result(cohort_a())
         bad_bvn["folds"][1]["amr_plus_k31_resid"]["base_val_nll"] = math.nextafter(0.85, math.inf)
         code, checks, scores, _ = run([(common.expect_row(), bad_bvn)])
         self.assertEqual((code, checks[0]["nll_check"], checks[0]["zero_tree_check"]), (1, "ok", "differs"))
         self.assertIsNone(scores)
 
-        # residual_trees == 0 with val_nll != aft_amr.val_nll
         bad_rvn = common.result(cohort_a(), residual_trees=(0, 2, 0, 3, 0))
         bad_rvn["folds"][0]["amr_plus_k31_resid"]["val_nll"] = 0.84
         code, checks, scores, _ = run([(common.expect_row(), bad_rvn)])
         self.assertEqual((code, checks[0]["nll_check"], checks[0]["zero_tree_check"]), (1, "ok", "differs"))
         self.assertIsNone(scores)
 
-    def test_zero_tree_kills_m10_aft_amr_unavailable_while_resid_available(self):
-        # Mutant M10: aft-amr is in arms and marked unavailable while amr-plus-k31-resid stays available.
+    def test_zero_tree_kills_f25_fault57_aft_amr_unavailable_while_resid_available(self):
+        # Case A: aft-amr marked unavailable with fold dicts omitted.
         doc = common.result(cohort_a(), arm_unavailable={"aft-amr": "fold 0 failed"})
         code, checks, scores, folds = run([(common.expect_row(), doc)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["predictions"], checks[0]["nll_check"],
+                          checks[0]["zero_tree_check"], checks[0]["ok"]),
+                         (1, "whole", "ok", "differs", "no"))
+        self.assertIsNone(scores)
+        self.assertIsNone(folds)
+
+        # Case B (kills Fault 57 specifically): aft-amr is marked unavailable with None predictions,
+        # residual_trees are all > 0, and fold["aft_amr"] dicts STILL carry matching sigma/trees/val_nll,
+        # so ONLY `has_aft_amr and arm_unavailable(result, "aft-amr")` catches it.
+        doc_with_folds = common.result(cohort_a(), residual_trees=(1, 2, 1, 3, 1))
+        doc_with_folds["aft_amr_unavailable"] = "fold 0 failed"
+        for r in doc_with_folds["tested"]:
+            r.pop("aft_amr", None)
+        code, checks, scores, folds = run([(common.expect_row(), doc_with_folds)], preseed_stale=True)
         self.assertEqual((code, checks[0]["predictions"], checks[0]["nll_check"],
                           checks[0]["zero_tree_check"], checks[0]["ok"]),
                          (1, "whole", "ok", "differs", "no"))
@@ -396,7 +404,6 @@ class NllAndProgramChecks(unittest.TestCase):
             self.assertIsNone(folds, arm)
 
     def test_nll_check_rejects_null_missing_negative_val_nll_base_val_nll_and_bad_lambda(self):
-        # val_nll: None (serde_json NaN/Inf), missing val_nll, negative val_nll
         for label, mutate in [
             ("val_nll_null", lambda d: d["folds"][0]["aft"].__setitem__("val_nll", None)),
             ("val_nll_missing", lambda d: d["folds"][0]["aft"].pop("val_nll")),
@@ -443,25 +450,19 @@ class NllAndProgramChecks(unittest.TestCase):
 
     def test_program_check_rejects_missing_malformed_sha_bad_count_or_bad_column_rows(self):
         cases = []
-        # Missing program_inputs
         cases.append(("missing", common.result(cohort_a(), prog_inputs=None)))
-        # Uppercase hex in sha256
         doc_up = common.result(cohort_a())
         doc_up["program_inputs"]["tables_sha256"] = "A" * 64
         cases.append(("uppercase_sha", doc_up))
-        # Short sha256
         doc_short = common.result(cohort_a())
         doc_short["program_inputs"]["tables_sha256"] = "a" * 63
         cases.append(("short_sha", doc_short))
-        # tables_read != samples
         doc_cnt = common.result(cohort_a())
         doc_cnt["program_inputs"]["tables_read"] = doc_cnt["samples"] - 1
         cases.append(("count_mismatch", doc_cnt))
-        # Invalid column
         doc_col = common.result(cohort_a())
         doc_col["program_inputs"]["column"] = "gene"
         cases.append(("bad_column", doc_col))
-        # Invalid rows
         doc_rows = common.result(cohort_a())
         doc_rows["program_inputs"]["rows"] = "stress"
         cases.append(("bad_rows", doc_rows))
@@ -516,7 +517,7 @@ class NllAndProgramChecks(unittest.TestCase):
         self.assertEqual(len(study_folds), 5)
         self.assertEqual({r["holdout_unit"] for r in study_folds}, {"study"})
 
-    def test_unavailable_arm_leaves_metrics_blank_and_counts_folds(self):
+    def test_unavailable_arm_writes_yes_leaves_metrics_blank_and_counts_folds(self):
         doc = common.result(
             cohort_a(),
             arm_unavailable={"amr-plus-k31-resid": "fold 2 failed"},
@@ -525,11 +526,14 @@ class NllAndProgramChecks(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(checks[0]["zero_tree_check"], "not applicable")
         arm = by_arm(scores)
-        self.assertEqual(arm["amr-plus-k31-resid"]["unavailable"], "fold 2 failed")
+        self.assertEqual(arm["amr-plus-k31-resid"]["unavailable"], "yes")
+        self.assertEqual(arm["aft-amr"]["unavailable"], "no")
         self.assertEqual(arm["amr-plus-k31-resid"]["ea_exact"], "")
         self.assertEqual(arm["amr-plus-k31-resid"]["interval_nll"], "")
         self.assertEqual(arm["amr-plus-k31-resid"]["folds_undefined"], "5")
-        self.assertEqual(arm["aft-amr"]["ea_exact_count"], "6")
+        self.assertEqual(arm["aft-amr"]["ea_exact_count"], "30")
+        resid_folds = [r for r in folds[1] if r["arm"] == "amr-plus-k31-resid"]
+        self.assertEqual({r["unavailable"] for r in resid_folds}, {"yes"})
 
     def test_rround_half_away_from_zero_and_median_leak_rejection(self):
         self.assertEqual(
@@ -565,13 +569,12 @@ class NllAndProgramChecks(unittest.TestCase):
 
 class StrictTypesAndContainers(unittest.TestCase):
     def test_bool_masquerading_as_int_or_float_rejected_everywhere(self):
-        # Kills mutant M5: every bool below equals the true numeric value under Python ==
-        # (True == 1 == 1.0, False == 0), so only strict bool rejection catches it.
         cases = [
             ("pred_released_bool", "predictions", lambda d: d["tested"][0].__setitem__("released", True)),
             ("pred_ordered_bool", "predictions", lambda d: d["tested"][0].__setitem__("ordered", True)),
             ("pred_aft_bool", "predictions", lambda d: d["tested"][0].__setitem__("aft", True)),
-            ("pred_median_bool", "predictions", lambda d: d["tested"][4].__setitem__("median", True)),
+            ("pred_median_bool", "predictions",
+             lambda d: next(r for r in d["tested"] if r["fold"] == 2).__setitem__("median", True)),
             ("sigma_bool", "nll_check", lambda d: d["folds"][0]["aft_amr"].__setitem__("sigma", True)),
             ("test_exact_bool", "fold_counts", lambda d: d["folds"][0].__setitem__("test_exact", True)),
             ("test_resistant_bool", "fold_counts", lambda d: d["folds"][0].__setitem__("test_resistant", False)),
@@ -600,7 +603,6 @@ class StrictTypesAndContainers(unittest.TestCase):
             self.assertIsNone(scores, label)
             self.assertIsNone(folds, label)
 
-        # Also test train_exact / train_mic as bool matching exact 1 / 1 on a 2-genome 2-fold cohort.
         tiny = [
             R(0, 1, "Exact", False, released=1.0, ordered=1, grouped_holdout=1.0, censored_screen=1.0,
               aft=1.0, aft_amr=1.0, linear_aft_amr=1.0, amr_plus_k31_resid=1.0),
@@ -612,7 +614,7 @@ class StrictTypesAndContainers(unittest.TestCase):
                                 sigmas={"aft": (1.0, 1.0), "aft-amr": (1.0, 1.0),
                                         "linear-aft-amr": (1.0, 1.0), "amr-plus-k31-resid": (1.0, 1.0)},
                                 lambdas=(0.1, 0.1))
-            doc["folds"][0][field] = True  # True == 1, matches true count 1!
+            doc["folds"][0][field] = True
             code, checks, scores, _ = run([(common.expect_row(), doc)])
             self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (1, "differs", "no"), field)
             self.assertIsNone(scores, field)
@@ -650,7 +652,6 @@ class StrictTypesAndContainers(unittest.TestCase):
         self.assertEqual((code, checks[1]["fingerprint"], checks[1]["ok"]), (1, "differs", "no"))
         self.assertIsNone(scores)
 
-        # Empty fingerprint on seed-42 must also fail probe confirmation
         s42_empty = common.result(cohort_a(), seed=42, fingerprint="")
         probe_doc = common.result(cohort_a(), seed=42, fingerprint="f00d")
         code, checks, scores, _ = run(
@@ -661,27 +662,595 @@ class StrictTypesAndContainers(unittest.TestCase):
         self.assertIsNone(scores)
 
     def test_median_check_impossibility_guards(self):
-        # Bool n_mic
         doc_bool = common.result(cohort_a())
         doc_bool["n_mic"] = False
         code, checks, scores, _ = run([(common.expect_row(), doc_bool)])
         self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (1, "differs", "no"))
         self.assertIsNone(scores)
 
-        # sum(test_mic) > n_mic (10 > 5)
         doc_gt = common.result(cohort_a())
         doc_gt["n_mic"] = 5
         code, checks, scores, _ = run([(common.expect_row(), doc_gt)])
         self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (1, "differs", "no"))
         self.assertIsNone(scores)
 
-        # Not unavailable, yet folds is empty
         doc_empty = common.result(cohort_a())
         doc_empty["folds"] = []
         doc_empty["tested"] = []
         code, checks, scores, _ = run([(common.expect_row(), doc_empty)])
         self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (1, "differs", "no"))
         self.assertIsNone(scores)
+
+
+class Ruling79HygieneAndFailClosed(unittest.TestCase):
+    def test_finding1_zero_free_text_leaks_across_all_outputs_and_closed_allowlists(self):
+        fake_id = "SYNID_99001122"
+        fake_gene = "synGeneX9"
+        tag = f"{fake_id} {fake_gene}"
+
+        # 1. Plant made-up ID and gene name in EVERY allowed free-text field of passing results
+        #    (unavailable reasons, class_check, catalog_version, screen.fallback), run score.py
+        #    and compare.py --suite all, and assert 0 lines carry either tag in ANY output file.
+        with tempfile.TemporaryDirectory() as tmp:
+            sp_dir = os.path.join(tmp, "synthia_coli")
+            os.makedirs(sp_dir)
+            entries = []
+            for seed in (42, 43, 44, 45, 46, 47):
+                arms = common.ALL_FITTABLE_ARMS if seed < 45 else ("released",)
+                exp = common.expect_row(seed=seed, plan=f"lineage-s{seed}", arms=",".join(arms))
+                unavail = {"linear-aft-amr": f"unavail {tag}"} if seed < 45 else {}
+                doc = common.result(cohort_a(), seed=seed, arms=arms, arm_unavailable=unavail)
+                doc["class_check"] = f"fold 0 note {tag}"
+                if "program_inputs" in doc:
+                    doc["program_inputs"]["catalog_version"] = f"ver-{tag}"
+                for fold in doc["folds"]:
+                    for key in ("censored_screen", "aft", "aft_amr"):
+                        if key in fold and isinstance(fold[key], dict) and "screen" in fold[key]:
+                            fold[key]["screen"]["fallback"] = f"screen-{tag}"
+                entries.append((exp, doc))
+
+            expect, results, release = common.write_run(sp_dir, entries)
+            score_out = os.path.join(sp_dir, "score")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(score.main([str(expect), str(results), str(release), score_out]), 0)
+
+            cmp_out = os.path.join(tmp, "compare")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(compare.main(["--out", cmp_out, "--suite", "all", score_out]), 0)
+
+            checked_files = [
+                os.path.join(score_out, "checks.tsv"),
+                os.path.join(score_out, "scores.tsv"),
+                os.path.join(score_out, "folds.tsv"),
+                os.path.join(cmp_out, "datasets.tsv"),
+                os.path.join(cmp_out, "pairs.tsv"),
+                os.path.join(cmp_out, "nll_pairs.tsv"),
+                os.path.join(cmp_out, "censor_summary.tsv"),
+                os.path.join(cmp_out, "left_out.tsv"),
+                os.path.join(cmp_out, "summary.txt"),
+            ]
+            for path in checked_files:
+                text = pathlib.Path(path).read_text(encoding="utf-8")
+                for line in text.splitlines():
+                    self.assertNotIn(fake_id, line, path)
+                    self.assertNotIn(fake_gene, line, path)
+
+            # Verify unavailable is strictly "yes" or "no" in both scores.tsv and folds.tsv.
+            _, srows = common.read_tsv(os.path.join(score_out, "scores.tsv"))
+            _, frows = common.read_tsv(os.path.join(score_out, "folds.tsv"))
+            self.assertEqual({r["unavailable"] for r in srows}, {"yes", "no"})
+            self.assertEqual({r["unavailable"] for r in frows}, {"yes", "no"})
+
+        # 2. Planting made-up ID/gene in holdout_unit, holdout_fallback, or antibiotic MUST BE REFUSED.
+        for label, mutate in [
+            ("bad_holdout_unit", lambda d: d["folds"][0]["aft"]["holdout"].__setitem__("unit", tag)),
+            ("bad_holdout_fallback", lambda d: d["folds"][0]["aft"]["holdout"].__setitem__("fallback", tag)),
+            ("free_text_fallback",
+             lambda d: d["folds"][0]["aft"]["holdout"].__setitem__("fallback", "fewer than 2 groups")),
+            ("mismatched_antibiotic", lambda d: d.__setitem__("antibiotic", tag)),
+        ]:
+            doc = common.result(cohort_a())
+            mutate(doc)
+            code, checks, scores, folds = run([(common.expect_row(), doc)], preseed_stale=True)
+            self.assertEqual((code, checks[0]["ok"]), (1, "no"), label)
+            self.assertIsNone(scores, label)
+            self.assertIsNone(folds, label)
+            for v in checks[0].values():
+                self.assertNotIn(fake_id, str(v), label)
+                self.assertNotIn(fake_gene, str(v), label)
+
+        # 3. Every closed-list unit and fallback from src/learn/micplan.rs is accepted.
+        for unit in sorted(score.VALID_HOLDOUT_UNITS):
+            doc = common.result(cohort_a(), holdout_unit=unit)
+            code, checks, _, _ = run([(common.expect_row(), doc)])
+            self.assertEqual((code, checks[0]["ok"]), (0, "yes"), unit)
+        for fb in sorted(score.VALID_HOLDOUT_FALLBACKS):
+            doc = common.result(cohort_a(), holdout_fallbacks=(fb, None, None, None, None))
+            code, checks, _, _ = run([(common.expect_row(), doc)])
+            self.assertEqual((code, checks[0]["ok"]), (0, "yes"), fb)
+
+    def test_finding2_folds_omit_strata_and_blank_below_ten_genomes(self):
+        # Build 3 folds: fold 0 has 10 genomes (Exact), fold 1 has 9 genomes (AtMost), fold 2 has 1 genome (Above).
+        # Totals: ea_all_n=20 (>=10), ea_exact_n=10 (>=10), ea_atmost_n=9 (<10), ea_above_n=1 (<10);
+        # 10 R (>=10), 10 S (>=10).
+        rows = []
+        for i in range(10):
+            rows.append(R(0, 1, "Exact", False, released=1.0, ordered=1, grouped_holdout=1.0,
+                          censored_screen=1.0, aft=1.0, aft_amr=1.0, linear_aft_amr=1.0, amr_plus_k31_resid=1.0))
+        for i in range(9):
+            rows.append(R(1, -2, "AtMost", True, released=-2.0, ordered=-2, grouped_holdout=-2.0,
+                          censored_screen=-2.0, aft=-2.0, aft_amr=-2.0, linear_aft_amr=-2.0, amr_plus_k31_resid=-2.0))
+        rows.append(R(2, 5, "Above", True, released=5.0, ordered=5, grouped_holdout=5.0,
+                      censored_screen=5.0, aft=5.0, aft_amr=5.0, linear_aft_amr=5.0, amr_plus_k31_resid=5.0))
+        # Ensure fold 0's training set has at least one Exact MIC too (move 1 Exact to fold 1 -> 9 Exact in fold 0
+        # would break fold 0's 10; instead add a 4th fold with 10 Exact so all training medians exist!).
+        for i in range(10):
+            rows.append(R(3, 3, "Exact", True, released=3.0, ordered=3, grouped_holdout=3.0,
+                          censored_screen=3.0, aft=3.0, aft_amr=3.0, linear_aft_amr=3.0, amr_plus_k31_resid=3.0))
+        doc = common.result(
+            rows,
+            folds=4,
+            r_above=(2, 2, 2, 2),
+            residual_trees=(0, 0, 0, 0),
+            sigmas={a: (1.0, 1.0, 1.0, 1.0) for a in ("aft", "aft-amr", "linear-aft-amr", "amr-plus-k31-resid")},
+            lambdas=(0.1, 0.1, 0.1, 0.1),
+        )
+        code, checks, scores, folds = run([(common.expect_row(), doc)])
+        self.assertEqual((code, checks[0]["ok"]), (0, "yes"))
+
+        # Check folds.tsv: fold 0 (n=10) and fold 3 (n=10) populated; fold 1 (n=9) and fold 2 (n=1) BLANKED.
+        fhead, frows = folds
+        for banned in ("test_exact", "test_atmost", "test_above", "ea_exact_count", "ea_exact_n"):
+            self.assertNotIn(banned, fhead)
+        aft_folds = {int(r["fold"]): r for r in frows if r["arm"] == "aft"}
+        self.assertEqual((aft_folds[0]["test_mic"], aft_folds[0]["ea_all_count"], aft_folds[0]["ea_all"]),
+                         ("10", "10", "1.000000"))
+        self.assertNotEqual(aft_folds[0]["interval_nll"], "")
+        self.assertEqual((aft_folds[1]["test_mic"], aft_folds[1]["ea_all_count"],
+                          aft_folds[1]["ea_all"], aft_folds[1]["interval_nll"]),
+                         ("9", "", "", ""))
+        self.assertEqual((aft_folds[2]["test_mic"], aft_folds[2]["ea_all_count"],
+                          aft_folds[2]["ea_all"], aft_folds[2]["interval_nll"]),
+                         ("1", "", "", ""))
+
+        # Check scores.tsv: Exact (n=20) & All (n=30) populated; AtMost (n=9) & Above (n=1) BLANKED.
+        arm = by_arm(scores)["aft"]
+        self.assertEqual((arm["ea_exact_n"], arm["ea_exact_count"]), ("20", "20"))
+        self.assertNotEqual(arm["interval_nll_exact"], "")
+        self.assertEqual((arm["ea_atmost_n"], arm["ea_atmost_count"], arm["ea_atmost"], arm["interval_nll_atmost"]),
+                         ("9", "", "", ""))
+        self.assertEqual((arm["ea_above_n"], arm["ea_above_count"], arm["ea_above"], arm["interval_nll_above"]),
+                         ("1", "", "", ""))
+
+    def test_finding3_stale_tables_removed_first_and_zero_tracebacks_on_damaged_inputs(self):
+        # Helper that pre-seeds stale outputs, mutates a file on disk, and verifies exit != 0,
+        # no uncaught exception, and stale scores.tsv/folds.tsv deleted.
+        def check_damaged(label, corrupt_fn, expect_checks_file=True):
+            with tempfile.TemporaryDirectory() as tmp:
+                exp = common.expect_row()
+                doc = common.result(cohort_a())
+                expect, results, release = common.write_run(tmp, [(exp, doc)])
+                out = os.path.join(tmp, "out")
+                os.makedirs(out, exist_ok=True)
+                for name in ("checks.tsv", "scores.tsv", "folds.tsv"):
+                    pathlib.Path(out, name).write_text("stale\n", encoding="utf-8")
+                corrupt_fn(tmp, expect, results, release, exp)
+                so, se = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+                    code = score.main([str(expect), str(results), str(release), out])
+                self.assertNotEqual(code, 0, label)
+                self.assertFalse(os.path.exists(os.path.join(out, "scores.tsv")), label)
+                self.assertFalse(os.path.exists(os.path.join(out, "folds.tsv")), label)
+                if expect_checks_file:
+                    self.assertTrue(os.path.exists(os.path.join(out, "checks.tsv")), label)
+                    _, ch = common.read_tsv(os.path.join(out, "checks.tsv"))
+                    self.assertEqual(ch[0]["ok"], "no", label)
+                else:
+                    self.assertFalse(os.path.exists(os.path.join(out, "checks.tsv")), label)
+
+        check_damaged(
+            "truncated_result_json",
+            lambda t, e, res, rel, exp: (res / exp["file"]).write_text('{"format": "grm', encoding="utf-8"),
+        )
+        check_damaged(
+            "empty_result_file",
+            lambda t, e, res, rel, exp: (res / exp["file"]).write_text("", encoding="utf-8"),
+        )
+        check_damaged(
+            "invalid_utf8_result",
+            lambda t, e, res, rel, exp: (res / exp["file"]).write_bytes(b"\xff\xfe{}"),
+        )
+        check_damaged(
+            "trailing_bytes_result",
+            lambda t, e, res, rel, exp: (res / exp["file"]).write_text(
+                (res / exp["file"]).read_text(encoding="utf-8") + " trailing", encoding="utf-8"
+            ),
+        )
+        check_damaged(
+            "truncated_report_json",
+            lambda t, e, res, rel, exp: (rel / "datasets" / f"{exp['dataset']}.json").write_text(
+                '{"id":', encoding="utf-8"
+            ),
+        )
+        check_damaged(
+            "invalid_utf8_report",
+            lambda t, e, res, rel, exp: (rel / "datasets" / f"{exp['dataset']}.json").write_bytes(b"\x80\xff"),
+        )
+        check_damaged(
+            "log2_overflow_10_400",
+            lambda t, e, res, rel, exp: (res / exp["file"]).write_text(
+                json.dumps(
+                    (lambda d: (d["tested"][0].__setitem__("log2", 10 ** 400), d)[1])(common.result(cohort_a()))
+                ),
+                encoding="utf-8",
+            ),
+        )
+        check_damaged(
+            "empty_list_censor",
+            lambda t, e, res, rel, exp: (res / exp["file"]).write_text(
+                json.dumps(
+                    (lambda d: (d["tested"][0].__setitem__("censor", []), d)[1])(common.result(cohort_a()))
+                ),
+                encoding="utf-8",
+            ),
+        )
+        check_damaged(
+            "empty_list_program_column",
+            lambda t, e, res, rel, exp: (res / exp["file"]).write_text(
+                json.dumps(
+                    (lambda d: (d["program_inputs"].__setitem__("column", []), d)[1])(common.result(cohort_a()))
+                ),
+                encoding="utf-8",
+            ),
+        )
+        check_damaged(
+            "empty_list_program_rows",
+            lambda t, e, res, rel, exp: (res / exp["file"]).write_text(
+                json.dumps(
+                    (lambda d: (d["program_inputs"].__setitem__("rows", []), d)[1])(common.result(cohort_a()))
+                ),
+                encoding="utf-8",
+            ),
+        )
+        check_damaged(
+            "damaged_expect_bad_header",
+            lambda t, e, res, rel, exp: e.write_text("bad\theader\n1\t2\n", encoding="utf-8"),
+            expect_checks_file=False,
+        )
+        check_damaged(
+            "damaged_expect_invalid_utf8",
+            lambda t, e, res, rel, exp: e.write_bytes(b"\xff\xfe\n"),
+            expect_checks_file=False,
+        )
+        check_damaged(
+            "damaged_expect_bad_seed",
+            lambda t, e, res, rel, exp: e.write_text(
+                e.read_text(encoding="utf-8").replace("\t42\t", "\tnot_a_seed\t"), encoding="utf-8"
+            ),
+            expect_checks_file=False,
+        )
+
+    def test_finding4_median_check_always_checks_row_medians_and_report_n_mic(self):
+        study_plan = {"kind": "fold-file", "scheme": "study-whole", "fold_file_sha256": "ab"}
+        exp_st = common.expect_row(split="study", plan="study-whole", seed=42)
+
+        # Attack 1 (rvk227 median_probe): raise n_mic by 5 above release report and set row/fold medians to 99.
+        tampered = common.result(cohort_a(), plan=study_plan)
+        tampered["n_mic"] += 5
+        for f in tampered["folds"]:
+            f["train_mic"] += 5
+            f["median"] = 99
+        for r in tampered["tested"]:
+            r["median"] = 99
+        code, checks, scores, folds = run([(exp_st, tampered)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+        self.assertIsNone(folds)
+
+        # Attack 2: genuine train-only study plan (report_n_mic = 55, n_mic = 55, total_test_mic = 50),
+        # but row medians are tampered to 99 while fold medians are valid -> MUST STILL FAIL median_check.
+        row_tampered = common.result(cohort_a(), plan=study_plan)
+        row_tampered["n_mic"] = 55
+        row_tampered["n_exact"] = 35
+        for f in row_tampered["folds"]:
+            f["train_mic"] += 5
+            f["train_exact"] += 5
+        for r in row_tampered["tested"]:
+            r["median"] = 99
+        code, checks, scores, _ = run([(exp_st, row_tampered)], report_n_mic=55, preseed_stale=True)
+        self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+        # Legitimate study plan with 5 train-only MIC genomes verified against report_n_mic = 55
+        # and consistent row medians == fold medians passes with median_check == "not possible".
+        legit = common.result(cohort_a(), plan=study_plan)
+        legit["n_mic"] = 55
+        legit["n_exact"] = 35
+        for f in legit["folds"]:
+            f["train_mic"] += 5
+            f["train_exact"] += 5
+        code, checks, scores, _ = run([(exp_st, legit)], report_n_mic=55)
+        self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (0, "not possible", "yes"))
+        self.assertIsNotNone(scores)
+
+        # Lineage split cannot claim n_mic different from the release report.
+        lin_bad = common.result(cohort_a())
+        lin_bad["n_mic"] += 5
+        code, checks, scores, _ = run([(common.expect_row(), lin_bad)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+    def test_finding49_missing_keys_nonstring_antibiotic_and_i32_f64_bounds(self):
+        cases = [
+            ("missing_unavailable", lambda d: d.pop("unavailable")),
+            ("missing_released_unavailable", lambda d: d.pop("released_unavailable")),
+            ("missing_median_unavailable", lambda d: d.pop("median_unavailable")),
+            ("missing_antibiotic", lambda d: d.pop("antibiotic")),
+            ("nonstring_antibiotic_bool", lambda d: d.__setitem__("antibiotic", True)),
+            ("nonstring_antibiotic_int", lambda d: d.__setitem__("antibiotic", 42)),
+            ("nonstring_antibiotic_list", lambda d: d.__setitem__("antibiotic", ["drug a"])),
+            ("missing_breakpoint_key", lambda d: d["folds"][0].pop("breakpoint")),
+            ("missing_fold_median_key", lambda d: d["folds"][0].pop("median")),
+            ("missing_tested_ordered_key", lambda d: d["tested"][0].pop("ordered")),
+            ("r_above_over_i32", lambda d: d["folds"][0]["breakpoint"].__setitem__("r_above", 1 << 40)),
+            ("r_above_under_i32", lambda d: d["folds"][0]["breakpoint"].__setitem__("r_above", -(1 << 32))),
+            ("log2_over_i32", lambda d: d["tested"][0].__setitem__("log2", 1 << 40)),
+            ("ordered_pred_10_400", lambda d: d["tested"][0].__setitem__("ordered", 10 ** 400)),
+            ("ordered_pred_over_i32", lambda d: d["tested"][0].__setitem__("ordered", 1 << 40)),
+            ("median_pred_over_i32", lambda d: d["tested"][0].__setitem__("median", 1 << 40)),
+            ("released_pred_10_400", lambda d: d["tested"][0].__setitem__("released", 10 ** 400)),
+            ("released_pred_inf", lambda d: d["tested"][0].__setitem__("released", float("inf"))),
+            ("samples_over_i32", lambda d: d.__setitem__("samples", 1 << 40)),
+        ]
+        for label, mutate in cases:
+            doc = common.result(cohort_a())
+            mutate(doc)
+            code, checks, scores, folds = run([(common.expect_row(), doc)], preseed_stale=True)
+            self.assertEqual((code, checks[0]["ok"]), (1, "no"), label)
+            self.assertIsNone(scores, label)
+            self.assertIsNone(folds, label)
+
+
+class PlantedFaultKillersScore(unittest.TestCase):
+    def test_f7_fault16_seed43_settings_carry_seed44_fails(self):
+        exp42 = common.expect_row(seed=42, plan="lineage-s42")
+        exp43 = common.expect_row(seed=43, plan="lineage-s43")
+        s42 = common.result(cohort_a(), seed=42)
+        s43 = common.result(cohort_a(), seed=43)
+        s43["eval_config"]["seed"] = 44  # mismatches exp["seed"] == "43"
+        code, checks, scores, _ = run([(exp42, s42), (exp43, s43)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["ok"], checks[1]["fingerprint"], checks[1]["ok"]),
+                         (1, "yes", "differs", "no"))
+        self.assertIsNone(scores)
+
+    def test_f8_fault17_seed43_carrying_release_fingerprint_fails(self):
+        exp42 = common.expect_row(seed=42, plan="lineage-s42")
+        exp43 = common.expect_row(seed=43, plan="lineage-s43")
+        s42 = common.result(cohort_a(), seed=42, fingerprint="f00d")
+        s43 = common.result(cohort_a(), seed=43, fingerprint="f00d")  # release's own fingerprint!
+        code, checks, scores, _ = run([(exp42, s42), (exp43, s43)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["ok"], checks[1]["fingerprint"], checks[1]["ok"]),
+                         (1, "yes", "differs", "no"))
+        self.assertIsNone(scores)
+
+    def test_f9_fault18_seed43_cohort_differs_from_seed42_fails(self):
+        exp42 = common.expect_row(seed=42, plan="lineage-s42")
+        exp43 = common.expect_row(seed=43, plan="lineage-s43")
+        s42 = common.result(cohort_a(), seed=42)
+        s43 = common.result(cohort_a(), seed=43, extra_samples=15)  # samples differs from seed 42!
+        code, checks, scores, _ = run([(exp42, s42), (exp43, s43)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["ok"], checks[1]["fingerprint"], checks[1]["ok"]),
+                         (1, "yes", "differs", "no"))
+        self.assertIsNone(scores)
+
+    def test_f10_fault19_result_arms_differ_from_expect_fails(self):
+        res_arms = ("released", "grouped-holdout", "censored-screen", "aft")
+        exp = common.expect_row(arms="released,ordered")
+        doc = common.result(cohort_a(), arms=res_arms)
+        code, checks, scores, _ = run([(exp, doc)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["plan_and_arms"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+    def test_f11_fault20_study_result_wrong_scheme_fails(self):
+        exp = common.expect_row(split="study", plan="study-whole", seed=42)
+        doc = common.result(
+            cohort_a(),
+            seed=42,
+            plan={"kind": "fold-file", "scheme": "study-d1", "fold_file_sha256": "ab"},
+        )
+        code, checks, scores, _ = run([(exp, doc)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["plan_and_arms"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+    def test_f12_f13_faults23_24_fold_test_exact_and_test_resistant_off_by_one_fail(self):
+        doc_ex = common.result(cohort_a())
+        doc_ex["folds"][0]["test_exact"] += 1
+        code, checks, scores, _ = run([(common.expect_row(), doc_ex)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["fold_counts"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+        doc_res = common.result(cohort_a())
+        doc_res["folds"][0]["test_resistant"] += 1
+        code, checks, scores, _ = run([(common.expect_row(), doc_res)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["fold_counts"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+    def test_f14_fault25_n_mic_one_below_tested_count_fails(self):
+        # Study plan with n_mic = total_test_mic - 1 (49 < 50) and train_mic adjusted so
+        # train_mic + test_mic == n_mic and n_mic <= report_n_mic; ONLY total_test_mic > n_mic catches it.
+        study_plan = {"kind": "fold-file", "scheme": "study-whole", "fold_file_sha256": "ab"}
+        exp = common.expect_row(split="study", plan="study-whole", seed=42)
+        doc = common.result(cohort_a(), plan=study_plan)
+        doc["n_mic"] = len(doc["tested"]) - 1
+        for f in doc["folds"]:
+            f["train_mic"] = doc["n_mic"] - f["test_mic"]
+        code, checks, scores, _ = run([(exp, doc)], report_n_mic=len(doc["tested"]), preseed_stale=True)
+        self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+    def test_f15_f16_faults26_27_fold_median_and_row_median_off_by_one_fail(self):
+        # F15 (Fault 26): fold 0 median off by +1 while tested row medians remain at true B2 want.
+        doc_fold = common.result(cohort_a())
+        doc_fold["folds"][0]["median"] += 1
+        code, checks, scores, _ = run([(common.expect_row(), doc_fold)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+        # F16 (Fault 27): tested row 0 median off by +1 while fold 0 median remains at true B2 want.
+        doc_row = common.result(cohort_a())
+        doc_row["tested"][0]["median"] += 1
+        code, checks, scores, _ = run([(common.expect_row(), doc_row)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+    def test_f17_fault28_unrequested_or_unavailable_arm_carries_predictions_fails(self):
+        # Unrequested arm (`ordered` not in arms) carrying a prediction on row 0.
+        arms = ("released", "grouped-holdout", "censored-screen", "aft")
+        exp = common.expect_row(arms=",".join(arms))
+        doc_unreq = common.result(cohort_a(), arms=arms)
+        doc_unreq["tested"][0]["ordered"] = 1
+        code, checks, scores, _ = run([(exp, doc_unreq)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["predictions"], checks[0]["ok"]), (1, "partial", "no"))
+        self.assertIsNone(scores)
+
+        # Unavailable arm (`aft` unavailable) carrying a prediction on row 0.
+        doc_unavail = common.result(cohort_a(), arm_unavailable={"aft": "fold 0 failed"})
+        doc_unavail["tested"][0]["aft"] = 1.0
+        code, checks, scores, _ = run([(common.expect_row(), doc_unavail)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["predictions"], checks[0]["ok"]), (1, "partial", "no"))
+        self.assertIsNone(scores)
+
+    def test_f18_fault29_ordered_and_median_fractional_prediction_fails(self):
+        doc_ord = common.result(cohort_a())
+        doc_ord["tested"][0]["ordered"] = 2.5
+        code, checks, scores, _ = run([(common.expect_row(), doc_ord)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["predictions"], checks[0]["ok"]), (1, "partial", "no"))
+        self.assertIsNone(scores)
+
+        doc_med = common.result(cohort_a())
+        doc_med["tested"][0]["median"] = 2.5
+        code, checks, scores, _ = run([(common.expect_row(), doc_med)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["predictions"], checks[0]["ok"]), (1, "partial", "no"))
+        self.assertIsNone(scores)
+
+    def test_f19_fault39_step_equal_to_r_above_is_called_S(self):
+        # 2 folds x 10 rows (10 R, 10 S), r_above = 2 on every fold.
+        # Every S row has predicted step == 2 (== r_above) -> MUST be called S (0 major errors).
+        # 2 of 10 R rows have predicted step == 2 (== r_above) -> MUST be called S (2 very major errors).
+        rows = []
+        for i in range(10):
+            f = 0 if i < 5 else 1
+            rows.append(R(f, 1, "Exact", False, released=2.0, ordered=2))
+        for i in range(10):
+            f = 0 if i < 5 else 1
+            pred = 2 if i < 2 else 4
+            rows.append(R(f, 4, "Exact", True, released=float(pred), ordered=pred))
+        arms = ("released", "ordered")
+        exp = common.expect_row(arms=",".join(arms))
+        doc = common.result(rows, folds=2, arms=arms, r_above=(2, 2))
+        code, checks, scores, _ = run([(exp, doc)])
+        self.assertEqual((code, checks[0]["ok"]), (0, "yes"))
+        arm = by_arm(scores)["ordered"]
+        self.assertEqual((arm["major_count"], arm["major_n"]), ("0", "10"))
+        self.assertEqual((arm["very_major_count"], arm["very_major_n"]), ("2", "10"))
+        self.assertEqual((arm["category_count"], arm["category_n"]), ("18", "20"))
+
+    def test_f20_f21_faults40_41_exact_very_major_and_major_counts(self):
+        # 2 folds x 12 rows = 24 rows (12 R, 12 S), r_above = 2.
+        # R (12): 9 called R (step=4), 3 called S (step=1) -> VME = 3/12 (not 9/12!).
+        # S (12): 10 called S (step=1), 2 called R (step=4) -> ME = 2/12 (not 10/12!).
+        # Category agreement: 19/24.
+        rows = []
+        for i in range(12):
+            f = 0 if i < 6 else 1
+            pred = 1 if i < 3 else 4
+            rows.append(R(f, 4, "Exact", True, released=float(pred), ordered=pred))
+        for i in range(12):
+            f = 0 if i < 6 else 1
+            pred = 4 if i < 2 else 1
+            rows.append(R(f, 0, "Exact", False, released=float(pred), ordered=pred))
+        arms = ("released", "ordered")
+        exp = common.expect_row(arms=",".join(arms))
+        doc = common.result(rows, folds=2, arms=arms, r_above=(2, 2))
+        code, checks, scores, _ = run([(exp, doc)])
+        self.assertEqual((code, checks[0]["ok"]), (0, "yes"))
+        arm = by_arm(scores)["released"]
+        self.assertEqual((arm["very_major_count"], arm["very_major_n"], arm["very_major_rate"]),
+                         ("3", "12", f"{3 / 12:.6f}"))
+        self.assertEqual((arm["major_count"], arm["major_n"], arm["major_rate"]),
+                         ("2", "12", f"{2 / 12:.6f}"))
+        self.assertEqual((arm["category_count"], arm["category_n"], arm["category_agreement"]),
+                         ("19", "24", f"{19 / 24:.6f}"))
+
+    def test_f22_fault50_atmost_agrees_while_exact_disagrees(self):
+        # 2 folds x 10 rows (10 Exact that DISAGREE, 10 AtMost that AGREE).
+        # Verifies scores.tsv ea_exact_count == 0 while ea_atmost_count == 10 and ea_all_count == 10,
+        # and folds.tsv omits censor strata and records ea_all_count == 5 per 10-row fold.
+        rows = []
+        for i in range(10):
+            f = 0 if i < 5 else 1
+            rows.append(R(f, 4, "Exact", True, released=0.0, ordered=0))  # |0 - 4| > 1 -> disagree
+            rows.append(R(f, 0, "AtMost", False, released=0.0, ordered=0))  # 0 <= 0 + 1 -> agree
+        arms = ("released", "ordered")
+        exp = common.expect_row(arms=",".join(arms))
+        doc = common.result(rows, folds=2, arms=arms, r_above=(2, 2))
+        code, checks, scores, folds = run([(exp, doc)])
+        self.assertEqual((code, checks[0]["ok"]), (0, "yes"))
+        arm = by_arm(scores)["released"]
+        self.assertEqual((arm["ea_exact_count"], arm["ea_exact_n"], arm["ea_exact"]), ("0", "10", "0.000000"))
+        self.assertEqual((arm["ea_atmost_count"], arm["ea_atmost_n"], arm["ea_atmost"]), ("10", "10", "1.000000"))
+        self.assertEqual((arm["ea_all_count"], arm["ea_all_n"], arm["ea_all"]), ("10", "20", "0.500000"))
+        fhead, frows = folds
+        self.assertNotIn("ea_exact_count", fhead)
+        rel_folds = [r for r in frows if r["arm"] == "released"]
+        self.assertEqual([r["ea_all_count"] for r in rel_folds], ["5", "5"])
+
+    def test_f23_fault51_evaluation_revision_13_fails(self):
+        doc = common.result(cohort_a())
+        doc["evaluation_revision"] = 13
+        code, checks, scores, _ = run([(common.expect_row(), doc)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["format"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+    def test_f24_fault52_other_dataset_id_fails(self):
+        doc = common.result(cohort_a())
+        doc["id"] = "synthia_coli__drug_other"
+        code, checks, scores, _ = run([(common.expect_row(), doc)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["format"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+    def test_f35_fault2_negative_one_counts_fail(self):
+        for label, check_col, mutate in [
+            ("program_rows_neg1", "program_check", lambda d: d["program_inputs"].__setitem__("program_rows", -1)),
+            ("grouped_trees_neg1", "fold_counts", lambda d: d["folds"][0]["grouped_holdout"].__setitem__("trees", -1)),
+            ("holdout_groups_neg1", "fold_counts", lambda d: d["folds"][0]["aft"]["holdout"].__setitem__("groups", -1)),
+            ("released_trees_neg1", "fold_counts", lambda d: d["folds"][0].__setitem__("released_trees", -1)),
+        ]:
+            doc = common.result(cohort_a())
+            mutate(doc)
+            code, checks, scores, _ = run([(common.expect_row(), doc)], preseed_stale=True)
+            self.assertEqual((code, checks[0][check_col], checks[0]["ok"]), (1, "differs", "no"), label)
+            self.assertIsNone(scores, label)
+
+    def test_f36_fault21_duplicate_arm_in_result_fails(self):
+        doc = common.result(cohort_a(), arms=("released",))
+        doc["arms"] = ["released", "released"]
+        exp = common.expect_row(arms="released")
+        code, checks, scores, _ = run([(exp, doc)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["plan_and_arms"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+    def test_f37_fault22_row_in_fold_past_last_fails_cleanly(self):
+        # Add an extra tested row at fold == len(folds) (5) so folds 0..4 counts still match;
+        # ONLY `0 <= r["fold"] < len(folds)` catches it, cleanly without a traceback!
+        doc = common.result(cohort_a())
+        extra = dict(doc["tested"][0])
+        extra["fold"] = len(doc["folds"])
+        doc["tested"].append(extra)
+        code, checks, scores, folds = run([(common.expect_row(), doc)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["fold_counts"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+        self.assertIsNone(folds)
 
 
 if __name__ == "__main__":

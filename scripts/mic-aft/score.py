@@ -3,7 +3,7 @@
   python3 -I scripts/mic-aft/score.py <expect.tsv> <results dir> <release dir> <out dir> [<probe dir>]
 
 <expect.tsv> lists every result the run must hold, one per line, with columns
-dataset, species_slug, split (lineage or study), plan (lineage-s42,
+dataset, species_slug, antibiotic, split (lineage or study), plan (lineage-s42,
 study-whole, ...), seed, arms (comma list of fittable arms) and file (the
 result's path under <results dir>).
 
@@ -14,17 +14,22 @@ Supports all nine arms:
 
 Every result is checked before any score is written (fail-closed):
   - exists: the file exists;
-  - format: format is grm-mic-plan-result-v1, evaluation_revision is 14, and id
-    and species_slug match expect.tsv;
+  - format: valid JSON object with all required keys, format is
+    grm-mic-plan-result-v1, evaluation_revision is 14, and id, species_slug,
+    and antibiotic match expect.tsv;
   - fingerprint: release settings/fingerprint match, probe confirmation for
     rebuilt breakpoints, or seed 43..47 lineage cohort equality with seed 42;
   - plan_and_arms: plan kind/scheme/seed and sorted arm list match expect.tsv;
   - fold_counts: each fold's test_mic, test_exact and test_resistant recount
-    from tested rows;
-  - median_check: each fold's training median equals micbase's B2 lower median
-    recounted from the other folds' exact MICs;
+    from tested rows, with holdout unit and fallback in the writer's closed
+    lists and all integer/float fields within i32/f64 bounds;
+  - median_check: n_mic agrees with the release report, every tested row's
+    median equals its fold's median, and when every used MIC genome is tested
+    each fold's training median equals micbase's B2 lower median recounted
+    from the other folds' exact MICs;
   - predictions: every available arm predicts every tested row with a valid
-    finite value, and every unavailable or unrequested arm predicts none;
+    finite value (i32 for integer arms, finite f64 for continuous arms), and
+    every unavailable or unrequested arm predicts none;
   - zero_tree_check: when amr-plus-k31-resid is present and available, each
     scored fold has base_arm == "aft-amr", finite sigma > 0, sigma equal to
     aft-amr's sigma when aft-amr is present, and exact bit-level float equality
@@ -38,9 +43,12 @@ Every result is checked before any score is written (fail-closed):
     tables_read == samples, 64-char lowercase hex tables_sha256, and valid
     column and rows values.
 
-checks.tsv is always written. If any expected file is missing (exit 2) or any
-check fails (exit 1), scores.tsv and folds.tsv are not written. Outputs hold
-aggregates only: zero genome IDs, zero sequences, and zero gene/element names.
+Stale checks.tsv, scores.tsv, and folds.tsv in <out dir> are removed before
+any input is read. checks.tsv is written whenever expect.tsv is valid. If any
+expected file is missing (exit 2) or any check fails (exit 1), scores.tsv and
+folds.tsv are not written. Outputs hold aggregates only: zero genome IDs, zero
+sequences, zero gene/element names, zero free-text result strings, and every
+figure computed over fewer than 10 genomes is blank.
 """
 
 from dataclasses import dataclass
@@ -54,6 +62,10 @@ import sys
 
 FORMAT = "grm-mic-plan-result-v1"
 REVISION = 14
+MIN_FIGURE_N = 10
+I32_MIN = -(1 << 31)
+I32_MAX = (1 << 31) - 1
+F64_MAX = sys.float_info.max
 
 
 @dataclass(frozen=True)
@@ -87,6 +99,81 @@ AMR_ARMS = frozenset(spec.cli_name for spec in ARM_SPECS if spec.amr)
 VALID_CENSORS = frozenset({"Exact", "AtMost", "Above"})
 VALID_PROGRAM_COLUMNS = frozenset({"symbol", "subclass", "class"})
 VALID_PROGRAM_ROWS = frozenset({"amr", "all"})
+# Closed allowlists from src/learn/micplan.rs (`mic_grouped_holdout`) and src/analysis.rs.
+VALID_HOLDOUT_UNITS = frozenset({"lineage", "study", "outer-fold", "copy", "sample"})
+VALID_HOLDOUT_FALLBACKS = frozenset({
+    "no_study_groups_used_outer_folds",
+    "no_study_groups_used_lineages",
+    "lineage_no_two_class_split_kept_groups",
+    "study_no_two_class_split_kept_groups",
+    "outer-fold_no_two_class_split_kept_groups",
+    "no_study_groups_used_outer_folds;outer-fold_no_two_class_split_kept_groups",
+    "no_study_groups_used_lineages;lineage_no_two_class_split_kept_groups",
+    "primary_single_group_fallback_lineage",
+    "primary_single_group_fallback_lineage_any_class",
+    "few_groups_fallback_copy_groups",
+    "few_groups_fallback_copy_groups_any_class",
+    "single_copy_group_fallback_sample_holdout",
+    "no_grouping_provided_fallback_sample_holdout",
+})
+
+RESULT_REQUIRED_KEYS = (
+    "format",
+    "evaluation_revision",
+    "input_fingerprint",
+    "eval_config",
+    "id",
+    "species_slug",
+    "antibiotic",
+    "plan",
+    "arms",
+    "min_support",
+    "samples",
+    "resistant",
+    "n_groups",
+    "class_check",
+    "n_mic",
+    "n_exact",
+    "unavailable",
+    "released_unavailable",
+    "ordered_unavailable",
+    "median_unavailable",
+    "folds",
+    "tested",
+    "seconds",
+)
+OPTIONAL_UNAVAILABLE_KEYS = (
+    "grouped_holdout_unavailable",
+    "censored_screen_unavailable",
+    "aft_unavailable",
+    "aft_amr_unavailable",
+    "linear_aft_amr_unavailable",
+    "amr_plus_k31_resid_unavailable",
+)
+FOLD_REQUIRED_KEYS = (
+    "train_mic",
+    "train_exact",
+    "test_mic",
+    "test_exact",
+    "test_resistant",
+    "breakpoint",
+    "median",
+    "released_trees",
+    "ordered",
+)
+ORDERED_REQUIRED_KEYS = (
+    "lo",
+    "hi",
+    "thresholds",
+    "fitted",
+    "constant",
+    "undecided",
+    "null_fits",
+    "pav_changed",
+)
+HOLDOUT_REQUIRED_KEYS = ("unit", "groups", "fit_mic", "val_mic")
+TESTED_REQUIRED_KEYS = ("fold", "log2", "censor", "resistant", "released", "ordered", "median")
+
 PROGRAM_REQUIRED_COUNTS = (
     "program_names_seen",
     "program_names_out_of_range",
@@ -102,9 +189,10 @@ PROGRAM_ALLOWED_KEYS = frozenset({
     "catalog_version",
 })
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+SEED_INT_RE = re.compile(r"^-?[0-9]+$")
 NLL_TOL = 1e-9
 
-EXPECT_COLUMNS = ["dataset", "species_slug", "split", "plan", "seed", "arms", "file"]
+EXPECT_COLUMNS = ["dataset", "species_slug", "antibiotic", "split", "plan", "seed", "arms", "file"]
 CHECK_COLUMNS = [
     "dataset", "split", "plan", "seed", "file",
     "exists", "format", "fingerprint", "plan_and_arms",
@@ -131,8 +219,8 @@ SCORE_COLUMNS = [
 FOLD_COLUMNS = [
     "dataset", "species_slug", "antibiotic", "split", "plan", "seed", "draw", "fold", "arm",
     "unavailable",
-    "test_mic", "test_exact", "test_atmost", "test_above",
-    "ea_exact_count", "ea_exact_n",
+    "test_mic",
+    "ea_all_count", "ea_all",
     "interval_nll", "sigma", "lambda", "trees", "residual_trees",
     "holdout_unit", "holdout_groups", "holdout_fallback",
 ]
@@ -148,8 +236,12 @@ def is_int(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def is_i32(value) -> bool:
+    return is_int(value) and I32_MIN <= value <= I32_MAX
+
+
 def is_nonneg_int(value) -> bool:
-    return is_int(value) and value >= 0
+    return is_int(value) and value >= 0 and value <= I32_MAX
 
 
 def is_nonempty_str(value) -> bool:
@@ -160,9 +252,10 @@ def is_finite_number(value) -> bool:
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return False
     try:
-        return math.isfinite(float(value))
+        fv = float(value)
     except OverflowError:
         return False
+    return math.isfinite(fv) and abs(fv) <= F64_MAX
 
 
 def f64_bits_equal(a, b) -> bool:
@@ -174,6 +267,15 @@ def f64_bits_equal(a, b) -> bool:
 
 def valid_arm_list(arms) -> bool:
     return isinstance(arms, list) and all(isinstance(a, str) for a in arms)
+
+
+def load_json_safe(path):
+    """Load JSON from path without raising on IO, UTF-8, or JSON decode errors."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f), True
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+        return None, False
 
 
 def rround(x: float) -> int:
@@ -264,26 +366,50 @@ def read_expect(path):
     for i, cells in enumerate(rows[1:], start=2):
         if len(cells) != len(EXPECT_COLUMNS):
             raise ValueError(f"{path}: line {i} has {len(cells)} cells, want {len(EXPECT_COLUMNS)}")
-        out.append(dict(zip(EXPECT_COLUMNS, cells)))
+        rec = dict(zip(EXPECT_COLUMNS, cells))
+        for col in EXPECT_COLUMNS:
+            if not rec[col] or any(ch in rec[col] for ch in ("\t", "\n", "\r")):
+                raise ValueError(f"{path}: line {i} has invalid {col}")
+        if not SEED_INT_RE.fullmatch(rec["seed"]) or not is_i32(int(rec["seed"])):
+            raise ValueError(f"{path}: line {i} has invalid seed {rec['seed']!r}")
+        out.append(rec)
     return out
 
 
+def _report_n_mic(doc):
+    if "mic" in doc and doc["mic"] is not None:
+        mic = doc["mic"]
+        if not isinstance(mic, dict) or not is_nonneg_int(mic.get("n")):
+            return None
+        return mic["n"]
+    if "n_mic" in doc and is_nonneg_int(doc["n_mic"]):
+        return doc["n_mic"]
+    samples = doc.get("samples")
+    if isinstance(samples, list) and all(isinstance(s, dict) and "mic" in s for s in samples):
+        return sum(1 for s in samples if s["mic"] is not None)
+    return None
+
+
 def read_report(release_dir, dataset):
-    """The settings and input fingerprint of the dataset's release report, or None."""
+    """The settings, input fingerprint, and n_mic of the dataset's release report."""
     path = os.path.join(release_dir, "datasets", dataset + ".json")
     if not os.path.isfile(path):
         return None
-    with open(path, encoding="utf-8") as f:
-        doc = json.load(f)
-    if not isinstance(doc, dict):
-        return None
-    return {"eval_config": doc.get("eval_config"), "input_fingerprint": doc.get("input_fingerprint")}
+    doc, ok = load_json_safe(path)
+    if not ok or not isinstance(doc, dict):
+        return {"_bad": True}
+    return {
+        "eval_config": doc.get("eval_config"),
+        "input_fingerprint": doc.get("input_fingerprint"),
+        "n_mic": _report_n_mic(doc),
+    }
 
 
 def at_release_settings(result, report):
     return (
         isinstance(result, dict)
         and report is not None
+        and not report.get("_bad")
         and isinstance(report.get("eval_config"), dict)
         and is_nonempty_str(report.get("input_fingerprint"))
         and isinstance(result.get("eval_config"), dict)
@@ -302,15 +428,15 @@ def probe_confirms(result, report, probe_dir, dataset):
     """`result`, the run's seed-42 lineage result, read the release's inputs
     but the dataset breakpoint: its probe holds the release's settings and
     fingerprint and is the same result otherwise."""
-    if not probe_dir or report is None or not isinstance(result, dict):
+    if not probe_dir or report is None or report.get("_bad") or not isinstance(result, dict):
         return False
     path = os.path.join(probe_dir, f"{dataset}.lineage-s42.mic.json")
     if not os.path.isfile(path):
         return False
-    with open(path, encoding="utf-8") as f:
-        probe = json.load(f)
+    probe, ok = load_json_safe(path)
     return (
-        isinstance(probe, dict)
+        ok
+        and isinstance(probe, dict)
         and at_release_settings(probe, report)
         and isinstance(result.get("eval_config"), dict)
         and result["eval_config"] == report["eval_config"]
@@ -344,6 +470,8 @@ def fingerprint_check(result, exp, report, anchor, rebuilt=None):
     at 42', 'differs' or 'no report'."""
     if report is None:
         return "no report"
+    if report.get("_bad"):
+        return "differs"
     cfg = result.get("eval_config")
     rep_cfg = report.get("eval_config")
     fp = result.get("input_fingerprint")
@@ -360,7 +488,7 @@ def fingerprint_check(result, exp, report, anchor, rebuilt=None):
         exp["split"] == "lineage"
         and anchor is not None
         and but_seed(cfg) == but_seed(rep_cfg)
-        and is_int(seed_val)
+        and is_i32(seed_val)
         and str(seed_val) == exp["seed"]
         and fp not in (report["input_fingerprint"], rebuilt)
         and (c := cohort(result)) is not None
@@ -395,7 +523,7 @@ def plan_matches(result, exp):
         plan_seed = plan.get("seed")
         ok = (
             plan.get("kind") == "lineage"
-            and is_int(plan_seed)
+            and is_i32(plan_seed)
             and exp["plan"] == f"lineage-s{plan_seed}"
             and str(plan_seed) == exp["seed"]
         )
@@ -407,54 +535,106 @@ def plan_matches(result, exp):
         )
     else:
         return False
-    return ok and sorted(res_arms) == sorted(exp_arms)
+    return ok and set(res_arms) == set(exp_arms)
 
 
 def _valid_holdout(holdout) -> bool:
     if not isinstance(holdout, dict):
         return False
-    if not isinstance(holdout.get("unit"), str):
+    if not all(k in holdout for k in HOLDOUT_REQUIRED_KEYS):
         return False
-    if not is_nonneg_int(holdout.get("groups")):
+    unit = holdout["unit"]
+    if not isinstance(unit, str) or unit not in VALID_HOLDOUT_UNITS:
         return False
-    fb = holdout.get("fallback")
-    if fb is not None and not isinstance(fb, str):
+    if not (
+        is_nonneg_int(holdout["groups"])
+        and is_nonneg_int(holdout["fit_mic"])
+        and is_nonneg_int(holdout["val_mic"])
+    ):
         return False
+    if "fallback" in holdout and holdout["fallback"] is not None:
+        fb = holdout["fallback"]
+        if not isinstance(fb, str) or fb not in VALID_HOLDOUT_FALLBACKS:
+            return False
+    return True
+
+
+def _valid_ordered_fold(ordered) -> bool:
+    if not isinstance(ordered, dict):
+        return False
+    if not all(k in ordered for k in ORDERED_REQUIRED_KEYS):
+        return False
+    if not (is_i32(ordered["lo"]) and is_i32(ordered["hi"])):
+        return False
+    for k in ("thresholds", "fitted", "constant", "undecided", "null_fits", "pav_changed"):
+        if not is_nonneg_int(ordered[k]):
+            return False
     return True
 
 
 def _valid_fold_metadata(fold: dict) -> bool:
-    bp = fold.get("breakpoint")
-    if bp is not None and (not isinstance(bp, dict) or not is_int(bp.get("r_above"))):
+    if not all(k in fold for k in FOLD_REQUIRED_KEYS):
         return False
-    rel_trees = fold.get("released_trees")
+    bp = fold["breakpoint"]
+    if bp is not None and (
+        not isinstance(bp, dict)
+        or "r_above" not in bp
+        or not is_i32(bp["r_above"])
+    ):
+        return False
+    if bp is not None:
+        if "agreement" in bp and not is_finite_number(bp["agreement"]):
+            return False
+        if "n" in bp and not is_nonneg_int(bp["n"]):
+            return False
+    med = fold["median"]
+    if med is not None and not is_i32(med):
+        return False
+    rel_trees = fold["released_trees"]
     if rel_trees is not None and not is_nonneg_int(rel_trees):
         return False
-    ordered = fold.get("ordered")
-    if ordered is not None and not isinstance(ordered, dict):
+    ordered = fold["ordered"]
+    if ordered is not None and not _valid_ordered_fold(ordered):
         return False
     for key in ("grouped_holdout", "censored_screen", "aft", "aft_amr"):
         arm_fold = fold.get(key)
         if arm_fold is not None:
             if (
                 not isinstance(arm_fold, dict)
-                or not is_nonneg_int(arm_fold.get("trees"))
-                or not _valid_holdout(arm_fold.get("holdout"))
+                or "trees" not in arm_fold
+                or "holdout" not in arm_fold
+                or not is_nonneg_int(arm_fold["trees"])
+                or not _valid_holdout(arm_fold["holdout"])
             ):
+                return False
+            if "candidates" in arm_fold and not is_nonneg_int(arm_fold["candidates"]):
                 return False
     lin_fold = fold.get("linear_aft_amr")
     if lin_fold is not None:
-        if not isinstance(lin_fold, dict) or not _valid_holdout(lin_fold.get("holdout")):
+        if (
+            not isinstance(lin_fold, dict)
+            or "holdout" not in lin_fold
+            or not _valid_holdout(lin_fold["holdout"])
+        ):
             return False
+        for k in ("candidates", "features_used", "iterations"):
+            if k in lin_fold and not is_nonneg_int(lin_fold[k]):
+                return False
     res_fold = fold.get("amr_plus_k31_resid")
     if res_fold is not None:
         if (
             not isinstance(res_fold, dict)
-            or not is_nonneg_int(res_fold.get("base_trees"))
-            or not is_nonneg_int(res_fold.get("residual_trees"))
-            or not _valid_holdout(res_fold.get("holdout"))
+            or "base_trees" not in res_fold
+            or "residual_trees" not in res_fold
+            or "holdout" not in res_fold
+            or not is_nonneg_int(res_fold["base_trees"])
+            or not is_nonneg_int(res_fold["residual_trees"])
+            or not _valid_holdout(res_fold["holdout"])
         ):
             return False
+        for k in ("base_candidates", "k31_candidates"):
+            if k in res_fold and not is_nonneg_int(res_fold[k]):
+                return False
     return True
 
 
@@ -465,18 +645,25 @@ def fold_counts_equal(result):
     for r in rows:
         if not isinstance(r, dict):
             return False
-        if not is_int(r.get("fold")) or not is_int(r.get("log2")):
+        if not all(k in r for k in TESTED_REQUIRED_KEYS):
             return False
-        if r.get("censor") not in VALID_CENSORS or not isinstance(r.get("resistant"), bool):
+        if not is_nonneg_int(r["fold"]) or not is_i32(r["log2"]):
+            return False
+        censor = r["censor"]
+        if not isinstance(censor, str) or censor not in VALID_CENSORS:
+            return False
+        if not isinstance(r["resistant"], bool):
             return False
         if not (0 <= r["fold"] < len(folds)):
             return False
     for f, fold in enumerate(folds):
         if not isinstance(fold, dict):
             return False
-        test_mic = fold.get("test_mic")
-        test_exact = fold.get("test_exact")
-        test_resistant = fold.get("test_resistant")
+        if not all(k in fold for k in FOLD_REQUIRED_KEYS):
+            return False
+        test_mic = fold["test_mic"]
+        test_exact = fold["test_exact"]
+        test_resistant = fold["test_resistant"]
         if not (is_nonneg_int(test_mic) and is_nonneg_int(test_exact) and is_nonneg_int(test_resistant)):
             return False
         mine = [r for r in rows if r["fold"] == f]
@@ -491,23 +678,60 @@ def fold_counts_equal(result):
     return True
 
 
-def median_check(result):
-    """'equal', 'differs' or 'not possible': each fold's training median
-    against micbase's B2 on the other folds' tested exact MICs."""
+def median_check(result, exp, report):
+    """'equal', 'differs' or 'not possible': verifies n_mic against the release
+    report, checks every row's median against its fold's median always, and
+    recounts each fold's training median against micbase's B2 when every used
+    MIC genome is tested."""
     rows, folds = result.get("tested"), result.get("folds")
     if not isinstance(rows, list) or not isinstance(folds, list):
         return "differs"
-    if result.get("unavailable"):
-        return "not possible"
+    n_mic = result.get("n_mic")
+    n_exact = result.get("n_exact")
+    if not (is_nonneg_int(n_mic) and is_nonneg_int(n_exact)) or n_exact > n_mic:
+        return "differs"
+    if result.get("unavailable") is not None:
+        return "not possible" if (not rows and not folds) else "differs"
     if not folds:
         return "differs"
-    n_mic = result.get("n_mic")
-    if not is_nonneg_int(n_mic):
-        return "differs"
+    if report is not None and not report.get("_bad"):
+        rep_n_mic = report.get("n_mic")
+        if rep_n_mic is None:
+            return "differs"
+        if exp["split"] == "lineage":
+            if n_mic != rep_n_mic:
+                return "differs"
+        else:
+            if n_mic > rep_n_mic:
+                return "differs"
     total_test_mic = sum(f["test_mic"] for f in folds)
     if total_test_mic > n_mic:
         return "differs"
     if total_test_mic != n_mic:
+        if exp["split"] == "lineage":
+            return "differs"
+        for f, fold in enumerate(folds):
+            train_exact = fold.get("train_exact")
+            train_mic = fold.get("train_mic")
+            if not (is_nonneg_int(train_exact) and is_nonneg_int(train_mic)):
+                return "differs"
+            if train_mic + fold["test_mic"] != n_mic or train_exact + fold["test_exact"] != n_exact:
+                return "differs"
+            fold_med = fold.get("median")
+            if fold["test_mic"] == 0:
+                if fold_med is not None:
+                    return "differs"
+            else:
+                if fold_med is not None and not is_i32(fold_med):
+                    return "differs"
+                if result.get("median_unavailable") is None and fold_med is None:
+                    return "differs"
+            mine = [r for r in rows if r["fold"] == f]
+            if result.get("median_unavailable") is None:
+                for r in mine:
+                    r_med = r.get("median")
+                    if not is_i32(r_med) or r_med != fold_med:
+                        return "differs"
         return "not possible"
     for f, fold in enumerate(folds):
         train_exact = fold.get("train_exact")
@@ -522,7 +746,7 @@ def median_check(result):
         if want is None:
             if fold_med is not None:
                 return "differs"
-        elif not is_int(fold_med) or fold_med != want:
+        elif not is_i32(fold_med) or fold_med != want:
             return "differs"
         mine = [r for r in rows if r["fold"] == f]
         if result.get("median_unavailable") is None:
@@ -531,7 +755,7 @@ def median_check(result):
                 if want is None:
                     if r_med is not None:
                         return "differs"
-                elif not is_int(r_med) or r_med != want:
+                elif not is_i32(r_med) or r_med != want:
                     return "differs"
     return "equal"
 
@@ -545,7 +769,7 @@ def valid_prediction(arm: str, value) -> bool:
     spec = ARM_BY_NAME[arm]
     if spec.rounded:
         return is_finite_number(value)
-    return is_int(value)
+    return is_i32(value)
 
 
 def predictions_whole(result):
@@ -565,7 +789,7 @@ def predictions_whole(result):
             if any(v is not None for v in vals):
                 return False
         else:
-            if not all(v is not None and valid_prediction(spec.cli_name, v) for v in vals):
+            if not all(spec.json_key in r and r[spec.json_key] is not None and valid_prediction(spec.cli_name, r[spec.json_key]) for r in rows):
                 return False
     return True
 
@@ -683,11 +907,11 @@ def nll_check(result):
             total = 0.0
             for r in mine:
                 pred = r.get(spec.json_key)
-                if not is_finite_number(pred):
+                if not is_finite_number(pred) or not is_finite_number(r.get("log2")):
                     return "differs"
                 try:
                     val = aft_interval_nll(float(pred), float(r["log2"]), r["censor"], float(sigma))
-                except ValueError:
+                except (ValueError, OverflowError):
                     return "differs"
                 if not math.isfinite(val):
                     return "differs"
@@ -710,9 +934,11 @@ def program_check(result, exp):
         return "differs"
     if not set(pi.keys()).issubset(PROGRAM_ALLOWED_KEYS):
         return "differs"
-    if pi.get("column") not in VALID_PROGRAM_COLUMNS:
+    col = pi.get("column")
+    if not isinstance(col, str) or col not in VALID_PROGRAM_COLUMNS:
         return "differs"
-    if pi.get("rows") not in VALID_PROGRAM_ROWS:
+    rows_mode = pi.get("rows")
+    if not isinstance(rows_mode, str) or rows_mode not in VALID_PROGRAM_ROWS:
         return "differs"
     tables_read = pi.get("tables_read")
     samples = result.get("samples")
@@ -748,13 +974,13 @@ def score_arm(result, exp, arm):
     out = {
         "dataset": exp["dataset"],
         "species_slug": exp["species_slug"],
-        "antibiotic": result.get("antibiotic", ""),
+        "antibiotic": exp["antibiotic"],
         "split": exp["split"],
         "plan": exp["plan"],
         "seed": exp["seed"],
         "draw": "draw" if int(exp["seed"]) in (42, 43, 44) else "twin",
         "arm": arm,
-        "unavailable": why or "",
+        "unavailable": "yes" if why else "no",
         "folds": len(folds),
         "folds_scored": len(scored),
         "folds_undefined": sum(1 for f in scored if not fold_has_fit(folds[f], arm)),
@@ -800,7 +1026,9 @@ def score_arm(result, exp, arm):
             n += 1
             if agrees(p, r):
                 c += 1
-        return c, (c / n if n else "")
+        if n < MIN_FIGURE_N:
+            return "", ""
+        return c, c / n
 
     out["ea_exact_count"], out["ea_exact"] = count_ea("Exact")
     out["ea_all_count"], out["ea_all"] = count_ea(None)
@@ -819,10 +1047,10 @@ def score_arm(result, exp, arm):
                 atmost_nlls.append(nll)
             else:
                 above_nlls.append(nll)
-        out["interval_nll"] = sum(all_nlls) / len(all_nlls) if all_nlls else ""
-        out["interval_nll_exact"] = sum(exact_nlls) / len(exact_nlls) if exact_nlls else ""
-        out["interval_nll_atmost"] = sum(atmost_nlls) / len(atmost_nlls) if atmost_nlls else ""
-        out["interval_nll_above"] = sum(above_nlls) / len(above_nlls) if above_nlls else ""
+        out["interval_nll"] = sum(all_nlls) / len(all_nlls) if len(all_nlls) >= MIN_FIGURE_N else ""
+        out["interval_nll_exact"] = sum(exact_nlls) / len(exact_nlls) if len(exact_nlls) >= MIN_FIGURE_N else ""
+        out["interval_nll_atmost"] = sum(atmost_nlls) / len(atmost_nlls) if len(atmost_nlls) >= MIN_FIGURE_N else ""
+        out["interval_nll_above"] = sum(above_nlls) / len(above_nlls) if len(above_nlls) >= MIN_FIGURE_N else ""
 
     if no_bp or not rows:
         return out
@@ -830,11 +1058,12 @@ def score_arm(result, exp, arm):
     same = sum(1 for r, c in zip(rows, call) if c == r["resistant"])
     vme = sum(1 for r, c in zip(rows, call) if r["resistant"] and not c)
     me = sum(1 for r, c in zip(rows, call) if not r["resistant"] and c)
-    out["category_count"], out["category_agreement"] = same, same / len(rows)
-    out["very_major_count"] = vme
-    out["very_major_rate"] = vme / len(resistant) if resistant else ""
-    out["major_count"] = me
-    out["major_rate"] = me / len(susceptible) if susceptible else ""
+    if len(rows) >= MIN_FIGURE_N:
+        out["category_count"], out["category_agreement"] = same, same / len(rows)
+    if len(resistant) >= MIN_FIGURE_N:
+        out["very_major_count"], out["very_major_rate"] = vme, vme / len(resistant)
+    if len(susceptible) >= MIN_FIGURE_N:
+        out["major_count"], out["major_rate"] = me, me / len(susceptible)
     return out
 
 
@@ -846,26 +1075,20 @@ def fold_rows_for_arm(result, exp, arm):
     out = []
     for f, fold in enumerate(folds):
         mine = [r for r in rows if r["fold"] == f]
-        exact = [r for r in mine if r["censor"] == "Exact"]
-        atmost = [r for r in mine if r["censor"] == "AtMost"]
-        above = [r for r in mine if r["censor"] == "Above"]
         rec = {
             "dataset": exp["dataset"],
             "species_slug": exp["species_slug"],
-            "antibiotic": result.get("antibiotic", ""),
+            "antibiotic": exp["antibiotic"],
             "split": exp["split"],
             "plan": exp["plan"],
             "seed": exp["seed"],
             "draw": draw,
             "fold": f,
             "arm": arm,
-            "unavailable": why or "",
+            "unavailable": "yes" if why else "no",
             "test_mic": len(mine),
-            "test_exact": len(exact),
-            "test_atmost": len(atmost),
-            "test_above": len(above),
-            "ea_exact_count": "",
-            "ea_exact_n": len(exact),
+            "ea_all_count": "",
+            "ea_all": "",
             "interval_nll": "",
             "sigma": "",
             "lambda": "",
@@ -896,11 +1119,11 @@ def fold_rows_for_arm(result, exp, arm):
                 rec["holdout_groups"] = holdout.get("groups", "")
                 rec["holdout_fallback"] = holdout.get("fallback") or ""
 
-        if not why and mine:
+        if not why and len(mine) >= MIN_FIGURE_N:
             pred = [step(arm, r.get(spec.json_key)) for r in mine]
-            rec["ea_exact_count"] = sum(
-                1 for r, p in zip(mine, pred) if r["censor"] == "Exact" and agrees(p, r)
-            )
+            ea_c = sum(1 for r, p in zip(mine, pred) if agrees(p, r))
+            rec["ea_all_count"] = ea_c
+            rec["ea_all"] = ea_c / len(mine)
             if spec.probabilistic:
                 sigma = float(arm_fold["sigma"])
                 nlls = [
@@ -912,6 +1135,37 @@ def fold_rows_for_arm(result, exp, arm):
     return out
 
 
+def _valid_result_format(result, exp) -> bool:
+    if not isinstance(result, dict):
+        return False
+    if not all(k in result for k in RESULT_REQUIRED_KEYS):
+        return False
+    if not (isinstance(result["format"], str) and result["format"] == FORMAT):
+        return False
+    if not (is_i32(result["evaluation_revision"]) and result["evaluation_revision"] == REVISION):
+        return False
+    if not (isinstance(result["id"], str) and result["id"] == exp["dataset"]):
+        return False
+    if not (isinstance(result["species_slug"], str) and result["species_slug"] == exp["species_slug"]):
+        return False
+    if not (is_nonempty_str(result["antibiotic"]) and result["antibiotic"] == exp["antibiotic"]):
+        return False
+    for k in ("min_support", "samples", "resistant", "n_groups", "n_mic", "n_exact"):
+        if not is_nonneg_int(result[k]):
+            return False
+    if result["class_check"] is not None and not is_nonempty_str(result["class_check"]):
+        return False
+    if not (is_finite_number(result["seconds"]) and float(result["seconds"]) >= 0.0):
+        return False
+    for k in ("unavailable", "released_unavailable", "ordered_unavailable", "median_unavailable"):
+        if result[k] is not None and not is_nonempty_str(result[k]):
+            return False
+    for k in OPTIONAL_UNAVAILABLE_KEYS:
+        if k in result and result[k] is not None and not is_nonempty_str(result[k]):
+            return False
+    return True
+
+
 def check_one(exp, results_dir, release_dir, anchors, rebuilt):
     """Return (check_row, result_or_None)."""
     row = {c: "" for c in CHECK_COLUMNS}
@@ -921,29 +1175,19 @@ def check_one(exp, results_dir, release_dir, anchors, rebuilt):
     if row["exists"] == "no":
         row["ok"] = "no"
         return row, None
-    with open(path, encoding="utf-8") as f:
-        result = json.load(f)
-    row["format"] = "ok" if (
-        isinstance(result, dict)
-        and isinstance(result.get("format"), str)
-        and result["format"] == FORMAT
-        and is_int(result.get("evaluation_revision"))
-        and result["evaluation_revision"] == REVISION
-        and isinstance(result.get("id"), str)
-        and result["id"] == exp["dataset"]
-        and isinstance(result.get("species_slug"), str)
-        and result["species_slug"] == exp["species_slug"]
-    ) else "differs"
-    if not isinstance(result, dict):
+    result, loaded = load_json_safe(path)
+    if not loaded or not isinstance(result, dict):
+        row["format"] = "differs"
         row["ok"] = "no"
         return row, None
+    row["format"] = "ok" if _valid_result_format(result, exp) else "differs"
     report = read_report(release_dir, exp["dataset"])
     row["fingerprint"] = fingerprint_check(
         result, exp, report, anchors.get(exp["dataset"]), rebuilt.get(exp["dataset"])
     )
     row["plan_and_arms"] = "ok" if plan_matches(result, exp) else "differs"
     row["fold_counts"] = "equal" if fold_counts_equal(result) else "differs"
-    row["median_check"] = median_check(result) if row["fold_counts"] == "equal" else "differs"
+    row["median_check"] = median_check(result, exp, report) if row["fold_counts"] == "equal" else "differs"
     row["predictions"] = "whole" if (row["fold_counts"] == "equal" and predictions_whole(result)) else "partial"
     row["zero_tree_check"] = zero_tree_check(result) if row["fold_counts"] == "equal" else "differs"
     row["nll_check"] = nll_check(result) if row["fold_counts"] == "equal" else "differs"
@@ -991,14 +1235,28 @@ def main(argv):
         return 3
     expect_path, results_dir, release_dir, out = argv[:4]
     probe_dir = argv[4] if len(argv) == 5 else None
-    os.makedirs(out, exist_ok=True)
-    expect = read_expect(expect_path)
+    try:
+        os.makedirs(out, exist_ok=True)
+        for name in ("checks.tsv", "scores.tsv", "folds.tsv"):
+            stale = os.path.join(out, name)
+            if os.path.exists(stale):
+                os.remove(stale)
+    except OSError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    try:
+        expect = read_expect(expect_path)
+    except (OSError, UnicodeDecodeError, ValueError, csv.Error) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
     anchors, rebuilt = {}, {}
     for exp in expect:
         path = os.path.join(results_dir, exp["file"])
         if exp["split"] == "lineage" and exp["seed"] == "42" and os.path.isfile(path):
-            with open(path, encoding="utf-8") as f:
-                result = json.load(f)
+            result, loaded = load_json_safe(path)
+            if not loaded or not isinstance(result, dict):
+                continue
             report = read_report(release_dir, exp["dataset"])
             if at_release_settings(result, report):
                 anchors[exp["dataset"]] = result
@@ -1017,20 +1275,28 @@ def main(argv):
             for arm in arms:
                 fold_rows.extend(fold_rows_for_arm(result, exp, arm))
 
-    write_tsv(os.path.join(out, "checks.tsv"), CHECK_COLUMNS, checks)
+    try:
+        write_tsv(os.path.join(out, "checks.tsv"), CHECK_COLUMNS, checks)
+    except (OSError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     missing = sum(1 for r in checks if r["exists"] == "no")
     failed = sum(1 for r in checks if r["ok"] == "no")
     print(f"checks: {len(checks)} results expected, {missing} missing, {failed} failed")
-    for name in ("scores.tsv", "folds.tsv"):
-        stale = os.path.join(out, name)
-        if os.path.exists(stale):
-            os.remove(stale)
     if missing:
         return 2
     if failed:
         return 1
-    write_tsv(os.path.join(out, "scores.tsv"), SCORE_COLUMNS, scored)
-    write_tsv(os.path.join(out, "folds.tsv"), FOLD_COLUMNS, fold_rows)
+    try:
+        write_tsv(os.path.join(out, "scores.tsv"), SCORE_COLUMNS, scored)
+        write_tsv(os.path.join(out, "folds.tsv"), FOLD_COLUMNS, fold_rows)
+    except (OSError, ValueError) as e:
+        for name in ("scores.tsv", "folds.tsv"):
+            stale = os.path.join(out, name)
+            if os.path.exists(stale):
+                os.remove(stale)
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     print(f"scores: {len(scored)} rows written, folds: {len(fold_rows)} rows written")
     return 0
 
