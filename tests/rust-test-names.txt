@@ -212,6 +212,7 @@ src/lib.rs cluster::tests::pcoa_ignores_negative_eigenvalues
 src/lib.rs cluster::tests::pcoa_preserves_a_line
 src/lib.rs cluster::tests::short_sketches_count_the_whole_union
 src/lib.rs cluster::tests::tied_distances_still_form_one_tree
+src/lib.rs cluster::tests::upper_triangle_distance_matrix_matches_all_pairs_bit_for_bit
 src/lib.rs confine::tests::lane_directories_are_real_and_stay_below_the_root
 src/lib.rs confine::tests::writes_never_follow_or_replace_links
 src/lib.rs curate::tests::a_singleton_group_leaves_every_other_groups_draws_alone
@@ -259,8 +260,10 @@ src/lib.rs cutoff::tests::the_truth_is_the_final_models_on_the_scored_set
 src/lib.rs cutoff::tests::the_truths_forest_reads_a_scored_genome_on_the_screened_features
 src/lib.rs dna::tests::canonical_matches_a_naive_reference_on_both_strands
 src/lib.rs dna::tests::canonical_matches_both_strands
+src/lib.rs dna::tests::fused_canonical_with_stats_matches_separate_passes
 src/lib.rs dna::tests::mixed_values_balance_across_top_bits
 src/lib.rs dna::tests::mixer_round_trips_and_stays_in_range
+src/lib.rs dna::tests::swar_reverse_complement_matches_reference_loop_for_every_k
 src/lib.rs dna::tests::window_breaks_on_non_acgt
 src/lib.rs drugs::tests::classes_combinations_by_component
 src/lib.rs drugs::tests::resolves_submitter_variants
@@ -269,6 +272,7 @@ src/lib.rs export::tests::matrix_bytes_keep_every_bit_in_row_and_column_order
 src/lib.rs export::tests::plans_are_the_outer_folds_evaluate_scores
 src/lib.rs export::tests::screens_are_matrix_rows_ranked_on_training_samples_only
 src/lib.rs export::tests::the_screen_keeps_the_lower_row_of_a_tie_at_the_cut
+src/lib.rs fasta::tests::for_each_record_reuses_buffers_across_fasta_and_fastq
 src/lib.rs fasta::tests::gzip_reads_every_member_and_rejects_truncation
 src/lib.rs fasta::tests::reads_fastq
 src/lib.rs fasta::tests::reads_multiline_fasta_and_gzip
@@ -296,6 +300,7 @@ src/lib.rs input_build::tests::grm_and_an_outside_fasta_of_the_same_unitigs_are_
 src/lib.rs input_build::tests::no_amino_acid_10mer_spans_a_stop_or_an_ambiguous_residue
 src/lib.rs input_build::tests::the_count_arm_keeps_the_31mers_seen_twice_as_a_recount_from_strings_does
 src/lib.rs input_build::tests::the_graph_holds_single_genome_kmers_and_breaks_at_their_branch
+src/lib.rs input_build::tests::unitig_compaction_and_links_work_at_k_32
 src/lib.rs intervals::tests::clopper_pearson_boundaries_have_closed_forms
 src/lib.rs intervals::tests::clopper_pearson_matches_scipy_beta_ppf
 src/lib.rs intervals::tests::clopper_pearson_tails_hold_alpha_over_two
@@ -303,6 +308,7 @@ src/lib.rs intervals::tests::intervals_file_pins_the_report_and_its_counts
 src/lib.rs intervals::tests::intervals_file_refuses_counts_that_do_not_add_up
 src/lib.rs intervals::tests::write_covers_the_indexed_datasets_and_leaves_reports_untouched
 src/lib.rs kset::tests::a_file_shorter_than_the_header_is_named_in_the_error
+src/lib.rs kset::tests::count_into_summary_matches_separate_stats_including_ambiguous_bases
 src/lib.rs kset::tests::dedup_respects_min_count
 src/lib.rs kset::tests::kset_round_trips_and_sketches
 src/lib.rs kset::tests::kset_round_trips_bucket_edges_at_both_k_limits
@@ -488,11 +494,14 @@ src/lib.rs learn::screen_arm::tests::the_statistic_sums_its_strata_in_ascending_
 src/lib.rs learn::screen_arm::tests::the_strata_do_not_change_with_the_labels
 src/lib.rs learn::screen_arm::tests::ties_break_by_the_lower_row_and_the_budget_fills_with_zeros
 src/lib.rs learn::screen_arm::tests::with_one_stratum_the_statistic_is_the_chi_square_times_n_less_one_over_n
+src/lib.rs learn::selective::tests::blind_confidence_uniform_spread_and_matched_coverage_hand_computed_sets
+src/lib.rs learn::selective::tests::calibrated_cutoffs_ladder_and_full_coverage_match_hand_computed_reference
 src/lib.rs learn::selective::tests::capture_records_drawn_and_assigned_selective_json_files
 src/lib.rs learn::selective::tests::fold_safe_distances_never_read_outer_test_or_same_inner_fold
 src/lib.rs learn::selective::tests::hand_computed_accounting_and_conformal_both_vs_empty
 src/lib.rs learn::selective::tests::joint_risk_model_is_monotone_and_handles_constant_margin_scm
 src/lib.rs learn::selective::tests::retention_count_is_exact_floor_without_float_underflow
+src/lib.rs learn::selective::tests::sigmoid_and_joint_risk_fit_match_hand_computed_reference
 src/lib.rs learn::selective::tests::sketches_bin_round_trips_and_loads_with_cache_fallback
 src/lib.rs learn::settings::tests::a_failed_partition_is_recorded_per_learner
 src/lib.rs learn::settings::tests::a_sampled_setting_is_fitted_as_given
@@ -516,6 +525,7 @@ src/lib.rs learn::tests::nonfinite_scores_are_not_susceptible_calls
 src/lib.rs learn::tests::ranking_metrics_handle_ties_and_reject_invalid_inputs
 src/lib.rs learn::tests::screening_ranks_the_separating_feature_first
 src/lib.rs learn::tests::training_candidates_filter_and_collapse_on_training_samples_only
+src/lib.rs learn::tests::training_candidates_matches_hashset_oracle
 src/lib.rs learn::tie::tests::a_split_and_its_mirror_have_equal_exact_impurity
 src/lib.rs learn::tie::tests::counts_just_under_the_bound_compare_exactly
 src/lib.rs learn::tie::tests::exact_choice_takes_the_lower_feature_of_equal_fractions
@@ -572,6 +582,7 @@ src/lib.rs matrix::tests::partials_merge_under_an_open_file_limit_that_stops_bui
 src/lib.rs matrix::tests::partials_must_tile_the_columns_in_order_with_one_k
 src/lib.rs matrix::tests::receipts_bind_each_partial_to_its_file_and_columns
 src/lib.rs matrix::tests::rejects_no_ksets_and_mixed_k_at_any_size
+src/lib.rs matrix::tests::row_interner_matches_fxhashmap_across_widths_collisions_and_resizes
 src/lib.rs matrix::tests::small_and_empty_cohorts_match_the_oracle_under_both_keys
 src/lib.rs matrix::tests::stale_partials_are_refused_after_catalog_or_assembly_changes
 src/lib.rs matrix::tests::supported_cohorts_keep_their_digests_under_both_keys
@@ -799,6 +810,9 @@ tests/kmer_space_extended.rs multi_k_mixer_bijection_large [ignored]
 tests/kmer_space_extended.rs multi_k_space_vectors
 tests/null_fold_refit.rs the_flag_changes_no_output_and_records_each_null_fold_once
 tests/null_fold_refit_full.rs a_file_that_takes_no_line_stops_the_evaluation_and_the_error_names_the_fold
+tests/selective.rs calibrated_calls_boundary_inclusive_direction_and_null_lasso_fold
+tests/selective.rs calibrated_coverage_near_target_on_all_four_split_kinds_including_study_whole
+tests/selective.rs cli_end_to_end_drawn_fold_file_current_report_resumed_determinism_and_stale_invalidation
 tests/selective.rs critical_accounting_and_conformal_math_matches_hand_computed_reference
 tests/selective.rs critical_leakage_mutating_outer_test_labels_and_distances_preserves_calibration_bit_for_bit
 tests/selective.rs critical_matched_coverage_retains_exact_floor_c_n_under_ties_and_label_flips
