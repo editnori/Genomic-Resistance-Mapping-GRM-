@@ -248,25 +248,43 @@ pub struct BreakpointTable {
     meta: BreakpointTableMeta,
     entries: Vec<BreakpointEntry>,
     by_pair: BTreeMap<(String, String), Vec<usize>>,
+    vocab: Vocabulary,
 }
 
 impl BreakpointTable {
-    /// Reads and validates a breakpoint TSV file, requiring a trailing `\n`
-    /// and recording the SHA-256 digest of the raw file bytes.
+    /// Reads and validates a breakpoint TSV file using the default GRM drug
+    /// vocabulary, requiring a trailing `\n` and recording the SHA-256 digest
+    /// of the raw file bytes.
     pub fn from_file(path: &Path) -> Result<Self> {
+        Self::from_file_with_vocab(path, &Vocabulary::default())
+    }
+
+    /// Reads and validates a breakpoint TSV file using curation's drug
+    /// [`Vocabulary`] for antibiotic canonicalization at both load and lookup
+    /// time, requiring a trailing `\n` and recording the SHA-256 digest of the
+    /// raw file bytes.
+    pub fn from_file_with_vocab(path: &Path, vocab: &Vocabulary) -> Result<Self> {
         let bytes = std::fs::read(path)
             .with_context(|| format!("failed to read breakpoint table {}", path.display()))?;
-        Self::from_bytes(&bytes)
+        Self::from_bytes_with_vocab(&bytes, vocab)
             .with_context(|| format!("invalid breakpoint table {}", path.display()))
     }
 
-    /// Validates raw TSV bytes (requiring a trailing `\n`) and records their
-    /// raw-byte SHA-256 hex digest in [`BreakpointTableMeta`].
+    /// Validates raw TSV bytes (requiring a trailing `\n`) using the default
+    /// GRM drug vocabulary and records their raw-byte SHA-256 hex digest in
+    /// [`BreakpointTableMeta`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+        Self::from_bytes_with_vocab(bytes, &Vocabulary::default())
+    }
+
+    /// Validates raw TSV bytes (requiring a trailing `\n`) using curation's
+    /// drug [`Vocabulary`] and records their raw-byte SHA-256 hex digest in
+    /// [`BreakpointTableMeta`].
     ///
     /// Duplicate `(species, antibiotic, method, indication)` keys are rejected;
     /// rows differing only in `indication` load and fail closed at call time
     /// when a record matches more than one indication.
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
+    pub fn from_bytes_with_vocab(bytes: &[u8], vocab: &Vocabulary) -> Result<Self> {
         let sha256 = sha256_hex(bytes);
         let text = std::str::from_utf8(bytes).context("breakpoint table must be valid UTF-8")?;
         ensure!(
@@ -333,7 +351,7 @@ impl BreakpointTable {
 
             let (sp_k, ab_k) = (
                 species.to_ascii_lowercase(),
-                canonical_antibiotic_key(antibiotic),
+                canonical_antibiotic_key(antibiotic, vocab),
             );
             let key = (
                 sp_k.clone(),
@@ -375,6 +393,7 @@ impl BreakpointTable {
             meta,
             entries,
             by_pair,
+            vocab: vocab.clone(),
         })
     }
 
@@ -399,7 +418,7 @@ impl BreakpointTable {
 
         let key = (
             species.trim().to_ascii_lowercase(),
-            canonical_antibiotic_key(antibiotic),
+            canonical_antibiotic_key(antibiotic, &self.vocab),
         );
         let Some(indices) = self.by_pair.get(&key) else {
             return Some((PublicMicOutcome::NoEntry, None));
@@ -433,8 +452,10 @@ impl BreakpointTable {
 
     /// Consolidates every raw measurement record for one `(genome_id, antibiotic)`
     /// pair. Returns `None` if no record carries a measurement. Any discordant
-    /// outcomes (including mixed `NoEntry` and matched records) or opposing
-    /// censor directions resolve to `Conflict`.
+    /// outcomes (including mixed `NoEntry` and matched records) resolve to
+    /// `Conflict`. Opposing censor directions also resolve to `Conflict` when
+    /// the species/drug has a table row, while a species/drug with no table row
+    /// returns `NoEntry` before inspecting record operators.
     pub fn interpret_pair(
         &self,
         species: &str,
@@ -608,8 +629,7 @@ enum RecordMicMethod {
     BrothDilution,
     AgarDilution,
     GradientStrip,
-    GenericMic,
-    Unspecified,
+    GenericOrUnspecified,
 }
 
 fn classify_record_method(record: &AmrRecord) -> RecordMicMethod {
@@ -644,11 +664,9 @@ fn classify_record_method(record: &AmrRecord) -> RecordMicMethod {
         return RecordMicMethod::DiskOrUnsupported;
     }
     match (method.contains("broth"), method.contains("agar")) {
-        (true, true) => RecordMicMethod::GenericMic,
         (true, false) => RecordMicMethod::BrothDilution,
         (false, true) => RecordMicMethod::AgarDilution,
-        (false, false) if method.is_empty() => RecordMicMethod::Unspecified,
-        (false, false) => RecordMicMethod::GenericMic,
+        (true, true) | (false, false) => RecordMicMethod::GenericOrUnspecified,
     }
 }
 
@@ -665,7 +683,7 @@ enum MethodLookup<'a> {
 /// generic `"MIC"` method returns [`MethodLookup::Ambiguous`] and fails closed
 /// as [`PublicMicOutcome::UnsupportedMeasurement`]. Named methods prefer rows
 /// matching their method per indication and fall back to generic `mic` rows
-/// only for indications not covered by a method-specific row.
+/// only for indications not covered by a row of the record's own method.
 fn resolve_method_entries<'a>(
     entries: impl Iterator<Item = &'a BreakpointEntry>,
     method: RecordMicMethod,
@@ -680,7 +698,7 @@ fn resolve_method_entries<'a>(
         RecordMicMethod::BrothDilution => Some(BreakpointMethod::BrothDilution),
         RecordMicMethod::AgarDilution => Some(BreakpointMethod::AgarDilution),
         RecordMicMethod::GradientStrip => Some(BreakpointMethod::GradientStrip),
-        RecordMicMethod::GenericMic | RecordMicMethod::Unspecified => None,
+        RecordMicMethod::GenericOrUnspecified => None,
         RecordMicMethod::DiskOrUnsupported => return MethodLookup::Ambiguous,
     };
     if let Some(target) = target {
@@ -805,11 +823,12 @@ fn parse_nonempty_op(raw: &str) -> Option<MicOp> {
     }
 }
 
-/// Canonicalizes exact GRM antibiotic names (including combination component
-/// ordering and built-in spelling overrides) without edit-distance guessing.
-fn canonical_antibiotic_key(raw: &str) -> String {
+/// Canonicalizes exact antibiotic names using the supplied [`Vocabulary`]
+/// (including combination component ordering and built-in spelling overrides)
+/// without edit-distance guessing.
+fn canonical_antibiotic_key(raw: &str, vocab: &Vocabulary) -> String {
     let trimmed = raw.trim();
-    let res = drugs::resolve(trimmed, &Vocabulary::default());
+    let res = drugs::resolve(trimmed, vocab);
     if res.kind == NameKind::Drug
         && !res.components.is_empty()
         && res
@@ -893,7 +912,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_mg_l_precision_preserves_etest_half_dilutions() {
+    fn double_mg_l_precision_preserves_etest_half_dilutions() {
         let mic = parse_mic_exact(Some("1.5"), None, Some("mg/L")).unwrap();
         assert_eq!(
             mic,
@@ -1241,7 +1260,7 @@ mod tests {
     }
 
     #[test]
-    fn tsv_validation_pins_sha256_and_refuses_schema_or_bound_errors() {
+    fn tsv_validation_records_sha256_and_refuses_schema_or_bound_errors() {
         // Every species, drug, and cut value in this table is made up for tests.
         let valid = tsv(&[
             "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t8\t\t\tSYNTHETIC\tv1\tnote",
@@ -1252,7 +1271,12 @@ mod tests {
         assert_eq!(meta.authority, "SYNTHETIC");
         assert_eq!(meta.edition, "v1");
         assert_eq!(meta.entries, 2);
-        assert_eq!(meta.sha256, sha256_hex(valid.as_bytes()));
+        // Byte 2 of this SHA-256 digest is 0x05 (< 0x10), catching missing zero padding.
+        assert_eq!(meta.sha256.len(), 64);
+        assert_eq!(
+            meta.sha256,
+            "4f3505c2fd7c18a292a46c8f73bf3690b64aef4d57aed249eca23e11e8217f5b"
+        );
         assert_eq!(table.entries()[1].units, "mg/L");
 
         // Every species, drug, and cut value in this table is made up for tests.
@@ -1304,11 +1328,15 @@ mod tests {
         assert!(BreakpointTable::from_bytes(dup_combo.as_bytes()).is_err());
 
         // Canonicalization folds reordered known combination names and never fuzzy-guesses typos.
+        let default_vocab = Vocabulary::default();
         assert_eq!(
-            canonical_antibiotic_key("trimethoprim/sulfamethoxazole"),
-            canonical_antibiotic_key("sulfamethoxazole/trimethoprim")
+            canonical_antibiotic_key("trimethoprim/sulfamethoxazole", &default_vocab),
+            canonical_antibiotic_key("sulfamethoxazole/trimethoprim", &default_vocab)
         );
-        assert_eq!(canonical_antibiotic_key("meropenam"), "meropenam");
+        assert_eq!(
+            canonical_antibiotic_key("meropenam", &default_vocab),
+            "meropenam"
+        );
     }
 
     #[test]
@@ -1892,5 +1920,407 @@ mod tests {
         let mut kirby_rec = amr_rec(Some("2"), None, Some("mg/L"), Some("Broth dilution"));
         kirby_rec.laboratory_typing_platform = Some("Kirby-Bauer".into());
         assert_eq!(parse_record_mic_exact(&kirby_rec), None);
+    }
+
+    fn synth_vocab(names: &[&str], folds: &[(&str, &str)]) -> Vocabulary {
+        let dir = tempfile::tempdir().unwrap();
+        let mut preferred = String::from("value\tpreferred_name\tclassification\n");
+        for name in names {
+            preferred.push_str(&format!("{name}\t{name}\tgeneric\n"));
+        }
+        std::fs::write(dir.path().join("preferred_ingredients.tsv"), &preferred).unwrap();
+        std::fs::write(
+            dir.path().join("preferred_base_names.tsv"),
+            "value\tpreferred_name\tclassification\n",
+        )
+        .unwrap();
+        let mut brand_folds = String::from("observed\tcanonical\n");
+        for (obs, canon) in folds {
+            brand_folds.push_str(&format!("{obs}\t{canon}\n"));
+        }
+        std::fs::write(dir.path().join("brand_generic_folds.tsv"), &brand_folds).unwrap();
+        for file in ["drug_name_typo_folds.tsv", "ingredient_abbrev_folds.tsv"] {
+            std::fs::write(dir.path().join(file), "observed\tcanonical\n").unwrap();
+        }
+        std::fs::write(
+            dir.path().join("salt_base_ingredients.tsv"),
+            "ingredient_name\tsalt_base_ingredient\n",
+        )
+        .unwrap();
+        Vocabulary::load_sigdrug(dir.path()).unwrap()
+    }
+
+    #[test]
+    fn tsv_validation_enforces_utf8_row_cells_headers_ratios_and_case_rules() {
+        // n02: empty bytes report the empty-table message, not missing trailing newline.
+        let empty_err = BreakpointTable::from_bytes(b"").unwrap_err();
+        assert!(
+            empty_err.to_string().contains("empty"),
+            "expected empty-table error message, got: {empty_err}"
+        );
+
+        // Every species, drug, and cut value in this table is made up for tests.
+        // n03: non-UTF-8 byte inside an otherwise valid 13-column TSV fails closed.
+        let mut bad_utf8 = format!(
+            "{HEADER}\nSpecies alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\tbad"
+        )
+        .into_bytes();
+        bad_utf8.push(0xff);
+        bad_utf8.extend_from_slice(b"note\n");
+        assert!(BreakpointTable::from_bytes(&bad_utf8).is_err());
+
+        // Every species, drug, and cut value in this table is made up for tests.
+        // n04: header ending in two CRs before LF loads cleanly.
+        let two_cr_header = format!(
+            "{HEADER}\r\r\nSpecies alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t\n"
+        );
+        let two_cr_table = BreakpointTable::from_bytes(two_cr_header.as_bytes()).unwrap();
+        assert_eq!(two_cr_table.meta().entries, 1);
+
+        // Every species, drug, and cut value in this table is made up for tests.
+        // n05: blank row in the middle fails closed.
+        let blank_mid = format!(
+            "{HEADER}\nSpecies alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t\n\nSpecies alpha\tdrug-beta\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t\n"
+        );
+        assert!(BreakpointTable::from_bytes(blank_mid.as_bytes()).is_err());
+        // Every species, drug, and cut value in this table is made up for tests.
+        // n05: blank row at the end fails closed.
+        let blank_end = format!(
+            "{HEADER}\nSpecies alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t\n\n"
+        );
+        assert!(BreakpointTable::from_bytes(blank_end.as_bytes()).is_err());
+
+        // Every species, drug, and cut value in this table is made up for tests.
+        // n06: extra cell (14 cells) on a data row fails closed.
+        let extra_cell = tsv(&[
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\tnote\textra",
+        ]);
+        assert!(BreakpointTable::from_bytes(extra_cell.as_bytes()).is_err());
+        // Every species, drug, and cut value in this table is made up for tests.
+        // n06: missing cell (12 cells) on a data row fails closed.
+        let short_row = tsv(&[
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1",
+        ]);
+        assert!(BreakpointTable::from_bytes(short_row.as_bytes()).is_err());
+
+        // Every species, drug, and cut value in these rows is made up for tests.
+        // n07..n11: blank species, antibiotic, indication, authority, or edition each fail closed.
+        // n13: ratio or fixed_second with 0, negative, or inf each fail closed.
+        for bad_row in [
+            "\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\t\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\t\t2\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\t\tv1\t",
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\t\t",
+            "Species alpha\tdrug-combo-ratio\tratio:0:1\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-combo-ratio\tratio:1:0\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-combo-ratio\tratio:-1:2\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-combo-ratio\tratio:1:-2\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-combo-ratio\tratio:inf:1\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-combo-ratio\tratio:1:inf\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-combo-fixed\tfixed_second:0\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-combo-fixed\tfixed_second:-2\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-combo-fixed\tfixed_second:inf\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+        ] {
+            let text = tsv(&[bad_row]);
+            assert!(
+                BreakpointTable::from_bytes(text.as_bytes()).is_err(),
+                "expected refusal for row: {bad_row}"
+            );
+        }
+
+        // Every species, drug, and cut value in this table is made up for tests.
+        // n54: mixed case in authority fails closed.
+        let auth_case = tsv(&[
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-beta\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tsynthetic\tv1\t",
+        ]);
+        assert!(BreakpointTable::from_bytes(auth_case.as_bytes()).is_err());
+        // Every species, drug, and cut value in this table is made up for tests.
+        // n54: mixed case in edition fails closed.
+        let ed_case = tsv(&[
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tV1\t",
+            "Species alpha\tdrug-beta\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+        ]);
+        assert!(BreakpointTable::from_bytes(ed_case.as_bytes()).is_err());
+
+        // Every species, drug, and cut value in this table is made up for tests.
+        // b21: 12-column table missing only the required `notes` column fails closed.
+        let missing_notes = concat!(
+            "species\tantibiotic\tformulation\tmethod\tunits\tindication\ts_le_mg_l\tr_gt_mg_l\tatu_lo_mg_l\tatu_hi_mg_l\tauthority\tedition\n",
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\n",
+        );
+        assert!(BreakpointTable::from_bytes(missing_notes.as_bytes()).is_err());
+
+        // Every species, drug, and cut value in this table is made up for tests.
+        // n12: formulation names ignore ASCII case.
+        let mixed_form = tsv(&[
+            "Species alpha\tdrug-alpha\tSingle\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-combo-ratio\tRATIO:1:19\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-combo-fixed\tFixed_Second:2\tmic\tmg/L\tsystemic\t8\t8\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-combo-first\tFirst_Component\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+        ]);
+        let form_table = BreakpointTable::from_bytes(mixed_form.as_bytes()).unwrap();
+        assert_eq!(form_table.entries()[0].formulation, Formulation::Single);
+        assert_eq!(
+            form_table.entries()[1].formulation,
+            Formulation::Ratio {
+                first: 1.0,
+                second: 19.0
+            }
+        );
+        assert_eq!(
+            form_table.entries()[2].formulation,
+            Formulation::FixedSecond { second_mg_l: 2.0 }
+        );
+        assert_eq!(
+            form_table.entries()[3].formulation,
+            Formulation::FirstComponent
+        );
+    }
+
+    #[test]
+    fn method_specific_agar_etest_gradient_and_indication_case_rules() {
+        // Every species, drug, and cut value in this table is made up for tests.
+        // n19: agar_dilution row alone matches Agar dilution and refuses Broth dilution.
+        let agar_only = tsv(&[
+            "Species alpha\tdrug-alpha\tsingle\tagar_dilution\tmg/L\tsystemic\t1\t2\t\t\tSYNTHETIC\tv1\t",
+        ]);
+        let agar_table = BreakpointTable::from_bytes(agar_only.as_bytes()).unwrap();
+        let agar_rec = amr_rec(Some("0.5"), None, Some("mg/L"), Some("Agar dilution"));
+        let broth_rec = amr_rec(Some("0.5"), None, Some("mg/L"), Some("Broth dilution"));
+        let generic_rec = amr_rec(Some("0.5"), None, Some("mg/L"), Some("MIC"));
+        assert_eq!(
+            agar_table.interpret_pair("Species alpha", "drug-alpha", &[&agar_rec]),
+            Some(PublicMicOutcome::S)
+        );
+        assert_eq!(
+            agar_table.interpret_pair("Species alpha", "drug-alpha", &[&broth_rec]),
+            Some(PublicMicOutcome::NoEntry)
+        );
+        assert_eq!(
+            agar_table.interpret_pair("Species alpha", "drug-alpha", &[&generic_rec]),
+            Some(PublicMicOutcome::UnsupportedMeasurement)
+        );
+
+        // Every species, drug, and cut value in this table is made up for tests.
+        // n47 & n48: E-test, Etest, and Gradient diffusion methods (empty platform) match gradient_strip.
+        let strip_only = tsv(&[
+            "Species alpha\tdrug-alpha\tsingle\tgradient_strip\tmg/L\tsystemic\t1\t2\t\t\tSYNTHETIC\tv1\t",
+        ]);
+        let strip_table = BreakpointTable::from_bytes(strip_only.as_bytes()).unwrap();
+        let etest_hyphen = amr_rec(Some("0.5"), None, Some("mg/L"), Some("E-test"));
+        let etest_plain = amr_rec(Some("0.5"), None, Some("mg/L"), Some("Etest"));
+        let gradient_diff = amr_rec(Some("0.5"), None, Some("mg/L"), Some("Gradient diffusion"));
+        assert_eq!(
+            strip_table.interpret_pair("Species alpha", "drug-alpha", &[&etest_hyphen]),
+            Some(PublicMicOutcome::S)
+        );
+        assert_eq!(
+            strip_table.interpret_pair("Species alpha", "drug-alpha", &[&etest_plain]),
+            Some(PublicMicOutcome::S)
+        );
+        assert_eq!(
+            strip_table.interpret_pair("Species alpha", "drug-alpha", &[&gradient_diff]),
+            Some(PublicMicOutcome::S)
+        );
+        assert_eq!(
+            strip_table.interpret_pair("Species alpha", "drug-alpha", &[&broth_rec]),
+            Some(PublicMicOutcome::NoEntry)
+        );
+
+        // Every species, drug, and cut value in these tables is made up for tests.
+        // n52: indication coverage ignores ASCII case between method-specific and generic rows.
+        let upper_specific = tsv(&[
+            "Species alpha\tdrug-alpha\tsingle\tbroth_dilution\tmg/L\tURI\t1\t2\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\turi\t4\t8\t\t\tSYNTHETIC\tv1\t",
+        ]);
+        let upper_table = BreakpointTable::from_bytes(upper_specific.as_bytes()).unwrap();
+        let broth_two = amr_rec(Some("2"), None, Some("mg/L"), Some("Broth dilution"));
+        assert_eq!(
+            upper_table.interpret_pair("Species alpha", "drug-alpha", &[&broth_two]),
+            Some(PublicMicOutcome::I)
+        );
+
+        // Every species, drug, and cut value in this table is made up for tests.
+        let lower_specific = tsv(&[
+            "Species alpha\tdrug-alpha\tsingle\tbroth_dilution\tmg/L\turi\t1\t2\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tURI\t4\t8\t\t\tSYNTHETIC\tv1\t",
+        ]);
+        let lower_table = BreakpointTable::from_bytes(lower_specific.as_bytes()).unwrap();
+        assert_eq!(
+            lower_table.interpret_pair("Species alpha", "drug-alpha", &[&broth_two]),
+            Some(PublicMicOutcome::I)
+        );
+    }
+
+    #[test]
+    fn measurement_only_spaced_ops_pair_second_value_and_censor_operators() {
+        // Every species, drug, and cut value in this table is made up for tests.
+        let text = tsv(&[
+            "Species alpha\tdrug-alpha\tsingle\tbroth_dilution\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-combo-first\tfirst_component\tmic\tmg/L\tsystemic\t20\t40\t\t\tSYNTHETIC\tv1\t",
+            "Species beta\tdrug-beta\tsingle\tmic\tmg/L\tindication_a\t1\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species beta\tdrug-beta\tsingle\tmic\tmg/L\tindication_b\t2\t8\t\t\tSYNTHETIC\tv1\t",
+        ]);
+        let table = BreakpointTable::from_bytes(text.as_bytes()).unwrap();
+
+        // n37 & n57: surrounding spaces on measurement_sign and space between operator and number.
+        assert_eq!(
+            parse_mic_exact(Some("4"), Some(" <= "), Some("mg/L")),
+            Some(ExactMic {
+                op: MicOp::AtMost,
+                value: ExactMicValue::Single(4.0),
+            })
+        );
+        assert_eq!(
+            parse_mic_exact(Some("<= 8"), None, Some("mg/L")),
+            Some(ExactMic {
+                op: MicOp::AtMost,
+                value: ExactMicValue::Single(8.0),
+            })
+        );
+
+        // n28 & n43: blank measurement_value with measurement text alone parses and calls cleanly.
+        let mut blank_val_meas_only = amr_rec(Some(""), None, Some("mg/L"), Some("Broth dilution"));
+        blank_val_meas_only.measurement = Some("<= 2".into());
+        assert_eq!(
+            parse_record_mic_exact(&blank_val_meas_only),
+            Some(ExactMic {
+                op: MicOp::AtMost,
+                value: ExactMicValue::Single(2.0),
+            })
+        );
+        assert_eq!(
+            table.interpret_record("Species alpha", "drug-alpha", &blank_val_meas_only),
+            Some((PublicMicOutcome::S, Some(MicOp::AtMost)))
+        );
+        assert_eq!(
+            table.interpret_pair("Species alpha", "drug-alpha", &[&blank_val_meas_only]),
+            Some(PublicMicOutcome::S)
+        );
+
+        let mut none_val_meas_only = amr_rec(None, None, Some("mg/L"), Some("Broth dilution"));
+        none_val_meas_only.measurement = Some("8".into());
+        assert_eq!(
+            table.interpret_pair("Species alpha", "drug-alpha", &[&none_val_meas_only]),
+            Some(PublicMicOutcome::R)
+        );
+
+        // n44: a/b pair whose first value matches and second value disagrees fails closed.
+        let mut second_mismatch = amr_rec(Some("19/1"), None, Some("mg/L"), Some("Broth dilution"));
+        second_mismatch.antibiotic = "drug-combo-first".into();
+        second_mismatch.measurement = Some("19/2".into());
+        assert_eq!(parse_record_mic_exact(&second_mismatch), None);
+        assert_eq!(
+            table.interpret_pair("Species alpha", "drug-combo-first", &[&second_mismatch]),
+            Some(PublicMicOutcome::UnsupportedMeasurement)
+        );
+
+        let mut first_mismatch = amr_rec(Some("19/2"), None, Some("mg/L"), Some("Broth dilution"));
+        first_mismatch.antibiotic = "drug-combo-first".into();
+        first_mismatch.measurement = Some("38/2".into());
+        assert_eq!(parse_record_mic_exact(&first_mismatch), None);
+
+        // n31: ambiguous-method records preserve their censor operator and conflict when opposed.
+        let amb_method_le = amr_rec(Some("1"), Some("<="), Some("mg/L"), Some("MIC"));
+        let amb_method_ge = amr_rec(Some("8"), Some(">="), Some("mg/L"), None);
+        assert_eq!(
+            table.interpret_record("Species alpha", "drug-alpha", &amb_method_le),
+            Some((
+                PublicMicOutcome::UnsupportedMeasurement,
+                Some(MicOp::AtMost)
+            ))
+        );
+        assert_eq!(
+            table.interpret_record("Species alpha", "drug-alpha", &amb_method_ge),
+            Some((
+                PublicMicOutcome::UnsupportedMeasurement,
+                Some(MicOp::AtLeast)
+            ))
+        );
+        assert_eq!(
+            table.interpret_pair(
+                "Species alpha",
+                "drug-alpha",
+                &[&amb_method_le, &amb_method_ge]
+            ),
+            Some(PublicMicOutcome::Conflict)
+        );
+
+        // n32: multi-indication records preserve their censor operator and conflict when opposed.
+        let mut multi_ind_le = amr_rec(Some("1"), Some("<="), Some("mg/L"), Some("Broth dilution"));
+        multi_ind_le.antibiotic = "drug-beta".into();
+        let mut multi_ind_ge = amr_rec(Some("8"), Some(">="), Some("mg/L"), Some("Broth dilution"));
+        multi_ind_ge.antibiotic = "drug-beta".into();
+        assert_eq!(
+            table.interpret_record("Species beta", "drug-beta", &multi_ind_le),
+            Some((
+                PublicMicOutcome::UnsupportedMeasurement,
+                Some(MicOp::AtMost)
+            ))
+        );
+        assert_eq!(
+            table.interpret_record("Species beta", "drug-beta", &multi_ind_ge),
+            Some((
+                PublicMicOutcome::UnsupportedMeasurement,
+                Some(MicOp::AtLeast)
+            ))
+        );
+        assert_eq!(
+            table.interpret_pair("Species beta", "drug-beta", &[&multi_ind_le, &multi_ind_ge]),
+            Some(PublicMicOutcome::Conflict)
+        );
+    }
+
+    #[test]
+    fn vocabulary_canonicalizes_table_and_record_drug_names() {
+        let vocab = synth_vocab(&["drug-alpha"], &[("drug-alpha-syn", "drug-alpha")]);
+        let s_rec = amr_rec(Some("0.5"), None, Some("mg/L"), Some("Broth dilution"));
+
+        // Every species, drug, and cut value in this table is made up for tests.
+        // n23: table row spelling "drug-alpha-syn" canonicalizes via vocab to match record "drug-alpha".
+        let table_syn_tsv = tsv(&[
+            "Species alpha\tdrug-alpha-syn\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t",
+        ]);
+        let table_syn =
+            BreakpointTable::from_bytes_with_vocab(table_syn_tsv.as_bytes(), &vocab).unwrap();
+        assert_eq!(
+            table_syn.interpret_pair("Species alpha", "drug-alpha", &[&s_rec]),
+            Some(PublicMicOutcome::S)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("syn_table.tsv");
+        std::fs::write(&path, &table_syn_tsv).unwrap();
+        let file_table = BreakpointTable::from_file_with_vocab(&path, &vocab).unwrap();
+        assert_eq!(
+            file_table.interpret_pair("Species alpha", "drug-alpha", &[&s_rec]),
+            Some(PublicMicOutcome::S)
+        );
+
+        // Every species, drug, and cut value in this table is made up for tests.
+        // n30: record drug spelling "drug-alpha-syn" canonicalizes via vocab to match table row "drug-alpha".
+        let table_canon_tsv = tsv(&[
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t",
+        ]);
+        let table_canon =
+            BreakpointTable::from_bytes_with_vocab(table_canon_tsv.as_bytes(), &vocab).unwrap();
+        assert_eq!(
+            table_canon.interpret_record("Species alpha", "drug-alpha-syn", &s_rec),
+            Some((PublicMicOutcome::S, Some(MicOp::Exact)))
+        );
+        assert_eq!(
+            table_canon.interpret_pair("Species alpha", "drug-alpha-syn", &[&s_rec]),
+            Some(PublicMicOutcome::S)
+        );
+
+        // Every species, drug, and cut value in this table is made up for tests.
+        // Synonyms folding to the same canonical drug are rejected as duplicate keys.
+        let dup_syn_tsv = tsv(&[
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t",
+            "Species alpha\tdrug-alpha-syn\tsingle\tmic\tmg/L\tsystemic\t2\t8\t\t\tSYNTHETIC\tv1\t",
+        ]);
+        assert!(BreakpointTable::from_bytes_with_vocab(dup_syn_tsv.as_bytes(), &vocab).is_err());
     }
 }

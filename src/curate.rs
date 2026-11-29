@@ -3474,4 +3474,165 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn curate_public_mic_whitespace_guard_intermediate_agreement_and_vocab() {
+        // Every species, drug, and cut value in this table is made up for tests.
+        let tsv = concat!(
+            "species\tantibiotic\tformulation\tmethod\tunits\tindication\ts_le_mg_l\tr_gt_mg_l\tatu_lo_mg_l\tatu_hi_mg_l\tauthority\tedition\tnotes\n",
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t\n",
+        );
+        let table = BreakpointTable::from_bytes(tsv.as_bytes()).unwrap();
+
+        // n61: whitespace-only measurement_value or measurement is NOT admitted as raw quant.
+        let ws_records = vec![
+            AmrRecord {
+                genome_id: "test-g1".into(),
+                antibiotic: "drug-alpha".into(),
+                resistant_phenotype: None,
+                measurement_value: Some("   ".into()),
+                measurement: Some("".into()),
+                measurement_unit: Some("mg/L".into()),
+                laboratory_typing_method: Some("Broth dilution".into()),
+                ..Default::default()
+            },
+            AmrRecord {
+                genome_id: "test-g2".into(),
+                antibiotic: "drug-alpha".into(),
+                resistant_phenotype: None,
+                measurement_value: None,
+                measurement: Some(" \t ".into()),
+                measurement_unit: Some("mg/L".into()),
+                laboratory_typing_method: Some("Broth dilution".into()),
+                ..Default::default()
+            },
+        ];
+        let ws_genomes = genomes_of_species(&ws_records, "Species alpha");
+        let ws_cfg = QcConfig {
+            min_class: 1,
+            breakpoint_table: Some(table.meta()),
+            ..Default::default()
+        };
+        let ws_curated = curate_with_breakpoints(
+            &ws_records,
+            &ws_genomes,
+            &ws_cfg,
+            &BTreeMap::new(),
+            &mut test_resolver(&["drug-alpha"]),
+            Some(&table),
+        )
+        .unwrap();
+        assert_eq!(ws_curated.funnel.records_no_measure, 2);
+        assert_eq!(ws_curated.funnel.pairs, 0);
+        assert!(ws_curated.phenotypes.is_empty());
+
+        // n62: Intermediate agreement under LabelRule::IntermediateClass increments agree, not discordant.
+        let i_records = vec![AmrRecord {
+            genome_id: "test-g3".into(),
+            antibiotic: "drug-alpha".into(),
+            resistant_phenotype: Some("Intermediate".into()),
+            measurement_value: Some("2".into()),
+            measurement_unit: Some("mg/L".into()),
+            laboratory_typing_method: Some("Broth dilution".into()),
+            ..Default::default()
+        }];
+        let i_genomes = genomes_of_species(&i_records, "Species alpha");
+        let i_cfg = QcConfig {
+            min_class: 1,
+            label_rule: LabelRule::IntermediateClass,
+            breakpoint_table: Some(table.meta()),
+            ..Default::default()
+        };
+        let i_curated = curate_with_breakpoints(
+            &i_records,
+            &i_genomes,
+            &i_cfg,
+            &BTreeMap::new(),
+            &mut test_resolver(&["drug-alpha"]),
+            Some(&table),
+        )
+        .unwrap();
+        assert_eq!(i_curated.phenotypes.len(), 1);
+        assert_eq!(i_curated.phenotypes[0].reported, Some(Call::I));
+        assert_eq!(i_curated.phenotypes[0].public_mic_call, Some(Call::I));
+        let i_summary = i_curated.funnel.public_mic_summary.as_ref().unwrap();
+        assert_eq!(i_summary.pairs_public_mic_i, 1);
+        assert_eq!(i_summary.pairs_reported_and_public_agree, 1);
+        assert_eq!(i_summary.pairs_reported_and_public_discordant, 0);
+
+        // F4: curation's own synthetic Vocabulary joins table row "drug-alpha-syn" with "drug-alpha".
+        let vocab_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            vocab_dir.path().join("preferred_ingredients.tsv"),
+            "value\tpreferred_name\tclassification\ndrug-alpha\tdrug-alpha\tgeneric\n",
+        )
+        .unwrap();
+        std::fs::write(
+            vocab_dir.path().join("preferred_base_names.tsv"),
+            "value\tpreferred_name\tclassification\n",
+        )
+        .unwrap();
+        std::fs::write(
+            vocab_dir.path().join("brand_generic_folds.tsv"),
+            "observed\tcanonical\ndrug-alpha-syn\tdrug-alpha\n",
+        )
+        .unwrap();
+        for file in ["drug_name_typo_folds.tsv", "ingredient_abbrev_folds.tsv"] {
+            std::fs::write(vocab_dir.path().join(file), "observed\tcanonical\n").unwrap();
+        }
+        std::fs::write(
+            vocab_dir.path().join("salt_base_ingredients.tsv"),
+            "ingredient_name\tsalt_base_ingredient\n",
+        )
+        .unwrap();
+        let vocab = drugs::Vocabulary::load_sigdrug(vocab_dir.path()).unwrap();
+
+        // Every species, drug, and cut value in this table is made up for tests.
+        let syn_tsv = concat!(
+            "species\tantibiotic\tformulation\tmethod\tunits\tindication\ts_le_mg_l\tr_gt_mg_l\tatu_lo_mg_l\tatu_hi_mg_l\tauthority\tedition\tnotes\n",
+            "Species alpha\tdrug-alpha-syn\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t\n",
+        );
+        let syn_table = BreakpointTable::from_bytes_with_vocab(syn_tsv.as_bytes(), &vocab).unwrap();
+        let mut syn_resolver = Resolver::new(vocab);
+        let syn_records = vec![
+            AmrRecord {
+                genome_id: "test-g4".into(),
+                antibiotic: "drug-alpha".into(),
+                resistant_phenotype: Some("Susceptible".into()),
+                measurement_value: Some("0.5".into()),
+                measurement_unit: Some("mg/L".into()),
+                laboratory_typing_method: Some("Broth dilution".into()),
+                ..Default::default()
+            },
+            AmrRecord {
+                genome_id: "test-g5".into(),
+                antibiotic: "drug-alpha-syn".into(),
+                resistant_phenotype: Some("Resistant".into()),
+                measurement_value: Some("16".into()),
+                measurement_unit: Some("mg/L".into()),
+                laboratory_typing_method: Some("Broth dilution".into()),
+                ..Default::default()
+            },
+        ];
+        let syn_genomes = genomes_of_species(&syn_records, "Species alpha");
+        let syn_cfg = QcConfig {
+            min_class: 1,
+            breakpoint_table: Some(syn_table.meta()),
+            ..Default::default()
+        };
+        let syn_curated = curate_with_breakpoints(
+            &syn_records,
+            &syn_genomes,
+            &syn_cfg,
+            &BTreeMap::new(),
+            &mut syn_resolver,
+            Some(&syn_table),
+        )
+        .unwrap();
+        let syn_summary = syn_curated.funnel.public_mic_summary.as_ref().unwrap();
+        assert_eq!(syn_summary.pairs_public_mic_rs, 2);
+        assert_eq!(syn_summary.pairs_public_mic_no_entry, 0);
+        assert_eq!(syn_summary.pairs_reported_and_public_agree, 2);
+        assert_eq!(syn_summary.pairs_reported_and_public_discordant, 0);
+    }
 }

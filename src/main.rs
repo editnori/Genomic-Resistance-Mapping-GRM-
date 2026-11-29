@@ -2373,21 +2373,12 @@ fn run_curate_with(
         min_class >= folds,
         "--min-class {min_class} is below {folds}: each of the {folds} random-split folds needs a resistant and a susceptible genome"
     );
-    let table = breakpoint_table
-        .map(grm::breakpoints::BreakpointTable::from_file)
-        .transpose()?;
     let records: Vec<AmrRecord> = bvbrc::read_jsonl(&layout.amr())?;
     let genomes: Vec<GenomeRecord> = bvbrc::read_jsonl(&layout.genomes())?;
     let mlst: HashMap<&str, &str> = genomes
         .iter()
         .filter_map(|g| Some((g.genome_id.as_str(), g.mlst.as_deref()?)))
         .collect();
-    let cfg = QcConfig {
-        min_class,
-        label_rule,
-        breakpoint_table: table.as_ref().map(grm::breakpoints::BreakpointTable::meta),
-        ..Default::default()
-    };
     let vocab = match &sigdrug {
         Some(dir) => drugs::Vocabulary::load_sigdrug(dir)?,
         None => {
@@ -2396,6 +2387,15 @@ fn run_curate_with(
             );
             drugs::Vocabulary::default()
         }
+    };
+    let table = breakpoint_table
+        .map(|p| grm::breakpoints::BreakpointTable::from_file_with_vocab(p, &vocab))
+        .transpose()?;
+    let cfg = QcConfig {
+        min_class,
+        label_rule,
+        breakpoint_table: table.as_ref().map(grm::breakpoints::BreakpointTable::meta),
+        ..Default::default()
     };
     let mut resolver = drugs::Resolver::new(vocab);
     let check_path = layout.species_check();
@@ -2744,7 +2744,7 @@ mod tests {
     }
 
     #[test]
-    fn curate_breakpoint_table_cli_pins_sha256_and_none_preserves_exact_bytes() {
+    fn curate_breakpoint_table_cli_records_sha256_and_none_preserves_bytes() {
         // Default CLI parses breakpoint_table as None; --breakpoint-table wires Some.
         let cli_none = Cli::try_parse_from(["grm", "curate"]).unwrap();
         let Command::Curate {
@@ -2866,6 +2866,142 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn curate_cli_run_dispatches_breakpoint_table_and_vocabulary() {
+        let dir = tempfile::tempdir().unwrap();
+        let bvbrc_dir = dir.path().join("bvbrc");
+        std::fs::create_dir_all(&bvbrc_dir).unwrap();
+
+        let amr_lines = [
+            serde_json::json!({
+                "genome_id": "test-g1",
+                "antibiotic": "drug-alpha",
+                "resistant_phenotype": "Susceptible",
+                "measurement_value": "0.5",
+                "measurement_unit": "mg/L",
+                "laboratory_typing_method": "Broth dilution",
+            }),
+            serde_json::json!({
+                "genome_id": "test-g2",
+                "antibiotic": "drug-alpha-syn",
+                "resistant_phenotype": "Resistant",
+                "measurement_value": "16",
+                "measurement_unit": "mg/L",
+                "laboratory_typing_method": "Broth dilution",
+            }),
+        ]
+        .iter()
+        .map(|row| format!("{row}\n"))
+        .collect::<String>();
+        std::fs::write(bvbrc_dir.join("genome_amr.jsonl"), amr_lines).unwrap();
+
+        let genome_lines = ["test-g1", "test-g2"]
+            .iter()
+            .map(|id| {
+                format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "genome_id": id,
+                        "species": "Species alpha",
+                        "genome_length": "5000000",
+                    })
+                )
+            })
+            .collect::<String>();
+        std::fs::write(bvbrc_dir.join("genomes.jsonl"), genome_lines).unwrap();
+
+        let vocab_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            vocab_dir.path().join("preferred_ingredients.tsv"),
+            "value\tpreferred_name\tclassification\ndrug-alpha\tdrug-alpha\tgeneric\n",
+        )
+        .unwrap();
+        std::fs::write(
+            vocab_dir.path().join("preferred_base_names.tsv"),
+            "value\tpreferred_name\tclassification\n",
+        )
+        .unwrap();
+        std::fs::write(
+            vocab_dir.path().join("brand_generic_folds.tsv"),
+            "observed\tcanonical\ndrug-alpha-syn\tdrug-alpha\n",
+        )
+        .unwrap();
+        for file in ["drug_name_typo_folds.tsv", "ingredient_abbrev_folds.tsv"] {
+            std::fs::write(vocab_dir.path().join(file), "observed\tcanonical\n").unwrap();
+        }
+        std::fs::write(
+            vocab_dir.path().join("salt_base_ingredients.tsv"),
+            "ingredient_name\tsalt_base_ingredient\n",
+        )
+        .unwrap();
+
+        // Every species, drug, and cut value in this table is made up for tests.
+        let tsv_content = concat!(
+            "species\tantibiotic\tformulation\tmethod\tunits\tindication\ts_le_mg_l\tr_gt_mg_l\tatu_lo_mg_l\tatu_hi_mg_l\tauthority\tedition\tnotes\n",
+            "Species alpha\tdrug-alpha-syn\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\tdispatch\n",
+        );
+        let bp_path = dir.path().join("dispatch_bp.tsv");
+        std::fs::write(&bp_path, tsv_content).unwrap();
+
+        let vocab = drugs::Vocabulary::load_sigdrug(vocab_dir.path()).unwrap();
+        let expected_meta =
+            grm::breakpoints::BreakpointTable::from_file_with_vocab(&bp_path, &vocab)
+                .unwrap()
+                .meta();
+
+        let folds = grm::learn::eval::EvalConfig::default().folds;
+        let cli = Cli::try_parse_from([
+            "grm",
+            "--data",
+            dir.path().to_str().unwrap(),
+            "curate",
+            "--cap",
+            "30",
+            "--min-class",
+            &folds.to_string(),
+            "--sigdrug-vocabulary",
+            vocab_dir.path().to_str().unwrap(),
+            "--breakpoint-table",
+            bp_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        run(cli).unwrap();
+
+        let layout = Layout::new(dir.path());
+        let qc = curated_json(&layout, "qc.json");
+        assert_eq!(
+            qc[0]["breakpoint_table"],
+            serde_json::to_value(&expected_meta).unwrap()
+        );
+        assert_eq!(qc[0]["breakpoint_table"]["authority"], "SYNTHETIC");
+        assert_eq!(qc[0]["breakpoint_table"]["edition"], "v1");
+        assert_eq!(qc[0]["breakpoint_table"]["entries"], 1);
+        assert_eq!(qc[0]["breakpoint_table"]["sha256"], expected_meta.sha256);
+
+        let funnel = curated_json(&layout, "funnel.json");
+        let summary = &funnel["public_mic_summary"];
+        assert_eq!(summary["pairs_public_mic_rs"], 2);
+        assert_eq!(summary["pairs_public_mic_no_entry"], 0);
+        assert_eq!(summary["pairs_reported_and_public_agree"], 2);
+        assert_eq!(summary["pairs_reported_and_public_discordant"], 0);
+
+        let phenotypes: Vec<curate::Phenotype> =
+            bvbrc::read_jsonl(&layout.curated().join("phenotypes.jsonl")).unwrap();
+        assert_eq!(phenotypes.len(), 2);
+        let g1 = phenotypes
+            .iter()
+            .find(|p| p.genome_id == "test-g1")
+            .unwrap();
+        let g2 = phenotypes
+            .iter()
+            .find(|p| p.genome_id == "test-g2")
+            .unwrap();
+        assert_eq!(g1.public_mic_call, Some(curate::Call::S));
+        assert_eq!(g1.public_mic_status.as_deref(), Some("s"));
+        assert_eq!(g2.public_mic_call, Some(curate::Call::R));
+        assert_eq!(g2.public_mic_status.as_deref(), Some("r"));
     }
 
     #[test]
