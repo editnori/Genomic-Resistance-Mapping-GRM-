@@ -70,7 +70,7 @@ pub const CI_ALPHA: f64 = INTERVAL_ALPHA;
 /// L2 penalty for the strictly convex monotone joint margin+distance logistic model.
 pub const JOINT_L2_LAMBDA: f64 = 0.05;
 /// Deterministic, label-blind tie-breaking rule identifier.
-pub const TIE_RULE: &str = "fnv1a64(selective-tie/<seed>/<scheme>/<fold>/<sample_pos>)";
+pub const TIE_RULE: &str = "splitmix64(fnv1a64(selective-tie/<seed>/<scheme>/<fold>/<sample_pos>))";
 /// The four auditable selection/abstention policies in fixed output order.
 pub const POLICIES: [&str; 4] = [
     "outcome_blind",
@@ -146,6 +146,85 @@ fn write_result(name: &str, text: String) -> Result<()> {
 /// Output filename for one dataset, split scheme, and evaluation seed.
 pub fn file_name(dataset: &str, scheme: &str, seed: u64) -> String {
     format!("{dataset}.{scheme}-s{seed}.selective.json")
+}
+
+/// Run settings recorded in every `grm-selective-v1` file so stale outputs
+/// from a prior run with different settings are detected and rewritten.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SelectiveRunSettings {
+    pub folds: usize,
+    pub inner_folds: usize,
+    pub min_support: u32,
+    pub screened_features: usize,
+    pub scm_max_rules: usize,
+    pub cart_max_depth: u32,
+    pub rf_n_trees: usize,
+    pub rf_subsample: f64,
+    pub rf_max_depth: u32,
+    pub rf_min_leaf: u32,
+    pub gbt_rounds: usize,
+    pub gbt_learning_rate: f64,
+    pub gbt_max_depth: u32,
+    pub gbt_lambda: f64,
+    pub gbt_min_child_weight: f64,
+    pub gbt_colsample: f64,
+    pub gbt_patience: usize,
+    pub lasso_lambdas: usize,
+    pub seed: u64,
+    pub learners: Vec<String>,
+}
+
+impl SelectiveRunSettings {
+    pub fn from_eval(cfg: &EvalConfig, min_support: u32) -> Self {
+        Self {
+            folds: cfg.folds,
+            inner_folds: cfg.inner_folds,
+            min_support,
+            screened_features: cfg.screened_features,
+            scm_max_rules: cfg.scm_max_rules,
+            cart_max_depth: cfg.cart_max_depth,
+            rf_n_trees: cfg.forest.n_trees,
+            rf_subsample: cfg.forest.subsample,
+            rf_max_depth: cfg.forest.max_depth,
+            rf_min_leaf: cfg.forest.min_leaf,
+            gbt_rounds: cfg.gbt.rounds,
+            gbt_learning_rate: cfg.gbt.learning_rate,
+            gbt_max_depth: cfg.gbt.max_depth,
+            gbt_lambda: cfg.gbt.lambda,
+            gbt_min_child_weight: cfg.gbt.min_child_weight,
+            gbt_colsample: cfg.gbt.colsample,
+            gbt_patience: cfg.gbt.patience,
+            lasso_lambdas: cfg.lasso_lambdas,
+            seed: cfg.seed,
+            learners: LEARNERS.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+}
+
+fn strip_seconds(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.remove("seconds");
+            for v in map.values_mut() {
+                strip_seconds(v);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for v in items {
+                strip_seconds(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Canonical lowercase hex SHA-256 of a JSON report/result after recursively
+/// removing every `"seconds"` wall-clock timer key.
+pub fn strip_seconds_sha256(value: &serde_json::Value) -> String {
+    let mut cloned = value.clone();
+    strip_seconds(&mut cloned);
+    let bytes = serde_json::to_vec(&cloned).expect("serialize stripped JSON");
+    crate::research::sha256(&bytes)
 }
 
 /// Pre-committed constants embedded in every `grm-selective-v1` file.
@@ -543,12 +622,23 @@ pub fn outer_nearest_distances(
 
 // ------------------------------------------------ tie-breaking & retention
 
+#[inline]
+fn splitmix64_mix(mut h: u64) -> u64 {
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    h
+}
+
 /// Frozen deterministic, label-blind tie-breaking rank derived solely from
-/// `(seed, scheme, fold, sample_pos)`. Smaller values win ties first.
+/// `(seed, scheme, fold, sample_pos)`, finalized with SplitMix64 avalanche
+/// mixing. Smaller values win ties first.
 pub fn tie_rank(seed: u64, scheme: &str, fold: usize, sample_pos: usize) -> u64 {
     let mut h = Fnv::new();
     h.bytes(format!("selective-tie/{seed}/{scheme}/{fold}/{sample_pos}").as_bytes());
-    h.0
+    splitmix64_mix(h.0)
 }
 
 /// Deterministic label-blind uniform score in `[0.0, 1.0)` derived from
@@ -993,7 +1083,7 @@ impl AbstainReasons {
     }
 }
 
-/// Per-100 clinical accounting among all eligible resistant isolates.
+/// Per-100 accounting among all eligible resistant isolates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Per100R {
     pub caught: Option<f64>,
@@ -1001,7 +1091,7 @@ pub struct Per100R {
     pub deferred: Option<f64>,
 }
 
-/// Per-100 clinical accounting among all eligible susceptible isolates.
+/// Per-100 accounting among all eligible susceptible isolates.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Per100S {
     pub cleared: Option<f64>,
@@ -1350,11 +1440,12 @@ pub struct SelectiveResult {
     pub tested_resistant: usize,
     pub tested_susceptible: usize,
     pub fold_file_sha256: Option<String>,
+    pub companion_report_sha256: Option<String>,
+    pub run_settings: SelectiveRunSettings,
     pub unavailable_reason: Option<String>,
     pub constants: SelectiveConstants,
     pub distances: DistanceStatus,
     pub learners: Vec<LearnerSelective>,
-    pub seconds: f64,
 }
 
 // ------------------------------------------------ core fold calibration & eval
@@ -1676,6 +1767,63 @@ pub fn collect_inner_oof(
     }
 }
 
+fn is_study_scheme(scheme: &str) -> bool {
+    scheme == "study-whole" || scheme.starts_with("study-")
+}
+
+/// Builds outer study-fold group IDs from `(trains, tested, test_fold)` for
+/// `study-whole` / `study-*` splits so inner OOF folds and
+/// `inner_nearest_distances` keep whole outer study folds together instead of
+/// splitting studies randomly across inner folds. Reads no labels, features,
+/// or distances of `E_f`.
+fn outer_study_groups(
+    n: usize,
+    trains: &[Bits],
+    tested: &[usize],
+    test_fold: &[usize],
+) -> Vec<u32> {
+    let mut g = vec![u32::MAX; n];
+    for (&u, &f) in tested.iter().zip(test_fold) {
+        g[u] = f as u32;
+    }
+    let train_group = trains.len() as u32;
+    for train in trains {
+        for i in train.iter_ones() {
+            if g[i] == u32::MAX {
+                g[i] = train_group;
+            }
+        }
+    }
+    g
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_inner_partition<'a>(
+    scheme: &str,
+    y: &Bits,
+    train: &Bits,
+    groups: &'a [u32],
+    tuning: Option<&'a [u32]>,
+    study_groups: Option<&'a [u32]>,
+    f: usize,
+    cfg: &EvalConfig,
+) -> (Option<&'a [u32]>, usize) {
+    if let Some(sg) = study_groups {
+        for k in (2..=cfg.inner_folds).rev() {
+            let fold = inner_partition_with(y, train, Some(sg), k, cfg.seed, f);
+            if validate_folds(y, train, &fold, k).is_ok() {
+                return (Some(sg), k);
+            }
+        }
+        return (Some(groups), cfg.inner_folds);
+    }
+    if scheme == "lineage" {
+        (Some(groups), cfg.inner_folds)
+    } else {
+        (tuning, cfg.inner_folds)
+    }
+}
+
 /// Evaluates all four policies + Mondrian conformal calibration on one split,
 /// given precomputed outer splits, outer learner results, and optional cohort
 /// Mash distance matrix.
@@ -1699,7 +1847,6 @@ pub fn evaluate_split(
     cfg: &EvalConfig,
     distances: &LoadedDistances,
 ) -> Result<SelectiveResult> {
-    let started = Instant::now();
     let n = x.cols;
     let mut base = SelectiveResult {
         format: FORMAT.to_string(),
@@ -1729,15 +1876,15 @@ pub fn evaluate_split(
             tested.iter().filter(|&&i| !y.contains(i)).count()
         },
         fold_file_sha256,
+        companion_report_sha256: None,
+        run_settings: SelectiveRunSettings::from_eval(cfg, min_support),
         unavailable_reason,
         constants: SelectiveConstants::frozen(),
         distances: distances.status.clone(),
         learners: vec![],
-        seconds: 0.0,
     };
 
     if base.unavailable_reason.is_some() {
-        base.seconds = started.elapsed().as_secs_f64();
         return Ok(base);
     }
 
@@ -1752,6 +1899,8 @@ pub fn evaluate_split(
     );
 
     let tuning = tuning_groups(scheme, groups, duplicates);
+    let study_groups =
+        is_study_scheme(scheme).then(|| outer_study_groups(n, trains, tested, test_fold));
     let n_folds = trains.len();
 
     // Per outer fold: collect test positions, validate disjointness from train,
@@ -1770,16 +1919,26 @@ pub fn evaluate_split(
             test.and(train).count() == 0,
             "outer fold {f} trains on a sample it tests"
         );
+        let (part_groups, k_inner) = select_inner_partition(
+            scheme,
+            y,
+            train,
+            groups,
+            tuning.as_deref(),
+            study_groups.as_deref(),
+            f,
+            cfg,
+        );
         let oof = collect_inner_oof(
             dataset,
             scheme,
             x,
             y,
-            tuning.as_deref(),
+            part_groups,
             tuning.as_deref(),
             train,
             f,
-            cfg.inner_folds,
+            k_inner,
             min_support,
             cfg,
         );
@@ -1802,10 +1961,8 @@ pub fn evaluate_split(
             } else {
                 // Even if inner fits failed on candidates/tuning, compute d_inner
                 // if inner_fold itself is valid for distance-only mash_distance.
-                let valid_inner = train
-                    .iter_ones()
-                    .all(|i| oof.inner_fold[i] < cfg.inner_folds)
-                    && (0..cfg.inner_folds)
+                let valid_inner = train.iter_ones().all(|i| oof.inner_fold[i] < k_inner)
+                    && (0..k_inner)
                         .filter(|&j| train.iter_ones().any(|i| oof.inner_fold[i] == j))
                         .count()
                         >= 2;
@@ -2121,7 +2278,6 @@ pub fn evaluate_split(
     }
 
     base.learners = learner_results;
-    base.seconds = started.elapsed().as_secs_f64();
     Ok(base)
 }
 
@@ -2172,12 +2328,14 @@ pub fn record_drawn(
     min_support: u32,
     cfg: &EvalConfig,
     splits: &[SplitResult],
+    companion_report_sha256: Option<String>,
 ) -> Result<()> {
     let n = x.cols;
     let active = Bits::ones(n);
     let distances = load_cohort_distances(layout, species_slug, sample_ids, &active)?;
     let all: Vec<usize> = (0..n).collect();
     for split in splits {
+        let started = Instant::now();
         let trains: Vec<Bits> = if split.unavailable_reason.is_none() {
             fold_masks(&split.test_fold, split.folds)
                 .into_iter()
@@ -2186,7 +2344,7 @@ pub fn record_drawn(
         } else {
             vec![]
         };
-        let result = evaluate_split(
+        let mut result = evaluate_split(
             dataset,
             species_slug,
             antibiotic,
@@ -2205,10 +2363,18 @@ pub fn record_drawn(
             cfg,
             &distances,
         )?;
+        result.companion_report_sha256 = companion_report_sha256.clone();
         write_result(
             &file_name(dataset, &split.scheme, cfg.seed),
             serde_json::to_string(&result)?,
         )?;
+        if !capturing() {
+            eprintln!(
+                "    {dataset}.{}: selective done ({:.2}s)",
+                split.scheme,
+                started.elapsed().as_secs_f64()
+            );
+        }
     }
     Ok(())
 }
@@ -2235,7 +2401,9 @@ pub fn record_assigned(
     learners: &[LearnerResult],
     min_support: u32,
     cfg: &EvalConfig,
+    companion_report_sha256: Option<String>,
 ) -> Result<()> {
+    let started = Instant::now();
     let n = x.cols;
     let used = |i: usize| roles[i] != Role::Unused;
     let active = Bits::from_indices(n, (0..n).filter(|&i| used(i)));
@@ -2266,7 +2434,7 @@ pub fn record_assigned(
         trains.push(train);
     }
 
-    let result = evaluate_split(
+    let mut result = evaluate_split(
         dataset,
         species_slug,
         antibiotic,
@@ -2285,21 +2453,48 @@ pub fn record_assigned(
         cfg,
         &distances,
     )?;
+    result.companion_report_sha256 = companion_report_sha256;
     write_result(
         &file_name(dataset, scheme, cfg.seed),
         serde_json::to_string(&result)?,
-    )
+    )?;
+    if !capturing() {
+        eprintln!(
+            "    {dataset}.{scheme}: selective done ({:.2}s)",
+            started.elapsed().as_secs_f64()
+        );
+    }
+    Ok(())
 }
 
-/// Checks whether a split's selective output file already exists in the
-/// enabled sink directory (if any).
-pub fn outputs_exist_drawn(dataset: &str, seed: u64) -> bool {
+/// Checks whether all drawn split selective outputs (`random` and `lineage`)
+/// exist in the enabled sink directory, parse cleanly, and match both the
+/// current run's settings and the companion report's content SHA-256.
+pub fn outputs_exist_drawn(
+    dataset: &str,
+    cfg: &EvalConfig,
+    min_support: u32,
+    companion_report_sha256: &str,
+) -> bool {
     let Some(dir) = SINK.get() else {
         return false;
     };
-    ["random", "lineage"]
-        .iter()
-        .all(|scheme| dir.join(file_name(dataset, scheme, seed)).exists())
+    let want_settings = SelectiveRunSettings::from_eval(cfg, min_support);
+    ["random", "lineage"].iter().all(|scheme| {
+        let path = dir.join(file_name(dataset, scheme, cfg.seed));
+        let Ok(bytes) = std::fs::read(&path) else {
+            return false;
+        };
+        let Ok(parsed) = serde_json::from_slice::<SelectiveResult>(&bytes) else {
+            return false;
+        };
+        parsed.format == FORMAT
+            && parsed.evaluation_revision == crate::analysis::EVALUATION_REVISION
+            && parsed.dataset == dataset
+            && parsed.scheme == *scheme
+            && parsed.run_settings == want_settings
+            && parsed.companion_report_sha256.as_deref() == Some(companion_report_sha256)
+    })
 }
 
 #[cfg(test)]
@@ -2309,7 +2504,8 @@ mod tests {
 
     #[test]
     fn retention_count_is_exact_floor_without_float_underflow() {
-        // 0.95 * 140 = 133.0 mathematically, though 0.95_f64 * 140.0 = 132.99999999999997.
+        // 0.70 * 90 = 63.0 mathematically, though 0.70_f64 * 90.0 = 62.99999999999999.
+        assert_eq!(retention_count(0.70, 90), 63);
         assert_eq!(retention_count(0.95, 140), 133);
         assert_eq!(retention_count(0.85, 20), 17);
         assert_eq!(retention_count(0.85, 25), 21);
@@ -2574,6 +2770,7 @@ mod tests {
                 3,
                 &cfg,
                 &[unavail_split],
+                None,
             )
         });
         res.unwrap();

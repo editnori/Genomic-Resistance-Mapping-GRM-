@@ -739,25 +739,6 @@ fn analyze_dataset_as(
             cfg,
         )?;
     }
-    // Nested selective calling experiment, off by default (`learn::selective`):
-    // writes zero-ID `grm-selective-v1` files and changes no fit or report.
-    if crate::learn::selective::enabled() {
-        let genomes: Vec<String> = rows.iter().map(|p| p.genome_id.clone()).collect();
-        crate::learn::selective::record_drawn(
-            layout,
-            &spec.id,
-            &spec.species_slug,
-            &spec.antibiotic,
-            &genomes,
-            &ds.x,
-            &ds.y,
-            &groups,
-            &duplicates,
-            min_support,
-            cfg,
-            &out.splits,
-        )?;
-    }
     // The C3 experiment (`input_arms`) writes its counts and the C9 writer's
     // per-fold calls; its rows carry no k-mer to annotate, so no report.
     // The C4 experiment (`screen_arm`) writes its counts and those calls
@@ -915,7 +896,7 @@ fn analyze_dataset_as(
         })
         .sum();
     out.lineage_threshold = Some(input.structure.lineages.threshold as f64);
-    Ok(Some(DatasetReport {
+    let report = DatasetReport {
         schema: REPORT_SCHEMA,
         evaluation: evaluation_audit(&out.splits, out.finals.lasso_fit.as_ref()),
         input_fingerprint: fingerprint,
@@ -954,7 +935,32 @@ fn analyze_dataset_as(
         features,
         fold_models: fold_models(out.fold_models, &ds.x),
         seconds: started.elapsed().as_secs_f64(),
-    }))
+    };
+    // Nested selective calling experiment, off by default (`learn::selective`):
+    // writes zero-ID `grm-selective-v1` files recording run settings and the
+    // companion report's seconds-stripped SHA-256, and changes no fit or report.
+    if crate::learn::selective::enabled() {
+        let report_bytes = serde_json::to_vec(&report)?;
+        let report_val: serde_json::Value = serde_json::from_slice(&report_bytes)?;
+        let report_sha = crate::learn::selective::strip_seconds_sha256(&report_val);
+        let genomes: Vec<String> = rows.iter().map(|p| p.genome_id.clone()).collect();
+        crate::learn::selective::record_drawn(
+            layout,
+            &spec.id,
+            &spec.species_slug,
+            &spec.antibiotic,
+            &genomes,
+            &ds.x,
+            &ds.y,
+            &groups,
+            &report.kset_duplicates,
+            min_support,
+            cfg,
+            &report.splits,
+            Some(report_sha),
+        )?;
+    }
+    Ok(Some(report))
 }
 
 /// What `evaluate` reads for one dataset.
@@ -1270,28 +1276,6 @@ pub fn evaluate_fold_file(
             cfg,
         )?;
     }
-    if crate::learn::selective::enabled() {
-        crate::learn::selective::record_assigned(
-            layout,
-            &spec.id,
-            slug,
-            &spec.antibiotic,
-            &file.scheme,
-            &loaded.sha256,
-            &sample_ids,
-            &e.ds.x,
-            &e.ds.y,
-            &e.groups,
-            &e.duplicates,
-            &roles,
-            file.folds(),
-            &assigned.tested,
-            &assigned.result.test_fold,
-            &assigned.result.learners,
-            assigned.min_support,
-            cfg,
-        )?;
-    }
     let samples: Vec<TestedSample> = assigned
         .tested
         .iter()
@@ -1325,8 +1309,34 @@ pub fn evaluate_fold_file(
         split: assigned.result,
         seconds: started.elapsed().as_secs_f64(),
     };
+    let result_bytes = serde_json::to_vec(&result)?;
+    if crate::learn::selective::enabled() {
+        let result_val: serde_json::Value = serde_json::from_slice(&result_bytes)?;
+        let companion_sha = crate::learn::selective::strip_seconds_sha256(&result_val);
+        crate::learn::selective::record_assigned(
+            layout,
+            &spec.id,
+            slug,
+            &spec.antibiotic,
+            &file.scheme,
+            &loaded.sha256,
+            &sample_ids,
+            &e.ds.x,
+            &e.ds.y,
+            &e.groups,
+            &e.duplicates,
+            &roles,
+            file.folds(),
+            &assigned.tested,
+            &result.split.test_fold,
+            &result.split.learners,
+            result.min_support,
+            cfg,
+            Some(companion_sha),
+        )?;
+    }
     std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
-    write_atomic(&path, &serde_json::to_vec(&result)?)?;
+    write_atomic(&path, &result_bytes)?;
     Ok(path)
 }
 
@@ -2041,10 +2051,15 @@ fn analyze_species_as(
         if path.exists() && !force {
             let existing: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
             match stale_reason(&existing, &fingerprint) {
-                None if crate::learn::selective::enabled()
-                    && !crate::learn::selective::outputs_exist_drawn(&spec.id, cfg.seed) =>
-                {
-                    if let Some(e) = eval_inputs(&input, spec)? {
+                None if crate::learn::selective::enabled() => {
+                    let report_sha = crate::learn::selective::strip_seconds_sha256(&existing);
+                    let report_min_support = existing["counts"]["min_support"]
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok());
+                    let up_to_date = report_min_support.is_some_and(|ms| {
+                        crate::learn::selective::outputs_exist_drawn(&spec.id, cfg, ms, &report_sha)
+                    });
+                    if !up_to_date && let Some(e) = eval_inputs(&input, spec)? {
                         let out = eval::evaluate(
                             &spec.id,
                             &e.ds.x,
@@ -2070,6 +2085,7 @@ fn analyze_species_as(
                             e.min_support,
                             cfg,
                             &out.splits,
+                            Some(report_sha),
                         )?;
                         eprintln!("    {}: report current, selective results written", spec.id);
                     }
