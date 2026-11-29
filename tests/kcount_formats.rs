@@ -2609,3 +2609,581 @@ fn finding_34_ktab_min_count_validated_in_writer_and_readers() {
     assert!(read_ktab_header(&po_bad).is_err());
     assert!(KtabReader::open(&po_bad).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// 15. Planted-fault coverage: .ktab saturation cap & header-only field checks
+//     (FN03, FN04, FN05, FN07, FN08, FN10, FN11, FN12, FN13, FN16)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ktab_saturation_cap_and_header_only_field_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 31usize;
+    let b0 = u64::bucket_floor(0, k, BUCKET_BITS);
+
+    // Helper to build 1-bucket key/count payloads for write_ktab_from_buckets.
+    let build_single_bucket = |entries: &[(u64, u32)]| {
+        let mut bucket_counts = [0u32; BUCKETS];
+        let mut key_payloads = vec![Vec::new(); BUCKETS];
+        let mut count_payloads = vec![Vec::new(); BUCKETS];
+        let keys: Vec<u64> = entries.iter().map(|&(v, _)| v).collect();
+        let counts: Vec<u32> = entries.iter().map(|&(_, c)| c).collect();
+        bucket_counts[0] = entries.len() as u32;
+        encode_bucket_keys(k, 0, &keys, &mut key_payloads[0]);
+        encode_bucket_counts(&counts, &mut count_payloads[0]);
+        (bucket_counts, key_payloads, count_payloads)
+    };
+
+    // FN03: saturated_counts = 1 with max_count_observed = u32::MAX - 1 must fail
+    // even when the underlying count payload contains u32::MAX.
+    let (bc_cap, kp_cap, cp_cap) = build_single_bucket(&[(b0 + 10, MAX_COUNT)]);
+    let err = write_ktab_from_buckets(
+        &dir.path().join("fn03_buckets.ktab"),
+        &KtabWriteMeta {
+            name: "sample",
+            k,
+            modality: InputModality::Reads,
+            min_count: 1,
+            max_count_observed: MAX_COUNT - 1,
+            saturated_counts: 1,
+            presence_only: false,
+        },
+        &bc_cap,
+        &kp_cap,
+        &cp_cap,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("requires max_count_observed == u32::MAX"),
+        "FN03 write_ktab_from_buckets unexpected error: {err}"
+    );
+    let err = write_ktab(
+        &dir.path().join("fn03_direct.ktab"),
+        "sample",
+        k,
+        InputModality::Reads,
+        1,
+        1,
+        &[(b0 + 10, MAX_COUNT - 1)],
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("requires max_count_observed == u32::MAX"),
+        "FN03 write_ktab unexpected error: {err}"
+    );
+
+    // FN04: saturated_counts = 1 over counts strictly below u32::MAX must fail the
+    // decoded at-cap check even when meta.max_count_observed == u32::MAX.
+    let (bc_low, kp_low, cp_low) = build_single_bucket(&[(b0 + 10, 5), (b0 + 20, 7)]);
+    let err = write_ktab_from_buckets(
+        &dir.path().join("fn04.ktab"),
+        &KtabWriteMeta {
+            name: "sample",
+            k,
+            modality: InputModality::Reads,
+            min_count: 1,
+            max_count_observed: MAX_COUNT,
+            saturated_counts: 1,
+            presence_only: false,
+        },
+        &bc_low,
+        &kp_low,
+        &cp_low,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds counts at u32::MAX (0)"),
+        "FN04 unexpected error: {err}"
+    );
+
+    // FN05: write_ktab must count only exact u32::MAX, not u32::MAX - 1.
+    let near_and_cap = [(b0 + 10, MAX_COUNT - 1), (b0 + 20, MAX_COUNT)];
+    let err = write_ktab(
+        &dir.path().join("fn05.ktab"),
+        "sample",
+        k,
+        InputModality::Reads,
+        1,
+        2,
+        &near_and_cap,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds counts at u32::MAX (1)"),
+        "FN05 unexpected error: {err}"
+    );
+
+    // FN07 & FN08: header-only read_grk_header preserves modality and exact n_kmers.
+    let grk_keys: Vec<u64> = (0..5u64).map(|i| b0 + i * 10).collect();
+    let grk_path = dir.path().join("hdr_reads.grk");
+    write_gr_kset(&grk_path, "sample", k, InputModality::Reads, &grk_keys).unwrap();
+    let grk_r = GrKsetReader::open(&grk_path).unwrap();
+    let grk_hdr = read_grk_header(&grk_path).unwrap();
+    assert_eq!(grk_hdr.k, k);
+    assert_eq!(grk_hdr.key_width, 8);
+    assert_eq!(grk_hdr.modality, InputModality::Reads);
+    assert_eq!(grk_hdr.name, "sample");
+    assert_eq!(grk_hdr.n_kmers, 5);
+    assert_eq!(grk_hdr.digest_sha256, grk_r.digest_sha256);
+
+    // FN10, FN11, FN12, FN13: header-only read_ktab_header preserves presence_only,
+    // min_count, max_count_observed, and saturated_counts.
+    let ktab_entries = [(b0 + 10, 2), (b0 + 20, 5), (b0 + 30, MAX_COUNT)];
+    let ktab_path = dir.path().join("hdr_clamped.ktab");
+    write_ktab(
+        &ktab_path,
+        "sample",
+        k,
+        InputModality::Reads,
+        2,
+        1,
+        &ktab_entries,
+    )
+    .unwrap();
+    let ktab_r = KtabReader::open(&ktab_path).unwrap();
+    let ktab_hdr = read_ktab_header(&ktab_path).unwrap();
+    assert_eq!(ktab_hdr.k, k);
+    assert_eq!(ktab_hdr.key_width, 8);
+    assert_eq!(ktab_hdr.modality, InputModality::Reads);
+    assert!(!ktab_hdr.presence_only);
+    assert_eq!(ktab_hdr.min_count, 2);
+    assert_eq!(ktab_hdr.max_count_observed, MAX_COUNT);
+    assert_eq!(ktab_hdr.saturated_counts, 1);
+    assert_eq!(ktab_hdr.name, "sample");
+    assert_eq!(ktab_hdr.n_kmers, 3);
+    assert_eq!(ktab_hdr.digest_sha256, ktab_r.digest_sha256);
+
+    // FN16: KtabReader::read_all must refuse a rehashed .ktab with counts
+    // [u32::MAX - 1, u32::MAX] and saturated_counts = 2.
+    let fn16_base = dir.path().join("fn16_base.ktab");
+    write_ktab(
+        &fn16_base,
+        "sample",
+        k,
+        InputModality::Reads,
+        1,
+        1,
+        &near_and_cap,
+    )
+    .unwrap();
+    let mut fn16_bytes = fs::read(&fn16_base).unwrap();
+    fn16_bytes[32..40].copy_from_slice(&2u64.to_le_bytes());
+    rehash_slot(&mut fn16_bytes, KTAB_DIGEST_START, KTAB_DIGEST_END);
+    let fn16_bad = dir.path().join("fn16_bad.ktab");
+    fs::write(&fn16_bad, &fn16_bytes).unwrap();
+    let err = KtabReader::open(&fn16_bad)
+        .unwrap()
+        .read_all::<u64>()
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("exceeds decoded counts at u32::MAX (1)"),
+        "FN16 unexpected error: {err}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 16. Planted-fault coverage: .prof.bin bounds, multi-record max, and
+//     saturation checks (FN02, FN19, FN21, FN22, FN23, FN33, FN34, FN35,
+//     FN37, FN38, FN39)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn profile_bounds_multirecord_max_and_saturation_checks() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // FN02 & FN19: direct decode_profile_runs with 87 positions per payload byte
+    // (174 positions over 2 bytes: > 2 * 86 = 172, <= 2 * 344 = 688) must fail
+    // specifically at the decoder's positions-per-byte bound.
+    let err = decode_profile_runs(&[0x00, 0x00], 174).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("profile declares 174 positions, exceeding 172 allowed for 2 payload bytes"),
+        "FN02/FN19 unexpected decode_profile_runs error: {err}"
+    );
+
+    // FN02 & FN37: valid-digest .prof.bin declaring 87 positions per payload byte
+    // (174 over 2 bytes) must fail specifically at read_profiles_verified's
+    // pre-allocation bound before reaching decode_profile_runs.
+    let mut prof87 = Vec::new();
+    prof87.extend_from_slice(b"GRMPRF1\0");
+    prof87.push(31); // k
+    prof87.push(0); // modality
+    prof87.push(0); // flags
+    prof87.push(0); // reserved
+    prof87.extend_from_slice(&0u32.to_le_bytes()); // max_count_observed
+    prof87.extend_from_slice(&1u64.to_le_bytes()); // n_sequences
+    prof87.extend_from_slice(&174u64.to_le_bytes()); // total_bases
+    prof87.extend_from_slice(&0u64.to_le_bytes()); // saturated_counts
+    prof87.extend_from_slice(&[0u8; 32]); // digest slot
+    prof87.extend_from_slice(&1u32.to_le_bytes()); // name_len = 1
+    prof87.push(b's'); // name = "s"
+    prof87.extend_from_slice(&174u64.to_le_bytes()); // seq_len
+    prof87.extend_from_slice(&174u64.to_le_bytes()); // n_positions
+    prof87.extend_from_slice(&2u64.to_le_bytes()); // payload_len = 2
+    prof87.extend_from_slice(&[0x00, 0x00]); // payload
+    rehash_slot(&mut prof87, PROF_DIGEST_START, PROF_DIGEST_END);
+    let prof87_path = dir.path().join("bound87.prof.bin");
+    fs::write(&prof87_path, &prof87).unwrap();
+    let err = read_profiles_verified(&prof87_path).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("sequence 0 n_positions (174) exceeds 172 allowed for 2 payload bytes"),
+        "FN02/FN37 unexpected read_profiles_verified error: {err}"
+    );
+
+    // FN21 & FN38: 2-record .prof.bin where record 0 holds the higher max count (10)
+    // and record 1 holds a lower non-empty max count (3) must keep max == 10.
+    let two_recs = vec![
+        SequenceProfile {
+            name: "first_higher".to_string(),
+            seq_len: 50,
+            counts: vec![10, 5, 2],
+        },
+        SequenceProfile {
+            name: "second_lower".to_string(),
+            seq_len: 40,
+            counts: vec![3, 1],
+        },
+    ];
+    let two_recs_path = dir.path().join("two_recs.prof.bin");
+    write_profiles(&two_recs_path, 31, &two_recs).unwrap();
+    assert_eq!(
+        read_profile_header(&two_recs_path)
+            .unwrap()
+            .max_count_observed,
+        10
+    );
+    let (hdr_two, got_two) = read_profiles_verified(&two_recs_path).unwrap();
+    assert_eq!(hdr_two.max_count_observed, 10);
+    assert_eq!(got_two, two_recs);
+
+    // FN22: write_profiles_with_meta counts only exact u32::MAX, not u32::MAX - 1.
+    let near_cap_prof = vec![SequenceProfile {
+        name: "cap".to_string(),
+        seq_len: 50,
+        counts: vec![MAX_COUNT - 1, MAX_COUNT],
+    }];
+    let err = write_profiles_with_meta(
+        &dir.path().join("fn22.prof.bin"),
+        31,
+        &near_cap_prof,
+        ProfileWriteMeta {
+            modality: InputModality::Reads,
+            saturated_counts: 2,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("exceeds counts at u32::MAX (1)"),
+        "FN22 unexpected error: {err}"
+    );
+
+    // FN23: write_profiles_with_meta with saturated_counts = 1 over counts strictly
+    // below u32::MAX must fail specifically on the max_count_observed check.
+    let below_cap_prof = vec![SequenceProfile {
+        name: "low".to_string(),
+        seq_len: 20,
+        counts: vec![1, 2, 3],
+    }];
+    let err = write_profiles_with_meta(
+        &dir.path().join("fn23.prof.bin"),
+        31,
+        &below_cap_prof,
+        ProfileWriteMeta {
+            modality: InputModality::Reads,
+            saturated_counts: 1,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("requires max_count_observed == u32::MAX"),
+        "FN23 unexpected error: {err}"
+    );
+
+    // FN33: rehashed .prof.bin header with saturated_counts = 1 and
+    // max_count_observed = u32::MAX - 1 must fail header parsing itself.
+    let cap_ok_path = dir.path().join("cap_ok.prof.bin");
+    write_profiles_with_meta(
+        &cap_ok_path,
+        31,
+        &near_cap_prof,
+        ProfileWriteMeta {
+            modality: InputModality::Reads,
+            saturated_counts: 1,
+        },
+    )
+    .unwrap();
+    let cap_ok_bytes = fs::read(&cap_ok_path).unwrap();
+    let mut fn33_bytes = cap_ok_bytes.clone();
+    fn33_bytes[12..16].copy_from_slice(&(MAX_COUNT - 1).to_le_bytes());
+    rehash_slot(&mut fn33_bytes, PROF_DIGEST_START, PROF_DIGEST_END);
+    let fn33_path = dir.path().join("fn33.prof.bin");
+    fs::write(&fn33_path, &fn33_bytes).unwrap();
+    let err = read_profile_header(&fn33_path).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("requires max_count_observed == u32::MAX"),
+        "FN33 header unexpected error: {err}"
+    );
+    assert!(read_profiles_verified(&fn33_path).is_err());
+
+    // FN34: rehashed .prof.bin header declaring (body_bytes / 28) + 1 sequences
+    // (still well under body_bytes / 2) must fail header parsing itself.
+    let body_bytes = (cap_ok_bytes.len() - 72) as u64;
+    let too_many_seqs = (body_bytes / 28) + 1;
+    assert!(too_many_seqs <= body_bytes / 2);
+    let mut fn34_bytes = cap_ok_bytes.clone();
+    fn34_bytes[16..24].copy_from_slice(&too_many_seqs.to_le_bytes());
+    rehash_slot(&mut fn34_bytes, PROF_DIGEST_START, PROF_DIGEST_END);
+    let fn34_path = dir.path().join("fn34.prof.bin");
+    fs::write(&fn34_path, &fn34_bytes).unwrap();
+    let err = read_profile_header(&fn34_path).unwrap_err();
+    assert!(
+        err.to_string().contains("header declares"),
+        "FN34 header unexpected error: {err}"
+    );
+    assert!(read_profiles_verified(&fn34_path).is_err());
+
+    // FN35: rehashed empty .prof.bin (n_sequences = 0, total_bases = 0) with 1
+    // trailing payload byte after the 72-byte header must fail header parsing itself.
+    let empty_prof_path = dir.path().join("empty_ok.prof.bin");
+    write_profiles(&empty_prof_path, 31, &[]).unwrap();
+    let mut fn35_bytes = fs::read(&empty_prof_path).unwrap();
+    assert_eq!(fn35_bytes.len(), 72);
+    fn35_bytes.push(0x00);
+    rehash_slot(&mut fn35_bytes, PROF_DIGEST_START, PROF_DIGEST_END);
+    let fn35_path = dir.path().join("fn35.prof.bin");
+    fs::write(&fn35_path, &fn35_bytes).unwrap();
+    let err = read_profile_header(&fn35_path).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("empty profile file has inconsistent header or trailing bytes"),
+        "FN35 header unexpected error: {err}"
+    );
+    assert!(read_profiles_verified(&fn35_path).is_err());
+
+    // FN39: rehashed .prof.bin with counts [u32::MAX - 1, u32::MAX] and
+    // saturated_counts = 2 must be refused by read_profiles_verified / read_profiles.
+    let mut fn39_bytes = cap_ok_bytes;
+    fn39_bytes[32..40].copy_from_slice(&2u64.to_le_bytes());
+    rehash_slot(&mut fn39_bytes, PROF_DIGEST_START, PROF_DIGEST_END);
+    let fn39_path = dir.path().join("fn39.prof.bin");
+    fs::write(&fn39_path, &fn39_bytes).unwrap();
+    let err = read_profiles_verified(&fn39_path).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("exceeds decoded counts at u32::MAX (1)"),
+        "FN39 unexpected error: {err}"
+    );
+    assert!(read_profiles(&fn39_path).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// 17. Planted-fault coverage: CLI inspect header-only fields, null saturation
+//     for .grk/.kset, k=32 --verify digests, near-cap refusal, empty profile
+//     (MN08, MN09, MN10, MN11, MN12, MN13, MN17, MN20, MN27, MN29)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_inspect_header_only_k32_verify_and_empty_profile_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let b0 = u64::bucket_floor(0, 31, BUCKET_BITS);
+
+    // MN08, MN09, MN10, MN17: header-only inspect of .grk (Reads) reports
+    // modality == "reads", exact n_kmers, exact header_sha256, verified == false,
+    // and saturated_counts == null (also null with --verify and for .kset).
+    let grk_keys: Vec<u64> = (0..5u64).map(|i| b0 + i * 10).collect();
+    let grk_path = dir.path().join("cli_hdr.grk");
+    write_gr_kset(&grk_path, "sample", 31, InputModality::Reads, &grk_keys).unwrap();
+    let grk_hdr = read_grk_header(&grk_path).unwrap();
+    let out_grk_hdr = grm_bin()
+        .args(["kcount", "inspect", "--input", grk_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out_grk_hdr.status.success());
+    let j_grk_hdr: serde_json::Value = serde_json::from_slice(&out_grk_hdr.stdout).unwrap();
+    assert_eq!(j_grk_hdr["verified"], false);
+    assert_eq!(j_grk_hdr["modality"], "reads");
+    assert_eq!(j_grk_hdr["n_kmers"], 5);
+    assert_eq!(
+        j_grk_hdr["header_sha256"],
+        hex_bytes(&grk_hdr.digest_sha256)
+    );
+    assert!(
+        j_grk_hdr["saturated_counts"].is_null(),
+        "MN17: header-only .grk inspect must print null saturated_counts"
+    );
+
+    let out_grk_ver = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            grk_path.to_str().unwrap(),
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_grk_ver.status.success());
+    let j_grk_ver: serde_json::Value = serde_json::from_slice(&out_grk_ver.stdout).unwrap();
+    assert_eq!(j_grk_ver["verified"], true);
+    assert!(
+        j_grk_ver["saturated_counts"].is_null(),
+        "MN17: verified .grk inspect must print null saturated_counts"
+    );
+
+    let kset_path = dir.path().join("cli_hdr.kset");
+    kset::write(&kset_path, "sample", &KmerSpace::new(31), &grk_keys).unwrap();
+    let out_kset = grm_bin()
+        .args(["kcount", "inspect", "--input", kset_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out_kset.status.success());
+    let j_kset: serde_json::Value = serde_json::from_slice(&out_kset.stdout).unwrap();
+    assert!(j_kset["saturated_counts"].is_null());
+
+    // MN11, MN12, MN13: header-only inspect of clamped .ktab (Reads, sat == 1)
+    // reports modality == "reads", saturated_counts == 1, exact header_sha256,
+    // and verified == false.
+    let clamped_entries = [(b0 + 10, 2), (b0 + 20, MAX_COUNT - 1), (b0 + 30, MAX_COUNT)];
+    let ktab_path = dir.path().join("cli_clamped.ktab");
+    write_ktab(
+        &ktab_path,
+        "sample",
+        31,
+        InputModality::Reads,
+        1,
+        1,
+        &clamped_entries,
+    )
+    .unwrap();
+    let ktab_hdr = read_ktab_header(&ktab_path).unwrap();
+    let out_ktab_hdr = grm_bin()
+        .args(["kcount", "inspect", "--input", ktab_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out_ktab_hdr.status.success());
+    let j_ktab_hdr: serde_json::Value = serde_json::from_slice(&out_ktab_hdr.stdout).unwrap();
+    assert_eq!(j_ktab_hdr["verified"], false);
+    assert_eq!(j_ktab_hdr["modality"], "reads");
+    assert_eq!(j_ktab_hdr["saturated_counts"], 1);
+    assert_eq!(
+        j_ktab_hdr["header_sha256"],
+        hex_bytes(&ktab_hdr.digest_sha256)
+    );
+    assert_eq!(j_ktab_hdr["presence_only"], false);
+    assert_eq!(j_ktab_hdr["max_count_observed"], MAX_COUNT);
+    assert_eq!(j_ktab_hdr["n_kmers"], 3);
+
+    // MN20: inspect --verify at k = 32 must take the u64 (8-byte LE) path and
+    // produce exact fnv64 and keys_sha256 for both .grk and .ktab.
+    let keys32 = sorted_u64_keys(3220, 32, 30);
+    let want_fnv32 = kset::digest(&keys32);
+    let mut sha32 = Sha256Context::new(&SHA256);
+    for &v in &keys32 {
+        sha32.update(&v.to_le_bytes());
+    }
+    let want_sha32 = hex_bytes(sha32.finish().as_ref());
+
+    let grk32 = dir.path().join("mn20_k32.grk");
+    write_gr_kset(&grk32, "sample", 32, InputModality::Assembly, &keys32).unwrap();
+    let entries32: Vec<(u64, u32)> = keys32.iter().map(|&v| (v, 2)).collect();
+    let ktab32 = dir.path().join("mn20_k32.ktab");
+    write_ktab(
+        &ktab32,
+        "sample",
+        32,
+        InputModality::Reads,
+        1,
+        0,
+        &entries32,
+    )
+    .unwrap();
+    for p in [&grk32, &ktab32] {
+        let out = grm_bin()
+            .args([
+                "kcount",
+                "inspect",
+                "--input",
+                p.to_str().unwrap(),
+                "--verify",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["verified"], true);
+        assert_eq!(j["fnv64"], want_fnv32, "MN20 fnv64 mismatch at k=32");
+        assert_eq!(
+            j["keys_sha256"], want_sha32,
+            "MN20 keys_sha256 mismatch at k=32"
+        );
+    }
+
+    // MN27: inspect --verify must reject a rehashed .ktab with counts
+    // [u32::MAX - 1, u32::MAX] and saturated_counts = 2.
+    let mut mn27_bytes = fs::read(&ktab_path).unwrap();
+    mn27_bytes[32..40].copy_from_slice(&2u64.to_le_bytes());
+    rehash_slot(&mut mn27_bytes, KTAB_DIGEST_START, KTAB_DIGEST_END);
+    let mn27_bad = dir.path().join("mn27_bad.ktab");
+    fs::write(&mn27_bad, &mn27_bytes).unwrap();
+    let out_mn27 = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            mn27_bad.to_str().unwrap(),
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_mn27.status.success(),
+        "MN27: inspect --verify must reject near-cap saturated_counts = 2"
+    );
+    assert!(
+        String::from_utf8_lossy(&out_mn27.stderr)
+            .contains("exceeds decoded counts at u32::MAX (1)"),
+        "MN27 stderr: {}",
+        String::from_utf8_lossy(&out_mn27.stderr)
+    );
+
+    // MN29: inspect --verify on an empty .prof.bin (0 sequences or 0 counts)
+    // must report max_count_observed == 0 (not 1).
+    let empty_prof = dir.path().join("mn29_empty.prof.bin");
+    write_profiles(&empty_prof, 31, &[]).unwrap();
+    let empty_counts_prof = dir.path().join("mn29_zero_counts.prof.bin");
+    write_profiles(
+        &empty_counts_prof,
+        31,
+        &[SequenceProfile {
+            name: "short".to_string(),
+            seq_len: 10,
+            counts: Vec::new(),
+        }],
+    )
+    .unwrap();
+    for p in [&empty_prof, &empty_counts_prof] {
+        let out = grm_bin()
+            .args([
+                "kcount",
+                "inspect",
+                "--input",
+                p.to_str().unwrap(),
+                "--verify",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["verified"], true);
+        assert_eq!(
+            j["max_count_observed"], 0,
+            "MN29: empty profile max_count_observed must be 0"
+        );
+    }
+}
