@@ -183,11 +183,15 @@ src/lib.rs breakpoints::tests::combination_drugs_require_matching_formulation_ru
 src/lib.rs breakpoints::tests::exact_mg_l_precision_preserves_etest_half_dilutions
 src/lib.rs breakpoints::tests::measurement_field_rejects_noncanonical_operators_and_discordant_values
 src/lib.rs breakpoints::tests::method_override_merges_indications_tightens_methods_ratio_overflow_and_unicode_units
+src/lib.rs breakpoints::tests::method_platform_and_gradient_strip_rules_fail_closed
 src/lib.rs breakpoints::tests::method_specific_lookup_and_conflicting_measurement_field_fail_closed
 src/lib.rs breakpoints::tests::mixed_no_entry_and_matched_records_conflict_and_all_no_entry_stays_no_entry
 src/lib.rs breakpoints::tests::multi_record_consolidation_marks_discordance_and_opposing_censors_conflict
+src/lib.rs breakpoints::tests::opposing_censors_with_single_outcome_conflict_across_all_operators
 src/lib.rs breakpoints::tests::parser_fails_closed_on_bad_units_signs_and_conflicting_signs
+src/lib.rs breakpoints::tests::parser_tolerance_blank_measurement_decimal_units_and_disk_guard
 src/lib.rs breakpoints::tests::tsv_validation_pins_sha256_and_refuses_schema_or_bound_errors
+src/lib.rs breakpoints::tests::tsv_validation_rejects_truncated_edition_bound_header_and_formulation_faults
 src/lib.rs bvbrc::tests::a_full_page_that_holds_only_the_bound_stops_the_download
 src/lib.rs bvbrc::tests::a_repeated_id_is_written_once_and_an_id_out_of_order_stops_the_download
 src/lib.rs bvbrc::tests::a_run_after_a_failed_one_starts_again_from_the_first_page
@@ -228,6 +232,7 @@ src/lib.rs confine::tests::lane_directories_are_real_and_stay_below_the_root
 src/lib.rs confine::tests::writes_never_follow_or_replace_links
 src/lib.rs curate::tests::a_singleton_group_leaves_every_other_groups_draws_alone
 src/lib.rs curate::tests::breakpoint_respects_censoring
+src/lib.rs curate::tests::curate_public_mic_agree_discordant_conflict_and_metadata_guards
 src/lib.rs curate::tests::curate_with_breakpoints_admits_malformed_and_disk_quant_records_fail_closed
 src/lib.rs curate::tests::curate_with_breakpoints_populates_public_mic_fields_and_preserves_reported
 src/lib.rs curate::tests::curate_without_breakpoint_table_omits_all_public_mic_fields

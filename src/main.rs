@@ -71,9 +71,17 @@ enum Command {
         /// object {genome_ids, reason, label_dependent}; none when omitted.
         #[arg(long)]
         stratum: Option<PathBuf>,
-        /// Versioned clinical breakpoint TSV table for opt-in exact-mg/L MIC
-        /// interpretation (`grm::breakpoints`). When omitted, curated outputs
-        /// are unchanged.
+        /// External breakpoint TSV table for opt-in `f64` `mg/L` MIC
+        /// interpretation without `log2` rounding (`grm::breakpoints`). When
+        /// supplied, `qc.json` gains `breakpoint_table` (recording the table's
+        /// raw-byte SHA-256 digest), `funnel.json` gains `public_mic_summary`
+        /// (with `pairs_unlabeled` rising and `records_no_measure` falling as
+        /// extra unlabeled quantitative records are admitted), and
+        /// `phenotypes.jsonl` and `provenance.jsonl` change (extra unlabeled
+        /// quantitative pairs admitted; shared pairs can change `n_records`,
+        /// `methods`, and `standards`), while `datasets.json` bytes and shared
+        /// pairs' `reported`, `label`, and `mic` stay unchanged. When omitted,
+        /// curated outputs are unchanged.
         #[arg(long)]
         breakpoint_table: Option<PathBuf>,
     },
@@ -2799,11 +2807,12 @@ mod tests {
             assert!(!text.contains("public_mic_"), "{name} leaked public_mic_");
         }
 
-        // Valid TSV pins SHA-256 in qc.json and writes public_mic_summary in funnel.json
+        // Valid TSV records SHA-256 in qc.json and writes public_mic_summary in funnel.json
         // without changing datasets.json.
+        // Every species, drug, and cut value in this table is made up for tests.
         let tsv_content = concat!(
             "species\tantibiotic\tformulation\tmethod\tunits\tindication\ts_le_mg_l\tr_gt_mg_l\tatu_lo_mg_l\tatu_hi_mg_l\tauthority\tedition\tnotes\n",
-            "Escherichia coli\tmeropenem\tsingle\tmic\tmg/L\tsystemic\t2\t8\t\t\tSYNTHETIC\tv1\tfixture\n",
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t8\t\t\tSYNTHETIC\tv1\tfixture\n",
         );
         let bp_path = dir_b.path().join("synthetic_bp.tsv");
         std::fs::write(&bp_path, tsv_content).unwrap();
@@ -2834,13 +2843,14 @@ mod tests {
         );
 
         // Invalid TSV (duplicate key) fails closed.
+        // Every species, drug, and cut value in this table is made up for tests.
         let bad_path = dir_b.path().join("bad_bp.tsv");
         std::fs::write(
             &bad_path,
             concat!(
                 "species\tantibiotic\tformulation\tmethod\tunits\tindication\ts_le_mg_l\tr_gt_mg_l\tatu_lo_mg_l\tatu_hi_mg_l\tauthority\tedition\tnotes\n",
-                "Escherichia coli\tmeropenem\tsingle\tmic\tmg/L\tsystemic\t2\t8\t\t\tSYNTHETIC\tv1\t\n",
-                "Escherichia coli\tmeropenem\tsingle\tmic\tmg/L\tsystemic\t2\t8\t\t\tSYNTHETIC\tv1\t\n",
+                "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t8\t\t\tSYNTHETIC\tv1\t\n",
+                "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t8\t\t\tSYNTHETIC\tv1\t\n",
             ),
         )
         .unwrap();

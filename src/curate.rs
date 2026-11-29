@@ -299,8 +299,9 @@ pub struct QcConfig {
     /// before the rule could be chosen.
     #[serde(default, skip_serializing_if = "LabelRule::is_default")]
     pub label_rule: LabelRule,
-    /// Metadata for the external clinical breakpoint table supplied via
-    /// `--breakpoint-table`. Omitted from `qc.json` when no table was used.
+    /// Metadata and raw-byte SHA-256 digest for the external breakpoint table
+    /// supplied via `--breakpoint-table`. Omitted from `qc.json` when no table
+    /// was used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub breakpoint_table: Option<BreakpointTableMeta>,
 }
@@ -345,7 +346,8 @@ pub struct Phenotype {
     /// unmapped, or had no measurement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_mic_call: Option<Call>,
-    /// Whether the pair's exact MIC overlapped the table entry's ATU range.
+    /// Whether any point of the pair's MIC interval (compared as `f64` in
+    /// `mg/L` without `log2` rounding) overlapped the table entry's ATU band.
     /// Kept strictly distinct from `Call::I`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_mic_atu: Option<bool>,
@@ -529,8 +531,8 @@ pub struct Funnel {
     pub public_mic_summary: Option<PublicMicFunnel>,
 }
 
-/// Pair-level breakdown of exact-mg/L MIC interpretation against a pinned
-/// external clinical breakpoint table.
+/// Pair-level breakdown of `f64` `mg/L` MIC interpretation (without `log2`
+/// rounding) against an external breakpoint table.
 ///
 /// The seven `pairs_public_mic_*` counters partition all passing pairs that
 /// carry at least one quantitative measurement record. Among pairs that have
@@ -628,17 +630,25 @@ pub fn curate(
     curate_with_breakpoints(records, genomes, cfg, wrong_species, resolver, None)
 }
 
-/// Curates BV-BRC AMR records with an optional SHA-256-pinned external clinical
-/// breakpoint table for exact-mg/L MIC interpretation.
+/// Curates BV-BRC AMR records with an optional external breakpoint table for
+/// `f64` `mg/L` MIC interpretation (no `log2` rounding), recording the table's
+/// raw-byte SHA-256 digest in `qc.json`.
 ///
 /// When `breakpoint_table` is `None`, every output structure is identical to
 /// `curate`. When `Some(table)` is supplied, `cfg.breakpoint_table` must match
-/// `table.meta()`. This populates public-breakpoint fields on `Phenotype` and
-/// `Funnel::public_mic_summary` while leaving `datasets`, `reported`,
-/// `conflict`, `label`, `label_from_mic`, and `reported_label()` untouched,
-/// and admits passing records carrying raw quantitative measurement text even
-/// without a reported call so `PublicMicFunnel` partitions every passing
-/// quantitative pair without silently dropping malformed or discordant records.
+/// `table.meta()`. Supplying a table changes:
+/// - `qc.json`: adds `breakpoint_table` metadata (authority, edition, raw-byte
+///   `sha256`, entry count);
+/// - `funnel.json`: adds `public_mic_summary`, decreases `records_no_measure`,
+///   and raises `pairs` / `pairs_unlabeled` when extra unlabeled quantitative
+///   pairs are admitted;
+/// - `phenotypes.jsonl` and `provenance.jsonl`: adds `public_mic_call`,
+///   `public_mic_atu`, and `public_mic_status`, admits extra unlabeled
+///   quantitative pairs, and can change `n_records`, `methods`, and `standards`
+///   on shared pairs when admitted quantitative records join them.
+///
+/// `datasets.json` bytes and shared pairs' `reported`, `conflict`, `label`,
+/// `label_from_mic`, `mic`, and `reported_label()` stay unchanged.
 pub fn curate_with_breakpoints(
     records: &[AmrRecord],
     genomes: &[GenomeRecord],
@@ -871,19 +881,19 @@ pub fn curate_with_breakpoints(
                 PublicMicOutcome::Conflict => summary.pairs_public_mic_conflict += 1,
                 PublicMicOutcome::NoEntry => summary.pairs_public_mic_no_entry += 1,
             }
-            if !p.conflict
-                && let (Some(rep), Some(pub_call)) = (p.reported, p.public_mic_call)
-            {
-                if rep == pub_call {
-                    summary.pairs_reported_and_public_agree += 1;
-                } else {
-                    summary.pairs_reported_and_public_discordant += 1;
-                }
-            }
         }
         if p.conflict {
             funnel.pairs_conflict += 1;
             continue;
+        }
+        if let (Some(summary), Some(rep), Some(pub_call)) =
+            (public_summary.as_mut(), p.reported, p.public_mic_call)
+        {
+            if rep == pub_call {
+                summary.pairs_reported_and_public_agree += 1;
+            } else {
+                summary.pairs_reported_and_public_discordant += 1;
+            }
         }
         let r_or_s_record = calls.contains(&Call::R) || calls.contains(&Call::S);
         if r_or_s_record && !matches!(p.reported, Some(Call::R | Call::S)) {
@@ -2893,12 +2903,56 @@ mod tests {
         );
     }
 
+    fn genomes_of_species(records: &[AmrRecord], species: &str) -> Vec<GenomeRecord> {
+        records
+            .iter()
+            .map(|r| r.genome_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|genome_id| GenomeRecord {
+                genome_id,
+                species: Some(species.into()),
+                genome_length: Some("5000000".into()),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    fn test_resolver(names: &[&str]) -> Resolver {
+        let dir = tempfile::tempdir().unwrap();
+        let mut preferred = String::from("value\tpreferred_name\tclassification\n");
+        for name in names {
+            preferred.push_str(&format!("{name}\t{name}\tgeneric\n"));
+        }
+        std::fs::write(dir.path().join("preferred_ingredients.tsv"), &preferred).unwrap();
+        std::fs::write(
+            dir.path().join("preferred_base_names.tsv"),
+            "value\tpreferred_name\tclassification\n",
+        )
+        .unwrap();
+        for file in [
+            "drug_name_typo_folds.tsv",
+            "brand_generic_folds.tsv",
+            "ingredient_abbrev_folds.tsv",
+        ] {
+            std::fs::write(dir.path().join(file), "observed\tcanonical\n").unwrap();
+        }
+        std::fs::write(
+            dir.path().join("salt_base_ingredients.tsv"),
+            "ingredient_name\tsalt_base_ingredient\n",
+        )
+        .unwrap();
+        let vocab = drugs::Vocabulary::load_sigdrug(dir.path()).unwrap();
+        Resolver::new(vocab)
+    }
+
     #[test]
     fn curate_with_breakpoints_populates_public_mic_fields_and_preserves_reported() {
+        // Every species, drug, and cut value in this table is made up for tests.
         let tsv = concat!(
             "species\tantibiotic\tformulation\tmethod\tunits\tindication\ts_le_mg_l\tr_gt_mg_l\tatu_lo_mg_l\tatu_hi_mg_l\tauthority\tedition\tnotes\n",
-            "Escherichia coli\tmeropenem\tsingle\tmic\tmg/L\tsystemic\t1\t4\t2\t2\tSYNTHETIC\tv1\t\n",
-            "Escherichia coli\ttrimethoprim/sulfamethoxazole\tratio:1:19\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t\n",
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t2\t2\tSYNTHETIC\tv1\t\n",
+            "Species alpha\tdrug-combo-ratio\tratio:1:19\tmic\tmg/L\tsystemic\t2\t4\t\t\tSYNTHETIC\tv1\t\n",
         );
         let table = BreakpointTable::from_bytes(tsv.as_bytes()).unwrap();
 
@@ -2920,51 +2974,50 @@ mod tests {
         };
 
         let records = vec![
-            // Agree: reported S, exact 0.5 mg/L -> S
+            // Agree: reported S, 0.5 mg/L -> S
             mk(
                 "562.1",
-                "meropenem",
+                "drug-alpha",
                 Some("Susceptible"),
                 Some("0.5"),
                 None,
                 Some("mg/L"),
                 "Broth dilution",
             ),
-            // Discordant: reported S, exact 8 mg/L -> R (reported MUST stay S!)
+            // Discordant: reported S, 8 mg/L -> R (reported MUST stay S!)
             mk(
                 "562.2",
-                "meropenem",
+                "drug-alpha",
                 Some("Susceptible"),
                 Some("8"),
                 None,
                 Some("mg/L"),
                 "Broth dilution",
             ),
-            // Exact E-test 1.5 mg/L -> I (s_le=1, r_gt=4, atu=2..2; 1.5 is I, not ATU!)
+            // E-test 1.5 mg/L -> I (s_le=1, r_gt=4, atu=2..2; 1.5 is I, not ATU!)
             mk(
                 "562.3",
-                "meropenem",
+                "drug-alpha",
                 None,
                 Some("1.5"),
                 None,
                 Some("ug/mL"),
                 "Broth dilution",
             ),
-            // Exact 2.0 mg/L -> ATU (strictly distinct from I)
+            // 2.0 mg/L -> ATU (strictly distinct from I)
             mk(
                 "562.4",
-                "meropenem",
+                "drug-alpha",
                 None,
                 Some("2"),
                 None,
                 Some("mg/L"),
                 "Broth dilution",
             ),
-            // Ambiguous censor: <= 4 mg/L overlaps ATU [2,2], while < 2.0 is S;
-            // > 2.0 is outside ATU (2..2) and < r_gt (4) -> AmbiguousCensor!
+            // Ambiguous censor: > 2.0 is outside ATU (2..2) and < r_gt (4) -> AmbiguousCensor!
             mk(
                 "562.5",
-                "meropenem",
+                "drug-alpha",
                 None,
                 Some("2.0"),
                 Some(">"),
@@ -2974,7 +3027,7 @@ mod tests {
             // Unsupported: bad sign "~" on mg/L record
             mk(
                 "562.6",
-                "meropenem",
+                "drug-alpha",
                 None,
                 Some("4"),
                 Some("~"),
@@ -2984,7 +3037,7 @@ mod tests {
             // Unsupported: combination value "2/38" against single formulation
             mk(
                 "562.7",
-                "meropenem",
+                "drug-alpha",
                 None,
                 Some("2/38"),
                 None,
@@ -2994,7 +3047,7 @@ mod tests {
             // Multi-record conflict: 0.5 mg/L (S) and 16 mg/L (R)
             mk(
                 "562.8",
-                "meropenem",
+                "drug-alpha",
                 Some("Resistant"),
                 Some("0.5"),
                 None,
@@ -3003,7 +3056,7 @@ mod tests {
             ),
             mk(
                 "562.8",
-                "meropenem",
+                "drug-alpha",
                 Some("Resistant"),
                 Some("16"),
                 None,
@@ -3013,7 +3066,7 @@ mod tests {
             // NoEntry: drug not in table
             mk(
                 "562.9",
-                "ciprofloxacin",
+                "drug-beta",
                 Some("Susceptible"),
                 Some("0.25"),
                 None,
@@ -3023,7 +3076,7 @@ mod tests {
             // Combination drug matching ratio:1:19 -> S
             mk(
                 "562.10",
-                "trimethoprim/sulfamethoxazole",
+                "drug-combo-ratio",
                 None,
                 Some("2/38"),
                 None,
@@ -3033,7 +3086,7 @@ mod tests {
             // Categorical-only pair (no measurement): public_mic_* stay None
             mk(
                 "562.11",
-                "meropenem",
+                "drug-alpha",
                 Some("Resistant"),
                 None,
                 None,
@@ -3041,18 +3094,19 @@ mod tests {
                 "Broth dilution",
             ),
         ];
-        let genomes = genomes_of(&records);
+        let genomes = genomes_of_species(&records, "Species alpha");
         let cfg = QcConfig {
             min_class: 1,
             breakpoint_table: Some(table.meta()),
             ..Default::default()
         };
+        let mut resolver = test_resolver(&["drug-alpha", "drug-beta", "drug-combo-ratio"]);
         let curated = curate_with_breakpoints(
             &records,
             &genomes,
             &cfg,
             &BTreeMap::new(),
-            &mut Resolver::new(Default::default()),
+            &mut resolver,
             Some(&table),
         )
         .unwrap();
@@ -3076,7 +3130,7 @@ mod tests {
         assert_eq!(by_id("562.2").public_mic_call, Some(Call::R));
         assert_eq!(by_id("562.2").public_mic_status.as_deref(), Some("r"));
 
-        // 562.3: ug/mL exact 1.5 -> I (not ATU, and reported_label stays None)
+        // 562.3: ug/mL 1.5 -> I (not ATU, and reported_label stays None)
         assert_eq!(by_id("562.3").reported_label(), None);
         assert_eq!(by_id("562.3").public_mic_call, Some(Call::I));
         assert_eq!(by_id("562.3").public_mic_atu, Some(false));
@@ -3161,14 +3215,14 @@ mod tests {
                 &genomes,
                 &bad_cfg,
                 &BTreeMap::new(),
-                &mut Resolver::new(Default::default()),
+                &mut test_resolver(&["drug-alpha", "drug-beta", "drug-combo-ratio"]),
                 Some(&table),
             )
             .is_err()
         );
 
-        // Symmetric provenance guard: Some(table) with cfg.breakpoint_table = None fails closed.
-        let unpinned_cfg = QcConfig {
+        // Symmetric metadata guard: Some(table) with cfg.breakpoint_table = None fails closed.
+        let missing_meta_cfg = QcConfig {
             min_class: 1,
             ..Default::default()
         };
@@ -3176,9 +3230,9 @@ mod tests {
             curate_with_breakpoints(
                 &records,
                 &genomes,
-                &unpinned_cfg,
+                &missing_meta_cfg,
                 &BTreeMap::new(),
-                &mut Resolver::new(Default::default()),
+                &mut test_resolver(&["drug-alpha", "drug-beta", "drug-combo-ratio"]),
                 Some(&table),
             )
             .is_err()
@@ -3187,9 +3241,10 @@ mod tests {
 
     #[test]
     fn curate_with_breakpoints_admits_malformed_and_disk_quant_records_fail_closed() {
+        // Every species, drug, and cut value in this table is made up for tests.
         let tsv = concat!(
             "species\tantibiotic\tformulation\tmethod\tunits\tindication\ts_le_mg_l\tr_gt_mg_l\tatu_lo_mg_l\tatu_hi_mg_l\tauthority\tedition\tnotes\n",
-            "Escherichia coli\tmeropenem\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t\n",
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t\n",
         );
         let table = BreakpointTable::from_bytes(tsv.as_bytes()).unwrap();
 
@@ -3197,7 +3252,7 @@ mod tests {
             |id: &str, val: Option<&str>, sign: Option<&str>, unit: Option<&str>, method: &str| {
                 AmrRecord {
                     genome_id: id.into(),
-                    antibiotic: "meropenem".into(),
+                    antibiotic: "drug-alpha".into(),
                     resistant_phenotype: None,
                     measurement_value: val.map(Into::into),
                     measurement_sign: sign.map(Into::into),
@@ -3230,18 +3285,19 @@ mod tests {
             // Truly empty record (no call, no measurement) -> records_no_measure
             mk("562.8", None, None, None, "Broth dilution"),
         ];
-        let genomes = genomes_of(&records);
+        let genomes = genomes_of_species(&records, "Species alpha");
         let cfg = QcConfig {
             min_class: 1,
             breakpoint_table: Some(table.meta()),
             ..Default::default()
         };
+        let mut resolver = test_resolver(&["drug-alpha"]);
         let curated = curate_with_breakpoints(
             &records,
             &genomes,
             &cfg,
             &BTreeMap::new(),
-            &mut Resolver::new(Default::default()),
+            &mut resolver,
             Some(&table),
         )
         .unwrap();
@@ -3288,5 +3344,134 @@ mod tests {
             + s.pairs_public_mic_no_entry;
         assert_eq!(total_public, curated.funnel.pairs);
         assert!(curated.datasets.is_empty());
+    }
+
+    #[test]
+    fn curate_public_mic_agree_discordant_conflict_and_metadata_guards() {
+        // Every species, drug, and cut value in this table is made up for tests.
+        let tsv = concat!(
+            "species\tantibiotic\tformulation\tmethod\tunits\tindication\ts_le_mg_l\tr_gt_mg_l\tatu_lo_mg_l\tatu_hi_mg_l\tauthority\tedition\tnotes\n",
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t\n",
+        );
+        let table = BreakpointTable::from_bytes(tsv.as_bytes()).unwrap();
+        let meta = table.meta();
+
+        let mk = |id: &str, call: &str, val: &str| AmrRecord {
+            genome_id: id.into(),
+            antibiotic: "drug-alpha".into(),
+            resistant_phenotype: Some(call.into()),
+            measurement_value: Some(val.into()),
+            measurement_unit: Some("mg/L".into()),
+            laboratory_typing_method: Some("Broth dilution".into()),
+            ..Default::default()
+        };
+
+        let run_one = |records: &[AmrRecord]| {
+            let genomes = genomes_of_species(records, "Species alpha");
+            let cfg = QcConfig {
+                min_class: 1,
+                breakpoint_table: Some(meta.clone()),
+                ..Default::default()
+            };
+            curate_with_breakpoints(
+                records,
+                &genomes,
+                &cfg,
+                &BTreeMap::new(),
+                &mut test_resolver(&["drug-alpha"]),
+                Some(&table),
+            )
+            .unwrap()
+        };
+
+        // F3 (c29): agreeing pair adds 1 to agree and 0 to discordant.
+        let agree_only = run_one(&[mk("test-g1", "Susceptible", "0.5")]);
+        let s_agree = agree_only.funnel.public_mic_summary.as_ref().unwrap();
+        assert_eq!(s_agree.pairs_reported_and_public_agree, 1);
+        assert_eq!(s_agree.pairs_reported_and_public_discordant, 0);
+
+        // F3 (c29): differing pair adds 0 to agree and 1 to discordant.
+        let disc_only = run_one(&[mk("test-g2", "Susceptible", "8")]);
+        let s_disc = disc_only.funnel.public_mic_summary.as_ref().unwrap();
+        assert_eq!(s_disc.pairs_reported_and_public_agree, 0);
+        assert_eq!(s_disc.pairs_reported_and_public_discordant, 1);
+
+        // F4 (c28): pair with conflicting reported calls adds to neither agree nor discordant.
+        let conflict_pair = run_one(&[
+            mk("test-g3", "Susceptible", "0.5"),
+            mk("test-g3", "Resistant", "0.5"),
+        ]);
+        assert_eq!(conflict_pair.funnel.pairs_conflict, 1);
+        assert!(conflict_pair.phenotypes[0].conflict);
+        assert_eq!(conflict_pair.phenotypes[0].reported, None);
+        assert_eq!(conflict_pair.phenotypes[0].public_mic_call, Some(Call::S));
+        let s_conf = conflict_pair.funnel.public_mic_summary.as_ref().unwrap();
+        assert_eq!(s_conf.pairs_public_mic_rs, 1);
+        assert_eq!(s_conf.pairs_reported_and_public_agree, 0);
+        assert_eq!(s_conf.pairs_reported_and_public_discordant, 0);
+
+        // F15 (c07): single-field metadata mismatches (same authority) each stop curation.
+        let sample_records = [mk("test-g1", "Susceptible", "0.5")];
+        let sample_genomes = genomes_of_species(&sample_records, "Species alpha");
+        for (label, bad_meta) in [
+            (
+                "sha256",
+                BreakpointTableMeta {
+                    sha256: "f".repeat(64),
+                    ..meta.clone()
+                },
+            ),
+            (
+                "edition",
+                BreakpointTableMeta {
+                    edition: "v2".into(),
+                    ..meta.clone()
+                },
+            ),
+            (
+                "entries",
+                BreakpointTableMeta {
+                    entries: meta.entries + 1,
+                    ..meta.clone()
+                },
+            ),
+        ] {
+            assert_eq!(bad_meta.authority, meta.authority);
+            let bad_cfg = QcConfig {
+                min_class: 1,
+                breakpoint_table: Some(bad_meta),
+                ..Default::default()
+            };
+            assert!(
+                curate_with_breakpoints(
+                    &sample_records,
+                    &sample_genomes,
+                    &bad_cfg,
+                    &BTreeMap::new(),
+                    &mut test_resolver(&["drug-alpha"]),
+                    Some(&table),
+                )
+                .is_err(),
+                "expected refusal on mismatched {label}"
+            );
+        }
+
+        // F16 (c09): QcConfig metadata supplied with BreakpointTable = None stops curation.
+        let orphan_meta_cfg = QcConfig {
+            min_class: 1,
+            breakpoint_table: Some(meta),
+            ..Default::default()
+        };
+        assert!(
+            curate_with_breakpoints(
+                &sample_records,
+                &sample_genomes,
+                &orphan_meta_cfg,
+                &BTreeMap::new(),
+                &mut test_resolver(&["drug-alpha"]),
+                None,
+            )
+            .is_err()
+        );
     }
 }
