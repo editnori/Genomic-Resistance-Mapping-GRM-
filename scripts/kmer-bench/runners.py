@@ -13,10 +13,12 @@ import os
 import pathlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+import zlib
 
 
 def _load_sibling(name: str):
@@ -665,6 +667,18 @@ class CommandPlan:
     supports_unitig_parity: bool
     supports_matrix_parity: bool
     notes: str
+    executable: bool = True
+
+
+def resolve_binary_override(raw: Optional[str]) -> Optional[str]:
+    """Resolves relative or existing binary paths immediately so cwd changes never break execution."""
+    if not raw:
+        return None
+    p = pathlib.Path(raw)
+    if os.sep in raw or (os.altsep and os.altsep in raw) or p.is_file():
+        return str(p.resolve())
+    found = shutil.which(raw)
+    return str(pathlib.Path(found).resolve()) if found else raw
 
 
 def _resolve_sample_paths(
@@ -742,11 +756,12 @@ def build_command_plan(
     run_abs = pathlib.Path(run_dir).resolve()
 
     eff_min = (1 if workload in ("T1", "T3", "T4") else 2) if min_abundance is None else min_abundance
-    bin_cmd = binary_override or meta["binary"]
+    bin_cmd = resolve_binary_override(binary_override) if binary_override else meta["binary"]
     work = run_abs / f"{workload}_{tool}_{variant}"
     tmp = work / "tmp"
     out = work / "out"
     asm_fof = work / "assemblies.fof"
+    asm_kmtricks_fof = work / "assemblies.kmtricks.fof"
     reads_kmtricks_fof = work / "reads.kmtricks.fof"
     reads_plain_fof = work / "reads.fof"
     kmc_fof = work / "kmc_fof.txt"
@@ -755,53 +770,88 @@ def build_command_plan(
 
     steps: List[Tuple[str, ...]] = []
     artifacts: List[str] = []
+    temp_dirs: List[str] = [str(tmp)]
     notes = ""
     grm_data_dir: Optional[str] = None
     output_scope = "cohort"
     comparable = True
+    executable = True
     not_comparable_reason: Optional[str] = None
 
     if tool == "grm":
-        # Share one staged GRM data directory for T1, T3 (default/column-blocks), and T4 (C2).
-        # Disk-sparse T3 deletes ksets, so it gets its own staged grm_data directory.
-        grm_data = (work / "grm_data") if (workload == "T3" and variant == "disk-sparse-256") else (run_abs / "grm_data")
+        # Give each GRM case an isolated staged grm_data directory and time every required
+        # stage from staged FASTA so no untimed prerequisite hides runtime or reuses stale ksets.
+        grm_data = work / "grm_data"
         grm_data_dir = str(grm_data)
+        ksets_path = grm_data / "species" / species_slug / "ksets"
+        matrix_path = grm_data / "species" / species_slug / "matrix"
         if workload == "T1":
             steps.append((bin_cmd, "--data", str(grm_data), "count", "--species", species_slug, "--k", str(k), "--allow-missing-catalog"))
-            artifacts.append(str(grm_data / "species" / species_slug / "ksets"))
+            artifacts.append(str(ksets_path))
             notes = "Counts all cohort assemblies into .kset v1 files with rayon parallelism."
         elif workload == "T2":
             comparable = False
+            executable = False
             not_comparable_reason = (
                 "stock grm count runs at min_abundance=1 on single files rather than paired reads at min_abundance=2"
             )
             steps.append((bin_cmd, "--data", str(grm_data), "count", "--species", species_slug, "--k", str(k), "--allow-missing-catalog"))
-            artifacts.append(str(grm_data / "species" / species_slug / "ksets"))
+            artifacts.append(str(ksets_path))
             notes = not_comparable_reason
         elif workload == "T3":
-            cmd = [bin_cmd, "--data", str(grm_data), "matrix", "--species", species_slug, "--min-support", str(min_support)]
-            if variant == "column-blocks-64":
-                cmd.extend(["--column-blocks", "64"])
-            elif variant == "disk-sparse-256":
-                cmd.extend(["--disk-sparse", "--block-width", "256", "--allow-missing-catalog"])
-            steps.append(tuple(cmd))
-            artifacts.append(str(grm_data / "species" / species_slug / "matrix"))
-            notes = f"GRM multi-genome pattern matrix build ({variant})."
+            if variant == "disk-sparse-256":
+                steps.append((
+                    bin_cmd, "--data", str(grm_data), "matrix", "--species", species_slug,
+                    "--min-support", str(min_support), "--disk-sparse", "--block-width", "256",
+                    "--allow-missing-catalog",
+                ))
+                notes = (
+                    "End-to-end GRM multi-genome pattern matrix build (disk-sparse-256): "
+                    "counts from staged FASTA and builds matrix in one timed step."
+                )
+            else:
+                steps.append((bin_cmd, "--data", str(grm_data), "count", "--species", species_slug, "--k", str(k), "--allow-missing-catalog"))
+                cmd = [bin_cmd, "--data", str(grm_data), "matrix", "--species", species_slug, "--min-support", str(min_support)]
+                if variant == "column-blocks-64":
+                    cmd.extend(["--column-blocks", "64"])
+                steps.append(tuple(cmd))
+                notes = (
+                    f"End-to-end GRM multi-genome pattern matrix build ({variant}): "
+                    "times grm count + grm matrix from staged FASTA."
+                )
+            temp_dirs.append(str(ksets_path))
+            artifacts.append(str(matrix_path))
         elif workload == "T4":
+            comparable = False
+            steps.append((bin_cmd, "--data", str(grm_data), "count", "--species", species_slug, "--k", str(k), "--allow-missing-catalog"))
+            steps.append((bin_cmd, "--data", str(grm_data), "matrix", "--species", species_slug, "--min-support", str(min_support)))
             steps.append((
                 bin_cmd, "--data", str(grm_data), "exp-input-build", "unitigs",
                 "--species", species_slug, "--graph", "grm", "--out", str(out / "unitigs"),
             ))
+            temp_dirs.extend([str(ksets_path), str(matrix_path)])
             artifacts.append(str(out / "unitigs"))
-            notes = "GRM native union + prefix-indexed de Bruijn graph compaction."
+            if k != 31:
+                executable = False
+                not_comparable_reason = (
+                    f"grm exp-input-build unitigs requires k = 31 (requested k = {k}) and writes "
+                    "a unitig presence matrix rather than unitig FASTA sequences"
+                )
+            else:
+                not_comparable_reason = (
+                    "grm exp-input-build unitigs writes a unitig presence matrix (build.json, genomes.tsv, matrix/) "
+                    "with no unitig FASTA sequences; times full count + matrix + exp-input-build pipeline"
+                )
+            notes = not_comparable_reason
         elif workload == "T5":
             comparable = False
+            executable = False
             not_comparable_reason = (
                 "stock grm count runs at min_abundance=1 on single files rather than paired reads at min_abundance=2"
             )
             steps.append((bin_cmd, "--data", str(grm_data), "count", "--species", species_slug, "--k", str(k), "--allow-missing-catalog"))
             steps.append((bin_cmd, "--data", str(grm_data), "matrix", "--species", species_slug, "--min-support", str(min_support)))
-            artifacts.append(str(grm_data / "species" / species_slug / "matrix"))
+            artifacts.append(str(matrix_path))
             notes = not_comparable_reason
 
     elif tool == "fastk":
@@ -838,7 +888,7 @@ def build_command_plan(
         notes = "ntCard streaming cardinality/histogram estimator (F0 and f1..f64 only, no exact set dump)."
 
     elif tool == "kmtricks":
-        fof = asm_fof if workload == "T3" else reads_kmtricks_fof
+        fof = asm_kmtricks_fof if workload == "T3" else reads_kmtricks_fof
         steps.append((
             bin_cmd, "pipeline", "--file", str(fof), "--run-dir", str(out / "kmtricks_run"),
             "--kmer-size", str(k), "--hard-min", str(eff_min), "--threads", str(threads),
@@ -890,7 +940,7 @@ def build_command_plan(
         grm_data_dir=grm_data_dir,
         species_slug=species_slug,
         artifact_paths=tuple(artifacts),
-        temp_dirs=(str(tmp),),
+        temp_dirs=tuple(temp_dirs),
         output_scope=output_scope,
         comparable=comparable,
         not_comparable_reason=not_comparable_reason,
@@ -900,6 +950,7 @@ def build_command_plan(
         supports_unitig_parity=bool(meta["supports_unitigs"]) and workload == "T4",
         supports_matrix_parity=bool(meta["supports_matrix"]) and workload in ("T3", "T5"),
         notes=notes,
+        executable=executable,
     )
 
 
@@ -956,6 +1007,14 @@ def materialize_run_lists(
     asm_fof = work_dir / "assemblies.fof"
     asm_fof.write_text("\n".join(asm_paths) + "\n", encoding="utf-8")
     written["assemblies.fof"] = asm_fof
+
+    asm_kmtricks_lines = [
+        f"{g['genome']} : {(cohort_abs / g['fasta']).resolve()}"
+        for g in genomes
+    ]
+    asm_kmtricks_fof = work_dir / "assemblies.kmtricks.fof"
+    asm_kmtricks_fof.write_text("\n".join(asm_kmtricks_lines) + "\n", encoding="utf-8")
+    written["assemblies.kmtricks.fof"] = asm_kmtricks_fof
 
     if genomes and "reads_r1" in genomes[0] and "reads_r2" in genomes[0]:
         kmtricks_lines = [
@@ -1100,10 +1159,137 @@ def _reference_kmer_count(
     return parity.build_reference_matrix(sets, k=plan.k, min_support=plan.min_support).kmers_kept
 
 
-def _looks_like_text_kmer_dump(path: pathlib.Path) -> bool:
-    if not path.is_file() or path.stat().st_size == 0:
+_READ_ERRORS = (OSError, ValueError, KeyError, json.JSONDecodeError, EOFError, zlib.error, struct.error)
+
+
+def _relativize_text(
+    text: str,
+    cohort_dir: pathlib.Path,
+    run_dir: pathlib.Path,
+    *,
+    extra_work_dirs: Sequence[pathlib.Path] = (),
+    genome_ids: Optional[Sequence[str]] = None,
+) -> str:
+    """Normalizes absolute host paths to <cohort>/<work> and scrubs genome IDs from failure text."""
+    pairs: List[Tuple[str, str]] = [
+        (str(cohort_dir.resolve()), "<cohort>"),
+        (str(cohort_dir), "<cohort>"),
+        (str(run_dir.resolve()), "<work>"),
+        (str(run_dir), "<work>"),
+    ]
+    for d in extra_work_dirs:
+        pairs.append((str(d.resolve()), "<work>"))
+        pairs.append((str(d), "<work>"))
+    seen = set()
+    ordered: List[Tuple[str, str]] = []
+    for src, dst in sorted(pairs, key=lambda kv: len(kv[0]), reverse=True):
+        norm = src.replace("\\", "/")
+        if norm and norm not in seen:
+            seen.add(norm)
+            ordered.append((norm, dst))
+    out = text.replace("\\", "/")
+    for src_norm, dst in ordered:
+        if src_norm in out:
+            out = out.replace(src_norm, dst)
+    if genome_ids:
+        id_map = sorted(
+            [(str(gid), f"<genome_{idx}>") for idx, gid in enumerate(genome_ids) if str(gid)],
+            key=lambda kv: len(kv[0]),
+            reverse=True,
+        )
+        for gid, token in id_map:
+            if gid in out:
+                out = out.replace(gid, token)
+    out = HOME_PATH_RE.sub("<path>", out)
+    out = WINDOWS_USER_RE.sub("<path>/", out)
+    out = out.replace("\u2014", "-").replace("\u2013", "-")
+    return out
+
+
+def _sanitize_stderr_tail(
+    raw_stderr: str,
+    cohort_dir: pathlib.Path,
+    run_dir: pathlib.Path,
+    *,
+    extra_work_dirs: Sequence[pathlib.Path] = (),
+    genome_ids: Optional[Sequence[str]] = None,
+    max_lines: int = 12,
+    max_chars: int = 800,
+) -> Optional[str]:
+    """Returns a bounded, path-relativized, hygiene-checked stderr tail."""
+    cleaned = raw_stderr.strip()
+    if not cleaned:
+        return None
+    lines = [ln.rstrip() for ln in cleaned.splitlines() if ln.strip()]
+    tail = "\n".join(lines[-max_lines:])
+    if len(tail) > max_chars:
+        tail = tail[-max_chars:]
+    tail = _relativize_text(
+        tail,
+        cohort_dir,
+        run_dir,
+        extra_work_dirs=extra_work_dirs,
+        genome_ids=genome_ids,
+    )
+    if scan_for_leaks(tail, forbidden_ids=genome_ids, check_bvbrc_shape=True):
+        return "[stderr tail redacted by hygiene scan]"
+    return tail
+
+
+def _record_step_start_ns(work_dir: pathlib.Path) -> int:
+    """Records the filesystem timestamp immediately before launching tool steps."""
+    marker = work_dir / ".step_start_marker"
+    marker.write_bytes(b"")
+    try:
+        return marker.stat().st_mtime_ns
+    finally:
+        try:
+            marker.unlink()
+        except OSError:
+            pass
+
+
+def _find_stale_files(paths: Sequence[pathlib.Path], min_mtime_ns: int) -> List[pathlib.Path]:
+    """Returns regular files under `paths` whose mtime is older than `min_mtime_ns`."""
+    stale: List[pathlib.Path] = []
+    for root in paths:
+        if not root.exists():
+            continue
+        if root.is_file() and not root.is_symlink():
+            try:
+                if root.stat().st_mtime_ns < min_mtime_ns:
+                    stale.append(root)
+            except OSError:
+                pass
+            continue
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for name in filenames:
+                fp = pathlib.Path(dirpath) / name
+                if fp.is_symlink():
+                    continue
+                try:
+                    if fp.stat().st_mtime_ns < min_mtime_ns:
+                        stale.append(fp)
+                except OSError:
+                    pass
+    return sorted(stale)
+
+
+def _is_gzip_file(path: pathlib.Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            return fh.read(2) == b"\x1f\x8b"
+    except OSError:
         return False
-    head = path.read_bytes()[:4096]
+
+
+def _looks_like_text_kmer_dump(path: pathlib.Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size == 0:
+            return False
+        head = path.read_bytes()[:4096]
+    except OSError:
+        return False
     if b"\x00" in head:
         return False
     try:
@@ -1130,13 +1316,17 @@ def _find_or_dump_external_counts(
     candidates = [
         out_dir / "dump.tsv",
         out_dir / "dump.fa",
+        out_dir / "dump.tsv.gz",
+        out_dir / "dump.fa.gz",
         out_dir / "mer_counts.dump",
         out_dir / "mer_counts.tsv",
         out_dir / "kmc_db.dump.tsv",
         out_dir / "fastk_out.dump.tsv",
     ]
     for cand in candidates:
-        if cand.is_file() and cand.stat().st_size > 0 and _looks_like_text_kmer_dump(cand):
+        if not cand.is_file() or cand.stat().st_size == 0:
+            continue
+        if cand.suffix == ".gz" or _is_gzip_file(cand) or _looks_like_text_kmer_dump(cand):
             return cand, None
 
     if plan.tool == "jellyfish":
@@ -1219,15 +1409,31 @@ def _verify_real_output(
     cohort_manifest: Mapping[str, Any],
     cohort_dir: pathlib.Path,
     final_bytes: int,
+    *,
+    min_mtime_ns: Optional[int] = None,
 ) -> Tuple[str, Dict[str, Any], Optional[int]]:
     """Parses real tool outputs and runs parity.py checks (C1).
 
     Returns (status, parity_dict, observed_kmers_for_bpk).
-    Never returns 'ok' without actually parsing and verifying non-empty outputs.
+    Never returns 'ok' without actually parsing and verifying non-empty, fresh outputs.
     """
     genomes = cohort_manifest["genomes"]
+    genome_ids = [str(g["genome"]) for g in genomes]
     work_dir = pathlib.Path(plan.work_dir).resolve()
+    run_parent = work_dir.parent
     cohort_abs = pathlib.Path(cohort_dir).resolve()
+    extra_work: List[pathlib.Path] = [work_dir]
+    if plan.grm_data_dir is not None:
+        extra_work.append(pathlib.Path(plan.grm_data_dir).resolve())
+
+    def _rel(text: str) -> str:
+        return _relativize_text(
+            text,
+            cohort_abs,
+            run_parent,
+            extra_work_dirs=extra_work,
+            genome_ids=genome_ids,
+        )
 
     if final_bytes <= 0:
         return (
@@ -1243,6 +1449,23 @@ def _verify_real_output(
             None,
         )
 
+    if min_mtime_ns is not None:
+        stale = _find_stale_files([pathlib.Path(a) for a in plan.artifact_paths], min_mtime_ns)
+        if stale:
+            return (
+                "failed_stale_output",
+                {
+                    "kind": "stale_output",
+                    "check_type": "real_tool_output",
+                    "self_check": False,
+                    "ok": False,
+                    "checked": True,
+                    "stale_count": len(stale),
+                    "reason": f"stale output older than step start: {_rel(str(stale[0]))}",
+                },
+                None,
+            )
+
     if plan.tool == "grm":
         if plan.grm_data_dir is None:
             raise ValueError("grm plan missing grm_data_dir")
@@ -1256,7 +1479,7 @@ def _verify_real_output(
             total_exp = 0
             total_obs = 0
             first_failure: Optional[Dict[str, Any]] = None
-            for g in genomes:
+            for g_idx, g in enumerate(genomes):
                 gid = str(g["genome"])
                 kset_path = kset_dir / f"{gid}.kset"
                 if not kset_path.is_file() or kset_path.stat().st_size == 0:
@@ -1268,13 +1491,13 @@ def _verify_real_output(
                             "self_check": False,
                             "ok": False,
                             "checked": True,
-                            "reason": f"missing or empty .kset for {gid}",
+                            "reason": f"missing or empty .kset for genome_index={g_idx}",
                         },
                         None,
                     )
                 try:
                     kset = parity.read_kset(kset_path)
-                except ValueError as exc:
+                except _READ_ERRORS as exc:
                     return (
                         "parity_failed",
                         {
@@ -1283,12 +1506,15 @@ def _verify_real_output(
                             "self_check": False,
                             "ok": False,
                             "checked": True,
-                            "reason": f"corrupt .kset for {gid}: {exc}",
+                            "reason": f"corrupt .kset for genome_index={g_idx}: {_rel(str(exc))}",
                         },
                         None,
                     )
                 if kset.k != plan.k:
-                    first_failure = {"genome": gid, "reason": f"kset k={kset.k} != expected k={plan.k}"}
+                    first_failure = {
+                        "genome_index": g_idx,
+                        "reason": f"kset k={kset.k} != expected k={plan.k}",
+                    }
                     break
                 ref = parity.count_file((cohort_abs / g["fasta"]).resolve(), k=plan.k, min_abundance=1)
                 obs_canonical = [space.unmix(v) for v in kset.values]
@@ -1298,7 +1524,7 @@ def _verify_real_output(
                 if rep.ok:
                     n_passed += 1
                 elif first_failure is None:
-                    first_failure = {"genome": gid, "report": asdict(rep)}
+                    first_failure = {"genome_index": g_idx, "report": asdict(rep)}
             all_ok = (first_failure is None) and (n_passed == len(genomes))
             return (
                 "ok" if all_ok else "parity_failed",
@@ -1349,7 +1575,7 @@ def _verify_real_output(
                     )
             try:
                 obs_mat = parity.read_grm_matrix(matrix_dir)
-            except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            except _READ_ERRORS as exc:
                 return (
                     "parity_failed",
                     {
@@ -1358,7 +1584,7 @@ def _verify_real_output(
                         "self_check": False,
                         "ok": False,
                         "checked": True,
-                        "reason": f"invalid GRM matrix output: {exc}",
+                        "reason": f"invalid GRM matrix output: {_rel(str(exc))}",
                     },
                     None,
                 )
@@ -1408,7 +1634,7 @@ def _verify_real_output(
                 ref_u = parity.compact_unitigs(union_kmers, k=plan.k)
                 try:
                     obs_u = parity.parse_unitigs_fasta(found_fa, k=plan.k)
-                except ValueError as exc:
+                except _READ_ERRORS as exc:
                     return (
                         "parity_failed",
                         {
@@ -1417,7 +1643,7 @@ def _verify_real_output(
                             "self_check": False,
                             "ok": False,
                             "checked": True,
-                            "reason": f"invalid unitig FASTA: {exc}",
+                            "reason": f"invalid unitig FASTA: {_rel(str(exc))}",
                         },
                         None,
                     )
@@ -1455,7 +1681,7 @@ def _verify_real_output(
                     [str(g["genome"]) for g in genomes],
                     k=plan.k,
                 )
-            except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            except _READ_ERRORS as exc:
                 return (
                     "parity_failed",
                     {
@@ -1464,7 +1690,7 @@ def _verify_real_output(
                         "self_check": False,
                         "ok": False,
                         "checked": True,
-                        "reason": f"invalid grm unitigs build: {exc}",
+                        "reason": f"invalid grm unitigs build: {_rel(str(exc))}",
                     },
                     None,
                 )
@@ -1503,7 +1729,7 @@ def _verify_real_output(
         ref_u = parity.compact_unitigs(union_kmers, k=plan.k)
         try:
             obs_u = parity.parse_unitigs_fasta(out_fa, k=plan.k)
-        except ValueError as exc:
+        except _READ_ERRORS as exc:
             return (
                 "parity_failed",
                 {
@@ -1512,7 +1738,7 @@ def _verify_real_output(
                     "self_check": False,
                     "ok": False,
                     "checked": True,
-                    "reason": f"invalid unitig FASTA: {exc}",
+                    "reason": f"invalid unitig FASTA: {_rel(str(exc))}",
                 },
                 None,
             )
@@ -1562,9 +1788,27 @@ def _verify_real_output(
                 },
                 None,
             )
+        if min_mtime_ns is not None:
+            try:
+                if dump_path.stat().st_mtime_ns < min_mtime_ns:
+                    return (
+                        "failed_stale_output",
+                        {
+                            "kind": "stale_output",
+                            "check_type": "real_tool_output",
+                            "self_check": False,
+                            "ok": False,
+                            "checked": True,
+                            "stale_count": 1,
+                            "reason": f"stale dump older than step start: {_rel(str(dump_path))}",
+                        },
+                        None,
+                    )
+            except OSError:
+                pass
         try:
             obs_counts = parity.parse_kmer_text_dump(dump_path, k=plan.k, min_abundance=plan.min_abundance)
-        except ValueError as exc:
+        except _READ_ERRORS as exc:
             return (
                 "parity_failed",
                 {
@@ -1573,7 +1817,7 @@ def _verify_real_output(
                     "self_check": False,
                     "ok": False,
                     "checked": True,
-                    "reason": f"invalid k-mer dump: {exc}",
+                    "reason": f"invalid k-mer dump: {_rel(str(exc))}",
                 },
                 None,
             )
@@ -1648,111 +1892,31 @@ def _verify_real_output(
     )
 
 
-def _grm_ksets_ready(grm_data: pathlib.Path, species_slug: str, genomes: Sequence[Mapping[str, Any]], k: int) -> bool:
-    counted_path = grm_data / "species" / species_slug / "counted.json"
-    if not counted_path.is_file():
-        return False
-    try:
-        counted = json.loads(counted_path.read_text(encoding="utf-8"))
-        if int(counted.get("k", -1)) != k:
-            return False
-    except (OSError, ValueError, json.JSONDecodeError):
-        return False
-    kset_dir = grm_data / "species" / species_slug / "ksets"
-    for g in genomes:
-        kp = kset_dir / f"{g['genome']}.kset"
-        if not kp.is_file() or kp.stat().st_size == 0:
-            return False
-    return True
-
-
 def _prepare_grm_prerequisites(
     plan: CommandPlan,
     cohort_manifest: Mapping[str, Any],
     cohort_dir: pathlib.Path,
 ) -> Optional[int]:
-    """Stages grm_data and runs any un-timed prerequisites (count/matrix) for T3/T4 reuse (C2).
+    """Stages grm_data and clears stale grm outputs before running timed plan.steps.
 
-    Returns None on success or non-zero exit code if a prerequisite grm command fails.
+    All grm compute stages (`count`, `matrix`, `exp-input-build`) run inside `plan.steps`
+    so every stage is timed transparently under `/usr/bin/time -v`.
     """
     if plan.grm_data_dir is None:
         return None
     grm_data = pathlib.Path(plan.grm_data_dir).resolve()
     stage_grm_data_dir(cohort_dir, cohort_manifest, grm_data, plan.species_slug)
     sp_dir = grm_data / "species" / plan.species_slug
-    genomes = cohort_manifest["genomes"]
-    work_dir = pathlib.Path(plan.work_dir).resolve()
-
-    if plan.workload == "T1":
-        # Clean previous count outputs so T1 benchmarks a genuine fresh count.
-        kset_dir = sp_dir / "ksets"
-        if kset_dir.exists():
-            shutil.rmtree(kset_dir)
-        counted = sp_dir / "counted.json"
-        if counted.exists():
-            counted.unlink()
-        return None
-
-    if plan.workload == "T3":
-        mat_dir = sp_dir / "matrix"
-        if mat_dir.exists():
-            shutil.rmtree(mat_dir)
-        if plan.variant == "disk-sparse-256":
-            kset_dir = sp_dir / "ksets"
-            if kset_dir.exists():
-                shutil.rmtree(kset_dir)
-            counted = sp_dir / "counted.json"
-            if counted.exists():
-                counted.unlink()
-            return None
-        if not _grm_ksets_ready(grm_data, plan.species_slug, genomes, plan.k):
-            proc = subprocess.run(
-                [
-                    plan.binary, "--data", str(grm_data), "count",
-                    "--species", plan.species_slug, "--k", str(plan.k), "--allow-missing-catalog",
-                ],
-                cwd=str(work_dir),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if proc.returncode != 0:
-                return proc.returncode
-        return None
-
+    for stale_dir in (sp_dir / "ksets", sp_dir / "matrix"):
+        if stale_dir.exists():
+            shutil.rmtree(stale_dir)
+    counted = sp_dir / "counted.json"
+    if counted.exists():
+        counted.unlink()
     if plan.workload == "T4":
         out_unitigs = pathlib.Path(plan.artifact_paths[0])
         if out_unitigs.exists():
             shutil.rmtree(out_unitigs)
-        if not _grm_ksets_ready(grm_data, plan.species_slug, genomes, plan.k):
-            proc = subprocess.run(
-                [
-                    plan.binary, "--data", str(grm_data), "count",
-                    "--species", plan.species_slug, "--k", str(plan.k), "--allow-missing-catalog",
-                ],
-                cwd=str(work_dir),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if proc.returncode != 0:
-                return proc.returncode
-        mat_json = sp_dir / "matrix" / "matrix.json"
-        if not mat_json.is_file():
-            proc = subprocess.run(
-                [
-                    plan.binary, "--data", str(grm_data), "matrix",
-                    "--species", plan.species_slug, "--min-support", str(plan.min_support),
-                ],
-                cwd=str(work_dir),
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            if proc.returncode != 0:
-                return proc.returncode
-        return None
-
     return None
 
 
@@ -1774,6 +1938,7 @@ def execute_case(
     cohort_abs = pathlib.Path(cohort_dir).resolve()
     prov = capture_tool_provenance(plan.tool, binary_override=plan.binary)
     genomes = cohort_manifest["genomes"]
+    genome_ids = [str(g["genome"]) for g in genomes]
     n_genomes = len(genomes)
 
     ref_kmers = _reference_kmer_count(plan, cohort_manifest, cohort_abs)
@@ -1798,6 +1963,7 @@ def execute_case(
         "timing": None,
         "disk": None,
         "parity": None,
+        "stderr_tail": None,
         "notes": plan.notes,
     }
 
@@ -1805,20 +1971,19 @@ def execute_case(
         base_record["status"] = "dry_run" if plan.comparable else "not_comparable"
         return base_record
 
-    if not plan.comparable:
-        base_record["status"] = "not_comparable"
-        base_record["notes"] = plan.not_comparable_reason or plan.notes
-        base_record["parity"] = {
-            "kind": "not_comparable",
-            "check_type": record_mode,
-            "self_check": mode == "mock",
-            "ok": None,
-            "checked": False,
-            "reason": plan.not_comparable_reason,
-        }
-        return base_record
-
     if mode == "mock":
+        if not plan.comparable:
+            base_record["status"] = "not_comparable"
+            base_record["notes"] = plan.not_comparable_reason or plan.notes
+            base_record["parity"] = {
+                "kind": "not_comparable",
+                "check_type": record_mode,
+                "self_check": True,
+                "ok": None,
+                "checked": False,
+                "reason": plan.not_comparable_reason,
+            }
+            return base_record
         timing = _mock_timing(plan.tool, plan.workload, ref_kmers, plan.threads)
         # Self-check only: both sides come from parity.py, not an external tool binary (C3).
         parity_result = _run_mock_self_check(plan, cohort_manifest, cohort_abs, inject_fault=inject_fault)
@@ -1834,7 +1999,20 @@ def execute_case(
         )
         return base_record
 
-    # Real execution mode.
+    # Real execution mode: skip non-executable not_comparable plans (e.g. grm T2/T5 or grm T4 off k=31).
+    if not plan.executable:
+        base_record["status"] = "not_comparable"
+        base_record["notes"] = plan.not_comparable_reason or plan.notes
+        base_record["parity"] = {
+            "kind": "not_comparable",
+            "check_type": record_mode,
+            "self_check": False,
+            "ok": None,
+            "checked": False,
+            "reason": plan.not_comparable_reason,
+        }
+        return base_record
+
     if not prov.installed:
         if skip_missing:
             base_record["status"] = "skipped_missing_binary"
@@ -1846,19 +2024,25 @@ def execute_case(
         raise RuntimeError("/usr/bin/time is required for real benchmark execution")
 
     work_dir = pathlib.Path(plan.work_dir).resolve()
-    for d in [work_dir, work_dir / "out", *(pathlib.Path(t).resolve() for t in plan.temp_dirs)]:
+    out_dir = work_dir / "out"
+    # Finding 1: always remake case output directory and remove stale verification dumps before running.
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    for stale_dump in (
+        work_dir / "verify_jellyfish_dump.tsv",
+        work_dir / "verify_kmc_dump.tsv",
+        work_dir / "verify_fastk_dump.tsv",
+    ):
+        if stale_dump.exists():
+            stale_dump.unlink()
+    for d in [work_dir, out_dir, *(pathlib.Path(t).resolve() for t in plan.temp_dirs)]:
         d.mkdir(parents=True, exist_ok=True)
 
     materialize_run_lists(plan, cohort_manifest, cohort_abs)
     if plan.tool == "grm":
-        prereq_rc = _prepare_grm_prerequisites(plan, cohort_manifest, cohort_abs)
-        if prereq_rc is not None:
-            base_record["timing"] = asdict(
-                TimeMetrics(wall_seconds=0.0, user_seconds=0.0, sys_seconds=0.0, max_rss_kb=0, exit_status=prereq_rc)
-            )
-            base_record["status"] = f"failed_exit_{prereq_rc}"
-            return base_record
+        _prepare_grm_prerequisites(plan, cohort_manifest, cohort_abs)
 
+    step_start_ns = _record_step_start_ns(work_dir)
     sampler = DiskSampler(
         temp_paths=[pathlib.Path(t) for t in plan.temp_dirs],
         artifact_paths=[pathlib.Path(a) for a in plan.artifact_paths],
@@ -1869,6 +2053,7 @@ def execute_case(
     total_sys = 0.0
     peak_rss = 0
     last_exit = 0
+    last_stderr = ""
     try:
         for step in plan.steps:
             time_file = work_dir / "step.time"
@@ -1882,6 +2067,7 @@ def execute_case(
                 check=False,
             )
             last_exit = proc.returncode
+            last_stderr = proc.stderr or ""
             if time_file.exists():
                 tm = parse_gnu_time_v(time_file.read_text(encoding="utf-8", errors="replace"))
                 total_wall += tm.wall_seconds
@@ -1904,6 +2090,10 @@ def execute_case(
         )
     )
 
+    extra_work: List[pathlib.Path] = [work_dir]
+    if plan.grm_data_dir is not None:
+        extra_work.append(pathlib.Path(plan.grm_data_dir).resolve())
+
     if last_exit != 0:
         disk = compute_disk_metrics(
             peak_temp_bytes=sampler.peak_temp_bytes,
@@ -1912,10 +2102,43 @@ def execute_case(
             peak_total_bytes=sampler.peak_total_bytes,
         )
         base_record["disk"] = asdict(disk)
+        base_record["stderr_tail"] = _sanitize_stderr_tail(
+            last_stderr,
+            cohort_abs,
+            run_parent,
+            extra_work_dirs=extra_work,
+            genome_ids=genome_ids,
+        )
         base_record["status"] = f"failed_exit_{last_exit}"
         return base_record
 
-    status, parity_report, observed_kmers = _verify_real_output(plan, cohort_manifest, cohort_abs, final_bytes)
+    try:
+        status, parity_report, observed_kmers = _verify_real_output(
+            plan,
+            cohort_manifest,
+            cohort_abs,
+            final_bytes,
+            min_mtime_ns=step_start_ns,
+        )
+    except _READ_ERRORS as exc:
+        rel_exc = _relativize_text(
+            str(exc),
+            cohort_abs,
+            run_parent,
+            extra_work_dirs=extra_work,
+            genome_ids=genome_ids,
+        )
+        status = "parity_failed"
+        parity_report = {
+            "kind": "read_error",
+            "check_type": "real_tool_output",
+            "self_check": False,
+            "ok": False,
+            "checked": True,
+            "reason": f"unreadable tool output: {rel_exc}",
+        }
+        observed_kmers = None
+
     disk = compute_disk_metrics(
         peak_temp_bytes=sampler.peak_temp_bytes,
         final_artifact_bytes=final_bytes,
@@ -1924,7 +2147,11 @@ def execute_case(
     )
     base_record["disk"] = asdict(disk)
     base_record["parity"] = parity_report
-    base_record["status"] = status
+    if not plan.comparable and status == "ok":
+        base_record["status"] = "not_comparable"
+        base_record["notes"] = plan.not_comparable_reason or plan.notes
+    else:
+        base_record["status"] = status
     return base_record
 
 

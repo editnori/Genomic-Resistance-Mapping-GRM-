@@ -386,6 +386,8 @@ def generate_cohort(out_dir: pathlib.Path, spec: Optional[CohortSpec] = None) ->
 
     # Write FOF files (relative paths) for external multi-genome tools.
     (out_dir / "assemblies.fof").write_text("\n".join(assembly_files) + "\n", encoding="ascii")
+    asm_kmtricks_lines = [f"{r['genome']} : {r['fasta']}" for r in genome_records]
+    (out_dir / "assemblies.kmtricks.fof").write_text("\n".join(asm_kmtricks_lines) + "\n", encoding="ascii")
     if spec.generate_reads:
         fof_lines = [f"{r['genome']} : {r['reads_r1']} ; {r['reads_r2']}" for r in genome_records]
         (out_dir / "reads.kmtricks.fof").write_text("\n".join(fof_lines) + "\n", encoding="ascii")

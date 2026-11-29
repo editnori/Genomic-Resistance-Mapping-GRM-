@@ -155,7 +155,11 @@ def _build_plans(args: argparse.Namespace, cohort_manifest: Optional[Dict[str, A
                 if (tool == "grm" and wl == "T3" and args.include_grm_variants)
                 else ("default",)
             )
-            bin_override = args.grm_bin if (tool == "grm" and args.grm_bin) else None
+            bin_override = (
+                runners.resolve_binary_override(args.grm_bin)
+                if (tool == "grm" and args.grm_bin)
+                else None
+            )
             for variant in variants:
                 plans.append(
                     runners.build_command_plan(

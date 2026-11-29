@@ -162,17 +162,31 @@ class RunnersAndCliTests(unittest.TestCase):
             self.assertEqual(grm_t1_31.steps[0][grm_t1_31.steps[0].index("--k") + 1], "31")
             self.assertEqual(grm_t1_31.output_scope, "cohort")
 
-            # C2: T1, T3 (default & column-blocks-64), and T4 share one grm_data directory.
+            # Finding 2 & 11: grm T3 times count + matrix in isolated grm_data; grm T4 is
+            # not_comparable (no unitig FASTA sequence), executable only at k=31 with count+matrix+build.
             grm_t3 = runners.build_command_plan("grm", "T3", cdir, rdir, k=31)
-            grm_t4 = runners.build_command_plan("grm", "T4", cdir, rdir, k=31)
-            self.assertEqual(grm_t1_31.grm_data_dir, grm_t3.grm_data_dir)
-            self.assertEqual(grm_t1_31.grm_data_dir, grm_t4.grm_data_dir)
+            grm_t4_31 = runners.build_command_plan("grm", "T4", cdir, rdir, k=31)
+            grm_t4_21 = runners.build_command_plan("grm", "T4", cdir, rdir, k=21)
+            self.assertNotEqual(grm_t1_31.grm_data_dir, grm_t3.grm_data_dir)
+            self.assertTrue(grm_t3.comparable)
+            self.assertEqual(len(grm_t3.steps), 2)
+            self.assertIn("count", grm_t3.steps[0])
+            self.assertIn("matrix", grm_t3.steps[1])
+            self.assertFalse(grm_t4_31.comparable)
+            self.assertTrue(grm_t4_31.executable)
+            self.assertEqual(len(grm_t4_31.steps), 3)
+            self.assertIn("unitig FASTA", grm_t4_31.not_comparable_reason or "")
+            self.assertFalse(grm_t4_21.comparable)
+            self.assertFalse(grm_t4_21.executable)
+            self.assertIn("k = 31", grm_t4_21.not_comparable_reason or "")
 
             # C12: grm T2 and T5 are marked not_comparable.
             grm_t2 = runners.build_command_plan("grm", "T2", cdir, rdir, k=31)
             grm_t5 = runners.build_command_plan("grm", "T5", cdir, rdir, k=31)
             self.assertFalse(grm_t2.comparable)
             self.assertFalse(grm_t5.comparable)
+            self.assertFalse(grm_t2.executable)
+            self.assertFalse(grm_t5.executable)
             self.assertIn("min_abundance=1", grm_t2.not_comparable_reason or "")
 
             # F36: FastK floor is -t1 for T1 and -t2 for T2.
@@ -187,16 +201,21 @@ class RunnersAndCliTests(unittest.TestCase):
             self.assertIn("-C", jf1.steps[0])
             self.assertIn("-C", jf2.steps[0])
 
-            # F34: T5 floor is 2 in kmtricks (--hard-min 2) and ggcat (-s 2).
+            # F34 & Finding 19: T5 floor is 2 in kmtricks/ggcat, and kmtricks T3 uses assemblies.kmtricks.fof.
+            kt3 = runners.build_command_plan("kmtricks", "T3", cdir, rdir, k=21)
             kt5 = runners.build_command_plan("kmtricks", "T5", cdir, rdir, k=21)
             gg5 = runners.build_command_plan("ggcat", "T5", cdir, rdir, k=21)
+            self.assertTrue(kt3.steps[0][kt3.steps[0].index("--file") + 1].endswith("assemblies.kmtricks.fof"))
+            self.assertTrue(kt5.steps[0][kt5.steps[0].index("--file") + 1].endswith("reads.kmtricks.fof"))
             self.assertEqual(kt5.steps[0][kt5.steps[0].index("--hard-min") + 1], "2")
             self.assertEqual(gg5.steps[0][gg5.steps[0].index("-s") + 1], "2")
 
-            # GRM T3 variants emit distinct flags.
+            # GRM T3 variants emit distinct flags (count + matrix for stock/column-blocks; single step for disk-sparse).
             p_cb = runners.build_command_plan("grm", "T3", cdir, rdir, variant="column-blocks-64")
             p_ds = runners.build_command_plan("grm", "T3", cdir, rdir, variant="disk-sparse-256")
-            self.assertIn("--column-blocks", p_cb.steps[0])
+            self.assertEqual(len(p_cb.steps), 2)
+            self.assertIn("--column-blocks", p_cb.steps[1])
+            self.assertEqual(len(p_ds.steps), 1)
             self.assertIn("--disk-sparse", p_ds.steps[0])
 
     def test_gzip_reads_manifest_filenames_and_dash_leading_cohort_path(self):
