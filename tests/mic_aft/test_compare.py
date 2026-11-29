@@ -1181,7 +1181,7 @@ class Ruling84FixesAndFaultKillersCompare(unittest.TestCase):
         self.assertNotIn("decides nothing", line)
 
     def test_f14_strict_ascii_digits_in_integer(self):
-        bad_cells = (" 0", "0 ", "+0", "0_0", "\u0660", "\uff10", "-0")
+        bad_cells = ("", " 0", "0 ", "+0", "0_0", "\u0660", "\uff10", "-0")
         for cell in bad_cells:
             with self.assertRaises(compare.Stop):
                 compare.integer(cell, "test")
@@ -1191,6 +1191,60 @@ class Ruling84FixesAndFaultKillersCompare(unittest.TestCase):
             self.assertEqual(code, 2, repr(cell))
             self.assertIn("is not a count", err_s, repr(cell))
             self.assertEqual((out_s, files), ("", []), repr(cell))
+
+    def test_ruling87_f8_empty_folds_cell_stops_cleanly_without_traceback(self):
+        with self.assertRaises(compare.Stop):
+            compare.integer("", "folds")
+        code, out_s, err_s, files = self._mutate_scores(
+            lambda rs: rs[0].__setitem__("folds", "")
+        )
+        self.assertEqual(code, 2)
+        self.assertTrue(err_s.startswith("stop:"), err_s)
+        self.assertIn("is not a count", err_s)
+        self.assertNotIn("Traceback", err_s)
+        self.assertEqual((out_s, files), ("", []))
+
+    def test_ruling87_exact_decimal_strict_ascii_on_all_four_nll_columns(self):
+        self.assertEqual(compare.exact_decimal("0", "t"), Fraction(0))
+        self.assertEqual(compare.exact_decimal("0.500000000", "t"), Fraction(1, 2))
+        self.assertEqual(compare.exact_decimal("-0.25", "t"), Fraction(-1, 4))
+        self.assertEqual(compare.exact_decimal("1e-5", "t"), Fraction(1, 100000))
+        self.assertEqual(compare.exact_decimal("1.25E+2", "t"), Fraction(125))
+
+        bad_decimals = (
+            " 1.25",
+            "1.25 ",
+            "+1.25",
+            "1_2.5",
+            "\u0661" + ".25",
+            "\uff11" + ".25",
+            "",
+            "nan",
+            "inf",
+            "-inf",
+            "1e400",
+        )
+        for cell in bad_decimals:
+            with self.assertRaises(compare.Stop):
+                compare.exact_decimal(cell, "test")
+
+        nll_cols = (
+            "interval_nll",
+            "interval_nll_exact",
+            "interval_nll_atmost",
+            "interval_nll_above",
+        )
+        for col in nll_cols:
+            for cell in bad_decimals:
+                code, out_s, err_s, files = self._mutate_scores(
+                    lambda rs, c=col, v=cell: next(
+                        r for r in rs if r["seed"] == "42" and r["arm"] == "aft"
+                    ).__setitem__(c, v)
+                )
+                self.assertEqual(code, 2, (col, repr(cell)))
+                self.assertTrue(err_s.startswith("stop:"), (col, repr(cell), err_s))
+                self.assertNotIn("Traceback", err_s, (col, repr(cell)))
+                self.assertEqual((out_s, files), ("", []), (col, repr(cell)))
 
     def test_f7_faults_165_166_170_below_ten_genome_floor_enforcement(self):
         # Base dataset with ea_above_n == 9 (< 10) on every seed and arm.

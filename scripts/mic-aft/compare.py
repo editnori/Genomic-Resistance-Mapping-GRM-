@@ -69,6 +69,7 @@ ALPHA = Fraction(1, 20)  # Constant decision level 0.05 (no CLI override).
 MIN_FIGURE_N = 10
 SEED_TEMPLATE = "micaft-20261128|<suite>|<split>|<pair>|<metric>"
 ASCII_COUNT_RE = re.compile(r"[0-9]+", re.ASCII)
+ASCII_DECIMAL_RE = re.compile(r"-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII)
 
 SPLITS = ["lineage", "study"]
 DRAW_SEEDS = ["42", "43", "44"]
@@ -393,6 +394,8 @@ def integer(cell, what):
 
 
 def exact_decimal(cell, what):
+    if not ASCII_DECIMAL_RE.fullmatch(cell):
+        raise Stop(f"{what}: {cell!r} is not a finite number")
     try:
         val = float(cell)
         if not math.isfinite(val):

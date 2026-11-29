@@ -23,6 +23,7 @@ ALL_FITTABLE_ARMS = (
     "amr-plus-k31-resid",
 )
 VALID_SHA = "a" * 64
+DEFAULT_FP = "f00d00000000002a"
 
 
 def load(name):
@@ -138,7 +139,7 @@ def result(
     arm_unavailable = dict(arm_unavailable or {})
     cfg_seed = seed if plan is None else 42
     if fingerprint is None:
-        fingerprint = "f00d" if cfg_seed == 42 else f"f00d{cfg_seed}"
+        fingerprint = DEFAULT_FP if cfg_seed == 42 else f"f00d{cfg_seed & 0xffffffffffff:012x}"
     unit = holdout_unit or ("lineage" if plan is None else "study")
     fallbacks = holdout_fallbacks or (None,) * folds
     default_sigmas = {
@@ -331,7 +332,7 @@ def expect_row(
     }
 
 
-def write_run(tmp, entries, fingerprint="f00d", report_n_mic=None):
+def write_run(tmp, entries, fingerprint=DEFAULT_FP, report_n_mic=None):
     tmp = pathlib.Path(tmp)
     results, release = tmp / "results", tmp / "release"
     (release / "datasets").mkdir(parents=True, exist_ok=True)

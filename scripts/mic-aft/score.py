@@ -65,6 +65,7 @@ REVISION = 14
 MIN_FIGURE_N = 10
 I32_MIN = -(1 << 31)
 I32_MAX = (1 << 31) - 1
+U64_MAX = (1 << 64) - 1
 F64_MAX = sys.float_info.max
 
 
@@ -153,6 +154,17 @@ OPTIONAL_UNAVAILABLE_KEYS = (
     "linear_aft_amr_unavailable",
     "amr_plus_k31_resid_unavailable",
 )
+# Exact key allowlists matching MicPlanResult, MicPlan, FoldFit, Breakpoint,
+# CensoredScreenStats, HoldoutInfo, and TestedMic in #224 and #226.
+RESULT_ALLOWED_KEYS = frozenset((
+    *RESULT_REQUIRED_KEYS,
+    *OPTIONAL_UNAVAILABLE_KEYS,
+    "program_inputs",
+))
+PLAN_ALLOWED_KEYS = {
+    "lineage": frozenset({"kind", "seed"}),
+    "fold-file": frozenset({"kind", "scheme", "fold_file_sha256"}),
+}
 FOLD_REQUIRED_KEYS = (
     "train_mic",
     "train_exact",
@@ -164,6 +176,11 @@ FOLD_REQUIRED_KEYS = (
     "released_trees",
     "ordered",
 )
+FOLD_ALLOWED_KEYS = frozenset((
+    *FOLD_REQUIRED_KEYS,
+    *(spec.fold_key for spec in ARM_SPECS),
+))
+BREAKPOINT_ALLOWED_KEYS = frozenset({"r_above", "agreement", "n"})
 ORDERED_REQUIRED_KEYS = (
     "lo",
     "hi",
@@ -176,7 +193,13 @@ ORDERED_REQUIRED_KEYS = (
 )
 HOLDOUT_REQUIRED_KEYS = ("unit", "groups", "fit_mic", "val_mic")
 HOLDOUT_ALLOWED_KEYS = frozenset((*HOLDOUT_REQUIRED_KEYS, "fallback"))
+SCREEN_REQUIRED_KEYS = ("fit_samples", "comparable_samples", "comparable_pairs")
+SCREEN_ALLOWED_KEYS = frozenset((*SCREEN_REQUIRED_KEYS, "fallback"))
 TESTED_REQUIRED_KEYS = ("fold", "log2", "censor", "resistant", "released", "ordered", "median")
+TESTED_ALLOWED_KEYS = frozenset((
+    *TESTED_REQUIRED_KEYS,
+    *(spec.json_key for spec in ARM_SPECS),
+))
 
 # Exact per-arm fold dict key allowlists matching src/learn/micplan.rs in #224 and #226.
 ARM_FOLD_ALLOWED_KEYS = {
@@ -209,8 +232,8 @@ ARM_FOLD_COPIED_KEYS = {
 FOLD_SCREEN_FIELDS = tuple(
     (ARM_BY_NAME[arm].fold_key, screen_key)
     for arm, keys in ARM_FOLD_ALLOWED_KEYS.items()
-    for screen_key in ("screen", "base_screen")
-    if screen_key in keys
+    for screen_key in sorted(keys)
+    if screen_key.endswith("screen")
 )
 
 # All 16 free-text fields that may pass validation in grm-mic-plan-result-v1.
@@ -236,6 +259,7 @@ PROGRAM_ALLOWED_KEYS = frozenset({
     *PROGRAM_REQUIRED_COUNTS,
     "catalog_version",
 })
+FINGERPRINT_RE = re.compile(r"^[0-9a-f]{16}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 SEED_INT_RE = re.compile(r"^-?[0-9]+$")
 NLL_TOL = 1e-9
@@ -292,8 +316,16 @@ def is_nonneg_int(value) -> bool:
     return is_int(value) and value >= 0 and value <= I32_MAX
 
 
+def is_u64(value) -> bool:
+    return is_int(value) and 0 <= value <= U64_MAX
+
+
 def is_nonempty_str(value) -> bool:
     return isinstance(value, str) and bool(value)
+
+
+def is_valid_fingerprint(value) -> bool:
+    return isinstance(value, str) and bool(FINGERPRINT_RE.fullmatch(value))
 
 
 def is_finite_number(value) -> bool:
@@ -464,11 +496,10 @@ def at_release_settings(result, report):
         and report is not None
         and not report.get("_bad")
         and isinstance(report.get("eval_config"), dict)
-        and is_nonempty_str(report.get("input_fingerprint"))
+        and is_valid_fingerprint(report.get("input_fingerprint"))
         and isinstance(result.get("eval_config"), dict)
-        and is_nonempty_str(result.get("input_fingerprint"))
         and result["eval_config"] == report["eval_config"]
-        and result["input_fingerprint"] == report["input_fingerprint"]
+        and result.get("input_fingerprint") == report["input_fingerprint"]
     )
 
 
@@ -493,7 +524,7 @@ def probe_confirms(result, report, probe_dir, dataset):
         and at_release_settings(probe, report)
         and isinstance(result.get("eval_config"), dict)
         and result["eval_config"] == report["eval_config"]
-        and is_nonempty_str(result.get("input_fingerprint"))
+        and is_valid_fingerprint(result.get("input_fingerprint"))
         and result["input_fingerprint"] != report["input_fingerprint"]
         and strip(probe) == strip(result)
     )
@@ -528,7 +559,7 @@ def fingerprint_check(result, exp, report, anchor, rebuilt=None):
     cfg = result.get("eval_config")
     rep_cfg = report.get("eval_config")
     fp = result.get("input_fingerprint")
-    if not (isinstance(cfg, dict) and isinstance(rep_cfg, dict) and is_nonempty_str(fp)):
+    if not (isinstance(cfg, dict) and isinstance(rep_cfg, dict) and is_valid_fingerprint(fp)):
         return "differs"
     if cfg == rep_cfg:
         if at_release_settings(result, report):
@@ -575,16 +606,21 @@ def plan_matches(result, exp):
     if exp["split"] == "lineage":
         plan_seed = plan.get("seed")
         ok = (
-            plan.get("kind") == "lineage"
+            set(plan.keys()) == PLAN_ALLOWED_KEYS["lineage"]
+            and plan.get("kind") == "lineage"
             and is_i32(plan_seed)
             and exp["plan"] == f"lineage-s{plan_seed}"
             and str(plan_seed) == exp["seed"]
         )
     elif exp["split"] == "study":
+        fold_sha = plan.get("fold_file_sha256")
         ok = (
-            plan.get("kind") == "fold-file"
+            set(plan.keys()) == PLAN_ALLOWED_KEYS["fold-file"]
+            and plan.get("kind") == "fold-file"
             and isinstance(plan.get("scheme"), str)
             and plan["scheme"] == exp["plan"]
+            and isinstance(fold_sha, str)
+            and bool(SHA256_RE.fullmatch(fold_sha))
         )
     else:
         return False
@@ -629,12 +665,34 @@ def _valid_ordered_fold(ordered) -> bool:
     return True
 
 
+def _valid_screen(screen) -> bool:
+    if not isinstance(screen, dict):
+        return False
+    if not all(k in screen for k in SCREEN_REQUIRED_KEYS):
+        return False
+    if not set(screen.keys()).issubset(SCREEN_ALLOWED_KEYS):
+        return False
+    if not (
+        is_nonneg_int(screen["fit_samples"])
+        and is_nonneg_int(screen["comparable_samples"])
+        and is_u64(screen["comparable_pairs"])
+    ):
+        return False
+    if "fallback" in screen and screen["fallback"] is not None:
+        if not is_nonempty_str(screen["fallback"]):
+            return False
+    return True
+
+
 def _valid_fold_metadata(fold: dict) -> bool:
     if not all(k in fold for k in FOLD_REQUIRED_KEYS):
+        return False
+    if not set(fold.keys()).issubset(FOLD_ALLOWED_KEYS):
         return False
     bp = fold["breakpoint"]
     if bp is not None and (
         not isinstance(bp, dict)
+        or not set(bp.keys()).issubset(BREAKPOINT_ALLOWED_KEYS)
         or "r_above" not in bp
         or not is_i32(bp["r_above"])
     ):
@@ -672,12 +730,17 @@ def _valid_fold_metadata(fold: dict) -> bool:
                 return False
             if "candidates" in arm_fold and not is_nonneg_int(arm_fold["candidates"]):
                 return False
+            if "screen" in arm_fold and not _valid_screen(arm_fold["screen"]):
+                return False
             if "sigma" in ARM_FOLD_COPIED_KEYS[arm_name]:
                 if (
                     "sigma" not in arm_fold
                     or not (is_finite_number(arm_fold["sigma"]) and float(arm_fold["sigma"]) > 0.0)
                 ):
                     return False
+                for nll_k in ("val_nll", "test_nll"):
+                    if nll_k in arm_fold and not (is_finite_number(arm_fold[nll_k]) and float(arm_fold[nll_k]) >= 0.0):
+                        return False
     lin_fold = fold.get("linear_aft_amr")
     if lin_fold is not None:
         if (
@@ -693,6 +756,9 @@ def _valid_fold_metadata(fold: dict) -> bool:
             return False
         for k in ("candidates", "features_used", "iterations"):
             if k in lin_fold and not is_nonneg_int(lin_fold[k]):
+                return False
+        for nll_k in ("val_nll", "test_nll"):
+            if nll_k in lin_fold and not (is_finite_number(lin_fold[nll_k]) and float(lin_fold[nll_k]) >= 0.0):
                 return False
     res_fold = fold.get("amr_plus_k31_resid")
     if res_fold is not None:
@@ -712,6 +778,13 @@ def _valid_fold_metadata(fold: dict) -> bool:
         for k in ("base_candidates", "k31_candidates"):
             if k in res_fold and not is_nonneg_int(res_fold[k]):
                 return False
+        if "base_arm" in res_fold and res_fold["base_arm"] != "aft-amr":
+            return False
+        if "base_screen" in res_fold and not _valid_screen(res_fold["base_screen"]):
+            return False
+        for nll_k in ("base_val_nll", "val_nll", "test_nll"):
+            if nll_k in res_fold and not (is_finite_number(res_fold[nll_k]) and float(res_fold[nll_k]) >= 0.0):
+                return False
     return True
 
 
@@ -723,6 +796,8 @@ def fold_counts_equal(result):
         if not isinstance(r, dict):
             return False
         if not all(k in r for k in TESTED_REQUIRED_KEYS):
+            return False
+        if not set(r.keys()).issubset(TESTED_ALLOWED_KEYS):
             return False
         if not is_nonneg_int(r["fold"]) or not is_i32(r["log2"]):
             return False
@@ -1005,7 +1080,7 @@ def program_check(result, exp):
     res_arms = set(raw_arms) if valid_arm_list(raw_arms) else set()
     exp_arms = set(parse_exp_arms(exp["arms"]) or [])
     if not ((res_arms | exp_arms) & AMR_ARMS):
-        return "not applicable"
+        return "differs" if result.get("program_inputs") is not None else "not applicable"
     pi = result.get("program_inputs")
     if not isinstance(pi, dict):
         return "differs"
@@ -1218,6 +1293,8 @@ def _valid_result_format(result, exp) -> bool:
     if not isinstance(result, dict):
         return False
     if not all(k in result for k in RESULT_REQUIRED_KEYS):
+        return False
+    if not set(result.keys()).issubset(RESULT_ALLOWED_KEYS):
         return False
     if not (isinstance(result["format"], str) and result["format"] == FORMAT):
         return False
