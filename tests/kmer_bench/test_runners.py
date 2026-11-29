@@ -10,7 +10,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import zlib
 
 from tests.kmer_bench import common
 
@@ -429,7 +431,7 @@ class RunnersAndCliTests(unittest.TestCase):
             # (c) Parity-mismatching stub for grm T1 -> status='parity_failed', cli.py run exits 1 (C1, F41, F61).
             bad_grm = _write_exec_script(
                 root / "bins" / "bad_grm",
-                f"""import pathlib, sys
+                f"""import json, pathlib, sys
 sys.path.insert(0, {str(common.SCRIPT_DIR)!r})
 import parity
 args = sys.argv[1:]
@@ -446,6 +448,10 @@ for idx, gid in enumerate(gids):
     if idx == 0 and vals:
         vals = vals[1:]  # Drop 1 k-mer -> parity failure!
     parity.write_kset(kdir / f'{{gid}}.kset', gid, space, vals)
+    (kdir / f'{{gid}}.json').write_text(
+        json.dumps({{'genome_id': gid, 'n_kmers': len(vals), 'kset_digest': parity.kset_digest(vals)}}),
+        encoding='utf-8',
+    )
 """,
             )
             with contextlib.redirect_stdout(io.StringIO()):
@@ -479,6 +485,10 @@ gids = [ln.strip() for ln in (data_dir / 'species' / sp / 'genomes.txt').read_te
 for gid in gids:
     res = parity.count_file(data_dir / 'fasta' / f'{{gid}}.fna.gz', k=k, min_abundance=1)
     parity.write_kset(kdir / f'{{gid}}.kset', gid, space, res.mixed_sorted)
+    (kdir / f'{{gid}}.json').write_text(
+        json.dumps({{'genome_id': gid, 'n_kmers': res.distinct_kept, 'kset_digest': res.fnv1a64_digest}}),
+        encoding='utf-8',
+    )
 """,
             )
             with contextlib.redirect_stdout(io.StringIO()):
@@ -950,7 +960,7 @@ out_fa.write_text(''.join(f'>{{n}}\\n{{s}}\\n' for n, s in seqs), encoding='asci
                 self.assertIn(want_tag, runners.scan_for_leaks(sample))
 
         # Explicit forbidden_ids catches short numeric tokens and accessions alike.
-        short_id = f"{12}.{34}"
+        short_id = f"{9999900 + 1}.{34}"
         self.assertIn("known_genome_id", runners.scan_for_leaks(f"tag {short_id} here", forbidden_ids={short_id}))
 
         # 25 near-miss strings across decimals, dates, versions, times, and metric labels -> 0 false alarms.
@@ -1083,7 +1093,14 @@ out_fa.write_text(''.join(f'>{{n}}\\n{{s}}\\n' for n, s in seqs), encoding='asci
             st_flip, rep_flip, _ = runners._verify_real_output(p1, manifest, cdir, fbytes)
             self.assertEqual(st_flip, "parity_failed")
             self.assertIn("sidecar kset_digest mismatch", rep_flip["reason"])
+
+            # R3: missing sibling <id>.json sidecar in grm T1 verification MUST fail (never silently skip digest check).
+            res0 = parity.count_file(cdir / genomes[0]["fasta"], k=31, min_abundance=1)
+            parity.write_kset(kdir / f"{gids[0]}.kset", gids[0], space31, res0.mixed_sorted)
             (kdir / f"{gids[0]}.json").unlink()
+            st_noside, rep_noside, _ = runners._verify_real_output(p1, manifest, cdir, fbytes)
+            self.assertEqual(st_noside, "parity_failed")
+            self.assertIn("missing sidecar json", rep_noside["reason"])
 
             # N02: one 0-byte .kset with others non-empty -> failed_empty_output.
             (kdir / f"{gids[0]}.kset").write_bytes(b"")
@@ -1093,13 +1110,21 @@ out_fa.write_text(''.join(f'>{{n}}\\n{{s}}\\n' for n, s in seqs), encoding='asci
             # N03: .kset built with wrong k (15 instead of 31) -> parity_failed.
             res15 = parity.count_file(cdir / genomes[0]["fasta"], k=15, min_abundance=1)
             parity.write_kset(kdir / f"{gids[0]}.kset", gids[0], parity.KmerSpace(15), res15.mixed_sorted)
+            (kdir / f"{gids[0]}.json").write_text(
+                json.dumps({"genome_id": gids[0], "n_kmers": res15.distinct_kept, "kset_digest": res15.fnv1a64_digest}),
+                encoding="utf-8",
+            )
             st_wk, rep_wk, _ = runners._verify_real_output(p1, manifest, cdir, fbytes)
             self.assertEqual(st_wk, "parity_failed")
             self.assertIn("kset k=15 != expected k=31", rep_wk["first_failure"]["reason"])
 
             # N06 & N57: genome 0 drops 5 k-mers, genomes 1..3 pass -> genomes_passed == 3, obs == total_obs.
-            res0 = parity.count_file(cdir / genomes[0]["fasta"], k=31, min_abundance=1)
-            parity.write_kset(kdir / f"{gids[0]}.kset", gids[0], space31, res0.mixed_sorted[5:])
+            dropped_vals = res0.mixed_sorted[5:]
+            parity.write_kset(kdir / f"{gids[0]}.kset", gids[0], space31, dropped_vals)
+            (kdir / f"{gids[0]}.json").write_text(
+                json.dumps({"genome_id": gids[0], "n_kmers": len(dropped_vals), "kset_digest": parity.kset_digest(dropped_vals)}),
+                encoding="utf-8",
+            )
             st_p, rep_p, obs_p = runners._verify_real_output(p1, manifest, cdir, fbytes)
             self.assertEqual(st_p, "parity_failed")
             self.assertEqual(rep_p["genomes_checked"], 4)
@@ -1120,10 +1145,14 @@ out_fa.write_text(''.join(f'>{{n}}\\n{{s}}\\n' for n, s in seqs), encoding='asci
             # N09 & N14: denominator is kmers_kept, not kmers_distinct.
             self.assertEqual(obs3, ref_mat.kmers_kept)
 
-            # N07: missing matrix.json -> failed_empty_output.
+            # N07: missing matrix.json AND 0-byte empty matrix.json -> failed_empty_output.
             orig_mjson = (mdir / "matrix.json").read_text(encoding="utf-8")
             (mdir / "matrix.json").unlink()
             self.assertEqual(runners._verify_real_output(p3, manifest, cdir, mbytes)[0], "failed_empty_output")
+            (mdir / "matrix.json").write_bytes(b"")
+            st3_emp, rep3_emp, _ = runners._verify_real_output(p3, manifest, cdir, mbytes)
+            self.assertEqual(st3_emp, "failed_empty_output")
+            self.assertIn("missing or empty matrix.json", rep3_emp["reason"])
             (mdir / "matrix.json").write_text(orig_mjson, encoding="utf-8")
 
             # N08: missing kmers.bin -> failed_empty_output.
@@ -1871,26 +1900,28 @@ if '-p' in args:
             self.assertIn("checked=0, unchecked=1", buf.getvalue())
 
     def test_hygiene_scan_cohort_ids_in_run_paths_and_json_numbers(self):
-        # Covers Finding 12 and catches N58, N62, N64, N65, N66, N68, N69.
+        # Covers Finding 12, R2 (runtime-built synthetic unassigned IDs/accessions) and catches N58, N62, N64..N69.
         syn_id = f"{9999905}.{54321}"
+        short_syn = f"{9999902}.{34}"
+        bp4 = "".join(("PRJ", "NZ", str(9990 + 1)))
         # Path forms: before .fna, before _, after /.
         self.assertIn("bvbrc_id_shape", runners.scan_for_leaks(f"assemblies/{syn_id}.fna"))
         self.assertIn("bvbrc_id_shape", runners.scan_for_leaks(f"reads/{syn_id}_R1.fastq"))
         self.assertIn("bvbrc_id_shape", runners.scan_for_leaks(f"{syn_id}_core_0"))
-        self.assertIn("bvbrc_id_shape", runners.scan_for_leaks("assemblies/12.34.fna"))
-        self.assertIn("bvbrc_id_shape", runners.scan_for_leaks("reads/12.34_R1.fastq"))
+        self.assertIn("bvbrc_id_shape", runners.scan_for_leaks(f"assemblies/{short_syn}.fna"))
+        self.assertIn("bvbrc_id_shape", runners.scan_for_leaks(f"reads/{short_syn}_R1.fastq"))
         self.assertIn("known_genome_id", runners.scan_for_leaks("assemblies/custom_id_9.fna", forbidden_ids={"custom_id_9"}))
         self.assertIn("known_genome_id", runners.scan_for_leaks("reads/custom_id_9_R1.fastq", forbidden_ids={"custom_id_9"}))
 
         # N58 & N68: short context-word ID (1-2 digit suffix).
-        self.assertIn("bvbrc_id_shape", runners.scan_for_leaks("genome_id: 12.34"))
-        # N62: 4-digit BioProject accession.
-        self.assertIn("bioproject_accession", runners.scan_for_leaks("study PRJNA9001"))
+        self.assertIn("bvbrc_id_shape", runners.scan_for_leaks(f"genome_id: {short_syn}"))
+        # N62: 4-digit BioProject accession (built at runtime from unassigned prefix/range).
+        self.assertIn("bioproject_accession", runners.scan_for_leaks(f"study {bp4}"))
 
         # Numeric ID in JSON float value (non-metric key or list) caught; normal metric floats allowed.
         self.assertIn("bvbrc_id_shape", runners.scan_json_for_leaks({"genome": float(syn_id)}))
         self.assertIn("bvbrc_id_shape", runners.scan_json_for_leaks({"items": [float(syn_id)]}))
-        self.assertIn("bvbrc_id_shape", runners.scan_json_for_leaks({"genome_id": 12.34}))
+        self.assertIn("bvbrc_id_shape", runners.scan_json_for_leaks({"genome_id": float(short_syn)}))
         self.assertIn("known_genome_id", runners.scan_json_for_leaks({"wall_seconds": float(syn_id)}, forbidden_ids={syn_id}))
         self.assertEqual(runners.scan_json_for_leaks({"wall_seconds": 123.456, "bytes_per_kmer": 9.21}), [])
 
@@ -1934,6 +1965,574 @@ if '-p' in args:
             bad_rec = {**rec, "notes": "leaked assemblies/isolate_alpha.fna"}
             with self.assertRaisesRegex(ValueError, "known_genome_id"):
                 runners.build_bench_report([bad_rec], manifest, strict_hygiene=True)
+
+    def test_corrupt_step_time_fails_single_case_without_aborting_run(self):
+        # Covers R4: a damaged step.time fails ONLY that case cleanly while sibling cases succeed.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort"
+            manifest = self._make_cohort(
+                cdir, n_genomes=2, k=15, core_len=180, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=60, n_plasmids=0, generate_reads=False,
+            )
+            good_grm = _write_exec_script(
+                root / "bins" / "good_grm",
+                f"""import json, pathlib, sys
+sys.path.insert(0, {str(common.SCRIPT_DIR)!r})
+import parity
+args = sys.argv[1:]
+data_dir = pathlib.Path(args[args.index('--data') + 1])
+sp = args[args.index('--species') + 1]
+k = int(args[args.index('--k') + 1])
+space = parity.KmerSpace(k)
+kdir = data_dir / 'species' / sp / 'ksets'
+kdir.mkdir(parents=True, exist_ok=True)
+gids = [ln.strip() for ln in (data_dir / 'species' / sp / 'genomes.txt').read_text().splitlines() if ln.strip()]
+for gid in gids:
+    res = parity.count_file(data_dir / 'fasta' / f'{{gid}}.fna.gz', k=k, min_abundance=1)
+    parity.write_kset(kdir / f'{{gid}}.kset', gid, space, res.mixed_sorted)
+    (kdir / f'{{gid}}.json').write_text(
+        json.dumps({{'genome_id': gid, 'n_kmers': res.distinct_kept, 'kset_digest': res.fnv1a64_digest}}),
+        encoding='utf-8',
+    )
+""",
+            )
+            # Stand-in jellyfish unlinks step.time (already opened by /usr/bin/time) and writes corrupt bytes.
+            corrupt_jf = _write_exec_script(
+                root / "bins" / "jellyfish",
+                """import pathlib, sys
+args = sys.argv[1:]
+if args == ['--version']:
+    print('jellyfish 2.3.0')
+    sys.exit(0)
+if '-o' in args:
+    jf = pathlib.Path(args[args.index('-o') + 1])
+    jf.parent.mkdir(parents=True, exist_ok=True)
+    jf.write_bytes(b'\\x00JF\\x00')
+    tf = pathlib.Path('step.time')
+    if tf.exists():
+        tf.unlink()
+    tf.write_text('Elapsed (wall clock) time (h:mm:ss or m:ss): corrupt_not_a_time\\n', encoding='utf-8')
+""",
+            )
+            old_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = f"{root / 'bins'}{os.pathsep}{old_path}"
+            try:
+                out_dir = root / "out_r4"
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc = cli.main([
+                        "run", "--cohort-dir", str(cdir), "--out-dir", str(out_dir),
+                        "--workloads", "T1", "--tools", "grm,jellyfish", "--k", "15",
+                        "--grm-bin", str(good_grm), "--fail-missing",
+                    ])
+            finally:
+                os.environ["PATH"] = old_path
+
+            self.assertEqual(rc, 1)
+            doc = json.loads((out_dir / "bench.json").read_text(encoding="utf-8"))
+            by_tool = {r["tool"]: r for r in doc["results"]}
+            self.assertEqual(by_tool["grm"]["status"], "ok")
+            self.assertTrue(by_tool["grm"]["parity"]["ok"])
+            self.assertEqual(by_tool["jellyfish"]["status"], "failed_time_parse")
+            self.assertEqual(by_tool["jellyfish"]["parity"]["kind"], "time_parse_error")
+            self.assertFalse(by_tool["jellyfish"]["parity"]["ok"])
+            self.assertIn("corrupt step.time", by_tool["jellyfish"]["parity"]["reason"])
+            self.assertIsNone(by_tool["jellyfish"]["timing"])
+
+            # Damaged step.time containing a leak token in its malformed line is redacted cleanly.
+            leak_syn = f"{9999909}.{12345}"
+            leak_jf = _write_exec_script(
+                root / "bins_leak" / "jellyfish",
+                f"""import pathlib, sys
+args = sys.argv[1:]
+if args == ['--version']:
+    print('jellyfish 2.3.0')
+    sys.exit(0)
+if '-o' in args:
+    jf = pathlib.Path(args[args.index('-o') + 1])
+    jf.parent.mkdir(parents=True, exist_ok=True)
+    jf.write_bytes(b'\\x00JF\\x00')
+    tf = pathlib.Path('step.time')
+    if tf.exists():
+        tf.unlink()
+    tf.write_text('Elapsed (wall clock) time (h:mm:ss or m:ss): {leak_syn}\\n', encoding='utf-8')
+""",
+            )
+            p_leak = runners.build_command_plan(
+                "jellyfish", "T1", cdir, root / "w_leak_time", k=15, binary_override=str(leak_jf), cohort_manifest=manifest
+            )
+            rec_leak = runners.execute_case(p_leak, manifest, cdir, mode="real", skip_missing=False)
+            self.assertEqual(rec_leak["status"], "failed_time_parse")
+            self.assertNotIn(leak_syn, rec_leak["parity"]["reason"])
+            self.assertEqual(runners.scan_json_for_leaks(rec_leak), [])
+
+    def test_stale_dump_mtime_guard_and_pre_run_dump_cleanup(self):
+        # Covers X14 (direct dump mtime guard at runners.py:1903) and
+        # X09 (pre-run removal of verify_*_dump.tsv at runners.py:2150, independent of X14).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort"
+            manifest = self._make_cohort(
+                cdir, n_genomes=2, k=15, core_len=180, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=60, n_plasmids=0, generate_reads=False,
+            )
+            genomes = manifest["genomes"]
+            space = parity.KmerSpace(15)
+            ref0 = parity.count_file(cdir / genomes[0]["fasta"], k=15, min_abundance=1)
+            valid_tsv = "".join(f"{space.decode(km)}\t{cnt}\n" for km, cnt in sorted(ref0.counts.items()))
+
+            # X14: artifact mer_counts.jf is FRESH (passes line 1565), while dump.tsv is OLD -> failed_stale_output.
+            p_jf = runners.build_command_plan("jellyfish", "T1", cdir, root / "w_x14", k=15, cohort_manifest=manifest)
+            jf_out = pathlib.Path(p_jf.artifact_paths[0])
+            jf_out.parent.mkdir(parents=True, exist_ok=True)
+            jf_out.write_bytes(b"\x00JFBIN\x00" * 16)
+            fresh_ns = jf_out.stat().st_mtime_ns
+            old_dump = jf_out.parent / "dump.tsv"
+            old_dump.write_text(valid_tsv, encoding="utf-8")
+            os.utime(old_dump, (946684800, 946684800))
+            st_stale, rep_stale, _ = runners._verify_real_output(
+                p_jf, manifest, cdir, jf_out.stat().st_size, min_mtime_ns=fresh_ns
+            )
+            self.assertEqual(st_stale, "failed_stale_output")
+            self.assertFalse(rep_stale["ok"])
+            self.assertIn("stale dump older than step start", rep_stale["reason"])
+
+            # X09: pre-existing future-mtime verify_*_dump.tsv files MUST be deleted before running the step,
+            # so a no-op kmc_tools cannot pass using an old dump even if its mtime is newer than step_start_ns.
+            bin_dir = root / "x09_bins"
+            kmc_stub = _write_exec_script(
+                bin_dir / "kmc",
+                """import pathlib, sys
+args = sys.argv[1:]
+if len(args) >= 2:
+    pref = pathlib.Path(args[-2])
+    pref.parent.mkdir(parents=True, exist_ok=True)
+    pathlib.Path(str(pref) + '.kmc_pre').write_bytes(b'\\x00KMCPRE\\x00' * 8)
+    pathlib.Path(str(pref) + '.kmc_suf').write_bytes(b'\\x00KMCSUF\\x00' * 8)
+""",
+            )
+            _write_exec_script(bin_dir / "kmc_tools", "import sys\nsys.exit(0)\n")
+            p_kmc = runners.build_command_plan(
+                "kmc3", "T1", cdir, root / "w_x09", k=15, binary_override=str(kmc_stub), cohort_manifest=manifest
+            )
+            wdir = pathlib.Path(p_kmc.work_dir)
+            wdir.mkdir(parents=True, exist_ok=True)
+            future_t = time.time() + 3600
+            stale_dumps = [
+                wdir / "verify_jellyfish_dump.tsv",
+                wdir / "verify_kmc_dump.tsv",
+                wdir / "verify_fastk_dump.tsv",
+            ]
+            for dp in stale_dumps:
+                dp.write_text(valid_tsv, encoding="utf-8")
+                os.utime(dp, (future_t, future_t))
+
+            old_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = f"{bin_dir}{os.pathsep}{old_path}"
+            try:
+                rec_x09 = runners.execute_case(p_kmc, manifest, cdir, mode="real", skip_missing=False)
+            finally:
+                os.environ["PATH"] = old_path
+
+            self.assertEqual(rec_x09["status"], "unchecked")
+            for dp in stale_dumps:
+                self.assertFalse(dp.exists(), f"{dp.name} was not deleted before running")
+
+    def test_grm_pre_run_cleanup_removes_stale_counted_ksets_matrix_and_unitigs(self):
+        # Covers N36, N37, N38, N39, N41: pre-run removal of stale grm files in staged grm_data and T4 unitigs.
+        # Uses future mtimes on stale outputs so the mtime guard at line 1564 cannot mask a missing deletion.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort"
+            manifest = self._make_cohort(
+                cdir, n_genomes=4, k=31, core_len=360, n_core_contigs=2,
+                n_accessory_genes=2, accessory_len=120, n_plasmids=1, plasmid_len=160,
+                generate_reads=False,
+            )
+            full_grm = _write_exec_script(
+                root / "bins" / "full_grm",
+                f"""import json, pathlib, struct, sys
+sys.path.insert(0, {str(common.SCRIPT_DIR)!r})
+import parity
+args = sys.argv[1:]
+data_dir = pathlib.Path(args[args.index('--data') + 1])
+sp = args[args.index('--species') + 1]
+sp_dir = data_dir / 'species' / sp
+gids = [ln.strip() for ln in (sp_dir / 'genomes.txt').read_text(encoding='utf-8').splitlines() if ln.strip()]
+
+def write_mat(mdir, ref_mat, names):
+    mdir.mkdir(parents=True, exist_ok=True)
+    sp_k = parity.KmerSpace(ref_mat.k)
+    words = (len(names) + 63) // 64
+    p2i = {{m: i for i, m in enumerate(ref_mat.pattern_masks)}}
+    by_p = [[] for _ in ref_mat.pattern_masks]
+    for km, m in ref_mat.kmer_to_mask.items():
+        by_p[p2i[m]].append(sp_k.mix(km))
+    for lst in by_p:
+        lst.sort()
+    pb, sb, ob, kb = bytearray(), bytearray(), bytearray(), bytearray()
+    off = 0
+    for pid, m in enumerate(ref_mat.pattern_masks):
+        for wi in range(words):
+            pb.extend(struct.pack('<Q', (m >> (64 * wi)) & parity.MASK64))
+        sb.extend(struct.pack('<I', m.bit_count()))
+        ob.extend(struct.pack('<Q', off))
+        for mv in by_p[pid]:
+            kb.extend(struct.pack('<Q', mv))
+        off += len(by_p[pid])
+    ob.extend(struct.pack('<Q', off))
+    (mdir / 'patterns.bin').write_bytes(pb)
+    (mdir / 'support.bin').write_bytes(sb)
+    (mdir / 'kmer_offsets.bin').write_bytes(ob)
+    (mdir / 'kmers.bin').write_bytes(kb)
+    (mdir / 'matrix.json').write_text(json.dumps({{
+        'k': ref_mat.k, 'genomes': list(names), 'min_support': ref_mat.min_support,
+        'n_patterns': ref_mat.n_patterns, 'kmers_distinct': ref_mat.kmers_distinct,
+        'kmers_kept': ref_mat.kmers_kept, 'kmers_rare': ref_mat.kmers_rare,
+        'kmers_core': ref_mat.kmers_core, 'kset_digests': [],
+    }}), encoding='utf-8')
+
+if 'count' in args:
+    k = int(args[args.index('--k') + 1])
+    space = parity.KmerSpace(k)
+    kdir = sp_dir / 'ksets'
+    kdir.mkdir(parents=True, exist_ok=True)
+    for gid in gids:
+        res = parity.count_file(data_dir / 'fasta' / f'{{gid}}.fna.gz', k=k, min_abundance=1)
+        parity.write_kset(kdir / f'{{gid}}.kset', gid, space, res.mixed_sorted)
+        (kdir / f'{{gid}}.json').write_text(
+            json.dumps({{'genome_id': gid, 'n_kmers': res.distinct_kept, 'kset_digest': res.fnv1a64_digest}}),
+            encoding='utf-8',
+        )
+    (sp_dir / 'counted.json').write_text(json.dumps({{'k': k}}), encoding='utf-8')
+elif 'matrix' in args:
+    ms = int(args[args.index('--min-support') + 1])
+    k = 31
+    sets = [set(parity.count_file(data_dir / 'fasta' / f'{{gid}}.fna.gz', k=k, min_abundance=1).counts) for gid in gids]
+    write_mat(sp_dir / 'matrix', parity.build_reference_matrix(sets, k=k, min_support=ms), gids)
+elif 'exp-input-build' in args:
+    out_dir = pathlib.Path(args[args.index('--out') + 1])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    space = parity.KmerSpace(31)
+    sets = [set(parity.count_file(data_dir / 'fasta' / f'{{gid}}.fna.gz', k=31, min_abundance=1).counts) for gid in gids]
+    union_k = set().union(*sets)
+    ordered_u = sorted(parity.compact_unitigs(union_k, k=31), key=lambda u: min(space.mix(km) for km in u))
+    k2u = {{km: uid for uid, u in enumerate(ordered_u) for km in u}}
+    u_sizes = [len(u) for u in ordered_u]
+    held_sets, rows, th, tp = [], ['genome\\tunitigs_held\\tunitigs_in_part\\tkmers_without_unitig'], 0, 0
+    for gid, gs in zip(gids, sets):
+        cnts = {{}}
+        for km in gs:
+            cnts[k2u[km]] = cnts.get(k2u[km], 0) + 1
+        held = {{uid for uid, c in cnts.items() if c == u_sizes[uid]}}
+        part = sum(1 for uid, c in cnts.items() if c != u_sizes[uid])
+        held_sets.append(held)
+        th += len(held)
+        tp += part
+        rows.append(f'{{gid}}\\t{{len(held)}}\\t{{part}}\\t0')
+    write_mat(out_dir / 'matrix', parity.build_reference_matrix(held_sets, k=16, min_support=2), gids)
+    (out_dir / 'genomes.tsv').write_text('\\n'.join(rows) + '\\n', encoding='utf-8')
+    (out_dir / 'build.json').write_text(json.dumps({{
+        'kind': 'unitigs', 'graph_kmers': len(union_k), 'unitigs': len(ordered_u),
+        'pairs_held': th, 'pairs_in_part': tp, 'kmers_without_unitig': 0,
+    }}), encoding='utf-8')
+""",
+            )
+            noop_grm = _write_exec_script(root / "bins" / "noop_grm", "import sys\nsys.exit(0)\n")
+            future_t = time.time() + 3600
+
+            def _touch_future(target: pathlib.Path) -> None:
+                if target.is_file():
+                    os.utime(target, (future_t, future_t))
+                elif target.is_dir():
+                    for p in target.rglob("*"):
+                        if p.is_file():
+                            os.utime(p, (future_t, future_t))
+
+            run_dir = root / "run_stale_grm"
+
+            # N36 + N37: T1 removes stale counted.json and stale ksets/ before running.
+            p1_ok = runners.build_command_plan("grm", "T1", cdir, run_dir, k=31, binary_override=str(full_grm), cohort_manifest=manifest)
+            self.assertEqual(runners.execute_case(p1_ok, manifest, cdir, mode="real", skip_missing=False)["status"], "ok")
+            sp1 = pathlib.Path(p1_ok.grm_data_dir) / "species" / p1_ok.species_slug
+            self.assertTrue((sp1 / "counted.json").is_file())
+            self.assertTrue((sp1 / "ksets").is_dir())
+            _touch_future(sp1 / "counted.json")
+            _touch_future(sp1 / "ksets")
+            p1_noop = runners.build_command_plan("grm", "T1", cdir, run_dir, k=31, binary_override=str(noop_grm), cohort_manifest=manifest)
+            rec1_noop = runners.execute_case(p1_noop, manifest, cdir, mode="real", skip_missing=False)
+            self.assertEqual(rec1_noop["status"], "failed_empty_output")
+            self.assertFalse((sp1 / "counted.json").exists())
+            self.assertFalse((sp1 / "ksets").exists())
+
+            # N36 + N38: T3 default removes stale matrix/, ksets/, and counted.json before running.
+            p3_ok = runners.build_command_plan("grm", "T3", cdir, run_dir, k=31, binary_override=str(full_grm), cohort_manifest=manifest)
+            self.assertEqual(runners.execute_case(p3_ok, manifest, cdir, mode="real", skip_missing=False)["status"], "ok")
+            sp3 = pathlib.Path(p3_ok.grm_data_dir) / "species" / p3_ok.species_slug
+            _touch_future(sp3 / "counted.json")
+            _touch_future(sp3 / "ksets")
+            _touch_future(sp3 / "matrix")
+            p3_noop = runners.build_command_plan("grm", "T3", cdir, run_dir, k=31, binary_override=str(noop_grm), cohort_manifest=manifest)
+            rec3_noop = runners.execute_case(p3_noop, manifest, cdir, mode="real", skip_missing=False)
+            self.assertEqual(rec3_noop["status"], "failed_empty_output")
+            self.assertFalse((sp3 / "matrix").exists())
+            self.assertFalse((sp3 / "ksets").exists())
+            self.assertFalse((sp3 / "counted.json").exists())
+
+            # N36 + N38 + N39: T3 disk-sparse-256 removes stale ksets/, matrix/, and counted.json before running.
+            p3ds_ok = runners.build_command_plan(
+                "grm", "T3", cdir, run_dir, k=31, variant="disk-sparse-256", binary_override=str(full_grm), cohort_manifest=manifest
+            )
+            self.assertEqual(runners.execute_case(p3ds_ok, manifest, cdir, mode="real", skip_missing=False)["status"], "ok")
+            sp3ds = pathlib.Path(p3ds_ok.grm_data_dir) / "species" / p3ds_ok.species_slug
+            (sp3ds / "ksets").mkdir(parents=True, exist_ok=True)
+            (sp3ds / "ksets" / "stale.kset").write_bytes(b"STALE")
+            (sp3ds / "counted.json").write_text('{"k": 31}', encoding="utf-8")
+            _touch_future(sp3ds / "ksets")
+            _touch_future(sp3ds / "matrix")
+            _touch_future(sp3ds / "counted.json")
+            p3ds_noop = runners.build_command_plan(
+                "grm", "T3", cdir, run_dir, k=31, variant="disk-sparse-256", binary_override=str(noop_grm), cohort_manifest=manifest
+            )
+            rec3ds_noop = runners.execute_case(p3ds_noop, manifest, cdir, mode="real", skip_missing=False)
+            self.assertEqual(rec3ds_noop["status"], "failed_empty_output")
+            self.assertFalse((sp3ds / "ksets").exists())
+            self.assertFalse((sp3ds / "matrix").exists())
+            self.assertFalse((sp3ds / "counted.json").exists())
+
+            # N41: T4 removes stale unitig output directory (tested both end-to-end AND directly on
+            # _prepare_grm_prerequisites so execute_case's out_dir rmtree cannot mask a fault at line 2030).
+            p4_ok = runners.build_command_plan("grm", "T4", cdir, run_dir, k=31, binary_override=str(full_grm), cohort_manifest=manifest)
+            rec4_ok = runners.execute_case(p4_ok, manifest, cdir, mode="real", skip_missing=False)
+            self.assertEqual(rec4_ok["status"], "not_comparable")
+            self.assertTrue(rec4_ok["parity"]["ok"])
+            out_unitigs = pathlib.Path(p4_ok.artifact_paths[0])
+            self.assertTrue(out_unitigs.is_dir())
+            _touch_future(out_unitigs)
+            # Direct call to _prepare_grm_prerequisites MUST delete out_unitigs on its own (kills N41).
+            runners._prepare_grm_prerequisites(p4_ok, manifest, cdir)
+            self.assertFalse(out_unitigs.exists())
+            # Second end-to-end run with noop_grm also yields failed_empty_output.
+            out_unitigs.mkdir(parents=True, exist_ok=True)
+            (out_unitigs / "build.json").write_text('{"kind":"unitigs"}', encoding="utf-8")
+            _touch_future(out_unitigs)
+            p4_noop = runners.build_command_plan("grm", "T4", cdir, run_dir, k=31, binary_override=str(noop_grm), cohort_manifest=manifest)
+            rec4_noop = runners.execute_case(p4_noop, manifest, cdir, mode="real", skip_missing=False)
+            self.assertEqual(rec4_noop["status"], "failed_empty_output")
+            self.assertFalse(out_unitigs.exists())
+
+    def test_hygiene_scans_direct_relativize_stderr_tsv_markdown_and_cli_cohort_ids(self):
+        # Covers N69, N92, X17, X18, X19, X43, X44 directly without outer scans masking inner faults.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort_hyg"
+            rdir = root / "work_hyg"
+
+            # X18: _relativize_text scrubs cohort genome IDs directly.
+            gid_custom = f"cohid_{9900001}"
+            rel_id = runners._relativize_text(
+                f"corrupt file {cdir}/assemblies/{gid_custom}.fna for {gid_custom}",
+                cdir,
+                rdir,
+                genome_ids=[gid_custom],
+            )
+            self.assertNotIn(gid_custom, rel_id)
+            self.assertIn("<genome_0>", rel_id)
+
+            # X19: _relativize_text scrubs private /home/<user> paths unrelated to cohort_dir/run_dir.
+            other_home = "/" + "home" + "/" + "zed" + "/other/input.fna"
+            rel_home = runners._relativize_text(f"cannot open {other_home}", cdir, rdir)
+            self.assertNotIn("zed", rel_home)
+            self.assertIn("<path>/other/input.fna", rel_home)
+
+            # X17: _sanitize_stderr_tail redacts a tail that still fails scan_for_leaks after relativization.
+            raw_acc = "".join(("GCA", "_", str(900000321), ".1"))
+            raw_syn = f"{9999907}.{12345}"
+            redacted = runners._sanitize_stderr_tail(
+                f"worker failed on {raw_syn} and {raw_acc}",
+                cdir,
+                rdir,
+            )
+            self.assertEqual(redacted, "[stderr tail redacted by hygiene scan]")
+
+            # N69: write_bench_outputs's summary.tsv scan catches a TSV-only leak that passes scan_json_for_leaks.
+            # A half-integer float has a 1-decimal str() in JSON but formats to 6 decimals in summary.tsv.
+            base_row = {
+                "workload": "T1", "tool": "grm", "variant": "default", "k": 15, "min_abundance": 1,
+                "threads": 4, "mem_gb": 8, "cohort_genomes": 2, "mode": "real", "comparable": True,
+                "synthetic_placeholder": False, "provenance": {"binary_sha256": "a" * 64},
+                "commands": [["grm"]], "status": "ok",
+                "timing": {
+                    "wall_seconds": float(f"{9999901}.{5}"),
+                    "user_seconds": 1.0,
+                    "sys_seconds": 0.1,
+                    "max_rss_kb": 4096,
+                    "exit_status": 0,
+                },
+                "disk": {"peak_temp_bytes": 100, "final_artifact_bytes": 1000, "peak_total_bytes": 1100, "kmers_counted": 100, "bytes_per_kmer": 10.0},
+                "parity": {"ok": True, "checked": True, "self_check": False},
+                "self_check_ok": None, "stderr_tail": None, "notes": "ok",
+            }
+            tsv_only_id = f"{9999901}.{'5' + '0' * 5}"
+            tsv_report = {"format": runners.BENCH_FORMAT, "cohort_summary": {}, "results": [base_row]}
+            self.assertEqual(runners.scan_json_for_leaks(tsv_report, forbidden_ids={tsv_only_id}), [])
+            with self.assertRaisesRegex(ValueError, "summary.tsv failed hygiene scan"):
+                runners.write_bench_outputs(
+                    root / "out_n69",
+                    tsv_report,
+                    strict_hygiene=True,
+                    forbidden_ids={tsv_only_id},
+                )
+
+            # N92: cli.py summarize's markdown scan catches a markdown-only leak that passes scan_tsv_for_leaks.
+            # Four pipes in variant shift the numeric wall cell into the non-numeric Parity column in Markdown only.
+            md_only_row = {
+                **base_row,
+                "variant": "v|1|2|3|4",
+                "timing": {**base_row["timing"], "wall_seconds": float(f"{9999901}.{123}")},
+            }
+            md_tsv = runners.render_summary_tsv([md_only_row], include_mock=False, include_not_comparable=False, include_non_ok=False)
+            self.assertEqual(runners.scan_tsv_for_leaks(md_tsv), [])
+            md_json = root / "md_only_bench.json"
+            md_json.write_text(
+                json.dumps({"format": runners.BENCH_FORMAT, "cohort_summary": {}, "results": [md_only_row]}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "summary md failed hygiene scan"):
+                cli.main(["summarize", "--inputs", str(md_json)])
+
+            # X43: cli.py run passes the cohort's custom non-regex IDs to build_bench_report (cli.py:222)
+            # AND write_bench_outputs (cli.py:228).
+            (cdir / "assemblies").mkdir(parents=True)
+            rng = synthetic.DeterministicRng(919)
+            s0, s1 = rng.random_dna(100), rng.random_dna(100)
+            cid0 = f"cohid_{9900001}"
+            cid1 = f"cohid_{9900002}"
+            (cdir / "assemblies" / f"{cid0}.fna").write_text(f">c0\n{s0}\n", encoding="ascii")
+            (cdir / "assemblies" / f"{cid1}.fna").write_text(f">c1\n{s1}\n", encoding="ascii")
+            manifest_x43 = {
+                "format": synthetic.COHORT_FORMAT,
+                "spec": {"seed": 1, "n_genomes": 2, "k": 15, "min_support": 2, "core_len": 100, "n_plasmids": 0, "generate_reads": False, "read_coverage": 0, "error_rate": 0},
+                "cohort_truth": {"assembly_matrix": {"kmers_kept": 0}},
+                "genomes": [
+                    {"genome": cid0, "fasta": f"assemblies/{cid0}.fna", "assembly_truth": {"distinct_kmers_min1": 86}},
+                    {"genome": cid1, "fasta": f"assemblies/{cid1}.fna", "assembly_truth": {"distinct_kmers_min1": 86}},
+                ],
+            }
+            (cdir / "manifest.json").write_text(json.dumps(manifest_x43), encoding="utf-8")
+
+            seen_build_fids = []
+            seen_write_fids = []
+            orig_build = cli.runners.build_bench_report
+            orig_write = cli.runners.write_bench_outputs
+
+            def _spy_build(*a, **kw):
+                seen_build_fids.append(kw.get("forbidden_ids"))
+                return orig_build(*a, **kw)
+
+            def _spy_write(*a, **kw):
+                seen_write_fids.append(kw.get("forbidden_ids"))
+                return orig_write(*a, **kw)
+
+            cli.runners.build_bench_report = _spy_build
+            cli.runners.write_bench_outputs = _spy_write
+            try:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc_x43 = cli.main([
+                        "run", "--cohort-dir", str(cdir), "--out-dir", str(root / "out_x43"),
+                        "--workloads", "T1", "--tools", "kmc3", "--k", "15", "--dry-run",
+                    ])
+            finally:
+                cli.runners.build_bench_report = orig_build
+                cli.runners.write_bench_outputs = orig_write
+
+            self.assertEqual(rc_x43, 0)
+            self.assertEqual(seen_build_fids, [[cid0, cid1]])
+            self.assertEqual(seen_write_fids, [[cid0, cid1]])
+
+            # X44 (end-to-end without spies): a cohort genome ID matching TSV's 6-decimal formatted bytes_per_kmer
+            # (not JSON's 1-decimal str() and not bvbrc_id_shape) is caught ONLY because cli.py:228
+            # passes forbidden_ids=cohort_ids to write_bench_outputs.
+            cdir_x44 = root / "cohort_x44"
+            (cdir_x44 / "assemblies").mkdir(parents=True)
+            bpk_id = f"{5}.{'0' * 6}"
+            (cdir_x44 / "assemblies" / "g0.fna").write_text(f">c0\n{s0}\n", encoding="ascii")
+            (cdir_x44 / "assemblies" / "g1.fna").write_text(f">c1\n{s1}\n", encoding="ascii")
+            manifest_x44 = {
+                "format": synthetic.COHORT_FORMAT,
+                "spec": {"seed": 1, "n_genomes": 2, "k": 15, "min_support": 2, "core_len": 100, "n_plasmids": 0, "generate_reads": False, "read_coverage": 0, "error_rate": 0},
+                "cohort_truth": {"assembly_matrix": {"kmers_kept": 0}},
+                "genomes": [
+                    {"genome": bpk_id, "fasta": "assemblies/g0.fna", "assembly_truth": {"distinct_kmers_min1": 86}},
+                    {"genome": cid1, "fasta": "assemblies/g1.fna", "assembly_truth": {"distinct_kmers_min1": 86}},
+                ],
+            }
+            (cdir_x44 / "manifest.json").write_text(json.dumps(manifest_x44), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "summary.tsv failed hygiene scan: known_genome_id"):
+                cli.main([
+                    "run", "--cohort-dir", str(cdir_x44), "--out-dir", str(root / "out_x44"),
+                    "--workloads", "T1", "--tools", "kmc3", "--k", "15", "--mock",
+                ])
+
+    def test_execute_case_catches_non_oserror_read_errors_from_verify_real_output(self):
+        # Covers X49: execute_case catches _READ_ERRORS (including zlib.error and EOFError, neither of which
+        # is an OSError) escaping _verify_real_output, failing ONLY that case instead of crashing the run.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            rng = synthetic.DeterministicRng(929)
+            seq = rng.random_dna(1600)
+            good_gz = gzip.compress(f">c0\n{seq}\n".encode("ascii"))
+            # Case 1: corrupted deflate body raises zlib.error (not OSError).
+            corrupt_deflate = bytearray(good_gz)
+            for idx in range(12, min(20, len(corrupt_deflate) - 8)):
+                corrupt_deflate[idx] ^= 0xFF
+            # Case 2: truncated gzip stream raises EOFError (not OSError).
+            truncated_gz = good_gz[:-4]
+
+            space = parity.KmerSpace(15)
+            valid_dump = f"{space.decode(0)}\t1\n"
+            jf_stub = _write_exec_script(
+                root / "bins" / "jf_ok",
+                f"""import pathlib, sys
+args = sys.argv[1:]
+if '-o' in args:
+    jf = pathlib.Path(args[args.index('-o') + 1])
+    jf.parent.mkdir(parents=True, exist_ok=True)
+    jf.write_bytes(b'\\x00JF\\x00')
+    (jf.parent / 'dump.tsv').write_text({valid_dump!r}, encoding='ascii')
+""",
+            )
+
+            for tag, payload, want_exc in (
+                ("zlib_err", bytes(corrupt_deflate), zlib.error),
+                ("eof_err", truncated_gz, EOFError),
+            ):
+                with self.subTest(case=tag):
+                    cdir = root / f"cohort_{tag}"
+                    (cdir / "assemblies").mkdir(parents=True)
+                    gz_path = cdir / "assemblies" / "g0.fna.gz"
+                    gz_path.write_bytes(payload)
+                    # Confirm the payload really raises a non-OSError read error inside parity.count_file.
+                    with self.assertRaises(want_exc) as ctx:
+                        parity.count_file(gz_path, k=15, min_abundance=1)
+                    self.assertNotIsInstance(ctx.exception, OSError)
+
+                    manifest = {
+                        "format": synthetic.COHORT_FORMAT,
+                        "spec": {"seed": 1, "n_genomes": 1, "k": 15, "min_support": 2, "core_len": 1600, "n_plasmids": 0, "generate_reads": False, "read_coverage": 0, "error_rate": 0},
+                        "cohort_truth": {},
+                        "genomes": [
+                            {"genome": "syn_g0000", "fasta": "assemblies/g0.fna.gz", "assembly_truth": {"distinct_kmers_min1": 100}},
+                        ],
+                    }
+                    p = runners.build_command_plan(
+                        "jellyfish", "T1", cdir, root / f"w_{tag}", k=15, binary_override=str(jf_stub), cohort_manifest=manifest
+                    )
+                    rec = runners.execute_case(p, manifest, cdir, mode="real", skip_missing=False)
+                    self.assertEqual(rec["status"], "parity_failed")
+                    self.assertEqual(rec["parity"]["kind"], "read_error")
+                    self.assertFalse(rec["parity"]["ok"])
+                    self.assertIn("unreadable tool output", rec["parity"]["reason"])
 
 
 if __name__ == "__main__":

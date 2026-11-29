@@ -354,6 +354,16 @@ class ParityReferenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not match count and range"):
                 parity.read_kset(bad_rng)
 
+            # Corrupt varint gap overflowing k=6 12-bit mask in final bucket 1023 must be rejected (R1).
+            top6 = root / "top6.kset"
+            parity.write_kset(top6, "g", space6, [space6.mask - 2])
+            raw_ov = bytearray(top6.read_bytes())
+            raw_ov[-1] = 4  # bucket 1023 floor (4092) + 4 = 4096 > mask (4095)
+            bad_ov = root / "bad_mask_overflow.kset"
+            bad_ov.write_bytes(raw_ov)
+            with self.assertRaisesRegex(ValueError, "overflows k=6 mask"):
+                parity.read_kset(bad_ov)
+
             # Backward bucket offsets (end < start) and count > slice len must be rejected (catches F14).
             # Start from valid6 (1 k-mer in bucket 0, 1 varint byte = 0x01).
             # Set bucket 0: [0,1] count=1; bucket 1: [1,0] count=0 (end < start!); bucket 2: [0,1] count=1;
@@ -434,9 +444,24 @@ class ParityReferenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unreadable sidecar json"):
                 parity.read_kset(kset_path)
 
-            # Without a sidecar file, read_kset still succeeds cleanly.
+            # X07: valid JSON sidecar that is not an object (list [] or scalar) -> rejected, never ignored.
+            sidecar_path.write_text("[]", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "malformed sidecar json"):
+                parity.read_kset(kset_path)
+            sidecar_path.write_text("123", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "malformed sidecar json"):
+                parity.read_kset(kset_path, require_sidecar=True)
+
+            # R3: empty JSON object without kset_digest is rejected when require_sidecar=True.
+            sidecar_path.write_text("{}", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "missing kset_digest"):
+                parity.read_kset(kset_path, require_sidecar=True)
+
+            # Without a sidecar file, default read_kset succeeds, while require_sidecar=True rejects (R3).
             sidecar_path.unlink()
             self.assertEqual(parity.read_kset(kset_path).digest, good_digest)
+            with self.assertRaisesRegex(ValueError, "missing sidecar json"):
+                parity.read_kset(kset_path, require_sidecar=True)
 
     def test_external_dump_parsers_tsv_fasta_and_sum_both_strands(self):
         # Verifies TSV and FASTA dump parsing AND summing counts across reverse-complement strands (catches F18).
@@ -685,6 +710,15 @@ class ParityReferenceTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "duplicate k-mer in kmers.bin"):
                 parity.read_grm_matrix(d_dup)
 
+            # R1: stored u64 in kmers.bin with bit 63 or bit 62 set (above k=31 62-bit mask) -> ValueError.
+            for bit in (62, 63):
+                d_hi = _fresh_dir(f"high_bit_{bit}")
+                kms_hi = list(struct.unpack(f"<{ref.kmers_kept}Q", (d_hi / "kmers.bin").read_bytes()))
+                kms_hi[0] |= 1 << bit
+                (d_hi / "kmers.bin").write_bytes(struct.pack(f"<{len(kms_hi)}Q", *kms_hi))
+                with self.assertRaisesRegex(ValueError, "exceeds k=31 mask"):
+                    parity.read_grm_matrix(d_hi)
+
     def test_golden_grm_unitigs_k31_and_snp_equality(self):
         golden = _load_golden()
         ufx = golden["unitig_fixture"]
@@ -774,16 +808,29 @@ class ParityReferenceTests(unittest.TestCase):
             self.assertFalse(rep_bad_tsv.genomes_tsv_ok)
             (bdir / "genomes.tsv").write_text("\n".join(tsv_lines) + "\n", encoding="utf-8")
 
-            # N86: unitig matrix with k != 16 -> fail with matrix_ok=False.
-            mjson_path = bdir / "matrix" / "matrix.json"
-            orig_mjson = mjson_path.read_text(encoding="utf-8")
-            m_bad_k = json.loads(orig_mjson)
-            m_bad_k["k"] = 15
-            mjson_path.write_text(json.dumps(m_bad_k), encoding="utf-8")
-            rep_bad_k = parity.verify_grm_unitig_build(bdir, sets, gids, k=31)
-            self.assertFalse(rep_bad_k.ok)
-            self.assertFalse(rep_bad_k.matrix_ok)
-            mjson_path.write_text(orig_mjson, encoding="utf-8")
+            # N86: unitig matrix genuinely built at k != 16 (e.g. k=15 or k=31) has identical unmixed
+            # unitig IDs (rep.matrix.ok is True), so ONLY the obs_mat.k == 16 check rejects it.
+            for bad_k in (15, 31):
+                bdir_bk = root / f"grm_unitigs_k{bad_k}"
+                u_mat_bk = parity.build_reference_matrix(held_sets, k=bad_k, min_support=2)
+                _write_synthetic_grm_matrix(bdir_bk / "matrix", u_mat_bk, gids)
+                (bdir_bk / "genomes.tsv").write_text("\n".join(tsv_lines) + "\n", encoding="utf-8")
+                (bdir_bk / "build.json").write_text(json.dumps(good_build), encoding="utf-8")
+                rep_bad_k = parity.verify_grm_unitig_build(bdir_bk, sets, gids, k=31)
+                self.assertTrue(rep_bad_k.matrix.ok, f"bad_k={bad_k}")
+                self.assertFalse(rep_bad_k.matrix_ok, f"bad_k={bad_k}")
+                self.assertFalse(rep_bad_k.ok, f"bad_k={bad_k}")
+
+            # R1: unitig matrix/kmers.bin with a high bit set above k=16 32-bit mask -> ValueError.
+            km_path = bdir / "matrix" / "kmers.bin"
+            orig_ukm = km_path.read_bytes()
+            for bit in (32, 63):
+                ukms = list(struct.unpack(f"<{u_mat.kmers_kept}Q", orig_ukm))
+                ukms[0] |= 1 << bit
+                km_path.write_bytes(struct.pack(f"<{len(ukms)}Q", *ukms))
+                with self.assertRaisesRegex(ValueError, "exceeds k=16 mask"):
+                    parity.verify_grm_unitig_build(bdir, sets, gids, k=31)
+            km_path.write_bytes(orig_ukm)
 
             # N88: unitig matrix with flipped pattern mask (metadata and support unchanged) -> fail with matrix_ok=False.
             pat_path = bdir / "matrix" / "patterns.bin"

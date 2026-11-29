@@ -1608,7 +1608,7 @@ def _verify_real_output(
                         None,
                     )
                 try:
-                    kset = parity.read_kset(kset_path)
+                    kset = parity.read_kset(kset_path, require_sidecar=True)
                 except _READ_ERRORS as exc:
                     return (
                         "parity_failed",
@@ -2168,6 +2168,7 @@ def execute_case(
     peak_rss = 0
     last_exit = 0
     last_stderr = ""
+    time_parse_error: Optional[str] = None
     try:
         for step in plan.steps:
             time_file = work_dir / "step.time"
@@ -2183,7 +2184,11 @@ def execute_case(
             last_exit = proc.returncode
             last_stderr = proc.stderr or ""
             if time_file.exists():
-                tm = parse_gnu_time_v(time_file.read_text(encoding="utf-8", errors="replace"))
+                try:
+                    tm = parse_gnu_time_v(time_file.read_text(encoding="utf-8", errors="replace"))
+                except _READ_ERRORS as exc:
+                    time_parse_error = str(exc)
+                    break
                 total_wall += tm.wall_seconds
                 total_user += tm.user_seconds
                 total_sys += tm.sys_seconds
@@ -2194,6 +2199,45 @@ def execute_case(
         sampler.stop()
 
     final_bytes = directory_bytes([pathlib.Path(a) for a in plan.artifact_paths])
+    extra_work: List[pathlib.Path] = [work_dir]
+    if plan.grm_data_dir is not None:
+        extra_work.append(pathlib.Path(plan.grm_data_dir).resolve())
+
+    if time_parse_error is not None:
+        disk = compute_disk_metrics(
+            peak_temp_bytes=sampler.peak_temp_bytes,
+            final_artifact_bytes=final_bytes,
+            kmers_counted=ref_kmers,
+            peak_total_bytes=sampler.peak_total_bytes,
+        )
+        rel_exc = _relativize_text(
+            time_parse_error,
+            cohort_abs,
+            run_parent,
+            extra_work_dirs=extra_work,
+            genome_ids=genome_ids,
+        )
+        if scan_for_leaks(rel_exc, forbidden_ids=genome_ids, check_bvbrc_shape=True):
+            rel_exc = "[time parse error redacted by hygiene scan]"
+        base_record["disk"] = asdict(disk)
+        base_record["stderr_tail"] = _sanitize_stderr_tail(
+            last_stderr,
+            cohort_abs,
+            run_parent,
+            extra_work_dirs=extra_work,
+            genome_ids=genome_ids,
+        )
+        base_record["parity"] = {
+            "kind": "time_parse_error",
+            "check_type": "real_tool_output",
+            "self_check": False,
+            "ok": False,
+            "checked": True,
+            "reason": f"corrupt step.time: {rel_exc}",
+        }
+        base_record["status"] = "failed_time_parse"
+        return base_record
+
     base_record["timing"] = asdict(
         TimeMetrics(
             wall_seconds=round(total_wall, 6),
@@ -2203,10 +2247,6 @@ def execute_case(
             exit_status=last_exit,
         )
     )
-
-    extra_work: List[pathlib.Path] = [work_dir]
-    if plan.grm_data_dir is not None:
-        extra_work.append(pathlib.Path(plan.grm_data_dir).resolve())
 
     if last_exit != 0:
         disk = compute_disk_metrics(

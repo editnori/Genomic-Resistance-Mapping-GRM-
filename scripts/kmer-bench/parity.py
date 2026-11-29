@@ -288,13 +288,20 @@ def write_kset(path: pathlib.Path, name: str, space: KmerSpace, sorted_mixed: Se
     return len(out)
 
 
-def read_kset(path: pathlib.Path, *, check_sidecar: bool = True) -> KsetData:
+def read_kset(
+    path: pathlib.Path,
+    *,
+    check_sidecar: bool = True,
+    require_sidecar: bool = False,
+) -> KsetData:
     """Reads and validates a GRM .kset v1 file (src/kset.rs:285-392).
 
     When a sibling `<id>.json` sidecar written by `grm count` exists and
-    `check_sidecar` is True, verifies its `kset_digest` (and `n_kmers` when
-    present) against the parsed values so corrupted `.kset` files read as
-    damaged instead of silently decoding a different k-mer set.
+    `check_sidecar` is True (or `require_sidecar` is True), verifies its
+    `kset_digest` (and `n_kmers` when present) against the parsed values so
+    corrupted `.kset` files read as damaged instead of silently decoding a
+    different k-mer set. When `require_sidecar` is True, a missing sidecar or
+    one lacking `kset_digest` raises ValueError.
     """
     path = pathlib.Path(path)
     raw = path.read_bytes()
@@ -319,6 +326,7 @@ def read_kset(path: pathlib.Path, *, check_sidecar: bool = True) -> KsetData:
     if offsets[0] != 0 or offsets[BUCKETS] != data_len or sum(counts) != n_kmers:
         raise ValueError(f"{path}: inconsistent bucket table")
     bits = 2 * k
+    mask = MASK64 if bits == 64 else (1 << bits) - 1
     values: List[int] = []
     for b in range(BUCKETS):
         start, end = offsets[b], offsets[b + 1]
@@ -332,15 +340,18 @@ def read_kset(path: pathlib.Path, *, check_sidecar: bool = True) -> KsetData:
             if j > 0 and gap == 0:
                 raise ValueError(f"{path}: bucket {b} repeats a k-mer")
             prev += gap
-            if prev > MASK64:
-                raise ValueError(f"{path}: bucket {b} overflows u64")
+            if (prev & ~mask) != 0:
+                raise ValueError(f"{path}: bucket {b} overflows k={k} mask")
             values.append(prev)
         if pos != len(chunk) or (counts[b] > 0 and _bucket_of(prev, bits) != b):
             raise ValueError(f"{path}: bucket {b} does not match count and range")
     digest = kset_digest(values)
-    if check_sidecar and path.suffix == ".kset":
+    if (check_sidecar and path.suffix == ".kset") or require_sidecar:
         sidecar_path = path.with_suffix(".json")
-        if sidecar_path.is_file():
+        if not sidecar_path.is_file():
+            if require_sidecar:
+                raise ValueError(f"{path}: missing sidecar json")
+        else:
             try:
                 sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
             except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -348,7 +359,10 @@ def read_kset(path: pathlib.Path, *, check_sidecar: bool = True) -> KsetData:
             if not isinstance(sidecar, dict):
                 raise ValueError(f"{path}: malformed sidecar json")
             expected_digest = sidecar.get("kset_digest")
-            if expected_digest is not None:
+            if expected_digest is None:
+                if require_sidecar:
+                    raise ValueError(f"{path}: sidecar json missing kset_digest")
+            else:
                 if not isinstance(expected_digest, str) or expected_digest.lower() != digest:
                     raise ValueError(
                         f"{path}: sidecar kset_digest mismatch "
@@ -939,7 +953,12 @@ def read_grm_matrix(matrix_dir: pathlib.Path) -> GrmMatrixData:
         if end < start or end > kmers_kept:
             raise ValueError(f"{matrix_dir}: invalid kmer slice for pattern {p_idx}")
         for idx in range(start, end):
-            canonical = space.unmix(kmers[idx])
+            raw_val = kmers[idx]
+            if (raw_val & ~space.mask) != 0:
+                raise ValueError(
+                    f"{matrix_dir}: kmers.bin value at index {idx} exceeds k={k} mask"
+                )
+            canonical = space.unmix(raw_val)
             if canonical in kmer_to_mask:
                 raise ValueError(f"{matrix_dir}: duplicate k-mer in kmers.bin")
             kmer_to_mask[canonical] = mask
