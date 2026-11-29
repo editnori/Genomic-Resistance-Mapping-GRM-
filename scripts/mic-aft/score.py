@@ -269,10 +269,12 @@ FOLD_SCREEN_FIELDS = tuple(
 # Every free-text field that may pass validation in grm-mic-plan-result-v1:
 # REQUIRED_UNAVAILABLE_KEYS, OPTIONAL_UNAVAILABLE_KEYS, class_check,
 # program_inputs.catalog_version, and screen/base_screen fallback strings.
-# Every other object — including eval_config (and its inner forest/gbt
-# objects), plan, program_inputs, folds, breakpoint, holdout, screen counts,
-# per-arm fold dicts, and tested rows — refuses unknown keys and free text via
-# strict key allowlists and field-type/closed-enum validators.
+# Four additional fields (id, species_slug, antibiotic, and plan.scheme) accept
+# text pinned to their expect.tsv cell (outputs print the expect.tsv cell, not
+# the result field). Every other validated object (eval_config and its inner
+# forest/gbt objects, folds, breakpoint, holdout, screen counts, per-arm fold
+# dicts, and tested rows) refuses unknown keys and free text via strict key
+# allowlists and field-type or closed-enum validators.
 FREE_TEXT_RESULT_PATHS = (
     *REQUIRED_UNAVAILABLE_KEYS,
     *OPTIONAL_UNAVAILABLE_KEYS,
