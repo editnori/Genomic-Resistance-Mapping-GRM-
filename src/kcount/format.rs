@@ -228,6 +228,9 @@ fn compute_file_sha256_excluding_slot(
         pos += take as u64;
     }
 
+    #[cfg(test)]
+    run_during_verify_pass_hook();
+
     let digest = sha.finish();
     let mut out = [0u8; 32];
     out.copy_from_slice(digest.as_ref());
@@ -771,6 +774,36 @@ pub fn decode_bucket_counts(
     Ok(())
 }
 
+/// Validates every pre-encoded key bucket payload by decoding it with the exact
+/// strict decoder used by readers (empty-bucket check, Golomb-Rice parameter
+/// bounds, exact key count, bucket range, strict monotonicity, and zero
+/// trailing bits or bytes).
+fn validate_bucket_key_payloads(
+    k: usize,
+    bucket_counts: &[u32; BUCKETS],
+    key_payloads: &[Vec<u8>],
+) -> Result<()> {
+    ensure!((MIN_K..=MAX_K).contains(&k), "unsupported k {k}");
+    ensure!(
+        key_payloads.len() == BUCKETS,
+        "expected {BUCKETS} bucket payloads"
+    );
+    if k <= MAX_K_U64 {
+        let mut dec: Vec<u64> = Vec::new();
+        for (b, payload) in key_payloads.iter().enumerate() {
+            dec.clear();
+            decode_bucket_keys(k, b, bucket_counts[b], payload, &mut dec)?;
+        }
+    } else {
+        let mut dec: Vec<u128> = Vec::new();
+        for (b, payload) in key_payloads.iter().enumerate() {
+            dec.clear();
+            decode_bucket_keys(k, b, bucket_counts[b], payload, &mut dec)?;
+        }
+    }
+    Ok(())
+}
+
 /// Writes pre-encoded 1,024 bucket payloads as a verified Golomb-Rice
 /// sorted-key table (`GRMKGR1\0`) atomically via `<path>.part` and rename.
 pub fn write_gr_kset_from_buckets(
@@ -781,11 +814,7 @@ pub fn write_gr_kset_from_buckets(
     bucket_counts: &[u32; BUCKETS],
     bucket_payloads: &[Vec<u8>],
 ) -> Result<()> {
-    ensure!((MIN_K..=MAX_K).contains(&k), "unsupported k {k}");
-    ensure!(
-        bucket_payloads.len() == BUCKETS,
-        "expected {BUCKETS} bucket payloads"
-    );
+    validate_bucket_key_payloads(k, bucket_counts, bucket_payloads)?;
     let name_len = u32::try_from(name.len()).context("sample name exceeds u32 length")?;
     let n_kmers = bucket_counts
         .iter()
@@ -977,6 +1006,7 @@ pub fn write_ktab_from_buckets(
             meta.max_count_observed
         );
     }
+    validate_bucket_key_payloads(meta.k, bucket_counts, key_payloads)?;
 
     let key_width: u8 = if meta.k <= MAX_K_U64 { 8 } else { 16 };
     let mut flags: u8 = 0;
@@ -1371,21 +1401,29 @@ impl GrKsetReader {
     }
 
     /// Recomputes the SHA-256 digest over header metadata, bucket tables, and
-    /// payload bytes and ensures the file length, on-disk digest slot, and
-    /// recomputed digest match the values verified on open.
+    /// payload bytes and ensures the file length (checked before and after the
+    /// digest pass), on-disk digest slot, and recomputed digest match the
+    /// values verified on open.
     pub fn verify_integrity(&self) -> Result<[u8; 32]> {
-        let cur_len = self.file.metadata()?.len();
+        let pre_len = self.file.metadata()?.len();
         ensure!(
-            cur_len == self.file_len,
-            "GRMKGR1 SHA-256 integrity check failed: file length changed ({} -> {cur_len})",
+            pre_len == self.file_len,
+            "GRMKGR1 SHA-256 integrity check failed: file length changed ({} -> {pre_len})",
             self.file_len
         );
-        let (got, disk_slot) = compute_file_sha256_excluding_slot(
+        let pass_res = compute_file_sha256_excluding_slot(
             &self.file,
             self.file_len,
             GRK_DIGEST_START,
             GRK_DIGEST_END,
-        )?;
+        );
+        let post_len = self.file.metadata()?.len();
+        ensure!(
+            post_len == self.file_len,
+            "GRMKGR1 SHA-256 integrity check failed: file length changed ({} -> {post_len})",
+            self.file_len
+        );
+        let (got, disk_slot) = pass_res?;
         ensure!(
             disk_slot == self.digest_sha256,
             "GRMKGR1 SHA-256 integrity check failed: digest slot changed on disk ({} -> {})",
@@ -1405,19 +1443,8 @@ impl GrKsetReader {
         self.counts[bucket] as usize
     }
 
-    pub fn read_bucket<K: KmerKey>(
-        &self,
-        bucket: usize,
-        buf: &mut Vec<u8>,
-        out: &mut Vec<K>,
-    ) -> Result<()> {
+    fn read_verified_key_bucket(&self, bucket: usize, buf: &mut Vec<u8>) -> Result<()> {
         ensure!(bucket < BUCKETS, "bucket index {bucket} out of range");
-        ensure!(
-            K::WIDTH_BYTES >= self.key_width as usize,
-            "cannot decode k={} into {}-byte key",
-            self.k,
-            K::WIDTH_BYTES
-        );
         let (start, end) = (self.offsets[bucket], self.offsets[bucket + 1]);
         let len = usize::try_from(end - start).context("bucket payload length overflow")?;
         buf.clear();
@@ -1438,7 +1465,29 @@ impl GrKsetReader {
             hex_bytes(&self.key_bucket_hashes[bucket]),
             hex_bytes(got.as_ref())
         );
-        decode_bucket_keys(self.k, bucket, self.counts[bucket], buf, out)
+        Ok(())
+    }
+
+    pub fn read_bucket<K: KmerKey>(
+        &self,
+        bucket: usize,
+        buf: &mut Vec<u8>,
+        out: &mut Vec<K>,
+    ) -> Result<()> {
+        ensure!(bucket < BUCKETS, "bucket index {bucket} out of range");
+        ensure!(
+            K::WIDTH_BYTES >= self.key_width as usize,
+            "cannot decode k={} into {}-byte key",
+            self.k,
+            K::WIDTH_BYTES
+        );
+        self.read_verified_key_bucket(bucket, buf)?;
+        let out_start = out.len();
+        if let Err(err) = decode_bucket_keys(self.k, bucket, self.counts[bucket], buf, out) {
+            out.truncate(out_start);
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Decodes every bucket in order from a reader whose SHA-256 digest was
@@ -1847,21 +1896,29 @@ impl KtabReader {
     }
 
     /// Recomputes the SHA-256 digest over header metadata, bucket tables, and
-    /// key/count payloads and ensures the file length, on-disk digest slot,
-    /// and recomputed digest match the values verified on open.
+    /// key/count payloads and ensures the file length (checked before and
+    /// after the digest pass), on-disk digest slot, and recomputed digest
+    /// match the values verified on open.
     pub fn verify_integrity(&self) -> Result<[u8; 32]> {
-        let cur_len = self.file.metadata()?.len();
+        let pre_len = self.file.metadata()?.len();
         ensure!(
-            cur_len == self.file_len,
-            "GRMKTB1 SHA-256 integrity check failed: file length changed ({} -> {cur_len})",
+            pre_len == self.file_len,
+            "GRMKTB1 SHA-256 integrity check failed: file length changed ({} -> {pre_len})",
             self.file_len
         );
-        let (got, disk_slot) = compute_file_sha256_excluding_slot(
+        let pass_res = compute_file_sha256_excluding_slot(
             &self.file,
             self.file_len,
             KTAB_DIGEST_START,
             KTAB_DIGEST_END,
-        )?;
+        );
+        let post_len = self.file.metadata()?.len();
+        ensure!(
+            post_len == self.file_len,
+            "GRMKTB1 SHA-256 integrity check failed: file length changed ({} -> {post_len})",
+            self.file_len
+        );
+        let (got, disk_slot) = pass_res?;
         ensure!(
             disk_slot == self.digest_sha256,
             "GRMKTB1 SHA-256 integrity check failed: digest slot changed on disk ({} -> {})",
@@ -1948,7 +2005,12 @@ impl KtabReader {
             K::WIDTH_BYTES
         );
         self.read_verified_key_bucket(bucket, buf)?;
-        decode_bucket_keys(self.k, bucket, self.bucket_counts[bucket], buf, out)
+        let out_start = out.len();
+        if let Err(err) = decode_bucket_keys(self.k, bucket, self.bucket_counts[bucket], buf, out) {
+            out.truncate(out_start);
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn read_bucket<K: KmerKey>(
@@ -2187,10 +2249,31 @@ impl AnyTableReader {
                 Ok(())
             }
             Self::Gr(r) => {
-                let start_len = out_keys.len();
-                r.read_bucket(bucket, key_buf, out_keys)?;
-                let added = out_keys.len() - start_len;
-                out_counts.resize(out_counts.len() + added, 1);
+                ensure!(bucket < BUCKETS, "bucket index {bucket} out of range");
+                ensure!(
+                    K::WIDTH_BYTES >= r.key_width as usize,
+                    "cannot decode k={} into {}-byte key",
+                    r.k,
+                    K::WIDTH_BYTES
+                );
+                r.read_verified_key_bucket(bucket, key_buf)?;
+                let key_start = out_keys.len();
+                let count_start = out_counts.len();
+                if let Err(err) =
+                    decode_bucket_keys(r.k, bucket, r.counts[bucket], key_buf, out_keys)
+                {
+                    out_keys.truncate(key_start);
+                    return Err(err);
+                }
+                let added = out_keys.len() - key_start;
+                if let Err(err) = out_counts
+                    .try_reserve(added)
+                    .with_context(|| format!("bucket {bucket}: count buffer allocation failed"))
+                {
+                    out_keys.truncate(key_start);
+                    return Err(err);
+                }
+                out_counts.resize(count_start + added, 1);
                 Ok(())
             }
             Self::Tab(r) => r.read_bucket(bucket, key_buf, count_buf, out_keys, out_counts),
@@ -2806,8 +2889,10 @@ pub fn read_profile_header(path: &Path) -> Result<ProfileHeader> {
 
 /// Verifies the stored 32-byte SHA-256 digest of a `.prof.bin` (`GRMPRF1\0`)
 /// file in a single streaming pass (recording 64 KiB chunk SHA-256 hashes from
-/// those exact verified bytes) and decodes every sequence profile through those
-/// chunk hashes with remaining-bytes bounds checks before every allocation.
+/// those exact verified bytes), decodes every sequence profile through those
+/// chunk hashes with remaining-bytes bounds checks before every allocation, and
+/// re-checks the on-disk 32-byte digest slot and file length against the
+/// open-time values after the chunk pass.
 pub fn read_profiles_verified(path: &Path) -> Result<(ProfileHeader, Vec<SequenceProfile>)> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let file_len = file.metadata()?.len();
@@ -2983,6 +3068,24 @@ pub fn read_profiles_verified(path: &Path) -> Result<(ProfileHeader, Vec<Sequenc
         path.display(),
         hdr.saturated_counts
     );
+
+    let mut disk_slot = [0u8; PROF_DIGEST_END - PROF_DIGEST_START];
+    let slot_res = file.read_exact_at(&mut disk_slot, PROF_DIGEST_START as u64);
+    let cur_len = file.metadata()?.len();
+    ensure!(
+        cur_len == file_len,
+        "{}: GRMPRF1 SHA-256 integrity check failed: file length changed ({file_len} -> {cur_len})",
+        path.display()
+    );
+    slot_res.with_context(|| format!("re-read profile digest slot {}", path.display()))?;
+    ensure!(
+        disk_slot == hdr.digest_sha256,
+        "{}: GRMPRF1 SHA-256 integrity check failed: digest slot changed on disk ({} -> {})",
+        path.display(),
+        hex_bytes(&hdr.digest_sha256),
+        hex_bytes(&disk_slot)
+    );
+
     Ok((hdr, profiles))
 }
 
@@ -3030,6 +3133,44 @@ pub(crate) fn set_after_profile_open_hook<F: FnMut(&Path) + 'static>(
         *slot.borrow_mut() = Some(Box::new(hook));
     });
     ProfileOpenHookGuard
+}
+
+#[cfg(test)]
+type VerifyPassHookFn = Box<dyn FnMut()>;
+
+#[cfg(test)]
+std::thread_local! {
+    static DURING_VERIFY_PASS_HOOK: std::cell::RefCell<Option<VerifyPassHookFn>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_during_verify_pass_hook() {
+    DURING_VERIFY_PASS_HOOK.with(|slot| {
+        if let Some(f) = slot.borrow_mut().as_mut() {
+            f();
+        }
+    });
+}
+
+#[cfg(test)]
+struct VerifyPassHookGuard;
+
+#[cfg(test)]
+impl Drop for VerifyPassHookGuard {
+    fn drop(&mut self) {
+        DURING_VERIFY_PASS_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn set_during_verify_pass_hook<F: FnMut() + 'static>(hook: F) -> VerifyPassHookGuard {
+    DURING_VERIFY_PASS_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    VerifyPassHookGuard
 }
 
 #[cfg(test)]
@@ -3156,5 +3297,170 @@ mod tests {
         let (k, got) = read_profiles(&p).unwrap();
         assert_eq!(k, 31);
         assert_eq!(got, profs);
+    }
+
+    #[test]
+    fn verify_integrity_rejects_mid_pass_and_pre_pass_length_growth_on_grk_and_ktab() {
+        use std::fs::OpenOptions;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let keys: Vec<u64> = (0..32u64).map(|i| 100 + i * 29).collect();
+        let entries: Vec<(u64, u32)> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, (i % 7 + 1) as u32))
+            .collect();
+
+        let grk_base = dir.path().join("base_mid.grk");
+        write_gr_kset(&grk_base, "sample", 31, InputModality::Assembly, &keys).unwrap();
+        let grk_raw = std::fs::read(&grk_base).unwrap();
+
+        let ktab_base = dir.path().join("base_mid.ktab");
+        write_ktab(
+            &ktab_base,
+            "sample",
+            31,
+            InputModality::Reads,
+            1,
+            0,
+            &entries,
+        )
+        .unwrap();
+        let ktab_raw = std::fs::read(&ktab_base).unwrap();
+
+        // 1) Mid-pass 1-byte growth (after pre-pass stat, during digest pass)
+        //    must fail GrKsetReader::verify_integrity and AnyTableReader::verify_integrity.
+        for use_any in [false, true] {
+            let p = dir.path().join(format!("mid_grow_any_{use_any}.grk"));
+            std::fs::write(&p, &grk_raw).unwrap();
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_hook = Arc::clone(&ran);
+            let p_hook = p.clone();
+            let err = if use_any {
+                let reader = AnyTableReader::open(&p).unwrap();
+                assert!(reader.verify_integrity().unwrap());
+                let _guard = set_during_verify_pass_hook(move || {
+                    if !ran_hook.swap(true, Ordering::SeqCst) {
+                        let mut f = OpenOptions::new().append(true).open(&p_hook).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                reader.verify_integrity().unwrap_err()
+            } else {
+                let reader = GrKsetReader::open(&p).unwrap();
+                assert!(reader.verify_integrity().is_ok());
+                let _guard = set_during_verify_pass_hook(move || {
+                    if !ran_hook.swap(true, Ordering::SeqCst) {
+                        let mut f = OpenOptions::new().append(true).open(&p_hook).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                reader.verify_integrity().unwrap_err()
+            };
+            assert!(
+                ran.load(Ordering::SeqCst),
+                "mid-pass hook must execute during .grk digest pass"
+            );
+            assert!(
+                err.to_string().contains("file length changed"),
+                ".grk mid-pass growth unexpected err: {err}"
+            );
+        }
+
+        // 2) Mid-pass 1-byte growth must fail KtabReader::verify_integrity and
+        //    AnyTableReader::verify_integrity on .ktab.
+        for use_any in [false, true] {
+            let p = dir.path().join(format!("mid_grow_any_{use_any}.ktab"));
+            std::fs::write(&p, &ktab_raw).unwrap();
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_hook = Arc::clone(&ran);
+            let p_hook = p.clone();
+            let err = if use_any {
+                let reader = AnyTableReader::open(&p).unwrap();
+                assert!(reader.verify_integrity().unwrap());
+                let _guard = set_during_verify_pass_hook(move || {
+                    if !ran_hook.swap(true, Ordering::SeqCst) {
+                        let mut f = OpenOptions::new().append(true).open(&p_hook).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                reader.verify_integrity().unwrap_err()
+            } else {
+                let reader = KtabReader::open(&p).unwrap();
+                assert!(reader.verify_integrity().is_ok());
+                let _guard = set_during_verify_pass_hook(move || {
+                    if !ran_hook.swap(true, Ordering::SeqCst) {
+                        let mut f = OpenOptions::new().append(true).open(&p_hook).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                reader.verify_integrity().unwrap_err()
+            };
+            assert!(
+                ran.load(Ordering::SeqCst),
+                "mid-pass hook must execute during .ktab digest pass"
+            );
+            assert!(
+                err.to_string().contains("file length changed"),
+                ".ktab mid-pass growth unexpected err: {err}"
+            );
+        }
+
+        // 3) Pre-pass 1-byte growth must fail BEFORE entering the digest pass
+        //    (even if a mid-pass hook would shrink the file back to orig_len).
+        {
+            let p = dir.path().join("pre_grow_grk.grk");
+            std::fs::write(&p, &grk_raw).unwrap();
+            let orig_len = grk_raw.len() as u64;
+            let reader = GrKsetReader::open(&p).unwrap();
+            {
+                let mut f = OpenOptions::new().append(true).open(&p).unwrap();
+                f.write_all(&[0x00]).unwrap();
+                f.sync_data().unwrap();
+            }
+            let p_hook = p.clone();
+            let _guard = set_during_verify_pass_hook(move || {
+                let f = OpenOptions::new().write(true).open(&p_hook).unwrap();
+                f.set_len(orig_len).unwrap();
+                f.sync_data().unwrap();
+            });
+            let err = reader.verify_integrity().unwrap_err();
+            assert!(
+                err.to_string().contains("file length changed"),
+                ".grk pre-pass growth unexpected err: {err}"
+            );
+            assert_eq!(std::fs::metadata(&p).unwrap().len(), orig_len + 1);
+        }
+        {
+            let p = dir.path().join("pre_grow_ktab.ktab");
+            std::fs::write(&p, &ktab_raw).unwrap();
+            let orig_len = ktab_raw.len() as u64;
+            let reader = KtabReader::open(&p).unwrap();
+            {
+                let mut f = OpenOptions::new().append(true).open(&p).unwrap();
+                f.write_all(&[0x00]).unwrap();
+                f.sync_data().unwrap();
+            }
+            let p_hook = p.clone();
+            let _guard = set_during_verify_pass_hook(move || {
+                let f = OpenOptions::new().write(true).open(&p_hook).unwrap();
+                f.set_len(orig_len).unwrap();
+                f.sync_data().unwrap();
+            });
+            let err = reader.verify_integrity().unwrap_err();
+            assert!(
+                err.to_string().contains("file length changed"),
+                ".ktab pre-pass growth unexpected err: {err}"
+            );
+            assert_eq!(std::fs::metadata(&p).unwrap().len(), orig_len + 1);
+        }
     }
 }

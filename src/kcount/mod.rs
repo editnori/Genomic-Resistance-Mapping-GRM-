@@ -755,4 +755,252 @@ mod tests {
             assert!(!out_json.exists());
         }
     }
+
+    #[test]
+    fn profile_post_open_digest_slot_and_length_mutation_rejected_on_all_paths() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profs = vec![
+            SequenceProfile {
+                name: "seq_alpha".to_string(),
+                seq_len: 120,
+                counts: vec![1, 2, 2, 5, 10, 10, 10, 3, 1, 7],
+            },
+            SequenceProfile {
+                name: "seq_beta".to_string(),
+                seq_len: 40,
+                counts: vec![4, 4, 4, 8],
+            },
+        ];
+        let nonempty_base = dir.path().join("slot_nonempty.prof.bin");
+        write_profiles(&nonempty_base, 31, &profs).unwrap();
+        let nonempty_raw = fs::read(&nonempty_base).unwrap();
+
+        let empty_base = dir.path().join("slot_empty.prof.bin");
+        write_profiles(&empty_base, 31, &[]).unwrap();
+        let empty_raw = fs::read(&empty_base).unwrap();
+        assert_eq!(empty_raw.len(), 72);
+
+        // Sanity: intact files pass all three entry points.
+        for base in [&nonempty_base, &empty_base] {
+            assert!(read_profiles_verified(base).is_ok());
+            assert!(read_profiles(base).is_ok());
+            assert!(inspect_file(base, None, true).unwrap().verified);
+        }
+
+        // 1) Mutating byte 0 (offset 40) and byte 31 (offset 71) of the 32-byte
+        //    digest slot after open must fail read_profiles_verified, read_profiles,
+        //    and inspect --verify (both inspect_file and run_cli).
+        for (label, raw) in [("nonempty", &nonempty_raw), ("empty", &empty_raw)] {
+            for slot_off in [40u64, 71u64] {
+                // a) read_profiles_verified
+                let p_ver = dir
+                    .path()
+                    .join(format!("{label}_slot_{slot_off}_ver.prof.bin"));
+                fs::write(&p_ver, raw).unwrap();
+                let err = {
+                    let mut flipped = false;
+                    let _guard = set_after_profile_open_hook(move |p| {
+                        if !flipped {
+                            flipped = true;
+                            xor_byte_in_place(p, slot_off, 0x01);
+                        }
+                    });
+                    read_profiles_verified(&p_ver).unwrap_err()
+                };
+                assert!(
+                    err.to_string().contains("digest slot"),
+                    "read_profiles_verified {label} slot {slot_off} unexpected err: {err}"
+                );
+
+                // b) read_profiles
+                let p_read = dir
+                    .path()
+                    .join(format!("{label}_slot_{slot_off}_read.prof.bin"));
+                fs::write(&p_read, raw).unwrap();
+                let err = {
+                    let mut flipped = false;
+                    let _guard = set_after_profile_open_hook(move |p| {
+                        if !flipped {
+                            flipped = true;
+                            xor_byte_in_place(p, slot_off, 0x01);
+                        }
+                    });
+                    read_profiles(&p_read).unwrap_err()
+                };
+                assert!(
+                    err.to_string().contains("digest slot"),
+                    "read_profiles {label} slot {slot_off} unexpected err: {err}"
+                );
+
+                // c) inspect_file (--verify)
+                let p_insp_fn = dir
+                    .path()
+                    .join(format!("{label}_slot_{slot_off}_inspfn.prof.bin"));
+                fs::write(&p_insp_fn, raw).unwrap();
+                let err = {
+                    let mut flipped = false;
+                    let _guard = set_after_profile_open_hook(move |p| {
+                        if !flipped {
+                            flipped = true;
+                            xor_byte_in_place(p, slot_off, 0x01);
+                        }
+                    });
+                    inspect_file(&p_insp_fn, None, true).err().unwrap()
+                };
+                assert!(
+                    err.to_string().contains("digest slot"),
+                    "inspect_file {label} slot {slot_off} unexpected err: {err}"
+                );
+
+                // d) run_cli inspect --verify writes no output file on failure
+                let p_cli = dir
+                    .path()
+                    .join(format!("{label}_slot_{slot_off}_cli.prof.bin"));
+                fs::write(&p_cli, raw).unwrap();
+                let out_json = dir.path().join(format!("{label}_slot_{slot_off}_cli.json"));
+                let err = {
+                    let mut flipped = false;
+                    let _guard = set_after_profile_open_hook(move |p| {
+                        if !flipped {
+                            flipped = true;
+                            xor_byte_in_place(p, slot_off, 0x01);
+                        }
+                    });
+                    run_cli(KcountArgs {
+                        command: KcountCommand::Inspect {
+                            input: p_cli,
+                            sketch: None,
+                            verify: true,
+                            out: Some(out_json.clone()),
+                        },
+                    })
+                    .unwrap_err()
+                };
+                assert!(
+                    err.to_string().contains("digest slot"),
+                    "run_cli {label} slot {slot_off} unexpected err: {err}"
+                );
+                assert!(!out_json.exists());
+            }
+
+            // 2) Growing the .prof.bin file by 1 byte after open must fail all three paths.
+            let p_ver = dir.path().join(format!("{label}_grow_ver.prof.bin"));
+            fs::write(&p_ver, raw).unwrap();
+            let err = {
+                let mut grew = false;
+                let _guard = set_after_profile_open_hook(move |p| {
+                    if !grew {
+                        grew = true;
+                        let mut f = OpenOptions::new().append(true).open(p).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                read_profiles_verified(&p_ver).unwrap_err()
+            };
+            assert!(
+                err.to_string().contains("file length changed"),
+                "read_profiles_verified {label} grow unexpected err: {err}"
+            );
+
+            let p_read = dir.path().join(format!("{label}_grow_read.prof.bin"));
+            fs::write(&p_read, raw).unwrap();
+            let err = {
+                let mut grew = false;
+                let _guard = set_after_profile_open_hook(move |p| {
+                    if !grew {
+                        grew = true;
+                        let mut f = OpenOptions::new().append(true).open(p).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                read_profiles(&p_read).unwrap_err()
+            };
+            assert!(
+                err.to_string().contains("file length changed"),
+                "read_profiles {label} grow unexpected err: {err}"
+            );
+
+            let p_insp_fn = dir.path().join(format!("{label}_grow_inspfn.prof.bin"));
+            fs::write(&p_insp_fn, raw).unwrap();
+            let err = {
+                let mut grew = false;
+                let _guard = set_after_profile_open_hook(move |p| {
+                    if !grew {
+                        grew = true;
+                        let mut f = OpenOptions::new().append(true).open(p).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                inspect_file(&p_insp_fn, None, true).err().unwrap()
+            };
+            assert!(
+                err.to_string().contains("file length changed"),
+                "inspect_file {label} grow unexpected err: {err}"
+            );
+
+            let p_cli = dir.path().join(format!("{label}_grow_cli.prof.bin"));
+            fs::write(&p_cli, raw).unwrap();
+            let out_json = dir.path().join(format!("{label}_grow_cli.json"));
+            let err = {
+                let mut grew = false;
+                let _guard = set_after_profile_open_hook(move |p| {
+                    if !grew {
+                        grew = true;
+                        let mut f = OpenOptions::new().append(true).open(p).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                run_cli(KcountArgs {
+                    command: KcountCommand::Inspect {
+                        input: p_cli,
+                        sketch: None,
+                        verify: true,
+                        out: Some(out_json.clone()),
+                    },
+                })
+                .unwrap_err()
+            };
+            assert!(
+                err.to_string().contains("file length changed"),
+                "run_cli {label} grow unexpected err: {err}"
+            );
+            assert!(!out_json.exists());
+        }
+
+        // 3) Shrinking an empty .prof.bin by 1 byte after open must also fail
+        //    with "file length changed" on all three paths.
+        for path_kind in ["ver", "read", "insp"] {
+            let p = dir
+                .path()
+                .join(format!("empty_shrink_{path_kind}.prof.bin"));
+            fs::write(&p, &empty_raw).unwrap();
+            let orig_len = empty_raw.len() as u64;
+            let err = {
+                let mut shrank = false;
+                let _guard = set_after_profile_open_hook(move |path| {
+                    if !shrank {
+                        shrank = true;
+                        let f = OpenOptions::new().write(true).open(path).unwrap();
+                        f.set_len(orig_len - 1).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                match path_kind {
+                    "ver" => read_profiles_verified(&p).unwrap_err(),
+                    "read" => read_profiles(&p).unwrap_err(),
+                    _ => inspect_file(&p, None, true).err().unwrap(),
+                }
+            };
+            assert!(
+                err.to_string().contains("file length changed"),
+                "empty shrink ({path_kind}) unexpected err: {err}"
+            );
+        }
+    }
 }

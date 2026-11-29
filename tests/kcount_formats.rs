@@ -10,7 +10,8 @@ use grm::kcount::format::{
     convert_to_v1, decode_bucket_counts, decode_bucket_keys, decode_profile_runs,
     encode_bucket_counts, encode_bucket_keys, encode_profile_runs, hex_bytes, read_grk_header,
     read_ktab_header, read_profile_header, read_profiles, read_profiles_verified, write_gr_kset,
-    write_ktab, write_ktab_from_buckets, write_profiles, write_profiles_with_meta,
+    write_gr_kset_from_buckets, write_ktab, write_ktab_from_buckets, write_profiles,
+    write_profiles_with_meta,
 };
 use grm::kcount::key::{KmerKey, KmerSpace128};
 use grm::kset::{self, BUCKET_BITS, BUCKETS, KsetReader};
@@ -3266,34 +3267,38 @@ fn ruling_83_profile_three_chunk_round_trip_and_inspect_sketch_refusal() {
     let j_hdr: serde_json::Value = serde_json::from_slice(&ok_hdr.stdout).unwrap();
     assert_eq!(j_hdr["verified"], false);
 
-    // F23: inspect --sketch on .prof.bin MUST fail before printing any JSON,
-    // both with and without --verify.
-    for extra in [&[][..], &["--verify"][..]] {
-        let mut cmd = grm_bin();
-        cmd.args([
-            "kcount",
-            "inspect",
-            "--input",
-            prof_path.to_str().unwrap(),
-            "--sketch",
-            "5",
-        ]);
-        cmd.args(extra);
-        let res = cmd.output().unwrap();
-        assert!(
-            !res.status.success(),
-            "inspect --sketch on .prof.bin must fail (extra={extra:?})"
-        );
-        assert!(
-            res.stdout.is_empty(),
-            "inspect --sketch refusal must emit no JSON on stdout, got: {}",
-            String::from_utf8_lossy(&res.stdout)
-        );
-        let stderr = String::from_utf8_lossy(&res.stderr);
-        assert!(
-            stderr.contains("--sketch"),
-            "expected clear --sketch error message, got: {stderr}"
-        );
+    // F23 & HF36: inspect --sketch on .prof.bin MUST fail with exit 1 before
+    // printing any JSON, for both --sketch 0 and --sketch 5, with and without
+    // --verify.
+    for sketch_arg in ["0", "5"] {
+        for extra in [&[][..], &["--verify"][..]] {
+            let mut cmd = grm_bin();
+            cmd.args([
+                "kcount",
+                "inspect",
+                "--input",
+                prof_path.to_str().unwrap(),
+                "--sketch",
+                sketch_arg,
+            ]);
+            cmd.args(extra);
+            let res = cmd.output().unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "inspect --sketch {sketch_arg} on .prof.bin must exit 1 (extra={extra:?})"
+            );
+            assert!(
+                res.stdout.is_empty(),
+                "inspect --sketch {sketch_arg} refusal must emit no JSON on stdout, got: {}",
+                String::from_utf8_lossy(&res.stdout)
+            );
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains("--sketch is not supported for .prof.bin profile files"),
+                "expected clear --sketch error message for --sketch {sketch_arg}, got: {stderr}"
+            );
+        }
     }
 
     // Confirm --sketch still works on .kset v1 alongside .grk and .ktab.
@@ -3997,5 +4002,663 @@ fn ruling_83_ktab_read_bucket_rollback_and_writer_count_invariants() {
             &cp_emp,
         )
         .is_err()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 22. Ruling 89 Finding 2: bucket writers decode and validate every bucket's
+//     keys for both u64 (k = 31) and u128 (k = 61) before writing output
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ruling_89_bucket_writers_validate_key_payloads_u64_and_u128() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Helper: check that both writers refuse a malformed bucket set and leave
+    // neither the target file nor a .part file behind.
+    let assert_both_refuse = |tag: &str,
+                              k: usize,
+                              bc: &[u32; BUCKETS],
+                              kp: &[Vec<u8>],
+                              presence_only: bool| {
+        let grk_out = dir.path().join(format!("{tag}_k{k}.grk"));
+        let grk_part = dir.path().join(format!("{tag}_k{k}.grk.part"));
+        assert!(
+            write_gr_kset_from_buckets(&grk_out, "sample", k, InputModality::Assembly, bc, kp)
+                .is_err(),
+            "{tag} (k={k}): write_gr_kset_from_buckets must refuse malformed key payload"
+        );
+        assert!(
+            !grk_out.exists() && !grk_part.exists(),
+            "{tag} (k={k}): write_gr_kset_from_buckets left output file behind"
+        );
+
+        // Build matching count payloads so count validation passes and ONLY
+        // key payload validation rejects the call.
+        let mut cp = vec![Vec::new(); BUCKETS];
+        let mut has_any = false;
+        for (b, &cnt) in bc.iter().enumerate() {
+            if cnt > 0 {
+                has_any = true;
+                if !presence_only {
+                    let counts = vec![2u32; cnt as usize];
+                    encode_bucket_counts(&counts, &mut cp[b]);
+                }
+            }
+        }
+        let expected_max = if !has_any {
+            0
+        } else if presence_only {
+            1
+        } else {
+            2
+        };
+        let ktab_out = dir
+            .path()
+            .join(format!("{tag}_k{k}_po{presence_only}.ktab"));
+        let ktab_part = dir
+            .path()
+            .join(format!("{tag}_k{k}_po{presence_only}.ktab.part"));
+        let meta = KtabWriteMeta {
+            name: "sample",
+            k,
+            modality: InputModality::Reads,
+            min_count: u32::from(has_any),
+            max_count_observed: expected_max,
+            saturated_counts: 0,
+            presence_only,
+        };
+        assert!(
+            write_ktab_from_buckets(&ktab_out, &meta, bc, kp, &cp).is_err(),
+            "{tag} (k={k}, po={presence_only}): write_ktab_from_buckets must refuse malformed key payload"
+        );
+        assert!(
+            !ktab_out.exists() && !ktab_part.exists(),
+            "{tag} (k={k}, po={presence_only}): write_ktab_from_buckets left output file behind"
+        );
+    };
+
+    // Build sound u64 (k = 31) and u128 (k = 61) bucket sets.
+    let make_valid_k31 = || {
+        let k = 31usize;
+        let b0 = u64::bucket_floor(0, k, BUCKET_BITS);
+        let b5 = u64::bucket_floor(5, k, BUCKET_BITS);
+        let keys0 = [b0 + 10, b0 + 25, b0 + 40];
+        let keys5 = [b5 + 7, b5 + 19];
+        let mut bc = [0u32; BUCKETS];
+        let mut kp = vec![Vec::new(); BUCKETS];
+        bc[0] = keys0.len() as u32;
+        bc[5] = keys5.len() as u32;
+        encode_bucket_keys(k, 0, &keys0, &mut kp[0]);
+        encode_bucket_keys(k, 5, &keys5, &mut kp[5]);
+        let mut all = keys0.to_vec();
+        all.extend_from_slice(&keys5);
+        (bc, kp, all)
+    };
+
+    let make_valid_k61 = || {
+        let k = 61usize;
+        let b0 = u128::bucket_floor(0, k, BUCKET_BITS);
+        let b5 = u128::bucket_floor(5, k, BUCKET_BITS);
+        let keys0 = [b0 + 10, b0 + 25, b0 + 40];
+        let keys5 = [b5 + 7, b5 + 19];
+        let mut bc = [0u32; BUCKETS];
+        let mut kp = vec![Vec::new(); BUCKETS];
+        bc[0] = keys0.len() as u32;
+        bc[5] = keys5.len() as u32;
+        encode_bucket_keys(k, 0, &keys0, &mut kp[0]);
+        encode_bucket_keys(k, 5, &keys5, &mut kp[5]);
+        let mut all = keys0.to_vec();
+        all.extend_from_slice(&keys5);
+        (bc, kp, all)
+    };
+
+    // Sanity: valid k = 31 and k = 61 bucket sets succeed and round-trip cleanly.
+    {
+        let (bc31, kp31, all31) = make_valid_k31();
+        let grk31 = dir.path().join("valid_k31.grk");
+        write_gr_kset_from_buckets(&grk31, "sample", 31, InputModality::Assembly, &bc31, &kp31)
+            .unwrap();
+        assert_eq!(
+            GrKsetReader::open(&grk31)
+                .unwrap()
+                .read_all::<u64>()
+                .unwrap(),
+            all31
+        );
+        let mut cp31 = vec![Vec::new(); BUCKETS];
+        encode_bucket_counts(&[2, 2, 2], &mut cp31[0]);
+        encode_bucket_counts(&[2, 2], &mut cp31[5]);
+        let ktab31 = dir.path().join("valid_k31.ktab");
+        write_ktab_from_buckets(
+            &ktab31,
+            &KtabWriteMeta {
+                name: "sample",
+                k: 31,
+                modality: InputModality::Reads,
+                min_count: 1,
+                max_count_observed: 2,
+                saturated_counts: 0,
+                presence_only: false,
+            },
+            &bc31,
+            &kp31,
+            &cp31,
+        )
+        .unwrap();
+        let want31: Vec<(u64, u32)> = all31.iter().map(|&v| (v, 2)).collect();
+        assert_eq!(
+            KtabReader::open(&ktab31)
+                .unwrap()
+                .read_all::<u64>()
+                .unwrap(),
+            want31
+        );
+
+        let (bc61, kp61, all61) = make_valid_k61();
+        let grk61 = dir.path().join("valid_k61.grk");
+        write_gr_kset_from_buckets(&grk61, "sample", 61, InputModality::Assembly, &bc61, &kp61)
+            .unwrap();
+        assert_eq!(
+            GrKsetReader::open(&grk61)
+                .unwrap()
+                .read_all::<u128>()
+                .unwrap(),
+            all61
+        );
+        let mut cp61 = vec![Vec::new(); BUCKETS];
+        encode_bucket_counts(&[2, 2, 2], &mut cp61[0]);
+        encode_bucket_counts(&[2, 2], &mut cp61[5]);
+        let ktab61 = dir.path().join("valid_k61.ktab");
+        write_ktab_from_buckets(
+            &ktab61,
+            &KtabWriteMeta {
+                name: "sample",
+                k: 61,
+                modality: InputModality::Reads,
+                min_count: 1,
+                max_count_observed: 2,
+                saturated_counts: 0,
+                presence_only: false,
+            },
+            &bc61,
+            &kp61,
+            &cp61,
+        )
+        .unwrap();
+        let want61: Vec<(u128, u32)> = all61.iter().map(|&v| (v, 2)).collect();
+        assert_eq!(
+            KtabReader::open(&ktab61)
+                .unwrap()
+                .read_all::<u128>()
+                .unwrap(),
+            want61
+        );
+    }
+
+    for k in [31usize, 61usize] {
+        let base = if k == 31 {
+            let (bc, kp, _) = make_valid_k31();
+            (bc, kp)
+        } else {
+            let (bc, kp, _) = make_valid_k61();
+            (bc, kp)
+        };
+        let low_bits = 2 * k as u32 - BUCKET_BITS;
+
+        for presence_only in [false, true] {
+            // 1) Bucket count 1 over its encoded keys (count + 1).
+            let (mut bc, kp) = base.clone();
+            bc[0] += 1;
+            assert_both_refuse("count_plus_1", k, &bc, &kp, presence_only);
+
+            // 2) Bucket count 1 under its encoded keys (count - 1).
+            let (mut bc, kp) = base.clone();
+            bc[0] -= 1;
+            assert_both_refuse("count_minus_1", k, &bc, &kp, presence_only);
+
+            // 3) Trailing byte appended to a valid bucket payload.
+            let (bc, mut kp) = base.clone();
+            kp[0].push(0x00);
+            assert_both_refuse("trailing_byte", k, &bc, &kp, presence_only);
+
+            // 4) Empty bucket carrying non-empty key payload bytes.
+            let (bc, mut kp) = base.clone();
+            kp[1].push(0x00);
+            assert_both_refuse("empty_bucket_nonempty_payload", k, &bc, &kp, presence_only);
+
+            // 5) Truncated key payload bytes.
+            let (bc, mut kp) = base.clone();
+            kp[0].pop();
+            assert_both_refuse("truncated_payload", k, &bc, &kp, presence_only);
+
+            // 6) Corrupted Golomb-Rice parameter r > low_bits.
+            let (bc, mut kp) = base.clone();
+            kp[0][0] = (low_bits + 1) as u8;
+            assert_both_refuse("invalid_r", k, &bc, &kp, presence_only);
+
+            // 7) Out-of-bucket payload: 1 key with r = low_bits, q = 1, rem = 0
+            //    decodes to floor + (1 << low_bits) > max_val.
+            let (mut bc, mut kp) = base.clone();
+            bc[0] = 1;
+            let data_bytes = (low_bits as usize + 2).div_ceil(8);
+            let mut oob = vec![0u8; 1 + data_bytes];
+            oob[0] = low_bits as u8;
+            oob[1] = 0x01; // unary q = 1 (bit0=1, bit1=0), followed by all-zero remainder
+            kp[0] = oob;
+            assert_both_refuse("out_of_bucket_key", k, &bc, &kp, presence_only);
+
+            // 8) Non-monotonic / bucket-ceiling overflow: 2 keys where key 0 hits
+            //    bucket max_val (q = 0, rem = all 1s) and key 1 adds prev + 1.
+            let (mut bc, mut kp) = base.clone();
+            bc[0] = 2;
+            let total_bits = 2 * (low_bits as usize + 1);
+            let mut wrap = vec![0u8; 1 + total_bits.div_ceil(8)];
+            wrap[0] = low_bits as u8;
+            // Bit 0 is 0 (q = 0 for key 0), bits 1..=low_bits are 1 (rem = max),
+            // remaining bits are 0 (q = 0, rem = 0 for key 1 => max_val + 1).
+            for bit in 1..=low_bits as usize {
+                wrap[1 + (bit / 8)] |= 1u8 << (bit % 8);
+            }
+            kp[0] = wrap;
+            assert_both_refuse("ceiling_wrap_second_key", k, &bc, &kp, presence_only);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 23. Ruling 89 Findings 3 & 4: HF17 (empty counted ktab and all-zero counts)
+//     and HF28 (counted ktab at min_count = 7)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ruling_89_ktab_writer_empty_zero_count_and_min_count_7_invariants() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 31usize;
+    let b0 = u64::bucket_floor(0, k, BUCKET_BITS);
+
+    let build_counted = |entries: &[(u64, u32)]| {
+        let mut bc = [0u32; BUCKETS];
+        let mut kp = vec![Vec::new(); BUCKETS];
+        let mut cp = vec![Vec::new(); BUCKETS];
+        if !entries.is_empty() {
+            let ks: Vec<u64> = entries.iter().map(|&(v, _)| v).collect();
+            let cs: Vec<u32> = entries.iter().map(|&(_, c)| c).collect();
+            bc[0] = entries.len() as u32;
+            encode_bucket_keys(k, 0, &ks, &mut kp[0]);
+            encode_bucket_counts(&cs, &mut cp[0]);
+        }
+        (bc, kp, cp)
+    };
+
+    // HF17 case 1: empty counted .ktab (n_kmers = 0, presence_only = false)
+    // accepts max_count_observed = 0 (passing read_all) and refuses 1.
+    let (bc_emp, kp_emp, cp_emp) = build_counted(&[]);
+    let emp_ok = dir.path().join("hf17_empty_counted_ok.ktab");
+    write_ktab_from_buckets(
+        &emp_ok,
+        &KtabWriteMeta {
+            name: "sample",
+            k,
+            modality: InputModality::Reads,
+            min_count: 0,
+            max_count_observed: 0,
+            saturated_counts: 0,
+            presence_only: false,
+        },
+        &bc_emp,
+        &kp_emp,
+        &cp_emp,
+    )
+    .unwrap();
+    assert!(
+        KtabReader::open(&emp_ok)
+            .unwrap()
+            .read_all::<u64>()
+            .unwrap()
+            .is_empty()
+    );
+
+    let emp_bad = dir.path().join("hf17_empty_counted_bad1.ktab");
+    let err = write_ktab_from_buckets(
+        &emp_bad,
+        &KtabWriteMeta {
+            name: "sample",
+            k,
+            modality: InputModality::Reads,
+            min_count: 0,
+            max_count_observed: 1,
+            saturated_counts: 0,
+            presence_only: false,
+        },
+        &bc_emp,
+        &kp_emp,
+        &cp_emp,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("max_count_observed"),
+        "HF17 empty counted max=1 unexpected err: {err}"
+    );
+    assert!(!emp_bad.exists());
+
+    // HF17 case 2: counted .ktab with all counts = 0 (min_count = 0)
+    // accepts max_count_observed = 0 (passing read_all) and refuses 1.
+    let zero_entries = [(b0 + 10, 0), (b0 + 20, 0)];
+    let (bc_zero, kp_zero, cp_zero) = build_counted(&zero_entries);
+    let zero_ok = dir.path().join("hf17_zero_counts_ok.ktab");
+    write_ktab_from_buckets(
+        &zero_ok,
+        &KtabWriteMeta {
+            name: "sample",
+            k,
+            modality: InputModality::Reads,
+            min_count: 0,
+            max_count_observed: 0,
+            saturated_counts: 0,
+            presence_only: false,
+        },
+        &bc_zero,
+        &kp_zero,
+        &cp_zero,
+    )
+    .unwrap();
+    assert_eq!(
+        KtabReader::open(&zero_ok)
+            .unwrap()
+            .read_all::<u64>()
+            .unwrap(),
+        zero_entries
+    );
+
+    let zero_bad = dir.path().join("hf17_zero_counts_bad1.ktab");
+    let err = write_ktab_from_buckets(
+        &zero_bad,
+        &KtabWriteMeta {
+            name: "sample",
+            k,
+            modality: InputModality::Reads,
+            min_count: 0,
+            max_count_observed: 1,
+            saturated_counts: 0,
+            presence_only: false,
+        },
+        &bc_zero,
+        &kp_zero,
+        &cp_zero,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("max_count_observed"),
+        "HF17 zero counts max=1 unexpected err: {err}"
+    );
+    assert!(!zero_bad.exists());
+
+    // HF28: counted .ktab at min_count = 7 accepts exact max_count_observed = 7
+    // (passing read_all) and refuses both 8 and 6.
+    let min7_entries = [(b0 + 10, 7)];
+    let (bc_m7, kp_m7, cp_m7) = build_counted(&min7_entries);
+    let m7_ok = dir.path().join("hf28_min7_ok.ktab");
+    write_ktab_from_buckets(
+        &m7_ok,
+        &KtabWriteMeta {
+            name: "sample",
+            k,
+            modality: InputModality::Reads,
+            min_count: 7,
+            max_count_observed: 7,
+            saturated_counts: 0,
+            presence_only: false,
+        },
+        &bc_m7,
+        &kp_m7,
+        &cp_m7,
+    )
+    .unwrap();
+    assert_eq!(
+        KtabReader::open(&m7_ok).unwrap().read_all::<u64>().unwrap(),
+        min7_entries
+    );
+
+    let m7_bad8 = dir.path().join("hf28_min7_bad8.ktab");
+    let err = write_ktab_from_buckets(
+        &m7_bad8,
+        &KtabWriteMeta {
+            name: "sample",
+            k,
+            modality: InputModality::Reads,
+            min_count: 7,
+            max_count_observed: 8,
+            saturated_counts: 0,
+            presence_only: false,
+        },
+        &bc_m7,
+        &kp_m7,
+        &cp_m7,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("max_count_observed"),
+        "HF28 min_count=7 max=8 unexpected err: {err}"
+    );
+    assert!(!m7_bad8.exists());
+
+    let m7_bad6 = dir.path().join("hf28_min7_bad6.ktab");
+    assert!(
+        write_ktab_from_buckets(
+            &m7_bad6,
+            &KtabWriteMeta {
+                name: "sample",
+                k,
+                modality: InputModality::Reads,
+                min_count: 7,
+                max_count_observed: 6,
+                saturated_counts: 0,
+                presence_only: false,
+            },
+            &bc_m7,
+            &kp_m7,
+            &cp_m7,
+        )
+        .is_err()
+    );
+    assert!(!m7_bad6.exists());
+
+    // Also test min_count = 7 with counts [7, 9]: max = 9 accepted, 8 and 10 refused.
+    let min7_9 = [(b0 + 10, 7), (b0 + 20, 9)];
+    let (bc_m79, kp_m79, cp_m79) = build_counted(&min7_9);
+    let m79_ok = dir.path().join("hf28_min7_max9_ok.ktab");
+    write_ktab_from_buckets(
+        &m79_ok,
+        &KtabWriteMeta {
+            name: "sample",
+            k,
+            modality: InputModality::Reads,
+            min_count: 7,
+            max_count_observed: 9,
+            saturated_counts: 0,
+            presence_only: false,
+        },
+        &bc_m79,
+        &kp_m79,
+        &cp_m79,
+    )
+    .unwrap();
+    assert_eq!(
+        KtabReader::open(&m79_ok)
+            .unwrap()
+            .read_all::<u64>()
+            .unwrap(),
+        min7_9
+    );
+    for bad_max in [8u32, 10u32] {
+        let p_bad = dir.path().join(format!("hf28_min7_9_bad{bad_max}.ktab"));
+        let err = write_ktab_from_buckets(
+            &p_bad,
+            &KtabWriteMeta {
+                name: "sample",
+                k,
+                modality: InputModality::Reads,
+                min_count: 7,
+                max_count_observed: bad_max,
+                saturated_counts: 0,
+                presence_only: false,
+            },
+            &bc_m79,
+            &kp_m79,
+            &cp_m79,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("max_count_observed"),
+            "HF28 min_count=7 counts=[7,9] max={bad_max} unexpected err: {err}"
+        );
+        assert!(!p_bad.exists());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 24. Ruling 89 Finding 7: output rollback on failed decode in
+//     GrKsetReader::read_bucket, KtabReader::read_bucket_keys, and
+//     AnyTableReader::read_bucket on .grk
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ruling_89_bucket_read_rollback_on_grk_ktab_keys_and_any_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 31usize;
+    let b0 = u64::bucket_floor(0, k, BUCKET_BITS);
+    let sentinels: Vec<u64> = vec![101, 202, 303];
+    let sentinel_counts: Vec<u32> = vec![11, 22, 33];
+
+    // 1) Damaged-but-rehashed .grk where bucket 0 has 2 valid keys followed by
+    //    1 extra trailing byte: open succeeds, decode_bucket_keys pushes both
+    //    keys and then fails verify_exhausted.
+    let grk_base_path = dir.path().join("rb_base.grk");
+    write_gr_kset(
+        &grk_base_path,
+        "ok",
+        k,
+        InputModality::Assembly,
+        &[b0 + 10, b0 + 20],
+    )
+    .unwrap();
+    let grk_base = fs::read(&grk_base_path).unwrap();
+    let grk_off_table = 72 + "ok".len();
+    let grk_count_table = grk_off_table + (BUCKETS + 1) * 8;
+
+    let mut grk_trailing = grk_base.clone();
+    grk_trailing.push(0x00);
+    for b in 1..=BUCKETS {
+        let pos = grk_off_table + b * 8;
+        let old = u64::from_le_bytes(grk_trailing[pos..pos + 8].try_into().unwrap());
+        grk_trailing[pos..pos + 8].copy_from_slice(&(old + 1).to_le_bytes());
+    }
+    rehash_slot(&mut grk_trailing, GRK_DIGEST_START, GRK_DIGEST_END);
+    let grk_trailing_path = dir.path().join("rb_trailing.grk");
+    fs::write(&grk_trailing_path, &grk_trailing).unwrap();
+
+    // Also construct a count+1 variant (bucket 0 declares 3 keys, payload has
+    // 2 valid keys + 0xFF byte so open succeeds and decode pushes 2 keys then
+    // fails unary decode on key 3).
+    let mut grk_overcount = grk_base;
+    grk_overcount[16..24].copy_from_slice(&3u64.to_le_bytes());
+    grk_overcount[grk_count_table..grk_count_table + 4].copy_from_slice(&3u32.to_le_bytes());
+    grk_overcount.push(0xFF);
+    for b in 1..=BUCKETS {
+        let pos = grk_off_table + b * 8;
+        let old = u64::from_le_bytes(grk_overcount[pos..pos + 8].try_into().unwrap());
+        grk_overcount[pos..pos + 8].copy_from_slice(&(old + 1).to_le_bytes());
+    }
+    rehash_slot(&mut grk_overcount, GRK_DIGEST_START, GRK_DIGEST_END);
+    let grk_overcount_path = dir.path().join("rb_overcount.grk");
+    fs::write(&grk_overcount_path, &grk_overcount).unwrap();
+
+    for (label, grk_path) in [
+        ("trailing", &grk_trailing_path),
+        ("overcount", &grk_overcount_path),
+    ] {
+        // GrKsetReader::read_bucket rollback
+        let r_grk = GrKsetReader::open(grk_path).unwrap();
+        let mut kbuf = Vec::new();
+        let mut out_keys = sentinels.clone();
+        assert!(
+            r_grk.read_bucket(0, &mut kbuf, &mut out_keys).is_err(),
+            "GrKsetReader::read_bucket ({label}) must fail decode"
+        );
+        assert_eq!(
+            out_keys, sentinels,
+            "GrKsetReader::read_bucket ({label}) must restore exact 3 sentinels"
+        );
+
+        // AnyTableReader::read_bucket on .grk rollback (keys and counts)
+        let r_any = AnyTableReader::open(grk_path).unwrap();
+        let mut cbuf = Vec::new();
+        let mut out_keys = sentinels.clone();
+        let mut out_counts = sentinel_counts.clone();
+        assert!(
+            r_any
+                .read_bucket(0, &mut kbuf, &mut cbuf, &mut out_keys, &mut out_counts)
+                .is_err(),
+            "AnyTableReader::read_bucket on .grk ({label}) must fail decode"
+        );
+        assert_eq!(
+            out_keys, sentinels,
+            "AnyTableReader::read_bucket on .grk ({label}) must restore exact 3 key sentinels"
+        );
+        assert_eq!(
+            out_counts, sentinel_counts,
+            "AnyTableReader::read_bucket on .grk ({label}) must restore exact 3 count sentinels"
+        );
+    }
+
+    // 2) Damaged-but-rehashed .ktab where bucket 0 key payload has 2 valid keys
+    //    followed by 1 extra trailing byte: open succeeds, decode_bucket_keys
+    //    pushes both keys then fails verify_exhausted.
+    let ktab_base_path = dir.path().join("rb_base.ktab");
+    write_ktab(
+        &ktab_base_path,
+        "ok",
+        k,
+        InputModality::Reads,
+        1,
+        0,
+        &[(b0 + 10, 2), (b0 + 20, 3)],
+    )
+    .unwrap();
+    let ktab_base = fs::read(&ktab_base_path).unwrap();
+    let koff_table = 80 + "ok".len();
+    let coff_table = koff_table + (BUCKETS + 1) * 8;
+    let key_start = coff_table + (BUCKETS + 1) * 8 + BUCKETS * 4;
+    let orig_klen = u64::from_le_bytes(
+        ktab_base[koff_table + BUCKETS * 8..koff_table + (BUCKETS + 1) * 8]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+
+    let mut ktab_trailing = ktab_base[..key_start + orig_klen].to_vec();
+    ktab_trailing.push(0x00);
+    ktab_trailing.extend_from_slice(&ktab_base[key_start + orig_klen..]);
+    for b in 1..=BUCKETS {
+        let pos = koff_table + b * 8;
+        let old = u64::from_le_bytes(ktab_trailing[pos..pos + 8].try_into().unwrap());
+        ktab_trailing[pos..pos + 8].copy_from_slice(&(old + 1).to_le_bytes());
+    }
+    rehash_slot(&mut ktab_trailing, KTAB_DIGEST_START, KTAB_DIGEST_END);
+    let ktab_trailing_path = dir.path().join("rb_trailing.ktab");
+    fs::write(&ktab_trailing_path, &ktab_trailing).unwrap();
+
+    let r_ktab = KtabReader::open(&ktab_trailing_path).unwrap();
+    let mut kbuf = Vec::new();
+    let mut out_keys = sentinels.clone();
+    assert!(
+        r_ktab
+            .read_bucket_keys(0, &mut kbuf, &mut out_keys)
+            .is_err(),
+        "KtabReader::read_bucket_keys must fail decode"
+    );
+    assert_eq!(
+        out_keys, sentinels,
+        "KtabReader::read_bucket_keys must restore exact 3 sentinels"
     );
 }
