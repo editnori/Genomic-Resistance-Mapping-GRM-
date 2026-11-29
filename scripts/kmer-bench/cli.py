@@ -199,7 +199,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     cohort_dir = pathlib.Path(args.cohort_dir).resolve()
     out_dir = pathlib.Path(args.out_dir).resolve()
     manifest_path = cohort_dir / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest = runners.loads_strict_json(manifest_path.read_text(encoding="utf-8"))
     if args.dry_run and args.mock:
         raise ValueError("cannot combine --dry-run and --mock")
     mode = "dry-run" if args.dry_run else ("mock" if args.mock else "real")
@@ -249,7 +249,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 def _cmd_summarize(args: argparse.Namespace) -> int:
     combined: List[Dict[str, Any]] = []
     for p_str in args.inputs:
-        data = json.loads(pathlib.Path(p_str).read_text(encoding="utf-8"))
+        data = runners.loads_strict_json(pathlib.Path(p_str).read_text(encoding="utf-8"))
         if data.get("format") != runners.BENCH_FORMAT:
             raise ValueError(f"{p_str}: unexpected format {data.get('format')!r}")
         combined.extend(data["results"])

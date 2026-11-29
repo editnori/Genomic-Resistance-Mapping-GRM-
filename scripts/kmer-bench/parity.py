@@ -12,7 +12,16 @@ import hashlib
 import json
 import pathlib
 import struct
-from typing import Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
+
+
+def _reject_nonfinite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def loads_strict_json(text: str) -> Any:
+    """Parses JSON strictly, refusing NaN, Infinity, and -Infinity constants."""
+    return json.loads(text, parse_constant=_reject_nonfinite_json_constant)
 
 
 MIN_K = 5
@@ -353,7 +362,7 @@ def read_kset(
                 raise ValueError(f"{path}: missing sidecar json")
         else:
             try:
-                sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+                sidecar = loads_strict_json(sidecar_path.read_text(encoding="utf-8"))
             except (OSError, ValueError, json.JSONDecodeError) as exc:
                 raise ValueError(f"{path}: unreadable sidecar json: {exc}") from exc
             if not isinstance(sidecar, dict):
@@ -904,7 +913,7 @@ def read_grm_matrix(matrix_dir: pathlib.Path) -> GrmMatrixData:
     summary_path = matrix_dir / "matrix.json"
     if not summary_path.is_file():
         raise ValueError(f"{matrix_dir}: missing matrix.json")
-    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary = loads_strict_json(summary_path.read_text(encoding="utf-8"))
     k = int(summary["k"])
     space = KmerSpace(k)
     genomes = tuple(str(g) for g in summary["genomes"])
@@ -1005,7 +1014,7 @@ def verify_grm_unitig_build(
     genomes_tsv_path = build_dir / "genomes.tsv"
     if not build_json_path.is_file() or not genomes_tsv_path.is_file():
         raise ValueError(f"{build_dir}: missing build.json or genomes.tsv")
-    build_meta = json.loads(build_json_path.read_text(encoding="utf-8"))
+    build_meta = loads_strict_json(build_json_path.read_text(encoding="utf-8"))
     if build_meta.get("kind") != "unitigs":
         raise ValueError(f"{build_dir}: expected unitigs build, got {build_meta.get('kind')!r}")
 

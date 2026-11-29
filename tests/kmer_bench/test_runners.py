@@ -610,6 +610,10 @@ out_fa.write_text(''.join(f'>{{n}}\\n{{s}}\\n' for n, s in seqs), encoding='asci
                         self.assertEqual(rec["parity"]["check_type"], "mock_self_check")
                     else:
                         self.assertEqual(rec["status"], "not_comparable", (wl, tool, rec))
+                        self.assertIs(rec["parity"]["self_check"], True, (wl, tool, rec))
+                        self.assertEqual(rec["parity"]["check_type"], "mock_self_check", (wl, tool, rec))
+                        self.assertIsNone(rec["parity"]["ok"], (wl, tool, rec))
+                        self.assertIs(rec["parity"]["checked"], False, (wl, tool, rec))
                     results.append(rec)
 
             # F39 & C5: grm T1 mock uses 6 B/k-mer over all genomes; kmc3 T1 uses 5 B/k-mer over genome 0.
@@ -955,6 +959,19 @@ out_fa.write_text(''.join(f'>{{n}}\\n{{s}}\\n' for n, s in seqs), encoding='asci
         # Confirm real registry character classes remain intact alongside synthetic Z prefixes.
         self.assertIn("GC[AFZ]_", runners.ASSEMBLY_ACC_RE.pattern)
         self.assertIn("[SEDZ]RR", runners.RUN_ACC_RE.pattern)
+
+        # Ruling 90 Findings 2 & 3 (Z38, Z39): stand-in assembly and run prefixes must match
+        # realistic 6-, 7-, and 9-digit lengths (plus 5-digit run), not only 10+ digit lengths.
+        for n_digits in (6, 7, 9):
+            digits = "9" * n_digits
+            asm_bare = "".join(("GC", "Z_", digits))
+            asm_ver = f"{asm_bare}.1"
+            run_tok = "".join(("Z", "RR", digits))
+            with self.subTest(standin_digits=n_digits):
+                self.assertEqual(runners.scan_for_leaks(f"asm {asm_bare} here"), ["assembly_accession"])
+                self.assertEqual(runners.scan_for_leaks(f"asm {asm_ver} here"), ["assembly_accession"])
+                self.assertEqual(runners.scan_for_leaks(f"run {run_tok} here"), ["run_accession"])
+        self.assertEqual(runners.scan_for_leaks(f"run {''.join(('Z', 'RR', '9' * 5))} here"), ["run_accession"])
 
         for want_tag, sample in planted_cases:
             with self.subTest(tag=want_tag):
@@ -2627,6 +2644,50 @@ if '-o' in args:
                     self.assertFalse(rec["parity"]["ok"])
                     self.assertIn("unreadable tool output", rec["parity"]["reason"])
 
+            # Ruling 90 Findings 4 & 5: OverflowError in _READ_ERRORS is caught cleanly in both
+            # step.time parsing and _verify_real_output without aborting with an unhandled traceback.
+            cdir_ovf = root / "cohort_ovf"
+            m_ovf = self._make_cohort(
+                cdir_ovf, n_genomes=2, k=15, core_len=180, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=60, n_plasmids=0, generate_reads=False,
+            )
+            p_ovf_time = runners.build_command_plan(
+                "jellyfish", "T1", cdir_ovf, root / "w_ovf_time", k=15, binary_override=str(jf_stub), cohort_manifest=m_ovf
+            )
+            orig_parse_time = runners.parse_gnu_time_v
+
+            def _raise_ovf_time(_text: str):
+                raise OverflowError("int too large to convert to float")
+
+            runners.parse_gnu_time_v = _raise_ovf_time
+            try:
+                rec_ovf_time = runners.execute_case(p_ovf_time, m_ovf, cdir_ovf, mode="real", skip_missing=False)
+            finally:
+                runners.parse_gnu_time_v = orig_parse_time
+            self.assertEqual(rec_ovf_time["status"], "failed_time_parse")
+            self.assertEqual(rec_ovf_time["parity"]["kind"], "time_parse_error")
+            self.assertIs(rec_ovf_time["parity"]["ok"], False)
+            self.assertIsNone(rec_ovf_time["timing"])
+            self.assertIn("int too large", rec_ovf_time["parity"]["reason"])
+
+            p_ovf_ver = runners.build_command_plan(
+                "jellyfish", "T1", cdir_ovf, root / "w_ovf_ver", k=15, binary_override=str(jf_stub), cohort_manifest=m_ovf
+            )
+            orig_verify = runners._verify_real_output
+
+            def _raise_ovf_verify(*_args, **_kwargs):
+                raise OverflowError("overflow reading output")
+
+            runners._verify_real_output = _raise_ovf_verify
+            try:
+                rec_ovf_ver = runners.execute_case(p_ovf_ver, m_ovf, cdir_ovf, mode="real", skip_missing=False)
+            finally:
+                runners._verify_real_output = orig_verify
+            self.assertEqual(rec_ovf_ver["status"], "parity_failed")
+            self.assertEqual(rec_ovf_ver["parity"]["kind"], "read_error")
+            self.assertIs(rec_ovf_ver["parity"]["ok"], False)
+            self.assertIn("unreadable tool output", rec_ovf_ver["parity"]["reason"])
+
     def test_parse_gnu_time_v_rejects_nonfinite_negative_overbound_and_json_disallows_nan(self):
         # Covers Ruling 85 Finding 1 + Lead addition on 1: finite, non-negative, and bounded checks on
         # every numeric field in parse_gnu_time_v (directly and end-to-end via cli.py run) plus allow_nan=False.
@@ -2732,8 +2793,12 @@ if '-o' in args:
             ("wall_mmss_over_min", {"wall": f"{int(runners.MAX_TIME_SECONDS) + 1}:00"}, "exceeds bound"),
             ("wall_mmss_400d_min", {"wall": f"{'9' * 400}:00"}, "exceeds bound"),
             ("wall_hhmmss_over_total", {"wall": "277:46:41"}, "exceeds bound"),
-            ("wall_hhmmss_over_hr", {"wall": f"{int(runners.MAX_TIME_SECONDS) + 1}:00:00"}, "exceeds bound"),
-            ("wall_hhmmss_over_min", {"wall": f"0:{int(runners.MAX_TIME_SECONDS) + 1}:00"}, "exceeds bound"),
+            ("wall_hhmmss_over_hr", {"wall": f"{int(runners.MAX_TIME_SECONDS) + 1}:00:00"}, "elapsed_hours exceeds bound"),
+            ("wall_hhmmss_25d_hr", {"wall": f"{'9' * 25}:00:00"}, "elapsed_hours exceeds bound"),
+            ("wall_hhmmss_400d_hr", {"wall": f"{'9' * 400}:00:00"}, "elapsed_hours exceeds bound"),
+            ("wall_hhmmss_over_min", {"wall": f"0:{int(runners.MAX_TIME_SECONDS) + 1}:00"}, "elapsed_minutes exceeds bound"),
+            ("wall_hhmmss_25d_min", {"wall": f"0:{'9' * 25}:00"}, "elapsed_minutes exceeds bound"),
+            ("wall_hhmmss_400d_min", {"wall": f"0:{'9' * 400}:00"}, "elapsed_minutes exceeds bound"),
             ("rss_neg", {"rss": "-1"}, "must be non-negative"),
             ("rss_neg_zero", {"rss": "-0"}, "must be non-negative"),
             ("rss_over", {"rss": str(runners.MAX_RSS_KB + 1)}, "exceeds bound"),
@@ -2774,6 +2839,10 @@ if '-o' in args:
                 ("neg_wall", _build_time_text(wall="-5:00")),
                 ("inf_sys", _build_time_text(sys="inf")),
                 ("huge_rss", _build_time_text(rss="9" * 25)),
+                ("wall_25d_hr", _build_time_text(wall=f"{'9' * 25}:00:00")),
+                ("wall_400d_hr", _build_time_text(wall=f"{'9' * 400}:00:00")),
+                ("wall_25d_min", _build_time_text(wall=f"0:{'9' * 25}:00")),
+                ("wall_400d_min", _build_time_text(wall=f"0:{'9' * 400}:00")),
             )
             for tag, time_payload in e2e_cases:
                 with self.subTest(e2e=tag):
@@ -2900,6 +2969,7 @@ if '-o' in args:
                 self.assertIs(by_key[key]["parity"]["ok"], True, key)
             for key in (("T2", "grm"), ("T4", "grm"), ("T5", "grm")):
                 self.assertEqual(by_key[key]["status"], "not_comparable", key)
+                self.assertIs(by_key[key]["parity"]["self_check"], True, key)
 
             # Mismatched k on a --no-reads cohort in --dry-run also never KeyErrors in _reference_kmer_count.
             out_dry = root / "out_dry_noreads"
@@ -2951,6 +3021,197 @@ if '-o' in args:
             plan_t2 = runners.build_command_plan("kmc3", "T2", cdir_rd, root / "w_del_r2", k=15, cohort_manifest=m_rd)
             rec_del = runners.execute_case(plan_t2, m_rd, cdir_rd, mode="mock")
             self.assertEqual(rec_del["status"], "skipped_no_reads")
+
+            # Ruling 90 Finding 6 (Z23): missing R2 file on a k=31 cohort run in mock mode on T2 & T5
+            # at a k off the manifest's (k=25) yields skipped_no_reads with no FileNotFoundError.
+            cdir_z23 = root / "cohort_z23"
+            m_z23 = self._make_cohort(
+                cdir_z23, n_genomes=2, k=31, core_len=240, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=80, n_plasmids=0,
+                read_coverage=6.0, read_length=60, insert_size=110,
+            )
+            (cdir_z23 / m_z23["genomes"][0]["reads_r2"]).unlink()
+            out_z23 = root / "out_z23"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_z23 = cli.main([
+                    "run", "--cohort-dir", str(cdir_z23), "--out-dir", str(out_z23),
+                    "--workloads", "T2,T5", "--tools", "kmc3,kmtricks", "--k", "25", "--mock",
+                ])
+            self.assertEqual(rc_z23, 0)
+            doc_z23 = runners.loads_strict_json((out_z23 / "bench.json").read_text(encoding="utf-8"))
+            by_z23 = {(r["workload"], r["tool"]): r for r in doc_z23["results"]}
+            self.assertEqual(by_z23[("T2", "kmc3")]["status"], "skipped_no_reads")
+            self.assertEqual(by_z23[("T5", "kmtricks")]["status"], "skipped_no_reads")
+
+            # Ruling 90 Finding 7 (Z24): cohort with reads kept on disk and reads_truth removed from
+            # manifest.json runs mock T2 cleanly (ok, no KeyError) at the manifest's k.
+            cdir_z24 = root / "cohort_z24"
+            m_z24 = self._make_cohort(
+                cdir_z24, n_genomes=2, k=21, core_len=240, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=80, n_plasmids=0,
+                read_coverage=6.0, read_length=60, insert_size=110,
+            )
+            m_z24_stripped = {
+                **m_z24,
+                "genomes": [{k: v for k, v in g.items() if k != "reads_truth"} for g in m_z24["genomes"]],
+            }
+            (cdir_z24 / "manifest.json").write_text(
+                json.dumps(m_z24_stripped, indent=2, sort_keys=True, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+            out_z24 = root / "out_z24"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_z24 = cli.main([
+                    "run", "--cohort-dir", str(cdir_z24), "--out-dir", str(out_z24),
+                    "--workloads", "T2", "--tools", "kmc3", "--k", "21", "--mock",
+                ])
+            self.assertEqual(rc_z24, 0)
+            doc_z24 = runners.loads_strict_json((out_z24 / "bench.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(doc_z24["results"]), 1)
+            rec_z24 = doc_z24["results"][0]
+            self.assertEqual(rec_z24["status"], "ok")
+            self.assertIs(rec_z24["parity"]["ok"], True)
+            self.assertGreater(rec_z24["disk"]["kmers_counted"], 0)
+
+    def test_strict_json_readers_and_summarize_reject_nan_and_infinity(self):
+        # Ruling 90 Finding 9: summarize and every JSON read in scripts/kmer-bench/ must refuse
+        # NaN, Infinity, and -Infinity constants without writing any TSV/Markdown output.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            clean_row = {
+                "workload": "T1",
+                "tool": "grm",
+                "variant": "default",
+                "k": 15,
+                "min_abundance": 1,
+                "threads": 4,
+                "mem_gb": 8,
+                "cohort_genomes": 2,
+                "mode": "real",
+                "comparable": True,
+                "synthetic_placeholder": False,
+                "provenance": {"binary_sha256": "a" * 64},
+                "commands": [["grm"]],
+                "status": "ok",
+                "timing": {
+                    "wall_seconds": 1.25,
+                    "user_seconds": 1.0,
+                    "sys_seconds": 0.2,
+                    "max_rss_kb": 4096,
+                    "exit_status": 0,
+                },
+                "disk": {
+                    "peak_temp_bytes": 100,
+                    "final_artifact_bytes": 1000,
+                    "peak_total_bytes": 1100,
+                    "kmers_counted": 100,
+                    "bytes_per_kmer": 10.0,
+                },
+                "parity": {"ok": True, "checked": True, "self_check": False},
+                "self_check_ok": None,
+                "stderr_tail": None,
+                "notes": "ok",
+            }
+            base_doc = {"format": runners.BENCH_FORMAT, "cohort_summary": {"n_genomes": 2}, "results": [clean_row]}
+            base_json = json.dumps(base_doc, indent=2, sort_keys=True, allow_nan=False)
+
+            # 1. summarize rejects NaN, Infinity, and -Infinity in wall_seconds and in cohort_summary,
+            #    writing zero TSV or Markdown files.
+            for tok in ("NaN", "Infinity", "-Infinity"):
+                with self.subTest(summarize_wall=tok):
+                    bad_path = root / f"bench_wall_{tok}.json"
+                    bad_path.write_text(base_json.replace("1.25", tok, 1), encoding="utf-8")
+                    tsv_out = root / f"out_wall_{tok}.tsv"
+                    md_out = root / f"out_wall_{tok}.md"
+                    with self.assertRaisesRegex(ValueError, "Non-finite JSON constant not allowed"):
+                        cli.main([
+                            "summarize", "--inputs", str(bad_path),
+                            "--tsv-out", str(tsv_out), "--md-out", str(md_out),
+                        ])
+                    self.assertFalse(tsv_out.exists())
+                    self.assertFalse(md_out.exists())
+
+                with self.subTest(summarize_summary_meta=tok):
+                    bad_meta = root / f"bench_meta_{tok}.json"
+                    bad_meta.write_text(
+                        base_json.replace('"n_genomes": 2', f'"n_genomes": {tok}', 1),
+                        encoding="utf-8",
+                    )
+                    tsv_out = root / f"out_meta_{tok}.tsv"
+                    md_out = root / f"out_meta_{tok}.md"
+                    with self.assertRaisesRegex(ValueError, "Non-finite JSON constant not allowed"):
+                        cli.main([
+                            "summarize", "--inputs", str(bad_meta),
+                            "--tsv-out", str(tsv_out), "--md-out", str(md_out),
+                        ])
+                    self.assertFalse(tsv_out.exists())
+                    self.assertFalse(md_out.exists())
+
+            # Subprocess CLI check: summarize exits non-zero and writes zero files on NaN bench.json.
+            sub_tsv = root / "sub_nan.tsv"
+            sub_md = root / "sub_nan.md"
+            proc = subprocess.run(
+                [
+                    sys.executable, "-s", "-P", "-B", "-W", "error", str(common.SCRIPT_DIR / "cli.py"),
+                    "summarize", "--inputs", str(root / "bench_wall_NaN.json"),
+                    "--tsv-out", str(sub_tsv), "--md-out", str(sub_md),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("Non-finite JSON constant not allowed", proc.stderr)
+            self.assertFalse(sub_tsv.exists())
+            self.assertFalse(sub_md.exists())
+
+            # 2. Direct render_summary_tsv and render_summary_markdown refuse non-finite floats too.
+            for bad_f in (float("nan"), float("inf"), float("-inf")):
+                row_bad_wall = {**clean_row, "timing": {**clean_row["timing"], "wall_seconds": bad_f}}
+                row_bad_bpk = {**clean_row, "disk": {**clean_row["disk"], "bytes_per_kmer": bad_f}}
+                with self.assertRaisesRegex(ValueError, "non-finite float"):
+                    runners.render_summary_tsv([row_bad_wall])
+                with self.assertRaisesRegex(ValueError, "non-finite float"):
+                    runners.render_summary_markdown([row_bad_wall])
+                with self.assertRaisesRegex(ValueError, "non-finite float"):
+                    runners.render_summary_markdown([row_bad_bpk])
+
+            # 3. cli.py run and runners._resolve_sample_paths refuse NaN in manifest.json.
+            cdir = root / "cohort_nan_manifest"
+            self._make_cohort(
+                cdir, n_genomes=2, k=15, core_len=180, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=60, n_plasmids=0, generate_reads=False,
+            )
+            m_text = (cdir / "manifest.json").read_text(encoding="utf-8")
+            (cdir / "manifest.json").write_text(m_text.replace('"seed": 17', '"seed": NaN', 1), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Non-finite JSON constant not allowed"):
+                cli.main([
+                    "run", "--cohort-dir", str(cdir), "--out-dir", str(root / "out_nan_run"),
+                    "--workloads", "T1", "--tools", "grm", "--k", "15", "--dry-run",
+                ])
+            with self.assertRaisesRegex(ValueError, "Non-finite JSON constant not allowed"):
+                runners._resolve_sample_paths(cdir, None)
+
+            # 4. parity.py readers (read_kset sidecar, read_grm_matrix, verify_grm_unitig_build) refuse NaN.
+            space15 = parity.KmerSpace(15)
+            kset_p = root / "nan_sidecar.kset"
+            parity.write_kset(kset_p, "g0", space15, [space15.mix(0)])
+            (root / "nan_sidecar.json").write_text('{"kset_digest": "0000000000000000", "n_kmers": NaN}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Non-finite JSON constant not allowed"):
+                parity.read_kset(kset_p, require_sidecar=True)
+
+            mat_dir = root / "nan_mat"
+            mat_dir.mkdir()
+            (mat_dir / "matrix.json").write_text('{"k": NaN}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Non-finite JSON constant not allowed"):
+                parity.read_grm_matrix(mat_dir)
+
+            ub_dir = root / "nan_unitigs"
+            ub_dir.mkdir()
+            (ub_dir / "genomes.tsv").write_text("genome\tunitigs_held\tunitigs_in_part\tkmers_without_unitig\n", encoding="utf-8")
+            (ub_dir / "build.json").write_text('{"kind": "unitigs", "graph_kmers": Infinity}', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Non-finite JSON constant not allowed"):
+                parity.verify_grm_unitig_build(ub_dir, [[0]], ["g0"], k=15)
 
 
 if __name__ == "__main__":

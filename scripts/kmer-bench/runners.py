@@ -37,6 +37,7 @@ def _load_sibling(name: str):
 
 
 parity = _load_sibling("parity")
+loads_strict_json = parity.loads_strict_json
 
 BENCH_FORMAT = "grm-kmer-bench-v1"
 
@@ -825,7 +826,7 @@ def _resolve_sample_paths(
         mp = cohort_dir / "manifest.json"
         if mp.is_file():
             try:
-                manifest = json.loads(mp.read_text(encoding="utf-8"))
+                manifest = loads_strict_json(mp.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 manifest = None
 
@@ -1326,7 +1327,7 @@ def _reference_kmer_count(
     return parity.build_reference_matrix(sets, k=plan.k, min_support=plan.min_support).kmers_kept
 
 
-_READ_ERRORS = (OSError, ValueError, KeyError, json.JSONDecodeError, EOFError, zlib.error, struct.error)
+_READ_ERRORS = (OSError, ValueError, OverflowError, KeyError, json.JSONDecodeError, EOFError, zlib.error, struct.error)
 
 
 def _relativize_text(
@@ -2580,6 +2581,8 @@ def render_summary_tsv(
             if isinstance(v, bool):
                 return "true" if v else "false"
             if isinstance(v, float):
+                if not math.isfinite(v):
+                    raise ValueError(f"non-finite float in summary output: {v!r}")
                 return f"{v:.6f}"
             return str(v)
 
@@ -2659,10 +2662,16 @@ def render_summary_markdown(
         t = r.get("timing") or {}
         d = r.get("disk") or {}
         p = r.get("parity") or {}
-        wall = f"{t['wall_seconds']:.3f}" if "wall_seconds" in t and t["wall_seconds"] is not None else "-"
+        wall_val = t.get("wall_seconds")
+        if isinstance(wall_val, float) and not math.isfinite(wall_val):
+            raise ValueError(f"non-finite float in summary output: {wall_val!r}")
+        wall = f"{wall_val:.3f}" if wall_val is not None else "-"
         rss = str(t["max_rss_kb"]) if "max_rss_kb" in t and t["max_rss_kb"] is not None else "-"
         art = str(d["final_artifact_bytes"]) if "final_artifact_bytes" in d and d["final_artifact_bytes"] is not None else "-"
-        bpk = f"{d['bytes_per_kmer']:.2f}" if d.get("bytes_per_kmer") is not None else "-"
+        bpk_val = d.get("bytes_per_kmer")
+        if isinstance(bpk_val, float) and not math.isfinite(bpk_val):
+            raise ValueError(f"non-finite float in summary output: {bpk_val!r}")
+        bpk = f"{bpk_val:.2f}" if bpk_val is not None else "-"
         if r.get("mode") == "mock_self_check":
             sc_ok = r.get("self_check_ok") if r.get("self_check_ok") is not None else p.get("ok")
             par = "self_check_pass" if sc_ok is True else ("self_check_fail" if sc_ok is False else "-")

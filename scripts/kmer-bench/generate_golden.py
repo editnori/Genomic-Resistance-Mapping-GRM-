@@ -19,6 +19,14 @@ import tempfile
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 GOLDEN_FORMAT = "grm-kmer-bench-golden-v1"
+
+
+def _reject_nonfinite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _loads_strict_json(text: str) -> Any:
+    return json.loads(text, parse_constant=_reject_nonfinite_json_constant)
 _MASK64 = 0xFFFF_FFFF_FFFF_FFFF
 _BASES = "ACGT"
 _KSET_MAGIC = b"GRMKSET1"
@@ -259,7 +267,7 @@ def generate_golden(grm_bin: pathlib.Path) -> Dict[str, Any]:
             kdir = d / "species" / "vec" / "ksets"
             for name, x in MIX_INPUT_VECTORS[k]:
                 kset_raw = (kdir / f"{name}.kset").read_bytes()
-                sidecar = json.loads((kdir / f"{name}.json").read_text(encoding="utf-8"))
+                sidecar = _loads_strict_json((kdir / f"{name}.json").read_text(encoding="utf-8"))
                 entries.append({
                     "fnv1a64_digest": sidecar["kset_digest"],
                     "header_24_hex": kset_raw[:24].hex(),
@@ -284,7 +292,7 @@ def generate_golden(grm_bin: pathlib.Path) -> Dict[str, Any]:
             )
             kdir = d / "species" / "kfx" / "ksets"
             kset_raw = (kdir / f"{name}.kset").read_bytes()
-            sidecar = json.loads((kdir / f"{name}.json").read_text(encoding="utf-8"))
+            sidecar = _loads_strict_json((kdir / f"{name}.json").read_text(encoding="utf-8"))
             kset_fixtures[str(k)] = {
                 "fnv1a64_digest": sidecar["kset_digest"],
                 "header_24_hex": kset_raw[:24].hex(),
@@ -318,7 +326,7 @@ def generate_golden(grm_bin: pathlib.Path) -> Dict[str, Any]:
             )
             mdir = d / "species" / label / "matrix"
             mjson_raw = (mdir / "matrix.json").read_bytes()
-            mjson = json.loads(mjson_raw.decode("utf-8"))
+            mjson = _loads_strict_json(mjson_raw.decode("utf-8"))
             matrix_fixtures[label] = {
                 "k": int(mjson["k"]),
                 "kmer_offsets_bin_sha256": _sha256_file(mdir / "kmer_offsets.bin"),
@@ -348,7 +356,7 @@ def generate_golden(grm_bin: pathlib.Path) -> Dict[str, Any]:
             ],
             cwd=root,
         )
-        u6_build = json.loads((u6_out / "build.json").read_text(encoding="utf-8"))
+        u6_build = _loads_strict_json((u6_out / "build.json").read_text(encoding="utf-8"))
         u6_mat = u6_out / "matrix"
         unitig_fixture: Dict[str, Any] = {
             "genomes_tsv_rows": _parse_genomes_tsv(u6_out / "genomes.tsv"),
@@ -416,7 +424,7 @@ def generate_golden(grm_bin: pathlib.Path) -> Dict[str, Any]:
             ],
             cwd=root,
         )
-        snp_build = json.loads((snp_out / "build.json").read_text(encoding="utf-8"))
+        snp_build = _loads_strict_json((snp_out / "build.json").read_text(encoding="utf-8"))
         snp_mat = snp_out / "matrix"
         unitig_snp_equality: Dict[str, Any] = {
             "equality": snp_build["equality"],
