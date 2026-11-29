@@ -117,6 +117,12 @@ VALID_HOLDOUT_FALLBACKS = frozenset({
     "no_grouping_provided_fallback_sample_holdout",
 })
 
+REQUIRED_UNAVAILABLE_KEYS = (
+    "unavailable",
+    "released_unavailable",
+    "ordered_unavailable",
+    "median_unavailable",
+)
 RESULT_REQUIRED_KEYS = (
     "format",
     "evaluation_revision",
@@ -134,10 +140,7 @@ RESULT_REQUIRED_KEYS = (
     "class_check",
     "n_mic",
     "n_exact",
-    "unavailable",
-    "released_unavailable",
-    "ordered_unavailable",
-    "median_unavailable",
+    *REQUIRED_UNAVAILABLE_KEYS,
     "folds",
     "tested",
     "seconds",
@@ -172,7 +175,52 @@ ORDERED_REQUIRED_KEYS = (
     "pav_changed",
 )
 HOLDOUT_REQUIRED_KEYS = ("unit", "groups", "fit_mic", "val_mic")
+HOLDOUT_ALLOWED_KEYS = frozenset((*HOLDOUT_REQUIRED_KEYS, "fallback"))
 TESTED_REQUIRED_KEYS = ("fold", "log2", "censor", "resistant", "released", "ordered", "median")
+
+# Exact per-arm fold dict key allowlists matching src/learn/micplan.rs in #224 and #226.
+ARM_FOLD_ALLOWED_KEYS = {
+    "ordered": frozenset(ORDERED_REQUIRED_KEYS),
+    "grouped-holdout": frozenset({"trees", "candidates", "holdout"}),
+    "censored-screen": frozenset({"trees", "candidates", "holdout", "screen"}),
+    "aft": frozenset({"trees", "candidates", "sigma", "val_nll", "test_nll", "holdout", "screen"}),
+    "aft-amr": frozenset({"trees", "candidates", "sigma", "val_nll", "test_nll", "holdout", "screen"}),
+    "linear-aft-amr": frozenset({
+        "candidates", "features_used", "sigma", "lambda", "iterations",
+        "val_nll", "test_nll", "holdout",
+    }),
+    "amr-plus-k31-resid": frozenset({
+        "base_arm", "base_trees", "residual_trees", "base_candidates", "k31_candidates",
+        "sigma", "base_val_nll", "val_nll", "test_nll", "holdout", "base_screen",
+    }),
+}
+
+# Exact per-arm fold keys copied into folds.tsv (strict subset of ARM_FOLD_ALLOWED_KEYS).
+ARM_FOLD_COPIED_KEYS = {
+    "ordered": frozenset(),
+    "grouped-holdout": frozenset({"trees", "holdout"}),
+    "censored-screen": frozenset({"trees", "holdout"}),
+    "aft": frozenset({"sigma", "trees", "holdout"}),
+    "aft-amr": frozenset({"sigma", "trees", "holdout"}),
+    "linear-aft-amr": frozenset({"sigma", "lambda", "holdout"}),
+    "amr-plus-k31-resid": frozenset({"sigma", "base_trees", "residual_trees", "holdout"}),
+}
+
+FOLD_SCREEN_FIELDS = tuple(
+    (ARM_BY_NAME[arm].fold_key, screen_key)
+    for arm, keys in ARM_FOLD_ALLOWED_KEYS.items()
+    for screen_key in ("screen", "base_screen")
+    if screen_key in keys
+)
+
+# All 16 free-text fields that may pass validation in grm-mic-plan-result-v1.
+FREE_TEXT_RESULT_PATHS = (
+    *REQUIRED_UNAVAILABLE_KEYS,
+    *OPTIONAL_UNAVAILABLE_KEYS,
+    "class_check",
+    "program_inputs.catalog_version",
+    *(f"folds.{fold_key}.{screen_key}.fallback" for fold_key, screen_key in FOLD_SCREEN_FIELDS),
+)
 
 PROGRAM_REQUIRED_COUNTS = (
     "program_names_seen",
@@ -363,6 +411,7 @@ def read_expect(path):
     if not rows or rows[0] != EXPECT_COLUMNS:
         raise ValueError(f"{path}: columns {rows[0] if rows else []}, want {EXPECT_COLUMNS}")
     out = []
+    seen = set()
     for i, cells in enumerate(rows[1:], start=2):
         if len(cells) != len(EXPECT_COLUMNS):
             raise ValueError(f"{path}: line {i} has {len(cells)} cells, want {len(EXPECT_COLUMNS)}")
@@ -372,6 +421,10 @@ def read_expect(path):
                 raise ValueError(f"{path}: line {i} has invalid {col}")
         if not SEED_INT_RE.fullmatch(rec["seed"]) or not is_i32(int(rec["seed"])):
             raise ValueError(f"{path}: line {i} has invalid seed {rec['seed']!r}")
+        key = (rec["dataset"], rec["split"], rec["seed"])
+        if key in seen:
+            raise ValueError(f"{path}: line {i} repeats {key}")
+        seen.add(key)
         out.append(rec)
     return out
 
@@ -543,6 +596,8 @@ def _valid_holdout(holdout) -> bool:
         return False
     if not all(k in holdout for k in HOLDOUT_REQUIRED_KEYS):
         return False
+    if not set(holdout.keys()).issubset(HOLDOUT_ALLOWED_KEYS):
+        return False
     unit = holdout["unit"]
     if not isinstance(unit, str) or unit not in VALID_HOLDOUT_UNITS:
         return False
@@ -563,6 +618,8 @@ def _valid_ordered_fold(ordered) -> bool:
     if not isinstance(ordered, dict):
         return False
     if not all(k in ordered for k in ORDERED_REQUIRED_KEYS):
+        return False
+    if not set(ordered.keys()).issubset(ARM_FOLD_ALLOWED_KEYS["ordered"]):
         return False
     if not (is_i32(ordered["lo"]) and is_i32(ordered["hi"])):
         return False
@@ -596,11 +653,17 @@ def _valid_fold_metadata(fold: dict) -> bool:
     ordered = fold["ordered"]
     if ordered is not None and not _valid_ordered_fold(ordered):
         return False
-    for key in ("grouped_holdout", "censored_screen", "aft", "aft_amr"):
+    for arm_name, key in (
+        ("grouped-holdout", "grouped_holdout"),
+        ("censored-screen", "censored_screen"),
+        ("aft", "aft"),
+        ("aft-amr", "aft_amr"),
+    ):
         arm_fold = fold.get(key)
         if arm_fold is not None:
             if (
                 not isinstance(arm_fold, dict)
+                or not set(arm_fold.keys()).issubset(ARM_FOLD_ALLOWED_KEYS[arm_name])
                 or "trees" not in arm_fold
                 or "holdout" not in arm_fold
                 or not is_nonneg_int(arm_fold["trees"])
@@ -609,12 +672,23 @@ def _valid_fold_metadata(fold: dict) -> bool:
                 return False
             if "candidates" in arm_fold and not is_nonneg_int(arm_fold["candidates"]):
                 return False
+            if "sigma" in ARM_FOLD_COPIED_KEYS[arm_name]:
+                if (
+                    "sigma" not in arm_fold
+                    or not (is_finite_number(arm_fold["sigma"]) and float(arm_fold["sigma"]) > 0.0)
+                ):
+                    return False
     lin_fold = fold.get("linear_aft_amr")
     if lin_fold is not None:
         if (
             not isinstance(lin_fold, dict)
+            or not set(lin_fold.keys()).issubset(ARM_FOLD_ALLOWED_KEYS["linear-aft-amr"])
             or "holdout" not in lin_fold
             or not _valid_holdout(lin_fold["holdout"])
+            or "sigma" not in lin_fold
+            or not (is_finite_number(lin_fold["sigma"]) and float(lin_fold["sigma"]) > 0.0)
+            or "lambda" not in lin_fold
+            or not (is_finite_number(lin_fold["lambda"]) and float(lin_fold["lambda"]) > 0.0)
         ):
             return False
         for k in ("candidates", "features_used", "iterations"):
@@ -624,12 +698,15 @@ def _valid_fold_metadata(fold: dict) -> bool:
     if res_fold is not None:
         if (
             not isinstance(res_fold, dict)
+            or not set(res_fold.keys()).issubset(ARM_FOLD_ALLOWED_KEYS["amr-plus-k31-resid"])
             or "base_trees" not in res_fold
             or "residual_trees" not in res_fold
             or "holdout" not in res_fold
             or not is_nonneg_int(res_fold["base_trees"])
             or not is_nonneg_int(res_fold["residual_trees"])
             or not _valid_holdout(res_fold["holdout"])
+            or "sigma" not in res_fold
+            or not (is_finite_number(res_fold["sigma"]) and float(res_fold["sigma"]) > 0.0)
         ):
             return False
         for k in ("base_candidates", "k31_candidates"):
@@ -1102,22 +1179,24 @@ def fold_rows_for_arm(result, exp, arm):
         if arm == "released":
             if arm_fold is not None:
                 rec["trees"] = arm_fold
-        elif isinstance(arm_fold, dict):
-            if "sigma" in arm_fold and arm_fold["sigma"] is not None:
+        elif arm in ARM_FOLD_COPIED_KEYS and isinstance(arm_fold, dict):
+            copied = ARM_FOLD_COPIED_KEYS[arm]
+            if "sigma" in copied and "sigma" in arm_fold and arm_fold["sigma"] is not None:
                 rec["sigma"] = f"{float(arm_fold['sigma']):.12g}"
-            if "lambda" in arm_fold and arm_fold["lambda"] is not None:
+            if "lambda" in copied and "lambda" in arm_fold and arm_fold["lambda"] is not None:
                 rec["lambda"] = f"{float(arm_fold['lambda']):.12g}"
-            if "trees" in arm_fold and arm_fold["trees"] is not None:
+            if "trees" in copied and "trees" in arm_fold and arm_fold["trees"] is not None:
                 rec["trees"] = arm_fold["trees"]
-            elif "base_trees" in arm_fold and arm_fold["base_trees"] is not None:
+            elif "base_trees" in copied and "base_trees" in arm_fold and arm_fold["base_trees"] is not None:
                 rec["trees"] = arm_fold["base_trees"]
-            if "residual_trees" in arm_fold and arm_fold["residual_trees"] is not None:
+            if "residual_trees" in copied and "residual_trees" in arm_fold and arm_fold["residual_trees"] is not None:
                 rec["residual_trees"] = arm_fold["residual_trees"]
-            holdout = arm_fold.get("holdout")
-            if isinstance(holdout, dict):
-                rec["holdout_unit"] = holdout.get("unit", "")
-                rec["holdout_groups"] = holdout.get("groups", "")
-                rec["holdout_fallback"] = holdout.get("fallback") or ""
+            if "holdout" in copied:
+                holdout = arm_fold.get("holdout")
+                if isinstance(holdout, dict):
+                    rec["holdout_unit"] = holdout.get("unit", "")
+                    rec["holdout_groups"] = holdout.get("groups", "")
+                    rec["holdout_fallback"] = holdout.get("fallback") or ""
 
         if not why and len(mine) >= MIN_FIGURE_N:
             pred = [step(arm, r.get(spec.json_key)) for r in mine]
@@ -1157,7 +1236,7 @@ def _valid_result_format(result, exp) -> bool:
         return False
     if not (is_finite_number(result["seconds"]) and float(result["seconds"]) >= 0.0):
         return False
-    for k in ("unavailable", "released_unavailable", "ordered_unavailable", "median_unavailable"):
+    for k in REQUIRED_UNAVAILABLE_KEYS:
         if result[k] is not None and not is_nonempty_str(result[k]):
             return False
     for k in OPTIONAL_UNAVAILABLE_KEYS:

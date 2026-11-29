@@ -281,7 +281,11 @@ def result(
         "unavailable": unavailable,
         "released_unavailable": arm_unavailable.get("released") if "released" in arms else None,
         "ordered_unavailable": arm_unavailable.get("ordered") if "ordered" in arms else None,
-        "median_unavailable": "fold 0's training genomes hold no exact MIC" if median_missing else None,
+        "median_unavailable": (
+            arm_unavailable.get("median", "fold 0's training genomes hold no exact MIC")
+            if median_missing
+            else arm_unavailable.get("median")
+        ),
         "folds": fold_docs,
         "tested": clean_rows,
         "seconds": 0.5,

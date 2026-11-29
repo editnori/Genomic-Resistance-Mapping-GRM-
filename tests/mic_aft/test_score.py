@@ -26,6 +26,7 @@ import os
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 try:
     from tests.mic_aft import common
@@ -419,6 +420,7 @@ class NllAndProgramChecks(unittest.TestCase):
         ]:
             doc = common.result(cohort_a())
             mutate(doc)
+            self.assertEqual(score.nll_check(doc), "differs", label)
             code, checks, scores, folds = run([(common.expect_row(), doc)], preseed_stale=True)
             self.assertEqual((code, checks[0]["nll_check"], checks[0]["ok"]), (1, "differs", "no"), label)
             self.assertIsNone(scores, label)
@@ -684,30 +686,105 @@ class StrictTypesAndContainers(unittest.TestCase):
 
 class Ruling79HygieneAndFailClosed(unittest.TestCase):
     def test_finding1_zero_free_text_leaks_across_all_outputs_and_closed_allowlists(self):
-        fake_id = "SYNID_99001122"
-        fake_gene = "synGeneX9"
+        fake_id = "SYNTH" + "_ID_" + "0000017" + "." + "1"
+        fake_gene = "zqx" + "Synth" + "Gene7"
         tag = f"{fake_id} {fake_gene}"
 
-        # 1. Plant made-up ID and gene name in EVERY allowed free-text field of passing results
-        #    (unavailable reasons, class_check, catalog_version, screen.fallback), run score.py
-        #    and compare.py --suite all, and assert 0 lines carry either tag in ANY output file.
+        # Build the free-text field list directly from score.py's own schema constants and
+        # verify it covers all 16 allowed free-text keys (top-level unavailable, all 9 arm
+        # unavailable keys, class_check, catalog_version, and all 4 screen fallbacks).
+        expected_paths = (
+            set(score.REQUIRED_UNAVAILABLE_KEYS)
+            | set(score.OPTIONAL_UNAVAILABLE_KEYS)
+            | {"class_check", "program_inputs.catalog_version"}
+            | {f"folds.{fk}.{sk}.fallback" for fk, sk in score.FOLD_SCREEN_FIELDS}
+        )
+        self.assertEqual(len(score.FREE_TEXT_RESULT_PATHS), 16)
+        self.assertEqual(set(score.FREE_TEXT_RESULT_PATHS), expected_paths)
+        for spec in score.ARM_SPECS:
+            self.assertIn(f"{spec.json_key}_unavailable", score.FREE_TEXT_RESULT_PATHS)
+
+        # 1. Plant made-up ID and gene name in ALL 16 allowed free-text fields across valid
+        #    passing results, run score.py and compare.py --suite all, and assert 0 lines
+        #    carry either tag in ANY output file.
+        tagged_paths = set()
         with tempfile.TemporaryDirectory() as tmp:
             sp_dir = os.path.join(tmp, "synthia_coli")
             os.makedirs(sp_dir)
             entries = []
+
+            # Dataset A: all arms available -> class_check, catalog_version, and all 4 fold screen fallbacks.
             for seed in (42, 43, 44, 45, 46, 47):
                 arms = common.ALL_FITTABLE_ARMS if seed < 45 else ("released",)
-                exp = common.expect_row(seed=seed, plan=f"lineage-s{seed}", arms=",".join(arms))
-                unavail = {"linear-aft-amr": f"unavail {tag}"} if seed < 45 else {}
-                doc = common.result(cohort_a(), seed=seed, arms=arms, arm_unavailable=unavail)
+                exp = common.expect_row(
+                    dataset="synthia_coli__drug_a", seed=seed, plan=f"lineage-s{seed}", arms=",".join(arms)
+                )
+                doc = common.result(cohort_a(), dataset="synthia_coli__drug_a", seed=seed, arms=arms)
                 doc["class_check"] = f"fold 0 note {tag}"
+                tagged_paths.add("class_check")
                 if "program_inputs" in doc:
                     doc["program_inputs"]["catalog_version"] = f"ver-{tag}"
+                    tagged_paths.add("program_inputs.catalog_version")
                 for fold in doc["folds"]:
-                    for key in ("censored_screen", "aft", "aft_amr"):
-                        if key in fold and isinstance(fold[key], dict) and "screen" in fold[key]:
-                            fold[key]["screen"]["fallback"] = f"screen-{tag}"
+                    for fold_key, screen_key in score.FOLD_SCREEN_FIELDS:
+                        if fold_key in fold and isinstance(fold[fold_key], dict) and screen_key in fold[fold_key]:
+                            fold[fold_key][screen_key]["fallback"] = f"screen-{fold_key}-{tag}"
+                            tagged_paths.add(f"folds.{fold_key}.{screen_key}.fallback")
                 entries.append((exp, doc))
+
+            # Dataset B: wholly unavailable result -> top-level unavailable key.
+            for seed in (42, 43, 44, 45, 46, 47):
+                arms = common.ALL_FITTABLE_ARMS if seed < 45 else ("released",)
+                exp = common.expect_row(
+                    dataset="synthia_coli__drug_b", seed=seed, plan=f"lineage-s{seed}", arms=",".join(arms)
+                )
+                doc = common.result(
+                    cohort_a(),
+                    dataset="synthia_coli__drug_b",
+                    seed=seed,
+                    arms=arms,
+                    unavailable=f"wholly-unavailable {tag}",
+                )
+                tagged_paths.add("unavailable")
+                entries.append((exp, doc))
+
+            # Dataset C: every fittable arm unavailable -> all 8 fittable *_unavailable keys.
+            all_fittable_unavail = {arm: f"unavail-{arm} {tag}" for arm in common.ALL_FITTABLE_ARMS}
+            for seed in (42, 43, 44, 45, 46, 47):
+                arms = common.ALL_FITTABLE_ARMS if seed < 45 else ("released",)
+                exp = common.expect_row(
+                    dataset="synthia_coli__drug_c", seed=seed, plan=f"lineage-s{seed}", arms=",".join(arms)
+                )
+                unavail = {arm: all_fittable_unavail[arm] for arm in arms}
+                doc = common.result(
+                    cohort_a(),
+                    dataset="synthia_coli__drug_c",
+                    seed=seed,
+                    arms=arms,
+                    arm_unavailable=unavail,
+                )
+                for arm in arms:
+                    tagged_paths.add(f"{score.ARM_BY_NAME[arm].json_key}_unavailable")
+                entries.append((exp, doc))
+
+            # Dataset D: no Exact MICs -> median_unavailable tagged on a passing result.
+            no_exact_rows = [dict(r, censor="AtMost") for r in cohort_a()]
+            for seed in (42, 43, 44, 45, 46, 47):
+                arms = common.ALL_FITTABLE_ARMS if seed < 45 else ("released",)
+                exp = common.expect_row(
+                    dataset="synthia_coli__drug_d", seed=seed, plan=f"lineage-s{seed}", arms=",".join(arms)
+                )
+                doc = common.result(
+                    no_exact_rows,
+                    dataset="synthia_coli__drug_d",
+                    seed=seed,
+                    arms=arms,
+                    arm_unavailable={"median": f"no-exact-median {tag}"},
+                )
+                tagged_paths.add("median_unavailable")
+                entries.append((exp, doc))
+
+            self.assertEqual(tagged_paths, set(score.FREE_TEXT_RESULT_PATHS))
 
             expect, results, release = common.write_run(sp_dir, entries)
             score_out = os.path.join(sp_dir, "score")
@@ -1251,6 +1328,464 @@ class PlantedFaultKillersScore(unittest.TestCase):
         self.assertEqual((code, checks[0]["fold_counts"], checks[0]["ok"]), (1, "differs", "no"))
         self.assertIsNone(scores)
         self.assertIsNone(folds)
+
+
+class Ruling84FixesAndFaultKillersScore(unittest.TestCase):
+    def test_f1_f2_per_arm_fold_key_allowlist_and_strict_copied_value_validation(self):
+        fake_id = "SYNTH" + "_ID_" + "0000017" + "." + "1"
+        fake_gene = "zqx" + "Synth" + "Gene7"
+        tag = f"{fake_id} {fake_gene}"
+
+        # All 17 rvk227b fold-key probes plus malformed copied keys on every dict arm.
+        probes = [
+            # Extra keys that the form never writes for that arm (F1)
+            ("linear_extra_trees", lambda d: d["folds"][0]["linear_aft_amr"].__setitem__("trees", tag)),
+            ("resid_extra_trees", lambda d: d["folds"][0]["amr_plus_k31_resid"].__setitem__("trees", tag)),
+            ("aft_extra_residual_trees", lambda d: d["folds"][0]["aft"].__setitem__("residual_trees", tag)),
+            ("aft_holdout_extra_key", lambda d: d["folds"][0]["aft"]["holdout"].__setitem__("extra", tag)),
+            ("ordered_extra_key", lambda d: d["folds"][0]["ordered"].__setitem__("trees", tag)),
+            ("grouped_extra_sigma_1e400", lambda d: d["folds"][0]["grouped_holdout"].__setitem__("sigma", "1e400")),
+            ("aft_extra_lambda_nan", lambda d: d["folds"][0]["aft"].__setitem__("lambda", "nan")),
+            ("grouped_extra_sigma_word", lambda d: d["folds"][0]["grouped_holdout"].__setitem__("sigma", "word")),
+            ("grouped_extra_sigma_list", lambda d: d["folds"][0]["grouped_holdout"].__setitem__("sigma", [1])),
+            ("censored_extra_lambda_word", lambda d: d["folds"][0]["censored_screen"].__setitem__("lambda", "word")),
+            ("aft_amr_extra_unknown", lambda d: d["folds"][0]["aft_amr"].__setitem__("note", tag)),
+            # Valid keys with bad types/bounds (F2)
+            ("released_trees_str", lambda d: d["folds"][0].__setitem__("released_trees", tag)),
+            ("grouped_trees_float", lambda d: d["folds"][0]["grouped_holdout"].__setitem__("trees", 1.5)),
+            ("aft_sigma_str_1e400", lambda d: d["folds"][0]["aft"].__setitem__("sigma", "1e400")),
+            ("aft_sigma_str_nan", lambda d: d["folds"][0]["aft"].__setitem__("sigma", "nan")),
+            ("aft_sigma_str_word", lambda d: d["folds"][0]["aft"].__setitem__("sigma", "word")),
+            ("aft_sigma_list", lambda d: d["folds"][0]["aft"].__setitem__("sigma", [1])),
+            ("aft_sigma_missing", lambda d: d["folds"][0]["aft"].pop("sigma")),
+            ("aft_amr_sigma_zero", lambda d: d["folds"][0]["aft_amr"].__setitem__("sigma", 0.0)),
+            ("linear_sigma_str", lambda d: d["folds"][0]["linear_aft_amr"].__setitem__("sigma", "1e400")),
+            ("linear_sigma_missing", lambda d: d["folds"][0]["linear_aft_amr"].pop("sigma")),
+            ("linear_sigma_zero", lambda d: d["folds"][0]["linear_aft_amr"].__setitem__("sigma", 0.0)),
+            ("linear_lambda_str_word", lambda d: d["folds"][0]["linear_aft_amr"].__setitem__("lambda", "word")),
+            ("linear_lambda_list", lambda d: d["folds"][0]["linear_aft_amr"].__setitem__("lambda", [1])),
+            ("linear_lambda_zero", lambda d: d["folds"][0]["linear_aft_amr"].__setitem__("lambda", 0.0)),
+            ("resid_sigma_str", lambda d: d["folds"][0]["amr_plus_k31_resid"].__setitem__("sigma", "nan")),
+            ("resid_sigma_1e400", lambda d: d["folds"][0]["amr_plus_k31_resid"].__setitem__("sigma", "1e400")),
+            ("resid_sigma_missing", lambda d: d["folds"][0]["amr_plus_k31_resid"].pop("sigma")),
+            ("resid_sigma_zero", lambda d: d["folds"][0]["amr_plus_k31_resid"].__setitem__("sigma", 0.0)),
+            ("resid_base_trees_str", lambda d: d["folds"][0]["amr_plus_k31_resid"].__setitem__("base_trees", tag)),
+            ("resid_trees_str", lambda d: d["folds"][0]["amr_plus_k31_resid"].__setitem__("residual_trees", tag)),
+        ]
+        for label, mutate in probes:
+            doc = common.result(cohort_a())
+            mutate(doc)
+            code, checks, scores, folds = run([(common.expect_row(), doc)], preseed_stale=True)
+            self.assertEqual((code, checks[0]["fold_counts"], checks[0]["ok"]), (1, "differs", "no"), label)
+            self.assertIsNone(scores, label)
+            self.assertIsNone(folds, label)
+            for v in checks[0].values():
+                self.assertNotIn(fake_id, str(v), label)
+                self.assertNotIn(fake_gene, str(v), label)
+
+        # Even on an unavailable arm (which nll_check skips), malformed sigma/lambda in a fold dict
+        # MUST still be refused in _valid_fold_metadata (zero tracebacks, zero tables).
+        for label, unavail_arm, mutate in [
+            ("unavail_aft_sigma_bad", "aft", lambda d: d["folds"][0]["aft"].__setitem__("sigma", "word")),
+            ("unavail_aft_sigma_1e400", "aft", lambda d: d["folds"][0]["aft"].__setitem__("sigma", "1e400")),
+            ("unavail_aft_sigma_zero", "aft", lambda d: d["folds"][0]["aft"].__setitem__("sigma", 0.0)),
+            ("unavail_linear_sigma_1e400", "linear-aft-amr",
+             lambda d: d["folds"][0]["linear_aft_amr"].__setitem__("sigma", "1e400")),
+            ("unavail_linear_sigma_zero", "linear-aft-amr",
+             lambda d: d["folds"][0]["linear_aft_amr"].__setitem__("sigma", 0.0)),
+            ("unavail_linear_lambda_bad", "linear-aft-amr",
+             lambda d: d["folds"][0]["linear_aft_amr"].__setitem__("lambda", "1e400")),
+            ("unavail_linear_lambda_zero", "linear-aft-amr",
+             lambda d: d["folds"][0]["linear_aft_amr"].__setitem__("lambda", 0.0)),
+            ("unavail_resid_sigma_1e400", "amr-plus-k31-resid",
+             lambda d: d["folds"][0]["amr_plus_k31_resid"].__setitem__("sigma", "1e400")),
+            ("unavail_resid_sigma_zero", "amr-plus-k31-resid",
+             lambda d: d["folds"][0]["amr_plus_k31_resid"].__setitem__("sigma", 0.0)),
+        ]:
+            doc = common.result(cohort_a())
+            doc[f"{score.ARM_BY_NAME[unavail_arm].json_key}_unavailable"] = "arm failed"
+            for r in doc["tested"]:
+                r.pop(score.ARM_BY_NAME[unavail_arm].json_key, None)
+            mutate(doc)
+            code, checks, scores, folds = run([(common.expect_row(), doc)], preseed_stale=True)
+            self.assertEqual((code, checks[0]["fold_counts"], checks[0]["ok"]), (1, "differs", "no"), label)
+            self.assertIsNone(scores, label)
+            self.assertIsNone(folds, label)
+
+        # Defense in depth: fold_rows_for_arm itself copies ONLY keys declared in ARM_FOLD_COPIED_KEYS.
+        exp = common.expect_row()
+        doc = common.result(cohort_a())
+        doc["folds"][0]["ordered"]["trees"] = tag
+        doc["folds"][0]["ordered"]["sigma"] = 0.75
+        doc["folds"][0]["ordered"]["holdout"] = {"unit": "lineage", "groups": 3, "fallback": None}
+        doc["folds"][0]["grouped_holdout"]["sigma"] = 0.75
+        doc["folds"][0]["grouped_holdout"]["lambda"] = 0.25
+        doc["folds"][0]["grouped_holdout"]["base_trees"] = 99
+        doc["folds"][0]["grouped_holdout"]["residual_trees"] = tag
+        doc["folds"][0]["aft"]["lambda"] = 0.25
+        doc["folds"][0]["aft"]["residual_trees"] = tag
+        doc["folds"][0]["linear_aft_amr"]["trees"] = tag
+        doc["folds"][0]["linear_aft_amr"]["base_trees"] = 99
+        doc["folds"][0]["linear_aft_amr"]["residual_trees"] = tag
+        doc["folds"][0]["amr_plus_k31_resid"]["trees"] = tag
+        doc["folds"][0]["amr_plus_k31_resid"]["lambda"] = 0.25
+
+        ord_row0 = score.fold_rows_for_arm(doc, exp, "ordered")[0]
+        self.assertEqual((ord_row0["trees"], ord_row0["sigma"], ord_row0["holdout_unit"]), ("", "", ""))
+        grp_row0 = score.fold_rows_for_arm(doc, exp, "grouped-holdout")[0]
+        self.assertEqual((grp_row0["sigma"], grp_row0["lambda"], grp_row0["residual_trees"]), ("", "", ""))
+        aft_row0 = score.fold_rows_for_arm(doc, exp, "aft")[0]
+        self.assertEqual((aft_row0["lambda"], aft_row0["residual_trees"]), ("", ""))
+        lin_row0 = score.fold_rows_for_arm(doc, exp, "linear-aft-amr")[0]
+        self.assertEqual((lin_row0["trees"], lin_row0["residual_trees"]), ("", ""))
+        res_row0 = score.fold_rows_for_arm(doc, exp, "amr-plus-k31-resid")[0]
+        self.assertEqual((res_row0["trees"], res_row0["lambda"]), (4, ""))
+
+    def test_f13_duplicate_expect_row_refused_cleanly(self):
+        for label, dup_other_file in (("identical_dup", False), ("same_key_other_file", True)):
+            with tempfile.TemporaryDirectory() as tmp:
+                exp = common.expect_row()
+                doc = common.result(cohort_a())
+                expect, results, release = common.write_run(tmp, [(exp, doc)])
+                lines = expect.read_text(encoding="utf-8").splitlines()
+                dup_line = lines[1].replace(".mic.json", ".dup.mic.json") if dup_other_file else lines[1]
+                expect.write_text("\n".join(lines + [dup_line]) + "\n", encoding="utf-8")
+                out = os.path.join(tmp, "out")
+                os.makedirs(out, exist_ok=True)
+                for name in ("checks.tsv", "scores.tsv", "folds.tsv"):
+                    pathlib.Path(out, name).write_text("stale\n", encoding="utf-8")
+                so, se = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+                    code = score.main([str(expect), str(results), str(release), out])
+                self.assertEqual(code, 2, label)
+                self.assertIn("repeats", se.getvalue(), label)
+                for name in ("checks.tsv", "scores.tsv", "folds.tsv"):
+                    self.assertFalse(os.path.exists(os.path.join(out, name)), (label, name))
+
+    def test_f5_faults_130_131_exact_stratum_and_resistant_below_ten_blanked(self):
+        # 2 folds: 9 Exact (<10), 10 AtMost (>=10), 10 Above (>=10) = 29 rows;
+        # 9 Resistant (<10) and 20 Susceptible (>=10). Both folds have >=10 rows and Exact in train.
+        rows = []
+        for i in range(5):
+            rows.append(R(0, 1, "Exact", False, released=1.0, ordered=1, grouped_holdout=1.0,
+                          censored_screen=1.0, aft=1.0, aft_amr=1.0, linear_aft_amr=1.0, amr_plus_k31_resid=1.0))
+        for i in range(5):
+            rows.append(R(0, -2, "AtMost", False, released=-2.0, ordered=-2, grouped_holdout=-2.0,
+                          censored_screen=-2.0, aft=-2.0, aft_amr=-2.0, linear_aft_amr=-2.0, amr_plus_k31_resid=-2.0))
+        for i in range(5):
+            rows.append(R(0, 5, "Above", True, released=5.0, ordered=5, grouped_holdout=5.0,
+                          censored_screen=5.0, aft=5.0, aft_amr=5.0, linear_aft_amr=5.0, amr_plus_k31_resid=5.0))
+        for i in range(4):
+            rows.append(R(1, 1, "Exact", False, released=1.0, ordered=1, grouped_holdout=1.0,
+                          censored_screen=1.0, aft=1.0, aft_amr=1.0, linear_aft_amr=1.0, amr_plus_k31_resid=1.0))
+        for i in range(5):
+            rows.append(R(1, -2, "AtMost", False, released=-2.0, ordered=-2, grouped_holdout=-2.0,
+                          censored_screen=-2.0, aft=-2.0, aft_amr=-2.0, linear_aft_amr=-2.0, amr_plus_k31_resid=-2.0))
+        for i in range(5):
+            # 4 resistant + 1 susceptible -> total resistant = 5 + 4 = 9 (<10), susceptible = 20 (>=10).
+            is_r = i < 4
+            rows.append(R(1, 5, "Above", is_r, released=5.0, ordered=5, grouped_holdout=5.0,
+                          censored_screen=5.0, aft=5.0, aft_amr=5.0, linear_aft_amr=5.0, amr_plus_k31_resid=5.0))
+
+        doc = common.result(
+            rows,
+            folds=2,
+            r_above=(2, 2),
+            residual_trees=(0, 0),
+            sigmas={a: (1.0, 1.0) for a in ("aft", "aft-amr", "linear-aft-amr", "amr-plus-k31-resid")},
+            lambdas=(0.1, 0.1),
+        )
+        code, checks, scores, _ = run([(common.expect_row(), doc)])
+        self.assertEqual((code, checks[0]["ok"]), (0, "yes"))
+        aft = by_arm(scores)["aft"]
+        # Fault 130 killer: interval_nll_exact MUST be blank at ea_exact_n == 9.
+        self.assertEqual((aft["ea_exact_n"], aft["ea_exact_count"], aft["ea_exact"],
+                          aft["interval_nll_exact_n"], aft["interval_nll_exact"]),
+                         ("9", "", "", "9", ""))
+        self.assertNotEqual(aft["interval_nll"], "")
+        self.assertNotEqual(aft["interval_nll_atmost"], "")
+        self.assertNotEqual(aft["interval_nll_above"], "")
+        # Fault 131 killer: very_major_count and very_major_rate MUST be blank at very_major_n == 9.
+        self.assertEqual((aft["very_major_n"], aft["very_major_count"], aft["very_major_rate"]),
+                         ("9", "", ""))
+        self.assertEqual((aft["major_n"], aft["category_n"]), ("20", "29"))
+        self.assertNotEqual(aft["major_count"], "")
+        self.assertNotEqual(aft["category_count"], "")
+
+    def test_f5_f12_faults_148_149_midwrite_tab_error_cleans_scores_tsv(self):
+        # Fault 149 direct check on format_cell.
+        for bad in ("a\tb", "a\nb", "a\rb"):
+            with self.assertRaises(ValueError):
+                score.format_cell("arm", bad)
+
+        # Fault 148 + 149 end-to-end check: scores.tsv writes cleanly, then folds.tsv hits a tab
+        # cell -> score.main MUST remove scores.tsv and return exit 2.
+        orig_fold_rows = score.fold_rows_for_arm
+
+        def inject_tab(result, exp, arm):
+            rows = orig_fold_rows(result, exp, arm)
+            if rows and arm == "released":
+                rows[0]["arm"] = "released\tbad"
+            return rows
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exp = common.expect_row()
+            doc = common.result(cohort_a())
+            expect, results, release = common.write_run(tmp, [(exp, doc)])
+            out = os.path.join(tmp, "out")
+            so, se = io.StringIO(), io.StringIO()
+            with mock.patch.object(score, "fold_rows_for_arm", side_effect=inject_tab), \
+                 contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
+                code = score.main([str(expect), str(results), str(release), out])
+            self.assertEqual(code, 2)
+            self.assertIn("tab or newline", se.getvalue())
+            self.assertTrue(os.path.exists(os.path.join(out, "checks.tsv")))
+            self.assertFalse(os.path.exists(os.path.join(out, "scores.tsv")))
+            self.assertFalse(os.path.exists(os.path.join(out, "folds.tsv")))
+
+    def test_f6_faults_111_112_113_115_117_118_119_121_n_mic_and_median_checks(self):
+        study_plan = {"kind": "fold-file", "scheme": "study-whole", "fold_file_sha256": "ab"}
+        exp_st = common.expect_row(split="study", plan="study-whole", seed=42)
+
+        # Fault 111: report with non-count mic.n (out of i32 range or string) must fail median_check cleanly.
+        for bad_n in (1 << 40, "bad"):
+            with tempfile.TemporaryDirectory() as tmp:
+                doc = common.result(cohort_a(), plan=study_plan)
+                expect, results, release = common.write_run(tmp, [(exp_st, doc)])
+                rpath = release / "datasets" / f"{exp_st['dataset']}.json"
+                rdoc = json.loads(rpath.read_text(encoding="utf-8"))
+                rdoc["mic"] = {"n": bad_n}
+                rpath.write_text(json.dumps(rdoc), encoding="utf-8")
+                out = os.path.join(tmp, "out")
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    code = score.main([str(expect), str(results), str(release), out])
+                _, ch = common.read_tsv(os.path.join(out, "checks.tsv"))
+                self.assertEqual((code, ch[0]["median_check"], ch[0]["ok"]), (1, "differs", "no"), bad_n)
+                self.assertFalse(os.path.exists(os.path.join(out, "scores.tsv")))
+
+        # Fault 112: report without mic/n_mic whose samples list mixes non-null and null mic entries.
+        with tempfile.TemporaryDirectory() as tmp:
+            exp = common.expect_row()
+            doc = common.result(cohort_a())
+            expect, results, release = common.write_run(tmp, [(exp, doc)])
+            rpath = release / "datasets" / f"{exp['dataset']}.json"
+            rdoc = json.loads(rpath.read_text(encoding="utf-8"))
+            rdoc.pop("mic", None)
+            rdoc.pop("n_mic", None)
+            rdoc["samples"] = [{"mic": 1}] * 50 + [{"mic": None}] * 10
+            rpath.write_text(json.dumps(rdoc), encoding="utf-8")
+            out = os.path.join(tmp, "out")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = score.main([str(expect), str(results), str(release), out])
+            _, ch = common.read_tsv(os.path.join(out, "checks.tsv"))
+            self.assertEqual((code, ch[0]["median_check"], ch[0]["ok"]), (0, "equal", "yes"))
+
+        # Fault 113: lineage result with n_mic 1 below report's mic.n fails median_check.
+        code, checks, scores, _ = run([(common.expect_row(), common.result(cohort_a()))],
+                                      report_n_mic=51, preseed_stale=True)
+        self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+        # Fault 115: study report with no mic/n_mic/sample-mic fields fails median_check cleanly (no TypeError).
+        with tempfile.TemporaryDirectory() as tmp:
+            doc = common.result(cohort_a(), plan=study_plan)
+            expect, results, release = common.write_run(tmp, [(exp_st, doc)])
+            rpath = release / "datasets" / f"{exp_st['dataset']}.json"
+            rdoc = json.loads(rpath.read_text(encoding="utf-8"))
+            rdoc.pop("mic", None)
+            rdoc.pop("n_mic", None)
+            rdoc["samples"] = [{"id": "SYNTHETIC"}]
+            rpath.write_text(json.dumps(rdoc), encoding="utf-8")
+            out = os.path.join(tmp, "out")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = score.main([str(expect), str(results), str(release), out])
+            _, ch = common.read_tsv(os.path.join(out, "checks.tsv"))
+            self.assertEqual((code, ch[0]["median_check"], ch[0]["ok"]), (1, "differs", "no"))
+            self.assertFalse(os.path.exists(os.path.join(out, "scores.tsv")))
+
+        # Fault 117: study result with n_exact > n_mic (while fold sums balance) fails median_check.
+        bad_exact = common.result(cohort_a(), plan=study_plan)
+        bad_exact["n_mic"] = 55
+        bad_exact["n_exact"] = 56
+        for f in bad_exact["folds"]:
+            f["train_mic"] = 55 - f["test_mic"]
+            f["train_exact"] = 56 - f["test_exact"]
+        code, checks, scores, _ = run([(exp_st, bad_exact)], report_n_mic=55, preseed_stale=True)
+        self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+        # Fault 118: train-only study fold with train_exact + test_exact != n_exact fails median_check.
+        bad_te = common.result(cohort_a(), plan=study_plan)
+        bad_te["n_mic"] = 55
+        bad_te["n_exact"] = 35
+        for f in bad_te["folds"]:
+            f["train_mic"] += 5
+            f["train_exact"] += 5
+        bad_te["folds"][0]["train_exact"] += 1
+        code, checks, scores, _ = run([(exp_st, bad_te)], report_n_mic=55, preseed_stale=True)
+        self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+        # Fault 119: train-only study fold with train_mic + test_mic != n_mic fails median_check.
+        bad_tm = common.result(cohort_a(), plan=study_plan)
+        bad_tm["n_mic"] = 55
+        bad_tm["n_exact"] = 35
+        for f in bad_tm["folds"]:
+            f["train_mic"] += 5
+            f["train_exact"] += 5
+        bad_tm["folds"][0]["train_mic"] += 1
+        code, checks, scores, _ = run([(exp_st, bad_tm)], report_n_mic=55, preseed_stale=True)
+        self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+        # Fault 121: fold median is None while median_unavailable is None on a train-only study fold.
+        bad_fmed = common.result(cohort_a(), plan=study_plan)
+        bad_fmed["n_mic"] = 55
+        bad_fmed["n_exact"] = 35
+        for f in bad_fmed["folds"]:
+            f["train_mic"] += 5
+            f["train_exact"] += 5
+        bad_fmed["folds"][0]["median"] = None
+        code, checks, scores, _ = run([(exp_st, bad_fmed)], report_n_mic=55, preseed_stale=True)
+        self.assertEqual((code, checks[0]["median_check"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+        # Direct unit check isolating line 727 (where rows is empty so row loop does not shadow it).
+        direct_fmed = dict(bad_fmed, tested=[])
+        self.assertEqual(score.median_check(direct_fmed, exp_st, {"n_mic": 55}), "differs")
+
+    def test_f11_faults_110_123_124_126_143_146_147_bounds_and_types(self):
+        # Fault 110: min_support == 2^31 (I32_MAX + 1) must fail format.
+        doc_ms = common.result(cohort_a())
+        doc_ms["min_support"] = 1 << 31
+        code, checks, scores, _ = run([(common.expect_row(), doc_ms)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["format"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+        # Fault 123: ordered fold lo/hi outside i32 bounds must fail fold_counts.
+        for field, val in (("lo", -(1 << 31) - 1), ("hi", 1 << 31)):
+            doc_ord = common.result(cohort_a())
+            doc_ord["folds"][0]["ordered"][field] = val
+            code, checks, scores, _ = run([(common.expect_row(), doc_ord)], preseed_stale=True)
+            self.assertEqual((code, checks[0]["fold_counts"], checks[0]["ok"]), (1, "differs", "no"), field)
+            self.assertIsNone(scores, field)
+
+        # Fault 124: ordered fold pav_changed negative or bool must fail fold_counts.
+        for bad_pav in (-1, True):
+            doc_pav = common.result(cohort_a())
+            doc_pav["folds"][0]["ordered"]["pav_changed"] = bad_pav
+            code, checks, scores, _ = run([(common.expect_row(), doc_pav)], preseed_stale=True)
+            self.assertEqual((code, checks[0]["fold_counts"], checks[0]["ok"]), (1, "differs", "no"), bad_pav)
+            self.assertIsNone(scores, bad_pav)
+
+        # Fault 126: expect.tsv seed outside i32 (2^31) must fail read_expect (exit 2, no checks.tsv).
+        with tempfile.TemporaryDirectory() as tmp:
+            exp = common.expect_row()
+            doc = common.result(cohort_a())
+            expect, results, release = common.write_run(tmp, [(exp, doc)])
+            expect.write_text(
+                expect.read_text(encoding="utf-8").replace("\t42\t", f"\t{1 << 31}\t"),
+                encoding="utf-8",
+            )
+            out = os.path.join(tmp, "out")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = score.main([str(expect), str(results), str(release), out])
+            self.assertEqual(code, 2)
+            self.assertFalse(os.path.exists(os.path.join(out, "checks.tsv")))
+
+        # Fault 143: breakpoint agreement as string must fail fold_counts.
+        doc_bp = common.result(cohort_a())
+        doc_bp["folds"][0]["breakpoint"]["agreement"] = "high"
+        code, checks, scores, _ = run([(common.expect_row(), doc_bp)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["fold_counts"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+        # Fault 146: tested resistant as int 0/1 instead of bool must fail fold_counts.
+        for want_bool, bad_int in ((False, 0), (True, 1)):
+            doc_r = common.result(cohort_a())
+            target = next(r for r in doc_r["tested"] if r["resistant"] is want_bool)
+            target["resistant"] = bad_int
+            code, checks, scores, _ = run([(common.expect_row(), doc_r)], preseed_stale=True)
+            self.assertEqual((code, checks[0]["fold_counts"], checks[0]["ok"]), (1, "differs", "no"), bad_int)
+            self.assertIsNone(scores, bad_int)
+
+        # Fault 147: invalid censor string on an AtMost row in a non-probabilistic run (so all counts,
+        # medians, predictions, and NLL checks stay valid and ONLY VALID_CENSORS catches it!).
+        arms = ("released",)
+        exp_rel = common.expect_row(arms="released")
+        doc_cen = common.result(cohort_a(), arms=arms)
+        target = next(r for r in doc_cen["tested"] if r["censor"] == "AtMost")
+        target["censor"] = "Between"
+        self.assertFalse(score.fold_counts_equal(doc_cen))
+        code, checks, scores, folds = run([(exp_rel, doc_cen)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["fold_counts"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+        self.assertIsNone(folds)
+
+    def test_f12_faults_125_127_136_137_138_139_140_text_and_optional_keys(self):
+        # Fault 125: empty cell in expect.tsv fails read_expect (exit 2, no checks.tsv).
+        with tempfile.TemporaryDirectory() as tmp:
+            exp = common.expect_row()
+            doc = common.result(cohort_a())
+            expect, results, release = common.write_run(tmp, [(exp, doc)])
+            expect.write_text(
+                expect.read_text(encoding="utf-8").replace("\tdrug a\t", "\t\t"),
+                encoding="utf-8",
+            )
+            out = os.path.join(tmp, "out")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = score.main([str(expect), str(results), str(release), out])
+            self.assertEqual(code, 2)
+            self.assertFalse(os.path.exists(os.path.join(out, "checks.tsv")))
+
+        # Fault 127: release report JSON array [] must fail cleanly into checks.tsv (no AttributeError).
+        with tempfile.TemporaryDirectory() as tmp:
+            exp = common.expect_row()
+            doc = common.result(cohort_a())
+            expect, results, release = common.write_run(tmp, [(exp, doc)])
+            (release / "datasets" / f"{exp['dataset']}.json").write_text("[]", encoding="utf-8")
+            out = os.path.join(tmp, "out")
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = score.main([str(expect), str(results), str(release), out])
+            _, ch = common.read_tsv(os.path.join(out, "checks.tsv"))
+            self.assertEqual((code, ch[0]["fingerprint"], ch[0]["ok"]), (1, "differs", "no"))
+            self.assertFalse(os.path.exists(os.path.join(out, "scores.tsv")))
+
+        # Fault 136: non-string or empty class_check must fail format.
+        for bad_cc in (123, ""):
+            doc_cc = common.result(cohort_a())
+            doc_cc["class_check"] = bad_cc
+            code, checks, scores, _ = run([(common.expect_row(), doc_cc)], preseed_stale=True)
+            self.assertEqual((code, checks[0]["format"], checks[0]["ok"]), (1, "differs", "no"), bad_cc)
+            self.assertIsNone(scores, bad_cc)
+
+        # Fault 137: negative seconds must fail format.
+        doc_sec = common.result(cohort_a())
+        doc_sec["seconds"] = -0.1
+        code, checks, scores, _ = run([(common.expect_row(), doc_sec)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["format"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+        # Fault 138: optional *_unavailable holding non-string truthy value (123 or list) must fail format.
+        for bad_unavail in (123, ["bad"]):
+            doc_u = common.result(cohort_a(), arm_unavailable={"aft": "failed"})
+            doc_u["aft_unavailable"] = bad_unavail
+            code, checks, scores, _ = run([(common.expect_row(), doc_u)], preseed_stale=True)
+            self.assertEqual((code, checks[0]["format"], checks[0]["ok"]), (1, "differs", "no"), bad_unavail)
+            self.assertIsNone(scores, bad_unavail)
+
+        # Fault 139: fold candidates == -1 must fail fold_counts.
+        doc_cand = common.result(cohort_a())
+        doc_cand["folds"][0]["grouped_holdout"]["candidates"] = -1
+        code, checks, scores, _ = run([(common.expect_row(), doc_cand)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["fold_counts"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+
+        # Fault 140: linear_aft_amr iterations == -1 must fail fold_counts.
+        doc_iter = common.result(cohort_a())
+        doc_iter["folds"][0]["linear_aft_amr"]["iterations"] = -1
+        code, checks, scores, _ = run([(common.expect_row(), doc_iter)], preseed_stale=True)
+        self.assertEqual((code, checks[0]["fold_counts"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
 
 
 if __name__ == "__main__":

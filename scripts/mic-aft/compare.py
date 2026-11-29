@@ -19,8 +19,9 @@ Predeclared contrast suites:
   - all:
       C0 through C7 combined; the ONE deciding Holm family is these 8 lineage
       contrasts read together at constant level 0.05 (no CLI option changes
-      the level). Stage-only suites report raw one-sided sign-test p-values
-      without deciding.
+      the level). Stage-only suites leave holm_p and holm_below_0.05 blank and
+      print their stage-subset Holm values in secondary_holm_p and
+      secondary_holm_below_0.05 without deciding.
 
 Rules:
   1. Primary metric is EA-exact as an exact Fraction three-draw mean over paired
@@ -35,7 +36,8 @@ Rules:
      using rng.randrange over the sorted species list (one draw per species),
      one-sided exact binomial sign test, and Holm step-down adjustment at
      constant level 0.05 over the one deciding 8-contrast lineage family
-     (--suite all; stage-only runs and study split do not decide).
+     (--suite all; stage-only runs print secondary Holm values without deciding,
+     and study split does not decide).
   4. Secondary probabilistic contrasts (nll_pairs.tsv) for contrasts where both
      sides are probabilistic (C5, C6, C7): reports nll_reduction = second - first
      (positive means the first arm has lower held-out interval NLL), median,
@@ -55,6 +57,7 @@ import csv
 import math
 import os
 import random
+import re
 import statistics
 import sys
 from fractions import Fraction
@@ -65,6 +68,7 @@ LOW_RANK = round(0.025 * (RESAMPLES - 1))  # 100: 101st and 3,900th sorted resam
 ALPHA = Fraction(1, 20)  # Constant decision level 0.05 (no CLI override).
 MIN_FIGURE_N = 10
 SEED_TEMPLATE = "micaft-20261128|<suite>|<split>|<pair>|<metric>"
+ASCII_COUNT_RE = re.compile(r"[0-9]+", re.ASCII)
 
 SPLITS = ["lineage", "study"]
 DRAW_SEEDS = ["42", "43", "44"]
@@ -168,6 +172,7 @@ PAIR_COLUMNS = [
     "datasets", "compared", "left_out", "better", "same", "worse",
     "species", "median_difference", "median_exact", "interval_low", "interval_high",
     "median_sign", "sign_p_one_sided", "holm_p", "holm_below_0.05",
+    "secondary_holm_p", "secondary_holm_below_0.05",
     "decides", "seed_string", "reads",
 ]
 NLL_PAIR_COLUMNS = [
@@ -382,10 +387,9 @@ def read_all(score_dirs, suite: str):
 # ---------------------------------------------------------------- math & rules
 
 def integer(cell, what):
-    try:
-        return int(cell)
-    except ValueError:
-        raise Stop(f"{what}: {cell!r} is not a count") from None
+    if not ASCII_COUNT_RE.fullmatch(cell):
+        raise Stop(f"{what}: {cell!r} is not a count")
+    return int(cell)
 
 
 def exact_decimal(cell, what):
@@ -846,6 +850,7 @@ def read_pairs(sets, suite: str):
                 "high": None,
                 "sign_p": sign_p(better, worse),
                 "holm_p": None,
+                "secondary_holm_p": None,
                 "seed_string": seed_string(suite, split, pair, "ea_exact"),
                 "left": [(r["dataset"], r["species_slug"], r["pairs"][pair][2]) for r in left],
             }
@@ -857,10 +862,14 @@ def read_pairs(sets, suite: str):
                 row["low"], row["high"] = species_interval(by_species, row["seed_string"])
             out.append(row)
     # One deciding Holm family: the 8 lineage contrasts C0..C7 read together (--suite all).
+    # Stage-only suites print their lineage Holm values as secondary (non-deciding).
+    lineage = [r for r in out if r["split"] == "lineage"]
     if suite == "all":
-        lineage = [r for r in out if r["split"] == "lineage"]
         for r, p in zip(lineage, holm([r["sign_p"] for r in lineage])):
             r["holm_p"] = p
+    else:
+        for r, p in zip(lineage, holm([r["sign_p"] for r in lineage])):
+            r["secondary_holm_p"] = p
     return out
 
 
@@ -1079,6 +1088,10 @@ def pair_row(r):
         "sign_p_one_sided": p6(r["sign_p"]),
         "holm_p": p6(r["holm_p"]),
         "holm_below_0.05": "" if r["holm_p"] is None else ("yes" if r["holm_p"] < ALPHA else "no"),
+        "secondary_holm_p": p6(r["secondary_holm_p"]),
+        "secondary_holm_below_0.05": (
+            "" if r["secondary_holm_p"] is None else ("yes" if r["secondary_holm_p"] < ALPHA else "no")
+        ),
         "decides": decides,
         "seed_string": r["seed_string"],
         "reads": EA_READS,
@@ -1193,8 +1206,11 @@ def summary(suite, species, results, by_set, sets, pairs, nll_pairs, censor_rows
     for r in pairs:
         if r["holm_p"] is not None:
             holm_tail = f", Holm p {p6(r['holm_p'])} (level 0.05)"
-        elif r["split"] == "lineage":
-            holm_tail = ", decides nothing (stage subset)"
+        elif r["secondary_holm_p"] is not None:
+            holm_tail = (
+                f", secondary Holm p {p6(r['secondary_holm_p'])} "
+                f"(level 0.05, decides nothing; stage subset)"
+            )
         else:
             holm_tail = ", decides nothing"
         lines.append(

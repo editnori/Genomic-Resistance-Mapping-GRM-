@@ -66,6 +66,8 @@ class Wiring(unittest.TestCase):
         self.assertIn("pooled over the test rows", text)
         self.assertIn("rng.randrange", text)
         self.assertIn("0.05", text)
+        self.assertIn("secondary_holm_p", text)
+        self.assertIn("folds_without_breakpoint", text)
 
 
 if __name__ == "__main__":
