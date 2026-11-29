@@ -65,8 +65,29 @@ class Wiring(unittest.TestCase):
         self.assertIn("A run on real results is a separate plan, fixed by a lead ruling before its count.", text)
         self.assertIn("with no repeated `(dataset, split, seed)` row", text)
         self.assertIn("wrong argument count prints usage and exits 3", text)
+        self.assertIn("a missing expected result file or an unreadable or invalid `<expect.tsv>` exits 2", text)
+        self.assertIn("an unreadable result file, an unreadable release report, or any other failed check exits 1", text)
+        self.assertIn("restricted to the exact top-level key allowlist from `src/analysis.rs`", text)
+        self.assertIn(
+            "valid `eval_config` restricted to the exact key allowlists and field types of "
+            "`EvalConfig`, `ForestParams`, `GbtParams`, and `TieRule` in `src/learn/`",
+            text,
+        )
+        self.assertIn("requires a 16-character lowercase hexadecimal `input_fingerprint` on every result", text)
+        self.assertIn(
+            "`plan` keys match the exact variant allowlist (`kind`/`seed` for lineage, "
+            "`kind`/`scheme`/`fold_file_sha256` with a 64-character lowercase hexadecimal SHA-256 for study)",
+            text,
+        )
+        self.assertIn(
+            "every `screen`/`base_screen` object checks integer sample/pair counts "
+            "(`fit_samples`, `comparable_samples`, `comparable_pairs`)",
+            text,
+        )
         self.assertIn("finite positive `sigma`/`lambda`", text)
         self.assertIn("pooled over the test rows", text)
+        self.assertIn("when no AMR arm is listed, `program_inputs` must be absent or null", text)
+        self.assertIn("any invalid UTF-8, non-ASCII count, or non-ASCII/non-finite NLL cell", text)
         self.assertIn("rng.randrange", text)
         self.assertIn("0.05", text)
         self.assertIn("secondary_holm_p", text)

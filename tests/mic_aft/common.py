@@ -81,6 +81,39 @@ def settings(seed=42):
     return {"folds": 5, "forest": {"n_trees": 200, "subsample": 0.632}, "seed": seed}
 
 
+def full_eval_config(seed=42, *, learner_seed=None, tie_rule=None):
+    """Full serialized EvalConfig matching src/learn/eval.rs, tree.rs, gbt.rs, and tie.rs."""
+    cfg = {
+        "folds": 5,
+        "inner_folds": 3,
+        "scm_max_rules": 6,
+        "cart_max_depth": 8,
+        "forest": {
+            "n_trees": 200,
+            "subsample": 0.632,
+            "max_depth": 30,
+            "min_leaf": 1,
+        },
+        "gbt": {
+            "rounds": 400,
+            "learning_rate": 0.1,
+            "max_depth": 4,
+            "lambda": 1.0,
+            "min_child_weight": 1.0,
+            "colsample": 0.5,
+            "patience": 25,
+        },
+        "screened_features": 4000,
+        "lasso_lambdas": 30,
+        "seed": seed,
+    }
+    if learner_seed is not None:
+        cfg["learner_seed"] = learner_seed
+    if tie_rule is not None:
+        cfg["tie_rule"] = tie_rule
+    return cfg
+
+
 def program_inputs(samples, *, column="symbol", rows="amr", sha=VALID_SHA, version="2026.1"):
     doc = {
         "column": column,
@@ -332,7 +365,7 @@ def expect_row(
     }
 
 
-def write_run(tmp, entries, fingerprint=DEFAULT_FP, report_n_mic=None):
+def write_run(tmp, entries, fingerprint=DEFAULT_FP, report_n_mic=None, report_eval_config=None):
     tmp = pathlib.Path(tmp)
     results, release = tmp / "results", tmp / "release"
     (release / "datasets").mkdir(parents=True, exist_ok=True)
@@ -352,10 +385,11 @@ def write_run(tmp, entries, fingerprint=DEFAULT_FP, report_n_mic=None):
             rep_n = report_n_mic
         else:
             rep_n = inferred_n_mic.get(ds, 0)
+        rep_cfg = settings(42) if report_eval_config is None else report_eval_config
         report_doc = {
             "id": ds,
             "input_fingerprint": fingerprint,
-            "eval_config": settings(42),
+            "eval_config": rep_cfg,
             "samples": [{"id": "SYNTHETIC"}],
         }
         if rep_n is not None:

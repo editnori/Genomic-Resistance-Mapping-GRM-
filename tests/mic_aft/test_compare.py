@@ -1429,6 +1429,32 @@ class Ruling84FixesAndFaultKillersCompare(unittest.TestCase):
         self.assertIn("blank category_count with category_n=140", err_s)
         self.assertEqual((out_s, files), ("", []))
 
+    def test_ruling91_f7_fault_n39_trailing_dot_nll_cells_stop(self):
+        # Kills rvk227d Fault N39 ((?:\.[0-9]+)? -> (?:\.[0-9]*)? at compare.py:72):
+        # trailing-dot spellings "1.", "0.", "-0.", "1.e3" (and ".5") MUST stop compare.py with exit 2.
+        bad_dot_cells = ("1.", "0.", "-0.", "1.e3", ".5")
+        for cell in bad_dot_cells:
+            with self.assertRaises(compare.Stop, msg=repr(cell)):
+                compare.exact_decimal(cell, "test")
+
+        for col in (
+            "interval_nll",
+            "interval_nll_exact",
+            "interval_nll_atmost",
+            "interval_nll_above",
+        ):
+            for cell in bad_dot_cells:
+                code, out_s, err_s, files = self._mutate_scores(
+                    lambda rs, c=col, v=cell: next(
+                        r for r in rs if r["seed"] == "42" and r["arm"] == "aft"
+                    ).__setitem__(c, v)
+                )
+                self.assertEqual(code, 2, (col, repr(cell)))
+                self.assertTrue(err_s.startswith("stop:"), (col, repr(cell), err_s))
+                self.assertIn("is not a finite number", err_s, (col, repr(cell)))
+                self.assertNotIn("Traceback", err_s, (col, repr(cell)))
+                self.assertEqual((out_s, files), ("", []), (col, repr(cell)))
+
 
 if __name__ == "__main__":
     unittest.main()

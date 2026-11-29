@@ -100,6 +100,36 @@ AMR_ARMS = frozenset(spec.cli_name for spec in ARM_SPECS if spec.amr)
 VALID_CENSORS = frozenset({"Exact", "AtMost", "Above"})
 VALID_PROGRAM_COLUMNS = frozenset({"symbol", "subclass", "class"})
 VALID_PROGRAM_ROWS = frozenset({"amr", "all"})
+VALID_TIE_RULES = frozenset({"float", "exact"})
+# Exact key allowlists matching EvalConfig, ForestParams, and GbtParams in src/learn/.
+EVAL_CONFIG_INT_KEYS = (
+    "folds",
+    "inner_folds",
+    "scm_max_rules",
+    "cart_max_depth",
+    "screened_features",
+    "lasso_lambdas",
+    "seed",
+)
+EVAL_CONFIG_FOREST_INT_KEYS = ("n_trees", "max_depth", "min_leaf")
+EVAL_CONFIG_FOREST_FLOAT_KEYS = ("subsample",)
+EVAL_CONFIG_FOREST_ALLOWED_KEYS = frozenset((
+    *EVAL_CONFIG_FOREST_INT_KEYS,
+    *EVAL_CONFIG_FOREST_FLOAT_KEYS,
+))
+EVAL_CONFIG_GBT_INT_KEYS = ("rounds", "max_depth", "patience")
+EVAL_CONFIG_GBT_FLOAT_KEYS = ("learning_rate", "lambda", "min_child_weight", "colsample")
+EVAL_CONFIG_GBT_ALLOWED_KEYS = frozenset((
+    *EVAL_CONFIG_GBT_INT_KEYS,
+    *EVAL_CONFIG_GBT_FLOAT_KEYS,
+))
+EVAL_CONFIG_ALLOWED_KEYS = frozenset((
+    *EVAL_CONFIG_INT_KEYS,
+    "learner_seed",
+    "tie_rule",
+    "forest",
+    "gbt",
+))
 # Closed allowlists from src/learn/micplan.rs (`mic_grouped_holdout`) and src/analysis.rs.
 VALID_HOLDOUT_UNITS = frozenset({"lineage", "study", "outer-fold", "copy", "sample"})
 VALID_HOLDOUT_FALLBACKS = frozenset({
@@ -236,7 +266,13 @@ FOLD_SCREEN_FIELDS = tuple(
     if screen_key.endswith("screen")
 )
 
-# All 16 free-text fields that may pass validation in grm-mic-plan-result-v1.
+# Every free-text field that may pass validation in grm-mic-plan-result-v1:
+# REQUIRED_UNAVAILABLE_KEYS, OPTIONAL_UNAVAILABLE_KEYS, class_check,
+# program_inputs.catalog_version, and screen/base_screen fallback strings.
+# Every other object — including eval_config (and its inner forest/gbt
+# objects), plan, program_inputs, folds, breakpoint, holdout, screen counts,
+# per-arm fold dicts, and tested rows — refuses unknown keys and free text via
+# strict key allowlists and field-type/closed-enum validators.
 FREE_TEXT_RESULT_PATHS = (
     *REQUIRED_UNAVAILABLE_KEYS,
     *OPTIONAL_UNAVAILABLE_KEYS,
@@ -490,14 +526,61 @@ def read_report(release_dir, dataset):
     }
 
 
+def _valid_eval_config_inner(obj, int_keys, float_keys, allowed_keys) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    if not set(obj.keys()).issubset(allowed_keys):
+        return False
+    for k in int_keys:
+        if k in obj and not is_u64(obj[k]):
+            return False
+    for k in float_keys:
+        if k in obj and not is_finite_number(obj[k]):
+            return False
+    return True
+
+
+def _valid_eval_config(cfg) -> bool:
+    if not isinstance(cfg, dict):
+        return False
+    if "seed" not in cfg:
+        return False
+    if not set(cfg.keys()).issubset(EVAL_CONFIG_ALLOWED_KEYS):
+        return False
+    for k in EVAL_CONFIG_INT_KEYS:
+        if k in cfg and not is_u64(cfg[k]):
+            return False
+    if "learner_seed" in cfg and cfg["learner_seed"] is not None and not is_u64(cfg["learner_seed"]):
+        return False
+    if "tie_rule" in cfg:
+        tr = cfg["tie_rule"]
+        if not isinstance(tr, str) or tr not in VALID_TIE_RULES:
+            return False
+    if "forest" in cfg and not _valid_eval_config_inner(
+        cfg["forest"],
+        EVAL_CONFIG_FOREST_INT_KEYS,
+        EVAL_CONFIG_FOREST_FLOAT_KEYS,
+        EVAL_CONFIG_FOREST_ALLOWED_KEYS,
+    ):
+        return False
+    if "gbt" in cfg and not _valid_eval_config_inner(
+        cfg["gbt"],
+        EVAL_CONFIG_GBT_INT_KEYS,
+        EVAL_CONFIG_GBT_FLOAT_KEYS,
+        EVAL_CONFIG_GBT_ALLOWED_KEYS,
+    ):
+        return False
+    return True
+
+
 def at_release_settings(result, report):
     return (
         isinstance(result, dict)
         and report is not None
         and not report.get("_bad")
-        and isinstance(report.get("eval_config"), dict)
+        and _valid_eval_config(report.get("eval_config"))
         and is_valid_fingerprint(report.get("input_fingerprint"))
-        and isinstance(result.get("eval_config"), dict)
+        and _valid_eval_config(result.get("eval_config"))
         and result["eval_config"] == report["eval_config"]
         and result.get("input_fingerprint") == report["input_fingerprint"]
     )
@@ -522,7 +605,7 @@ def probe_confirms(result, report, probe_dir, dataset):
         ok
         and isinstance(probe, dict)
         and at_release_settings(probe, report)
-        and isinstance(result.get("eval_config"), dict)
+        and _valid_eval_config(result.get("eval_config"))
         and result["eval_config"] == report["eval_config"]
         and is_valid_fingerprint(result.get("input_fingerprint"))
         and result["input_fingerprint"] != report["input_fingerprint"]
@@ -559,7 +642,7 @@ def fingerprint_check(result, exp, report, anchor, rebuilt=None):
     cfg = result.get("eval_config")
     rep_cfg = report.get("eval_config")
     fp = result.get("input_fingerprint")
-    if not (isinstance(cfg, dict) and isinstance(rep_cfg, dict) and is_valid_fingerprint(fp)):
+    if not (_valid_eval_config(cfg) and _valid_eval_config(rep_cfg) and is_valid_fingerprint(fp)):
         return "differs"
     if cfg == rep_cfg:
         if at_release_settings(result, report):
@@ -1312,6 +1395,8 @@ def _valid_result_format(result, exp) -> bool:
     if result["class_check"] is not None and not is_nonempty_str(result["class_check"]):
         return False
     if not (is_finite_number(result["seconds"]) and float(result["seconds"]) >= 0.0):
+        return False
+    if not _valid_eval_config(result["eval_config"]):
         return False
     for k in REQUIRED_UNAVAILABLE_KEYS:
         if result[k] is not None and not is_nonempty_str(result[k]):

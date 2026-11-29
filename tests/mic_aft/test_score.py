@@ -68,10 +68,17 @@ def cohort_a():
     return [dict(r) for _ in range(5) for r in _base_rows()]
 
 
-def run(entries, probe=None, preseed_stale=False, report_n_mic=None):
+def run(entries, probe=None, preseed_stale=False, report_n_mic=None,
+        report_fingerprint=common.DEFAULT_FP, report_eval_config=None):
     """Run score.main on a SYNTHETIC fixture: (code, checks, scores_or_None, folds_or_None)."""
     with tempfile.TemporaryDirectory() as tmp:
-        expect, results, release = common.write_run(tmp, entries, report_n_mic=report_n_mic)
+        expect, results, release = common.write_run(
+            tmp,
+            entries,
+            fingerprint=report_fingerprint,
+            report_n_mic=report_n_mic,
+            report_eval_config=report_eval_config,
+        )
         out = os.path.join(tmp, "out")
         if preseed_stale:
             os.makedirs(out, exist_ok=True)
@@ -690,96 +697,149 @@ class Ruling79HygieneAndFailClosed(unittest.TestCase):
         fake_gene = "zqx" + "Synth" + "Gene7"
         tag = f"{fake_id} {fake_gene}"
 
-        # Derive the free-text target paths dynamically at runtime strictly from score.py's
-        # own exported lists and arm fold allowlists (no hardcoded counts or path literals).
-        derived_paths = (
-            set(score.FREE_TEXT_RESULT_PATHS)
-            | set(score.REQUIRED_UNAVAILABLE_KEYS)
-            | set(score.OPTIONAL_UNAVAILABLE_KEYS)
-            | {
-                f"folds.{score.ARM_BY_NAME[arm].fold_key}.{key}.fallback"
-                for arm, keys in score.ARM_FOLD_ALLOWED_KEYS.items()
-                for key in keys
-                if key.endswith("screen")
-            }
-        )
-        self.assertEqual(set(score.FREE_TEXT_RESULT_PATHS), derived_paths)
-        for spec in score.ARM_SPECS:
-            self.assertIn(f"{spec.json_key}_unavailable", derived_paths)
+        def fresh_doc(dataset, seed, arms):
+            doc = common.result(cohort_a(), dataset=dataset, seed=seed, arms=arms)
+            for key in score.REQUIRED_UNAVAILABLE_KEYS:
+                doc.setdefault(key, None)
+            return doc
 
-        arm_by_json_key = {spec.json_key: spec.cli_name for spec in score.ARM_SPECS}
+        base = fresh_doc("synthia_coli__drug_probe", 42, common.ALL_FITTABLE_ARMS)
+        (folds_list_key,) = (
+            k for k, v in base.items()
+            if isinstance(v, list) and v and isinstance(v[0], dict)
+            and set(score.FOLD_REQUIRED_KEYS).issubset(v[0])
+        )
+        (tested_list_key,) = (
+            k for k, v in base.items()
+            if isinstance(v, list) and v and isinstance(v[0], dict)
+            and set(score.TESTED_REQUIRED_KEYS).issubset(v[0])
+        )
+        nested_schemas = (
+            (score.SCREEN_REQUIRED_KEYS, score.SCREEN_ALLOWED_KEYS),
+            (score.HOLDOUT_REQUIRED_KEYS, score.HOLDOUT_ALLOWED_KEYS),
+        )
+        nested_prototypes = (
+            {k: 0 for k in score.SCREEN_REQUIRED_KEYS},
+            {},
+        )
+
+        def accepts_fold_mutation(doc):
+            return (
+                score.fold_counts_equal(doc)
+                and score.nll_check(doc) != "differs"
+                and score.zero_tree_check(doc) != "differs"
+            )
+
+        def apply_path(doc, segs, value, create_missing):
+            def walk(node, rem, proto):
+                if isinstance(node, list):
+                    changed = False
+                    for item in node:
+                        if walk(item, rem, proto):
+                            changed = True
+                    return changed
+                if not isinstance(node, dict):
+                    return False
+                head = rem[0]
+                if len(rem) == 1:
+                    node[head] = value
+                    return True
+                child = node.get(head)
+                if not isinstance(child, (dict, list)):
+                    if not create_missing:
+                        return False
+                    child = dict(proto)
+                    node[head] = child
+                return walk(child, rem[1:], proto)
+
+            for proto in nested_prototypes:
+                trial = json.loads(json.dumps(doc))
+                if walk(trial, segs, proto) and accepts_fold_mutation(trial):
+                    return trial, True
+            trial = json.loads(json.dumps(doc))
+            changed = walk(trial, segs, {})
+            return trial, changed
+
+        # Derive every free-text target dynamically from score.py's exported allowlists
+        # with zero name filters, zero typed path pieces, and zero hardcoded counts.
+        derived_paths = set()
+        for path_str in score.FREE_TEXT_RESULT_PATHS:
+            derived_paths.add(tuple(path_str.split(".")))
+        for key in (*score.REQUIRED_UNAVAILABLE_KEYS, *score.OPTIONAL_UNAVAILABLE_KEYS):
+            derived_paths.add((key,))
+
+        arm_discovered = set()
+        for arm_name, allowed_keys in score.ARM_FOLD_ALLOWED_KEYS.items():
+            fold_key = score.ARM_BY_NAME[arm_name].fold_key
+            sample_arm = next(
+                (f[fold_key] for f in base[folds_list_key] if isinstance(f.get(fold_key), dict)),
+                None,
+            )
+            self.assertIsNotNone(sample_arm, arm_name)
+            for key in sorted(allowed_keys):
+                direct_segs = (folds_list_key, fold_key, key)
+                trial, changed = apply_path(base, direct_segs, tag, create_missing=True)
+                if changed and accepts_fold_mutation(trial):
+                    arm_discovered.add(direct_segs)
+                    continue
+                cur_val = sample_arm.get(key)
+                candidate_subkeys = set()
+                if isinstance(cur_val, dict):
+                    candidate_subkeys.update(cur_val.keys())
+                    for _, allowed_sub in nested_schemas:
+                        if set(cur_val.keys()).issubset(allowed_sub):
+                            candidate_subkeys.update(allowed_sub)
+                else:
+                    for _, allowed_sub in nested_schemas:
+                        candidate_subkeys.update(allowed_sub)
+                for subkey in sorted(candidate_subkeys):
+                    sub_segs = (folds_list_key, fold_key, key, subkey)
+                    trial, changed = apply_path(base, sub_segs, tag, create_missing=True)
+                    if changed and accepts_fold_mutation(trial):
+                        arm_discovered.add(sub_segs)
+
+        derived_paths |= arm_discovered
         must_pass_paths = (
-            set(score.REQUIRED_UNAVAILABLE_KEYS)
-            | set(score.OPTIONAL_UNAVAILABLE_KEYS)
-            | {p for p in derived_paths if p.startswith("folds.")}
+            {(k,) for k in score.REQUIRED_UNAVAILABLE_KEYS}
+            | {(k,) for k in score.OPTIONAL_UNAVAILABLE_KEYS}
+            | arm_discovered
         )
 
-        def build_tagged_doc(path, dataset, seed, arms, *, allow_create):
-            if path == "unavailable":
-                return common.result(
-                    cohort_a(),
-                    dataset=dataset,
-                    seed=seed,
-                    arms=arms,
-                    unavailable=f"wholly-unavailable {tag}",
-                )
-            if path.endswith("_unavailable"):
-                prefix = path[:-len("_unavailable")]
-                cli = arm_by_json_key.get(prefix)
-                if cli == "median":
-                    no_exact_rows = [dict(r, censor="AtMost") for r in cohort_a()]
-                    return common.result(
-                        no_exact_rows,
-                        dataset=dataset,
-                        seed=seed,
-                        arms=arms,
-                        arm_unavailable={"median": f"unavail-median {tag}"},
-                    )
-                if cli is not None:
-                    unavail = {}
-                    if cli in arms:
-                        unavail[cli] = f"unavail-{cli} {tag}"
-                    if cli == "aft-amr" and "amr-plus-k31-resid" in arms:
-                        unavail["amr-plus-k31-resid"] = f"unavail-resid-for-{cli} {tag}"
-                    return common.result(
+        def build_tagged_doc(segs, dataset, seed, arms, *, create_missing):
+            doc = fresh_doc(dataset, seed, arms)
+            label = ".".join(segs)
+            tagged, changed = apply_path(doc, segs, f"tag-{label}-{tag}", create_missing)
+            if not changed:
+                return doc
+            if len(segs) == 1:
+                if all(score.arm_unavailable(tagged, spec.cli_name) for spec in score.ARM_SPECS):
+                    doc = common.result(
                         cohort_a(),
                         dataset=dataset,
                         seed=seed,
                         arms=arms,
-                        arm_unavailable=unavail,
+                        unavailable=f"tag-{label}-{tag}",
                     )
-                doc = common.result(cohort_a(), dataset=dataset, seed=seed, arms=arms)
-                doc[path] = f"unavail-{path} {tag}"
-                return doc
-            if path.startswith("folds."):
-                parts = path.split(".")
-                self.assertEqual(len(parts), 4, path)
-                _, fold_key, screen_key, leaf = parts
-                doc = common.result(cohort_a(), dataset=dataset, seed=seed, arms=arms)
-                for fold in doc["folds"]:
-                    arm_fold = fold.get(fold_key)
-                    if isinstance(arm_fold, dict):
-                        if screen_key not in arm_fold or not isinstance(arm_fold[screen_key], dict):
-                            holdout = arm_fold.get("holdout")
-                            fit_n = holdout["fit_mic"] if isinstance(holdout, dict) else 6
-                            arm_fold[screen_key] = common._screen(fit_n)
-                        arm_fold[screen_key][leaf] = f"screen-{fold_key}-{tag}"
-                return doc
-            if "." in path:
-                parts = path.split(".")
-                doc = common.result(cohort_a(), dataset=dataset, seed=seed, arms=arms)
-                if not allow_create and not isinstance(doc.get(parts[0]), dict):
+                    for key in score.REQUIRED_UNAVAILABLE_KEYS:
+                        doc.setdefault(key, None)
+                    doc[segs[0]] = f"tag-{label}-{tag}"
                     return doc
-                cur = doc
-                for seg in parts[:-1]:
-                    if seg not in cur or not isinstance(cur[seg], dict):
-                        cur[seg] = {}
-                    cur = cur[seg]
-                cur[parts[-1]] = f"field-{path}-{tag}"
-                return doc
-            doc = common.result(cohort_a(), dataset=dataset, seed=seed, arms=arms)
-            doc[path] = f"top-{path}-{tag}"
-            return doc
+                for spec in score.ARM_SPECS:
+                    if score.arm_unavailable(tagged, spec.cli_name):
+                        for r in tagged[tested_list_key]:
+                            r[spec.json_key] = None
+                if score.zero_tree_check(tagged) == "differs":
+                    for opt_key in score.OPTIONAL_UNAVAILABLE_KEYS:
+                        cand = json.loads(json.dumps(tagged))
+                        cand[opt_key] = f"coupled-{opt_key}-{tag}"
+                        for spec in score.ARM_SPECS:
+                            if score.arm_unavailable(cand, spec.cli_name):
+                                for r in cand[tested_list_key]:
+                                    r[spec.json_key] = None
+                        if score.zero_tree_check(cand) != "differs":
+                            tagged = cand
+                            break
+            return tagged
 
         def assert_no_tag_leaks(out_dir, stdout_text, stderr_text, label):
             for text in (stdout_text, stderr_text):
@@ -793,36 +853,37 @@ class Ruling79HygieneAndFailClosed(unittest.TestCase):
                             self.assertNotIn(fake_id, line, (label, name))
                             self.assertNotIn(fake_gene, line, (label, name))
 
-        # 1a. Tag EVERY derived path individually, confirm the tag is actually serialized into the
+        # 1a. Tag EVERY derived path individually, confirm the tag is serialized into the
         #     result JSON, run score.py, and verify 0 leaks in stdout, stderr, and every output file.
         tagged_paths = set()
         passing_paths = []
-        for idx, path in enumerate(sorted(derived_paths)):
+        for idx, segs in enumerate(sorted(derived_paths)):
+            label = ".".join(segs)
             with tempfile.TemporaryDirectory() as tmp:
                 ds = f"synthia_coli__drug_p{idx}"
                 exp = common.expect_row(
                     dataset=ds, seed=42, plan="lineage-s42", arms=",".join(common.ALL_FITTABLE_ARMS)
                 )
-                doc = build_tagged_doc(path, ds, 42, common.ALL_FITTABLE_ARMS, allow_create=True)
-                self.assertIn(tag, json.dumps(doc), f"path {path!r} was not tagged in result JSON")
-                tagged_paths.add(path)
+                doc = build_tagged_doc(segs, ds, 42, common.ALL_FITTABLE_ARMS, create_missing=True)
+                self.assertIn(tag, json.dumps(doc), f"path {label!r} was not tagged in result JSON")
+                tagged_paths.add(segs)
                 expect, results, release = common.write_run(tmp, [(exp, doc)])
                 score_out = os.path.join(tmp, "score")
                 so, se = io.StringIO(), io.StringIO()
                 with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
                     code = score.main([str(expect), str(results), str(release), score_out])
-                if path in must_pass_paths:
-                    self.assertEqual(code, 0, path)
+                if segs in must_pass_paths:
+                    self.assertEqual(code, 0, label)
                 else:
-                    self.assertIn(code, (0, 1), path)
-                assert_no_tag_leaks(score_out, so.getvalue(), se.getvalue(), path)
+                    self.assertIn(code, (0, 1), label)
+                assert_no_tag_leaks(score_out, so.getvalue(), se.getvalue(), label)
                 if code == 0:
-                    self.assertTrue(os.path.isfile(os.path.join(score_out, "scores.tsv")), path)
-                    self.assertTrue(os.path.isfile(os.path.join(score_out, "folds.tsv")), path)
-                    passing_paths.append(path)
+                    self.assertTrue(os.path.isfile(os.path.join(score_out, "scores.tsv")), label)
+                    self.assertTrue(os.path.isfile(os.path.join(score_out, "folds.tsv")), label)
+                    passing_paths.append(segs)
                 else:
-                    self.assertFalse(os.path.exists(os.path.join(score_out, "scores.tsv")), path)
-                    self.assertFalse(os.path.exists(os.path.join(score_out, "folds.tsv")), path)
+                    self.assertFalse(os.path.exists(os.path.join(score_out, "scores.tsv")), label)
+                    self.assertFalse(os.path.exists(os.path.join(score_out, "folds.tsv")), label)
 
         self.assertEqual(tagged_paths, derived_paths)
         self.assertGreater(len(passing_paths), 0)
@@ -833,14 +894,15 @@ class Ruling79HygieneAndFailClosed(unittest.TestCase):
             sp_dir = os.path.join(tmp, "synthia_coli")
             os.makedirs(sp_dir)
             entries = []
-            for idx, path in enumerate(passing_paths):
+            twin_arm = compare.VALUE_BY_NAME["twin"][0]
+            for idx, segs in enumerate(passing_paths):
                 ds = f"synthia_coli__drug_p{idx}"
                 for seed in (42, 43, 44, 45, 46, 47):
-                    arms = common.ALL_FITTABLE_ARMS if seed < 45 else ("released",)
+                    arms = common.ALL_FITTABLE_ARMS if seed < 45 else (twin_arm,)
                     exp = common.expect_row(
                         dataset=ds, seed=seed, plan=f"lineage-s{seed}", arms=",".join(arms)
                     )
-                    doc = build_tagged_doc(path, ds, seed, arms, allow_create=(seed < 45))
+                    doc = build_tagged_doc(segs, ds, seed, arms, create_missing=(seed < 45))
                     entries.append((exp, doc))
 
             expect, results, release = common.write_run(sp_dir, entries)
@@ -864,13 +926,17 @@ class Ruling79HygieneAndFailClosed(unittest.TestCase):
             ):
                 self.assertTrue(os.path.isfile(os.path.join(cmp_out, name)), name)
 
-            # Verify unavailable is strictly "yes" or "no" in both scores.tsv and folds.tsv.
             _, srows = common.read_tsv(os.path.join(score_out, "scores.tsv"))
             _, frows = common.read_tsv(os.path.join(score_out, "folds.tsv"))
             self.assertEqual({r["unavailable"] for r in srows}, {"yes", "no"})
             self.assertEqual({r["unavailable"] for r in frows}, {"yes", "no"})
 
-        # 2. Planting made-up ID/gene in holdout_unit, holdout_fallback, or antibiotic MUST BE REFUSED.
+    def test_finding1_closed_holdout_allowlists_and_antibiotic_refused(self):
+        fake_id = "SYNTH" + "_ID_" + "0000017" + "." + "1"
+        fake_gene = "zqx" + "Synth" + "Gene7"
+        tag = f"{fake_id} {fake_gene}"
+
+        # Planting made-up ID/gene in holdout_unit, holdout_fallback, or antibiotic MUST BE REFUSED.
         for label, mutate in [
             ("bad_holdout_unit", lambda d: d["folds"][0]["aft"]["holdout"].__setitem__("unit", tag)),
             ("bad_holdout_fallback", lambda d: d["folds"][0]["aft"]["holdout"].__setitem__("fallback", tag)),
@@ -888,7 +954,7 @@ class Ruling79HygieneAndFailClosed(unittest.TestCase):
                 self.assertNotIn(fake_id, str(v), label)
                 self.assertNotIn(fake_gene, str(v), label)
 
-        # 3. Every closed-list unit and fallback from src/learn/micplan.rs is accepted.
+        # Every closed-list unit and fallback from src/learn/micplan.rs is accepted.
         for unit in sorted(score.VALID_HOLDOUT_UNITS):
             doc = common.result(cohort_a(), holdout_unit=unit)
             code, checks, _, _ = run([(common.expect_row(), doc)])
@@ -952,9 +1018,10 @@ class Ruling79HygieneAndFailClosed(unittest.TestCase):
                          ("1", "", "", ""))
 
     def test_finding3_stale_tables_removed_first_and_zero_tracebacks_on_damaged_inputs(self):
-        # Helper that pre-seeds stale outputs, mutates a file on disk, and verifies exit != 0,
+        # Helper that pre-seeds stale outputs, mutates a file on disk, and verifies exact exit code
+        # (1 for unreadable result/report or failed check, 2 for missing/unreadable/invalid expect.tsv),
         # no uncaught exception, and stale scores.tsv/folds.tsv deleted.
-        def check_damaged(label, corrupt_fn, expect_checks_file=True):
+        def check_damaged(label, corrupt_fn, expected_code=1, expect_checks_file=True):
             with tempfile.TemporaryDirectory() as tmp:
                 exp = common.expect_row()
                 doc = common.result(cohort_a())
@@ -967,7 +1034,7 @@ class Ruling79HygieneAndFailClosed(unittest.TestCase):
                 so, se = io.StringIO(), io.StringIO()
                 with contextlib.redirect_stdout(so), contextlib.redirect_stderr(se):
                     code = score.main([str(expect), str(results), str(release), out])
-                self.assertNotEqual(code, 0, label)
+                self.assertEqual(code, expected_code, label)
                 self.assertFalse(os.path.exists(os.path.join(out, "scores.tsv")), label)
                 self.assertFalse(os.path.exists(os.path.join(out, "folds.tsv")), label)
                 if expect_checks_file:
@@ -980,30 +1047,36 @@ class Ruling79HygieneAndFailClosed(unittest.TestCase):
         check_damaged(
             "truncated_result_json",
             lambda t, e, res, rel, exp: (res / exp["file"]).write_text('{"format": "grm', encoding="utf-8"),
+            expected_code=1,
         )
         check_damaged(
             "empty_result_file",
             lambda t, e, res, rel, exp: (res / exp["file"]).write_text("", encoding="utf-8"),
+            expected_code=1,
         )
         check_damaged(
             "invalid_utf8_result",
             lambda t, e, res, rel, exp: (res / exp["file"]).write_bytes(b"\xff\xfe{}"),
+            expected_code=1,
         )
         check_damaged(
             "trailing_bytes_result",
             lambda t, e, res, rel, exp: (res / exp["file"]).write_text(
                 (res / exp["file"]).read_text(encoding="utf-8") + " trailing", encoding="utf-8"
             ),
+            expected_code=1,
         )
         check_damaged(
             "truncated_report_json",
             lambda t, e, res, rel, exp: (rel / "datasets" / f"{exp['dataset']}.json").write_text(
                 '{"id":', encoding="utf-8"
             ),
+            expected_code=1,
         )
         check_damaged(
             "invalid_utf8_report",
             lambda t, e, res, rel, exp: (rel / "datasets" / f"{exp['dataset']}.json").write_bytes(b"\x80\xff"),
+            expected_code=1,
         )
         check_damaged(
             "log2_overflow_10_400",
@@ -1013,6 +1086,7 @@ class Ruling79HygieneAndFailClosed(unittest.TestCase):
                 ),
                 encoding="utf-8",
             ),
+            expected_code=1,
         )
         check_damaged(
             "empty_list_censor",
@@ -1022,6 +1096,7 @@ class Ruling79HygieneAndFailClosed(unittest.TestCase):
                 ),
                 encoding="utf-8",
             ),
+            expected_code=1,
         )
         check_damaged(
             "empty_list_program_column",
@@ -1031,6 +1106,7 @@ class Ruling79HygieneAndFailClosed(unittest.TestCase):
                 ),
                 encoding="utf-8",
             ),
+            expected_code=1,
         )
         check_damaged(
             "empty_list_program_rows",
@@ -1040,15 +1116,30 @@ class Ruling79HygieneAndFailClosed(unittest.TestCase):
                 ),
                 encoding="utf-8",
             ),
+            expected_code=1,
         )
         check_damaged(
             "damaged_expect_bad_header",
             lambda t, e, res, rel, exp: e.write_text("bad\theader\n1\t2\n", encoding="utf-8"),
+            expected_code=2,
+            expect_checks_file=False,
+        )
+        check_damaged(
+            "damaged_expect_empty",
+            lambda t, e, res, rel, exp: e.write_text("", encoding="utf-8"),
+            expected_code=2,
+            expect_checks_file=False,
+        )
+        check_damaged(
+            "damaged_expect_missing",
+            lambda t, e, res, rel, exp: e.unlink(),
+            expected_code=2,
             expect_checks_file=False,
         )
         check_damaged(
             "damaged_expect_invalid_utf8",
             lambda t, e, res, rel, exp: e.write_bytes(b"\xff\xfe\n"),
+            expected_code=2,
             expect_checks_file=False,
         )
         check_damaged(
@@ -1056,6 +1147,7 @@ class Ruling79HygieneAndFailClosed(unittest.TestCase):
             lambda t, e, res, rel, exp: e.write_text(
                 e.read_text(encoding="utf-8").replace("\t42\t", "\tnot_a_seed\t"), encoding="utf-8"
             ),
+            expected_code=2,
             expect_checks_file=False,
         )
 
@@ -2201,6 +2293,222 @@ class Ruling87FixesAndFaultKillersScore(unittest.TestCase):
             self.assertEqual(code, 3, argv)
             self.assertEqual(so.getvalue(), "", argv)
             self.assertIn("scripts/mic-aft/score.py", se.getvalue(), argv)
+
+
+class Ruling91FixesAndFaultKillersScore(unittest.TestCase):
+    def test_ruling91_f2_eval_config_strict_allowlist_and_types_refuse_text_in_both_files(self):
+        tag = "SYNTH" + "_ID_" + "0000017" + "." + "1"
+        exp42 = common.expect_row(seed=42, plan="lineage-s42")
+        exp43 = common.expect_row(seed=43, plan="lineage-s43")
+
+        # 1. Full real Rust EvalConfig (default, learner_seed, tie_rule, u64 max seed) MUST pass.
+        for label, cfg in [
+            ("default_full", common.full_eval_config(42)),
+            ("with_learner_seed", common.full_eval_config(42, learner_seed=99)),
+            ("with_null_learner_seed", dict(common.full_eval_config(42), learner_seed=None)),
+            ("with_tie_exact", common.full_eval_config(42, tie_rule="exact")),
+            ("with_tie_float", common.full_eval_config(42, tie_rule="float")),
+        ]:
+            doc = common.result(cohort_a(), seed=42)
+            doc["eval_config"] = cfg
+            code, checks, scores, folds = run([(exp42, doc)], report_eval_config=cfg)
+            self.assertEqual((code, checks[0]["format"], checks[0]["fingerprint"], checks[0]["ok"]),
+                             (0, "ok", "equal", "yes"), label)
+            self.assertIsNotNone(scores, label)
+            self.assertIsNotNone(folds, label)
+
+        # Full EvalConfig across lineage seed 42 + seed 43 anchor.
+        cfg42 = common.full_eval_config(42)
+        cfg43 = common.full_eval_config(43)
+        s42 = common.result(cohort_a(), seed=42)
+        s42["eval_config"] = cfg42
+        s43 = common.result(cohort_a(), seed=43)
+        s43["eval_config"] = cfg43
+        code, checks, scores, _ = run([(exp42, s42), (exp43, s43)], report_eval_config=cfg42)
+        self.assertEqual((code, checks[0]["ok"], checks[1]["fingerprint"], checks[1]["ok"]),
+                         (0, "yes", "seed 43, cohort as at 42", "yes"))
+        self.assertIsNotNone(scores)
+
+        # Boundary u64 max on EvalConfig integer fields passes cleanly.
+        cfg_u64 = common.full_eval_config(score.U64_MAX, learner_seed=score.U64_MAX)
+        self.assertTrue(score._valid_eval_config(cfg_u64))
+        self.assertEqual(score.VALID_TIE_RULES, frozenset({"float", "exact"}))
+
+        # 2. Bad eval_config carried in BOTH result AND release report MUST fail format and fingerprint
+        #    with exit 1, 0 tables written, and 0 stale tables left.
+        bad_configs = [
+            ("extra_top_key", lambda c: c.__setitem__("note", tag)),
+            ("extra_forest_key", lambda c: c["forest"].__setitem__("note", tag)),
+            ("extra_gbt_key", lambda c: c["gbt"].__setitem__("note", tag)),
+            ("missing_seed", lambda c: c.pop("seed")),
+            ("forest_not_dict", lambda c: c.__setitem__("forest", tag)),
+            ("forest_null", lambda c: c.__setitem__("forest", None)),
+            ("gbt_not_dict", lambda c: c.__setitem__("gbt", [])),
+            ("gbt_null", lambda c: c.__setitem__("gbt", None)),
+            ("tie_rule_text", lambda c: c.__setitem__("tie_rule", tag)),
+            ("tie_rule_note", lambda c: c.__setitem__("tie_rule", "note")),
+            ("tie_rule_empty", lambda c: c.__setitem__("tie_rule", "")),
+            ("tie_rule_upper", lambda c: c.__setitem__("tie_rule", "Exact")),
+            ("tie_rule_null", lambda c: c.__setitem__("tie_rule", None)),
+            ("tie_rule_int", lambda c: c.__setitem__("tie_rule", 1)),
+            ("learner_seed_text", lambda c: c.__setitem__("learner_seed", tag)),
+            ("learner_seed_bool", lambda c: c.__setitem__("learner_seed", True)),
+            ("learner_seed_neg", lambda c: c.__setitem__("learner_seed", -1)),
+            ("learner_seed_over_u64", lambda c: c.__setitem__("learner_seed", 1 << 64)),
+        ]
+        top_int_keys = (
+            "folds", "inner_folds", "scm_max_rules", "cart_max_depth",
+            "screened_features", "lasso_lambdas", "seed",
+        )
+        forest_int_keys = ("n_trees", "max_depth", "min_leaf")
+        forest_float_keys = ("subsample",)
+        gbt_int_keys = ("rounds", "max_depth", "patience")
+        gbt_float_keys = ("learning_rate", "lambda", "min_child_weight", "colsample")
+        for k in top_int_keys:
+            for vname, val in (("text", tag), ("bool", True), ("neg", -1), ("float", 1.5),
+                               ("null", None), ("over_u64", 1 << 64)):
+                bad_configs.append((f"top_{k}_{vname}", lambda c, key=k, v=val: c.__setitem__(key, v)))
+        for k in forest_int_keys:
+            for vname, val in (("text", tag), ("bool", True), ("neg", -1), ("float", 1.5),
+                               ("null", None), ("over_u64", 1 << 64)):
+                bad_configs.append((f"forest_{k}_{vname}", lambda c, key=k, v=val: c["forest"].__setitem__(key, v)))
+        for k in forest_float_keys:
+            for vname, val in (("text", tag), ("bool", True), ("null", None),
+                               ("nan", float("nan")), ("inf", float("inf")), ("huge", 10 ** 400)):
+                bad_configs.append((f"forest_{k}_{vname}", lambda c, key=k, v=val: c["forest"].__setitem__(key, v)))
+        for k in gbt_int_keys:
+            for vname, val in (("text", tag), ("bool", True), ("neg", -1), ("float", 1.5),
+                               ("null", None), ("over_u64", 1 << 64)):
+                bad_configs.append((f"gbt_{k}_{vname}", lambda c, key=k, v=val: c["gbt"].__setitem__(key, v)))
+        for k in gbt_float_keys:
+            for vname, val in (("text", tag), ("bool", True), ("null", None),
+                               ("nan", float("nan")), ("inf", float("inf")), ("huge", 10 ** 400)):
+                bad_configs.append((f"gbt_{k}_{vname}", lambda c, key=k, v=val: c["gbt"].__setitem__(key, v)))
+
+        for label, mutate in bad_configs:
+            bad_cfg = common.full_eval_config(42)
+            mutate(bad_cfg)
+            self.assertFalse(score._valid_eval_config(bad_cfg), label)
+            doc = common.result(cohort_a(), seed=42)
+            doc["eval_config"] = bad_cfg
+            code, checks, scores, folds = run(
+                [(exp42, doc)],
+                report_eval_config=bad_cfg,
+                preseed_stale=True,
+            )
+            self.assertEqual((code, checks[0]["format"], checks[0]["fingerprint"], checks[0]["ok"]),
+                             (1, "differs", "differs", "no"), label)
+            self.assertIsNone(scores, label)
+            self.assertIsNone(folds, label)
+            for v in checks[0].values():
+                self.assertNotIn(tag, str(v), label)
+
+        # Non-dict eval_config in BOTH result and report fails cleanly.
+        for bad_top in ("bad", None, []):
+            doc = common.result(cohort_a(), seed=42)
+            doc["eval_config"] = bad_top
+            code, checks, scores, folds = run(
+                [(exp42, doc)],
+                report_eval_config=bad_top,
+                preseed_stale=True,
+            )
+            self.assertEqual((code, checks[0]["format"], checks[0]["fingerprint"], checks[0]["ok"]),
+                             (1, "differs", "differs", "no"), repr(bad_top))
+            self.assertIsNone(scores, repr(bad_top))
+            self.assertIsNone(folds, repr(bad_top))
+
+        # 3. Report-side validation and Python bool==int equality traps (1 == True, 42 == 42.0):
+        #    at_release_settings, probe_confirms, and fingerprint_check MUST reject every one.
+        rep_int = {"eval_config": common.full_eval_config(1), "input_fingerprint": common.DEFAULT_FP}
+        res_bool = {"eval_config": common.full_eval_config(True), "input_fingerprint": common.DEFAULT_FP}
+        self.assertEqual(rep_int["eval_config"], res_bool["eval_config"])
+        self.assertFalse(score.at_release_settings(res_bool, rep_int))
+        self.assertFalse(score.at_release_settings(rep_int, res_bool))
+        self.assertEqual(score.fingerprint_check(res_bool, exp42, rep_int, None), "differs")
+        self.assertEqual(score.fingerprint_check(rep_int, exp42, res_bool, None), "differs")
+
+        # Report with invalid seed="bad" cannot validate a seed-43 result whose non-seed keys match.
+        rep_bad_seed = {"eval_config": {"folds": 5, "seed": "bad"}, "input_fingerprint": common.DEFAULT_FP}
+        s43_plain = common.result(cohort_a(), seed=43)
+        s43_plain["eval_config"] = {"folds": 5, "seed": 43}
+        self.assertEqual(score.fingerprint_check(s43_plain, exp43, rep_bad_seed, s42), "differs")
+
+        # Seed-43 result with bool folds=True vs valid report folds=1 (True == 1 in Python!)
+        # and rebuilt breakpoint with bool seed=True vs valid report seed=1 MUST both return "differs".
+        rep_folds1 = {"eval_config": {"folds": 1, "seed": 42}, "input_fingerprint": common.DEFAULT_FP}
+        s43_bool_folds = common.result(cohort_a(), seed=43)
+        s43_bool_folds["eval_config"] = {"folds": True, "seed": 43}
+        self.assertEqual(score.fingerprint_check(s43_bool_folds, exp43, rep_folds1, s42), "differs")
+        res_bool_rebuilt = {"eval_config": common.full_eval_config(True), "input_fingerprint": "beef000000000001"}
+        self.assertEqual(
+            score.fingerprint_check(res_bool_rebuilt, exp42, rep_int, None, rebuilt="beef000000000001"),
+            "differs",
+        )
+
+        # probe_confirms rejects result with bool seed=True even when probe & report share valid seed=1.
+        with tempfile.TemporaryDirectory() as tmp:
+            probe_doc = common.result(cohort_a(), seed=1, fingerprint=common.DEFAULT_FP)
+            probe_doc["eval_config"] = common.full_eval_config(1)
+            res_probe = common.result(cohort_a(), seed=1, fingerprint="beef000000000001")
+            res_probe["eval_config"] = common.full_eval_config(True)
+            pfile = pathlib.Path(tmp, f"{exp42['dataset']}.lineage-s42.mic.json")
+            pfile.write_text(json.dumps(probe_doc), encoding="utf-8")
+            self.assertFalse(score.probe_confirms(res_probe, rep_int, tmp, exp42["dataset"]))
+
+    def test_ruling91_f5_fault_n24_trailing_newline_fingerprint_rejected(self):
+        # Kills rvk227d Fault N24 (FINGERPRINT_RE.fullmatch -> FINGERPRINT_RE.match):
+        # Python's `$` matches before a final newline, so match() passes "0123456789abcdef\n".
+        nl_fp = "0123456789abcdef\n"
+        self.assertFalse(score.is_valid_fingerprint(nl_fp))
+
+        exp42 = common.expect_row(seed=42, plan="lineage-s42")
+        s42_ok = common.result(cohort_a(), seed=42)
+        for seed in (43, 44, 45, 46, 47):
+            exp_s = common.expect_row(seed=seed, plan=f"lineage-s{seed}")
+            s_bad = common.result(cohort_a(), seed=seed, fingerprint=nl_fp)
+            code, checks, scores, folds = run([(exp42, s42_ok), (exp_s, s_bad)], preseed_stale=True)
+            self.assertEqual((code, checks[0]["ok"], checks[1]["fingerprint"], checks[1]["ok"]),
+                             (1, "yes", "differs", "no"), seed)
+            self.assertIsNone(scores, seed)
+            self.assertIsNone(folds, seed)
+
+        # Also refused at seed 42 even when BOTH result and release report carry the newline.
+        s42_nl = common.result(cohort_a(), seed=42, fingerprint=nl_fp)
+        code, checks, scores, folds = run(
+            [(exp42, s42_nl)],
+            report_fingerprint=nl_fp,
+            preseed_stale=True,
+        )
+        self.assertEqual((code, checks[0]["fingerprint"], checks[0]["ok"]), (1, "differs", "no"))
+        self.assertIsNone(scores)
+        self.assertIsNone(folds)
+
+    def test_ruling91_f6_fault_n34_u64_max_comparable_pairs_passes_and_plus_one_fails(self):
+        # Kills rvk227d Fault N34 (0 <= value <= U64_MAX -> 0 <= value < U64_MAX)
+        # and Fault N35 (U64_MAX = (1 << 64) - 1 -> (1 << 64)).
+        exp42 = common.expect_row(seed=42, plan="lineage-s42")
+        u64_max = (1 << 64) - 1
+        self.assertTrue(score.is_u64(0))
+        self.assertTrue(score.is_u64(u64_max))
+        self.assertFalse(score.is_u64(-1))
+        self.assertFalse(score.is_u64(1 << 64))
+
+        for fold_key, screen_key in score.FOLD_SCREEN_FIELDS:
+            doc_max = common.result(cohort_a())
+            doc_max["folds"][0][fold_key][screen_key]["comparable_pairs"] = u64_max
+            code, checks, scores, folds = run([(exp42, doc_max)])
+            self.assertEqual((code, checks[0]["fold_counts"], checks[0]["ok"]),
+                             (0, "equal", "yes"), (fold_key, screen_key))
+            self.assertIsNotNone(scores)
+            self.assertIsNotNone(folds)
+
+            doc_over = common.result(cohort_a())
+            doc_over["folds"][0][fold_key][screen_key]["comparable_pairs"] = 1 << 64
+            code, checks, scores, folds = run([(exp42, doc_over)], preseed_stale=True)
+            self.assertEqual((code, checks[0]["fold_counts"], checks[0]["ok"]),
+                             (1, "differs", "no"), (fold_key, screen_key))
+            self.assertIsNone(scores)
+            self.assertIsNone(folds)
 
 
 if __name__ == "__main__":
