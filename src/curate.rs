@@ -3635,4 +3635,151 @@ mod tests {
         assert_eq!(syn_summary.pairs_reported_and_public_agree, 2);
         assert_eq!(syn_summary.pairs_reported_and_public_discordant, 0);
     }
+
+    #[test]
+    fn curate_public_mic_measurement_only_admission_and_intermediate_discordance() {
+        // Every species, drug, and cut value in this table is made up for tests.
+        let tsv = concat!(
+            "species\tantibiotic\tformulation\tmethod\tunits\tindication\ts_le_mg_l\tr_gt_mg_l\tatu_lo_mg_l\tatu_hi_mg_l\tauthority\tedition\tnotes\n",
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t\n",
+        );
+        let table = BreakpointTable::from_bytes(tsv.as_bytes()).unwrap();
+
+        // f22: record with measurement text alone (and no resistant_phenotype or parse_mic hit)
+        // is admitted via has_raw_quant's measurement arm, written unlabeled, and recorded in provenance.
+        let meas_records = vec![
+            AmrRecord {
+                genome_id: "madeup_g_meas_s".into(),
+                antibiotic: "drug-alpha".into(),
+                resistant_phenotype: None,
+                measurement_value: None,
+                measurement_sign: None,
+                measurement: Some("<=0.5".into()),
+                measurement_unit: Some("ug/mL".into()),
+                laboratory_typing_method: Some("Broth dilution".into()),
+                ..Default::default()
+            },
+            AmrRecord {
+                genome_id: "madeup_g_meas_r".into(),
+                antibiotic: "drug-alpha".into(),
+                resistant_phenotype: None,
+                measurement_value: Some("".into()),
+                measurement_sign: None,
+                measurement: Some(">4".into()),
+                measurement_unit: Some("mg/L".into()),
+                laboratory_typing_method: Some("Broth dilution".into()),
+                ..Default::default()
+            },
+        ];
+        // Confirm parse_mic rejects both, so only has_raw_quant's measurement arm admits them.
+        assert!(meas_records.iter().all(|r| parse_mic(r).is_none()));
+        let meas_genomes = genomes_of_species(&meas_records, "Species alpha");
+        let meas_cfg = QcConfig {
+            min_class: 1,
+            breakpoint_table: Some(table.meta()),
+            ..Default::default()
+        };
+        let meas_curated = curate_with_breakpoints(
+            &meas_records,
+            &meas_genomes,
+            &meas_cfg,
+            &BTreeMap::new(),
+            &mut test_resolver(&["drug-alpha"]),
+            Some(&table),
+        )
+        .unwrap();
+        assert_eq!(meas_curated.funnel.records_no_measure, 0);
+        assert_eq!(meas_curated.funnel.pairs, 2);
+        assert_eq!(meas_curated.funnel.pairs_unlabeled, 2);
+        assert_eq!(meas_curated.phenotypes.len(), 2);
+        assert_eq!(meas_curated.provenance.len(), 2);
+        let row_s = meas_curated
+            .phenotypes
+            .iter()
+            .find(|p| p.genome_id == "madeup_g_meas_s")
+            .unwrap();
+        assert_eq!(row_s.reported, None);
+        assert_eq!(row_s.label, None);
+        assert_eq!(row_s.public_mic_call, Some(Call::S));
+        assert_eq!(row_s.public_mic_status.as_deref(), Some("s"));
+        let row_r = meas_curated
+            .phenotypes
+            .iter()
+            .find(|p| p.genome_id == "madeup_g_meas_r")
+            .unwrap();
+        assert_eq!(row_r.reported, None);
+        assert_eq!(row_r.label, None);
+        assert_eq!(row_r.public_mic_call, Some(Call::R));
+        assert_eq!(row_r.public_mic_status.as_deref(), Some("r"));
+        assert!(
+            meas_curated
+                .provenance
+                .iter()
+                .any(|p| p.genome_id == "madeup_g_meas_s")
+        );
+        assert!(
+            meas_curated
+                .provenance
+                .iter()
+                .any(|p| p.genome_id == "madeup_g_meas_r")
+        );
+        let meas_summary = meas_curated.funnel.public_mic_summary.as_ref().unwrap();
+        assert_eq!(meas_summary.pairs_public_mic_rs, 2);
+
+        // f23: reported I beside public S or public R is discordant (not agree), while I + I agrees.
+        let mk_i = |id: &str, val: &str| AmrRecord {
+            genome_id: id.into(),
+            antibiotic: "drug-alpha".into(),
+            resistant_phenotype: Some("Intermediate".into()),
+            measurement_value: Some(val.into()),
+            measurement_unit: Some("mg/L".into()),
+            laboratory_typing_method: Some("Broth dilution".into()),
+            ..Default::default()
+        };
+        let run_i = |recs: &[AmrRecord]| {
+            let genomes = genomes_of_species(recs, "Species alpha");
+            let cfg = QcConfig {
+                min_class: 1,
+                label_rule: LabelRule::IntermediateClass,
+                breakpoint_table: Some(table.meta()),
+                ..Default::default()
+            };
+            curate_with_breakpoints(
+                recs,
+                &genomes,
+                &cfg,
+                &BTreeMap::new(),
+                &mut test_resolver(&["drug-alpha"]),
+                Some(&table),
+            )
+            .unwrap()
+        };
+
+        let i_vs_s = run_i(&[mk_i("madeup_g_is", "0.5")]);
+        assert_eq!(i_vs_s.phenotypes[0].reported, Some(Call::I));
+        assert_eq!(i_vs_s.phenotypes[0].public_mic_call, Some(Call::S));
+        let sum_is = i_vs_s.funnel.public_mic_summary.as_ref().unwrap();
+        assert_eq!(sum_is.pairs_public_mic_rs, 1);
+        assert_eq!(sum_is.pairs_reported_and_public_agree, 0);
+        assert_eq!(sum_is.pairs_reported_and_public_discordant, 1);
+
+        let i_vs_r = run_i(&[mk_i("madeup_g_ir", "8")]);
+        assert_eq!(i_vs_r.phenotypes[0].reported, Some(Call::I));
+        assert_eq!(i_vs_r.phenotypes[0].public_mic_call, Some(Call::R));
+        let sum_ir = i_vs_r.funnel.public_mic_summary.as_ref().unwrap();
+        assert_eq!(sum_ir.pairs_public_mic_rs, 1);
+        assert_eq!(sum_ir.pairs_reported_and_public_agree, 0);
+        assert_eq!(sum_ir.pairs_reported_and_public_discordant, 1);
+
+        let combined = run_i(&[
+            mk_i("madeup_g_is", "0.5"),
+            mk_i("madeup_g_ir", "8"),
+            mk_i("madeup_g_ii", "2"),
+        ]);
+        let sum_all = combined.funnel.public_mic_summary.as_ref().unwrap();
+        assert_eq!(sum_all.pairs_public_mic_rs, 2);
+        assert_eq!(sum_all.pairs_public_mic_i, 1);
+        assert_eq!(sum_all.pairs_reported_and_public_agree, 1);
+        assert_eq!(sum_all.pairs_reported_and_public_discordant, 2);
+    }
 }
