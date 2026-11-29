@@ -225,7 +225,12 @@ class SyntheticCohortTests(unittest.TestCase):
             self.assertEqual(g0["reads_truth"]["chrom_median_depth"], exact_med)
             self.assertNotEqual(g0["reads_truth"]["chrom_median_depth"], exact_mean)
 
-            # F53: reads.kmtricks.fof MUST include both R1 and R2 for every genome.
+            # F53 & Finding 19: kmtricks FOF files use exact 'id : path' (T3) and 'id : r1 ; r2' (T5) forms.
+            asm_fof_lines = (root / "assemblies.kmtricks.fof").read_text(encoding="ascii").splitlines()
+            self.assertEqual(len(asm_fof_lines), len(genomes))
+            for line, rec in zip(asm_fof_lines, genomes):
+                self.assertEqual(line, f"{rec['genome']} : {rec['fasta']}")
+
             fof_lines = (root / "reads.kmtricks.fof").read_text(encoding="ascii").splitlines()
             self.assertEqual(len(fof_lines), len(genomes))
             for line, rec in zip(fof_lines, genomes):
