@@ -717,6 +717,9 @@ enum Command {
         #[arg(long, default_value_t = 8640)]
         port: u16,
     },
+    /// Inspect and convert verified k-mer tables (`.grk`, `.ktab`, `.prof.bin`,
+    /// and `.kset` v1).
+    Kcount(grm::kcount::KcountArgs),
 }
 
 #[derive(Subcommand)]
@@ -1153,6 +1156,7 @@ fn run(cli: Cli) -> Result<()> {
             out,
         } => research(&layout, &revision5_reports, &out),
         Command::Serve { app, port } => grm::serve::serve(&app, &layout.root.join("report"), port),
+        Command::Kcount(args) => grm::kcount::run_cli(args),
     }
 }
 
