@@ -30,7 +30,7 @@ The raw files hold exactly the fields of `AmrRecord` (`src/bvbrc.rs:22-59`) and 
 | Measurement | `measurement_value`, `measurement` | AMR, `:40`, `:36` | report, as one log2 step per pair | `grm curate` rounds it and keeps one per pair |
 | Measurement | `measurement_sign` | AMR, `:38` | report, as the MIC's censor | `grm curate` turns it into the censor |
 | Measurement | `measurement_unit` | AMR, `:42` | raw file | `grm curate` checks it, then drops it |
-| Measurement | `laboratory_typing_platform` | AMR, `:46` | raw file | `grm curate` checks it for E-test, then drops it |
+| Measurement | `laboratory_typing_platform` | AMR, `:46` | raw file | `grm curate` checks it for E-test (and under `--breakpoint-table`, refuses platform disk words `disk`, `disc`, `kirby` before checking `method` E-test/gradient words or platform gradient-strip words `e-test`, `etest`; `diffusion` or `gradient` in platform alone is not matched), then drops it |
 | Measurement | `vendor` | AMR, `:48` | raw file | no code reads it |
 | Measurement | `laboratory_typing_method` | AMR, `:44` | `phenotypes.jsonl`, as a set per pair | `grm learn` and `grm report` do not read the set |
 | Measurement | `testing_standard` | AMR, `:50` | `phenotypes.jsonl`, as an uppercased set per pair | `grm learn` and `grm report` do not read the set |

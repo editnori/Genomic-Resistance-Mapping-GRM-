@@ -6,6 +6,7 @@ pub mod analysis;
 pub mod annotate;
 pub mod baselines;
 pub mod bits;
+pub mod breakpoints;
 pub mod bvbrc;
 pub mod catalog;
 pub mod cluster;
