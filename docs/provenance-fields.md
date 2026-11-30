@@ -53,6 +53,8 @@ Each genome and drug pair then keeps one MIC: the median exact step, or else the
 
 The pair also keeps every `laboratory_typing_method` and every uppercased `testing_standard` its records had, as sets (`:452-454`, `:481-482`), and a set does not record which call or MIC each one came with.
 
+Under `--breakpoint-table`, `grm::breakpoints` reads the same fields again, without rounding. A table row whose `formulation` is `ratio`, `fixed_second` or `first_component` reads the two numbers of an `a/b` value in the order the record's `antibiotic` names its drugs. `grm curate` files a combination under one sorted name, whichever order a record wrote. So a record gets that row's call only when its own `antibiotic` writes the drugs in the row's order. A record that writes them in the other order gets `unsupported_measurement`, and so does a record that names the combination by one word where the row writes it out.
+
 ### Written to `phenotypes.jsonl`, then unread
 
 `grm curate` writes `methods`, `standards`, `mic_spread` and `n_records` into `phenotypes.jsonl` (`src/main.rs:578-582`). `grm learn` and `grm report` read that file (`src/analysis.rs:331-335`, `src/report.rs:529`) but use none of the four. No code in `src/` outside `curate.rs` names them except a test fixture (`src/analysis.rs:1965-1970`), and no Python under `scripts/` or `tests/` names them.

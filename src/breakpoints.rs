@@ -9,6 +9,11 @@
 //! against explicit `formulation` rules, and separates `Call::I` from Area of
 //! Technical Uncertainty (`PublicMicOutcome::Atu`).
 //!
+//! A combination row (`ratio`, `fixed_second`, `first_component`) reads an
+//! `a/b` value in the order the record names its drugs, so a record gets that
+//! row's call only when it writes its drugs in the row's order; any other
+//! record fails closed as `PublicMicOutcome::UnsupportedMeasurement`.
+//!
 //! Rows that differ only in `indication` load into the table; because input
 //! records carry no indication, a record matching multiple indication rows
 //! fails closed as `PublicMicOutcome::UnsupportedMeasurement` at call time.
@@ -56,6 +61,12 @@ pub struct BreakpointTableMeta {
 }
 
 /// How a breakpoint row expects quantitative MIC values to be formulated.
+///
+/// `Ratio`, `FixedSecond`, and `FirstComponent` read an `a/b` value by
+/// position: `a` belongs to the first drug the record's `antibiotic` writes
+/// and `b` to the second. [`BreakpointTable::interpret_record`] therefore
+/// gives such a row's call only to a record that writes its drugs in the
+/// row's order, and `PublicMicOutcome::UnsupportedMeasurement` to any other.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Formulation {
     /// Single-agent MIC only; `a/b` combination pairs fail closed.
@@ -93,7 +104,8 @@ impl Formulation {
 
     /// Extracts the `f64` concentration in `mg/L` for threshold comparison
     /// without `log2` rounding, returning `None` (fail closed) if the
-    /// measurement shape or ratio fails.
+    /// measurement shape or ratio fails. A pair is read by position alone;
+    /// no drug name is checked here.
     pub fn extract_mg_l(self, value: ExactMicValue) -> Option<f64> {
         match (self, value) {
             (Formulation::Single, ExactMicValue::Single(v)) => Some(v),
@@ -420,6 +432,13 @@ impl BreakpointTable {
 
     /// Evaluates one raw `AmrRecord` against this table. Returns `None` if the
     /// record carries no quantitative measurement text at all.
+    ///
+    /// `antibiotic` finds the row, and reordered names of one combination
+    /// find the same row. A row whose formulation is not `single` reads an
+    /// `a/b` value by position, so on such a row the record's own
+    /// `antibiotic` must write its drugs in the row's order. Any other
+    /// record, a scalar value included, fails closed as
+    /// `PublicMicOutcome::UnsupportedMeasurement`.
     pub fn interpret_record(
         &self,
         species: &str,
@@ -457,10 +476,16 @@ impl BreakpointTable {
         if candidates.len() != 1 {
             return Some((PublicMicOutcome::UnsupportedMeasurement, Some(mic.op)));
         }
-        Some((
-            interpret_public_breakpoint(mic, candidates[0]),
-            Some(mic.op),
-        ))
+        let entry = candidates[0];
+        // The lookup key sorts a combination's names, so it cannot tell which
+        // drug the record wrote first.
+        if entry.formulation != Formulation::Single
+            && written_name_parts(&record.antibiotic, &self.vocab)
+                != written_name_parts(&entry.antibiotic, &self.vocab)
+        {
+            return Some((PublicMicOutcome::UnsupportedMeasurement, Some(mic.op)));
+        }
+        Some((interpret_public_breakpoint(mic, entry), Some(mic.op)))
     }
 
     /// Consolidates every raw measurement record for one `(genome_id, antibiotic)`
@@ -607,6 +632,10 @@ fn exact_values_match(a: ExactMicValue, b: ExactMicValue) -> bool {
 /// ATU `8..=16` yields `Atu`). By contrast, `S` and `R` require the entire
 /// interval implied by the operator to lie within that category; otherwise a
 /// censored measurement yields [`PublicMicOutcome::AmbiguousCensor`].
+///
+/// An `a/b` pair is read by position and no drug name is checked here.
+/// [`BreakpointTable::interpret_record`] checks the record's name order
+/// against the row's before it calls this.
 pub fn interpret_public_breakpoint(mic: ExactMic, entry: &BreakpointEntry) -> PublicMicOutcome {
     let Some(v) = entry.formulation.extract_mg_l(mic.value) else {
         return PublicMicOutcome::UnsupportedMeasurement;
@@ -877,6 +906,28 @@ fn canonical_antibiotic_key(raw: &str, vocab: &Vocabulary) -> String {
     } else {
         trimmed.to_ascii_lowercase()
     }
+}
+
+/// Resolved drug names of `raw`, grouped by the parts it writes and kept in
+/// its written order, which `canonical_antibiotic_key` sorts away.
+///
+/// A one-word name for a combination is one part holding several names, so it
+/// equals only another name written the same way, never the combination
+/// written out. A name that is not a resolved drug is one part: itself.
+fn written_name_parts(raw: &str, vocab: &Vocabulary) -> Vec<Vec<String>> {
+    let trimmed = raw.trim();
+    let res = drugs::resolve(trimmed, vocab);
+    if res.kind != NameKind::Drug || res.components.is_empty() {
+        return vec![vec![trimmed.to_ascii_lowercase()]];
+    }
+    let mut parts: Vec<(String, Vec<String>)> = Vec::new();
+    for c in res.components {
+        match parts.last_mut() {
+            Some((text, names)) if *text == c.text => names.push(c.canonical),
+            _ => parts.push((c.text, vec![c.canonical])),
+        }
+    }
+    parts.into_iter().map(|(_, names)| names).collect()
 }
 
 fn non_empty(s: Option<&str>) -> Option<&str> {
@@ -2616,6 +2667,109 @@ mod tests {
             "Species alpha\tdrug-alpha-syn\tsingle\tmic\tmg/L\tsystemic\t2\t8\t\t\tSYNTHETIC\tv1\t",
         ]);
         assert!(BreakpointTable::from_bytes_with_vocab(dup_syn_tsv.as_bytes(), &vocab).is_err());
+    }
+
+    #[test]
+    fn combination_rows_call_only_records_naming_drugs_in_row_order() {
+        // Every species, drug name, vocabulary entry, and cut value in this test is made up.
+        let vocab = synth_vocab(
+            &["madeupone", "madeuptwo"],
+            &[("madeupduo", "madeupone-madeuptwo")],
+        );
+        // Either written order and the one-word name find one table key, the
+        // sorted key curation passes as `antibiotic` whatever a record wrote.
+        let key = canonical_antibiotic_key("madeupone/madeuptwo", &vocab);
+        assert_eq!(key, "madeupone/madeuptwo");
+        for name in ["madeuptwo/madeupone", "MadeUpTwo / MadeUpOne", "madeupduo"] {
+            assert_eq!(canonical_antibiotic_key(name, &vocab), key, "{name}");
+        }
+        assert_eq!(
+            written_name_parts("MadeUpTwo / MadeUpOne", &vocab),
+            [["madeuptwo"], ["madeupone"]]
+        );
+        assert_eq!(
+            written_name_parts("madeupduo", &vocab),
+            [["madeupone", "madeuptwo"]]
+        );
+
+        let table_of = |row_name: &str, formulation: &str, s_le: &str, r_gt: &str| {
+            let row = format!(
+                "Species alpha\t{row_name}\t{formulation}\tmic\tmg/L\tsystemic\t{s_le}\t{r_gt}\t\t\tSYNTHETIC\tv1\t"
+            );
+            BreakpointTable::from_bytes_with_vocab(tsv(&[row.as_str()]).as_bytes(), &vocab).unwrap()
+        };
+        let rec = |name: &str, value: &str| {
+            let mut r = amr_rec(Some(value), None, Some("mg/L"), Some("Broth dilution"));
+            r.antibiotic = name.into();
+            r
+        };
+        let outcome = |table: &BreakpointTable, name: &str, value: &str| {
+            table.interpret_pair("Species alpha", &key, &[&rec(name, value)])
+        };
+        let (s, r) = (Some(PublicMicOutcome::S), Some(PublicMicOutcome::R));
+        let unsupported = Some(PublicMicOutcome::UnsupportedMeasurement);
+        let (row_order, other_order) = ("madeupone/madeuptwo", "madeuptwo/madeupone");
+
+        // first_component: the cut values belong to the row's first drug.
+        let first = table_of(row_order, "first_component", "3", "7");
+        assert_eq!(outcome(&first, row_order, "1/50"), s);
+        assert_eq!(outcome(&first, "MadeUpOne / MadeUpTwo", "50/1"), r);
+        assert_eq!(outcome(&first, row_order, "1"), s);
+        for value in ["50/1", "1/50", "1"] {
+            assert_eq!(outcome(&first, other_order, value), unsupported, "{value}");
+        }
+        assert_eq!(outcome(&first, "madeupduo", "1/50"), unsupported);
+        assert_eq!(
+            first.interpret_record("Species alpha", &key, &rec(other_order, "<=50/1")),
+            Some((
+                PublicMicOutcome::UnsupportedMeasurement,
+                Some(MicOp::AtMost)
+            ))
+        );
+        let (same, other) = (rec(row_order, "1/50"), rec(other_order, "50/1"));
+        assert_eq!(
+            first.interpret_pair("Species alpha", &key, &[&same, &other]),
+            Some(PublicMicOutcome::Conflict)
+        );
+
+        // ratio: numbers that fit the ratio under the other name order get no call.
+        let ratio = table_of(row_order, "ratio:1:19", "2", "4");
+        assert_eq!(outcome(&ratio, row_order, "2/38"), s);
+        assert_eq!(outcome(&ratio, row_order, "8/152"), r);
+        for value in ["2/38", "38/2"] {
+            assert_eq!(outcome(&ratio, other_order, value), unsupported, "{value}");
+        }
+        assert_eq!(outcome(&ratio, "madeupduo", "2/38"), unsupported);
+
+        // fixed_second: a fitting second number under the other name order gets no call.
+        let fixed = table_of(row_order, "fixed_second:2", "8", "8");
+        assert_eq!(outcome(&fixed, row_order, "8/2"), s);
+        assert_eq!(outcome(&fixed, row_order, "16/2"), r);
+        for value in ["8/2", "2/8"] {
+            assert_eq!(outcome(&fixed, other_order, value), unsupported, "{value}");
+        }
+        assert_eq!(outcome(&fixed, "madeupduo", "8/2"), unsupported);
+
+        // A row written in the unsorted order is read in that order, not the key's.
+        let first_rev = table_of(other_order, "first_component", "3", "7");
+        assert_eq!(outcome(&first_rev, other_order, "1/50"), s);
+        assert_eq!(outcome(&first_rev, row_order, "50/1"), unsupported);
+        assert_eq!(outcome(&first_rev, "madeupduo", "1/50"), unsupported);
+
+        // A one-word row calls only records written with the one word.
+        let first_duo = table_of("madeupduo", "first_component", "3", "7");
+        assert_eq!(outcome(&first_duo, "madeupduo", "1/50"), s);
+        assert_eq!(outcome(&first_duo, " MADEUPDUO ", "50/1"), r);
+        for name in [row_order, other_order] {
+            assert_eq!(outcome(&first_duo, name, "1/50"), unsupported, "{name}");
+        }
+
+        // A single row reads no pair, so the name order does not matter there.
+        let single = table_of(row_order, "single", "3", "7");
+        for name in [row_order, other_order, "madeupduo"] {
+            assert_eq!(outcome(&single, name, "1"), s, "{name}");
+            assert_eq!(outcome(&single, name, "1/50"), unsupported, "{name}");
+        }
     }
 
     #[test]

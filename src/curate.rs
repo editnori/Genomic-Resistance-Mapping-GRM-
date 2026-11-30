@@ -2918,7 +2918,7 @@ mod tests {
             .collect()
     }
 
-    fn test_resolver(names: &[&str]) -> Resolver {
+    fn test_vocab(names: &[&str]) -> drugs::Vocabulary {
         let dir = tempfile::tempdir().unwrap();
         let mut preferred = String::from("value\tpreferred_name\tclassification\n");
         for name in names {
@@ -2942,8 +2942,11 @@ mod tests {
             "ingredient_name\tsalt_base_ingredient\n",
         )
         .unwrap();
-        let vocab = drugs::Vocabulary::load_sigdrug(dir.path()).unwrap();
-        Resolver::new(vocab)
+        drugs::Vocabulary::load_sigdrug(dir.path()).unwrap()
+    }
+
+    fn test_resolver(names: &[&str]) -> Resolver {
+        Resolver::new(test_vocab(names))
     }
 
     #[test]
@@ -3237,6 +3240,85 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn curate_with_breakpoints_reads_combination_pairs_in_record_name_order() {
+        // Every species, drug name, and cut value in this test is made up.
+        let vocab = test_vocab(&["madeupone", "madeuptwo"]);
+        let tsv = concat!(
+            "species\tantibiotic\tformulation\tmethod\tunits\tindication\ts_le_mg_l\tr_gt_mg_l\tatu_lo_mg_l\tatu_hi_mg_l\tauthority\tedition\tnotes\n",
+            "Species alpha\tmadeupone/madeuptwo\tfirst_component\tmic\tmg/L\tsystemic\t3\t7\t\t\tSYNTHETIC\tv1\t\n",
+        );
+        let table = BreakpointTable::from_bytes_with_vocab(tsv.as_bytes(), &vocab).unwrap();
+
+        let mk = |id: &str, drug: &str, val: &str| AmrRecord {
+            genome_id: id.into(),
+            antibiotic: drug.into(),
+            measurement_value: Some(val.into()),
+            measurement_unit: Some("mg/L".into()),
+            laboratory_typing_method: Some("Broth dilution".into()),
+            ..Default::default()
+        };
+        let records = vec![
+            // Row order: 1 mg/L of the row's first drug -> S
+            mk("562.1", "madeupone/madeuptwo", "1/50"),
+            // Other order: 50 mg/L is the row's second drug, so no call
+            mk("562.2", "madeuptwo/madeupone", "50/1"),
+            // Both orders in one pair -> conflict
+            mk("562.3", "madeupone/madeuptwo", "1/50"),
+            mk("562.3", "madeuptwo/madeupone", "50/1"),
+        ];
+        let genomes = genomes_of_species(&records, "Species alpha");
+        let cfg = QcConfig {
+            min_class: 1,
+            breakpoint_table: Some(table.meta()),
+            ..Default::default()
+        };
+        let mut resolver = Resolver::new(vocab);
+        let curated = curate_with_breakpoints(
+            &records,
+            &genomes,
+            &cfg,
+            &BTreeMap::new(),
+            &mut resolver,
+            Some(&table),
+        )
+        .unwrap();
+
+        // Either written order is one pair name, so only the record's own
+        // name tells the two orders apart.
+        assert_eq!(curated.phenotypes.len(), 3);
+        assert!(
+            curated
+                .phenotypes
+                .iter()
+                .all(|p| p.antibiotic == "madeupone/madeuptwo")
+        );
+        let by_id = |id: &str| {
+            curated
+                .phenotypes
+                .iter()
+                .find(|p| p.genome_id == id)
+                .unwrap()
+        };
+        assert_eq!(by_id("562.1").public_mic_call, Some(Call::S));
+        assert_eq!(by_id("562.1").public_mic_status.as_deref(), Some("s"));
+        assert_eq!(by_id("562.2").public_mic_call, None);
+        assert_eq!(
+            by_id("562.2").public_mic_status.as_deref(),
+            Some("unsupported_measurement")
+        );
+        assert_eq!(by_id("562.3").public_mic_call, None);
+        assert_eq!(
+            by_id("562.3").public_mic_status.as_deref(),
+            Some("conflict")
+        );
+
+        let summary = curated.funnel.public_mic_summary.as_ref().unwrap();
+        assert_eq!(summary.pairs_public_mic_rs, 1);
+        assert_eq!(summary.pairs_public_mic_unsupported, 1);
+        assert_eq!(summary.pairs_public_mic_conflict, 1);
     }
 
     #[test]
