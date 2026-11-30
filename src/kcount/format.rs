@@ -2129,6 +2129,33 @@ impl KtabReader {
     }
 }
 
+/// Re-reads the on-disk 32-byte digest slot and re-stats the file length on
+/// the open handle, refusing any change relative to the values verified when
+/// the file was opened.
+fn verify_open_digest_slot_and_len(
+    file: &File,
+    expected_len: u64,
+    slot_start: usize,
+    expected_digest: &[u8; 32],
+    label: &str,
+) -> Result<()> {
+    let mut disk_slot = [0u8; 32];
+    let slot_res = file.read_exact_at(&mut disk_slot, slot_start as u64);
+    let cur_len = file.metadata()?.len();
+    ensure!(
+        cur_len == expected_len,
+        "{label} SHA-256 integrity check failed: file length changed ({expected_len} -> {cur_len})"
+    );
+    slot_res.with_context(|| format!("re-read {label} digest slot"))?;
+    ensure!(
+        disk_slot == *expected_digest,
+        "{label} SHA-256 integrity check failed: digest slot changed on disk ({} -> {})",
+        hex_bytes(expected_digest),
+        hex_bytes(&disk_slot)
+    );
+    Ok(())
+}
+
 /// Unified reader over `.kset` v1 (`GRMKSET1`), Golomb-Rice sorted-key tables
 /// (`GRMKGR1\0`), and counted `.ktab` (`GRMKTB1\0`) files.
 pub enum AnyTableReader {
@@ -2225,6 +2252,29 @@ impl AnyTableReader {
                 r.verify_integrity()?;
                 Ok(true)
             }
+        }
+    }
+
+    /// Re-checks the on-disk 32-byte digest slot and file length against the
+    /// open-time values for verified table formats (`.grk` and `.ktab`).
+    /// No-op for `.kset` v1, which carries no stored header digest.
+    pub(crate) fn verify_digest_slot_and_len(&self) -> Result<()> {
+        match self {
+            Self::V1(_) => Ok(()),
+            Self::Gr(r) => verify_open_digest_slot_and_len(
+                &r.file,
+                r.file_len,
+                GRK_DIGEST_START,
+                &r.digest_sha256,
+                "GRMKGR1",
+            ),
+            Self::Tab(r) => verify_open_digest_slot_and_len(
+                &r.file,
+                r.file_len,
+                KTAB_DIGEST_START,
+                &r.digest_sha256,
+                "GRMKTB1",
+            ),
         }
     }
 

@@ -320,6 +320,7 @@ src/lib.rs kcount::key::tests::u128_for_each_canonical_restarts_window_on_intern
 src/lib.rs kcount::key::tests::u128_golden_mix_unmix_vectors_for_k33_45_61_64
 src/lib.rs kcount::key::tests::u128_mixer_balances_top_bits_at_k61
 src/lib.rs kcount::key::tests::u128_round_trips_511_values_at_every_k_from_33_to_64
+src/lib.rs kcount::tests::inspect_verify_rejects_post_decode_slot_and_length_mutation_on_grk_and_ktab
 src/lib.rs kcount::tests::inspect_verify_rejects_post_open_digest_slot_mutation_on_grk_and_ktab
 src/lib.rs kcount::tests::profile_post_open_chunk_mutation_rejected_on_all_paths
 src/lib.rs kcount::tests::profile_post_open_digest_slot_and_length_mutation_rejected_on_all_paths
@@ -835,6 +836,7 @@ tests/kcount_formats.rs ruling_83_verify_integrity_growth_and_digest_slot_mutati
 tests/kcount_formats.rs ruling_89_bucket_read_rollback_on_grk_ktab_keys_and_any_table
 tests/kcount_formats.rs ruling_89_bucket_writers_validate_key_payloads_u64_and_u128
 tests/kcount_formats.rs ruling_89_ktab_writer_empty_zero_count_and_min_count_7_invariants
+tests/kcount_formats.rs ruling_96_any_table_read_bucket_rejects_u64_for_u128_grk
 tests/kcount_formats.rs writer_and_rehashed_header_invariants_for_grk_ktab_and_prof
 tests/kmer_space_extended.rs multi_k_mixer_bijection_large [ignored]
 tests/kmer_space_extended.rs multi_k_space_vectors

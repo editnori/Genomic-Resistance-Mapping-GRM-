@@ -404,6 +404,9 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
         } else {
             verify_table_digests::<u128>(reader)?
         };
+        #[cfg(test)]
+        run_after_table_decode_hook(path);
+        reader.verify_digest_slot_and_len()?;
         (digest_matched, Some(f), Some(s))
     } else {
         (false, None, None)
@@ -509,6 +512,41 @@ fn set_after_table_open_hook<F: FnMut(&Path) + 'static>(hook: F) -> TableOpenHoo
         *slot.borrow_mut() = Some(Box::new(hook));
     });
     TableOpenHookGuard
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_TABLE_DECODE_HOOK: std::cell::RefCell<Option<TableOpenHookFn>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_after_table_decode_hook(path: &Path) {
+    AFTER_TABLE_DECODE_HOOK.with(|slot| {
+        if let Some(f) = slot.borrow_mut().as_mut() {
+            f(path);
+        }
+    });
+}
+
+#[cfg(test)]
+struct TableDecodeHookGuard;
+
+#[cfg(test)]
+impl Drop for TableDecodeHookGuard {
+    fn drop(&mut self) {
+        AFTER_TABLE_DECODE_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn set_after_table_decode_hook<F: FnMut(&Path) + 'static>(hook: F) -> TableDecodeHookGuard {
+    AFTER_TABLE_DECODE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    TableDecodeHookGuard
 }
 
 #[cfg(test)]
@@ -789,11 +827,11 @@ mod tests {
             assert!(inspect_file(base, None, true).unwrap().verified);
         }
 
-        // 1) Mutating byte 0 (offset 40) and byte 31 (offset 71) of the 32-byte
-        //    digest slot after open must fail read_profiles_verified, read_profiles,
-        //    and inspect --verify (both inspect_file and run_cli).
+        // 1) Mutating every byte (offsets 40..72) of the 32-byte digest slot
+        //    after open must fail read_profiles_verified, read_profiles, and
+        //    inspect --verify (both inspect_file and run_cli).
         for (label, raw) in [("nonempty", &nonempty_raw), ("empty", &empty_raw)] {
-            for slot_off in [40u64, 71u64] {
+            for slot_off in 40u64..72u64 {
                 // a) read_profiles_verified
                 let p_ver = dir
                     .path()
@@ -1001,6 +1039,233 @@ mod tests {
                 err.to_string().contains("file length changed"),
                 "empty shrink ({path_kind}) unexpected err: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn inspect_verify_rejects_post_decode_slot_and_length_mutation_on_grk_and_ktab() {
+        use crate::kset::BUCKET_BITS;
+        use std::io::Write;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+
+        let b0_31 = u64::bucket_floor(0, 31, BUCKET_BITS);
+        let b_last_31 = u64::bucket_floor(BUCKETS - 1, 31, BUCKET_BITS);
+        let keys31: Vec<u64> = (0..8u64)
+            .map(|i| b0_31 + 100 + i * 17)
+            .chain((0..8u64).map(|i| b_last_31 + 100 + i * 17))
+            .collect();
+        let counted31: Vec<(u64, u32)> = keys31
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| (k, (i % 7 + 2) as u32))
+            .collect();
+        let presence31: Vec<(u64, u32)> = keys31.iter().map(|&k| (k, 1)).collect();
+
+        let b0_61 = u128::bucket_floor(0, 61, BUCKET_BITS);
+        let b_last_61 = u128::bucket_floor(BUCKETS - 1, 61, BUCKET_BITS);
+        let keys61: Vec<u128> = (0..8u128)
+            .map(|i| b0_61 + 100 + i * 17)
+            .chain((0..8u128).map(|i| b_last_61 + 100 + i * 17))
+            .collect();
+        let counted61: Vec<(u128, u32)> = keys61
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| (k, (i % 7 + 2) as u32))
+            .collect();
+        let presence61: Vec<(u128, u32)> = keys61.iter().map(|&k| (k, 1)).collect();
+
+        let grk31_p = dir.path().join("post_decode_k31.grk");
+        write_gr_kset(&grk31_p, "sample", 31, InputModality::Assembly, &keys31).unwrap();
+        let grk61_p = dir.path().join("post_decode_k61.grk");
+        write_gr_kset(&grk61_p, "sample", 61, InputModality::Assembly, &keys61).unwrap();
+
+        let ktab_c31_p = dir.path().join("post_decode_counted_k31.ktab");
+        write_ktab(
+            &ktab_c31_p,
+            "sample",
+            31,
+            InputModality::Reads,
+            1,
+            0,
+            &counted31,
+        )
+        .unwrap();
+        let ktab_c61_p = dir.path().join("post_decode_counted_k61.ktab");
+        write_ktab(
+            &ktab_c61_p,
+            "sample",
+            61,
+            InputModality::Reads,
+            1,
+            0,
+            &counted61,
+        )
+        .unwrap();
+
+        let ktab_p31_p = dir.path().join("post_decode_presence_k31.ktab");
+        write_ktab(
+            &ktab_p31_p,
+            "sample",
+            31,
+            InputModality::Assembly,
+            1,
+            0,
+            &presence31,
+        )
+        .unwrap();
+        let ktab_p61_p = dir.path().join("post_decode_presence_k61.ktab");
+        write_ktab(
+            &ktab_p61_p,
+            "sample",
+            61,
+            InputModality::Assembly,
+            1,
+            0,
+            &presence61,
+        )
+        .unwrap();
+
+        let cases: [(&str, PathBuf, u64, &str, bool); 6] = [
+            ("grk_k31", grk31_p, 40, "grk", true),
+            ("grk_k61", grk61_p, 40, "grk", true),
+            ("ktab_counted_k31", ktab_c31_p, 48, "ktab", false),
+            ("ktab_counted_k61", ktab_c61_p, 48, "ktab", false),
+            ("ktab_presence_k31", ktab_p31_p, 48, "ktab", true),
+            ("ktab_presence_k61", ktab_p61_p, 48, "ktab", true),
+        ];
+
+        for (label, base_path, slot_start, ext, expect_presence) in cases {
+            let raw = fs::read(&base_path).unwrap();
+            let orig_len = raw.len() as u64;
+
+            // 1) Unchanged file passes with verified: true and runs the post-decode hook.
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_hook = Arc::clone(&ran);
+            let rep = {
+                let _guard = set_after_table_decode_hook(move |_| {
+                    ran_hook.store(true, Ordering::SeqCst);
+                });
+                inspect_file(&base_path, None, true).unwrap()
+            };
+            assert!(
+                ran.load(Ordering::SeqCst),
+                "{label}: post-decode hook must execute on intact file"
+            );
+            assert!(
+                rep.verified,
+                "{label}: intact file must report verified=true"
+            );
+            assert_eq!(rep.presence_only, Some(expect_presence));
+
+            // 2) Growing by 1 byte after bucket decode must fail inspect --verify.
+            let p_grow = dir.path().join(format!("{label}_grow.{ext}"));
+            fs::write(&p_grow, &raw).unwrap();
+            let out_grow = dir.path().join(format!("{label}_grow.json"));
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_hook = Arc::clone(&ran);
+            let err = {
+                let _guard = set_after_table_decode_hook(move |path| {
+                    if !ran_hook.swap(true, Ordering::SeqCst) {
+                        let mut f = OpenOptions::new().append(true).open(path).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                run_cli(KcountArgs {
+                    command: KcountCommand::Inspect {
+                        input: p_grow,
+                        sketch: None,
+                        verify: true,
+                        out: Some(out_grow.clone()),
+                    },
+                })
+                .unwrap_err()
+            };
+            assert!(
+                ran.load(Ordering::SeqCst),
+                "{label}: post-decode hook must execute on growth case"
+            );
+            assert!(
+                err.to_string().contains("file length changed"),
+                "{label} post-decode growth unexpected err: {err}"
+            );
+            assert!(!out_grow.exists());
+
+            // 3) Truncating by 1 byte right after the last bucket is decoded
+            //    (before the post-decode stat) must fail inspect --verify.
+            let p_cut = dir.path().join(format!("{label}_cut.{ext}"));
+            fs::write(&p_cut, &raw).unwrap();
+            let out_cut = dir.path().join(format!("{label}_cut.json"));
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_hook = Arc::clone(&ran);
+            let err = {
+                let _guard = set_after_table_decode_hook(move |path| {
+                    if !ran_hook.swap(true, Ordering::SeqCst) {
+                        let f = OpenOptions::new().write(true).open(path).unwrap();
+                        f.set_len(orig_len - 1).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                run_cli(KcountArgs {
+                    command: KcountCommand::Inspect {
+                        input: p_cut,
+                        sketch: None,
+                        verify: true,
+                        out: Some(out_cut.clone()),
+                    },
+                })
+                .unwrap_err()
+            };
+            assert!(
+                ran.load(Ordering::SeqCst),
+                "{label}: post-decode hook must execute on truncation case"
+            );
+            assert!(
+                err.to_string().contains("file length changed"),
+                "{label} post-decode truncation unexpected err: {err}"
+            );
+            assert!(!out_cut.exists());
+
+            // 4) Mutating every single one of the 32 digest slot bytes (0..32)
+            //    after bucket decode must fail inspect --verify and write no JSON.
+            let p_slot = dir.path().join(format!("{label}_slot.{ext}"));
+            let out_slot = dir.path().join(format!("{label}_slot.json"));
+            for byte_idx in 0u64..32u64 {
+                fs::write(&p_slot, &raw).unwrap();
+                let ran = Arc::new(AtomicBool::new(false));
+                let ran_hook = Arc::clone(&ran);
+                let slot_off = slot_start + byte_idx;
+                let err = {
+                    let _guard = set_after_table_decode_hook(move |path| {
+                        if !ran_hook.swap(true, Ordering::SeqCst) {
+                            xor_byte_in_place(path, slot_off, 0x01);
+                        }
+                    });
+                    run_cli(KcountArgs {
+                        command: KcountCommand::Inspect {
+                            input: p_slot.clone(),
+                            sketch: None,
+                            verify: true,
+                            out: Some(out_slot.clone()),
+                        },
+                    })
+                    .unwrap_err()
+                };
+                assert!(
+                    ran.load(Ordering::SeqCst),
+                    "{label} slot byte {byte_idx}: post-decode hook must execute"
+                );
+                assert!(
+                    err.to_string().contains("digest slot"),
+                    "{label} post-decode slot byte {byte_idx} unexpected err: {err}"
+                );
+                assert!(!out_slot.exists());
+            }
         }
     }
 }

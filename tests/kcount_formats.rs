@@ -4078,21 +4078,28 @@ fn ruling_89_bucket_writers_validate_key_payloads_u64_and_u128() {
         );
     };
 
-    // Build sound u64 (k = 31) and u128 (k = 61) bucket sets.
+    // Build sound u64 (k = 31) and u128 (k = 61) bucket sets covering both
+    // bucket 0 and the final bucket 1,023 (BUCKETS - 1).
+    let last_b = BUCKETS - 1;
     let make_valid_k31 = || {
         let k = 31usize;
         let b0 = u64::bucket_floor(0, k, BUCKET_BITS);
         let b5 = u64::bucket_floor(5, k, BUCKET_BITS);
+        let blast = u64::bucket_floor(last_b, k, BUCKET_BITS);
         let keys0 = [b0 + 10, b0 + 25, b0 + 40];
         let keys5 = [b5 + 7, b5 + 19];
+        let keys_last = [blast + 10, blast + 25, blast + 40];
         let mut bc = [0u32; BUCKETS];
         let mut kp = vec![Vec::new(); BUCKETS];
         bc[0] = keys0.len() as u32;
         bc[5] = keys5.len() as u32;
+        bc[last_b] = keys_last.len() as u32;
         encode_bucket_keys(k, 0, &keys0, &mut kp[0]);
         encode_bucket_keys(k, 5, &keys5, &mut kp[5]);
+        encode_bucket_keys(k, last_b, &keys_last, &mut kp[last_b]);
         let mut all = keys0.to_vec();
         all.extend_from_slice(&keys5);
+        all.extend_from_slice(&keys_last);
         (bc, kp, all)
     };
 
@@ -4100,16 +4107,21 @@ fn ruling_89_bucket_writers_validate_key_payloads_u64_and_u128() {
         let k = 61usize;
         let b0 = u128::bucket_floor(0, k, BUCKET_BITS);
         let b5 = u128::bucket_floor(5, k, BUCKET_BITS);
+        let blast = u128::bucket_floor(last_b, k, BUCKET_BITS);
         let keys0 = [b0 + 10, b0 + 25, b0 + 40];
         let keys5 = [b5 + 7, b5 + 19];
+        let keys_last = [blast + 10, blast + 25, blast + 40];
         let mut bc = [0u32; BUCKETS];
         let mut kp = vec![Vec::new(); BUCKETS];
         bc[0] = keys0.len() as u32;
         bc[5] = keys5.len() as u32;
+        bc[last_b] = keys_last.len() as u32;
         encode_bucket_keys(k, 0, &keys0, &mut kp[0]);
         encode_bucket_keys(k, 5, &keys5, &mut kp[5]);
+        encode_bucket_keys(k, last_b, &keys_last, &mut kp[last_b]);
         let mut all = keys0.to_vec();
         all.extend_from_slice(&keys5);
+        all.extend_from_slice(&keys_last);
         (bc, kp, all)
     };
 
@@ -4129,6 +4141,7 @@ fn ruling_89_bucket_writers_validate_key_payloads_u64_and_u128() {
         let mut cp31 = vec![Vec::new(); BUCKETS];
         encode_bucket_counts(&[2, 2, 2], &mut cp31[0]);
         encode_bucket_counts(&[2, 2], &mut cp31[5]);
+        encode_bucket_counts(&[2, 2, 2], &mut cp31[last_b]);
         let ktab31 = dir.path().join("valid_k31.ktab");
         write_ktab_from_buckets(
             &ktab31,
@@ -4169,6 +4182,7 @@ fn ruling_89_bucket_writers_validate_key_payloads_u64_and_u128() {
         let mut cp61 = vec![Vec::new(); BUCKETS];
         encode_bucket_counts(&[2, 2, 2], &mut cp61[0]);
         encode_bucket_counts(&[2, 2], &mut cp61[5]);
+        encode_bucket_counts(&[2, 2, 2], &mut cp61[last_b]);
         let ktab61 = dir.path().join("valid_k61.ktab");
         write_ktab_from_buckets(
             &ktab61,
@@ -4207,61 +4221,122 @@ fn ruling_89_bucket_writers_validate_key_payloads_u64_and_u128() {
         let low_bits = 2 * k as u32 - BUCKET_BITS;
 
         for presence_only in [false, true] {
-            // 1) Bucket count 1 over its encoded keys (count + 1).
-            let (mut bc, kp) = base.clone();
-            bc[0] += 1;
-            assert_both_refuse("count_plus_1", k, &bc, &kp, presence_only);
+            for target_b in [0usize, last_b] {
+                // 1) Bucket count 1 over its encoded keys (count + 1).
+                let (mut bc, kp) = base.clone();
+                bc[target_b] += 1;
+                assert_both_refuse(
+                    &format!("count_plus_1_b{target_b}"),
+                    k,
+                    &bc,
+                    &kp,
+                    presence_only,
+                );
 
-            // 2) Bucket count 1 under its encoded keys (count - 1).
-            let (mut bc, kp) = base.clone();
-            bc[0] -= 1;
-            assert_both_refuse("count_minus_1", k, &bc, &kp, presence_only);
+                // 2) Bucket count 1 under its encoded keys (count - 1).
+                let (mut bc, kp) = base.clone();
+                bc[target_b] -= 1;
+                assert_both_refuse(
+                    &format!("count_minus_1_b{target_b}"),
+                    k,
+                    &bc,
+                    &kp,
+                    presence_only,
+                );
 
-            // 3) Trailing byte appended to a valid bucket payload.
-            let (bc, mut kp) = base.clone();
-            kp[0].push(0x00);
-            assert_both_refuse("trailing_byte", k, &bc, &kp, presence_only);
+                // 3) Trailing byte appended to a valid bucket payload.
+                let (bc, mut kp) = base.clone();
+                kp[target_b].push(0x00);
+                assert_both_refuse(
+                    &format!("trailing_byte_b{target_b}"),
+                    k,
+                    &bc,
+                    &kp,
+                    presence_only,
+                );
 
-            // 4) Empty bucket carrying non-empty key payload bytes.
+                // 4) Truncated key payload bytes.
+                let (bc, mut kp) = base.clone();
+                kp[target_b].pop();
+                assert_both_refuse(
+                    &format!("truncated_payload_b{target_b}"),
+                    k,
+                    &bc,
+                    &kp,
+                    presence_only,
+                );
+
+                // 5) Corrupted Golomb-Rice parameter r > low_bits.
+                let (bc, mut kp) = base.clone();
+                kp[target_b][0] = (low_bits + 1) as u8;
+                assert_both_refuse(
+                    &format!("invalid_r_b{target_b}"),
+                    k,
+                    &bc,
+                    &kp,
+                    presence_only,
+                );
+
+                // 6) Out-of-bucket payload: 1 key with r = low_bits, q = 1, rem = 0
+                //    decodes to floor + (1 << low_bits) > max_val.
+                let (mut bc, mut kp) = base.clone();
+                bc[target_b] = 1;
+                let data_bytes = (low_bits as usize + 2).div_ceil(8);
+                let mut oob = vec![0u8; 1 + data_bytes];
+                oob[0] = low_bits as u8;
+                oob[1] = 0x01; // unary q = 1 (bit0=1, bit1=0), followed by all-zero remainder
+                kp[target_b] = oob;
+                assert_both_refuse(
+                    &format!("out_of_bucket_key_b{target_b}"),
+                    k,
+                    &bc,
+                    &kp,
+                    presence_only,
+                );
+
+                // 7) Non-monotonic / bucket-ceiling overflow: 2 keys where key 0 hits
+                //    bucket max_val (q = 0, rem = all 1s) and key 1 adds prev + 1.
+                let (mut bc, mut kp) = base.clone();
+                bc[target_b] = 2;
+                let total_bits = 2 * (low_bits as usize + 1);
+                let mut wrap = vec![0u8; 1 + total_bits.div_ceil(8)];
+                wrap[0] = low_bits as u8;
+                // Bit 0 is 0 (q = 0 for key 0), bits 1..=low_bits are 1 (rem = max),
+                // remaining bits are 0 (q = 0, rem = 0 for key 1 => max_val + 1).
+                for bit in 1..=low_bits as usize {
+                    wrap[1 + (bit / 8)] |= 1u8 << (bit % 8);
+                }
+                kp[target_b] = wrap;
+                assert_both_refuse(
+                    &format!("ceiling_wrap_second_key_b{target_b}"),
+                    k,
+                    &bc,
+                    &kp,
+                    presence_only,
+                );
+            }
+
+            // 8) Empty bucket carrying non-empty key payload bytes (bucket 1 and bucket 1,023).
             let (bc, mut kp) = base.clone();
             kp[1].push(0x00);
-            assert_both_refuse("empty_bucket_nonempty_payload", k, &bc, &kp, presence_only);
+            assert_both_refuse(
+                "empty_bucket_nonempty_payload_b1",
+                k,
+                &bc,
+                &kp,
+                presence_only,
+            );
 
-            // 5) Truncated key payload bytes.
-            let (bc, mut kp) = base.clone();
-            kp[0].pop();
-            assert_both_refuse("truncated_payload", k, &bc, &kp, presence_only);
-
-            // 6) Corrupted Golomb-Rice parameter r > low_bits.
-            let (bc, mut kp) = base.clone();
-            kp[0][0] = (low_bits + 1) as u8;
-            assert_both_refuse("invalid_r", k, &bc, &kp, presence_only);
-
-            // 7) Out-of-bucket payload: 1 key with r = low_bits, q = 1, rem = 0
-            //    decodes to floor + (1 << low_bits) > max_val.
             let (mut bc, mut kp) = base.clone();
-            bc[0] = 1;
-            let data_bytes = (low_bits as usize + 2).div_ceil(8);
-            let mut oob = vec![0u8; 1 + data_bytes];
-            oob[0] = low_bits as u8;
-            oob[1] = 0x01; // unary q = 1 (bit0=1, bit1=0), followed by all-zero remainder
-            kp[0] = oob;
-            assert_both_refuse("out_of_bucket_key", k, &bc, &kp, presence_only);
-
-            // 8) Non-monotonic / bucket-ceiling overflow: 2 keys where key 0 hits
-            //    bucket max_val (q = 0, rem = all 1s) and key 1 adds prev + 1.
-            let (mut bc, mut kp) = base.clone();
-            bc[0] = 2;
-            let total_bits = 2 * (low_bits as usize + 1);
-            let mut wrap = vec![0u8; 1 + total_bits.div_ceil(8)];
-            wrap[0] = low_bits as u8;
-            // Bit 0 is 0 (q = 0 for key 0), bits 1..=low_bits are 1 (rem = max),
-            // remaining bits are 0 (q = 0, rem = 0 for key 1 => max_val + 1).
-            for bit in 1..=low_bits as usize {
-                wrap[1 + (bit / 8)] |= 1u8 << (bit % 8);
-            }
-            kp[0] = wrap;
-            assert_both_refuse("ceiling_wrap_second_key", k, &bc, &kp, presence_only);
+            bc[last_b] = 0;
+            kp[last_b] = vec![0x00];
+            assert_both_refuse(
+                "empty_bucket_nonempty_payload_b1023",
+                k,
+                &bc,
+                &kp,
+                presence_only,
+            );
         }
     }
 }
@@ -4661,4 +4736,101 @@ fn ruling_89_bucket_read_rollback_on_grk_ktab_keys_and_any_table() {
         out_keys, sentinels,
         "KtabReader::read_bucket_keys must restore exact 3 sentinels"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 25. Ruling 96 Finding 4: AnyTableReader::read_bucket rejects decoding wide
+//     u128 (.grk and .ktab, k = 33 and k = 61) tables into u64 keys while
+//     leaving pre-existing caller buffers untouched
+// ---------------------------------------------------------------------------
+
+#[test]
+fn ruling_96_any_table_read_bucket_rejects_u64_for_u128_grk() {
+    let dir = tempfile::tempdir().unwrap();
+    let sentinels: Vec<u64> = vec![101, 202, 303];
+    let sentinel_counts: Vec<u32> = vec![11, 22, 33];
+
+    for k in [33usize, 61usize] {
+        let b0 = u128::bucket_floor(0, k, BUCKET_BITS);
+        let b5 = u128::bucket_floor(5, k, BUCKET_BITS);
+        let b_last = u128::bucket_floor(BUCKETS - 1, k, BUCKET_BITS);
+        let keys: Vec<u128> = vec![b0 + 13, b0 + 47, b5 + 19, b5 + 83, b_last + 23, b_last + 97];
+        let grk_path = dir.path().join(format!("wide_k{k}.grk"));
+        write_gr_kset(&grk_path, "sample", k, InputModality::Assembly, &keys).unwrap();
+
+        let any_grk = AnyTableReader::open(&grk_path).unwrap();
+        let mut kbuf = Vec::new();
+        let mut cbuf = Vec::new();
+
+        // Reading either non-empty (0, 5, 1023) or empty (1) buckets into u64
+        // must fail cleanly and leave caller buffers untouched.
+        for b in [0usize, 1, 5, BUCKETS - 1] {
+            let mut out_keys = sentinels.clone();
+            let mut out_counts = sentinel_counts.clone();
+            let err = any_grk
+                .read_bucket::<u64>(b, &mut kbuf, &mut cbuf, &mut out_keys, &mut out_counts)
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains(&format!("cannot decode k={k} into 8-byte key")),
+                "AnyTableReader::read_bucket::<u64> on k={k} .grk bucket {b} unexpected err: {err}"
+            );
+            assert_eq!(
+                out_keys, sentinels,
+                "AnyTableReader::read_bucket::<u64> on k={k} .grk bucket {b} mutated out_keys"
+            );
+            assert_eq!(
+                out_counts, sentinel_counts,
+                "AnyTableReader::read_bucket::<u64> on k={k} .grk bucket {b} mutated out_counts"
+            );
+        }
+
+        // Reading the exact same .grk into u128 succeeds with all keys and count 1.
+        let mut got_keys: Vec<u128> = Vec::new();
+        let mut got_counts: Vec<u32> = Vec::new();
+        for b in 0..BUCKETS {
+            any_grk
+                .read_bucket::<u128>(b, &mut kbuf, &mut cbuf, &mut got_keys, &mut got_counts)
+                .unwrap();
+        }
+        assert_eq!(got_keys, keys);
+        assert_eq!(got_counts, vec![1u32; keys.len()]);
+
+        // Direct GrKsetReader and AnyTableReader on .ktab must refuse u64 identically.
+        let r_grk = GrKsetReader::open(&grk_path).unwrap();
+        let mut out_keys = sentinels.clone();
+        let err = r_grk
+            .read_bucket::<u64>(0, &mut kbuf, &mut out_keys)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("cannot decode k={k} into 8-byte key"))
+        );
+        assert_eq!(out_keys, sentinels);
+
+        let entries: Vec<(u128, u32)> = keys.iter().map(|&v| (v, 3)).collect();
+        let ktab_path = dir.path().join(format!("wide_k{k}.ktab"));
+        write_ktab(
+            &ktab_path,
+            "sample",
+            k,
+            InputModality::Reads,
+            1,
+            0,
+            &entries,
+        )
+        .unwrap();
+        let any_ktab = AnyTableReader::open(&ktab_path).unwrap();
+        let mut out_keys = sentinels.clone();
+        let mut out_counts = sentinel_counts.clone();
+        let err = any_ktab
+            .read_bucket::<u64>(0, &mut kbuf, &mut cbuf, &mut out_keys, &mut out_counts)
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("cannot decode k={k} into 8-byte key"))
+        );
+        assert_eq!(out_keys, sentinels);
+        assert_eq!(out_counts, sentinel_counts);
+    }
 }
