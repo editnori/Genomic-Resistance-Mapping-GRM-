@@ -3262,12 +3262,12 @@ mod tests {
         };
         let records = vec![
             // Row order: 1 mg/L of the row's first drug -> S
-            mk("562.1", "madeupone/madeuptwo", "1/50"),
+            mk("test-g1", "madeupone/madeuptwo", "1/50"),
             // Other order: 50 mg/L is the row's second drug, so no call
-            mk("562.2", "madeuptwo/madeupone", "50/1"),
+            mk("test-g2", "madeuptwo/madeupone", "50/1"),
             // Both orders in one pair -> conflict
-            mk("562.3", "madeupone/madeuptwo", "1/50"),
-            mk("562.3", "madeuptwo/madeupone", "50/1"),
+            mk("test-g3", "madeupone/madeuptwo", "1/50"),
+            mk("test-g3", "madeuptwo/madeupone", "50/1"),
         ];
         let genomes = genomes_of_species(&records, "Species alpha");
         let cfg = QcConfig {
@@ -3302,16 +3302,16 @@ mod tests {
                 .find(|p| p.genome_id == id)
                 .unwrap()
         };
-        assert_eq!(by_id("562.1").public_mic_call, Some(Call::S));
-        assert_eq!(by_id("562.1").public_mic_status.as_deref(), Some("s"));
-        assert_eq!(by_id("562.2").public_mic_call, None);
+        assert_eq!(by_id("test-g1").public_mic_call, Some(Call::S));
+        assert_eq!(by_id("test-g1").public_mic_status.as_deref(), Some("s"));
+        assert_eq!(by_id("test-g2").public_mic_call, None);
         assert_eq!(
-            by_id("562.2").public_mic_status.as_deref(),
+            by_id("test-g2").public_mic_status.as_deref(),
             Some("unsupported_measurement")
         );
-        assert_eq!(by_id("562.3").public_mic_call, None);
+        assert_eq!(by_id("test-g3").public_mic_call, None);
         assert_eq!(
-            by_id("562.3").public_mic_status.as_deref(),
+            by_id("test-g3").public_mic_status.as_deref(),
             Some("conflict")
         );
 
