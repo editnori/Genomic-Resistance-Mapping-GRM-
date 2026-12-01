@@ -301,7 +301,8 @@ enum Command {
         )]
         exp_mic_program_rows: ProgramRowsArg,
         /// Optional non-empty version string pinning AMRFinderPlus + database
-        /// version, recorded in `program_inputs.catalog_version`.
+        /// version; its SHA-256 is recorded in
+        /// `program_inputs.catalog_version_sha256`, never the text itself.
         #[arg(long, requires = "exp_mic_program_tables", value_parser = parse_non_empty)]
         exp_mic_program_version: Option<String>,
         /// Experiment, off by default (docs/cohort-draw.md, plan block C1

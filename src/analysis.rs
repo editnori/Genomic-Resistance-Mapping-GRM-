@@ -1313,8 +1313,8 @@ pub struct MicProgramConfig {
 }
 
 /// Provenance and counts for AMRFinderPlus program tables read by `--exp-mic`
-/// arms. Holds counts, SHA-256, column/rows, and optional version string only;
-/// never genome IDs or gene/symbol names.
+/// arms. Holds counts, SHA-256 digests and column/rows only; never genome IDs,
+/// gene/symbol names or any text as typed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MicProgramInputs {
     pub column: String,
@@ -1325,8 +1325,10 @@ pub struct MicProgramInputs {
     pub program_names_out_of_range: usize,
     pub program_names_collapsed: usize,
     pub program_rows: usize,
+    /// SHA-256 of `--exp-mic-program-version` with its outer white space
+    /// trimmed; the text itself is never written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub catalog_version: Option<String>,
+    pub catalog_version_sha256: Option<String>,
 }
 
 /// What `grm learn --exp-mic` writes for one dataset and plan
@@ -1453,14 +1455,21 @@ fn load_mic_program_block(
         "--exp-mic-program-tables {} is not a directory",
         cfg.tables.display()
     );
-    let catalog_version = match &cfg.catalog_version {
+    let catalog_version_sha256 = match &cfg.catalog_version {
         Some(v) => {
             let trimmed = v.trim();
             anyhow::ensure!(
                 !trimmed.is_empty(),
                 "--exp-mic-program-version must be non-empty"
             );
-            Some(trimmed.to_string())
+            let digest = ring::digest::digest(&ring::digest::SHA256, trimmed.as_bytes());
+            Some(
+                digest
+                    .as_ref()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+            )
         }
         None => None,
     };
@@ -1507,7 +1516,7 @@ fn load_mic_program_block(
         program_names_out_of_range: block.out_of_range,
         program_names_collapsed: block.collapsed,
         program_rows: block.x.rows,
-        catalog_version,
+        catalog_version_sha256,
     };
     Ok((block.x, inputs))
 }
@@ -1751,6 +1760,7 @@ pub fn mic_plan_species_with_options(
             path.display()
         );
     }
+    std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
     let mut written = Vec::new();
     for (spec, path) in specs.into_iter().zip(paths) {
         let started = Instant::now();
@@ -1810,7 +1820,6 @@ pub fn mic_plan_species_with_options(
             program_inputs,
             started,
         );
-        std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
         write_atomic(&path, &serde_json::to_vec(&result)?)?;
         eprintln!("    {}: MIC plan result in {:.1}s", spec.id, result.seconds);
         written.push(path);
@@ -6462,20 +6471,15 @@ mod tests {
             let mut body = String::from(header);
             body.push('\n');
             if i % 3 == 0 {
-                body.push_str(&amr_row("blaKPC-2", "AMR", "BETA-LACTAM", "CARBAPENEM"));
+                body.push_str(&amr_row("xg-001", "AMR", "BETA-LACTAM", "CARBAPENEM"));
                 body.push('\n');
             }
             if i % 5 == 0 {
-                body.push_str(&amr_row(
-                    "ompK36_D135DGD",
-                    "AMR",
-                    "BETA-LACTAM",
-                    "CARBAPENEM",
-                ));
+                body.push_str(&amr_row("xg-002_v1", "AMR", "BETA-LACTAM", "CARBAPENEM"));
                 body.push('\n');
             }
             if i % 4 == 0 {
-                body.push_str(&amr_row("virGeneX", "VIRULENCE", "VIRULENCE", "VIRULENCE"));
+                body.push_str(&amr_row("xg-003", "VIRULENCE", "VIRULENCE", "VIRULENCE"));
                 body.push('\n');
             }
             // Genomes not matching any branch get header-only TSV (explicit absence).
@@ -6506,7 +6510,9 @@ mod tests {
             format!("{err:#}").contains("have no program table"),
             "{err:#}"
         );
-        assert!(!missing_out.exists());
+        // The output directory is made before the loop, as without program
+        // tables, so the refused run leaves it empty: no result is written.
+        assert_eq!(std::fs::read_dir(&missing_out).unwrap().count(), 0);
 
         // Restore g149.tsv as header-only (explicit absence) and run all 3 AMR arms.
         std::fs::write(tables_dir.join("g149.tsv"), format!("{header}\n")).unwrap();
@@ -6536,7 +6542,8 @@ mod tests {
         );
         // Zero genome IDs and zero gene/element symbols in output JSON.
         assert!((0..150).all(|i| !text_a.contains(&format!("\"g{i}\""))));
-        for sym in ["blaKPC-2", "ompK36_D135DGD", "virGeneX"] {
+        // Made-up element names (`xg-` and 3 digits, `_v1` a made-up variant).
+        for sym in ["xg-001", "xg-002_v1", "xg-003"] {
             assert!(!text_a.contains(sym), "leaked element symbol {sym}");
         }
         let pi = &doc_a["program_inputs"];
@@ -6545,7 +6552,15 @@ mod tests {
         assert_eq!(pi["tables_read"], 150);
         assert_eq!(pi["program_names_seen"], 2);
         assert_eq!(pi["program_rows"], 2);
-        assert_eq!(pi["catalog_version"], "4.2.7/2026-08-07.1");
+        // The version text is written as its SHA-256 alone, never as typed.
+        assert!(pi.get("catalog_version").is_none());
+        let version_sha = pi["catalog_version_sha256"].as_str().unwrap();
+        assert_eq!(version_sha.len(), 64);
+        assert!(version_sha.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(
+            !text_a.contains("4.2.7"),
+            "the version text reached the result"
+        );
         let sha_a = pi["tables_sha256"].as_str().unwrap().to_string();
         assert_eq!(sha_a.len(), 64);
 

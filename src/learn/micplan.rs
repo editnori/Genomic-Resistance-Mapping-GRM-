@@ -37,7 +37,9 @@
 //!   `aft-amr` margin and `sigma` plus Stage-2 K31 residual GBT screened on
 //!   `fit_m` by `gbt::screen_aft_residuals` and early-stopped from 0 trees via
 //!   `gbt::fit_with_init_margin` (bit-for-bit identical to `aft-amr` when 0
-//!   residual trees are kept).
+//!   residual trees are kept). The screen reads `fit_m` alone, but against the
+//!   Stage-1 margin whose `sigma` and tree count `val` picked, so `val` labels
+//!   reach the K31 feature pick through Stage 1. No test genome reaches it.
 //! - `median`: the lower median of the training genomes' exact MICs, the
 //!   constant a model has to beat.
 //!
