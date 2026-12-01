@@ -239,13 +239,16 @@ enum Command {
         exp_null_refit: Option<PathBuf>,
         /// Experiment, off by default (docs/mic-plan.md): fit only these MIC
         /// models, a comma list of `released` (the report's censored MIC
-        /// regression) and `ordered` (one fit per dilution threshold), on
-        /// the lineage split at --seed, or with --fold-file on the file's
-        /// folds. Writes one result per dataset, to --exp-mic-out or with
-        /// --fold-file to --fold-out, and fits no classifier and no final
-        /// model; no report is read or written. --force replaces a result.
-        /// Refused beside --learner-seed, the --exp-tie-* options and
-        /// --exp-null-refit.
+        /// regression), `ordered` (one fit per dilution threshold),
+        /// `grouped-holdout` (copy-connected grouped holdout and
+        /// split-before-screening control), `censored-screen` (Gehan-Wilcoxon
+        /// interval-censored feature screening), and `aft` (interval-censored
+        /// Logistic-AFT GBT with validation-tuned scale), on the lineage split
+        /// at --seed, or with --fold-file on the file's folds. Writes one
+        /// result per dataset, to --exp-mic-out or with --fold-file to
+        /// --fold-out, and fits no classifier and no final model; no report is
+        /// read or written. --force replaces a result. Refused beside
+        /// --learner-seed, the --exp-tie-* options and --exp-null-refit.
         #[arg(
             long,
             value_enum,
@@ -264,6 +267,14 @@ enum Command {
         /// result goes to --fold-out, so this is refused beside it.
         #[arg(long, requires = "exp_mic", conflicts_with = "fold_file")]
         exp_mic_out: Option<PathBuf>,
+        /// Optional genome-to-study/BioProject mapping file for --exp-mic with
+        /// --fold-file: JSONL (plain or `.gz`, reading `genome_id` and
+        /// `bioproject_accession` / `study` / `group`) or two-column TSV
+        /// (`genome_id\tgroup`), used to keep copy-connected study groups whole
+        /// in the inner holdout of `grouped-holdout`, `censored-screen`, and
+        /// `aft`.
+        #[arg(long, requires_all = ["exp_mic", "fold_file"])]
+        exp_mic_groups: Option<PathBuf>,
         /// Experiment, off by default (docs/cohort-draw.md, plan block C1
         /// part B): for each drawn cohort file in this folder
         /// (<dataset>.r<r>.d<draw>.cohort.json) of the species' datasets, or
@@ -812,6 +823,7 @@ fn run(cli: Cli) -> Result<()> {
             fold_out,
             exp_mic,
             exp_mic_out,
+            exp_mic_groups,
             ..
         } if !exp_mic.is_empty() => learn_mic(
             &layout,
@@ -822,6 +834,7 @@ fn run(cli: Cli) -> Result<()> {
             seed,
             fold_file.as_deref().zip(fold_out.as_deref()),
             exp_mic_out.as_deref(),
+            exp_mic_groups.as_deref(),
             &exp_mic,
         ),
         Command::Learn {
@@ -1620,9 +1633,9 @@ fn learn_fold_file(
 
 /// `grm learn --exp-mic`: the MIC models on the lineage split at `seed`
 /// (`analysis::mic_plan_species`), or on a fold file's folds at the
-/// release's seeds (`analysis::mic_plan_fold_file`; the parser refuses
-/// `--seed` beside `--fold-file`). Ends with lines of its own, which do not
-/// begin with the release line `learn_end_line` writes.
+/// release's seeds (`analysis::mic_plan_fold_file_with_groups`; the parser
+/// refuses `--seed` beside `--fold-file`). Ends with lines of its own, which
+/// do not begin with the release line `learn_end_line` writes.
 #[allow(clippy::too_many_arguments)]
 fn learn_mic(
     layout: &Layout,
@@ -1633,6 +1646,7 @@ fn learn_mic(
     seed: u64,
     fold_file: Option<(&std::path::Path, &std::path::Path)>,
     exp_mic_out: Option<&std::path::Path>,
+    exp_mic_groups: Option<&std::path::Path>,
     arms: &[MicArmArg],
 ) -> Result<()> {
     let arms: Vec<grm::learn::micplan::Arm> = arms.iter().map(|&a| a.into()).collect();
@@ -1650,8 +1664,16 @@ fn learn_mic(
             );
         };
         grm::species::ensure_selection_counted(layout, slug)?;
-        let written =
-            grm::analysis::mic_plan_fold_file(layout, slug, file, out, force, &cfg, &arms)?;
+        let written = grm::analysis::mic_plan_fold_file_with_groups(
+            layout,
+            slug,
+            file,
+            out,
+            force,
+            &cfg,
+            &arms,
+            exp_mic_groups,
+        )?;
         eprintln!("{slug}: MIC plan result written to {}", written.display());
         return Ok(());
     }
@@ -2095,6 +2117,9 @@ impl From<TieRuleArg> for grm::learn::tie::TieRule {
 enum MicArmArg {
     Released,
     Ordered,
+    GroupedHoldout,
+    CensoredScreen,
+    Aft,
 }
 
 impl From<MicArmArg> for grm::learn::micplan::Arm {
@@ -2102,6 +2127,9 @@ impl From<MicArmArg> for grm::learn::micplan::Arm {
         match a {
             MicArmArg::Released => Self::Released,
             MicArmArg::Ordered => Self::Ordered,
+            MicArmArg::GroupedHoldout => Self::GroupedHoldout,
+            MicArmArg::CensoredScreen => Self::CensoredScreen,
+            MicArmArg::Aft => Self::Aft,
         }
     }
 }
@@ -4530,11 +4558,90 @@ mod tests {
             42,
             None,
             None,
+            None,
             &[MicArmArg::Released],
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("--exp-mic-out"));
         assert!(!dir.path().join("data").exists());
+    }
+
+    #[test]
+    fn learn_parses_grouped_censored_and_aft_mic_arms_and_study_groups() {
+        let parse = |rest: &[&str]| {
+            Cli::try_parse_from(["grm", "learn", "--species", "s"].iter().chain(rest))
+        };
+        let Command::Learn {
+            exp_mic,
+            exp_mic_out,
+            exp_mic_groups,
+            ..
+        } = parse(&[
+            "--exp-mic",
+            "grouped-holdout,censored-screen,aft",
+            "--exp-mic-out",
+            "o",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!(
+            exp_mic,
+            vec![
+                MicArmArg::GroupedHoldout,
+                MicArmArg::CensoredScreen,
+                MicArmArg::Aft,
+            ]
+        );
+        assert_eq!((exp_mic_out, exp_mic_groups), (Some("o".into()), None));
+
+        let Command::Learn {
+            exp_mic,
+            exp_mic_groups,
+            ..
+        } = parse(&[
+            "--exp-mic",
+            "aft",
+            "--fold-file",
+            "f.json",
+            "--fold-out",
+            "o",
+            "--exp-mic-groups",
+            "studies.jsonl",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!(exp_mic, vec![MicArmArg::Aft]);
+        assert_eq!(exp_mic_groups, Some("studies.jsonl".into()));
+
+        // --exp-mic-groups requires both --exp-mic and --fold-file.
+        assert!(
+            parse(&[
+                "--exp-mic",
+                "aft",
+                "--exp-mic-out",
+                "o",
+                "--exp-mic-groups",
+                "studies.jsonl",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--fold-file",
+                "f.json",
+                "--fold-out",
+                "o",
+                "--exp-mic-groups",
+                "studies.jsonl",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

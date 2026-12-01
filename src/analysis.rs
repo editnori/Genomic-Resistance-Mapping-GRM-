@@ -1335,9 +1335,125 @@ pub struct MicPlanResult {
     pub released_unavailable: Option<String>,
     pub ordered_unavailable: Option<String>,
     pub median_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouped_holdout_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub censored_screen_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aft_unavailable: Option<String>,
     pub folds: Vec<micplan::FoldFit>,
     pub tested: Vec<micplan::TestedMic>,
     pub seconds: f64,
+}
+
+/// Loads a genome-to-study/BioProject mapping from JSONL (plain or `.gz`,
+/// including multi-member `.gz`, reading `genome_id` and
+/// `bioproject_accession` / `study` / `group` with BV-BRC `value_text`
+/// semantics) or strict two-column TSV (`genome_id\tgroup`, skipping an
+/// optional header on the first non-empty line). Rejects malformed rows,
+/// conflicting duplicate `genome_id` entries, and empty mappings.
+fn load_study_groups(path: &std::path::Path) -> Result<HashMap<String, String>> {
+    use std::io::{BufRead, BufReader};
+    let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let reader: Box<dyn BufRead> = if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"))
+    {
+        Box::new(BufReader::new(flate2::read::MultiGzDecoder::new(file)))
+    } else {
+        Box::new(BufReader::new(file))
+    };
+    let insert_unique = |map: &mut HashMap<String, String>,
+                         line_no: usize,
+                         id: String,
+                         group: String|
+     -> Result<()> {
+        if let Some(prev) = map.insert(id.clone(), group.clone()) {
+            anyhow::ensure!(
+                prev == group,
+                "{} line {line_no}: conflicting group for genome_id {id:?}: {prev:?} vs {group:?}",
+                path.display()
+            );
+        }
+        Ok(())
+    };
+    let mut map = HashMap::new();
+    let mut jsonl = None;
+    let mut first_non_empty = true;
+    for (idx, line) in reader.lines().enumerate() {
+        let line_no = idx + 1;
+        let line = line.with_context(|| format!("read {} line {line_no}", path.display()))?;
+        let raw = line.trim_end_matches(&['\r', '\n'][..]);
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_first = std::mem::replace(&mut first_non_empty, false);
+        if *jsonl.get_or_insert_with(|| trimmed.starts_with('{')) {
+            let v: serde_json::Value = serde_json::from_str(trimmed)
+                .with_context(|| format!("parse {} line {line_no}", path.display()))?;
+            let id = v
+                .get("genome_id")
+                .cloned()
+                .and_then(crate::bvbrc::value_text)
+                .with_context(|| format!("{} line {line_no}: missing genome_id", path.display()))?;
+            if let Some(g) = ["bioproject_accession", "study", "group"]
+                .into_iter()
+                .find_map(|k| v.get(k).cloned().and_then(crate::bvbrc::value_text))
+            {
+                insert_unique(&mut map, line_no, id, g)?;
+            }
+        } else {
+            let cols: Vec<&str> = raw.split('\t').collect();
+            anyhow::ensure!(
+                cols.len() == 2,
+                "{} line {line_no}: expected 2 tab-separated columns, got {}",
+                path.display(),
+                cols.len()
+            );
+            let (id, group) = (cols[0].trim(), cols[1].trim());
+            anyhow::ensure!(
+                !id.is_empty() && !group.is_empty(),
+                "{} line {line_no}: empty genome_id or group",
+                path.display()
+            );
+            if is_first && id.eq_ignore_ascii_case("genome_id") {
+                continue;
+            }
+            insert_unique(&mut map, line_no, id.to_string(), group.to_string())?;
+        }
+    }
+    anyhow::ensure!(
+        !map.is_empty(),
+        "{}: no genome-to-study group entries found",
+        path.display()
+    );
+    Ok(map)
+}
+
+/// Maps cohort `sample_ids` to deterministic base group ids from a study /
+/// BioProject map: shared non-empty labels share an id; missing labels get
+/// distinct singleton ids (`docs/study-split.md`).
+fn study_base_groups(sample_ids: &[String], by_id: &HashMap<String, String>) -> Vec<u32> {
+    let mut ids_by_label: BTreeMap<&str, u32> = BTreeMap::new();
+    let mut next_id = 0u32;
+    sample_ids
+        .iter()
+        .map(
+            |gid| match by_id.get(gid).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                Some(label) => *ids_by_label.entry(label).or_insert_with(|| {
+                    let id = next_id;
+                    next_id += 1;
+                    id
+                }),
+                None => {
+                    let id = next_id;
+                    next_id += 1;
+                    id
+                }
+            },
+        )
+        .collect()
 }
 
 /// Where `grm learn --exp-mic` writes the result for a dataset and plan
@@ -1359,6 +1475,7 @@ fn mic_plan_result(
     roles: &[eval::Role],
     folds: usize,
     refusal: Option<String>,
+    grouping: Option<&micplan::HoldoutGrouping<'_>>,
     started: Instant,
 ) -> MicPlanResult {
     let mics: Vec<Option<Mic>> = e.cohort.rows.iter().map(|p| p.mic).collect();
@@ -1367,7 +1484,7 @@ fn mic_plan_result(
         .map(|i| e.groups[i])
         .collect();
     let fit = match refusal {
-        None => micplan::fit_plan(
+        None => micplan::fit_plan_with_groups(
             &e.ds.x,
             &e.ds.y,
             &mics,
@@ -1376,6 +1493,7 @@ fn mic_plan_result(
             e.min_support,
             cfg,
             arms,
+            grouping,
         ),
         Some(why) => micplan::refused(why, arms, &mics, roles),
     };
@@ -1401,6 +1519,9 @@ fn mic_plan_result(
         released_unavailable: fit.released_unavailable,
         ordered_unavailable: fit.ordered_unavailable,
         median_unavailable: fit.median_unavailable,
+        grouped_holdout_unavailable: fit.grouped_holdout_unavailable,
+        censored_screen_unavailable: fit.censored_screen_unavailable,
+        aft_unavailable: fit.aft_unavailable,
         folds: fit.folds,
         seconds: started.elapsed().as_secs_f64(),
     }
@@ -1469,6 +1590,13 @@ pub fn mic_plan_species(
                 format!("k-mer-identical samples {a} and {b} are in different lineages")
             })
         };
+        let grouping = micplan::HoldoutGrouping {
+            primary: &e.groups,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &e.duplicates,
+        };
         let result = mic_plan_result(
             spec,
             slug,
@@ -1480,6 +1608,7 @@ pub fn mic_plan_species(
             &roles,
             cfg.folds,
             refusal,
+            Some(&grouping),
             started,
         );
         write_atomic(&path, &serde_json::to_vec(&result)?)?;
@@ -1504,8 +1633,30 @@ pub fn mic_plan_fold_file(
     cfg: &EvalConfig,
     arms: &[micplan::Arm],
 ) -> Result<std::path::PathBuf> {
+    mic_plan_fold_file_with_groups(layout, slug, fold_file, out, force, cfg, arms, None)
+}
+
+/// `mic_plan_fold_file` with an optional study/BioProject group mapping file
+/// (`--exp-mic-groups`). When supplied (or when `genomes.jsonl` carries
+/// `bioproject_accession`), copy-connected study groups are kept whole in the
+/// inner holdout of `grouped-holdout`, `censored-screen`, and `aft`; otherwise
+/// multi-fold plans use copy-connected outer-fold groups with an explicit
+/// fallback note (and single-training-block plans fall back to copy-connected
+/// lineages).
+#[allow(clippy::too_many_arguments)]
+pub fn mic_plan_fold_file_with_groups(
+    layout: &Layout,
+    slug: &str,
+    fold_file: &std::path::Path,
+    out: &std::path::Path,
+    force: bool,
+    cfg: &EvalConfig,
+    arms: &[micplan::Arm],
+    study_groups_path: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf> {
     let started = Instant::now();
     let loaded = crate::learn::foldfile::load(fold_file)?;
+    let external_groups = study_groups_path.map(load_study_groups).transpose()?;
     let (input, catalog) = load_inputs(layout, slug)?;
     let file = &loaded.file;
     let spec = input
@@ -1567,6 +1718,57 @@ pub fn mic_plan_fold_file(
             }
         }
     }
+    let genome_bioprojects: HashMap<String, String> = sample_ids
+        .iter()
+        .filter_map(|id| {
+            input
+                .genomes
+                .get(id)
+                .and_then(|g| g.bioproject_accession.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|bp| (id.clone(), bp.to_string()))
+        })
+        .collect();
+    let (primary_groups, primary_unit, primary_note) = if let Some(ref map) = external_groups {
+        anyhow::ensure!(
+            sample_ids.iter().any(|id| map.contains_key(id)),
+            "study groups file {} matches 0 of {} cohort genomes for {}",
+            study_groups_path.unwrap().display(),
+            sample_ids.len(),
+            spec.id
+        );
+        (study_base_groups(&sample_ids, map), "study", None)
+    } else if !genome_bioprojects.is_empty() {
+        (
+            study_base_groups(&sample_ids, &genome_bioprojects),
+            "study",
+            None,
+        )
+    } else if file.folds() >= 2 && roles.iter().all(|r| !matches!(r, eval::Role::Train)) {
+        let ids: Vec<u32> = roles
+            .iter()
+            .map(|r| match r {
+                eval::Role::Test(f) => *f as u32,
+                eval::Role::Train => file.folds() as u32,
+                eval::Role::Unused => (file.folds() + 1) as u32,
+            })
+            .collect();
+        (ids, "outer-fold", Some("no_study_groups_used_outer_folds"))
+    } else {
+        (
+            e.groups.clone(),
+            "lineage",
+            Some("no_study_groups_used_lineages"),
+        )
+    };
+    let grouping = micplan::HoldoutGrouping {
+        primary: &primary_groups,
+        primary_unit,
+        primary_note,
+        lineages: Some(&e.groups),
+        duplicates: &e.duplicates,
+    };
     let result = mic_plan_result(
         spec,
         slug,
@@ -1581,6 +1783,7 @@ pub fn mic_plan_fold_file(
         &roles,
         file.folds(),
         None,
+        Some(&grouping),
         started,
     );
     std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
@@ -5700,6 +5903,241 @@ mod tests {
             format!("{error:#}").contains("its k-mer-identical copy"),
             "{error:#}"
         );
+        assert!(!out.exists());
+    }
+
+    #[test]
+    fn the_mic_experiment_supports_grouped_censored_and_aft_arms_without_changing_legacy_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let layout = Layout::new(&root);
+        let input = mic_inputs();
+        write_inputs(&layout, &input, "");
+        let cfg = fold_file_config();
+
+        // Legacy `released,ordered` JSON contains none of the new optional keys.
+        let legacy_out = dir.path().join("legacy");
+        let legacy_paths = mic_plan_species(
+            &layout,
+            "fixture",
+            &[],
+            false,
+            &cfg,
+            &[micplan::Arm::Released, micplan::Arm::Ordered],
+            &legacy_out,
+        )
+        .unwrap();
+        let legacy_text = std::fs::read_to_string(&legacy_paths[0]).unwrap();
+        for key in [
+            "grouped_holdout",
+            "censored_screen",
+            "\"aft\"",
+            "aft_unavailable",
+        ] {
+            assert!(!legacy_text.contains(key), "unexpected legacy key {key}");
+        }
+
+        // Lineage plan with the three new arms.
+        let new_out = dir.path().join("new");
+        let new_arms = [
+            micplan::Arm::GroupedHoldout,
+            micplan::Arm::CensoredScreen,
+            micplan::Arm::Aft,
+        ];
+        let written =
+            mic_plan_species(&layout, "fixture", &[], false, &cfg, &new_arms, &new_out).unwrap();
+        let text = std::fs::read_to_string(&written[0]).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            doc["arms"],
+            serde_json::json!(["grouped-holdout", "censored-screen", "aft"])
+        );
+        assert!((0..150).all(|i| !text.contains(&format!("\"g{i}\""))));
+        for fold in doc["folds"].as_array().unwrap() {
+            assert_eq!(fold["grouped_holdout"]["holdout"]["unit"], "lineage");
+            assert!(fold["grouped_holdout"]["holdout"].get("fallback").is_none());
+            assert_eq!(fold["censored_screen"]["holdout"]["unit"], "lineage");
+            assert!(fold["aft"]["sigma"].is_f64());
+            assert!(fold["aft"]["val_nll"].is_f64());
+            assert!(fold["aft"]["test_nll"].is_f64());
+        }
+        for row in doc["tested"].as_array().unwrap() {
+            assert!(row["grouped_holdout"].is_f64());
+            assert!(row["censored_screen"].is_f64());
+            assert!(row["aft"].is_f64());
+        }
+
+        // Study fold-file route: with explicit BioProject JSONL mapping vs without.
+        let folds: Vec<Vec<usize>> = (0..5)
+            .map(|f| (0..150).filter(|i| i % 5 == f).collect())
+            .collect();
+        let fpath = dir.path().join("folds.json");
+        std::fs::write(&fpath, fold_file_text(&folds, &[], &[])).unwrap();
+
+        let study_file = dir.path().join("studies.jsonl");
+        let mut lines = String::new();
+        for i in 0..150 {
+            lines.push_str(&format!(
+                "{{\"genome_id\":\"g{i}\",\"bioproject_accession\":\"PRJ{:02}\"}}\n",
+                i % 15
+            ));
+        }
+        std::fs::write(&study_file, lines).unwrap();
+        let study_out = dir.path().join("study");
+        let p_study = mic_plan_fold_file_with_groups(
+            &layout,
+            "fixture",
+            &fpath,
+            &study_out,
+            false,
+            &cfg,
+            &new_arms,
+            Some(&study_file),
+        )
+        .unwrap();
+        let doc_study: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&p_study).unwrap()).unwrap();
+        for fold in doc_study["folds"].as_array().unwrap() {
+            assert_eq!(fold["aft"]["holdout"]["unit"], "study");
+            assert!(fold["aft"]["holdout"].get("fallback").is_none());
+        }
+
+        // Without study metadata, multi-fold plans log outer-fold fallback explicitly.
+        let no_study_out = dir.path().join("no_study");
+        let p_no_study = mic_plan_fold_file_with_groups(
+            &layout,
+            "fixture",
+            &fpath,
+            &no_study_out,
+            false,
+            &cfg,
+            &[micplan::Arm::Aft],
+            None,
+        )
+        .unwrap();
+        let doc_no_study: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&p_no_study).unwrap()).unwrap();
+        for fold in doc_no_study["folds"].as_array().unwrap() {
+            assert_eq!(fold["aft"]["holdout"]["unit"], "outer-fold");
+            assert_eq!(
+                fold["aft"]["holdout"]["fallback"],
+                "no_study_groups_used_outer_folds"
+            );
+        }
+    }
+
+    #[test]
+    fn load_study_groups_validates_formats_gzip_duplicates_and_cohort_overlap() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+
+        // Multi-member .gz (concatenated gzip streams): both members must be read.
+        let gz_path = dir.path().join("multi.jsonl.gz");
+        let mut raw = Vec::new();
+        for chunk in [
+            "{\"genome_id\":\"g0\",\"bioproject_accession\":\"PRJ1\"}\n",
+            "{\"genome_id\":\"g1\",\"bioproject_accession\":[\"PRJ2\",\"PRJ3\"]}\n",
+        ] {
+            let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(chunk.as_bytes()).unwrap();
+            raw.extend_from_slice(&enc.finish().unwrap());
+        }
+        std::fs::write(&gz_path, &raw).unwrap();
+        let gz_map = load_study_groups(&gz_path).unwrap();
+        assert_eq!(gz_map.get("g0").map(String::as_str), Some("PRJ1"));
+        assert_eq!(gz_map.get("g1").map(String::as_str), Some("PRJ2;PRJ3"));
+
+        // 2-column TSV with leading blank lines, header on first non-empty line,
+        // and idempotent duplicate row.
+        let tsv_path = dir.path().join("studies.tsv");
+        std::fs::write(
+            &tsv_path,
+            "\n  \ngenome_id\tstudy\ng0\tS1\ng0\tS1\ng1\tS2\n",
+        )
+        .unwrap();
+        let tsv_map = load_study_groups(&tsv_path).unwrap();
+        assert_eq!(tsv_map.len(), 2);
+        assert_eq!(tsv_map.get("g0").map(String::as_str), Some("S1"));
+        assert_eq!(tsv_map.get("g1").map(String::as_str), Some("S2"));
+
+        // JSONL with string, array, and null accessions plus idempotent duplicate.
+        let jsonl_path = dir.path().join("studies.jsonl");
+        std::fs::write(
+            &jsonl_path,
+            "{\"genome_id\":\"g0\",\"bioproject_accession\":\"PRJ1\"}\n\
+             {\"genome_id\":\"g0\",\"bioproject_accession\":\"PRJ1\"}\n\
+             {\"genome_id\":\"g1\",\"bioproject_accession\":[\"PRJ2\",\"PRJ3\"]}\n\
+             {\"genome_id\":\"g2\",\"bioproject_accession\":null}\n",
+        )
+        .unwrap();
+        let jsonl_map = load_study_groups(&jsonl_path).unwrap();
+        assert_eq!(jsonl_map.len(), 2);
+        assert_eq!(jsonl_map.get("g1").map(String::as_str), Some("PRJ2;PRJ3"));
+
+        // Malformed CSV, 3-col TSV, empty columns, conflicting duplicates, empty files -> Err.
+        for (name, body, needle) in [
+            ("csv.tsv", "g0,S1\n", "expected 2 tab-separated columns"),
+            (
+                "three_col.tsv",
+                "g0\tS1\textra\n",
+                "expected 2 tab-separated columns",
+            ),
+            (
+                "three_hdr.tsv",
+                "genome_id\tgroup\textra\n",
+                "expected 2 tab-separated columns",
+            ),
+            ("empty_group.tsv", "g0\t\n", "empty genome_id or group"),
+            ("empty_id.tsv", "\tS1\n", "empty genome_id or group"),
+            ("dup_tsv.tsv", "g0\tS1\ng0\tS2\n", "conflicting group"),
+            (
+                "dup_jsonl.jsonl",
+                "{\"genome_id\":\"g0\",\"study\":\"S1\"}\n{\"genome_id\":\"g0\",\"study\":\"S2\"}\n",
+                "conflicting group",
+            ),
+            ("empty.tsv", "\n   \n", "no genome-to-study group entries"),
+            (
+                "null_only.jsonl",
+                "{\"genome_id\":\"g0\",\"bioproject_accession\":null}\n",
+                "no genome-to-study group entries",
+            ),
+        ] {
+            let p = dir.path().join(name);
+            std::fs::write(&p, body).unwrap();
+            let err = load_study_groups(&p).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(needle),
+                "{name}: expected {needle:?} in {err:#}"
+            );
+        }
+
+        // Explicitly supplied --exp-mic-groups matching 0 cohort genomes must error
+        // without silently falling back to sample-level singletons.
+        let root = dir.path().join("data");
+        let layout = Layout::new(&root);
+        let input = mic_inputs();
+        write_inputs(&layout, &input, "");
+        let folds: Vec<Vec<usize>> = (0..5)
+            .map(|f| (0..150).filter(|i| i % 5 == f).collect())
+            .collect();
+        let fpath = dir.path().join("folds.json");
+        std::fs::write(&fpath, fold_file_text(&folds, &[], &[])).unwrap();
+        let disjoint = dir.path().join("disjoint.tsv");
+        std::fs::write(&disjoint, "genome_id\tstudy\nother_0\tS1\nother_1\tS2\n").unwrap();
+        let out = dir.path().join("disjoint_out");
+        let err = mic_plan_fold_file_with_groups(
+            &layout,
+            "fixture",
+            &fpath,
+            &out,
+            false,
+            &fold_file_config(),
+            &[micplan::Arm::Aft],
+            Some(&disjoint),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("matches 0 of"), "{err:#}");
         assert!(!out.exists());
     }
 }

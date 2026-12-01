@@ -5,8 +5,8 @@
 //! The released model's MIC regression (`eval::evaluate_mic`) draws its own
 //! stratified folds over the genomes with an MIC, so a copy or a relative of
 //! a test genome may train its fold. Here the folds come from a plan: the
-//! lineage split `grm learn --seed` draws, or a fold file. Two arms can be
-//! fitted on it, and a third is always computed:
+//! lineage split `grm learn --seed` draws, or a fold file. Five arms can be
+//! fitted on it, and a median baseline is always computed:
 //!
 //! - `released`: `evaluate_mic`'s computation, fold for fold, on the plan's
 //!   folds: candidates, holdout, screen and censored boosting as there. On
@@ -15,6 +15,18 @@
 //!   genomes hold, a censored value entering only the thresholds it decides,
 //!   each probability put back on its training prior, made non-increasing by
 //!   pool-adjacent-violators and read off at one half.
+//! - `grouped-holdout`: control arm isolating split-before-screening and
+//!   copy-connected grouped holdout (`fit_m` vs `val` split first on
+//!   copy-connected lineage or study groups, then `training_candidates` and
+//!   `screen_regression` strictly on `fit_m`), keeping `Objective::Censored`.
+//! - `censored-screen`: same grouped holdout and split-before-screening,
+//!   replacing `screen_regression` with `screen_mic_censored` (generalized
+//!   Gehan-Wilcoxon interval-dominance screening on `fit_m`), keeping
+//!   `Objective::Censored`.
+//! - `aft`: same grouped holdout, split-before-screening, and
+//!   `screen_mic_censored`, fitting `Objective::AftInterval` on rounded integer
+//!   log2 dilution bins with `sigma` tuned in `{0.5, 1.0, 1.5}` on `val` by
+//!   validation interval NLL.
 //! - `median`: the lower median of the training genomes' exact MICs, the
 //!   constant a model has to beat.
 //!
@@ -25,10 +37,14 @@
 
 use super::eval::{EvalConfig, Role, draw_seed};
 use super::gbt::{self, GbtParams, Objective};
-use super::{holdout, screen, screen_regression, training_candidates};
+use super::{
+    CensoredScreenStats, fold_masks, holdout, screen, screen_mic_censored, screen_regression,
+    training_candidates, training_folds, tuning_holdout,
+};
 use crate::bits::{BitMatrix, Bits};
 use crate::curate::{Breakpoint, Call, Censor, Mic, infer_breakpoint};
 use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The `format` of every result `grm learn --exp-mic` writes.
 pub const FORMAT: &str = "grm-mic-plan-result-v1";
@@ -42,12 +58,70 @@ pub const MIN_EXACT: usize = 50;
 /// holdout and boosting draws are seeded `seed + fold + 1000 * (j + 1)`.
 pub const THRESHOLD_SEED_STEP: u64 = 1000;
 
+/// Candidate residual scale values tuned on the grouped validation holdout
+/// for the `aft` arm, in ascending deterministic tie-break order.
+pub const AFT_SIGMAS: [f64; 3] = [0.5, 1.0, 1.5];
+
 /// A model `grm learn --exp-mic` can fit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum Arm {
     Released,
     Ordered,
+    GroupedHoldout,
+    CensoredScreen,
+    Aft,
+}
+
+/// Grouping context for the grouped inner holdout of `grouped-holdout`,
+/// `censored-screen`, and `aft`.
+#[derive(Clone, Copy, Debug)]
+pub struct HoldoutGrouping<'a> {
+    pub primary: &'a [u32],
+    pub primary_unit: &'a str,
+    pub primary_note: Option<&'a str>,
+    pub lineages: Option<&'a [u32]>,
+    pub duplicates: &'a [Vec<usize>],
+}
+
+/// How an inner `(fit_m, val)` holdout was formed for one outer fold.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct HoldoutInfo {
+    pub unit: String,
+    pub groups: usize,
+    pub fit_mic: usize,
+    pub val_mic: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+}
+
+/// One fold's summary for `grouped-holdout`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct GroupedFold {
+    pub trees: usize,
+    pub candidates: usize,
+    pub holdout: HoldoutInfo,
+}
+
+/// One fold's summary for `censored-screen`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CensoredScreenFold {
+    pub trees: usize,
+    pub candidates: usize,
+    pub holdout: HoldoutInfo,
+    pub screen: CensoredScreenStats,
+}
+
+/// One fold's summary for `aft` (interval-censored Logistic-AFT GBT).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct AftFold {
+    pub trees: usize,
+    pub candidates: usize,
+    pub sigma: f64,
+    pub val_nll: f64,
+    pub test_nll: f64,
+    pub holdout: HoldoutInfo,
+    pub screen: CensoredScreenStats,
 }
 
 /// One fold of a plan as the MIC arms see it.
@@ -67,6 +141,12 @@ pub struct FoldFit {
     /// Trees the released arm's fit kept.
     pub released_trees: Option<usize>,
     pub ordered: Option<OrderedFold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouped_holdout: Option<GroupedFold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub censored_screen: Option<CensoredScreenFold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aft: Option<AftFold>,
 }
 
 /// The ordered model in one fold.
@@ -102,6 +182,15 @@ pub struct TestedMic {
     pub ordered: Option<i32>,
     /// The fold's training median.
     pub median: Option<i32>,
+    /// The grouped-holdout control arm's predicted log2 MIC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouped_holdout: Option<f64>,
+    /// The censored-screen arm's predicted log2 MIC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub censored_screen: Option<f64>,
+    /// The interval-censored Logistic-AFT arm's predicted log2 MIC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aft: Option<f64>,
 }
 
 /// The arms on one plan. Per-sample vectors are in sample order; None for a
@@ -114,6 +203,9 @@ pub struct PlanFit {
     pub released_unavailable: Option<String>,
     pub ordered_unavailable: Option<String>,
     pub median_unavailable: Option<String>,
+    pub grouped_holdout_unavailable: Option<String>,
+    pub censored_screen_unavailable: Option<String>,
+    pub aft_unavailable: Option<String>,
     /// Genomes with an MIC that the plan tests or trains, and exact ones.
     pub n_mic: usize,
     pub n_exact: usize,
@@ -122,6 +214,9 @@ pub struct PlanFit {
     pub released: Vec<Option<f64>>,
     pub ordered: Vec<Option<i32>>,
     pub median: Vec<Option<i32>>,
+    pub grouped_holdout: Vec<Option<f64>>,
+    pub censored_screen: Vec<Option<f64>>,
+    pub aft: Vec<Option<f64>>,
 }
 
 impl PlanFit {
@@ -138,6 +233,9 @@ impl PlanFit {
                     released: self.released[i],
                     ordered: self.ordered[i],
                     median: self.median[i],
+                    grouped_holdout: self.grouped_holdout[i],
+                    censored_screen: self.censored_screen[i],
+                    aft: self.aft[i],
                 })
             })
             .collect()
@@ -188,6 +286,9 @@ pub fn refused(why: String, arms: &[Arm], mic: &[Option<Mic>], roles: &[Role]) -
         released_unavailable: None,
         ordered_unavailable: None,
         median_unavailable: None,
+        grouped_holdout_unavailable: None,
+        censored_screen_unavailable: None,
+        aft_unavailable: None,
         n_mic: (0..n).filter(used).count(),
         n_exact: (0..n)
             .filter(used)
@@ -198,6 +299,9 @@ pub fn refused(why: String, arms: &[Arm], mic: &[Option<Mic>], roles: &[Role]) -
         released: vec![None; n],
         ordered: vec![None; n],
         median: vec![None; n],
+        grouped_holdout: vec![None; n],
+        censored_screen: vec![None; n],
+        aft: vec![None; n],
     }
 }
 
@@ -274,12 +378,333 @@ enum Threshold {
     Fitted(Vec<f64>),
 }
 
-/// Fits the arms on the plan `roles` gives over `folds` outer folds. `x` is
-/// the dataset's projection, `y` the reported resistant calls, `mic` each
-/// sample's MIC, and `min_support` the floor candidates are chosen at. Only
-/// samples with an MIC reach a fit: in fold f, those tested in another fold
-/// or training in all of them train, and those tested in f are scored. A
-/// fold with no MIC test genome is fitted by no arm.
+/// Connected components over samples inside `mask` obtained by merging
+/// `base_groups` (lineage or BioProject/study ids) with k-mer-identical
+/// `duplicates`. Samples outside `mask` are never read and cannot bridge
+/// training components. Each component receives a deterministic canonical `u32`
+/// id equal to its lowest sample index.
+pub fn connected_components_on_mask(
+    mask: &Bits,
+    base_groups: &[u32],
+    duplicates: &[Vec<usize>],
+) -> Vec<u32> {
+    let n = mask.len();
+    assert_eq!(base_groups.len(), n);
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    let unite = |p: &mut [usize], a: usize, b: usize| {
+        let (ra, rb) = (find(p, a), find(p, b));
+        if ra < rb {
+            p[rb] = ra;
+        } else if rb < ra {
+            p[ra] = rb;
+        }
+    };
+    let mut first_by_group: BTreeMap<u32, usize> = BTreeMap::new();
+    for i in mask.iter_ones() {
+        let a = *first_by_group.entry(base_groups[i]).or_insert(i);
+        unite(&mut parent, a, i);
+    }
+    for dup in duplicates {
+        let mut anchor = None;
+        for &i in dup {
+            if mask.contains(i) {
+                let a = *anchor.get_or_insert(i);
+                unite(&mut parent, a, i);
+            }
+        }
+    }
+    (0..n).map(|i| find(&mut parent, i) as u32).collect()
+}
+
+/// Attempts a grouped `(fit_m, val)` split on `train` keeping `cc_groups` whole:
+/// strict two-class `tuning_holdout` first, else the non-empty grouped fold
+/// closest to `frac * |train|`. Returns `(fit_m, val, n_groups, strict)`.
+fn try_grouped_split(
+    train: &Bits,
+    y: &Bits,
+    cc_groups: &[u32],
+    unit: &str,
+    frac: f64,
+    seed: u64,
+) -> Option<(Bits, Bits, usize, bool)> {
+    let n_groups = train
+        .iter_ones()
+        .map(|i| cc_groups[i])
+        .collect::<BTreeSet<_>>()
+        .len();
+    if n_groups < 2 {
+        return None;
+    }
+    if let Ok((fit_m, val)) = tuning_holdout(train, y, Some(cc_groups), unit, frac, seed) {
+        return Some((fit_m, val, n_groups, true));
+    }
+    let k = ((1.0 / frac).round() as usize).max(2).min(n_groups);
+    let folds = training_folds(y, train, Some(cc_groups), k, seed);
+    let target = train.count() as f64 * frac;
+    let (fit_m, val) = fold_masks(&folds, k)
+        .into_iter()
+        .map(|(fit, val)| (fit.and(train), val.and(train)))
+        .filter(|(fit, val)| fit.count() > 0 && val.count() > 0)
+        .min_by(|a, b| {
+            (a.1.count() as f64 - target)
+                .abs()
+                .total_cmp(&(b.1.count() as f64 - target).abs())
+        })?;
+    Some((fit_m, val, n_groups, false))
+}
+
+fn holdout_info(
+    unit: &str,
+    groups: usize,
+    fit_m: &Bits,
+    val: &Bits,
+    fallback: Option<String>,
+) -> HoldoutInfo {
+    HoldoutInfo {
+        unit: unit.to_string(),
+        groups,
+        fit_mic: fit_m.count() as usize,
+        val_mic: val.count() as usize,
+        fallback,
+    }
+}
+
+/// Predeclared grouped holdout and fallback ladder for `grouped-holdout`,
+/// `censored-screen`, and `aft`: copy-connected primary (`lineage`/`study`/
+/// `outer-fold`), copy-connected `lineage`, copy-only (`duplicates`), then
+/// sample `holdout`. Every fallback logs its reason in `HoldoutInfo::fallback`.
+pub fn mic_grouped_holdout(
+    train: &Bits,
+    y: &Bits,
+    grouping: Option<&HoldoutGrouping<'_>>,
+    frac: f64,
+    seed: u64,
+) -> Result<(Bits, Bits, HoldoutInfo), String> {
+    let n = train.len();
+    if train.count() < 2 {
+        return Err(format!(
+            "fold's training genomes ({}) cannot form a non-empty fitting and holdout part",
+            train.count()
+        ));
+    }
+    if let Some(g) = grouping {
+        let singletons: Vec<u32> = (0..n as u32).collect();
+        let tiers = [
+            (
+                Some(g.primary),
+                g.primary_unit,
+                g.primary_note.map(str::to_string),
+                match g.primary_note {
+                    Some(note) => {
+                        format!("{note};{}_no_two_class_split_kept_groups", g.primary_unit)
+                    }
+                    None => format!("{}_no_two_class_split_kept_groups", g.primary_unit),
+                },
+            ),
+            (
+                g.lineages.filter(|_| g.primary_unit != "lineage"),
+                "lineage",
+                Some("primary_single_group_fallback_lineage".into()),
+                "primary_single_group_fallback_lineage_any_class".into(),
+            ),
+            (
+                Some(singletons.as_slice()),
+                "copy",
+                Some("few_groups_fallback_copy_groups".into()),
+                "few_groups_fallback_copy_groups_any_class".into(),
+            ),
+        ];
+        for (base, unit, strict_fb, loose_fb) in tiers {
+            let Some(base) = base else { continue };
+            let cc = connected_components_on_mask(train, base, g.duplicates);
+            if let Some((fit_m, val, ng, strict)) =
+                try_grouped_split(train, y, &cc, unit, frac, seed)
+            {
+                let fb = if strict { strict_fb } else { Some(loose_fb) };
+                let info = holdout_info(unit, ng, &fit_m, &val, fb);
+                return Ok((fit_m, val, info));
+            }
+        }
+    }
+    let (mut fit_m, mut val) = holdout(train, y, frac, seed);
+    if fit_m.count() == 0 || val.count() == 0 {
+        val = Bits::from_indices(n, [train.iter_ones().last().unwrap()]);
+        fit_m = train.and_not(&val);
+    }
+    let fb = if grouping.is_some() {
+        "single_copy_group_fallback_sample_holdout"
+    } else {
+        "no_grouping_provided_fallback_sample_holdout"
+    };
+    let info = holdout_info(
+        "sample",
+        train.count() as usize,
+        &fit_m,
+        &val,
+        Some(fb.into()),
+    );
+    Ok((fit_m, val, info))
+}
+
+fn mean_interval_nll(
+    pred: &[f64],
+    value: &[f64],
+    censor: &[Censor],
+    mask: &Bits,
+    sigma: f64,
+) -> f64 {
+    let (mut sum, mut count) = (0.0, 0usize);
+    for i in mask.iter_ones() {
+        sum += gbt::aft_interval_nll(pred[i], value[i], censor[i], sigma);
+        count += 1;
+    }
+    if count == 0 { 0.0 } else { sum / count as f64 }
+}
+
+struct FoldCtx<'a> {
+    x: &'a BitMatrix,
+    y: &'a Bits,
+    value: &'a [f64],
+    censor: &'a [Censor],
+    min_support: u32,
+    cfg: &'a EvalConfig,
+    grouping: Option<&'a HoldoutGrouping<'a>>,
+}
+
+impl FoldCtx<'_> {
+    fn fit_censored(
+        &self,
+        cx: &BitMatrix,
+        fit_m: &Bits,
+        val: &Bits,
+        feats: &[u32],
+        p: &GbtParams,
+    ) -> (usize, Vec<f64>) {
+        let obj = Objective::Censored {
+            value: self.value,
+            censor: self.censor,
+        };
+        let m = gbt::fit(cx, &obj, fit_m, val, feats, p);
+        (m.trees.len(), m.margin(cx))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fit_grouped_arms(
+        &self,
+        train: &Bits,
+        test: &Bits,
+        f: usize,
+        p: &GbtParams,
+        want: (bool, bool, bool),
+        fold: &mut FoldFit,
+        out: &mut PlanFit,
+    ) {
+        let (want_g, want_c, want_a) = want;
+        let (fit_m, val, holdout_info) = match mic_grouped_holdout(
+            train,
+            self.y,
+            self.grouping,
+            0.15,
+            self.cfg.seed.wrapping_add(f as u64),
+        ) {
+            Ok(split) => split,
+            Err(why) => {
+                let msg = format!("fold {f}: {why}");
+                if want_g {
+                    out.grouped_holdout_unavailable = Some(msg.clone());
+                }
+                if want_c {
+                    out.censored_screen_unavailable = Some(msg.clone());
+                }
+                if want_a {
+                    out.aft_unavailable = Some(msg);
+                }
+                return;
+            }
+        };
+        // Split BEFORE screening: candidates and feature screening read strictly `fit_m`.
+        let (fit_cx, _) = training_candidates(self.x, &fit_m, self.min_support);
+        if want_g {
+            let feats = screen_regression(&fit_cx, self.value, &fit_m, self.cfg.screened_features);
+            let (trees, pred) = self.fit_censored(&fit_cx, &fit_m, &val, &feats, p);
+            fold.grouped_holdout = Some(GroupedFold {
+                trees,
+                candidates: fit_cx.rows,
+                holdout: holdout_info.clone(),
+            });
+            test.iter_ones()
+                .for_each(|i| out.grouped_holdout[i] = Some(pred[i]));
+        }
+        if !(want_c || want_a) {
+            return;
+        }
+        let min_comp = (2 * self.min_support as usize).max(2);
+        let (feats, screen_stats) = screen_mic_censored(
+            &fit_cx,
+            self.value,
+            self.censor,
+            &fit_m,
+            self.cfg.screened_features,
+            min_comp,
+        );
+        if want_c {
+            let (trees, pred) = self.fit_censored(&fit_cx, &fit_m, &val, &feats, p);
+            fold.censored_screen = Some(CensoredScreenFold {
+                trees,
+                candidates: fit_cx.rows,
+                holdout: holdout_info.clone(),
+                screen: screen_stats.clone(),
+            });
+            test.iter_ones()
+                .for_each(|i| out.censored_screen[i] = Some(pred[i]));
+        }
+        if want_a {
+            let mut best: Option<(f64, f64, usize, Vec<f64>)> = None;
+            for &sigma in &AFT_SIGMAS {
+                let obj = Objective::AftInterval {
+                    value: self.value,
+                    censor: self.censor,
+                    sigma,
+                };
+                let m = gbt::fit(&fit_cx, &obj, &fit_m, &val, &feats, p);
+                let pred = m.margin(&fit_cx);
+                let val_nll = mean_interval_nll(&pred, self.value, self.censor, &val, sigma);
+                if val_nll.is_finite() && best.as_ref().is_none_or(|b| val_nll < b.1) {
+                    best = Some((sigma, val_nll, m.trees.len(), pred));
+                }
+            }
+            match best {
+                Some((sigma, val_nll, trees, pred)) => {
+                    let test_nll = mean_interval_nll(&pred, self.value, self.censor, test, sigma);
+                    fold.aft = Some(AftFold {
+                        trees,
+                        candidates: fit_cx.rows,
+                        sigma,
+                        val_nll,
+                        test_nll,
+                        holdout: holdout_info,
+                        screen: screen_stats,
+                    });
+                    test.iter_ones().for_each(|i| out.aft[i] = Some(pred[i]));
+                }
+                None => {
+                    out.aft_unavailable = Some(format!(
+                        "fold {f}'s AFT fits produced no finite validation NLL"
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Fits the arms on the plan `roles` gives over `folds` outer folds.
 #[allow(clippy::too_many_arguments)]
 pub fn fit_plan(
     x: &BitMatrix,
@@ -291,10 +716,33 @@ pub fn fit_plan(
     cfg: &EvalConfig,
     arms: &[Arm],
 ) -> PlanFit {
+    fit_plan_with_groups(x, y, mic, roles, folds, min_support, cfg, arms, None)
+}
+
+/// `fit_plan` with explicit copy-connected `grouping` for `grouped-holdout`,
+/// `censored-screen`, and `aft`; `released` and `ordered` stay bit-identical.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_plan_with_groups(
+    x: &BitMatrix,
+    y: &Bits,
+    mic: &[Option<Mic>],
+    roles: &[Role],
+    folds: usize,
+    min_support: u32,
+    cfg: &EvalConfig,
+    arms: &[Arm],
+    grouping: Option<&HoldoutGrouping<'_>>,
+) -> PlanFit {
     let n = x.cols;
     assert_eq!(y.len(), n);
     assert_eq!(mic.len(), n);
     assert_eq!(roles.len(), n);
+    if let Some(g) = grouping {
+        assert_eq!(g.primary.len(), n);
+        if let Some(lin) = g.lineages {
+            assert_eq!(lin.len(), n);
+        }
+    }
     let mut arms = arms.to_vec();
     arms.sort();
     arms.dedup();
@@ -309,6 +757,9 @@ pub fn fit_plan(
         released_unavailable: None,
         ordered_unavailable: None,
         median_unavailable: None,
+        grouped_holdout_unavailable: None,
+        censored_screen_unavailable: None,
+        aft_unavailable: None,
         n_mic,
         n_exact,
         folds: Vec::new(),
@@ -316,6 +767,9 @@ pub fn fit_plan(
         released: vec![None; n],
         ordered: vec![None; n],
         median: vec![None; n],
+        grouped_holdout: vec![None; n],
+        censored_screen: vec![None; n],
+        aft: vec![None; n],
     };
     if n_mic < MIN_MIC || n_exact < MIN_EXACT {
         out.unavailable = Some(format!(
@@ -329,6 +783,16 @@ pub fn fit_plan(
     let censor: Vec<Censor> = (0..n)
         .map(|i| mic[i].map_or(Censor::Exact, |v| v.censor))
         .collect();
+    let ctx = FoldCtx {
+        x,
+        y,
+        value: &value,
+        censor: &censor,
+        min_support,
+        cfg,
+        grouping,
+    };
+    let need_legacy = arms.contains(&Arm::Released) || arms.contains(&Arm::Ordered);
     for f in 0..folds {
         let test = Bits::from_indices(
             n,
@@ -362,9 +826,7 @@ pub fn fit_plan(
             out.folds.push(fold);
             continue;
         }
-        for i in test.iter_ones() {
-            out.fold_of[i] = Some(f);
-        }
+        test.iter_ones().for_each(|i| out.fold_of[i] = Some(f));
         let pairs: Vec<(Mic, Call)> = train
             .iter_ones()
             .map(|i| {
@@ -392,68 +854,95 @@ pub fn fit_plan(
         if train.count() == 0 {
             let why = format!("fold {f} tests genomes with an MIC and trains on none");
             out.released_unavailable.get_or_insert_with(|| why.clone());
-            out.ordered_unavailable.get_or_insert(why);
+            out.ordered_unavailable.get_or_insert_with(|| why.clone());
+            for (arm, slot) in [
+                (Arm::GroupedHoldout, &mut out.grouped_holdout_unavailable),
+                (Arm::CensoredScreen, &mut out.censored_screen_unavailable),
+                (Arm::Aft, &mut out.aft_unavailable),
+            ] {
+                if arms.contains(&arm) {
+                    slot.get_or_insert_with(|| why.clone());
+                }
+            }
             out.folds.push(fold);
             continue;
         }
-        let (cx, _) = training_candidates(x, &train, min_support);
-        if arms.contains(&Arm::Released) && out.released_unavailable.is_none() {
-            let (fit_m, val) = holdout(&train, y, 0.15, cfg.seed.wrapping_add(f as u64));
-            if fit_m.count() == 0 || val.count() == 0 {
-                out.released_unavailable = Some(format!(
-                    "fold {f}'s training genomes give an empty fitting or holdout part"
-                ));
-            } else {
-                let feats = screen_regression(&cx, &value, &fit_m, cfg.screened_features);
-                let model = gbt::fit(
-                    &cx,
-                    &Objective::Censored {
-                        value: &value,
-                        censor: &censor,
-                    },
-                    &fit_m,
-                    &val,
-                    &feats,
-                    &GbtParams {
-                        seed: draw_seed(cfg).wrapping_add(f as u64),
-                        tie: cfg.tie_rule,
-                        ..cfg.gbt
-                    },
-                );
-                fold.released_trees = Some(model.trees.len());
-                let pred = model.margin(&cx);
-                for i in test.iter_ones() {
-                    out.released[i] = Some(pred[i]);
+        let gbt_params = GbtParams {
+            seed: draw_seed(cfg).wrapping_add(f as u64),
+            tie: cfg.tie_rule,
+            ..cfg.gbt
+        };
+        if need_legacy {
+            let (cx, _) = training_candidates(x, &train, min_support);
+            if arms.contains(&Arm::Released) && out.released_unavailable.is_none() {
+                let (fit_m, val) = holdout(&train, y, 0.15, cfg.seed.wrapping_add(f as u64));
+                if fit_m.count() == 0 || val.count() == 0 {
+                    out.released_unavailable = Some(format!(
+                        "fold {f}'s training genomes give an empty fitting or holdout part"
+                    ));
+                } else {
+                    let feats = screen_regression(&cx, &value, &fit_m, cfg.screened_features);
+                    let (trees, pred) = ctx.fit_censored(&cx, &fit_m, &val, &feats, &gbt_params);
+                    fold.released_trees = Some(trees);
+                    test.iter_ones()
+                        .for_each(|i| out.released[i] = Some(pred[i]));
+                }
+            }
+            if arms.contains(&Arm::Ordered) && out.ordered_unavailable.is_none() {
+                match fit_ordered_fold(&cx, mic, &train, &test, f, cfg) {
+                    Ok((summary, steps)) => {
+                        for (i, s) in test.iter_ones().zip(steps) {
+                            out.ordered[i] = Some(s);
+                        }
+                        fold.ordered = Some(summary);
+                    }
+                    Err(why) => out.ordered_unavailable = Some(why),
                 }
             }
         }
-        if arms.contains(&Arm::Ordered) && out.ordered_unavailable.is_none() {
-            match fit_ordered_fold(&cx, mic, &train, &test, f, cfg) {
-                Ok((summary, steps)) => {
-                    for (i, s) in test.iter_ones().zip(steps) {
-                        out.ordered[i] = Some(s);
-                    }
-                    fold.ordered = Some(summary);
-                }
-                Err(why) => out.ordered_unavailable = Some(why),
-            }
+        let want = (
+            arms.contains(&Arm::GroupedHoldout) && out.grouped_holdout_unavailable.is_none(),
+            arms.contains(&Arm::CensoredScreen) && out.censored_screen_unavailable.is_none(),
+            arms.contains(&Arm::Aft) && out.aft_unavailable.is_none(),
+        );
+        if want.0 || want.1 || want.2 {
+            ctx.fit_grouped_arms(&train, &test, f, &gbt_params, want, &mut fold, &mut out);
         }
         out.folds.push(fold);
     }
     let tested: Vec<usize> = (0..n).filter(|&i| out.fold_of[i].is_some()).collect();
-    if arms.contains(&Arm::Released)
-        && out.released_unavailable.is_none()
-        && tested
-            .iter()
-            .any(|&i| !out.released[i].is_some_and(f64::is_finite))
-    {
-        out.released_unavailable = Some("a prediction is not a finite number".into());
+    for (arm, slot, preds) in [
+        (
+            Arm::Released,
+            &mut out.released_unavailable,
+            &mut out.released,
+        ),
+        (
+            Arm::GroupedHoldout,
+            &mut out.grouped_holdout_unavailable,
+            &mut out.grouped_holdout,
+        ),
+        (
+            Arm::CensoredScreen,
+            &mut out.censored_screen_unavailable,
+            &mut out.censored_screen,
+        ),
+        (Arm::Aft, &mut out.aft_unavailable, &mut out.aft),
+    ] {
+        if arms.contains(&arm)
+            && slot.is_none()
+            && tested
+                .iter()
+                .any(|&i| !preds[i].is_some_and(f64::is_finite))
+        {
+            *slot = Some("a prediction is not a finite number".into());
+        }
+        if slot.is_some() {
+            preds.iter_mut().for_each(|p| *p = None);
+        }
     }
     if tested.is_empty() {
         out.unavailable = Some("the plan tests no genome with an MIC".into());
-    }
-    if out.released_unavailable.is_some() {
-        out.released.iter_mut().for_each(|p| *p = None);
     }
     if out.median_unavailable.is_some() {
         out.median.iter_mut().for_each(|p| *p = None);
@@ -893,5 +1382,518 @@ mod tests {
         let gated = fit_plan(&x, &y, &few, &roles, 5, 3, &cfg, &both());
         assert!(gated.unavailable.is_some());
         assert!(gated.released.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn copy_connected_groups_merge_bridged_groups_and_holdout_keeps_them_intact() {
+        // 40 samples across 10 base groups (0..10), with duplicate copies
+        // bridging base group 0 <-> 1 and 1 <-> 2 (transitive chain -> one
+        // component), plus an outside-mask duplicate bridging 3 <-> 4 that
+        // must NOT merge 3 and 4 when sample 12 (in group 3) is outside `train`.
+        let n = 40;
+        let base: Vec<u32> = (0..n).map(|i| (i / 4) as u32).collect();
+        let duplicates = vec![vec![0, 4], vec![5, 8], vec![12, 16]];
+        let train = Bits::from_indices(n, (0..n).filter(|&i| i != 12));
+        let cc = connected_components_on_mask(&train, &base, &duplicates);
+        // Groups 0 (0..4), 1 (4..8), 2 (8..12) all share one component id.
+        let root012 = cc[0];
+        for (i, &c) in cc.iter().enumerate().take(12) {
+            assert_eq!(c, root012, "sample {i} should merge into 0-1-2 component");
+        }
+        // Group 3 (13..16) and group 4 (16..20) stay distinct because sample 12 is outside train.
+        assert_ne!(cc[13], cc[16]);
+
+        // Grouped holdout keeps every copy-connected component whole.
+        let y = Bits::from_indices(n, (0..n).filter(|i| i % 2 == 0));
+        let grouping = HoldoutGrouping {
+            primary: &base,
+            primary_unit: "study",
+            primary_note: None,
+            lineages: None,
+            duplicates: &duplicates,
+        };
+        let (fit_m, val, info) =
+            mic_grouped_holdout(&train, &y, Some(&grouping), 0.15, 42).unwrap();
+        assert_eq!(info.unit, "study");
+        assert_eq!(info.fallback, None);
+        assert_eq!(fit_m.and(&val).count(), 0);
+        assert_eq!(fit_m.count() + val.count(), train.count());
+        let fit_comps: BTreeSet<u32> = fit_m.iter_ones().map(|i| cc[i]).collect();
+        for i in val.iter_ones() {
+            assert!(
+                !fit_comps.contains(&cc[i]),
+                "component {} split across fit/val",
+                cc[i]
+            );
+        }
+
+        // Predeclared fallback ladder: single primary study group falls back to lineage.
+        let one_study = vec![0u32; n];
+        let g_lin = HoldoutGrouping {
+            primary: &one_study,
+            primary_unit: "study",
+            primary_note: None,
+            lineages: Some(&base),
+            duplicates: &duplicates,
+        };
+        let (_, _, info_lin) = mic_grouped_holdout(&train, &y, Some(&g_lin), 0.15, 42).unwrap();
+        assert_eq!(info_lin.unit, "lineage");
+        assert_eq!(
+            info_lin.fallback.as_deref(),
+            Some("primary_single_group_fallback_lineage")
+        );
+
+        // Single lineage group falls back to copy-only groups.
+        let g_copy = HoldoutGrouping {
+            primary: &one_study,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &duplicates,
+        };
+        let (_, _, info_copy) = mic_grouped_holdout(&train, &y, Some(&g_copy), 0.15, 42).unwrap();
+        assert_eq!(info_copy.unit, "copy");
+        assert_eq!(
+            info_copy.fallback.as_deref(),
+            Some("few_groups_fallback_copy_groups")
+        );
+
+        // All samples in one copy group falls back to sample holdout.
+        let all_one_copy = vec![(0..n).collect::<Vec<_>>()];
+        let g_sample = HoldoutGrouping {
+            primary: &one_study,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &all_one_copy,
+        };
+        let (_, _, info_sample) =
+            mic_grouped_holdout(&train, &y, Some(&g_sample), 0.15, 42).unwrap();
+        assert_eq!(info_sample.unit, "sample");
+        assert_eq!(
+            info_sample.fallback.as_deref(),
+            Some("single_copy_group_fallback_sample_holdout")
+        );
+    }
+
+    #[test]
+    fn grouped_arms_split_before_screening_and_keep_released_and_ordered_bit_identical() {
+        let (x, y, mics, groups) = fixture(240);
+        let cfg = config(42);
+        let roles = lineage_roles(&y, &groups, &cfg);
+        let grouping = HoldoutGrouping {
+            primary: &groups,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &[],
+        };
+        let all_arms = [
+            Arm::Released,
+            Arm::Ordered,
+            Arm::GroupedHoldout,
+            Arm::CensoredScreen,
+            Arm::Aft,
+        ];
+        let legacy = fit_plan(&x, &y, &mics, &roles, 5, 3, &cfg, &both());
+        let combined = fit_plan_with_groups(
+            &x,
+            &y,
+            &mics,
+            &roles,
+            5,
+            3,
+            &cfg,
+            &all_arms,
+            Some(&grouping),
+        );
+        // Released and ordered outputs are bit-for-bit identical whether new arms run or not.
+        assert_eq!(legacy.released, combined.released);
+        assert_eq!(legacy.ordered, combined.ordered);
+        assert_eq!(legacy.median, combined.median);
+        assert_eq!(combined.grouped_holdout_unavailable, None);
+        assert_eq!(combined.censored_screen_unavailable, None);
+        assert_eq!(combined.aft_unavailable, None);
+
+        // Mutating outer test fold 0 changes nothing in fold 0's predictions or metadata.
+        let mut mics2 = mics.clone();
+        let mut y2 = y.clone();
+        for i in 0..240 {
+            if roles[i] == Role::Test(0) && mics[i].is_some() {
+                mics2[i] = Some(mic(6, Censor::Exact));
+                y2.insert(i);
+            }
+        }
+        let combined2 = fit_plan_with_groups(
+            &x,
+            &y2,
+            &mics2,
+            &roles,
+            5,
+            3,
+            &cfg,
+            &all_arms,
+            Some(&grouping),
+        );
+        for (i, &role) in roles.iter().enumerate() {
+            if role == Role::Test(0) {
+                assert_eq!(combined.grouped_holdout[i], combined2.grouped_holdout[i]);
+                assert_eq!(combined.censored_screen[i], combined2.censored_screen[i]);
+                assert_eq!(combined.aft[i], combined2.aft[i]);
+            }
+        }
+        assert_eq!(
+            combined.folds[0].grouped_holdout,
+            combined2.folds[0].grouped_holdout
+        );
+        assert_eq!(
+            combined.folds[0].censored_screen,
+            combined2.folds[0].censored_screen
+        );
+        let aft0 = combined.folds[0].aft.as_ref().unwrap();
+        let aft0_b = combined2.folds[0].aft.as_ref().unwrap();
+        assert_eq!(aft0.sigma, aft0_b.sigma);
+        assert_eq!(aft0.val_nll.to_bits(), aft0_b.val_nll.to_bits());
+        assert_eq!(aft0.trees, aft0_b.trees);
+
+        // Check split-before-screening explicitly on fold 0's (fit_m, val):
+        // mutating `val`'s targets and features cannot change `training_candidates`
+        // or `screen_mic_censored` on `fit_m`.
+        let train0 = Bits::from_indices(
+            240,
+            (0..240).filter(|&i| mics[i].is_some() && roles[i] != Role::Test(0)),
+        );
+        let (fit_m, val, _) =
+            mic_grouped_holdout(&train0, &y, Some(&grouping), 0.15, cfg.seed).unwrap();
+        let value: Vec<f64> = (0..240)
+            .map(|i| mics[i].map_or(0.0, |m| m.log2 as f64))
+            .collect();
+        let censor: Vec<Censor> = (0..240)
+            .map(|i| mics[i].map_or(Censor::Exact, |m| m.censor))
+            .collect();
+        let (cx_a, rows_a) = training_candidates(&x, &fit_m, 3);
+        let (scr_a, st_a) = screen_mic_censored(&cx_a, &value, &censor, &fit_m, 12, 6);
+
+        let mut x_mut = BitMatrix::with_cols(240);
+        for f in 0..x.rows {
+            let mut b = Bits::from_indices(
+                240,
+                (0..240).filter(|&i| (x.row(f)[i / 64] >> (i % 64)) & 1 == 1),
+            );
+            for i in val.iter_ones() {
+                if b.contains(i) {
+                    b = b.and_not(&Bits::from_indices(240, [i]));
+                } else {
+                    b.insert(i);
+                }
+            }
+            x_mut.push_row(b.words());
+        }
+        let mut val_mut = value.clone();
+        let mut cen_mut = censor.clone();
+        for i in val.iter_ones() {
+            val_mut[i] = 42.0;
+            cen_mut[i] = Censor::Above;
+        }
+        let (cx_b, rows_b) = training_candidates(&x_mut, &fit_m, 3);
+        let (scr_b, st_b) = screen_mic_censored(&cx_b, &val_mut, &cen_mut, &fit_m, 12, 6);
+        assert_eq!(rows_a, rows_b);
+        assert_eq!(scr_a, scr_b);
+        assert_eq!(st_a, st_b);
+    }
+
+    #[test]
+    fn aft_tunes_sigma_emits_nlls_and_survives_all_one_sided_training_folds() {
+        let (x, y, mics, groups) = fixture(240);
+        let cfg = config(42);
+        let roles = lineage_roles(&y, &groups, &cfg);
+        let grouping = HoldoutGrouping {
+            primary: &groups,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &[],
+        };
+        let fit = fit_plan_with_groups(
+            &x,
+            &y,
+            &mics,
+            &roles,
+            5,
+            3,
+            &cfg,
+            &[Arm::GroupedHoldout, Arm::CensoredScreen, Arm::Aft],
+            Some(&grouping),
+        );
+        assert_eq!(fit.aft_unavailable, None);
+        for fold in &fit.folds {
+            let aft = fold.aft.as_ref().unwrap();
+            assert!(AFT_SIGMAS.contains(&aft.sigma));
+            assert!(aft.val_nll.is_finite() && aft.val_nll >= 0.0);
+            assert!(aft.test_nll.is_finite() && aft.test_nll >= 0.0);
+            assert_eq!(aft.holdout.unit, "lineage");
+            assert_eq!(aft.holdout.fallback, None);
+            assert_eq!(aft.screen.fallback, None);
+        }
+        // Most exact MICs are within one dilution step on the synthetic fixture.
+        let tested = fit.tested(&mics, &y);
+        let exact: Vec<_> = tested
+            .iter()
+            .filter(|r| r.censor == Censor::Exact)
+            .collect();
+        let hit = exact
+            .iter()
+            .filter(|r| (r.aft.unwrap().round() as i32 - r.log2).abs() <= 1)
+            .count();
+        assert!(
+            hit * 10 >= exact.len() * 8,
+            "aft EA-exact {hit} of {}",
+            exact.len()
+        );
+
+        // One-sided training fold: fold 0 tests 60 Exact MICs (clearing the
+        // MIN_EXACT=50 gate) while training strictly on 100 AtMost(-2) MICs.
+        let n = 160;
+        let (x2, y2, _, g2) = fixture(n);
+        let roles2: Vec<Role> = (0..n)
+            .map(|i| if i < 60 { Role::Test(0) } else { Role::Train })
+            .collect();
+        let mics2: Vec<Option<Mic>> = (0..n)
+            .map(|i| {
+                Some(if i < 60 {
+                    mic((i % 4) as i32 - 1, Censor::Exact)
+                } else {
+                    mic(-2, Censor::AtMost)
+                })
+            })
+            .collect();
+        let grouping2 = HoldoutGrouping {
+            primary: &g2,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &[],
+        };
+        let one_sided = fit_plan_with_groups(
+            &x2,
+            &y2,
+            &mics2,
+            &roles2,
+            1,
+            3,
+            &cfg,
+            &[Arm::GroupedHoldout, Arm::CensoredScreen, Arm::Aft],
+            Some(&grouping2),
+        );
+        assert_eq!(one_sided.unavailable, None);
+        assert_eq!(one_sided.grouped_holdout_unavailable, None);
+        assert_eq!(one_sided.censored_screen_unavailable, None);
+        assert_eq!(one_sided.aft_unavailable, None);
+        let aft_f = one_sided.folds[0].aft.as_ref().unwrap();
+        assert!(aft_f.val_nll.is_finite() && aft_f.test_nll.is_finite());
+        assert!(
+            aft_f
+                .screen
+                .fallback
+                .as_deref()
+                .is_some_and(|s| s.starts_with("zero_gehan_variance_"))
+        );
+        for i in 0..60 {
+            assert!(one_sided.grouped_holdout[i].unwrap().is_finite());
+            assert!(one_sided.censored_screen[i].unwrap().is_finite());
+            assert!(one_sided.aft[i].unwrap().is_finite());
+        }
+    }
+
+    #[test]
+    fn grouped_arms_end_to_end_kill_val_candidate_screen_and_sigma_leaks() {
+        let n = 160;
+        let roles: Vec<Role> = (0..n)
+            .map(|i| if i < 50 { Role::Test(0) } else { Role::Train })
+            .collect();
+        let groups: Vec<u32> = (0..n).map(|i| (i / 10) as u32).collect();
+        let y = Bits::from_indices(n, (0..n).filter(|i| i % 2 == 0));
+        let grouping = HoldoutGrouping {
+            primary: &groups,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &[],
+        };
+        let train0 = Bits::from_indices(n, 50..n);
+        let mut cfg = config(42);
+        cfg.screened_features = 1;
+        let (fit_m, val, info0) =
+            mic_grouped_holdout(&train0, &y, Some(&grouping), 0.15, cfg.seed).unwrap();
+        assert_eq!(info0.unit, "lineage");
+        assert_eq!(info0.fallback, None);
+        let fit_list: Vec<usize> = fit_m.iter_ones().collect();
+        let val_list: Vec<usize> = val.iter_ones().collect();
+        let m4 = (fit_list.len() / 4) * 4;
+        let v4 = (val_list.len() / 4) * 4;
+        assert!(m4 >= 80 && v4 >= 8, "fit={m4} val={v4}");
+
+        // Feature 0: genuine signal on fit_m (and gentle signal on val).
+        // Feature 1: strictly orthogonal to MIC on fit_m, strongly correlated on val_mut.
+        // Feature 2: support 4 (< min_support=5) on fit_m; 0 in val_base, 5 in val_mut
+        // (crosses min_support on train ONLY via val).
+        let mut f0 = Bits::zeros(n);
+        let mut f1 = Bits::zeros(n);
+        let mut f2_base = Bits::zeros(n);
+        let mut f2_mut = Bits::zeros(n);
+        for i in 0..50 {
+            if i % 2 == 0 {
+                f0.insert(i);
+            }
+            if (i / 2) % 2 == 0 {
+                f1.insert(i);
+            }
+        }
+        for (k, &i) in fit_list[..m4].iter().enumerate() {
+            if k % 2 == 0 {
+                f0.insert(i);
+            }
+            if (k / 2) % 2 == 0 {
+                f1.insert(i);
+            }
+        }
+        for (k, &i) in val_list[..v4].iter().enumerate() {
+            if k % 2 == 0 {
+                f0.insert(i);
+            }
+            if (k / 2) % 2 == 0 {
+                f1.insert(i);
+            }
+        }
+        for &i in &fit_list[..4] {
+            f2_base.insert(i);
+            f2_mut.insert(i);
+        }
+        for &i in &val_list[..5] {
+            f2_mut.insert(i);
+        }
+
+        let make_matrix = |f2: &Bits| {
+            let mut x = BitMatrix::with_cols(n);
+            x.push_row(f0.words());
+            x.push_row(f1.words());
+            x.push_row(f2.words());
+            x
+        };
+        let x_base = make_matrix(&f2_base);
+        let x_mut = make_matrix(&f2_mut);
+
+        // On fit_m: first 8 balanced rows carry +-1 for f0 (perfectly balanced across f1),
+        // remaining fit_m rows are Exact(0). Thus f1 has exact 0 signal on fit_m.
+        let mut mics_base = vec![Some(mic(0, Censor::Exact)); n];
+        for (i, slot) in mics_base.iter_mut().enumerate().take(50) {
+            *slot = Some(mic(if f0.contains(i) { 1 } else { -1 }, Censor::Exact));
+        }
+        for (k, &i) in fit_list[..8].iter().enumerate() {
+            mics_base[i] = Some(mic(if k % 2 == 0 { 1 } else { -1 }, Censor::Exact));
+        }
+        let mut mics_mut = mics_base.clone();
+        for &i in &val_list[..v4] {
+            mics_base[i] = Some(mic(if f0.contains(i) { 1 } else { -1 }, Censor::Exact));
+            let v = match (f1.contains(i), f0.contains(i)) {
+                (true, true) => 4,
+                (true, false) => 3,
+                (false, true) => -3,
+                (false, false) => -4,
+            };
+            mics_mut[i] = Some(mic(v, Censor::Exact));
+        }
+
+        let arms = [Arm::GroupedHoldout, Arm::CensoredScreen, Arm::Aft];
+        let base_fit = fit_plan_with_groups(
+            &x_base,
+            &y,
+            &mics_base,
+            &roles,
+            1,
+            5,
+            &cfg,
+            &arms,
+            Some(&grouping),
+        );
+        let mut_fit = fit_plan_with_groups(
+            &x_mut,
+            &y,
+            &mics_mut,
+            &roles,
+            1,
+            5,
+            &cfg,
+            &arms,
+            Some(&grouping),
+        );
+
+        let (bf, mf) = (&base_fit.folds[0], &mut_fit.folds[0]);
+        let (bg, mg) = (
+            bf.grouped_holdout.as_ref().unwrap(),
+            mf.grouped_holdout.as_ref().unwrap(),
+        );
+        let (bc, mc) = (
+            bf.censored_screen.as_ref().unwrap(),
+            mf.censored_screen.as_ref().unwrap(),
+        );
+        let (ba, ma) = (bf.aft.as_ref().unwrap(), mf.aft.as_ref().unwrap());
+
+        // Candidate count ignores val-only support boost (f2 dropped in both).
+        assert_eq!(bg.candidates, 2);
+        assert_eq!(mg.candidates, 2);
+        assert_eq!(bc.candidates, 2);
+        assert_eq!(mc.candidates, 2);
+        assert_eq!(ba.candidates, 2);
+        assert_eq!(ma.candidates, 2);
+
+        // Censored screening reads strictly fit_m (bit-identical under val mutation).
+        assert_eq!(bc.screen, mc.screen);
+        assert_eq!(ba.screen, ma.screen);
+        assert_eq!(bc.screen.fit_samples, bc.holdout.fit_mic);
+        assert_eq!(ba.screen.fit_samples, ba.holdout.fit_mic);
+
+        // Even under strong val-only correlation on f1, all three arms screen f0 on fit_m
+        // (trees >= 1 and strictly separate test f0 carriers from non-carriers).
+        assert!(mg.trees >= 1 && mc.trees >= 1 && ma.trees >= 1);
+        assert!(mut_fit.grouped_holdout[0].unwrap() > mut_fit.grouped_holdout[1].unwrap());
+        assert!(mut_fit.censored_screen[0].unwrap() > mut_fit.censored_screen[1].unwrap());
+        assert!(mut_fit.aft[0].unwrap() > mut_fit.aft[1].unwrap());
+
+        // Sigma selection must minimize interval NLL on val, not fit_m:
+        // noiseless fit_m (+2/-2) prefers sigma=0.5, while high-spread val (+-4 around +-2)
+        // strictly prefers sigma=1.5.
+        let mut x_sig = BitMatrix::with_cols(n);
+        x_sig.push_row(f0.words());
+        let mut mics_sig = vec![Some(mic(0, Censor::Exact)); n];
+        for (i, slot) in mics_sig.iter_mut().enumerate().take(50) {
+            *slot = Some(mic(if f0.contains(i) { 2 } else { -2 }, Censor::Exact));
+        }
+        for &i in &fit_list {
+            mics_sig[i] = Some(mic(if f0.contains(i) { 2 } else { -2 }, Censor::Exact));
+        }
+        for (k, &i) in val_list.iter().enumerate() {
+            let base_v = if f0.contains(i) { 2 } else { -2 };
+            let jitter = if (k / 2) % 2 == 0 { 4 } else { -4 };
+            mics_sig[i] = Some(mic(base_v + jitter, Censor::Exact));
+        }
+        let sig_fit = fit_plan_with_groups(
+            &x_sig,
+            &y,
+            &mics_sig,
+            &roles,
+            1,
+            5,
+            &cfg,
+            &[Arm::Aft],
+            Some(&grouping),
+        );
+        let aft_sig = sig_fit.folds[0].aft.as_ref().unwrap();
+        assert_eq!(aft_sig.sigma, 1.5);
+        assert!(
+            aft_sig.val_nll > 2.0,
+            "val_nll={} should reflect high-spread val, not noiseless fit_m",
+            aft_sig.val_nll
+        );
     }
 }
