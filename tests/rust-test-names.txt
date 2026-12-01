@@ -180,6 +180,10 @@ src/lib.rs bits::tests::set_algebra_and_counts
 src/lib.rs breakpoints::tests::all_five_inequality_operators_and_ambiguous_censoring
 src/lib.rs breakpoints::tests::atu_overlap_is_isolated_and_strictly_distinct_from_intermediate
 src/lib.rs breakpoints::tests::combination_drugs_require_matching_formulation_rule
+src/lib.rs breakpoints::tests::combination_rows_call_only_records_naming_drugs_in_row_order
+src/lib.rs breakpoints::tests::combination_rows_fail_closed_on_repeated_reordered_and_unresolved_names
+src/lib.rs breakpoints::tests::combination_rows_give_no_call_to_another_written_form_of_the_row_name
+src/lib.rs breakpoints::tests::combination_rows_match_a_name_for_several_drugs_only_by_its_written_word
 src/lib.rs breakpoints::tests::double_mg_l_precision_preserves_etest_half_dilutions
 src/lib.rs breakpoints::tests::generic_mic_and_broth_agar_records_match_mic_only_rows
 src/lib.rs breakpoints::tests::measurement_field_rejects_noncanonical_operators_and_discordant_values
@@ -244,6 +248,7 @@ src/lib.rs curate::tests::curate_public_mic_measurement_only_admission_and_inter
 src/lib.rs curate::tests::curate_public_mic_whitespace_guard_intermediate_agreement_and_vocab
 src/lib.rs curate::tests::curate_with_breakpoints_admits_malformed_and_disk_quant_records_fail_closed
 src/lib.rs curate::tests::curate_with_breakpoints_populates_public_mic_fields_and_preserves_reported
+src/lib.rs curate::tests::curate_with_breakpoints_reads_combination_pairs_in_record_name_order
 src/lib.rs curate::tests::curate_without_breakpoint_table_omits_all_public_mic_fields
 src/lib.rs curate::tests::curated_files_without_min_class_read_as_the_old_learn_gate_of_25
 src/lib.rs curate::tests::datasets_admit_a_class_of_exactly_min_class
