@@ -10,11 +10,12 @@
 //! Technical Uncertainty (`PublicMicOutcome::Atu`).
 //!
 //! A combination row (`ratio`, `fixed_second`, `first_component`) reads an
-//! `a/b` value in the order the record names its drugs, so a record gets that
-//! row's call only when it writes its drugs in the row's order; any other
-//! record fails closed as `PublicMicOutcome::UnsupportedMeasurement`. A name
-//! that stands for several drugs, one word or a hyphen pair, states no order
-//! and gets a call only from a row written with the same word.
+//! `a/b` value by position, in the order the row's `antibiotic` names its
+//! drugs. A record gets that row's call only when its own `antibiotic` is
+//! the row's name as written. The comparison ignores only ASCII case, `_`
+//! written for a space, and extra ASCII spaces. Any other record fails closed as
+//! `PublicMicOutcome::UnsupportedMeasurement`: the other order, a salt, an
+//! alias, a misspelling, or another word for the same drugs.
 //!
 //! Rows that differ only in `indication` load into the table; because input
 //! records carry no indication, a record matching multiple indication rows
@@ -65,10 +66,11 @@ pub struct BreakpointTableMeta {
 /// How a breakpoint row expects quantitative MIC values to be formulated.
 ///
 /// `Ratio`, `FixedSecond`, and `FirstComponent` read an `a/b` value by
-/// position: `a` belongs to the first drug the record's `antibiotic` writes
-/// and `b` to the second. [`BreakpointTable::interpret_record`] therefore
-/// gives such a row's call only to a record that writes its drugs in the
-/// row's order, and `PublicMicOutcome::UnsupportedMeasurement` to any other.
+/// position: `a` belongs to the first drug the row's `antibiotic` writes and
+/// `b` to the second. [`BreakpointTable::interpret_record`] therefore gives
+/// such a row's call only to a record whose own `antibiotic` is the row's
+/// name as written, and `PublicMicOutcome::UnsupportedMeasurement` to any
+/// other.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Formulation {
     /// Single-agent MIC only; `a/b` combination pairs fail closed.
@@ -435,13 +437,12 @@ impl BreakpointTable {
     /// Evaluates one raw `AmrRecord` against this table. Returns `None` if the
     /// record carries no quantitative measurement text at all.
     ///
-    /// `antibiotic` finds the row, and reordered names of one combination
-    /// find the same row. A row whose formulation is not `single` reads an
-    /// `a/b` value by position, so on such a row the record's own
-    /// `antibiotic` must write its drugs in the row's order. Any other
-    /// record, a scalar value included, fails closed as
-    /// `PublicMicOutcome::UnsupportedMeasurement`. A name that stands for
-    /// several drugs gets a call only from a row written with the same word.
+    /// `antibiotic` finds the row, and the vocabulary folds every name of one
+    /// combination onto the same row: either order, a salt, an alias. A row
+    /// whose formulation is not `single` reads an `a/b` value by position,
+    /// so on such a row the record's own `antibiotic` must be the row's name
+    /// as written (`written_name`). Any other record, a scalar value
+    /// included, fails closed as `PublicMicOutcome::UnsupportedMeasurement`.
     pub fn interpret_record(
         &self,
         species: &str,
@@ -480,11 +481,10 @@ impl BreakpointTable {
             return Some((PublicMicOutcome::UnsupportedMeasurement, Some(mic.op)));
         }
         let entry = candidates[0];
-        // The lookup key sorts a combination's names, so it cannot tell which
-        // drug the record wrote first.
+        // The lookup key sorts a combination's names and folds its other
+        // names, so it cannot tell which drug the record wrote first.
         if entry.formulation != Formulation::Single
-            && written_name_parts(&record.antibiotic, &self.vocab)
-                != written_name_parts(&entry.antibiotic, &self.vocab)
+            && written_name(&record.antibiotic) != written_name(&entry.antibiotic)
         {
             return Some((PublicMicOutcome::UnsupportedMeasurement, Some(mic.op)));
         }
@@ -911,46 +911,23 @@ fn canonical_antibiotic_key(raw: &str, vocab: &Vocabulary) -> String {
     }
 }
 
-/// One written part of an antibiotic name, as the name-order check compares it.
-#[derive(Debug, PartialEq)]
-enum NamePart {
-    /// A part that resolves to one drug: that drug's resolved name.
-    Drug(String),
-    /// A part that stands for several drugs, or a name that does not
-    /// resolve: its written text in lower case.
-    Word(String),
-}
-
-/// The parts `raw` writes, in its written order, which
-/// `canonical_antibiotic_key` sorts away.
+/// `raw` as the name-order check compares it: in ASCII lower case, with `_`
+/// read as a space, runs of ASCII white space joined, and none at either end
+/// or beside a `/`.
 ///
-/// A part that resolves to one drug compares by that drug, so a salt, an
-/// alias, or a misspelling equals the drug it names. A part that stands for
-/// several drugs, a one-word name or a hyphen pair, does not say which number
-/// of an `a/b` value belongs to which drug. It compares by its written word,
-/// so it equals only the same word: never the combination written out, the
-/// other hyphen order, or another word for the same drugs. A name that is not
-/// a resolved drug is one part: itself.
-fn written_name_parts(raw: &str, vocab: &Vocabulary) -> Vec<NamePart> {
-    let trimmed = raw.trim();
-    let res = drugs::resolve(trimmed, vocab);
-    if res.kind != NameKind::Drug || res.components.is_empty() {
-        return vec![NamePart::Word(trimmed.to_ascii_lowercase())];
-    }
-    let mut parts: Vec<(String, Vec<String>)> = Vec::new();
-    for c in res.components {
-        match parts.last_mut() {
-            Some((text, names)) if *text == c.text => names.push(c.canonical),
-            _ => parts.push((c.text, vec![c.canonical])),
-        }
-    }
-    parts
-        .into_iter()
-        .map(|(text, mut names)| match (names.pop(), names.is_empty()) {
-            (Some(name), true) => NamePart::Drug(name),
-            _ => NamePart::Word(text),
-        })
-        .collect()
+/// The check asks the vocabulary nothing. A vocabulary can give two written
+/// names one resolved name, and a resolved name does not say whether it is
+/// one drug or several, nor in which order an `a/b` value lists them. Two
+/// names that are equal here hold the same words in the same order, and
+/// `drugs::resolve` splits both into the same parts. Nothing else is
+/// folded, so a letter or a space outside ASCII makes another name.
+fn written_name(raw: &str) -> String {
+    raw.replace('_', " ")
+        .split('/')
+        .map(|part| part.split_ascii_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("/")
+        .to_ascii_lowercase()
 }
 
 fn non_empty(s: Option<&str>) -> Option<&str> {
@@ -2291,6 +2268,14 @@ mod tests {
     }
 
     fn synth_vocab(names: &[&str], folds: &[(&str, &str)]) -> Vocabulary {
+        synth_vocab_with_salts(names, folds, &[])
+    }
+
+    fn synth_vocab_with_salts(
+        names: &[&str],
+        folds: &[(&str, &str)],
+        salts: &[(&str, &str)],
+    ) -> Vocabulary {
         let dir = tempfile::tempdir().unwrap();
         let mut preferred = String::from("value\tpreferred_name\tclassification\n");
         for name in names {
@@ -2310,11 +2295,11 @@ mod tests {
         for file in ["drug_name_typo_folds.tsv", "ingredient_abbrev_folds.tsv"] {
             std::fs::write(dir.path().join(file), "observed\tcanonical\n").unwrap();
         }
-        std::fs::write(
-            dir.path().join("salt_base_ingredients.tsv"),
-            "ingredient_name\tsalt_base_ingredient\n",
-        )
-        .unwrap();
+        let mut salt_rows = String::from("ingredient_name\tsalt_base_ingredient\n");
+        for (salt, base) in salts {
+            salt_rows.push_str(&format!("{salt}\t{base}\n"));
+        }
+        std::fs::write(dir.path().join("salt_base_ingredients.tsv"), &salt_rows).unwrap();
         Vocabulary::load_sigdrug(dir.path()).unwrap()
     }
 
@@ -2707,15 +2692,8 @@ mod tests {
             assert_eq!(canonical_antibiotic_key(name, &vocab), key, "{name}");
         }
         assert_eq!(
-            written_name_parts("MadeUpTwo / MadeUpOne", &vocab),
-            [
-                NamePart::Drug("madeuptwo".into()),
-                NamePart::Drug("madeupone".into())
-            ]
-        );
-        assert_eq!(
-            written_name_parts("madeupduo", &vocab),
-            [NamePart::Word("madeupduo".into())]
+            written_name(" MadeUpTwo  / Made_Up  One "),
+            "madeuptwo/made up one"
         );
 
         let table_of = |row_name: &str, formulation: &str, s_le: &str, r_gt: &str| {
@@ -2850,11 +2828,7 @@ mod tests {
         ];
         for name in words {
             assert_eq!(canonical_antibiotic_key(name, &vocab), key, "{name}");
-            assert_eq!(
-                written_name_parts(name, &vocab),
-                [NamePart::Word(name.into())],
-                "{name}"
-            );
+            assert_eq!(written_name(name), name, "{name}");
         }
         let (s, r) = (Some(PublicMicOutcome::S), Some(PublicMicOutcome::R));
         let unsupported = Some(PublicMicOutcome::UnsupportedMeasurement);
@@ -2934,6 +2908,22 @@ mod tests {
             unsupported
         );
 
+        // A drug named twice side by side is compared place by place too.
+        let side_name = "madeupone/madeupone/madeuptwo";
+        let side = combo_table(&vocab, side_name, "first_component", "3", "7");
+        assert_eq!(combo_outcome(&side, &pair_key, side_name, "1"), s);
+        for name in [
+            "madeupone/madeuptwo",
+            "madeupone/madeupone/madeupone/madeuptwo",
+            twice_name,
+        ] {
+            assert_eq!(
+                combo_outcome(&side, &pair_key, name, "1"),
+                unsupported,
+                "{name}"
+            );
+        }
+
         // 3 drugs: of their 6 orders, only the row's own gets the call.
         let three_name = "madeupone/madeuptwo/madeupthree";
         let three_key = canonical_antibiotic_key(three_name, &vocab);
@@ -2966,6 +2956,126 @@ mod tests {
             combo_outcome(&raw, &raw_key, "madeuptwo/zq", "1/50"),
             unsupported
         );
+    }
+
+    #[test]
+    fn combination_rows_give_no_call_to_another_written_form_of_the_row_name() {
+        // Every species, drug name, vocabulary entry, and cut value in this test is made up.
+        let (s, r) = (Some(PublicMicOutcome::S), Some(PublicMicOutcome::R));
+        let unsupported = Some(PublicMicOutcome::UnsupportedMeasurement);
+
+        // `madeupzed` is no drug of this vocabulary, so the resolver keeps the
+        // fold target `madeupone-madeupzed` whole, as one name. Both hyphen
+        // orders and 2 one-word names resolve to it.
+        let whole = synth_vocab(
+            &["madeupone"],
+            &[
+                ("madeupone-madeupzed", "madeupone-madeupzed"),
+                ("madeupzed-madeupone", "madeupone-madeupzed"),
+                ("madeupduo", "madeupone-madeupzed"),
+                ("madeupoud", "madeupone-madeupzed"),
+            ],
+        );
+        let whole_key = "madeupone-madeupzed";
+        let whole_names = [
+            "madeupone-madeupzed",
+            "madeupzed-madeupone",
+            "madeupduo",
+            "madeupoud",
+        ];
+        for name in whole_names {
+            let res = drugs::resolve(name, &whole);
+            assert_eq!(res.kind, NameKind::Drug, "{name}");
+            assert_eq!(res.components.len(), 1, "{name}");
+            assert_eq!(canonical_antibiotic_key(name, &whole), whole_key, "{name}");
+        }
+        for row_name in whole_names {
+            let table = combo_table(&whole, row_name, "first_component", "3", "7");
+            for name in whole_names {
+                let same = name == row_name;
+                assert_eq!(
+                    combo_outcome(&table, whole_key, name, "1/50"),
+                    if same { s } else { unsupported },
+                    "{row_name} {name}"
+                );
+                assert_eq!(
+                    combo_outcome(&table, whole_key, name, "50/1"),
+                    if same { r } else { unsupported },
+                    "{row_name} {name}"
+                );
+            }
+            assert_eq!(
+                combo_outcome(&table, whole_key, &row_name.to_uppercase(), "50/1"),
+                r,
+                "{row_name}"
+            );
+        }
+
+        // Two hyphen orders that fold onto one known one-word name: the
+        // resolved name holds no `-` and no `/`, and it still names 2 drugs.
+        let word = synth_vocab(
+            &["madeupduo"],
+            &[
+                ("madeupone-madeuptwo", "madeupduo"),
+                ("madeuptwo-madeupone", "madeupduo"),
+            ],
+        );
+        let word_names = ["madeupone-madeuptwo", "madeuptwo-madeupone", "madeupduo"];
+        for name in word_names {
+            assert_eq!(canonical_antibiotic_key(name, &word), "madeupduo", "{name}");
+        }
+        for row_name in word_names {
+            let table = combo_table(&word, row_name, "first_component", "3", "7");
+            for name in word_names {
+                assert_eq!(
+                    combo_outcome(&table, "madeupduo", name, "50/1"),
+                    if name == row_name { r } else { unsupported },
+                    "{row_name} {name}"
+                );
+            }
+        }
+
+        // An alias, a salt, a space for the `/`, and a letter or a space
+        // outside ASCII each find the row's key, and each is another written
+        // name.
+        let forms = synth_vocab_with_salts(
+            &["madeupone", "madeuptwo"],
+            &[("madeupalias", "madeupone")],
+            &[("madeupone sodium", "madeupone")],
+        );
+        let row_name = "madeupone/madeuptwo";
+        let key = canonical_antibiotic_key(row_name, &forms);
+        let pair = combo_table(&forms, row_name, "first_component", "3", "7");
+        let single = combo_table(&forms, row_name, "single", "3", "7");
+        assert_eq!(
+            combo_outcome(&pair, &key, " MADEUPONE / MadeUpTwo ", "1/50"),
+            s
+        );
+        for name in [
+            "madeupalias/madeuptwo",
+            "madeupone sodium/madeuptwo",
+            "madeupone madeuptwo",
+            "madeup\u{e9}one/madeuptwo",
+            "madeupone\u{a0}/madeuptwo",
+        ] {
+            assert_eq!(canonical_antibiotic_key(name, &forms), key, "{name}");
+            assert_eq!(
+                combo_outcome(&pair, &key, name, "1/50"),
+                unsupported,
+                "{name}"
+            );
+            // A single row reads one number, so every name that finds it keeps its call.
+            assert_eq!(combo_outcome(&single, &key, name, "1"), s, "{name}");
+        }
+
+        // A row written with the salt calls a record written with the salt.
+        let salt_name = "madeupone sodium/madeuptwo";
+        let salt = combo_table(&forms, salt_name, "first_component", "3", "7");
+        assert_eq!(
+            combo_outcome(&salt, &key, "MadeUpOne_Sodium / madeuptwo", "1/50"),
+            s
+        );
+        assert_eq!(combo_outcome(&salt, &key, row_name, "1/50"), unsupported);
     }
 
     #[test]
