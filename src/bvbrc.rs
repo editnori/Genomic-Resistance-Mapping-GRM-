@@ -1202,6 +1202,9 @@ mod tests {
             methods: vec![],
             standards: vec![],
             n_records: 1,
+            public_mic_call: None,
+            public_mic_atu: None,
+            public_mic_status: None,
         })
         .unwrap();
         assert!(!phenotype.contains("collection"), "{phenotype}");
