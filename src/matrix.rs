@@ -434,28 +434,29 @@ enum SourceKind {
     Spss,
 }
 
-fn sniff_source_kind(path: &Path) -> Result<SourceKind> {
-    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+fn sniff_source_kind_with_file(path: &Path) -> Result<(SourceKind, File)> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut magic = [0u8; 8];
     let mut got = 0usize;
     while got < magic.len() {
-        let n = file
-            .read(&mut magic[got..])
-            .with_context(|| format!("read the header of {}", path.display()))?;
-        if n == 0 {
-            break;
+        match file.read_at(&mut magic[got..], got as u64) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("read the header of {}", path.display()));
+            }
         }
-        got += n;
     }
     ensure!(
         got == 8,
         "{} is truncated before 8-byte format magic (expected .kset, .grk, or .spss)",
         path.display()
     );
-    match &magic {
-        b"GRMKSET1" => Ok(SourceKind::V1),
-        m if m == MAGIC_GRKSET => Ok(SourceKind::Grk),
-        m if m == MAGIC_SPSS1 => Ok(SourceKind::Spss),
+    let kind = match &magic {
+        b"GRMKSET1" => SourceKind::V1,
+        m if m == MAGIC_GRKSET => SourceKind::Grk,
+        m if m == MAGIC_SPSS1 => SourceKind::Spss,
         m if m == MAGIC_KTAB => anyhow::bail!(
             "{}: counted .ktab (GRMKTB1) files are not accepted by grm matrix; convert to presence-only .grk or .kset first",
             path.display()
@@ -468,7 +469,58 @@ fn sniff_source_kind(path: &Path) -> Result<SourceKind> {
             "{}: unrecognized k-mer file format (expected presence-only .kset, .grk, or .spss)",
             path.display()
         ),
+    };
+    Ok((kind, file))
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MatrixGrkHookStage {
+    FnvDigest,
+    SketchFile,
+    SketchFileChecked,
+    MergeSources,
+    WritePartial,
+}
+
+#[cfg(test)]
+type MatrixGrkHookFn = Box<dyn FnMut(MatrixGrkHookStage)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_MATRIX_GRK_DECODE_HOOK: std::cell::RefCell<Option<MatrixGrkHookFn>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_after_matrix_grk_decode_hook(stage: MatrixGrkHookStage) {
+    AFTER_MATRIX_GRK_DECODE_HOOK.with(|slot| {
+        if let Some(f) = slot.borrow_mut().as_mut() {
+            f(stage);
+        }
+    });
+}
+
+#[cfg(test)]
+struct MatrixGrkHookGuard;
+
+#[cfg(test)]
+impl Drop for MatrixGrkHookGuard {
+    fn drop(&mut self) {
+        AFTER_MATRIX_GRK_DECODE_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
     }
+}
+
+#[cfg(test)]
+fn set_after_matrix_grk_decode_hook<F: FnMut(MatrixGrkHookStage) + 'static>(
+    hook: F,
+) -> MatrixGrkHookGuard {
+    AFTER_MATRIX_GRK_DECODE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    MatrixGrkHookGuard
 }
 
 struct ExpandedSpss {
@@ -529,6 +581,16 @@ impl KmerSource {
         }
     }
 
+    /// Re-verifies the on-disk digest slot and file length of any open `.grk`
+    /// reader after bucket decoding. In-memory `.spss` sources are already
+    /// post-decode verified during single-pass load before dropping the handle.
+    fn verify_digest_slot_and_len(&self) -> Result<()> {
+        match self {
+            Self::Gr(r) => r.verify_digest_slot_and_len(),
+            Self::V1(_) | Self::Spss(_) => Ok(()),
+        }
+    }
+
     fn fnv_digest(&self) -> Result<u64> {
         match self {
             Self::Spss(s) => Ok(s.fnv64_digest),
@@ -540,6 +602,11 @@ impl KmerSource {
                     self.read_bucket(b, &mut bytes, &mut values)?;
                     values.iter().for_each(|&v| h.u64(v));
                 }
+                #[cfg(test)]
+                if matches!(self, Self::Gr(_)) {
+                    run_after_matrix_grk_decode_hook(MatrixGrkHookStage::FnvDigest);
+                }
+                self.verify_digest_slot_and_len()?;
                 Ok(h.0)
             }
         }
@@ -550,16 +617,19 @@ impl KmerSource {
 /// presence-only `.kset` v1 (`GRMKSET1`), `.grk` (`GRMKGR1\0`), or `.spss`
 /// (`GRMSPS1\0`) file with `k in 5..=32`, returning `(k, sketch)`.
 ///
-/// Verifies full 32-byte SHA-256 digests on `.grk` and `.spss` inputs and
-/// refuses counted `.ktab`, positional `.prof.bin`, and `k > 32` files before
-/// payload decode.
+/// Verifies full 32-byte SHA-256 digests and post-decode digest-slot/length
+/// checks on `.grk` and `.spss` inputs and refuses counted `.ktab`, positional
+/// `.prof.bin`, and `k > 32` files before payload decode.
 pub fn sketch_file(path: &Path, s: usize) -> Result<(usize, Vec<u64>)> {
-    match sniff_source_kind(path)? {
+    let (kind, file) = sniff_source_kind_with_file(path)?;
+    match kind {
         SourceKind::V1 => {
+            drop(file);
             let r = KsetReader::open(path)?;
             Ok((r.k, r.sketch(s)?))
         }
         SourceKind::Grk => {
+            drop(file);
             let hdr = read_grk_header(path)?;
             ensure!(
                 (MIN_K..=MAX_K).contains(&hdr.k) && hdr.key_width == 8,
@@ -576,17 +646,22 @@ pub fn sketch_file(path: &Path, s: usize) -> Result<(usize, Vec<u64>)> {
                 r.k,
                 r.key_width
             );
-            Ok((r.k, r.sketch::<u64>(s)?))
+            let sketch = r.sketch::<u64>(s)?;
+            #[cfg(test)]
+            run_after_matrix_grk_decode_hook(MatrixGrkHookStage::SketchFile);
+            r.verify_digest_slot_and_len()?;
+            Ok((r.k, sketch))
         }
         SourceKind::Spss => {
-            let hdr = spss::read_spss_header(path)?;
-            ensure!(
-                (MIN_K..=MAX_K).contains(&hdr.k),
-                "{}: .spss has k={}; grm supports k in {MIN_K}..={MAX_K} only",
-                path.display(),
-                hdr.k
-            );
-            let (h, sketch) = spss::sketch_spss_u64(path, s)?;
+            let (h, sketch) = spss::sketch_spss_u64_from_file_checked(path, file, s, |hdr| {
+                ensure!(
+                    (MIN_K..=MAX_K).contains(&hdr.k),
+                    "{}: .spss has k={}; grm supports k in {MIN_K}..={MAX_K} only",
+                    path.display(),
+                    hdr.k
+                );
+                Ok(())
+            })?;
             Ok((h.k, sketch))
         }
     }
@@ -597,10 +672,11 @@ pub fn sketch_file(path: &Path, s: usize) -> Result<(usize, Vec<u64>)> {
 /// (`GRMKSET1`) file while enforcing `counted.json` expectations (`expected_k`,
 /// `expected_name`, and `expected_digest` FNV-1a64 hex).
 ///
-/// Refuses `k > 32`, `.ktab`, and `.prof.bin` before payload decode, verifies
-/// full 32-byte SHA-256 digests on `.grk`/`.spss`, checks `k` and header name
-/// (with the default `"sample"` hint) before full bucket digesting, and
-/// verifies FNV-1a64 against `expected_digest`.
+/// Refuses `k > 32`, `.ktab`, `.prof.bin`, `k != expected_k`, and header name
+/// mismatches (with the default `"sample"` hint) before full SHA-256 and
+/// payload decode, verifies full 32-byte SHA-256 digests and post-decode
+/// digest-slot/length integrity on `.grk`/`.spss`, and verifies FNV-1a64
+/// against `expected_digest`.
 pub(crate) fn sketch_file_checked(
     path: &Path,
     s: usize,
@@ -627,8 +703,10 @@ pub(crate) fn sketch_file_checked(
         );
         Ok(())
     };
-    match sniff_source_kind(path)? {
+    let (kind, file) = sniff_source_kind_with_file(path)?;
+    match kind {
         SourceKind::V1 => {
+            drop(file);
             let r = KsetReader::open(path)?;
             ensure!(
                 r.k == expected_k,
@@ -658,6 +736,7 @@ pub(crate) fn sketch_file_checked(
             Ok(sketch)
         }
         SourceKind::Grk => {
+            drop(file);
             let hdr = read_grk_header(path)?;
             ensure!(
                 (MIN_K..=MAX_K).contains(&hdr.k) && hdr.key_width == 8,
@@ -666,6 +745,13 @@ pub(crate) fn sketch_file_checked(
                 hdr.k,
                 hdr.key_width
             );
+            ensure!(
+                hdr.k == expected_k,
+                "{} holds {}-mers, not the counted {expected_k}-mers",
+                path.display(),
+                hdr.k
+            );
+            check_name(&hdr.name)?;
             let r = GrKsetReader::open_verified(path)?;
             ensure!(
                 (MIN_K..=MAX_K).contains(&r.k) && r.key_width == 8,
@@ -698,18 +784,34 @@ pub(crate) fn sketch_file_checked(
                     }
                 }
             }
+            #[cfg(test)]
+            run_after_matrix_grk_decode_hook(MatrixGrkHookStage::SketchFileChecked);
+            r.verify_digest_slot_and_len()?;
             check_digest(h.0)?;
             Ok(sketch)
         }
         SourceKind::Spss => {
-            let hdr = spss::read_spss_header(path)?;
+            let (h, sketch) = spss::sketch_spss_u64_from_file_checked(path, file, s, |hdr| {
+                ensure!(
+                    (MIN_K..=MAX_K).contains(&hdr.k),
+                    "{}: .spss has k={}; grm supports k in {MIN_K}..={MAX_K} only",
+                    path.display(),
+                    hdr.k
+                );
+                ensure!(
+                    hdr.k == expected_k,
+                    "{} holds {}-mers, not the counted {expected_k}-mers",
+                    path.display(),
+                    hdr.k
+                );
+                check_name(&hdr.name)
+            })?;
             ensure!(
-                (MIN_K..=MAX_K).contains(&hdr.k),
+                (MIN_K..=MAX_K).contains(&h.k),
                 "{}: .spss has k={}; grm supports k in {MIN_K}..={MAX_K} only",
                 path.display(),
-                hdr.k
+                h.k
             );
-            let (h, sketch) = spss::sketch_spss_u64(path, s)?;
             ensure!(
                 h.k == expected_k,
                 "{} holds {}-mers, not the counted {expected_k}-mers",
@@ -779,14 +881,25 @@ fn open_sources(
             "merging {n} ksets keeps one open per genome; raise the open-file limit (ulimit -n) above {n}, or {instead}"
         )
     };
-    let mut kinds = Vec::with_capacity(n);
+    enum PreparedSource {
+        V1,
+        Grk,
+        Spss(Option<File>),
+    }
+
+    let mut prepared = Vec::with_capacity(n);
     let mut spss_count = 0usize;
     let mut has_non_v1 = false;
     for p in kset_paths {
-        let kind = sniff_source_kind(p).map_err(|e| with_open_file_hint(e, open_hint))?;
-        match kind {
-            SourceKind::V1 => {}
+        let (kind, file) =
+            sniff_source_kind_with_file(p).map_err(|e| with_open_file_hint(e, open_hint))?;
+        let entry = match kind {
+            SourceKind::V1 => {
+                drop(file);
+                PreparedSource::V1
+            }
             SourceKind::Grk => {
+                drop(file);
                 has_non_v1 = true;
                 let hdr = read_grk_header(p).map_err(|e| with_open_file_hint(e, open_hint))?;
                 ensure!(
@@ -804,12 +917,13 @@ fn open_sources(
                         hdr.k
                     );
                 }
+                PreparedSource::Grk
             }
             SourceKind::Spss => {
                 has_non_v1 = true;
                 spss_count += 1;
-                let hdr =
-                    spss::read_spss_header(p).map_err(|e| with_open_file_hint(e, open_hint))?;
+                let hdr = spss::read_spss_header_from_file(p, &file)
+                    .map_err(|e| with_open_file_hint(e, open_hint))?;
                 ensure!(
                     (MIN_K..=MAX_K).contains(&hdr.k),
                     "{}: .spss has k={}; grm matrix supports k in {MIN_K}..={MAX_K} only",
@@ -824,19 +938,27 @@ fn open_sources(
                         hdr.k
                     );
                 }
+                // Retain the open handle only up to SPSS_DIRECT_LIMIT so an
+                // oversized .spss cohort fails cleanly without holding excess FDs.
+                let kept = if spss_count <= SPSS_DIRECT_LIMIT {
+                    Some(file)
+                } else {
+                    None
+                };
+                PreparedSource::Spss(kept)
             }
-        }
-        kinds.push(kind);
+        };
+        prepared.push(entry);
     }
     ensure!(
         spss_count <= SPSS_DIRECT_LIMIT,
         "merging {spss_count} .spss archives at once exceeds the {SPSS_DIRECT_LIMIT}-archive direct memory limit; use grm matrix --column-blocks 64 (or write_partial / build_from_partials with at most {SPSS_DIRECT_LIMIT} .spss archives per block)"
     );
 
-    let open_one = |(p, kind): (&PathBuf, &SourceKind)| -> Result<KmerSource> {
-        let res = match kind {
-            SourceKind::V1 => KsetReader::open(p).map(KmerSource::V1),
-            SourceKind::Grk => GrKsetReader::open_verified(p).and_then(|r| {
+    let open_one = |(p, entry): (&PathBuf, PreparedSource)| -> Result<KmerSource> {
+        let res = match entry {
+            PreparedSource::V1 => KsetReader::open(p).map(KmerSource::V1),
+            PreparedSource::Grk => GrKsetReader::open_verified(p).and_then(|r| {
                 ensure!(
                     (MIN_K..=MAX_K).contains(&r.k) && r.key_width == 8,
                     "{}: .grk has k={} (key_width={}); grm matrix supports k in {MIN_K}..={MAX_K} with 8-byte keys only",
@@ -846,15 +968,21 @@ fn open_sources(
                 );
                 Ok(KmerSource::Gr(r))
             }),
-            SourceKind::Spss => spss::expand_spss_buckets::<u64>(p).map(|(header, buckets)| {
-                KmerSource::Spss(ExpandedSpss {
-                    k: header.k,
-                    name: header.name,
-                    modality: header.modality,
-                    fnv64_digest: header.fnv64_digest,
-                    buckets,
+            PreparedSource::Spss(file) => {
+                let expanded = match file {
+                    Some(f) => spss::expand_spss_buckets_from_file::<u64>(p, f),
+                    None => spss::expand_spss_buckets::<u64>(p),
+                };
+                expanded.map(|(header, buckets)| {
+                    KmerSource::Spss(ExpandedSpss {
+                        k: header.k,
+                        name: header.name,
+                        modality: header.modality,
+                        fnv64_digest: header.fnv64_digest,
+                        buckets,
+                    })
                 })
-            }),
+            }
         };
         res.map_err(|e| with_open_file_hint(e, open_hint))
     };
@@ -862,13 +990,13 @@ fn open_sources(
     let sources: Vec<KmerSource> = if has_non_v1 {
         kset_paths
             .par_iter()
-            .zip(kinds.par_iter())
+            .zip(prepared.into_par_iter())
             .map(open_one)
             .collect::<Result<_>>()?
     } else {
         kset_paths
             .iter()
-            .zip(kinds.iter())
+            .zip(prepared)
             .map(open_one)
             .collect::<Result<_>>()?
     };
@@ -980,9 +1108,17 @@ fn merge_sources(
         keep: Keep::new(n, min_support),
     };
     let genomes = sources.iter().map(|r| r.name().to_string()).collect();
-    assemble(k, genomes, min_support, threads_chunk, |b| {
+    let matrix = assemble(k, genomes, min_support, threads_chunk, |b| {
         merge_bucket(&plan, sources, b)
-    })
+    })?;
+    #[cfg(test)]
+    if sources.iter().any(|s| matches!(s, KmerSource::Gr(_))) {
+        run_after_matrix_grk_decode_hook(MatrixGrkHookStage::MergeSources);
+    }
+    for src in sources {
+        src.verify_digest_slot_and_len()?;
+    }
+    Ok(matrix)
 }
 
 /// Folds every bucket's patterns, in bucket order, into one matrix whose
@@ -1755,6 +1891,13 @@ fn write_partial_with_k(
             kmers += count;
             full_rows += full;
         }
+    }
+    #[cfg(test)]
+    if readers.iter().any(|s| matches!(s, KmerSource::Gr(_))) {
+        run_after_matrix_grk_decode_hook(MatrixGrkHookStage::WritePartial);
+    }
+    for src in &readers {
+        src.verify_digest_slot_and_len()?;
     }
     offsets[BUCKETS] = written;
     let mut file = w.into_inner()?;
@@ -5149,5 +5292,588 @@ mod tests {
             setup_peak as f64 / 1024.0,
             peak_rss_kib() as f64 / 1024.0
         );
+    }
+
+    fn xor_byte_in_place(path: &Path, offset: u64, mask: u8) {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let mut b = [0u8; 1];
+        f.read_exact_at(&mut b, offset).unwrap();
+        b[0] ^= mask;
+        f.write_all_at(&b, offset).unwrap();
+        f.sync_data().unwrap();
+    }
+
+    fn append_zero_byte(path: &Path) {
+        let mut f = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(&[0x00]).unwrap();
+        f.sync_data().unwrap();
+    }
+
+    fn shrink_by_one_byte(path: &Path, orig_len: u64) {
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_len(orig_len - 1).unwrap();
+        f.sync_data().unwrap();
+    }
+
+    #[test]
+    fn grk_post_decode_toctou_rejected_across_all_five_read_sites() {
+        use crate::bvbrc::fasta_path;
+        use crate::kcount::format::convert_to_gr;
+        use crate::layout::Layout;
+        use crate::species;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering as AtomicOrdering},
+        };
+
+        #[derive(Clone, Copy)]
+        enum MutKind {
+            Xor(u64),
+            Append,
+            Shrink,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = Layout::new(dir.path().join("base"));
+        std::fs::create_dir_all(base.fasta_dir()).unwrap();
+        std::fs::create_dir_all(base.species_dir("synth")).unwrap();
+
+        let mut rng = ChaCha8Rng::seed_from_u64(223_101);
+        let core: String = (0..300)
+            .map(|_| b"ACGT"[rng.random_range(0..4)] as char)
+            .collect();
+        let ids = ["g000", "g001"];
+        for id in ids {
+            let uniq: String = (0..200)
+                .map(|_| b"ACGT"[rng.random_range(0..4)] as char)
+                .collect();
+            std::fs::write(
+                fasta_path(&base.fasta_dir(), id),
+                format!(">c\n{core}N{uniq}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            base.species_dir("synth").join("genomes.txt"),
+            ids.join("\n"),
+        )
+        .unwrap();
+        let counted = species::count(&base, "synth", 31, None).unwrap();
+        let digests: Vec<String> = counted
+            .genomes
+            .iter()
+            .map(|g| g.kset_digest.clone().unwrap())
+            .collect();
+
+        let grk0_src = dir.path().join("g000.grk");
+        let grk1_src = dir.path().join("g001.grk");
+        convert_to_gr(
+            &base.kset_dir("synth").join("g000.kset"),
+            &grk0_src,
+            "g000",
+            Some(InputModality::Assembly),
+        )
+        .unwrap();
+        convert_to_gr(
+            &base.kset_dir("synth").join("g001.kset"),
+            &grk1_src,
+            "g001",
+            Some(InputModality::Assembly),
+        )
+        .unwrap();
+        let raw0 = std::fs::read(&grk0_src).unwrap();
+        let raw1 = std::fs::read(&grk1_src).unwrap();
+        let orig_len = raw0.len() as u64;
+
+        let apply_mut = move |path: &Path, kind: MutKind| match kind {
+            MutKind::Xor(off) => xor_byte_in_place(path, off, 0x01),
+            MutKind::Append => append_zero_byte(path),
+            MutKind::Shrink => shrink_by_one_byte(path, orig_len),
+        };
+
+        let make_layout = |sub: &str| -> (Layout, PathBuf, PathBuf) {
+            let lay = Layout::new(dir.path().join(sub));
+            std::fs::create_dir_all(lay.kset_dir("synth")).unwrap();
+            for name in ["genomes.txt", "counted.json"] {
+                std::fs::copy(
+                    base.species_dir("synth").join(name),
+                    lay.species_dir("synth").join(name),
+                )
+                .unwrap();
+            }
+            let p0 = lay.kset_dir("synth").join("g000.grk");
+            let p1 = lay.kset_dir("synth").join("g001.grk");
+            std::fs::write(&p0, &raw0).unwrap();
+            std::fs::write(&p1, &raw1).unwrap();
+            (lay, p0, p1)
+        };
+
+        let cols = vec![
+            Column {
+                name: "g000".to_string(),
+                kset_digest: digests[0].clone(),
+            },
+            Column {
+                name: "g001".to_string(),
+                kset_digest: digests[1].clone(),
+            },
+        ];
+
+        // Single-thread Rayon pool ensures par_iter work executes on the hook thread.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+
+        pool.install(|| {
+            let cases = [
+                ("slot40", "digest slot", MutKind::Xor(40)),
+                ("slot71", "digest slot", MutKind::Xor(71)),
+                ("append", "file length changed", MutKind::Append),
+                ("shrink", "file length changed", MutKind::Shrink),
+            ];
+
+            for (label, want_err, kind) in cases {
+                // Site 1: KmerSource::fnv_digest via build_checked and write_partial_for_k.
+                {
+                    let (_, p0, p1) = make_layout(&format!("fnv_build_{label}"));
+                    let ran = Arc::new(AtomicBool::new(false));
+                    let ran_h = Arc::clone(&ran);
+                    let target = p0.clone();
+                    let err = {
+                        let _g = set_after_matrix_grk_decode_hook(move |stage| {
+                            if stage == MatrixGrkHookStage::FnvDigest
+                                && !ran_h.swap(true, AtomicOrdering::SeqCst)
+                            {
+                                apply_mut(&target, kind);
+                            }
+                        });
+                        build_checked(&[p0, p1], &cols, 31, 1, 2).err().unwrap()
+                    };
+                    assert!(ran.load(AtomicOrdering::SeqCst));
+                    assert!(
+                        format!("{err:#}").contains(want_err),
+                        "fnv build_checked {label}: {err:#}"
+                    );
+                }
+                {
+                    let (lay, p0, p1) = make_layout(&format!("fnv_partial_{label}"));
+                    let out = lay.species_dir("synth").join("part.bin");
+                    let ran = Arc::new(AtomicBool::new(false));
+                    let ran_h = Arc::clone(&ran);
+                    let target = p0.clone();
+                    let err = {
+                        let _g = set_after_matrix_grk_decode_hook(move |stage| {
+                            if stage == MatrixGrkHookStage::FnvDigest
+                                && !ran_h.swap(true, AtomicOrdering::SeqCst)
+                            {
+                                apply_mut(&target, kind);
+                            }
+                        });
+                        write_partial_for_k(&[p0, p1], &cols, 31, 0, &out, 2, 0).unwrap_err()
+                    };
+                    assert!(ran.load(AtomicOrdering::SeqCst));
+                    assert!(
+                        format!("{err:#}").contains(want_err),
+                        "fnv write_partial {label}: {err:#}"
+                    );
+                    assert!(!out.exists());
+                    assert!(!receipt_path(&out).exists());
+                }
+
+                // Site 2: sketch_file at s == 0 and s == 16.
+                for s in [0usize, 16] {
+                    let (_, p0, _) = make_layout(&format!("sketch_{s}_{label}"));
+                    let ran = Arc::new(AtomicBool::new(false));
+                    let ran_h = Arc::clone(&ran);
+                    let target = p0.clone();
+                    let err = {
+                        let _g = set_after_matrix_grk_decode_hook(move |stage| {
+                            if stage == MatrixGrkHookStage::SketchFile
+                                && !ran_h.swap(true, AtomicOrdering::SeqCst)
+                            {
+                                apply_mut(&target, kind);
+                            }
+                        });
+                        sketch_file(&p0, s).unwrap_err()
+                    };
+                    assert!(ran.load(AtomicOrdering::SeqCst));
+                    assert!(
+                        format!("{err:#}").contains(want_err),
+                        "sketch_file s={s} {label}: {err:#}"
+                    );
+                }
+
+                // Site 3: sketch_file_checked directly and via species::structure.
+                {
+                    let (_, p0, _) = make_layout(&format!("sketch_checked_{label}"));
+                    let ran = Arc::new(AtomicBool::new(false));
+                    let ran_h = Arc::clone(&ran);
+                    let target = p0.clone();
+                    let err = {
+                        let _g = set_after_matrix_grk_decode_hook(move |stage| {
+                            if stage == MatrixGrkHookStage::SketchFileChecked
+                                && !ran_h.swap(true, AtomicOrdering::SeqCst)
+                            {
+                                apply_mut(&target, kind);
+                            }
+                        });
+                        sketch_file_checked(&p0, 16, 31, "g000", &digests[0]).unwrap_err()
+                    };
+                    assert!(ran.load(AtomicOrdering::SeqCst));
+                    assert!(
+                        format!("{err:#}").contains(want_err),
+                        "sketch_file_checked {label}: {err:#}"
+                    );
+                }
+                {
+                    let (lay, p0, _) = make_layout(&format!("structure_{label}"));
+                    let ran = Arc::new(AtomicBool::new(false));
+                    let ran_h = Arc::clone(&ran);
+                    let target = p0.clone();
+                    let err = {
+                        let _g = set_after_matrix_grk_decode_hook(move |stage| {
+                            if stage == MatrixGrkHookStage::SketchFileChecked
+                                && !ran_h.swap(true, AtomicOrdering::SeqCst)
+                            {
+                                apply_mut(&target, kind);
+                            }
+                        });
+                        species::structure(&lay, "synth").unwrap_err()
+                    };
+                    assert!(ran.load(AtomicOrdering::SeqCst));
+                    assert!(
+                        format!("{err:#}").contains(want_err),
+                        "species::structure {label}: {err:#}"
+                    );
+                    assert!(!lay.species_dir("synth").join("structure.json").exists());
+                }
+
+                // Site 4: merge_sources via direct matrix::build and species::build_matrix.
+                {
+                    let (_, p0, p1) = make_layout(&format!("merge_direct_{label}"));
+                    let ran = Arc::new(AtomicBool::new(false));
+                    let ran_h = Arc::clone(&ran);
+                    let target = p0.clone();
+                    let err = {
+                        let _g = set_after_matrix_grk_decode_hook(move |stage| {
+                            if stage == MatrixGrkHookStage::MergeSources
+                                && !ran_h.swap(true, AtomicOrdering::SeqCst)
+                            {
+                                apply_mut(&target, kind);
+                            }
+                        });
+                        build(&[p0, p1], 1, 2).err().unwrap()
+                    };
+                    assert!(ran.load(AtomicOrdering::SeqCst));
+                    assert!(
+                        format!("{err:#}").contains(want_err),
+                        "merge_sources direct {label}: {err:#}"
+                    );
+                }
+                {
+                    let (lay, p0, _) = make_layout(&format!("merge_species_{label}"));
+                    let ran = Arc::new(AtomicBool::new(false));
+                    let ran_h = Arc::clone(&ran);
+                    let target = p0.clone();
+                    let err = {
+                        let _g = set_after_matrix_grk_decode_hook(move |stage| {
+                            if stage == MatrixGrkHookStage::MergeSources
+                                && !ran_h.swap(true, AtomicOrdering::SeqCst)
+                            {
+                                apply_mut(&target, kind);
+                            }
+                        });
+                        species::build_matrix(&lay, "synth", 1, None).err().unwrap()
+                    };
+                    assert!(ran.load(AtomicOrdering::SeqCst));
+                    assert!(
+                        format!("{err:#}").contains(want_err),
+                        "merge_sources species::build_matrix {label}: {err:#}"
+                    );
+                    assert!(!lay.matrix_dir("synth").join("matrix.json").exists());
+                }
+
+                // Site 5: write_partial_with_k directly and via species::build_matrix(Some(64)).
+                {
+                    let (lay, p0, p1) = make_layout(&format!("partial_direct_{label}"));
+                    let out = lay.species_dir("synth").join("block0.partbin");
+                    let ran = Arc::new(AtomicBool::new(false));
+                    let ran_h = Arc::clone(&ran);
+                    let target = p0.clone();
+                    let err = {
+                        let _g = set_after_matrix_grk_decode_hook(move |stage| {
+                            if stage == MatrixGrkHookStage::WritePartial
+                                && !ran_h.swap(true, AtomicOrdering::SeqCst)
+                            {
+                                apply_mut(&target, kind);
+                            }
+                        });
+                        write_partial_for_k(&[p0, p1], &cols, 31, 0, &out, 2, 0).unwrap_err()
+                    };
+                    assert!(ran.load(AtomicOrdering::SeqCst));
+                    assert!(
+                        format!("{err:#}").contains(want_err),
+                        "write_partial_with_k direct {label}: {err:#}"
+                    );
+                    assert!(!out.exists());
+                    assert!(!with_suffix(&out, ".part").exists());
+                    assert!(!receipt_path(&out).exists());
+                }
+                {
+                    let (lay, p0, _) = make_layout(&format!("partial_species_{label}"));
+                    let ran = Arc::new(AtomicBool::new(false));
+                    let ran_h = Arc::clone(&ran);
+                    let target = p0.clone();
+                    let err = {
+                        let _g = set_after_matrix_grk_decode_hook(move |stage| {
+                            if stage == MatrixGrkHookStage::WritePartial
+                                && !ran_h.swap(true, AtomicOrdering::SeqCst)
+                            {
+                                apply_mut(&target, kind);
+                            }
+                        });
+                        species::build_matrix(&lay, "synth", 1, Some(64))
+                            .err()
+                            .unwrap()
+                    };
+                    assert!(ran.load(AtomicOrdering::SeqCst));
+                    assert!(
+                        format!("{err:#}").contains(want_err),
+                        "write_partial_with_k species::build_matrix {label}: {err:#}"
+                    );
+                    assert!(!lay.matrix_dir("synth").join("matrix.json").exists());
+                    assert!(!lay.partials_dir("synth").exists());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn spss_toctou_rejected_across_matrix_and_structure() {
+        use crate::bvbrc::fasta_path;
+        use crate::kcount::spss::{
+            archive_from_table, set_after_spss_decode_hook, set_after_spss_open_hook,
+            set_during_spss_decode_hook,
+        };
+        use crate::layout::Layout;
+        use crate::species;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering as AtomicOrdering},
+        };
+
+        #[derive(Clone, Copy)]
+        enum SpssMut {
+            PostOpenSlot(u64),
+            PostDecodeSlot(u64),
+            MidDecodeChunk1,
+            PostDecodeAppend,
+            PostDecodeShrink,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = Layout::new(dir.path().join("base"));
+        std::fs::create_dir_all(base.fasta_dir()).unwrap();
+        std::fs::create_dir_all(base.species_dir("synth")).unwrap();
+
+        let mut rng = ChaCha8Rng::seed_from_u64(223_202);
+        let core: String = (0..250)
+            .map(|_| b"ACGT"[rng.random_range(0..4)] as char)
+            .collect();
+        // g000 has a >64 KiB packed body so mid-decode chunk-1 refill fires.
+        let big_tail: String = (0..280_000)
+            .map(|_| b"ACGT"[rng.random_range(0..4)] as char)
+            .collect();
+        let small_tail: String = (0..250)
+            .map(|_| b"ACGT"[rng.random_range(0..4)] as char)
+            .collect();
+        std::fs::write(
+            fasta_path(&base.fasta_dir(), "g000"),
+            format!(">c\n{core}N{big_tail}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            fasta_path(&base.fasta_dir(), "g001"),
+            format!(">c\n{core}N{small_tail}\n"),
+        )
+        .unwrap();
+        std::fs::write(base.species_dir("synth").join("genomes.txt"), "g000\ng001").unwrap();
+        let counted = species::count(&base, "synth", 31, None).unwrap();
+        let digests: Vec<String> = counted
+            .genomes
+            .iter()
+            .map(|g| g.kset_digest.clone().unwrap())
+            .collect();
+
+        let spss0_src = dir.path().join("g000.spss");
+        let spss1_src = dir.path().join("g001.spss");
+        archive_from_table(
+            &base.kset_dir("synth").join("g000.kset"),
+            &spss0_src,
+            "g000",
+            Some(InputModality::Assembly),
+            false,
+        )
+        .unwrap();
+        archive_from_table(
+            &base.kset_dir("synth").join("g001.kset"),
+            &spss1_src,
+            "g001",
+            Some(InputModality::Assembly),
+            false,
+        )
+        .unwrap();
+        let raw0 = std::fs::read(&spss0_src).unwrap();
+        let raw1 = std::fs::read(&spss1_src).unwrap();
+        let orig_len0 = raw0.len() as u64;
+        let name_len0 = u32::from_le_bytes(raw0[12..16].try_into().unwrap()) as usize;
+        let len_off0 = 80 + name_len0;
+        let lengths_byte_len0 =
+            u64::from_le_bytes(raw0[len_off0..len_off0 + 8].try_into().unwrap());
+        let packed_off0 = (len_off0 as u64) + 8 + lengths_byte_len0;
+        assert!(
+            orig_len0 - packed_off0 > 65_536 + 1024,
+            "expected multi-chunk .spss packed body > 66 KiB"
+        );
+        let chunk1_target = packed_off0 + 65_536 + 100;
+
+        let make_layout = |sub: &str| -> (Layout, PathBuf, PathBuf) {
+            let lay = Layout::new(dir.path().join(sub));
+            std::fs::create_dir_all(lay.kset_dir("synth")).unwrap();
+            for name in ["genomes.txt", "counted.json"] {
+                std::fs::copy(
+                    base.species_dir("synth").join(name),
+                    lay.species_dir("synth").join(name),
+                )
+                .unwrap();
+            }
+            let p0 = lay.kset_dir("synth").join("g000.spss");
+            let p1 = lay.kset_dir("synth").join("g001.spss");
+            std::fs::write(&p0, &raw0).unwrap();
+            std::fs::write(&p1, &raw1).unwrap();
+            (lay, p0, p1)
+        };
+
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+
+        pool.install(|| {
+            let cases = [
+                ("open_slot48", "digest slot", SpssMut::PostOpenSlot(48)),
+                ("dec_slot79", "digest slot", SpssMut::PostDecodeSlot(79)),
+                ("mid_chunk1", "SHA-256", SpssMut::MidDecodeChunk1),
+                (
+                    "dec_append",
+                    "file length changed",
+                    SpssMut::PostDecodeAppend,
+                ),
+                (
+                    "dec_shrink",
+                    "file length changed",
+                    SpssMut::PostDecodeShrink,
+                ),
+            ];
+
+            for (label, want_err, kind) in cases {
+                let run_with_hook = |target: PathBuf, op: &mut dyn FnMut() -> Result<()>| {
+                    let ran = Arc::new(AtomicBool::new(false));
+                    let ran_h = Arc::clone(&ran);
+                    let err = match kind {
+                        SpssMut::PostOpenSlot(off) => {
+                            let _g = set_after_spss_open_hook(move |path| {
+                                if path == target && !ran_h.swap(true, AtomicOrdering::SeqCst) {
+                                    xor_byte_in_place(path, off, 0x01);
+                                }
+                            });
+                            op().unwrap_err()
+                        }
+                        SpssMut::PostDecodeSlot(off) => {
+                            let _g = set_after_spss_decode_hook(move |path| {
+                                if path == target && !ran_h.swap(true, AtomicOrdering::SeqCst) {
+                                    xor_byte_in_place(path, off, 0x01);
+                                }
+                            });
+                            op().unwrap_err()
+                        }
+                        SpssMut::MidDecodeChunk1 => {
+                            let _g = set_during_spss_decode_hook(move |path, refill_idx| {
+                                if path == target
+                                    && refill_idx == 1
+                                    && !ran_h.swap(true, AtomicOrdering::SeqCst)
+                                {
+                                    xor_byte_in_place(path, chunk1_target, 0x01);
+                                }
+                            });
+                            op().unwrap_err()
+                        }
+                        SpssMut::PostDecodeAppend => {
+                            let _g = set_after_spss_decode_hook(move |path| {
+                                if path == target && !ran_h.swap(true, AtomicOrdering::SeqCst) {
+                                    append_zero_byte(path);
+                                }
+                            });
+                            op().unwrap_err()
+                        }
+                        SpssMut::PostDecodeShrink => {
+                            let _g = set_after_spss_decode_hook(move |path| {
+                                if path == target && !ran_h.swap(true, AtomicOrdering::SeqCst) {
+                                    shrink_by_one_byte(path, orig_len0);
+                                }
+                            });
+                            op().unwrap_err()
+                        }
+                    };
+                    assert!(
+                        ran.load(AtomicOrdering::SeqCst),
+                        "hook did not fire for {label}"
+                    );
+                    assert!(
+                        format!("{err:#}").contains(want_err),
+                        "{label}: expected {want_err:?}, got {err:#}"
+                    );
+                };
+
+                // 1) sketch_file at s == 0 and s == 16.
+                for s in [0usize, 16] {
+                    let (_, p0, _) = make_layout(&format!("spss_sketch_{s}_{label}"));
+                    run_with_hook(p0.clone(), &mut || sketch_file(&p0, s).map(|_| ()));
+                }
+
+                // 2) sketch_file_checked directly and via species::structure.
+                {
+                    let (_, p0, _) = make_layout(&format!("spss_checked_{label}"));
+                    run_with_hook(p0.clone(), &mut || {
+                        sketch_file_checked(&p0, 16, 31, "g000", &digests[0]).map(|_| ())
+                    });
+                }
+                {
+                    let (lay, p0, _) = make_layout(&format!("spss_struct_{label}"));
+                    run_with_hook(p0, &mut || species::structure(&lay, "synth").map(|_| ()));
+                    assert!(!lay.species_dir("synth").join("structure.json").exists());
+                }
+
+                // 3) matrix::build (merge_sources) and species::build_matrix (direct & blocks).
+                {
+                    let (_, p0, p1) = make_layout(&format!("spss_build_{label}"));
+                    let paths = vec![p0.clone(), p1];
+                    run_with_hook(p0, &mut || build(&paths, 1, 2).map(|_| ()));
+                }
+                for blocks in [None, Some(64)] {
+                    let (lay, p0, _) = make_layout(&format!("spss_mx_{blocks:?}_{label}"));
+                    run_with_hook(p0, &mut || {
+                        species::build_matrix(&lay, "synth", 1, blocks).map(|_| ())
+                    });
+                    assert!(!lay.matrix_dir("synth").join("matrix.json").exists());
+                    assert!(!lay.partials_dir("synth").exists());
+                }
+            }
+        });
     }
 }

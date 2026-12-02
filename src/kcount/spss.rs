@@ -956,22 +956,19 @@ struct OpenSpssStream {
     file_sha: Sha256Context,
 }
 
-fn open_spss_stream_from_file(
+fn open_spss_stream_with_header_check<F>(
     path: &Path,
     file: File,
-    max_k: Option<usize>,
-) -> Result<OpenSpssStream> {
+    check_header: F,
+) -> Result<OpenSpssStream>
+where
+    F: FnOnce(&SpssHeader) -> Result<()>,
+{
     let file_len = file.metadata()?.len();
     let mut file_sha = Sha256Context::new(&SHA256);
     let layout = parse_spss_header_and_layout(path, &file, file_len, Some(&mut file_sha))?;
 
-    if let Some(limit) = max_k {
-        ensure!(
-            layout.header.k <= limit,
-            "cannot expand k={} into GRMKSET1 (max k is {limit}); use --format grk or --format ktab",
-            layout.header.k
-        );
-    }
+    check_header(&layout.header)?;
 
     let mut len_bytes = alloc_zeroed_checked(layout.lengths_byte_len, "GRMSPS1 lengths")?;
     if !len_bytes.is_empty() {
@@ -1023,6 +1020,23 @@ fn open_spss_stream_from_file(
         packed_off: layout.packed_off,
         packed_len: layout.packed_len,
         file_sha,
+    })
+}
+
+fn open_spss_stream_from_file(
+    path: &Path,
+    file: File,
+    max_k: Option<usize>,
+) -> Result<OpenSpssStream> {
+    open_spss_stream_with_header_check(path, file, |hdr| {
+        if let Some(limit) = max_k {
+            ensure!(
+                hdr.k <= limit,
+                "cannot expand k={} into GRMKSET1 (max k is {limit}); use --format grk or --format ktab",
+                hdr.k
+            );
+        }
+        Ok(())
     })
 }
 
@@ -1175,41 +1189,62 @@ fn expand_spss_buckets_from_stream<K: KmerKey>(
     Ok((header, buckets))
 }
 
-/// Expands a verified `spss-archive` (`GRMSPS1\0`) into 1,024 sorted, strictly
-/// unique mixed-key buckets, streaming packed bases in fixed 64 KiB chunks,
-/// rejecting immediate consecutive/in-bucket duplicates during decoding, and
-/// guarding every bucket growth with fallible `try_reserve`.
-pub fn expand_spss_buckets<K: KmerKey>(path: &Path) -> Result<(SpssHeader, Vec<Vec<K>>)> {
-    let preview = read_spss_header(path)?;
-    let want_width = if preview.k <= MAX_K_U64 { 8 } else { 16 };
-    ensure!(
-        K::WIDTH_BYTES >= want_width,
-        "{}: cannot decode SPSS k={} into {}-byte key",
-        path.display(),
-        preview.k,
-        K::WIDTH_BYTES
-    );
-    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let stream = open_spss_stream_from_file(path, file, None)?;
+/// Expands an already-open `spss-archive` (`GRMSPS1\0`) into 1,024 sorted,
+/// strictly unique mixed-key buckets on that single handle, checking key width
+/// before reading simplitig lengths or hashing/decoding the packed payload.
+pub(crate) fn expand_spss_buckets_from_file<K: KmerKey>(
+    path: &Path,
+    file: File,
+) -> Result<(SpssHeader, Vec<Vec<K>>)> {
+    let stream = open_spss_stream_with_header_check(path, file, |hdr| {
+        let want_width = if hdr.k <= MAX_K_U64 { 8 } else { 16 };
+        ensure!(
+            K::WIDTH_BYTES >= want_width,
+            "{}: cannot decode SPSS k={} into {}-byte key",
+            path.display(),
+            hdr.k,
+            K::WIDTH_BYTES
+        );
+        Ok(())
+    })?;
     expand_spss_buckets_from_stream::<K>(path, stream)
 }
 
+/// Expands a verified `spss-archive` (`GRMSPS1\0`) into 1,024 sorted, strictly
+/// unique mixed-key buckets in a single open and single streaming SHA-256 pass,
+/// checking key width before payload decode, rejecting duplicates, and
+/// re-checking the digest slot and file length post-decode.
+pub fn expand_spss_buckets<K: KmerKey>(path: &Path) -> Result<(SpssHeader, Vec<Vec<K>>)> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    expand_spss_buckets_from_file::<K>(path, file)
+}
+
 /// Computes the ascending bottom-`s` MinHash sketch of mixed `u64` k-mers from
-/// a verified `spss-archive` (`GRMSPS1\0`) with `k <= 32`.
-///
-/// Refuses `k > 32` before SHA-256 verification or payload decode, then
-/// expands and verifies the full archive (SHA-256, global strict uniqueness,
-/// `n_kmers`, and `header.fnv64_digest`) via [`expand_spss_buckets`] and
-/// extracts the first `s` keys in ascending bucket order.
-pub fn sketch_spss_u64(path: &Path, s: usize) -> Result<(SpssHeader, Vec<u64>)> {
-    let preview = read_spss_header(path)?;
-    ensure!(
-        preview.k <= MAX_K_U64,
-        "{}: cannot sketch SPSS k={} into u64 keys (max k is {MAX_K_U64})",
-        path.display(),
-        preview.k
-    );
-    let (header, buckets) = expand_spss_buckets::<u64>(path)?;
+/// an already-open `spss-archive` (`GRMSPS1\0`) with `k <= 32`, invoking
+/// `check_header` before reading simplitig lengths or hashing/decoding the
+/// packed body, then running full single-pass SHA-256, post-decode digest-slot
+/// and length verification, uniqueness, `n_kmers`, and `fnv64_digest` checks
+/// even when `s == 0`.
+pub(crate) fn sketch_spss_u64_from_file_checked<F>(
+    path: &Path,
+    file: File,
+    s: usize,
+    check_header: F,
+) -> Result<(SpssHeader, Vec<u64>)>
+where
+    F: FnOnce(&SpssHeader) -> Result<()>,
+{
+    let stream = open_spss_stream_with_header_check(path, file, |hdr| {
+        check_header(hdr)?;
+        ensure!(
+            hdr.k <= MAX_K_U64,
+            "{}: cannot sketch SPSS k={} into u64 keys (max k is {MAX_K_U64})",
+            path.display(),
+            hdr.k
+        );
+        Ok(())
+    })?;
+    let (header, buckets) = expand_spss_buckets_from_stream::<u64>(path, stream)?;
     let cap = s.min(usize::try_from(header.n_kmers).unwrap_or(usize::MAX));
     let mut out = Vec::new();
     out.try_reserve_exact(cap)
@@ -1223,6 +1258,19 @@ pub fn sketch_spss_u64(path: &Path, s: usize) -> Result<(SpssHeader, Vec<u64>)> 
         out.extend_from_slice(&bucket[..take]);
     }
     Ok((header, out))
+}
+
+/// Computes the ascending bottom-`s` MinHash sketch of mixed `u64` k-mers from
+/// a verified `spss-archive` (`GRMSPS1\0`) with `k <= 32`.
+///
+/// Opens the file once, refuses `k > 32` before SHA-256 verification or
+/// payload decode, then expands and verifies the full archive (single-pass
+/// SHA-256, post-decode digest-slot/length check, global strict uniqueness,
+/// `n_kmers`, and `header.fnv64_digest`) even when `s == 0`, returning the
+/// first `s` keys in ascending bucket order.
+pub fn sketch_spss_u64(path: &Path, s: usize) -> Result<(SpssHeader, Vec<u64>)> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    sketch_spss_u64_from_file_checked(path, file, s, |_| Ok(()))
 }
 
 fn ensure_parent_dir(dst: &Path) -> Result<()> {
@@ -2324,5 +2372,131 @@ mod tests {
             !dir.path().join("missing_v1_dir").exists(),
             "expand_to_kset_v1 must not create parent dir on invalid .spss"
         );
+    }
+
+    #[test]
+    fn expand_spss_buckets_and_sketch_spss_u64_reject_toctou_mutations() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = ChaCha8Rng::seed_from_u64(223_001);
+
+        // Multi-chunk k=31 .spss (>64 KiB packed body -> at least 2 chunk refills).
+        let seq31: Vec<u8> = (0..280_000)
+            .map(|_| b"ACGT"[rng.random_range(0..4)])
+            .collect();
+        let fna31 = dir.path().join("chunked31.fna");
+        fs::write(&fna31, [b">c1\n".as_slice(), &seq31, b"\n"].concat()).unwrap();
+        let spss31 = dir.path().join("chunked31.spss");
+        archive_from_fasta(&fna31, &spss31, 31, "sample", InputModality::Assembly).unwrap();
+        let raw31 = fs::read(&spss31).unwrap();
+        let packed_off31 = packed_offset_of(&raw31);
+        assert!(
+            (raw31.len() as u64) - packed_off31 > 65_536 + 1024,
+            "expected multi-chunk packed body > 66 KiB"
+        );
+
+        let empty31 = dir.path().join("empty31.spss");
+        write_spss_from_mixed::<u64>(&empty31, "sample", 31, InputModality::Assembly, &[]).unwrap();
+        let raw_empty = fs::read(&empty31).unwrap();
+
+        let call_entry = |entry: &str, p: &Path| -> Result<()> {
+            match entry {
+                "buckets" => expand_spss_buckets::<u64>(p).map(|_| ()),
+                "sketch0" => sketch_spss_u64(p, 0).map(|_| ()),
+                _ => sketch_spss_u64(p, 16).map(|_| ()),
+            }
+        };
+
+        for (label, raw, is_chunked) in
+            [("nonempty31", &raw31, true), ("empty31", &raw_empty, false)]
+        {
+            let orig_len = raw.len() as u64;
+            for entry in ["buckets", "sketch0", "sketch16"] {
+                // 1) Post-open and post-decode digest-slot [48..80] mutations.
+                for slot_off in [SPSS_DIGEST_START as u64, (SPSS_DIGEST_END - 1) as u64] {
+                    for post_decode in [false, true] {
+                        let p = dir.path().join(format!(
+                            "{label}_{entry}_slot_{slot_off}_{post_decode}.spss"
+                        ));
+                        fs::write(&p, raw).unwrap();
+                        let ran = Arc::new(AtomicBool::new(false));
+                        let ran_h = Arc::clone(&ran);
+                        let err = if post_decode {
+                            let _g = set_after_spss_decode_hook(move |path| {
+                                if !ran_h.swap(true, Ordering::SeqCst) {
+                                    xor_byte_in_place(path, slot_off, 0x01);
+                                }
+                            });
+                            call_entry(entry, &p).unwrap_err()
+                        } else {
+                            let _g = set_after_spss_open_hook(move |path| {
+                                if !ran_h.swap(true, Ordering::SeqCst) {
+                                    xor_byte_in_place(path, slot_off, 0x01);
+                                }
+                            });
+                            call_entry(entry, &p).unwrap_err()
+                        };
+                        assert!(ran.load(Ordering::SeqCst));
+                        assert!(
+                            err.to_string().contains("digest slot"),
+                            "{label} {entry} slot={slot_off} post={post_decode}: {err:#}"
+                        );
+                    }
+                }
+
+                // 2) Mid-decode chunk-1 packed-body mutation caught by single-pass SHA-256.
+                if is_chunked {
+                    let p = dir.path().join(format!("{label}_{entry}_mid_body.spss"));
+                    fs::write(&p, raw).unwrap();
+                    let ran = Arc::new(AtomicBool::new(false));
+                    let ran_h = Arc::clone(&ran);
+                    let chunk1_target = packed_off31 + 65_536 + 100;
+                    let err = {
+                        let _g = set_during_spss_decode_hook(move |path, refill_idx| {
+                            if refill_idx == 1 && !ran_h.swap(true, Ordering::SeqCst) {
+                                xor_byte_in_place(path, chunk1_target, 0x01);
+                            }
+                        });
+                        call_entry(entry, &p).unwrap_err()
+                    };
+                    assert!(ran.load(Ordering::SeqCst));
+                    assert!(
+                        err.to_string().contains("SHA-256"),
+                        "{label} {entry} mid-body: {err:#}"
+                    );
+                }
+
+                // 3) Trailing byte append (growth) and 1-byte shrink after decode.
+                for shrink in [false, true] {
+                    let p = dir
+                        .path()
+                        .join(format!("{label}_{entry}_len_{shrink}.spss"));
+                    fs::write(&p, raw).unwrap();
+                    let ran = Arc::new(AtomicBool::new(false));
+                    let ran_h = Arc::clone(&ran);
+                    let err = {
+                        let _g = set_after_spss_decode_hook(move |path| {
+                            if !ran_h.swap(true, Ordering::SeqCst) {
+                                if shrink {
+                                    shrink_by_one_byte(path, orig_len);
+                                } else {
+                                    append_zero_byte(path);
+                                }
+                            }
+                        });
+                        call_entry(entry, &p).unwrap_err()
+                    };
+                    assert!(ran.load(Ordering::SeqCst));
+                    assert!(
+                        err.to_string().contains("file length changed"),
+                        "{label} {entry} shrink={shrink}: {err:#}"
+                    );
+                }
+            }
+        }
     }
 }

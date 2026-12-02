@@ -962,3 +962,276 @@ fn reviewed_columns_cap_enforced_before_opening_or_expanding_any_source() {
         }
     }
 }
+
+#[test]
+fn rejects_damaged_and_truncated_grk_and_spss_headers_in_matrix_and_structure() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, ids) = build_counted_cohort(dir.path().join("base").as_path(), 4, 31, 223_010);
+
+    for (fmt, explicit_fmt) in [
+        ("grk", KmerInputFormat::Grk),
+        ("spss", KmerInputFormat::Spss),
+    ] {
+        let make_cohort = |sub: &str| -> (Layout, PathBuf) {
+            let lay = clone_species_metadata(&base, &dir.path().join(format!("{fmt}_{sub}")));
+            for id in &ids {
+                let src = base.kset_dir(SLUG).join(format!("{id}.kset"));
+                let dst = lay.kset_dir(SLUG).join(format!("{id}.{fmt}"));
+                if fmt == "grk" {
+                    convert_kset_to_grk(&src, &dst, id, InputModality::Assembly);
+                } else {
+                    convert_kset_to_spss(&src, &dst, id, InputModality::Assembly);
+                }
+            }
+            let target = lay.kset_dir(SLUG).join(format!("g001.{fmt}"));
+            (lay, target)
+        };
+
+        let check_all_entry_points = |lay: &Layout, target: &Path, want: &str, label: &str| {
+            for mode in [KmerInputFormat::Auto, explicit_fmt] {
+                for blocks in [None, Some(64)] {
+                    let err = species::build_matrix_with_format(lay, SLUG, 2, blocks, mode)
+                        .err()
+                        .unwrap();
+                    let msg = format!("{err:#}");
+                    assert!(
+                        msg.contains(want),
+                        "{fmt} {label} matrix mode={mode:?} blocks={blocks:?}: {msg}"
+                    );
+                    assert!(!lay.matrix_dir(SLUG).join("matrix.json").exists());
+                }
+                let err = species::structure_with_format(lay, SLUG, mode).unwrap_err();
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains(want),
+                    "{fmt} {label} structure mode={mode:?}: {msg}"
+                );
+                assert!(!lay.species_dir(SLUG).join("structure.json").exists());
+            }
+            let err = matrix::build(&[target.to_path_buf()], 1, 2).err().unwrap();
+            assert!(
+                format!("{err:#}").contains(want),
+                "{fmt} {label} matrix::build: {err:#}"
+            );
+            let err = matrix::sketch_file(target, 64).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(want),
+                "{fmt} {label} sketch_file: {err:#}"
+            );
+        };
+
+        // 1) Truncated before 8-byte format magic (4 bytes).
+        {
+            let (lay, target) = make_cohort("trunc_magic");
+            let orig = fs::read(&target).unwrap();
+            fs::write(&target, &orig[..4]).unwrap();
+            check_all_entry_points(&lay, &target, "truncated", "trunc_magic");
+        }
+
+        // 2) Truncated mid-header after valid 8-byte magic (24 bytes).
+        {
+            let (lay, target) = make_cohort("trunc_header");
+            let orig = fs::read(&target).unwrap();
+            fs::write(&target, &orig[..24]).unwrap();
+            check_all_entry_points(&lay, &target, "truncated", "trunc_header");
+        }
+
+        // 3) Structurally damaged header: non-zero reserved header byte.
+        {
+            let (lay, target) = make_cohort("bad_reserved");
+            let mut bytes = fs::read(&target).unwrap();
+            let off = if fmt == "grk" { 12 } else { 10 };
+            bytes[off] = 0x55;
+            fs::write(&target, &bytes).unwrap();
+            check_all_entry_points(&lay, &target, "reserved", "bad_reserved");
+        }
+
+        // 4) Structurally damaged header: out-of-range k = 4.
+        {
+            let (lay, target) = make_cohort("bad_k4");
+            let mut bytes = fs::read(&target).unwrap();
+            bytes[8] = 4;
+            fs::write(&target, &bytes).unwrap();
+            check_all_entry_points(&lay, &target, "unsupported", "bad_k4");
+        }
+
+        // 5) Format-specific header invariant corruption (key_width vs total_bases).
+        {
+            let (lay, target) = make_cohort("bad_invariant");
+            let mut bytes = fs::read(&target).unwrap();
+            let want = if fmt == "grk" {
+                bytes[10] = 7;
+                "key_width"
+            } else {
+                bytes[32] ^= 0x01;
+                "corrupt SPSS counts"
+            };
+            fs::write(&target, &bytes).unwrap();
+            check_all_entry_points(&lay, &target, want, "bad_invariant");
+        }
+    }
+}
+
+#[test]
+fn structure_checks_spss_and_grk_k_and_name_before_body_sha256() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, ids) = build_counted_cohort(dir.path().join("base").as_path(), 4, 31, 223_020);
+    let space21 = KmerSpace::new(21);
+
+    for (fmt, explicit_fmt) in [
+        ("spss", KmerInputFormat::Spss),
+        ("grk", KmerInputFormat::Grk),
+    ] {
+        let write_fmt = |src_kset: &Path, dst: &Path, name: &str| {
+            if fmt == "grk" {
+                convert_kset_to_grk(src_kset, dst, name, InputModality::Assembly);
+            } else {
+                convert_kset_to_spss(src_kset, dst, name, InputModality::Assembly);
+            }
+        };
+
+        // 1) Corrupt-body file with wrong k (k = 21 vs counted.k = 31) must fail
+        //    with the k mismatch error BEFORE body SHA-256 verification.
+        let wrong_k = clone_species_metadata(&base, &dir.path().join(format!("{fmt}_wrong_k")));
+        for id in &ids {
+            let dst = wrong_k.kset_dir(SLUG).join(format!("{id}.{fmt}"));
+            if id == "g001" {
+                let fasta = fasta_path(&base.fasta_dir(), id);
+                let (vals21, _) = kset::count_file(&fasta, &space21, 1).unwrap();
+                let tmp21 = dir.path().join(format!("tmp21_{fmt}_{id}.kset"));
+                kset::write(&tmp21, id, &space21, &vals21).unwrap();
+                write_fmt(&tmp21, &dst, id);
+                // Flip the last body byte so SHA-256 will fail if reached.
+                let mut raw = fs::read(&dst).unwrap();
+                *raw.last_mut().unwrap() ^= 0xff;
+                fs::write(&dst, &raw).unwrap();
+            } else {
+                write_fmt(&base.kset_dir(SLUG).join(format!("{id}.kset")), &dst, id);
+            }
+        }
+        for mode in [KmerInputFormat::Auto, explicit_fmt] {
+            let err = species::structure_with_format(&wrong_k, SLUG, mode).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("21-mers") && msg.contains("31-mers") && !msg.contains("SHA-256"),
+                "{fmt} wrong_k mode={mode:?}: {msg}"
+            );
+            assert!(!wrong_k.species_dir(SLUG).join("structure.json").exists());
+        }
+
+        // 2) Corrupt-body file with wrong genome name must fail with the name
+        //    mismatch error BEFORE body SHA-256 verification.
+        for (tag, bad_name, expect_hint) in [
+            ("wrong_name", "other_genome", false),
+            ("default_sample", DEFAULT_SAMPLE_NAME, true),
+        ] {
+            let lay = clone_species_metadata(&base, &dir.path().join(format!("{fmt}_{tag}")));
+            for id in &ids {
+                let dst = lay.kset_dir(SLUG).join(format!("{id}.{fmt}"));
+                if id == "g002" {
+                    write_fmt(
+                        &base.kset_dir(SLUG).join(format!("{id}.kset")),
+                        &dst,
+                        bad_name,
+                    );
+                    let mut raw = fs::read(&dst).unwrap();
+                    *raw.last_mut().unwrap() ^= 0xff;
+                    fs::write(&dst, &raw).unwrap();
+                } else {
+                    write_fmt(&base.kset_dir(SLUG).join(format!("{id}.kset")), &dst, id);
+                }
+            }
+            for mode in [KmerInputFormat::Auto, explicit_fmt] {
+                let err = species::structure_with_format(&lay, SLUG, mode).unwrap_err();
+                let msg = format!("{err:#}");
+                let want = format!("expects genome g002, but its header holds {bad_name}");
+                assert!(
+                    msg.contains(&want) && !msg.contains("SHA-256"),
+                    "{fmt} {tag} mode={mode:?}: {msg}"
+                );
+                if expect_hint {
+                    assert!(
+                        msg.contains("--name <genome_id>"),
+                        "{fmt} {tag} mode={mode:?}: {msg}"
+                    );
+                }
+                assert!(!lay.species_dir(SLUG).join("structure.json").exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn structure_refuses_k33_grk_and_spss_before_body_sha256() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, ids) = build_counted_cohort(dir.path().join("base").as_path(), 4, 31, 223_030);
+
+    let mut rng = ChaCha8Rng::seed_from_u64(33_223);
+    let seq = rand_dna(&mut rng, 400);
+    let fna33 = dir.path().join("k33.fna");
+    fs::write(&fna33, format!(">c1\n{seq}\n")).unwrap();
+    let sp33 = KmerSpace128::new(33);
+    let mut vals33 = Vec::new();
+    sp33.for_each_canonical(seq.as_bytes(), |x| vals33.push(sp33.mix(x)));
+    vals33.sort_unstable();
+    vals33.dedup();
+
+    for (fmt, explicit_fmt, cli_fmt) in [
+        ("grk", KmerInputFormat::Grk, "grk"),
+        ("spss", KmerInputFormat::Spss, "spss"),
+    ] {
+        let lay_root = dir.path().join(format!("{fmt}_k33"));
+        let lay = clone_species_metadata(&base, &lay_root);
+        for id in &ids {
+            let dst = lay.kset_dir(SLUG).join(format!("{id}.{fmt}"));
+            if id == "g001" {
+                if fmt == "grk" {
+                    write_gr_kset(&dst, id, 33, InputModality::Assembly, &vals33).unwrap();
+                } else {
+                    archive_from_fasta(&fna33, &dst, 33, id, InputModality::Assembly).unwrap();
+                }
+                // Corrupt payload byte so SHA-256 fails if not refused upfront on k=33.
+                let mut raw = fs::read(&dst).unwrap();
+                *raw.last_mut().unwrap() ^= 0xff;
+                fs::write(&dst, &raw).unwrap();
+            } else {
+                let src = base.kset_dir(SLUG).join(format!("{id}.kset"));
+                if fmt == "grk" {
+                    convert_kset_to_grk(&src, &dst, id, InputModality::Assembly);
+                } else {
+                    convert_kset_to_spss(&src, &dst, id, InputModality::Assembly);
+                }
+            }
+        }
+
+        for mode in [KmerInputFormat::Auto, explicit_fmt] {
+            let err = species::structure_with_format(&lay, SLUG, mode).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("k=33") && !msg.contains("SHA-256"),
+                "{fmt} structure mode={mode:?}: {msg}"
+            );
+            assert!(!lay.species_dir(SLUG).join("structure.json").exists());
+        }
+
+        let out = grm_bin()
+            .args([
+                "--data",
+                lay_root.to_str().unwrap(),
+                "structure",
+                "--species",
+                SLUG,
+                "--input-format",
+                cli_fmt,
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("k=33") && !stderr.contains("SHA-256"),
+            "{fmt} cli structure: {stderr}"
+        );
+        assert!(!lay.species_dir(SLUG).join("structure.json").exists());
+    }
+}
