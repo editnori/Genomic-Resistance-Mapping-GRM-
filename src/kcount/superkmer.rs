@@ -52,6 +52,7 @@ use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{BufRead, BufWriter, Seek, SeekFrom, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -415,12 +416,15 @@ fn create_anonymous_spill_file(base: Option<&Path>, label: &str) -> Result<File>
 
 /// Refuses 2 output flags that name one file, or an output that names another
 /// output's `.part` file, before Stage 1 begins. Each output is keyed by the
-/// device and inode of its parent folder plus its file name. The parent folders
-/// are made first, in writer order, as each writer makes its own, so the key
-/// reads the folder the kernel will open, through links, `.`, `..`, mounts and
-/// working folders too deep to name. A link or other non-regular file at an
-/// output path is refused here, before any output is written. A refused run can
-/// leave behind the empty folders it made.
+/// device and inode of its parent directory plus its file name. The parent
+/// directories are made first, in writer order, so the key reads the directory
+/// the kernel will open, through links, `.`, `..`, mounts and working
+/// directories too deep to name. Once every parent exists, a link, directory or
+/// other non-regular file at an output path or at its `.part` path is refused,
+/// so a directory made for one output cannot stop another output's writer
+/// after the table is written. A path whose text ends in `/`, `/.` or `..` is
+/// refused. No output is written before this check ends, and a run that stops
+/// after it, refused or not, can leave behind the empty directories it made.
 fn check_duplicate_outputs(cfg: &CountConfig) -> Result<()> {
     let mut outputs: Vec<(&'static str, &Path)> = vec![("--out", cfg.out_path.as_path())];
     if let Some(p) = cfg.gr_kset_out.as_deref() {
@@ -441,7 +445,14 @@ fn check_duplicate_outputs(cfg: &CountConfig) -> Result<()> {
     let mut seen_parts: HashMap<OutputKey, &'static str> = HashMap::new();
     let mut keyed: Vec<(&'static str, &Path, OutputKey)> = Vec::with_capacity(outputs.len());
 
-    for (flag, raw) in outputs {
+    for &(flag, raw) in &outputs {
+        let text = raw.as_os_str().as_bytes();
+        if text.ends_with(b"/") || text.ends_with(b"/.") {
+            bail!(
+                "output path for {flag} ends in `/` or `/.`, so it names a directory: {}",
+                raw.display()
+            );
+        }
         let name = raw
             .file_name()
             .with_context(|| format!("output path for {flag} has no file name: {}", raw.display()))?
@@ -475,6 +486,14 @@ fn check_duplicate_outputs(cfg: &CountConfig) -> Result<()> {
                 raw.display()
             );
         }
+    }
+
+    // Every parent now exists, so a directory made for a later output may sit
+    // at an earlier output's path or `.part` path. Refuse it before Stage 1.
+    for &(flag, raw) in &outputs {
+        confine::regular_or_absent(raw).with_context(|| format!("output path for {flag}"))?;
+        confine::regular_or_absent(&confine::suffixed(raw, ".part"))
+            .with_context(|| format!("temporary .part path for {flag}"))?;
     }
     Ok(())
 }

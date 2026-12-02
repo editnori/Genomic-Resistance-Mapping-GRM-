@@ -1462,6 +1462,133 @@ fn duplicate_output_check_keys_by_parent_folder_and_file_name() {
 }
 
 #[test]
+fn output_check_second_pass_refuses_blocked_paths_before_any_output() {
+    use std::os::unix::fs::symlink;
+    // Made-up input: one random record from a fixed seed.
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut rng = ChaCha8Rng::seed_from_u64(2193);
+    let input = d.join("in.fa");
+    fs::write(&input, format!(">r1\n{}\n", random_dna(&mut rng, 3000))).unwrap();
+    // Each case is refused with `want` in the message, and none of its outputs
+    // is written.
+    let refused = |out: PathBuf, hist: Option<PathBuf>, meta: PathBuf, want: &str| {
+        let res = count_inputs(
+            std::slice::from_ref(&input),
+            &CountConfig {
+                k: 11,
+                out_path: out.clone(),
+                hist_out: hist.clone(),
+                meta_out: Some(meta.clone()),
+                ..Default::default()
+            },
+        );
+        let err = format!("{:#}", res.unwrap_err());
+        assert!(err.contains(want), "{err}");
+        for p in [Some(out), hist, Some(meta)].into_iter().flatten() {
+            assert!(
+                !p.is_file(),
+                "{} written before the refusal: {err}",
+                p.display()
+            );
+        }
+    };
+    let blocked = "refusing to replace non-regular-file";
+
+    // A later output's directory at the table's `.part` name.
+    let x = d.join("x");
+    refused(
+        x.join("r.ktab"),
+        None,
+        x.join("r.ktab.part").join("m.json"),
+        blocked,
+    );
+    // The same between the histogram and the summary, by plain path and
+    // through a link: the table is not written.
+    let y = d.join("y");
+    let hist = y.join("h.json");
+    refused(
+        d.join("b.ktab"),
+        Some(hist),
+        y.join("h.json.part").join("m.json"),
+        blocked,
+    );
+    fs::create_dir(d.join("y2")).unwrap();
+    symlink(d.join("y2"), d.join("y2link")).unwrap();
+    let hist = d.join("y2").join("h.json");
+    let meta = d.join("y2link").join("h.json.part").join("m.json");
+    refused(d.join("b2.ktab"), Some(hist), meta, blocked);
+    // A later output's directory at an earlier output's own name.
+    let z = d.join("z");
+    refused(
+        d.join("c.ktab"),
+        Some(z.join("h.json")),
+        z.join("h.json").join("m.json"),
+        blocked,
+    );
+    // `sub/../sub` names the directory its own parent step makes.
+    let sub_sub = d.join("sub").join("..").join("sub");
+    refused(d.join("e.ktab"), None, sub_sub, blocked);
+    // A path ending in `..` has no file name.
+    refused(
+        d.join("f.ktab"),
+        None,
+        d.join("q").join(".."),
+        "has no file name",
+    );
+    // A parent the run cannot make: a regular file stands in its place.
+    let plain = d.join("plain.txt");
+    fs::write(&plain, b"made-up").unwrap();
+    let want = format!("create {}", plain.display());
+    refused(d.join("g.ktab"), None, plain.join("m.json"), &want);
+    // A path whose text ends in `/` or `/.`.
+    for end in ["/", "/."] {
+        let meta = PathBuf::from(format!("{}{end}", d.join("s.json").display()));
+        refused(d.join("h.ktab"), None, meta, "ends in `/` or `/.`");
+    }
+
+    // 2 tmpfs mounts whose root directories share an inode are 2 files, kept
+    // apart by the device. Mounts need a user namespace; where one is barred,
+    // the case prints a skip line and stays on the by-hand list.
+    let script = "cd \"$1\" && mkdir m1 m2 || exit 3; \
+        mount -t tmpfs none m1 && mount -t tmpfs none m2 || { echo skip-mount; exit 0; }; \
+        [ \"$(stat -c %i m1)\" = \"$(stat -c %i m2)\" ] || { echo skip-inode; exit 0; }; \
+        \"$2\" kcount count --input \"$3\" --k 11 --out m1/r.ktab --meta-out m2/r.ktab \
+        >/dev/null || exit 4; { test -f m1/r.ktab && test -f m2/r.ktab && echo two-files; } || exit 5";
+    let res = Command::new("unshare")
+        .args(["-rm", "sh", "-c", script, "sh"])
+        .arg(d)
+        .arg(env!("CARGO_BIN_EXE_grm"))
+        .arg(&input)
+        .output();
+    let res = match res {
+        Ok(r) => r,
+        Err(_) => {
+            eprintln!("skip: unshare is missing, so the 2-mount case runs by hand");
+            return;
+        }
+    };
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    // Exit 3 to 5 come from the script itself; any other failure is unshare's.
+    if !matches!(res.status.code(), Some(0 | 3 | 4 | 5)) {
+        eprintln!(
+            "skip: no user namespace here ({}), so the 2-mount case runs by hand",
+            stderr.trim()
+        );
+        return;
+    }
+    if stdout.contains("skip-") {
+        eprintln!("skip: {}", stdout.trim());
+        return;
+    }
+    assert!(
+        res.status.success() && stdout.contains("two-files"),
+        "{stdout}{stderr}"
+    );
+}
+
+#[test]
 fn review_regressions_mixed_inputs_presence_only_duplicates_min_qual_and_empty_qc() {
     let dir = tempfile::tempdir().unwrap();
 
