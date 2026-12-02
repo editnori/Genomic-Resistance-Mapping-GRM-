@@ -1889,11 +1889,15 @@ fn cli_archive_unchecked_kset_v1_flag_validation_and_round_trip() {
     let bad_unsorted = dir.path().join("bad_unsorted.kset");
     write_raw_kset_v1(&bad_unsorted, k, "sample", &[(c0_b, vec![c0_gap, 0])]);
 
-    for (label, bad_path, expect_substr) in [
-        ("non_canonical", &bad_nc, Some("non-canonical")),
-        ("oob_ge_4k", &bad_oob, None),
-        ("wrong_bucket", &bad_bucket, None),
-        ("unsorted_dup", &bad_unsorted, None),
+    for (label, bad_path, expect_substrs) in [
+        (
+            "non_canonical",
+            &bad_nc,
+            &["unchecked .kset v1", "non-canonical"][..],
+        ),
+        ("oob_ge_4k", &bad_oob, &[][..]),
+        ("wrong_bucket", &bad_bucket, &[][..]),
+        ("unsorted_dup", &bad_unsorted, &[][..]),
     ] {
         let out_spss = dir.path().join(format!("{label}.spss"));
         let res = grm_bin()
@@ -1913,15 +1917,297 @@ fn cli_archive_unchecked_kset_v1_flag_validation_and_round_trip() {
             Some(1),
             "damaged .kset v1 ({label}) must fail even with --allow-unchecked-kset"
         );
-        if let Some(sub) = expect_substr {
-            let stderr = String::from_utf8_lossy(&res.stderr);
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        for &sub in expect_substrs {
             assert!(
                 stderr.contains(sub),
                 "{label}: expected {sub:?} in stderr, got: {stderr}"
             );
         }
         assert!(!out_spss.exists());
-        assert!(archive_from_table(bad_path, &out_spss, "sample", None, false, true).is_err());
+        let lib_err =
+            archive_from_table(bad_path, &out_spss, "sample", None, false, true).unwrap_err();
+        let lib_msg = format!("{lib_err:#}");
+        for &sub in expect_substrs {
+            assert!(
+                lib_msg.contains(sub),
+                "{label}: expected {sub:?} in library err, got: {lib_msg}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_archive_unchecked_kset_v1_accepts_even_k_palindrome() {
+    use grm::kcount::key::reverse_complement_u64;
+
+    let dir = tempfile::tempdir().unwrap();
+    for k in [6usize, 8usize] {
+        let space = KmerSpace::new(k);
+        let space64 = KmerSpace64::new(k);
+        let half_bits = k as u32;
+        let half_mask = (1u64 << half_bits) - 1;
+        let half = 0x1b_u64 & half_mask;
+        let pal_raw = (half << half_bits) | reverse_complement_u64(half, k / 2);
+        assert_eq!(pal_raw, space64.reverse_complement(pal_raw));
+
+        let mut mixed = vec![space64.mix(0u64), space64.mix(pal_raw)];
+        mixed.sort_unstable();
+        mixed.dedup();
+
+        let v1_path = dir.path().join(format!("pal_k{k}.kset"));
+        kset::write(&v1_path, DEFAULT_SAMPLE_NAME, &space, &mixed).unwrap();
+        let want_v1_bytes = fs::read(&v1_path).unwrap();
+
+        let out_spss = dir.path().join(format!("pal_k{k}.spss"));
+        let res = grm_bin()
+            .args([
+                "kcount",
+                "archive",
+                "--input",
+                v1_path.to_str().unwrap(),
+                "--out",
+                out_spss.to_str().unwrap(),
+                "--allow-unchecked-kset",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "even-k={k} palindrome .kset v1 archive failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let j: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(j["k"], k);
+        assert_eq!(j["n_kmers"], mixed.len() as u64);
+        assert_eq!(j["fnv64"], kset::digest(&mixed));
+
+        let rebuilt = dir.path().join(format!("pal_k{k}_rebuilt.kset"));
+        let exp = grm_bin()
+            .args([
+                "kcount",
+                "expand",
+                "--input",
+                out_spss.to_str().unwrap(),
+                "--out",
+                rebuilt.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(exp.status.success());
+        assert_eq!(fs::read(&rebuilt).unwrap(), want_v1_bytes);
+
+        let lib_spss = dir.path().join(format!("pal_k{k}_lib.spss"));
+        archive_from_table(&v1_path, &lib_spss, "sample", None, false, true).unwrap();
+        let (_, got) = expand_spss_keys::<u64>(&lib_spss).unwrap();
+        assert_eq!(got, mixed);
+    }
+}
+
+#[test]
+fn cli_archive_refuses_output_and_part_same_file_as_input() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let seq = [
+        b"ACGT".as_slice(),
+        b"CCGG",
+        b"TTAA",
+        b"GGCC",
+        b"ACGT",
+        b"TGCA",
+        b"AACC",
+        b"GGTT",
+        b"CCAA",
+    ]
+    .concat(); // 36 bp
+    let fasta_bytes = [b">c1\n".as_slice(), &seq, b"\n"].concat();
+
+    // Also build a valid .grk table to exercise the table-input archive path.
+    let space21 = KmerSpace64::new(21);
+    let mut keys21 = Vec::new();
+    space21.for_each_canonical(&seq, |x| keys21.push(space21.mix(x)));
+    keys21.sort_unstable();
+    keys21.dedup();
+    let grk_seed = dir.path().join("seed.grk");
+    write_gr_kset(&grk_seed, "sample", 21, InputModality::Assembly, &keys21).unwrap();
+    let grk_bytes = fs::read(&grk_seed).unwrap();
+
+    for (kind, payload, is_table) in [
+        ("fasta", fasta_bytes.as_slice(), false),
+        ("grk", grk_bytes.as_slice(), true),
+    ] {
+        let root = dir.path().join(kind);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1) Same path: x.spss -> x.spss
+        let c1 = root.join("c1_same");
+        fs::create_dir_all(&c1).unwrap();
+        let f1 = c1.join("x.spss");
+        fs::write(&f1, payload).unwrap();
+
+        // 2) ./x: x.spss -> ./x.spss
+        let c2 = root.join("c2_dot");
+        fs::create_dir_all(&c2).unwrap();
+        let f2 = c2.join("x.spss");
+        fs::write(&f2, payload).unwrap();
+
+        // 3) sub/..: x.spss -> sub/../x.spss
+        let c3 = root.join("c3_sub_dotdot");
+        fs::create_dir_all(c3.join("sub")).unwrap();
+        let f3 = c3.join("x.spss");
+        fs::write(&f3, payload).unwrap();
+
+        // 4) Linked directory then ..: real/x.spss -> link/../x.spss where link -> real/child
+        let c4 = root.join("c4_link_dotdot");
+        fs::create_dir_all(c4.join("real/child")).unwrap();
+        let f4 = c4.join("real/x.spss");
+        fs::write(&f4, payload).unwrap();
+        symlink(c4.join("real/child"), c4.join("link")).unwrap();
+
+        // 5) Input that links to output path: in_link -> x.spss with --input in_link --out x.spss
+        let c5 = root.join("c5_in_link");
+        fs::create_dir_all(&c5).unwrap();
+        let f5 = c5.join("x.spss");
+        fs::write(&f5, payload).unwrap();
+        symlink(&f5, c5.join("in_link")).unwrap();
+
+        // 6) Input named x.spss.part: --input x.spss.part --out x.spss
+        let c6 = root.join("c6_part");
+        fs::create_dir_all(&c6).unwrap();
+        let f6 = c6.join("x.spss.part");
+        fs::write(&f6, payload).unwrap();
+
+        struct SameFileCase<'a> {
+            label: &'a str,
+            workdir: &'a Path,
+            inp_arg: &'a str,
+            out_arg: &'a str,
+            backing_file: &'a Path,
+            absent_out: Option<&'a Path>,
+        }
+
+        let out6 = c6.join("x.spss");
+        let cases = [
+            SameFileCase {
+                label: "same_path",
+                workdir: &c1,
+                inp_arg: "x.spss",
+                out_arg: "x.spss",
+                backing_file: &f1,
+                absent_out: None,
+            },
+            SameFileCase {
+                label: "dot_slash",
+                workdir: &c2,
+                inp_arg: "x.spss",
+                out_arg: "./x.spss",
+                backing_file: &f2,
+                absent_out: None,
+            },
+            SameFileCase {
+                label: "sub_dotdot",
+                workdir: &c3,
+                inp_arg: "x.spss",
+                out_arg: "sub/../x.spss",
+                backing_file: &f3,
+                absent_out: None,
+            },
+            SameFileCase {
+                label: "link_dotdot",
+                workdir: &c4,
+                inp_arg: "real/x.spss",
+                out_arg: "link/../x.spss",
+                backing_file: &f4,
+                absent_out: None,
+            },
+            SameFileCase {
+                label: "in_link",
+                workdir: &c5,
+                inp_arg: "in_link",
+                out_arg: "x.spss",
+                backing_file: &f5,
+                absent_out: None,
+            },
+            SameFileCase {
+                label: "part_input",
+                workdir: &c6,
+                inp_arg: "x.spss.part",
+                out_arg: "x.spss",
+                backing_file: &f6,
+                absent_out: Some(&out6),
+            },
+        ];
+
+        for SameFileCase {
+            label,
+            workdir,
+            inp_arg,
+            out_arg,
+            backing_file,
+            absent_out,
+        } in cases
+        {
+            let mut cmd = grm_bin();
+            cmd.current_dir(workdir)
+                .args(["kcount", "archive", "--input", inp_arg, "--out", out_arg]);
+            if !is_table {
+                cmd.args(["--k", "21"]);
+            }
+            let res = cmd.output().unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "{kind}/{label}: CLI archive must refuse same-file collision"
+            );
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains("same file"),
+                "{kind}/{label}: expected same-file message, got: {stderr}"
+            );
+            assert_eq!(
+                fs::read(backing_file).unwrap(),
+                payload,
+                "{kind}/{label}: input bytes must remain untouched"
+            );
+            if let Some(out_path) = absent_out {
+                assert!(
+                    !out_path.exists(),
+                    "{kind}/{label}: output must not be created"
+                );
+            }
+
+            // Exercise library entry points directly with absolute paths too.
+            let abs_in = workdir.join(inp_arg);
+            let abs_out = workdir.join(out_arg);
+            let err_auto = archive_auto(&abs_in, &abs_out, Some(21), "sample", None, false, false)
+                .unwrap_err();
+            assert!(
+                format!("{err_auto:#}").contains("same file"),
+                "{kind}/{label} archive_auto unexpected err: {err_auto:#}"
+            );
+            let err_direct = if is_table {
+                archive_from_table(&abs_in, &abs_out, "sample", None, false, false).unwrap_err()
+            } else {
+                archive_from_fasta(&abs_in, &abs_out, 21, "sample", InputModality::Assembly)
+                    .unwrap_err()
+            };
+            assert!(
+                format!("{err_direct:#}").contains("same file"),
+                "{kind}/{label} direct archive unexpected err: {err_direct:#}"
+            );
+            assert_eq!(
+                fs::read(backing_file).unwrap(),
+                payload,
+                "{kind}/{label}: input bytes must remain untouched after library calls"
+            );
+            if let Some(out_path) = absent_out {
+                assert!(
+                    !out_path.exists(),
+                    "{kind}/{label}: output must not be created after library calls"
+                );
+            }
+        }
     }
 }
 

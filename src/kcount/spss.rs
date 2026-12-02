@@ -275,6 +275,7 @@ fn build_simplitigs_generic<K: KmerKey>(
 }
 
 struct SpssPayload<'a> {
+    src: Option<&'a Path>,
     name: &'a str,
     k: usize,
     modality: InputModality,
@@ -283,6 +284,12 @@ struct SpssPayload<'a> {
     lengths: &'a [usize],
     packed_bases: &'a [u8],
     total_bases: u64,
+}
+
+/// Refuses writing `dst` (or its `<dst>.part` temporary path) when it resolves
+/// to the same file as `src` by device and inode.
+pub(crate) fn refuse_archive_output_same_as_input(src: &Path, dst: &Path) -> Result<()> {
+    crate::kcount::refuse_output_same_as_inputs(&[src], dst)
 }
 
 /// Ensures `path` carries the `.spss` extension so an SPSS archive
@@ -337,6 +344,9 @@ fn write_spss_file(dst: &Path, p: &SpssPayload<'_>) -> Result<(u64, [u8; 32])> {
     {
         fs::create_dir_all(parent)?;
     }
+    if let Some(src) = p.src {
+        refuse_archive_output_same_as_input(src, dst)?;
+    }
 
     let part = confine::suffixed(dst, ".part");
     confine::regular_or_absent(dst)?;
@@ -361,6 +371,7 @@ fn write_spss_file(dst: &Path, p: &SpssPayload<'_>) -> Result<(u64, [u8; 32])> {
 
 #[allow(clippy::too_many_arguments)]
 fn finish_archive_from_raw<K: KmerKey>(
+    src: Option<&Path>,
     dst: &Path,
     name: &str,
     k: usize,
@@ -386,6 +397,7 @@ fn finish_archive_from_raw<K: KmerKey>(
     let (archive_bytes, digest_sha256) = write_spss_file(
         dst,
         &SpssPayload {
+            src,
             name,
             k,
             modality,
@@ -421,9 +433,21 @@ fn finish_archive_from_raw<K: KmerKey>(
 /// Archives sorted distinct mixed keys directly into a verified `GRMSPS1\0`
 /// SPSS archive.
 ///
-/// Validates that `mixed_sorted` is strictly sorted, every key is strictly
+/// Validates that `K::WIDTH_BYTES` matches `k` (`u64` for `k <= 32`, `u128`
+/// for `k > 32`), `mixed_sorted` is strictly sorted, every key is strictly
 /// below `4^k`, and every unmixed key is canonical.
 pub fn write_spss_from_mixed<K: KmerKey>(
+    dst: &Path,
+    name: &str,
+    k: usize,
+    modality: InputModality,
+    mixed_sorted: &[K],
+) -> Result<ArchiveSummary> {
+    write_spss_from_mixed_inner(None, dst, name, k, modality, mixed_sorted)
+}
+
+fn write_spss_from_mixed_inner<K: KmerKey>(
+    src: Option<&Path>,
     dst: &Path,
     name: &str,
     k: usize,
@@ -435,8 +459,8 @@ pub fn write_spss_from_mixed<K: KmerKey>(
     ensure!((MIN_K..=MAX_K).contains(&k), "unsupported k {k}");
     let want_width = if k <= MAX_K_U64 { 8 } else { 16 };
     ensure!(
-        K::WIDTH_BYTES >= want_width,
-        "cannot archive SPSS k={k} from {}-byte key",
+        K::WIDTH_BYTES == want_width,
+        "cannot archive SPSS k={k} from {}-byte key (expected {want_width}-byte key)",
         K::WIDTH_BYTES
     );
     ensure!(
@@ -475,7 +499,7 @@ pub fn write_spss_from_mixed<K: KmerKey>(
     raw.par_sort_unstable();
     debug_assert!(raw.windows(2).all(|w| w[0] < w[1]));
 
-    finish_archive_from_raw(dst, name, k, modality, &raw, fnv, false, t0)
+    finish_archive_from_raw(src, dst, name, k, modality, &raw, fnv, false, t0)
 }
 
 /// Validates every decoded mixed key in one bucket of an unchecked legacy
@@ -597,7 +621,8 @@ fn archive_from_reader(
         #[cfg(test)]
         run_after_archive_table_decode_hook(src);
         reader.verify_digest_slot_and_len()?;
-        let mut summary = write_spss_from_mixed(dst, name, k, out_modality, &keys)?;
+        let mut summary =
+            write_spss_from_mixed_inner(Some(src), dst, name, k, out_modality, &keys)?;
         summary.counts_dropped = counts_dropped;
         summary.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(summary)
@@ -628,7 +653,8 @@ fn archive_from_reader(
         #[cfg(test)]
         run_after_archive_table_decode_hook(src);
         reader.verify_digest_slot_and_len()?;
-        let mut summary = write_spss_from_mixed(dst, name, k, out_modality, &keys)?;
+        let mut summary =
+            write_spss_from_mixed_inner(Some(src), dst, name, k, out_modality, &keys)?;
         summary.counts_dropped = counts_dropped;
         summary.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(summary)
@@ -652,6 +678,7 @@ pub fn archive_from_table(
     allow_unchecked_kset: bool,
 ) -> Result<ArchiveSummary> {
     let t0 = Instant::now();
+    refuse_archive_output_same_as_input(src, dst)?;
     check_spss_output_extension(dst)?;
     let reader = AnyTableReader::open(src)?;
     archive_from_reader(
@@ -677,6 +704,7 @@ pub fn archive_from_fasta(
     modality: InputModality,
 ) -> Result<ArchiveSummary> {
     let t0 = Instant::now();
+    refuse_archive_output_same_as_input(src, dst)?;
     check_spss_output_extension(dst)?;
     ensure!((MIN_K..=MAX_K).contains(&k), "unsupported k {k}");
     if k <= MAX_K_U64 {
@@ -702,7 +730,7 @@ pub fn archive_from_fasta(
             y.with_le_bytes(|b| fnv.bytes(b));
         }
         drop(mixed);
-        finish_archive_from_raw(dst, name, k, modality, &raw, fnv, false, t0)
+        finish_archive_from_raw(Some(src), dst, name, k, modality, &raw, fnv, false, t0)
     } else {
         let space = KmerSpace128::new(k);
         let mut raw = Vec::new();
@@ -726,7 +754,7 @@ pub fn archive_from_fasta(
             y.with_le_bytes(|b| fnv.bytes(b));
         }
         drop(mixed);
-        finish_archive_from_raw(dst, name, k, modality, &raw, fnv, false, t0)
+        finish_archive_from_raw(Some(src), dst, name, k, modality, &raw, fnv, false, t0)
     }
 }
 
@@ -742,6 +770,7 @@ pub fn archive_auto(
     drop_counts: bool,
     allow_unchecked_kset: bool,
 ) -> Result<ArchiveSummary> {
+    refuse_archive_output_same_as_input(src, dst)?;
     check_spss_output_extension(dst)?;
     let mut magic = [0u8; 8];
     let mut f = File::open(src).with_context(|| format!("open {}", src.display()))?;
@@ -2497,12 +2526,114 @@ mod tests {
         let err_oob = validate_v1_bucket_keys(dummy, k, b, &space, &[oob]).unwrap_err();
         assert!(format!("{err_oob:#}").contains("4^k"));
 
-        // 5) Non-canonical key in its own bucket rejected.
+        // 5) Non-canonical key in its own bucket rejected with unchecked .kset v1 context.
         let nc_raw = space.mask(); // T...T
         let nc_mixed = space.mix(nc_raw);
         let nc_b = nc_mixed.bucket_of(k, BUCKET_BITS);
         let err_nc = validate_v1_bucket_keys(dummy, k, nc_b, &space, &[nc_mixed]).unwrap_err();
-        assert!(format!("{err_nc:#}").contains("non-canonical"));
+        let err_nc_msg = format!("{err_nc:#}");
+        assert!(
+            err_nc_msg.contains("unchecked .kset v1") && err_nc_msg.contains("non-canonical"),
+            "expected unchecked .kset v1 non-canonical error, got: {err_nc_msg}"
+        );
+    }
+
+    #[test]
+    fn write_spss_from_mixed_rejects_u128_keys_for_k_le_32() {
+        let dir = tempfile::tempdir().unwrap();
+        for k in [5usize, 31usize, 32usize] {
+            let space = KmerSpace128::new(k);
+            let mixed = space.mix(0u128);
+            let dst = dir.path().join(format!("bad_u128_k{k}.spss"));
+            let err =
+                write_spss_from_mixed::<u128>(&dst, "sample", k, InputModality::Assembly, &[mixed])
+                    .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("cannot archive SPSS")
+                    && msg.contains("16-byte key")
+                    && msg.contains("8-byte key"),
+                "k={k} u128 unexpected err: {msg}"
+            );
+            assert!(!dst.exists());
+        }
+    }
+
+    #[test]
+    fn write_spss_from_mixed_rejects_u64_keys_for_k_gt_32() {
+        let dir = tempfile::tempdir().unwrap();
+        for k in [33usize, 64usize] {
+            let dst = dir.path().join(format!("bad_u64_k{k}.spss"));
+            let err =
+                write_spss_from_mixed::<u64>(&dst, "sample", k, InputModality::Assembly, &[0u64])
+                    .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("cannot archive SPSS")
+                    && msg.contains("8-byte key")
+                    && msg.contains("16-byte key"),
+                "k={k} u64 unexpected err: {msg}"
+            );
+            assert!(!dst.exists());
+        }
+    }
+
+    #[test]
+    fn write_spss_from_mixed_accepts_even_k_palindrome_u64() {
+        use crate::kcount::key::reverse_complement_u64;
+
+        let dir = tempfile::tempdir().unwrap();
+        for k in [6usize, 8usize] {
+            let space = KmerSpace64::new(k);
+            let half_bits = k as u32;
+            let half_mask = (1u64 << half_bits) - 1;
+            let half = 0x1b_u64 & half_mask;
+            let pal_raw = (half << half_bits) | reverse_complement_u64(half, k / 2);
+            assert_eq!(pal_raw, space.reverse_complement(pal_raw));
+
+            let mut mixed = vec![space.mix(0u64), space.mix(pal_raw)];
+            mixed.sort_unstable();
+            mixed.dedup();
+
+            let dst = dir.path().join(format!("pal_u64_k{k}.spss"));
+            let summary =
+                write_spss_from_mixed::<u64>(&dst, "sample", k, InputModality::Assembly, &mixed)
+                    .unwrap();
+            assert_eq!(summary.k, k);
+            assert_eq!(summary.n_kmers, mixed.len() as u64);
+            let (_, got) = expand_spss_keys::<u64>(&dst).unwrap();
+            assert_eq!(got, mixed);
+            verify_spss(&dst).unwrap();
+        }
+    }
+
+    #[test]
+    fn write_spss_from_mixed_accepts_even_k_palindrome_u128() {
+        use crate::kcount::key::reverse_complement_u128;
+
+        let dir = tempfile::tempdir().unwrap();
+        for k in [34usize, 64usize] {
+            let space = KmerSpace128::new(k);
+            let half_bits = k as u32;
+            let half_mask = (1u128 << half_bits) - 1;
+            let half = 0x0123_4567_89ab_cdef_u128 & half_mask;
+            let pal_raw = (half << half_bits) | reverse_complement_u128(half, k / 2);
+            assert_eq!(pal_raw, space.reverse_complement(pal_raw));
+
+            let mut mixed = vec![space.mix(0u128), space.mix(pal_raw)];
+            mixed.sort_unstable();
+            mixed.dedup();
+
+            let dst = dir.path().join(format!("pal_u128_k{k}.spss"));
+            let summary =
+                write_spss_from_mixed::<u128>(&dst, "sample", k, InputModality::Assembly, &mixed)
+                    .unwrap();
+            assert_eq!(summary.k, k);
+            assert_eq!(summary.n_kmers, mixed.len() as u64);
+            let (_, got) = expand_spss_keys::<u128>(&dst).unwrap();
+            assert_eq!(got, mixed);
+            verify_spss(&dst).unwrap();
+        }
     }
 
     #[test]
