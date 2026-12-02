@@ -1,4 +1,4 @@
-//! Bounded-memory parallel minimizer-bucketed super-k-mer streaming counter.
+//! Memory-budgeted spilling parallel minimizer-bucketed super-k-mer streaming counter.
 //!
 //! Architecture:
 //! 1. **Stage 1 (Parallel ingest and minimizer partitioning):** Reads plain or
@@ -9,7 +9,7 @@
 //!    exact read/contig QC via length-frequency histograms, and spills packed
 //!    2-bit super-k-mer partition chunks into a single open-and-unlinked
 //!    anonymous spill file whenever buffered bytes reach the ingest budget.
-//! 2. **Stage 2 (Bounded-concurrency partition counting):** Processes minimizer
+//! 2. **Stage 2 (Worker-capped partition counting):** Processes minimizer
 //!    partitions with concurrency and per-worker key expansion capped to
 //!    `--max-memory-mb` on Rayon's pool (or on the calling thread for
 //!    `--max-memory-mb <= 96`), sub-chunking and k-way merging any skewed
@@ -524,7 +524,7 @@ fn effective_workers(max_memory_mb: usize) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// Exact bounded-memory length histogram for median, quantiles, and N50
+// Exact length-frequency histogram for median, quantiles, and N50
 // ---------------------------------------------------------------------------
 
 const INLINE_LEN_BUCKETS: usize = 4096;
@@ -775,7 +775,7 @@ impl ChunkedSeqReader {
                 }
 
                 // Stream FASTA sequence bytes directly from the underlying
-                // BufRead buffer in bounded slices so unwrapped single-line
+                // BufRead buffer in chunked slices so unwrapped single-line
                 // chromosomes split cleanly at `split_threshold`.
                 let room = split_threshold.saturating_sub(self.fasta_seq.len()).max(1);
                 let avail = self.reader.fill_buf()?;
@@ -1485,7 +1485,7 @@ impl WorkerExtractBuf {
     }
 }
 
-/// Bounded-memory Stage 1 partition store packing spilled partition chunks
+/// Memory-budgeted Stage 1 partition store packing spilled partition chunks
 /// into a single open-and-unlinked anonymous `File` (1 FD total across all
 /// partitions).
 struct PartitionStore {
@@ -1602,7 +1602,7 @@ pub fn finalize_u32_count(raw: u64, allow_saturation: bool) -> Result<(u32, bool
 }
 
 // ---------------------------------------------------------------------------
-// Stage 2: Bounded-memory partition counting & packed anonymous shard pool
+// Stage 2: Worker-capped partition counting & packed anonymous shard pool
 // ---------------------------------------------------------------------------
 
 struct PartitionStats {
@@ -1654,7 +1654,7 @@ impl PartitionStats {
 }
 
 /// Sink for Stage 2 retained `(K, u32)` pairs: either one packed anonymous
-/// shard file indexed by 256 super-buckets (bounded streaming path) or 1,024
+/// shard file indexed by 256 super-buckets (spilling streaming path) or 1,024
 /// in-memory bucket vectors (fast path when the dataset fits comfortably below
 /// `--max-memory-mb`).
 enum Stage2Sink<K: KmerKey> {
@@ -2238,6 +2238,8 @@ fn record_counted_kmer<K: KmerKey>(
     stats: &mut PartitionStats,
     emit_batch: &mut Vec<(K, u32)>,
 ) -> Result<()> {
+    #[cfg(test)]
+    let raw_count = raw_count.saturating_add(RAW_COUNT_ADD_HOOK.with(std::cell::Cell::get));
     let (count, saturated) = finalize_u32_count(raw_count, allow_saturation)?;
     stats.distinct_total += 1;
     if count > stats.max_obs {
@@ -3114,7 +3116,7 @@ fn write_profiles_indexed_streaming<K: KmerKey>(
 // Public entry point: count_inputs
 // ---------------------------------------------------------------------------
 
-/// Runs the bounded-memory parallel k-mer counting engine over one or more
+/// Runs the memory-budgeted spilling parallel k-mer counting engine over one or more
 /// FASTA/FASTQ (plain or `.gz`) files, dispatching to the fast `u64` path
 /// (`k <= 32`) or full `u128` path (`k = 33..=64`).
 pub fn count_inputs(inputs: &[PathBuf], cfg: &CountConfig) -> Result<CountSummary> {
@@ -3302,7 +3304,7 @@ fn count_inputs_generic<K: SortableKmerKey>(
     drop(workers);
 
     // -----------------------------------------------------------------------
-    // Decide bounded streaming path vs fast in-memory path for Stages 2 & 3
+    // Decide spilling streaming path vs fast in-memory path for Stages 2 & 3
     // -----------------------------------------------------------------------
     let sort_bytes_per_key = K::SORT_BYTES_PER_KEY;
     let max_part_bytes = store.part_total_bytes.iter().copied().max().unwrap_or(0);
@@ -3325,7 +3327,7 @@ fn count_inputs_generic<K: SortableKmerKey>(
     let spilled_to_disk = stage1_spill_file.is_some() || use_sharded_streaming;
 
     // -----------------------------------------------------------------------
-    // Stage 2: Bounded-concurrency partition counting
+    // Stage 2: Worker-capped partition counting
     // -----------------------------------------------------------------------
     let space = K::new_space(cfg.k);
     let shard_buf_budget = (budget_bytes / 5).clamp(512 * 1024, 32 * 1024 * 1024);
@@ -3850,6 +3852,27 @@ fn set_after_index_decode_hook<F: FnMut(&Path) + 'static>(hook: F) -> IndexDecod
         *slot.borrow_mut() = Some(Box::new(hook));
     });
     IndexDecodeHookGuard
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static RAW_COUNT_ADD_HOOK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) struct RawCountAddHookGuard;
+
+#[cfg(test)]
+impl Drop for RawCountAddHookGuard {
+    fn drop(&mut self) {
+        RAW_COUNT_ADD_HOOK.with(|slot| slot.set(0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_raw_count_add_hook(add: u64) -> RawCountAddHookGuard {
+    RAW_COUNT_ADD_HOOK.with(|slot| slot.set(add));
+    RawCountAddHookGuard
 }
 
 #[cfg(test)]
@@ -4522,5 +4545,56 @@ mod tests {
         assert_eq!(phdr.max_count_observed, 5);
         assert_eq!(phdr.saturated_counts, 0);
         assert_eq!(profs[0].counts, vec![5]);
+    }
+
+    #[test]
+    fn n50_exact_half_boundary_uses_ge_for_large_and_small_contigs() {
+        let mut large_half = LenHistogram::new();
+        for &len in &[8_000u64, 5_000, 3_000] {
+            large_half.add(len);
+        }
+        assert_eq!(large_half.n50(16_000), 8_000);
+
+        let mut small_half = LenHistogram::new();
+        for &len in &[800u64, 500, 300] {
+            small_half.add(len);
+        }
+        assert_eq!(small_half.n50(1_600), 800);
+    }
+
+    #[test]
+    fn partition_stats_merge_from_sums_saturated_total() {
+        let mut left = PartitionStats::new();
+        left.distinct_total = 10;
+        left.distinct_retained = 8;
+        left.total_occurrences = 50;
+        left.max_obs = u32::MAX;
+        left.max_retained = u32::MAX;
+        left.saturated_total = 3;
+        left.saturated_retained = 2;
+
+        let mut right = PartitionStats::new();
+        right.distinct_total = 12;
+        right.distinct_retained = 9;
+        right.total_occurrences = 70;
+        right.max_obs = u32::MAX;
+        right.max_retained = u32::MAX;
+        right.saturated_total = 5;
+        right.saturated_retained = 4;
+
+        left.merge_from(right);
+        assert_eq!(left.saturated_total, 8);
+        assert_eq!(left.saturated_retained, 6);
+        assert_eq!(left.distinct_total, 22);
+        assert_eq!(left.distinct_retained, 17);
+        assert_eq!(left.total_occurrences, 120);
+
+        let mut zero_left = PartitionStats::new();
+        let mut nonzero_right = PartitionStats::new();
+        nonzero_right.saturated_total = 4;
+        nonzero_right.saturated_retained = 1;
+        zero_left.merge_from(nonzero_right);
+        assert_eq!(zero_left.saturated_total, 4);
+        assert_eq!(zero_left.saturated_retained, 1);
     }
 }

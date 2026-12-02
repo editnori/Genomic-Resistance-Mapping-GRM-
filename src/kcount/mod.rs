@@ -9,7 +9,7 @@
 //!   `GRMKGR1\0`), counted table (`.ktab`, `GRMKTB1\0`), per-sequence count
 //!   profile (`.prof.bin`, `GRMPRF1\0`), and `.kset` v1 (`GRMKSET1`) unified
 //!   reader.
-//! - [`superkmer`]: bounded-memory parallel minimizer-bucketed super-k-mer
+//! - [`superkmer`]: memory-budgeted spilling parallel minimizer-bucketed super-k-mer
 //!   counter (`grm kcount count`) with `u32` counts capped at `2^32 - 1`,
 //!   exact histograms and QC metrics, and indexed parallel `.prof.bin` writing.
 
@@ -103,7 +103,7 @@ pub enum KcountCommand {
         /// Bottom-`s` MinHash sketch size.
         #[arg(long, default_value_t = 1000)]
         sketch_size: usize,
-        /// Target working-memory budget in MiB for bounded partitioning, merge,
+        /// Target working-memory budget in MiB for chunked partitioning, merge,
         /// and spilling.
         #[arg(long, default_value_t = 512)]
         max_memory_mb: usize,
@@ -1420,5 +1420,107 @@ mod tests {
                 assert!(!out_slot.exists());
             }
         }
+    }
+
+    #[test]
+    fn cli_count_default_refuses_u32_max_saturation_unless_flag_passed() {
+        use crate::kcount::format::KtabReader;
+        use crate::kcount::superkmer::set_raw_count_add_hook;
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct TestKcountCli {
+            #[command(flatten)]
+            args: KcountArgs,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("sat_cli.fa");
+        fs::write(&fa_path, format!(">c1\n{}\n", "ACGT".repeat(4))).unwrap();
+
+        // Default CLI parse has allow_saturation == false and refuses counts > u32::MAX.
+        let ktab_default = dir.path().join("default_refuse.ktab");
+        let parsed_default = TestKcountCli::try_parse_from([
+            "grm-kcount",
+            "count",
+            "--input",
+            fa_path.to_str().unwrap(),
+            "--k",
+            "11",
+            "--max-memory-mb",
+            "64",
+            "--out",
+            ktab_default.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed_default.args.command,
+            KcountCommand::Count {
+                allow_saturation: false,
+                ..
+            }
+        ));
+        let err = {
+            let _guard = set_raw_count_add_hook(u32::MAX as u64);
+            run_cli(parsed_default.args).unwrap_err()
+        };
+        let err_msg = format!("{err:#}");
+        assert!(err_msg.contains("u32::MAX"), "unexpected err: {err_msg}");
+        assert!(
+            err_msg.contains("--allow-saturation"),
+            "unexpected err: {err_msg}"
+        );
+        assert!(
+            !ktab_default.exists(),
+            "default saturation refusal must not write output table"
+        );
+
+        // CountConfig::default() also defaults allow_saturation == false and refuses overflow.
+        let ktab_cfg = dir.path().join("cfg_default_refuse.ktab");
+        let default_cfg = CountConfig {
+            k: 11,
+            max_memory_mb: 64,
+            out_path: ktab_cfg.clone(),
+            ..Default::default()
+        };
+        assert!(!default_cfg.allow_saturation);
+        let cfg_err = {
+            let _guard = set_raw_count_add_hook(u32::MAX as u64);
+            count_inputs(std::slice::from_ref(&fa_path), &default_cfg).unwrap_err()
+        };
+        assert!(format!("{cfg_err:#}").contains("--allow-saturation"));
+        assert!(!ktab_cfg.exists());
+
+        // Passing --allow-saturation clamps counts to u32::MAX and records saturated_counts.
+        let ktab_sat = dir.path().join("allow_sat.ktab");
+        let parsed_sat = TestKcountCli::try_parse_from([
+            "grm-kcount",
+            "count",
+            "--input",
+            fa_path.to_str().unwrap(),
+            "--k",
+            "11",
+            "--max-memory-mb",
+            "64",
+            "--allow-saturation",
+            "--out",
+            ktab_sat.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed_sat.args.command,
+            KcountCommand::Count {
+                allow_saturation: true,
+                ..
+            }
+        ));
+        {
+            let _guard = set_raw_count_add_hook(u32::MAX as u64);
+            run_cli(parsed_sat.args).unwrap();
+        }
+        let reader = KtabReader::open_verified(&ktab_sat).unwrap();
+        assert_eq!(reader.max_count_observed, u32::MAX);
+        assert!(reader.saturated_counts > 0);
+        assert_eq!(reader.saturated_counts, reader.n_kmers);
     }
 }

@@ -1725,3 +1725,532 @@ fn stale_dead_pid_spill_cleaned_and_signals_leave_zero_spill_files() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// 11. Ruling 124 boundary, spill/sub-run/shard, FASTQ, and CLI fault tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn n50_exact_half_boundary_contigs_yield_8000() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(124_010);
+    let fa_path = dir.path().join("n50_half.fa");
+    let text = format!(
+        ">c1\n{}\n>c2\n{}\n>c3\n{}\n",
+        random_dna(&mut rng, 8_000),
+        random_dna(&mut rng, 5_000),
+        random_dna(&mut rng, 3_000),
+    );
+    fs::write(&fa_path, text).unwrap();
+
+    let out_ktab = dir.path().join("n50_half.ktab");
+    let sum = count_inputs(
+        &[fa_path],
+        &CountConfig {
+            k: 21,
+            out_path: out_ktab,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(sum.qc.total_reads, 3);
+    assert_eq!(sum.qc.total_bases, 16_000);
+    assert_eq!(sum.qc.n50, 8_000);
+}
+
+#[test]
+fn max_count_boundary_retains_exact_limit_and_drops_above() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(124_020);
+    let k = 11usize;
+
+    let seq_c2 = random_dna(&mut rng, 40);
+    let seq_c3 = random_dna(&mut rng, 40);
+    let seq_c4 = random_dna(&mut rng, 40);
+
+    let mut records: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut fa_text = String::new();
+    for i in 0..2 {
+        fa_text.push_str(&format!(">a{i}\n{seq_c2}\n"));
+        records.push((format!("a{i}"), seq_c2.clone(), None));
+    }
+    for i in 0..3 {
+        fa_text.push_str(&format!(">b{i}\n{seq_c3}\n"));
+        records.push((format!("b{i}"), seq_c3.clone(), None));
+    }
+    for i in 0..4 {
+        fa_text.push_str(&format!(">c{i}\n{seq_c4}\n"));
+        records.push((format!("c{i}"), seq_c4.clone(), None));
+    }
+    let fa_path = dir.path().join("max_count.fa");
+    fs::write(&fa_path, fa_text).unwrap();
+
+    let slow = slow_count_records(&records, k, 0, 1);
+    let expected_kept: BTreeMap<String, u32> =
+        slow.counts.into_iter().filter(|&(_, c)| c <= 3).collect();
+    assert!(
+        expected_kept.values().any(|&c| c == 3),
+        "test fixture must contain k-mers with exact count 3"
+    );
+    assert!(
+        expected_kept.values().any(|&c| c == 2),
+        "test fixture must contain k-mers with count 2"
+    );
+
+    let out_ktab = dir.path().join("max_count.ktab");
+    let run = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            fa_path.to_str().unwrap(),
+            "--k",
+            "11",
+            "--max-count",
+            "3",
+            "--out",
+            out_ktab.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "cli --max-count 3 failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(summary["max_count"], 3);
+    assert_eq!(summary["max_count_retained"], 3);
+    assert_eq!(summary["distinct_retained"], expected_kept.len() as u64);
+
+    let got = decode_ktab_to_map(&out_ktab, k);
+    assert_eq!(got, expected_kept);
+}
+
+#[test]
+fn stage2_u128_subrun_spill_and_kway_merge_matches_in_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(124_023);
+    let k = 35usize;
+
+    // Two 60,000-bp random contigs repeated across 14 records (839,524 total
+    // 35-mer occurrences). With m = 1, virtually every 35-mer shares the same
+    // canonical 1-mer minimizer and routes into a single partition, forcing
+    // Stage 2 at --max-memory-mb 1 to split into multiple 262,144-key chunks,
+    // spill > 1 MiB u128 sub-runs to disk (24-byte entries crossing 32 KiB
+    // sub-run read buffers), and k-way merge repeated within-run counts.
+    let seq_a = random_dna(&mut rng, 60_000);
+    let seq_b = random_dna(&mut rng, 60_000);
+    let fa_path = dir.path().join("skew_u128.fa");
+    {
+        let mut f = File::create(&fa_path).unwrap();
+        for i in 0..5 {
+            writeln!(f, ">a1_{i}\n{seq_a}").unwrap();
+        }
+        for i in 0..5 {
+            writeln!(f, ">b1_{i}\n{seq_b}").unwrap();
+        }
+        for i in 0..2 {
+            writeln!(f, ">a2_{i}\n{seq_a}").unwrap();
+        }
+        for i in 0..2 {
+            writeln!(f, ">b2_{i}\n{seq_b}").unwrap();
+        }
+    }
+
+    let ktab_mem = dir.path().join("skew_mem.ktab");
+    let s_mem = count_inputs(
+        std::slice::from_ref(&fa_path),
+        &CountConfig {
+            k,
+            partitions: 16,
+            minimizer_len: Some(1),
+            max_memory_mb: 512,
+            out_path: ktab_mem.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let ktab_spill = dir.path().join("skew_spill.ktab");
+    let s_spill = count_inputs(
+        std::slice::from_ref(&fa_path),
+        &CountConfig {
+            k,
+            partitions: 16,
+            minimizer_len: Some(1),
+            max_memory_mb: 1,
+            out_path: ktab_spill.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let expected_occ = 14u64 * (60_000 - k as u64 + 1);
+    assert!(!s_mem.spilled_to_disk);
+    assert!(s_spill.spilled_to_disk);
+    assert_eq!(s_spill.histogram.total_occurrences, expected_occ);
+    assert_eq!(s_spill.histogram.max_count, 7);
+    assert_eq!(s_spill.max_count_retained, 7);
+    assert_eq!(s_spill.distinct_retained, s_mem.distinct_retained);
+    assert_eq!(s_spill.histogram, s_mem.histogram);
+    assert_eq!(s_spill.counts_sha256, s_mem.counts_sha256);
+    assert_eq!(sha256_file(&ktab_spill), sha256_file(&ktab_mem));
+}
+
+#[test]
+fn stage2_spills_at_half_memory_budget_without_stage1_spill() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(124_025);
+
+    // 100,000 random bases pack to ~35 KiB in Stage 1 (far below the 349 KiB
+    // Stage 1 ingest spill budget at 1 MiB, so Stage 1 stays in memory), while
+    // Stage 2's estimated in-memory footprint (~2.0 MiB) sits strictly between
+    // 0.5x (0.5 MiB) and 16x (16 MiB) of --max-memory-mb 1.
+    let fa_path = dir.path().join("half_budget.fa");
+    fs::write(
+        &fa_path,
+        format!(">c1\n{}\n", random_dna(&mut rng, 100_000)),
+    )
+    .unwrap();
+
+    let ktab_spill = dir.path().join("half_spill.ktab");
+    let s_spill = count_inputs(
+        std::slice::from_ref(&fa_path),
+        &CountConfig {
+            k: 31,
+            max_memory_mb: 1,
+            out_path: ktab_spill.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        s_spill.spilled_to_disk,
+        "expected Stage 2 to spill when estimated footprint exceeds 0.5x budget"
+    );
+
+    let ktab_mem = dir.path().join("half_mem.ktab");
+    let s_mem = count_inputs(
+        std::slice::from_ref(&fa_path),
+        &CountConfig {
+            k: 31,
+            max_memory_mb: 8,
+            out_path: ktab_mem.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        !s_mem.spilled_to_disk,
+        "expected in-memory path when estimated footprint is below 0.5x budget"
+    );
+
+    assert_eq!(s_spill.counts_sha256, s_mem.counts_sha256);
+    assert_eq!(sha256_file(&ktab_spill), sha256_file(&ktab_mem));
+}
+
+#[test]
+fn stage3_shard_read_handles_entries_split_across_64kib_buffer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(124_026);
+    let k = 35usize;
+
+    // 1.5 Mbp at k = 35 (20-byte u128 shard entries, 36-byte Stage 2 footprint
+    // estimate -> ~54 MB > 48 MiB at max_memory_mb = 96) flushes ~19.2 MiB
+    // across 256 super-buckets (~78.6 KiB per super-bucket chunk > 64 KiB read
+    // buffer, splitting 20-byte entries across 64 KiB refills).
+    let fa_path = dir.path().join("shard_64k.fa");
+    fs::write(
+        &fa_path,
+        format!(">c1\n{}\n", random_dna(&mut rng, 1_500_000)),
+    )
+    .unwrap();
+
+    let ktab_spill = dir.path().join("shard_spill.ktab");
+    let s_spill = count_inputs(
+        std::slice::from_ref(&fa_path),
+        &CountConfig {
+            k,
+            max_memory_mb: 96,
+            out_path: ktab_spill.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let ktab_mem = dir.path().join("shard_mem.ktab");
+    let s_mem = count_inputs(
+        std::slice::from_ref(&fa_path),
+        &CountConfig {
+            k,
+            max_memory_mb: 512,
+            out_path: ktab_mem.clone(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert!(s_spill.spilled_to_disk);
+    assert!(!s_mem.spilled_to_disk);
+    assert_eq!(s_spill.distinct_retained, s_mem.distinct_retained);
+    assert_eq!(s_spill.counts_sha256, s_mem.counts_sha256);
+    assert_eq!(sha256_file(&ktab_spill), sha256_file(&ktab_mem));
+}
+
+#[test]
+fn cli_rejects_fastq_longer_quality_line_and_bad_separator() {
+    let dir = tempfile::tempdir().unwrap();
+    let seq = "ACGT".repeat(3);
+
+    // S36: quality line longer than sequence line must exit non-zero.
+    let long_qual_fq = dir.path().join("long_qual.fq");
+    fs::write(
+        &long_qual_fq,
+        format!("@r1\n{seq}\n+\n{}\n", "I".repeat(seq.len() + 1)),
+    )
+    .unwrap();
+    let run_long = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            long_qual_fq.to_str().unwrap(),
+            "--k",
+            "7",
+            "--out",
+            dir.path().join("long_qual.ktab").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !run_long.status.success(),
+        "longer FASTQ quality line must fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&run_long.stderr).contains("differs from sequence length"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&run_long.stderr)
+    );
+
+    // S37: 3rd separator line not starting with '+' must exit non-zero.
+    for (idx, sep) in ["-", "x"].iter().enumerate() {
+        let bad_sep_fq = dir.path().join(format!("bad_sep_{idx}.fq"));
+        fs::write(
+            &bad_sep_fq,
+            format!("@r1\n{seq}\n{sep}\n{}\n", "I".repeat(seq.len())),
+        )
+        .unwrap();
+        let run_sep = grm_bin()
+            .args([
+                "kcount",
+                "count",
+                "--input",
+                bad_sep_fq.to_str().unwrap(),
+                "--k",
+                "7",
+                "--out",
+                dir.path()
+                    .join(format!("bad_sep_{idx}.ktab"))
+                    .to_str()
+                    .unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !run_sep.status.success(),
+            "FASTQ separator '{sep}' must fail"
+        );
+        assert!(
+            String::from_utf8_lossy(&run_sep.stderr).contains("malformed FASTQ separator"),
+            "unexpected stderr for '{sep}': {}",
+            String::from_utf8_lossy(&run_sep.stderr)
+        );
+    }
+}
+
+#[test]
+fn cli_profile_labels_continue_across_multiple_input_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(124_038);
+
+    let f1 = dir.path().join("in1.fa");
+    let f2 = dir.path().join("in2.fa");
+    fs::write(
+        &f1,
+        format!(
+            ">f1_a\n{}\n>f1_b\n{}\n",
+            random_dna(&mut rng, 40),
+            random_dna(&mut rng, 40)
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &f2,
+        format!(
+            ">f2_a\n{}\n>f2_b\n{}\n",
+            random_dna(&mut rng, 40),
+            random_dna(&mut rng, 40)
+        ),
+    )
+    .unwrap();
+
+    let out_ktab = dir.path().join("multi.ktab");
+    let out_prof = dir.path().join("multi.prof.bin");
+    let run = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            f1.to_str().unwrap(),
+            "--input",
+            f2.to_str().unwrap(),
+            "--k",
+            "11",
+            "--out",
+            out_ktab.to_str().unwrap(),
+            "--profile-out",
+            out_prof.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "multi-file profile count failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let (_, profs) = read_profiles_verified(&out_prof).unwrap();
+    let names: Vec<&str> = profs.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, vec!["r000001", "r000002", "r000003", "r000004"]);
+}
+
+#[test]
+fn cli_default_min_qual_is_zero_and_retains_q0_bases() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(124_005);
+    let k = 11usize;
+    let seq = random_dna(&mut rng, 50);
+    let qual = "!".repeat(seq.len()); // ASCII 33 == Phred Q0
+
+    let fq_path = dir.path().join("q0.fq");
+    fs::write(&fq_path, format!("@r1\n{seq}\n+\n{qual}\n")).unwrap();
+
+    let slow = slow_count_records(&[("r1".into(), seq.clone(), Some(qual))], k, 0, 1);
+    let out_ktab = dir.path().join("q0.ktab");
+    let run = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            fq_path.to_str().unwrap(),
+            "--k",
+            "11",
+            "--out",
+            out_ktab.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "default --min-qual run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let summary: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(summary["qc"]["min_qual_applied"], 0);
+    assert_eq!(summary["qc"]["valid_bases"], 50);
+    assert_eq!(summary["qc"]["masked_bases"], 0);
+    assert_eq!(summary["distinct_retained"], slow.counts.len() as u64);
+    assert_eq!(decode_ktab_to_map(&out_ktab, k), slow.counts);
+}
+
+#[test]
+fn cli_json_writers_create_missing_parent_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(124_006);
+
+    let fa_path = dir.path().join("in.fa");
+    fs::write(&fa_path, format!(">c1\n{}\n", random_dna(&mut rng, 40))).unwrap();
+
+    let out_ktab = dir.path().join("out.ktab");
+    let meta_path = dir.path().join("new_meta_dir/sub/meta.json");
+    let hist_path = dir.path().join("new_hist_dir/sub/hist.json");
+    assert!(!meta_path.parent().unwrap().exists());
+    assert!(!hist_path.parent().unwrap().exists());
+
+    let run = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            fa_path.to_str().unwrap(),
+            "--k",
+            "11",
+            "--out",
+            out_ktab.to_str().unwrap(),
+            "--meta-out",
+            meta_path.to_str().unwrap(),
+            "--hist-out",
+            hist_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "json parent-dir creation failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    assert!(meta_path.exists());
+    assert!(hist_path.exists());
+    let stdout_j: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    let meta_j: serde_json::Value = serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+    let hist_j: serde_json::Value = serde_json::from_slice(&fs::read(&hist_path).unwrap()).unwrap();
+    assert_eq!(meta_j, stdout_j);
+    assert_eq!(hist_j, stdout_j["histogram"]);
+}
+
+#[test]
+fn cli_help_lists_kcount_and_count_subcommands() {
+    let top = grm_bin().arg("--help").output().unwrap();
+    assert!(
+        top.status.success(),
+        "grm --help failed: {}",
+        String::from_utf8_lossy(&top.stderr)
+    );
+    let top_out = String::from_utf8(top.stdout).unwrap();
+    assert!(
+        top_out
+            .lines()
+            .any(|line| line.trim_start().starts_with("kcount")),
+        "grm --help missing kcount subcommand:\n{top_out}"
+    );
+
+    let sub = grm_bin().args(["kcount", "--help"]).output().unwrap();
+    assert!(
+        sub.status.success(),
+        "grm kcount --help failed: {}",
+        String::from_utf8_lossy(&sub.stderr)
+    );
+    let sub_out = String::from_utf8(sub.stdout).unwrap();
+    assert!(
+        sub_out
+            .lines()
+            .any(|line| line.trim_start().starts_with("count")),
+        "grm kcount --help missing count subcommand:\n{sub_out}"
+    );
+    assert!(sub_out.contains("inspect"));
+    assert!(sub_out.contains("convert-v1"));
+
+    let count_help = grm_bin()
+        .args(["kcount", "count", "--help"])
+        .output()
+        .unwrap();
+    assert!(count_help.status.success());
+    let count_help_out = String::from_utf8(count_help.stdout).unwrap();
+    assert!(
+        !count_help_out.to_ascii_lowercase().contains("bounded"),
+        "grm kcount count --help still mentions bounded:\n{count_help_out}"
+    );
+}
