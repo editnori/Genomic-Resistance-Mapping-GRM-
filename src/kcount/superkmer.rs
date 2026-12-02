@@ -464,7 +464,8 @@ fn check_duplicate_outputs(inputs: &[PathBuf], cfg: &CountConfig) -> Result<()> 
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
         };
-        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("output path for {flag}: create {}", parent.display()))?;
         confine::regular_or_absent(raw).with_context(|| format!("output path for {flag}"))?;
         let dir = fs::metadata(parent).with_context(|| format!("inspect {}", parent.display()))?;
         let mut part_name = name.clone();

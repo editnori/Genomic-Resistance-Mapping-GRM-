@@ -1470,8 +1470,8 @@ fn output_check_second_pass_refuses_blocked_paths_before_any_output() {
     let mut rng = ChaCha8Rng::seed_from_u64(2193);
     let input = d.join("in.fa");
     fs::write(&input, format!(">r1\n{}\n", random_dna(&mut rng, 3000))).unwrap();
-    // Each case is refused with `want` in the message, and none of its outputs
-    // is written.
+    // Each case is refused with `want` in the message, every want names the
+    // flag, and none of its outputs is written.
     let refused = |out: PathBuf, hist: Option<PathBuf>, meta: PathBuf, want: &str| {
         let res = count_inputs(
             std::slice::from_ref(&input),
@@ -1564,17 +1564,18 @@ fn output_check_second_pass_refuses_blocked_paths_before_any_output() {
         d.join("f.ktab"),
         None,
         d.join("q").join(".."),
-        "has no file name",
+        "output path for --meta-out has no file name",
     );
     // A parent the run cannot make: a regular file stands in its place.
     let plain = d.join("plain.txt");
     fs::write(&plain, b"made-up").unwrap();
-    let want = format!("create {}", plain.display());
+    let want = format!("output path for --meta-out: create {}", plain.display());
     refused(d.join("g.ktab"), None, plain.join("m.json"), &want);
     // A path whose text ends in `/` or `/.`.
     for end in ["/", "/."] {
         let meta = PathBuf::from(format!("{}{end}", d.join("s.json").display()));
-        refused(d.join("h.ktab"), None, meta, "ends in `/` or `/.`");
+        let want = "output path for --meta-out ends in `/` or `/.`";
+        refused(d.join("h.ktab"), None, meta, want);
     }
 
     // 2 tmpfs mounts whose root directories share an inode are 2 files, kept
@@ -1585,17 +1586,28 @@ fn output_check_second_pass_refuses_blocked_paths_before_any_output() {
         [ \"$(stat -c %i m1)\" = \"$(stat -c %i m2)\" ] || { echo skip-inode; exit 0; }; \
         \"$2\" kcount count --input \"$3\" --k 11 --out m1/r.ktab --meta-out m2/r.ktab \
         >/dev/null || exit 4; { test -f m1/r.ktab && test -f m2/r.ktab && echo two-files; } || exit 5";
+    if let Some((passed, text)) = in_mount_namespace(d, &input, script) {
+        assert!(passed && text.contains("two-files"), "{text}");
+    }
+}
+
+/// Runs `script` with `sh -c` in a new user and mount namespace, with `$1` the
+/// test's directory, `$2` the `grm` binary and `$3` the input. Where unshare is
+/// missing, a user namespace is barred, or the script prints a `skip-` line,
+/// it prints a skip line, the case stays on the by-hand list, and it returns
+/// `None`. Otherwise it returns whether the script passed, and its output.
+fn in_mount_namespace(d: &Path, input: &Path, script: &str) -> Option<(bool, String)> {
     let res = Command::new("unshare")
         .args(["-rm", "sh", "-c", script, "sh"])
         .arg(d)
         .arg(env!("CARGO_BIN_EXE_grm"))
-        .arg(&input)
+        .arg(input)
         .output();
     let res = match res {
         Ok(r) => r,
         Err(_) => {
             eprintln!("skip: unshare is missing, so the 2-mount case runs by hand");
-            return;
+            return None;
         }
     };
     let stdout = String::from_utf8_lossy(&res.stdout);
@@ -1606,16 +1618,13 @@ fn output_check_second_pass_refuses_blocked_paths_before_any_output() {
             "skip: no user namespace here ({}), so the 2-mount case runs by hand",
             stderr.trim()
         );
-        return;
+        return None;
     }
     if stdout.contains("skip-") {
         eprintln!("skip: {}", stdout.trim());
-        return;
+        return None;
     }
-    assert!(
-        res.status.success() && stdout.contains("two-files"),
-        "{stdout}{stderr}"
-    );
+    Some((res.status.success(), format!("{stdout}{stderr}")))
 }
 
 #[test]
@@ -1628,35 +1637,50 @@ fn output_check_refuses_an_output_or_part_path_that_is_an_input() {
     let fasta = format!(">r1\n{}\n", random_dna(&mut rng, 3000));
     let input = d.join("in.fa");
     fs::write(&input, &fasta).unwrap();
-    // Each case is refused with `want` in the message, the input keeps its
-    // bytes, and the table is not written.
+    // Each case is refused with `want` in the message, every input keeps its
+    // bytes, and the table keeps what it held before: nothing, or an old table.
+    let refused_all = |given: &[PathBuf],
+                       out: PathBuf,
+                       hist: Option<PathBuf>,
+                       meta: Option<PathBuf>,
+                       want: &str| {
+        let out_before = fs::read(&out).ok();
+        let res = count_inputs(
+            given,
+            &CountConfig {
+                k: 11,
+                out_path: out.clone(),
+                hist_out: hist,
+                meta_out: meta,
+                ..Default::default()
+            },
+        );
+        let err = format!("{:#}", res.unwrap_err());
+        assert!(err.contains(want), "{err}");
+        for p in given {
+            assert_eq!(fs::read(p).unwrap(), fasta.as_bytes(), "{err}");
+        }
+        assert_eq!(
+            fs::read(&out).ok(),
+            out_before,
+            "{} written before the refusal: {err}",
+            out.display()
+        );
+    };
     let refused =
         |given: &Path, out: PathBuf, hist: Option<PathBuf>, meta: Option<PathBuf>, want: &str| {
-            let res = count_inputs(
-                &[given.to_path_buf()],
-                &CountConfig {
-                    k: 11,
-                    out_path: out.clone(),
-                    hist_out: hist,
-                    meta_out: meta,
-                    ..Default::default()
-                },
-            );
-            let err = format!("{:#}", res.unwrap_err());
-            assert!(err.contains(want), "{err}");
-            assert_eq!(fs::read(given).unwrap(), fasta.as_bytes(), "{err}");
-            assert!(
-                !out.is_file(),
-                "{} written before the refusal: {err}",
-                out.display()
-            );
+            refused_all(&[given.to_path_buf()], out, hist, meta, want)
         };
-    let meta_in = "output path for --meta-out is the same file as input";
+    // Each want names the flag and the input as given.
+    let same =
+        |what: &str, given: &Path| format!("{what} is the same file as input {}", given.display());
+    let meta_in = "output path for --meta-out";
 
     // The summary named as the input, by its own path and through `..`.
-    refused(&input, d.join("a.ktab"), None, Some(input.clone()), meta_in);
+    let want = same(meta_in, &input);
+    refused(&input, d.join("a.ktab"), None, Some(input.clone()), &want);
     let back = d.join("sub").join("..").join("in.fa");
-    refused(&input, d.join("b.ktab"), None, Some(back), meta_in);
+    refused(&input, d.join("b.ktab"), None, Some(back), &want);
     // A hard link to the input is the same file.
     fs::hard_link(&input, d.join("hl.json")).unwrap();
     refused(
@@ -1664,23 +1688,66 @@ fn output_check_refuses_an_output_or_part_path_that_is_an_input() {
         d.join("c.ktab"),
         None,
         Some(d.join("hl.json")),
-        meta_in,
+        &want,
     );
     // The input given through a link, and the histogram at the file it names.
     symlink(&input, d.join("lk.fa")).unwrap();
-    let want = "output path for --hist-out is the same file as input";
+    let want = same("output path for --hist-out", &d.join("lk.fa"));
     refused(
         &d.join("lk.fa"),
         d.join("e.ktab"),
         Some(input.clone()),
         None,
-        want,
+        &want,
     );
     // An input at the table's `.part` name would be removed as a stale `.part`.
     let part_in = d.join("t.ktab.part");
     fs::write(&part_in, &fasta).unwrap();
-    let want = "temporary .part path for --out is the same file as input";
-    refused(&part_in, d.join("t.ktab"), None, None, want);
+    let want = same("temporary .part path for --out", &part_in);
+    refused(&part_in, d.join("t.ktab"), None, None, &want);
+    // 3 inputs with the summary at the middle one: the check reads every
+    // input, not the first or the last alone.
+    let (first, last) = (d.join("first.fa"), d.join("last.fa"));
+    fs::write(&first, &fasta).unwrap();
+    fs::write(&last, &fasta).unwrap();
+    let want = same(meta_in, &input);
+    let three = [first, input.clone(), last];
+    refused_all(&three, d.join("m3.ktab"), None, Some(input.clone()), &want);
+    // An old table at `--out` and the summary named as the input: the check
+    // goes on past an output that is no input, and the old table stays.
+    fs::write(d.join("old.ktab"), b"made-up old table").unwrap();
+    refused(&input, d.join("old.ktab"), None, Some(input.clone()), &want);
+    // The input and the summary both named through `made/..`, with `made`
+    // absent: the check reads the inputs after it makes the parents.
+    let through = d.join("made").join("..").join("in.fa");
+    assert!(!d.join("made").exists());
+    let want = same(meta_in, &through);
+    refused(
+        &through,
+        d.join("m4.ktab"),
+        None,
+        Some(through.clone()),
+        &want,
+    );
+    // A link to the input at the table's `.part` name is refused as a link.
+    symlink(&input, d.join("l.ktab.part")).unwrap();
+    let want = "temporary .part path for --out: refusing to write through symlink";
+    refused(&input, d.join("l.ktab"), None, None, want);
+    // An input that does not exist passes the check and stops where it is
+    // opened, with no output written.
+    let none = d.join("none.fa");
+    let res = count_inputs(
+        std::slice::from_ref(&none),
+        &CountConfig {
+            k: 11,
+            out_path: d.join("n.ktab"),
+            meta_out: Some(d.join("n.json")),
+            ..Default::default()
+        },
+    );
+    let err = format!("{:#}", res.unwrap_err());
+    assert!(err.contains(&format!("open {}", none.display())), "{err}");
+    assert!(!d.join("n.ktab").exists() && !d.join("n.json").exists());
 
     // The same input with outputs beside it is counted.
     let res = count_inputs(
@@ -1695,6 +1762,20 @@ fn output_check_refuses_an_output_or_part_path_that_is_an_input() {
     res.unwrap();
     assert!(d.join("ok.ktab").is_file() && d.join("ok.json").is_file());
     assert_eq!(fs::read(&input).unwrap(), fasta.as_bytes());
+
+    // The input and an old summary as 2 files with the same inode number on 2
+    // tmpfs mounts: the device keeps them apart, so the run passes, the input
+    // keeps its bytes and the summary replaces the old file.
+    let script = "cd \"$1\" && mkdir m1 m2 || exit 3; \
+        mount -t tmpfs none m1 && mount -t tmpfs none m2 || { echo skip-mount; exit 0; }; \
+        cp \"$3\" m1/in.fa && printf made-up > m2/old.json || exit 3; \
+        [ \"$(stat -c %i m1/in.fa)\" = \"$(stat -c %i m2/old.json)\" ] || { echo skip-inode; exit 0; }; \
+        \"$2\" kcount count --input m1/in.fa --k 11 --out m1/r.ktab --meta-out m2/old.json \
+        >/dev/null || exit 4; cmp -s \"$3\" m1/in.fa && test -f m1/r.ktab \
+        && [ \"$(cat m2/old.json)\" != made-up ] && echo kept-input || exit 5";
+    if let Some((passed, text)) = in_mount_namespace(d, &input, script) {
+        assert!(passed && text.contains("kept-input"), "{text}");
+    }
 }
 
 #[test]
