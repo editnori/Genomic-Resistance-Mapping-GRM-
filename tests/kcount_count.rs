@@ -1343,6 +1343,125 @@ fn cli_count_contracts_no_filename_leak_modality_minimizer_and_extensions() {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn duplicate_output_check_keys_by_parent_folder_and_file_name() {
+    use std::os::unix::fs::{MetadataExt, symlink};
+    // Made-up input: one random record from a fixed seed.
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut rng = ChaCha8Rng::seed_from_u64(219);
+    let input = d.join("in.fa");
+    fs::write(&input, format!(">r1\n{}\n", random_dna(&mut rng, 3000))).unwrap();
+    let run = |out: PathBuf, hist: Option<PathBuf>, meta: Option<PathBuf>| {
+        count_inputs(
+            std::slice::from_ref(&input),
+            &CountConfig {
+                k: 11,
+                out_path: out,
+                hist_out: hist,
+                meta_out: meta,
+                ..Default::default()
+            },
+        )
+    };
+    let refused = |out: PathBuf, hist: Option<PathBuf>, meta: Option<PathBuf>, want: &str| {
+        let err = format!("{:#}", run(out, hist, meta).unwrap_err());
+        assert!(err.contains(want), "{err}");
+    };
+    let dup = "duplicate output path";
+
+    let real_sub = d.join("real").join("sub");
+    fs::create_dir_all(&real_sub).unwrap();
+    symlink(&real_sub, d.join("link")).unwrap();
+    // A missing folder, `..`, then a linked folder: new/../link is real/sub.
+    let via_new = d.join("new").join("..").join("link");
+    refused(
+        real_sub.join("a.ktab"),
+        None,
+        Some(via_new.join("a.ktab")),
+        dup,
+    );
+    // The same, then `..` once more: new2/../link/.. is real.
+    let via_new2 = d.join("new2").join("..").join("link").join("..");
+    let real_b = d.join("real").join("b.json");
+    refused(
+        d.join("b.ktab"),
+        Some(real_b),
+        Some(via_new2.join("b.json")),
+        dup,
+    );
+    // A linked folder in the middle, with no `..`.
+    refused(
+        real_sub.join("c.ktab"),
+        None,
+        Some(d.join("link").join("c.ktab")),
+        dup,
+    );
+    // `.` and `..` in folders that do not exist yet.
+    let m_y = d.join("m").join("y");
+    let m_x_y = d.join("m").join("x").join("..").join(".").join("y");
+    refused(m_y.join("e.ktab"), None, Some(m_x_y.join("e.ktab")), dup);
+    // A dangling link whose target the earlier writer's folder makes.
+    symlink(d.join("made"), d.join("dangling")).unwrap();
+    let made = d.join("made").join("f.ktab");
+    refused(made, None, Some(d.join("dangling").join("f.ktab")), dup);
+
+    // A link as the last part, aimed at a finished table, is refused before
+    // any output is written, so the table keeps its inode.
+    let table = d.join("t.ktab");
+    run(table.clone(), None, None).unwrap();
+    let ino = fs::metadata(&table).unwrap().ino();
+    symlink(&table, d.join("last")).unwrap();
+    refused(table.clone(), None, Some(d.join("last")), "symlink");
+    assert_eq!(fs::metadata(&table).unwrap().ino(), ino);
+
+    // 2 names that differ only in case, and one name in 2 new folders, are 2 files.
+    let (upper, lower) = (d.join("g").join("Same.json"), d.join("g").join("same.json"));
+    run(d.join("g.ktab"), Some(upper.clone()), Some(lower.clone())).unwrap();
+    assert!(upper.is_file() && lower.is_file());
+    let (h1, h2) = (d.join("h1").join("s.json"), d.join("h2").join("s.json"));
+    run(d.join("h.ktab"), Some(h1.clone()), Some(h2.clone())).unwrap();
+    assert!(h1.is_file() && h2.is_file());
+
+    // From the working folder: a relative path against an absolute one, and
+    // `./x` against `x`.
+    let cli = |out: &str, meta: &str| {
+        grm_bin()
+            .current_dir(d)
+            .args(["kcount", "count", "--input", input.to_str().unwrap()])
+            .args(["--k", "11", "--out", out, "--meta-out", meta])
+            .output()
+            .unwrap()
+    };
+    let abs = d.join("rel.ktab");
+    for (out, meta) in [
+        ("rel.ktab", abs.to_str().unwrap()),
+        ("dot.ktab", "./dot.ktab"),
+    ] {
+        let res = cli(out, meta);
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(!res.status.success() && stderr.contains(dup), "{stderr}");
+    }
+
+    // A working folder deeper than the 4,096-byte path limit, where no full
+    // path can be built: link/../r.ktab is still real/r.ktab.
+    let script = format!(
+        "set -e; cd \"$1\"; i=0; while [ $i -lt 45 ]; do mkdir {n}; cd -P {n}; i=$((i+1)); done; \
+         mkdir -p real/sub; ln -s real/sub link; \
+         exec \"$2\" kcount count --input \"$3\" --k 11 --out real/r.ktab --meta-out link/../r.ktab",
+        n = "d".repeat(100)
+    );
+    let res = Command::new("sh")
+        .args(["-c", &script, "sh"])
+        .arg(d)
+        .arg(env!("CARGO_BIN_EXE_grm"))
+        .arg(&input)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(!res.status.success() && stderr.contains(dup), "{stderr}");
+}
+
+#[test]
 fn review_regressions_mixed_inputs_presence_only_duplicates_min_qual_and_empty_qc() {
     let dir = tempfile::tempdir().unwrap();
 

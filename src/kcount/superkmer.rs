@@ -49,10 +49,11 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
+use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{BufRead, BufWriter, Seek, SeekFrom, Write};
-use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -412,43 +413,14 @@ fn create_anonymous_spill_file(base: Option<&Path>, label: &str) -> Result<File>
 // Output path collision validation & memory-scaled worker concurrency
 // ---------------------------------------------------------------------------
 
-/// Canonicalizes the longest existing prefix of an output path as written,
-/// with its `.` and `..` components kept, so the kernel resolves each symlink
-/// before the `..` that follows it. The rest of the path does not exist yet,
-/// so it holds no symlink, and its `.` and `..` collapse lexically. Duplicate
-/// paths (relative, `.`, `..` and symlinked parents) are then detected before
-/// Stage 1 begins.
-fn normalize_output_path(path: &Path) -> PathBuf {
-    let abs = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(path))
-            .unwrap_or_else(|_| path.to_path_buf())
-    };
-    let comps: Vec<Component> = abs.components().collect();
-    let mut split = comps.len();
-    let mut out = PathBuf::new();
-    while split > 0 {
-        let prefix: PathBuf = comps[..split].iter().collect();
-        if let Ok(canon) = fs::canonicalize(&prefix) {
-            out = canon;
-            break;
-        }
-        split -= 1;
-    }
-    for comp in &comps[split..] {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
+/// Refuses 2 output flags that name one file, or an output that names another
+/// output's `.part` file, before Stage 1 begins. Each output is keyed by the
+/// device and inode of its parent folder plus its file name. The parent folders
+/// are made first, in writer order, as each writer makes its own, so the key
+/// reads the folder the kernel will open, through links, `.`, `..`, mounts and
+/// working folders too deep to name. A link or other non-regular file at an
+/// output path is refused here, before any output is written. A refused run can
+/// leave behind the empty folders it made.
 fn check_duplicate_outputs(cfg: &CountConfig) -> Result<()> {
     let mut outputs: Vec<(&'static str, &Path)> = vec![("--out", cfg.out_path.as_path())];
     if let Some(p) = cfg.gr_kset_out.as_deref() {
@@ -464,26 +436,38 @@ fn check_duplicate_outputs(cfg: &CountConfig) -> Result<()> {
         outputs.push(("--meta-out", p));
     }
 
-    let mut seen_targets: HashMap<PathBuf, &'static str> = HashMap::new();
-    let mut seen_parts: HashMap<PathBuf, &'static str> = HashMap::new();
-    let mut normalized: Vec<(&'static str, &Path, PathBuf, PathBuf)> =
-        Vec::with_capacity(outputs.len());
+    type OutputKey = (u64, u64, OsString);
+    let mut seen_targets: HashMap<OutputKey, &'static str> = HashMap::new();
+    let mut seen_parts: HashMap<OutputKey, &'static str> = HashMap::new();
+    let mut keyed: Vec<(&'static str, &Path, OutputKey)> = Vec::with_capacity(outputs.len());
 
     for (flag, raw) in outputs {
-        let norm = normalize_output_path(raw);
-        let part_norm = confine::suffixed(&norm, ".part");
-        if let Some(prev_flag) = seen_targets.insert(norm.clone(), flag) {
+        let name = raw
+            .file_name()
+            .with_context(|| format!("output path for {flag} has no file name: {}", raw.display()))?
+            .to_os_string();
+        let parent = match raw.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        confine::regular_or_absent(raw)?;
+        let dir = fs::metadata(parent).with_context(|| format!("inspect {}", parent.display()))?;
+        let mut part_name = name.clone();
+        part_name.push(".part");
+        let key: OutputKey = (dir.dev(), dir.ino(), name);
+        if let Some(prev_flag) = seen_targets.insert(key.clone(), flag) {
             bail!(
                 "duplicate output path for {prev_flag} and {flag}: {}",
                 raw.display()
             );
         }
-        seen_parts.insert(part_norm.clone(), flag);
-        normalized.push((flag, raw, norm, part_norm));
+        seen_parts.insert((dir.dev(), dir.ino(), part_name), flag);
+        keyed.push((flag, raw, key));
     }
 
-    for (flag, raw, norm, _) in &normalized {
-        if let Some(part_owner) = seen_parts.get(norm)
+    for (flag, raw, key) in &keyed {
+        if let Some(part_owner) = seen_parts.get(key)
             && part_owner != flag
         {
             bail!(
