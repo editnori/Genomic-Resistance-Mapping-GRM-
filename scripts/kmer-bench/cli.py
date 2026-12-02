@@ -226,16 +226,43 @@ def _cmd_run(args: argparse.Namespace) -> int:
         raise ValueError("cannot combine --dry-run and --mock")
     mode = "dry-run" if args.dry_run else ("mock" if args.mock else "real")
     plans = _build_plans(args, cohort_manifest=manifest)
-    results = [
-        runners.execute_case(
-            plan=p,
-            cohort_manifest=manifest,
-            cohort_dir=cohort_dir,
-            mode=mode,
-            skip_missing=not args.fail_missing,
-        )
-        for p in plans
-    ]
+    results: List[Dict[str, Any]] = []
+    for p in plans:
+        try:
+            rec = runners.execute_case(
+                plan=p,
+                cohort_manifest=manifest,
+                cohort_dir=cohort_dir,
+                mode=mode,
+                skip_missing=not args.fail_missing,
+            )
+        except runners.CaseRefusedError as exc:
+            rec = runners.build_refused_record(
+                plan=p,
+                cohort_manifest=manifest,
+                cohort_dir=cohort_dir,
+                mode=mode,
+                reason=str(exc),
+            )
+            print(
+                f"refused {p.workload} {p.tool} ({p.variant}): {rec['notes']}",
+                file=sys.stderr,
+                flush=True,
+            )
+        except runners.CaseCleanupError as exc:
+            rec = runners.build_refused_record(
+                plan=p,
+                cohort_manifest=manifest,
+                cohort_dir=cohort_dir,
+                mode=mode,
+                reason=str(exc),
+            )
+            print(
+                f"refused {p.workload} {p.tool} ({p.variant}): {rec['notes']}",
+                file=sys.stderr,
+                flush=True,
+            )
+        results.append(rec)
     cohort_ids = [str(g["genome"]) for g in manifest.get("genomes", []) if g.get("genome")]
     report = runners.build_bench_report(
         results,
@@ -254,7 +281,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     failed = [
         r
         for r in results
-        if r["status"].startswith("failed") or r["status"] in ("parity_failed", "self_check_failed")
+        if r["status"].startswith("failed")
+        or r["status"] in ("parity_failed", "self_check_failed", "refused")
     ]
     print(
         f"wrote {json_path} and {tsv_path} ({len(results)} cases, mode={mode}, "

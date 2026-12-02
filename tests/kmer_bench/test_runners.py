@@ -3998,8 +3998,10 @@ ob.extend(struct.pack('<Q', off))
             self.assertEqual(outside_file.read_bytes(), b"KEEP_OUTSIDE_DIR")
 
     def test_refuse_symlinked_grm_staging_dirs_without_touching_outside_files(self):
-        # Ruling 131: refuse symlinked grm_data, fasta/, species/, or species/<slug>/ BEFORE
-        # staging, clearing plan.temp_dirs, or touching any entry inside an outside directory.
+        # Ruling 131 + Ruling 138 (M03, M07, M09): refuse live symlinks, dangling symlinks, and
+        # plain files at grm_data, fasta/, species/, and species/<slug>/ BEFORE staging, clearing
+        # plan.temp_dirs, or touching any entry inside an outside directory, with exact full
+        # 1-line refusal messages.
         def _snapshot_tree(base: pathlib.Path):
             snap = {}
             for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
@@ -4037,11 +4039,16 @@ sys.exit(99)
 """,
             )
 
-            # Build all four linked-directory scenarios using grm T3 (whose plan.temp_dirs includes ksets).
+            # 1. Live symlink at all four GRM directory levels on grm T3 (plan.temp_dirs includes ksets).
             slug = "synthetic_sp"
-            scenarios = ("fasta", "species_slug", "species", "grm_data")
-            for kind in scenarios:
-                with self.subTest(linked_dir=kind):
+            scenarios = (
+                ("fasta", "grm fasta"),
+                ("species_slug", f"grm species/{slug}"),
+                ("species", "grm species"),
+                ("grm_data", "grm grm_data"),
+            )
+            for kind, label in scenarios:
+                with self.subTest(live_symlink=kind):
                     run_dir = root / f"run_{kind}"
                     plan = runners.build_command_plan(
                         "grm", "T3", cdir, run_dir, k=31, min_support=2,
@@ -4056,7 +4063,7 @@ sys.exit(99)
                         (outside / "stale_outside.fna.gz").write_bytes(b"OUTSIDE_FASTA_STALE_02\n")
                         (outside / "unrelated.txt").write_bytes(b"KEEP_OUTSIDE_FASTA\n")
                         (grm_data / "species" / slug).mkdir(parents=True, exist_ok=True)
-                        os.symlink(outside, grm_data / "fasta")
+                        link_path = grm_data / "fasta"
                     elif kind == "species_slug":
                         (outside / "genomes.txt").write_bytes(b"outside_g0\noutside_g1\n")
                         (outside / "ksets").mkdir()
@@ -4068,7 +4075,7 @@ sys.exit(99)
                         (outside / "counted.json").write_bytes(b'{"sentinel": true}\n')
                         (grm_data / "fasta").mkdir(parents=True, exist_ok=True)
                         (grm_data / "species").mkdir(parents=True, exist_ok=True)
-                        os.symlink(outside, grm_data / "species" / slug)
+                        link_path = grm_data / "species" / slug
                     elif kind == "species":
                         sp_out = outside / slug
                         (sp_out / "ksets").mkdir(parents=True)
@@ -4077,7 +4084,7 @@ sys.exit(99)
                         (sp_out / "ksets" / "sentinel.kset").write_bytes(b"OUTSIDE_SPECIES_KSET\n")
                         (sp_out / "matrix-partials" / "sentinel.bin").write_bytes(b"OUTSIDE_SPECIES_PARTIAL\n")
                         (grm_data / "fasta").mkdir(parents=True, exist_ok=True)
-                        os.symlink(outside, grm_data / "species")
+                        link_path = grm_data / "species"
                     else:
                         (outside / "fasta").mkdir()
                         (outside / "fasta" / "stale_outside.fna.gz").write_bytes(b"OUTSIDE_ROOT_FASTA\n")
@@ -4086,41 +4093,107 @@ sys.exit(99)
                         (sp_out / "genomes.txt").write_bytes(b"outside_root_g0\n")
                         (sp_out / "ksets" / "sentinel.kset").write_bytes(b"OUTSIDE_ROOT_KSET\n")
                         grm_data.parent.mkdir(parents=True, exist_ok=True)
-                        os.symlink(outside, grm_data)
+                        link_path = grm_data
+                    os.symlink(outside, link_path)
 
+                    want_msg = f"refusing symlinked {label} directory: {link_path}"
                     before = _snapshot_tree(outside)
 
-                    with self.assertRaisesRegex(ValueError, "symlink"):
+                    with self.assertRaises(runners.CaseRefusedError) as cm_stage:
                         runners.stage_grm_data_dir(cdir, manifest, grm_data, slug)
+                    self.assertEqual(str(cm_stage.exception), want_msg)
                     self.assertEqual(_snapshot_tree(outside), before)
 
-                    with self.assertRaisesRegex(ValueError, "symlink"):
+                    with self.assertRaises(runners.CaseRefusedError) as cm_pre:
                         runners._prepare_grm_prerequisites(plan, manifest, cdir)
+                    self.assertEqual(str(cm_pre.exception), want_msg)
                     self.assertEqual(_snapshot_tree(outside), before)
 
-                    with self.assertRaisesRegex(ValueError, "symlink"):
+                    with self.assertRaises(runners.CaseRefusedError) as cm_exec:
                         runners.execute_case(plan, manifest, cdir, mode="real", skip_missing=False)
+                    self.assertEqual(str(cm_exec.exception), want_msg)
                     self.assertEqual(_snapshot_tree(outside), before)
                     self.assertFalse(call_log.exists())
 
-            # Non-directory regular file at fasta/ or species/<slug>/ is also refused untouched.
-            for kind in ("fasta", "species_slug"):
-                with self.subTest(regular_file=kind):
-                    gdata = root / f"reg_{kind}" / "grm_data"
+            # 2. Dangling symlink (target does not exist) at all four GRM directory levels (M03, M09).
+            for kind, label in scenarios:
+                with self.subTest(dangling_symlink=kind):
+                    run_dir = root / f"run_dangling_{kind}"
+                    plan = runners.build_command_plan(
+                        "grm", "T3", cdir, run_dir, k=31, min_support=2,
+                        species_slug=slug, binary_override=str(grm_stub), cohort_manifest=manifest,
+                    )
+                    grm_data = pathlib.Path(plan.grm_data_dir or "")
+                    missing_target = root / f"nonexistent_target_{kind}"
+                    self.assertFalse(missing_target.exists())
                     if kind == "fasta":
-                        gdata.mkdir(parents=True)
-                        blocker = gdata / "fasta"
+                        grm_data.mkdir(parents=True, exist_ok=True)
+                        link_path = grm_data / "fasta"
+                    elif kind == "species_slug":
+                        (grm_data / "species").mkdir(parents=True, exist_ok=True)
+                        link_path = grm_data / "species" / slug
+                    elif kind == "species":
+                        grm_data.mkdir(parents=True, exist_ok=True)
+                        link_path = grm_data / "species"
                     else:
-                        (gdata / "species").mkdir(parents=True)
-                        blocker = gdata / "species" / slug
+                        grm_data.parent.mkdir(parents=True, exist_ok=True)
+                        link_path = grm_data
+                    os.symlink(missing_target, link_path)
+                    self.assertTrue(link_path.is_symlink())
+                    self.assertFalse(link_path.exists())
+
+                    want_msg = f"refusing symlinked {label} directory: {link_path}"
+                    for call in (
+                        lambda: runners.stage_grm_data_dir(cdir, manifest, grm_data, slug),
+                        lambda: runners._prepare_grm_prerequisites(plan, manifest, cdir),
+                        lambda: runners.execute_case(plan, manifest, cdir, mode="real", skip_missing=False),
+                    ):
+                        with self.assertRaises(runners.CaseRefusedError) as cm:
+                            call()
+                        self.assertEqual(str(cm.exception), want_msg)
+                    self.assertTrue(link_path.is_symlink())
+                    self.assertFalse(missing_target.exists())
+                    self.assertFalse(call_log.exists())
+
+            # 3. Non-directory plain file at all four GRM directory levels (M07, M09).
+            for kind, label in scenarios:
+                with self.subTest(regular_file=kind):
+                    run_dir = root / f"run_reg_{kind}"
+                    plan = runners.build_command_plan(
+                        "grm", "T3", cdir, run_dir, k=31, min_support=2,
+                        species_slug=slug, binary_override=str(grm_stub), cohort_manifest=manifest,
+                    )
+                    grm_data = pathlib.Path(plan.grm_data_dir or "")
+                    if kind == "fasta":
+                        grm_data.mkdir(parents=True, exist_ok=True)
+                        blocker = grm_data / "fasta"
+                    elif kind == "species_slug":
+                        (grm_data / "species").mkdir(parents=True, exist_ok=True)
+                        blocker = grm_data / "species" / slug
+                    elif kind == "species":
+                        grm_data.mkdir(parents=True, exist_ok=True)
+                        blocker = grm_data / "species"
+                    else:
+                        grm_data.parent.mkdir(parents=True, exist_ok=True)
+                        blocker = grm_data
                     blocker.write_bytes(b"REGULAR_FILE_SENTINEL\n")
-                    with self.assertRaisesRegex(ValueError, "non-directory"):
-                        runners.stage_grm_data_dir(cdir, manifest, gdata, slug)
+
+                    want_msg = f"refusing non-directory {label} path: {blocker}"
+                    for call in (
+                        lambda: runners.stage_grm_data_dir(cdir, manifest, grm_data, slug),
+                        lambda: runners._prepare_grm_prerequisites(plan, manifest, cdir),
+                        lambda: runners.execute_case(plan, manifest, cdir, mode="real", skip_missing=False),
+                    ):
+                        with self.assertRaises(runners.CaseRefusedError) as cm:
+                            call()
+                        self.assertEqual(str(cm.exception), want_msg)
                     self.assertEqual(blocker.read_bytes(), b"REGULAR_FILE_SENTINEL\n")
+                    self.assertFalse(call_log.exists())
 
     def test_execute_case_empties_temp_dirs_before_case_start(self):
-        # Ruling 131: execute_case clears each case's tmp/ (plan.temp_dirs) before DiskSampler starts
-        # so leftover files from a prior or killed run never inflate peak_temp_bytes.
+        # Ruling 131 + Ruling 138 (M26): execute_case clears leftover files inside a real tmp/
+        # before DiskSampler starts, refuses a symlinked tmp/ without touching outside files,
+        # and _remove_path_safely directly unlinks a symlinked out/ or tmp/ without following it.
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             cdir = root / "cohort21"
@@ -4171,8 +4244,8 @@ sys.exit(2)
             self.assertFalse(nested_dir.exists())
             self.assertLess(rec["disk"]["peak_temp_bytes"], 65536)
 
-            # If tmp/ was replaced with a symlink to an outside directory, execute_case unlinks
-            # the symlink without modifying outside files and recreates a clean real tmp/ dir.
+            # Under Ruling 138, a symlinked tmp/ is REFUSED before cleanup (not silently unlinked)
+            # and leaves both the symlink and outside files untouched.
             outside_tmp = root / "outside_tmp_dir"
             outside_tmp.mkdir()
             outside_file = outside_tmp / "outside_keep.bin"
@@ -4181,12 +4254,632 @@ sys.exit(2)
             os.symlink(outside_tmp, tmp_dir)
             self.assertTrue(tmp_dir.is_symlink())
 
-            rec2 = runners.execute_case(plan, manifest, cdir, mode="real", skip_missing=False)
-            self.assertEqual(rec2["status"], "ok", rec2)
-            self.assertTrue(rec2["parity"]["ok"])
-            self.assertTrue(tmp_dir.is_dir() and not tmp_dir.is_symlink())
+            with self.assertRaises(runners.CaseRefusedError) as cm_tmp:
+                runners.execute_case(plan, manifest, cdir, mode="real", skip_missing=False)
+            self.assertEqual(str(cm_tmp.exception), f"refusing symlinked tmp directory: {tmp_dir}")
+            self.assertTrue(tmp_dir.is_symlink())
             self.assertEqual(outside_file.stat().st_size, leftover_size)
-            self.assertLess(rec2["disk"]["peak_temp_bytes"], 65536)
+
+            # Direct _remove_path_safely check (kills M26 on _remove_path_safely): unlinks a
+            # linked out/ directory and dangling symlink without touching any outside target.
+            outside_out = root / "outside_out_dir"
+            outside_out.mkdir()
+            outside_out_file = outside_out / "keep_out.txt"
+            outside_out_file.write_bytes(b"KEEP_OUTSIDE_OUT\n")
+            linked_out = root / "direct_linked_out"
+            os.symlink(outside_out, linked_out)
+            self.assertTrue(linked_out.is_symlink())
+            runners._remove_path_safely(linked_out)
+            self.assertFalse(linked_out.is_symlink() or linked_out.exists())
+            self.assertEqual(outside_out_file.read_bytes(), b"KEEP_OUTSIDE_OUT\n")
+
+            dangling_link = root / "direct_dangling_link"
+            os.symlink(root / "no_such_target_dir", dangling_link)
+            self.assertTrue(dangling_link.is_symlink())
+            runners._remove_path_safely(dangling_link)
+            self.assertFalse(dangling_link.is_symlink() or dangling_link.exists())
+
+            runners._remove_path_safely(tmp_dir)
+            self.assertFalse(tmp_dir.is_symlink() or tmp_dir.exists())
+            self.assertEqual(outside_file.stat().st_size, leftover_size)
+
+    def test_refuse_linked_work_case_out_tmp_dirs_and_allow_symlinked_out_dir(self):
+        # Ruling 138 (linked work/, work/<case>/, out/, tmp/ + M26 + symlinked --out-dir allowed):
+        # Refuse live links, dangling links, and plain files at work/, work/<case>/, out/, and tmp/
+        # for both non-grm and grm cases with exact 1-line messages and zero outside mutations,
+        # while still allowing a symlinked top-level output directory to run cleanly.
+        def _snapshot_tree(base: pathlib.Path):
+            snap = {}
+            for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+                cur = pathlib.Path(dirpath)
+                rel_dir = cur.relative_to(base).as_posix()
+                snap[rel_dir] = ("dir", None)
+                for dname in sorted(dirnames):
+                    dp = cur / dname
+                    rel = dp.relative_to(base).as_posix()
+                    if dp.is_symlink():
+                        snap[rel] = ("symlink", os.readlink(dp))
+                for fname in sorted(filenames):
+                    fp = cur / fname
+                    rel = fp.relative_to(base).as_posix()
+                    if fp.is_symlink():
+                        snap[rel] = ("symlink", os.readlink(fp))
+                    else:
+                        snap[rel] = ("file", fp.read_bytes())
+            return snap
+
+        iso = bool(sys.flags.isolated)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort21"
+            manifest = self._make_cohort(
+                cdir, seed=605, n_genomes=2, k=21, core_len=240, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=80, n_plasmids=0, generate_reads=False,
+            )
+            call_log = root / "never_called.log"
+            never_stub = _write_exec_script(
+                root / "bin" / "never_called",
+                f"""import sys
+if sys.argv[1:] == ['--version']:
+    print('stub 1.0')
+    sys.exit(0)
+with open({str(call_log)!r}, 'a', encoding='utf-8') as lf:
+    lf.write(' '.join(sys.argv[1:]) + '\\n')
+sys.exit(99)
+""",
+            )
+            jf_good = _write_exec_script(
+                root / "bin" / "jellyfish_good",
+                f"""import pathlib, sys
+sys.path.insert(0, {str(common.SCRIPT_DIR)!r})
+import parity
+args = sys.argv[1:]
+if args == ['--version']:
+    print('jellyfish 2.3.1')
+    sys.exit(0)
+if args and args[0] == 'count':
+    k = int(args[args.index('-m') + 1])
+    out_path = pathlib.Path(args[args.index('-o') + 1])
+    fasta_path = pathlib.Path(args[-1])
+    space = parity.KmerSpace(k)
+    res = parity.count_file(fasta_path, k=k, min_abundance=1)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f'{{space.decode(km)}}\\t{{cnt}}\\n' for km, cnt in sorted(res.counts.items())]
+    out_path.write_text(''.join(lines), encoding='utf-8')
+    sys.exit(0)
+sys.exit(2)
+""",
+            )
+            grm_good = _write_exec_script(
+                root / "bin" / "grm_good",
+                f"""import json, pathlib, sys
+sys.path.insert(0, {str(common.SCRIPT_DIR)!r})
+import parity
+args = sys.argv[1:]
+data_dir = pathlib.Path(args[args.index('--data') + 1])
+sp = args[args.index('--species') + 1]
+k = int(args[args.index('--k') + 1])
+space = parity.KmerSpace(k)
+kdir = data_dir / 'species' / sp / 'ksets'
+kdir.mkdir(parents=True, exist_ok=True)
+gids = [ln.strip() for ln in (data_dir / 'species' / sp / 'genomes.txt').read_text(encoding='utf-8').splitlines() if ln.strip()]
+for gid in gids:
+    res = parity.count_file(data_dir / 'fasta' / f'{{gid}}.fna.gz', k=k, min_abundance=1)
+    parity.write_kset(kdir / f'{{gid}}.kset', gid, space, res.mixed_sorted)
+    (kdir / f'{{gid}}.json').write_text(
+        json.dumps({{'genome_id': gid, 'n_kmers': res.distinct_kept, 'kset_digest': res.fnv1a64_digest}}, allow_nan=False),
+        encoding='utf-8',
+    )
+""",
+            )
+
+            # 1. Refuse live symlink, dangling symlink, and plain file at work/, work/<case>/,
+            #    out/, and tmp/ for BOTH non-grm (jellyfish T1) and grm (T1).
+            for tool, wl in (("jellyfish", "T1"), ("grm", "T1")):
+                for target_kind in ("work", "case", "out", "tmp"):
+                    for mode_kind in ("live_symlink", "dangling_symlink", "plain_file"):
+                        with self.subTest(tool=tool, wl=wl, dir=target_kind, form=mode_kind):
+                            out_root = root / f"out_{tool}_{target_kind}_{mode_kind}"
+                            out_root.mkdir(parents=True, exist_ok=True)
+                            run_dir = out_root / "work"
+                            case_dir = run_dir / f"{wl}_{tool}_default"
+                            if target_kind == "work":
+                                bad_path = run_dir
+                            elif target_kind == "case":
+                                run_dir.mkdir(parents=True, exist_ok=True)
+                                bad_path = case_dir
+                            elif target_kind == "out":
+                                case_dir.mkdir(parents=True, exist_ok=True)
+                                bad_path = case_dir / "out"
+                            else:
+                                case_dir.mkdir(parents=True, exist_ok=True)
+                                bad_path = case_dir / "tmp"
+
+                            outside = root / f"outside_{tool}_{target_kind}_{mode_kind}"
+                            if mode_kind == "live_symlink":
+                                outside.mkdir(parents=True, exist_ok=True)
+                                (outside / "sentinel.txt").write_bytes(b"OUTSIDE_SENTINEL_BYTES\n")
+                                sub_out = outside / f"{wl}_{tool}_default" / "out"
+                                sub_out.mkdir(parents=True, exist_ok=True)
+                                (sub_out / "mer_counts.jf").write_bytes(b"KEEP_EXISTING_OUT\n")
+                                os.symlink(outside, bad_path)
+                                before = _snapshot_tree(outside)
+                                want_msg = f"refusing symlinked {target_kind} directory: {bad_path}"
+                            elif mode_kind == "dangling_symlink":
+                                missing_target = root / f"missing_{tool}_{target_kind}_{mode_kind}"
+                                os.symlink(missing_target, bad_path)
+                                before = None
+                                want_msg = f"refusing symlinked {target_kind} directory: {bad_path}"
+                            else:
+                                bad_path.write_bytes(b"PLAIN_FILE_BLOCKER\n")
+                                before = None
+                                want_msg = f"refusing non-directory {target_kind} path: {bad_path}"
+
+                            plan = runners.build_command_plan(
+                                tool, wl, cdir, run_dir, k=21,
+                                binary_override=str(never_stub), cohort_manifest=manifest,
+                            )
+                            with self.assertRaises(runners.CaseRefusedError) as cm:
+                                runners.execute_case(plan, manifest, cdir, mode="real", skip_missing=False)
+                            self.assertEqual(str(cm.exception), want_msg)
+                            self.assertFalse(call_log.exists())
+
+                            if mode_kind == "live_symlink":
+                                self.assertTrue(bad_path.is_symlink())
+                                self.assertEqual(_snapshot_tree(outside), before)
+                            elif mode_kind == "dangling_symlink":
+                                self.assertTrue(bad_path.is_symlink())
+                                self.assertFalse(bad_path.exists())
+                            else:
+                                self.assertEqual(bad_path.read_bytes(), b"PLAIN_FILE_BLOCKER\n")
+
+            # 2. A symlinked top-level output directory pointing to a real directory STILL SUCCEEDS
+            #    both via direct build_command_plan/execute_case and via cli.py run --out-dir.
+            real_out_direct = root / "real_out_direct"
+            real_out_direct.mkdir()
+            link_out_direct = root / "link_out_direct"
+            os.symlink(real_out_direct, link_out_direct)
+            self.assertTrue(link_out_direct.is_symlink())
+
+            plan_jf = runners.build_command_plan(
+                "jellyfish", "T1", cdir, link_out_direct / "work", k=21,
+                binary_override=str(jf_good), cohort_manifest=manifest,
+            )
+            rec_jf = runners.execute_case(plan_jf, manifest, cdir, mode="real", skip_missing=False)
+            self.assertEqual(rec_jf["status"], "ok", rec_jf)
+            self.assertTrue(rec_jf["parity"]["ok"])
+
+            real_out_cli = root / "real_out_cli"
+            real_out_cli.mkdir()
+            link_out_cli = root / "link_out_cli"
+            os.symlink(real_out_cli, link_out_cli)
+            self.assertTrue(link_out_cli.is_symlink())
+
+            proc = common.run_guarded_cli_subprocess(
+                [
+                    "run", "--cohort-dir", str(cdir), "--out-dir", str(link_out_cli),
+                    "--workloads", "T1", "--tools", "grm", "--k", "21",
+                    "--grm-bin", str(grm_good), "--fail-missing",
+                ],
+                isolated=iso,
+            )
+            self.assertEqual(proc.returncode, 0, (proc.stdout, proc.stderr))
+            self.assertTrue((real_out_cli / "bench.json").is_file())
+            doc = runners.loads_strict_json((real_out_cli / "bench.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(doc["results"]), 1)
+            self.assertEqual(doc["results"][0]["status"], "ok")
+            self.assertTrue(doc["results"][0]["parity"]["ok"])
+
+    def test_refuse_linked_dirs_on_grm_t4_k31_without_touching_outside_files(self):
+        # Ruling 138 (M11, M03, M07, M09, M26): refuse live links, dangling links, and plain files
+        # at every directory from work/ down to out/, tmp/, grm_data, fasta/, species/, and
+        # species/<slug>/ on grm T4 (k = 31) BEFORE cleanup or staging touches outside entries.
+        def _snapshot_tree(base: pathlib.Path):
+            snap = {}
+            for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+                cur = pathlib.Path(dirpath)
+                rel_dir = cur.relative_to(base).as_posix()
+                snap[rel_dir] = ("dir", None)
+                for dname in sorted(dirnames):
+                    dp = cur / dname
+                    rel = dp.relative_to(base).as_posix()
+                    if dp.is_symlink():
+                        snap[rel] = ("symlink", os.readlink(dp))
+                for fname in sorted(filenames):
+                    fp = cur / fname
+                    rel = fp.relative_to(base).as_posix()
+                    if fp.is_symlink():
+                        snap[rel] = ("symlink", os.readlink(fp))
+                    else:
+                        snap[rel] = ("file", fp.read_bytes())
+            return snap
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort31_t4"
+            manifest = self._make_cohort(
+                cdir, seed=606, n_genomes=2, k=31, core_len=240, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=80, n_plasmids=0, generate_reads=False,
+            )
+            call_log = root / "grm_t4_calls.log"
+            grm_stub = _write_exec_script(
+                root / "bin" / "grm_t4_never",
+                f"""import sys
+with open({str(call_log)!r}, 'a', encoding='utf-8') as lf:
+    lf.write(' '.join(sys.argv[1:]) + '\\n')
+sys.exit(99)
+""",
+            )
+            slug = "synthetic_sp"
+            t4_targets = (
+                ("work", "work"),
+                ("case", "case"),
+                ("out", "out"),
+                ("tmp", "tmp"),
+                ("grm_data", "grm grm_data"),
+                ("fasta", "grm fasta"),
+                ("species", "grm species"),
+                ("species_slug", f"grm species/{slug}"),
+            )
+
+            for kind, label in t4_targets:
+                for form in ("live_symlink", "dangling_symlink", "plain_file"):
+                    with self.subTest(t4_dir=kind, form=form):
+                        out_root = root / f"t4_{kind}_{form}"
+                        out_root.mkdir(parents=True, exist_ok=True)
+                        run_dir = out_root / "work"
+                        case_dir = run_dir / "T4_grm_default"
+                        grm_data = case_dir / "grm_data"
+
+                        if kind == "work":
+                            bad_path = run_dir
+                        elif kind == "case":
+                            run_dir.mkdir(parents=True, exist_ok=True)
+                            bad_path = case_dir
+                        elif kind == "out":
+                            case_dir.mkdir(parents=True, exist_ok=True)
+                            bad_path = case_dir / "out"
+                        elif kind == "tmp":
+                            case_dir.mkdir(parents=True, exist_ok=True)
+                            bad_path = case_dir / "tmp"
+                        elif kind == "grm_data":
+                            case_dir.mkdir(parents=True, exist_ok=True)
+                            bad_path = grm_data
+                        elif kind == "fasta":
+                            grm_data.mkdir(parents=True, exist_ok=True)
+                            bad_path = grm_data / "fasta"
+                        elif kind == "species":
+                            grm_data.mkdir(parents=True, exist_ok=True)
+                            bad_path = grm_data / "species"
+                        else:
+                            (grm_data / "species").mkdir(parents=True, exist_ok=True)
+                            bad_path = grm_data / "species" / slug
+
+                        outside = root / f"t4_outside_{kind}_{form}"
+                        if form == "live_symlink":
+                            outside.mkdir(parents=True, exist_ok=True)
+                            # Populate sentinels matching every cleanup path T4 touches (out/unitigs,
+                            # tmp, ksets, matrix, matrix-partials, counted.json, genomes.txt, fasta).
+                            (outside / "sentinel.txt").write_bytes(b"T4_OUTSIDE_SENTINEL\n")
+                            (outside / "unitigs").mkdir()
+                            (outside / "unitigs" / "build.json").write_bytes(b'{"sentinel": true}\n')
+                            (outside / "ksets").mkdir()
+                            (outside / "ksets" / "sentinel.kset").write_bytes(b"T4_KSET_SENTINEL\n")
+                            (outside / "matrix").mkdir()
+                            (outside / "matrix" / "sentinel.bin").write_bytes(b"T4_MATRIX_SENTINEL\n")
+                            (outside / "matrix-partials").mkdir()
+                            (outside / "matrix-partials" / "sentinel.bin").write_bytes(b"T4_PARTIALS_SENTINEL\n")
+                            (outside / "counted.json").write_bytes(b'{"k": 31}\n')
+                            (outside / "genomes.txt").write_bytes(b"outside_g0\n")
+                            (outside / "syn_g0000.fna.gz").write_bytes(b"OUTSIDE_FASTA\n")
+                            sp_nested = outside / slug
+                            (sp_nested / "ksets").mkdir(parents=True)
+                            (sp_nested / "matrix").mkdir(parents=True)
+                            (sp_nested / "ksets" / "nested.kset").write_bytes(b"T4_NESTED_KSET\n")
+                            (sp_nested / "matrix" / "nested.bin").write_bytes(b"T4_NESTED_MATRIX\n")
+                            root_nested = outside / "species" / slug
+                            (root_nested / "ksets").mkdir(parents=True)
+                            (root_nested / "matrix").mkdir(parents=True)
+                            (root_nested / "ksets" / "root.kset").write_bytes(b"T4_ROOT_KSET\n")
+                            (root_nested / "matrix" / "root.bin").write_bytes(b"T4_ROOT_MATRIX\n")
+                            os.symlink(outside, bad_path)
+                            before = _snapshot_tree(outside)
+                            want_msg = f"refusing symlinked {label} directory: {bad_path}"
+                        elif form == "dangling_symlink":
+                            missing = root / f"t4_missing_{kind}_{form}"
+                            os.symlink(missing, bad_path)
+                            before = None
+                            want_msg = f"refusing symlinked {label} directory: {bad_path}"
+                        else:
+                            bad_path.write_bytes(b"T4_PLAIN_FILE_BLOCKER\n")
+                            before = None
+                            want_msg = f"refusing non-directory {label} path: {bad_path}"
+
+                        plan = runners.build_command_plan(
+                            "grm", "T4", cdir, run_dir, k=31, min_support=2,
+                            species_slug=slug, binary_override=str(grm_stub), cohort_manifest=manifest,
+                        )
+                        self.assertTrue(plan.executable)
+                        with self.assertRaises(runners.CaseRefusedError) as cm:
+                            runners.execute_case(plan, manifest, cdir, mode="real", skip_missing=False)
+                        self.assertEqual(str(cm.exception), want_msg)
+                        self.assertFalse(call_log.exists())
+
+                        if form == "live_symlink":
+                            self.assertTrue(bad_path.is_symlink())
+                            self.assertEqual(_snapshot_tree(outside), before)
+                        elif form == "dangling_symlink":
+                            self.assertTrue(bad_path.is_symlink())
+                            self.assertFalse(bad_path.exists())
+                        else:
+                            self.assertEqual(bad_path.read_bytes(), b"T4_PLAIN_FILE_BLOCKER\n")
+
+    def test_cli_run_records_refused_case_and_cleanup_oserror_in_bench_json(self):
+        # Ruling 138 (cli.py:_cmd_run): catch directory refusal and cleanup OSError per case,
+        # record the case as status='refused' with its sanitized 1-line message, continue running
+        # sibling cases, write bench.json + summary.tsv cleanly with zero traceback, and exit 1.
+        def _snapshot_tree(base: pathlib.Path):
+            snap = {}
+            for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+                cur = pathlib.Path(dirpath)
+                rel_dir = cur.relative_to(base).as_posix()
+                snap[rel_dir] = ("dir", None)
+                for dname in sorted(dirnames):
+                    dp = cur / dname
+                    rel = dp.relative_to(base).as_posix()
+                    if dp.is_symlink():
+                        snap[rel] = ("symlink", os.readlink(dp))
+                for fname in sorted(filenames):
+                    fp = cur / fname
+                    rel = fp.relative_to(base).as_posix()
+                    if fp.is_symlink():
+                        snap[rel] = ("symlink", os.readlink(fp))
+                    else:
+                        snap[rel] = ("file", fp.read_bytes())
+            return snap
+
+        iso = bool(sys.flags.isolated)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort31_cli"
+            manifest = self._make_cohort(
+                cdir, seed=607, n_genomes=3, k=31, core_len=240, n_core_contigs=2,
+                n_accessory_genes=2, accessory_len=80, n_plasmids=0, generate_reads=False,
+            )
+            cohort_ids = [str(g["genome"]) for g in manifest["genomes"]]
+            grm_stub = _write_exec_script(
+                root / "bin" / "grm_cli_t1_t3",
+                f"""import json, pathlib, struct, sys
+sys.path.insert(0, {str(common.SCRIPT_DIR)!r})
+import parity
+args = sys.argv[1:]
+data_dir = pathlib.Path(args[args.index('--data') + 1])
+sp = args[args.index('--species') + 1]
+sp_dir = data_dir / 'species' / sp
+gids = [ln.strip() for ln in (sp_dir / 'genomes.txt').read_text(encoding='utf-8').splitlines() if ln.strip()]
+if 'count' in args:
+    k = int(args[args.index('--k') + 1])
+    space = parity.KmerSpace(k)
+    kdir = sp_dir / 'ksets'
+    kdir.mkdir(parents=True, exist_ok=True)
+    for gid in gids:
+        res = parity.count_file(data_dir / 'fasta' / f'{{gid}}.fna.gz', k=k, min_abundance=1)
+        parity.write_kset(kdir / f'{{gid}}.kset', gid, space, res.mixed_sorted)
+        (kdir / f'{{gid}}.json').write_text(
+            json.dumps({{'genome_id': gid, 'n_kmers': res.distinct_kept, 'kset_digest': res.fnv1a64_digest}}, allow_nan=False),
+            encoding='utf-8',
+        )
+    sys.exit(0)
+if 'matrix' in args:
+    ms = int(args[args.index('--min-support') + 1])
+    kdir = sp_dir / 'ksets'
+    space = parity.KmerSpace(31)
+    sets = []
+    for gid in gids:
+        ks = parity.read_kset(kdir / f'{{gid}}.kset')
+        sets.append({{space.unmix(v) for v in ks.values}})
+    ref_mat = parity.build_reference_matrix(sets, k=31, min_support=ms)
+    mdir = sp_dir / 'matrix'
+    mdir.mkdir(parents=True, exist_ok=True)
+    words = (len(gids) + 63) // 64
+    p2i = {{m: i for i, m in enumerate(ref_mat.pattern_masks)}}
+    by_p = [[] for _ in ref_mat.pattern_masks]
+    for km, m in ref_mat.kmer_to_mask.items():
+        by_p[p2i[m]].append(space.mix(km))
+    for lst in by_p:
+        lst.sort()
+    pb, sb, ob, kb = bytearray(), bytearray(), bytearray(), bytearray()
+    off = 0
+    for pid, m in enumerate(ref_mat.pattern_masks):
+        for wi in range(words):
+            pb.extend(struct.pack('<Q', (m >> (64 * wi)) & parity.MASK64))
+        sb.extend(struct.pack('<I', m.bit_count()))
+        ob.extend(struct.pack('<Q', off))
+        for mv in by_p[pid]:
+            kb.extend(struct.pack('<Q', mv))
+        off += len(by_p[pid])
+    ob.extend(struct.pack('<Q', off))
+    (mdir / 'patterns.bin').write_bytes(pb)
+    (mdir / 'support.bin').write_bytes(sb)
+    (mdir / 'kmer_offsets.bin').write_bytes(ob)
+    (mdir / 'kmers.bin').write_bytes(kb)
+    (mdir / 'matrix.json').write_text(json.dumps({{
+        'k': 31, 'genomes': list(gids), 'min_support': ms,
+        'n_patterns': ref_mat.n_patterns, 'kmers_distinct': ref_mat.kmers_distinct,
+        'kmers_kept': ref_mat.kmers_kept, 'kmers_rare': ref_mat.kmers_rare,
+        'kmers_core': ref_mat.kmers_core, 'kset_digests': [],
+    }}, allow_nan=False), encoding='utf-8')
+    sys.exit(0)
+sys.exit(2)
+""",
+            )
+
+            # Case A1: linked case directory on T3 while T1 succeeds cleanly -> exits 1, no
+            # traceback, outside untouched, bench.json holds both T1 ('ok') and T3 ('refused').
+            out_a1 = root / "cli_out_a1"
+            (out_a1 / "work").mkdir(parents=True)
+            outside_case = root / "outside_cli_case"
+            outside_case.mkdir()
+            (outside_case / "keep.txt").write_bytes(b"KEEP_OUTSIDE_CASE\n")
+            os.symlink(outside_case, out_a1 / "work" / "T3_grm_default")
+            snap_case = _snapshot_tree(outside_case)
+
+            proc_a1 = common.run_guarded_cli_subprocess(
+                [
+                    "run", "--cohort-dir", str(cdir), "--out-dir", str(out_a1),
+                    "--workloads", "T1,T3", "--tools", "grm", "--k", "31",
+                    "--grm-bin", str(grm_stub), "--fail-missing",
+                ],
+                isolated=iso,
+            )
+            self.assertEqual(proc_a1.returncode, 1, (proc_a1.stdout, proc_a1.stderr))
+            self.assertNotIn("Traceback", proc_a1.stderr)
+            self.assertNotIn("Traceback", proc_a1.stdout)
+            self.assertEqual(_snapshot_tree(outside_case), snap_case)
+            self.assertTrue((out_a1 / "bench.json").is_file())
+            self.assertTrue((out_a1 / "summary.tsv").is_file())
+
+            doc_a1 = runners.loads_strict_json((out_a1 / "bench.json").read_text(encoding="utf-8"))
+            self.assertEqual(runners.scan_json_for_leaks(doc_a1, forbidden_ids=cohort_ids), [])
+            by_wl_a1 = {r["workload"]: r for r in doc_a1["results"]}
+            self.assertEqual(set(by_wl_a1.keys()), {"T1", "T3"})
+            self.assertEqual(by_wl_a1["T1"]["status"], "ok")
+            self.assertTrue(by_wl_a1["T1"]["parity"]["ok"])
+
+            want_a1_msg = "refusing symlinked case directory: <work>/T3_grm_default"
+            rec_t3 = by_wl_a1["T3"]
+            self.assertEqual(rec_t3["status"], "refused")
+            self.assertEqual(rec_t3["notes"], want_a1_msg)
+            self.assertEqual(rec_t3["stderr_tail"], want_a1_msg)
+            self.assertNotIn("\n", rec_t3["notes"])
+            self.assertEqual(
+                rec_t3["parity"],
+                {
+                    "kind": "refused",
+                    "check_type": "real",
+                    "self_check": False,
+                    "ok": False,
+                    "checked": False,
+                    "reason": want_a1_msg,
+                },
+            )
+            self.assertIn(want_a1_msg, proc_a1.stderr)
+            md_a1 = runners.render_summary_markdown(doc_a1["results"])
+            self.assertNotIn("refused", md_a1)
+            self.assertIn("1 failed", md_a1)
+
+            # Case A2: linked work/ directory and linked grm_data/fasta/ via cli.py run.
+            out_a2 = root / "cli_out_a2_work"
+            out_a2.mkdir()
+            outside_work = root / "outside_cli_work"
+            outside_work.mkdir()
+            (outside_work / "keep_work.txt").write_bytes(b"KEEP_OUTSIDE_WORK\n")
+            os.symlink(outside_work, out_a2 / "work")
+            snap_work = _snapshot_tree(outside_work)
+
+            proc_a2 = common.run_guarded_cli_subprocess(
+                [
+                    "run", "--cohort-dir", str(cdir), "--out-dir", str(out_a2),
+                    "--workloads", "T1", "--tools", "grm", "--k", "31",
+                    "--grm-bin", str(grm_stub), "--fail-missing",
+                ],
+                isolated=iso,
+            )
+            self.assertEqual(proc_a2.returncode, 1, (proc_a2.stdout, proc_a2.stderr))
+            self.assertNotIn("Traceback", proc_a2.stderr)
+            self.assertNotIn("Traceback", proc_a2.stdout)
+            self.assertEqual(_snapshot_tree(outside_work), snap_work)
+            doc_a2 = runners.loads_strict_json((out_a2 / "bench.json").read_text(encoding="utf-8"))
+            self.assertEqual(runners.scan_json_for_leaks(doc_a2, forbidden_ids=cohort_ids), [])
+            self.assertEqual(doc_a2["results"][0]["status"], "refused")
+            self.assertEqual(
+                doc_a2["results"][0]["notes"],
+                "refusing symlinked work directory: <work>",
+            )
+
+            out_a3 = root / "cli_out_a3_fasta"
+            grm_data_a3 = out_a3 / "work" / "T1_grm_default" / "grm_data"
+            grm_data_a3.mkdir(parents=True)
+            outside_fasta = root / "outside_cli_fasta"
+            outside_fasta.mkdir()
+            (outside_fasta / "stale.fna.gz").write_bytes(b"KEEP_OUTSIDE_FASTA\n")
+            os.symlink(outside_fasta, grm_data_a3 / "fasta")
+            snap_fasta = _snapshot_tree(outside_fasta)
+
+            proc_a3 = common.run_guarded_cli_subprocess(
+                [
+                    "run", "--cohort-dir", str(cdir), "--out-dir", str(out_a3),
+                    "--workloads", "T1", "--tools", "grm", "--k", "31",
+                    "--grm-bin", str(grm_stub), "--fail-missing",
+                ],
+                isolated=iso,
+            )
+            self.assertEqual(proc_a3.returncode, 1, (proc_a3.stdout, proc_a3.stderr))
+            self.assertNotIn("Traceback", proc_a3.stderr)
+            self.assertNotIn("Traceback", proc_a3.stdout)
+            self.assertEqual(_snapshot_tree(outside_fasta), snap_fasta)
+            doc_a3 = runners.loads_strict_json((out_a3 / "bench.json").read_text(encoding="utf-8"))
+            self.assertEqual(runners.scan_json_for_leaks(doc_a3, forbidden_ids=cohort_ids), [])
+            self.assertEqual(doc_a3["results"][0]["status"], "refused")
+            self.assertEqual(
+                doc_a3["results"][0]["notes"],
+                "refusing symlinked grm fasta directory: <work>/T1_grm_default/grm_data/fasta",
+            )
+
+            # Case B: cleanup OSError from a read-only subdirectory inside tmp/ on T1 while T3
+            # still runs and succeeds -> exits 1, zero traceback, bench.json records T1 as
+            # 'refused' with its sanitized 1-line cleanup error and T3 as 'ok'.
+            out_b = root / "cli_out_b_ro_tmp"
+            ro_sub = out_b / "work" / "T1_grm_default" / "tmp" / "ro_sub"
+            ro_sub.mkdir(parents=True)
+            locked_file = ro_sub / "locked.tmp"
+            locked_file.write_bytes(b"LOCKED_TMP_FILE\n")
+            os.chmod(ro_sub, 0o500)
+            try:
+                proc_b = common.run_guarded_cli_subprocess(
+                    [
+                        "run", "--cohort-dir", str(cdir), "--out-dir", str(out_b),
+                        "--workloads", "T1,T3", "--tools", "grm", "--k", "31",
+                        "--grm-bin", str(grm_stub), "--fail-missing",
+                    ],
+                    isolated=iso,
+                )
+            finally:
+                os.chmod(ro_sub, 0o700)
+
+            self.assertEqual(proc_b.returncode, 1, (proc_b.stdout, proc_b.stderr))
+            self.assertNotIn("Traceback", proc_b.stderr)
+            self.assertNotIn("Traceback", proc_b.stdout)
+            self.assertTrue((out_b / "bench.json").is_file())
+            self.assertTrue((out_b / "summary.tsv").is_file())
+
+            doc_b = runners.loads_strict_json((out_b / "bench.json").read_text(encoding="utf-8"))
+            self.assertEqual(runners.scan_json_for_leaks(doc_b, forbidden_ids=cohort_ids), [])
+            by_wl_b = {r["workload"]: r for r in doc_b["results"]}
+            self.assertEqual(set(by_wl_b.keys()), {"T1", "T3"})
+            self.assertEqual(by_wl_b["T3"]["status"], "ok")
+            self.assertTrue(by_wl_b["T3"]["parity"]["ok"])
+
+            rec_b_t1 = by_wl_b["T1"]
+            self.assertEqual(rec_b_t1["status"], "refused")
+            self.assertNotIn("\n", rec_b_t1["notes"])
+            self.assertTrue(
+                rec_b_t1["notes"].startswith("cleanup failed for T1/grm/default: "),
+                rec_b_t1["notes"],
+            )
+            self.assertEqual(rec_b_t1["stderr_tail"], rec_b_t1["notes"])
+            self.assertEqual(
+                rec_b_t1["parity"],
+                {
+                    "kind": "refused",
+                    "check_type": "real",
+                    "self_check": False,
+                    "ok": False,
+                    "checked": False,
+                    "reason": rec_b_t1["notes"],
+                },
+            )
+            self.assertIn("cleanup failed for T1/grm/default:", proc_b.stderr)
 
     def test_stage_grm_data_replaces_symlinked_genomes_txt_without_touching_outside_file(self):
         # Ruling 131 N22: staging over a symlinked species/<slug>/genomes.txt pointing to an
