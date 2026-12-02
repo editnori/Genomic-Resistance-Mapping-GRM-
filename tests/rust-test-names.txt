@@ -118,6 +118,7 @@ src/lib.rs analysis::tests::learn_refuses_a_structure_or_matrix_not_built_from_t
 src/lib.rs analysis::tests::learn_refuses_counts_recorded_before_kset_digests
 src/lib.rs analysis::tests::learn_refuses_gene_calls_from_another_catalog_or_one_that_no_longer_loads
 src/lib.rs analysis::tests::learn_writes_reports_through_a_linked_results_or_species_directory
+src/lib.rs analysis::tests::load_study_groups_stops_on_a_jsonl_row_with_no_group_and_takes_off_one_bom
 src/lib.rs analysis::tests::load_study_groups_validates_formats_gzip_duplicates_and_cohort_overlap
 src/lib.rs analysis::tests::mic_plan_program_arms_pin_provenance_fail_closed_and_preserve_legacy_json
 src/lib.rs analysis::tests::mutant_majority_cohorts_keep_wild_type_calls

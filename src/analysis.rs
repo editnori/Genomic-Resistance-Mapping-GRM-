@@ -1525,8 +1525,11 @@ fn load_mic_program_block(
 /// including multi-member `.gz`, reading `genome_id` and
 /// `bioproject_accession` / `study` / `group` with BV-BRC `value_text`
 /// semantics) or strict two-column TSV (`genome_id\tgroup`, skipping an
-/// optional header on the first non-empty line). Rejects malformed rows,
-/// conflicting duplicate `genome_id` entries, and empty mappings.
+/// optional header on the first non-empty line). One U+FEFF at the start of
+/// the file is taken off before the format check. Stops, naming the file
+/// and the line, on a malformed row, on a row whose group is blank, null or
+/// missing, and on conflicting duplicate `genome_id` entries; stops on an
+/// empty mapping.
 fn load_study_groups(path: &std::path::Path) -> Result<HashMap<String, String>> {
     use std::io::{BufRead, BufReader};
     let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
@@ -1557,7 +1560,10 @@ fn load_study_groups(path: &std::path::Path) -> Result<HashMap<String, String>> 
     let mut first_non_empty = true;
     for (idx, line) in reader.lines().enumerate() {
         let line_no = idx + 1;
-        let line = line.with_context(|| format!("read {} line {line_no}", path.display()))?;
+        let mut line = line.with_context(|| format!("read {} line {line_no}", path.display()))?;
+        if idx == 0 && line.starts_with('\u{feff}') {
+            line.drain(..'\u{feff}'.len_utf8());
+        }
         let raw = line.trim_end_matches(&['\r', '\n'][..]);
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -1572,12 +1578,16 @@ fn load_study_groups(path: &std::path::Path) -> Result<HashMap<String, String>> 
                 .cloned()
                 .and_then(crate::bvbrc::value_text)
                 .with_context(|| format!("{} line {line_no}: missing genome_id", path.display()))?;
-            if let Some(g) = ["bioproject_accession", "study", "group"]
+            let g = ["bioproject_accession", "study", "group"]
                 .into_iter()
                 .find_map(|k| v.get(k).cloned().and_then(crate::bvbrc::value_text))
-            {
-                insert_unique(&mut map, line_no, id, g)?;
-            }
+                .with_context(|| {
+                    format!(
+                        "{} line {line_no}: empty group (bioproject_accession, study and group are blank, null or missing)",
+                        path.display()
+                    )
+                })?;
+            insert_unique(&mut map, line_no, id, g)?;
         } else {
             let cols: Vec<&str> = raw.split('\t').collect();
             anyhow::ensure!(
@@ -6307,14 +6317,13 @@ mod tests {
         assert_eq!(tsv_map.get("g0").map(String::as_str), Some("S1"));
         assert_eq!(tsv_map.get("g1").map(String::as_str), Some("S2"));
 
-        // JSONL with string, array, and null accessions plus idempotent duplicate.
+        // JSONL with string and array accessions plus idempotent duplicate.
         let jsonl_path = dir.path().join("studies.jsonl");
         std::fs::write(
             &jsonl_path,
             "{\"genome_id\":\"g0\",\"bioproject_accession\":\"PRJ1\"}\n\
              {\"genome_id\":\"g0\",\"bioproject_accession\":\"PRJ1\"}\n\
-             {\"genome_id\":\"g1\",\"bioproject_accession\":[\"PRJ2\",\"PRJ3\"]}\n\
-             {\"genome_id\":\"g2\",\"bioproject_accession\":null}\n",
+             {\"genome_id\":\"g1\",\"bioproject_accession\":[\"PRJ2\",\"PRJ3\"]}\n",
         )
         .unwrap();
         let jsonl_map = load_study_groups(&jsonl_path).unwrap();
@@ -6346,7 +6355,7 @@ mod tests {
             (
                 "null_only.jsonl",
                 "{\"genome_id\":\"g0\",\"bioproject_accession\":null}\n",
-                "no genome-to-study group entries",
+                "line 1: empty group",
             ),
         ] {
             let p = dir.path().join(name);
@@ -6385,6 +6394,65 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("matches 0 of"), "{err:#}");
         assert!(!out.exists());
+    }
+
+    /// A JSONL row whose group is blank, null or missing stops with the file
+    /// and the line, as an empty TSV cell does; one U+FEFF at the start of
+    /// the file is taken off before the format check, in both forms. Ids and
+    /// groups are made up.
+    #[test]
+    fn load_study_groups_stops_on_a_jsonl_row_with_no_group_and_takes_off_one_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, second_row) in [
+            ("blank.jsonl", r#"{"genome_id":"rvkg-0002","study":""}"#),
+            ("spaces.jsonl", r#"{"genome_id":"rvkg-0002","group":"  "}"#),
+            ("null.jsonl", r#"{"genome_id":"rvkg-0002","study":null}"#),
+            ("missing.jsonl", r#"{"genome_id":"rvkg-0002"}"#),
+        ] {
+            let p = dir.path().join(name);
+            std::fs::write(
+                &p,
+                format!("{{\"genome_id\":\"rvkg-0001\",\"study\":\"rvkst-1\"}}\n{second_row}\n"),
+            )
+            .unwrap();
+            let err = format!("{:#}", load_study_groups(&p).unwrap_err());
+            assert!(err.contains(name), "{name}: {err}");
+            assert!(err.contains("line 2: empty group"), "{name}: {err}");
+        }
+
+        // TSV: the mark is taken off, so the first line is the header.
+        let tsv = dir.path().join("bom.tsv");
+        std::fs::write(
+            &tsv,
+            "\u{feff}genome_id\tgroup\nrvkg-0001\trvkst-1\nrvkg-0002\trvkst-2\n",
+        )
+        .unwrap();
+        let map = load_study_groups(&tsv).unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get("rvkg-0001").map(String::as_str), Some("rvkst-1"));
+
+        // JSONL: the mark is taken off, so the first line is read as JSONL.
+        let jsonl = dir.path().join("bom.jsonl");
+        std::fs::write(
+            &jsonl,
+            "\u{feff}{\"genome_id\":\"rvkg-0001\",\"study\":\"rvkst-1\"}\n",
+        )
+        .unwrap();
+        let map = load_study_groups(&jsonl).unwrap();
+        assert_eq!(map.get("rvkg-0001").map(String::as_str), Some("rvkst-1"));
+
+        // One mark alone: a second one stays and fails the format check.
+        let twice = dir.path().join("bom2.jsonl");
+        std::fs::write(
+            &twice,
+            "\u{feff}\u{feff}{\"genome_id\":\"rvkg-0001\",\"study\":\"rvkst-1\"}\n",
+        )
+        .unwrap();
+        let err = format!("{:#}", load_study_groups(&twice).unwrap_err());
+        assert!(
+            err.contains("line 1: expected 2 tab-separated columns"),
+            "{err}"
+        );
     }
 
     #[test]
