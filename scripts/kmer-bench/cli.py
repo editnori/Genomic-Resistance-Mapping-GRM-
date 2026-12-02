@@ -50,6 +50,28 @@ def _parse_csv(raw: str, allowed: Sequence[str], label: str) -> List[str]:
     return items
 
 
+def _parse_threads(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {raw!r}") from exc
+    if val < 1:
+        raise argparse.ArgumentTypeError(f"--threads must be >= 1, got {val}")
+    return val
+
+
+def _parse_k(raw: str) -> int:
+    try:
+        val = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid int value: {raw!r}") from exc
+    if not (parity.MIN_K <= val <= parity.MAX_K):
+        raise argparse.ArgumentTypeError(
+            f"--k must be within {parity.MIN_K}..={parity.MAX_K}, got {val}"
+        )
+    return val
+
+
 def _cmd_generate(args: argparse.Namespace) -> int:
     copy_nums = tuple(int(x) for x in args.plasmid_copies.split(",") if x.strip())
     spec = synthetic.CohortSpec(
@@ -302,7 +324,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_gen.add_argument("--seed", type=int, default=42)
     p_gen.add_argument("--n-genomes", type=int, default=8)
-    p_gen.add_argument("--k", type=int, default=31)
+    p_gen.add_argument("--k", type=_parse_k, default=31)
     p_gen.add_argument("--min-support", type=int, default=2)
     p_gen.add_argument("--core-len", type=int, default=4800)
     p_gen.add_argument("--n-core-contigs", type=int, default=3)
@@ -325,7 +347,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_par = sub.add_parser("verify-parity", help="Verify exact k-mer set, abundance, or unitig parity.")
     p_par.add_argument("--mode", choices=("set", "abundance", "unitigs"), required=True)
-    p_par.add_argument("--k", type=int, default=31)
+    p_par.add_argument("--k", type=_parse_k, default=31)
     p_par.add_argument("--min-abundance", type=int, default=1)
     p_par.add_argument("--max-cap", type=int, default=None)
     p_par.add_argument("--reference", nargs="+", required=True, help="Reference FASTA/FASTQ file(s).")
@@ -348,8 +370,8 @@ def build_parser() -> argparse.ArgumentParser:
         )
         p.add_argument("--workloads", default="all", help="Comma list of T1..T5 or 'all'.")
         p.add_argument("--tools", default="all", help="Comma list of tool names or 'all'.")
-        p.add_argument("--k", type=int, default=31)
-        p.add_argument("--threads", type=int, default=8)
+        p.add_argument("--k", type=_parse_k, default=31)
+        p.add_argument("--threads", type=_parse_threads, default=8)
         p.add_argument("--mem-gb", type=int, default=16)
         p.add_argument("--grm-bin", default=None, help="Optional path to grm binary override.")
         p.add_argument("--include-grm-variants", action="store_true")

@@ -18,6 +18,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import zlib
@@ -786,7 +787,7 @@ class CommandPlan:
     min_abundance: int
     min_support: int
     threads: int
-    mem_gb: int
+    mem_gb: Optional[int]
     binary: str
     steps: Tuple[Tuple[str, ...], ...]
     work_dir: str
@@ -886,6 +887,10 @@ def build_command_plan(
     meta = TOOL_REGISTRY[tool]
     if workload not in meta["workloads"]:
         raise ValueError(f"tool {tool!r} does not support workload {workload!r}")
+    if isinstance(k, bool) or not isinstance(k, int) or not (parity.MIN_K <= k <= parity.MAX_K):
+        raise ValueError(f"k must be within {parity.MIN_K}..={parity.MAX_K}, got {k!r}")
+    if isinstance(threads, bool) or not isinstance(threads, int) or threads < 1:
+        raise ValueError(f"threads must be >= 1, got {threads!r}")
 
     # Resolve paths so dash-leading directory names never read as CLI flags (C10)
     # and commands work from any caller working directory (C4).
@@ -893,6 +898,7 @@ def build_command_plan(
     run_abs = pathlib.Path(run_dir).resolve()
 
     eff_min = (1 if workload in ("T1", "T3", "T4") else 2) if min_abundance is None else min_abundance
+    recorded_mem_gb: Optional[int] = None
     bin_cmd = resolve_binary_override(binary_override) if binary_override else meta["binary"]
     work = run_abs / f"{workload}_{tool}_{variant}"
     tmp = work / "tmp"
@@ -1003,36 +1009,40 @@ def build_command_plan(
 
     elif tool == "fastk":
         output_scope = "single_genome"
+        recorded_mem_gb = int(mem_gb)
         prefix = out / "fastk_out"
         inp = [str(sample_fasta)] if workload == "T1" else [str(sample_r1), str(sample_r2)]
-        steps.append((bin_cmd, f"-k{k}", f"-t{eff_min}", f"-T{threads}", f"-M{mem_gb}", f"-P{tmp}", f"-N{prefix}", *inp))
+        steps.append((bin_cmd, f"-k{k}", f"-t{eff_min}", f"-T{threads}", f"-M{recorded_mem_gb}", f"-P{tmp}", f"-N{prefix}", *inp))
         artifacts.append(f"{prefix}.ktab")
         notes = "FastK super-k-mer table; default .ktab saturates counts at 255."
 
     elif tool == "kmc3":
         output_scope = "single_genome"
+        recorded_mem_gb = int(mem_gb)
         prefix = out / "kmc_db"
         fmt_flag = "-fm" if workload == "T1" else "-fq"
         inp = str(sample_fasta) if workload == "T1" else f"@{kmc_fof}"
-        steps.append((bin_cmd, f"-k{k}", f"-ci{eff_min}", "-cs65535", f"-t{threads}", f"-m{mem_gb}", fmt_flag, inp, str(prefix), str(tmp)))
+        steps.append((bin_cmd, f"-k{k}", f"-ci{eff_min}", "-cs65535", f"-t{threads}", f"-m{recorded_mem_gb}", fmt_flag, inp, str(prefix), str(tmp)))
         artifacts.extend([f"{prefix}.kmc_pre", f"{prefix}.kmc_suf"])
         notes = "KMC3 two-stage disk-binned k-mer counter with u16 saturation cap."
 
     elif tool == "jellyfish":
         output_scope = "single_genome"
+        eff_min = 1
         jf_out = out / "mer_counts.jf"
         inp = [str(sample_fasta)] if workload == "T1" else [str(sample_r1), str(sample_r2)]
         steps.append((bin_cmd, "count", "-m", str(k), "-s", "100M", "-t", str(threads), "-C", "-o", str(jf_out), *inp))
         artifacts.append(str(jf_out))
-        notes = "Jellyfish 2 lock-free in-memory hash counter (-C canonical)."
+        notes = "Jellyfish 2 lock-free in-memory hash counter (-C canonical; counts from min_abundance=1)."
 
     elif tool == "ntcard":
         output_scope = "single_genome"
+        eff_min = 1
         prefix = out / "ntcard_hist"
         inp = [str(sample_fasta)] if workload == "T1" else [str(sample_r1), str(sample_r2)]
         steps.append((bin_cmd, f"-k{k}", f"-t{threads}", "-p", str(prefix), *inp))
         artifacts.append(f"{prefix}_k{k}.hist")
-        notes = "ntCard streaming cardinality/histogram estimator (F0 and f1..f64 only, no exact set dump)."
+        notes = "ntCard streaming cardinality/histogram estimator (F0 and f1..f64 from min_abundance=1, no exact set dump)."
 
     elif tool == "kmtricks":
         fof = asm_kmtricks_fof if workload == "T3" else reads_kmtricks_fof
@@ -1080,7 +1090,7 @@ def build_command_plan(
         min_abundance=eff_min,
         min_support=min_support,
         threads=threads,
-        mem_gb=mem_gb,
+        mem_gb=recorded_mem_gb,
         binary=bin_cmd,
         steps=tuple(steps),
         work_dir=str(work),
@@ -1102,6 +1112,22 @@ def build_command_plan(
     )
 
 
+def _atomic_write_bytes(path: pathlib.Path, data: bytes) -> None:
+    """Atomically writes `data` to `path` via a unique temp file without following symlinks."""
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def stage_grm_data_dir(
     cohort_dir: pathlib.Path,
     cohort_manifest: Mapping[str, Any],
@@ -1120,12 +1146,16 @@ def stage_grm_data_dir(
     genome_ids = [str(g["genome"]) for g in genomes]
     genomes_txt = sp_dir / "genomes.txt"
     want_txt = "\n".join(genome_ids) + "\n"
-    if not genomes_txt.is_file() or genomes_txt.read_text(encoding="utf-8") != want_txt:
-        genomes_txt.write_text(want_txt, encoding="utf-8")
+    if (
+        genomes_txt.is_symlink()
+        or not genomes_txt.is_file()
+        or genomes_txt.read_text(encoding="utf-8") != want_txt
+    ):
+        _atomic_write_bytes(genomes_txt, want_txt.encode("utf-8"))
 
     want_fasta_names = {f"{gid}.fna.gz" for gid in genome_ids}
     for existing in sorted(fasta_dir.iterdir()):
-        if (existing.is_file() or existing.is_symlink()) and (
+        if (existing.is_symlink() or existing.is_file()) and (
             existing.name.endswith(".fna.gz") or existing.name.endswith(".fna")
         ):
             if existing.name not in want_fasta_names:
@@ -1144,9 +1174,7 @@ def stage_grm_data_dir(
                     gz.write(raw)
                 want_bytes = buf.getvalue()
         if dst.is_symlink() or not dst.is_file() or dst.read_bytes() != want_bytes:
-            tmp_dst = fasta_dir / f".{gid}.fna.gz.tmp"
-            tmp_dst.write_bytes(want_bytes)
-            os.replace(tmp_dst, dst)
+            _atomic_write_bytes(dst, want_bytes)
     return data_abs
 
 
@@ -1312,8 +1340,11 @@ def _reference_kmer_count(
     if plan.workload == "T2":
         if not _cohort_has_reads(cohort_manifest, cohort_dir):
             return 0
-        if "reads_truth" in genomes[0] and plan.k == manifest_k and plan.min_abundance == 2:
-            return int(genomes[0]["reads_truth"]["distinct_kmers_min2"])
+        if "reads_truth" in genomes[0] and plan.k == manifest_k:
+            if plan.min_abundance == 2 and "distinct_kmers_min2" in genomes[0]["reads_truth"]:
+                return int(genomes[0]["reads_truth"]["distinct_kmers_min2"])
+            if plan.min_abundance == 1 and "distinct_kmers_min1" in genomes[0]["reads_truth"]:
+                return int(genomes[0]["reads_truth"]["distinct_kmers_min1"])
         return parity.count_files(
             [(cohort_dir / genomes[0]["reads_r1"]).resolve(), (cohort_dir / genomes[0]["reads_r2"]).resolve()],
             k=plan.k,
@@ -2084,6 +2115,14 @@ def _verify_real_output(
     )
 
 
+def _remove_path_safely(path: pathlib.Path) -> None:
+    """Removes a file, symlink, or directory tree without ever following a symlink."""
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
 def _prepare_grm_prerequisites(
     plan: CommandPlan,
     cohort_manifest: Mapping[str, Any],
@@ -2099,16 +2138,10 @@ def _prepare_grm_prerequisites(
     grm_data = pathlib.Path(plan.grm_data_dir).resolve()
     stage_grm_data_dir(cohort_dir, cohort_manifest, grm_data, plan.species_slug)
     sp_dir = grm_data / "species" / plan.species_slug
-    for stale_dir in (sp_dir / "ksets", sp_dir / "matrix"):
-        if stale_dir.exists():
-            shutil.rmtree(stale_dir)
-    counted = sp_dir / "counted.json"
-    if counted.exists():
-        counted.unlink()
+    for stale_path in (sp_dir / "ksets", sp_dir / "matrix", sp_dir / "matrix-partials", sp_dir / "counted.json"):
+        _remove_path_safely(stale_path)
     if plan.workload == "T4":
-        out_unitigs = pathlib.Path(plan.artifact_paths[0])
-        if out_unitigs.exists():
-            shutil.rmtree(out_unitigs)
+        _remove_path_safely(pathlib.Path(plan.artifact_paths[0]))
     return None
 
 

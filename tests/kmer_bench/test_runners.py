@@ -241,7 +241,7 @@ class RunnersAndCliTests(common.GuardedTestCase):
                     self.assertEqual(plan.workload, wl)
                     self.assertGreaterEqual(len(plan.steps), 1)
                     self.assertTrue(all(isinstance(arg, str) and arg for step in plan.steps for arg in step))
-                    want_min = 1 if wl in ("T1", "T3", "T4") else 2
+                    want_min = 1 if (wl in ("T1", "T3", "T4") or tool in ("jellyfish", "ntcard")) else 2
                     self.assertEqual(plan.min_abundance, want_min, (tool, wl))
                     count += 1
             self.assertEqual(count, 20)
@@ -1339,11 +1339,16 @@ out_fa.write_text(''.join(f'>{{n}}\\n{{s}}\\n' for n, s in seqs), encoding='asci
             # External counters (jellyfish, kmc3, fastk) across T1 and T2 using real companion dumpers
             # (catches F38, N23, N24, N25, N28, N29, N30, N31, N32).
             ref_t1 = parity.count_file(cdir / genomes[0]["fasta"], k=15, min_abundance=1)
+            ref_t2_min1 = parity.count_files(
+                [cdir / genomes[0]["reads_r1"], cdir / genomes[0]["reads_r2"]], k=15, min_abundance=1
+            )
             ref_t2 = parity.count_files(
                 [cdir / genomes[0]["reads_r1"], cdir / genomes[0]["reads_r2"]], k=15, min_abundance=2
             )
             self.assertLess(ref_t2.distinct_kept, ref_t2.distinct_all)
+            self.assertLess(ref_t2.distinct_kept, ref_t2_min1.distinct_kept)
             t1_tsv = "".join(f"{space.decode(km)}\t{cnt}\n" for km, cnt in sorted(ref_t1.counts.items()))
+            t2_min1_tsv = "".join(f"{space.decode(km)}\t{cnt}\n" for km, cnt in sorted(ref_t2_min1.counts.items()))
             t2_tsv = "".join(f"{space.decode(km)}\t{cnt}\n" for km, cnt in sorted(ref_t2.counts.items()))
 
             # Stand-in jellyfish requiring '-c' on dump (catches N29).
@@ -1360,7 +1365,7 @@ if args and args[0] == 'dump':
 sys.exit(0)
 """,
             )
-            for wl, dump_text, ref_obj in (("T1", t1_tsv, ref_t1), ("T2", t2_tsv, ref_t2)):
+            for wl, dump_text, ref_obj in (("T1", t1_tsv, ref_t1), ("T2", t2_min1_tsv, ref_t2_min1)):
                 p_jf = runners.build_command_plan("jellyfish", wl, cdir, root / f"w_jf_{wl}", k=15, binary_override=str(jf_stub), cohort_manifest=manifest)
                 jf_out = pathlib.Path(p_jf.artifact_paths[0])
                 jf_out.parent.mkdir(parents=True, exist_ok=True)
@@ -3205,8 +3210,9 @@ if '-o' in args:
                 parity.verify_grm_unitig_build(ub_dir, [[0]], ["g0"], k=15)
 
     def test_grm_steps_set_rayon_num_threads_and_record_in_bench_json(self):
-        # Ruling 123 Step 1: every grm step receives RAYON_NUM_THREADS=<threads> (overriding any
-        # conflicting parent env), and bench.json records env + notes with RAYON_NUM_THREADS.
+        # Ruling 123 item 2 (and Ruling 127 P03): every grm step receives RAYON_NUM_THREADS=<threads>
+        # (overriding any conflicting parent env) while inheriting parent environment variables, and
+        # bench.json records env + notes with RAYON_NUM_THREADS.
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             cdir = root / "cohort"
@@ -3238,8 +3244,8 @@ if '-o' in args:
                 )
                 self.assertEqual(p_other.step_env, ())
 
-            # Real-mode grm stub implementing count and matrix and logging (subcmd, RAYON_NUM_THREADS)
-            # into work_dir/rayon_env.jsonl on each step.
+            # Real-mode grm stub implementing count and matrix and logging (subcmd, RAYON_NUM_THREADS,
+            # inherited parent env var) into work_dir/rayon_env.jsonl on each step.
             grm_stub = _write_exec_script(
                 root / "bin" / "grm",
                 f"""import json, os, pathlib, struct, sys
@@ -3247,7 +3253,11 @@ sys.path.insert(0, {str(common.SCRIPT_DIR)!r})
 import parity
 args = sys.argv[1:]
 subcmd = 'count' if 'count' in args else ('matrix' if 'matrix' in args else 'other')
-log_entry = json.dumps({{'subcmd': subcmd, 'rayon': os.environ.get('RAYON_NUM_THREADS')}}, allow_nan=False)
+log_entry = json.dumps({{
+    'subcmd': subcmd,
+    'rayon': os.environ.get('RAYON_NUM_THREADS'),
+    'parent_var': os.environ.get('GRM_TEST_PARENT_VAR'),
+}}, allow_nan=False)
 with open(pathlib.Path.cwd() / 'rayon_env.jsonl', 'a', encoding='utf-8') as lf:
     lf.write(log_entry + '\\n')
 data_dir = pathlib.Path(args[args.index('--data') + 1])
@@ -3309,7 +3319,9 @@ elif subcmd == 'matrix':
             )
 
             prev_rayon = os.environ.get("RAYON_NUM_THREADS")
+            prev_parent_var = os.environ.get("GRM_TEST_PARENT_VAR")
             os.environ["RAYON_NUM_THREADS"] = "99"
+            os.environ["GRM_TEST_PARENT_VAR"] = "keep_me_123"
             try:
                 for threads in (3, 5):
                     out_dir = root / f"out_t{threads}"
@@ -3337,7 +3349,10 @@ elif subcmd == 'matrix':
                         ]
                         self.assertEqual(
                             seen,
-                            [{"subcmd": step, "rayon": str(threads)} for step in want_steps],
+                            [
+                                {"subcmd": step, "rayon": str(threads), "parent_var": "keep_me_123"}
+                                for step in want_steps
+                            ],
                             (threads, wl),
                         )
 
@@ -3356,10 +3371,15 @@ elif subcmd == 'matrix':
                     os.environ.pop("RAYON_NUM_THREADS", None)
                 else:
                     os.environ["RAYON_NUM_THREADS"] = prev_rayon
+                if prev_parent_var is None:
+                    os.environ.pop("GRM_TEST_PARENT_VAR", None)
+                else:
+                    os.environ["GRM_TEST_PARENT_VAR"] = prev_parent_var
 
     def test_stage_grm_data_dir_refreshes_assemblies_for_new_cohort_in_same_out_dir(self):
-        # Ruling 123 Step 2: staging a new cohort into an existing grm_data_dir / run_dir overwrites
-        # changed FASTA files for reused genome IDs, removes stale assemblies, and checks new k-mers.
+        # Ruling 123 item 3 (and Ruling 127 P18/P19): staging a new cohort into an existing
+        # grm_data_dir / run_dir overwrites changed FASTA files (including exact same-size changes),
+        # never writes through symlinks, removes stale assemblies, and checks new k-mers.
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             cdir_a = root / "cohort_a"
@@ -3390,7 +3410,7 @@ elif subcmd == 'matrix':
             self.assertEqual(gzip.decompress((fasta_dir / "syn_g0000.fna.gz").read_bytes()), fa_a0)
             self.assertTrue((fasta_dir / f"{removed_gid}.fna.gz").is_file())
             stray_fna = fasta_dir / "stale_leftover.fna"
-            stray_fna.write_text(">old\nACGTACGTACGTACGTACGTACGT\n", encoding="ascii")
+            stray_fna.write_text(">old\n" + ("ACGT" * 6) + "\n", encoding="ascii")
 
             runners.stage_grm_data_dir(cdir_b, manifest_b, direct_data, "sp")
             self.assertEqual(gzip.decompress((fasta_dir / "syn_g0000.fna.gz").read_bytes()), fa_b0)
@@ -3401,6 +3421,96 @@ elif subcmd == 'matrix':
                 (direct_data / "species" / "sp" / "genomes.txt").read_text(encoding="utf-8"),
                 "syn_g0000\nsyn_g0001\n",
             )
+
+            # P18: changed assembly with the EXACT same uncompressed AND gzipped byte size must refresh.
+            def _det_gzip(payload: bytes) -> bytes:
+                with io.BytesIO() as buf:
+                    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, compresslevel=6, mtime=0) as gz:
+                        gz.write(payload)
+                    return buf.getvalue()
+
+            rng_same = synthetic.DeterministicRng(777)
+            seq_same_a = rng_same.random_dna(240)
+            raw_same_a = f">same0\n{seq_same_a}\n".encode("ascii")
+            gz_same_a = _det_gzip(raw_same_a)
+            raw_same_b = b""
+            gz_same_b = b""
+            bases = "ACGT"
+            for pos in range(len(seq_same_a)):
+                alt_base = bases[(bases.index(seq_same_a[pos]) + 1) % 4]
+                cand_seq = seq_same_a[:pos] + alt_base + seq_same_a[pos + 1 :]
+                cand_raw = f">same0\n{cand_seq}\n".encode("ascii")
+                cand_gz = _det_gzip(cand_raw)
+                if cand_raw != raw_same_a and cand_gz != gz_same_a and len(cand_gz) == len(gz_same_a):
+                    raw_same_b = cand_raw
+                    gz_same_b = cand_gz
+                    break
+            self.assertTrue(raw_same_b and gz_same_b, "failed to build equal-size distinct assembly pair")
+            self.assertEqual(len(raw_same_a), len(raw_same_b))
+            self.assertEqual(len(gz_same_a), len(gz_same_b))
+            self.assertNotEqual(raw_same_a, raw_same_b)
+            self.assertNotEqual(gz_same_a, gz_same_b)
+
+            cdir_same_a = root / "cohort_same_a"
+            cdir_same_b = root / "cohort_same_b"
+            (cdir_same_a / "assemblies").mkdir(parents=True)
+            (cdir_same_b / "assemblies").mkdir(parents=True)
+            (cdir_same_a / "assemblies" / "syn_g0000.fna").write_bytes(raw_same_a)
+            (cdir_same_b / "assemblies" / "syn_g0000.fna").write_bytes(raw_same_b)
+            same_spec = {
+                "seed": 777, "n_genomes": 1, "k": 21, "min_support": 2, "core_len": 240,
+                "n_plasmids": 0, "generate_reads": False, "read_coverage": 0, "error_rate": 0,
+            }
+            manifest_same_a = {
+                "format": synthetic.COHORT_FORMAT,
+                "spec": same_spec,
+                "cohort_truth": {},
+                "genomes": [{"genome": "syn_g0000", "fasta": "assemblies/syn_g0000.fna", "assembly_truth": {"distinct_kmers_min1": 220}}],
+            }
+            manifest_same_b = {
+                "format": synthetic.COHORT_FORMAT,
+                "spec": same_spec,
+                "cohort_truth": {},
+                "genomes": [{"genome": "syn_g0000", "fasta": "assemblies/syn_g0000.fna", "assembly_truth": {"distinct_kmers_min1": 220}}],
+            }
+            same_data = root / "same_size_grm_data"
+            runners.stage_grm_data_dir(cdir_same_a, manifest_same_a, same_data, "sp")
+            staged_same = same_data / "fasta" / "syn_g0000.fna.gz"
+            self.assertEqual(staged_same.read_bytes(), gz_same_a)
+            runners.stage_grm_data_dir(cdir_same_b, manifest_same_b, same_data, "sp")
+            self.assertEqual(staged_same.read_bytes(), gz_same_b)
+            self.assertEqual(gzip.decompress(staged_same.read_bytes()), raw_same_b)
+
+            # P19: pre-existing symlink at fasta/<gid>.fna.gz (and stale symlink) must NEVER touch
+            # an outside target file; staged path must become a regular file with the new cohort bytes.
+            outside_sentinel = root / "outside_sentinel.bin"
+            sentinel_bytes = b"OUTSIDE_SENTINEL_DO_NOT_MODIFY_9173\n"
+            outside_sentinel.write_bytes(sentinel_bytes)
+            target_dst = fasta_dir / "syn_g0000.fna.gz"
+            if target_dst.exists() or target_dst.is_symlink():
+                target_dst.unlink()
+            os.symlink(outside_sentinel, target_dst)
+            stale_link = fasta_dir / "stale_outside_link.fna.gz"
+            os.symlink(outside_sentinel, stale_link)
+            self.assertTrue(target_dst.is_symlink())
+            self.assertTrue(stale_link.is_symlink())
+
+            runners.stage_grm_data_dir(cdir_b, manifest_b, direct_data, "sp")
+            self.assertEqual(outside_sentinel.read_bytes(), sentinel_bytes)
+            self.assertFalse(target_dst.is_symlink())
+            self.assertTrue(target_dst.is_file())
+            self.assertEqual(gzip.decompress(target_dst.read_bytes()), fa_b0)
+            self.assertFalse(stale_link.exists() or stale_link.is_symlink())
+
+            # Even if a symlink points to an outside file with identical bytes, replace the symlink.
+            outside_same = root / "outside_same.fna.gz"
+            outside_same.write_bytes(target_dst.read_bytes())
+            target_dst.unlink()
+            os.symlink(outside_same, target_dst)
+            self.assertTrue(target_dst.is_symlink())
+            runners.stage_grm_data_dir(cdir_b, manifest_b, direct_data, "sp")
+            self.assertFalse(target_dst.is_symlink())
+            self.assertEqual(outside_same.read_bytes(), target_dst.read_bytes())
 
             # Pre-gzipped source FASTA also refreshes cleanly when bytes differ.
             cdir_gz = root / "cohort_gz"
@@ -3472,8 +3582,9 @@ for gid in gids:
             self.assertFalse((staged_dir / f"{removed_gid}.fna.gz").exists())
 
     def test_grm_disk_sparse_256_not_runnable_or_comparable_off_k31(self):
-        # Ruling 123 Step 3: disk-sparse-256 counts at k=31 when no count step runs; at any other k
-        # it is marked comparable=False and executable=False with a clear reason, and runs 0 steps.
+        # Ruling 123 item 4 (and Ruling 127 P08): disk-sparse-256 counts at k=31 when no count step runs;
+        # at any other k (below OR above 31, including k=32) it is marked comparable=False and
+        # executable=False with a clear reason, and runs 0 steps.
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             cdir = root / "cohort31"
@@ -3532,7 +3643,7 @@ ob.extend(struct.pack('<Q', off))
 """,
             )
 
-            for off_k in (15, 21):
+            for off_k in (15, 21, 32):
                 with self.subTest(k=off_k):
                     plan_off = runners.build_command_plan(
                         "grm", "T3", cdir, root / f"work_k{off_k}", k=off_k, min_support=2,
@@ -3586,6 +3697,295 @@ ob.extend(struct.pack('<Q', off))
             lines = call_log.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 1)
             self.assertIn("--disk-sparse", lines[0])
+
+    def test_cli_and_plan_refuse_invalid_threads_and_k_without_traceback(self):
+        # Ruling 127 items 1 & 2: refuse --threads < 1 and --k outside 5..=32 upfront in cli.py
+        # (non-zero exit, clean message, zero Python traceback) and in build_command_plan.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort"
+            self._make_cohort(
+                cdir, n_genomes=2, k=21, core_len=240, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=80, n_plasmids=0, generate_reads=False,
+            )
+            ref_fa = cdir / "assemblies" / "syn_g0000.fna"
+            iso = bool(sys.flags.isolated)
+
+            # 1. CLI --threads 0 and --threads -1 rejected on plan and run (dry-run & mock).
+            for bad_threads in ("0", "-1"):
+                for subcmd, extra in (
+                    ("plan", ["--json-out", str(root / f"plan_t_{bad_threads}.json")]),
+                    ("run", ["--dry-run"]),
+                    ("run", ["--mock"]),
+                ):
+                    out_dir = root / f"out_{subcmd}_t_{bad_threads}"
+                    with self.subTest(subcmd=subcmd, threads=bad_threads, extra=extra):
+                        proc = common.run_guarded_cli_subprocess(
+                            [
+                                subcmd, "--cohort-dir", str(cdir), "--out-dir", str(out_dir),
+                                "--workloads", "T1", "--tools", "grm", "--k", "21",
+                                "--threads", bad_threads, *extra,
+                            ],
+                            isolated=iso,
+                        )
+                        self.assertNotEqual(proc.returncode, 0, (subcmd, bad_threads, proc.stdout, proc.stderr))
+                        self.assertNotIn("Traceback", proc.stderr)
+                        self.assertNotIn("Traceback", proc.stdout)
+                        self.assertIn("--threads", proc.stderr)
+                        self.assertIn(">= 1", proc.stderr)
+                        self.assertFalse((out_dir / "bench.json").exists())
+
+            # 2. CLI --k 41 and --k 4 rejected on plan, run, generate, and verify-parity with 5..=32 range.
+            for bad_k in ("41", "4"):
+                cli_cases = (
+                    ("plan", ["plan", "--cohort-dir", str(cdir), "--out-dir", str(root / f"out_plan_k_{bad_k}"), "--k", bad_k]),
+                    ("run_dry", ["run", "--cohort-dir", str(cdir), "--out-dir", str(root / f"out_dry_k_{bad_k}"), "--k", bad_k, "--dry-run"]),
+                    ("run_mock", ["run", "--cohort-dir", str(cdir), "--out-dir", str(root / f"out_mock_k_{bad_k}"), "--k", bad_k, "--mock"]),
+                    ("generate", ["generate", "--out", str(root / f"gen_k_{bad_k}"), "--k", bad_k, "--no-reads"]),
+                    (
+                        "verify_parity",
+                        [
+                            "verify-parity", "--mode", "set", "--k", bad_k,
+                            "--reference", str(ref_fa), "--candidate-dump", str(ref_fa),
+                        ],
+                    ),
+                )
+                for label, argv in cli_cases:
+                    with self.subTest(case=label, k=bad_k):
+                        proc = common.run_guarded_cli_subprocess(argv, isolated=iso)
+                        self.assertNotEqual(proc.returncode, 0, (label, bad_k, proc.stdout, proc.stderr))
+                        self.assertNotIn("Traceback", proc.stderr)
+                        self.assertNotIn("Traceback", proc.stdout)
+                        self.assertIn("5..=32", proc.stderr)
+
+            # 3. Direct build_command_plan refuses threads < 1 and k outside 5..=32, accepts bounds.
+            for bad_t in (0, -1, -8, False):
+                with self.assertRaisesRegex(ValueError, "threads must be >= 1"):
+                    runners.build_command_plan("grm", "T1", cdir, root / "w_bad_t", k=21, threads=bad_t)
+            for bad_k_int in (0, 4, 33, 41, -5, True):
+                with self.assertRaisesRegex(ValueError, r"5\.\.=32"):
+                    runners.build_command_plan("grm", "T1", cdir, root / "w_bad_k", k=bad_k_int, threads=1)
+            for ok_k in (parity.MIN_K, parity.MAX_K):
+                ok_plan = runners.build_command_plan("grm", "T1", cdir, root / f"w_ok_k{ok_k}", k=ok_k, threads=1)
+                self.assertEqual(ok_plan.k, ok_k)
+                self.assertEqual(ok_plan.threads, 1)
+
+    def test_mem_gb_recorded_only_for_commands_with_memory_cap(self):
+        # Ruling 127 item 3: mem_gb is recorded as int ONLY for tools whose timed command passes
+        # a memory cap flag (fastk -M<mem_gb>, kmc3 -m<mem_gb>), and None (JSON null) for all others.
+        capped_tools = {"fastk": "-M12", "kmc3": "-m12"}
+        uncapped_tools = {"grm", "jellyfish", "ntcard", "kmtricks", "ggcat", "cuttlefish2", "bcalm2"}
+        self.assertEqual(set(capped_tools) | uncapped_tools, set(runners.TOOL_REGISTRY))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort"
+            manifest = self._make_cohort(
+                cdir, n_genomes=2, k=31, core_len=240, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=80, n_plasmids=0, generate_reads=True,
+            )
+
+            # 1. Direct build_command_plan across every (tool, workload, variant).
+            seen_direct = 0
+            for tool, meta in runners.TOOL_REGISTRY.items():
+                for wl in meta["workloads"]:
+                    variants = ("default", "column-blocks-64", "disk-sparse-256") if (tool == "grm" and wl == "T3") else ("default",)
+                    for variant in variants:
+                        plan = runners.build_command_plan(
+                            tool, wl, cdir, root / "plan_work",
+                            k=31, threads=4, mem_gb=12, variant=variant, cohort_manifest=manifest,
+                        )
+                        flat_argv = [tok for step in plan.steps for tok in step]
+                        if tool in capped_tools:
+                            self.assertIsInstance(plan.mem_gb, int, (tool, wl, variant))
+                            self.assertEqual(plan.mem_gb, 12, (tool, wl, variant))
+                            self.assertIn(capped_tools[tool], flat_argv, (tool, wl, variant))
+                        else:
+                            self.assertIsNone(plan.mem_gb, (tool, wl, variant))
+                            self.assertNotIn("-M12", flat_argv, (tool, wl, variant))
+                            self.assertNotIn("-m12", flat_argv, (tool, wl, variant))
+                            self.assertNotIn("-max-memory", flat_argv, (tool, wl, variant))
+                        seen_direct += 1
+            self.assertEqual(seen_direct, 22)
+
+            # 2. CLI plan and CLI run (--dry-run) serialize mem_gb as int vs JSON null cleanly.
+            plan_json = root / "plan.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_plan = cli.main([
+                    "plan", "--cohort-dir", str(cdir), "--out-dir", str(root / "out_plan"),
+                    "--workloads", "all", "--tools", "all", "--k", "31", "--threads", "4",
+                    "--mem-gb", "12", "--include-grm-variants", "--json-out", str(plan_json),
+                ])
+            self.assertEqual(rc_plan, 0)
+            plan_doc = runners.loads_strict_json(plan_json.read_text(encoding="utf-8"))
+            self.assertEqual(len(plan_doc["cases"]), 22)
+            for case in plan_doc["cases"]:
+                want_mem = 12 if case["tool"] in capped_tools else None
+                self.assertEqual(case["mem_gb"], want_mem, (case["tool"], case["workload"], case["variant"]))
+
+            out_run = root / "out_run"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_run = cli.main([
+                    "run", "--cohort-dir", str(cdir), "--out-dir", str(out_run),
+                    "--workloads", "all", "--tools", "all", "--k", "31", "--threads", "4",
+                    "--mem-gb", "12", "--include-grm-variants", "--dry-run",
+                ])
+            self.assertEqual(rc_run, 0)
+            bench_doc = runners.loads_strict_json((out_run / "bench.json").read_text(encoding="utf-8"))
+            self.assertEqual(runners.scan_json_for_leaks(bench_doc), [])
+            self.assertEqual(len(bench_doc["results"]), 22)
+            for rec in bench_doc["results"]:
+                want_mem = 12 if rec["tool"] in capped_tools else None
+                self.assertEqual(rec["mem_gb"], want_mem, (rec["tool"], rec["workload"], rec["variant"]))
+
+    def test_t2_min_abundance_matches_timed_command_bound(self):
+        # Ruling 127 item 4: jellyfish count and ntcard take no min-abundance filter on T2 reads,
+        # so they record min_abundance == 1; fastk (-t2) and kmc3 (-ci2) record min_abundance == 2.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort"
+            manifest = self._make_cohort(
+                cdir, n_genomes=2, k=21, core_len=420, n_core_contigs=2,
+                n_accessory_genes=2, accessory_len=120, n_plasmids=1, plasmid_len=160,
+                generate_reads=True,
+            )
+            g0_rd = manifest["genomes"][0]["reads_truth"]
+            self.assertLess(g0_rd["distinct_kmers_min2"], g0_rd["distinct_kmers_min1"])
+
+            # 1. Direct CommandPlan checks (both default min_abundance=None and explicit min_abundance=2).
+            for explicit_min in (None, 2):
+                p_jf = runners.build_command_plan("jellyfish", "T2", cdir, root / "w", k=21, min_abundance=explicit_min, cohort_manifest=manifest)
+                p_nt = runners.build_command_plan("ntcard", "T2", cdir, root / "w", k=21, min_abundance=explicit_min, cohort_manifest=manifest)
+                p_fk = runners.build_command_plan("fastk", "T2", cdir, root / "w", k=21, min_abundance=explicit_min, cohort_manifest=manifest)
+                p_km = runners.build_command_plan("kmc3", "T2", cdir, root / "w", k=21, min_abundance=explicit_min, cohort_manifest=manifest)
+                self.assertEqual(p_jf.min_abundance, 1)
+                self.assertEqual(p_nt.min_abundance, 1)
+                self.assertNotIn("-L", p_jf.steps[0])
+                self.assertEqual(p_fk.min_abundance, 2)
+                self.assertIn("-t2", p_fk.steps[0])
+                self.assertEqual(p_km.min_abundance, 2)
+                self.assertIn("-ci2", p_km.steps[0])
+
+            # 2. End-to-end bench.json + summary.tsv via cli.py run --mock on T2.
+            out_dir = root / "out_t2"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = cli.main([
+                    "run", "--cohort-dir", str(cdir), "--out-dir", str(out_dir),
+                    "--workloads", "T2", "--tools", "jellyfish,ntcard,fastk,kmc3", "--k", "21", "--mock",
+                ])
+            self.assertEqual(rc, 0)
+            doc = runners.loads_strict_json((out_dir / "bench.json").read_text(encoding="utf-8"))
+            self.assertEqual(runners.scan_json_for_leaks(doc), [])
+            by_tool = {r["tool"]: r for r in doc["results"]}
+            self.assertEqual(by_tool["jellyfish"]["min_abundance"], 1)
+            self.assertEqual(by_tool["ntcard"]["min_abundance"], 1)
+            self.assertEqual(by_tool["fastk"]["min_abundance"], 2)
+            self.assertEqual(by_tool["kmc3"]["min_abundance"], 2)
+            self.assertEqual(by_tool["jellyfish"]["parity"]["set"]["expected_distinct"], g0_rd["distinct_kmers_min1"])
+            self.assertEqual(by_tool["ntcard"]["disk"]["kmers_counted"], g0_rd["distinct_kmers_min1"])
+            self.assertEqual(by_tool["fastk"]["parity"]["set"]["expected_distinct"], g0_rd["distinct_kmers_min2"])
+            self.assertEqual(by_tool["kmc3"]["parity"]["set"]["expected_distinct"], g0_rd["distinct_kmers_min2"])
+
+            tsv_lines = (out_dir / "summary.tsv").read_text(encoding="utf-8").splitlines()
+            tool_idx = runners.TSV_COLUMNS.index("tool")
+            min_idx = runners.TSV_COLUMNS.index("min_abundance")
+            tsv_min = {ln.split("\t")[tool_idx]: int(ln.split("\t")[min_idx]) for ln in tsv_lines[1:]}
+            self.assertEqual(tsv_min, {"jellyfish": 1, "ntcard": 1, "fastk": 2, "kmc3": 2})
+
+    def test_prepare_grm_prerequisites_cleans_matrix_partials_before_grm_step(self):
+        # Ruling 127 item 5: _prepare_grm_prerequisites removes stale matrix-partials (directory,
+        # file, or symlink without following target) before every grm step.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort31"
+            manifest = self._make_cohort(
+                cdir, seed=505, n_genomes=3, k=31, core_len=360, n_core_contigs=2,
+                n_accessory_genes=2, accessory_len=120, n_plasmids=1, plasmid_len=160,
+                generate_reads=False,
+            )
+
+            # Real-mode grm stub that fails immediately if matrix-partials still exists at step start.
+            grm_stub = _write_exec_script(
+                root / "bin" / "grm_partials_guard",
+                f"""import json, pathlib, struct, sys
+sys.path.insert(0, {str(common.SCRIPT_DIR)!r})
+import parity
+args = sys.argv[1:]
+data_dir = pathlib.Path(args[args.index('--data') + 1])
+sp = args[args.index('--species') + 1]
+ms = int(args[args.index('--min-support') + 1])
+sp_dir = data_dir / 'species' / sp
+partials = sp_dir / 'matrix-partials'
+if partials.exists() or partials.is_symlink():
+    sys.stderr.write('stale matrix-partials directory was not removed before grm step\\n')
+    sys.exit(9)
+gids = [ln.strip() for ln in (sp_dir / 'genomes.txt').read_text(encoding='utf-8').splitlines() if ln.strip()]
+sets = [set(parity.count_file(data_dir / 'fasta' / f'{{gid}}.fna.gz', k=31, min_abundance=1).counts) for gid in gids]
+ref_mat = parity.build_reference_matrix(sets, k=31, min_support=ms)
+mdir = sp_dir / 'matrix'
+mdir.mkdir(parents=True, exist_ok=True)
+sp_k = parity.KmerSpace(31)
+words = (len(gids) + 63) // 64
+p2i = {{m: i for i, m in enumerate(ref_mat.pattern_masks)}}
+by_p = [[] for _ in ref_mat.pattern_masks]
+for km, m in ref_mat.kmer_to_mask.items():
+    by_p[p2i[m]].append(sp_k.mix(km))
+for lst in by_p:
+    lst.sort()
+pb, sb, ob, kb = bytearray(), bytearray(), bytearray(), bytearray()
+off = 0
+for pid, m in enumerate(ref_mat.pattern_masks):
+    for wi in range(words):
+        pb.extend(struct.pack('<Q', (m >> (64 * wi)) & parity.MASK64))
+    sb.extend(struct.pack('<I', m.bit_count()))
+    ob.extend(struct.pack('<Q', off))
+    for mv in by_p[pid]:
+        kb.extend(struct.pack('<Q', mv))
+    off += len(by_p[pid])
+ob.extend(struct.pack('<Q', off))
+(mdir / 'patterns.bin').write_bytes(pb)
+(mdir / 'support.bin').write_bytes(sb)
+(mdir / 'kmer_offsets.bin').write_bytes(ob)
+(mdir / 'kmers.bin').write_bytes(kb)
+(mdir / 'matrix.json').write_text(json.dumps({{
+    'k': 31, 'genomes': list(gids), 'min_support': ms,
+    'n_patterns': ref_mat.n_patterns, 'kmers_distinct': ref_mat.kmers_distinct,
+    'kmers_kept': ref_mat.kmers_kept, 'kmers_rare': ref_mat.kmers_rare,
+    'kmers_core': ref_mat.kmers_core, 'kset_digests': [],
+}}, allow_nan=False), encoding='utf-8')
+""",
+            )
+
+            plan = runners.build_command_plan(
+                "grm", "T3", cdir, root / "work_ds", k=31, min_support=2,
+                variant="disk-sparse-256", binary_override=str(grm_stub), cohort_manifest=manifest,
+            )
+            self.assertIsNotNone(plan.grm_data_dir)
+            sp_dir = pathlib.Path(plan.grm_data_dir or "") / "species" / plan.species_slug
+
+            # 1. Pre-populate matrix-partials/stale.bin before a real-mode T3 disk-sparse-256 run.
+            partials_dir = sp_dir / "matrix-partials"
+            partials_dir.mkdir(parents=True, exist_ok=True)
+            (partials_dir / "stale.bin").write_bytes(b"STALE_PARTIAL_BYTES")
+            rec = runners.execute_case(plan, manifest, cdir, mode="real", skip_missing=False)
+            self.assertEqual(rec["status"], "ok", rec)
+            self.assertTrue(rec["parity"]["ok"])
+            self.assertFalse(partials_dir.exists())
+
+            # 2. Direct _prepare_grm_prerequisites also removes matrix-partials as file or symlink
+            # without touching an outside target directory.
+            partials_dir.write_bytes(b"stale_file")
+            runners._prepare_grm_prerequisites(plan, manifest, cdir)
+            self.assertFalse(partials_dir.exists())
+
+            outside_dir = root / "outside_partials_dir"
+            outside_dir.mkdir()
+            outside_file = outside_dir / "keep.bin"
+            outside_file.write_bytes(b"KEEP_OUTSIDE_DIR")
+            os.symlink(outside_dir, partials_dir)
+            self.assertTrue(partials_dir.is_symlink())
+            runners._prepare_grm_prerequisites(plan, manifest, cdir)
+            self.assertFalse(partials_dir.exists() or partials_dir.is_symlink())
+            self.assertEqual(outside_file.read_bytes(), b"KEEP_OUTSIDE_DIR")
 
 
 if __name__ == "__main__":

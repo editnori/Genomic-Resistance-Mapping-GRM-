@@ -252,7 +252,7 @@ class ParityReferenceTests(common.GuardedTestCase):
 
     def test_canonical_matches_naive_reference_both_strands_all_k(self):
         # Mirrors src/dna.rs:221-264 across all k in 5..=32 with soft-masked bases and N runs.
-        alphabet = "ACGTACGTACGTACGTacgtN"
+        alphabet = ("ACGT" * 4) + "acgtN"
         rng = synthetic.DeterministicRng(13)
         seq = "".join(alphabet[rng.randrange(len(alphabet))] for _ in range(320))
         comp = str.maketrans("ACGTacgt", "TGCAtgca")
