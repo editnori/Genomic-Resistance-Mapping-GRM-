@@ -716,6 +716,51 @@ pub fn sample_indices(n: usize, k: usize, rng: &mut impl Rng) -> Vec<u32> {
 mod tests {
     use super::*;
 
+    /// Exact 0 and exact 1 sit in the touching bins [-0.5, 0.5] and
+    /// [0.5, 1.5], so 1 is above 0: 1 comparable pair, scores -1 and 1.
+    #[test]
+    fn an_exact_mic_is_the_bin_of_width_one_around_it() {
+        let fit = Bits::ones(2);
+        let (scores, samples, pairs) =
+            gehan_wilcoxon_scores(&[0.0, 1.0], &[Censor::Exact, Censor::Exact], &fit);
+        assert_eq!((scores, samples, pairs), (vec![-1, 1], 2, 1));
+    }
+
+    /// 6 made-up exact MICs 0 to 5 give scores -5, -3, -1, 1, 3, 5 and a sum
+    /// of squares of 70. Carriers {4, 5} give 6*5*8^2 / (2*4*70) = 3.43 and
+    /// carriers {3, 4, 5} give 6*5*9^2 / (3*3*70) = 3.86, so the second ranks
+    /// first: the statistic divides by both group sizes.
+    #[test]
+    fn the_censored_screen_divides_by_carriers_and_non_carriers() {
+        let n = 6;
+        let mut x = BitMatrix::with_cols(n);
+        x.push_row(Bits::from_indices(n, [4, 5]).words());
+        x.push_row(Bits::from_indices(n, [3, 4, 5]).words());
+        let value: Vec<f64> = (0..n).map(|v| v as f64).collect();
+        let censor = vec![Censor::Exact; n];
+        let (ranked, stats) = screen_mic_censored(&x, &value, &censor, &Bits::ones(n), 2, 2);
+        assert_eq!(stats.fallback, None);
+        assert_eq!(ranked, vec![1, 0]);
+    }
+
+    /// The floor is a minimum: 6 comparable genomes meet a floor of 6 and
+    /// fall short of 7. Made-up exact MICs 0 to 5.
+    #[test]
+    fn the_censored_screen_floor_admits_exactly_the_floor() {
+        let n = 6;
+        let mut x = BitMatrix::with_cols(n);
+        x.push_row(Bits::from_indices(n, [3, 4, 5]).words());
+        let value: Vec<f64> = (0..n).map(|v| v as f64).collect();
+        let censor = vec![Censor::Exact; n];
+        let at = |floor| screen_mic_censored(&x, &value, &censor, &Bits::ones(n), 1, floor).1;
+        assert_eq!(at(6).comparable_samples, 6);
+        assert_eq!(at(6).fallback, None);
+        assert_eq!(
+            at(7).fallback.as_deref(),
+            Some("low_comparable_support_6_below_7_fallback_raw")
+        );
+    }
+
     #[test]
     fn isolated_groups_move_whole_to_their_majority_fold_and_tie_on_a_member_fold() {
         let folds = [3, 1, 1, 2, 4, 0, 0, 2, 4];
