@@ -239,13 +239,20 @@ enum Command {
         exp_null_refit: Option<PathBuf>,
         /// Experiment, off by default (docs/mic-plan.md): fit only these MIC
         /// models, a comma list of `released` (the report's censored MIC
-        /// regression) and `ordered` (one fit per dilution threshold), on
-        /// the lineage split at --seed, or with --fold-file on the file's
-        /// folds. Writes one result per dataset, to --exp-mic-out or with
-        /// --fold-file to --fold-out, and fits no classifier and no final
-        /// model; no report is read or written. --force replaces a result.
-        /// Refused beside --learner-seed, the --exp-tie-* options and
-        /// --exp-null-refit.
+        /// regression), `ordered` (one fit per dilution threshold),
+        /// `grouped-holdout` (copy-connected grouped holdout and
+        /// split-before-screening control), `censored-screen` (Gehan-Wilcoxon
+        /// interval-censored feature screening), `aft` (interval-censored
+        /// Logistic-AFT GBT with validation-tuned scale), `aft-amr` (AFT GBT on
+        /// AMRFinderPlus program calls), `linear-aft-amr` (additive L2
+        /// Logistic-AFT linear model on AMRFinderPlus calls), and
+        /// `amr-plus-k31-resid` (frozen Stage-1 `aft-amr` plus Stage-2 K31
+        /// residual AFT GBT), on the lineage split at --seed, or with
+        /// --fold-file on the file's folds. Writes one result per dataset, to
+        /// --exp-mic-out or with --fold-file to --fold-out, and fits no
+        /// classifier and no final model; no report is read or written. --force
+        /// replaces a result. Refused beside --learner-seed, the --exp-tie-*
+        /// options and --exp-null-refit.
         #[arg(
             long,
             value_enum,
@@ -264,6 +271,40 @@ enum Command {
         /// result goes to --fold-out, so this is refused beside it.
         #[arg(long, requires = "exp_mic", conflicts_with = "fold_file")]
         exp_mic_out: Option<PathBuf>,
+        /// Optional genome-to-study/BioProject mapping file for --exp-mic with
+        /// --fold-file: JSONL (plain or `.gz`, reading `genome_id` and
+        /// `bioproject_accession` / `study` / `group`) or two-column TSV
+        /// (`genome_id\tgroup`), used to keep copy-connected study groups whole
+        /// in the inner holdout of `grouped-holdout`, `censored-screen`, `aft`,
+        /// `aft-amr`, `linear-aft-amr`, and `amr-plus-k31-resid`.
+        #[arg(long, requires_all = ["exp_mic", "fold_file"])]
+        exp_mic_groups: Option<PathBuf>,
+        /// Per-genome AMRFinderPlus tables (`<genome_id>.tsv`) for `--exp-mic`
+        /// arms `aft-amr`, `linear-aft-amr`, and `amr-plus-k31-resid`.
+        #[arg(long, requires = "exp_mic")]
+        exp_mic_program_tables: Option<PathBuf>,
+        /// Which column of `--exp-mic-program-tables` defines a binary feature
+        /// (`symbol`, `subclass`, or `class`).
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = ProgramColumnArg::Symbol,
+            requires = "exp_mic_program_tables"
+        )]
+        exp_mic_program_column: ProgramColumnArg,
+        /// Which rows of `--exp-mic-program-tables` enter (`amr` or `all`).
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = ProgramRowsArg::Amr,
+            requires = "exp_mic_program_tables"
+        )]
+        exp_mic_program_rows: ProgramRowsArg,
+        /// Optional non-empty version string pinning AMRFinderPlus + database
+        /// version; its SHA-256 is recorded in
+        /// `program_inputs.catalog_version_sha256`, never the text itself.
+        #[arg(long, requires = "exp_mic_program_tables", value_parser = parse_non_empty)]
+        exp_mic_program_version: Option<String>,
         /// Experiment, off by default (docs/cohort-draw.md, plan block C1
         /// part B): for each drawn cohort file in this folder
         /// (<dataset>.r<r>.d<draw>.cohort.json) of the species' datasets, or
@@ -812,18 +853,33 @@ fn run(cli: Cli) -> Result<()> {
             fold_out,
             exp_mic,
             exp_mic_out,
+            exp_mic_groups,
+            exp_mic_program_tables,
+            exp_mic_program_column,
+            exp_mic_program_rows,
+            exp_mic_program_version,
             ..
-        } if !exp_mic.is_empty() => learn_mic(
-            &layout,
-            &species,
-            &only,
-            force,
-            screened_features,
-            seed,
-            fold_file.as_deref().zip(fold_out.as_deref()),
-            exp_mic_out.as_deref(),
-            &exp_mic,
-        ),
+        } if !exp_mic.is_empty() => {
+            let program = exp_mic_program_tables.map(|tables| grm::analysis::MicProgramConfig {
+                tables,
+                column: exp_mic_program_column.into(),
+                rows: exp_mic_program_rows.into(),
+                catalog_version: exp_mic_program_version,
+            });
+            learn_mic(
+                &layout,
+                &species,
+                &only,
+                force,
+                screened_features,
+                seed,
+                fold_file.as_deref().zip(fold_out.as_deref()),
+                exp_mic_out.as_deref(),
+                exp_mic_groups.as_deref(),
+                program.as_ref(),
+                &exp_mic,
+            )
+        }
         Command::Learn {
             species,
             only,
@@ -1620,9 +1676,9 @@ fn learn_fold_file(
 
 /// `grm learn --exp-mic`: the MIC models on the lineage split at `seed`
 /// (`analysis::mic_plan_species`), or on a fold file's folds at the
-/// release's seeds (`analysis::mic_plan_fold_file`; the parser refuses
-/// `--seed` beside `--fold-file`). Ends with lines of its own, which do not
-/// begin with the release line `learn_end_line` writes.
+/// release's seeds (`analysis::mic_plan_fold_file_with_groups`; the parser
+/// refuses `--seed` beside `--fold-file`). Ends with lines of its own, which
+/// do not begin with the release line `learn_end_line` writes.
 #[allow(clippy::too_many_arguments)]
 fn learn_mic(
     layout: &Layout,
@@ -1633,9 +1689,12 @@ fn learn_mic(
     seed: u64,
     fold_file: Option<(&std::path::Path, &std::path::Path)>,
     exp_mic_out: Option<&std::path::Path>,
+    exp_mic_groups: Option<&std::path::Path>,
+    program: Option<&grm::analysis::MicProgramConfig>,
     arms: &[MicArmArg],
 ) -> Result<()> {
     let arms: Vec<grm::learn::micplan::Arm> = arms.iter().map(|&a| a.into()).collect();
+    grm::analysis::validate_mic_program_config(&arms, program)?;
     let cfg = learn_config(
         screened_features,
         seed,
@@ -1650,8 +1709,17 @@ fn learn_mic(
             );
         };
         grm::species::ensure_selection_counted(layout, slug)?;
-        let written =
-            grm::analysis::mic_plan_fold_file(layout, slug, file, out, force, &cfg, &arms)?;
+        let written = grm::analysis::mic_plan_fold_file_with_options(
+            layout,
+            slug,
+            file,
+            out,
+            force,
+            &cfg,
+            &arms,
+            exp_mic_groups,
+            program,
+        )?;
         eprintln!("{slug}: MIC plan result written to {}", written.display());
         return Ok(());
     }
@@ -1661,7 +1729,9 @@ fn learn_mic(
         grm::species::ensure_selection_counted(layout, slug)?;
     }
     for slug in species {
-        let written = grm::analysis::mic_plan_species(layout, slug, only, force, &cfg, &arms, out)?;
+        let written = grm::analysis::mic_plan_species_with_options(
+            layout, slug, only, force, &cfg, &arms, out, program,
+        )?;
         eprintln!(
             "{slug}: {} MIC plan results written to {}",
             written.len(),
@@ -1963,10 +2033,38 @@ enum ProgramColumnArg {
     Class,
 }
 
+impl From<ProgramColumnArg> for grm::input_arms::Column {
+    fn from(c: ProgramColumnArg) -> Self {
+        match c {
+            ProgramColumnArg::Symbol => Self::Symbol,
+            ProgramColumnArg::Subclass => Self::Subclass,
+            ProgramColumnArg::Class => Self::Class,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum ProgramRowsArg {
     Amr,
     All,
+}
+
+impl From<ProgramRowsArg> for grm::input_arms::Rows {
+    fn from(r: ProgramRowsArg) -> Self {
+        match r {
+            ProgramRowsArg::Amr => Self::Amr,
+            ProgramRowsArg::All => Self::All,
+        }
+    }
+}
+
+fn parse_non_empty(s: &str) -> std::result::Result<String, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        Err("value must be non-empty".into())
+    } else {
+        Ok(trimmed.to_string())
+    }
 }
 
 /// Turns the C3 input arm on (`input_arms::enable`), after checking what
@@ -2095,6 +2193,12 @@ impl From<TieRuleArg> for grm::learn::tie::TieRule {
 enum MicArmArg {
     Released,
     Ordered,
+    GroupedHoldout,
+    CensoredScreen,
+    Aft,
+    AftAmr,
+    LinearAftAmr,
+    AmrPlusK31Resid,
 }
 
 impl From<MicArmArg> for grm::learn::micplan::Arm {
@@ -2102,6 +2206,12 @@ impl From<MicArmArg> for grm::learn::micplan::Arm {
         match a {
             MicArmArg::Released => Self::Released,
             MicArmArg::Ordered => Self::Ordered,
+            MicArmArg::GroupedHoldout => Self::GroupedHoldout,
+            MicArmArg::CensoredScreen => Self::CensoredScreen,
+            MicArmArg::Aft => Self::Aft,
+            MicArmArg::AftAmr => Self::AftAmr,
+            MicArmArg::LinearAftAmr => Self::LinearAftAmr,
+            MicArmArg::AmrPlusK31Resid => Self::AmrPlusK31Resid,
         }
     }
 }
@@ -4530,11 +4640,303 @@ mod tests {
             42,
             None,
             None,
+            None,
+            None,
             &[MicArmArg::Released],
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("--exp-mic-out"));
         assert!(!dir.path().join("data").exists());
+    }
+
+    #[test]
+    fn learn_parses_grouped_censored_and_aft_mic_arms_and_study_groups() {
+        let parse = |rest: &[&str]| {
+            Cli::try_parse_from(["grm", "learn", "--species", "s"].iter().chain(rest))
+        };
+        let Command::Learn {
+            exp_mic,
+            exp_mic_out,
+            exp_mic_groups,
+            ..
+        } = parse(&[
+            "--exp-mic",
+            "grouped-holdout,censored-screen,aft",
+            "--exp-mic-out",
+            "o",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!(
+            exp_mic,
+            vec![
+                MicArmArg::GroupedHoldout,
+                MicArmArg::CensoredScreen,
+                MicArmArg::Aft,
+            ]
+        );
+        assert_eq!((exp_mic_out, exp_mic_groups), (Some("o".into()), None));
+
+        let Command::Learn {
+            exp_mic,
+            exp_mic_groups,
+            ..
+        } = parse(&[
+            "--exp-mic",
+            "aft",
+            "--fold-file",
+            "f.json",
+            "--fold-out",
+            "o",
+            "--exp-mic-groups",
+            "studies.jsonl",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!(exp_mic, vec![MicArmArg::Aft]);
+        assert_eq!(exp_mic_groups, Some("studies.jsonl".into()));
+
+        // --exp-mic-groups requires both --exp-mic and --fold-file.
+        assert!(
+            parse(&[
+                "--exp-mic",
+                "aft",
+                "--exp-mic-out",
+                "o",
+                "--exp-mic-groups",
+                "studies.jsonl",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--fold-file",
+                "f.json",
+                "--fold-out",
+                "o",
+                "--exp-mic-groups",
+                "studies.jsonl",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn learn_parses_amr_mic_arms_and_program_flags_and_rejects_missing_tables() {
+        let parse = |rest: &[&str]| {
+            Cli::try_parse_from(["grm", "learn", "--species", "s"].iter().chain(rest))
+        };
+        let Command::Learn {
+            exp_mic,
+            exp_mic_out,
+            exp_mic_program_tables,
+            exp_mic_program_column,
+            exp_mic_program_rows,
+            exp_mic_program_version,
+            ..
+        } = parse(&[
+            "--exp-mic",
+            "aft-amr,linear-aft-amr,amr-plus-k31-resid",
+            "--exp-mic-out",
+            "o",
+            "--exp-mic-program-tables",
+            "tables",
+            "--exp-mic-program-column",
+            "subclass",
+            "--exp-mic-program-rows",
+            "all",
+            "--exp-mic-program-version",
+            "4.2.7/2026-08-07.1",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!(
+            exp_mic,
+            vec![
+                MicArmArg::AftAmr,
+                MicArmArg::LinearAftAmr,
+                MicArmArg::AmrPlusK31Resid,
+            ]
+        );
+        assert_eq!(exp_mic_out, Some("o".into()));
+        assert_eq!(exp_mic_program_tables, Some("tables".into()));
+        assert_eq!(exp_mic_program_column, ProgramColumnArg::Subclass);
+        assert_eq!(exp_mic_program_rows, ProgramRowsArg::All);
+        assert_eq!(
+            exp_mic_program_version,
+            Some("4.2.7/2026-08-07.1".to_string())
+        );
+
+        // Defaults for column/rows/version when only --exp-mic-program-tables is passed.
+        let Command::Learn {
+            exp_mic_program_column,
+            exp_mic_program_rows,
+            exp_mic_program_version,
+            ..
+        } = parse(&[
+            "--exp-mic",
+            "aft-amr",
+            "--exp-mic-out",
+            "o",
+            "--exp-mic-program-tables",
+            "tables",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!(exp_mic_program_column, ProgramColumnArg::Symbol);
+        assert_eq!(exp_mic_program_rows, ProgramRowsArg::Amr);
+        assert_eq!(exp_mic_program_version, None);
+
+        // Program sub-flags require --exp-mic-program-tables, which requires --exp-mic;
+        // empty/whitespace version is rejected.
+        for bad in [
+            &["--exp-mic-program-tables", "tables"][..],
+            &[
+                "--exp-mic",
+                "aft-amr",
+                "--exp-mic-out",
+                "o",
+                "--exp-mic-program-column",
+                "class",
+            ],
+            &[
+                "--exp-mic",
+                "aft-amr",
+                "--exp-mic-out",
+                "o",
+                "--exp-mic-program-rows",
+                "all",
+            ],
+            &[
+                "--exp-mic",
+                "aft-amr",
+                "--exp-mic-out",
+                "o",
+                "--exp-mic-program-version",
+                "4.2.7",
+            ],
+            &[
+                "--exp-mic",
+                "aft-amr",
+                "--exp-mic-out",
+                "o",
+                "--exp-mic-program-tables",
+                "tables",
+                "--exp-mic-program-version",
+                "",
+            ],
+            &[
+                "--exp-mic",
+                "aft-amr",
+                "--exp-mic-out",
+                "o",
+                "--exp-mic-program-tables",
+                "tables",
+                "--exp-mic-program-version",
+                "   ",
+            ],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+
+        // Running any AMR arm without --exp-mic-program-tables stops before reading data.
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        let species = ["s".to_string()];
+        let out_dir = dir.path().join("out");
+        for arm in [
+            MicArmArg::AftAmr,
+            MicArmArg::LinearAftAmr,
+            MicArmArg::AmrPlusK31Resid,
+        ] {
+            let err = learn_mic(
+                &layout,
+                &species,
+                &[],
+                false,
+                10,
+                42,
+                None,
+                Some(&out_dir),
+                None,
+                None,
+                &[arm],
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("--exp-mic-program-tables"),
+                "{arm:?}: {err:#}"
+            );
+            assert!(!dir.path().join("data").exists());
+        }
+
+        // Non-directory --exp-mic-program-tables also fails upfront.
+        let not_dir = dir.path().join("missing_dir");
+        let prog = grm::analysis::MicProgramConfig {
+            tables: not_dir,
+            column: grm::input_arms::Column::Symbol,
+            rows: grm::input_arms::Rows::Amr,
+            catalog_version: None,
+        };
+        let err = learn_mic(
+            &layout,
+            &species,
+            &[],
+            false,
+            10,
+            42,
+            None,
+            Some(&out_dir),
+            None,
+            Some(&prog),
+            &[MicArmArg::AftAmr],
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("is not a directory"), "{err:#}");
+        assert!(!dir.path().join("data").exists());
+
+        // Passing --exp-mic-program-tables without any AMR arm fails closed before reading data.
+        let real_tables = dir.path().join("real_tables");
+        std::fs::create_dir_all(&real_tables).unwrap();
+        let prog_ok = grm::analysis::MicProgramConfig {
+            tables: real_tables,
+            column: grm::input_arms::Column::Symbol,
+            rows: grm::input_arms::Rows::Amr,
+            catalog_version: None,
+        };
+        for arm in [MicArmArg::Released, MicArmArg::Ordered, MicArmArg::Aft] {
+            let err = learn_mic(
+                &layout,
+                &species,
+                &[],
+                false,
+                10,
+                42,
+                None,
+                Some(&out_dir),
+                None,
+                Some(&prog_ok),
+                &[arm],
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("requires at least one AMR arm"),
+                "{arm:?}: {err:#}"
+            );
+            assert!(!dir.path().join("data").exists());
+        }
     }
 
     #[test]
