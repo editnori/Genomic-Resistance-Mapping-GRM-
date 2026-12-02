@@ -1493,7 +1493,9 @@ fn output_check_second_pass_refuses_blocked_paths_before_any_output() {
             );
         }
     };
-    let blocked = "refusing to replace non-regular-file";
+    let out_part = "temporary .part path for --out";
+    let hist_part = "temporary .part path for --hist-out";
+    let hist_out = "output path for --hist-out";
 
     // A later output's directory at the table's `.part` name.
     let x = d.join("x");
@@ -1501,7 +1503,7 @@ fn output_check_second_pass_refuses_blocked_paths_before_any_output() {
         x.join("r.ktab"),
         None,
         x.join("r.ktab.part").join("m.json"),
-        blocked,
+        out_part,
     );
     // The same between the histogram and the summary, by plain path and
     // through a link: the table is not written.
@@ -1511,25 +1513,53 @@ fn output_check_second_pass_refuses_blocked_paths_before_any_output() {
         d.join("b.ktab"),
         Some(hist),
         y.join("h.json.part").join("m.json"),
-        blocked,
+        hist_part,
     );
     fs::create_dir(d.join("y2")).unwrap();
     symlink(d.join("y2"), d.join("y2link")).unwrap();
     let hist = d.join("y2").join("h.json");
     let meta = d.join("y2link").join("h.json.part").join("m.json");
-    refused(d.join("b2.ktab"), Some(hist), meta, blocked);
+    refused(d.join("b2.ktab"), Some(hist), meta, hist_part);
     // A later output's directory at an earlier output's own name.
     let z = d.join("z");
     refused(
         d.join("c.ktab"),
         Some(z.join("h.json")),
         z.join("h.json").join("m.json"),
-        blocked,
+        hist_out,
     );
     // `sub/../sub` names the directory its own parent step makes.
     let sub_sub = d.join("sub").join("..").join("sub");
-    refused(d.join("e.ktab"), None, sub_sub, blocked);
-    // A path ending in `..` has no file name.
+    refused(
+        d.join("e.ktab"),
+        None,
+        sub_sub,
+        "output path for --meta-out",
+    );
+    // A link to a file, a dangling link and a FIFO at the histogram's `.part`
+    // name: the table is not written, and the linked file keeps its bytes.
+    let w = d.join("w");
+    fs::create_dir(&w).unwrap();
+    fs::write(w.join("kept.txt"), b"made-up").unwrap();
+    symlink(w.join("kept.txt"), w.join("h1.json.part")).unwrap();
+    symlink(w.join("absent.txt"), w.join("h2.json.part")).unwrap();
+    let fifo = Command::new("mkfifo")
+        .arg(w.join("h3.json.part"))
+        .status()
+        .unwrap();
+    assert!(fifo.success(), "mkfifo failed: {fifo}");
+    for (i, name) in ["h1.json", "h2.json", "h3.json"].into_iter().enumerate() {
+        let meta = w.join(format!("m{i}.json"));
+        refused(
+            w.join(format!("t{i}.ktab")),
+            Some(w.join(name)),
+            meta,
+            hist_part,
+        );
+    }
+    assert_eq!(fs::read(w.join("kept.txt")).unwrap(), b"made-up");
+    assert!(!w.join("absent.txt").exists());
+    // A path whose last part is `..` has no file name.
     refused(
         d.join("f.ktab"),
         None,

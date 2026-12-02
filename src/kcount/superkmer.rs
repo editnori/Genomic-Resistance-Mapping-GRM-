@@ -422,9 +422,10 @@ fn create_anonymous_spill_file(base: Option<&Path>, label: &str) -> Result<File>
 /// directories too deep to name. Once every parent exists, a link, directory or
 /// other non-regular file at an output path or at its `.part` path is refused,
 /// so a directory made for one output cannot stop another output's writer
-/// after the table is written. A path whose text ends in `/`, `/.` or `..` is
-/// refused. No output is written before this check ends, and a run that stops
-/// after it, refused or not, can leave behind the empty directories it made.
+/// after the table is written. A path whose text ends in `/` or `/.`, or whose
+/// last part is `.` or `..`, is refused. No output is written before
+/// this check ends, and a run that stops after it, refused or not, can leave
+/// behind the empty directories it made.
 fn check_duplicate_outputs(cfg: &CountConfig) -> Result<()> {
     let mut outputs: Vec<(&'static str, &Path)> = vec![("--out", cfg.out_path.as_path())];
     if let Some(p) = cfg.gr_kset_out.as_deref() {
@@ -462,7 +463,7 @@ fn check_duplicate_outputs(cfg: &CountConfig) -> Result<()> {
             _ => Path::new("."),
         };
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-        confine::regular_or_absent(raw)?;
+        confine::regular_or_absent(raw).with_context(|| format!("output path for {flag}"))?;
         let dir = fs::metadata(parent).with_context(|| format!("inspect {}", parent.display()))?;
         let mut part_name = name.clone();
         part_name.push(".part");
