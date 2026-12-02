@@ -30,7 +30,7 @@ The raw files hold exactly the fields of `AmrRecord` (`src/bvbrc.rs:22-59`) and 
 | Measurement | `measurement_value`, `measurement` | AMR, `:40`, `:36` | report, as one log2 step per pair | `grm curate` rounds it and keeps one per pair |
 | Measurement | `measurement_sign` | AMR, `:38` | report, as the MIC's censor | `grm curate` turns it into the censor |
 | Measurement | `measurement_unit` | AMR, `:42` | raw file | `grm curate` checks it, then drops it |
-| Measurement | `laboratory_typing_platform` | AMR, `:46` | raw file | `grm curate` checks it for E-test, then drops it |
+| Measurement | `laboratory_typing_platform` | AMR, `:46` | raw file | `grm curate` checks it for E-test (and under `--breakpoint-table`, refuses platform disk words `disk`, `disc`, `kirby` before checking `method` E-test/gradient words or platform gradient-strip words `e-test`, `etest`; `diffusion` or `gradient` in platform alone is not matched), then drops it |
 | Measurement | `vendor` | AMR, `:48` | raw file | no code reads it |
 | Measurement | `laboratory_typing_method` | AMR, `:44` | `phenotypes.jsonl`, as a set per pair | `grm learn` and `grm report` do not read the set |
 | Measurement | `testing_standard` | AMR, `:50` | `phenotypes.jsonl`, as an uppercased set per pair | `grm learn` and `grm report` do not read the set |
@@ -52,6 +52,8 @@ The fixture `parses_mics_and_rejects_zone_diameters` (`:968-1006`) shows each st
 Each genome and drug pair then keeps one MIC: the median exact step, or else the tightest bound when every censored value points the same way (`consolidate_mics`, `:577-621`). It also keeps `mic_spread`, the range of the exact steps (`:470`, `:585`), and `n_records`, the number of records (`:449`, `:483`). The record-level values stop here.
 
 The pair also keeps every `laboratory_typing_method` and every uppercased `testing_standard` its records had, as sets (`:452-454`, `:481-482`), and a set does not record which call or MIC each one came with.
+
+Under `--breakpoint-table`, `grm::breakpoints` reads the same fields again, without rounding. A table row whose `formulation` is `ratio`, `fixed_second` or `first_component` reads the two numbers of an `a/b` value by position, in the order the row's `antibiotic` names its drugs. `grm curate` files a combination under one sorted name, whichever name a record wrote. So a record gets that row's call only when its own `antibiotic` is the row's name as written. The comparison ignores only ASCII case, `_` written for a space, and extra ASCII white space: the space, tab, line feed, form feed and carriage return. Any other record gets `unsupported_measurement`: the other order, a salt, an alias, a misspelling, or another word for the same drugs. A `single` row reads one number, and every name that finds it keeps its call.
 
 ### Written to `phenotypes.jsonl`, then unread
 
