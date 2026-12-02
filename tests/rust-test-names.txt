@@ -133,6 +133,7 @@ src/lib.rs analysis::tests::reports_use_the_reported_cohort_and_record_its_count
 src/lib.rs analysis::tests::rows_follow_matrix_columns_rather_than_genome_ids
 src/lib.rs analysis::tests::swapping_genomes_with_identical_columns_changes_the_matrix_digest
 src/lib.rs analysis::tests::the_c4_floor_arm_fixes_the_drawn_projections_floor_on_both_sides_of_800
+src/lib.rs analysis::tests::the_committed_mic_writer_files_hold_every_key_path_the_writer_writes
 src/lib.rs analysis::tests::the_default_fingerprint_is_the_one_main_computes
 src/lib.rs analysis::tests::the_default_input_key_is_the_one_main_computes
 src/lib.rs analysis::tests::the_disk_sparse_learn_writes_reports_only_through_real_directories
@@ -145,6 +146,7 @@ src/lib.rs analysis::tests::the_mic_lineage_plan_refuses_a_copy_in_another_linea
 src/lib.rs analysis::tests::unsourced_and_unsupported_probe_assays_give_a_reason_without_ksets
 src/lib.rs analysis::tests::unsupported_assays_are_listed_with_their_reason_instead_of_a_panel
 src/lib.rs analysis::tests::write_lasso_scan_fixture_root [ignored]
+src/lib.rs analysis::tests::write_mic_writer_files_for_the_scorer_test [ignored]
 src/lib.rs analysis::tests::write_report_fields_fixture_root [ignored]
 src/lib.rs annotate::tests::a_failed_annotation_download_is_recorded_on_the_locus_and_not_cached
 src/lib.rs annotate::tests::a_feature_matching_several_families_is_labelled_with_all_of_them_in_byte_order
