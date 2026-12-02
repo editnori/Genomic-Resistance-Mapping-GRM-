@@ -31,8 +31,8 @@ use crate::kcount::format::{
 use crate::kcount::key::{KmerKey, MAX_K, MAX_K_U64, MIN_K};
 use crate::kcount::preflight::{PreflightOptions, preflight_inputs_with_options};
 use crate::kcount::spss::{
-    archive_auto, expand_to_gr, expand_to_kset_v1, expand_to_ktab, is_spss_file, read_spss_header,
-    verify_spss_with_digests,
+    MAGIC_SPSS1, archive_auto, expand_to_gr, expand_to_kset_v1, expand_to_ktab,
+    read_spss_header_from_file, verify_spss_from_file,
 };
 use crate::kset::{BUCKETS, KsetReader};
 use anyhow::{Context, Result, bail, ensure};
@@ -41,7 +41,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use ring::digest::{Context as Sha256Context, SHA256};
 use serde::Serialize;
 use std::fs::{self, File};
-use std::io::Read;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 /// CLI arguments for `grm kcount`.
@@ -367,14 +367,24 @@ fn emit_json<T: Serialize>(val: &T, out: Option<&Path>) -> Result<()> {
 }
 
 fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<InspectReport> {
-    let file_bytes = fs::metadata(path)
-        .with_context(|| format!("stat {}", path.display()))?
-        .len();
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut magic = [0u8; 8];
+    let mut n_read = 0usize;
+    while n_read < magic.len() {
+        let got = file
+            .read_at(&mut magic[n_read..], n_read as u64)
+            .with_context(|| format!("read magic of {}", path.display()))?;
+        if got == 0 {
+            break;
+        }
+        n_read += got;
+    }
 
-    if is_spss_file(path)? {
+    if n_read == 8 && &magic == MAGIC_SPSS1 {
         if verify || sketch.is_some() {
-            let res = verify_spss_with_digests(path, sketch)?;
+            let res = verify_spss_from_file(path, file, sketch)?;
             let h = res.header;
+            let file_bytes = h.archive_bytes;
             let bpk = if h.n_kmers == 0 {
                 0.0
             } else {
@@ -401,7 +411,8 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
                 sketch_hex: res.sketch_hex,
             });
         }
-        let h = read_spss_header(path)?;
+        let h = read_spss_header_from_file(path, &file)?;
+        let file_bytes = h.archive_bytes;
         let bpk = if h.n_kmers == 0 {
             0.0
         } else {
@@ -429,10 +440,12 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
         });
     }
 
-    let mut magic = [0u8; 8];
-    let n_read = File::open(path)
-        .with_context(|| format!("open {}", path.display()))?
-        .read(&mut magic)?;
+    let file_bytes = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?
+        .len();
+    drop(file);
+
     if n_read == 8 && &magic == MAGIC_PROF1 {
         ensure!(
             sketch.is_none(),
@@ -769,7 +782,6 @@ mod tests {
         write_profiles,
     };
     use std::fs::OpenOptions;
-    use std::os::unix::fs::FileExt;
 
     fn xor_byte_in_place(path: &Path, offset: u64, mask: u8) {
         let f = OpenOptions::new()
@@ -1478,6 +1490,218 @@ mod tests {
                 );
                 assert!(!out_slot.exists());
             }
+        }
+    }
+
+    #[test]
+    fn inspect_spss_rejects_toctou_slot_body_and_len_mutations_and_checks_sketch_zero() {
+        use crate::kcount::spss::{
+            archive_from_fasta, set_after_spss_decode_hook, set_after_spss_open_hook,
+            set_during_spss_decode_hook, write_spss_from_mixed,
+        };
+        use rand::{Rng, SeedableRng};
+        use rand_chacha::ChaCha8Rng;
+        use std::io::Write;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = ChaCha8Rng::seed_from_u64(220_003);
+        let seq31: Vec<u8> = (0..280_000)
+            .map(|_| b"ACGT"[rng.random_range(0..4)])
+            .collect();
+        let fna31 = dir.path().join("insp31.fna");
+        fs::write(&fna31, [b">c1\n".as_slice(), &seq31, b"\n"].concat()).unwrap();
+        let spss31 = dir.path().join("insp31.spss");
+        archive_from_fasta(&fna31, &spss31, 31, "sample", InputModality::Assembly).unwrap();
+        let raw31 = fs::read(&spss31).unwrap();
+        let name_len = u32::from_le_bytes(raw31[12..16].try_into().unwrap()) as usize;
+        let len_off = 80 + name_len;
+        let lengths_byte_len = u64::from_le_bytes(raw31[len_off..len_off + 8].try_into().unwrap());
+        let packed_off31 = (len_off as u64) + 8 + lengths_byte_len;
+        assert!((raw31.len() as u64) - packed_off31 > 65_536 + 1024);
+
+        let empty31 = dir.path().join("insp_empty.spss");
+        write_spss_from_mixed::<u64>(&empty31, "sample", 31, InputModality::Assembly, &[]).unwrap();
+        let raw_empty = fs::read(&empty31).unwrap();
+
+        // Intact inspect semantics: header-only, --sketch 0, --sketch 4, --verify + --sketch 0.
+        let ho = inspect_file(&spss31, None, false).unwrap();
+        assert!(!ho.verified);
+        assert_eq!(ho.file_bytes, raw31.len() as u64);
+        assert!(ho.sketch_hex.is_none());
+        assert!(ho.fnv64.is_none());
+        assert!(ho.keys_sha256.is_none());
+
+        let sk0 = inspect_file(&spss31, Some(0), false).unwrap();
+        assert!(!sk0.verified);
+        assert_eq!(sk0.file_bytes, raw31.len() as u64);
+        assert_eq!(sk0.sketch_hex, Some(Vec::new()));
+        assert!(sk0.fnv64.is_none());
+        assert!(sk0.keys_sha256.is_none());
+
+        let sk4 = inspect_file(&spss31, Some(4), false).unwrap();
+        assert!(!sk4.verified);
+        assert_eq!(sk4.sketch_hex.as_ref().map(Vec::len), Some(4));
+        assert!(sk4.fnv64.is_none());
+
+        let ver0 = inspect_file(&spss31, Some(0), true).unwrap();
+        assert!(ver0.verified);
+        assert_eq!(ver0.file_bytes, raw31.len() as u64);
+        assert_eq!(ver0.sketch_hex, Some(Vec::new()));
+        assert!(ver0.fnv64.is_some());
+        assert!(ver0.keys_sha256.is_some());
+
+        // 1) Digest slot [48..80] mutation after decode rejected by inspect --verify,
+        //    inspect --sketch 4, and inspect --sketch 0 (no JSON output written).
+        for (label, raw) in [("nonempty", &raw31), ("empty", &raw_empty)] {
+            for (mode, sketch, verify) in [
+                ("verify", None, true),
+                ("sketch4", Some(4), false),
+                ("sketch0", Some(0), false),
+            ] {
+                for slot_off in [48u64, 63u64, 79u64] {
+                    let p = dir
+                        .path()
+                        .join(format!("spss_{label}_{mode}_slot_{slot_off}.spss"));
+                    fs::write(&p, raw).unwrap();
+                    let out_json = dir
+                        .path()
+                        .join(format!("spss_{label}_{mode}_slot_{slot_off}.json"));
+                    let ran = Arc::new(AtomicBool::new(false));
+                    let ran_h = Arc::clone(&ran);
+                    let err = {
+                        let _g = set_after_spss_decode_hook(move |path| {
+                            if !ran_h.swap(true, Ordering::SeqCst) {
+                                xor_byte_in_place(path, slot_off, 0x01);
+                            }
+                        });
+                        run_cli(KcountArgs {
+                            command: KcountCommand::Inspect {
+                                input: p,
+                                sketch,
+                                verify,
+                                out: Some(out_json.clone()),
+                            },
+                        })
+                        .unwrap_err()
+                    };
+                    assert!(ran.load(Ordering::SeqCst));
+                    assert!(
+                        err.to_string().contains("digest slot"),
+                        "{label} {mode} slot {slot_off}: unexpected err {err}"
+                    );
+                    assert!(!out_json.exists());
+                }
+            }
+        }
+
+        // 2) Mid-decode chunk 1 packed-base overwrite rejected by inspect --verify,
+        //    inspect --sketch 4, and inspect --sketch 0 via single-pass streaming SHA-256.
+        let chunk1_off = packed_off31 + 65_536 + 100;
+        for (mode, sketch, verify) in [
+            ("verify", None, true),
+            ("sketch4", Some(4), false),
+            ("sketch0", Some(0), false),
+        ] {
+            let p = dir.path().join(format!("spss_mid_{mode}.spss"));
+            fs::write(&p, &raw31).unwrap();
+            let out_json = dir.path().join(format!("spss_mid_{mode}.json"));
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_h = Arc::clone(&ran);
+            let err = {
+                let _g = set_during_spss_decode_hook(move |path, refill_idx| {
+                    if refill_idx == 1 && !ran_h.swap(true, Ordering::SeqCst) {
+                        xor_byte_in_place(path, chunk1_off, 0x01);
+                    }
+                });
+                run_cli(KcountArgs {
+                    command: KcountCommand::Inspect {
+                        input: p,
+                        sketch,
+                        verify,
+                        out: Some(out_json.clone()),
+                    },
+                })
+                .unwrap_err()
+            };
+            assert!(ran.load(Ordering::SeqCst));
+            assert!(
+                err.to_string().contains("SHA-256"),
+                "inspect {mode} mid-decode body mutation: unexpected err {err}"
+            );
+            assert!(!out_json.exists());
+        }
+
+        // 3) Trailing byte append after open and truncation after decode rejected by
+        //    inspect --verify, inspect --sketch 4, and inspect --sketch 0.
+        for (mode, sketch, verify) in [
+            ("verify", None, true),
+            ("sketch4", Some(4), false),
+            ("sketch0", Some(0), false),
+        ] {
+            let p_grow = dir.path().join(format!("spss_grow_{mode}.spss"));
+            fs::write(&p_grow, &raw31).unwrap();
+            let out_grow = dir.path().join(format!("spss_grow_{mode}.json"));
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_h = Arc::clone(&ran);
+            let err = {
+                let _g = set_after_spss_open_hook(move |path| {
+                    if !ran_h.swap(true, Ordering::SeqCst) {
+                        let mut f = OpenOptions::new().append(true).open(path).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                run_cli(KcountArgs {
+                    command: KcountCommand::Inspect {
+                        input: p_grow,
+                        sketch,
+                        verify,
+                        out: Some(out_grow.clone()),
+                    },
+                })
+                .unwrap_err()
+            };
+            assert!(ran.load(Ordering::SeqCst));
+            assert!(
+                err.to_string().contains("file length changed"),
+                "inspect {mode} grow: unexpected err {err}"
+            );
+            assert!(!out_grow.exists());
+
+            let p_cut = dir.path().join(format!("spss_cut_{mode}.spss"));
+            fs::write(&p_cut, &raw31).unwrap();
+            let orig_len = raw31.len() as u64;
+            let out_cut = dir.path().join(format!("spss_cut_{mode}.json"));
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_h = Arc::clone(&ran);
+            let err = {
+                let _g = set_after_spss_decode_hook(move |path| {
+                    if !ran_h.swap(true, Ordering::SeqCst) {
+                        let f = OpenOptions::new().write(true).open(path).unwrap();
+                        f.set_len(orig_len - 1).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                run_cli(KcountArgs {
+                    command: KcountCommand::Inspect {
+                        input: p_cut,
+                        sketch,
+                        verify,
+                        out: Some(out_cut.clone()),
+                    },
+                })
+                .unwrap_err()
+            };
+            assert!(ran.load(Ordering::SeqCst));
+            assert!(
+                err.to_string().contains("file length changed"),
+                "inspect {mode} cut: unexpected err {err}"
+            );
+            assert!(!out_cut.exists());
         }
     }
 }

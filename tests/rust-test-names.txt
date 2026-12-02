@@ -360,10 +360,16 @@ src/lib.rs kcount::key::tests::u128_for_each_canonical_restarts_window_on_intern
 src/lib.rs kcount::key::tests::u128_golden_mix_unmix_vectors_for_k33_45_61_64
 src/lib.rs kcount::key::tests::u128_mixer_balances_top_bits_at_k61
 src/lib.rs kcount::key::tests::u128_round_trips_511_values_at_every_k_from_33_to_64
+src/lib.rs kcount::preflight::tests::min_qual_above_222_masks_q222_bases_without_u8_saturation
 src/lib.rs kcount::preflight::tests::nthash64_is_strictly_strand_invariant_across_k
 src/lib.rs kcount::preflight::tests::nthash_seeds_match_sha256_derivation
+src/lib.rs kcount::preflight::tests::seq_qual_reader_rejects_mixed_fasta_and_fastq_within_and_across_files
+src/lib.rs kcount::spss::tests::archive_from_table_rejects_post_decode_slot_and_len_mutations
+src/lib.rs kcount::spss::tests::expand_does_not_create_parent_dir_on_invalid_spss
 src/lib.rs kcount::spss::tests::spss_archive_and_expand_match_kset_v1_bit_for_bit
 src/lib.rs kcount::spss::tests::spss_empty_set_round_trips_for_u64_and_u128
+src/lib.rs kcount::spss::tests::spss_toctou_slot_body_and_len_mutations_rejected_by_expand_and_verify
+src/lib.rs kcount::tests::inspect_spss_rejects_toctou_slot_body_and_len_mutations_and_checks_sketch_zero
 src/lib.rs kcount::tests::inspect_verify_rejects_post_decode_slot_and_length_mutation_on_grk_and_ktab
 src/lib.rs kcount::tests::inspect_verify_rejects_post_open_digest_slot_mutation_on_grk_and_ktab
 src/lib.rs kcount::tests::profile_post_open_chunk_mutation_rejected_on_all_paths
@@ -888,6 +894,7 @@ tests/foldmask_extended.rs extended_foldmask_smoke
 tests/foldmask_extended.rs extended_foldmask_vectors [ignored]
 tests/kcount_archive.rs cli_archive_expand_inspect_drop_counts_and_no_filename_leak
 tests/kcount_archive.rs cli_archive_extension_non_po_ktab_guard_and_inspect_sketch_parity
+tests/kcount_archive.rs cli_inspect_sketch_zero_and_expand_deferred_parent_dir
 tests/kcount_archive.rs crafted_homopolymer_and_periodic_spss_bombs_fail_fast_without_oom
 tests/kcount_archive.rs damaged_spss_stress_zero_panics_in_expand_and_inspect
 tests/kcount_archive.rs fixed_size_regression_on_synthetic_500_contig_genome
@@ -920,6 +927,7 @@ tests/kcount_formats.rs ruling_89_ktab_writer_empty_zero_count_and_min_count_7_i
 tests/kcount_formats.rs ruling_96_any_table_read_bucket_rejects_u64_for_u128_grk
 tests/kcount_formats.rs writer_and_rehashed_header_invariants_for_grk_ktab_and_prof
 tests/kcount_preflight.rs cli_preflight_json_output_default_sample_name_no_leak_and_error_cases
+tests/kcount_preflight.rs cli_preflight_min_qual_222_223_255_and_rejects_mixed_fasta_fastq
 tests/kcount_preflight.rs preflight_disk_size_estimates_match_actual_files_for_assembly_and_noisy_reads
 tests/kcount_preflight.rs preflight_kset_v1_estimator_is_smooth_across_uleb_boundary
 tests/kcount_preflight.rs preflight_min_qual_exact_boundary_q19_q20_q21_and_gc_fraction

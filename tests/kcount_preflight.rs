@@ -61,9 +61,9 @@ fn preflight_min_qual_exact_boundary_q19_q20_q21_and_gc_fraction() {
     // Read 2: base 10 ('G') set to Q19 (Phred+33 = 52 = b'4'), rest Q20 ->
     //         base 10 is MASKED, splitting into [0..10] (len 10 < 11) and
     //         [11..20] (len 9 < 11) -> 0 k-mers emitted, and 1 G removed from GC!
-    let r0 = b"ACGTCCGGACCCGGTTCCAA"; // 20 bp: 4 A, 8 C, 5 G, 3 T -> 13 GC
-    let r1 = b"CCGGTTAACCGGCCAATTGG"; // 20 bp: 4 A, 6 C, 6 G, 4 T -> 12 GC
-    let r2 = b"TTGGCCAACCGGAATTCCGG"; // 20 bp: 4 A, 6 C, 6 G, 4 T -> idx 10 is 'G'
+    let r0 = [b"ACGT".as_slice(), b"CCGG", b"ACCC", b"GGTT", b"CCAA"].concat(); // 20 bp: 4 A, 8 C, 5 G, 3 T -> 13 GC
+    let r1 = [b"CCGG".as_slice(), b"TTAA", b"CCGG", b"CCAA", b"TTGG"].concat(); // 20 bp: 4 A, 6 C, 6 G, 4 T -> 12 GC
+    let r2 = [b"TTGG".as_slice(), b"CCAA", b"CCGG", b"AATT", b"CCGG"].concat(); // 20 bp: 4 A, 6 C, 6 G, 4 T -> idx 10 is 'G'
     assert_eq!(r0.len(), 20);
     assert_eq!(r1.len(), 20);
     assert_eq!(r2.len(), 20);
@@ -84,16 +84,16 @@ fn preflight_min_qual_exact_boundary_q19_q20_q21_and_gc_fraction() {
     for rep in 0..3 {
         fq.push_str(&format!(
             "@r0_{rep}\n{}\n+\n{q20}\n",
-            std::str::from_utf8(r0).unwrap()
+            std::str::from_utf8(&r0).unwrap()
         ));
     }
     fq.push_str(&format!(
         "@r1\n{}\n+\n{q21}\n",
-        std::str::from_utf8(r1).unwrap()
+        std::str::from_utf8(&r1).unwrap()
     ));
     fq.push_str(&format!(
         "@r2_q19\n{}\n+\n{q_mask_str}\n",
-        std::str::from_utf8(r2).unwrap()
+        std::str::from_utf8(&r2).unwrap()
     ));
 
     let fq_plain = dir.path().join("qual_edge.fq");
@@ -109,9 +109,9 @@ fn preflight_min_qual_exact_boundary_q19_q20_q21_and_gc_fraction() {
     let space = KmerSpace::new(k);
     let mut exact: HashMap<u64, u32> = HashMap::new();
     for _ in 0..3 {
-        space.for_each_canonical(r0, |x| *exact.entry(x).or_insert(0) += 1);
+        space.for_each_canonical(&r0, |x| *exact.entry(x).or_insert(0) += 1);
     }
-    space.for_each_canonical(r1, |x| *exact.entry(x).or_insert(0) += 1);
+    space.for_each_canonical(&r1, |x| *exact.entry(x).or_insert(0) += 1);
     let exact_f0 = exact.len() as u64;
     let exact_f1 = exact.values().filter(|&&c| c == 1).count() as u64;
     let exact_f2 = exact.values().filter(|&&c| c >= 2).count() as u64;
@@ -144,7 +144,7 @@ fn preflight_min_qual_exact_boundary_q19_q20_q21_and_gc_fraction() {
 
     // At min_qual = 21, ALL Q20 bases (r0 and r2) are masked; only r1 (Q21) remains!
     let mut r1_exact: HashMap<u64, u32> = HashMap::new();
-    space.for_each_canonical(r1, |x| *r1_exact.entry(x).or_insert(0) += 1);
+    space.for_each_canonical(&r1, |x| *r1_exact.entry(x).or_insert(0) += 1);
     let r1_f0 = r1_exact.len() as u64;
     let r1_f1 = r1_exact.values().filter(|&&c| c == 1).count() as u64;
     let r1_f2 = r1_exact.values().filter(|&&c| c >= 2).count() as u64;
@@ -198,7 +198,7 @@ fn preflight_small_and_large_hll_estimates_verify_linear_counting_and_subsamplin
     // subsampling (`sample_exact == false`, `subsample_shift >= 1`, `f0_est == f0_hll_est`,
     // killing preflight.rs:322!).
     // Bias bases to 35% C, 25% G, 20% A, 20% T (60% GC) to also guard GC on large runs.
-    let weighted_bases = b"AAAACCCCCCCGGGGGTTTT"; // 4 A, 7 C, 5 G, 4 T -> 60% GC
+    let weighted_bases = [b"AAAA".as_slice(), b"CCCCCCC", b"GGGGG", b"TTTT"].concat(); // 4 A, 7 C, 5 G, 4 T -> 60% GC
     let large_seq: Vec<u8> = (0..120_030)
         .map(|_| weighted_bases[rng.random_range(0..weighted_bases.len())])
         .collect();
@@ -494,7 +494,7 @@ fn cli_preflight_json_output_default_sample_name_no_leak_and_error_cases() {
     let dir = tempfile::tempdir().unwrap();
     let secret_stem = "arbitrary_preflight_stem_88888";
     let fq_gz = dir.path().join(format!("{secret_stem}.fq.gz"));
-    let seq = "ACGTACGTCCGGTTAACCGGTTAACCGGAATTCCGG"; // 36 bp (20 GC -> 20/36)
+    let seq = ["ACGTACGT", "CCGGTTAA", "CCGGTTAA", "CCGGAATT", "CCGG"].concat(); // 36 bp (20 GC -> 20/36)
     assert_eq!(seq.len(), 36);
     assert_eq!(seq.bytes().filter(|&b| b == b'C' || b == b'G').count(), 20);
     let qual = "I".repeat(seq.len());
@@ -652,5 +652,144 @@ fn preflight_kset_v1_estimator_is_smooth_across_uleb_boundary() {
         rel_err < 0.04,
         "continuous .kset v1 estimate {est_bytes} diverged from actual {actual_bytes} ({:.2}%)",
         rel_err * 100.0
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7. CLI regressions for F220-M2 (`--min-qual` 222 / 223 / 255 with Q222 0xFF
+//    FASTQ reads) and F220-M4 (reject mixed FASTA/FASTQ within & across files).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_preflight_min_qual_222_223_255_and_rejects_mixed_fasta_fastq() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1) F220-M2: Q222 (0xFF) FASTQ read tested via CLI at --min-qual 222, 223, 255.
+    let seq = [b"ACGT".as_slice(), b"CCGG", b"TTAA", b"GGCC", b"ACGT"].concat(); // 20 bp
+    let q222 = vec![0xFFu8; seq.len()];
+    let q222_fq = dir.path().join("q222_cli.fq");
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"@r_q222\n");
+    raw.extend_from_slice(&seq);
+    raw.extend_from_slice(b"\n+\n");
+    raw.extend_from_slice(&q222);
+    raw.push(b'\n');
+    fs::write(&q222_fq, &raw).unwrap();
+
+    let out222 = grm_bin()
+        .args([
+            "kcount",
+            "preflight",
+            "--input",
+            q222_fq.to_str().unwrap(),
+            "--k",
+            "7",
+            "--min-qual",
+            "222",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out222.status.success(),
+        "preflight --min-qual 222 failed: {}",
+        String::from_utf8_lossy(&out222.stderr)
+    );
+    let j222: serde_json::Value = serde_json::from_slice(&out222.stdout).unwrap();
+    assert_eq!(j222["min_qual"], 222);
+    assert_eq!(j222["total_bases"], 20);
+    assert_eq!(j222["valid_bases"], 20);
+    assert_eq!(j222["total_kmer_occurrences"], 14);
+    assert!(j222["f0_est"].as_u64().unwrap() > 0);
+
+    for mq in ["223", "255"] {
+        let out = grm_bin()
+            .args([
+                "kcount",
+                "preflight",
+                "--input",
+                q222_fq.to_str().unwrap(),
+                "--k",
+                "7",
+                "--min-qual",
+                mq,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "preflight --min-qual {mq} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["total_bases"], 20);
+        assert_eq!(j["valid_bases"], 0, "--min-qual {mq} must mask Q222 bases");
+        assert_eq!(j["gc_fraction"], 0.0);
+        assert_eq!(j["total_kmer_occurrences"], 0);
+        assert_eq!(j["f0_est"], 0);
+    }
+
+    // 2) F220-M4: CLI rejects mixed FASTA/FASTQ within a file (non-empty and
+    //    empty preceding FASTA record, and FASTQ->FASTA) and across input files.
+    let mixed_nonempty = dir.path().join("mixed_nonempty.seq");
+    fs::write(
+        &mixed_nonempty,
+        b">c1\nACGTACGT\n@r1\nACGTACGT\n+\nIIIIIIII\n",
+    )
+    .unwrap();
+    let mixed_empty_fa = dir.path().join("mixed_empty_fa.seq");
+    fs::write(&mixed_empty_fa, b">empty\n@r1\nACGTACGT\n+\nIIIIIIII\n").unwrap();
+    let mixed_fq_fa = dir.path().join("mixed_fq_fa.seq");
+    fs::write(&mixed_fq_fa, b"@r1\nACGTACGT\n+\nIIIIIIII\n>c1\nACGTACGT\n").unwrap();
+
+    for p in [&mixed_nonempty, &mixed_empty_fa, &mixed_fq_fa] {
+        let res = grm_bin()
+            .args([
+                "kcount",
+                "preflight",
+                "--input",
+                p.to_str().unwrap(),
+                "--k",
+                "5",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !res.status.success(),
+            "preflight must reject mixed file {}",
+            p.display()
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("mixed FASTA and FASTQ"),
+            "unexpected stderr for {}: {stderr}",
+            p.display()
+        );
+    }
+
+    let fa_file = dir.path().join("pure.fna");
+    fs::write(&fa_file, b">c1\nACGTACGT\n").unwrap();
+    let fq_file = dir.path().join("pure.fq");
+    fs::write(&fq_file, b"@r1\nACGTACGT\n+\nIIIIIIII\n").unwrap();
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "preflight",
+            "--input",
+            fa_file.to_str().unwrap(),
+            "--input",
+            fq_file.to_str().unwrap(),
+            "--k",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !res.status.success(),
+        "preflight must reject mixed FASTA and FASTQ input files"
+    );
+    assert!(
+        String::from_utf8_lossy(&res.stderr).contains("mixed FASTA and FASTQ"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
     );
 }
