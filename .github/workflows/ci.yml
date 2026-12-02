@@ -330,6 +330,7 @@ jobs:
           - suite: tests/matched_accuracy
             top: .
           # SYNTHETIC cohorts, release reports, results and score tables built in the test; it runs scripts/mic-aft/score.py and compare.py, reads no real data and fits nothing (docs/mic-aft-protocol.md).
+          # test_writer.py also reads tests/mic_aft/writer, SYNTHETIC files grm's MIC writer wrote, which a Rust test writes again (tests/mic_aft/writer/README.md).
           - suite: tests/mic_aft
             top: .
           # SYNTHETIC grm-selective-v1 inputs built in the test; runs scripts/selective/summarize.py and fits nothing (docs/selective-calling.md).

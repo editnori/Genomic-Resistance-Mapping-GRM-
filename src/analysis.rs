@@ -6750,4 +6750,256 @@ mod tests {
             .is_err()
         );
     }
+
+    /// The files of `tests/mic_aft/writer/`, laid out as
+    /// `scripts/mic-aft/score.py` reads them, written under `dir/files`.
+    /// SYNTHETIC: `mic_inputs` as the made-up dataset `fixture__drug_a`, with
+    /// made-up program tables (`xg-` symbols) and a made-up version text. The
+    /// 3 results are what `grm learn --exp-mic` writes on this root, through
+    /// the library calls it makes, at `fold_file_config`: the lineage plan at
+    /// seeds 42 and 43, and the fold file `dir/folds.json`, whose last test
+    /// fold holds 10 genomes, 9 with an MIC. The release report is
+    /// `analyze_dataset`'s on the same inputs and settings, cut to `id` and
+    /// the 3 keys the scorer reads. The data root, tables and fold file stay under `dir`.
+    fn write_mic_writer_files(dir: &std::path::Path) -> std::path::PathBuf {
+        let layout = Layout::new(dir.join("data"));
+        let mut input = mic_inputs();
+        for d in &mut input.datasets {
+            d.id = "fixture__drug_a".into();
+            d.antibiotic = "drug a".into();
+        }
+        for p in &mut input.phenotypes {
+            p.antibiotic = "drug a".into();
+        }
+        write_inputs(&layout, &input, "");
+        let header = "Protein id\tContig id\tStart\tStop\tStrand\tElement symbol\tElement name\tScope\tType\tSubtype\tClass\tSubclass\tMethod\tTarget length\tReference sequence length\t% Coverage of reference\t% Identity to reference\tAlignment length\tClosest reference accession\tClosest reference name\tHMM accession\tHMM description";
+        let tables = dir.join("amr_tables");
+        std::fs::create_dir_all(&tables).unwrap();
+        for i in 0..150 {
+            let mut body = format!("{header}\n");
+            for (symbol, carried) in [("xg-001", i % 3 == 0), ("xg-002_v1", i % 5 == 0)] {
+                if carried {
+                    body.push_str(&format!(
+                        "NA\tcontig1\t1\t90\t+\t{symbol}\tsynthetic\tcore\tAMR\tAMR\tSYNTHETIC\tSYNTHETIC\tEXACTX\t30\t30\t100.00\t100.00\t30\tNA\tsynthetic\tNA\tNA\n"
+                    ));
+                }
+            }
+            std::fs::write(tables.join(format!("g{i}.tsv")), body).unwrap();
+        }
+        let program = MicProgramConfig {
+            tables,
+            column: crate::input_arms::Column::Symbol,
+            rows: crate::input_arms::Rows::Amr,
+            catalog_version: Some("SYNTHETIC 0.0".into()),
+        };
+        let arms = [
+            micplan::Arm::Released,
+            micplan::Arm::Ordered,
+            micplan::Arm::GroupedHoldout,
+            micplan::Arm::CensoredScreen,
+            micplan::Arm::Aft,
+            micplan::Arm::AftAmr,
+            micplan::Arm::LinearAftAmr,
+            micplan::Arm::AmrPlusK31Resid,
+        ];
+        let files = dir.join("files");
+        let cfg = fold_file_config();
+        for seed in [42, 43] {
+            let draw = EvalConfig {
+                seed,
+                ..fold_file_config()
+            };
+            let lineage = files.join("results").join("lineage");
+            let written = mic_plan_species_with_options(
+                &layout,
+                "fixture",
+                &[],
+                false,
+                &draw,
+                &arms,
+                &lineage,
+                Some(&program),
+            )
+            .unwrap();
+            assert_eq!(written.len(), 1);
+        }
+        // 4 test folds of 35 genomes, by index mod 4, and one of genomes 140
+        // to 149.
+        let folds: Vec<String> = (0..5)
+            .map(|f| {
+                let ids: Vec<String> = (0..150)
+                    .filter(|&i| if i < 140 { i % 4 == f } else { f == 4 })
+                    .map(|i| format!("\"g{i}\""))
+                    .collect();
+                format!("[{}]", ids.join(","))
+            })
+            .collect();
+        let fold_file = dir.join("folds.json");
+        std::fs::write(
+            &fold_file,
+            format!(
+                "{{\"format\":\"grm-fold-file-v1\",\"dataset\":\"fixture__drug_a\",\"scheme\":\"study-whole\",\"test\":[{}],\"train\":[],\"unused\":[]}}\n",
+                folds.join(",")
+            ),
+        )
+        .unwrap();
+        mic_plan_fold_file_with_options(
+            &layout,
+            "fixture",
+            &fold_file,
+            &files.join("results").join("study"),
+            false,
+            &cfg,
+            &arms,
+            None,
+            Some(&program),
+        )
+        .unwrap();
+        // The release report: the fingerprint the MIC results carry, and the
+        // report's own settings and MIC count.
+        let report_layout = Layout::new(dir.join("report"));
+        write_reference_files(&report_layout, &input.matrix.summary.genomes);
+        let spec = &input.datasets[0];
+        let fingerprint = dataset_fingerprint(&input, spec, None, &cfg, species_digest(&input));
+        let report = analyze_dataset(
+            &report_layout,
+            &Client::new(),
+            &input,
+            spec,
+            None,
+            &cfg,
+            &mut HashMap::new(),
+            fingerprint,
+        )
+        .unwrap()
+        .unwrap();
+        let mut report = serde_json::to_value(&report).unwrap();
+        let fields = report.as_object_mut().unwrap();
+        fields
+            .retain(|k, _| ["id", "input_fingerprint", "eval_config", "mic"].contains(&k.as_str()));
+        if let Some(mic) = fields.get_mut("mic").and_then(|m| m.as_object_mut()) {
+            mic.retain(|k, _| k == "n");
+        }
+        let datasets = files.join("release").join("datasets");
+        std::fs::create_dir_all(&datasets).unwrap();
+        std::fs::write(
+            datasets.join("fixture__drug_a.json"),
+            serde_json::to_vec(&report).unwrap(),
+        )
+        .unwrap();
+        let arm_list = "released,ordered,grouped-holdout,censored-screen,aft,aft-amr,linear-aft-amr,amr-plus-k31-resid";
+        let mut expect =
+            String::from("dataset\tspecies_slug\tantibiotic\tsplit\tplan\tseed\tarms\tfile\n");
+        for (split, plan, seed) in [
+            ("lineage", "lineage-s42", 42),
+            ("lineage", "lineage-s43", 43),
+            ("study", "study-whole", 42),
+        ] {
+            expect.push_str(&format!(
+                "fixture__drug_a\tfixture\tdrug a\t{split}\t{plan}\t{seed}\t{arm_list}\t{split}/fixture__drug_a.{plan}.mic.json\n"
+            ));
+        }
+        std::fs::write(files.join("expect.tsv"), expect).unwrap();
+        files
+    }
+
+    /// Every file under `dir`, as paths relative to it, but `README.md`.
+    fn relative_files(dir: &std::path::Path) -> BTreeSet<std::path::PathBuf> {
+        tree(dir)
+            .into_iter()
+            .map(|(path, _, _)| path.strip_prefix(dir).unwrap().to_path_buf())
+            .filter(|path| path != std::path::Path::new("README.md"))
+            .collect()
+    }
+
+    /// Every key path of `value`, `a.b` for a key and `a[]` for the items of
+    /// an array.
+    fn key_paths(value: &serde_json::Value, at: &str, out: &mut BTreeSet<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, item) in map {
+                    let path = if at.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{at}.{key}")
+                    };
+                    key_paths(item, &path, out);
+                    out.insert(path);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    key_paths(item, &format!("{at}[]"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn the_committed_mic_writer_files_hold_every_key_path_the_writer_writes() {
+        // SYNTHETIC: `write_mic_writer_files` again, in a temporary directory,
+        // against the files tests/mic_aft/test_writer.py scores. A key the
+        // writer adds, renames or drops in these files fails here until they
+        // are written again (tests/mic_aft/writer/README.md). A key no
+        // committed file holds fails nothing. The pinned counts fail a
+        // `key_paths` that reads fewer paths than the files hold.
+        let dir = tempfile::tempdir().unwrap();
+        let written = write_mic_writer_files(dir.path());
+        let committed =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mic_aft/writer");
+        let names = relative_files(&written);
+        assert_eq!(names, relative_files(&committed));
+        assert_eq!(names.len(), 5);
+        let paths = |path: &std::path::Path| {
+            let value: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            let mut out = BTreeSet::new();
+            key_paths(&value, "", &mut out);
+            out
+        };
+        for name in names
+            .iter()
+            .filter(|n| n.extension().is_some_and(|e| e == "json"))
+        {
+            let (now, then) = (paths(&written.join(name)), paths(&committed.join(name)));
+            let want = [
+                ("release/datasets/fixture__drug_a.json", 25),
+                ("results/lineage/fixture__drug_a.lineage-s42.mic.json", 170),
+                ("results/lineage/fixture__drug_a.lineage-s43.mic.json", 170),
+                ("results/study/fixture__drug_a.study-whole.mic.json", 177),
+            ]
+            .iter()
+            .find(|(n, _)| std::path::Path::new(n) == name.as_path())
+            .map(|(_, count)| *count);
+            assert_eq!(Some(then.len()), want, "{}: key paths read", name.display());
+            let added: Vec<_> = now.difference(&then).collect();
+            let gone: Vec<_> = then.difference(&now).collect();
+            assert!(
+                added.is_empty() && gone.is_empty(),
+                "{}: the writer adds {added:?} and no longer writes {gone:?}",
+                name.display()
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(written.join("expect.tsv")).unwrap(),
+            std::fs::read_to_string(committed.join("expect.tsv")).unwrap()
+        );
+    }
+
+    /// Writes the made-up writer files again; tests/mic_aft/writer/README.md
+    /// says how to put them in place.
+    #[test]
+    #[ignore = "writes the made-up MIC writer files; set GRM_MIC_WRITER_FILES to a new directory"]
+    fn write_mic_writer_files_for_the_scorer_test() {
+        let dir = std::path::PathBuf::from(
+            std::env::var("GRM_MIC_WRITER_FILES").expect("set GRM_MIC_WRITER_FILES"),
+        );
+        assert!(
+            std::fs::read_dir(&dir).map_or(true, |mut d| d.next().is_none()),
+            "{} must be new or empty",
+            dir.display()
+        );
+        write_mic_writer_files(&dir);
+    }
 }

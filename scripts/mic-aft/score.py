@@ -19,7 +19,9 @@ Every result is checked before any score is written (fail-closed):
     and antibiotic match expect.tsv;
   - fingerprint: release settings/fingerprint match, probe confirmation for
     rebuilt breakpoints, or seed 43..47 lineage cohort equality with seed 42;
-  - plan_and_arms: plan kind/scheme/seed and sorted arm list match expect.tsv;
+  - plan_and_arms: plan kind/scheme/seed and sorted arm list match expect.tsv,
+    a lineage plan's seed equals eval_config's seed, and no 2 study results
+    of one dataset give 2 schemes for one plan.fold_file_sha256;
   - fold_counts: each fold's test_mic, test_exact and test_resistant recount
     from tested rows, with holdout unit and fallback in the writer's closed
     lists and all integer/float fields within i32/f64 bounds;
@@ -65,6 +67,7 @@ REVISION = 14
 MIN_FIGURE_N = 10
 I32_MIN = -(1 << 31)
 I32_MAX = (1 << 31) - 1
+U32_MAX = (1 << 32) - 1
 U64_MAX = (1 << 64) - 1
 F64_MAX = sys.float_info.max
 
@@ -130,6 +133,10 @@ EVAL_CONFIG_ALLOWED_KEYS = frozenset((
     "forest",
     "gbt",
 ))
+# The integer fields that are u32 in Rust. The others are usize or u64.
+EVAL_CONFIG_U32_KEYS = frozenset({"cart_max_depth"})
+EVAL_CONFIG_FOREST_U32_KEYS = frozenset({"max_depth", "min_leaf"})
+EVAL_CONFIG_GBT_U32_KEYS = frozenset({"max_depth"})
 # Closed allowlists from src/learn/micplan.rs (`mic_grouped_holdout`) and src/analysis.rs.
 VALID_HOLDOUT_UNITS = frozenset({"lineage", "study", "outer-fold", "copy", "sample"})
 VALID_HOLDOUT_FALLBACKS = frozenset({
@@ -356,6 +363,10 @@ def is_nonneg_int(value) -> bool:
     return is_int(value) and value >= 0 and value <= I32_MAX
 
 
+def is_u32(value) -> bool:
+    return is_int(value) and 0 <= value <= U32_MAX
+
+
 def is_u64(value) -> bool:
     return is_int(value) and 0 <= value <= U64_MAX
 
@@ -530,13 +541,13 @@ def read_report(release_dir, dataset):
     }
 
 
-def _valid_eval_config_inner(obj, int_keys, float_keys, allowed_keys) -> bool:
+def _valid_eval_config_inner(obj, int_keys, u32_keys, float_keys, allowed_keys) -> bool:
     if not isinstance(obj, dict):
         return False
     if not set(obj.keys()).issubset(allowed_keys):
         return False
     for k in int_keys:
-        if k in obj and not is_u64(obj[k]):
+        if k in obj and not (is_u32 if k in u32_keys else is_u64)(obj[k]):
             return False
     for k in float_keys:
         if k in obj and not is_finite_number(obj[k]):
@@ -552,7 +563,7 @@ def _valid_eval_config(cfg) -> bool:
     if not set(cfg.keys()).issubset(EVAL_CONFIG_ALLOWED_KEYS):
         return False
     for k in EVAL_CONFIG_INT_KEYS:
-        if k in cfg and not is_u64(cfg[k]):
+        if k in cfg and not (is_u32 if k in EVAL_CONFIG_U32_KEYS else is_u64)(cfg[k]):
             return False
     if "learner_seed" in cfg and cfg["learner_seed"] is not None and not is_u64(cfg["learner_seed"]):
         return False
@@ -563,6 +574,7 @@ def _valid_eval_config(cfg) -> bool:
     if "forest" in cfg and not _valid_eval_config_inner(
         cfg["forest"],
         EVAL_CONFIG_FOREST_INT_KEYS,
+        EVAL_CONFIG_FOREST_U32_KEYS,
         EVAL_CONFIG_FOREST_FLOAT_KEYS,
         EVAL_CONFIG_FOREST_ALLOWED_KEYS,
     ):
@@ -570,6 +582,7 @@ def _valid_eval_config(cfg) -> bool:
     if "gbt" in cfg and not _valid_eval_config_inner(
         cfg["gbt"],
         EVAL_CONFIG_GBT_INT_KEYS,
+        EVAL_CONFIG_GBT_U32_KEYS,
         EVAL_CONFIG_GBT_FLOAT_KEYS,
         EVAL_CONFIG_GBT_ALLOWED_KEYS,
     ):
@@ -692,12 +705,18 @@ def plan_matches(result, exp):
         return False
     if exp["split"] == "lineage":
         plan_seed = plan.get("seed")
+        # grm sets a lineage plan's seed from eval_config.seed (src/analysis.rs,
+        # `MicPlan::Lineage { seed: cfg.seed }`), so the two must be equal.
+        cfg = result.get("eval_config")
+        cfg_seed = cfg.get("seed") if isinstance(cfg, dict) else None
         ok = (
             set(plan.keys()) == PLAN_ALLOWED_KEYS["lineage"]
             and plan.get("kind") == "lineage"
             and is_i32(plan_seed)
             and exp["plan"] == f"lineage-s{plan_seed}"
             and str(plan_seed) == exp["seed"]
+            and is_int(cfg_seed)
+            and cfg_seed == plan_seed
         )
     elif exp["split"] == "study":
         fold_sha = plan.get("fold_file_sha256")
@@ -712,6 +731,18 @@ def plan_matches(result, exp):
     else:
         return False
     return ok and set(res_arms) == set(exp_arms)
+
+
+def fold_file_key(result, exp):
+    """(dataset, plan.fold_file_sha256) of a study result, else None. grm sets
+    a study plan's scheme and digest from the one fold file it loads, so 2
+    study results of one dataset that share the digest ran on one fold file,
+    and they give one scheme unless one was relabelled."""
+    if exp["split"] != "study" or not isinstance(result, dict):
+        return None
+    plan = result.get("plan")
+    sha = plan.get("fold_file_sha256") if isinstance(plan, dict) else None
+    return (exp["dataset"], sha) if isinstance(sha, str) else None
 
 
 def _valid_holdout(holdout) -> bool:
@@ -1412,7 +1443,7 @@ def _valid_result_format(result, exp) -> bool:
     return True
 
 
-def check_one(exp, results_dir, release_dir, anchors, rebuilt):
+def check_one(exp, results_dir, release_dir, anchors, rebuilt, shared_fold_files=frozenset()):
     """Return (check_row, result_or_None)."""
     row = {c: "" for c in CHECK_COLUMNS}
     row.update({c: exp[c] for c in ["dataset", "split", "plan", "seed", "file"]})
@@ -1431,7 +1462,9 @@ def check_one(exp, results_dir, release_dir, anchors, rebuilt):
     row["fingerprint"] = fingerprint_check(
         result, exp, report, anchors.get(exp["dataset"]), rebuilt.get(exp["dataset"])
     )
-    row["plan_and_arms"] = "ok" if plan_matches(result, exp) else "differs"
+    row["plan_and_arms"] = "ok" if (
+        plan_matches(result, exp) and fold_file_key(result, exp) not in shared_fold_files
+    ) else "differs"
     row["fold_counts"] = "equal" if fold_counts_equal(result) else "differs"
     row["median_check"] = median_check(result, exp, report) if row["fold_counts"] == "equal" else "differs"
     row["predictions"] = "whole" if (row["fold_counts"] == "equal" and predictions_whole(result)) else "partial"
@@ -1510,9 +1543,22 @@ def main(argv):
                 anchors[exp["dataset"]] = result
                 rebuilt[exp["dataset"]] = result["input_fingerprint"]
 
+    # A fold file run twice gives one scheme twice and passes; one digest under
+    # 2 schemes means a result was relabelled, so each result on it fails.
+    fold_file_schemes = {}
+    for exp in expect:
+        path = os.path.join(results_dir, exp["file"])
+        if exp["split"] == "study" and os.path.isfile(path):
+            result, loaded = load_json_safe(path)
+            key = fold_file_key(result, exp) if loaded else None
+            if key is not None:
+                scheme = result["plan"].get("scheme")
+                fold_file_schemes.setdefault(key, set()).add(scheme if isinstance(scheme, str) else None)
+    shared_fold_files = frozenset(k for k, schemes in fold_file_schemes.items() if len(schemes) > 1)
+
     checks, scored, fold_rows = [], [], []
     for exp in expect:
-        row, result = check_one(exp, results_dir, release_dir, anchors, rebuilt)
+        row, result = check_one(exp, results_dir, release_dir, anchors, rebuilt, shared_fold_files)
         checks.append(row)
         if result is not None and row["ok"] == "yes":
             exp_arms = set(parse_exp_arms(exp["arms"]))
