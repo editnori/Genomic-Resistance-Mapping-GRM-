@@ -558,7 +558,9 @@ pub struct Curated {
     pub provenance: Vec<PairProvenance>,
     pub datasets: Vec<DatasetSpec>,
     pub funnel: Funnel,
-    pub qc_failures: HashMap<String, String>,
+    /// Each genome that failed QC and why, in genome id order, so that
+    /// `qc.json` lists them in the same order on every run.
+    pub qc_failures: BTreeMap<String, String>,
 }
 
 pub fn slug(species: &str) -> String {
@@ -697,7 +699,7 @@ pub fn curate_with_breakpoints(
 
     let mut genome_ids: BTreeSet<&str> = BTreeSet::new();
     let mut passing: HashMap<&str, String> = HashMap::new();
-    let mut qc_failures = HashMap::new();
+    let mut qc_failures = BTreeMap::new();
     for r in records {
         genome_ids.insert(&r.genome_id);
     }
@@ -1990,6 +1992,52 @@ mod tests {
         let d = &reported.datasets[0];
         let counts = (d.n_resistant, d.n_susceptible, d.n_labels_from_mic);
         assert_eq!(counts, (24, 30, 0));
+    }
+
+    /// `qc.json` writes `qc_failures` as it iterates, so the map must list
+    /// genomes in id order whatever order the records came in. Made up: 40
+    /// genomes from a seeded shuffle, the 20 even ones with no genome length.
+    #[test]
+    fn qc_failures_list_genomes_in_id_order() {
+        use rand::SeedableRng;
+        use rand::seq::SliceRandom;
+        let mut ids: Vec<String> = (0..40).map(|i| format!("rvkg-{i:04}")).collect();
+        ids.shuffle(&mut rand_chacha::ChaCha8Rng::seed_from_u64(112));
+        let records: Vec<AmrRecord> = ids
+            .iter()
+            .map(|id| AmrRecord {
+                genome_id: id.clone(),
+                antibiotic: "drug-alpha".into(),
+                resistant_phenotype: Some("Resistant".into()),
+                laboratory_typing_method: Some("Broth dilution".into()),
+                ..Default::default()
+            })
+            .collect();
+        let genomes: Vec<GenomeRecord> = ids
+            .iter()
+            .map(|id| GenomeRecord {
+                genome_id: id.clone(),
+                species: Some("Species alpha".into()),
+                genome_length: (id.as_bytes()[id.len() - 1] % 2 == 1).then(|| "5000000".into()),
+                ..Default::default()
+            })
+            .collect();
+        let curated = curate(
+            &records,
+            &genomes,
+            &QcConfig::default(),
+            &BTreeMap::new(),
+            &mut Resolver::new(Default::default()),
+        )
+        .unwrap();
+        let want: Vec<String> = (0..40)
+            .step_by(2)
+            .map(|i| format!("\"rvkg-{i:04}\":\"no genome length\""))
+            .collect();
+        assert_eq!(
+            serde_json::to_string(&curated.qc_failures).unwrap(),
+            format!("{{{}}}", want.join(","))
+        );
     }
 
     #[test]

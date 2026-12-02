@@ -6,6 +6,12 @@
 //! with an unpenalized intercept and L2 regularization on standardized binary
 //! features (mean and standard deviation computed strictly on `fit_mask`).
 //!
+//! The objective is the mean NLL over the `m` fit genomes plus `lambda / 2`
+//! times the squared weights: `(1/m) * sum_k NLL_k + (lambda / 2) * sum_j w_j^2`,
+//! where `w_j` is the weight of standardized feature `j` and the intercept
+//! carries no penalty. `AFT_LINEAR_LAMBDAS` is on this scale: the loss is a
+//! mean, not a sum, so a given `lambda` weighs the same against it at any `m`.
+//!
 //! Predictive linear AFT coefficients do not by themselves establish biological
 //! additivity.
 //!
@@ -663,5 +669,49 @@ mod tests {
             iterations: 1,
         };
         assert!(std::panic::catch_unwind(|| bad_model.predict(&x)).is_err());
+    }
+
+    /// A feature every fit genome carries is dropped, also when the mean
+    /// count * (1/m) rounds below 1, as it does at m = 49; kept, its inverse
+    /// standard deviation would be near 1e8. Made-up values: 60 genomes,
+    /// the first 49 fit.
+    #[test]
+    fn linear_aft_drops_a_feature_every_fit_genome_carries() {
+        let n = 60;
+        let x = matrix(
+            &[(0..49).collect(), (0..n).filter(|i| i % 2 == 0).collect()],
+            n,
+        );
+        let value: Vec<f64> = (0..n).map(|i| (i % 4) as f64).collect();
+        let censor = vec![Censor::Exact; n];
+        let fit_mask = Bits::from_indices(n, 0..49);
+        let model = fit_linear_aft(&x, &value, &censor, &fit_mask, &[0, 1], 1.0, 1.0);
+        assert_eq!(model.features, vec![1]);
+    }
+
+    /// The iteration count of one fit holds, so a change to the step rule
+    /// shows: dropping the Armijo decrease term, accepting any finite step
+    /// or backtracking by another factor each changes it. Made-up values:
+    /// 20 genomes, the first 19 fit; MIC 0, but at most -3 on genomes 0, 8
+    /// and 18, above 4 on 10, 14 and 16, and 1 on genome 3. Each of the 5
+    /// features marks some of those 7 genomes.
+    #[test]
+    fn linear_aft_iteration_count_holds_on_a_made_up_set() {
+        let n = 20;
+        let x = matrix(&[vec![3], vec![14], vec![0], vec![10, 16], vec![8, 18]], n);
+        let mut value = vec![0.0; n];
+        let mut censor = vec![Censor::Exact; n];
+        for i in [0, 8, 18] {
+            value[i] = -3.0;
+            censor[i] = Censor::AtMost;
+        }
+        for i in [10, 14, 16] {
+            value[i] = 4.0;
+            censor[i] = Censor::Above;
+        }
+        value[3] = 1.0;
+        let fit_mask = Bits::from_indices(n, 0..19);
+        let model = fit_linear_aft(&x, &value, &censor, &fit_mask, &[0, 1, 2, 3, 4], 1.0, 0.1);
+        assert_eq!(model.iterations, 11);
     }
 }

@@ -3124,6 +3124,49 @@ mod tests {
     }
 
     #[test]
+    fn combination_rows_read_every_underscore_in_a_name_as_a_space() {
+        // Every species, drug name, vocabulary entry, and cut value in this test is made up.
+        // The record writes 2 `_` in its first name; both read as spaces.
+        let (s, r) = (Some(PublicMicOutcome::S), Some(PublicMicOutcome::R));
+        let vocab = synth_vocab_with_salts(
+            &["madeupthree", "madeupfour"],
+            &[],
+            &[("madeupthree sodium", "madeupthree")],
+        );
+        let row_name = "madeupthree sodium/madeupfour";
+        let key = canonical_antibiotic_key(row_name, &vocab);
+        let table = combo_table(&vocab, row_name, "first_component", "3", "7");
+        for record in [
+            "madeupthree_sodium_/madeupfour",
+            "_madeupthree_sodium/madeupfour",
+        ] {
+            assert_eq!(written_name(record), row_name, "{record}");
+            assert_eq!(combo_outcome(&table, &key, record, "50/1"), r, "{record}");
+            assert_eq!(combo_outcome(&table, &key, record, "1/50"), s, "{record}");
+        }
+    }
+
+    #[test]
+    fn combination_rows_join_white_space_beside_every_slash_of_three_drugs() {
+        // Every species, drug name, vocabulary entry, and cut value in this test is made up.
+        // The row names 3 drugs; the record puts white space beside the second `/`.
+        let (s, r) = (Some(PublicMicOutcome::S), Some(PublicMicOutcome::R));
+        let vocab = synth_vocab(&["madeupthree", "madeupfour", "madeupfive"], &[]);
+        let row_name = "madeupthree/madeupfour/madeupfive";
+        let key = canonical_antibiotic_key(row_name, &vocab);
+        let table = combo_table(&vocab, row_name, "first_component", "3", "7");
+        for record in [
+            "madeupthree/madeupfour / madeupfive",
+            "madeupthree/madeupfour\t/madeupfive",
+            "madeupthree / madeupfour /  madeupfive",
+        ] {
+            assert_eq!(written_name(record), row_name, "{record}");
+            assert_eq!(combo_outcome(&table, &key, record, "50/1"), r, "{record}");
+            assert_eq!(combo_outcome(&table, &key, record, "1/50"), s, "{record}");
+        }
+    }
+
+    #[test]
     fn combination_rows_lower_no_letter_outside_ascii() {
         // Every species, drug name, vocabulary entry, and cut value in this test is made up.
         let (s, r) = (Some(PublicMicOutcome::S), Some(PublicMicOutcome::R));
