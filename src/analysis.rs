@@ -1445,6 +1445,10 @@ fn update_len_prefixed(ctx: &mut ring::digest::Context, bytes: &[u8]) {
 /// Loads AMRFinderPlus per-genome tables for a cohort in a single pass per
 /// file, hashes the exact raw bytes with SHA-256, parses calls from the same
 /// buffer via `input_arms::read_table`, and builds the label-free program matrix.
+/// Stops, naming the file, on a link, a carriage return with no line feed
+/// after it and a table that is not UTF-8. A missing table stops it too,
+/// naming the directory and how many cohort genomes have no table. A
+/// header-only table is a genome with no call, as AMRFinderPlus writes one.
 fn load_mic_program_block(
     cfg: &MicProgramConfig,
     sample_ids: &[String],
@@ -1496,7 +1500,22 @@ fn load_mic_program_block(
     for idx in order {
         let id = &sample_ids[idx];
         let path = cfg.tables.join(format!("{id}.tsv"));
+        let kind = std::fs::symlink_metadata(&path)
+            .with_context(|| format!("read {}", path.display()))?
+            .file_type();
+        anyhow::ensure!(
+            !kind.is_symlink(),
+            "program table {} is a link; give the table itself",
+            path.display()
+        );
         let raw = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        anyhow::ensure!(
+            !raw.iter()
+                .enumerate()
+                .any(|(i, &b)| b == b'\r' && raw.get(i + 1) != Some(&b'\n')),
+            "program table {} has a carriage return with no line feed after it",
+            path.display()
+        );
         update_len_prefixed(&mut ctx, id.as_bytes());
         update_len_prefixed(&mut ctx, &raw);
         let text =
@@ -1525,8 +1544,11 @@ fn load_mic_program_block(
 /// including multi-member `.gz`, reading `genome_id` and
 /// `bioproject_accession` / `study` / `group` with BV-BRC `value_text`
 /// semantics) or strict two-column TSV (`genome_id\tgroup`, skipping an
-/// optional header on the first non-empty line). Rejects malformed rows,
-/// conflicting duplicate `genome_id` entries, and empty mappings.
+/// optional header on the first non-empty line). One U+FEFF at the start of
+/// the file is taken off before the format check. Stops, naming the file
+/// and the line, on a malformed row, on a row whose group is blank, null or
+/// missing, and on conflicting duplicate `genome_id` entries; stops on an
+/// empty mapping.
 fn load_study_groups(path: &std::path::Path) -> Result<HashMap<String, String>> {
     use std::io::{BufRead, BufReader};
     let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
@@ -1557,7 +1579,10 @@ fn load_study_groups(path: &std::path::Path) -> Result<HashMap<String, String>> 
     let mut first_non_empty = true;
     for (idx, line) in reader.lines().enumerate() {
         let line_no = idx + 1;
-        let line = line.with_context(|| format!("read {} line {line_no}", path.display()))?;
+        let mut line = line.with_context(|| format!("read {} line {line_no}", path.display()))?;
+        if idx == 0 && line.starts_with('\u{feff}') {
+            line.drain(..'\u{feff}'.len_utf8());
+        }
         let raw = line.trim_end_matches(&['\r', '\n'][..]);
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -1572,12 +1597,16 @@ fn load_study_groups(path: &std::path::Path) -> Result<HashMap<String, String>> 
                 .cloned()
                 .and_then(crate::bvbrc::value_text)
                 .with_context(|| format!("{} line {line_no}: missing genome_id", path.display()))?;
-            if let Some(g) = ["bioproject_accession", "study", "group"]
+            let g = ["bioproject_accession", "study", "group"]
                 .into_iter()
                 .find_map(|k| v.get(k).cloned().and_then(crate::bvbrc::value_text))
-            {
-                insert_unique(&mut map, line_no, id, g)?;
-            }
+                .with_context(|| {
+                    format!(
+                        "{} line {line_no}: empty group (bioproject_accession, study and group are blank, null or missing)",
+                        path.display()
+                    )
+                })?;
+            insert_unique(&mut map, line_no, id, g)?;
         } else {
             let cols: Vec<&str> = raw.split('\t').collect();
             anyhow::ensure!(
@@ -6307,14 +6336,13 @@ mod tests {
         assert_eq!(tsv_map.get("g0").map(String::as_str), Some("S1"));
         assert_eq!(tsv_map.get("g1").map(String::as_str), Some("S2"));
 
-        // JSONL with string, array, and null accessions plus idempotent duplicate.
+        // JSONL with string and array accessions plus idempotent duplicate.
         let jsonl_path = dir.path().join("studies.jsonl");
         std::fs::write(
             &jsonl_path,
             "{\"genome_id\":\"g0\",\"bioproject_accession\":\"PRJ1\"}\n\
              {\"genome_id\":\"g0\",\"bioproject_accession\":\"PRJ1\"}\n\
-             {\"genome_id\":\"g1\",\"bioproject_accession\":[\"PRJ2\",\"PRJ3\"]}\n\
-             {\"genome_id\":\"g2\",\"bioproject_accession\":null}\n",
+             {\"genome_id\":\"g1\",\"bioproject_accession\":[\"PRJ2\",\"PRJ3\"]}\n",
         )
         .unwrap();
         let jsonl_map = load_study_groups(&jsonl_path).unwrap();
@@ -6346,7 +6374,7 @@ mod tests {
             (
                 "null_only.jsonl",
                 "{\"genome_id\":\"g0\",\"bioproject_accession\":null}\n",
-                "no genome-to-study group entries",
+                "line 1: empty group",
             ),
         ] {
             let p = dir.path().join(name);
@@ -6384,6 +6412,441 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("matches 0 of"), "{err:#}");
+        assert!(!out.exists());
+    }
+
+    /// A JSONL row whose group is blank, null or missing stops with the file
+    /// and the line, as an empty TSV cell does; one U+FEFF at the start of
+    /// the file is taken off before the format check, in both forms. Ids and
+    /// groups are made up.
+    #[test]
+    fn load_study_groups_stops_on_a_jsonl_row_with_no_group_and_takes_off_one_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, second_row) in [
+            ("blank.jsonl", r#"{"genome_id":"rvkg-0002","study":""}"#),
+            ("spaces.jsonl", r#"{"genome_id":"rvkg-0002","group":"  "}"#),
+            ("null.jsonl", r#"{"genome_id":"rvkg-0002","study":null}"#),
+            ("missing.jsonl", r#"{"genome_id":"rvkg-0002"}"#),
+        ] {
+            let p = dir.path().join(name);
+            std::fs::write(
+                &p,
+                format!("{{\"genome_id\":\"rvkg-0001\",\"study\":\"rvkst-1\"}}\n{second_row}\n"),
+            )
+            .unwrap();
+            let err = format!("{:#}", load_study_groups(&p).unwrap_err());
+            assert!(err.contains(name), "{name}: {err}");
+            assert!(err.contains("line 2: empty group"), "{name}: {err}");
+        }
+
+        // TSV: the mark is taken off, so the first line is the header.
+        let tsv = dir.path().join("bom.tsv");
+        std::fs::write(
+            &tsv,
+            "\u{feff}genome_id\tgroup\nrvkg-0001\trvkst-1\nrvkg-0002\trvkst-2\n",
+        )
+        .unwrap();
+        let map = load_study_groups(&tsv).unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get("rvkg-0001").map(String::as_str), Some("rvkst-1"));
+
+        // TSV: a mark that opens a later line is not the file's mark, so it
+        // stays in that line's id.
+        let late = dir.path().join("late_bom.tsv");
+        std::fs::write(&late, "genome_id\tgroup\n\u{feff}rvkg-0001\trvkst-1\n").unwrap();
+        let map = load_study_groups(&late).unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(
+            map.get("\u{feff}rvkg-0001").map(String::as_str),
+            Some("rvkst-1")
+        );
+
+        // JSONL: the mark is taken off, so the first line is read as JSONL.
+        let jsonl = dir.path().join("bom.jsonl");
+        std::fs::write(
+            &jsonl,
+            "\u{feff}{\"genome_id\":\"rvkg-0001\",\"study\":\"rvkst-1\"}\n",
+        )
+        .unwrap();
+        let map = load_study_groups(&jsonl).unwrap();
+        assert_eq!(map.get("rvkg-0001").map(String::as_str), Some("rvkst-1"));
+
+        // One mark alone: a second one stays and fails the format check.
+        let twice = dir.path().join("bom2.jsonl");
+        std::fs::write(
+            &twice,
+            "\u{feff}\u{feff}{\"genome_id\":\"rvkg-0001\",\"study\":\"rvkst-1\"}\n",
+        )
+        .unwrap();
+        let err = format!("{:#}", load_study_groups(&twice).unwrap_err());
+        assert!(
+            err.contains("line 1: expected 2 tab-separated columns"),
+            "{err}"
+        );
+    }
+
+    /// A genome with no study label is a group of its own: 2 unlabelled
+    /// genomes get 2 ids, and neither shares one with a labelled genome.
+    /// Ids and labels are made up.
+    #[test]
+    fn study_base_groups_give_each_unlabelled_genome_its_own_id() {
+        let ids: Vec<String> = (1..=5).map(|i| format!("rvkg-000{i}")).collect();
+        let by_id = HashMap::from([
+            ("rvkg-0001".to_string(), "rvkst-1".to_string()),
+            ("rvkg-0003".to_string(), "rvkst-1".to_string()),
+            ("rvkg-0005".to_string(), "  ".to_string()),
+        ]);
+        assert_eq!(study_base_groups(&ids, &by_id), vec![0, 1, 0, 2, 3]);
+    }
+
+    /// The header is skipped on the first non-empty line alone; a later line
+    /// whose id reads `genome_id` is an entry. Ids and groups are made up.
+    #[test]
+    fn load_study_groups_skips_a_header_on_the_first_line_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("late_header.tsv");
+        std::fs::write(&p, "rvkg-0001\trvkst-1\ngenome_id\trvkst-2\n").unwrap();
+        let map = load_study_groups(&p).unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get("genome_id").map(String::as_str), Some("rvkst-2"));
+    }
+
+    /// With no groups file, the fold-file route keeps the study groups that
+    /// `bioproject_accession` in genomes.jsonl gives. Accessions are made up.
+    #[test]
+    fn the_mic_fold_file_route_reads_study_groups_from_genomes_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let layout = Layout::new(&root);
+        let mut input = mic_inputs();
+        for (id, g) in input.genomes.iter_mut() {
+            let i: usize = id.trim_start_matches('g').parse().unwrap();
+            g.bioproject_accession = Some(format!("rvkst-{:02}", i % 15));
+        }
+        write_inputs(&layout, &input, "");
+        let folds: Vec<Vec<usize>> = (0..5)
+            .map(|f| (0..150).filter(|i| i % 5 == f).collect())
+            .collect();
+        let fpath = dir.path().join("folds.json");
+        std::fs::write(&fpath, fold_file_text(&folds, &[], &[])).unwrap();
+        let path = mic_plan_fold_file_with_groups(
+            &layout,
+            "fixture",
+            &fpath,
+            &dir.path().join("out"),
+            false,
+            &fold_file_config(),
+            &[micplan::Arm::Aft],
+            None,
+        )
+        .unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for fold in doc["folds"].as_array().unwrap() {
+            assert_eq!(fold["aft"]["holdout"]["unit"], "study");
+            assert!(fold["aft"]["holdout"].get("fallback").is_none());
+        }
+    }
+
+    /// Writes made-up program tables `<id>.tsv` under `dir`: the 2 columns
+    /// `input_arms::read_table` reads, then one row per `(name, type)`.
+    fn write_program_tables(dir: &std::path::Path, tables: &[(&str, &[(&str, &str)])]) {
+        std::fs::create_dir_all(dir).unwrap();
+        for (id, rows) in tables {
+            let mut body = String::from("Element symbol\tType\n");
+            for (name, kind) in *rows {
+                body.push_str(&format!("{name}\t{kind}\n"));
+            }
+            std::fs::write(dir.join(format!("{id}.tsv")), body).unwrap();
+        }
+    }
+
+    fn program_config(dir: &std::path::Path) -> MicProgramConfig {
+        MicProgramConfig {
+            tables: dir.to_path_buf(),
+            column: crate::input_arms::Column::Symbol,
+            rows: crate::input_arms::Rows::Amr,
+            catalog_version: None,
+        }
+    }
+
+    /// The loader stops, naming the file, on a link and on a carriage return
+    /// with no line feed after it. Windows line ends still read, and a
+    /// header-only table reads as a genome with no call. Ids and names are
+    /// made up.
+    #[test]
+    fn load_mic_program_block_stops_on_a_link_and_a_lone_cr_and_reads_a_header_only_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let tables = dir.path().join("tables");
+        let ids: Vec<String> = (1..=3).map(|i| format!("rvkg-000{i}")).collect();
+        write_program_tables(
+            &tables,
+            &[
+                ("rvkg-0001", &[("xg-101", "AMR")]),
+                ("rvkg-0002", &[("xg-101", "AMR"), ("xg-102", "AMR")]),
+                ("rvkg-0003", &[("xg-102", "AMR")]),
+            ],
+        );
+        let cfg = program_config(&tables);
+        let (x, _) = load_mic_program_block(&cfg, &ids, 1).unwrap();
+        let second = tables.join("rvkg-0002.tsv");
+        let clean = std::fs::read_to_string(&second).unwrap();
+
+        std::fs::write(&second, clean.replace('\n', "\r\n")).unwrap();
+        let (x_crlf, _) = load_mic_program_block(&cfg, &ids, 1).unwrap();
+        let rows = |m: &BitMatrix| (0..m.rows).map(|r| m.row(r).to_vec()).collect::<Vec<_>>();
+        assert_eq!(x.rows, 2);
+        assert_eq!(rows(&x_crlf), rows(&x));
+
+        for (case, body) in [
+            ("header only", "Element symbol\tType\n"),
+            ("header, blank line", "Element symbol\tType\n\n"),
+            ("header, no line end", "Element symbol\tType"),
+            ("header, Windows line end", "Element symbol\tType\r\n"),
+        ] {
+            std::fs::write(&second, body).unwrap();
+            let (x_none, _) =
+                load_mic_program_block(&cfg, &ids, 1).unwrap_or_else(|e| panic!("{case}: {e:#}"));
+            assert!(
+                (0..x_none.rows).all(|r| !x_none.get(r, 1)),
+                "{case}: the header-only genome carries no call"
+            );
+        }
+
+        for (case, body, needle) in [
+            (
+                "lone CR",
+                "Element symbol\tType\rxg-101\tAMR\rxg-102\tAMR\r",
+                "carriage return with no line feed after it",
+            ),
+            (
+                "one lone CR",
+                "Element symbol\tType\r\nxg-101\tAMR\rxg-102\tAMR\r\n",
+                "carriage return with no line feed after it",
+            ),
+            (
+                "lone CR as the last byte",
+                "Element symbol\tType\nxg-101\tAMR\r",
+                "carriage return with no line feed after it",
+            ),
+        ] {
+            std::fs::write(&second, body).unwrap();
+            let err = format!("{:#}", load_mic_program_block(&cfg, &ids, 1).unwrap_err());
+            assert!(err.contains("rvkg-0002.tsv"), "{case}: {err}");
+            assert!(err.contains(needle), "{case}: {err}");
+        }
+
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.path().join("elsewhere.tsv");
+            std::fs::write(&elsewhere, &clean).unwrap();
+            std::fs::remove_file(&second).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &second).unwrap();
+            let err = format!("{:#}", load_mic_program_block(&cfg, &ids, 1).unwrap_err());
+            assert!(err.contains("rvkg-0002.tsv"), "{err}");
+            assert!(err.contains("is a link"), "{err}");
+        }
+    }
+
+    /// 4 made-up tables, one per genome `rvkg-0001` to `rvkg-0004`, whose
+    /// counts all differ at min_support 1: names xg-101 and xg-102 share one
+    /// pattern, xg-103 and xg-104 are on every genome, xg-105 is on one.
+    fn four_program_tables(dir: &std::path::Path) -> Vec<String> {
+        write_program_tables(
+            dir,
+            &[
+                (
+                    "rvkg-0001",
+                    &[
+                        ("xg-101", "AMR"),
+                        ("xg-102", "AMR"),
+                        ("xg-103", "AMR"),
+                        ("xg-104", "AMR"),
+                    ],
+                ),
+                (
+                    "rvkg-0002",
+                    &[
+                        ("xg-101", "AMR"),
+                        ("xg-102", "AMR"),
+                        ("xg-103", "AMR"),
+                        ("xg-104", "AMR"),
+                    ],
+                ),
+                (
+                    "rvkg-0003",
+                    &[("xg-103", "AMR"), ("xg-104", "AMR"), ("xg-105", "AMR")],
+                ),
+                ("rvkg-0004", &[("xg-103", "AMR"), ("xg-104", "AMR")]),
+            ],
+        );
+        (1..=4).map(|i| format!("rvkg-000{i}")).collect()
+    }
+
+    /// The table digest covers each genome id: the same tables under other
+    /// ids, in the same order, give another digest. Ids are made up.
+    #[test]
+    fn the_program_digest_changes_when_ids_are_renamed_in_the_same_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let tables = dir.path().join("tables");
+        let ids = four_program_tables(&tables);
+        let (_, before) = load_mic_program_block(&program_config(&tables), &ids, 1).unwrap();
+        let renamed: Vec<String> = (1..=4).map(|i| format!("rvkh-000{i}")).collect();
+        for (old, new) in ids.iter().zip(&renamed) {
+            std::fs::rename(
+                tables.join(format!("{old}.tsv")),
+                tables.join(format!("{new}.tsv")),
+            )
+            .unwrap();
+        }
+        let (_, after) = load_mic_program_block(&program_config(&tables), &renamed, 1).unwrap();
+        assert_ne!(after.tables_sha256, before.tables_sha256);
+        assert_eq!(after.program_rows, before.program_rows);
+    }
+
+    /// The table digest is SHA-256 over the column name, the rows name, then
+    /// each id in byte order and its raw table bytes, each field led by its
+    /// length as 8 little-endian bytes. Without the lengths, bytes moved
+    /// between an id and its table would leave the digest as it was.
+    #[test]
+    fn the_program_digest_leads_each_field_with_its_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let tables = dir.path().join("tables");
+        let ids = four_program_tables(&tables);
+        let (_, inputs) = load_mic_program_block(&program_config(&tables), &ids, 1).unwrap();
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut field = |bytes: &[u8]| {
+            ctx.update(&(bytes.len() as u64).to_le_bytes());
+            ctx.update(bytes);
+        };
+        field(b"symbol");
+        field(b"amr");
+        for id in &ids {
+            field(id.as_bytes());
+            field(&std::fs::read(tables.join(format!("{id}.tsv"))).unwrap());
+        }
+        let want: String = ctx
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(inputs.tables_sha256, want);
+    }
+
+    /// The table digest reads ids in byte order, so the order of the id list
+    /// leaves it as it was. Ids are made up.
+    #[test]
+    fn the_program_digest_ignores_the_order_of_the_id_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let tables = dir.path().join("tables");
+        let ids = four_program_tables(&tables);
+        let (_, sorted) = load_mic_program_block(&program_config(&tables), &ids, 1).unwrap();
+        let shuffled: Vec<String> = [2, 0, 3, 1].iter().map(|&i| ids[i].clone()).collect();
+        let (_, other) = load_mic_program_block(&program_config(&tables), &shuffled, 1).unwrap();
+        assert_eq!(other.tables_sha256, sorted.tables_sha256);
+    }
+
+    /// Every count the loader writes, on made-up tables where the counts
+    /// differ: 5 names seen, 2 outside the support range, 1 collapsed into
+    /// an earlier name's pattern, 2 rows kept.
+    #[test]
+    fn the_program_counts_hold_on_tables_where_they_differ() {
+        let dir = tempfile::tempdir().unwrap();
+        let tables = dir.path().join("tables");
+        let ids = four_program_tables(&tables);
+        let (x, inputs) = load_mic_program_block(&program_config(&tables), &ids, 1).unwrap();
+        assert_eq!(
+            inputs,
+            MicProgramInputs {
+                column: "symbol".into(),
+                rows: "amr".into(),
+                tables_read: 4,
+                tables_sha256: inputs.tables_sha256.clone(),
+                program_names_seen: 5,
+                program_names_out_of_range: 2,
+                program_names_collapsed: 1,
+                program_rows: 2,
+                catalog_version_sha256: None,
+            }
+        );
+        assert_eq!(x.rows, 2);
+    }
+
+    /// A table that is not UTF-8 stops the run with the file named; no byte
+    /// is replaced. The table is made up.
+    #[test]
+    fn a_program_table_that_is_not_utf8_stops_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let tables = dir.path().join("tables");
+        let ids = four_program_tables(&tables);
+        std::fs::write(
+            tables.join("rvkg-0003.tsv"),
+            b"Element symbol\tType\nxg-10\xff\tAMR\n",
+        )
+        .unwrap();
+        let err = format!(
+            "{:#}",
+            load_mic_program_block(&program_config(&tables), &ids, 1).unwrap_err()
+        );
+        assert!(err.contains("UTF-8"), "{err}");
+        assert!(err.contains("rvkg-0003.tsv"), "{err}");
+    }
+
+    /// The version digest is the SHA-256, in lower-case hex, of the version
+    /// text with its outer white space taken off. The digest below is of
+    /// the made-up text `mk-0.0.1/2026-01-01.1`.
+    #[test]
+    fn the_program_version_digest_is_sha256_of_the_trimmed_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let tables = dir.path().join("tables");
+        let ids = four_program_tables(&tables);
+        let cfg = MicProgramConfig {
+            catalog_version: Some(" \tmk-0.0.1/2026-01-01.1  ".into()),
+            ..program_config(&tables)
+        };
+        let (_, inputs) = load_mic_program_block(&cfg, &ids, 1).unwrap();
+        assert_eq!(
+            inputs.catalog_version_sha256.as_deref(),
+            Some("4dd7e0a15b9a0b67b1cf03d20afbe944d57602a6b8cd8d53f5ad4cc4ae5f62cb")
+        );
+    }
+
+    /// With no version typed, the program inputs a result writes hold no
+    /// version key, not even a null one.
+    #[test]
+    fn no_program_version_writes_no_version_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let tables = dir.path().join("tables");
+        let ids = four_program_tables(&tables);
+        let (_, inputs) = load_mic_program_block(&program_config(&tables), &ids, 1).unwrap();
+        let text = serde_json::to_string(&inputs).unwrap();
+        assert!(!text.contains("catalog_version"), "{text}");
+        assert!(text.contains("\"program_rows\":2"), "{text}");
+    }
+
+    /// A run that stops while its inputs load makes no `--exp-mic-out`
+    /// folder. The species slug is made up and has no inputs.
+    #[test]
+    fn a_mic_run_that_stops_while_loading_makes_no_out_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        let tables = dir.path().join("tables");
+        four_program_tables(&tables);
+        let out = dir.path().join("mic-out");
+        assert!(
+            mic_plan_species_with_options(
+                &layout,
+                "rvk-no-such-species",
+                &[],
+                false,
+                &fold_file_config(),
+                &[micplan::Arm::AftAmr],
+                &out,
+                Some(&program_config(&tables)),
+            )
+            .is_err()
+        );
         assert!(!out.exists());
     }
 
