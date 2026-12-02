@@ -10,6 +10,7 @@ pub mod foldfile;
 pub mod gbt;
 pub mod inner_pick;
 pub mod lasso;
+pub mod mic_aft_linear;
 pub mod micplan;
 pub mod null_refit;
 pub mod planned;
@@ -21,6 +22,7 @@ pub mod tie;
 pub mod tree;
 
 use crate::bits::{self, BitMatrix, Bits};
+use crate::curate::Censor;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -556,6 +558,150 @@ pub fn screen_regression(x: &BitMatrix, value: &[f64], fit: &Bits, k: usize) -> 
     scored.into_iter().map(|(_, f)| f).collect()
 }
 
+/// Summary of censored-aware MIC feature screening (`screen_mic_censored`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CensoredScreenStats {
+    pub fit_samples: usize,
+    pub comparable_samples: usize,
+    pub comparable_pairs: u64,
+    /// Predeclared fallback reason when censor-comparable support was too small
+    /// and screening fell back to `screen_regression`; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
+}
+
+/// Latent log2-MIC interval `(lo, hi)` for rounded dilution bin `v` (`Exact`:
+/// `[v - 0.5, v + 0.5]`, `AtMost`: `(-inf, v + 0.5]`, `Above`: `(v + 0.5, +inf)`).
+/// Observation `i` strictly dominates `j` iff `lo(i) >= hi(j)` (both finite);
+/// overlapping and unbounded intervals contribute 0 (no invented midpoints).
+fn mic_interval_bounds(value: f64, censor: Censor) -> (Option<f64>, Option<f64>) {
+    match censor {
+        Censor::Exact => (Some(value - 0.5), Some(value + 0.5)),
+        Censor::AtMost => (None, Some(value + 0.5)),
+        Censor::Above => (Some(value + 0.5), None),
+    }
+}
+
+/// Generalized Gehan-Wilcoxon pairwise dominance scores on `fit` in `O(m log m)`:
+/// `s_i = sum_{j in fit} (I(i strictly > j) - I(j strictly > i))`, with `0`
+/// outside `fit` and exact integer `sum_{i in fit} s_i == 0`.
+pub fn gehan_wilcoxon_scores(
+    value: &[f64],
+    censor: &[Censor],
+    fit: &Bits,
+) -> (Vec<i64>, usize, u64) {
+    assert_eq!(value.len(), censor.len());
+    assert_eq!(value.len(), fit.len());
+    let (mut los, mut his) = (Vec::new(), Vec::new());
+    for i in fit.iter_ones() {
+        let (lo, hi) = mic_interval_bounds(value[i], censor[i]);
+        if let Some(l) = lo {
+            los.push(l);
+        }
+        if let Some(h) = hi {
+            his.push(h);
+        }
+    }
+    los.sort_by(f64::total_cmp);
+    his.sort_by(f64::total_cmp);
+    let mut scores = vec![0i64; value.len()];
+    let (mut comparable_samples, mut comparable_pairs) = (0usize, 0u64);
+    for i in fit.iter_ones() {
+        let (lo, hi) = mic_interval_bounds(value[i], censor[i]);
+        let n_below = lo.map_or(0, |li| his.partition_point(|&hj| hj <= li));
+        let n_above = hi.map_or(0, |hi| los.len() - los.partition_point(|&lj| lj < hi));
+        comparable_samples += usize::from(n_below > 0 || n_above > 0);
+        comparable_pairs += n_below as u64;
+        scores[i] = n_below as i64 - n_above as i64;
+    }
+    (scores, comparable_samples, comparable_pairs)
+}
+
+/// Ranks features on `fit` by the generalized Gehan-Wilcoxon two-sample
+/// permutation chi-square `n*(n - 1)*T_f^2 / (n1*n0*sum s_i^2)` (ties by lowest
+/// feature index), falling back to `screen_regression` with a logged reason
+/// when `fit` has `< 2` samples, zero score variance, or `< min_comparable`
+/// comparable samples.
+pub fn screen_mic_censored(
+    x: &BitMatrix,
+    value: &[f64],
+    censor: &[Censor],
+    fit: &Bits,
+    k: usize,
+    min_comparable: usize,
+) -> (Vec<u32>, CensoredScreenStats) {
+    assert_eq!(x.cols, fit.len());
+    assert_eq!(value.len(), fit.len());
+    assert_eq!(censor.len(), fit.len());
+    let fit_samples = fit.count() as usize;
+    let (scores, comparable_samples, comparable_pairs) = gehan_wilcoxon_scores(value, censor, fit);
+    let s2: u128 = fit
+        .iter_ones()
+        .map(|i| (scores[i] as i128).unsigned_abs().pow(2))
+        .sum();
+    let fallback = if fit_samples < 2 || s2 == 0 {
+        Some(format!(
+            "zero_gehan_variance_{comparable_samples}_comparable_fallback_raw"
+        ))
+    } else if comparable_samples < min_comparable {
+        Some(format!(
+            "low_comparable_support_{comparable_samples}_below_{min_comparable}_fallback_raw"
+        ))
+    } else {
+        None
+    };
+    if let Some(reason) = fallback {
+        return (
+            screen_regression(x, value, fit, k),
+            CensoredScreenStats {
+                fit_samples,
+                comparable_samples,
+                comparable_pairs,
+                fallback: Some(reason),
+            },
+        );
+    }
+    let (n, s2_f64) = (fit_samples as f64, s2 as f64);
+    let mut scored: Vec<(f64, u32)> = (0..x.rows)
+        .into_par_iter()
+        .map(|f| {
+            let (mut sum, mut cnt) = (0i64, 0usize);
+            for (wi, (&r, &m)) in x.row(f).iter().zip(fit.words()).enumerate() {
+                let mut w = r & m;
+                while w != 0 {
+                    sum += scores[wi * 64 + w.trailing_zeros() as usize];
+                    cnt += 1;
+                    w &= w - 1;
+                }
+            }
+            let rest = fit_samples - cnt;
+            let score = if cnt == 0 || rest == 0 {
+                0.0
+            } else {
+                let t = sum as f64;
+                (n * (n - 1.0) * t * t) / (cnt as f64 * rest as f64 * s2_f64)
+            };
+            (score, f as u32)
+        })
+        .collect();
+    let k = k.min(scored.len());
+    if k < scored.len() {
+        scored.select_nth_unstable_by(k, |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        scored.truncate(k);
+    }
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let feats = scored.into_iter().map(|(_, f)| f).collect();
+    (
+        feats,
+        CensoredScreenStats {
+            fit_samples,
+            comparable_samples,
+            comparable_pairs,
+            fallback: None,
+        },
+    )
+}
+
 /// A random subset of `k` of `n` indices.
 pub fn sample_indices(n: usize, k: usize, rng: &mut impl Rng) -> Vec<u32> {
     if k >= n {
@@ -795,5 +941,196 @@ mod tests {
         x.push_row(Bits::from_indices(8, [0, 1, 4]).words()); // weak
         let train = Bits::ones(8);
         assert_eq!(screen(&x, &y, &train, 2), vec![1, 2]);
+    }
+
+    #[test]
+    fn gehan_wilcoxon_scores_match_pairwise_interval_dominance_and_sum_to_zero() {
+        // Mixed Exact, AtMost, Above, overlapping, and off-grid values, plus
+        // two trailing samples outside `fit` that must not be read.
+        let value = [-4.0, -2.0, -2.0, 0.0, 0.3, 1.0, 2.0, 2.0, 3.0, 50.0, -50.0];
+        let censor = [
+            Censor::AtMost,
+            Censor::AtMost,
+            Censor::Exact,
+            Censor::Exact,
+            Censor::Exact,
+            Censor::Above,
+            Censor::AtMost,
+            Censor::Above,
+            Censor::Exact,
+            Censor::Exact,
+            Censor::Exact,
+        ];
+        let fit = Bits::from_indices(value.len(), 0..9);
+        let (scores, comparable_samples, comparable_pairs) =
+            gehan_wilcoxon_scores(&value, &censor, &fit);
+
+        let strictly_gt = |i: usize, j: usize| -> bool {
+            let (li, _) = mic_interval_bounds(value[i], censor[i]);
+            let (_, hj) = mic_interval_bounds(value[j], censor[j]);
+            matches!((li, hj), (Some(l), Some(h)) if l >= h)
+        };
+        let mut expected = vec![0i64; value.len()];
+        let mut exp_comp_samples = 0usize;
+        let mut exp_comp_pairs = 0u64;
+        for (i, slot) in expected.iter_mut().enumerate().take(9) {
+            let mut nb = 0i64;
+            let mut na = 0i64;
+            for j in 0..9 {
+                if strictly_gt(i, j) {
+                    nb += 1;
+                }
+                if strictly_gt(j, i) {
+                    na += 1;
+                }
+            }
+            if nb > 0 || na > 0 {
+                exp_comp_samples += 1;
+            }
+            exp_comp_pairs += nb as u64;
+            *slot = nb - na;
+        }
+        assert_eq!(scores, expected);
+        assert_eq!(comparable_samples, exp_comp_samples);
+        assert_eq!(comparable_pairs, exp_comp_pairs);
+        assert_eq!(scores[9], 0);
+        assert_eq!(scores[10], 0);
+        assert_eq!(scores[..9].iter().sum::<i64>(), 0);
+    }
+
+    #[test]
+    fn screen_mic_censored_ranks_true_mic_shift_above_panel_ceiling_artifact() {
+        // Planted-fault sanity fixture: two lab panels mixed in `fit`.
+        // Panel A (0..35): 30 susceptible recorded as AtMost(2) and 5 resistant
+        // recorded as Above(2). Panel B (35..70): 30 susceptible recorded as
+        // AtMost(-4) and 5 resistant recorded as Above(2).
+        // Feature 0 is a pure panel-censoring artifact (Panel A only).
+        // Feature 1 is the true MIC shift (all 10 Above(2) isolates).
+        // Feature 2 is uninformative alternating noise.
+        let n = 70;
+        let mut value = vec![0.0; n];
+        let mut censor = vec![Censor::Exact; n];
+        let mut f_panel = Vec::new();
+        let mut f_true = Vec::new();
+        let mut f_noise = Vec::new();
+        for i in 0..n {
+            let panel_a = i < 35;
+            let local = i % 35;
+            let resistant = local >= 30;
+            if panel_a {
+                f_panel.push(i);
+            }
+            if resistant {
+                f_true.push(i);
+                value[i] = 2.0;
+                censor[i] = Censor::Above;
+            } else {
+                value[i] = if panel_a { 2.0 } else { -4.0 };
+                censor[i] = Censor::AtMost;
+            }
+            if i % 2 == 0 {
+                f_noise.push(i);
+            }
+        }
+        let mut x = BitMatrix::with_cols(n);
+        for row in [&f_panel, &f_true, &f_noise] {
+            x.push_row(Bits::from_indices(n, row.iter().copied()).words());
+        }
+        let fit = Bits::ones(n);
+        // Raw screen_regression is fooled by the AtMost(2) vs AtMost(-4) panel shift.
+        let raw_ranked = screen_regression(&x, &value, &fit, 3);
+        assert_eq!(
+            raw_ranked[0], 0,
+            "expected raw screen to be fooled by panel artifact"
+        );
+        // Censored Gehan-Wilcoxon screen ranks the true shift first and runs without fallback.
+        let (censored_ranked, stats) = screen_mic_censored(&x, &value, &censor, &fit, 3, 6);
+        assert_eq!(stats.fallback, None);
+        assert_eq!(stats.comparable_samples, n);
+        assert_eq!(stats.comparable_pairs, 600);
+        assert_eq!(
+            censored_ranked[0], 1,
+            "expected censored screen to rank true shift first"
+        );
+    }
+
+    #[test]
+    fn screen_mic_censored_logs_predeclared_fallbacks_and_ignores_outside_samples() {
+        let n = 24;
+        let mut x = BitMatrix::with_cols(n);
+        x.push_row(Bits::from_indices(n, (0..n).filter(|i| i % 2 == 0)).words());
+        x.push_row(Bits::from_indices(n, (0..n).filter(|i| i % 3 == 0)).words());
+        let fit = Bits::from_indices(n, 0..16);
+
+        // All-AtMost fold: zero comparable pairs -> zero_gehan_variance fallback.
+        let val_atmost = vec![-2.0; n];
+        let cen_atmost = vec![Censor::AtMost; n];
+        let (feats_a, stats_a) = screen_mic_censored(&x, &val_atmost, &cen_atmost, &fit, 2, 4);
+        assert_eq!(feats_a, vec![0, 1]);
+        assert_eq!(stats_a.comparable_samples, 0);
+        assert_eq!(stats_a.comparable_pairs, 0);
+        assert!(
+            stats_a
+                .fallback
+                .as_deref()
+                .is_some_and(|s| s.starts_with("zero_gehan_variance_"))
+        );
+
+        // All-Above fold: zero comparable pairs -> zero_gehan_variance fallback.
+        let cen_above = vec![Censor::Above; n];
+        let (_, stats_b) = screen_mic_censored(&x, &val_atmost, &cen_above, &fit, 2, 4);
+        assert_eq!(stats_b.comparable_samples, 0);
+        assert!(
+            stats_b
+                .fallback
+                .as_deref()
+                .is_some_and(|s| s.starts_with("zero_gehan_variance_"))
+        );
+
+        // Low comparable support: only 2 of 16 samples comparable, below min_comparable = 6.
+        let mut val_low = vec![4.0; n];
+        let mut cen_low = vec![Censor::AtMost; n];
+        val_low[0] = -2.0;
+        cen_low[0] = Censor::AtMost;
+        val_low[1] = 0.0;
+        cen_low[1] = Censor::Exact;
+        let (_, stats_low) = screen_mic_censored(&x, &val_low, &cen_low, &fit, 2, 6);
+        assert_eq!(stats_low.comparable_samples, 2);
+        assert_eq!(stats_low.comparable_pairs, 1);
+        assert!(
+            stats_low
+                .fallback
+                .as_deref()
+                .is_some_and(|s| s.starts_with("low_comparable_support_"))
+        );
+
+        // Mutating targets and features outside `fit` changes neither candidates nor screen.
+        let mut val_mixed = vec![0.0; n];
+        let mut cen_mixed = vec![Censor::Exact; n];
+        for i in 0..16 {
+            val_mixed[i] = if i % 2 == 0 { 3.0 } else { -2.0 };
+            cen_mixed[i] = if i % 2 == 0 {
+                Censor::Above
+            } else {
+                Censor::AtMost
+            };
+        }
+        let (cx1, rows1) = training_candidates(&x, &fit, 2);
+        let (f1, s1) = screen_mic_censored(&cx1, &val_mixed, &cen_mixed, &fit, 2, 4);
+
+        let mut x2 = BitMatrix::with_cols(n);
+        x2.push_row(Bits::from_indices(n, (0..16).filter(|i| i % 2 == 0).chain(16..n)).words());
+        x2.push_row(Bits::from_indices(n, (0..16).filter(|i| i % 3 == 0)).words());
+        let mut val2 = val_mixed.clone();
+        let mut cen2 = cen_mixed.clone();
+        for i in 16..n {
+            val2[i] = 50.0;
+            cen2[i] = Censor::Exact;
+        }
+        let (cx2, rows2) = training_candidates(&x2, &fit, 2);
+        let (f2, s2) = screen_mic_censored(&cx2, &val2, &cen2, &fit, 2, 4);
+        assert_eq!(rows1, rows2);
+        assert_eq!(f1, f2);
+        assert_eq!(s1, s2);
     }
 }

@@ -1641,6 +1641,9 @@ fn write_cli_fixture(root: &std::path::Path) -> CliFixture {
                 methods: vec![],
                 standards: vec![],
                 n_records: 1,
+                public_mic_call: None,
+                public_mic_atu: None,
+                public_mic_status: None,
             };
             pheno_lines.push(serde_json::to_string(&p).unwrap());
         }
