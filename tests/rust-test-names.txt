@@ -92,6 +92,8 @@ src/lib.rs analysis::tests::a_fold_file_that_repeats_the_random_split_gives_the_
 src/lib.rs analysis::tests::a_fold_file_that_separates_a_genome_from_its_copy_is_refused_by_genome_id
 src/lib.rs analysis::tests::a_genome_can_list_rule_groups_and_be_called_susceptible_under_two_requirements
 src/lib.rs analysis::tests::a_groups_flag_follows_its_first_genome_and_rule_groups_each_genomes_own_hit
+src/lib.rs analysis::tests::a_mic_run_that_stops_while_loading_makes_no_out_folder
+src/lib.rs analysis::tests::a_program_table_that_is_not_utf8_stops_the_run
 src/lib.rs analysis::tests::a_rebuild_in_reversed_genome_order_recomputes_and_a_new_map_alone_does_not
 src/lib.rs analysis::tests::a_report_with_a_locus_missing_its_annotation_is_recomputed
 src/lib.rs analysis::tests::a_run_at_another_seed_leaves_the_released_reports_alone
@@ -124,6 +126,7 @@ src/lib.rs analysis::tests::load_study_groups_stops_on_a_jsonl_row_with_no_group
 src/lib.rs analysis::tests::load_study_groups_validates_formats_gzip_duplicates_and_cohort_overlap
 src/lib.rs analysis::tests::mic_plan_program_arms_pin_provenance_fail_closed_and_preserve_legacy_json
 src/lib.rs analysis::tests::mutant_majority_cohorts_keep_wild_type_calls
+src/lib.rs analysis::tests::no_program_version_writes_no_version_key
 src/lib.rs analysis::tests::probe_assays_fail_instead_of_dropping_their_panel_without_ksets
 src/lib.rs analysis::tests::probe_assays_fail_on_a_kset_counted_at_another_k
 src/lib.rs analysis::tests::probe_panels_score_called_samples_and_count_no_calls_apart
@@ -147,6 +150,11 @@ src/lib.rs analysis::tests::the_mic_experiment_writes_one_result_per_plan_and_no
 src/lib.rs analysis::tests::the_mic_fold_file_route_reads_study_groups_from_genomes_jsonl
 src/lib.rs analysis::tests::the_mic_fold_file_route_refuses_a_copy_on_both_sides_of_a_fold
 src/lib.rs analysis::tests::the_mic_lineage_plan_refuses_a_copy_in_another_lineage
+src/lib.rs analysis::tests::the_program_counts_hold_on_tables_where_they_differ
+src/lib.rs analysis::tests::the_program_digest_changes_when_ids_are_renamed_in_the_same_order
+src/lib.rs analysis::tests::the_program_digest_ignores_the_order_of_the_id_list
+src/lib.rs analysis::tests::the_program_digest_leads_each_field_with_its_length
+src/lib.rs analysis::tests::the_program_version_digest_is_sha256_of_the_trimmed_text
 src/lib.rs analysis::tests::unsourced_and_unsupported_probe_assays_give_a_reason_without_ksets
 src/lib.rs analysis::tests::unsupported_assays_are_listed_with_their_reason_instead_of_a_panel
 src/lib.rs analysis::tests::write_lasso_scan_fixture_root [ignored]
@@ -467,6 +475,7 @@ src/lib.rs learn::foldfile::tests::load_names_the_file_it_could_not_read_or_pars
 src/lib.rs learn::foldfile::tests::roles_follow_the_sample_order_whatever_order_the_file_lists
 src/lib.rs learn::foldfile::tests::the_hash_is_of_the_files_bytes_not_of_its_parsed_content
 src/lib.rs learn::gbt::tests::a_boosted_tree_digest_changes_with_any_node_field
+src/lib.rs learn::gbt::tests::a_nan_init_margin_on_a_validation_genome_stops_the_fit
 src/lib.rs learn::gbt::tests::a_traced_tree_is_the_untraced_tree_and_counts_the_moved_split
 src/lib.rs learn::gbt::tests::aft_interval_base_on_a_one_sided_fold_is_the_median_step_bound
 src/lib.rs learn::gbt::tests::aft_interval_fits_mixed_censored_and_off_grid_targets
@@ -482,11 +491,15 @@ src/lib.rs learn::gbt::tests::fit_with_init_margin_with_no_improving_tree_preser
 src/lib.rs learn::gbt::tests::logistic_boosting_learns_an_interaction
 src/lib.rs learn::gbt::tests::pure_xor_keeps_no_tree
 src/lib.rs learn::gbt::tests::rounding_puts_the_mirrored_feature_first_unless_the_rule_is_exact
+src/lib.rs learn::gbt::tests::rounds_with_no_split_count_toward_patience
 src/lib.rs learn::gbt::tests::screen_aft_residuals_needs_a_fit_genome_in_each_child
 src/lib.rs learn::gbt::tests::screen_aft_residuals_ranks_residual_signal_strictly_from_fit_mask
 src/lib.rs learn::gbt::tests::screen_aft_residuals_ranks_splittable_negative_gain_above_unsplittable_features
 src/lib.rs learn::gbt::tests::the_exact_rule_moves_a_split_only_to_the_same_two_groups
 src/lib.rs learn::gbt::tests::the_exact_rule_takes_the_same_groups_where_rounding_turns_them_away
+src/lib.rs learn::gbt::tests::the_residual_screen_at_limit_0_reads_no_margin
+src/lib.rs learn::gbt::tests::the_residual_screen_floors_each_working_hessian
+src/lib.rs learn::gbt::tests::the_residual_screen_keeps_a_child_hessian_equal_to_min_child_weight
 src/lib.rs learn::inner_pick::tests::a_supplied_split_writes_its_pick_with_no_default
 src/lib.rs learn::inner_pick::tests::a_tie_goes_where_the_rule_says_and_is_listed
 src/lib.rs learn::inner_pick::tests::an_unavailable_lineage_split_writes_its_reason_and_no_fold
@@ -528,8 +541,10 @@ src/lib.rs learn::lasso::tests::the_line_search_stops_where_a_coefficient_reache
 src/lib.rs learn::lasso::tests::the_saved_real_paths_are_the_same_at_any_thread_count
 src/lib.rs learn::lasso::tests::vibrio_cholerae_fold0_converges_at_every_point
 src/lib.rs learn::lasso::tests::violators_tie_to_the_lowest_column
+src/lib.rs learn::mic_aft_linear::tests::linear_aft_drops_a_feature_every_fit_genome_carries
 src/lib.rs learn::mic_aft_linear::tests::linear_aft_gradient_matches_finite_differences_across_censors
 src/lib.rs learn::mic_aft_linear::tests::linear_aft_handles_empty_constant_and_one_sided_folds_finitely
+src/lib.rs learn::mic_aft_linear::tests::linear_aft_iteration_count_holds_on_a_made_up_set
 src/lib.rs learn::mic_aft_linear::tests::linear_aft_recovers_additive_mic_and_shrinks_monotonically_with_lambda
 src/lib.rs learn::mic_aft_linear::tests::linear_aft_standardization_and_fit_ignore_val_and_test_columns
 src/lib.rs learn::micplan::tests::a_censored_value_enters_only_the_thresholds_it_decides
@@ -549,13 +564,18 @@ src/lib.rs learn::micplan::tests::grouped_arms_split_before_screening_and_keep_r
 src/lib.rs learn::micplan::tests::one_dilution_step_gives_its_step_and_no_threshold
 src/lib.rs learn::micplan::tests::ordered_predictions_are_steps_inside_the_training_range
 src/lib.rs learn::micplan::tests::predictions_read_no_test_genome
+src/lib.rs learn::micplan::tests::test_mics_leave_the_residual_fit_as_it_was
 src/lib.rs learn::micplan::tests::the_censored_screen_needs_twice_min_support_comparable_genomes
 src/lib.rs learn::micplan::tests::the_fits_follow_the_seed
 src/lib.rs learn::micplan::tests::the_grouped_holdout_arm_stops_early_on_validation_genomes
 src/lib.rs learn::micplan::tests::the_lineage_plan_keeps_each_lineage_in_one_fold_and_follows_the_seed
+src/lib.rs learn::micplan::tests::the_linear_arm_alone_fits_every_candidate_when_they_fit_the_screen
 src/lib.rs learn::micplan::tests::the_loose_split_never_leaves_a_side_empty
 src/lib.rs learn::micplan::tests::the_read_off_is_the_median_step_of_the_monotone_sequence
 src/lib.rs learn::micplan::tests::the_released_arm_on_the_released_folds_is_evaluate_mic_bit_for_bit
+src/lib.rs learn::micplan::tests::the_residual_arm_writes_its_own_predictions
+src/lib.rs learn::micplan::tests::the_residual_fit_draws_with_its_own_seed
+src/lib.rs learn::micplan::tests::the_residual_screen_reads_fit_genomes_alone
 src/lib.rs learn::micplan::tests::the_training_median_is_the_lower_median
 src/lib.rs learn::micplan::tests::the_training_median_reads_exact_mics_only
 src/lib.rs learn::micplan::tests::two_one_class_study_groups_stay_whole_at_every_size

@@ -6635,6 +6635,208 @@ mod tests {
         }
     }
 
+    /// 4 made-up tables, one per genome `rvkg-0001` to `rvkg-0004`, whose
+    /// counts all differ at min_support 1: names xg-101 and xg-102 share one
+    /// pattern, xg-103 and xg-104 are on every genome, xg-105 is on one.
+    fn four_program_tables(dir: &std::path::Path) -> Vec<String> {
+        write_program_tables(
+            dir,
+            &[
+                (
+                    "rvkg-0001",
+                    &[
+                        ("xg-101", "AMR"),
+                        ("xg-102", "AMR"),
+                        ("xg-103", "AMR"),
+                        ("xg-104", "AMR"),
+                    ],
+                ),
+                (
+                    "rvkg-0002",
+                    &[
+                        ("xg-101", "AMR"),
+                        ("xg-102", "AMR"),
+                        ("xg-103", "AMR"),
+                        ("xg-104", "AMR"),
+                    ],
+                ),
+                (
+                    "rvkg-0003",
+                    &[("xg-103", "AMR"), ("xg-104", "AMR"), ("xg-105", "AMR")],
+                ),
+                ("rvkg-0004", &[("xg-103", "AMR"), ("xg-104", "AMR")]),
+            ],
+        );
+        (1..=4).map(|i| format!("rvkg-000{i}")).collect()
+    }
+
+    /// The table digest covers each genome id: the same tables under other
+    /// ids, in the same order, give another digest. Ids are made up.
+    #[test]
+    fn the_program_digest_changes_when_ids_are_renamed_in_the_same_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let tables = dir.path().join("tables");
+        let ids = four_program_tables(&tables);
+        let (_, before) = load_mic_program_block(&program_config(&tables), &ids, 1).unwrap();
+        let renamed: Vec<String> = (1..=4).map(|i| format!("rvkh-000{i}")).collect();
+        for (old, new) in ids.iter().zip(&renamed) {
+            std::fs::rename(
+                tables.join(format!("{old}.tsv")),
+                tables.join(format!("{new}.tsv")),
+            )
+            .unwrap();
+        }
+        let (_, after) = load_mic_program_block(&program_config(&tables), &renamed, 1).unwrap();
+        assert_ne!(after.tables_sha256, before.tables_sha256);
+        assert_eq!(after.program_rows, before.program_rows);
+    }
+
+    /// The table digest is SHA-256 over the column name, the rows name, then
+    /// each id in byte order and its raw table bytes, each field led by its
+    /// length as 8 little-endian bytes. Without the lengths, bytes moved
+    /// between an id and its table would leave the digest as it was.
+    #[test]
+    fn the_program_digest_leads_each_field_with_its_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let tables = dir.path().join("tables");
+        let ids = four_program_tables(&tables);
+        let (_, inputs) = load_mic_program_block(&program_config(&tables), &ids, 1).unwrap();
+        let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        let mut field = |bytes: &[u8]| {
+            ctx.update(&(bytes.len() as u64).to_le_bytes());
+            ctx.update(bytes);
+        };
+        field(b"symbol");
+        field(b"amr");
+        for id in &ids {
+            field(id.as_bytes());
+            field(&std::fs::read(tables.join(format!("{id}.tsv"))).unwrap());
+        }
+        let want: String = ctx
+            .finish()
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(inputs.tables_sha256, want);
+    }
+
+    /// The table digest reads ids in byte order, so the order of the id list
+    /// leaves it as it was. Ids are made up.
+    #[test]
+    fn the_program_digest_ignores_the_order_of_the_id_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let tables = dir.path().join("tables");
+        let ids = four_program_tables(&tables);
+        let (_, sorted) = load_mic_program_block(&program_config(&tables), &ids, 1).unwrap();
+        let shuffled: Vec<String> = [2, 0, 3, 1].iter().map(|&i| ids[i].clone()).collect();
+        let (_, other) = load_mic_program_block(&program_config(&tables), &shuffled, 1).unwrap();
+        assert_eq!(other.tables_sha256, sorted.tables_sha256);
+    }
+
+    /// Every count the loader writes, on made-up tables where the counts
+    /// differ: 5 names seen, 2 outside the support range, 1 collapsed into
+    /// an earlier name's pattern, 2 rows kept.
+    #[test]
+    fn the_program_counts_hold_on_tables_where_they_differ() {
+        let dir = tempfile::tempdir().unwrap();
+        let tables = dir.path().join("tables");
+        let ids = four_program_tables(&tables);
+        let (x, inputs) = load_mic_program_block(&program_config(&tables), &ids, 1).unwrap();
+        assert_eq!(
+            inputs,
+            MicProgramInputs {
+                column: "symbol".into(),
+                rows: "amr".into(),
+                tables_read: 4,
+                tables_sha256: inputs.tables_sha256.clone(),
+                program_names_seen: 5,
+                program_names_out_of_range: 2,
+                program_names_collapsed: 1,
+                program_rows: 2,
+                catalog_version_sha256: None,
+            }
+        );
+        assert_eq!(x.rows, 2);
+    }
+
+    /// A table that is not UTF-8 stops the run with the file named; no byte
+    /// is replaced. The table is made up.
+    #[test]
+    fn a_program_table_that_is_not_utf8_stops_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let tables = dir.path().join("tables");
+        let ids = four_program_tables(&tables);
+        std::fs::write(
+            tables.join("rvkg-0003.tsv"),
+            b"Element symbol\tType\nxg-10\xff\tAMR\n",
+        )
+        .unwrap();
+        let err = format!(
+            "{:#}",
+            load_mic_program_block(&program_config(&tables), &ids, 1).unwrap_err()
+        );
+        assert!(err.contains("UTF-8"), "{err}");
+        assert!(err.contains("rvkg-0003.tsv"), "{err}");
+    }
+
+    /// The version digest is the SHA-256, in lower-case hex, of the version
+    /// text with its outer white space taken off. The digest below is of
+    /// the made-up text `mk-0.0.1/2026-01-01.1`.
+    #[test]
+    fn the_program_version_digest_is_sha256_of_the_trimmed_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let tables = dir.path().join("tables");
+        let ids = four_program_tables(&tables);
+        let cfg = MicProgramConfig {
+            catalog_version: Some(" \tmk-0.0.1/2026-01-01.1  ".into()),
+            ..program_config(&tables)
+        };
+        let (_, inputs) = load_mic_program_block(&cfg, &ids, 1).unwrap();
+        assert_eq!(
+            inputs.catalog_version_sha256.as_deref(),
+            Some("4dd7e0a15b9a0b67b1cf03d20afbe944d57602a6b8cd8d53f5ad4cc4ae5f62cb")
+        );
+    }
+
+    /// With no version typed, the program inputs a result writes hold no
+    /// version key, not even a null one.
+    #[test]
+    fn no_program_version_writes_no_version_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let tables = dir.path().join("tables");
+        let ids = four_program_tables(&tables);
+        let (_, inputs) = load_mic_program_block(&program_config(&tables), &ids, 1).unwrap();
+        let text = serde_json::to_string(&inputs).unwrap();
+        assert!(!text.contains("catalog_version"), "{text}");
+        assert!(text.contains("\"program_rows\":2"), "{text}");
+    }
+
+    /// A run that stops while its inputs load makes no `--exp-mic-out`
+    /// folder. The species slug is made up and has no inputs.
+    #[test]
+    fn a_mic_run_that_stops_while_loading_makes_no_out_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(&dir.path().join("data"));
+        let tables = dir.path().join("tables");
+        four_program_tables(&tables);
+        let out = dir.path().join("mic-out");
+        assert!(
+            mic_plan_species_with_options(
+                &layout,
+                "rvk-no-such-species",
+                &[],
+                false,
+                &fold_file_config(),
+                &[micplan::Arm::AftAmr],
+                &out,
+                Some(&program_config(&tables)),
+            )
+            .is_err()
+        );
+        assert!(!out.exists());
+    }
+
     #[test]
     fn mic_plan_program_arms_pin_provenance_fail_closed_and_preserve_legacy_json() {
         let dir = tempfile::tempdir().unwrap();

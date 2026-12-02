@@ -3098,4 +3098,306 @@ mod tests {
         assert!(val_mut_fit.aft_amr[0].unwrap() > val_mut_fit.aft_amr[1].unwrap());
         assert!(val_mut_fit.linear_aft_amr[0].unwrap() > val_mut_fit.linear_aft_amr[1].unwrap());
     }
+
+    /// A made-up residual-arm plan of 5 folds: 240 genomes; AMR row 0 moves
+    /// the MIC by +2 and K31 row 0 by +3, apart from AMR; AMR row 1 and K31
+    /// rows 1 to 15 are noise (seed 202). Lineages are i % 40. At colsample
+    /// 0.5 the residual fit's seed picks the K31 rows each tree may use.
+    struct ResidualPlan {
+        amr_x: BitMatrix,
+        k31_x: BitMatrix,
+        y: Bits,
+        mics: Vec<Option<Mic>>,
+        groups: Vec<u32>,
+        roles: Vec<Role>,
+        cfg: EvalConfig,
+    }
+
+    fn residual_plan() -> ResidualPlan {
+        let n = 240;
+        let mut rng = ChaCha8Rng::seed_from_u64(202);
+        let a0: Vec<bool> = (0..n).map(|_| rng.random_bool(0.45)).collect();
+        let a_noise: Vec<bool> = (0..n).map(|_| rng.random_bool(0.4)).collect();
+        let k0: Vec<bool> = (0..n).map(|_| rng.random_bool(0.45)).collect();
+        let mut amr_x = BitMatrix::with_cols(n);
+        for r in [&a0, &a_noise] {
+            amr_x.push_row(Bits::from_indices(n, (0..n).filter(|&i| r[i])).words());
+        }
+        let mut k31_x = BitMatrix::with_cols(n);
+        k31_x.push_row(Bits::from_indices(n, (0..n).filter(|&i| k0[i])).words());
+        for _ in 0..15 {
+            let bits: Vec<usize> = (0..n).filter(|_| rng.random_bool(0.4)).collect();
+            k31_x.push_row(Bits::from_indices(n, bits).words());
+        }
+        let mics: Vec<Option<Mic>> = (0..n)
+            .map(|i| {
+                let v = -2 + 2 * a0[i] as i32 + 3 * k0[i] as i32;
+                Some(if v <= -2 && i % 5 == 0 {
+                    mic(-2, Censor::AtMost)
+                } else if v >= 3 && i % 5 == 1 {
+                    mic(2, Censor::Above)
+                } else {
+                    mic(v, Censor::Exact)
+                })
+            })
+            .collect();
+        let y = Bits::from_indices(n, (0..n).filter(|&i| step(mics[i].unwrap()) > 0));
+        let groups: Vec<u32> = (0..n).map(|i| (i % 40) as u32).collect();
+        let cfg = EvalConfig {
+            seed: 42,
+            gbt: GbtParams {
+                rounds: 100,
+                max_depth: 2,
+                colsample: 0.5,
+                patience: 20,
+                ..Default::default()
+            },
+            screened_features: 12,
+            ..Default::default()
+        };
+        let roles = lineage_roles(&y, &groups, &cfg);
+        ResidualPlan {
+            amr_x,
+            k31_x,
+            y,
+            mics,
+            groups,
+            roles,
+            cfg,
+        }
+    }
+
+    impl ResidualPlan {
+        fn grouping(&self) -> HoldoutGrouping<'_> {
+            HoldoutGrouping {
+                primary: &self.groups,
+                primary_unit: "lineage",
+                primary_note: None,
+                lineages: None,
+                duplicates: &[],
+            }
+        }
+
+        fn fit(&self, arms: &[Arm], mics: &[Option<Mic>]) -> PlanFit {
+            fit_plan_with_programs(
+                &self.k31_x,
+                &self.y,
+                mics,
+                &self.roles,
+                5,
+                3,
+                &self.cfg,
+                arms,
+                Some(&self.grouping()),
+                Some(&self.amr_x),
+            )
+        }
+
+        fn test_genomes(&self, f: usize) -> Vec<usize> {
+            (0..self.roles.len())
+                .filter(|&i| self.roles[i] == Role::Test(f))
+                .collect()
+        }
+
+        /// Fold `f`'s residual predictions, rebuilt from the arm's steps at
+        /// the sigma the fold chose: stage 1 on the screened AMR rows, the
+        /// K31 screen against its margin on the fit genomes (and on the
+        /// validation genomes too if `screen_val_too`), then the residual
+        /// fit at `resid_seed`, early-stopping on the validation genomes.
+        fn rebuild_residual(
+            &self,
+            fit: &PlanFit,
+            f: usize,
+            resid_seed: u64,
+            screen_val_too: bool,
+        ) -> Vec<f64> {
+            let n = self.roles.len();
+            let value: Vec<f64> = self.mics.iter().map(|m| m.unwrap().log2 as f64).collect();
+            let censor: Vec<Censor> = self.mics.iter().map(|m| m.unwrap().censor).collect();
+            let train = Bits::from_indices(n, (0..n).filter(|&i| self.roles[i] != Role::Test(f)));
+            let (fit_m, val, _) = mic_grouped_holdout(
+                &train,
+                &self.y,
+                Some(&self.grouping()),
+                0.15,
+                self.cfg.seed.wrapping_add(f as u64),
+            )
+            .unwrap();
+            let p = GbtParams {
+                seed: draw_seed(&self.cfg).wrapping_add(f as u64),
+                tie: self.cfg.tie_rule,
+                ..self.cfg.gbt
+            };
+            let sigma = fit.folds[f].amr_plus_k31_resid.as_ref().unwrap().sigma;
+            let obj = Objective::AftInterval {
+                value: &value,
+                censor: &censor,
+                sigma,
+            };
+            let amr_cx = training_candidates(&self.amr_x, &fit_m, 3).0;
+            let amr_feats = screen_mic_censored(
+                &amr_cx,
+                &value,
+                &censor,
+                &fit_m,
+                self.cfg.screened_features,
+                6,
+            )
+            .0;
+            let base_margin = gbt::fit(&amr_cx, &obj, &fit_m, &val, &amr_feats, &p).margin(&amr_cx);
+            let k31_cx = training_candidates(&self.k31_x, &fit_m, 3).0;
+            let screened_on = if screen_val_too {
+                fit_m.or(&val)
+            } else {
+                fit_m.clone()
+            };
+            let k31_feats = gbt::screen_aft_residuals(
+                &k31_cx,
+                &value,
+                &censor,
+                &base_margin,
+                sigma,
+                &screened_on,
+                p.lambda,
+                p.min_child_weight,
+                self.cfg.screened_features,
+            );
+            let resid_p = GbtParams {
+                seed: resid_seed,
+                ..p
+            };
+            gbt::fit_with_init_margin(
+                &k31_cx,
+                &obj,
+                &fit_m,
+                &val,
+                &k31_feats,
+                &resid_p,
+                &base_margin,
+            )
+            .margin_from(&k31_cx, &base_margin)
+        }
+    }
+
+    /// A fold that keeps residual trees writes the residual predictions, not
+    /// stage 1's: in every fold some test genome's `amr-plus-k31-resid`
+    /// differs from its `aft-amr`.
+    #[test]
+    fn the_residual_arm_writes_its_own_predictions() {
+        let plan = residual_plan();
+        let fit = plan.fit(&[Arm::AftAmr, Arm::AmrPlusK31Resid], &plan.mics);
+        for f in 0..5 {
+            let res = fit.folds[f].amr_plus_k31_resid.as_ref().unwrap();
+            assert!(res.residual_trees > 0, "fold {f}");
+            assert!(
+                plan.test_genomes(f)
+                    .iter()
+                    .any(|&i| fit.amr_plus_k31_resid[i] != fit.aft_amr[i]),
+                "fold {f}"
+            );
+        }
+    }
+
+    /// Test MICs reach no choice of the residual fit: with fold 0's test
+    /// MICs set against the K31 signal, fold 0 keeps the same residual trees
+    /// and writes the same predictions, bit for bit.
+    #[test]
+    fn test_mics_leave_the_residual_fit_as_it_was() {
+        let plan = residual_plan();
+        let arms = [Arm::AftAmr, Arm::AmrPlusK31Resid];
+        let base = plan.fit(&arms, &plan.mics);
+        let mut moved = plan.mics.clone();
+        for i in plan.test_genomes(0) {
+            let carrier = crate::bits::get(plan.k31_x.row(0), i);
+            moved[i] = Some(if carrier {
+                mic(-2, Censor::AtMost)
+            } else {
+                mic(2, Censor::Above)
+            });
+        }
+        let other = plan.fit(&arms, &moved);
+        let trees = |fit: &PlanFit| {
+            fit.folds[0]
+                .amr_plus_k31_resid
+                .as_ref()
+                .unwrap()
+                .residual_trees
+        };
+        assert!(trees(&base) > 0);
+        assert_eq!(trees(&other), trees(&base));
+        for i in plan.test_genomes(0) {
+            assert_eq!(
+                other.amr_plus_k31_resid[i].map(f64::to_bits),
+                base.amr_plus_k31_resid[i].map(f64::to_bits),
+                "genome {i}"
+            );
+        }
+    }
+
+    /// The residual fit draws with its own seed, the fold's seed plus
+    /// 1,000,003: each fold's predictions equal a rebuild at that seed, and
+    /// a rebuild at the stage-1 seed gives others in some fold.
+    #[test]
+    fn the_residual_fit_draws_with_its_own_seed() {
+        let plan = residual_plan();
+        let fit = plan.fit(&[Arm::AftAmr, Arm::AmrPlusK31Resid], &plan.mics);
+        let mut stage_1_seed_differs = false;
+        for f in 0..5 {
+            let seed = draw_seed(&plan.cfg).wrapping_add(f as u64);
+            let own = plan.rebuild_residual(&fit, f, seed.wrapping_add(1_000_003), false);
+            let shared = plan.rebuild_residual(&fit, f, seed, false);
+            for i in plan.test_genomes(f) {
+                assert_eq!(
+                    fit.amr_plus_k31_resid[i],
+                    Some(own[i]),
+                    "fold {f} genome {i}"
+                );
+                stage_1_seed_differs |= shared[i] != own[i];
+            }
+        }
+        assert!(stage_1_seed_differs);
+    }
+
+    /// The K31 screen reads the fit genomes alone: each fold's predictions
+    /// equal a rebuild that screens on the fit genomes, and a rebuild that
+    /// also screens on the validation genomes gives others in some fold.
+    #[test]
+    fn the_residual_screen_reads_fit_genomes_alone() {
+        let plan = residual_plan();
+        let fit = plan.fit(&[Arm::AftAmr, Arm::AmrPlusK31Resid], &plan.mics);
+        let mut val_screen_differs = false;
+        for f in 0..5 {
+            let seed = draw_seed(&plan.cfg)
+                .wrapping_add(f as u64)
+                .wrapping_add(1_000_003);
+            let fit_only = plan.rebuild_residual(&fit, f, seed, false);
+            let with_val = plan.rebuild_residual(&fit, f, seed, true);
+            for i in plan.test_genomes(f) {
+                assert_eq!(
+                    fit.amr_plus_k31_resid[i],
+                    Some(fit_only[i]),
+                    "fold {f} genome {i}"
+                );
+                val_screen_differs |= with_val[i] != fit_only[i];
+            }
+        }
+        assert!(val_screen_differs);
+    }
+
+    /// `linear-aft-amr` alone, with as many AMR candidates as the screen
+    /// keeps (2), fits on every candidate in every fold; no screen is made.
+    #[test]
+    fn the_linear_arm_alone_fits_every_candidate_when_they_fit_the_screen() {
+        let mut plan = residual_plan();
+        plan.cfg.screened_features = 2;
+        let fit = plan.fit(&[Arm::LinearAftAmr], &plan.mics);
+        assert_eq!(fit.linear_aft_amr_unavailable, None);
+        for (f, fold) in fit.folds.iter().enumerate() {
+            assert_eq!(
+                fold.linear_aft_amr.as_ref().unwrap().candidates,
+                2,
+                "fold {f}"
+            );
+        }
+    }
 }

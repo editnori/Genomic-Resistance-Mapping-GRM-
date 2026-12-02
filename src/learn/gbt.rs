@@ -1819,6 +1819,147 @@ mod tests {
         assert_eq!(ranked(5), vec![1, 0, 2, 3, 4]);
     }
 
+    /// A round whose tree has no split adds no tree and, with an init
+    /// margin, still counts toward patience. Made-up values: feature 0 has
+    /// no carrier, feature 1 carries the even genomes, whose MIC sits 4
+    /// above the margin. At colsample 0.5 each round draws 1 of the 2; the
+    /// seed is the first whose first 4 rounds draw feature 0, so patience 3
+    /// stops the fit before feature 1 is drawn.
+    #[test]
+    fn rounds_with_no_split_count_toward_patience() {
+        let n = 40;
+        let even: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
+        let x = matrix(&[vec![], even], n);
+        let fit_mask = Bits::from_indices(n, 0..30);
+        let valid = Bits::from_indices(n, 30..n);
+        let value: Vec<f64> = (0..n).map(|i| if i % 2 == 0 { 4.0 } else { 0.0 }).collect();
+        let censor = vec![Censor::Exact; n];
+        let obj = Objective::AftInterval {
+            value: &value,
+            censor: &censor,
+            sigma: 1.0,
+        };
+        let first_round_drawing_feature_1 = |seed| {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            (1..)
+                .find(|_| sample_indices(2, 1, &mut rng) == [1])
+                .unwrap()
+        };
+        let seed = (0..)
+            .find(|&s| first_round_drawing_feature_1(s) > 4)
+            .unwrap();
+        let trees = |patience| {
+            let params = GbtParams {
+                rounds: 30,
+                max_depth: 1,
+                colsample: 0.5,
+                patience,
+                seed,
+                ..Default::default()
+            };
+            fit_with_init_margin(&x, &obj, &fit_mask, &valid, &[0, 1], &params, &vec![0.0; n])
+                .trees
+                .len()
+        };
+        assert_eq!(trees(3), 0);
+        assert!(trees(30) > 0);
+    }
+
+    /// The init margin must be finite on validation genomes too, since
+    /// early stopping reads it there. Made-up values.
+    #[test]
+    #[should_panic(expected = "init_margin must be finite on fitting and validation samples")]
+    fn a_nan_init_margin_on_a_validation_genome_stops_the_fit() {
+        let n = 10;
+        let x = matrix(&[(0..5).collect()], n);
+        let value = vec![1.0; n];
+        let censor = vec![Censor::Exact; n];
+        let mut init_margin = vec![0.0; n];
+        init_margin[8] = f64::NAN;
+        fit_with_init_margin(
+            &x,
+            &Objective::AftInterval {
+                value: &value,
+                censor: &censor,
+                sigma: 1.0,
+            },
+            &Bits::from_indices(n, 0..6),
+            &Bits::from_indices(n, 6..n),
+            &[0],
+            &GbtParams::default(),
+            &init_margin,
+        );
+    }
+
+    /// The residual screen floors each working Hessian at 0.25 / sigma.
+    /// Made-up values: 4 genomes with exact MIC 0 at sigma 0.25 (floor 1.0),
+    /// margins 0, -0.6, -0.6 and -20. Only the last genome's Hessian is below
+    /// the floor; floored, feature 0 ranks first, unfloored it ranks second.
+    #[test]
+    fn the_residual_screen_floors_each_working_hessian() {
+        let x = matrix(&[vec![1, 2, 3], vec![0, 1]], 4);
+        assert_eq!(
+            screen_aft_residuals(
+                &x,
+                &[0.0; 4],
+                &[Censor::Exact; 4],
+                &[0.0, -0.6, -0.6, -20.0],
+                0.25,
+                &Bits::ones(4),
+                1.0,
+                0.0,
+                2,
+            ),
+            vec![0, 1]
+        );
+    }
+
+    /// A child whose Hessian equals min_child_weight is kept. Made-up
+    /// values: every margin sits 20 above an exact MIC 0 at sigma 0.25, so
+    /// each working Hessian is the floor, 1.0. Feature 0 has 1 carrier, a
+    /// left Hessian of 1.0 at min_child_weight 1.0, and the higher gain.
+    #[test]
+    fn the_residual_screen_keeps_a_child_hessian_equal_to_min_child_weight() {
+        let n = 10;
+        let x = matrix(&[vec![0], (0..5).collect()], n);
+        assert_eq!(
+            screen_aft_residuals(
+                &x,
+                &vec![0.0; n],
+                &vec![Censor::Exact; n],
+                &vec![20.0; n],
+                0.25,
+                &Bits::ones(n),
+                1.0,
+                1.0,
+                1,
+            ),
+            vec![0]
+        );
+    }
+
+    /// A limit of 0 returns no feature before it reads any margin, so a NaN
+    /// margin on a fit genome does not stop it. Made-up values.
+    #[test]
+    fn the_residual_screen_at_limit_0_reads_no_margin() {
+        let n = 6;
+        let x = matrix(&[(0..3).collect()], n);
+        let mut base_margin = vec![0.0; n];
+        base_margin[1] = f64::NAN;
+        let ranked = screen_aft_residuals(
+            &x,
+            &vec![1.0; n],
+            &vec![Censor::Exact; n],
+            &base_margin,
+            1.0,
+            &Bits::ones(n),
+            1.0,
+            1.0,
+            0,
+        );
+        assert!(ranked.is_empty());
+    }
+
     #[test]
     fn screen_aft_residuals_ranks_residual_signal_strictly_from_fit_mask() {
         let n = 120;
