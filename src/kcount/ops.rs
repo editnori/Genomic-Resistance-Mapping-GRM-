@@ -244,8 +244,8 @@ fn resolve_sample_names(n_samples: usize, supplied: Option<&[String]>) -> Result
             for name in names {
                 ensure!(!name.is_empty(), "sample name must not be empty");
                 ensure!(
-                    !name.contains(['\t', '\n', '\r']),
-                    "sample name {name:?} must not contain tabs or newlines"
+                    !name.chars().any(char::is_control),
+                    "sample name {name:?} must not contain control characters"
                 );
                 ensure!(seen.insert(name.as_str()), "duplicate sample name {name:?}");
             }
@@ -268,16 +268,27 @@ fn open_and_verify_tables(inputs: &[PathBuf]) -> Result<(Vec<AnyTableReader>, us
             r.k()
         );
     }
+    #[cfg(test)]
+    run_after_ops_open_hook();
     Ok((readers, k))
 }
 
 fn validate_ktab_input_totals(
     readers: &[AnyTableReader],
+    observed_min: &[u32],
     observed_max: &[u32],
     at_cap: &[u64],
 ) -> Result<()> {
     for (i, reader) in readers.iter().enumerate() {
         if let AnyTableReader::Tab(t) = reader {
+            if t.n_kmers > 0 {
+                ensure!(
+                    t.min_count <= observed_min[i],
+                    "input #{i} ktab header min_count ({}) exceeds decoded minimum count ({})",
+                    t.min_count,
+                    observed_min[i]
+                );
+            }
             ensure!(
                 observed_max[i] == t.max_count_observed,
                 "input #{i} ktab header max_count_observed ({}) != decoded max ({})",
@@ -291,6 +302,7 @@ fn validate_ktab_input_totals(
                 at_cap[i]
             );
         }
+        reader.verify_digest_slot_and_len()?;
     }
     Ok(())
 }
@@ -340,6 +352,7 @@ fn run_set_op_generic<K: KmerKey>(
     let mut fnv = Fnv::new();
     let mut keys_sha = Sha256Context::new(&SHA256);
     let mut n_kmers_out = 0u64;
+    let mut min_count_out = u32::MAX;
     let mut max_count_out = 0u32;
     let mut saturated_counts = 0u64;
     let mut all_ones = true;
@@ -348,6 +361,7 @@ fn run_set_op_generic<K: KmerKey>(
     let mut cbuf = Vec::new();
     let mut per_input_keys: Vec<Vec<K>> = (0..n_inputs).map(|_| Vec::new()).collect();
     let mut per_input_counts: Vec<Vec<u32>> = (0..n_inputs).map(|_| Vec::new()).collect();
+    let mut in_observed_min = vec![u32::MAX; n_inputs];
     let mut in_observed_max = vec![0u32; n_inputs];
     let mut in_at_cap = vec![0u64; n_inputs];
     let mut cursors = vec![0usize; n_inputs];
@@ -367,6 +381,9 @@ fn run_set_op_generic<K: KmerKey>(
                 &mut per_input_keys[i],
                 &mut per_input_counts[i],
             )?;
+            if let Some(&mn) = per_input_counts[i].iter().min() {
+                in_observed_min[i] = in_observed_min[i].min(mn);
+            }
             if let Some(&m) = per_input_counts[i].iter().max() {
                 in_observed_max[i] = in_observed_max[i].max(m);
             }
@@ -452,6 +469,9 @@ fn run_set_op_generic<K: KmerKey>(
                 n_kmers_out = n_kmers_out
                     .checked_add(1)
                     .context("output k-mer count overflow")?;
+                if c_final < min_count_out {
+                    min_count_out = c_final;
+                }
                 if c_final > max_count_out {
                     max_count_out = c_final;
                 }
@@ -468,7 +488,9 @@ fn run_set_op_generic<K: KmerKey>(
         }
     }
 
-    validate_ktab_input_totals(readers, &in_observed_max, &in_at_cap)?;
+    #[cfg(test)]
+    run_after_ops_decode_hook();
+    validate_ktab_input_totals(readers, &in_observed_min, &in_observed_max, &in_at_cap)?;
 
     if let Some(parent) = out_path.parent()
         && !parent.as_os_str().is_empty()
@@ -492,11 +514,16 @@ fn run_set_op_generic<K: KmerKey>(
         } else {
             count_payloads
         };
+        let min_count = if n_kmers_out == 0 {
+            1
+        } else {
+            min_count_out.min(1)
+        };
         let meta = KtabWriteMeta {
             name: &cfg.sample_name,
             k,
             modality,
-            min_count: 1,
+            min_count,
             max_count_observed: max_count_out,
             saturated_counts,
             presence_only,
@@ -681,6 +708,7 @@ fn export_matrix_generic<K: KmerKey>(
     let mut cbuf = Vec::new();
     let mut per_keys: Vec<Vec<K>> = (0..n_samples).map(|_| Vec::new()).collect();
     let mut per_counts: Vec<Vec<u32>> = (0..n_samples).map(|_| Vec::new()).collect();
+    let mut in_observed_min = vec![u32::MAX; n_samples];
     let mut in_observed_max = vec![0u32; n_samples];
     let mut in_at_cap = vec![0u64; n_samples];
     let mut cursors = vec![0usize; n_samples];
@@ -701,6 +729,9 @@ fn export_matrix_generic<K: KmerKey>(
                 &mut per_keys[i],
                 &mut per_counts[i],
             )?;
+            if let Some(&mn) = per_counts[i].iter().min() {
+                in_observed_min[i] = in_observed_min[i].min(mn);
+            }
             if let Some(&m) = per_counts[i].iter().max() {
                 in_observed_max[i] = in_observed_max[i].max(m);
             }
@@ -797,7 +828,9 @@ fn export_matrix_generic<K: KmerKey>(
         }
     }
 
-    validate_ktab_input_totals(readers, &in_observed_max, &in_at_cap)?;
+    #[cfg(test)]
+    run_after_ops_decode_hook();
+    validate_ktab_input_totals(readers, &in_observed_min, &in_observed_max, &in_at_cap)?;
 
     let sha256_missing_mask = mw.finish()?;
     let sha256_features = feat_w.finish()?;
@@ -821,10 +854,106 @@ fn export_matrix_generic<K: KmerKey>(
 }
 
 #[cfg(test)]
+type OpsHookFn = Box<dyn FnMut()>;
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_OPS_OPEN_HOOK: std::cell::RefCell<Option<OpsHookFn>> =
+        std::cell::RefCell::new(None);
+    static AFTER_OPS_DECODE_HOOK: std::cell::RefCell<Option<OpsHookFn>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_after_ops_open_hook() {
+    AFTER_OPS_OPEN_HOOK.with(|slot| {
+        if let Some(f) = slot.borrow_mut().as_mut() {
+            f();
+        }
+    });
+}
+
+#[cfg(test)]
+fn run_after_ops_decode_hook() {
+    AFTER_OPS_DECODE_HOOK.with(|slot| {
+        if let Some(f) = slot.borrow_mut().as_mut() {
+            f();
+        }
+    });
+}
+
+#[cfg(test)]
+struct OpsOpenHookGuard;
+
+#[cfg(test)]
+impl Drop for OpsOpenHookGuard {
+    fn drop(&mut self) {
+        AFTER_OPS_OPEN_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn set_after_ops_open_hook<F: FnMut() + 'static>(hook: F) -> OpsOpenHookGuard {
+    AFTER_OPS_OPEN_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    OpsOpenHookGuard
+}
+
+#[cfg(test)]
+struct OpsDecodeHookGuard;
+
+#[cfg(test)]
+impl Drop for OpsDecodeHookGuard {
+    fn drop(&mut self) {
+        AFTER_OPS_DECODE_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn set_after_ops_decode_hook<F: FnMut() + 'static>(hook: F) -> OpsDecodeHookGuard {
+    AFTER_OPS_DECODE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    OpsDecodeHookGuard
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::kcount::format::{GrKsetReader, KtabReader, write_gr_kset, write_ktab};
     use crate::kcount::key::{KmerSpace64, KmerSpace128};
+    use std::fs::OpenOptions;
+    use std::io::{Read, Seek, SeekFrom};
+
+    fn rep_kmer(pattern: &str, k: usize) -> String {
+        pattern.chars().cycle().take(k).collect()
+    }
+
+    fn xor_byte_in_place(path: &Path, offset: u64, mask: u8) {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let mut b = [0u8; 1];
+        f.seek(SeekFrom::Start(offset)).unwrap();
+        f.read_exact(&mut b).unwrap();
+        b[0] ^= mask;
+        f.seek(SeekFrom::Start(offset)).unwrap();
+        f.write_all(&b).unwrap();
+        f.sync_data().unwrap();
+    }
+
+    fn append_byte_in_place(path: &Path, byte: u8) {
+        let mut f = OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(&[byte]).unwrap();
+        f.sync_data().unwrap();
+    }
 
     fn make_ktab_u64(path: &Path, k: usize, modality: InputModality, items: &[(&str, u32)]) {
         let sp = KmerSpace64::new(k);
@@ -841,12 +970,22 @@ mod tests {
     fn union_checked_summation_and_opt_in_saturation() {
         let dir = tempfile::tempdir().unwrap();
         let k = 21;
-        let k1 = "ACGTACGTACGTACGTACGTA";
-        let k2 = "TGCATGCATGCATGCATGCAT";
+        let k1 = rep_kmer("ACGT", k);
+        let k2 = rep_kmer("TGCA", k);
         let a = dir.path().join("a.ktab");
         let b = dir.path().join("b.ktab");
-        make_ktab_u64(&a, k, InputModality::Reads, &[(k1, 5), (k2, 3_000_000_000)]);
-        make_ktab_u64(&b, k, InputModality::Reads, &[(k1, 7), (k2, 2_000_000_000)]);
+        make_ktab_u64(
+            &a,
+            k,
+            InputModality::Reads,
+            &[(&k1, 5), (&k2, 3_000_000_000)],
+        );
+        make_ktab_u64(
+            &b,
+            k,
+            InputModality::Reads,
+            &[(&k1, 7), (&k2, 2_000_000_000)],
+        );
 
         // Without --allow-saturation, 3e9 + 2e9 > u32::MAX MUST return an error.
         let out_fail = dir.path().join("u_fail.ktab");
@@ -889,8 +1028,8 @@ mod tests {
         let sp = KmerSpace64::new(k);
         let got: std::collections::HashMap<u64, u32> =
             reader.read_all::<u64>().unwrap().into_iter().collect();
-        assert_eq!(got[&sp.mix(sp.canonical(k1).unwrap())], 12);
-        assert_eq!(got[&sp.mix(sp.canonical(k2).unwrap())], u32::MAX);
+        assert_eq!(got[&sp.mix(sp.canonical(&k1).unwrap())], 12);
+        assert_eq!(got[&sp.mix(sp.canonical(&k2).unwrap())], u32::MAX);
     }
 
     #[test]
@@ -932,10 +1071,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let k = 45;
         let sp = KmerSpace128::new(k);
-        let s1 = "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTA";
-        let s2 = "TGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCAT";
-        let m1 = sp.mix(sp.canonical(s1).unwrap());
-        let m2 = sp.mix(sp.canonical(s2).unwrap());
+        let s1 = rep_kmer("ACGT", k);
+        let s2 = rep_kmer("TGCA", k);
+        let m1 = sp.mix(sp.canonical(&s1).unwrap());
+        let m2 = sp.mix(sp.canonical(&s2).unwrap());
         let mut keys = vec![m1, m2];
         keys.sort_unstable();
 
@@ -1010,5 +1149,259 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn sample_names_reject_all_control_characters() {
+        let cases = [
+            ("tab", "bad\tname"),
+            ("lf", "bad\nname"),
+            ("cr", "bad\rname"),
+            ("bel", "bad\x07name"),
+            ("esc", "bad\x1bname"),
+            ("del", "bad\x7fname"),
+            ("c1_nel", "bad\u{0085}name"),
+            ("nul", "bad\0name"),
+        ];
+        for (label, bad) in cases {
+            let err = resolve_sample_names(1, Some(&[bad.to_string()])).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("control characters"),
+                "{label}: unexpected error: {err:#}"
+            );
+        }
+        let ok = resolve_sample_names(2, Some(&["s_1".to_string(), "s-2".to_string()])).unwrap();
+        assert_eq!(ok, vec!["s_1", "s-2"]);
+    }
+
+    #[test]
+    fn count_zero_ktab_round_trips_through_set_ops() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = 21;
+        let sp = KmerSpace64::new(k);
+        let k1 = sp.mix(sp.canonical(&rep_kmer("ACGT", k)).unwrap());
+        let k2 = sp.mix(sp.canonical(&rep_kmer("TGCA", k)).unwrap());
+        let mut keys = [k1, k2];
+        keys.sort_unstable();
+
+        // All-zero count .ktab (valid under min_count = 0).
+        let z_a = dir.path().join("zero_a.ktab");
+        let z_b = dir.path().join("zero_b.ktab");
+        write_ktab(
+            &z_a,
+            DEFAULT_SAMPLE_NAME,
+            k,
+            InputModality::Reads,
+            0,
+            0,
+            &[(keys[0], 0)],
+        )
+        .unwrap();
+        write_ktab(
+            &z_b,
+            DEFAULT_SAMPLE_NAME,
+            k,
+            InputModality::Reads,
+            0,
+            0,
+            &[(keys[1], 0)],
+        )
+        .unwrap();
+
+        let out_all_zero = dir.path().join("union_all_zero.ktab");
+        let sum_zero = run_set_op(
+            SetOp::Union,
+            &[z_a.clone(), z_b],
+            &out_all_zero,
+            &SetOpConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(sum_zero.n_kmers_out, 2);
+        assert_eq!(sum_zero.max_count_out, 0);
+        assert!(!sum_zero.presence_only);
+        let r_zero = KtabReader::open_verified(&out_all_zero).unwrap();
+        assert_eq!(r_zero.min_count, 0);
+        assert_eq!(r_zero.max_count_observed, 0);
+        assert!(!r_zero.presence_only);
+        assert_eq!(
+            r_zero.read_all::<u64>().unwrap(),
+            vec![(keys[0], 0), (keys[1], 0)]
+        );
+
+        // Mixed count-0 + positive count .ktab.
+        let pos_b = dir.path().join("pos_b.ktab");
+        write_ktab(
+            &pos_b,
+            DEFAULT_SAMPLE_NAME,
+            k,
+            InputModality::Reads,
+            1,
+            0,
+            &[(keys[1], 5)],
+        )
+        .unwrap();
+        let out_mixed = dir.path().join("union_mixed_zero.ktab");
+        let sum_mix = run_set_op(
+            SetOp::Union,
+            &[z_a, pos_b],
+            &out_mixed,
+            &SetOpConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(sum_mix.n_kmers_out, 2);
+        assert_eq!(sum_mix.max_count_out, 5);
+        assert!(!sum_mix.presence_only);
+        let r_mix = KtabReader::open_verified(&out_mixed).unwrap();
+        assert_eq!(r_mix.min_count, 0);
+        assert_eq!(r_mix.max_count_observed, 5);
+        assert_eq!(
+            r_mix.read_all::<u64>().unwrap(),
+            vec![(keys[0], 0), (keys[1], 5)]
+        );
+    }
+
+    #[test]
+    fn post_open_and_post_decode_toctou_rejected_in_ops_and_matrix_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = 21;
+        let sp = KmerSpace64::new(k);
+        let m1 = sp.mix(sp.canonical(&rep_kmer("ACGT", k)).unwrap());
+        let m2 = sp.mix(sp.canonical(&rep_kmer("TGCA", k)).unwrap());
+        let mut keys = vec![m1, m2];
+        keys.sort_unstable();
+
+        let grk_base = dir.path().join("base.grk");
+        write_gr_kset(&grk_base, "sample", k, InputModality::Assembly, &keys).unwrap();
+        let grk_raw = fs::read(&grk_base).unwrap();
+
+        let ktab_base = dir.path().join("base.ktab");
+        write_ktab(
+            &ktab_base,
+            "sample",
+            k,
+            InputModality::Reads,
+            1,
+            0,
+            &[(keys[0], 4), (keys[1], 9)],
+        )
+        .unwrap();
+        let ktab_raw = fs::read(&ktab_base).unwrap();
+
+        for (label, raw, slot_off, ext) in [
+            ("grk", &grk_raw, 40u64, "grk"),
+            ("ktab", &ktab_raw, 48u64, "ktab"),
+        ] {
+            for (phase, is_decode) in [("post_open", false), ("post_decode", true)] {
+                for (kind, expect_err) in
+                    [("slot", "digest slot"), ("append", "file length changed")]
+                {
+                    let target = dir.path().join(format!("op_{label}_{phase}_{kind}.{ext}"));
+                    fs::write(&target, raw).unwrap();
+                    let peer = dir
+                        .path()
+                        .join(format!("op_peer_{label}_{phase}_{kind}.ktab"));
+                    fs::write(&peer, &ktab_raw).unwrap();
+                    let out_op = dir
+                        .path()
+                        .join(format!("op_out_{label}_{phase}_{kind}.ktab"));
+
+                    let t_mut = target.clone();
+                    let err_op = {
+                        let mut fired = false;
+                        let mutate = move || {
+                            if !fired {
+                                fired = true;
+                                if kind == "slot" {
+                                    xor_byte_in_place(&t_mut, slot_off, 0x01);
+                                } else {
+                                    append_byte_in_place(&t_mut, 0x00);
+                                }
+                            }
+                        };
+                        if is_decode {
+                            let _g = set_after_ops_decode_hook(mutate);
+                            run_set_op(
+                                SetOp::Union,
+                                &[target.clone(), peer.clone()],
+                                &out_op,
+                                &SetOpConfig::default(),
+                            )
+                            .unwrap_err()
+                        } else {
+                            let _g = set_after_ops_open_hook(mutate);
+                            run_set_op(
+                                SetOp::Union,
+                                &[target.clone(), peer.clone()],
+                                &out_op,
+                                &SetOpConfig::default(),
+                            )
+                            .unwrap_err()
+                        }
+                    };
+                    assert!(
+                        format!("{err_op:#}").contains(expect_err),
+                        "run_set_op {label} {phase} {kind} unexpected err: {err_op:#}"
+                    );
+                    assert!(
+                        !out_op.exists(),
+                        "run_set_op wrote output despite {label} {phase} {kind}"
+                    );
+
+                    // Same check for export_matrix (leaves zero output or .part files).
+                    fs::write(&target, raw).unwrap();
+                    let out_dir = dir.path().join(format!("mat_out_{label}_{phase}_{kind}"));
+                    let t_mut = target.clone();
+                    let err_mat = {
+                        let mut fired = false;
+                        let mutate = move || {
+                            if !fired {
+                                fired = true;
+                                if kind == "slot" {
+                                    xor_byte_in_place(&t_mut, slot_off, 0x01);
+                                } else {
+                                    append_byte_in_place(&t_mut, 0x00);
+                                }
+                            }
+                        };
+                        if is_decode {
+                            let _g = set_after_ops_decode_hook(mutate);
+                            export_matrix(
+                                &[target.clone(), peer],
+                                &out_dir,
+                                &MatrixExportConfig::default(),
+                            )
+                            .unwrap_err()
+                        } else {
+                            let _g = set_after_ops_open_hook(mutate);
+                            export_matrix(
+                                &[target.clone(), peer],
+                                &out_dir,
+                                &MatrixExportConfig::default(),
+                            )
+                            .unwrap_err()
+                        }
+                    };
+                    assert!(
+                        format!("{err_mat:#}").contains(expect_err),
+                        "export_matrix {label} {phase} {kind} unexpected err: {err_mat:#}"
+                    );
+                    for fname in [
+                        "missing_mask.tsv",
+                        "missing_mask.tsv.part",
+                        "features.tsv",
+                        "features.tsv.part",
+                        "matrix.tsv",
+                        "matrix.tsv.part",
+                        "manifest.json",
+                        "manifest.json.part",
+                    ] {
+                        assert!(
+                            !out_dir.join(fname).exists(),
+                            "export_matrix left behind {fname} after {label} {phase} {kind}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

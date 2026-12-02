@@ -1385,3 +1385,398 @@ fn rehashed_ktab_forged_saturated_counts_rejected_by_dosage_and_panel_build() {
         "build_training_fold_core_panel did not reject forged saturated_counts: {err_build:#}"
     );
 }
+
+#[test]
+fn rehashed_ktab_forged_max_count_zero_sat_rejected_by_dosage_and_matrix_export() {
+    use ring::digest::{Context as Sha256Context, SHA256};
+
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let core = gen_distinct_kmers_u64(22104, k, 6);
+    let panel = CorePanel::new(
+        k,
+        InputType::Reads,
+        Some("fold-m3".to_string()),
+        core.clone(),
+    )
+    .unwrap();
+    let panel_path = dir.path().join("panel_m3.json");
+    fs::write(&panel_path, serde_json::to_vec_pretty(&panel).unwrap()).unwrap();
+
+    // Build a valid .ktab with saturated_counts == 0 and all counts == 20.
+    let items: Vec<(String, u32)> = core.iter().map(|s| (s.clone(), 20)).collect();
+    let forged_path = dir.path().join("forged_max_zero_sat.ktab");
+    write_ktab_u64(&forged_path, "sample", k, InputModality::Reads, &items);
+
+    // Patch max_count_observed [20..24] from 20 -> 99_999 while saturated_counts stays 0, then rehash [48..80].
+    let mut raw = fs::read(&forged_path).unwrap();
+    assert_eq!(u64::from_le_bytes(raw[32..40].try_into().unwrap()), 0);
+    raw[20..24].copy_from_slice(&99_999u32.to_le_bytes());
+    let mut sha = Sha256Context::new(&SHA256);
+    sha.update(&raw[0..48]);
+    sha.update(&raw[80..]);
+    raw[48..80].copy_from_slice(sha.finish().as_ref());
+    fs::write(&forged_path, &raw).unwrap();
+
+    // 1) API and CLI `grm kcount dosage` reject forged max_count_observed even when saturated_counts == 0.
+    let err_api = extract_sample_dosage(&forged_path, &panel, None, None, &DosageConfig::default())
+        .unwrap_err();
+    assert!(
+        format!("{err_api:#}").contains("max_count_observed"),
+        "extract_sample_dosage did not reject forged max_count_observed: {err_api:#}"
+    );
+
+    let dosage_out = dir.path().join("dosage_never.json");
+    let res_cli_dosage = grm_bin()
+        .args([
+            "kcount",
+            "dosage",
+            "--table",
+            forged_path.to_str().unwrap(),
+            "--core-panel",
+            panel_path.to_str().unwrap(),
+            "--out",
+            dosage_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!res_cli_dosage.status.success());
+    assert!(
+        String::from_utf8_lossy(&res_cli_dosage.stderr).contains("max_count_observed"),
+        "CLI dosage unexpected stderr: {}",
+        String::from_utf8_lossy(&res_cli_dosage.stderr)
+    );
+    assert!(!dosage_out.exists());
+
+    // 2) API and CLI `grm kcount matrix-export --mode dosage` reject forged max_count_observed.
+    let mat_api_dir = dir.path().join("mat_api_forged_max");
+    let err_mat = export_matrix(
+        std::slice::from_ref(&forged_path),
+        &mat_api_dir,
+        &MatrixExportConfig {
+            mode: MatrixMode::Dosage,
+            layout: MatrixLayout::Sparse,
+            core_panel: Some(panel.clone()),
+            dosage: DosageConfig::default(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err_mat:#}").contains("max_count_observed"),
+        "export_matrix --mode dosage did not reject forged max_count_observed: {err_mat:#}"
+    );
+    assert!(!mat_api_dir.exists());
+
+    let mat_cli_dir = dir.path().join("mat_cli_forged_max");
+    let res_cli_mat = grm_bin()
+        .args([
+            "kcount",
+            "matrix-export",
+            "--input",
+            forged_path.to_str().unwrap(),
+            "--out-dir",
+            mat_cli_dir.to_str().unwrap(),
+            "--mode",
+            "dosage",
+            "--core-panel",
+            panel_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!res_cli_mat.status.success());
+    assert!(
+        String::from_utf8_lossy(&res_cli_mat.stderr).contains("max_count_observed"),
+        "CLI matrix-export dosage unexpected stderr: {}",
+        String::from_utf8_lossy(&res_cli_mat.stderr)
+    );
+    assert!(!mat_cli_dir.exists());
+
+    // 3) Rehashed .ktab with forged min_count > decoded minimum count (min_count=25, counts=[20, 30..])
+    //    is also rejected by both extract_sample_dosage and export_matrix --mode dosage.
+    let items_min: Vec<(String, u32)> = core
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.clone(), if i == 0 { 20 } else { 30 }))
+        .collect();
+    let forged_min_path = dir.path().join("forged_min_dosage.ktab");
+    write_ktab_u64(
+        &forged_min_path,
+        "sample",
+        k,
+        InputModality::Reads,
+        &items_min,
+    );
+    let mut raw_min = fs::read(&forged_min_path).unwrap();
+    raw_min[16..20].copy_from_slice(&25u32.to_le_bytes());
+    let mut sha = Sha256Context::new(&SHA256);
+    sha.update(&raw_min[0..48]);
+    sha.update(&raw_min[80..]);
+    raw_min[48..80].copy_from_slice(sha.finish().as_ref());
+    fs::write(&forged_min_path, &raw_min).unwrap();
+
+    let err_min_d = extract_sample_dosage(
+        &forged_min_path,
+        &panel,
+        None,
+        None,
+        &DosageConfig::default(),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err_min_d:#}").contains("min_count"),
+        "extract_sample_dosage did not reject forged min_count: {err_min_d:#}"
+    );
+    let err_min_m = export_matrix(
+        &[forged_min_path],
+        &dir.path().join("mat_forged_min"),
+        &MatrixExportConfig {
+            mode: MatrixMode::Dosage,
+            layout: MatrixLayout::Sparse,
+            core_panel: Some(panel),
+            dosage: DosageConfig::default(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err_min_m:#}").contains("min_count"),
+        "export_matrix --mode dosage did not reject forged min_count: {err_min_m:#}"
+    );
+}
+
+#[test]
+fn presence_only_reads_ktab_rejected_by_dosage_and_matrix_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let core = gen_distinct_kmers_u64(22105, k, 8);
+    let panel_reads = CorePanel::new(
+        k,
+        InputType::Reads,
+        Some("fold-m4".to_string()),
+        core.clone(),
+    )
+    .unwrap();
+    let panel_reads_path = dir.path().join("panel_reads_m4.json");
+    fs::write(
+        &panel_reads_path,
+        serde_json::to_vec_pretty(&panel_reads).unwrap(),
+    )
+    .unwrap();
+
+    // All counts == 1 produces a presence-only .ktab (presence_only == true) tagged Reads.
+    let ones: Vec<(String, u32)> = core.iter().map(|s| (s.clone(), 1)).collect();
+    let reads_po = dir.path().join("reads_presence_only.ktab");
+    write_ktab_u64(&reads_po, "sample", k, InputModality::Reads, &ones);
+    assert!(
+        grm::kcount::format::KtabReader::open_verified(&reads_po)
+            .unwrap()
+            .presence_only
+    );
+
+    // 1) API and CLI `grm kcount dosage` reject presence-only Reads .ktab.
+    let err_api = extract_sample_dosage(
+        &reads_po,
+        &panel_reads,
+        None,
+        None,
+        &DosageConfig {
+            min_core_depth: 1.0,
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err_api:#}").contains("non-presence-only"),
+        "extract_sample_dosage did not reject presence-only reads .ktab: {err_api:#}"
+    );
+
+    let res_cli_d = grm_bin()
+        .args([
+            "kcount",
+            "dosage",
+            "--table",
+            reads_po.to_str().unwrap(),
+            "--core-panel",
+            panel_reads_path.to_str().unwrap(),
+            "--min-core-depth",
+            "1.0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!res_cli_d.status.success());
+    assert!(
+        String::from_utf8_lossy(&res_cli_d.stderr).contains("non-presence-only"),
+        "CLI dosage unexpected stderr: {}",
+        String::from_utf8_lossy(&res_cli_d.stderr)
+    );
+
+    // 2) API and CLI `grm kcount matrix-export --mode dosage` reject presence-only Reads .ktab.
+    let err_mat = export_matrix(
+        std::slice::from_ref(&reads_po),
+        &dir.path().join("mat_reads_po_api"),
+        &MatrixExportConfig {
+            mode: MatrixMode::Dosage,
+            layout: MatrixLayout::Sparse,
+            core_panel: Some(panel_reads),
+            dosage: DosageConfig {
+                min_core_depth: 1.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err_mat:#}").contains("non-presence-only"),
+        "export_matrix --mode dosage did not reject presence-only reads .ktab: {err_mat:#}"
+    );
+
+    let mat_cli_dir = dir.path().join("mat_reads_po_cli");
+    let res_cli_m = grm_bin()
+        .args([
+            "kcount",
+            "matrix-export",
+            "--input",
+            reads_po.to_str().unwrap(),
+            "--out-dir",
+            mat_cli_dir.to_str().unwrap(),
+            "--mode",
+            "dosage",
+            "--core-panel",
+            panel_reads_path.to_str().unwrap(),
+            "--min-core-depth",
+            "1.0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!res_cli_m.status.success());
+    assert!(
+        String::from_utf8_lossy(&res_cli_m.stderr).contains("non-presence-only"),
+        "CLI matrix-export dosage unexpected stderr: {}",
+        String::from_utf8_lossy(&res_cli_m.stderr)
+    );
+    assert!(!mat_cli_dir.exists());
+
+    // 3) Assembly presence-only .ktab remains accepted with an Assembly core panel.
+    let panel_asm = CorePanel::new(k, InputType::Assembly, None, core).unwrap();
+    let asm_po = dir.path().join("asm_presence_only.ktab");
+    write_ktab_u64(&asm_po, "sample", k, InputModality::Assembly, &ones);
+    let rep_asm = extract_sample_dosage(
+        &asm_po,
+        &panel_asm,
+        None,
+        None,
+        &DosageConfig {
+            min_core_depth: 1.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep_asm.dosage_status, DosageStatus::Ok);
+    assert!((rep_asm.d_core - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn cli_dosage_rejects_unsorted_and_non_canonical_core_panel() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let core = gen_distinct_kmers_u64(22106, k, 6);
+    let panel = CorePanel::new(
+        k,
+        InputType::Reads,
+        Some("fold-f2".to_string()),
+        core.clone(),
+    )
+    .unwrap();
+    let items: Vec<(String, u32)> = core.iter().map(|s| (s.clone(), 20)).collect();
+    let tab_path = dir.path().join("sample_f2.ktab");
+    write_ktab_u64(&tab_path, "sample", k, InputModality::Reads, &items);
+
+    // 1) Unsorted kmers with matching canonical panel_sha256.
+    let mut unsorted = panel.clone();
+    unsorted.kmers.reverse();
+    let unsorted_path = dir.path().join("unsorted_panel.json");
+    fs::write(
+        &unsorted_path,
+        serde_json::to_vec_pretty(&unsorted).unwrap(),
+    )
+    .unwrap();
+
+    // 2) Reverse-complemented (non-canonical) k-mer with matching canonical panel_sha256.
+    let revcomp = |s: &str| -> String {
+        s.bytes()
+            .rev()
+            .map(|b| match b {
+                b'A' => 'T',
+                b'C' => 'G',
+                b'G' => 'C',
+                b'T' => 'A',
+                _ => unreachable!(),
+            })
+            .collect()
+    };
+    let mut non_canon = panel;
+    let target_idx = non_canon
+        .kmers
+        .iter()
+        .position(|s| revcomp(s) != *s)
+        .unwrap();
+    non_canon.kmers[target_idx] = revcomp(&non_canon.kmers[target_idx]);
+    let non_canon_path = dir.path().join("non_canon_panel.json");
+    fs::write(
+        &non_canon_path,
+        serde_json::to_vec_pretty(&non_canon).unwrap(),
+    )
+    .unwrap();
+
+    for (label, bad_panel_path) in [("unsorted", &unsorted_path), ("non_canon", &non_canon_path)] {
+        let res_d = grm_bin()
+            .args([
+                "kcount",
+                "dosage",
+                "--table",
+                tab_path.to_str().unwrap(),
+                "--core-panel",
+                bad_panel_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !res_d.status.success(),
+            "CLI dosage accepted {label} core panel"
+        );
+        assert!(
+            String::from_utf8_lossy(&res_d.stderr).contains("canonical sorted order"),
+            "CLI dosage ({label}) unexpected stderr: {}",
+            String::from_utf8_lossy(&res_d.stderr)
+        );
+
+        let mat_dir = dir.path().join(format!("mat_{label}"));
+        let res_m = grm_bin()
+            .args([
+                "kcount",
+                "matrix-export",
+                "--input",
+                tab_path.to_str().unwrap(),
+                "--out-dir",
+                mat_dir.to_str().unwrap(),
+                "--mode",
+                "dosage",
+                "--core-panel",
+                bad_panel_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !res_m.status.success(),
+            "CLI matrix-export accepted {label} core panel"
+        );
+        assert!(
+            String::from_utf8_lossy(&res_m.stderr).contains("canonical sorted order"),
+            "CLI matrix-export ({label}) unexpected stderr: {}",
+            String::from_utf8_lossy(&res_m.stderr)
+        );
+        assert!(!mat_dir.exists());
+    }
+}

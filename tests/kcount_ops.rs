@@ -22,6 +22,10 @@ fn grm_bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_grm"))
 }
 
+fn rep_kmer(pattern: &str, k: usize) -> String {
+    pattern.chars().cycle().take(k).collect()
+}
+
 fn sha256_file(path: &Path) -> String {
     let bytes = fs::read(path).unwrap();
     let mut ctx = Sha256Context::new(&SHA256);
@@ -100,11 +104,18 @@ fn set_ops_exact_counts_and_saturation_for_u64_and_u128() {
     // --- k = 21 (u64 path), mixing .ktab, .kset v1, and .grk across 2 and 3 tables ---
     let k21 = 21;
     let sp21 = KmerSpace64::new(k21);
-    let a = "AAAAAAAAAAAAAAAAAAAAA";
-    let b = "CCCCCCCCCCCCCCCCCCCCC";
-    let c = "ACGTACGTACGTACGTACGTA";
-    let d = "TGCATGCATGCATGCATGCAT";
-    let e = "GCTAGCTAGCTAGCTAGCTAG";
+    let a_s = rep_kmer("A", k21);
+    let b_s = rep_kmer("C", k21);
+    let c_s = rep_kmer("ACGT", k21);
+    let d_s = rep_kmer("TGCA", k21);
+    let e_s = rep_kmer("GCTA", k21);
+    let (a, b, c, d, e) = (
+        a_s.as_str(),
+        b_s.as_str(),
+        c_s.as_str(),
+        d_s.as_str(),
+        e_s.as_str(),
+    );
 
     let t1 = dir.path().join("t1.ktab");
     let t2 = dir.path().join("t2.ktab");
@@ -300,10 +311,11 @@ fn set_ops_exact_counts_and_saturation_for_u64_and_u128() {
     // --- k = 45 (u128 path), mixing .ktab and .grk across 2 and 3 tables ---
     let k45 = 45;
     let sp45 = KmerSpace128::new(k45);
-    let w1 = "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTA";
-    let w2 = "TGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCAT";
-    let w3 = "GGATCCGGATCCGGATCCGGATCCGGATCCGGATCCGGATCCGGA";
-    let w4 = "AATTCCAATTCCAATTCCAATTCCAATTCCAATTCCAATTCCAAT";
+    let w1_s = rep_kmer("ACGT", k45);
+    let w2_s = rep_kmer("TGCA", k45);
+    let w3_s = rep_kmer("GGATCC", k45);
+    let w4_s = rep_kmer("AATTCC", k45);
+    let (w1, w2, w3, w4) = (w1_s.as_str(), w2_s.as_str(), w3_s.as_str(), w4_s.as_str());
     let key45 = |s: &str| sp45.mix(sp45.canonical(s).unwrap());
 
     let wt1 = dir.path().join("w1.ktab");
@@ -396,19 +408,21 @@ fn unequal_k_rejected_across_all_ops_and_matrix_export() {
     let dir = tempfile::tempdir().unwrap();
     let k21_path = dir.path().join("k21.ktab");
     let k31_path = dir.path().join("k31.ktab");
+    let s21 = rep_kmer("ACGT", 21);
+    let s31 = rep_kmer("ACGT", 31);
     build_ktab_u64(
         &k21_path,
         "sample",
         21,
         InputModality::Assembly,
-        &[("ACGTACGTACGTACGTACGTA", 2)],
+        &[(s21.as_str(), 2)],
     );
     build_ktab_u64(
         &k31_path,
         "sample",
         31,
         InputModality::Assembly,
-        &[("ACGTACGTACGTACGTACGTACGTACGTACG", 2)],
+        &[(s31.as_str(), 2)],
     );
 
     let pair = vec![k21_path, k31_path];
@@ -444,10 +458,11 @@ fn matrix_export_exact_cells_sparse_and_dense_prevalence_and_cap() {
     let dir = tempfile::tempdir().unwrap();
     let k = 21;
     let sp = KmerSpace64::new(k);
-    let k1 = "AAAAAAAAAAAAAAAAAAAAA"; // support 1: [5, 0, 0]
-    let k2 = "CCCCCCCCCCCCCCCCCCCCC"; // support 2: [2, 8, 0]
-    let k3 = "ACGTACGTACGTACGTACGTA"; // support 3: [4, 1, 9]
-    let k4 = "TGCATGCATGCATGCATGCAT"; // support 2: [0, 3, 6]
+    let k1_s = rep_kmer("A", k); // support 1: [5, 0, 0]
+    let k2_s = rep_kmer("C", k); // support 2: [2, 8, 0]
+    let k3_s = rep_kmer("ACGT", k); // support 3: [4, 1, 9]
+    let k4_s = rep_kmer("TGCA", k); // support 2: [0, 3, 6]
+    let (k1, k2, k3, k4) = (k1_s.as_str(), k2_s.as_str(), k3_s.as_str(), k4_s.as_str());
 
     let t0 = dir.path().join("secret_genome_alpha.ktab");
     let t1 = dir.path().join("secret_genome_beta.ktab");
@@ -710,9 +725,10 @@ fn matrix_export_exact_cells_sparse_and_dense_prevalence_and_cap() {
 fn cli_op_and_matrix_export_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
     let k = 21;
-    let k1 = "AAAAAAAAAAAAAAAAAAAAA";
-    let k2 = "CCCCCCCCCCCCCCCCCCCCC";
-    let k3 = "ACGTACGTACGTACGTACGTA";
+    let k1_s = rep_kmer("A", k);
+    let k2_s = rep_kmer("C", k);
+    let k3_s = rep_kmer("ACGT", k);
+    let (k1, k2, k3) = (k1_s.as_str(), k2_s.as_str(), k3_s.as_str());
 
     let secret_a = "private_isolate_path_11111";
     let secret_b = "private_isolate_path_22222";
@@ -924,8 +940,9 @@ fn cli_op_and_matrix_export_end_to_end() {
 fn cli_matrix_export_4097_preopen_cap_atomicity_and_ktab_header_checks() {
     let dir = tempfile::tempdir().unwrap();
     let k = 21;
-    let k1 = "AAAAAAAAAAAAAAAAAAAAA";
-    let k2 = "CCCCCCCCCCCCCCCCCCCCC";
+    let k1_s = rep_kmer("A", k);
+    let k2_s = rep_kmer("C", k);
+    let (k1, k2) = (k1_s.as_str(), k2_s.as_str());
 
     // 1) F221-F1 + F221-F2: CLI matrix-export --mode dosage with 4,097 nonexistent
     //    inputs AND a nonexistent --core-panel rejects via REVIEWED_COLUMNS (4096)
@@ -1059,4 +1076,310 @@ fn cli_matrix_export_4097_preopen_cap_atomicity_and_ktab_header_checks() {
             "forged ktab failure left behind {fname}"
         );
     }
+}
+
+#[test]
+fn count_zero_ktab_cli_union_and_inspect_verify() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let sp = KmerSpace64::new(k);
+    let m1 = sp.mix(sp.canonical(&rep_kmer("ACGT", k)).unwrap());
+    let m2 = sp.mix(sp.canonical(&rep_kmer("TGCA", k)).unwrap());
+    let mut keys = [m1, m2];
+    keys.sort_unstable();
+
+    let z0 = dir.path().join("z0.ktab");
+    let z1 = dir.path().join("z1.ktab");
+    let pos = dir.path().join("pos.ktab");
+    write_ktab(
+        &z0,
+        DEFAULT_SAMPLE_NAME,
+        k,
+        InputModality::Reads,
+        0,
+        0,
+        &[(keys[0], 0)],
+    )
+    .unwrap();
+    write_ktab(
+        &z1,
+        DEFAULT_SAMPLE_NAME,
+        k,
+        InputModality::Reads,
+        0,
+        0,
+        &[(keys[1], 0)],
+    )
+    .unwrap();
+    write_ktab(
+        &pos,
+        DEFAULT_SAMPLE_NAME,
+        k,
+        InputModality::Reads,
+        1,
+        0,
+        &[(keys[1], 7)],
+    )
+    .unwrap();
+
+    for (label, rhs, expect_max) in [("all_zero", &z1, 0u32), ("mixed_zero", &pos, 7u32)] {
+        let out = dir.path().join(format!("union_{label}.ktab"));
+        let res = grm_bin()
+            .args([
+                "kcount",
+                "op",
+                "union",
+                "--input",
+                z0.to_str().unwrap(),
+                "--input",
+                rhs.to_str().unwrap(),
+                "--out",
+                out.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "CLI union ({label}) failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let summary: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(summary["n_kmers_out"], 2);
+        assert_eq!(summary["max_count_out"], expect_max);
+        assert_eq!(summary["presence_only"], false);
+
+        let inspect = grm_bin()
+            .args([
+                "kcount",
+                "inspect",
+                "--input",
+                out.to_str().unwrap(),
+                "--verify",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            inspect.status.success(),
+            "CLI inspect --verify ({label}) failed: {}",
+            String::from_utf8_lossy(&inspect.stderr)
+        );
+        let rep: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
+        assert_eq!(rep["verified"], true);
+        assert_eq!(rep["n_kmers"], 2);
+        assert_eq!(rep["max_count_observed"], expect_max);
+        assert_eq!(rep["presence_only"], false);
+    }
+}
+
+#[test]
+fn cli_sample_names_reject_control_characters() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let k1 = rep_kmer("A", k);
+    let t0 = dir.path().join("t0.ktab");
+    build_ktab_u64(&t0, "sample", k, InputModality::Reads, &[(k1.as_str(), 5)]);
+
+    for (label, bad_name) in [
+        ("bel", "s\x07one"),
+        ("esc", "s\x1bone"),
+        ("del", "s\x7fone"),
+        ("c1_nel", "s\u{0085}one"),
+        ("tab", "s\tone"),
+    ] {
+        let out_dir = dir.path().join(format!("ctrl_{label}"));
+        let res = grm_bin()
+            .args([
+                "kcount",
+                "matrix-export",
+                "--input",
+                t0.to_str().unwrap(),
+                "--out-dir",
+                out_dir.to_str().unwrap(),
+                "--sample-names",
+                bad_name,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !res.status.success(),
+            "CLI matrix-export accepted control character ({label})"
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("control characters"),
+            "CLI control character ({label}) unexpected stderr: {stderr}"
+        );
+        assert!(
+            !out_dir.exists(),
+            "CLI control character ({label}) created output dir"
+        );
+    }
+}
+
+#[test]
+fn rehashed_ktab_forged_max_count_zero_sat_rejected_by_op_and_matrix_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let k1 = rep_kmer("A", k);
+    let k2 = rep_kmer("C", k);
+
+    let good = dir.path().join("good.ktab");
+    build_ktab_u64(
+        &good,
+        "sample",
+        k,
+        InputModality::Reads,
+        &[(k1.as_str(), 5)],
+    );
+
+    // Valid .ktab with saturated_counts == 0 and actual counts [5, 20].
+    let forged_max = dir.path().join("forged_max_zero_sat.ktab");
+    build_ktab_u64(
+        &forged_max,
+        "sample",
+        k,
+        InputModality::Reads,
+        &[(k1.as_str(), 5), (k2.as_str(), 20)],
+    );
+    let mut raw = fs::read(&forged_max).unwrap();
+    assert_eq!(u64::from_le_bytes(raw[32..40].try_into().unwrap()), 0);
+    // Forge max_count_observed [20..24] from 20 -> 99_999 while saturated_counts stays 0, then rehash [48..80].
+    raw[20..24].copy_from_slice(&99_999u32.to_le_bytes());
+    let mut sha = Sha256Context::new(&SHA256);
+    sha.update(&raw[0..48]);
+    sha.update(&raw[80..]);
+    raw[48..80].copy_from_slice(sha.finish().as_ref());
+    fs::write(&forged_max, &raw).unwrap();
+
+    // Header SHA-256 itself is valid on open.
+    let opened = KtabReader::open_verified(&forged_max).unwrap();
+    assert_eq!(opened.saturated_counts, 0);
+    assert_eq!(opened.max_count_observed, 99_999);
+
+    // 1) API and CLI `grm kcount op union` must reject forged max_count_observed.
+    let op_out = dir.path().join("forged_max_union.ktab");
+    let err_op = run_set_op(
+        SetOp::Union,
+        &[good.clone(), forged_max.clone()],
+        &op_out,
+        &SetOpConfig::default(),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err_op:#}").contains("max_count_observed"),
+        "run_set_op did not reject forged max_count_observed: {err_op:#}"
+    );
+    assert!(!op_out.exists());
+
+    let cli_op = grm_bin()
+        .args([
+            "kcount",
+            "op",
+            "union",
+            "--input",
+            good.to_str().unwrap(),
+            "--input",
+            forged_max.to_str().unwrap(),
+            "--out",
+            op_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!cli_op.status.success());
+    assert!(
+        String::from_utf8_lossy(&cli_op.stderr).contains("max_count_observed"),
+        "CLI op union unexpected stderr: {}",
+        String::from_utf8_lossy(&cli_op.stderr)
+    );
+    assert!(!op_out.exists());
+
+    // 2) API and CLI `grm kcount matrix-export` must reject forged max_count_observed.
+    let mat_dir = dir.path().join("forged_max_mat");
+    let err_mat = export_matrix(
+        &[good.clone(), forged_max.clone()],
+        &mat_dir,
+        &MatrixExportConfig::default(),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err_mat:#}").contains("max_count_observed"),
+        "export_matrix did not reject forged max_count_observed: {err_mat:#}"
+    );
+    for fname in [
+        "missing_mask.tsv",
+        "features.tsv",
+        "matrix.tsv",
+        "manifest.json",
+    ] {
+        assert!(!mat_dir.join(fname).exists());
+    }
+
+    let cli_mat_dir = dir.path().join("forged_max_mat_cli");
+    let cli_mat = grm_bin()
+        .args([
+            "kcount",
+            "matrix-export",
+            "--input",
+            good.to_str().unwrap(),
+            "--input",
+            forged_max.to_str().unwrap(),
+            "--out-dir",
+            cli_mat_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!cli_mat.status.success());
+    assert!(
+        String::from_utf8_lossy(&cli_mat.stderr).contains("max_count_observed"),
+        "CLI matrix-export unexpected stderr: {}",
+        String::from_utf8_lossy(&cli_mat.stderr)
+    );
+    for fname in [
+        "missing_mask.tsv",
+        "features.tsv",
+        "matrix.tsv",
+        "manifest.json",
+    ] {
+        assert!(!cli_mat_dir.join(fname).exists());
+    }
+
+    // 3) Rehashed .ktab with forged min_count > decoded min count (min_count=10, counts=[5, 20])
+    //    is also rejected by both run_set_op and export_matrix.
+    let forged_min = dir.path().join("forged_min.ktab");
+    build_ktab_u64(
+        &forged_min,
+        "sample",
+        k,
+        InputModality::Reads,
+        &[(k1.as_str(), 5), (k2.as_str(), 20)],
+    );
+    let mut raw_min = fs::read(&forged_min).unwrap();
+    raw_min[16..20].copy_from_slice(&10u32.to_le_bytes());
+    let mut sha = Sha256Context::new(&SHA256);
+    sha.update(&raw_min[0..48]);
+    sha.update(&raw_min[80..]);
+    raw_min[48..80].copy_from_slice(sha.finish().as_ref());
+    fs::write(&forged_min, &raw_min).unwrap();
+
+    let err_min_op = run_set_op(
+        SetOp::Union,
+        &[good.clone(), forged_min.clone()],
+        &dir.path().join("forged_min_out.ktab"),
+        &SetOpConfig::default(),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err_min_op:#}").contains("min_count"),
+        "run_set_op did not reject forged min_count: {err_min_op:#}"
+    );
+    let err_min_mat = export_matrix(
+        &[good, forged_min],
+        &dir.path().join("forged_min_mat"),
+        &MatrixExportConfig::default(),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err_min_mat:#}").contains("min_count"),
+        "export_matrix did not reject forged min_count: {err_min_mat:#}"
+    );
 }

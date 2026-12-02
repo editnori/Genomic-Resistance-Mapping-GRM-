@@ -198,6 +198,10 @@ impl CorePanel {
             canonical.len() == self.kmers.len(),
             "core panel contains duplicate canonical k-mers"
         );
+        ensure!(
+            canonical == self.kmers,
+            "core panel kmers must be in canonical sorted order"
+        );
         let actual_sha = compute_panel_sha256(
             self.schema_version,
             self.k,
@@ -474,6 +478,8 @@ pub fn extract_sample_dosage(
         q.validate_finite()?;
     }
     let reader = KtabReader::open_verified(table_path)?;
+    #[cfg(test)]
+    run_after_dosage_open_hook();
     ensure!(
         reader.k == core_panel.k,
         "k mismatch: table has k={}, core panel has k={}",
@@ -481,6 +487,10 @@ pub fn extract_sample_dosage(
         core_panel.k
     );
     let table_modality = verify_modality_and_fold(Some(reader.modality), core_panel, cfg)?;
+    ensure!(
+        !(core_panel.input_type == InputType::Reads && reader.presence_only),
+        "reads dosage requires a counted (non-presence-only) .ktab table"
+    );
     if let Some(tp) = targets {
         ensure!(
             tp.k == reader.k,
@@ -490,12 +500,10 @@ pub fn extract_sample_dosage(
         );
     }
 
-    if reader.saturated_counts > 0 {
-        if reader.k <= MAX_K_U64 {
-            verify_ktab_saturated_and_max::<u64>(&reader)?;
-        } else {
-            verify_ktab_saturated_and_max::<u128>(&reader)?;
-        }
+    if reader.k <= MAX_K_U64 {
+        verify_ktab_saturated_and_max::<u64>(&reader)?;
+    } else {
+        verify_ktab_saturated_and_max::<u128>(&reader)?;
     }
 
     let PanelLookup {
@@ -506,6 +514,7 @@ pub fn extract_sample_dosage(
     } else {
         lookup_panel_counts::<u128>(&reader, core_panel, targets)?
     };
+    reader.verify_digest_slot_and_len()?;
 
     let detected_core: Vec<u32> = core_counts
         .iter()
@@ -627,13 +636,15 @@ pub fn evaluate_table_core_coverage(
         core_panel.k
     );
     verify_modality_and_fold(Some(tab.modality), core_panel, cfg)?;
+    ensure!(
+        !(core_panel.input_type == InputType::Reads && tab.presence_only),
+        "reads dosage requires a counted (non-presence-only) .ktab table"
+    );
 
-    if tab.saturated_counts > 0 {
-        if tab.k <= MAX_K_U64 {
-            verify_ktab_saturated_and_max::<u64>(tab)?;
-        } else {
-            verify_ktab_saturated_and_max::<u128>(tab)?;
-        }
+    if tab.k <= MAX_K_U64 {
+        verify_ktab_saturated_and_max::<u64>(tab)?;
+    } else {
+        verify_ktab_saturated_and_max::<u128>(tab)?;
     }
 
     let counts = if tab.k <= MAX_K_U64 {
@@ -641,6 +652,7 @@ pub fn evaluate_table_core_coverage(
     } else {
         lookup_core_counts::<u128>(tab, core_panel)?
     };
+    tab.verify_digest_slot_and_len()?;
     let detected: Vec<u32> = counts
         .iter()
         .copied()
@@ -662,18 +674,31 @@ fn verify_ktab_saturated_and_max<K: KmerKey>(reader: &KtabReader) -> Result<()> 
     let mut cbuf = Vec::new();
     let mut keys: Vec<K> = Vec::new();
     let mut counts: Vec<u32> = Vec::new();
+    let mut observed_min = u32::MAX;
     let mut observed_max = 0u32;
     let mut at_cap = 0u64;
     for b in 0..BUCKETS {
         keys.clear();
         counts.clear();
         reader.read_bucket(b, &mut kbuf, &mut cbuf, &mut keys, &mut counts)?;
+        if let Some(&mn) = counts.iter().min() {
+            observed_min = observed_min.min(mn);
+        }
         if let Some(&m) = counts.iter().max() {
             observed_max = observed_max.max(m);
         }
         at_cap = at_cap
             .checked_add(counts.iter().filter(|&&c| c == MAX_COUNT).count() as u64)
             .context("saturated_counts overflow")?;
+    }
+    #[cfg(test)]
+    run_after_verify_decode_hook();
+    if reader.n_kmers > 0 {
+        ensure!(
+            reader.min_count <= observed_min,
+            "ktab header min_count ({}) exceeds decoded minimum count ({observed_min})",
+            reader.min_count
+        );
     }
     ensure!(
         observed_max == reader.max_count_observed,
@@ -685,6 +710,7 @@ fn verify_ktab_saturated_and_max<K: KmerKey>(reader: &KtabReader) -> Result<()> 
         "ktab header saturated_counts ({}) exceeds decoded counts at u32::MAX ({at_cap})",
         reader.saturated_counts
     );
+    reader.verify_digest_slot_and_len()?;
     Ok(())
 }
 
@@ -754,6 +780,9 @@ fn lookup_panel_counts<K: KmerKey>(
             }
         }
     }
+    #[cfg(test)]
+    run_after_lookup_decode_hook();
+    reader.verify_digest_slot_and_len()?;
 
     let core_counts: Vec<u32> = core_keys
         .into_iter()
@@ -811,6 +840,9 @@ fn lookup_core_counts<K: KmerKey>(reader: &KtabReader, core_panel: &CorePanel) -
             }
         }
     }
+    #[cfg(test)]
+    run_after_lookup_decode_hook();
+    reader.verify_digest_slot_and_len()?;
     Ok(core_keys
         .into_iter()
         .map(|key| *found.get(&key.to_u128()).unwrap_or(&0))
@@ -870,6 +902,7 @@ fn table_median_count<K: KmerKey>(reader: &AnyTableReader, input_type: InputType
             input_type != InputType::Reads,
             "reads training table is empty and has no solid k-mers (count >= 2) for depth estimation"
         );
+        reader.verify_digest_slot_and_len()?;
         return Ok(0.0);
     }
     match reader {
@@ -879,6 +912,7 @@ fn table_median_count<K: KmerKey>(reader: &AnyTableReader, input_type: InputType
                 "reads core-panel construction requires counted .ktab tables (got {})",
                 reader.format().magic_label()
             );
+            reader.verify_digest_slot_and_len()?;
             return Ok(1.0);
         }
         AnyTableReader::Tab(t) if t.presence_only => {
@@ -886,6 +920,7 @@ fn table_median_count<K: KmerKey>(reader: &AnyTableReader, input_type: InputType
                 input_type != InputType::Reads,
                 "reads core-panel construction requires counted .ktab tables, not presence-only .ktab"
             );
+            reader.verify_digest_slot_and_len()?;
             return Ok(1.0);
         }
         AnyTableReader::Tab(_) => {}
@@ -896,6 +931,7 @@ fn table_median_count<K: KmerKey>(reader: &AnyTableReader, input_type: InputType
     };
     let mut hist: BTreeMap<u32, u64> = BTreeMap::new();
     let mut hist_total = 0u64;
+    let mut observed_min = u32::MAX;
     let mut observed_max = 0u32;
     let mut at_cap = 0u64;
     let mut kbuf = Vec::new();
@@ -907,6 +943,9 @@ fn table_median_count<K: KmerKey>(reader: &AnyTableReader, input_type: InputType
         counts.clear();
         reader.read_bucket(b, &mut kbuf, &mut cbuf, &mut keys, &mut counts)?;
         for &c in &counts {
+            if c < observed_min {
+                observed_min = c;
+            }
             if c > observed_max {
                 observed_max = c;
             }
@@ -921,7 +960,16 @@ fn table_median_count<K: KmerKey>(reader: &AnyTableReader, input_type: InputType
             }
         }
     }
+    #[cfg(test)]
+    run_after_median_decode_hook();
     if let AnyTableReader::Tab(t) = reader {
+        if t.n_kmers > 0 {
+            ensure!(
+                t.min_count <= observed_min,
+                "ktab header min_count ({}) exceeds decoded minimum count ({observed_min})",
+                t.min_count
+            );
+        }
         ensure!(
             observed_max == t.max_count_observed,
             "ktab header max_count_observed ({}) != decoded max ({observed_max})",
@@ -933,9 +981,11 @@ fn table_median_count<K: KmerKey>(reader: &AnyTableReader, input_type: InputType
             t.saturated_counts
         );
     }
+    reader.verify_digest_slot_and_len()?;
     ensure!(
         hist_total > 0,
-        "reads training table has no solid k-mers (count >= {min_solid}) for baseline depth estimation"
+        "{} training table has no solid k-mers (count >= {min_solid}) for baseline depth estimation",
+        input_type.as_str()
     );
     Ok(median_from_histogram(&hist, hist_total))
 }
@@ -1048,6 +1098,8 @@ pub fn build_training_fold_core_panel(
         }
         readers.push(r);
     }
+    #[cfg(test)]
+    run_after_panel_open_hook();
 
     if cfg.k <= MAX_K_U64 {
         build_panel_generic::<u64>(&readers, cfg)
@@ -1138,12 +1190,127 @@ fn build_panel_generic<K: KmerKey>(
         }
     }
 
+    #[cfg(test)]
+    run_after_panel_build_decode_hook();
+    for r in readers {
+        r.verify_digest_slot_and_len()?;
+    }
+
     CorePanel::new(cfg.k, cfg.input_type, cfg.fold_id.clone(), selected)
+}
+
+#[cfg(test)]
+type DosageHookFn = Box<dyn FnMut()>;
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_DOSAGE_OPEN_HOOK: std::cell::RefCell<Option<DosageHookFn>> =
+        std::cell::RefCell::new(None);
+    static AFTER_VERIFY_DECODE_HOOK: std::cell::RefCell<Option<DosageHookFn>> =
+        std::cell::RefCell::new(None);
+    static AFTER_LOOKUP_DECODE_HOOK: std::cell::RefCell<Option<DosageHookFn>> =
+        std::cell::RefCell::new(None);
+    static AFTER_PANEL_OPEN_HOOK: std::cell::RefCell<Option<DosageHookFn>> =
+        std::cell::RefCell::new(None);
+    static AFTER_MEDIAN_DECODE_HOOK: std::cell::RefCell<Option<DosageHookFn>> =
+        std::cell::RefCell::new(None);
+    static AFTER_PANEL_BUILD_DECODE_HOOK: std::cell::RefCell<Option<DosageHookFn>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_hook_slot(slot: &'static std::thread::LocalKey<std::cell::RefCell<Option<DosageHookFn>>>) {
+    slot.with(|cell| {
+        if let Some(f) = cell.borrow_mut().as_mut() {
+            f();
+        }
+    });
+}
+
+#[cfg(test)]
+fn run_after_dosage_open_hook() {
+    run_hook_slot(&AFTER_DOSAGE_OPEN_HOOK);
+}
+
+#[cfg(test)]
+fn run_after_verify_decode_hook() {
+    run_hook_slot(&AFTER_VERIFY_DECODE_HOOK);
+}
+
+#[cfg(test)]
+fn run_after_lookup_decode_hook() {
+    run_hook_slot(&AFTER_LOOKUP_DECODE_HOOK);
+}
+
+#[cfg(test)]
+fn run_after_panel_open_hook() {
+    run_hook_slot(&AFTER_PANEL_OPEN_HOOK);
+}
+
+#[cfg(test)]
+fn run_after_median_decode_hook() {
+    run_hook_slot(&AFTER_MEDIAN_DECODE_HOOK);
+}
+
+#[cfg(test)]
+fn run_after_panel_build_decode_hook() {
+    run_hook_slot(&AFTER_PANEL_BUILD_DECODE_HOOK);
+}
+
+#[cfg(test)]
+struct DosageHookGuard(&'static std::thread::LocalKey<std::cell::RefCell<Option<DosageHookFn>>>);
+
+#[cfg(test)]
+impl Drop for DosageHookGuard {
+    fn drop(&mut self) {
+        self.0.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn set_dosage_hook<F: FnMut() + 'static>(
+    slot: &'static std::thread::LocalKey<std::cell::RefCell<Option<DosageHookFn>>>,
+    hook: F,
+) -> DosageHookGuard {
+    slot.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(hook));
+    });
+    DosageHookGuard(slot)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kcount::format::{write_gr_kset, write_ktab};
+    use std::fs::OpenOptions;
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    fn rep_kmer(pattern: &str, k: usize) -> String {
+        pattern.chars().cycle().take(k).collect()
+    }
+
+    fn xor_byte_in_place(path: &Path, offset: u64, mask: u8) {
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let mut b = [0u8; 1];
+        f.seek(SeekFrom::Start(offset)).unwrap();
+        f.read_exact(&mut b).unwrap();
+        b[0] ^= mask;
+        f.seek(SeekFrom::Start(offset)).unwrap();
+        f.write_all(&b).unwrap();
+        f.sync_data().unwrap();
+    }
+
+    fn append_byte_in_place(path: &Path, byte: u8) {
+        let mut f = OpenOptions::new().append(true).open(path).unwrap();
+        f.write_all(&[byte]).unwrap();
+        f.sync_data().unwrap();
+    }
 
     #[test]
     fn median_u32_and_histogram_are_exact_for_even_odd_and_empty() {
@@ -1171,10 +1338,7 @@ mod tests {
             21,
             InputType::Reads,
             Some("fold-0".to_string()),
-            vec![
-                "ACGTACGTACGTACGTACGTA".to_string(),
-                "TGCATGCATGCATGCATGCAT".to_string(),
-            ],
+            vec![rep_kmer("ACGT", 21), rep_kmer("TGCA", 21)],
         )
         .unwrap();
         assert_eq!(panel.panel_sha256.len(), 64);
@@ -1222,6 +1386,309 @@ mod tests {
         assert_ne!(h_none, h_empty);
         assert_ne!(h_empty, h_fold);
         assert_ne!(h_none, h_fold);
+    }
+
+    #[test]
+    fn core_panel_rejects_unsorted_and_non_canonical_kmers() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = 21;
+        let k0 = rep_kmer("ACGT", k);
+        let k1_non_canon = rep_kmer("TGCA", k);
+        let panel = CorePanel::new(
+            k,
+            InputType::Reads,
+            Some("fold-0".to_string()),
+            vec![k0.clone(), k1_non_canon.clone()],
+        )
+        .unwrap();
+        assert_eq!(panel.kmers, vec![k0, rep_kmer("ATGC", k)]);
+
+        // Unsorted kmers with matching panel_sha256 must fail validate() and load().
+        let mut unsorted = panel.clone();
+        unsorted.kmers.reverse();
+        let err_unsorted = unsorted.validate().unwrap_err();
+        assert!(
+            format!("{err_unsorted:#}").contains("canonical sorted order"),
+            "unsorted kmers unexpected err: {err_unsorted:#}"
+        );
+        let unsorted_path = dir.path().join("unsorted.json");
+        fs::write(&unsorted_path, serde_json::to_vec(&unsorted).unwrap()).unwrap();
+        assert!(
+            format!("{:#}", CorePanel::load(&unsorted_path).unwrap_err())
+                .contains("canonical sorted order")
+        );
+
+        // Reverse-complemented (non-canonical) k-mer with matching panel_sha256 must fail.
+        let mut non_canon = panel.clone();
+        non_canon.kmers[1] = k1_non_canon;
+        let err_nc = non_canon.validate().unwrap_err();
+        assert!(
+            format!("{err_nc:#}").contains("canonical sorted order"),
+            "non-canonical kmers unexpected err: {err_nc:#}"
+        );
+        let nc_path = dir.path().join("non_canon.json");
+        fs::write(&nc_path, serde_json::to_vec(&non_canon).unwrap()).unwrap();
+        assert!(
+            format!("{:#}", CorePanel::load(&nc_path).unwrap_err())
+                .contains("canonical sorted order")
+        );
+    }
+
+    #[test]
+    fn panel_sha256_fold_id_domain_separation_and_golden_vectors() {
+        let k0 = rep_kmer("ACGT", 21);
+        let k1 = rep_kmer("ATGC", 21);
+        let kmers = vec![k0.clone(), k1.clone()];
+
+        // Kills M221-07: fold_id=some:{len}: framing separates fold_id from the kmer list.
+        let h_some_k0 = compute_panel_sha256(
+            1,
+            21,
+            InputType::Reads,
+            Some(&k0),
+            std::slice::from_ref(&k1),
+        );
+        let h_none_both = compute_panel_sha256(1, 21, InputType::Reads, None, &kmers);
+        assert_ne!(h_some_k0, h_none_both);
+
+        // Length prefix also separates embedded newlines in fold_id from subsequent k-mers.
+        let injected = format!("fold-0\n{k0}");
+        let h_injected = compute_panel_sha256(
+            1,
+            21,
+            InputType::Reads,
+            Some(&injected),
+            std::slice::from_ref(&k1),
+        );
+        let h_clean = compute_panel_sha256(1, 21, InputType::Reads, Some("fold-0"), &kmers);
+        assert_ne!(h_injected, h_clean);
+
+        // Pinned independent SHA-256 golden vectors for Some("fold-0") vs None.
+        assert_eq!(
+            h_clean,
+            "6ed11b1861de29a7d13eac3ad21f3a5a2b8875a551e749fca2ad90694439b729"
+        );
+        assert_eq!(
+            h_none_both,
+            "86435a47c5b3d9246ec185e761490a52b9cca55e75029a17b6761d4f5aaf2f14"
+        );
+    }
+
+    #[test]
+    fn assembly_count_zero_training_table_reports_assembly_input_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = 21;
+        let sp = KmerSpace64::new(k);
+        let key = sp.mix(sp.canonical(&rep_kmer("ACGT", k)).unwrap());
+        let p = dir.path().join("asm_zero.ktab");
+        write_ktab(
+            &p,
+            DEFAULT_SAMPLE_NAME,
+            k,
+            InputModality::Assembly,
+            0,
+            0,
+            &[(key, 0)],
+        )
+        .unwrap();
+
+        let err = build_training_fold_core_panel(
+            &[p],
+            &CorePanelBuildConfig {
+                k,
+                input_type: InputType::Assembly,
+                min_prevalence: 1.0,
+                max_copy_factor: 1.5,
+                max_kmers: 10,
+                fold_id: None,
+            },
+        )
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("assembly training table has no solid k-mers"),
+            "expected assembly input_type in error message, got: {msg}"
+        );
+        assert!(
+            !msg.contains("reads training table"),
+            "error message hardcoded reads for assembly input: {msg}"
+        );
+    }
+
+    #[test]
+    fn post_open_and_post_decode_toctou_rejected_across_dosage_and_panel_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = 21;
+        let sp = KmerSpace64::new(k);
+        let s0 = rep_kmer("ACGT", k);
+        let s1 = rep_kmer("ATGC", k);
+        let k0 = sp.mix(sp.canonical(&s0).unwrap());
+        let k1 = sp.mix(sp.canonical(&s1).unwrap());
+        let mut keys = vec![k0, k1];
+        keys.sort_unstable();
+
+        let panel_reads = CorePanel::new(
+            k,
+            InputType::Reads,
+            Some("fold-0".to_string()),
+            vec![s0.clone(), s1.clone()],
+        )
+        .unwrap();
+
+        let ktab_base = dir.path().join("base_reads.ktab");
+        write_ktab(
+            &ktab_base,
+            "sample",
+            k,
+            InputModality::Reads,
+            1,
+            0,
+            &[(keys[0], 20), (keys[1], 22)],
+        )
+        .unwrap();
+        let ktab_raw = fs::read(&ktab_base).unwrap();
+
+        let grk_base = dir.path().join("base_asm.grk");
+        write_gr_kset(&grk_base, "sample", k, InputModality::Assembly, &keys).unwrap();
+        let grk_raw = fs::read(&grk_base).unwrap();
+
+        // 1) extract_sample_dosage: post-open, post-verify-decode, and post-lookup-decode
+        //    mutations (both digest slot and trailing-byte append) must all fail.
+        for (phase, slot) in [
+            ("open", &AFTER_DOSAGE_OPEN_HOOK),
+            ("verify_decode", &AFTER_VERIFY_DECODE_HOOK),
+            ("lookup_decode", &AFTER_LOOKUP_DECODE_HOOK),
+        ] {
+            for (kind, expect_err) in [("slot", "digest slot"), ("append", "file length changed")] {
+                let p = dir.path().join(format!("dosage_{phase}_{kind}.ktab"));
+                fs::write(&p, &ktab_raw).unwrap();
+                let p_mut = p.clone();
+                let mut fired = false;
+                let _g = set_dosage_hook(slot, move || {
+                    if !fired {
+                        fired = true;
+                        if kind == "slot" {
+                            xor_byte_in_place(&p_mut, 48, 0x01);
+                        } else {
+                            append_byte_in_place(&p_mut, 0x00);
+                        }
+                    }
+                });
+                let err =
+                    extract_sample_dosage(&p, &panel_reads, None, None, &DosageConfig::default())
+                        .unwrap_err();
+                assert!(
+                    format!("{err:#}").contains(expect_err),
+                    "extract_sample_dosage {phase} {kind} unexpected err: {err:#}"
+                );
+            }
+        }
+
+        // 2) evaluate_table_core_coverage: post-verify-decode and post-lookup-decode mutations fail.
+        for (phase, slot) in [
+            ("verify_decode", &AFTER_VERIFY_DECODE_HOOK),
+            ("lookup_decode", &AFTER_LOOKUP_DECODE_HOOK),
+        ] {
+            for (kind, expect_err) in [("slot", "digest slot"), ("append", "file length changed")] {
+                let p = dir.path().join(format!("cov_{phase}_{kind}.ktab"));
+                fs::write(&p, &ktab_raw).unwrap();
+                let reader = AnyTableReader::open(&p).unwrap();
+                let p_mut = p.clone();
+                let mut fired = false;
+                let _g = set_dosage_hook(slot, move || {
+                    if !fired {
+                        fired = true;
+                        if kind == "slot" {
+                            xor_byte_in_place(&p_mut, 48, 0x01);
+                        } else {
+                            append_byte_in_place(&p_mut, 0x00);
+                        }
+                    }
+                });
+                let err =
+                    evaluate_table_core_coverage(&reader, &panel_reads, &DosageConfig::default())
+                        .unwrap_err();
+                assert!(
+                    format!("{err:#}").contains(expect_err),
+                    "evaluate_table_core_coverage {phase} {kind} unexpected err: {err:#}"
+                );
+            }
+        }
+
+        // 3) build_training_fold_core_panel (counted Reads .ktab): post-open, post-median-decode,
+        //    and post-panel-build-decode mutations fail.
+        let reads_cfg = CorePanelBuildConfig {
+            k,
+            input_type: InputType::Reads,
+            min_prevalence: 1.0,
+            max_copy_factor: 1.5,
+            max_kmers: 10,
+            fold_id: None,
+        };
+        for (phase, slot) in [
+            ("panel_open", &AFTER_PANEL_OPEN_HOOK),
+            ("median_decode", &AFTER_MEDIAN_DECODE_HOOK),
+            ("panel_build_decode", &AFTER_PANEL_BUILD_DECODE_HOOK),
+        ] {
+            for (kind, expect_err) in [("slot", "digest slot"), ("append", "file length changed")] {
+                let p = dir.path().join(format!("build_reads_{phase}_{kind}.ktab"));
+                fs::write(&p, &ktab_raw).unwrap();
+                let p_mut = p.clone();
+                let mut fired = false;
+                let _g = set_dosage_hook(slot, move || {
+                    if !fired {
+                        fired = true;
+                        if kind == "slot" {
+                            xor_byte_in_place(&p_mut, 48, 0x01);
+                        } else {
+                            append_byte_in_place(&p_mut, 0x00);
+                        }
+                    }
+                });
+                let err = build_training_fold_core_panel(&[p], &reads_cfg).unwrap_err();
+                assert!(
+                    format!("{err:#}").contains(expect_err),
+                    "build_panel reads {phase} {kind} unexpected err: {err:#}"
+                );
+            }
+        }
+
+        // 4) build_training_fold_core_panel (Assembly .grk): post-open and post-panel-build-decode
+        //    mutations fail.
+        let asm_cfg = CorePanelBuildConfig {
+            k,
+            input_type: InputType::Assembly,
+            min_prevalence: 1.0,
+            max_copy_factor: 1.5,
+            max_kmers: 10,
+            fold_id: None,
+        };
+        for (phase, slot) in [
+            ("panel_open", &AFTER_PANEL_OPEN_HOOK),
+            ("panel_build_decode", &AFTER_PANEL_BUILD_DECODE_HOOK),
+        ] {
+            for (kind, expect_err) in [("slot", "digest slot"), ("append", "file length changed")] {
+                let p = dir.path().join(format!("build_asm_{phase}_{kind}.grk"));
+                fs::write(&p, &grk_raw).unwrap();
+                let p_mut = p.clone();
+                let mut fired = false;
+                let _g = set_dosage_hook(slot, move || {
+                    if !fired {
+                        fired = true;
+                        if kind == "slot" {
+                            xor_byte_in_place(&p_mut, 40, 0x01);
+                        } else {
+                            append_byte_in_place(&p_mut, 0x00);
+                        }
+                    }
+                });
+                let err = build_training_fold_core_panel(&[p], &asm_cfg).unwrap_err();
+                assert!(
+                    format!("{err:#}").contains(expect_err),
+                    "build_panel asm grk {phase} {kind} unexpected err: {err:#}"
+                );
+            }
+        }
     }
 
     #[test]
