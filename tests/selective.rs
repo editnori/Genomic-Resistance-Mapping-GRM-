@@ -2123,7 +2123,7 @@ fn f6_tied_cap_study_split_and_margin_plus_distance_never_call_cap_or_overcall_t
     // 240 genomes in 16 studies of 15 (matching review study layout):
     // 12 studies in 3 test folds of 60, 2 studies (30 genomes) train-only, 2 studies (30) unused.
     // Studies only share non-cap Mash distances with adjacent studies (|s_a - s_b| <= 1),
-    // and distant studies take the cap distance 1.0 — producing a large tied block at 1.0
+    // and distant studies take the cap distance 1.0, producing a large tied block at 1.0
     // inside T_f (e.g. >= 30 of 150 genomes at cap) as well as cap genomes in E_f.
     let n = 240usize;
     let y = Bits::from_indices(n, (0..n).filter(|i| i % 3 == 0));
