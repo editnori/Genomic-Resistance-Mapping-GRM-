@@ -1446,8 +1446,8 @@ fn update_len_prefixed(ctx: &mut ring::digest::Context, bytes: &[u8]) {
 /// file, hashes the exact raw bytes with SHA-256, parses calls from the same
 /// buffer via `input_arms::read_table`, and builds the label-free program matrix.
 /// Stops, naming the file, on a missing table, a link, a carriage return
-/// with no line feed after it, a table that is not UTF-8 and a table with no
-/// row past its header.
+/// with no line feed after it and a table that is not UTF-8. A header-only
+/// table is a genome with no call, as AMRFinderPlus writes one.
 fn load_mic_program_block(
     cfg: &MicProgramConfig,
     sample_ids: &[String],
@@ -1521,11 +1521,6 @@ fn load_mic_program_block(
             String::from_utf8(raw).with_context(|| format!("read UTF-8 {}", path.display()))?;
         calls[idx] = crate::input_arms::read_table(&text, cfg.column, cfg.rows)
             .with_context(|| format!("table {}", path.display()))?;
-        anyhow::ensure!(
-            text.lines().skip(1).any(|line| !line.is_empty()),
-            "program table {} has no row past its header",
-            path.display()
-        );
     }
     let digest = ctx.finish();
     let tables_sha256: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
@@ -6563,11 +6558,12 @@ mod tests {
         }
     }
 
-    /// The loader stops, naming the file, on a link, on a table with no row
-    /// past its header and on a carriage return with no line feed after it.
-    /// Windows line ends still read. Ids and names are made up.
+    /// The loader stops, naming the file, on a link and on a carriage return
+    /// with no line feed after it. Windows line ends still read, and a
+    /// header-only table reads as a genome with no call. Ids and names are
+    /// made up.
     #[test]
-    fn load_mic_program_block_stops_on_a_link_a_header_only_table_and_a_lone_cr() {
+    fn load_mic_program_block_stops_on_a_link_and_a_lone_cr_and_reads_a_header_only_table() {
         let dir = tempfile::tempdir().unwrap();
         let tables = dir.path().join("tables");
         let ids: Vec<String> = (1..=3).map(|i| format!("rvkg-000{i}")).collect();
@@ -6590,22 +6586,21 @@ mod tests {
         assert_eq!(x.rows, 2);
         assert_eq!(rows(&x_crlf), rows(&x));
 
+        for (case, body) in [
+            ("header only", "Element symbol\tType\n"),
+            ("header, blank line", "Element symbol\tType\n\n"),
+            ("header, no line end", "Element symbol\tType"),
+        ] {
+            std::fs::write(&second, body).unwrap();
+            let (x_none, _) =
+                load_mic_program_block(&cfg, &ids, 1).unwrap_or_else(|e| panic!("{case}: {e:#}"));
+            assert!(
+                (0..x_none.rows).all(|r| !x_none.get(r, 1)),
+                "{case}: the header-only genome carries no call"
+            );
+        }
+
         for (case, body, needle) in [
-            (
-                "header only",
-                "Element symbol\tType\n",
-                "has no row past its header",
-            ),
-            (
-                "header, blank line",
-                "Element symbol\tType\n\n",
-                "has no row past its header",
-            ),
-            (
-                "header, no line end",
-                "Element symbol\tType",
-                "has no row past its header",
-            ),
             (
                 "lone CR",
                 "Element symbol\tType\rxg-101\tAMR\rxg-102\tAMR\r",
@@ -6907,9 +6902,8 @@ mod tests {
         assert!(format!("{err:#}").contains("--exp-mic-program-tables"));
         assert!(!no_prog_out.exists());
 
-        // Build AMRFinderPlus tables: Type AMR rows with synthetic symbols
-        // for carriers, and a row of another type for a genome with no AMR
-        // call, since a header-only table stops the run.
+        // Build AMRFinderPlus tables: header-only TSV for explicit absence,
+        // Type AMR rows with synthetic symbols for carriers.
         let header = "Protein id\tContig id\tStart\tStop\tStrand\tElement symbol\tElement name\tScope\tType\tSubtype\tClass\tSubclass\tMethod\tTarget length\tReference sequence length\t% Coverage of reference\t% Identity to reference\tAlignment length\tClosest reference accession\tClosest reference name\tHMM accession\tHMM description";
         let amr_row = |sym: &str, kind: &str, class: &str, sub: &str| {
             format!(
@@ -6929,13 +6923,13 @@ mod tests {
                 body.push_str(&amr_row("xg-002_v1", "AMR", "BETA-LACTAM", "CARBAPENEM"));
                 body.push('\n');
             }
-            if i % 4 == 0 || (i % 3 != 0 && i % 5 != 0) {
+            if i % 4 == 0 {
                 body.push_str(&amr_row("xg-003", "VIRULENCE", "VIRULENCE", "VIRULENCE"));
                 body.push('\n');
             }
+            // Genomes not matching any branch get header-only TSV (explicit absence).
             std::fs::write(tables_dir.join(format!("g{i}.tsv")), body).unwrap();
         }
-        let g149 = std::fs::read_to_string(tables_dir.join("g149.tsv")).unwrap();
 
         // Missing a single cohort table must fail closed without writing output.
         std::fs::remove_file(tables_dir.join("g149.tsv")).unwrap();
@@ -6965,8 +6959,8 @@ mod tests {
         // tables, so the refused run leaves it empty: no result is written.
         assert_eq!(std::fs::read_dir(&missing_out).unwrap().count(), 0);
 
-        // Restore g149.tsv, a genome with no AMR call, and run all 3 AMR arms.
-        std::fs::write(tables_dir.join("g149.tsv"), &g149).unwrap();
+        // Restore g149.tsv as header-only (explicit absence) and run all 3 AMR arms.
+        std::fs::write(tables_dir.join("g149.tsv"), format!("{header}\n")).unwrap();
         let amr_arms = [
             micplan::Arm::Aft,
             micplan::Arm::AftAmr,
@@ -7032,7 +7026,7 @@ mod tests {
         }
 
         // Changing a single raw byte in one table changes tables_sha256.
-        std::fs::write(tables_dir.join("g149.tsv"), format!("{g149}\n")).unwrap();
+        std::fs::write(tables_dir.join("g149.tsv"), format!("{header}\n\n")).unwrap();
         let out_b = dir.path().join("amr_b");
         let written_b = mic_plan_species_with_options(
             &layout,

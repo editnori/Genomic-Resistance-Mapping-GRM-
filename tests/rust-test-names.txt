@@ -120,7 +120,7 @@ src/lib.rs analysis::tests::learn_refuses_a_structure_or_matrix_not_built_from_t
 src/lib.rs analysis::tests::learn_refuses_counts_recorded_before_kset_digests
 src/lib.rs analysis::tests::learn_refuses_gene_calls_from_another_catalog_or_one_that_no_longer_loads
 src/lib.rs analysis::tests::learn_writes_reports_through_a_linked_results_or_species_directory
-src/lib.rs analysis::tests::load_mic_program_block_stops_on_a_link_a_header_only_table_and_a_lone_cr
+src/lib.rs analysis::tests::load_mic_program_block_stops_on_a_link_and_a_lone_cr_and_reads_a_header_only_table
 src/lib.rs analysis::tests::load_study_groups_skips_a_header_on_the_first_line_alone
 src/lib.rs analysis::tests::load_study_groups_stops_on_a_jsonl_row_with_no_group_and_takes_off_one_bom
 src/lib.rs analysis::tests::load_study_groups_validates_formats_gzip_duplicates_and_cohort_overlap
