@@ -1445,6 +1445,9 @@ fn update_len_prefixed(ctx: &mut ring::digest::Context, bytes: &[u8]) {
 /// Loads AMRFinderPlus per-genome tables for a cohort in a single pass per
 /// file, hashes the exact raw bytes with SHA-256, parses calls from the same
 /// buffer via `input_arms::read_table`, and builds the label-free program matrix.
+/// Stops, naming the file, on a missing table, a link, a carriage return
+/// with no line feed after it, a table that is not UTF-8 and a table with no
+/// row past its header.
 fn load_mic_program_block(
     cfg: &MicProgramConfig,
     sample_ids: &[String],
@@ -1496,13 +1499,33 @@ fn load_mic_program_block(
     for idx in order {
         let id = &sample_ids[idx];
         let path = cfg.tables.join(format!("{id}.tsv"));
+        let kind = std::fs::symlink_metadata(&path)
+            .with_context(|| format!("read {}", path.display()))?
+            .file_type();
+        anyhow::ensure!(
+            !kind.is_symlink(),
+            "program table {} is a link; give the table itself",
+            path.display()
+        );
         let raw = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        anyhow::ensure!(
+            !raw.iter()
+                .enumerate()
+                .any(|(i, &b)| b == b'\r' && raw.get(i + 1) != Some(&b'\n')),
+            "program table {} has a carriage return with no line feed after it",
+            path.display()
+        );
         update_len_prefixed(&mut ctx, id.as_bytes());
         update_len_prefixed(&mut ctx, &raw);
         let text =
             String::from_utf8(raw).with_context(|| format!("read UTF-8 {}", path.display()))?;
         calls[idx] = crate::input_arms::read_table(&text, cfg.column, cfg.rows)
             .with_context(|| format!("table {}", path.display()))?;
+        anyhow::ensure!(
+            text.lines().skip(1).any(|line| !line.is_empty()),
+            "program table {} has no row past its header",
+            path.display()
+        );
     }
     let digest = ctx.finish();
     let tables_sha256: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
@@ -6455,6 +6478,100 @@ mod tests {
         );
     }
 
+    /// Writes made-up program tables `<id>.tsv` under `dir`: the 2 columns
+    /// `input_arms::read_table` reads, then one row per `(name, type)`.
+    fn write_program_tables(dir: &std::path::Path, tables: &[(&str, &[(&str, &str)])]) {
+        std::fs::create_dir_all(dir).unwrap();
+        for (id, rows) in tables {
+            let mut body = String::from("Element symbol\tType\n");
+            for (name, kind) in *rows {
+                body.push_str(&format!("{name}\t{kind}\n"));
+            }
+            std::fs::write(dir.join(format!("{id}.tsv")), body).unwrap();
+        }
+    }
+
+    fn program_config(dir: &std::path::Path) -> MicProgramConfig {
+        MicProgramConfig {
+            tables: dir.to_path_buf(),
+            column: crate::input_arms::Column::Symbol,
+            rows: crate::input_arms::Rows::Amr,
+            catalog_version: None,
+        }
+    }
+
+    /// The loader stops, naming the file, on a link, on a table with no row
+    /// past its header and on a carriage return with no line feed after it.
+    /// Windows line ends still read. Ids and names are made up.
+    #[test]
+    fn load_mic_program_block_stops_on_a_link_a_header_only_table_and_a_lone_cr() {
+        let dir = tempfile::tempdir().unwrap();
+        let tables = dir.path().join("tables");
+        let ids: Vec<String> = (1..=3).map(|i| format!("rvkg-000{i}")).collect();
+        write_program_tables(
+            &tables,
+            &[
+                ("rvkg-0001", &[("xg-101", "AMR")]),
+                ("rvkg-0002", &[("xg-101", "AMR"), ("xg-102", "AMR")]),
+                ("rvkg-0003", &[("xg-102", "AMR")]),
+            ],
+        );
+        let cfg = program_config(&tables);
+        let (x, _) = load_mic_program_block(&cfg, &ids, 1).unwrap();
+        let second = tables.join("rvkg-0002.tsv");
+        let clean = std::fs::read_to_string(&second).unwrap();
+
+        std::fs::write(&second, clean.replace('\n', "\r\n")).unwrap();
+        let (x_crlf, _) = load_mic_program_block(&cfg, &ids, 1).unwrap();
+        let rows = |m: &BitMatrix| (0..m.rows).map(|r| m.row(r).to_vec()).collect::<Vec<_>>();
+        assert_eq!(x.rows, 2);
+        assert_eq!(rows(&x_crlf), rows(&x));
+
+        for (case, body, needle) in [
+            (
+                "header only",
+                "Element symbol\tType\n",
+                "has no row past its header",
+            ),
+            (
+                "header, blank line",
+                "Element symbol\tType\n\n",
+                "has no row past its header",
+            ),
+            (
+                "header, no line end",
+                "Element symbol\tType",
+                "has no row past its header",
+            ),
+            (
+                "lone CR",
+                "Element symbol\tType\rxg-101\tAMR\rxg-102\tAMR\r",
+                "carriage return with no line feed after it",
+            ),
+            (
+                "one lone CR",
+                "Element symbol\tType\r\nxg-101\tAMR\rxg-102\tAMR\r\n",
+                "carriage return with no line feed after it",
+            ),
+        ] {
+            std::fs::write(&second, body).unwrap();
+            let err = format!("{:#}", load_mic_program_block(&cfg, &ids, 1).unwrap_err());
+            assert!(err.contains("rvkg-0002.tsv"), "{case}: {err}");
+            assert!(err.contains(needle), "{case}: {err}");
+        }
+
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.path().join("elsewhere.tsv");
+            std::fs::write(&elsewhere, &clean).unwrap();
+            std::fs::remove_file(&second).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &second).unwrap();
+            let err = format!("{:#}", load_mic_program_block(&cfg, &ids, 1).unwrap_err());
+            assert!(err.contains("rvkg-0002.tsv"), "{err}");
+            assert!(err.contains("is a link"), "{err}");
+        }
+    }
+
     #[test]
     fn mic_plan_program_arms_pin_provenance_fail_closed_and_preserve_legacy_json() {
         let dir = tempfile::tempdir().unwrap();
@@ -6525,8 +6642,9 @@ mod tests {
         assert!(format!("{err:#}").contains("--exp-mic-program-tables"));
         assert!(!no_prog_out.exists());
 
-        // Build AMRFinderPlus tables: header-only TSV for explicit absence,
-        // Type AMR rows with synthetic symbols for carriers.
+        // Build AMRFinderPlus tables: Type AMR rows with synthetic symbols
+        // for carriers, and a row of another type for a genome with no AMR
+        // call, since a header-only table stops the run.
         let header = "Protein id\tContig id\tStart\tStop\tStrand\tElement symbol\tElement name\tScope\tType\tSubtype\tClass\tSubclass\tMethod\tTarget length\tReference sequence length\t% Coverage of reference\t% Identity to reference\tAlignment length\tClosest reference accession\tClosest reference name\tHMM accession\tHMM description";
         let amr_row = |sym: &str, kind: &str, class: &str, sub: &str| {
             format!(
@@ -6546,13 +6664,13 @@ mod tests {
                 body.push_str(&amr_row("xg-002_v1", "AMR", "BETA-LACTAM", "CARBAPENEM"));
                 body.push('\n');
             }
-            if i % 4 == 0 {
+            if i % 4 == 0 || (i % 3 != 0 && i % 5 != 0) {
                 body.push_str(&amr_row("xg-003", "VIRULENCE", "VIRULENCE", "VIRULENCE"));
                 body.push('\n');
             }
-            // Genomes not matching any branch get header-only TSV (explicit absence).
             std::fs::write(tables_dir.join(format!("g{i}.tsv")), body).unwrap();
         }
+        let g149 = std::fs::read_to_string(tables_dir.join("g149.tsv")).unwrap();
 
         // Missing a single cohort table must fail closed without writing output.
         std::fs::remove_file(tables_dir.join("g149.tsv")).unwrap();
@@ -6582,8 +6700,8 @@ mod tests {
         // tables, so the refused run leaves it empty: no result is written.
         assert_eq!(std::fs::read_dir(&missing_out).unwrap().count(), 0);
 
-        // Restore g149.tsv as header-only (explicit absence) and run all 3 AMR arms.
-        std::fs::write(tables_dir.join("g149.tsv"), format!("{header}\n")).unwrap();
+        // Restore g149.tsv, a genome with no AMR call, and run all 3 AMR arms.
+        std::fs::write(tables_dir.join("g149.tsv"), &g149).unwrap();
         let amr_arms = [
             micplan::Arm::Aft,
             micplan::Arm::AftAmr,
@@ -6649,7 +6767,7 @@ mod tests {
         }
 
         // Changing a single raw byte in one table changes tables_sha256.
-        std::fs::write(tables_dir.join("g149.tsv"), format!("{header}\n\n")).unwrap();
+        std::fs::write(tables_dir.join("g149.tsv"), format!("{g149}\n")).unwrap();
         let out_b = dir.path().join("amr_b");
         let written_b = mic_plan_species_with_options(
             &layout,
