@@ -241,7 +241,7 @@ class RunnersAndCliTests(common.GuardedTestCase):
                     self.assertEqual(plan.workload, wl)
                     self.assertGreaterEqual(len(plan.steps), 1)
                     self.assertTrue(all(isinstance(arg, str) and arg for step in plan.steps for arg in step))
-                    want_min = 1 if (wl in ("T1", "T3", "T4") or tool in ("jellyfish", "ntcard")) else 2
+                    want_min = 1 if (wl in ("T1", "T3", "T4") or tool in ("grm", "jellyfish", "ntcard")) else 2
                     self.assertEqual(plan.min_abundance, want_min, (tool, wl))
                     count += 1
             self.assertEqual(count, 20)
@@ -271,13 +271,15 @@ class RunnersAndCliTests(common.GuardedTestCase):
             self.assertFalse(grm_t4_21.executable)
             self.assertIn("k = 31", grm_t4_21.not_comparable_reason or "")
 
-            # C12: grm T2 and T5 are marked not_comparable.
+            # C12 + Ruling 131: grm T2 and T5 are marked not_comparable and record min_abundance == 1.
             grm_t2 = runners.build_command_plan("grm", "T2", cdir, rdir, k=31)
             grm_t5 = runners.build_command_plan("grm", "T5", cdir, rdir, k=31)
             self.assertFalse(grm_t2.comparable)
             self.assertFalse(grm_t5.comparable)
             self.assertFalse(grm_t2.executable)
             self.assertFalse(grm_t5.executable)
+            self.assertEqual(grm_t2.min_abundance, 1)
+            self.assertEqual(grm_t5.min_abundance, 1)
             self.assertIn("min_abundance=1", grm_t2.not_comparable_reason or "")
 
             # F36: FastK floor is -t1 for T1 and -t2 for T2.
@@ -3699,7 +3701,7 @@ ob.extend(struct.pack('<Q', off))
             self.assertIn("--disk-sparse", lines[0])
 
     def test_cli_and_plan_refuse_invalid_threads_and_k_without_traceback(self):
-        # Ruling 127 items 1 & 2: refuse --threads < 1 and --k outside 5..=32 upfront in cli.py
+        # Ruling 127 item 1: refuse --threads < 1 and --k outside 5..=32 upfront in cli.py
         # (non-zero exit, clean message, zero Python traceback) and in build_command_plan.
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -3771,7 +3773,7 @@ ob.extend(struct.pack('<Q', off))
                 self.assertEqual(ok_plan.threads, 1)
 
     def test_mem_gb_recorded_only_for_commands_with_memory_cap(self):
-        # Ruling 127 item 3: mem_gb is recorded as int ONLY for tools whose timed command passes
+        # Ruling 127 item 2: mem_gb is recorded as int ONLY for tools whose timed command passes
         # a memory cap flag (fastk -M<mem_gb>, kmc3 -m<mem_gb>), and None (JSON null) for all others.
         capped_tools = {"fastk": "-M12", "kmc3": "-m12"}
         uncapped_tools = {"grm", "jellyfish", "ntcard", "kmtricks", "ggcat", "cuttlefish2", "bcalm2"}
@@ -3838,7 +3840,7 @@ ob.extend(struct.pack('<Q', off))
                 self.assertEqual(rec["mem_gb"], want_mem, (rec["tool"], rec["workload"], rec["variant"]))
 
     def test_t2_min_abundance_matches_timed_command_bound(self):
-        # Ruling 127 item 4: jellyfish count and ntcard take no min-abundance filter on T2 reads,
+        # Ruling 127 item 2: jellyfish count, ntcard, and grm T2/T5 take no min-abundance=2 filter,
         # so they record min_abundance == 1; fastk (-t2) and kmc3 (-ci2) record min_abundance == 2.
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -3857,13 +3859,21 @@ ob.extend(struct.pack('<Q', off))
                 p_nt = runners.build_command_plan("ntcard", "T2", cdir, root / "w", k=21, min_abundance=explicit_min, cohort_manifest=manifest)
                 p_fk = runners.build_command_plan("fastk", "T2", cdir, root / "w", k=21, min_abundance=explicit_min, cohort_manifest=manifest)
                 p_km = runners.build_command_plan("kmc3", "T2", cdir, root / "w", k=21, min_abundance=explicit_min, cohort_manifest=manifest)
+                p_grm_t2 = runners.build_command_plan("grm", "T2", cdir, root / "w", k=21, min_abundance=explicit_min, cohort_manifest=manifest)
+                p_grm_t5 = runners.build_command_plan("grm", "T5", cdir, root / "w", k=21, min_abundance=explicit_min, cohort_manifest=manifest)
                 self.assertEqual(p_jf.min_abundance, 1)
                 self.assertEqual(p_nt.min_abundance, 1)
+                self.assertEqual(p_grm_t2.min_abundance, 1)
+                self.assertEqual(p_grm_t5.min_abundance, 1)
                 self.assertNotIn("-L", p_jf.steps[0])
                 self.assertEqual(p_fk.min_abundance, 2)
                 self.assertIn("-t2", p_fk.steps[0])
                 self.assertEqual(p_km.min_abundance, 2)
                 self.assertIn("-ci2", p_km.steps[0])
+            for wl in ("T2", "T5"):
+                grm_plan = runners.build_command_plan("grm", wl, cdir, root / "w_grm", k=21, cohort_manifest=manifest)
+                grm_rec = runners.execute_case(grm_plan, manifest, cdir, mode="dry-run")
+                self.assertEqual(grm_rec["min_abundance"], 1, wl)
 
             # 2. End-to-end bench.json + summary.tsv via cli.py run --mock on T2.
             out_dir = root / "out_t2"
@@ -3892,8 +3902,8 @@ ob.extend(struct.pack('<Q', off))
             self.assertEqual(tsv_min, {"jellyfish": 1, "ntcard": 1, "fastk": 2, "kmc3": 2})
 
     def test_prepare_grm_prerequisites_cleans_matrix_partials_before_grm_step(self):
-        # Ruling 127 item 5: _prepare_grm_prerequisites removes stale matrix-partials (directory,
-        # file, or symlink without following target) before every grm step.
+        # Ruling 127 item 6: _prepare_grm_prerequisites removes stale matrix-partials (directory,
+        # file, or symlink without following target) once before each grm case.
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             cdir = root / "cohort31"
@@ -3986,6 +3996,376 @@ ob.extend(struct.pack('<Q', off))
             runners._prepare_grm_prerequisites(plan, manifest, cdir)
             self.assertFalse(partials_dir.exists() or partials_dir.is_symlink())
             self.assertEqual(outside_file.read_bytes(), b"KEEP_OUTSIDE_DIR")
+
+    def test_refuse_symlinked_grm_staging_dirs_without_touching_outside_files(self):
+        # Ruling 131: refuse symlinked grm_data, fasta/, species/, or species/<slug>/ BEFORE
+        # staging, clearing plan.temp_dirs, or touching any entry inside an outside directory.
+        def _snapshot_tree(base: pathlib.Path):
+            snap = {}
+            for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+                cur = pathlib.Path(dirpath)
+                rel_dir = cur.relative_to(base).as_posix()
+                snap[rel_dir] = ("dir", None)
+                for dname in sorted(dirnames):
+                    dp = cur / dname
+                    rel = dp.relative_to(base).as_posix()
+                    if dp.is_symlink():
+                        snap[rel] = ("symlink", os.readlink(dp))
+                for fname in sorted(filenames):
+                    fp = cur / fname
+                    rel = fp.relative_to(base).as_posix()
+                    if fp.is_symlink():
+                        snap[rel] = ("symlink", os.readlink(fp))
+                    else:
+                        snap[rel] = ("file", fp.read_bytes())
+            return snap
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort31"
+            manifest = self._make_cohort(
+                cdir, seed=601, n_genomes=2, k=31, core_len=240, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=80, n_plasmids=0, generate_reads=False,
+            )
+            call_log = root / "grm_stub_calls.log"
+            grm_stub = _write_exec_script(
+                root / "bin" / "grm_never_called",
+                f"""import sys
+with open({str(call_log)!r}, 'a', encoding='utf-8') as lf:
+    lf.write(' '.join(sys.argv[1:]) + '\\n')
+sys.exit(99)
+""",
+            )
+
+            # Build all four linked-directory scenarios using grm T3 (whose plan.temp_dirs includes ksets).
+            slug = "synthetic_sp"
+            scenarios = ("fasta", "species_slug", "species", "grm_data")
+            for kind in scenarios:
+                with self.subTest(linked_dir=kind):
+                    run_dir = root / f"run_{kind}"
+                    plan = runners.build_command_plan(
+                        "grm", "T3", cdir, run_dir, k=31, min_support=2,
+                        species_slug=slug, binary_override=str(grm_stub), cohort_manifest=manifest,
+                    )
+                    grm_data = pathlib.Path(plan.grm_data_dir or "")
+                    outside = root / f"outside_{kind}"
+                    outside.mkdir(parents=True, exist_ok=True)
+
+                    if kind == "fasta":
+                        (outside / "syn_g0000.fna.gz").write_bytes(b"OUTSIDE_FASTA_EXISTING_01\n")
+                        (outside / "stale_outside.fna.gz").write_bytes(b"OUTSIDE_FASTA_STALE_02\n")
+                        (outside / "unrelated.txt").write_bytes(b"KEEP_OUTSIDE_FASTA\n")
+                        (grm_data / "species" / slug).mkdir(parents=True, exist_ok=True)
+                        os.symlink(outside, grm_data / "fasta")
+                    elif kind == "species_slug":
+                        (outside / "genomes.txt").write_bytes(b"outside_g0\noutside_g1\n")
+                        (outside / "ksets").mkdir()
+                        (outside / "ksets" / "sentinel.kset").write_bytes(b"OUTSIDE_KSET_SENTINEL\n")
+                        (outside / "matrix").mkdir()
+                        (outside / "matrix" / "sentinel.bin").write_bytes(b"OUTSIDE_MATRIX_SENTINEL\n")
+                        (outside / "matrix-partials").mkdir()
+                        (outside / "matrix-partials" / "sentinel.bin").write_bytes(b"OUTSIDE_PARTIALS_SENTINEL\n")
+                        (outside / "counted.json").write_bytes(b'{"sentinel": true}\n')
+                        (grm_data / "fasta").mkdir(parents=True, exist_ok=True)
+                        (grm_data / "species").mkdir(parents=True, exist_ok=True)
+                        os.symlink(outside, grm_data / "species" / slug)
+                    elif kind == "species":
+                        sp_out = outside / slug
+                        (sp_out / "ksets").mkdir(parents=True)
+                        (sp_out / "matrix-partials").mkdir(parents=True)
+                        (sp_out / "genomes.txt").write_bytes(b"outside_sp_g0\n")
+                        (sp_out / "ksets" / "sentinel.kset").write_bytes(b"OUTSIDE_SPECIES_KSET\n")
+                        (sp_out / "matrix-partials" / "sentinel.bin").write_bytes(b"OUTSIDE_SPECIES_PARTIAL\n")
+                        (grm_data / "fasta").mkdir(parents=True, exist_ok=True)
+                        os.symlink(outside, grm_data / "species")
+                    else:
+                        (outside / "fasta").mkdir()
+                        (outside / "fasta" / "stale_outside.fna.gz").write_bytes(b"OUTSIDE_ROOT_FASTA\n")
+                        sp_out = outside / "species" / slug
+                        (sp_out / "ksets").mkdir(parents=True)
+                        (sp_out / "genomes.txt").write_bytes(b"outside_root_g0\n")
+                        (sp_out / "ksets" / "sentinel.kset").write_bytes(b"OUTSIDE_ROOT_KSET\n")
+                        grm_data.parent.mkdir(parents=True, exist_ok=True)
+                        os.symlink(outside, grm_data)
+
+                    before = _snapshot_tree(outside)
+
+                    with self.assertRaisesRegex(ValueError, "symlink"):
+                        runners.stage_grm_data_dir(cdir, manifest, grm_data, slug)
+                    self.assertEqual(_snapshot_tree(outside), before)
+
+                    with self.assertRaisesRegex(ValueError, "symlink"):
+                        runners._prepare_grm_prerequisites(plan, manifest, cdir)
+                    self.assertEqual(_snapshot_tree(outside), before)
+
+                    with self.assertRaisesRegex(ValueError, "symlink"):
+                        runners.execute_case(plan, manifest, cdir, mode="real", skip_missing=False)
+                    self.assertEqual(_snapshot_tree(outside), before)
+                    self.assertFalse(call_log.exists())
+
+            # Non-directory regular file at fasta/ or species/<slug>/ is also refused untouched.
+            for kind in ("fasta", "species_slug"):
+                with self.subTest(regular_file=kind):
+                    gdata = root / f"reg_{kind}" / "grm_data"
+                    if kind == "fasta":
+                        gdata.mkdir(parents=True)
+                        blocker = gdata / "fasta"
+                    else:
+                        (gdata / "species").mkdir(parents=True)
+                        blocker = gdata / "species" / slug
+                    blocker.write_bytes(b"REGULAR_FILE_SENTINEL\n")
+                    with self.assertRaisesRegex(ValueError, "non-directory"):
+                        runners.stage_grm_data_dir(cdir, manifest, gdata, slug)
+                    self.assertEqual(blocker.read_bytes(), b"REGULAR_FILE_SENTINEL\n")
+
+    def test_execute_case_empties_temp_dirs_before_case_start(self):
+        # Ruling 131: execute_case clears each case's tmp/ (plan.temp_dirs) before DiskSampler starts
+        # so leftover files from a prior or killed run never inflate peak_temp_bytes.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort21"
+            manifest = self._make_cohort(
+                cdir, seed=602, n_genomes=2, k=21, core_len=240, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=80, n_plasmids=0, generate_reads=False,
+            )
+            jf_stub = _write_exec_script(
+                root / "bin" / "jellyfish_fast",
+                f"""import pathlib, sys
+sys.path.insert(0, {str(common.SCRIPT_DIR)!r})
+import parity
+args = sys.argv[1:]
+if args == ['--version']:
+    print('jellyfish 2.3.1')
+    sys.exit(0)
+if args and args[0] == 'count':
+    k = int(args[args.index('-m') + 1])
+    out_path = pathlib.Path(args[args.index('-o') + 1])
+    fasta_path = pathlib.Path(args[-1])
+    space = parity.KmerSpace(k)
+    res = parity.count_file(fasta_path, k=k, min_abundance=1)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f'{{space.decode(km)}}\\t{{cnt}}\\n' for km, cnt in sorted(res.counts.items())]
+    out_path.write_text(''.join(lines), encoding='utf-8')
+    sys.exit(0)
+sys.exit(2)
+""",
+            )
+            plan = runners.build_command_plan(
+                "jellyfish", "T1", cdir, root / "work", k=21,
+                binary_override=str(jf_stub), cohort_manifest=manifest,
+            )
+            tmp_dir = pathlib.Path(plan.temp_dirs[0])
+            leftover_size = 3 * 1024 * 1024  # 3,145,728 bytes (3 MiB)
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            leftover_file = tmp_dir / "leftover_from_killed_run.bin"
+            leftover_file.write_bytes(b"X" * leftover_size)
+            nested_dir = tmp_dir / "nested_leftover"
+            nested_dir.mkdir()
+            (nested_dir / "chunk.tmp").write_bytes(b"Y" * 65536)
+
+            rec = runners.execute_case(plan, manifest, cdir, mode="real", skip_missing=False)
+            self.assertEqual(rec["status"], "ok", rec)
+            self.assertTrue(rec["parity"]["ok"])
+            self.assertTrue(tmp_dir.is_dir() and not tmp_dir.is_symlink())
+            self.assertFalse(leftover_file.exists())
+            self.assertFalse(nested_dir.exists())
+            self.assertLess(rec["disk"]["peak_temp_bytes"], 65536)
+
+            # If tmp/ was replaced with a symlink to an outside directory, execute_case unlinks
+            # the symlink without modifying outside files and recreates a clean real tmp/ dir.
+            outside_tmp = root / "outside_tmp_dir"
+            outside_tmp.mkdir()
+            outside_file = outside_tmp / "outside_keep.bin"
+            outside_file.write_bytes(b"Z" * leftover_size)
+            tmp_dir.rmdir()
+            os.symlink(outside_tmp, tmp_dir)
+            self.assertTrue(tmp_dir.is_symlink())
+
+            rec2 = runners.execute_case(plan, manifest, cdir, mode="real", skip_missing=False)
+            self.assertEqual(rec2["status"], "ok", rec2)
+            self.assertTrue(rec2["parity"]["ok"])
+            self.assertTrue(tmp_dir.is_dir() and not tmp_dir.is_symlink())
+            self.assertEqual(outside_file.stat().st_size, leftover_size)
+            self.assertLess(rec2["disk"]["peak_temp_bytes"], 65536)
+
+    def test_stage_grm_data_replaces_symlinked_genomes_txt_without_touching_outside_file(self):
+        # Ruling 131 N22: staging over a symlinked species/<slug>/genomes.txt pointing to an
+        # outside file holding an old list replaces the link with a regular file and leaves the
+        # outside file's bytes unchanged.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort21"
+            manifest = self._make_cohort(
+                cdir, seed=603, n_genomes=2, k=21, core_len=240, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=80, n_plasmids=0, generate_reads=False,
+            )
+            want_txt = "\n".join(str(g["genome"]) for g in manifest["genomes"]) + "\n"
+            old_bytes = b"old_cohort_g0000\nold_cohort_g0001\n"
+            self.assertNotEqual(old_bytes.decode("utf-8"), want_txt)
+
+            grm_data = root / "grm_data"
+            sp_dir = grm_data / "species" / "sp"
+            sp_dir.mkdir(parents=True)
+            outside_old = root / "outside_old_genomes.txt"
+            outside_old.write_bytes(old_bytes)
+            genomes_txt = sp_dir / "genomes.txt"
+            os.symlink(outside_old, genomes_txt)
+            self.assertTrue(genomes_txt.is_symlink())
+
+            runners.stage_grm_data_dir(cdir, manifest, grm_data, "sp")
+            self.assertFalse(genomes_txt.is_symlink())
+            self.assertTrue(genomes_txt.is_file())
+            self.assertEqual(genomes_txt.read_text(encoding="utf-8"), want_txt)
+            self.assertEqual(outside_old.read_bytes(), old_bytes)
+
+            # Also replace a symlinked genomes.txt even when the outside file already holds the matching list.
+            outside_same = root / "outside_same_genomes.txt"
+            outside_same.write_text(want_txt, encoding="utf-8")
+            genomes_txt.unlink()
+            os.symlink(outside_same, genomes_txt)
+            self.assertTrue(genomes_txt.is_symlink())
+
+            runners.stage_grm_data_dir(cdir, manifest, grm_data, "sp")
+            self.assertFalse(genomes_txt.is_symlink())
+            self.assertTrue(genomes_txt.is_file())
+            self.assertEqual(genomes_txt.read_text(encoding="utf-8"), want_txt)
+            self.assertEqual(outside_same.read_text(encoding="utf-8"), want_txt)
+
+    def test_cli_threads_and_k_boundary_acceptance_and_k33_refusal(self):
+        # Ruling 131 N02..N05: accept --threads 1, --k 5, and --k 32 cleanly across all four
+        # subcommands (plan, run --mock, generate, verify-parity) and refuse --k 33 cleanly
+        # without a Python traceback across all four subcommands.
+        iso = bool(sys.flags.isolated)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            last_cohort_dir = None
+            last_ref_fa = None
+            last_kset = None
+
+            for k_val in (5, 32):
+                gen_dir = root / f"gen_k{k_val}"
+                with self.subTest(subcmd="generate", k=k_val):
+                    proc = common.run_guarded_cli_subprocess(
+                        [
+                            "generate", "--out", str(gen_dir),
+                            "--seed", "604", "--n-genomes", "2", "--k", str(k_val),
+                            "--core-len", "120", "--n-core-contigs", "1",
+                            "--n-accessory-genes", "1", "--accessory-len", "64",
+                            "--n-plasmids", "0", "--no-reads",
+                            "--no-truth-tables", "--no-unitig-truth",
+                        ],
+                        isolated=iso,
+                    )
+                    self.assertEqual(proc.returncode, 0, (k_val, proc.stdout, proc.stderr))
+                    manifest = runners.loads_strict_json((gen_dir / "manifest.json").read_text(encoding="utf-8"))
+                    self.assertEqual(manifest["spec"]["k"], k_val)
+
+                ref_fa = gen_dir / "assemblies" / "syn_g0000.fna"
+                space = parity.KmerSpace(k_val)
+                counted = parity.count_file(ref_fa, k=k_val, min_abundance=1)
+                kset_path = root / f"cand_k{k_val}.kset"
+                parity.write_kset(kset_path, "syn_g0000", space, counted.mixed_sorted)
+                last_cohort_dir = gen_dir
+                last_ref_fa = ref_fa
+                last_kset = kset_path
+
+                with self.subTest(subcmd="verify-parity", k=k_val):
+                    vp_json = root / f"vp_k{k_val}.json"
+                    proc = common.run_guarded_cli_subprocess(
+                        [
+                            "verify-parity", "--mode", "set", "--k", str(k_val),
+                            "--reference", str(ref_fa),
+                            "--candidate-kset", str(kset_path),
+                            "--json-out", str(vp_json),
+                        ],
+                        isolated=iso,
+                    )
+                    self.assertEqual(proc.returncode, 0, (k_val, proc.stdout, proc.stderr))
+                    vp_doc = runners.loads_strict_json(vp_json.read_text(encoding="utf-8"))
+                    self.assertTrue(vp_doc["ok"])
+                    self.assertEqual(vp_doc["report"]["k"], k_val)
+
+                with self.subTest(subcmd="plan", k=k_val, threads=1):
+                    plan_json = root / f"plan_k{k_val}_t1.json"
+                    proc = common.run_guarded_cli_subprocess(
+                        [
+                            "plan", "--cohort-dir", str(gen_dir),
+                            "--out-dir", str(root / f"plan_out_k{k_val}"),
+                            "--workloads", "T1", "--tools", "grm",
+                            "--k", str(k_val), "--threads", "1",
+                            "--json-out", str(plan_json),
+                        ],
+                        isolated=iso,
+                    )
+                    self.assertEqual(proc.returncode, 0, (k_val, proc.stdout, proc.stderr))
+                    plan_doc = runners.loads_strict_json(plan_json.read_text(encoding="utf-8"))
+                    self.assertEqual(len(plan_doc["cases"]), 1)
+                    self.assertEqual(plan_doc["cases"][0]["k"], k_val)
+                    self.assertEqual(plan_doc["cases"][0]["threads"], 1)
+
+                with self.subTest(subcmd="run_mock", k=k_val, threads=1):
+                    run_out = root / f"run_mock_k{k_val}_t1"
+                    proc = common.run_guarded_cli_subprocess(
+                        [
+                            "run", "--cohort-dir", str(gen_dir),
+                            "--out-dir", str(run_out),
+                            "--workloads", "T1", "--tools", "grm",
+                            "--k", str(k_val), "--threads", "1", "--mock",
+                        ],
+                        isolated=iso,
+                    )
+                    self.assertEqual(proc.returncode, 0, (k_val, proc.stdout, proc.stderr))
+                    bench_doc = runners.loads_strict_json((run_out / "bench.json").read_text(encoding="utf-8"))
+                    self.assertEqual(len(bench_doc["results"]), 1)
+                    self.assertEqual(bench_doc["results"][0]["k"], k_val)
+                    self.assertEqual(bench_doc["results"][0]["threads"], 1)
+                    self.assertEqual(bench_doc["results"][0]["status"], "ok")
+
+            self.assertIsNotNone(last_cohort_dir)
+            self.assertIsNotNone(last_ref_fa)
+            self.assertIsNotNone(last_kset)
+            k33_cases = (
+                (
+                    "plan",
+                    [
+                        "plan", "--cohort-dir", str(last_cohort_dir),
+                        "--out-dir", str(root / "plan_k33"),
+                        "--workloads", "T1", "--tools", "grm",
+                        "--k", "33", "--threads", "1",
+                    ],
+                ),
+                (
+                    "run_mock",
+                    [
+                        "run", "--cohort-dir", str(last_cohort_dir),
+                        "--out-dir", str(root / "run_mock_k33"),
+                        "--workloads", "T1", "--tools", "grm",
+                        "--k", "33", "--threads", "1", "--mock",
+                    ],
+                ),
+                (
+                    "generate",
+                    [
+                        "generate", "--out", str(root / "gen_k33"),
+                        "--k", "33", "--no-reads",
+                    ],
+                ),
+                (
+                    "verify-parity",
+                    [
+                        "verify-parity", "--mode", "set", "--k", "33",
+                        "--reference", str(last_ref_fa),
+                        "--candidate-kset", str(last_kset),
+                    ],
+                ),
+            )
+            for label, argv in k33_cases:
+                with self.subTest(subcmd=label, k=33):
+                    proc = common.run_guarded_cli_subprocess(argv, isolated=iso)
+                    self.assertNotEqual(proc.returncode, 0, (label, proc.stdout, proc.stderr))
+                    self.assertNotIn("Traceback", proc.stderr)
+                    self.assertNotIn("Traceback", proc.stdout)
+                    self.assertIn("5..=32", proc.stderr)
 
 
 if __name__ == "__main__":

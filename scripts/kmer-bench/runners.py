@@ -935,6 +935,7 @@ def build_command_plan(
             artifacts.append(str(ksets_path))
             notes = f"Counts all cohort assemblies into .kset v1 files with rayon parallelism (RAYON_NUM_THREADS={threads})."
         elif workload == "T2":
+            eff_min = 1
             comparable = False
             executable = False
             not_comparable_reason = (
@@ -997,6 +998,7 @@ def build_command_plan(
                 )
             notes = not_comparable_reason
         elif workload == "T5":
+            eff_min = 1
             comparable = False
             executable = False
             not_comparable_reason = (
@@ -1112,8 +1114,38 @@ def build_command_plan(
     )
 
 
+def _reject_symlinked_grm_dirs(grm_data_dir: pathlib.Path, species_slug: str) -> pathlib.Path:
+    """Refuses symlinked or non-directory grm_data, fasta/, species/, or species/<slug>/ paths.
+
+    Checks each staged directory level without calling `.resolve()` first so a symlink at
+    `grm_data`, `fasta/`, `species/`, or `species/<slug>/` is refused before any directory
+    creation, file write, or stale-output removal can touch an outside directory.
+    """
+    raw_input = pathlib.Path(grm_data_dir)
+    if raw_input.is_symlink():
+        raise ValueError(f"refusing symlinked grm_data directory: {raw_input}")
+    raw_data = pathlib.Path(os.path.abspath(os.fspath(raw_input)))
+    checks = (
+        ("grm_data", raw_data),
+        ("fasta", raw_data / "fasta"),
+        ("species", raw_data / "species"),
+        (f"species/{species_slug}", raw_data / "species" / species_slug),
+    )
+    for label, candidate in checks:
+        if candidate.is_symlink():
+            raise ValueError(f"refusing symlinked grm {label} directory: {candidate}")
+        if candidate.exists() and not candidate.is_dir():
+            raise ValueError(f"refusing non-directory grm {label} path: {candidate}")
+    return raw_data
+
+
 def _atomic_write_bytes(path: pathlib.Path, data: bytes) -> None:
-    """Atomically writes `data` to `path` via a unique temp file without following symlinks."""
+    """Atomically replaces `path` with `data` via a sibling temp file without following a leaf symlink.
+
+    Relies on callers verifying real (non-symlinked) parent directories; for GRM staging,
+    `_reject_symlinked_grm_dirs` refuses symlinked `grm_data`, `fasta/`, `species/`, and
+    `species/<slug>/` directories before any write occurs.
+    """
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     tmp_path = pathlib.Path(tmp_name)
     try:
@@ -1134,9 +1166,16 @@ def stage_grm_data_dir(
     grm_data_dir: pathlib.Path,
     species_slug: str,
 ) -> pathlib.Path:
-    """Stages a synthetic cohort into GRM's exact data layout (<grm_data>/fasta + species/<slug>/genomes.txt)."""
+    """Stages a synthetic cohort into GRM's exact data layout (<grm_data>/fasta + species/<slug>/genomes.txt).
+
+    Refuses symlinked or non-directory `grm_data`, `fasta/`, `species/`, and `species/<slug>/`
+    paths via `_reject_symlinked_grm_dirs` before creating directories, writing files, or
+    unlinking stale FASTA entries. Leaf symlinks at `genomes.txt` or `fasta/*.fna(.gz)` are
+    replaced or unlinked without following their targets.
+    """
     cohort_abs = pathlib.Path(cohort_dir).resolve()
-    data_abs = pathlib.Path(grm_data_dir).resolve()
+    raw_data = _reject_symlinked_grm_dirs(pathlib.Path(grm_data_dir), species_slug)
+    data_abs = raw_data.resolve()
     fasta_dir = data_abs / "fasta"
     sp_dir = data_abs / "species" / species_slug
     fasta_dir.mkdir(parents=True, exist_ok=True)
@@ -2116,7 +2155,12 @@ def _verify_real_output(
 
 
 def _remove_path_safely(path: pathlib.Path) -> None:
-    """Removes a file, symlink, or directory tree without ever following a symlink."""
+    """Removes a regular file, leaf symlink, or directory tree without following a leaf symlink.
+
+    Relies on callers verifying real (non-symlinked) parent directories; for GRM cleanup,
+    `_reject_symlinked_grm_dirs` refuses symlinked `grm_data`, `fasta/`, `species/`, and
+    `species/<slug>/` directories before any removal occurs.
+    """
     if path.is_symlink() or path.is_file():
         path.unlink()
     elif path.is_dir():
@@ -2128,15 +2172,18 @@ def _prepare_grm_prerequisites(
     cohort_manifest: Mapping[str, Any],
     cohort_dir: pathlib.Path,
 ) -> Optional[int]:
-    """Stages grm_data and clears stale grm outputs before running timed plan.steps.
+    """Stages grm_data and clears stale grm outputs once before running a grm case's timed plan.steps.
 
-    All grm compute stages (`count`, `matrix`, `exp-input-build`) run inside `plan.steps`
-    so every stage is timed transparently under `/usr/bin/time -v`.
+    Refuses symlinked or non-directory `grm_data`, `fasta/`, `species/`, and `species/<slug>/`
+    paths via `_reject_symlinked_grm_dirs` before staging or removing stale `ksets`, `matrix`,
+    `matrix-partials`, and `counted.json` entries. All grm compute stages (`count`, `matrix`,
+    `exp-input-build`) run inside `plan.steps` so every stage is timed transparently under
+    `/usr/bin/time -v`.
     """
     if plan.grm_data_dir is None:
         return None
-    grm_data = pathlib.Path(plan.grm_data_dir).resolve()
-    stage_grm_data_dir(cohort_dir, cohort_manifest, grm_data, plan.species_slug)
+    raw_grm_data = _reject_symlinked_grm_dirs(pathlib.Path(plan.grm_data_dir), plan.species_slug)
+    grm_data = stage_grm_data_dir(cohort_dir, cohort_manifest, raw_grm_data, plan.species_slug)
     sp_dir = grm_data / "species" / plan.species_slug
     for stale_path in (sp_dir / "ksets", sp_dir / "matrix", sp_dir / "matrix-partials", sp_dir / "counted.json"):
         _remove_path_safely(stale_path)
@@ -2266,20 +2313,37 @@ def execute_case(
     if time_bin is None or not pathlib.Path("/usr/bin/time").exists():
         raise RuntimeError("/usr/bin/time is required for real benchmark execution")
 
+    if plan.tool == "grm" and plan.grm_data_dir is not None:
+        _reject_symlinked_grm_dirs(pathlib.Path(plan.grm_data_dir), plan.species_slug)
+
     work_dir = pathlib.Path(plan.work_dir).resolve()
     out_dir = work_dir / "out"
-    # Finding 1: always remake case output directory and remove stale verification dumps before running.
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
+    # Finding 1 + Ruling 131: always remake case output and temp directories and remove stale
+    # verification dumps before running so leftover files cannot inflate peak_temp_bytes.
+    _remove_path_safely(out_dir)
     for stale_dump in (
         work_dir / "verify_jellyfish_dump.tsv",
         work_dir / "verify_kmc_dump.tsv",
         work_dir / "verify_fastk_dump.tsv",
     ):
-        if stale_dump.exists():
-            stale_dump.unlink()
-    for d in [work_dir, out_dir, *(pathlib.Path(t).resolve() for t in plan.temp_dirs)]:
-        d.mkdir(parents=True, exist_ok=True)
+        _remove_path_safely(stale_dump)
+    for t in plan.temp_dirs:
+        _remove_path_safely(pathlib.Path(t))
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    grm_data_prefix = (
+        pathlib.Path(os.path.abspath(os.fspath(plan.grm_data_dir)))
+        if (plan.tool == "grm" and plan.grm_data_dir is not None)
+        else None
+    )
+    for t in plan.temp_dirs:
+        tp = pathlib.Path(t)
+        if grm_data_prefix is not None:
+            tp_abs = pathlib.Path(os.path.abspath(os.fspath(tp)))
+            if tp_abs == grm_data_prefix or grm_data_prefix in tp_abs.parents:
+                continue
+        tp.mkdir(parents=True, exist_ok=True)
 
     materialize_run_lists(plan, cohort_manifest, cohort_abs)
     if plan.tool == "grm":
