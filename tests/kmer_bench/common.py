@@ -2,8 +2,10 @@
 
 import contextlib
 import importlib.util
+import os
 import pathlib
 import re
+import shlex
 import subprocess
 import sys
 from typing import Any, Callable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
@@ -118,6 +120,230 @@ _RAW_SCAN_JSON_FN: Optional[Callable[..., Any]] = None
 _WRAPPED_SCAN_FN: Optional[Callable[..., Any]] = None
 _WRAPPED_SCAN_JSON_FN: Optional[Callable[..., Any]] = None
 
+_RAW_POPEN = subprocess.Popen
+_COMMON_BOOTSTRAP_PATH = pathlib.Path(__file__).resolve()
+_CLI_SCRIPT_PATH = (SCRIPT_DIR / "cli.py").resolve()
+_SCRIPT_DIR_RESOLVED = SCRIPT_DIR.resolve()
+_CLI_POSIX_SUFFIX = "scripts/kmer-bench/cli.py"
+_BOOTSTRAP_POSIX_SUFFIX = "tests/kmer_bench/common.py"
+_CLI_REF_RE = re.compile(r"(?<![A-Za-z0-9_])cli\.py(?![A-Za-z0-9_])")
+_CLI_MOD_REF_RE = re.compile(r"(?<![A-Za-z0-9_])cli(?![A-Za-z0-9_])")
+_GUARD_PATTERNS: Mapping[str, re.Pattern] = {
+    "registry": RUNTIME_REGISTRY_RE,
+    "standin": RUNTIME_STANDIN_RE,
+}
+
+
+def _fs_str(val: Any) -> Optional[str]:
+    if val is None:
+        return None
+    if isinstance(val, (str, bytes, os.PathLike)):
+        return os.fsdecode(val)
+    return None
+
+
+def _strip_outer_quotes(token: str) -> str:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
+        return token[1:-1]
+    return token
+
+
+def _extract_command_tokens(args: Any, *, shell: bool) -> Tuple[List[str], List[str]]:
+    if isinstance(args, (str, bytes, os.PathLike)):
+        raw = os.fsdecode(args)
+        try:
+            split_toks = [_strip_outer_quotes(t) for t in shlex.split(raw, posix=(os.name != "nt"))]
+        except ValueError:
+            split_toks = [_strip_outer_quotes(t) for t in raw.split()]
+        return [t for t in split_toks if t], [raw]
+    tokens = [os.fsdecode(item) for item in args]
+    raw_strings = [" ".join(tokens)] if (shell and tokens) else []
+    return tokens, raw_strings
+
+
+def _candidate_bases(cwd: Any) -> List[pathlib.Path]:
+    bases: List[pathlib.Path] = []
+    cwd_str = _fs_str(cwd)
+    if cwd_str:
+        try:
+            bases.append(pathlib.Path(cwd_str).resolve())
+        except (OSError, RuntimeError, ValueError):
+            pass
+    try:
+        bases.append(pathlib.Path.cwd().resolve())
+    except (OSError, RuntimeError, ValueError):
+        pass
+    bases.append(ROOT)
+    return bases
+
+
+def _path_matches_target(
+    candidate: str,
+    target: pathlib.Path,
+    posix_suffix: str,
+    bases: Sequence[pathlib.Path],
+) -> bool:
+    cleaned = _strip_outer_quotes(candidate.strip())
+    if not cleaned or "\x00" in cleaned:
+        return False
+    norm = cleaned.replace("\\", "/")
+    if norm == posix_suffix or norm.endswith("/" + posix_suffix):
+        return True
+    try:
+        path = pathlib.Path(cleaned)
+        if path.is_absolute():
+            return path.resolve() == target
+    except (OSError, RuntimeError, ValueError):
+        return False
+    for base in bases:
+        try:
+            if (base / path).resolve() == target:
+                return True
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return False
+
+
+def _code_references_cli(code: str) -> bool:
+    norm = code.replace("\\", "/")
+    if _CLI_POSIX_SUFFIX in norm or _CLI_REF_RE.search(norm):
+        return True
+    script_dir_norm = str(_SCRIPT_DIR_RESOLVED).replace("\\", "/")
+    if ("scripts/kmer-bench" in norm or script_dir_norm in norm) and _CLI_MOD_REF_RE.search(norm):
+        return True
+    return False
+
+
+def _pythonpath_targets_script_dir(env: Any, bases: Sequence[pathlib.Path]) -> bool:
+    if not isinstance(env, Mapping):
+        return False
+    raw_pypath = env.get("PYTHONPATH")
+    if not isinstance(raw_pypath, str) or not raw_pypath:
+        return False
+    for entry in raw_pypath.split(os.pathsep):
+        cleaned = entry.strip()
+        if not cleaned:
+            continue
+        norm = cleaned.replace("\\", "/").rstrip("/")
+        if norm == "scripts/kmer-bench" or norm.endswith("/scripts/kmer-bench"):
+            return True
+        try:
+            p = pathlib.Path(cleaned)
+            if p.is_absolute():
+                if p.resolve() == _SCRIPT_DIR_RESOLVED:
+                    return True
+            else:
+                for base in bases:
+                    if (base / p).resolve() == _SCRIPT_DIR_RESOLVED:
+                        return True
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return False
+
+
+def _validate_bootstrap_args(rest: Sequence[str]) -> Optional[str]:
+    if "--" not in rest:
+        return "bootstrap tests/kmer_bench/common.py invoked without '--guard-mode <mode> --'"
+    boot_args = list(rest[: rest.index("--")])
+    if len(boot_args) != 2 or boot_args[0] != "--guard-mode" or boot_args[1] not in _GUARD_PATTERNS:
+        return (
+            "bootstrap tests/kmer_bench/common.py requires exact '--guard-mode <registry|standin>' "
+            f"before '--', got {boot_args!r}"
+        )
+    return None
+
+
+def _find_unguarded_cli_reason(
+    args: Any,
+    *,
+    cwd: Any = None,
+    executable: Any = None,
+    shell: bool = False,
+    env: Any = None,
+) -> Optional[str]:
+    """Checks a subprocess.Popen invocation and returns a rejection reason if it runs cli.py unguarded.
+
+    Specifically checks and blocks:
+    1. Any command token, path, or executable resolving to scripts/kmer-bench/cli.py (absolute,
+       relative to cwd / os.getcwd() / ROOT, or normalized suffix scripts/kmer-bench/cli.py).
+    2. Any shell string or inline -c code referencing cli.py or importing cli from scripts/kmer-bench.
+    3. Any python -m cli invocation whose cwd or PYTHONPATH resolves to scripts/kmer-bench.
+    4. Any invocation of the guard bootstrap tests/kmer_bench/common.py (by path or -m) that does
+       not pass exact '--guard-mode <registry|standin>' before '--'.
+    """
+    bases = _candidate_bases(cwd)
+    tokens, raw_strings = _extract_command_tokens(args, shell=shell)
+    exec_str = _fs_str(executable)
+
+    if exec_str is not None:
+        if _path_matches_target(exec_str, _CLI_SCRIPT_PATH, _CLI_POSIX_SUFFIX, bases):
+            return f"executable targets scripts/kmer-bench/cli.py directly ({exec_str!r})"
+        if _path_matches_target(exec_str, _COMMON_BOOTSTRAP_PATH, _BOOTSTRAP_POSIX_SUFFIX, bases):
+            return _validate_bootstrap_args(tokens[1:])
+
+    for raw in raw_strings:
+        if _path_matches_target(raw, _CLI_SCRIPT_PATH, _CLI_POSIX_SUFFIX, bases):
+            return "command string targets scripts/kmer-bench/cli.py directly"
+        if _code_references_cli(raw):
+            return "shell or string command references scripts/kmer-bench/cli.py outside bootstrap"
+
+    for idx, tok in enumerate(tokens):
+        candidates = [tok]
+        if "=" in tok:
+            candidates.append(tok.split("=", 1)[1])
+        for cand in candidates:
+            if _path_matches_target(cand, _CLI_SCRIPT_PATH, _CLI_POSIX_SUFFIX, bases):
+                return f"command argument targets scripts/kmer-bench/cli.py directly ({tok!r})"
+
+        if tok == "-c" and idx + 1 < len(tokens):
+            if _code_references_cli(tokens[idx + 1]):
+                return "inline -c code references scripts/kmer-bench/cli.py outside bootstrap"
+        elif tok.startswith("-c") and len(tok) > 2:
+            if _code_references_cli(tok[2:]):
+                return "inline -c code references scripts/kmer-bench/cli.py outside bootstrap"
+
+        if (tok == "-m" and idx + 1 < len(tokens) and tokens[idx + 1] == "cli") or tok == "-mcli":
+            if _SCRIPT_DIR_RESOLVED in bases or _pythonpath_targets_script_dir(env, bases):
+                return "python -m cli targets scripts/kmer-bench outside bootstrap"
+
+        if _path_matches_target(tok, _COMMON_BOOTSTRAP_PATH, _BOOTSTRAP_POSIX_SUFFIX, bases):
+            return _validate_bootstrap_args(tokens[idx + 1 :])
+        if tok == "-m" and idx + 1 < len(tokens) and tokens[idx + 1] == "tests.kmer_bench.common":
+            return _validate_bootstrap_args(tokens[idx + 2 :])
+        if tok == "-mtests.kmer_bench.common":
+            return _validate_bootstrap_args(tokens[idx + 1 :])
+
+    return None
+
+
+class _GuardedPopen(_RAW_POPEN):
+    """subprocess.Popen hook installed by install_scanner_guard to block unguarded cli.py children.
+
+    Runs _find_unguarded_cli_reason before spawning any child process and raises AssertionError if
+    the command runs scripts/kmer-bench/cli.py outside tests/kmer_bench/common.py --guard-mode.
+    """
+
+    def __init__(self, args: Any, *pargs: Any, **kwargs: Any) -> None:
+        checked_args = (
+            args
+            if isinstance(args, (str, bytes, os.PathLike, list, tuple))
+            else list(args)
+        )
+        executable = kwargs.get("executable", pargs[1] if len(pargs) >= 2 else None)
+        shell = bool(kwargs.get("shell", pargs[7] if len(pargs) >= 8 else False))
+        cwd = kwargs.get("cwd", pargs[8] if len(pargs) >= 9 else None)
+        env = kwargs.get("env", pargs[9] if len(pargs) >= 10 else None)
+        reason = _find_unguarded_cli_reason(
+            checked_args,
+            cwd=cwd,
+            executable=executable,
+            shell=shell,
+            env=env,
+        )
+        if reason is not None:
+            raise AssertionError(f"unguarded cli.py subprocess blocked: {reason}")
+        super().__init__(checked_args, *pargs, **kwargs)
+
 
 def _rebind_module_scanners(
     mod: Any,
@@ -174,9 +400,13 @@ def load_module(name: str):
 
 
 def install_scanner_guard() -> ScannerGuard:
-    """Idempotently installs the suite-wide scanner guard on runners and any rebound modules."""
+    """Idempotently installs the suite-wide scanner guard on runners, rebound modules, and subprocess.Popen."""
     global _INSTALLED_RUNNERS_ID, _RAW_SCAN_FN, _RAW_SCAN_JSON_FN
     global _WRAPPED_SCAN_FN, _WRAPPED_SCAN_JSON_FN
+    # Ruling 120 Step 1: enforce the subprocess.Popen hook so no child process can run
+    # scripts/kmer-bench/cli.py outside tests/kmer_bench/common.py --guard-mode.
+    if subprocess.Popen is not _GuardedPopen:
+        subprocess.Popen = _GuardedPopen  # type: ignore[misc]
     runners_mod = load_module("runners")
     if _INSTALLED_RUNNERS_ID != id(runners_mod):
         _RAW_SCAN_FN = runners_mod.scan_for_leaks
@@ -239,13 +469,6 @@ class GuardedTestCase(unittest.TestCase):
         finally:
             guard.set_context(prev_ctx)
             guard.observed_tests.add(self.id())
-
-
-_COMMON_BOOTSTRAP_PATH = pathlib.Path(__file__).resolve()
-_GUARD_PATTERNS: Mapping[str, re.Pattern] = {
-    "registry": RUNTIME_REGISTRY_RE,
-    "standin": RUNTIME_STANDIN_RE,
-}
 
 
 def _run_guarded_cli_in_process(

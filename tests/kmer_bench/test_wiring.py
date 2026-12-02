@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import re
+import sys
 import tempfile
 from typing import Any, List, Mapping, Optional, Sequence, Tuple
 import unittest
@@ -434,7 +435,7 @@ class Wiring(common.GuardedTestCase):
     def test_scripts_and_tests_use_standard_library_only(self):
         allowed = {
             "argparse", "ast", "collections", "contextlib", "dataclasses", "gzip", "hashlib",
-            "importlib", "io", "json", "math", "os", "pathlib", "re", "shutil", "statistics",
+            "importlib", "io", "json", "math", "os", "pathlib", "re", "shlex", "shutil", "statistics",
             "struct", "subprocess", "sys", "tempfile", "threading", "time",
             "typing", "unittest", "zlib", "tests",
         }
@@ -674,9 +675,10 @@ class Wiring(common.GuardedTestCase):
         self.assertEqual(suite_guard.hits, [])
 
     def test_guarded_cli_subprocess_catches_standin_shapes_and_passes_clean(self):
-        # Ruling 97 Finding 1 (kills Plant R3): every cli.py subprocess runs through common.py's
-        # scanner-guard bootstrap, which catches shapes on BOTH scan_json_for_leaks and
-        # scan_for_leaks under both -s -P -B -W error (with PYTHONHASHSEED) and -I -B -W error.
+        # Ruling 97 Finding 1 + Ruling 120 Steps 1-2 (kills Plant R3, H23, H06, H07): every cli.py
+        # subprocess runs through common.py's scanner-guard bootstrap, enforced both statically
+        # and at runtime via common._GuardedPopen on subprocess.Popen, with env and isolated=True
+        # forwarded faithfully under both -s -P -B -W error and -I -B -W error.
         self.assertEqual(
             common._GUARD_PATTERNS["registry"].pattern,
             common.RUNTIME_REGISTRY_RE.pattern,
@@ -686,7 +688,89 @@ class Wiring(common.GuardedTestCase):
             common.RUNTIME_STANDIN_RE.pattern,
         )
 
-        # Ensure every test_*.py file routes CLI subprocesses through common.run_guarded_cli_subprocess.
+        # Runtime subprocess.Popen hook (kills H23 + Plant R3 across direct, relative, -c, shell,
+        # -m cli, and bootstrap-without---guard-mode invocations).
+        with self.subTest(check="popen_guard_installed"):
+            self.assertIs(common.subprocess.Popen, common._GuardedPopen)
+            self.assertTrue(issubclass(common._GuardedPopen, common._RAW_POPEN))
+
+        with self.subTest(check="popen_blocks_direct_cli_path"):
+            with self.assertRaisesRegex(AssertionError, "unguarded cli.py subprocess blocked"):
+                common.subprocess.run([sys.executable, str(common.SCRIPT_DIR / "cli.py"), "--help"])
+
+        with self.subTest(check="popen_blocks_relative_cli_path"):
+            with self.assertRaisesRegex(AssertionError, "unguarded cli.py subprocess blocked"):
+                with common.subprocess.Popen(
+                    [sys.executable, "scripts/kmer-bench/cli.py", "--help"],
+                    cwd=common.ROOT,
+                ):
+                    pass
+
+        with self.subTest(check="popen_blocks_cwd_script_dir_cli_path"):
+            with self.assertRaisesRegex(AssertionError, "unguarded cli.py subprocess blocked"):
+                with common.subprocess.Popen(
+                    [sys.executable, "cli.py", "--help"],
+                    cwd=common.SCRIPT_DIR,
+                ):
+                    pass
+
+        with self.subTest(check="popen_blocks_inline_dash_c_bypass"):
+            with self.assertRaisesRegex(AssertionError, "unguarded cli.py subprocess blocked"):
+                common.subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        f"import runpy; runpy.run_path({str(common.SCRIPT_DIR / 'cli.py')!r})",
+                    ]
+                )
+
+        with self.subTest(check="popen_blocks_shell_true_bypass"):
+            with self.assertRaisesRegex(AssertionError, "unguarded cli.py subprocess blocked"):
+                common.subprocess.run(
+                    f"{sys.executable} {common.SCRIPT_DIR / 'cli.py'} --help",
+                    shell=True,
+                )
+
+        with self.subTest(check="popen_blocks_dash_m_cli_in_script_dir"):
+            with self.assertRaisesRegex(AssertionError, "unguarded cli.py subprocess blocked"):
+                common.subprocess.run(
+                    [sys.executable, "-m", "cli", "--help"],
+                    cwd=common.SCRIPT_DIR,
+                )
+
+        with self.subTest(check="popen_blocks_bootstrap_without_guard_mode"):
+            with self.assertRaisesRegex(AssertionError, "unguarded cli.py subprocess blocked"):
+                common.subprocess.run(
+                    [sys.executable, str(common._COMMON_BOOTSTRAP_PATH), "--", "--help"]
+                )
+
+        with self.subTest(check="popen_blocks_bootstrap_invalid_guard_mode"):
+            with self.assertRaisesRegex(AssertionError, "unguarded cli.py subprocess blocked"):
+                common.subprocess.run(
+                    [
+                        sys.executable,
+                        str(common._COMMON_BOOTSTRAP_PATH),
+                        "--guard-mode",
+                        "invalid",
+                        "--",
+                        "--help",
+                    ]
+                )
+
+        with self.subTest(check="popen_blocks_bootstrap_missing_separator"):
+            with self.assertRaisesRegex(AssertionError, "unguarded cli.py subprocess blocked"):
+                common.subprocess.run(
+                    [
+                        sys.executable,
+                        str(common._COMMON_BOOTSTRAP_PATH),
+                        "--guard-mode",
+                        "registry",
+                        "--help",
+                    ]
+                )
+
+        # Ensure every test_*.py file routes CLI subprocesses through common.run_guarded_cli_subprocess
+        # and no test_*.py other than test_wiring.py reaches for .subprocess / raw Popen attributes.
         for path in sorted((common.ROOT / common.SUITE).glob("test_*.py")):
             tree = ast.parse(path.read_text(encoding="utf-8"))
             imports = {
@@ -705,6 +789,18 @@ class Wiring(common.GuardedTestCase):
                 imports,
                 f"{path.name} must use common.run_guarded_cli_subprocess instead of direct subprocess",
             )
+            if path.name != "test_wiring.py":
+                forbidden_attrs = {
+                    n.attr
+                    for n in ast.walk(tree)
+                    if isinstance(n, ast.Attribute)
+                    and n.attr in ("subprocess", "_RAW_POPEN", "_GuardedPopen")
+                }
+                self.assertEqual(
+                    forbidden_attrs,
+                    set(),
+                    f"{path.name} must not access {sorted(forbidden_attrs)} directly",
+                )
 
         # ZRX is a stand-in experiment prefix not flagged by runners.py itself, mirroring Plant R3
         # without ever constructing a real registry shape.
@@ -838,6 +934,128 @@ class Wiring(common.GuardedTestCase):
             self.assertNotIn(exp_standin, proc_sum_standin.stderr)
             self.assertFalse(blocked_tsv.exists())
 
+            # 4. Ruling 120 Step 2 (kills H06 env drop and H07 isolated=True ignore):
+            #    prove end-to-end via sitecustomize.py on PYTHONPATH (runs under -s -P, ignored under -I)
+            #    and verify exact env and Python flags passed into _GuardedPopen.
+            clean_bench_path = root / "clean_registry" / "bench.json"
+            probe_dir = root / "sitecustomize_probe"
+            probe_dir.mkdir()
+            (probe_dir / "sitecustomize.py").write_text(
+                "import os\n"
+                "import pathlib\n"
+                "out_path = os.environ.get('GRM_ENV_PROBE_OUT')\n"
+                "if out_path:\n"
+                "    pathlib.Path(out_path).write_text(\n"
+                "        os.environ.get('GRM_ENV_PROBE_TOKEN', ''),\n"
+                "        encoding='utf-8',\n"
+                "    )\n",
+                encoding="utf-8",
+            )
+
+            with self.subTest(check="h06_env_forwarded_end_to_end"):
+                marker_env = root / "env_probe_marker.txt"
+                env_tsv = root / "env_probe.tsv"
+                proc_env = common.run_guarded_cli_subprocess(
+                    [
+                        "summarize", "--inputs", str(clean_bench_path),
+                        "--include-mock", "--tsv-out", str(env_tsv),
+                    ],
+                    env={
+                        "PATH": base_env["PATH"],
+                        "PYTHONPATH": str(probe_dir),
+                        "GRM_ENV_PROBE_OUT": str(marker_env),
+                        "GRM_ENV_PROBE_TOKEN": "env_forwarded_7919",
+                    },
+                    isolated=False,
+                )
+                self.assertEqual(proc_env.returncode, 0, proc_env.stderr)
+                self.assertTrue(env_tsv.is_file())
+                self.assertTrue(
+                    marker_env.is_file(),
+                    "run_guarded_cli_subprocess dropped env or PYTHONPATH under isolated=False",
+                )
+                self.assertEqual(marker_env.read_text(encoding="utf-8"), "env_forwarded_7919")
+
+            with self.subTest(check="h07_isolated_ignores_pythonpath_end_to_end"):
+                marker_iso = root / "iso_probe_marker.txt"
+                iso_tsv = root / "iso_probe.tsv"
+                proc_iso = common.run_guarded_cli_subprocess(
+                    [
+                        "summarize", "--inputs", str(clean_bench_path),
+                        "--include-mock", "--tsv-out", str(iso_tsv),
+                    ],
+                    env={
+                        "PATH": base_env["PATH"],
+                        "PYTHONPATH": str(probe_dir),
+                        "GRM_ENV_PROBE_OUT": str(marker_iso),
+                        "GRM_ENV_PROBE_TOKEN": "must_not_run",
+                    },
+                    isolated=True,
+                )
+                self.assertEqual(proc_iso.returncode, 0, proc_iso.stderr)
+                self.assertTrue(iso_tsv.is_file())
+                self.assertFalse(
+                    marker_iso.exists(),
+                    "run_guarded_cli_subprocess ignored isolated=True (PYTHONPATH sitecustomize ran)",
+                )
+
+            with self.subTest(check="h06_h07_popen_spy_exact_env_and_flags"):
+                spy_calls: List[Tuple[List[str], Mapping[str, Any]]] = []
+
+                class _SpyGuardedPopen(common._GuardedPopen):
+                    def __init__(self_inner, args: Any, *pargs: Any, **kwargs: Any) -> None:
+                        spy_calls.append((list(args), dict(kwargs)))
+                        super().__init__(args, *pargs, **kwargs)
+
+                prev_popen = common.subprocess.Popen
+                common.subprocess.Popen = _SpyGuardedPopen  # type: ignore[misc]
+                try:
+                    custom_env = {
+                        "PATH": base_env["PATH"],
+                        "PYTHONHASHSEED": "4242",
+                        "GRM_SPY_MARKER": "spy_7919",
+                    }
+                    p_non_iso = common.run_guarded_cli_subprocess(
+                        [
+                            "summarize", "--inputs", str(clean_bench_path),
+                            "--include-mock", "--tsv-out", str(root / "spy_non_iso.tsv"),
+                        ],
+                        env=custom_env,
+                        isolated=False,
+                    )
+                    self.assertEqual(p_non_iso.returncode, 0, p_non_iso.stderr)
+
+                    p_iso = common.run_guarded_cli_subprocess(
+                        [
+                            "summarize", "--inputs", str(clean_bench_path),
+                            "--include-mock", "--tsv-out", str(root / "spy_iso.tsv"),
+                        ],
+                        env=custom_env,
+                        isolated=True,
+                    )
+                    self.assertEqual(p_iso.returncode, 0, p_iso.stderr)
+                finally:
+                    common.subprocess.Popen = prev_popen
+
+                self.assertEqual(len(spy_calls), 2)
+                non_iso_argv, non_iso_kw = spy_calls[0]
+                iso_argv, iso_kw = spy_calls[1]
+
+                self.assertEqual(non_iso_kw.get("env"), custom_env)
+                self.assertEqual(iso_kw.get("env"), custom_env)
+
+                non_iso_boot_idx = non_iso_argv.index(str(common._COMMON_BOOTSTRAP_PATH))
+                non_iso_flags = non_iso_argv[1:non_iso_boot_idx]
+                self.assertIn("-s", non_iso_flags)
+                self.assertIn("-P", non_iso_flags)
+                self.assertNotIn("-I", non_iso_flags)
+
+                iso_boot_idx = iso_argv.index(str(common._COMMON_BOOTSTRAP_PATH))
+                iso_flags = iso_argv[1:iso_boot_idx]
+                self.assertIn("-I", iso_flags)
+                self.assertNotIn("-s", iso_flags)
+                self.assertNotIn("-P", iso_flags)
+
     def test_static_scan_walks_all_text_files_recursively(self):
         # Ruling 94 Finding 3 + Ruling 97 Findings 2-4 (kills S5, S6, S8, G12, G13):
         # verify digit forms, version suffixes, negative boundary controls, recursive walking
@@ -962,19 +1180,48 @@ class Wiring(common.GuardedTestCase):
             _, reg_findings = _scan_directory(hit_root, patterns=_REGISTRY_STATIC_PATTERNS)
             self.assertEqual(reg_findings, [])
 
-        # 3. Unreadable binary, corrupt gzip, broken UTF-16, and BOM-less UTF-16 must fail closed.
+        # 3. Unreadable binary, corrupt gzip, BOM-marked invalid encodings (including printable
+        #    latin-1 payloads with zero control chars to kill H16/S16), and BOM-less UTF-16 must
+        #    fail closed with exact unreadable_file reasons.
         unreadable_cases = {
-            "binary_nul.bin": b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
-            "binary_c0.bin": b"\x01\x02\x03text",
-            "binary_c1.bin": b"\x89\x80\x81\x9f\xfe",
-            "corrupt.gz": b"\x1f\x8b\x08\x00not_a_valid_gzip_stream",
-            "broken_utf16_le.txt": _UTF16_LE_BOM + b"A\x00B",
-            "utf16_no_bom.txt": f"run\t{run_tok}\n".encode("utf-16-le"),
+            "binary_nul.bin": (b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR", "non_text_binary", False),
+            "binary_c0.bin": (b"\x01\x02\x03text", "non_text_binary", False),
+            "binary_c1.bin": (b"\x89\x80\x81\x9f\xfe", "non_text_binary", False),
+            "corrupt.gz": (b"\x1f\x8b\x08\x00not_a_valid_gzip_stream", "corrupt_gzip", False),
+            "broken_utf16_le.txt": (_UTF16_LE_BOM + b"A\x00B", "invalid_utf16_le", False),
+            "broken_utf32_le.txt": (_UTF32_LE_BOM + b"ABC", "invalid_utf32_le", False),
+            "broken_utf32_be.txt": (_UTF32_BE_BOM + b"ABC", "invalid_utf32_be", False),
+            "broken_utf8_bom_printable.txt": (_UTF8_BOM + b"\xc3(clean text\n", "invalid_utf8_bom", True),
+            "broken_utf16_le_odd_printable.txt": (_UTF16_LE_BOM + b"ABC", "invalid_utf16_le", True),
+            "broken_utf16_be_odd_printable.txt": (_UTF16_BE_BOM + b"ABC", "invalid_utf16_be", True),
+            "broken_utf16_le_surrogate_printable.txt": (_UTF16_LE_BOM + b"\x41\xd8", "invalid_utf16_le", True),
+            "broken_utf16_be_surrogate_printable.txt": (_UTF16_BE_BOM + b"\xd8\x41", "invalid_utf16_be", True),
+            "s16_bom_corrupt_standin.txt": (
+                _UTF8_BOM + b"\xc3(" + f"note {run_tok}\n".encode("ascii"),
+                "invalid_utf8_bom",
+                True,
+            ),
+            "s16_utf16_le_corrupt_standin.txt": (
+                _UTF16_LE_BOM + b"\x41\xd8" + f"notes {run_tok}\n".encode("ascii"),
+                "invalid_utf16_le",
+                True,
+            ),
+            "utf16_no_bom.txt": (f"run\t{run_tok}\n".encode("utf-16-le"), "non_text_binary", False),
         }
         with tempfile.TemporaryDirectory() as tmp_bad:
             bad_root = pathlib.Path(tmp_bad)
-            for rel, payload in unreadable_cases.items():
+            for rel, (payload, expected_err, printable_latin1) in unreadable_cases.items():
                 _write_file(bad_root, rel, payload)
+                if printable_latin1:
+                    with self.subTest(h16_printable_latin1=rel):
+                        self.assertFalse(
+                            _has_disallowed_control_chars(payload.decode("latin-1")),
+                            f"{rel} must contain zero disallowed control chars in latin-1",
+                        )
+                with self.subTest(decode_direct=rel):
+                    with self.assertRaises(_UnreadableTextFileError) as cm_dec:
+                        _decode_text_bytes(payload)
+                    self.assertEqual(str(cm_dec.exception), expected_err, rel)
 
             for pat_label, pat in (
                 ("standin", _STANDIN_STATIC_PATTERNS),
@@ -984,10 +1231,11 @@ class Wiring(common.GuardedTestCase):
                 self.assertEqual(scanned_bad, sorted(unreadable_cases.keys()), pat_label)
                 bad_by_rel = dict(bad_findings)
                 self.assertEqual(set(bad_by_rel.keys()), set(unreadable_cases.keys()), pat_label)
-                for rel in sorted(unreadable_cases.keys()):
+                for rel, (_payload, expected_err, _printable_latin1) in sorted(unreadable_cases.items()):
                     with self.subTest(pattern=pat_label, unreadable_file=rel):
-                        self.assertTrue(
-                            any(tag.startswith("unreadable_file:") for tag in bad_by_rel[rel]),
+                        self.assertEqual(
+                            bad_by_rel[rel],
+                            [f"unreadable_file:{expected_err}"],
                             f"{rel}: {bad_by_rel[rel]}",
                         )
 
