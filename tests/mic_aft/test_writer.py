@@ -5,7 +5,8 @@ made-up dataset fixture__drug_a. src/analysis.rs writes the same files again
 in `the_committed_mic_writer_files_hold_every_key_path_the_writer_writes` and
 fails when a key path differs, so a key the writer renames, adds or drops in
 these 3 results fails a test on the day it changes, here or there. A key none of
-them holds, such as a per-arm `*_unavailable` key, fails no test."""
+them holds, such as one of the 6 per-arm `*_unavailable` keys written only when
+an arm cannot fit, fails no test."""
 
 import contextlib
 import io

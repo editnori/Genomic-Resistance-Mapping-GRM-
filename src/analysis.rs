@@ -6851,7 +6851,8 @@ mod tests {
         // against the files tests/mic_aft/test_writer.py scores. A key the
         // writer adds, renames or drops in these files fails here until they
         // are written again (tests/mic_aft/writer/README.md). A key no
-        // committed file holds fails nothing.
+        // committed file holds fails nothing. The pinned counts fail a
+        // `key_paths` that reads fewer paths than the files hold.
         let dir = tempfile::tempdir().unwrap();
         let written = write_mic_writer_files(dir.path());
         let committed =
@@ -6871,7 +6872,16 @@ mod tests {
             .filter(|n| n.extension().is_some_and(|e| e == "json"))
         {
             let (now, then) = (paths(&written.join(name)), paths(&committed.join(name)));
-            assert!(!then.is_empty(), "{}: no key path read", name.display());
+            let want = [
+                ("release/datasets/fixture__drug_a.json", 25),
+                ("results/lineage/fixture__drug_a.lineage-s42.mic.json", 170),
+                ("results/lineage/fixture__drug_a.lineage-s43.mic.json", 170),
+                ("results/study/fixture__drug_a.study-whole.mic.json", 177),
+            ]
+            .iter()
+            .find(|(n, _)| std::path::Path::new(n) == name.as_path())
+            .map(|(_, count)| *count);
+            assert_eq!(Some(then.len()), want, "{}: key paths read", name.display());
             let added: Vec<_> = now.difference(&then).collect();
             let gone: Vec<_> = then.difference(&now).collect();
             assert!(

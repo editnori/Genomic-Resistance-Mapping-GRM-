@@ -2713,6 +2713,26 @@ class Ruling114PlanChecksScore(unittest.TestCase):
         )
         self.assertEqual(len(scores[1]), 18)
 
+    def test_ruling118_honest_study_row_fails_beside_a_copy_whose_scheme_is_not_a_string(self):
+        # SYNTHETIC: the honest study-whole result, beside a copy on its fold file
+        # whose scheme is a list (filed as study-d1) or 5 (filed as a rerun).
+        def study(scheme):
+            plan = {"kind": "fold-file", "scheme": scheme, "fold_file_sha256": common.VALID_SHA}
+            return common.result(cohort_a(), seed=42, plan=plan)
+
+        honest = common.expect_row(split="study", plan="study-whole", seed=42)
+        filed_d1 = common.expect_row(split="study", plan="study-d1", seed=43)
+        rerun = dict(common.expect_row(split="study", plan="study-whole", seed=43))
+        rerun["file"] = "rerun/" + rerun["file"]
+        for exp, scheme in ((filed_d1, ["study-whole"]), (rerun, 5)):
+            code, checks, scores, folds = run([(honest, study("study-whole")), (exp, study(scheme))])
+            self.assertEqual(
+                (code, checks[0]["plan_and_arms"], [c["ok"] for c in checks]),
+                (1, "differs", ["no", "no"]),
+                repr(scheme),
+            )
+            self.assertIsNone(scores, repr(scheme))
+
     def test_ruling117_list_or_object_fold_file_digest_fails_without_a_traceback(self):
         # score.main runs in this process, so a traceback would end the test with an error.
         for value in (["a" * 64], {"sha": "a" * 64}):

@@ -2,7 +2,7 @@
 
 SYNTHETIC. `grm`'s MIC writer wrote every file here on a made-up cohort: 150 genomes in 30 lineages, 135 with an MIC, in the made-up dataset `fixture__drug_a`, with made-up program tables and a made-up version text. No real genome, gene or breakpoint table went into them.
 
-`tests/mic_aft/test_writer.py` scores them with `scripts/mic-aft/score.py`. The Rust test `the_committed_mic_writer_files_hold_every_key_path_the_writer_writes` in `src/analysis.rs` writes them again and fails when a key path differs. A key the writer renames, adds or drops in these 3 results then fails a test on the day it changes. A key that none of the 3 results holds fails no test, such as a per-arm `*_unavailable` key or a screen `fallback` key.
+`tests/mic_aft/test_writer.py` scores them with `scripts/mic-aft/score.py`. The Rust test `the_committed_mic_writer_files_hold_every_key_path_the_writer_writes` in `src/analysis.rs` writes them again and fails when a key path differs. A key the writer renames, adds or drops in these 3 results then fails a test on the day it changes. A key that none of the 3 results holds fails no test, such as one of the 6 per-arm `*_unavailable` keys written only when an arm cannot fit, or a screen `fallback` key.
 
 | File | Holds |
 |---|---|
@@ -24,4 +24,4 @@ rm -r tests/mic_aft/writer/expect.tsv tests/mic_aft/writer/results tests/mic_aft
 cp -r <new directory>/files/. tests/mic_aft/writer/
 ```
 
-Then run both tests. The `seconds` field of each result changes with every run.
+Then set the 4 key path counts in the Rust test to the new files' counts, and run both tests. The `seconds` field of each result changes with every run.
