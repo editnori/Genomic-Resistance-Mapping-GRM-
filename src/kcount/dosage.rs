@@ -40,6 +40,7 @@ use crate::matrix::{REVIEWED_COLUMNS, ensure_reviewed};
 use anyhow::{Context, Result, bail, ensure};
 use ring::digest::{Context as Sha256Context, SHA256};
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -48,6 +49,80 @@ use std::path::{Path, PathBuf};
 
 const CORE_PANEL_SCHEMA_VERSION: u32 = 1;
 const CORE_PANEL_DIGEST_DOMAIN: &[u8] = b"GRM-CORE-PANEL-V1\n";
+
+/// Walks one JSON value and fails on the first object that writes the same
+/// key twice, at any depth. The ordinary readers keep the last value of a
+/// repeated key without a word, so a bad value followed by a good one would
+/// read as the good one.
+struct NoRepeatedKeys;
+
+impl<'de> DeserializeSeed<'de> for NoRepeatedKeys {
+    type Value = ();
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for NoRepeatedKeys {
+    type Value = ();
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(NoRepeatedKeys)?.is_some() {}
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        let mut seen = FxHashSet::default();
+        while let Some(key) = map.next_key::<String>()? {
+            if seen.contains(&key) {
+                return Err(de::Error::custom(format!(
+                    "key {key:?} is written more than once in one object"
+                )));
+            }
+            seen.insert(key);
+            map.next_value_seed(NoRepeatedKeys)?;
+        }
+        Ok(())
+    }
+}
+
+/// Refuses a JSON document in which any object, at any depth, writes the same
+/// key twice. The error names the repeated key.
+fn refuse_repeated_keys(bytes: &[u8]) -> Result<()> {
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    NoRepeatedKeys.deserialize(&mut de)?;
+    de.end()?;
+    Ok(())
+}
 
 /// Input sequencing modality recorded on a core panel and matched against the
 /// `.ktab` header's stored [`InputModality`].
@@ -226,9 +301,14 @@ pub struct TargetPanel {
 }
 
 impl TargetPanel {
+    /// Loads and validates a target panel JSON file. An object that writes
+    /// the same key twice, at any depth, is refused and the error names the
+    /// key.
     pub fn load(path: &Path) -> Result<Self> {
         let bytes =
             fs::read(path).with_context(|| format!("read target panel {}", path.display()))?;
+        refuse_repeated_keys(&bytes)
+            .with_context(|| format!("parse target panel {}", path.display()))?;
         let panel: Self = serde_json::from_slice(&bytes)
             .with_context(|| format!("parse target panel {}", path.display()))?;
         panel.validate()?;
@@ -471,13 +551,45 @@ impl DosageQcVector {
     }
 }
 
-/// Parses optional QC metrics from either a `CountSummary`-shaped JSON file
-/// (`{"qc": { ... }}`) or a standalone `ReadQcMetrics`-shaped JSON object.
-/// Present fields decode to `Some(...)`; absent fields remain `None` (JSON
-/// `null`). Unknown keys, fractions outside `[0.0, 1.0]`, negative read
-/// lengths, and non-finite or non-numeric values are refused.
+/// The 11 QC fields a QC JSON may carry. A `null` in any of them is refused.
+const QC_FIELD_KEYS: &[&str] = &[
+    "total_reads",
+    "total_bases",
+    "valid_bases",
+    "masked_bases",
+    "gc_fraction",
+    "usable_read_len_median",
+    "usable_read_len_mean",
+    "usable_read_len_p10",
+    "usable_read_len_p90",
+    "n50",
+    "singleton_fraction",
+];
+
+/// Parses optional QC metrics from a JSON file that is either a bare QC
+/// object or a wrapper object holding the QC object under `"qc"`.
+///
+/// Accepted QC keys: `total_reads`, `total_bases`, `valid_bases`,
+/// `masked_bases`, `gc_fraction`, `usable_read_len_median`,
+/// `usable_read_len_mean`, `usable_read_len_p10`, `usable_read_len_p90`,
+/// `n50`, `singleton_fraction`, plus the metadata keys `is_fastq` and
+/// `min_qual_applied`, which are read and dropped. A wrapper may also carry
+/// the top-level keys `sample`, `k`, `key_width_bits`, `modality`,
+/// `min_count`, `max_count`, `distinct_retained`, `max_count_retained`,
+/// `saturated_counts`, `presence_only`, `spilled_to_disk`, `partitions`,
+/// `minimizer_len`, `fnv64`, `keys_sha256`, `counts_sha256`, `sketch_hex`, and
+/// `histogram`, which are ignored. Any other key, at the top level or inside
+/// `"qc"`, is refused, so a count-summary file with extra keys is refused.
+///
+/// A present field decodes to `Some(...)` and a missing field stays `None`
+/// (JSON `null` in the report). A `null` value is refused and the error names
+/// the field; a missing field is allowed. An object that writes the same key
+/// twice, at any depth, is refused and the error names the key. Fractions
+/// outside `[0.0, 1.0]`, negative read lengths, and non-finite or non-numeric
+/// values are refused.
 pub fn load_qc_metrics(path: &Path) -> Result<DosageQcVector> {
     let bytes = fs::read(path).with_context(|| format!("read qc json {}", path.display()))?;
+    refuse_repeated_keys(&bytes).with_context(|| format!("parse qc json {}", path.display()))?;
     let val: serde_json::Value = serde_json::from_slice(&bytes)
         .with_context(|| format!("parse qc json {}", path.display()))?;
     let obj = val
@@ -500,6 +612,15 @@ pub fn load_qc_metrics(path: &Path) -> Result<DosageQcVector> {
     } else {
         val
     };
+    if let Some(fields) = target.as_object() {
+        for name in QC_FIELD_KEYS {
+            ensure!(
+                !fields.get(*name).is_some_and(serde_json::Value::is_null),
+                "qc json {} sets QC field {name} to null; omit the field instead",
+                path.display()
+            );
+        }
+    }
     let parsed: QcJsonInput = serde_json::from_value(target)
         .with_context(|| format!("decode qc fields from {}", path.display()))?;
     let qc = DosageQcVector::from(parsed);
@@ -1853,7 +1974,7 @@ mod tests {
             );
         }
 
-        // Wrapped CountSummary-shaped JSON.
+        // Wrapped JSON: {"qc": {...}} beside count-summary keys.
         let wrapped = dir.path().join("wrapped.json");
         fs::write(
             &wrapped,
@@ -1881,7 +2002,7 @@ mod tests {
         assert!(pv["total_bases"].is_null());
         assert!(pv["n50"].is_null());
 
-        // Flat ReadQcMetrics-shaped JSON.
+        // Flat JSON: a bare object of QC fields.
         let flat = dir.path().join("flat.json");
         fs::write(&flat, r#"{"total_reads": 42, "n50": 12000}"#).unwrap();
         let parsed_flat = load_qc_metrics(&flat).unwrap();
@@ -2126,7 +2247,7 @@ mod tests {
             );
         }
 
-        // Valid boundary values (0.0 and 1.0 fractions, 0.0 lengths, ReadQcMetrics metadata keys) succeed.
+        // Valid boundary values (0.0 and 1.0 fractions, 0.0 lengths, the is_fastq and min_qual_applied metadata keys) succeed.
         let ok_path = dir.path().join("ok_boundaries.json");
         fs::write(
             &ok_path,

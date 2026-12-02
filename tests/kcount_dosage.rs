@@ -2367,3 +2367,666 @@ fn cli_dosage_min_count_three_on_count_two_reads_insufficient_m07() {
     assert_eq!(dj["core_detected"], 0);
     assert_eq!(dj["core_breadth"], 0.0);
 }
+
+// ---------------------------------------------------------------------------
+// Ruling 134: repeated keys, null QC fields, QC and target coverage, help text.
+// ---------------------------------------------------------------------------
+
+/// The 11 QC fields a QC JSON may carry.
+const QC_FIELDS: [&str; 11] = [
+    "total_reads",
+    "total_bases",
+    "valid_bases",
+    "masked_bases",
+    "gc_fraction",
+    "usable_read_len_median",
+    "usable_read_len_mean",
+    "usable_read_len_p10",
+    "usable_read_len_p90",
+    "n50",
+    "singleton_fraction",
+];
+/// The two metadata keys a QC object may also hold (read and dropped).
+const QC_METADATA_KEYS: [&str; 2] = ["is_fastq", "min_qual_applied"];
+
+/// The other top-level keys a `{"qc": {...}}` wrapper may carry (ignored).
+const QC_WRAPPER_KEYS: [&str; 18] = [
+    "sample",
+    "k",
+    "key_width_bits",
+    "modality",
+    "min_count",
+    "max_count",
+    "distinct_retained",
+    "max_count_retained",
+    "saturated_counts",
+    "presence_only",
+    "spilled_to_disk",
+    "partitions",
+    "minimizer_len",
+    "fnv64",
+    "keys_sha256",
+    "counts_sha256",
+    "sketch_hex",
+    "histogram",
+];
+
+/// A valid JSON value for each accepted QC key.
+fn valid_qc_value(key: &str) -> &'static str {
+    match key {
+        "gc_fraction" | "singleton_fraction" => "0.5",
+        "usable_read_len_median"
+        | "usable_read_len_mean"
+        | "usable_read_len_p10"
+        | "usable_read_len_p90" => "150.0",
+        "is_fastq" => "true",
+        _ => "7",
+    }
+}
+
+fn write_text(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let p = dir.join(name);
+    fs::write(&p, body).unwrap();
+    p
+}
+
+fn err_text<T>(r: anyhow::Result<T>) -> String {
+    format!("{:#}", r.err().expect("expected an error"))
+}
+
+#[test]
+fn repeated_keys_in_target_and_qc_files_are_refused_naming_the_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let kmers = gen_distinct_kmers_u64(134001, k, 3);
+    let list = serde_json::to_string(&kmers).unwrap();
+
+    // Target files: a bad value first and a good one second must not read as the good one.
+    let target_cases: Vec<(&str, String, &str)> = vec![
+        (
+            "top_level_k",
+            format!(r#"{{"k": 4, "k": {k}, "targets": {{"locus": {list}}}}}"#),
+            "\"k\"",
+        ),
+        (
+            "top_level_targets",
+            format!(r#"{{"k": {k}, "targets": {{}}, "targets": {{"locus": {list}}}}}"#),
+            "\"targets\"",
+        ),
+        (
+            "inside_targets",
+            format!(r#"{{"k": {k}, "targets": {{"locus": [], "locus": {list}}}}}"#),
+            "\"locus\"",
+        ),
+    ];
+    for (label, body, key) in &target_cases {
+        let p = write_text(dir.path(), &format!("t_{label}.json"), body);
+        let msg = err_text(TargetPanel::load(&p));
+        assert!(
+            msg.contains(key),
+            "target case {label}: error must name {key}, got: {msg}"
+        );
+        assert!(
+            msg.contains("more than once"),
+            "target case {label}: error must say the key repeats, got: {msg}"
+        );
+    }
+    // The same file without the repeat reads.
+    let good = write_text(
+        dir.path(),
+        "t_good.json",
+        &format!(r#"{{"k": {k}, "targets": {{"locus": {list}}}}}"#),
+    );
+    TargetPanel::load(&good).unwrap();
+
+    // QC files: bare, wrapper, nested in the wrapper, inside an ignored value, escaped spelling.
+    let qc_cases: &[(&str, &str, &str)] = &[
+        (
+            "bare",
+            r#"{"gc_fraction": 2.0, "gc_fraction": 0.5}"#,
+            "\"gc_fraction\"",
+        ),
+        (
+            "bare_good_then_bad",
+            r#"{"gc_fraction": 0.5, "gc_fraction": 2.0}"#,
+            "\"gc_fraction\"",
+        ),
+        (
+            "wrapper_qc_twice",
+            r#"{"qc": {"n50": -1}, "qc": {"n50": 1}}"#,
+            "\"qc\"",
+        ),
+        ("nested_in_qc", r#"{"qc": {"n50": 1, "n50": 2}}"#, "\"n50\""),
+        (
+            "nested_in_ignored_object",
+            r#"{"qc": {"n50": 1}, "histogram": {"3": 1, "3": 2}}"#,
+            "\"3\"",
+        ),
+        (
+            "nested_in_ignored_array",
+            r#"{"qc": {"n50": 1}, "histogram": [{"a": 1}, {"b": 1, "b": 2}]}"#,
+            "\"b\"",
+        ),
+        (
+            "escaped_spelling",
+            r#"{"gc_fraction": 2.0, "gc_fraction": 0.5}"#,
+            "\"gc_fraction\"",
+        ),
+        (
+            "unknown_key_twice",
+            r#"{"extra": 1, "extra": 1}"#,
+            "\"extra\"",
+        ),
+    ];
+    for (label, body, key) in qc_cases {
+        let p = write_text(dir.path(), &format!("q_{label}.json"), body);
+        let msg = err_text(load_qc_metrics(&p));
+        assert!(
+            msg.contains(key),
+            "qc case {label}: error must name {key}, got: {msg}"
+        );
+        assert!(
+            msg.contains("more than once"),
+            "qc case {label}: error must say the key repeats, got: {msg}"
+        );
+    }
+    // The same key in different objects is not a repeat.
+    let ok = write_text(
+        dir.path(),
+        "q_same_key_two_objects.json",
+        r#"{"qc": {"n50": 1}, "histogram": {"n50": 5}}"#,
+    );
+    assert_eq!(load_qc_metrics(&ok).unwrap().n50, Some(1));
+}
+
+#[test]
+fn null_qc_field_is_refused_naming_the_field_and_a_missing_field_is_allowed() {
+    let dir = tempfile::tempdir().unwrap();
+    for field in QC_FIELDS {
+        let bare = write_text(
+            dir.path(),
+            &format!("null_bare_{field}.json"),
+            &format!(r#"{{"{field}": null}}"#),
+        );
+        let msg = err_text(load_qc_metrics(&bare));
+        assert!(
+            msg.contains(field) && msg.contains("null"),
+            "bare null {field} must be refused naming the field, got: {msg}"
+        );
+        let wrapped = write_text(
+            dir.path(),
+            &format!("null_wrapped_{field}.json"),
+            &format!(r#"{{"sample": "s", "qc": {{"{field}": null}}}}"#),
+        );
+        let msg = err_text(load_qc_metrics(&wrapped));
+        assert!(
+            msg.contains(field) && msg.contains("null"),
+            "wrapped null {field} must be refused naming the field, got: {msg}"
+        );
+        // One good field beside the null does not rescue it.
+        let mixed = write_text(
+            dir.path(),
+            &format!("null_mixed_{field}.json"),
+            &format!(r#"{{"qc": {{"total_reads": 5, "{field}": null}}}}"#),
+        );
+        assert!(load_qc_metrics(&mixed).is_err(), "mixed null {field}");
+    }
+    // A missing field stays allowed, bare and wrapped, and reads back as None.
+    for (label, body) in [
+        ("empty_bare", "{}"),
+        ("empty_wrapped", r#"{"qc": {}}"#),
+        ("one_bare", r#"{"total_reads": 5}"#),
+    ] {
+        let p = write_text(dir.path(), &format!("missing_{label}.json"), body);
+        let q = load_qc_metrics(&p).unwrap();
+        assert_eq!(q.gc_fraction, None, "{label}");
+        assert_eq!(q.n50, None, "{label}");
+    }
+    // The CLI refuses a null too and writes no report.
+    let k = 21;
+    let core = gen_distinct_kmers_u64(134002, k, 10);
+    let panel = CorePanel::new(k, InputType::Reads, None, core.clone()).unwrap();
+    let panel_path = write_text(
+        dir.path(),
+        "panel_null.json",
+        &serde_json::to_string(&panel).unwrap(),
+    );
+    let items: Vec<(String, u32)> = core.iter().map(|s| (s.clone(), 20)).collect();
+    let tab_path = dir.path().join("null.ktab");
+    write_ktab_u64(&tab_path, "sample", k, InputModality::Reads, &items);
+    let qc_path = write_text(dir.path(), "qc_null_cli.json", r#"{"n50": null}"#);
+    let out_path = dir.path().join("null_out.json");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "dosage",
+            "--table",
+            tab_path.to_str().unwrap(),
+            "--core-panel",
+            panel_path.to_str().unwrap(),
+            "--qc-json",
+            qc_path.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(res.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&res.stderr).contains("n50"));
+    assert!(!out_path.exists());
+}
+
+#[test]
+fn k64_target_list_loads_and_scores_t09() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 64;
+    let pool = gen_distinct_kmers_u128(134009, k, 13);
+    let core = pool[0..10].to_vec();
+    let target = pool[10..13].to_vec();
+    let panel = CorePanel::new(k, InputType::Reads, None, core.clone()).unwrap();
+    let targets_path = write_text(
+        dir.path(),
+        "targets_k64.json",
+        &serde_json::to_string(&serde_json::json!({
+            "k": k,
+            "targets": { "locus_k64": target }
+        }))
+        .unwrap(),
+    );
+    let tp = TargetPanel::load(&targets_path).unwrap();
+    assert_eq!(tp.k, 64);
+
+    let mut items: Vec<(String, u32)> = core.iter().map(|s| (s.clone(), 20)).collect();
+    items.extend(target.iter().map(|s| (s.clone(), 40)));
+    let tab = dir.path().join("k64.ktab");
+    write_ktab_u128(&tab, "sample", k, InputModality::Reads, &items);
+
+    let rep =
+        extract_sample_dosage(&tab, &panel, Some(&tp), None, &DosageConfig::default()).unwrap();
+    assert_eq!(rep.k, 64);
+    assert_eq!(rep.dosage_status, DosageStatus::Ok);
+    assert_eq!(rep.d_core, 20.0);
+    assert_eq!(rep.targets.len(), 1);
+    assert_eq!(rep.targets[0].target, "locus_k64");
+    assert_eq!(rep.targets[0].detected_kmers, 3);
+    assert_eq!(rep.targets[0].normalized_dosage, Some(2.0));
+}
+
+/// A float written so that parsing it gives back the same bits.
+fn json_f64(v: f64) -> String {
+    format!("{v:e}")
+}
+
+#[test]
+fn qc_fractions_refuse_next_double_above_one_and_just_below_zero_q04_q05() {
+    let dir = tempfile::tempdir().unwrap();
+    let above_one = f64::from_bits(1.0f64.to_bits() + 1);
+    let below_zero = -f64::from_bits(1); // -5e-324, the double just below 0
+    assert!(above_one > 1.0 && below_zero < 0.0);
+    for field in ["gc_fraction", "singleton_fraction"] {
+        for (label, v) in [("above_one", above_one), ("below_zero", below_zero)] {
+            let body = format!(r#"{{"{field}": {}}}"#, json_f64(v));
+            let p = write_text(dir.path(), &format!("{field}_{label}.json"), &body);
+            let msg = err_text(load_qc_metrics(&p));
+            assert!(
+                msg.contains(field),
+                "{field} {label} must be refused naming the field, got: {msg}"
+            );
+            // The vector check refuses it too.
+            let mut qc = DosageQcVector::default();
+            if field == "gc_fraction" {
+                qc.gc_fraction = Some(v);
+            } else {
+                qc.singleton_fraction = Some(v);
+            }
+            assert!(qc.validate().is_err(), "{field} {label} via validate");
+        }
+        // The boundaries themselves stay valid.
+        for v in [0.0, 1.0] {
+            let p = write_text(
+                dir.path(),
+                &format!("{field}_edge.json"),
+                &format!(r#"{{"{field}": {v:?}}}"#),
+            );
+            load_qc_metrics(&p).unwrap();
+        }
+    }
+}
+
+#[test]
+fn qc_lengths_refuse_just_below_zero_q06() {
+    let dir = tempfile::tempdir().unwrap();
+    let below_zero = -f64::from_bits(1);
+    for field in [
+        "usable_read_len_median",
+        "usable_read_len_mean",
+        "usable_read_len_p10",
+        "usable_read_len_p90",
+    ] {
+        let p = write_text(
+            dir.path(),
+            &format!("{field}_below_zero.json"),
+            &format!(r#"{{"{field}": {}}}"#, json_f64(below_zero)),
+        );
+        let msg = err_text(load_qc_metrics(&p));
+        assert!(msg.contains(field), "{field}: {msg}");
+        let p0 = write_text(
+            dir.path(),
+            &format!("{field}_zero.json"),
+            &format!(r#"{{"{field}": 0.0}}"#),
+        );
+        load_qc_metrics(&p0).unwrap();
+    }
+}
+
+#[test]
+fn qc_wrapper_holding_each_accepted_key_reads_q11() {
+    let dir = tempfile::tempdir().unwrap();
+    // Every key inside "qc", one at a time.
+    for key in QC_FIELDS.iter().chain(QC_METADATA_KEYS.iter()) {
+        let p = write_text(
+            dir.path(),
+            &format!("wrap_inner_{key}.json"),
+            &format!(r#"{{"qc": {{"{key}": {}}}}}"#, valid_qc_value(key)),
+        );
+        load_qc_metrics(&p).unwrap_or_else(|e| panic!("wrapper qc key {key} refused: {e:#}"));
+    }
+    // Every other top-level key a wrapper may carry, beside "qc".
+    for key in QC_WRAPPER_KEYS {
+        let p = write_text(
+            dir.path(),
+            &format!("wrap_outer_{key}.json"),
+            &format!(r#"{{"{key}": "x", "qc": {{"n50": 9}}}}"#),
+        );
+        let q = load_qc_metrics(&p)
+            .unwrap_or_else(|e| panic!("wrapper top-level key {key} refused: {e:#}"));
+        assert_eq!(q.n50, Some(9));
+    }
+    // All of them at once.
+    let outer: Vec<String> = QC_WRAPPER_KEYS
+        .iter()
+        .map(|k| format!(r#""{k}": 1"#))
+        .collect();
+    let inner: Vec<String> = QC_FIELDS
+        .iter()
+        .chain(QC_METADATA_KEYS.iter())
+        .map(|k| format!(r#""{k}": {}"#, valid_qc_value(k)))
+        .collect();
+    let p = write_text(
+        dir.path(),
+        "wrap_all.json",
+        &format!(
+            r#"{{{}, "qc": {{{}}}}}"#,
+            outer.join(", "),
+            inner.join(", ")
+        ),
+    );
+    let q = load_qc_metrics(&p).unwrap();
+    assert_eq!(q.total_reads, Some(7));
+    assert_eq!(q.singleton_fraction, Some(0.5));
+}
+
+#[test]
+fn extract_sample_dosage_refuses_qc_vector_with_fraction_one_and_a_half_q12() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let core = gen_distinct_kmers_u64(134012, k, 10);
+    let panel = CorePanel::new(k, InputType::Reads, None, core.clone()).unwrap();
+    let items: Vec<(String, u32)> = core.iter().map(|s| (s.clone(), 20)).collect();
+    let tab = dir.path().join("q12.ktab");
+    write_ktab_u64(&tab, "sample", k, InputModality::Reads, &items);
+    for qc in [
+        DosageQcVector {
+            gc_fraction: Some(1.5),
+            ..Default::default()
+        },
+        DosageQcVector {
+            singleton_fraction: Some(1.5),
+            ..Default::default()
+        },
+    ] {
+        let err = extract_sample_dosage(&tab, &panel, None, Some(&qc), &DosageConfig::default())
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("1.5"),
+            "expected the 1.5 fraction to be named, got: {err:#}"
+        );
+    }
+    // The same table with a valid vector reads.
+    let ok = DosageQcVector {
+        gc_fraction: Some(0.5),
+        ..Default::default()
+    };
+    extract_sample_dosage(&tab, &panel, None, Some(&ok), &DosageConfig::default()).unwrap();
+}
+
+#[test]
+fn cli_dosage_json_reads_back_all_eleven_qc_fields_each_with_its_own_value_q13_q14() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let core = gen_distinct_kmers_u64(134013, k, 10);
+    let panel = CorePanel::new(k, InputType::Reads, None, core.clone()).unwrap();
+    let panel_path = write_text(
+        dir.path(),
+        "panel_q13.json",
+        &serde_json::to_string(&panel).unwrap(),
+    );
+    let items: Vec<(String, u32)> = core.iter().map(|s| (s.clone(), 20)).collect();
+    let tab_path = dir.path().join("q13.ktab");
+    write_ktab_u64(&tab_path, "sample", k, InputModality::Reads, &items);
+
+    // One distinct value per field, so a swapped or dropped field changes the read-back.
+    let expected: [(&str, &str); 11] = [
+        ("total_reads", "1001"),
+        ("total_bases", "2002"),
+        ("valid_bases", "3003"),
+        ("masked_bases", "4004"),
+        ("gc_fraction", "0.4101"),
+        ("usable_read_len_median", "151.5"),
+        ("usable_read_len_mean", "149.25"),
+        ("usable_read_len_p10", "101.125"),
+        ("usable_read_len_p90", "250.75"),
+        ("n50", "12345"),
+        ("singleton_fraction", "0.0707"),
+    ];
+    let inner: Vec<String> = expected
+        .iter()
+        .map(|(f, v)| format!(r#""{f}": {v}"#))
+        .collect();
+    let bare = format!("{{{}}}", inner.join(", "));
+    let wrapped = format!(
+        r#"{{"sample": "s", "k": 21, "qc": {{{}}}}}"#,
+        inner.join(", ")
+    );
+    for (label, body) in [("bare_q13", bare), ("wrapped_q14", wrapped)] {
+        let qc_path = write_text(dir.path(), &format!("qc_{label}.json"), &body);
+        let out_path = dir.path().join(format!("out_{label}.json"));
+        let res = grm_bin()
+            .args([
+                "kcount",
+                "dosage",
+                "--table",
+                tab_path.to_str().unwrap(),
+                "--core-panel",
+                panel_path.to_str().unwrap(),
+                "--qc-json",
+                qc_path.to_str().unwrap(),
+                "--out",
+                out_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let dj: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&out_path).unwrap()).unwrap();
+        let qc = dj["qc"].as_object().unwrap();
+        assert_eq!(qc.len(), 11, "{label}: dosage.json qc has 11 fields");
+        for (field, literal) in expected {
+            let want: serde_json::Value = serde_json::from_str(literal).unwrap();
+            assert_eq!(
+                qc[field], want,
+                "{label}: dosage.json qc.{field} must read back {literal}"
+            );
+        }
+    }
+}
+
+#[test]
+fn qc_near_miss_of_each_accepted_key_is_refused_q18() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut n = 0;
+    for key in QC_FIELDS.iter().chain(QC_METADATA_KEYS.iter()) {
+        let mut upper = key.to_string();
+        upper[..1].make_ascii_uppercase();
+        let near = [
+            key[..key.len() - 1].to_string(), // total_base for total_bases
+            format!("{key}s"),
+            upper,
+            key.replace('_', "-"),
+        ];
+        for miss in near {
+            if miss == *key {
+                continue; // n50 has no underscore to swap
+            }
+            let bare = write_text(
+                dir.path(),
+                &format!("near_bare_{n}.json"),
+                &format!(r#"{{"{miss}": {}}}"#, valid_qc_value(key)),
+            );
+            assert!(
+                load_qc_metrics(&bare).is_err(),
+                "near miss {miss:?} of {key} was accepted (bare)"
+            );
+            let wrapped = write_text(
+                dir.path(),
+                &format!("near_wrapped_{n}.json"),
+                &format!(r#"{{"qc": {{"{miss}": {}}}}}"#, valid_qc_value(key)),
+            );
+            assert!(
+                load_qc_metrics(&wrapped).is_err(),
+                "near miss {miss:?} of {key} was accepted (wrapped)"
+            );
+            n += 1;
+        }
+    }
+    // The same near misses of the wrapper's own top-level keys, beside a valid "qc".
+    for key in QC_WRAPPER_KEYS {
+        let mut upper = key.to_string();
+        upper[..1].make_ascii_uppercase();
+        for miss in [
+            key[..key.len() - 1].to_string(),
+            format!("{key}s"),
+            upper,
+            key.replace('_', "-"),
+        ] {
+            if miss == key {
+                continue; // `k` has no underscore to swap
+            }
+            let p = write_text(
+                dir.path(),
+                &format!("near_outer_{n}.json"),
+                &format!(r#"{{"{miss}": 1, "qc": {{"n50": 9}}}}"#),
+            );
+            assert!(
+                load_qc_metrics(&p).is_err(),
+                "near miss {miss:?} of wrapper key {key} was accepted"
+            );
+            n += 1;
+        }
+    }
+    assert!(n >= 100, "expected many near misses, ran {n}");
+}
+
+#[test]
+fn qc_non_finite_error_message_says_finite_q08() {
+    for (label, qc) in [
+        (
+            "gc_nan",
+            DosageQcVector {
+                gc_fraction: Some(f64::NAN),
+                ..Default::default()
+            },
+        ),
+        (
+            "singleton_inf",
+            DosageQcVector {
+                singleton_fraction: Some(f64::INFINITY),
+                ..Default::default()
+            },
+        ),
+        (
+            "len_median_nan",
+            DosageQcVector {
+                usable_read_len_median: Some(f64::NAN),
+                ..Default::default()
+            },
+        ),
+        (
+            "len_p90_neg_inf",
+            DosageQcVector {
+                usable_read_len_p90: Some(f64::NEG_INFINITY),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let msg = err_text(qc.validate());
+        assert!(
+            msg.contains("finite"),
+            "{label}: non-finite error must say finite, got: {msg}"
+        );
+    }
+}
+
+/// `grm <args> --help` stdout with runs of whitespace folded to one space.
+fn help_text(args: &[&str]) -> String {
+    let out = grm_bin().args(args).arg("--help").output().unwrap();
+    assert!(out.status.success(), "{args:?} --help failed");
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn help_states_the_unchecked_kset_v1_note_h01() {
+    for args in [["kcount", "op"], ["kcount", "matrix-export"]] {
+        let h = help_text(&args);
+        assert!(
+            h.contains("`.kset` v1 inputs carry no digest and pass unchecked"),
+            "{args:?} help must carry the unchecked .kset v1 note, got: {h}"
+        );
+    }
+}
+
+#[test]
+fn help_states_the_cap_on_tables_h02() {
+    let h = help_text(&["kcount", "matrix-export"]);
+    assert!(
+        h.contains("capped at 4,096 tables") && h.contains("1 to 4,096 inputs"),
+        "matrix-export help must state the 4,096 table cap, got: {h}"
+    );
+    // `kcount op --help` also lists each subcommand's own range, so read the
+    // line that describes `op` itself from `kcount --help`.
+    let h = help_text(&["kcount"]);
+    assert!(
+        h.contains("across 2 to 4,096 `.kset` v1, `.grk`, or `.ktab` tables"),
+        "kcount help must state the 2 to 4,096 table range of op, got: {h}"
+    );
+}
+
+#[test]
+fn help_lists_the_accepted_qc_keys_and_the_null_rule_and_names_no_struct() {
+    let h = help_text(&["kcount", "dosage"]);
+    for key in QC_FIELDS.iter().chain(QC_METADATA_KEYS.iter()) {
+        assert!(h.contains(key), "dosage help must list {key}");
+    }
+    assert!(h.contains("A `null` value is refused"));
+    assert!(h.contains("a missing field is allowed"));
+    for banned in ["ReadQcMetrics", "CountSummary", "DosageQcVector"] {
+        assert!(!h.contains(banned), "dosage help must not name {banned}");
+    }
+}

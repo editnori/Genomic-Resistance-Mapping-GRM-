@@ -104,13 +104,14 @@ pub enum KcountCommand {
     },
     /// Streaming bucket-by-bucket set algebra (`union`, `intersect`, `diff`,
     /// `symdiff`) across 2 to 4,096 `.kset` v1, `.grk`, or `.ktab` tables.
+    /// `.kset` v1 inputs carry no digest and pass unchecked.
     Op {
         #[command(subcommand)]
         action: OpCommand,
     },
     /// Stream a sparse or dense feature matrix (`pa`, `counts`, or `dosage`)
     /// capped at 4,096 tables (1 to 4,096 inputs), defaulting column names to
-    /// `"s000001"`..
+    /// `"s000001"`.. `.kset` v1 inputs carry no digest and pass unchecked.
     MatrixExport {
         /// One to 4,096 input tables (`.kset` v1, `.grk`, or `.ktab`; `--mode
         /// dosage` requires verified counted `.ktab` tables matching the core
@@ -228,9 +229,21 @@ pub enum KcountCommand {
         /// Optional target/plasmid k-mer panel JSON.
         #[arg(long)]
         targets: Option<PathBuf>,
-        /// Optional metadata or QC JSON (matching `CountSummary` or
-        /// `ReadQcMetrics` fields). When omitted, every QC field serializes as
-        /// JSON `null`.
+        /// Optional QC JSON: a bare object of QC fields, or a wrapper
+        /// `{"qc": {...}}`. Accepted QC keys: `total_reads`, `total_bases`,
+        /// `valid_bases`, `masked_bases`, `gc_fraction`,
+        /// `usable_read_len_median`, `usable_read_len_mean`,
+        /// `usable_read_len_p10`, `usable_read_len_p90`, `n50`,
+        /// `singleton_fraction`, and the ignored `is_fastq` and
+        /// `min_qual_applied`. A wrapper may also carry the ignored top-level
+        /// keys `sample`, `k`, `key_width_bits`, `modality`, `min_count`,
+        /// `max_count`, `distinct_retained`, `max_count_retained`,
+        /// `saturated_counts`, `presence_only`, `spilled_to_disk`,
+        /// `partitions`, `minimizer_len`, `fnv64`, `keys_sha256`,
+        /// `counts_sha256`, `sketch_hex`, and `histogram`; a count-summary
+        /// file with extra keys is refused. A `null` value is refused, a
+        /// missing field is allowed, and a key written twice in one object is
+        /// refused. When omitted, every QC field serializes as JSON `null`.
         #[arg(long)]
         qc_json: Option<PathBuf>,
         /// Minimum count required for a k-mer to count as detected.
