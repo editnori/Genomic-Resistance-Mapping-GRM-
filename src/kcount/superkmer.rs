@@ -49,7 +49,6 @@ use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
-use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{BufRead, BufWriter, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
@@ -413,9 +412,12 @@ fn create_anonymous_spill_file(base: Option<&Path>, label: &str) -> Result<File>
 // Output path collision validation & memory-scaled worker concurrency
 // ---------------------------------------------------------------------------
 
-/// Normalizes an output path lexically and canonicalizes its longest existing
-/// ancestor so duplicate paths (including relative/`.`/`..`/symlinked parents)
-/// are detected reliably before Stage 1 begins.
+/// Canonicalizes the longest existing prefix of an output path as written,
+/// with its `.` and `..` components kept, so the kernel resolves each symlink
+/// before the `..` that follows it. The rest of the path does not exist yet,
+/// so it holds no symlink, and its `.` and `..` collapse lexically. Duplicate
+/// paths (relative, `.`, `..` and symlinked parents) are then detected before
+/// Stage 1 begins.
 fn normalize_output_path(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -424,35 +426,25 @@ fn normalize_output_path(path: &Path) -> PathBuf {
             .map(|cwd| cwd.join(path))
             .unwrap_or_else(|_| path.to_path_buf())
     };
-    let mut lex = PathBuf::new();
-    for comp in abs.components() {
+    let comps: Vec<Component> = abs.components().collect();
+    let mut split = comps.len();
+    let mut out = PathBuf::new();
+    while split > 0 {
+        let prefix: PathBuf = comps[..split].iter().collect();
+        if let Ok(canon) = fs::canonicalize(&prefix) {
+            out = canon;
+            break;
+        }
+        split -= 1;
+    }
+    for comp in &comps[split..] {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                lex.pop();
+                out.pop();
             }
-            other => lex.push(other.as_os_str()),
+            other => out.push(other.as_os_str()),
         }
-    }
-    let mut tail: Vec<OsString> = Vec::new();
-    let mut cur = lex.as_path();
-    let base = loop {
-        if cur.exists()
-            && let Ok(canon) = fs::canonicalize(cur)
-        {
-            break canon;
-        }
-        match (cur.parent(), cur.file_name()) {
-            (Some(p), Some(name)) => {
-                tail.push(name.to_os_string());
-                cur = p;
-            }
-            _ => break cur.to_path_buf(),
-        }
-    };
-    let mut out = base;
-    for seg in tail.into_iter().rev() {
-        out.push(seg);
     }
     out
 }

@@ -1490,6 +1490,38 @@ fn review_regressions_mixed_inputs_presence_only_duplicates_min_qual_and_empty_q
     .unwrap_err();
     assert!(format!("{dup_rel_err:#}").contains("duplicate output path"));
 
+    // A symlinked directory followed by `..`: the kernel resolves the link
+    // first, so link/../x names real/x, which a lexical collapse would miss.
+    let real_sub = dir.path().join("real").join("sub");
+    fs::create_dir_all(&real_sub).unwrap();
+    std::os::unix::fs::symlink(&real_sub, dir.path().join("link")).unwrap();
+    let dup_link_err = count_inputs(
+        std::slice::from_ref(&rep_fa),
+        &CountConfig {
+            k: 11,
+            out_path: dir.path().join("real").join("linked.ktab"),
+            meta_out: Some(dir.path().join("link").join("..").join("linked.ktab")),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        format!("{dup_link_err:#}").contains("duplicate output path"),
+        "{dup_link_err:#}"
+    );
+    count_inputs(
+        std::slice::from_ref(&rep_fa),
+        &CountConfig {
+            k: 11,
+            out_path: dir.path().join("real").join("linked.ktab"),
+            meta_out: Some(dir.path().join("link").join("..").join("linked.json")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(dir.path().join("real").join("linked.json").is_file());
+    assert!(KtabReader::open_verified(&dir.path().join("real").join("linked.ktab")).is_ok());
+
     let part_collision_err = count_inputs(
         std::slice::from_ref(&rep_fa),
         &CountConfig {
