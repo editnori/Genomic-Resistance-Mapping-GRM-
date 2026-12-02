@@ -1,20 +1,24 @@
-//! Verbatim checked-header-decoding, RLE-expansion, streaming-index, and
-//! count-finalization kernels extracted from:
-//! - `feat/kcount-1-keys-formats` (`81d1978d`):
-//!   `src/kcount/format.rs` (`.grk`, `.ktab`, `.prof.bin` headers, bucket and
-//!   decode guards, `MAX_PROFILE_RUN = 256` RLE expansion cap, `saturated_counts
-//!   <= counts_at_cap`, zigzag, ULEB128)
-//! - `feat/kcount-3-archive-preflight` (`1553841e`):
-//!   `src/kcount/spss.rs` (`.spss` header and layout phases 1 and 2,
-//!   trailing-padding mask, `PackedBaseStream` bounds, simplitig length step)
+//! Extracted pure-Rust mirror of checked-header-decoding, RLE-expansion,
+//! streaming-index, SPSS key-validation, and count-finalization kernels
+//! synchronized with `feat/kcount-3-archive-preflight` (`2041110f`, stacked
+//! on `main` `cf156967`):
+//! - `src/kcount/format.rs` (`.grk`, `.ktab`, `.prof.bin` headers, bucket and
+//!   decode guards, `min_count` bounds, `MAX_PROFILE_RUN = 256` RLE expansion
+//!   cap, `saturated_counts <= counts_at_cap`, zigzag, ULEB128)
+//! - `src/kcount/spss.rs` (`.spss` header and layout phases 1 and 2,
+//!   `write_spss_from_mixed` key-width / `< 4^k` / even-`k` palindrome checks,
+//!   `[48..80]` digest-slot bounds, single-pass `PackedBaseStream` sequential
+//!   refill and trailing zero-bit padding check, simplitig length step)
 //! - Pure `u32` saturation specification (`finalize_u32_count`, `MAX_COUNT = u32::MAX`)
 //!
-//! To allow Kani CBMC to verify every branch without heap-allocating formatted
+//! To let Kani CBMC verify every branch without heap-allocating formatted
 //! `anyhow::Error` strings, `anyhow::Result<T>` is mapped to a zero-allocation
-//! `Result<T, HeaderError>` while keeping every arithmetic operation, bounds
-//! check, slice index, and `try_from` guard identical to the upstream code.
+//! `Result<T, HeaderError>` while mirroring the arithmetic operations, bounds
+//! checks, slice indices, and `try_from` guards of the live implementation.
 
-use crate::key_kernel::{BUCKETS, BUCKET_BITS, MAX_K, MAX_K_U64, MIN_K};
+use crate::key_kernel::{
+    reverse_complement_u128, reverse_complement_u64, BUCKETS, BUCKET_BITS, MAX_K, MAX_K_U64, MIN_K,
+};
 
 pub const MAGIC_GRKSET: &[u8; 8] = b"GRMKGR1\0";
 pub const MAGIC_KTAB: &[u8; 8] = b"GRMKTB1\0";
@@ -105,7 +109,7 @@ fn read_u64_le(bytes: &[u8]) -> Result<u64, HeaderError> {
 }
 
 // ---------------------------------------------------------------------------
-// 1. GRMKGR1 (.grk) header & bucket table validation (`format.rs:1085-1276`)
+// 1. GRMKGR1 (.grk) header & bucket table validation (`format.rs:1204-1503`)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,8 +124,8 @@ pub struct ParsedGrkHeader {
     pub payload_total: u64,
 }
 
-/// Exact header validation of `GrKsetReader::open_unverified`
-/// (`src/kcount/format.rs:1085-1159`).
+/// Mirrors header validation of `parse_grk_parts`
+/// (`src/kcount/format.rs:1204-1261`).
 pub fn parse_grk_header(head: &[u8], file_len: u64) -> Result<ParsedGrkHeader, HeaderError> {
     if file_len < GRK_HEADER_LEN as u64 || head.len() < GRK_HEADER_LEN {
         return Err(HeaderError::Truncated);
@@ -172,8 +176,8 @@ pub fn parse_grk_header(head: &[u8], file_len: u64) -> Result<ParsedGrkHeader, H
     })
 }
 
-/// Per-bucket validation step from `GrKsetReader::open_unverified`
-/// (`src/kcount/format.rs:1166-1190`).
+/// Mirrors the per-bucket validation step of `parse_grk_parts`
+/// (`src/kcount/format.rs:1297-1327`).
 pub fn validate_grk_bucket_step(
     off_b: u64,
     off_next: u64,
@@ -200,8 +204,8 @@ pub fn validate_grk_bucket_step(
     Ok((plen, new_sum))
 }
 
-/// Checked bucket read slice calculation from `GrKsetReader::read_bucket`
-/// (`src/kcount/format.rs:1255-1274`).
+/// Mirrors checked bucket read slice math in `GrKsetReader::read_verified_key_bucket`
+/// and `GrKsetReader::read_bucket` (`src/kcount/format.rs:1458-1503`).
 pub fn validate_grk_read_bucket(
     bucket: usize,
     data_start: u64,
@@ -220,7 +224,7 @@ pub fn validate_grk_read_bucket(
 }
 
 // ---------------------------------------------------------------------------
-// 2. GRMKTB1 (.ktab) header, section & decoded-count checks (`format.rs:1371-1712`)
+// 2. GRMKTB1 (.ktab) header, section & decoded-count checks (`format.rs:1596-2133`)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,8 +243,8 @@ pub struct ParsedKtabHeader {
     pub key_data_start: u64,
 }
 
-/// Exact header validation of `KtabReader::open_unverified`
-/// (`src/kcount/format.rs:1371-1470`).
+/// Mirrors header validation of `parse_ktab_parts`
+/// (`src/kcount/format.rs:1596-1706`).
 pub fn parse_ktab_header(head: &[u8], file_len: u64) -> Result<ParsedKtabHeader, HeaderError> {
     if file_len < KTAB_HEADER_LEN as u64 || head.len() < KTAB_HEADER_LEN {
         return Err(HeaderError::Truncated);
@@ -289,7 +293,11 @@ pub fn parse_ktab_header(head: &[u8], file_len: u64) -> Result<ParsedKtabHeader,
     if saturated_counts > 0 && max_count_observed != MAX_COUNT {
         return Err(HeaderError::InconsistentMetadata);
     }
-    if n_kmers == 0 && max_count_observed != 0 {
+    if n_kmers == 0 {
+        if max_count_observed != 0 {
+            return Err(HeaderError::InconsistentMetadata);
+        }
+    } else if min_count > max_count_observed {
         return Err(HeaderError::InconsistentMetadata);
     }
 
@@ -319,15 +327,22 @@ pub fn parse_ktab_header(head: &[u8], file_len: u64) -> Result<ParsedKtabHeader,
     })
 }
 
-/// Decoded count-summary validation from `KtabReader::read_all`
-/// (`src/kcount/format.rs:1699-1710`) and `write_ktab_from_buckets`
-/// (`src/kcount/format.rs:873-888`), enforcing `saturated_counts <= counts_at_cap`.
+/// Mirrors decoded count-summary validation from `KtabReader::read_all`
+/// (`src/kcount/format.rs:2113-2131`), `KtabReader::read_bucket`
+/// (`src/kcount/format.rs:2080-2089`), and `write_ktab_from_buckets`
+/// (`src/kcount/format.rs:965-1007`), enforcing `min_count <= observed_min`
+/// when `n_kmers > 0`, `observed_max == max_count_observed`, and
+/// `saturated_counts <= counts_at_cap`.
 pub fn validate_ktab_decoded_counts_meta(
     h: &ParsedKtabHeader,
+    observed_min: u32,
     observed_max: u32,
     counts_at_cap: u64,
 ) -> Result<(), HeaderError> {
     if counts_at_cap > h.n_kmers {
+        return Err(HeaderError::InconsistentMetadata);
+    }
+    if h.n_kmers > 0 && (observed_min > observed_max || h.min_count > observed_min) {
         return Err(HeaderError::InconsistentMetadata);
     }
     if observed_max != h.max_count_observed {
@@ -339,8 +354,8 @@ pub fn validate_ktab_decoded_counts_meta(
     Ok(())
 }
 
-/// Section-length validation from `KtabReader::open_unverified`
-/// (`src/kcount/format.rs:1499-1511`).
+/// Mirrors section-length validation of `parse_ktab_parts`
+/// (`src/kcount/format.rs:1743-1755`).
 pub fn validate_ktab_sections(
     file_len: u64,
     key_data_start: u64,
@@ -363,8 +378,8 @@ pub fn validate_ktab_sections(
     Ok(count_data_start)
 }
 
-/// Per-bucket validation step from `KtabReader::open_unverified`
-/// (`src/kcount/format.rs:1514-1555`).
+/// Mirrors the per-bucket validation step of `parse_ktab_parts`
+/// (`src/kcount/format.rs:1757-1803`).
 pub fn validate_ktab_bucket_step(
     koff_b: u64,
     koff_next: u64,
@@ -404,8 +419,8 @@ pub fn validate_ktab_bucket_step(
     Ok((klen, clen, new_sum))
 }
 
-/// Pre-allocation bounds check of `decode_bucket_keys`
-/// (`src/kcount/format.rs:463-493`).
+/// Mirrors pre-allocation bounds checks of `decode_bucket_keys`
+/// (`src/kcount/format.rs:534-564`).
 pub fn validate_decode_bucket_keys_guard(
     k: usize,
     bucket: usize,
@@ -445,8 +460,8 @@ pub fn validate_decode_bucket_keys_guard(
     Ok(r)
 }
 
-/// Pre-allocation bounds check of `decode_bucket_counts`
-/// (`src/kcount/format.rs:593-702`).
+/// Mirrors pre-allocation bounds checks of `decode_bucket_counts`
+/// (`src/kcount/format.rs:664-744`).
 pub fn validate_decode_bucket_counts_guard(
     n: u32,
     presence_only: bool,
@@ -484,9 +499,7 @@ pub fn validate_decode_bucket_counts_guard(
             Ok(n_usize)
         }
         COUNT_MODE_U16_ESC => {
-            let min_bytes = (n as u64)
-                .checked_mul(2)
-                .ok_or(HeaderError::Overflow)?;
+            let min_bytes = (n as u64).checked_mul(2).ok_or(HeaderError::Overflow)?;
             if (payload_len as u64) < min_bytes {
                 return Err(HeaderError::Truncated);
             }
@@ -497,7 +510,7 @@ pub fn validate_decode_bucket_counts_guard(
 }
 
 // ---------------------------------------------------------------------------
-// 3. GRMPRF1 (.prof.bin) header, record & RLE guards (`format.rs:2128-2537`)
+// 3. GRMPRF1 (.prof.bin) header, record & RLE guards (`format.rs:2616-3152`)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -513,10 +526,13 @@ pub struct ParsedProfileHeader {
     pub eager_cap: usize,
 }
 
-/// Exact header validation of `parse_profile_header`
-/// (`src/kcount/format.rs:2314-2393`) plus `read_profiles_verified` eager
-/// reserve calculation (`src/kcount/format.rs:2421-2424`).
-pub fn parse_profile_header(head: &[u8], file_len: u64) -> Result<ParsedProfileHeader, HeaderError> {
+/// Mirrors `parse_profile_header_bytes` / `parse_profile_header`
+/// (`src/kcount/format.rs:2802-2889`) plus `read_profiles_verified` eager
+/// reserve calculation (`src/kcount/format.rs:3018-3022`).
+pub fn parse_profile_header(
+    head: &[u8],
+    file_len: u64,
+) -> Result<ParsedProfileHeader, HeaderError> {
     if file_len < PROF_HEADER_LEN as u64 || head.len() < PROF_HEADER_LEN {
         return Err(HeaderError::Truncated);
     }
@@ -557,10 +573,7 @@ pub fn parse_profile_header(head: &[u8], file_len: u64) -> Result<ParsedProfileH
         return Err(HeaderError::Truncated);
     }
     if n_sequences == 0
-        && (body_bytes != 0
-            || total_bases != 0
-            || max_count_observed != 0
-            || saturated_counts != 0)
+        && (body_bytes != 0 || total_bases != 0 || max_count_observed != 0 || saturated_counts != 0)
     {
         return Err(HeaderError::InconsistentMetadata);
     }
@@ -580,8 +593,8 @@ pub fn parse_profile_header(head: &[u8], file_len: u64) -> Result<ParsedProfileH
     })
 }
 
-/// Post-decode summary validation from `read_profiles_verified`
-/// (`src/kcount/format.rs:2513-2535`), enforcing `saturated_counts <= counts_at_cap`.
+/// Mirrors post-decode summary validation from `read_profiles_verified`
+/// (`src/kcount/format.rs:3110-3132`), enforcing `saturated_counts <= counts_at_cap`.
 pub fn validate_profile_decoded_counts_meta(
     h: &ParsedProfileHeader,
     remaining: u64,
@@ -614,9 +627,10 @@ pub struct ParsedProfileRecordHeader {
     pub next_remaining: u64,
 }
 
-/// Exact per-record header bounds check from `read_profiles_verified`
-/// (`src/kcount/format.rs:2434-2494`), including the `MAX_PROFILE_POSITIONS_PER_PAYLOAD_BYTE`
-/// (86) RLE expansion cap enforced before allocating `payload`.
+/// Mirrors per-record header bounds checks from `read_profiles_verified`
+/// (`src/kcount/format.rs:3030-3091`), including the
+/// `MAX_PROFILE_POSITIONS_PER_PAYLOAD_BYTE` (86) RLE expansion cap enforced
+/// before allocating `payload`.
 pub fn validate_profile_record_header(
     mut pos: u64,
     mut remaining: u64,
@@ -669,7 +683,8 @@ pub fn validate_profile_record_header(
     })
 }
 
-/// Pre-allocation guard of `decode_profile_runs` (`src/kcount/format.rs:2155-2175`).
+/// Mirrors the pre-allocation guard of `decode_profile_runs`
+/// (`src/kcount/format.rs:2642-2662`).
 pub fn validate_decode_profile_runs_guard(
     payload_len: usize,
     n_positions: usize,
@@ -692,8 +707,8 @@ pub fn validate_decode_profile_runs_guard(
     Ok(n_positions.min(65_536))
 }
 
-/// Single-entry decoder step of `decode_profile_runs`
-/// (`src/kcount/format.rs:2181-2205`).
+/// Mirrors the single-entry decoder step of `decode_profile_runs`
+/// (`src/kcount/format.rs:2668-2694`).
 pub fn decode_profile_run_step(
     bytes: &[u8],
     pos: &mut usize,
@@ -723,7 +738,7 @@ pub fn decode_profile_run_step(
 }
 
 /// Stack-buffered mirror of one emitted RLE entry in `encode_profile_runs`
-/// (`src/kcount/format.rs:2141-2143`).
+/// (`src/kcount/format.rs:2629-2631`).
 pub fn encode_profile_run_entry(
     prev: u32,
     val: u32,
@@ -750,7 +765,7 @@ pub fn encode_profile_run_entry(
 }
 
 // ---------------------------------------------------------------------------
-// 4. GRMSPS1 (.spss) header, layout, padding & PackedBaseStream (`spss.rs`)
+// 4. GRMSPS1 (.spss) header, layout, key checks & PackedBaseStream (`spss.rs`)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -776,9 +791,13 @@ pub struct ParsedSpssLayout {
     pub packed_len: usize,
 }
 
-/// Phase 1 of `parse_spss_header_and_layout` (`src/kcount/spss.rs:641-726`),
-/// executed strictly before any dynamic allocation (including `name_bytes`).
-pub fn parse_spss_header_phase1(head: &[u8], file_len: u64) -> Result<ParsedSpssPhase1, HeaderError> {
+/// Phase 1 mirror of `parse_spss_header_and_layout`
+/// (`src/kcount/spss.rs:898-992`), executed strictly before any dynamic
+/// allocation (including `name_bytes`).
+pub fn parse_spss_header_phase1(
+    head: &[u8],
+    file_len: u64,
+) -> Result<ParsedSpssPhase1, HeaderError> {
     let min_file_len = (SPSS_HEADER_LEN as u64) + 8;
     if file_len < min_file_len || head.len() < SPSS_HEADER_LEN {
         return Err(HeaderError::Truncated);
@@ -822,9 +841,7 @@ pub fn parse_spss_header_phase1(head: &[u8], file_len: u64) -> Result<ParsedSpss
     let len_field_off = (SPSS_HEADER_LEN as u64)
         .checked_add(name_len_u32 as u64)
         .ok_or(HeaderError::Overflow)?;
-    let body_start = len_field_off
-        .checked_add(8)
-        .ok_or(HeaderError::Overflow)?;
+    let body_start = len_field_off.checked_add(8).ok_or(HeaderError::Overflow)?;
     if body_start > file_len {
         return Err(HeaderError::Truncated);
     }
@@ -853,9 +870,9 @@ pub fn parse_spss_header_phase1(head: &[u8], file_len: u64) -> Result<ParsedSpss
     })
 }
 
-/// Phase 2 of `parse_spss_header_and_layout` (`src/kcount/spss.rs:734-768`),
-/// validating the 8-byte `lengths_byte_len` field and exact file size before
-/// allocating `len_bytes` or `lengths`.
+/// Phase 2 mirror of `parse_spss_header_and_layout`
+/// (`src/kcount/spss.rs:1003-1059`), validating the 8-byte `lengths_byte_len`
+/// field and exact file size before allocating `len_bytes` or `lengths`.
 pub fn parse_spss_layout_phase2(
     p1: &ParsedSpssPhase1,
     file_len: u64,
@@ -899,8 +916,77 @@ pub fn parse_spss_layout_phase2(
     })
 }
 
-/// Trailing padding file offset and valid-bit mask calculation from
-/// `open_verified_spss_stream` (`src/kcount/spss.rs:895-908`).
+/// Pure bounds and equality mirror of `verify_spss_digest_slot_and_len`
+/// (`src/kcount/spss.rs:134-157`), verifying `[SPSS_DIGEST_START..SPSS_DIGEST_END]`
+/// (`[48..80]`) against `expected_len`, `cur_len`, and the open-time 32-byte digest.
+pub fn validate_spss_digest_slot_and_len(
+    expected_len: u64,
+    cur_len: u64,
+    expected_digest: &[u8; 32],
+    disk_slot: &[u8; 32],
+) -> Result<(u64, u64), HeaderError> {
+    if cur_len != expected_len {
+        return Err(HeaderError::InconsistentMetadata);
+    }
+    if cur_len < SPSS_DIGEST_END as u64 {
+        return Err(HeaderError::Truncated);
+    }
+    if disk_slot != expected_digest {
+        return Err(HeaderError::InconsistentMetadata);
+    }
+    Ok((SPSS_DIGEST_START as u64, SPSS_DIGEST_END as u64))
+}
+
+/// Exact key-width check mirroring `write_spss_from_mixed_inner`
+/// (`src/kcount/spss.rs:536-542`): requires `k in 5..=64` and exact
+/// `width_bytes == want_width` (`8` for `k <= 32`, `16` for `k > 32`).
+#[inline]
+pub fn validate_spss_write_key_width(k: usize, width_bytes: usize) -> Result<usize, HeaderError> {
+    if !(MIN_K..=MAX_K).contains(&k) {
+        return Err(HeaderError::UnsupportedK);
+    }
+    let want_width = if k <= MAX_K_U64 { 8 } else { 16 };
+    if width_bytes != want_width {
+        return Err(HeaderError::KeyWidthMismatch);
+    }
+    Ok(want_width)
+}
+
+/// Per-key domain and canonicity checks mirroring `write_spss_from_mixed_inner`
+/// (`src/kcount/spss.rs:536-572`) and `validate_v1_bucket_keys`
+/// (`src/kcount/spss.rs:593-630`):
+/// - `k in 5..=64` and exact `width_bytes == want_width` (`8` for `k <= 32`, `16` for `k > 32`)
+/// - `mixed < 4^k` (`mixed <= mask`) and `raw < 4^k` (`raw <= mask`)
+/// - canonical check `raw <= rc(raw, k)` (accepting even-`k` palindromes `raw == rc`)
+#[inline]
+pub fn validate_spss_write_key(
+    k: usize,
+    width_bytes: usize,
+    mixed: u128,
+    raw: u128,
+) -> Result<(), HeaderError> {
+    validate_spss_write_key_width(k, width_bytes)?;
+    let mask = if 2 * k == 128 {
+        u128::MAX
+    } else {
+        (1u128 << (2 * k)) - 1
+    };
+    if mixed > mask || raw > mask {
+        return Err(HeaderError::OutOfRange);
+    }
+    let rc = if k <= MAX_K_U64 {
+        reverse_complement_u64(raw as u64, k) as u128
+    } else {
+        reverse_complement_u128(raw, k)
+    };
+    if raw > rc {
+        return Err(HeaderError::InconsistentMetadata);
+    }
+    Ok(())
+}
+
+/// Trailing padding valid-bit mask and final packed-byte offset mirror of
+/// `PackedBaseStream::finish` (`src/kcount/spss.rs:1171-1182`).
 #[inline]
 pub fn spss_trailing_padding_mask(
     total_bases: u64,
@@ -918,8 +1004,8 @@ pub fn spss_trailing_padding_mask(
     }
 }
 
-/// Single-simplitig ULEB128 length validation step from
-/// `open_verified_spss_stream` (`src/kcount/spss.rs:873-886`).
+/// Mirrors the single-simplitig ULEB128 length validation step from
+/// `open_spss_stream_from_file` (`src/kcount/spss.rs:1230-1246`).
 pub fn validate_spss_simplitig_len_step(
     k: usize,
     extra: u64,
@@ -937,20 +1023,24 @@ pub fn validate_spss_simplitig_len_step(
     Ok((l, new_sum))
 }
 
-/// Pure index, 64 KiB chunk refill, and 2-bit extraction state mirror of
-/// `PackedBaseStream` (`src/kcount/spss.rs:799-833`).
+/// Pure sequential 64 KiB chunk refill, hashed-byte tracking, and trailing-byte
+/// retention mirror of single-pass `PackedBaseStream`
+/// (`src/kcount/spss.rs:1082-1185`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PackedBaseStreamState {
     pub packed_off: u64,
     pub packed_len: usize,
     pub buf_start: usize,
     pub buf_end: usize,
+    pub hashed_bytes: usize,
+    pub last_byte: Option<u8>,
 }
 
 /// Result of one `PackedBaseStream::base_at(base_idx)` call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PackedBaseAccess {
-    /// On a cache miss, `(file_offset, read_len)` passed to `read_exact_at`.
+    /// On a sequential refill, `(file_offset, read_len)` passed to `read_exact_at`
+    /// and fed directly into the single-pass `SHA-256` context.
     pub refill: Option<(u64, usize)>,
     /// Index into the 64 KiB buffer (`byte_idx - buf_start`).
     pub buf_index: usize,
@@ -958,6 +1048,8 @@ pub struct PackedBaseAccess {
     pub bit_shift: usize,
     /// Extracted 2-bit base code (`0..=3`).
     pub base_code: u128,
+    /// Remaining unhashed bytes in the packed base section (`packed_len - hashed_bytes`).
+    pub remaining_after: usize,
 }
 
 impl PackedBaseStreamState {
@@ -967,45 +1059,105 @@ impl PackedBaseStreamState {
             packed_len,
             buf_start: 0,
             buf_end: 0,
+            hashed_bytes: 0,
+            last_byte: None,
         }
     }
 
-    /// Exact index, refill slice, and bit-shift computation of
-    /// `PackedBaseStream::base_at` (`src/kcount/spss.rs:821-832`).
+    /// Mirrors `PackedBaseStream::base_at` (`src/kcount/spss.rs:1124-1161`),
+    /// enforcing sequential refill (`byte_idx == hashed_bytes`), no rewind past
+    /// `buf_start`, remaining-length bounds, and retention of the final hashed
+    /// byte when `buf_end == packed_len`.
     #[inline]
-    pub fn step_base_at(&mut self, base_idx: usize, byte_val: u8) -> PackedBaseAccess {
+    pub fn step_base_at(
+        &mut self,
+        base_idx: usize,
+        byte_val: u8,
+        refill_last_byte: u8,
+    ) -> Result<PackedBaseAccess, HeaderError> {
         let byte_idx = base_idx >> 2;
-        let refill = if byte_idx < self.buf_start || byte_idx >= self.buf_end {
-            let take = (self.packed_len - byte_idx).min(SPSS_STREAM_BUF_LEN);
-            let file_off = self.packed_off + byte_idx as u64;
+        if byte_idx >= self.packed_len {
+            return Err(HeaderError::OutOfRange);
+        }
+        let refill = if byte_idx >= self.buf_end {
+            if byte_idx != self.hashed_bytes {
+                return Err(HeaderError::InconsistentMetadata);
+            }
+            let remaining = self.packed_len - byte_idx;
+            let take = remaining.min(SPSS_STREAM_BUF_LEN);
+            let file_off = self
+                .packed_off
+                .checked_add(byte_idx as u64)
+                .ok_or(HeaderError::Overflow)?;
             self.buf_start = byte_idx;
             self.buf_end = byte_idx + take;
+            self.hashed_bytes = self
+                .hashed_bytes
+                .checked_add(take)
+                .ok_or(HeaderError::Overflow)?;
+            if self.buf_end == self.packed_len && take > 0 {
+                self.last_byte = Some(refill_last_byte);
+            }
             Some((file_off, take))
         } else {
             None
         };
+        if byte_idx < self.buf_start {
+            return Err(HeaderError::InconsistentMetadata);
+        }
+        let remaining_after = self
+            .packed_len
+            .checked_sub(self.hashed_bytes)
+            .ok_or(HeaderError::InconsistentMetadata)?;
         let buf_index = byte_idx - self.buf_start;
         let bit_shift = (base_idx & 3) * 2;
-        let base_code = ((byte_val >> bit_shift) & 3) as u128;
-        PackedBaseAccess {
+        let selected_byte = if refill.is_some()
+            && self.buf_end == self.packed_len
+            && byte_idx + 1 == self.packed_len
+        {
+            refill_last_byte
+        } else {
+            byte_val
+        };
+        let base_code = ((selected_byte >> bit_shift) & 3) as u128;
+        Ok(PackedBaseAccess {
             refill,
             buf_index,
             bit_shift,
             base_code,
+            remaining_after,
+        })
+    }
+
+    /// Mirrors `PackedBaseStream::finish` (`src/kcount/spss.rs:1163-1184`),
+    /// enforcing that all `packed_len` bytes were hashed and that trailing
+    /// padding bits on the exact final hashed byte are zero.
+    #[inline]
+    pub fn finish(&self, total_bases: u64) -> Result<(), HeaderError> {
+        if self.hashed_bytes != self.packed_len {
+            return Err(HeaderError::InconsistentMetadata);
         }
+        let rem_bases = (total_bases % 4) as u32;
+        if rem_bases != 0 && self.packed_len > 0 {
+            let Some(last_byte) = self.last_byte else {
+                return Err(HeaderError::InconsistentMetadata);
+            };
+            let valid_mask = (1u8 << (rem_bases * 2)) - 1;
+            if (last_byte & !valid_mask) != 0 {
+                return Err(HeaderError::NonZeroReserved);
+            }
+        }
+        Ok(())
     }
 }
 
 // ---------------------------------------------------------------------------
-// 5. Count finalization spec & ZigZag / ULEB128 (`format.rs:2086-2123`)
+// 5. Count finalization spec & ZigZag / ULEB128 (`format.rs:2574-2611`)
 // ---------------------------------------------------------------------------
 
 /// Pure arithmetic specification of `u32` count capping at `MAX_COUNT = 2^32 - 1`.
 #[inline]
-pub fn finalize_u32_count(
-    raw: u64,
-    allow_saturation: bool,
-) -> Result<(u32, bool), HeaderError> {
+pub fn finalize_u32_count(raw: u64, allow_saturation: bool) -> Result<(u32, bool), HeaderError> {
     if raw <= MAX_COUNT as u64 {
         Ok((raw as u32, false))
     } else if allow_saturation {
@@ -1015,19 +1167,19 @@ pub fn finalize_u32_count(
     }
 }
 
-/// Exact copy of `zigzag_encode` (`src/kcount/format.rs:2116-2118`).
+/// Mirrors `zigzag_encode` (`src/kcount/format.rs:2604-2606`).
 #[inline]
 pub fn zigzag_encode(delta: i64) -> u64 {
     ((delta << 1) ^ (delta >> 63)) as u64
 }
 
-/// Exact copy of `zigzag_decode` (`src/kcount/format.rs:2121-2123`).
+/// Mirrors `zigzag_decode` (`src/kcount/format.rs:2609-2611`).
 #[inline]
 pub fn zigzag_decode(z: u64) -> i64 {
     ((z >> 1) as i64) ^ -((z & 1) as i64)
 }
 
-/// Stack-buffered mirror of `put_uleb` (`src/kcount/format.rs:2086-2092`).
+/// Stack-buffered mirror of `put_uleb` (`src/kcount/format.rs:2574-2580`).
 #[inline]
 pub fn put_uleb_buf(mut v: u64) -> ([u8; 10], usize) {
     let mut out = [0u8; 10];
@@ -1042,7 +1194,7 @@ pub fn put_uleb_buf(mut v: u64) -> ([u8; 10], usize) {
     (out, len)
 }
 
-/// Exact copy of `get_uleb` (`src/kcount/format.rs:2094-2113`).
+/// Mirrors `get_uleb` (`src/kcount/format.rs:2582-2601`).
 #[inline]
 pub fn get_uleb(data: &[u8], pos: &mut usize) -> Result<u64, HeaderError> {
     let mut v = 0u64;

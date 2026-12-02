@@ -1,5 +1,6 @@
 //! Standalone offline formal verification harness for pure `grm kcount`
-//! bit-level and checked-header-decoding kernels.
+//! bit-level and checked-header-decoding kernels synchronized with
+//! `feat/kcount-3-archive-preflight` (`2041110f`, stacked on `main` `cf156967`).
 //!
 //! Zero external crate dependencies and zero edits to the repository root's
 //! `Cargo.toml`, `Cargo.lock`, or `src/`.
@@ -10,10 +11,24 @@ pub mod key_kernel;
 #[cfg(kani)]
 mod kani_proofs;
 
+/// Unit tests using synthetic / made-up inputs and golden mixer vectors.
 #[cfg(test)]
 mod tests {
     use crate::header_kernel::*;
     use crate::key_kernel::*;
+
+    fn pack_acgt_u128(seq: &str) -> u128 {
+        seq.bytes().fold(0u128, |acc, b| {
+            let c = match b {
+                b'A' => 0u128,
+                b'C' => 1,
+                b'G' => 2,
+                b'T' => 3,
+                _ => panic!("unexpected synthetic base"),
+            };
+            (acc << 2) | c
+        })
+    }
 
     /// Exact algebraic proof of mixer bijectivity across EVERY `k = 5..=64`.
     ///
@@ -42,6 +57,14 @@ mod tests {
             assert_eq!(s64.bits(), bits);
             assert_eq!(s128.bits(), bits);
             assert_eq!(s128.mask(), mask as u128);
+
+            for &sample in &[0u64, 1, mask, 0xdead_beef_cafe_babe & mask] {
+                let rc_key = reverse_complement_u64(sample, k);
+                let rc_dna = dna_reverse_complement_u64(sample, k);
+                let rc_slow = reverse_complement_u64_slow(sample, k);
+                assert_eq!(rc_key, rc_slow);
+                assert_eq!(rc_dna, rc_slow);
+            }
 
             for &sh in s64.shifts() {
                 assert!(sh >= 1 && sh < bits, "k={k}: invalid u64 shift {sh}");
@@ -249,13 +272,256 @@ mod tests {
                 .expect("decode max run");
         assert_eq!((val, run, new_len, pos), (0, MAX_PROFILE_RUN, 256, 3));
 
-        // PackedBaseStream refill & base extraction check.
+        // PackedBaseStream sequential refill & base extraction check.
         let mut stream = PackedBaseStreamState::new(100, 10);
-        let acc = stream.step_base_at(5, 0b11_10_01_00);
-        assert_eq!(acc.refill, Some((101, 9)));
+        let acc = stream
+            .step_base_at(1, 0b11_10_01_00, 0x00)
+            .expect("sequential first refill");
+        assert_eq!(acc.refill, Some((100, 10)));
         assert_eq!(acc.buf_index, 0);
         assert_eq!(acc.bit_shift, 2);
         assert_eq!(acc.base_code, 1);
+        assert_eq!(acc.remaining_after, 0);
+        assert_eq!(stream.finish(40), Ok(()));
+    }
+
+    #[test]
+    fn ktab_min_count_and_decoded_summary_bounds() {
+        let table_len = (2 * (BUCKETS + 1) * 8 + BUCKETS * 4) as u64;
+        let min_file_len = KTAB_HEADER_LEN as u64 + table_len;
+
+        let make_ktab_head =
+            |k: u8, key_width: u8, flags: u8, min_c: u32, max_c: u32, n_kmers: u64, sat: u64| {
+                let mut head = [0u8; KTAB_HEADER_LEN];
+                head[0..8].copy_from_slice(MAGIC_KTAB);
+                head[8] = k;
+                head[9] = BUCKET_BITS as u8;
+                head[10] = key_width;
+                head[11] = flags;
+                head[12] = InputModality::Reads as u8;
+                head[16..20].copy_from_slice(&min_c.to_le_bytes());
+                head[20..24].copy_from_slice(&max_c.to_le_bytes());
+                head[24..32].copy_from_slice(&n_kmers.to_le_bytes());
+                head[32..40].copy_from_slice(&sat.to_le_bytes());
+                head
+            };
+
+        // Non-empty .ktab rejects min_count > max_count_observed.
+        let bad_min = make_ktab_head(31, 8, 0, 5, 4, 10, 0);
+        assert_eq!(
+            parse_ktab_header(&bad_min, min_file_len),
+            Err(HeaderError::InconsistentMetadata)
+        );
+
+        // Empty .ktab permits min_count = 1 with max_count_observed = 0.
+        let empty_ok = make_ktab_head(31, 8, FLAG_PRESENCE_ONLY, 1, 0, 0, 0);
+        let eh = parse_ktab_header(&empty_ok, min_file_len).expect("valid empty ktab");
+        assert_eq!(validate_ktab_decoded_counts_meta(&eh, 0, 0, 0), Ok(()));
+
+        // Exact key_width check: rejects 16 for k <= 32 and 8 for k > 32.
+        let wide_for_31 = make_ktab_head(31, 16, 0, 1, 4, 10, 0);
+        assert_eq!(
+            parse_ktab_header(&wide_for_31, min_file_len),
+            Err(HeaderError::KeyWidthMismatch)
+        );
+        let narrow_for_33 = make_ktab_head(33, 8, 0, 1, 4, 10, 0);
+        assert_eq!(
+            parse_ktab_header(&narrow_for_33, min_file_len),
+            Err(HeaderError::KeyWidthMismatch)
+        );
+
+        // Decoded summary checks enforce min_count <= observed_min <= observed_max.
+        let valid_head = make_ktab_head(31, 8, 0, 3, 12, 10, 0);
+        let kh = parse_ktab_header(&valid_head, min_file_len).expect("valid ktab header");
+        assert_eq!(
+            validate_ktab_decoded_counts_meta(&kh, 2, 12, 0),
+            Err(HeaderError::InconsistentMetadata)
+        );
+        assert_eq!(
+            validate_ktab_decoded_counts_meta(&kh, 13, 12, 0),
+            Err(HeaderError::InconsistentMetadata)
+        );
+        assert_eq!(validate_ktab_decoded_counts_meta(&kh, 3, 12, 0), Ok(()));
+        assert_eq!(validate_ktab_decoded_counts_meta(&kh, 12, 12, 0), Ok(()));
+    }
+
+    #[test]
+    fn spss_write_key_width_range_and_even_k_palindromes() {
+        // Exact width enforcement (width_bytes == want_width).
+        for k in [5usize, 31, 32] {
+            assert_eq!(validate_spss_write_key_width(k, 8), Ok(8));
+            assert_eq!(
+                validate_spss_write_key_width(k, 16),
+                Err(HeaderError::KeyWidthMismatch)
+            );
+        }
+        for k in [33usize, 45, 64] {
+            assert_eq!(validate_spss_write_key_width(k, 16), Ok(16));
+            assert_eq!(
+                validate_spss_write_key_width(k, 8),
+                Err(HeaderError::KeyWidthMismatch)
+            );
+        }
+
+        // Even-k palindromes (raw == rc) must be accepted (`x <= rc`, not `x < rc`).
+        let pal_6 = pack_acgt_u128("AACGTT");
+        let s6 = KmerSpace64::new(6);
+        assert_eq!(s6.reverse_complement(pal_6 as u64) as u128, pal_6);
+        let mixed_6 = s6.mix(pal_6 as u64) as u128;
+        assert_eq!(s6.unmix(mixed_6 as u64) as u128, pal_6);
+        assert_eq!(validate_spss_write_key(6, 8, mixed_6, pal_6), Ok(()));
+        assert_eq!(
+            validate_spss_write_key(6, 16, mixed_6, pal_6),
+            Err(HeaderError::KeyWidthMismatch)
+        );
+
+        let pal_32 = pack_acgt_u128(&"ACGT".repeat(8));
+        let s32 = KmerSpace64::new(32);
+        assert_eq!(s32.reverse_complement(pal_32 as u64) as u128, pal_32);
+        let mixed_32 = s32.mix(pal_32 as u64) as u128;
+        assert_eq!(validate_spss_write_key(32, 8, mixed_32, pal_32), Ok(()));
+
+        let pal_34_seq = format!("A{}T", "ACGT".repeat(8));
+        let pal_34 = pack_acgt_u128(&pal_34_seq);
+        let s34 = KmerSpace128::new(34);
+        assert_eq!(s34.reverse_complement(pal_34), pal_34);
+        let mixed_34 = s34.mix(pal_34);
+        assert_eq!(s34.unmix(mixed_34), pal_34);
+        assert_eq!(validate_spss_write_key(34, 16, mixed_34, pal_34), Ok(()));
+        assert_eq!(
+            validate_spss_write_key(34, 8, mixed_34, pal_34),
+            Err(HeaderError::KeyWidthMismatch)
+        );
+
+        let pal_64 = pack_acgt_u128(&"ACGT".repeat(16));
+        let s64 = KmerSpace128::new(64);
+        assert_eq!(s64.reverse_complement(pal_64), pal_64);
+        let mixed_64 = s64.mix(pal_64);
+        assert_eq!(validate_spss_write_key(64, 16, mixed_64, pal_64), Ok(()));
+
+        // Non-canonical key (raw > rc) must be rejected.
+        let non_canon_6 = pack_acgt_u128("TTTTTT");
+        assert!(non_canon_6 > s6.reverse_complement(non_canon_6 as u64) as u128);
+        assert_eq!(
+            validate_spss_write_key(6, 8, mixed_6, non_canon_6),
+            Err(HeaderError::InconsistentMetadata)
+        );
+
+        // Out-of-range keys (>= 4^k) must be rejected.
+        for k in [5usize, 31, 33, 61] {
+            let width = if k <= MAX_K_U64 { 8 } else { 16 };
+            let too_big = 1u128 << (2 * k);
+            assert_eq!(
+                validate_spss_write_key(k, width, too_big, 0),
+                Err(HeaderError::OutOfRange)
+            );
+            assert_eq!(
+                validate_spss_write_key(k, width, 0, too_big),
+                Err(HeaderError::OutOfRange)
+            );
+        }
+    }
+
+    #[test]
+    fn spss_packed_base_stream_sequential_refill_padding_and_digest_slot() {
+        let packed_off = (SPSS_HEADER_LEN as u64) + 16;
+        let packed_len = SPSS_STREAM_BUF_LEN + 3;
+        // 2 valid bases in the final byte -> valid_mask = 0x0f, padding bits = 0xf0.
+        let total_bases = ((packed_len - 1) as u64) * 4 + 2;
+
+        // 1. Out-of-order skip-ahead from byte 0 to byte 1 is rejected.
+        let mut skip_stream = PackedBaseStreamState::new(packed_off, packed_len);
+        assert_eq!(
+            skip_stream.step_base_at(4, 0, 0),
+            Err(HeaderError::InconsistentMetadata)
+        );
+
+        // 2. Multi-chunk sequential refill retains the exact final hashed byte.
+        let mut stream = PackedBaseStreamState::new(packed_off, packed_len);
+        let first = stream
+            .step_base_at(0, 0b00_00_00_10, 0xff)
+            .expect("first 64 KiB refill");
+        assert_eq!(first.refill, Some((packed_off, SPSS_STREAM_BUF_LEN)));
+        assert_eq!(first.buf_index, 0);
+        assert_eq!(first.base_code, 2);
+        assert_eq!(first.remaining_after, 3);
+        assert_eq!(stream.last_byte, None);
+        assert_eq!(
+            stream.finish(total_bases),
+            Err(HeaderError::InconsistentMetadata)
+        );
+
+        // Second chunk refill covers the final 3 bytes and captures last_byte.
+        let second = stream
+            .step_base_at(SPSS_STREAM_BUF_LEN * 4, 0b00_00_11_01, 0x0b)
+            .expect("final 3-byte refill");
+        assert_eq!(
+            second.refill,
+            Some((packed_off + SPSS_STREAM_BUF_LEN as u64, 3))
+        );
+        assert_eq!(second.buf_index, 0);
+        assert_eq!(second.base_code, 1);
+        assert_eq!(second.remaining_after, 0);
+        assert_eq!(stream.last_byte, Some(0x0b));
+
+        // Rewind past active 64 KiB window is rejected.
+        assert_eq!(
+            stream.step_base_at(0, 0, 0),
+            Err(HeaderError::InconsistentMetadata)
+        );
+        // Past-end base index is rejected.
+        assert_eq!(
+            stream.step_base_at(packed_len * 4, 0, 0),
+            Err(HeaderError::OutOfRange)
+        );
+        // Trailing padding bits are zero on 0x0b -> finish succeeds.
+        assert_eq!(stream.finish(total_bases), Ok(()));
+
+        // Non-zero trailing padding bit (0x1b & !0x0f != 0) is rejected.
+        let mut bad_pad = PackedBaseStreamState::new(packed_off, 1);
+        let acc = bad_pad
+            .step_base_at(0, 0x00, 0x1b)
+            .expect("single-byte refill");
+        assert_eq!(acc.base_code, 3);
+        assert_eq!(bad_pad.last_byte, Some(0x1b));
+        assert_eq!(bad_pad.finish(2), Err(HeaderError::NonZeroReserved));
+
+        // Digest slot [48..80] bounds and equality check mirror.
+        let file_len = packed_off + packed_len as u64;
+        let expected_digest = [0x42u8; 32];
+        let mut mutated_digest = expected_digest;
+        mutated_digest[31] ^= 0x01;
+        assert_eq!(
+            validate_spss_digest_slot_and_len(
+                file_len,
+                file_len,
+                &expected_digest,
+                &expected_digest
+            ),
+            Ok((48, 80))
+        );
+        assert_eq!(
+            validate_spss_digest_slot_and_len(
+                file_len,
+                file_len + 1,
+                &expected_digest,
+                &expected_digest
+            ),
+            Err(HeaderError::InconsistentMetadata)
+        );
+        assert_eq!(
+            validate_spss_digest_slot_and_len(79, 79, &expected_digest, &expected_digest),
+            Err(HeaderError::Truncated)
+        );
+        assert_eq!(
+            validate_spss_digest_slot_and_len(
+                file_len,
+                file_len,
+                &expected_digest,
+                &mutated_digest
+            ),
+            Err(HeaderError::InconsistentMetadata)
+        );
     }
 
     /// Documents the precondition asymmetry on dirty high bits above `2k`:

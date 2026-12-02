@@ -1,6 +1,7 @@
-//! Verbatim pure bit-level kernels extracted from `feat/kcount-1-keys-formats`
-//! (`81d1978d`):
-//! - `src/dna.rs` (`KmerSpace`, `undo_xorshift`, `inverse_mod_2_64`)
+//! Extracted pure-Rust bit-level kernel mirror synchronized with `main`
+//! (`cf156967`, matching `feat/kcount-3-archive-preflight` `2041110f`):
+//! - `src/dna.rs` (`KmerSpace`, SWAR `reverse_complement`, `undo_xorshift`,
+//!   `inverse_mod_2_64`)
 //! - `src/kcount/key.rs` (`reverse_complement_u64`, `reverse_complement_u128`,
 //!   `KmerSpace64`, `KmerSpace128`, `KmerKey::bucket_of`, `KmerKey::bucket_floor`,
 //!   `undo_xorshift_u128`, `inverse_mod_2_128`, packed 2-bit rolling window)
@@ -25,7 +26,7 @@ pub const MIX128_MUL_0: u128 = ((SPLITMIX64_MUL_1 as u128) << 64) | (SPLITMIX64_
 pub const MIX128_MUL_1: u128 = ((MIX128_HALF_0 as u128) << 64) | (MIX128_HALF_1 as u128);
 pub const MIX128_MUL_2: u128 = ((MIX128_HALF_2 as u128) << 64) | (MIX128_HALF_3 as u128);
 
-/// Exact copy of `src/kcount/key.rs:47-53`.
+/// Mirrors `reverse_complement_u64` (`src/kcount/key.rs:47-53`).
 #[inline]
 pub fn reverse_complement_u64(mut x: u64, k: usize) -> u64 {
     debug_assert!((1..=MAX_K_U64).contains(&k));
@@ -35,7 +36,19 @@ pub fn reverse_complement_u64(mut x: u64, k: usize) -> u64 {
     x >> (64 - 2 * k as u32)
 }
 
-/// Exact base-by-base reference loop from `src/dna.rs:138-146`.
+/// Mirrors the SWAR ordering of `dna::KmerSpace::reverse_complement`
+/// (`src/dna.rs:166-173`).
+#[inline]
+pub fn dna_reverse_complement_u64(kmer: u64, k: usize) -> u64 {
+    debug_assert!((MIN_K..=MAX_K_U64).contains(&k));
+    let bits = 2 * k as u32;
+    let x = (!kmer).swap_bytes();
+    let x = ((x & 0x0f0f_0f0f_0f0f_0f0f) << 4) | ((x >> 4) & 0x0f0f_0f0f_0f0f_0f0f);
+    let x = ((x & 0x3333_3333_3333_3333) << 2) | ((x >> 2) & 0x3333_3333_3333_3333);
+    x >> (64 - bits)
+}
+
+/// Base-by-base reference loop matching `ref_rc` in `src/dna.rs:370-378`.
 #[inline]
 pub fn reverse_complement_u64_slow(kmer: u64, k: usize) -> u64 {
     let mut out = 0u64;
@@ -47,7 +60,7 @@ pub fn reverse_complement_u64_slow(kmer: u64, k: usize) -> u64 {
     out
 }
 
-/// Exact copy of `src/kcount/key.rs:57-65`.
+/// Mirrors `reverse_complement_u128` (`src/kcount/key.rs:57-65`).
 #[inline]
 pub fn reverse_complement_u128(mut x: u128, k: usize) -> u128 {
     debug_assert!((1..=MAX_K).contains(&k));
@@ -59,7 +72,7 @@ pub fn reverse_complement_u128(mut x: u128, k: usize) -> u128 {
     x >> (128 - 2 * k as u32)
 }
 
-/// Base-by-base 128-bit reference loop mirroring `src/dna.rs:138-146`.
+/// Base-by-base 128-bit reference loop extending `ref_rc` (`src/dna.rs:370-378`).
 #[inline]
 pub fn reverse_complement_u128_slow(kmer: u128, k: usize) -> u128 {
     let mut out = 0u128;
@@ -71,7 +84,7 @@ pub fn reverse_complement_u128_slow(kmer: u128, k: usize) -> u128 {
     out
 }
 
-/// Exact copy of `src/dna.rs:157-165`.
+/// Mirrors `undo_xorshift` (`src/dna.rs:184-192`).
 #[inline]
 pub fn undo_xorshift_u64(y: u64, s: u32, bits: u32) -> u64 {
     let mut x = y;
@@ -83,7 +96,7 @@ pub fn undo_xorshift_u64(y: u64, s: u32, bits: u32) -> u64 {
     x
 }
 
-/// Exact copy of `src/dna.rs:169-176`.
+/// Mirrors `inverse_mod_2_64` (`src/dna.rs:196-203`).
 #[inline]
 pub fn inverse_mod_2_64(a: u64) -> u64 {
     debug_assert!(a & 1 == 1);
@@ -94,7 +107,7 @@ pub fn inverse_mod_2_64(a: u64) -> u64 {
     inv
 }
 
-/// Exact copy of `src/kcount/key.rs:498-506`.
+/// Mirrors `undo_xorshift_u128` (`src/kcount/key.rs:498-506`).
 #[inline]
 pub fn undo_xorshift_u128(y: u128, s: u32, bits: u32) -> u128 {
     let mut x = y;
@@ -106,7 +119,7 @@ pub fn undo_xorshift_u128(y: u128, s: u32, bits: u32) -> u128 {
     x
 }
 
-/// Exact copy of `src/kcount/key.rs:509-516`.
+/// Mirrors `inverse_mod_2_128` (`src/kcount/key.rs:509-516`).
 #[inline]
 pub fn inverse_mod_2_128(a: u128) -> u128 {
     debug_assert!(a & 1 == 1);
@@ -117,7 +130,7 @@ pub fn inverse_mod_2_128(a: u128) -> u128 {
     inv
 }
 
-/// Exact shift/mask metadata computation of `dna::KmerSpace::new` (`src/dna.rs:48-76`),
+/// Shift and mask metadata mirror of `dna::KmerSpace::new` (`src/dna.rs:48-76`),
 /// factored out so Kani verifies all shift and mask arithmetic without invoking
 /// Newton multiplication inversion.
 #[inline]
@@ -133,7 +146,7 @@ pub fn k64_bits_mask_shifts(k: usize) -> (u32, u64, [u32; 3]) {
     (bits, mask, [scale(30), scale(27), scale(31)])
 }
 
-/// Exact shift/mask metadata computation of `KmerSpace128::new` (`src/kcount/key.rs:169-201`).
+/// Shift and mask metadata mirror of `KmerSpace128::new` (`src/kcount/key.rs:169-201`).
 #[inline]
 pub fn k128_bits_mask_shifts(k: usize) -> (u32, u128, [u32; 4]) {
     assert!((MIN_K..=MAX_K).contains(&k));
@@ -147,7 +160,8 @@ pub fn k128_bits_mask_shifts(k: usize) -> (u32, u128, [u32; 4]) {
     (bits, mask, [scale(59), scale(53), scale(61), scale(47)])
 }
 
-/// Exact copy of `dna::KmerSpace` + `KmerSpace64` (`src/dna.rs:38-154`, `src/kcount/key.rs:70-150`).
+/// Pure-Rust mirror of `dna::KmerSpace` + `KmerSpace64`
+/// (`src/dna.rs:38-181`, `src/kcount/key.rs:70-150`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KmerSpace64 {
     pub k: usize,
@@ -161,10 +175,7 @@ pub struct KmerSpace64 {
 impl KmerSpace64 {
     pub fn new(k: usize) -> Self {
         let (bits, mask, shifts) = k64_bits_mask_shifts(k);
-        let mul = [
-            (SPLITMIX64_MUL_1 & mask) | 1,
-            (SPLITMIX64_MUL_2 & mask) | 1,
-        ];
+        let mul = [(SPLITMIX64_MUL_1 & mask) | 1, (SPLITMIX64_MUL_2 & mask) | 1];
         Self {
             k,
             bits,
@@ -229,7 +240,7 @@ impl KmerSpace64 {
     }
 }
 
-/// Exact copy of `KmerSpace128` (`src/kcount/key.rs:158-316`).
+/// Pure-Rust mirror of `KmerSpace128` (`src/kcount/key.rs:158-316`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KmerSpace128 {
     pub k: usize,
@@ -329,37 +340,37 @@ impl KmerSpace128 {
     }
 }
 
-/// Exact copy of `<u64 as KmerKey>::bucket_of` (`src/kcount/key.rs:391-394`).
+/// Mirrors `<u64 as KmerKey>::bucket_of` (`src/kcount/key.rs:391-394`).
 #[inline]
 pub fn bucket_of_u64(x: u64, k: usize, bucket_bits: u32) -> usize {
     debug_assert!(bucket_bits >= 1 && bucket_bits <= 2 * k as u32);
     (x >> (2 * k as u32 - bucket_bits)) as usize
 }
 
-/// Exact copy of `<u64 as KmerKey>::bucket_floor` (`src/kcount/key.rs:397-400`).
+/// Mirrors `<u64 as KmerKey>::bucket_floor` (`src/kcount/key.rs:397-400`).
 #[inline]
 pub fn bucket_floor_u64(bucket: usize, k: usize, bucket_bits: u32) -> u64 {
     debug_assert!(bucket_bits >= 1 && bucket_bits <= 2 * k as u32);
     (bucket as u64) << (2 * k as u32 - bucket_bits)
 }
 
-/// Exact copy of `<u128 as KmerKey>::bucket_of` (`src/kcount/key.rs:466-469`).
+/// Mirrors `<u128 as KmerKey>::bucket_of` (`src/kcount/key.rs:466-469`).
 #[inline]
 pub fn bucket_of_u128(x: u128, k: usize, bucket_bits: u32) -> usize {
     debug_assert!(bucket_bits >= 1 && bucket_bits <= 2 * k as u32);
     (x >> (2 * k as u32 - bucket_bits)) as usize
 }
 
-/// Exact copy of `<u128 as KmerKey>::bucket_floor` (`src/kcount/key.rs:472-475`).
+/// Mirrors `<u128 as KmerKey>::bucket_floor` (`src/kcount/key.rs:472-475`).
 #[inline]
 pub fn bucket_floor_u128(bucket: usize, k: usize, bucket_bits: u32) -> u128 {
     debug_assert!(bucket_bits >= 1 && bucket_bits <= 2 * k as u32);
     (bucket as u128) << (2 * k as u32 - bucket_bits)
 }
 
-/// Single rolling-window update step from `dna::KmerSpace::for_each_canonical`
-/// (`src/dna.rs:110-123`) and `KmerSpace64::for_each_mixed_in_packed_2bit`
-/// (`src/kcount/key.rs:139-147`).
+/// Single rolling-window update step mirroring `dna::KmerSpace::for_each_canonical`
+/// (`src/dna.rs:110-124`) and `KmerSpace64::for_each_mixed_in_packed_2bit`
+/// (`src/kcount/key.rs:139-148`).
 #[inline]
 pub fn rolling_step_u64(fwd: u64, rev: u64, base_code: u8, k: usize, mask: u64) -> (u64, u64) {
     debug_assert!(base_code <= 3);
@@ -370,9 +381,9 @@ pub fn rolling_step_u64(fwd: u64, rev: u64, base_code: u8, k: usize, mask: u64) 
     (next_fwd, next_rev)
 }
 
-/// Single rolling-window update step from `KmerSpace128::for_each_canonical`
+/// Single rolling-window update step mirroring `KmerSpace128::for_each_canonical`
 /// (`src/kcount/key.rs:270-284`) and `KmerSpace128::for_each_mixed_in_packed_2bit`
-/// (`src/kcount/key.rs:305-313`).
+/// (`src/kcount/key.rs:305-314`).
 #[inline]
 pub fn rolling_step_u128(
     fwd: u128,
@@ -389,7 +400,7 @@ pub fn rolling_step_u128(
     (next_fwd, next_rev)
 }
 
-/// Packed 2-bit index and shift extraction from `for_each_mixed_in_packed_2bit`
+/// Packed 2-bit index and shift extraction mirroring `for_each_mixed_in_packed_2bit`
 /// (`src/kcount/key.rs:135-142, 301-308`).
 #[inline]
 pub fn packed_2bit_index_shift(i: usize, packed_byte: u8) -> (usize, usize, u8) {

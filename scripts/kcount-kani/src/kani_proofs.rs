@@ -1,9 +1,11 @@
 //! Kani CBMC symbolic proof harnesses for `grm kcount` bit-level and
-//! checked-header-decoding kernels (`81d1978d` + `1553841e`).
+//! checked-header-decoding kernels synchronized with
+//! `feat/kcount-3-archive-preflight` (`2041110f`, stacked on `main` `cf156967`).
 //!
 //! Coverage:
 //! 1. Reverse complement SWAR == slow base-by-base loop across every `k = 5..=64`
-//!    and every 64-bit / 128-bit input, plus involution and canonical symmetry.
+//!    and every 64-bit / 128-bit input (including both `key.rs` and `dna.rs` SWAR
+//!    orderings), plus involution and canonical symmetry.
 //! 2. `key.rs` shift/arithmetic overflow freedom and range bounds across every
 //!    `k = 5..=64` and every input, plus symbolic bijectivity of `undo_xorshift`.
 //!    64/128-bit multiplication round-trip is proven compositionally via exact
@@ -11,9 +13,13 @@
 //!    than bit-blasting 64/128-bit multiplication in CBMC.
 //! 3. Checked header readers of `format.rs` (`.grk`, `.ktab`, `.prof.bin`) and
 //!    `spss.rs` (`.spss`): no panic, no integer overflow, no allocation sized
-//!    past remaining bytes, `saturated_counts <= counts_at_cap`, the
-//!    `MAX_PROFILE_RUN = 256` RLE expansion cap (`decoded_counts <= 86 * payload_bytes`),
-//!    trailing-padding bitmask math, and `PackedBaseStream` chunk refill bounds.
+//!    past remaining bytes, `.ktab` `min_count` bounds (`min_count <= max_count_observed`
+//!    and `min_count <= observed_min` when `n_kmers > 0`), `saturated_counts <= counts_at_cap`,
+//!    exact key-width checks (`width_bytes == want_width`), `< 4^k` and even-`k`
+//!    palindrome acceptance (`x <= rc`), the `MAX_PROFILE_RUN = 256` RLE expansion
+//!    cap (`decoded_counts <= 86 * payload_bytes`), `[48..80]` digest-slot bounds,
+//!    and single-pass `PackedBaseStream` sequential refill and trailing zero-bit
+//!    padding verification.
 //! 4. Exact specification of `finalize_u32_count`, `zigzag`, and `uleb128`.
 
 use crate::header_kernel::*;
@@ -24,8 +30,10 @@ use crate::key_kernel::*;
 // ===========================================================================
 
 /// Proves for EVERY `k in 5..=32` and EVERY `x: u64`:
-/// - Fast SWAR `reverse_complement_u64(x, k)` equals the slow base-by-base
-///   loop `reverse_complement_u64_slow(x, k)` (including unmasked high bits).
+/// - Fast SWAR `reverse_complement_u64(x, k)` (`src/kcount/key.rs:47-53`) and
+///   `dna_reverse_complement_u64(x, k)` (`src/dna.rs:166-173`) equal the slow
+///   base-by-base loop `reverse_complement_u64_slow(x, k)` (including unmasked
+///   high bits).
 /// - Output has zero out-of-range bits above `2k` (`rc <= mask(k)`).
 /// - For all masked k-mers `xm = x & mask(k)`:
 ///   - `rc(rc(xm)) == xm`
@@ -42,8 +50,10 @@ fn proof_rc_u64_swar_equals_slow_and_laws_all_k() {
     let (_bits, mask, _shifts) = k64_bits_mask_shifts(k);
 
     let fast_any = reverse_complement_u64(x, k);
+    let dna_fast_any = dna_reverse_complement_u64(x, k);
     let slow_any = reverse_complement_u64_slow(x, k);
     assert_eq!(fast_any, slow_any);
+    assert_eq!(dna_fast_any, slow_any);
     assert!(fast_any <= mask);
 
     let xm = x & mask;
@@ -312,6 +322,8 @@ fn proof_grk_header_no_panic_and_alloc_bounds() {
     if let Ok(h) = parse_grk_header(&head[..len], file_len) {
         assert_eq!(len, GRK_HEADER_LEN);
         assert!(file_len >= GRK_HEADER_LEN as u64);
+        let want_width: u8 = if h.k <= MAX_K_U64 { 8 } else { 16 };
+        assert_eq!(h.key_width, want_width);
         let remaining_after_header = file_len - GRK_HEADER_LEN as u64;
 
         assert!((h.name_len as u64) <= remaining_after_header);
@@ -364,7 +376,8 @@ fn proof_grk_bucket_step_and_read_bounds() {
 }
 
 /// `.ktab` (`GRMKTB1\0`): EVERY byte string of length `0..=80`, EVERY `file_len: u64`,
-/// section-length partition, and `saturated_counts <= counts_at_cap` enforcement.
+/// section-length partition, exact key-width enforcement, `min_count <= max_count_observed`
+/// and `min_count <= observed_min` when `n_kmers > 0`, and `saturated_counts <= counts_at_cap`.
 #[kani::proof]
 fn proof_ktab_header_and_sections_no_panic_and_alloc_bounds() {
     let head: [u8; KTAB_HEADER_LEN] = kani::any();
@@ -375,6 +388,8 @@ fn proof_ktab_header_and_sections_no_panic_and_alloc_bounds() {
     if let Ok(h) = parse_ktab_header(&head[..len], file_len) {
         assert_eq!(len, KTAB_HEADER_LEN);
         assert!(file_len >= KTAB_HEADER_LEN as u64);
+        let want_width: u8 = if h.k <= MAX_K_U64 { 8 } else { 16 };
+        assert_eq!(h.key_width, want_width);
         let remaining_after_header = file_len - KTAB_HEADER_LEN as u64;
 
         assert!((h.name_len as u64) <= remaining_after_header);
@@ -387,6 +402,11 @@ fn proof_ktab_header_and_sections_no_panic_and_alloc_bounds() {
         assert!(h.key_data_start <= file_len);
         assert_eq!(h.saturated_flag, h.saturated_counts > 0);
         assert!(h.saturated_counts <= h.n_kmers);
+        if h.n_kmers > 0 {
+            assert!(h.min_count <= h.max_count_observed);
+        } else {
+            assert_eq!(h.max_count_observed, 0);
+        }
 
         let key_off_0: u64 = kani::any();
         let key_data_len: u64 = kani::any();
@@ -410,13 +430,22 @@ fn proof_ktab_header_and_sections_no_panic_and_alloc_bounds() {
             assert_eq!(count_data_start + count_data_len, file_len);
         }
 
-        // Enforce `saturated_counts <= counts_at_cap` against decoded count summaries.
+        // Enforce `min_count <= observed_min` (when `n_kmers > 0`) and
+        // `saturated_counts <= counts_at_cap` against decoded count summaries.
+        let observed_min: u32 = kani::any();
         let observed_max: u32 = kani::any();
         let counts_at_cap: u64 = kani::any();
-        if validate_ktab_decoded_counts_meta(&h, observed_max, counts_at_cap).is_ok() {
+        let meta_res =
+            validate_ktab_decoded_counts_meta(&h, observed_min, observed_max, counts_at_cap);
+        if meta_res.is_ok() {
             assert!(h.saturated_counts <= counts_at_cap);
             assert!(counts_at_cap <= h.n_kmers);
             assert_eq!(observed_max, h.max_count_observed);
+            if h.n_kmers > 0 {
+                assert!(h.min_count <= h.max_count_observed);
+                assert!(h.min_count <= observed_min);
+                assert!(observed_min <= observed_max);
+            }
             if h.saturated_counts > 0 {
                 assert!(counts_at_cap >= 1);
                 assert_eq!(observed_max, MAX_COUNT);
@@ -432,9 +461,12 @@ fn proof_ktab_header_and_sections_no_panic_and_alloc_bounds() {
                 assert_eq!(h.saturated_counts, 0);
                 assert_eq!(observed_max, 0);
             }
-        } else if h.saturated_counts > counts_at_cap {
-            // Confirm any claim of saturated_counts > counts_at_cap is rejected.
-            assert!(validate_ktab_decoded_counts_meta(&h, observed_max, counts_at_cap).is_err());
+        }
+        if h.saturated_counts > counts_at_cap {
+            assert!(meta_res.is_err());
+        }
+        if h.n_kmers > 0 && h.min_count > observed_min {
+            assert!(meta_res.is_err());
         }
     }
 }
@@ -510,7 +542,7 @@ fn proof_ktab_decode_guards_no_overflow() {
 /// `.prof.bin` (`GRMPRF1\0`): EVERY byte string of length `0..=72`, EVERY
 /// `file_len: u64`, modality/flags/`saturated_counts` checks,
 /// `saturated_counts <= counts_at_cap`, per-record remaining-bytes + `86x` RLE
-/// guard, and inductive `pos + remaining == file_len` invariant.
+/// guard, and inductive `pos + remaining == body_bytes` invariant.
 #[kani::proof]
 fn proof_profile_header_and_record_no_panic_and_alloc_bounds() {
     let head: [u8; PROF_HEADER_LEN] = kani::any();
@@ -636,9 +668,13 @@ fn proof_profile_rle_expansion_bound_and_step() {
     );
 
     let mut local_pos = 0usize;
-    if let Ok((_val, run, new_len)) =
-        decode_profile_run_step(&raw[..raw_len], &mut local_pos, prev_u32 as i64, cur_len, max_pos)
-    {
+    if let Ok((_val, run, new_len)) = decode_profile_run_step(
+        &raw[..raw_len],
+        &mut local_pos,
+        prev_u32 as i64,
+        cur_len,
+        max_pos,
+    ) {
         assert!(run >= 1 && run <= MAX_PROFILE_RUN);
         assert!(local_pos >= 2 && local_pos <= raw_len);
         if run > 128 {
@@ -684,7 +720,8 @@ fn proof_profile_rle_expansion_bound_and_step() {
 /// `.spss` (`GRMSPS1\0`): EVERY byte string of length `0..=80` (fixed header) +
 /// EVERY `0..=8` byte string (`lengths_byte_len` field) + EVERY `file_len: u64`.
 /// Proves no panic, no `u64`/`usize` overflow, every allocation bounded by
-/// `remaining_bytes`, and exact trailing-padding file offset and bitmask bounds.
+/// `remaining_bytes`, `[48..80]` digest-slot bounds and re-check validation,
+/// and exact trailing-padding file offset and bitmask bounds.
 #[kani::proof]
 fn proof_spss_header_and_layout_no_panic_and_alloc_bounds() {
     let head: [u8; SPSS_HEADER_LEN] = kani::any();
@@ -694,6 +731,10 @@ fn proof_spss_header_and_layout_no_panic_and_alloc_bounds() {
 
     if let Ok(p1) = parse_spss_header_phase1(&head[..head_len], file_len) {
         assert_eq!(head_len, SPSS_HEADER_LEN);
+        assert_eq!(SPSS_DIGEST_START, 48);
+        assert_eq!(SPSS_DIGEST_END, 80);
+        assert_eq!(SPSS_DIGEST_END - SPSS_DIGEST_START, 32);
+        assert_eq!(SPSS_DIGEST_END, SPSS_HEADER_LEN);
         assert!(file_len >= (SPSS_HEADER_LEN as u64) + 8);
         let remaining_after_header = file_len - SPSS_HEADER_LEN as u64;
 
@@ -703,6 +744,7 @@ fn proof_spss_header_and_layout_no_panic_and_alloc_bounds() {
             p1.len_field_off,
             (SPSS_HEADER_LEN as u64) + (p1.name_len as u64)
         );
+        assert!((SPSS_DIGEST_END as u64) <= p1.len_field_off);
         assert_eq!(p1.body_start, p1.len_field_off + 8);
         assert!(p1.body_start <= file_len);
         assert_eq!(p1.body_start + p1.body_remaining, file_len);
@@ -729,6 +771,8 @@ fn proof_spss_header_and_layout_no_panic_and_alloc_bounds() {
                     + (layout.packed_len as u64),
                 remaining_after_header
             );
+            assert!((SPSS_DIGEST_END as u64) <= layout.lengths_off);
+            assert!(layout.lengths_off <= layout.packed_off);
             assert_eq!(layout.packed_off + (layout.packed_len as u64), file_len);
 
             if let Some((last_off, last_idx, valid_mask)) =
@@ -740,12 +784,33 @@ fn proof_spss_header_and_layout_no_panic_and_alloc_bounds() {
             } else {
                 assert_eq!(p1.total_bases % 4, 0);
             }
+
+            // Verify `[48..80]` digest-slot and file-length re-check mirror.
+            let cur_len: u64 = kani::any();
+            let expected_digest: [u8; 32] = kani::any();
+            let disk_slot: [u8; 32] = kani::any();
+            let slot_res =
+                validate_spss_digest_slot_and_len(file_len, cur_len, &expected_digest, &disk_slot);
+            if let Ok((slot_start, slot_end)) = slot_res {
+                assert_eq!(cur_len, file_len);
+                assert_eq!(slot_start, SPSS_DIGEST_START as u64);
+                assert_eq!(slot_end, SPSS_DIGEST_END as u64);
+                assert_eq!(slot_end - slot_start, 32);
+                assert!(slot_end <= cur_len);
+                assert!(slot_end <= layout.lengths_off);
+                assert!(slot_end <= layout.packed_off);
+                assert_eq!(disk_slot, expected_digest);
+            } else {
+                assert!(cur_len != file_len || disk_slot != expected_digest);
+            }
         }
     }
 }
 
-/// `.spss` `PackedBaseStream` 64 KiB refill/index bounds and simplitig length
-/// accumulation step (`src/kcount/spss.rs:799-888` at `1553841e`).
+/// `.spss` single-pass `PackedBaseStream` sequential 64 KiB refill, remaining-length
+/// arithmetic, trailing zero-bit padding check on the final hashed byte, `[48..80]`
+/// digest-slot non-overlap, and simplitig ULEB128 length accumulation step
+/// (`src/kcount/spss.rs:1082-1246` at `2041110f`).
 #[kani::proof]
 fn proof_spss_packed_base_stream_and_length_bounds() {
     let total_bases: usize = kani::any();
@@ -753,49 +818,102 @@ fn proof_spss_packed_base_stream_and_length_bounds() {
     let packed_len_u64 = total_bases_u64.div_ceil(4);
     let packed_len = packed_len_u64 as usize;
     let packed_off: u64 = kani::any();
+    kani::assume(packed_off >= (SPSS_HEADER_LEN as u64) + 8);
     let file_len = match packed_off.checked_add(packed_len_u64) {
         Some(v) => v,
         None => return,
     };
 
-    // Arbitrary valid stream buffer state before `base_at(base_idx)`.
+    // Arbitrary valid sequential stream buffer state before `base_at(base_idx)`.
     let buf_start: usize = kani::any();
     let buf_end: usize = kani::any();
     kani::assume(buf_start <= buf_end && buf_end <= packed_len);
     kani::assume(buf_end - buf_start <= SPSS_STREAM_BUF_LEN);
+    let prev_hashed = buf_end;
+    let init_last_byte: Option<u8> = if prev_hashed == packed_len && packed_len > 0 {
+        Some(kani::any())
+    } else {
+        None
+    };
 
     let mut state = PackedBaseStreamState {
         packed_off,
         packed_len,
         buf_start,
         buf_end,
+        hashed_bytes: prev_hashed,
+        last_byte: init_last_byte,
     };
 
-    if total_bases > 0 {
-        let base_idx: usize = kani::any();
-        kani::assume(base_idx < total_bases);
-        let byte_val: u8 = kani::any();
-        let acc = state.step_base_at(base_idx, byte_val);
+    let base_idx: usize = kani::any();
+    let byte_val: u8 = kani::any();
+    let refill_last_byte: u8 = kani::any();
+    let byte_idx = base_idx >> 2;
+    let step_res = state.step_base_at(base_idx, byte_val, refill_last_byte);
 
-        let byte_idx = base_idx >> 2;
-        assert!(byte_idx < packed_len);
-        assert!(state.buf_start < state.buf_end);
-        assert!(state.buf_end <= packed_len);
-        assert!(state.buf_end - state.buf_start <= SPSS_STREAM_BUF_LEN);
-        assert!(acc.buf_index < SPSS_STREAM_BUF_LEN);
-        assert!(acc.buf_index < state.buf_end - state.buf_start);
-        assert_eq!(state.buf_start + acc.buf_index, byte_idx);
-        assert!(acc.bit_shift <= 6);
-        assert!(acc.base_code <= 3);
+    match step_res {
+        Ok(acc) => {
+            assert!(byte_idx < packed_len);
+            assert!(state.buf_start < state.buf_end);
+            assert_eq!(state.buf_end, state.hashed_bytes);
+            assert!(state.hashed_bytes <= packed_len);
+            assert!(state.buf_end - state.buf_start <= SPSS_STREAM_BUF_LEN);
+            assert_eq!(acc.remaining_after, packed_len - state.hashed_bytes);
+            assert!(acc.buf_index < SPSS_STREAM_BUF_LEN);
+            assert!(acc.buf_index < state.buf_end - state.buf_start);
+            assert_eq!(state.buf_start + acc.buf_index, byte_idx);
+            assert!(acc.bit_shift <= 6);
+            assert!(acc.base_code <= 3);
 
-        if let Some((read_off, take)) = acc.refill {
-            assert!(take >= 1 && take <= SPSS_STREAM_BUF_LEN);
-            assert!(read_off >= packed_off);
-            assert!(read_off + (take as u64) <= file_len);
+            if let Some((read_off, take)) = acc.refill {
+                assert_eq!(byte_idx, prev_hashed);
+                assert_eq!(take, (packed_len - prev_hashed).min(SPSS_STREAM_BUF_LEN));
+                assert!(take >= 1 && take <= SPSS_STREAM_BUF_LEN);
+                assert_eq!(state.hashed_bytes, prev_hashed + take);
+                assert_eq!(acc.remaining_after + take, packed_len - prev_hashed);
+                assert!(read_off >= packed_off);
+                assert!(read_off >= SPSS_DIGEST_END as u64);
+                assert!(read_off + (take as u64) <= file_len);
+                if state.buf_end == packed_len {
+                    assert_eq!(state.last_byte, Some(refill_last_byte));
+                } else {
+                    assert_eq!(state.last_byte, None);
+                }
+            } else {
+                assert_eq!(state.hashed_bytes, prev_hashed);
+                assert!(byte_idx >= buf_start && byte_idx < buf_end);
+            }
+        }
+        Err(HeaderError::OutOfRange) => {
+            assert!(byte_idx >= packed_len);
+        }
+        Err(HeaderError::InconsistentMetadata) => {
+            assert!((byte_idx >= buf_end && byte_idx != prev_hashed) || byte_idx < buf_start);
+        }
+        Err(_) => unreachable!(),
+    }
+
+    // Verify `PackedBaseStream::finish` trailing-padding zero-bit enforcement
+    // on the exact final hashed byte.
+    let finish_res = state.finish(total_bases_u64);
+    if finish_res.is_ok() {
+        assert_eq!(state.hashed_bytes, packed_len);
+        let rem_bases = (total_bases_u64 % 4) as u32;
+        if rem_bases != 0 && packed_len > 0 {
+            let last = state.last_byte.unwrap();
+            let valid_mask = (1u8 << (rem_bases * 2)) - 1;
+            assert_eq!(last & !valid_mask, 0);
+        }
+    } else if state.hashed_bytes == packed_len {
+        let rem_bases = (total_bases_u64 % 4) as u32;
+        assert!(rem_bases != 0 && packed_len > 0);
+        if let Some(last) = state.last_byte {
+            let valid_mask = (1u8 << (rem_bases * 2)) - 1;
+            assert_ne!(last & !valid_mask, 0);
         }
     }
 
-    // Simplitig ULEB128 length step (`open_verified_spss_stream`) preserves
+    // Simplitig ULEB128 length step (`open_spss_stream_from_file`) preserves
     // `base_off + j < total_bases` for every base in the decoded simplitig.
     let k: usize = kani::any();
     kani::assume((MIN_K..=MAX_K).contains(&k));
@@ -813,6 +931,87 @@ fn proof_spss_packed_base_stream_and_length_bounds() {
         let base_idx = (sum_bases as usize) + j;
         assert!(base_idx < total_bases);
         assert!((base_idx >> 2) < packed_len);
+    }
+}
+
+/// `.spss` `write_spss_from_mixed` key-width, `< 4^k`, and even-`k` palindrome
+/// canonicity (`x <= rc`, NOT `x < rc`) checks (`src/kcount/spss.rs:536-572`,
+/// `593-630` at `2041110f`).
+#[kani::proof]
+fn proof_spss_write_key_width_range_and_palindrome() {
+    let k: usize = kani::any();
+    let width_bytes: usize = kani::any();
+    let mixed: u128 = kani::any();
+    let raw: u128 = kani::any();
+
+    if let Ok(()) = validate_spss_write_key(k, width_bytes, mixed, raw) {
+        assert!((MIN_K..=MAX_K).contains(&k));
+        let want_width = if k <= MAX_K_U64 { 8 } else { 16 };
+        assert_eq!(width_bytes, want_width);
+        let mask = if 2 * k == 128 {
+            u128::MAX
+        } else {
+            (1u128 << (2 * k)) - 1
+        };
+        assert!(mixed <= mask);
+        assert!(raw <= mask);
+        let rc = if k <= MAX_K_U64 {
+            reverse_complement_u64(raw as u64, k) as u128
+        } else {
+            reverse_complement_u128(raw, k)
+        };
+        assert!(raw <= rc);
+    }
+
+    // For every valid k, verify exact width rejection, < 4^k rejection, and
+    // even-k palindrome acceptance (`raw == rc` succeeds).
+    let vk: usize = kani::any();
+    kani::assume((MIN_K..=MAX_K).contains(&vk));
+    let want_width = if vk <= MAX_K_U64 { 8 } else { 16 };
+    let wrong_width = if vk <= MAX_K_U64 { 16 } else { 8 };
+    assert_eq!(
+        validate_spss_write_key_width(vk, want_width),
+        Ok(want_width)
+    );
+    assert_eq!(
+        validate_spss_write_key_width(vk, wrong_width),
+        Err(HeaderError::KeyWidthMismatch)
+    );
+
+    let mask = if 2 * vk == 128 {
+        u128::MAX
+    } else {
+        (1u128 << (2 * vk)) - 1
+    };
+    let vm = kani::any::<u128>() & mask;
+    let vr = kani::any::<u128>() & mask;
+    let vrc = if vk <= MAX_K_U64 {
+        reverse_complement_u64(vr as u64, vk) as u128
+    } else {
+        reverse_complement_u128(vr, vk)
+    };
+    if vr == vrc {
+        // Palindrome (only possible for even k): must be accepted (`x <= rc`).
+        assert_eq!(validate_spss_write_key(vk, want_width, vm, vr), Ok(()));
+    } else if vr < vrc {
+        assert_eq!(validate_spss_write_key(vk, want_width, vm, vr), Ok(()));
+    } else {
+        assert_eq!(
+            validate_spss_write_key(vk, want_width, vm, vr),
+            Err(HeaderError::InconsistentMetadata)
+        );
+    }
+
+    if vk < MAX_K {
+        let too_big = 1u128 << (2 * vk);
+        assert_eq!(
+            validate_spss_write_key(vk, want_width, too_big, vr.min(vrc)),
+            Err(HeaderError::OutOfRange)
+        );
+        assert_eq!(
+            validate_spss_write_key(vk, want_width, vm, too_big),
+            Err(HeaderError::OutOfRange)
+        );
     }
 }
 
