@@ -4205,3 +4205,228 @@ fn cli_resume_rewrites_selective_when_sketches_bin_replaced() {
         std::fs::read(sel_fresh_v2.join("synth__meropenem.lineage-s42.selective.json")).unwrap()
     );
 }
+
+/// Ruling 129: when a dataset falls below its class minimum on a later run,
+/// `grm learn --exp-selective` removes both its earlier standard report and its
+/// earlier `*.selective.json` files (without touching other datasets' selective
+/// files) and prints one line naming the dataset and how many selective files
+/// were removed. Orphaned selective files are also removed when the report is
+/// already absent.
+#[test]
+fn cli_removes_selective_outputs_and_logs_count_when_dataset_falls_below_min_class() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("r");
+    let sel = tmp.path().join("sel");
+    let _fx = write_cli_fixture(&root);
+    let layout = Layout::new(&root);
+
+    // 1. Initial run produces reports and both selective files for both datasets.
+    let out_init = run_grm(
+        &[
+            "--data",
+            root.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--exp-selective",
+            sel.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_init.status.success(),
+        "initial run failed: {}",
+        String::from_utf8_lossy(&out_init.stderr)
+    );
+
+    let mero_rep = layout.results_dir("synth").join("synth__meropenem.json");
+    let cipro_rep = layout
+        .results_dir("synth")
+        .join("synth__ciprofloxacin.json");
+    let mero_rnd = sel.join("synth__meropenem.random-s42.selective.json");
+    let mero_lin = sel.join("synth__meropenem.lineage-s42.selective.json");
+    let cipro_rnd = sel.join("synth__ciprofloxacin.random-s42.selective.json");
+    let cipro_lin = sel.join("synth__ciprofloxacin.lineage-s42.selective.json");
+    let unrelated = sel.join("unrelated__drug.random-s42.selective.json");
+
+    assert!(mero_rep.exists(), "initial meropenem report missing");
+    assert!(cipro_rep.exists(), "initial ciprofloxacin report missing");
+    assert!(
+        mero_rnd.exists(),
+        "initial meropenem random selective missing"
+    );
+    assert!(
+        mero_lin.exists(),
+        "initial meropenem lineage selective missing"
+    );
+    assert!(
+        cipro_rnd.exists(),
+        "initial ciprofloxacin random selective missing"
+    );
+    assert!(
+        cipro_lin.exists(),
+        "initial ciprofloxacin lineage selective missing"
+    );
+
+    std::fs::write(&unrelated, br#"{"keep":true}"#).unwrap();
+    let cipro_rep_bytes = std::fs::read(&cipro_rep).unwrap();
+    let cipro_rnd_bytes = std::fs::read(&cipro_rnd).unwrap();
+    let cipro_lin_bytes = std::fs::read(&cipro_lin).unwrap();
+    let unrelated_bytes = std::fs::read(&unrelated).unwrap();
+    let saved_mero_rnd = std::fs::read(&mero_rnd).unwrap();
+
+    // 2. Shrink meropenem below its class minimum (min_class = 25): drop 10 R rows
+    // so only 20 R remain, while ciprofloxacin keeps all 30 R and 60 S.
+    let pheno_path = layout.curated().join("phenotypes.jsonl");
+    let pheno_text = std::fs::read_to_string(&pheno_path).unwrap();
+    let mut dropped_r = 0usize;
+    let mut kept_lines = Vec::new();
+    for line in pheno_text.lines() {
+        let p: Phenotype = serde_json::from_str(line).unwrap();
+        if p.antibiotic == "meropenem" && p.reported == Some(Call::R) && dropped_r < 10 {
+            dropped_r += 1;
+            continue;
+        }
+        kept_lines.push(line.to_string());
+    }
+    assert_eq!(dropped_r, 10);
+    std::fs::write(&pheno_path, kept_lines.join("\n")).unwrap();
+
+    // 3. Re-run without --force: meropenem falls below min_class, removing both
+    // its report and both selective files, and printing one line with count 2.
+    let out_below = run_grm(
+        &[
+            "--data",
+            root.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--exp-selective",
+            sel.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_below.status.success(),
+        "below-min-class rerun failed: {}",
+        String::from_utf8_lossy(&out_below.stderr)
+    );
+
+    assert!(
+        !mero_rep.exists(),
+        "below-min-class dataset report must be removed"
+    );
+    assert!(
+        !mero_rnd.exists(),
+        "below-min-class dataset random selective file must be removed"
+    );
+    assert!(
+        !mero_lin.exists(),
+        "below-min-class dataset lineage selective file must be removed"
+    );
+    let remaining_mero: Vec<String> = std::fs::read_dir(&sel)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("synth__meropenem.") && name.ends_with(".selective.json"))
+        .collect();
+    assert!(
+        remaining_mero.is_empty(),
+        "expected 0 selective files for synth__meropenem, found: {remaining_mero:?}"
+    );
+
+    assert_eq!(
+        std::fs::read(&cipro_rep).unwrap(),
+        cipro_rep_bytes,
+        "unrelated ciprofloxacin report must stay intact"
+    );
+    assert_eq!(
+        std::fs::read(&cipro_rnd).unwrap(),
+        cipro_rnd_bytes,
+        "unrelated ciprofloxacin random selective file must stay intact"
+    );
+    assert_eq!(
+        std::fs::read(&cipro_lin).unwrap(),
+        cipro_lin_bytes,
+        "unrelated ciprofloxacin lineage selective file must stay intact"
+    );
+    assert_eq!(
+        std::fs::read(&unrelated).unwrap(),
+        unrelated_bytes,
+        "unrelated dataset selective file must stay intact"
+    );
+
+    let stderr_below = String::from_utf8_lossy(&out_below.stderr);
+    assert!(
+        stderr_below.contains("synth__meropenem: removed its earlier report"),
+        "expected report removal line in stderr:\n{stderr_below}"
+    );
+    let selective_lines: Vec<&str> = stderr_below
+        .lines()
+        .filter(|line| line.contains("synth__meropenem") && line.contains("selective"))
+        .collect();
+    assert_eq!(
+        selective_lines,
+        vec!["    synth__meropenem: removed 2 earlier selective files"],
+        "expected one stderr line naming synth__meropenem and 2 removed selective files:\n{stderr_below}"
+    );
+
+    // 4. Orphaned selective file with report already absent: still removed and
+    // logs singular count 1 without claiming a report was removed.
+    std::fs::write(&mero_rnd, &saved_mero_rnd).unwrap();
+    let out_orphan = run_grm(
+        &[
+            "--data",
+            root.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--exp-selective",
+            sel.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_orphan.status.success(),
+        "orphan cleanup rerun failed: {}",
+        String::from_utf8_lossy(&out_orphan.stderr)
+    );
+    assert!(
+        !mero_rnd.exists(),
+        "orphaned selective file must be removed even when report is already absent"
+    );
+    assert_eq!(std::fs::read(&unrelated).unwrap(), unrelated_bytes);
+    let stderr_orphan = String::from_utf8_lossy(&out_orphan.stderr);
+    assert!(
+        !stderr_orphan.contains("removed its earlier report"),
+        "must not log report removal when report was already absent:\n{stderr_orphan}"
+    );
+    let orphan_lines: Vec<&str> = stderr_orphan
+        .lines()
+        .filter(|line| line.contains("synth__meropenem") && line.contains("selective"))
+        .collect();
+    assert_eq!(
+        orphan_lines,
+        vec!["    synth__meropenem: removed 1 earlier selective file"],
+        "expected one stderr line naming synth__meropenem and 1 removed selective file:\n{stderr_orphan}"
+    );
+
+    // 5. Re-run with nothing left to remove prints no selective removal line.
+    let out_clean = run_grm(
+        &[
+            "--data",
+            root.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--exp-selective",
+            sel.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(out_clean.status.success());
+    let stderr_clean = String::from_utf8_lossy(&out_clean.stderr);
+    assert!(
+        !stderr_clean.contains("earlier selective"),
+        "must not log selective removal when 0 files were removed:\n{stderr_clean}"
+    );
+}

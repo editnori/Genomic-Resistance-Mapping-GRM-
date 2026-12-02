@@ -2624,6 +2624,21 @@ fn analyze_species_as(
                 if remove_if_present(&path).with_context(|| format!("remove {}", path.display()))? {
                     eprintln!("    {}: removed its earlier report", spec.id);
                 }
+                // Remove earlier selective-calling outputs for this dataset too
+                // so summarize.py does not write rows for a dataset with no report.
+                let removed_selective = crate::learn::selective::remove_dataset_outputs(&spec.id)?;
+                if removed_selective > 0 {
+                    eprintln!(
+                        "    {}: removed {} earlier selective {}",
+                        spec.id,
+                        removed_selective,
+                        if removed_selective == 1 {
+                            "file"
+                        } else {
+                            "files"
+                        }
+                    );
+                }
             }
         }
     }

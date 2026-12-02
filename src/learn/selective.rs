@@ -2774,6 +2774,51 @@ pub fn outputs_exist_drawn(
     })
 }
 
+/// Removes all `<dataset>.<scheme>-s<seed>.selective.json` files for `dataset`
+/// from the enabled selective-calling output directory, returning how many
+/// files were removed. Returns `Ok(0)` when selective calling is not enabled.
+pub fn remove_dataset_outputs(dataset: &str) -> Result<usize> {
+    let Some(dir) = SINK.get() else {
+        return Ok(0);
+    };
+    remove_dataset_outputs_in(dir, dataset)
+}
+
+fn remove_dataset_outputs_in(dir: &Path, dataset: &str) -> Result<usize> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
+    };
+    let prefix = format!("{dataset}.");
+    let suffix = ".selective.json";
+    let mut matches = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read {}", dir.display()))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(rest) = name_str.strip_prefix(&prefix)
+            && let Some(middle) = rest.strip_suffix(suffix)
+            && !middle.is_empty()
+            && !middle.contains('.')
+        {
+            matches.push(entry.path());
+        }
+    }
+    matches.sort();
+    let mut removed = 0usize;
+    for path in matches {
+        if crate::layout::remove_if_present(&path)
+            .with_context(|| format!("remove {}", path.display()))?
+        {
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4003,6 +4048,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout::new(dir.path());
+        // SYNTHETIC made-up genome-shaped ids, no real genome.
         let ids: Vec<String> = (0..5).map(|i| format!("8888.{i}")).collect();
         let sketches = [
             vec![1u64, 2, 3, 4],
@@ -4074,6 +4120,33 @@ mod tests {
         assert_eq!(
             d_all_cache.sketch_inputs_sha256.as_deref(),
             Some(h_all_cache.as_str())
+        );
+
+        // Changing one cached species-check file's hash values (same genome IDs and sketch
+        // length) MUST change the digest (guards F06).
+        let mut altered_cache0 = sketches[0].clone();
+        altered_cache0[3] = 9;
+        write_cache(&layout, &ids[0], &altered_cache0);
+        let h_cache_val_changed =
+            cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap();
+        assert_ne!(
+            h_cache_val_changed, h_all_cache,
+            "changing a cached species-check hash value with identical IDs and length must change digest"
+        );
+        let d_cache_val_changed = load_cohort_distances(&layout, "sp", &ids, &active4).unwrap();
+        assert!(d_cache_val_changed.status.available);
+        assert_eq!(
+            d_cache_val_changed.status.source.as_deref(),
+            Some("species_check_cache")
+        );
+        assert_eq!(
+            d_cache_val_changed.sketch_inputs_sha256.as_deref(),
+            Some(h_cache_val_changed.as_str())
+        );
+        write_cache(&layout, &ids[0], &sketches[0]);
+        assert_eq!(
+            cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap(),
+            h_all_cache
         );
 
         // 2. Inactive genome (`active = 0`, index 4) changes in cache MUST NOT change the digest.
@@ -4197,6 +4270,66 @@ mod tests {
             "removing an inactive genome from sketches.bin must not change digest"
         );
 
+        // Changing ONLY sketches.bin header `k` (same genome IDs, sketch_size, and hashes)
+        // MUST change the digest (guards F14).
+        write_sketches_bin(
+            &bin_path,
+            species_check::K + 2,
+            species_check::SKETCH,
+            &[
+                (ids[0].clone(), sketches[0].clone()),
+                (ids[1].clone(), sketches[1].clone()),
+                (ids[2].clone(), sketches[2].clone()),
+                (ids[3].clone(), sketches[3].clone()),
+            ],
+        )
+        .unwrap();
+        let h_diff_k = cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap();
+        assert_ne!(
+            h_diff_k, h_all_bin,
+            "changing sketches.bin header k with identical IDs, sketch_size, and hashes must change digest"
+        );
+        let d_diff_k = load_cohort_distances(&layout, "sp", &ids, &active4).unwrap();
+        assert!(d_diff_k.status.available);
+        assert_eq!(d_diff_k.status.k, Some(species_check::K + 2));
+        assert_eq!(d_diff_k.status.sketch_size, Some(species_check::SKETCH));
+        assert_eq!(
+            d_diff_k.sketch_inputs_sha256.as_deref(),
+            Some(h_diff_k.as_str())
+        );
+
+        // Changing ONLY sketches.bin header `sketch_size` (same genome IDs, k, and hashes)
+        // MUST change the digest (guards F15).
+        write_sketches_bin(
+            &bin_path,
+            species_check::K,
+            species_check::SKETCH + 1,
+            &[
+                (ids[0].clone(), sketches[0].clone()),
+                (ids[1].clone(), sketches[1].clone()),
+                (ids[2].clone(), sketches[2].clone()),
+                (ids[3].clone(), sketches[3].clone()),
+            ],
+        )
+        .unwrap();
+        let h_diff_size = cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap();
+        assert_ne!(
+            h_diff_size, h_all_bin,
+            "changing sketches.bin header sketch_size with identical IDs, k, and hashes must change digest"
+        );
+        assert_ne!(h_diff_size, h_diff_k);
+        let d_diff_size = load_cohort_distances(&layout, "sp", &ids, &active4).unwrap();
+        assert!(d_diff_size.status.available);
+        assert_eq!(d_diff_size.status.k, Some(species_check::K));
+        assert_eq!(
+            d_diff_size.status.sketch_size,
+            Some(species_check::SKETCH + 1)
+        );
+        assert_eq!(
+            d_diff_size.sketch_inputs_sha256.as_deref(),
+            Some(h_diff_size.as_str())
+        );
+
         // 4. Malformed sketches.bin -> distinct digest from absent, different malformed bytes, and valid bin.
         std::fs::write(&bin_path, b"BAD_SKETCH_1").unwrap();
         let h_bad1 = cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap();
@@ -4236,6 +4369,7 @@ mod tests {
         // 5. Assigned (study-whole) record_assigned writes sketch_inputs_sha256 over active
         // (non-Unused) genomes only and leaks zero genome IDs into JSON.
         let n = 48usize;
+        // SYNTHETIC made-up genome-shaped ids, no real genome.
         let sample_ids: Vec<String> = (0..n).map(|i| format!("7777.{}", 50000 + i)).collect();
         let y = Bits::from_indices(n, (0..n).filter(|i| i % 2 == 0));
         let groups: Vec<u32> = (0..n as u32).map(|i| i / 4).collect();
@@ -4339,6 +4473,208 @@ mod tests {
                 !files[0].1.contains(id),
                 "genome id leaked in assigned selective JSON"
             );
+        }
+    }
+
+    #[test]
+    fn remove_dataset_outputs_removes_only_target_dataset_selective_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_dir = dir.path().join("does-not-exist");
+        assert_eq!(
+            remove_dataset_outputs_in(&missing_dir, "sp__amp").unwrap(),
+            0
+        );
+        // When SINK is unset, remove_dataset_outputs is a no-op returning 0.
+        assert_eq!(remove_dataset_outputs("sp__amp").unwrap(), 0);
+
+        let should_remove = [
+            "sp__amp.random-s42.selective.json",
+            "sp__amp.lineage-s42.selective.json",
+            "sp__amp.study-whole-s7.selective.json",
+        ];
+        let should_keep = [
+            "sp__amp_sulbactam.random-s42.selective.json",
+            "sp__amp.extra.random-s42.selective.json",
+            "sp__amp..selective.json",
+            "sp__amp.random-s42.selective.json.tmp",
+            "sp__amp.json",
+            "other__drug.random-s42.selective.json",
+        ];
+        for name in should_remove.iter().chain(should_keep.iter()) {
+            std::fs::write(dir.path().join(name), b"{}").unwrap();
+        }
+
+        let removed = remove_dataset_outputs_in(dir.path(), "sp__amp").unwrap();
+        assert_eq!(removed, should_remove.len());
+        for name in &should_remove {
+            assert!(
+                !dir.path().join(name).exists(),
+                "expected {name} to be removed"
+            );
+        }
+        for name in &should_keep {
+            assert!(
+                dir.path().join(name).exists(),
+                "expected unrelated file {name} to stay intact"
+            );
+        }
+
+        // Calling again with no matching files left returns 0.
+        assert_eq!(remove_dataset_outputs_in(dir.path(), "sp__amp").unwrap(), 0);
+    }
+
+    #[test]
+    fn unreadable_sketches_bin_directory_keeps_distances_and_policies_unavailable() {
+        // SYNTHETIC made-up cohort, no real genome.
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path());
+        let n = 40usize;
+        let sample_ids: Vec<String> = (0..n).map(|i| format!("syn{i:03}")).collect();
+        let y = Bits::from_indices(n, (0..n).filter(|i| i % 2 == 0));
+        let groups: Vec<u32> = (0..n as u32).map(|i| i / 4).collect();
+        let mut x = BitMatrix::with_cols(n);
+        for f in 0..4 {
+            let row = Bits::from_indices(
+                n,
+                (0..n).filter(|&i| {
+                    if f == 0 {
+                        y.contains(i)
+                    } else {
+                        (i + f) % 3 == 0
+                    }
+                }),
+            );
+            x.push_row(row.words());
+        }
+
+        // Populate a valid species-check cached sketch for EVERY active genome.
+        for (i, id) in sample_ids.iter().enumerate() {
+            let p = species_check::sketch_path(&layout, id);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let base = (groups[i] as u64) * 100 + (i as u64 % 4) * 3 + 1;
+            let gs = GenomeSketch {
+                genome_id: id.clone(),
+                k: species_check::K,
+                sketch_size: species_check::SKETCH,
+                length: 1000,
+                gc: 0.5,
+                sketch: (0..12).map(|j| base + j * 5).collect(),
+            };
+            std::fs::write(&p, serde_json::to_vec(&gs).unwrap()).unwrap();
+        }
+
+        // Sanity check: when sketches.bin is absent (NotFound), the cache makes distances available.
+        let all = Bits::ones(n);
+        let d_cache = load_cohort_distances(&layout, "sp_unreadable", &sample_ids, &all).unwrap();
+        assert!(d_cache.status.available);
+        assert_eq!(
+            d_cache.status.source.as_deref(),
+            Some("species_check_cache")
+        );
+        let h_cache = d_cache.sketch_inputs_sha256.clone().unwrap();
+
+        // Create a DIRECTORY at species/sp_unreadable/sketches.bin so std::fs::read fails
+        // with a non-NotFound I/O error while every active genome still has a valid cache file
+        // (guards F12: must NOT silently fall back to cache).
+        let sidecar = layout.species_dir("sp_unreadable").join("sketches.bin");
+        std::fs::create_dir_all(&sidecar).unwrap();
+
+        let d_unreadable =
+            load_cohort_distances(&layout, "sp_unreadable", &sample_ids, &all).unwrap();
+        assert!(
+            !d_unreadable.status.available,
+            "unreadable sketches.bin directory must keep distances unavailable, not fall back to cache"
+        );
+        assert!(d_unreadable.matrix.is_none());
+        assert!(d_unreadable.status.source.is_none());
+        let reason = d_unreadable.status.unavailable_reason.as_deref().unwrap();
+        assert!(
+            reason.contains("unreadable") || reason.contains("malformed"),
+            "unexpected unavailable reason: {reason}"
+        );
+        assert_ne!(
+            d_unreadable.sketch_inputs_sha256.as_deref(),
+            Some(h_cache.as_str()),
+            "unreadable sketches.bin directory must hash differently from cache-only run"
+        );
+
+        // Verify at the record/policy level: distance-dependent policies stay unavailable
+        // (10 of 20 learner-policy pairs available, not 20 of 20).
+        let cfg = EvalConfig {
+            folds: 2,
+            inner_folds: 2,
+            ..Default::default()
+        };
+        let eval_out = super::super::eval::evaluate(
+            "sp_unreadable__drug",
+            &x,
+            &y,
+            &groups,
+            &[],
+            2,
+            None,
+            &cfg,
+        )
+        .unwrap();
+        let (res, files) = capture(|| {
+            record_drawn(
+                &layout,
+                "sp_unreadable__drug",
+                "sp_unreadable",
+                "drug",
+                &sample_ids,
+                &x,
+                &y,
+                &groups,
+                &[],
+                2,
+                &cfg,
+                &eval_out.splits,
+                Some("b".repeat(64)),
+            )
+        });
+        res.unwrap();
+        assert_eq!(files.len(), 2);
+        for (fname, json_text) in &files {
+            let parsed: SelectiveResult = serde_json::from_str(json_text).unwrap();
+            assert!(
+                !parsed.distances.available,
+                "{fname}: distances must stay unavailable when sketches.bin is an unreadable directory"
+            );
+            assert!(parsed.distances.source.is_none());
+            assert_eq!(
+                parsed.sketch_inputs_sha256,
+                d_unreadable.sketch_inputs_sha256
+            );
+            assert_eq!(parsed.learners.len(), LEARNERS.len());
+            let mut total_policies = 0usize;
+            let mut available_policies = 0usize;
+            for lr in &parsed.learners {
+                for pol in &lr.policies {
+                    total_policies += 1;
+                    if pol.available {
+                        available_policies += 1;
+                    }
+                    let want_avail =
+                        matches!(pol.policy.as_str(), "outcome_blind" | "score_margin");
+                    assert_eq!(
+                        pol.available, want_avail,
+                        "{fname}/{}/{}: unexpected availability",
+                        lr.learner, pol.policy
+                    );
+                }
+            }
+            assert_eq!(total_policies, 20);
+            assert_eq!(
+                available_policies, 10,
+                "{fname}: expected 10 of 20 policies available (distance policies unavailable)"
+            );
+            for id in &sample_ids {
+                assert!(
+                    !json_text.contains(id),
+                    "{fname}: genome id leaked into selective JSON"
+                );
+            }
         }
     }
 }

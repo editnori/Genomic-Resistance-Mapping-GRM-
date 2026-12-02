@@ -621,11 +621,13 @@ src/lib.rs learn::selective::tests::distance_and_joint_thresholds_exclude_cap_an
 src/lib.rs learn::selective::tests::fold_safe_distances_never_read_outer_test_or_same_inner_fold
 src/lib.rs learn::selective::tests::hand_computed_accounting_and_conformal_both_vs_empty
 src/lib.rs learn::selective::tests::joint_risk_model_is_monotone_and_handles_constant_margin_scm
+src/lib.rs learn::selective::tests::remove_dataset_outputs_removes_only_target_dataset_selective_files
 src/lib.rs learn::selective::tests::retention_count_is_exact_floor_without_float_underflow
 src/lib.rs learn::selective::tests::sigmoid_and_joint_risk_fit_match_hand_computed_reference
 src/lib.rs learn::selective::tests::sketch_inputs_sha256_tracks_sources_missing_malformed_and_active_mask
 src/lib.rs learn::selective::tests::sketches_bin_round_trips_and_loads_with_cache_fallback
 src/lib.rs learn::selective::tests::study_inner_partition_records_step_down_and_lineage_fallback
+src/lib.rs learn::selective::tests::unreadable_sketches_bin_directory_keeps_distances_and_policies_unavailable
 src/lib.rs learn::settings::tests::a_failed_partition_is_recorded_per_learner
 src/lib.rs learn::settings::tests::a_sampled_setting_is_fitted_as_given
 src/lib.rs learn::settings::tests::a_settings_file_outside_its_spaces_is_refused
@@ -973,6 +975,7 @@ tests/null_fold_refit_full.rs a_file_that_takes_no_line_stops_the_evaluation_and
 tests/selective.rs calibrated_calls_boundary_inclusive_direction_and_null_lasso_fold
 tests/selective.rs calibrated_coverage_near_target_on_all_four_split_kinds_including_study_whole
 tests/selective.rs cli_end_to_end_drawn_fold_file_current_report_resumed_determinism_and_stale_invalidation
+tests/selective.rs cli_removes_selective_outputs_and_logs_count_when_dataset_falls_below_min_class
 tests/selective.rs cli_resume_rewrites_selective_when_sketches_added_after_no_sketch_run
 tests/selective.rs cli_resume_rewrites_selective_when_sketches_bin_replaced
 tests/selective.rs cli_rewrites_stale_data_old_format_and_truncated_selective_files
