@@ -22,7 +22,7 @@ use crate::dna::KmerSpace;
 use crate::kcount::key::{KmerKey, MAX_K, MAX_K_U64, MIN_K};
 use crate::kset::{self, BUCKET_BITS, BUCKETS, KsetReader};
 use anyhow::{Context, Result, bail, ensure};
-use ring::digest::{Context as Sha256Context, SHA256};
+use ring::digest::{Context as Sha256Context, SHA256, digest as sha256_digest};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
@@ -190,20 +190,23 @@ fn alloc_zeroed_checked(len: usize, label: &str) -> Result<Vec<u8>> {
     Ok(buf)
 }
 
+const VERIFY_CHUNK_BYTES: usize = 64 * 1024;
+
 /// Streams a file in fixed 64 KiB chunks through SHA-256, covering every byte
-/// of the file except the 32-byte digest slot `[slot_start..slot_end]`.
+/// of the file except the 32-byte digest slot `[slot_start..slot_end]`, and
+/// returns `(computed_digest, disk_slot)`.
 fn compute_file_sha256_excluding_slot(
     file: &File,
     file_len: u64,
     slot_start: usize,
     slot_end: usize,
-) -> Result<[u8; 32]> {
+) -> Result<([u8; 32], [u8; 32])> {
     ensure!(
         slot_start <= slot_end && (slot_end as u64) <= file_len,
         "file truncated before digest slot"
     );
     let mut sha = Sha256Context::new(&SHA256);
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = [0u8; VERIFY_CHUNK_BYTES];
 
     let mut pos = 0u64;
     let prefix_end = slot_start as u64;
@@ -214,6 +217,9 @@ fn compute_file_sha256_excluding_slot(
         pos += take as u64;
     }
 
+    let mut disk_slot = [0u8; 32];
+    file.read_exact_at(&mut disk_slot, prefix_end)?;
+
     pos = slot_end as u64;
     while pos < file_len {
         let take = ((file_len - pos) as usize).min(buf.len());
@@ -222,10 +228,75 @@ fn compute_file_sha256_excluding_slot(
         pos += take as u64;
     }
 
+    #[cfg(test)]
+    run_during_verify_pass_hook();
+
     let digest = sha.finish();
     let mut out = [0u8; 32];
     out.copy_from_slice(digest.as_ref());
-    Ok(out)
+    Ok((out, disk_slot))
+}
+
+/// Streams a contiguous `BUCKETS`-bucket payload region in 64 KiB chunks,
+/// feeding the exact bytes read into `file_sha` while computing each bucket's
+/// 32-byte SHA-256 digest from those same buffer bytes.
+fn hash_bucket_region(
+    file: &File,
+    region_start: u64,
+    offsets: &[u64],
+    file_sha: &mut Sha256Context,
+) -> Result<Vec<[u8; 32]>> {
+    ensure!(
+        offsets.len() == BUCKETS + 1 && offsets[0] == 0,
+        "invalid bucket offset table"
+    );
+    let empty_raw = sha256_digest(&SHA256, &[]);
+    let mut empty_digest = [0u8; 32];
+    empty_digest.copy_from_slice(empty_raw.as_ref());
+    let mut hashes = vec![empty_digest; BUCKETS];
+
+    let total = offsets[BUCKETS];
+    let mut buf = [0u8; VERIFY_CHUNK_BYTES];
+    let mut region_pos = 0u64;
+    let mut b = 0usize;
+    while b < BUCKETS && offsets[b] == offsets[b + 1] {
+        b += 1;
+    }
+    let mut bucket_sha = Sha256Context::new(&SHA256);
+
+    while region_pos < total {
+        let take = usize::try_from((total - region_pos).min(buf.len() as u64))
+            .context("chunk length overflow")?;
+        let file_off = region_start
+            .checked_add(region_pos)
+            .context("bucket region offset overflow")?;
+        file.read_exact_at(&mut buf[..take], file_off)?;
+        file_sha.update(&buf[..take]);
+
+        let mut chunk_off = 0usize;
+        while chunk_off < take {
+            ensure!(b < BUCKETS, "bucket hashing overran bucket table");
+            let cur_abs = region_pos + chunk_off as u64;
+            let bucket_rem = offsets[b + 1]
+                .checked_sub(cur_abs)
+                .context("bucket hashing offset underflow")?;
+            let step = usize::try_from(bucket_rem.min((take - chunk_off) as u64))
+                .context("bucket step overflow")?;
+            bucket_sha.update(&buf[chunk_off..chunk_off + step]);
+            chunk_off += step;
+            if cur_abs + step as u64 == offsets[b + 1] {
+                let d = std::mem::replace(&mut bucket_sha, Sha256Context::new(&SHA256)).finish();
+                hashes[b].copy_from_slice(d.as_ref());
+                b += 1;
+                while b < BUCKETS && offsets[b] == offsets[b + 1] {
+                    b += 1;
+                }
+            }
+        }
+        region_pos += take as u64;
+    }
+    ensure!(b == BUCKETS, "bucket hashing did not cover all buckets");
+    Ok(hashes)
 }
 
 /// Fast LSB-first bit writer using a 128-bit accumulator.
@@ -703,6 +774,36 @@ pub fn decode_bucket_counts(
     Ok(())
 }
 
+/// Validates every pre-encoded key bucket payload by decoding it with the exact
+/// strict decoder used by readers (empty-bucket check, Golomb-Rice parameter
+/// bounds, exact key count, bucket range, strict monotonicity, and zero
+/// trailing bits or bytes).
+fn validate_bucket_key_payloads(
+    k: usize,
+    bucket_counts: &[u32; BUCKETS],
+    key_payloads: &[Vec<u8>],
+) -> Result<()> {
+    ensure!((MIN_K..=MAX_K).contains(&k), "unsupported k {k}");
+    ensure!(
+        key_payloads.len() == BUCKETS,
+        "expected {BUCKETS} bucket payloads"
+    );
+    if k <= MAX_K_U64 {
+        let mut dec: Vec<u64> = Vec::new();
+        for (b, payload) in key_payloads.iter().enumerate() {
+            dec.clear();
+            decode_bucket_keys(k, b, bucket_counts[b], payload, &mut dec)?;
+        }
+    } else {
+        let mut dec: Vec<u128> = Vec::new();
+        for (b, payload) in key_payloads.iter().enumerate() {
+            dec.clear();
+            decode_bucket_keys(k, b, bucket_counts[b], payload, &mut dec)?;
+        }
+    }
+    Ok(())
+}
+
 /// Writes pre-encoded 1,024 bucket payloads as a verified Golomb-Rice
 /// sorted-key table (`GRMKGR1\0`) atomically via `<path>.part` and rename.
 pub fn write_gr_kset_from_buckets(
@@ -713,11 +814,7 @@ pub fn write_gr_kset_from_buckets(
     bucket_counts: &[u32; BUCKETS],
     bucket_payloads: &[Vec<u8>],
 ) -> Result<()> {
-    ensure!((MIN_K..=MAX_K).contains(&k), "unsupported k {k}");
-    ensure!(
-        bucket_payloads.len() == BUCKETS,
-        "expected {BUCKETS} bucket payloads"
-    );
+    validate_bucket_key_payloads(k, bucket_counts, bucket_payloads)?;
     let name_len = u32::try_from(name.len()).context("sample name exceeds u32 length")?;
     let n_kmers = bucket_counts
         .iter()
@@ -853,8 +950,9 @@ pub fn write_ktab_from_buckets(
         meta.saturated_counts
     );
     if meta.presence_only {
+        let expected_max = u32::from(n_kmers > 0);
         ensure!(
-            meta.saturated_counts == 0 && meta.max_count_observed <= 1,
+            meta.saturated_counts == 0 && meta.max_count_observed == expected_max,
             "presence-only ktab cannot carry counts above 1 or saturated counts"
         );
     }
@@ -864,28 +962,51 @@ pub fn write_ktab_from_buckets(
             "saturated_counts > 0 requires max_count_observed == u32::MAX"
         );
     }
-    if n_kmers == 0 {
+    if n_kmers > 0 {
         ensure!(
-            meta.max_count_observed == 0,
-            "empty ktab must have max_count_observed == 0"
+            meta.min_count <= meta.max_count_observed,
+            "ktab min_count ({}) exceeds max_count_observed ({})",
+            meta.min_count,
+            meta.max_count_observed
         );
     }
-    if !meta.presence_only && meta.saturated_counts > 0 {
+    if !meta.presence_only {
+        let mut observed_max = 0u32;
         let mut at_cap = 0u64;
         let mut dec_counts = Vec::new();
         for (b, payload) in count_payloads.iter().enumerate() {
             dec_counts.clear();
             decode_bucket_counts(b, bucket_counts[b], false, payload, &mut dec_counts)?;
+            if meta.min_count > 0
+                && let Some(&min_c) = dec_counts.iter().min()
+            {
+                ensure!(
+                    min_c >= meta.min_count,
+                    "ktab min_count ({}) exceeds decoded count ({min_c}) in bucket {b}",
+                    meta.min_count
+                );
+            }
+            if let Some(&max_c) = dec_counts.iter().max() {
+                observed_max = observed_max.max(max_c);
+            }
             at_cap = at_cap
                 .checked_add(dec_counts.iter().filter(|&&c| c == MAX_COUNT).count() as u64)
                 .context("saturated_counts overflow")?;
         }
+        if meta.saturated_counts > 0 {
+            ensure!(
+                meta.saturated_counts <= at_cap,
+                "saturated_counts {} exceeds counts at u32::MAX ({at_cap})",
+                meta.saturated_counts
+            );
+        }
         ensure!(
-            meta.saturated_counts <= at_cap,
-            "saturated_counts {} exceeds counts at u32::MAX ({at_cap})",
-            meta.saturated_counts
+            meta.max_count_observed == observed_max,
+            "ktab max_count_observed ({}) != decoded max ({observed_max})",
+            meta.max_count_observed
         );
     }
+    validate_bucket_key_payloads(meta.k, bucket_counts, key_payloads)?;
 
     let key_width: u8 = if meta.k <= MAX_K_U64 { 8 } else { 16 };
     let mut flags: u8 = 0;
@@ -1055,7 +1176,7 @@ pub struct GrKsetHeader {
 /// Reads and structurally validates a `.grk` (`GRMKGR1\0`) header and bucket
 /// table without comparing the stored SHA-256 digest or decoding any buckets.
 pub fn read_grk_header(path: &Path) -> Result<GrKsetHeader> {
-    let r = GrKsetReader::open_unverified(path)?;
+    let r = parse_grk_parts(path, None)?;
     Ok(GrKsetHeader {
         k: r.k,
         key_width: r.key_width,
@@ -1063,6 +1184,160 @@ pub fn read_grk_header(path: &Path) -> Result<GrKsetHeader> {
         name: r.name,
         n_kmers: r.n_kmers,
         digest_sha256: r.digest_sha256,
+    })
+}
+
+struct GrkParsed {
+    file: File,
+    file_len: u64,
+    k: usize,
+    key_width: u8,
+    modality: InputModality,
+    name: String,
+    n_kmers: u64,
+    digest_sha256: [u8; 32],
+    offsets: Vec<u64>,
+    counts: Vec<u32>,
+    data_start: u64,
+}
+
+fn parse_grk_parts(path: &Path, mut file_sha: Option<&mut Sha256Context>) -> Result<GrkParsed> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let file_len = file.metadata()?.len();
+    ensure!(
+        file_len >= GRK_HEADER_LEN as u64,
+        "{} is truncated before GRMKGR1 header",
+        path.display()
+    );
+    let mut head = [0u8; GRK_HEADER_LEN];
+    file.read_exact_at(&mut head, 0)
+        .with_context(|| format!("read header of {}", path.display()))?;
+    ensure!(
+        &head[..8] == MAGIC_GRKSET,
+        "{} is not a GRMKGR1 file",
+        path.display()
+    );
+    let k = head[8] as usize;
+    let bucket_bits = head[9] as u32;
+    let key_width = head[10];
+    let modality = InputModality::from_byte(head[11])
+        .with_context(|| format!("{}: invalid modality", path.display()))?;
+    ensure!(
+        bucket_bits == BUCKET_BITS,
+        "unsupported bucket width {bucket_bits}"
+    );
+    ensure!(
+        (MIN_K..=MAX_K).contains(&k),
+        "{}: unsupported k {k}",
+        path.display()
+    );
+    let want_width = if k <= MAX_K_U64 { 8 } else { 16 };
+    ensure!(
+        key_width == want_width,
+        "{}: key_width {key_width} does not match k={k}",
+        path.display()
+    );
+    ensure!(
+        head[12..16] == [0u8; 4] && head[28..40] == [0u8; 12],
+        "{}: non-zero reserved header bytes in GRMKGR1",
+        path.display()
+    );
+    let n_kmers = u64::from_le_bytes(head[16..24].try_into()?);
+    let name_len_u32 = u32::from_le_bytes(head[24..28].try_into()?);
+    let mut digest_sha256 = [0u8; 32];
+    digest_sha256.copy_from_slice(&head[GRK_DIGEST_START..GRK_DIGEST_END]);
+    if let Some(sha) = file_sha.as_deref_mut() {
+        sha.update(&head[..GRK_DIGEST_START]);
+    }
+
+    let table_len = (BUCKETS + 1) * 8 + BUCKETS * 4;
+    let table_off = (GRK_HEADER_LEN as u64)
+        .checked_add(name_len_u32 as u64)
+        .context("header length overflow")?;
+    let data_start = table_off
+        .checked_add(table_len as u64)
+        .context("header length overflow")?;
+    ensure!(data_start <= file_len, "{} is truncated", path.display());
+    let name_len = usize::try_from(name_len_u32).context("name length overflow")?;
+    let mut name_bytes = alloc_zeroed_checked(name_len, "GRMKGR1 name")?;
+    if !name_bytes.is_empty() {
+        file.read_exact_at(&mut name_bytes, GRK_HEADER_LEN as u64)?;
+    }
+    if let Some(sha) = file_sha.as_deref_mut() {
+        sha.update(&name_bytes);
+    }
+    let name = String::from_utf8(name_bytes)
+        .with_context(|| format!("{}: sample name is not valid UTF-8", path.display()))?;
+    let mut table = alloc_zeroed_checked(table_len, "GRMKGR1 bucket table")?;
+    file.read_exact_at(&mut table, table_off)?;
+    if let Some(sha) = file_sha {
+        sha.update(&table);
+    }
+
+    let (off_bytes, count_bytes) = table.split_at((BUCKETS + 1) * 8);
+    let offsets: Vec<u64> = off_bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
+    let counts: Vec<u32> = count_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+
+    let payload_total = file_len - data_start;
+    ensure!(
+        offsets[0] == 0 && offsets[BUCKETS] == payload_total,
+        "{}: inconsistent GRMKGR1 bucket offsets",
+        path.display()
+    );
+    let mut sum_counts = 0u64;
+    for b in 0..BUCKETS {
+        let plen = offsets[b + 1]
+            .checked_sub(offsets[b])
+            .with_context(|| format!("{}: non-monotonic bucket offsets", path.display()))?;
+        let c = counts[b] as u64;
+        if c == 0 {
+            ensure!(
+                plen == 0,
+                "{}: empty bucket {b} has non-zero payload length {plen}",
+                path.display()
+            );
+        } else {
+            let min_plen = 1u64
+                .checked_add(c.div_ceil(8))
+                .context("bucket minimum payload overflow")?;
+            ensure!(
+                plen >= min_plen,
+                "{}: bucket {b} payload ({plen} bytes) too short for {c} keys",
+                path.display()
+            );
+        }
+        sum_counts = sum_counts
+            .checked_add(c)
+            .context("bucket count sum overflow")?;
+    }
+    ensure!(
+        sum_counts == n_kmers,
+        "{}: bucket counts sum ({sum_counts}) != header n_kmers ({n_kmers})",
+        path.display()
+    );
+
+    Ok(GrkParsed {
+        file,
+        file_len,
+        k,
+        key_width,
+        modality,
+        name,
+        n_kmers,
+        digest_sha256,
+        offsets,
+        counts,
+        data_start,
     })
 }
 
@@ -1079,143 +1354,39 @@ pub struct GrKsetReader {
     offsets: Vec<u64>,
     counts: Vec<u32>,
     data_start: u64,
+    key_bucket_hashes: Vec<[u8; 32]>,
 }
 
 impl GrKsetReader {
-    fn open_unverified(path: &Path) -> Result<Self> {
-        let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-        let file_len = file.metadata()?.len();
-        ensure!(
-            file_len >= GRK_HEADER_LEN as u64,
-            "{} is truncated before GRMKGR1 header",
-            path.display()
-        );
-        let mut head = [0u8; GRK_HEADER_LEN];
-        file.read_exact(&mut head)
-            .with_context(|| format!("read header of {}", path.display()))?;
-        ensure!(
-            &head[..8] == MAGIC_GRKSET,
-            "{} is not a GRMKGR1 file",
-            path.display()
-        );
-        let k = head[8] as usize;
-        let bucket_bits = head[9] as u32;
-        let key_width = head[10];
-        let modality = InputModality::from_byte(head[11])
-            .with_context(|| format!("{}: invalid modality", path.display()))?;
-        ensure!(
-            bucket_bits == BUCKET_BITS,
-            "unsupported bucket width {bucket_bits}"
-        );
-        ensure!(
-            (MIN_K..=MAX_K).contains(&k),
-            "{}: unsupported k {k}",
-            path.display()
-        );
-        let want_width = if k <= MAX_K_U64 { 8 } else { 16 };
-        ensure!(
-            key_width == want_width,
-            "{}: key_width {key_width} does not match k={k}",
-            path.display()
-        );
-        ensure!(
-            head[12..16] == [0u8; 4] && head[28..40] == [0u8; 12],
-            "{}: non-zero reserved header bytes in GRMKGR1",
-            path.display()
-        );
-        let n_kmers = u64::from_le_bytes(head[16..24].try_into()?);
-        let name_len_u32 = u32::from_le_bytes(head[24..28].try_into()?);
-        let mut digest_sha256 = [0u8; 32];
-        digest_sha256.copy_from_slice(&head[GRK_DIGEST_START..GRK_DIGEST_END]);
-
-        let table_len = (BUCKETS + 1) * 8 + BUCKETS * 4;
-        let data_start = (GRK_HEADER_LEN as u64)
-            .checked_add(name_len_u32 as u64)
-            .and_then(|v| v.checked_add(table_len as u64))
-            .context("header length overflow")?;
-        ensure!(data_start <= file_len, "{} is truncated", path.display());
-        let name_len = usize::try_from(name_len_u32).context("name length overflow")?;
-        let mut name_bytes = alloc_zeroed_checked(name_len, "GRMKGR1 name")?;
-        file.read_exact(&mut name_bytes)?;
-        let name = String::from_utf8(name_bytes)
-            .with_context(|| format!("{}: sample name is not valid UTF-8", path.display()))?;
-        let mut table = alloc_zeroed_checked(table_len, "GRMKGR1 bucket table")?;
-        file.read_exact(&mut table)?;
-
-        let (off_bytes, count_bytes) = table.split_at((BUCKETS + 1) * 8);
-        let offsets: Vec<u64> = off_bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|c| u64::from_le_bytes(*c))
-            .collect();
-        let counts: Vec<u32> = count_bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
-
-        let payload_total = file_len - data_start;
-        ensure!(
-            offsets[0] == 0 && offsets[BUCKETS] == payload_total,
-            "{}: inconsistent GRMKGR1 bucket offsets",
-            path.display()
-        );
-        let mut sum_counts = 0u64;
-        for b in 0..BUCKETS {
-            let plen = offsets[b + 1]
-                .checked_sub(offsets[b])
-                .with_context(|| format!("{}: non-monotonic bucket offsets", path.display()))?;
-            let c = counts[b] as u64;
-            if c == 0 {
-                ensure!(
-                    plen == 0,
-                    "{}: empty bucket {b} has non-zero payload length {plen}",
-                    path.display()
-                );
-            } else {
-                let min_plen = 1u64
-                    .checked_add(c.div_ceil(8))
-                    .context("bucket minimum payload overflow")?;
-                ensure!(
-                    plen >= min_plen,
-                    "{}: bucket {b} payload ({plen} bytes) too short for {c} keys",
-                    path.display()
-                );
-            }
-            sum_counts = sum_counts
-                .checked_add(c)
-                .context("bucket count sum overflow")?;
-        }
-        ensure!(
-            sum_counts == n_kmers,
-            "{}: bucket counts sum ({sum_counts}) != header n_kmers ({n_kmers})",
-            path.display()
-        );
-
-        Ok(Self {
-            file,
-            file_len,
-            k,
-            key_width,
-            modality,
-            name,
-            n_kmers,
-            digest_sha256,
-            offsets,
-            counts,
-            data_start,
-        })
-    }
-
     /// Opens a `.grk` file, validates all header fields and bucket table
-    /// bounds, and verifies the full 32-byte SHA-256 digest before returning
-    /// the reader.
+    /// bounds, verifies the full 32-byte SHA-256 digest in a single streaming
+    /// pass, and records each bucket's SHA-256 from those exact verified bytes.
     pub fn open(path: &Path) -> Result<Self> {
-        let reader = Self::open_unverified(path)?;
-        reader.verify_integrity()?;
-        Ok(reader)
+        let mut file_sha = Sha256Context::new(&SHA256);
+        let p = parse_grk_parts(path, Some(&mut file_sha))?;
+        let key_bucket_hashes =
+            hash_bucket_region(&p.file, p.data_start, &p.offsets, &mut file_sha)?;
+        let computed = file_sha.finish();
+        ensure!(
+            computed.as_ref() == p.digest_sha256,
+            "GRMKGR1 SHA-256 integrity check failed: header has {}, computed {}",
+            hex_bytes(&p.digest_sha256),
+            hex_bytes(computed.as_ref())
+        );
+        Ok(Self {
+            file: p.file,
+            file_len: p.file_len,
+            k: p.k,
+            key_width: p.key_width,
+            modality: p.modality,
+            name: p.name,
+            n_kmers: p.n_kmers,
+            digest_sha256: p.digest_sha256,
+            offsets: p.offsets,
+            counts: p.counts,
+            data_start: p.data_start,
+            key_bucket_hashes,
+        })
     }
 
     /// Opens a `.grk` file and immediately verifies its full SHA-256 digest
@@ -1224,15 +1395,41 @@ impl GrKsetReader {
         Self::open(path)
     }
 
+    /// Verified file length observed on open.
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
     /// Recomputes the SHA-256 digest over header metadata, bucket tables, and
-    /// payload bytes and ensures it matches the digest stored in the header.
+    /// payload bytes and ensures the file length (checked before and after the
+    /// digest pass), on-disk digest slot, and recomputed digest match the
+    /// values verified on open.
     pub fn verify_integrity(&self) -> Result<[u8; 32]> {
-        let got = compute_file_sha256_excluding_slot(
+        let pre_len = self.file.metadata()?.len();
+        ensure!(
+            pre_len == self.file_len,
+            "GRMKGR1 SHA-256 integrity check failed: file length changed ({} -> {pre_len})",
+            self.file_len
+        );
+        let pass_res = compute_file_sha256_excluding_slot(
             &self.file,
             self.file_len,
             GRK_DIGEST_START,
             GRK_DIGEST_END,
-        )?;
+        );
+        let post_len = self.file.metadata()?.len();
+        ensure!(
+            post_len == self.file_len,
+            "GRMKGR1 SHA-256 integrity check failed: file length changed ({} -> {post_len})",
+            self.file_len
+        );
+        let (got, disk_slot) = pass_res?;
+        ensure!(
+            disk_slot == self.digest_sha256,
+            "GRMKGR1 SHA-256 integrity check failed: digest slot changed on disk ({} -> {})",
+            hex_bytes(&self.digest_sha256),
+            hex_bytes(&disk_slot)
+        );
         ensure!(
             got == self.digest_sha256,
             "GRMKGR1 SHA-256 integrity check failed: header has {}, computed {}",
@@ -1244,6 +1441,31 @@ impl GrKsetReader {
 
     pub fn bucket_len(&self, bucket: usize) -> usize {
         self.counts[bucket] as usize
+    }
+
+    fn read_verified_key_bucket(&self, bucket: usize, buf: &mut Vec<u8>) -> Result<()> {
+        ensure!(bucket < BUCKETS, "bucket index {bucket} out of range");
+        let (start, end) = (self.offsets[bucket], self.offsets[bucket + 1]);
+        let len = usize::try_from(end - start).context("bucket payload length overflow")?;
+        buf.clear();
+        buf.try_reserve(len)
+            .with_context(|| format!("bucket {bucket}: payload buffer allocation failed"))?;
+        buf.resize(len, 0);
+        if !buf.is_empty() {
+            let offset = self
+                .data_start
+                .checked_add(start)
+                .context("bucket file offset overflow")?;
+            self.file.read_exact_at(buf, offset)?;
+        }
+        let got = sha256_digest(&SHA256, buf);
+        ensure!(
+            got.as_ref() == self.key_bucket_hashes[bucket],
+            "GRMKGR1 bucket {bucket} SHA-256 integrity check failed: expected {}, got {}",
+            hex_bytes(&self.key_bucket_hashes[bucket]),
+            hex_bytes(got.as_ref())
+        );
+        Ok(())
     }
 
     pub fn read_bucket<K: KmerKey>(
@@ -1259,20 +1481,13 @@ impl GrKsetReader {
             self.k,
             K::WIDTH_BYTES
         );
-        let (start, end) = (self.offsets[bucket], self.offsets[bucket + 1]);
-        let len = usize::try_from(end - start).context("bucket payload length overflow")?;
-        buf.clear();
-        buf.try_reserve(len)
-            .with_context(|| format!("bucket {bucket}: payload buffer allocation failed"))?;
-        buf.resize(len, 0);
-        if !buf.is_empty() {
-            let offset = self
-                .data_start
-                .checked_add(start)
-                .context("bucket file offset overflow")?;
-            self.file.read_exact_at(buf, offset)?;
+        self.read_verified_key_bucket(bucket, buf)?;
+        let out_start = out.len();
+        if let Err(err) = decode_bucket_keys(self.k, bucket, self.counts[bucket], buf, out) {
+            out.truncate(out_start);
+            return Err(err);
         }
-        decode_bucket_keys(self.k, bucket, self.counts[bucket], buf, out)
+        Ok(())
     }
 
     /// Decodes every bucket in order from a reader whose SHA-256 digest was
@@ -1331,7 +1546,7 @@ pub struct KtabHeader {
 /// Reads and structurally validates a `.ktab` (`GRMKTB1\0`) header and bucket
 /// tables without comparing the stored SHA-256 digest or decoding any buckets.
 pub fn read_ktab_header(path: &Path) -> Result<KtabHeader> {
-    let r = KtabReader::open_unverified(path)?;
+    let r = parse_ktab_parts(path, None)?;
     Ok(KtabHeader {
         k: r.k,
         key_width: r.key_width,
@@ -1343,6 +1558,256 @@ pub fn read_ktab_header(path: &Path) -> Result<KtabHeader> {
         name: r.name,
         n_kmers: r.n_kmers,
         digest_sha256: r.digest_sha256,
+    })
+}
+
+struct KtabParsed {
+    file: File,
+    file_len: u64,
+    k: usize,
+    key_width: u8,
+    modality: InputModality,
+    presence_only: bool,
+    min_count: u32,
+    max_count_observed: u32,
+    saturated_counts: u64,
+    name: String,
+    n_kmers: u64,
+    digest_sha256: [u8; 32],
+    key_offsets: Vec<u64>,
+    count_offsets: Vec<u64>,
+    bucket_counts: Vec<u32>,
+    key_data_start: u64,
+    count_data_start: u64,
+}
+
+fn parse_ktab_parts(path: &Path, mut file_sha: Option<&mut Sha256Context>) -> Result<KtabParsed> {
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let file_len = file.metadata()?.len();
+    ensure!(
+        file_len >= KTAB_HEADER_LEN as u64,
+        "{} is truncated before GRMKTB1 header",
+        path.display()
+    );
+    let mut head = [0u8; KTAB_HEADER_LEN];
+    file.read_exact_at(&mut head, 0)
+        .with_context(|| format!("read header of {}", path.display()))?;
+    ensure!(
+        &head[..8] == MAGIC_KTAB,
+        "{} is not a GRMKTB1 file",
+        path.display()
+    );
+    let k = head[8] as usize;
+    let bucket_bits = head[9] as u32;
+    let key_width = head[10];
+    let flags = head[11];
+    let modality = InputModality::from_byte(head[12])
+        .with_context(|| format!("{}: invalid modality", path.display()))?;
+    ensure!(
+        bucket_bits == BUCKET_BITS,
+        "unsupported bucket width {bucket_bits}"
+    );
+    ensure!(
+        (MIN_K..=MAX_K).contains(&k),
+        "{}: unsupported k {k}",
+        path.display()
+    );
+    let want_width = if k <= MAX_K_U64 { 8 } else { 16 };
+    ensure!(
+        key_width == want_width,
+        "{}: key_width {key_width} does not match k={k}",
+        path.display()
+    );
+    ensure!(
+        (flags & !VALID_KTAB_FLAGS) == 0,
+        "{}: unrecognized GRMKTB1 flags {flags:#04x}",
+        path.display()
+    );
+    ensure!(
+        head[13..16] == [0u8; 3] && head[44..48] == [0u8; 4],
+        "{}: non-zero reserved header bytes in GRMKTB1",
+        path.display()
+    );
+    let presence_only = (flags & FLAG_PRESENCE_ONLY) != 0;
+    let saturated_flag = (flags & FLAG_SATURATED_COUNTS) != 0;
+    let min_count = u32::from_le_bytes(head[16..20].try_into()?);
+    let max_count_observed = u32::from_le_bytes(head[20..24].try_into()?);
+    let n_kmers = u64::from_le_bytes(head[24..32].try_into()?);
+    let saturated_counts = u64::from_le_bytes(head[32..40].try_into()?);
+    let name_len_u32 = u32::from_le_bytes(head[40..44].try_into()?);
+    let mut digest_sha256 = [0u8; 32];
+    digest_sha256.copy_from_slice(&head[KTAB_DIGEST_START..KTAB_DIGEST_END]);
+    if let Some(sha) = file_sha.as_deref_mut() {
+        sha.update(&head[..KTAB_DIGEST_START]);
+    }
+
+    ensure!(
+        saturated_flag == (saturated_counts > 0),
+        "{}: saturated_counts flag disagrees with saturated_counts={saturated_counts}",
+        path.display()
+    );
+    ensure!(
+        saturated_counts <= n_kmers,
+        "{}: saturated_counts ({saturated_counts}) exceeds n_kmers ({n_kmers})",
+        path.display()
+    );
+    if presence_only {
+        ensure!(
+            saturated_counts == 0 && max_count_observed <= 1,
+            "{}: presence-only ktab has invalid count metadata",
+            path.display()
+        );
+    }
+    if saturated_counts > 0 {
+        ensure!(
+            max_count_observed == MAX_COUNT,
+            "{}: saturated_counts > 0 requires max_count_observed == u32::MAX",
+            path.display()
+        );
+    }
+    if n_kmers == 0 {
+        ensure!(
+            max_count_observed == 0,
+            "{}: empty ktab has non-zero max_count_observed",
+            path.display()
+        );
+    } else {
+        ensure!(
+            min_count <= max_count_observed,
+            "{}: ktab min_count ({min_count}) exceeds max_count_observed ({max_count_observed})",
+            path.display()
+        );
+    }
+
+    let table_len = 2 * (BUCKETS + 1) * 8 + BUCKETS * 4;
+    let table_off = (KTAB_HEADER_LEN as u64)
+        .checked_add(name_len_u32 as u64)
+        .context("header length overflow")?;
+    let key_data_start = table_off
+        .checked_add(table_len as u64)
+        .context("header length overflow")?;
+    ensure!(
+        key_data_start <= file_len,
+        "{} is truncated",
+        path.display()
+    );
+    let name_len = usize::try_from(name_len_u32).context("name length overflow")?;
+    let mut name_bytes = alloc_zeroed_checked(name_len, "GRMKTB1 name")?;
+    if !name_bytes.is_empty() {
+        file.read_exact_at(&mut name_bytes, KTAB_HEADER_LEN as u64)?;
+    }
+    if let Some(sha) = file_sha.as_deref_mut() {
+        sha.update(&name_bytes);
+    }
+    let name = String::from_utf8(name_bytes)
+        .with_context(|| format!("{}: sample name is not valid UTF-8", path.display()))?;
+    let mut table = alloc_zeroed_checked(table_len, "GRMKTB1 bucket table")?;
+    file.read_exact_at(&mut table, table_off)?;
+    if let Some(sha) = file_sha {
+        sha.update(&table);
+    }
+
+    let (koff_bytes, rest) = table.split_at((BUCKETS + 1) * 8);
+    let (coff_bytes, count_bytes) = rest.split_at((BUCKETS + 1) * 8);
+    let key_offsets: Vec<u64> = koff_bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
+    let count_offsets: Vec<u64> = coff_bytes
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect();
+    let bucket_counts: Vec<u32> = count_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+
+    let key_data_len = key_offsets[BUCKETS];
+    let count_data_start = key_data_start
+        .checked_add(key_data_len)
+        .context("key data length overflow")?;
+    let count_data_len = count_offsets[BUCKETS];
+    ensure!(
+        key_offsets[0] == 0
+            && count_offsets[0] == 0
+            && (!presence_only || count_data_len == 0)
+            && count_data_start.checked_add(count_data_len) == Some(file_len),
+        "{}: inconsistent GRMKTB1 section lengths",
+        path.display()
+    );
+
+    let mut sum_counts = 0u64;
+    for b in 0..BUCKETS {
+        let klen = key_offsets[b + 1]
+            .checked_sub(key_offsets[b])
+            .with_context(|| format!("{}: non-monotonic key offsets", path.display()))?;
+        let clen = count_offsets[b + 1]
+            .checked_sub(count_offsets[b])
+            .with_context(|| format!("{}: non-monotonic count offsets", path.display()))?;
+        let c = bucket_counts[b] as u64;
+        if c == 0 {
+            ensure!(
+                klen == 0 && clen == 0,
+                "{}: empty bucket {b} has non-zero payload length",
+                path.display()
+            );
+        } else {
+            let min_klen = 1u64
+                .checked_add(c.div_ceil(8))
+                .context("bucket minimum key payload overflow")?;
+            ensure!(
+                klen >= min_klen,
+                "{}: bucket {b} key payload ({klen} bytes) too short for {c} keys",
+                path.display()
+            );
+            if presence_only {
+                ensure!(
+                    clen == 0,
+                    "{}: presence-only bucket {b} has count bytes",
+                    path.display()
+                );
+            } else {
+                ensure!(
+                    clen >= 1,
+                    "{}: non-empty counted bucket {b} has empty count payload",
+                    path.display()
+                );
+            }
+        }
+        sum_counts = sum_counts
+            .checked_add(c)
+            .context("bucket count sum overflow")?;
+    }
+    ensure!(
+        sum_counts == n_kmers,
+        "{}: bucket counts sum ({sum_counts}) != header n_kmers ({n_kmers})",
+        path.display()
+    );
+
+    Ok(KtabParsed {
+        file,
+        file_len,
+        k,
+        key_width,
+        modality,
+        presence_only,
+        min_count,
+        max_count_observed,
+        saturated_counts,
+        name,
+        n_kmers,
+        digest_sha256,
+        key_offsets,
+        count_offsets,
+        bucket_counts,
+        key_data_start,
+        count_data_start,
     })
 }
 
@@ -1365,227 +1830,58 @@ pub struct KtabReader {
     bucket_counts: Vec<u32>,
     key_data_start: u64,
     count_data_start: u64,
+    key_bucket_hashes: Vec<[u8; 32]>,
+    count_bucket_hashes: Option<Vec<[u8; 32]>>,
 }
 
 impl KtabReader {
-    fn open_unverified(path: &Path) -> Result<Self> {
-        let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-        let file_len = file.metadata()?.len();
-        ensure!(
-            file_len >= KTAB_HEADER_LEN as u64,
-            "{} is truncated before GRMKTB1 header",
-            path.display()
-        );
-        let mut head = [0u8; KTAB_HEADER_LEN];
-        file.read_exact(&mut head)
-            .with_context(|| format!("read header of {}", path.display()))?;
-        ensure!(
-            &head[..8] == MAGIC_KTAB,
-            "{} is not a GRMKTB1 file",
-            path.display()
-        );
-        let k = head[8] as usize;
-        let bucket_bits = head[9] as u32;
-        let key_width = head[10];
-        let flags = head[11];
-        let modality = InputModality::from_byte(head[12])
-            .with_context(|| format!("{}: invalid modality", path.display()))?;
-        ensure!(
-            bucket_bits == BUCKET_BITS,
-            "unsupported bucket width {bucket_bits}"
-        );
-        ensure!(
-            (MIN_K..=MAX_K).contains(&k),
-            "{}: unsupported k {k}",
-            path.display()
-        );
-        let want_width = if k <= MAX_K_U64 { 8 } else { 16 };
-        ensure!(
-            key_width == want_width,
-            "{}: key_width {key_width} does not match k={k}",
-            path.display()
-        );
-        ensure!(
-            (flags & !VALID_KTAB_FLAGS) == 0,
-            "{}: unrecognized GRMKTB1 flags {flags:#04x}",
-            path.display()
-        );
-        ensure!(
-            head[13..16] == [0u8; 3] && head[44..48] == [0u8; 4],
-            "{}: non-zero reserved header bytes in GRMKTB1",
-            path.display()
-        );
-        let presence_only = (flags & FLAG_PRESENCE_ONLY) != 0;
-        let saturated_flag = (flags & FLAG_SATURATED_COUNTS) != 0;
-        let min_count = u32::from_le_bytes(head[16..20].try_into()?);
-        let max_count_observed = u32::from_le_bytes(head[20..24].try_into()?);
-        let n_kmers = u64::from_le_bytes(head[24..32].try_into()?);
-        let saturated_counts = u64::from_le_bytes(head[32..40].try_into()?);
-        let name_len_u32 = u32::from_le_bytes(head[40..44].try_into()?);
-        let mut digest_sha256 = [0u8; 32];
-        digest_sha256.copy_from_slice(&head[KTAB_DIGEST_START..KTAB_DIGEST_END]);
-
-        ensure!(
-            saturated_flag == (saturated_counts > 0),
-            "{}: saturated_counts flag disagrees with saturated_counts={saturated_counts}",
-            path.display()
-        );
-        ensure!(
-            saturated_counts <= n_kmers,
-            "{}: saturated_counts ({saturated_counts}) exceeds n_kmers ({n_kmers})",
-            path.display()
-        );
-        if presence_only {
-            ensure!(
-                saturated_counts == 0 && max_count_observed <= 1,
-                "{}: presence-only ktab has invalid count metadata",
-                path.display()
-            );
-        }
-        if saturated_counts > 0 {
-            ensure!(
-                max_count_observed == MAX_COUNT,
-                "{}: saturated_counts > 0 requires max_count_observed == u32::MAX",
-                path.display()
-            );
-        }
-        if n_kmers == 0 {
-            ensure!(
-                max_count_observed == 0,
-                "{}: empty ktab has non-zero max_count_observed",
-                path.display()
-            );
-        }
-
-        let table_len = 2 * (BUCKETS + 1) * 8 + BUCKETS * 4;
-        let key_data_start = (KTAB_HEADER_LEN as u64)
-            .checked_add(name_len_u32 as u64)
-            .and_then(|v| v.checked_add(table_len as u64))
-            .context("header length overflow")?;
-        ensure!(
-            key_data_start <= file_len,
-            "{} is truncated",
-            path.display()
-        );
-        let name_len = usize::try_from(name_len_u32).context("name length overflow")?;
-        let mut name_bytes = alloc_zeroed_checked(name_len, "GRMKTB1 name")?;
-        file.read_exact(&mut name_bytes)?;
-        let name = String::from_utf8(name_bytes)
-            .with_context(|| format!("{}: sample name is not valid UTF-8", path.display()))?;
-        let mut table = alloc_zeroed_checked(table_len, "GRMKTB1 bucket table")?;
-        file.read_exact(&mut table)?;
-
-        let (koff_bytes, rest) = table.split_at((BUCKETS + 1) * 8);
-        let (coff_bytes, count_bytes) = rest.split_at((BUCKETS + 1) * 8);
-        let key_offsets: Vec<u64> = koff_bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|c| u64::from_le_bytes(*c))
-            .collect();
-        let count_offsets: Vec<u64> = coff_bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|c| u64::from_le_bytes(*c))
-            .collect();
-        let bucket_counts: Vec<u32> = count_bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| u32::from_le_bytes(*c))
-            .collect();
-
-        let key_data_len = key_offsets[BUCKETS];
-        let count_data_start = key_data_start
-            .checked_add(key_data_len)
-            .context("key data length overflow")?;
-        let count_data_len = count_offsets[BUCKETS];
-        ensure!(
-            key_offsets[0] == 0
-                && count_offsets[0] == 0
-                && (!presence_only || count_data_len == 0)
-                && count_data_start.checked_add(count_data_len) == Some(file_len),
-            "{}: inconsistent GRMKTB1 section lengths",
-            path.display()
-        );
-
-        let mut sum_counts = 0u64;
-        for b in 0..BUCKETS {
-            let klen = key_offsets[b + 1]
-                .checked_sub(key_offsets[b])
-                .with_context(|| format!("{}: non-monotonic key offsets", path.display()))?;
-            let clen = count_offsets[b + 1]
-                .checked_sub(count_offsets[b])
-                .with_context(|| format!("{}: non-monotonic count offsets", path.display()))?;
-            let c = bucket_counts[b] as u64;
-            if c == 0 {
-                ensure!(
-                    klen == 0 && clen == 0,
-                    "{}: empty bucket {b} has non-zero payload length",
-                    path.display()
-                );
-            } else {
-                let min_klen = 1u64
-                    .checked_add(c.div_ceil(8))
-                    .context("bucket minimum key payload overflow")?;
-                ensure!(
-                    klen >= min_klen,
-                    "{}: bucket {b} key payload ({klen} bytes) too short for {c} keys",
-                    path.display()
-                );
-                if presence_only {
-                    ensure!(
-                        clen == 0,
-                        "{}: presence-only bucket {b} has count bytes",
-                        path.display()
-                    );
-                } else {
-                    ensure!(
-                        clen >= 1,
-                        "{}: non-empty counted bucket {b} has empty count payload",
-                        path.display()
-                    );
-                }
-            }
-            sum_counts = sum_counts
-                .checked_add(c)
-                .context("bucket count sum overflow")?;
-        }
-        ensure!(
-            sum_counts == n_kmers,
-            "{}: bucket counts sum ({sum_counts}) != header n_kmers ({n_kmers})",
-            path.display()
-        );
-
-        Ok(Self {
-            file,
-            file_len,
-            k,
-            key_width,
-            modality,
-            presence_only,
-            min_count,
-            max_count_observed,
-            saturated_counts,
-            name,
-            n_kmers,
-            digest_sha256,
-            key_offsets,
-            count_offsets,
-            bucket_counts,
-            key_data_start,
-            count_data_start,
-        })
-    }
-
     /// Opens a `.ktab` file, validates all header fields and bucket table
-    /// bounds, and verifies the full 32-byte SHA-256 digest before returning
-    /// the reader.
+    /// bounds, verifies the full 32-byte SHA-256 digest in a single streaming
+    /// pass, and records per-bucket key and count SHA-256 digests from those
+    /// exact verified bytes.
     pub fn open(path: &Path) -> Result<Self> {
-        let reader = Self::open_unverified(path)?;
-        reader.verify_integrity()?;
-        Ok(reader)
+        let mut file_sha = Sha256Context::new(&SHA256);
+        let p = parse_ktab_parts(path, Some(&mut file_sha))?;
+        let key_bucket_hashes =
+            hash_bucket_region(&p.file, p.key_data_start, &p.key_offsets, &mut file_sha)?;
+        let count_bucket_hashes = if p.presence_only {
+            None
+        } else {
+            Some(hash_bucket_region(
+                &p.file,
+                p.count_data_start,
+                &p.count_offsets,
+                &mut file_sha,
+            )?)
+        };
+        let computed = file_sha.finish();
+        ensure!(
+            computed.as_ref() == p.digest_sha256,
+            "GRMKTB1 SHA-256 integrity check failed: header has {}, computed {}",
+            hex_bytes(&p.digest_sha256),
+            hex_bytes(computed.as_ref())
+        );
+        Ok(Self {
+            file: p.file,
+            file_len: p.file_len,
+            k: p.k,
+            key_width: p.key_width,
+            modality: p.modality,
+            presence_only: p.presence_only,
+            min_count: p.min_count,
+            max_count_observed: p.max_count_observed,
+            saturated_counts: p.saturated_counts,
+            name: p.name,
+            n_kmers: p.n_kmers,
+            digest_sha256: p.digest_sha256,
+            key_offsets: p.key_offsets,
+            count_offsets: p.count_offsets,
+            bucket_counts: p.bucket_counts,
+            key_data_start: p.key_data_start,
+            count_data_start: p.count_data_start,
+            key_bucket_hashes,
+            count_bucket_hashes,
+        })
     }
 
     /// Opens a `.ktab` file and immediately verifies its full SHA-256 digest
@@ -1594,15 +1890,41 @@ impl KtabReader {
         Self::open(path)
     }
 
+    /// Verified file length observed on open.
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
     /// Recomputes the SHA-256 digest over header metadata, bucket tables, and
-    /// key/count payloads and ensures it matches the digest stored in the header.
+    /// key/count payloads and ensures the file length (checked before and
+    /// after the digest pass), on-disk digest slot, and recomputed digest
+    /// match the values verified on open.
     pub fn verify_integrity(&self) -> Result<[u8; 32]> {
-        let got = compute_file_sha256_excluding_slot(
+        let pre_len = self.file.metadata()?.len();
+        ensure!(
+            pre_len == self.file_len,
+            "GRMKTB1 SHA-256 integrity check failed: file length changed ({} -> {pre_len})",
+            self.file_len
+        );
+        let pass_res = compute_file_sha256_excluding_slot(
             &self.file,
             self.file_len,
             KTAB_DIGEST_START,
             KTAB_DIGEST_END,
-        )?;
+        );
+        let post_len = self.file.metadata()?.len();
+        ensure!(
+            post_len == self.file_len,
+            "GRMKTB1 SHA-256 integrity check failed: file length changed ({} -> {post_len})",
+            self.file_len
+        );
+        let (got, disk_slot) = pass_res?;
+        ensure!(
+            disk_slot == self.digest_sha256,
+            "GRMKTB1 SHA-256 integrity check failed: digest slot changed on disk ({} -> {})",
+            hex_bytes(&self.digest_sha256),
+            hex_bytes(&disk_slot)
+        );
         ensure!(
             got == self.digest_sha256,
             "GRMKTB1 SHA-256 integrity check failed: header has {}, computed {}",
@@ -1614,6 +1936,59 @@ impl KtabReader {
 
     pub fn bucket_len(&self, bucket: usize) -> usize {
         self.bucket_counts[bucket] as usize
+    }
+
+    fn read_verified_key_bucket(&self, bucket: usize, buf: &mut Vec<u8>) -> Result<()> {
+        ensure!(bucket < BUCKETS, "bucket index {bucket} out of range");
+        let (start, end) = (self.key_offsets[bucket], self.key_offsets[bucket + 1]);
+        let len = usize::try_from(end - start).context("key bucket length overflow")?;
+        buf.clear();
+        buf.try_reserve(len)
+            .with_context(|| format!("bucket {bucket}: key payload allocation failed"))?;
+        buf.resize(len, 0);
+        if !buf.is_empty() {
+            let offset = self
+                .key_data_start
+                .checked_add(start)
+                .context("key bucket file offset overflow")?;
+            self.file.read_exact_at(buf, offset)?;
+        }
+        let got = sha256_digest(&SHA256, buf);
+        ensure!(
+            got.as_ref() == self.key_bucket_hashes[bucket],
+            "GRMKTB1 key bucket {bucket} SHA-256 integrity check failed: expected {}, got {}",
+            hex_bytes(&self.key_bucket_hashes[bucket]),
+            hex_bytes(got.as_ref())
+        );
+        Ok(())
+    }
+
+    fn read_verified_count_bucket(&self, bucket: usize, count_buf: &mut Vec<u8>) -> Result<()> {
+        ensure!(bucket < BUCKETS, "bucket index {bucket} out of range");
+        let (c_start, c_end) = (self.count_offsets[bucket], self.count_offsets[bucket + 1]);
+        let c_len = usize::try_from(c_end - c_start).context("count bucket length overflow")?;
+        count_buf.clear();
+        count_buf
+            .try_reserve(c_len)
+            .with_context(|| format!("bucket {bucket}: count payload allocation failed"))?;
+        count_buf.resize(c_len, 0);
+        if !count_buf.is_empty() {
+            let offset = self
+                .count_data_start
+                .checked_add(c_start)
+                .context("count bucket file offset overflow")?;
+            self.file.read_exact_at(count_buf, offset)?;
+        }
+        if let Some(count_hashes) = &self.count_bucket_hashes {
+            let got = sha256_digest(&SHA256, count_buf);
+            ensure!(
+                got.as_ref() == count_hashes[bucket],
+                "GRMKTB1 count bucket {bucket} SHA-256 integrity check failed: expected {}, got {}",
+                hex_bytes(&count_hashes[bucket]),
+                hex_bytes(got.as_ref())
+            );
+        }
+        Ok(())
     }
 
     pub fn read_bucket_keys<K: KmerKey>(
@@ -1629,20 +2004,13 @@ impl KtabReader {
             self.k,
             K::WIDTH_BYTES
         );
-        let (start, end) = (self.key_offsets[bucket], self.key_offsets[bucket + 1]);
-        let len = usize::try_from(end - start).context("key bucket length overflow")?;
-        buf.clear();
-        buf.try_reserve(len)
-            .with_context(|| format!("bucket {bucket}: key payload allocation failed"))?;
-        buf.resize(len, 0);
-        if !buf.is_empty() {
-            let offset = self
-                .key_data_start
-                .checked_add(start)
-                .context("key bucket file offset overflow")?;
-            self.file.read_exact_at(buf, offset)?;
+        self.read_verified_key_bucket(bucket, buf)?;
+        let out_start = out.len();
+        if let Err(err) = decode_bucket_keys(self.k, bucket, self.bucket_counts[bucket], buf, out) {
+            out.truncate(out_start);
+            return Err(err);
         }
-        decode_bucket_keys(self.k, bucket, self.bucket_counts[bucket], buf, out)
+        Ok(())
     }
 
     pub fn read_bucket<K: KmerKey>(
@@ -1653,33 +2021,55 @@ impl KtabReader {
         out_keys: &mut Vec<K>,
         out_counts: &mut Vec<u32>,
     ) -> Result<()> {
-        self.read_bucket_keys(bucket, key_buf, out_keys)?;
-        let (c_start, c_end) = (self.count_offsets[bucket], self.count_offsets[bucket + 1]);
-        let c_len = usize::try_from(c_end - c_start).context("count bucket length overflow")?;
-        count_buf.clear();
-        count_buf
-            .try_reserve(c_len)
-            .with_context(|| format!("bucket {bucket}: count payload allocation failed"))?;
-        count_buf.resize(c_len, 0);
-        if !count_buf.is_empty() {
-            let offset = self
-                .count_data_start
-                .checked_add(c_start)
-                .context("count bucket file offset overflow")?;
-            self.file.read_exact_at(count_buf, offset)?;
+        ensure!(bucket < BUCKETS, "bucket index {bucket} out of range");
+        ensure!(
+            K::WIDTH_BYTES >= self.key_width as usize,
+            "cannot decode k={} into {}-byte key",
+            self.k,
+            K::WIDTH_BYTES
+        );
+        self.read_verified_key_bucket(bucket, key_buf)?;
+        self.read_verified_count_bucket(bucket, count_buf)?;
+        let key_start = out_keys.len();
+        let count_start = out_counts.len();
+        if let Err(err) = decode_bucket_keys(
+            self.k,
+            bucket,
+            self.bucket_counts[bucket],
+            key_buf,
+            out_keys,
+        ) {
+            out_keys.truncate(key_start);
+            return Err(err);
         }
-        decode_bucket_counts(
+        if let Err(err) = decode_bucket_counts(
             bucket,
             self.bucket_counts[bucket],
             self.presence_only,
             count_buf,
             out_counts,
-        )
+        ) {
+            out_keys.truncate(key_start);
+            out_counts.truncate(count_start);
+            return Err(err);
+        }
+        if let Some(&min_c) = out_counts[count_start..].iter().min()
+            && min_c < self.min_count
+        {
+            out_keys.truncate(key_start);
+            out_counts.truncate(count_start);
+            bail!(
+                "ktab header min_count ({}) exceeds decoded count ({min_c}) in bucket {bucket}",
+                self.min_count
+            );
+        }
+        Ok(())
     }
 
     /// Decodes every bucket in order from a reader whose SHA-256 digest was
-    /// verified on open, validating `max_count_observed` and
-    /// `saturated_counts` against decoded counts.
+    /// verified on open, checking per-bucket SHA-256 digests before decoding
+    /// and validating `min_count`, `max_count_observed`, and `saturated_counts`
+    /// against decoded counts.
     pub fn read_all<K: KmerKey>(&self) -> Result<Vec<(K, u32)>> {
         let cap = usize::try_from(self.n_kmers)
             .context("n_kmers exceeds addressable memory")?
@@ -1695,6 +2085,13 @@ impl KtabReader {
         let mut cbuf = Vec::new();
         for b in 0..BUCKETS {
             self.read_bucket(b, &mut kbuf, &mut cbuf, &mut keys, &mut counts)?;
+        }
+        if let Some(&observed_min) = counts.iter().min() {
+            ensure!(
+                observed_min >= self.min_count,
+                "ktab header min_count ({}) exceeds decoded minimum count ({observed_min})",
+                self.min_count
+            );
         }
         let observed_max = counts.iter().copied().max().unwrap_or(0);
         ensure!(
@@ -1730,6 +2127,33 @@ impl KtabReader {
         out.truncate(s);
         Ok(out)
     }
+}
+
+/// Re-reads the on-disk 32-byte digest slot and re-stats the file length on
+/// the open handle, refusing any change relative to the values verified when
+/// the file was opened.
+fn verify_open_digest_slot_and_len(
+    file: &File,
+    expected_len: u64,
+    slot_start: usize,
+    expected_digest: &[u8; 32],
+    label: &str,
+) -> Result<()> {
+    let mut disk_slot = [0u8; 32];
+    let slot_res = file.read_exact_at(&mut disk_slot, slot_start as u64);
+    let cur_len = file.metadata()?.len();
+    ensure!(
+        cur_len == expected_len,
+        "{label} SHA-256 integrity check failed: file length changed ({expected_len} -> {cur_len})"
+    );
+    slot_res.with_context(|| format!("re-read {label} digest slot"))?;
+    ensure!(
+        disk_slot == *expected_digest,
+        "{label} SHA-256 integrity check failed: digest slot changed on disk ({} -> {})",
+        hex_bytes(expected_digest),
+        hex_bytes(&disk_slot)
+    );
+    Ok(())
 }
 
 /// Unified reader over `.kset` v1 (`GRMKSET1`), Golomb-Rice sorted-key tables
@@ -1789,6 +2213,14 @@ impl AnyTableReader {
         }
     }
 
+    pub fn file_len(&self) -> Option<u64> {
+        match self {
+            Self::V1(_) => None,
+            Self::Gr(r) => Some(r.file_len()),
+            Self::Tab(r) => Some(r.file_len()),
+        }
+    }
+
     pub fn n_kmers(&self) -> u64 {
         match self {
             Self::V1(r) => r.n_kmers,
@@ -1823,6 +2255,29 @@ impl AnyTableReader {
         }
     }
 
+    /// Re-checks the on-disk 32-byte digest slot and file length against the
+    /// open-time values for verified table formats (`.grk` and `.ktab`).
+    /// No-op for `.kset` v1, which carries no stored header digest.
+    pub(crate) fn verify_digest_slot_and_len(&self) -> Result<()> {
+        match self {
+            Self::V1(_) => Ok(()),
+            Self::Gr(r) => verify_open_digest_slot_and_len(
+                &r.file,
+                r.file_len,
+                GRK_DIGEST_START,
+                &r.digest_sha256,
+                "GRMKGR1",
+            ),
+            Self::Tab(r) => verify_open_digest_slot_and_len(
+                &r.file,
+                r.file_len,
+                KTAB_DIGEST_START,
+                &r.digest_sha256,
+                "GRMKTB1",
+            ),
+        }
+    }
+
     /// Reads one bucket of `(key, count)` pairs into caller-owned buffers.
     /// Presence-only formats (`V1`, `Gr`) emit count `1` for every present key.
     pub fn read_bucket<K: KmerKey>(
@@ -1844,10 +2299,31 @@ impl AnyTableReader {
                 Ok(())
             }
             Self::Gr(r) => {
-                let start_len = out_keys.len();
-                r.read_bucket(bucket, key_buf, out_keys)?;
-                let added = out_keys.len() - start_len;
-                out_counts.resize(out_counts.len() + added, 1);
+                ensure!(bucket < BUCKETS, "bucket index {bucket} out of range");
+                ensure!(
+                    K::WIDTH_BYTES >= r.key_width as usize,
+                    "cannot decode k={} into {}-byte key",
+                    r.k,
+                    K::WIDTH_BYTES
+                );
+                r.read_verified_key_bucket(bucket, key_buf)?;
+                let key_start = out_keys.len();
+                let count_start = out_counts.len();
+                if let Err(err) =
+                    decode_bucket_keys(r.k, bucket, r.counts[bucket], key_buf, out_keys)
+                {
+                    out_keys.truncate(key_start);
+                    return Err(err);
+                }
+                let added = out_keys.len() - key_start;
+                if let Err(err) = out_counts
+                    .try_reserve(added)
+                    .with_context(|| format!("bucket {bucket}: count buffer allocation failed"))
+                {
+                    out_keys.truncate(key_start);
+                    return Err(err);
+                }
+                out_counts.resize(count_start + added, 1);
                 Ok(())
             }
             Self::Tab(r) => r.read_bucket(bucket, key_buf, count_buf, out_keys, out_counts),
@@ -2311,15 +2787,11 @@ pub fn write_profiles(path: &Path, k: usize, profiles: &[SequenceProfile]) -> Re
     write_profiles_with_meta(path, k, profiles, ProfileWriteMeta::default())
 }
 
-fn parse_profile_header(path: &Path, file: &File, file_len: u64) -> Result<ProfileHeader> {
-    ensure!(
-        file_len >= PROF_HEADER_LEN as u64,
-        "{} is truncated before GRMPRF1 header",
-        path.display()
-    );
-    let mut head = [0u8; PROF_HEADER_LEN];
-    file.read_exact_at(&mut head, 0)
-        .with_context(|| format!("read profile header {}", path.display()))?;
+fn parse_profile_header_bytes(
+    path: &Path,
+    head: &[u8; PROF_HEADER_LEN],
+    file_len: u64,
+) -> Result<ProfileHeader> {
     ensure!(
         &head[..8] == MAGIC_PROF1,
         "{} is not a GRMPRF1 profile file",
@@ -2392,6 +2864,71 @@ fn parse_profile_header(path: &Path, file: &File, file_len: u64) -> Result<Profi
     })
 }
 
+fn parse_profile_header(path: &Path, file: &File, file_len: u64) -> Result<ProfileHeader> {
+    ensure!(
+        file_len >= PROF_HEADER_LEN as u64,
+        "{} is truncated before GRMPRF1 header",
+        path.display()
+    );
+    let mut head = [0u8; PROF_HEADER_LEN];
+    file.read_exact_at(&mut head, 0)
+        .with_context(|| format!("read profile header {}", path.display()))?;
+    parse_profile_header_bytes(path, &head, file_len)
+}
+
+struct VerifiedChunkReader<'a> {
+    file: &'a File,
+    base_offset: u64,
+    total_len: u64,
+    chunk_hashes: Vec<[u8; 32]>,
+    cached_idx: Option<usize>,
+    cached_buf: Vec<u8>,
+}
+
+impl<'a> VerifiedChunkReader<'a> {
+    fn read_exact_at(&mut self, dst: &mut [u8], rel_offset: u64) -> Result<()> {
+        let end = rel_offset
+            .checked_add(dst.len() as u64)
+            .context("verified read offset overflow")?;
+        ensure!(
+            end <= self.total_len,
+            "verified read past end of verified profile region"
+        );
+        let mut written = 0usize;
+        while written < dst.len() {
+            let abs_rel = rel_offset + written as u64;
+            let chunk_idx = usize::try_from(abs_rel / VERIFY_CHUNK_BYTES as u64)
+                .context("profile chunk index overflow")?;
+            let in_chunk = (abs_rel % VERIFY_CHUNK_BYTES as u64) as usize;
+            if self.cached_idx != Some(chunk_idx) {
+                let chunk_start = (chunk_idx as u64) * (VERIFY_CHUNK_BYTES as u64);
+                let chunk_len =
+                    usize::try_from((self.total_len - chunk_start).min(VERIFY_CHUNK_BYTES as u64))
+                        .context("profile chunk length overflow")?;
+                self.cached_buf.resize(chunk_len, 0);
+                let file_off = self
+                    .base_offset
+                    .checked_add(chunk_start)
+                    .context("profile chunk file offset overflow")?;
+                self.file.read_exact_at(&mut self.cached_buf, file_off)?;
+                let got = sha256_digest(&SHA256, &self.cached_buf);
+                ensure!(
+                    got.as_ref() == self.chunk_hashes[chunk_idx],
+                    "GRMPRF1 chunk {chunk_idx} SHA-256 integrity check failed: expected {}, got {}",
+                    hex_bytes(&self.chunk_hashes[chunk_idx]),
+                    hex_bytes(got.as_ref())
+                );
+                self.cached_idx = Some(chunk_idx);
+            }
+            let take = (self.cached_buf.len() - in_chunk).min(dst.len() - written);
+            dst[written..written + take]
+                .copy_from_slice(&self.cached_buf[in_chunk..in_chunk + take]);
+            written += take;
+        }
+        Ok(())
+    }
+}
+
 /// Reads and structurally validates a `.prof.bin` (`GRMPRF1\0`) header without
 /// comparing the stored SHA-256 digest or decoding the payload body.
 pub fn read_profile_header(path: &Path) -> Result<ProfileHeader> {
@@ -2401,22 +2938,70 @@ pub fn read_profile_header(path: &Path) -> Result<ProfileHeader> {
 }
 
 /// Verifies the stored 32-byte SHA-256 digest of a `.prof.bin` (`GRMPRF1\0`)
-/// file and decodes every sequence profile with remaining-bytes bounds checks
-/// before every allocation.
+/// file in a single streaming pass (recording 64 KiB chunk SHA-256 hashes from
+/// those exact verified bytes), decodes every sequence profile through those
+/// chunk hashes with remaining-bytes bounds checks before every allocation, and
+/// re-checks the on-disk 32-byte digest slot and file length against the
+/// open-time values after the chunk pass.
 pub fn read_profiles_verified(path: &Path) -> Result<(ProfileHeader, Vec<SequenceProfile>)> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let file_len = file.metadata()?.len();
-    let hdr = parse_profile_header(path, &file, file_len)?;
-
-    let computed =
-        compute_file_sha256_excluding_slot(&file, file_len, PROF_DIGEST_START, PROF_DIGEST_END)?;
     ensure!(
-        computed == hdr.digest_sha256,
+        file_len >= PROF_HEADER_LEN as u64,
+        "{} is truncated before GRMPRF1 header",
+        path.display()
+    );
+    let mut head = [0u8; PROF_HEADER_LEN];
+    file.read_exact_at(&mut head, 0)
+        .with_context(|| format!("read profile header {}", path.display()))?;
+    let hdr = parse_profile_header_bytes(path, &head, file_len)?;
+
+    let body_bytes = file_len - PROF_HEADER_LEN as u64;
+    let n_chunks = usize::try_from(body_bytes.div_ceil(VERIFY_CHUNK_BYTES as u64))
+        .context("profile chunk count overflow")?;
+    let mut chunk_hashes = Vec::new();
+    chunk_hashes
+        .try_reserve_exact(n_chunks)
+        .context("profile chunk hash table allocation failed")?;
+
+    let mut file_sha = Sha256Context::new(&SHA256);
+    file_sha.update(&head[..PROF_DIGEST_START]);
+    let mut chunk_buf = [0u8; VERIFY_CHUNK_BYTES];
+    let mut body_pos = 0u64;
+    while body_pos < body_bytes {
+        let take = usize::try_from((body_bytes - body_pos).min(VERIFY_CHUNK_BYTES as u64))
+            .context("profile chunk length overflow")?;
+        let file_off = (PROF_HEADER_LEN as u64)
+            .checked_add(body_pos)
+            .context("profile chunk file offset overflow")?;
+        file.read_exact_at(&mut chunk_buf[..take], file_off)?;
+        file_sha.update(&chunk_buf[..take]);
+        let ch = sha256_digest(&SHA256, &chunk_buf[..take]);
+        let mut h = [0u8; 32];
+        h.copy_from_slice(ch.as_ref());
+        chunk_hashes.push(h);
+        body_pos += take as u64;
+    }
+    let computed = file_sha.finish();
+    ensure!(
+        computed.as_ref() == hdr.digest_sha256,
         "{}: GRMPRF1 SHA-256 integrity check failed: header has {}, computed {}",
         path.display(),
         hex_bytes(&hdr.digest_sha256),
-        hex_bytes(&computed)
+        hex_bytes(computed.as_ref())
     );
+
+    #[cfg(test)]
+    run_after_profile_open_hook(path);
+
+    let mut reader = VerifiedChunkReader {
+        file: &file,
+        base_offset: PROF_HEADER_LEN as u64,
+        total_len: body_bytes,
+        chunk_hashes,
+        cached_idx: None,
+        cached_buf: Vec::new(),
+    };
 
     let n_seq = usize::try_from(hdr.n_sequences).context("profile sequence count overflow")?;
     let mut profiles = Vec::new();
@@ -2424,8 +3009,8 @@ pub fn read_profiles_verified(path: &Path) -> Result<(ProfileHeader, Vec<Sequenc
         .try_reserve(n_seq.min(4096))
         .context("profile list allocation failed")?;
 
-    let mut pos = PROF_HEADER_LEN as u64;
-    let mut remaining = file_len - pos;
+    let mut rel_pos = 0u64;
+    let mut remaining = body_bytes;
     let mut sum_bases = 0u64;
     let mut obs_max = 0u32;
     let mut at_cap = 0u64;
@@ -2437,8 +3022,8 @@ pub fn read_profiles_verified(path: &Path) -> Result<(ProfileHeader, Vec<Sequenc
             path.display()
         );
         let mut len_buf = [0u8; 4];
-        file.read_exact_at(&mut len_buf, pos)?;
-        pos += 4;
+        reader.read_exact_at(&mut len_buf, rel_pos)?;
+        rel_pos += 4;
         remaining -= 4;
         let name_len_u32 = u32::from_le_bytes(len_buf);
         let name_len_u64 = name_len_u32 as u64;
@@ -2450,17 +3035,17 @@ pub fn read_profiles_verified(path: &Path) -> Result<(ProfileHeader, Vec<Sequenc
         let name_len = usize::try_from(name_len_u32).context("profile name length overflow")?;
         let mut name_bytes = alloc_zeroed_checked(name_len, "GRMPRF1 sequence name")?;
         if !name_bytes.is_empty() {
-            file.read_exact_at(&mut name_bytes, pos)?;
+            reader.read_exact_at(&mut name_bytes, rel_pos)?;
         }
-        pos += name_len_u64;
+        rel_pos += name_len_u64;
         remaining -= name_len_u64;
         let name = String::from_utf8(name_bytes).with_context(|| {
             format!("{}: sequence {idx} name is not valid UTF-8", path.display())
         })?;
 
         let mut meta = [0u8; 24];
-        file.read_exact_at(&mut meta, pos)?;
-        pos += 24;
+        reader.read_exact_at(&mut meta, rel_pos)?;
+        rel_pos += 24;
         remaining -= 24;
         let seq_len = u64::from_le_bytes(meta[0..8].try_into()?);
         let n_pos_u64 = u64::from_le_bytes(meta[8..16].try_into()?);
@@ -2488,9 +3073,9 @@ pub fn read_profiles_verified(path: &Path) -> Result<(ProfileHeader, Vec<Sequenc
             usize::try_from(payload_len_u64).context("profile payload_len overflow")?;
         let mut payload = alloc_zeroed_checked(payload_len, "GRMPRF1 sequence payload")?;
         if !payload.is_empty() {
-            file.read_exact_at(&mut payload, pos)?;
+            reader.read_exact_at(&mut payload, rel_pos)?;
         }
-        pos += payload_len_u64;
+        rel_pos += payload_len_u64;
         remaining -= payload_len_u64;
 
         let counts = decode_profile_runs(&payload, n_pos)?;
@@ -2533,6 +3118,24 @@ pub fn read_profiles_verified(path: &Path) -> Result<(ProfileHeader, Vec<Sequenc
         path.display(),
         hdr.saturated_counts
     );
+
+    let mut disk_slot = [0u8; PROF_DIGEST_END - PROF_DIGEST_START];
+    let slot_res = file.read_exact_at(&mut disk_slot, PROF_DIGEST_START as u64);
+    let cur_len = file.metadata()?.len();
+    ensure!(
+        cur_len == file_len,
+        "{}: GRMPRF1 SHA-256 integrity check failed: file length changed ({file_len} -> {cur_len})",
+        path.display()
+    );
+    slot_res.with_context(|| format!("re-read profile digest slot {}", path.display()))?;
+    ensure!(
+        disk_slot == hdr.digest_sha256,
+        "{}: GRMPRF1 SHA-256 integrity check failed: digest slot changed on disk ({} -> {})",
+        path.display(),
+        hex_bytes(&hdr.digest_sha256),
+        hex_bytes(&disk_slot)
+    );
+
     Ok((hdr, profiles))
 }
 
@@ -2540,6 +3143,84 @@ pub fn read_profiles_verified(path: &Path) -> Result<(ProfileHeader, Vec<Sequenc
 pub fn read_profiles(path: &Path) -> Result<(usize, Vec<SequenceProfile>)> {
     let (hdr, profiles) = read_profiles_verified(path)?;
     Ok((hdr.k, profiles))
+}
+
+#[cfg(test)]
+type OpenHookFn = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_PROFILE_OPEN_HOOK: std::cell::RefCell<Option<OpenHookFn>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_after_profile_open_hook(path: &Path) {
+    AFTER_PROFILE_OPEN_HOOK.with(|slot| {
+        if let Some(f) = slot.borrow_mut().as_mut() {
+            f(path);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(crate) struct ProfileOpenHookGuard;
+
+#[cfg(test)]
+impl Drop for ProfileOpenHookGuard {
+    fn drop(&mut self) {
+        AFTER_PROFILE_OPEN_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_after_profile_open_hook<F: FnMut(&Path) + 'static>(
+    hook: F,
+) -> ProfileOpenHookGuard {
+    AFTER_PROFILE_OPEN_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    ProfileOpenHookGuard
+}
+
+#[cfg(test)]
+type VerifyPassHookFn = Box<dyn FnMut()>;
+
+#[cfg(test)]
+std::thread_local! {
+    static DURING_VERIFY_PASS_HOOK: std::cell::RefCell<Option<VerifyPassHookFn>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_during_verify_pass_hook() {
+    DURING_VERIFY_PASS_HOOK.with(|slot| {
+        if let Some(f) = slot.borrow_mut().as_mut() {
+            f();
+        }
+    });
+}
+
+#[cfg(test)]
+struct VerifyPassHookGuard;
+
+#[cfg(test)]
+impl Drop for VerifyPassHookGuard {
+    fn drop(&mut self) {
+        DURING_VERIFY_PASS_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn set_during_verify_pass_hook<F: FnMut() + 'static>(hook: F) -> VerifyPassHookGuard {
+    DURING_VERIFY_PASS_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    VerifyPassHookGuard
 }
 
 #[cfg(test)]
@@ -2666,5 +3347,170 @@ mod tests {
         let (k, got) = read_profiles(&p).unwrap();
         assert_eq!(k, 31);
         assert_eq!(got, profs);
+    }
+
+    #[test]
+    fn verify_integrity_rejects_mid_pass_and_pre_pass_length_growth_on_grk_and_ktab() {
+        use std::fs::OpenOptions;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let keys: Vec<u64> = (0..32u64).map(|i| 100 + i * 29).collect();
+        let entries: Vec<(u64, u32)> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, (i % 7 + 1) as u32))
+            .collect();
+
+        let grk_base = dir.path().join("base_mid.grk");
+        write_gr_kset(&grk_base, "sample", 31, InputModality::Assembly, &keys).unwrap();
+        let grk_raw = std::fs::read(&grk_base).unwrap();
+
+        let ktab_base = dir.path().join("base_mid.ktab");
+        write_ktab(
+            &ktab_base,
+            "sample",
+            31,
+            InputModality::Reads,
+            1,
+            0,
+            &entries,
+        )
+        .unwrap();
+        let ktab_raw = std::fs::read(&ktab_base).unwrap();
+
+        // 1) Mid-pass 1-byte growth (after pre-pass stat, during digest pass)
+        //    must fail GrKsetReader::verify_integrity and AnyTableReader::verify_integrity.
+        for use_any in [false, true] {
+            let p = dir.path().join(format!("mid_grow_any_{use_any}.grk"));
+            std::fs::write(&p, &grk_raw).unwrap();
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_hook = Arc::clone(&ran);
+            let p_hook = p.clone();
+            let err = if use_any {
+                let reader = AnyTableReader::open(&p).unwrap();
+                assert!(reader.verify_integrity().unwrap());
+                let _guard = set_during_verify_pass_hook(move || {
+                    if !ran_hook.swap(true, Ordering::SeqCst) {
+                        let mut f = OpenOptions::new().append(true).open(&p_hook).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                reader.verify_integrity().unwrap_err()
+            } else {
+                let reader = GrKsetReader::open(&p).unwrap();
+                assert!(reader.verify_integrity().is_ok());
+                let _guard = set_during_verify_pass_hook(move || {
+                    if !ran_hook.swap(true, Ordering::SeqCst) {
+                        let mut f = OpenOptions::new().append(true).open(&p_hook).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                reader.verify_integrity().unwrap_err()
+            };
+            assert!(
+                ran.load(Ordering::SeqCst),
+                "mid-pass hook must execute during .grk digest pass"
+            );
+            assert!(
+                err.to_string().contains("file length changed"),
+                ".grk mid-pass growth unexpected err: {err}"
+            );
+        }
+
+        // 2) Mid-pass 1-byte growth must fail KtabReader::verify_integrity and
+        //    AnyTableReader::verify_integrity on .ktab.
+        for use_any in [false, true] {
+            let p = dir.path().join(format!("mid_grow_any_{use_any}.ktab"));
+            std::fs::write(&p, &ktab_raw).unwrap();
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_hook = Arc::clone(&ran);
+            let p_hook = p.clone();
+            let err = if use_any {
+                let reader = AnyTableReader::open(&p).unwrap();
+                assert!(reader.verify_integrity().unwrap());
+                let _guard = set_during_verify_pass_hook(move || {
+                    if !ran_hook.swap(true, Ordering::SeqCst) {
+                        let mut f = OpenOptions::new().append(true).open(&p_hook).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                reader.verify_integrity().unwrap_err()
+            } else {
+                let reader = KtabReader::open(&p).unwrap();
+                assert!(reader.verify_integrity().is_ok());
+                let _guard = set_during_verify_pass_hook(move || {
+                    if !ran_hook.swap(true, Ordering::SeqCst) {
+                        let mut f = OpenOptions::new().append(true).open(&p_hook).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                reader.verify_integrity().unwrap_err()
+            };
+            assert!(
+                ran.load(Ordering::SeqCst),
+                "mid-pass hook must execute during .ktab digest pass"
+            );
+            assert!(
+                err.to_string().contains("file length changed"),
+                ".ktab mid-pass growth unexpected err: {err}"
+            );
+        }
+
+        // 3) Pre-pass 1-byte growth must fail BEFORE entering the digest pass
+        //    (even if a mid-pass hook would shrink the file back to orig_len).
+        {
+            let p = dir.path().join("pre_grow_grk.grk");
+            std::fs::write(&p, &grk_raw).unwrap();
+            let orig_len = grk_raw.len() as u64;
+            let reader = GrKsetReader::open(&p).unwrap();
+            {
+                let mut f = OpenOptions::new().append(true).open(&p).unwrap();
+                f.write_all(&[0x00]).unwrap();
+                f.sync_data().unwrap();
+            }
+            let p_hook = p.clone();
+            let _guard = set_during_verify_pass_hook(move || {
+                let f = OpenOptions::new().write(true).open(&p_hook).unwrap();
+                f.set_len(orig_len).unwrap();
+                f.sync_data().unwrap();
+            });
+            let err = reader.verify_integrity().unwrap_err();
+            assert!(
+                err.to_string().contains("file length changed"),
+                ".grk pre-pass growth unexpected err: {err}"
+            );
+            assert_eq!(std::fs::metadata(&p).unwrap().len(), orig_len + 1);
+        }
+        {
+            let p = dir.path().join("pre_grow_ktab.ktab");
+            std::fs::write(&p, &ktab_raw).unwrap();
+            let orig_len = ktab_raw.len() as u64;
+            let reader = KtabReader::open(&p).unwrap();
+            {
+                let mut f = OpenOptions::new().append(true).open(&p).unwrap();
+                f.write_all(&[0x00]).unwrap();
+                f.sync_data().unwrap();
+            }
+            let p_hook = p.clone();
+            let _guard = set_during_verify_pass_hook(move || {
+                let f = OpenOptions::new().write(true).open(&p_hook).unwrap();
+                f.set_len(orig_len).unwrap();
+                f.sync_data().unwrap();
+            });
+            let err = reader.verify_integrity().unwrap_err();
+            assert!(
+                err.to_string().contains("file length changed"),
+                ".ktab pre-pass growth unexpected err: {err}"
+            );
+            assert_eq!(std::fs::metadata(&p).unwrap().len(), orig_len + 1);
+        }
     }
 }

@@ -857,4 +857,34 @@ mod tests {
             assert_eq!(got, want, "k={k}: internal N window reset mismatch");
         }
     }
+
+    #[test]
+    fn canonical_rejects_wrong_length_inputs() {
+        for k in [5usize, 31, 32, 33, 45, 61, 64] {
+            let s128 = KmerSpace128::new(k);
+            let exact = "A".repeat(k);
+            let short = "A".repeat(k - 1);
+            let long = "A".repeat(k + 1);
+            assert!(
+                s128.canonical(&exact).is_some(),
+                "k={k}: exact length must succeed"
+            );
+            assert_eq!(
+                s128.canonical(&short),
+                None,
+                "k={k}: k - 1 bases must return None"
+            );
+            assert_eq!(
+                s128.canonical(&long),
+                None,
+                "k={k}: k + 1 bases must return None"
+            );
+            if k <= MAX_K_U64 {
+                let s64 = KmerSpace64::new(k);
+                assert!(s64.canonical(&exact).is_some());
+                assert_eq!(s64.canonical(&short), None);
+                assert_eq!(s64.canonical(&long), None);
+            }
+        }
+    }
 }
