@@ -3204,6 +3204,389 @@ if '-o' in args:
             with self.assertRaisesRegex(ValueError, "Non-finite JSON constant not allowed"):
                 parity.verify_grm_unitig_build(ub_dir, [[0]], ["g0"], k=15)
 
+    def test_grm_steps_set_rayon_num_threads_and_record_in_bench_json(self):
+        # Ruling 123 Step 1: every grm step receives RAYON_NUM_THREADS=<threads> (overriding any
+        # conflicting parent env), and bench.json records env + notes with RAYON_NUM_THREADS.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort"
+            manifest = self._make_cohort(
+                cdir, n_genomes=3, k=21, core_len=360, n_core_contigs=2,
+                n_accessory_genes=2, accessory_len=120, n_plasmids=1, plasmid_len=160,
+                generate_reads=False,
+            )
+
+            # Every grm workload/variant plan carries step_env=(("RAYON_NUM_THREADS", str(threads)),);
+            # non-grm plans carry an empty step_env tuple, and CommandPlan remains hashable.
+            for wl, variant in (
+                ("T1", "default"),
+                ("T2", "default"),
+                ("T3", "default"),
+                ("T3", "column-blocks-64"),
+                ("T3", "disk-sparse-256"),
+                ("T4", "default"),
+                ("T5", "default"),
+            ):
+                p_grm = runners.build_command_plan(
+                    "grm", wl, cdir, root / "plan_work", k=31, threads=5, variant=variant, cohort_manifest=manifest
+                )
+                self.assertEqual(dict(p_grm.step_env), {"RAYON_NUM_THREADS": "5"}, (wl, variant))
+                self.assertIsInstance(hash(p_grm), int)
+            for other_tool, other_wl in (("kmc3", "T1"), ("bcalm2", "T4")):
+                p_other = runners.build_command_plan(
+                    other_tool, other_wl, cdir, root / "plan_work", k=21, threads=5, cohort_manifest=manifest
+                )
+                self.assertEqual(p_other.step_env, ())
+
+            # Real-mode grm stub implementing count and matrix and logging (subcmd, RAYON_NUM_THREADS)
+            # into work_dir/rayon_env.jsonl on each step.
+            grm_stub = _write_exec_script(
+                root / "bin" / "grm",
+                f"""import json, os, pathlib, struct, sys
+sys.path.insert(0, {str(common.SCRIPT_DIR)!r})
+import parity
+args = sys.argv[1:]
+subcmd = 'count' if 'count' in args else ('matrix' if 'matrix' in args else 'other')
+log_entry = json.dumps({{'subcmd': subcmd, 'rayon': os.environ.get('RAYON_NUM_THREADS')}}, allow_nan=False)
+with open(pathlib.Path.cwd() / 'rayon_env.jsonl', 'a', encoding='utf-8') as lf:
+    lf.write(log_entry + '\\n')
+data_dir = pathlib.Path(args[args.index('--data') + 1])
+sp = args[args.index('--species') + 1]
+sp_dir = data_dir / 'species' / sp
+gids = [ln.strip() for ln in (sp_dir / 'genomes.txt').read_text(encoding='utf-8').splitlines() if ln.strip()]
+
+def write_mat(mdir, ref_mat, names):
+    mdir.mkdir(parents=True, exist_ok=True)
+    sp_k = parity.KmerSpace(ref_mat.k)
+    words = (len(names) + 63) // 64
+    p2i = {{m: i for i, m in enumerate(ref_mat.pattern_masks)}}
+    by_p = [[] for _ in ref_mat.pattern_masks]
+    for km, m in ref_mat.kmer_to_mask.items():
+        by_p[p2i[m]].append(sp_k.mix(km))
+    for lst in by_p:
+        lst.sort()
+    pb, sb, ob, kb = bytearray(), bytearray(), bytearray(), bytearray()
+    off = 0
+    for pid, m in enumerate(ref_mat.pattern_masks):
+        for wi in range(words):
+            pb.extend(struct.pack('<Q', (m >> (64 * wi)) & parity.MASK64))
+        sb.extend(struct.pack('<I', m.bit_count()))
+        ob.extend(struct.pack('<Q', off))
+        for mv in by_p[pid]:
+            kb.extend(struct.pack('<Q', mv))
+        off += len(by_p[pid])
+    ob.extend(struct.pack('<Q', off))
+    (mdir / 'patterns.bin').write_bytes(pb)
+    (mdir / 'support.bin').write_bytes(sb)
+    (mdir / 'kmer_offsets.bin').write_bytes(ob)
+    (mdir / 'kmers.bin').write_bytes(kb)
+    (mdir / 'matrix.json').write_text(json.dumps({{
+        'k': ref_mat.k, 'genomes': list(names), 'min_support': ref_mat.min_support,
+        'n_patterns': ref_mat.n_patterns, 'kmers_distinct': ref_mat.kmers_distinct,
+        'kmers_kept': ref_mat.kmers_kept, 'kmers_rare': ref_mat.kmers_rare,
+        'kmers_core': ref_mat.kmers_core, 'kset_digests': [],
+    }}, allow_nan=False), encoding='utf-8')
+
+if subcmd == 'count':
+    k = int(args[args.index('--k') + 1])
+    space = parity.KmerSpace(k)
+    kdir = sp_dir / 'ksets'
+    kdir.mkdir(parents=True, exist_ok=True)
+    for gid in gids:
+        res = parity.count_file(data_dir / 'fasta' / f'{{gid}}.fna.gz', k=k, min_abundance=1)
+        parity.write_kset(kdir / f'{{gid}}.kset', gid, space, res.mixed_sorted)
+        (kdir / f'{{gid}}.json').write_text(
+            json.dumps({{'genome_id': gid, 'n_kmers': res.distinct_kept, 'kset_digest': res.fnv1a64_digest}}, allow_nan=False),
+            encoding='utf-8',
+        )
+    (sp_dir / 'counted.json').write_text(json.dumps({{'k': k}}, allow_nan=False), encoding='utf-8')
+elif subcmd == 'matrix':
+    ms = int(args[args.index('--min-support') + 1])
+    k = parity.loads_strict_json((sp_dir / 'counted.json').read_text(encoding='utf-8'))['k']
+    sets = [set(parity.count_file(data_dir / 'fasta' / f'{{gid}}.fna.gz', k=k, min_abundance=1).counts) for gid in gids]
+    write_mat(sp_dir / 'matrix', parity.build_reference_matrix(sets, k=k, min_support=ms), gids)
+""",
+            )
+
+            prev_rayon = os.environ.get("RAYON_NUM_THREADS")
+            os.environ["RAYON_NUM_THREADS"] = "99"
+            try:
+                for threads in (3, 5):
+                    out_dir = root / f"out_t{threads}"
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        rc = cli.main([
+                            "run", "--cohort-dir", str(cdir), "--out-dir", str(out_dir),
+                            "--workloads", "T1,T3", "--tools", "grm", "--k", "21",
+                            "--threads", str(threads), "--grm-bin", str(grm_stub), "--fail-missing",
+                        ])
+                    self.assertEqual(rc, 0, threads)
+                    doc = runners.loads_strict_json((out_dir / "bench.json").read_text(encoding="utf-8"))
+                    self.assertEqual(runners.scan_json_for_leaks(doc), [])
+                    by_wl = {r["workload"]: r for r in doc["results"]}
+                    for wl, want_steps in (("T1", ["count"]), ("T3", ["count", "matrix"])):
+                        rec = by_wl[wl]
+                        self.assertEqual(rec["status"], "ok", (threads, wl))
+                        self.assertEqual(rec["threads"], threads, (threads, wl))
+                        self.assertEqual(rec["env"], {"RAYON_NUM_THREADS": str(threads)}, (threads, wl))
+                        self.assertIn(f"RAYON_NUM_THREADS={threads}", rec["notes"], (threads, wl))
+                        log_path = out_dir / "work" / f"{wl}_grm_default" / "rayon_env.jsonl"
+                        seen = [
+                            runners.loads_strict_json(ln)
+                            for ln in log_path.read_text(encoding="utf-8").splitlines()
+                            if ln.strip()
+                        ]
+                        self.assertEqual(
+                            seen,
+                            [{"subcmd": step, "rayon": str(threads)} for step in want_steps],
+                            (threads, wl),
+                        )
+
+                # Non-grm record in bench.json explicitly records empty env dict {}.
+                out_other = root / "out_other"
+                with contextlib.redirect_stdout(io.StringIO()):
+                    rc_other = cli.main([
+                        "run", "--cohort-dir", str(cdir), "--out-dir", str(out_other),
+                        "--workloads", "T1", "--tools", "kmc3", "--k", "21", "--threads", "3", "--dry-run",
+                    ])
+                self.assertEqual(rc_other, 0)
+                doc_other = runners.loads_strict_json((out_other / "bench.json").read_text(encoding="utf-8"))
+                self.assertEqual(doc_other["results"][0]["env"], {})
+            finally:
+                if prev_rayon is None:
+                    os.environ.pop("RAYON_NUM_THREADS", None)
+                else:
+                    os.environ["RAYON_NUM_THREADS"] = prev_rayon
+
+    def test_stage_grm_data_dir_refreshes_assemblies_for_new_cohort_in_same_out_dir(self):
+        # Ruling 123 Step 2: staging a new cohort into an existing grm_data_dir / run_dir overwrites
+        # changed FASTA files for reused genome IDs, removes stale assemblies, and checks new k-mers.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir_a = root / "cohort_a"
+            cdir_b = root / "cohort_b"
+            manifest_a = self._make_cohort(
+                cdir_a, seed=101, n_genomes=3, k=21, core_len=420, n_core_contigs=2,
+                n_accessory_genes=2, accessory_len=120, n_plasmids=1, plasmid_len=160,
+                generate_reads=False,
+            )
+            manifest_b = self._make_cohort(
+                cdir_b, seed=202, n_genomes=2, k=21, core_len=540, n_core_contigs=2,
+                n_accessory_genes=2, accessory_len=120, n_plasmids=1, plasmid_len=160,
+                generate_reads=False,
+            )
+
+            fa_a0 = (cdir_a / manifest_a["genomes"][0]["fasta"]).read_bytes()
+            fa_b0 = (cdir_b / manifest_b["genomes"][0]["fasta"]).read_bytes()
+            fa_b1 = (cdir_b / manifest_b["genomes"][1]["fasta"]).read_bytes()
+            self.assertNotEqual(fa_a0, fa_b0)
+            self.assertEqual(manifest_a["genomes"][0]["genome"], manifest_b["genomes"][0]["genome"])
+            self.assertEqual(manifest_a["genomes"][1]["genome"], manifest_b["genomes"][1]["genome"])
+            removed_gid = manifest_a["genomes"][2]["genome"]
+
+            # 1. Direct stage_grm_data_dir check: Cohort A -> Cohort B in the same grm_data_dir.
+            direct_data = root / "direct_grm_data"
+            runners.stage_grm_data_dir(cdir_a, manifest_a, direct_data, "sp")
+            fasta_dir = direct_data / "fasta"
+            self.assertEqual(gzip.decompress((fasta_dir / "syn_g0000.fna.gz").read_bytes()), fa_a0)
+            self.assertTrue((fasta_dir / f"{removed_gid}.fna.gz").is_file())
+            stray_fna = fasta_dir / "stale_leftover.fna"
+            stray_fna.write_text(">old\nACGTACGTACGTACGTACGTACGT\n", encoding="ascii")
+
+            runners.stage_grm_data_dir(cdir_b, manifest_b, direct_data, "sp")
+            self.assertEqual(gzip.decompress((fasta_dir / "syn_g0000.fna.gz").read_bytes()), fa_b0)
+            self.assertEqual(gzip.decompress((fasta_dir / "syn_g0001.fna.gz").read_bytes()), fa_b1)
+            self.assertFalse((fasta_dir / f"{removed_gid}.fna.gz").exists())
+            self.assertFalse(stray_fna.exists())
+            self.assertEqual(
+                (direct_data / "species" / "sp" / "genomes.txt").read_text(encoding="utf-8"),
+                "syn_g0000\nsyn_g0001\n",
+            )
+
+            # Pre-gzipped source FASTA also refreshes cleanly when bytes differ.
+            cdir_gz = root / "cohort_gz"
+            (cdir_gz / "assemblies").mkdir(parents=True)
+            rng_gz = synthetic.DeterministicRng(303)
+            new_seq = f">gz0\n{rng_gz.random_dna(180)}\n".encode("ascii")
+            new_gz = gzip.compress(new_seq, compresslevel=6, mtime=0)
+            (cdir_gz / "assemblies" / "syn_g0000.fna.gz").write_bytes(new_gz)
+            manifest_gz = {
+                "format": synthetic.COHORT_FORMAT,
+                "spec": {"seed": 303, "n_genomes": 1, "k": 21, "min_support": 2, "core_len": 180, "n_plasmids": 0, "generate_reads": False, "read_coverage": 0, "error_rate": 0},
+                "cohort_truth": {},
+                "genomes": [
+                    {"genome": "syn_g0000", "fasta": "assemblies/syn_g0000.fna.gz", "assembly_truth": {"distinct_kmers_min1": 160}},
+                ],
+            }
+            runners.stage_grm_data_dir(cdir_gz, manifest_gz, direct_data, "sp")
+            self.assertEqual((fasta_dir / "syn_g0000.fna.gz").read_bytes(), new_gz)
+            self.assertEqual(gzip.decompress((fasta_dir / "syn_g0000.fna.gz").read_bytes()), new_seq)
+            self.assertFalse((fasta_dir / "syn_g0001.fna.gz").exists())
+
+            # 2. End-to-end execute_case check in the SAME run_dir with a grm stub reading staged .fna.gz files.
+            grm_stub = _write_exec_script(
+                root / "bin" / "grm_count",
+                f"""import json, pathlib, sys
+sys.path.insert(0, {str(common.SCRIPT_DIR)!r})
+import parity
+args = sys.argv[1:]
+data_dir = pathlib.Path(args[args.index('--data') + 1])
+sp = args[args.index('--species') + 1]
+k = int(args[args.index('--k') + 1])
+space = parity.KmerSpace(k)
+sp_dir = data_dir / 'species' / sp
+kdir = sp_dir / 'ksets'
+kdir.mkdir(parents=True, exist_ok=True)
+gids = [ln.strip() for ln in (sp_dir / 'genomes.txt').read_text(encoding='utf-8').splitlines() if ln.strip()]
+for gid in gids:
+    res = parity.count_file(data_dir / 'fasta' / f'{{gid}}.fna.gz', k=k, min_abundance=1)
+    parity.write_kset(kdir / f'{{gid}}.kset', gid, space, res.mixed_sorted)
+    (kdir / f'{{gid}}.json').write_text(
+        json.dumps({{'genome_id': gid, 'n_kmers': res.distinct_kept, 'kset_digest': res.fnv1a64_digest}}, allow_nan=False),
+        encoding='utf-8',
+    )
+""",
+            )
+            shared_run_dir = root / "shared_run"
+            plan_a = runners.build_command_plan(
+                "grm", "T1", cdir_a, shared_run_dir, k=21, binary_override=str(grm_stub), cohort_manifest=manifest_a
+            )
+            rec_a = runners.execute_case(plan_a, manifest_a, cdir_a, mode="real", skip_missing=False)
+            self.assertEqual(rec_a["status"], "ok", rec_a)
+            self.assertTrue(rec_a["parity"]["ok"])
+            self.assertEqual(rec_a["parity"]["genomes_passed"], 3)
+
+            plan_b = runners.build_command_plan(
+                "grm", "T1", cdir_b, shared_run_dir, k=21, binary_override=str(grm_stub), cohort_manifest=manifest_b
+            )
+            self.assertEqual(plan_a.grm_data_dir, plan_b.grm_data_dir)
+            rec_b = runners.execute_case(plan_b, manifest_b, cdir_b, mode="real", skip_missing=False)
+            self.assertEqual(rec_b["status"], "ok", rec_b)
+            self.assertTrue(rec_b["parity"]["ok"])
+            self.assertEqual(rec_b["parity"]["genomes_passed"], 2)
+            want_b_kmers = sum(g["assembly_truth"]["distinct_kmers_min1"] for g in manifest_b["genomes"])
+            self.assertEqual(rec_b["disk"]["kmers_counted"], want_b_kmers)
+
+            staged_dir = pathlib.Path(plan_b.grm_data_dir) / "fasta"
+            self.assertEqual(gzip.decompress((staged_dir / "syn_g0000.fna.gz").read_bytes()), fa_b0)
+            self.assertEqual(gzip.decompress((staged_dir / "syn_g0001.fna.gz").read_bytes()), fa_b1)
+            self.assertFalse((staged_dir / f"{removed_gid}.fna.gz").exists())
+
+    def test_grm_disk_sparse_256_not_runnable_or_comparable_off_k31(self):
+        # Ruling 123 Step 3: disk-sparse-256 counts at k=31 when no count step runs; at any other k
+        # it is marked comparable=False and executable=False with a clear reason, and runs 0 steps.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort31"
+            manifest = self._make_cohort(
+                cdir, seed=404, n_genomes=3, k=31, core_len=360, n_core_contigs=2,
+                n_accessory_genes=2, accessory_len=120, n_plasmids=1, plasmid_len=160,
+                generate_reads=False,
+            )
+            call_log = root / "disk_sparse_calls.log"
+            grm_stub = _write_exec_script(
+                root / "bin" / "grm_ds",
+                f"""import json, pathlib, struct, sys
+sys.path.insert(0, {str(common.SCRIPT_DIR)!r})
+import parity
+args = sys.argv[1:]
+with open({str(call_log)!r}, 'a', encoding='utf-8') as lf:
+    lf.write(' '.join(args) + '\\n')
+data_dir = pathlib.Path(args[args.index('--data') + 1])
+sp = args[args.index('--species') + 1]
+ms = int(args[args.index('--min-support') + 1])
+sp_dir = data_dir / 'species' / sp
+gids = [ln.strip() for ln in (sp_dir / 'genomes.txt').read_text(encoding='utf-8').splitlines() if ln.strip()]
+sets = [set(parity.count_file(data_dir / 'fasta' / f'{{gid}}.fna.gz', k=31, min_abundance=1).counts) for gid in gids]
+ref_mat = parity.build_reference_matrix(sets, k=31, min_support=ms)
+mdir = sp_dir / 'matrix'
+mdir.mkdir(parents=True, exist_ok=True)
+sp_k = parity.KmerSpace(31)
+words = (len(gids) + 63) // 64
+p2i = {{m: i for i, m in enumerate(ref_mat.pattern_masks)}}
+by_p = [[] for _ in ref_mat.pattern_masks]
+for km, m in ref_mat.kmer_to_mask.items():
+    by_p[p2i[m]].append(sp_k.mix(km))
+for lst in by_p:
+    lst.sort()
+pb, sb, ob, kb = bytearray(), bytearray(), bytearray(), bytearray()
+off = 0
+for pid, m in enumerate(ref_mat.pattern_masks):
+    for wi in range(words):
+        pb.extend(struct.pack('<Q', (m >> (64 * wi)) & parity.MASK64))
+    sb.extend(struct.pack('<I', m.bit_count()))
+    ob.extend(struct.pack('<Q', off))
+    for mv in by_p[pid]:
+        kb.extend(struct.pack('<Q', mv))
+    off += len(by_p[pid])
+ob.extend(struct.pack('<Q', off))
+(mdir / 'patterns.bin').write_bytes(pb)
+(mdir / 'support.bin').write_bytes(sb)
+(mdir / 'kmer_offsets.bin').write_bytes(ob)
+(mdir / 'kmers.bin').write_bytes(kb)
+(mdir / 'matrix.json').write_text(json.dumps({{
+    'k': 31, 'genomes': list(gids), 'min_support': ms,
+    'n_patterns': ref_mat.n_patterns, 'kmers_distinct': ref_mat.kmers_distinct,
+    'kmers_kept': ref_mat.kmers_kept, 'kmers_rare': ref_mat.kmers_rare,
+    'kmers_core': ref_mat.kmers_core, 'kset_digests': [],
+}}, allow_nan=False), encoding='utf-8')
+""",
+            )
+
+            for off_k in (15, 21):
+                with self.subTest(k=off_k):
+                    plan_off = runners.build_command_plan(
+                        "grm", "T3", cdir, root / f"work_k{off_k}", k=off_k, min_support=2,
+                        variant="disk-sparse-256", binary_override=str(grm_stub), cohort_manifest=manifest,
+                    )
+                    self.assertFalse(plan_off.comparable)
+                    self.assertFalse(plan_off.executable)
+                    self.assertIsNotNone(plan_off.not_comparable_reason)
+                    self.assertIn("k = 31", plan_off.not_comparable_reason or "")
+                    self.assertIn(f"k = {off_k}", plan_off.not_comparable_reason or "")
+                    self.assertEqual(plan_off.notes, plan_off.not_comparable_reason)
+
+                    rec_dry = runners.execute_case(plan_off, manifest, cdir, mode="dry-run")
+                    self.assertEqual(rec_dry["status"], "not_comparable")
+                    self.assertFalse(rec_dry["comparable"])
+
+                    rec_mock = runners.execute_case(plan_off, manifest, cdir, mode="mock")
+                    self.assertEqual(rec_mock["status"], "not_comparable")
+                    self.assertFalse(rec_mock["comparable"])
+                    self.assertEqual(rec_mock["notes"], plan_off.not_comparable_reason)
+                    self.assertEqual(rec_mock["parity"]["kind"], "not_comparable")
+                    self.assertEqual(rec_mock["parity"]["reason"], plan_off.not_comparable_reason)
+                    self.assertIsNone(rec_mock["timing"])
+
+                    rec_real = runners.execute_case(plan_off, manifest, cdir, mode="real", skip_missing=False)
+                    self.assertEqual(rec_real["status"], "not_comparable")
+                    self.assertFalse(rec_real["comparable"])
+                    self.assertEqual(rec_real["notes"], plan_off.not_comparable_reason)
+                    self.assertEqual(rec_real["parity"]["kind"], "not_comparable")
+                    self.assertEqual(rec_real["parity"]["reason"], plan_off.not_comparable_reason)
+                    self.assertIsNone(rec_real["timing"])
+                    self.assertFalse(call_log.exists())
+
+            # At k=31, disk-sparse-256 stays comparable, executable, and passes in mock and real modes.
+            plan31 = runners.build_command_plan(
+                "grm", "T3", cdir, root / "work_k31", k=31, min_support=2,
+                variant="disk-sparse-256", binary_override=str(grm_stub), cohort_manifest=manifest,
+            )
+            self.assertTrue(plan31.comparable)
+            self.assertTrue(plan31.executable)
+            self.assertIsNone(plan31.not_comparable_reason)
+
+            rec_mock31 = runners.execute_case(plan31, manifest, cdir, mode="mock")
+            self.assertEqual(rec_mock31["status"], "ok")
+            self.assertTrue(rec_mock31["comparable"])
+
+            rec_real31 = runners.execute_case(plan31, manifest, cdir, mode="real", skip_missing=False)
+            self.assertEqual(rec_real31["status"], "ok", rec_real31)
+            self.assertTrue(rec_real31["comparable"])
+            self.assertTrue(rec_real31["parity"]["ok"])
+            lines = call_log.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertIn("--disk-sparse", lines[0])
+
 
 if __name__ == "__main__":
     unittest.main()

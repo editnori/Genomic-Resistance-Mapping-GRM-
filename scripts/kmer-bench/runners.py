@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass
 import gzip
 import hashlib
 import importlib.util
+import io
 import json
 import math
 import os
@@ -803,6 +804,7 @@ class CommandPlan:
     supports_matrix_parity: bool
     notes: str
     executable: bool = True
+    step_env: Tuple[Tuple[str, str], ...] = ()
 
 
 def resolve_binary_override(raw: Optional[str]) -> Optional[str]:
@@ -912,18 +914,20 @@ def build_command_plan(
     comparable = True
     executable = True
     not_comparable_reason: Optional[str] = None
+    step_env: Tuple[Tuple[str, str], ...] = ()
 
     if tool == "grm":
         # Give each GRM case an isolated staged grm_data directory and time every required
         # stage from staged FASTA so no untimed prerequisite hides runtime or reuses stale ksets.
         grm_data = work / "grm_data"
         grm_data_dir = str(grm_data)
+        step_env = (("RAYON_NUM_THREADS", str(threads)),)
         ksets_path = grm_data / "species" / species_slug / "ksets"
         matrix_path = grm_data / "species" / species_slug / "matrix"
         if workload == "T1":
             steps.append((bin_cmd, "--data", str(grm_data), "count", "--species", species_slug, "--k", str(k), "--allow-missing-catalog"))
             artifacts.append(str(ksets_path))
-            notes = "Counts all cohort assemblies into .kset v1 files with rayon parallelism."
+            notes = f"Counts all cohort assemblies into .kset v1 files with rayon parallelism (RAYON_NUM_THREADS={threads})."
         elif workload == "T2":
             comparable = False
             executable = False
@@ -940,10 +944,18 @@ def build_command_plan(
                     "--min-support", str(min_support), "--disk-sparse", "--block-width", "256",
                     "--allow-missing-catalog",
                 ))
-                notes = (
-                    "End-to-end GRM multi-genome pattern matrix build (disk-sparse-256): "
-                    "counts from staged FASTA and builds matrix in one timed step."
-                )
+                if k != 31:
+                    comparable = False
+                    executable = False
+                    not_comparable_reason = (
+                        f"grm matrix --disk-sparse counts at k = 31 (requested k = {k}) when no count step runs"
+                    )
+                    notes = not_comparable_reason
+                else:
+                    notes = (
+                        f"End-to-end GRM multi-genome pattern matrix build (disk-sparse-256, RAYON_NUM_THREADS={threads}): "
+                        "counts from staged FASTA and builds matrix in one timed step."
+                    )
             else:
                 steps.append((bin_cmd, "--data", str(grm_data), "count", "--species", species_slug, "--k", str(k), "--allow-missing-catalog"))
                 cmd = [bin_cmd, "--data", str(grm_data), "matrix", "--species", species_slug, "--min-support", str(min_support)]
@@ -951,7 +963,7 @@ def build_command_plan(
                     cmd.extend(["--column-blocks", "64"])
                 steps.append(tuple(cmd))
                 notes = (
-                    f"End-to-end GRM multi-genome pattern matrix build ({variant}): "
+                    f"End-to-end GRM multi-genome pattern matrix build ({variant}, RAYON_NUM_THREADS={threads}): "
                     "times grm count + grm matrix from staged FASTA."
                 )
             temp_dirs.append(str(ksets_path))
@@ -975,7 +987,7 @@ def build_command_plan(
             else:
                 not_comparable_reason = (
                     "grm exp-input-build unitigs writes a unitig presence matrix (build.json, genomes.tsv, matrix/) "
-                    "with no unitig FASTA sequences; times full count + matrix + exp-input-build pipeline"
+                    f"with no unitig FASTA sequences; times full count + matrix + exp-input-build pipeline (RAYON_NUM_THREADS={threads})"
                 )
             notes = not_comparable_reason
         elif workload == "T5":
@@ -1086,6 +1098,7 @@ def build_command_plan(
         supports_matrix_parity=bool(meta["supports_matrix"]) and workload in ("T3", "T5"),
         notes=notes,
         executable=executable,
+        step_env=step_env,
     )
 
 
@@ -1110,19 +1123,30 @@ def stage_grm_data_dir(
     if not genomes_txt.is_file() or genomes_txt.read_text(encoding="utf-8") != want_txt:
         genomes_txt.write_text(want_txt, encoding="utf-8")
 
+    want_fasta_names = {f"{gid}.fna.gz" for gid in genome_ids}
+    for existing in sorted(fasta_dir.iterdir()):
+        if (existing.is_file() or existing.is_symlink()) and (
+            existing.name.endswith(".fna.gz") or existing.name.endswith(".fna")
+        ):
+            if existing.name not in want_fasta_names:
+                existing.unlink()
+
     for g in genomes:
         gid = str(g["genome"])
         src = (cohort_abs / g["fasta"]).resolve()
         dst = fasta_dir / f"{gid}.fna.gz"
-        if dst.is_file() and dst.stat().st_size > 0:
-            continue
         raw = src.read_bytes()
         if raw[:2] == b"\x1f\x8b":
-            dst.write_bytes(raw)
+            want_bytes = raw
         else:
-            with dst.open("wb") as raw_fh:
-                with gzip.GzipFile(filename="", mode="wb", fileobj=raw_fh, compresslevel=6, mtime=0) as gz:
+            with io.BytesIO() as buf:
+                with gzip.GzipFile(filename="", mode="wb", fileobj=buf, compresslevel=6, mtime=0) as gz:
                     gz.write(raw)
+                want_bytes = buf.getvalue()
+        if dst.is_symlink() or not dst.is_file() or dst.read_bytes() != want_bytes:
+            tmp_dst = fasta_dir / f".{gid}.fna.gz.tmp"
+            tmp_dst.write_bytes(want_bytes)
+            os.replace(tmp_dst, dst)
     return data_abs
 
 
@@ -2127,6 +2151,7 @@ def execute_case(
         "synthetic_placeholder": mode == "mock",
         "provenance": asdict(prov),
         "commands": _display_commands(plan.steps, cohort_abs, run_parent, genome_ids=genome_ids),
+        "env": dict(plan.step_env),
         "status": "planned",
         "timing": None,
         "disk": None,
@@ -2153,7 +2178,7 @@ def execute_case(
         }
         return base_record
 
-    # Real execution mode: skip non-executable not_comparable plans (e.g. grm T2/T5 or grm T4 off k=31).
+    # Real execution mode: skip non-executable not_comparable plans (e.g. grm T2/T5, grm T3 disk-sparse-256 off k=31, or grm T4 off k=31).
     if mode == "real" and not plan.executable:
         base_record["status"] = "not_comparable"
         base_record["notes"] = plan.not_comparable_reason or plan.notes
@@ -2240,6 +2265,10 @@ def execute_case(
     last_exit = 0
     last_stderr = ""
     time_parse_error: Optional[str] = None
+    child_env: Optional[Dict[str, str]] = None
+    if plan.step_env:
+        child_env = dict(os.environ)
+        child_env.update(plan.step_env)
     try:
         for step in plan.steps:
             time_file = work_dir / "step.time"
@@ -2248,6 +2277,7 @@ def execute_case(
             proc = subprocess.run(
                 ["/usr/bin/time", "-v", "-o", str(time_file), *step],
                 cwd=str(work_dir),
+                env=child_env,
                 capture_output=True,
                 text=True,
                 check=False,
