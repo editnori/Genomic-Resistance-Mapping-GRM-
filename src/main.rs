@@ -7308,8 +7308,8 @@ mod tests {
     /// and MLST groups. Run on a synthetic raw root before and after every
     /// genome gets a collection date, with each selection rule, it writes the
     /// same curated files and species files. The one allowance is the key
-    /// order of `qc.json`'s failure map, a `HashMap` written as it iterates,
-    /// which differs between two runs of `main` too; it is compared as JSON.
+    /// order of `qc.json`'s failure map, which ran in no fixed order before
+    /// the map was written in genome id order; it is compared as JSON.
     /// No curated file holds the word `collection` or a date text of the
     /// fixture.
     #[test]
