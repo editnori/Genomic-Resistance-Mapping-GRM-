@@ -6478,6 +6478,69 @@ mod tests {
         );
     }
 
+    /// A genome with no study label is a group of its own: 2 unlabelled
+    /// genomes get 2 ids, and neither shares one with a labelled genome.
+    /// Ids and labels are made up.
+    #[test]
+    fn study_base_groups_give_each_unlabelled_genome_its_own_id() {
+        let ids: Vec<String> = (1..=5).map(|i| format!("rvkg-000{i}")).collect();
+        let by_id = HashMap::from([
+            ("rvkg-0001".to_string(), "rvkst-1".to_string()),
+            ("rvkg-0003".to_string(), "rvkst-1".to_string()),
+            ("rvkg-0005".to_string(), "  ".to_string()),
+        ]);
+        assert_eq!(study_base_groups(&ids, &by_id), vec![0, 1, 0, 2, 3]);
+    }
+
+    /// The header is skipped on the first non-empty line alone; a later line
+    /// whose id reads `genome_id` is an entry. Ids and groups are made up.
+    #[test]
+    fn load_study_groups_skips_a_header_on_the_first_line_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("late_header.tsv");
+        std::fs::write(&p, "rvkg-0001\trvkst-1\ngenome_id\trvkst-2\n").unwrap();
+        let map = load_study_groups(&p).unwrap();
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get("genome_id").map(String::as_str), Some("rvkst-2"));
+    }
+
+    /// With no groups file, the fold-file route keeps the study groups that
+    /// `bioproject_accession` in genomes.jsonl gives. Accessions are made up.
+    #[test]
+    fn the_mic_fold_file_route_reads_study_groups_from_genomes_jsonl() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let layout = Layout::new(&root);
+        let mut input = mic_inputs();
+        for (id, g) in input.genomes.iter_mut() {
+            let i: usize = id.trim_start_matches('g').parse().unwrap();
+            g.bioproject_accession = Some(format!("rvkst-{:02}", i % 15));
+        }
+        write_inputs(&layout, &input, "");
+        let folds: Vec<Vec<usize>> = (0..5)
+            .map(|f| (0..150).filter(|i| i % 5 == f).collect())
+            .collect();
+        let fpath = dir.path().join("folds.json");
+        std::fs::write(&fpath, fold_file_text(&folds, &[], &[])).unwrap();
+        let path = mic_plan_fold_file_with_groups(
+            &layout,
+            "fixture",
+            &fpath,
+            &dir.path().join("out"),
+            false,
+            &fold_file_config(),
+            &[micplan::Arm::Aft],
+            None,
+        )
+        .unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for fold in doc["folds"].as_array().unwrap() {
+            assert_eq!(fold["aft"]["holdout"]["unit"], "study");
+            assert!(fold["aft"]["holdout"].get("fallback").is_none());
+        }
+    }
+
     /// Writes made-up program tables `<id>.tsv` under `dir`: the 2 columns
     /// `input_arms::read_table` reads, then one row per `(name, type)`.
     fn write_program_tables(dir: &std::path::Path, tables: &[(&str, &[(&str, &str)])]) {

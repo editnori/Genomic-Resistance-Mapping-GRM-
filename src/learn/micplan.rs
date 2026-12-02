@@ -1946,6 +1946,259 @@ mod tests {
         }
     }
 
+    /// A copy pair through a genome outside the mask joins nothing: genome 2
+    /// is outside, so the pairs (0, 2) and (2, 4) leave 0 and 4 apart.
+    #[test]
+    fn a_copy_pair_through_a_genome_outside_the_mask_joins_nothing() {
+        let base: Vec<u32> = (0..6).collect();
+        let mask = Bits::from_indices(6, [0, 1, 3, 4, 5]);
+        let cc = connected_components_on_mask(&mask, &base, &[vec![0, 2], vec![2, 4]]);
+        assert_eq!(cc, vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    /// A genome outside the mask that shares a base group gives that group
+    /// no id: the group's id is its lowest index inside the mask.
+    #[test]
+    fn a_component_id_is_its_lowest_index_inside_the_mask() {
+        let base = vec![0, 0, 0, 1, 1, 1];
+        let mask = Bits::from_indices(6, [1, 2, 4, 5]);
+        let cc = connected_components_on_mask(&mask, &base, &[]);
+        assert_eq!((cc[1], cc[2]), (1, 1));
+        assert_eq!((cc[4], cc[5]), (4, 4));
+    }
+
+    /// Made up: 2 to 7 singleton lineages of alternating class, too few for
+    /// a split with both classes on both sides, so the loose step decides.
+    /// It never returns an empty fit or validation side.
+    #[test]
+    fn the_loose_split_never_leaves_a_side_empty() {
+        for n in 2..=7usize {
+            let groups: Vec<u32> = (0..n as u32).collect();
+            let y = Bits::from_indices(n, (0..n).filter(|i| i % 2 == 0));
+            let train = Bits::from_indices(n, 0..n);
+            let grouping = HoldoutGrouping {
+                primary: &groups,
+                primary_unit: "lineage",
+                primary_note: None,
+                lineages: None,
+                duplicates: &[],
+            };
+            for seed in 0..5u64 {
+                let (fit_m, val, info) =
+                    mic_grouped_holdout(&train, &y, Some(&grouping), 0.15, seed).unwrap();
+                assert_eq!(info.unit, "lineage", "n={n} seed={seed}");
+                assert!(val.count() > 0, "n={n} seed={seed}: empty validation");
+                assert!(fit_m.count() > 0, "n={n} seed={seed}: empty fit");
+            }
+        }
+    }
+
+    /// Fold f draws its grouped holdout with seed + f. Each fold's
+    /// grouped-holdout predictions equal a fit rebuilt on the holdout that
+    /// `mic_grouped_holdout` gives at seed + f; on the holdout of the plain
+    /// seed, some later fold predicts otherwise.
+    #[test]
+    fn each_fold_draws_its_grouped_holdout_with_seed_plus_fold() {
+        let (x, y, mics, groups) = fixture(240);
+        let n = x.cols;
+        let grouping = HoldoutGrouping {
+            primary: &groups,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &[],
+        };
+        let value: Vec<f64> = mics
+            .iter()
+            .map(|m| m.map_or(0.0, |v| v.log2 as f64))
+            .collect();
+        let censor: Vec<Censor> = mics
+            .iter()
+            .map(|m| m.map_or(Censor::Exact, |v| v.censor))
+            .collect();
+        let obj = Objective::Censored {
+            value: &value,
+            censor: &censor,
+        };
+        let cfg = config(42);
+        let roles = lineage_roles(&y, &groups, &cfg);
+        let fit = fit_plan_with_groups(
+            &x,
+            &y,
+            &mics,
+            &roles,
+            5,
+            3,
+            &cfg,
+            &[Arm::GroupedHoldout],
+            Some(&grouping),
+        );
+        let mut plain_seed_differs = false;
+        for f in 0..5 {
+            let in_fold = |i: usize| matches!(roles[i], Role::Test(g) if g == f);
+            let train = Bits::from_indices(n, (0..n).filter(|&i| mics[i].is_some() && !in_fold(i)));
+            let test = Bits::from_indices(n, (0..n).filter(|&i| mics[i].is_some() && in_fold(i)));
+            let params = GbtParams {
+                seed: draw_seed(&cfg).wrapping_add(f as u64),
+                tie: cfg.tie_rule,
+                ..cfg.gbt
+            };
+            let predict = |holdout_seed: u64| {
+                let (fit_m, val, _) =
+                    mic_grouped_holdout(&train, &y, Some(&grouping), 0.15, holdout_seed).unwrap();
+                let cx = training_candidates(&x, &fit_m, 3).0;
+                let feats = screen_regression(&cx, &value, &fit_m, cfg.screened_features);
+                gbt::fit(&cx, &obj, &fit_m, &val, &feats, &params).margin(&cx)
+            };
+            let want = predict(cfg.seed.wrapping_add(f as u64));
+            for i in test.iter_ones() {
+                assert_eq!(fit.grouped_holdout[i], Some(want[i]), "fold {f} genome {i}");
+            }
+            if f > 0 {
+                let plain = predict(cfg.seed);
+                plain_seed_differs |= test.iter_ones().any(|i| plain[i] != want[i]);
+            }
+        }
+        assert!(plain_seed_differs);
+    }
+
+    /// A made-up plan of 1 fold: 200 genomes, the first 60 tested, lineages
+    /// of 5, the reported call alternating, and 6 random features (seed 224).
+    /// Returns it with fold 0's grouped holdout at `config(42)`.
+    fn one_fold_plan() -> (BitMatrix, Bits, Vec<Role>, Vec<u32>, Bits, Bits) {
+        let n = 200;
+        let mut rng = ChaCha8Rng::seed_from_u64(224);
+        let mut x = BitMatrix::with_cols(n);
+        for _ in 0..6 {
+            let row: Vec<usize> = (0..n).filter(|_| rng.random_bool(0.4)).collect();
+            x.push_row(Bits::from_indices(n, row).words());
+        }
+        let y = Bits::from_indices(n, (0..n).filter(|i| i % 2 == 0));
+        let roles: Vec<Role> = (0..n)
+            .map(|i| if i < 60 { Role::Test(0) } else { Role::Train })
+            .collect();
+        let groups: Vec<u32> = (0..n).map(|i| (i / 5) as u32).collect();
+        let grouping = HoldoutGrouping {
+            primary: &groups,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &[],
+        };
+        let train = Bits::from_indices(n, 60..n);
+        let (fit_m, val, _) =
+            mic_grouped_holdout(&train, &y, Some(&grouping), 0.15, config(42).seed).unwrap();
+        (x, y, roles, groups, fit_m, val)
+    }
+
+    fn lineage_grouping(groups: &[u32]) -> HoldoutGrouping<'_> {
+        HoldoutGrouping {
+            primary: groups,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &[],
+        }
+    }
+
+    /// Every validation genome is at most 2^2000, so its NLL is exactly 0 at
+    /// every sigma: the 3 sigmas tie, and the first is kept.
+    #[test]
+    fn aft_keeps_the_first_sigma_on_an_exact_validation_tie() {
+        let (x, y, roles, groups, _, val) = one_fold_plan();
+        let mics: Vec<Option<Mic>> = (0..x.cols)
+            .map(|i| {
+                Some(if val.contains(i) {
+                    mic(2000, Censor::AtMost)
+                } else {
+                    mic((i % 5) as i32 - 2, Censor::Exact)
+                })
+            })
+            .collect();
+        let fit = fit_plan_with_groups(
+            &x,
+            &y,
+            &mics,
+            &roles,
+            1,
+            5,
+            &config(42),
+            &[Arm::Aft],
+            Some(&lineage_grouping(&groups)),
+        );
+        let aft = fit.folds[0].aft.as_ref().unwrap();
+        assert_eq!(aft.val_nll, 0.0);
+        assert_eq!(aft.sigma, AFT_SIGMAS[0]);
+    }
+
+    /// At min_support 3 the censored screen needs 6 comparable fit genomes.
+    /// Made up: 4 fit genomes are exact at 1 to 4 and the other training
+    /// genomes are at most 2^5, so 4 are comparable and the screen falls back.
+    #[test]
+    fn the_censored_screen_needs_twice_min_support_comparable_genomes() {
+        let (x, y, roles, groups, fit_m, _) = one_fold_plan();
+        let mut mics: Vec<Option<Mic>> = (0..x.cols)
+            .map(|i| {
+                Some(if i < 60 {
+                    mic((i % 5) as i32 - 2, Censor::Exact)
+                } else {
+                    mic(5, Censor::AtMost)
+                })
+            })
+            .collect();
+        for (k, i) in fit_m.iter_ones().take(4).enumerate() {
+            mics[i] = Some(mic(k as i32 + 1, Censor::Exact));
+        }
+        let fit = fit_plan_with_groups(
+            &x,
+            &y,
+            &mics,
+            &roles,
+            1,
+            3,
+            &config(42),
+            &[Arm::CensoredScreen],
+            Some(&lineage_grouping(&groups)),
+        );
+        let screen = &fit.folds[0].censored_screen.as_ref().unwrap().screen;
+        assert_eq!(screen.comparable_samples, 4);
+        assert_eq!(
+            screen.fallback.as_deref(),
+            Some("low_comparable_support_4_below_6_fallback_raw")
+        );
+    }
+
+    /// The grouped-holdout arm stops early on its validation genomes. Made up:
+    /// MICs follow feature 0 on fit; validation genomes follow it or run
+    /// against it, and the 2 runs keep different numbers of trees.
+    #[test]
+    fn the_grouped_holdout_arm_stops_early_on_validation_genomes() {
+        let (x, y, roles, groups, _, val) = one_fold_plan();
+        let follows = |i: usize| crate::bits::get(x.row(0), i);
+        let run = |against: bool| {
+            let mics: Vec<Option<Mic>> = (0..x.cols)
+                .map(|i| {
+                    let up = follows(i) != (against && val.contains(i));
+                    Some(mic(if up { 2 } else { -1 }, Censor::Exact))
+                })
+                .collect();
+            let fit = fit_plan_with_groups(
+                &x,
+                &y,
+                &mics,
+                &roles,
+                1,
+                5,
+                &config(42),
+                &[Arm::GroupedHoldout],
+                Some(&lineage_grouping(&groups)),
+            );
+            fit.folds[0].grouped_holdout.as_ref().unwrap().trees
+        };
+        let (with, against) = (run(false), run(true));
+        assert!(with > against, "trees {with} and {against}");
+    }
+
     #[test]
     fn grouped_arms_split_before_screening_and_keep_released_and_ordered_bit_identical() {
         let (x, y, mics, groups) = fixture(240);

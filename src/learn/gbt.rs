@@ -1765,6 +1765,22 @@ mod tests {
         );
     }
 
+    /// On a fold with one side of bounds alone the intercept is the median
+    /// step bound: v + 1 for Above, v for AtMost. Made-up values 1, 2, 3.
+    #[test]
+    fn aft_interval_base_on_a_one_sided_fold_is_the_median_step_bound() {
+        let value = [1.0, 2.0, 3.0];
+        let fit = Bits::ones(3);
+        assert_eq!(
+            aft_interval_base(&value, &[Censor::Above; 3], 1.0, &fit),
+            3.0
+        );
+        assert_eq!(
+            aft_interval_base(&value, &[Censor::AtMost; 3], 1.0, &fit),
+            2.0
+        );
+    }
+
     /// At min_child_weight 0 and lambda above 0, a column constant on the
     /// fit genomes has an empty child, which passes the Hessian checks with
     /// gain 0. It must still score negative infinity, so a valid split with
