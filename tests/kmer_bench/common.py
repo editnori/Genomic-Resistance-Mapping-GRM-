@@ -4,8 +4,9 @@ import contextlib
 import importlib.util
 import pathlib
 import re
+import subprocess
 import sys
-from typing import Any, Callable, Iterator, List, Mapping, Optional, Set, Tuple
+from typing import Any, Callable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -19,7 +20,7 @@ GOLDEN_GRM = ROOT / SUITE / "golden_grm.json"
 # Character-class patterns cover every archive-assigned registry prefix without holding literal prefixes:
 # assembly (2), run/archive families (15), BioSample (4 + EG), and all 5 BioProject prefixes.
 REGISTRY_PREFIX_BODY = r"(?:GC[AF]_|[SED]R[RXSPA]|SAM(?:E[AG]?|[ND])|PRJ(?:NA|E[AB]|D[AB]))"
-STANDIN_PREFIX_BODY = r"(?:GCZ_|ZRR|SAM[NED]Z|PRJ[NED]Z)"
+STANDIN_PREFIX_BODY = r"(?:GCZ_|ZR[RX]|SAM[NED]Z|PRJ[NED]Z)"
 
 
 def build_runtime_accession_re(prefix_body: str = REGISTRY_PREFIX_BODY) -> re.Pattern:
@@ -240,4 +241,105 @@ class GuardedTestCase(unittest.TestCase):
             guard.observed_tests.add(self.id())
 
 
+_COMMON_BOOTSTRAP_PATH = pathlib.Path(__file__).resolve()
+_GUARD_PATTERNS: Mapping[str, re.Pattern] = {
+    "registry": RUNTIME_REGISTRY_RE,
+    "standin": RUNTIME_STANDIN_RE,
+}
+
+
+def _run_guarded_cli_in_process(
+    cli_args: Sequence[str],
+    *,
+    guard_mode: str = "registry",
+) -> int:
+    """Installs the scanner guard on both leak scanners before importing and running cli.main."""
+    if guard_mode not in _GUARD_PATTERNS:
+        raise ValueError(f"unknown guard_mode: {guard_mode!r}")
+    suite_guard = install_scanner_guard()
+    runners_mod = load_module("runners")
+    pattern = _GUARD_PATTERNS[guard_mode]
+    standin_pat = RUNTIME_STANDIN_RE if guard_mode == "registry" else None
+    with scanner_guard_scope(
+        runners_mod,
+        pattern=pattern,
+        standin_pattern=standin_pat,
+    ) as active_guard:
+        active_guard.set_context(f"cli_subprocess:{guard_mode}")
+        cli_mod = load_module("cli")
+        try:
+            rc = int(cli_mod.main(list(cli_args)))
+        except AssertionError as exc:
+            sys.stderr.write(f"scanner guard failure ({guard_mode}): {exc}\n")
+            return 1
+        if suite_guard.hits or active_guard.hits:
+            total_hits = len(suite_guard.hits) + len(active_guard.hits)
+            sys.stderr.write(f"scanner guard recorded {total_hits} hit(s)\n")
+            return 1
+        return rc
+
+
+def _bootstrap_cli_main(argv: Sequence[str]) -> int:
+    """Entrypoint for running scripts/kmer-bench/cli.py under the child-process scanner guard."""
+    args = list(argv)
+    guard_mode = "registry"
+    if "--" in args:
+        sep = args.index("--")
+        boot_args = args[:sep]
+        cli_args = args[sep + 1 :]
+    else:
+        boot_args = []
+        cli_args = args
+
+    idx = 0
+    while idx < len(boot_args):
+        flag = boot_args[idx]
+        if flag == "--guard-mode" and idx + 1 < len(boot_args):
+            guard_mode = boot_args[idx + 1]
+            idx += 2
+        else:
+            sys.stderr.write(f"unknown bootstrap option: {flag}\n")
+            return 2
+
+    if guard_mode not in _GUARD_PATTERNS:
+        sys.stderr.write(f"unknown guard mode: {guard_mode}\n")
+        return 2
+
+    return _run_guarded_cli_in_process(cli_args, guard_mode=guard_mode)
+
+
+def run_guarded_cli_subprocess(
+    cli_args: Sequence[str],
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    isolated: bool = False,
+    guard_mode: str = "registry",
+    cwd: Optional[Union[str, pathlib.Path]] = None,
+) -> subprocess.CompletedProcess:
+    """Runs scripts/kmer-bench/cli.py in a child process with the scanner guard active."""
+    if guard_mode not in _GUARD_PATTERNS:
+        raise ValueError(f"unknown guard_mode: {guard_mode!r}")
+    py_flags = ["-I", "-B", "-W", "error"] if isolated else ["-s", "-P", "-B", "-W", "error"]
+    cmd = [
+        sys.executable,
+        *py_flags,
+        str(_COMMON_BOOTSTRAP_PATH),
+        "--guard-mode",
+        guard_mode,
+        "--",
+        *[str(a) for a in cli_args],
+    ]
+    return subprocess.run(
+        cmd,
+        env=dict(env) if env is not None else None,
+        cwd=str(cwd) if cwd is not None else None,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 install_scanner_guard()
+
+if __name__ == "__main__":
+    sys.exit(_bootstrap_cli_main(sys.argv[1:]))

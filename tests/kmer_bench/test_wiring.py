@@ -2,15 +2,20 @@
 
 import ast
 from dataclasses import dataclass
+import gzip
+import json
+import os
 import pathlib
 import re
 import tempfile
 from typing import Any, List, Mapping, Optional, Sequence, Tuple
 import unittest
+import zlib
 
 from tests.kmer_bench import common
 
 parity = common.load_module("parity")
+synthetic = common.load_module("synthetic")
 runners = common.load_module("runners")
 generate_golden = common.load_module("generate_golden")
 
@@ -219,8 +224,68 @@ def _scan_source_for_registry_prefixes(
     return hits
 
 
+class _UnreadableTextFileError(ValueError):
+    """Raised when a suite file cannot be decoded cleanly as text."""
+
+
+_GZIP_MAGIC = b"\x1f\x8b"
+_UTF32_LE_BOM = b"\xff\xfe\x00\x00"
+_UTF32_BE_BOM = b"\x00\x00\xfe\xff"
+_UTF16_LE_BOM = b"\xff\xfe"
+_UTF16_BE_BOM = b"\xfe\xff"
+_UTF8_BOM = b"\xef\xbb\xbf"
+_ALLOWED_ASCII_CONTROLS = frozenset({0x09, 0x0A, 0x0B, 0x0C, 0x0D})
+
+
+def _has_disallowed_control_chars(text: str) -> bool:
+    for ch in text:
+        code = ord(ch)
+        if code < 0x20 and code not in _ALLOWED_ASCII_CONTROLS:
+            return True
+        if code == 0x7F or 0x80 <= code <= 0x9F:
+            return True
+    return False
+
+
+def _decode_text_bytes(raw: bytes) -> Tuple[str, bool]:
+    """Decompresses gzip by magic bytes and decodes BOM-marked, UTF-8, or printable latin-1 text."""
+    was_gzip = False
+    if raw.startswith(_GZIP_MAGIC):
+        was_gzip = True
+        try:
+            raw = gzip.decompress(raw)
+        except (OSError, EOFError, zlib.error) as exc:
+            raise _UnreadableTextFileError("corrupt_gzip") from exc
+
+    text: Optional[str] = None
+    for bom, encoding, label in (
+        (_UTF32_LE_BOM, "utf-32-le", "utf32_le"),
+        (_UTF32_BE_BOM, "utf-32-be", "utf32_be"),
+        (_UTF16_LE_BOM, "utf-16-le", "utf16_le"),
+        (_UTF16_BE_BOM, "utf-16-be", "utf16_be"),
+        (_UTF8_BOM, "utf-8", "utf8_bom"),
+    ):
+        if raw.startswith(bom):
+            try:
+                text = raw[len(bom) :].decode(encoding)
+            except UnicodeDecodeError as exc:
+                raise _UnreadableTextFileError(f"invalid_{label}") from exc
+            break
+
+    if text is None:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("latin-1")
+
+    if _has_disallowed_control_chars(text):
+        raise _UnreadableTextFileError("non_text_binary")
+
+    return text, was_gzip
+
+
 def _iter_suite_files(suite_dir: pathlib.Path) -> List[pathlib.Path]:
-    """Returns every non-bytecode file under suite_dir at any depth, sorted deterministically."""
+    """Returns every file outside __pycache__ under suite_dir at any depth, sorted deterministically."""
     files: List[pathlib.Path] = []
     for path in sorted(suite_dir.rglob("*")):
         if not path.is_file():
@@ -228,19 +293,25 @@ def _iter_suite_files(suite_dir: pathlib.Path) -> List[pathlib.Path]:
         rel_parts = path.relative_to(suite_dir).parts
         if "__pycache__" in rel_parts:
             continue
-        if path.suffix.lower() in (".pyc", ".pyo"):
-            continue
         files.append(path)
     return files
 
 
+def _read_text_file_with_meta(path: pathlib.Path) -> Tuple[str, bool]:
+    """Reads a text or gzip-compressed text file, raising _UnreadableTextFileError on binary/corrupt data."""
+    return _decode_text_bytes(path.read_bytes())
+
+
 def _read_text_file(path: pathlib.Path) -> str:
-    """Reads a file as UTF-8, falling back to latin-1 for non-UTF-8 files."""
-    raw = path.read_bytes()
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return raw.decode("latin-1")
+    """Reads a text or gzip-compressed text file using magic bytes and BOM detection."""
+    text, _ = _read_text_file_with_meta(path)
+    return text
+
+
+def _effective_text_suffix(path: pathlib.Path, was_gzip: bool) -> str:
+    if was_gzip and path.suffix.lower() == ".gz" and len(path.suffixes) >= 2:
+        return path.suffixes[-2].lower()
+    return path.suffix.lower()
 
 
 def _scan_directory(
@@ -248,16 +319,20 @@ def _scan_directory(
     *,
     patterns: _StaticPatterns = _REGISTRY_STATIC_PATTERNS,
 ) -> Tuple[List[str], List[Tuple[str, List[str]]]]:
-    """Recursively scans every non-bytecode file under root_dir for matching prefix forms."""
+    """Recursively scans every file outside __pycache__ under root_dir for matching prefix forms."""
     scanned: List[str] = []
     findings: List[Tuple[str, List[str]]] = []
     for path in _iter_suite_files(root_dir):
         rel = path.relative_to(root_dir).as_posix()
         scanned.append(rel)
-        text = _read_text_file(path)
+        try:
+            text, was_gzip = _read_text_file_with_meta(path)
+        except _UnreadableTextFileError as exc:
+            findings.append((rel, [f"unreadable_file:{exc}"]))
+            continue
         hits = _scan_source_for_registry_prefixes(
             text,
-            suffix=path.suffix.lower(),
+            suffix=_effective_text_suffix(path, was_gzip),
             patterns=patterns,
         )
         if hits:
@@ -598,13 +673,180 @@ class Wiring(common.GuardedTestCase):
 
         self.assertEqual(suite_guard.hits, [])
 
+    def test_guarded_cli_subprocess_catches_standin_shapes_and_passes_clean(self):
+        # Ruling 97 Finding 1 (kills Plant R3): every cli.py subprocess runs through common.py's
+        # scanner-guard bootstrap, which catches shapes on BOTH scan_json_for_leaks and
+        # scan_for_leaks under both -s -P -B -W error (with PYTHONHASHSEED) and -I -B -W error.
+        self.assertEqual(
+            common._GUARD_PATTERNS["registry"].pattern,
+            common.RUNTIME_REGISTRY_RE.pattern,
+        )
+        self.assertEqual(
+            common._GUARD_PATTERNS["standin"].pattern,
+            common.RUNTIME_STANDIN_RE.pattern,
+        )
+
+        # Ensure every test_*.py file routes CLI subprocesses through common.run_guarded_cli_subprocess.
+        for path in sorted((common.ROOT / common.SUITE).glob("test_*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            imports = {
+                a.name.split(".")[0]
+                for n in ast.walk(tree)
+                if isinstance(n, ast.Import)
+                for a in n.names
+            }
+            imports |= {
+                n.module.split(".")[0]
+                for n in ast.walk(tree)
+                if isinstance(n, ast.ImportFrom) and n.module
+            }
+            self.assertNotIn(
+                "subprocess",
+                imports,
+                f"{path.name} must use common.run_guarded_cli_subprocess instead of direct subprocess",
+            )
+
+        # ZRX is a stand-in experiment prefix not flagged by runners.py itself, mirroring Plant R3
+        # without ever constructing a real registry shape.
+        exp_standin = "".join(("Z", "RX", "001234"))
+        self.assertEqual(runners.scan_for_leaks(exp_standin), [])
+        self.assertIsNone(common.RUNTIME_REGISTRY_RE.search(exp_standin))
+        self.assertIsNotNone(common.RUNTIME_STANDIN_RE.search(exp_standin))
+
+        spec = synthetic.CohortSpec(
+            seed=17,
+            n_genomes=2,
+            k=15,
+            min_support=2,
+            core_len=240,
+            n_core_contigs=2,
+            n_accessory_genes=1,
+            accessory_len=80,
+            snp_rate=0.01,
+            n_plasmids=0,
+            plasmid_len=120,
+            plasmid_copy_numbers=(),
+            generate_reads=False,
+        )
+        base_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "PYTHONHASHSEED": "4242",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            clean_cohort = root / "clean_cohort"
+            synthetic.generate_cohort(clean_cohort, spec)
+
+            # 1. Clean cohort passes under registry mode, stand-in mode with hashseed, and -I mode.
+            for label, mode, isolated, env in (
+                ("clean_registry", "registry", False, base_env),
+                ("clean_standin_hashseed", "standin", False, base_env),
+                ("clean_standin_isolated", "standin", True, {"PATH": base_env["PATH"]}),
+            ):
+                out_dir = root / label
+                proc = common.run_guarded_cli_subprocess(
+                    [
+                        "run", "--cohort-dir", str(clean_cohort), "--out-dir", str(out_dir),
+                        "--workloads", "T1", "--tools", "grm", "--k", "15", "--mock",
+                    ],
+                    env=env,
+                    isolated=isolated,
+                    guard_mode=mode,
+                )
+                self.assertEqual(proc.returncode, 0, f"{label}: {proc.stderr}")
+                self.assertTrue((out_dir / "bench.json").is_file(), label)
+
+            # 2. Planted stand-in shape in manifest spec.seed (Plant R3 path -> scan_json_for_leaks):
+            #    registry mode passes (not a registry shape and not flagged by runners.py),
+            #    while stand-in mode fails non-zero in both hashseed and -I child processes.
+            planted_cohort = root / "planted_cohort"
+            synthetic.generate_cohort(planted_cohort, spec)
+            manifest_path = planted_cohort / "manifest.json"
+            manifest = runners.loads_strict_json(manifest_path.read_text(encoding="utf-8"))
+            manifest["spec"]["seed"] = exp_standin
+            manifest_path.write_text(
+                json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+            reg_out = root / "planted_registry_ok"
+            proc_reg = common.run_guarded_cli_subprocess(
+                [
+                    "run", "--cohort-dir", str(planted_cohort), "--out-dir", str(reg_out),
+                    "--workloads", "T1", "--tools", "grm", "--k", "15", "--mock",
+                ],
+                env=base_env,
+                guard_mode="registry",
+            )
+            self.assertEqual(proc_reg.returncode, 0, proc_reg.stderr)
+
+            for label, isolated, env in (
+                ("planted_standin_hashseed", False, base_env),
+                ("planted_standin_isolated", True, {"PATH": base_env["PATH"]}),
+            ):
+                out_dir = root / label
+                proc = common.run_guarded_cli_subprocess(
+                    [
+                        "run", "--cohort-dir", str(planted_cohort), "--out-dir", str(out_dir),
+                        "--workloads", "T1", "--tools", "grm", "--k", "15", "--mock",
+                    ],
+                    env=env,
+                    isolated=isolated,
+                    guard_mode="standin",
+                )
+                self.assertNotEqual(proc.returncode, 0, label)
+                self.assertIn("scanner guard failure (standin)", proc.stderr, label)
+                self.assertIn("scan_json_for_leaks", proc.stderr, label)
+                self.assertNotIn(exp_standin, proc.stderr, label)
+                self.assertFalse((out_dir / "bench.json").exists(), label)
+
+            # 3. Planted stand-in shape reaching scan_for_leaks in a summarize child process.
+            bench_doc = runners.loads_strict_json(
+                (root / "clean_registry" / "bench.json").read_text(encoding="utf-8")
+            )
+            bench_doc["results"][0]["variant"] = exp_standin
+            planted_bench = root / "planted_bench.json"
+            planted_bench.write_text(
+                json.dumps(bench_doc, indent=2, sort_keys=True, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+            ok_tsv = root / "sum_reg.tsv"
+            proc_sum_reg = common.run_guarded_cli_subprocess(
+                [
+                    "summarize", "--inputs", str(planted_bench),
+                    "--include-mock", "--tsv-out", str(ok_tsv),
+                ],
+                env=base_env,
+                guard_mode="registry",
+            )
+            self.assertEqual(proc_sum_reg.returncode, 0, proc_sum_reg.stderr)
+            self.assertTrue(ok_tsv.is_file())
+
+            blocked_tsv = root / "sum_standin.tsv"
+            proc_sum_standin = common.run_guarded_cli_subprocess(
+                [
+                    "summarize", "--inputs", str(planted_bench),
+                    "--include-mock", "--tsv-out", str(blocked_tsv),
+                ],
+                env=base_env,
+                guard_mode="standin",
+            )
+            self.assertNotEqual(proc_sum_standin.returncode, 0)
+            self.assertIn("scanner guard failure (standin)", proc_sum_standin.stderr)
+            self.assertIn("scan_for_leaks", proc_sum_standin.stderr)
+            self.assertNotIn(exp_standin, proc_sum_standin.stderr)
+            self.assertFalse(blocked_tsv.exists())
+
     def test_static_scan_walks_all_text_files_recursively(self):
-        # Ruling 94 Finding 3 + recursive scan (kills reverting rglob back to top-level *.py/*.json):
-        # verify digit forms, version suffixes, negative boundary controls, and recursive text-file
-        # walking across arbitrary depths and extensions using stand-in prefixes only.
+        # Ruling 94 Finding 3 + Ruling 97 Findings 2-4 (kills S5, S6, S8, G12, G13):
+        # verify digit forms, version suffixes, negative boundary controls, recursive walking
+        # across hidden files/dirs and non-__pycache__ .pyc files, UTF-8/BOM/UTF-16/UTF-32/latin-1/gzip
+        # decoding, and fail-closed flagging of unreadable binary or corrupt files using stand-ins only.
         standins = (
             "".join(("GC", "Z_")),
             "".join(("Z", "RR")),
+            "".join(("Z", "RX")),
             "".join(("SAM", "NZ")),
             "".join(("PRJ", "NZ")),
         )
@@ -637,39 +879,117 @@ class Wiring(common.GuardedTestCase):
                     [],
                 )
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = pathlib.Path(tmp)
-            (root / "top.tsv").write_text(
-                f"col1\t{''.join(('SAM', 'NZ', '00123456'))}\n",
-                encoding="utf-8",
-            )
-            (root / "data").mkdir()
-            (root / "data" / "nested.json").write_text(
-                f'{{"run": "{"".join(("Z", "RR", "00123456"))}"}}\n',
-                encoding="utf-8",
-            )
-            (root / "deep" / "sub").mkdir(parents=True)
-            (root / "deep" / "sub" / "notes.txt").write_text(
-                f"assembly {''.join(('GC', 'Z_', '000123456'))}.1\n",
-                encoding="utf-8",
-            )
-            (root / "clean.py").write_text('TAG = "syn_g0001"\n', encoding="utf-8")
-            (root / "__pycache__").mkdir()
-            (root / "__pycache__" / "cached.pyc").write_bytes(
-                "".join(("GC", "Z_", "000123456")).encode("ascii")
-            )
+        sam_tok = "".join(("SAM", "NZ", "00123456"))
+        run_tok = "".join(("Z", "RR", "00123456"))
+        asm_tok = "".join(("GC", "Z_", "000123456"))
+        prj_tok = "".join(("PRJ", "NZ", "0123456"))
 
-            scanned, standin_findings = _scan_directory(root, patterns=_STANDIN_STATIC_PATTERNS)
-            self.assertEqual(
-                scanned,
-                ["clean.py", "data/nested.json", "deep/sub/notes.txt", "top.tsv"],
+        def _write_file(root: pathlib.Path, rel: str, raw: bytes) -> None:
+            dst = root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(raw)
+
+        # 1. Clean tree covering every supported text encoding, gzip form, hidden path, and .pyc outside __pycache__.
+        clean_cases = {
+            "top.tsv": "col1\tsyn_g0001\n".encode("utf-8"),
+            "utf8_bom.json": _UTF8_BOM + '{"entry": "syn_g0002"}\n'.encode("utf-8"),
+            "data/nested.json": '{"run": "syn_g0003"}\n'.encode("utf-8"),
+            "data/nested.json.gz": gzip.compress('{"parts": ["syn", "g0015"]}\n'.encode("utf-8")),
+            "deep/sub/notes.txt": "assembly syn_g0004\n".encode("utf-8"),
+            "clean.py": 'TAG = "syn_g0001"\n'.encode("utf-8"),
+            "latin1.tsv": b"caf\xe9\tsyn_g0005\n",
+            "utf16_le.txt": _UTF16_LE_BOM + "sample\tsyn_g0006\n".encode("utf-16-le"),
+            "utf16_be.txt": _UTF16_BE_BOM + "sample\tsyn_g0007\n".encode("utf-16-be"),
+            "utf32_le.txt": _UTF32_LE_BOM + "sample\tsyn_g0008\n".encode("utf-32-le"),
+            "utf32_be.txt": _UTF32_BE_BOM + "sample\tsyn_g0009\n".encode("utf-32-be"),
+            "compressed.tsv.gz": gzip.compress("col\tsyn_g0010\n".encode("utf-8")),
+            "compressed_noext": gzip.compress("col\tsyn_g0011\n".encode("utf-8")),
+            "data/stray.pyc": "plain text syn_g0012\n".encode("utf-8"),
+            ".hidden.txt": "hidden syn_g0013\n".encode("utf-8"),
+            ".hidden_dir/inside.txt": "inside hidden dir syn_g0014\n".encode("utf-8"),
+        }
+        with tempfile.TemporaryDirectory() as tmp_clean:
+            clean_root = pathlib.Path(tmp_clean)
+            for rel, payload in clean_cases.items():
+                _write_file(clean_root, rel, payload)
+            _write_file(clean_root, "__pycache__/cached.pyc", asm_tok.encode("ascii"))
+
+            scanned_clean, clean_standin_findings = _scan_directory(
+                clean_root, patterns=_STANDIN_STATIC_PATTERNS
             )
-            self.assertEqual(
-                {rel for rel, _ in standin_findings},
-                {"top.tsv", "data/nested.json", "deep/sub/notes.txt"},
+            self.assertEqual(scanned_clean, sorted(clean_cases.keys()))
+            self.assertEqual(clean_standin_findings, [])
+            _, clean_reg_findings = _scan_directory(clean_root, patterns=_REGISTRY_STATIC_PATTERNS)
+            self.assertEqual(clean_reg_findings, [])
+
+        # 2. Stand-in tree covering the exact same readable file kinds: every stand-in file must report P1.
+        standin_cases = {
+            "top.tsv": f"col1\t{sam_tok}\n".encode("utf-8"),
+            "utf8_bom.json": _UTF8_BOM + f'{{"entry": "{prj_tok}"}}\n'.encode("utf-8"),
+            "data/nested.json": f'{{"run": "{run_tok}"}}\n'.encode("utf-8"),
+            "data/nested.json.gz": gzip.compress(
+                f'{{"run": "{run_tok}", "parts": ["SA", "MNZ"]}}\n'.encode("utf-8")
+            ),
+            "deep/sub/notes.txt": f"assembly {asm_tok}.1\n".encode("utf-8"),
+            "latin1.tsv": b"caf\xe9\t" + sam_tok.encode("ascii") + b"\n",
+            "utf16_le.txt": _UTF16_LE_BOM + f"run\t{run_tok}\n".encode("utf-16-le"),
+            "utf16_be.txt": _UTF16_BE_BOM + f"sample\t{sam_tok}\n".encode("utf-16-be"),
+            "utf32_le.txt": _UTF32_LE_BOM + f"project\t{prj_tok}\n".encode("utf-32-le"),
+            "utf32_be.txt": _UTF32_BE_BOM + f"assembly\t{asm_tok}\n".encode("utf-32-be"),
+            "compressed.tsv.gz": gzip.compress(f"col\t{sam_tok}\n".encode("utf-8")),
+            "compressed_noext": gzip.compress(f"col\t{run_tok}\n".encode("utf-8")),
+            "data/stray.pyc": f"assembly {asm_tok}\n".encode("utf-8"),
+            ".hidden.txt": f"hidden {sam_tok}\n".encode("utf-8"),
+            ".hidden_dir/inside.txt": f"inside {prj_tok}\n".encode("utf-8"),
+        }
+        with tempfile.TemporaryDirectory() as tmp_hit:
+            hit_root = pathlib.Path(tmp_hit)
+            for rel, payload in standin_cases.items():
+                _write_file(hit_root, rel, payload)
+            _write_file(hit_root, "clean.py", 'TAG = "syn_g0001"\n'.encode("utf-8"))
+            _write_file(hit_root, "__pycache__/cached.pyc", asm_tok.encode("ascii"))
+
+            scanned_hit, standin_findings = _scan_directory(
+                hit_root, patterns=_STANDIN_STATIC_PATTERNS
             )
-            _, reg_findings = _scan_directory(root, patterns=_REGISTRY_STATIC_PATTERNS)
+            self.assertEqual(scanned_hit, sorted(["clean.py", *standin_cases.keys()]))
+            findings_by_rel = dict(standin_findings)
+            self.assertEqual(set(findings_by_rel.keys()), set(standin_cases.keys()))
+            for rel in sorted(standin_cases.keys()):
+                with self.subTest(readable_standin_file=rel):
+                    self.assertIn("P1", findings_by_rel[rel], f"{rel}: {findings_by_rel[rel]}")
+            self.assertIn("P4_json:exact", findings_by_rel["data/nested.json.gz"])
+            _, reg_findings = _scan_directory(hit_root, patterns=_REGISTRY_STATIC_PATTERNS)
             self.assertEqual(reg_findings, [])
+
+        # 3. Unreadable binary, corrupt gzip, broken UTF-16, and BOM-less UTF-16 must fail closed.
+        unreadable_cases = {
+            "binary_nul.bin": b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+            "binary_c0.bin": b"\x01\x02\x03text",
+            "binary_c1.bin": b"\x89\x80\x81\x9f\xfe",
+            "corrupt.gz": b"\x1f\x8b\x08\x00not_a_valid_gzip_stream",
+            "broken_utf16_le.txt": _UTF16_LE_BOM + b"A\x00B",
+            "utf16_no_bom.txt": f"run\t{run_tok}\n".encode("utf-16-le"),
+        }
+        with tempfile.TemporaryDirectory() as tmp_bad:
+            bad_root = pathlib.Path(tmp_bad)
+            for rel, payload in unreadable_cases.items():
+                _write_file(bad_root, rel, payload)
+
+            for pat_label, pat in (
+                ("standin", _STANDIN_STATIC_PATTERNS),
+                ("registry", _REGISTRY_STATIC_PATTERNS),
+            ):
+                scanned_bad, bad_findings = _scan_directory(bad_root, patterns=pat)
+                self.assertEqual(scanned_bad, sorted(unreadable_cases.keys()), pat_label)
+                bad_by_rel = dict(bad_findings)
+                self.assertEqual(set(bad_by_rel.keys()), set(unreadable_cases.keys()), pat_label)
+                for rel in sorted(unreadable_cases.keys()):
+                    with self.subTest(pattern=pat_label, unreadable_file=rel):
+                        self.assertTrue(
+                            any(tag.startswith("unreadable_file:") for tag in bad_by_rel[rel]),
+                            f"{rel}: {bad_by_rel[rel]}",
+                        )
 
     def test_all_json_reads_refuse_nonfinite_constants(self):
         # Ruling 90 Finding 9: every json.load/json.loads call in scripts/kmer-bench/ must pass a

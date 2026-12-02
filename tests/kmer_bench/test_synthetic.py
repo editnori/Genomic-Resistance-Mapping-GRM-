@@ -4,8 +4,6 @@ import hashlib
 import os
 import pathlib
 import statistics
-import subprocess
-import sys
 import tempfile
 import unittest
 
@@ -57,7 +55,6 @@ class SyntheticCohortTests(common.GuardedTestCase):
             self.assertEqual(_tree_hashes(pathlib.Path(t1)), _tree_hashes(pathlib.Path(t2)))
 
     def test_determinism_across_pythonhashseed_0_1_4242(self):
-        cli_path = common.SCRIPT_DIR / "cli.py"
         snapshots = {}
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -67,9 +64,8 @@ class SyntheticCohortTests(common.GuardedTestCase):
                     "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                     "PYTHONHASHSEED": seed,
                 }
-                proc = subprocess.run(
+                proc = common.run_guarded_cli_subprocess(
                     [
-                        sys.executable, "-s", "-P", "-B", "-W", "error", str(cli_path),
                         "generate", "--out", str(out_dir),
                         "--seed", "101", "--n-genomes", "4", "--k", "21",
                         "--core-len", "900", "--n-accessory-genes", "3", "--accessory-len", "200",
@@ -77,9 +73,6 @@ class SyntheticCohortTests(common.GuardedTestCase):
                         "--coverage", "10", "--read-length", "75", "--insert-size", "130",
                     ],
                     env=env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 snapshots[seed] = _tree_hashes(out_dir)

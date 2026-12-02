@@ -8,7 +8,6 @@ import json
 import os
 import pathlib
 import struct
-import subprocess
 import sys
 import tempfile
 import time
@@ -896,7 +895,6 @@ out_fa.write_text(''.join(f'>{{n}}\\n{{s}}\\n' for n, s in seqs), encoding='asci
             self.assertFalse(json.loads(out_json.read_text(encoding="utf-8"))["ok"])
 
     def test_mock_bench_output_deterministic_across_pythonhashseed(self):
-        cli_path = common.SCRIPT_DIR / "cli.py"
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             cdir = root / "cohort"
@@ -906,19 +904,15 @@ out_fa.write_text(''.join(f'>{{n}}\\n{{s}}\\n' for n, s in seqs), encoding='asci
             for seed in ("0", "1", "4242"):
                 odir = root / f"run_{seed}"
                 env = {
-                    "PATH": "/usr/bin:/bin",
+                    "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
                     "PYTHONHASHSEED": seed,
                 }
-                proc = subprocess.run(
+                proc = common.run_guarded_cli_subprocess(
                     [
-                        sys.executable, "-s", "-P", "-B", "-W", "error", str(cli_path),
                         "run", "--cohort-dir", str(cdir), "--out-dir", str(odir),
                         "--workloads", "all", "--tools", "all", "--k", "21", "--mock",
                     ],
                     env=env,
-                    capture_output=True,
-                    text=True,
-                    check=False,
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 json_blobs[seed] = (odir / "bench.json").read_text(encoding="utf-8")
@@ -3150,15 +3144,12 @@ if '-o' in args:
             # Subprocess CLI check: summarize exits non-zero and writes zero files on NaN bench.json.
             sub_tsv = root / "sub_nan.tsv"
             sub_md = root / "sub_nan.md"
-            proc = subprocess.run(
+            proc = common.run_guarded_cli_subprocess(
                 [
-                    sys.executable, "-s", "-P", "-B", "-W", "error", str(common.SCRIPT_DIR / "cli.py"),
                     "summarize", "--inputs", str(root / "bench_wall_NaN.json"),
                     "--tsv-out", str(sub_tsv), "--md-out", str(sub_md),
                 ],
-                capture_output=True,
-                text=True,
-                check=False,
+                isolated=bool(sys.flags.isolated),
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("Non-finite JSON constant not allowed", proc.stderr)
