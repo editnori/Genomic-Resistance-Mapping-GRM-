@@ -1302,6 +1302,35 @@ pub enum MicPlan {
     },
 }
 
+/// Program-table options for AMRFinderPlus-backed `--exp-mic` arms
+/// (`aft-amr`, `linear-aft-amr`, `amr-plus-k31-resid`).
+#[derive(Clone, Debug)]
+pub struct MicProgramConfig {
+    pub tables: std::path::PathBuf,
+    pub column: crate::input_arms::Column,
+    pub rows: crate::input_arms::Rows,
+    pub catalog_version: Option<String>,
+}
+
+/// Provenance and counts for AMRFinderPlus program tables read by `--exp-mic`
+/// arms. Holds counts, SHA-256 digests and column/rows only; never genome IDs,
+/// gene/symbol names or any text as typed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MicProgramInputs {
+    pub column: String,
+    pub rows: String,
+    pub tables_read: usize,
+    pub tables_sha256: String,
+    pub program_names_seen: usize,
+    pub program_names_out_of_range: usize,
+    pub program_names_collapsed: usize,
+    pub program_rows: usize,
+    /// SHA-256 of `--exp-mic-program-version` with its outer white space
+    /// trimmed; the text itself is never written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_version_sha256: Option<String>,
+}
+
 /// What `grm learn --exp-mic` writes for one dataset and plan
 /// (`learn::micplan`, docs/mic-plan.md). It is not a dataset report: no
 /// report is read or written to make it, and `grm report` does not read it.
@@ -1341,9 +1370,155 @@ pub struct MicPlanResult {
     pub censored_screen_unavailable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aft_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aft_amr_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_aft_amr_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amr_plus_k31_resid_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program_inputs: Option<MicProgramInputs>,
     pub folds: Vec<micplan::FoldFit>,
     pub tested: Vec<micplan::TestedMic>,
     pub seconds: f64,
+}
+
+/// Validates `--exp-mic-program-*` options against the requested MIC arms
+/// before loading species inputs or fitting.
+pub fn validate_mic_program_config(
+    arms: &[micplan::Arm],
+    program: Option<&MicProgramConfig>,
+) -> Result<()> {
+    let needs_program = arms.iter().any(|a| a.requires_program_tables());
+    if needs_program && program.is_none() {
+        anyhow::bail!(
+            "--exp-mic arms aft-amr, linear-aft-amr, and amr-plus-k31-resid require --exp-mic-program-tables DIR"
+        );
+    }
+    if !needs_program && program.is_some() {
+        anyhow::bail!(
+            "--exp-mic-program-tables requires at least one AMR arm (aft-amr, linear-aft-amr, or amr-plus-k31-resid)"
+        );
+    }
+    if let Some(cfg) = program {
+        anyhow::ensure!(
+            cfg.tables.is_dir(),
+            "--exp-mic-program-tables {} is not a directory",
+            cfg.tables.display()
+        );
+        if let Some(ref version) = cfg.catalog_version {
+            anyhow::ensure!(
+                !version.trim().is_empty(),
+                "--exp-mic-program-version must be non-empty"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_program_genome_id(id: &str) -> Result<()> {
+    let file_name = format!("{id}.tsv");
+    let mut components = std::path::Path::new(&file_name).components();
+    let single_normal = matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    anyhow::ensure!(
+        !id.is_empty()
+            && id != "."
+            && id != ".."
+            && !id.contains('/')
+            && !id.contains('\\')
+            && !id.contains(':')
+            && !id.contains('\0')
+            && single_normal,
+        "invalid cohort genome id for program table lookup"
+    );
+    Ok(())
+}
+
+fn update_len_prefixed(ctx: &mut ring::digest::Context, bytes: &[u8]) {
+    ctx.update(&(bytes.len() as u64).to_le_bytes());
+    ctx.update(bytes);
+}
+
+/// Loads AMRFinderPlus per-genome tables for a cohort in a single pass per
+/// file, hashes the exact raw bytes with SHA-256, parses calls from the same
+/// buffer via `input_arms::read_table`, and builds the label-free program matrix.
+fn load_mic_program_block(
+    cfg: &MicProgramConfig,
+    sample_ids: &[String],
+    min_support: u32,
+) -> Result<(BitMatrix, MicProgramInputs)> {
+    anyhow::ensure!(
+        cfg.tables.is_dir(),
+        "--exp-mic-program-tables {} is not a directory",
+        cfg.tables.display()
+    );
+    let catalog_version_sha256 = match &cfg.catalog_version {
+        Some(v) => {
+            let trimmed = v.trim();
+            anyhow::ensure!(
+                !trimmed.is_empty(),
+                "--exp-mic-program-version must be non-empty"
+            );
+            let digest = ring::digest::digest(&ring::digest::SHA256, trimmed.as_bytes());
+            Some(
+                digest
+                    .as_ref()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+            )
+        }
+        None => None,
+    };
+    for id in sample_ids {
+        validate_program_genome_id(id)?;
+    }
+    let missing = sample_ids
+        .iter()
+        .filter(|id| !cfg.tables.join(format!("{id}.tsv")).is_file())
+        .count();
+    if missing > 0 {
+        anyhow::bail!(
+            "{missing} of {} cohort genomes have no program table in {}; the arm fills no row",
+            sample_ids.len(),
+            cfg.tables.display()
+        );
+    }
+    let mut order: Vec<usize> = (0..sample_ids.len()).collect();
+    order.sort_unstable_by(|&a, &b| sample_ids[a].cmp(&sample_ids[b]));
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    update_len_prefixed(&mut ctx, cfg.column.name().as_bytes());
+    update_len_prefixed(&mut ctx, cfg.rows.name().as_bytes());
+    let mut calls: Vec<BTreeSet<String>> = vec![BTreeSet::new(); sample_ids.len()];
+    for idx in order {
+        let id = &sample_ids[idx];
+        let path = cfg.tables.join(format!("{id}.tsv"));
+        let raw = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        update_len_prefixed(&mut ctx, id.as_bytes());
+        update_len_prefixed(&mut ctx, &raw);
+        let text =
+            String::from_utf8(raw).with_context(|| format!("read UTF-8 {}", path.display()))?;
+        calls[idx] = crate::input_arms::read_table(&text, cfg.column, cfg.rows)
+            .with_context(|| format!("table {}", path.display()))?;
+    }
+    let digest = ctx.finish();
+    let tables_sha256: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    let block = crate::input_arms::program_block(&calls, min_support);
+    let inputs = MicProgramInputs {
+        column: cfg.column.name().to_string(),
+        rows: cfg.rows.name().to_string(),
+        tables_read: calls.len(),
+        tables_sha256,
+        program_names_seen: block.seen,
+        program_names_out_of_range: block.out_of_range,
+        program_names_collapsed: block.collapsed,
+        program_rows: block.x.rows,
+        catalog_version_sha256,
+    };
+    Ok((block.x, inputs))
 }
 
 /// Loads a genome-to-study/BioProject mapping from JSONL (plain or `.gz`,
@@ -1476,6 +1651,8 @@ fn mic_plan_result(
     folds: usize,
     refusal: Option<String>,
     grouping: Option<&micplan::HoldoutGrouping<'_>>,
+    program_x: Option<&BitMatrix>,
+    program_inputs: Option<MicProgramInputs>,
     started: Instant,
 ) -> MicPlanResult {
     let mics: Vec<Option<Mic>> = e.cohort.rows.iter().map(|p| p.mic).collect();
@@ -1484,7 +1661,7 @@ fn mic_plan_result(
         .map(|i| e.groups[i])
         .collect();
     let fit = match refusal {
-        None => micplan::fit_plan_with_groups(
+        None => micplan::fit_plan_with_programs(
             &e.ds.x,
             &e.ds.y,
             &mics,
@@ -1494,6 +1671,7 @@ fn mic_plan_result(
             cfg,
             arms,
             grouping,
+            program_x,
         ),
         Some(why) => micplan::refused(why, arms, &mics, roles),
     };
@@ -1522,6 +1700,10 @@ fn mic_plan_result(
         grouped_holdout_unavailable: fit.grouped_holdout_unavailable,
         censored_screen_unavailable: fit.censored_screen_unavailable,
         aft_unavailable: fit.aft_unavailable,
+        aft_amr_unavailable: fit.aft_amr_unavailable,
+        linear_aft_amr_unavailable: fit.linear_aft_amr_unavailable,
+        amr_plus_k31_resid_unavailable: fit.amr_plus_k31_resid_unavailable,
+        program_inputs,
         folds: fit.folds,
         seconds: started.elapsed().as_secs_f64(),
     }
@@ -1542,6 +1724,23 @@ pub fn mic_plan_species(
     arms: &[micplan::Arm],
     out: &std::path::Path,
 ) -> Result<Vec<std::path::PathBuf>> {
+    mic_plan_species_with_options(layout, slug, only, force, cfg, arms, out, None)
+}
+
+/// `mic_plan_species` with optional AMRFinderPlus program-table options for
+/// `aft-amr`, `linear-aft-amr`, and `amr-plus-k31-resid`.
+#[allow(clippy::too_many_arguments)]
+pub fn mic_plan_species_with_options(
+    layout: &Layout,
+    slug: &str,
+    only: &[String],
+    force: bool,
+    cfg: &EvalConfig,
+    arms: &[micplan::Arm],
+    out: &std::path::Path,
+    program: Option<&MicProgramConfig>,
+) -> Result<Vec<std::path::PathBuf>> {
+    validate_mic_program_config(arms, program)?;
     let (input, catalog) = load_inputs(layout, slug)?;
     let digest = matrix_digest(&input.matrix);
     let specs: Vec<&DatasetSpec> = input
@@ -1573,6 +1772,10 @@ pub fn mic_plan_species(
             );
             continue;
         };
+        let sample_ids: Vec<String> = e.cohort.rows.iter().map(|p| p.genome_id.clone()).collect();
+        let loaded_program = program
+            .map(|pcfg| load_mic_program_block(pcfg, &sample_ids, e.min_support))
+            .transpose()?;
         let roles = micplan::lineage_roles(&e.ds.y, &e.groups, cfg);
         // The lineage split's own rules: `eval::check_split_plan`'s count of
         // lineages, and `eval::check_inputs`' rule that k-mer-identical
@@ -1597,6 +1800,10 @@ pub fn mic_plan_species(
             lineages: None,
             duplicates: &e.duplicates,
         };
+        let (program_x, program_inputs) = match loaded_program {
+            Some((px, info)) => (Some(px), Some(info)),
+            None => (None, None),
+        };
         let result = mic_plan_result(
             spec,
             slug,
@@ -1609,6 +1816,8 @@ pub fn mic_plan_species(
             cfg.folds,
             refusal,
             Some(&grouping),
+            program_x.as_ref(),
+            program_inputs,
             started,
         );
         write_atomic(&path, &serde_json::to_vec(&result)?)?;
@@ -1654,6 +1863,34 @@ pub fn mic_plan_fold_file_with_groups(
     arms: &[micplan::Arm],
     study_groups_path: Option<&std::path::Path>,
 ) -> Result<std::path::PathBuf> {
+    mic_plan_fold_file_with_options(
+        layout,
+        slug,
+        fold_file,
+        out,
+        force,
+        cfg,
+        arms,
+        study_groups_path,
+        None,
+    )
+}
+
+/// `mic_plan_fold_file_with_groups` with optional AMRFinderPlus program-table
+/// options for `aft-amr`, `linear-aft-amr`, and `amr-plus-k31-resid`.
+#[allow(clippy::too_many_arguments)]
+pub fn mic_plan_fold_file_with_options(
+    layout: &Layout,
+    slug: &str,
+    fold_file: &std::path::Path,
+    out: &std::path::Path,
+    force: bool,
+    cfg: &EvalConfig,
+    arms: &[micplan::Arm],
+    study_groups_path: Option<&std::path::Path>,
+    program: Option<&MicProgramConfig>,
+) -> Result<std::path::PathBuf> {
+    validate_mic_program_config(arms, program)?;
     let started = Instant::now();
     let loaded = crate::learn::foldfile::load(fold_file)?;
     let external_groups = study_groups_path.map(load_study_groups).transpose()?;
@@ -1718,6 +1955,9 @@ pub fn mic_plan_fold_file_with_groups(
             }
         }
     }
+    let loaded_program = program
+        .map(|pcfg| load_mic_program_block(pcfg, &sample_ids, e.min_support))
+        .transpose()?;
     let genome_bioprojects: HashMap<String, String> = sample_ids
         .iter()
         .filter_map(|id| {
@@ -1769,6 +2009,10 @@ pub fn mic_plan_fold_file_with_groups(
         lineages: Some(&e.groups),
         duplicates: &e.duplicates,
     };
+    let (program_x, program_inputs) = match loaded_program {
+        Some((px, info)) => (Some(px), Some(info)),
+        None => (None, None),
+    };
     let result = mic_plan_result(
         spec,
         slug,
@@ -1784,6 +2028,8 @@ pub fn mic_plan_fold_file_with_groups(
         file.folds(),
         None,
         Some(&grouping),
+        program_x.as_ref(),
+        program_inputs,
         started,
     );
     std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
@@ -6139,5 +6385,278 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("matches 0 of"), "{err:#}");
         assert!(!out.exists());
+    }
+
+    #[test]
+    fn mic_plan_program_arms_pin_provenance_fail_closed_and_preserve_legacy_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let layout = Layout::new(&root);
+        let input = mic_inputs();
+        write_inputs(&layout, &input, "");
+        let cfg = fold_file_config();
+
+        // Path-traversal and colon/ADS genome ids are rejected before joining `<id>.tsv`.
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../secret",
+            "a/b",
+            "a\\b",
+            "C:evil",
+            "g0:ads",
+            "g0\0x",
+        ] {
+            assert!(validate_program_genome_id(bad).is_err(), "accepted {bad:?}");
+        }
+        assert!(validate_program_genome_id("g0").is_ok());
+
+        // Legacy 5-arm output carries none of the new optional keys.
+        let legacy_out = dir.path().join("legacy5");
+        let legacy_arms = [
+            micplan::Arm::Released,
+            micplan::Arm::Ordered,
+            micplan::Arm::GroupedHoldout,
+            micplan::Arm::CensoredScreen,
+            micplan::Arm::Aft,
+        ];
+        let legacy_paths = mic_plan_species(
+            &layout,
+            "fixture",
+            &[],
+            false,
+            &cfg,
+            &legacy_arms,
+            &legacy_out,
+        )
+        .unwrap();
+        let legacy_text = std::fs::read_to_string(&legacy_paths[0]).unwrap();
+        for key in [
+            "aft_amr",
+            "linear_aft_amr",
+            "amr_plus_k31_resid",
+            "program_inputs",
+        ] {
+            assert!(!legacy_text.contains(key), "unexpected legacy key {key}");
+        }
+
+        // Reject AMR arms without --exp-mic-program-tables.
+        let no_prog_out = dir.path().join("no_prog");
+        let err = mic_plan_species_with_options(
+            &layout,
+            "fixture",
+            &[],
+            false,
+            &cfg,
+            &[micplan::Arm::AftAmr],
+            &no_prog_out,
+            None,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("--exp-mic-program-tables"));
+        assert!(!no_prog_out.exists());
+
+        // Build AMRFinderPlus tables: header-only TSV for explicit absence,
+        // Type AMR rows with synthetic symbols for carriers.
+        let header = "Protein id\tContig id\tStart\tStop\tStrand\tElement symbol\tElement name\tScope\tType\tSubtype\tClass\tSubclass\tMethod\tTarget length\tReference sequence length\t% Coverage of reference\t% Identity to reference\tAlignment length\tClosest reference accession\tClosest reference name\tHMM accession\tHMM description";
+        let amr_row = |sym: &str, kind: &str, class: &str, sub: &str| {
+            format!(
+                "NA\tcontig1\t1\t90\t+\t{sym}\tsynthetic\tcore\t{kind}\t{kind}\t{class}\t{sub}\tEXACTX\t30\t30\t100.00\t100.00\t30\tNA\tsynthetic\tNA\tNA"
+            )
+        };
+        let tables_dir = dir.path().join("amr_tables");
+        std::fs::create_dir_all(&tables_dir).unwrap();
+        for i in 0..150 {
+            let mut body = String::from(header);
+            body.push('\n');
+            if i % 3 == 0 {
+                body.push_str(&amr_row("xg-001", "AMR", "BETA-LACTAM", "CARBAPENEM"));
+                body.push('\n');
+            }
+            if i % 5 == 0 {
+                body.push_str(&amr_row("xg-002_v1", "AMR", "BETA-LACTAM", "CARBAPENEM"));
+                body.push('\n');
+            }
+            if i % 4 == 0 {
+                body.push_str(&amr_row("xg-003", "VIRULENCE", "VIRULENCE", "VIRULENCE"));
+                body.push('\n');
+            }
+            // Genomes not matching any branch get header-only TSV (explicit absence).
+            std::fs::write(tables_dir.join(format!("g{i}.tsv")), body).unwrap();
+        }
+
+        // Missing a single cohort table must fail closed without writing output.
+        std::fs::remove_file(tables_dir.join("g149.tsv")).unwrap();
+        let prog_cfg = MicProgramConfig {
+            tables: tables_dir.clone(),
+            column: crate::input_arms::Column::Symbol,
+            rows: crate::input_arms::Rows::Amr,
+            catalog_version: Some("4.2.7/2026-08-07.1".into()),
+        };
+        let missing_out = dir.path().join("missing_out");
+        let err = mic_plan_species_with_options(
+            &layout,
+            "fixture",
+            &[],
+            false,
+            &cfg,
+            &[micplan::Arm::AftAmr],
+            &missing_out,
+            Some(&prog_cfg),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("have no program table"),
+            "{err:#}"
+        );
+        // The output directory is made before the loop, as without program
+        // tables, so the refused run leaves it empty: no result is written.
+        assert_eq!(std::fs::read_dir(&missing_out).unwrap().count(), 0);
+
+        // Restore g149.tsv as header-only (explicit absence) and run all 3 AMR arms.
+        std::fs::write(tables_dir.join("g149.tsv"), format!("{header}\n")).unwrap();
+        let amr_arms = [
+            micplan::Arm::Aft,
+            micplan::Arm::AftAmr,
+            micplan::Arm::LinearAftAmr,
+            micplan::Arm::AmrPlusK31Resid,
+        ];
+        let out_a = dir.path().join("amr_a");
+        let written_a = mic_plan_species_with_options(
+            &layout,
+            "fixture",
+            &[],
+            false,
+            &cfg,
+            &amr_arms,
+            &out_a,
+            Some(&prog_cfg),
+        )
+        .unwrap();
+        let text_a = std::fs::read_to_string(&written_a[0]).unwrap();
+        let doc_a: serde_json::Value = serde_json::from_str(&text_a).unwrap();
+        assert_eq!(
+            doc_a["arms"],
+            serde_json::json!(["aft", "aft-amr", "linear-aft-amr", "amr-plus-k31-resid"])
+        );
+        // Zero genome IDs and zero gene/element symbols in output JSON.
+        assert!((0..150).all(|i| !text_a.contains(&format!("\"g{i}\""))));
+        // Made-up element names (`xg-` and 3 digits, `_v1` a made-up variant).
+        for sym in ["xg-001", "xg-002_v1", "xg-003"] {
+            assert!(!text_a.contains(sym), "leaked element symbol {sym}");
+        }
+        let pi = &doc_a["program_inputs"];
+        assert_eq!(pi["column"], "symbol");
+        assert_eq!(pi["rows"], "amr");
+        assert_eq!(pi["tables_read"], 150);
+        assert_eq!(pi["program_names_seen"], 2);
+        assert_eq!(pi["program_rows"], 2);
+        // The version text is written as its SHA-256 alone, never as typed.
+        assert!(pi.get("catalog_version").is_none());
+        let version_sha = pi["catalog_version_sha256"].as_str().unwrap();
+        assert_eq!(version_sha.len(), 64);
+        assert!(version_sha.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(
+            !text_a.contains("4.2.7"),
+            "the version text reached the result"
+        );
+        let sha_a = pi["tables_sha256"].as_str().unwrap().to_string();
+        assert_eq!(sha_a.len(), 64);
+
+        for fold in doc_a["folds"].as_array().unwrap() {
+            assert!(fold["aft_amr"]["sigma"].is_f64());
+            assert!(fold["aft_amr"]["val_nll"].is_f64());
+            assert!(fold["linear_aft_amr"]["lambda"].is_f64());
+            assert!(fold["linear_aft_amr"]["features_used"].is_u64());
+            assert_eq!(fold["amr_plus_k31_resid"]["base_arm"], "aft-amr");
+            assert!(fold["amr_plus_k31_resid"]["base_val_nll"].is_f64());
+            assert!(fold["amr_plus_k31_resid"]["val_nll"].is_f64());
+        }
+        for row in doc_a["tested"].as_array().unwrap() {
+            assert!(row["aft"].is_f64());
+            assert!(row["aft_amr"].is_f64());
+            assert!(row["linear_aft_amr"].is_f64());
+            assert!(row["amr_plus_k31_resid"].is_f64());
+        }
+
+        // Changing a single raw byte in one table changes tables_sha256.
+        std::fs::write(tables_dir.join("g149.tsv"), format!("{header}\n\n")).unwrap();
+        let out_b = dir.path().join("amr_b");
+        let written_b = mic_plan_species_with_options(
+            &layout,
+            "fixture",
+            &[],
+            false,
+            &cfg,
+            &[micplan::Arm::AftAmr],
+            &out_b,
+            Some(&prog_cfg),
+        )
+        .unwrap();
+        let doc_b: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&written_b[0]).unwrap()).unwrap();
+        let sha_b = doc_b["program_inputs"]["tables_sha256"].as_str().unwrap();
+        assert_ne!(sha_a, sha_b);
+
+        // Fold-file route also works with program tables and rejects empty catalog_version.
+        let folds: Vec<Vec<usize>> = (0..5)
+            .map(|f| (0..150).filter(|i| i % 5 == f).collect())
+            .collect();
+        let fpath = dir.path().join("folds.json");
+        std::fs::write(&fpath, fold_file_text(&folds, &[], &[])).unwrap();
+        let ff_out = dir.path().join("ff_amr");
+        let ff_path = mic_plan_fold_file_with_options(
+            &layout,
+            "fixture",
+            &fpath,
+            &ff_out,
+            false,
+            &cfg,
+            &amr_arms,
+            None,
+            Some(&prog_cfg),
+        )
+        .unwrap();
+        let ff_doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ff_path).unwrap()).unwrap();
+        assert_eq!(ff_doc["program_inputs"]["tables_sha256"], sha_b);
+
+        // Reject --exp-mic-program-tables when no AMR arm is requested.
+        let non_amr_out = dir.path().join("non_amr_with_prog");
+        let err = mic_plan_species_with_options(
+            &layout,
+            "fixture",
+            &[],
+            false,
+            &cfg,
+            &[micplan::Arm::Released, micplan::Arm::Aft],
+            &non_amr_out,
+            Some(&prog_cfg),
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("requires at least one AMR arm"),
+            "{err:#}"
+        );
+        assert!(!non_amr_out.exists());
+
+        let bad_ver = MicProgramConfig {
+            catalog_version: Some("   ".into()),
+            ..prog_cfg
+        };
+        assert!(
+            mic_plan_species_with_options(
+                &layout,
+                "fixture",
+                &[],
+                false,
+                &cfg,
+                &[micplan::Arm::AftAmr],
+                &dir.path().join("bad_ver"),
+                Some(&bad_ver),
+            )
+            .is_err()
+        );
     }
 }

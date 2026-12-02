@@ -5,7 +5,7 @@
 //! The released model's MIC regression (`eval::evaluate_mic`) draws its own
 //! stratified folds over the genomes with an MIC, so a copy or a relative of
 //! a test genome may train its fold. Here the folds come from a plan: the
-//! lineage split `grm learn --seed` draws, or a fold file. Five arms can be
+//! lineage split `grm learn --seed` draws, or a fold file. Eight arms can be
 //! fitted on it, and a median baseline is always computed:
 //!
 //! - `released`: `evaluate_mic`'s computation, fold for fold, on the plan's
@@ -27,6 +27,19 @@
 //!   `screen_mic_censored`, fitting `Objective::AftInterval` on rounded integer
 //!   log2 dilution bins with `sigma` tuned in `{0.5, 1.0, 1.5}` on `val` by
 //!   validation interval NLL.
+//! - `aft-amr`: same grouped holdout, split-before-screening,
+//!   `screen_mic_censored`, and `Objective::AftInterval` tuning as `aft`, on
+//!   AMRFinderPlus program features (`--exp-mic-program-tables`).
+//! - `linear-aft-amr`: additive L2-regularized Logistic-AFT linear model
+//!   (`learn::mic_aft_linear`) on AMRFinderPlus program features, grid-tuning
+//!   `(sigma, lambda)` strictly on grouped `val` by validation interval NLL.
+//! - `amr-plus-k31-resid`: two-stage residual hybrid — frozen Stage-1
+//!   `aft-amr` margin and `sigma` plus Stage-2 K31 residual GBT screened on
+//!   `fit_m` by `gbt::screen_aft_residuals` and early-stopped from 0 trees via
+//!   `gbt::fit_with_init_margin` (bit-for-bit identical to `aft-amr` when 0
+//!   residual trees are kept). The screen reads `fit_m` alone, but against the
+//!   Stage-1 margin whose `sigma` and tree count `val` picked, so `val` labels
+//!   reach the K31 feature pick through Stage 1. No test genome reaches it.
 //! - `median`: the lower median of the training genomes' exact MICs, the
 //!   constant a model has to beat.
 //!
@@ -37,6 +50,7 @@
 
 use super::eval::{EvalConfig, Role, draw_seed};
 use super::gbt::{self, GbtParams, Objective};
+use super::mic_aft_linear::{self, AFT_LINEAR_LAMBDAS};
 use super::{
     CensoredScreenStats, fold_masks, holdout, screen, screen_mic_censored, screen_regression,
     training_candidates, training_folds, tuning_holdout,
@@ -71,6 +85,16 @@ pub enum Arm {
     GroupedHoldout,
     CensoredScreen,
     Aft,
+    AftAmr,
+    LinearAftAmr,
+    AmrPlusK31Resid,
+}
+
+impl Arm {
+    /// Whether this arm requires per-genome AMRFinderPlus program tables.
+    pub fn requires_program_tables(self) -> bool {
+        matches!(self, Arm::AftAmr | Arm::LinearAftAmr | Arm::AmrPlusK31Resid)
+    }
 }
 
 /// Grouping context for the grouped inner holdout of `grouped-holdout`,
@@ -124,6 +148,50 @@ pub struct AftFold {
     pub screen: CensoredScreenStats,
 }
 
+/// One fold's summary for `aft-amr` (interval-censored Logistic-AFT GBT on
+/// AMRFinderPlus program features).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct AftAmrFold {
+    pub trees: usize,
+    pub candidates: usize,
+    pub sigma: f64,
+    pub val_nll: f64,
+    pub test_nll: f64,
+    pub holdout: HoldoutInfo,
+    pub screen: CensoredScreenStats,
+}
+
+/// One fold's summary for `linear-aft-amr` (additive L2 Logistic-AFT linear
+/// model on AMRFinderPlus program features).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct LinearAftAmrFold {
+    pub candidates: usize,
+    pub features_used: usize,
+    pub sigma: f64,
+    pub lambda: f64,
+    pub iterations: usize,
+    pub val_nll: f64,
+    pub test_nll: f64,
+    pub holdout: HoldoutInfo,
+}
+
+/// One fold's summary for `amr-plus-k31-resid` (two-stage residual hybrid:
+/// frozen Stage-1 `aft-amr` margin plus Stage-2 K31 residual GBT).
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ResidualAftFold {
+    pub base_arm: String,
+    pub base_trees: usize,
+    pub residual_trees: usize,
+    pub base_candidates: usize,
+    pub k31_candidates: usize,
+    pub sigma: f64,
+    pub base_val_nll: f64,
+    pub val_nll: f64,
+    pub test_nll: f64,
+    pub holdout: HoldoutInfo,
+    pub base_screen: CensoredScreenStats,
+}
+
 /// One fold of a plan as the MIC arms see it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct FoldFit {
@@ -147,6 +215,12 @@ pub struct FoldFit {
     pub censored_screen: Option<CensoredScreenFold>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aft: Option<AftFold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aft_amr: Option<AftAmrFold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_aft_amr: Option<LinearAftAmrFold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amr_plus_k31_resid: Option<ResidualAftFold>,
 }
 
 /// The ordered model in one fold.
@@ -191,6 +265,15 @@ pub struct TestedMic {
     /// The interval-censored Logistic-AFT arm's predicted log2 MIC.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aft: Option<f64>,
+    /// The AMRFinderPlus-backed interval-censored Logistic-AFT GBT prediction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aft_amr: Option<f64>,
+    /// The AMRFinderPlus-backed additive L2 Logistic-AFT linear prediction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_aft_amr: Option<f64>,
+    /// The two-stage `aft-amr` + K31 residual AFT hybrid prediction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amr_plus_k31_resid: Option<f64>,
 }
 
 /// The arms on one plan. Per-sample vectors are in sample order; None for a
@@ -206,6 +289,9 @@ pub struct PlanFit {
     pub grouped_holdout_unavailable: Option<String>,
     pub censored_screen_unavailable: Option<String>,
     pub aft_unavailable: Option<String>,
+    pub aft_amr_unavailable: Option<String>,
+    pub linear_aft_amr_unavailable: Option<String>,
+    pub amr_plus_k31_resid_unavailable: Option<String>,
     /// Genomes with an MIC that the plan tests or trains, and exact ones.
     pub n_mic: usize,
     pub n_exact: usize,
@@ -217,6 +303,9 @@ pub struct PlanFit {
     pub grouped_holdout: Vec<Option<f64>>,
     pub censored_screen: Vec<Option<f64>>,
     pub aft: Vec<Option<f64>>,
+    pub aft_amr: Vec<Option<f64>>,
+    pub linear_aft_amr: Vec<Option<f64>>,
+    pub amr_plus_k31_resid: Vec<Option<f64>>,
 }
 
 impl PlanFit {
@@ -236,6 +325,9 @@ impl PlanFit {
                     grouped_holdout: self.grouped_holdout[i],
                     censored_screen: self.censored_screen[i],
                     aft: self.aft[i],
+                    aft_amr: self.aft_amr[i],
+                    linear_aft_amr: self.linear_aft_amr[i],
+                    amr_plus_k31_resid: self.amr_plus_k31_resid[i],
                 })
             })
             .collect()
@@ -289,6 +381,9 @@ pub fn refused(why: String, arms: &[Arm], mic: &[Option<Mic>], roles: &[Role]) -
         grouped_holdout_unavailable: None,
         censored_screen_unavailable: None,
         aft_unavailable: None,
+        aft_amr_unavailable: None,
+        linear_aft_amr_unavailable: None,
+        amr_plus_k31_resid_unavailable: None,
         n_mic: (0..n).filter(used).count(),
         n_exact: (0..n)
             .filter(used)
@@ -302,6 +397,9 @@ pub fn refused(why: String, arms: &[Arm], mic: &[Option<Mic>], roles: &[Role]) -
         grouped_holdout: vec![None; n],
         censored_screen: vec![None; n],
         aft: vec![None; n],
+        aft_amr: vec![None; n],
+        linear_aft_amr: vec![None; n],
+        amr_plus_k31_resid: vec![None; n],
     }
 }
 
@@ -570,12 +668,34 @@ fn mean_interval_nll(
 
 struct FoldCtx<'a> {
     x: &'a BitMatrix,
+    program_x: Option<&'a BitMatrix>,
     y: &'a Bits,
     value: &'a [f64],
     censor: &'a [Censor],
     min_support: u32,
     cfg: &'a EvalConfig,
     grouping: Option<&'a HoldoutGrouping<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct GroupedWant {
+    grouped_holdout: bool,
+    censored_screen: bool,
+    aft: bool,
+    aft_amr: bool,
+    linear_aft_amr: bool,
+    amr_plus_k31_resid: bool,
+}
+
+impl GroupedWant {
+    fn any(self) -> bool {
+        self.grouped_holdout
+            || self.censored_screen
+            || self.aft
+            || self.aft_amr
+            || self.linear_aft_amr
+            || self.amr_plus_k31_resid
+    }
 }
 
 impl FoldCtx<'_> {
@@ -602,11 +722,10 @@ impl FoldCtx<'_> {
         test: &Bits,
         f: usize,
         p: &GbtParams,
-        want: (bool, bool, bool),
+        want: GroupedWant,
         fold: &mut FoldFit,
         out: &mut PlanFit,
     ) {
-        let (want_g, want_c, want_a) = want;
         let (fit_m, val, holdout_info) = match mic_grouped_holdout(
             train,
             self.y,
@@ -617,86 +736,283 @@ impl FoldCtx<'_> {
             Ok(split) => split,
             Err(why) => {
                 let msg = format!("fold {f}: {why}");
-                if want_g {
+                if want.grouped_holdout {
                     out.grouped_holdout_unavailable = Some(msg.clone());
                 }
-                if want_c {
+                if want.censored_screen {
                     out.censored_screen_unavailable = Some(msg.clone());
                 }
-                if want_a {
-                    out.aft_unavailable = Some(msg);
+                if want.aft {
+                    out.aft_unavailable = Some(msg.clone());
+                }
+                if want.aft_amr {
+                    out.aft_amr_unavailable = Some(msg.clone());
+                }
+                if want.linear_aft_amr {
+                    out.linear_aft_amr_unavailable = Some(msg.clone());
+                }
+                if want.amr_plus_k31_resid {
+                    out.amr_plus_k31_resid_unavailable = Some(msg);
                 }
                 return;
             }
         };
+        let min_comp = (2 * self.min_support as usize).max(2);
         // Split BEFORE screening: candidates and feature screening read strictly `fit_m`.
-        let (fit_cx, _) = training_candidates(self.x, &fit_m, self.min_support);
-        if want_g {
-            let feats = screen_regression(&fit_cx, self.value, &fit_m, self.cfg.screened_features);
-            let (trees, pred) = self.fit_censored(&fit_cx, &fit_m, &val, &feats, p);
+        let fit_cx =
+            (want.grouped_holdout || want.censored_screen || want.aft || want.amr_plus_k31_resid)
+                .then(|| training_candidates(self.x, &fit_m, self.min_support).0);
+        if want.grouped_holdout {
+            let cx = fit_cx.as_ref().unwrap();
+            let feats = screen_regression(cx, self.value, &fit_m, self.cfg.screened_features);
+            let (trees, pred) = self.fit_censored(cx, &fit_m, &val, &feats, p);
             fold.grouped_holdout = Some(GroupedFold {
                 trees,
-                candidates: fit_cx.rows,
+                candidates: cx.rows,
                 holdout: holdout_info.clone(),
             });
             test.iter_ones()
                 .for_each(|i| out.grouped_holdout[i] = Some(pred[i]));
         }
-        if !(want_c || want_a) {
+        if want.censored_screen || want.aft {
+            let cx = fit_cx.as_ref().unwrap();
+            let (feats, screen_stats) = screen_mic_censored(
+                cx,
+                self.value,
+                self.censor,
+                &fit_m,
+                self.cfg.screened_features,
+                min_comp,
+            );
+            if want.censored_screen {
+                let (trees, pred) = self.fit_censored(cx, &fit_m, &val, &feats, p);
+                fold.censored_screen = Some(CensoredScreenFold {
+                    trees,
+                    candidates: cx.rows,
+                    holdout: holdout_info.clone(),
+                    screen: screen_stats.clone(),
+                });
+                test.iter_ones()
+                    .for_each(|i| out.censored_screen[i] = Some(pred[i]));
+            }
+            if want.aft {
+                let mut best: Option<(f64, f64, usize, Vec<f64>)> = None;
+                for &sigma in &AFT_SIGMAS {
+                    let obj = Objective::AftInterval {
+                        value: self.value,
+                        censor: self.censor,
+                        sigma,
+                    };
+                    let m = gbt::fit(cx, &obj, &fit_m, &val, &feats, p);
+                    let pred = m.margin(cx);
+                    let val_nll = mean_interval_nll(&pred, self.value, self.censor, &val, sigma);
+                    if val_nll.is_finite() && best.as_ref().is_none_or(|b| val_nll < b.1) {
+                        best = Some((sigma, val_nll, m.trees.len(), pred));
+                    }
+                }
+                match best {
+                    Some((sigma, val_nll, trees, pred)) => {
+                        let test_nll =
+                            mean_interval_nll(&pred, self.value, self.censor, test, sigma);
+                        fold.aft = Some(AftFold {
+                            trees,
+                            candidates: cx.rows,
+                            sigma,
+                            val_nll,
+                            test_nll,
+                            holdout: holdout_info.clone(),
+                            screen: screen_stats,
+                        });
+                        test.iter_ones().for_each(|i| out.aft[i] = Some(pred[i]));
+                    }
+                    None => {
+                        out.aft_unavailable = Some(format!(
+                            "fold {f}'s AFT fits produced no finite validation NLL"
+                        ));
+                    }
+                }
+            }
+        }
+        if !(want.aft_amr || want.linear_aft_amr || want.amr_plus_k31_resid) {
             return;
         }
-        let min_comp = (2 * self.min_support as usize).max(2);
-        let (feats, screen_stats) = screen_mic_censored(
-            &fit_cx,
-            self.value,
-            self.censor,
-            &fit_m,
-            self.cfg.screened_features,
-            min_comp,
-        );
-        if want_c {
-            let (trees, pred) = self.fit_censored(&fit_cx, &fit_m, &val, &feats, p);
-            fold.censored_screen = Some(CensoredScreenFold {
-                trees,
-                candidates: fit_cx.rows,
-                holdout: holdout_info.clone(),
-                screen: screen_stats.clone(),
-            });
-            test.iter_ones()
-                .for_each(|i| out.censored_screen[i] = Some(pred[i]));
-        }
-        if want_a {
-            let mut best: Option<(f64, f64, usize, Vec<f64>)> = None;
+        let Some(program_x) = self.program_x else {
+            return;
+        };
+        let (amr_cx, _) = training_candidates(program_x, &fit_m, self.min_support);
+        let need_amr_screen = want.aft_amr
+            || want.amr_plus_k31_resid
+            || (want.linear_aft_amr && amr_cx.rows > self.cfg.screened_features);
+        let amr_screen = need_amr_screen.then(|| {
+            screen_mic_censored(
+                &amr_cx,
+                self.value,
+                self.censor,
+                &fit_m,
+                self.cfg.screened_features,
+                min_comp,
+            )
+        });
+        if want.aft_amr || want.amr_plus_k31_resid {
+            let (amr_feats, amr_screen_stats) = amr_screen.as_ref().unwrap();
+            let mut best_amr: Option<(f64, f64, usize, Vec<f64>)> = None;
             for &sigma in &AFT_SIGMAS {
                 let obj = Objective::AftInterval {
                     value: self.value,
                     censor: self.censor,
                     sigma,
                 };
-                let m = gbt::fit(&fit_cx, &obj, &fit_m, &val, &feats, p);
-                let pred = m.margin(&fit_cx);
+                let m = gbt::fit(&amr_cx, &obj, &fit_m, &val, amr_feats, p);
+                let pred = m.margin(&amr_cx);
                 let val_nll = mean_interval_nll(&pred, self.value, self.censor, &val, sigma);
-                if val_nll.is_finite() && best.as_ref().is_none_or(|b| val_nll < b.1) {
-                    best = Some((sigma, val_nll, m.trees.len(), pred));
+                if val_nll.is_finite() && best_amr.as_ref().is_none_or(|b| val_nll < b.1) {
+                    best_amr = Some((sigma, val_nll, m.trees.len(), pred));
                 }
             }
-            match best {
-                Some((sigma, val_nll, trees, pred)) => {
-                    let test_nll = mean_interval_nll(&pred, self.value, self.censor, test, sigma);
-                    fold.aft = Some(AftFold {
-                        trees,
-                        candidates: fit_cx.rows,
+            if want.aft_amr {
+                match &best_amr {
+                    Some((sigma, val_nll, trees, pred)) => {
+                        let test_nll =
+                            mean_interval_nll(pred, self.value, self.censor, test, *sigma);
+                        fold.aft_amr = Some(AftAmrFold {
+                            trees: *trees,
+                            candidates: amr_cx.rows,
+                            sigma: *sigma,
+                            val_nll: *val_nll,
+                            test_nll,
+                            holdout: holdout_info.clone(),
+                            screen: amr_screen_stats.clone(),
+                        });
+                        test.iter_ones()
+                            .for_each(|i| out.aft_amr[i] = Some(pred[i]));
+                    }
+                    None => {
+                        out.aft_amr_unavailable = Some(format!(
+                            "fold {f}'s AFT-AMR fits produced no finite validation NLL"
+                        ));
+                    }
+                }
+            }
+            if want.amr_plus_k31_resid {
+                match best_amr {
+                    Some((base_sigma, base_val_nll, base_trees, base_margin)) => {
+                        // Freeze Stage-1 `base_margin` and `base_sigma` before touching K31.
+                        let k31_cx = fit_cx.as_ref().unwrap();
+                        let k31_feats = gbt::screen_aft_residuals(
+                            k31_cx,
+                            self.value,
+                            self.censor,
+                            &base_margin,
+                            base_sigma,
+                            &fit_m,
+                            p.lambda,
+                            p.min_child_weight,
+                            self.cfg.screened_features,
+                        );
+                        let resid_params = GbtParams {
+                            seed: p.seed.wrapping_add(1_000_003),
+                            ..*p
+                        };
+                        let resid_obj = Objective::AftInterval {
+                            value: self.value,
+                            censor: self.censor,
+                            sigma: base_sigma,
+                        };
+                        let m_resid = gbt::fit_with_init_margin(
+                            k31_cx,
+                            &resid_obj,
+                            &fit_m,
+                            &val,
+                            &k31_feats,
+                            &resid_params,
+                            &base_margin,
+                        );
+                        let pred = m_resid.margin_from(k31_cx, &base_margin);
+                        let val_nll =
+                            mean_interval_nll(&pred, self.value, self.censor, &val, base_sigma);
+                        if val_nll.is_finite() {
+                            let test_nll =
+                                mean_interval_nll(&pred, self.value, self.censor, test, base_sigma);
+                            fold.amr_plus_k31_resid = Some(ResidualAftFold {
+                                base_arm: "aft-amr".to_string(),
+                                base_trees,
+                                residual_trees: m_resid.trees.len(),
+                                base_candidates: amr_cx.rows,
+                                k31_candidates: k31_cx.rows,
+                                sigma: base_sigma,
+                                base_val_nll,
+                                val_nll,
+                                test_nll,
+                                holdout: holdout_info.clone(),
+                                base_screen: amr_screen_stats.clone(),
+                            });
+                            test.iter_ones()
+                                .for_each(|i| out.amr_plus_k31_resid[i] = Some(pred[i]));
+                        } else {
+                            out.amr_plus_k31_resid_unavailable = Some(format!(
+                                "fold {f}'s residual AFT fit produced non-finite validation NLL"
+                            ));
+                        }
+                    }
+                    None => {
+                        out.amr_plus_k31_resid_unavailable = Some(format!(
+                            "fold {f}'s Stage-1 AFT-AMR fits produced no finite validation NLL"
+                        ));
+                    }
+                }
+            }
+        }
+        if want.linear_aft_amr {
+            let lin_feats: Vec<u32> = if amr_cx.rows > self.cfg.screened_features {
+                amr_screen.as_ref().unwrap().0.clone()
+            } else {
+                (0..amr_cx.rows as u32).collect()
+            };
+            let mut best_lin: Option<(f64, f64, f64, usize, usize, Vec<f64>)> = None;
+            for &sigma in &AFT_SIGMAS {
+                for &lambda in &AFT_LINEAR_LAMBDAS {
+                    let model = mic_aft_linear::fit_linear_aft(
+                        &amr_cx,
+                        self.value,
+                        self.censor,
+                        &fit_m,
+                        &lin_feats,
                         sigma,
+                        lambda,
+                    );
+                    let pred = model.predict(&amr_cx);
+                    let val_nll = mean_interval_nll(&pred, self.value, self.censor, &val, sigma);
+                    if val_nll.is_finite() && best_lin.as_ref().is_none_or(|b| val_nll < b.2) {
+                        best_lin = Some((
+                            sigma,
+                            lambda,
+                            val_nll,
+                            model.features.len(),
+                            model.iterations,
+                            pred,
+                        ));
+                    }
+                }
+            }
+            match best_lin {
+                Some((sigma, lambda, val_nll, features_used, iterations, pred)) => {
+                    let test_nll = mean_interval_nll(&pred, self.value, self.censor, test, sigma);
+                    fold.linear_aft_amr = Some(LinearAftAmrFold {
+                        candidates: amr_cx.rows,
+                        features_used,
+                        sigma,
+                        lambda,
+                        iterations,
                         val_nll,
                         test_nll,
                         holdout: holdout_info,
-                        screen: screen_stats,
                     });
-                    test.iter_ones().for_each(|i| out.aft[i] = Some(pred[i]));
+                    test.iter_ones()
+                        .for_each(|i| out.linear_aft_amr[i] = Some(pred[i]));
                 }
                 None => {
-                    out.aft_unavailable = Some(format!(
-                        "fold {f}'s AFT fits produced no finite validation NLL"
+                    out.linear_aft_amr_unavailable = Some(format!(
+                        "fold {f}'s linear AFT-AMR fits produced no finite validation NLL"
                     ));
                 }
             }
@@ -733,10 +1049,42 @@ pub fn fit_plan_with_groups(
     arms: &[Arm],
     grouping: Option<&HoldoutGrouping<'_>>,
 ) -> PlanFit {
+    fit_plan_with_programs(
+        x,
+        y,
+        mic,
+        roles,
+        folds,
+        min_support,
+        cfg,
+        arms,
+        grouping,
+        None,
+    )
+}
+
+/// `fit_plan_with_groups` with an optional AMRFinderPlus binary feature matrix
+/// `program_x` for `aft-amr`, `linear-aft-amr`, and `amr-plus-k31-resid`.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_plan_with_programs(
+    x: &BitMatrix,
+    y: &Bits,
+    mic: &[Option<Mic>],
+    roles: &[Role],
+    folds: usize,
+    min_support: u32,
+    cfg: &EvalConfig,
+    arms: &[Arm],
+    grouping: Option<&HoldoutGrouping<'_>>,
+    program_x: Option<&BitMatrix>,
+) -> PlanFit {
     let n = x.cols;
     assert_eq!(y.len(), n);
     assert_eq!(mic.len(), n);
     assert_eq!(roles.len(), n);
+    if let Some(px) = program_x {
+        assert_eq!(px.cols, n);
+    }
     if let Some(g) = grouping {
         assert_eq!(g.primary.len(), n);
         if let Some(lin) = g.lineages {
@@ -760,6 +1108,9 @@ pub fn fit_plan_with_groups(
         grouped_holdout_unavailable: None,
         censored_screen_unavailable: None,
         aft_unavailable: None,
+        aft_amr_unavailable: None,
+        linear_aft_amr_unavailable: None,
+        amr_plus_k31_resid_unavailable: None,
         n_mic,
         n_exact,
         folds: Vec::new(),
@@ -770,12 +1121,31 @@ pub fn fit_plan_with_groups(
         grouped_holdout: vec![None; n],
         censored_screen: vec![None; n],
         aft: vec![None; n],
+        aft_amr: vec![None; n],
+        linear_aft_amr: vec![None; n],
+        amr_plus_k31_resid: vec![None; n],
     };
     if n_mic < MIN_MIC || n_exact < MIN_EXACT {
         out.unavailable = Some(format!(
             "{n_mic} genomes with an MIC and {n_exact} exact, under the gate of {MIN_MIC} and {MIN_EXACT}"
         ));
         return out;
+    }
+    if program_x.is_none() {
+        let msg =
+            "AMRFinderPlus program matrix was not provided (--exp-mic-program-tables)".to_string();
+        for (arm, slot) in [
+            (Arm::AftAmr, &mut out.aft_amr_unavailable),
+            (Arm::LinearAftAmr, &mut out.linear_aft_amr_unavailable),
+            (
+                Arm::AmrPlusK31Resid,
+                &mut out.amr_plus_k31_resid_unavailable,
+            ),
+        ] {
+            if arms.contains(&arm) {
+                *slot = Some(msg.clone());
+            }
+        }
     }
     let value: Vec<f64> = (0..n)
         .map(|i| mic[i].map_or(0.0, |v| v.log2 as f64))
@@ -785,6 +1155,7 @@ pub fn fit_plan_with_groups(
         .collect();
     let ctx = FoldCtx {
         x,
+        program_x,
         y,
         value: &value,
         censor: &censor,
@@ -859,6 +1230,12 @@ pub fn fit_plan_with_groups(
                 (Arm::GroupedHoldout, &mut out.grouped_holdout_unavailable),
                 (Arm::CensoredScreen, &mut out.censored_screen_unavailable),
                 (Arm::Aft, &mut out.aft_unavailable),
+                (Arm::AftAmr, &mut out.aft_amr_unavailable),
+                (Arm::LinearAftAmr, &mut out.linear_aft_amr_unavailable),
+                (
+                    Arm::AmrPlusK31Resid,
+                    &mut out.amr_plus_k31_resid_unavailable,
+                ),
             ] {
                 if arms.contains(&arm) {
                     slot.get_or_insert_with(|| why.clone());
@@ -900,12 +1277,19 @@ pub fn fit_plan_with_groups(
                 }
             }
         }
-        let want = (
-            arms.contains(&Arm::GroupedHoldout) && out.grouped_holdout_unavailable.is_none(),
-            arms.contains(&Arm::CensoredScreen) && out.censored_screen_unavailable.is_none(),
-            arms.contains(&Arm::Aft) && out.aft_unavailable.is_none(),
-        );
-        if want.0 || want.1 || want.2 {
+        let want = GroupedWant {
+            grouped_holdout: arms.contains(&Arm::GroupedHoldout)
+                && out.grouped_holdout_unavailable.is_none(),
+            censored_screen: arms.contains(&Arm::CensoredScreen)
+                && out.censored_screen_unavailable.is_none(),
+            aft: arms.contains(&Arm::Aft) && out.aft_unavailable.is_none(),
+            aft_amr: arms.contains(&Arm::AftAmr) && out.aft_amr_unavailable.is_none(),
+            linear_aft_amr: arms.contains(&Arm::LinearAftAmr)
+                && out.linear_aft_amr_unavailable.is_none(),
+            amr_plus_k31_resid: arms.contains(&Arm::AmrPlusK31Resid)
+                && out.amr_plus_k31_resid_unavailable.is_none(),
+        };
+        if want.any() {
             ctx.fit_grouped_arms(&train, &test, f, &gbt_params, want, &mut fold, &mut out);
         }
         out.folds.push(fold);
@@ -928,6 +1312,17 @@ pub fn fit_plan_with_groups(
             &mut out.censored_screen,
         ),
         (Arm::Aft, &mut out.aft_unavailable, &mut out.aft),
+        (Arm::AftAmr, &mut out.aft_amr_unavailable, &mut out.aft_amr),
+        (
+            Arm::LinearAftAmr,
+            &mut out.linear_aft_amr_unavailable,
+            &mut out.linear_aft_amr,
+        ),
+        (
+            Arm::AmrPlusK31Resid,
+            &mut out.amr_plus_k31_resid_unavailable,
+            &mut out.amr_plus_k31_resid,
+        ),
     ] {
         if arms.contains(&arm)
             && slot.is_none()
@@ -1895,5 +2290,484 @@ mod tests {
             "val_nll={} should reflect high-spread val, not noiseless fit_m",
             aft_sig.val_nll
         );
+    }
+
+    #[test]
+    fn amr_plus_k31_resid_exact_zero_tree_control_matches_aft_amr_bit_for_bit() {
+        // AMR features perfectly determine exact MIC; K31 features are pure
+        // independent noise. Stage 2 must keep 0 residual trees and reproduce
+        // aft-amr bit-for-bit before rounding.
+        let n = 240;
+        let mut rng = ChaCha8Rng::seed_from_u64(101);
+        let a0: Vec<bool> = (0..n).map(|_| rng.random_bool(0.45)).collect();
+        let a1: Vec<bool> = (0..n).map(|_| rng.random_bool(0.45)).collect();
+        let mut amr_x = BitMatrix::with_cols(n);
+        for r in [&a0, &a1] {
+            amr_x.push_row(Bits::from_indices(n, (0..n).filter(|&i| r[i])).words());
+        }
+        let mut k31_x = BitMatrix::with_cols(n);
+        for _ in 0..20 {
+            let bits: Vec<usize> = (0..n).filter(|_| rng.random_bool(0.4)).collect();
+            k31_x.push_row(Bits::from_indices(n, bits).words());
+        }
+        let mics: Vec<Option<Mic>> = (0..n)
+            .map(|i| {
+                let v = -2 + 3 * a0[i] as i32 + 2 * a1[i] as i32;
+                Some(mic(v, Censor::Exact))
+            })
+            .collect();
+        let y = Bits::from_indices(n, (0..n).filter(|&i| mics[i].unwrap().log2 > 0));
+        let groups: Vec<u32> = (0..n).map(|i| (i % 40) as u32).collect();
+        let cfg = EvalConfig {
+            seed: 42,
+            gbt: GbtParams {
+                rounds: 250,
+                max_depth: 2,
+                colsample: 1.0,
+                patience: 25,
+                ..Default::default()
+            },
+            screened_features: 12,
+            ..Default::default()
+        };
+        let roles = lineage_roles(&y, &groups, &cfg);
+        let grouping = HoldoutGrouping {
+            primary: &groups,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &[],
+        };
+        let arms = [
+            Arm::Aft,
+            Arm::AftAmr,
+            Arm::LinearAftAmr,
+            Arm::AmrPlusK31Resid,
+        ];
+        let fit = fit_plan_with_programs(
+            &k31_x,
+            &y,
+            &mics,
+            &roles,
+            5,
+            3,
+            &cfg,
+            &arms,
+            Some(&grouping),
+            Some(&amr_x),
+        );
+        assert_eq!(fit.aft_unavailable, None);
+        assert_eq!(fit.aft_amr_unavailable, None);
+        assert_eq!(fit.linear_aft_amr_unavailable, None);
+        assert_eq!(fit.amr_plus_k31_resid_unavailable, None);
+
+        for (f, fold) in fit.folds.iter().enumerate() {
+            let aft = fold.aft.as_ref().unwrap();
+            let amr = fold.aft_amr.as_ref().unwrap();
+            let lin = fold.linear_aft_amr.as_ref().unwrap();
+            let res = fold.amr_plus_k31_resid.as_ref().unwrap();
+            // All four arms share the exact same grouped holdout.
+            assert_eq!(amr.holdout, aft.holdout, "fold {f}");
+            assert_eq!(lin.holdout, aft.holdout, "fold {f}");
+            assert_eq!(res.holdout, aft.holdout, "fold {f}");
+            assert_eq!(res.base_arm, "aft-amr");
+            assert_eq!(res.base_trees, amr.trees);
+            assert_eq!(
+                res.residual_trees, 0,
+                "fold {f} grew spurious residual trees"
+            );
+            assert_eq!(res.sigma, amr.sigma);
+            assert_eq!(res.base_val_nll.to_bits(), amr.val_nll.to_bits());
+            assert_eq!(res.val_nll.to_bits(), amr.val_nll.to_bits());
+            assert_eq!(res.test_nll.to_bits(), amr.test_nll.to_bits());
+        }
+        // Every tested prediction matches aft-amr bit-for-bit before rounding.
+        for i in 0..n {
+            assert!(fit.fold_of[i].is_some());
+            assert_eq!(
+                fit.amr_plus_k31_resid[i].unwrap().to_bits(),
+                fit.aft_amr[i].unwrap().to_bits(),
+                "sample {i}"
+            );
+        }
+
+        // Running amr-plus-k31-resid without aft-amr produces the exact same predictions.
+        let resid_only = fit_plan_with_programs(
+            &k31_x,
+            &y,
+            &mics,
+            &roles,
+            5,
+            3,
+            &cfg,
+            &[Arm::AmrPlusK31Resid],
+            Some(&grouping),
+            Some(&amr_x),
+        );
+        for i in 0..n {
+            assert_eq!(
+                resid_only.amr_plus_k31_resid[i].unwrap().to_bits(),
+                fit.amr_plus_k31_resid[i].unwrap().to_bits(),
+                "standalone resid sample {i}"
+            );
+        }
+
+        // Missing program matrix marks AMR arms unavailable cleanly.
+        let missing = fit_plan_with_programs(
+            &k31_x,
+            &y,
+            &mics,
+            &roles,
+            5,
+            3,
+            &cfg,
+            &[Arm::AftAmr, Arm::LinearAftAmr, Arm::AmrPlusK31Resid],
+            Some(&grouping),
+            None,
+        );
+        assert!(missing.aft_amr_unavailable.is_some());
+        assert!(missing.linear_aft_amr_unavailable.is_some());
+        assert!(missing.amr_plus_k31_resid_unavailable.is_some());
+        assert!(missing.aft_amr.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn amr_plus_k31_resid_recovers_k31_residual_signal_and_beats_aft_amr() {
+        // AMR explains primary shift (+2 on a0); K31 row 0 explains orthogonal
+        // residual shift (+3 on k0) absent from AMR.
+        let n = 240;
+        let mut rng = ChaCha8Rng::seed_from_u64(202);
+        let a0: Vec<bool> = (0..n).map(|_| rng.random_bool(0.45)).collect();
+        let a_noise: Vec<bool> = (0..n).map(|_| rng.random_bool(0.4)).collect();
+        let k0: Vec<bool> = (0..n).map(|_| rng.random_bool(0.45)).collect();
+        let mut amr_x = BitMatrix::with_cols(n);
+        for r in [&a0, &a_noise] {
+            amr_x.push_row(Bits::from_indices(n, (0..n).filter(|&i| r[i])).words());
+        }
+        let mut k31_x = BitMatrix::with_cols(n);
+        k31_x.push_row(Bits::from_indices(n, (0..n).filter(|&i| k0[i])).words());
+        for _ in 0..15 {
+            let bits: Vec<usize> = (0..n).filter(|_| rng.random_bool(0.4)).collect();
+            k31_x.push_row(Bits::from_indices(n, bits).words());
+        }
+        let mics: Vec<Option<Mic>> = (0..n)
+            .map(|i| {
+                let v = -2 + 2 * a0[i] as i32 + 3 * k0[i] as i32;
+                let m = if v <= -2 && i % 5 == 0 {
+                    mic(-2, Censor::AtMost)
+                } else if v >= 3 && i % 5 == 1 {
+                    mic(2, Censor::Above)
+                } else {
+                    mic(v, Censor::Exact)
+                };
+                Some(m)
+            })
+            .collect();
+        let y = Bits::from_indices(n, (0..n).filter(|&i| step(mics[i].unwrap()) > 0));
+        let groups: Vec<u32> = (0..n).map(|i| (i % 40) as u32).collect();
+        let cfg = EvalConfig {
+            seed: 42,
+            gbt: GbtParams {
+                rounds: 100,
+                max_depth: 2,
+                colsample: 1.0,
+                patience: 20,
+                ..Default::default()
+            },
+            screened_features: 12,
+            ..Default::default()
+        };
+        let roles = lineage_roles(&y, &groups, &cfg);
+        let grouping = HoldoutGrouping {
+            primary: &groups,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &[],
+        };
+        let fit = fit_plan_with_programs(
+            &k31_x,
+            &y,
+            &mics,
+            &roles,
+            5,
+            3,
+            &cfg,
+            &[Arm::AftAmr, Arm::LinearAftAmr, Arm::AmrPlusK31Resid],
+            Some(&grouping),
+            Some(&amr_x),
+        );
+        assert_eq!(fit.aft_amr_unavailable, None);
+        assert_eq!(fit.linear_aft_amr_unavailable, None);
+        assert_eq!(fit.amr_plus_k31_resid_unavailable, None);
+
+        for (f, fold) in fit.folds.iter().enumerate() {
+            let amr = fold.aft_amr.as_ref().unwrap();
+            let res = fold.amr_plus_k31_resid.as_ref().unwrap();
+            assert!(res.residual_trees > 0, "fold {f} kept no residual trees");
+            assert!(
+                res.val_nll < amr.val_nll - 0.2,
+                "fold {f}: res val_nll={} did not beat amr {}",
+                res.val_nll,
+                amr.val_nll
+            );
+            assert!(
+                res.test_nll < amr.test_nll - 0.2,
+                "fold {f}: res test_nll={} did not beat amr {}",
+                res.test_nll,
+                amr.test_nll
+            );
+        }
+    }
+
+    #[test]
+    fn amr_and_residual_arms_block_val_and_test_leakage() {
+        let n = 160;
+        let roles: Vec<Role> = (0..n)
+            .map(|i| if i < 50 { Role::Test(0) } else { Role::Train })
+            .collect();
+        let groups: Vec<u32> = (0..n).map(|i| (i / 10) as u32).collect();
+        let y = Bits::from_indices(n, (0..n).filter(|i| i % 2 == 0));
+        let grouping = HoldoutGrouping {
+            primary: &groups,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &[],
+        };
+        let train0 = Bits::from_indices(n, 50..n);
+        let mut cfg = config(42);
+        cfg.screened_features = 1;
+        let (fit_m, val, _) =
+            mic_grouped_holdout(&train0, &y, Some(&grouping), 0.15, cfg.seed).unwrap();
+        let fit_list: Vec<usize> = fit_m.iter_ones().collect();
+        let val_list: Vec<usize> = val.iter_ones().collect();
+        let m4 = (fit_list.len() / 4) * 4;
+        let v4 = (val_list.len() / 4) * 4;
+
+        // Build AMR matrix and K31 matrix with:
+        // - row 0: true fit_m signal
+        // - row 1: orthogonal on fit_m, correlated on val_mut
+        // - row 2: support 4 on fit_m (< min_support=5), boosted on val_mut
+        let mut a0 = Bits::zeros(n);
+        let mut a1 = Bits::zeros(n);
+        let mut a2_base = Bits::zeros(n);
+        let mut a2_mut = Bits::zeros(n);
+        let mut k0 = Bits::zeros(n);
+        let mut k1 = Bits::zeros(n);
+        let mut k2_base = Bits::zeros(n);
+        let mut k2_mut = Bits::zeros(n);
+        for i in 0..50 {
+            if i % 2 == 0 {
+                a0.insert(i);
+            }
+            if (i / 2) % 2 == 0 {
+                a1.insert(i);
+                k0.insert(i);
+            }
+            if (i / 4) % 2 == 0 {
+                k1.insert(i);
+            }
+        }
+        for (k, &i) in fit_list[..m4].iter().enumerate() {
+            if k % 2 == 0 {
+                a0.insert(i);
+            }
+            if (k / 2) % 2 == 0 {
+                a1.insert(i);
+                k0.insert(i);
+            }
+            if (k / 4) % 2 == 0 {
+                k1.insert(i);
+            }
+        }
+        for (k, &i) in val_list[..v4].iter().enumerate() {
+            if k % 2 == 0 {
+                a0.insert(i);
+            }
+            if (k / 2) % 2 == 0 {
+                a1.insert(i);
+                k0.insert(i);
+            }
+            if (k / 4) % 2 == 0 {
+                k1.insert(i);
+            }
+        }
+        for &i in &fit_list[..4] {
+            a2_base.insert(i);
+            a2_mut.insert(i);
+            k2_base.insert(i);
+            k2_mut.insert(i);
+        }
+        for &i in &val_list[..5] {
+            a2_mut.insert(i);
+            k2_mut.insert(i);
+        }
+
+        let make3 = |r0: &Bits, r1: &Bits, r2: &Bits| {
+            let mut m = BitMatrix::with_cols(n);
+            m.push_row(r0.words());
+            m.push_row(r1.words());
+            m.push_row(r2.words());
+            m
+        };
+        let amr_base = make3(&a0, &a1, &a2_base);
+        let amr_val_mut = make3(&a0, &a1, &a2_mut);
+        let k31_base = make3(&k0, &k1, &k2_base);
+        let k31_val_mut = make3(&k0, &k1, &k2_mut);
+
+        let mut mics_base = vec![Some(mic(0, Censor::Exact)); n];
+        for (i, slot) in mics_base.iter_mut().enumerate().take(50) {
+            *slot = Some(mic(
+                if a0.contains(i) { 2 } else { -2 } + if k0.contains(i) { 1 } else { 0 },
+                Censor::Exact,
+            ));
+        }
+        for &i in &fit_list[..m4] {
+            let v = if a0.contains(i) { 2 } else { -2 } + if k0.contains(i) { 1 } else { 0 };
+            mics_base[i] = Some(mic(v, Censor::Exact));
+        }
+        for &i in &val_list[..v4] {
+            let v = if a0.contains(i) { 2 } else { -2 } + if k0.contains(i) { 1 } else { 0 };
+            mics_base[i] = Some(mic(v, Censor::Exact));
+        }
+
+        // 1. Mutate outer test MICs and labels: must not affect fold 0 predictions or metadata.
+        let mut mics_test_mut = mics_base.clone();
+        let mut y_test_mut = y.clone();
+        for (i, slot) in mics_test_mut.iter_mut().enumerate().take(50) {
+            *slot = Some(mic(9, Censor::Above));
+            y_test_mut.insert(i);
+        }
+        let arms = [Arm::AftAmr, Arm::LinearAftAmr, Arm::AmrPlusK31Resid];
+        let base_fit = fit_plan_with_programs(
+            &k31_base,
+            &y,
+            &mics_base,
+            &roles,
+            1,
+            5,
+            &cfg,
+            &arms,
+            Some(&grouping),
+            Some(&amr_base),
+        );
+        let test_mut_fit = fit_plan_with_programs(
+            &k31_base,
+            &y_test_mut,
+            &mics_test_mut,
+            &roles,
+            1,
+            5,
+            &cfg,
+            &arms,
+            Some(&grouping),
+            Some(&amr_base),
+        );
+        for i in 0..50 {
+            assert_eq!(
+                base_fit.aft_amr[i].unwrap().to_bits(),
+                test_mut_fit.aft_amr[i].unwrap().to_bits()
+            );
+            assert_eq!(
+                base_fit.linear_aft_amr[i].unwrap().to_bits(),
+                test_mut_fit.linear_aft_amr[i].unwrap().to_bits()
+            );
+            assert_eq!(
+                base_fit.amr_plus_k31_resid[i].unwrap().to_bits(),
+                test_mut_fit.amr_plus_k31_resid[i].unwrap().to_bits()
+            );
+        }
+        assert_eq!(
+            base_fit.folds[0]
+                .aft_amr
+                .as_ref()
+                .unwrap()
+                .val_nll
+                .to_bits(),
+            test_mut_fit.folds[0]
+                .aft_amr
+                .as_ref()
+                .unwrap()
+                .val_nll
+                .to_bits()
+        );
+        assert_eq!(
+            base_fit.folds[0]
+                .linear_aft_amr
+                .as_ref()
+                .unwrap()
+                .val_nll
+                .to_bits(),
+            test_mut_fit.folds[0]
+                .linear_aft_amr
+                .as_ref()
+                .unwrap()
+                .val_nll
+                .to_bits()
+        );
+        assert_eq!(
+            base_fit.folds[0]
+                .amr_plus_k31_resid
+                .as_ref()
+                .unwrap()
+                .val_nll
+                .to_bits(),
+            test_mut_fit.folds[0]
+                .amr_plus_k31_resid
+                .as_ref()
+                .unwrap()
+                .val_nll
+                .to_bits()
+        );
+
+        // 2. Mutate val features (a2/k2 support boost in val only) and val MICs
+        // (strong val-only correlation on a1 while preserving gentle a0 signal):
+        // candidate counts and fit_m screening stats stay identical, and with
+        // screened_features = 1 both aft-amr and linear-aft-amr still select a0
+        // strictly from fit_m and separate test a0 carriers from non-carriers.
+        let mut mics_val_mut = mics_base.clone();
+        for &i in &val_list[..v4] {
+            let v = match (a1.contains(i), a0.contains(i)) {
+                (true, true) => 4,
+                (true, false) => 3,
+                (false, true) => -3,
+                (false, false) => -4,
+            };
+            mics_val_mut[i] = Some(mic(v, Censor::Exact));
+        }
+        let val_mut_fit = fit_plan_with_programs(
+            &k31_val_mut,
+            &y,
+            &mics_val_mut,
+            &roles,
+            1,
+            5,
+            &cfg,
+            &arms,
+            Some(&grouping),
+            Some(&amr_val_mut),
+        );
+        let bf = &base_fit.folds[0];
+        let vf = &val_mut_fit.folds[0];
+        assert_eq!(bf.aft_amr.as_ref().unwrap().candidates, 2);
+        assert_eq!(vf.aft_amr.as_ref().unwrap().candidates, 2);
+        assert_eq!(
+            bf.aft_amr.as_ref().unwrap().screen,
+            vf.aft_amr.as_ref().unwrap().screen
+        );
+        assert_eq!(bf.linear_aft_amr.as_ref().unwrap().candidates, 2);
+        assert_eq!(vf.linear_aft_amr.as_ref().unwrap().candidates, 2);
+        assert_eq!(vf.linear_aft_amr.as_ref().unwrap().features_used, 1);
+        assert_eq!(bf.amr_plus_k31_resid.as_ref().unwrap().base_candidates, 2);
+        assert_eq!(vf.amr_plus_k31_resid.as_ref().unwrap().base_candidates, 2);
+        assert_eq!(bf.amr_plus_k31_resid.as_ref().unwrap().k31_candidates, 2);
+        assert_eq!(vf.amr_plus_k31_resid.as_ref().unwrap().k31_candidates, 2);
+        assert_eq!(
+            bf.amr_plus_k31_resid.as_ref().unwrap().base_screen,
+            vf.amr_plus_k31_resid.as_ref().unwrap().base_screen
+        );
+        assert!(val_mut_fit.aft_amr[0].unwrap() > val_mut_fit.aft_amr[1].unwrap());
+        assert!(val_mut_fit.linear_aft_amr[0].unwrap() > val_mut_fit.linear_aft_amr[1].unwrap());
     }
 }
