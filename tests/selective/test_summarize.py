@@ -1333,6 +1333,10 @@ class TestSelectiveSummarize(unittest.TestCase):
             self.assertEqual(proc_clean.returncode, 0, proc_clean.stderr + proc_clean.stdout)
             self.assertIn("genome ids: 0 in ", proc_clean.stdout)
             self.assertTrue((out_clean / "summary.json").exists())
+            self.assertEqual(
+                sorted(p.name for p in out_clean.iterdir()),
+                ["datasets.tsv", "joint_claims.tsv", "sign_tests.tsv", "species_differences.tsv", "summary.json"],
+            )
 
             # Input holding exact bounded IDs (with '.' and ',') must exit 1 and write 0 outputs.
             in_hit = root / "in_hit"
@@ -1494,6 +1498,15 @@ class TestSelectiveSummarize(unittest.TestCase):
                     self.assertEqual(list(out_io.iterdir()), [], f"{label}: partial files left behind")
                 else:
                     self.assertFalse(out_io.exists(), f"{label}: partial out dir left behind")
+
+            # 3c. A good write_rendered_summary run leaves only the 5 outputs in --out
+            # (no leftover hidden staging directory; kills H15).
+            out_good_stage = root / "out_good_stage"
+            summarize.write_rendered_summary(out_good_stage, rendered)
+            self.assertEqual(
+                sorted(p.name for p in out_good_stage.iterdir()),
+                sorted(rendered.keys()),
+            )
 
 
 if __name__ == "__main__":

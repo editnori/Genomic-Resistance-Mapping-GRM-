@@ -851,6 +851,13 @@ fn missing_sketches_fallback_and_zero_id_hygiene() {
         assert!(lr.policies[2].unavailable_reason.is_some());
         assert!(lr.policies[3].unavailable_reason.is_some());
         assert!(lr.mondrian_conformal_available);
+        for cal in &lr.calibrations {
+            assert!(cal.joint_model.is_none());
+            for thr in &cal.thresholds {
+                assert!(thr.tau_distance.is_none());
+                assert!(thr.tau_joint.is_none());
+            }
+        }
     }
 
     let json = serde_json::to_string(&res).unwrap();
@@ -2532,9 +2539,11 @@ fn f6_tied_cap_study_split_and_margin_plus_distance_never_call_cap_or_overcall_t
 ///    stay <= min(k, m), pins the exact 5-learner x 4-policy calibrated called table at 0.85
 ///    (153 asked) documented in docs/selective-calling.md, and verifies matched_coverage calls
 ///    exact 153 of 180 in all 20 cells.
-/// 2. Matched-layer cap behavior (Finding 3): on a fold with fewer than floor(c * n_f)
-///    sub-cap outer test genomes, calibrated distance rules call 0 cap genomes while
-///    matched_coverage calls cap genomes to reach floor(c * n_f).
+/// 2. Matched-layer cap behavior (Ruling 92 Finding 3 / Ruling 98 Finding 1): calibrated
+///    distance rules call 0 cap genomes; in matched_coverage, `mash_distance` ranks by
+///    `-d_outer` and never calls a cap genome while any sub-cap genome stays uncalled,
+///    whereas `margin_plus_distance` ranks by combined confidence score and can call a
+///    high-margin cap genome while a lower-confidence sub-cap genome stays uncalled.
 #[test]
 fn study_split_cap_shift_and_matched_layer_cap_behavior() {
     let n = 240usize;
@@ -2749,8 +2758,9 @@ fn study_split_cap_shift_and_matched_layer_cap_behavior() {
         }
     }
 
-    // Part 2 (Finding 3): Matched-layer cap behavior when fewer than floor(c * n_f) test
-    // genomes sit below the cap. Contiguous roles put 45 cap and 15 sub-cap test genomes in fold 0.
+    // Part 2 (Ruling 92 Finding 3 / Ruling 98 Finding 1): Matched-layer cap ordering on
+    // contiguous study folds (`capblock`: fold 0 has 15 sub-cap / 45 cap; folds 1 and 2 each
+    // have 30 sub-cap / 30 cap outer test genomes).
     let block_roles: Vec<Role> = groups
         .iter()
         .map(|&s| match s {
@@ -2804,18 +2814,365 @@ fn study_split_cap_shift_and_matched_layer_cap_behavior() {
         &loaded,
     )
     .unwrap();
-    for lr in &block_res.learners {
+    let mut block_fold_pos: Vec<Vec<usize>> = Vec::with_capacity(3);
+    let mut block_d_out: Vec<Vec<f64>> = Vec::with_capacity(3);
+    let mut subcap_by_fold = [0usize; 3];
+    for f in 0..3 {
+        let positions: Vec<usize> = (0..block_eval.tested.len())
+            .filter(|&p| block_eval.result.test_fold[p] == f)
+            .collect();
+        let test_bits = Bits::from_indices(n, positions.iter().map(|&p| block_eval.tested[p]));
+        let d_out = outer_nearest_distances(&dist, &block_trains[f], &test_bits).unwrap();
+        subcap_by_fold[f] = positions
+            .iter()
+            .filter(|&&p| d_out[block_eval.tested[p]] < MASH_DISTANCE_CAP)
+            .count();
+        block_fold_pos.push(positions);
+        block_d_out.push(d_out);
+    }
+    assert_eq!(subcap_by_fold, [15, 30, 30]);
+
+    let mut joint_early_cap_rungs = 0usize;
+    let mut joint_early_cap_enough_subcap = 0usize;
+    for (li, lr) in block_res.learners.iter().enumerate() {
+        let outer_lr = &block_eval.result.learners[li];
         for pname in ["mash_distance", "margin_plus_distance"] {
             let pol = lr.policies.iter().find(|p| p.policy == pname).unwrap();
             let cal_f0 = &pol.calibrated_operating_point[3].folds[0];
             let mat_f0 = &pol.matched_coverage[3].folds[0];
             // Fold 0 has 15 sub-cap and 45 cap outer test genomes; floor(0.85 * 60) = 51.
-            // Calibrated calling never calls cap genomes (<= 15); matched_coverage retains 51
-            // and therefore calls at least 36 cap-distance genomes once the 15 sub-cap are taken.
+            // Calibrated calling never calls cap genomes (<= 15). In matched_coverage,
+            // mash_distance ranks by `-d_outer` so cap genomes are called only after all 15
+            // sub-cap genomes (exact 15 sub-cap + 36 cap), whereas margin_plus_distance ranks
+            // by combined confidence score with no cap exclusion and can call cap genomes
+            // before lower-confidence sub-cap genomes.
             assert!(cal_f0.called <= 15);
             assert_eq!(mat_f0.called, 51);
+
+            for (ci, &target_c) in COVERAGE_LADDER.iter().enumerate() {
+                for f in 0..3 {
+                    let positions = &block_fold_pos[f];
+                    let d_out = &block_d_out[f];
+                    let cal = &lr.calibrations[f];
+                    let thr = &cal.thresholds[ci];
+                    let jm = cal.joint_model.as_ref().unwrap();
+                    let keep = retention_count(target_c, positions.len());
+                    let subcap_n = subcap_by_fold[f];
+
+                    // Verify calibrated calling calls 0 cap genomes and matches block_res.
+                    let outer_null = matches!(lr.learner.as_str(), "gbt" | "lasso")
+                        && outer_lr.fold_complexity.get(f).is_some_and(|&c| c == 0.0);
+                    let mut cal_called = 0usize;
+                    let mut cal_cap_called = 0usize;
+                    let mut candidates: Vec<(usize, f64)> = Vec::with_capacity(positions.len());
+                    for &p in positions {
+                        let u = block_eval.tested[p];
+                        let s = outer_lr.scores[p];
+                        let d = d_out[u];
+                        let conf = if pname == "mash_distance" {
+                            -d
+                        } else {
+                            jm.confidence((s - 0.5).abs(), d)
+                        };
+                        candidates.push((u, conf));
+                        let is_cal_call = if pname == "mash_distance" {
+                            d < MASH_DISTANCE_CAP
+                                && (target_c >= 1.0 || d <= thr.tau_distance.unwrap())
+                        } else {
+                            !outer_null
+                                && d < MASH_DISTANCE_CAP
+                                && (target_c >= 1.0 || conf >= thr.tau_joint.unwrap())
+                        };
+                        if is_cal_call {
+                            cal_called += 1;
+                            if d >= MASH_DISTANCE_CAP {
+                                cal_cap_called += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        cal_cap_called, 0,
+                        "{} {pname} f={f} c={target_c}",
+                        lr.learner
+                    );
+                    assert_eq!(
+                        cal_called, pol.calibrated_operating_point[ci].folds[f].called,
+                        "{} {pname} f={f} c={target_c} calibrated count mismatch",
+                        lr.learner
+                    );
+
+                    // Verify matched_coverage decisions reproduce block_res counts and check cap order.
+                    let kept =
+                        select_matched_coverage(&candidates, target_c, cfg.seed, "study-whole", f);
+                    let mut mat_tally = CallTally::default();
+                    let mut cap_called = 0usize;
+                    let mut subcap_uncalled = 0usize;
+                    for (local_i, &p) in positions.iter().enumerate() {
+                        let u = block_eval.tested[p];
+                        let d = d_out[u];
+                        let truth_r = y.contains(u);
+                        let pred_r = outer_lr.scores[p] >= 0.5;
+                        if kept[local_i] {
+                            mat_tally.record_call(truth_r, pred_r);
+                            if d >= MASH_DISTANCE_CAP {
+                                cap_called += 1;
+                            }
+                        } else {
+                            mat_tally.record_abstain(truth_r, AbstainReason::OodMashDistance);
+                            if d < MASH_DISTANCE_CAP {
+                                subcap_uncalled += 1;
+                            }
+                        }
+                    }
+                    let got_mat = &pol.matched_coverage[ci].folds[f];
+                    let expected_mat = mat_tally.fold_counts(f);
+                    assert_eq!(got_mat.called, expected_mat.called);
+                    assert_eq!(got_mat.tp, expected_mat.tp);
+                    assert_eq!(got_mat.fp, expected_mat.fp);
+                    assert_eq!(got_mat.tn, expected_mat.tn);
+                    assert_eq!(got_mat.fn_, expected_mat.fn_);
+
+                    if pname == "mash_distance" {
+                        assert!(
+                            !(cap_called > 0 && subcap_uncalled > 0),
+                            "matched mash_distance called {cap_called} cap while {subcap_uncalled} sub-cap stayed uncalled ({} f={f} c={target_c})",
+                            lr.learner
+                        );
+                        if keep <= subcap_n {
+                            assert_eq!(cap_called, 0);
+                        } else {
+                            assert_eq!(subcap_uncalled, 0);
+                            assert_eq!(cap_called, keep - subcap_n);
+                        }
+                    } else if cap_called > 0 && subcap_uncalled > 0 {
+                        joint_early_cap_rungs += 1;
+                        if subcap_n >= keep {
+                            joint_early_cap_enough_subcap += 1;
+                        }
+                    }
+                }
+            }
         }
     }
+    assert!(
+        joint_early_cap_rungs > 0,
+        "matched margin_plus_distance must rank by joint confidence and call high-margin cap genomes before lower-confidence sub-cap genomes"
+    );
+    assert!(
+        joint_early_cap_enough_subcap > 0,
+        "matched margin_plus_distance must also call high-margin cap genomes even when >= floor(c * n_f) sub-cap genomes exist"
+    );
+}
+
+/// Ruling 98 Finding 1 black-box `evaluate_split` test:
+/// On fold 0 (30 resistant cap genomes with high margin, 30 susceptible sub-cap genomes
+/// with low margin), `called_r` directly counts called cap genomes and `called_s` directly
+/// counts called sub-cap genomes in `evaluate_split`'s output:
+/// - Calibrated `mash_distance` and `margin_plus_distance` call 0 cap genomes (`called_r == 0`)
+///   on every rung including `c = 1.0`.
+/// - Matched `mash_distance` never calls a cap genome while a sub-cap genome remains uncalled
+///   (`called_s == 30 && called_r == 0` at `c = 0.50`, `called_s == 30 && called_r == keep - 30`
+///   above `c = 0.50`).
+/// - Matched `margin_plus_distance` ranks by combined confidence score with no cap exclusion,
+///   so at `c = 0.50` (`keep = 30 == sub-cap count`) it calls high-margin cap genomes while
+///   lower-confidence sub-cap genomes stay uncalled (`called_r > 0 && abstain_s > 0`).
+#[test]
+fn matched_layer_cap_ordering_differs_between_mash_and_joint_policies() {
+    let n = 180usize;
+    let y = Bits::from_indices(n, (0..n).filter(|i| i % 2 == 0)); // 90 R, 90 S
+    let groups: Vec<u32> = (0..n as u32).map(|i| i / 6).collect(); // 30 lineages of 6 (3 R, 3 S each)
+    let mut rng = ChaCha8Rng::seed_from_u64(20261202);
+    let mut x = BitMatrix::with_cols(n);
+    for feat in 0..10 {
+        let present: Vec<usize> = (0..n)
+            .filter(|&i| {
+                if feat < 4 {
+                    y.contains(i) != rng.random_bool(0.15)
+                } else {
+                    rng.random_bool(0.45)
+                }
+            })
+            .collect();
+        x.push_row(Bits::from_indices(n, present).words());
+    }
+
+    // Distance matrix:
+    // - Inside T_0 (folds 1 and 2, i >= 60), pairwise distances vary in [0.005, 0.70]
+    //   independently of label error so fit_joint_risk_model puts positive weight on margin.
+    // - For fold 0 (i < 60), every R genome sits at cap distance 1.0 from all of T_0,
+    //   while every S genome sits strictly below cap (0.10..0.19) from T_0.
+    let mut values = vec![0.0f32; n * n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let d = if i < 60 && j >= 60 {
+                if y.contains(i) {
+                    1.0f32
+                } else {
+                    0.10 + 0.01 * (i % 10) as f32
+                }
+            } else if groups[i] == groups[j] {
+                0.005f32
+            } else {
+                0.05 + 0.05 * ((groups[i] + groups[j]) % 14) as f32
+            };
+            values[i * n + j] = d;
+            values[j * n + i] = d;
+        }
+    }
+    let dist = DistanceMatrix::from_dense(n, species_check::K, species_check::SKETCH, values)
+        .expect("dense matched-cap matrix");
+    let loaded = LoadedDistances::from_matrix(dist.clone(), "synthetic-matched-cap");
+    let cfg = fast_cfg();
+
+    let roles: Vec<Role> = groups
+        .iter()
+        .map(|&g| Role::Test((g / 10) as usize))
+        .collect();
+    let eval_out = evaluate_assigned(
+        "matchedcap__drug",
+        "matched-cap",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &roles,
+        3,
+        &cfg,
+    )
+    .unwrap();
+    let trains: Vec<Bits> = (0..3)
+        .map(|f| {
+            Bits::from_indices(
+                n,
+                (0..n).filter(|&i| matches!(roles[i], Role::Test(g) if g != f)),
+            )
+        })
+        .collect();
+
+    // Verify fold 0 outer test distances: exact 30 cap (all R) and 30 sub-cap (all S).
+    let f0_pos: Vec<usize> = (0..eval_out.tested.len())
+        .filter(|&p| eval_out.result.test_fold[p] == 0)
+        .collect();
+    assert_eq!(f0_pos.len(), 60);
+    let f0_bits = Bits::from_indices(n, f0_pos.iter().map(|&p| eval_out.tested[p]));
+    let f0_d_out = outer_nearest_distances(&dist, &trains[0], &f0_bits).unwrap();
+    for &p in &f0_pos {
+        let u = eval_out.tested[p];
+        if y.contains(u) {
+            assert!(f0_d_out[u] >= MASH_DISTANCE_CAP);
+        } else {
+            assert!(f0_d_out[u] < MASH_DISTANCE_CAP);
+        }
+    }
+
+    // Supply high outer margin on fold-0 cap (R) genomes and low outer margin on fold-0
+    // sub-cap (S) genomes for non-binary learners; calibration on T_0 never reads these.
+    let mut learners = eval_out.result.learners.clone();
+    for lr in &mut learners {
+        if lr.learner == "scm" {
+            continue;
+        }
+        for &p in &f0_pos {
+            let u = eval_out.tested[p];
+            lr.scores[p] = if y.contains(u) { 0.99 } else { 0.49 };
+        }
+    }
+
+    let res = evaluate_split(
+        "matchedcap__drug",
+        "matchedcap",
+        "drug",
+        "matched-cap",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &trains,
+        &eval_out.tested,
+        &eval_out.result.test_fold,
+        &learners,
+        None,
+        Some("e".repeat(64)),
+        eval_out.min_support,
+        &cfg,
+        &loaded,
+    )
+    .unwrap();
+
+    let mut joint_verified_learners = 0usize;
+    for lr in &res.learners {
+        let mash_pol = lr
+            .policies
+            .iter()
+            .find(|p| p.policy == "mash_distance")
+            .unwrap();
+        let joint_pol = lr
+            .policies
+            .iter()
+            .find(|p| p.policy == "margin_plus_distance")
+            .unwrap();
+
+        // 1. Calibrated calling excludes every cap genome (all R on fold 0) on every rung.
+        for (ci, &target_c) in COVERAGE_LADDER.iter().enumerate() {
+            let mash_cal_f0 = &mash_pol.calibrated_operating_point[ci].folds[0];
+            let joint_cal_f0 = &joint_pol.calibrated_operating_point[ci].folds[0];
+            assert_eq!(
+                mash_cal_f0.called_r, 0,
+                "{} calibrated mash_distance called a cap genome at c={target_c}",
+                lr.learner
+            );
+            assert_eq!(
+                joint_cal_f0.called_r, 0,
+                "{} calibrated margin_plus_distance called a cap genome at c={target_c}",
+                lr.learner
+            );
+            assert!(mash_cal_f0.abstain_reasons.ood_mash_distance >= 30);
+            assert!(joint_cal_f0.abstain_reasons.ood_mash_distance >= 30);
+
+            // 2. Matched mash_distance never calls a cap (R) genome before all 30 sub-cap (S).
+            let keep = retention_count(target_c, 60);
+            let mash_mat_f0 = &mash_pol.matched_coverage[ci].folds[0];
+            assert_eq!(mash_mat_f0.called, keep);
+            if keep <= 30 {
+                assert_eq!(
+                    mash_mat_f0.called_r, 0,
+                    "{} matched mash_distance called cap genome at c={target_c} with sub-cap uncalled",
+                    lr.learner
+                );
+                assert_eq!(mash_mat_f0.called_s, keep);
+            } else {
+                assert_eq!(mash_mat_f0.called_s, 30);
+                assert_eq!(mash_mat_f0.called_r, keep - 30);
+            }
+        }
+
+        // 3. Matched margin_plus_distance follows joint confidence score: at c = 0.50
+        // (keep = 30 == sub-cap count), high-margin cap genomes outrank lower-confidence
+        // sub-cap genomes, while calibrated margin_plus_distance calls 0 cap genomes.
+        let jm = lr.calibrations[0].joint_model.as_ref().unwrap();
+        if lr.learner != "scm" && jm.confidence(0.49, 1.0) > jm.confidence(0.01, 0.19) {
+            let idx_50 = COVERAGE_LADDER
+                .iter()
+                .position(|&c| (c - 0.50).abs() < 1e-12)
+                .unwrap();
+            let joint_mat_50 = &joint_pol.matched_coverage[idx_50].folds[0];
+            let joint_cal_50 = &joint_pol.calibrated_operating_point[idx_50].folds[0];
+            assert_eq!(joint_mat_50.called, 30);
+            assert_eq!(
+                joint_mat_50.called_r, 30,
+                "{} matched margin_plus_distance must call high-margin cap genomes by joint confidence",
+                lr.learner
+            );
+            assert_eq!(joint_mat_50.called_s, 0);
+            assert_eq!(joint_mat_50.abstain_s, 30);
+            assert_eq!(joint_cal_50.called_r, 0);
+            joint_verified_learners += 1;
+        }
+    }
+    assert!(
+        joint_verified_learners >= 3,
+        "expected at least 3 learners (rf/gbt/lasso/cart) with high-margin cap outranking low-margin sub-cap, got {joint_verified_learners}"
+    );
 }
 
 /// F1, F2, N24, N25, N27, N28, N29 integration test:
