@@ -2568,6 +2568,58 @@ class Ruling91FixesAndFaultKillersScore(unittest.TestCase):
             self.assertIsNone(folds)
 
 
+class Ruling95FollowUpsScore(unittest.TestCase):
+    """SYNTHETIC eval_config cases, each carried in both the result and the release report."""
+
+    def score_config(self, cfg):
+        doc = common.result(cohort_a(), seed=42)
+        doc["eval_config"] = cfg
+        code, checks, scores, folds = run([(common.expect_row(), doc)], report_eval_config=cfg,
+                                          preseed_stale=True)
+        return (code, checks[0]["format"], checks[0]["fingerprint"], checks[0]["ok"]), scores, folds
+
+    def test_ruling95_f02_f04_f06_extra_eval_config_key_holding_a_number_refused(self):
+        for place, value in (("top", 7), ("top", 0.5), ("forest", 7), ("forest", 0.5),
+                             ("gbt", 3), ("gbt", 0.5)):
+            cfg = common.full_eval_config(42)
+            (cfg if place == "top" else cfg[place])["note"] = value
+            cells, scores, folds = self.score_config(cfg)
+            self.assertEqual(cells, (1, "differs", "differs", "no"), (place, value))
+            self.assertIsNone(scores, (place, value))
+            self.assertIsNone(folds, (place, value))
+
+    def test_ruling95_f12_inner_usize_settings_take_2_to_31_and_more(self):
+        for place, key, value in (("forest", "n_trees", 1 << 31), ("gbt", "rounds", 1 << 40),
+                                  ("gbt", "patience", (1 << 64) - 1)):
+            cfg = common.full_eval_config(42)
+            cfg[place][key] = value
+            cells, scores, folds = self.score_config(cfg)
+            self.assertEqual(cells, (0, "ok", "equal", "yes"), (place, key, value))
+            self.assertIsNotNone(scores, (place, key, value))
+
+    def test_ruling95_f20_list_or_object_tie_rule_fails_without_a_traceback(self):
+        # score.main runs in this process, so a traceback would end the test with an error.
+        for value in (["exact"], {"exact": 1}):
+            cfg = common.full_eval_config(42)
+            cfg["tie_rule"] = value
+            cells, scores, folds = self.score_config(cfg)
+            self.assertEqual(cells, (1, "differs", "differs", "no"), repr(value))
+            self.assertIsNone(scores, repr(value))
+            self.assertIsNone(folds, repr(value))
+
+    def test_ruling95_u32_settings_take_2_to_32_minus_1_and_refuse_2_to_32(self):
+        # cart_max_depth, forest max_depth and min_leaf, and gbt max_depth are u32 in src/learn/.
+        for place, key in (("top", "cart_max_depth"), ("forest", "max_depth"), ("forest", "min_leaf"),
+                           ("gbt", "max_depth")):
+            for value, want in (((1 << 32) - 1, (0, "ok", "equal", "yes")),
+                                (1 << 32, (1, "differs", "differs", "no"))):
+                cfg = common.full_eval_config(42)
+                (cfg if place == "top" else cfg[place])[key] = value
+                cells, scores, folds = self.score_config(cfg)
+                self.assertEqual(cells, want, (place, key, value))
+                self.assertEqual((scores is None, folds is None), (cells[0] == 1,) * 2, (place, key, value))
+
+
 class Ruling114PlanChecksScore(unittest.TestCase):
     def test_ruling114_seed_42_result_relabelled_as_seed_43_fails_plan_and_arms(self):
         # SYNTHETIC: cohort_a drawn at seed 42 with plan.seed alone changed to 43,

@@ -67,6 +67,7 @@ REVISION = 14
 MIN_FIGURE_N = 10
 I32_MIN = -(1 << 31)
 I32_MAX = (1 << 31) - 1
+U32_MAX = (1 << 32) - 1
 U64_MAX = (1 << 64) - 1
 F64_MAX = sys.float_info.max
 
@@ -132,6 +133,10 @@ EVAL_CONFIG_ALLOWED_KEYS = frozenset((
     "forest",
     "gbt",
 ))
+# The integer fields that are u32 in Rust. The others are usize or u64.
+EVAL_CONFIG_U32_KEYS = frozenset({"cart_max_depth"})
+EVAL_CONFIG_FOREST_U32_KEYS = frozenset({"max_depth", "min_leaf"})
+EVAL_CONFIG_GBT_U32_KEYS = frozenset({"max_depth"})
 # Closed allowlists from src/learn/micplan.rs (`mic_grouped_holdout`) and src/analysis.rs.
 VALID_HOLDOUT_UNITS = frozenset({"lineage", "study", "outer-fold", "copy", "sample"})
 VALID_HOLDOUT_FALLBACKS = frozenset({
@@ -358,6 +363,10 @@ def is_nonneg_int(value) -> bool:
     return is_int(value) and value >= 0 and value <= I32_MAX
 
 
+def is_u32(value) -> bool:
+    return is_int(value) and 0 <= value <= U32_MAX
+
+
 def is_u64(value) -> bool:
     return is_int(value) and 0 <= value <= U64_MAX
 
@@ -532,13 +541,13 @@ def read_report(release_dir, dataset):
     }
 
 
-def _valid_eval_config_inner(obj, int_keys, float_keys, allowed_keys) -> bool:
+def _valid_eval_config_inner(obj, int_keys, u32_keys, float_keys, allowed_keys) -> bool:
     if not isinstance(obj, dict):
         return False
     if not set(obj.keys()).issubset(allowed_keys):
         return False
     for k in int_keys:
-        if k in obj and not is_u64(obj[k]):
+        if k in obj and not (is_u32 if k in u32_keys else is_u64)(obj[k]):
             return False
     for k in float_keys:
         if k in obj and not is_finite_number(obj[k]):
@@ -554,7 +563,7 @@ def _valid_eval_config(cfg) -> bool:
     if not set(cfg.keys()).issubset(EVAL_CONFIG_ALLOWED_KEYS):
         return False
     for k in EVAL_CONFIG_INT_KEYS:
-        if k in cfg and not is_u64(cfg[k]):
+        if k in cfg and not (is_u32 if k in EVAL_CONFIG_U32_KEYS else is_u64)(cfg[k]):
             return False
     if "learner_seed" in cfg and cfg["learner_seed"] is not None and not is_u64(cfg["learner_seed"]):
         return False
@@ -565,6 +574,7 @@ def _valid_eval_config(cfg) -> bool:
     if "forest" in cfg and not _valid_eval_config_inner(
         cfg["forest"],
         EVAL_CONFIG_FOREST_INT_KEYS,
+        EVAL_CONFIG_FOREST_U32_KEYS,
         EVAL_CONFIG_FOREST_FLOAT_KEYS,
         EVAL_CONFIG_FOREST_ALLOWED_KEYS,
     ):
@@ -572,6 +582,7 @@ def _valid_eval_config(cfg) -> bool:
     if "gbt" in cfg and not _valid_eval_config_inner(
         cfg["gbt"],
         EVAL_CONFIG_GBT_INT_KEYS,
+        EVAL_CONFIG_GBT_U32_KEYS,
         EVAL_CONFIG_GBT_FLOAT_KEYS,
         EVAL_CONFIG_GBT_ALLOWED_KEYS,
     ):
