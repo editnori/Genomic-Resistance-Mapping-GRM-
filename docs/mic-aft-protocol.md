@@ -38,6 +38,8 @@ python3 -I scripts/mic-aft/score.py <expect.tsv> <results dir> <release dir> <ou
 
 ### Integrity checks
 
+The checks show that a result agrees with itself, with its `expect.tsv` row and with the release report, and they do not show who wrote the file.
+
 1. `exists`: result file is present under `<results dir>`.
 2. `format`: valid JSON object containing all required top-level keys and restricted to the exact top-level key allowlist from `src/analysis.rs` (a missing required key such as `unavailable` or any unexpected extra key is refused), `format == "grm-mic-plan-result-v1"`, `evaluation_revision == 14`, non-negative `i32` cohort counts, finite non-negative `seconds`, valid `eval_config` restricted to the exact key allowlists and field types of `EvalConfig`, `ForestParams`, `GbtParams`, and `TieRule` in `src/learn/` (refusing unknown keys and arbitrary text on both result and release report), valid optional unavailable strings, and `id`, `species_slug`, and non-empty string `antibiotic` matching `expect.tsv`.
 3. `fingerprint`: requires a 16-character lowercase hexadecimal `input_fingerprint` on every result, and matches the dataset's release report in `<release dir>/datasets/`, passes via `<probe dir>/<dataset>.lineage-s42.mic.json` when only the curated breakpoint changed, or for lineage seeds 43 to 47 matches the report's non-seed settings and the seed-42 anchor's cohort counts and ordered tested rows.
