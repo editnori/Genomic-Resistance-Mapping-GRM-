@@ -1156,3 +1156,55 @@ fn cli_preflight_refuses_output_and_part_same_file_as_input() {
     assert_eq!(fs::read(&f6).unwrap(), fq_bytes);
     assert!(!out6.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_preflight_case_only_difference_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let seq = [
+        b"ACGT".as_slice(),
+        b"CCGG",
+        b"TTAA",
+        b"GGCC",
+        b"ACGT",
+        b"TGCA",
+        b"AACC",
+        b"GGTT",
+        b"CCAA",
+    ]
+    .concat(); // 36 bp
+    let qual = vec![b'I'; seq.len()];
+    let fq_bytes = [b"@r1\n".as_slice(), &seq, b"\n+\n", &qual, b"\n"].concat();
+
+    let inp = dir.path().join("sample.fq");
+    let out = dir.path().join("SAMPLE.fq");
+    fs::write(&inp, &fq_bytes).unwrap();
+
+    let res = grm_bin()
+        .current_dir(dir.path())
+        .args([
+            "kcount",
+            "preflight",
+            "--input",
+            "sample.fq",
+            "--k",
+            "21",
+            "--out",
+            "SAMPLE.fq",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "preflight with case-only output difference failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert_eq!(
+        fs::read(&inp).unwrap(),
+        fq_bytes,
+        "original lowercase input must remain untouched"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+    assert_eq!(report["k"], 21);
+    assert!(report["f0_est"].as_u64().unwrap() > 0);
+}

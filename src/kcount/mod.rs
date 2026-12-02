@@ -270,6 +270,21 @@ fn parent_dir_dev_ino_and_name(path: &Path) -> Option<((u64, u64), std::ffi::OsS
     Some((file_dev_ino(&meta), name))
 }
 
+#[cfg(unix)]
+fn ids_match(
+    cand_target: Option<(u64, u64)>,
+    cand_link: Option<(u64, u64)>,
+    cand_parent_name: Option<((u64, u64), &std::ffi::OsStr)>,
+    inp_target: Option<(u64, u64)>,
+    inp_link: Option<(u64, u64)>,
+    inp_parent_name: Option<((u64, u64), &std::ffi::OsStr)>,
+) -> bool {
+    let same_target = cand_target.is_some() && cand_target == inp_target;
+    let same_link = cand_link.is_some() && (cand_link == inp_link || cand_link == inp_target);
+    let same_entry = cand_parent_name.is_some() && cand_parent_name == inp_parent_name;
+    same_target || same_link || same_entry
+}
+
 /// Refuses writing `out` (or its temporary `<out>.part` path) when it resolves
 /// to the same file as any input by device and inode (or resolved parent
 /// directory device/inode and file name), preventing in-place overwrite or
@@ -303,11 +318,18 @@ pub(crate) fn refuse_output_same_as_inputs(inputs: &[&Path], out: &Path) -> Resu
             let cand_parent_name = parent_dir_dev_ino_and_name(cand);
 
             for inp in &input_ids {
-                let same_target = cand_target.is_some() && cand_target == inp.target_id;
-                let same_link =
-                    cand_link.is_some() && (cand_link == inp.link_id || cand_link == inp.target_id);
-                let same_entry = cand_parent_name.is_some() && cand_parent_name == inp.parent_name;
-                if same_target || same_link || same_entry {
+                if ids_match(
+                    cand_target,
+                    cand_link,
+                    cand_parent_name
+                        .as_ref()
+                        .map(|(id, name)| (*id, name.as_os_str())),
+                    inp.target_id,
+                    inp.link_id,
+                    inp.parent_name
+                        .as_ref()
+                        .map(|(id, name)| (*id, name.as_os_str())),
+                ) {
                     bail!(
                         "refusing to write {label} {} because it is the same file as input {}",
                         cand.display(),
@@ -376,6 +398,7 @@ pub fn run_cli(args: KcountArgs) -> Result<()> {
             Ok(())
         }
         KcountCommand::Expand { input, out, format } => {
+            refuse_output_same_as_inputs(&[&input], &out)?;
             let target = format.unwrap_or_else(|| infer_expand_target(&out));
             let summary = match target {
                 ExpandTargetArg::KsetV1 => expand_to_kset_v1(&input, &out)?,
@@ -1816,5 +1839,102 @@ mod tests {
             );
             assert!(!out_cut.exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ids_match_distinguishes_devices_and_case() {
+        use std::ffi::OsStr;
+
+        // Same inode number on two different devices must count as two files
+        // across target ID, link ID, link-vs-target ID, and parent-dir ID.
+        assert!(!ids_match(
+            Some((1, 42)),
+            None,
+            None,
+            Some((2, 42)),
+            None,
+            None,
+        ));
+        assert!(!ids_match(
+            None,
+            Some((1, 42)),
+            None,
+            None,
+            Some((2, 42)),
+            None,
+        ));
+        assert!(!ids_match(
+            None,
+            Some((1, 42)),
+            None,
+            Some((2, 42)),
+            None,
+            None,
+        ));
+        assert!(!ids_match(
+            None,
+            None,
+            Some(((1, 42), OsStr::new("a.spss"))),
+            None,
+            None,
+            Some(((2, 42), OsStr::new("a.spss"))),
+        ));
+
+        // Same device and same inode must match in every branch.
+        assert!(ids_match(
+            Some((1, 42)),
+            None,
+            None,
+            Some((1, 42)),
+            None,
+            None,
+        ));
+        assert!(ids_match(
+            None,
+            Some((1, 42)),
+            None,
+            None,
+            Some((1, 42)),
+            None,
+        ));
+        assert!(ids_match(
+            None,
+            Some((1, 42)),
+            None,
+            Some((1, 42)),
+            None,
+            None,
+        ));
+        assert!(ids_match(
+            None,
+            None,
+            Some(((1, 42), OsStr::new("a.spss"))),
+            None,
+            None,
+            Some(((1, 42), OsStr::new("a.spss"))),
+        ));
+
+        // Same parent device/inode with a case-only difference in file name
+        // counts as two distinct entries on Unix.
+        assert!(!ids_match(
+            None,
+            None,
+            Some(((1, 42), OsStr::new("A.spss"))),
+            None,
+            None,
+            Some(((1, 42), OsStr::new("a.spss"))),
+        ));
+
+        // Absent metadata and distinct inodes on the same device do not match.
+        assert!(!ids_match(None, None, None, None, None, None));
+        assert!(!ids_match(
+            Some((1, 42)),
+            Some((1, 43)),
+            Some(((1, 99), OsStr::new("a.spss"))),
+            Some((1, 44)),
+            Some((1, 45)),
+            Some(((1, 100), OsStr::new("a.spss"))),
+        ));
     }
 }
