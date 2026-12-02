@@ -6,6 +6,12 @@
 //! with an unpenalized intercept and L2 regularization on standardized binary
 //! features (mean and standard deviation computed strictly on `fit_mask`).
 //!
+//! The objective is the mean NLL over the `m` fit genomes plus `lambda / 2`
+//! times the squared weights: `(1/m) * sum_k NLL_k + (lambda / 2) * sum_j w_j^2`,
+//! where `w_j` is the weight of standardized feature `j` and the intercept
+//! carries no penalty. `AFT_LINEAR_LAMBDAS` is on this scale: the loss is a
+//! mean, not a sum, so a given `lambda` weighs the same against it at any `m`.
+//!
 //! Predictive linear AFT coefficients do not by themselves establish biological
 //! additivity.
 //!
