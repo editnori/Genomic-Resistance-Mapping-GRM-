@@ -2568,5 +2568,181 @@ class Ruling91FixesAndFaultKillersScore(unittest.TestCase):
             self.assertIsNone(folds)
 
 
+class Ruling95FollowUpsScore(unittest.TestCase):
+    """SYNTHETIC eval_config cases, each carried in both the result and the release report."""
+
+    def score_config(self, cfg):
+        doc = common.result(cohort_a(), seed=42)
+        doc["eval_config"] = cfg
+        code, checks, scores, folds = run([(common.expect_row(), doc)], report_eval_config=cfg,
+                                          preseed_stale=True)
+        return (code, checks[0]["format"], checks[0]["fingerprint"], checks[0]["ok"]), scores, folds
+
+    def test_ruling95_f02_f04_f06_extra_eval_config_key_holding_a_number_refused(self):
+        for place, value in (("top", 7), ("top", 0.5), ("forest", 7), ("forest", 0.5),
+                             ("gbt", 3), ("gbt", 0.5)):
+            cfg = common.full_eval_config(42)
+            (cfg if place == "top" else cfg[place])["note"] = value
+            cells, scores, folds = self.score_config(cfg)
+            self.assertEqual(cells, (1, "differs", "differs", "no"), (place, value))
+            self.assertIsNone(scores, (place, value))
+            self.assertIsNone(folds, (place, value))
+
+    def test_ruling95_f12_inner_usize_settings_take_2_to_31_and_more(self):
+        for place, key, value in (("forest", "n_trees", 1 << 31), ("gbt", "rounds", 1 << 40),
+                                  ("gbt", "patience", (1 << 64) - 1)):
+            cfg = common.full_eval_config(42)
+            cfg[place][key] = value
+            cells, scores, folds = self.score_config(cfg)
+            self.assertEqual(cells, (0, "ok", "equal", "yes"), (place, key, value))
+            self.assertIsNotNone(scores, (place, key, value))
+
+    def test_ruling95_f20_list_or_object_tie_rule_fails_without_a_traceback(self):
+        # score.main runs in this process, so a traceback would end the test with an error.
+        for value in (["exact"], {"exact": 1}):
+            cfg = common.full_eval_config(42)
+            cfg["tie_rule"] = value
+            cells, scores, folds = self.score_config(cfg)
+            self.assertEqual(cells, (1, "differs", "differs", "no"), repr(value))
+            self.assertIsNone(scores, repr(value))
+            self.assertIsNone(folds, repr(value))
+
+    def test_ruling95_u32_settings_take_2_to_32_minus_1_and_refuse_2_to_32(self):
+        # cart_max_depth, forest max_depth and min_leaf, and gbt max_depth are u32 in src/learn/.
+        for place, key in (("top", "cart_max_depth"), ("forest", "max_depth"), ("forest", "min_leaf"),
+                           ("gbt", "max_depth")):
+            for value, want in ((0, (0, "ok", "equal", "yes")),
+                                ((1 << 32) - 1, (0, "ok", "equal", "yes")),
+                                (1 << 32, (1, "differs", "differs", "no"))):
+                cfg = common.full_eval_config(42)
+                (cfg if place == "top" else cfg[place])[key] = value
+                cells, scores, folds = self.score_config(cfg)
+                self.assertEqual(cells, want, (place, key, value))
+                self.assertEqual((scores is None, folds is None), (cells[0] == 1,) * 2, (place, key, value))
+
+
+class Ruling114PlanChecksScore(unittest.TestCase):
+    def test_ruling114_seed_42_result_relabelled_as_seed_43_fails_plan_and_arms(self):
+        # SYNTHETIC: cohort_a drawn at seed 42 with plan.seed alone changed to 43,
+        # scored against a lineage-s43 row. Its settings and fingerprint are the
+        # release's, so the fingerprint check reads it as equal.
+        exp42 = common.expect_row(seed=42, plan="lineage-s42")
+        exp43 = common.expect_row(seed=43, plan="lineage-s43")
+        s42 = common.result(cohort_a(), seed=42)
+        relabelled = common.result(cohort_a(), seed=42)
+        relabelled["plan"]["seed"] = 43
+        code, checks, scores, folds = run([(exp42, s42), (exp43, relabelled)], preseed_stale=True)
+        self.assertEqual(
+            (code, checks[0]["ok"], checks[1]["fingerprint"], checks[1]["plan_and_arms"], checks[1]["ok"]),
+            (1, "yes", "equal", "differs", "no"),
+        )
+        self.assertIsNone(scores)
+        self.assertIsNone(folds)
+
+        # The same relabel to a seed above 43 and to one below 42 fails too.
+        for seed in (44, 41):
+            exp = common.expect_row(seed=seed, plan=f"lineage-s{seed}")
+            other = common.result(cohort_a(), seed=42)
+            other["plan"]["seed"] = seed
+            code, checks, scores, folds = run([(exp42, s42), (exp, other)])
+            self.assertEqual((code, checks[1]["plan_and_arms"], checks[1]["ok"]), (1, "differs", "no"), seed)
+            self.assertIsNone(scores, seed)
+
+        # A seed-43 result the suite builds still passes beside the same seed-42 result.
+        s43 = common.result(cohort_a(), seed=43)
+        code, checks, scores, folds = run([(exp42, s42), (exp43, s43)])
+        self.assertEqual(
+            (code, checks[1]["fingerprint"], checks[1]["plan_and_arms"], checks[1]["ok"]),
+            (0, "seed 43, cohort as at 42", "ok", "yes"),
+        )
+        self.assertEqual(len(scores[1]), 18)
+
+    def test_ruling114_study_result_relabelled_as_another_scheme_fails_both_rows(self):
+        # SYNTHETIC: a study-whole result, and a copy with plan.scheme alone
+        # changed to study-d1, so both carry one fold_file_sha256.
+        def study(scheme, sha):
+            plan = {"kind": "fold-file", "scheme": scheme, "fold_file_sha256": sha}
+            return common.result(cohort_a(), seed=42, plan=plan)
+
+        e_whole = common.expect_row(split="study", plan="study-whole", seed=42)
+        e_d1 = common.expect_row(split="study", plan="study-d1", seed=43)
+        whole = study("study-whole", common.VALID_SHA)
+        relabelled = json.loads(json.dumps(whole))
+        relabelled["plan"]["scheme"] = "study-d1"
+        code, checks, scores, folds = run([(e_whole, whole), (e_d1, relabelled)], preseed_stale=True)
+        self.assertEqual(
+            (code, [c["fingerprint"] for c in checks], [c["plan_and_arms"] for c in checks],
+             [c["ok"] for c in checks]),
+            (1, ["equal", "equal"], ["differs", "differs"], ["no", "no"]),
+        )
+        self.assertIsNone(scores)
+        self.assertIsNone(folds)
+
+        # 2 results on 2 fold files still pass.
+        other = study("study-d1", "ab" * 32)
+        code, checks, scores, folds = run([(e_whole, whole), (e_d1, other)])
+        self.assertEqual(
+            (code, [c["plan_and_arms"] for c in checks], [c["ok"] for c in checks]),
+            (0, ["ok", "ok"], ["yes", "yes"]),
+        )
+        self.assertEqual(len(scores[1]), 18)
+
+    def test_ruling117_one_fold_file_run_twice_and_2_datasets_on_one_digest_pass(self):
+        # SYNTHETIC: grm writes both pairs. One fold file run twice into a second
+        # folder gives one scheme twice; 2 datasets may load fold files with one digest.
+        def study(scheme, dataset="synthia_coli__drug_a"):
+            plan = {"kind": "fold-file", "scheme": scheme, "fold_file_sha256": common.VALID_SHA}
+            return common.result(cohort_a(), dataset=dataset, seed=42, plan=plan)
+
+        first = common.expect_row(split="study", plan="study-whole", seed=42)
+        again = dict(common.expect_row(split="study", plan="study-whole", seed=43))
+        again["file"] = "rerun/" + again["file"]
+        code, checks, scores, folds = run([(first, study("study-whole")), (again, study("study-whole"))])
+        self.assertEqual(
+            (code, [c["plan_and_arms"] for c in checks], [c["ok"] for c in checks]),
+            (0, ["ok", "ok"], ["yes", "yes"]),
+        )
+        self.assertEqual(len(scores[1]), 18)
+
+        other = "synthia_coli__drug_b"
+        e_other = common.expect_row(dataset=other, split="study", plan="study-d1", seed=42)
+        code, checks, scores, folds = run([(first, study("study-whole")), (e_other, study("study-d1", other))])
+        self.assertEqual(
+            (code, [c["plan_and_arms"] for c in checks], [c["ok"] for c in checks]),
+            (0, ["ok", "ok"], ["yes", "yes"]),
+        )
+        self.assertEqual(len(scores[1]), 18)
+
+    def test_ruling118_honest_study_row_fails_beside_a_copy_whose_scheme_is_not_a_string(self):
+        # SYNTHETIC: the honest study-whole result, beside a copy on its fold file
+        # whose scheme is a list (filed as study-d1) or 5 (filed as a rerun).
+        def study(scheme):
+            plan = {"kind": "fold-file", "scheme": scheme, "fold_file_sha256": common.VALID_SHA}
+            return common.result(cohort_a(), seed=42, plan=plan)
+
+        honest = common.expect_row(split="study", plan="study-whole", seed=42)
+        filed_d1 = common.expect_row(split="study", plan="study-d1", seed=43)
+        rerun = dict(common.expect_row(split="study", plan="study-whole", seed=43))
+        rerun["file"] = "rerun/" + rerun["file"]
+        for exp, scheme in ((filed_d1, ["study-whole"]), (rerun, 5)):
+            code, checks, scores, folds = run([(honest, study("study-whole")), (exp, study(scheme))])
+            self.assertEqual(
+                (code, checks[0]["plan_and_arms"], [c["ok"] for c in checks]),
+                (1, "differs", ["no", "no"]),
+                repr(scheme),
+            )
+            self.assertIsNone(scores, repr(scheme))
+
+    def test_ruling117_list_or_object_fold_file_digest_fails_without_a_traceback(self):
+        # score.main runs in this process, so a traceback would end the test with an error.
+        for value in (["a" * 64], {"sha": "a" * 64}):
+            plan = {"kind": "fold-file", "scheme": "study-whole", "fold_file_sha256": value}
+            doc = common.result(cohort_a(), seed=42, plan=plan)
+            exp = common.expect_row(split="study", plan="study-whole", seed=42)
+            code, checks, scores, folds = run([(exp, doc)])
+            self.assertEqual((code, checks[0]["ok"]), (1, "no"), repr(value))
+            self.assertIsNone(scores, repr(value))
+
+
 if __name__ == "__main__":
     unittest.main()

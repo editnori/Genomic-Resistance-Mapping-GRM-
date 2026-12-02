@@ -93,6 +93,24 @@ class Wiring(unittest.TestCase):
         self.assertIn("secondary_holm_p", text)
         self.assertIn("folds_without_breakpoint", text)
 
+    def test_protocol_states_text_refusal_and_unwritten_tables(self):
+        text = PROTOCOL.read_text(encoding="utf-8")
+        self.assertIn("(refusing unknown keys and arbitrary text on both result and release report)", text)
+        self.assertIn("or any other failed check exits 1, leaving `scores.tsv` and `folds.tsv` unwritten.", text)
+
+    def test_protocol_names_both_plan_checks_and_what_the_checks_show(self):
+        text = PROTOCOL.read_text(encoding="utf-8")
+        self.assertIn("A lineage plan's `seed` must equal the result's `eval_config.seed`", text)
+        self.assertIn(
+            "Inside one dataset, study results that give 2 schemes for one `fold_file_sha256` all fail", text
+        )
+        self.assertIn("One fold file run twice gives one scheme and passes.", text)
+        self.assertIn(
+            "The checks show that a result agrees with itself, with its `expect.tsv` row and with the "
+            "release report, and they do not show who wrote the file.",
+            text,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
