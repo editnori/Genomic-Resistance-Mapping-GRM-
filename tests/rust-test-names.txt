@@ -474,6 +474,7 @@ src/lib.rs learn::gbt::tests::fit_with_init_margin_with_no_improving_tree_preser
 src/lib.rs learn::gbt::tests::logistic_boosting_learns_an_interaction
 src/lib.rs learn::gbt::tests::pure_xor_keeps_no_tree
 src/lib.rs learn::gbt::tests::rounding_puts_the_mirrored_feature_first_unless_the_rule_is_exact
+src/lib.rs learn::gbt::tests::screen_aft_residuals_needs_a_fit_genome_in_each_child
 src/lib.rs learn::gbt::tests::screen_aft_residuals_ranks_residual_signal_strictly_from_fit_mask
 src/lib.rs learn::gbt::tests::screen_aft_residuals_ranks_splittable_negative_gain_above_unsplittable_features
 src/lib.rs learn::gbt::tests::the_exact_rule_moves_a_split_only_to_the_same_two_groups

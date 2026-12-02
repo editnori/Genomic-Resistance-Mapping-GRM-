@@ -774,7 +774,13 @@ fn fit_inner(
 ///
 /// Never reads `value`, `censor`, or `base_margin` outside `fit_mask`. Uses
 /// `aft_working_hessian_floor(sigma)` for working Hessians (no invented
-/// midpoints) and breaks ties deterministically by lowest feature index.
+/// midpoints). A candidate needs at least 1 fit genome in each child, a
+/// Hessian of at least `min_child_weight` in each child and a Hessian plus
+/// `lambda` above 0 in each; any other candidate scores negative infinity.
+/// Candidates rank by the gain as computed in floats, then by lowest feature
+/// index. The right child's sums are the parent's minus the left child's, so
+/// 2 gains that are equal in exact arithmetic can differ by rounding: an
+/// exact tie follows the float sums, not the index.
 #[allow(clippy::too_many_arguments)]
 pub fn screen_aft_residuals(
     x: &BitMatrix,
@@ -827,6 +833,7 @@ pub fn screen_aft_residuals(
         ht += hi;
     }
     let grad = Grad { g, h };
+    let n_fit = fit_mask.count();
     let parent_score = if ht + lambda > 0.0 {
         gt * gt / (ht + lambda)
     } else {
@@ -837,7 +844,10 @@ pub fn screen_aft_residuals(
         .map(|f| {
             let (gl, hl) = masked_sums(fit_mask.words(), x.row(f), &grad);
             let (gr, hr) = (gt - gl, ht - hl);
-            let score = if hl >= min_child_weight
+            let left = crate::bits::and_count(x.row(f), fit_mask.words());
+            let score = if left > 0
+                && left < n_fit
+                && hl >= min_child_weight
                 && hr >= min_child_weight
                 && hl + lambda > 0.0
                 && hr + lambda > 0.0
@@ -1753,6 +1763,44 @@ mod tests {
             ),
             vec![0, 1, 2]
         );
+    }
+
+    /// At min_child_weight 0 and lambda above 0, a column constant on the
+    /// fit genomes has an empty child, which passes the Hessian checks with
+    /// gain 0. It must still score negative infinity, so a valid split with
+    /// negative gain ranks first. Made-up values: 100 genomes, 80 of them fit.
+    #[test]
+    fn screen_aft_residuals_needs_a_fit_genome_in_each_child() {
+        let n = 100;
+        let fit_mask = Bits::from_indices(n, 0..80);
+        let x = matrix(
+            &[
+                vec![],            // no carrier
+                (0..40).collect(), // valid split, negative gain
+                (0..n).collect(),  // all carriers
+                (80..n).collect(), // carriers outside fit alone
+                (0..80).collect(), // every fit genome, no other
+            ],
+            n,
+        );
+        let base_margin = vec![0.0; n];
+        let value = vec![3.0; n];
+        let censor = vec![Censor::Exact; n];
+        let ranked = |limit| {
+            screen_aft_residuals(
+                &x,
+                &value,
+                &censor,
+                &base_margin,
+                1.5,
+                &fit_mask,
+                1.0,
+                0.0,
+                limit,
+            )
+        };
+        assert_eq!(ranked(1), vec![1]);
+        assert_eq!(ranked(5), vec![1, 0, 2, 3, 4]);
     }
 
     #[test]
