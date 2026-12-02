@@ -2,6 +2,8 @@
 //! fixed-size regression, byte-for-byte `.kset` v1 / `.grk` round-trip, and
 //! end-to-end CLI tests for `grm::kcount::spss` and
 //! `grm kcount archive` / `expand` / `inspect`.
+//!
+//! All test inputs in this file are made up (synthetic).
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -12,8 +14,9 @@ use grm::kcount::format::{
 };
 use grm::kcount::key::{KmerKey, KmerSpace64, KmerSpace128};
 use grm::kcount::spss::{
-    MAGIC_SPSS1, archive_from_fasta, archive_from_table, expand_spss_keys, expand_to_gr,
-    expand_to_kset_v1, expand_to_ktab, read_spss_header, verify_spss, write_spss_from_mixed,
+    MAGIC_SPSS1, archive_auto, archive_from_fasta, archive_from_table, expand_spss_keys,
+    expand_to_gr, expand_to_kset_v1, expand_to_ktab, read_spss_header, verify_spss,
+    verify_spss_with_digests, write_spss_from_mixed,
 };
 use grm::kset::{self, BUCKET_BITS, BUCKETS};
 use rand::{Rng, SeedableRng};
@@ -447,6 +450,7 @@ fn fixed_size_regression_on_synthetic_500_contig_genome() {
         DEFAULT_SAMPLE_NAME,
         Some(InputModality::Assembly),
         false,
+        true,
     )
     .unwrap();
 
@@ -509,7 +513,7 @@ fn round_trip_byte_for_byte_kset_v1_u64_and_grk_u128() {
         let want_v1 = fs::read(&v1_orig).unwrap();
 
         let spss = dir.path().join(format!("arch_k{k}.spss"));
-        let arch = archive_from_table(&v1_orig, &spss, "sample", None, false).unwrap();
+        let arch = archive_from_table(&v1_orig, &spss, "sample", None, false, true).unwrap();
         assert_eq!(arch.k, k);
         assert_eq!(arch.n_kmers as usize, values.len());
         assert_eq!(arch.fnv64, kset::digest(&values));
@@ -552,7 +556,7 @@ fn round_trip_byte_for_byte_kset_v1_u64_and_grk_u128() {
         let want_grk = fs::read(&grk_orig).unwrap();
 
         let spss = dir.path().join(format!("arch_k{k}.spss"));
-        let arch = archive_from_table(&grk_orig, &spss, "sample", None, false).unwrap();
+        let arch = archive_from_table(&grk_orig, &spss, "sample", None, false, false).unwrap();
         assert_eq!(arch.k, k);
         assert_eq!(arch.modality, modality);
         assert_eq!(arch.n_kmers as usize, mixed.len());
@@ -623,7 +627,7 @@ fn round_trip_byte_for_byte_kset_v1_u64_and_grk_u128() {
     let gr61 = dir.path().join("pairs61.grk");
     write_gr_kset(&gr61, "sample", 61, InputModality::Reads, &pair_keys).unwrap();
     let sp61 = dir.path().join("pairs61.spss");
-    archive_from_table(&gr61, &sp61, "sample", None, false).unwrap();
+    archive_from_table(&gr61, &sp61, "sample", None, false, false).unwrap();
     let gr61_back = dir.path().join("pairs61_back.grk");
     expand_to_gr(&sp61, &gr61_back).unwrap();
     assert_eq!(
@@ -1335,6 +1339,7 @@ fn cli_archive_extension_non_po_ktab_guard_and_inspect_sketch_parity() {
         "sample",
         None,
         false,
+        false,
     );
     assert!(
         refused.is_err(),
@@ -1348,8 +1353,1705 @@ fn cli_archive_extension_non_po_ktab_guard_and_inspect_sketch_parity() {
         "sample",
         None,
         true,
+        false,
     )
     .unwrap();
     assert!(!allowed.counts_dropped);
     assert_eq!(allowed.n_kmers as usize, values.len());
+}
+
+#[test]
+fn cli_inspect_sketch_zero_and_expand_deferred_parent_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(220_099);
+    let seq = rand_dna(&mut rng, 1_000);
+    let fna = dir.path().join("sample.fna");
+    fs::write(&fna, [b">c1\n".as_slice(), &seq, b"\n"].concat()).unwrap();
+
+    let spss = dir.path().join("valid.spss");
+    let arch = archive_from_fasta(&fna, &spss, 31, "sample", InputModality::Assembly).unwrap();
+
+    // 1) `inspect --sketch 0` without `--verify`: verified: false, empty sketch_hex,
+    //    exact archive_bytes reported as file_bytes.
+    let out0 = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            spss.to_str().unwrap(),
+            "--sketch",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out0.status.success(),
+        "inspect --sketch 0 failed: {}",
+        String::from_utf8_lossy(&out0.stderr)
+    );
+    let j0: serde_json::Value = serde_json::from_slice(&out0.stdout).unwrap();
+    assert_eq!(j0["verified"], false);
+    assert_eq!(j0["file_bytes"], arch.archive_bytes);
+    assert_eq!(j0["sketch_hex"].as_array().unwrap().len(), 0);
+    assert!(j0["fnv64"].is_null());
+    assert!(j0["keys_sha256"].is_null());
+
+    // 2) Corrupted body fails `inspect --sketch 0` and fails `expand` to `.grk`/`.ktab`/`.kset`
+    //    without creating missing output parent directories (F220-F2).
+    let mut bad = fs::read(&spss).unwrap();
+    let last = bad.len() - 1;
+    bad[last] ^= 0x01;
+    let bad_spss = dir.path().join("bad.spss");
+    fs::write(&bad_spss, &bad).unwrap();
+
+    let bad_sk0 = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            bad_spss.to_str().unwrap(),
+            "--sketch",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_sk0.status.success(),
+        "inspect --sketch 0 must reject body-corrupted .spss"
+    );
+
+    for (subdir, file) in [
+        ("no_grk_dir", "out.grk"),
+        ("no_ktab_dir", "out.ktab"),
+        ("no_v1_dir", "out.kset"),
+    ] {
+        let out_path = dir.path().join(subdir).join("nested").join(file);
+        let res = grm_bin()
+            .args([
+                "kcount",
+                "expand",
+                "--input",
+                bad_spss.to_str().unwrap(),
+                "--out",
+                out_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !res.status.success(),
+            "expand CLI must reject corrupted .spss for {file}"
+        );
+        assert!(
+            !dir.path().join(subdir).exists(),
+            "expand CLI must not create parent dir {subdir} on invalid .spss"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Ruling 125 fault-killing and code-fix integration tests:
+//    - S13: extra length byte with valid fnv64 AND valid SHA-256
+//    - S20: separated duplicate k-mer in the same bucket with valid fnv64 & SHA-256
+//    - S24: per-bucket count==2 guard when header lies max_count_observed==1
+//    - S25 + Fix 1: .kset v1 requires --allow-unchecked-kset and validates all keys
+//    - S26: archive rejects disagreeing --k on table inputs
+//    - S29: inspect --sketch clamped to n_kmers without OOM
+//    - Fix 3: CLI archive rejects mixed FASTA/FASTQ in all orders and handles multi-member .gz
+// ---------------------------------------------------------------------------
+
+fn write_raw_kset_v1(path: &Path, k: usize, name: &str, bucket_gaps: &[(usize, Vec<u64>)]) {
+    let mut per_bucket: Vec<Vec<u64>> = vec![Vec::new(); BUCKETS];
+    for (b, gaps) in bucket_gaps {
+        per_bucket[*b].extend_from_slice(gaps);
+    }
+    let mut offsets = vec![0u64; BUCKETS + 1];
+    let mut counts = vec![0u32; BUCKETS];
+    let mut data = Vec::new();
+    let mut n_kmers = 0u64;
+    for b in 0..BUCKETS {
+        offsets[b] = data.len() as u64;
+        counts[b] = per_bucket[b].len() as u32;
+        n_kmers += per_bucket[b].len() as u64;
+        for &g in &per_bucket[b] {
+            put_uleb_test(&mut data, g);
+        }
+    }
+    offsets[BUCKETS] = data.len() as u64;
+
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"GRMKSET1");
+    raw.push(k as u8);
+    raw.push(BUCKET_BITS as u8);
+    raw.extend_from_slice(&[0u8, 0u8]);
+    raw.extend_from_slice(&n_kmers.to_le_bytes());
+    raw.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    raw.extend_from_slice(name.as_bytes());
+    for o in &offsets {
+        raw.extend_from_slice(&o.to_le_bytes());
+    }
+    for c in &counts {
+        raw.extend_from_slice(&c.to_le_bytes());
+    }
+    raw.extend_from_slice(&data);
+    fs::write(path, raw).unwrap();
+}
+
+#[test]
+fn rehashed_spss_extra_length_byte_with_valid_fnv64_and_sha256_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let space5 = KmerSpace64::new(5);
+    let m_a = space5.mix(space5.canonical("AAAAA").unwrap());
+    let valid_fnv = u64::from_str_radix(&kset::digest(&[m_a]), 16).unwrap();
+
+    // Valid k = 5 archive for AAAAA, valid fnv64, valid zero-padded bases,
+    // valid rehashed SHA-256, but lengths_byte_len = 2 with an extra trailing
+    // byte [0, 0] after the single excess-length byte.
+    let mut bad = Vec::new();
+    bad.extend_from_slice(MAGIC_SPSS1);
+    bad.push(5); // k
+    bad.push(InputModality::Assembly.as_byte());
+    bad.extend_from_slice(&[0, 0]);
+    bad.extend_from_slice(&2u32.to_le_bytes()); // name "ok"
+    bad.extend_from_slice(&1u64.to_le_bytes()); // n_kmers = 1
+    bad.extend_from_slice(&1u64.to_le_bytes()); // n_simplitigs = 1
+    bad.extend_from_slice(&5u64.to_le_bytes()); // total_bases = 5
+    bad.extend_from_slice(&valid_fnv.to_le_bytes()); // matching fnv64!
+    bad.extend_from_slice(&[0u8; 32]); // digest placeholder
+    bad.extend_from_slice(b"ok");
+    bad.extend_from_slice(&2u64.to_le_bytes()); // lengths_byte_len = 2 (1 extra byte)
+    bad.extend_from_slice(&[0u8, 0u8]);
+    bad.extend_from_slice(&[0u8, 0u8]); // 5 'A' bases + 0 padding
+    rehash_spss(&mut bad);
+
+    let p = dir.path().join("extra_len_byte_valid_fnv.spss");
+    fs::write(&p, &bad).unwrap();
+    assert!(read_spss_header(&p).is_ok());
+    assert!(expand_spss_keys::<u64>(&p).is_err());
+    assert!(verify_spss(&p).is_err());
+
+    let exp_out = dir.path().join("should_not_expand.grk");
+    let exp = grm_bin()
+        .args([
+            "kcount",
+            "expand",
+            "--input",
+            p.to_str().unwrap(),
+            "--out",
+            exp_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exp.status.code(), Some(1));
+    assert!(!exp_out.exists());
+
+    let insp = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            p.to_str().unwrap(),
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(insp.status.code(), Some(1));
+}
+
+#[test]
+fn rehashed_spss_separated_same_bucket_duplicate_with_valid_fnv64_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 7usize;
+    let space7 = KmerSpace64::new(k);
+
+    // Find two distinct canonical k = 7 k-mers landing in the SAME bucket b.
+    let mut by_bucket: Vec<Vec<(u64, u64)>> = vec![Vec::new(); BUCKETS];
+    let mut pair = None;
+    for raw in 0u64..(1u64 << (2 * k)) {
+        if raw <= space7.reverse_complement(raw) {
+            let m = space7.mix(raw);
+            let b = m.bucket_of(k, BUCKET_BITS);
+            by_bucket[b].push((raw, m));
+            if by_bucket[b].len() == 2 {
+                pair = Some((by_bucket[b][0], by_bucket[b][1]));
+                break;
+            }
+        }
+    }
+    let ((raw_a, m_a), (raw_b, m_b)) = pair.expect("expected two canonical k=7 keys in one bucket");
+    assert_ne!(raw_a, raw_b);
+    assert_eq!(m_a.bucket_of(k, BUCKET_BITS), m_b.bucket_of(k, BUCKET_BITS));
+
+    // Encode three length-7 simplitigs [raw_a, raw_b, raw_a]:
+    // neither prev_canon nor bucket.last() catches the duplicate raw_a because
+    // raw_b lands in the SAME bucket between the two occurrences of raw_a!
+    let mut sorted_dup = vec![m_a, m_b, m_a];
+    sorted_dup.sort_unstable();
+    let valid_fnv = u64::from_str_radix(&kset::digest(&sorted_dup), 16).unwrap();
+
+    let mut packed = Vec::new();
+    let mut blen = 0usize;
+    for raw in [raw_a, raw_b, raw_a] {
+        for i in (0..k).rev() {
+            let c = ((raw >> (2 * i)) & 3) as u8;
+            let shift = (blen & 3) * 2;
+            if shift == 0 {
+                packed.push(c);
+            } else if let Some(last) = packed.last_mut() {
+                *last |= c << shift;
+            }
+            blen += 1;
+        }
+    }
+    assert_eq!(blen, 21);
+    assert_eq!(packed.len(), 6);
+
+    let mut dup = Vec::new();
+    dup.extend_from_slice(MAGIC_SPSS1);
+    dup.push(k as u8);
+    dup.push(InputModality::Assembly.as_byte());
+    dup.extend_from_slice(&[0, 0]);
+    dup.extend_from_slice(&2u32.to_le_bytes()); // name "ok"
+    dup.extend_from_slice(&3u64.to_le_bytes()); // n_kmers = 3
+    dup.extend_from_slice(&3u64.to_le_bytes()); // n_simplitigs = 3
+    dup.extend_from_slice(&21u64.to_le_bytes()); // total_bases = 3 + 6*3 = 21
+    dup.extend_from_slice(&valid_fnv.to_le_bytes()); // matching fnv64 over multiset!
+    dup.extend_from_slice(&[0u8; 32]); // digest placeholder
+    dup.extend_from_slice(b"ok");
+    dup.extend_from_slice(&3u64.to_le_bytes()); // lengths_byte_len = 3
+    dup.extend_from_slice(&[0u8, 0u8, 0u8]); // three length-7 simplitigs
+    dup.extend_from_slice(&packed);
+    rehash_spss(&mut dup);
+
+    let p = dir.path().join("separated_bucket_dup.spss");
+    fs::write(&p, &dup).unwrap();
+    assert!(read_spss_header(&p).is_ok());
+
+    let err = expand_spss_keys::<u64>(&p).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("duplicate k-mer"),
+        "expected duplicate k-mer error, got: {err:#}"
+    );
+    assert!(verify_spss(&p).is_err());
+
+    let exp_out = dir.path().join("dup_out.grk");
+    let exp = grm_bin()
+        .args([
+            "kcount",
+            "expand",
+            "--input",
+            p.to_str().unwrap(),
+            "--out",
+            exp_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exp.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&exp.stderr).contains("duplicate k-mer"));
+    assert!(!exp_out.exists());
+
+    let insp = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            p.to_str().unwrap(),
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(insp.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&insp.stderr).contains("duplicate k-mer"));
+}
+
+#[test]
+fn archive_bucket_count_guard_catches_count_two_with_lying_header_max_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(125_024);
+
+    // Helper: patch GRMKTB1 header max_count_observed ([20..24]) to 1 and rehash
+    // the 32-byte SHA-256 digest slot ([48..80]) over [..48] || [80..].
+    let lie_max_count_to_one = |path: &Path| {
+        let mut raw = fs::read(path).unwrap();
+        raw[20..24].copy_from_slice(&1u32.to_le_bytes());
+        let mut sha = Sha256Context::new(&SHA256);
+        sha.update(&raw[..48]);
+        sha.update(&raw[80..]);
+        raw[48..80].copy_from_slice(sha.finish().as_ref());
+        fs::write(path, raw).unwrap();
+        let r = KtabReader::open(path).unwrap();
+        assert!(!r.presence_only);
+        assert_eq!(r.max_count_observed, 1);
+    };
+
+    // 1) u64 path (k = 31): craft a non-presence-only .ktab whose header claims
+    //    max_count_observed = 1, while actual bucket counts contain 1 and 2.
+    let seq31 = rand_dna(&mut rng, 120);
+    let space31 = KmerSpace64::new(31);
+    let mut keys31 = Vec::new();
+    space31.for_each_canonical(&seq31, |x| keys31.push(space31.mix(x)));
+    keys31.sort_unstable();
+    keys31.dedup();
+    keys31.truncate(12);
+    let entries31: Vec<(u64, u32)> = keys31
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| (k, if i % 2 == 1 { 2 } else { 1 }))
+        .collect();
+    let lying31 = dir.path().join("lying_max1_k31.ktab");
+    write_ktab(
+        &lying31,
+        "sample",
+        31,
+        InputModality::Reads,
+        1,
+        0,
+        &entries31,
+    )
+    .unwrap();
+    lie_max_count_to_one(&lying31);
+
+    // Without --drop-counts: CLI and library must refuse.
+    let refused31 = dir.path().join("refused31.spss");
+    let out_no = grm_bin()
+        .args([
+            "kcount",
+            "archive",
+            "--input",
+            lying31.to_str().unwrap(),
+            "--out",
+            refused31.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_no.status.success());
+    assert!(String::from_utf8_lossy(&out_no.stderr).contains("--drop-counts"));
+    assert!(!refused31.exists());
+    assert!(archive_from_table(&lying31, &refused31, "sample", None, false, false).is_err());
+
+    // With --drop-counts: CLI and library must succeed AND report counts_dropped = true
+    // (proving the per-bucket `c > 1` check caught count 2 despite header max_count_observed == 1).
+    let ok31 = dir.path().join("dropped31.spss");
+    let out_yes = grm_bin()
+        .args([
+            "kcount",
+            "archive",
+            "--input",
+            lying31.to_str().unwrap(),
+            "--out",
+            ok31.to_str().unwrap(),
+            "--drop-counts",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_yes.status.success(),
+        "archive --drop-counts failed: {}",
+        String::from_utf8_lossy(&out_yes.stderr)
+    );
+    let j31: serde_json::Value = serde_json::from_slice(&out_yes.stdout).unwrap();
+    assert_eq!(
+        j31["counts_dropped"], true,
+        "bucket guard must detect count 2 even when header max_count_observed == 1"
+    );
+
+    // 2) u128 path (k = 61): same check on wide keys.
+    let seq61 = rand_dna(&mut rng, 150);
+    let space61 = KmerSpace128::new(61);
+    let mut keys61 = Vec::new();
+    space61.for_each_canonical(&seq61, |x| keys61.push(space61.mix(x)));
+    keys61.sort_unstable();
+    keys61.dedup();
+    keys61.truncate(12);
+    let entries61: Vec<(u128, u32)> = keys61
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| (k, if i % 2 == 1 { 2 } else { 1 }))
+        .collect();
+    let lying61 = dir.path().join("lying_max1_k61.ktab");
+    write_ktab(
+        &lying61,
+        "sample",
+        61,
+        InputModality::Reads,
+        1,
+        0,
+        &entries61,
+    )
+    .unwrap();
+    lie_max_count_to_one(&lying61);
+
+    let ok61 = dir.path().join("dropped61.spss");
+    let sum61 = archive_from_table(&lying61, &ok61, "sample", None, true, false).unwrap();
+    assert!(
+        sum61.counts_dropped,
+        "u128 bucket guard must detect count 2 even when header max_count_observed == 1"
+    );
+}
+
+#[test]
+fn cli_archive_unchecked_kset_v1_flag_validation_and_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21usize;
+    let space = KmerSpace::new(k);
+    let mut rng = ChaCha8Rng::seed_from_u64(125_025);
+    let seq = rand_dna(&mut rng, 1_500);
+    let fna = dir.path().join("v1_src.fna");
+    fs::write(&fna, [b">c1\n".as_slice(), &seq, b"\n"].concat()).unwrap();
+
+    let (values, _) = kset::count_file(&fna, &space, 1).unwrap();
+    let v1_path = dir.path().join("valid_v1.kset");
+    kset::write(&v1_path, DEFAULT_SAMPLE_NAME, &space, &values).unwrap();
+    let want_v1_bytes = fs::read(&v1_path).unwrap();
+
+    // 1) Refused WITHOUT --allow-unchecked-kset (CLI, archive_auto, archive_from_table).
+    let refused = dir.path().join("v1_refused.spss");
+    let out_no = grm_bin()
+        .args([
+            "kcount",
+            "archive",
+            "--input",
+            v1_path.to_str().unwrap(),
+            "--out",
+            refused.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_no.status.code(), Some(1));
+    let stderr_no = String::from_utf8_lossy(&out_no.stderr);
+    assert!(
+        stderr_no.contains("--allow-unchecked-kset") && stderr_no.contains("checksum"),
+        "expected unchecked kset refusal error, got: {stderr_no}"
+    );
+    assert!(!refused.exists());
+    assert!(archive_auto(&v1_path, &refused, None, "sample", None, false, false).is_err());
+    assert!(archive_from_table(&v1_path, &refused, "sample", None, false, false).is_err());
+
+    // 2) Accepted WITH --allow-unchecked-kset via CLI (also kills S25: .kset v1 taken as table)
+    //    and expands back byte-for-byte to the original .kset v1.
+    let ok_spss = dir.path().join("v1_ok.spss");
+    let out_yes = grm_bin()
+        .args([
+            "kcount",
+            "archive",
+            "--input",
+            v1_path.to_str().unwrap(),
+            "--out",
+            ok_spss.to_str().unwrap(),
+            "--allow-unchecked-kset",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_yes.status.success(),
+        "archive --allow-unchecked-kset failed: {}",
+        String::from_utf8_lossy(&out_yes.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out_yes.stdout).unwrap();
+    assert_eq!(j["k"], k);
+    assert_eq!(j["n_kmers"], values.len() as u64);
+    assert_eq!(j["fnv64"], kset::digest(&values));
+
+    let rebuilt = dir.path().join("v1_rebuilt.kset");
+    let exp = grm_bin()
+        .args([
+            "kcount",
+            "expand",
+            "--input",
+            ok_spss.to_str().unwrap(),
+            "--out",
+            rebuilt.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(exp.status.success());
+    assert_eq!(fs::read(&rebuilt).unwrap(), want_v1_bytes);
+
+    // 3) Damaged .kset v1 files MUST be rejected even WITH --allow-unchecked-kset:
+    //    (a) non-canonical key, (b) >= 4^k key, (c) wrong-bucket key, (d) unsorted/duplicate key.
+    let space21 = KmerSpace64::new(k);
+
+    let nc_mixed = space21.mix(space21.mask()); // T...T is non-canonical
+    let nc_b = nc_mixed.bucket_of(k, BUCKET_BITS);
+    let nc_gap = nc_mixed - u64::bucket_floor(nc_b, k, BUCKET_BITS);
+    let bad_nc = dir.path().join("bad_noncanon.kset");
+    write_raw_kset_v1(&bad_nc, k, "sample", &[(nc_b, vec![nc_gap])]);
+
+    let bucket_span = 1u64 << (2 * k as u32 - BUCKET_BITS);
+    let bad_oob = dir.path().join("bad_oob.kset");
+    write_raw_kset_v1(&bad_oob, k, "sample", &[(BUCKETS - 1, vec![bucket_span])]);
+
+    let bad_bucket = dir.path().join("bad_wrong_bucket.kset");
+    write_raw_kset_v1(&bad_bucket, k, "sample", &[(0, vec![bucket_span])]);
+
+    let c0_mixed = space21.mix(0); // A...A is canonical
+    let c0_b = c0_mixed.bucket_of(k, BUCKET_BITS);
+    let c0_gap = c0_mixed - u64::bucket_floor(c0_b, k, BUCKET_BITS);
+    let bad_unsorted = dir.path().join("bad_unsorted.kset");
+    write_raw_kset_v1(&bad_unsorted, k, "sample", &[(c0_b, vec![c0_gap, 0])]);
+
+    for (label, bad_path, expect_substrs) in [
+        (
+            "non_canonical",
+            &bad_nc,
+            &["unchecked .kset v1", "non-canonical"][..],
+        ),
+        ("oob_ge_4k", &bad_oob, &[][..]),
+        ("wrong_bucket", &bad_bucket, &[][..]),
+        ("unsorted_dup", &bad_unsorted, &[][..]),
+    ] {
+        let out_spss = dir.path().join(format!("{label}.spss"));
+        let res = grm_bin()
+            .args([
+                "kcount",
+                "archive",
+                "--input",
+                bad_path.to_str().unwrap(),
+                "--out",
+                out_spss.to_str().unwrap(),
+                "--allow-unchecked-kset",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(1),
+            "damaged .kset v1 ({label}) must fail even with --allow-unchecked-kset"
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        for &sub in expect_substrs {
+            assert!(
+                stderr.contains(sub),
+                "{label}: expected {sub:?} in stderr, got: {stderr}"
+            );
+        }
+        assert!(!out_spss.exists());
+        let lib_err =
+            archive_from_table(bad_path, &out_spss, "sample", None, false, true).unwrap_err();
+        let lib_msg = format!("{lib_err:#}");
+        for &sub in expect_substrs {
+            assert!(
+                lib_msg.contains(sub),
+                "{label}: expected {sub:?} in library err, got: {lib_msg}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_archive_unchecked_kset_v1_accepts_even_k_palindrome() {
+    use grm::kcount::key::reverse_complement_u64;
+
+    let dir = tempfile::tempdir().unwrap();
+    for k in [6usize, 8usize] {
+        let space = KmerSpace::new(k);
+        let space64 = KmerSpace64::new(k);
+        let half_bits = k as u32;
+        let half_mask = (1u64 << half_bits) - 1;
+        let half = 0x1b_u64 & half_mask;
+        let pal_raw = (half << half_bits) | reverse_complement_u64(half, k / 2);
+        assert_eq!(pal_raw, space64.reverse_complement(pal_raw));
+
+        let mut mixed = vec![space64.mix(0u64), space64.mix(pal_raw)];
+        mixed.sort_unstable();
+        mixed.dedup();
+
+        let v1_path = dir.path().join(format!("pal_k{k}.kset"));
+        kset::write(&v1_path, DEFAULT_SAMPLE_NAME, &space, &mixed).unwrap();
+        let want_v1_bytes = fs::read(&v1_path).unwrap();
+
+        let out_spss = dir.path().join(format!("pal_k{k}.spss"));
+        let res = grm_bin()
+            .args([
+                "kcount",
+                "archive",
+                "--input",
+                v1_path.to_str().unwrap(),
+                "--out",
+                out_spss.to_str().unwrap(),
+                "--allow-unchecked-kset",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "even-k={k} palindrome .kset v1 archive failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let j: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(j["k"], k);
+        assert_eq!(j["n_kmers"], mixed.len() as u64);
+        assert_eq!(j["fnv64"], kset::digest(&mixed));
+
+        let rebuilt = dir.path().join(format!("pal_k{k}_rebuilt.kset"));
+        let exp = grm_bin()
+            .args([
+                "kcount",
+                "expand",
+                "--input",
+                out_spss.to_str().unwrap(),
+                "--out",
+                rebuilt.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(exp.status.success());
+        assert_eq!(fs::read(&rebuilt).unwrap(), want_v1_bytes);
+
+        let lib_spss = dir.path().join(format!("pal_k{k}_lib.spss"));
+        archive_from_table(&v1_path, &lib_spss, "sample", None, false, true).unwrap();
+        let (_, got) = expand_spss_keys::<u64>(&lib_spss).unwrap();
+        assert_eq!(got, mixed);
+    }
+}
+
+#[test]
+fn cli_archive_refuses_output_and_part_same_file_as_input() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let seq = [
+        b"ACGT".as_slice(),
+        b"CCGG",
+        b"TTAA",
+        b"GGCC",
+        b"ACGT",
+        b"TGCA",
+        b"AACC",
+        b"GGTT",
+        b"CCAA",
+    ]
+    .concat(); // 36 bp
+    let fasta_bytes = [b">c1\n".as_slice(), &seq, b"\n"].concat();
+
+    // Also build a valid .grk table to exercise the table-input archive path.
+    let space21 = KmerSpace64::new(21);
+    let mut keys21 = Vec::new();
+    space21.for_each_canonical(&seq, |x| keys21.push(space21.mix(x)));
+    keys21.sort_unstable();
+    keys21.dedup();
+    let grk_seed = dir.path().join("seed.grk");
+    write_gr_kset(&grk_seed, "sample", 21, InputModality::Assembly, &keys21).unwrap();
+    let grk_bytes = fs::read(&grk_seed).unwrap();
+
+    for (kind, payload, is_table) in [
+        ("fasta", fasta_bytes.as_slice(), false),
+        ("grk", grk_bytes.as_slice(), true),
+    ] {
+        let root = dir.path().join(kind);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1) Same path: x.spss -> x.spss
+        let c1 = root.join("c1_same");
+        fs::create_dir_all(&c1).unwrap();
+        let f1 = c1.join("x.spss");
+        fs::write(&f1, payload).unwrap();
+
+        // 2) ./x: x.spss -> ./x.spss
+        let c2 = root.join("c2_dot");
+        fs::create_dir_all(&c2).unwrap();
+        let f2 = c2.join("x.spss");
+        fs::write(&f2, payload).unwrap();
+
+        // 3) sub/..: x.spss -> sub/../x.spss
+        let c3 = root.join("c3_sub_dotdot");
+        fs::create_dir_all(c3.join("sub")).unwrap();
+        let f3 = c3.join("x.spss");
+        fs::write(&f3, payload).unwrap();
+
+        // 4) Linked directory then ..: real/x.spss -> link/../x.spss where link -> real/child
+        let c4 = root.join("c4_link_dotdot");
+        fs::create_dir_all(c4.join("real/child")).unwrap();
+        let f4 = c4.join("real/x.spss");
+        fs::write(&f4, payload).unwrap();
+        symlink(c4.join("real/child"), c4.join("link")).unwrap();
+
+        // 5) Input that links to output path: in_link -> x.spss with --input in_link --out x.spss
+        let c5 = root.join("c5_in_link");
+        fs::create_dir_all(&c5).unwrap();
+        let f5 = c5.join("x.spss");
+        fs::write(&f5, payload).unwrap();
+        symlink(&f5, c5.join("in_link")).unwrap();
+
+        // 6) Input named x.spss.part: --input x.spss.part --out x.spss
+        let c6 = root.join("c6_part");
+        fs::create_dir_all(&c6).unwrap();
+        let f6 = c6.join("x.spss.part");
+        fs::write(&f6, payload).unwrap();
+
+        struct SameFileCase<'a> {
+            label: &'a str,
+            workdir: &'a Path,
+            inp_arg: &'a str,
+            out_arg: &'a str,
+            backing_file: &'a Path,
+            absent_out: Option<&'a Path>,
+        }
+
+        let out6 = c6.join("x.spss");
+        let cases = [
+            SameFileCase {
+                label: "same_path",
+                workdir: &c1,
+                inp_arg: "x.spss",
+                out_arg: "x.spss",
+                backing_file: &f1,
+                absent_out: None,
+            },
+            SameFileCase {
+                label: "dot_slash",
+                workdir: &c2,
+                inp_arg: "x.spss",
+                out_arg: "./x.spss",
+                backing_file: &f2,
+                absent_out: None,
+            },
+            SameFileCase {
+                label: "sub_dotdot",
+                workdir: &c3,
+                inp_arg: "x.spss",
+                out_arg: "sub/../x.spss",
+                backing_file: &f3,
+                absent_out: None,
+            },
+            SameFileCase {
+                label: "link_dotdot",
+                workdir: &c4,
+                inp_arg: "real/x.spss",
+                out_arg: "link/../x.spss",
+                backing_file: &f4,
+                absent_out: None,
+            },
+            SameFileCase {
+                label: "in_link",
+                workdir: &c5,
+                inp_arg: "in_link",
+                out_arg: "x.spss",
+                backing_file: &f5,
+                absent_out: None,
+            },
+            SameFileCase {
+                label: "part_input",
+                workdir: &c6,
+                inp_arg: "x.spss.part",
+                out_arg: "x.spss",
+                backing_file: &f6,
+                absent_out: Some(&out6),
+            },
+        ];
+
+        for SameFileCase {
+            label,
+            workdir,
+            inp_arg,
+            out_arg,
+            backing_file,
+            absent_out,
+        } in cases
+        {
+            let mut cmd = grm_bin();
+            cmd.current_dir(workdir)
+                .args(["kcount", "archive", "--input", inp_arg, "--out", out_arg]);
+            if !is_table {
+                cmd.args(["--k", "21"]);
+            }
+            let res = cmd.output().unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "{kind}/{label}: CLI archive must refuse same-file collision"
+            );
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains("same file"),
+                "{kind}/{label}: expected same-file message, got: {stderr}"
+            );
+            assert_eq!(
+                fs::read(backing_file).unwrap(),
+                payload,
+                "{kind}/{label}: input bytes must remain untouched"
+            );
+            if let Some(out_path) = absent_out {
+                assert!(
+                    !out_path.exists(),
+                    "{kind}/{label}: output must not be created"
+                );
+            }
+
+            // Exercise library entry points directly with absolute paths too.
+            let abs_in = workdir.join(inp_arg);
+            let abs_out = workdir.join(out_arg);
+            let err_auto = archive_auto(&abs_in, &abs_out, Some(21), "sample", None, false, false)
+                .unwrap_err();
+            assert!(
+                format!("{err_auto:#}").contains("same file"),
+                "{kind}/{label} archive_auto unexpected err: {err_auto:#}"
+            );
+            let err_direct = if is_table {
+                archive_from_table(&abs_in, &abs_out, "sample", None, false, false).unwrap_err()
+            } else {
+                archive_from_fasta(&abs_in, &abs_out, 21, "sample", InputModality::Assembly)
+                    .unwrap_err()
+            };
+            assert!(
+                format!("{err_direct:#}").contains("same file"),
+                "{kind}/{label} direct archive unexpected err: {err_direct:#}"
+            );
+            assert_eq!(
+                fs::read(backing_file).unwrap(),
+                payload,
+                "{kind}/{label}: input bytes must remain untouched after library calls"
+            );
+            if let Some(out_path) = absent_out {
+                assert!(
+                    !out_path.exists(),
+                    "{kind}/{label}: output must not be created after library calls"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cli_archive_rejects_disagreeing_k_on_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let space31 = KmerSpace::new(31);
+    let mut rng = ChaCha8Rng::seed_from_u64(125_026);
+    let seq = rand_dna(&mut rng, 500);
+    let fna = dir.path().join("k31.fna");
+    fs::write(&fna, [b">c1\n".as_slice(), &seq, b"\n"].concat()).unwrap();
+    let (values, _) = kset::count_file(&fna, &space31, 1).unwrap();
+
+    let grk31 = dir.path().join("table31.grk");
+    write_gr_kset(&grk31, "sample", 31, InputModality::Assembly, &values).unwrap();
+
+    let out_spss = dir.path().join("mismatch_k.spss");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "archive",
+            "--input",
+            grk31.to_str().unwrap(),
+            "--out",
+            out_spss.to_str().unwrap(),
+            "--k",
+            "21",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        res.status.code(),
+        Some(1),
+        "archive --k 21 on k=31 table must exit 1"
+    );
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(
+        stderr.contains("disagrees"),
+        "expected disagreeing --k message, got: {stderr}"
+    );
+    assert!(!out_spss.exists());
+    assert!(archive_auto(&grk31, &out_spss, Some(21), "sample", None, false, false).is_err());
+}
+
+#[test]
+fn inspect_spss_huge_sketch_clamped_to_n_kmers_without_oom() {
+    let dir = tempfile::tempdir().unwrap();
+    let space5 = KmerSpace64::new(5);
+    let mut mixed = vec![
+        space5.mix(space5.canonical("AAAAA").unwrap()),
+        space5.mix(space5.canonical("CCCCC").unwrap()),
+    ];
+    mixed.sort_unstable();
+
+    let tiny = dir.path().join("tiny_sketch.spss");
+    write_spss_from_mixed(&tiny, "sample", 5, InputModality::Assembly, &mixed).unwrap();
+
+    // Library path: usize::MAX / 8 overflows capacity if unclamped by n_kmers.
+    let res = verify_spss_with_digests(&tiny, Some(usize::MAX / 8)).unwrap();
+    assert_eq!(res.sketch_hex.as_ref().map(Vec::len), Some(2));
+
+    // CLI path: 10^18 overflows Vec<String>::try_reserve_exact if unclamped.
+    let out = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            tiny.to_str().unwrap(),
+            "--sketch",
+            "1000000000000000000",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "inspect --sketch 1e18 on tiny .spss failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["verified"], false);
+    assert_eq!(j["n_kmers"], 2);
+    assert_eq!(j["sketch_hex"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn cli_archive_rejects_mixed_fasta_fastq_in_all_orders() {
+    let dir = tempfile::tempdir().unwrap();
+    let seq = [
+        b"ACGT".as_slice(),
+        b"CCGG",
+        b"TTAA",
+        b"GGCC",
+        b"ACGT",
+        b"TGCA",
+        b"AACC",
+        b"GGTT",
+        b"CCAA",
+    ]
+    .concat();
+    let qual = vec![b'I'; seq.len()];
+
+    let mixed_files = [
+        (
+            "cli_fa_then_fq.seq",
+            [
+                b">c1\n".as_slice(),
+                &seq,
+                b"\n@r1\n",
+                &seq,
+                b"\n+\n",
+                &qual,
+                b"\n",
+            ]
+            .concat(),
+        ),
+        (
+            "cli_empty_fa_then_fq.seq",
+            [b">empty\n@r1\n".as_slice(), &seq, b"\n+\n", &qual, b"\n"].concat(),
+        ),
+        (
+            "cli_fq_then_fa.seq",
+            [
+                b"@r1\n".as_slice(),
+                &seq,
+                b"\n+\n",
+                &qual,
+                b"\n>c1\n",
+                &seq,
+                b"\n",
+            ]
+            .concat(),
+        ),
+    ];
+
+    for (name, bytes) in &mixed_files {
+        let src = dir.path().join(name);
+        fs::write(&src, bytes).unwrap();
+        for k_arg in ["5", "33"] {
+            let dst = dir.path().join(format!("{name}_k{k_arg}.spss"));
+            let res = grm_bin()
+                .args([
+                    "kcount",
+                    "archive",
+                    "--input",
+                    src.to_str().unwrap(),
+                    "--out",
+                    dst.to_str().unwrap(),
+                    "--k",
+                    k_arg,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "archive CLI must reject mixed file {name} at k={k_arg}"
+            );
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains("mixed FASTA and FASTQ"),
+                "{name} k={k_arg}: unexpected stderr {stderr}"
+            );
+            assert!(!dst.exists());
+        }
+    }
+
+    // Positive sanity via CLI: plain FASTQ and multi-member .gz FASTQ succeed.
+    let m1 = [b"@r1\n".as_slice(), &seq, b"\n+\n", &qual, b"\n"].concat();
+    let m2 = [b"@r2\n".as_slice(), &seq, b"\n+\n", &qual, b"\n"].concat();
+    let fq_plain = dir.path().join("cli_valid.fq");
+    fs::write(&fq_plain, [m1.as_slice(), m2.as_slice()].concat()).unwrap();
+
+    let mut mgz_bytes = Vec::new();
+    for member in [&m1, &m2] {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(member).unwrap();
+        mgz_bytes.extend_from_slice(&enc.finish().unwrap());
+    }
+    let fq_mgz = dir.path().join("cli_valid_multi.fq.gz");
+    fs::write(&fq_mgz, &mgz_bytes).unwrap();
+
+    let out_plain = dir.path().join("cli_fq_plain.spss");
+    let out_mgz = dir.path().join("cli_fq_mgz.spss");
+    for (src, dst) in [(&fq_plain, &out_plain), (&fq_mgz, &out_mgz)] {
+        let res = grm_bin()
+            .args([
+                "kcount",
+                "archive",
+                "--input",
+                src.to_str().unwrap(),
+                "--out",
+                dst.to_str().unwrap(),
+                "--k",
+                "31",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "archive CLI failed on valid {}: {}",
+            src.display(),
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    assert_eq!(fs::read(&out_plain).unwrap(), fs::read(&out_mgz).unwrap());
+}
+
+// ---------------------------------------------------------------------------
+// 10. Ruling 139 regression tests:
+//     - `expand` refuses same-file and `.part` collisions (CLI + library)
+//     - `archive` with absent parent + `..` (`new/../x.spss`) refuses on FASTA
+//       and tables at k=21 (u64) and k=40 (u128) and rolls back `new/`
+//     - Case-only output difference succeeds on Unix (G10)
+//     - Absent nested parent directory succeeds on archive and expand (G13)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_expand_refuses_output_and_part_same_file_as_input() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(139_001);
+    let seq = rand_dna(&mut rng, 180);
+    let fna = dir.path().join("seed.fna");
+    fs::write(&fna, [b">c1\n".as_slice(), &seq, b"\n"].concat()).unwrap();
+
+    let spss21_path = dir.path().join("seed21.spss");
+    archive_from_fasta(&fna, &spss21_path, 21, "sample", InputModality::Assembly).unwrap();
+    let spss21 = fs::read(&spss21_path).unwrap();
+
+    let spss40_path = dir.path().join("seed40.spss");
+    archive_from_fasta(&fna, &spss40_path, 40, "sample", InputModality::Assembly).unwrap();
+    let spss40 = fs::read(&spss40_path).unwrap();
+
+    for (tag, ext, payload, k_val) in [
+        ("grk_k21", "grk", spss21.as_slice(), 21usize),
+        ("grk_k40", "grk", spss40.as_slice(), 40usize),
+        ("ktab_k21", "ktab", spss21.as_slice(), 21usize),
+        ("ktab_k40", "ktab", spss40.as_slice(), 40usize),
+        ("kset_k21", "kset", spss21.as_slice(), 21usize),
+    ] {
+        let root = dir.path().join(tag);
+        fs::create_dir_all(&root).unwrap();
+        let file_name = format!("x.{ext}");
+        let part_name = format!("x.{ext}.part");
+
+        // 1) Same path: x.<ext> -> x.<ext>
+        let c1 = root.join("c1_same");
+        fs::create_dir_all(&c1).unwrap();
+        let f1 = c1.join(&file_name);
+        fs::write(&f1, payload).unwrap();
+
+        // 2) ./x.<ext>
+        let c2 = root.join("c2_dot");
+        fs::create_dir_all(&c2).unwrap();
+        let f2 = c2.join(&file_name);
+        fs::write(&f2, payload).unwrap();
+
+        // 3) Pre-existing sub/..: sub must remain intact after refusal
+        let c3 = root.join("c3_sub_dotdot");
+        let c3_sub = c3.join("sub");
+        fs::create_dir_all(&c3_sub).unwrap();
+        let f3 = c3.join(&file_name);
+        fs::write(&f3, payload).unwrap();
+
+        // 4) Linked dir then ..
+        let c4 = root.join("c4_link_dotdot");
+        fs::create_dir_all(c4.join("real/child")).unwrap();
+        let f4 = c4.join("real").join(&file_name);
+        fs::write(&f4, payload).unwrap();
+        symlink(c4.join("real/child"), c4.join("link")).unwrap();
+
+        // 5) Input symlink to output path
+        let c5 = root.join("c5_in_link");
+        fs::create_dir_all(&c5).unwrap();
+        let f5 = c5.join(&file_name);
+        fs::write(&f5, payload).unwrap();
+        symlink(&f5, c5.join("in_link")).unwrap();
+
+        // 6) Input named x.<ext>.part with output x.<ext>
+        let c6 = root.join("c6_part");
+        fs::create_dir_all(&c6).unwrap();
+        let f6 = c6.join(&part_name);
+        fs::write(&f6, payload).unwrap();
+        let out6 = c6.join(&file_name);
+
+        // 7) Absent parent + ..: new/../x.<ext> with new absent
+        let c7 = root.join("c7_absent_parent");
+        fs::create_dir_all(&c7).unwrap();
+        let f7 = c7.join(&file_name);
+        fs::write(&f7, payload).unwrap();
+        let c7_new = c7.join("new");
+
+        // 8) Absent parent + .. on .part input: x.<ext>.part -> new/../x.<ext>
+        let c8 = root.join("c8_absent_parent_part");
+        fs::create_dir_all(&c8).unwrap();
+        let f8 = c8.join(&part_name);
+        fs::write(&f8, payload).unwrap();
+        let out8 = c8.join(&file_name);
+        let c8_new = c8.join("new");
+
+        struct ExpandCase<'a> {
+            label: &'a str,
+            workdir: &'a Path,
+            inp_arg: String,
+            out_arg: String,
+            backing_file: &'a Path,
+            absent_out: Option<&'a Path>,
+            absent_dir: Option<&'a Path>,
+            keep_dir: Option<&'a Path>,
+        }
+
+        let cases = [
+            ExpandCase {
+                label: "same_path",
+                workdir: &c1,
+                inp_arg: file_name.clone(),
+                out_arg: file_name.clone(),
+                backing_file: &f1,
+                absent_out: None,
+                absent_dir: None,
+                keep_dir: None,
+            },
+            ExpandCase {
+                label: "dot_slash",
+                workdir: &c2,
+                inp_arg: file_name.clone(),
+                out_arg: format!("./{file_name}"),
+                backing_file: &f2,
+                absent_out: None,
+                absent_dir: None,
+                keep_dir: None,
+            },
+            ExpandCase {
+                label: "sub_dotdot",
+                workdir: &c3,
+                inp_arg: file_name.clone(),
+                out_arg: format!("sub/../{file_name}"),
+                backing_file: &f3,
+                absent_out: None,
+                absent_dir: None,
+                keep_dir: Some(&c3_sub),
+            },
+            ExpandCase {
+                label: "link_dotdot",
+                workdir: &c4,
+                inp_arg: format!("real/{file_name}"),
+                out_arg: format!("link/../{file_name}"),
+                backing_file: &f4,
+                absent_out: None,
+                absent_dir: None,
+                keep_dir: None,
+            },
+            ExpandCase {
+                label: "in_link",
+                workdir: &c5,
+                inp_arg: "in_link".to_string(),
+                out_arg: file_name.clone(),
+                backing_file: &f5,
+                absent_out: None,
+                absent_dir: None,
+                keep_dir: None,
+            },
+            ExpandCase {
+                label: "part_input",
+                workdir: &c6,
+                inp_arg: part_name.clone(),
+                out_arg: file_name.clone(),
+                backing_file: &f6,
+                absent_out: Some(&out6),
+                absent_dir: None,
+                keep_dir: None,
+            },
+            ExpandCase {
+                label: "absent_parent_dotdot",
+                workdir: &c7,
+                inp_arg: file_name.clone(),
+                out_arg: format!("new/../{file_name}"),
+                backing_file: &f7,
+                absent_out: None,
+                absent_dir: Some(&c7_new),
+                keep_dir: None,
+            },
+            ExpandCase {
+                label: "absent_parent_dotdot_part",
+                workdir: &c8,
+                inp_arg: part_name.clone(),
+                out_arg: format!("new/../{file_name}"),
+                backing_file: &f8,
+                absent_out: Some(&out8),
+                absent_dir: Some(&c8_new),
+                keep_dir: None,
+            },
+        ];
+
+        for ExpandCase {
+            label,
+            workdir,
+            inp_arg,
+            out_arg,
+            backing_file,
+            absent_out,
+            absent_dir,
+            keep_dir,
+        } in cases
+        {
+            let res = grm_bin()
+                .current_dir(workdir)
+                .args(["kcount", "expand", "--input", &inp_arg, "--out", &out_arg])
+                .output()
+                .unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "{tag}/{label} (k={k_val}): CLI expand must refuse same-file collision"
+            );
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains("same file"),
+                "{tag}/{label}: expected same-file message, got: {stderr}"
+            );
+            assert_eq!(
+                fs::read(backing_file).unwrap(),
+                payload,
+                "{tag}/{label}: input bytes must remain untouched"
+            );
+            if let Some(p) = absent_out {
+                assert!(!p.exists(), "{tag}/{label}: output must not be created");
+            }
+            if let Some(d) = absent_dir {
+                assert!(
+                    !d.exists(),
+                    "{tag}/{label}: newly created parent dir must be rolled back"
+                );
+            }
+            if let Some(d) = keep_dir {
+                assert!(
+                    d.is_dir(),
+                    "{tag}/{label}: pre-existing dir must remain after refusal"
+                );
+            }
+
+            // Exercise library entry points directly as well.
+            let abs_in = workdir.join(&inp_arg);
+            let abs_out = workdir.join(&out_arg);
+            let lib_err = match ext {
+                "grk" => expand_to_gr(&abs_in, &abs_out).unwrap_err(),
+                "ktab" => expand_to_ktab(&abs_in, &abs_out).unwrap_err(),
+                "kset" => expand_to_kset_v1(&abs_in, &abs_out).unwrap_err(),
+                _ => unreachable!(),
+            };
+            assert!(
+                format!("{lib_err:#}").contains("same file"),
+                "{tag}/{label} library expand unexpected err: {lib_err:#}"
+            );
+            assert_eq!(
+                fs::read(backing_file).unwrap(),
+                payload,
+                "{tag}/{label}: input bytes must remain untouched after library expand"
+            );
+            if let Some(p) = absent_out {
+                assert!(
+                    !p.exists(),
+                    "{tag}/{label}: output must not be created after library expand"
+                );
+            }
+            if let Some(d) = absent_dir {
+                assert!(
+                    !d.exists(),
+                    "{tag}/{label}: newly created parent dir must be rolled back after library expand"
+                );
+            }
+            if let Some(d) = keep_dir {
+                assert!(
+                    d.is_dir(),
+                    "{tag}/{label}: pre-existing dir must remain after library refusal"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cli_archive_absent_parent_dotdot_refuses_and_rolls_back_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(139_002);
+    let seq = rand_dna(&mut rng, 180);
+    let fasta_bytes = [b">c1\n".as_slice(), &seq, b"\n"].concat();
+
+    // Build valid k=21 (u64) and k=40 (u128) .grk tables.
+    let space21 = KmerSpace64::new(21);
+    let mut keys21 = Vec::new();
+    space21.for_each_canonical(&seq, |x| keys21.push(space21.mix(x)));
+    keys21.sort_unstable();
+    keys21.dedup();
+    let grk21_seed = dir.path().join("seed21.grk");
+    write_gr_kset(&grk21_seed, "sample", 21, InputModality::Assembly, &keys21).unwrap();
+    let grk21_bytes = fs::read(&grk21_seed).unwrap();
+
+    let space40 = KmerSpace128::new(40);
+    let mut keys40 = Vec::new();
+    space40.for_each_canonical(&seq, |x| keys40.push(space40.mix(x)));
+    keys40.sort_unstable();
+    keys40.dedup();
+    let grk40_seed = dir.path().join("seed40.grk");
+    write_gr_kset(&grk40_seed, "sample", 40, InputModality::Assembly, &keys40).unwrap();
+    let grk40_bytes = fs::read(&grk40_seed).unwrap();
+
+    for (tag, payload, is_table, k_val) in [
+        ("fasta_k21", fasta_bytes.as_slice(), false, 21usize),
+        ("fasta_k40", fasta_bytes.as_slice(), false, 40usize),
+        ("grk_k21", grk21_bytes.as_slice(), true, 21usize),
+        ("grk_k40", grk40_bytes.as_slice(), true, 40usize),
+    ] {
+        // 1) Single absent parent: new/../x.spss
+        let c1 = dir.path().join(format!("{tag}_single"));
+        fs::create_dir_all(&c1).unwrap();
+        let inp1 = c1.join("x.spss");
+        fs::write(&inp1, payload).unwrap();
+        let new1 = c1.join("new");
+        assert!(!new1.exists());
+
+        let mut cmd = grm_bin();
+        cmd.current_dir(&c1).args([
+            "kcount",
+            "archive",
+            "--input",
+            "x.spss",
+            "--out",
+            "new/../x.spss",
+        ]);
+        if !is_table {
+            cmd.args(["--k", &k_val.to_string()]);
+        }
+        let res = cmd.output().unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(1),
+            "{tag}: CLI archive --out new/../x.spss must exit 1"
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("same file"),
+            "{tag}: expected same-file error, got: {stderr}"
+        );
+        assert_eq!(
+            fs::read(&inp1).unwrap(),
+            payload,
+            "{tag}: input bytes must remain untouched"
+        );
+        assert!(
+            !new1.exists(),
+            "{tag}: newly created dir `new` must be removed before refusal"
+        );
+
+        // Library entry points: archive_auto + archive_from_fasta / archive_from_table.
+        let abs_out1 = c1.join("new/../x.spss");
+        let err_auto =
+            archive_auto(&inp1, &abs_out1, Some(k_val), "sample", None, false, false).unwrap_err();
+        assert!(
+            format!("{err_auto:#}").contains("same file"),
+            "{tag} archive_auto unexpected err: {err_auto:#}"
+        );
+        assert_eq!(fs::read(&inp1).unwrap(), payload);
+        assert!(!new1.exists());
+
+        let err_direct = if is_table {
+            archive_from_table(&inp1, &abs_out1, "sample", None, false, false).unwrap_err()
+        } else {
+            archive_from_fasta(&inp1, &abs_out1, k_val, "sample", InputModality::Assembly)
+                .unwrap_err()
+        };
+        assert!(
+            format!("{err_direct:#}").contains("same file"),
+            "{tag} direct archive unexpected err: {err_direct:#}"
+        );
+        assert_eq!(fs::read(&inp1).unwrap(), payload);
+        assert!(!new1.exists());
+
+        // 2) Nested absent parents: new/sub/../../x.spss
+        let c2 = dir.path().join(format!("{tag}_nested"));
+        fs::create_dir_all(&c2).unwrap();
+        let inp2 = c2.join("x.spss");
+        fs::write(&inp2, payload).unwrap();
+        let new2 = c2.join("new");
+        let mut cmd2 = grm_bin();
+        cmd2.current_dir(&c2).args([
+            "kcount",
+            "archive",
+            "--input",
+            "x.spss",
+            "--out",
+            "new/sub/../../x.spss",
+        ]);
+        if !is_table {
+            cmd2.args(["--k", &k_val.to_string()]);
+        }
+        let res2 = cmd2.output().unwrap();
+        assert_eq!(res2.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&res2.stderr).contains("same file"));
+        assert_eq!(fs::read(&inp2).unwrap(), payload);
+        assert!(
+            !new2.exists(),
+            "{tag}: nested newly created dirs must all be removed before refusal"
+        );
+
+        // 3) Absent parent + .. colliding with <out>.part input:
+        //    --input x.spss.part --out new/../x.spss
+        let c3 = dir.path().join(format!("{tag}_part"));
+        fs::create_dir_all(&c3).unwrap();
+        let inp3 = c3.join("x.spss.part");
+        fs::write(&inp3, payload).unwrap();
+        let out3 = c3.join("x.spss");
+        let new3 = c3.join("new");
+        let mut cmd3 = grm_bin();
+        cmd3.current_dir(&c3).args([
+            "kcount",
+            "archive",
+            "--input",
+            "x.spss.part",
+            "--out",
+            "new/../x.spss",
+        ]);
+        if !is_table {
+            cmd3.args(["--k", &k_val.to_string()]);
+        }
+        let res3 = cmd3.output().unwrap();
+        assert_eq!(res3.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&res3.stderr).contains("same file"));
+        assert_eq!(fs::read(&inp3).unwrap(), payload);
+        assert!(!out3.exists());
+        assert!(!new3.exists());
+
+        // 4) Pre-existing directory must NOT be removed on refusal.
+        let c4 = dir.path().join(format!("{tag}_existing"));
+        let keep_dir = c4.join("existing_sub");
+        fs::create_dir_all(&keep_dir).unwrap();
+        let inp4 = c4.join("x.spss");
+        fs::write(&inp4, payload).unwrap();
+        let mut cmd4 = grm_bin();
+        cmd4.current_dir(&c4).args([
+            "kcount",
+            "archive",
+            "--input",
+            "x.spss",
+            "--out",
+            "existing_sub/../x.spss",
+        ]);
+        if !is_table {
+            cmd4.args(["--k", &k_val.to_string()]);
+        }
+        let res4 = cmd4.output().unwrap();
+        assert_eq!(res4.status.code(), Some(1));
+        assert_eq!(fs::read(&inp4).unwrap(), payload);
+        assert!(
+            keep_dir.is_dir(),
+            "{tag}: pre-existing directory must remain untouched after refusal"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_archive_and_expand_case_only_difference_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(139_010);
+    let seq = rand_dna(&mut rng, 180);
+    let fasta_bytes = [b">c1\n".as_slice(), &seq, b"\n"].concat();
+
+    // 1) archive FASTA: sample.spss -> SAMPLE.spss (differing only in ASCII case)
+    let in_fa = dir.path().join("sample.spss");
+    let out_fa = dir.path().join("SAMPLE.spss");
+    fs::write(&in_fa, &fasta_bytes).unwrap();
+    let res_fa = grm_bin()
+        .current_dir(dir.path())
+        .args([
+            "kcount",
+            "archive",
+            "--input",
+            "sample.spss",
+            "--out",
+            "SAMPLE.spss",
+            "--k",
+            "21",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res_fa.status.success(),
+        "archive with case-only output difference failed: {}",
+        String::from_utf8_lossy(&res_fa.stderr)
+    );
+    assert_eq!(
+        fs::read(&in_fa).unwrap(),
+        fasta_bytes,
+        "original lowercase input must remain untouched"
+    );
+    let hdr_fa = verify_spss(&out_fa).unwrap();
+    assert_eq!(hdr_fa.k, 21);
+    assert!(hdr_fa.n_kmers > 0);
+
+    // 2) archive .grk table: table.spss -> TABLE.spss
+    let space21 = KmerSpace64::new(21);
+    let mut keys21 = Vec::new();
+    space21.for_each_canonical(&seq, |x| keys21.push(space21.mix(x)));
+    keys21.sort_unstable();
+    keys21.dedup();
+    let in_tbl = dir.path().join("table.spss");
+    let out_tbl = dir.path().join("TABLE.spss");
+    write_gr_kset(&in_tbl, "sample", 21, InputModality::Assembly, &keys21).unwrap();
+    let tbl_bytes = fs::read(&in_tbl).unwrap();
+    let res_tbl = grm_bin()
+        .current_dir(dir.path())
+        .args([
+            "kcount",
+            "archive",
+            "--input",
+            "table.spss",
+            "--out",
+            "TABLE.spss",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res_tbl.status.success(),
+        "table archive with case-only output difference failed: {}",
+        String::from_utf8_lossy(&res_tbl.stderr)
+    );
+    assert_eq!(fs::read(&in_tbl).unwrap(), tbl_bytes);
+    let hdr_tbl = verify_spss(&out_tbl).unwrap();
+    assert_eq!(hdr_tbl.n_kmers as usize, keys21.len());
+
+    // 3) expand .spss: exp.grk -> EXP.grk
+    let spss_bytes = fs::read(&out_tbl).unwrap();
+    let in_exp = dir.path().join("exp.grk");
+    let out_exp = dir.path().join("EXP.grk");
+    fs::write(&in_exp, &spss_bytes).unwrap();
+    let res_exp = grm_bin()
+        .current_dir(dir.path())
+        .args(["kcount", "expand", "--input", "exp.grk", "--out", "EXP.grk"])
+        .output()
+        .unwrap();
+    assert!(
+        res_exp.status.success(),
+        "expand with case-only output difference failed: {}",
+        String::from_utf8_lossy(&res_exp.stderr)
+    );
+    assert_eq!(fs::read(&in_exp).unwrap(), spss_bytes);
+    let gr = GrKsetReader::open(&out_exp).unwrap();
+    assert_eq!(gr.n_kmers as usize, keys21.len());
+}
+
+#[test]
+fn cli_archive_and_expand_into_absent_nested_parent_dir_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(139_013);
+    let seq = rand_dna(&mut rng, 180);
+    let fna = dir.path().join("in.fa");
+    fs::write(&fna, [b">c1\n".as_slice(), &seq, b"\n"].concat()).unwrap();
+
+    let created_root = dir.path().join("created_dir");
+    let out_spss = created_root.join("sub/out.spss");
+    assert!(!created_root.exists());
+
+    let res = grm_bin()
+        .current_dir(dir.path())
+        .args([
+            "kcount",
+            "archive",
+            "--input",
+            "in.fa",
+            "--out",
+            "created_dir/sub/out.spss",
+            "--k",
+            "21",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "archive into absent nested parent dir failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(out_spss.is_file());
+
+    let insp = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            out_spss.to_str().unwrap(),
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        insp.status.success(),
+        "inspect --verify failed: {}",
+        String::from_utf8_lossy(&insp.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&insp.stdout).unwrap();
+    assert_eq!(j["verified"], true);
+    assert_eq!(j["k"], 21);
+
+    // Expanding into an absent nested parent directory also succeeds and verifies.
+    let exp_root = dir.path().join("expanded_dir");
+    let out_grk = exp_root.join("sub/out.grk");
+    assert!(!exp_root.exists());
+
+    let res_exp = grm_bin()
+        .current_dir(dir.path())
+        .args([
+            "kcount",
+            "expand",
+            "--input",
+            "created_dir/sub/out.spss",
+            "--out",
+            "expanded_dir/sub/out.grk",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res_exp.status.success(),
+        "expand into absent nested parent dir failed: {}",
+        String::from_utf8_lossy(&res_exp.stderr)
+    );
+    assert!(out_grk.is_file());
+
+    let insp_grk = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            out_grk.to_str().unwrap(),
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        insp_grk.status.success(),
+        "inspect --verify on expanded .grk failed: {}",
+        String::from_utf8_lossy(&insp_grk.stderr)
+    );
+    let j_grk: serde_json::Value = serde_json::from_slice(&insp_grk.stdout).unwrap();
+    assert_eq!(j_grk["verified"], true);
+    assert_eq!(j_grk["n_kmers"], j["n_kmers"]);
 }

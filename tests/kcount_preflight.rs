@@ -1,6 +1,8 @@
 //! Exact value, `--min-qual` cutoff, HyperLogLog small/large cardinality,
 //! modality-calibrated disk footprint, SHA-256 seed provenance, and end-to-end
 //! CLI tests for `grm::kcount::preflight` and `grm kcount preflight`.
+//!
+//! All test inputs in this file are made up (synthetic).
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -61,9 +63,9 @@ fn preflight_min_qual_exact_boundary_q19_q20_q21_and_gc_fraction() {
     // Read 2: base 10 ('G') set to Q19 (Phred+33 = 52 = b'4'), rest Q20 ->
     //         base 10 is MASKED, splitting into [0..10] (len 10 < 11) and
     //         [11..20] (len 9 < 11) -> 0 k-mers emitted, and 1 G removed from GC!
-    let r0 = b"ACGTCCGGACCCGGTTCCAA"; // 20 bp: 4 A, 8 C, 5 G, 3 T -> 13 GC
-    let r1 = b"CCGGTTAACCGGCCAATTGG"; // 20 bp: 4 A, 6 C, 6 G, 4 T -> 12 GC
-    let r2 = b"TTGGCCAACCGGAATTCCGG"; // 20 bp: 4 A, 6 C, 6 G, 4 T -> idx 10 is 'G'
+    let r0 = [b"ACGT".as_slice(), b"CCGG", b"ACCC", b"GGTT", b"CCAA"].concat(); // 20 bp: 4 A, 8 C, 5 G, 3 T -> 13 GC
+    let r1 = [b"CCGG".as_slice(), b"TTAA", b"CCGG", b"CCAA", b"TTGG"].concat(); // 20 bp: 4 A, 6 C, 6 G, 4 T -> 12 GC
+    let r2 = [b"TTGG".as_slice(), b"CCAA", b"CCGG", b"AATT", b"CCGG"].concat(); // 20 bp: 4 A, 6 C, 6 G, 4 T -> idx 10 is 'G'
     assert_eq!(r0.len(), 20);
     assert_eq!(r1.len(), 20);
     assert_eq!(r2.len(), 20);
@@ -84,16 +86,16 @@ fn preflight_min_qual_exact_boundary_q19_q20_q21_and_gc_fraction() {
     for rep in 0..3 {
         fq.push_str(&format!(
             "@r0_{rep}\n{}\n+\n{q20}\n",
-            std::str::from_utf8(r0).unwrap()
+            std::str::from_utf8(&r0).unwrap()
         ));
     }
     fq.push_str(&format!(
         "@r1\n{}\n+\n{q21}\n",
-        std::str::from_utf8(r1).unwrap()
+        std::str::from_utf8(&r1).unwrap()
     ));
     fq.push_str(&format!(
         "@r2_q19\n{}\n+\n{q_mask_str}\n",
-        std::str::from_utf8(r2).unwrap()
+        std::str::from_utf8(&r2).unwrap()
     ));
 
     let fq_plain = dir.path().join("qual_edge.fq");
@@ -109,9 +111,9 @@ fn preflight_min_qual_exact_boundary_q19_q20_q21_and_gc_fraction() {
     let space = KmerSpace::new(k);
     let mut exact: HashMap<u64, u32> = HashMap::new();
     for _ in 0..3 {
-        space.for_each_canonical(r0, |x| *exact.entry(x).or_insert(0) += 1);
+        space.for_each_canonical(&r0, |x| *exact.entry(x).or_insert(0) += 1);
     }
-    space.for_each_canonical(r1, |x| *exact.entry(x).or_insert(0) += 1);
+    space.for_each_canonical(&r1, |x| *exact.entry(x).or_insert(0) += 1);
     let exact_f0 = exact.len() as u64;
     let exact_f1 = exact.values().filter(|&&c| c == 1).count() as u64;
     let exact_f2 = exact.values().filter(|&&c| c >= 2).count() as u64;
@@ -144,7 +146,7 @@ fn preflight_min_qual_exact_boundary_q19_q20_q21_and_gc_fraction() {
 
     // At min_qual = 21, ALL Q20 bases (r0 and r2) are masked; only r1 (Q21) remains!
     let mut r1_exact: HashMap<u64, u32> = HashMap::new();
-    space.for_each_canonical(r1, |x| *r1_exact.entry(x).or_insert(0) += 1);
+    space.for_each_canonical(&r1, |x| *r1_exact.entry(x).or_insert(0) += 1);
     let r1_f0 = r1_exact.len() as u64;
     let r1_f1 = r1_exact.values().filter(|&&c| c == 1).count() as u64;
     let r1_f2 = r1_exact.values().filter(|&&c| c >= 2).count() as u64;
@@ -198,7 +200,7 @@ fn preflight_small_and_large_hll_estimates_verify_linear_counting_and_subsamplin
     // subsampling (`sample_exact == false`, `subsample_shift >= 1`, `f0_est == f0_hll_est`,
     // killing preflight.rs:322!).
     // Bias bases to 35% C, 25% G, 20% A, 20% T (60% GC) to also guard GC on large runs.
-    let weighted_bases = b"AAAACCCCCCCGGGGGTTTT"; // 4 A, 7 C, 5 G, 4 T -> 60% GC
+    let weighted_bases = [b"AAAA".as_slice(), b"CCCCCCC", b"GGGGG", b"TTTT"].concat(); // 4 A, 7 C, 5 G, 4 T -> 60% GC
     let large_seq: Vec<u8> = (0..120_030)
         .map(|_| weighted_bases[rng.random_range(0..weighted_bases.len())])
         .collect();
@@ -494,7 +496,7 @@ fn cli_preflight_json_output_default_sample_name_no_leak_and_error_cases() {
     let dir = tempfile::tempdir().unwrap();
     let secret_stem = "arbitrary_preflight_stem_88888";
     let fq_gz = dir.path().join(format!("{secret_stem}.fq.gz"));
-    let seq = "ACGTACGTCCGGTTAACCGGTTAACCGGAATTCCGG"; // 36 bp (20 GC -> 20/36)
+    let seq = ["ACGTACGT", "CCGGTTAA", "CCGGTTAA", "CCGGAATT", "CCGG"].concat(); // 36 bp (20 GC -> 20/36)
     assert_eq!(seq.len(), 36);
     assert_eq!(seq.bytes().filter(|&b| b == b'C' || b == b'G').count(), 20);
     let qual = "I".repeat(seq.len());
@@ -653,4 +655,556 @@ fn preflight_kset_v1_estimator_is_smooth_across_uleb_boundary() {
         "continuous .kset v1 estimate {est_bytes} diverged from actual {actual_bytes} ({:.2}%)",
         rel_err * 100.0
     );
+}
+
+// ---------------------------------------------------------------------------
+// 7. CLI regressions for F220-M2 (`--min-qual` 222 / 223 / 255 with Q222 0xFF
+//    FASTQ reads) and F220-M4 (reject mixed FASTA/FASTQ within & across files).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_preflight_min_qual_222_223_255_and_rejects_mixed_fasta_fastq() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1) F220-M2: Q222 (0xFF) FASTQ read tested via CLI at --min-qual 222, 223, 255.
+    let seq = [b"ACGT".as_slice(), b"CCGG", b"TTAA", b"GGCC", b"ACGT"].concat(); // 20 bp
+    let q222 = vec![0xFFu8; seq.len()];
+    let q222_fq = dir.path().join("q222_cli.fq");
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"@r_q222\n");
+    raw.extend_from_slice(&seq);
+    raw.extend_from_slice(b"\n+\n");
+    raw.extend_from_slice(&q222);
+    raw.push(b'\n');
+    fs::write(&q222_fq, &raw).unwrap();
+
+    let out222 = grm_bin()
+        .args([
+            "kcount",
+            "preflight",
+            "--input",
+            q222_fq.to_str().unwrap(),
+            "--k",
+            "7",
+            "--min-qual",
+            "222",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out222.status.success(),
+        "preflight --min-qual 222 failed: {}",
+        String::from_utf8_lossy(&out222.stderr)
+    );
+    let j222: serde_json::Value = serde_json::from_slice(&out222.stdout).unwrap();
+    assert_eq!(j222["min_qual"], 222);
+    assert_eq!(j222["total_bases"], 20);
+    assert_eq!(j222["valid_bases"], 20);
+    assert_eq!(j222["total_kmer_occurrences"], 14);
+    assert!(j222["f0_est"].as_u64().unwrap() > 0);
+
+    for mq in ["223", "255"] {
+        let out = grm_bin()
+            .args([
+                "kcount",
+                "preflight",
+                "--input",
+                q222_fq.to_str().unwrap(),
+                "--k",
+                "7",
+                "--min-qual",
+                mq,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "preflight --min-qual {mq} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(j["total_bases"], 20);
+        assert_eq!(j["valid_bases"], 0, "--min-qual {mq} must mask Q222 bases");
+        assert_eq!(j["gc_fraction"], 0.0);
+        assert_eq!(j["total_kmer_occurrences"], 0);
+        assert_eq!(j["f0_est"], 0);
+    }
+
+    // 2) F220-M4: CLI rejects mixed FASTA/FASTQ within a file (non-empty and
+    //    empty preceding FASTA record, and FASTQ->FASTA) and across input files.
+    let mixed_nonempty = dir.path().join("mixed_nonempty.seq");
+    fs::write(
+        &mixed_nonempty,
+        b">c1\nACGTACGT\n@r1\nACGTACGT\n+\nIIIIIIII\n",
+    )
+    .unwrap();
+    let mixed_empty_fa = dir.path().join("mixed_empty_fa.seq");
+    fs::write(&mixed_empty_fa, b">empty\n@r1\nACGTACGT\n+\nIIIIIIII\n").unwrap();
+    let mixed_fq_fa = dir.path().join("mixed_fq_fa.seq");
+    fs::write(&mixed_fq_fa, b"@r1\nACGTACGT\n+\nIIIIIIII\n>c1\nACGTACGT\n").unwrap();
+
+    for p in [&mixed_nonempty, &mixed_empty_fa, &mixed_fq_fa] {
+        let res = grm_bin()
+            .args([
+                "kcount",
+                "preflight",
+                "--input",
+                p.to_str().unwrap(),
+                "--k",
+                "5",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !res.status.success(),
+            "preflight must reject mixed file {}",
+            p.display()
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("mixed FASTA and FASTQ"),
+            "unexpected stderr for {}: {stderr}",
+            p.display()
+        );
+    }
+
+    let fa_file = dir.path().join("pure.fna");
+    fs::write(&fa_file, b">c1\nACGTACGT\n").unwrap();
+    let fq_file = dir.path().join("pure.fq");
+    fs::write(&fq_file, b"@r1\nACGTACGT\n+\nIIIIIIII\n").unwrap();
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "preflight",
+            "--input",
+            fa_file.to_str().unwrap(),
+            "--input",
+            fq_file.to_str().unwrap(),
+            "--k",
+            "5",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !res.status.success(),
+        "preflight must reject mixed FASTA and FASTQ input files"
+    );
+    assert!(
+        String::from_utf8_lossy(&res.stderr).contains("mixed FASTA and FASTQ"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Ruling 125 fault-killing integration tests (P07, P08, P09, P12)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn preflight_hll_switch_regime_32000_distinct_kmers() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 31usize;
+    let space = KmerSpace::new(k);
+    let mut rng = ChaCha8Rng::seed_from_u64(32_000_031);
+
+    // Exact F0 = 32,000 sits strictly between 1.5*M (24,576) and 2.5*M (40,960):
+    // LinearCounting stays within ~1-2% of 32,000, whereas raw HLL is biased by
+    // > 7% in this regime (kills P07 end-to-end).
+    let seq = rand_dna(&mut rng, 32_000 + k - 1);
+    let fa = dir.path().join("mid_32k.fna");
+    fs::write(&fa, [b">c1\n".as_slice(), &seq, b"\n"].concat()).unwrap();
+    let (vals, _) = kset::count_file(&fa, &space, 1).unwrap();
+    assert_eq!(vals.len(), 32_000);
+
+    let pf = preflight_inputs(&[fa], k, 0).unwrap();
+    assert!(pf.sample_exact);
+    assert_eq!(pf.f0_est, 32_000);
+    let rel_err = (pf.f0_hll_est as f64 - 32_000.0).abs() / 32_000.0;
+    assert!(
+        rel_err < 0.03,
+        "HLL LinearCounting estimate {} at F0=32,000 diverged by {:.2}%",
+        pf.f0_hll_est,
+        rel_err * 100.0
+    );
+}
+
+#[test]
+fn preflight_sketch_cap_exact_65536_vs_65537_subsampled() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 31usize;
+    let space = KmerSpace::new(k);
+    let mut rng = ChaCha8Rng::seed_from_u64(65_536_031);
+
+    let seq_over = rand_dna(&mut rng, 65_537 + k - 1);
+    let seq_exact = &seq_over[..65_536 + k - 1];
+
+    let fa_exact = dir.path().join("cap_65536.fna");
+    fs::write(&fa_exact, [b">c1\n".as_slice(), seq_exact, b"\n"].concat()).unwrap();
+    let (vals_exact, _) = kset::count_file(&fa_exact, &space, 1).unwrap();
+    assert_eq!(vals_exact.len(), 65_536);
+
+    let fa_over = dir.path().join("cap_65537.fna");
+    fs::write(&fa_over, [b">c1\n".as_slice(), &seq_over, b"\n"].concat()).unwrap();
+    let (vals_over, _) = kset::count_file(&fa_over, &space, 1).unwrap();
+    assert_eq!(vals_over.len(), 65_537);
+
+    let pf_exact = preflight_inputs(&[fa_exact], k, 0).unwrap();
+    assert!(pf_exact.sample_exact);
+    assert_eq!(pf_exact.subsample_shift, 0);
+    assert_eq!(pf_exact.f0_est, 65_536);
+
+    let pf_over = preflight_inputs(&[fa_over], k, 0).unwrap();
+    assert!(!pf_over.sample_exact);
+    assert_eq!(pf_over.subsample_shift, 1);
+}
+
+#[test]
+fn preflight_peak_coverage_tie_breaks_to_smallest_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 31usize;
+    let mut rng = ChaCha8Rng::seed_from_u64(125_009);
+
+    for (c_low, c_high) in [(2usize, 5usize), (3, 7), (4, 9)] {
+        let seg_a = rand_dna(&mut rng, 150);
+        let seg_b = rand_dna(&mut rng, 150);
+        let seg_single = rand_dna(&mut rng, 150);
+        let mut fa_bytes = Vec::new();
+        for i in 0..c_low {
+            fa_bytes.extend_from_slice(format!(">a_{i}\n").as_bytes());
+            fa_bytes.extend_from_slice(&seg_a);
+            fa_bytes.push(b'\n');
+        }
+        for i in 0..c_high {
+            fa_bytes.extend_from_slice(format!(">b_{i}\n").as_bytes());
+            fa_bytes.extend_from_slice(&seg_b);
+            fa_bytes.push(b'\n');
+        }
+        fa_bytes.extend_from_slice(b">single\n");
+        fa_bytes.extend_from_slice(&seg_single);
+        fa_bytes.push(b'\n');
+
+        let p = dir.path().join(format!("tie_{c_low}_{c_high}.fna"));
+        fs::write(&p, &fa_bytes).unwrap();
+        let pf = preflight_inputs(&[p], k, 0).unwrap();
+        assert!(pf.sample_exact);
+        assert_eq!(
+            pf.peak_coverage_est, c_low as u32,
+            "tied abundance ({c_low}, {c_high}) must break to smallest count {c_low}, got {}",
+            pf.peak_coverage_est
+        );
+    }
+}
+
+#[test]
+fn preflight_modality_auto_detect_mean_record_length_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 31usize;
+    let mut rng = ChaCha8Rng::seed_from_u64(125_012);
+
+    // 1) FASTA with 5,000-bp records repeated 3x (mean_occ ~ 3.0 > 1.3,
+    //    f2_plus_est > 0, mean_record_len == 5,000 strictly between 2,000 and
+    //    20,000) MUST auto-detect "assembly" (kills P12).
+    let long_rec = rand_dna(&mut rng, 5_000);
+    let mut long_fa = Vec::new();
+    for i in 0..3 {
+        long_fa.extend_from_slice(format!(">contig_{i}\n").as_bytes());
+        long_fa.extend_from_slice(&long_rec);
+        long_fa.push(b'\n');
+    }
+    let long_path = dir.path().join("repeat_5kb.fna");
+    fs::write(&long_path, &long_fa).unwrap();
+    let pf_long = preflight_inputs(&[long_path], k, 0).unwrap();
+    assert_eq!(pf_long.total_records, 3);
+    assert_eq!(pf_long.total_bases, 15_000);
+    assert!(pf_long.f2_plus_est > 0);
+    assert_eq!(
+        pf_long.spss_archive_profile, "assembly",
+        "5,000-bp repeated FASTA records exceed 2,000-bp reads cutoff"
+    );
+
+    // 2) FASTA with 1,500-bp records repeated 3x (mean_record_len == 1,500 <= 2,000)
+    //    MUST auto-detect "reads".
+    let short_rec = rand_dna(&mut rng, 1_500);
+    let mut short_fa = Vec::new();
+    for i in 0..3 {
+        short_fa.extend_from_slice(format!(">read_like_{i}\n").as_bytes());
+        short_fa.extend_from_slice(&short_rec);
+        short_fa.push(b'\n');
+    }
+    let short_path = dir.path().join("repeat_1500bp.fna");
+    fs::write(&short_path, &short_fa).unwrap();
+    let pf_short = preflight_inputs(&[short_path], k, 0).unwrap();
+    assert_eq!(pf_short.total_records, 3);
+    assert_eq!(pf_short.total_bases, 4_500);
+    assert!(pf_short.f2_plus_est > 0);
+    assert_eq!(
+        pf_short.spss_archive_profile, "reads",
+        "1,500-bp repeated FASTA records meet <= 2,000-bp reads cutoff"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 9. Ruling 132 output-over-input refusal tests for `grm kcount preflight`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_preflight_refuses_output_and_part_same_file_as_input() {
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    let dir = tempfile::tempdir().unwrap();
+    let seq = [
+        b"ACGT".as_slice(),
+        b"CCGG",
+        b"TTAA",
+        b"GGCC",
+        b"ACGT",
+        b"TGCA",
+        b"AACC",
+        b"GGTT",
+        b"CCAA",
+    ]
+    .concat(); // 36 bp
+    let qual = vec![b'I'; seq.len()];
+    let fq_bytes = [b"@r1\n".as_slice(), &seq, b"\n+\n", &qual, b"\n"].concat();
+
+    // 1) Same path: reads.fq -> reads.fq
+    let c1 = dir.path().join("c1_same");
+    fs::create_dir_all(&c1).unwrap();
+    let f1 = c1.join("reads.fq");
+    fs::write(&f1, &fq_bytes).unwrap();
+
+    // 2) ./x: reads.fq -> ./reads.fq
+    let c2 = dir.path().join("c2_dot");
+    fs::create_dir_all(&c2).unwrap();
+    let f2 = c2.join("reads.fq");
+    fs::write(&f2, &fq_bytes).unwrap();
+
+    // 3) sub/..: reads.fq -> sub/../reads.fq
+    let c3 = dir.path().join("c3_sub_dotdot");
+    fs::create_dir_all(c3.join("sub")).unwrap();
+    let f3 = c3.join("reads.fq");
+    fs::write(&f3, &fq_bytes).unwrap();
+
+    // 4) Linked directory then ..: real/reads.fq -> link/../reads.fq where link -> real/child
+    let c4 = dir.path().join("c4_link_dotdot");
+    fs::create_dir_all(c4.join("real/child")).unwrap();
+    let f4 = c4.join("real/reads.fq");
+    fs::write(&f4, &fq_bytes).unwrap();
+    symlink(c4.join("real/child"), c4.join("link")).unwrap();
+
+    // 5) Input that links to output path: in_link -> reads.fq with --input in_link --out reads.fq
+    let c5 = dir.path().join("c5_in_link");
+    fs::create_dir_all(&c5).unwrap();
+    let f5 = c5.join("reads.fq");
+    fs::write(&f5, &fq_bytes).unwrap();
+    symlink(&f5, c5.join("in_link")).unwrap();
+
+    // 6) Input named <out>.part: --input report.json.part --out report.json
+    let c6 = dir.path().join("c6_part");
+    fs::create_dir_all(&c6).unwrap();
+    let f6 = c6.join("report.json.part");
+    fs::write(&f6, &fq_bytes).unwrap();
+    let out6 = c6.join("report.json");
+
+    struct SameFileCase<'a> {
+        label: &'a str,
+        workdir: &'a Path,
+        inp_arg: &'a str,
+        out_arg: &'a str,
+        backing_file: &'a Path,
+        absent_out: Option<&'a Path>,
+    }
+
+    let cases = [
+        SameFileCase {
+            label: "same_path",
+            workdir: &c1,
+            inp_arg: "reads.fq",
+            out_arg: "reads.fq",
+            backing_file: &f1,
+            absent_out: None,
+        },
+        SameFileCase {
+            label: "dot_slash",
+            workdir: &c2,
+            inp_arg: "reads.fq",
+            out_arg: "./reads.fq",
+            backing_file: &f2,
+            absent_out: None,
+        },
+        SameFileCase {
+            label: "sub_dotdot",
+            workdir: &c3,
+            inp_arg: "reads.fq",
+            out_arg: "sub/../reads.fq",
+            backing_file: &f3,
+            absent_out: None,
+        },
+        SameFileCase {
+            label: "link_dotdot",
+            workdir: &c4,
+            inp_arg: "real/reads.fq",
+            out_arg: "link/../reads.fq",
+            backing_file: &f4,
+            absent_out: None,
+        },
+        SameFileCase {
+            label: "in_link",
+            workdir: &c5,
+            inp_arg: "in_link",
+            out_arg: "reads.fq",
+            backing_file: &f5,
+            absent_out: None,
+        },
+        SameFileCase {
+            label: "part_input",
+            workdir: &c6,
+            inp_arg: "report.json.part",
+            out_arg: "report.json",
+            backing_file: &f6,
+            absent_out: Some(&out6),
+        },
+    ];
+
+    for SameFileCase {
+        label,
+        workdir,
+        inp_arg,
+        out_arg,
+        backing_file,
+        absent_out,
+    } in cases
+    {
+        let res = grm_bin()
+            .current_dir(workdir)
+            .args([
+                "kcount",
+                "preflight",
+                "--input",
+                inp_arg,
+                "--k",
+                "21",
+                "--out",
+                out_arg,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(1),
+            "{label}: CLI preflight must refuse same-file collision"
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("same file"),
+            "{label}: expected same-file message, got: {stderr}"
+        );
+        assert_eq!(
+            fs::read(backing_file).unwrap(),
+            fq_bytes,
+            "{label}: input bytes must remain untouched"
+        );
+        if let Some(out_path) = absent_out {
+            assert!(!out_path.exists(), "{label}: output must not be created");
+        }
+    }
+
+    // Multi-input preflight: second --input collides via link/.. and via <out>.part.
+    let other_c4 = c4.join("other.fq");
+    fs::write(&other_c4, &fq_bytes).unwrap();
+    let res_multi_link = grm_bin()
+        .current_dir(&c4)
+        .args([
+            "kcount",
+            "preflight",
+            "--input",
+            "other.fq",
+            "--input",
+            "real/reads.fq",
+            "--k",
+            "21",
+            "--out",
+            "link/../reads.fq",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(res_multi_link.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&res_multi_link.stderr).contains("same file"));
+    assert_eq!(fs::read(&f4).unwrap(), fq_bytes);
+
+    let other_c6 = c6.join("other.fq");
+    fs::write(&other_c6, &fq_bytes).unwrap();
+    let res_multi_part = grm_bin()
+        .current_dir(&c6)
+        .args([
+            "kcount",
+            "preflight",
+            "--input",
+            "other.fq",
+            "--input",
+            "report.json.part",
+            "--k",
+            "21",
+            "--out",
+            "report.json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(res_multi_part.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&res_multi_part.stderr).contains("same file"));
+    assert_eq!(fs::read(&f6).unwrap(), fq_bytes);
+    assert!(!out6.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_preflight_case_only_difference_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let seq = [
+        b"ACGT".as_slice(),
+        b"CCGG",
+        b"TTAA",
+        b"GGCC",
+        b"ACGT",
+        b"TGCA",
+        b"AACC",
+        b"GGTT",
+        b"CCAA",
+    ]
+    .concat(); // 36 bp
+    let qual = vec![b'I'; seq.len()];
+    let fq_bytes = [b"@r1\n".as_slice(), &seq, b"\n+\n", &qual, b"\n"].concat();
+
+    let inp = dir.path().join("sample.fq");
+    let out = dir.path().join("SAMPLE.fq");
+    fs::write(&inp, &fq_bytes).unwrap();
+
+    let res = grm_bin()
+        .current_dir(dir.path())
+        .args([
+            "kcount",
+            "preflight",
+            "--input",
+            "sample.fq",
+            "--k",
+            "21",
+            "--out",
+            "SAMPLE.fq",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "preflight with case-only output difference failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert_eq!(
+        fs::read(&inp).unwrap(),
+        fq_bytes,
+        "original lowercase input must remain untouched"
+    );
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+    assert_eq!(report["k"], 21);
+    assert!(report["f0_est"].as_u64().unwrap() > 0);
 }

@@ -71,6 +71,19 @@ enum Command {
         /// object {genome_ids, reason, label_dependent}; none when omitted.
         #[arg(long)]
         stratum: Option<PathBuf>,
+        /// External breakpoint TSV table for opt-in `f64` `mg/L` MIC
+        /// interpretation without `log2` rounding (`grm::breakpoints`). When
+        /// supplied, `qc.json` gains `breakpoint_table` (recording the table's
+        /// raw-byte SHA-256 digest), `funnel.json` gains `public_mic_summary`
+        /// (with `pairs_unlabeled` rising and `records_no_measure` falling as
+        /// extra unlabeled quantitative records are admitted), and
+        /// `phenotypes.jsonl` and `provenance.jsonl` change (extra unlabeled
+        /// quantitative pairs admitted; shared pairs can change `n_records`,
+        /// `methods`, and `standards`), while `datasets.json` bytes and shared
+        /// pairs' `reported`, `label`, and `mic` stay unchanged. When omitted,
+        /// curated outputs are unchanged.
+        #[arg(long)]
+        breakpoint_table: Option<PathBuf>,
     },
     /// Compare each curated species' selected genomes with the species'
     /// reference genome (Mash distance and GC) and record the genomes whose
@@ -226,13 +239,20 @@ enum Command {
         exp_null_refit: Option<PathBuf>,
         /// Experiment, off by default (docs/mic-plan.md): fit only these MIC
         /// models, a comma list of `released` (the report's censored MIC
-        /// regression) and `ordered` (one fit per dilution threshold), on
-        /// the lineage split at --seed, or with --fold-file on the file's
-        /// folds. Writes one result per dataset, to --exp-mic-out or with
-        /// --fold-file to --fold-out, and fits no classifier and no final
-        /// model; no report is read or written. --force replaces a result.
-        /// Refused beside --learner-seed, the --exp-tie-* options and
-        /// --exp-null-refit.
+        /// regression), `ordered` (one fit per dilution threshold),
+        /// `grouped-holdout` (copy-connected grouped holdout and
+        /// split-before-screening control), `censored-screen` (Gehan-Wilcoxon
+        /// interval-censored feature screening), `aft` (interval-censored
+        /// Logistic-AFT GBT with validation-tuned scale), `aft-amr` (AFT GBT on
+        /// AMRFinderPlus program calls), `linear-aft-amr` (additive L2
+        /// Logistic-AFT linear model on AMRFinderPlus calls), and
+        /// `amr-plus-k31-resid` (frozen Stage-1 `aft-amr` plus Stage-2 K31
+        /// residual AFT GBT), on the lineage split at --seed, or with
+        /// --fold-file on the file's folds. Writes one result per dataset, to
+        /// --exp-mic-out or with --fold-file to --fold-out, and fits no
+        /// classifier and no final model; no report is read or written. --force
+        /// replaces a result. Refused beside --learner-seed, the --exp-tie-*
+        /// options and --exp-null-refit.
         #[arg(
             long,
             value_enum,
@@ -251,6 +271,40 @@ enum Command {
         /// result goes to --fold-out, so this is refused beside it.
         #[arg(long, requires = "exp_mic", conflicts_with = "fold_file")]
         exp_mic_out: Option<PathBuf>,
+        /// Optional genome-to-study/BioProject mapping file for --exp-mic with
+        /// --fold-file: JSONL (plain or `.gz`, reading `genome_id` and
+        /// `bioproject_accession` / `study` / `group`) or two-column TSV
+        /// (`genome_id\tgroup`), used to keep copy-connected study groups whole
+        /// in the inner holdout of `grouped-holdout`, `censored-screen`, `aft`,
+        /// `aft-amr`, `linear-aft-amr`, and `amr-plus-k31-resid`.
+        #[arg(long, requires_all = ["exp_mic", "fold_file"])]
+        exp_mic_groups: Option<PathBuf>,
+        /// Per-genome AMRFinderPlus tables (`<genome_id>.tsv`) for `--exp-mic`
+        /// arms `aft-amr`, `linear-aft-amr`, and `amr-plus-k31-resid`.
+        #[arg(long, requires = "exp_mic")]
+        exp_mic_program_tables: Option<PathBuf>,
+        /// Which column of `--exp-mic-program-tables` defines a binary feature
+        /// (`symbol`, `subclass`, or `class`).
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = ProgramColumnArg::Symbol,
+            requires = "exp_mic_program_tables"
+        )]
+        exp_mic_program_column: ProgramColumnArg,
+        /// Which rows of `--exp-mic-program-tables` enter (`amr` or `all`).
+        #[arg(
+            long,
+            value_enum,
+            default_value_t = ProgramRowsArg::Amr,
+            requires = "exp_mic_program_tables"
+        )]
+        exp_mic_program_rows: ProgramRowsArg,
+        /// Optional non-empty version string pinning AMRFinderPlus + database
+        /// version; its SHA-256 is recorded in
+        /// `program_inputs.catalog_version_sha256`, never the text itself.
+        #[arg(long, requires = "exp_mic_program_tables", value_parser = parse_non_empty)]
+        exp_mic_program_version: Option<String>,
         /// Experiment, off by default (docs/cohort-draw.md, plan block C1
         /// part B): for each drawn cohort file in this folder
         /// (<dataset>.r<r>.d<draw>.cohort.json) of the species' datasets, or
@@ -747,6 +801,7 @@ fn run(cli: Cli) -> Result<()> {
             label_rule,
             selection_seed,
             stratum,
+            breakpoint_table,
         } => {
             let rule = selection_rule(selection, selection_seed, stratum)?;
             run_curate_with(
@@ -756,6 +811,7 @@ fn run(cli: Cli) -> Result<()> {
                 sigdrug_vocabulary,
                 &rule,
                 label_rule.into(),
+                breakpoint_table.as_deref(),
             )
         }
         Command::SpeciesCheck { sketch_only, reset } => species_check(&layout, sketch_only, reset),
@@ -797,18 +853,33 @@ fn run(cli: Cli) -> Result<()> {
             fold_out,
             exp_mic,
             exp_mic_out,
+            exp_mic_groups,
+            exp_mic_program_tables,
+            exp_mic_program_column,
+            exp_mic_program_rows,
+            exp_mic_program_version,
             ..
-        } if !exp_mic.is_empty() => learn_mic(
-            &layout,
-            &species,
-            &only,
-            force,
-            screened_features,
-            seed,
-            fold_file.as_deref().zip(fold_out.as_deref()),
-            exp_mic_out.as_deref(),
-            &exp_mic,
-        ),
+        } if !exp_mic.is_empty() => {
+            let program = exp_mic_program_tables.map(|tables| grm::analysis::MicProgramConfig {
+                tables,
+                column: exp_mic_program_column.into(),
+                rows: exp_mic_program_rows.into(),
+                catalog_version: exp_mic_program_version,
+            });
+            learn_mic(
+                &layout,
+                &species,
+                &only,
+                force,
+                screened_features,
+                seed,
+                fold_file.as_deref().zip(fold_out.as_deref()),
+                exp_mic_out.as_deref(),
+                exp_mic_groups.as_deref(),
+                program.as_ref(),
+                &exp_mic,
+            )
+        }
         Command::Learn {
             species,
             only,
@@ -1605,9 +1676,9 @@ fn learn_fold_file(
 
 /// `grm learn --exp-mic`: the MIC models on the lineage split at `seed`
 /// (`analysis::mic_plan_species`), or on a fold file's folds at the
-/// release's seeds (`analysis::mic_plan_fold_file`; the parser refuses
-/// `--seed` beside `--fold-file`). Ends with lines of its own, which do not
-/// begin with the release line `learn_end_line` writes.
+/// release's seeds (`analysis::mic_plan_fold_file_with_groups`; the parser
+/// refuses `--seed` beside `--fold-file`). Ends with lines of its own, which
+/// do not begin with the release line `learn_end_line` writes.
 #[allow(clippy::too_many_arguments)]
 fn learn_mic(
     layout: &Layout,
@@ -1618,9 +1689,12 @@ fn learn_mic(
     seed: u64,
     fold_file: Option<(&std::path::Path, &std::path::Path)>,
     exp_mic_out: Option<&std::path::Path>,
+    exp_mic_groups: Option<&std::path::Path>,
+    program: Option<&grm::analysis::MicProgramConfig>,
     arms: &[MicArmArg],
 ) -> Result<()> {
     let arms: Vec<grm::learn::micplan::Arm> = arms.iter().map(|&a| a.into()).collect();
+    grm::analysis::validate_mic_program_config(&arms, program)?;
     let cfg = learn_config(
         screened_features,
         seed,
@@ -1635,8 +1709,17 @@ fn learn_mic(
             );
         };
         grm::species::ensure_selection_counted(layout, slug)?;
-        let written =
-            grm::analysis::mic_plan_fold_file(layout, slug, file, out, force, &cfg, &arms)?;
+        let written = grm::analysis::mic_plan_fold_file_with_options(
+            layout,
+            slug,
+            file,
+            out,
+            force,
+            &cfg,
+            &arms,
+            exp_mic_groups,
+            program,
+        )?;
         eprintln!("{slug}: MIC plan result written to {}", written.display());
         return Ok(());
     }
@@ -1646,7 +1729,9 @@ fn learn_mic(
         grm::species::ensure_selection_counted(layout, slug)?;
     }
     for slug in species {
-        let written = grm::analysis::mic_plan_species(layout, slug, only, force, &cfg, &arms, out)?;
+        let written = grm::analysis::mic_plan_species_with_options(
+            layout, slug, only, force, &cfg, &arms, out, program,
+        )?;
         eprintln!(
             "{slug}: {} MIC plan results written to {}",
             written.len(),
@@ -1948,10 +2033,38 @@ enum ProgramColumnArg {
     Class,
 }
 
+impl From<ProgramColumnArg> for grm::input_arms::Column {
+    fn from(c: ProgramColumnArg) -> Self {
+        match c {
+            ProgramColumnArg::Symbol => Self::Symbol,
+            ProgramColumnArg::Subclass => Self::Subclass,
+            ProgramColumnArg::Class => Self::Class,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum ProgramRowsArg {
     Amr,
     All,
+}
+
+impl From<ProgramRowsArg> for grm::input_arms::Rows {
+    fn from(r: ProgramRowsArg) -> Self {
+        match r {
+            ProgramRowsArg::Amr => Self::Amr,
+            ProgramRowsArg::All => Self::All,
+        }
+    }
+}
+
+fn parse_non_empty(s: &str) -> std::result::Result<String, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        Err("value must be non-empty".into())
+    } else {
+        Ok(trimmed.to_string())
+    }
 }
 
 /// Turns the C3 input arm on (`input_arms::enable`), after checking what
@@ -2080,6 +2193,12 @@ impl From<TieRuleArg> for grm::learn::tie::TieRule {
 enum MicArmArg {
     Released,
     Ordered,
+    GroupedHoldout,
+    CensoredScreen,
+    Aft,
+    AftAmr,
+    LinearAftAmr,
+    AmrPlusK31Resid,
 }
 
 impl From<MicArmArg> for grm::learn::micplan::Arm {
@@ -2087,6 +2206,12 @@ impl From<MicArmArg> for grm::learn::micplan::Arm {
         match a {
             MicArmArg::Released => Self::Released,
             MicArmArg::Ordered => Self::Ordered,
+            MicArmArg::GroupedHoldout => Self::GroupedHoldout,
+            MicArmArg::CensoredScreen => Self::CensoredScreen,
+            MicArmArg::Aft => Self::Aft,
+            MicArmArg::AftAmr => Self::AftAmr,
+            MicArmArg::LinearAftAmr => Self::LinearAftAmr,
+            MicArmArg::AmrPlusK31Resid => Self::AmrPlusK31Resid,
         }
     }
 }
@@ -2339,6 +2464,7 @@ fn run_curate(
         sigdrug,
         &Selector::Legacy,
         curate::LabelRule::default(),
+        None,
     )
 }
 
@@ -2349,6 +2475,7 @@ fn run_curate_with(
     sigdrug: Option<PathBuf>,
     selector: &Selector,
     label_rule: curate::LabelRule,
+    breakpoint_table: Option<&std::path::Path>,
 ) -> Result<()> {
     // `grm learn` gates each dataset at this minimum; below the outer fold
     // count, a random-split fold lacks a class and `grm learn` stops with an
@@ -2366,11 +2493,6 @@ fn run_curate_with(
         .iter()
         .filter_map(|g| Some((g.genome_id.as_str(), g.mlst.as_deref()?)))
         .collect();
-    let cfg = QcConfig {
-        min_class,
-        label_rule,
-        ..Default::default()
-    };
     let vocab = match &sigdrug {
         Some(dir) => drugs::Vocabulary::load_sigdrug(dir)?,
         None => {
@@ -2379,6 +2501,15 @@ fn run_curate_with(
             );
             drugs::Vocabulary::default()
         }
+    };
+    let table = breakpoint_table
+        .map(|p| grm::breakpoints::BreakpointTable::from_file_with_vocab(p, &vocab))
+        .transpose()?;
+    let cfg = QcConfig {
+        min_class,
+        label_rule,
+        breakpoint_table: table.as_ref().map(grm::breakpoints::BreakpointTable::meta),
+        ..Default::default()
     };
     let mut resolver = drugs::Resolver::new(vocab);
     let check_path = layout.species_check();
@@ -2392,7 +2523,14 @@ fn run_curate_with(
         None
     };
     let wrong_species = check.as_ref().map(|c| c.failures()).unwrap_or_default();
-    let mut curated = curate::curate(&records, &genomes, &cfg, &wrong_species, &mut resolver)?;
+    let mut curated = curate::curate_with_breakpoints(
+        &records,
+        &genomes,
+        &cfg,
+        &wrong_species,
+        &mut resolver,
+        table.as_ref(),
+    )?;
 
     let dir = layout.curated();
     std::fs::create_dir_all(&dir)?;
@@ -2713,9 +2851,426 @@ mod tests {
             None,
             &Selector::Legacy,
             curate::LabelRule::IntermediateAside,
+            None,
         )
         .unwrap();
         assert_eq!(qc(&layout)[0]["label_rule"], "intermediate-aside");
+    }
+
+    #[test]
+    fn curate_breakpoint_table_cli_records_sha256_and_none_preserves_bytes() {
+        // Default CLI parses breakpoint_table as None; --breakpoint-table wires Some.
+        let cli_none = Cli::try_parse_from(["grm", "curate"]).unwrap();
+        let Command::Curate {
+            breakpoint_table: bp_none,
+            ..
+        } = cli_none.command
+        else {
+            panic!("not curate");
+        };
+        assert!(bp_none.is_none());
+
+        let cli_some =
+            Cli::try_parse_from(["grm", "curate", "--breakpoint-table", "bp.tsv"]).unwrap();
+        let Command::Curate {
+            breakpoint_table: bp_some,
+            ..
+        } = cli_some.command
+        else {
+            panic!("not curate");
+        };
+        assert_eq!(bp_some.as_deref(), Some(Path::new("bp.tsv")));
+
+        // Byte-for-byte parity when --breakpoint-table is omitted.
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        species_check_fixture(dir_a.path());
+        species_check_fixture(dir_b.path());
+        let layout_a = Layout::new(dir_a.path());
+        let layout_b = Layout::new(dir_b.path());
+        let folds = grm::learn::eval::EvalConfig::default().folds;
+        run_curate(&layout_a, 30, folds, None).unwrap();
+        run_curate_with(
+            &layout_b,
+            30,
+            folds,
+            None,
+            &Selector::Legacy,
+            curate::LabelRule::default(),
+            None,
+        )
+        .unwrap();
+
+        for name in [
+            "qc.json",
+            "phenotypes.jsonl",
+            "datasets.json",
+            "funnel.json",
+        ] {
+            let bytes_a = std::fs::read(layout_a.curated().join(name)).unwrap();
+            let bytes_b = std::fs::read(layout_b.curated().join(name)).unwrap();
+            assert_eq!(
+                bytes_a, bytes_b,
+                "{name} bytes drifted without breakpoint table"
+            );
+            let text = String::from_utf8(bytes_a).unwrap();
+            assert!(
+                !text.contains("breakpoint_table"),
+                "{name} leaked breakpoint_table"
+            );
+            assert!(!text.contains("public_mic_"), "{name} leaked public_mic_");
+        }
+
+        // Valid TSV records SHA-256 in qc.json and writes public_mic_summary in funnel.json
+        // without changing datasets.json.
+        // Every species, drug, and cut value in this table is made up for tests.
+        let tsv_content = concat!(
+            "species\tantibiotic\tformulation\tmethod\tunits\tindication\ts_le_mg_l\tr_gt_mg_l\tatu_lo_mg_l\tatu_hi_mg_l\tauthority\tedition\tnotes\n",
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t8\t\t\tSYNTHETIC\tv1\tfixture\n",
+        );
+        let bp_path = dir_b.path().join("synthetic_bp.tsv");
+        std::fs::write(&bp_path, tsv_content).unwrap();
+        let expected_table = grm::breakpoints::BreakpointTable::from_file(&bp_path).unwrap();
+
+        run_curate_with(
+            &layout_b,
+            30,
+            folds,
+            None,
+            &Selector::Legacy,
+            curate::LabelRule::default(),
+            Some(&bp_path),
+        )
+        .unwrap();
+
+        let qc_b = curated_json(&layout_b, "qc.json");
+        assert_eq!(
+            qc_b[0]["breakpoint_table"],
+            serde_json::to_value(expected_table.meta()).unwrap()
+        );
+        let funnel_b = curated_json(&layout_b, "funnel.json");
+        assert!(funnel_b.get("public_mic_summary").is_some());
+        assert_eq!(
+            std::fs::read(layout_a.curated().join("datasets.json")).unwrap(),
+            std::fs::read(layout_b.curated().join("datasets.json")).unwrap(),
+            "datasets.json must remain unchanged when --breakpoint-table is supplied"
+        );
+
+        // Invalid TSV (duplicate key) fails closed.
+        let bad_path = dir_b.path().join("bad_bp.tsv");
+        // Synthetic made-up table values.
+        let bad_tsv = concat!(
+            "species\tantibiotic\tformulation\tmethod\tunits\tindication\ts_le_mg_l\tr_gt_mg_l\tatu_lo_mg_l\tatu_hi_mg_l\tauthority\tedition\tnotes\n",
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t8\t\t\tSYNTHETIC\tv1\t\n",
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t2\t8\t\t\tSYNTHETIC\tv1\t\n",
+        );
+        std::fs::write(&bad_path, bad_tsv).unwrap();
+        assert!(
+            run_curate_with(
+                &layout_b,
+                30,
+                folds,
+                None,
+                &Selector::Legacy,
+                curate::LabelRule::default(),
+                Some(&bad_path),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn curate_cli_run_dispatches_breakpoint_table_and_vocabulary() {
+        let dir = tempfile::tempdir().unwrap();
+        let bvbrc_dir = dir.path().join("bvbrc");
+        std::fs::create_dir_all(&bvbrc_dir).unwrap();
+
+        let amr_lines = [
+            serde_json::json!({
+                "genome_id": "test-g1",
+                "antibiotic": "drug-alpha",
+                "resistant_phenotype": "Susceptible",
+                "measurement_value": "0.5",
+                "measurement_unit": "mg/L",
+                "laboratory_typing_method": "Broth dilution",
+            }),
+            serde_json::json!({
+                "genome_id": "test-g2",
+                "antibiotic": "drug-alpha-syn",
+                "resistant_phenotype": "Resistant",
+                "measurement_value": "16",
+                "measurement_unit": "mg/L",
+                "laboratory_typing_method": "Broth dilution",
+            }),
+        ]
+        .iter()
+        .map(|row| format!("{row}\n"))
+        .collect::<String>();
+        std::fs::write(bvbrc_dir.join("genome_amr.jsonl"), amr_lines).unwrap();
+
+        let genome_lines = ["test-g1", "test-g2"]
+            .iter()
+            .map(|id| {
+                format!(
+                    "{}\n",
+                    serde_json::json!({
+                        "genome_id": id,
+                        "species": "Species alpha",
+                        "genome_length": "5000000",
+                    })
+                )
+            })
+            .collect::<String>();
+        std::fs::write(bvbrc_dir.join("genomes.jsonl"), genome_lines).unwrap();
+
+        let vocab_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            vocab_dir.path().join("preferred_ingredients.tsv"),
+            "value\tpreferred_name\tclassification\ndrug-alpha\tdrug-alpha\tgeneric\n",
+        )
+        .unwrap();
+        std::fs::write(
+            vocab_dir.path().join("preferred_base_names.tsv"),
+            "value\tpreferred_name\tclassification\n",
+        )
+        .unwrap();
+        std::fs::write(
+            vocab_dir.path().join("brand_generic_folds.tsv"),
+            "observed\tcanonical\ndrug-alpha-syn\tdrug-alpha\n",
+        )
+        .unwrap();
+        for file in ["drug_name_typo_folds.tsv", "ingredient_abbrev_folds.tsv"] {
+            std::fs::write(vocab_dir.path().join(file), "observed\tcanonical\n").unwrap();
+        }
+        std::fs::write(
+            vocab_dir.path().join("salt_base_ingredients.tsv"),
+            "ingredient_name\tsalt_base_ingredient\n",
+        )
+        .unwrap();
+
+        // Every species, drug, and cut value in this table is made up for tests.
+        let tsv_content = concat!(
+            "species\tantibiotic\tformulation\tmethod\tunits\tindication\ts_le_mg_l\tr_gt_mg_l\tatu_lo_mg_l\tatu_hi_mg_l\tauthority\tedition\tnotes\n",
+            "Species alpha\tdrug-alpha-syn\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\tdispatch\n",
+        );
+        let bp_path = dir.path().join("dispatch_bp.tsv");
+        std::fs::write(&bp_path, tsv_content).unwrap();
+
+        let vocab = drugs::Vocabulary::load_sigdrug(vocab_dir.path()).unwrap();
+        let expected_meta =
+            grm::breakpoints::BreakpointTable::from_file_with_vocab(&bp_path, &vocab)
+                .unwrap()
+                .meta();
+
+        let folds = grm::learn::eval::EvalConfig::default().folds;
+        let cli = Cli::try_parse_from([
+            "grm",
+            "--data",
+            dir.path().to_str().unwrap(),
+            "curate",
+            "--cap",
+            "30",
+            "--min-class",
+            &folds.to_string(),
+            "--sigdrug-vocabulary",
+            vocab_dir.path().to_str().unwrap(),
+            "--breakpoint-table",
+            bp_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        run(cli).unwrap();
+
+        let layout = Layout::new(dir.path());
+        let qc = curated_json(&layout, "qc.json");
+        assert_eq!(
+            qc[0]["breakpoint_table"],
+            serde_json::to_value(&expected_meta).unwrap()
+        );
+        assert_eq!(qc[0]["breakpoint_table"]["authority"], "SYNTHETIC");
+        assert_eq!(qc[0]["breakpoint_table"]["edition"], "v1");
+        assert_eq!(qc[0]["breakpoint_table"]["entries"], 1);
+        assert_eq!(qc[0]["breakpoint_table"]["sha256"], expected_meta.sha256);
+
+        let funnel = curated_json(&layout, "funnel.json");
+        let summary = &funnel["public_mic_summary"];
+        assert_eq!(summary["pairs_public_mic_rs"], 2);
+        assert_eq!(summary["pairs_public_mic_no_entry"], 0);
+        assert_eq!(summary["pairs_reported_and_public_agree"], 2);
+        assert_eq!(summary["pairs_reported_and_public_discordant"], 0);
+
+        let phenotypes: Vec<curate::Phenotype> =
+            bvbrc::read_jsonl(&layout.curated().join("phenotypes.jsonl")).unwrap();
+        assert_eq!(phenotypes.len(), 2);
+        let g1 = phenotypes
+            .iter()
+            .find(|p| p.genome_id == "test-g1")
+            .unwrap();
+        let g2 = phenotypes
+            .iter()
+            .find(|p| p.genome_id == "test-g2")
+            .unwrap();
+        assert_eq!(g1.public_mic_call, Some(curate::Call::S));
+        assert_eq!(g1.public_mic_status.as_deref(), Some("s"));
+        assert_eq!(g2.public_mic_call, Some(curate::Call::R));
+        assert_eq!(g2.public_mic_status.as_deref(), Some("r"));
+    }
+
+    #[test]
+    fn curate_cli_run_rejects_missing_breakpoint_table_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let bvbrc_dir = dir.path().join("bvbrc");
+        std::fs::create_dir_all(&bvbrc_dir).unwrap();
+
+        let amr_line = format!(
+            "{}\n",
+            serde_json::json!({
+                "genome_id": "madeup_g1",
+                "antibiotic": "drug-alpha",
+                "resistant_phenotype": "Susceptible",
+                "measurement_value": "0.5",
+                "measurement_unit": "mg/L",
+                "laboratory_typing_method": "Broth dilution",
+            })
+        );
+        std::fs::write(bvbrc_dir.join("genome_amr.jsonl"), amr_line).unwrap();
+        let genome_line = format!(
+            "{}\n",
+            serde_json::json!({
+                "genome_id": "madeup_g1",
+                "species": "Species alpha",
+                "genome_length": "5000000",
+            })
+        );
+        std::fs::write(bvbrc_dir.join("genomes.jsonl"), genome_line).unwrap();
+
+        let missing_path = dir.path().join("does_not_exist_breakpoints.tsv");
+        let folds = grm::learn::eval::EvalConfig::default().folds;
+        let cli = Cli::try_parse_from([
+            "grm",
+            "--data",
+            dir.path().to_str().unwrap(),
+            "curate",
+            "--cap",
+            "30",
+            "--min-class",
+            &folds.to_string(),
+            "--breakpoint-table",
+            missing_path.to_str().unwrap(),
+        ])
+        .unwrap();
+
+        // f61: missing --breakpoint-table path stops with an error naming the path and writes 0 files.
+        let err = run(cli).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&missing_path.display().to_string()),
+            "expected missing table path in error, got: {err}"
+        );
+        let curated_dir = Layout::new(dir.path()).curated();
+        assert!(
+            !curated_dir.exists(),
+            "expected 0 curated files when --breakpoint-table is missing"
+        );
+    }
+
+    #[test]
+    fn curate_cli_run_admits_measurement_only_record_into_curated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let bvbrc_dir = dir.path().join("bvbrc");
+        std::fs::create_dir_all(&bvbrc_dir).unwrap();
+
+        let amr_line = format!(
+            "{}\n",
+            serde_json::json!({
+                "genome_id": "madeup_g_meas",
+                "antibiotic": "drug-alpha",
+                "measurement": "<=0.5",
+                "measurement_unit": "ug/mL",
+                "laboratory_typing_method": "Broth dilution",
+            })
+        );
+        std::fs::write(bvbrc_dir.join("genome_amr.jsonl"), amr_line).unwrap();
+        let genome_line = format!(
+            "{}\n",
+            serde_json::json!({
+                "genome_id": "madeup_g_meas",
+                "species": "Species alpha",
+                "genome_length": "5000000",
+            })
+        );
+        std::fs::write(bvbrc_dir.join("genomes.jsonl"), genome_line).unwrap();
+
+        let vocab_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            vocab_dir.path().join("preferred_ingredients.tsv"),
+            "value\tpreferred_name\tclassification\ndrug-alpha\tdrug-alpha\tgeneric\n",
+        )
+        .unwrap();
+        std::fs::write(
+            vocab_dir.path().join("preferred_base_names.tsv"),
+            "value\tpreferred_name\tclassification\n",
+        )
+        .unwrap();
+        for file in [
+            "drug_name_typo_folds.tsv",
+            "brand_generic_folds.tsv",
+            "ingredient_abbrev_folds.tsv",
+        ] {
+            std::fs::write(vocab_dir.path().join(file), "observed\tcanonical\n").unwrap();
+        }
+        std::fs::write(
+            vocab_dir.path().join("salt_base_ingredients.tsv"),
+            "ingredient_name\tsalt_base_ingredient\n",
+        )
+        .unwrap();
+
+        // Every species, drug, and cut value in this table is made up for tests.
+        let tsv_content = concat!(
+            "species\tantibiotic\tformulation\tmethod\tunits\tindication\ts_le_mg_l\tr_gt_mg_l\tatu_lo_mg_l\tatu_hi_mg_l\tauthority\tedition\tnotes\n",
+            "Species alpha\tdrug-alpha\tsingle\tmic\tmg/L\tsystemic\t1\t4\t\t\tSYNTHETIC\tv1\t\n",
+        );
+        let bp_path = dir.path().join("meas_only_bp.tsv");
+        std::fs::write(&bp_path, tsv_content).unwrap();
+
+        let folds = grm::learn::eval::EvalConfig::default().folds;
+        let cli = Cli::try_parse_from([
+            "grm",
+            "--data",
+            dir.path().to_str().unwrap(),
+            "curate",
+            "--cap",
+            "30",
+            "--min-class",
+            &folds.to_string(),
+            "--sigdrug-vocabulary",
+            vocab_dir.path().to_str().unwrap(),
+            "--breakpoint-table",
+            bp_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        run(cli).unwrap();
+
+        let layout = Layout::new(dir.path());
+        let phenotypes: Vec<curate::Phenotype> =
+            bvbrc::read_jsonl(&layout.curated().join("phenotypes.jsonl")).unwrap();
+        assert_eq!(phenotypes.len(), 1);
+        assert_eq!(phenotypes[0].genome_id, "madeup_g_meas");
+        assert_eq!(phenotypes[0].reported, None);
+        assert_eq!(phenotypes[0].label, None);
+        assert_eq!(phenotypes[0].public_mic_call, Some(curate::Call::S));
+        assert_eq!(phenotypes[0].public_mic_status.as_deref(), Some("s"));
+
+        let provenance: Vec<curate::PairProvenance> =
+            bvbrc::read_jsonl(&layout.curated().join("provenance.jsonl")).unwrap();
+        assert_eq!(provenance.len(), 1);
+        assert_eq!(provenance[0].genome_id, "madeup_g_meas");
+        assert_eq!(provenance[0].antibiotic, "drug-alpha");
+        assert_eq!(provenance[0].n_records, 1);
+
+        let funnel = curated_json(&layout, "funnel.json");
+        assert_eq!(funnel["records_no_measure"], 0);
+        assert_eq!(funnel["pairs_unlabeled"], 1);
+        assert_eq!(funnel["public_mic_summary"]["pairs_public_mic_rs"], 1);
     }
 
     #[test]
@@ -4085,11 +4640,303 @@ mod tests {
             42,
             None,
             None,
+            None,
+            None,
             &[MicArmArg::Released],
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("--exp-mic-out"));
         assert!(!dir.path().join("data").exists());
+    }
+
+    #[test]
+    fn learn_parses_grouped_censored_and_aft_mic_arms_and_study_groups() {
+        let parse = |rest: &[&str]| {
+            Cli::try_parse_from(["grm", "learn", "--species", "s"].iter().chain(rest))
+        };
+        let Command::Learn {
+            exp_mic,
+            exp_mic_out,
+            exp_mic_groups,
+            ..
+        } = parse(&[
+            "--exp-mic",
+            "grouped-holdout,censored-screen,aft",
+            "--exp-mic-out",
+            "o",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!(
+            exp_mic,
+            vec![
+                MicArmArg::GroupedHoldout,
+                MicArmArg::CensoredScreen,
+                MicArmArg::Aft,
+            ]
+        );
+        assert_eq!((exp_mic_out, exp_mic_groups), (Some("o".into()), None));
+
+        let Command::Learn {
+            exp_mic,
+            exp_mic_groups,
+            ..
+        } = parse(&[
+            "--exp-mic",
+            "aft",
+            "--fold-file",
+            "f.json",
+            "--fold-out",
+            "o",
+            "--exp-mic-groups",
+            "studies.jsonl",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!(exp_mic, vec![MicArmArg::Aft]);
+        assert_eq!(exp_mic_groups, Some("studies.jsonl".into()));
+
+        // --exp-mic-groups requires both --exp-mic and --fold-file.
+        assert!(
+            parse(&[
+                "--exp-mic",
+                "aft",
+                "--exp-mic-out",
+                "o",
+                "--exp-mic-groups",
+                "studies.jsonl",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--fold-file",
+                "f.json",
+                "--fold-out",
+                "o",
+                "--exp-mic-groups",
+                "studies.jsonl",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn learn_parses_amr_mic_arms_and_program_flags_and_rejects_missing_tables() {
+        let parse = |rest: &[&str]| {
+            Cli::try_parse_from(["grm", "learn", "--species", "s"].iter().chain(rest))
+        };
+        let Command::Learn {
+            exp_mic,
+            exp_mic_out,
+            exp_mic_program_tables,
+            exp_mic_program_column,
+            exp_mic_program_rows,
+            exp_mic_program_version,
+            ..
+        } = parse(&[
+            "--exp-mic",
+            "aft-amr,linear-aft-amr,amr-plus-k31-resid",
+            "--exp-mic-out",
+            "o",
+            "--exp-mic-program-tables",
+            "tables",
+            "--exp-mic-program-column",
+            "subclass",
+            "--exp-mic-program-rows",
+            "all",
+            "--exp-mic-program-version",
+            "4.2.7/2026-08-07.1",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!(
+            exp_mic,
+            vec![
+                MicArmArg::AftAmr,
+                MicArmArg::LinearAftAmr,
+                MicArmArg::AmrPlusK31Resid,
+            ]
+        );
+        assert_eq!(exp_mic_out, Some("o".into()));
+        assert_eq!(exp_mic_program_tables, Some("tables".into()));
+        assert_eq!(exp_mic_program_column, ProgramColumnArg::Subclass);
+        assert_eq!(exp_mic_program_rows, ProgramRowsArg::All);
+        assert_eq!(
+            exp_mic_program_version,
+            Some("4.2.7/2026-08-07.1".to_string())
+        );
+
+        // Defaults for column/rows/version when only --exp-mic-program-tables is passed.
+        let Command::Learn {
+            exp_mic_program_column,
+            exp_mic_program_rows,
+            exp_mic_program_version,
+            ..
+        } = parse(&[
+            "--exp-mic",
+            "aft-amr",
+            "--exp-mic-out",
+            "o",
+            "--exp-mic-program-tables",
+            "tables",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!(exp_mic_program_column, ProgramColumnArg::Symbol);
+        assert_eq!(exp_mic_program_rows, ProgramRowsArg::Amr);
+        assert_eq!(exp_mic_program_version, None);
+
+        // Program sub-flags require --exp-mic-program-tables, which requires --exp-mic;
+        // empty/whitespace version is rejected.
+        for bad in [
+            &["--exp-mic-program-tables", "tables"][..],
+            &[
+                "--exp-mic",
+                "aft-amr",
+                "--exp-mic-out",
+                "o",
+                "--exp-mic-program-column",
+                "class",
+            ],
+            &[
+                "--exp-mic",
+                "aft-amr",
+                "--exp-mic-out",
+                "o",
+                "--exp-mic-program-rows",
+                "all",
+            ],
+            &[
+                "--exp-mic",
+                "aft-amr",
+                "--exp-mic-out",
+                "o",
+                "--exp-mic-program-version",
+                "4.2.7",
+            ],
+            &[
+                "--exp-mic",
+                "aft-amr",
+                "--exp-mic-out",
+                "o",
+                "--exp-mic-program-tables",
+                "tables",
+                "--exp-mic-program-version",
+                "",
+            ],
+            &[
+                "--exp-mic",
+                "aft-amr",
+                "--exp-mic-out",
+                "o",
+                "--exp-mic-program-tables",
+                "tables",
+                "--exp-mic-program-version",
+                "   ",
+            ],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+
+        // Running any AMR arm without --exp-mic-program-tables stops before reading data.
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        let species = ["s".to_string()];
+        let out_dir = dir.path().join("out");
+        for arm in [
+            MicArmArg::AftAmr,
+            MicArmArg::LinearAftAmr,
+            MicArmArg::AmrPlusK31Resid,
+        ] {
+            let err = learn_mic(
+                &layout,
+                &species,
+                &[],
+                false,
+                10,
+                42,
+                None,
+                Some(&out_dir),
+                None,
+                None,
+                &[arm],
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("--exp-mic-program-tables"),
+                "{arm:?}: {err:#}"
+            );
+            assert!(!dir.path().join("data").exists());
+        }
+
+        // Non-directory --exp-mic-program-tables also fails upfront.
+        let not_dir = dir.path().join("missing_dir");
+        let prog = grm::analysis::MicProgramConfig {
+            tables: not_dir,
+            column: grm::input_arms::Column::Symbol,
+            rows: grm::input_arms::Rows::Amr,
+            catalog_version: None,
+        };
+        let err = learn_mic(
+            &layout,
+            &species,
+            &[],
+            false,
+            10,
+            42,
+            None,
+            Some(&out_dir),
+            None,
+            Some(&prog),
+            &[MicArmArg::AftAmr],
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("is not a directory"), "{err:#}");
+        assert!(!dir.path().join("data").exists());
+
+        // Passing --exp-mic-program-tables without any AMR arm fails closed before reading data.
+        let real_tables = dir.path().join("real_tables");
+        std::fs::create_dir_all(&real_tables).unwrap();
+        let prog_ok = grm::analysis::MicProgramConfig {
+            tables: real_tables,
+            column: grm::input_arms::Column::Symbol,
+            rows: grm::input_arms::Rows::Amr,
+            catalog_version: None,
+        };
+        for arm in [MicArmArg::Released, MicArmArg::Ordered, MicArmArg::Aft] {
+            let err = learn_mic(
+                &layout,
+                &species,
+                &[],
+                false,
+                10,
+                42,
+                None,
+                Some(&out_dir),
+                None,
+                Some(&prog_ok),
+                &[arm],
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("requires at least one AMR arm"),
+                "{arm:?}: {err:#}"
+            );
+            assert!(!dir.path().join("data").exists());
+        }
     }
 
     #[test]
@@ -4768,6 +5615,7 @@ mod tests {
             None,
             &rule,
             curate::LabelRule::default(),
+            None,
         )
         .unwrap();
         let species_dir = layout.species_dir("escherichia_coli");
@@ -5113,6 +5961,9 @@ mod tests {
                 methods: vec![],
                 standards: vec![],
                 n_records: 1,
+                public_mic_call: None,
+                public_mic_atu: None,
+                public_mic_status: None,
             });
         }
         let names: Vec<&str> = ids.iter().map(String::as_str).collect();
@@ -6343,8 +7194,8 @@ mod tests {
     /// and MLST groups. Run on a synthetic raw root before and after every
     /// genome gets a collection date, with each selection rule, it writes the
     /// same curated files and species files. The one allowance is the key
-    /// order of `qc.json`'s failure map, a `HashMap` written as it iterates,
-    /// which differs between two runs of `main` too; it is compared as JSON.
+    /// order of `qc.json`'s failure map, which ran in no fixed order before
+    /// the map was written in genome id order; it is compared as JSON.
     /// No curated file holds the word `collection` or a date text of the
     /// fixture.
     #[test]

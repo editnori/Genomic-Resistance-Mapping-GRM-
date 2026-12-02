@@ -58,8 +58,8 @@ fn final_mix64(mut x: u64) -> u64 {
 }
 
 /// Reusable streaming reader over plain or `.gz` FASTA/FASTQ preserving FASTQ
-/// Phred quality bytes.
-struct SeqQualReader {
+/// Phred quality bytes and rejecting mixed FASTA/FASTQ records.
+pub(crate) struct SeqQualReader {
     reader: Box<dyn BufRead + Send>,
     path_display: String,
     line_buf: Vec<u8>,
@@ -67,12 +67,14 @@ struct SeqQualReader {
     plus_buf: Vec<u8>,
     qual_buf: Vec<u8>,
     in_fasta: bool,
-    saw_fastq: bool,
+    /// `None` until the first record header is observed, `Some(false)` for
+    /// FASTA, `Some(true)` for FASTQ.
+    detected_is_fastq: Option<bool>,
     eof: bool,
 }
 
 impl SeqQualReader {
-    fn open(path: &Path) -> Result<Self> {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
         let reader = fasta::open(path)?;
         Ok(Self {
             reader,
@@ -82,17 +84,18 @@ impl SeqQualReader {
             plus_buf: Vec::with_capacity(16),
             qual_buf: Vec::with_capacity(512),
             in_fasta: false,
-            saw_fastq: false,
+            detected_is_fastq: None,
             eof: false,
         })
     }
 
-    fn saw_fastq(&self) -> bool {
-        self.saw_fastq
+    pub(crate) fn detected_is_fastq(&self) -> Option<bool> {
+        self.detected_is_fastq
     }
 
-    fn for_each_record(
+    pub(crate) fn for_each_record_with_expected(
         &mut self,
+        expected_is_fastq: Option<bool>,
         mut f: impl FnMut(&[u8], Option<&[u8]>) -> Result<()>,
     ) -> Result<()> {
         while !self.eof {
@@ -104,14 +107,35 @@ impl SeqQualReader {
             trim_newline(&mut self.line_buf);
             match self.line_buf.first() {
                 Some(b'>') => {
+                    ensure!(
+                        expected_is_fastq != Some(true),
+                        "{}: mixed FASTA and FASTQ inputs are not supported in a single preflight run",
+                        self.path_display
+                    );
+                    ensure!(
+                        self.detected_is_fastq != Some(true),
+                        "{}: mixed FASTA and FASTQ records in one file",
+                        self.path_display
+                    );
+                    self.detected_is_fastq = Some(false);
                     if self.in_fasta {
                         f(&self.seq_buf, None)?;
                     }
                     self.seq_buf.clear();
                     self.in_fasta = true;
                 }
-                Some(b'@') if !self.in_fasta || self.seq_buf.is_empty() => {
-                    self.saw_fastq = true;
+                Some(b'@') => {
+                    ensure!(
+                        expected_is_fastq != Some(false),
+                        "{}: mixed FASTA and FASTQ inputs are not supported in a single preflight run",
+                        self.path_display
+                    );
+                    ensure!(
+                        self.detected_is_fastq != Some(false),
+                        "{}: mixed FASTA and FASTQ records in one file",
+                        self.path_display
+                    );
+                    self.detected_is_fastq = Some(true);
 
                     self.seq_buf.clear();
                     let n_seq = self.reader.read_until(b'\n', &mut self.seq_buf)?;
@@ -246,11 +270,11 @@ impl NtHash64 {
     ) {
         self.reset();
         let use_qual = min_qual > 0 && qual.is_some();
-        let qual_floor = 33u8.saturating_add(min_qual);
+        let qual_floor = 33u16 + u16::from(min_qual);
         let qslice = qual.unwrap_or(&[]);
         for (i, &b) in seq.iter().enumerate() {
             let c = CODE[b as usize];
-            if c > 3 || (use_qual && qslice.get(i).copied().unwrap_or(0) < qual_floor) {
+            if c > 3 || (use_qual && u16::from(qslice.get(i).copied().unwrap_or(0)) < qual_floor) {
                 self.reset();
                 continue;
             }
@@ -498,19 +522,19 @@ pub fn preflight_inputs_with_options(
     let mut valid_bases = 0u64;
     let mut gc_bases = 0u64;
     let mut total_occ = 0u64;
-    let mut saw_fastq = false;
-    let qual_floor = 33u8.saturating_add(min_qual);
+    let mut input_is_fastq: Option<bool> = None;
+    let qual_floor = 33u16 + u16::from(min_qual);
 
     for path in inputs {
         let mut reader = SeqQualReader::open(path)?;
-        reader.for_each_record(|seq, qual| {
+        reader.for_each_record_with_expected(input_is_fastq, |seq, qual| {
             total_records += 1;
             total_bases += seq.len() as u64;
             let use_qual = min_qual > 0 && qual.is_some();
             let qslice = qual.unwrap_or(&[]);
             for (i, &b) in seq.iter().enumerate() {
                 let c = CODE[b as usize];
-                if c <= 3 && (!use_qual || qslice[i] >= qual_floor) {
+                if c <= 3 && (!use_qual || u16::from(qslice[i]) >= qual_floor) {
                     valid_bases += 1;
                     if c == 1 || c == 2 {
                         gc_bases += 1;
@@ -524,8 +548,19 @@ pub fn preflight_inputs_with_options(
             });
             Ok(())
         })?;
-        saw_fastq |= reader.saw_fastq();
+        if let Some(file_is_fastq) = reader.detected_is_fastq() {
+            if let Some(prev_is_fastq) = input_is_fastq {
+                ensure!(
+                    file_is_fastq == prev_is_fastq,
+                    "{}: mixed FASTA and FASTQ inputs are not supported in a single preflight run",
+                    path.display()
+                );
+            } else {
+                input_is_fastq = Some(file_is_fastq);
+            }
+        }
     }
+    let saw_fastq = input_is_fastq == Some(true);
 
     let f0_hll_est = hll.estimate().round() as u64;
     let (f0_sample, f1_est, f2_plus_est, peak_coverage_est, sample_exact) = sketch.summary();
@@ -620,6 +655,7 @@ pub fn preflight_inputs_with_options(
 
 #[cfg(test)]
 mod tests {
+    // All test inputs in this module are made up (synthetic).
     use super::*;
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
@@ -667,6 +703,324 @@ mod tests {
             n1.for_each_hash(&rc, None, 0, |h| h_rc.push(h));
             h_rc.reverse();
             assert_eq!(h_fwd, h_rc, "strand mismatch at k={k}");
+        }
+    }
+
+    #[test]
+    fn min_qual_above_222_masks_q222_bases_without_u8_saturation() {
+        let dir = tempfile::tempdir().unwrap();
+        let seq = [b"ACGT".as_slice(), b"CCGG", b"TTAA", b"GGCC"].concat();
+        let q222 = vec![0xFFu8; seq.len()];
+        let mut q221_mid = q222.clone();
+        q221_mid[8] = 0xFEu8; // Q221
+
+        // Direct NtHash64::for_each_hash boundary check at Q222 / Q223 / Q255.
+        let mut nth = NtHash64::new(5);
+        let mut h222 = Vec::new();
+        nth.for_each_hash(&seq, Some(&q222), 222, |h| h222.push(h));
+        assert_eq!(h222.len(), seq.len() - 4);
+
+        let mut h223 = Vec::new();
+        nth.for_each_hash(&seq, Some(&q222), 223, |h| h223.push(h));
+        assert!(h223.is_empty(), "min_qual=223 must mask all Q222 bases");
+
+        let mut h255 = Vec::new();
+        nth.for_each_hash(&seq, Some(&q222), 255, |h| h255.push(h));
+        assert!(h255.is_empty(), "min_qual=255 must mask all Q222 bases");
+
+        // End-to-end preflight_inputs on raw binary Q222 FASTQ bytes.
+        let fq_path = dir.path().join("q222.fq");
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"@r_q222\n");
+        raw.extend_from_slice(&seq);
+        raw.extend_from_slice(b"\n+\n");
+        raw.extend_from_slice(&q222);
+        raw.push(b'\n');
+        raw.extend_from_slice(b"@r_q221_mid\n");
+        raw.extend_from_slice(&seq);
+        raw.extend_from_slice(b"\n+\n");
+        raw.extend_from_slice(&q221_mid);
+        raw.push(b'\n');
+        std::fs::write(&fq_path, &raw).unwrap();
+
+        let pf222 = preflight_inputs(std::slice::from_ref(&fq_path), 5, 222).unwrap();
+        assert_eq!(pf222.total_bases, 32);
+        assert_eq!(pf222.valid_bases, 31, "only the single Q221 base is masked");
+        assert!(pf222.total_kmer_occurrences > 0);
+        assert!(pf222.f0_est > 0);
+
+        for mq in [223u8, 255u8] {
+            let pf = preflight_inputs(std::slice::from_ref(&fq_path), 5, mq).unwrap();
+            assert_eq!(pf.total_bases, 32);
+            assert_eq!(
+                pf.valid_bases, 0,
+                "min_qual={mq} must mask all bases including Q222 (0xFF)"
+            );
+            assert_eq!(pf.gc_fraction, 0.0);
+            assert_eq!(pf.total_kmer_occurrences, 0);
+            assert_eq!(pf.f0_est, 0);
+        }
+    }
+
+    #[test]
+    fn seq_qual_reader_rejects_mixed_fasta_and_fastq_within_and_across_files() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1) Non-empty FASTA record followed by FASTQ record in one file.
+        let fa_then_fq = dir.path().join("fa_then_fq.seq");
+        std::fs::write(&fa_then_fq, b">c1\nACGTACGT\n@r1\nACGTACGT\n+\nIIIIIIII\n").unwrap();
+        let err = preflight_inputs(&[fa_then_fq], 5, 0).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("mixed FASTA and FASTQ"),
+            "unexpected err: {err:#}"
+        );
+
+        // 2) Empty FASTA record followed by FASTQ record in one file.
+        let empty_fa_then_fq = dir.path().join("empty_fa_then_fq.seq");
+        std::fs::write(&empty_fa_then_fq, b">empty\n@r1\nACGTACGT\n+\nIIIIIIII\n").unwrap();
+        let err = preflight_inputs(&[empty_fa_then_fq], 5, 0).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("mixed FASTA and FASTQ"),
+            "unexpected err: {err:#}"
+        );
+
+        // 3) FASTQ record followed by FASTA record in one file.
+        let fq_then_fa = dir.path().join("fq_then_fa.seq");
+        std::fs::write(&fq_then_fa, b"@r1\nACGTACGT\n+\nIIIIIIII\n>c1\nACGTACGT\n").unwrap();
+        let err = preflight_inputs(&[fq_then_fa], 5, 0).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("mixed FASTA and FASTQ"),
+            "unexpected err: {err:#}"
+        );
+
+        // 4) Mixed FASTA and FASTQ across separate input files (both orders,
+        //    plus empty-record FASTA file + FASTQ file).
+        let fa_only = dir.path().join("only.fna");
+        std::fs::write(&fa_only, b">c1\nACGTACGT\n").unwrap();
+        let fa_empty_rec = dir.path().join("empty_rec.fna");
+        std::fs::write(&fa_empty_rec, b">empty\n").unwrap();
+        let fq_only = dir.path().join("only.fq");
+        std::fs::write(&fq_only, b"@r1\nACGTACGT\n+\n>@IIIIII\n").unwrap();
+
+        for pair in [
+            vec![fa_only.clone(), fq_only.clone()],
+            vec![fq_only.clone(), fa_only.clone()],
+            vec![fa_empty_rec, fq_only.clone()],
+        ] {
+            let err = preflight_inputs(&pair, 5, 0).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("mixed FASTA and FASTQ"),
+                "mixed files {pair:?} unexpected err: {err:#}"
+            );
+        }
+
+        // 5) Positive sanity: FASTQ quality starting with '>' and '@' succeeds,
+        //    empty file + FASTQ file succeeds, and FASTA with empty record + contig succeeds.
+        let empty_file = dir.path().join("empty.seq");
+        std::fs::write(&empty_file, b"").unwrap();
+        let ok_fq = preflight_inputs(&[empty_file, fq_only], 5, 0).unwrap();
+        assert_eq!(ok_fq.total_records, 1);
+        assert_eq!(ok_fq.spss_archive_profile, "reads");
+
+        let fa_with_empty = dir.path().join("with_empty.fna");
+        std::fs::write(&fa_with_empty, b">empty\n>c2\nACGTACGT\n").unwrap();
+        let ok_fa = preflight_inputs(&[fa_with_empty], 5, 0).unwrap();
+        assert_eq!(ok_fa.total_records, 2);
+        assert_eq!(ok_fa.total_bases, 8);
+    }
+
+    #[test]
+    fn nthash64_pins_exact_fwd_rev_and_canonical_outputs() {
+        assert_eq!(final_mix64(0x1234_5678_9abc_def0), 0x9629_f58e_8ec5_b906);
+
+        // Fixed 12-base made-up sequence at k = 5 (8 windows, wrapping ring buffer
+        // twice and exercising both fwd < rev and rev < fwd canonical choices).
+        let seq = [b"ACGTT".as_slice(), b"ACGCA", b"GT"].concat();
+        let expected: [(u64, u64, u64); 8] = [
+            (
+                0x6ad8_1610_8fc4_ef5c,
+                0xf7e9_c9e8_2a17_2e93,
+                0x49a5_c80a_396a_448d,
+            ),
+            (
+                0x83b3_9e2c_c0f5_7ead,
+                0x09f2_5ac4_319f_e899,
+                0x9385_b7c8_1e3c_2d4e,
+            ),
+            (
+                0x6de2_844d_a2cc_9733,
+                0x21c2_5b79_b094_de88,
+                0x857e_e328_bd6a_a9cc,
+            ),
+            (
+                0x91b3_e4ac_152f_7bef,
+                0x25a3_f1b6_c9d9_5a70,
+                0xc2a8_6cb9_c306_37f0,
+            ),
+            (
+                0x3cc3_bb69_4976_7f68,
+                0xe50c_6cab_7b34_b5b8,
+                0x7157_5994_dc90_b6f7,
+            ),
+            (
+                0x4e82_3d7f_df52_131f,
+                0xe904_9383_1b45_2c3b,
+                0x383e_19f2_5e9f_7753,
+            ),
+            (
+                0x6eca_0c25_0ede_e2a3,
+                0xbc14_12e3_0931_98a2,
+                0xfd1b_de00_d76d_8d47,
+            ),
+            (
+                0x4cb8_ae0f_149b_d838,
+                0xa7ed_321c_dca5_ae1f,
+                0xbb74_6e8e_4d81_f8a4,
+            ),
+        ];
+
+        let mut nth = NtHash64::new(5);
+        let mut win_idx = 0usize;
+        let mut saw_fwd_min = false;
+        let mut saw_rev_min = false;
+        for &b in &seq {
+            let c = CODE[b as usize];
+            if let Some(h) = nth.push(c) {
+                let (want_fwd, want_rev, want_h) = expected[win_idx];
+                assert_eq!(nth.fwd, want_fwd, "window {win_idx} fwd mismatch");
+                assert_eq!(nth.rev, want_rev, "window {win_idx} rev mismatch");
+                assert_eq!(h, want_h, "window {win_idx} canonical hash mismatch");
+                if want_fwd < want_rev {
+                    saw_fwd_min = true;
+                } else {
+                    saw_rev_min = true;
+                }
+                win_idx += 1;
+            }
+        }
+        assert_eq!(win_idx, expected.len());
+        assert!(saw_fwd_min && saw_rev_min);
+    }
+
+    #[test]
+    fn hll14_linear_counting_switch_between_24576_and_40960() {
+        let m = HyperLogLog14::M as f64;
+
+        // 1) F0 = 32,000 sits strictly inside (1.5 * M = 24,576, 2.5 * M = 40,960],
+        //    so HyperLogLog14 MUST return LinearCounting, not raw HLL.
+        let mut hll_mid = HyperLogLog14::new();
+        for i in 0u64..32_000 {
+            hll_mid.add(final_mix64(i));
+        }
+        let mut sum_mid = 0.0f64;
+        let mut zeros_mid = 0usize;
+        for &r in &hll_mid.regs {
+            if r == 0 {
+                zeros_mid += 1;
+            }
+            sum_mid += 2.0f64.powi(-(r as i32));
+        }
+        let raw_mid = HyperLogLog14::ALPHA * m * m / sum_mid;
+        let lc_mid = m * (m / zeros_mid as f64).ln();
+        assert!(
+            raw_mid > 24_576.0 && raw_mid <= 40_960.0,
+            "expected raw_mid in (24576, 40960], got {raw_mid}"
+        );
+        assert!(zeros_mid > 0);
+        assert!(
+            (raw_mid - lc_mid).abs() > 100.0,
+            "expected raw ({raw_mid}) and lc ({lc_mid}) to differ clearly"
+        );
+        assert!(
+            (hll_mid.estimate() - lc_mid).abs() < 1e-9,
+            "expected LinearCounting {lc_mid}, got {} (raw={raw_mid})",
+            hll_mid.estimate()
+        );
+
+        // 2) F0 = 60,000 pushes raw > 2.5 * M = 40,960 while zeros > 0 still holds,
+        //    so HyperLogLog14 MUST switch to raw HLL, not LinearCounting.
+        let mut hll_high = HyperLogLog14::new();
+        for i in 0u64..60_000 {
+            hll_high.add(final_mix64(i));
+        }
+        let mut sum_high = 0.0f64;
+        let mut zeros_high = 0usize;
+        for &r in &hll_high.regs {
+            if r == 0 {
+                zeros_high += 1;
+            }
+            sum_high += 2.0f64.powi(-(r as i32));
+        }
+        let raw_high = HyperLogLog14::ALPHA * m * m / sum_high;
+        let lc_high = m * (m / zeros_high as f64).ln();
+        assert!(
+            raw_high > 40_960.0,
+            "expected raw_high > 40960, got {raw_high}"
+        );
+        assert!(zeros_high > 0);
+        assert!((raw_high - lc_high).abs() > 100.0);
+        assert!(
+            (hll_high.estimate() - raw_high).abs() < 1e-9,
+            "expected raw HLL {raw_high}, got {} (lc={lc_high})",
+            hll_high.estimate()
+        );
+    }
+
+    #[test]
+    fn adaptive_freq_sketch_pins_65536_cap_and_shift_transition() {
+        assert_eq!(AdaptiveFreqSketch::DEFAULT_MAX_ENTRIES, 65_536);
+
+        let mut sk = AdaptiveFreqSketch::new();
+        for i in 0u64..65_536 {
+            sk.add(final_mix64(i));
+        }
+        assert_eq!(sk.shift, 0);
+        assert_eq!(sk.counts.len(), 65_536);
+        let (f0, f1, f2, peak, exact) = sk.summary();
+        assert_eq!((f0, f1, f2, peak, exact), (65_536, 65_536, 0, 1, true));
+
+        // The 65,537-th distinct key triggers subsample_shift 0 -> 1.
+        sk.add(final_mix64(65_536));
+        assert_eq!(sk.shift, 1);
+        assert!(sk.counts.len() <= 65_536);
+        assert!(sk.counts.keys().all(|&h| (h >> 63) == 0));
+        assert!(!sk.summary().4);
+    }
+
+    #[test]
+    fn adaptive_freq_sketch_breaks_peak_ties_to_smallest_count() {
+        // Test 20 distinct tied (c_low, c_high) pairs in both insertion orders
+        // so hash-map order cannot mask missing Reverse(c) tie-breaking.
+        for idx in 0u32..20 {
+            let c_low = 2 + (idx % 5);
+            let c_high = c_low + 3 + (idx / 5);
+            let mut sk = AdaptiveFreqSketch::new();
+
+            // Add 20 singletons (must not override counts >= 2).
+            for s in 0u64..20 {
+                sk.add(final_mix64(((idx as u64) << 32) | (1_000 + s)));
+            }
+
+            let order = if idx % 2 == 0 {
+                [(c_low, 0u64), (c_high, 100u64)]
+            } else {
+                [(c_high, 100u64), (c_low, 0u64)]
+            };
+            for (count, base) in order {
+                for j in 0u64..8 {
+                    let h = final_mix64(((idx as u64) << 32) | (base + j));
+                    for _ in 0..count {
+                        sk.add(h);
+                    }
+                }
+            }
+
+            let (_, _, _, peak, exact) = sk.summary();
+            assert!(exact);
+            assert_eq!(
+                peak, c_low,
+                "tied counts ({c_low}, {c_high}) idx={idx} must pick smallest count {c_low}, got {peak}"
+            );
         }
     }
 }
