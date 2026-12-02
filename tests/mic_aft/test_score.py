@@ -2611,7 +2611,8 @@ class Ruling95FollowUpsScore(unittest.TestCase):
         # cart_max_depth, forest max_depth and min_leaf, and gbt max_depth are u32 in src/learn/.
         for place, key in (("top", "cart_max_depth"), ("forest", "max_depth"), ("forest", "min_leaf"),
                            ("gbt", "max_depth")):
-            for value, want in (((1 << 32) - 1, (0, "ok", "equal", "yes")),
+            for value, want in ((0, (0, "ok", "equal", "yes")),
+                                ((1 << 32) - 1, (0, "ok", "equal", "yes")),
                                 (1 << 32, (1, "differs", "differs", "no"))):
                 cfg = common.full_eval_config(42)
                 (cfg if place == "top" else cfg[place])[key] = value
@@ -2637,6 +2638,15 @@ class Ruling114PlanChecksScore(unittest.TestCase):
         )
         self.assertIsNone(scores)
         self.assertIsNone(folds)
+
+        # The same relabel to a seed above 43 and to one below 42 fails too.
+        for seed in (44, 41):
+            exp = common.expect_row(seed=seed, plan=f"lineage-s{seed}")
+            other = common.result(cohort_a(), seed=42)
+            other["plan"]["seed"] = seed
+            code, checks, scores, folds = run([(exp42, s42), (exp, other)])
+            self.assertEqual((code, checks[1]["plan_and_arms"], checks[1]["ok"]), (1, "differs", "no"), seed)
+            self.assertIsNone(scores, seed)
 
         # A seed-43 result the suite builds still passes beside the same seed-42 result.
         s43 = common.result(cohort_a(), seed=43)
@@ -2676,6 +2686,42 @@ class Ruling114PlanChecksScore(unittest.TestCase):
             (0, ["ok", "ok"], ["yes", "yes"]),
         )
         self.assertEqual(len(scores[1]), 18)
+
+    def test_ruling117_one_fold_file_run_twice_and_2_datasets_on_one_digest_pass(self):
+        # SYNTHETIC: grm writes both pairs. One fold file run twice into a second
+        # folder gives one scheme twice; 2 datasets may load fold files with one digest.
+        def study(scheme, dataset="synthia_coli__drug_a"):
+            plan = {"kind": "fold-file", "scheme": scheme, "fold_file_sha256": common.VALID_SHA}
+            return common.result(cohort_a(), dataset=dataset, seed=42, plan=plan)
+
+        first = common.expect_row(split="study", plan="study-whole", seed=42)
+        again = dict(common.expect_row(split="study", plan="study-whole", seed=43))
+        again["file"] = "rerun/" + again["file"]
+        code, checks, scores, folds = run([(first, study("study-whole")), (again, study("study-whole"))])
+        self.assertEqual(
+            (code, [c["plan_and_arms"] for c in checks], [c["ok"] for c in checks]),
+            (0, ["ok", "ok"], ["yes", "yes"]),
+        )
+        self.assertEqual(len(scores[1]), 18)
+
+        other = "synthia_coli__drug_b"
+        e_other = common.expect_row(dataset=other, split="study", plan="study-d1", seed=42)
+        code, checks, scores, folds = run([(first, study("study-whole")), (e_other, study("study-d1", other))])
+        self.assertEqual(
+            (code, [c["plan_and_arms"] for c in checks], [c["ok"] for c in checks]),
+            (0, ["ok", "ok"], ["yes", "yes"]),
+        )
+        self.assertEqual(len(scores[1]), 18)
+
+    def test_ruling117_list_or_object_fold_file_digest_fails_without_a_traceback(self):
+        # score.main runs in this process, so a traceback would end the test with an error.
+        for value in (["a" * 64], {"sha": "a" * 64}):
+            plan = {"kind": "fold-file", "scheme": "study-whole", "fold_file_sha256": value}
+            doc = common.result(cohort_a(), seed=42, plan=plan)
+            exp = common.expect_row(split="study", plan="study-whole", seed=42)
+            code, checks, scores, folds = run([(exp, doc)])
+            self.assertEqual((code, checks[0]["ok"]), (1, "no"), repr(value))
+            self.assertIsNone(scores, repr(value))
 
 
 if __name__ == "__main__":

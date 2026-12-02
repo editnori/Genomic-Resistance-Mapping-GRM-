@@ -3,8 +3,9 @@
 The cohort is made up: 150 genomes in 30 lineages, 135 with an MIC, in the
 made-up dataset fixture__drug_a. src/analysis.rs writes the same files again
 in `the_committed_mic_writer_files_hold_every_key_path_the_writer_writes` and
-fails when a key path differs, so a field the writer renames, adds or drops
-fails a test on the day it changes, here or there."""
+fails when a key path differs, so a key the writer renames, adds or drops in
+these 3 results fails a test on the day it changes, here or there. A key none of
+them holds, such as a per-arm `*_unavailable` key, fails no test."""
 
 import contextlib
 import io

@@ -6668,8 +6668,8 @@ mod tests {
     /// the library calls it makes, at `fold_file_config`: the lineage plan at
     /// seeds 42 and 43, and the fold file `dir/folds.json`, whose last test
     /// fold holds 10 genomes, 9 with an MIC. The release report is
-    /// `analyze_dataset`'s on the same inputs and settings, cut to the 4 keys
-    /// the scorer reads. The data root, tables and fold file stay under `dir`.
+    /// `analyze_dataset`'s on the same inputs and settings, cut to `id` and
+    /// the 3 keys the scorer reads. The data root, tables and fold file stay under `dir`.
     fn write_mic_writer_files(dir: &std::path::Path) -> std::path::PathBuf {
         let layout = Layout::new(dir.join("data"));
         let mut input = mic_inputs();
@@ -6848,9 +6848,10 @@ mod tests {
     #[test]
     fn the_committed_mic_writer_files_hold_every_key_path_the_writer_writes() {
         // SYNTHETIC: `write_mic_writer_files` again, in a temporary directory,
-        // against the files tests/mic_aft/test_writer.py scores. A field the
-        // writer adds, renames or drops fails here until the files are
-        // written again (tests/mic_aft/writer/README.md).
+        // against the files tests/mic_aft/test_writer.py scores. A key the
+        // writer adds, renames or drops in these files fails here until they
+        // are written again (tests/mic_aft/writer/README.md). A key no
+        // committed file holds fails nothing.
         let dir = tempfile::tempdir().unwrap();
         let written = write_mic_writer_files(dir.path());
         let committed =
@@ -6870,6 +6871,7 @@ mod tests {
             .filter(|n| n.extension().is_some_and(|e| e == "json"))
         {
             let (now, then) = (paths(&written.join(name)), paths(&committed.join(name)));
+            assert!(!then.is_empty(), "{}: no key path read", name.display());
             let added: Vec<_> = now.difference(&then).collect();
             let gone: Vec<_> = then.difference(&now).collect();
             assert!(

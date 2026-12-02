@@ -101,7 +101,10 @@ class Wiring(unittest.TestCase):
     def test_protocol_names_both_plan_checks_and_what_the_checks_show(self):
         text = PROTOCOL.read_text(encoding="utf-8")
         self.assertIn("A lineage plan's `seed` must equal the result's `eval_config.seed`", text)
-        self.assertIn("Inside one dataset, 2 study results that share a `fold_file_sha256` both fail", text)
+        self.assertIn(
+            "Inside one dataset, study results that give 2 schemes for one `fold_file_sha256` all fail", text
+        )
+        self.assertIn("One fold file run twice gives one scheme and passes.", text)
         self.assertIn(
             "The checks show that a result agrees with itself, with its `expect.tsv` row and with the "
             "release report, and they do not show who wrote the file.",

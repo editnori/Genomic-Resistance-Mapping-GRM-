@@ -21,7 +21,7 @@ Every result is checked before any score is written (fail-closed):
     rebuilt breakpoints, or seed 43..47 lineage cohort equality with seed 42;
   - plan_and_arms: plan kind/scheme/seed and sorted arm list match expect.tsv,
     a lineage plan's seed equals eval_config's seed, and no 2 study results
-    of one dataset share a plan.fold_file_sha256;
+    of one dataset give 2 schemes for one plan.fold_file_sha256;
   - fold_counts: each fold's test_mic, test_exact and test_resistant recount
     from tested rows, with holdout unit and fallback in the writer's closed
     lists and all integer/float fields within i32/f64 bounds;
@@ -736,7 +736,8 @@ def plan_matches(result, exp):
 def fold_file_key(result, exp):
     """(dataset, plan.fold_file_sha256) of a study result, else None. grm sets
     a study plan's scheme and digest from the one fold file it loads, so 2
-    study results of one dataset that share the digest ran on one fold file."""
+    study results of one dataset that share the digest ran on one fold file,
+    and they give one scheme unless one was relabelled."""
     if exp["split"] != "study" or not isinstance(result, dict):
         return None
     plan = result.get("plan")
@@ -1542,15 +1543,18 @@ def main(argv):
                 anchors[exp["dataset"]] = result
                 rebuilt[exp["dataset"]] = result["input_fingerprint"]
 
-    fold_file_counts = {}
+    # A fold file run twice gives one scheme twice and passes; one digest under
+    # 2 schemes means a result was relabelled, so each result on it fails.
+    fold_file_schemes = {}
     for exp in expect:
         path = os.path.join(results_dir, exp["file"])
         if exp["split"] == "study" and os.path.isfile(path):
             result, loaded = load_json_safe(path)
             key = fold_file_key(result, exp) if loaded else None
             if key is not None:
-                fold_file_counts[key] = fold_file_counts.get(key, 0) + 1
-    shared_fold_files = frozenset(k for k, n in fold_file_counts.items() if n > 1)
+                scheme = result["plan"].get("scheme")
+                fold_file_schemes.setdefault(key, set()).add(scheme if isinstance(scheme, str) else None)
+    shared_fold_files = frozenset(k for k, schemes in fold_file_schemes.items() if len(schemes) > 1)
 
     checks, scored, fold_rows = [], [], []
     for exp in expect:
