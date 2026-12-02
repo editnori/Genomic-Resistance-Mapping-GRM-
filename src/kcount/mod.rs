@@ -64,7 +64,8 @@ pub enum KcountCommand {
         /// File to inspect.
         #[arg(long)]
         input: PathBuf,
-        /// Optional bottom-`s` MinHash sketch prefix length to include.
+        /// Optional bottom-`s` MinHash sketch prefix length to include
+        /// (tables only; refused on `.prof.bin`).
         #[arg(long)]
         sketch: Option<usize>,
         /// Recompute stored header SHA-256 digests and decode every bucket or
@@ -85,8 +86,10 @@ pub enum KcountCommand {
         /// (`.grk`, `.ktab`, or `.kset`).
         #[arg(long)]
         out: PathBuf,
-        /// Target conversion direction (`to-gr`, `to-ktab`, or `to-v1`;
-        /// inferred from source format and `--out` extension when omitted).
+        /// Target conversion direction (`to-gr`, `to-ktab`, or `to-v1`). When
+        /// omitted: from `.kset` v1, selects `to-ktab` for a `.ktab` `--out`
+        /// extension and `to-gr` otherwise; from `.grk` or `.ktab`, defaults
+        /// to `to-v1`.
         #[arg(long, value_enum)]
         direction: Option<ConvertDirectionArg>,
         /// Sample name written into the output header (defaults to `"sample"`
@@ -661,6 +664,10 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
         .with_context(|| format!("open {}", path.display()))?
         .read(&mut magic)?;
     if n_read == 8 && &magic == MAGIC_PROF1 {
+        ensure!(
+            sketch.is_none(),
+            "--sketch is not supported for .prof.bin profile files"
+        );
         if verify {
             let (hdr, profs) = read_profiles_verified(path)?;
             let total_bases = profs
@@ -767,6 +774,8 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
         (meta, None)
     } else {
         let reader = AnyTableReader::open(path)?;
+        #[cfg(test)]
+        run_after_table_open_hook(path);
         let ktab_counts = match &reader {
             AnyTableReader::V1(_) | AnyTableReader::Gr(_) => None,
             AnyTableReader::Tab(r) => {
@@ -785,6 +794,10 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
         (meta, Some(reader))
     };
 
+    let file_bytes = reader
+        .as_ref()
+        .and_then(|r| r.file_len())
+        .unwrap_or(file_bytes);
     let fmt_str = match meta.format {
         TableFormat::KsetV1 => "kset-v1 (GRMKSET1)",
         TableFormat::GrKset => "gr-kset (GRMKGR1)",
@@ -830,6 +843,9 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
         } else {
             verify_table_digests::<u128>(reader)?
         };
+        #[cfg(test)]
+        run_after_table_decode_hook(path);
+        reader.verify_digest_slot_and_len()?;
         (digest_matched, Some(f), Some(s))
     } else {
         (false, None, None)
@@ -897,4 +913,798 @@ fn verify_table_digests<K: KmerKey>(reader: &AnyTableReader) -> Result<(String, 
         );
     }
     Ok((fnv.hex(), hex_bytes(sha.finish().as_ref())))
+}
+
+#[cfg(test)]
+type TableOpenHookFn = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_TABLE_OPEN_HOOK: std::cell::RefCell<Option<TableOpenHookFn>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_after_table_open_hook(path: &Path) {
+    AFTER_TABLE_OPEN_HOOK.with(|slot| {
+        if let Some(f) = slot.borrow_mut().as_mut() {
+            f(path);
+        }
+    });
+}
+
+#[cfg(test)]
+struct TableOpenHookGuard;
+
+#[cfg(test)]
+impl Drop for TableOpenHookGuard {
+    fn drop(&mut self) {
+        AFTER_TABLE_OPEN_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn set_after_table_open_hook<F: FnMut(&Path) + 'static>(hook: F) -> TableOpenHookGuard {
+    AFTER_TABLE_OPEN_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    TableOpenHookGuard
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_TABLE_DECODE_HOOK: std::cell::RefCell<Option<TableOpenHookFn>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_after_table_decode_hook(path: &Path) {
+    AFTER_TABLE_DECODE_HOOK.with(|slot| {
+        if let Some(f) = slot.borrow_mut().as_mut() {
+            f(path);
+        }
+    });
+}
+
+#[cfg(test)]
+struct TableDecodeHookGuard;
+
+#[cfg(test)]
+impl Drop for TableDecodeHookGuard {
+    fn drop(&mut self) {
+        AFTER_TABLE_DECODE_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn set_after_table_decode_hook<F: FnMut(&Path) + 'static>(hook: F) -> TableDecodeHookGuard {
+    AFTER_TABLE_DECODE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    TableDecodeHookGuard
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kcount::format::{
+        SequenceProfile, read_profiles, set_after_profile_open_hook, write_gr_kset, write_ktab,
+        write_profiles,
+    };
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::FileExt;
+
+    fn xor_byte_in_place(path: &Path, offset: u64, mask: u8) {
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let mut b = [0u8; 1];
+        f.read_exact_at(&mut b, offset).unwrap();
+        b[0] ^= mask;
+        f.write_all_at(&b, offset).unwrap();
+        f.sync_data().unwrap();
+    }
+
+    #[test]
+    fn profile_post_open_chunk_mutation_rejected_on_all_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        // Construct a 3-chunk .prof.bin (body > 131,072 bytes) whose alternating
+        // counts [20, 10, 20, 10, ...] encode as [0x14, 0x00, 0x13, 0x00, ...]
+        // below max_count_observed = 500. XORing any 0x14 byte with 0x02 yields
+        // 0x16 (+11 instead of +10), shifting later counts to [21, 11, ...] while
+        // preserving run lengths, position count, total_bases, and max = 500 so
+        // only the post-open per-chunk SHA-256 check detects the mutation.
+        let n_pos = 90_000usize;
+        let mut counts = Vec::with_capacity(n_pos);
+        counts.push(500);
+        counts.push(10);
+        for i in 2..n_pos {
+            counts.push(if i % 2 == 0 { 20 } else { 10 });
+        }
+        let profs = vec![SequenceProfile {
+            name: "seq0".to_string(),
+            seq_len: n_pos as u64,
+            counts,
+        }];
+        let base_path = dir.path().join("three_chunk.prof.bin");
+        write_profiles(&base_path, 31, &profs).unwrap();
+        let raw = fs::read(&base_path).unwrap();
+        assert!(
+            raw.len() > 72 + 2 * 65_536,
+            "expected 3-chunk profile body > 131072 bytes, got {}",
+            raw.len() - 72
+        );
+
+        // Sanity: intact file succeeds on all three entry points.
+        let (_, got_v) = read_profiles_verified(&base_path).unwrap();
+        assert_eq!(got_v, profs);
+        let (k_r, got_r) = read_profiles(&base_path).unwrap();
+        assert_eq!(k_r, 31);
+        assert_eq!(got_r, profs);
+        let rep = inspect_file(&base_path, None, true).unwrap();
+        assert!(rep.verified);
+        assert_eq!(rep.max_count_observed, Some(500));
+
+        // Locate one 0x14 delta byte inside each of chunks 0, 1, and 2:
+        // body starts at file offset 72; record header is 4 + 4 + 24 = 32 bytes;
+        // counts[0..2] take 6 bytes => alternating pattern starts at 72 + 38 = 110.
+        let pattern_start = 72 + 32 + 6;
+        let targets: [(usize, usize); 3] = [
+            (0, pattern_start + 4 * 100),
+            (1, pattern_start + 4 * 20_000),
+            (2, pattern_start + 4 * 35_000),
+        ];
+
+        for (chunk_idx, file_off) in targets {
+            let body_off = file_off - 72;
+            assert_eq!(
+                body_off / 65_536,
+                chunk_idx,
+                "offset {file_off} is not in chunk {chunk_idx}"
+            );
+            assert_eq!(
+                raw[file_off], 0x14,
+                "expected 0x14 delta byte at file offset {file_off}"
+            );
+
+            // 1) read_profiles_verified
+            let p_ver = dir.path().join(format!("chunk{chunk_idx}_ver.prof.bin"));
+            fs::write(&p_ver, &raw).unwrap();
+            let err = {
+                let mut flipped = false;
+                let _guard = set_after_profile_open_hook(move |p| {
+                    if !flipped {
+                        flipped = true;
+                        xor_byte_in_place(p, file_off as u64, 0x02);
+                    }
+                });
+                read_profiles_verified(&p_ver).unwrap_err()
+            };
+            assert!(
+                err.to_string()
+                    .contains(&format!("chunk {chunk_idx} SHA-256")),
+                "read_profiles_verified chunk {chunk_idx} unexpected err: {err}"
+            );
+
+            // 2) read_profiles
+            let p_read = dir.path().join(format!("chunk{chunk_idx}_read.prof.bin"));
+            fs::write(&p_read, &raw).unwrap();
+            let err = {
+                let mut flipped = false;
+                let _guard = set_after_profile_open_hook(move |p| {
+                    if !flipped {
+                        flipped = true;
+                        xor_byte_in_place(p, file_off as u64, 0x02);
+                    }
+                });
+                read_profiles(&p_read).unwrap_err()
+            };
+            assert!(
+                err.to_string()
+                    .contains(&format!("chunk {chunk_idx} SHA-256")),
+                "read_profiles chunk {chunk_idx} unexpected err: {err}"
+            );
+
+            // 3) inspect --verify (via inspect_file and run_cli)
+            let p_insp = dir.path().join(format!("chunk{chunk_idx}_insp.prof.bin"));
+            fs::write(&p_insp, &raw).unwrap();
+            let out_json = dir.path().join(format!("chunk{chunk_idx}_insp.json"));
+            let err = {
+                let mut flipped = false;
+                let _guard = set_after_profile_open_hook(move |p| {
+                    if !flipped {
+                        flipped = true;
+                        xor_byte_in_place(p, file_off as u64, 0x02);
+                    }
+                });
+                run_cli(KcountArgs {
+                    command: KcountCommand::Inspect {
+                        input: p_insp,
+                        sketch: None,
+                        verify: true,
+                        out: Some(out_json.clone()),
+                    },
+                })
+                .unwrap_err()
+            };
+            assert!(
+                err.to_string()
+                    .contains(&format!("chunk {chunk_idx} SHA-256")),
+                "inspect --verify chunk {chunk_idx} unexpected err: {err}"
+            );
+            assert!(
+                !out_json.exists(),
+                "inspect --verify must not write output JSON on chunk hash failure"
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_verify_rejects_post_open_digest_slot_mutation_on_grk_and_ktab() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys: Vec<u64> = (0..16u64).map(|i| 100 + i * 17).collect();
+        let entries: Vec<(u64, u32)> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| (k, (i + 1) as u32))
+            .collect();
+
+        let grk_base = dir.path().join("slot_base.grk");
+        write_gr_kset(&grk_base, "sample", 31, InputModality::Assembly, &keys).unwrap();
+        let grk_raw = fs::read(&grk_base).unwrap();
+        assert!(inspect_file(&grk_base, None, true).unwrap().verified);
+
+        for slot_byte in [40u64, 71u64] {
+            let p = dir.path().join(format!("grk_slot_{slot_byte}.grk"));
+            fs::write(&p, &grk_raw).unwrap();
+            let out_json = dir.path().join(format!("grk_slot_{slot_byte}.json"));
+            let err = {
+                let mut flipped = false;
+                let _guard = set_after_table_open_hook(move |path| {
+                    if !flipped {
+                        flipped = true;
+                        xor_byte_in_place(path, slot_byte, 0x01);
+                    }
+                });
+                run_cli(KcountArgs {
+                    command: KcountCommand::Inspect {
+                        input: p,
+                        sketch: None,
+                        verify: true,
+                        out: Some(out_json.clone()),
+                    },
+                })
+                .unwrap_err()
+            };
+            assert!(
+                err.to_string().contains("digest slot"),
+                "grk slot byte {slot_byte} unexpected err: {err}"
+            );
+            assert!(!out_json.exists());
+        }
+
+        let ktab_base = dir.path().join("slot_base.ktab");
+        write_ktab(
+            &ktab_base,
+            "sample",
+            31,
+            InputModality::Reads,
+            1,
+            0,
+            &entries,
+        )
+        .unwrap();
+        let ktab_raw = fs::read(&ktab_base).unwrap();
+        assert!(inspect_file(&ktab_base, None, true).unwrap().verified);
+
+        for slot_byte in [48u64, 79u64] {
+            let p = dir.path().join(format!("ktab_slot_{slot_byte}.ktab"));
+            fs::write(&p, &ktab_raw).unwrap();
+            let out_json = dir.path().join(format!("ktab_slot_{slot_byte}.json"));
+            let err = {
+                let mut flipped = false;
+                let _guard = set_after_table_open_hook(move |path| {
+                    if !flipped {
+                        flipped = true;
+                        xor_byte_in_place(path, slot_byte, 0x01);
+                    }
+                });
+                run_cli(KcountArgs {
+                    command: KcountCommand::Inspect {
+                        input: p,
+                        sketch: None,
+                        verify: true,
+                        out: Some(out_json.clone()),
+                    },
+                })
+                .unwrap_err()
+            };
+            assert!(
+                err.to_string().contains("digest slot"),
+                "ktab slot byte {slot_byte} unexpected err: {err}"
+            );
+            assert!(!out_json.exists());
+        }
+    }
+
+    #[test]
+    fn profile_post_open_digest_slot_and_length_mutation_rejected_on_all_paths() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let profs = vec![
+            SequenceProfile {
+                name: "seq_alpha".to_string(),
+                seq_len: 120,
+                counts: vec![1, 2, 2, 5, 10, 10, 10, 3, 1, 7],
+            },
+            SequenceProfile {
+                name: "seq_beta".to_string(),
+                seq_len: 40,
+                counts: vec![4, 4, 4, 8],
+            },
+        ];
+        let nonempty_base = dir.path().join("slot_nonempty.prof.bin");
+        write_profiles(&nonempty_base, 31, &profs).unwrap();
+        let nonempty_raw = fs::read(&nonempty_base).unwrap();
+
+        let empty_base = dir.path().join("slot_empty.prof.bin");
+        write_profiles(&empty_base, 31, &[]).unwrap();
+        let empty_raw = fs::read(&empty_base).unwrap();
+        assert_eq!(empty_raw.len(), 72);
+
+        // Sanity: intact files pass all three entry points.
+        for base in [&nonempty_base, &empty_base] {
+            assert!(read_profiles_verified(base).is_ok());
+            assert!(read_profiles(base).is_ok());
+            assert!(inspect_file(base, None, true).unwrap().verified);
+        }
+
+        // 1) Mutating every byte (offsets 40..72) of the 32-byte digest slot
+        //    after open must fail read_profiles_verified, read_profiles, and
+        //    inspect --verify (both inspect_file and run_cli).
+        for (label, raw) in [("nonempty", &nonempty_raw), ("empty", &empty_raw)] {
+            for slot_off in 40u64..72u64 {
+                // a) read_profiles_verified
+                let p_ver = dir
+                    .path()
+                    .join(format!("{label}_slot_{slot_off}_ver.prof.bin"));
+                fs::write(&p_ver, raw).unwrap();
+                let err = {
+                    let mut flipped = false;
+                    let _guard = set_after_profile_open_hook(move |p| {
+                        if !flipped {
+                            flipped = true;
+                            xor_byte_in_place(p, slot_off, 0x01);
+                        }
+                    });
+                    read_profiles_verified(&p_ver).unwrap_err()
+                };
+                assert!(
+                    err.to_string().contains("digest slot"),
+                    "read_profiles_verified {label} slot {slot_off} unexpected err: {err}"
+                );
+
+                // b) read_profiles
+                let p_read = dir
+                    .path()
+                    .join(format!("{label}_slot_{slot_off}_read.prof.bin"));
+                fs::write(&p_read, raw).unwrap();
+                let err = {
+                    let mut flipped = false;
+                    let _guard = set_after_profile_open_hook(move |p| {
+                        if !flipped {
+                            flipped = true;
+                            xor_byte_in_place(p, slot_off, 0x01);
+                        }
+                    });
+                    read_profiles(&p_read).unwrap_err()
+                };
+                assert!(
+                    err.to_string().contains("digest slot"),
+                    "read_profiles {label} slot {slot_off} unexpected err: {err}"
+                );
+
+                // c) inspect_file (--verify)
+                let p_insp_fn = dir
+                    .path()
+                    .join(format!("{label}_slot_{slot_off}_inspfn.prof.bin"));
+                fs::write(&p_insp_fn, raw).unwrap();
+                let err = {
+                    let mut flipped = false;
+                    let _guard = set_after_profile_open_hook(move |p| {
+                        if !flipped {
+                            flipped = true;
+                            xor_byte_in_place(p, slot_off, 0x01);
+                        }
+                    });
+                    inspect_file(&p_insp_fn, None, true).err().unwrap()
+                };
+                assert!(
+                    err.to_string().contains("digest slot"),
+                    "inspect_file {label} slot {slot_off} unexpected err: {err}"
+                );
+
+                // d) run_cli inspect --verify writes no output file on failure
+                let p_cli = dir
+                    .path()
+                    .join(format!("{label}_slot_{slot_off}_cli.prof.bin"));
+                fs::write(&p_cli, raw).unwrap();
+                let out_json = dir.path().join(format!("{label}_slot_{slot_off}_cli.json"));
+                let err = {
+                    let mut flipped = false;
+                    let _guard = set_after_profile_open_hook(move |p| {
+                        if !flipped {
+                            flipped = true;
+                            xor_byte_in_place(p, slot_off, 0x01);
+                        }
+                    });
+                    run_cli(KcountArgs {
+                        command: KcountCommand::Inspect {
+                            input: p_cli,
+                            sketch: None,
+                            verify: true,
+                            out: Some(out_json.clone()),
+                        },
+                    })
+                    .unwrap_err()
+                };
+                assert!(
+                    err.to_string().contains("digest slot"),
+                    "run_cli {label} slot {slot_off} unexpected err: {err}"
+                );
+                assert!(!out_json.exists());
+            }
+
+            // 2) Growing the .prof.bin file by 1 byte after open must fail all three paths.
+            let p_ver = dir.path().join(format!("{label}_grow_ver.prof.bin"));
+            fs::write(&p_ver, raw).unwrap();
+            let err = {
+                let mut grew = false;
+                let _guard = set_after_profile_open_hook(move |p| {
+                    if !grew {
+                        grew = true;
+                        let mut f = OpenOptions::new().append(true).open(p).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                read_profiles_verified(&p_ver).unwrap_err()
+            };
+            assert!(
+                err.to_string().contains("file length changed"),
+                "read_profiles_verified {label} grow unexpected err: {err}"
+            );
+
+            let p_read = dir.path().join(format!("{label}_grow_read.prof.bin"));
+            fs::write(&p_read, raw).unwrap();
+            let err = {
+                let mut grew = false;
+                let _guard = set_after_profile_open_hook(move |p| {
+                    if !grew {
+                        grew = true;
+                        let mut f = OpenOptions::new().append(true).open(p).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                read_profiles(&p_read).unwrap_err()
+            };
+            assert!(
+                err.to_string().contains("file length changed"),
+                "read_profiles {label} grow unexpected err: {err}"
+            );
+
+            let p_insp_fn = dir.path().join(format!("{label}_grow_inspfn.prof.bin"));
+            fs::write(&p_insp_fn, raw).unwrap();
+            let err = {
+                let mut grew = false;
+                let _guard = set_after_profile_open_hook(move |p| {
+                    if !grew {
+                        grew = true;
+                        let mut f = OpenOptions::new().append(true).open(p).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                inspect_file(&p_insp_fn, None, true).err().unwrap()
+            };
+            assert!(
+                err.to_string().contains("file length changed"),
+                "inspect_file {label} grow unexpected err: {err}"
+            );
+
+            let p_cli = dir.path().join(format!("{label}_grow_cli.prof.bin"));
+            fs::write(&p_cli, raw).unwrap();
+            let out_json = dir.path().join(format!("{label}_grow_cli.json"));
+            let err = {
+                let mut grew = false;
+                let _guard = set_after_profile_open_hook(move |p| {
+                    if !grew {
+                        grew = true;
+                        let mut f = OpenOptions::new().append(true).open(p).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                run_cli(KcountArgs {
+                    command: KcountCommand::Inspect {
+                        input: p_cli,
+                        sketch: None,
+                        verify: true,
+                        out: Some(out_json.clone()),
+                    },
+                })
+                .unwrap_err()
+            };
+            assert!(
+                err.to_string().contains("file length changed"),
+                "run_cli {label} grow unexpected err: {err}"
+            );
+            assert!(!out_json.exists());
+        }
+
+        // 3) Shrinking an empty .prof.bin by 1 byte after open must also fail
+        //    with "file length changed" on all three paths.
+        for path_kind in ["ver", "read", "insp"] {
+            let p = dir
+                .path()
+                .join(format!("empty_shrink_{path_kind}.prof.bin"));
+            fs::write(&p, &empty_raw).unwrap();
+            let orig_len = empty_raw.len() as u64;
+            let err = {
+                let mut shrank = false;
+                let _guard = set_after_profile_open_hook(move |path| {
+                    if !shrank {
+                        shrank = true;
+                        let f = OpenOptions::new().write(true).open(path).unwrap();
+                        f.set_len(orig_len - 1).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                match path_kind {
+                    "ver" => read_profiles_verified(&p).unwrap_err(),
+                    "read" => read_profiles(&p).unwrap_err(),
+                    _ => inspect_file(&p, None, true).err().unwrap(),
+                }
+            };
+            assert!(
+                err.to_string().contains("file length changed"),
+                "empty shrink ({path_kind}) unexpected err: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_verify_rejects_post_decode_slot_and_length_mutation_on_grk_and_ktab() {
+        use crate::kset::BUCKET_BITS;
+        use std::io::Write;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+
+        let b0_31 = u64::bucket_floor(0, 31, BUCKET_BITS);
+        let b_last_31 = u64::bucket_floor(BUCKETS - 1, 31, BUCKET_BITS);
+        let keys31: Vec<u64> = (0..8u64)
+            .map(|i| b0_31 + 100 + i * 17)
+            .chain((0..8u64).map(|i| b_last_31 + 100 + i * 17))
+            .collect();
+        let counted31: Vec<(u64, u32)> = keys31
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| (k, (i % 7 + 2) as u32))
+            .collect();
+        let presence31: Vec<(u64, u32)> = keys31.iter().map(|&k| (k, 1)).collect();
+
+        let b0_61 = u128::bucket_floor(0, 61, BUCKET_BITS);
+        let b_last_61 = u128::bucket_floor(BUCKETS - 1, 61, BUCKET_BITS);
+        let keys61: Vec<u128> = (0..8u128)
+            .map(|i| b0_61 + 100 + i * 17)
+            .chain((0..8u128).map(|i| b_last_61 + 100 + i * 17))
+            .collect();
+        let counted61: Vec<(u128, u32)> = keys61
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| (k, (i % 7 + 2) as u32))
+            .collect();
+        let presence61: Vec<(u128, u32)> = keys61.iter().map(|&k| (k, 1)).collect();
+
+        let grk31_p = dir.path().join("post_decode_k31.grk");
+        write_gr_kset(&grk31_p, "sample", 31, InputModality::Assembly, &keys31).unwrap();
+        let grk61_p = dir.path().join("post_decode_k61.grk");
+        write_gr_kset(&grk61_p, "sample", 61, InputModality::Assembly, &keys61).unwrap();
+
+        let ktab_c31_p = dir.path().join("post_decode_counted_k31.ktab");
+        write_ktab(
+            &ktab_c31_p,
+            "sample",
+            31,
+            InputModality::Reads,
+            1,
+            0,
+            &counted31,
+        )
+        .unwrap();
+        let ktab_c61_p = dir.path().join("post_decode_counted_k61.ktab");
+        write_ktab(
+            &ktab_c61_p,
+            "sample",
+            61,
+            InputModality::Reads,
+            1,
+            0,
+            &counted61,
+        )
+        .unwrap();
+
+        let ktab_p31_p = dir.path().join("post_decode_presence_k31.ktab");
+        write_ktab(
+            &ktab_p31_p,
+            "sample",
+            31,
+            InputModality::Assembly,
+            1,
+            0,
+            &presence31,
+        )
+        .unwrap();
+        let ktab_p61_p = dir.path().join("post_decode_presence_k61.ktab");
+        write_ktab(
+            &ktab_p61_p,
+            "sample",
+            61,
+            InputModality::Assembly,
+            1,
+            0,
+            &presence61,
+        )
+        .unwrap();
+
+        let cases: [(&str, PathBuf, u64, &str, bool); 6] = [
+            ("grk_k31", grk31_p, 40, "grk", true),
+            ("grk_k61", grk61_p, 40, "grk", true),
+            ("ktab_counted_k31", ktab_c31_p, 48, "ktab", false),
+            ("ktab_counted_k61", ktab_c61_p, 48, "ktab", false),
+            ("ktab_presence_k31", ktab_p31_p, 48, "ktab", true),
+            ("ktab_presence_k61", ktab_p61_p, 48, "ktab", true),
+        ];
+
+        for (label, base_path, slot_start, ext, expect_presence) in cases {
+            let raw = fs::read(&base_path).unwrap();
+            let orig_len = raw.len() as u64;
+
+            // 1) Unchanged file passes with verified: true and runs the post-decode hook.
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_hook = Arc::clone(&ran);
+            let rep = {
+                let _guard = set_after_table_decode_hook(move |_| {
+                    ran_hook.store(true, Ordering::SeqCst);
+                });
+                inspect_file(&base_path, None, true).unwrap()
+            };
+            assert!(
+                ran.load(Ordering::SeqCst),
+                "{label}: post-decode hook must execute on intact file"
+            );
+            assert!(
+                rep.verified,
+                "{label}: intact file must report verified=true"
+            );
+            assert_eq!(rep.presence_only, Some(expect_presence));
+
+            // 2) Growing by 1 byte after bucket decode must fail inspect --verify.
+            let p_grow = dir.path().join(format!("{label}_grow.{ext}"));
+            fs::write(&p_grow, &raw).unwrap();
+            let out_grow = dir.path().join(format!("{label}_grow.json"));
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_hook = Arc::clone(&ran);
+            let err = {
+                let _guard = set_after_table_decode_hook(move |path| {
+                    if !ran_hook.swap(true, Ordering::SeqCst) {
+                        let mut f = OpenOptions::new().append(true).open(path).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                run_cli(KcountArgs {
+                    command: KcountCommand::Inspect {
+                        input: p_grow,
+                        sketch: None,
+                        verify: true,
+                        out: Some(out_grow.clone()),
+                    },
+                })
+                .unwrap_err()
+            };
+            assert!(
+                ran.load(Ordering::SeqCst),
+                "{label}: post-decode hook must execute on growth case"
+            );
+            assert!(
+                err.to_string().contains("file length changed"),
+                "{label} post-decode growth unexpected err: {err}"
+            );
+            assert!(!out_grow.exists());
+
+            // 3) Truncating by 1 byte right after the last bucket is decoded
+            //    (before the post-decode stat) must fail inspect --verify.
+            let p_cut = dir.path().join(format!("{label}_cut.{ext}"));
+            fs::write(&p_cut, &raw).unwrap();
+            let out_cut = dir.path().join(format!("{label}_cut.json"));
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_hook = Arc::clone(&ran);
+            let err = {
+                let _guard = set_after_table_decode_hook(move |path| {
+                    if !ran_hook.swap(true, Ordering::SeqCst) {
+                        let f = OpenOptions::new().write(true).open(path).unwrap();
+                        f.set_len(orig_len - 1).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                run_cli(KcountArgs {
+                    command: KcountCommand::Inspect {
+                        input: p_cut,
+                        sketch: None,
+                        verify: true,
+                        out: Some(out_cut.clone()),
+                    },
+                })
+                .unwrap_err()
+            };
+            assert!(
+                ran.load(Ordering::SeqCst),
+                "{label}: post-decode hook must execute on truncation case"
+            );
+            assert!(
+                err.to_string().contains("file length changed"),
+                "{label} post-decode truncation unexpected err: {err}"
+            );
+            assert!(!out_cut.exists());
+
+            // 4) Mutating every single one of the 32 digest slot bytes (0..32)
+            //    after bucket decode must fail inspect --verify and write no JSON.
+            let p_slot = dir.path().join(format!("{label}_slot.{ext}"));
+            let out_slot = dir.path().join(format!("{label}_slot.json"));
+            for byte_idx in 0u64..32u64 {
+                fs::write(&p_slot, &raw).unwrap();
+                let ran = Arc::new(AtomicBool::new(false));
+                let ran_hook = Arc::clone(&ran);
+                let slot_off = slot_start + byte_idx;
+                let err = {
+                    let _guard = set_after_table_decode_hook(move |path| {
+                        if !ran_hook.swap(true, Ordering::SeqCst) {
+                            xor_byte_in_place(path, slot_off, 0x01);
+                        }
+                    });
+                    run_cli(KcountArgs {
+                        command: KcountCommand::Inspect {
+                            input: p_slot.clone(),
+                            sketch: None,
+                            verify: true,
+                            out: Some(out_slot.clone()),
+                        },
+                    })
+                    .unwrap_err()
+                };
+                assert!(
+                    ran.load(Ordering::SeqCst),
+                    "{label} slot byte {byte_idx}: post-decode hook must execute"
+                );
+                assert!(
+                    err.to_string().contains("digest slot"),
+                    "{label} post-decode slot byte {byte_idx} unexpected err: {err}"
+                );
+                assert!(!out_slot.exists());
+            }
+        }
+    }
 }
