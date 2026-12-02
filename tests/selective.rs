@@ -4430,3 +4430,74 @@ fn cli_removes_selective_outputs_and_logs_count_when_dataset_falls_below_min_cla
         "must not log selective removal when 0 files were removed:\n{stderr_clean}"
     );
 }
+
+/// Ruling 135, G07: a directory named like a selective file of a dataset that
+/// fell below its class minimum stops the run with exit code 1 and names the
+/// path. The error is not swallowed. The two real selective files sort before
+/// the directory, so they are already gone when it hits.
+#[test]
+fn cli_stops_naming_the_path_when_a_fallen_datasets_selective_name_is_a_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("r");
+    let sel = tmp.path().join("sel");
+    let _fx = write_cli_fixture(&root);
+    let layout = Layout::new(&root);
+    let learn_args = [
+        "--data",
+        root.to_str().unwrap(),
+        "learn",
+        "--species",
+        "synth",
+        "--exp-selective",
+        sel.to_str().unwrap(),
+    ];
+
+    let out_init = run_grm(&learn_args, Some("1"));
+    assert!(
+        out_init.status.success(),
+        "initial run failed: {}",
+        String::from_utf8_lossy(&out_init.stderr)
+    );
+    let mero_rnd = sel.join("synth__meropenem.random-s42.selective.json");
+    let mero_lin = sel.join("synth__meropenem.lineage-s42.selective.json");
+    assert!(mero_rnd.exists() && mero_lin.exists());
+
+    // Shrink meropenem below its class minimum (25): 20 R rows remain.
+    let pheno_path = layout.curated().join("phenotypes.jsonl");
+    let pheno_text = std::fs::read_to_string(&pheno_path).unwrap();
+    let mut dropped_r = 0usize;
+    let mut kept_lines = Vec::new();
+    for line in pheno_text.lines() {
+        let p: Phenotype = serde_json::from_str(line).unwrap();
+        if p.antibiotic == "meropenem" && p.reported == Some(Call::R) && dropped_r < 10 {
+            dropped_r += 1;
+            continue;
+        }
+        kept_lines.push(line.to_string());
+    }
+    assert_eq!(dropped_r, 10);
+    std::fs::write(&pheno_path, kept_lines.join("\n")).unwrap();
+
+    // `x` holds no dot and is not empty, so this name matches, and removing
+    // a directory with a file call fails.
+    let bad = sel.join("synth__meropenem.x.selective.json");
+    std::fs::create_dir(&bad).unwrap();
+
+    let out = run_grm(&learn_args, Some("1"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a directory named like a selective file must stop the run with exit 1:\n{stderr}"
+    );
+    assert!(
+        stderr.contains(bad.to_str().unwrap()),
+        "stderr must name {}:\n{stderr}",
+        bad.display()
+    );
+    assert!(bad.is_dir(), "the directory must be left alone");
+    assert!(
+        !mero_lin.exists() && !mero_rnd.exists(),
+        "the selective files sorting before the directory must already be removed"
+    );
+}

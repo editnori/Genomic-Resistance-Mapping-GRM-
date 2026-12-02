@@ -2842,6 +2842,7 @@ mod tests {
     fn sketches_bin_round_trips_and_loads_with_cache_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let layout = Layout::new(dir.path());
+        // SYNTHETIC made-up genome-shaped ids, no real genome.
         let ids: Vec<String> = (0..4).map(|i| format!("9999.{i}")).collect();
         let sketches = [
             vec![1u64, 2, 3, 4],
@@ -3063,6 +3064,7 @@ mod tests {
         let groups: Vec<u32> = (0..n as u32).map(|i| i / 2).collect();
         let mut x = BitMatrix::with_cols(n);
         x.push_row(Bits::from_indices(n, (0..n).filter(|i| i % 2 == 0)).words());
+        // SYNTHETIC made-up genome-shaped ids, no real genome.
         let sample_ids: Vec<String> = (0..n).map(|i| format!("562.{}", 70000 + i)).collect();
         let cfg = EvalConfig {
             folds: 4,
@@ -4521,6 +4523,56 @@ mod tests {
 
         // Calling again with no matching files left returns 0.
         assert_eq!(remove_dataset_outputs_in(dir.path(), "sp__amp").unwrap(), 0);
+    }
+
+    /// G22: an output path that is a plain file is an error, not an empty
+    /// directory with 0 files removed. Only a missing path reads as 0.
+    #[test]
+    fn remove_dataset_outputs_errors_when_output_path_is_a_plain_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_dir = dir.path().join("sel");
+        std::fs::write(&not_a_dir, b"plain file").unwrap();
+        let err = remove_dataset_outputs_in(&not_a_dir, "sp__amp")
+            .expect_err("a plain file as the output directory must be an error, not Ok(0)");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(&not_a_dir.display().to_string()),
+            "the error must name the path: {text}"
+        );
+        assert!(not_a_dir.is_file(), "the plain file must be left alone");
+    }
+
+    /// G16: files are removed in sorted order and the first failure stops the
+    /// run. `a` sorts before the directory `m` named like a selective file, so
+    /// it is already gone when the error hits; `z` sorts after it and stays.
+    /// A reversed order or an error that is skipped over leaves the other
+    /// result.
+    #[test]
+    fn remove_dataset_outputs_removes_in_sorted_order_and_stops_at_the_bad_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("sp__amp.a-s1.selective.json");
+        let bad = dir.path().join("sp__amp.m-s1.selective.json");
+        let last = dir.path().join("sp__amp.z-s1.selective.json");
+        std::fs::write(&first, b"{}").unwrap();
+        std::fs::create_dir(&bad).unwrap();
+        std::fs::write(&last, b"{}").unwrap();
+
+        let err = remove_dataset_outputs_in(dir.path(), "sp__amp")
+            .expect_err("a directory named like a selective file must be an error");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(&bad.display().to_string()),
+            "the error must name the bad entry: {text}"
+        );
+        assert!(
+            !first.exists(),
+            "the file sorting before the bad entry must already be removed"
+        );
+        assert!(bad.is_dir(), "the bad entry must be left alone");
+        assert!(
+            last.exists(),
+            "the file sorting after the bad entry must not be reached"
+        );
     }
 
     #[test]
