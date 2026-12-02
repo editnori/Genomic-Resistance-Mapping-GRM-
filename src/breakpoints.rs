@@ -13,7 +13,8 @@
 //! `a/b` value by position, in the order the row's `antibiotic` names its
 //! drugs. A record gets that row's call only when its own `antibiotic` is
 //! the row's name as written. The comparison ignores only ASCII case, `_`
-//! written for a space, and extra ASCII spaces. Any other record fails closed as
+//! written for a space, and extra ASCII white space: the space, tab, line
+//! feed, form feed and carriage return. Any other record fails closed as
 //! `PublicMicOutcome::UnsupportedMeasurement`: the other order, a salt, an
 //! alias, a misspelling, or another word for the same drugs.
 //!
@@ -913,7 +914,8 @@ fn canonical_antibiotic_key(raw: &str, vocab: &Vocabulary) -> String {
 
 /// `raw` as the name-order check compares it: in ASCII lower case, with `_`
 /// read as a space, runs of ASCII white space joined, and none at either end
-/// or beside a `/`.
+/// or beside a `/`. ASCII white space is the space, tab, line feed, form
+/// feed and carriage return. A vertical tab is not part of it.
 ///
 /// The check asks the vocabulary nothing. A vocabulary can give two written
 /// names one resolved name, and a resolved name does not say whether it is
@@ -3076,6 +3078,164 @@ mod tests {
             s
         );
         assert_eq!(combo_outcome(&salt, &key, row_name, "1/50"), unsupported);
+    }
+
+    #[test]
+    fn combination_rows_fold_the_row_name_as_they_fold_the_record_name() {
+        // Every species, drug name, vocabulary entry, and cut value in this test is made up.
+        let (s, r) = (Some(PublicMicOutcome::S), Some(PublicMicOutcome::R));
+        let unsupported = Some(PublicMicOutcome::UnsupportedMeasurement);
+        let vocab = synth_vocab_with_salts(
+            &["madeupone", "madeuptwo"],
+            &[],
+            &[("madeupone sodium", "madeupone")],
+        );
+        let plain = "madeupone sodium/madeuptwo";
+        let key = canonical_antibiotic_key(plain, &vocab);
+
+        // Each row's own name holds a capital, a `_`, a run of spaces or a
+        // space beside the `/`. A record written plainly still gets the call.
+        for row_name in [
+            "MadeUpOne Sodium/MadeUpTwo",
+            "madeupone_sodium/madeuptwo",
+            "madeupone  sodium/madeuptwo",
+            "madeupone sodium / madeuptwo",
+            "MadeUpOne_Sodium  /  MadeUpTwo",
+        ] {
+            assert_eq!(
+                canonical_antibiotic_key(row_name, &vocab),
+                key,
+                "{row_name}"
+            );
+            let table = combo_table(&vocab, row_name, "first_component", "3", "7");
+            assert_eq!(combo_outcome(&table, &key, plain, "1/50"), s, "{row_name}");
+            assert_eq!(combo_outcome(&table, &key, plain, "50/1"), r, "{row_name}");
+            assert_eq!(
+                combo_outcome(&table, &key, row_name, "50/1"),
+                r,
+                "{row_name}"
+            );
+            assert_eq!(
+                combo_outcome(&table, &key, "madeuptwo/madeupone sodium", "50/1"),
+                unsupported,
+                "{row_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn combination_rows_lower_no_letter_outside_ascii() {
+        // Every species, drug name, vocabulary entry, and cut value in this test is made up.
+        let (s, r) = (Some(PublicMicOutcome::S), Some(PublicMicOutcome::R));
+        let unsupported = Some(PublicMicOutcome::UnsupportedMeasurement);
+        let vocab = synth_vocab(&["madeupone", "madeuptwo"], &[]);
+
+        // The resolver drops a letter outside ASCII, so both names find one
+        // key. The check lowers ASCII letters alone, so a small and a capital
+        // letter outside ASCII make 2 names.
+        let small = "madeup\u{e9}one/madeuptwo";
+        let capital = "madeup\u{c9}one/madeuptwo";
+        let key = canonical_antibiotic_key(small, &vocab);
+        for (row_name, other) in [(small, capital), (capital, small)] {
+            assert_eq!(
+                canonical_antibiotic_key(row_name, &vocab),
+                key,
+                "{row_name}"
+            );
+            let table = combo_table(&vocab, row_name, "first_component", "3", "7");
+            // The ASCII letters in capitals, the other letter as the row has it.
+            let shouted = row_name.to_ascii_uppercase();
+            assert_eq!(
+                combo_outcome(&table, &key, row_name, "1/50"),
+                s,
+                "{row_name}"
+            );
+            assert_eq!(
+                combo_outcome(&table, &key, &shouted, "50/1"),
+                r,
+                "{row_name}"
+            );
+            for name in [other.to_string(), other.to_ascii_uppercase()] {
+                assert_eq!(
+                    combo_outcome(&table, &key, &name, "1/50"),
+                    unsupported,
+                    "{row_name} {name}"
+                );
+                assert_eq!(
+                    combo_outcome(&table, &key, &name, "50/1"),
+                    unsupported,
+                    "{row_name} {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn combination_rows_read_ascii_white_space_inside_a_record_name_as_a_space() {
+        // Every species, drug name, vocabulary entry, and cut value in this test is made up.
+        let (s, r) = (Some(PublicMicOutcome::S), Some(PublicMicOutcome::R));
+        let vocab = synth_vocab_with_salts(
+            &["madeupone", "madeuptwo"],
+            &[],
+            &[("madeupone sodium", "madeupone")],
+        );
+        let row_name = "madeupone sodium/madeuptwo";
+        let key = canonical_antibiotic_key(row_name, &vocab);
+        let table = combo_table(&vocab, row_name, "first_component", "3", "7");
+
+        // A tab, a line feed, a form feed and a carriage return are ASCII
+        // white space. Each reads as a space: between 2 words, beside the
+        // `/`, and at an end.
+        for space in ['\t', '\n', '\u{c}', '\r'] {
+            for name in [
+                format!("madeupone{space}sodium/madeuptwo"),
+                format!("madeupone sodium{space}/{space}madeuptwo"),
+                format!("{space}madeupone {space}sodium/madeuptwo{space}"),
+            ] {
+                assert_eq!(canonical_antibiotic_key(&name, &vocab), key, "{name:?}");
+                assert_eq!(combo_outcome(&table, &key, &name, "1/50"), s, "{name:?}");
+                assert_eq!(combo_outcome(&table, &key, &name, "50/1"), r, "{name:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn combination_rows_give_no_call_to_a_vertical_tab_inside_a_record_name() {
+        // Every species, drug name, vocabulary entry, and cut value in this test is made up.
+        let s = Some(PublicMicOutcome::S);
+        let unsupported = Some(PublicMicOutcome::UnsupportedMeasurement);
+        let vocab = synth_vocab_with_salts(
+            &["madeupone", "madeuptwo"],
+            &[],
+            &[("madeupone sodium", "madeupone")],
+        );
+        let row_name = "madeupone sodium/madeuptwo";
+        let key = canonical_antibiotic_key(row_name, &vocab);
+        let pair = combo_table(&vocab, row_name, "first_component", "3", "7");
+        let single = combo_table(&vocab, row_name, "single", "3", "7");
+
+        // The resolver reads a vertical tab as a space, so each name finds
+        // the row's key. A vertical tab is not ASCII white space, so the
+        // check keeps it and the name is another name.
+        for name in [
+            "madeupone\u{b}sodium/madeuptwo",
+            "madeupone sodium\u{b}/madeuptwo",
+            "madeupone sodium/\u{b}madeuptwo",
+        ] {
+            assert_eq!(canonical_antibiotic_key(name, &vocab), key, "{name:?}");
+            assert_eq!(
+                combo_outcome(&pair, &key, name, "1/50"),
+                unsupported,
+                "{name:?}"
+            );
+            assert_eq!(
+                combo_outcome(&pair, &key, name, "50/1"),
+                unsupported,
+                "{name:?}"
+            );
+            // A single row reads one number, so every name that finds it keeps its call.
+            assert_eq!(combo_outcome(&single, &key, name, "1"), s, "{name:?}");
+        }
     }
 
     #[test]

@@ -185,8 +185,12 @@ src/lib.rs breakpoints::tests::atu_overlap_is_isolated_and_strictly_distinct_fro
 src/lib.rs breakpoints::tests::combination_drugs_require_matching_formulation_rule
 src/lib.rs breakpoints::tests::combination_rows_call_only_records_naming_drugs_in_row_order
 src/lib.rs breakpoints::tests::combination_rows_fail_closed_on_repeated_reordered_and_unresolved_names
+src/lib.rs breakpoints::tests::combination_rows_fold_the_row_name_as_they_fold_the_record_name
+src/lib.rs breakpoints::tests::combination_rows_give_no_call_to_a_vertical_tab_inside_a_record_name
 src/lib.rs breakpoints::tests::combination_rows_give_no_call_to_another_written_form_of_the_row_name
+src/lib.rs breakpoints::tests::combination_rows_lower_no_letter_outside_ascii
 src/lib.rs breakpoints::tests::combination_rows_match_a_name_for_several_drugs_only_by_its_written_word
+src/lib.rs breakpoints::tests::combination_rows_read_ascii_white_space_inside_a_record_name_as_a_space
 src/lib.rs breakpoints::tests::double_mg_l_precision_preserves_etest_half_dilutions
 src/lib.rs breakpoints::tests::generic_mic_and_broth_agar_records_match_mic_only_rows
 src/lib.rs breakpoints::tests::measurement_field_rejects_noncanonical_operators_and_discordant_values
