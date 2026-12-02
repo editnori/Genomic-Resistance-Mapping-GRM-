@@ -449,6 +449,58 @@ class NllAndProgramChecks(unittest.TestCase):
         self.assertIsNone(scores)
         self.assertIsNone(folds)
 
+    def test_program_check_takes_the_version_as_a_digest_and_never_as_text(self):
+        # grm writes program_inputs.catalog_version_sha256, the SHA-256 of the typed version text,
+        # and no key when no version was typed. The digest of SYNTHETIC text below is made here.
+        self.assertIn("catalog_version_sha256", score.PROGRAM_ALLOWED_KEYS)
+        self.assertNotIn("catalog_version", score.PROGRAM_ALLOWED_KEYS)
+        base = common.result(cohort_a())
+        self.assertEqual(base["program_inputs"]["catalog_version_sha256"], common.VALID_VERSION_SHA)
+        absent = common.result(cohort_a())
+        del absent["program_inputs"]["catalog_version_sha256"]
+        for label, doc in (("digest", base), ("no version typed", absent)):
+            code, checks, scores, folds = run([(common.expect_row(), doc)], preseed_stale=True)
+            self.assertEqual((code, checks[0]["program_check"], checks[0]["ok"]), (0, "ok", "yes"), label)
+            self.assertIsNotNone(scores, label)
+            self.assertIsNotNone(folds, label)
+
+        digest = common.VALID_VERSION_SHA
+        bad_values = [
+            ("text", "SYNTHETIC 2026.1"),
+            ("uppercase", digest.upper()),
+            ("short", digest[:63]),
+            ("long", digest + "b"),
+            ("not_hex", "g" * 64),
+            ("trailing_newline", digest + "\n"),
+            ("leading_space", " " + digest[:63]),
+            ("empty", ""),
+            ("null", None),
+            ("number", 7),
+            ("true", True),
+            ("list", [digest]),
+        ]
+        cases = []
+        for label, value in bad_values:
+            doc = common.result(cohort_a())
+            doc["program_inputs"]["catalog_version_sha256"] = value
+            cases.append((label, doc))
+        old_key = common.result(cohort_a())
+        del old_key["program_inputs"]["catalog_version_sha256"]
+        old_key["program_inputs"]["catalog_version"] = "SYNTHETIC 2026.1"
+        cases.append(("old_key_text", old_key))
+        old_key_digest = common.result(cohort_a())
+        del old_key_digest["program_inputs"]["catalog_version_sha256"]
+        old_key_digest["program_inputs"]["catalog_version"] = digest
+        cases.append(("old_key_digest", old_key_digest))
+        both = common.result(cohort_a())
+        both["program_inputs"]["catalog_version"] = "SYNTHETIC 2026.1"
+        cases.append(("both_keys", both))
+        for label, doc in cases:
+            code, checks, scores, folds = run([(common.expect_row(), doc)], preseed_stale=True)
+            self.assertEqual((code, checks[0]["program_check"], checks[0]["ok"]), (1, "differs", "no"), label)
+            self.assertIsNone(scores, label)
+            self.assertIsNone(folds, label)
+
     def test_nll_check_not_applicable_when_only_non_probabilistic_arms(self):
         arms = ("released", "ordered", "grouped-holdout", "censored-screen")
         doc = common.result(cohort_a(), arms=arms)
@@ -2160,10 +2212,13 @@ class Ruling87FixesAndFaultKillersScore(unittest.TestCase):
             self.assertNotEqual(code, 0, f"unexpected study plan free-text bypass at {p!r}")
 
         # Every non-unavailable free-text path in a normal passing run MUST be in FREE_TEXT_RESULT_PATHS
-        # (and removing program_inputs.catalog_version or class_check from FREE_TEXT_RESULT_PATHS fails!).
+        # (and removing class_check from FREE_TEXT_RESULT_PATHS fails!).
         self.assertTrue(passing_norm.issubset(allowed_free_text))
-        self.assertIn("program_inputs.catalog_version", passing_norm)
         self.assertIn("class_check", passing_norm)
+        # The version field is a digest, so the tag there is refused and no program_inputs path passes text.
+        self.assertIn("catalog_version_sha256", base43["program_inputs"])
+        self.assertEqual({p for p in passing_norm if p.startswith("program_inputs")}, set())
+        self.assertEqual({p for p in allowed_free_text if p.startswith("program_inputs")}, set())
 
     def test_ruling87_f3_holdout_and_ordered_note_extra_key_refused(self):
         # Kills rvk227c faults 207 (holdout "note") and 209 (ordered "note").

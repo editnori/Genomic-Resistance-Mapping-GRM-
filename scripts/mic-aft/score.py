@@ -267,19 +267,20 @@ FOLD_SCREEN_FIELDS = tuple(
 )
 
 # Every free-text field that may pass validation in grm-mic-plan-result-v1:
-# REQUIRED_UNAVAILABLE_KEYS, OPTIONAL_UNAVAILABLE_KEYS, class_check,
-# program_inputs.catalog_version, and screen/base_screen fallback strings.
+# REQUIRED_UNAVAILABLE_KEYS, OPTIONAL_UNAVAILABLE_KEYS, class_check, and
+# screen/base_screen fallback strings.
 # Four additional fields (id, species_slug, antibiotic, and plan.scheme) accept
 # text pinned to their expect.tsv cell (outputs print the expect.tsv cell, not
 # the result field). Every other validated object (eval_config and its inner
-# forest/gbt objects, folds, breakpoint, holdout, screen counts, per-arm fold
-# dicts, and tested rows) refuses unknown keys and free text via strict key
-# allowlists and field-type or closed-enum validators.
+# forest/gbt objects, program_inputs, folds, breakpoint, holdout, screen counts,
+# per-arm fold dicts, and tested rows) refuses unknown keys and free text via
+# strict key allowlists and field-type or closed-enum validators.
+# program_inputs.catalog_version_sha256 is a digest: grm writes the SHA-256 of
+# the typed version text and never the text, and no key when none was typed.
 FREE_TEXT_RESULT_PATHS = (
     *REQUIRED_UNAVAILABLE_KEYS,
     *OPTIONAL_UNAVAILABLE_KEYS,
     "class_check",
-    "program_inputs.catalog_version",
     *(f"folds.{fold_key}.{screen_key}.fallback" for fold_key, screen_key in FOLD_SCREEN_FIELDS),
 )
 
@@ -295,7 +296,7 @@ PROGRAM_ALLOWED_KEYS = frozenset({
     "tables_read",
     "tables_sha256",
     *PROGRAM_REQUIRED_COUNTS,
-    "catalog_version",
+    "catalog_version_sha256",
 })
 FINGERPRINT_RE = re.compile(r"^[0-9a-f]{16}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -1187,8 +1188,9 @@ def program_check(result, exp):
     for count_key in PROGRAM_REQUIRED_COUNTS:
         if count_key not in pi or not is_nonneg_int(pi[count_key]):
             return "differs"
-    if "catalog_version" in pi and pi["catalog_version"] is not None:
-        if not isinstance(pi["catalog_version"], str) or not pi["catalog_version"].strip():
+    if "catalog_version_sha256" in pi:
+        version_sha = pi["catalog_version_sha256"]
+        if not (isinstance(version_sha, str) and SHA256_RE.fullmatch(version_sha)):
             return "differs"
     return "ok"
 

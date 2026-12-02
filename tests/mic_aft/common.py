@@ -23,6 +23,7 @@ ALL_FITTABLE_ARMS = (
     "amr-plus-k31-resid",
 )
 VALID_SHA = "a" * 64
+VALID_VERSION_SHA = "b" * 64
 DEFAULT_FP = "f00d00000000002a"
 
 
@@ -114,7 +115,7 @@ def full_eval_config(seed=42, *, learner_seed=None, tie_rule=None):
     return cfg
 
 
-def program_inputs(samples, *, column="symbol", rows="amr", sha=VALID_SHA, version="2026.1"):
+def program_inputs(samples, *, column="symbol", rows="amr", sha=VALID_SHA, version_sha=VALID_VERSION_SHA):
     doc = {
         "column": column,
         "rows": rows,
@@ -125,8 +126,8 @@ def program_inputs(samples, *, column="symbol", rows="amr", sha=VALID_SHA, versi
         "program_names_collapsed": 1,
         "program_rows": 9,
     }
-    if version is not None:
-        doc["catalog_version"] = version
+    if version_sha is not None:
+        doc["catalog_version_sha256"] = version_sha
     return doc
 
 
