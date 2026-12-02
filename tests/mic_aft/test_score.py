@@ -2568,5 +2568,33 @@ class Ruling91FixesAndFaultKillersScore(unittest.TestCase):
             self.assertIsNone(folds)
 
 
+class Ruling114PlanChecksScore(unittest.TestCase):
+    def test_ruling114_seed_42_result_relabelled_as_seed_43_fails_plan_and_arms(self):
+        # SYNTHETIC: cohort_a drawn at seed 42 with plan.seed alone changed to 43,
+        # scored against a lineage-s43 row. Its settings and fingerprint are the
+        # release's, so the fingerprint check reads it as equal.
+        exp42 = common.expect_row(seed=42, plan="lineage-s42")
+        exp43 = common.expect_row(seed=43, plan="lineage-s43")
+        s42 = common.result(cohort_a(), seed=42)
+        relabelled = common.result(cohort_a(), seed=42)
+        relabelled["plan"]["seed"] = 43
+        code, checks, scores, folds = run([(exp42, s42), (exp43, relabelled)], preseed_stale=True)
+        self.assertEqual(
+            (code, checks[0]["ok"], checks[1]["fingerprint"], checks[1]["plan_and_arms"], checks[1]["ok"]),
+            (1, "yes", "equal", "differs", "no"),
+        )
+        self.assertIsNone(scores)
+        self.assertIsNone(folds)
+
+        # A seed-43 result the suite builds still passes beside the same seed-42 result.
+        s43 = common.result(cohort_a(), seed=43)
+        code, checks, scores, folds = run([(exp42, s42), (exp43, s43)])
+        self.assertEqual(
+            (code, checks[1]["fingerprint"], checks[1]["plan_and_arms"], checks[1]["ok"]),
+            (0, "seed 43, cohort as at 42", "ok", "yes"),
+        )
+        self.assertEqual(len(scores[1]), 18)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -19,7 +19,8 @@ Every result is checked before any score is written (fail-closed):
     and antibiotic match expect.tsv;
   - fingerprint: release settings/fingerprint match, probe confirmation for
     rebuilt breakpoints, or seed 43..47 lineage cohort equality with seed 42;
-  - plan_and_arms: plan kind/scheme/seed and sorted arm list match expect.tsv;
+  - plan_and_arms: plan kind/scheme/seed and sorted arm list match expect.tsv,
+    and a lineage plan's seed equals eval_config's seed;
   - fold_counts: each fold's test_mic, test_exact and test_resistant recount
     from tested rows, with holdout unit and fallback in the writer's closed
     lists and all integer/float fields within i32/f64 bounds;
@@ -692,12 +693,18 @@ def plan_matches(result, exp):
         return False
     if exp["split"] == "lineage":
         plan_seed = plan.get("seed")
+        # grm sets a lineage plan's seed from eval_config.seed (src/analysis.rs,
+        # `MicPlan::Lineage { seed: cfg.seed }`), so the two must be equal.
+        cfg = result.get("eval_config")
+        cfg_seed = cfg.get("seed") if isinstance(cfg, dict) else None
         ok = (
             set(plan.keys()) == PLAN_ALLOWED_KEYS["lineage"]
             and plan.get("kind") == "lineage"
             and is_i32(plan_seed)
             and exp["plan"] == f"lineage-s{plan_seed}"
             and str(plan_seed) == exp["seed"]
+            and is_int(cfg_seed)
+            and cfg_seed == plan_seed
         )
     elif exp["split"] == "study":
         fold_sha = plan.get("fold_file_sha256")
