@@ -759,7 +759,8 @@ enum Command {
         port: u16,
     },
     /// Inspect, convert, combine, export, and extract dosage from verified
-    /// k-mer tables (`.grk`, `.ktab`, `.prof.bin`, and `.kset` v1).
+    /// k-mer tables (`.grk`, `.ktab`, `.prof.bin`) and legacy `.kset` v1
+    /// inputs (`.kset` v1 carries no digest and passes unchecked).
     Kcount(grm::kcount::KcountArgs),
 }
 

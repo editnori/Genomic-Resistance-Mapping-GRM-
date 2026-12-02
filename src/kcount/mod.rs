@@ -1,6 +1,6 @@
 //! Pure-Rust k-mer key primitives, verified binary formats, streaming set
-//! algebra, bounded matrix export, and modality-verified core-panel dosage
-//! extraction (`grm kcount`).
+//! algebra, matrix export capped at 4,096 tables, and modality-verified
+//! core-panel dosage extraction (`grm kcount`).
 //!
 //! Submodules:
 //! - [`key`]: dual-width canonical k-mer spaces (`u64` for `k = 5..=32`,
@@ -11,8 +11,8 @@
 //!   profile (`.prof.bin`, `GRMPRF1\0`), and `.kset` v1 (`GRMKSET1`) unified
 //!   reader.
 //! - [`ops`]: streaming bucket-by-bucket set algebra (`union`, `intersect`,
-//!   `diff`, `symdiff`) and bounded `matrix-export` (`pa`, `counts`, `dosage`,
-//!   `sparse`, `dense`).
+//!   `diff`, `symdiff`) and `matrix-export` capped at 4,096 tables (`pa`,
+//!   `counts`, `dosage`, `sparse`, `dense`).
 //! - [`dosage`]: modality-verified core-panel depth normalization (`D_core`),
 //!   target/plasmid dosage extraction, and training-fold core-panel
 //!   construction.
@@ -108,8 +108,8 @@ pub enum KcountCommand {
         #[command(subcommand)]
         action: OpCommand,
     },
-    /// Stream a bounded sparse or dense feature matrix (`pa`, `counts`, or
-    /// `dosage`) across 1 to 4,096 tables, defaulting column names to
+    /// Stream a sparse or dense feature matrix (`pa`, `counts`, or `dosage`)
+    /// capped at 4,096 tables (1 to 4,096 inputs), defaulting column names to
     /// `"s000001"`..
     MatrixExport {
         /// One to 4,096 input tables (`.kset` v1, `.grk`, or `.ktab`; `--mode

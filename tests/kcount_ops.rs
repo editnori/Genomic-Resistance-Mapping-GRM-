@@ -1,5 +1,6 @@
+// All inputs in this file are made up (synthetic); none comes from a real genome or sample.
 //! Integration and CLI tests for streaming k-mer set algebra (`grm kcount op`)
-//! and bounded matrix export (`grm kcount matrix-export`).
+//! and matrix export capped at 4,096 tables (`grm kcount matrix-export`).
 
 use grm::dna::KmerSpace;
 use grm::kcount::format::{
@@ -1382,4 +1383,485 @@ fn rehashed_ktab_forged_max_count_zero_sat_rejected_by_op_and_matrix_export() {
         format!("{err_min_mat:#}").contains("min_count"),
         "export_matrix did not reject forged min_count: {err_min_mat:#}"
     );
+}
+
+fn gen_bucket0_canonical_kmers_below_u32(k: usize, n: usize, start_mixed: u64) -> Vec<String> {
+    let sp = KmerSpace64::new(k);
+    let mut out = Vec::with_capacity(n);
+    let mut m = start_mixed;
+    while out.len() < n {
+        assert!(m < (1u64 << 32), "mixed key exceeded 2^32");
+        let raw = sp.unmix(m);
+        let seq = sp.decode(raw);
+        if sp.canonical(&seq).unwrap() == raw {
+            assert_eq!(sp.mix(raw), m);
+            out.push(seq);
+        }
+        m += 1;
+    }
+    out
+}
+
+#[test]
+fn cli_op_union_single_input_exits_one_o01() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let k1 = rep_kmer("ACGT", k);
+    let t1 = dir.path().join("only_one.ktab");
+    build_ktab_u64(&t1, "sample", k, InputModality::Reads, &[(k1.as_str(), 5)]);
+
+    let out = dir.path().join("out_single.ktab");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "op",
+            "union",
+            "--input",
+            t1.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        res.status.code(),
+        Some(1),
+        "single-input op union should exit 1, stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&res.stderr).contains("at least 2 inputs"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(!out.exists());
+}
+
+#[test]
+fn cli_matrix_export_duplicate_sample_names_refused_o07() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let k1 = rep_kmer("ACGT", k);
+    let t1 = dir.path().join("t1.ktab");
+    let t2 = dir.path().join("t2.ktab");
+    build_ktab_u64(&t1, "sample", k, InputModality::Reads, &[(k1.as_str(), 3)]);
+    build_ktab_u64(&t2, "sample", k, InputModality::Reads, &[(k1.as_str(), 4)]);
+
+    let out_dir = dir.path().join("dup_names_out");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "matrix-export",
+            "--input",
+            t1.to_str().unwrap(),
+            "--input",
+            t2.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--sample-names",
+            "x,x",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        res.status.code(),
+        Some(1),
+        "duplicate --sample-names x,x should exit 1, stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&res.stderr).contains("duplicate sample name"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(!out_dir.exists());
+}
+
+#[test]
+fn cli_op_and_matrix_export_third_input_different_k_refused_o09() {
+    let dir = tempfile::tempdir().unwrap();
+    let kmers_k22_a = gen_bucket0_canonical_kmers_below_u32(22, 18, 1);
+    let kmers_k22_b = gen_bucket0_canonical_kmers_below_u32(22, 18, 100);
+    let kmers_k21_c = gen_bucket0_canonical_kmers_below_u32(21, 18, 1);
+
+    let t1 = dir.path().join("in1_k22.ktab");
+    let t2 = dir.path().join("in2_k22.ktab");
+    let t3 = dir.path().join("in3_k21.ktab");
+    let items1: Vec<(&str, u32)> = kmers_k22_a.iter().map(|s| (s.as_str(), 2)).collect();
+    let items2: Vec<(&str, u32)> = kmers_k22_b.iter().map(|s| (s.as_str(), 3)).collect();
+    let items3: Vec<(&str, u32)> = kmers_k21_c.iter().map(|s| (s.as_str(), 4)).collect();
+    build_ktab_u64(&t1, "sample", 22, InputModality::Reads, &items1);
+    build_ktab_u64(&t2, "sample", 22, InputModality::Reads, &items2);
+    build_ktab_u64(&t3, "sample", 21, InputModality::Reads, &items3);
+
+    let op_out = dir.path().join("third_k_mismatch.ktab");
+    let res_op = grm_bin()
+        .args([
+            "kcount",
+            "op",
+            "union",
+            "--input",
+            t1.to_str().unwrap(),
+            "--input",
+            t2.to_str().unwrap(),
+            "--input",
+            t3.to_str().unwrap(),
+            "--out",
+            op_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        res_op.status.code(),
+        Some(1),
+        "3rd input at another k must exit 1 in op union, stderr: {}",
+        String::from_utf8_lossy(&res_op.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&res_op.stderr).contains("k mismatch"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&res_op.stderr)
+    );
+    assert!(!op_out.exists());
+
+    let mat_dir = dir.path().join("third_k_mismatch_mat");
+    let res_mat = grm_bin()
+        .args([
+            "kcount",
+            "matrix-export",
+            "--input",
+            t1.to_str().unwrap(),
+            "--input",
+            t2.to_str().unwrap(),
+            "--input",
+            t3.to_str().unwrap(),
+            "--out-dir",
+            mat_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        res_mat.status.code(),
+        Some(1),
+        "3rd input at another k must exit 1 in matrix-export, stderr: {}",
+        String::from_utf8_lossy(&res_mat.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&res_mat.stderr).contains("k mismatch"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&res_mat.stderr)
+    );
+    assert!(!mat_dir.exists());
+}
+
+#[test]
+fn cli_op_union_exact_two_pow_32_sum_exits_one_o17() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let sp = KmerSpace64::new(k);
+    let k1 = rep_kmer("ACGT", k);
+
+    // Case A: u32::MAX + 1 == 2^32 exactly -> refused without --allow-saturation.
+    let a1 = dir.path().join("max_a.ktab");
+    let a2 = dir.path().join("one_b.ktab");
+    build_ktab_u64(
+        &a1,
+        "sample",
+        k,
+        InputModality::Reads,
+        &[(k1.as_str(), u32::MAX)],
+    );
+    build_ktab_u64(&a2, "sample", k, InputModality::Reads, &[(k1.as_str(), 1)]);
+    let out_a = dir.path().join("sum_2pow32_a.ktab");
+    let res_a = grm_bin()
+        .args([
+            "kcount",
+            "op",
+            "union",
+            "--input",
+            a1.to_str().unwrap(),
+            "--input",
+            a2.to_str().unwrap(),
+            "--out",
+            out_a.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        res_a.status.code(),
+        Some(1),
+        "exact sum u32::MAX + 1 (2^32) must exit 1 without --allow-saturation, stderr: {}",
+        String::from_utf8_lossy(&res_a.stderr)
+    );
+    assert!(String::from_utf8_lossy(&res_a.stderr).contains("allow-saturation"));
+    assert!(!out_a.exists());
+
+    // Case B: 2^31 + 2^31 == 2^32 exactly -> refused without --allow-saturation.
+    let half: u32 = 1u32 << 31;
+    let b1 = dir.path().join("half_a.ktab");
+    let b2 = dir.path().join("half_b.ktab");
+    build_ktab_u64(
+        &b1,
+        "sample",
+        k,
+        InputModality::Reads,
+        &[(k1.as_str(), half)],
+    );
+    build_ktab_u64(
+        &b2,
+        "sample",
+        k,
+        InputModality::Reads,
+        &[(k1.as_str(), half)],
+    );
+    let out_b = dir.path().join("sum_2pow32_b.ktab");
+    let res_b = grm_bin()
+        .args([
+            "kcount",
+            "op",
+            "union",
+            "--input",
+            b1.to_str().unwrap(),
+            "--input",
+            b2.to_str().unwrap(),
+            "--out",
+            out_b.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        res_b.status.code(),
+        Some(1),
+        "exact sum 2^31 + 2^31 (2^32) must exit 1 without --allow-saturation, stderr: {}",
+        String::from_utf8_lossy(&res_b.stderr)
+    );
+    assert!(String::from_utf8_lossy(&res_b.stderr).contains("allow-saturation"));
+    assert!(!out_b.exists());
+
+    // Boundary check: 2^31 + (2^31 - 1) == u32::MAX succeeds without --allow-saturation.
+    let b3 = dir.path().join("half_minus1.ktab");
+    build_ktab_u64(
+        &b3,
+        "sample",
+        k,
+        InputModality::Reads,
+        &[(k1.as_str(), half - 1)],
+    );
+    let out_ok = dir.path().join("sum_u32max_ok.ktab");
+    let res_ok = grm_bin()
+        .args([
+            "kcount",
+            "op",
+            "union",
+            "--input",
+            b1.to_str().unwrap(),
+            "--input",
+            b3.to_str().unwrap(),
+            "--out",
+            out_ok.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res_ok.status.success(),
+        "exact u32::MAX sum must succeed, stderr: {}",
+        String::from_utf8_lossy(&res_ok.stderr)
+    );
+    let ok_j: serde_json::Value = serde_json::from_slice(&res_ok.stdout).unwrap();
+    assert_eq!(ok_j["max_count_out"], u32::MAX);
+    assert_eq!(ok_j["saturated_counts"], 0);
+    let entries = KtabReader::open_verified(&out_ok)
+        .unwrap()
+        .read_all::<u64>()
+        .unwrap();
+    assert_eq!(
+        entries,
+        vec![(sp.mix(sp.canonical(&k1).unwrap()), u32::MAX)]
+    );
+}
+
+#[test]
+fn cli_matrix_export_max_prevalence_exact_half_on_six_tables_o22() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let pool = gen_bucket0_canonical_kmers_below_u32(k, 24, 1);
+    let lt_half_1 = &pool[0..6]; // support 1 of 6 (1/6 < 0.5)
+    let lt_half_2 = &pool[6..12]; // support 2 of 6 (2/6 < 0.5)
+    let eq_half = &pool[12..18]; // support 3 of 6 (3/6 == 0.5)
+    let gt_half = &pool[18..24]; // support 4 of 6 (4/6 > 0.5)
+
+    let mut inputs = Vec::new();
+    for t in 0..6 {
+        let mut items: Vec<(&str, u32)> = Vec::new();
+        if t == 0 {
+            for s in lt_half_1 {
+                items.push((s.as_str(), 2));
+            }
+        }
+        if t < 2 {
+            for s in lt_half_2 {
+                items.push((s.as_str(), 2));
+            }
+        }
+        if t < 3 {
+            for s in eq_half {
+                items.push((s.as_str(), 2));
+            }
+        }
+        if t < 4 {
+            for s in gt_half {
+                items.push((s.as_str(), 2));
+            }
+        }
+        let p = dir.path().join(format!("prev6_{t}.ktab"));
+        build_ktab_u64(&p, "sample", k, InputModality::Reads, &items);
+        inputs.push(p);
+    }
+
+    let out_dir = dir.path().join("max_prev_half");
+    let mut cmd = grm_bin();
+    cmd.args(["kcount", "matrix-export"]);
+    for p in &inputs {
+        cmd.arg("--input").arg(p);
+    }
+    cmd.args([
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--max-prevalence",
+        "0.5",
+    ]);
+    let res = cmd.output().unwrap();
+    assert!(
+        res.status.success(),
+        "CLI matrix-export --max-prevalence 0.5 failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let man: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+    assert_eq!(man["n_samples"], 6);
+    assert_eq!(
+        man["n_features"], 18,
+        "expected 18 features (12 with prevalence < 0.5 + 6 with prevalence == 0.5)"
+    );
+    let feat_text = fs::read_to_string(out_dir.join("features.tsv")).unwrap();
+    let feat_rows: Vec<&str> = feat_text.lines().skip(1).collect();
+    assert_eq!(feat_rows.len(), 18);
+}
+
+#[test]
+fn cli_op_intersect_returns_intersection_count_not_union_m02() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let sp = KmerSpace64::new(k);
+    let pool = gen_bucket0_canonical_kmers_below_u32(k, 50, 1);
+    let shared = &pool[0..10];
+    let only_a = &pool[10..30];
+    let only_b = &pool[30..50];
+
+    let mut items_a: Vec<(&str, u32)> = shared.iter().map(|s| (s.as_str(), 4)).collect();
+    items_a.extend(only_a.iter().map(|s| (s.as_str(), 5)));
+    let mut items_b: Vec<(&str, u32)> = shared.iter().map(|s| (s.as_str(), 9)).collect();
+    items_b.extend(only_b.iter().map(|s| (s.as_str(), 7)));
+
+    let ta = dir.path().join("m02_a.ktab");
+    let tb = dir.path().join("m02_b.ktab");
+    build_ktab_u64(&ta, "sample", k, InputModality::Reads, &items_a);
+    build_ktab_u64(&tb, "sample", k, InputModality::Reads, &items_b);
+
+    let out = dir.path().join("m02_inter.ktab");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "op",
+            "intersect",
+            "--input",
+            ta.to_str().unwrap(),
+            "--input",
+            tb.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "CLI op intersect failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+    assert_eq!(j["op"], "intersect");
+    assert_eq!(
+        j["n_kmers_out"], 10,
+        "intersect of 30+30 sharing 10 must emit 10, not union 50"
+    );
+    assert_eq!(j["max_count_out"], 4);
+
+    let decoded = KtabReader::open_verified(&out)
+        .unwrap()
+        .read_all::<u64>()
+        .unwrap();
+    let mut expected: Vec<(u64, u32)> = shared
+        .iter()
+        .map(|s| (sp.mix(sp.canonical(s).unwrap()), 4))
+        .collect();
+    expected.sort_unstable_by_key(|&(key, _)| key);
+    assert_eq!(decoded, expected);
+}
+
+#[test]
+fn cli_op_diff_presence_only_writes_grk_m03() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let sp = KmerSpace64::new(k);
+    let pool = gen_bucket0_canonical_kmers_below_u32(k, 7, 1);
+    let diff_only = &pool[0..3];
+    let shared = &pool[3..5];
+    let only_b = &pool[5..7];
+
+    let mut items_a: Vec<(&str, u32)> = diff_only.iter().map(|s| (s.as_str(), 6)).collect();
+    items_a.extend(shared.iter().map(|s| (s.as_str(), 4)));
+    let mut items_b: Vec<(&str, u32)> = shared.iter().map(|s| (s.as_str(), 3)).collect();
+    items_b.extend(only_b.iter().map(|s| (s.as_str(), 8)));
+
+    let ta = dir.path().join("m03_a.ktab");
+    let tb = dir.path().join("m03_b.ktab");
+    build_ktab_u64(&ta, "sample", k, InputModality::Reads, &items_a);
+    build_ktab_u64(&tb, "sample", k, InputModality::Reads, &items_b);
+
+    let out = dir.path().join("m03_diff.grk");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "op",
+            "diff",
+            "--input",
+            ta.to_str().unwrap(),
+            "--input",
+            tb.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+            "--presence-only",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "CLI op diff --presence-only to .grk must exit 0, stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+    assert_eq!(j["op"], "diff");
+    assert_eq!(j["format"], "GRMKGR1");
+    assert_eq!(j["presence_only"], true);
+    assert_eq!(j["n_kmers_out"], 3);
+
+    let decoded = GrKsetReader::open_verified(&out)
+        .unwrap()
+        .read_all::<u64>()
+        .unwrap();
+    let mut expected: Vec<u64> = diff_only
+        .iter()
+        .map(|s| sp.mix(sp.canonical(s).unwrap()))
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(decoded, expected);
 }

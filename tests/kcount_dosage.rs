@@ -1,3 +1,4 @@
+// All inputs in this file are made up (synthetic); none comes from a real genome or sample.
 //! Integration and CLI tests for modality-verified core-panel dosage
 //! extraction (`grm kcount dosage`), training-fold core-panel construction
 //! (`grm kcount build-core-panel`), and dosage matrix export
@@ -1779,4 +1780,590 @@ fn cli_dosage_rejects_unsorted_and_non_canonical_core_panel() {
         );
         assert!(!mat_dir.exists());
     }
+}
+
+#[test]
+fn cli_dosage_refuses_empty_and_duplicate_target_kmers() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let pool = gen_distinct_kmers_u64(22110, k, 14);
+    let core = pool[0..10].to_vec();
+    let targets_src = &pool[10..14];
+
+    let panel = CorePanel::new(
+        k,
+        InputType::Reads,
+        Some("fold-t".to_string()),
+        core.clone(),
+    )
+    .unwrap();
+    let panel_path = dir.path().join("panel_t.json");
+    fs::write(&panel_path, serde_json::to_vec_pretty(&panel).unwrap()).unwrap();
+
+    let mut items: Vec<(String, u32)> = core.iter().map(|s| (s.clone(), 20)).collect();
+    items.push((targets_src[0].clone(), 45));
+    items.push((targets_src[1].clone(), 45));
+    let tab_path = dir.path().join("sample_t.ktab");
+    write_ktab_u64(&tab_path, "sample", k, InputModality::Reads, &items);
+
+    let revcomp = |s: &str| -> String {
+        s.bytes()
+            .rev()
+            .map(|b| match b {
+                b'A' => 'T',
+                b'C' => 'G',
+                b'G' => 'C',
+                b'T' => 'A',
+                _ => unreachable!(),
+            })
+            .collect()
+    };
+    let rc_target = targets_src
+        .iter()
+        .find(|s| revcomp(s) != **s)
+        .unwrap()
+        .clone();
+
+    let cases = [
+        (
+            "empty_plasmid",
+            serde_json::json!({
+                "k": k,
+                "targets": {
+                    "empty_plasmid": []
+                }
+            }),
+        ),
+        (
+            "dup_exact_plasmid",
+            serde_json::json!({
+                "k": k,
+                "targets": {
+                    "dup_exact_plasmid": [targets_src[0], targets_src[0], targets_src[1]]
+                }
+            }),
+        ),
+        (
+            "dup_rc_plasmid",
+            serde_json::json!({
+                "k": k,
+                "targets": {
+                    "dup_rc_plasmid": [rc_target, revcomp(&rc_target)]
+                }
+            }),
+        ),
+    ];
+
+    for (offending_target, json_val) in cases {
+        let tp_path = dir.path().join(format!("{offending_target}.json"));
+        fs::write(&tp_path, serde_json::to_vec_pretty(&json_val).unwrap()).unwrap();
+        let out_path = dir.path().join(format!("out_{offending_target}.json"));
+        let res = grm_bin()
+            .args([
+                "kcount",
+                "dosage",
+                "--table",
+                tab_path.to_str().unwrap(),
+                "--core-panel",
+                panel_path.to_str().unwrap(),
+                "--targets",
+                tp_path.to_str().unwrap(),
+                "--out",
+                out_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(1),
+            "CLI dosage accepted invalid target panel {offending_target}"
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains(offending_target),
+            "CLI dosage stderr must name offending target {offending_target}, got: {stderr}"
+        );
+        assert!(!out_path.exists());
+    }
+
+    // Direct API call with empty target k-mer list is also refused and names the target.
+    let bad_tp = TargetPanel {
+        k,
+        targets: BTreeMap::from([("api_empty_target".to_string(), Vec::new())]),
+    };
+    let err = extract_sample_dosage(
+        &tab_path,
+        &panel,
+        Some(&bad_tp),
+        None,
+        &DosageConfig::default(),
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("api_empty_target"));
+}
+
+#[test]
+fn cli_dosage_refuses_invalid_qc_json_keys_ranges_lengths_and_non_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let core = gen_distinct_kmers_u64(22111, k, 10);
+    let panel = CorePanel::new(
+        k,
+        InputType::Reads,
+        Some("fold-qc".to_string()),
+        core.clone(),
+    )
+    .unwrap();
+    let panel_path = dir.path().join("panel_qc.json");
+    fs::write(&panel_path, serde_json::to_vec_pretty(&panel).unwrap()).unwrap();
+
+    let items: Vec<(String, u32)> = core.iter().map(|s| (s.clone(), 20)).collect();
+    let tab_path = dir.path().join("sample_qc.ktab");
+    write_ktab_u64(&tab_path, "sample", k, InputModality::Reads, &items);
+
+    let cases: &[(&str, &str)] = &[
+        (
+            "misspelled_keys",
+            r#"{"gc_fractoin": 0.5, "singleton_fractoin": 0.1}"#,
+        ),
+        ("extra_key", r#"{"gc_fraction": 0.5, "n_readz": 10}"#),
+        (
+            "wrapped_unknown_inner",
+            r#"{"sample": "s", "qc": {"gc_fractoin": 0.5}}"#,
+        ),
+        ("gc_neg_one", r#"{"gc_fraction": -1.0}"#),
+        ("gc_over_one", r#"{"gc_fraction": 1.5}"#),
+        ("singleton_neg", r#"{"singleton_fraction": -0.05}"#),
+        ("singleton_over_one", r#"{"singleton_fraction": 1.2}"#),
+        ("neg_len_median", r#"{"usable_read_len_median": -1.0}"#),
+        ("neg_len_mean", r#"{"usable_read_len_mean": -5.0}"#),
+        ("neg_len_p10", r#"{"usable_read_len_p10": -0.1}"#),
+        ("neg_len_p90", r#"{"usable_read_len_p90": -10.0}"#),
+        ("non_number_str", r#"{"gc_fraction": "0.5"}"#),
+        ("non_number_bool", r#"{"gc_fraction": true}"#),
+        ("overflow_number", r#"{"gc_fraction": 1e309}"#),
+        ("nan_literal", r#"{"gc_fraction": NaN}"#),
+        ("neg_reads", r#"{"total_reads": -5}"#),
+    ];
+
+    for (label, body) in cases {
+        let qc_path = dir.path().join(format!("bad_qc_{label}.json"));
+        fs::write(&qc_path, body).unwrap();
+        let out_path = dir.path().join(format!("dosage_qc_{label}.json"));
+        let res = grm_bin()
+            .args([
+                "kcount",
+                "dosage",
+                "--table",
+                tab_path.to_str().unwrap(),
+                "--core-panel",
+                panel_path.to_str().unwrap(),
+                "--qc-json",
+                qc_path.to_str().unwrap(),
+                "--out",
+                out_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(1),
+            "CLI dosage accepted invalid --qc-json ({label}): {body}"
+        );
+        assert!(
+            !out_path.exists(),
+            "CLI dosage wrote output despite invalid --qc-json ({label})"
+        );
+    }
+}
+
+#[test]
+fn cli_matrix_export_dosage_exact_min_core_breadth_reads_sample_d16() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let core = gen_distinct_kmers_u64(22116, k, 40);
+    let panel = CorePanel::new(
+        k,
+        InputType::Reads,
+        Some("fold-d16".to_string()),
+        core.clone(),
+    )
+    .unwrap();
+    let panel_path = dir.path().join("panel_d16.json");
+    fs::write(&panel_path, serde_json::to_vec_pretty(&panel).unwrap()).unwrap();
+
+    // Exactly 32 of 40 core k-mers present at count 20 -> breadth == 0.8 exact, d_core == 20.0.
+    let items: Vec<(String, u32)> = core[0..32].iter().map(|s| (s.clone(), 20)).collect();
+    let tab_path = dir.path().join("sample_d16.ktab");
+    write_ktab_u64(&tab_path, "sample", k, InputModality::Reads, &items);
+
+    let out_dir = dir.path().join("mat_d16");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "matrix-export",
+            "--input",
+            tab_path.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--mode",
+            "dosage",
+            "--layout",
+            "dense",
+            "--core-panel",
+            panel_path.to_str().unwrap(),
+            "--min-core-breadth",
+            "0.8",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "CLI matrix-export --mode dosage failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let man: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+    assert_eq!(man["n_missing_samples"], 0);
+    assert_eq!(man["samples"][0]["missing_core_coverage"], false);
+    assert_eq!(man["samples"][0]["dosage_status"], "ok");
+    assert!((man["samples"][0]["core_breadth"].as_f64().unwrap() - 0.8).abs() < 1e-12);
+    let mat_text = fs::read_to_string(out_dir.join("matrix.tsv")).unwrap();
+    assert!(!mat_text.contains("NA"));
+    assert!(mat_text.contains("1.000000"));
+}
+
+fn build_copy_cap_twenty_table(dir: &Path) -> (PathBuf, String, String) {
+    let k = 21;
+    let pool = gen_distinct_kmers_u64(22122, k, 39);
+    // 37 k-mers at count 10, 1 at count 20 (exact cap), 1 at count 21 (cap + 1).
+    // Solid median across 39 k-mers is 10.0; max_copy_factor 2.0 gives copy cap 20.0.
+    let mut items: Vec<(String, u32)> = pool[0..37].iter().map(|s| (s.clone(), 10)).collect();
+    let k_at_20 = pool[37].clone();
+    let k_at_21 = pool[38].clone();
+    items.push((k_at_20.clone(), 20));
+    items.push((k_at_21.clone(), 21));
+    let tab_path = dir.join("copy_cap_20.ktab");
+    write_ktab_u64(&tab_path, "sample", k, InputModality::Reads, &items);
+    (tab_path, k_at_20, k_at_21)
+}
+
+#[test]
+fn cli_build_core_panel_copy_cap_keeps_exact_twenty_d22() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tab_path, k_at_20, _) = build_copy_cap_twenty_table(dir.path());
+    let panel_path = dir.path().join("panel_d22.json");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "build-core-panel",
+            "--input",
+            tab_path.to_str().unwrap(),
+            "--k",
+            "21",
+            "--input-type",
+            "reads",
+            "--min-prevalence",
+            "1.0",
+            "--max-copy-factor",
+            "2.0",
+            "--out",
+            panel_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "CLI build-core-panel failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let panel = CorePanel::load(&panel_path).unwrap();
+    assert_eq!(panel.kmers.len(), 38);
+    assert!(
+        panel.kmers.contains(&k_at_20),
+        "copy cap 20 must retain a k-mer with exact count 20"
+    );
+}
+
+#[test]
+fn cli_build_core_panel_copy_cap_drops_twenty_one_d24() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tab_path, _, k_at_21) = build_copy_cap_twenty_table(dir.path());
+    let panel_path = dir.path().join("panel_d24.json");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "build-core-panel",
+            "--input",
+            tab_path.to_str().unwrap(),
+            "--k",
+            "21",
+            "--input-type",
+            "reads",
+            "--min-prevalence",
+            "1.0",
+            "--max-copy-factor",
+            "2.0",
+            "--out",
+            panel_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "CLI build-core-panel failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let panel = CorePanel::load(&panel_path).unwrap();
+    assert_eq!(panel.kmers.len(), 38);
+    assert!(
+        !panel.kmers.contains(&k_at_21),
+        "copy cap 20 must exclude a k-mer with count 21"
+    );
+}
+
+#[test]
+fn cli_build_core_panel_max_kmers_seven_over_three_thousand_d28() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let sp = KmerSpace64::new(k);
+    let mut seen = HashSet::new();
+    let mut pool = Vec::with_capacity(3_000);
+    // Guarantee >= 10 k-mers in bucket 0 plus ~2,990 across later buckets so
+    // any off-by-one (> instead of >=) on either the inner key cap or outer
+    // bucket cap emits 8 k-mers instead of 7.
+    let mut m = 1u64;
+    while pool.len() < 10 {
+        let raw = sp.unmix(m);
+        let seq = sp.decode(raw);
+        if sp.canonical(&seq).unwrap() == raw && seen.insert(raw) {
+            pool.push(seq);
+        }
+        m += 1;
+    }
+    let mut rng = ChaCha8Rng::seed_from_u64(22128);
+    while pool.len() < 3_000 {
+        let s: String = (0..k)
+            .map(|_| b"ACGT"[rng.random_range(0..4)] as char)
+            .collect();
+        let c = sp.canonical(&s).unwrap();
+        if seen.insert(c) {
+            pool.push(sp.decode(c));
+        }
+    }
+    let items: Vec<(String, u32)> = pool.iter().map(|s| (s.clone(), 20)).collect();
+    let t1 = dir.path().join("d28_t1.ktab");
+    let t2 = dir.path().join("d28_t2.ktab");
+    write_ktab_u64(&t1, "sample", k, InputModality::Reads, &items);
+    write_ktab_u64(&t2, "sample", k, InputModality::Reads, &items);
+
+    let panel_path = dir.path().join("panel_d28.json");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "build-core-panel",
+            "--input",
+            t1.to_str().unwrap(),
+            "--input",
+            t2.to_str().unwrap(),
+            "--k",
+            "21",
+            "--input-type",
+            "reads",
+            "--min-prevalence",
+            "1.0",
+            "--max-copy-factor",
+            "1.5",
+            "--max-kmers",
+            "7",
+            "--out",
+            panel_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "CLI build-core-panel --max-kmers 7 failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let panel = CorePanel::load(&panel_path).unwrap();
+    assert_eq!(
+        panel.kmers.len(),
+        7,
+        "--max-kmers 7 over 3,000 shared k-mers must retain exactly 7"
+    );
+}
+
+#[test]
+fn cli_matrix_export_dosage_expected_fold_id_mismatch_exits_one_m04() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let core = gen_distinct_kmers_u64(221040, k, 10);
+    let panel = CorePanel::new(k, InputType::Reads, Some("f1".to_string()), core.clone()).unwrap();
+    let panel_path = dir.path().join("panel_f1.json");
+    fs::write(&panel_path, serde_json::to_vec_pretty(&panel).unwrap()).unwrap();
+
+    let items: Vec<(String, u32)> = core.iter().map(|s| (s.clone(), 20)).collect();
+    let tab_path = dir.path().join("sample_m04.ktab");
+    write_ktab_u64(&tab_path, "sample", k, InputModality::Reads, &items);
+
+    let out_dir = dir.path().join("mat_m04_fail");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "matrix-export",
+            "--input",
+            tab_path.to_str().unwrap(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+            "--mode",
+            "dosage",
+            "--core-panel",
+            panel_path.to_str().unwrap(),
+            "--expected-fold-id",
+            "f2",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        res.status.code(),
+        Some(1),
+        "matrix-export --mode dosage with panel fold f1 and --expected-fold-id f2 must exit 1"
+    );
+    assert!(
+        String::from_utf8_lossy(&res.stderr).contains("fold_id mismatch"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(!out_dir.exists());
+}
+
+#[test]
+fn cli_dosage_input_type_mismatch_on_reads_table_and_panel_exits_one_m05() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let core = gen_distinct_kmers_u64(221050, k, 10);
+    let panel = CorePanel::new(k, InputType::Reads, None, core.clone()).unwrap();
+    let panel_path = dir.path().join("panel_m05.json");
+    fs::write(&panel_path, serde_json::to_vec_pretty(&panel).unwrap()).unwrap();
+
+    let items: Vec<(String, u32)> = core.iter().map(|s| (s.clone(), 20)).collect();
+    let tab_path = dir.path().join("reads_m05.ktab");
+    write_ktab_u64(&tab_path, "sample", k, InputModality::Reads, &items);
+
+    let out_path = dir.path().join("dosage_m05_fail.json");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "dosage",
+            "--table",
+            tab_path.to_str().unwrap(),
+            "--core-panel",
+            panel_path.to_str().unwrap(),
+            "--input-type",
+            "assembly",
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        res.status.code(),
+        Some(1),
+        "dosage --input-type assembly on reads table and reads panel must exit 1"
+    );
+    assert!(
+        String::from_utf8_lossy(&res.stderr).contains("input_type flag mismatch"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(!out_path.exists());
+}
+
+#[test]
+fn cli_dosage_qc_json_stores_gc_fraction_in_output_m06() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let core = gen_distinct_kmers_u64(221060, k, 10);
+    let panel = CorePanel::new(k, InputType::Reads, None, core.clone()).unwrap();
+    let panel_path = dir.path().join("panel_m06.json");
+    fs::write(&panel_path, serde_json::to_vec_pretty(&panel).unwrap()).unwrap();
+
+    let items: Vec<(String, u32)> = core.iter().map(|s| (s.clone(), 20)).collect();
+    let tab_path = dir.path().join("reads_m06.ktab");
+    write_ktab_u64(&tab_path, "sample", k, InputModality::Reads, &items);
+
+    let qc_path = dir.path().join("qc_m06.json");
+    fs::write(&qc_path, r#"{"gc_fraction": 0.5}"#).unwrap();
+    let out_path = dir.path().join("dosage_m06.json");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "dosage",
+            "--table",
+            tab_path.to_str().unwrap(),
+            "--core-panel",
+            panel_path.to_str().unwrap(),
+            "--qc-json",
+            qc_path.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "CLI dosage --qc-json failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let dj: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&out_path).unwrap()).unwrap();
+    assert!(
+        (dj["qc"]["gc_fraction"].as_f64().unwrap() - 0.5).abs() < 1e-12,
+        "dosage.json must store gc_fraction 0.5, got: {}",
+        dj["qc"]
+    );
+    assert!(dj["qc"]["total_reads"].is_null());
+}
+
+#[test]
+fn cli_dosage_min_count_three_on_count_two_reads_insufficient_m07() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let core = gen_distinct_kmers_u64(221070, k, 10);
+    let panel = CorePanel::new(k, InputType::Reads, None, core.clone()).unwrap();
+    let panel_path = dir.path().join("panel_m07.json");
+    fs::write(&panel_path, serde_json::to_vec_pretty(&panel).unwrap()).unwrap();
+
+    let items: Vec<(String, u32)> = core.iter().map(|s| (s.clone(), 2)).collect();
+    let tab_path = dir.path().join("reads_m07.ktab");
+    write_ktab_u64(&tab_path, "sample", k, InputModality::Reads, &items);
+
+    let out_path = dir.path().join("dosage_m07.json");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "dosage",
+            "--table",
+            tab_path.to_str().unwrap(),
+            "--core-panel",
+            panel_path.to_str().unwrap(),
+            "--min-count",
+            "3",
+            "--min-core-depth",
+            "1.0",
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "CLI dosage --min-count 3 failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let dj: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&out_path).unwrap()).unwrap();
+    assert_eq!(dj["dosage_status"], "insufficient_core_coverage");
+    assert_eq!(dj["core_detected"], 0);
+    assert_eq!(dj["core_breadth"], 0.0);
 }

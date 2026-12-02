@@ -1,7 +1,7 @@
 //! Streaming bucket-by-bucket set algebra (`union`, `intersect`, `diff`,
-//! `symdiff`) and bounded `matrix-export` (`pa`, `counts`, `dosage`, `sparse`,
-//! `dense`) across `.kset` v1 (`GRMKSET1`), `.grk` (`GRMKGR1\0`), and `.ktab`
-//! (`GRMKTB1\0`) tables.
+//! `symdiff`) and `matrix-export` capped at 4,096 tables (`pa`, `counts`,
+//! `dosage`, `sparse`, `dense`) across `.kset` v1 (`GRMKSET1`, unchecked),
+//! `.grk` (`GRMKGR1\0`), and `.ktab` (`GRMKTB1\0`) tables.
 //!
 //! All entry points enforce `crate::matrix::REVIEWED_COLUMNS` (4,096 inputs)
 //! before opening any input file, verify input SHA-256 digests when present,
@@ -549,9 +549,9 @@ fn run_set_op_generic<K: KmerKey>(
     })
 }
 
-/// Streams a bounded feature matrix (`pa`, `counts`, or `dosage`; `sparse` or
-/// `dense`) plus `features.tsv`, `missing_mask.tsv`, and `manifest.json` under
-/// `out_dir`.
+/// Streams a feature matrix capped at 4,096 tables (`pa`, `counts`, or
+/// `dosage`; `sparse` or `dense`) plus `features.tsv`, `missing_mask.tsv`, and
+/// `manifest.json` under `out_dir`.
 ///
 /// `support` and prevalence filters (`min_support`, `max_support`,
 /// `min_prevalence`, `max_prevalence`) reflect raw table presence across all
@@ -924,6 +924,7 @@ fn set_after_ops_decode_hook<F: FnMut() + 'static>(hook: F) -> OpsDecodeHookGuar
 
 #[cfg(test)]
 mod tests {
+    // All inputs in this unit test module are made up (synthetic).
     use super::*;
     use crate::kcount::format::{GrKsetReader, KtabReader, write_gr_kset, write_ktab};
     use crate::kcount::key::{KmerSpace64, KmerSpace128};

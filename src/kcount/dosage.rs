@@ -39,7 +39,7 @@ use crate::kset::{BUCKET_BITS, BUCKETS};
 use crate::matrix::{REVIEWED_COLUMNS, ensure_reviewed};
 use anyhow::{Context, Result, bail, ensure};
 use ring::digest::{Context as Sha256Context, SHA256};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
@@ -231,12 +231,57 @@ impl TargetPanel {
             fs::read(path).with_context(|| format!("read target panel {}", path.display()))?;
         let panel: Self = serde_json::from_slice(&bytes)
             .with_context(|| format!("parse target panel {}", path.display()))?;
-        ensure!(
-            (MIN_K..=MAX_K).contains(&panel.k),
-            "unsupported target panel k {}",
-            panel.k
-        );
+        panel.validate()?;
         Ok(panel)
+    }
+
+    /// Validates `k`, requires every target to contain at least 1 k-mer,
+    /// validates each DNA k-mer at `self.k`, and refuses duplicate canonical
+    /// k-mers within any single target.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            (MIN_K..=MAX_K).contains(&self.k),
+            "unsupported target panel k {}",
+            self.k
+        );
+        if self.k <= MAX_K_U64 {
+            let sp = KmerSpace64::new(self.k);
+            for (tname, kmers) in &self.targets {
+                ensure!(
+                    !kmers.is_empty(),
+                    "target {tname:?} must contain at least 1 k-mer"
+                );
+                let mut seen = FxHashSet::default();
+                for s in kmers {
+                    let canon = sp.canonical(s).with_context(|| {
+                        format!("invalid k={} target k-mer in {tname}: {s}", self.k)
+                    })?;
+                    ensure!(
+                        seen.insert(canon),
+                        "target {tname:?} lists canonical k-mer {s} more than once"
+                    );
+                }
+            }
+        } else {
+            let sp = KmerSpace128::new(self.k);
+            for (tname, kmers) in &self.targets {
+                ensure!(
+                    !kmers.is_empty(),
+                    "target {tname:?} must contain at least 1 k-mer"
+                );
+                let mut seen = FxHashSet::default();
+                for s in kmers {
+                    let canon = sp.canonical(s).with_context(|| {
+                        format!("invalid k={} target k-mer in {tname}: {s}", self.k)
+                    })?;
+                    ensure!(
+                        seen.insert(canon),
+                        "target {tname:?} lists canonical k-mer {s} more than once"
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -293,6 +338,7 @@ impl Default for DosageConfig {
 /// Every field is `Option<...>` so omitted `--qc-json` or absent fields
 /// serialize as JSON `null`, never `0` or `0.0`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct DosageQcVector {
     #[serde(default)]
     pub total_reads: Option<u64>,
@@ -318,18 +364,107 @@ pub struct DosageQcVector {
     pub singleton_fraction: Option<f64>,
 }
 
+const COUNT_SUMMARY_KEYS: &[&str] = &[
+    "sample",
+    "k",
+    "key_width_bits",
+    "modality",
+    "min_count",
+    "max_count",
+    "distinct_retained",
+    "max_count_retained",
+    "saturated_counts",
+    "presence_only",
+    "spilled_to_disk",
+    "partitions",
+    "minimizer_len",
+    "fnv64",
+    "keys_sha256",
+    "counts_sha256",
+    "sketch_hex",
+    "histogram",
+    "qc",
+];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QcJsonInput {
+    #[serde(default)]
+    total_reads: Option<u64>,
+    #[serde(default)]
+    total_bases: Option<u64>,
+    #[serde(default)]
+    valid_bases: Option<u64>,
+    #[serde(default)]
+    masked_bases: Option<u64>,
+    #[serde(default)]
+    gc_fraction: Option<f64>,
+    #[serde(default)]
+    usable_read_len_median: Option<f64>,
+    #[serde(default)]
+    usable_read_len_mean: Option<f64>,
+    #[serde(default)]
+    usable_read_len_p10: Option<f64>,
+    #[serde(default)]
+    usable_read_len_p90: Option<f64>,
+    #[serde(default)]
+    n50: Option<u64>,
+    #[serde(default)]
+    singleton_fraction: Option<f64>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    is_fastq: Option<bool>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    min_qual_applied: Option<u8>,
+}
+
+impl From<QcJsonInput> for DosageQcVector {
+    fn from(input: QcJsonInput) -> Self {
+        Self {
+            total_reads: input.total_reads,
+            total_bases: input.total_bases,
+            valid_bases: input.valid_bases,
+            masked_bases: input.masked_bases,
+            gc_fraction: input.gc_fraction,
+            usable_read_len_median: input.usable_read_len_median,
+            usable_read_len_mean: input.usable_read_len_mean,
+            usable_read_len_p10: input.usable_read_len_p10,
+            usable_read_len_p90: input.usable_read_len_p90,
+            n50: input.n50,
+            singleton_fraction: input.singleton_fraction,
+        }
+    }
+}
+
 impl DosageQcVector {
-    fn validate_finite(&self) -> Result<()> {
+    /// Validates that all present floating-point QC metrics are finite,
+    /// fractions lie within `[0.0, 1.0]`, and read lengths are non-negative.
+    pub fn validate(&self) -> Result<()> {
         for (name, val) in [
             ("gc_fraction", self.gc_fraction),
+            ("singleton_fraction", self.singleton_fraction),
+        ] {
+            if let Some(v) = val {
+                ensure!(v.is_finite(), "QC field {name} must be a finite number");
+                ensure!(
+                    (0.0..=1.0).contains(&v),
+                    "QC field {name} ({v}) must lie within [0.0, 1.0]"
+                );
+            }
+        }
+        for (name, val) in [
             ("usable_read_len_median", self.usable_read_len_median),
             ("usable_read_len_mean", self.usable_read_len_mean),
             ("usable_read_len_p10", self.usable_read_len_p10),
             ("usable_read_len_p90", self.usable_read_len_p90),
-            ("singleton_fraction", self.singleton_fraction),
         ] {
             if let Some(v) = val {
-                ensure!(v.is_finite(), "QC field {name} must be finite");
+                ensure!(v.is_finite(), "QC field {name} must be a finite number");
+                ensure!(
+                    v >= 0.0,
+                    "QC field {name} ({v}) must be non-negative (>= 0.0)"
+                );
             }
         }
         Ok(())
@@ -339,7 +474,8 @@ impl DosageQcVector {
 /// Parses optional QC metrics from either a `CountSummary`-shaped JSON file
 /// (`{"qc": { ... }}`) or a standalone `ReadQcMetrics`-shaped JSON object.
 /// Present fields decode to `Some(...)`; absent fields remain `None` (JSON
-/// `null`).
+/// `null`). Unknown keys, fractions outside `[0.0, 1.0]`, negative read
+/// lengths, and non-finite or non-numeric values are refused.
 pub fn load_qc_metrics(path: &Path) -> Result<DosageQcVector> {
     let bytes = fs::read(path).with_context(|| format!("read qc json {}", path.display()))?;
     let val: serde_json::Value = serde_json::from_slice(&bytes)
@@ -348,6 +484,13 @@ pub fn load_qc_metrics(path: &Path) -> Result<DosageQcVector> {
         .as_object()
         .with_context(|| format!("qc json {} must be a JSON object", path.display()))?;
     let target = if let Some(inner) = obj.get("qc") {
+        for key in obj.keys() {
+            ensure!(
+                COUNT_SUMMARY_KEYS.contains(&key.as_str()),
+                "qc json {} contains unknown top-level key {key:?}",
+                path.display()
+            );
+        }
         ensure!(
             inner.is_object(),
             "qc json {} has non-object \"qc\" field",
@@ -357,9 +500,10 @@ pub fn load_qc_metrics(path: &Path) -> Result<DosageQcVector> {
     } else {
         val
     };
-    let qc: DosageQcVector = serde_json::from_value(target)
+    let parsed: QcJsonInput = serde_json::from_value(target)
         .with_context(|| format!("decode qc fields from {}", path.display()))?;
-    qc.validate_finite()?;
+    let qc = DosageQcVector::from(parsed);
+    qc.validate()?;
     Ok(qc)
 }
 
@@ -475,7 +619,7 @@ pub fn extract_sample_dosage(
 ) -> Result<SampleDosageReport> {
     core_panel.validate()?;
     if let Some(q) = read_qc {
-        q.validate_finite()?;
+        q.validate()?;
     }
     let reader = KtabReader::open_verified(table_path)?;
     #[cfg(test)]
@@ -498,6 +642,7 @@ pub fn extract_sample_dosage(
             reader.k,
             tp.k
         );
+        tp.validate()?;
     }
 
     if reader.k <= MAX_K_U64 {
@@ -1282,6 +1427,7 @@ fn set_dosage_hook<F: FnMut() + 'static>(
 
 #[cfg(test)]
 mod tests {
+    // All inputs in this unit test module are made up (synthetic).
     use super::*;
     use crate::kcount::format::{write_gr_kset, write_ktab};
     use std::fs::OpenOptions;
@@ -1742,5 +1888,268 @@ mod tests {
         assert_eq!(parsed_flat.total_reads, Some(42));
         assert_eq!(parsed_flat.n50, Some(12_000));
         assert_eq!(parsed_flat.gc_fraction, None);
+    }
+
+    #[test]
+    fn target_panel_load_and_validate_refuse_empty_and_duplicate_kmers() {
+        let dir = tempfile::tempdir().unwrap();
+        let revcomp = |s: &str| -> String {
+            s.bytes()
+                .rev()
+                .map(|b| match b {
+                    b'A' => 'T',
+                    b'C' => 'G',
+                    b'G' => 'C',
+                    b'T' => 'A',
+                    _ => unreachable!(),
+                })
+                .collect()
+        };
+
+        let k21 = 21;
+        let k0 = rep_kmer("ACGTA", k21);
+        let k0_rc = revcomp(&k0);
+        assert_ne!(k0, k0_rc);
+        let k1 = rep_kmer("CCGGA", k21);
+
+        // Empty target k-mer list is refused and names the offending target.
+        let empty_path = dir.path().join("empty_target.json");
+        fs::write(
+            &empty_path,
+            serde_json::to_vec(&serde_json::json!({
+                "k": k21,
+                "targets": {
+                    "ok_locus": [k0],
+                    "empty_locus": []
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err_empty = TargetPanel::load(&empty_path).unwrap_err();
+        let msg_empty = format!("{err_empty:#}");
+        assert!(
+            msg_empty.contains("empty_locus"),
+            "empty target error must name offending target, got: {msg_empty}"
+        );
+
+        // Exact duplicate k-mer in one target is refused and names the offending target.
+        let dup_exact_path = dir.path().join("dup_exact.json");
+        fs::write(
+            &dup_exact_path,
+            serde_json::to_vec(&serde_json::json!({
+                "k": k21,
+                "targets": {
+                    "dup_exact_locus": [k0, k1, k0]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err_dup = TargetPanel::load(&dup_exact_path).unwrap_err();
+        let msg_dup = format!("{err_dup:#}");
+        assert!(
+            msg_dup.contains("dup_exact_locus"),
+            "exact duplicate error must name offending target, got: {msg_dup}"
+        );
+
+        // Reverse-complement duplicate in one target is refused and names the offending target.
+        let dup_rc_path = dir.path().join("dup_rc.json");
+        fs::write(
+            &dup_rc_path,
+            serde_json::to_vec(&serde_json::json!({
+                "k": k21,
+                "targets": {
+                    "dup_rc_locus": [k0, k0_rc]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err_rc = TargetPanel::load(&dup_rc_path).unwrap_err();
+        let msg_rc = format!("{err_rc:#}");
+        assert!(
+            msg_rc.contains("dup_rc_locus"),
+            "revcomp duplicate error must name offending target, got: {msg_rc}"
+        );
+
+        // u128 path (k = 45): empty list and reverse-complement duplicate are also refused.
+        let k45 = 45;
+        let w0 = rep_kmer("ACGTA", k45);
+        let w0_rc = revcomp(&w0);
+        assert_ne!(w0, w0_rc);
+        let u128_empty = TargetPanel {
+            k: k45,
+            targets: BTreeMap::from([("empty_u128".to_string(), Vec::new())]),
+        };
+        assert!(format!("{:#}", u128_empty.validate().unwrap_err()).contains("empty_u128"));
+        let u128_dup = TargetPanel {
+            k: k45,
+            targets: BTreeMap::from([("dup_u128".to_string(), vec![w0.clone(), w0_rc])]),
+        };
+        assert!(format!("{:#}", u128_dup.validate().unwrap_err()).contains("dup_u128"));
+
+        // Same k-mer across two different named targets remains valid.
+        let shared_path = dir.path().join("shared_across_targets.json");
+        fs::write(
+            &shared_path,
+            serde_json::to_vec(&serde_json::json!({
+                "k": k21,
+                "targets": {
+                    "locus_a": [k0],
+                    "locus_b": [k0, k1]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        TargetPanel::load(&shared_path).unwrap();
+    }
+
+    #[test]
+    fn qc_vector_validate_and_load_refuse_unknown_keys_bad_ranges_and_non_finite() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let bad_files: &[(&str, &str)] = &[
+            (
+                "misspelled_two",
+                r#"{"gc_fractoin": 0.5, "singleton_fractoin": 0.1}"#,
+            ),
+            ("extra_unknown", r#"{"gc_fraction": 0.5, "extra_key": 1}"#),
+            (
+                "wrapped_unknown_inner",
+                r#"{"sample": "s", "qc": {"gc_fraction": 0.5, "n_readz": 10}}"#,
+            ),
+            (
+                "wrapped_unknown_outer",
+                r#"{"qc": {"gc_fraction": 0.5}, "bogus_outer": 1}"#,
+            ),
+            ("gc_neg", r#"{"gc_fraction": -1.0}"#),
+            ("gc_gt_one", r#"{"gc_fraction": 1.01}"#),
+            ("singleton_neg", r#"{"singleton_fraction": -0.01}"#),
+            ("singleton_gt_one", r#"{"singleton_fraction": 1.5}"#),
+            ("len_median_neg", r#"{"usable_read_len_median": -1.0}"#),
+            ("len_mean_neg", r#"{"usable_read_len_mean": -0.5}"#),
+            ("len_p10_neg", r#"{"usable_read_len_p10": -2.0}"#),
+            ("len_p90_neg", r#"{"usable_read_len_p90": -3.0}"#),
+            ("gc_string", r#"{"gc_fraction": "0.5"}"#),
+            ("gc_bool", r#"{"gc_fraction": true}"#),
+            ("gc_overflow", r#"{"gc_fraction": 1e309}"#),
+            ("gc_nan_literal", r#"{"gc_fraction": NaN}"#),
+            ("gc_inf_literal", r#"{"gc_fraction": Infinity}"#),
+            ("reads_neg", r#"{"total_reads": -1}"#),
+            ("reads_float", r#"{"total_reads": 10.5}"#),
+            ("len_string", r#"{"usable_read_len_median": "150"}"#),
+        ];
+        for (label, body) in bad_files {
+            let p = dir.path().join(format!("bad_qc_{label}.json"));
+            fs::write(&p, body).unwrap();
+            assert!(
+                load_qc_metrics(&p).is_err(),
+                "load_qc_metrics unexpectedly accepted {label}: {body}"
+            );
+        }
+
+        // Direct DosageQcVector deserialization also refuses unknown keys.
+        assert!(serde_json::from_str::<DosageQcVector>(r#"{"gc_fractoin": 0.5}"#).is_err());
+
+        // Direct DosageQcVector::validate refuses NaN, +/-Infinity, out-of-range fractions, and negative lengths.
+        let bad_vecs: &[(&str, DosageQcVector)] = &[
+            (
+                "gc_nan",
+                DosageQcVector {
+                    gc_fraction: Some(f64::NAN),
+                    ..Default::default()
+                },
+            ),
+            (
+                "gc_inf",
+                DosageQcVector {
+                    gc_fraction: Some(f64::INFINITY),
+                    ..Default::default()
+                },
+            ),
+            (
+                "gc_neg",
+                DosageQcVector {
+                    gc_fraction: Some(-1.0),
+                    ..Default::default()
+                },
+            ),
+            (
+                "singleton_neg_inf",
+                DosageQcVector {
+                    singleton_fraction: Some(f64::NEG_INFINITY),
+                    ..Default::default()
+                },
+            ),
+            (
+                "singleton_gt_one",
+                DosageQcVector {
+                    singleton_fraction: Some(1.5),
+                    ..Default::default()
+                },
+            ),
+            (
+                "len_median_nan",
+                DosageQcVector {
+                    usable_read_len_median: Some(f64::NAN),
+                    ..Default::default()
+                },
+            ),
+            (
+                "len_mean_inf",
+                DosageQcVector {
+                    usable_read_len_mean: Some(f64::INFINITY),
+                    ..Default::default()
+                },
+            ),
+            (
+                "len_p10_neg",
+                DosageQcVector {
+                    usable_read_len_p10: Some(-0.1),
+                    ..Default::default()
+                },
+            ),
+            (
+                "len_p90_neg_inf",
+                DosageQcVector {
+                    usable_read_len_p90: Some(f64::NEG_INFINITY),
+                    ..Default::default()
+                },
+            ),
+        ];
+        for (label, v) in bad_vecs {
+            assert!(
+                v.validate().is_err(),
+                "DosageQcVector::validate unexpectedly accepted {label}"
+            );
+        }
+
+        // Valid boundary values (0.0 and 1.0 fractions, 0.0 lengths, ReadQcMetrics metadata keys) succeed.
+        let ok_path = dir.path().join("ok_boundaries.json");
+        fs::write(
+            &ok_path,
+            r#"{
+                "sample": "s",
+                "k": 21,
+                "qc": {
+                    "total_reads": 0,
+                    "gc_fraction": 0.0,
+                    "singleton_fraction": 1.0,
+                    "usable_read_len_median": 0.0,
+                    "usable_read_len_mean": 0.0,
+                    "usable_read_len_p10": 0.0,
+                    "usable_read_len_p90": 0.0,
+                    "is_fastq": true,
+                    "min_qual_applied": 20
+                }
+            }"#,
+        )
+        .unwrap();
+        let ok = load_qc_metrics(&ok_path).unwrap();
+        assert_eq!(ok.gc_fraction, Some(0.0));
+        assert_eq!(ok.singleton_fraction, Some(1.0));
+        assert_eq!(ok.usable_read_len_median, Some(0.0));
     }
 }
