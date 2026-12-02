@@ -1445,9 +1445,10 @@ fn update_len_prefixed(ctx: &mut ring::digest::Context, bytes: &[u8]) {
 /// Loads AMRFinderPlus per-genome tables for a cohort in a single pass per
 /// file, hashes the exact raw bytes with SHA-256, parses calls from the same
 /// buffer via `input_arms::read_table`, and builds the label-free program matrix.
-/// Stops, naming the file, on a missing table, a link, a carriage return
-/// with no line feed after it and a table that is not UTF-8. A header-only
-/// table is a genome with no call, as AMRFinderPlus writes one.
+/// Stops, naming the file, on a link, a carriage return with no line feed
+/// after it and a table that is not UTF-8. A missing table stops it too,
+/// naming the directory and how many cohort genomes have no table. A
+/// header-only table is a genome with no call, as AMRFinderPlus writes one.
 fn load_mic_program_block(
     cfg: &MicProgramConfig,
     sample_ids: &[String],
@@ -6449,6 +6450,17 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert_eq!(map.get("rvkg-0001").map(String::as_str), Some("rvkst-1"));
 
+        // TSV: a mark that opens a later line is not the file's mark, so it
+        // stays in that line's id.
+        let late = dir.path().join("late_bom.tsv");
+        std::fs::write(&late, "genome_id\tgroup\n\u{feff}rvkg-0001\trvkst-1\n").unwrap();
+        let map = load_study_groups(&late).unwrap();
+        assert_eq!(map.len(), 1);
+        assert_eq!(
+            map.get("\u{feff}rvkg-0001").map(String::as_str),
+            Some("rvkst-1")
+        );
+
         // JSONL: the mark is taken off, so the first line is read as JSONL.
         let jsonl = dir.path().join("bom.jsonl");
         std::fs::write(
@@ -6590,6 +6602,7 @@ mod tests {
             ("header only", "Element symbol\tType\n"),
             ("header, blank line", "Element symbol\tType\n\n"),
             ("header, no line end", "Element symbol\tType"),
+            ("header, Windows line end", "Element symbol\tType\r\n"),
         ] {
             std::fs::write(&second, body).unwrap();
             let (x_none, _) =
@@ -6609,6 +6622,11 @@ mod tests {
             (
                 "one lone CR",
                 "Element symbol\tType\r\nxg-101\tAMR\rxg-102\tAMR\r\n",
+                "carriage return with no line feed after it",
+            ),
+            (
+                "lone CR as the last byte",
+                "Element symbol\tType\nxg-101\tAMR\r",
                 "carriage return with no line feed after it",
             ),
         ] {

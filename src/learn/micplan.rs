@@ -1946,6 +1946,65 @@ mod tests {
         }
     }
 
+    /// The loose step reads the training genomes alone, as in an outer fold
+    /// where the cohort holds genomes outside them. Made up: study 0 holds 10
+    /// resistant genomes, all training, and study 1 holds 30 susceptible
+    /// ones, of which 4 are training. Over the training genomes study 1 (4)
+    /// is nearest 15% of 14; over the cohort it would be study 0. Fit and val
+    /// stay inside the training genomes.
+    #[test]
+    fn the_loose_step_sizes_groups_and_fits_on_the_training_genomes_alone() {
+        let n = 40;
+        let study: Vec<u32> = (0..n).map(|i| u32::from(i >= 10)).collect();
+        let y = Bits::from_indices(n, 0..10);
+        let train = Bits::from_indices(n, (0..10).chain(10..14));
+        for seed in 0..5u64 {
+            let (fit_m, val, groups, strict) =
+                try_grouped_split(&train, &y, &study, "study", 0.15, seed).unwrap();
+            assert!(!strict, "seed {seed}");
+            assert_eq!(groups, 2, "seed {seed}");
+            assert_eq!(
+                val.iter_ones().collect::<Vec<_>>(),
+                (10..14).collect::<Vec<_>>(),
+                "seed {seed}"
+            );
+            assert_eq!(
+                fit_m.iter_ones().collect::<Vec<_>>(),
+                (0..10).collect::<Vec<_>>(),
+                "seed {seed}"
+            );
+            assert_eq!(fit_m.and_not(&train).count(), 0, "seed {seed}");
+        }
+    }
+
+    /// With 8 or more groups and no two-class split, the fold step runs
+    /// before the loose step: val is the grouped fold nearest 15%, which here
+    /// holds 2 groups. Made up: 12 studies of 5 genomes, study 0 resistant
+    /// and the rest susceptible, so no split holds both classes on both
+    /// sides. One study (5) is 4 from the target of 9; two (10) are 1 from it.
+    #[test]
+    fn with_eight_or_more_groups_val_is_the_nearest_fold_not_one_group() {
+        let n = 60;
+        let study: Vec<u32> = (0..n).map(|i| (i / 5) as u32).collect();
+        let y = Bits::from_indices(n, 0..5);
+        let train = Bits::from_indices(n, 0..n);
+        for seed in 0..5u64 {
+            let (fit_m, val, groups, strict) =
+                try_grouped_split(&train, &y, &study, "study", 0.15, seed).unwrap();
+            assert!(!strict, "seed {seed}");
+            assert_eq!(groups, 12, "seed {seed}");
+            let val_groups: BTreeSet<u32> = val.iter_ones().map(|i| study[i]).collect();
+            let fit_groups: BTreeSet<u32> = fit_m.iter_ones().map(|i| study[i]).collect();
+            assert!(val_groups.is_disjoint(&fit_groups), "seed {seed}");
+            assert_eq!(fit_m.count() + val.count(), train.count(), "seed {seed}");
+            assert!(
+                val_groups.len() >= 2,
+                "seed {seed}: val holds {} group(s)",
+                val_groups.len()
+            );
+        }
+    }
+
     /// A copy pair through a genome outside the mask joins nothing: genome 2
     /// is outside, so the pairs (0, 2) and (2, 4) leave 0 and 4 apart.
     #[test]
