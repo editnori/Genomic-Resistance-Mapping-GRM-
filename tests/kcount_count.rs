@@ -1619,6 +1619,85 @@ fn output_check_second_pass_refuses_blocked_paths_before_any_output() {
 }
 
 #[test]
+fn output_check_refuses_an_output_or_part_path_that_is_an_input() {
+    use std::os::unix::fs::symlink;
+    // Made-up input: one random record from a fixed seed.
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let mut rng = ChaCha8Rng::seed_from_u64(2194);
+    let fasta = format!(">r1\n{}\n", random_dna(&mut rng, 3000));
+    let input = d.join("in.fa");
+    fs::write(&input, &fasta).unwrap();
+    // Each case is refused with `want` in the message, the input keeps its
+    // bytes, and the table is not written.
+    let refused =
+        |given: &Path, out: PathBuf, hist: Option<PathBuf>, meta: Option<PathBuf>, want: &str| {
+            let res = count_inputs(
+                &[given.to_path_buf()],
+                &CountConfig {
+                    k: 11,
+                    out_path: out.clone(),
+                    hist_out: hist,
+                    meta_out: meta,
+                    ..Default::default()
+                },
+            );
+            let err = format!("{:#}", res.unwrap_err());
+            assert!(err.contains(want), "{err}");
+            assert_eq!(fs::read(given).unwrap(), fasta.as_bytes(), "{err}");
+            assert!(
+                !out.is_file(),
+                "{} written before the refusal: {err}",
+                out.display()
+            );
+        };
+    let meta_in = "output path for --meta-out is the same file as input";
+
+    // The summary named as the input, by its own path and through `..`.
+    refused(&input, d.join("a.ktab"), None, Some(input.clone()), meta_in);
+    let back = d.join("sub").join("..").join("in.fa");
+    refused(&input, d.join("b.ktab"), None, Some(back), meta_in);
+    // A hard link to the input is the same file.
+    fs::hard_link(&input, d.join("hl.json")).unwrap();
+    refused(
+        &input,
+        d.join("c.ktab"),
+        None,
+        Some(d.join("hl.json")),
+        meta_in,
+    );
+    // The input given through a link, and the histogram at the file it names.
+    symlink(&input, d.join("lk.fa")).unwrap();
+    let want = "output path for --hist-out is the same file as input";
+    refused(
+        &d.join("lk.fa"),
+        d.join("e.ktab"),
+        Some(input.clone()),
+        None,
+        want,
+    );
+    // An input at the table's `.part` name would be removed as a stale `.part`.
+    let part_in = d.join("t.ktab.part");
+    fs::write(&part_in, &fasta).unwrap();
+    let want = "temporary .part path for --out is the same file as input";
+    refused(&part_in, d.join("t.ktab"), None, None, want);
+
+    // The same input with outputs beside it is counted.
+    let res = count_inputs(
+        std::slice::from_ref(&input),
+        &CountConfig {
+            k: 11,
+            out_path: d.join("ok.ktab"),
+            meta_out: Some(d.join("ok.json")),
+            ..Default::default()
+        },
+    );
+    res.unwrap();
+    assert!(d.join("ok.ktab").is_file() && d.join("ok.json").is_file());
+    assert_eq!(fs::read(&input).unwrap(), fasta.as_bytes());
+}
+
+#[test]
 fn review_regressions_mixed_inputs_presence_only_duplicates_min_qual_and_empty_qc() {
     let dir = tempfile::tempdir().unwrap();
 

@@ -423,10 +423,12 @@ fn create_anonymous_spill_file(base: Option<&Path>, label: &str) -> Result<File>
 /// other non-regular file at an output path or at its `.part` path is refused,
 /// so a directory made for one output cannot stop another output's writer
 /// after the table is written. A path whose text ends in `/` or `/.`, or whose
-/// last part is `.` or `..`, is refused. No output is written before
-/// this check ends, and a run that stops after it, refused or not, can leave
-/// behind the empty directories it made.
-fn check_duplicate_outputs(cfg: &CountConfig) -> Result<()> {
+/// last part is `.` or `..`, is refused. A regular file at an output path or
+/// `.part` path that is an input, by device and inode, is refused too, so no
+/// writer replaces or removes an input. No output is written before this check
+/// ends, and a run that stops after it, refused or not, can leave behind the
+/// empty directories it made.
+fn check_duplicate_outputs(inputs: &[PathBuf], cfg: &CountConfig) -> Result<()> {
     let mut outputs: Vec<(&'static str, &Path)> = vec![("--out", cfg.out_path.as_path())];
     if let Some(p) = cfg.gr_kset_out.as_deref() {
         outputs.push(("--gr-kset-out", p));
@@ -490,11 +492,38 @@ fn check_duplicate_outputs(cfg: &CountConfig) -> Result<()> {
     }
 
     // Every parent now exists, so a directory made for a later output may sit
-    // at an earlier output's path or `.part` path. Refuse it before Stage 1.
+    // at an earlier output's path or `.part` path. Refuse it before Stage 1,
+    // and refuse a regular file there that is an input: its writer would
+    // replace the input, or remove it as a stale `.part` file.
+    let input_ids: Vec<(u64, u64, &Path)> = inputs
+        .iter()
+        .filter_map(|p| {
+            fs::metadata(p)
+                .ok()
+                .map(|m| (m.dev(), m.ino(), p.as_path()))
+        })
+        .collect();
     for &(flag, raw) in &outputs {
-        confine::regular_or_absent(raw).with_context(|| format!("output path for {flag}"))?;
-        confine::regular_or_absent(&confine::suffixed(raw, ".part"))
-            .with_context(|| format!("temporary .part path for {flag}"))?;
+        let part = confine::suffixed(raw, ".part");
+        for (what, path) in [
+            ("output path", raw),
+            ("temporary .part path", part.as_path()),
+        ] {
+            if !confine::regular_or_absent(path).with_context(|| format!("{what} for {flag}"))? {
+                continue;
+            }
+            let m = fs::metadata(path).with_context(|| format!("inspect {}", path.display()))?;
+            if let Some(&(_, _, input)) = input_ids
+                .iter()
+                .find(|&&(dev, ino, _)| (dev, ino) == (m.dev(), m.ino()))
+            {
+                bail!(
+                    "{what} for {flag} is the same file as input {}: {}",
+                    input.display(),
+                    path.display()
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -3154,7 +3183,7 @@ pub fn count_inputs(inputs: &[PathBuf], cfg: &CountConfig) -> Result<CountSummar
     if let Some(gr_path) = &cfg.gr_kset_out {
         check_output_extension(gr_path, TableFormat::GrKset)?;
     }
-    check_duplicate_outputs(cfg)?;
+    check_duplicate_outputs(inputs, cfg)?;
 
     let spill_parent = cfg.tmp_dir.clone().unwrap_or_else(std::env::temp_dir);
     let _ = cleanup_stale_spill_dirs(&spill_parent);
