@@ -285,7 +285,7 @@ const GRM_VOCABULARY: &[&str] = &[
 
 /// SigDrug's reviewed drug vocabulary, read from its
 /// `data/drug/compendium/facts/vocabulary` directory.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Vocabulary {
     pub source: Option<String>,
     known: HashSet<String>,
@@ -577,6 +577,10 @@ impl Resolver {
 
     pub fn vocabulary_source(&self) -> Option<&str> {
         self.vocab.source.as_deref()
+    }
+
+    pub fn vocabulary(&self) -> &Vocabulary {
+        &self.vocab
     }
 }
 
