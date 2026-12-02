@@ -15,8 +15,9 @@ use grm::learn::selective::{
     AbstainReason, COVERAGE_LADDER, CallTally, ConformalThresholds, CoverageThresholds,
     DistanceMatrix, FORMAT, FoldCalibration, JointModelParams, LoadedDistances, MASH_DISTANCE_CAP,
     POLICIES, PRIMARY_COVERAGE, SPARSE_DENOMINATOR_MIN, SelectiveResult, blind_confidence,
-    collect_inner_oof, evaluate_split, inner_nearest_distances, outer_nearest_distances,
-    retention_count, select_matched_coverage, strip_seconds_sha256, write_sketches_bin,
+    cohort_sketch_inputs_sha256, collect_inner_oof, evaluate_split, inner_nearest_distances,
+    outer_nearest_distances, retention_count, select_matched_coverage, strip_seconds_sha256,
+    write_sketches_bin,
 };
 use grm::learn::tree::ForestParams;
 use grm::matrix::{FeatureMatrix, MatrixSummary};
@@ -3602,5 +3603,605 @@ fn cli_rewrites_stale_data_old_format_and_truncated_selective_files() {
         new_rnd,
         std::fs::read(sel_fresh.join("synth__meropenem.random-s42.selective.json")).unwrap(),
         "N17: rewritten random file differs from fresh run on changed data"
+    );
+}
+
+fn assert_sha256_hex(val: Option<&str>, label: &str) -> String {
+    let s = val.unwrap_or_else(|| panic!("{label}: expected Some(sketch_inputs_sha256)"));
+    assert!(
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "{label}: expected 64 lowercase hex chars, got {s:?}"
+    );
+    s.to_string()
+}
+
+fn assert_no_genome_ids(json_bytes: &[u8], genomes: &[String], label: &str) {
+    let text = std::str::from_utf8(json_bytes).unwrap();
+    for g in genomes {
+        assert!(!text.contains(g), "{label}: leaked genome id into JSON");
+    }
+}
+
+/// Ruling 121 Step 2 (Test 1): when sketches are added after a run without them
+/// (both via `species/<slug>/sketches.bin` and via `species-check/sketches/<id>.json`),
+/// resuming `grm learn --exp-selective` without `--force` against the current standard
+/// report detects the `sketch_inputs_sha256` change and rewrites both `random` and
+/// `lineage` `*.selective.json` files with distance policies now available.
+#[test]
+fn cli_resume_rewrites_selective_when_sketches_added_after_no_sketch_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root_bin = tmp.path().join("r_bin");
+    let root_fresh_bin = tmp.path().join("r_fresh_bin");
+    let root_cache = tmp.path().join("r_cache");
+    let fx = write_cli_fixture(&root_bin);
+    write_cli_fixture(&root_fresh_bin);
+    write_cli_fixture(&root_cache);
+
+    let all_active = Bits::ones(fx.genomes.len());
+    let bin_path = Layout::new(&root_bin)
+        .species_dir("synth")
+        .join("sketches.bin");
+    let saved_bin_bytes = std::fs::read(&bin_path).unwrap();
+    std::fs::remove_file(&bin_path).unwrap();
+
+    // 1. Initial run with NO sketches -> distances unavailable, sketch_inputs_sha256 recorded.
+    let sel_bin = tmp.path().join("sel_bin");
+    let out_no_sketch = run_grm(
+        &[
+            "--data",
+            root_bin.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--only",
+            "meropenem",
+            "--exp-selective",
+            sel_bin.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_no_sketch.status.success(),
+        "no-sketch run failed: {}",
+        String::from_utf8_lossy(&out_no_sketch.stderr)
+    );
+
+    let rep_path = Layout::new(&root_bin)
+        .results_dir("synth")
+        .join("synth__meropenem.json");
+    let rep_before = std::fs::read(&rep_path).unwrap();
+    let rnd_path = sel_bin.join("synth__meropenem.random-s42.selective.json");
+    let lin_path = sel_bin.join("synth__meropenem.lineage-s42.selective.json");
+    let no_rnd_bytes = std::fs::read(&rnd_path).unwrap();
+    let no_lin_bytes = std::fs::read(&lin_path).unwrap();
+    assert_no_genome_ids(&no_rnd_bytes, &fx.genomes, "no-sketch random");
+    assert_no_genome_ids(&no_lin_bytes, &fx.genomes, "no-sketch lineage");
+
+    let want_sha_none =
+        cohort_sketch_inputs_sha256(&Layout::new(&root_bin), "synth", &fx.genomes, &all_active)
+            .unwrap();
+    for (label, bytes) in [("random", &no_rnd_bytes), ("lineage", &no_lin_bytes)] {
+        let parsed: SelectiveResult = serde_json::from_slice(bytes).unwrap();
+        assert!(!parsed.distances.available, "{label}: expected unavailable");
+        let sha = assert_sha256_hex(parsed.sketch_inputs_sha256.as_deref(), label);
+        assert_eq!(sha, want_sha_none);
+        for lr in &parsed.learners {
+            for pname in ["mash_distance", "margin_plus_distance"] {
+                let pol = lr.policies.iter().find(|p| p.policy == pname).unwrap();
+                assert!(
+                    !pol.available,
+                    "{label}/{}/{pname}: must be unavailable without sketches",
+                    lr.learner
+                );
+            }
+        }
+    }
+
+    // 2. Unchanged resume WITHOUT --force: outputs_exist_drawn returns true and skips rewrite.
+    let out_unchanged = run_grm(
+        &[
+            "--data",
+            root_bin.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--only",
+            "meropenem",
+            "--exp-selective",
+            sel_bin.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_unchanged.status.success(),
+        "unchanged resume failed: {}",
+        String::from_utf8_lossy(&out_unchanged.stderr)
+    );
+    let unchanged_stderr = String::from_utf8_lossy(&out_unchanged.stderr);
+    assert!(
+        !unchanged_stderr.contains("selective results written"),
+        "unchanged resume unexpectedly rewrote selective results: {unchanged_stderr}"
+    );
+    assert_eq!(std::fs::read(&rep_path).unwrap(), rep_before);
+    assert_eq!(std::fs::read(&rnd_path).unwrap(), no_rnd_bytes);
+    assert_eq!(std::fs::read(&lin_path).unwrap(), no_lin_bytes);
+
+    // 3. Add valid species/synth/sketches.bin and resume WITHOUT --force -> MUST rewrite both!
+    std::fs::write(&bin_path, &saved_bin_bytes).unwrap();
+    let want_sha_bin =
+        cohort_sketch_inputs_sha256(&Layout::new(&root_bin), "synth", &fx.genomes, &all_active)
+            .unwrap();
+    assert_ne!(want_sha_bin, want_sha_none);
+
+    let out_added_bin = run_grm(
+        &[
+            "--data",
+            root_bin.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--only",
+            "meropenem",
+            "--exp-selective",
+            sel_bin.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_added_bin.status.success(),
+        "resume after adding sketches.bin failed: {}",
+        String::from_utf8_lossy(&out_added_bin.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&rep_path).unwrap(),
+        rep_before,
+        "standard report must stay untouched on resume"
+    );
+
+    let added_rnd_bytes = std::fs::read(&rnd_path).unwrap();
+    let added_lin_bytes = std::fs::read(&lin_path).unwrap();
+    assert!(
+        added_rnd_bytes != no_rnd_bytes,
+        "random selective file was not rewritten after adding sketches.bin"
+    );
+    assert!(
+        added_lin_bytes != no_lin_bytes,
+        "lineage selective file was not rewritten after adding sketches.bin"
+    );
+    let added_bin_stderr = String::from_utf8_lossy(&out_added_bin.stderr);
+    assert!(
+        added_bin_stderr.contains("report current, selective results written"),
+        "expected current-report selective rewrite after adding sketches.bin, stderr: {added_bin_stderr}"
+    );
+    assert_no_genome_ids(&added_rnd_bytes, &fx.genomes, "added-bin random");
+    assert_no_genome_ids(&added_lin_bytes, &fx.genomes, "added-bin lineage");
+
+    for (label, bytes) in [("random", &added_rnd_bytes), ("lineage", &added_lin_bytes)] {
+        let parsed: SelectiveResult = serde_json::from_slice(bytes).unwrap();
+        assert!(
+            parsed.distances.available,
+            "{label}: distances must become available after adding sketches.bin"
+        );
+        assert_eq!(
+            parsed.distances.source.as_deref(),
+            Some("species_sketches_bin")
+        );
+        assert_eq!(
+            parsed.sketch_inputs_sha256.as_deref(),
+            Some(want_sha_bin.as_str()),
+            "{label}: sketch_inputs_sha256 was not updated"
+        );
+        for lr in &parsed.learners {
+            for pname in ["mash_distance", "margin_plus_distance"] {
+                let pol = lr.policies.iter().find(|p| p.policy == pname).unwrap();
+                assert!(
+                    pol.available,
+                    "{label}/{}/{pname}: must become available after adding sketches.bin",
+                    lr.learner
+                );
+            }
+        }
+    }
+
+    // Rewritten files must match a fresh run with sketches.bin byte-for-byte.
+    let sel_fresh_bin = tmp.path().join("sel_fresh_bin");
+    let out_fresh_bin = run_grm(
+        &[
+            "--data",
+            root_fresh_bin.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--only",
+            "meropenem",
+            "--exp-selective",
+            sel_fresh_bin.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(out_fresh_bin.status.success());
+    assert_eq!(
+        added_rnd_bytes,
+        std::fs::read(sel_fresh_bin.join("synth__meropenem.random-s42.selective.json")).unwrap()
+    );
+    assert_eq!(
+        added_lin_bytes,
+        std::fs::read(sel_fresh_bin.join("synth__meropenem.lineage-s42.selective.json")).unwrap()
+    );
+
+    // 4. Companion check: adding species-check/sketches/<id>.json after a no-sketch run also rewrites!
+    let cache_layout = Layout::new(&root_cache);
+    std::fs::remove_file(cache_layout.species_dir("synth").join("sketches.bin")).unwrap();
+    let sel_cache = tmp.path().join("sel_cache");
+    let out_cache_init = run_grm(
+        &[
+            "--data",
+            root_cache.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--only",
+            "meropenem",
+            "--exp-selective",
+            sel_cache.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(out_cache_init.status.success());
+    let rep_cache_path = cache_layout
+        .results_dir("synth")
+        .join("synth__meropenem.json");
+    let rep_cache_before = std::fs::read(&rep_cache_path).unwrap();
+
+    for (i, id) in fx.genomes.iter().enumerate() {
+        let base = (fx.groups[i] as u64) * 500 + (i as u64 % 5) * 3;
+        let hashes: Vec<u64> = (0..25).map(|k| base + k * 7 + 1).collect();
+        let cp = species_check::sketch_path(&cache_layout, id);
+        std::fs::create_dir_all(cp.parent().unwrap()).unwrap();
+        let gs = GenomeSketch {
+            genome_id: id.clone(),
+            k: species_check::K,
+            sketch_size: species_check::SKETCH,
+            length: 1000,
+            gc: 0.5,
+            sketch: hashes,
+        };
+        std::fs::write(&cp, serde_json::to_vec(&gs).unwrap()).unwrap();
+    }
+    let want_sha_cache =
+        cohort_sketch_inputs_sha256(&cache_layout, "synth", &fx.genomes, &all_active).unwrap();
+    assert_ne!(want_sha_cache, want_sha_none);
+    assert_ne!(
+        want_sha_cache, want_sha_bin,
+        "identical hashes from species_check_cache vs species_sketches_bin must hash differently"
+    );
+
+    let out_cache_resume = run_grm(
+        &[
+            "--data",
+            root_cache.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--only",
+            "meropenem",
+            "--exp-selective",
+            sel_cache.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_cache_resume.status.success(),
+        "resume after adding species-check cache failed: {}",
+        String::from_utf8_lossy(&out_cache_resume.stderr)
+    );
+    assert_eq!(std::fs::read(&rep_cache_path).unwrap(), rep_cache_before);
+    for scheme in ["random", "lineage"] {
+        let p = sel_cache.join(format!("synth__meropenem.{scheme}-s42.selective.json"));
+        let bytes = std::fs::read(&p).unwrap();
+        assert_no_genome_ids(&bytes, &fx.genomes, scheme);
+        let parsed: SelectiveResult = serde_json::from_slice(&bytes).unwrap();
+        assert!(parsed.distances.available);
+        assert_eq!(
+            parsed.distances.source.as_deref(),
+            Some("species_check_cache")
+        );
+        assert_eq!(
+            parsed.sketch_inputs_sha256.as_deref(),
+            Some(want_sha_cache.as_str())
+        );
+        for lr in &parsed.learners {
+            for pname in ["mash_distance", "margin_plus_distance"] {
+                let pol = lr.policies.iter().find(|p| p.policy == pname).unwrap();
+                assert!(pol.available, "{scheme}/{}/{pname}", lr.learner);
+            }
+        }
+    }
+}
+
+/// Ruling 121 Step 2 (Test 2): when `species/<slug>/sketches.bin` is replaced with
+/// different valid sketches after a run with sketches, resuming `grm learn --exp-selective`
+/// without `--force` against the current standard report detects the `sketch_inputs_sha256`
+/// change and rewrites both `random` and `lineage` `*.selective.json` files so they reflect
+/// the replaced sketches rather than the stale old results.
+#[test]
+fn cli_resume_rewrites_selective_when_sketches_bin_replaced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("r");
+    let root_fresh_v2 = tmp.path().join("r_fresh_v2");
+    let fx = write_cli_fixture(&root);
+    write_cli_fixture(&root_fresh_v2);
+
+    let all_active = Bits::ones(fx.genomes.len());
+    let layout = Layout::new(&root);
+    let bin_path = layout.species_dir("synth").join("sketches.bin");
+    let bin_path_fresh_v2 = Layout::new(&root_fresh_v2)
+        .species_dir("synth")
+        .join("sketches.bin");
+
+    // Sketches v1: moderate overlap across lineages (every genome shares 15 core hashes +
+    // 10 lineage/sample hashes so both random and lineage have finite sub-cap Mash distances).
+    let v1_entries: Vec<(String, Vec<u64>)> = fx
+        .genomes
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let mut hashes: Vec<u64> = (1..=15).map(|h| h * 10).collect();
+            let base = 1_000 + (fx.groups[i] as u64) * 40 + (i as u64 % 5) * 3;
+            hashes.extend((0..10).map(|k| base + k * 2));
+            hashes.sort_unstable();
+            hashes.dedup();
+            (id.clone(), hashes)
+        })
+        .collect();
+    // Sketches v2: very different distance geometry (small 3-hash backbone + wide spread
+    // modulated by genome index, shifting nearest-neighbor distances and calibrated thresholds).
+    let v2_entries: Vec<(String, Vec<u64>)> = fx
+        .genomes
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let mut hashes: Vec<u64> = vec![10, 20, 30];
+            let bucket = (i as u64 * 7) % 11;
+            let base = 50_000 + bucket * 200 + (i as u64) * 5;
+            hashes.extend((0..22).map(|k| base + k * 13));
+            hashes.sort_unstable();
+            hashes.dedup();
+            (id.clone(), hashes)
+        })
+        .collect();
+
+    write_sketches_bin(
+        &bin_path,
+        species_check::K,
+        species_check::SKETCH,
+        &v1_entries,
+    )
+    .unwrap();
+    write_sketches_bin(
+        &bin_path_fresh_v2,
+        species_check::K,
+        species_check::SKETCH,
+        &v2_entries,
+    )
+    .unwrap();
+
+    let want_sha_v1 =
+        cohort_sketch_inputs_sha256(&layout, "synth", &fx.genomes, &all_active).unwrap();
+    let want_sha_v2 = cohort_sketch_inputs_sha256(
+        &Layout::new(&root_fresh_v2),
+        "synth",
+        &fx.genomes,
+        &all_active,
+    )
+    .unwrap();
+    assert_ne!(want_sha_v1, want_sha_v2);
+
+    // 1. Initial run with sketches.bin v1.
+    let sel = tmp.path().join("sel");
+    let out_v1 = run_grm(
+        &[
+            "--data",
+            root.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--only",
+            "meropenem",
+            "--exp-selective",
+            sel.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_v1.status.success(),
+        "v1 run failed: {}",
+        String::from_utf8_lossy(&out_v1.stderr)
+    );
+
+    let rep_path = layout.results_dir("synth").join("synth__meropenem.json");
+    let rep_before = std::fs::read(&rep_path).unwrap();
+    let rnd_path = sel.join("synth__meropenem.random-s42.selective.json");
+    let lin_path = sel.join("synth__meropenem.lineage-s42.selective.json");
+    let v1_rnd_bytes = std::fs::read(&rnd_path).unwrap();
+    let v1_lin_bytes = std::fs::read(&lin_path).unwrap();
+    let v1_rnd: SelectiveResult = serde_json::from_slice(&v1_rnd_bytes).unwrap();
+    let v1_lin: SelectiveResult = serde_json::from_slice(&v1_lin_bytes).unwrap();
+
+    for (label, res) in [("random", &v1_rnd), ("lineage", &v1_lin)] {
+        assert!(res.distances.available, "{label} v1 must be available");
+        assert_eq!(
+            res.distances.source.as_deref(),
+            Some("species_sketches_bin")
+        );
+        assert_eq!(
+            res.sketch_inputs_sha256.as_deref(),
+            Some(want_sha_v1.as_str())
+        );
+        for lr in &res.learners {
+            for pname in ["mash_distance", "margin_plus_distance"] {
+                let pol = lr.policies.iter().find(|p| p.policy == pname).unwrap();
+                assert!(pol.available, "{label} v1 {}/{pname}", lr.learner);
+            }
+        }
+    }
+
+    // 2. Unchanged resume with v1 skips rewriting.
+    let out_same = run_grm(
+        &[
+            "--data",
+            root.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--only",
+            "meropenem",
+            "--exp-selective",
+            sel.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(out_same.status.success());
+    assert!(
+        !String::from_utf8_lossy(&out_same.stderr).contains("selective results written"),
+        "unchanged v1 resume should skip rewrite"
+    );
+    assert_eq!(std::fs::read(&rnd_path).unwrap(), v1_rnd_bytes);
+    assert_eq!(std::fs::read(&lin_path).unwrap(), v1_lin_bytes);
+
+    // 3. Replace sketches.bin with v2 and resume WITHOUT --force -> MUST rewrite both!
+    write_sketches_bin(
+        &bin_path,
+        species_check::K,
+        species_check::SKETCH,
+        &v2_entries,
+    )
+    .unwrap();
+    assert_eq!(
+        cohort_sketch_inputs_sha256(&layout, "synth", &fx.genomes, &all_active).unwrap(),
+        want_sha_v2
+    );
+
+    let out_v2_resume = run_grm(
+        &[
+            "--data",
+            root.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--only",
+            "meropenem",
+            "--exp-selective",
+            sel.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(
+        out_v2_resume.status.success(),
+        "resume after replacing sketches.bin failed: {}",
+        String::from_utf8_lossy(&out_v2_resume.stderr)
+    );
+    assert_eq!(
+        std::fs::read(&rep_path).unwrap(),
+        rep_before,
+        "standard report must stay untouched on resume"
+    );
+
+    let v2_rnd_bytes = std::fs::read(&rnd_path).unwrap();
+    let v2_lin_bytes = std::fs::read(&lin_path).unwrap();
+    assert!(
+        v2_rnd_bytes != v1_rnd_bytes,
+        "random selective file was not rewritten after replacing sketches.bin"
+    );
+    assert!(
+        v2_lin_bytes != v1_lin_bytes,
+        "lineage selective file was not rewritten after replacing sketches.bin"
+    );
+    let v2_stderr = String::from_utf8_lossy(&out_v2_resume.stderr);
+    assert!(
+        v2_stderr.contains("report current, selective results written"),
+        "expected current-report selective rewrite after replacing sketches.bin, stderr: {v2_stderr}"
+    );
+    assert_no_genome_ids(&v2_rnd_bytes, &fx.genomes, "v2 random");
+    assert_no_genome_ids(&v2_lin_bytes, &fx.genomes, "v2 lineage");
+
+    let v2_rnd: SelectiveResult = serde_json::from_slice(&v2_rnd_bytes).unwrap();
+    let v2_lin: SelectiveResult = serde_json::from_slice(&v2_lin_bytes).unwrap();
+
+    // Verify distance calibrations and distance-based policies actually changed between v1 and v2.
+    for (label, old_res, new_res) in [("random", &v1_rnd, &v2_rnd), ("lineage", &v1_lin, &v2_lin)] {
+        assert!(new_res.distances.available);
+        assert_eq!(
+            new_res.sketch_inputs_sha256.as_deref(),
+            Some(want_sha_v2.as_str()),
+            "{label}: sketch_inputs_sha256 must match replaced sketches.bin"
+        );
+        let old_taus: Vec<Option<f64>> = old_res.learners[0]
+            .calibrations
+            .iter()
+            .flat_map(|c| c.thresholds.iter().map(|t| t.tau_distance))
+            .collect();
+        let new_taus: Vec<Option<f64>> = new_res.learners[0]
+            .calibrations
+            .iter()
+            .flat_map(|c| c.thresholds.iter().map(|t| t.tau_distance))
+            .collect();
+        assert_ne!(
+            old_taus, new_taus,
+            "{label}: tau_distance calibration should reflect replaced sketches"
+        );
+        let old_md = old_res.learners[0]
+            .policies
+            .iter()
+            .find(|p| p.policy == "mash_distance")
+            .unwrap();
+        let new_md = new_res.learners[0]
+            .policies
+            .iter()
+            .find(|p| p.policy == "mash_distance")
+            .unwrap();
+        let old_mpd = old_res.learners[0]
+            .policies
+            .iter()
+            .find(|p| p.policy == "margin_plus_distance")
+            .unwrap();
+        let new_mpd = new_res.learners[0]
+            .policies
+            .iter()
+            .find(|p| p.policy == "margin_plus_distance")
+            .unwrap();
+        assert!(new_md.available && new_mpd.available);
+        assert!(
+            old_md != new_md || old_mpd != new_mpd,
+            "{label}: distance policies should differ after replacing sketches.bin"
+        );
+    }
+
+    // Rewritten files must match a fresh run with sketches.bin v2 byte-for-byte.
+    let sel_fresh_v2 = tmp.path().join("sel_fresh_v2");
+    let out_fresh_v2 = run_grm(
+        &[
+            "--data",
+            root_fresh_v2.to_str().unwrap(),
+            "learn",
+            "--species",
+            "synth",
+            "--only",
+            "meropenem",
+            "--exp-selective",
+            sel_fresh_v2.to_str().unwrap(),
+        ],
+        Some("1"),
+    );
+    assert!(out_fresh_v2.status.success());
+    assert_eq!(
+        v2_rnd_bytes,
+        std::fs::read(sel_fresh_v2.join("synth__meropenem.random-s42.selective.json")).unwrap()
+    );
+    assert_eq!(
+        v2_lin_bytes,
+        std::fs::read(sel_fresh_v2.join("synth__meropenem.lineage-s42.selective.json")).unwrap()
     );
 }

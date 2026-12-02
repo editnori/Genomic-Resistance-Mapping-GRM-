@@ -2505,9 +2505,21 @@ fn analyze_species_as(
                     let report_min_support = existing["counts"]["min_support"]
                         .as_u64()
                         .and_then(|v| u32::try_from(v).ok());
-                    let up_to_date = report_min_support.is_some_and(|ms| {
-                        crate::learn::selective::outputs_exist_drawn(&spec.id, cfg, ms, &report_sha)
-                    });
+                    let c = cohort(spec, &input.phenotypes, &input.matrix.summary.genomes);
+                    let up_to_date = c.meets_min_class
+                        && report_min_support.is_some_and(|ms| {
+                            let genomes: Vec<String> =
+                                c.rows.iter().map(|p| p.genome_id.clone()).collect();
+                            crate::learn::selective::outputs_exist_drawn(
+                                layout,
+                                &spec.id,
+                                &spec.species_slug,
+                                &genomes,
+                                cfg,
+                                ms,
+                                &report_sha,
+                            )
+                        });
                     if !up_to_date && let Some(e) = eval_inputs(&input, spec)? {
                         let out = eval::evaluate(
                             &spec.id,

@@ -49,6 +49,7 @@ use crate::intervals::{self, ALPHA as INTERVAL_ALPHA};
 use crate::layout::Layout;
 use crate::species_check::{self, GenomeSketch};
 use anyhow::{Context, Result, ensure};
+use ring::digest::{Context as Sha256Context, SHA256};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -320,11 +321,13 @@ pub struct DistanceStatus {
     pub unavailable_reason: Option<String>,
 }
 
-/// Loaded cohort distance matrix together with its zero-ID status metadata.
+/// Loaded cohort distance matrix together with its zero-ID status metadata
+/// and canonical SHA-256 of the sketch inputs inspected for active genomes.
 #[derive(Clone, Debug)]
 pub struct LoadedDistances {
     pub matrix: Option<DistanceMatrix>,
     pub status: DistanceStatus,
+    pub sketch_inputs_sha256: Option<String>,
 }
 
 impl LoadedDistances {
@@ -338,6 +341,7 @@ impl LoadedDistances {
                 sketch_size: None,
                 unavailable_reason: Some(reason.into()),
             },
+            sketch_inputs_sha256: None,
         }
     }
 
@@ -352,6 +356,7 @@ impl LoadedDistances {
         Self {
             matrix: Some(matrix),
             status,
+            sketch_inputs_sha256: None,
         }
     }
 }
@@ -392,6 +397,10 @@ pub fn write_sketches_bin(
 /// Reads an optional `species/<slug>/sketches.bin` sidecar.
 pub fn read_sketches_bin(path: &Path) -> Result<(usize, usize, HashMap<String, Vec<u64>>)> {
     let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    parse_sketches_bin(&bytes)
+}
+
+fn parse_sketches_bin(bytes: &[u8]) -> Result<(usize, usize, HashMap<String, Vec<u64>>)> {
     ensure!(
         bytes.len() >= 20 && &bytes[..8] == SKETCHES_BIN_MAGIC,
         "sketches sidecar has invalid magic header"
@@ -456,18 +465,33 @@ fn read_cached_species_check_sketch(layout: &Layout, genome_id: &str) -> Option<
     }
 }
 
-/// Loads cohort sketches from `species/<slug>/sketches.bin` (if present) or
-/// cached `species-check/sketches/<genome_id>.json` (read-only; never sketches
-/// FASTAs), and computes the symmetric pairwise Mash distance matrix via
-/// `cluster::distance_matrix` over all active cohort genomes (`active`).
-/// Missing sketches are handled gracefully by returning `available = false`
-/// with a zero-ID reason.
-pub fn load_cohort_distances(
+struct CohortSketchInputs {
+    k: usize,
+    sketch_size: usize,
+    active_indices: Vec<usize>,
+    sketches: Vec<Vec<u64>>,
+    used_bin: bool,
+    used_cache: bool,
+    missing: usize,
+    malformed_bin: bool,
+    sha256: String,
+}
+
+fn sha256_hex_finish(ctx: Sha256Context) -> String {
+    ctx.finish()
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn read_cohort_sketch_inputs(
     layout: &Layout,
     slug: &str,
     sample_ids: &[String],
     active: &Bits,
-) -> Result<LoadedDistances> {
+    collect_sketches: bool,
+) -> Result<CohortSketchInputs> {
     let n = sample_ids.len();
     ensure!(
         active.len() == n,
@@ -475,79 +499,232 @@ pub fn load_cohort_distances(
         active.len()
     );
     let active_indices: Vec<usize> = active.iter_ones().collect();
+    let mut ctx = Sha256Context::new(&SHA256);
+    ctx.update(b"grm-selective-sketch-inputs-v1\0");
+
+    let mut k = species_check::K;
+    let mut sketch_size = species_check::SKETCH;
+
     if active_indices.is_empty() {
-        return Ok(LoadedDistances::unavailable("no active cohort genomes"));
+        ctx.update(&(n as u64).to_le_bytes());
+        ctx.update(&0u64.to_le_bytes());
+        ctx.update(&(k as u64).to_le_bytes());
+        ctx.update(&(sketch_size as u64).to_le_bytes());
+        ctx.update(&[0u8]);
+        return Ok(CohortSketchInputs {
+            k,
+            sketch_size,
+            active_indices,
+            sketches: Vec::new(),
+            used_bin: false,
+            used_cache: false,
+            missing: 0,
+            malformed_bin: false,
+            sha256: sha256_hex_finish(ctx),
+        });
     }
 
     let sidecar = layout.species_dir(slug).join("sketches.bin");
-    let mut k = species_check::K;
-    let mut sketch_size = species_check::SKETCH;
     let mut bin_map: Option<HashMap<String, Vec<u64>>> = None;
-    let mut used_bin = false;
-    let mut used_cache = false;
-
-    if sidecar.exists() {
-        match read_sketches_bin(&sidecar) {
+    let mut malformed_bin = false;
+    let mut malformed_raw: Option<Vec<u8>> = None;
+    let sidecar_state: u8 = match std::fs::read(&sidecar) {
+        Ok(raw) => match parse_sketches_bin(&raw) {
             Ok((bk, bs, map)) => {
                 k = bk;
                 sketch_size = bs;
                 bin_map = Some(map);
+                1
             }
             Err(_) => {
-                return Ok(LoadedDistances::unavailable(
-                    "species sketches.bin sidecar is unreadable or malformed",
-                ));
+                malformed_bin = true;
+                malformed_raw = Some(raw);
+                2
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(_) => {
+            malformed_bin = true;
+            2
+        }
+    };
+
+    ctx.update(&(n as u64).to_le_bytes());
+    ctx.update(&(active_indices.len() as u64).to_le_bytes());
+    ctx.update(&(k as u64).to_le_bytes());
+    ctx.update(&(sketch_size as u64).to_le_bytes());
+    ctx.update(&[sidecar_state]);
+
+    if malformed_bin {
+        match &malformed_raw {
+            Some(raw) => {
+                ctx.update(&[1u8]);
+                ctx.update(&(raw.len() as u64).to_le_bytes());
+                ctx.update(raw);
+            }
+            None => {
+                ctx.update(&[0u8]);
             }
         }
+        for &idx in &active_indices {
+            let id = &sample_ids[idx];
+            ctx.update(&(idx as u64).to_le_bytes());
+            ctx.update(&(id.len() as u64).to_le_bytes());
+            ctx.update(id.as_bytes());
+            ctx.update(&[0u8]);
+        }
+        return Ok(CohortSketchInputs {
+            k,
+            sketch_size,
+            active_indices,
+            sketches: Vec::new(),
+            used_bin: false,
+            used_cache: false,
+            missing: 0,
+            malformed_bin: true,
+            sha256: sha256_hex_finish(ctx),
+        });
     }
 
     let can_fallback_cache = k == species_check::K && sketch_size == species_check::SKETCH;
-    let mut active_sketches = Vec::with_capacity(active_indices.len());
+    let mut sketches = if collect_sketches {
+        Vec::with_capacity(active_indices.len())
+    } else {
+        Vec::new()
+    };
+    let mut used_bin = false;
+    let mut used_cache = false;
     let mut missing = 0usize;
 
     for &idx in &active_indices {
         let id = &sample_ids[idx];
+        ctx.update(&(idx as u64).to_le_bytes());
+        ctx.update(&(id.len() as u64).to_le_bytes());
+        ctx.update(id.as_bytes());
         if let Some(h) = bin_map.as_ref().and_then(|m| m.get(id)) {
-            active_sketches.push(h.clone());
+            ctx.update(&[1u8]);
+            ctx.update(&(h.len() as u64).to_le_bytes());
+            for &v in h {
+                ctx.update(&v.to_le_bytes());
+            }
+            if collect_sketches && missing == 0 {
+                sketches.push(h.clone());
+            }
             used_bin = true;
         } else if can_fallback_cache && let Some(h) = read_cached_species_check_sketch(layout, id) {
-            active_sketches.push(h);
+            ctx.update(&[2u8]);
+            ctx.update(&(h.len() as u64).to_le_bytes());
+            for &v in &h {
+                ctx.update(&v.to_le_bytes());
+            }
+            if collect_sketches && missing == 0 {
+                sketches.push(h);
+            }
             used_cache = true;
         } else {
+            ctx.update(&[0u8]);
             missing += 1;
+            if collect_sketches {
+                sketches.clear();
+            }
         }
     }
 
-    if missing > 0 {
-        return Ok(LoadedDistances::unavailable(format!(
-            "{missing} of {} active cohort genomes lack a cached MinHash sketch",
-            active_indices.len()
-        )));
+    Ok(CohortSketchInputs {
+        k,
+        sketch_size,
+        active_indices,
+        sketches,
+        used_bin,
+        used_cache,
+        missing,
+        malformed_bin: false,
+        sha256: sha256_hex_finish(ctx),
+    })
+}
+
+/// Canonical lowercase hex SHA-256 of the cohort sketch inputs read for active
+/// genomes (`species/<slug>/sketches.bin` and fallback cached
+/// `species-check/sketches/<genome_id>.json`), hashing each active genome's
+/// sketch with its source and any active genomes lacking a sketch.
+pub fn cohort_sketch_inputs_sha256(
+    layout: &Layout,
+    slug: &str,
+    sample_ids: &[String],
+    active: &Bits,
+) -> Result<String> {
+    Ok(read_cohort_sketch_inputs(layout, slug, sample_ids, active, false)?.sha256)
+}
+
+/// Loads cohort sketches from `species/<slug>/sketches.bin` (if present) or
+/// cached `species-check/sketches/<genome_id>.json` (read-only; never sketches
+/// FASTAs), and computes the symmetric pairwise Mash distance matrix via
+/// `cluster::distance_matrix` over all active cohort genomes (`active`).
+/// Missing sketches are handled gracefully by returning `available = false`
+/// with a zero-ID reason. Always populates `sketch_inputs_sha256`.
+pub fn load_cohort_distances(
+    layout: &Layout,
+    slug: &str,
+    sample_ids: &[String],
+    active: &Bits,
+) -> Result<LoadedDistances> {
+    let n = sample_ids.len();
+    let inputs = read_cohort_sketch_inputs(layout, slug, sample_ids, active, true)?;
+    let sha = Some(inputs.sha256);
+
+    if inputs.active_indices.is_empty() {
+        return Ok(LoadedDistances {
+            sketch_inputs_sha256: sha,
+            ..LoadedDistances::unavailable("no active cohort genomes")
+        });
     }
 
-    let compact = cluster::distance_matrix(&active_sketches, sketch_size, k);
-    let m = active_indices.len();
+    if inputs.malformed_bin {
+        return Ok(LoadedDistances {
+            sketch_inputs_sha256: sha,
+            ..LoadedDistances::unavailable(
+                "species sketches.bin sidecar is unreadable or malformed",
+            )
+        });
+    }
+
+    if inputs.missing > 0 {
+        return Ok(LoadedDistances {
+            sketch_inputs_sha256: sha,
+            ..LoadedDistances::unavailable(format!(
+                "{} of {} active cohort genomes lack a cached MinHash sketch",
+                inputs.missing,
+                inputs.active_indices.len()
+            ))
+        });
+    }
+
+    let compact = cluster::distance_matrix(&inputs.sketches, inputs.sketch_size, inputs.k);
+    let m = inputs.active_indices.len();
     let mut full = vec![f32::NAN; n * n];
-    for (ai, &i) in active_indices.iter().enumerate() {
-        for (aj, &j) in active_indices.iter().enumerate() {
+    for (ai, &i) in inputs.active_indices.iter().enumerate() {
+        for (aj, &j) in inputs.active_indices.iter().enumerate() {
             full[i * n + j] = compact[ai * m + aj];
         }
     }
-    let source = match (used_bin, used_cache) {
+    let source = match (inputs.used_bin, inputs.used_cache) {
         (true, false) => "species_sketches_bin",
         (false, true) => "species_check_cache",
         (true, true) => "species_sketches_bin+species_check_cache",
         (false, false) => unreachable!(),
     };
-    Ok(LoadedDistances::from_matrix(
-        DistanceMatrix {
-            n,
-            k,
-            sketch_size,
-            values: full,
-        },
-        source,
-    ))
+    Ok(LoadedDistances {
+        sketch_inputs_sha256: sha,
+        ..LoadedDistances::from_matrix(
+            DistanceMatrix {
+                n,
+                k: inputs.k,
+                sketch_size: inputs.sketch_size,
+                values: full,
+            },
+            source,
+        )
+    })
 }
 
 /// Fold-safe calibration distances inside outer training fold `train`:
@@ -1522,6 +1699,7 @@ pub struct SelectiveResult {
     pub tested_susceptible: usize,
     pub fold_file_sha256: Option<String>,
     pub companion_report_sha256: Option<String>,
+    pub sketch_inputs_sha256: Option<String>,
     pub run_settings: SelectiveRunSettings,
     pub unavailable_reason: Option<String>,
     pub constants: SelectiveConstants,
@@ -1956,6 +2134,7 @@ pub fn evaluate_split(
         },
         fold_file_sha256,
         companion_report_sha256: None,
+        sketch_inputs_sha256: distances.sketch_inputs_sha256.clone(),
         run_settings: SelectiveRunSettings::from_eval(cfg, min_support),
         unavailable_reason,
         constants: SelectiveConstants::frozen(),
@@ -2557,15 +2736,23 @@ pub fn record_assigned(
 }
 
 /// Checks whether all drawn split selective outputs (`random` and `lineage`)
-/// exist in the enabled sink directory, parse cleanly, and match both the
-/// current run's settings and the companion report's content SHA-256.
+/// exist in the enabled sink directory, parse cleanly, and match the current
+/// run's settings, companion report SHA-256, and active cohort sketch inputs
+/// SHA-256.
 pub fn outputs_exist_drawn(
+    layout: &Layout,
     dataset: &str,
+    slug: &str,
+    sample_ids: &[String],
     cfg: &EvalConfig,
     min_support: u32,
     companion_report_sha256: &str,
 ) -> bool {
     let Some(dir) = SINK.get() else {
+        return false;
+    };
+    let active = Bits::ones(sample_ids.len());
+    let Ok(want_sketch_sha) = cohort_sketch_inputs_sha256(layout, slug, sample_ids, &active) else {
         return false;
     };
     let want_settings = SelectiveRunSettings::from_eval(cfg, min_support);
@@ -2583,6 +2770,7 @@ pub fn outputs_exist_drawn(
             && parsed.scheme == *scheme
             && parsed.run_settings == want_settings
             && parsed.companion_report_sha256.as_deref() == Some(companion_report_sha256)
+            && parsed.sketch_inputs_sha256.as_deref() == Some(want_sketch_sha.as_str())
     })
 }
 
@@ -3790,5 +3978,367 @@ mod tests {
         let (p_rnd, k_rnd, g_rnd) =
             select_inner_partition("random", &y, &trains1[0], &groups, None, None, 0, &cfg);
         assert_eq!((p_rnd, k_rnd, g_rnd), (None, 3, "random"));
+    }
+
+    #[test]
+    fn sketch_inputs_sha256_tracks_sources_missing_malformed_and_active_mask() {
+        let is_sha256_hex = |s: &str| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        let write_cache = |layout: &Layout, id: &str, hashes: &[u64]| {
+            let p = species_check::sketch_path(layout, id);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let gs = GenomeSketch {
+                genome_id: id.to_string(),
+                k: species_check::K,
+                sketch_size: species_check::SKETCH,
+                length: 1000,
+                gc: 0.5,
+                sketch: hashes.to_vec(),
+            };
+            std::fs::write(&p, serde_json::to_vec(&gs).unwrap()).unwrap();
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path());
+        let ids: Vec<String> = (0..5).map(|i| format!("8888.{i}")).collect();
+        let sketches = [
+            vec![1u64, 2, 3, 4],
+            vec![1u64, 2, 3, 5],
+            vec![1u64, 2, 6, 7],
+            vec![10u64, 20, 30, 40],
+            vec![100u64, 200, 300, 400],
+        ];
+        let active4 = Bits::from_indices(5, 0..4);
+        let empty = Bits::zeros(5);
+
+        // 0. Empty active mask still hashes deterministically and matches load_cohort_distances.
+        let h_empty = cohort_sketch_inputs_sha256(&layout, "sp", &ids, &empty).unwrap();
+        assert!(is_sha256_hex(&h_empty));
+        let d_empty = load_cohort_distances(&layout, "sp", &ids, &empty).unwrap();
+        assert!(!d_empty.status.available);
+        assert_eq!(
+            d_empty.sketch_inputs_sha256.as_deref(),
+            Some(h_empty.as_str())
+        );
+
+        // 1. Missing active genomes progression: 4 missing -> 2 missing -> 1 missing -> 0 missing.
+        let h_miss4 = cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap();
+        assert!(is_sha256_hex(&h_miss4));
+        let d_miss4 = load_cohort_distances(&layout, "sp", &ids, &active4).unwrap();
+        assert!(!d_miss4.status.available);
+        assert_eq!(
+            d_miss4.sketch_inputs_sha256.as_deref(),
+            Some(h_miss4.as_str())
+        );
+
+        write_cache(&layout, &ids[0], &sketches[0]);
+        write_cache(&layout, &ids[1], &sketches[1]);
+        let h_miss2 = cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap();
+        assert_ne!(h_miss2, h_miss4);
+        let d_miss2 = load_cohort_distances(&layout, "sp", &ids, &active4).unwrap();
+        assert!(!d_miss2.status.available);
+        assert_eq!(
+            d_miss2.sketch_inputs_sha256.as_deref(),
+            Some(h_miss2.as_str())
+        );
+
+        write_cache(&layout, &ids[2], &sketches[2]);
+        let h_miss1_g3 = cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap();
+        assert_ne!(h_miss1_g3, h_miss2);
+        let d_miss1 = load_cohort_distances(&layout, "sp", &ids, &active4).unwrap();
+        assert!(!d_miss1.status.available);
+        assert_eq!(
+            d_miss1.sketch_inputs_sha256.as_deref(),
+            Some(h_miss1_g3.as_str())
+        );
+
+        // Which active genome is missing also changes the digest (g2 missing vs g3 missing).
+        std::fs::remove_file(species_check::sketch_path(&layout, &ids[2])).unwrap();
+        write_cache(&layout, &ids[3], &sketches[3]);
+        let h_miss1_g2 = cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap();
+        assert_ne!(h_miss1_g2, h_miss1_g3);
+
+        write_cache(&layout, &ids[2], &sketches[2]);
+        let h_all_cache = cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap();
+        assert_ne!(h_all_cache, h_miss1_g3);
+        assert_ne!(h_all_cache, h_miss1_g2);
+        let d_all_cache = load_cohort_distances(&layout, "sp", &ids, &active4).unwrap();
+        assert!(d_all_cache.status.available);
+        assert_eq!(
+            d_all_cache.status.source.as_deref(),
+            Some("species_check_cache")
+        );
+        assert_eq!(
+            d_all_cache.sketch_inputs_sha256.as_deref(),
+            Some(h_all_cache.as_str())
+        );
+
+        // 2. Inactive genome (`active = 0`, index 4) changes in cache MUST NOT change the digest.
+        write_cache(&layout, &ids[4], &sketches[4]);
+        assert_eq!(
+            cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap(),
+            h_all_cache,
+            "adding an inactive genome's cached sketch must not change digest"
+        );
+        write_cache(&layout, &ids[4], &[999u64, 1999, 2999, 3999]);
+        assert_eq!(
+            cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap(),
+            h_all_cache,
+            "modifying an inactive genome's cached sketch must not change digest"
+        );
+
+        // 3. Source change from species_check_cache to species_sketches_bin with IDENTICAL hashes
+        // MUST change the digest, even when sketches.bin already exists for other active genomes.
+        let bin_path = layout.species_dir("sp").join("sketches.bin");
+        write_sketches_bin(
+            &bin_path,
+            species_check::K,
+            species_check::SKETCH,
+            &[
+                (ids[0].clone(), sketches[0].clone()),
+                (ids[1].clone(), sketches[1].clone()),
+            ],
+        )
+        .unwrap();
+        let h_mix_2_2 = cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap();
+        assert_ne!(h_mix_2_2, h_all_cache);
+        let d_mix_2_2 = load_cohort_distances(&layout, "sp", &ids, &active4).unwrap();
+        assert_eq!(
+            d_mix_2_2.status.source.as_deref(),
+            Some("species_sketches_bin+species_check_cache")
+        );
+        assert_eq!(
+            d_mix_2_2.sketch_inputs_sha256.as_deref(),
+            Some(h_mix_2_2.as_str())
+        );
+
+        // Move ids[2] from cache to sketches.bin with IDENTICAL hashes (still mixed source, sidecar_state=1).
+        write_sketches_bin(
+            &bin_path,
+            species_check::K,
+            species_check::SKETCH,
+            &[
+                (ids[0].clone(), sketches[0].clone()),
+                (ids[1].clone(), sketches[1].clone()),
+                (ids[2].clone(), sketches[2].clone()),
+            ],
+        )
+        .unwrap();
+        let h_mix_3_1 = cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap();
+        assert_ne!(
+            h_mix_3_1, h_mix_2_2,
+            "moving an active genome from cache to sketches.bin with identical hashes must change digest"
+        );
+
+        // Move all 4 active genomes into sketches.bin + include inactive ids[4].
+        write_sketches_bin(
+            &bin_path,
+            species_check::K,
+            species_check::SKETCH,
+            &[
+                (ids[0].clone(), sketches[0].clone()),
+                (ids[1].clone(), sketches[1].clone()),
+                (ids[2].clone(), sketches[2].clone()),
+                (ids[3].clone(), sketches[3].clone()),
+                (ids[4].clone(), sketches[4].clone()),
+            ],
+        )
+        .unwrap();
+        let h_all_bin = cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap();
+        assert_ne!(h_all_bin, h_mix_3_1);
+        assert_ne!(h_all_bin, h_all_cache);
+        let d_all_bin = load_cohort_distances(&layout, "sp", &ids, &active4).unwrap();
+        assert_eq!(
+            d_all_bin.status.source.as_deref(),
+            Some("species_sketches_bin")
+        );
+        assert_eq!(
+            d_all_bin.sketch_inputs_sha256.as_deref(),
+            Some(h_all_bin.as_str())
+        );
+
+        // Changing or removing inactive ids[4] inside sketches.bin MUST NOT change the digest.
+        write_sketches_bin(
+            &bin_path,
+            species_check::K,
+            species_check::SKETCH,
+            &[
+                (ids[0].clone(), sketches[0].clone()),
+                (ids[1].clone(), sketches[1].clone()),
+                (ids[2].clone(), sketches[2].clone()),
+                (ids[3].clone(), sketches[3].clone()),
+                (ids[4].clone(), vec![777u64, 888, 999]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap(),
+            h_all_bin,
+            "modifying an inactive genome inside sketches.bin must not change digest"
+        );
+        write_sketches_bin(
+            &bin_path,
+            species_check::K,
+            species_check::SKETCH,
+            &[
+                (ids[0].clone(), sketches[0].clone()),
+                (ids[1].clone(), sketches[1].clone()),
+                (ids[2].clone(), sketches[2].clone()),
+                (ids[3].clone(), sketches[3].clone()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap(),
+            h_all_bin,
+            "removing an inactive genome from sketches.bin must not change digest"
+        );
+
+        // 4. Malformed sketches.bin -> distinct digest from absent, different malformed bytes, and valid bin.
+        std::fs::write(&bin_path, b"BAD_SKETCH_1").unwrap();
+        let h_bad1 = cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap();
+        assert!(is_sha256_hex(&h_bad1));
+        assert_ne!(h_bad1, h_all_bin);
+        assert_ne!(h_bad1, h_all_cache);
+        assert_ne!(h_bad1, h_miss4);
+        let d_bad1 = load_cohort_distances(&layout, "sp", &ids, &active4).unwrap();
+        assert!(!d_bad1.status.available);
+        assert_eq!(
+            d_bad1.sketch_inputs_sha256.as_deref(),
+            Some(h_bad1.as_str())
+        );
+
+        std::fs::write(&bin_path, b"BAD_SKETCH_2").unwrap();
+        let h_bad2 = cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap();
+        assert_ne!(h_bad2, h_bad1);
+
+        // Replacing malformed sketches.bin with valid sketches.bin restores valid digest.
+        write_sketches_bin(
+            &bin_path,
+            species_check::K,
+            species_check::SKETCH,
+            &[
+                (ids[0].clone(), sketches[0].clone()),
+                (ids[1].clone(), sketches[1].clone()),
+                (ids[2].clone(), sketches[2].clone()),
+                (ids[3].clone(), sketches[3].clone()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            cohort_sketch_inputs_sha256(&layout, "sp", &ids, &active4).unwrap(),
+            h_all_bin
+        );
+
+        // 5. Assigned (study-whole) record_assigned writes sketch_inputs_sha256 over active
+        // (non-Unused) genomes only and leaks zero genome IDs into JSON.
+        let n = 48usize;
+        let sample_ids: Vec<String> = (0..n).map(|i| format!("7777.{}", 50000 + i)).collect();
+        let y = Bits::from_indices(n, (0..n).filter(|i| i % 2 == 0));
+        let groups: Vec<u32> = (0..n as u32).map(|i| i / 4).collect();
+        let mut x = BitMatrix::with_cols(n);
+        for f in 0..4 {
+            let row = Bits::from_indices(
+                n,
+                (0..n).filter(|&i| {
+                    if f == 0 {
+                        y.contains(i)
+                    } else {
+                        (i + f) % 3 == 0
+                    }
+                }),
+            );
+            x.push_row(row.words());
+        }
+        // 36 active (folds 0, 1 of 12 each + 12 train-only), 12 unused.
+        let roles: Vec<Role> = (0..n)
+            .map(|i| match i {
+                0..12 => Role::Test(0),
+                12..24 => Role::Test(1),
+                24..36 => Role::Train,
+                _ => Role::Unused,
+            })
+            .collect();
+        let active_assigned = Bits::from_indices(n, 0..36);
+        let assigned_entries: Vec<(String, Vec<u64>)> = (0..36)
+            .map(|i| {
+                let base = (i as u64 / 6) * 20 + 1;
+                (
+                    sample_ids[i].clone(),
+                    (0..10).map(|k| base + k * 2).collect(),
+                )
+            })
+            .collect();
+        let sp_assigned_bin = layout.species_dir("sp_study").join("sketches.bin");
+        write_sketches_bin(
+            &sp_assigned_bin,
+            species_check::K,
+            species_check::SKETCH,
+            &assigned_entries,
+        )
+        .unwrap();
+        let want_assigned_sha =
+            cohort_sketch_inputs_sha256(&layout, "sp_study", &sample_ids, &active_assigned)
+                .unwrap();
+        assert!(is_sha256_hex(&want_assigned_sha));
+
+        let cfg = EvalConfig {
+            folds: 2,
+            inner_folds: 2,
+            ..Default::default()
+        };
+        let assigned_eval = super::super::eval::evaluate_assigned(
+            "sp_study__drug",
+            "study-whole",
+            &x,
+            &y,
+            &groups,
+            &[],
+            &roles,
+            2,
+            &cfg,
+        )
+        .unwrap();
+        let (res, files) = capture(|| {
+            record_assigned(
+                &layout,
+                "sp_study__drug",
+                "sp_study",
+                "drug",
+                "study-whole",
+                &"f".repeat(64),
+                &sample_ids,
+                &x,
+                &y,
+                &groups,
+                &[],
+                &roles,
+                2,
+                &assigned_eval.tested,
+                &assigned_eval.result.test_fold,
+                &assigned_eval.result.learners,
+                assigned_eval.min_support,
+                &cfg,
+                Some("a".repeat(64)),
+            )
+        });
+        res.unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].0, "sp_study__drug.study-whole-s42.selective.json");
+        let parsed_assigned: SelectiveResult = serde_json::from_str(&files[0].1).unwrap();
+        assert!(parsed_assigned.distances.available);
+        assert_eq!(
+            parsed_assigned.sketch_inputs_sha256.as_deref(),
+            Some(want_assigned_sha.as_str())
+        );
+        for id in &sample_ids {
+            assert!(
+                !files[0].1.contains(id),
+                "genome id leaked in assigned selective JSON"
+            );
+        }
     }
 }
