@@ -220,6 +220,15 @@ pub struct GenomeRecord {
     pub biosample_accession: Option<String>,
     #[serde(default, deserialize_with = "opt_text")]
     pub assembly_accession: Option<String>,
+    /// BV-BRC BioProject accession when present in `genomes.jsonl`. Omitted
+    /// from `GENOME_FIELDS` and skipped when `None`, so existing fetches and
+    /// serialized files stay unchanged.
+    #[serde(
+        default,
+        deserialize_with = "opt_text",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub bioproject_accession: Option<String>,
 }
 
 const GENOME_FIELDS: &str = "genome_id,genome_name,species,genus,taxon_id,genome_status,genome_quality,genome_length,\
@@ -772,7 +781,7 @@ pub fn read_jsonl<T: DeserializeOwned>(path: &Path) -> Result<Vec<T>> {
 
 // BV-BRC returns the same field as a string in one record and a number in
 // another (taxon_id, testing_standard_year, measurement_value). Accept both.
-fn value_text(v: serde_json::Value) -> Option<String> {
+pub(crate) fn value_text(v: serde_json::Value) -> Option<String> {
     match v {
         serde_json::Value::Null => None,
         serde_json::Value::String(s) => {
@@ -1193,6 +1202,9 @@ mod tests {
             methods: vec![],
             standards: vec![],
             n_records: 1,
+            public_mic_call: None,
+            public_mic_atu: None,
+            public_mic_status: None,
         })
         .unwrap();
         assert!(!phenotype.contains("collection"), "{phenotype}");

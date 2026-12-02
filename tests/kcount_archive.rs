@@ -1353,3 +1353,91 @@ fn cli_archive_extension_non_po_ktab_guard_and_inspect_sketch_parity() {
     assert!(!allowed.counts_dropped);
     assert_eq!(allowed.n_kmers as usize, values.len());
 }
+
+#[test]
+fn cli_inspect_sketch_zero_and_expand_deferred_parent_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(220_099);
+    let seq = rand_dna(&mut rng, 1_000);
+    let fna = dir.path().join("sample.fna");
+    fs::write(&fna, [b">c1\n".as_slice(), &seq, b"\n"].concat()).unwrap();
+
+    let spss = dir.path().join("valid.spss");
+    let arch = archive_from_fasta(&fna, &spss, 31, "sample", InputModality::Assembly).unwrap();
+
+    // 1) `inspect --sketch 0` without `--verify`: verified: false, empty sketch_hex,
+    //    exact archive_bytes reported as file_bytes.
+    let out0 = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            spss.to_str().unwrap(),
+            "--sketch",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out0.status.success(),
+        "inspect --sketch 0 failed: {}",
+        String::from_utf8_lossy(&out0.stderr)
+    );
+    let j0: serde_json::Value = serde_json::from_slice(&out0.stdout).unwrap();
+    assert_eq!(j0["verified"], false);
+    assert_eq!(j0["file_bytes"], arch.archive_bytes);
+    assert_eq!(j0["sketch_hex"].as_array().unwrap().len(), 0);
+    assert!(j0["fnv64"].is_null());
+    assert!(j0["keys_sha256"].is_null());
+
+    // 2) Corrupted body fails `inspect --sketch 0` and fails `expand` to `.grk`/`.ktab`/`.kset`
+    //    without creating missing output parent directories (F220-F2).
+    let mut bad = fs::read(&spss).unwrap();
+    let last = bad.len() - 1;
+    bad[last] ^= 0x01;
+    let bad_spss = dir.path().join("bad.spss");
+    fs::write(&bad_spss, &bad).unwrap();
+
+    let bad_sk0 = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            bad_spss.to_str().unwrap(),
+            "--sketch",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_sk0.status.success(),
+        "inspect --sketch 0 must reject body-corrupted .spss"
+    );
+
+    for (subdir, file) in [
+        ("no_grk_dir", "out.grk"),
+        ("no_ktab_dir", "out.ktab"),
+        ("no_v1_dir", "out.kset"),
+    ] {
+        let out_path = dir.path().join(subdir).join("nested").join(file);
+        let res = grm_bin()
+            .args([
+                "kcount",
+                "expand",
+                "--input",
+                bad_spss.to_str().unwrap(),
+                "--out",
+                out_path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !res.status.success(),
+            "expand CLI must reject corrupted .spss for {file}"
+        );
+        assert!(
+            !dir.path().join(subdir).exists(),
+            "expand CLI must not create parent dir {subdir} on invalid .spss"
+        );
+    }
+}
