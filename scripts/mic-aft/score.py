@@ -20,7 +20,8 @@ Every result is checked before any score is written (fail-closed):
   - fingerprint: release settings/fingerprint match, probe confirmation for
     rebuilt breakpoints, or seed 43..47 lineage cohort equality with seed 42;
   - plan_and_arms: plan kind/scheme/seed and sorted arm list match expect.tsv,
-    and a lineage plan's seed equals eval_config's seed;
+    a lineage plan's seed equals eval_config's seed, and no 2 study results
+    of one dataset share a plan.fold_file_sha256;
   - fold_counts: each fold's test_mic, test_exact and test_resistant recount
     from tested rows, with holdout unit and fallback in the writer's closed
     lists and all integer/float fields within i32/f64 bounds;
@@ -721,6 +722,17 @@ def plan_matches(result, exp):
     return ok and set(res_arms) == set(exp_arms)
 
 
+def fold_file_key(result, exp):
+    """(dataset, plan.fold_file_sha256) of a study result, else None. grm sets
+    a study plan's scheme and digest from the one fold file it loads, so 2
+    study results of one dataset that share the digest ran on one fold file."""
+    if exp["split"] != "study" or not isinstance(result, dict):
+        return None
+    plan = result.get("plan")
+    sha = plan.get("fold_file_sha256") if isinstance(plan, dict) else None
+    return (exp["dataset"], sha) if isinstance(sha, str) else None
+
+
 def _valid_holdout(holdout) -> bool:
     if not isinstance(holdout, dict):
         return False
@@ -1419,7 +1431,7 @@ def _valid_result_format(result, exp) -> bool:
     return True
 
 
-def check_one(exp, results_dir, release_dir, anchors, rebuilt):
+def check_one(exp, results_dir, release_dir, anchors, rebuilt, shared_fold_files=frozenset()):
     """Return (check_row, result_or_None)."""
     row = {c: "" for c in CHECK_COLUMNS}
     row.update({c: exp[c] for c in ["dataset", "split", "plan", "seed", "file"]})
@@ -1438,7 +1450,9 @@ def check_one(exp, results_dir, release_dir, anchors, rebuilt):
     row["fingerprint"] = fingerprint_check(
         result, exp, report, anchors.get(exp["dataset"]), rebuilt.get(exp["dataset"])
     )
-    row["plan_and_arms"] = "ok" if plan_matches(result, exp) else "differs"
+    row["plan_and_arms"] = "ok" if (
+        plan_matches(result, exp) and fold_file_key(result, exp) not in shared_fold_files
+    ) else "differs"
     row["fold_counts"] = "equal" if fold_counts_equal(result) else "differs"
     row["median_check"] = median_check(result, exp, report) if row["fold_counts"] == "equal" else "differs"
     row["predictions"] = "whole" if (row["fold_counts"] == "equal" and predictions_whole(result)) else "partial"
@@ -1517,9 +1531,19 @@ def main(argv):
                 anchors[exp["dataset"]] = result
                 rebuilt[exp["dataset"]] = result["input_fingerprint"]
 
+    fold_file_counts = {}
+    for exp in expect:
+        path = os.path.join(results_dir, exp["file"])
+        if exp["split"] == "study" and os.path.isfile(path):
+            result, loaded = load_json_safe(path)
+            key = fold_file_key(result, exp) if loaded else None
+            if key is not None:
+                fold_file_counts[key] = fold_file_counts.get(key, 0) + 1
+    shared_fold_files = frozenset(k for k, n in fold_file_counts.items() if n > 1)
+
     checks, scored, fold_rows = [], [], []
     for exp in expect:
-        row, result = check_one(exp, results_dir, release_dir, anchors, rebuilt)
+        row, result = check_one(exp, results_dir, release_dir, anchors, rebuilt, shared_fold_files)
         checks.append(row)
         if result is not None and row["ok"] == "yes":
             exp_arms = set(parse_exp_arms(exp["arms"]))

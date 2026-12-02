@@ -2595,6 +2595,36 @@ class Ruling114PlanChecksScore(unittest.TestCase):
         )
         self.assertEqual(len(scores[1]), 18)
 
+    def test_ruling114_study_result_relabelled_as_another_scheme_fails_both_rows(self):
+        # SYNTHETIC: a study-whole result, and a copy with plan.scheme alone
+        # changed to study-d1, so both carry one fold_file_sha256.
+        def study(scheme, sha):
+            plan = {"kind": "fold-file", "scheme": scheme, "fold_file_sha256": sha}
+            return common.result(cohort_a(), seed=42, plan=plan)
+
+        e_whole = common.expect_row(split="study", plan="study-whole", seed=42)
+        e_d1 = common.expect_row(split="study", plan="study-d1", seed=43)
+        whole = study("study-whole", common.VALID_SHA)
+        relabelled = json.loads(json.dumps(whole))
+        relabelled["plan"]["scheme"] = "study-d1"
+        code, checks, scores, folds = run([(e_whole, whole), (e_d1, relabelled)], preseed_stale=True)
+        self.assertEqual(
+            (code, [c["fingerprint"] for c in checks], [c["plan_and_arms"] for c in checks],
+             [c["ok"] for c in checks]),
+            (1, ["equal", "equal"], ["differs", "differs"], ["no", "no"]),
+        )
+        self.assertIsNone(scores)
+        self.assertIsNone(folds)
+
+        # 2 results on 2 fold files still pass.
+        other = study("study-d1", "ab" * 32)
+        code, checks, scores, folds = run([(e_whole, whole), (e_d1, other)])
+        self.assertEqual(
+            (code, [c["plan_and_arms"] for c in checks], [c["ok"] for c in checks]),
+            (0, ["ok", "ok"], ["yes", "yes"]),
+        )
+        self.assertEqual(len(scores[1]), 18)
+
 
 if __name__ == "__main__":
     unittest.main()
