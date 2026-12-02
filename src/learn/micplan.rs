@@ -522,8 +522,12 @@ pub fn connected_components_on_mask(
 }
 
 /// Attempts a grouped `(fit_m, val)` split on `train` keeping `cc_groups` whole:
-/// strict two-class `tuning_holdout` first, else the non-empty grouped fold
-/// closest to `frac * |train|`. Returns `(fit_m, val, n_groups, strict)`.
+/// strict two-class `tuning_holdout` first, else the grouped fold closest to
+/// `frac * |train|` among those with a non-empty fit and val side. When
+/// `training_folds` leaves no such fold (it puts 2 groups that share no class
+/// in one fold), val is the one group whose size is nearest `frac * |train|`,
+/// the lowest id on a tie, and fit is the rest. Returns
+/// `(fit_m, val, n_groups, strict)`; None with fewer than 2 groups.
 fn try_grouped_split(
     train: &Bits,
     y: &Bits,
@@ -546,7 +550,7 @@ fn try_grouped_split(
     let k = ((1.0 / frac).round() as usize).max(2).min(n_groups);
     let folds = training_folds(y, train, Some(cc_groups), k, seed);
     let target = train.count() as f64 * frac;
-    let (fit_m, val) = fold_masks(&folds, k)
+    let from_folds = fold_masks(&folds, k)
         .into_iter()
         .map(|(fit, val)| (fit.and(train), val.and(train)))
         .filter(|(fit, val)| fit.count() > 0 && val.count() > 0)
@@ -554,7 +558,24 @@ fn try_grouped_split(
             (a.1.count() as f64 - target)
                 .abs()
                 .total_cmp(&(b.1.count() as f64 - target).abs())
-        })?;
+        });
+    if let Some((fit_m, val)) = from_folds {
+        return Some((fit_m, val, n_groups, false));
+    }
+    let mut sizes: BTreeMap<u32, u64> = BTreeMap::new();
+    for i in train.iter_ones() {
+        *sizes.entry(cc_groups[i]).or_default() += 1;
+    }
+    let (&group, _) = sizes.iter().min_by(|a, b| {
+        (*a.1 as f64 - target)
+            .abs()
+            .total_cmp(&(*b.1 as f64 - target).abs())
+    })?;
+    let val = Bits::from_indices(
+        train.len(),
+        train.iter_ones().filter(|&i| cc_groups[i] == group),
+    );
+    let fit_m = train.and_not(&val);
     Some((fit_m, val, n_groups, false))
 }
 
@@ -1869,6 +1890,60 @@ mod tests {
             info_sample.fallback.as_deref(),
             Some("single_copy_group_fallback_sample_holdout")
         );
+    }
+
+    /// Two study groups of one class each, made up: study 0 holds `a`
+    /// resistant genomes, study 1 holds `b` susceptible ones, in lineages of
+    /// 4. No split holds both classes on both sides, and `training_folds`
+    /// puts both groups in fold 0, so the loose step makes the split itself:
+    /// each study stays whole, val is the study nearest 15% of the genomes
+    /// (study 0 on a tie), and the unit stays `study`.
+    #[test]
+    fn two_one_class_study_groups_stay_whole_at_every_size() {
+        let sizes = [1usize, 2, 3, 5, 10, 50, 300, 2000];
+        for &a in &sizes {
+            for &b in &sizes {
+                let n = a + b;
+                let study: Vec<u32> = (0..n).map(|i| u32::from(i >= a)).collect();
+                let lineage: Vec<u32> = (0..n)
+                    .map(|i| {
+                        if i < a {
+                            (i / 4) as u32
+                        } else {
+                            1_000_000 + ((i - a) / 4) as u32
+                        }
+                    })
+                    .collect();
+                let y = Bits::from_indices(n, 0..a);
+                let train = Bits::from_indices(n, 0..n);
+                let grouping = HoldoutGrouping {
+                    primary: &study,
+                    primary_unit: "study",
+                    primary_note: None,
+                    lineages: Some(&lineage),
+                    duplicates: &[],
+                };
+                let target = n as f64 * 0.15;
+                let val_study = u32::from((b as f64 - target).abs() < (a as f64 - target).abs());
+                for seed in 0..5u64 {
+                    let (fit_m, val, info) =
+                        mic_grouped_holdout(&train, &y, Some(&grouping), 0.15, seed).unwrap();
+                    let case = format!("a={a} b={b} seed={seed}");
+                    assert_eq!(info.unit, "study", "{case}");
+                    assert_eq!(
+                        info.fallback.as_deref(),
+                        Some("study_no_two_class_split_kept_groups"),
+                        "{case}"
+                    );
+                    assert_eq!(info.groups, 2, "{case}");
+                    assert_eq!(fit_m.and(&val).count(), 0, "{case}");
+                    assert_eq!(fit_m.count() + val.count(), train.count(), "{case}");
+                    assert!(val.iter_ones().all(|i| study[i] == val_study), "{case}");
+                    assert!(fit_m.iter_ones().all(|i| study[i] != val_study), "{case}");
+                    assert!(fit_m.count() > 0 && val.count() > 0, "{case}");
+                }
+            }
+        }
     }
 
     #[test]
