@@ -2226,6 +2226,13 @@ fn cli_help_lists_kcount_and_count_subcommands() {
             .any(|line| line.trim_start().starts_with("kcount")),
         "grm --help missing kcount subcommand:\n{top_out}"
     );
+    assert!(
+        top_out.lines().any(|line| {
+            let line = line.trim_start();
+            line.starts_with("kcount") && line.contains("Count canonical k-mers")
+        }),
+        "grm --help kcount line lost its count description:\n{top_out}"
+    );
 
     let sub = grm_bin().args(["kcount", "--help"]).output().unwrap();
     assert!(
