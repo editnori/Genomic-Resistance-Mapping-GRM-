@@ -274,6 +274,7 @@ src/lib.rs curate::tests::mic_inferred_labels_do_not_admit_a_dataset
 src/lib.rs curate::tests::pair_provenance_covers_the_records_the_phenotype_consolidates
 src/lib.rs curate::tests::parses_mics_and_rejects_zone_diameters
 src/lib.rs curate::tests::permuting_labels_moves_legacy_selection_but_not_the_group_plan
+src/lib.rs curate::tests::qc_failures_list_genomes_in_id_order
 src/lib.rs curate::tests::reported_calls_against_the_mic_are_counted_and_kept
 src/lib.rs curate::tests::selection_prefers_rare_reported_class_carriers
 src/lib.rs curate::tests::set_aside_pairs_get_no_mic_label
