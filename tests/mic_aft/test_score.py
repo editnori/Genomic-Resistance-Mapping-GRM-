@@ -450,8 +450,9 @@ class NllAndProgramChecks(unittest.TestCase):
         self.assertIsNone(folds)
 
     def test_program_check_takes_the_version_as_a_digest_and_never_as_text(self):
-        # grm writes program_inputs.catalog_version_sha256, the SHA-256 of the typed version text,
-        # and no key when no version was typed. The digest of SYNTHETIC text below is made here.
+        # grm writes program_inputs.catalog_version_sha256, the SHA-256 of the version text with
+        # outer white space trimmed, and no key when no version was typed. The digest of SYNTHETIC
+        # text below is made here.
         self.assertIn("catalog_version_sha256", score.PROGRAM_ALLOWED_KEYS)
         self.assertNotIn("catalog_version", score.PROGRAM_ALLOWED_KEYS)
         base = common.result(cohort_a())
@@ -476,6 +477,7 @@ class NllAndProgramChecks(unittest.TestCase):
             ("empty", ""),
             ("null", None),
             ("number", 7),
+            ("number_of_64_digits", int("1" * 64)),
             ("true", True),
             ("list", [digest]),
         ]

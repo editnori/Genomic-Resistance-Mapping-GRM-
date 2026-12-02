@@ -276,7 +276,8 @@ FOLD_SCREEN_FIELDS = tuple(
 # per-arm fold dicts, and tested rows) refuses unknown keys and free text via
 # strict key allowlists and field-type or closed-enum validators.
 # program_inputs.catalog_version_sha256 is a digest: grm writes the SHA-256 of
-# the typed version text and never the text, and no key when none was typed.
+# the version text with outer white space trimmed, never the text itself, and
+# no key when none was typed.
 FREE_TEXT_RESULT_PATHS = (
     *REQUIRED_UNAVAILABLE_KEYS,
     *OPTIONAL_UNAVAILABLE_KEYS,
