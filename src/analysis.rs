@@ -6817,7 +6817,7 @@ mod tests {
     #[test]
     fn a_mic_run_that_stops_while_loading_makes_no_out_folder() {
         let dir = tempfile::tempdir().unwrap();
-        let layout = Layout::new(&dir.path().join("data"));
+        let layout = Layout::new(dir.path().join("data"));
         let tables = dir.path().join("tables");
         four_program_tables(&tables);
         let out = dir.path().join("mic-out");
