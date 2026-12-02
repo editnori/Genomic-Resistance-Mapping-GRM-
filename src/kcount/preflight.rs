@@ -59,7 +59,7 @@ fn final_mix64(mut x: u64) -> u64 {
 
 /// Reusable streaming reader over plain or `.gz` FASTA/FASTQ preserving FASTQ
 /// Phred quality bytes and rejecting mixed FASTA/FASTQ records.
-struct SeqQualReader {
+pub(crate) struct SeqQualReader {
     reader: Box<dyn BufRead + Send>,
     path_display: String,
     line_buf: Vec<u8>,
@@ -74,7 +74,7 @@ struct SeqQualReader {
 }
 
 impl SeqQualReader {
-    fn open(path: &Path) -> Result<Self> {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
         let reader = fasta::open(path)?;
         Ok(Self {
             reader,
@@ -89,11 +89,11 @@ impl SeqQualReader {
         })
     }
 
-    fn detected_is_fastq(&self) -> Option<bool> {
+    pub(crate) fn detected_is_fastq(&self) -> Option<bool> {
         self.detected_is_fastq
     }
 
-    fn for_each_record_with_expected(
+    pub(crate) fn for_each_record_with_expected(
         &mut self,
         expected_is_fastq: Option<bool>,
         mut f: impl FnMut(&[u8], Option<&[u8]>) -> Result<()>,
@@ -655,6 +655,7 @@ pub fn preflight_inputs_with_options(
 
 #[cfg(test)]
 mod tests {
+    // All test inputs in this module are made up (synthetic).
     use super::*;
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
@@ -826,5 +827,200 @@ mod tests {
         let ok_fa = preflight_inputs(&[fa_with_empty], 5, 0).unwrap();
         assert_eq!(ok_fa.total_records, 2);
         assert_eq!(ok_fa.total_bases, 8);
+    }
+
+    #[test]
+    fn nthash64_pins_exact_fwd_rev_and_canonical_outputs() {
+        assert_eq!(final_mix64(0x1234_5678_9abc_def0), 0x9629_f58e_8ec5_b906);
+
+        // Fixed 12-base made-up sequence at k = 5 (8 windows, wrapping ring buffer
+        // twice and exercising both fwd < rev and rev < fwd canonical choices).
+        let seq = [b"ACGTT".as_slice(), b"ACGCA", b"GT"].concat();
+        let expected: [(u64, u64, u64); 8] = [
+            (
+                0x6ad8_1610_8fc4_ef5c,
+                0xf7e9_c9e8_2a17_2e93,
+                0x49a5_c80a_396a_448d,
+            ),
+            (
+                0x83b3_9e2c_c0f5_7ead,
+                0x09f2_5ac4_319f_e899,
+                0x9385_b7c8_1e3c_2d4e,
+            ),
+            (
+                0x6de2_844d_a2cc_9733,
+                0x21c2_5b79_b094_de88,
+                0x857e_e328_bd6a_a9cc,
+            ),
+            (
+                0x91b3_e4ac_152f_7bef,
+                0x25a3_f1b6_c9d9_5a70,
+                0xc2a8_6cb9_c306_37f0,
+            ),
+            (
+                0x3cc3_bb69_4976_7f68,
+                0xe50c_6cab_7b34_b5b8,
+                0x7157_5994_dc90_b6f7,
+            ),
+            (
+                0x4e82_3d7f_df52_131f,
+                0xe904_9383_1b45_2c3b,
+                0x383e_19f2_5e9f_7753,
+            ),
+            (
+                0x6eca_0c25_0ede_e2a3,
+                0xbc14_12e3_0931_98a2,
+                0xfd1b_de00_d76d_8d47,
+            ),
+            (
+                0x4cb8_ae0f_149b_d838,
+                0xa7ed_321c_dca5_ae1f,
+                0xbb74_6e8e_4d81_f8a4,
+            ),
+        ];
+
+        let mut nth = NtHash64::new(5);
+        let mut win_idx = 0usize;
+        let mut saw_fwd_min = false;
+        let mut saw_rev_min = false;
+        for &b in &seq {
+            let c = CODE[b as usize];
+            if let Some(h) = nth.push(c) {
+                let (want_fwd, want_rev, want_h) = expected[win_idx];
+                assert_eq!(nth.fwd, want_fwd, "window {win_idx} fwd mismatch");
+                assert_eq!(nth.rev, want_rev, "window {win_idx} rev mismatch");
+                assert_eq!(h, want_h, "window {win_idx} canonical hash mismatch");
+                if want_fwd < want_rev {
+                    saw_fwd_min = true;
+                } else {
+                    saw_rev_min = true;
+                }
+                win_idx += 1;
+            }
+        }
+        assert_eq!(win_idx, expected.len());
+        assert!(saw_fwd_min && saw_rev_min);
+    }
+
+    #[test]
+    fn hll14_linear_counting_switch_between_24576_and_40960() {
+        let m = HyperLogLog14::M as f64;
+
+        // 1) F0 = 32,000 sits strictly inside (1.5 * M = 24,576, 2.5 * M = 40,960],
+        //    so HyperLogLog14 MUST return LinearCounting, not raw HLL.
+        let mut hll_mid = HyperLogLog14::new();
+        for i in 0u64..32_000 {
+            hll_mid.add(final_mix64(i));
+        }
+        let mut sum_mid = 0.0f64;
+        let mut zeros_mid = 0usize;
+        for &r in &hll_mid.regs {
+            if r == 0 {
+                zeros_mid += 1;
+            }
+            sum_mid += 2.0f64.powi(-(r as i32));
+        }
+        let raw_mid = HyperLogLog14::ALPHA * m * m / sum_mid;
+        let lc_mid = m * (m / zeros_mid as f64).ln();
+        assert!(
+            raw_mid > 24_576.0 && raw_mid <= 40_960.0,
+            "expected raw_mid in (24576, 40960], got {raw_mid}"
+        );
+        assert!(zeros_mid > 0);
+        assert!(
+            (raw_mid - lc_mid).abs() > 100.0,
+            "expected raw ({raw_mid}) and lc ({lc_mid}) to differ clearly"
+        );
+        assert!(
+            (hll_mid.estimate() - lc_mid).abs() < 1e-9,
+            "expected LinearCounting {lc_mid}, got {} (raw={raw_mid})",
+            hll_mid.estimate()
+        );
+
+        // 2) F0 = 60,000 pushes raw > 2.5 * M = 40,960 while zeros > 0 still holds,
+        //    so HyperLogLog14 MUST switch to raw HLL, not LinearCounting.
+        let mut hll_high = HyperLogLog14::new();
+        for i in 0u64..60_000 {
+            hll_high.add(final_mix64(i));
+        }
+        let mut sum_high = 0.0f64;
+        let mut zeros_high = 0usize;
+        for &r in &hll_high.regs {
+            if r == 0 {
+                zeros_high += 1;
+            }
+            sum_high += 2.0f64.powi(-(r as i32));
+        }
+        let raw_high = HyperLogLog14::ALPHA * m * m / sum_high;
+        let lc_high = m * (m / zeros_high as f64).ln();
+        assert!(
+            raw_high > 40_960.0,
+            "expected raw_high > 40960, got {raw_high}"
+        );
+        assert!(zeros_high > 0);
+        assert!((raw_high - lc_high).abs() > 100.0);
+        assert!(
+            (hll_high.estimate() - raw_high).abs() < 1e-9,
+            "expected raw HLL {raw_high}, got {} (lc={lc_high})",
+            hll_high.estimate()
+        );
+    }
+
+    #[test]
+    fn adaptive_freq_sketch_pins_65536_cap_and_shift_transition() {
+        assert_eq!(AdaptiveFreqSketch::DEFAULT_MAX_ENTRIES, 65_536);
+
+        let mut sk = AdaptiveFreqSketch::new();
+        for i in 0u64..65_536 {
+            sk.add(final_mix64(i));
+        }
+        assert_eq!(sk.shift, 0);
+        assert_eq!(sk.counts.len(), 65_536);
+        let (f0, f1, f2, peak, exact) = sk.summary();
+        assert_eq!((f0, f1, f2, peak, exact), (65_536, 65_536, 0, 1, true));
+
+        // The 65,537-th distinct key triggers subsample_shift 0 -> 1.
+        sk.add(final_mix64(65_536));
+        assert_eq!(sk.shift, 1);
+        assert!(sk.counts.len() <= 65_536);
+        assert!(sk.counts.keys().all(|&h| (h >> 63) == 0));
+        assert!(!sk.summary().4);
+    }
+
+    #[test]
+    fn adaptive_freq_sketch_breaks_peak_ties_to_smallest_count() {
+        // Test 20 distinct tied (c_low, c_high) pairs in both insertion orders
+        // so hash-map order cannot mask missing Reverse(c) tie-breaking.
+        for idx in 0u32..20 {
+            let c_low = 2 + (idx % 5);
+            let c_high = c_low + 3 + (idx / 5);
+            let mut sk = AdaptiveFreqSketch::new();
+
+            // Add 20 singletons (must not override counts >= 2).
+            for s in 0u64..20 {
+                sk.add(final_mix64(((idx as u64) << 32) | (1_000 + s)));
+            }
+
+            let order = if idx % 2 == 0 {
+                [(c_low, 0u64), (c_high, 100u64)]
+            } else {
+                [(c_high, 100u64), (c_low, 0u64)]
+            };
+            for (count, base) in order {
+                for j in 0u64..8 {
+                    let h = final_mix64(((idx as u64) << 32) | (base + j));
+                    for _ in 0..count {
+                        sk.add(h);
+                    }
+                }
+            }
+
+            let (_, _, _, peak, exact) = sk.summary();
+            assert!(exact);
+            assert_eq!(
+                peak, c_low,
+                "tied counts ({c_low}, {c_high}) idx={idx} must pick smallest count {c_low}, got {peak}"
+            );
+        }
     }
 }

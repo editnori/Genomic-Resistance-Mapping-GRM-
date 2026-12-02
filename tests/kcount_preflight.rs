@@ -1,6 +1,8 @@
 //! Exact value, `--min-qual` cutoff, HyperLogLog small/large cardinality,
 //! modality-calibrated disk footprint, SHA-256 seed provenance, and end-to-end
 //! CLI tests for `grm::kcount::preflight` and `grm kcount preflight`.
+//!
+//! All test inputs in this file are made up (synthetic).
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -791,5 +793,152 @@ fn cli_preflight_min_qual_222_223_255_and_rejects_mixed_fasta_fastq() {
         String::from_utf8_lossy(&res.stderr).contains("mixed FASTA and FASTQ"),
         "unexpected stderr: {}",
         String::from_utf8_lossy(&res.stderr)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Ruling 125 fault-killing integration tests (P07, P08, P09, P12)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn preflight_hll_switch_regime_32000_distinct_kmers() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 31usize;
+    let space = KmerSpace::new(k);
+    let mut rng = ChaCha8Rng::seed_from_u64(32_000_031);
+
+    // Exact F0 = 32,000 sits strictly between 1.5*M (24,576) and 2.5*M (40,960):
+    // LinearCounting stays within ~1-2% of 32,000, whereas raw HLL is biased by
+    // > 7% in this regime (kills P07 end-to-end).
+    let seq = rand_dna(&mut rng, 32_000 + k - 1);
+    let fa = dir.path().join("mid_32k.fna");
+    fs::write(&fa, [b">c1\n".as_slice(), &seq, b"\n"].concat()).unwrap();
+    let (vals, _) = kset::count_file(&fa, &space, 1).unwrap();
+    assert_eq!(vals.len(), 32_000);
+
+    let pf = preflight_inputs(&[fa], k, 0).unwrap();
+    assert!(pf.sample_exact);
+    assert_eq!(pf.f0_est, 32_000);
+    let rel_err = (pf.f0_hll_est as f64 - 32_000.0).abs() / 32_000.0;
+    assert!(
+        rel_err < 0.03,
+        "HLL LinearCounting estimate {} at F0=32,000 diverged by {:.2}%",
+        pf.f0_hll_est,
+        rel_err * 100.0
+    );
+}
+
+#[test]
+fn preflight_sketch_cap_exact_65536_vs_65537_subsampled() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 31usize;
+    let space = KmerSpace::new(k);
+    let mut rng = ChaCha8Rng::seed_from_u64(65_536_031);
+
+    let seq_over = rand_dna(&mut rng, 65_537 + k - 1);
+    let seq_exact = &seq_over[..65_536 + k - 1];
+
+    let fa_exact = dir.path().join("cap_65536.fna");
+    fs::write(&fa_exact, [b">c1\n".as_slice(), seq_exact, b"\n"].concat()).unwrap();
+    let (vals_exact, _) = kset::count_file(&fa_exact, &space, 1).unwrap();
+    assert_eq!(vals_exact.len(), 65_536);
+
+    let fa_over = dir.path().join("cap_65537.fna");
+    fs::write(&fa_over, [b">c1\n".as_slice(), &seq_over, b"\n"].concat()).unwrap();
+    let (vals_over, _) = kset::count_file(&fa_over, &space, 1).unwrap();
+    assert_eq!(vals_over.len(), 65_537);
+
+    let pf_exact = preflight_inputs(&[fa_exact], k, 0).unwrap();
+    assert!(pf_exact.sample_exact);
+    assert_eq!(pf_exact.subsample_shift, 0);
+    assert_eq!(pf_exact.f0_est, 65_536);
+
+    let pf_over = preflight_inputs(&[fa_over], k, 0).unwrap();
+    assert!(!pf_over.sample_exact);
+    assert_eq!(pf_over.subsample_shift, 1);
+}
+
+#[test]
+fn preflight_peak_coverage_tie_breaks_to_smallest_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 31usize;
+    let mut rng = ChaCha8Rng::seed_from_u64(125_009);
+
+    for (c_low, c_high) in [(2usize, 5usize), (3, 7), (4, 9)] {
+        let seg_a = rand_dna(&mut rng, 150);
+        let seg_b = rand_dna(&mut rng, 150);
+        let seg_single = rand_dna(&mut rng, 150);
+        let mut fa_bytes = Vec::new();
+        for i in 0..c_low {
+            fa_bytes.extend_from_slice(format!(">a_{i}\n").as_bytes());
+            fa_bytes.extend_from_slice(&seg_a);
+            fa_bytes.push(b'\n');
+        }
+        for i in 0..c_high {
+            fa_bytes.extend_from_slice(format!(">b_{i}\n").as_bytes());
+            fa_bytes.extend_from_slice(&seg_b);
+            fa_bytes.push(b'\n');
+        }
+        fa_bytes.extend_from_slice(b">single\n");
+        fa_bytes.extend_from_slice(&seg_single);
+        fa_bytes.push(b'\n');
+
+        let p = dir.path().join(format!("tie_{c_low}_{c_high}.fna"));
+        fs::write(&p, &fa_bytes).unwrap();
+        let pf = preflight_inputs(&[p], k, 0).unwrap();
+        assert!(pf.sample_exact);
+        assert_eq!(
+            pf.peak_coverage_est, c_low as u32,
+            "tied abundance ({c_low}, {c_high}) must break to smallest count {c_low}, got {}",
+            pf.peak_coverage_est
+        );
+    }
+}
+
+#[test]
+fn preflight_modality_auto_detect_mean_record_length_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 31usize;
+    let mut rng = ChaCha8Rng::seed_from_u64(125_012);
+
+    // 1) FASTA with 5,000-bp records repeated 3x (mean_occ ~ 3.0 > 1.3,
+    //    f2_plus_est > 0, mean_record_len == 5,000 strictly between 2,000 and
+    //    20,000) MUST auto-detect "assembly" (kills P12).
+    let long_rec = rand_dna(&mut rng, 5_000);
+    let mut long_fa = Vec::new();
+    for i in 0..3 {
+        long_fa.extend_from_slice(format!(">contig_{i}\n").as_bytes());
+        long_fa.extend_from_slice(&long_rec);
+        long_fa.push(b'\n');
+    }
+    let long_path = dir.path().join("repeat_5kb.fna");
+    fs::write(&long_path, &long_fa).unwrap();
+    let pf_long = preflight_inputs(&[long_path], k, 0).unwrap();
+    assert_eq!(pf_long.total_records, 3);
+    assert_eq!(pf_long.total_bases, 15_000);
+    assert!(pf_long.f2_plus_est > 0);
+    assert_eq!(
+        pf_long.spss_archive_profile, "assembly",
+        "5,000-bp repeated FASTA records exceed 2,000-bp reads cutoff"
+    );
+
+    // 2) FASTA with 1,500-bp records repeated 3x (mean_record_len == 1,500 <= 2,000)
+    //    MUST auto-detect "reads".
+    let short_rec = rand_dna(&mut rng, 1_500);
+    let mut short_fa = Vec::new();
+    for i in 0..3 {
+        short_fa.extend_from_slice(format!(">read_like_{i}\n").as_bytes());
+        short_fa.extend_from_slice(&short_rec);
+        short_fa.push(b'\n');
+    }
+    let short_path = dir.path().join("repeat_1500bp.fna");
+    fs::write(&short_path, &short_fa).unwrap();
+    let pf_short = preflight_inputs(&[short_path], k, 0).unwrap();
+    assert_eq!(pf_short.total_records, 3);
+    assert_eq!(pf_short.total_bases, 4_500);
+    assert!(pf_short.f2_plus_est > 0);
+    assert_eq!(
+        pf_short.spss_archive_profile, "reads",
+        "1,500-bp repeated FASTA records meet <= 2,000-bp reads cutoff"
     );
 }

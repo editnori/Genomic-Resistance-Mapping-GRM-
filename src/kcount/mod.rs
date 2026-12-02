@@ -55,7 +55,9 @@ pub struct KcountArgs {
 pub enum KcountCommand {
     /// Pack a `.kset` v1, `.grk`, `.ktab`, or FASTA/FASTQ file into a checked
     /// 2-bit Spectrum-Preserving String Set archive (`.spss`, `GRMSPS1\0`).
-    /// Refuses counted `.ktab` inputs unless `--drop-counts` is passed.
+    /// Refuses counted `.ktab` inputs unless `--drop-counts` is passed, and
+    /// refuses legacy `.kset` v1 (`GRMKSET1`, no checksum) inputs unless
+    /// `--allow-unchecked-kset` is passed.
     Archive {
         /// Input `.kset` v1, `.grk`, `.ktab`, or FASTA/FASTQ file (plain or `.gz`).
         #[arg(long)]
@@ -83,6 +85,10 @@ pub enum KcountCommand {
         /// `.ktab` table (required if any count exceeds 1 or table is counted).
         #[arg(long)]
         drop_counts: bool,
+        /// Explicitly accept archiving a legacy `.kset` v1 (`GRMKSET1`) table,
+        /// which carries no header checksum, validating every decoded key.
+        #[arg(long)]
+        allow_unchecked_kset: bool,
     },
     /// Expand a verified `.spss` (`GRMSPS1\0`) archive to `.kset` v1
     /// (`GRMKSET1`, `k <= 32`), `.grk` (`GRMKGR1\0`), or presence-only `.ktab`
@@ -259,11 +265,19 @@ pub fn run_cli(args: KcountArgs) -> Result<()> {
             name,
             modality,
             drop_counts,
+            allow_unchecked_kset,
         } => {
             let sample_name = name.as_deref().unwrap_or(DEFAULT_SAMPLE_NAME);
             let modality_override = modality.map(InputModality::from);
-            let summary =
-                archive_auto(&input, &out, k, sample_name, modality_override, drop_counts)?;
+            let summary = archive_auto(
+                &input,
+                &out,
+                k,
+                sample_name,
+                modality_override,
+                drop_counts,
+                allow_unchecked_kset,
+            )?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(())
         }
@@ -1493,6 +1507,7 @@ mod tests {
         }
     }
 
+    // SPSS archive/inspect tests: all test inputs in this section are made up (synthetic).
     #[test]
     fn inspect_spss_rejects_toctou_slot_body_and_len_mutations_and_checks_sketch_zero() {
         use crate::kcount::spss::{

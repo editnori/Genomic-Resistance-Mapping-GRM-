@@ -2,6 +2,8 @@
 //! fixed-size regression, byte-for-byte `.kset` v1 / `.grk` round-trip, and
 //! end-to-end CLI tests for `grm::kcount::spss` and
 //! `grm kcount archive` / `expand` / `inspect`.
+//!
+//! All test inputs in this file are made up (synthetic).
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -12,8 +14,9 @@ use grm::kcount::format::{
 };
 use grm::kcount::key::{KmerKey, KmerSpace64, KmerSpace128};
 use grm::kcount::spss::{
-    MAGIC_SPSS1, archive_from_fasta, archive_from_table, expand_spss_keys, expand_to_gr,
-    expand_to_kset_v1, expand_to_ktab, read_spss_header, verify_spss, write_spss_from_mixed,
+    MAGIC_SPSS1, archive_auto, archive_from_fasta, archive_from_table, expand_spss_keys,
+    expand_to_gr, expand_to_kset_v1, expand_to_ktab, read_spss_header, verify_spss,
+    verify_spss_with_digests, write_spss_from_mixed,
 };
 use grm::kset::{self, BUCKET_BITS, BUCKETS};
 use rand::{Rng, SeedableRng};
@@ -447,6 +450,7 @@ fn fixed_size_regression_on_synthetic_500_contig_genome() {
         DEFAULT_SAMPLE_NAME,
         Some(InputModality::Assembly),
         false,
+        true,
     )
     .unwrap();
 
@@ -509,7 +513,7 @@ fn round_trip_byte_for_byte_kset_v1_u64_and_grk_u128() {
         let want_v1 = fs::read(&v1_orig).unwrap();
 
         let spss = dir.path().join(format!("arch_k{k}.spss"));
-        let arch = archive_from_table(&v1_orig, &spss, "sample", None, false).unwrap();
+        let arch = archive_from_table(&v1_orig, &spss, "sample", None, false, true).unwrap();
         assert_eq!(arch.k, k);
         assert_eq!(arch.n_kmers as usize, values.len());
         assert_eq!(arch.fnv64, kset::digest(&values));
@@ -552,7 +556,7 @@ fn round_trip_byte_for_byte_kset_v1_u64_and_grk_u128() {
         let want_grk = fs::read(&grk_orig).unwrap();
 
         let spss = dir.path().join(format!("arch_k{k}.spss"));
-        let arch = archive_from_table(&grk_orig, &spss, "sample", None, false).unwrap();
+        let arch = archive_from_table(&grk_orig, &spss, "sample", None, false, false).unwrap();
         assert_eq!(arch.k, k);
         assert_eq!(arch.modality, modality);
         assert_eq!(arch.n_kmers as usize, mixed.len());
@@ -623,7 +627,7 @@ fn round_trip_byte_for_byte_kset_v1_u64_and_grk_u128() {
     let gr61 = dir.path().join("pairs61.grk");
     write_gr_kset(&gr61, "sample", 61, InputModality::Reads, &pair_keys).unwrap();
     let sp61 = dir.path().join("pairs61.spss");
-    archive_from_table(&gr61, &sp61, "sample", None, false).unwrap();
+    archive_from_table(&gr61, &sp61, "sample", None, false, false).unwrap();
     let gr61_back = dir.path().join("pairs61_back.grk");
     expand_to_gr(&sp61, &gr61_back).unwrap();
     assert_eq!(
@@ -1335,6 +1339,7 @@ fn cli_archive_extension_non_po_ktab_guard_and_inspect_sketch_parity() {
         "sample",
         None,
         false,
+        false,
     );
     assert!(
         refused.is_err(),
@@ -1348,6 +1353,7 @@ fn cli_archive_extension_non_po_ktab_guard_and_inspect_sketch_parity() {
         "sample",
         None,
         true,
+        false,
     )
     .unwrap();
     assert!(!allowed.counts_dropped);
@@ -1440,4 +1446,685 @@ fn cli_inspect_sketch_zero_and_expand_deferred_parent_dir() {
             "expand CLI must not create parent dir {subdir} on invalid .spss"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Ruling 125 fault-killing and code-fix integration tests:
+//    - S13: extra length byte with valid fnv64 AND valid SHA-256
+//    - S20: separated duplicate k-mer in the same bucket with valid fnv64 & SHA-256
+//    - S24: per-bucket count==2 guard when header lies max_count_observed==1
+//    - S25 + Fix 1: .kset v1 requires --allow-unchecked-kset and validates all keys
+//    - S26: archive rejects disagreeing --k on table inputs
+//    - S29: inspect --sketch clamped to n_kmers without OOM
+//    - Fix 3: CLI archive rejects mixed FASTA/FASTQ in all orders and handles multi-member .gz
+// ---------------------------------------------------------------------------
+
+fn write_raw_kset_v1(path: &Path, k: usize, name: &str, bucket_gaps: &[(usize, Vec<u64>)]) {
+    let mut per_bucket: Vec<Vec<u64>> = vec![Vec::new(); BUCKETS];
+    for (b, gaps) in bucket_gaps {
+        per_bucket[*b].extend_from_slice(gaps);
+    }
+    let mut offsets = vec![0u64; BUCKETS + 1];
+    let mut counts = vec![0u32; BUCKETS];
+    let mut data = Vec::new();
+    let mut n_kmers = 0u64;
+    for b in 0..BUCKETS {
+        offsets[b] = data.len() as u64;
+        counts[b] = per_bucket[b].len() as u32;
+        n_kmers += per_bucket[b].len() as u64;
+        for &g in &per_bucket[b] {
+            put_uleb_test(&mut data, g);
+        }
+    }
+    offsets[BUCKETS] = data.len() as u64;
+
+    let mut raw = Vec::new();
+    raw.extend_from_slice(b"GRMKSET1");
+    raw.push(k as u8);
+    raw.push(BUCKET_BITS as u8);
+    raw.extend_from_slice(&[0u8, 0u8]);
+    raw.extend_from_slice(&n_kmers.to_le_bytes());
+    raw.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    raw.extend_from_slice(name.as_bytes());
+    for o in &offsets {
+        raw.extend_from_slice(&o.to_le_bytes());
+    }
+    for c in &counts {
+        raw.extend_from_slice(&c.to_le_bytes());
+    }
+    raw.extend_from_slice(&data);
+    fs::write(path, raw).unwrap();
+}
+
+#[test]
+fn rehashed_spss_extra_length_byte_with_valid_fnv64_and_sha256_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let space5 = KmerSpace64::new(5);
+    let m_a = space5.mix(space5.canonical("AAAAA").unwrap());
+    let valid_fnv = u64::from_str_radix(&kset::digest(&[m_a]), 16).unwrap();
+
+    // Valid k = 5 archive for AAAAA, valid fnv64, valid zero-padded bases,
+    // valid rehashed SHA-256, but lengths_byte_len = 2 with an extra trailing
+    // byte [0, 0] after the single excess-length byte.
+    let mut bad = Vec::new();
+    bad.extend_from_slice(MAGIC_SPSS1);
+    bad.push(5); // k
+    bad.push(InputModality::Assembly.as_byte());
+    bad.extend_from_slice(&[0, 0]);
+    bad.extend_from_slice(&2u32.to_le_bytes()); // name "ok"
+    bad.extend_from_slice(&1u64.to_le_bytes()); // n_kmers = 1
+    bad.extend_from_slice(&1u64.to_le_bytes()); // n_simplitigs = 1
+    bad.extend_from_slice(&5u64.to_le_bytes()); // total_bases = 5
+    bad.extend_from_slice(&valid_fnv.to_le_bytes()); // matching fnv64!
+    bad.extend_from_slice(&[0u8; 32]); // digest placeholder
+    bad.extend_from_slice(b"ok");
+    bad.extend_from_slice(&2u64.to_le_bytes()); // lengths_byte_len = 2 (1 extra byte)
+    bad.extend_from_slice(&[0u8, 0u8]);
+    bad.extend_from_slice(&[0u8, 0u8]); // 5 'A' bases + 0 padding
+    rehash_spss(&mut bad);
+
+    let p = dir.path().join("extra_len_byte_valid_fnv.spss");
+    fs::write(&p, &bad).unwrap();
+    assert!(read_spss_header(&p).is_ok());
+    assert!(expand_spss_keys::<u64>(&p).is_err());
+    assert!(verify_spss(&p).is_err());
+
+    let exp_out = dir.path().join("should_not_expand.grk");
+    let exp = grm_bin()
+        .args([
+            "kcount",
+            "expand",
+            "--input",
+            p.to_str().unwrap(),
+            "--out",
+            exp_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exp.status.code(), Some(1));
+    assert!(!exp_out.exists());
+
+    let insp = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            p.to_str().unwrap(),
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(insp.status.code(), Some(1));
+}
+
+#[test]
+fn rehashed_spss_separated_same_bucket_duplicate_with_valid_fnv64_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 7usize;
+    let space7 = KmerSpace64::new(k);
+
+    // Find two distinct canonical k = 7 k-mers landing in the SAME bucket b.
+    let mut by_bucket: Vec<Vec<(u64, u64)>> = vec![Vec::new(); BUCKETS];
+    let mut pair = None;
+    for raw in 0u64..(1u64 << (2 * k)) {
+        if raw <= space7.reverse_complement(raw) {
+            let m = space7.mix(raw);
+            let b = m.bucket_of(k, BUCKET_BITS);
+            by_bucket[b].push((raw, m));
+            if by_bucket[b].len() == 2 {
+                pair = Some((by_bucket[b][0], by_bucket[b][1]));
+                break;
+            }
+        }
+    }
+    let ((raw_a, m_a), (raw_b, m_b)) = pair.expect("expected two canonical k=7 keys in one bucket");
+    assert_ne!(raw_a, raw_b);
+    assert_eq!(m_a.bucket_of(k, BUCKET_BITS), m_b.bucket_of(k, BUCKET_BITS));
+
+    // Encode three length-7 simplitigs [raw_a, raw_b, raw_a]:
+    // neither prev_canon nor bucket.last() catches the duplicate raw_a because
+    // raw_b lands in the SAME bucket between the two occurrences of raw_a!
+    let mut sorted_dup = vec![m_a, m_b, m_a];
+    sorted_dup.sort_unstable();
+    let valid_fnv = u64::from_str_radix(&kset::digest(&sorted_dup), 16).unwrap();
+
+    let mut packed = Vec::new();
+    let mut blen = 0usize;
+    for raw in [raw_a, raw_b, raw_a] {
+        for i in (0..k).rev() {
+            let c = ((raw >> (2 * i)) & 3) as u8;
+            let shift = (blen & 3) * 2;
+            if shift == 0 {
+                packed.push(c);
+            } else if let Some(last) = packed.last_mut() {
+                *last |= c << shift;
+            }
+            blen += 1;
+        }
+    }
+    assert_eq!(blen, 21);
+    assert_eq!(packed.len(), 6);
+
+    let mut dup = Vec::new();
+    dup.extend_from_slice(MAGIC_SPSS1);
+    dup.push(k as u8);
+    dup.push(InputModality::Assembly.as_byte());
+    dup.extend_from_slice(&[0, 0]);
+    dup.extend_from_slice(&2u32.to_le_bytes()); // name "ok"
+    dup.extend_from_slice(&3u64.to_le_bytes()); // n_kmers = 3
+    dup.extend_from_slice(&3u64.to_le_bytes()); // n_simplitigs = 3
+    dup.extend_from_slice(&21u64.to_le_bytes()); // total_bases = 3 + 6*3 = 21
+    dup.extend_from_slice(&valid_fnv.to_le_bytes()); // matching fnv64 over multiset!
+    dup.extend_from_slice(&[0u8; 32]); // digest placeholder
+    dup.extend_from_slice(b"ok");
+    dup.extend_from_slice(&3u64.to_le_bytes()); // lengths_byte_len = 3
+    dup.extend_from_slice(&[0u8, 0u8, 0u8]); // three length-7 simplitigs
+    dup.extend_from_slice(&packed);
+    rehash_spss(&mut dup);
+
+    let p = dir.path().join("separated_bucket_dup.spss");
+    fs::write(&p, &dup).unwrap();
+    assert!(read_spss_header(&p).is_ok());
+
+    let err = expand_spss_keys::<u64>(&p).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("duplicate k-mer"),
+        "expected duplicate k-mer error, got: {err:#}"
+    );
+    assert!(verify_spss(&p).is_err());
+
+    let exp_out = dir.path().join("dup_out.grk");
+    let exp = grm_bin()
+        .args([
+            "kcount",
+            "expand",
+            "--input",
+            p.to_str().unwrap(),
+            "--out",
+            exp_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exp.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&exp.stderr).contains("duplicate k-mer"));
+    assert!(!exp_out.exists());
+
+    let insp = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            p.to_str().unwrap(),
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(insp.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&insp.stderr).contains("duplicate k-mer"));
+}
+
+#[test]
+fn archive_bucket_count_guard_catches_count_two_with_lying_header_max_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(125_024);
+
+    // Helper: patch GRMKTB1 header max_count_observed ([20..24]) to 1 and rehash
+    // the 32-byte SHA-256 digest slot ([48..80]) over [..48] || [80..].
+    let lie_max_count_to_one = |path: &Path| {
+        let mut raw = fs::read(path).unwrap();
+        raw[20..24].copy_from_slice(&1u32.to_le_bytes());
+        let mut sha = Sha256Context::new(&SHA256);
+        sha.update(&raw[..48]);
+        sha.update(&raw[80..]);
+        raw[48..80].copy_from_slice(sha.finish().as_ref());
+        fs::write(path, raw).unwrap();
+        let r = KtabReader::open(path).unwrap();
+        assert!(!r.presence_only);
+        assert_eq!(r.max_count_observed, 1);
+    };
+
+    // 1) u64 path (k = 31): craft a non-presence-only .ktab whose header claims
+    //    max_count_observed = 1, while actual bucket counts contain 1 and 2.
+    let seq31 = rand_dna(&mut rng, 120);
+    let space31 = KmerSpace64::new(31);
+    let mut keys31 = Vec::new();
+    space31.for_each_canonical(&seq31, |x| keys31.push(space31.mix(x)));
+    keys31.sort_unstable();
+    keys31.dedup();
+    keys31.truncate(12);
+    let entries31: Vec<(u64, u32)> = keys31
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| (k, if i % 2 == 1 { 2 } else { 1 }))
+        .collect();
+    let lying31 = dir.path().join("lying_max1_k31.ktab");
+    write_ktab(
+        &lying31,
+        "sample",
+        31,
+        InputModality::Reads,
+        1,
+        0,
+        &entries31,
+    )
+    .unwrap();
+    lie_max_count_to_one(&lying31);
+
+    // Without --drop-counts: CLI and library must refuse.
+    let refused31 = dir.path().join("refused31.spss");
+    let out_no = grm_bin()
+        .args([
+            "kcount",
+            "archive",
+            "--input",
+            lying31.to_str().unwrap(),
+            "--out",
+            refused31.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_no.status.success());
+    assert!(String::from_utf8_lossy(&out_no.stderr).contains("--drop-counts"));
+    assert!(!refused31.exists());
+    assert!(archive_from_table(&lying31, &refused31, "sample", None, false, false).is_err());
+
+    // With --drop-counts: CLI and library must succeed AND report counts_dropped = true
+    // (proving the per-bucket `c > 1` check caught count 2 despite header max_count_observed == 1).
+    let ok31 = dir.path().join("dropped31.spss");
+    let out_yes = grm_bin()
+        .args([
+            "kcount",
+            "archive",
+            "--input",
+            lying31.to_str().unwrap(),
+            "--out",
+            ok31.to_str().unwrap(),
+            "--drop-counts",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_yes.status.success(),
+        "archive --drop-counts failed: {}",
+        String::from_utf8_lossy(&out_yes.stderr)
+    );
+    let j31: serde_json::Value = serde_json::from_slice(&out_yes.stdout).unwrap();
+    assert_eq!(
+        j31["counts_dropped"], true,
+        "bucket guard must detect count 2 even when header max_count_observed == 1"
+    );
+
+    // 2) u128 path (k = 61): same check on wide keys.
+    let seq61 = rand_dna(&mut rng, 150);
+    let space61 = KmerSpace128::new(61);
+    let mut keys61 = Vec::new();
+    space61.for_each_canonical(&seq61, |x| keys61.push(space61.mix(x)));
+    keys61.sort_unstable();
+    keys61.dedup();
+    keys61.truncate(12);
+    let entries61: Vec<(u128, u32)> = keys61
+        .iter()
+        .enumerate()
+        .map(|(i, &k)| (k, if i % 2 == 1 { 2 } else { 1 }))
+        .collect();
+    let lying61 = dir.path().join("lying_max1_k61.ktab");
+    write_ktab(
+        &lying61,
+        "sample",
+        61,
+        InputModality::Reads,
+        1,
+        0,
+        &entries61,
+    )
+    .unwrap();
+    lie_max_count_to_one(&lying61);
+
+    let ok61 = dir.path().join("dropped61.spss");
+    let sum61 = archive_from_table(&lying61, &ok61, "sample", None, true, false).unwrap();
+    assert!(
+        sum61.counts_dropped,
+        "u128 bucket guard must detect count 2 even when header max_count_observed == 1"
+    );
+}
+
+#[test]
+fn cli_archive_unchecked_kset_v1_flag_validation_and_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21usize;
+    let space = KmerSpace::new(k);
+    let mut rng = ChaCha8Rng::seed_from_u64(125_025);
+    let seq = rand_dna(&mut rng, 1_500);
+    let fna = dir.path().join("v1_src.fna");
+    fs::write(&fna, [b">c1\n".as_slice(), &seq, b"\n"].concat()).unwrap();
+
+    let (values, _) = kset::count_file(&fna, &space, 1).unwrap();
+    let v1_path = dir.path().join("valid_v1.kset");
+    kset::write(&v1_path, DEFAULT_SAMPLE_NAME, &space, &values).unwrap();
+    let want_v1_bytes = fs::read(&v1_path).unwrap();
+
+    // 1) Refused WITHOUT --allow-unchecked-kset (CLI, archive_auto, archive_from_table).
+    let refused = dir.path().join("v1_refused.spss");
+    let out_no = grm_bin()
+        .args([
+            "kcount",
+            "archive",
+            "--input",
+            v1_path.to_str().unwrap(),
+            "--out",
+            refused.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_no.status.code(), Some(1));
+    let stderr_no = String::from_utf8_lossy(&out_no.stderr);
+    assert!(
+        stderr_no.contains("--allow-unchecked-kset") && stderr_no.contains("checksum"),
+        "expected unchecked kset refusal error, got: {stderr_no}"
+    );
+    assert!(!refused.exists());
+    assert!(archive_auto(&v1_path, &refused, None, "sample", None, false, false).is_err());
+    assert!(archive_from_table(&v1_path, &refused, "sample", None, false, false).is_err());
+
+    // 2) Accepted WITH --allow-unchecked-kset via CLI (also kills S25: .kset v1 taken as table)
+    //    and expands back byte-for-byte to the original .kset v1.
+    let ok_spss = dir.path().join("v1_ok.spss");
+    let out_yes = grm_bin()
+        .args([
+            "kcount",
+            "archive",
+            "--input",
+            v1_path.to_str().unwrap(),
+            "--out",
+            ok_spss.to_str().unwrap(),
+            "--allow-unchecked-kset",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_yes.status.success(),
+        "archive --allow-unchecked-kset failed: {}",
+        String::from_utf8_lossy(&out_yes.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out_yes.stdout).unwrap();
+    assert_eq!(j["k"], k);
+    assert_eq!(j["n_kmers"], values.len() as u64);
+    assert_eq!(j["fnv64"], kset::digest(&values));
+
+    let rebuilt = dir.path().join("v1_rebuilt.kset");
+    let exp = grm_bin()
+        .args([
+            "kcount",
+            "expand",
+            "--input",
+            ok_spss.to_str().unwrap(),
+            "--out",
+            rebuilt.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(exp.status.success());
+    assert_eq!(fs::read(&rebuilt).unwrap(), want_v1_bytes);
+
+    // 3) Damaged .kset v1 files MUST be rejected even WITH --allow-unchecked-kset:
+    //    (a) non-canonical key, (b) >= 4^k key, (c) wrong-bucket key, (d) unsorted/duplicate key.
+    let space21 = KmerSpace64::new(k);
+
+    let nc_mixed = space21.mix(space21.mask()); // T...T is non-canonical
+    let nc_b = nc_mixed.bucket_of(k, BUCKET_BITS);
+    let nc_gap = nc_mixed - u64::bucket_floor(nc_b, k, BUCKET_BITS);
+    let bad_nc = dir.path().join("bad_noncanon.kset");
+    write_raw_kset_v1(&bad_nc, k, "sample", &[(nc_b, vec![nc_gap])]);
+
+    let bucket_span = 1u64 << (2 * k as u32 - BUCKET_BITS);
+    let bad_oob = dir.path().join("bad_oob.kset");
+    write_raw_kset_v1(&bad_oob, k, "sample", &[(BUCKETS - 1, vec![bucket_span])]);
+
+    let bad_bucket = dir.path().join("bad_wrong_bucket.kset");
+    write_raw_kset_v1(&bad_bucket, k, "sample", &[(0, vec![bucket_span])]);
+
+    let c0_mixed = space21.mix(0); // A...A is canonical
+    let c0_b = c0_mixed.bucket_of(k, BUCKET_BITS);
+    let c0_gap = c0_mixed - u64::bucket_floor(c0_b, k, BUCKET_BITS);
+    let bad_unsorted = dir.path().join("bad_unsorted.kset");
+    write_raw_kset_v1(&bad_unsorted, k, "sample", &[(c0_b, vec![c0_gap, 0])]);
+
+    for (label, bad_path, expect_substr) in [
+        ("non_canonical", &bad_nc, Some("non-canonical")),
+        ("oob_ge_4k", &bad_oob, None),
+        ("wrong_bucket", &bad_bucket, None),
+        ("unsorted_dup", &bad_unsorted, None),
+    ] {
+        let out_spss = dir.path().join(format!("{label}.spss"));
+        let res = grm_bin()
+            .args([
+                "kcount",
+                "archive",
+                "--input",
+                bad_path.to_str().unwrap(),
+                "--out",
+                out_spss.to_str().unwrap(),
+                "--allow-unchecked-kset",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(1),
+            "damaged .kset v1 ({label}) must fail even with --allow-unchecked-kset"
+        );
+        if let Some(sub) = expect_substr {
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains(sub),
+                "{label}: expected {sub:?} in stderr, got: {stderr}"
+            );
+        }
+        assert!(!out_spss.exists());
+        assert!(archive_from_table(bad_path, &out_spss, "sample", None, false, true).is_err());
+    }
+}
+
+#[test]
+fn cli_archive_rejects_disagreeing_k_on_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let space31 = KmerSpace::new(31);
+    let mut rng = ChaCha8Rng::seed_from_u64(125_026);
+    let seq = rand_dna(&mut rng, 500);
+    let fna = dir.path().join("k31.fna");
+    fs::write(&fna, [b">c1\n".as_slice(), &seq, b"\n"].concat()).unwrap();
+    let (values, _) = kset::count_file(&fna, &space31, 1).unwrap();
+
+    let grk31 = dir.path().join("table31.grk");
+    write_gr_kset(&grk31, "sample", 31, InputModality::Assembly, &values).unwrap();
+
+    let out_spss = dir.path().join("mismatch_k.spss");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "archive",
+            "--input",
+            grk31.to_str().unwrap(),
+            "--out",
+            out_spss.to_str().unwrap(),
+            "--k",
+            "21",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        res.status.code(),
+        Some(1),
+        "archive --k 21 on k=31 table must exit 1"
+    );
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    assert!(
+        stderr.contains("disagrees"),
+        "expected disagreeing --k message, got: {stderr}"
+    );
+    assert!(!out_spss.exists());
+    assert!(archive_auto(&grk31, &out_spss, Some(21), "sample", None, false, false).is_err());
+}
+
+#[test]
+fn inspect_spss_huge_sketch_clamped_to_n_kmers_without_oom() {
+    let dir = tempfile::tempdir().unwrap();
+    let space5 = KmerSpace64::new(5);
+    let mut mixed = vec![
+        space5.mix(space5.canonical("AAAAA").unwrap()),
+        space5.mix(space5.canonical("CCCCC").unwrap()),
+    ];
+    mixed.sort_unstable();
+
+    let tiny = dir.path().join("tiny_sketch.spss");
+    write_spss_from_mixed(&tiny, "sample", 5, InputModality::Assembly, &mixed).unwrap();
+
+    // Library path: usize::MAX / 8 overflows capacity if unclamped by n_kmers.
+    let res = verify_spss_with_digests(&tiny, Some(usize::MAX / 8)).unwrap();
+    assert_eq!(res.sketch_hex.as_ref().map(Vec::len), Some(2));
+
+    // CLI path: 10^18 overflows Vec<String>::try_reserve_exact if unclamped.
+    let out = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            tiny.to_str().unwrap(),
+            "--sketch",
+            "1000000000000000000",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "inspect --sketch 1e18 on tiny .spss failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["verified"], false);
+    assert_eq!(j["n_kmers"], 2);
+    assert_eq!(j["sketch_hex"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn cli_archive_rejects_mixed_fasta_fastq_in_all_orders() {
+    let dir = tempfile::tempdir().unwrap();
+    let seq = [
+        b"ACGT".as_slice(),
+        b"CCGG",
+        b"TTAA",
+        b"GGCC",
+        b"ACGT",
+        b"TGCA",
+        b"AACC",
+        b"GGTT",
+        b"CCAA",
+    ]
+    .concat();
+    let qual = vec![b'I'; seq.len()];
+
+    let mixed_files = [
+        (
+            "cli_fa_then_fq.seq",
+            [
+                b">c1\n".as_slice(),
+                &seq,
+                b"\n@r1\n",
+                &seq,
+                b"\n+\n",
+                &qual,
+                b"\n",
+            ]
+            .concat(),
+        ),
+        (
+            "cli_empty_fa_then_fq.seq",
+            [b">empty\n@r1\n".as_slice(), &seq, b"\n+\n", &qual, b"\n"].concat(),
+        ),
+        (
+            "cli_fq_then_fa.seq",
+            [
+                b"@r1\n".as_slice(),
+                &seq,
+                b"\n+\n",
+                &qual,
+                b"\n>c1\n",
+                &seq,
+                b"\n",
+            ]
+            .concat(),
+        ),
+    ];
+
+    for (name, bytes) in &mixed_files {
+        let src = dir.path().join(name);
+        fs::write(&src, bytes).unwrap();
+        for k_arg in ["5", "33"] {
+            let dst = dir.path().join(format!("{name}_k{k_arg}.spss"));
+            let res = grm_bin()
+                .args([
+                    "kcount",
+                    "archive",
+                    "--input",
+                    src.to_str().unwrap(),
+                    "--out",
+                    dst.to_str().unwrap(),
+                    "--k",
+                    k_arg,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "archive CLI must reject mixed file {name} at k={k_arg}"
+            );
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains("mixed FASTA and FASTQ"),
+                "{name} k={k_arg}: unexpected stderr {stderr}"
+            );
+            assert!(!dst.exists());
+        }
+    }
+
+    // Positive sanity via CLI: plain FASTQ and multi-member .gz FASTQ succeed.
+    let m1 = [b"@r1\n".as_slice(), &seq, b"\n+\n", &qual, b"\n"].concat();
+    let m2 = [b"@r2\n".as_slice(), &seq, b"\n+\n", &qual, b"\n"].concat();
+    let fq_plain = dir.path().join("cli_valid.fq");
+    fs::write(&fq_plain, [m1.as_slice(), m2.as_slice()].concat()).unwrap();
+
+    let mut mgz_bytes = Vec::new();
+    for member in [&m1, &m2] {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
+        enc.write_all(member).unwrap();
+        mgz_bytes.extend_from_slice(&enc.finish().unwrap());
+    }
+    let fq_mgz = dir.path().join("cli_valid_multi.fq.gz");
+    fs::write(&fq_mgz, &mgz_bytes).unwrap();
+
+    let out_plain = dir.path().join("cli_fq_plain.spss");
+    let out_mgz = dir.path().join("cli_fq_mgz.spss");
+    for (src, dst) in [(&fq_plain, &out_plain), (&fq_mgz, &out_mgz)] {
+        let res = grm_bin()
+            .args([
+                "kcount",
+                "archive",
+                "--input",
+                src.to_str().unwrap(),
+                "--out",
+                dst.to_str().unwrap(),
+                "--k",
+                "31",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            res.status.success(),
+            "archive CLI failed on valid {}: {}",
+            src.display(),
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    assert_eq!(fs::read(&out_plain).unwrap(), fs::read(&out_mgz).unwrap());
 }
