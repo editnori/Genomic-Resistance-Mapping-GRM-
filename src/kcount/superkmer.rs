@@ -51,7 +51,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{BufRead, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufWriter, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
@@ -301,6 +301,42 @@ fn parse_spill_dir_pid(name: &str) -> Option<u32> {
 }
 
 /// Removes stale `grm-kcount-<old_pid>-<nonce>` spill folders in `parent`
+/// owned by `my_uid` whose `<old_pid>` is no longer alive, leaving any live
+/// process's or other user's spill folders untouched.
+#[cfg(target_os = "linux")]
+fn cleanup_stale_spill_dirs_for_uid(parent: &Path, my_uid: u32) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = fs::read_dir(parent) else {
+        return 0;
+    };
+    let my_pid = std::process::id();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(pid) = parse_spill_dir_pid(&name) else {
+            continue;
+        };
+        if pid == my_pid || !is_pid_dead(pid) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.uid() == my_uid
+            && meta.file_type().is_dir()
+            && !meta.file_type().is_symlink()
+            && fs::remove_dir_all(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Removes stale `grm-kcount-<old_pid>-<nonce>` spill folders in `parent`
 /// owned by the current user whose `<old_pid>` is no longer alive, leaving any
 /// live process's or other user's spill folders untouched.
 pub fn cleanup_stale_spill_dirs(parent: &Path) -> usize {
@@ -315,36 +351,30 @@ pub fn cleanup_stale_spill_dirs(parent: &Path) -> usize {
         let Ok(self_meta) = fs::metadata("/proc/self") else {
             return 0;
         };
-        let my_uid = self_meta.uid();
-        let Ok(entries) = fs::read_dir(parent) else {
-            return 0;
-        };
-        let my_pid = std::process::id();
-        let mut removed = 0usize;
-        for entry in entries.flatten() {
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            let Some(pid) = parse_spill_dir_pid(&name) else {
-                continue;
-            };
-            if pid == my_pid || !is_pid_dead(pid) {
-                continue;
-            }
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.uid() == my_uid
-                && meta.file_type().is_dir()
-                && !meta.file_type().is_symlink()
-                && fs::remove_dir_all(&path).is_ok()
-            {
-                removed += 1;
+        cleanup_stale_spill_dirs_for_uid(parent, self_meta.uid())
+    }
+}
+
+/// Allocates a private (`0o700`) temporary spill directory
+/// `grm-kcount-<pid>-<nonce>` under `parent`.
+fn create_spill_dir(parent: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(parent)
+        .with_context(|| format!("create spill parent {}", parent.display()))?;
+    let pid = std::process::id();
+    let mut dir_builder = DirBuilder::new();
+    dir_builder.mode(0o700);
+    for _ in 0..4096 {
+        let n = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir_path = parent.join(format!("grm-kcount-{pid}-{n}"));
+        match dir_builder.create(&dir_path) {
+            Ok(()) => return Ok(dir_path),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("create spill dir {}", dir_path.display()));
             }
         }
-        removed
     }
+    bail!("could not allocate unique spill directory")
 }
 
 /// Allocates a private (`0o700` dir / `0o600` file) temporary spill file
@@ -357,44 +387,26 @@ pub fn cleanup_stale_spill_dirs(parent: &Path) -> usize {
 /// installing custom signal handlers.
 fn create_anonymous_spill_file(base: Option<&Path>, label: &str) -> Result<File> {
     let parent = base.map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    fs::create_dir_all(&parent)
-        .with_context(|| format!("create spill parent {}", parent.display()))?;
-    let pid = std::process::id();
-    let mut dir_builder = DirBuilder::new();
-    dir_builder.mode(0o700);
-    for _ in 0..4096 {
-        let n = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir_path = parent.join(format!("grm-kcount-{pid}-{n}"));
-        match dir_builder.create(&dir_path) {
-            Ok(()) => {
-                let file_path = dir_path.join(format!("{label}.tmp"));
-                let open_res = OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .mode(0o600)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(&file_path);
-                match open_res {
-                    Ok(file) => {
-                        let _ = fs::remove_file(&file_path);
-                        let _ = fs::remove_dir(&dir_path);
-                        return Ok(file);
-                    }
-                    Err(e) => {
-                        let _ = fs::remove_dir_all(&dir_path);
-                        return Err(e)
-                            .with_context(|| format!("create spill file {}", file_path.display()));
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(e).with_context(|| format!("create spill dir {}", dir_path.display()));
-            }
+    let dir_path = create_spill_dir(&parent)?;
+    let file_path = dir_path.join(format!("{label}.tmp"));
+    let open_res = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&file_path);
+    match open_res {
+        Ok(file) => {
+            let _ = fs::remove_file(&file_path);
+            let _ = fs::remove_dir(&dir_path);
+            Ok(file)
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&dir_path);
+            Err(e).with_context(|| format!("create spill file {}", file_path.display()))
         }
     }
-    bail!("could not allocate unique anonymous spill file")
 }
 
 // ---------------------------------------------------------------------------
@@ -2257,9 +2269,23 @@ fn record_counted_kmer<K: KmerKey>(
 // Stage 3: Streaming verified .grk and .ktab writers (O(1) bucket RAM)
 // ---------------------------------------------------------------------------
 
-fn hash_file_excluding_slot(path: &Path, slot_start: usize, slot_end: usize) -> Result<[u8; 32]> {
-    let mut file =
-        File::open(path).with_context(|| format!("reopen {} for SHA-256", path.display()))?;
+/// Creates a fresh `.part` temporary opened read-write with `O_NOFOLLOW`,
+/// matching `confine::create_part` while letting the writer stream-hash the
+/// already-open descriptor without reopening by path.
+fn create_rw_part(part: &Path) -> Result<File> {
+    if confine::regular_or_absent(part)? {
+        fs::remove_file(part).with_context(|| format!("remove {}", part.display()))?;
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(part)
+        .with_context(|| format!("create {}", part.display()))
+}
+
+fn hash_file_excluding_slot(file: &File, slot_start: usize, slot_end: usize) -> Result<[u8; 32]> {
     let file_len = file.metadata()?.len();
     ensure!(
         slot_start <= slot_end && (slot_end as u64) <= file_len,
@@ -2272,16 +2298,15 @@ fn hash_file_excluding_slot(path: &Path, slot_start: usize, slot_end: usize) -> 
     let prefix_end = slot_start as u64;
     while pos < prefix_end {
         let take = (prefix_end - pos).min(buf.len() as u64) as usize;
-        file.read_exact(&mut buf[..take])?;
+        file.read_exact_at(&mut buf[..take], pos)?;
         sha.update(&buf[..take]);
         pos += take as u64;
     }
 
-    file.seek(SeekFrom::Start(slot_end as u64))?;
     pos = slot_end as u64;
     while pos < file_len {
         let take = (file_len - pos).min(buf.len() as u64) as usize;
-        file.read_exact(&mut buf[..take])?;
+        file.read_exact_at(&mut buf[..take], pos)?;
         sha.update(&buf[..take]);
         pos += take as u64;
     }
@@ -2316,7 +2341,7 @@ impl StreamingGrkWriter {
         }
         confine::regular_or_absent(path)?;
         let part = confine::suffixed(path, ".part");
-        let file = confine::create_part(&part)?;
+        let file = create_rw_part(&part)?;
         let mut writer = BufWriter::with_capacity(128 * 1024, file);
         let table_len = ((BUCKETS + 1) as u64)
             .checked_mul(8)
@@ -2387,7 +2412,7 @@ impl StreamingGrkWriter {
         }
         w.flush()?;
 
-        let digest = hash_file_excluding_slot(&self.part, GRK_DIGEST_START, GRK_DIGEST_END)?;
+        let digest = hash_file_excluding_slot(w.get_ref(), GRK_DIGEST_START, GRK_DIGEST_END)?;
         w.seek(SeekFrom::Start(GRK_DIGEST_START as u64))?;
         w.write_all(&digest)?;
         w.flush()?;
@@ -2451,7 +2476,7 @@ impl StreamingKtabWriter {
         }
         confine::regular_or_absent(path)?;
         let part = confine::suffixed(path, ".part");
-        let file = confine::create_part(&part)?;
+        let file = create_rw_part(&part)?;
         let mut writer = BufWriter::with_capacity(128 * 1024, file);
         let table_len = ((BUCKETS + 1) as u64)
             .checked_mul(16)
@@ -2599,7 +2624,7 @@ impl StreamingKtabWriter {
         }
         w.flush()?;
 
-        let digest = hash_file_excluding_slot(&self.part, KTAB_DIGEST_START, KTAB_DIGEST_END)?;
+        let digest = hash_file_excluding_slot(w.get_ref(), KTAB_DIGEST_START, KTAB_DIGEST_END)?;
         w.seek(SeekFrom::Start(KTAB_DIGEST_START as u64))?;
         w.write_all(&digest)?;
         w.flush()?;
@@ -2643,7 +2668,7 @@ impl<K: KmerKey> CompactKmerIndex<K> {
         let k: usize;
 
         if is_grk {
-            let reader = GrKsetReader::open(path)?;
+            let reader = GrKsetReader::open_verified(path)?;
             k = reader.k;
             let n = usize::try_from(reader.n_kmers).context("n_kmers exceeds addressable RAM")?;
             keys.try_reserve_exact(n)
@@ -2652,8 +2677,11 @@ impl<K: KmerKey> CompactKmerIndex<K> {
             for b in 0..BUCKETS {
                 reader.read_bucket(b, &mut buf, &mut keys)?;
             }
+            #[cfg(test)]
+            run_after_index_decode_hook(path);
+            reader.verify_digest_slot_and_len()?;
         } else {
-            let reader = KtabReader::open(path)?;
+            let reader = KtabReader::open_verified(path)?;
             k = reader.k;
             let n = usize::try_from(reader.n_kmers).context("n_kmers exceeds addressable RAM")?;
             keys.try_reserve_exact(n)
@@ -2671,7 +2699,22 @@ impl<K: KmerKey> CompactKmerIndex<K> {
                 for b in 0..BUCKETS {
                     reader.read_bucket(b, &mut kbuf, &mut cbuf, &mut keys, &mut counts)?;
                 }
+                let observed_max = counts.iter().copied().max().unwrap_or(0);
+                ensure!(
+                    observed_max == reader.max_count_observed,
+                    "ktab header max_count_observed ({}) != decoded max ({observed_max})",
+                    reader.max_count_observed
+                );
+                let at_cap = counts.iter().filter(|&&c| c == MAX_COUNT).count() as u64;
+                ensure!(
+                    reader.saturated_counts <= at_cap,
+                    "ktab header saturated_counts ({}) exceeds decoded counts at u32::MAX ({at_cap})",
+                    reader.saturated_counts
+                );
             }
+            #[cfg(test)]
+            run_after_index_decode_hook(path);
+            reader.verify_digest_slot_and_len()?;
         }
 
         let sub_bits: u32 = if 2 * (k as u32) >= 18 {
@@ -2934,7 +2977,7 @@ fn write_profiles_indexed_streaming<K: KmerKey>(
     let n_threads = effective_workers(max_memory_mb);
     let chunk_target_bytes = (budget_bytes / 16).clamp(512 * 1024, 4 * 1024 * 1024);
 
-    let file = confine::create_part(&part)?;
+    let file = create_rw_part(&part)?;
     let mut writer = BufWriter::with_capacity(128 * 1024, file);
     let result = (|| -> Result<()> {
         writer.write_all(&[0u8; PROF_HEADER_LEN])?;
@@ -3020,11 +3063,12 @@ fn write_profiles_indexed_streaming<K: KmerKey>(
             }
         }
 
-        let prof_saturated = if table_is_grk || total_sequences == 0 {
-            0
-        } else {
-            saturated_counts
-        };
+        let prof_saturated =
+            if table_is_grk || total_sequences == 0 || max_count_observed < MAX_COUNT {
+                0
+            } else {
+                saturated_counts
+            };
         let flags: u8 = if prof_saturated > 0 {
             FLAG_PROF_SATURATED_COUNTS
         } else {
@@ -3047,7 +3091,8 @@ fn write_profiles_indexed_streaming<K: KmerKey>(
         writer.write_all(&prefix)?;
         writer.flush()?;
 
-        let digest = hash_file_excluding_slot(&part, PROF_DIGEST_START, PROF_DIGEST_END)?;
+        let digest =
+            hash_file_excluding_slot(writer.get_ref(), PROF_DIGEST_START, PROF_DIGEST_END)?;
         writer.seek(SeekFrom::Start(PROF_DIGEST_START as u64))?;
         writer.write_all(&digest)?;
         writer.flush()?;
@@ -3770,6 +3815,44 @@ fn finalize_qc(
 }
 
 #[cfg(test)]
+type IndexDecodeHookFn = Box<dyn FnMut(&Path)>;
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_INDEX_DECODE_HOOK: std::cell::RefCell<Option<IndexDecodeHookFn>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn run_after_index_decode_hook(path: &Path) {
+    AFTER_INDEX_DECODE_HOOK.with(|slot| {
+        if let Some(f) = slot.borrow_mut().as_mut() {
+            f(path);
+        }
+    });
+}
+
+#[cfg(test)]
+struct IndexDecodeHookGuard;
+
+#[cfg(test)]
+impl Drop for IndexDecodeHookGuard {
+    fn drop(&mut self) {
+        AFTER_INDEX_DECODE_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn set_after_index_decode_hook<F: FnMut(&Path) + 'static>(hook: F) -> IndexDecodeHookGuard {
+    AFTER_INDEX_DECODE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    IndexDecodeHookGuard
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::kcount::format::{
@@ -4217,5 +4300,227 @@ mod tests {
                 (2, "empty".to_string(), String::new()),
             ]
         );
+    }
+
+    #[test]
+    fn compact_kmer_index_rejects_corrupt_and_post_decode_mutated_tables() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = tempfile::tempdir().unwrap();
+        let k = 11usize;
+        let space = KmerSpace64::new(k);
+        let k1 = space.mix(space.canonical("ACGTACGTACG").unwrap());
+        let k2 = space.mix(space.canonical("CCGGTTAAGGC").unwrap());
+        let mut keys = vec![k1, k2];
+        keys.sort_unstable();
+        let counted: Vec<(u64, u32)> = vec![(keys[0], 3), (keys[1], 7)];
+        let presence: Vec<(u64, u32)> = vec![(keys[0], 1), (keys[1], 1)];
+
+        let grk_path = dir.path().join("idx.grk");
+        write_gr_kset(&grk_path, "sample", k, InputModality::Assembly, &keys).unwrap();
+        let ktab_path = dir.path().join("idx.ktab");
+        write_ktab(
+            &ktab_path,
+            "sample",
+            k,
+            InputModality::Reads,
+            1,
+            0,
+            &counted,
+        )
+        .unwrap();
+        let ktab_pres_path = dir.path().join("idx_pres.ktab");
+        write_ktab(
+            &ktab_pres_path,
+            "sample",
+            k,
+            InputModality::Assembly,
+            1,
+            0,
+            &presence,
+        )
+        .unwrap();
+
+        let cases: &[(&str, &Path, bool, usize)] = &[
+            ("grk", &grk_path, true, GRK_DIGEST_START),
+            ("ktab_counted", &ktab_path, false, KTAB_DIGEST_START),
+            ("ktab_presence", &ktab_pres_path, false, KTAB_DIGEST_START),
+        ];
+
+        for &(label, orig, is_grk, slot_start) in cases {
+            // 1) Intact file loads cleanly and runs the post-decode hook.
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_hook = Arc::clone(&ran);
+            let idx = {
+                let _guard = set_after_index_decode_hook(move |_| {
+                    ran_hook.store(true, Ordering::SeqCst);
+                });
+                CompactKmerIndex::<u64>::load_from_table(orig, is_grk).unwrap()
+            };
+            assert!(ran.load(Ordering::SeqCst), "{label}: hook did not run");
+            assert_eq!(idx.keys, keys);
+
+            // 2) Pre-open digest corruption is rejected on open_verified.
+            let pre_bad = dir.path().join(format!("{label}_pre_bad"));
+            let mut bytes = fs::read(orig).unwrap();
+            bytes[slot_start] ^= 0x01;
+            fs::write(&pre_bad, &bytes).unwrap();
+            let err = CompactKmerIndex::<u64>::load_from_table(&pre_bad, is_grk)
+                .err()
+                .expect("corrupted table must fail");
+            assert!(
+                format!("{err:#}").contains("SHA-256 integrity check failed"),
+                "{label}: unexpected pre-open error {err:#}"
+            );
+
+            // 3) Post-decode digest-slot mutation is rejected by verify_digest_slot_and_len.
+            let slot_mut = dir.path().join(format!("{label}_slot_mut"));
+            fs::copy(orig, &slot_mut).unwrap();
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_hook = Arc::clone(&ran);
+            let err = {
+                let _guard = set_after_index_decode_hook(move |p| {
+                    if !ran_hook.swap(true, Ordering::SeqCst) {
+                        let f = OpenOptions::new().read(true).write(true).open(p).unwrap();
+                        let mut b = [0u8; 1];
+                        f.read_exact_at(&mut b, (slot_start + 7) as u64).unwrap();
+                        b[0] ^= 0x80;
+                        f.write_all_at(&b, (slot_start + 7) as u64).unwrap();
+                    }
+                });
+                CompactKmerIndex::<u64>::load_from_table(&slot_mut, is_grk)
+                    .err()
+                    .expect("post-decode digest slot mutation must fail")
+            };
+            assert!(ran.load(Ordering::SeqCst), "{label}: slot hook did not run");
+            assert!(
+                format!("{err:#}").contains("digest slot changed"),
+                "{label}: unexpected post-decode slot error {err:#}"
+            );
+
+            // 4) Post-decode trailing-byte append is rejected by verify_digest_slot_and_len.
+            let len_mut = dir.path().join(format!("{label}_len_mut"));
+            fs::copy(orig, &len_mut).unwrap();
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_hook = Arc::clone(&ran);
+            let err = {
+                let _guard = set_after_index_decode_hook(move |p| {
+                    if !ran_hook.swap(true, Ordering::SeqCst) {
+                        let mut f = OpenOptions::new().append(true).open(p).unwrap();
+                        f.write_all(b"X").unwrap();
+                    }
+                });
+                CompactKmerIndex::<u64>::load_from_table(&len_mut, is_grk)
+                    .err()
+                    .expect("post-decode length growth must fail")
+            };
+            assert!(ran.load(Ordering::SeqCst), "{label}: len hook did not run");
+            assert!(
+                format!("{err:#}").contains("file length changed"),
+                "{label}: unexpected post-decode length error {err:#}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_spill_cleanup_skips_other_uid_dirs() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let spill_root = dir.path().join("spills");
+        fs::create_dir(&spill_root).unwrap();
+
+        let my_uid = fs::metadata("/proc/self").unwrap().uid();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = child.id();
+        let _ = child.wait().unwrap();
+
+        let dead_dir = spill_root.join(format!("grm-kcount-{dead_pid}-0"));
+        fs::create_dir(&dead_dir).unwrap();
+
+        // Calling cleanup as a different UID must NOT remove our dead-PID directory.
+        let removed_other = cleanup_stale_spill_dirs_for_uid(&spill_root, my_uid.wrapping_add(1));
+        assert_eq!(removed_other, 0);
+        assert!(dead_dir.exists());
+
+        // Calling cleanup as the owning UID removes the dead-PID directory.
+        let removed_same = cleanup_stale_spill_dirs_for_uid(&spill_root, my_uid);
+        assert_eq!(removed_same, 1);
+        assert!(!dead_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_spill_dir_enforces_private_0700_mode() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let spill_dir = create_spill_dir(dir.path()).unwrap();
+        let mode = fs::symlink_metadata(&spill_dir).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o700, "spill dir mode was {mode:#o}, expected 0o700");
+        fs::remove_dir(&spill_dir).unwrap();
+    }
+
+    #[test]
+    fn effective_workers_scales_with_memory_budget() {
+        assert_eq!(effective_workers(1), 1);
+        assert_eq!(effective_workers(64), 1);
+        assert_eq!(effective_workers(96), 1);
+        let threads = rayon::current_num_threads().max(1);
+        assert_eq!(effective_workers(97), threads.min(2));
+        assert_eq!(effective_workers(192), threads.min(2));
+        assert_eq!(effective_workers(193), threads.min(4));
+        assert_eq!(effective_workers(384), threads.min(4));
+        assert_eq!(effective_workers(385), threads);
+        assert_eq!(effective_workers(512), threads);
+        assert!(effective_workers(97) <= 2);
+        assert!(effective_workers(192) <= 2);
+        assert!(effective_workers(193) <= 4);
+        assert!(effective_workers(384) <= 4);
+    }
+
+    #[test]
+    fn profile_writer_clears_saturated_counts_when_max_below_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = 11usize;
+        let space = KmerSpace64::new(k);
+        let kmer_str = "ACGTACGTACG";
+        let key = space.mix(space.canonical(kmer_str).unwrap());
+        let ktab_path = dir.path().join("unsat.ktab");
+        write_ktab(
+            &ktab_path,
+            "sample",
+            k,
+            InputModality::Assembly,
+            1,
+            0,
+            &[(key, 5)],
+        )
+        .unwrap();
+
+        let fa_path = dir.path().join("unsat.fa");
+        fs::write(&fa_path, format!(">c1\n{kmer_str}\n")).unwrap();
+        let prof_path = dir.path().join("unsat.prof.bin");
+        write_profiles_indexed_streaming::<u64>(
+            &[fa_path],
+            &ktab_path,
+            false,
+            &prof_path,
+            k,
+            InputModality::Assembly,
+            1,
+            0,
+            false,
+            64,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+
+        let (phdr, profs) = read_profiles_verified(&prof_path).unwrap();
+        assert_eq!(phdr.max_count_observed, 5);
+        assert_eq!(phdr.saturated_counts, 0);
+        assert_eq!(profs[0].counts, vec![5]);
     }
 }

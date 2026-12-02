@@ -471,7 +471,7 @@ fn qc_metrics_and_peak_coverage_match_slow_reference_exactly() {
 
     let mut rng = ChaCha8Rng::seed_from_u64(4242);
     let mut records: Vec<(String, String, Option<String>)> = Vec::new();
-    let peak_seq = "GGGGCCCCGGCCGGCCGGCC".to_string();
+    let peak_seq = ["GGGG", "CCCC", "GGCC", "GGCC", "GGCC"].concat();
     for i in 0..5 {
         records.push((format!("peak_{i}"), peak_seq.clone(), Some("I".repeat(20))));
     }
@@ -1388,8 +1388,9 @@ fn review_regressions_mixed_inputs_presence_only_duplicates_min_qual_and_empty_q
     // even when underlying k-mer counts are > 1, matching `grm kcount inspect`.
     let rep_fa = dir.path().join("rep.fa");
     let mut rep_text = String::new();
+    let rep_seq = "ACGT".repeat(8);
     for i in 0..5 {
-        rep_text.push_str(&format!(">c{i}\nACGTACGTACGTACGTACGTACGTACGTACGT\n"));
+        rep_text.push_str(&format!(">c{i}\n{rep_seq}\n"));
     }
     fs::write(&rep_fa, rep_text).unwrap();
     let pres_grk = dir.path().join("pres.grk");
@@ -1586,7 +1587,8 @@ fn stale_dead_pid_spill_cleaned_and_signals_leave_zero_spill_files() {
     fs::write(live_dir.join("keep.skm"), b"live").unwrap();
 
     let tiny_fa = dir.path().join("tiny.fa");
-    fs::write(&tiny_fa, ">c1\nACGTACGTACGTACGTACGTACGTACGTACGTACGT\n").unwrap();
+    let tiny_seq = "ACGT".repeat(9);
+    fs::write(&tiny_fa, format!(">c1\n{tiny_seq}\n")).unwrap();
     let tiny_out = dir.path().join("tiny.ktab");
 
     let run = grm_bin()

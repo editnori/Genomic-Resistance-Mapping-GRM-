@@ -360,12 +360,17 @@ src/lib.rs kcount::key::tests::u128_for_each_canonical_restarts_window_on_intern
 src/lib.rs kcount::key::tests::u128_golden_mix_unmix_vectors_for_k33_45_61_64
 src/lib.rs kcount::key::tests::u128_mixer_balances_top_bits_at_k61
 src/lib.rs kcount::key::tests::u128_round_trips_511_values_at_every_k_from_33_to_64
+src/lib.rs kcount::superkmer::tests::compact_kmer_index_rejects_corrupt_and_post_decode_mutated_tables
 src/lib.rs kcount::superkmer::tests::count_saturation_propagates_through_merge_ktab_and_profile_headers
+src/lib.rs kcount::superkmer::tests::create_spill_dir_enforces_private_0700_mode
+src/lib.rs kcount::superkmer::tests::effective_workers_scales_with_memory_budget
 src/lib.rs kcount::superkmer::tests::len_histogram_matches_sorted_vec_quantiles_and_n50
 src/lib.rs kcount::superkmer::tests::proc_pid_liveness_and_stale_spill_cleanup_fail_closed
 src/lib.rs kcount::superkmer::tests::profile_seq_reader_rejects_mixed_fasta_fastq_and_streams_fasta
+src/lib.rs kcount::superkmer::tests::profile_writer_clears_saturated_counts_when_max_below_cap
 src/lib.rs kcount::superkmer::tests::spill_dir_name_parser_validates_strict_format
 src/lib.rs kcount::superkmer::tests::stage1_partition_store_spills_during_ingest_when_budget_exceeded
+src/lib.rs kcount::superkmer::tests::stale_spill_cleanup_skips_other_uid_dirs
 src/lib.rs kcount::superkmer::tests::streaming_run_encoder_matches_format_encoder_and_bounds_runs_to_256
 src/lib.rs kcount::superkmer::tests::streaming_writers_match_in_memory_format_writers_byte_for_byte
 src/lib.rs kcount::tests::inspect_verify_rejects_post_decode_slot_and_length_mutation_on_grk_and_ktab
