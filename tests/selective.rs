@@ -2969,8 +2969,9 @@ fn study_split_cap_shift_and_matched_layer_cap_behavior() {
 
 /// Ruling 98 Finding 1 black-box `evaluate_split` test:
 /// On fold 0 (30 resistant cap genomes with high margin, 30 susceptible sub-cap genomes
-/// with low margin), `called_r` directly counts called cap genomes and `called_s` directly
-/// counts called sub-cap genomes in `evaluate_split`'s output:
+/// with low margin: 29 in 0.10..0.19 and 1 just below the cap at 0.95), `called_r` directly
+/// counts called cap genomes and `called_s` directly counts called sub-cap genomes in
+/// `evaluate_split`'s output:
 /// - Calibrated `mash_distance` and `margin_plus_distance` call 0 cap genomes (`called_r == 0`)
 ///   on every rung including `c = 1.0`.
 /// - Matched `mash_distance` never calls a cap genome while a sub-cap genome remains uncalled
@@ -3003,13 +3004,16 @@ fn matched_layer_cap_ordering_differs_between_mash_and_joint_policies() {
     // - Inside T_0 (folds 1 and 2, i >= 60), pairwise distances vary in [0.005, 0.70]
     //   independently of label error so fit_joint_risk_model puts positive weight on margin.
     // - For fold 0 (i < 60), every R genome sits at cap distance 1.0 from all of T_0,
-    //   while every S genome sits strictly below cap (0.10..0.19) from T_0.
+    //   while 29 S genomes sit strictly below cap (0.10..0.19) and 1 S genome (i == 59)
+    //   sits just below the cap at 0.95 from T_0.
     let mut values = vec![0.0f32; n * n];
     for i in 0..n {
         for j in (i + 1)..n {
             let d = if i < 60 && j >= 60 {
                 if y.contains(i) {
                     1.0f32
+                } else if i == 59 {
+                    0.95f32
                 } else {
                     0.10 + 0.01 * (i % 10) as f32
                 }
@@ -3052,21 +3056,27 @@ fn matched_layer_cap_ordering_differs_between_mash_and_joint_policies() {
         })
         .collect();
 
-    // Verify fold 0 outer test distances: exact 30 cap (all R) and 30 sub-cap (all S).
+    // Verify fold 0 outer test distances: exact 30 cap (all R) and 30 sub-cap (all S),
+    // including 1 sub-cap genome strictly in (0.90, MASH_DISTANCE_CAP) at 0.95.
     let f0_pos: Vec<usize> = (0..eval_out.tested.len())
         .filter(|&p| eval_out.result.test_fold[p] == 0)
         .collect();
     assert_eq!(f0_pos.len(), 60);
     let f0_bits = Bits::from_indices(n, f0_pos.iter().map(|&p| eval_out.tested[p]));
     let f0_d_out = outer_nearest_distances(&dist, &trains[0], &f0_bits).unwrap();
+    let mut near_cap_sub = 0usize;
     for &p in &f0_pos {
         let u = eval_out.tested[p];
         if y.contains(u) {
             assert!(f0_d_out[u] >= MASH_DISTANCE_CAP);
         } else {
             assert!(f0_d_out[u] < MASH_DISTANCE_CAP);
+            if f0_d_out[u] > 0.90 && (f0_d_out[u] - 0.95).abs() < 1e-6 {
+                near_cap_sub += 1;
+            }
         }
     }
+    assert_eq!(near_cap_sub, 1);
 
     // Supply high outer margin on fold-0 cap (R) genomes and low outer margin on fold-0
     // sub-cap (S) genomes for non-binary learners; calibration on T_0 never reads these.
@@ -3153,7 +3163,12 @@ fn matched_layer_cap_ordering_differs_between_mash_and_joint_policies() {
         // (keep = 30 == sub-cap count), high-margin cap genomes outrank lower-confidence
         // sub-cap genomes, while calibrated margin_plus_distance calls 0 cap genomes.
         let jm = lr.calibrations[0].joint_model.as_ref().unwrap();
-        if lr.learner != "scm" && jm.confidence(0.49, 1.0) > jm.confidence(0.01, 0.19) {
+        if lr.learner != "scm"
+            && jm.confidence(0.49, 1.0)
+                > jm.confidence(0.01, 0.10)
+                    .max(jm.confidence(0.01, 0.19))
+                    .max(jm.confidence(0.01, 0.95))
+        {
             let idx_50 = COVERAGE_LADDER
                 .iter()
                 .position(|&c| (c - 0.50).abs() < 1e-12)
