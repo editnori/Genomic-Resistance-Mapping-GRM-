@@ -32,7 +32,7 @@ use crate::kcount::key::{KmerKey, MAX_K, MAX_K_U64, MIN_K};
 use crate::kcount::preflight::{PreflightOptions, preflight_inputs_with_options};
 use crate::kcount::spss::{
     MAGIC_SPSS1, archive_auto, expand_to_gr, expand_to_kset_v1, expand_to_ktab,
-    read_spss_header_from_file, verify_spss_from_file,
+    read_spss_header_from_file, refuse_archive_output_same_as_input, verify_spss_from_file,
 };
 use crate::kset::{BUCKETS, KsetReader};
 use anyhow::{Context, Result, bail, ensure};
@@ -55,7 +55,11 @@ pub struct KcountArgs {
 pub enum KcountCommand {
     /// Pack a `.kset` v1, `.grk`, `.ktab`, or FASTA/FASTQ file into a checked
     /// 2-bit Spectrum-Preserving String Set archive (`.spss`, `GRMSPS1\0`).
-    /// Refuses counted `.ktab` inputs unless `--drop-counts` is passed.
+    /// Refuses counted `.ktab` inputs unless `--drop-counts` is passed, and
+    /// refuses legacy `.kset` v1 (`GRMKSET1`, no checksum) inputs unless
+    /// `--allow-unchecked-kset` is passed (because `.kset` v1 carries no
+    /// checksum, a flipped gap byte that still leaves decoded keys sorted,
+    /// canonical, and in their bucket passes that check).
     Archive {
         /// Input `.kset` v1, `.grk`, `.ktab`, or FASTA/FASTQ file (plain or `.gz`).
         #[arg(long)]
@@ -83,6 +87,13 @@ pub enum KcountCommand {
         /// `.ktab` table (required if any count exceeds 1 or table is counted).
         #[arg(long)]
         drop_counts: bool,
+        /// Explicitly accept archiving a legacy `.kset` v1 (`GRMKSET1`) table,
+        /// which carries no header checksum, validating every decoded key;
+        /// because `.kset` v1 carries no checksum, a flipped gap byte that
+        /// still leaves decoded keys sorted, canonical, and in their bucket
+        /// passes this check.
+        #[arg(long)]
+        allow_unchecked_kset: bool,
     },
     /// Expand a verified `.spss` (`GRMSPS1\0`) archive to `.kset` v1
     /// (`GRMKSET1`, `k <= 32`), `.grk` (`GRMKGR1\0`), or presence-only `.ktab`
@@ -242,6 +253,94 @@ struct ConvertReport {
     counts_dropped: bool,
 }
 
+#[cfg(unix)]
+fn file_dev_ino(meta: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(unix)]
+fn parent_dir_dev_ino_and_name(path: &Path) -> Option<((u64, u64), std::ffi::OsString)> {
+    let name = path.file_name()?.to_os_string();
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let meta = fs::metadata(parent).ok()?;
+    Some((file_dev_ino(&meta), name))
+}
+
+/// Refuses writing `out` (or its temporary `<out>.part` path) when it resolves
+/// to the same file as any input by device and inode (or resolved parent
+/// directory device/inode and file name), preventing in-place overwrite or
+/// deletion of an input file.
+pub(crate) fn refuse_output_same_as_inputs(inputs: &[&Path], out: &Path) -> Result<()> {
+    let part = confine::suffixed(out, ".part");
+    let candidates: [(&str, &Path); 2] = [("output", out), ("temporary .part output", &part)];
+
+    #[cfg(unix)]
+    {
+        struct InputId<'a> {
+            path: &'a Path,
+            target_id: Option<(u64, u64)>,
+            link_id: Option<(u64, u64)>,
+            parent_name: Option<((u64, u64), std::ffi::OsString)>,
+        }
+
+        let input_ids: Vec<InputId<'_>> = inputs
+            .iter()
+            .map(|&inp| InputId {
+                path: inp,
+                target_id: fs::metadata(inp).ok().map(|m| file_dev_ino(&m)),
+                link_id: fs::symlink_metadata(inp).ok().map(|m| file_dev_ino(&m)),
+                parent_name: parent_dir_dev_ino_and_name(inp),
+            })
+            .collect();
+
+        for (label, cand) in candidates {
+            let cand_target = fs::metadata(cand).ok().map(|m| file_dev_ino(&m));
+            let cand_link = fs::symlink_metadata(cand).ok().map(|m| file_dev_ino(&m));
+            let cand_parent_name = parent_dir_dev_ino_and_name(cand);
+
+            for inp in &input_ids {
+                let same_target = cand_target.is_some() && cand_target == inp.target_id;
+                let same_link =
+                    cand_link.is_some() && (cand_link == inp.link_id || cand_link == inp.target_id);
+                let same_entry = cand_parent_name.is_some() && cand_parent_name == inp.parent_name;
+                if same_target || same_link || same_entry {
+                    bail!(
+                        "refusing to write {label} {} because it is the same file as input {}",
+                        cand.display(),
+                        inp.path.display()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let norm_inputs: Vec<(&Path, Option<PathBuf>)> = inputs
+            .iter()
+            .map(|&inp| (inp, fs::canonicalize(inp).ok()))
+            .collect();
+        for (label, cand) in candidates {
+            let cand_canon = fs::canonicalize(cand).ok();
+            for (inp, inp_canon) in &norm_inputs {
+                if cand == *inp || (cand_canon.is_some() && cand_canon == *inp_canon) {
+                    bail!(
+                        "refusing to write {label} {} because it is the same file as input {}",
+                        cand.display(),
+                        inp.display()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Writes `val` as pretty-printed JSON atomically via `<path>.part` and rename.
 pub fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<()> {
     let mut bytes = serde_json::to_vec_pretty(val)?;
@@ -259,11 +358,20 @@ pub fn run_cli(args: KcountArgs) -> Result<()> {
             name,
             modality,
             drop_counts,
+            allow_unchecked_kset,
         } => {
+            refuse_archive_output_same_as_input(&input, &out)?;
             let sample_name = name.as_deref().unwrap_or(DEFAULT_SAMPLE_NAME);
             let modality_override = modality.map(InputModality::from);
-            let summary =
-                archive_auto(&input, &out, k, sample_name, modality_override, drop_counts)?;
+            let summary = archive_auto(
+                &input,
+                &out,
+                k,
+                sample_name,
+                modality_override,
+                drop_counts,
+                allow_unchecked_kset,
+            )?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(())
         }
@@ -285,6 +393,10 @@ pub fn run_cli(args: KcountArgs) -> Result<()> {
             modality,
             out,
         } => {
+            if let Some(out_path) = out.as_deref() {
+                let input_refs: Vec<&Path> = input.iter().map(PathBuf::as_path).collect();
+                refuse_output_same_as_inputs(&input_refs, out_path)?;
+            }
             let opts = PreflightOptions {
                 sample: name.unwrap_or_else(|| DEFAULT_SAMPLE_NAME.to_string()),
                 k,
@@ -1493,6 +1605,7 @@ mod tests {
         }
     }
 
+    // SPSS archive/inspect tests: all test inputs in this section are made up (synthetic).
     #[test]
     fn inspect_spss_rejects_toctou_slot_body_and_len_mutations_and_checks_sketch_zero() {
         use crate::kcount::spss::{

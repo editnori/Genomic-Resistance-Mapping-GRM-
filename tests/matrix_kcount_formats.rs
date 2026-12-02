@@ -1,3 +1,4 @@
+//! All test inputs in this file are made up (synthetic; no real genome).
 //! Direct `.grk` and `.spss` ingestion parity, format guards, bounded-RAM
 //! auto-routing, name/digest integrity, ambiguity refusal, and CLI tests for
 //! `grm matrix` and `grm structure`.
@@ -101,7 +102,7 @@ fn convert_kset_to_grk(src_kset: &Path, dst_grk: &Path, name: &str, modality: In
 }
 
 fn convert_kset_to_spss(src_kset: &Path, dst_spss: &Path, name: &str, modality: InputModality) {
-    archive_from_table(src_kset, dst_spss, name, Some(modality), false).unwrap();
+    archive_from_table(src_kset, dst_spss, name, Some(modality), false, true).unwrap();
 }
 
 #[test]

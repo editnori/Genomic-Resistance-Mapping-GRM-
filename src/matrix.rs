@@ -5718,6 +5718,7 @@ mod tests {
             "g000",
             Some(InputModality::Assembly),
             false,
+            true,
         )
         .unwrap();
         archive_from_table(
@@ -5726,6 +5727,7 @@ mod tests {
             "g001",
             Some(InputModality::Assembly),
             false,
+            true,
         )
         .unwrap();
         let raw0 = std::fs::read(&spss0_src).unwrap();
