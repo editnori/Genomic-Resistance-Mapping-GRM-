@@ -16,7 +16,7 @@
 //! - [`spss`]: checked 2-bit Spectrum-Preserving String Set greedy simplitig
 //!   archive (`.spss`, `GRMSPS1\0`) with 32-byte SHA-256 header/body digest
 //!   and `fnv64` verification.
-//! - [`preflight`]: single-pass `ntHash` rolling canonical hash feeding a
+//! - [`preflight`]: single-pass 2-bit rolling canonical k-mer hash feeding a
 //!   16 KiB HyperLogLog (`p = 14`) and a 65,536-entry adaptive prefix-sample
 //!   frequency sketch.
 
