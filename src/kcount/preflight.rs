@@ -1,17 +1,19 @@
 //! Single-pass streaming preflight estimator (`grm kcount preflight`).
 //!
-//! Uses an `ntHash2`-style O(1) rolling canonical 64-bit hash (33/31-bit split
-//! rotation, period 1,023) feeding a HyperLogLog (`p = 14`, 16,384 1-byte
-//! registers = 16 KiB) plus an adaptive hash-prefix subsampled exact frequency
-//! map capped at 65,536 `(u64, u32)` entries (~2.1 MiB table capacity, distinct
-//! from process RSS) to estimate `F0`, `f1`, `f2+`, peak coverage, GC fraction,
-//! and expected disk footprints across `.kset` v1, `.grk`, and `.spss` archives
+//! Rolls the exact 2-bit packed canonical k-mer (`k = 5..=64`) in `u128` and
+//! mixes it with public-domain SplitMix64 constants (`final_mix64`, bijective
+//! on `u64` for `k <= 32`; two-half nonlinear mix with `SPLITMIX64_GAMMA` for
+//! `k = 33..=64`), feeding a HyperLogLog (`p = 14`, 16,384 1-byte registers =
+//! 16 KiB) plus an adaptive hash-prefix subsampled exact frequency map capped
+//! at 65,536 `(u64, u32)` entries (~2.1 MiB table capacity, distinct from
+//! process RSS) to estimate `F0`, `f1`, `f2+`, peak coverage, GC fraction, and
+//! expected disk footprints across `.kset` v1, `.grk`, and `.spss` archives
 //! without sorting.
 
 use crate::dna::CODE;
 use crate::fasta;
 use crate::kcount::format::{DEFAULT_SAMPLE_NAME, InputModality};
-use crate::kcount::key::{MAX_K, MIN_K};
+use crate::kcount::key::{MAX_K, MAX_K_U64, MIN_K};
 use crate::kset::{BUCKET_BITS, BUCKETS};
 use anyhow::{Result, bail, ensure};
 use rustc_hash::FxHashMap;
@@ -19,80 +21,10 @@ use serde::{Deserialize, Serialize};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
-/// Prefix for deterministic SHA-256 derivation of the 4 odd 64-bit `ntHash`
-/// base seeds (`A=0, C=1, G=2, T=3`).
-#[cfg(test)]
-const NTHASH_SEED_PREFIX: &str = "GRM-KCOUNT-NTHASH-SEED-V1:";
-
-/// Four odd 64-bit base seeds for 2-bit codes `A=0, C=1, G=2, T=3`,
-/// deterministically derived from `SHA-256("GRM-KCOUNT-NTHASH-SEED-V1:0")`
-/// through `":3"`, taking the first 8 digest bytes as little-endian `u64` with
-/// the low bit forced to 1 (`| 1`). Verified by
-/// `nthash_seeds_match_sha256_derivation`.
-pub const BASE_SEED: [u64; 4] = [
-    0x40b5_b010_e9b6_57bd,
-    0x6814_898c_c720_32c5,
-    0xe578_74c7_86b0_3335,
-    0x93bd_87dd_ed20_45d3,
-];
-
-/// First public-domain SplitMix64 finalizer multiplier from Steele, Lea, and
-/// Flood (OOPSLA 2014, public domain).
+/// Public-domain SplitMix64 constants from Steele, Lea, and Flood (OOPSLA 2014).
+const SPLITMIX64_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
 const SPLITMIX64_MUL_1: u64 = 0xbf58_476d_1ce4_e5b9;
-
-/// Second public-domain SplitMix64 finalizer multiplier from Steele, Lea, and
-/// Flood (OOPSLA 2014, public domain).
 const SPLITMIX64_MUL_2: u64 = 0x94d0_49bb_1331_11eb;
-
-/// Mask for the upper 33-bit lane (`bits 63..31`) of the 33/31-bit split
-/// rotation (period `lcm(33, 31) = 1,023`).
-const HI33_MASK: u64 = (1u64 << 33) - 1;
-
-/// Mask for the lower 31-bit lane (`bits 30..0`) of the 33/31-bit split
-/// rotation (period `lcm(33, 31) = 1,023`).
-const LO31_MASK: u64 = (1u64 << 31) - 1;
-
-#[inline]
-fn srol1(x: u64) -> u64 {
-    let hi = x >> 31;
-    let hi_r = ((hi << 1) & HI33_MASK) | (hi >> 32);
-    let lo = x & LO31_MASK;
-    let lo_r = ((lo << 1) & LO31_MASK) | (lo >> 30);
-    (hi_r << 31) | lo_r
-}
-
-#[inline]
-fn sror1(x: u64) -> u64 {
-    let hi = x >> 31;
-    let hi_r = (hi >> 1) | ((hi & 1) << 32);
-    let lo = x & LO31_MASK;
-    let lo_r = (lo >> 1) | ((lo & 1) << 30);
-    (hi_r << 31) | lo_r
-}
-
-#[inline]
-fn srol_n(x: u64, n: u32) -> u64 {
-    let hi = x >> 31;
-    let s_hi = n % 33;
-    let hi_r = if s_hi == 0 {
-        hi
-    } else {
-        ((hi << s_hi) & HI33_MASK) | (hi >> (33 - s_hi))
-    };
-    let lo = x & LO31_MASK;
-    let s_lo = n % 31;
-    let lo_r = if s_lo == 0 {
-        lo
-    } else {
-        ((lo << s_lo) & LO31_MASK) | (lo >> (31 - s_lo))
-    };
-    (hi_r << 31) | lo_r
-}
-
-#[inline]
-fn rc_seed(code: u8) -> u64 {
-    BASE_SEED[(3 - code) as usize]
-}
 
 #[inline]
 fn final_mix64(mut x: u64) -> u64 {
@@ -101,6 +33,22 @@ fn final_mix64(mut x: u64) -> u64 {
     x ^= x >> 27;
     x = x.wrapping_mul(SPLITMIX64_MUL_2);
     x ^ (x >> 31)
+}
+
+/// Maps a canonical 2-bit packed k-mer (`< 4^k`) to a 64-bit hash.
+/// For `k <= 32`, `canon` fits in `u64` and `final_mix64` is a bijection on
+/// `u64`, so distinct canonical k-mers never collide and `sample_exact` is
+/// exact by construction. For `k = 33..=64`, both 64-bit halves are mixed
+/// nonlinearly via `final_mix64` with `SPLITMIX64_GAMMA`.
+#[inline]
+pub fn mix_canonical_kmer(canon: u128, k: usize) -> u64 {
+    if k <= MAX_K_U64 {
+        final_mix64(canon as u64)
+    } else {
+        let lo = canon as u64;
+        let hi = (canon >> 64) as u64;
+        final_mix64(lo ^ final_mix64(hi.wrapping_add(SPLITMIX64_GAMMA)))
+    }
 }
 
 /// Reusable streaming reader over plain or `.gz` FASTA/FASTQ preserving FASTQ
@@ -239,31 +187,35 @@ fn trim_newline(line: &mut Vec<u8>) {
     }
 }
 
-/// O(1) per-base strand-invariant `ntHash2`-style rolling canonical 64-bit hash
-/// using 33/31-bit split rotation (period `lcm(33, 31) = 1,023`, preventing
-/// 64-step rotation cancellation on periodic 64-mers) supporting any `k` in
-/// `5..=64` with zero heap allocations.
-pub struct NtHash64 {
+/// O(1) per-base strand-invariant rolling 2-bit canonical k-mer hasher
+/// supporting any `k` in `5..=64` with zero heap allocations.
+///
+/// Maintains exact 2-bit forward and reverse-complement k-mers in `u128`
+/// (matching [`crate::kcount::key::KmerSpace128::for_each_canonical`]) and
+/// maps the canonical value `min(fwd, rev)` to a 64-bit hash via
+/// [`mix_canonical_kmer`].
+pub struct CanonicalKmerHash64 {
     k: usize,
-    k_u32: u32,
-    km1_u32: u32,
-    ring: [u8; MAX_K],
+    mask: u128,
+    rc_shift: u32,
     filled: usize,
-    pos: usize,
-    fwd: u64,
-    rev: u64,
+    fwd: u128,
+    rev: u128,
 }
 
-impl NtHash64 {
+impl CanonicalKmerHash64 {
     pub fn new(k: usize) -> Self {
         assert!((MIN_K..=MAX_K).contains(&k), "unsupported k {k}");
+        let mask = if k == MAX_K {
+            u128::MAX
+        } else {
+            (1u128 << (2 * k)) - 1
+        };
         Self {
             k,
-            k_u32: k as u32,
-            km1_u32: (k - 1) as u32,
-            ring: [0u8; MAX_K],
+            mask,
+            rc_shift: 2 * (k as u32 - 1),
             filled: 0,
-            pos: 0,
             fwd: 0,
             rev: 0,
         }
@@ -272,7 +224,6 @@ impl NtHash64 {
     #[inline]
     pub fn reset(&mut self) {
         self.filled = 0;
-        self.pos = 0;
         self.fwd = 0;
         self.rev = 0;
     }
@@ -281,29 +232,16 @@ impl NtHash64 {
     /// once the rolling window holds `k` contiguous valid bases.
     #[inline]
     pub fn push(&mut self, c: u8) -> Option<u64> {
-        let h_in = BASE_SEED[c as usize];
-        let rc_in = rc_seed(c);
+        debug_assert!(c < 4);
+        self.fwd = ((self.fwd << 2) | u128::from(c)) & self.mask;
+        self.rev = (self.rev >> 2) | (u128::from(3 - c) << self.rc_shift);
         if self.filled < self.k {
-            self.ring[self.filled] = c;
-            self.fwd = srol1(self.fwd) ^ h_in;
-            self.rev ^= srol_n(rc_in, self.filled as u32);
             self.filled += 1;
-            if self.filled == self.k {
-                self.pos = 0;
-                return Some(final_mix64(self.fwd.min(self.rev)));
+            if self.filled < self.k {
+                return None;
             }
-            None
-        } else {
-            let out = self.ring[self.pos];
-            self.ring[self.pos] = c;
-            self.pos += 1;
-            if self.pos == self.k {
-                self.pos = 0;
-            }
-            self.fwd = srol1(self.fwd) ^ srol_n(BASE_SEED[out as usize], self.k_u32) ^ h_in;
-            self.rev = sror1(self.rev ^ rc_seed(out)) ^ srol_n(rc_in, self.km1_u32);
-            Some(final_mix64(self.fwd.min(self.rev)))
         }
+        Some(mix_canonical_kmer(self.fwd.min(self.rev), self.k))
     }
 
     /// Streams canonical rolling hashes over `seq`, breaking windows on any
@@ -560,7 +498,7 @@ pub fn preflight_inputs_with_options(
         "k must be within {MIN_K}..={MAX_K}, got {k}"
     );
 
-    let mut nth = NtHash64::new(k);
+    let mut hasher = CanonicalKmerHash64::new(k);
     let mut hll = HyperLogLog14::new();
     let mut sketch = AdaptiveFreqSketch::new();
 
@@ -588,7 +526,7 @@ pub fn preflight_inputs_with_options(
                     }
                 }
             }
-            nth.for_each_hash(seq, qual, min_qual, |h| {
+            hasher.for_each_hash(seq, qual, min_qual, |h| {
                 total_occ += 1;
                 hll.add(h);
                 sketch.add(h);
@@ -704,23 +642,86 @@ pub fn preflight_inputs_with_options(
 mod tests {
     // All test inputs in this module are made up (synthetic).
     use super::*;
+    use crate::kcount::key::reverse_complement_u128;
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
-    use ring::digest::{SHA256, digest};
+
+    const SPLITMIX64_MUL_1_INV: u64 = 0x96de_1b17_3f11_9089;
+    const SPLITMIX64_MUL_2_INV: u64 = 0x3196_42b2_d24d_8ec3;
+
+    fn undo_xorshift_u64(y: u64, shift: u32) -> u64 {
+        let mut x = y;
+        let mut covered = shift;
+        while covered < 64 {
+            x = y ^ (x >> shift);
+            covered += shift;
+        }
+        x
+    }
+
+    fn unmix64(mut y: u64) -> u64 {
+        y = undo_xorshift_u64(y, 31);
+        y = y.wrapping_mul(SPLITMIX64_MUL_2_INV);
+        y = undo_xorshift_u64(y, 27);
+        y = y.wrapping_mul(SPLITMIX64_MUL_1_INV);
+        undo_xorshift_u64(y, 30)
+    }
+
+    fn pack_window_from_scratch(win: &[u8]) -> (u128, u128) {
+        let mut fwd = 0u128;
+        let mut rev = 0u128;
+        for (i, &wb) in win.iter().enumerate() {
+            let wc = u128::from(CODE[wb as usize]);
+            assert!(wc < 4, "non-ACGT byte in window");
+            fwd = (fwd << 2) | wc;
+            rev |= (3 - wc) << (2 * i);
+        }
+        (fwd, rev)
+    }
 
     #[test]
-    fn nthash_seeds_match_sha256_derivation() {
-        for (idx, &seed) in BASE_SEED.iter().enumerate() {
-            let label = format!("{NTHASH_SEED_PREFIX}{idx}");
-            let h = digest(&SHA256, label.as_bytes());
-            let derived = u64::from_le_bytes(h.as_ref()[..8].try_into().unwrap()) | 1;
-            assert_eq!(seed, derived, "ntHash seed mismatch for {label}");
-            assert_eq!(seed & 1, 1, "ntHash seed {label} must be odd");
+    fn final_mix64_is_bijective_on_u64() {
+        assert_eq!(SPLITMIX64_MUL_1.wrapping_mul(SPLITMIX64_MUL_1_INV), 1);
+        assert_eq!(SPLITMIX64_MUL_2.wrapping_mul(SPLITMIX64_MUL_2_INV), 1);
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0x5157_6464);
+        let edges = [
+            0u64,
+            1,
+            2,
+            3,
+            u64::MAX,
+            u64::MAX - 1,
+            1u64 << 63,
+            (1u64 << 63) - 1,
+            0x1234_5678_9abc_def0,
+            SPLITMIX64_GAMMA,
+        ];
+        for &x in &edges {
+            assert_eq!(unmix64(final_mix64(x)), x, "left inverse failed for {x:#x}");
+            assert_eq!(
+                final_mix64(unmix64(x)),
+                x,
+                "right inverse failed for {x:#x}"
+            );
         }
-        // All four base seeds must be pairwise distinct.
-        for (i, &seed_i) in BASE_SEED.iter().enumerate() {
-            for &seed_j in &BASE_SEED[(i + 1)..] {
-                assert_ne!(seed_i, seed_j);
+        for _ in 0..10_000 {
+            let x = rng.random::<u64>();
+            assert_eq!(unmix64(final_mix64(x)), x);
+            assert_eq!(final_mix64(unmix64(x)), x);
+        }
+        // For k <= 32, mix_canonical_kmer is identical to final_mix64 on u64,
+        // so distinct canonical k-mers cannot collide.
+        for k in [5usize, 15, 31, 32] {
+            let mask = if k == 32 {
+                u64::MAX
+            } else {
+                (1u64 << (2 * k)) - 1
+            };
+            for &raw in &edges {
+                let x = raw & mask;
+                let h = mix_canonical_kmer(u128::from(x), k);
+                assert_eq!(unmix64(h), x, "k={k} mix_canonical_kmer not invertible");
             }
         }
     }
@@ -743,11 +744,11 @@ mod tests {
             })
             .collect();
         for k in [5, 21, 31, 32, 33, 61, 64] {
-            let mut n1 = NtHash64::new(k);
+            let mut hasher = CanonicalKmerHash64::new(k);
             let mut h_fwd = Vec::new();
-            n1.for_each_hash(&seq, None, 0, |h| h_fwd.push(h));
+            hasher.for_each_hash(&seq, None, 0, |h| h_fwd.push(h));
             let mut h_rc = Vec::new();
-            n1.for_each_hash(&rc, None, 0, |h| h_rc.push(h));
+            hasher.for_each_hash(&rc, None, 0, |h| h_rc.push(h));
             h_rc.reverse();
             assert_eq!(h_fwd, h_rc, "strand mismatch at k={k}");
         }
@@ -761,18 +762,18 @@ mod tests {
         let mut q221_mid = q222.clone();
         q221_mid[8] = 0xFEu8; // Q221
 
-        // Direct NtHash64::for_each_hash boundary check at Q222 / Q223 / Q255.
-        let mut nth = NtHash64::new(5);
+        // Direct CanonicalKmerHash64::for_each_hash boundary check at Q222 / Q223 / Q255.
+        let mut hasher = CanonicalKmerHash64::new(5);
         let mut h222 = Vec::new();
-        nth.for_each_hash(&seq, Some(&q222), 222, |h| h222.push(h));
+        hasher.for_each_hash(&seq, Some(&q222), 222, |h| h222.push(h));
         assert_eq!(h222.len(), seq.len() - 4);
 
         let mut h223 = Vec::new();
-        nth.for_each_hash(&seq, Some(&q222), 223, |h| h223.push(h));
+        hasher.for_each_hash(&seq, Some(&q222), 223, |h| h223.push(h));
         assert!(h223.is_empty(), "min_qual=223 must mask all Q222 bases");
 
         let mut h255 = Vec::new();
-        nth.for_each_hash(&seq, Some(&q222), 255, |h| h255.push(h));
+        hasher.for_each_hash(&seq, Some(&q222), 255, |h| h255.push(h));
         assert!(h255.is_empty(), "min_qual=255 must mask all Q222 bases");
 
         // End-to-end preflight_inputs on raw binary Q222 FASTQ bytes.
@@ -877,80 +878,49 @@ mod tests {
     }
 
     #[test]
-    fn nthash64_pins_exact_fwd_rev_and_canonical_outputs() {
+    fn canonical_kmer_hash64_pins_exact_outputs() {
+        // Verify SplitMix64 bijectivity and pinned golden output.
         assert_eq!(final_mix64(0x1234_5678_9abc_def0), 0x9629_f58e_8ec5_b906);
+        let mut rng = ChaCha8Rng::seed_from_u64(157_006);
+        for x in [0u64, 1, u64::MAX, 0x1234_5678_9abc_def0]
+            .into_iter()
+            .chain((0..1_000).map(|_| rng.random::<u64>()))
+        {
+            assert_eq!(unmix64(final_mix64(x)), x);
+            assert_eq!(final_mix64(unmix64(x)), x);
+        }
 
-        // Fixed 12-base made-up sequence at k = 5 (8 windows, wrapping ring buffer
-        // twice and exercising both fwd < rev and rev < fwd canonical choices)
-        // under the 33/31-bit split rotation (period 1,023).
+        // Fixed 12-base made-up sequence at k = 5 (8 windows, exercising both
+        // fwd < rev and rev < fwd canonical choices).
         let seq = [b"ACGTT".as_slice(), b"ACGCA", b"GT"].concat();
-        let expected: [(u64, u64, u64); 8] = [
-            (
-                0x6ad8_1616_0fc4_ef51,
-                0xf7e9_c9ef_aa17_2e9c,
-                0x6c57_514c_d597_b8c1,
-            ),
-            (
-                0x83b3_9e28_c0f5_7ea5,
-                0x09f2_5ac5_b19f_e89a,
-                0x30c7_f272_5476_9350,
-            ),
-            (
-                0x6de2_844b_a2cc_973f,
-                0x21c2_5b7e_3094_de87,
-                0xff94_247e_6331_6002,
-            ),
-            (
-                0x91b3_e4ae_952f_7bea,
-                0x25a3_f1b2_49d9_5a79,
-                0xb707_f2dc_8798_370c,
-            ),
-            (
-                0x3cc3_bb68_4976_7f6a,
-                0xe50c_6cae_7b34_b5b2,
-                0x8d52_394c_5c20_f3ac,
-            ),
-            (
-                0x4e82_3d79_df52_1313,
-                0xe904_9383_9b45_2c3a,
-                0x99a3_f55d_7645_26a6,
-            ),
-            (
-                0x6eca_0c20_8ede_e2a8,
-                0xbc14_12e4_0931_98ac,
-                0x5a96_d354_9e25_1d51,
-            ),
-            (
-                0x4cb8_ae0a_149b_d832,
-                0xa7ed_321b_dca5_ae11,
-                0xda41_79a0_3ddf_7292,
-            ),
+        let expected: [(u128, u128, u64); 8] = [
+            (0x06f, 0x01b, 0x3246_9675_332a_0efc),
+            (0x1bc, 0x306, 0xb8c4_3986_500f_777b),
+            (0x2f1, 0x2c1, 0x128a_de67_c2c7_1d76),
+            (0x3c6, 0x1b0, 0xfea7_3a6f_eeb4_c464),
+            (0x319, 0x26c, 0x7624_40f4_f0d6_ac39),
+            (0x064, 0x39b, 0x2731_d9fd_f756_b334),
+            (0x192, 0x1e6, 0x655d_cc6e_63bc_93be),
+            (0x24b, 0x079, 0x8bc9_4640_9c88_cb8f),
         ];
 
-        let mut nth = NtHash64::new(5);
+        let mut hasher = CanonicalKmerHash64::new(5);
         let mut win_idx = 0usize;
         let mut saw_fwd_min = false;
         let mut saw_rev_min = false;
         for &b in &seq {
             let c = CODE[b as usize];
-            if let Some(h) = nth.push(c) {
+            if let Some(h) = hasher.push(c) {
                 let (want_fwd, want_rev, want_h) = expected[win_idx];
-                // Independent naive non-rolling split-rotation sum over the window.
                 let win = &seq[win_idx..win_idx + 5];
-                let mut naive_fwd = 0u64;
-                let mut naive_rev = 0u64;
-                for (i, &wb) in win.iter().enumerate() {
-                    let wc = CODE[wb as usize];
-                    naive_fwd ^= srol_n(BASE_SEED[wc as usize], (5 - 1 - i) as u32);
-                    naive_rev ^= srol_n(rc_seed(wc), i as u32);
-                }
-                let naive_h = final_mix64(naive_fwd.min(naive_rev));
+                let (naive_fwd, naive_rev) = pack_window_from_scratch(win);
+                let naive_h = mix_canonical_kmer(naive_fwd.min(naive_rev), 5);
                 assert_eq!(naive_fwd, want_fwd, "window {win_idx} naive fwd mismatch");
                 assert_eq!(naive_rev, want_rev, "window {win_idx} naive rev mismatch");
                 assert_eq!(naive_h, want_h, "window {win_idx} naive hash mismatch");
 
-                assert_eq!(nth.fwd, want_fwd, "window {win_idx} fwd mismatch");
-                assert_eq!(nth.rev, want_rev, "window {win_idx} rev mismatch");
+                assert_eq!(hasher.fwd, want_fwd, "window {win_idx} fwd mismatch");
+                assert_eq!(hasher.rev, want_rev, "window {win_idx} rev mismatch");
                 assert_eq!(h, want_h, "window {win_idx} canonical hash mismatch");
                 if want_fwd < want_rev {
                     saw_fwd_min = true;
@@ -962,6 +932,45 @@ mod tests {
         }
         assert_eq!(win_idx, expected.len());
         assert!(saw_fwd_min && saw_rev_min);
+
+        // Pin exact k = 64 outputs for A^64 and C^31 A^2 C^31 (distinct!).
+        let k64_cases: [(String, u128, u128, u64); 2] = [
+            (
+                "A".repeat(64),
+                0x0000_0000_0000_0000_0000_0000_0000_0000,
+                0xffff_ffff_ffff_ffff_ffff_ffff_ffff_ffff,
+                0x4821_8226_ff3c_d4bf,
+            ),
+            (
+                format!("{}{}{}", "C".repeat(31), "AA", "C".repeat(31)),
+                0x5555_5555_5555_5554_1555_5555_5555_5555,
+                0xaaaa_aaaa_aaaa_aaab_eaaa_aaaa_aaaa_aaaa,
+                0x9a9e_d538_9052_ae63,
+            ),
+        ];
+        let mut k64_hashes = Vec::with_capacity(2);
+        for (idx, (kmer, want_fwd, want_rev, want_h)) in k64_cases.iter().enumerate() {
+            let (naive_fwd, naive_rev) = pack_window_from_scratch(kmer.as_bytes());
+            let naive_h = mix_canonical_kmer(naive_fwd.min(naive_rev), 64);
+            assert_eq!(naive_fwd, *want_fwd, "k=64 case {idx} naive fwd mismatch");
+            assert_eq!(naive_rev, *want_rev, "k=64 case {idx} naive rev mismatch");
+            assert_eq!(naive_h, *want_h, "k=64 case {idx} naive hash mismatch");
+
+            let mut h64 = CanonicalKmerHash64::new(64);
+            let mut out = None;
+            for &b in kmer.as_bytes() {
+                out = h64.push(CODE[b as usize]);
+            }
+            let got_h = out.expect("64-mer emits one hash");
+            assert_eq!(h64.fwd, *want_fwd, "k=64 case {idx} fwd mismatch");
+            assert_eq!(h64.rev, *want_rev, "k=64 case {idx} rev mismatch");
+            assert_eq!(got_h, *want_h, "k=64 case {idx} hash mismatch");
+            k64_hashes.push(got_h);
+        }
+        assert_ne!(
+            k64_hashes[0], k64_hashes[1],
+            "A^64 and C^31 A^2 C^31 must hash to distinct 64-bit values"
+        );
     }
 
     #[test]
@@ -1011,13 +1020,16 @@ mod tests {
             "expected exactly 136 distinct canonical periodic 64-mers"
         );
 
-        let fresh_hash = |seq: &[u8]| -> (u64, u64) {
-            let mut nth = NtHash64::new(64);
+        let fresh_hash = |seq: &[u8]| -> (u128, u64) {
+            let mut hasher = CanonicalKmerHash64::new(64);
             let mut last = None;
             for &b in seq {
-                last = nth.push(CODE[b as usize]);
+                last = hasher.push(CODE[b as usize]);
             }
-            (nth.fwd.min(nth.rev), last.expect("64-mer emits one hash"))
+            (
+                hasher.fwd.min(hasher.rev),
+                last.expect("64-mer emits one hash"),
+            )
         };
 
         // Concatenate all 136 canonical 64-mers to verify rolling equivalence at k = 64.
@@ -1026,7 +1038,7 @@ mod tests {
         for s in &canon_list {
             stream.extend_from_slice(s);
         }
-        let mut rolling = NtHash64::new(64);
+        let mut rolling = CanonicalKmerHash64::new(64);
         let mut stream_hashes = Vec::with_capacity(stream.len() - 63);
         rolling.for_each_hash(&stream, None, 0, |h| stream_hashes.push(h));
         assert_eq!(stream_hashes.len(), stream.len() - 63);
@@ -1068,11 +1080,11 @@ mod tests {
             "AG".repeat(32),
             "ACGT".repeat(16),
         ];
-        let mut spotlight_raw: HashSet<u64> = HashSet::with_capacity(spotlight.len());
+        let mut spotlight_raw: HashSet<u128> = HashSet::with_capacity(spotlight.len());
         let mut spotlight_hash: HashSet<u64> = HashSet::with_capacity(spotlight.len());
         for s in &spotlight {
             let (raw_min, h) = fresh_hash(s.as_bytes());
-            assert_ne!(raw_min, 0, "spotlight repeat must have non-zero raw hash");
+            assert_ne!(raw_min, 0, "spotlight repeat must have non-zero raw k-mer");
             assert!(
                 spotlight_raw.insert(raw_min),
                 "spotlight repeats must have distinct raw fwd.min(rev)"
@@ -1084,6 +1096,199 @@ mod tests {
         }
         assert_eq!(spotlight_raw.len(), 5);
         assert_eq!(spotlight_hash.len(), 5);
+    }
+
+    #[test]
+    fn canonical_kmer_hash64_all_three_run_kmers_unique_at_k63_and_k64() {
+        use std::collections::HashSet;
+
+        const REP01: u128 = 0x5555_5555_5555_5555_5555_5555_5555_5555;
+        let run_bits = |base: u8, len: usize| -> u128 {
+            debug_assert!((1..=64).contains(&len));
+            u128::from(base) * (REP01 >> (128 - 2 * len))
+        };
+
+        for (k, want_canonical) in [(63usize, 34_412usize), (64usize, 35_536usize)] {
+            let mut canonical: HashSet<u128> = HashSet::with_capacity(want_canonical);
+            let mut raw_count = 0usize;
+
+            // 1 run: 4 k-mers.
+            for b0 in 0u8..4 {
+                let fwd = run_bits(b0, k);
+                let rev = run_bits(3 - b0, k);
+                debug_assert_eq!(rev, reverse_complement_u128(fwd, k));
+                canonical.insert(fwd.min(rev));
+                raw_count += 1;
+            }
+
+            // 2 runs: 4 * 3 * (k - 1) k-mers.
+            for l0 in 1..k {
+                let l1 = k - l0;
+                for b0 in 0u8..4 {
+                    for b1 in 0u8..4 {
+                        if b1 == b0 {
+                            continue;
+                        }
+                        let fwd = (run_bits(b0, l0) << (2 * l1)) | run_bits(b1, l1);
+                        let rev = (run_bits(3 - b1, l1) << (2 * l0)) | run_bits(3 - b0, l0);
+                        debug_assert_eq!(rev, reverse_complement_u128(fwd, k));
+                        canonical.insert(fwd.min(rev));
+                        raw_count += 1;
+                    }
+                }
+            }
+
+            // 3 runs: 4 * 3 * 3 * C(k - 1, 2) k-mers.
+            for l0 in 1..(k - 1) {
+                for l1 in 1..(k - l0) {
+                    let l2 = k - l0 - l1;
+                    for b0 in 0u8..4 {
+                        let part0 = run_bits(b0, l0) << (2 * (l1 + l2));
+                        let rc0 = run_bits(3 - b0, l0);
+                        for b1 in 0u8..4 {
+                            if b1 == b0 {
+                                continue;
+                            }
+                            let part01 = part0 | (run_bits(b1, l1) << (2 * l2));
+                            let rc01 = (run_bits(3 - b1, l1) << (2 * l0)) | rc0;
+                            for b2 in 0u8..4 {
+                                if b2 == b1 {
+                                    continue;
+                                }
+                                let fwd = part01 | run_bits(b2, l2);
+                                let rev = (run_bits(3 - b2, l2) << (2 * (l0 + l1))) | rc01;
+                                debug_assert_eq!(rev, reverse_complement_u128(fwd, k));
+                                canonical.insert(fwd.min(rev));
+                                raw_count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+
+            let want_raw = 4 + 12 * (k - 1) + 36 * (k - 1) * (k - 2) / 2;
+            assert_eq!(raw_count, want_raw, "raw 1/2/3-run count mismatch at k={k}");
+            assert_eq!(
+                canonical.len(),
+                want_canonical,
+                "canonical 1/2/3-run count mismatch at k={k}"
+            );
+
+            let mut hashes: HashSet<u64> = HashSet::with_capacity(canonical.len());
+            for &canon in &canonical {
+                let mut h_fwd_state = CanonicalKmerHash64::new(k);
+                let mut h_fwd = None;
+                for i in 0..k {
+                    let c = ((canon >> (2 * (k - 1 - i))) & 3) as u8;
+                    h_fwd = h_fwd_state.push(c);
+                }
+                let h_fwd = h_fwd.expect("k-mer emits one hash");
+
+                let mut h_rc_state = CanonicalKmerHash64::new(k);
+                let mut h_rc = None;
+                for i in 0..k {
+                    let c = 3 - ((canon >> (2 * i)) & 3) as u8;
+                    h_rc = h_rc_state.push(c);
+                }
+                let h_rc = h_rc.expect("rc k-mer emits one hash");
+
+                assert_eq!(
+                    h_fwd, h_rc,
+                    "strand invariance failed at k={k} for canon={canon:#034x}"
+                );
+                hashes.insert(h_fwd);
+            }
+            assert_eq!(
+                hashes.len(),
+                canonical.len(),
+                "hash collision among 1/2/3-run canonical k-mers at k={k}"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_kmer_hash64_rolling_matches_whole_window_across_k() {
+        // Build a deterministic non-periodic 220-base made-up sequence with an
+        // 'N' delimiter at index 110 so both initial fill, rolling eviction,
+        // reset(), and post-reset re-fill/eviction are exercised for all k.
+        let mut seq = Vec::with_capacity(220);
+        let mut state = 0x1570_cafe_beef_d00du64;
+        for idx in 0..220usize {
+            if idx == 110 {
+                seq.push(b'N');
+            } else {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                seq.push(b"ACGT"[(state >> 62) as usize]);
+            }
+        }
+        let rc_of = |s: &[u8]| -> Vec<u8> {
+            s.iter()
+                .rev()
+                .map(|&b| match b {
+                    b'A' => b'T',
+                    b'C' => b'G',
+                    b'G' => b'C',
+                    b'T' => b'A',
+                    _ => unreachable!(),
+                })
+                .collect()
+        };
+
+        for k in [5usize, 31, 32, 33, 63, 64] {
+            let mut rolling = CanonicalKmerHash64::new(k);
+            let mut rolling_hashes = Vec::new();
+            rolling.for_each_hash(&seq, None, 0, |h| rolling_hashes.push(h));
+
+            let valid_windows: Vec<&[u8]> =
+                seq.windows(k).filter(|win| !win.contains(&b'N')).collect();
+            let expected_windows = (110 - k + 1) + (109 - k + 1);
+            assert_eq!(
+                valid_windows.len(),
+                expected_windows,
+                "unexpected valid window count at k={k}"
+            );
+            assert_eq!(
+                rolling_hashes.len(),
+                expected_windows,
+                "rolling hash count mismatch at k={k}"
+            );
+
+            for (win_idx, (&rolling_h, &win)) in
+                rolling_hashes.iter().zip(valid_windows.iter()).enumerate()
+            {
+                let (fwd, rev) = pack_window_from_scratch(win);
+                let packed_h = mix_canonical_kmer(fwd.min(rev), k);
+                assert_eq!(
+                    rolling_h, packed_h,
+                    "rolling hash diverged from from-scratch packed hash at k={k} window={win_idx}"
+                );
+
+                let mut fresh_fwd = CanonicalKmerHash64::new(k);
+                let mut fresh_fwd_h = None;
+                for &b in win {
+                    fresh_fwd_h = fresh_fwd.push(CODE[b as usize]);
+                }
+                assert_eq!(
+                    rolling_h,
+                    fresh_fwd_h.expect("fresh fwd window emits hash"),
+                    "rolling hash diverged from fresh fwd hash at k={k} window={win_idx}"
+                );
+
+                let rc_win = rc_of(win);
+                let mut fresh_rc = CanonicalKmerHash64::new(k);
+                let mut fresh_rc_h = None;
+                for &b in &rc_win {
+                    fresh_rc_h = fresh_rc.push(CODE[b as usize]);
+                }
+                assert_eq!(
+                    rolling_h,
+                    fresh_rc_h.expect("fresh rc window emits hash"),
+                    "rolling hash diverged from fresh rc hash at k={k} window={win_idx}"
+                );
+            }
+        }
     }
 
     #[test]
