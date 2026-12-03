@@ -383,6 +383,7 @@ src/lib.rs kcount::preflight::tests::adaptive_freq_sketch_pins_65536_cap_and_shi
 src/lib.rs kcount::preflight::tests::hll14_linear_counting_switch_between_24576_and_40960
 src/lib.rs kcount::preflight::tests::min_qual_above_222_masks_q222_bases_without_u8_saturation
 src/lib.rs kcount::preflight::tests::nthash64_is_strictly_strand_invariant_across_k
+src/lib.rs kcount::preflight::tests::nthash64_k64_repeats_of_length_1_2_and_4_produce_distinct_canonical_hashes
 src/lib.rs kcount::preflight::tests::nthash64_pins_exact_fwd_rev_and_canonical_outputs
 src/lib.rs kcount::preflight::tests::nthash_seeds_match_sha256_derivation
 src/lib.rs kcount::preflight::tests::seq_qual_reader_rejects_mixed_fasta_and_fastq_within_and_across_files
@@ -391,6 +392,7 @@ src/lib.rs kcount::spss::tests::archive_from_table_rejects_post_decode_slot_and_
 src/lib.rs kcount::spss::tests::expand_does_not_create_parent_dir_on_invalid_spss
 src/lib.rs kcount::spss::tests::spss_archive_and_expand_match_kset_v1_bit_for_bit
 src/lib.rs kcount::spss::tests::spss_empty_set_round_trips_for_u64_and_u128
+src/lib.rs kcount::spss::tests::spss_k21_archive_reads_identically_as_u64_and_u128
 src/lib.rs kcount::spss::tests::spss_right_extension_order_pins_k5_sha256
 src/lib.rs kcount::spss::tests::spss_toctou_slot_body_and_len_mutations_rejected_by_expand_and_verify
 src/lib.rs kcount::spss::tests::validate_v1_bucket_keys_rejects_unsorted_wrong_bucket_oob_and_non_canonical
@@ -1019,6 +1021,7 @@ tests/kcount_archive.rs rehashed_spss_extra_length_byte_with_valid_fnv64_and_sha
 tests/kcount_archive.rs rehashed_spss_separated_same_bucket_duplicate_with_valid_fnv64_fails
 tests/kcount_archive.rs rehashed_spss_validation_rejects_malformed_fields_and_duplicates
 tests/kcount_archive.rs round_trip_byte_for_byte_kset_v1_u64_and_grk_u128
+tests/kcount_archive.rs spss_reads_pre_fix_cli_archives_with_unchanged_digest
 tests/kcount_archive.rs spss_rejects_every_single_byte_flip
 tests/kcount_count.rs cli_count_contracts_no_filename_leak_modality_minimizer_and_extensions
 tests/kcount_count.rs cli_default_min_qual_is_zero_and_retains_q0_bases
@@ -1074,6 +1077,7 @@ tests/kcount_preflight.rs cli_preflight_min_qual_222_223_255_and_rejects_mixed_f
 tests/kcount_preflight.rs cli_preflight_refuses_output_and_part_same_file_as_input
 tests/kcount_preflight.rs preflight_disk_size_estimates_match_actual_files_for_assembly_and_noisy_reads
 tests/kcount_preflight.rs preflight_hll_switch_regime_32000_distinct_kmers
+tests/kcount_preflight.rs preflight_k64_at_and_cg_repeats_report_two_exact_singletons
 tests/kcount_preflight.rs preflight_kset_v1_estimator_is_smooth_across_uleb_boundary
 tests/kcount_preflight.rs preflight_min_qual_exact_boundary_q19_q20_q21_and_gc_fraction
 tests/kcount_preflight.rs preflight_modality_auto_detect_mean_record_length_threshold

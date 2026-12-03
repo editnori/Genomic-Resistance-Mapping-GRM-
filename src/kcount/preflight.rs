@@ -1,11 +1,12 @@
 //! Single-pass streaming preflight estimator (`grm kcount preflight`).
 //!
-//! Uses an `ntHash`-style O(1) rolling canonical 64-bit hash feeding a
-//! HyperLogLog (`p = 14`, 16,384 1-byte registers = 16 KiB) plus an adaptive
-//! hash-prefix subsampled exact frequency map capped at 65,536 `(u64, u32)`
-//! entries (~2.1 MiB table capacity, distinct from process RSS) to estimate
-//! `F0`, `f1`, `f2+`, peak coverage, GC fraction, and expected disk footprints
-//! across `.kset` v1, `.grk`, and `.spss` archives without sorting.
+//! Uses an `ntHash2`-style O(1) rolling canonical 64-bit hash (33/31-bit split
+//! rotation, period 1,023) feeding a HyperLogLog (`p = 14`, 16,384 1-byte
+//! registers = 16 KiB) plus an adaptive hash-prefix subsampled exact frequency
+//! map capped at 65,536 `(u64, u32)` entries (~2.1 MiB table capacity, distinct
+//! from process RSS) to estimate `F0`, `f1`, `f2+`, peak coverage, GC fraction,
+//! and expected disk footprints across `.kset` v1, `.grk`, and `.spss` archives
+//! without sorting.
 
 use crate::dna::CODE;
 use crate::fasta;
@@ -42,6 +43,51 @@ const SPLITMIX64_MUL_1: u64 = 0xbf58_476d_1ce4_e5b9;
 /// Second public-domain SplitMix64 finalizer multiplier from Steele, Lea, and
 /// Flood (OOPSLA 2014, public domain).
 const SPLITMIX64_MUL_2: u64 = 0x94d0_49bb_1331_11eb;
+
+/// Mask for the upper 33-bit lane (`bits 63..31`) of the 33/31-bit split
+/// rotation (period `lcm(33, 31) = 1,023`).
+const HI33_MASK: u64 = (1u64 << 33) - 1;
+
+/// Mask for the lower 31-bit lane (`bits 30..0`) of the 33/31-bit split
+/// rotation (period `lcm(33, 31) = 1,023`).
+const LO31_MASK: u64 = (1u64 << 31) - 1;
+
+#[inline]
+fn srol1(x: u64) -> u64 {
+    let hi = x >> 31;
+    let hi_r = ((hi << 1) & HI33_MASK) | (hi >> 32);
+    let lo = x & LO31_MASK;
+    let lo_r = ((lo << 1) & LO31_MASK) | (lo >> 30);
+    (hi_r << 31) | lo_r
+}
+
+#[inline]
+fn sror1(x: u64) -> u64 {
+    let hi = x >> 31;
+    let hi_r = (hi >> 1) | ((hi & 1) << 32);
+    let lo = x & LO31_MASK;
+    let lo_r = (lo >> 1) | ((lo & 1) << 30);
+    (hi_r << 31) | lo_r
+}
+
+#[inline]
+fn srol_n(x: u64, n: u32) -> u64 {
+    let hi = x >> 31;
+    let s_hi = n % 33;
+    let hi_r = if s_hi == 0 {
+        hi
+    } else {
+        ((hi << s_hi) & HI33_MASK) | (hi >> (33 - s_hi))
+    };
+    let lo = x & LO31_MASK;
+    let s_lo = n % 31;
+    let lo_r = if s_lo == 0 {
+        lo
+    } else {
+        ((lo << s_lo) & LO31_MASK) | (lo >> (31 - s_lo))
+    };
+    (hi_r << 31) | lo_r
+}
 
 #[inline]
 fn rc_seed(code: u8) -> u64 {
@@ -193,8 +239,10 @@ fn trim_newline(line: &mut Vec<u8>) {
     }
 }
 
-/// O(1) per-base strand-invariant `ntHash`-style rolling canonical 64-bit hash
-/// supporting any `k` in `5..=64` with zero heap allocations.
+/// O(1) per-base strand-invariant `ntHash2`-style rolling canonical 64-bit hash
+/// using 33/31-bit split rotation (period `lcm(33, 31) = 1,023`, preventing
+/// 64-step rotation cancellation on periodic 64-mers) supporting any `k` in
+/// `5..=64` with zero heap allocations.
 pub struct NtHash64 {
     k: usize,
     k_u32: u32,
@@ -237,8 +285,8 @@ impl NtHash64 {
         let rc_in = rc_seed(c);
         if self.filled < self.k {
             self.ring[self.filled] = c;
-            self.fwd = self.fwd.rotate_left(1) ^ h_in;
-            self.rev ^= rc_in.rotate_left(self.filled as u32);
+            self.fwd = srol1(self.fwd) ^ h_in;
+            self.rev ^= srol_n(rc_in, self.filled as u32);
             self.filled += 1;
             if self.filled == self.k {
                 self.pos = 0;
@@ -252,9 +300,8 @@ impl NtHash64 {
             if self.pos == self.k {
                 self.pos = 0;
             }
-            self.fwd =
-                self.fwd.rotate_left(1) ^ BASE_SEED[out as usize].rotate_left(self.k_u32) ^ h_in;
-            self.rev = (self.rev ^ rc_seed(out)).rotate_right(1) ^ rc_in.rotate_left(self.km1_u32);
+            self.fwd = srol1(self.fwd) ^ srol_n(BASE_SEED[out as usize], self.k_u32) ^ h_in;
+            self.rev = sror1(self.rev ^ rc_seed(out)) ^ srol_n(rc_in, self.km1_u32);
             Some(final_mix64(self.fwd.min(self.rev)))
         }
     }
@@ -834,48 +881,49 @@ mod tests {
         assert_eq!(final_mix64(0x1234_5678_9abc_def0), 0x9629_f58e_8ec5_b906);
 
         // Fixed 12-base made-up sequence at k = 5 (8 windows, wrapping ring buffer
-        // twice and exercising both fwd < rev and rev < fwd canonical choices).
+        // twice and exercising both fwd < rev and rev < fwd canonical choices)
+        // under the 33/31-bit split rotation (period 1,023).
         let seq = [b"ACGTT".as_slice(), b"ACGCA", b"GT"].concat();
         let expected: [(u64, u64, u64); 8] = [
             (
-                0x6ad8_1610_8fc4_ef5c,
-                0xf7e9_c9e8_2a17_2e93,
-                0x49a5_c80a_396a_448d,
+                0x6ad8_1616_0fc4_ef51,
+                0xf7e9_c9ef_aa17_2e9c,
+                0x6c57_514c_d597_b8c1,
             ),
             (
-                0x83b3_9e2c_c0f5_7ead,
-                0x09f2_5ac4_319f_e899,
-                0x9385_b7c8_1e3c_2d4e,
+                0x83b3_9e28_c0f5_7ea5,
+                0x09f2_5ac5_b19f_e89a,
+                0x30c7_f272_5476_9350,
             ),
             (
-                0x6de2_844d_a2cc_9733,
-                0x21c2_5b79_b094_de88,
-                0x857e_e328_bd6a_a9cc,
+                0x6de2_844b_a2cc_973f,
+                0x21c2_5b7e_3094_de87,
+                0xff94_247e_6331_6002,
             ),
             (
-                0x91b3_e4ac_152f_7bef,
-                0x25a3_f1b6_c9d9_5a70,
-                0xc2a8_6cb9_c306_37f0,
+                0x91b3_e4ae_952f_7bea,
+                0x25a3_f1b2_49d9_5a79,
+                0xb707_f2dc_8798_370c,
             ),
             (
-                0x3cc3_bb69_4976_7f68,
-                0xe50c_6cab_7b34_b5b8,
-                0x7157_5994_dc90_b6f7,
+                0x3cc3_bb68_4976_7f6a,
+                0xe50c_6cae_7b34_b5b2,
+                0x8d52_394c_5c20_f3ac,
             ),
             (
-                0x4e82_3d7f_df52_131f,
-                0xe904_9383_1b45_2c3b,
-                0x383e_19f2_5e9f_7753,
+                0x4e82_3d79_df52_1313,
+                0xe904_9383_9b45_2c3a,
+                0x99a3_f55d_7645_26a6,
             ),
             (
-                0x6eca_0c25_0ede_e2a3,
-                0xbc14_12e3_0931_98a2,
-                0xfd1b_de00_d76d_8d47,
+                0x6eca_0c20_8ede_e2a8,
+                0xbc14_12e4_0931_98ac,
+                0x5a96_d354_9e25_1d51,
             ),
             (
-                0x4cb8_ae0f_149b_d838,
-                0xa7ed_321c_dca5_ae1f,
-                0xbb74_6e8e_4d81_f8a4,
+                0x4cb8_ae0a_149b_d832,
+                0xa7ed_321b_dca5_ae11,
+                0xda41_79a0_3ddf_7292,
             ),
         ];
 
@@ -887,6 +935,20 @@ mod tests {
             let c = CODE[b as usize];
             if let Some(h) = nth.push(c) {
                 let (want_fwd, want_rev, want_h) = expected[win_idx];
+                // Independent naive non-rolling split-rotation sum over the window.
+                let win = &seq[win_idx..win_idx + 5];
+                let mut naive_fwd = 0u64;
+                let mut naive_rev = 0u64;
+                for (i, &wb) in win.iter().enumerate() {
+                    let wc = CODE[wb as usize];
+                    naive_fwd ^= srol_n(BASE_SEED[wc as usize], (5 - 1 - i) as u32);
+                    naive_rev ^= srol_n(rc_seed(wc), i as u32);
+                }
+                let naive_h = final_mix64(naive_fwd.min(naive_rev));
+                assert_eq!(naive_fwd, want_fwd, "window {win_idx} naive fwd mismatch");
+                assert_eq!(naive_rev, want_rev, "window {win_idx} naive rev mismatch");
+                assert_eq!(naive_h, want_h, "window {win_idx} naive hash mismatch");
+
                 assert_eq!(nth.fwd, want_fwd, "window {win_idx} fwd mismatch");
                 assert_eq!(nth.rev, want_rev, "window {win_idx} rev mismatch");
                 assert_eq!(h, want_h, "window {win_idx} canonical hash mismatch");
@@ -900,6 +962,128 @@ mod tests {
         }
         assert_eq!(win_idx, expected.len());
         assert!(saw_fwd_min && saw_rev_min);
+    }
+
+    #[test]
+    fn nthash64_k64_repeats_of_length_1_2_and_4_produce_distinct_canonical_hashes() {
+        use std::collections::{BTreeMap, HashSet};
+
+        const BASES: [u8; 4] = *b"ACGT";
+        let rc_of = |s: &[u8]| -> Vec<u8> {
+            s.iter()
+                .rev()
+                .map(|&b| match b {
+                    b'A' => b'T',
+                    b'C' => b'G',
+                    b'G' => b'C',
+                    b'T' => b'A',
+                    _ => unreachable!(),
+                })
+                .collect()
+        };
+
+        // Enumerate all 64-mers formed by repeating every 1-mer (4), 2-mer (16),
+        // and 4-mer (256) to length 64, grouped by exact canonical 64-mer string.
+        let mut canon_groups: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
+        for period in [1usize, 2, 4] {
+            let total = 1usize << (2 * period);
+            let reps = 64 / period;
+            for idx in 0..total {
+                let mut unit = Vec::with_capacity(period);
+                let mut x = idx;
+                for _ in 0..period {
+                    unit.push(BASES[x & 3]);
+                    x >>= 2;
+                }
+                let seq: Vec<u8> = unit.repeat(reps);
+                assert_eq!(seq.len(), 64);
+                let rc = rc_of(&seq);
+                let canon = if seq <= rc { seq.clone() } else { rc };
+                let members = canon_groups.entry(canon).or_default();
+                if !members.contains(&seq) {
+                    members.push(seq);
+                }
+            }
+        }
+        assert_eq!(
+            canon_groups.len(),
+            136,
+            "expected exactly 136 distinct canonical periodic 64-mers"
+        );
+
+        let fresh_hash = |seq: &[u8]| -> (u64, u64) {
+            let mut nth = NtHash64::new(64);
+            let mut last = None;
+            for &b in seq {
+                last = nth.push(CODE[b as usize]);
+            }
+            (nth.fwd.min(nth.rev), last.expect("64-mer emits one hash"))
+        };
+
+        // Concatenate all 136 canonical 64-mers to verify rolling equivalence at k = 64.
+        let canon_list: Vec<Vec<u8>> = canon_groups.keys().cloned().collect();
+        let mut stream = Vec::with_capacity(canon_list.len() * 64);
+        for s in &canon_list {
+            stream.extend_from_slice(s);
+        }
+        let mut rolling = NtHash64::new(64);
+        let mut stream_hashes = Vec::with_capacity(stream.len() - 63);
+        rolling.for_each_hash(&stream, None, 0, |h| stream_hashes.push(h));
+        assert_eq!(stream_hashes.len(), stream.len() - 63);
+
+        let mut seen_hashes: HashSet<u64> = HashSet::with_capacity(136);
+        for (idx, (canon, members)) in canon_groups.iter().enumerate() {
+            let (_, h_canon) = fresh_hash(canon);
+            let rc_canon = rc_of(canon);
+            let (_, h_rc) = fresh_hash(&rc_canon);
+            assert_eq!(
+                h_canon, h_rc,
+                "k=64 strand invariance failed for periodic repeat index {idx}"
+            );
+            for member in members {
+                let (_, h_mem) = fresh_hash(member);
+                assert_eq!(
+                    h_mem, h_canon,
+                    "k=64 canonical member mismatch for repeat index {idx}"
+                );
+            }
+            assert_eq!(
+                stream_hashes[idx * 64],
+                h_canon,
+                "k=64 rolling hash diverged from fresh hash at repeat index {idx}"
+            );
+            assert!(
+                seen_hashes.insert(h_canon),
+                "k=64 canonical hash collision among periodic repeats at index {idx}"
+            );
+        }
+        assert_eq!(seen_hashes.len(), 136);
+
+        // Explicitly verify key low-complexity repeats have distinct non-zero
+        // raw fwd.min(rev) values and distinct canonical hashes.
+        let spotlight = [
+            "AT".repeat(32),
+            "CG".repeat(32),
+            "AC".repeat(32),
+            "AG".repeat(32),
+            "ACGT".repeat(16),
+        ];
+        let mut spotlight_raw: HashSet<u64> = HashSet::with_capacity(spotlight.len());
+        let mut spotlight_hash: HashSet<u64> = HashSet::with_capacity(spotlight.len());
+        for s in &spotlight {
+            let (raw_min, h) = fresh_hash(s.as_bytes());
+            assert_ne!(raw_min, 0, "spotlight repeat must have non-zero raw hash");
+            assert!(
+                spotlight_raw.insert(raw_min),
+                "spotlight repeats must have distinct raw fwd.min(rev)"
+            );
+            assert!(
+                spotlight_hash.insert(h),
+                "spotlight repeats must have distinct canonical hashes"
+            );
+        }
+        assert_eq!(spotlight_raw.len(), 5);
+        assert_eq!(spotlight_hash.len(), 5);
     }
 
     #[test]

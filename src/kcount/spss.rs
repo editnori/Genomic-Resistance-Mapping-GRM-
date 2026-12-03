@@ -581,7 +581,7 @@ fn write_spss_from_mixed_inner<K: KmerKey>(
             x <= K::reverse_complement(&space, x),
             "input key unmixes to non-canonical k-mer for k={k}"
         );
-        y.with_le_bytes(|b| fnv.bytes(b));
+        y.with_le_bytes(|b| fnv.bytes(&b[..want_width]));
         raw.push(x);
     }
     raw.par_sort_unstable();
@@ -1407,7 +1407,7 @@ fn expand_spss_buckets_from_stream<K: KmerKey>(
             .checked_add(bucket.len() as u64)
             .context("SPSS decoded k-mer count overflow")?;
         for &y in bucket {
-            y.with_le_bytes(|b| fnv.bytes(b));
+            y.with_le_bytes(|b| fnv.bytes(&b[..want_width]));
         }
     }
     ensure!(
@@ -2887,5 +2887,71 @@ mod tests {
             assert_eq!(fs::read(&out_fq).unwrap(), want);
             assert_eq!(fs::read(&out_fq_gz).unwrap(), want);
         }
+    }
+
+    #[test]
+    fn spss_k21_archive_reads_identically_as_u64_and_u128() {
+        let dir = tempfile::tempdir().unwrap();
+        let k = 21usize;
+        let space = KmerSpace64::new(k);
+        let contigs = [
+            [
+                b"ACGT".as_slice(),
+                b"CGGA",
+                b"TTCC",
+                b"AAGG",
+                b"TCGA",
+                b"CTAG",
+            ]
+            .concat(),
+            [
+                b"GGTA".as_slice(),
+                b"CCAT",
+                b"AACG",
+                b"TTGC",
+                b"GATC",
+                b"AGTC",
+            ]
+            .concat(),
+        ];
+        let mut mixed = Vec::new();
+        for seq in &contigs {
+            space.for_each_canonical(seq, |x| mixed.push(space.mix(x)));
+        }
+        mixed.sort_unstable();
+        mixed.dedup();
+        assert_eq!(mixed.len(), 8);
+
+        let dst = dir.path().join("k21_dual_width.spss");
+        write_spss_from_mixed::<u64>(&dst, "dual_k21", k, InputModality::Assembly, &mixed).unwrap();
+
+        let stream64 = open_spss_stream_from_file(&dst, File::open(&dst).unwrap(), None).unwrap();
+        let (hdr64, buckets64) = expand_spss_buckets_from_stream::<u64>(&dst, stream64).unwrap();
+
+        let stream128 = open_spss_stream_from_file(&dst, File::open(&dst).unwrap(), None).unwrap();
+        let (hdr128, buckets128) =
+            expand_spss_buckets_from_stream::<u128>(&dst, stream128).unwrap();
+
+        assert_eq!(hdr64.k, 21);
+        assert_eq!(hdr64.n_kmers, mixed.len() as u64);
+        assert_eq!(hdr64, hdr128);
+        assert_eq!(buckets64.len(), BUCKETS);
+        assert_eq!(buckets128.len(), BUCKETS);
+        for (b, (b64, b128)) in buckets64.iter().zip(buckets128.iter()).enumerate() {
+            assert_eq!(b64.len(), b128.len(), "bucket {b} length mismatch");
+            for (&k64, &k128) in b64.iter().zip(b128.iter()) {
+                assert_eq!(u128::from(k64), k128, "bucket {b} key mismatch");
+            }
+        }
+
+        let (khdr64, keys64) = expand_spss_keys::<u64>(&dst).unwrap();
+        let (khdr128, keys128) = expand_spss_keys::<u128>(&dst).unwrap();
+        assert_eq!(khdr64, hdr64);
+        assert_eq!(khdr128, hdr64);
+        assert_eq!(keys64, mixed);
+        assert_eq!(
+            keys128,
+            keys64.iter().copied().map(u128::from).collect::<Vec<_>>()
+        );
     }
 }

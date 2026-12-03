@@ -1208,3 +1208,50 @@ fn cli_preflight_case_only_difference_succeeds() {
     assert_eq!(report["k"], 21);
     assert!(report["f0_est"].as_u64().unwrap() > 0);
 }
+
+#[test]
+fn preflight_k64_at_and_cg_repeats_report_two_exact_singletons() {
+    let dir = tempfile::tempdir().unwrap();
+    let fa = dir.path().join("k64_repeats.fna");
+    let fa_text = format!(
+        ">at_rep\n{}\n>cg_rep\n{}\n",
+        "AT".repeat(32),
+        "CG".repeat(32)
+    );
+    fs::write(&fa, &fa_text).unwrap();
+
+    let pf = preflight_inputs(std::slice::from_ref(&fa), 64, 0).unwrap();
+    assert_eq!(pf.f0_est, 2);
+    assert_eq!(pf.f1_est, 2);
+    assert_eq!(pf.f2_plus_est, 0);
+    assert!(pf.sample_exact);
+    assert_eq!(pf.subsample_shift, 0);
+    assert_eq!(pf.total_kmer_occurrences, 2);
+
+    let out_json = dir.path().join("k64_repeats.json");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "preflight",
+            "--input",
+            fa.to_str().unwrap(),
+            "--k",
+            "64",
+            "--out",
+            out_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "CLI preflight k=64 failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&fs::read(&out_json).unwrap()).unwrap();
+    assert_eq!(j["f0_est"], 2);
+    assert_eq!(j["f1_est"], 2);
+    assert_eq!(j["f2_plus_est"], 0);
+    assert_eq!(j["sample_exact"], true);
+    assert_eq!(j["subsample_shift"], 0);
+    assert_eq!(j["total_kmer_occurrences"], 2);
+}
