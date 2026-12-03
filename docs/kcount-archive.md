@@ -1,6 +1,6 @@
 # Checked 2-bit SPSS simplitig archive and streaming preflight (`grm kcount`)
 
-This page documents the checked 2-bit Spectrum-Preserving String Set archive format (`src/kcount/spss.rs`), the single-pass rolling-hash HyperLogLog preflight estimator (`src/kcount/preflight.rs`), and the `grm kcount archive`, `grm kcount expand`, and `grm kcount preflight` CLI subcommands. Existing `grm count`, `grm matrix`, `.kset` v1 (`GRMKSET1`), and Revision 14 learners are unchanged.
+This page documents the checked 2-bit Spectrum-Preserving String Set archive format (`src/kcount/spss.rs`), the single-pass rolling-hash HyperLogLog preflight estimator (`src/kcount/preflight.rs`), and the `grm kcount archive`, `grm kcount expand`, and `grm kcount preflight` CLI subcommands. Existing `grm count`, `.kset` v1 (`GRMKSET1`), and Revision 14 learners are unchanged.
 
 ## 1. Checked 2-bit SPSS simplitig archive (`src/kcount/spss.rs`)
 
@@ -52,3 +52,4 @@ grm kcount inspect   --input <FILE> [--sketch <S>] [--verify] [--out <PATH>]
 ```
 
 - `grm kcount archive` requires `--out` to use the `.spss` extension, and `grm kcount expand` enforces that `--out`'s file extension matches the target format (`.kset` for `kset-v1`, `.grk` for `grk`, `.ktab` for `ktab`) and infers `--format` from `--out` when omitted.
+- `grm matrix` and `grm structure` read `.spss` (and `.grk`) files directly from `species/<slug>/ksets/` via `--input-format` (`auto`, `kset`, `grk`, `spss`) for `k = 5..=32`; `grm matrix` alone enforces the 64-genome `.spss` block limit (`SPSS_DIRECT_LIMIT = 64`) and automatic `--column-blocks 64` routing for cohorts above 64 genomes containing `.spss`; see [matrix-scaling.md](matrix-scaling.md).

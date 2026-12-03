@@ -120,6 +120,15 @@ enum Command {
     Structure {
         #[arg(long, value_delimiter = ',', required = true)]
         species: Vec<String>,
+        /// Which per-genome k-mer file format to read from
+        /// `species/<slug>/ksets/` (`auto`, `kset`, `grk`, or `spss`). Reads
+        /// each genome's file of the selected format from
+        /// `species/<slug>/ksets/` when present, and uses the cached sketch in
+        /// `counted.json` only for a genome with no file of the format read.
+        /// Under `auto`, a genome with two or more formats on disk is refused
+        /// until an explicit `--input-format` is passed.
+        #[arg(long, value_enum, default_value_t = MatrixInputFormatArg::Auto)]
+        input_format: MatrixInputFormatArg,
     },
     /// Merge ksets into the species pattern matrix.
     Matrix {
@@ -130,12 +139,22 @@ enum Command {
         #[arg(long, default_value_t = PIPELINE_MIN_SUPPORT)]
         min_support: u32,
         /// Merge this many genomes at a time through column-block partials
-        /// instead of opening every kset at once. A multiple of 64. The
-        /// matrix files are the same; the ksets are kept. Unlike the default
-        /// merge, it refuses a kset whose genome or digest differs from
-        /// counted.json (docs/matrix-scaling.md).
+        /// instead of opening every kset at once. A multiple of 64; a `.spss`
+        /// column block holds at most 64 `.spss` genomes, and cohorts above 64
+        /// genomes containing `.spss` inputs auto-route through 64-genome
+        /// blocks when omitted. The matrix files are the same; the ksets are
+        /// kept. Unlike the default `.kset`-only merge, it refuses an input
+        /// whose genome or digest differs from counted.json
+        /// (docs/matrix-scaling.md).
         #[arg(long, value_parser = parse_column_blocks)]
         column_blocks: Option<usize>,
+        /// Which per-genome k-mer file format to read from
+        /// `species/<slug>/ksets/` (`auto`, `kset`, `grk`, or `spss`). Under
+        /// `auto`, each genome must have a single format on disk; if two or
+        /// more formats exist for the same genome, the command stops and asks
+        /// for an explicit `--input-format`.
+        #[arg(long, value_enum, default_value_t = MatrixInputFormatArg::Auto, conflicts_with = "disk_sparse")]
+        input_format: MatrixInputFormatArg,
         /// Count and merge one column block at a time, keeping 30 GiB free.
         #[arg(long, conflicts_with = "column_blocks")]
         disk_sparse: bool,
@@ -850,11 +869,17 @@ fn run(cli: Cli) -> Result<()> {
             require_catalog(&layout, k, allow_missing_catalog)?;
             species.iter().try_for_each(|s| count(&layout, s, k))
         }
-        Command::Structure { species } => species.iter().try_for_each(|s| structure(&layout, s)),
+        Command::Structure {
+            species,
+            input_format,
+        } => species
+            .iter()
+            .try_for_each(|s| structure_with(&layout, s, input_format.into())),
         Command::Matrix {
             species,
             min_support,
             column_blocks,
+            input_format,
             disk_sparse,
             block_width,
             allow_missing_catalog,
@@ -865,9 +890,9 @@ fn run(cli: Cli) -> Result<()> {
                     matrix_sparse(&layout, s, min_support, width, allow_missing_catalog)
                 })
             } else {
-                species
-                    .iter()
-                    .try_for_each(|s| matrix_with(&layout, s, min_support, column_blocks))
+                species.iter().try_for_each(|s| {
+                    matrix_with(&layout, s, min_support, column_blocks, input_format.into())
+                })
             }
         }
         Command::Learn {
@@ -1366,14 +1391,22 @@ fn count_to_matrix_with_mode(
     }
     // Structure and matrix each record the counts they were built from, so
     // comparing them with the new counts alone decides each rebuild.
+    // `count_with` writes `.kset` files, so read `.kset` explicitly rather
+    // than failing on any leftover `.grk` or `.spss` files in `ksets/`.
     let stale = stale_stages();
     if stale.structure {
-        structure(layout, slug)?;
+        structure_with(layout, slug, grm::species::KmerInputFormat::Kset)?;
     } else {
         eprintln!("{slug}: structure matches the counted genomes, k, and ksets; reusing it");
     }
     if stale.matrix {
-        matrix(layout, slug, PIPELINE_MIN_SUPPORT)
+        matrix_with(
+            layout,
+            slug,
+            PIPELINE_MIN_SUPPORT,
+            None,
+            grm::species::KmerInputFormat::Kset,
+        )
     } else {
         eprintln!("{slug}: matrix matches the counted genomes, k, and ksets; reusing it");
         Ok(())
@@ -1427,9 +1460,18 @@ fn count_with(layout: &Layout, slug: &str, k: usize, catalog: Option<&Catalog>) 
     Ok(())
 }
 
+#[cfg(test)]
 fn structure(layout: &Layout, slug: &str) -> Result<()> {
+    structure_with(layout, slug, grm::species::KmerInputFormat::Auto)
+}
+
+fn structure_with(
+    layout: &Layout,
+    slug: &str,
+    format: grm::species::KmerInputFormat,
+) -> Result<()> {
     let started = std::time::Instant::now();
-    let s = grm::species::structure(layout, slug)?;
+    let s = grm::species::structure_with_format(layout, slug, format)?;
     log_structure(slug, &s, started);
     Ok(())
 }
@@ -1461,8 +1503,15 @@ fn parse_column_blocks(s: &str) -> std::result::Result<usize, String> {
     Ok(width)
 }
 
+#[cfg(test)]
 fn matrix(layout: &Layout, slug: &str, min_support: u32) -> Result<()> {
-    matrix_with(layout, slug, min_support, None)
+    matrix_with(
+        layout,
+        slug,
+        min_support,
+        None,
+        grm::species::KmerInputFormat::Auto,
+    )
 }
 
 fn matrix_with(
@@ -1470,9 +1519,11 @@ fn matrix_with(
     slug: &str,
     min_support: u32,
     column_blocks: Option<usize>,
+    format: grm::species::KmerInputFormat,
 ) -> Result<()> {
     let started = std::time::Instant::now();
-    let s = grm::species::build_matrix(layout, slug, min_support, column_blocks)?;
+    let s =
+        grm::species::build_matrix_with_format(layout, slug, min_support, column_blocks, format)?;
     log_matrix(slug, &s, started);
     Ok(())
 }
@@ -1946,6 +1997,25 @@ struct DrugNameRow<'a> {
     class: String,
     #[serde(flatten)]
     resolution: &'a drugs::Resolution,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum MatrixInputFormatArg {
+    Auto,
+    Kset,
+    Grk,
+    Spss,
+}
+
+impl From<MatrixInputFormatArg> for grm::species::KmerInputFormat {
+    fn from(f: MatrixInputFormatArg) -> Self {
+        match f {
+            MatrixInputFormatArg::Auto => Self::Auto,
+            MatrixInputFormatArg::Kset => Self::Kset,
+            MatrixInputFormatArg::Grk => Self::Grk,
+            MatrixInputFormatArg::Spss => Self::Spss,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -3834,9 +3904,62 @@ mod tests {
                 "--column-blocks",
                 "64",
             ][..],
+            &[
+                "grm",
+                "matrix",
+                "--species",
+                "s",
+                "--disk-sparse",
+                "--input-format",
+                "grk",
+            ][..],
+            &[
+                "grm",
+                "matrix",
+                "--species",
+                "s",
+                "--disk-sparse",
+                "--input-format",
+                "spss",
+            ][..],
             &["grm", "pipeline", "--disk-sparse", "--drop-ksets"][..],
         ] {
             assert_eq!(kind(args), Some(ArgumentConflict), "{args:?}");
+        }
+        // `--disk-sparse` alone keeps working alongside `--input-format`'s default.
+        let sparse = parse(&["grm", "matrix", "--species", "s", "--disk-sparse"]).unwrap();
+        let Command::Matrix {
+            disk_sparse,
+            input_format,
+            ..
+        } = sparse.command
+        else {
+            panic!("parsed another command");
+        };
+        assert!(disk_sparse);
+        assert_eq!(input_format, MatrixInputFormatArg::Auto);
+        for (flag, expect) in [
+            ("auto", MatrixInputFormatArg::Auto),
+            ("kset", MatrixInputFormatArg::Kset),
+            ("grk", MatrixInputFormatArg::Grk),
+            ("spss", MatrixInputFormatArg::Spss),
+        ] {
+            let Command::Matrix { input_format, .. } =
+                parse(&["grm", "matrix", "--species", "s", "--input-format", flag])
+                    .unwrap()
+                    .command
+            else {
+                panic!("parsed another command");
+            };
+            assert_eq!(input_format, expect, "matrix {flag}");
+            let Command::Structure { input_format, .. } =
+                parse(&["grm", "structure", "--species", "s", "--input-format", flag])
+                    .unwrap()
+                    .command
+            else {
+                panic!("parsed another command");
+            };
+            assert_eq!(input_format, expect, "structure {flag}");
         }
     }
 
@@ -4129,6 +4252,20 @@ mod tests {
         assert_eq!(still_marked(&layout), (false, false));
         let m = FeatureMatrix::load(&layout.matrix_dir(SLUG)).unwrap();
         assert_eq!(m.summary.genomes, ["g0", "g1", "g2", "g3", "g4"]);
+    }
+
+    #[test]
+    fn count_to_matrix_reads_kset_explicitly_past_leftover_grk() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = fixture(dir.path());
+        // Seed a leftover .grk beside where `count_with` will write g0.kset;
+        // `grm pipeline` (`count_to_matrix`) must read its freshly written
+        // `.kset` files rather than tripping on auto-mode ambiguity.
+        std::fs::create_dir_all(layout.kset_dir(SLUG)).unwrap();
+        std::fs::write(layout.kset_dir(SLUG).join("g0.grk"), b"GRMKGR1\0leftover").unwrap();
+        count_to_matrix(&layout, SLUG, PIPELINE_K).unwrap();
+        assert!(layout.species_dir(SLUG).join("structure.json").exists());
+        assert!(layout.matrix_dir(SLUG).join("matrix.json").exists());
     }
 
     #[test]
