@@ -4543,19 +4543,21 @@ mod tests {
     }
 
     /// G16: files are removed in sorted order and the first failure stops the
-    /// run. `a` sorts before the directory `m` named like a selective file, so
-    /// it is already gone when the error hits; `z` sorts after it and stays.
-    /// A reversed order or an error that is skipped over leaves the other
-    /// result.
+    /// run. Entries are created on disk in `z`, `a`, `m` order so neither
+    /// creation order nor reverse creation order is sorted (`a`, `m`, `z`).
+    /// `a` sorts before the directory `m` named like a selective file, so it
+    /// is already gone when the error hits; `z` sorts after it and stays.
+    /// Dropping the sort, reversing the order, or skipping the error leaves
+    /// the wrong set on disk.
     #[test]
     fn remove_dataset_outputs_removes_in_sorted_order_and_stops_at_the_bad_entry() {
         let dir = tempfile::tempdir().unwrap();
         let first = dir.path().join("sp__amp.a-s1.selective.json");
         let bad = dir.path().join("sp__amp.m-s1.selective.json");
         let last = dir.path().join("sp__amp.z-s1.selective.json");
+        std::fs::write(&last, b"{}").unwrap();
         std::fs::write(&first, b"{}").unwrap();
         std::fs::create_dir(&bad).unwrap();
-        std::fs::write(&last, b"{}").unwrap();
 
         let err = remove_dataset_outputs_in(dir.path(), "sp__amp")
             .expect_err("a directory named like a selective file must be an error");
@@ -4572,6 +4574,117 @@ mod tests {
         assert!(
             last.exists(),
             "the file sorting after the bad entry must not be reached"
+        );
+    }
+
+    /// Ruling 144, Finding 1: an unreadable output directory (mode 0300,
+    /// write+execute without read) must return an error naming the directory
+    /// and leave existing matching selective files intact byte for byte.
+    #[cfg(unix)]
+    #[test]
+    fn remove_dataset_outputs_errors_on_unreadable_mode_0300_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreMode {
+            path: PathBuf,
+            mode: u32,
+        }
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(
+                    &self.path,
+                    std::fs::Permissions::from_mode(self.mode),
+                );
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sel = dir.path().join("sel");
+        std::fs::create_dir(&sel).unwrap();
+        let file_a = sel.join("sp__amp.a-s1.selective.json");
+        let file_b = sel.join("sp__amp.b-s1.selective.json");
+        let bytes_a = br#"{"file":"a"}"#;
+        let bytes_b = br#"{"file":"b"}"#;
+        std::fs::write(&file_a, bytes_a).unwrap();
+        std::fs::write(&file_b, bytes_b).unwrap();
+
+        let _guard = RestoreMode {
+            path: sel.clone(),
+            mode: 0o700,
+        };
+        std::fs::set_permissions(&sel, std::fs::Permissions::from_mode(0o300)).unwrap();
+
+        if std::fs::read_dir(&sel).is_ok() {
+            eprintln!("skip: mode 0300 directory is still listable (likely running as root)");
+            return;
+        }
+
+        let err = remove_dataset_outputs_in(&sel, "sp__amp")
+            .expect_err("an unreadable mode 0300 directory must return an error");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(&sel.display().to_string()),
+            "the error must name the unreadable directory: {text}"
+        );
+
+        std::fs::set_permissions(&sel, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            std::fs::read(&file_a).unwrap(),
+            bytes_a,
+            "first selective file must stay intact byte for byte"
+        );
+        assert_eq!(
+            std::fs::read(&file_b).unwrap(),
+            bytes_b,
+            "second selective file must stay intact byte for byte"
+        );
+    }
+
+    /// Ruling 144, Finding 2: symlinks matching a fallen dataset's prefix are
+    /// unlinked themselves without touching or removing their target files
+    /// (whether outside the output directory or belonging to another dataset).
+    #[cfg(unix)]
+    #[test]
+    fn remove_dataset_outputs_removes_symlinks_without_touching_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let sel = dir.path().join("sel");
+        std::fs::create_dir(&sel).unwrap();
+
+        let outside_target = dir.path().join("outside.json");
+        let outside_bytes = b"outside-sentinel";
+        std::fs::write(&outside_target, outside_bytes).unwrap();
+
+        let other_ds_target = sel.join("sp__gen.study-s1.selective.json");
+        let other_ds_bytes = b"other-dataset-sentinel";
+        std::fs::write(&other_ds_target, other_ds_bytes).unwrap();
+
+        let link_out = sel.join("sp__amp.linkout-s1.selective.json");
+        let link_other = sel.join("sp__amp.linkother-s1.selective.json");
+        std::os::unix::fs::symlink(&outside_target, &link_out).unwrap();
+        std::os::unix::fs::symlink(&other_ds_target, &link_other).unwrap();
+
+        let removed = remove_dataset_outputs_in(&sel, "sp__amp").unwrap();
+        assert_eq!(removed, 2);
+
+        assert_eq!(
+            std::fs::symlink_metadata(&link_out).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+            "symlink pointing outside output directory must be removed"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&link_other).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound,
+            "symlink pointing to another dataset must be removed"
+        );
+        assert_eq!(
+            std::fs::read(&outside_target).unwrap(),
+            outside_bytes,
+            "outside symlink target must stay intact byte for byte"
+        );
+        assert_eq!(
+            std::fs::read(&other_ds_target).unwrap(),
+            other_ds_bytes,
+            "other dataset symlink target must stay intact byte for byte"
         );
     }
 

@@ -4269,6 +4269,11 @@ fn cli_removes_selective_outputs_and_logs_count_when_dataset_falls_below_min_cla
     );
 
     std::fs::write(&unrelated, br#"{"keep":true}"#).unwrap();
+    // Place a 3rd synthetic matching selective file so the fallen run logs
+    // count 3 (catching any hardcoded 2 or clamp on plural removal counts).
+    let mero_extra = sel.join("synth__meropenem.extra-s42.selective.json");
+    std::fs::write(&mero_extra, br#"{"synthetic_extra":true}"#).unwrap();
+    assert!(mero_extra.exists());
     let cipro_rep_bytes = std::fs::read(&cipro_rep).unwrap();
     let cipro_rnd_bytes = std::fs::read(&cipro_rnd).unwrap();
     let cipro_lin_bytes = std::fs::read(&cipro_lin).unwrap();
@@ -4292,8 +4297,8 @@ fn cli_removes_selective_outputs_and_logs_count_when_dataset_falls_below_min_cla
     assert_eq!(dropped_r, 10);
     std::fs::write(&pheno_path, kept_lines.join("\n")).unwrap();
 
-    // 3. Re-run without --force: meropenem falls below min_class, removing both
-    // its report and both selective files, and printing one line with count 2.
+    // 3. Re-run without --force: meropenem falls below min_class, removing
+    // its report and all 3 selective files, and printing one line with count 3.
     let out_below = run_grm(
         &[
             "--data",
@@ -4323,6 +4328,10 @@ fn cli_removes_selective_outputs_and_logs_count_when_dataset_falls_below_min_cla
     assert!(
         !mero_lin.exists(),
         "below-min-class dataset lineage selective file must be removed"
+    );
+    assert!(
+        !mero_extra.exists(),
+        "below-min-class dataset extra selective file must be removed"
     );
     let remaining_mero: Vec<String> = std::fs::read_dir(&sel)
         .unwrap()
@@ -4366,8 +4375,8 @@ fn cli_removes_selective_outputs_and_logs_count_when_dataset_falls_below_min_cla
         .collect();
     assert_eq!(
         selective_lines,
-        vec!["    synth__meropenem: removed 2 earlier selective files"],
-        "expected one stderr line naming synth__meropenem and 2 removed selective files:\n{stderr_below}"
+        vec!["    synth__meropenem: removed 3 earlier selective files"],
+        "expected one stderr line naming synth__meropenem and 3 removed selective files:\n{stderr_below}"
     );
 
     // 4. Orphaned selective file with report already absent: still removed and
@@ -4458,8 +4467,10 @@ fn cli_stops_naming_the_path_when_a_fallen_datasets_selective_name_is_a_director
         "initial run failed: {}",
         String::from_utf8_lossy(&out_init.stderr)
     );
+    let mero_rep = layout.results_dir("synth").join("synth__meropenem.json");
     let mero_rnd = sel.join("synth__meropenem.random-s42.selective.json");
     let mero_lin = sel.join("synth__meropenem.lineage-s42.selective.json");
+    assert!(mero_rep.exists(), "initial meropenem report missing");
     assert!(mero_rnd.exists() && mero_lin.exists());
 
     // Shrink meropenem below its class minimum (25): 20 R rows remain.
@@ -4494,6 +4505,10 @@ fn cli_stops_naming_the_path_when_a_fallen_datasets_selective_name_is_a_director
         stderr.contains(bad.to_str().unwrap()),
         "stderr must name {}:\n{stderr}",
         bad.display()
+    );
+    assert!(
+        !mero_rep.exists(),
+        "the earlier report must already be removed even when selective removal stops on a bad entry"
     );
     assert!(bad.is_dir(), "the directory must be left alone");
     assert!(

@@ -621,9 +621,11 @@ src/lib.rs learn::selective::tests::distance_and_joint_thresholds_exclude_cap_an
 src/lib.rs learn::selective::tests::fold_safe_distances_never_read_outer_test_or_same_inner_fold
 src/lib.rs learn::selective::tests::hand_computed_accounting_and_conformal_both_vs_empty
 src/lib.rs learn::selective::tests::joint_risk_model_is_monotone_and_handles_constant_margin_scm
+src/lib.rs learn::selective::tests::remove_dataset_outputs_errors_on_unreadable_mode_0300_directory
 src/lib.rs learn::selective::tests::remove_dataset_outputs_errors_when_output_path_is_a_plain_file
 src/lib.rs learn::selective::tests::remove_dataset_outputs_removes_in_sorted_order_and_stops_at_the_bad_entry
 src/lib.rs learn::selective::tests::remove_dataset_outputs_removes_only_target_dataset_selective_files
+src/lib.rs learn::selective::tests::remove_dataset_outputs_removes_symlinks_without_touching_targets
 src/lib.rs learn::selective::tests::retention_count_is_exact_floor_without_float_underflow
 src/lib.rs learn::selective::tests::sigmoid_and_joint_risk_fit_match_hand_computed_reference
 src/lib.rs learn::selective::tests::sketch_inputs_sha256_tracks_sources_missing_malformed_and_active_mask
