@@ -2438,14 +2438,20 @@ fn err_text<T>(r: anyhow::Result<T>) -> String {
 fn repeated_keys_in_target_and_qc_files_are_refused_naming_the_key() {
     let dir = tempfile::tempdir().unwrap();
     let k = 21;
-    let kmers = gen_distinct_kmers_u64(134001, k, 3);
-    let list = serde_json::to_string(&kmers).unwrap();
+    let kmers = gen_distinct_kmers_u64(134001, k, 6);
+    let list = serde_json::to_string(&kmers[0..3]).unwrap();
+    let other_list = serde_json::to_string(&kmers[3..6]).unwrap();
 
     // Target files: a bad value first and a good one second must not read as the good one.
     let target_cases: Vec<(&str, String, &str)> = vec![
         (
             "top_level_k",
             format!(r#"{{"k": 4, "k": {k}, "targets": {{"locus": {list}}}}}"#),
+            "\"k\"",
+        ),
+        (
+            "top_level_k_non_adjacent",
+            format!(r#"{{"k": 4, "targets": {{"locus": {list}}}, "k": {k}}}"#),
             "\"k\"",
         ),
         (
@@ -2456,6 +2462,25 @@ fn repeated_keys_in_target_and_qc_files_are_refused_naming_the_key() {
         (
             "inside_targets",
             format!(r#"{{"k": {k}, "targets": {{"locus": [], "locus": {list}}}}}"#),
+            "\"locus\"",
+        ),
+        (
+            "inside_targets_non_adjacent",
+            format!(
+                r#"{{"k": {k}, "targets": {{"locus": [], "other_locus": {other_list}, "locus": {list}}}}}"#
+            ),
+            "\"locus\"",
+        ),
+        (
+            "depth3_in_extra_object",
+            format!(
+                r#"{{"k": {k}, "targets": {{"locus": {list}}}, "extra": {{"inner": {{"dup": 1, "dup": 2}}}}}}"#
+            ),
+            "\"dup\"",
+        ),
+        (
+            "inside_targets_escaped_spelling",
+            format!(r#"{{"k": {k}, "targets": {{"locus": [], "l\u006fcus": {list}}}}}"#),
             "\"locus\"",
         ),
     ];
@@ -2471,19 +2496,39 @@ fn repeated_keys_in_target_and_qc_files_are_refused_naming_the_key() {
             "target case {label}: error must say the key repeats, got: {msg}"
         );
     }
-    // The same file without the repeat reads.
+    // The same files without the repeat read cleanly.
     let good = write_text(
         dir.path(),
         "t_good.json",
         &format!(r#"{{"k": {k}, "targets": {{"locus": {list}}}}}"#),
     );
     TargetPanel::load(&good).unwrap();
+    let good_depth3 = write_text(
+        dir.path(),
+        "t_good_depth3.json",
+        &format!(
+            r#"{{"k": {k}, "targets": {{"locus": {list}}}, "extra": {{"inner": {{"dup": 1}}}}}}"#
+        ),
+    );
+    TargetPanel::load(&good_depth3).unwrap();
+    let good_escaped = write_text(
+        dir.path(),
+        "t_good_escaped.json",
+        &format!(r#"{{"k": {k}, "targets": {{"\u006cocus": {list}}}}}"#),
+    );
+    let tp_escaped = TargetPanel::load(&good_escaped).unwrap();
+    assert!(tp_escaped.targets.contains_key("locus"));
 
-    // QC files: bare, wrapper, nested in the wrapper, inside an ignored value, escaped spelling.
+    // QC files: bare, non-adjacent, wrapper, nested in the wrapper, inside an ignored value, depth 3, escaped spelling.
     let qc_cases: &[(&str, &str, &str)] = &[
         (
             "bare",
             r#"{"gc_fraction": 2.0, "gc_fraction": 0.5}"#,
+            "\"gc_fraction\"",
+        ),
+        (
+            "bare_non_adjacent",
+            r#"{"gc_fraction": 2.0, "n50": 100, "gc_fraction": 0.5}"#,
             "\"gc_fraction\"",
         ),
         (
@@ -2498,9 +2543,19 @@ fn repeated_keys_in_target_and_qc_files_are_refused_naming_the_key() {
         ),
         ("nested_in_qc", r#"{"qc": {"n50": 1, "n50": 2}}"#, "\"n50\""),
         (
+            "nested_in_qc_non_adjacent",
+            r#"{"sample": "s", "qc": {"n50": 1, "total_reads": 5, "n50": 2}}"#,
+            "\"n50\"",
+        ),
+        (
             "nested_in_ignored_object",
             r#"{"qc": {"n50": 1}, "histogram": {"3": 1, "3": 2}}"#,
             "\"3\"",
+        ),
+        (
+            "depth3_in_ignored_object",
+            r#"{"qc": {"n50": 1}, "histogram": {"inner": {"dup": 1, "dup": 2}}}"#,
+            "\"dup\"",
         ),
         (
             "nested_in_ignored_array",
@@ -2509,7 +2564,7 @@ fn repeated_keys_in_target_and_qc_files_are_refused_naming_the_key() {
         ),
         (
             "escaped_spelling",
-            r#"{"gc_fraction": 2.0, "gc_fraction": 0.5}"#,
+            r#"{"gc_fraction": 2.0, "gc\u005ffraction": 0.5}"#,
             "\"gc_fraction\"",
         ),
         (
@@ -2537,6 +2592,20 @@ fn repeated_keys_in_target_and_qc_files_are_refused_naming_the_key() {
         r#"{"qc": {"n50": 1}, "histogram": {"n50": 5}}"#,
     );
     assert_eq!(load_qc_metrics(&ok).unwrap().n50, Some(1));
+    // Depth-3 object without repeat reads cleanly.
+    let ok_depth3 = write_text(
+        dir.path(),
+        "q_good_depth3.json",
+        r#"{"qc": {"n50": 1}, "histogram": {"inner": {"dup": 1}}}"#,
+    );
+    assert_eq!(load_qc_metrics(&ok_depth3).unwrap().n50, Some(1));
+    // A single \u-escaped key without repeat reads cleanly.
+    let ok_escaped = write_text(
+        dir.path(),
+        "q_good_escaped.json",
+        r#"{"\u0067c_fraction": 0.5}"#,
+    );
+    assert_eq!(load_qc_metrics(&ok_escaped).unwrap().gc_fraction, Some(0.5));
 }
 
 #[test]
@@ -3000,6 +3069,11 @@ fn help_states_the_unchecked_kset_v1_note_h01() {
             "{args:?} help must carry the unchecked .kset v1 note, got: {h}"
         );
     }
+    let h = help_text(&["kcount"]);
+    assert!(
+        h.contains("`.kset` v1 carries no digest and passes unchecked in `op` and `matrix-export`"),
+        "kcount help must carry the unchecked .kset v1 note, got: {h}"
+    );
 }
 
 #[test]
@@ -3024,7 +3098,7 @@ fn help_lists_the_accepted_qc_keys_and_the_null_rule_and_names_no_struct() {
     for key in QC_FIELDS.iter().chain(QC_METADATA_KEYS.iter()) {
         assert!(h.contains(key), "dosage help must list {key}");
     }
-    assert!(h.contains("A `null` value is refused"));
+    assert!(h.contains("A `null` value in one of the 11 QC fields is refused"));
     assert!(h.contains("a missing field is allowed"));
     for banned in ["ReadQcMetrics", "CountSummary", "DosageQcVector"] {
         assert!(!h.contains(banned), "dosage help must not name {banned}");
@@ -3107,6 +3181,10 @@ fn cli_dosage_accepts_kcount_count_meta_out_as_qc_json() {
             "meta-out missing expected CountSummary key {key}"
         );
     }
+    assert!(
+        meta_json["max_count"].is_null(),
+        "meta-out max_count must be null when --max-count is omitted"
+    );
     let meta_qc = meta_json["qc"].as_object().unwrap();
     assert_eq!(
         meta_qc.len(),
@@ -3222,4 +3300,162 @@ fn cli_dosage_accepts_kcount_count_meta_out_as_qc_json() {
         loaded.singleton_fraction,
         Some(summary.qc.singleton_fraction)
     );
+}
+
+#[test]
+fn qc_wrapper_with_max_count_null_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let qc_path = write_text(
+        dir.path(),
+        "qc_max_count_null.json",
+        r#"{"sample": "s", "k": 21, "max_count": null, "qc": {"total_reads": 15, "n50": 120}}"#,
+    );
+    let qc = load_qc_metrics(&qc_path).unwrap();
+    assert_eq!(qc.total_reads, Some(15));
+    assert_eq!(qc.n50, Some(120));
+    assert_eq!(qc.gc_fraction, None);
+
+    let k = 21;
+    let core = gen_distinct_kmers_u64(158001, k, 10);
+    let panel = CorePanel::new(k, InputType::Reads, None, core.clone()).unwrap();
+    let panel_path = write_text(
+        dir.path(),
+        "panel_max_count_null.json",
+        &serde_json::to_string(&panel).unwrap(),
+    );
+    let items: Vec<(String, u32)> = core.iter().map(|s| (s.clone(), 20)).collect();
+    let tab_path = dir.path().join("max_count_null.ktab");
+    write_ktab_u64(&tab_path, "sample", k, InputModality::Reads, &items);
+    let out_path = dir.path().join("dosage_max_count_null.json");
+
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "dosage",
+            "--table",
+            tab_path.to_str().unwrap(),
+            "--core-panel",
+            panel_path.to_str().unwrap(),
+            "--qc-json",
+            qc_path.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "grm kcount dosage failed on wrapper with max_count null: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let dj: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&out_path).unwrap()).unwrap();
+    assert_eq!(dj["dosage_status"], "ok");
+    assert_eq!(dj["qc"]["total_reads"], serde_json::json!(15));
+    assert_eq!(dj["qc"]["n50"], serde_json::json!(120));
+    assert!(dj["qc"]["gc_fraction"].is_null());
+}
+
+#[test]
+fn target_list_keeps_names_differing_only_in_letter_case_n08() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let pool = gen_distinct_kmers_u64(158008, k, 16);
+    let core = pool[0..10].to_vec();
+    let alpha_upper = pool[10..13].to_vec();
+    let alpha_lower = pool[13..16].to_vec();
+
+    let panel = CorePanel::new(k, InputType::Reads, None, core.clone()).unwrap();
+    let panel_path = write_text(
+        dir.path(),
+        "panel_n08.json",
+        &serde_json::to_string(&panel).unwrap(),
+    );
+    let targets_path = write_text(
+        dir.path(),
+        "targets_n08.json",
+        &serde_json::to_string(&serde_json::json!({
+            "k": k,
+            "targets": {
+                "AlphaLocus": alpha_upper,
+                "alphalocus": alpha_lower,
+            }
+        }))
+        .unwrap(),
+    );
+    let tp = TargetPanel::load(&targets_path).unwrap();
+    assert_eq!(tp.targets.len(), 2);
+    assert!(tp.targets.contains_key("AlphaLocus"));
+    assert!(tp.targets.contains_key("alphalocus"));
+
+    let mut items: Vec<(String, u32)> = core.iter().map(|s| (s.clone(), 20)).collect();
+    items.extend(alpha_upper.iter().map(|s| (s.clone(), 40)));
+    items.extend(alpha_lower.iter().map(|s| (s.clone(), 60)));
+    let tab_path = dir.path().join("n08.ktab");
+    write_ktab_u64(&tab_path, "sample", k, InputModality::Reads, &items);
+
+    let rep = extract_sample_dosage(&tab_path, &panel, Some(&tp), None, &DosageConfig::default())
+        .unwrap();
+    assert_eq!(rep.dosage_status, DosageStatus::Ok);
+    assert_eq!(rep.d_core, 20.0);
+    assert_eq!(rep.targets.len(), 2);
+
+    let upper_rep = rep
+        .targets
+        .iter()
+        .find(|t| t.target == "AlphaLocus")
+        .expect("report missing AlphaLocus");
+    assert_eq!(upper_rep.detected_kmers, 3);
+    assert_eq!(upper_rep.median_raw_count, 40.0);
+    assert_eq!(upper_rep.normalized_dosage, Some(2.0));
+
+    let lower_rep = rep
+        .targets
+        .iter()
+        .find(|t| t.target == "alphalocus")
+        .expect("report missing alphalocus");
+    assert_eq!(lower_rep.detected_kmers, 3);
+    assert_eq!(lower_rep.median_raw_count, 60.0);
+    assert_eq!(lower_rep.normalized_dosage, Some(3.0));
+
+    let out_path = dir.path().join("dosage_n08.json");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "dosage",
+            "--table",
+            tab_path.to_str().unwrap(),
+            "--core-panel",
+            panel_path.to_str().unwrap(),
+            "--targets",
+            targets_path.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "grm kcount dosage failed on case-distinct target names: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let dj: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&out_path).unwrap()).unwrap();
+    assert_eq!(dj["dosage_status"], "ok");
+    let targets = dj["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 2);
+    let upper_cli = targets
+        .iter()
+        .find(|t| t["target"] == "AlphaLocus")
+        .expect("CLI report missing AlphaLocus");
+    assert_eq!(upper_cli["median_raw_count"], serde_json::json!(40.0));
+    assert_eq!(upper_cli["normalized_dosage"], serde_json::json!(2.0));
+    let lower_cli = targets
+        .iter()
+        .find(|t| t["target"] == "alphalocus")
+        .expect("CLI report missing alphalocus");
+    assert_eq!(lower_cli["median_raw_count"], serde_json::json!(60.0));
+    assert_eq!(lower_cli["normalized_dosage"], serde_json::json!(3.0));
 }

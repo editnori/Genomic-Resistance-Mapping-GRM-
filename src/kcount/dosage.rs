@@ -582,11 +582,11 @@ const QC_FIELD_KEYS: &[&str] = &[
 /// `"qc"`, is refused, so a count-summary file with extra keys is refused.
 ///
 /// A present field decodes to `Some(...)` and a missing field stays `None`
-/// (JSON `null` in the report). A `null` value is refused and the error names
-/// the field; a missing field is allowed. An object that writes the same key
-/// twice, at any depth, is refused and the error names the key. Fractions
-/// outside `[0.0, 1.0]`, negative read lengths, and non-finite or non-numeric
-/// values are refused.
+/// (JSON `null` in the report). A `null` value in one of the 11 QC fields is
+/// refused and the error names the field; a missing field is allowed. An object
+/// that writes the same key twice, at any depth, is refused and the error names
+/// the key. Fractions outside `[0.0, 1.0]`, negative read lengths, and
+/// non-finite or non-numeric values are refused.
 pub fn load_qc_metrics(path: &Path) -> Result<DosageQcVector> {
     let bytes = fs::read(path).with_context(|| format!("read qc json {}", path.display()))?;
     refuse_repeated_keys(&bytes).with_context(|| format!("parse qc json {}", path.display()))?;

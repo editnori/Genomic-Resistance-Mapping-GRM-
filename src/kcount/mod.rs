@@ -424,9 +424,10 @@ pub enum KcountCommand {
         /// `saturated_counts`, `presence_only`, `spilled_to_disk`,
         /// `partitions`, `minimizer_len`, `fnv64`, `keys_sha256`,
         /// `counts_sha256`, `sketch_hex`, and `histogram`; a count-summary
-        /// file with extra keys is refused. A `null` value is refused, a
-        /// missing field is allowed, and a key written twice in one object is
-        /// refused. When omitted, every QC field serializes as JSON `null`.
+        /// file with extra keys is refused. A `null` value in one of the 11 QC
+        /// fields is refused, a missing field is allowed, and a key written
+        /// twice in one object is refused. When omitted, every QC field
+        /// serializes as JSON `null`.
         #[arg(long)]
         qc_json: Option<PathBuf>,
         /// Minimum count required for a k-mer to count as detected.
