@@ -1439,6 +1439,18 @@ impl GrKsetReader {
         Ok(got)
     }
 
+    /// Re-checks the on-disk 32-byte digest slot and file length against the
+    /// open-time values verified when this `.grk` reader was opened.
+    pub fn verify_digest_slot_and_len(&self) -> Result<()> {
+        verify_open_digest_slot_and_len(
+            &self.file,
+            self.file_len,
+            GRK_DIGEST_START,
+            &self.digest_sha256,
+            "GRMKGR1",
+        )
+    }
+
     pub fn bucket_len(&self, bucket: usize) -> usize {
         self.counts[bucket] as usize
     }
@@ -1934,6 +1946,18 @@ impl KtabReader {
         Ok(got)
     }
 
+    /// Re-checks the on-disk 32-byte digest slot and file length against the
+    /// open-time values verified when this `.ktab` reader was opened.
+    pub fn verify_digest_slot_and_len(&self) -> Result<()> {
+        verify_open_digest_slot_and_len(
+            &self.file,
+            self.file_len,
+            KTAB_DIGEST_START,
+            &self.digest_sha256,
+            "GRMKTB1",
+        )
+    }
+
     pub fn bucket_len(&self, bucket: usize) -> usize {
         self.bucket_counts[bucket] as usize
     }
@@ -2261,20 +2285,8 @@ impl AnyTableReader {
     pub(crate) fn verify_digest_slot_and_len(&self) -> Result<()> {
         match self {
             Self::V1(_) => Ok(()),
-            Self::Gr(r) => verify_open_digest_slot_and_len(
-                &r.file,
-                r.file_len,
-                GRK_DIGEST_START,
-                &r.digest_sha256,
-                "GRMKGR1",
-            ),
-            Self::Tab(r) => verify_open_digest_slot_and_len(
-                &r.file,
-                r.file_len,
-                KTAB_DIGEST_START,
-                &r.digest_sha256,
-                "GRMKTB1",
-            ),
+            Self::Gr(r) => r.verify_digest_slot_and_len(),
+            Self::Tab(r) => r.verify_digest_slot_and_len(),
         }
     }
 
