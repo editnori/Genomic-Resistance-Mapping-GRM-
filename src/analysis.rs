@@ -896,7 +896,7 @@ fn analyze_dataset_as(
         })
         .sum();
     out.lineage_threshold = Some(input.structure.lineages.threshold as f64);
-    Ok(Some(DatasetReport {
+    let report = DatasetReport {
         schema: REPORT_SCHEMA,
         evaluation: evaluation_audit(&out.splits, out.finals.lasso_fit.as_ref()),
         input_fingerprint: fingerprint,
@@ -935,7 +935,32 @@ fn analyze_dataset_as(
         features,
         fold_models: fold_models(out.fold_models, &ds.x),
         seconds: started.elapsed().as_secs_f64(),
-    }))
+    };
+    // Nested selective calling experiment, off by default (`learn::selective`):
+    // writes zero-ID `grm-selective-v1` files recording run settings and the
+    // companion report's seconds-stripped SHA-256, and changes no fit or report.
+    if crate::learn::selective::enabled() {
+        let report_bytes = serde_json::to_vec(&report)?;
+        let report_val: serde_json::Value = serde_json::from_slice(&report_bytes)?;
+        let report_sha = crate::learn::selective::strip_seconds_sha256(&report_val);
+        let genomes: Vec<String> = rows.iter().map(|p| p.genome_id.clone()).collect();
+        crate::learn::selective::record_drawn(
+            layout,
+            &spec.id,
+            &spec.species_slug,
+            &spec.antibiotic,
+            &genomes,
+            &ds.x,
+            &ds.y,
+            &groups,
+            &report.kset_duplicates,
+            min_support,
+            cfg,
+            &report.splits,
+            Some(report_sha),
+        )?;
+    }
+    Ok(Some(report))
 }
 
 /// What `evaluate` reads for one dataset.
@@ -1284,8 +1309,34 @@ pub fn evaluate_fold_file(
         split: assigned.result,
         seconds: started.elapsed().as_secs_f64(),
     };
+    let result_bytes = serde_json::to_vec(&result)?;
+    if crate::learn::selective::enabled() {
+        let result_val: serde_json::Value = serde_json::from_slice(&result_bytes)?;
+        let companion_sha = crate::learn::selective::strip_seconds_sha256(&result_val);
+        crate::learn::selective::record_assigned(
+            layout,
+            &spec.id,
+            slug,
+            &spec.antibiotic,
+            &file.scheme,
+            &loaded.sha256,
+            &sample_ids,
+            &e.ds.x,
+            &e.ds.y,
+            &e.groups,
+            &e.duplicates,
+            &roles,
+            file.folds(),
+            &assigned.tested,
+            &result.split.test_fold,
+            &result.split.learners,
+            result.min_support,
+            cfg,
+            Some(companion_sha),
+        )?;
+    }
     std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
-    write_atomic(&path, &serde_json::to_vec(&result)?)?;
+    write_atomic(&path, &result_bytes)?;
     Ok(path)
 }
 
@@ -2478,6 +2529,58 @@ fn analyze_species_as(
         if path.exists() && !force {
             let existing: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
             match stale_reason(&existing, &fingerprint) {
+                None if crate::learn::selective::enabled() => {
+                    let report_sha = crate::learn::selective::strip_seconds_sha256(&existing);
+                    let report_min_support = existing["counts"]["min_support"]
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok());
+                    let c = cohort(spec, &input.phenotypes, &input.matrix.summary.genomes);
+                    let up_to_date = c.meets_min_class
+                        && report_min_support.is_some_and(|ms| {
+                            let genomes: Vec<String> =
+                                c.rows.iter().map(|p| p.genome_id.clone()).collect();
+                            crate::learn::selective::outputs_exist_drawn(
+                                layout,
+                                &spec.id,
+                                &spec.species_slug,
+                                &genomes,
+                                cfg,
+                                ms,
+                                &report_sha,
+                            )
+                        });
+                    if !up_to_date && let Some(e) = eval_inputs(&input, spec)? {
+                        let out = eval::evaluate(
+                            &spec.id,
+                            &e.ds.x,
+                            &e.ds.y,
+                            &e.groups,
+                            &e.duplicates,
+                            e.min_support,
+                            None,
+                            cfg,
+                        )?;
+                        let genomes: Vec<String> =
+                            e.cohort.rows.iter().map(|p| p.genome_id.clone()).collect();
+                        crate::learn::selective::record_drawn(
+                            layout,
+                            &spec.id,
+                            &spec.species_slug,
+                            &spec.antibiotic,
+                            &genomes,
+                            &e.ds.x,
+                            &e.ds.y,
+                            &e.groups,
+                            &e.duplicates,
+                            e.min_support,
+                            cfg,
+                            &out.splits,
+                            Some(report_sha),
+                        )?;
+                        eprintln!("    {}: report current, selective results written", spec.id);
+                    }
+                    continue;
+                }
                 None => continue,
                 Some(reason) => eprintln!("    {}: {reason}; recomputing report", spec.id),
             }
@@ -2520,6 +2623,21 @@ fn analyze_species_as(
                 // dataset, so one left from an earlier cohort has to go.
                 if remove_if_present(&path).with_context(|| format!("remove {}", path.display()))? {
                     eprintln!("    {}: removed its earlier report", spec.id);
+                }
+                // Remove earlier selective-calling outputs for this dataset too
+                // so summarize.py does not write rows for a dataset with no report.
+                let removed_selective = crate::learn::selective::remove_dataset_outputs(&spec.id)?;
+                if removed_selective > 0 {
+                    eprintln!(
+                        "    {}: removed {} earlier selective {}",
+                        spec.id,
+                        removed_selective,
+                        if removed_selective == 1 {
+                            "file"
+                        } else {
+                            "files"
+                        }
+                    );
                 }
             }
         }
