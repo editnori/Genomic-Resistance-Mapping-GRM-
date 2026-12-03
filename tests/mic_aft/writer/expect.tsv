@@ -1,0 +1,4 @@
+dataset	species_slug	antibiotic	split	plan	seed	arms	file
+fixture__drug_a	fixture	drug a	lineage	lineage-s42	42	released,ordered,grouped-holdout,censored-screen,aft,aft-amr,linear-aft-amr,amr-plus-k31-resid	lineage/fixture__drug_a.lineage-s42.mic.json
+fixture__drug_a	fixture	drug a	lineage	lineage-s43	43	released,ordered,grouped-holdout,censored-screen,aft,aft-amr,linear-aft-amr,amr-plus-k31-resid	lineage/fixture__drug_a.lineage-s43.mic.json
+fixture__drug_a	fixture	drug a	study	study-whole	42	released,ordered,grouped-holdout,censored-screen,aft,aft-amr,linear-aft-amr,amr-plus-k31-resid	study/fixture__drug_a.study-whole.mic.json
