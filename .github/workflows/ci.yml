@@ -49,6 +49,11 @@ jobs:
           restore-keys: cargo-lint-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Check standalone kcount-kani crate
+        run: |
+          cargo fmt --manifest-path scripts/kcount-kani/Cargo.toml --check
+          cargo clippy --manifest-path scripts/kcount-kani/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path scripts/kcount-kani/Cargo.toml --locked
 
   rust-test:
     name: Rust tests (release)
