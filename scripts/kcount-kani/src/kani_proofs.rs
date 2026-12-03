@@ -1,6 +1,6 @@
 //! Kani CBMC symbolic proof harnesses for `grm kcount` bit-level and
 //! checked-header-decoding kernels synchronized with
-//! `feat/kcount-3-archive-preflight` (`2041110f`, stacked on `main` `cf156967`).
+//! `feat/kcount-3-archive-preflight` (`3a1f72fd`, stacked on `main` `91b18b2e`).
 //!
 //! Coverage:
 //! 1. Reverse complement SWAR == slow base-by-base loop across every `k = 5..=64`
@@ -20,7 +20,7 @@
 //!    cap (`decoded_counts <= 86 * payload_bytes`), `[48..80]` digest-slot bounds,
 //!    and single-pass `PackedBaseStream` sequential refill and trailing zero-bit
 //!    padding verification.
-//! 4. Exact specification of `finalize_u32_count`, `zigzag`, and `uleb128`.
+//! 4. Exact specification of `superkmer.rs` `finalize_u32_count`, `zigzag`, and `uleb128`.
 
 use crate::header_kernel::*;
 use crate::key_kernel::*;
@@ -810,7 +810,7 @@ fn proof_spss_header_and_layout_no_panic_and_alloc_bounds() {
 /// `.spss` single-pass `PackedBaseStream` sequential 64 KiB refill, remaining-length
 /// arithmetic, trailing zero-bit padding check on the final hashed byte, `[48..80]`
 /// digest-slot non-overlap, and simplitig ULEB128 length accumulation step
-/// (`src/kcount/spss.rs:1082-1246` at `2041110f`).
+/// (`src/kcount/spss.rs:1093-1257` at `3a1f72fd`).
 #[kani::proof]
 fn proof_spss_packed_base_stream_and_length_bounds() {
     let total_bases: usize = kani::any();
@@ -935,8 +935,8 @@ fn proof_spss_packed_base_stream_and_length_bounds() {
 }
 
 /// `.spss` `write_spss_from_mixed` key-width, `< 4^k`, and even-`k` palindrome
-/// canonicity (`x <= rc`, NOT `x < rc`) checks (`src/kcount/spss.rs:536-572`,
-/// `593-630` at `2041110f`).
+/// canonicity (`x <= rc`, NOT `x < rc`) checks (`src/kcount/spss.rs:547-583`,
+/// `604-641` at `3a1f72fd`).
 #[kani::proof]
 fn proof_spss_write_key_width_range_and_palindrome() {
     let k: usize = kani::any();
@@ -1019,8 +1019,9 @@ fn proof_spss_write_key_width_range_and_palindrome() {
 // 4. finalize_u32_count & bit-level codecs (zigzag, ULEB128)
 // ===========================================================================
 
-/// Proves the exact specification of `finalize_u32_count` over ALL `2^64` values
-/// of `raw: u64` and both values of `allow_saturation: bool`.
+/// Proves the exact specification of `finalize_u32_count`
+/// (`src/kcount/superkmer.rs:1618-1628`) over ALL `2^64` values of `raw: u64`
+/// and both values of `allow_saturation: bool`.
 #[kani::proof]
 fn proof_finalize_u32_count_exact_spec() {
     let raw: u64 = kani::any();

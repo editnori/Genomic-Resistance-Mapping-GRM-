@@ -1,6 +1,6 @@
 //! Standalone offline formal verification harness for pure `grm kcount`
 //! bit-level and checked-header-decoding kernels synchronized with
-//! `feat/kcount-3-archive-preflight` (`2041110f`, stacked on `main` `cf156967`).
+//! `feat/kcount-3-archive-preflight` (`3a1f72fd`, stacked on `main` `91b18b2e`).
 //!
 //! Zero external crate dependencies and zero edits to the repository root's
 //! `Cargo.toml`, `Cargo.lock`, or `src/`.

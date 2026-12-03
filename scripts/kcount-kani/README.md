@@ -6,15 +6,14 @@ This crate is intentionally isolated from the repository workspace:
 
 - Zero edits to root `Cargo.toml`, root `Cargo.lock`, `.github/workflows/ci.yml`, `src/`, `tests/`, or `docs/`.
 - Zero `#[cfg(kani)]` attributes anywhere in root `src/`.
-- Pure-Rust kernel mirrors are synchronized with `feat/kcount-3-archive-preflight` (`2041110f`, stacked on `main` `cf156967`).
+- Pure-Rust kernel mirrors are synchronized with `feat/kcount-3-archive-preflight` (`3a1f72fd`, stacked on `main` `91b18b2e`).
 
 ## Synchronized Source Provenance
 
 | Upstream Ref | Commit | Mirrored Kernels |
 |---|---|---|
-| `main` | `cf156967` | `src/dna.rs` (`KmerSpace`, SWAR `reverse_complement`, `undo_xorshift`, `inverse_mod_2_64`), `src/kcount/key.rs` (`reverse_complement_u64`/`u128`, `KmerSpace64`/`128`, `bucket_of`/`bucket_floor`, rolling 2-bit step, `undo_xorshift_u128`, `inverse_mod_2_128`), `src/kset.rs` (`BUCKET_BITS`, `BUCKETS`) |
-| `feat/kcount-3-archive-preflight` | `2041110f` | `src/kcount/format.rs` (`.grk` 72-byte header and bucket math via `parse_grk_parts`, `.ktab` 80-byte header via `parse_ktab_parts`, `min_count` bounds, and `saturated_counts <= counts_at_cap`, `.prof.bin` 72-byte header via `parse_profile_header_bytes` / `read_profiles_verified` with modality/flags/`saturated_counts <= counts_at_cap` and `MAX_PROFILE_RUN = 256` / `86x` RLE bound, `zigzag`, `uleb128`), `src/kcount/spss.rs` (`.spss` 80-byte header and layout phases 1 and 2 via `parse_spss_header_and_layout`, `write_spss_from_mixed` exact key-width / `< 4^k` / even-`k` palindrome checks, `[48..80]` digest-slot bounds via `verify_spss_digest_slot_and_len`, single-pass `PackedBaseStream` sequential 64 KiB refill and trailing zero-bit padding check, simplitig ULEB128 length accumulation step via `open_spss_stream_from_file`) |
-| Pure arithmetic spec | N/A | `finalize_u32_count(raw, allow_saturation)` exact clamping specification at `MAX_COUNT = u32::MAX` |
+| `main` | `91b18b2e` | `src/dna.rs` (`KmerSpace`, SWAR `reverse_complement`, `undo_xorshift`, `inverse_mod_2_64`), `src/kcount/key.rs` (`reverse_complement_u64`/`u128`, `KmerSpace64`/`128`, `bucket_of`/`bucket_floor`, rolling 2-bit step, `undo_xorshift_u128`, `inverse_mod_2_128`), `src/kset.rs` (`BUCKET_BITS`, `BUCKETS`), `src/kcount/format.rs` (`.grk` 72-byte header and bucket math via `parse_grk_parts`, `.ktab` 80-byte header via `parse_ktab_parts`, `min_count` bounds, and `saturated_counts <= counts_at_cap`, `.prof.bin` 72-byte header via `parse_profile_header_bytes` / `read_profiles_verified` with modality/flags/`saturated_counts <= counts_at_cap` and `MAX_PROFILE_RUN = 256` / `86x` RLE bound, `zigzag`, `uleb128`), `src/kcount/superkmer.rs` (`finalize_u32_count(raw, allow_saturation)` exact clamping at `MAX_COUNT = u32::MAX`) |
+| `feat/kcount-3-archive-preflight` | `3a1f72fd` | `src/kcount/spss.rs` (`.spss` 80-byte header and layout phases 1 and 2 via `parse_spss_header_and_layout`, `write_spss_from_mixed` exact key-width / `< 4^k` / even-`k` palindrome checks, `[48..80]` digest-slot bounds via `verify_spss_digest_slot_and_len`, single-pass `PackedBaseStream` sequential 64 KiB refill and trailing zero-bit padding check, simplitig ULEB128 length accumulation step via `open_spss_stream_from_file`) |
 
 Modeling note: `scripts/kcount-kani` is an extracted pure-Rust kernel mirror (not an unedited source copy). `anyhow::Result<T>` is mapped to a zero-allocation `Copy` enum `Result<T, HeaderError>` in `src/header_kernel.rs` so CBMC does not symbolically model `std::fmt` heap allocation, while preserving the branch conditions, slice indices, `checked_*`, `div_ceil`, and `try_from` guards of the live code.
 
@@ -43,11 +42,11 @@ CARGO_TARGET_DIR=/tmp/grm-kani-audit/target-kani cargo kani --output-format ters
 rm -rf /tmp/grm-kani-audit
 ```
 
-## Verification Status on `2041110f`
+## Verification Status on `3a1f72fd`
 
 - **Proof harnesses defined:** `20` `#[kani::proof]` harnesses in `src/kani_proofs.rs`.
-- **Host Rust toolchain verified on `2041110f`:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` (`7 / 7` unit tests passing, `0` failed, `0` ignored).
-- **Kani CBMC execution status on `2041110f`:** `cargo-kani` is not installed in the local WSL environment, so no `cargo kani` CBMC run was executed on `2041110f`. Use the offline installation and `cargo kani --output-format terse` commands above to execute all 20 symbolic proof harnesses on a Linux x86_64 host with Kani installed.
+- **Host Rust toolchain verified on `3a1f72fd`:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` (`7 / 7` unit tests passing, `0` failed, `0` ignored).
+- **Kani CBMC execution status on `3a1f72fd`:** `cargo-kani` is not installed in the local WSL environment, so no `cargo kani` CBMC run was executed on `3a1f72fd`. Use the offline installation and `cargo kani --output-format terse` commands above to execute all 20 symbolic proof harnesses on a Linux x86_64 host with Kani installed.
 
 ## Kani CBMC Proof Harness Inventory (20 `#[kani::proof]` Harnesses)
 
@@ -70,7 +69,7 @@ rm -rf /tmp/grm-kani-audit
 | 15 | `proof_spss_header_and_layout_no_panic_and_alloc_bounds` | `spss.rs` (`parse_spss_header_and_layout`, `verify_spss_digest_slot_and_len`): `.spss` 80-byte header and layout phases 1 and 2 (`GRMSPS1\0`), `[48..80]` digest-slot bounds, and trailing-padding bitmask | Every slice `0..=80` + `0..=8`, all `file_len: u64`, `[u8; 32]` digests |
 | 16 | `proof_spss_packed_base_stream_and_length_bounds` | `spss.rs` (`PackedBaseStream`, `open_spss_stream_from_file`): single-pass sequential 64 KiB refill, remaining-length arithmetic, trailing zero-bit padding check on final hashed byte, `[48..80]` digest-slot non-overlap, and simplitig ULEB128 length step | All valid sequential buffer windows, arbitrary `base_idx`, `k in 5..=64` |
 | 17 | `proof_spss_write_key_width_range_and_palindrome` | `spss.rs` (`write_spss_from_mixed`, `validate_v1_bucket_keys`): exact key-width invariant (`width_bytes == want_width`), `< 4^k` bound, and even-`k` palindrome acceptance (`x <= rc`) | All `k`, `width_bytes`, `mixed: u128`, `raw: u128` |
-| 18 | `proof_finalize_u32_count_exact_spec` | Pure spec: `finalize_u32_count(raw, allow_saturation)` exact iff behavior | All `raw: u64` (`2^64`) x `{false, true}` |
+| 18 | `proof_finalize_u32_count_exact_spec` | `superkmer.rs`: `finalize_u32_count(raw, allow_saturation)` exact iff behavior | All `raw: u64` (`2^64`) x `{false, true}` |
 | 19 | `proof_zigzag_bijection_all_i64_u64` | `format.rs`: `zigzag_encode` / `zigzag_decode` exact bijection and zero overflow (incl. `i64::MIN`) | All `i64`, all `u64` (`2^64`) |
 | 20 | `proof_uleb128_roundtrip_and_no_panic` | `format.rs`: `put_uleb` / `get_uleb` exact round-trip and panic/shift-overflow freedom | All `v: u64` (`2^64`), every slice `0..=10`, `unwind(12)` |
 

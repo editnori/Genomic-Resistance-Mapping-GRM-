@@ -1,7 +1,7 @@
 //! Extracted pure-Rust mirror of checked-header-decoding, RLE-expansion,
 //! streaming-index, SPSS key-validation, and count-finalization kernels
-//! synchronized with `feat/kcount-3-archive-preflight` (`2041110f`, stacked
-//! on `main` `cf156967`):
+//! synchronized with `feat/kcount-3-archive-preflight` (`3a1f72fd`, stacked
+//! on `main` `91b18b2e`):
 //! - `src/kcount/format.rs` (`.grk`, `.ktab`, `.prof.bin` headers, bucket and
 //!   decode guards, `min_count` bounds, `MAX_PROFILE_RUN = 256` RLE expansion
 //!   cap, `saturated_counts <= counts_at_cap`, zigzag, ULEB128)
@@ -9,7 +9,7 @@
 //!   `write_spss_from_mixed` key-width / `< 4^k` / even-`k` palindrome checks,
 //!   `[48..80]` digest-slot bounds, single-pass `PackedBaseStream` sequential
 //!   refill and trailing zero-bit padding check, simplitig length step)
-//! - Pure `u32` saturation specification (`finalize_u32_count`, `MAX_COUNT = u32::MAX`)
+//! - `src/kcount/superkmer.rs` (`finalize_u32_count`, `MAX_COUNT = u32::MAX`)
 //!
 //! To let Kani CBMC verify every branch without heap-allocating formatted
 //! `anyhow::Error` strings, `anyhow::Result<T>` is mapped to a zero-allocation
@@ -792,7 +792,7 @@ pub struct ParsedSpssLayout {
 }
 
 /// Phase 1 mirror of `parse_spss_header_and_layout`
-/// (`src/kcount/spss.rs:898-992`), executed strictly before any dynamic
+/// (`src/kcount/spss.rs:909-1003`), executed strictly before any dynamic
 /// allocation (including `name_bytes`).
 pub fn parse_spss_header_phase1(
     head: &[u8],
@@ -871,7 +871,7 @@ pub fn parse_spss_header_phase1(
 }
 
 /// Phase 2 mirror of `parse_spss_header_and_layout`
-/// (`src/kcount/spss.rs:1003-1059`), validating the 8-byte `lengths_byte_len`
+/// (`src/kcount/spss.rs:1014-1070`), validating the 8-byte `lengths_byte_len`
 /// field and exact file size before allocating `len_bytes` or `lengths`.
 pub fn parse_spss_layout_phase2(
     p1: &ParsedSpssPhase1,
@@ -938,7 +938,7 @@ pub fn validate_spss_digest_slot_and_len(
 }
 
 /// Exact key-width check mirroring `write_spss_from_mixed_inner`
-/// (`src/kcount/spss.rs:536-542`): requires `k in 5..=64` and exact
+/// (`src/kcount/spss.rs:547-553`): requires `k in 5..=64` and exact
 /// `width_bytes == want_width` (`8` for `k <= 32`, `16` for `k > 32`).
 #[inline]
 pub fn validate_spss_write_key_width(k: usize, width_bytes: usize) -> Result<usize, HeaderError> {
@@ -953,8 +953,8 @@ pub fn validate_spss_write_key_width(k: usize, width_bytes: usize) -> Result<usi
 }
 
 /// Per-key domain and canonicity checks mirroring `write_spss_from_mixed_inner`
-/// (`src/kcount/spss.rs:536-572`) and `validate_v1_bucket_keys`
-/// (`src/kcount/spss.rs:593-630`):
+/// (`src/kcount/spss.rs:547-583`) and `validate_v1_bucket_keys`
+/// (`src/kcount/spss.rs:604-641`):
 /// - `k in 5..=64` and exact `width_bytes == want_width` (`8` for `k <= 32`, `16` for `k > 32`)
 /// - `mixed < 4^k` (`mixed <= mask`) and `raw < 4^k` (`raw <= mask`)
 /// - canonical check `raw <= rc(raw, k)` (accepting even-`k` palindromes `raw == rc`)
@@ -986,7 +986,7 @@ pub fn validate_spss_write_key(
 }
 
 /// Trailing padding valid-bit mask and final packed-byte offset mirror of
-/// `PackedBaseStream::finish` (`src/kcount/spss.rs:1171-1182`).
+/// `PackedBaseStream::finish` (`src/kcount/spss.rs:1182-1193`).
 #[inline]
 pub fn spss_trailing_padding_mask(
     total_bases: u64,
@@ -1005,7 +1005,7 @@ pub fn spss_trailing_padding_mask(
 }
 
 /// Mirrors the single-simplitig ULEB128 length validation step from
-/// `open_spss_stream_from_file` (`src/kcount/spss.rs:1230-1246`).
+/// `open_spss_stream_from_file` (`src/kcount/spss.rs:1241-1257`).
 pub fn validate_spss_simplitig_len_step(
     k: usize,
     extra: u64,
@@ -1025,7 +1025,7 @@ pub fn validate_spss_simplitig_len_step(
 
 /// Pure sequential 64 KiB chunk refill, hashed-byte tracking, and trailing-byte
 /// retention mirror of single-pass `PackedBaseStream`
-/// (`src/kcount/spss.rs:1082-1185`).
+/// (`src/kcount/spss.rs:1093-1196`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PackedBaseStreamState {
     pub packed_off: u64,
@@ -1064,7 +1064,7 @@ impl PackedBaseStreamState {
         }
     }
 
-    /// Mirrors `PackedBaseStream::base_at` (`src/kcount/spss.rs:1124-1161`),
+    /// Mirrors `PackedBaseStream::base_at` (`src/kcount/spss.rs:1135-1172`),
     /// enforcing sequential refill (`byte_idx == hashed_bytes`), no rewind past
     /// `buf_start`, remaining-length bounds, and retention of the final hashed
     /// byte when `buf_end == packed_len`.
@@ -1129,7 +1129,7 @@ impl PackedBaseStreamState {
         })
     }
 
-    /// Mirrors `PackedBaseStream::finish` (`src/kcount/spss.rs:1163-1184`),
+    /// Mirrors `PackedBaseStream::finish` (`src/kcount/spss.rs:1174-1195`),
     /// enforcing that all `packed_len` bytes were hashed and that trailing
     /// padding bits on the exact final hashed byte are zero.
     #[inline]
@@ -1152,10 +1152,11 @@ impl PackedBaseStreamState {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Count finalization spec & ZigZag / ULEB128 (`format.rs:2574-2611`)
+// 5. Count finalization (`superkmer.rs:1618-1628`) & ZigZag / ULEB128 (`format.rs:2574-2611`)
 // ---------------------------------------------------------------------------
 
-/// Pure arithmetic specification of `u32` count capping at `MAX_COUNT = 2^32 - 1`.
+/// Mirrors `finalize_u32_count` (`src/kcount/superkmer.rs:1618-1628`) for `u32`
+/// count capping at `MAX_COUNT = 2^32 - 1`.
 #[inline]
 pub fn finalize_u32_count(raw: u64, allow_saturation: bool) -> Result<(u32, bool), HeaderError> {
     if raw <= MAX_COUNT as u64 {

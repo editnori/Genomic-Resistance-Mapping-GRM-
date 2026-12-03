@@ -1,5 +1,5 @@
 //! Extracted pure-Rust bit-level kernel mirror synchronized with `main`
-//! (`cf156967`, matching `feat/kcount-3-archive-preflight` `2041110f`):
+//! (`91b18b2e`, matching `feat/kcount-3-archive-preflight` `3a1f72fd`):
 //! - `src/dna.rs` (`KmerSpace`, SWAR `reverse_complement`, `undo_xorshift`,
 //!   `inverse_mod_2_64`)
 //! - `src/kcount/key.rs` (`reverse_complement_u64`, `reverse_complement_u128`,
