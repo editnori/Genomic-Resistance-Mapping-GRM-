@@ -1,5 +1,6 @@
-//! Pure-Rust k-mer counting engine, key primitives, and verified binary
-//! formats (`grm kcount`).
+//! Pure-Rust k-mer counting engine, key primitives, verified binary formats,
+//! 2-bit SPSS simplitig archives, and rolling-hash preflight estimation
+//! (`grm kcount`).
 //!
 //! Submodules:
 //! - [`key`]: dual-width canonical k-mer spaces (`u64` for `k = 5..=32`,
@@ -12,9 +13,17 @@
 //! - [`superkmer`]: memory-budgeted spilling parallel minimizer-bucketed super-k-mer
 //!   counter (`grm kcount count`) with `u32` counts capped at `2^32 - 1`,
 //!   exact histograms and QC metrics, and indexed parallel `.prof.bin` writing.
+//! - [`spss`]: checked 2-bit Spectrum-Preserving String Set greedy simplitig
+//!   archive (`.spss`, `GRMSPS1\0`) with 32-byte SHA-256 header/body digest
+//!   and `fnv64` verification.
+//! - [`preflight`]: single-pass 2-bit rolling canonical k-mer hash feeding a
+//!   16 KiB HyperLogLog (`p = 14`) and a 65,536-entry adaptive prefix-sample
+//!   frequency sketch.
 
 pub mod format;
 pub mod key;
+pub mod preflight;
+pub mod spss;
 pub mod superkmer;
 
 use crate::confine;
@@ -25,6 +34,11 @@ use crate::kcount::format::{
     read_ktab_header, read_profile_header, read_profiles_verified,
 };
 use crate::kcount::key::{KmerKey, MAX_K, MAX_K_U64, MIN_K};
+use crate::kcount::preflight::{PreflightOptions, preflight_inputs_with_options};
+use crate::kcount::spss::{
+    MAGIC_SPSS1, archive_auto, expand_to_gr, expand_to_kset_v1, expand_to_ktab,
+    read_spss_header_from_file, refuse_archive_output_same_as_input, verify_spss_from_file,
+};
 use crate::kcount::superkmer::{CountConfig, InputTypeChoice, count_inputs};
 use crate::kset::{BUCKETS, KsetReader};
 use anyhow::{Context, Result, bail, ensure};
@@ -33,7 +47,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use ring::digest::{Context as Sha256Context, SHA256};
 use serde::Serialize;
 use std::fs::{self, File};
-use std::io::Read;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 /// CLI arguments for `grm kcount`.
@@ -120,9 +134,98 @@ pub enum KcountCommand {
         #[arg(long)]
         tmp_dir: Option<PathBuf>,
     },
+    /// Pack a `.kset` v1, `.grk`, `.ktab`, or FASTA/FASTQ file into a checked
+    /// 2-bit Spectrum-Preserving String Set archive (`.spss`, `GRMSPS1\0`).
+    /// Refuses counted `.ktab` inputs unless `--drop-counts` is passed, and
+    /// refuses legacy `.kset` v1 (`GRMKSET1`, no checksum) inputs unless
+    /// `--allow-unchecked-kset` is passed (because `.kset` v1 carries no
+    /// checksum, a flipped gap byte that still leaves decoded keys sorted,
+    /// canonical, and in their bucket passes that check).
+    Archive {
+        /// Input `.kset` v1, `.grk`, `.ktab`, or FASTA/FASTQ file (plain or `.gz`).
+        #[arg(long)]
+        input: PathBuf,
+        /// Output `.spss` archive path; extension must be `.spss`.
+        #[arg(long)]
+        out: PathBuf,
+        /// K-mer length (`5..=64`; defaults to `31` for FASTA/FASTQ, validated
+        /// against table `k` when supplied for table inputs).
+        #[arg(
+            long,
+            value_parser = RangedU64ValueParser::<usize>::new().range(MIN_K as u64..=MAX_K as u64)
+        )]
+        k: Option<usize>,
+        /// Sample name written into the `.spss` header (defaults to `"sample"`
+        /// so input file names are never copied into output headers).
+        #[arg(long)]
+        name: Option<String>,
+        /// Input modality recorded in the `.spss` header (`unknown`,
+        /// `assembly`, or `reads`; preserves source modality when omitted for
+        /// `.grk`/`.ktab` inputs, defaults to `unknown` otherwise).
+        #[arg(long, value_enum)]
+        modality: Option<InputModalityArg>,
+        /// Explicitly accept discarding k-mer counts when archiving a counted
+        /// `.ktab` table (required if any count exceeds 1 or table is counted).
+        #[arg(long)]
+        drop_counts: bool,
+        /// Explicitly accept archiving a legacy `.kset` v1 (`GRMKSET1`) table,
+        /// which carries no header checksum, validating every decoded key;
+        /// because `.kset` v1 carries no checksum, a flipped gap byte that
+        /// still leaves decoded keys sorted, canonical, and in their bucket
+        /// passes this check.
+        #[arg(long)]
+        allow_unchecked_kset: bool,
+    },
+    /// Expand a verified `.spss` (`GRMSPS1\0`) archive to `.kset` v1
+    /// (`GRMKSET1`, `k <= 32`), `.grk` (`GRMKGR1\0`), or presence-only `.ktab`
+    /// (`GRMKTB1\0`, all counts set to 1), checking SHA-256 and `fnv64`.
+    Expand {
+        /// Input `.spss` archive path.
+        #[arg(long)]
+        input: PathBuf,
+        /// Output `.kset`, `.grk`, or `.ktab` path; extension must match the
+        /// target format.
+        #[arg(long)]
+        out: PathBuf,
+        /// Target format (`kset-v1`, `grk`, or `ktab`; inferred from `--out`
+        /// extension when omitted).
+        #[arg(long, value_enum)]
+        format: Option<ExpandTargetArg>,
+    },
+    /// Single-pass streaming preflight estimating `F0`, `f1`, `f2+`, peak
+    /// coverage, GC fraction, and modality-calibrated `.kset`/`.grk`/`.spss`
+    /// disk sizes without sorting (16 KiB HLL registers + 65,536-entry
+    /// subsampled frequency table, distinct from process RSS).
+    Preflight {
+        /// One or more FASTA/FASTQ files (plain or `.gz`).
+        #[arg(long, required = true)]
+        input: Vec<PathBuf>,
+        /// K-mer length (`5..=64`).
+        #[arg(
+            long,
+            default_value_t = 31,
+            value_parser = RangedU64ValueParser::<usize>::new().range(MIN_K as u64..=MAX_K as u64)
+        )]
+        k: usize,
+        /// Phred base-quality floor for FASTQ inputs; bases strictly below
+        /// break k-mer windows like `N`.
+        #[arg(long, default_value_t = 0)]
+        min_qual: u8,
+        /// Sample label recorded in the JSON report (defaults to `"sample"` so
+        /// input file paths and filename stems never leak into output JSON).
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional input modality override (`unknown` auto-detects `assembly`
+        /// vs `reads` for `.spss` size estimation).
+        #[arg(long, value_enum, default_value_t = InputModalityArg::Unknown)]
+        modality: InputModalityArg,
+        /// Optional JSON output path (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Inspect metadata, bucket statistics, sketch prefixes, or verified
-    /// SHA-256 and key digests for `.kset` v1, `.grk`, `.ktab`, or `.prof.bin`
-    /// files.
+    /// SHA-256 and key digests for `.kset` v1, `.grk`, `.ktab`, `.spss`, or
+    /// `.prof.bin` files.
     Inspect {
         /// File to inspect.
         #[arg(long)]
@@ -131,8 +234,8 @@ pub enum KcountCommand {
         /// (tables only; refused on `.prof.bin`).
         #[arg(long)]
         sketch: Option<usize>,
-        /// Recompute stored header SHA-256 digests and decode every bucket or
-        /// sequence record.
+        /// Recompute stored header SHA-256 digests and decode every bucket,
+        /// simplitig, or sequence record.
         #[arg(long)]
         verify: bool,
         /// Optional JSON output path (prints to stdout when omitted).
@@ -165,6 +268,13 @@ pub enum KcountCommand {
         #[arg(long, value_enum)]
         modality: Option<InputModalityArg>,
     },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum ExpandTargetArg {
+    KsetV1,
+    Grk,
+    Ktab,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -217,6 +327,7 @@ struct InspectReport {
     modality: Option<InputModality>,
     n_kmers: Option<u64>,
     bytes_per_kmer: Option<f64>,
+    n_simplitigs: Option<u64>,
     total_bases: Option<u64>,
     n_sequences: Option<usize>,
     presence_only: Option<bool>,
@@ -238,6 +349,116 @@ struct ConvertReport {
     n_kmers: u64,
     output_bytes: u64,
     counts_dropped: bool,
+}
+
+#[cfg(unix)]
+fn file_dev_ino(meta: &fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+#[cfg(unix)]
+fn parent_dir_dev_ino_and_name(path: &Path) -> Option<((u64, u64), std::ffi::OsString)> {
+    let name = path.file_name()?.to_os_string();
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let meta = fs::metadata(parent).ok()?;
+    Some((file_dev_ino(&meta), name))
+}
+
+#[cfg(unix)]
+fn ids_match(
+    cand_target: Option<(u64, u64)>,
+    cand_link: Option<(u64, u64)>,
+    cand_parent_name: Option<((u64, u64), &std::ffi::OsStr)>,
+    inp_target: Option<(u64, u64)>,
+    inp_link: Option<(u64, u64)>,
+    inp_parent_name: Option<((u64, u64), &std::ffi::OsStr)>,
+) -> bool {
+    let same_target = cand_target.is_some() && cand_target == inp_target;
+    let same_link = cand_link.is_some() && (cand_link == inp_link || cand_link == inp_target);
+    let same_entry = cand_parent_name.is_some() && cand_parent_name == inp_parent_name;
+    same_target || same_link || same_entry
+}
+
+/// Refuses writing `out` (or its temporary `<out>.part` path) when it resolves
+/// to the same file as any input by device and inode (or resolved parent
+/// directory device/inode and file name), preventing in-place overwrite or
+/// deletion of an input file.
+pub(crate) fn refuse_output_same_as_inputs(inputs: &[&Path], out: &Path) -> Result<()> {
+    let part = confine::suffixed(out, ".part");
+    let candidates: [(&str, &Path); 2] = [("output", out), ("temporary .part output", &part)];
+
+    #[cfg(unix)]
+    {
+        struct InputId<'a> {
+            path: &'a Path,
+            target_id: Option<(u64, u64)>,
+            link_id: Option<(u64, u64)>,
+            parent_name: Option<((u64, u64), std::ffi::OsString)>,
+        }
+
+        let input_ids: Vec<InputId<'_>> = inputs
+            .iter()
+            .map(|&inp| InputId {
+                path: inp,
+                target_id: fs::metadata(inp).ok().map(|m| file_dev_ino(&m)),
+                link_id: fs::symlink_metadata(inp).ok().map(|m| file_dev_ino(&m)),
+                parent_name: parent_dir_dev_ino_and_name(inp),
+            })
+            .collect();
+
+        for (label, cand) in candidates {
+            let cand_target = fs::metadata(cand).ok().map(|m| file_dev_ino(&m));
+            let cand_link = fs::symlink_metadata(cand).ok().map(|m| file_dev_ino(&m));
+            let cand_parent_name = parent_dir_dev_ino_and_name(cand);
+
+            for inp in &input_ids {
+                if ids_match(
+                    cand_target,
+                    cand_link,
+                    cand_parent_name
+                        .as_ref()
+                        .map(|(id, name)| (*id, name.as_os_str())),
+                    inp.target_id,
+                    inp.link_id,
+                    inp.parent_name
+                        .as_ref()
+                        .map(|(id, name)| (*id, name.as_os_str())),
+                ) {
+                    bail!(
+                        "refusing to write {label} {} because it is the same file as input {}",
+                        cand.display(),
+                        inp.path.display()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let norm_inputs: Vec<(&Path, Option<PathBuf>)> = inputs
+            .iter()
+            .map(|&inp| (inp, fs::canonicalize(inp).ok()))
+            .collect();
+        for (label, cand) in candidates {
+            let cand_canon = fs::canonicalize(cand).ok();
+            for (inp, inp_canon) in &norm_inputs {
+                if cand == *inp || (cand_canon.is_some() && cand_canon == *inp_canon) {
+                    bail!(
+                        "refusing to write {label} {} because it is the same file as input {}",
+                        cand.display(),
+                        inp.display()
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Writes `val` as pretty-printed JSON atomically via `<path>.part` and rename,
@@ -304,6 +525,71 @@ pub fn run_cli(args: KcountArgs) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&summary)?);
             Ok(())
         }
+        KcountCommand::Archive {
+            input,
+            out,
+            k,
+            name,
+            modality,
+            drop_counts,
+            allow_unchecked_kset,
+        } => {
+            refuse_archive_output_same_as_input(&input, &out)?;
+            let sample_name = name.as_deref().unwrap_or(DEFAULT_SAMPLE_NAME);
+            let modality_override = modality.map(InputModality::from);
+            let summary = archive_auto(
+                &input,
+                &out,
+                k,
+                sample_name,
+                modality_override,
+                drop_counts,
+                allow_unchecked_kset,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
+        KcountCommand::Expand { input, out, format } => {
+            refuse_output_same_as_inputs(&[&input], &out)?;
+            let target = format.unwrap_or_else(|| infer_expand_target(&out));
+            let summary = match target {
+                ExpandTargetArg::KsetV1 => expand_to_kset_v1(&input, &out)?,
+                ExpandTargetArg::Grk => expand_to_gr(&input, &out)?,
+                ExpandTargetArg::Ktab => expand_to_ktab(&input, &out)?,
+            };
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
+        KcountCommand::Preflight {
+            input,
+            k,
+            min_qual,
+            name,
+            modality,
+            out,
+        } => {
+            if let Some(out_path) = out.as_deref() {
+                let created_dirs = if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    spss::create_missing_parents(parent)?
+                } else {
+                    Vec::new()
+                };
+                let input_refs: Vec<&Path> = input.iter().map(PathBuf::as_path).collect();
+                let check = refuse_output_same_as_inputs(&input_refs, out_path);
+                spss::remove_created_dirs(&created_dirs);
+                check?;
+            }
+            let opts = PreflightOptions {
+                sample: name.unwrap_or_else(|| DEFAULT_SAMPLE_NAME.to_string()),
+                k,
+                min_qual,
+                modality: modality.into(),
+            };
+            let report = preflight_inputs_with_options(&input, &opts)?;
+            emit_json(&report, out.as_deref())
+        }
         KcountCommand::Inspect {
             input,
             sketch,
@@ -349,6 +635,14 @@ pub fn run_cli(args: KcountArgs) -> Result<()> {
     }
 }
 
+fn infer_expand_target(out: &Path) -> ExpandTargetArg {
+    match out.extension().and_then(|s| s.to_str()) {
+        Some("grk") => ExpandTargetArg::Grk,
+        Some("ktab") => ExpandTargetArg::Ktab,
+        _ => ExpandTargetArg::KsetV1,
+    }
+}
+
 fn infer_direction(src_format: TableFormat, out: &Path) -> ConvertDirectionArg {
     match src_format {
         TableFormat::KsetV1 => match out.extension().and_then(|s| s.to_str()) {
@@ -369,14 +663,85 @@ fn emit_json<T: Serialize>(val: &T, out: Option<&Path>) -> Result<()> {
 }
 
 fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<InspectReport> {
-    let file_bytes = fs::metadata(path)
+    let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut magic = [0u8; 8];
+    let mut n_read = 0usize;
+    while n_read < magic.len() {
+        let got = file
+            .read_at(&mut magic[n_read..], n_read as u64)
+            .with_context(|| format!("read magic of {}", path.display()))?;
+        if got == 0 {
+            break;
+        }
+        n_read += got;
+    }
+
+    if n_read == 8 && &magic == MAGIC_SPSS1 {
+        if verify || sketch.is_some() {
+            let res = verify_spss_from_file(path, file, sketch)?;
+            let h = res.header;
+            let file_bytes = h.archive_bytes;
+            let bpk = if h.n_kmers == 0 {
+                0.0
+            } else {
+                file_bytes as f64 / h.n_kmers as f64
+            };
+            return Ok(InspectReport {
+                format: "spss-archive (GRMSPS1)".to_string(),
+                file_bytes,
+                k: h.k,
+                sample: Some(h.name),
+                modality: Some(h.modality),
+                n_kmers: Some(h.n_kmers),
+                bytes_per_kmer: Some(bpk),
+                n_simplitigs: Some(h.n_simplitigs),
+                total_bases: Some(h.total_bases),
+                n_sequences: None,
+                presence_only: Some(true),
+                max_count_observed: Some(if h.n_kmers == 0 { 0 } else { 1 }),
+                saturated_counts: None,
+                verified: verify,
+                header_sha256: Some(hex_bytes(&h.digest_sha256)),
+                fnv64: verify.then(|| format!("{:016x}", h.fnv64_digest)),
+                keys_sha256: verify.then_some(res.keys_sha256),
+                sketch_hex: res.sketch_hex,
+            });
+        }
+        let h = read_spss_header_from_file(path, &file)?;
+        let file_bytes = h.archive_bytes;
+        let bpk = if h.n_kmers == 0 {
+            0.0
+        } else {
+            file_bytes as f64 / h.n_kmers as f64
+        };
+        return Ok(InspectReport {
+            format: "spss-archive (GRMSPS1)".to_string(),
+            file_bytes,
+            k: h.k,
+            sample: Some(h.name),
+            modality: Some(h.modality),
+            n_kmers: Some(h.n_kmers),
+            bytes_per_kmer: Some(bpk),
+            n_simplitigs: Some(h.n_simplitigs),
+            total_bases: Some(h.total_bases),
+            n_sequences: None,
+            presence_only: Some(true),
+            max_count_observed: Some(if h.n_kmers == 0 { 0 } else { 1 }),
+            saturated_counts: None,
+            verified: false,
+            header_sha256: Some(hex_bytes(&h.digest_sha256)),
+            fnv64: None,
+            keys_sha256: None,
+            sketch_hex: None,
+        });
+    }
+
+    let file_bytes = file
+        .metadata()
         .with_context(|| format!("stat {}", path.display()))?
         .len();
+    drop(file);
 
-    let mut magic = [0u8; 8];
-    let n_read = File::open(path)
-        .with_context(|| format!("open {}", path.display()))?
-        .read(&mut magic)?;
     if n_read == 8 && &magic == MAGIC_PROF1 {
         ensure!(
             sketch.is_none(),
@@ -401,6 +766,7 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
                 modality: Some(hdr.modality),
                 n_kmers: None,
                 bytes_per_kmer: None,
+                n_simplitigs: None,
                 total_bases: Some(total_bases),
                 n_sequences: Some(profs.len()),
                 presence_only: None,
@@ -423,6 +789,7 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
             modality: Some(hdr.modality),
             n_kmers: None,
             bytes_per_kmer: None,
+            n_simplitigs: None,
             total_bases: Some(hdr.total_bases),
             n_sequences: Some(n_seq),
             presence_only: None,
@@ -572,6 +939,7 @@ fn inspect_file(path: &Path, sketch: Option<usize>, verify: bool) -> Result<Insp
         modality: meta.modality,
         n_kmers: Some(n_kmers),
         bytes_per_kmer: Some(bpk),
+        n_simplitigs: None,
         total_bases: None,
         n_sequences: None,
         presence_only,
@@ -710,7 +1078,6 @@ mod tests {
         write_profiles,
     };
     use std::fs::OpenOptions;
-    use std::os::unix::fs::FileExt;
 
     fn xor_byte_in_place(path: &Path, offset: u64, mask: u8) {
         let f = OpenOptions::new()
@@ -1420,6 +1787,382 @@ mod tests {
                 assert!(!out_slot.exists());
             }
         }
+    }
+
+    // SPSS archive/inspect tests: all test inputs in this section are made up (synthetic).
+    #[test]
+    fn inspect_spss_rejects_toctou_slot_body_and_len_mutations_and_checks_sketch_zero() {
+        use crate::kcount::spss::{
+            archive_from_fasta, set_after_spss_decode_hook, set_after_spss_open_hook,
+            set_during_spss_decode_hook, write_spss_from_mixed,
+        };
+        use rand::{Rng, SeedableRng};
+        use rand_chacha::ChaCha8Rng;
+        use std::io::Write;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = ChaCha8Rng::seed_from_u64(220_003);
+        let seq31: Vec<u8> = (0..280_000)
+            .map(|_| b"ACGT"[rng.random_range(0..4)])
+            .collect();
+        let fna31 = dir.path().join("insp31.fna");
+        fs::write(&fna31, [b">c1\n".as_slice(), &seq31, b"\n"].concat()).unwrap();
+        let spss31 = dir.path().join("insp31.spss");
+        archive_from_fasta(&fna31, &spss31, 31, "sample", InputModality::Assembly).unwrap();
+        let raw31 = fs::read(&spss31).unwrap();
+        let name_len = u32::from_le_bytes(raw31[12..16].try_into().unwrap()) as usize;
+        let len_off = 80 + name_len;
+        let lengths_byte_len = u64::from_le_bytes(raw31[len_off..len_off + 8].try_into().unwrap());
+        let packed_off31 = (len_off as u64) + 8 + lengths_byte_len;
+        assert!((raw31.len() as u64) - packed_off31 > 65_536 + 1024);
+
+        let empty31 = dir.path().join("insp_empty.spss");
+        write_spss_from_mixed::<u64>(&empty31, "sample", 31, InputModality::Assembly, &[]).unwrap();
+        let raw_empty = fs::read(&empty31).unwrap();
+
+        // Intact inspect semantics: header-only, --sketch 0, --sketch 4, --verify + --sketch 0.
+        let ho = inspect_file(&spss31, None, false).unwrap();
+        assert!(!ho.verified);
+        assert_eq!(ho.file_bytes, raw31.len() as u64);
+        assert!(ho.sketch_hex.is_none());
+        assert!(ho.fnv64.is_none());
+        assert!(ho.keys_sha256.is_none());
+
+        let sk0 = inspect_file(&spss31, Some(0), false).unwrap();
+        assert!(!sk0.verified);
+        assert_eq!(sk0.file_bytes, raw31.len() as u64);
+        assert_eq!(sk0.sketch_hex, Some(Vec::new()));
+        assert!(sk0.fnv64.is_none());
+        assert!(sk0.keys_sha256.is_none());
+
+        let sk4 = inspect_file(&spss31, Some(4), false).unwrap();
+        assert!(!sk4.verified);
+        assert_eq!(sk4.sketch_hex.as_ref().map(Vec::len), Some(4));
+        assert!(sk4.fnv64.is_none());
+
+        let ver0 = inspect_file(&spss31, Some(0), true).unwrap();
+        assert!(ver0.verified);
+        assert_eq!(ver0.file_bytes, raw31.len() as u64);
+        assert_eq!(ver0.sketch_hex, Some(Vec::new()));
+        assert!(ver0.fnv64.is_some());
+        assert!(ver0.keys_sha256.is_some());
+
+        // 1) Digest slot [48..80] mutation after decode rejected by inspect --verify,
+        //    inspect --sketch 4, and inspect --sketch 0 (no JSON output written).
+        for (label, raw) in [("nonempty", &raw31), ("empty", &raw_empty)] {
+            for (mode, sketch, verify) in [
+                ("verify", None, true),
+                ("sketch4", Some(4), false),
+                ("sketch0", Some(0), false),
+            ] {
+                for slot_off in [48u64, 63u64, 79u64] {
+                    let p = dir
+                        .path()
+                        .join(format!("spss_{label}_{mode}_slot_{slot_off}.spss"));
+                    fs::write(&p, raw).unwrap();
+                    let out_json = dir
+                        .path()
+                        .join(format!("spss_{label}_{mode}_slot_{slot_off}.json"));
+                    let ran = Arc::new(AtomicBool::new(false));
+                    let ran_h = Arc::clone(&ran);
+                    let err = {
+                        let _g = set_after_spss_decode_hook(move |path| {
+                            if !ran_h.swap(true, Ordering::SeqCst) {
+                                xor_byte_in_place(path, slot_off, 0x01);
+                            }
+                        });
+                        run_cli(KcountArgs {
+                            command: KcountCommand::Inspect {
+                                input: p,
+                                sketch,
+                                verify,
+                                out: Some(out_json.clone()),
+                            },
+                        })
+                        .unwrap_err()
+                    };
+                    assert!(ran.load(Ordering::SeqCst));
+                    assert!(
+                        err.to_string().contains("digest slot"),
+                        "{label} {mode} slot {slot_off}: unexpected err {err}"
+                    );
+                    assert!(!out_json.exists());
+                }
+            }
+        }
+
+        // 2) Mid-decode chunk 1 packed-base overwrite rejected by inspect --verify,
+        //    inspect --sketch 4, and inspect --sketch 0 via single-pass streaming SHA-256.
+        let chunk1_off = packed_off31 + 65_536 + 100;
+        for (mode, sketch, verify) in [
+            ("verify", None, true),
+            ("sketch4", Some(4), false),
+            ("sketch0", Some(0), false),
+        ] {
+            let p = dir.path().join(format!("spss_mid_{mode}.spss"));
+            fs::write(&p, &raw31).unwrap();
+            let out_json = dir.path().join(format!("spss_mid_{mode}.json"));
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_h = Arc::clone(&ran);
+            let err = {
+                let _g = set_during_spss_decode_hook(move |path, refill_idx| {
+                    if refill_idx == 1 && !ran_h.swap(true, Ordering::SeqCst) {
+                        xor_byte_in_place(path, chunk1_off, 0x01);
+                    }
+                });
+                run_cli(KcountArgs {
+                    command: KcountCommand::Inspect {
+                        input: p,
+                        sketch,
+                        verify,
+                        out: Some(out_json.clone()),
+                    },
+                })
+                .unwrap_err()
+            };
+            assert!(ran.load(Ordering::SeqCst));
+            assert!(
+                err.to_string().contains("SHA-256"),
+                "inspect {mode} mid-decode body mutation: unexpected err {err}"
+            );
+            assert!(!out_json.exists());
+        }
+
+        // 3) Trailing byte append after open and truncation after decode rejected by
+        //    inspect --verify, inspect --sketch 4, and inspect --sketch 0.
+        for (mode, sketch, verify) in [
+            ("verify", None, true),
+            ("sketch4", Some(4), false),
+            ("sketch0", Some(0), false),
+        ] {
+            let p_grow = dir.path().join(format!("spss_grow_{mode}.spss"));
+            fs::write(&p_grow, &raw31).unwrap();
+            let out_grow = dir.path().join(format!("spss_grow_{mode}.json"));
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_h = Arc::clone(&ran);
+            let err = {
+                let _g = set_after_spss_open_hook(move |path| {
+                    if !ran_h.swap(true, Ordering::SeqCst) {
+                        let mut f = OpenOptions::new().append(true).open(path).unwrap();
+                        f.write_all(&[0x00]).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                run_cli(KcountArgs {
+                    command: KcountCommand::Inspect {
+                        input: p_grow,
+                        sketch,
+                        verify,
+                        out: Some(out_grow.clone()),
+                    },
+                })
+                .unwrap_err()
+            };
+            assert!(ran.load(Ordering::SeqCst));
+            assert!(
+                err.to_string().contains("file length changed"),
+                "inspect {mode} grow: unexpected err {err}"
+            );
+            assert!(!out_grow.exists());
+
+            let p_cut = dir.path().join(format!("spss_cut_{mode}.spss"));
+            fs::write(&p_cut, &raw31).unwrap();
+            let orig_len = raw31.len() as u64;
+            let out_cut = dir.path().join(format!("spss_cut_{mode}.json"));
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_h = Arc::clone(&ran);
+            let err = {
+                let _g = set_after_spss_decode_hook(move |path| {
+                    if !ran_h.swap(true, Ordering::SeqCst) {
+                        let f = OpenOptions::new().write(true).open(path).unwrap();
+                        f.set_len(orig_len - 1).unwrap();
+                        f.sync_data().unwrap();
+                    }
+                });
+                run_cli(KcountArgs {
+                    command: KcountCommand::Inspect {
+                        input: p_cut,
+                        sketch,
+                        verify,
+                        out: Some(out_cut.clone()),
+                    },
+                })
+                .unwrap_err()
+            };
+            assert!(ran.load(Ordering::SeqCst));
+            assert!(
+                err.to_string().contains("file length changed"),
+                "inspect {mode} cut: unexpected err {err}"
+            );
+            assert!(!out_cut.exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ids_match_distinguishes_devices_and_case() {
+        use std::ffi::OsStr;
+
+        // Same inode number on two different devices must count as two files
+        // across target ID, link ID, link-vs-target ID, and parent-dir ID.
+        assert!(!ids_match(
+            Some((1, 42)),
+            None,
+            None,
+            Some((2, 42)),
+            None,
+            None,
+        ));
+        assert!(!ids_match(
+            None,
+            Some((1, 42)),
+            None,
+            None,
+            Some((2, 42)),
+            None,
+        ));
+        assert!(!ids_match(
+            None,
+            Some((1, 42)),
+            None,
+            Some((2, 42)),
+            None,
+            None,
+        ));
+        assert!(!ids_match(
+            None,
+            None,
+            Some(((1, 42), OsStr::new("a.spss"))),
+            None,
+            None,
+            Some(((2, 42), OsStr::new("a.spss"))),
+        ));
+
+        // Same device and same inode must match in every branch.
+        assert!(ids_match(
+            Some((1, 42)),
+            None,
+            None,
+            Some((1, 42)),
+            None,
+            None,
+        ));
+        assert!(ids_match(
+            None,
+            Some((1, 42)),
+            None,
+            None,
+            Some((1, 42)),
+            None,
+        ));
+        assert!(ids_match(
+            None,
+            Some((1, 42)),
+            None,
+            Some((1, 42)),
+            None,
+            None,
+        ));
+        assert!(ids_match(
+            None,
+            None,
+            Some(((1, 42), OsStr::new("a.spss"))),
+            None,
+            None,
+            Some(((1, 42), OsStr::new("a.spss"))),
+        ));
+
+        // Same parent device/inode with a case-only difference in file name
+        // counts as two distinct entries on Unix.
+        assert!(!ids_match(
+            None,
+            None,
+            Some(((1, 42), OsStr::new("A.spss"))),
+            None,
+            None,
+            Some(((1, 42), OsStr::new("a.spss"))),
+        ));
+
+        // Absent metadata and distinct inodes on the same device do not match.
+        assert!(!ids_match(None, None, None, None, None, None));
+        assert!(!ids_match(
+            Some((1, 42)),
+            Some((1, 43)),
+            Some(((1, 99), OsStr::new("a.spss"))),
+            Some((1, 44)),
+            Some((1, 45)),
+            Some(((1, 100), OsStr::new("a.spss"))),
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_dev_ino_reads_real_device_and_inode() {
+        use std::os::unix::fs::MetadataExt;
+
+        // Synthetic file in a temporary directory: verify file_dev_ino returns
+        // both the real device ID (non-zero) and inode number from fs::metadata.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic_probe.bin");
+        fs::write(&path, b"synthetic").unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        assert_ne!(meta.dev(), 0, "expected non-zero Unix device ID");
+        assert_eq!(file_dev_ino(&meta), (meta.dev(), meta.ino()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_dir_dev_ino_and_name_reads_real_parent_device_and_inode() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::MetadataExt;
+
+        // Synthetic temporary directory with an existing file, a missing child
+        // in an existing nested directory, and a bare relative name: verify
+        // parent_dir_dev_ino_and_name preserves both st_dev (non-zero) and
+        // st_ino of the real parent directory.
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("probe.spss");
+        fs::write(&file_path, b"synthetic").unwrap();
+        let parent_meta = fs::metadata(dir.path()).unwrap();
+
+        let Some(((dev, ino), name)) = parent_dir_dev_ino_and_name(&file_path) else {
+            panic!("expected parent_dir_dev_ino_and_name to resolve existing parent");
+        };
+        assert_eq!((dev, ino), (parent_meta.dev(), parent_meta.ino()));
+        assert_eq!(name, OsStr::new("probe.spss"));
+        assert_ne!(dev, 0, "real Unix parent directory st_dev must be non-zero");
+
+        let nested = dir.path().join("nested_parent");
+        fs::create_dir(&nested).unwrap();
+        let nested_meta = fs::metadata(&nested).unwrap();
+        let missing_child = nested.join("absent_out.spss");
+        assert!(!missing_child.exists());
+        let Some(((n_dev, n_ino), n_name)) = parent_dir_dev_ino_and_name(&missing_child) else {
+            panic!("expected parent_dir_dev_ino_and_name to resolve existing nested parent");
+        };
+        assert_eq!((n_dev, n_ino), (nested_meta.dev(), nested_meta.ino()));
+        assert_eq!(n_name, OsStr::new("absent_out.spss"));
+        assert_ne!(
+            n_dev, 0,
+            "real Unix nested parent directory st_dev must be non-zero"
+        );
+
+        let cwd_meta = fs::metadata(Path::new(".")).unwrap();
+        let Some(((c_dev, c_ino), c_name)) =
+            parent_dir_dev_ino_and_name(Path::new("bare_relative.spss"))
+        else {
+            panic!("expected parent_dir_dev_ino_and_name to resolve '.' for bare name");
+        };
+        assert_eq!((c_dev, c_ino), (cwd_meta.dev(), cwd_meta.ino()));
+        assert_eq!(c_name, OsStr::new("bare_relative.spss"));
+        assert_ne!(
+            c_dev, 0,
+            "real Unix current directory st_dev must be non-zero"
+        );
     }
 
     #[test]
