@@ -1,11 +1,15 @@
 //! Extracted pure-Rust bit-level kernel mirror synchronized with `main`
-//! (`91b18b2e`, matching `feat/kcount-3-archive-preflight` `3a1f72fd`):
-//! - `src/dna.rs` (`KmerSpace`, SWAR `reverse_complement`, `undo_xorshift`,
-//!   `inverse_mod_2_64`)
-//! - `src/kcount/key.rs` (`reverse_complement_u64`, `reverse_complement_u128`,
-//!   `KmerSpace64`, `KmerSpace128`, `KmerKey::bucket_of`, `KmerKey::bucket_floor`,
-//!   `undo_xorshift_u128`, `inverse_mod_2_128`, packed 2-bit rolling window)
-//! - `src/kset.rs` (`BUCKET_BITS`, `BUCKETS`)
+//! (`fe8ca8ea`, matching `feat/kcount-3-archive-preflight` `9c5b8e63`):
+//! - `src/dna.rs` (`src/dna.rs:17-18`, `src/dna.rs:38-76`, `src/dna.rs:78-126`,
+//!   `src/dna.rs:166-173`, `src/dna.rs:184-192`, `src/dna.rs:196-203`,
+//!   `src/dna.rs:370-378`)
+//! - `src/kcount/key.rs` (`src/kcount/key.rs:13-43`, `src/kcount/key.rs:47-53`,
+//!   `src/kcount/key.rs:57-65`, `src/kcount/key.rs:70-150`,
+//!   `src/kcount/key.rs:158-166`, `src/kcount/key.rs:169-201`,
+//!   `src/kcount/key.rs:203-248`, `src/kcount/key.rs:268-316`,
+//!   `src/kcount/key.rs:391-400`, `src/kcount/key.rs:466-475`,
+//!   `src/kcount/key.rs:498-506`, `src/kcount/key.rs:509-516`)
+//! - `src/kset.rs` (`src/kset.rs:22-23`)
 
 pub const MIN_K: usize = 5;
 pub const MAX_K_U64: usize = 32;
@@ -161,7 +165,8 @@ pub fn k128_bits_mask_shifts(k: usize) -> (u32, u128, [u32; 4]) {
 }
 
 /// Pure-Rust mirror of `dna::KmerSpace` + `KmerSpace64`
-/// (`src/dna.rs:38-181`, `src/kcount/key.rs:70-150`).
+/// (`src/dna.rs:38-76`, `src/dna.rs:78-126`, `src/dna.rs:166-173`,
+/// `src/kcount/key.rs:70-150`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KmerSpace64 {
     pub k: usize,
@@ -240,7 +245,9 @@ impl KmerSpace64 {
     }
 }
 
-/// Pure-Rust mirror of `KmerSpace128` (`src/kcount/key.rs:158-316`).
+/// Pure-Rust mirror of `KmerSpace128` (`src/kcount/key.rs:158-166`,
+/// `src/kcount/key.rs:169-201`, `src/kcount/key.rs:203-248`,
+/// `src/kcount/key.rs:268-316`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KmerSpace128 {
     pub k: usize,
@@ -401,7 +408,7 @@ pub fn rolling_step_u128(
 }
 
 /// Packed 2-bit index and shift extraction mirroring `for_each_mixed_in_packed_2bit`
-/// (`src/kcount/key.rs:135-142, 301-308`).
+/// (`src/kcount/key.rs:135-142`, `src/kcount/key.rs:301-308`).
 #[inline]
 pub fn packed_2bit_index_shift(i: usize, packed_byte: u8) -> (usize, usize, u8) {
     let byte_idx = i >> 2;

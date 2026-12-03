@@ -1,14 +1,17 @@
 //! Extracted pure-Rust mirror of checked-header-decoding, RLE-expansion,
 //! streaming-index, SPSS key-validation, and count-finalization kernels
-//! synchronized with `feat/kcount-3-archive-preflight` (`3a1f72fd`, stacked
-//! on `main` `91b18b2e`):
-//! - `src/kcount/format.rs` (`.grk`, `.ktab`, `.prof.bin` headers, bucket and
-//!   decode guards, `min_count` bounds, `MAX_PROFILE_RUN = 256` RLE expansion
-//!   cap, `saturated_counts <= counts_at_cap`, zigzag, ULEB128)
-//! - `src/kcount/spss.rs` (`.spss` header and layout phases 1 and 2,
-//!   `write_spss_from_mixed` key-width / `< 4^k` / even-`k` palindrome checks,
-//!   `[48..80]` digest-slot bounds, single-pass `PackedBaseStream` sequential
-//!   refill and trailing zero-bit padding check, simplitig length step)
+//! synchronized with `feat/kcount-3-archive-preflight` (`9c5b8e63`, stacked
+//! on `main` `fe8ca8ea`):
+//! - `src/kcount/format.rs` (constants and `InputModality::from_byte` at
+//!   `src/kcount/format.rs:32-100`, `.grk`, `.ktab`, `.prof.bin` headers,
+//!   bucket and decode guards, `min_count` bounds, `MAX_PROFILE_RUN = 256` RLE
+//!   expansion cap, `saturated_counts <= counts_at_cap`, zigzag, ULEB128)
+//! - `src/kcount/spss.rs` (constants at `src/kcount/spss.rs:46-54`, `.spss`
+//!   header and layout phases 1 and 2, `write_spss_from_mixed` /
+//!   `validate_v1_bucket_keys` key-width, strictly ascending order, bucket
+//!   membership, `< 4^k`, and even-`k` palindrome checks, `[48..80]`
+//!   digest-slot bounds, single-pass `PackedBaseStream` sequential refill and
+//!   trailing zero-bit padding check, simplitig length step)
 //! - `src/kcount/superkmer.rs` (`finalize_u32_count`, `MAX_COUNT = u32::MAX`)
 //!
 //! To let Kani CBMC verify every branch without heap-allocating formatted
@@ -17,7 +20,8 @@
 //! checks, slice indices, and `try_from` guards of the live implementation.
 
 use crate::key_kernel::{
-    reverse_complement_u128, reverse_complement_u64, BUCKETS, BUCKET_BITS, MAX_K, MAX_K_U64, MIN_K,
+    bucket_of_u128, bucket_of_u64, reverse_complement_u128, reverse_complement_u64, BUCKETS,
+    BUCKET_BITS, MAX_K, MAX_K_U64, MIN_K,
 };
 
 pub const MAGIC_GRKSET: &[u8; 8] = b"GRMKGR1\0";
@@ -109,7 +113,7 @@ fn read_u64_le(bytes: &[u8]) -> Result<u64, HeaderError> {
 }
 
 // ---------------------------------------------------------------------------
-// 1. GRMKGR1 (.grk) header & bucket table validation (`format.rs:1204-1503`)
+// 1. GRMKGR1 (.grk) header & bucket table validation
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,7 +181,7 @@ pub fn parse_grk_header(head: &[u8], file_len: u64) -> Result<ParsedGrkHeader, H
 }
 
 /// Mirrors the per-bucket validation step of `parse_grk_parts`
-/// (`src/kcount/format.rs:1297-1327`).
+/// (`src/kcount/format.rs:1291-1327`).
 pub fn validate_grk_bucket_step(
     off_b: u64,
     off_next: u64,
@@ -224,7 +228,7 @@ pub fn validate_grk_read_bucket(
 }
 
 // ---------------------------------------------------------------------------
-// 2. GRMKTB1 (.ktab) header, section & decoded-count checks (`format.rs:1596-2133`)
+// 2. GRMKTB1 (.ktab) header, section & decoded-count checks
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -461,7 +465,7 @@ pub fn validate_decode_bucket_keys_guard(
 }
 
 /// Mirrors pre-allocation bounds checks of `decode_bucket_counts`
-/// (`src/kcount/format.rs:664-744`).
+/// (`src/kcount/format.rs:664-775`).
 pub fn validate_decode_bucket_counts_guard(
     n: u32,
     presence_only: bool,
@@ -510,7 +514,7 @@ pub fn validate_decode_bucket_counts_guard(
 }
 
 // ---------------------------------------------------------------------------
-// 3. GRMPRF1 (.prof.bin) header, record & RLE guards (`format.rs:2616-3152`)
+// 3. GRMPRF1 (.prof.bin) header, record & RLE guards
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -738,7 +742,7 @@ pub fn decode_profile_run_step(
 }
 
 /// Stack-buffered mirror of one emitted RLE entry in `encode_profile_runs`
-/// (`src/kcount/format.rs:2629-2631`).
+/// (`src/kcount/format.rs:2616-2635`).
 pub fn encode_profile_run_entry(
     prev: u32,
     val: u32,
@@ -952,11 +956,15 @@ pub fn validate_spss_write_key_width(k: usize, width_bytes: usize) -> Result<usi
     Ok(want_width)
 }
 
-/// Per-key domain and canonicity checks mirroring `write_spss_from_mixed_inner`
-/// (`src/kcount/spss.rs:547-583`) and `validate_v1_bucket_keys`
-/// (`src/kcount/spss.rs:604-641`):
+/// Per-key domain, ascending-order, bucket-membership, and canonicity checks
+/// mirroring `write_spss_from_mixed_inner` (`src/kcount/spss.rs:547-583`) and
+/// `validate_v1_bucket_keys` (`src/kcount/spss.rs:604-641`):
 /// - `k in 5..=64` and exact `width_bytes == want_width` (`8` for `k <= 32`, `16` for `k > 32`)
-/// - `mixed < 4^k` (`mixed <= mask`) and `raw < 4^k` (`raw <= mask`)
+/// - strictly ascending `mixed > p` when `prev_mixed == Some(p)`
+/// - `mixed < 4^k` (`mixed <= mask`)
+/// - exact bucket membership `bucket_of(mixed, k, BUCKET_BITS) == b` (with `b < BUCKETS`)
+///   when `expected_bucket == Some(b)`
+/// - `raw < 4^k` (`raw <= mask`)
 /// - canonical check `raw <= rc(raw, k)` (accepting even-`k` palindromes `raw == rc`)
 #[inline]
 pub fn validate_spss_write_key(
@@ -964,14 +972,37 @@ pub fn validate_spss_write_key(
     width_bytes: usize,
     mixed: u128,
     raw: u128,
+    expected_bucket: Option<usize>,
+    prev_mixed: Option<u128>,
 ) -> Result<(), HeaderError> {
     validate_spss_write_key_width(k, width_bytes)?;
+    if let Some(p) = prev_mixed {
+        if mixed <= p {
+            return Err(HeaderError::InconsistentMetadata);
+        }
+    }
     let mask = if 2 * k == 128 {
         u128::MAX
     } else {
         (1u128 << (2 * k)) - 1
     };
-    if mixed > mask || raw > mask {
+    if mixed > mask {
+        return Err(HeaderError::OutOfRange);
+    }
+    if let Some(b) = expected_bucket {
+        if b >= BUCKETS {
+            return Err(HeaderError::OutOfRange);
+        }
+        let got = if k <= MAX_K_U64 {
+            bucket_of_u64(mixed as u64, k, BUCKET_BITS)
+        } else {
+            bucket_of_u128(mixed, k, BUCKET_BITS)
+        };
+        if got != b {
+            return Err(HeaderError::InconsistentMetadata);
+        }
+    }
+    if raw > mask {
         return Err(HeaderError::OutOfRange);
     }
     let rc = if k <= MAX_K_U64 {
@@ -1152,7 +1183,7 @@ impl PackedBaseStreamState {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Count finalization (`superkmer.rs:1618-1628`) & ZigZag / ULEB128 (`format.rs:2574-2611`)
+// 5. Count finalization & ZigZag / ULEB128
 // ---------------------------------------------------------------------------
 
 /// Mirrors `finalize_u32_count` (`src/kcount/superkmer.rs:1618-1628`) for `u32`
