@@ -333,6 +333,9 @@ jobs:
           # test_writer.py also reads tests/mic_aft/writer, SYNTHETIC files grm's MIC writer wrote, which a Rust test writes again (tests/mic_aft/writer/README.md).
           - suite: tests/mic_aft
             top: .
+          # SYNTHETIC grm-selective-v1 inputs built in the test; runs scripts/selective/summarize.py and fits nothing (docs/selective-calling.md).
+          - suite: tests/selective
+            top: .
     env:
       SUITE: ${{ matrix.suite }}
       TOP: ${{ matrix.top }}
