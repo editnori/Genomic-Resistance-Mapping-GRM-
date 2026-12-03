@@ -1296,7 +1296,7 @@ def materialize_run_lists(
 
     asm_paths = [str((cohort_abs / g["fasta"]).resolve()) for g in genomes]
     asm_fof = work_dir / "assemblies.fof"
-    asm_fof.write_text("\n".join(asm_paths) + "\n", encoding="utf-8")
+    _atomic_write_bytes(asm_fof, ("\n".join(asm_paths) + "\n").encode("utf-8"))
     written["assemblies.fof"] = asm_fof
 
     asm_kmtricks_lines = [
@@ -1304,7 +1304,7 @@ def materialize_run_lists(
         for g in genomes
     ]
     asm_kmtricks_fof = work_dir / "assemblies.kmtricks.fof"
-    asm_kmtricks_fof.write_text("\n".join(asm_kmtricks_lines) + "\n", encoding="utf-8")
+    _atomic_write_bytes(asm_kmtricks_fof, ("\n".join(asm_kmtricks_lines) + "\n").encode("utf-8"))
     written["assemblies.kmtricks.fof"] = asm_kmtricks_fof
 
     if genomes and "reads_r1" in genomes[0] and "reads_r2" in genomes[0]:
@@ -1313,7 +1313,7 @@ def materialize_run_lists(
             for g in genomes
         ]
         kmtricks_fof = work_dir / "reads.kmtricks.fof"
-        kmtricks_fof.write_text("\n".join(kmtricks_lines) + "\n", encoding="utf-8")
+        _atomic_write_bytes(kmtricks_fof, ("\n".join(kmtricks_lines) + "\n").encode("utf-8"))
         written["reads.kmtricks.fof"] = kmtricks_fof
 
         read_lines: List[str] = []
@@ -1321,14 +1321,16 @@ def materialize_run_lists(
             read_lines.append(str((cohort_abs / g["reads_r1"]).resolve()))
             read_lines.append(str((cohort_abs / g["reads_r2"]).resolve()))
         reads_fof = work_dir / "reads.fof"
-        reads_fof.write_text("\n".join(read_lines) + "\n", encoding="utf-8")
+        _atomic_write_bytes(reads_fof, ("\n".join(read_lines) + "\n").encode("utf-8"))
         written["reads.fof"] = reads_fof
 
         kmc_fof = work_dir / "kmc_fof.txt"
-        kmc_fof.write_text(
-            f"{(cohort_abs / genomes[0]['reads_r1']).resolve()}\n"
-            f"{(cohort_abs / genomes[0]['reads_r2']).resolve()}\n",
-            encoding="utf-8",
+        _atomic_write_bytes(
+            kmc_fof,
+            (
+                f"{(cohort_abs / genomes[0]['reads_r1']).resolve()}\n"
+                f"{(cohort_abs / genomes[0]['reads_r2']).resolve()}\n"
+            ).encode("utf-8"),
         )
         written["kmc_fof.txt"] = kmc_fof
 
@@ -1566,12 +1568,13 @@ def _sanitize_stderr_tail(
 def _record_step_start_ns(work_dir: pathlib.Path) -> int:
     """Records the filesystem timestamp immediately before launching tool steps."""
     marker = work_dir / ".step_start_marker"
-    marker.write_bytes(b"")
+    _atomic_write_bytes(marker, b"")
     try:
         return marker.stat().st_mtime_ns
     finally:
         try:
-            marker.unlink()
+            if marker.is_symlink() or marker.exists():
+                marker.unlink()
         except OSError:
             pass
 
@@ -1670,7 +1673,7 @@ def _find_or_dump_external_counts(
                 check=False,
             )
             if proc.returncode == 0 and proc.stdout.strip():
-                dump_out.write_text(proc.stdout, encoding="utf-8")
+                _atomic_write_bytes(dump_out, proc.stdout.encode("utf-8"))
                 if _looks_like_text_kmer_dump(dump_out):
                     return dump_out, None
         except (OSError, subprocess.SubprocessError):
@@ -1686,6 +1689,8 @@ def _find_or_dump_external_counts(
             prefix = str(out_dir / "kmc_db")
             dump_out = work_dir / "verify_kmc_dump.tsv"
             try:
+                if dump_out.is_symlink() or dump_out.exists():
+                    _remove_path_safely(dump_out)
                 proc = subprocess.run(
                     [kmc_tools, "transform", prefix, "dump", str(dump_out)],
                     capture_output=True,
@@ -1721,7 +1726,7 @@ def _find_or_dump_external_counts(
                         if len(parts) >= 3 and parts[1].startswith("="):
                             lines.append(f"{parts[0].rstrip(':')}\t{parts[2]}")
                     if lines:
-                        dump_out.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                        _atomic_write_bytes(dump_out, ("\n".join(lines) + "\n").encode("utf-8"))
                         if _looks_like_text_kmer_dump(dump_out):
                             return dump_out, None
             except (OSError, subprocess.SubprocessError):
@@ -2251,9 +2256,9 @@ def _prepare_grm_prerequisites(
         return None
     _reject_symlinked_case_dirs(plan)
     raw_grm_data = _reject_symlinked_grm_dirs(pathlib.Path(plan.grm_data_dir), plan.species_slug)
-    grm_data = stage_grm_data_dir(cohort_dir, cohort_manifest, raw_grm_data, plan.species_slug)
-    sp_dir = grm_data / "species" / plan.species_slug
     try:
+        grm_data = stage_grm_data_dir(cohort_dir, cohort_manifest, raw_grm_data, plan.species_slug)
+        sp_dir = grm_data / "species" / plan.species_slug
         for stale_path in (sp_dir / "ksets", sp_dir / "matrix", sp_dir / "matrix-partials", sp_dir / "counted.json"):
             _remove_path_safely(stale_path)
         if plan.workload == "T4":
@@ -2507,11 +2512,21 @@ def execute_case(
             f"cleanup failed for {plan.workload}/{plan.tool}/{plan.variant}: {exc}"
         ) from exc
 
-    materialize_run_lists(plan, cohort_manifest, cohort_abs)
+    try:
+        materialize_run_lists(plan, cohort_manifest, cohort_abs)
+    except OSError as exc:
+        raise CaseCleanupError(
+            f"cleanup failed for {plan.workload}/{plan.tool}/{plan.variant}: {exc}"
+        ) from exc
     if plan.tool == "grm":
         _prepare_grm_prerequisites(plan, cohort_manifest, cohort_abs)
 
-    step_start_ns = _record_step_start_ns(work_dir)
+    try:
+        step_start_ns = _record_step_start_ns(work_dir)
+    except OSError as exc:
+        raise CaseCleanupError(
+            f"cleanup failed for {plan.workload}/{plan.tool}/{plan.variant}: {exc}"
+        ) from exc
     sampler = DiskSampler(
         temp_paths=[pathlib.Path(t) for t in plan.temp_dirs],
         artifact_paths=[pathlib.Path(a) for a in plan.artifact_paths],
@@ -2531,8 +2546,13 @@ def execute_case(
     try:
         for step in plan.steps:
             time_file = work_dir / "step.time"
-            if time_file.exists():
-                time_file.unlink()
+            if time_file.is_symlink() or time_file.exists():
+                try:
+                    _remove_path_safely(time_file)
+                except OSError as exc:
+                    raise CaseCleanupError(
+                        f"cleanup failed for {plan.workload}/{plan.tool}/{plan.variant}: {exc}"
+                    ) from exc
             proc = subprocess.run(
                 ["/usr/bin/time", "-v", "-o", str(time_file), *step],
                 cwd=str(work_dir),
@@ -3015,6 +3035,6 @@ def write_bench_outputs(
             raise ValueError(f"summary.tsv failed hygiene scan: {', '.join(tsv_leaks)}")
     json_path = out_dir / "bench.json"
     tsv_path = out_dir / "summary.tsv"
-    json_path.write_text(json_text, encoding="utf-8")
-    tsv_path.write_text(tsv_text, encoding="utf-8")
+    _atomic_write_bytes(json_path, json_text.encode("utf-8"))
+    _atomic_write_bytes(tsv_path, tsv_text.encode("utf-8"))
     return json_path, tsv_path

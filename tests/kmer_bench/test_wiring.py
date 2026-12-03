@@ -434,7 +434,7 @@ class Wiring(common.GuardedTestCase):
 
     def test_scripts_and_tests_use_standard_library_only(self):
         allowed = {
-            "argparse", "ast", "collections", "contextlib", "dataclasses", "gzip", "hashlib",
+            "argparse", "ast", "collections", "contextlib", "dataclasses", "errno", "gzip", "hashlib",
             "importlib", "io", "json", "math", "os", "pathlib", "re", "shlex", "shutil", "statistics",
             "struct", "subprocess", "sys", "tempfile", "threading", "time",
             "typing", "unittest", "zlib", "tests",

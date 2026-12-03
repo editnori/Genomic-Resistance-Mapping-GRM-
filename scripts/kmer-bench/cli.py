@@ -155,7 +155,7 @@ def _cmd_verify_parity(args: argparse.Namespace) -> int:
     if args.json_out:
         out_path = pathlib.Path(args.json_out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(text, encoding="utf-8")
+        runners._atomic_write_bytes(out_path, text.encode("utf-8"))
     else:
         print(text, end="")
     return 0 if result["ok"] else 1
@@ -211,7 +211,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     if args.json_out:
         out_path = pathlib.Path(args.json_out)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(text, encoding="utf-8")
+        runners._atomic_write_bytes(out_path, text.encode("utf-8"))
     else:
         print(text, end="")
     return 0
@@ -324,11 +324,11 @@ def _cmd_summarize(args: argparse.Namespace) -> int:
     if args.tsv_out:
         p = pathlib.Path(args.tsv_out)
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(tsv_text, encoding="utf-8")
+        runners._atomic_write_bytes(p, tsv_text.encode("utf-8"))
     if args.md_out:
         p = pathlib.Path(args.md_out)
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(md_text, encoding="utf-8")
+        runners._atomic_write_bytes(p, md_text.encode("utf-8"))
     if not args.tsv_out and not args.md_out:
         print(md_text, end="")
     return 0

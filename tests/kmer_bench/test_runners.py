@@ -2,6 +2,7 @@
 
 import contextlib
 import dataclasses
+import errno
 import gzip
 import io
 import json
@@ -12,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 import zlib
 
 from tests.kmer_bench import common
@@ -27,6 +29,28 @@ def _write_exec_script(path: pathlib.Path, body: str) -> pathlib.Path:
     path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
     os.chmod(path, 0o755)
     return path
+
+
+def _chmod_0500_is_enforced(root: pathlib.Path) -> bool:
+    """Returns True when chmod 0o500 blocks unlink inside root (False under root CAP_DAC_OVERRIDE)."""
+    probe_dir = root / "_chmod_0500_probe"
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    probe_file = probe_dir / "probe.txt"
+    probe_file.write_bytes(b"probe\n")
+    os.chmod(probe_dir, 0o500)
+    try:
+        try:
+            probe_file.unlink()
+        except PermissionError:
+            return True
+        return False
+    finally:
+        if probe_dir.exists():
+            os.chmod(probe_dir, 0o700)
+        if probe_file.exists():
+            probe_file.unlink()
+        if probe_dir.exists():
+            probe_dir.rmdir()
 
 
 def _write_grm_matrix_dir(matrix_dir: pathlib.Path, ref_mat, genome_names) -> None:
@@ -4829,57 +4853,65 @@ sys.exit(2)
             # Case B: cleanup OSError from a read-only subdirectory inside tmp/ on T1 while T3
             # still runs and succeeds -> exits 1, zero traceback, bench.json records T1 as
             # 'refused' with its sanitized 1-line cleanup error and T3 as 'ok'.
-            out_b = root / "cli_out_b_ro_tmp"
-            ro_sub = out_b / "work" / "T1_grm_default" / "tmp" / "ro_sub"
-            ro_sub.mkdir(parents=True)
-            locked_file = ro_sub / "locked.tmp"
-            locked_file.write_bytes(b"LOCKED_TMP_FILE\n")
-            os.chmod(ro_sub, 0o500)
-            try:
-                proc_b = common.run_guarded_cli_subprocess(
-                    [
-                        "run", "--cohort-dir", str(cdir), "--out-dir", str(out_b),
-                        "--workloads", "T1,T3", "--tools", "grm", "--k", "31",
-                        "--grm-bin", str(grm_stub), "--fail-missing",
-                    ],
-                    isolated=iso,
+            if not _chmod_0500_is_enforced(root):
+                print(
+                    "skip: Case B read-only tmp/ check requires chmod 0o500 enforcement",
+                    file=sys.stderr,
+                    flush=True,
                 )
-            finally:
-                os.chmod(ro_sub, 0o700)
+            else:
+                out_b = root / "cli_out_b_ro_tmp"
+                ro_sub = out_b / "work" / "T1_grm_default" / "tmp" / "ro_sub"
+                ro_sub.mkdir(parents=True)
+                locked_file = ro_sub / "locked.tmp"
+                locked_file.write_bytes(b"LOCKED_TMP_FILE\n")
+                os.chmod(ro_sub, 0o500)
+                try:
+                    proc_b = common.run_guarded_cli_subprocess(
+                        [
+                            "run", "--cohort-dir", str(cdir), "--out-dir", str(out_b),
+                            "--workloads", "T1,T3", "--tools", "grm", "--k", "31",
+                            "--grm-bin", str(grm_stub), "--fail-missing",
+                        ],
+                        isolated=iso,
+                    )
+                finally:
+                    if ro_sub.exists():
+                        os.chmod(ro_sub, 0o700)
 
-            self.assertEqual(proc_b.returncode, 1, (proc_b.stdout, proc_b.stderr))
-            self.assertNotIn("Traceback", proc_b.stderr)
-            self.assertNotIn("Traceback", proc_b.stdout)
-            self.assertTrue((out_b / "bench.json").is_file())
-            self.assertTrue((out_b / "summary.tsv").is_file())
+                self.assertEqual(proc_b.returncode, 1, (proc_b.stdout, proc_b.stderr))
+                self.assertNotIn("Traceback", proc_b.stderr)
+                self.assertNotIn("Traceback", proc_b.stdout)
+                self.assertTrue((out_b / "bench.json").is_file())
+                self.assertTrue((out_b / "summary.tsv").is_file())
 
-            doc_b = runners.loads_strict_json((out_b / "bench.json").read_text(encoding="utf-8"))
-            self.assertEqual(runners.scan_json_for_leaks(doc_b, forbidden_ids=cohort_ids), [])
-            by_wl_b = {r["workload"]: r for r in doc_b["results"]}
-            self.assertEqual(set(by_wl_b.keys()), {"T1", "T3"})
-            self.assertEqual(by_wl_b["T3"]["status"], "ok")
-            self.assertTrue(by_wl_b["T3"]["parity"]["ok"])
+                doc_b = runners.loads_strict_json((out_b / "bench.json").read_text(encoding="utf-8"))
+                self.assertEqual(runners.scan_json_for_leaks(doc_b, forbidden_ids=cohort_ids), [])
+                by_wl_b = {r["workload"]: r for r in doc_b["results"]}
+                self.assertEqual(set(by_wl_b.keys()), {"T1", "T3"})
+                self.assertEqual(by_wl_b["T3"]["status"], "ok")
+                self.assertTrue(by_wl_b["T3"]["parity"]["ok"])
 
-            rec_b_t1 = by_wl_b["T1"]
-            self.assertEqual(rec_b_t1["status"], "refused")
-            self.assertNotIn("\n", rec_b_t1["notes"])
-            self.assertTrue(
-                rec_b_t1["notes"].startswith("cleanup failed for T1/grm/default: "),
-                rec_b_t1["notes"],
-            )
-            self.assertEqual(rec_b_t1["stderr_tail"], rec_b_t1["notes"])
-            self.assertEqual(
-                rec_b_t1["parity"],
-                {
-                    "kind": "refused",
-                    "check_type": "real",
-                    "self_check": False,
-                    "ok": False,
-                    "checked": False,
-                    "reason": rec_b_t1["notes"],
-                },
-            )
-            self.assertIn("cleanup failed for T1/grm/default:", proc_b.stderr)
+                rec_b_t1 = by_wl_b["T1"]
+                self.assertEqual(rec_b_t1["status"], "refused")
+                self.assertNotIn("\n", rec_b_t1["notes"])
+                self.assertTrue(
+                    rec_b_t1["notes"].startswith("cleanup failed for T1/grm/default: "),
+                    rec_b_t1["notes"],
+                )
+                self.assertEqual(rec_b_t1["stderr_tail"], rec_b_t1["notes"])
+                self.assertEqual(
+                    rec_b_t1["parity"],
+                    {
+                        "kind": "refused",
+                        "check_type": "real",
+                        "self_check": False,
+                        "ok": False,
+                        "checked": False,
+                        "reason": rec_b_t1["notes"],
+                    },
+                )
+                self.assertIn("cleanup failed for T1/grm/default:", proc_b.stderr)
 
     def test_stage_grm_data_replaces_symlinked_genomes_txt_without_touching_outside_file(self):
         # Ruling 131 N22: staging over a symlinked species/<slug>/genomes.txt pointing to an
@@ -5059,6 +5091,1039 @@ sys.exit(2)
                     self.assertNotIn("Traceback", proc.stderr)
                     self.assertNotIn("Traceback", proc.stdout)
                     self.assertIn("5..=32", proc.stderr)
+
+    def _install_r147_grm_stub(self, path: pathlib.Path) -> pathlib.Path:
+        return _write_exec_script(
+            path,
+            f"""import json, pathlib, struct, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, {str(common.SCRIPT_DIR)!r})
+import parity
+args = sys.argv[1:]
+data_dir = pathlib.Path(args[args.index('--data') + 1])
+sp = args[args.index('--species') + 1]
+sp_dir = data_dir / 'species' / sp
+gids = [ln.strip() for ln in (sp_dir / 'genomes.txt').read_text(encoding='utf-8').splitlines() if ln.strip()]
+
+def _write_mat(mdir, ref_mat, names):
+    mdir.mkdir(parents=True, exist_ok=True)
+    sp_k = parity.KmerSpace(ref_mat.k)
+    words = (len(names) + 63) // 64
+    p2i = {{m: i for i, m in enumerate(ref_mat.pattern_masks)}}
+    by_p = [[] for _ in ref_mat.pattern_masks]
+    for km, m in ref_mat.kmer_to_mask.items():
+        by_p[p2i[m]].append(sp_k.mix(km))
+    for lst in by_p:
+        lst.sort()
+    pb, sb, ob, kb = bytearray(), bytearray(), bytearray(), bytearray()
+    off = 0
+    for pid, m in enumerate(ref_mat.pattern_masks):
+        for wi in range(words):
+            pb.extend(struct.pack('<Q', (m >> (64 * wi)) & parity.MASK64))
+        sb.extend(struct.pack('<I', m.bit_count()))
+        ob.extend(struct.pack('<Q', off))
+        for mv in by_p[pid]:
+            kb.extend(struct.pack('<Q', mv))
+        off += len(by_p[pid])
+    ob.extend(struct.pack('<Q', off))
+    (mdir / 'patterns.bin').write_bytes(pb)
+    (mdir / 'support.bin').write_bytes(sb)
+    (mdir / 'kmer_offsets.bin').write_bytes(ob)
+    (mdir / 'kmers.bin').write_bytes(kb)
+    (mdir / 'matrix.json').write_text(json.dumps({{
+        'k': ref_mat.k, 'genomes': list(names), 'min_support': ref_mat.min_support,
+        'n_patterns': ref_mat.n_patterns, 'kmers_distinct': ref_mat.kmers_distinct,
+        'kmers_kept': ref_mat.kmers_kept, 'kmers_rare': ref_mat.kmers_rare,
+        'kmers_core': ref_mat.kmers_core, 'kset_digests': [],
+    }}, allow_nan=False), encoding='utf-8')
+
+if 'count' in args:
+    k = int(args[args.index('--k') + 1])
+    space = parity.KmerSpace(k)
+    kdir = sp_dir / 'ksets'
+    kdir.mkdir(parents=True, exist_ok=True)
+    for gid in gids:
+        res = parity.count_file(data_dir / 'fasta' / f'{{gid}}.fna.gz', k=k, min_abundance=1)
+        parity.write_kset(kdir / f'{{gid}}.kset', gid, space, res.mixed_sorted)
+        (kdir / f'{{gid}}.json').write_text(
+            json.dumps({{'genome_id': gid, 'n_kmers': res.distinct_kept, 'kset_digest': res.fnv1a64_digest}}, allow_nan=False),
+            encoding='utf-8',
+        )
+    sys.exit(0)
+if 'matrix' in args:
+    ms = int(args[args.index('--min-support') + 1])
+    space = parity.KmerSpace(31)
+    sets = []
+    if '--disk-sparse' in args:
+        for gid in gids:
+            res = parity.count_file(data_dir / 'fasta' / f'{{gid}}.fna.gz', k=31, min_abundance=1)
+            sets.append(set(res.counts))
+    else:
+        kdir = sp_dir / 'ksets'
+        for gid in gids:
+            ks = parity.read_kset(kdir / f'{{gid}}.kset')
+            sets.append({{space.unmix(v) for v in ks.values}})
+    ref_mat = parity.build_reference_matrix(sets, k=31, min_support=ms)
+    _write_mat(sp_dir / 'matrix', ref_mat, gids)
+    sys.exit(0)
+if 'exp-input-build' in args and 'unitigs' in args:
+    out_dir = pathlib.Path(args[args.index('--out') + 1])
+    out_dir.mkdir(parents=True, exist_ok=True)
+    kdir = sp_dir / 'ksets'
+    space = parity.KmerSpace(31)
+    sets = []
+    for gid in gids:
+        ks = parity.read_kset(kdir / f'{{gid}}.kset')
+        sets.append({{space.unmix(v) for v in ks.values}})
+    union_k = set().union(*sets) if sets else set()
+    ordered_u = sorted(parity.compact_unitigs(union_k, k=31), key=lambda u: min(space.mix(km) for km in u))
+    kmer_to_uid = {{}}
+    u_sizes = []
+    for uid, u in enumerate(ordered_u):
+        u_sizes.append(len(u))
+        for km in u:
+            kmer_to_uid[km] = uid
+    held_sets = []
+    tsv_lines = ['genome\\tunitigs_held\\tunitigs_in_part\\tkmers_without_unitig']
+    total_held = 0
+    total_part = 0
+    for gid, gs in zip(gids, sets):
+        counts = {{}}
+        for km in gs:
+            uid = kmer_to_uid[km]
+            counts[uid] = counts.get(uid, 0) + 1
+        held = {{uid for uid, c in counts.items() if c == u_sizes[uid]}}
+        in_part = sum(1 for uid, c in counts.items() if c != u_sizes[uid])
+        held_sets.append(held)
+        total_held += len(held)
+        total_part += in_part
+        tsv_lines.append(f'{{gid}}\\t{{len(held)}}\\t{{in_part}}\\t0')
+    u_mat = parity.build_reference_matrix(held_sets, k=16, min_support=2)
+    _write_mat(out_dir / 'matrix', u_mat, gids)
+    (out_dir / 'genomes.tsv').write_text('\\n'.join(tsv_lines) + '\\n', encoding='utf-8')
+    (out_dir / 'build.json').write_text(json.dumps({{
+        'kind': 'unitigs', 'graph_kmers': len(union_k), 'unitigs': len(ordered_u),
+        'pairs_held': total_held, 'pairs_in_part': total_part, 'kmers_without_unitig': 0,
+    }}, allow_nan=False), encoding='utf-8')
+    sys.exit(0)
+sys.exit(2)
+""",
+        )
+
+    def _install_r147_all_tool_stubs(self, bin_dir: pathlib.Path) -> pathlib.Path:
+        grm_stub = self._install_r147_grm_stub(bin_dir / "grm")
+        _write_exec_script(
+            bin_dir / "FastK",
+            f"""import pathlib, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, {str(common.SCRIPT_DIR)!r})
+import parity
+args = sys.argv[1:]
+if args == ['-h']:
+    print('FastK 1.1')
+    sys.exit(0)
+k = int([a[2:] for a in args if a.startswith('-k')][0])
+min_ab = int([a[2:] for a in args if a.startswith('-t')][0])
+prefix = pathlib.Path([a[2:] for a in args if a.startswith('-N')][0])
+inputs = [pathlib.Path(a) for a in args if not a.startswith('-')]
+space = parity.KmerSpace(k)
+res = parity.count_files(inputs, k=k, min_abundance=min_ab)
+prefix.parent.mkdir(parents=True, exist_ok=True)
+pathlib.Path(f'{{prefix}}.ktab').write_bytes(b'\\x00FASTK\\x00' * 8)
+lines = [f'{{space.decode(km)}}\\t{{min(cnt, 255)}}\\n' for km, cnt in sorted(res.counts.items())]
+(prefix.parent / 'dump.tsv').write_text(''.join(lines), encoding='utf-8')
+""",
+        )
+        _write_exec_script(
+            bin_dir / "kmc",
+            f"""import pathlib, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, {str(common.SCRIPT_DIR)!r})
+import parity
+args = sys.argv[1:]
+if not args:
+    print('KMC 3.2.4')
+    sys.exit(0)
+k = int([a[2:] for a in args if a.startswith('-k')][0])
+min_ab = int([a[3:] for a in args if a.startswith('-ci')][0])
+inp = args[-3]
+prefix = pathlib.Path(args[-2])
+if inp.startswith('@'):
+    inputs = [pathlib.Path(ln.strip()) for ln in pathlib.Path(inp[1:]).read_text(encoding='utf-8').splitlines() if ln.strip()]
+else:
+    inputs = [pathlib.Path(inp)]
+space = parity.KmerSpace(k)
+res = parity.count_files(inputs, k=k, min_abundance=min_ab)
+prefix.parent.mkdir(parents=True, exist_ok=True)
+pathlib.Path(f'{{prefix}}.kmc_pre').write_bytes(b'\\x00KMCPRE\\x00' * 8)
+pathlib.Path(f'{{prefix}}.kmc_suf').write_bytes(b'\\x00KMCSUF\\x00' * 8)
+lines = [f'{{space.decode(km)}}\\t{{min(cnt, 65535)}}\\n' for km, cnt in sorted(res.counts.items())]
+(prefix.parent / 'dump.tsv').write_text(''.join(lines), encoding='utf-8')
+""",
+        )
+        _write_exec_script(
+            bin_dir / "jellyfish",
+            f"""import pathlib, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, {str(common.SCRIPT_DIR)!r})
+import parity
+args = sys.argv[1:]
+if args == ['--version']:
+    print('jellyfish 2.3.1')
+    sys.exit(0)
+if args and args[0] == 'count':
+    k = int(args[args.index('-m') + 1])
+    out_idx = args.index('-o')
+    out_path = pathlib.Path(args[out_idx + 1])
+    inputs = [pathlib.Path(a) for a in args[out_idx + 2 :]]
+    space = parity.KmerSpace(k)
+    res = parity.count_files(inputs, k=k, min_abundance=1)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f'{{space.decode(km)}}\\t{{cnt}}\\n' for km, cnt in sorted(res.counts.items())]
+    out_path.write_text(''.join(lines), encoding='utf-8')
+    sys.exit(0)
+sys.exit(2)
+""",
+        )
+        _write_exec_script(
+            bin_dir / "ntcard",
+            """import pathlib, sys
+args = sys.argv[1:]
+if args == ['--version']:
+    print('ntCard 1.2.2')
+    sys.exit(0)
+k = int([a[2:] for a in args if a.startswith('-k')][0])
+prefix = pathlib.Path(args[args.index('-p') + 1])
+prefix.parent.mkdir(parents=True, exist_ok=True)
+pathlib.Path(f'{prefix}_k{k}.hist').write_text('F0\\t100\\nf1\\t10\\n', encoding='utf-8')
+""",
+        )
+        _write_exec_script(
+            bin_dir / "kmtricks",
+            """import pathlib, sys
+args = sys.argv[1:]
+if args == ['--version']:
+    print('kmtricks 1.3.0')
+    sys.exit(0)
+rdir = pathlib.Path(args[args.index('--run-dir') + 1])
+rdir.mkdir(parents=True, exist_ok=True)
+(rdir / 'matrix.bin').write_bytes(b'\\x00KMTRICKS\\x00' * 4)
+""",
+        )
+        _write_exec_script(
+            bin_dir / "ggcat",
+            f"""import pathlib, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, {str(common.SCRIPT_DIR)!r})
+import parity
+args = sys.argv[1:]
+if args == ['--version']:
+    print('ggcat 1.1.0')
+    sys.exit(0)
+fof = pathlib.Path(args[args.index('-l') + 1])
+out_fa = pathlib.Path(args[args.index('-o') + 1])
+out_fa.parent.mkdir(parents=True, exist_ok=True)
+if '-c' in args:
+    out_fa.write_text('>c0\\n' + ('ACGT' * 16) + '\\n', encoding='ascii')
+    sys.exit(0)
+seen = set()
+rows = []
+idx = 0
+for ln in fof.read_text(encoding='utf-8').splitlines():
+    if not ln.strip():
+        continue
+    for _name, seq in parity.iter_sequence_records(pathlib.Path(ln.strip())):
+        s = seq.decode('ascii').upper()
+        if s not in seen:
+            seen.add(s)
+            rows.append(f'>u{{idx}}\\n{{s}}\\n')
+            idx += 1
+out_fa.write_text(''.join(rows), encoding='ascii')
+""",
+        )
+        _write_exec_script(
+            bin_dir / "cuttlefish",
+            f"""import pathlib, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, {str(common.SCRIPT_DIR)!r})
+import parity
+args = sys.argv[1:]
+if args == ['--version']:
+    print('cuttlefish 2.2.0')
+    sys.exit(0)
+fof = pathlib.Path(args[args.index('-l') + 1])
+prefix = args[args.index('-o') + 1]
+out_fa = pathlib.Path(prefix + '.fa')
+out_fa.parent.mkdir(parents=True, exist_ok=True)
+seen = set()
+rows = []
+idx = 0
+for ln in fof.read_text(encoding='utf-8').splitlines():
+    if not ln.strip():
+        continue
+    for _name, seq in parity.iter_sequence_records(pathlib.Path(ln.strip())):
+        s = seq.decode('ascii').upper()
+        if s not in seen:
+            seen.add(s)
+            rows.append(f'>u{{idx}}\\n{{s}}\\n')
+            idx += 1
+out_fa.write_text(''.join(rows), encoding='ascii')
+""",
+        )
+        _write_exec_script(
+            bin_dir / "bcalm",
+            f"""import pathlib, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, {str(common.SCRIPT_DIR)!r})
+import parity
+args = sys.argv[1:]
+if args == ['-version']:
+    print('bcalm 2.2.3')
+    sys.exit(0)
+fof = pathlib.Path(args[args.index('-in') + 1])
+prefix = args[args.index('-out') + 1]
+out_fa = pathlib.Path(prefix + '.unitigs.fa')
+out_fa.parent.mkdir(parents=True, exist_ok=True)
+seen = set()
+rows = []
+idx = 0
+for ln in fof.read_text(encoding='utf-8').splitlines():
+    if not ln.strip():
+        continue
+    for _name, seq in parity.iter_sequence_records(pathlib.Path(ln.strip())):
+        s = seq.decode('ascii').upper()
+        if s not in seen:
+            seen.add(s)
+            rows.append(f'>u{{idx}}\\n{{s}}\\n')
+            idx += 1
+out_fa.write_text(''.join(rows), encoding='ascii')
+""",
+        )
+        return grm_stub
+
+    def test_staging_oserror_in_readonly_fasta_refuses_only_that_case_across_22_case_cli_run(self):
+        # Ruling 147 Item 1: move stage_grm_data_dir inside _prepare_grm_prerequisites try/except
+        # OSError so a read-only fasta/ holding a stale .fna refuses only that 1 grm case with a
+        # sanitized 1-line reason while all 21 remaining cases in the 22-case CLI run complete cleanly.
+        iso = bool(sys.flags.isolated)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            if not _chmod_0500_is_enforced(root):
+                print(
+                    "skip: read-only fasta/ staging check requires chmod 0o500 enforcement",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return
+
+            cdir = root / "cohort_r147_22"
+            manifest = self._make_cohort(
+                cdir, seed=701, n_genomes=3, k=31, min_support=2,
+                core_len=160, n_core_contigs=1, n_accessory_genes=1, accessory_len=80,
+                snp_rate=0.0, n_plasmids=0, plasmid_copy_numbers=(),
+                include_n_runs=False, include_lowercase=False,
+                generate_reads=True, read_coverage=8.0, read_length=64,
+                insert_size=120, error_rate=0.005,
+            )
+            cohort_ids = [str(g["genome"]) for g in manifest["genomes"]]
+            bin_dir = root / "bins_22"
+            grm_stub = self._install_r147_all_tool_stubs(bin_dir)
+            base_path = os.environ.get("PATH", "/usr/bin:/bin")
+            stub_env = {"PATH": f"{bin_dir}{os.pathsep}{base_path}"}
+            if "PYTHONHASHSEED" in os.environ:
+                stub_env["PYTHONHASHSEED"] = os.environ["PYTHONHASHSEED"]
+
+            out_dir = root / "out_22"
+            ro_fasta = out_dir / "work" / "T1_grm_default" / "grm_data" / "fasta"
+            ro_fasta.mkdir(parents=True)
+            (ro_fasta / "stale_old.fna").write_text(">stale\n" + ("A" * 64) + "\n", encoding="ascii")
+            os.chmod(ro_fasta, 0o500)
+            try:
+                proc = common.run_guarded_cli_subprocess(
+                    [
+                        "run", "--cohort-dir", str(cdir), "--out-dir", str(out_dir),
+                        "--workloads", "all", "--tools", "all", "--include-grm-variants",
+                        "--k", "31", "--grm-bin", str(grm_stub), "--fail-missing",
+                    ],
+                    env=stub_env,
+                    isolated=iso,
+                )
+            finally:
+                if ro_fasta.exists():
+                    os.chmod(ro_fasta, 0o700)
+
+            self.assertEqual(proc.returncode, 1, (proc.stdout, proc.stderr))
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertNotIn("Traceback", proc.stdout)
+            self.assertTrue((out_dir / "bench.json").is_file())
+            self.assertTrue((out_dir / "summary.tsv").is_file())
+
+            doc = runners.loads_strict_json((out_dir / "bench.json").read_text(encoding="utf-8"))
+            self.assertEqual(runners.scan_json_for_leaks(doc, forbidden_ids=cohort_ids), [])
+            tsv_text = (out_dir / "summary.tsv").read_text(encoding="utf-8")
+            self.assertEqual(runners.scan_tsv_for_leaks(tsv_text, forbidden_ids=cohort_ids), [])
+            self.assertEqual(len(doc["results"]), 22)
+            self.assertEqual(len(tsv_text.splitlines()), 23)
+
+            by_key = {(r["workload"], r["tool"], r["variant"]): r for r in doc["results"]}
+            self.assertEqual(len(by_key), 22)
+
+            ref_rec = by_key[("T1", "grm", "default")]
+            self.assertEqual(ref_rec["status"], "refused")
+            self.assertNotIn("\n", ref_rec["notes"])
+            self.assertTrue(
+                ref_rec["notes"].startswith("cleanup failed for T1/grm/default: "),
+                ref_rec["notes"],
+            )
+            self.assertEqual(ref_rec["stderr_tail"], ref_rec["notes"])
+            self.assertEqual(
+                ref_rec["parity"],
+                {
+                    "kind": "refused",
+                    "check_type": "real",
+                    "self_check": False,
+                    "ok": False,
+                    "checked": False,
+                    "reason": ref_rec["notes"],
+                },
+            )
+            self.assertIn("cleanup failed for T1/grm/default:", proc.stderr)
+
+            expected_ok = {
+                ("T1", "fastk", "default"),
+                ("T1", "kmc3", "default"),
+                ("T1", "jellyfish", "default"),
+                ("T2", "fastk", "default"),
+                ("T2", "kmc3", "default"),
+                ("T2", "jellyfish", "default"),
+                ("T3", "grm", "default"),
+                ("T3", "grm", "column-blocks-64"),
+                ("T3", "grm", "disk-sparse-256"),
+                ("T4", "ggcat", "default"),
+                ("T4", "cuttlefish2", "default"),
+                ("T4", "bcalm2", "default"),
+            }
+            expected_unchecked = {
+                ("T1", "ntcard", "default"),
+                ("T2", "ntcard", "default"),
+                ("T3", "kmtricks", "default"),
+                ("T3", "ggcat", "default"),
+                ("T5", "kmtricks", "default"),
+                ("T5", "ggcat", "default"),
+            }
+            expected_not_comparable = {
+                ("T2", "grm", "default"),
+                ("T4", "grm", "default"),
+                ("T5", "grm", "default"),
+            }
+            self.assertEqual(
+                len(expected_ok) + len(expected_unchecked) + len(expected_not_comparable),
+                21,
+            )
+            for key in expected_ok:
+                rec = by_key[key]
+                self.assertEqual(rec["status"], "ok", (key, rec))
+                self.assertTrue(rec["parity"]["ok"], (key, rec))
+            for key in expected_unchecked:
+                rec = by_key[key]
+                self.assertEqual(rec["status"], "unchecked", (key, rec))
+                self.assertEqual(rec["timing"]["exit_status"], 0, (key, rec))
+            for key in expected_not_comparable:
+                rec = by_key[key]
+                self.assertEqual(rec["status"], "not_comparable", (key, rec))
+            self.assertTrue(by_key[("T4", "grm", "default")]["parity"]["checked"])
+            self.assertTrue(by_key[("T4", "grm", "default")]["parity"]["ok"])
+
+            # Direct unit checks: read-only fasta/ raises CaseCleanupError, symlinked fasta/ still
+            # raises CaseRefusedError (never swallowed), and materialize_run_lists OSError wraps cleanly.
+            plan_ro = runners.build_command_plan(
+                "grm", "T1", cdir, root / "direct_ro_work", k=31,
+                binary_override=str(grm_stub), cohort_manifest=manifest,
+            )
+            direct_fasta = pathlib.Path(plan_ro.grm_data_dir or "") / "fasta"
+            direct_fasta.mkdir(parents=True)
+            (direct_fasta / "stale_direct.fna").write_text(">s\n" + ("C" * 64) + "\n", encoding="ascii")
+            os.chmod(direct_fasta, 0o500)
+            try:
+                with self.assertRaises(runners.CaseCleanupError):
+                    runners._prepare_grm_prerequisites(plan_ro, manifest, cdir)
+            finally:
+                if direct_fasta.exists():
+                    os.chmod(direct_fasta, 0o700)
+
+            plan_sym = runners.build_command_plan(
+                "grm", "T1", cdir, root / "direct_sym_work", k=31,
+                binary_override=str(grm_stub), cohort_manifest=manifest,
+            )
+            sym_grm_data = pathlib.Path(plan_sym.grm_data_dir or "")
+            sym_grm_data.mkdir(parents=True)
+            outside_f = root / "outside_fasta_refuse"
+            outside_f.mkdir()
+            os.symlink(outside_f, sym_grm_data / "fasta")
+            with self.assertRaises(runners.CaseRefusedError):
+                runners._prepare_grm_prerequisites(plan_sym, manifest, cdir)
+
+            plan_mat = runners.build_command_plan(
+                "grm", "T1", cdir, root / "direct_mat_work", k=31,
+                binary_override=str(grm_stub), cohort_manifest=manifest,
+            )
+            with mock.patch.object(
+                runners,
+                "materialize_run_lists",
+                side_effect=PermissionError(errno.EACCES, "read-only work dir"),
+            ):
+                with self.assertRaises(runners.CaseCleanupError):
+                    runners.execute_case(plan_mat, manifest, cdir, mode="real", skip_missing=False)
+
+    def test_leaf_symlinks_live_dangling_and_dir_are_replaced_atomically_without_touching_outside(self):
+        # Ruling 147 Item 2: pre-existing live file symlinks, dangling symlinks, and directory
+        # symlinks at every leaf write path (.step_start_marker, all 5 FOF list files, step.time,
+        # bench.json, summary.tsv, companion dump files, and cli.py --json-out/--tsv-out/--md-out)
+        # are replaced atomically (or unlinked before tool launch) without touching outside targets.
+        iso = bool(sys.flags.isolated)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort_leaf_links"
+            manifest = self._make_cohort(
+                cdir, seed=702, n_genomes=2, k=21, min_support=2,
+                core_len=240, n_core_contigs=1, n_accessory_genes=1, accessory_len=80,
+                n_plasmids=0, plasmid_copy_numbers=(),
+                generate_reads=True, read_coverage=8.0, read_length=64,
+                insert_size=120, error_rate=0.005,
+            )
+            bin_dir = root / "leaf_bins"
+            self._install_r147_all_tool_stubs(bin_dir)
+            base_path = os.environ.get("PATH", "/usr/bin:/bin")
+            stub_env = {"PATH": f"{bin_dir}{os.pathsep}{base_path}"}
+            if "PYTHONHASHSEED" in os.environ:
+                stub_env["PYTHONHASHSEED"] = os.environ["PYTHONHASHSEED"]
+
+            # 1. All 9 benchmark run leaf paths under live_file, dangling, and live_dir symlinks.
+            run_leaf_specs = (
+                ("assemblies.fof", "work", True),
+                ("assemblies.kmtricks.fof", "work", True),
+                ("reads.kmtricks.fof", "work", True),
+                ("reads.fof", "work", True),
+                ("kmc_fof.txt", "work", True),
+                (".step_start_marker", "work", False),
+                ("step.time", "work", True),
+                ("bench.json", "out", True),
+                ("summary.tsv", "out", True),
+            )
+            last_bench_json = None
+            for form in ("live_file", "dangling", "live_dir"):
+                with self.subTest(run_leaf_form=form):
+                    out_dir = root / f"leaf_run_{form}"
+                    case_dir = out_dir / "work" / "T1_jellyfish_default"
+                    case_dir.mkdir(parents=True)
+                    outside = root / f"outside_run_{form}"
+                    outside.mkdir()
+
+                    sentinels = {}
+                    dangling_targets = {}
+                    dir_sentinels = {}
+                    leaf_paths = []
+                    for idx, (fname, scope, persistent) in enumerate(run_leaf_specs):
+                        lpath = (case_dir / fname) if scope == "work" else (out_dir / fname)
+                        if form == "live_file":
+                            target = outside / f"sentinel_{idx}_{fname.lstrip('.')}.txt"
+                            payload = f"SENTINEL_{form}_{idx}_{fname}\n".encode("utf-8")
+                            target.write_bytes(payload)
+                            os.symlink(target, lpath)
+                            sentinels[fname] = (target, payload)
+                        elif form == "dangling":
+                            target = outside / f"absent_{idx}_{fname.lstrip('.')}.txt"
+                            self.assertFalse(target.exists())
+                            os.symlink(target, lpath)
+                            dangling_targets[fname] = target
+                        else:
+                            tdir = outside / f"dir_{idx}_{fname.lstrip('.')}"
+                            tdir.mkdir()
+                            keep = tdir / "keep.txt"
+                            payload = f"DIR_SENTINEL_{idx}_{fname}\n".encode("utf-8")
+                            keep.write_bytes(payload)
+                            os.symlink(tdir, lpath)
+                            dir_sentinels[fname] = (tdir, keep, payload)
+                        self.assertTrue(lpath.is_symlink(), (form, fname))
+                        leaf_paths.append((fname, lpath, persistent))
+
+                    proc = common.run_guarded_cli_subprocess(
+                        [
+                            "run", "--cohort-dir", str(cdir), "--out-dir", str(out_dir),
+                            "--workloads", "T1", "--tools", "jellyfish", "--k", "21", "--fail-missing",
+                        ],
+                        env=stub_env,
+                        isolated=iso,
+                    )
+                    self.assertEqual(proc.returncode, 0, (form, proc.stdout, proc.stderr))
+                    self.assertNotIn("Traceback", proc.stderr)
+
+                    for fname, lpath, persistent in leaf_paths:
+                        self.assertFalse(lpath.is_symlink(), (form, fname))
+                        if persistent:
+                            self.assertTrue(lpath.is_file(), (form, fname))
+                            self.assertGreater(lpath.stat().st_size, 0, (form, fname))
+                        else:
+                            self.assertFalse(lpath.exists(), (form, fname))
+
+                    for fname, (target, payload) in sentinels.items():
+                        self.assertEqual(target.read_bytes(), payload, (form, fname))
+                    for fname, target in dangling_targets.items():
+                        self.assertFalse(target.exists(), (form, fname))
+                    for fname, (tdir, keep, payload) in dir_sentinels.items():
+                        self.assertTrue(tdir.is_dir(), (form, fname))
+                        self.assertEqual(keep.read_bytes(), payload, (form, fname))
+
+                    doc = runners.loads_strict_json((out_dir / "bench.json").read_text(encoding="utf-8"))
+                    self.assertEqual(len(doc["results"]), 1)
+                    self.assertEqual(doc["results"][0]["status"], "ok")
+                    self.assertTrue(doc["results"][0]["parity"]["ok"])
+                    last_bench_json = out_dir / "bench.json"
+
+            # 2. Companion dump leaf writes in _find_or_dump_external_counts (jellyfish, kmc3, fastk).
+            space21 = parity.KmerSpace(21)
+            ref_t1 = parity.count_file(cdir / manifest["genomes"][0]["fasta"], k=21, min_abundance=1)
+            dump_tsv = "".join(f"{space21.decode(km)}\t{cnt}\n" for km, cnt in sorted(ref_t1.counts.items()))
+
+            dumper_dir = root / "dumper_leaf_bins"
+            jf_dumper = _write_exec_script(
+                dumper_dir / "jellyfish_dump_stub",
+                """import pathlib, sys
+args = sys.argv[1:]
+if args and args[0] == 'dump':
+    jf = pathlib.Path(args[-1])
+    print((jf.parent / 'hidden_dump.tsv').read_text(encoding='utf-8'), end='')
+    sys.exit(0)
+sys.exit(0)
+""",
+            )
+            _write_exec_script(
+                dumper_dir / "kmc_tools",
+                """import pathlib, sys
+prefix = pathlib.Path(sys.argv[2])
+out_path = pathlib.Path(sys.argv[4])
+out_path.write_text((prefix.parent / 'hidden_dump.tsv').read_text(encoding='utf-8'), encoding='utf-8')
+""",
+            )
+            _write_exec_script(
+                dumper_dir / "Tabex",
+                """import pathlib, sys
+ktab = pathlib.Path(sys.argv[1])
+for ln in (ktab.parent / 'hidden_dump.tsv').read_text(encoding='utf-8').splitlines():
+    km, cnt = ln.split('\\t')
+    print(f'{km}: = {min(int(cnt), 255)}')
+""",
+            )
+            old_path = os.environ.get("PATH", "")
+            os.environ["PATH"] = f"{dumper_dir}{os.pathsep}{old_path}"
+            try:
+                for tool, dump_name, bin_ov in (
+                    ("jellyfish", "verify_jellyfish_dump.tsv", str(jf_dumper)),
+                    ("kmc3", "verify_kmc_dump.tsv", None),
+                    ("fastk", "verify_fastk_dump.tsv", None),
+                ):
+                    for form in ("live_file", "dangling"):
+                        with self.subTest(dumper=tool, form=form):
+                            plan = runners.build_command_plan(
+                                tool, "T1", cdir, root / f"dump_work_{tool}_{form}", k=21,
+                                binary_override=bin_ov, cohort_manifest=manifest,
+                            )
+                            wdir = pathlib.Path(plan.work_dir)
+                            odir = wdir / "out"
+                            odir.mkdir(parents=True, exist_ok=True)
+                            for ap in plan.artifact_paths:
+                                pathlib.Path(ap).write_bytes(b"\x00BIN\x00" * 8)
+                            (odir / "hidden_dump.tsv").write_text(dump_tsv, encoding="utf-8")
+
+                            dump_path = wdir / dump_name
+                            if form == "live_file":
+                                sent = root / f"outside_dump_{tool}_{form}.txt"
+                                sent.write_bytes(b"OUTSIDE_DUMP_SENTINEL\n")
+                                os.symlink(sent, dump_path)
+                            else:
+                                sent = root / f"absent_dump_{tool}_{form}.txt"
+                                os.symlink(sent, dump_path)
+
+                            got, err = runners._find_or_dump_external_counts(plan, wdir)
+                            self.assertIsNone(err, (tool, form, err))
+                            self.assertEqual(got, dump_path)
+                            self.assertFalse(dump_path.is_symlink())
+                            self.assertTrue(dump_path.is_file())
+                            if form == "live_file":
+                                self.assertEqual(sent.read_bytes(), b"OUTSIDE_DUMP_SENTINEL\n")
+                            else:
+                                self.assertFalse(sent.exists())
+            finally:
+                os.environ["PATH"] = old_path
+
+            # 3. cli.py output flags: verify-parity --json-out, plan --json-out, summarize --tsv-out/--md-out.
+            self.assertIsNotNone(last_bench_json)
+            ref_fa = cdir / manifest["genomes"][0]["fasta"]
+            kset_path = root / "leaf_cand.kset"
+            parity.write_kset(kset_path, "syn_g0000", space21, ref_t1.mixed_sorted)
+            for form in ("live_file", "dangling", "live_dir"):
+                with self.subTest(cli_out_form=form):
+                    c_out = root / f"cli_leaf_{form}"
+                    c_out.mkdir()
+                    c_outside = root / f"cli_outside_{form}"
+                    c_outside.mkdir()
+                    targets = {
+                        "vp": c_out / "vp.json",
+                        "plan": c_out / "plan.json",
+                        "tsv": c_out / "sum.tsv",
+                        "md": c_out / "sum.md",
+                    }
+                    checks = {}
+                    for tag, lpath in targets.items():
+                        if form == "live_file":
+                            t = c_outside / f"sent_{tag}.txt"
+                            b = f"CLI_SENTINEL_{tag}\n".encode("utf-8")
+                            t.write_bytes(b)
+                            os.symlink(t, lpath)
+                            checks[tag] = (t, b)
+                        elif form == "dangling":
+                            t = c_outside / f"absent_{tag}.txt"
+                            os.symlink(t, lpath)
+                            checks[tag] = (t, None)
+                        else:
+                            td = c_outside / f"dir_{tag}"
+                            td.mkdir()
+                            kf = td / "keep.txt"
+                            b = f"CLI_DIR_{tag}\n".encode("utf-8")
+                            kf.write_bytes(b)
+                            os.symlink(td, lpath)
+                            checks[tag] = (kf, b)
+
+                    p_vp = common.run_guarded_cli_subprocess(
+                        [
+                            "verify-parity", "--mode", "set", "--k", "21",
+                            "--reference", str(ref_fa), "--candidate-kset", str(kset_path),
+                            "--json-out", str(targets["vp"]),
+                        ],
+                        isolated=iso,
+                    )
+                    self.assertEqual(p_vp.returncode, 0, p_vp.stderr)
+
+                    p_pl = common.run_guarded_cli_subprocess(
+                        [
+                            "plan", "--cohort-dir", str(cdir), "--out-dir", str(c_out / "plan_out"),
+                            "--workloads", "T1", "--tools", "grm", "--k", "21",
+                            "--json-out", str(targets["plan"]),
+                        ],
+                        isolated=iso,
+                    )
+                    self.assertEqual(p_pl.returncode, 0, p_pl.stderr)
+
+                    p_sum = common.run_guarded_cli_subprocess(
+                        [
+                            "summarize", "--inputs", str(last_bench_json),
+                            "--tsv-out", str(targets["tsv"]), "--md-out", str(targets["md"]),
+                        ],
+                        isolated=iso,
+                    )
+                    self.assertEqual(p_sum.returncode, 0, p_sum.stderr)
+
+                    for tag, lpath in targets.items():
+                        self.assertFalse(lpath.is_symlink(), (form, tag))
+                        self.assertTrue(lpath.is_file(), (form, tag))
+                        t_path, expected = checks[tag]
+                        if expected is None:
+                            self.assertFalse(t_path.exists(), (form, tag))
+                        else:
+                            self.assertEqual(t_path.read_bytes(), expected, (form, tag))
+
+    def test_readonly_subdir_in_out_dir_refuses_only_that_case(self):
+        # Ruling 147 Item 3 (kills M26): a read-only subdirectory inside work/<case>/out/
+        # triggers CaseCleanupError for that case alone, while sibling cases still run cleanly.
+        iso = bool(sys.flags.isolated)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            if not _chmod_0500_is_enforced(root):
+                print(
+                    "skip: read-only out/ check requires chmod 0o500 enforcement",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return
+
+            cdir = root / "cohort_m26"
+            manifest = self._make_cohort(
+                cdir, seed=703, n_genomes=3, k=31, core_len=240, n_core_contigs=2,
+                n_accessory_genes=2, accessory_len=80, n_plasmids=0, generate_reads=False,
+            )
+            cohort_ids = [str(g["genome"]) for g in manifest["genomes"]]
+            grm_stub = self._install_r147_grm_stub(root / "bin" / "grm_m26")
+
+            out_dir = root / "out_m26"
+            ro_sub = out_dir / "work" / "T1_grm_default" / "out" / "ro_sub"
+            ro_sub.mkdir(parents=True)
+            (ro_sub / "stale.txt").write_bytes(b"STALE_OUT_FILE\n")
+            os.chmod(ro_sub, 0o500)
+            try:
+                plan_t1 = runners.build_command_plan(
+                    "grm", "T1", cdir, out_dir / "work", k=31,
+                    binary_override=str(grm_stub), cohort_manifest=manifest,
+                )
+                with self.assertRaises(runners.CaseCleanupError):
+                    runners.execute_case(plan_t1, manifest, cdir, mode="real", skip_missing=False)
+
+                proc = common.run_guarded_cli_subprocess(
+                    [
+                        "run", "--cohort-dir", str(cdir), "--out-dir", str(out_dir),
+                        "--workloads", "T1,T3", "--tools", "grm", "--k", "31",
+                        "--grm-bin", str(grm_stub), "--fail-missing",
+                    ],
+                    isolated=iso,
+                )
+            finally:
+                if ro_sub.exists():
+                    os.chmod(ro_sub, 0o700)
+
+            self.assertEqual(proc.returncode, 1, (proc.stdout, proc.stderr))
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertNotIn("Traceback", proc.stdout)
+            self.assertTrue((out_dir / "bench.json").is_file())
+            self.assertTrue((out_dir / "summary.tsv").is_file())
+
+            doc = runners.loads_strict_json((out_dir / "bench.json").read_text(encoding="utf-8"))
+            self.assertEqual(runners.scan_json_for_leaks(doc, forbidden_ids=cohort_ids), [])
+            by_wl = {r["workload"]: r for r in doc["results"]}
+            self.assertEqual(set(by_wl.keys()), {"T1", "T3"})
+            self.assertEqual(by_wl["T1"]["status"], "refused")
+            self.assertNotIn("\n", by_wl["T1"]["notes"])
+            self.assertTrue(
+                by_wl["T1"]["notes"].startswith("cleanup failed for T1/grm/default: "),
+                by_wl["T1"]["notes"],
+            )
+            self.assertEqual(by_wl["T3"]["status"], "ok")
+            self.assertTrue(by_wl["T3"]["parity"]["ok"])
+
+    def test_readonly_subdir_in_grm_ksets_refuses_only_that_case(self):
+        # Ruling 147 Item 3 (kills N08): a read-only subdirectory inside grm_data/.../ksets/ on T1
+        # (where ksets is cleaned inside _prepare_grm_prerequisites, not plan.temp_dirs) triggers
+        # CaseCleanupError for T1 alone while T3 runs cleanly and bench.json + summary.tsv write.
+        iso = bool(sys.flags.isolated)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            if not _chmod_0500_is_enforced(root):
+                print(
+                    "skip: read-only ksets check requires chmod 0o500 enforcement",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return
+
+            cdir = root / "cohort_n08"
+            manifest = self._make_cohort(
+                cdir, seed=704, n_genomes=3, k=31, core_len=240, n_core_contigs=2,
+                n_accessory_genes=2, accessory_len=80, n_plasmids=0, generate_reads=False,
+            )
+            cohort_ids = [str(g["genome"]) for g in manifest["genomes"]]
+            grm_stub = self._install_r147_grm_stub(root / "bin" / "grm_n08")
+
+            out_dir = root / "out_n08"
+            ro_sub = out_dir / "work" / "T1_grm_default" / "grm_data" / "species" / "synthetic_sp" / "ksets" / "ro_sub"
+            ro_sub.mkdir(parents=True)
+            (ro_sub / "stale.kset").write_bytes(b"STALE_KSET_FILE\n")
+            os.chmod(ro_sub, 0o500)
+            try:
+                plan_t1 = runners.build_command_plan(
+                    "grm", "T1", cdir, out_dir / "work", k=31,
+                    binary_override=str(grm_stub), cohort_manifest=manifest,
+                )
+                self.assertFalse(any(t.endswith("ksets") for t in plan_t1.temp_dirs))
+                with self.assertRaises(runners.CaseCleanupError):
+                    runners._prepare_grm_prerequisites(plan_t1, manifest, cdir)
+
+                proc = common.run_guarded_cli_subprocess(
+                    [
+                        "run", "--cohort-dir", str(cdir), "--out-dir", str(out_dir),
+                        "--workloads", "T1,T3", "--tools", "grm", "--k", "31",
+                        "--grm-bin", str(grm_stub), "--fail-missing",
+                    ],
+                    isolated=iso,
+                )
+            finally:
+                if ro_sub.exists():
+                    os.chmod(ro_sub, 0o700)
+
+            self.assertEqual(proc.returncode, 1, (proc.stdout, proc.stderr))
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertNotIn("Traceback", proc.stdout)
+            self.assertTrue((out_dir / "bench.json").is_file())
+            self.assertTrue((out_dir / "summary.tsv").is_file())
+
+            doc = runners.loads_strict_json((out_dir / "bench.json").read_text(encoding="utf-8"))
+            self.assertEqual(runners.scan_json_for_leaks(doc, forbidden_ids=cohort_ids), [])
+            by_wl = {r["workload"]: r for r in doc["results"]}
+            self.assertEqual(set(by_wl.keys()), {"T1", "T3"})
+            self.assertEqual(by_wl["T1"]["status"], "refused")
+            self.assertNotIn("\n", by_wl["T1"]["notes"])
+            self.assertTrue(
+                by_wl["T1"]["notes"].startswith("cleanup failed for T1/grm/default: "),
+                by_wl["T1"]["notes"],
+            )
+            self.assertEqual(by_wl["T3"]["status"], "ok")
+            self.assertTrue(by_wl["T3"]["parity"]["ok"])
+
+    def test_erofs_in_tmp_dir_cleanup_raises_case_cleanup_error_per_case(self):
+        # Ruling 147 Item 3 (kills N24): OSError(errno.EROFS, ...) while removing work/<case>/tmp/
+        # is never ignored and is wrapped in CaseCleanupError per case so sibling cases still run.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort_n24"
+            manifest = self._make_cohort(
+                cdir, seed=705, n_genomes=3, k=31, core_len=240, n_core_contigs=2,
+                n_accessory_genes=2, accessory_len=80, n_plasmids=0, generate_reads=False,
+            )
+            cohort_ids = [str(g["genome"]) for g in manifest["genomes"]]
+            grm_stub = self._install_r147_grm_stub(root / "bin" / "grm_n24")
+
+            out_dir = root / "out_n24"
+            t1_tmp = out_dir / "work" / "T1_grm_default" / "tmp"
+            (t1_tmp / "ro_fs_sub").mkdir(parents=True)
+            (t1_tmp / "ro_fs_sub" / "locked.tmp").write_bytes(b"EROFS_LOCKED\n")
+            target_tmp_resolved = t1_tmp.resolve()
+            real_rmtree = runners.shutil.rmtree
+
+            def _erofs_on_t1_tmp(path, *args, **kwargs):
+                if pathlib.Path(path).resolve() == target_tmp_resolved:
+                    raise OSError(errno.EROFS, os.strerror(errno.EROFS), str(path))
+                return real_rmtree(path, *args, **kwargs)
+
+            plan_t1 = runners.build_command_plan(
+                "grm", "T1", cdir, out_dir / "work", k=31,
+                binary_override=str(grm_stub), cohort_manifest=manifest,
+            )
+            with mock.patch.object(runners.shutil, "rmtree", side_effect=_erofs_on_t1_tmp):
+                with self.assertRaises(runners.CaseCleanupError) as cm:
+                    runners.execute_case(plan_t1, manifest, cdir, mode="real", skip_missing=False)
+                self.assertIsInstance(cm.exception.__cause__, OSError)
+                self.assertEqual(cm.exception.__cause__.errno, errno.EROFS)
+
+                stdout_buf = io.StringIO()
+                stderr_buf = io.StringIO()
+                with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                    rc = cli.main([
+                        "run", "--cohort-dir", str(cdir), "--out-dir", str(out_dir),
+                        "--workloads", "T1,T3", "--tools", "grm", "--k", "31",
+                        "--grm-bin", str(grm_stub), "--fail-missing",
+                    ])
+
+            self.assertEqual(rc, 1, (stdout_buf.getvalue(), stderr_buf.getvalue()))
+            self.assertNotIn("Traceback", stderr_buf.getvalue())
+            self.assertIn("cleanup failed for T1/grm/default:", stderr_buf.getvalue())
+            self.assertTrue((out_dir / "bench.json").is_file())
+            self.assertTrue((out_dir / "summary.tsv").is_file())
+
+            doc = runners.loads_strict_json((out_dir / "bench.json").read_text(encoding="utf-8"))
+            self.assertEqual(runners.scan_json_for_leaks(doc, forbidden_ids=cohort_ids), [])
+            by_wl = {r["workload"]: r for r in doc["results"]}
+            self.assertEqual(set(by_wl.keys()), {"T1", "T3"})
+            self.assertEqual(by_wl["T1"]["status"], "refused")
+            self.assertNotIn("\n", by_wl["T1"]["notes"])
+            self.assertTrue(
+                by_wl["T1"]["notes"].startswith("cleanup failed for T1/grm/default: "),
+                by_wl["T1"]["notes"],
+            )
+            self.assertEqual(by_wl["T3"]["status"], "ok")
+            self.assertTrue(by_wl["T3"]["parity"]["ok"])
+
+    def test_cli_run_continues_after_first_case_refused_before_good_case(self):
+        # Ruling 147 Item 3 (kills N36): when the FIRST planned case raises CaseRefusedError or
+        # CaseCleanupError, cli.py run records it and continues to run the SECOND good case cleanly.
+        iso = bool(sys.flags.isolated)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort_n36"
+            manifest = self._make_cohort(
+                cdir, seed=706, n_genomes=3, k=31, core_len=240, n_core_contigs=2,
+                n_accessory_genes=2, accessory_len=80, n_plasmids=0, generate_reads=False,
+            )
+            cohort_ids = [str(g["genome"]) for g in manifest["genomes"]]
+            grm_stub = self._install_r147_grm_stub(root / "bin" / "grm_n36")
+
+            # Verify explicitly that T1 is planned strictly BEFORE T3.
+            out_ref = root / "out_n36_refused_first"
+            parsed = cli.build_parser().parse_args([
+                "run", "--cohort-dir", str(cdir), "--out-dir", str(out_ref),
+                "--workloads", "T1,T3", "--tools", "grm", "--k", "31",
+                "--grm-bin", str(grm_stub), "--fail-missing",
+            ])
+            plans = cli._build_plans(parsed, cohort_manifest=manifest)
+            self.assertEqual(
+                [(p.workload, p.tool, p.variant) for p in plans],
+                [("T1", "grm", "default"), ("T3", "grm", "default")],
+            )
+
+            # Sub-case 1: CaseRefusedError on case 1 (symlinked work/T1_grm_default) before clean T3.
+            (out_ref / "work").mkdir(parents=True)
+            outside_t1 = root / "outside_n36_t1"
+            outside_t1.mkdir()
+            keep_t1 = outside_t1 / "keep_t1.txt"
+            keep_t1.write_bytes(b"KEEP_OUTSIDE_N36_T1\n")
+            os.symlink(outside_t1, out_ref / "work" / "T1_grm_default")
+
+            proc_ref = common.run_guarded_cli_subprocess(
+                [
+                    "run", "--cohort-dir", str(cdir), "--out-dir", str(out_ref),
+                    "--workloads", "T1,T3", "--tools", "grm", "--k", "31",
+                    "--grm-bin", str(grm_stub), "--fail-missing",
+                ],
+                isolated=iso,
+            )
+            self.assertEqual(proc_ref.returncode, 1, (proc_ref.stdout, proc_ref.stderr))
+            self.assertNotIn("Traceback", proc_ref.stderr)
+            self.assertEqual(keep_t1.read_bytes(), b"KEEP_OUTSIDE_N36_T1\n")
+            self.assertTrue((out_ref / "bench.json").is_file())
+            self.assertTrue((out_ref / "summary.tsv").is_file())
+
+            doc_ref = runners.loads_strict_json((out_ref / "bench.json").read_text(encoding="utf-8"))
+            self.assertEqual(runners.scan_json_for_leaks(doc_ref, forbidden_ids=cohort_ids), [])
+            tsv_ref = (out_ref / "summary.tsv").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(tsv_ref), 3)
+            by_wl_ref = {r["workload"]: r for r in doc_ref["results"]}
+            self.assertEqual(set(by_wl_ref.keys()), {"T1", "T3"})
+            self.assertEqual(by_wl_ref["T1"]["status"], "refused")
+            self.assertEqual(
+                by_wl_ref["T1"]["notes"],
+                "refusing symlinked case directory: <work>/T1_grm_default",
+            )
+            self.assertEqual(by_wl_ref["T3"]["status"], "ok")
+            self.assertTrue(by_wl_ref["T3"]["parity"]["ok"])
+
+            # Sub-case 2: CaseCleanupError on case 1 (EROFS on T1 tmp/) before clean T3.
+            out_cln = root / "out_n36_cleanup_first"
+            t1_tmp = out_cln / "work" / "T1_grm_default" / "tmp"
+            t1_tmp.mkdir(parents=True)
+            t1_tmp_res = t1_tmp.resolve()
+            real_rmtree = runners.shutil.rmtree
+
+            def _erofs_first(path, *args, **kwargs):
+                if pathlib.Path(path).resolve() == t1_tmp_res:
+                    raise OSError(errno.EROFS, os.strerror(errno.EROFS), str(path))
+                return real_rmtree(path, *args, **kwargs)
+
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with mock.patch.object(runners.shutil, "rmtree", side_effect=_erofs_first):
+                with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                    rc_cln = cli.main([
+                        "run", "--cohort-dir", str(cdir), "--out-dir", str(out_cln),
+                        "--workloads", "T1,T3", "--tools", "grm", "--k", "31",
+                        "--grm-bin", str(grm_stub), "--fail-missing",
+                    ])
+            self.assertEqual(rc_cln, 1, (stdout_buf.getvalue(), stderr_buf.getvalue()))
+            self.assertNotIn("Traceback", stderr_buf.getvalue())
+            doc_cln = runners.loads_strict_json((out_cln / "bench.json").read_text(encoding="utf-8"))
+            self.assertEqual(runners.scan_json_for_leaks(doc_cln, forbidden_ids=cohort_ids), [])
+            tsv_cln = (out_cln / "summary.tsv").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(tsv_cln), 3)
+            by_wl_cln = {r["workload"]: r for r in doc_cln["results"]}
+            self.assertEqual(set(by_wl_cln.keys()), {"T1", "T3"})
+            self.assertEqual(by_wl_cln["T1"]["status"], "refused")
+            self.assertEqual(by_wl_cln["T3"]["status"], "ok")
+            self.assertTrue(by_wl_cln["T3"]["parity"]["ok"])
 
 
 if __name__ == "__main__":
