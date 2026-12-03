@@ -333,6 +333,9 @@ jobs:
           # test_writer.py also reads tests/mic_aft/writer, SYNTHETIC files grm's MIC writer wrote, which a Rust test writes again (tests/mic_aft/writer/README.md).
           - suite: tests/mic_aft
             top: .
+          # SYNTHETIC grm-selective-v1 inputs built in the test; runs scripts/selective/summarize.py and fits nothing (docs/selective-calling.md).
+          - suite: tests/selective
+            top: .
           # SYNTHETIC bacterial assemblies and paired-end noisy FASTQ cohorts built in the test; it runs scripts/kmer-bench/ (synthetic, parity, runners, cli) using the standard library alone, checks committed golden grm fixtures, reads no real genome, and checks docs/ci.md wiring.
           - suite: tests/kmer_bench
             top: .
