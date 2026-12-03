@@ -55,9 +55,9 @@ rm -rf /tmp/grm-kani-audit
 
 ## Verification Status
 
-- **Proof harnesses defined:** `20` `#[kani::proof]` harnesses in `src/kani_proofs.rs`.
-- **Unit, golden-vector, and drift tests defined:** `10` tests in `src/lib.rs`, pinning `49` live engine source ranges and `108` golden mixer vectors (`84` across `k = 5..=32` plus `24` at `k = 33, 45, 61, 64`).
-- **Kani CBMC execution status:** Pending Kani `0.68.0` run on this code commit (recorded in the follow-up README-only commit).
+- **Verified code commit:** `262808a66dab7b8f910ae4f6d4ad7b26f08afeb8` (zero code, `Cargo.lock`, or workflow changes after `262808a66dab7b8f910ae4f6d4ad7b26f08afeb8`; the follow-up commit updates only this `README.md`).
+- **Host Rust toolchain:** `rustc 1.98.1 (48a229cea 2026-09-01)` (`cargo 1.98.1 (797e8a9bc 2026-08-05)`): `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked` pass (`10 / 10` tests passing, `0` failed, `0` ignored, pinning `49` live engine source ranges and `108` golden mixer vectors across `k = 5..=32` and `k = 33, 45, 61, 64`).
+- **Kani CBMC verification:** `20 / 20` `#[kani::proof]` harnesses verified (`Complete - 20 successfully verified harnesses, 0 failures, 20 total`) via `cargo kani --output-format terse` using Kani `0.68.0` (`Kani Rust Verifier 0.68.0 (cargo plugin)`), Kani bundled nightly toolchain `nightly-2026-08-21-x86_64-unknown-linux-gnu` (`rustc 1.100.0-nightly (8925ea358 2026-08-20)`), and CBMC `6.11.0 (cbmc-6.11.0)`.
 
 ## Kani CBMC Proof Harness Inventory (20 `#[kani::proof]` Harnesses)
 
