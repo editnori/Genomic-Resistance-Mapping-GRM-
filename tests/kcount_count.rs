@@ -1569,7 +1569,7 @@ fn output_check_second_pass_refuses_blocked_paths_before_any_output() {
     // A parent the run cannot make: a regular file stands in its place.
     let plain = d.join("plain.txt");
     fs::write(&plain, b"made-up").unwrap();
-    let want = format!("output path for --meta-out: create {}", plain.display());
+    let want = format!("output path for --meta-out: create {}: ", plain.display());
     refused(d.join("g.ktab"), None, plain.join("m.json"), &want);
     // A path whose text ends in `/` or `/.`.
     for end in ["/", "/."] {
@@ -1580,7 +1580,7 @@ fn output_check_second_pass_refuses_blocked_paths_before_any_output() {
 
     // 2 tmpfs mounts whose root directories share an inode are 2 files, kept
     // apart by the device. Mounts need a user namespace; where one is barred,
-    // the case prints a skip line and stays on the by-hand list.
+    // the case prints a skip line and runs by hand.
     let script = "cd \"$1\" && mkdir m1 m2 || exit 3; \
         mount -t tmpfs none m1 && mount -t tmpfs none m2 || { echo skip-mount; exit 0; }; \
         [ \"$(stat -c %i m1)\" = \"$(stat -c %i m2)\" ] || { echo skip-inode; exit 0; }; \
@@ -1594,7 +1594,7 @@ fn output_check_second_pass_refuses_blocked_paths_before_any_output() {
 /// Runs `script` with `sh -c` in a new user and mount namespace, with `$1` the
 /// test's directory, `$2` the `grm` binary and `$3` the input. Where unshare is
 /// missing, a user namespace is barred, or the script prints a `skip-` line,
-/// it prints a skip line, the case stays on the by-hand list, and it returns
+/// it prints a skip line, the case runs by hand, and it returns
 /// `None`. Otherwise it returns whether the script passed, and its output.
 fn in_mount_namespace(d: &Path, input: &Path, script: &str) -> Option<(bool, String)> {
     let res = Command::new("unshare")
@@ -1733,6 +1733,21 @@ fn output_check_refuses_an_output_or_part_path_that_is_an_input() {
     symlink(&input, d.join("l.ktab.part")).unwrap();
     let want = "temporary .part path for --out: refusing to write through symlink";
     refused(&input, d.join("l.ktab"), None, None, want);
+    // An old table at `--out` and the input at its `.part` name: the check
+    // reads the `.part` path past an old output, and both keep their bytes.
+    fs::write(d.join("p.ktab"), b"made-up old table").unwrap();
+    let part_old = d.join("p.ktab.part");
+    fs::write(&part_old, &fasta).unwrap();
+    let want = same("temporary .part path for --out", &part_old);
+    refused(&part_old, d.join("p.ktab"), None, None, &want);
+    // The histogram and the summary at 2 inputs: the check refuses the
+    // first flag in output order.
+    let (ha, mb) = (d.join("ha.fa"), d.join("mb.fa"));
+    fs::write(&ha, &fasta).unwrap();
+    fs::write(&mb, &fasta).unwrap();
+    let want = same("output path for --hist-out", &ha);
+    let two = [ha.clone(), mb.clone()];
+    refused_all(&two, d.join("two.ktab"), Some(ha), Some(mb), &want);
     // An input that does not exist passes the check and stops where it is
     // opened, with no output written.
     let none = d.join("none.fa");
@@ -1765,14 +1780,14 @@ fn output_check_refuses_an_output_or_part_path_that_is_an_input() {
 
     // The input and an old summary as 2 files with the same inode number on 2
     // tmpfs mounts: the device keeps them apart, so the run passes, the input
-    // keeps its bytes and the summary replaces the old file.
+    // keeps its bytes and the summary replaces the old file with JSON.
     let script = "cd \"$1\" && mkdir m1 m2 || exit 3; \
         mount -t tmpfs none m1 && mount -t tmpfs none m2 || { echo skip-mount; exit 0; }; \
         cp \"$3\" m1/in.fa && printf made-up > m2/old.json || exit 3; \
         [ \"$(stat -c %i m1/in.fa)\" = \"$(stat -c %i m2/old.json)\" ] || { echo skip-inode; exit 0; }; \
         \"$2\" kcount count --input m1/in.fa --k 11 --out m1/r.ktab --meta-out m2/old.json \
         >/dev/null || exit 4; cmp -s \"$3\" m1/in.fa && test -f m1/r.ktab \
-        && [ \"$(cat m2/old.json)\" != made-up ] && echo kept-input || exit 5";
+        && [ \"$(head -c 1 m2/old.json)\" = \"{\" ] && echo kept-input || exit 5";
     if let Some((passed, text)) = in_mount_namespace(d, &input, script) {
         assert!(passed && text.contains("kept-input"), "{text}");
     }
