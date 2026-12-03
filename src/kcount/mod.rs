@@ -569,8 +569,17 @@ pub fn run_cli(args: KcountArgs) -> Result<()> {
             out,
         } => {
             if let Some(out_path) = out.as_deref() {
+                let created_dirs = if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    spss::create_missing_parents(parent)?
+                } else {
+                    Vec::new()
+                };
                 let input_refs: Vec<&Path> = input.iter().map(PathBuf::as_path).collect();
-                refuse_output_same_as_inputs(&input_refs, out_path)?;
+                let check = refuse_output_same_as_inputs(&input_refs, out_path);
+                spss::remove_created_dirs(&created_dirs);
+                check?;
             }
             let opts = PreflightOptions {
                 sample: name.unwrap_or_else(|| DEFAULT_SAMPLE_NAME.to_string()),
