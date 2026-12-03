@@ -72,6 +72,41 @@ def _parse_k(raw: str) -> int:
     return val
 
 
+def _format_one_line_error(msg: str) -> str:
+    """Collapses an error message to a single non-empty line for stderr reporting."""
+    one_line = " ".join(part.strip() for part in msg.splitlines() if part.strip()).strip()
+    return one_line or "output write failed"
+
+
+def _check_not_real_dir(out_path: pathlib.Path) -> bool:
+    """Refuses an existing real directory at a file output path with a 1-line stderr error."""
+    if not out_path.is_symlink() and out_path.is_dir():
+        print(
+            _format_one_line_error(f"error: output path is a directory: {out_path}"),
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    return True
+
+
+def _write_cli_file(out_path: pathlib.Path, data: bytes) -> bool:
+    """Atomically writes `data` to `out_path`, printing 1 line on stderr and returning False on dir/OSError."""
+    if not _check_not_real_dir(out_path):
+        return False
+    try:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        runners._atomic_write_bytes(out_path, data)
+    except OSError as exc:
+        print(
+            _format_one_line_error(f"error: cannot write output file {out_path}: {exc}"),
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    return True
+
+
 def _cmd_generate(args: argparse.Namespace) -> int:
     copy_nums = tuple(int(x) for x in args.plasmid_copies.split(",") if x.strip())
     spec = synthetic.CohortSpec(
@@ -107,6 +142,8 @@ def _cmd_generate(args: argparse.Namespace) -> int:
 
 
 def _cmd_verify_parity(args: argparse.Namespace) -> int:
+    if args.json_out and not _check_not_real_dir(pathlib.Path(args.json_out)):
+        return 1
     ref_paths = [pathlib.Path(p) for p in args.reference]
     k = args.k
     min_ab = args.min_abundance
@@ -153,9 +190,8 @@ def _cmd_verify_parity(args: argparse.Namespace) -> int:
 
     text = json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n"
     if args.json_out:
-        out_path = pathlib.Path(args.json_out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        runners._atomic_write_bytes(out_path, text.encode("utf-8"))
+        if not _write_cli_file(pathlib.Path(args.json_out), text.encode("utf-8")):
+            return 1
     else:
         print(text, end="")
     return 0 if result["ok"] else 1
@@ -202,6 +238,8 @@ def _build_plans(args: argparse.Namespace, cohort_manifest: Optional[Dict[str, A
 
 
 def _cmd_plan(args: argparse.Namespace) -> int:
+    if args.json_out and not _check_not_real_dir(pathlib.Path(args.json_out)):
+        return 1
     plans = _build_plans(args)
     payload = {
         "format": "grm-kmer-bench-plan-v1",
@@ -209,9 +247,8 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     }
     text = json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
     if args.json_out:
-        out_path = pathlib.Path(args.json_out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        runners._atomic_write_bytes(out_path, text.encode("utf-8"))
+        if not _write_cli_file(pathlib.Path(args.json_out), text.encode("utf-8")):
+            return 1
     else:
         print(text, end="")
     return 0
@@ -220,10 +257,13 @@ def _cmd_plan(args: argparse.Namespace) -> int:
 def _cmd_run(args: argparse.Namespace) -> int:
     cohort_dir = pathlib.Path(args.cohort_dir).resolve()
     out_dir = pathlib.Path(args.out_dir).resolve()
-    manifest_path = cohort_dir / "manifest.json"
-    manifest = runners.loads_strict_json(manifest_path.read_text(encoding="utf-8"))
     if args.dry_run and args.mock:
         raise ValueError("cannot combine --dry-run and --mock")
+    for out_file in (out_dir / "bench.json", out_dir / "summary.tsv"):
+        if not _check_not_real_dir(out_file):
+            return 1
+    manifest_path = cohort_dir / "manifest.json"
+    manifest = runners.loads_strict_json(manifest_path.read_text(encoding="utf-8"))
     mode = "dry-run" if args.dry_run else ("mock" if args.mock else "real")
     plans = _build_plans(args, cohort_manifest=manifest)
     results: List[Dict[str, Any]] = []
@@ -270,12 +310,20 @@ def _cmd_run(args: argparse.Namespace) -> int:
         strict_hygiene=not args.no_hygiene_check,
         forbidden_ids=cohort_ids,
     )
-    json_path, tsv_path = runners.write_bench_outputs(
-        out_dir,
-        report,
-        strict_hygiene=not args.no_hygiene_check,
-        forbidden_ids=cohort_ids,
-    )
+    try:
+        json_path, tsv_path = runners.write_bench_outputs(
+            out_dir,
+            report,
+            strict_hygiene=not args.no_hygiene_check,
+            forbidden_ids=cohort_ids,
+        )
+    except OSError as exc:
+        print(
+            _format_one_line_error(f"error: cannot write benchmark outputs in {out_dir}: {exc}"),
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
     checked = [r for r in results if (r.get("parity") or {}).get("checked") is True]
     unchecked = [r for r in results if r.get("status") == "unchecked"]
     failed = [
@@ -297,6 +345,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_summarize(args: argparse.Namespace) -> int:
+    if args.tsv_out and not _check_not_real_dir(pathlib.Path(args.tsv_out)):
+        return 1
+    if args.md_out and not _check_not_real_dir(pathlib.Path(args.md_out)):
+        return 1
     combined: List[Dict[str, Any]] = []
     for p_str in args.inputs:
         data = runners.loads_strict_json(pathlib.Path(p_str).read_text(encoding="utf-8"))
@@ -322,13 +374,11 @@ def _cmd_summarize(args: argparse.Namespace) -> int:
     if md_leaks:
         raise ValueError(f"summary md failed hygiene scan: {', '.join(md_leaks)}")
     if args.tsv_out:
-        p = pathlib.Path(args.tsv_out)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        runners._atomic_write_bytes(p, tsv_text.encode("utf-8"))
+        if not _write_cli_file(pathlib.Path(args.tsv_out), tsv_text.encode("utf-8")):
+            return 1
     if args.md_out:
-        p = pathlib.Path(args.md_out)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        runners._atomic_write_bytes(p, md_text.encode("utf-8"))
+        if not _write_cli_file(pathlib.Path(args.md_out), md_text.encode("utf-8")):
+            return 1
     if not args.tsv_out and not args.md_out:
         print(md_text, end="")
     return 0

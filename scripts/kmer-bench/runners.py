@@ -1201,9 +1201,13 @@ def _reject_symlinked_case_dirs(plan: CommandPlan) -> pathlib.Path:
     return raw_work
 
 
+_UMASK_LOCK = threading.Lock()
+
+
 def _atomic_write_bytes(path: pathlib.Path, data: bytes) -> None:
     """Atomically replaces `path` with `data` via a sibling temp file without following a leaf symlink.
 
+    Honors the current process umask (`0o666 & ~umask`) rather than keeping `mkstemp`'s `0o600`.
     Relies on callers verifying real (non-symlinked) parent directories before writing:
     `_reject_symlinked_case_dirs` checks `work/`, `work/<case>/`, `out/`, `tmp/`, and for `grm`
     `_reject_symlinked_grm_dirs` checks `grm_data`, `fasta/`, `species/`, and `species/<slug>/`,
@@ -1212,8 +1216,19 @@ def _atomic_write_bytes(path: pathlib.Path, data: bytes) -> None:
     fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
     tmp_path = pathlib.Path(tmp_name)
     try:
+        mode: Optional[int] = None
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
+            fh.flush()
+            if os.name == "posix":
+                with _UMASK_LOCK:
+                    umask = os.umask(0o077)
+                    os.umask(umask)
+                mode = 0o666 & ~umask
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fh.fileno(), mode)
+        if mode is not None and not hasattr(os, "fchmod"):
+            os.chmod(tmp_path, mode)
         os.replace(tmp_path, path)
     except BaseException:
         try:
