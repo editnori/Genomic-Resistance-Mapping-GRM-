@@ -79,8 +79,17 @@ def _format_one_line_error(msg: str) -> str:
 
 
 def _check_not_real_dir(out_path: pathlib.Path) -> bool:
-    """Refuses an existing real directory at a file output path with a 1-line stderr error."""
-    if not out_path.is_symlink() and out_path.is_dir():
+    """Refuses an existing real directory or uninspectable output path with a 1-line stderr error."""
+    try:
+        is_real_dir = not out_path.is_symlink() and out_path.is_dir()
+    except OSError as exc:
+        print(
+            _format_one_line_error(f"error: cannot inspect output path {out_path}: {exc}"),
+            file=sys.stderr,
+            flush=True,
+        )
+        return False
+    if is_real_dir:
         print(
             _format_one_line_error(f"error: output path is a directory: {out_path}"),
             file=sys.stderr,
@@ -256,9 +265,17 @@ def _cmd_plan(args: argparse.Namespace) -> int:
 
 def _cmd_run(args: argparse.Namespace) -> int:
     cohort_dir = pathlib.Path(args.cohort_dir).resolve()
-    out_dir = pathlib.Path(args.out_dir).resolve()
     if args.dry_run and args.mock:
         raise ValueError("cannot combine --dry-run and --mock")
+    try:
+        out_dir = pathlib.Path(args.out_dir).resolve()
+    except OSError as exc:
+        print(
+            _format_one_line_error(f"error: cannot inspect output path {args.out_dir}: {exc}"),
+            file=sys.stderr,
+            flush=True,
+        )
+        return 1
     for out_file in (out_dir / "bench.json", out_dir / "summary.tsv"):
         if not _check_not_real_dir(out_file):
             return 1
