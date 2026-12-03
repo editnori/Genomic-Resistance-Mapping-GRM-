@@ -1,5 +1,6 @@
-//! Pure-Rust k-mer key primitives, verified binary formats, 2-bit SPSS
-//! simplitig archives, and rolling-hash preflight estimation (`grm kcount`).
+//! Pure-Rust k-mer counting engine, key primitives, verified binary formats,
+//! 2-bit SPSS simplitig archives, and rolling-hash preflight estimation
+//! (`grm kcount`).
 //!
 //! Submodules:
 //! - [`key`]: dual-width canonical k-mer spaces (`u64` for `k = 5..=32`,
@@ -9,6 +10,9 @@
 //!   `GRMKGR1\0`), counted table (`.ktab`, `GRMKTB1\0`), per-sequence count
 //!   profile (`.prof.bin`, `GRMPRF1\0`), and `.kset` v1 (`GRMKSET1`) unified
 //!   reader.
+//! - [`superkmer`]: memory-budgeted spilling parallel minimizer-bucketed super-k-mer
+//!   counter (`grm kcount count`) with `u32` counts capped at `2^32 - 1`,
+//!   exact histograms and QC metrics, and indexed parallel `.prof.bin` writing.
 //! - [`spss`]: checked 2-bit Spectrum-Preserving String Set greedy simplitig
 //!   archive (`.spss`, `GRMSPS1\0`) with 32-byte SHA-256 header/body digest
 //!   and `fnv64` verification.
@@ -20,6 +24,7 @@ pub mod format;
 pub mod key;
 pub mod preflight;
 pub mod spss;
+pub mod superkmer;
 
 use crate::confine;
 use crate::fnv::Fnv;
@@ -34,6 +39,7 @@ use crate::kcount::spss::{
     MAGIC_SPSS1, archive_auto, expand_to_gr, expand_to_kset_v1, expand_to_ktab,
     read_spss_header_from_file, refuse_archive_output_same_as_input, verify_spss_from_file,
 };
+use crate::kcount::superkmer::{CountConfig, InputTypeChoice, count_inputs};
 use crate::kset::{BUCKETS, KsetReader};
 use anyhow::{Context, Result, bail, ensure};
 use clap::builder::RangedU64ValueParser;
@@ -53,6 +59,81 @@ pub struct KcountArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum KcountCommand {
+    /// Count canonical k-mers (`k = 5..=64`) from plain or `.gz` FASTA/FASTQ
+    /// using minimizer-bucketed 2-bit super-k-mers and `u32` counts capped at
+    /// `2^32 - 1`.
+    Count {
+        /// One or more FASTA/FASTQ files (plain or `.gz`).
+        #[arg(long, required = true)]
+        input: Vec<PathBuf>,
+        /// K-mer length (`5..=64`).
+        #[arg(
+            long,
+            default_value_t = 31,
+            value_parser = RangedU64ValueParser::<usize>::new().range(MIN_K as u64..=MAX_K as u64)
+        )]
+        k: usize,
+        /// Sample name stored in output headers (defaults to `"sample"` so
+        /// input file names are never copied into output headers).
+        #[arg(long)]
+        name: Option<String>,
+        /// Input modality (`auto`, `reads`, or `assembly`). `auto` detects
+        /// FASTQ as `reads` and FASTA as `assembly`; an explicit value errors
+        /// when the input records disagree with it.
+        #[arg(long, value_enum, default_value_t = InputTypeArg::Auto)]
+        input_type: InputTypeArg,
+        /// Primary output table path (`.ktab`, or `.grk` with `--presence-only`).
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional Golomb-Rice presence-only sidecar output (`.grk`).
+        #[arg(long)]
+        gr_kset_out: Option<PathBuf>,
+        /// Optional abundance histogram JSON output (`.hist.json`).
+        #[arg(long)]
+        hist_out: Option<PathBuf>,
+        /// Optional full summary, digests, sketch, and QC JSON output.
+        #[arg(long)]
+        meta_out: Option<PathBuf>,
+        /// Optional per-sequence k-mer count profile (`.prof.bin`).
+        #[arg(long)]
+        profile_out: Option<PathBuf>,
+        /// Retain original FASTA/FASTQ record IDs in `.prof.bin` instead of
+        /// anonymized sequential labels (`r000001`, `r000002`, ...).
+        #[arg(long)]
+        keep_record_ids: bool,
+        /// Minimum exact k-mer count to retain (`1` for assemblies, `>= 3` for raw reads).
+        #[arg(long, default_value_t = 1)]
+        min_count: u32,
+        /// Optional upper count ceiling (`<= 2^32 - 1`).
+        #[arg(long)]
+        max_count: Option<u32>,
+        /// Allow counts exceeding `2^32 - 1` (`4,294,967,295`) to clamp at
+        /// `u32::MAX` and record `saturated_counts` instead of failing.
+        #[arg(long)]
+        allow_saturation: bool,
+        /// Phred base-quality floor for FASTQ inputs; bases below break windows like `N`.
+        #[arg(long, default_value_t = 0)]
+        min_qual: u8,
+        /// Bottom-`s` MinHash sketch size.
+        #[arg(long, default_value_t = 1000)]
+        sketch_size: usize,
+        /// Target working-memory budget in MiB for chunked partitioning, merge,
+        /// and spilling.
+        #[arg(long, default_value_t = 512)]
+        max_memory_mb: usize,
+        /// Power-of-2 minimizer partition count (`16..=1024`).
+        #[arg(long, default_value_t = 256)]
+        partitions: usize,
+        /// Optional minimizer length override (`1 <= m <= min(k, 31)`).
+        #[arg(long)]
+        minimizer_len: Option<usize>,
+        /// Write presence-only Golomb-Rice `.grk` table instead of counted `.ktab`.
+        #[arg(long)]
+        presence_only: bool,
+        /// Optional temporary directory for spilled partitions and shards.
+        #[arg(long)]
+        tmp_dir: Option<PathBuf>,
+    },
     /// Pack a `.kset` v1, `.grk`, `.ktab`, or FASTA/FASTQ file into a checked
     /// 2-bit Spectrum-Preserving String Set archive (`.spss`, `GRMSPS1\0`).
     /// Refuses counted `.ktab` inputs unless `--drop-counts` is passed, and
@@ -194,6 +275,23 @@ pub enum ExpandTargetArg {
     KsetV1,
     Grk,
     Ktab,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum InputTypeArg {
+    Auto,
+    Reads,
+    Assembly,
+}
+
+impl From<InputTypeArg> for InputTypeChoice {
+    fn from(v: InputTypeArg) -> Self {
+        match v {
+            InputTypeArg::Auto => InputTypeChoice::Auto,
+            InputTypeArg::Reads => InputTypeChoice::Reads,
+            InputTypeArg::Assembly => InputTypeChoice::Assembly,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -363,8 +461,14 @@ pub(crate) fn refuse_output_same_as_inputs(inputs: &[&Path], out: &Path) -> Resu
     }
 }
 
-/// Writes `val` as pretty-printed JSON atomically via `<path>.part` and rename.
+/// Writes `val` as pretty-printed JSON atomically via `<path>.part` and rename,
+/// creating missing parent directories when needed.
 pub fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
     let mut bytes = serde_json::to_vec_pretty(val)?;
     bytes.push(b'\n');
     confine::write_atomic(path, &bytes, false)
@@ -373,6 +477,54 @@ pub fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<()> {
 /// Entry point wired from `Command::Kcount` in `src/main.rs`.
 pub fn run_cli(args: KcountArgs) -> Result<()> {
     match args.command {
+        KcountCommand::Count {
+            input,
+            k,
+            name,
+            input_type,
+            out,
+            gr_kset_out,
+            hist_out,
+            meta_out,
+            profile_out,
+            keep_record_ids,
+            min_count,
+            max_count,
+            allow_saturation,
+            min_qual,
+            sketch_size,
+            max_memory_mb,
+            partitions,
+            minimizer_len,
+            presence_only,
+            tmp_dir,
+        } => {
+            let sample_name = name.unwrap_or_else(|| DEFAULT_SAMPLE_NAME.to_string());
+            let cfg = CountConfig {
+                k,
+                sample_name,
+                input_type: input_type.into(),
+                min_count,
+                max_count,
+                allow_saturation,
+                min_qual,
+                sketch_size,
+                max_memory_mb,
+                partitions,
+                minimizer_len,
+                presence_only_out: presence_only,
+                keep_record_ids,
+                out_path: out,
+                gr_kset_out,
+                hist_out,
+                meta_out,
+                profile_out,
+                tmp_dir,
+            };
+            let summary = count_inputs(&input, &cfg)?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
         KcountCommand::Archive {
             input,
             out,
@@ -1936,5 +2088,173 @@ mod tests {
             Some((1, 45)),
             Some(((1, 100), OsStr::new("a.spss"))),
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_dev_ino_reads_real_device_and_inode() {
+        use std::os::unix::fs::MetadataExt;
+
+        // Synthetic file in a temporary directory: verify file_dev_ino returns
+        // both the real device ID (non-zero) and inode number from fs::metadata.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic_probe.bin");
+        fs::write(&path, b"synthetic").unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        assert_ne!(meta.dev(), 0, "expected non-zero Unix device ID");
+        assert_eq!(file_dev_ino(&meta), (meta.dev(), meta.ino()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_dir_dev_ino_and_name_reads_real_parent_device_and_inode() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::MetadataExt;
+
+        // Synthetic temporary directory with an existing file, a missing child
+        // in an existing nested directory, and a bare relative name: verify
+        // parent_dir_dev_ino_and_name preserves both st_dev (non-zero) and
+        // st_ino of the real parent directory.
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("probe.spss");
+        fs::write(&file_path, b"synthetic").unwrap();
+        let parent_meta = fs::metadata(dir.path()).unwrap();
+
+        let Some(((dev, ino), name)) = parent_dir_dev_ino_and_name(&file_path) else {
+            panic!("expected parent_dir_dev_ino_and_name to resolve existing parent");
+        };
+        assert_eq!((dev, ino), (parent_meta.dev(), parent_meta.ino()));
+        assert_eq!(name, OsStr::new("probe.spss"));
+        assert_ne!(dev, 0, "real Unix parent directory st_dev must be non-zero");
+
+        let nested = dir.path().join("nested_parent");
+        fs::create_dir(&nested).unwrap();
+        let nested_meta = fs::metadata(&nested).unwrap();
+        let missing_child = nested.join("absent_out.spss");
+        assert!(!missing_child.exists());
+        let Some(((n_dev, n_ino), n_name)) = parent_dir_dev_ino_and_name(&missing_child) else {
+            panic!("expected parent_dir_dev_ino_and_name to resolve existing nested parent");
+        };
+        assert_eq!((n_dev, n_ino), (nested_meta.dev(), nested_meta.ino()));
+        assert_eq!(n_name, OsStr::new("absent_out.spss"));
+        assert_ne!(
+            n_dev, 0,
+            "real Unix nested parent directory st_dev must be non-zero"
+        );
+
+        let cwd_meta = fs::metadata(Path::new(".")).unwrap();
+        let Some(((c_dev, c_ino), c_name)) =
+            parent_dir_dev_ino_and_name(Path::new("bare_relative.spss"))
+        else {
+            panic!("expected parent_dir_dev_ino_and_name to resolve '.' for bare name");
+        };
+        assert_eq!((c_dev, c_ino), (cwd_meta.dev(), cwd_meta.ino()));
+        assert_eq!(c_name, OsStr::new("bare_relative.spss"));
+        assert_ne!(
+            c_dev, 0,
+            "real Unix current directory st_dev must be non-zero"
+        );
+    }
+
+    #[test]
+    fn cli_count_default_refuses_u32_max_saturation_unless_flag_passed() {
+        use crate::kcount::format::KtabReader;
+        use crate::kcount::superkmer::set_raw_count_add_hook;
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct TestKcountCli {
+            #[command(flatten)]
+            args: KcountArgs,
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("sat_cli.fa");
+        fs::write(&fa_path, format!(">c1\n{}\n", "ACGT".repeat(4))).unwrap();
+
+        // Default CLI parse has allow_saturation == false and refuses counts > u32::MAX.
+        let ktab_default = dir.path().join("default_refuse.ktab");
+        let parsed_default = TestKcountCli::try_parse_from([
+            "grm-kcount",
+            "count",
+            "--input",
+            fa_path.to_str().unwrap(),
+            "--k",
+            "11",
+            "--max-memory-mb",
+            "64",
+            "--out",
+            ktab_default.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed_default.args.command,
+            KcountCommand::Count {
+                allow_saturation: false,
+                ..
+            }
+        ));
+        let err = {
+            let _guard = set_raw_count_add_hook(u32::MAX as u64);
+            run_cli(parsed_default.args).unwrap_err()
+        };
+        let err_msg = format!("{err:#}");
+        assert!(err_msg.contains("u32::MAX"), "unexpected err: {err_msg}");
+        assert!(
+            err_msg.contains("--allow-saturation"),
+            "unexpected err: {err_msg}"
+        );
+        assert!(
+            !ktab_default.exists(),
+            "default saturation refusal must not write output table"
+        );
+
+        // CountConfig::default() also defaults allow_saturation == false and refuses overflow.
+        let ktab_cfg = dir.path().join("cfg_default_refuse.ktab");
+        let default_cfg = CountConfig {
+            k: 11,
+            max_memory_mb: 64,
+            out_path: ktab_cfg.clone(),
+            ..Default::default()
+        };
+        assert!(!default_cfg.allow_saturation);
+        let cfg_err = {
+            let _guard = set_raw_count_add_hook(u32::MAX as u64);
+            count_inputs(std::slice::from_ref(&fa_path), &default_cfg).unwrap_err()
+        };
+        assert!(format!("{cfg_err:#}").contains("--allow-saturation"));
+        assert!(!ktab_cfg.exists());
+
+        // Passing --allow-saturation clamps counts to u32::MAX and records saturated_counts.
+        let ktab_sat = dir.path().join("allow_sat.ktab");
+        let parsed_sat = TestKcountCli::try_parse_from([
+            "grm-kcount",
+            "count",
+            "--input",
+            fa_path.to_str().unwrap(),
+            "--k",
+            "11",
+            "--max-memory-mb",
+            "64",
+            "--allow-saturation",
+            "--out",
+            ktab_sat.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed_sat.args.command,
+            KcountCommand::Count {
+                allow_saturation: true,
+                ..
+            }
+        ));
+        {
+            let _guard = set_raw_count_add_hook(u32::MAX as u64);
+            run_cli(parsed_sat.args).unwrap();
+        }
+        let reader = KtabReader::open_verified(&ktab_sat).unwrap();
+        assert_eq!(reader.max_count_observed, u32::MAX);
+        assert!(reader.saturated_counts > 0);
+        assert_eq!(reader.saturated_counts, reader.n_kmers);
     }
 }

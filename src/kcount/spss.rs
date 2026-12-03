@@ -287,7 +287,12 @@ struct SpssPayload<'a> {
 }
 
 /// Removes directories freshly created by this run in reverse (deepest-first)
-/// order, leaving any pre-existing directory untouched.
+/// order, leaving pre-existing directories untouched. Directory rollback via
+/// `fs::remove_dir` removes only empty directories, so under a concurrent race
+/// on the same path another process's empty directory at that path can be
+/// removed while directory rollback removes no file; on a write failure,
+/// however, the `.part` cleanup (`fs::remove_file(&part)`) can remove a regular
+/// file that another process puts at `<out>.part` under a concurrent race.
 fn remove_created_dirs(created: &[PathBuf]) {
     for d in created.iter().rev() {
         let _ = fs::remove_dir(d);
@@ -296,7 +301,13 @@ fn remove_created_dirs(created: &[PathBuf]) {
 
 /// Creates any missing parent directory components of `parent` and returns the
 /// exact paths created by this call so a subsequent refusal or write failure
-/// can remove them cleanly without leaving new directories behind.
+/// across `.spss`, `.kset`, `.grk`, and `.ktab` outputs can remove them cleanly
+/// without leaving new directories behind. Directory rollback removes only
+/// empty directories (under a concurrent race on the same path another
+/// process's empty directory at that path can be removed while directory
+/// rollback removes no file), whereas on a write failure the `.part` cleanup
+/// (`fs::remove_file(&part)`) can remove a regular file that another process
+/// puts at `<out>.part` under a concurrent race.
 fn create_missing_parents(parent: &Path) -> Result<Vec<PathBuf>> {
     let mut cur = PathBuf::new();
     let mut created = Vec::new();
@@ -1513,7 +1524,7 @@ pub fn expand_to_kset_v1(src: &Path, dst: &Path) -> Result<ExpandSummary> {
     }
     let created_dirs = ensure_expand_parent_dir(src, dst)?;
     let space = KmerSpace::new(header.k);
-    if let Err(e) = kset::write(dst, &header.name, &space, &values) {
+    if let Err(e) = kset::write_checked(dst, &header.name, &space, &values, |_, _| Ok(())) {
         remove_created_dirs(&created_dirs);
         return Err(e);
     }
