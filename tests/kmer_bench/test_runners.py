@@ -6702,7 +6702,7 @@ sys.exit(0)
             self.assertEqual(restored, orig_umask)
 
     def test_unsearchable_mode_000_dir_exits_1_with_one_line_and_no_traceback(self):
-        # Ruling 152 Item 2 (kills Unsearchable_no_try): CLI file outputs (plan --json-out,
+        # Ruling 152 item 3 (kills Unsearchable_no_try): CLI file outputs (plan --json-out,
         # verify-parity --json-out, summarize --tsv-out, summarize --md-out) and run --out-dir
         # placed under a mode 0o000 unsearchable directory exit 1 with 1 non-empty stderr line
         # and no traceback.
@@ -6831,7 +6831,7 @@ sys.exit(0)
                         pass
 
     def test_readonly_output_dirs_fail_with_one_line_and_no_traceback(self):
-        # Ruling 152 Item 3 (kills Run_catch_only_isdir, Cli_catch_only_isdir, Cli_no_except,
+        # Ruling 152 item 4 (kills Run_catch_only_isdir, Cli_catch_only_isdir, Cli_no_except,
         # VerifyParity_exit0, Plan_exit0, SummarizeMd_exit0): real chmod 0o555 read-only run
         # out_dir and CLI output parent dirs exit 1 with 1 non-empty stderr line and no traceback.
         if os.name != "posix" or (hasattr(os, "geteuid") and os.geteuid() == 0):
@@ -6965,7 +6965,7 @@ sys.exit(0)
                     pass
 
     def test_cli_outputs_create_new_nested_parent_directories(self):
-        # Ruling 152 Item 3 (kills Cli_no_mkdir): verify-parity, plan, summarize --tsv-out,
+        # Ruling 152 item 4 (kills Cli_no_mkdir): verify-parity, plan, summarize --tsv-out,
         # and summarize --md-out create non-existent nested parent directories, exit 0, and
         # write valid output files.
         iso = bool(sys.flags.isolated)
@@ -7062,6 +7062,799 @@ sys.exit(0)
             self.assertIn("| Workload | Tool | Variant | Mode | Status |", md_text)
             self.assertIn("| T1 | `grm` | `default` |", md_text)
             self.assertEqual(runners.scan_markdown_for_leaks(md_text, forbidden_ids=cohort_ids), [])
+
+    def test_output_below_plain_file_exits_1_with_one_line_and_no_traceback(self):
+        # Ruling 153 item 1a (kills WriteCli_only_perm_isdir, SummarizeTsv_exit0): passing output
+        # paths below an existing plain file (both blocker/out.json and blocker/sub/out.json)
+        # across all 4 CLI outputs and run --out-dir blocker/sub exits 1 with 1 non-empty stderr
+        # line, no traceback, and leaves the blocker file unchanged.
+        iso = bool(sys.flags.isolated)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort_r153_blocker"
+            manifest = self._make_cohort(
+                cdir, seed=719, n_genomes=2, k=21, core_len=240, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=80, n_plasmids=0, generate_reads=False,
+            )
+            cohort_ids = [str(g["genome"]) for g in manifest["genomes"]]
+
+            clean_out = root / "clean_mock_blocker"
+            p_clean = common.run_guarded_cli_subprocess(
+                [
+                    "run", "--cohort-dir", str(cdir), "--out-dir", str(clean_out),
+                    "--workloads", "T1", "--tools", "grm", "--k", "21", "--mock",
+                ],
+                isolated=iso,
+            )
+            self.assertEqual(p_clean.returncode, 0, p_clean.stderr)
+            clean_bench = clean_out / "bench.json"
+
+            ref_fa = cdir / manifest["genomes"][0]["fasta"]
+            ref_cnt = parity.count_file(ref_fa, k=21, min_abundance=1)
+            kset_path = root / "cand_r153_blocker.kset"
+            parity.write_kset(kset_path, "syn_g0000", parity.KmerSpace(21), ref_cnt.mixed_sorted)
+
+            blocker = root / "plain_blocker"
+            sentinel = b"PLAIN_BLOCKER_KEEP\n"
+            blocker.write_bytes(sentinel)
+
+            cli_targets = (
+                ("direct", blocker / "out.json"),
+                ("nested", blocker / "sub" / "out.json"),
+            )
+            for depth_label, target_path in cli_targets:
+                cli_cases = (
+                    (
+                        f"plan --json-out ({depth_label})",
+                        [
+                            "plan", "--cohort-dir", str(cdir), "--out-dir", str(root / "plan_blocker_work"),
+                            "--workloads", "T1", "--tools", "grm", "--k", "21",
+                            "--json-out", str(target_path),
+                        ],
+                    ),
+                    (
+                        f"verify-parity --json-out ({depth_label})",
+                        [
+                            "verify-parity", "--mode", "set", "--k", "21",
+                            "--reference", str(ref_fa), "--candidate-kset", str(kset_path),
+                            "--json-out", str(target_path),
+                        ],
+                    ),
+                    (
+                        f"summarize --tsv-out ({depth_label})",
+                        [
+                            "summarize", "--inputs", str(clean_bench), "--include-mock",
+                            "--tsv-out", str(target_path),
+                        ],
+                    ),
+                    (
+                        f"summarize --md-out ({depth_label})",
+                        [
+                            "summarize", "--inputs", str(clean_bench), "--include-mock",
+                            "--md-out", str(target_path),
+                        ],
+                    ),
+                )
+                for label, argv in cli_cases:
+                    with self.subTest(case=label):
+                        proc = common.run_guarded_cli_subprocess(argv, isolated=iso)
+                        self.assertEqual(proc.returncode, 1, (label, proc.stdout, proc.stderr))
+                        self.assertNotIn("Traceback", proc.stderr, label)
+                        self.assertNotIn("Traceback", proc.stdout, label)
+                        err_lines = [ln for ln in proc.stderr.splitlines() if ln.strip()]
+                        self.assertEqual(len(err_lines), 1, (label, proc.stderr))
+                        self.assertIn("cannot write output file", err_lines[0], label)
+                        self.assertEqual(
+                            runners.scan_for_leaks(proc.stderr, forbidden_ids=cohort_ids),
+                            [],
+                            (label, proc.stderr),
+                        )
+                        self.assertTrue(blocker.is_file() and not blocker.is_symlink(), label)
+                        self.assertEqual(blocker.read_bytes(), sentinel, label)
+
+            for mode_flag in ("--mock", "--dry-run"):
+                label = f"run {mode_flag} --out-dir blocker/sub"
+                with self.subTest(case=label):
+                    proc = common.run_guarded_cli_subprocess(
+                        [
+                            "run", "--cohort-dir", str(cdir), "--out-dir", str(blocker / "sub"),
+                            "--workloads", "T1", "--tools", "grm", "--k", "21", mode_flag,
+                        ],
+                        isolated=iso,
+                    )
+                    self.assertEqual(proc.returncode, 1, (label, proc.stdout, proc.stderr))
+                    self.assertNotIn("Traceback", proc.stderr, label)
+                    self.assertNotIn("Traceback", proc.stdout, label)
+                    err_lines = [ln for ln in proc.stderr.splitlines() if ln.strip()]
+                    self.assertEqual(len(err_lines), 1, (label, proc.stderr))
+                    self.assertIn("cannot write benchmark outputs", err_lines[0], label)
+                    self.assertEqual(
+                        runners.scan_for_leaks(proc.stderr, forbidden_ids=cohort_ids),
+                        [],
+                        (label, proc.stderr),
+                    )
+                    self.assertTrue(blocker.is_file() and not blocker.is_symlink(), label)
+                    self.assertEqual(blocker.read_bytes(), sentinel, label)
+
+    def test_overlong_output_name_exits_1_with_one_line_and_no_traceback(self):
+        # Ruling 153 item 1b (kills CheckNotDir_only_perm, WriteCli_only_perm_isdir,
+        # SummarizeTsv_exit0): 300-byte path components fail cleanly inside _check_not_real_dir
+        # (and run --out-dir inspection), and 250-byte filenames pass is_symlink() but fail
+        # ENAMETOOLONG inside _write_cli_file / _atomic_write_bytes mkstemp, exiting 1 with
+        # 1 non-empty stderr line and no traceback.
+        if os.name != "posix":
+            print(
+                "skip: ENAMETOOLONG path length check requires POSIX NAME_MAX=255",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+
+        iso = bool(sys.flags.isolated)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort_r153_longname"
+            manifest = self._make_cohort(
+                cdir, seed=720, n_genomes=2, k=21, core_len=240, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=80, n_plasmids=0, generate_reads=False,
+            )
+            cohort_ids = [str(g["genome"]) for g in manifest["genomes"]]
+
+            clean_out = root / "clean_mock_longname"
+            p_clean = common.run_guarded_cli_subprocess(
+                [
+                    "run", "--cohort-dir", str(cdir), "--out-dir", str(clean_out),
+                    "--workloads", "T1", "--tools", "grm", "--k", "21", "--mock",
+                ],
+                isolated=iso,
+            )
+            self.assertEqual(p_clean.returncode, 0, p_clean.stderr)
+            clean_bench = clean_out / "bench.json"
+
+            ref_fa = cdir / manifest["genomes"][0]["fasta"]
+            ref_cnt = parity.count_file(ref_fa, k=21, min_abundance=1)
+            kset_path = root / "cand_r153_longname.kset"
+            parity.write_kset(kset_path, "syn_g0000", parity.KmerSpace(21), ref_cnt.mixed_sorted)
+
+            call_log = root / "spy_longname_calls.log"
+            spy_grm = _write_exec_script(
+                root / "bin" / "spy_grm_longname",
+                f"""import sys
+with open({str(call_log)!r}, 'a', encoding='utf-8') as lf:
+    lf.write(' '.join(sys.argv[1:]) + '\\n')
+sys.exit(0)
+""",
+            )
+
+            name_300 = "x" * 300
+            name_250 = "x" * 250
+            self.assertEqual(len(name_300.encode("utf-8")), 300)
+            self.assertEqual(len(name_250.encode("utf-8")), 250)
+
+            out_stage = root / "longname_stage"
+            out_stage.mkdir()
+
+            # Part A: 300-byte component (both parent dir and leaf) fails inside _check_not_real_dir.
+            for path_label, target_path in (
+                ("300_parent", out_stage / name_300 / "out.json"),
+                ("300_leaf", out_stage / name_300),
+            ):
+                cli_300_cases = (
+                    (
+                        f"plan --json-out ({path_label})",
+                        [
+                            "plan", "--cohort-dir", str(cdir), "--out-dir", str(root / "plan_300_work"),
+                            "--workloads", "T1", "--tools", "grm", "--k", "21",
+                            "--json-out", str(target_path),
+                        ],
+                    ),
+                    (
+                        f"verify-parity --json-out ({path_label})",
+                        [
+                            "verify-parity", "--mode", "set", "--k", "21",
+                            "--reference", str(ref_fa), "--candidate-kset", str(kset_path),
+                            "--json-out", str(target_path),
+                        ],
+                    ),
+                    (
+                        f"summarize --tsv-out ({path_label})",
+                        [
+                            "summarize", "--inputs", str(clean_bench), "--include-mock",
+                            "--tsv-out", str(target_path),
+                        ],
+                    ),
+                    (
+                        f"summarize --md-out ({path_label})",
+                        [
+                            "summarize", "--inputs", str(clean_bench), "--include-mock",
+                            "--md-out", str(target_path),
+                        ],
+                    ),
+                )
+                for label, argv in cli_300_cases:
+                    with self.subTest(case=label):
+                        proc = common.run_guarded_cli_subprocess(argv, isolated=iso)
+                        self.assertEqual(proc.returncode, 1, (label, proc.stdout, proc.stderr))
+                        self.assertNotIn("Traceback", proc.stderr, label)
+                        self.assertNotIn("Traceback", proc.stdout, label)
+                        err_lines = [ln for ln in proc.stderr.splitlines() if ln.strip()]
+                        self.assertEqual(len(err_lines), 1, (label, proc.stderr))
+                        self.assertIn("cannot inspect output path", err_lines[0], label)
+                        self.assertEqual(
+                            runners.scan_for_leaks(proc.stderr, forbidden_ids=cohort_ids),
+                            [],
+                            (label, proc.stderr),
+                        )
+
+            run_300_cases = (
+                (
+                    "run --mock 300_leaf",
+                    [
+                        "run", "--cohort-dir", str(cdir), "--out-dir", str(out_stage / name_300),
+                        "--workloads", "T1", "--tools", "grm", "--k", "21", "--mock",
+                    ],
+                ),
+                (
+                    "run --dry-run 300_parent",
+                    [
+                        "run", "--cohort-dir", str(cdir), "--out-dir", str(out_stage / name_300 / "sub"),
+                        "--workloads", "T1", "--tools", "grm", "--k", "21", "--dry-run",
+                    ],
+                ),
+                (
+                    "run spy_grm 300_leaf",
+                    [
+                        "run", "--cohort-dir", str(cdir), "--out-dir", str(out_stage / name_300),
+                        "--workloads", "T1", "--tools", "grm", "--k", "21",
+                        "--grm-bin", str(spy_grm), "--fail-missing",
+                    ],
+                ),
+            )
+            for label, argv in run_300_cases:
+                with self.subTest(case=label):
+                    proc = common.run_guarded_cli_subprocess(argv, isolated=iso)
+                    self.assertEqual(proc.returncode, 1, (label, proc.stdout, proc.stderr))
+                    self.assertNotIn("Traceback", proc.stderr, label)
+                    self.assertNotIn("Traceback", proc.stdout, label)
+                    err_lines = [ln for ln in proc.stderr.splitlines() if ln.strip()]
+                    self.assertEqual(len(err_lines), 1, (label, proc.stderr))
+                    self.assertIn("cannot inspect output path", err_lines[0], label)
+                    self.assertEqual(
+                        runners.scan_for_leaks(proc.stderr, forbidden_ids=cohort_ids),
+                        [],
+                        (label, proc.stderr),
+                    )
+            self.assertFalse(call_log.exists(), "spy_grm ran despite 300-byte out_dir")
+
+            # Part B: 250-byte filename passes is_symlink() (250 <= 255) and triggers ENAMETOOLONG
+            # in _write_cli_file / _atomic_write_bytes mkstemp (prefix + random + .tmp > 255 bytes).
+            target_250 = out_stage / name_250
+            self.assertFalse(target_250.is_symlink())
+            self.assertFalse(target_250.is_dir())
+            cli_250_cases = (
+                (
+                    "plan --json-out (250_leaf)",
+                    [
+                        "plan", "--cohort-dir", str(cdir), "--out-dir", str(root / "plan_250_work"),
+                        "--workloads", "T1", "--tools", "grm", "--k", "21",
+                        "--json-out", str(target_250),
+                    ],
+                ),
+                (
+                    "verify-parity --json-out (250_leaf)",
+                    [
+                        "verify-parity", "--mode", "set", "--k", "21",
+                        "--reference", str(ref_fa), "--candidate-kset", str(kset_path),
+                        "--json-out", str(target_250),
+                    ],
+                ),
+                (
+                    "summarize --tsv-out (250_leaf)",
+                    [
+                        "summarize", "--inputs", str(clean_bench), "--include-mock",
+                        "--tsv-out", str(target_250),
+                    ],
+                ),
+                (
+                    "summarize --md-out (250_leaf)",
+                    [
+                        "summarize", "--inputs", str(clean_bench), "--include-mock",
+                        "--md-out", str(target_250),
+                    ],
+                ),
+            )
+            for label, argv in cli_250_cases:
+                with self.subTest(case=label):
+                    proc = common.run_guarded_cli_subprocess(argv, isolated=iso)
+                    self.assertEqual(proc.returncode, 1, (label, proc.stdout, proc.stderr))
+                    self.assertNotIn("Traceback", proc.stderr, label)
+                    self.assertNotIn("Traceback", proc.stdout, label)
+                    err_lines = [ln for ln in proc.stderr.splitlines() if ln.strip()]
+                    self.assertEqual(len(err_lines), 1, (label, proc.stderr))
+                    self.assertIn("cannot write output file", err_lines[0], label)
+                    self.assertEqual(
+                        runners.scan_for_leaks(proc.stderr, forbidden_ids=cohort_ids),
+                        [],
+                        (label, proc.stderr),
+                    )
+            self.assertEqual(list(out_stage.iterdir()), [])
+
+    def test_run_relative_out_dir_from_deleted_cwd_exits_1_with_one_line_and_no_traceback(self):
+        # Ruling 153 item 1c (kills RunResolve_no_try, RunResolve_only_perm, RunResolve_exit0):
+        # running CLI `run` with a relative --out-dir from a deleted working directory catches
+        # FileNotFoundError from Path("rel_out").resolve(), prints 1 stderr line, exits 1,
+        # produces no traceback, and runs no benchmark commands.
+        if os.name != "posix":
+            print(
+                "skip: deleted working directory check requires POSIX",
+                file=sys.stderr,
+                flush=True,
+            )
+            return
+
+        iso = bool(sys.flags.isolated)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = (root / "cohort_r153_delcwd").resolve()
+            manifest = self._make_cohort(
+                cdir, seed=721, n_genomes=2, k=21, core_len=240, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=80, n_plasmids=0, generate_reads=False,
+            )
+            cohort_ids = [str(g["genome"]) for g in manifest["genomes"]]
+
+            call_log = (root / "spy_delcwd_calls.log").resolve()
+            spy_grm = _write_exec_script(
+                (root / "bin" / "spy_grm_delcwd").resolve(),
+                f"""import sys
+with open({str(call_log)!r}, 'a', encoding='utf-8') as lf:
+    lf.write(' '.join(sys.argv[1:]) + '\\n')
+sys.exit(0)
+""",
+            )
+
+            victim_dir = root / "victim_cwd"
+            victim_dir.mkdir()
+            old_cwd_fd = os.open(".", os.O_RDONLY)
+            try:
+                os.chdir(victim_dir)
+                victim_dir.rmdir()
+                cases = (
+                    (
+                        "run --mock relative out_dir",
+                        [
+                            "run", "--cohort-dir", str(cdir), "--out-dir", "rel_out",
+                            "--workloads", "T1", "--tools", "grm", "--k", "21", "--mock",
+                        ],
+                    ),
+                    (
+                        "run --dry-run relative out_dir",
+                        [
+                            "run", "--cohort-dir", str(cdir), "--out-dir", "rel_out",
+                            "--workloads", "T1", "--tools", "grm", "--k", "21", "--dry-run",
+                        ],
+                    ),
+                    (
+                        "run spy_grm relative out_dir",
+                        [
+                            "run", "--cohort-dir", str(cdir), "--out-dir", "rel_out",
+                            "--workloads", "T1", "--tools", "grm", "--k", "21",
+                            "--grm-bin", str(spy_grm), "--fail-missing",
+                        ],
+                    ),
+                )
+                for label, argv in cases:
+                    with self.subTest(case=label):
+                        proc = common.run_guarded_cli_subprocess(argv, isolated=iso)
+                        self.assertEqual(proc.returncode, 1, (label, proc.stdout, proc.stderr))
+                        self.assertNotIn("Traceback", proc.stderr, label)
+                        self.assertNotIn("Traceback", proc.stdout, label)
+                        err_lines = [ln for ln in proc.stderr.splitlines() if ln.strip()]
+                        self.assertEqual(len(err_lines), 1, (label, proc.stderr))
+                        self.assertIn("cannot inspect output path", err_lines[0], label)
+                        self.assertEqual(
+                            runners.scan_for_leaks(proc.stderr, forbidden_ids=cohort_ids),
+                            [],
+                            (label, proc.stderr),
+                        )
+            finally:
+                os.fchdir(old_cwd_fd)
+                os.close(old_cwd_fd)
+
+            self.assertFalse(call_log.exists(), "spy_grm ran despite deleted cwd on relative out_dir")
+
+    def test_run_and_write_bench_outputs_create_two_level_nested_out_dir(self):
+        # Ruling 153 item 2 (kills WriteBench_no_mkdir, WriteBench_parents_false): CLI run (--mock
+        # and --dry-run) and direct runners.write_bench_outputs create an output directory 2 new
+        # levels deep and write valid bench.json and summary.tsv outputs.
+        iso = bool(sys.flags.isolated)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort_r153_nested"
+            manifest = self._make_cohort(
+                cdir, seed=722, n_genomes=2, k=21, core_len=240, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=80, n_plasmids=0, generate_reads=False,
+            )
+            cohort_ids = [str(g["genome"]) for g in manifest["genomes"]]
+
+            def _assert_valid_outputs(out_dir: pathlib.Path, expected_mode: str) -> None:
+                jpath = out_dir / "bench.json"
+                tpath = out_dir / "summary.tsv"
+                self.assertTrue(jpath.is_file(), f"missing {jpath}")
+                self.assertTrue(tpath.is_file(), f"missing {tpath}")
+                doc = runners.loads_strict_json(jpath.read_text(encoding="utf-8"))
+                self.assertEqual(doc["format"], runners.BENCH_FORMAT)
+                self.assertEqual(len(doc["results"]), 1)
+                self.assertEqual(doc["results"][0]["mode"], expected_mode)
+                self.assertEqual(runners.scan_json_for_leaks(doc, forbidden_ids=cohort_ids), [])
+                tsv_text = tpath.read_text(encoding="utf-8")
+                tsv_lines = tsv_text.splitlines()
+                self.assertEqual(len(tsv_lines), 2)
+                self.assertEqual(tsv_lines[0], "\t".join(runners.TSV_COLUMNS))
+                self.assertEqual(runners.scan_tsv_for_leaks(tsv_text, forbidden_ids=cohort_ids), [])
+
+            # Part A: CLI run --mock with 2 new directory levels.
+            mock_out = root / "nested_a" / "nested_b"
+            self.assertFalse(mock_out.parent.exists())
+            p_mock = common.run_guarded_cli_subprocess(
+                [
+                    "run", "--cohort-dir", str(cdir), "--out-dir", str(mock_out),
+                    "--workloads", "T1", "--tools", "grm", "--k", "21", "--mock",
+                ],
+                isolated=iso,
+            )
+            self.assertEqual(p_mock.returncode, 0, (p_mock.stdout, p_mock.stderr))
+            self.assertNotIn("Traceback", p_mock.stderr)
+            _assert_valid_outputs(mock_out, "mock_self_check")
+
+            # Part B: CLI run --dry-run with 2 new directory levels (execute_case does not create work/).
+            dry_out = root / "dry_a" / "dry_b"
+            self.assertFalse(dry_out.parent.exists())
+            p_dry = common.run_guarded_cli_subprocess(
+                [
+                    "run", "--cohort-dir", str(cdir), "--out-dir", str(dry_out),
+                    "--workloads", "T1", "--tools", "grm", "--k", "21", "--dry-run",
+                ],
+                isolated=iso,
+            )
+            self.assertEqual(p_dry.returncode, 0, (p_dry.stdout, p_dry.stderr))
+            self.assertNotIn("Traceback", p_dry.stderr)
+            self.assertFalse((dry_out / "work").exists())
+            _assert_valid_outputs(dry_out, "dry_run")
+
+            # Part C: Direct runners.write_bench_outputs with 2 new directory levels.
+            plan = runners.build_command_plan(
+                "grm", "T1", cdir, root / "direct_work", k=21, cohort_manifest=manifest
+            )
+            rec = runners.execute_case(plan, manifest, cdir, mode="dry-run")
+            report = runners.build_bench_report(
+                [rec], manifest, strict_hygiene=True, forbidden_ids=cohort_ids
+            )
+            direct_out = root / "direct_a" / "direct_b"
+            self.assertFalse(direct_out.parent.exists())
+            jpath, tpath = runners.write_bench_outputs(
+                direct_out, report, strict_hygiene=True, forbidden_ids=cohort_ids
+            )
+            self.assertEqual(jpath, direct_out / "bench.json")
+            self.assertEqual(tpath, direct_out / "summary.tsv")
+            _assert_valid_outputs(direct_out, "dry_run")
+
+    def test_atomic_writes_use_target_parent_dir_and_clean_up_tmp_on_replace_failure(self):
+        # Ruling 153 item 3a (kills Mkstemp_no_dir, AtomicWrite_leak_tmp): every mkstemp call
+        # during _atomic_write_bytes, all 4 CLI outputs (_write_cli_file), and write_bench_outputs
+        # passes an explicit dir resolving to target.parent (never None or system /tmp), and an
+        # os.replace failure removes the sibling .tmp file without leaving leftovers.
+        self.assertIs(cli.runners, runners)
+        self.assertIs(runners.tempfile, tempfile)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort_r153_place"
+            manifest = self._make_cohort(
+                cdir, seed=723, n_genomes=2, k=21, core_len=240, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=80, n_plasmids=0, generate_reads=False,
+            )
+            cohort_ids = [str(g["genome"]) for g in manifest["genomes"]]
+
+            plan = runners.build_command_plan(
+                "grm", "T1", cdir, root / "work_place", k=21, cohort_manifest=manifest
+            )
+            rec = runners.execute_case(plan, manifest, cdir, mode="mock")
+            report = runners.build_bench_report(
+                [rec], manifest, strict_hygiene=True, forbidden_ids=cohort_ids
+            )
+            seed_bench_dir = root / "seed_bench"
+            seed_bench_json, _ = runners.write_bench_outputs(
+                seed_bench_dir, report, strict_hygiene=True, forbidden_ids=cohort_ids
+            )
+
+            ref_fa = cdir / manifest["genomes"][0]["fasta"]
+            ref_cnt = parity.count_file(ref_fa, k=21, min_abundance=1)
+            kset_path = root / "cand_r153_place.kset"
+            parity.write_kset(kset_path, "syn_g0000", parity.KmerSpace(21), ref_cnt.mixed_sorted)
+
+            real_mkstemp = tempfile.mkstemp
+            recorded = []
+
+            def _spy_mkstemp(*args, **kwargs):
+                dir_arg = kwargs.get("dir", args[2] if len(args) >= 3 else None)
+                prefix_arg = kwargs.get("prefix", args[1] if len(args) >= 2 else None)
+                fd, tmp_name = real_mkstemp(*args, **kwargs)
+                recorded.append((dir_arg, prefix_arg, tmp_name))
+                return fd, tmp_name
+
+            with mock.patch.object(runners.tempfile, "mkstemp", side_effect=_spy_mkstemp):
+                # 1. Direct _atomic_write_bytes.
+                direct_dir = root / "place_direct"
+                direct_dir.mkdir()
+                direct_target = direct_dir / "direct.dat"
+                recorded.clear()
+                runners._atomic_write_bytes(direct_target, b"direct payload\n")
+                self.assertEqual(len(recorded), 1)
+                dir_arg, prefix_arg, tmp_name = recorded[0]
+                self.assertIsNotNone(dir_arg)
+                self.assertEqual(pathlib.Path(dir_arg).resolve(), direct_target.parent.resolve())
+                self.assertEqual(pathlib.Path(tmp_name).parent.resolve(), direct_target.parent.resolve())
+                self.assertEqual(prefix_arg, ".direct.dat.")
+                self.assertEqual(direct_target.read_bytes(), b"direct payload\n")
+                self.assertEqual(list(direct_dir.iterdir()), [direct_target])
+
+                # 2. All 4 CLI outputs via _write_cli_file.
+                cli_place_cases = (
+                    (
+                        "plan --json-out",
+                        root / "place_plan" / "plan.json",
+                        [
+                            "plan", "--cohort-dir", str(cdir), "--out-dir", str(root / "plan_place_work"),
+                            "--workloads", "T1", "--tools", "grm", "--k", "21",
+                            "--json-out", str(root / "place_plan" / "plan.json"),
+                        ],
+                    ),
+                    (
+                        "verify-parity --json-out",
+                        root / "place_vp" / "parity.json",
+                        [
+                            "verify-parity", "--mode", "set", "--k", "21",
+                            "--reference", str(ref_fa), "--candidate-kset", str(kset_path),
+                            "--json-out", str(root / "place_vp" / "parity.json"),
+                        ],
+                    ),
+                    (
+                        "summarize --tsv-out",
+                        root / "place_sum_tsv" / "summary.tsv",
+                        [
+                            "summarize", "--inputs", str(seed_bench_json), "--include-mock",
+                            "--tsv-out", str(root / "place_sum_tsv" / "summary.tsv"),
+                        ],
+                    ),
+                    (
+                        "summarize --md-out",
+                        root / "place_sum_md" / "summary.md",
+                        [
+                            "summarize", "--inputs", str(seed_bench_json), "--include-mock",
+                            "--md-out", str(root / "place_sum_md" / "summary.md"),
+                        ],
+                    ),
+                )
+                for label, target_path, argv in cli_place_cases:
+                    with self.subTest(cli_place=label):
+                        recorded.clear()
+                        stdout_buf = io.StringIO()
+                        stderr_buf = io.StringIO()
+                        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                            rc = cli.main(argv)
+                        self.assertEqual(rc, 0, (label, stdout_buf.getvalue(), stderr_buf.getvalue()))
+                        self.assertEqual(len(recorded), 1, label)
+                        dir_arg, prefix_arg, tmp_name = recorded[0]
+                        self.assertIsNotNone(dir_arg, label)
+                        self.assertEqual(pathlib.Path(dir_arg).resolve(), target_path.parent.resolve(), label)
+                        self.assertEqual(pathlib.Path(tmp_name).parent.resolve(), target_path.parent.resolve(), label)
+                        self.assertEqual(prefix_arg, f".{target_path.name}.", label)
+                        self.assertEqual(list(target_path.parent.iterdir()), [target_path], label)
+
+                # 3. runners.write_bench_outputs (bench.json then summary.tsv).
+                bench_place_dir = root / "place_bench_out"
+                recorded.clear()
+                jpath, tpath = runners.write_bench_outputs(
+                    bench_place_dir, report, strict_hygiene=True, forbidden_ids=cohort_ids
+                )
+                self.assertEqual(len(recorded), 2)
+                self.assertEqual([r[1] for r in recorded], [".bench.json.", ".summary.tsv."])
+                for idx, expected_target in enumerate((jpath, tpath)):
+                    dir_arg, _prefix_arg, tmp_name = recorded[idx]
+                    self.assertIsNotNone(dir_arg)
+                    self.assertEqual(pathlib.Path(dir_arg).resolve(), bench_place_dir.resolve())
+                    self.assertEqual(pathlib.Path(tmp_name).parent.resolve(), bench_place_dir.resolve())
+                self.assertEqual(sorted(bench_place_dir.iterdir()), sorted([jpath, tpath]))
+
+            # 4. os.replace failure leaves zero .tmp siblings behind (for both new and existing target).
+            leak_new_dir = root / "place_replace_fail_new"
+            leak_new_dir.mkdir()
+            with mock.patch.object(
+                runners.os,
+                "replace",
+                side_effect=OSError(errno.EIO, "simulated replace failure"),
+            ):
+                with self.assertRaises(OSError):
+                    runners._atomic_write_bytes(leak_new_dir / "new_target.json", b"payload\n")
+            self.assertEqual(list(leak_new_dir.iterdir()), [])
+
+            leak_keep_dir = root / "place_replace_fail_existing"
+            leak_keep_dir.mkdir()
+            existing_target = leak_keep_dir / "keep_target.json"
+            existing_target.write_bytes(b"KEEP_EXISTING\n")
+            with mock.patch.object(
+                runners.os,
+                "replace",
+                side_effect=OSError(errno.EIO, "simulated replace failure"),
+            ):
+                with self.assertRaises(OSError):
+                    runners._atomic_write_bytes(existing_target, b"NEW_PAYLOAD\n")
+            self.assertEqual(list(leak_keep_dir.iterdir()), [existing_target])
+            self.assertEqual(existing_target.read_bytes(), b"KEEP_EXISTING\n")
+
+    def test_bench_json_write_failure_leaves_summary_tsv_unchanged_and_cli_error_order(self):
+        # Ruling 153 items 3b & 3c (kills WriteBench_swap_order, FormatOneLine_keep_newlines,
+        # SummarizeTsv_exit0): failing the bench.json write leaves a pre-existing summary.tsv
+        # unchanged (both directly and via cli.main run), multi-line OSError messages collapse
+        # to 1 stderr line, and summarize --tsv-out <fail> --md-out <ok> exits 1 without writing
+        # or modifying --md-out.
+        self.assertIs(cli.runners, runners)
+        iso = bool(sys.flags.isolated)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            cdir = root / "cohort_r153_order"
+            manifest = self._make_cohort(
+                cdir, seed=724, n_genomes=2, k=21, core_len=240, n_core_contigs=2,
+                n_accessory_genes=1, accessory_len=80, n_plasmids=0, generate_reads=False,
+            )
+            cohort_ids = [str(g["genome"]) for g in manifest["genomes"]]
+
+            plan = runners.build_command_plan(
+                "grm", "T1", cdir, root / "work_order", k=21, cohort_manifest=manifest
+            )
+            rec = runners.execute_case(plan, manifest, cdir, mode="mock")
+            report = runners.build_bench_report(
+                [rec], manifest, strict_hygiene=True, forbidden_ids=cohort_ids
+            )
+            seed_bench_dir = root / "seed_order_bench"
+            seed_bench_json, _ = runners.write_bench_outputs(
+                seed_bench_dir, report, strict_hygiene=True, forbidden_ids=cohort_ids
+            )
+
+            ref_fa = cdir / manifest["genomes"][0]["fasta"]
+            ref_cnt = parity.count_file(ref_fa, k=21, min_abundance=1)
+            kset_path = root / "cand_r153_order.kset"
+            parity.write_kset(kset_path, "syn_g0000", parity.KmerSpace(21), ref_cnt.mixed_sorted)
+
+            # Part A (3b): Failing bench.json write leaves pre-populated summary.tsv unchanged.
+            tsv_sentinel = b"sentinel_col\t123\n"
+            real_atomic_write = runners._atomic_write_bytes
+
+            def _fail_only_bench_json(path: pathlib.Path, data: bytes) -> None:
+                if pathlib.Path(path).name == "bench.json":
+                    raise OSError(errno.EIO, "simulated bench.json write failure")
+                real_atomic_write(path, data)
+
+            out_direct = root / "order_direct"
+            out_direct.mkdir()
+            (out_direct / "summary.tsv").write_bytes(tsv_sentinel)
+            with mock.patch.object(runners, "_atomic_write_bytes", side_effect=_fail_only_bench_json):
+                with self.assertRaises(OSError):
+                    runners.write_bench_outputs(
+                        out_direct, report, strict_hygiene=True, forbidden_ids=cohort_ids
+                    )
+            self.assertEqual((out_direct / "summary.tsv").read_bytes(), tsv_sentinel)
+            self.assertFalse((out_direct / "bench.json").exists())
+
+            out_cli = root / "order_cli"
+            out_cli.mkdir()
+            (out_cli / "summary.tsv").write_bytes(tsv_sentinel)
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            with mock.patch.object(runners, "_atomic_write_bytes", side_effect=_fail_only_bench_json):
+                with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+                    rc_run = cli.main([
+                        "run", "--cohort-dir", str(cdir), "--out-dir", str(out_cli),
+                        "--workloads", "T1", "--tools", "grm", "--k", "21", "--mock",
+                    ])
+            self.assertEqual(rc_run, 1, (stdout_buf.getvalue(), stderr_buf.getvalue()))
+            self.assertNotIn("Traceback", stderr_buf.getvalue())
+            err_lines = [ln for ln in stderr_buf.getvalue().splitlines() if ln.strip()]
+            self.assertEqual(len(err_lines), 1, stderr_buf.getvalue())
+            self.assertEqual(runners.scan_for_leaks(stderr_buf.getvalue(), forbidden_ids=cohort_ids), [])
+            self.assertEqual((out_cli / "summary.tsv").read_bytes(), tsv_sentinel)
+            self.assertFalse((out_cli / "bench.json").exists())
+
+            # Part B (3c): Multi-line OSError collapses to 1 single stderr line.
+            self.assertEqual(cli._format_one_line_error("line1\nline2"), "line1 line2")
+            self.assertEqual(cli._format_one_line_error("  \n\t\n "), "output write failed")
+
+            multiline_exc = OSError("line1\nline2\nline3")
+            multiline_cases = (
+                (
+                    "plan multiline error",
+                    [
+                        "plan", "--cohort-dir", str(cdir), "--out-dir", str(root / "ml_plan_work"),
+                        "--workloads", "T1", "--tools", "grm", "--k", "21",
+                        "--json-out", str(root / "ml_out" / "plan.json"),
+                    ],
+                ),
+                (
+                    "verify-parity multiline error",
+                    [
+                        "verify-parity", "--mode", "set", "--k", "21",
+                        "--reference", str(ref_fa), "--candidate-kset", str(kset_path),
+                        "--json-out", str(root / "ml_out" / "parity.json"),
+                    ],
+                ),
+                (
+                    "summarize --tsv-out multiline error",
+                    [
+                        "summarize", "--inputs", str(seed_bench_json), "--include-mock",
+                        "--tsv-out", str(root / "ml_out" / "summary.tsv"),
+                    ],
+                ),
+                (
+                    "summarize --md-out multiline error",
+                    [
+                        "summarize", "--inputs", str(seed_bench_json), "--include-mock",
+                        "--md-out", str(root / "ml_out" / "summary.md"),
+                    ],
+                ),
+                (
+                    "run multiline error",
+                    [
+                        "run", "--cohort-dir", str(cdir), "--out-dir", str(root / "ml_run_out"),
+                        "--workloads", "T1", "--tools", "grm", "--k", "21", "--dry-run",
+                    ],
+                ),
+            )
+            for label, argv in multiline_cases:
+                with self.subTest(multiline=label):
+                    stdout_ml = io.StringIO()
+                    stderr_ml = io.StringIO()
+                    with mock.patch.object(runners, "_atomic_write_bytes", side_effect=multiline_exc):
+                        with contextlib.redirect_stdout(stdout_ml), contextlib.redirect_stderr(stderr_ml):
+                            rc_ml = cli.main(argv)
+                    self.assertEqual(rc_ml, 1, (label, stdout_ml.getvalue(), stderr_ml.getvalue()))
+                    raw_err = stderr_ml.getvalue()
+                    self.assertNotIn("Traceback", raw_err, label)
+                    ml_lines = [ln for ln in raw_err.splitlines() if ln.strip()]
+                    self.assertEqual(len(ml_lines), 1, (label, raw_err))
+                    self.assertIn("line1 line2 line3", ml_lines[0], label)
+
+            # Part C (3c): summarize --tsv-out <fail> --md-out <ok> exits 1 and leaves <ok> untouched.
+            blocker = root / "tsv_blocker"
+            blocker.write_bytes(b"TSV_BLOCKER\n")
+
+            ok_md_new = root / "ok_md_new.md"
+            proc_new = common.run_guarded_cli_subprocess(
+                [
+                    "summarize", "--inputs", str(seed_bench_json), "--include-mock",
+                    "--tsv-out", str(blocker / "summary.tsv"),
+                    "--md-out", str(ok_md_new),
+                ],
+                isolated=iso,
+            )
+            self.assertEqual(proc_new.returncode, 1, (proc_new.stdout, proc_new.stderr))
+            self.assertNotIn("Traceback", proc_new.stderr)
+            self.assertEqual(len([ln for ln in proc_new.stderr.splitlines() if ln.strip()]), 1)
+            self.assertFalse(ok_md_new.exists())
+
+            ok_md_keep = root / "ok_md_keep.md"
+            md_sentinel = b"# KEEP_MD_SENTINEL\n"
+            ok_md_keep.write_bytes(md_sentinel)
+            proc_keep = common.run_guarded_cli_subprocess(
+                [
+                    "summarize", "--inputs", str(seed_bench_json), "--include-mock",
+                    "--tsv-out", str(blocker / "summary.tsv"),
+                    "--md-out", str(ok_md_keep),
+                ],
+                isolated=iso,
+            )
+            self.assertEqual(proc_keep.returncode, 1, (proc_keep.stdout, proc_keep.stderr))
+            self.assertNotIn("Traceback", proc_keep.stderr)
+            self.assertEqual(len([ln for ln in proc_keep.stderr.splitlines() if ln.strip()]), 1)
+            self.assertEqual(ok_md_keep.read_bytes(), md_sentinel)
 
 
 if __name__ == "__main__":
