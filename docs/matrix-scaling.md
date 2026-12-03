@@ -390,6 +390,61 @@ genomes refused before any block is written. In `src/main.rs`, a test
 runs `grm matrix --column-blocks 64` through the command's own `run`, so
 a `run` that dropped the switch would fail.
 
+### Direct `.grk` and `.spss` inputs (`grm matrix` and `grm structure`)
+
+Alongside legacy `.kset` v1 (`GRMKSET1`), `grm matrix` and `grm structure`
+read presence-only `.grk` (`GRMKGR1`) tables and checked `.spss` (`GRMSPS1`)
+simplitig archives from `species/<slug>/ksets/` for `k = 5..=32` (see
+[kcount-formats.md](kcount-formats.md) and
+[kcount-archive.md](kcount-archive.md)). Pure `.grk`, pure `.spss`, and
+mixed cohorts produce byte-identical `matrix/` files and `structure.json`
+outputs to `.kset` v1.
+
+Both commands take `--input-format <auto|kset|grk|spss>` (default `auto`):
+
+- **`auto` (default):** resolves each genome in `counted.json` across
+  `.kset`, `.grk`, and `.spss`. Each genome may have at most one supported
+  format on disk; if two or more formats exist for the same genome (for
+  example, a leftover `.grk` or `.spss` beside `.kset`), the command stops
+  and asks for an explicit `--input-format`. Pass `--input-format kset` to
+  read `.kset` files past a leftover `.grk` or `.spss` in
+  `species/<slug>/ksets/`.
+- **Explicit format and magic refusals:** under both `auto` and an explicit
+  `--input-format`, each file's 8-byte format magic must match its filename
+  extension (`.kset` -> `GRMKSET1`, `.grk` -> `GRMKGR1`, `.spss` ->
+  `GRMSPS1`); mismatched files (such as `.spss` bytes named `.grk`, or
+  `.grk` bytes named `.spss`) are refused. Counted `.ktab` (`GRMKTB1`),
+  positional `.prof.bin` (`GRMPRF1`), and `k > 32` inputs are refused before
+  payload decode.
+- **Integrity checks against `counted.json`:** whenever any genome in a
+  cohort uses `.grk` or `.spss` (including mixed cohorts that end in
+  `.kset`), `grm matrix` and `grm structure` verify the stored 32-byte
+  SHA-256 digest, post-decode digest-slot and file-length invariance, `k`,
+  genome header name (including a `--name <genome_id>` hint when `"sample"`
+  is seen), and FNV-1a64 digest against `counted.json`.
+- **`.spss` 64-archive block limit and automatic routing:** expanding `.spss`
+  archives holds decoded keys in memory, so a direct merge or column block
+  holds at most 64 `.spss` genomes (`SPSS_DIRECT_LIMIT = 64`). Passing
+  `--column-blocks` wider than 64 on a block holding more than 64 `.spss`
+  genomes (for example, 128 `.spss` genomes at `--column-blocks 128`) is
+  refused with the 64-archive direct memory limit message
+  (`--column-blocks 64`, at most 64 `.spss` archives per block) before
+  expanding any archive or leaving partials behind. When `--column-blocks`
+  is omitted on a cohort of more than 64 genomes that contains at least one
+  `.spss` input (even when the cohort ends in `.grk` or `.kset`),
+  `grm matrix` automatically routes through 64-genome column blocks
+  (`--column-blocks 64`), applying the same symlinked-`matrix-partials` and
+  active-`--disk-sparse`-run refusals first.
+- **`--disk-sparse` interaction:** `--disk-sparse` conflicts with
+  `--input-format` on `grm matrix`, and its `grm structure` path
+  (`species::structure_disk_sparse`) reads only `.kset` files (ignoring a
+  stray `.grk` beside `.kset` and refusing a `.grk`-only directory with no
+  `.kset` files and no cached sketches).
+- **`grm structure` cached-sketch rule:** `grm structure` reads each
+  genome's k-mer file from `species/<slug>/ksets/` whenever a file matching
+  `--input-format` is present on disk, and uses the cached sketch in
+  `counted.json` only for a genome with no file on disk.
+
 ### Resource model
 
 - Temporary disk: about W x (kset size) for the block being folded, plus

@@ -3254,4 +3254,85 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn sketch_spss_u64_and_verify_sketch_handle_usize_max_and_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = ChaCha8Rng::seed_from_u64(142_007);
+        let seq: Vec<u8> = (0..12_000)
+            .map(|_| b"ACGT"[rng.random_range(0..4)])
+            .collect();
+        let fna = dir.path().join("multi_bucket.fna");
+        fs::write(&fna, [b">c1\n".as_slice(), &seq, b"\n"].concat()).unwrap();
+
+        for k in [31usize, 32usize] {
+            let spss = dir.path().join(format!("multi_k{k}.spss"));
+            archive_from_fasta(&fna, &spss, k, "synth", InputModality::Assembly).unwrap();
+
+            let (hdr, buckets) = expand_spss_buckets::<u64>(&spss).unwrap();
+            let all_keys: Vec<u64> = buckets.iter().flat_map(|b| b.iter().copied()).collect();
+            let all_hex: Vec<String> = all_keys.iter().map(|v| v.to_hex()).collect();
+            let n = all_keys.len();
+            assert_eq!(n as u64, hdr.n_kmers);
+            assert!(n > 1000);
+            assert!(all_keys.windows(2).all(|w| w[0] < w[1]));
+
+            let mut nonempty = buckets.iter().filter(|b| !b.is_empty());
+            let b0 = nonempty.next().unwrap().len();
+            let b1 = nonempty.next().unwrap().len();
+            assert!(
+                b0 >= 2 && b1 >= 2,
+                "expected multi-key first two buckets, got b0={b0}, b1={b1}"
+            );
+
+            // Boundary sizes: 0, 1, exact bucket boundary, b0 + 1 (hits rem == 1
+            // inside a multi-key bucket), n - 1, n, n + 10, and usize::MAX.
+            for s in [0, 1, b0, b0 + 1, n - 1, n, n + 10, usize::MAX] {
+                let want_len = s.min(n);
+
+                let (h1, sk1) = sketch_spss_u64(&spss, s).unwrap();
+                assert_eq!(h1.n_kmers, hdr.n_kmers);
+                assert_eq!(sk1, all_keys[..want_len], "k={k} sketch_spss_u64 s={s}");
+
+                let file = File::open(&spss).unwrap();
+                let (h2, sk2) = sketch_spss_u64_from_file_checked(&spss, file, s, |h| {
+                    ensure!(h.k == k, "unexpected k");
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(h2.n_kmers, hdr.n_kmers);
+                assert_eq!(
+                    sk2,
+                    all_keys[..want_len],
+                    "k={k} sketch_spss_u64_from_file_checked s={s}"
+                );
+
+                let vr = verify_spss_with_digests(&spss, Some(s)).unwrap();
+                assert_eq!(vr.header.n_kmers, hdr.n_kmers);
+                assert_eq!(
+                    vr.sketch_hex.as_deref(),
+                    Some(&all_hex[..want_len]),
+                    "k={k} verify_spss_with_digests s={s}"
+                );
+            }
+        }
+
+        // Empty archive at s = 0 and s = usize::MAX must also succeed cleanly.
+        let empty = dir.path().join("empty_k31.spss");
+        write_spss_from_mixed::<u64>(&empty, "synth", 31, InputModality::Assembly, &[]).unwrap();
+        for s in [0, 1, usize::MAX] {
+            let (h1, sk1) = sketch_spss_u64(&empty, s).unwrap();
+            assert_eq!(h1.n_kmers, 0);
+            assert!(sk1.is_empty());
+
+            let file = File::open(&empty).unwrap();
+            let (h2, sk2) = sketch_spss_u64_from_file_checked(&empty, file, s, |_| Ok(())).unwrap();
+            assert_eq!(h2.n_kmers, 0);
+            assert!(sk2.is_empty());
+
+            let vr = verify_spss_with_digests(&empty, Some(s)).unwrap();
+            assert_eq!(vr.header.n_kmers, 0);
+            assert_eq!(vr.sketch_hex.as_deref(), Some(&[][..]));
+        }
+    }
 }

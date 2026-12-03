@@ -121,8 +121,11 @@ enum Command {
         #[arg(long, value_delimiter = ',', required = true)]
         species: Vec<String>,
         /// Which per-genome k-mer file format to read from
-        /// `species/<slug>/ksets/` when `counted.json` has no cached sketch
-        /// (`auto`, `kset`, `grk`, or `spss`).
+        /// `species/<slug>/ksets/` (`auto`, `kset`, `grk`, or `spss`). Reads
+        /// each genome's file from `species/<slug>/ksets/` when present, and
+        /// uses the cached sketch in `counted.json` only for a genome with no
+        /// file on disk. Under `auto`, a genome with two or more formats on
+        /// disk is refused until an explicit `--input-format` is passed.
         #[arg(long, value_enum, default_value_t = MatrixInputFormatArg::Auto)]
         input_format: MatrixInputFormatArg,
     },
@@ -135,10 +138,13 @@ enum Command {
         #[arg(long, default_value_t = PIPELINE_MIN_SUPPORT)]
         min_support: u32,
         /// Merge this many genomes at a time through column-block partials
-        /// instead of opening every kset at once. A multiple of 64. The
-        /// matrix files are the same; the ksets are kept. Unlike the default
-        /// merge, it refuses a kset whose genome or digest differs from
-        /// counted.json (docs/matrix-scaling.md).
+        /// instead of opening every kset at once. A multiple of 64; a `.spss`
+        /// column block holds at most 64 `.spss` genomes, and cohorts above 64
+        /// genomes containing `.spss` inputs auto-route through 64-genome
+        /// blocks when omitted. The matrix files are the same; the ksets are
+        /// kept. Unlike the default `.kset`-only merge, it refuses an input
+        /// whose genome or digest differs from counted.json
+        /// (docs/matrix-scaling.md).
         #[arg(long, value_parser = parse_column_blocks)]
         column_blocks: Option<usize>,
         /// Which per-genome k-mer file format to read from
