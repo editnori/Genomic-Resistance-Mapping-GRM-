@@ -1437,10 +1437,16 @@ fn matrix_auto_routes_spss_cohorts_over_64_even_when_ending_in_grk_or_kset() {
             ])
             .output()
             .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             out.status.success(),
-            "tail={tail_fmt} cli matrix failed: {}",
-            String::from_utf8_lossy(&out.stderr)
+            "tail={tail_fmt} cli matrix failed: {stderr}"
+        );
+        assert!(
+            stderr.contains(
+                "genomes include .spss inputs (> 64 direct limit); routing through 64-genome column blocks"
+            ),
+            "tail={tail_fmt} missing routing line in stderr: {stderr}"
         );
         assert_eq!(matrix_sha256s(&lay), want_mx, "tail={tail_fmt} cli");
         assert!(
@@ -1716,4 +1722,332 @@ fn cli_matrix_refuses_128_spss_with_column_blocks_128_and_succeeds_at_64() {
     );
     assert_eq!(matrix_sha256s(&spss), want_mx);
     assert!(!spss.partials_dir(SLUG).exists());
+}
+
+#[test]
+fn structure_disk_sparse_refuses_k31_kset_in_k21_cohort_with_counted_k_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, _ids) = build_counted_cohort(dir.path().join("base21").as_path(), 4, 21, 148_003);
+
+    // Replace g001.kset with a valid k = 31 .kset while counted.json records k = 21.
+    let space31 = KmerSpace::new(31);
+    let fasta = fasta_path(&base.fasta_dir(), "g001");
+    let (vals31, _) = kset::count_file(&fasta, &space31, 1).unwrap();
+    let dst = base.kset_dir(SLUG).join("g001.kset");
+    kset::write(&dst, "g001", &space31, &vals31).unwrap();
+
+    let err = species::structure_disk_sparse(&base, SLUG, 0).unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("holds 31-mers, not the counted 21-mers"),
+        "expected counted-k mismatch error: {msg}"
+    );
+    assert!(!base.species_dir(SLUG).join("structure.json").exists());
+}
+
+#[test]
+fn matrix_refuses_wrong_k_and_k33_spss_with_exact_messages() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, ids) = build_counted_cohort(dir.path().join("base31").as_path(), 4, 31, 148_006);
+
+    // (a) k = 21 .spss in a k = 31 counted cohort: test both intact and
+    //     corrupt-body archives so both the exact counted-k message and
+    //     pre-decode refusal are enforced.
+    let space21 = KmerSpace::new(21);
+    let fasta_g1 = fasta_path(&base.fasta_dir(), "g001");
+    let (vals21, _) = kset::count_file(&fasta_g1, &space21, 1).unwrap();
+    let tmp21 = dir.path().join("g001_k21.kset");
+    kset::write(&tmp21, "g001", &space21, &vals21).unwrap();
+
+    for (tag, corrupt_body) in [("k21_valid_body", false), ("k21_corrupt_body", true)] {
+        let root = dir.path().join(tag);
+        let lay = clone_species_metadata(&base, &root);
+        for id in &ids {
+            let dst = lay.kset_dir(SLUG).join(format!("{id}.spss"));
+            if id == "g001" {
+                convert_kset_to_spss(&tmp21, &dst, id, InputModality::Assembly);
+                if corrupt_body {
+                    let mut raw = fs::read(&dst).unwrap();
+                    *raw.last_mut().unwrap() ^= 0xff;
+                    fs::write(&dst, &raw).unwrap();
+                }
+            } else {
+                convert_kset_to_spss(
+                    &base.kset_dir(SLUG).join(format!("{id}.kset")),
+                    &dst,
+                    id,
+                    InputModality::Assembly,
+                );
+            }
+        }
+
+        let want = "holds 21-mers, but counted.json records 31-mers";
+        for blocks in [None, Some(64)] {
+            let err = species::build_matrix(&lay, SLUG, 2, blocks).err().unwrap();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(want) && !msg.contains("SHA-256"),
+                "{tag} blocks={blocks:?}: {msg}"
+            );
+            assert!(!lay.matrix_dir(SLUG).join("matrix.json").exists());
+        }
+
+        let out = grm_bin()
+            .args([
+                "--data",
+                root.to_str().unwrap(),
+                "matrix",
+                "--species",
+                SLUG,
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{tag} cli should refuse");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(want) && !stderr.contains("SHA-256"),
+            "{tag} cli stderr: {stderr}"
+        );
+        assert!(!lay.matrix_dir(SLUG).join("matrix.json").exists());
+    }
+
+    // (b) k = 33 .spss in grm matrix must fail before payload decode with the
+    //     exact k-range message.
+    let mut rng = ChaCha8Rng::seed_from_u64(148_033);
+    let seq33 = rand_dna(&mut rng, 400);
+    let fna33 = dir.path().join("k33.fna");
+    fs::write(&fna33, format!(">c1\n{seq33}\n")).unwrap();
+
+    let root33 = dir.path().join("k33_spss");
+    let lay33 = clone_species_metadata(&base, &root33);
+    let mut spss33_path = PathBuf::new();
+    for id in &ids {
+        let dst = lay33.kset_dir(SLUG).join(format!("{id}.spss"));
+        if id == "g001" {
+            archive_from_fasta(&fna33, &dst, 33, id, InputModality::Assembly).unwrap();
+            let mut raw = fs::read(&dst).unwrap();
+            *raw.last_mut().unwrap() ^= 0xff;
+            fs::write(&dst, &raw).unwrap();
+            spss33_path = dst;
+        } else {
+            convert_kset_to_spss(
+                &base.kset_dir(SLUG).join(format!("{id}.kset")),
+                &dst,
+                id,
+                InputModality::Assembly,
+            );
+        }
+    }
+
+    let want33 = ".spss has k=33; grm matrix supports k in 5..=32 only";
+    let err = matrix::build(std::slice::from_ref(&spss33_path), 1, 2)
+        .err()
+        .unwrap();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains(want33) && !msg.contains("SHA-256"),
+        "matrix::build k=33: {msg}"
+    );
+    for blocks in [None, Some(64)] {
+        let err = species::build_matrix(&lay33, SLUG, 2, blocks)
+            .err()
+            .unwrap();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(want33) && !msg.contains("SHA-256"),
+            "k33 blocks={blocks:?}: {msg}"
+        );
+        assert!(!lay33.matrix_dir(SLUG).join("matrix.json").exists());
+    }
+
+    let out = grm_bin()
+        .args([
+            "--data",
+            root33.to_str().unwrap(),
+            "matrix",
+            "--species",
+            SLUG,
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "k33 cli should refuse");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(want33) && !stderr.contains("SHA-256"),
+        "k33 cli stderr: {stderr}"
+    );
+    assert!(!lay33.matrix_dir(SLUG).join("matrix.json").exists());
+}
+
+#[test]
+fn cli_matrix_reads_modality_note_counts_one_and_stays_silent_with_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, ids) = build_counted_cohort(dir.path().join("base").as_path(), 6, 31, 148_007);
+    species::build_matrix(&base, SLUG, 2, None).unwrap();
+    let want_mx = matrix_sha256s(&base);
+
+    // (a1) Exactly 1 modality=reads .grk input alongside assembly .grk inputs.
+    {
+        let root = dir.path().join("one_reads_grk");
+        let lay = clone_species_metadata(&base, &root);
+        for (i, id) in ids.iter().enumerate() {
+            let modality = if i == 0 {
+                InputModality::Reads
+            } else {
+                InputModality::Assembly
+            };
+            convert_kset_to_grk(
+                &base.kset_dir(SLUG).join(format!("{id}.kset")),
+                &lay.kset_dir(SLUG).join(format!("{id}.grk")),
+                id,
+                modality,
+            );
+        }
+        let out = grm_bin()
+            .args([
+                "--data",
+                root.to_str().unwrap(),
+                "matrix",
+                "--species",
+                SLUG,
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "one_reads_grk failed: {stderr}");
+        assert!(
+            stderr.contains(
+                "note: 1 input(s) record modality=reads; grm matrix merges presence-only k-mers without abundance filtering"
+            ),
+            "one_reads_grk missing reads note: {stderr}"
+        );
+        assert_eq!(matrix_sha256s(&lay), want_mx);
+    }
+
+    // (a2) Exactly 1 modality=reads .spss input alongside assembly .spss inputs.
+    {
+        let root = dir.path().join("one_reads_spss");
+        let lay = clone_species_metadata(&base, &root);
+        for (i, id) in ids.iter().enumerate() {
+            let modality = if i == 0 {
+                InputModality::Reads
+            } else {
+                InputModality::Assembly
+            };
+            convert_kset_to_spss(
+                &base.kset_dir(SLUG).join(format!("{id}.kset")),
+                &lay.kset_dir(SLUG).join(format!("{id}.spss")),
+                id,
+                modality,
+            );
+        }
+        let out = grm_bin()
+            .args([
+                "--data",
+                root.to_str().unwrap(),
+                "matrix",
+                "--species",
+                SLUG,
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "one_reads_spss failed: {stderr}");
+        assert!(
+            stderr.contains(
+                "note: 1 input(s) record modality=reads; grm matrix merges presence-only k-mers without abundance filtering"
+            ),
+            "one_reads_spss missing reads note: {stderr}"
+        );
+        assert_eq!(matrix_sha256s(&lay), want_mx);
+    }
+
+    // (b) 0 modality=reads inputs (all assembly .grk/.spss): stderr must not emit the reads note.
+    {
+        let root = dir.path().join("zero_reads");
+        let lay = clone_species_metadata(&base, &root);
+        for (i, id) in ids.iter().enumerate() {
+            let src = base.kset_dir(SLUG).join(format!("{id}.kset"));
+            if i % 2 == 0 {
+                convert_kset_to_grk(
+                    &src,
+                    &lay.kset_dir(SLUG).join(format!("{id}.grk")),
+                    id,
+                    InputModality::Assembly,
+                );
+            } else {
+                convert_kset_to_spss(
+                    &src,
+                    &lay.kset_dir(SLUG).join(format!("{id}.spss")),
+                    id,
+                    InputModality::Assembly,
+                );
+            }
+        }
+        let out = grm_bin()
+            .args([
+                "--data",
+                root.to_str().unwrap(),
+                "matrix",
+                "--species",
+                SLUG,
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "zero_reads failed: {stderr}");
+        assert!(
+            !stderr.contains("record modality=reads"),
+            "zero_reads must stay silent on reads modality: {stderr}"
+        );
+        assert_eq!(matrix_sha256s(&lay), want_mx);
+    }
+
+    // (c) 2 modality=reads inputs (1 .grk + 1 .spss) alongside assembly inputs: exact count 2.
+    {
+        let root = dir.path().join("two_reads");
+        let lay = clone_species_metadata(&base, &root);
+        for (i, id) in ids.iter().enumerate() {
+            let src = base.kset_dir(SLUG).join(format!("{id}.kset"));
+            let modality = if i < 2 {
+                InputModality::Reads
+            } else {
+                InputModality::Assembly
+            };
+            if i % 2 == 0 {
+                convert_kset_to_grk(
+                    &src,
+                    &lay.kset_dir(SLUG).join(format!("{id}.grk")),
+                    id,
+                    modality,
+                );
+            } else {
+                convert_kset_to_spss(
+                    &src,
+                    &lay.kset_dir(SLUG).join(format!("{id}.spss")),
+                    id,
+                    modality,
+                );
+            }
+        }
+        let out = grm_bin()
+            .args([
+                "--data",
+                root.to_str().unwrap(),
+                "matrix",
+                "--species",
+                SLUG,
+            ])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "two_reads failed: {stderr}");
+        assert!(
+            stderr.contains(
+                "note: 2 input(s) record modality=reads; grm matrix merges presence-only k-mers without abundance filtering"
+            ),
+            "two_reads missing exact count 2 note: {stderr}"
+        );
+        assert_eq!(matrix_sha256s(&lay), want_mx);
+    }
 }

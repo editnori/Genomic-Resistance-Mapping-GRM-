@@ -418,18 +418,24 @@ Both commands take `--input-format <auto|kset|grk|spss>` (default `auto`):
   payload decode.
 - **Integrity checks against `counted.json`:** whenever any genome in a
   cohort uses `.grk` or `.spss` (including mixed cohorts that end in
-  `.kset`), `grm matrix` and `grm structure` verify the stored 32-byte
-  SHA-256 digest, post-decode digest-slot and file-length invariance, `k`,
-  genome header name (including a `--name <genome_id>` hint when `"sample"`
-  is seen), and FNV-1a64 digest against `counted.json`.
+  `.kset`), `grm matrix` checks every column against `counted.json` (stored
+  32-byte SHA-256 digest and post-decode digest-slot and file-length
+  invariance on `.grk`/`.spss`, plus `k`, genome header name with the
+  `--name <genome_id>` hint when `"sample"` is seen, and FNV-1a64 digest).
+  `grm structure` checks each `.grk` and `.spss` against `counted.json`
+  (stored 32-byte SHA-256 digest, post-decode digest-slot and file-length
+  invariance, `k`, genome header name with the `--name <genome_id>` hint
+  when `"sample"` is seen, and FNV-1a64 digest), while reading its `.kset`
+  files as on `main` (checking `k == counted.k` on the confined
+  `--disk-sparse` path).
 - **`.spss` 64-archive block limit and automatic routing:** expanding `.spss`
   archives holds decoded keys in memory, so a direct merge or column block
   holds at most 64 `.spss` genomes (`SPSS_DIRECT_LIMIT = 64`). Passing
   `--column-blocks` wider than 64 on a block holding more than 64 `.spss`
   genomes (for example, 128 `.spss` genomes at `--column-blocks 128`) is
   refused with the 64-archive direct memory limit message
-  (`--column-blocks 64`, at most 64 `.spss` archives per block) before
-  expanding any archive or leaving partials behind. When `--column-blocks`
+  (`--column-blocks 64`, at most 64 `.spss` archives per block) before that
+  block's archives are expanded. When `--column-blocks`
   is omitted on a cohort of more than 64 genomes that contains at least one
   `.spss` input (even when the cohort ends in `.grk` or `.kset`),
   `grm matrix` automatically routes through 64-genome column blocks
@@ -441,9 +447,9 @@ Both commands take `--input-format <auto|kset|grk|spss>` (default `auto`):
   stray `.grk` beside `.kset` and refusing a `.grk`-only directory with no
   `.kset` files and no cached sketches).
 - **`grm structure` cached-sketch rule:** `grm structure` reads each
-  genome's k-mer file from `species/<slug>/ksets/` whenever a file matching
-  `--input-format` is present on disk, and uses the cached sketch in
-  `counted.json` only for a genome with no file on disk.
+  genome's k-mer file from `species/<slug>/ksets/` whenever a file of the
+  format read is present, and uses the cached sketch in `counted.json` only
+  for a genome with no file of the format read.
 
 ### Resource model
 

@@ -664,7 +664,7 @@ pub fn structure(layout: &Layout, slug: &str) -> Result<Structure> {
 /// `structure` resolving per-genome k-mer inputs from `species/<slug>/ksets/`
 /// according to `format` (`.kset`, `.grk`, `.spss`, or unambiguous `auto`) when
 /// present on disk, and using the cached sketch in `counted.json` only for a
-/// genome with no file on disk.
+/// genome with no file of the format read.
 pub fn structure_with_format(
     layout: &Layout,
     slug: &str,

@@ -52,4 +52,4 @@ grm kcount inspect   --input <FILE> [--sketch <S>] [--verify] [--out <PATH>]
 ```
 
 - `grm kcount archive` requires `--out` to use the `.spss` extension, and `grm kcount expand` enforces that `--out`'s file extension matches the target format (`.kset` for `kset-v1`, `.grk` for `grk`, `.ktab` for `ktab`) and infers `--format` from `--out` when omitted.
-- `grm matrix` and `grm structure` read `.spss` (and `.grk`) files directly from `species/<slug>/ksets/` via `--input-format` (`auto`, `kset`, `grk`, `spss`) for `k = 5..=32`, enforcing at most 64 `.spss` genomes per block (`SPSS_DIRECT_LIMIT = 64`) and auto-routing cohorts above 64 genomes containing `.spss` through `--column-blocks 64`; see [matrix-scaling.md](matrix-scaling.md).
+- `grm matrix` and `grm structure` read `.spss` (and `.grk`) files directly from `species/<slug>/ksets/` via `--input-format` (`auto`, `kset`, `grk`, `spss`) for `k = 5..=32`; `grm matrix` alone enforces the 64-genome `.spss` block limit (`SPSS_DIRECT_LIMIT = 64`) and automatic `--column-blocks 64` routing for cohorts above 64 genomes containing `.spss`; see [matrix-scaling.md](matrix-scaling.md).

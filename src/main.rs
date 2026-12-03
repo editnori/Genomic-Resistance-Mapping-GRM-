@@ -122,10 +122,11 @@ enum Command {
         species: Vec<String>,
         /// Which per-genome k-mer file format to read from
         /// `species/<slug>/ksets/` (`auto`, `kset`, `grk`, or `spss`). Reads
-        /// each genome's file from `species/<slug>/ksets/` when present, and
-        /// uses the cached sketch in `counted.json` only for a genome with no
-        /// file on disk. Under `auto`, a genome with two or more formats on
-        /// disk is refused until an explicit `--input-format` is passed.
+        /// each genome's file of the selected format from
+        /// `species/<slug>/ksets/` when present, and uses the cached sketch in
+        /// `counted.json` only for a genome with no file of the format read.
+        /// Under `auto`, a genome with two or more formats on disk is refused
+        /// until an explicit `--input-format` is passed.
         #[arg(long, value_enum, default_value_t = MatrixInputFormatArg::Auto)]
         input_format: MatrixInputFormatArg,
     },
