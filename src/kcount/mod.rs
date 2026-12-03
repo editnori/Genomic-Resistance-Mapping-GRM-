@@ -1937,4 +1937,19 @@ mod tests {
             Some(((1, 100), OsStr::new("a.spss"))),
         ));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_dev_ino_reads_real_device_and_inode() {
+        use std::os::unix::fs::MetadataExt;
+
+        // Synthetic file in a temporary directory: verify file_dev_ino returns
+        // both the real device ID (non-zero) and inode number from fs::metadata.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic_probe.bin");
+        fs::write(&path, b"synthetic").unwrap();
+        let meta = fs::metadata(&path).unwrap();
+        assert_ne!(meta.dev(), 0, "expected non-zero Unix device ID");
+        assert_eq!(file_dev_ino(&meta), (meta.dev(), meta.ino()));
+    }
 }
