@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::os::unix::fs::FileExt;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 pub const MAGIC_SPSS1: &[u8; 8] = b"GRMSPS1\0";
@@ -286,6 +286,70 @@ struct SpssPayload<'a> {
     total_bases: u64,
 }
 
+/// Removes directories freshly created by this run in reverse (deepest-first)
+/// order, leaving pre-existing directories untouched. Under a concurrent race
+/// on the same path, another process's empty directory at that path can be
+/// removed, while no file is removed because `fs::remove_dir` removes only
+/// empty directories.
+fn remove_created_dirs(created: &[PathBuf]) {
+    for d in created.iter().rev() {
+        let _ = fs::remove_dir(d);
+    }
+}
+
+/// Creates any missing parent directory components of `parent` and returns the
+/// exact paths created by this call so a subsequent refusal or write failure
+/// across `.spss`, `.kset`, `.grk`, and `.ktab` outputs can remove them cleanly
+/// without leaving new directories behind (subject to the concurrent-race
+/// caveat on `remove_created_dirs`).
+fn create_missing_parents(parent: &Path) -> Result<Vec<PathBuf>> {
+    let mut cur = PathBuf::new();
+    let mut created = Vec::new();
+    for comp in parent.components() {
+        match comp {
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => {
+                cur.push(comp);
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match fs::symlink_metadata(&cur) {
+                    Ok(_) => match fs::metadata(&cur) {
+                        Ok(m) if m.is_dir() => {}
+                        Ok(_) => {
+                            remove_created_dirs(&created);
+                            bail!("{} is not a directory", cur.display());
+                        }
+                        Err(e) => {
+                            remove_created_dirs(&created);
+                            return Err(e).with_context(|| format!("inspect {}", cur.display()));
+                        }
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        if let Err(ce) = fs::create_dir(&cur) {
+                            if ce.kind() == std::io::ErrorKind::AlreadyExists
+                                && fs::metadata(&cur).is_ok_and(|m| m.is_dir())
+                            {
+                                continue;
+                            }
+                            remove_created_dirs(&created);
+                            return Err(ce).with_context(|| format!("create {}", cur.display()));
+                        }
+                        created.push(cur.clone());
+                    }
+                    Err(e) => {
+                        remove_created_dirs(&created);
+                        return Err(e).with_context(|| format!("inspect {}", cur.display()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(created)
+}
+
 /// Refuses writing `dst` (or its `<dst>.part` temporary path) when it resolves
 /// to the same file as `src` by device and inode.
 pub(crate) fn refuse_archive_output_same_as_input(src: &Path, dst: &Path) -> Result<()> {
@@ -339,18 +403,33 @@ fn write_spss_file(dst: &Path, p: &SpssPayload<'_>) -> Result<(u64, [u8; 32])> {
     let mut digest_arr = [0u8; 32];
     digest_arr.copy_from_slice(digest.as_ref());
 
-    if let Some(parent) = dst.parent()
+    let created_dirs = if let Some(parent) = dst.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)?;
-    }
-    if let Some(src) = p.src {
-        refuse_archive_output_same_as_input(src, dst)?;
+        create_missing_parents(parent)?
+    } else {
+        Vec::new()
+    };
+    if let Some(src) = p.src
+        && let Err(e) = refuse_archive_output_same_as_input(src, dst)
+    {
+        remove_created_dirs(&created_dirs);
+        return Err(e);
     }
 
     let part = confine::suffixed(dst, ".part");
-    confine::regular_or_absent(dst)?;
-    let mut w = BufWriter::new(confine::create_part(&part)?);
+    if let Err(e) = confine::regular_or_absent(dst) {
+        remove_created_dirs(&created_dirs);
+        return Err(e);
+    }
+    let part_file = match confine::create_part(&part) {
+        Ok(f) => f,
+        Err(e) => {
+            remove_created_dirs(&created_dirs);
+            return Err(e);
+        }
+    };
+    let mut w = BufWriter::new(part_file);
     let written = (|| -> Result<()> {
         w.write_all(&prefix)?;
         w.write_all(&digest_arr)?;
@@ -362,8 +441,11 @@ fn write_spss_file(dst: &Path, p: &SpssPayload<'_>) -> Result<(u64, [u8; 32])> {
         confine::replace_with(&part, dst)
     })();
     drop(w);
-    if written.is_err() && confine::regular_or_absent(&part).unwrap_or(false) {
-        let _ = fs::remove_file(&part);
+    if written.is_err() {
+        if confine::regular_or_absent(&part).unwrap_or(false) {
+            let _ = fs::remove_file(&part);
+        }
+        remove_created_dirs(&created_dirs);
     }
     written?;
     Ok((fs::metadata(dst)?.len(), digest_arr))
@@ -1436,13 +1518,19 @@ pub fn sketch_spss_u64(path: &Path, s: usize) -> Result<(SpssHeader, Vec<u64>)> 
     sketch_spss_u64_from_file_checked(path, file, s, |_| Ok(()))
 }
 
-fn ensure_parent_dir(dst: &Path) -> Result<()> {
-    if let Some(parent) = dst.parent()
+fn ensure_expand_parent_dir(src: &Path, dst: &Path) -> Result<Vec<PathBuf>> {
+    let created_dirs = if let Some(parent) = dst.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)?;
+        create_missing_parents(parent)?
+    } else {
+        Vec::new()
+    };
+    if let Err(e) = refuse_archive_output_same_as_input(src, dst) {
+        remove_created_dirs(&created_dirs);
+        return Err(e);
     }
-    Ok(())
+    Ok(created_dirs)
 }
 
 /// Expands a verified `spss-archive` (`GRMSPS1\0`) into sorted mixed keys in
@@ -1513,6 +1601,7 @@ fn write_buckets_to_ktab<K: KmerKey>(
 /// digest, and `fnv64` digest.
 pub fn expand_to_kset_v1(src: &Path, dst: &Path) -> Result<ExpandSummary> {
     let t0 = Instant::now();
+    refuse_archive_output_same_as_input(src, dst)?;
     check_output_extension(dst, TableFormat::KsetV1)?;
     let file = File::open(src).with_context(|| format!("open {}", src.display()))?;
     let stream = open_spss_stream_from_file(src, file, Some(MAX_K_U64))?;
@@ -1526,9 +1615,12 @@ pub fn expand_to_kset_v1(src: &Path, dst: &Path) -> Result<ExpandSummary> {
     for bucket in buckets {
         values.extend(bucket);
     }
-    ensure_parent_dir(dst)?;
+    let created_dirs = ensure_expand_parent_dir(src, dst)?;
     let space = KmerSpace::new(header.k);
-    kset::write(dst, &header.name, &space, &values)?;
+    if let Err(e) = kset::write_checked(dst, &header.name, &space, &values, |_, _| Ok(())) {
+        remove_created_dirs(&created_dirs);
+        return Err(e);
+    }
     let output_bytes = fs::metadata(dst)?.len();
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     Ok(ExpandSummary {
@@ -1551,18 +1643,25 @@ pub fn expand_to_kset_v1(src: &Path, dst: &Path) -> Result<ExpandSummary> {
 /// extension, SHA-256 digest, and `fnv64` digest.
 pub fn expand_to_gr(src: &Path, dst: &Path) -> Result<ExpandSummary> {
     let t0 = Instant::now();
+    refuse_archive_output_same_as_input(src, dst)?;
     check_output_extension(dst, TableFormat::GrKset)?;
     let file = File::open(src).with_context(|| format!("open {}", src.display()))?;
     let stream = open_spss_stream_from_file(src, file, None)?;
     let header = if stream.header.k <= MAX_K_U64 {
         let (h, buckets) = expand_spss_buckets_from_stream::<u64>(src, stream)?;
-        ensure_parent_dir(dst)?;
-        write_buckets_to_gr(dst, &h, buckets)?;
+        let created_dirs = ensure_expand_parent_dir(src, dst)?;
+        if let Err(e) = write_buckets_to_gr(dst, &h, buckets) {
+            remove_created_dirs(&created_dirs);
+            return Err(e);
+        }
         h
     } else {
         let (h, buckets) = expand_spss_buckets_from_stream::<u128>(src, stream)?;
-        ensure_parent_dir(dst)?;
-        write_buckets_to_gr(dst, &h, buckets)?;
+        let created_dirs = ensure_expand_parent_dir(src, dst)?;
+        if let Err(e) = write_buckets_to_gr(dst, &h, buckets) {
+            remove_created_dirs(&created_dirs);
+            return Err(e);
+        }
         h
     };
     let output_bytes = fs::metadata(dst)?.len();
@@ -1587,18 +1686,25 @@ pub fn expand_to_gr(src: &Path, dst: &Path) -> Result<ExpandSummary> {
 /// checking the `.ktab` extension, SHA-256 digest, and `fnv64` digest.
 pub fn expand_to_ktab(src: &Path, dst: &Path) -> Result<ExpandSummary> {
     let t0 = Instant::now();
+    refuse_archive_output_same_as_input(src, dst)?;
     check_output_extension(dst, TableFormat::Ktab)?;
     let file = File::open(src).with_context(|| format!("open {}", src.display()))?;
     let stream = open_spss_stream_from_file(src, file, None)?;
     let header = if stream.header.k <= MAX_K_U64 {
         let (h, buckets) = expand_spss_buckets_from_stream::<u64>(src, stream)?;
-        ensure_parent_dir(dst)?;
-        write_buckets_to_ktab(dst, &h, buckets)?;
+        let created_dirs = ensure_expand_parent_dir(src, dst)?;
+        if let Err(e) = write_buckets_to_ktab(dst, &h, buckets) {
+            remove_created_dirs(&created_dirs);
+            return Err(e);
+        }
         h
     } else {
         let (h, buckets) = expand_spss_buckets_from_stream::<u128>(src, stream)?;
-        ensure_parent_dir(dst)?;
-        write_buckets_to_ktab(dst, &h, buckets)?;
+        let created_dirs = ensure_expand_parent_dir(src, dst)?;
+        if let Err(e) = write_buckets_to_ktab(dst, &h, buckets) {
+            remove_created_dirs(&created_dirs);
+            return Err(e);
+        }
         h
     };
     let output_bytes = fs::metadata(dst)?.len();

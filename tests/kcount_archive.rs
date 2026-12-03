@@ -2414,3 +2414,1493 @@ fn cli_archive_rejects_mixed_fasta_fastq_in_all_orders() {
     }
     assert_eq!(fs::read(&out_plain).unwrap(), fs::read(&out_mgz).unwrap());
 }
+
+// ---------------------------------------------------------------------------
+// 10. Ruling 139 regression tests:
+//     - `expand` refuses same-file and `.part` collisions (CLI + library)
+//     - `archive` with absent parent + `..` (`new/../x.spss`) refuses on FASTA
+//       and tables at k=21 (u64) and k=40 (u128) and rolls back `new/`
+//     - Case-only output difference succeeds on Unix (G10)
+//     - Absent nested parent directory succeeds on archive and expand (G13)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_expand_refuses_output_and_part_same_file_as_input() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(139_001);
+    let seq = rand_dna(&mut rng, 180);
+    let fna = dir.path().join("seed.fna");
+    fs::write(&fna, [b">c1\n".as_slice(), &seq, b"\n"].concat()).unwrap();
+
+    let spss21_path = dir.path().join("seed21.spss");
+    archive_from_fasta(&fna, &spss21_path, 21, "sample", InputModality::Assembly).unwrap();
+    let spss21 = fs::read(&spss21_path).unwrap();
+
+    let spss40_path = dir.path().join("seed40.spss");
+    archive_from_fasta(&fna, &spss40_path, 40, "sample", InputModality::Assembly).unwrap();
+    let spss40 = fs::read(&spss40_path).unwrap();
+
+    for (tag, ext, payload, k_val) in [
+        ("grk_k21", "grk", spss21.as_slice(), 21usize),
+        ("grk_k40", "grk", spss40.as_slice(), 40usize),
+        ("ktab_k21", "ktab", spss21.as_slice(), 21usize),
+        ("ktab_k40", "ktab", spss40.as_slice(), 40usize),
+        ("kset_k21", "kset", spss21.as_slice(), 21usize),
+    ] {
+        let root = dir.path().join(tag);
+        fs::create_dir_all(&root).unwrap();
+        let file_name = format!("x.{ext}");
+        let part_name = format!("x.{ext}.part");
+
+        // 1) Same path: x.<ext> -> x.<ext>
+        let c1 = root.join("c1_same");
+        fs::create_dir_all(&c1).unwrap();
+        let f1 = c1.join(&file_name);
+        fs::write(&f1, payload).unwrap();
+
+        // 2) ./x.<ext>
+        let c2 = root.join("c2_dot");
+        fs::create_dir_all(&c2).unwrap();
+        let f2 = c2.join(&file_name);
+        fs::write(&f2, payload).unwrap();
+
+        // 3) Pre-existing sub/..: sub must remain intact after refusal
+        let c3 = root.join("c3_sub_dotdot");
+        let c3_sub = c3.join("sub");
+        fs::create_dir_all(&c3_sub).unwrap();
+        let f3 = c3.join(&file_name);
+        fs::write(&f3, payload).unwrap();
+
+        // 4) Linked dir then ..
+        let c4 = root.join("c4_link_dotdot");
+        fs::create_dir_all(c4.join("real/child")).unwrap();
+        let f4 = c4.join("real").join(&file_name);
+        fs::write(&f4, payload).unwrap();
+        symlink(c4.join("real/child"), c4.join("link")).unwrap();
+
+        // 5) Input symlink to output path
+        let c5 = root.join("c5_in_link");
+        fs::create_dir_all(&c5).unwrap();
+        let f5 = c5.join(&file_name);
+        fs::write(&f5, payload).unwrap();
+        symlink(&f5, c5.join("in_link")).unwrap();
+
+        // 6) Input named x.<ext>.part with output x.<ext>
+        let c6 = root.join("c6_part");
+        fs::create_dir_all(&c6).unwrap();
+        let f6 = c6.join(&part_name);
+        fs::write(&f6, payload).unwrap();
+        let out6 = c6.join(&file_name);
+
+        // 7) Absent parent + ..: new/../x.<ext> with new absent
+        let c7 = root.join("c7_absent_parent");
+        fs::create_dir_all(&c7).unwrap();
+        let f7 = c7.join(&file_name);
+        fs::write(&f7, payload).unwrap();
+        let c7_new = c7.join("new");
+
+        // 8) Absent parent + .. on .part input: x.<ext>.part -> new/../x.<ext>
+        let c8 = root.join("c8_absent_parent_part");
+        fs::create_dir_all(&c8).unwrap();
+        let f8 = c8.join(&part_name);
+        fs::write(&f8, payload).unwrap();
+        let out8 = c8.join(&file_name);
+        let c8_new = c8.join("new");
+
+        struct ExpandCase<'a> {
+            label: &'a str,
+            workdir: &'a Path,
+            inp_arg: String,
+            out_arg: String,
+            backing_file: &'a Path,
+            absent_out: Option<&'a Path>,
+            absent_dir: Option<&'a Path>,
+            keep_dir: Option<&'a Path>,
+        }
+
+        let cases = [
+            ExpandCase {
+                label: "same_path",
+                workdir: &c1,
+                inp_arg: file_name.clone(),
+                out_arg: file_name.clone(),
+                backing_file: &f1,
+                absent_out: None,
+                absent_dir: None,
+                keep_dir: None,
+            },
+            ExpandCase {
+                label: "dot_slash",
+                workdir: &c2,
+                inp_arg: file_name.clone(),
+                out_arg: format!("./{file_name}"),
+                backing_file: &f2,
+                absent_out: None,
+                absent_dir: None,
+                keep_dir: None,
+            },
+            ExpandCase {
+                label: "sub_dotdot",
+                workdir: &c3,
+                inp_arg: file_name.clone(),
+                out_arg: format!("sub/../{file_name}"),
+                backing_file: &f3,
+                absent_out: None,
+                absent_dir: None,
+                keep_dir: Some(&c3_sub),
+            },
+            ExpandCase {
+                label: "link_dotdot",
+                workdir: &c4,
+                inp_arg: format!("real/{file_name}"),
+                out_arg: format!("link/../{file_name}"),
+                backing_file: &f4,
+                absent_out: None,
+                absent_dir: None,
+                keep_dir: None,
+            },
+            ExpandCase {
+                label: "in_link",
+                workdir: &c5,
+                inp_arg: "in_link".to_string(),
+                out_arg: file_name.clone(),
+                backing_file: &f5,
+                absent_out: None,
+                absent_dir: None,
+                keep_dir: None,
+            },
+            ExpandCase {
+                label: "part_input",
+                workdir: &c6,
+                inp_arg: part_name.clone(),
+                out_arg: file_name.clone(),
+                backing_file: &f6,
+                absent_out: Some(&out6),
+                absent_dir: None,
+                keep_dir: None,
+            },
+            ExpandCase {
+                label: "absent_parent_dotdot",
+                workdir: &c7,
+                inp_arg: file_name.clone(),
+                out_arg: format!("new/../{file_name}"),
+                backing_file: &f7,
+                absent_out: None,
+                absent_dir: Some(&c7_new),
+                keep_dir: None,
+            },
+            ExpandCase {
+                label: "absent_parent_dotdot_part",
+                workdir: &c8,
+                inp_arg: part_name.clone(),
+                out_arg: format!("new/../{file_name}"),
+                backing_file: &f8,
+                absent_out: Some(&out8),
+                absent_dir: Some(&c8_new),
+                keep_dir: None,
+            },
+        ];
+
+        for ExpandCase {
+            label,
+            workdir,
+            inp_arg,
+            out_arg,
+            backing_file,
+            absent_out,
+            absent_dir,
+            keep_dir,
+        } in cases
+        {
+            let res = grm_bin()
+                .current_dir(workdir)
+                .args(["kcount", "expand", "--input", &inp_arg, "--out", &out_arg])
+                .output()
+                .unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "{tag}/{label} (k={k_val}): CLI expand must refuse same-file collision"
+            );
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains("same file"),
+                "{tag}/{label}: expected same-file message, got: {stderr}"
+            );
+            assert_eq!(
+                fs::read(backing_file).unwrap(),
+                payload,
+                "{tag}/{label}: input bytes must remain untouched"
+            );
+            if let Some(p) = absent_out {
+                assert!(!p.exists(), "{tag}/{label}: output must not be created");
+            }
+            if let Some(d) = absent_dir {
+                assert!(
+                    !d.exists(),
+                    "{tag}/{label}: newly created parent dir must be rolled back"
+                );
+            }
+            if let Some(d) = keep_dir {
+                assert!(
+                    d.is_dir(),
+                    "{tag}/{label}: pre-existing dir must remain after refusal"
+                );
+            }
+
+            // Exercise library entry points directly as well.
+            let abs_in = workdir.join(&inp_arg);
+            let abs_out = workdir.join(&out_arg);
+            let lib_err = match ext {
+                "grk" => expand_to_gr(&abs_in, &abs_out).unwrap_err(),
+                "ktab" => expand_to_ktab(&abs_in, &abs_out).unwrap_err(),
+                "kset" => expand_to_kset_v1(&abs_in, &abs_out).unwrap_err(),
+                _ => unreachable!(),
+            };
+            assert!(
+                format!("{lib_err:#}").contains("same file"),
+                "{tag}/{label} library expand unexpected err: {lib_err:#}"
+            );
+            assert_eq!(
+                fs::read(backing_file).unwrap(),
+                payload,
+                "{tag}/{label}: input bytes must remain untouched after library expand"
+            );
+            if let Some(p) = absent_out {
+                assert!(
+                    !p.exists(),
+                    "{tag}/{label}: output must not be created after library expand"
+                );
+            }
+            if let Some(d) = absent_dir {
+                assert!(
+                    !d.exists(),
+                    "{tag}/{label}: newly created parent dir must be rolled back after library expand"
+                );
+            }
+            if let Some(d) = keep_dir {
+                assert!(
+                    d.is_dir(),
+                    "{tag}/{label}: pre-existing dir must remain after library refusal"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cli_archive_absent_parent_dotdot_refuses_and_rolls_back_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(139_002);
+    let seq = rand_dna(&mut rng, 180);
+    let fasta_bytes = [b">c1\n".as_slice(), &seq, b"\n"].concat();
+
+    // Build valid k=21 (u64) and k=40 (u128) .grk tables.
+    let space21 = KmerSpace64::new(21);
+    let mut keys21 = Vec::new();
+    space21.for_each_canonical(&seq, |x| keys21.push(space21.mix(x)));
+    keys21.sort_unstable();
+    keys21.dedup();
+    let grk21_seed = dir.path().join("seed21.grk");
+    write_gr_kset(&grk21_seed, "sample", 21, InputModality::Assembly, &keys21).unwrap();
+    let grk21_bytes = fs::read(&grk21_seed).unwrap();
+
+    let space40 = KmerSpace128::new(40);
+    let mut keys40 = Vec::new();
+    space40.for_each_canonical(&seq, |x| keys40.push(space40.mix(x)));
+    keys40.sort_unstable();
+    keys40.dedup();
+    let grk40_seed = dir.path().join("seed40.grk");
+    write_gr_kset(&grk40_seed, "sample", 40, InputModality::Assembly, &keys40).unwrap();
+    let grk40_bytes = fs::read(&grk40_seed).unwrap();
+
+    for (tag, payload, is_table, k_val) in [
+        ("fasta_k21", fasta_bytes.as_slice(), false, 21usize),
+        ("fasta_k40", fasta_bytes.as_slice(), false, 40usize),
+        ("grk_k21", grk21_bytes.as_slice(), true, 21usize),
+        ("grk_k40", grk40_bytes.as_slice(), true, 40usize),
+    ] {
+        // 1) Single absent parent: new/../x.spss
+        let c1 = dir.path().join(format!("{tag}_single"));
+        fs::create_dir_all(&c1).unwrap();
+        let inp1 = c1.join("x.spss");
+        fs::write(&inp1, payload).unwrap();
+        let new1 = c1.join("new");
+        assert!(!new1.exists());
+
+        let mut cmd = grm_bin();
+        cmd.current_dir(&c1).args([
+            "kcount",
+            "archive",
+            "--input",
+            "x.spss",
+            "--out",
+            "new/../x.spss",
+        ]);
+        if !is_table {
+            cmd.args(["--k", &k_val.to_string()]);
+        }
+        let res = cmd.output().unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(1),
+            "{tag}: CLI archive --out new/../x.spss must exit 1"
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("same file"),
+            "{tag}: expected same-file error, got: {stderr}"
+        );
+        assert_eq!(
+            fs::read(&inp1).unwrap(),
+            payload,
+            "{tag}: input bytes must remain untouched"
+        );
+        assert!(
+            !new1.exists(),
+            "{tag}: newly created dir `new` must be removed before refusal"
+        );
+
+        // Library entry points: archive_auto + archive_from_fasta / archive_from_table.
+        let abs_out1 = c1.join("new/../x.spss");
+        let err_auto =
+            archive_auto(&inp1, &abs_out1, Some(k_val), "sample", None, false, false).unwrap_err();
+        assert!(
+            format!("{err_auto:#}").contains("same file"),
+            "{tag} archive_auto unexpected err: {err_auto:#}"
+        );
+        assert_eq!(fs::read(&inp1).unwrap(), payload);
+        assert!(!new1.exists());
+
+        let err_direct = if is_table {
+            archive_from_table(&inp1, &abs_out1, "sample", None, false, false).unwrap_err()
+        } else {
+            archive_from_fasta(&inp1, &abs_out1, k_val, "sample", InputModality::Assembly)
+                .unwrap_err()
+        };
+        assert!(
+            format!("{err_direct:#}").contains("same file"),
+            "{tag} direct archive unexpected err: {err_direct:#}"
+        );
+        assert_eq!(fs::read(&inp1).unwrap(), payload);
+        assert!(!new1.exists());
+
+        // 2) Nested absent parents: new/sub/../../x.spss
+        let c2 = dir.path().join(format!("{tag}_nested"));
+        fs::create_dir_all(&c2).unwrap();
+        let inp2 = c2.join("x.spss");
+        fs::write(&inp2, payload).unwrap();
+        let new2 = c2.join("new");
+        let mut cmd2 = grm_bin();
+        cmd2.current_dir(&c2).args([
+            "kcount",
+            "archive",
+            "--input",
+            "x.spss",
+            "--out",
+            "new/sub/../../x.spss",
+        ]);
+        if !is_table {
+            cmd2.args(["--k", &k_val.to_string()]);
+        }
+        let res2 = cmd2.output().unwrap();
+        assert_eq!(res2.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&res2.stderr).contains("same file"));
+        assert_eq!(fs::read(&inp2).unwrap(), payload);
+        assert!(
+            !new2.exists(),
+            "{tag}: nested newly created dirs must all be removed before refusal"
+        );
+
+        // 3) Absent parent + .. colliding with <out>.part input:
+        //    --input x.spss.part --out new/../x.spss
+        let c3 = dir.path().join(format!("{tag}_part"));
+        fs::create_dir_all(&c3).unwrap();
+        let inp3 = c3.join("x.spss.part");
+        fs::write(&inp3, payload).unwrap();
+        let out3 = c3.join("x.spss");
+        let new3 = c3.join("new");
+        let mut cmd3 = grm_bin();
+        cmd3.current_dir(&c3).args([
+            "kcount",
+            "archive",
+            "--input",
+            "x.spss.part",
+            "--out",
+            "new/../x.spss",
+        ]);
+        if !is_table {
+            cmd3.args(["--k", &k_val.to_string()]);
+        }
+        let res3 = cmd3.output().unwrap();
+        assert_eq!(res3.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&res3.stderr).contains("same file"));
+        assert_eq!(fs::read(&inp3).unwrap(), payload);
+        assert!(!out3.exists());
+        assert!(!new3.exists());
+
+        // 4) Pre-existing directory must NOT be removed on refusal.
+        let c4 = dir.path().join(format!("{tag}_existing"));
+        let keep_dir = c4.join("existing_sub");
+        fs::create_dir_all(&keep_dir).unwrap();
+        let inp4 = c4.join("x.spss");
+        fs::write(&inp4, payload).unwrap();
+        let mut cmd4 = grm_bin();
+        cmd4.current_dir(&c4).args([
+            "kcount",
+            "archive",
+            "--input",
+            "x.spss",
+            "--out",
+            "existing_sub/../x.spss",
+        ]);
+        if !is_table {
+            cmd4.args(["--k", &k_val.to_string()]);
+        }
+        let res4 = cmd4.output().unwrap();
+        assert_eq!(res4.status.code(), Some(1));
+        assert_eq!(fs::read(&inp4).unwrap(), payload);
+        assert!(
+            keep_dir.is_dir(),
+            "{tag}: pre-existing directory must remain untouched after refusal"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_archive_and_expand_case_only_difference_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(139_010);
+    let seq = rand_dna(&mut rng, 180);
+    let fasta_bytes = [b">c1\n".as_slice(), &seq, b"\n"].concat();
+
+    // 1) archive FASTA: sample.spss -> SAMPLE.spss (differing only in ASCII case)
+    let in_fa = dir.path().join("sample.spss");
+    let out_fa = dir.path().join("SAMPLE.spss");
+    fs::write(&in_fa, &fasta_bytes).unwrap();
+    let res_fa = grm_bin()
+        .current_dir(dir.path())
+        .args([
+            "kcount",
+            "archive",
+            "--input",
+            "sample.spss",
+            "--out",
+            "SAMPLE.spss",
+            "--k",
+            "21",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res_fa.status.success(),
+        "archive with case-only output difference failed: {}",
+        String::from_utf8_lossy(&res_fa.stderr)
+    );
+    assert_eq!(
+        fs::read(&in_fa).unwrap(),
+        fasta_bytes,
+        "original lowercase input must remain untouched"
+    );
+    let hdr_fa = verify_spss(&out_fa).unwrap();
+    assert_eq!(hdr_fa.k, 21);
+    assert!(hdr_fa.n_kmers > 0);
+
+    // 2) archive .grk table: table.spss -> TABLE.spss
+    let space21 = KmerSpace64::new(21);
+    let mut keys21 = Vec::new();
+    space21.for_each_canonical(&seq, |x| keys21.push(space21.mix(x)));
+    keys21.sort_unstable();
+    keys21.dedup();
+    let in_tbl = dir.path().join("table.spss");
+    let out_tbl = dir.path().join("TABLE.spss");
+    write_gr_kset(&in_tbl, "sample", 21, InputModality::Assembly, &keys21).unwrap();
+    let tbl_bytes = fs::read(&in_tbl).unwrap();
+    let res_tbl = grm_bin()
+        .current_dir(dir.path())
+        .args([
+            "kcount",
+            "archive",
+            "--input",
+            "table.spss",
+            "--out",
+            "TABLE.spss",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res_tbl.status.success(),
+        "table archive with case-only output difference failed: {}",
+        String::from_utf8_lossy(&res_tbl.stderr)
+    );
+    assert_eq!(fs::read(&in_tbl).unwrap(), tbl_bytes);
+    let hdr_tbl = verify_spss(&out_tbl).unwrap();
+    assert_eq!(hdr_tbl.n_kmers as usize, keys21.len());
+
+    // 3) expand .spss: exp.grk -> EXP.grk
+    let spss_bytes = fs::read(&out_tbl).unwrap();
+    let in_exp = dir.path().join("exp.grk");
+    let out_exp = dir.path().join("EXP.grk");
+    fs::write(&in_exp, &spss_bytes).unwrap();
+    let res_exp = grm_bin()
+        .current_dir(dir.path())
+        .args(["kcount", "expand", "--input", "exp.grk", "--out", "EXP.grk"])
+        .output()
+        .unwrap();
+    assert!(
+        res_exp.status.success(),
+        "expand with case-only output difference failed: {}",
+        String::from_utf8_lossy(&res_exp.stderr)
+    );
+    assert_eq!(fs::read(&in_exp).unwrap(), spss_bytes);
+    let gr = GrKsetReader::open(&out_exp).unwrap();
+    assert_eq!(gr.n_kmers as usize, keys21.len());
+}
+
+#[test]
+fn cli_archive_and_expand_into_absent_nested_parent_dir_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(139_013);
+    let seq = rand_dna(&mut rng, 180);
+    let fna = dir.path().join("in.fa");
+    fs::write(&fna, [b">c1\n".as_slice(), &seq, b"\n"].concat()).unwrap();
+
+    let created_root = dir.path().join("created_dir");
+    let out_spss = created_root.join("sub/out.spss");
+    assert!(!created_root.exists());
+
+    let res = grm_bin()
+        .current_dir(dir.path())
+        .args([
+            "kcount",
+            "archive",
+            "--input",
+            "in.fa",
+            "--out",
+            "created_dir/sub/out.spss",
+            "--k",
+            "21",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "archive into absent nested parent dir failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert!(out_spss.is_file());
+
+    let insp = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            out_spss.to_str().unwrap(),
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        insp.status.success(),
+        "inspect --verify failed: {}",
+        String::from_utf8_lossy(&insp.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&insp.stdout).unwrap();
+    assert_eq!(j["verified"], true);
+    assert_eq!(j["k"], 21);
+
+    // Expanding into an absent nested parent directory also succeeds and verifies.
+    let exp_root = dir.path().join("expanded_dir");
+    let out_grk = exp_root.join("sub/out.grk");
+    assert!(!exp_root.exists());
+
+    let res_exp = grm_bin()
+        .current_dir(dir.path())
+        .args([
+            "kcount",
+            "expand",
+            "--input",
+            "created_dir/sub/out.spss",
+            "--out",
+            "expanded_dir/sub/out.grk",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res_exp.status.success(),
+        "expand into absent nested parent dir failed: {}",
+        String::from_utf8_lossy(&res_exp.stderr)
+    );
+    assert!(out_grk.is_file());
+
+    let insp_grk = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            out_grk.to_str().unwrap(),
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        insp_grk.status.success(),
+        "inspect --verify on expanded .grk failed: {}",
+        String::from_utf8_lossy(&insp_grk.stderr)
+    );
+    let j_grk: serde_json::Value = serde_json::from_slice(&insp_grk.stdout).unwrap();
+    assert_eq!(j_grk["verified"], true);
+    assert_eq!(j_grk["n_kmers"], j["n_kmers"]);
+}
+
+// ---------------------------------------------------------------------------
+// 11. Ruling 143 regression tests (all inputs are synthetic):
+//     - `..` and symlinked parent directory traversal on archive and expand
+//       (R14, R15)
+//     - Older pre-existing empty directory preserved on refusal (R04)
+//     - Rollback on every create_missing_parents failure path (R06..R09)
+//     - Rollback on target symlink/dir, .part symlink/dir/ro-file, and
+//       ensure_expand_parent_dir post-parent same-file refusal across .spss,
+//       .kset, .grk (k=21/40), and .ktab (k=21/40) (R10, R11, R16, R17,
+//       kset::write_checked)
+//     - Full-disk (ENOSPC) write failure rollback removing .part and newly
+//       created directories on small tmpfs via unshare -rm (R12, R16, R17,
+//       kset::write_checked)
+// ---------------------------------------------------------------------------
+
+/// Restores directory permissions on drop so tempdir cleanup always succeeds.
+struct RestoreModeGuard {
+    path: std::path::PathBuf,
+    mode: u32,
+}
+
+impl Drop for RestoreModeGuard {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+    }
+}
+
+/// Returns true when `chmod 0o555` actually blocks directory/file mutations
+/// (i.e. process is not bypassing discretionary read-only mode bits).
+fn readonly_mode_enforced(root: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let probe = root.join("_ro_mode_probe");
+    fs::create_dir(&probe).unwrap();
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o555)).unwrap();
+    let _guard = RestoreModeGuard {
+        path: probe.clone(),
+        mode: 0o755,
+    };
+    let blocked = fs::create_dir(probe.join("child")).is_err();
+    if !blocked {
+        let _ = fs::remove_dir(probe.join("child"));
+    }
+    blocked
+}
+
+/// Runs `script` with `sh -c` in a new user and mount namespace, passing `args`
+/// as `$1`, `$2`, ... after `sh`. Where `unshare` is missing, user namespaces
+/// are barred, or the script prints a `skip-` line, it prints a skip line and
+/// returns `None`. Otherwise it returns `(success, combined_output)`.
+fn in_mount_namespace(args: &[&std::ffi::OsStr], script: &str) -> Option<(bool, String)> {
+    let mut cmd = Command::new("unshare");
+    cmd.args(["-rm", "sh", "-c", script, "sh"]);
+    for arg in args {
+        cmd.arg(arg);
+    }
+    let res = match cmd.output() {
+        Ok(r) => r,
+        Err(_) => {
+            eprintln!("skip: unshare is missing, so the mount-namespace case runs by hand");
+            return None;
+        }
+    };
+    let stdout = String::from_utf8_lossy(&res.stdout);
+    let stderr = String::from_utf8_lossy(&res.stderr);
+    // Exit codes 3..=7 come from the script itself; other non-zero codes are unshare's.
+    if !matches!(res.status.code(), Some(0 | 3 | 4 | 5 | 6 | 7)) {
+        eprintln!(
+            "skip: no user namespace here ({}), so the mount-namespace case runs by hand",
+            stderr.trim()
+        );
+        return None;
+    }
+    if stdout.contains("skip-") {
+        eprintln!("skip: {}", stdout.trim());
+        return None;
+    }
+    Some((res.status.success(), format!("{stdout}{stderr}")))
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_archive_and_expand_dotdot_and_symlinked_parent_succeed() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(143_001);
+    let seq = rand_dna(&mut rng, 200);
+    let fna = dir.path().join("in.fa");
+    fs::write(&fna, [b">c1\n".as_slice(), &seq, b"\n"].concat()).unwrap();
+
+    let spss21 = dir.path().join("in21.spss");
+    let sum21 = archive_from_fasta(&fna, &spss21, 21, "sample", InputModality::Assembly).unwrap();
+    let spss40 = dir.path().join("in40.spss");
+    let sum40 = archive_from_fasta(&fna, &spss40, 40, "sample", InputModality::Assembly).unwrap();
+
+    // Helper verifying produced output according to extension.
+    let verify_output = |out: &Path, ext: &str, want_k: usize, want_kmers: u64| {
+        assert!(out.is_file(), "expected output file at {}", out.display());
+        if ext == "kset" {
+            let reader = kset::KsetReader::open(out).unwrap();
+            let values = reader.read_all().unwrap();
+            assert_eq!(reader.name, "sample");
+            assert_eq!(reader.k, want_k);
+            assert_eq!(values.len() as u64, want_kmers);
+        } else {
+            let insp = grm_bin()
+                .args([
+                    "kcount",
+                    "inspect",
+                    "--input",
+                    out.to_str().unwrap(),
+                    "--verify",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                insp.status.success(),
+                "inspect --verify failed on {}: {}",
+                out.display(),
+                String::from_utf8_lossy(&insp.stderr)
+            );
+            let j: serde_json::Value = serde_json::from_slice(&insp.stdout).unwrap();
+            assert_eq!(j["verified"], true);
+            assert_eq!(j["k"], want_k);
+            assert_eq!(j["n_kmers"], want_kmers);
+        }
+    };
+
+    enum Op<'a> {
+        Archive(&'a Path, usize, u64),
+        Expand(&'a Path, usize, u64),
+    }
+
+    let ops = [
+        ("archive_k21", "spss", Op::Archive(&fna, 21, sum21.n_kmers)),
+        (
+            "expand_kset_k21",
+            "kset",
+            Op::Expand(&spss21, 21, sum21.n_kmers),
+        ),
+        (
+            "expand_grk_k21",
+            "grk",
+            Op::Expand(&spss21, 21, sum21.n_kmers),
+        ),
+        (
+            "expand_grk_k40",
+            "grk",
+            Op::Expand(&spss40, 40, sum40.n_kmers),
+        ),
+        (
+            "expand_ktab_k21",
+            "ktab",
+            Op::Expand(&spss21, 21, sum21.n_kmers),
+        ),
+        (
+            "expand_ktab_k40",
+            "ktab",
+            Op::Expand(&spss40, 40, sum40.n_kmers),
+        ),
+    ];
+
+    for (tag, ext, op) in &ops {
+        // Part 1 (R14): `a/../b/o.<ext>` with both pre-existing `a` and absent `a_new`,
+        // where `b` / `b_new` are absent. Output must land in `b`, NOT `a/b`.
+        for (sub_label, precreate_a, a_name, b_name) in [
+            ("existing_a", true, "a", "b"),
+            ("absent_a", false, "a_new", "b_new"),
+        ] {
+            let work = dir.path().join(format!("{tag}_{sub_label}"));
+            fs::create_dir_all(&work).unwrap();
+            if precreate_a {
+                fs::create_dir(work.join(a_name)).unwrap();
+            }
+            let rel_out = format!("{a_name}/../{b_name}/o.{ext}");
+            let res = match op {
+                Op::Archive(src, k, _) => grm_bin()
+                    .current_dir(&work)
+                    .args([
+                        "kcount",
+                        "archive",
+                        "--input",
+                        src.to_str().unwrap(),
+                        "--out",
+                        &rel_out,
+                        "--k",
+                        &k.to_string(),
+                    ])
+                    .output()
+                    .unwrap(),
+                Op::Expand(src, _, _) => grm_bin()
+                    .current_dir(&work)
+                    .args([
+                        "kcount",
+                        "expand",
+                        "--input",
+                        src.to_str().unwrap(),
+                        "--out",
+                        &rel_out,
+                    ])
+                    .output()
+                    .unwrap(),
+            };
+            assert!(
+                res.status.success(),
+                "{tag}/{sub_label}: command failed: {}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+            let expected_out = work.join(b_name).join(format!("o.{ext}"));
+            let wrong_out = work.join(a_name).join(b_name).join(format!("o.{ext}"));
+            assert!(
+                !wrong_out.exists(),
+                "{tag}/{sub_label}: output must not land at {}",
+                wrong_out.display()
+            );
+            let (want_k, want_kmers) = match op {
+                Op::Archive(_, k, n) | Op::Expand(_, k, n) => (*k, *n),
+            };
+            verify_output(&expected_out, ext, want_k, want_kmers);
+        }
+
+        // Part 2 (R15): symlinked parent directory `link_parent -> real_dir` for
+        // both direct `link_parent/o.<ext>` and nested `link_parent/new_sub/o.<ext>`.
+        let link_work = dir.path().join(format!("{tag}_link_parent"));
+        let real_dir = link_work.join("real_dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, link_work.join("link_parent")).unwrap();
+
+        for (case_label, rel_out, real_rel) in [
+            ("direct", format!("link_parent/o.{ext}"), format!("o.{ext}")),
+            (
+                "nested",
+                format!("link_parent/new_sub/o.{ext}"),
+                format!("new_sub/o.{ext}"),
+            ),
+        ] {
+            let res = match op {
+                Op::Archive(src, k, _) => grm_bin()
+                    .current_dir(&link_work)
+                    .args([
+                        "kcount",
+                        "archive",
+                        "--input",
+                        src.to_str().unwrap(),
+                        "--out",
+                        &rel_out,
+                        "--k",
+                        &k.to_string(),
+                    ])
+                    .output()
+                    .unwrap(),
+                Op::Expand(src, _, _) => grm_bin()
+                    .current_dir(&link_work)
+                    .args([
+                        "kcount",
+                        "expand",
+                        "--input",
+                        src.to_str().unwrap(),
+                        "--out",
+                        &rel_out,
+                    ])
+                    .output()
+                    .unwrap(),
+            };
+            assert!(
+                res.status.success(),
+                "{tag}/link_parent/{case_label}: command failed: {}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+            let (want_k, want_kmers) = match op {
+                Op::Archive(_, k, n) | Op::Expand(_, k, n) => (*k, *n),
+            };
+            verify_output(&real_dir.join(real_rel), ext, want_k, want_kmers);
+        }
+    }
+}
+
+#[test]
+fn cli_archive_and_expand_refusal_preserves_older_empty_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(143_004);
+    let seq = rand_dna(&mut rng, 180);
+    let fasta_bytes = [b">c1\n".as_slice(), &seq, b"\n"].concat();
+
+    let fna_seed = dir.path().join("seed.fna");
+    fs::write(&fna_seed, &fasta_bytes).unwrap();
+    let spss21_seed = dir.path().join("seed21.spss");
+    archive_from_fasta(
+        &fna_seed,
+        &spss21_seed,
+        21,
+        "sample",
+        InputModality::Assembly,
+    )
+    .unwrap();
+    let spss21_bytes = fs::read(&spss21_seed).unwrap();
+    let spss40_seed = dir.path().join("seed40.spss");
+    archive_from_fasta(
+        &fna_seed,
+        &spss40_seed,
+        40,
+        "sample",
+        InputModality::Assembly,
+    )
+    .unwrap();
+    let spss40_bytes = fs::read(&spss40_seed).unwrap();
+
+    // Test archive (FASTA k=21) and expand (.kset k=21, .grk k=21/40, .ktab k=21/40)
+    // through e/a/b/../../../x.<ext> where e is an older pre-existing empty dir
+    // and a, b are absent.
+    for (tag, is_archive, ext, payload) in [
+        ("archive_k21", true, "spss", fasta_bytes.as_slice()),
+        ("expand_kset_k21", false, "kset", spss21_bytes.as_slice()),
+        ("expand_grk_k21", false, "grk", spss21_bytes.as_slice()),
+        ("expand_grk_k40", false, "grk", spss40_bytes.as_slice()),
+        ("expand_ktab_k21", false, "ktab", spss21_bytes.as_slice()),
+        ("expand_ktab_k40", false, "ktab", spss40_bytes.as_slice()),
+    ] {
+        let work = dir.path().join(tag);
+        let older_empty = work.join("e");
+        fs::create_dir_all(&older_empty).unwrap();
+        let file_name = format!("x.{ext}");
+        let inp = work.join(&file_name);
+        fs::write(&inp, payload).unwrap();
+        let out_arg = format!("e/a/b/../../../{file_name}");
+
+        let mut cmd = grm_bin();
+        cmd.current_dir(&work);
+        if is_archive {
+            cmd.args([
+                "kcount", "archive", "--input", &file_name, "--out", &out_arg, "--k", "21",
+            ]);
+        } else {
+            cmd.args(["kcount", "expand", "--input", &file_name, "--out", &out_arg]);
+        }
+        let res = cmd.output().unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(1),
+            "{tag}: expected same-file refusal"
+        );
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("same file"),
+            "{tag}: expected same-file message, got: {stderr}"
+        );
+        assert!(
+            !older_empty.join("a/b").exists(),
+            "{tag}: newly created e/a/b must be removed"
+        );
+        assert!(
+            !older_empty.join("a").exists(),
+            "{tag}: newly created e/a must be removed"
+        );
+        assert!(
+            older_empty.is_dir(),
+            "{tag}: older pre-existing empty directory e must remain untouched"
+        );
+        assert_eq!(
+            fs::read(&inp).unwrap(),
+            payload,
+            "{tag}: input file bytes must remain untouched"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_archive_and_expand_create_parents_error_rolls_back_dirs() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(143_006);
+    let seq = rand_dna(&mut rng, 180);
+    let fna = dir.path().join("in.fa");
+    fs::write(&fna, [b">c1\n".as_slice(), &seq, b"\n"].concat()).unwrap();
+    let spss21 = dir.path().join("in21.spss");
+    archive_from_fasta(&fna, &spss21, 21, "sample", InputModality::Assembly).unwrap();
+
+    let ro_enforced = readonly_mode_enforced(dir.path());
+    let long_name = "a".repeat(300);
+
+    for (tag, is_archive, src, ext) in [
+        ("archive_spss", true, fna.as_path(), "spss"),
+        ("expand_kset", false, spss21.as_path(), "kset"),
+        ("expand_grk", false, spss21.as_path(), "grk"),
+        ("expand_ktab", false, spss21.as_path(), "ktab"),
+    ] {
+        let run_fail = |work: &Path, out_arg: &str| {
+            let mut cmd = grm_bin();
+            cmd.current_dir(work);
+            if is_archive {
+                cmd.args([
+                    "kcount",
+                    "archive",
+                    "--input",
+                    src.to_str().unwrap(),
+                    "--out",
+                    out_arg,
+                    "--k",
+                    "21",
+                ]);
+            } else {
+                cmd.args([
+                    "kcount",
+                    "expand",
+                    "--input",
+                    src.to_str().unwrap(),
+                    "--out",
+                    out_arg,
+                ]);
+            }
+            cmd.output().unwrap()
+        };
+
+        // R06: file parent (`spss.rs` create_missing_parents Ok(_) non-dir branch)
+        {
+            let work = dir.path().join(format!("{tag}_file_parent"));
+            fs::create_dir_all(&work).unwrap();
+            let plain = work.join("plain_file");
+            fs::write(&plain, b"not-a-dir").unwrap();
+            let new_dir = work.join("new_dir");
+            let res = run_fail(
+                &work,
+                &format!("new_dir/nested/../../plain_file/sub/out.{ext}"),
+            );
+            assert_eq!(res.status.code(), Some(1), "{tag}/R06: expected failure");
+            assert!(!new_dir.exists(), "{tag}/R06: new_dir must be rolled back");
+            assert_eq!(fs::read(&plain).unwrap(), b"not-a-dir");
+        }
+
+        // R07: dangling symlink parent (`spss.rs` create_missing_parents fs::metadata Err branch)
+        {
+            let work = dir.path().join(format!("{tag}_dangling_parent"));
+            fs::create_dir_all(&work).unwrap();
+            let dangling = work.join("dangling_link");
+            symlink(work.join("no_such_target"), &dangling).unwrap();
+            let new_dir = work.join("new_dir");
+            let res = run_fail(
+                &work,
+                &format!("new_dir/nested/../../dangling_link/sub/out.{ext}"),
+            );
+            assert_eq!(res.status.code(), Some(1), "{tag}/R07: expected failure");
+            assert!(!new_dir.exists(), "{tag}/R07: new_dir must be rolled back");
+            assert!(dangling.is_symlink());
+        }
+
+        // R08: failed mkdir (`spss.rs` create_missing_parents create_dir Err branch)
+        if ro_enforced {
+            let work = dir.path().join(format!("{tag}_ro_mkdir"));
+            let ro_dir = work.join("ro_dir");
+            fs::create_dir_all(&ro_dir).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let _guard = RestoreModeGuard {
+                path: ro_dir.clone(),
+                mode: 0o755,
+            };
+            let new_dir = work.join("new_dir");
+            let res = run_fail(
+                &work,
+                &format!("new_dir/nested/../../ro_dir/cant_make/out.{ext}"),
+            );
+            assert_eq!(res.status.code(), Some(1), "{tag}/R08: expected failure");
+            assert!(!new_dir.exists(), "{tag}/R08: new_dir must be rolled back");
+            assert!(!ro_dir.join("cant_make").exists());
+        }
+
+        // R09: failed lstat via 300-byte component (`spss.rs` symlink_metadata Err branch)
+        {
+            let work = dir.path().join(format!("{tag}_lstat_nametoolong"));
+            fs::create_dir_all(&work).unwrap();
+            let new_dir = work.join("new_dir");
+            let res = run_fail(
+                &work,
+                &format!("new_dir/nested/../../{long_name}/out.{ext}"),
+            );
+            assert_eq!(res.status.code(), Some(1), "{tag}/R09: expected failure");
+            assert!(!new_dir.exists(), "{tag}/R09: new_dir must be rolled back");
+        }
+    }
+
+    // Also cover R08 via a read-only tmpfs mount inside unshare -rm so failed
+    // mkdir rollback is verified even when running as uid 0.
+    let ro_ns_dir = dir.path().join("ro_mount_ns");
+    fs::create_dir_all(&ro_ns_dir).unwrap();
+    let script = r#"set -u
+work="$1"
+grm="$2"
+fna="$3"
+spss="$4"
+mkdir -p "$work/ro" || exit 3
+mount -t tmpfs -o ro,size=32k none "$work/ro" || { echo skip-mount; exit 0; }
+cd "$work" || exit 3
+if "$grm" kcount archive --input "$fna" --k 21 --out "new_dir/nested/../../ro/cant_make/out.spss" >/dev/null 2>&1; then
+    echo "FAIL archive succeeded on ro mount"; exit 4
+fi
+if [ -e "$work/new_dir" ]; then
+    echo "FAIL archive left new_dir behind"; exit 5
+fi
+if "$grm" kcount expand --input "$spss" --out "new_dir/nested/../../ro/cant_make/out.kset" >/dev/null 2>&1; then
+    echo "FAIL expand succeeded on ro mount"; exit 4
+fi
+if [ -e "$work/new_dir" ]; then
+    echo "FAIL expand left new_dir behind"; exit 5
+fi
+echo "ro-mount-ok"
+"#;
+    let grm_path = std::path::Path::new(env!("CARGO_BIN_EXE_grm"));
+    if let Some((passed, text)) = in_mount_namespace(
+        &[
+            ro_ns_dir.as_os_str(),
+            grm_path.as_os_str(),
+            fna.as_os_str(),
+            spss21.as_os_str(),
+        ],
+        script,
+    ) {
+        assert!(passed && text.contains("ro-mount-ok"), "{text}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_archive_and_expand_target_and_part_refusal_rolls_back_dirs() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(143_010);
+    let seq = rand_dna(&mut rng, 180);
+    let fna = dir.path().join("in.fa");
+    fs::write(&fna, [b">c1\n".as_slice(), &seq, b"\n"].concat()).unwrap();
+
+    let spss21 = dir.path().join("in21.spss");
+    archive_from_fasta(&fna, &spss21, 21, "sample", InputModality::Assembly).unwrap();
+    let spss21_bytes = fs::read(&spss21).unwrap();
+    let spss40 = dir.path().join("in40.spss");
+    archive_from_fasta(&fna, &spss40, 40, "sample", InputModality::Assembly).unwrap();
+    let spss40_bytes = fs::read(&spss40).unwrap();
+
+    let ro_enforced = readonly_mode_enforced(dir.path());
+
+    // Cover archive (.spss) and all five expand target/width branches:
+    // .kset (k=21), .grk (k=21 u64 & k=40 u128), .ktab (k=21 u64 & k=40 u128).
+    for (tag, is_archive, src, ext) in [
+        ("archive_spss", true, fna.as_path(), "spss"),
+        ("expand_kset_k21", false, spss21.as_path(), "kset"),
+        ("expand_grk_k21", false, spss21.as_path(), "grk"),
+        ("expand_grk_k40", false, spss40.as_path(), "grk"),
+        ("expand_ktab_k21", false, spss21.as_path(), "ktab"),
+        ("expand_ktab_k40", false, spss40.as_path(), "ktab"),
+    ] {
+        let run_cmd = |work: &Path, inp: &Path, out_arg: &str| {
+            let mut cmd = grm_bin();
+            cmd.current_dir(work);
+            if is_archive {
+                cmd.args([
+                    "kcount",
+                    "archive",
+                    "--input",
+                    inp.to_str().unwrap(),
+                    "--out",
+                    out_arg,
+                    "--k",
+                    "21",
+                ]);
+            } else {
+                cmd.args([
+                    "kcount",
+                    "expand",
+                    "--input",
+                    inp.to_str().unwrap(),
+                    "--out",
+                    out_arg,
+                ]);
+            }
+            cmd.output().unwrap()
+        };
+
+        // (a) --out is a symlink to a victim file (kills R10, R16-Kset, R17-Gr/Ktab u64/u128)
+        {
+            let work = dir.path().join(format!("{tag}_out_symlink"));
+            fs::create_dir_all(&work).unwrap();
+            let victim = work.join("victim.txt");
+            fs::write(&victim, b"victim-bytes-untouched").unwrap();
+            let out_link = work.join(format!("out_link.{ext}"));
+            symlink(&victim, &out_link).unwrap();
+            let new_dir = work.join("new_dir");
+
+            let res = run_cmd(&work, src, &format!("new_dir/nested/../../out_link.{ext}"));
+            assert_eq!(res.status.code(), Some(1), "{tag}/out_symlink: must fail");
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains("symlink"),
+                "{tag}/out_symlink: expected symlink refusal, got: {stderr}"
+            );
+            assert_eq!(fs::read(&victim).unwrap(), b"victim-bytes-untouched");
+            assert!(out_link.is_symlink());
+            assert!(
+                !new_dir.exists(),
+                "{tag}/out_symlink: newly created dir must be rolled back"
+            );
+        }
+
+        // (b) --out is an existing directory (kills R10, R16-Kset, R17-Gr/Ktab u64/u128)
+        {
+            let work = dir.path().join(format!("{tag}_out_dir"));
+            let out_dir = work.join(format!("out_dir.{ext}"));
+            fs::create_dir_all(&out_dir).unwrap();
+            let new_dir = work.join("new_dir");
+
+            let res = run_cmd(&work, src, &format!("new_dir/nested/../../out_dir.{ext}"));
+            assert_eq!(res.status.code(), Some(1), "{tag}/out_dir: must fail");
+            assert!(out_dir.is_dir());
+            assert!(
+                !new_dir.exists(),
+                "{tag}/out_dir: newly created dir must be rolled back"
+            );
+        }
+
+        // (c) <out>.part is a symlink to a victim file
+        //     (kills R11, Code-Kset-Write, R16-Kset, R17-Gr/Ktab u64/u128)
+        {
+            let work = dir.path().join(format!("{tag}_part_symlink"));
+            fs::create_dir_all(&work).unwrap();
+            let victim = work.join("part_victim.txt");
+            fs::write(&victim, b"part-victim-untouched").unwrap();
+            let part_link = work.join(format!("out.{ext}.part"));
+            symlink(&victim, &part_link).unwrap();
+            let out_path = work.join(format!("out.{ext}"));
+            let new_dir = work.join("new_dir");
+
+            let res = run_cmd(&work, src, &format!("new_dir/nested/../../out.{ext}"));
+            assert_eq!(res.status.code(), Some(1), "{tag}/part_symlink: must fail");
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains("symlink"),
+                "{tag}/part_symlink: expected symlink refusal, got: {stderr}"
+            );
+            assert_eq!(
+                fs::read(&victim).unwrap(),
+                b"part-victim-untouched",
+                "{tag}/part_symlink: victim file must remain untouched"
+            );
+            assert!(
+                part_link.is_symlink(),
+                "{tag}/part_symlink: .part must remain a symlink"
+            );
+            assert!(
+                !out_path.exists(),
+                "{tag}/part_symlink: final output must not exist"
+            );
+            assert!(
+                !new_dir.exists(),
+                "{tag}/part_symlink: newly created dir must be rolled back"
+            );
+        }
+
+        // (d) <out>.part is an existing directory (kills R11, R16-Kset, R17-Gr/Ktab u64/u128)
+        {
+            let work = dir.path().join(format!("{tag}_part_dir"));
+            let part_dir = work.join(format!("out.{ext}.part"));
+            fs::create_dir_all(&part_dir).unwrap();
+            let out_path = work.join(format!("out.{ext}"));
+            let new_dir = work.join("new_dir");
+
+            let res = run_cmd(&work, src, &format!("new_dir/nested/../../out.{ext}"));
+            assert_eq!(res.status.code(), Some(1), "{tag}/part_dir: must fail");
+            assert!(part_dir.is_dir());
+            assert!(!out_path.exists());
+            assert!(
+                !new_dir.exists(),
+                "{tag}/part_dir: newly created dir must be rolled back"
+            );
+        }
+
+        // (e) <out>.part is an existing regular file inside a read-only directory
+        //     (cannot be removed/replaced by create_part)
+        if ro_enforced {
+            let work = dir.path().join(format!("{tag}_part_ro_file"));
+            let ro_out = work.join("ro_out");
+            fs::create_dir_all(&ro_out).unwrap();
+            let part_file = ro_out.join(format!("out.{ext}.part"));
+            fs::write(&part_file, b"stale-part-readonly").unwrap();
+            fs::set_permissions(&ro_out, fs::Permissions::from_mode(0o555)).unwrap();
+            let _guard = RestoreModeGuard {
+                path: ro_out.clone(),
+                mode: 0o755,
+            };
+            let new_dir = work.join("new_dir");
+
+            let res = run_cmd(
+                &work,
+                src,
+                &format!("new_dir/nested/../../ro_out/out.{ext}"),
+            );
+            assert_eq!(res.status.code(), Some(1), "{tag}/part_ro_file: must fail");
+            assert_eq!(fs::read(&part_file).unwrap(), b"stale-part-readonly");
+            assert!(!ro_out.join(format!("out.{ext}")).exists());
+            assert!(
+                !new_dir.exists(),
+                "{tag}/part_ro_file: newly created dir must be rolled back"
+            );
+        }
+    }
+
+    // (f) ensure_expand_parent_dir post-parent same-file rollback (kills R16-Expand-SameFile)
+    //     across .kset, .grk (k=21/40), and .ktab (k=21/40).
+    for (tag, ext, payload) in [
+        ("same_kset_k21", "kset", spss21_bytes.as_slice()),
+        ("same_grk_k21", "grk", spss21_bytes.as_slice()),
+        ("same_grk_k40", "grk", spss40_bytes.as_slice()),
+        ("same_ktab_k21", "ktab", spss21_bytes.as_slice()),
+        ("same_ktab_k40", "ktab", spss40_bytes.as_slice()),
+    ] {
+        let work = dir.path().join(tag);
+        fs::create_dir_all(&work).unwrap();
+        let file_name = format!("x.{ext}");
+        let inp = work.join(&file_name);
+        fs::write(&inp, payload).unwrap();
+        let new_dir = work.join("new_dir");
+
+        let res = grm_bin()
+            .current_dir(&work)
+            .args([
+                "kcount",
+                "expand",
+                "--input",
+                &file_name,
+                "--out",
+                &format!("new_dir/nested/../../{file_name}"),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(res.status.code(), Some(1), "{tag}: must fail");
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert!(
+            stderr.contains("same file"),
+            "{tag}: expected same-file error, got: {stderr}"
+        );
+        assert!(
+            !new_dir.exists(),
+            "{tag}: ensure_expand_parent_dir must roll back new_dir"
+        );
+        assert_eq!(fs::read(&inp).unwrap(), payload);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_archive_and_expand_full_disk_rolls_back_part_and_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(143_012);
+
+    // 260,000 bp random synthetic FASTA -> ~65 KiB .spss (> 32 KiB tmpfs).
+    let big_seq = rand_dna(&mut rng, 260_000);
+    let big_fna = dir.path().join("big.fna");
+    fs::write(&big_fna, [b">c1\n".as_slice(), &big_seq, b"\n"].concat()).unwrap();
+
+    // 24,000 bp random synthetic FASTA -> .spss expands to > 120 KiB for each
+    // of .kset, .grk (k=21 & k=40), and .ktab (k=21 & k=40) (> 32 KiB tmpfs).
+    let med_seq = rand_dna(&mut rng, 24_000);
+    let med_fna = dir.path().join("med.fna");
+    fs::write(&med_fna, [b">c1\n".as_slice(), &med_seq, b"\n"].concat()).unwrap();
+
+    let med21_spss = dir.path().join("med21.spss");
+    archive_from_fasta(&med_fna, &med21_spss, 21, "sample", InputModality::Assembly).unwrap();
+    let med40_spss = dir.path().join("med40.spss");
+    archive_from_fasta(&med_fna, &med40_spss, 40, "sample", InputModality::Assembly).unwrap();
+
+    let mnt = dir.path().join("mnt");
+    fs::create_dir(&mnt).unwrap();
+    let err_log = dir.path().join("err.log");
+
+    let script = r#"set -u
+mnt="$1"
+grm="$2"
+big_fna="$3"
+med21="$4"
+med40="$5"
+err="$6"
+
+mount -t tmpfs -o size=32k none "$mnt" || { echo skip-mount; exit 0; }
+
+check_empty() {
+    label="$1"
+    if [ -n "$(ls -A "$mnt")" ]; then
+        echo "FAIL $label left entries in tmpfs:"
+        ls -laR "$mnt"
+        echo "stderr:"
+        cat "$err"
+        exit 5
+    fi
+    if ! grep -Eiq 'no space|space left|os error 28' "$err"; then
+        echo "FAIL $label did not hit ENOSPC; stderr was:"
+        cat "$err"
+        exit 6
+    fi
+}
+
+if "$grm" kcount archive --input "$big_fna" --k 21 --out "$mnt/full/a/out.spss" >/dev/null 2>"$err"; then
+    echo "FAIL archive_spss unexpectedly succeeded on 32k tmpfs"; exit 4
+fi
+check_empty archive_spss
+
+if "$grm" kcount expand --input "$med21" --out "$mnt/full/a/out.kset" >/dev/null 2>"$err"; then
+    echo "FAIL expand_kset unexpectedly succeeded on 32k tmpfs"; exit 4
+fi
+check_empty expand_kset
+
+if "$grm" kcount expand --input "$med21" --out "$mnt/full/a/out.grk" >/dev/null 2>"$err"; then
+    echo "FAIL expand_grk_k21 unexpectedly succeeded on 32k tmpfs"; exit 4
+fi
+check_empty expand_grk_k21
+
+if "$grm" kcount expand --input "$med40" --out "$mnt/full/a/out.grk" >/dev/null 2>"$err"; then
+    echo "FAIL expand_grk_k40 unexpectedly succeeded on 32k tmpfs"; exit 4
+fi
+check_empty expand_grk_k40
+
+if "$grm" kcount expand --input "$med21" --out "$mnt/full/a/out.ktab" >/dev/null 2>"$err"; then
+    echo "FAIL expand_ktab_k21 unexpectedly succeeded on 32k tmpfs"; exit 4
+fi
+check_empty expand_ktab_k21
+
+if "$grm" kcount expand --input "$med40" --out "$mnt/full/a/out.ktab" >/dev/null 2>"$err"; then
+    echo "FAIL expand_ktab_k40 unexpectedly succeeded on 32k tmpfs"; exit 4
+fi
+check_empty expand_ktab_k40
+
+echo "full-disk-rollback-ok"
+"#;
+
+    let grm_path = Path::new(env!("CARGO_BIN_EXE_grm"));
+    if let Some((passed, text)) = in_mount_namespace(
+        &[
+            mnt.as_os_str(),
+            grm_path.as_os_str(),
+            big_fna.as_os_str(),
+            med21_spss.as_os_str(),
+            med40_spss.as_os_str(),
+            err_log.as_os_str(),
+        ],
+        script,
+    ) {
+        assert!(passed && text.contains("full-disk-rollback-ok"), "{text}");
+    }
+}
