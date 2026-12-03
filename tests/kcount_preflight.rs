@@ -1,5 +1,5 @@
 //! Exact value, `--min-qual` cutoff, HyperLogLog small/large cardinality,
-//! modality-calibrated disk footprint, SHA-256 seed provenance, and end-to-end
+//! modality-calibrated disk footprint, SplitMix64 bijectivity, and end-to-end
 //! CLI tests for `grm::kcount::preflight` and `grm kcount preflight`.
 //!
 //! All test inputs in this file are made up (synthetic).
@@ -10,14 +10,13 @@ use grm::dna::KmerSpace;
 use grm::kcount::format::{DEFAULT_SAMPLE_NAME, InputModality, write_gr_kset};
 use grm::kcount::key::KmerSpace128;
 use grm::kcount::preflight::{
-    BASE_SEED, PreflightOptions, preflight_inputs, preflight_inputs_with_options,
+    PreflightOptions, mix_canonical_kmer, preflight_inputs, preflight_inputs_with_options,
 };
 use grm::kcount::spss::archive_from_fasta;
 use grm::kset;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
-use ring::digest::{SHA256, digest};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::process::Command;
@@ -31,18 +30,51 @@ fn grm_bin() -> Command {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Verified SHA-256 derivation of all 4 odd ntHash base seeds (Finding 20)
+// 1. SplitMix64 bijectivity of mix_canonical_kmer on u64 for k <= 32
 // ---------------------------------------------------------------------------
 
 #[test]
-fn preflight_nthash_seeds_are_odd_and_match_sha256_v1() {
-    for (idx, &seed) in BASE_SEED.iter().enumerate() {
-        let label = format!("GRM-KCOUNT-NTHASH-SEED-V1:{idx}");
-        let h = digest(&SHA256, label.as_bytes());
-        let expected = u64::from_le_bytes(h.as_ref()[..8].try_into().unwrap()) | 1;
-        assert_eq!(seed, expected, "seed {idx} diverged from {label}");
-        assert_eq!(seed & 1, 1, "seed {idx} must be odd");
+fn preflight_mix_canonical_kmer_is_bijective_for_k_le_32() {
+    const MUL_1_INV: u64 = 0x96de_1b17_3f11_9089;
+    const MUL_2_INV: u64 = 0x3196_42b2_d24d_8ec3;
+    let undo_xorshift = |y: u64, shift: u32| -> u64 {
+        let mut x = y;
+        let mut covered = shift;
+        while covered < 64 {
+            x = y ^ (x >> shift);
+            covered += shift;
+        }
+        x
+    };
+    let unmix64 = |mut y: u64| -> u64 {
+        y = undo_xorshift(y, 31);
+        y = y.wrapping_mul(MUL_2_INV);
+        y = undo_xorshift(y, 27);
+        y = y.wrapping_mul(MUL_1_INV);
+        undo_xorshift(y, 30)
+    };
+
+    let mut rng = ChaCha8Rng::seed_from_u64(157_001);
+    let edges = [0u64, 1, 2, 3, u64::MAX, u64::MAX - 1, 0x1234_5678_9abc_def0];
+    for x in edges
+        .into_iter()
+        .chain((0..2_000).map(|_| rng.random::<u64>()))
+    {
+        let h = mix_canonical_kmer(u128::from(x), 32);
+        assert_eq!(unmix64(h), x, "left inverse failed at k=32 for {x:#x}");
+        assert_eq!(
+            mix_canonical_kmer(u128::from(unmix64(x)), 32),
+            x,
+            "right inverse failed at k=32 for {x:#x}"
+        );
     }
+
+    // All 4^5 = 1,024 packed 5-mers hash to 1,024 distinct 64-bit outputs.
+    let mut seen: HashSet<u64> = HashSet::with_capacity(1_024);
+    for x in 0u128..1_024 {
+        assert!(seen.insert(mix_canonical_kmer(x, 5)));
+    }
+    assert_eq!(seen.len(), 1_024);
 }
 
 // ---------------------------------------------------------------------------
@@ -1207,4 +1239,98 @@ fn cli_preflight_case_only_difference_succeeds() {
     let report: serde_json::Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
     assert_eq!(report["k"], 21);
     assert!(report["f0_est"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn preflight_k64_at_and_cg_repeats_report_two_exact_singletons() {
+    let dir = tempfile::tempdir().unwrap();
+    let fa = dir.path().join("k64_repeats.fna");
+    let fa_text = format!(
+        ">at_rep\n{}\n>cg_rep\n{}\n",
+        "AT".repeat(32),
+        "CG".repeat(32)
+    );
+    fs::write(&fa, &fa_text).unwrap();
+
+    let pf = preflight_inputs(std::slice::from_ref(&fa), 64, 0).unwrap();
+    assert_eq!(pf.f0_est, 2);
+    assert_eq!(pf.f1_est, 2);
+    assert_eq!(pf.f2_plus_est, 0);
+    assert!(pf.sample_exact);
+    assert_eq!(pf.subsample_shift, 0);
+    assert_eq!(pf.total_kmer_occurrences, 2);
+
+    let out_json = dir.path().join("k64_repeats.json");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "preflight",
+            "--input",
+            fa.to_str().unwrap(),
+            "--k",
+            "64",
+            "--out",
+            out_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "CLI preflight k=64 failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&fs::read(&out_json).unwrap()).unwrap();
+    assert_eq!(j["f0_est"], 2);
+    assert_eq!(j["f1_est"], 2);
+    assert_eq!(j["f2_plus_est"], 0);
+    assert_eq!(j["sample_exact"], true);
+    assert_eq!(j["subsample_shift"], 0);
+    assert_eq!(j["total_kmer_occurrences"], 2);
+}
+
+#[test]
+fn preflight_k64_three_run_collision_pair_reports_two_exact_singletons() {
+    let dir = tempfile::tempdir().unwrap();
+    let fa = dir.path().join("k64_three_run_pair.fna");
+    let rec1 = "A".repeat(64);
+    let rec2 = format!("{}{}{}", "C".repeat(31), "AA", "C".repeat(31));
+    assert_eq!(rec1.len(), 64);
+    assert_eq!(rec2.len(), 64);
+    let fa_text = format!(">rec1\n{rec1}\n>rec2\n{rec2}\n");
+    fs::write(&fa, &fa_text).unwrap();
+
+    let pf = preflight_inputs(std::slice::from_ref(&fa), 64, 0).unwrap();
+    assert_eq!(pf.f0_est, 2);
+    assert_eq!(pf.f1_est, 2);
+    assert_eq!(pf.f2_plus_est, 0);
+    assert!(pf.sample_exact);
+    assert_eq!(pf.subsample_shift, 0);
+    assert_eq!(pf.total_kmer_occurrences, 2);
+
+    let out_json = dir.path().join("k64_three_run_pair.json");
+    let res = grm_bin()
+        .args([
+            "kcount",
+            "preflight",
+            "--input",
+            fa.to_str().unwrap(),
+            "--k",
+            "64",
+            "--out",
+            out_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res.status.success(),
+        "CLI preflight k=64 three-run pair failed: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&fs::read(&out_json).unwrap()).unwrap();
+    assert_eq!(j["f0_est"], 2);
+    assert_eq!(j["f1_est"], 2);
+    assert_eq!(j["f2_plus_est"], 0);
+    assert_eq!(j["sample_exact"], true);
+    assert_eq!(j["subsample_shift"], 0);
+    assert_eq!(j["total_kmer_occurrences"], 2);
 }

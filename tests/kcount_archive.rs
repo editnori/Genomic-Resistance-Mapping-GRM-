@@ -4094,7 +4094,7 @@ echo "kset-small-tmpfs-sweep-ok"
 
 // ---------------------------------------------------------------------------
 // 13. Ruling 151 regression tests (all inputs are synthetic):
-//     - `grm kcount preflight` missing-parent same-file refusal across all 5
+//     - `grm kcount preflight` missing-parent same-file refusal across all 6
 //       shapes with clean directory rollback (no stray `new/` left behind).
 //     - `grm kcount preflight --out new/sub/o.json` creating missing nested
 //       parent directories inside `write_json_atomic`.
@@ -4162,6 +4162,14 @@ fn cli_preflight_refuses_missing_parent_same_file_in_five_shapes() {
             out_arg: "new/../o.json",
             expect_part_msg: true,
             absent_out: Some("o.json"),
+        },
+        ShapeCase {
+            label: "shape6_multi_input_first_collides",
+            files: &[("in.fna", &fa_a), ("b.fna", &fa_b)],
+            input_args: &["in.fna", "b.fna"],
+            out_arg: "new/../in.fna",
+            expect_part_msg: false,
+            absent_out: None,
         },
     ];
 
@@ -4534,4 +4542,177 @@ fn cli_count_min_qual_20_filters_low_quality_fastq_in_table() {
         q20_entries.len(),
         q0_entries.len()
     );
+}
+
+#[test]
+fn spss_reads_pre_fix_cli_archives_with_unchanged_digest() {
+    // Exact synthetic .spss bytes written by pre-fix CLI at commit 1aa91af2.
+    const PRE_FIX_K21_BYTES: [u8; 113] = [
+        0x47, 0x52, 0x4d, 0x53, 0x50, 0x53, 0x31, 0x00, 0x15, 0x01, 0x00, 0x00, 0x0b, 0x00, 0x00,
+        0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0xef, 0xdd, 0x00, 0xdc,
+        0x9a, 0x2e, 0xe0, 0x26, 0x6f, 0xf6, 0x04, 0x13, 0x16, 0x4f, 0xb9, 0xb5, 0x5a, 0xcc, 0x48,
+        0xb4, 0xec, 0xef, 0xe2, 0xba, 0x01, 0x75, 0x9f, 0xfc, 0x4e, 0x70, 0x25, 0xf6, 0xe3, 0xe5,
+        0x04, 0x0d, 0x1c, 0x03, 0xcd, 0x70, 0x72, 0x65, 0x5f, 0x66, 0x69, 0x78, 0x5f, 0x6b, 0x32,
+        0x31, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x03, 0x3a, 0xc5, 0x90, 0x6f,
+        0x72, 0x78, 0xe4, 0x29, 0x5f, 0xa0, 0x27, 0x8d,
+    ];
+    const PRE_FIX_K21_FNV64: u64 = 0xe02e_9adc_00dd_ef03;
+    const PRE_FIX_K21_SHA256: &str =
+        "266ff60413164fb9b55acc48b4ecefe2ba01759ffc4e7025f6e3e5040d1c03cd";
+
+    const PRE_FIX_K33_BYTES: [u8; 109] = [
+        0x47, 0x52, 0x4d, 0x53, 0x50, 0x53, 0x31, 0x00, 0x21, 0x01, 0x00, 0x00, 0x0b, 0x00, 0x00,
+        0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xe1, 0x98, 0x9f, 0x66, 0xb3,
+        0x04, 0x04, 0x6a, 0x4f, 0xde, 0x5a, 0xe7, 0xcc, 0x4d, 0xfc, 0x24, 0xfa, 0x1f, 0x6c, 0xf2,
+        0x45, 0xed, 0xb2, 0x88, 0x58, 0x49, 0xee, 0xf6, 0x2c, 0xeb, 0x26, 0xe0, 0x4b, 0xe0, 0x4f,
+        0xdd, 0x80, 0x2a, 0x4f, 0xf8, 0x70, 0x72, 0x65, 0x5f, 0x66, 0x69, 0x78, 0x5f, 0x6b, 0x33,
+        0x33, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x4b, 0x39, 0x9c, 0xf1, 0x63,
+        0xac, 0x0d, 0x5b, 0xe4,
+    ];
+    const PRE_FIX_K33_FNV64: u64 = 0x6a04_04b3_669f_98e1;
+    const PRE_FIX_K33_SHA256: &str =
+        "4fde5ae7cc4dfc24fa1f6cf245edb2885849eef62ceb26e04be04fdd802a4ff8";
+
+    let to_hex =
+        |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect::<String>() };
+
+    let dir = tempfile::tempdir().unwrap();
+    let pre21_path = dir.path().join("pre_fix_k21.spss");
+    let pre33_path = dir.path().join("pre_fix_k33.spss");
+    fs::write(&pre21_path, PRE_FIX_K21_BYTES).unwrap();
+    fs::write(&pre33_path, PRE_FIX_K33_BYTES).unwrap();
+
+    // 1) Verify both pre-fix archives keep exact fnv64 and digest_sha256.
+    let v21 = verify_spss_with_digests(&pre21_path, None).unwrap();
+    assert_eq!(v21.header.k, 21);
+    assert_eq!(v21.header.name, "pre_fix_k21");
+    assert_eq!(v21.header.n_kmers, 8);
+    assert_eq!(v21.header.fnv64_digest, PRE_FIX_K21_FNV64);
+    assert_eq!(to_hex(&v21.header.digest_sha256), PRE_FIX_K21_SHA256);
+
+    let v33 = verify_spss_with_digests(&pre33_path, None).unwrap();
+    assert_eq!(v33.header.k, 33);
+    assert_eq!(v33.header.name, "pre_fix_k33");
+    assert_eq!(v33.header.n_kmers, 4);
+    assert_eq!(v33.header.fnv64_digest, PRE_FIX_K33_FNV64);
+    assert_eq!(to_hex(&v33.header.digest_sha256), PRE_FIX_K33_SHA256);
+
+    // 2) Pre-fix k = 21 archive expands identically as BOTH u64 and u128,
+    //    and pre-fix k = 33 archive expands cleanly as u128.
+    let (h21_64, keys21_64) = expand_spss_keys::<u64>(&pre21_path).unwrap();
+    let (h21_128, keys21_128) = expand_spss_keys::<u128>(&pre21_path).unwrap();
+    assert_eq!(h21_64, h21_128);
+    assert_eq!(keys21_64.len(), 8);
+    assert_eq!(
+        keys21_128,
+        keys21_64
+            .iter()
+            .copied()
+            .map(u128::from)
+            .collect::<Vec<_>>()
+    );
+
+    let (h33_128, keys33_128) = expand_spss_keys::<u128>(&pre33_path).unwrap();
+    assert_eq!(h33_128.k, 33);
+    assert_eq!(h33_128.fnv64_digest, PRE_FIX_K33_FNV64);
+    assert_eq!(keys33_128.len(), 4);
+
+    // 3) Post-fix CLI produces byte-for-byte identical archives, fnv64, and header_sha256.
+    let k21_fa = dir.path().join("k21.fna");
+    let k21_seq1 = [
+        b"ACGT".as_slice(),
+        b"CGGA",
+        b"TTCC",
+        b"AAGG",
+        b"TCGA",
+        b"CTAG",
+    ]
+    .concat();
+    let k21_seq2 = [
+        b"GGTA".as_slice(),
+        b"CCAT",
+        b"AACG",
+        b"TTGC",
+        b"GATC",
+        b"AGTC",
+    ]
+    .concat();
+    fs::write(
+        &k21_fa,
+        [b">c1\n".as_slice(), &k21_seq1, b"\n>c2\n", &k21_seq2, b"\n"].concat(),
+    )
+    .unwrap();
+
+    let post21_path = dir.path().join("post_fix_k21.spss");
+    let out21 = grm_bin()
+        .args([
+            "kcount",
+            "archive",
+            "--input",
+            k21_fa.to_str().unwrap(),
+            "--out",
+            post21_path.to_str().unwrap(),
+            "--k",
+            "21",
+            "--name",
+            "pre_fix_k21",
+            "--modality",
+            "assembly",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out21.status.success(),
+        "post-fix archive k=21 failed: {}",
+        String::from_utf8_lossy(&out21.stderr)
+    );
+    let j21: serde_json::Value = serde_json::from_slice(&out21.stdout).unwrap();
+    assert_eq!(j21["fnv64"], format!("{PRE_FIX_K21_FNV64:016x}"));
+    assert_eq!(j21["header_sha256"], PRE_FIX_K21_SHA256);
+    assert_eq!(fs::read(&post21_path).unwrap(), PRE_FIX_K21_BYTES);
+
+    let k33_fa = dir.path().join("k33.fna");
+    let k33_seq = [
+        b"ACGT".as_slice(),
+        b"GGCA",
+        b"TTAG",
+        b"CCAT",
+        b"GCTA",
+        b"AATG",
+        b"CGAT",
+        b"TACG",
+        b"GTCA",
+    ]
+    .concat();
+    fs::write(&k33_fa, [b">c1\n".as_slice(), &k33_seq, b"\n"].concat()).unwrap();
+
+    let post33_path = dir.path().join("post_fix_k33.spss");
+    let out33 = grm_bin()
+        .args([
+            "kcount",
+            "archive",
+            "--input",
+            k33_fa.to_str().unwrap(),
+            "--out",
+            post33_path.to_str().unwrap(),
+            "--k",
+            "33",
+            "--name",
+            "pre_fix_k33",
+            "--modality",
+            "assembly",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out33.status.success(),
+        "post-fix archive k=33 failed: {}",
+        String::from_utf8_lossy(&out33.stderr)
+    );
+    let j33: serde_json::Value = serde_json::from_slice(&out33.stdout).unwrap();
+    assert_eq!(j33["fnv64"], format!("{PRE_FIX_K33_FNV64:016x}"));
+    assert_eq!(j33["header_sha256"], PRE_FIX_K33_SHA256);
+    assert_eq!(fs::read(&post33_path).unwrap(), PRE_FIX_K33_BYTES);
 }

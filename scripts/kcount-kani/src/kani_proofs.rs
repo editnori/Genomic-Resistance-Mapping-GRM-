@@ -1,5 +1,5 @@
 //! Kani CBMC symbolic proof harnesses for `grm kcount` bit-level and
-//! checked-header-decoding kernels synchronized with `main` (`3b1ac70e`).
+//! checked-header-decoding kernels synchronized with `main` (`b69b11dd`).
 //!
 //! Coverage:
 //! 1. Reverse complement SWAR == slow base-by-base loop across every `k = 5..=64`
@@ -1160,7 +1160,7 @@ fn proof_spss_header_and_layout_no_panic_and_alloc_bounds() {
 /// `.spss` single-pass `PackedBaseStream` sequential 64 KiB refill, remaining-length
 /// arithmetic, trailing zero-bit padding check on the final hashed byte, `[48..80]`
 /// digest-slot non-overlap, and simplitig ULEB128 length accumulation step
-/// (`src/kcount/spss.rs:1093-1196`, `src/kcount/spss.rs:1241-1257` at `3b1ac70e`).
+/// (`src/kcount/spss.rs:1093-1196`, `src/kcount/spss.rs:1238-1254` at `b69b11dd`).
 #[kani::proof]
 fn proof_spss_packed_base_stream_and_length_bounds() {
     let total_bases: usize = kani::any();
@@ -1309,7 +1309,7 @@ fn proof_spss_packed_base_stream_and_length_bounds() {
 /// `.spss` `write_spss_from_mixed` and `validate_v1_bucket_keys` key-width,
 /// strictly ascending order, bucket membership, `< 4^k`, and even-`k`
 /// palindrome canonicity (`x <= rc`, NOT `x < rc`) checks
-/// (`src/kcount/spss.rs:547-583`, `src/kcount/spss.rs:604-641` at `3b1ac70e`).
+/// (`src/kcount/spss.rs:547-583`, `src/kcount/spss.rs:604-641` at `b69b11dd`).
 #[kani::proof]
 fn proof_spss_write_key_width_range_and_palindrome() {
     let k: usize = kani::any();

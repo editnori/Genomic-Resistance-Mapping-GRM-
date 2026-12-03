@@ -1,6 +1,6 @@
 //! Standalone formal verification harness for pure `grm kcount`
 //! bit-level and checked-header-decoding kernels synchronized with
-//! `main` (`3b1ac70e`).
+//! `main` (`b69b11dd`).
 //!
 //! Zero external crate dependencies and zero edits to the repository root's
 //! `Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, or `docs/`.
@@ -1530,9 +1530,9 @@ mod tests {
             ),
             (
                 "src/kcount/spss.rs",
-                1241,
-                1257,
-                "open_spss_stream_from_file simplitig length step",
+                1238,
+                1254,
+                "open_spss_stream_with_header_check simplitig length step",
                 "724f7ff736deeb6914bb31be64d0ae24a0bbdb46edb655e32b1bef6c48f79ea0",
             ),
             (

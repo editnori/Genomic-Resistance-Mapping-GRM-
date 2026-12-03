@@ -1,6 +1,6 @@
 //! Extracted pure-Rust mirror of checked-header-decoding, RLE-expansion,
 //! streaming-index, SPSS key-validation, and count-finalization kernels
-//! synchronized with `main` (`3b1ac70e`):
+//! synchronized with `main` (`b69b11dd`):
 //! - `src/kcount/format.rs` (constants and `InputModality::from_byte` at
 //!   `src/kcount/format.rs:32-100`, `.grk`, `.ktab`, `.prof.bin` headers,
 //!   bucket and decode guards, `min_count` bounds, `MAX_PROFILE_RUN = 256` RLE
@@ -1035,7 +1035,7 @@ pub fn spss_trailing_padding_mask(
 }
 
 /// Mirrors the single-simplitig ULEB128 length validation step from
-/// `open_spss_stream_from_file` (`src/kcount/spss.rs:1241-1257`).
+/// `open_spss_stream_with_header_check` (`src/kcount/spss.rs:1238-1254`).
 pub fn validate_spss_simplitig_len_step(
     k: usize,
     extra: u64,

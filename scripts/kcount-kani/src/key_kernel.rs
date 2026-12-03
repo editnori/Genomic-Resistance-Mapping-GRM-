@@ -1,5 +1,5 @@
 //! Extracted pure-Rust bit-level kernel mirror synchronized with `main`
-//! (`3b1ac70e`):
+//! (`b69b11dd`):
 //! - `src/dna.rs` (`src/dna.rs:17-18`, `src/dna.rs:38-76`, `src/dna.rs:78-126`,
 //!   `src/dna.rs:166-173`, `src/dna.rs:184-192`, `src/dna.rs:196-203`,
 //!   `src/dna.rs:370-378`)
