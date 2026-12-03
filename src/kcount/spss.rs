@@ -301,13 +301,13 @@ pub(crate) fn remove_created_dirs(created: &[PathBuf]) {
 
 /// Creates any missing parent directory components of `parent` and returns the
 /// exact paths created by this call so a subsequent refusal or write failure
-/// across `.spss`, `.kset`, `.grk`, `.ktab`, and `preflight` outputs can remove
-/// them cleanly without leaving new directories behind. Directory rollback
-/// removes only empty directories (under a concurrent race on the same path
-/// another process's empty directory at that path can be removed while
-/// directory rollback removes no file), whereas on a write failure the `.part`
-/// cleanup (`fs::remove_file(&part)`) can remove a regular file that another
-/// process puts at `<out>.part` under a concurrent race.
+/// across `.spss`, `.kset`, `.grk`, and `.ktab` outputs can remove them cleanly
+/// without leaving new directories behind. For `preflight`, it removes the
+/// parents it made on a refusal, while a failed write can leave them. Directory
+/// rollback removes only empty directories (under a race another process's
+/// empty directory at that path can be removed while rollback removes no file),
+/// whereas `.part` cleanup (`fs::remove_file(&part)`) can remove a regular file
+/// that another process puts at `<out>.part` under a concurrent race.
 pub(crate) fn create_missing_parents(parent: &Path) -> Result<Vec<PathBuf>> {
     let mut cur = PathBuf::new();
     let mut created = Vec::new();

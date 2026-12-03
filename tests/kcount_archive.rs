@@ -4094,7 +4094,7 @@ echo "kset-small-tmpfs-sweep-ok"
 
 // ---------------------------------------------------------------------------
 // 13. Ruling 151 regression tests (all inputs are synthetic):
-//     - `grm kcount preflight` missing-parent same-file refusal across all 5
+//     - `grm kcount preflight` missing-parent same-file refusal across all 6
 //       shapes with clean directory rollback (no stray `new/` left behind).
 //     - `grm kcount preflight --out new/sub/o.json` creating missing nested
 //       parent directories inside `write_json_atomic`.
@@ -4162,6 +4162,14 @@ fn cli_preflight_refuses_missing_parent_same_file_in_five_shapes() {
             out_arg: "new/../o.json",
             expect_part_msg: true,
             absent_out: Some("o.json"),
+        },
+        ShapeCase {
+            label: "shape6_multi_input_first_collides",
+            files: &[("in.fna", &fa_a), ("b.fna", &fa_b)],
+            input_args: &["in.fna", "b.fna"],
+            out_arg: "new/../in.fna",
+            expect_part_msg: false,
+            absent_out: None,
         },
     ];
 
