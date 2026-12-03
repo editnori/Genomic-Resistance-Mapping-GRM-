@@ -1,5 +1,5 @@
 //! Extracted pure-Rust bit-level kernel mirror synchronized with `main`
-//! (`fe8ca8ea`, matching `feat/kcount-3-archive-preflight` `9c5b8e63`):
+//! (`3b1ac70e`):
 //! - `src/dna.rs` (`src/dna.rs:17-18`, `src/dna.rs:38-76`, `src/dna.rs:78-126`,
 //!   `src/dna.rs:166-173`, `src/dna.rs:184-192`, `src/dna.rs:196-203`,
 //!   `src/dna.rs:370-378`)

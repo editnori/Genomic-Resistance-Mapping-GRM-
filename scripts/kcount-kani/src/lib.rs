@@ -1,6 +1,6 @@
 //! Standalone formal verification harness for pure `grm kcount`
 //! bit-level and checked-header-decoding kernels synchronized with
-//! `feat/kcount-3-archive-preflight` (`9c5b8e63`, stacked on `main` `fe8ca8ea`).
+//! `main` (`3b1ac70e`).
 //!
 //! Zero external crate dependencies and zero edits to the repository root's
 //! `Cargo.toml`, `Cargo.lock`, `src/`, `tests/`, or `docs/`.
@@ -123,12 +123,12 @@ mod tests {
         }
     }
 
-    /// Pins 84 golden `(k, x, mix(x))` vectors across EVERY `k = 5..=32`
-    /// generated from the live `src/dna.rs` `dna::KmerSpace::new(k).mix(x)`
-    /// alongside all 24 golden vectors from `src/kcount/key.rs`
-    /// (`u128_golden_mix_unmix_vectors_for_k33_45_61_64`) to guarantee exact
-    /// bit-for-bit parity of the standalone kernel with upstream `src/dna.rs`
-    /// and `src/kcount/key.rs`.
+    /// Pins 84 golden `(k, x, mix(x))` vectors checking every `k = 5..=32`
+    /// (generated from live `src/dna.rs` `dna::KmerSpace::new(k).mix(x)`) and
+    /// 24 golden vectors checking `k = 33, 45, 61, 64` (from `src/kcount/key.rs`
+    /// `u128_golden_mix_unmix_vectors_for_k33_45_61_64`). The other 28 values
+    /// in `k = 33..=64` are not pinned as golden vectors; they are covered by
+    /// `exact_algebraic_mixer_bijectivity_all_k_5_to_64` and the Kani proofs.
     #[test]
     fn golden_vectors_match_upstream_key_rs() {
         let u64_vectors: &[(usize, u64, u64)] = &[
@@ -351,6 +351,12 @@ mod tests {
         assert_eq!(
             spss_trailing_padding_mask(p1.total_bases, layout.packed_off, layout.packed_len),
             None
+        );
+        let p1_extra = parse_spss_header_phase1(&spss_head, 89)
+            .expect("empty spss phase1 before phase2 lengths_byte_len check");
+        assert_eq!(
+            parse_spss_layout_phase2(&p1_extra, 89, &1u64.to_le_bytes()),
+            Err(HeaderError::InconsistentMetadata)
         );
 
         // .prof.bin header with modality, saturation flag, and saturated_counts <= counts_at_cap.
@@ -575,18 +581,35 @@ mod tests {
             Err(HeaderError::InconsistentMetadata)
         );
 
-        // Out-of-range keys (>= 4^k) must be rejected.
-        for k in [5usize, 31, 33, 61] {
+        // Largest valid key (4^k - 1) must be accepted for mixed and rejected
+        // only as non-canonical for raw; out-of-range keys (>= 4^k) must be
+        // rejected with OutOfRange.
+        for k in [5usize, 31, 32, 33, 61, 64] {
             let width = if k <= MAX_K_U64 { 8 } else { 16 };
-            let too_big = 1u128 << (2 * k);
+            let mask = if 2 * k == 128 {
+                u128::MAX
+            } else {
+                (1u128 << (2 * k)) - 1
+            };
             assert_eq!(
-                validate_spss_write_key(k, width, too_big, 0, None, None),
-                Err(HeaderError::OutOfRange)
+                validate_spss_write_key(k, width, mask, 0, Some(BUCKETS - 1), Some(mask - 1)),
+                Ok(())
             );
             assert_eq!(
-                validate_spss_write_key(k, width, 0, too_big, None, None),
-                Err(HeaderError::OutOfRange)
+                validate_spss_write_key(k, width, 0, mask, None, None),
+                Err(HeaderError::InconsistentMetadata)
             );
+            if k < MAX_K {
+                let too_big = 1u128 << (2 * k);
+                assert_eq!(
+                    validate_spss_write_key(k, width, too_big, 0, None, None),
+                    Err(HeaderError::OutOfRange)
+                );
+                assert_eq!(
+                    validate_spss_write_key(k, width, 0, too_big, None, None),
+                    Err(HeaderError::OutOfRange)
+                );
+            }
         }
     }
 
@@ -802,6 +825,14 @@ mod tests {
             validate_grk_bucket_step(0, 2, 9, 0),
             Err(HeaderError::Truncated)
         );
+        assert_eq!(
+            validate_grk_read_bucket(BUCKETS - 1, grk_min_len, 0, 2),
+            Ok((2, grk_min_len))
+        );
+        assert_eq!(
+            validate_grk_read_bucket(BUCKETS, grk_min_len, 0, 2),
+            Err(HeaderError::OutOfRange)
+        );
 
         // .ktab reserved bytes 44..48, key_off_0 != 0, Rice limit, and all-one count mode.
         let ktab_table_len = (2 * (BUCKETS + 1) * 8 + BUCKETS * 4) as u64;
@@ -834,6 +865,34 @@ mod tests {
         assert_eq!(
             validate_ktab_sections(ktab_file_len, ktab_key_start, false, 0, 10, 1, 6),
             Err(HeaderError::InconsistentMetadata)
+        );
+        assert_eq!(
+            validate_ktab_bucket_step(0, 2, 0, 0, 1, true, 0),
+            Ok((2, 0, 1))
+        );
+        assert_eq!(
+            validate_ktab_bucket_step(0, 2, 0, 0, 8, true, 0),
+            Ok((2, 0, 8))
+        );
+        assert_eq!(
+            validate_ktab_bucket_step(0, 1, 0, 0, 1, true, 0),
+            Err(HeaderError::Truncated)
+        );
+        assert_eq!(
+            validate_ktab_bucket_step(0, 2, 0, 1, 1, false, 0),
+            Ok((2, 1, 1))
+        );
+        assert_eq!(
+            validate_ktab_bucket_step(0, 2, 0, 1, 8, false, 0),
+            Ok((2, 1, 8))
+        );
+        assert_eq!(
+            validate_ktab_bucket_step(0, 1, 0, 1, 1, false, 0),
+            Err(HeaderError::Truncated)
+        );
+        assert_eq!(
+            validate_ktab_bucket_step(0, 2, 0, 0, 1, false, 0),
+            Err(HeaderError::Truncated)
         );
 
         for k in MIN_K..=MAX_K {

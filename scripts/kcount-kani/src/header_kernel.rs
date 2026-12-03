@@ -1,7 +1,6 @@
 //! Extracted pure-Rust mirror of checked-header-decoding, RLE-expansion,
 //! streaming-index, SPSS key-validation, and count-finalization kernels
-//! synchronized with `feat/kcount-3-archive-preflight` (`9c5b8e63`, stacked
-//! on `main` `fe8ca8ea`):
+//! synchronized with `main` (`3b1ac70e`):
 //! - `src/kcount/format.rs` (constants and `InputModality::from_byte` at
 //!   `src/kcount/format.rs:32-100`, `.grk`, `.ktab`, `.prof.bin` headers,
 //!   bucket and decode guards, `min_count` bounds, `MAX_PROFILE_RUN = 256` RLE
