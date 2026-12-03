@@ -3030,3 +3030,196 @@ fn help_lists_the_accepted_qc_keys_and_the_null_rule_and_names_no_struct() {
         assert!(!h.contains(banned), "dosage help must not name {banned}");
     }
 }
+
+#[test]
+fn cli_dosage_accepts_kcount_count_meta_out_as_qc_json() {
+    use grm::kcount::superkmer::CountSummary;
+
+    let dir = tempfile::tempdir().unwrap();
+    let core_seq = ["ACGT", "CGAT", "TGCA", "GCTA", "ATCG", "TAGC", "CGTA"].concat();
+    let mid_seq = ["GGCC", "AATT", "CCGA", "TTGC", "GATC", "CTAG"].concat();
+    let lowq_seq = [
+        "TTAA", "CGCG", "ATAG", "CTCA", "GGAC", "TCGT", "AACG", "GTAC",
+    ]
+    .concat();
+    let core_qual = "I".repeat(core_seq.len());
+    let mid_qual = format!("{}{}", "I".repeat(22), "!!");
+    let lowq_qual = format!("{}{}{}", "I".repeat(24), "!!!!", "I".repeat(4));
+
+    let mut fastq = String::new();
+    let mut read_idx = 0usize;
+    for _ in 0..12 {
+        read_idx += 1;
+        fastq.push_str(&format!("@r{read_idx}\n{core_seq}\n+\n{core_qual}\n"));
+    }
+    for _ in 0..2 {
+        read_idx += 1;
+        fastq.push_str(&format!("@r{read_idx}\n{mid_seq}\n+\n{mid_qual}\n"));
+    }
+    read_idx += 1;
+    fastq.push_str(&format!("@r{read_idx}\n{lowq_seq}\n+\n{lowq_qual}\n"));
+
+    let fq_path = write_text(dir.path(), "reads.fastq", &fastq);
+    let ktab_path = dir.path().join("s1.ktab");
+    let meta_path = dir.path().join("s1.meta.json");
+    let panel_path = dir.path().join("panel.json");
+    let dosage_path = dir.path().join("dosage.json");
+
+    // 1) Count synthetic FASTQ with `grm kcount count --meta-out`.
+    let count_out = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            fq_path.to_str().unwrap(),
+            "--k",
+            "21",
+            "--name",
+            "s1",
+            "--min-qual",
+            "20",
+            "--out",
+            ktab_path.to_str().unwrap(),
+            "--meta-out",
+            meta_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        count_out.status.code(),
+        Some(0),
+        "grm kcount count failed: {}",
+        String::from_utf8_lossy(&count_out.stderr)
+    );
+
+    let meta_text = fs::read_to_string(&meta_path).unwrap();
+    let meta_json: serde_json::Value = serde_json::from_str(&meta_text).unwrap();
+    let meta_obj = meta_json.as_object().unwrap();
+    assert_eq!(
+        meta_obj.len(),
+        QC_WRAPPER_KEYS.len() + 1,
+        "meta-out must have exact 19 CountSummary top-level keys"
+    );
+    assert!(meta_obj.contains_key("qc"), "meta-out missing qc key");
+    for key in QC_WRAPPER_KEYS {
+        assert!(
+            meta_obj.contains_key(key),
+            "meta-out missing expected CountSummary key {key}"
+        );
+    }
+    let meta_qc = meta_json["qc"].as_object().unwrap();
+    assert_eq!(
+        meta_qc.len(),
+        QC_FIELDS.len() + QC_METADATA_KEYS.len(),
+        "meta-out qc object must have exact 13 keys"
+    );
+    assert_eq!(meta_qc["is_fastq"], serde_json::json!(true));
+    assert_eq!(meta_qc["min_qual_applied"], serde_json::json!(20));
+    assert_eq!(meta_qc["total_reads"], serde_json::json!(15));
+    assert!(
+        meta_qc["masked_bases"].as_u64().unwrap() > 0,
+        "expected masked_bases > 0 from low-quality bases"
+    );
+    assert!(
+        meta_qc["singleton_fraction"].as_f64().unwrap() > 0.0,
+        "expected singleton_fraction > 0.0"
+    );
+
+    // 2) Build a `reads` core panel from `<s1.ktab>`.
+    let panel_out = grm_bin()
+        .args([
+            "kcount",
+            "build-core-panel",
+            "--input",
+            ktab_path.to_str().unwrap(),
+            "--k",
+            "21",
+            "--input-type",
+            "reads",
+            "--out",
+            panel_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        panel_out.status.code(),
+        Some(0),
+        "grm kcount build-core-panel failed: {}",
+        String::from_utf8_lossy(&panel_out.stderr)
+    );
+
+    // 3) Feed `<s1.meta.json>` directly to `grm kcount dosage --qc-json`.
+    let dosage_out = grm_bin()
+        .args([
+            "kcount",
+            "dosage",
+            "--table",
+            ktab_path.to_str().unwrap(),
+            "--core-panel",
+            panel_path.to_str().unwrap(),
+            "--input-type",
+            "reads",
+            "--qc-json",
+            meta_path.to_str().unwrap(),
+            "--out",
+            dosage_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        dosage_out.status.code(),
+        Some(0),
+        "grm kcount dosage failed on kcount count --meta-out: {}",
+        String::from_utf8_lossy(&dosage_out.stderr)
+    );
+
+    let dosage_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&dosage_path).unwrap()).unwrap();
+    assert_eq!(dosage_json["dosage_status"], "ok");
+    let dosage_qc = dosage_json["qc"].as_object().unwrap();
+    assert_eq!(
+        dosage_qc.len(),
+        QC_FIELDS.len(),
+        "dosage.json qc object must contain all 11 QC fields"
+    );
+    for field in QC_FIELDS {
+        assert!(
+            !dosage_qc[field].is_null(),
+            "dosage.json qc.{field} must be non-null when loaded from count --meta-out"
+        );
+        assert_eq!(
+            dosage_qc[field], meta_qc[field],
+            "dosage.json qc.{field} must equal meta-out qc.{field}"
+        );
+    }
+
+    // 4) Direct API check via `load_qc_metrics` against parsed `CountSummary.qc`.
+    let summary: CountSummary = serde_json::from_str(&meta_text).unwrap();
+    let loaded = load_qc_metrics(&meta_path).unwrap();
+    assert_eq!(loaded.total_reads, Some(summary.qc.total_reads));
+    assert_eq!(loaded.total_bases, Some(summary.qc.total_bases));
+    assert_eq!(loaded.valid_bases, Some(summary.qc.valid_bases));
+    assert_eq!(loaded.masked_bases, Some(summary.qc.masked_bases));
+    assert_eq!(loaded.gc_fraction, Some(summary.qc.gc_fraction));
+    assert_eq!(
+        loaded.usable_read_len_median,
+        Some(summary.qc.usable_read_len_median)
+    );
+    assert_eq!(
+        loaded.usable_read_len_mean,
+        Some(summary.qc.usable_read_len_mean)
+    );
+    assert_eq!(
+        loaded.usable_read_len_p10,
+        Some(summary.qc.usable_read_len_p10)
+    );
+    assert_eq!(
+        loaded.usable_read_len_p90,
+        Some(summary.qc.usable_read_len_p90)
+    );
+    assert_eq!(loaded.n50, Some(summary.qc.n50));
+    assert_eq!(
+        loaded.singleton_fraction,
+        Some(summary.qc.singleton_fraction)
+    );
+}

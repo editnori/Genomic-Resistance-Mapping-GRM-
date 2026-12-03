@@ -49,6 +49,11 @@ jobs:
           restore-keys: cargo-lint-${{ runner.os }}-${{ env.RUSTUP_TOOLCHAIN }}-
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Check standalone kcount-kani crate
+        run: |
+          cargo fmt --manifest-path scripts/kcount-kani/Cargo.toml --check
+          cargo clippy --manifest-path scripts/kcount-kani/Cargo.toml --locked --all-targets -- -D warnings
+          cargo test --manifest-path scripts/kcount-kani/Cargo.toml --locked
 
   rust-test:
     name: Rust tests (release)
@@ -332,6 +337,12 @@ jobs:
           # SYNTHETIC cohorts, release reports, results and score tables built in the test; it runs scripts/mic-aft/score.py and compare.py, reads no real data and fits nothing (docs/mic-aft-protocol.md).
           # test_writer.py also reads tests/mic_aft/writer, SYNTHETIC files grm's MIC writer wrote, which a Rust test writes again (tests/mic_aft/writer/README.md).
           - suite: tests/mic_aft
+            top: .
+          # SYNTHETIC grm-selective-v1 inputs built in the test; runs scripts/selective/summarize.py and fits nothing (docs/selective-calling.md).
+          - suite: tests/selective
+            top: .
+          # SYNTHETIC bacterial assemblies and paired-end noisy FASTQ cohorts built in the test; it runs scripts/kmer-bench/ (synthetic, parity, runners, cli) using the standard library alone, checks committed golden grm fixtures, reads no real genome, and checks docs/ci.md wiring.
+          - suite: tests/kmer_bench
             top: .
     env:
       SUITE: ${{ matrix.suite }}

@@ -81,8 +81,11 @@ Every document under `docs/`, grouped by purpose. For the headline Revision 14 n
 | [fold-draws.md](fold-draws.md) | Repeated fold-draw design and stability checks. |
 | [fold-file.md](fold-file.md) | Supplied fold-plan file format for `grm learn --fold-file`. |
 | [null-fold-refit.md](null-fold-refit.md) | Experimental null-fold refit flag (off by default). |
+| [selective-calling.md](selective-calling.md) | Experimental nested selective calling and abstention (`grm learn --exp-selective`, off by default), fold-safe Mash distances, dual evaluation layers, and species-level cross-split aggregation. |
 | [matrix-scaling.md](matrix-scaling.md) | Out-of-core partial matrix building (`--disk-sparse`) and the `REVIEWED_COLUMNS` (4,096) review gate. |
 | [kcount-formats.md](kcount-formats.md) | Dual-width `k = 5..=64` canonical k-mer keys, verified `.grk`, `.ktab`, and `.prof.bin` formats, and `grm kcount convert-v1` / `inspect` CLI contracts. |
+| [kcount-counter.md](kcount-counter.md) | Memory-budgeted spilling parallel minimizer-bucketed super-k-mer counter (`grm kcount count`), `u32` count saturation policy, spill and signal cleanup, and indexed parallel `.prof.bin` writing. |
+| [kcount-archive.md](kcount-archive.md) | Checked 2-bit SPSS simplitig archive (`.spss`, `GRMSPS1`) and rolling-hash HyperLogLog preflight estimator, integrity checks, and `grm kcount archive` / `expand` / `preflight` CLI contracts. |
 | [kcount-ops-dosage.md](kcount-ops-dosage.md) | Streaming k-mer set algebra (`grm kcount op`), matrix export capped at 4,096 tables (`grm kcount matrix-export`), training-fold core-panel construction (`grm kcount build-core-panel`), and modality-verified dosage extraction (`grm kcount dosage`). |
 | [lasso-layout.md](lasso-layout.md) | Machine-code layout check for `grm::learn::lasso::column_sum`. |
 | [prediction-contract.md](prediction-contract.md) | `grm predict` input/output contract. |

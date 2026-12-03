@@ -522,8 +522,12 @@ pub fn connected_components_on_mask(
 }
 
 /// Attempts a grouped `(fit_m, val)` split on `train` keeping `cc_groups` whole:
-/// strict two-class `tuning_holdout` first, else the non-empty grouped fold
-/// closest to `frac * |train|`. Returns `(fit_m, val, n_groups, strict)`.
+/// strict two-class `tuning_holdout` first, else the grouped fold closest to
+/// `frac * |train|` among those with a non-empty fit and val side. When
+/// `training_folds` leaves no such fold (it puts 2 groups that share no class
+/// in one fold), val is the one group whose size is nearest `frac * |train|`,
+/// the lowest id on a tie, and fit is the rest. Returns
+/// `(fit_m, val, n_groups, strict)`; None with fewer than 2 groups.
 fn try_grouped_split(
     train: &Bits,
     y: &Bits,
@@ -546,7 +550,7 @@ fn try_grouped_split(
     let k = ((1.0 / frac).round() as usize).max(2).min(n_groups);
     let folds = training_folds(y, train, Some(cc_groups), k, seed);
     let target = train.count() as f64 * frac;
-    let (fit_m, val) = fold_masks(&folds, k)
+    let from_folds = fold_masks(&folds, k)
         .into_iter()
         .map(|(fit, val)| (fit.and(train), val.and(train)))
         .filter(|(fit, val)| fit.count() > 0 && val.count() > 0)
@@ -554,7 +558,24 @@ fn try_grouped_split(
             (a.1.count() as f64 - target)
                 .abs()
                 .total_cmp(&(b.1.count() as f64 - target).abs())
-        })?;
+        });
+    if let Some((fit_m, val)) = from_folds {
+        return Some((fit_m, val, n_groups, false));
+    }
+    let mut sizes: BTreeMap<u32, u64> = BTreeMap::new();
+    for i in train.iter_ones() {
+        *sizes.entry(cc_groups[i]).or_default() += 1;
+    }
+    let (&group, _) = sizes.iter().min_by(|a, b| {
+        (*a.1 as f64 - target)
+            .abs()
+            .total_cmp(&(*b.1 as f64 - target).abs())
+    })?;
+    let val = Bits::from_indices(
+        train.len(),
+        train.iter_ones().filter(|&i| cc_groups[i] == group),
+    );
+    let fit_m = train.and_not(&val);
     Some((fit_m, val, n_groups, false))
 }
 
@@ -1871,6 +1892,372 @@ mod tests {
         );
     }
 
+    /// Two study groups of one class each, made up: study 0 holds `a`
+    /// resistant genomes, study 1 holds `b` susceptible ones, in lineages of
+    /// 4. No split holds both classes on both sides, and `training_folds`
+    /// puts both groups in fold 0, so the loose step makes the split itself:
+    /// each study stays whole, val is the study nearest 15% of the genomes
+    /// (study 0 on a tie), and the unit stays `study`.
+    #[test]
+    fn two_one_class_study_groups_stay_whole_at_every_size() {
+        let sizes = [1usize, 2, 3, 5, 10, 50, 300, 2000];
+        for &a in &sizes {
+            for &b in &sizes {
+                let n = a + b;
+                let study: Vec<u32> = (0..n).map(|i| u32::from(i >= a)).collect();
+                let lineage: Vec<u32> = (0..n)
+                    .map(|i| {
+                        if i < a {
+                            (i / 4) as u32
+                        } else {
+                            1_000_000 + ((i - a) / 4) as u32
+                        }
+                    })
+                    .collect();
+                let y = Bits::from_indices(n, 0..a);
+                let train = Bits::from_indices(n, 0..n);
+                let grouping = HoldoutGrouping {
+                    primary: &study,
+                    primary_unit: "study",
+                    primary_note: None,
+                    lineages: Some(&lineage),
+                    duplicates: &[],
+                };
+                let target = n as f64 * 0.15;
+                let val_study = u32::from((b as f64 - target).abs() < (a as f64 - target).abs());
+                for seed in 0..5u64 {
+                    let (fit_m, val, info) =
+                        mic_grouped_holdout(&train, &y, Some(&grouping), 0.15, seed).unwrap();
+                    let case = format!("a={a} b={b} seed={seed}");
+                    assert_eq!(info.unit, "study", "{case}");
+                    assert_eq!(
+                        info.fallback.as_deref(),
+                        Some("study_no_two_class_split_kept_groups"),
+                        "{case}"
+                    );
+                    assert_eq!(info.groups, 2, "{case}");
+                    assert_eq!(fit_m.and(&val).count(), 0, "{case}");
+                    assert_eq!(fit_m.count() + val.count(), train.count(), "{case}");
+                    assert!(val.iter_ones().all(|i| study[i] == val_study), "{case}");
+                    assert!(fit_m.iter_ones().all(|i| study[i] != val_study), "{case}");
+                    assert!(fit_m.count() > 0 && val.count() > 0, "{case}");
+                }
+            }
+        }
+    }
+
+    /// The loose step reads the training genomes alone, as in an outer fold
+    /// where the cohort holds genomes outside them. Made up: study 0 holds 10
+    /// resistant genomes, all training, and study 1 holds 30 susceptible
+    /// ones, of which 4 are training. Over the training genomes study 1 (4)
+    /// is nearest 15% of 14; over the cohort it would be study 0. Fit and val
+    /// stay inside the training genomes.
+    #[test]
+    fn the_loose_step_sizes_groups_and_fits_on_the_training_genomes_alone() {
+        let n = 40;
+        let study: Vec<u32> = (0..n).map(|i| u32::from(i >= 10)).collect();
+        let y = Bits::from_indices(n, 0..10);
+        let train = Bits::from_indices(n, (0..10).chain(10..14));
+        for seed in 0..5u64 {
+            let (fit_m, val, groups, strict) =
+                try_grouped_split(&train, &y, &study, "study", 0.15, seed).unwrap();
+            assert!(!strict, "seed {seed}");
+            assert_eq!(groups, 2, "seed {seed}");
+            assert_eq!(
+                val.iter_ones().collect::<Vec<_>>(),
+                (10..14).collect::<Vec<_>>(),
+                "seed {seed}"
+            );
+            assert_eq!(
+                fit_m.iter_ones().collect::<Vec<_>>(),
+                (0..10).collect::<Vec<_>>(),
+                "seed {seed}"
+            );
+            assert_eq!(fit_m.and_not(&train).count(), 0, "seed {seed}");
+        }
+    }
+
+    /// With 8 or more groups and no two-class split, the fold step runs
+    /// before the loose step: val is the grouped fold nearest 15%, which here
+    /// holds 2 groups. Made up: 12 studies of 5 genomes, study 0 resistant
+    /// and the rest susceptible, so no split holds both classes on both
+    /// sides. One study (5) is 4 from the target of 9; two (10) are 1 from it.
+    #[test]
+    fn with_eight_or_more_groups_val_is_the_nearest_fold_not_one_group() {
+        let n = 60;
+        let study: Vec<u32> = (0..n).map(|i| (i / 5) as u32).collect();
+        let y = Bits::from_indices(n, 0..5);
+        let train = Bits::from_indices(n, 0..n);
+        for seed in 0..5u64 {
+            let (fit_m, val, groups, strict) =
+                try_grouped_split(&train, &y, &study, "study", 0.15, seed).unwrap();
+            assert!(!strict, "seed {seed}");
+            assert_eq!(groups, 12, "seed {seed}");
+            let val_groups: BTreeSet<u32> = val.iter_ones().map(|i| study[i]).collect();
+            let fit_groups: BTreeSet<u32> = fit_m.iter_ones().map(|i| study[i]).collect();
+            assert!(val_groups.is_disjoint(&fit_groups), "seed {seed}");
+            assert_eq!(fit_m.count() + val.count(), train.count(), "seed {seed}");
+            assert!(
+                val_groups.len() >= 2,
+                "seed {seed}: val holds {} group(s)",
+                val_groups.len()
+            );
+        }
+    }
+
+    /// A copy pair through a genome outside the mask joins nothing: genome 2
+    /// is outside, so the pairs (0, 2) and (2, 4) leave 0 and 4 apart.
+    #[test]
+    fn a_copy_pair_through_a_genome_outside_the_mask_joins_nothing() {
+        let base: Vec<u32> = (0..6).collect();
+        let mask = Bits::from_indices(6, [0, 1, 3, 4, 5]);
+        let cc = connected_components_on_mask(&mask, &base, &[vec![0, 2], vec![2, 4]]);
+        assert_eq!(cc, vec![0, 1, 2, 3, 4, 5]);
+    }
+
+    /// A genome outside the mask that shares a base group gives that group
+    /// no id: the group's id is its lowest index inside the mask.
+    #[test]
+    fn a_component_id_is_its_lowest_index_inside_the_mask() {
+        let base = vec![0, 0, 0, 1, 1, 1];
+        let mask = Bits::from_indices(6, [1, 2, 4, 5]);
+        let cc = connected_components_on_mask(&mask, &base, &[]);
+        assert_eq!((cc[1], cc[2]), (1, 1));
+        assert_eq!((cc[4], cc[5]), (4, 4));
+    }
+
+    /// Made up: 2 to 7 singleton lineages of alternating class, too few for
+    /// a split with both classes on both sides, so the loose step decides.
+    /// It never returns an empty fit or validation side.
+    #[test]
+    fn the_loose_split_never_leaves_a_side_empty() {
+        for n in 2..=7usize {
+            let groups: Vec<u32> = (0..n as u32).collect();
+            let y = Bits::from_indices(n, (0..n).filter(|i| i % 2 == 0));
+            let train = Bits::from_indices(n, 0..n);
+            let grouping = HoldoutGrouping {
+                primary: &groups,
+                primary_unit: "lineage",
+                primary_note: None,
+                lineages: None,
+                duplicates: &[],
+            };
+            for seed in 0..5u64 {
+                let (fit_m, val, info) =
+                    mic_grouped_holdout(&train, &y, Some(&grouping), 0.15, seed).unwrap();
+                assert_eq!(info.unit, "lineage", "n={n} seed={seed}");
+                assert!(val.count() > 0, "n={n} seed={seed}: empty validation");
+                assert!(fit_m.count() > 0, "n={n} seed={seed}: empty fit");
+            }
+        }
+    }
+
+    /// Fold f draws its grouped holdout with seed + f. Each fold's
+    /// grouped-holdout predictions equal a fit rebuilt on the holdout that
+    /// `mic_grouped_holdout` gives at seed + f; on the holdout of the plain
+    /// seed, some later fold predicts otherwise.
+    #[test]
+    fn each_fold_draws_its_grouped_holdout_with_seed_plus_fold() {
+        let (x, y, mics, groups) = fixture(240);
+        let n = x.cols;
+        let grouping = HoldoutGrouping {
+            primary: &groups,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &[],
+        };
+        let value: Vec<f64> = mics
+            .iter()
+            .map(|m| m.map_or(0.0, |v| v.log2 as f64))
+            .collect();
+        let censor: Vec<Censor> = mics
+            .iter()
+            .map(|m| m.map_or(Censor::Exact, |v| v.censor))
+            .collect();
+        let obj = Objective::Censored {
+            value: &value,
+            censor: &censor,
+        };
+        let cfg = config(42);
+        let roles = lineage_roles(&y, &groups, &cfg);
+        let fit = fit_plan_with_groups(
+            &x,
+            &y,
+            &mics,
+            &roles,
+            5,
+            3,
+            &cfg,
+            &[Arm::GroupedHoldout],
+            Some(&grouping),
+        );
+        let mut plain_seed_differs = false;
+        for f in 0..5 {
+            let in_fold = |i: usize| matches!(roles[i], Role::Test(g) if g == f);
+            let train = Bits::from_indices(n, (0..n).filter(|&i| mics[i].is_some() && !in_fold(i)));
+            let test = Bits::from_indices(n, (0..n).filter(|&i| mics[i].is_some() && in_fold(i)));
+            let params = GbtParams {
+                seed: draw_seed(&cfg).wrapping_add(f as u64),
+                tie: cfg.tie_rule,
+                ..cfg.gbt
+            };
+            let predict = |holdout_seed: u64| {
+                let (fit_m, val, _) =
+                    mic_grouped_holdout(&train, &y, Some(&grouping), 0.15, holdout_seed).unwrap();
+                let cx = training_candidates(&x, &fit_m, 3).0;
+                let feats = screen_regression(&cx, &value, &fit_m, cfg.screened_features);
+                gbt::fit(&cx, &obj, &fit_m, &val, &feats, &params).margin(&cx)
+            };
+            let want = predict(cfg.seed.wrapping_add(f as u64));
+            for i in test.iter_ones() {
+                assert_eq!(fit.grouped_holdout[i], Some(want[i]), "fold {f} genome {i}");
+            }
+            if f > 0 {
+                let plain = predict(cfg.seed);
+                plain_seed_differs |= test.iter_ones().any(|i| plain[i] != want[i]);
+            }
+        }
+        assert!(plain_seed_differs);
+    }
+
+    /// A made-up plan of 1 fold: 200 genomes, the first 60 tested, lineages
+    /// of 5, the reported call alternating, and 6 random features (seed 224).
+    /// Returns it with fold 0's grouped holdout at `config(42)`.
+    fn one_fold_plan() -> (BitMatrix, Bits, Vec<Role>, Vec<u32>, Bits, Bits) {
+        let n = 200;
+        let mut rng = ChaCha8Rng::seed_from_u64(224);
+        let mut x = BitMatrix::with_cols(n);
+        for _ in 0..6 {
+            let row: Vec<usize> = (0..n).filter(|_| rng.random_bool(0.4)).collect();
+            x.push_row(Bits::from_indices(n, row).words());
+        }
+        let y = Bits::from_indices(n, (0..n).filter(|i| i % 2 == 0));
+        let roles: Vec<Role> = (0..n)
+            .map(|i| if i < 60 { Role::Test(0) } else { Role::Train })
+            .collect();
+        let groups: Vec<u32> = (0..n).map(|i| (i / 5) as u32).collect();
+        let grouping = HoldoutGrouping {
+            primary: &groups,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &[],
+        };
+        let train = Bits::from_indices(n, 60..n);
+        let (fit_m, val, _) =
+            mic_grouped_holdout(&train, &y, Some(&grouping), 0.15, config(42).seed).unwrap();
+        (x, y, roles, groups, fit_m, val)
+    }
+
+    fn lineage_grouping(groups: &[u32]) -> HoldoutGrouping<'_> {
+        HoldoutGrouping {
+            primary: groups,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &[],
+        }
+    }
+
+    /// Every validation genome is at most 2^2000, so its NLL is exactly 0 at
+    /// every sigma: the 3 sigmas tie, and the first is kept.
+    #[test]
+    fn aft_keeps_the_first_sigma_on_an_exact_validation_tie() {
+        let (x, y, roles, groups, _, val) = one_fold_plan();
+        let mics: Vec<Option<Mic>> = (0..x.cols)
+            .map(|i| {
+                Some(if val.contains(i) {
+                    mic(2000, Censor::AtMost)
+                } else {
+                    mic((i % 5) as i32 - 2, Censor::Exact)
+                })
+            })
+            .collect();
+        let fit = fit_plan_with_groups(
+            &x,
+            &y,
+            &mics,
+            &roles,
+            1,
+            5,
+            &config(42),
+            &[Arm::Aft],
+            Some(&lineage_grouping(&groups)),
+        );
+        let aft = fit.folds[0].aft.as_ref().unwrap();
+        assert_eq!(aft.val_nll, 0.0);
+        assert_eq!(aft.sigma, AFT_SIGMAS[0]);
+    }
+
+    /// At min_support 3 the censored screen needs 6 comparable fit genomes.
+    /// Made up: 4 fit genomes are exact at 1 to 4 and the other training
+    /// genomes are at most 2^5, so 4 are comparable and the screen falls back.
+    #[test]
+    fn the_censored_screen_needs_twice_min_support_comparable_genomes() {
+        let (x, y, roles, groups, fit_m, _) = one_fold_plan();
+        let mut mics: Vec<Option<Mic>> = (0..x.cols)
+            .map(|i| {
+                Some(if i < 60 {
+                    mic((i % 5) as i32 - 2, Censor::Exact)
+                } else {
+                    mic(5, Censor::AtMost)
+                })
+            })
+            .collect();
+        for (k, i) in fit_m.iter_ones().take(4).enumerate() {
+            mics[i] = Some(mic(k as i32 + 1, Censor::Exact));
+        }
+        let fit = fit_plan_with_groups(
+            &x,
+            &y,
+            &mics,
+            &roles,
+            1,
+            3,
+            &config(42),
+            &[Arm::CensoredScreen],
+            Some(&lineage_grouping(&groups)),
+        );
+        let screen = &fit.folds[0].censored_screen.as_ref().unwrap().screen;
+        assert_eq!(screen.comparable_samples, 4);
+        assert_eq!(
+            screen.fallback.as_deref(),
+            Some("low_comparable_support_4_below_6_fallback_raw")
+        );
+    }
+
+    /// The grouped-holdout arm stops early on its validation genomes. Made up:
+    /// MICs follow feature 0 on fit; validation genomes follow it or run
+    /// against it, and the 2 runs keep different numbers of trees.
+    #[test]
+    fn the_grouped_holdout_arm_stops_early_on_validation_genomes() {
+        let (x, y, roles, groups, _, val) = one_fold_plan();
+        let follows = |i: usize| crate::bits::get(x.row(0), i);
+        let run = |against: bool| {
+            let mics: Vec<Option<Mic>> = (0..x.cols)
+                .map(|i| {
+                    let up = follows(i) != (against && val.contains(i));
+                    Some(mic(if up { 2 } else { -1 }, Censor::Exact))
+                })
+                .collect();
+            let fit = fit_plan_with_groups(
+                &x,
+                &y,
+                &mics,
+                &roles,
+                1,
+                5,
+                &config(42),
+                &[Arm::GroupedHoldout],
+                Some(&lineage_grouping(&groups)),
+            );
+            fit.folds[0].grouped_holdout.as_ref().unwrap().trees
+        };
+        let (with, against) = (run(false), run(true));
+        assert!(with > against, "trees {with} and {against}");
+    }
+
     #[test]
     fn grouped_arms_split_before_screening_and_keep_released_and_ordered_bit_identical() {
         let (x, y, mics, groups) = fixture(240);
@@ -2769,5 +3156,307 @@ mod tests {
         );
         assert!(val_mut_fit.aft_amr[0].unwrap() > val_mut_fit.aft_amr[1].unwrap());
         assert!(val_mut_fit.linear_aft_amr[0].unwrap() > val_mut_fit.linear_aft_amr[1].unwrap());
+    }
+
+    /// A made-up residual-arm plan of 5 folds: 240 genomes; AMR row 0 moves
+    /// the MIC by +2 and K31 row 0 by +3, apart from AMR; AMR row 1 and K31
+    /// rows 1 to 15 are noise (seed 202). Lineages are i % 40. At colsample
+    /// 0.5 the residual fit's seed picks the K31 rows each tree may use.
+    struct ResidualPlan {
+        amr_x: BitMatrix,
+        k31_x: BitMatrix,
+        y: Bits,
+        mics: Vec<Option<Mic>>,
+        groups: Vec<u32>,
+        roles: Vec<Role>,
+        cfg: EvalConfig,
+    }
+
+    fn residual_plan() -> ResidualPlan {
+        let n = 240;
+        let mut rng = ChaCha8Rng::seed_from_u64(202);
+        let a0: Vec<bool> = (0..n).map(|_| rng.random_bool(0.45)).collect();
+        let a_noise: Vec<bool> = (0..n).map(|_| rng.random_bool(0.4)).collect();
+        let k0: Vec<bool> = (0..n).map(|_| rng.random_bool(0.45)).collect();
+        let mut amr_x = BitMatrix::with_cols(n);
+        for r in [&a0, &a_noise] {
+            amr_x.push_row(Bits::from_indices(n, (0..n).filter(|&i| r[i])).words());
+        }
+        let mut k31_x = BitMatrix::with_cols(n);
+        k31_x.push_row(Bits::from_indices(n, (0..n).filter(|&i| k0[i])).words());
+        for _ in 0..15 {
+            let bits: Vec<usize> = (0..n).filter(|_| rng.random_bool(0.4)).collect();
+            k31_x.push_row(Bits::from_indices(n, bits).words());
+        }
+        let mics: Vec<Option<Mic>> = (0..n)
+            .map(|i| {
+                let v = -2 + 2 * a0[i] as i32 + 3 * k0[i] as i32;
+                Some(if v <= -2 && i % 5 == 0 {
+                    mic(-2, Censor::AtMost)
+                } else if v >= 3 && i % 5 == 1 {
+                    mic(2, Censor::Above)
+                } else {
+                    mic(v, Censor::Exact)
+                })
+            })
+            .collect();
+        let y = Bits::from_indices(n, (0..n).filter(|&i| step(mics[i].unwrap()) > 0));
+        let groups: Vec<u32> = (0..n).map(|i| (i % 40) as u32).collect();
+        let cfg = EvalConfig {
+            seed: 42,
+            gbt: GbtParams {
+                rounds: 100,
+                max_depth: 2,
+                colsample: 0.5,
+                patience: 20,
+                ..Default::default()
+            },
+            screened_features: 12,
+            ..Default::default()
+        };
+        let roles = lineage_roles(&y, &groups, &cfg);
+        ResidualPlan {
+            amr_x,
+            k31_x,
+            y,
+            mics,
+            groups,
+            roles,
+            cfg,
+        }
+    }
+
+    impl ResidualPlan {
+        fn grouping(&self) -> HoldoutGrouping<'_> {
+            HoldoutGrouping {
+                primary: &self.groups,
+                primary_unit: "lineage",
+                primary_note: None,
+                lineages: None,
+                duplicates: &[],
+            }
+        }
+
+        fn fit(&self, arms: &[Arm], mics: &[Option<Mic>]) -> PlanFit {
+            fit_plan_with_programs(
+                &self.k31_x,
+                &self.y,
+                mics,
+                &self.roles,
+                5,
+                3,
+                &self.cfg,
+                arms,
+                Some(&self.grouping()),
+                Some(&self.amr_x),
+            )
+        }
+
+        fn test_genomes(&self, f: usize) -> Vec<usize> {
+            (0..self.roles.len())
+                .filter(|&i| self.roles[i] == Role::Test(f))
+                .collect()
+        }
+
+        /// Fold `f`'s residual predictions, rebuilt from the arm's steps at
+        /// the sigma the fold chose: stage 1 on the screened AMR rows, the
+        /// K31 screen against its margin on the fit genomes (and on the
+        /// validation genomes too if `screen_val_too`), then the residual
+        /// fit at `resid_seed`, early-stopping on the validation genomes.
+        fn rebuild_residual(
+            &self,
+            fit: &PlanFit,
+            f: usize,
+            resid_seed: u64,
+            screen_val_too: bool,
+        ) -> Vec<f64> {
+            let n = self.roles.len();
+            let value: Vec<f64> = self.mics.iter().map(|m| m.unwrap().log2 as f64).collect();
+            let censor: Vec<Censor> = self.mics.iter().map(|m| m.unwrap().censor).collect();
+            let train = Bits::from_indices(n, (0..n).filter(|&i| self.roles[i] != Role::Test(f)));
+            let (fit_m, val, _) = mic_grouped_holdout(
+                &train,
+                &self.y,
+                Some(&self.grouping()),
+                0.15,
+                self.cfg.seed.wrapping_add(f as u64),
+            )
+            .unwrap();
+            let p = GbtParams {
+                seed: draw_seed(&self.cfg).wrapping_add(f as u64),
+                tie: self.cfg.tie_rule,
+                ..self.cfg.gbt
+            };
+            let sigma = fit.folds[f].amr_plus_k31_resid.as_ref().unwrap().sigma;
+            let obj = Objective::AftInterval {
+                value: &value,
+                censor: &censor,
+                sigma,
+            };
+            let amr_cx = training_candidates(&self.amr_x, &fit_m, 3).0;
+            let amr_feats = screen_mic_censored(
+                &amr_cx,
+                &value,
+                &censor,
+                &fit_m,
+                self.cfg.screened_features,
+                6,
+            )
+            .0;
+            let base_margin = gbt::fit(&amr_cx, &obj, &fit_m, &val, &amr_feats, &p).margin(&amr_cx);
+            let k31_cx = training_candidates(&self.k31_x, &fit_m, 3).0;
+            let screened_on = if screen_val_too {
+                fit_m.or(&val)
+            } else {
+                fit_m.clone()
+            };
+            let k31_feats = gbt::screen_aft_residuals(
+                &k31_cx,
+                &value,
+                &censor,
+                &base_margin,
+                sigma,
+                &screened_on,
+                p.lambda,
+                p.min_child_weight,
+                self.cfg.screened_features,
+            );
+            let resid_p = GbtParams {
+                seed: resid_seed,
+                ..p
+            };
+            gbt::fit_with_init_margin(
+                &k31_cx,
+                &obj,
+                &fit_m,
+                &val,
+                &k31_feats,
+                &resid_p,
+                &base_margin,
+            )
+            .margin_from(&k31_cx, &base_margin)
+        }
+    }
+
+    /// A fold that keeps residual trees writes the residual predictions, not
+    /// stage 1's: in every fold some test genome's `amr-plus-k31-resid`
+    /// differs from its `aft-amr`.
+    #[test]
+    fn the_residual_arm_writes_its_own_predictions() {
+        let plan = residual_plan();
+        let fit = plan.fit(&[Arm::AftAmr, Arm::AmrPlusK31Resid], &plan.mics);
+        for f in 0..5 {
+            let res = fit.folds[f].amr_plus_k31_resid.as_ref().unwrap();
+            assert!(res.residual_trees > 0, "fold {f}");
+            assert!(
+                plan.test_genomes(f)
+                    .iter()
+                    .any(|&i| fit.amr_plus_k31_resid[i] != fit.aft_amr[i]),
+                "fold {f}"
+            );
+        }
+    }
+
+    /// Test MICs reach no choice of the residual fit: with fold 0's test
+    /// MICs set against the K31 signal, fold 0 keeps the same residual trees
+    /// and writes the same predictions, bit for bit.
+    #[test]
+    fn test_mics_leave_the_residual_fit_as_it_was() {
+        let plan = residual_plan();
+        let arms = [Arm::AftAmr, Arm::AmrPlusK31Resid];
+        let base = plan.fit(&arms, &plan.mics);
+        let mut moved = plan.mics.clone();
+        for i in plan.test_genomes(0) {
+            let carrier = crate::bits::get(plan.k31_x.row(0), i);
+            moved[i] = Some(if carrier {
+                mic(-2, Censor::AtMost)
+            } else {
+                mic(2, Censor::Above)
+            });
+        }
+        let other = plan.fit(&arms, &moved);
+        let trees = |fit: &PlanFit| {
+            fit.folds[0]
+                .amr_plus_k31_resid
+                .as_ref()
+                .unwrap()
+                .residual_trees
+        };
+        assert!(trees(&base) > 0);
+        assert_eq!(trees(&other), trees(&base));
+        for i in plan.test_genomes(0) {
+            assert_eq!(
+                other.amr_plus_k31_resid[i].map(f64::to_bits),
+                base.amr_plus_k31_resid[i].map(f64::to_bits),
+                "genome {i}"
+            );
+        }
+    }
+
+    /// The residual fit draws with its own seed, the fold's seed plus
+    /// 1,000,003: each fold's predictions equal a rebuild at that seed, and
+    /// a rebuild at the stage-1 seed gives others in some fold.
+    #[test]
+    fn the_residual_fit_draws_with_its_own_seed() {
+        let plan = residual_plan();
+        let fit = plan.fit(&[Arm::AftAmr, Arm::AmrPlusK31Resid], &plan.mics);
+        let mut stage_1_seed_differs = false;
+        for f in 0..5 {
+            let seed = draw_seed(&plan.cfg).wrapping_add(f as u64);
+            let own = plan.rebuild_residual(&fit, f, seed.wrapping_add(1_000_003), false);
+            let shared = plan.rebuild_residual(&fit, f, seed, false);
+            for i in plan.test_genomes(f) {
+                assert_eq!(
+                    fit.amr_plus_k31_resid[i],
+                    Some(own[i]),
+                    "fold {f} genome {i}"
+                );
+                stage_1_seed_differs |= shared[i] != own[i];
+            }
+        }
+        assert!(stage_1_seed_differs);
+    }
+
+    /// The K31 screen reads the fit genomes alone: each fold's predictions
+    /// equal a rebuild that screens on the fit genomes, and a rebuild that
+    /// also screens on the validation genomes gives others in some fold.
+    #[test]
+    fn the_residual_screen_reads_fit_genomes_alone() {
+        let plan = residual_plan();
+        let fit = plan.fit(&[Arm::AftAmr, Arm::AmrPlusK31Resid], &plan.mics);
+        let mut val_screen_differs = false;
+        for f in 0..5 {
+            let seed = draw_seed(&plan.cfg)
+                .wrapping_add(f as u64)
+                .wrapping_add(1_000_003);
+            let fit_only = plan.rebuild_residual(&fit, f, seed, false);
+            let with_val = plan.rebuild_residual(&fit, f, seed, true);
+            for i in plan.test_genomes(f) {
+                assert_eq!(
+                    fit.amr_plus_k31_resid[i],
+                    Some(fit_only[i]),
+                    "fold {f} genome {i}"
+                );
+                val_screen_differs |= with_val[i] != fit_only[i];
+            }
+        }
+        assert!(val_screen_differs);
+    }
+
+    /// `linear-aft-amr` alone, with as many AMR candidates as the screen
+    /// keeps (2), fits on every candidate in every fold; no screen is made.
+    #[test]
+    fn the_linear_arm_alone_fits_every_candidate_when_they_fit_the_screen() {
+        let mut plan = residual_plan();
+        plan.cfg.screened_features = 2;
+        let fit = plan.fit(&[Arm::LinearAftAmr], &plan.mics);
+        assert_eq!(fit.linear_aft_amr_unavailable, None);
+        for (f, fold) in fit.folds.iter().enumerate() {
+            assert_eq!(
+                fold.linear_aft_amr.as_ref().unwrap().candidates,
+                2,
+                "fold {f}"
+            );
+        }
     }
 }
