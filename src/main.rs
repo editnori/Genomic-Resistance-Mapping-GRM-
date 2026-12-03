@@ -803,9 +803,12 @@ enum Command {
         #[arg(long, default_value_t = 8640)]
         port: u16,
     },
-    /// Count canonical k-mers (`k = 5..=64`), inspect, convert, archive,
-    /// expand, and preflight verified k-mer tables (`.grk`, `.ktab`,
-    /// `.prof.bin`, `.spss`, and `.kset` v1).
+    /// Count canonical k-mers (`k = 5..=64`) and archive, expand, preflight,
+    /// inspect, convert (`convert-v1`), combine (`op`), export
+    /// (`matrix-export`), build core panels (`build-core-panel`), and extract
+    /// dosage (`dosage`) on verified k-mer tables (`.grk`, `.ktab`,
+    /// `.prof.bin`, `.spss`) and legacy `.kset` v1 inputs (`.kset` v1 carries
+    /// no digest and passes unchecked in `op` and `matrix-export`).
     Kcount(grm::kcount::KcountArgs),
 }
 

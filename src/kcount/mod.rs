@@ -1,6 +1,7 @@
 //! Pure-Rust k-mer counting engine, key primitives, verified binary formats,
-//! 2-bit SPSS simplitig archives, and rolling-hash preflight estimation
-//! (`grm kcount`).
+//! 2-bit SPSS simplitig archives, rolling-hash preflight estimation, streaming
+//! set algebra, matrix export capped at 4,096 tables, and modality-verified
+//! core-panel dosage extraction (`grm kcount`).
 //!
 //! Submodules:
 //! - [`key`]: dual-width canonical k-mer spaces (`u64` for `k = 5..=32`,
@@ -19,21 +20,36 @@
 //! - [`preflight`]: single-pass 2-bit rolling canonical k-mer hash feeding a
 //!   16 KiB HyperLogLog (`p = 14`) and a 65,536-entry adaptive prefix-sample
 //!   frequency sketch.
+//! - [`ops`]: streaming bucket-by-bucket set algebra (`union`, `intersect`,
+//!   `diff`, `symdiff`) and `matrix-export` capped at 4,096 tables (`pa`,
+//!   `counts`, `dosage`, `sparse`, `dense`).
+//! - [`dosage`]: modality-verified core-panel depth normalization (`D_core`),
+//!   target/plasmid dosage extraction, and training-fold core-panel
+//!   construction.
 
+pub mod dosage;
 pub mod format;
 pub mod key;
+pub mod ops;
 pub mod preflight;
 pub mod spss;
 pub mod superkmer;
 
 use crate::confine;
 use crate::fnv::Fnv;
+use crate::kcount::dosage::{
+    CorePanel, CorePanelBuildConfig, DosageConfig, InputType, TargetPanel,
+    build_training_fold_core_panel, extract_sample_dosage, load_qc_metrics,
+};
 use crate::kcount::format::{
     AnyTableReader, DEFAULT_SAMPLE_NAME, InputModality, MAGIC_PROF1, MAX_COUNT, TableFormat,
     convert_to_gr, convert_to_ktab, convert_to_v1, detect_format, hex_bytes, read_grk_header,
     read_ktab_header, read_profile_header, read_profiles_verified,
 };
 use crate::kcount::key::{KmerKey, MAX_K, MAX_K_U64, MIN_K};
+use crate::kcount::ops::{
+    MatrixExportConfig, MatrixLayout, MatrixMode, SetOp, SetOpConfig, export_matrix, run_set_op,
+};
 use crate::kcount::preflight::{PreflightOptions, preflight_inputs_with_options};
 use crate::kcount::spss::{
     MAGIC_SPSS1, archive_auto, expand_to_gr, expand_to_kset_v1, expand_to_ktab,
@@ -41,6 +57,7 @@ use crate::kcount::spss::{
 };
 use crate::kcount::superkmer::{CountConfig, InputTypeChoice, count_inputs};
 use crate::kset::{BUCKETS, KsetReader};
+use crate::matrix::{REVIEWED_COLUMNS, ensure_reviewed};
 use anyhow::{Context, Result, bail, ensure};
 use clap::builder::RangedU64ValueParser;
 use clap::{Args, Subcommand, ValueEnum};
@@ -268,6 +285,284 @@ pub enum KcountCommand {
         #[arg(long, value_enum)]
         modality: Option<InputModalityArg>,
     },
+    /// Streaming bucket-by-bucket set algebra (`union`, `intersect`, `diff`,
+    /// `symdiff`) across 2 to 4,096 `.kset` v1, `.grk`, or `.ktab` tables.
+    /// `.kset` v1 inputs carry no digest and pass unchecked.
+    Op {
+        #[command(subcommand)]
+        action: OpCommand,
+    },
+    /// Stream a sparse or dense feature matrix (`pa`, `counts`, or `dosage`)
+    /// capped at 4,096 tables (1 to 4,096 inputs), defaulting column names to
+    /// `"s000001"`.. `.kset` v1 inputs carry no digest and pass unchecked.
+    MatrixExport {
+        /// One to 4,096 input tables (`.kset` v1, `.grk`, or `.ktab`; `--mode
+        /// dosage` requires verified counted `.ktab` tables matching the core
+        /// panel modality).
+        #[arg(long, required = true)]
+        input: Vec<PathBuf>,
+        /// Output directory receiving `features.tsv`, `matrix.tsv`,
+        /// `missing_mask.tsv`, and `manifest.json`.
+        #[arg(long)]
+        out_dir: PathBuf,
+        /// Feature value encoding (`pa`, `counts`, or `dosage`).
+        #[arg(long, value_enum, default_value_t = MatrixModeArg::Pa)]
+        mode: MatrixModeArg,
+        /// Matrix output layout (`sparse` or `dense`).
+        #[arg(long, alias = "format", value_enum, default_value_t = MatrixLayoutArg::Sparse)]
+        layout: MatrixLayoutArg,
+        /// Minimum number of samples carrying a k-mer (`>= 1`).
+        #[arg(long, default_value_t = 1)]
+        min_support: usize,
+        /// Optional maximum number of samples carrying a k-mer.
+        #[arg(long)]
+        max_support: Option<usize>,
+        /// Optional minimum sample prevalence fraction in `[0.0, 1.0]`.
+        #[arg(long)]
+        min_prevalence: Option<f64>,
+        /// Optional maximum sample prevalence fraction in `[0.0, 1.0]`.
+        #[arg(long)]
+        max_prevalence: Option<f64>,
+        /// Optional explicit sample column names (one per input, comma- or
+        /// flag-separated; defaults to `"s000001"`, `"s000002"`, ... so input
+        /// file names are never copied into outputs).
+        #[arg(long, value_delimiter = ',')]
+        sample_names: Vec<String>,
+        /// Core k-mer panel JSON with canonical `panel_sha256` (required for
+        /// `--mode dosage`).
+        #[arg(long)]
+        core_panel: Option<PathBuf>,
+        /// Optional input modality assertion (`reads` or `assembly`) checked
+        /// alongside each table's stored `.ktab` header modality.
+        #[arg(long, value_enum)]
+        input_type: Option<DosageInputTypeArg>,
+        /// Optional fold identifier verified against `panel.fold_id`.
+        #[arg(long)]
+        expected_fold_id: Option<String>,
+        /// Minimum count required for a core k-mer to count as detected in
+        /// `--mode dosage`.
+        #[arg(long, default_value_t = 1)]
+        min_count: u32,
+        /// Minimum median core depth `D_core` required in `--mode dosage`.
+        #[arg(long, default_value_t = 10.0)]
+        min_core_depth: f64,
+        /// Minimum fraction of core k-mers detected in `--mode dosage`.
+        #[arg(long, default_value_t = 0.80)]
+        min_core_breadth: f64,
+    },
+    /// Build a single-copy core k-mer panel JSON with canonical `panel_sha256`
+    /// from 1 to 4,096 training-fold tables (caller must exclude held-out test
+    /// genomes). `--input-type reads` requires counted `.ktab` tables and
+    /// computes baseline depth over solid k-mers (`count >= 2`).
+    BuildCorePanel {
+        /// One to 4,096 training-fold tables (counted `.ktab` for `reads`;
+        /// `.ktab` or `.grk` for `assembly`).
+        #[arg(long, required = true)]
+        input: Vec<PathBuf>,
+        /// K-mer length (`5..=64`), validated against every input table.
+        #[arg(
+            long,
+            value_parser = RangedU64ValueParser::<usize>::new().range(MIN_K as u64..=MAX_K as u64)
+        )]
+        k: usize,
+        /// Input modality (`reads` or `assembly`), validated against every
+        /// input table header.
+        #[arg(long, value_enum)]
+        input_type: DosageInputTypeArg,
+        /// Minimum fraction of training tables carrying a k-mer (`(0, 1]`).
+        #[arg(long, default_value_t = 0.95)]
+        min_prevalence: f64,
+        /// Maximum ratio of a k-mer's count to its training table's median
+        /// depth (`>= 1.0`); k-mers exceeding this in any training table are
+        /// excluded.
+        #[arg(long, default_value_t = 1.5)]
+        max_copy_factor: f64,
+        /// Maximum number of core k-mers to retain in the panel.
+        #[arg(long, default_value_t = 10_000)]
+        max_kmers: usize,
+        /// Optional fold identifier recorded in the panel metadata.
+        #[arg(long)]
+        fold_id: Option<String>,
+        /// Optional output core panel JSON path (prints to stdout when
+        /// omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Modality-verified `D_core` depth normalization and target/plasmid
+    /// dosage extraction from a verified counted `.ktab` table.
+    Dosage {
+        /// Counted `.ktab` (`GRMKTB1\0`) file for the sample.
+        #[arg(long)]
+        table: PathBuf,
+        /// Single-copy core k-mer panel JSON with mandatory `panel_sha256`.
+        #[arg(long)]
+        core_panel: PathBuf,
+        /// Sample label written into the JSON report (defaults to `"sample"`
+        /// so input file paths are never copied into outputs).
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional input modality assertion (`reads` or `assembly`); when
+        /// set, both this flag and the `.ktab` header's stored modality must
+        /// match `panel.input_type`.
+        #[arg(long, value_enum)]
+        input_type: Option<DosageInputTypeArg>,
+        /// Optional fold identifier verified against `panel.fold_id`.
+        #[arg(long)]
+        expected_fold_id: Option<String>,
+        /// Optional target/plasmid k-mer panel JSON.
+        #[arg(long)]
+        targets: Option<PathBuf>,
+        /// Optional QC JSON: a bare object of QC fields, or a wrapper
+        /// `{"qc": {...}}`. Accepted QC keys: `total_reads`, `total_bases`,
+        /// `valid_bases`, `masked_bases`, `gc_fraction`,
+        /// `usable_read_len_median`, `usable_read_len_mean`,
+        /// `usable_read_len_p10`, `usable_read_len_p90`, `n50`,
+        /// `singleton_fraction`, and the ignored `is_fastq` and
+        /// `min_qual_applied`. A wrapper may also carry the ignored top-level
+        /// keys `sample`, `k`, `key_width_bits`, `modality`, `min_count`,
+        /// `max_count`, `distinct_retained`, `max_count_retained`,
+        /// `saturated_counts`, `presence_only`, `spilled_to_disk`,
+        /// `partitions`, `minimizer_len`, `fnv64`, `keys_sha256`,
+        /// `counts_sha256`, `sketch_hex`, and `histogram`; a count-summary
+        /// file with extra keys is refused. A `null` value in one of the 11 QC
+        /// fields is refused, a missing field is allowed, and a key written
+        /// twice in one object is refused. When omitted, every QC field
+        /// serializes as JSON `null`.
+        #[arg(long)]
+        qc_json: Option<PathBuf>,
+        /// Minimum count required for a k-mer to count as detected.
+        #[arg(long, default_value_t = 1)]
+        min_count: u32,
+        /// Minimum median core depth `D_core` required for valid dosage calls.
+        #[arg(long, default_value_t = 10.0)]
+        min_core_depth: f64,
+        /// Minimum fraction of core k-mers detected for valid dosage calls.
+        #[arg(long, default_value_t = 0.80)]
+        min_core_breadth: f64,
+        /// Optional JSON output path (prints to stdout when omitted).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum OpCommand {
+    /// Union of 2 to 4,096 tables (summing counts with checked `u64`
+    /// arithmetic; capped at `2^32 - 1` only under `--allow-saturation`).
+    Union {
+        #[arg(long, required = true)]
+        input: Vec<PathBuf>,
+        /// Output table path (`.ktab`, or `.grk` with `--presence-only`).
+        #[arg(long)]
+        out: PathBuf,
+        /// Sample name written into the output header (defaults to `"sample"`).
+        #[arg(long)]
+        name: Option<String>,
+        /// Write presence-only `.grk` output instead of counted `.ktab`.
+        #[arg(long)]
+        presence_only: bool,
+        /// Clamp summed counts exceeding `2^32 - 1` to `2^32 - 1` and record
+        /// saturation in the `.ktab` header and JSON summary instead of
+        /// failing.
+        #[arg(long)]
+        allow_saturation: bool,
+    },
+    /// Intersection of 2 to 4,096 tables (minimum count across inputs).
+    Intersect {
+        #[arg(long, required = true)]
+        input: Vec<PathBuf>,
+        /// Output table path (`.ktab`, or `.grk` with `--presence-only`).
+        #[arg(long)]
+        out: PathBuf,
+        /// Sample name written into the output header (defaults to `"sample"`).
+        #[arg(long)]
+        name: Option<String>,
+        /// Write presence-only `.grk` output instead of counted `.ktab`.
+        #[arg(long)]
+        presence_only: bool,
+    },
+    /// Set difference: keys in input 0 absent from all subsequent inputs.
+    Diff {
+        #[arg(long, required = true)]
+        input: Vec<PathBuf>,
+        /// Output table path (`.ktab`, or `.grk` with `--presence-only`).
+        #[arg(long)]
+        out: PathBuf,
+        /// Sample name written into the output header (defaults to `"sample"`).
+        #[arg(long)]
+        name: Option<String>,
+        /// Write presence-only `.grk` output instead of counted `.ktab`.
+        #[arg(long)]
+        presence_only: bool,
+    },
+    /// Symmetric difference: keys present in an odd number of inputs (counts
+    /// summed with checked `u64` arithmetic; capped at `2^32 - 1` only under
+    /// `--allow-saturation`).
+    Symdiff {
+        #[arg(long, required = true)]
+        input: Vec<PathBuf>,
+        /// Output table path (`.ktab`, or `.grk` with `--presence-only`).
+        #[arg(long)]
+        out: PathBuf,
+        /// Sample name written into the output header (defaults to `"sample"`).
+        #[arg(long)]
+        name: Option<String>,
+        /// Write presence-only `.grk` output instead of counted `.ktab`.
+        #[arg(long)]
+        presence_only: bool,
+        /// Clamp summed counts exceeding `2^32 - 1` to `2^32 - 1` and record
+        /// saturation in the `.ktab` header and JSON summary instead of
+        /// failing.
+        #[arg(long)]
+        allow_saturation: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum MatrixModeArg {
+    Pa,
+    Counts,
+    Dosage,
+}
+
+impl From<MatrixModeArg> for MatrixMode {
+    fn from(v: MatrixModeArg) -> Self {
+        match v {
+            MatrixModeArg::Pa => MatrixMode::Pa,
+            MatrixModeArg::Counts => MatrixMode::Counts,
+            MatrixModeArg::Dosage => MatrixMode::Dosage,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum DosageInputTypeArg {
+    Reads,
+    Assembly,
+}
+
+impl From<DosageInputTypeArg> for InputType {
+    fn from(v: DosageInputTypeArg) -> Self {
+        match v {
+            DosageInputTypeArg::Reads => InputType::Reads,
+            DosageInputTypeArg::Assembly => InputType::Assembly,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum MatrixLayoutArg {
+    Sparse,
+    Dense,
+}
+
+impl From<MatrixLayoutArg> for MatrixLayout {
+    fn from(v: MatrixLayoutArg) -> Self {
+        match v {
+            MatrixLayoutArg::Sparse => MatrixLayout::Sparse,
+            MatrixLayoutArg::Dense => MatrixLayout::Dense,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -631,6 +926,162 @@ pub fn run_cli(args: KcountArgs) -> Result<()> {
             };
             println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
+        }
+        KcountCommand::Op { action } => {
+            let (op, input, out, name, presence_only, allow_saturation) = match action {
+                OpCommand::Union {
+                    input,
+                    out,
+                    name,
+                    presence_only,
+                    allow_saturation,
+                } => (
+                    SetOp::Union,
+                    input,
+                    out,
+                    name,
+                    presence_only,
+                    allow_saturation,
+                ),
+                OpCommand::Intersect {
+                    input,
+                    out,
+                    name,
+                    presence_only,
+                } => (SetOp::Intersect, input, out, name, presence_only, false),
+                OpCommand::Diff {
+                    input,
+                    out,
+                    name,
+                    presence_only,
+                } => (SetOp::Diff, input, out, name, presence_only, false),
+                OpCommand::Symdiff {
+                    input,
+                    out,
+                    name,
+                    presence_only,
+                    allow_saturation,
+                } => (
+                    SetOp::SymDiff,
+                    input,
+                    out,
+                    name,
+                    presence_only,
+                    allow_saturation,
+                ),
+            };
+            let cfg = SetOpConfig {
+                sample_name: name.unwrap_or_else(|| DEFAULT_SAMPLE_NAME.to_string()),
+                presence_only_out: presence_only,
+                allow_saturation,
+            };
+            let summary = run_set_op(op, &input, &out, &cfg)?;
+            println!("{}", serde_json::to_string_pretty(&summary)?);
+            Ok(())
+        }
+        KcountCommand::MatrixExport {
+            input,
+            out_dir,
+            mode,
+            layout,
+            min_support,
+            max_support,
+            min_prevalence,
+            max_prevalence,
+            sample_names,
+            core_panel,
+            input_type,
+            expected_fold_id,
+            min_count,
+            min_core_depth,
+            min_core_breadth,
+        } => {
+            ensure!(!input.is_empty(), "matrix-export requires at least 1 input");
+            ensure_reviewed(input.len(), REVIEWED_COLUMNS)?;
+            let names = if sample_names.is_empty() {
+                None
+            } else {
+                Some(sample_names)
+            };
+            let panel = match &core_panel {
+                Some(p) => Some(CorePanel::load(p)?),
+                None => None,
+            };
+            let cfg = MatrixExportConfig {
+                mode: mode.into(),
+                layout: layout.into(),
+                min_support,
+                max_support,
+                min_prevalence,
+                max_prevalence,
+                sample_names: names,
+                core_panel: panel,
+                dosage: DosageConfig {
+                    sample_name: DEFAULT_SAMPLE_NAME.to_string(),
+                    expected_input_type: input_type.map(InputType::from),
+                    expected_fold_id,
+                    min_count,
+                    min_core_depth,
+                    min_core_breadth,
+                },
+            };
+            let manifest = export_matrix(&input, &out_dir, &cfg)?;
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+            Ok(())
+        }
+        KcountCommand::BuildCorePanel {
+            input,
+            k,
+            input_type,
+            min_prevalence,
+            max_copy_factor,
+            max_kmers,
+            fold_id,
+            out,
+        } => {
+            let cfg = CorePanelBuildConfig {
+                k,
+                input_type: input_type.into(),
+                min_prevalence,
+                max_copy_factor,
+                max_kmers,
+                fold_id,
+            };
+            let panel = build_training_fold_core_panel(&input, &cfg)?;
+            emit_json(&panel, out.as_deref())
+        }
+        KcountCommand::Dosage {
+            table,
+            core_panel,
+            name,
+            input_type,
+            expected_fold_id,
+            targets,
+            qc_json,
+            min_count,
+            min_core_depth,
+            min_core_breadth,
+            out,
+        } => {
+            let panel = CorePanel::load(&core_panel)?;
+            let tp = match &targets {
+                Some(p) => Some(TargetPanel::load(p)?),
+                None => None,
+            };
+            let qc = match &qc_json {
+                Some(p) => Some(load_qc_metrics(p)?),
+                None => None,
+            };
+            let cfg = DosageConfig {
+                sample_name: name.unwrap_or_else(|| DEFAULT_SAMPLE_NAME.to_string()),
+                expected_input_type: input_type.map(InputType::from),
+                expected_fold_id,
+                min_count,
+                min_core_depth,
+                min_core_breadth,
+            };
+            let report = extract_sample_dosage(&table, &panel, tp.as_ref(), qc.as_ref(), &cfg)?;
+            emit_json(&report, out.as_deref())
         }
     }
 }
