@@ -10,7 +10,8 @@ use flate2::write::GzEncoder;
 use grm::dna::KmerSpace;
 use grm::kcount::format::{
     DEFAULT_SAMPLE_NAME, GrKsetReader, InputModality, KtabReader, KtabWriteMeta,
-    encode_bucket_counts, encode_bucket_keys, write_gr_kset, write_ktab, write_ktab_from_buckets,
+    encode_bucket_counts, encode_bucket_keys, read_profiles_verified, write_gr_kset, write_ktab,
+    write_ktab_from_buckets,
 };
 use grm::kcount::key::{KmerKey, KmerSpace64, KmerSpace128};
 use grm::kcount::spss::{
@@ -22,6 +23,7 @@ use grm::kset::{self, BUCKET_BITS, BUCKETS};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use ring::digest::{Context as Sha256Context, SHA256};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::FileExt;
@@ -3922,12 +3924,13 @@ echo "full-disk-rollback-ok"
 // ---------------------------------------------------------------------------
 // 12. Ruling 146 regression test (all inputs are synthetic):
 //     - Small tmpfs sweep for `grm kcount expand` to `.kset` v1 (`k = 21`)
-//       spanning 500, 1,000, and 1,500 synthetic bases across 8 KiB, 12 KiB,
-//       16 KiB, and 24 KiB tmpfs mounts inside `unshare -rm`: every run must
-//       either exit 0 with an intact `.kset` that passes `inspect --verify`
-//       and decodes back to the exact expected k-mer set (with no `.part`
-//       left behind), or exit 1 leaving the tmpfs completely empty (kills K12:
-//       dropping `w.flush()?` in `kset::write_checked`).
+//       running 8 pairs of size and disk inside `unshare -rm` (500 synthetic
+//       bases at 8, 12, 16, and 24 KiB; 1,000 synthetic bases at 12 and
+//       16 KiB; 1,500 synthetic bases at 12 and 16 KiB; not 12 pairs): every
+//       run must either exit 0 with an intact `.kset` that passes
+//       `inspect --verify` and decodes back to the exact expected k-mer set
+//       (with no `.part` left behind), or exit 1 leaving the tmpfs completely
+//       empty (kills K12: dropping `w.flush()?` in `kset::write_checked`).
 // ---------------------------------------------------------------------------
 
 #[cfg(unix)]
@@ -4087,4 +4090,448 @@ echo "kset-small-tmpfs-sweep-ok"
             "expected at least one tmpfs size in sweep to fit and verify full kset readback"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 13. Ruling 151 regression tests (all inputs are synthetic):
+//     - `grm kcount preflight` missing-parent same-file refusal across all 5
+//       shapes with clean directory rollback (no stray `new/` left behind).
+//     - `grm kcount preflight --out new/sub/o.json` creating missing nested
+//       parent directories inside `write_json_atomic`.
+//     - `grm kcount count --keep-record-ids` vs default anonymized labels in
+//       `.prof.bin`.
+//     - `grm kcount count --min-qual 20` vs default `min_qual = 0` filtering
+//       low-quality FASTQ bases in `.ktab`.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_preflight_refuses_missing_parent_same_file_in_five_shapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(151_001);
+    let seq_a = rand_dna(&mut rng, 90);
+    let seq_b = rand_dna(&mut rng, 90);
+    let fa_a = [b">synth_a\n".as_slice(), &seq_a, b"\n"].concat();
+    let fa_b = [b">synth_b\n".as_slice(), &seq_b, b"\n"].concat();
+
+    struct ShapeCase<'a> {
+        label: &'a str,
+        files: &'a [(&'a str, &'a [u8])],
+        input_args: &'a [&'a str],
+        out_arg: &'a str,
+        expect_part_msg: bool,
+        absent_out: Option<&'a str>,
+    }
+
+    let cases = [
+        ShapeCase {
+            label: "shape1_single_missing_parent",
+            files: &[("in.fna", &fa_a)],
+            input_args: &["in.fna"],
+            out_arg: "new/../in.fna",
+            expect_part_msg: false,
+            absent_out: None,
+        },
+        ShapeCase {
+            label: "shape2_nested_missing_parents",
+            files: &[("in.fna", &fa_a)],
+            input_args: &["in.fna"],
+            out_arg: "new/sub/../../in.fna",
+            expect_part_msg: false,
+            absent_out: None,
+        },
+        ShapeCase {
+            label: "shape3_dot_slash_input",
+            files: &[("in.fna", &fa_a)],
+            input_args: &["./in.fna"],
+            out_arg: "new/../in.fna",
+            expect_part_msg: false,
+            absent_out: None,
+        },
+        ShapeCase {
+            label: "shape4_multi_input_second_collides",
+            files: &[("a.fna", &fa_a), ("b.fna", &fa_b)],
+            input_args: &["a.fna", "b.fna"],
+            out_arg: "new/../b.fna",
+            expect_part_msg: false,
+            absent_out: None,
+        },
+        ShapeCase {
+            label: "shape5_part_collision_with_missing_parent",
+            files: &[("o.json.part", &fa_a)],
+            input_args: &["o.json.part"],
+            out_arg: "new/../o.json",
+            expect_part_msg: true,
+            absent_out: Some("o.json"),
+        },
+    ];
+
+    for case in cases {
+        let case_dir = dir.path().join(case.label);
+        fs::create_dir_all(&case_dir).unwrap();
+        for &(name, bytes) in case.files {
+            fs::write(case_dir.join(name), bytes).unwrap();
+        }
+        assert!(
+            !case_dir.join("new").exists(),
+            "{}: new/ must be absent before command",
+            case.label
+        );
+
+        let mut cmd = grm_bin();
+        cmd.current_dir(&case_dir).args(["kcount", "preflight"]);
+        for &inp in case.input_args {
+            cmd.args(["--input", inp]);
+        }
+        cmd.args(["--k", "21", "--out", case.out_arg]);
+
+        let output = cmd.output().unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}: expected exit code 1, stdout={}, stderr={}",
+            case.label,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("refusing to write"),
+            "{}: stderr must contain 'refusing to write', got: {stderr}",
+            case.label
+        );
+        if case.expect_part_msg {
+            assert!(
+                stderr.contains("temporary .part output"),
+                "{}: stderr must contain 'temporary .part output', got: {stderr}",
+                case.label
+            );
+        }
+        for &(name, want_bytes) in case.files {
+            assert_eq!(
+                fs::read(case_dir.join(name)).unwrap(),
+                want_bytes,
+                "{}: input {name} must remain byte-for-byte unchanged",
+                case.label
+            );
+        }
+        assert!(
+            !case_dir.join("new").exists(),
+            "{}: newly created new/ directory must be rolled back",
+            case.label
+        );
+        if let Some(absent) = case.absent_out {
+            assert!(
+                !case_dir.join(absent).exists(),
+                "{}: {absent} must not be created",
+                case.label
+            );
+        }
+    }
+
+    // Verify pre-existing parent directories and pre-existing files used as a
+    // parent component are never removed on rollback or failure.
+    let keep_dir = dir.path().join("preserve_preexisting");
+    let existing_dir = keep_dir.join("existing_dir");
+    fs::create_dir_all(&existing_dir).unwrap();
+    let in_fna = keep_dir.join("in.fna");
+    fs::write(&in_fna, &fa_a).unwrap();
+    let existing_file = keep_dir.join("existing_file");
+    fs::write(&existing_file, b"preexisting-file-bytes").unwrap();
+
+    let out_keep = grm_bin()
+        .current_dir(&keep_dir)
+        .args([
+            "kcount",
+            "preflight",
+            "--input",
+            "in.fna",
+            "--k",
+            "21",
+            "--out",
+            "existing_dir/new/../../in.fna",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_keep.status.code(), Some(1));
+    assert!(existing_dir.is_dir(), "pre-existing directory must remain");
+    assert!(
+        !existing_dir.join("new").exists(),
+        "newly created child directory must be rolled back"
+    );
+    assert_eq!(fs::read(&in_fna).unwrap(), fa_a);
+
+    let out_file_parent = grm_bin()
+        .current_dir(&keep_dir)
+        .args([
+            "kcount",
+            "preflight",
+            "--input",
+            "in.fna",
+            "--k",
+            "21",
+            "--out",
+            "existing_file/o.json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_file_parent.status.code(), Some(1));
+    assert_eq!(
+        fs::read(&existing_file).unwrap(),
+        b"preexisting-file-bytes",
+        "pre-existing file used as parent component must remain untouched"
+    );
+}
+
+#[test]
+fn cli_preflight_creates_missing_nested_parents_and_writes_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(151_003);
+    let seq = rand_dna(&mut rng, 120);
+    let fa_bytes = [b">synth_nested\n".as_slice(), &seq, b"\n"].concat();
+    let in_path = dir.path().join("in.fna");
+    fs::write(&in_path, &fa_bytes).unwrap();
+
+    let space = KmerSpace::new(21);
+    let (expected_vals, _) = kset::count_file(&in_path, &space, 1).unwrap();
+    let expected_f0 = expected_vals.len() as u64;
+    assert!(expected_f0 > 0);
+
+    assert!(!dir.path().join("new").exists());
+    let output = grm_bin()
+        .current_dir(dir.path())
+        .args([
+            "kcount",
+            "preflight",
+            "--input",
+            "in.fna",
+            "--k",
+            "21",
+            "--out",
+            "new/sub/o.json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "preflight --out new/sub/o.json failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let out_file = dir.path().join("new/sub/o.json");
+    let part_file = dir.path().join("new/sub/o.json.part");
+    assert!(out_file.is_file(), "new/sub/o.json must be created");
+    assert!(!part_file.exists(), "new/sub/o.json.part must not remain");
+    assert_eq!(fs::read(&in_path).unwrap(), fa_bytes);
+
+    let report: serde_json::Value = serde_json::from_slice(&fs::read(&out_file).unwrap()).unwrap();
+    assert_eq!(report["k"].as_u64(), Some(21));
+    assert_eq!(report["sample"].as_str(), Some(DEFAULT_SAMPLE_NAME));
+    assert_eq!(report["f0_est"].as_u64(), Some(expected_f0));
+    assert_eq!(
+        report["total_kmer_occurrences"].as_u64(),
+        Some((seq.len() - 21 + 1) as u64)
+    );
+}
+
+#[test]
+fn cli_count_keep_record_ids_writes_record_names_in_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(151_004);
+    let seq_alpha = rand_dna(&mut rng, 60);
+    let seq_beta = rand_dna(&mut rng, 60);
+
+    let fa_bytes = [
+        b">synth_rec_alpha\n".as_slice(),
+        &seq_alpha,
+        b"\n>synth_rec_beta\n",
+        &seq_beta,
+        b"\n",
+    ]
+    .concat();
+    let in_path = dir.path().join("synth.fna");
+    fs::write(&in_path, &fa_bytes).unwrap();
+
+    let kept_tab = dir.path().join("kept.ktab");
+    let kept_prof = dir.path().join("kept.prof.bin");
+    let out_kept = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            in_path.to_str().unwrap(),
+            "--k",
+            "21",
+            "--out",
+            kept_tab.to_str().unwrap(),
+            "--profile-out",
+            kept_prof.to_str().unwrap(),
+            "--keep-record-ids",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_kept.status.code(),
+        Some(0),
+        "kcount count --keep-record-ids failed: {}",
+        String::from_utf8_lossy(&out_kept.stderr)
+    );
+    let (kept_hdr, kept_profiles) = read_profiles_verified(&kept_prof).unwrap();
+    assert_eq!(kept_hdr.k, 21);
+    let kept_names: Vec<&str> = kept_profiles.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(kept_names, vec!["synth_rec_alpha", "synth_rec_beta"]);
+    for prof in &kept_profiles {
+        assert_eq!(prof.seq_len, 60);
+        assert_eq!(prof.counts.len(), 60 - 21 + 1);
+        assert!(prof.counts.iter().all(|&c| c >= 1));
+    }
+
+    let anon_tab = dir.path().join("anon.ktab");
+    let anon_prof = dir.path().join("anon.prof.bin");
+    let out_anon = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            in_path.to_str().unwrap(),
+            "--k",
+            "21",
+            "--out",
+            anon_tab.to_str().unwrap(),
+            "--profile-out",
+            anon_prof.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_anon.status.code(),
+        Some(0),
+        "kcount count without --keep-record-ids failed: {}",
+        String::from_utf8_lossy(&out_anon.stderr)
+    );
+    let (anon_hdr, anon_profiles) = read_profiles_verified(&anon_prof).unwrap();
+    assert_eq!(anon_hdr.k, 21);
+    let anon_names: Vec<&str> = anon_profiles.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(anon_names, vec!["r000001", "r000002"]);
+    assert!(!anon_names.contains(&"synth_rec_alpha"));
+    assert!(!anon_names.contains(&"synth_rec_beta"));
+}
+
+#[test]
+fn cli_count_min_qual_20_filters_low_quality_fastq_in_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21usize;
+    let mut rng = ChaCha8Rng::seed_from_u64(151_005);
+
+    // Three synthetic 40-bp reads:
+    // - read_q20: all bases at boundary Phred 20 ('5' = ASCII 53) -> all 20 k-mers kept at --min-qual 20.
+    // - read_q19: index 19 at Phred 19 ('4' = ASCII 52), rest Phred 30 ('?') -> split into 19 bp + 20 bp (< 21), 0 k-mers at --min-qual 20.
+    // - read_q5:  index 20 at Phred 5  ('&' = ASCII 38), rest Phred 30 ('?') -> split into 20 bp + 19 bp (< 21), 0 k-mers at --min-qual 20.
+    let read_q20 = rand_dna(&mut rng, 40);
+    let read_q19 = rand_dna(&mut rng, 40);
+    let read_q5 = rand_dna(&mut rng, 40);
+
+    let qual_q20 = vec![b'5'; 40];
+    let mut qual_q19 = vec![b'?'; 40];
+    qual_q19[19] = b'4';
+    let mut qual_q5 = vec![b'?'; 40];
+    qual_q5[20] = b'&';
+
+    let mut fq = Vec::new();
+    for (name, seq, qual) in [
+        (b"@synth_hi_q20\n".as_slice(), &read_q20, &qual_q20),
+        (b"@synth_lo_q19\n".as_slice(), &read_q19, &qual_q19),
+        (b"@synth_lo_q5\n".as_slice(), &read_q5, &qual_q5),
+    ] {
+        fq.extend_from_slice(name);
+        fq.extend_from_slice(seq);
+        fq.extend_from_slice(b"\n+\n");
+        fq.extend_from_slice(qual);
+        fq.push(b'\n');
+    }
+    let fq_path = dir.path().join("synth.fq");
+    fs::write(&fq_path, &fq).unwrap();
+
+    let space = KmerSpace64::new(k);
+    let collect_expected = |seqs: &[&[u8]]| -> Vec<(u64, u32)> {
+        let mut counts: BTreeMap<u64, u32> = BTreeMap::new();
+        for &seq in seqs {
+            for win in seq.windows(k) {
+                let canon = space.canonical(std::str::from_utf8(win).unwrap()).unwrap();
+                let mixed = space.mix(canon);
+                *counts.entry(mixed).or_insert(0) += 1;
+            }
+        }
+        counts.into_iter().collect()
+    };
+    let expected_q0 = collect_expected(&[&read_q20, &read_q19, &read_q5]);
+    let expected_q20 = collect_expected(&[&read_q20]);
+    assert!(
+        expected_q20.len() < expected_q0.len(),
+        "expected filtered k-mer set to be strictly smaller than unfiltered set"
+    );
+
+    let q0_tab = dir.path().join("q0.ktab");
+    let out_q0 = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            fq_path.to_str().unwrap(),
+            "--k",
+            "21",
+            "--out",
+            q0_tab.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_q0.status.code(),
+        Some(0),
+        "kcount count (default min_qual=0) failed: {}",
+        String::from_utf8_lossy(&out_q0.stderr)
+    );
+    let q0_summary: serde_json::Value = serde_json::from_slice(&out_q0.stdout).unwrap();
+    assert_eq!(q0_summary["qc"]["min_qual_applied"].as_u64(), Some(0));
+    let q0_entries = KtabReader::open_verified(&q0_tab)
+        .unwrap()
+        .read_all::<u64>()
+        .unwrap();
+    assert_eq!(q0_entries, expected_q0);
+
+    let q20_tab = dir.path().join("q20.ktab");
+    let out_q20 = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            fq_path.to_str().unwrap(),
+            "--k",
+            "21",
+            "--min-qual",
+            "20",
+            "--out",
+            q20_tab.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out_q20.status.code(),
+        Some(0),
+        "kcount count --min-qual 20 failed: {}",
+        String::from_utf8_lossy(&out_q20.stderr)
+    );
+    let q20_summary: serde_json::Value = serde_json::from_slice(&out_q20.stdout).unwrap();
+    assert_eq!(q20_summary["qc"]["min_qual_applied"].as_u64(), Some(20));
+    let q20_entries = KtabReader::open_verified(&q20_tab)
+        .unwrap()
+        .read_all::<u64>()
+        .unwrap();
+    assert_eq!(q20_entries, expected_q20);
+    assert!(
+        q20_entries.len() < q0_entries.len(),
+        "q20 table ({}) must have strictly fewer distinct k-mers than q0 table ({})",
+        q20_entries.len(),
+        q0_entries.len()
+    );
 }
