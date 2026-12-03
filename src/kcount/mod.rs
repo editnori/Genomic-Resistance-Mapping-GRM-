@@ -1952,4 +1952,55 @@ mod tests {
         assert_ne!(meta.dev(), 0, "expected non-zero Unix device ID");
         assert_eq!(file_dev_ino(&meta), (meta.dev(), meta.ino()));
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_dir_dev_ino_and_name_reads_real_parent_device_and_inode() {
+        use std::ffi::OsStr;
+        use std::os::unix::fs::MetadataExt;
+
+        // Synthetic temporary directory with an existing file, a missing child
+        // in an existing nested directory, and a bare relative name: verify
+        // parent_dir_dev_ino_and_name preserves both st_dev (non-zero) and
+        // st_ino of the real parent directory.
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("probe.spss");
+        fs::write(&file_path, b"synthetic").unwrap();
+        let parent_meta = fs::metadata(dir.path()).unwrap();
+
+        let Some(((dev, ino), name)) = parent_dir_dev_ino_and_name(&file_path) else {
+            panic!("expected parent_dir_dev_ino_and_name to resolve existing parent");
+        };
+        assert_eq!((dev, ino), (parent_meta.dev(), parent_meta.ino()));
+        assert_eq!(name, OsStr::new("probe.spss"));
+        assert_ne!(dev, 0, "real Unix parent directory st_dev must be non-zero");
+
+        let nested = dir.path().join("nested_parent");
+        fs::create_dir(&nested).unwrap();
+        let nested_meta = fs::metadata(&nested).unwrap();
+        let missing_child = nested.join("absent_out.spss");
+        assert!(!missing_child.exists());
+        let Some(((n_dev, n_ino), n_name)) = parent_dir_dev_ino_and_name(&missing_child) else {
+            panic!("expected parent_dir_dev_ino_and_name to resolve existing nested parent");
+        };
+        assert_eq!((n_dev, n_ino), (nested_meta.dev(), nested_meta.ino()));
+        assert_eq!(n_name, OsStr::new("absent_out.spss"));
+        assert_ne!(
+            n_dev, 0,
+            "real Unix nested parent directory st_dev must be non-zero"
+        );
+
+        let cwd_meta = fs::metadata(Path::new(".")).unwrap();
+        let Some(((c_dev, c_ino), c_name)) =
+            parent_dir_dev_ino_and_name(Path::new("bare_relative.spss"))
+        else {
+            panic!("expected parent_dir_dev_ino_and_name to resolve '.' for bare name");
+        };
+        assert_eq!((c_dev, c_ino), (cwd_meta.dev(), cwd_meta.ino()));
+        assert_eq!(c_name, OsStr::new("bare_relative.spss"));
+        assert_ne!(
+            c_dev, 0,
+            "real Unix current directory st_dev must be non-zero"
+        );
+    }
 }

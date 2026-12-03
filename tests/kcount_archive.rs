@@ -3115,7 +3115,10 @@ fn in_mount_namespace(args: &[&std::ffi::OsStr], script: &str) -> Option<(bool, 
     let res = match cmd.output() {
         Ok(r) => r,
         Err(_) => {
-            eprintln!("skip: unshare is missing, so the mount-namespace case runs by hand");
+            let _ = writeln!(
+                std::io::stderr(),
+                "skip: unshare is missing, so the mount-namespace case runs by hand"
+            );
             return None;
         }
     };
@@ -3123,14 +3126,15 @@ fn in_mount_namespace(args: &[&std::ffi::OsStr], script: &str) -> Option<(bool, 
     let stderr = String::from_utf8_lossy(&res.stderr);
     // Exit codes 3..=7 come from the script itself; other non-zero codes are unshare's.
     if !matches!(res.status.code(), Some(0 | 3 | 4 | 5 | 6 | 7)) {
-        eprintln!(
+        let _ = writeln!(
+            std::io::stderr(),
             "skip: no user namespace here ({}), so the mount-namespace case runs by hand",
             stderr.trim()
         );
         return None;
     }
     if stdout.contains("skip-") {
-        eprintln!("skip: {}", stdout.trim());
+        let _ = writeln!(std::io::stderr(), "skip: {}", stdout.trim());
         return None;
     }
     Some((res.status.success(), format!("{stdout}{stderr}")))
@@ -3488,23 +3492,7 @@ fn cli_archive_and_expand_create_parents_error_rolls_back_dirs() {
             assert_eq!(fs::read(&plain).unwrap(), b"not-a-dir");
         }
 
-        // R07: dangling symlink parent (`spss.rs` create_missing_parents fs::metadata Err branch)
-        {
-            let work = dir.path().join(format!("{tag}_dangling_parent"));
-            fs::create_dir_all(&work).unwrap();
-            let dangling = work.join("dangling_link");
-            symlink(work.join("no_such_target"), &dangling).unwrap();
-            let new_dir = work.join("new_dir");
-            let res = run_fail(
-                &work,
-                &format!("new_dir/nested/../../dangling_link/sub/out.{ext}"),
-            );
-            assert_eq!(res.status.code(), Some(1), "{tag}/R07: expected failure");
-            assert!(!new_dir.exists(), "{tag}/R07: new_dir must be rolled back");
-            assert!(dangling.is_symlink());
-        }
-
-        // R08: failed mkdir (`spss.rs` create_missing_parents create_dir Err branch)
+        // R07: failed mkdir (`spss.rs` create_missing_parents create_dir Err branch)
         if ro_enforced {
             let work = dir.path().join(format!("{tag}_ro_mkdir"));
             let ro_dir = work.join("ro_dir");
@@ -3519,12 +3507,17 @@ fn cli_archive_and_expand_create_parents_error_rolls_back_dirs() {
                 &work,
                 &format!("new_dir/nested/../../ro_dir/cant_make/out.{ext}"),
             );
-            assert_eq!(res.status.code(), Some(1), "{tag}/R08: expected failure");
-            assert!(!new_dir.exists(), "{tag}/R08: new_dir must be rolled back");
+            assert_eq!(res.status.code(), Some(1), "{tag}/R07: expected failure");
+            assert!(!new_dir.exists(), "{tag}/R07: new_dir must be rolled back");
             assert!(!ro_dir.join("cant_make").exists());
+        } else {
+            let _ = writeln!(
+                std::io::stderr(),
+                "skip: chmod 0o555 is not enforced here, so the read-only directory case runs by hand"
+            );
         }
 
-        // R09: failed lstat via 300-byte component (`spss.rs` symlink_metadata Err branch)
+        // R08: failed lstat via 300-byte component (`spss.rs` symlink_metadata Err branch)
         {
             let work = dir.path().join(format!("{tag}_lstat_nametoolong"));
             fs::create_dir_all(&work).unwrap();
@@ -3533,12 +3526,28 @@ fn cli_archive_and_expand_create_parents_error_rolls_back_dirs() {
                 &work,
                 &format!("new_dir/nested/../../{long_name}/out.{ext}"),
             );
+            assert_eq!(res.status.code(), Some(1), "{tag}/R08: expected failure");
+            assert!(!new_dir.exists(), "{tag}/R08: new_dir must be rolled back");
+        }
+
+        // R09: dangling symlink parent (`spss.rs` create_missing_parents fs::metadata Err branch)
+        {
+            let work = dir.path().join(format!("{tag}_dangling_parent"));
+            fs::create_dir_all(&work).unwrap();
+            let dangling = work.join("dangling_link");
+            symlink(work.join("no_such_target"), &dangling).unwrap();
+            let new_dir = work.join("new_dir");
+            let res = run_fail(
+                &work,
+                &format!("new_dir/nested/../../dangling_link/sub/out.{ext}"),
+            );
             assert_eq!(res.status.code(), Some(1), "{tag}/R09: expected failure");
             assert!(!new_dir.exists(), "{tag}/R09: new_dir must be rolled back");
+            assert!(dangling.is_symlink());
         }
     }
 
-    // Also cover R08 via a read-only tmpfs mount inside unshare -rm so failed
+    // Also cover R07 via a read-only tmpfs mount inside unshare -rm so failed
     // mkdir rollback is verified even when running as uid 0.
     let ro_ns_dir = dir.path().join("ro_mount_ns");
     fs::create_dir_all(&ro_ns_dir).unwrap();
@@ -3759,6 +3768,11 @@ fn cli_archive_and_expand_target_and_part_refusal_rolls_back_dirs() {
                 !new_dir.exists(),
                 "{tag}/part_ro_file: newly created dir must be rolled back"
             );
+        } else {
+            let _ = writeln!(
+                std::io::stderr(),
+                "skip: chmod 0o555 is not enforced here, so the read-only directory case runs by hand"
+            );
         }
     }
 
@@ -3902,5 +3916,175 @@ echo "full-disk-rollback-ok"
         script,
     ) {
         assert!(passed && text.contains("full-disk-rollback-ok"), "{text}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Ruling 146 regression test (all inputs are synthetic):
+//     - Small tmpfs sweep for `grm kcount expand` to `.kset` v1 (`k = 21`)
+//       spanning 500, 1,000, and 1,500 synthetic bases across 8 KiB, 12 KiB,
+//       16 KiB, and 24 KiB tmpfs mounts inside `unshare -rm`: every run must
+//       either exit 0 with an intact `.kset` that passes `inspect --verify`
+//       and decodes back to the exact expected k-mer set (with no `.part`
+//       left behind), or exit 1 leaving the tmpfs completely empty (kills K12:
+//       dropping `w.flush()?` in `kset::write_checked`).
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn cli_expand_kset_small_tmpfs_sweep_either_reads_back_or_leaves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(146_012);
+
+    let mut make_archive = |label: &str, bases: usize| -> (std::path::PathBuf, Vec<u64>) {
+        let seq = rand_dna(&mut rng, bases);
+        let fna = dir.path().join(format!("{label}.fna"));
+        fs::write(&fna, [b">c1\n".as_slice(), &seq, b"\n"].concat()).unwrap();
+        let spss = dir.path().join(format!("{label}.spss"));
+        let summary =
+            archive_from_fasta(&fna, &spss, 21, "sample", InputModality::Assembly).unwrap();
+        let (hdr, keys) = expand_spss_keys::<u64>(&spss).unwrap();
+        assert_eq!(hdr.k, 21);
+        assert_eq!(hdr.n_kmers, summary.n_kmers);
+        assert_eq!(keys.len() as u64, summary.n_kmers);
+        (spss, keys)
+    };
+
+    let (spss_500, keys_500) = make_archive("synth_500", 500);
+    let (spss_1000, keys_1000) = make_archive("synth_1000", 1_000);
+    let (spss_1500, keys_1500) = make_archive("synth_1500", 1_500);
+
+    let mnt = dir.path().join("mnt");
+    fs::create_dir(&mnt).unwrap();
+    let work = dir.path().join("work");
+    fs::create_dir(&work).unwrap();
+
+    let script = r#"set -u
+mnt="$1"
+grm="$2"
+work="$3"
+s500="$4"
+s1000="$5"
+s1500="$6"
+err="$work/err.log"
+
+run_case() {
+    tag="$1"
+    spss="$2"
+    size_k="$3"
+
+    mount -t tmpfs -o "size=${size_k}k" none "$mnt" || { echo skip-mount; exit 0; }
+
+    "$grm" kcount expand --input "$spss" --out "$mnt/full/a/out.kset" >/dev/null 2>"$err"
+    rc=$?
+
+    if [ "$rc" -eq 0 ]; then
+        if [ ! -f "$mnt/full/a/out.kset" ]; then
+            echo "FAIL $tag exit 0 without output file"
+            umount "$mnt"
+            exit 4
+        fi
+        if [ -e "$mnt/full/a/out.kset.part" ]; then
+            echo "FAIL $tag exit 0 left .part file behind"
+            ls -la "$mnt/full/a"
+            umount "$mnt"
+            exit 4
+        fi
+        if ! cp "$mnt/full/a/out.kset" "$work/${tag}.kset"; then
+            echo "FAIL $tag could not copy exit-0 kset out of tmpfs"
+            umount "$mnt"
+            exit 7
+        fi
+        if ! "$grm" kcount inspect --input "$mnt/full/a/out.kset" --verify >/dev/null 2>"$err"; then
+            echo "FAIL $tag exit 0 produced unreadable or truncated .kset:"
+            ls -la "$mnt/full/a"
+            cat "$err"
+            umount "$mnt"
+            exit 4
+        fi
+    elif [ "$rc" -eq 1 ]; then
+        if [ -n "$(ls -A "$mnt")" ]; then
+            echo "FAIL $tag exit 1 left entries in tmpfs:"
+            ls -laR "$mnt"
+            echo "stderr:"
+            cat "$err"
+            umount "$mnt"
+            exit 5
+        fi
+    else
+        echo "FAIL $tag unexpected exit code $rc:"
+        cat "$err"
+        umount "$mnt"
+        exit 6
+    fi
+
+    umount "$mnt" || { echo "FAIL $tag umount failed"; exit 3; }
+}
+
+run_case b500_8k "$s500" 8
+run_case b500_12k "$s500" 12
+run_case b500_16k "$s500" 16
+run_case b500_24k "$s500" 24
+run_case b1000_12k "$s1000" 12
+run_case b1000_16k "$s1000" 16
+run_case b1500_12k "$s1500" 12
+run_case b1500_16k "$s1500" 16
+
+echo "kset-small-tmpfs-sweep-ok"
+"#;
+
+    let grm_path = Path::new(env!("CARGO_BIN_EXE_grm"));
+    if let Some((passed, text)) = in_mount_namespace(
+        &[
+            mnt.as_os_str(),
+            grm_path.as_os_str(),
+            work.as_os_str(),
+            spss_500.as_os_str(),
+            spss_1000.as_os_str(),
+            spss_1500.as_os_str(),
+        ],
+        script,
+    ) {
+        assert!(
+            passed && text.contains("kset-small-tmpfs-sweep-ok"),
+            "{text}"
+        );
+
+        let expected_by_tag: [(&str, &[u64]); 8] = [
+            ("b500_8k", &keys_500),
+            ("b500_12k", &keys_500),
+            ("b500_16k", &keys_500),
+            ("b500_24k", &keys_500),
+            ("b1000_12k", &keys_1000),
+            ("b1000_16k", &keys_1000),
+            ("b1500_12k", &keys_1500),
+            ("b1500_16k", &keys_1500),
+        ];
+        let mut verified_readbacks = 0usize;
+        for (tag, want_keys) in expected_by_tag {
+            let copied = work.join(format!("{tag}.kset"));
+            if copied.exists() {
+                let reader = kset::KsetReader::open(&copied).unwrap_or_else(|e| {
+                    panic!("{tag}: exit-0 kset failed KsetReader::open: {e:#}")
+                });
+                assert_eq!(reader.k, 21, "{tag}: wrong k");
+                assert_eq!(reader.name, "sample", "{tag}: wrong sample name");
+                assert_eq!(
+                    reader.n_kmers as usize,
+                    want_keys.len(),
+                    "{tag}: wrong n_kmers"
+                );
+                assert_eq!(
+                    reader.read_all().unwrap(),
+                    want_keys,
+                    "{tag}: decoded k-mer set mismatch"
+                );
+                verified_readbacks += 1;
+            }
+        }
+        assert!(
+            verified_readbacks >= 1,
+            "expected at least one tmpfs size in sweep to fit and verify full kset readback"
+        );
     }
 }

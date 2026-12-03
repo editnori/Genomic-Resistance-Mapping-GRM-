@@ -287,10 +287,12 @@ struct SpssPayload<'a> {
 }
 
 /// Removes directories freshly created by this run in reverse (deepest-first)
-/// order, leaving pre-existing directories untouched. Under a concurrent race
-/// on the same path, another process's empty directory at that path can be
-/// removed, while no file is removed because `fs::remove_dir` removes only
-/// empty directories.
+/// order, leaving pre-existing directories untouched. Directory rollback via
+/// `fs::remove_dir` removes only empty directories, so under a concurrent race
+/// on the same path another process's empty directory at that path can be
+/// removed while directory rollback removes no file; on a write failure,
+/// however, the `.part` cleanup (`fs::remove_file(&part)`) can remove a regular
+/// file that another process puts at `<out>.part` under a concurrent race.
 fn remove_created_dirs(created: &[PathBuf]) {
     for d in created.iter().rev() {
         let _ = fs::remove_dir(d);
@@ -300,8 +302,12 @@ fn remove_created_dirs(created: &[PathBuf]) {
 /// Creates any missing parent directory components of `parent` and returns the
 /// exact paths created by this call so a subsequent refusal or write failure
 /// across `.spss`, `.kset`, `.grk`, and `.ktab` outputs can remove them cleanly
-/// without leaving new directories behind (subject to the concurrent-race
-/// caveat on `remove_created_dirs`).
+/// without leaving new directories behind. Directory rollback removes only
+/// empty directories (under a concurrent race on the same path another
+/// process's empty directory at that path can be removed while directory
+/// rollback removes no file), whereas on a write failure the `.part` cleanup
+/// (`fs::remove_file(&part)`) can remove a regular file that another process
+/// puts at `<out>.part` under a concurrent race.
 fn create_missing_parents(parent: &Path) -> Result<Vec<PathBuf>> {
     let mut cur = PathBuf::new();
     let mut created = Vec::new();
