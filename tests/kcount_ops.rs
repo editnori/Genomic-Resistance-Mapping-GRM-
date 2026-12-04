@@ -1183,9 +1183,12 @@ fn cli_sample_names_reject_control_characters() {
     for (label, bad_name) in [
         ("bel", "s\x07one"),
         ("esc", "s\x1bone"),
+        ("us", "s\x1fone"),
         ("del", "s\x7fone"),
         ("c1_nel", "s\u{0085}one"),
         ("tab", "s\tone"),
+        ("lf", "s\none"),
+        ("cr", "s\rone"),
     ] {
         let out_dir = dir.path().join(format!("ctrl_{label}"));
         let res = grm_bin()
@@ -1864,4 +1867,166 @@ fn cli_op_diff_presence_only_writes_grk_m03() {
         .collect();
     expected.sort_unstable();
     assert_eq!(decoded, expected);
+}
+
+#[test]
+fn cli_op_name_rejects_control_characters_and_accepts_clean_names() {
+    // Synthetic / made-up inputs only.
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let k1 = rep_kmer("ACGT", k);
+    let k2 = rep_kmer("TGCA", k);
+    let ta = dir.path().join("op_ctrl_a.ktab");
+    let tb = dir.path().join("op_ctrl_b.ktab");
+    build_ktab_u64(
+        &ta,
+        "sample",
+        k,
+        InputModality::Reads,
+        &[(k1.as_str(), 4), (k2.as_str(), 6)],
+    );
+    build_ktab_u64(&tb, "sample", k, InputModality::Reads, &[(k1.as_str(), 3)]);
+
+    let cli_bad_names = [
+        ("tab", "s\tone"),
+        ("lf", "s\none"),
+        ("cr", "s\rone"),
+        ("bel", "s\x07one"),
+        ("esc", "s\x1bone"),
+        ("us", "s\x1fone"),
+        ("del", "s\x7fone"),
+        ("c1_nel", "s\u{0085}one"),
+    ];
+
+    for subcmd in ["union", "intersect", "diff", "symdiff"] {
+        for (label, bad_name) in cli_bad_names {
+            let out = dir.path().join(format!("op_{subcmd}_{label}.ktab"));
+            let res = grm_bin()
+                .args([
+                    "kcount",
+                    "op",
+                    subcmd,
+                    "--input",
+                    ta.to_str().unwrap(),
+                    "--input",
+                    tb.to_str().unwrap(),
+                    "--out",
+                    out.to_str().unwrap(),
+                    "--name",
+                    bad_name,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "CLI op {subcmd} accepted control character ({label})"
+            );
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains("control characters"),
+                "CLI op {subcmd} ({label}) unexpected stderr: {stderr}"
+            );
+            assert!(!out.exists(), "CLI op {subcmd} ({label}) wrote output file");
+        }
+    }
+
+    // Also verify --presence-only (.grk) output refuses control characters.
+    let out_grk_bad = dir.path().join("op_grk_bad.grk");
+    let res_grk = grm_bin()
+        .args([
+            "kcount",
+            "op",
+            "union",
+            "--input",
+            ta.to_str().unwrap(),
+            "--input",
+            tb.to_str().unwrap(),
+            "--out",
+            out_grk_bad.to_str().unwrap(),
+            "--presence-only",
+            "--name",
+            "s\tone",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(res_grk.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&res_grk.stderr).contains("control characters"));
+    assert!(!out_grk_bad.exists());
+
+    // Interior NUL (\0) cannot cross OS argv, so verify the library entry point directly.
+    let out_nul = dir.path().join("op_nul.ktab");
+    let err_nul = run_set_op(
+        SetOp::Union,
+        &[ta.clone(), tb.clone()],
+        &out_nul,
+        &SetOpConfig {
+            sample_name: "s\0one".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{err_nul:#}").contains("control characters"));
+    assert!(!out_nul.exists());
+
+    // Clean non-control name passes CLI op union (both .ktab and .grk) and round-trips.
+    let clean_name = "sample 1_a-b.~";
+    let out_ktab = dir.path().join("op_clean.ktab");
+    let res_ok = grm_bin()
+        .args([
+            "kcount",
+            "op",
+            "union",
+            "--input",
+            ta.to_str().unwrap(),
+            "--input",
+            tb.to_str().unwrap(),
+            "--out",
+            out_ktab.to_str().unwrap(),
+            "--name",
+            clean_name,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res_ok.status.success(),
+        "CLI op union clean name failed: {}",
+        String::from_utf8_lossy(&res_ok.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&res_ok.stdout).unwrap();
+    assert_eq!(j["sample"], clean_name);
+    assert_eq!(
+        KtabReader::open_verified(&out_ktab).unwrap().name,
+        clean_name
+    );
+
+    let out_grk = dir.path().join("op_clean.grk");
+    let res_grk_ok = grm_bin()
+        .args([
+            "kcount",
+            "op",
+            "union",
+            "--input",
+            ta.to_str().unwrap(),
+            "--input",
+            tb.to_str().unwrap(),
+            "--out",
+            out_grk.to_str().unwrap(),
+            "--presence-only",
+            "--name",
+            clean_name,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res_grk_ok.status.success(),
+        "CLI op union --presence-only clean name failed: {}",
+        String::from_utf8_lossy(&res_grk_ok.stderr)
+    );
+    let jg: serde_json::Value = serde_json::from_slice(&res_grk_ok.stdout).unwrap();
+    assert_eq!(jg["sample"], clean_name);
+    assert_eq!(
+        GrKsetReader::open_verified(&out_grk).unwrap().name,
+        clean_name
+    );
 }

@@ -12,14 +12,16 @@
 
 use crate::confine;
 use crate::fnv::Fnv;
-use crate::kcount::dosage::{CorePanel, DosageConfig, DosageStatus, evaluate_table_core_coverage};
+use crate::kcount::dosage::{
+    CorePanel, DosageConfig, DosageStatus, evaluate_table_core_coverage, validate_dosage_config,
+};
 use crate::kcount::format::{
     AnyTableReader, DEFAULT_SAMPLE_NAME, InputModality, KtabWriteMeta, MAX_COUNT, TableFormat,
     check_output_extension, encode_bucket_counts, encode_bucket_keys, hex_bytes,
     write_gr_kset_from_buckets, write_ktab_from_buckets,
 };
 use crate::kcount::key::{KmerKey, MAX_K_U64};
-use crate::kcount::write_json_atomic;
+use crate::kcount::{ensure_no_control_chars, write_json_atomic};
 use crate::kset::BUCKETS;
 use crate::matrix::{REVIEWED_COLUMNS, ensure_reviewed};
 use anyhow::{Context, Result, bail, ensure};
@@ -243,10 +245,7 @@ fn resolve_sample_names(n_samples: usize, supplied: Option<&[String]>) -> Result
             let mut seen = FxHashSet::default();
             for name in names {
                 ensure!(!name.is_empty(), "sample name must not be empty");
-                ensure!(
-                    !name.chars().any(char::is_control),
-                    "sample name {name:?} must not contain control characters"
-                );
+                ensure_no_control_chars("sample name", name)?;
                 ensure!(seen.insert(name.as_str()), "duplicate sample name {name:?}");
             }
             Ok(names.to_vec())
@@ -320,6 +319,7 @@ pub fn run_set_op(
         "set operation requires at least 2 inputs"
     );
     ensure_reviewed(inputs.len(), REVIEWED_COLUMNS)?;
+    ensure_no_control_chars("sample name", &cfg.sample_name)?;
     let out_fmt = if cfg.presence_only_out {
         TableFormat::GrKset
     } else {
@@ -611,6 +611,7 @@ pub fn export_matrix(
             .as_ref()
             .context("--core-panel is required for --mode dosage")?;
         panel.validate()?;
+        validate_dosage_config(&cfg.dosage)?;
     }
     let sample_names = resolve_sample_names(inputs.len(), cfg.sample_names.as_deref())?;
 
@@ -1404,5 +1405,202 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn set_op_rejects_control_characters_in_sample_name() {
+        // Synthetic / made-up inputs only.
+        let dir = tempfile::tempdir().unwrap();
+        let k = 21;
+        let k1 = rep_kmer("ACGT", k);
+        let k2 = rep_kmer("TGCA", k);
+        let a = dir.path().join("a.ktab");
+        let b = dir.path().join("b.ktab");
+        make_ktab_u64(&a, k, InputModality::Reads, &[(&k1, 4), (&k2, 6)]);
+        make_ktab_u64(&b, k, InputModality::Reads, &[(&k1, 3)]);
+
+        let bad_cases = [
+            ("tab", "bad\tname"),
+            ("lf", "bad\nname"),
+            ("cr", "bad\rname"),
+            ("nul", "bad\0name"),
+            ("bel", "bad\x07name"),
+            ("esc", "bad\x1bname"),
+            ("us", "bad\x1fname"),
+            ("del", "bad\x7fname"),
+            ("c1_nel", "bad\u{0085}name"),
+        ];
+
+        // Reject before opening nonexistent input files across every SetOp.
+        let missing = [
+            dir.path().join("missing_a.ktab"),
+            dir.path().join("missing_b.ktab"),
+        ];
+        for op in [SetOp::Union, SetOp::Intersect, SetOp::Diff, SetOp::SymDiff] {
+            for (label, bad) in bad_cases {
+                let out = dir.path().join(format!("miss_{op:?}_{label}.ktab"));
+                let err = run_set_op(
+                    op,
+                    &missing,
+                    &out,
+                    &SetOpConfig {
+                        sample_name: bad.to_string(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+                assert!(
+                    format!("{err:#}").contains("control characters"),
+                    "{op:?} {label}: unexpected error: {err:#}"
+                );
+                assert!(!out.exists());
+            }
+        }
+
+        // Also reject with real synthetic inputs (both .ktab and presence-only .grk).
+        for (label, bad) in bad_cases {
+            let out_ktab = dir.path().join(format!("real_{label}.ktab"));
+            let err_k = run_set_op(
+                SetOp::Union,
+                &[a.clone(), b.clone()],
+                &out_ktab,
+                &SetOpConfig {
+                    sample_name: bad.to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err_k:#}").contains("control characters"),
+                "ktab {label}: unexpected error: {err_k:#}"
+            );
+            assert!(!out_ktab.exists());
+
+            let out_grk = dir.path().join(format!("real_{label}.grk"));
+            let err_g = run_set_op(
+                SetOp::Union,
+                &[a.clone(), b.clone()],
+                &out_grk,
+                &SetOpConfig {
+                    sample_name: bad.to_string(),
+                    presence_only_out: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err_g:#}").contains("control characters"),
+                "grk {label}: unexpected error: {err_g:#}"
+            );
+            assert!(!out_grk.exists());
+        }
+
+        // Clean printable ASCII (including space and ~) and non-control UTF-8 succeed.
+        for (idx, clean) in ["sample 1_a-b.~", "sample_é"].iter().enumerate() {
+            let out_ktab = dir.path().join(format!("clean_{idx}.ktab"));
+            let sum_k = run_set_op(
+                SetOp::Union,
+                &[a.clone(), b.clone()],
+                &out_ktab,
+                &SetOpConfig {
+                    sample_name: (*clean).to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(sum_k.sample, *clean);
+            assert_eq!(KtabReader::open_verified(&out_ktab).unwrap().name, *clean);
+
+            let out_grk = dir.path().join(format!("clean_{idx}.grk"));
+            let sum_g = run_set_op(
+                SetOp::Union,
+                &[a.clone(), b.clone()],
+                &out_grk,
+                &SetOpConfig {
+                    sample_name: (*clean).to_string(),
+                    presence_only_out: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(sum_g.sample, *clean);
+            assert_eq!(GrKsetReader::open_verified(&out_grk).unwrap().name, *clean);
+        }
+    }
+
+    #[test]
+    fn matrix_export_dosage_rejects_control_characters_before_open() {
+        // Synthetic / made-up inputs only.
+        use crate::kcount::dosage::{InputType, compute_panel_sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let k = 21;
+        let kmers = vec![rep_kmer("ACGT", k), rep_kmer("ATGC", k)];
+        let good_panel =
+            CorePanel::new(k, InputType::Reads, Some("fold-clean".to_string()), kmers).unwrap();
+        let missing = [dir.path().join("missing_sample.ktab")];
+
+        // Control char in expected_fold_id rejected before opening inputs.
+        let out_exp = dir.path().join("bad_expected_fold");
+        let err_exp = export_matrix(
+            &missing,
+            &out_exp,
+            &MatrixExportConfig {
+                mode: MatrixMode::Dosage,
+                core_panel: Some(good_panel.clone()),
+                dosage: DosageConfig {
+                    expected_fold_id: Some("fold\t0".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err_exp:#}").contains("control characters"));
+        assert!(!out_exp.exists());
+
+        // Control char in dosage.sample_name rejected before opening inputs.
+        let out_name = dir.path().join("bad_dosage_name");
+        let err_name = export_matrix(
+            &missing,
+            &out_name,
+            &MatrixExportConfig {
+                mode: MatrixMode::Dosage,
+                core_panel: Some(good_panel.clone()),
+                dosage: DosageConfig {
+                    sample_name: "bad\0sample".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err_name:#}").contains("control characters"));
+        assert!(!out_name.exists());
+
+        // Control char in core_panel.fold_id (even with valid sha256) rejected before open.
+        let sorted = good_panel.kmers;
+        let bad_fold = "fold\n0";
+        let forged_panel = CorePanel {
+            schema_version: 1,
+            k,
+            input_type: InputType::Reads,
+            fold_id: Some(bad_fold.to_string()),
+            panel_sha256: compute_panel_sha256(1, k, InputType::Reads, Some(bad_fold), &sorted),
+            kmers: sorted,
+        };
+        let out_fold = dir.path().join("bad_panel_fold");
+        let err_fold = export_matrix(
+            &missing,
+            &out_fold,
+            &MatrixExportConfig {
+                mode: MatrixMode::Dosage,
+                core_panel: Some(forged_panel),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err_fold:#}").contains("control characters"));
+        assert!(!out_fold.exists());
     }
 }

@@ -336,7 +336,8 @@ pub enum KcountCommand {
         /// alongside each table's stored `.ktab` header modality.
         #[arg(long, value_enum)]
         input_type: Option<DosageInputTypeArg>,
-        /// Optional fold identifier verified against `panel.fold_id`.
+        /// Optional fold identifier verified against `panel.fold_id` (must not
+        /// contain control characters).
         #[arg(long)]
         expected_fold_id: Option<String>,
         /// Minimum count required for a core k-mer to count as detected in
@@ -380,7 +381,8 @@ pub enum KcountCommand {
         /// Maximum number of core k-mers to retain in the panel.
         #[arg(long, default_value_t = 10_000)]
         max_kmers: usize,
-        /// Optional fold identifier recorded in the panel metadata.
+        /// Optional fold identifier recorded in the panel metadata (must not
+        /// contain control characters).
         #[arg(long)]
         fold_id: Option<String>,
         /// Optional output core panel JSON path (prints to stdout when
@@ -398,7 +400,8 @@ pub enum KcountCommand {
         #[arg(long)]
         core_panel: PathBuf,
         /// Sample label written into the JSON report (defaults to `"sample"`
-        /// so input file paths are never copied into outputs).
+        /// so input file paths are never copied into outputs; must not contain
+        /// control characters).
         #[arg(long)]
         name: Option<String>,
         /// Optional input modality assertion (`reads` or `assembly`); when
@@ -406,10 +409,12 @@ pub enum KcountCommand {
         /// match `panel.input_type`.
         #[arg(long, value_enum)]
         input_type: Option<DosageInputTypeArg>,
-        /// Optional fold identifier verified against `panel.fold_id`.
+        /// Optional fold identifier verified against `panel.fold_id` (must not
+        /// contain control characters).
         #[arg(long)]
         expected_fold_id: Option<String>,
-        /// Optional target/plasmid k-mer panel JSON.
+        /// Optional target/plasmid k-mer panel JSON (target names must not
+        /// contain control characters).
         #[arg(long)]
         targets: Option<PathBuf>,
         /// Optional QC JSON: a bare object of QC fields, or a wrapper
@@ -455,7 +460,8 @@ pub enum OpCommand {
         /// Output table path (`.ktab`, or `.grk` with `--presence-only`).
         #[arg(long)]
         out: PathBuf,
-        /// Sample name written into the output header (defaults to `"sample"`).
+        /// Sample name written into the output header (defaults to `"sample"`;
+        /// must not contain control characters).
         #[arg(long)]
         name: Option<String>,
         /// Write presence-only `.grk` output instead of counted `.ktab`.
@@ -474,7 +480,8 @@ pub enum OpCommand {
         /// Output table path (`.ktab`, or `.grk` with `--presence-only`).
         #[arg(long)]
         out: PathBuf,
-        /// Sample name written into the output header (defaults to `"sample"`).
+        /// Sample name written into the output header (defaults to `"sample"`;
+        /// must not contain control characters).
         #[arg(long)]
         name: Option<String>,
         /// Write presence-only `.grk` output instead of counted `.ktab`.
@@ -488,7 +495,8 @@ pub enum OpCommand {
         /// Output table path (`.ktab`, or `.grk` with `--presence-only`).
         #[arg(long)]
         out: PathBuf,
-        /// Sample name written into the output header (defaults to `"sample"`).
+        /// Sample name written into the output header (defaults to `"sample"`;
+        /// must not contain control characters).
         #[arg(long)]
         name: Option<String>,
         /// Write presence-only `.grk` output instead of counted `.ktab`.
@@ -504,7 +512,8 @@ pub enum OpCommand {
         /// Output table path (`.ktab`, or `.grk` with `--presence-only`).
         #[arg(long)]
         out: PathBuf,
-        /// Sample name written into the output header (defaults to `"sample"`).
+        /// Sample name written into the output header (defaults to `"sample"`;
+        /// must not contain control characters).
         #[arg(long)]
         name: Option<String>,
         /// Write presence-only `.grk` output instead of counted `.ktab`.
@@ -754,6 +763,17 @@ pub(crate) fn refuse_output_same_as_inputs(inputs: &[&Path], out: &Path) -> Resu
         }
         Ok(())
     }
+}
+
+/// Refuses any control character (`char::is_control`), covering all ASCII C0
+/// controls (`0x00..=0x1f`, including `\0`, `\t`, `\n`, `\r`, ESC), ASCII DEL
+/// (`0x7f`), and Unicode C1 controls (`U+0080..=U+009F`).
+pub(crate) fn ensure_no_control_chars(label: &str, value: &str) -> Result<()> {
+    ensure!(
+        !value.chars().any(char::is_control),
+        "{label} {value:?} must not contain control characters"
+    );
+    Ok(())
 }
 
 /// Writes `val` as pretty-printed JSON atomically via `<path>.part` and rename,
@@ -2716,5 +2736,38 @@ mod tests {
         assert_eq!(reader.max_count_observed, u32::MAX);
         assert!(reader.saturated_counts > 0);
         assert_eq!(reader.saturated_counts, reader.n_kmers);
+    }
+
+    #[test]
+    fn ensure_no_control_chars_rejects_ascii_and_c1_controls_and_accepts_printable() {
+        // Synthetic / made-up inputs only.
+        for b in 0u8..=0x7f {
+            let s = format!("pre{}post", b as char);
+            let res = ensure_no_control_chars("sample name", &s);
+            if b < 0x20 || b == 0x7f {
+                let err = res.unwrap_err();
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains("control characters"),
+                    "ASCII control byte 0x{b:02x} unexpected error: {msg}"
+                );
+            } else {
+                res.unwrap_or_else(|e| {
+                    panic!("printable ASCII byte 0x{b:02x} rejected unexpectedly: {e:#}")
+                });
+            }
+        }
+        for cp in 0x80u32..=0x9f {
+            let c = char::from_u32(cp).unwrap();
+            let s = format!("pre{c}post");
+            let err = ensure_no_control_chars("fold_id", &s).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("control characters"),
+                "C1 control U+{cp:04X} unexpected error: {err:#}"
+            );
+        }
+        for clean in ["sample", "s_1-2.3", "sample alpha~", "fold_é", "locus_α"] {
+            ensure_no_control_chars("label", clean).unwrap();
+        }
     }
 }
