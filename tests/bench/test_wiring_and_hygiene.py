@@ -67,6 +67,7 @@ ALLOWED_TOP_IMPORTS = frozenset({
     "csv",
     "dataclasses",
     "datetime",
+    "decimal",
     "functools",
     "hashlib",
     "importlib",
@@ -172,7 +173,7 @@ class WiringAndHygieneTests(unittest.TestCase):
             ("variant_cap_res", "Foo" + "X-" + "99V", False),
             ("dna_run_20", runtime_dna_run(25), False),
             ("accession", runtime_accession_probes()[0], False),
-            ("db_dot_id", runtime_dot_id(910001, 42), True),
+            ("db_dot_id", runtime_dot_id(seed=175), True),
         ]
         for expected_tag, probe_text, check_dot in probes:
             found = scan_text_for_rule5_shapes(probe_text, check_dot_id=check_dot)
@@ -180,6 +181,21 @@ class WiringAndHygieneTests(unittest.TestCase):
                 any(expected_tag in h for h in found),
                 f"Rule 5 scanner failed to catch {expected_tag} on synthetic probe",
             )
+
+        # Finding 5: tests/bench/common.py uses ZERO chr() construction, 12-digit numbers past issued range,
+        # and 10 digits before the dot for dot IDs!
+        common_text = (TESTS_BENCH / "common.py").read_text(encoding="utf-8")
+        self.assertNotIn("chr(", common_text)
+        dot_sample = runtime_dot_id(seed=175)
+        dot_left, dot_right = dot_sample.split(".")
+        self.assertEqual(len(dot_left), 10)
+        self.assertTrue(dot_left.isdigit() and dot_right.isdigit())
+        self.assertGreaterEqual(int(dot_left), 9_000_000_000)
+        for acc_probe in runtime_accession_probes():
+            m_num = re.search(r"(\d+)$", acc_probe)
+            self.assertIsNotNone(m_num)
+            self.assertEqual(len(m_num.group(1)), 12)
+            self.assertGreaterEqual(int(m_num.group(1)), 900_000_000_000)
 
         # 2. Scan every PR #208 file (Kleborate drug-class columns exempt per Ruling 161 Finding 24)
         for path in _iter_bench_files():
@@ -237,8 +253,8 @@ class WiringAndHygieneTests(unittest.TestCase):
                     self.assertNotIn("unittest." + "skip", text, f"test skip decorator found in {rel}")
 
     def test_manifests_docs_tbprofiler_citation_and_bootstrap_constants(self):
-        """Findings 4, 11, 13, 25, 26: zero made-up DB digests across all 11 manifests,
-        docs/benchmark-harness.md names scope, M-rule, and 4 ID-holding files,
+        """Findings 4, 6, 9, 11, 13, 25, 26: zero made-up DB digests across all 11 manifests,
+        docs/benchmark-harness.md names scope, M-rule, and all ID-holding files,
         pretrained.py cites docs/tbprofiler-comparison.md, and bootstrap constants are active."""
         # Finding 13: 0 of 11 manifests carry a non-null database_pin.sha256
         self.assertEqual(len(ALL_ADAPTER_REGISTRIES), 11)
@@ -248,11 +264,23 @@ class WiringAndHygieneTests(unittest.TestCase):
             if db_pin is not None:
                 self.assertIsNone(db_pin.get("sha256"), f"{tool} manifest must not carry a made-up DB sha256")
 
-        # Findings 4, 7, 11: docs/benchmark-harness.md required statements
+        # Findings 4, 6, 7, 9, 11: docs/benchmark-harness.md required statements
         doc_text = BENCH_DOC.read_text(encoding="utf-8")
+        ci_text = CI_DOC.read_text(encoding="utf-8")
         self.assertIn("Not run yet.", doc_text)
         self.assertIn("docs/assumption-plan-corrections.md", doc_text)
-        for id_file_kind in ("genome_calls.jsonl", ".oof.json", "checkpoints/", "logs/timing.tsv"):
+        # Finding 6: neither page names nonexistent reference/bench/
+        self.assertNotIn("reference/bench/", doc_text)
+        self.assertNotIn("reference/bench/", ci_text)
+        # Finding 9: page names every file an ID can be written to
+        for id_file_kind in (
+            "genome_calls.jsonl",
+            ".oof.json",
+            "`DONE`",
+            "checkpoints/",
+            "logs/timing.tsv",
+            "side logs under `logs/`",
+        ):
             self.assertIn(id_file_kind, doc_text, f"docs/benchmark-harness.md missing ID-holding file kind {id_file_kind}")
 
         # Finding 25: TBProfiler parser cites docs/tbprofiler-comparison.md (Method), not record.py rules

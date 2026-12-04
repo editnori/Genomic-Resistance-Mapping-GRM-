@@ -37,6 +37,9 @@ from scripts.bench.protocol import (
     load_all_adapters,
     load_fold_file,
     load_m_datasets,
+    load_rev14_m_registry,
+    parse_iso_date,
+    resolve_dataset_in_m,
     validate_external_cohort,
     validate_genome_call_record,
 )
@@ -106,9 +109,35 @@ class VocabularyTests(unittest.TestCase):
             self.assertTrue(v.is_canonical(ab), f"rev14 antibiotic not canonical: {ab}")
             self.assertEqual(dataset_id(r["species_slug"], ab), r["dataset"])
             self.assertEqual(r["dataset"].split("__", 1)[1], drug_slug(ab))
+        all_274, m_36 = load_rev14_m_registry()
+        self.assertEqual(len(all_274), 274)
+        self.assertEqual(len(m_36), 36)
         m_sets = load_m_datasets()
-        self.assertEqual(len(m_sets), 35)
+        self.assertEqual(m_sets, m_36)
+        l_m_sets = load_m_datasets(lists_tsv)
+        self.assertEqual(len(l_m_sets), 35)
+        self.assertTrue(l_m_sets < m_36)
+        # 36th held M dataset (outside lineage set L and outside the 238 non-M refit datasets)
+        self.assertEqual(m_36 - l_m_sets, frozenset({"staphylococcus_aureus__vancomycin"}))
         self.assertIn("mycobacterium_tuberculosis__isoniazid", m_sets)
+
+        # Finding 13: resolve_dataset_in_m auto-resolves known rev14 datasets and stops on unknown when unset
+        self.assertIs(resolve_dataset_in_m("staphylococcus_aureus__vancomycin", None), True)
+        self.assertIs(resolve_dataset_in_m("mycobacterium_tuberculosis__isoniazid", None), True)
+        self.assertIs(resolve_dataset_in_m("mycobacterium_tuberculosis__rifampin", None), False)
+        self.assertIs(resolve_dataset_in_m("synthetic_sp__unknown_drug", True), True)
+        self.assertIs(resolve_dataset_in_m("synthetic_sp__unknown_drug", False), False)
+        with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
+            resolve_dataset_in_m("synthetic_sp__unknown_drug", None)
+
+    def test_n03_parse_iso_date_rejects_compact_and_iso_week_formats(self):
+        """Kills planted fault N03: strict YYYY-MM-DD regex rejects compact and ISO week dates."""
+        parsed = parse_iso_date("sample_date", "2020-01-01")
+        self.assertEqual((parsed.year, parsed.month, parsed.day), (2020, 1, 1))
+        for bad in ("20200101", "2020-W01-1", "2020-W01-7", "2020-1-1"):
+            with self.subTest(bad_date=bad):
+                with self.assertRaisesRegex(BenchError, "YYYY-MM-DD"):
+                    parse_iso_date("sample_date", bad)
 
 
 class AdapterRegistryTests(unittest.TestCase):
@@ -122,6 +151,8 @@ class AdapterRegistryTests(unittest.TestCase):
         self.assertEqual(NO_EXECUTOR_TOOLS, ("kover",))
         self.assertEqual(len(ALL_TOOLS), 10)
         self.assertIs(adapters["kover"].manifest.get("executor_available"), False)
+        # Finding 11: kover manifest explicitly calls its fit planned (no code calls it)
+        self.assertTrue(adapters["kover"].manifest["genotype_to_drug_rule"].lower().startswith("planned"))
 
         # Finding 13: 0 of 11 manifests carry a made-up DB digest
         for tool, spec in adapters.items():

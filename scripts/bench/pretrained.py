@@ -7,11 +7,15 @@ digest so identical FASTA assemblies under distinct genome IDs run once and
 project calls to all matching IDs, while a single genome_id pointing to two
 conflicting file paths stops on conflict.
 
-Every tool output parser requires an explicit finished-run mark
-(`run_completed=True` and clean exit code). Without that mark, or on empty,
-cut-short, malformed, or error output, every call is `failure` and NEVER `S`.
-Unsupported endpoints, `no_call`, `I` (intermediate), and runtime failures are
-never mapped to Susceptible (`S`).
+Every tool output parser requires an explicit finished-run mark carrying
+`run_completed=True`, clean exit code `0`, and the output's byte count and
+SHA-256 recorded by the runner when the tool exited (`FinishedRunMark` /
+`make_finished_run_mark`). Without that mark, with a mark lacking a byte count
+or SHA-256 digest, on output bytes differing from the mark (catching post-exit
+truncation or corruption, including row-boundary cuts), or on empty,
+missing-trailing-newline, mid-row/JSON cut, malformed, or error output, every
+call is `failure` and not `S`. Unsupported endpoints, `no_call`, `I`
+(intermediate), and runtime failures are not mapped to Susceptible (`S`).
 """
 
 from __future__ import annotations
@@ -32,6 +36,7 @@ from scripts.bench.protocol import (
     BenchError,
     MODE_PRETRAINED,
     SELECTION_ROLE_INTERNAL_CV,
+    SHA256_HEX_RE,
     TIER_UNSUPPORTED,
     VALID_CALLS,
     VALID_SELECTION_ROLES,
@@ -39,6 +44,7 @@ from scripts.bench.protocol import (
     load_fold_file,
     refuse_repo_path,
     require,
+    sha256_bytes,
     sha256_file,
     validate_external_cohort,
     validate_genome_call_record,
@@ -193,17 +199,6 @@ def run_pretrained_unique_genomes(
         unique_fasta_runs += 1
         try:
             recs = runner(adapter, rep_task)
-            validated_rep: list[dict[str, Any]] = []
-            for rec in recs:
-                validate_genome_call_record(rec)
-                require(rec["genome_id"] == rep_task.genome_id, "runner emitted mismatched genome_id")
-                require(rec["species_slug"] == rep_task.species_slug, "runner emitted mismatched species_slug")
-                validated_rep.append(rec)
-            for member in group:
-                for rec in validated_rep:
-                    mapped = dict(rec)
-                    mapped["genome_id"] = member.genome_id
-                    all_records.append(mapped)
         except Exception as exc:  # noqa: BLE001
             reason = f"runtime_failure:{type(exc).__name__}"
             tds = species_tool_drugs.get(species_slug) or ["__genome__"]
@@ -218,6 +213,24 @@ def run_pretrained_unique_genomes(
                         "call": "failure",
                         "reason": reason,
                     })
+            continue
+
+        require(isinstance(recs, list), "runner must return a list of genome call records")
+        validated_rep: list[dict[str, Any]] = []
+        for rec in recs:
+            validate_genome_call_record(rec)
+            require(rec["genome_id"] == rep_task.genome_id, "runner emitted mismatched genome_id")
+            require(rec["species_slug"] == rep_task.species_slug, "runner emitted mismatched species_slug")
+            require(
+                rec["reading"] == use_reading,
+                f"runner emitted mismatched reading {rec['reading']!r}; expected {use_reading!r}",
+            )
+            validated_rep.append(rec)
+        for member in group:
+            for rec in validated_rep:
+                mapped = dict(rec)
+                mapped["genome_id"] = member.genome_id
+                all_records.append(mapped)
 
     n_written = write_genome_calls_jsonl(out_jsonl, all_records)
     return {
@@ -284,11 +297,111 @@ def _failure_records(
     ]
 
 
-def _check_finished_run_mark(run_completed: bool, exit_code: int | None) -> str | None:
-    if exit_code is not None and (isinstance(exit_code, bool) or exit_code != 0):
-        return f"tool_nonzero_exit:{exit_code}"
-    if run_completed is not True:
+_FAILURE_STATUS_WORDS = frozenset({
+    "failed",
+    "failure",
+    "error",
+    "aborted",
+    "incomplete",
+    "crash",
+    "crashed",
+})
+
+
+@dataclass(frozen=True)
+class FinishedRunMark:
+    """Finished-run completion mark recorded by the runner when a tool exits.
+
+    Carries exit status together with the output's byte count and SHA-256 taken
+    at tool exit so parsers refuse missing marks, marks lacking a digest, and
+    any post-exit truncation or byte modification.
+    """
+
+    run_completed: bool
+    exit_code: int
+    output_byte_count: int | None
+    output_sha256: str | None
+
+
+def make_finished_run_mark(
+    output: str | bytes | Path,
+    *,
+    exit_code: int = 0,
+    run_completed: bool = True,
+) -> FinishedRunMark:
+    """Build a FinishedRunMark carrying exact output byte count and SHA-256."""
+    if isinstance(output, Path):
+        raw = output.read_bytes()
+    elif isinstance(output, bytes):
+        raw = output
+    elif isinstance(output, str):
+        raw = output.encode("utf-8")
+    else:
+        raise BenchError(f"unsupported tool output type for finished mark: {type(output).__name__}")
+    return FinishedRunMark(
+        run_completed=run_completed,
+        exit_code=exit_code,
+        output_byte_count=len(raw),
+        output_sha256=sha256_bytes(raw),
+    )
+
+
+def _check_finished_run_mark(
+    output_text: Any,
+    run_completed: bool,
+    exit_code: int | None,
+    *,
+    output_byte_count: int | None = None,
+    output_sha256: str | None = None,
+    finished_mark: FinishedRunMark | dict[str, Any] | None = None,
+) -> str | None:
+    if finished_mark is not None:
+        if isinstance(finished_mark, FinishedRunMark):
+            m_completed: Any = finished_mark.run_completed
+            m_exit: Any = finished_mark.exit_code
+            m_bytes: Any = finished_mark.output_byte_count
+            m_sha: Any = finished_mark.output_sha256
+        elif isinstance(finished_mark, dict):
+            m_completed = finished_mark.get("run_completed")
+            m_exit = finished_mark.get("exit_code")
+            m_bytes = finished_mark.get("output_byte_count", finished_mark.get("byte_count"))
+            m_sha = finished_mark.get("output_sha256", finished_mark.get("sha256"))
+        else:
+            return "invalid_finished_run_mark"
+        if exit_code is not None and m_exit is not None and exit_code != m_exit:
+            return "conflicting_finished_run_mark"
+        if output_byte_count is not None and m_bytes is not None and output_byte_count != m_bytes:
+            return "conflicting_finished_run_mark"
+        if output_sha256 is not None and m_sha is not None and output_sha256 != m_sha:
+            return "conflicting_finished_run_mark"
+        eff_completed = m_completed
+        eff_exit = m_exit if exit_code is None else exit_code
+        eff_bytes = m_bytes if output_byte_count is None else output_byte_count
+        eff_sha = m_sha if output_sha256 is None else output_sha256
+    else:
+        eff_completed = run_completed
+        eff_exit = exit_code
+        eff_bytes = output_byte_count
+        eff_sha = output_sha256
+
+    if eff_exit is not None and (isinstance(eff_exit, bool) or eff_exit != 0):
+        return f"tool_nonzero_exit:{eff_exit}"
+    if eff_completed is not True:
         return "tool_run_not_completed"
+    if eff_bytes is None or isinstance(eff_bytes, bool) or not isinstance(eff_bytes, int) or eff_bytes < 0:
+        return "finished_mark_missing_byte_count"
+    if not isinstance(eff_sha, str) or not SHA256_HEX_RE.fullmatch(eff_sha):
+        return "finished_mark_missing_or_invalid_sha256"
+    if isinstance(output_text, bytes):
+        raw_bytes = output_text
+    elif isinstance(output_text, str):
+        raw_bytes = output_text.encode("utf-8")
+    else:
+        return "invalid_tool_output_type"
+    if len(raw_bytes) != eff_bytes:
+        return "output_byte_count_mismatch"
+    if sha256_bytes(raw_bytes) != eff_sha:
+        return "output_sha256_mismatch"
     return None
 
 
@@ -343,7 +456,7 @@ def _parse_json_strict(json_text: str) -> dict[str, Any] | str:
     if doc.get("error") or doc.get("errors") or doc.get("traceback"):
         return "tool_reported_error"
     status = str(doc.get("status") or "").strip().lower()
-    if status in ("failed", "failure", "error", "aborted", "incomplete", "crash", "crashed"):
+    if status in _FAILURE_STATUS_WORDS:
         return f"tool_reported_status:{status}"
     return doc
 
@@ -360,18 +473,30 @@ def parse_amrfinderplus_tsv(
     *,
     run_completed: bool = False,
     exit_code: int | None = None,
+    output_byte_count: int | None = None,
+    output_sha256: str | None = None,
+    finished_mark: FinishedRunMark | dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Parse AMRFinderPlus TSV output into canonical genome_calls records.
 
-    Requires `run_completed=True` (and clean exit code). Empty, truncated, or
-    error output yields `failure`; partial hits yield `no_call`; unsupported
+    Requires a finished-run mark with clean exit code and matching output byte
+    count and SHA-256. Missing marks, marks lacking a digest, altered/post-exit
+    truncated bytes, empty output, missing trailing newline, mid-row cuts, or
+    error output yield `failure`; partial hits yield `no_call`; unsupported
     species/drug pairs yield `unsupported`; intermediate markers yield `I`.
     """
     require(
         reading in ("tool_default", "tool_default_intact", "genes_core", "genes_all_scopes"),
         f"unknown amrfinderplus reading: {reading!r}",
     )
-    mark_err = _check_finished_run_mark(run_completed, exit_code)
+    mark_err = _check_finished_run_mark(
+        tsv_text,
+        run_completed,
+        exit_code,
+        output_byte_count=output_byte_count,
+        output_sha256=output_sha256,
+        finished_mark=finished_mark,
+    )
     if mark_err is not None:
         return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, mark_err)
 
@@ -527,10 +652,20 @@ def parse_resfinder_json(
     *,
     run_completed: bool = False,
     exit_code: int | None = None,
+    output_byte_count: int | None = None,
+    output_sha256: str | None = None,
+    finished_mark: FinishedRunMark | dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Parse ResFinder/PointFinder v4 JSON output into canonical genome_calls records."""
     require(reading in ("pheno_default", "acquired_only"), f"unknown resfinder reading: {reading!r}")
-    mark_err = _check_finished_run_mark(run_completed, exit_code)
+    mark_err = _check_finished_run_mark(
+        json_text,
+        run_completed,
+        exit_code,
+        output_byte_count=output_byte_count,
+        output_sha256=output_sha256,
+        finished_mark=finished_mark,
+    )
     if mark_err is not None:
         return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, mark_err)
 
@@ -663,13 +798,23 @@ def parse_card_rgi_tsv(
     *,
     run_completed: bool = False,
     exit_code: int | None = None,
+    output_byte_count: int | None = None,
+    output_sha256: str | None = None,
+    finished_mark: FinishedRunMark | dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Parse CARD RGI main TSV output into canonical genome_calls records."""
     require(
         reading in ("strict_perfect", "strict_perfect_no_efflux", "perfect_only"),
         f"unknown card_rgi reading: {reading!r}",
     )
-    mark_err = _check_finished_run_mark(run_completed, exit_code)
+    mark_err = _check_finished_run_mark(
+        tsv_text,
+        run_completed,
+        exit_code,
+        output_byte_count=output_byte_count,
+        output_sha256=output_sha256,
+        finished_mark=finished_mark,
+    )
     if mark_err is not None:
         return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, mark_err)
 
@@ -819,10 +964,20 @@ def parse_staramr_summary_tsv(
     *,
     run_completed: bool = False,
     exit_code: int | None = None,
+    output_byte_count: int | None = None,
+    output_sha256: str | None = None,
+    finished_mark: FinishedRunMark | dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Parse StarAMR summary.tsv output into canonical genome_calls records."""
     require(reading == "tool_default", f"unknown staramr reading: {reading!r}")
-    mark_err = _check_finished_run_mark(run_completed, exit_code)
+    mark_err = _check_finished_run_mark(
+        tsv_text,
+        run_completed,
+        exit_code,
+        output_byte_count=output_byte_count,
+        output_sha256=output_sha256,
+        finished_mark=finished_mark,
+    )
     if mark_err is not None:
         return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, mark_err)
 
@@ -976,6 +1131,9 @@ def parse_kleborate_tsv(
     *,
     run_completed: bool = False,
     exit_code: int | None = None,
+    output_byte_count: int | None = None,
+    output_sha256: str | None = None,
+    finished_mark: FinishedRunMark | dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Parse Kleborate TSV output into canonical genome_calls records.
 
@@ -984,7 +1142,14 @@ def parse_kleborate_tsv(
     Under `acquired_only`, mutation columns emit `no_call` rather than forcing `S`.
     """
     require(reading in ("tool_default", "acquired_only"), f"unknown kleborate reading: {reading!r}")
-    mark_err = _check_finished_run_mark(run_completed, exit_code)
+    mark_err = _check_finished_run_mark(
+        tsv_text,
+        run_completed,
+        exit_code,
+        output_byte_count=output_byte_count,
+        output_sha256=output_sha256,
+        finished_mark=finished_mark,
+    )
     if mark_err is not None:
         return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, mark_err)
 
@@ -1106,6 +1271,9 @@ def parse_tbprofiler_json(
     *,
     run_completed: bool = False,
     exit_code: int | None = None,
+    output_byte_count: int | None = None,
+    output_sha256: str | None = None,
+    finished_mark: FinishedRunMark | dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Parse TBProfiler JSON output into canonical genome_calls records.
 
@@ -1116,14 +1284,22 @@ def parse_tbprofiler_json(
     - who_assoc_only: Assoc w R alone
     - tool_default: any reported dr_variant for the drug
     - who_assoc_small: who_assoc excluding large deletions / >=50 bp indels
-    - Uncovered target loci (<100% depth pass) produce no_call unless a
-      resistant call stands.
+    - Blank/missing or failure qc.status and missing/empty target_qc yield
+      `failure`; uncovered target loci (<100% depth pass) or drugs lacking a
+      target_qc coverage row produce `no_call` unless a resistant call stands.
     """
     require(
         reading in ("who_assoc", "who_assoc_only", "tool_default", "who_assoc_small"),
         f"unknown tbprofiler reading: {reading!r}",
     )
-    mark_err = _check_finished_run_mark(run_completed, exit_code)
+    mark_err = _check_finished_run_mark(
+        json_text,
+        run_completed,
+        exit_code,
+        output_byte_count=output_byte_count,
+        output_sha256=output_sha256,
+        finished_mark=finished_mark,
+    )
     if mark_err is not None:
         return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, mark_err)
 
@@ -1137,18 +1313,26 @@ def parse_tbprofiler_json(
         return _failure_records(
             genome_id, species_slug, reading, expected_tool_drugs, "tbprofiler_missing_dr_variants_or_qc"
         )
-    qc_status = str(qc.get("status") or "").strip().lower()
-    if qc_status in ("failed", "failure", "error", "aborted"):
+    qc_status_raw = qc.get("status")
+    if not isinstance(qc_status_raw, str) or not qc_status_raw.strip():
+        return _failure_records(
+            genome_id, species_slug, reading, expected_tool_drugs, "tbprofiler_missing_or_blank_qc_status"
+        )
+    qc_status = qc_status_raw.strip().lower()
+    if qc_status in _FAILURE_STATUS_WORDS:
         return _failure_records(
             genome_id, species_slug, reading, expected_tool_drugs, f"tbprofiler_qc_status:{qc_status}"
         )
     target_qc = qc.get("target_qc")
-    if target_qc is not None and not isinstance(target_qc, list):
-        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "tbprofiler_malformed_target_qc")
+    if not isinstance(target_qc, list) or len(target_qc) == 0:
+        return _failure_records(
+            genome_id, species_slug, reading, expected_tool_drugs, "tbprofiler_missing_or_empty_target_qc"
+        )
 
     r_drugs: set[str] = set()
     fail_drugs: set[str] = set()
     uncovered_drugs: set[str] = set()
+    covered_drugs: set[str] = set()
     unsup_drugs: set[str] = set()
     i_drugs: set[str] = set()
 
@@ -1198,13 +1382,16 @@ def parse_tbprofiler_json(
                 if conf in ("Assoc w R", "Assoc w R - Interim") and not is_large:
                     r_drugs.add(drug)
 
-    for tqc in target_qc or []:
+    for tqc in target_qc:
         if not isinstance(tqc, dict):
             return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "tbprofiler_malformed_target_qc_row")
         cov_raw = tqc.get("percent_depth_pass")
         tqc_drugs = [str(d).strip().lower() for d in (tqc.get("drugs") or []) if str(d).strip()]
         if cov_raw is None:
             uncovered_drugs.update(tqc_drugs)
+            continue
+        if isinstance(cov_raw, bool):
+            fail_drugs.update(tqc_drugs)
             continue
         try:
             cov = float(cov_raw)
@@ -1216,6 +1403,8 @@ def parse_tbprofiler_json(
             continue
         if cov < 100.0:
             uncovered_drugs.update(tqc_drugs)
+        else:
+            covered_drugs.update(tqc_drugs)
 
     out: list[dict[str, Any]] = []
     for td in sorted(set(expected_tool_drugs)):
@@ -1274,6 +1463,15 @@ def parse_tbprofiler_json(
                 "call": "I",
                 "reason": "tbprofiler_intermediate",
             })
+        elif tdl not in covered_drugs:
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "no_call",
+                "reason": "missing_target_coverage_row",
+            })
         else:
             out.append({
                 "genome_id": genome_id,
@@ -1294,6 +1492,9 @@ def parse_mykrobe_json(
     *,
     run_completed: bool = False,
     exit_code: int | None = None,
+    output_byte_count: int | None = None,
+    output_sha256: str | None = None,
+    finished_mark: FinishedRunMark | dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Parse Mykrobe JSON output into canonical genome_calls records.
 
@@ -1301,7 +1502,14 @@ def parse_mykrobe_json(
     and 'N'/'U'/'F' (-> canonical 'no_call').
     """
     require(reading in ("tool_default", "strict_r_only"), f"unknown mykrobe reading: {reading!r}")
-    mark_err = _check_finished_run_mark(run_completed, exit_code)
+    mark_err = _check_finished_run_mark(
+        json_text,
+        run_completed,
+        exit_code,
+        output_byte_count=output_byte_count,
+        output_sha256=output_sha256,
+        finished_mark=finished_mark,
+    )
     if mark_err is not None:
         return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, mark_err)
 
@@ -1452,7 +1660,7 @@ class ProjectedEndpoint:
     fold_of: tuple[int, ...]  # outer test fold index (0 for single-split external cohorts)
     fold_file_sha256: str | None = None
     comparator_calls: dict[str, tuple[str, ...]] | None = None
-    in_m: bool = False
+    in_m: bool | None = None
     i_record_genome_ids: tuple[str, ...] = ()
 
 
@@ -1537,7 +1745,7 @@ def project_onto_rev14_dataset(
     reading: str | None = None,
     comparator_scores: dict[str, list[Any]] | None = None,
     score_cutoff: float = 0.5,
-    in_m: bool = False,
+    in_m: bool | None = None,
     i_record_genome_ids: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> ProjectedEndpoint:
     """Project pretrained genome_calls onto a GRM rev14 dataset (random or lineage split).
@@ -1616,7 +1824,7 @@ def project_onto_rev14_dataset(
         calls=projected,
         fold_of=tuple(fold_of),
         comparator_calls=comp_calls,
-        in_m=bool(in_m),
+        in_m=in_m,
         i_record_genome_ids=i_ids,
     )
 
@@ -1629,7 +1837,7 @@ def project_onto_fold_file(
     *,
     reading: str | None = None,
     comparator_calls_by_genome: dict[str, dict[str, str]] | None = None,
-    in_m: bool = False,
+    in_m: bool | None = None,
     i_record_genome_ids: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> ProjectedEndpoint:
     """Project pretrained genome_calls onto a grm-fold-file-v1 split (study-whole, time, etc.).
@@ -1700,7 +1908,7 @@ def project_onto_fold_file(
         fold_of=tuple(test_folds),
         fold_file_sha256=ff.sha256,
         comparator_calls=comp_calls,
-        in_m=bool(in_m),
+        in_m=in_m,
         i_record_genome_ids=i_ids,
     )
 
@@ -1712,7 +1920,7 @@ def project_onto_external_cohort(
     *,
     reading: str | None = None,
     comparator_calls_by_genome: dict[str, dict[str, str]] | None = None,
-    in_m: bool = False,
+    in_m: bool | None = None,
     i_record_genome_ids: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> ProjectedEndpoint:
     """Project pretrained genome_calls onto an external deduplicated validation cohort.
@@ -1764,6 +1972,6 @@ def project_onto_external_cohort(
         calls=projected,
         fold_of=tuple(0 for _ in gids),
         comparator_calls=comp_calls,
-        in_m=bool(in_m),
+        in_m=in_m,
         i_record_genome_ids=i_ids,
     )

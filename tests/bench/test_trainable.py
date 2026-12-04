@@ -421,10 +421,14 @@ class TrainableExecutionAndLeakageTests(unittest.TestCase):
                 )
 
     def test_m_dataset_dual_reading_without_refit(self):
-        """Finding 7: marked M trainable dataset computes folds_without_i_records
-        with zero refitting (fitter called once per fold)."""
+        """Finding 7 + Ruling 163 Finding 13: marked M trainable dataset computes
+        folds_without_i_records with zero refitting (fitter called once per fold),
+        both when `in_m=True` is explicit and when `in_m` is unset (`None`) on a
+        committed M dataset; unknown dataset with `in_m=None` stops."""
         with tempfile.TemporaryDirectory() as tmp:
-            ds_dir, meta, _ = build_synthetic_export(Path(tmp), n_samples=100, seed=42)
+            tdir = Path(tmp)
+            # 1. Explicit in_m=True on non-M dataset
+            ds_dir, meta, _ = build_synthetic_export(tdir / "explicit", n_samples=100, seed=42)
             i_ids = meta["samples"][:10]
             call_count = {"n": 0}
 
@@ -454,6 +458,46 @@ class TrainableExecutionAndLeakageTests(unittest.TestCase):
             # Marked M without i_record_genome_ids -> refused
             with self.assertRaisesRegex(BenchError, "i_record_genome_ids"):
                 run_trainable_dataset(xgb, ds_dir, "lineage", 42, fitter=counting_fitter, in_m=True)
+
+            # 2. Finding 13: committed M dataset (escherichia_coli__ciprofloxacin) with in_m UNSET (None)
+            # auto-loads in_m=True from committed registry and computes both readings with zero refit!
+            ds_m, meta_m, _ = build_synthetic_export(
+                tdir / "auto_m",
+                species_slug="escherichia_coli",
+                antibiotic="ciprofloxacin",
+                n_samples=100,
+                seed=42,
+            )
+            call_count["n"] = 0
+            res_auto = run_trainable_dataset(
+                xgb,
+                ds_m,
+                "lineage",
+                42,
+                fitter=counting_fitter,
+                i_record_genome_ids=meta_m["samples"][:8],
+            )
+            self.assertEqual(call_count["n"], 5)
+            self.assertTrue(res_auto["in_m"])
+            self.assertEqual(res_auto["m_dropped_counts"]["dropped_n"], 8)
+            self.assertEqual(sum(f["n"] for f in res_auto["folds_without_i_records"]), 92)
+            # Without i_record_genome_ids on committed M dataset when in_m is unset -> refused
+            with self.assertRaisesRegex(BenchError, "i_record_genome_ids"):
+                run_trainable_dataset(xgb, ds_m, "lineage", 42, fitter=counting_fitter)
+
+            # 3. Finding 13: dataset outside committed 274-dataset table with in_m unset -> refused!
+            ds_unk, _, _ = build_synthetic_export(
+                tdir / "unknown_ds",
+                species_slug="vibrio_cholerae",
+                antibiotic="meropenem",
+                n_samples=100,
+                seed=42,
+            )
+            with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
+                run_trainable_dataset(xgb, ds_unk, "lineage", 42, fitter=counting_fitter)
+            # Explicit in_m=False on dataset outside committed table is accepted
+            res_unk = run_trainable_dataset(xgb, ds_unk, "lineage", 42, fitter=counting_fitter, in_m=False)
+            self.assertFalse(res_unk["in_m"])
 
     def test_loss_clip_partial_scores_s_call_loss_and_cutoff_tie_kills_t11_t12_t15_t16(self):
         """Kills planted faults T11 (LOSS_CLIP), T12 (partial None scores omit loss_sum),

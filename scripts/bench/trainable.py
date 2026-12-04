@@ -48,6 +48,7 @@ from scripts.bench.protocol import (
     load_fold_file,
     refuse_repo_path,
     require,
+    resolve_dataset_in_m,
 )
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
@@ -574,16 +575,18 @@ def run_trainable_dataset(
     release_report_doc: dict[str, Any] | None = None,
     oof_scratch_dir: Path | str | None = None,
     result_dir: Path | str | None = None,
-    in_m: bool = False,
+    in_m: bool | None = None,
     i_record_genome_ids: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> dict[str, Any]:
     """Run one trainable adapter across all outer folds of a dataset export.
 
     Reads `selection_role` directly from the export's `dataset.json` and stops
     if it is missing, unknown, conflicts with a caller-supplied role, or is
-    `evaluation_only`. For datasets marked `in_m=True`, computes the second
-    reading (dropping `i_record_genome_ids`) from the identical outer-fold
-    predictions with zero refitting.
+    `evaluation_only`. When `in_m` is unset (`None`), resolves it from the
+    committed revision-14 M-mark table (stopping on unknown datasets unless the
+    caller states `in_m`). For datasets marked M, computes the second reading
+    (dropping `i_record_genome_ids`) from the identical outer-fold predictions
+    with zero refitting.
     """
     require(adapter.mode == MODE_TRAINABLE, f"{adapter.tool}: expected trainable adapter, got {adapter.mode!r}")
 
@@ -616,7 +619,8 @@ def run_trainable_dataset(
         )
     assert_selection_allowed(export_role, f"training/tuning trainable adapter {adapter.tool}")
 
-    if in_m:
+    resolved_in_m = resolve_dataset_in_m(dataset, in_m)
+    if resolved_in_m:
         require(
             i_record_genome_ids is not None,
             f"{dataset}: marked M dataset requires i_record_genome_ids for second reading (docs/assumption-plan-corrections.md)",
@@ -676,10 +680,10 @@ def run_trainable_dataset(
             "fold_file_sha256": ff_sha,
             "fold_parity": parity_info,
             "unavailable_reason": plan.get("unavailable_reason"),
-            "in_m": bool(in_m),
+            "in_m": bool(resolved_in_m),
             "folds": [],
-            "folds_without_i_records": [] if in_m else None,
-            "m_dropped_counts": {"dropped_r": 0, "dropped_s": 0, "dropped_n": 0} if in_m else None,
+            "folds_without_i_records": [] if resolved_in_m else None,
+            "m_dropped_counts": {"dropped_r": 0, "dropped_s": 0, "dropped_n": 0} if resolved_in_m else None,
             "oof_scratch_path": None,
         }
 
@@ -780,7 +784,7 @@ def run_trainable_dataset(
         }
         fold_rows.append(fold_row)
 
-        if in_m:
+        if resolved_in_m:
             # Second reading: identical outer-fold predictions with I-record genomes dropped, NO refit.
             keep_local = [li for li, gi in enumerate(te_idx) if samples[int(gi)] not in i_set]
             drop_local = [li for li, gi in enumerate(te_idx) if samples[int(gi)] in i_set]
@@ -839,16 +843,16 @@ def run_trainable_dataset(
         "fold_file_sha256": ff_sha,
         "fold_parity": parity_info,
         "unavailable_reason": None,
-        "in_m": bool(in_m),
+        "in_m": bool(resolved_in_m),
         "folds": fold_rows,
-        "folds_without_i_records": fold_rows_no_i if in_m else None,
+        "folds_without_i_records": fold_rows_no_i if resolved_in_m else None,
         "m_dropped_counts": (
             {
                 "dropped_r": dropped_r_total,
                 "dropped_s": dropped_s_total,
                 "dropped_n": dropped_r_total + dropped_s_total,
             }
-            if in_m
+            if resolved_in_m
             else None
         ),
         "oof_scratch_path": oof_path_str,

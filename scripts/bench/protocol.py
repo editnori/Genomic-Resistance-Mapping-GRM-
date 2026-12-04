@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import csv
 import datetime
+import functools
 import hashlib
 import json
 import math
@@ -28,6 +29,8 @@ from scripts.bench.vocab import DRUGS_RS, REPO_ROOT, DrugVocabulary, load_vocabu
 BENCH_DIR = Path(__file__).resolve().parent
 ADAPTERS_DIR = BENCH_DIR / "adapters"
 C3_LISTS_TSV = REPO_ROOT / "scripts" / "c3-inputs" / "lists.tsv"
+REV14_DATASETS_TSV = REPO_ROOT / "reference" / "tie-rule" / "datasets.tsv"
+REFIT_NOT_M_TSV = REPO_ROOT / "reference" / "refit-result" / "page-c8-datasets.tsv"
 
 ADAPTER_SCHEMA_VERSION = "grm-bench-adapter-v1"
 RESULT_FORMAT = "grm-bench-result-v1"
@@ -183,8 +186,51 @@ def refuse_repo_path(path: Path | str, purpose: str) -> Path:
     return resolved
 
 
-def load_m_datasets(lists_tsv: Path = C3_LISTS_TSV) -> frozenset[str]:
-    """Return the committed M dataset IDs from scripts/c3-inputs/lists.tsv (in_M == '1')."""
+@functools.lru_cache(maxsize=4)
+def load_rev14_m_registry(
+    rev14_tsv: Path = REV14_DATASETS_TSV,
+    refit_not_m_tsv: Path = REFIT_NOT_M_TSV,
+    c3_lists_tsv: Path = C3_LISTS_TSV,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Load all 274 revision-14 datasets and all 36 held M datasets from committed tables.
+
+    The 274 revision-14 datasets come from `reference/tie-rule/datasets.tsv`.
+    The 238 non-M datasets come from `reference/refit-result/page-c8-datasets.tsv`
+    (verified by `reference/refit-result/gates.txt`: the exact 238 datasets of
+    the label count's table that are not M). Their complement gives all 36 held M
+    datasets: the 35 in lineage set L marked `in_M = 1` in
+    `scripts/c3-inputs/lists.tsv` plus `staphylococcus_aureus__vancomycin` (the
+    1 held M dataset outside L). Cross-checks exact agreement across all 268
+    datasets listed in `scripts/c3-inputs/lists.tsv`.
+    """
+    require(rev14_tsv.is_file(), f"missing rev14 dataset table: {rev14_tsv}")
+    require(refit_not_m_tsv.is_file(), f"missing refit non-M dataset table: {refit_not_m_tsv}")
+    require(c3_lists_tsv.is_file(), f"missing C3 M dataset list: {c3_lists_tsv}")
+
+    with rev14_tsv.open("r", encoding="utf-8", newline="") as fh:
+        all_274 = frozenset(row["dataset"] for row in csv.DictReader(fh, delimiter="\t") if row.get("dataset"))
+    with refit_not_m_tsv.open("r", encoding="utf-8", newline="") as fh:
+        not_m_238 = frozenset(row["dataset"] for row in csv.DictReader(fh, delimiter="\t") if row.get("dataset"))
+    require(not_m_238 <= all_274, "refit non-M table names dataset(s) outside rev14 dataset list")
+    m_36 = all_274 - not_m_238
+
+    with c3_lists_tsv.open("r", encoding="utf-8", newline="") as fh:
+        for row in csv.DictReader(fh, delimiter="\t"):
+            ds = row["dataset"]
+            require(ds in all_274, f"C3 lists.tsv names unknown dataset: {ds}")
+            c3_in_m = row.get("in_M") == "1"
+            require(
+                (ds in m_36) == c3_in_m,
+                f"M-mark mismatch between refit complement and C3 lists.tsv for {ds}",
+            )
+    return all_274, m_36
+
+
+def load_m_datasets(lists_tsv: Path | None = None) -> frozenset[str]:
+    """Return all 36 committed M dataset IDs (or those marked in_M == '1' in a custom TSV)."""
+    if lists_tsv is None:
+        _, m_36 = load_rev14_m_registry()
+        return m_36
     require(lists_tsv.is_file(), f"missing M dataset list: {lists_tsv}")
     out: set[str] = set()
     with lists_tsv.open("r", encoding="utf-8", newline="") as fh:
@@ -192,6 +238,26 @@ def load_m_datasets(lists_tsv: Path = C3_LISTS_TSV) -> frozenset[str]:
             if row.get("in_M") == "1":
                 out.add(row["dataset"])
     return frozenset(out)
+
+
+def resolve_dataset_in_m(dataset: str, explicit_in_m: bool | None = None) -> bool:
+    """Resolve a dataset's M mark from the committed 274-dataset table when unset.
+
+    If `explicit_in_m` is explicitly True or False, returns it directly.
+    If `explicit_in_m` is None (unset), looks up `dataset` in the committed
+    revision-14 registry (274 datasets, 36 marked M) and raises BenchError if
+    `dataset` is outside that committed list.
+    """
+    if explicit_in_m is not None:
+        require(isinstance(explicit_in_m, bool), f"{dataset}: in_m must be bool or None, got {explicit_in_m!r}")
+        return explicit_in_m
+    all_274, m_36 = load_rev14_m_registry()
+    require(
+        dataset in all_274,
+        f"refused: dataset {dataset!r} is outside the committed rev14 M-mark table (274 datasets); "
+        f"caller must explicitly state in_m=True or in_m=False",
+    )
+    return dataset in m_36
 
 
 # ------------------------------------------------------------------ adapter registry

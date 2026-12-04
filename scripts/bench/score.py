@@ -3,20 +3,25 @@
 Implements (using Python stdlib + numpy only; zero scipy dependency):
 - Exact Clopper-Pearson 95% CIs (Lentz continued-fraction regularized incomplete
   beta + 64-step bisection), capped at n <= 10,000,000 (measured max absolute
-  error 1.841e-12 vs 60-digit Decimal reference at n = 10,000,000; refuses
-  n > 10,000,000 with a single-line ValueError).
+  error 1.841e-12 vs 60-digit Decimal reference at n = 10,000,000, k = 1,000,000
+  via scripts/bench/measure_stat_caps.py; refuses n > 10,000,000 with a
+  single-line ValueError).
 - Wilson 95% CIs (matching scripts/c9-pick/score.py).
 - Exact two-sided McNemar p-values on paired discordance counts
   (tool_only_right vs learner_only_right): exact integer math.comb for
   m <= 1,000 and O(1)-memory log-space ratio sum for 1,000 < m <= 100,000
-  (measured max absolute error 1.072e-10 vs 60-digit Decimal reference at
-  m = 100,000; refuses m > 100,000 with a single-line ValueError).
+  (measured max absolute error 2.441e-10 over all 50,001 k values at m = 100,000,
+  worst at k = 49,980, via scripts/bench/measure_stat_caps.py; refuses
+  m > 100,000 with a single-line ValueError).
 - Worst-case and best-case sensitivity, specificity, VME, ME, and balanced
   accuracy bounds under `no_call + failure` (and all uncalled categories).
 - Pairwise common-support comparison on identical called isolates requiring
   >= 25 R and >= 25 S, alongside full-denominator coverage across all 4 tiers.
 - Side-by-side dual readings for datasets marked M (`all_scored` and
-  `without_i_records`, no refit) per docs/assumption-plan-corrections.md.
+  `without_i_records`, no refit) per docs/assumption-plan-corrections.md,
+  auto-resolved from the committed 274-dataset M-mark registry when `in_m` is
+  unset (stopping on datasets outside the registry unless the caller states
+  their mark).
 - Strict separation of support tiers (`supported_primary` only in primary
   medians; `supported_ungraded` and `proxy_class` reported separately;
   `unsupported` counted in coverage denominator only and NEVER mapped to S).
@@ -24,9 +29,12 @@ Implements (using Python stdlib + numpy only; zero scipy dependency):
   20 species based on measured synthetic coverage) and lineage-clustered
   bootstrap (recording valid_draw_count / total_draws and omitting intervals
   below the 95% floor of 3,800 of 4,000 valid draws).
-- Universal literal-token zero-ID hygiene validation (matching every known ID
-  regardless of shape alongside scripts/c7-outside/scan.py rules, strict
-  recursive schema allow-lists, and banned sequence/accession patterns).
+- Literal-token zero-ID hygiene validation across the six tested ID shapes
+  (letters with hyphens, letters with underscores, pure numeric, dot-separated
+  numeric, plain alphanumeric, and punctuation-bearing tokens) and tested
+  delimited contexts (standalone, trailing dot, file extension, numeric ending,
+  between dots, hyphenated, and underscored, alongside scripts/c7-outside/scan.py),
+  strict recursive schema allow-lists, and banned sequence/accession patterns.
 """
 
 from __future__ import annotations
@@ -55,6 +63,7 @@ from scripts.bench.protocol import (
     canonical_json_bytes,
     reject_caller_pin_date_overrides,
     require,
+    resolve_dataset_in_m,
     validate_time_provenance,
 )
 
@@ -66,7 +75,7 @@ Z_95 = 1.959963984540054
 CLOPPER_PEARSON_MAX_N = 10_000_000
 CLOPPER_PEARSON_CAP_MEASURED_MAX_ERR = 1.841e-12
 MCNEMAR_MAX_DISCORDANT = 100_000
-MCNEMAR_CAP_MEASURED_MAX_ERR = 1.072e-10
+MCNEMAR_CAP_MEASURED_MAX_ERR = 2.441e-10
 BOOTSTRAP_RESAMPLES = 4000
 BOOTSTRAP_LO_INDEX = 100   # 101st of 4,000 (0-based)
 BOOTSTRAP_HI_INDEX = 3899  # 3,900th of 4,000 (0-based)
@@ -74,10 +83,10 @@ MIN_VALID_RESAMPLE_FRACTION = 0.95
 MIN_VALID_RESAMPLES = 3800  # 95% of 4,000 draws
 MIN_SPECIES_UNWARNED = 20
 
-# General literal identifier token rule plus numeric dot-token rule from scan.py
+# General literal identifier token rule plus numeric dot-token rule matching scan.py
 LITERAL_ID_TOKEN = re.compile(r"[A-Za-z0-9_.-]+")
-ID_SEGMENT_RE = re.compile(r"[^_-]+")
-GENOME_ID_TOKEN = re.compile(r"(?<![\w.])\d+\.\d+(?![A-Za-z0-9])")
+ID_SEGMENT_RE = re.compile(r"[^_.-]+")
+GENOME_ID_TOKEN = re.compile(r"(?<![\w.])\d+\.\d+(?!\d)")
 
 # Banned patterns for zero-ID / zero-sequence hygiene
 BANNED_PATTERNS = (
@@ -276,8 +285,9 @@ def mcnemar_exact_p(tool_only_right: int, learner_only_right: int) -> float:
 
     Uses exact integer math.comb for m = b + c <= 1,000 and an O(1)-memory
     log-space ratio recurrence for 1,000 < m <= MCNEMAR_MAX_DISCORDANT (100,000).
-    Measured max absolute error at m = 100,000 against a 60-digit Decimal
-    reference: 1.072e-10 (single call < 1 ms, zero list allocation).
+    Measured max absolute error over all 50,001 k values at m = 100,000 against
+    an exact big-integer binomial sum: 2.441e-10 at k = 49,980
+    (scripts/bench/measure_stat_caps.py; single call < 1 ms, zero list allocation).
     Refuses m > 100,000 with a single-line ValueError.
     """
     if (
@@ -483,13 +493,19 @@ def species_cluster_bootstrap(
 
     arrays = [np.asarray(values_by_species[k], dtype=np.float64) for k in sp_keys]
     rng = np.random.default_rng(sha256_seed_int(seed_key))
-    meds = np.empty(n_resamples, dtype=np.float64)
-    means = np.empty(n_resamples, dtype=np.float64)
-    for b in range(n_resamples):
-        drawn = rng.integers(0, n_species, size=n_species)
-        sample = np.concatenate([arrays[int(i)] for i in drawn])
-        meds[b] = float(np.median(sample))
-        means[b] = float(np.mean(sample))
+    draws = rng.integers(0, n_species, size=(n_resamples, n_species))
+    if len({a.shape[0] for a in arrays}) == 1:
+        mat = np.stack(arrays, axis=0)
+        samples = mat[draws].reshape(n_resamples, -1)
+        meds = np.median(samples, axis=1)
+        means = np.mean(samples, axis=1)
+    else:
+        meds = np.empty(n_resamples, dtype=np.float64)
+        means = np.empty(n_resamples, dtype=np.float64)
+        for b in range(n_resamples):
+            sample = np.concatenate([arrays[int(i)] for i in draws[b]])
+            meds[b] = float(np.median(sample))
+            means[b] = float(np.mean(sample))
     meds.sort()
     means.sort()
     lo_idx, hi_idx = _percentile_95_indices(n_resamples)
@@ -702,15 +718,21 @@ def lineage_cluster_bootstrap(
         per_endpoint_ci[ep.dataset] = ep_out
 
     # Across-endpoint medians per resample
+    def _median_draws_interval(mat: np.ndarray) -> tuple[float | None, float | None, int]:
+        if mat.shape[0] == 1:
+            row = mat[0]
+            finite = row[~np.isnan(row)]
+            return _interval_from_valid([float(v) for v in finite], total_draws=n_resamples)
+        has_any = ~np.all(np.isnan(mat), axis=0)
+        if not np.any(has_any):
+            return None, None, 0
+        meds = np.nanmedian(mat[:, has_any], axis=0)
+        return _interval_from_valid([float(v) for v in meds], total_draws=n_resamples)
+
     median_metrics: dict[str, Any] = {}
     for mname in ("sensitivity", "specificity", "balanced_accuracy", "vme", "me"):
         mat = np.vstack([ep_metric_draws[ep.dataset][mname] for ep in endpoints])  # (E, B)
-        med_vals: list[float | None] = []
-        for b in range(n_resamples):
-            col = mat[:, b]
-            finite = col[~np.isnan(col)]
-            med_vals.append(float(np.median(finite)) if finite.size else None)
-        lo, hi, nv = _interval_from_valid(med_vals, total_draws=n_resamples)
+        lo, hi, nv = _median_draws_interval(mat)
         median_metrics[mname] = {
             "median_ci_lo": lo,
             "median_ci_hi": hi,
@@ -726,12 +748,7 @@ def lineage_cluster_bootstrap(
         if not cols:
             continue
         mat = np.vstack(cols)
-        med_vals = []
-        for b in range(n_resamples):
-            col = mat[:, b]
-            finite = col[~np.isnan(col)]
-            med_vals.append(float(np.median(finite)) if finite.size else None)
-        lo, hi, nv = _interval_from_valid(med_vals, total_draws=n_resamples)
+        lo, hi, nv = _median_draws_interval(mat)
         median_comp_diffs[cname] = {
             "median_ba_diff_ci_lo": lo,
             "median_ba_diff_ci_hi": hi,
@@ -926,6 +943,7 @@ def _score_projected_subset(
 
 
 def _score_projected_endpoint(ep: ProjectedEndpoint, min_class: int = MIN_CLASS) -> dict[str, Any]:
+    in_m = resolve_dataset_in_m(ep.dataset, ep.in_m)
     primary_reading = _score_projected_subset(
         ep.dataset,
         ep.support_tier,
@@ -941,7 +959,7 @@ def _score_projected_endpoint(ep: ProjectedEndpoint, min_class: int = MIN_CLASS)
             **primary_reading,
         }
     }
-    if ep.in_m:
+    if in_m:
         i_set = set(ep.i_record_genome_ids)
         keep_idx = [idx for idx, gid in enumerate(ep.genome_ids) if gid not in i_set]
         drop_idx = [idx for idx, gid in enumerate(ep.genome_ids) if gid in i_set]
@@ -979,7 +997,7 @@ def _score_projected_endpoint(ep: ProjectedEndpoint, min_class: int = MIN_CLASS)
         "canonical_drug": ep.canonical_drug,
         "support_tier": ep.support_tier,
         "unsupported_reason": ep.unsupported_reason,
-        "in_m": bool(ep.in_m),
+        "in_m": bool(in_m),
         "eligible_common_support": primary_reading["eligible_common_support"],
         "ineligible_reason": primary_reading["ineligible_reason"],
         "fold_file_sha256": ep.fold_file_sha256,
@@ -1318,7 +1336,7 @@ def score_trainable_cohort(
         tier = run["support_tier"]
         unavail = run.get("unavailable_reason")
         primary_agg = _aggregate_trainable_folds(folds, tier, unavail, min_class)
-        in_m = bool(run.get("in_m", False))
+        in_m = resolve_dataset_in_m(run["dataset"], run.get("in_m"))
         m_readings: dict[str, Any] = {
             "all_scored": {
                 "reading_kind": "r_or_s_wins_all_scored",
@@ -1432,14 +1450,14 @@ def score_trainable_cohort(
 
 
 def _strip_file_endings(token: str):
-    """Yield token, trailing-dot-stripped token, and stems with letter file endings removed."""
+    """Yield token, trailing-dot-stripped token, and stems with alphanumeric dot endings removed."""
     yield token
     cur = token.rstrip(".")
     if cur and cur != token:
         yield cur
     while "." in cur:
         stem, ext = cur.rsplit(".", 1)
-        if not stem or not ext or not any(ch.isalpha() for ch in ext):
+        if not stem or not ext or not any(ch.isalnum() for ch in ext):
             break
         cur = stem
         yield cur
@@ -1450,14 +1468,20 @@ def _compile_extra_id_pattern(ids: set[str]) -> re.Pattern[str] | None:
     if not extra:
         return None
     return re.compile(
-        r"(?<![A-Za-z0-9.])(?:"
+        r"(?<![A-Za-z0-9])(?:"
         + "|".join(re.escape(gid) for gid in sorted(extra, key=len, reverse=True))
         + r")(?![A-Za-z0-9])"
     )
 
 
 def find_known_id_spans(text: str, known_ids: set[str]) -> list[tuple[int, int]]:
-    """Return sorted non-overlapping (start, end) spans of every known ID in `text`, regardless of shape."""
+    """Return sorted non-overlapping (start, end) spans of matched known IDs in `text`.
+
+    Matches all six tested ID shapes (letters with hyphens, letters with
+    underscores, pure numeric, dot-separated numeric, plain alphanumeric, and
+    punctuation-bearing tokens) across standalone, trailing-dot, file-extension,
+    numeric-ending, dot-bounded, hyphenated, and underscored contexts.
+    """
     ids = {gid for gid in known_ids if isinstance(gid, str) and gid}
     if not ids:
         return []
@@ -1475,7 +1499,7 @@ def find_known_id_spans(text: str, known_ids: set[str]) -> list[tuple[int, int]]
                 break
         if matched_whole:
             continue
-        if "_" in tok or "-" in tok:
+        if "_" in tok or "-" in tok or "." in tok:
             segs = [(s.start(), s.end()) for s in ID_SEGMENT_RE.finditer(tok)]
             i = 0
             while i < len(segs):
@@ -1516,7 +1540,7 @@ def find_known_id_spans(text: str, known_ids: set[str]) -> list[tuple[int, int]]
 
 
 def count_known_id_hits(text: str, known_ids: set[str]) -> int:
-    """Count occurrences of any known genome ID in `text`, matching all ID shapes."""
+    """Count occurrences of matched known genome IDs in `text` across all tested shapes and contexts."""
     return len(find_known_id_spans(text, known_ids))
 
 
@@ -1539,7 +1563,7 @@ def scan_text_zero_id(
 
     genome_hits = 0
     if ids:
-        # Match every known ID token regardless of shape (plus scan.py dot-token rule)
+        # Match known ID tokens across all tested shapes and delimited contexts (plus scan.py dot-token rule)
         genome_hits = count_known_id_hits(raw_text, ids)
         scan_hits = sum(1 for m in scan.TOKEN.finditer(raw_text) if m.group(0) in ids)
         genome_hits = max(genome_hits, scan_hits)
@@ -1567,12 +1591,13 @@ def check_zero_id_hygiene(
     known_genome_ids: set[str] | None = None,
     species_json_paths: list[Path | str] | None = None,
 ) -> dict[str, int]:
-    """Validate `grm-bench-result-v1` schema keys and universal zero-ID hygiene.
+    """Validate `grm-bench-result-v1` schema keys and literal-token zero-ID hygiene.
 
-    Refuses any known genome ID hit regardless of token shape (letters, hyphens,
-    underscores, numeric, or digits.digits), any banned sequence/accession shape,
-    any unlisted top-level key, or any forbidden nested key. Never prints matched
-    genome IDs.
+    Refuses any known genome ID hit across the six tested token shapes (letters
+    with hyphens, letters with underscores, pure numeric, dot-separated numeric,
+    plain alphanumeric, and punctuation-bearing tokens) and tested delimited
+    contexts, any banned sequence/accession shape, any unlisted top-level key,
+    or any forbidden nested key. Never prints matched genome IDs.
     """
     if isinstance(doc_or_path, (Path, str)):
         p = Path(doc_or_path)

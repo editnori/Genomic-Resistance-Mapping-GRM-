@@ -28,6 +28,11 @@ from pathlib import Path
 
 import numpy as np
 
+from scripts.bench.measure_bootstrap_coverage import measure_species_coverage_row
+from scripts.bench.measure_stat_caps import (
+    measure_clopper_pearson_grid,
+    measure_mcnemar_exhaustive,
+)
 from scripts.bench.pretrained import ProjectedEndpoint
 from scripts.bench.protocol import (
     BenchError,
@@ -49,18 +54,25 @@ from scripts.bench.score import (
     BOOTSTRAP_HI_INDEX,
     BOOTSTRAP_LO_INDEX,
     BOOTSTRAP_RESAMPLES,
+    CLOPPER_PEARSON_CAP_MEASURED_MAX_ERR,
     CLOPPER_PEARSON_MAX_N,
+    MCNEMAR_CAP_MEASURED_MAX_ERR,
     MCNEMAR_MAX_DISCORDANT,
     MIN_SPECIES_UNWARNED,
     MIN_VALID_RESAMPLES,
     _interval_from_valid,
+    _percentile_95_indices,
     _r12,
+    _strip_file_endings,
     bounds_under_uncalled,
     check_zero_id_hygiene,
     clopper_pearson_ci,
+    find_known_id_spans,
     join_lineage_groups,
     lineage_cluster_bootstrap,
     mcnemar_exact_p,
+    min_valid_draws_for,
+    scan_text_zero_id,
     score_pretrained_cohort,
     score_trainable_cohort,
     sha256_seed_int,
@@ -112,7 +124,7 @@ def _make_endpoint(
     selection_role: str = SELECTION_ROLE_INTERNAL_CV,
     unsupported_reason: str = "-",
     reading: str = "who_assoc",
-    in_m: bool = False,
+    in_m: bool | None = None,
     i_record_count: int = 0,
     n_lineages: int = 12,
 ) -> ProjectedEndpoint:
@@ -169,7 +181,7 @@ def _make_endpoint(
         else:
             l_calls.append("R")
 
-    i_ids = tuple(gids[:i_record_count]) if in_m else ()
+    i_ids = tuple(gids[:i_record_count]) if i_record_count > 0 else ()
     return ProjectedEndpoint(
         dataset=dataset,
         species_slug=species_slug,
@@ -270,6 +282,26 @@ class StatisticalPrimitivesTests(unittest.TestCase):
         self.assertNotIn("\n", str(cm.exception))
         self.assertIn("exceeds tested cap", str(cm.exception))
 
+    def test_finding4_stat_caps_measurement_script_and_mcnemar_49980(self):
+        """Ruling 163 Finding 4: verify exact cap error constants, McNemar worst-case
+        k = 49,980 at m = 100,000, and committed measure_stat_caps.py functions."""
+        self.assertEqual(MCNEMAR_CAP_MEASURED_MAX_ERR, 2.441e-10)
+        self.assertEqual(CLOPPER_PEARSON_CAP_MEASURED_MAX_ERR, 1.841e-12)
+        p_worst = mcnemar_exact_p(49_980, 50_020)
+        self.assertEqual(p_worst, 0.901846793436)
+        self.assertAlmostEqual(p_worst, 0.901846793191879731, delta=2.5e-10)
+
+        mc_small = measure_mcnemar_exhaustive(m=1200)
+        self.assertEqual(mc_small["m"], 1200)
+        self.assertEqual(mc_small["k_values_checked"], 601)
+        self.assertLess(mc_small["max_abs_error"], 1.0e-11)
+
+        cp_small = measure_clopper_pearson_grid(n=1000, grid=[0, 1, 500, 999, 1000])
+        self.assertEqual(cp_small["n"], 1000)
+        self.assertEqual(cp_small["k_values_checked"], 5)
+        self.assertEqual(cp_small["bound_inversions"], 0)
+        self.assertLess(cp_small["max_abs_error"], 1.0e-11)
+
     def test_worst_and_best_bounds_under_no_call_and_failure(self):
         b = bounds_under_uncalled(tp=36, fp=2, tn=38, fn=4, uncalled_r=10, uncalled_s=10)
         self.assertAlmostEqual(b["sensitivity_worst"], 36 / 50, places=12)
@@ -321,6 +353,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 learner_tp=23,
                 learner_tn=24,
                 id_seed=402,
+                in_m=False,
             ),
             # Below min_class on R (24 R called, 25 S called -> ineligible)
             _make_endpoint(
@@ -773,16 +806,18 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             )
 
     def test_zero_id_hygiene_scan_catches_all_6_id_shapes_sequences_accessions_and_timing(self):
-        """Finding 10 + Finding 8: matches EVERY known ID shape (letters+hyphens,
-        letters+underscores, pure numeric, dot-numeric, plain alnum, special-char),
-        plus runtime-assembled DNA run and accession probes."""
+        """Finding 10 (Ruling 161) + Ruling 163 Findings 3 & 5 + kills N30, N31, N32, N33, N34, N35:
+        matches all 6 ID shapes across all 7 delimited contexts (42 cases including
+        between-dots `run.<ID>.json` and numeric-ending `<ID>.1`), plus runtime-assembled
+        DNA run and seeded past-range accession probes."""
         adapter = load_adapter("tbprofiler")
         ep = _make_endpoint("mycobacterium_tuberculosis__rifampin", "mycobacterium_tuberculosis", "rifampin", TIER_SUPPORTED_PRIMARY, id_seed=701)
+        dot_id = runtime_dot_id(seed=701)
         shape_ids = {
             "syn-iso-alpha-01",       # 1. letters + hyphens
             "syn_iso_beta_02",        # 2. letters + underscores
             "987654321",              # 3. pure numeric
-            runtime_dot_id(910001, 42),  # 4. dot-separated numeric (built at runtime)
+            dot_id,                   # 4. 10-digit dot-separated numeric (seeded at runtime)
             "SynIsoGamma99",          # 5. plain alphanumeric
             "syn:iso/delta#07",       # 6. special-character ID
         }
@@ -801,12 +836,47 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             self.assertEqual(len(digest), 64)
             self.assertEqual(check_zero_id_hygiene(out_path, known_genome_ids=known_ids)["genome_id_hits"], 0)
 
-        # 1. Every one of the 6 known-ID shapes MUST trigger zero-ID hygiene refusal
+        # 1. Every one of the 6 known-ID shapes across all 7 contexts (42 cases!) MUST trigger refusal
+        contexts = (
+            ("standalone", lambda s: f"saw {s} here"),
+            ("trailing_dot", lambda s: f"saw {s}."),
+            ("file_ext", lambda s: f"file {s}.json"),
+            ("numeric_ending", lambda s: f"file {s}.1"),
+            ("between_dots", lambda s: f"file run.{s}.json"),
+            ("hyphenated", lambda s: f"tag pre-{s}-post"),
+            ("underscored", lambda s: f"tag pre_{s}_post"),
+        )
         for sid in sorted(shape_ids):
-            leaked_id = copy.deepcopy(doc)
-            leaked_id["genotype_to_drug_rule"] += f" saw {sid} here"
-            with self.assertRaisesRegex(BenchError, "genome id hit"):
-                check_zero_id_hygiene(leaked_id, known_genome_ids=known_ids)
+            for ctx_name, fmt in contexts:
+                with self.subTest(shape=sid, context=ctx_name):
+                    sample_text = fmt(sid)
+                    spans = find_known_id_spans(sample_text, known_ids)
+                    self.assertGreaterEqual(len(spans), 1)
+                    self.assertTrue(any(sample_text[a:b] == sid for a, b in spans))
+                    with self.assertRaisesRegex(BenchError, "genome id hit"):
+                        scan_text_zero_id(sample_text, known_genome_ids=known_ids, label="ctx")
+                    leaked_id = copy.deepcopy(doc)
+                    leaked_id["genotype_to_drug_rule"] += " " + sample_text
+                    with self.assertRaisesRegex(BenchError, "genome id hit"):
+                        check_zero_id_hygiene(leaked_id, known_genome_ids=known_ids)
+
+        # Explicit targeted kills for N30, N31, N32, N33, N34, N35:
+        # Kills N30: plain alphanumeric ID inside hyphenated token (no '_' or '.')
+        self.assertEqual(len(find_known_id_spans("pre-SynIsoGamma99-post", {"SynIsoGamma99"})), 1)
+        # Kills N31: multi-part IDs inside delimited tokens
+        self.assertEqual(len(find_known_id_spans("run.syn-iso-alpha-01.json", {"syn-iso-alpha-01"})), 1)
+        self.assertEqual(len(find_known_id_spans(f"run.{dot_id}.json", {dot_id})), 1)
+        # Kills N32: GENOME_ID_TOKEN (digits.digits followed by letter with no separator, matching scan.py)
+        self.assertEqual(len(find_known_id_spans(f"hit {dot_id}abc end", {dot_id})), 1)
+        # Kills N33: numeric endings stripped in _strip_file_endings (including delimiter-edged IDs)
+        self.assertIn("syn_id", list(_strip_file_endings("syn_id.1")))
+        self.assertEqual(len(find_known_id_spans(" _syn_id_.1 ", {"_syn_id_"})), 1)
+        # Kills N34: trailing dot stripped in _strip_file_endings (including delimiter-edged IDs)
+        self.assertIn("syn_id", list(_strip_file_endings("syn_id.")))
+        self.assertEqual(len(find_known_id_spans(" _syn_id_. ", {"_syn_id_"})), 1)
+        # Kills N35: endings split from right (rsplit), not left (split)
+        self.assertIn(dot_id, list(_strip_file_endings(f"{dot_id}.json")))
+        self.assertEqual(len(find_known_id_spans(f" _{dot_id}_.json ", {f"_{dot_id}_"})), 1)
 
         # 2. Runtime-assembled 25-bp nucleotide run
         leaked_seq = copy.deepcopy(doc)
@@ -867,19 +937,18 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         self.assertEqual(doc_myk["endpoints"][0]["bounds_no_call_failure"]["denom_r"], 32)
         self.assertEqual(doc_myk["endpoints"][0]["bounds_all_uncalled"]["denom_r"], 35)
 
-        # Trainable cohort scoring across 2 species: one marked M (2 readings), one unmarked (1 reading)
+        # Trainable cohort scoring across 2 species: one marked M (2 readings, in_m unset), one unmarked (1 reading, in_m unset)
         xgb = load_adapter("xgboost")
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             d1, m1, _ = build_synthetic_export(tdir, species_slug="escherichia_coli", antibiotic="ciprofloxacin", n_samples=100, seed=42)
-            d2, m2, _ = build_synthetic_export(tdir, species_slug="klebsiella_pneumoniae", antibiotic="meropenem", n_samples=100, seed=42)
+            d2, m2, _ = build_synthetic_export(tdir, species_slug="klebsiella_pneumoniae", antibiotic="ciprofloxacin", n_samples=100, seed=42)
             r1 = run_trainable_dataset(
                 xgb,
                 d1,
                 "lineage",
                 42,
                 fitter=_synthetic_linear_fitter,
-                in_m=True,
                 i_record_genome_ids=m1["samples"][:8],
             )
             r2 = run_trainable_dataset(xgb, d2, "lineage", 42, fitter=_synthetic_linear_fitter)
@@ -889,6 +958,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             r_low_s["dataset"] = "staphylococcus_aureus__oxacillin"
             r_low_s["species_slug"] = "staphylococcus_aureus"
             r_low_s["canonical_drug"] = "oxacillin"
+            r_low_s["in_m"] = False
             r_low_s["folds"] = [
                 {
                     "fold": 0,
@@ -921,12 +991,270 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             # S23 killed
             self.assertFalse(ep_map["staphylococcus_aureus__oxacillin"]["eligible_common_support"])
             self.assertEqual(ep_map["staphylococcus_aureus__oxacillin"]["ineligible_reason"], "below_min_class_25")
-            # Finding 7 dual readings on marked M trainable dataset vs single reading on unmarked
+            # Finding 7 + Finding 13 dual readings on marked M trainable dataset vs single reading on unmarked
             self.assertEqual(sorted(ep_map["escherichia_coli__ciprofloxacin"]["m_readings"].keys()), ["all_scored", "without_i_records"])
             self.assertEqual(ep_map["escherichia_coli__ciprofloxacin"]["m_readings"]["without_i_records"]["dropped_n"], 8)
-            self.assertEqual(list(ep_map["klebsiella_pneumoniae__meropenem"]["m_readings"].keys()), ["all_scored"])
+            self.assertEqual(list(ep_map["klebsiella_pneumoniae__ciprofloxacin"]["m_readings"].keys()), ["all_scored"])
             self.assertIn("log_loss", tdoc["endpoints"][0]["metrics"])
             self.assertEqual(check_zero_id_hygiene(tdoc, known_genome_ids=known)["genome_id_hits"], 0)
+
+    def test_finding13_scorer_auto_loads_36_m_datasets_and_refuses_unknown_when_unset(self):
+        """Ruling 163 Finding 13: with `in_m` unset (`None`), scorer auto-loads all 36 M
+        datasets (including the 36th held dataset `staphylococcus_aureus__vancomycin`),
+        gives 1 reading for unmarked known datasets, and stops on unknown datasets unless
+        caller explicitly sets `in_m`."""
+        amr = load_adapter("amrfinderplus")
+        prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
+
+        ep_m_l = _make_endpoint(
+            "mycobacterium_tuberculosis__isoniazid",
+            "mycobacterium_tuberculosis",
+            "isoniazid",
+            TIER_SUPPORTED_PRIMARY,
+            n_r=32,
+            n_s=32,
+            tp=28,
+            tn=29,
+            id_seed=811,
+            reading="tool_default",
+            in_m=None,
+            i_record_count=6,
+        )
+        ep_m_36th = _make_endpoint(
+            "staphylococcus_aureus__vancomycin",
+            "staphylococcus_aureus",
+            "vancomycin",
+            TIER_SUPPORTED_PRIMARY,
+            n_r=32,
+            n_s=32,
+            tp=27,
+            tn=28,
+            id_seed=812,
+            reading="tool_default",
+            in_m=None,
+            i_record_count=5,
+        )
+        ep_not_m = _make_endpoint(
+            "mycobacterium_tuberculosis__rifampin",
+            "mycobacterium_tuberculosis",
+            "rifampin",
+            TIER_SUPPORTED_PRIMARY,
+            n_r=30,
+            n_s=30,
+            tp=26,
+            tn=27,
+            id_seed=813,
+            reading="tool_default",
+            in_m=None,
+        )
+        doc = score_pretrained_cohort(
+            amr,
+            [ep_m_l, ep_m_36th, ep_not_m],
+            split_scheme="lineage",
+            time_provenance=prov,
+            known_genome_ids=set(ep_m_l.genome_ids) | set(ep_m_36th.genome_ids) | set(ep_not_m.genome_ids),
+        )
+        by_ds = {e["dataset"]: e for e in doc["endpoints"]}
+        # Marked M dataset in L with in_m unset -> BOTH readings!
+        self.assertTrue(by_ds["mycobacterium_tuberculosis__isoniazid"]["in_m"])
+        self.assertEqual(sorted(by_ds["mycobacterium_tuberculosis__isoniazid"]["m_readings"].keys()), ["all_scored", "without_i_records"])
+        self.assertEqual(by_ds["mycobacterium_tuberculosis__isoniazid"]["m_readings"]["without_i_records"]["dropped_n"], 6)
+        # 36th held M dataset (outside L) with in_m unset -> BOTH readings!
+        self.assertTrue(by_ds["staphylococcus_aureus__vancomycin"]["in_m"])
+        self.assertEqual(sorted(by_ds["staphylococcus_aureus__vancomycin"]["m_readings"].keys()), ["all_scored", "without_i_records"])
+        self.assertEqual(by_ds["staphylococcus_aureus__vancomycin"]["m_readings"]["without_i_records"]["dropped_n"], 5)
+        # Unmarked known rev14 dataset with in_m unset -> 1 reading!
+        self.assertFalse(by_ds["mycobacterium_tuberculosis__rifampin"]["in_m"])
+        self.assertEqual(list(by_ds["mycobacterium_tuberculosis__rifampin"]["m_readings"].keys()), ["all_scored"])
+
+        # Unknown dataset outside committed 274-dataset table with in_m unset -> STOPS!
+        ep_unknown = _make_endpoint(
+            "vibrio_cholerae__meropenem",
+            "vibrio_cholerae",
+            "meropenem",
+            TIER_SUPPORTED_PRIMARY,
+            id_seed=814,
+            reading="tool_default",
+            in_m=None,
+        )
+        with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
+            score_pretrained_cohort(amr, [ep_unknown], split_scheme="lineage", time_provenance=prov)
+
+        # Explicitly passing in_m=False on unknown dataset succeeds with 1 reading
+        ep_unknown_ok = dataclasses.replace(ep_unknown, in_m=False)
+        doc_unk = score_pretrained_cohort(
+            amr,
+            [ep_unknown_ok],
+            split_scheme="lineage",
+            time_provenance=prov,
+            known_genome_ids=set(ep_unknown_ok.genome_ids),
+        )
+        self.assertFalse(doc_unk["endpoints"][0]["in_m"])
+        self.assertEqual(list(doc_unk["endpoints"][0]["m_readings"].keys()), ["all_scored"])
+
+        # Trainable scorer also resolves in_m when omitted (`None`) and stops on unknown dataset
+        xgb = load_adapter("xgboost")
+        base_fold = {
+            "fold": 0, "n": 60, "tp": 28, "fp": 2, "tn": 28, "fn": 2,
+            "no_call_r": 0, "no_call_s": 0, "i_r": 0, "i_s": 0, "failure_r": 0, "failure_s": 0,
+        }
+        run_m = {
+            "dataset": "staphylococcus_aureus__vancomycin",
+            "species_slug": "staphylococcus_aureus",
+            "canonical_drug": "vancomycin",
+            "selection_role": SELECTION_ROLE_INTERNAL_CV,
+            "support_tier": TIER_SUPPORTED_PRIMARY,
+            "folds": [base_fold],
+            "folds_without_i_records": [dict(base_fold, n=55, tp=25, tn=26)],
+            "m_dropped_counts": {"dropped_r": 3, "dropped_s": 2, "dropped_n": 5},
+        }
+        run_not_m = {
+            "dataset": "escherichia_coli__tetracycline",
+            "species_slug": "escherichia_coli",
+            "canonical_drug": "tetracycline",
+            "selection_role": SELECTION_ROLE_INTERNAL_CV,
+            "support_tier": TIER_SUPPORTED_PRIMARY,
+            "folds": [base_fold],
+        }
+        tdoc_auto = score_trainable_cohort(xgb, [run_m, run_not_m], split_scheme="lineage", time_provenance=prov)
+        tmap = {e["dataset"]: e for e in tdoc_auto["endpoints"]}
+        self.assertTrue(tmap["staphylococcus_aureus__vancomycin"]["in_m"])
+        self.assertEqual(sorted(tmap["staphylococcus_aureus__vancomycin"]["m_readings"].keys()), ["all_scored", "without_i_records"])
+        self.assertFalse(tmap["escherichia_coli__tetracycline"]["in_m"])
+        self.assertEqual(list(tmap["escherichia_coli__tetracycline"]["m_readings"].keys()), ["all_scored"])
+
+        run_unk = dict(run_not_m, dataset="vibrio_cholerae__meropenem", species_slug="vibrio_cholerae", canonical_drug="meropenem")
+        with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
+            score_trainable_cohort(xgb, [run_unk], split_scheme="lineage", time_provenance=prov)
+
+    def test_finding14_bootstrap_coverage_generator_reproduces_page_row(self):
+        """Ruling 163 Finding 14: reruns one row (Species, 6 clusters, seed 20261203)
+        from the committed bootstrap coverage generator and verifies exact agreement
+        with `docs/benchmark-harness.md`."""
+        row = measure_species_coverage_row(6)
+        self.assertEqual(row["cases"], 200)
+        self.assertEqual(row["resamples"], 4000)
+        self.assertTrue(row["coarse_cluster_warning"])
+        page_text = (REPO_ROOT / "docs" / "benchmark-harness.md").read_text(encoding="utf-8")
+        self.assertIn(row["markdown_row"], page_text)
+
+    def test_new_planted_faults_n25_n26_n39_n40_n41_n42_n43(self):
+        """Ruling 163 Finding 16: kills planted faults N25, N26, N39, N40, N41, N42, N43."""
+        # Kills N39: valid-draw floor rounds UP with math.ceil (3,999 * 0.95 = 3,799.05 -> 3,800)
+        self.assertEqual(min_valid_draws_for(3999), 3800)
+        self.assertEqual(min_valid_draws_for(101), 96)
+
+        # Kills N40 & N41: percentile indices at 3,800 valid draws are (95, 3704), NOT (94, 3705) or (95, 3705)
+        self.assertEqual(_percentile_95_indices(3800), (95, 3704))
+        lo_v, hi_v, nv_v = _interval_from_valid([float(i) for i in range(3800)], total_draws=4000)
+        self.assertEqual((lo_v, hi_v, nv_v), (float(95), float(3704), 3800))
+
+        # Kills N25 & N26: trainable total_r/total_s and bounds_all_uncalled MUST include i_r and i_s!
+        xgb = load_adapter("xgboost")
+        prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
+        run_with_i = {
+            "dataset": "escherichia_coli__tetracycline",
+            "species_slug": "escherichia_coli",
+            "canonical_drug": "tetracycline",
+            "selection_role": SELECTION_ROLE_INTERNAL_CV,
+            "support_tier": TIER_SUPPORTED_PRIMARY,
+            "in_m": False,
+            "folds": [
+                {
+                    "fold": 0,
+                    "n": 76,
+                    "tp": 25,
+                    "fp": 5,
+                    "tn": 25,
+                    "fn": 5,
+                    "no_call_r": 3,
+                    "no_call_s": 2,
+                    "i_r": 6,
+                    "i_s": 3,
+                    "failure_r": 1,
+                    "failure_s": 1,
+                    "loss_sum": 15.0,
+                }
+            ],
+        }
+        tdoc = score_trainable_cohort(xgb, [run_with_i], split_scheme="lineage", time_provenance=prov)
+        ep_t = tdoc["endpoints"][0]
+        # N26: total_r = 30 + 3 + 6 + 1 = 40; total_s = 30 + 2 + 3 + 1 = 36; total_n = 76
+        self.assertEqual(ep_t["counts"]["total_r"], 40)
+        self.assertEqual(ep_t["counts"]["total_s"], 36)
+        self.assertEqual(ep_t["counts"]["total_n"], 76)
+        # N25: bounds_no_call_failure excludes I (34/33), bounds_all_uncalled INCLUDES I (40/36)
+        self.assertEqual(ep_t["bounds_no_call_failure"]["denom_r"], 34)
+        self.assertEqual(ep_t["bounds_no_call_failure"]["denom_s"], 33)
+        self.assertEqual(ep_t["bounds_all_uncalled"]["denom_r"], 40)
+        self.assertEqual(ep_t["bounds_all_uncalled"]["denom_s"], 36)
+
+        # Kills N42 (unsupported_r included in total_r) AND N43 (McNemar uses tool_only vs learner_only)
+        tb = load_adapter("tbprofiler")
+        gids = tuple(synthetic_genome_ids(61, seed=850, prefix="syn_n42"))
+        # 31 R (1 unsupported + 30 called) and 30 S (30 called):
+        # Among the 60 called isolates:
+        #   - 12 tool_only_right (tool right, learner wrong)
+        #   - 2 learner_only_right (learner right, tool wrong)
+        #   - 40 both_right
+        #   - 6 both_wrong
+        truth = tuple([True] * 31 + [False] * 30)
+        tool_calls = (
+            ["unsupported"]           # 1 unsupported R -> kills N42!
+            + ["R"] * 12              # tool right (12)
+            + ["S"] * 2               # tool wrong (2)
+            + ["R"] * 13              # both right (13 of 40)
+            + ["S"] * 3               # both wrong (3 of 6)
+            + ["S"] * 27              # both right (27 of 40)
+            + ["R"] * 3               # both wrong (3 of 6)
+        )
+        learner_calls = (
+            ["R"]                     # excluded because tool is unsupported
+            + ["S"] * 12              # learner wrong (12 -> tool_only_right=12)
+            + ["R"] * 2               # learner right (2 -> learner_only_right=2)
+            + ["R"] * 13              # both right
+            + ["S"] * 3               # both wrong
+            + ["S"] * 27              # both right
+            + ["R"] * 3               # both wrong
+        )
+        ep_n42_43 = ProjectedEndpoint(
+            dataset="mycobacterium_tuberculosis__rifampin",
+            species_slug="mycobacterium_tuberculosis",
+            canonical_drug="rifampin",
+            split_scheme="lineage",
+            selection_role=SELECTION_ROLE_INTERNAL_CV,
+            support_tier=TIER_SUPPORTED_PRIMARY,
+            unsupported_reason="-",
+            reading="who_assoc",
+            genome_ids=gids,
+            truth=truth,
+            lineages=tuple(i % 10 for i in range(61)),
+            calls=tuple(tool_calls),
+            fold_of=tuple(0 for _ in range(61)),
+            comparator_calls={"scm:lineage": tuple(learner_calls)},
+            in_m=False,
+        )
+        doc_n = score_pretrained_cohort(
+            tb,
+            [ep_n42_43],
+            split_scheme="lineage",
+            time_provenance=prov,
+            known_genome_ids=set(gids),
+        )
+        ep_n = doc_n["endpoints"][0]
+        # N42: total_r MUST include the 1 unsupported R genome (31, not 30; total_n = 61, not 60)
+        self.assertEqual(ep_n["counts"]["unsupported_r"], 1)
+        self.assertEqual(ep_n["counts"]["total_r"], 31)
+        self.assertEqual(ep_n["counts"]["total_n"], 61)
+        # N43: McNemar p-value MUST be computed on (tool_only=12, learner_only=2), NOT both_right/both_wrong!
+        disc = ep_n["pairwise_common_support"]["scm:lineage"]["discordance"]
+        self.assertEqual(disc["tool_only_right"], 12)
+        self.assertEqual(disc["learner_only_right"], 2)
+        self.assertEqual(disc["both_right"], 40)
+        self.assertEqual(disc["both_wrong"], 6)
+        self.assertEqual(disc["mcnemar_p"], mcnemar_exact_p(12, 2))
+        self.assertNotEqual(disc["mcnemar_p"], mcnemar_exact_p(40, 2))
+        self.assertNotEqual(disc["mcnemar_p"], mcnemar_exact_p(12, 6))
 
 
 if __name__ == "__main__":

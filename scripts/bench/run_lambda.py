@@ -14,9 +14,10 @@ caller-supplied WorkUnit callbacks while enforcing:
 - Atomic per-unit and run-level `DONE` / `FAILED` sentinel checkpointing:
   removes `DONE` immediately on start or refused resume, hashes each unit's
   payload into both `run-manifest.json` and `checkpoints/<unit_id>.DONE`,
-  scrubs EVERY known genome ID (regardless of shape) from `FAILED` sentinels,
-  and scans every file written under `results/` with the zero-ID hygiene gate
-  before writing final `DONE`.
+  scrubs known genome IDs across all tested token shapes and contexts from
+  `FAILED` sentinels, and scans every file written under `results/` (both
+  content and relative path) with the zero-ID hygiene gate before writing
+  final `DONE`.
 - Mandatory `--known-ids` list at the CLI.
 """
 
@@ -92,7 +93,7 @@ def _cpu_seconds() -> float:
 
 
 def scrub_genome_ids(text: str, known_genome_ids: set[str] | None = None) -> str:
-    """Scrub EVERY known genome ID (regardless of shape) from failure logs/sentinels."""
+    """Scrub known genome IDs across all tested token shapes and delimited contexts from failure logs/sentinels."""
     if not known_genome_ids:
         return text
     spans = find_known_id_spans(text, known_genome_ids)
@@ -214,7 +215,7 @@ def verify_offline_db(
     offline: bool,
     expected_db_sha256: str | None = None,
 ) -> str | None:
-    """Verify mandatory pinned DB SHA-256 on every pretrained route, and optional asset pin on trainable routes."""
+    """Verify mandatory pinned DB SHA-256 on every pretrained route, and require a pinned SHA-256 whenever a trainable route passes an asset path."""
     if adapter.mode == MODE_PRETRAINED:
         manifest_pin = (adapter.manifest.get("database_pin") or {}).get("sha256")
         if manifest_pin is not None and expected_db_sha256 is not None:
@@ -239,9 +240,22 @@ def verify_offline_db(
         )
         return actual
     if db_path is not None:
+        manifest_pin = (adapter.manifest.get("database_pin") or {}).get("sha256")
+        if manifest_pin is not None and expected_db_sha256 is not None:
+            require(
+                manifest_pin == expected_db_sha256,
+                f"{adapter.tool}: conflicting asset SHA-256 pin between manifest and --expected-db-sha256",
+            )
+        pinned_sha = manifest_pin or expected_db_sha256
+        require(
+            isinstance(pinned_sha, str) and bool(SHA256_HEX_RE.fullmatch(pinned_sha)),
+            f"{adapter.tool}: trainable run given --db-path refused without a valid pinned asset SHA-256",
+        )
         actual = hash_path_deterministic(db_path)
-        if expected_db_sha256 is not None:
-            require(actual == expected_db_sha256, f"{adapter.tool}: asset SHA-256 mismatch")
+        require(
+            actual == pinned_sha,
+            f"{adapter.tool}: asset SHA-256 mismatch (got {actual[:12]}, expected {pinned_sha[:12]})",
+        )
         return actual
     require(
         expected_db_sha256 is None,
@@ -567,6 +581,15 @@ class LambdaRunner:
 
         for rp in all_unit_files:
             try:
+                try:
+                    rel_for_scan = rp.relative_to(self.out_dir.resolve()).as_posix()
+                except ValueError:
+                    rel_for_scan = rp.name
+                scan_text_zero_id(
+                    rel_for_scan,
+                    known_genome_ids=self.known_genome_ids,
+                    label=f"result_path:{rp.name}",
+                )
                 is_result_json = rp in explicit_result_set
                 if not is_result_json and rp.suffix.lower() == ".json":
                     try:

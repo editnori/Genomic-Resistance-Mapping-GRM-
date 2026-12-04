@@ -1,8 +1,13 @@
 """Shared SYNTHETIC fixture builders and seeded token generators for tests/bench/.
 
-All genomes, FASTA sequences, determinant tokens, feature matrices, fold files,
-and reports built here are purely synthetic (seeded generators in shapes no
-public database gives; zero real genomes, genes, variants, or accessions).
+All genomes, FASTA sequences, determinant tokens, negative hygiene probes,
+feature matrices, fold files, and reports built here are purely synthetic.
+Every negative accession-shaped probe and dot-separated numeric probe comes
+from a seeded generator using numbers strictly past any issued public archive
+range (12-digit numeric tails in [900_000_000_000, 999_999_999_999] and
+10-digit prefixes before the dot for dot IDs); zero real genomes, genes,
+variants, or public accessions and zero character-code (`chr`) assembly appear
+here.
 """
 
 from __future__ import annotations
@@ -41,22 +46,32 @@ def runtime_dna_run(length: int = 25) -> str:
     return raw.upper()
 
 
-def runtime_accession_probes() -> tuple[str, ...]:
-    """Build synthetic accession-shaped leak probes strictly at runtime from ASCII codes."""
-    def _c(*codes: int) -> str:
-        return "".join(chr(c) for c in codes)
+def runtime_accession_probes(seed: int = 20261203) -> tuple[str, ...]:
+    """Build synthetic accession-shaped negative probes from a seeded generator.
 
-    return (
-        _c(80, 82, 74, 78, 65) + "123456",
-        _c(83, 65, 77, 78) + "12345678",
-        _c(71, 67, 65, 95) + "000195955",
-        _c(83, 82, 82) + "1234567",
-    )
+    Uses 12-digit numbers in [900_000_000_000, 999_999_999_999] strictly past
+    any issued public archive range, with zero real accessions and zero
+    character-code assembly.
+    """
+    rng = np.random.default_rng(seed)
+    tails = [int(rng.integers(900_000_000_000, 1_000_000_000_000)) for _ in range(4)]
+    prefixes = ("PRJZZ", "SAMNZ", "GCF_", "SRX")
+    return tuple(f"{pfx}{num}" for pfx, num in zip(prefixes, tails))
 
 
-def runtime_dot_id(left: int = 910001, right: int = 42) -> str:
-    """Build a dot-separated numeric probe strictly at runtime (never literal in source)."""
-    return f"{left}.{right}"
+def runtime_dot_id(seed: int = 20261203, *, left: int | None = None, right: int | None = None) -> str:
+    """Build a synthetic dot-separated numeric probe with 10 digits before the dot.
+
+    Uses a seeded generator with a 10-digit left part in
+    [9_000_000_000, 9_999_999_999] (strictly past any issued range; never
+    literal in source).
+    """
+    rng = np.random.default_rng(seed)
+    left_num = int(rng.integers(9_000_000_000, 10_000_000_000)) if left is None else int(left)
+    right_num = int(rng.integers(100, 999)) if right is None else int(right)
+    if not (1_000_000_000 <= left_num <= 9_999_999_999):
+        raise ValueError(f"runtime_dot_id requires 10 digits before the dot, got {left_num}")
+    return f"{left_num}.{right_num}"
 
 
 def pack_bitmatrix(X_rows: np.ndarray) -> tuple[bytes, int, str]:
@@ -81,7 +96,7 @@ def build_synthetic_export(
     base_dir: Path,
     *,
     species_slug: str = "escherichia_coli",
-    antibiotic: str = "ciprofloxacin",
+    antibiotic: str = "tetracycline",
     n_samples: int = 100,
     n_features: int = 32,
     seed: int = 42,

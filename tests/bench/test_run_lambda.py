@@ -42,11 +42,14 @@ from scripts.bench.run_lambda import (
     LambdaRunner,
     WorkUnit,
     _append_timing_row,
+    _canonical_payload_repr,
     _write_atomic,
     build_offline_env,
     hash_path_deterministic,
     hash_unit_payload,
+    load_known_ids_file,
     main as lambda_main,
+    scrub_genome_ids,
 )
 from scripts.bench.score import score_pretrained_cohort, write_result_atomic
 from scripts.bench.vocab import REPO_ROOT
@@ -376,8 +379,24 @@ class LambdaRunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(BenchError, "--db-path"):
                 r_nodb.run([], lambda u, e, rd: None)
 
-            # 4. Kills L17: Trainable adapter with db_path + wrong expected_db_sha256 MUST stop!
+            # 4. Kills L17 + Ruling 163 Finding 12: Trainable adapter given db_path MUST have a valid pinned SHA-256!
             xgb = load_adapter("xgboost")
+            out_tr_nopin = tdir / "tr_no_pin_asset"
+            r_tr_nopin = LambdaRunner(
+                xgb,
+                out_tr_nopin,
+                split_scheme="lineage",
+                time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                offline=True,
+                db_path=db_file,
+                expected_db_sha256=None,
+                known_genome_ids=known_ids,
+            )
+            with self.assertRaisesRegex(BenchError, "pinned asset SHA-256"):
+                r_tr_nopin.run([], lambda u, e, rd: None)
+            self.assertTrue((out_tr_nopin / "FAILED").is_file())
+            self.assertFalse((out_tr_nopin / "DONE").exists())
+
             out_tr = tdir / "tr_bad_asset"
             r_tr = LambdaRunner(
                 xgb,
@@ -393,6 +412,22 @@ class LambdaRunnerTests(unittest.TestCase):
                 r_tr.run([], lambda u, e, rd: None)
             self.assertTrue((out_tr / "FAILED").is_file())
             self.assertFalse((out_tr / "DONE").exists())
+
+            # Trainable adapter with db_path AND matching expected_db_sha256 passes
+            out_tr_ok = tdir / "tr_ok_asset"
+            r_tr_ok = LambdaRunner(
+                xgb,
+                out_tr_ok,
+                split_scheme="lineage",
+                time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                offline=True,
+                db_path=db_file,
+                expected_db_sha256=good_sha,
+                known_genome_ids=known_ids,
+            )
+            s_ok = r_tr_ok.run([], lambda u, e, rd: None)
+            self.assertEqual(s_ok["status"], "DONE")
+            self.assertTrue((out_tr_ok / "DONE").is_file())
 
     def test_repo_root_refusal_for_runner_and_timing_tsv(self):
         """Finding 11: LambdaRunner and _append_timing_row refuse any path inside repository root."""
@@ -421,14 +456,37 @@ class LambdaRunnerTests(unittest.TestCase):
             )
 
     def test_universal_id_scrubbing_and_sidecar_hygiene_scan(self):
-        """Finding 10: scrubs EVERY ID shape in FAILED (including letter-hyphen and unit_id),
-        requires non-empty known_genome_ids, and scans EVERY file written under results/."""
+        """Finding 10 (Ruling 161) + Ruling 163 Findings 3 & 9: scrubs all 6 ID shapes
+        across all 7 contexts (42/42 cases), stops all 42/42 runner sidecar cases
+        before DONE, refuses result filenames holding a known ID, and requires non-empty
+        known_genome_ids."""
         adapter = load_adapter("tbprofiler")
-        dot_id = runtime_dot_id(910002, 77)
+        dot_id = runtime_dot_id(seed=930)
         hyphen_id = "syn-iso-dash-01"
+        under_id = "syn_iso_under_02"
         num_id = "88442211"
-        base_ids = set(synthetic_genome_ids(57, seed=930, prefix="syn_hyg"))
-        known_ids = base_ids | {dot_id, hyphen_id, num_id}
+        alnum_id = "SynIsoGamma99"
+        special_id = "syn:iso/delta#07"
+        shape_ids = [hyphen_id, under_id, num_id, dot_id, alnum_id, special_id]
+        base_ids = set(synthetic_genome_ids(54, seed=930, prefix="syn_hyg"))
+        known_ids = base_ids | set(shape_ids)
+
+        # Ruling 163 Finding 3: 6 shapes x 7 contexts = 42/42 scrubber cases
+        contexts = (
+            ("standalone", lambda s: f"crash on {s} now"),
+            ("trailing_dot", lambda s: f"crash on {s}."),
+            ("file_ext", lambda s: f"file {s}.json"),
+            ("numeric_ending", lambda s: f"file {s}.1"),
+            ("between_dots", lambda s: f"file run.{s}.json"),
+            ("hyphenated", lambda s: f"tag pre-{s}-post"),
+            ("underscored", lambda s: f"tag pre_{s}_post"),
+        )
+        for sid in shape_ids:
+            for ctx_name, fmt in contexts:
+                with self.subTest(scrub_shape=sid, context=ctx_name):
+                    scrubbed = scrub_genome_ids(fmt(sid), known_ids)
+                    self.assertNotIn(sid, scrubbed)
+                    self.assertIn("[genome_id]", scrubbed)
 
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
@@ -476,12 +534,45 @@ class LambdaRunnerTests(unittest.TestCase):
                 self.assertNotIn(leaked, failed_text)
             self.assertIn("[genome_id]", failed_text)
 
-            # 2. Sidecar text file written under results/ (NOT returned by executor) with letter-hyphen ID
-            # MUST be caught by universal results/ scan before DONE!
-            out2 = tdir / "sidecar_run"
-            r2 = LambdaRunner(
+            # 2. All 42/42 runner cases (6 ID shapes x 7 contexts including run.<ID>.json and <ID>.1)
+            # written in a sidecar under results/ MUST be stopped before DONE!
+            clean_doc = _clean_result_doc(adapter, known_ids)
+            case_idx = 0
+            for sid in shape_ids:
+                for ctx_name, fmt in contexts:
+                    case_idx += 1
+                    out_case = tdir / f"runner_case_{case_idx:02d}"
+                    r_case = LambdaRunner(
+                        adapter,
+                        out_case,
+                        split_scheme="lineage",
+                        time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                        offline=True,
+                        db_path=db_file,
+                        expected_db_sha256=db_sha,
+                        known_genome_ids=known_ids,
+                    )
+                    leak_line = fmt(sid)
+
+                    def write_clean_plus_leaky_sidecar(unit, env, rdir, msg=leak_line):
+                        res_p = rdir / "clean.result.json"
+                        write_result_atomic(res_p, clean_doc, known_genome_ids=known_ids)
+                        (rdir / "sidecar_notes.txt").write_text(msg + "\n", encoding="utf-8")
+                        return res_p
+
+                    with self.subTest(runner_shape=sid, context=ctx_name):
+                        with self.assertRaisesRegex(BenchError, "genome id hit"):
+                            r_case.run([WorkUnit("u1", "ok")], write_clean_plus_leaky_sidecar)
+                        self.assertFalse((out_case / "DONE").exists())
+                        self.assertTrue((out_case / "FAILED").is_file())
+                        self.assertNotIn(sid, (out_case / "FAILED").read_text(encoding="utf-8"))
+            self.assertEqual(case_idx, 42)
+
+            # 3. Finding 9: a result filename containing a known genome ID is refused before DONE!
+            out_fname = tdir / "leaky_filename"
+            r_fname = LambdaRunner(
                 adapter,
-                out2,
+                out_fname,
                 split_scheme="lineage",
                 time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
                 offline=True,
@@ -489,18 +580,75 @@ class LambdaRunnerTests(unittest.TestCase):
                 expected_db_sha256=db_sha,
                 known_genome_ids=known_ids,
             )
-            clean_doc = _clean_result_doc(adapter, known_ids)
 
-            def write_clean_plus_leaky_sidecar(unit, env, rdir):
-                res_p = rdir / "clean.result.json"
+            def write_leaky_filename(unit, env, rdir):
+                res_p = rdir / f"run.{hyphen_id}.json"
                 write_result_atomic(res_p, clean_doc, known_genome_ids=known_ids)
-                (rdir / "sidecar_notes.txt").write_text(f"note mentioning {hyphen_id}\n", encoding="utf-8")
                 return res_p
 
             with self.assertRaisesRegex(BenchError, "genome id hit"):
-                r2.run([WorkUnit("u1", "ok")], write_clean_plus_leaky_sidecar)
-            self.assertFalse((out2 / "DONE").exists())
-            self.assertTrue((out2 / "FAILED").is_file())
+                r_fname.run([WorkUnit("u1", "ok")], write_leaky_filename)
+            self.assertFalse((out_fname / "DONE").exists())
+            self.assertTrue((out_fname / "FAILED").is_file())
+
+    def test_new_planted_faults_n44_n45_n46_n48_n49(self):
+        """Ruling 163 Finding 16: kills planted faults N44, N45, N46, N48, N49."""
+        # Kills N44: equal-length distinct bytes payloads MUST get different hashes
+        self.assertNotEqual(hash_unit_payload(b"aaaa"), hash_unit_payload(b"bbbb"))
+        self.assertEqual(hash_unit_payload(b"aaaa"), hash_unit_payload(b"aaaa"))
+
+        # Kills N45: sets hashed in sorted deterministic order (independent of hash seed)
+        sample_set = {"zeta", "alpha", "mu", "beta", "omega", "delta", "kappa", "sigma"}
+        self.assertEqual(_canonical_payload_repr(sample_set), sorted(sample_set))
+        cmd = (
+            "import sys; sys.path.insert(0, '.'); "
+            "from scripts.bench.run_lambda import hash_unit_payload; "
+            "print(hash_unit_payload({'zeta','alpha','mu','beta','omega','delta','kappa','sigma'}))"
+        )
+        hashes = set()
+        for seed in ("0", "42"):
+            env = dict(os.environ, PYTHONHASHSEED=seed)
+            proc = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", cmd],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            hashes.add(proc.stdout.strip())
+        self.assertEqual(len(hashes), 1)
+
+        # Kills N46: distinct custom objects get distinct payload hashes via repr()
+        class _CustomTag:
+            def __init__(self, label: str) -> None:
+                self.label = label
+
+            def __repr__(self) -> str:
+                return f"_CustomTag({self.label!r})"
+
+        self.assertNotEqual(hash_unit_payload(_CustomTag("one")), hash_unit_payload(_CustomTag("two")))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # Kills N48: load_known_ids_file preserves exact uppercase/mixed-case IDs
+            mixed_file = tdir / "mixed_ids.txt"
+            mixed_file.write_text("# header comment\nSynIsoGamma99\nSYN-UPPER-01\n", encoding="utf-8")
+            loaded = load_known_ids_file(mixed_file)
+            self.assertEqual(loaded, {"SynIsoGamma99", "SYN-UPPER-01"})
+            self.assertNotIn("synisogamma99", loaded)
+
+            # Kills N49: comment-only text file and empty JSON lists MUST be refused!
+            for fname, content in (
+                ("comments_only.txt", "# only comments\n   \n# nothing here\n"),
+                ("empty_list.json", "[]\n"),
+                ("empty_genomes.json", '{"genomes": []}\n'),
+            ):
+                p = tdir / fname
+                p.write_text(content, encoding="utf-8")
+                with self.subTest(empty_file=fname):
+                    with self.assertRaisesRegex(BenchError, "zero genome IDs"):
+                        load_known_ids_file(p)
 
     def test_cli_guards_and_kills_l15(self):
         """Tests Findings 4, 6, 10, 13, 16 at CLI and kills planted fault L15."""
@@ -634,9 +782,9 @@ class LambdaRunnerTests(unittest.TestCase):
         parsed = json.loads(proc.stdout.strip().splitlines()[-1])
         self.assertEqual(parsed["status"], "DONE")
 
-        # Direct isolated invocation (`python3 -I scripts/bench/run_lambda.py --help`) also works
+        # Direct isolated invocation (`python3 -I -B scripts/bench/run_lambda.py --help`) also works without __pycache__ (Finding 10)
         proc_i = subprocess.run(
-            [sys.executable, "-I", "scripts/bench/run_lambda.py", "--help"],
+            [sys.executable, "-I", "-B", "scripts/bench/run_lambda.py", "--help"],
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
@@ -645,7 +793,7 @@ class LambdaRunnerTests(unittest.TestCase):
         self.assertEqual(
             proc_i.returncode,
             0,
-            f"python3 -I scripts/bench/run_lambda.py --help failed: {proc_i.stderr}",
+            f"python3 -I -B scripts/bench/run_lambda.py --help failed: {proc_i.stderr}",
         )
 
 
