@@ -398,6 +398,9 @@ class DocsAndHygieneTests(unittest.TestCase):
             "src/learn/mod.rs:317",
             "src/predict.rs:38",
             "src/cutoff.rs:32",
+            "inner_failed_grid_points",
+            "inner_all_grid_failed",
+            "inner_all_grid_failed_folds",
         ):
             self.assertIn(token, text, f"missing protocol token in point-mutation-plan.md: {token}")
 

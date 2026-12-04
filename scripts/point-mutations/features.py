@@ -124,23 +124,56 @@ def _fit_standardizer(X: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     `(X - mean) * scale` maps constant columns cleanly to 0.0.
     """
     _need(X.ndim == 2 and X.shape[0] > 0, "cannot fit standardizer on empty matrix")
-    mean = np.mean(X, axis=0, dtype=np.float64)
-    centered = X - mean
-    sd = np.sqrt(np.mean(centered * centered, axis=0, dtype=np.float64))
-    scale = np.divide(1.0, sd, out=np.zeros_like(sd), where=sd > 0.0)
+    _need(bool(np.all(np.isfinite(X))), "features became non-finite during scaling")
+    with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        mean = np.mean(X, axis=0, dtype=np.float64)
+        centered = X - mean
+        sq = centered * centered
+        sd = np.sqrt(np.mean(sq, axis=0, dtype=np.float64))
+        scale = np.divide(1.0, sd, out=np.zeros_like(sd), where=sd > 0.0)
+    _need(
+        bool(np.all(np.isfinite(mean)))
+        and bool(np.all(np.isfinite(centered)))
+        and bool(np.all(np.isfinite(sd)))
+        and bool(np.all(np.isfinite(scale))),
+        "features became non-finite during scaling",
+    )
     return mean, scale
+
+
+def _apply_standardizer(X: np.ndarray, mean: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    """Apply fitted training-fold standardization and refuse any non-finite overflow."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        out = (X - mean) * scale
+    _need(bool(np.all(np.isfinite(out))), "features became non-finite during scaling")
+    return np.where(out == 0.0, 0.0, out)
 
 
 def _deterministic_pca_components(X_scaled: np.ndarray, n_components: int) -> np.ndarray:
     """Fit deterministic sign-canonical PCA components (k x d) on centered/scaled train rows."""
     _need(_is_strict_int(n_components) and n_components >= 1, "pca_components must be an integer >= 1")
+    _need(bool(np.all(np.isfinite(X_scaled))), "features became non-finite during scaling")
     n_samples, n_features = X_scaled.shape
     k = min(n_components, n_samples, n_features)
     if k == 0:
         return np.zeros((0, n_features), dtype=np.float64)
-    # Center explicitly on training rows (even when unstandardized).
-    Xc = X_scaled - np.mean(X_scaled, axis=0, dtype=np.float64)
-    _, _, vt = np.linalg.svd(Xc, full_matrices=False)
+    # Center explicitly on training rows (even when unstandardized) and verify finite values before SVD.
+    with np.errstate(over="ignore", invalid="ignore"):
+        center = np.mean(X_scaled, axis=0, dtype=np.float64)
+        Xc = X_scaled - center
+        norm_sq = np.sum(Xc * Xc, dtype=np.float64)
+    _need(
+        bool(np.all(np.isfinite(center)))
+        and bool(np.all(np.isfinite(Xc)))
+        and bool(np.isfinite(norm_sq)),
+        "features became non-finite during scaling",
+    )
+    try:
+        with np.errstate(over="ignore", invalid="ignore"):
+            _, _, vt = np.linalg.svd(Xc, full_matrices=False)
+    except np.linalg.LinAlgError as exc:
+        raise FeatureError("features became non-finite during scaling") from exc
+    _need(bool(np.all(np.isfinite(vt))), "features became non-finite during scaling")
     comps = np.ascontiguousarray(vt[:k, :], dtype=np.float64)
     # Canonical sign per component: largest absolute coordinate is strictly positive,
     # ties broken deterministically by lowest column index (np.argmax behavior).
@@ -454,8 +487,7 @@ class BurdenEncoder:
         raw = self._raw_counts(isolates)
         if not self.standardize:
             return raw
-        out = (raw - self.mean_) * self.scale_
-        return np.where(out == 0.0, 0.0, out)
+        return _apply_standardizer(raw, self.mean_, self.scale_)
 
     def fit_transform(self, train_isolates: Sequence[Sequence[dict[str, Any]]]) -> np.ndarray:
         return self.fit(train_isolates).transform(train_isolates)
@@ -517,7 +549,7 @@ def _validate_npy_header(
         and dtype.names is None
         and dtype.subdtype is None
         and dtype.itemsize > 0
-        and (np.issubdtype(dtype, np.floating) or np.issubdtype(dtype, np.integer)),
+        and dtype.kind in ("f", "i", "u"),
         "values_npy dtype must be numeric",
     )
     _need(
@@ -649,7 +681,7 @@ def load_foundation_manifest(
         except OSError as exc:
             raise FeatureError(f"cannot read values_npy ({type(exc).__name__})") from exc
         actual_sha = hashlib.sha256(npy_bytes).hexdigest()
-        _need(actual_sha == expected_sha, f"values_npy sha256 mismatch: expected {expected_sha}, got {actual_sha}")
+        _need(actual_sha == expected_sha, "values_npy sha256 mismatch with values_sha256")
         expected_shape = (len(samples), len(feature_names))
         _validate_npy_header(
             npy_bytes,
@@ -663,7 +695,10 @@ def load_foundation_manifest(
             raise FeatureError(f"cannot load values_npy ({type(exc).__name__})") from exc
         _need(isinstance(loaded, np.ndarray), "values_npy must contain a single 2D numeric NumPy array")
         _need(
-            np.issubdtype(loaded.dtype, np.floating) or np.issubdtype(loaded.dtype, np.integer),
+            loaded.dtype.kind in ("f", "i", "u")
+            and not loaded.dtype.hasobject
+            and loaded.dtype.names is None
+            and loaded.dtype.subdtype is None,
             "values_npy dtype must be numeric",
         )
         _need(loaded.ndim == 2 and loaded.shape == expected_shape,
@@ -873,10 +908,12 @@ class FoundationScoreAdapter:
         # Fit missing-value imputation strictly on training rows.
         if self.impute_missing:
             col_means = np.zeros(X.shape[1], dtype=np.float64)
-            for j in range(X.shape[1]):
-                col = X[:, j]
-                valid = col[~np.isnan(col)]
-                col_means[j] = float(np.mean(valid)) if valid.size > 0 else 0.0
+            with np.errstate(over="ignore", invalid="ignore"):
+                for j in range(X.shape[1]):
+                    col = X[:, j]
+                    valid = col[~np.isnan(col)]
+                    col_means[j] = float(np.mean(valid, dtype=np.float64)) if valid.size > 0 else 0.0
+            _need(bool(np.all(np.isfinite(col_means))), "features became non-finite during scaling")
             self.impute_means_ = col_means
             X = self._apply_imputation(X, col_means)
         else:
@@ -885,14 +922,17 @@ class FoundationScoreAdapter:
 
         if self.standardize:
             self.mean_, self.scale_ = _fit_standardizer(X)
-            Xs = (X - self.mean_) * self.scale_
+            Xs = _apply_standardizer(X, self.mean_, self.scale_)
         else:
             self.mean_ = np.zeros(X.shape[1], dtype=np.float64)
             self.scale_ = np.ones(X.shape[1], dtype=np.float64)
             Xs = X
 
         if self.pca_components is not None:
-            self.pca_center_ = np.mean(Xs, axis=0, dtype=np.float64)
+            with np.errstate(over="ignore", invalid="ignore"):
+                pca_center = np.mean(Xs, axis=0, dtype=np.float64)
+            _need(bool(np.all(np.isfinite(pca_center))), "features became non-finite during scaling")
+            self.pca_center_ = pca_center
             self.components_ = _deterministic_pca_components(Xs, self.pca_components)
             self.feature_names_ = tuple(f"pc_{i}" for i in range(self.components_.shape[0]))
         else:
@@ -913,9 +953,18 @@ class FoundationScoreAdapter:
             X = self._apply_imputation(X, self.impute_means_)
         else:
             _need(bool(np.all(np.isfinite(X))), "non-finite values in foundation matrix")
-        Xs = (X - self.mean_) * self.scale_
+        if self.standardize:
+            Xs = _apply_standardizer(X, self.mean_, self.scale_)
+        else:
+            Xs = X
         if self.components_ is not None and self.pca_center_ is not None:
-            out = (Xs - self.pca_center_) @ self.components_.T
+            with np.errstate(over="ignore", invalid="ignore"):
+                centered = Xs - self.pca_center_
+                out = centered @ self.components_.T
+            _need(
+                bool(np.all(np.isfinite(centered))) and bool(np.all(np.isfinite(out))),
+                "features became non-finite during scaling",
+            )
         else:
             out = Xs
         return np.where(out == 0.0, 0.0, out)

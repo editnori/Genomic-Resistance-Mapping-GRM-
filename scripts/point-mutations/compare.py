@@ -103,6 +103,7 @@ ARM_KEYS = frozenset({
     "constant_folds",
     "null_fit_folds",
     "unconverged_folds",
+    "inner_all_grid_failed_folds",
     "folds",
 })
 
@@ -117,6 +118,8 @@ FOLD_KEYS = frozenset({
     "converged",
     "null_fit",
     "constant",
+    "inner_failed_grid_points",
+    "inner_all_grid_failed",
     "calls",
 })
 
@@ -166,6 +169,13 @@ def _is_strict_int(v: Any) -> bool:
 
 def _is_strict_num(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _require_utf8_text(text: str, label: str) -> None:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise Refuse(f"{label} is not valid UTF-8") from exc
 
 
 def _read_json_object(path: Path, label: str) -> tuple[dict[str, Any], bytes]:
@@ -298,17 +308,30 @@ class ExportDataset:
         _need(m.get("format") == "grm-dataset-export-v1", "not a grm-dataset-export-v1 file")
         rev = m.get("evaluation_revision")
         _need(_is_strict_int(rev) and rev == REVISION, f"evaluation_revision must be {REVISION}")
-        _need(isinstance(m.get("id"), str) and bool(m["id"].strip()), "export missing non-empty string 'id'")
+        if "dataset" in m and isinstance(m["dataset"], str):
+            _require_utf8_text(m["dataset"], "export 'dataset'")
+        export_id = m.get("id")
+        _need(isinstance(export_id, str) and bool(export_id.strip()), "export missing non-empty string 'id'")
+        _require_utf8_text(export_id, "export 'id'")
         _need(
-            isinstance(m.get("input_fingerprint"), str) and bool(m["input_fingerprint"].strip()),
+            EA.GENOME_ID_SHAPE_RE.search(export_id) is None,
+            "export_id contains disallowed genome-ID shape",
+        )
+        input_fp = m.get("input_fingerprint")
+        _need(
+            isinstance(input_fp, str) and bool(input_fp.strip()),
             "export missing non-empty string 'input_fingerprint'",
+        )
+        _require_utf8_text(input_fp, "export 'input_fingerprint'")
+        _need(
+            EA.GENOME_ID_SHAPE_RE.search(input_fp) is None,
+            "input_fingerprint contains disallowed genome-ID shape",
         )
         raw_samples = m.get("samples")
         _need(isinstance(raw_samples, list) and len(raw_samples) > 0, "invalid samples list in export")
-        _need(
-            all(isinstance(s, str) and bool(s.strip()) for s in raw_samples),
-            "export samples must be non-empty strings",
-        )
+        for s_idx, s in enumerate(raw_samples):
+            _need(isinstance(s, str) and bool(s.strip()), "export samples must be non-empty strings")
+            _require_utf8_text(s, f"export samples[{s_idx}]")
         self.samples: tuple[str, ...] = tuple(raw_samples)
         self.n: int = len(self.samples)
         _need(len(set(self.samples)) == self.n, "export lists duplicate sample ids")
@@ -371,6 +394,8 @@ def load_folds(
     fold_file: str | Path | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], int, str | None]:
     """Load and verify outer + inner fold definitions without leaking test rows."""
+    _need(isinstance(scheme, str), "unsupported scheme")
+    _require_utf8_text(scheme, "scheme")
     _need(_is_strict_int(seed), "seed must be an integer")
     if scheme in DRAWN_SCHEMES:
         _need(fold_file is None, f"fold_file cannot be provided for drawn scheme {scheme!r}")
@@ -424,7 +449,11 @@ def load_folds(
         doc, fbytes = _read_json_object(fpath, "fold file")
         ff_sha = hashlib.sha256(fbytes).hexdigest()
         _need(doc.get("format") == "grm-fold-file-v1", "not a grm-fold-file-v1 file")
+        if isinstance(doc.get("dataset"), str):
+            _require_utf8_text(doc["dataset"], "fold file 'dataset'")
         _need(doc.get("dataset") == export.meta["id"], "fold file dataset differs from export")
+        if isinstance(doc.get("scheme"), str):
+            _require_utf8_text(doc["scheme"], "fold file 'scheme'")
         _need(doc.get("scheme") == STUDY_SCHEME, f"fold file scheme must be {STUDY_SCHEME!r}")
         raw_test = doc.get("test")
         raw_train = doc.get("train")
@@ -435,14 +464,20 @@ def load_folds(
                 isinstance(ids, list) and all(isinstance(g, str) and bool(g.strip()) for g in ids),
                 f"fold file test[{f_idx}] must be a list of non-empty strings",
             )
+            for g in ids:
+                _require_utf8_text(g, f"fold file test[{f_idx}] sample id")
         _need(
             isinstance(raw_train, list) and all(isinstance(g, str) and bool(g.strip()) for g in raw_train),
             "fold file 'train' must be a list of non-empty strings",
         )
+        for g in raw_train:
+            _require_utf8_text(g, "fold file 'train' sample id")
         _need(
             isinstance(raw_unused, list) and all(isinstance(g, str) and bool(g.strip()) for g in raw_unused),
             "fold file 'unused' must be a list of non-empty strings",
         )
+        for g in raw_unused:
+            _require_utf8_text(g, "fold file 'unused' sample id")
 
         col = {g: i for i, g in enumerate(export.samples)}
         roles = np.full(export.n, -3, dtype=np.int64)
@@ -600,8 +635,7 @@ class Kmer31FoldEncoder:
         X = self._dense[idx][:, self.selected_cols_].astype(np.float64)
         if not self.standardize:
             return X
-        out = (X - self.mean_) * self.scale_
-        return np.where(out == 0.0, 0.0, out)
+        return FT._apply_standardizer(X, self.mean_, self.scale_)
 
     def state_fingerprint(self) -> str:
         _need(self.fitted_, "Kmer31FoldEncoder must be fitted before fingerprinting")
@@ -1070,6 +1104,9 @@ def _evaluate_arm_fold(
         if best_choice is None or key < best_choice[0]:
             best_choice = (key, li)
 
+    inner_failed_grid_points = int(sum(1 for failed in inner_failed if failed))
+    inner_all_grid_failed = int(best_choice is None)
+
     # Fallback if every inner grid point failed convergence: still pick lowest loss deterministically.
     if best_choice is None:
         for li, lam in enumerate(lambda_grid):
@@ -1102,6 +1139,8 @@ def _evaluate_arm_fold(
         "converged": int(refit["converged"]),
         "null_fit": int(refit["null_fit"]),
         "constant": constant,
+        "inner_failed_grid_points": inner_failed_grid_points,
+        "inner_all_grid_failed": inner_all_grid_failed,
         "calls": fold_calls(te_scores, y[te_idx]),
     }
     fit_state = {
@@ -1192,6 +1231,7 @@ def compare_representations(
             "constant_folds": sum(r["constant"] for r in fold_rows),
             "null_fit_folds": sum(r["null_fit"] for r in fold_rows),
             "unconverged_folds": sum(1 - r["converged"] for r in fold_rows),
+            "inner_all_grid_failed_folds": int(sum(r["inner_all_grid_failed"] for r in fold_rows)),
             "folds": fold_rows,
         })
 

@@ -587,6 +587,57 @@ class ExposureAuditTests(unittest.TestCase):
             EA.min_claim_ceiling([sentinel])
         self.assertNotIn(sentinel, str(ctx_ceil.exception))
 
+    def test_audit_strings_with_non_ascii_dotted_digits_are_refused(self):
+        non_ascii_ver = chr(0x0662) + "." + chr(0x0660)
+        dotted_cases = (
+            ("checkpoint_id", lambda r: r.__setitem__("checkpoint_id", f"synthetic/esm2_v{non_ascii_ver}")),
+            ("training_corpus.name", lambda r: r["training_corpus"].__setitem__("name", f"BacterialCorpus {non_ascii_ver}")),
+            ("training_corpus.version_or_cutoff", lambda r: r["training_corpus"].__setitem__("version_or_cutoff", non_ascii_ver)),
+            ("training_corpus.sources", lambda r: r["training_corpus"].__setitem__("sources", ["UniRef50", f"RefSeq {non_ascii_ver}"])),
+            ("training_corpus.taxonomic_scope", lambda r: r["training_corpus"].__setitem__("taxonomic_scope", f"prokaryotic_v{non_ascii_ver}")),
+            ("audit_evidence.method", lambda r: r["audit_evidence"].__setitem__("method", f"audit_v{non_ascii_ver}")),
+            ("audit_evidence.notes", lambda r: r["audit_evidence"].__setitem__("notes", f"Checked corpus release {non_ascii_ver}.")),
+        )
+        for field_name, mutator in dotted_cases:
+            with self.subTest(field=field_name):
+                rec = sample_exposure_audit()
+                mutator(rec)
+                with self.assertRaisesRegex(EA.AuditError, "genome-id shape"):
+                    EA.validate_exposure_audit(rec, now_utc=FIXED_CLOCK)
+
+    def test_non_string_checked_at_utc_and_claimed_ceiling_refused_without_type_error(self):
+        script = SCRIPTS_DIR / "exposure_audit.py"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cases = (
+                ("checked_at_utc_number", lambda r: r["audit_evidence"].__setitem__("checked_at_utc", 12345)),
+                ("checked_at_utc_list", lambda r: r["audit_evidence"].__setitem__("checked_at_utc", ["2026-11-27T00:00:00Z"])),
+                ("claimed_ceiling_list", lambda r: r.__setitem__("claimed_ceiling", ["retrospective_only"])),
+                ("claimed_ceiling_number", lambda r: r.__setitem__("claimed_ceiling", 123)),
+            )
+            for tag, mutator in cases:
+                with self.subTest(case=tag):
+                    rec = sample_exposure_audit()
+                    mutator(rec)
+                    with self.assertRaises(EA.AuditError) as ctx:
+                        EA.validate_exposure_audit(rec, now_utc=FIXED_CLOCK)
+                    self.assertIs(type(ctx.exception), EA.AuditError)
+
+                    fpath = td_path / f"{tag}.json"
+                    fpath.write_text(json.dumps(rec), encoding="utf-8")
+                    done = subprocess.run(
+                        [sys.executable, "-I", "-B", "-W", "error", str(script), "validate", str(fpath)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(done.returncode, 1, f"{tag}: stderr={done.stderr!r}")
+                    self.assertEqual(done.stdout, "")
+                    self.assertNotIn("Traceback", done.stderr)
+                    self.assertNotIn("TypeError", done.stderr)
+                    self.assertTrue(done.stderr.startswith("exposure_audit.py: refused: "))
+                    self.assertEqual(len(done.stderr.strip().splitlines()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

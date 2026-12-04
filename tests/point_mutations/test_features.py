@@ -312,6 +312,33 @@ class BurdenEncoderTests(unittest.TestCase):
         with self.assertRaises(FT.FeatureError):
             FT.BurdenEncoder(target_genes=[loc_1], regions=123)
 
+    def test_standardizer_and_burden_overflow_refuse_cleanly(self):
+        extreme_alt = np.array([[-1e308, 1e308], [1e308, -1e308]], dtype=np.float64)
+        with self.assertRaisesRegex(FT.FeatureError, "non-finite during scaling"):
+            FT._fit_standardizer(extreme_alt)
+
+        extreme_same = np.array([[1e308], [1e308]], dtype=np.float64)
+        with self.assertRaisesRegex(FT.FeatureError, "non-finite during scaling"):
+            FT._fit_standardizer(extreme_same)
+
+        with self.assertRaisesRegex(FT.FeatureError, "non-finite during scaling"):
+            FT._apply_standardizer(
+                np.array([[1e308]], dtype=np.float64),
+                np.array([0.0], dtype=np.float64),
+                np.array([10.0], dtype=np.float64),
+            )
+
+        loc_1 = synthetic_locus(1)
+        enc = FT.BurdenEncoder(target_genes=[loc_1], standardize=True)
+        enc.fit([
+            [{"gene": loc_1, "change": synthetic_change("mis", 10), "pos": 10, "kind": "missense"}],
+            [],
+        ])
+        enc.scale_ = np.full_like(enc.scale_, 1e308)
+        enc.mean_ = np.full_like(enc.mean_, -1e308)
+        with self.assertRaisesRegex(FT.FeatureError, "non-finite during scaling"):
+            enc.transform([[{"gene": loc_1, "change": synthetic_change("mis", 10), "pos": 10, "kind": "missense"}]])
+
 
 class FoundationScoreAdapterTests(unittest.TestCase):
     def test_missing_or_invalid_exposure_audit_and_dup_json_keys_are_refused(self):
@@ -916,6 +943,218 @@ class FoundationScoreAdapterTests(unittest.TestCase):
                             FT.load_foundation_manifest(manifest, base_dir=td_path)
                         self.assertEqual(load_spy.call_count, 0)
                         self.assertNotIn(sentinel, str(ctx.exception))
+
+    def test_scaling_overflow_refused_before_svd_with_and_without_pca(self):
+        ids = synthetic_sample_ids(4, seed=741)
+        extreme_values = [
+            [-1e308, 1e308],
+            [1e308, -1e308],
+            [-1e308, 1e308],
+            [1e308, -1e308],
+        ]
+        manifest = {
+            "format": "grm-rep-foundation-v1",
+            "dataset": "syn_overflow_probe",
+            "representation_kind": "embedding",
+            "exposure_audit": sample_exposure_audit(),
+            "samples": ids,
+            "feature_names": ["dim_a", "dim_b"],
+            "values": extreme_values,
+        }
+        idx = np.arange(4, dtype=np.int64)
+
+        for std_flag, pca_k in ((True, 2), (True, None), (False, 2)):
+            with self.subTest(standardize=std_flag, pca_components=pca_k):
+                ad = FT.FoundationScoreAdapter(manifest, standardize=std_flag, pca_components=pca_k)
+                with mock.patch.object(FT.np.linalg, "svd", wraps=FT.np.linalg.svd) as svd_spy:
+                    with self.assertRaisesRegex(FT.FeatureError, "non-finite during scaling"):
+                        ad.fit_transform(idx)
+                    self.assertEqual(svd_spy.call_count, 0)
+
+        # Direct _deterministic_pca_components must also stop before svd on extreme finite values.
+        with mock.patch.object(FT.np.linalg, "svd", wraps=FT.np.linalg.svd) as svd_spy:
+            with self.assertRaisesRegex(FT.FeatureError, "non-finite during scaling"):
+                FT._deterministic_pca_components(np.asarray(extreme_values, dtype=np.float64), 2)
+            self.assertEqual(svd_spy.call_count, 0)
+
+        # Eval-time transform overflow (small train spread -> large scale_, extreme eval row).
+        eval_overflow = copy.deepcopy(manifest)
+        eval_overflow["values"] = [
+            [-0.1, 0.1],
+            [0.1, -0.1],
+            [-0.1, 0.1],
+            [1e308, -1e308],
+        ]
+        for pca_k in (2, None):
+            with self.subTest(eval_overflow_pca=pca_k):
+                ad_eval = FT.FoundationScoreAdapter(eval_overflow, standardize=True, pca_components=pca_k)
+                ad_eval.fit(np.array([0, 1, 2], dtype=np.int64))
+                with self.assertRaisesRegex(FT.FeatureError, "non-finite during scaling"):
+                    ad_eval.transform(np.array([3], dtype=np.int64))
+
+        # Imputation-mean overflow with impute_missing=True must also refuse cleanly.
+        imp_overflow = copy.deepcopy(manifest)
+        imp_overflow["values"] = [
+            [1e308, 1.0],
+            [1e308, 2.0],
+            [None, 3.0],
+            [1e308, 4.0],
+        ]
+        ad_imp = FT.FoundationScoreAdapter(imp_overflow, standardize=True, impute_missing=True)
+        with self.assertRaisesRegex(FT.FeatureError, "non-finite during scaling"):
+            ad_imp.fit(idx)
+
+    def test_values_npy_digest_mismatch_redacts_both_digests(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            arr = np.asarray(fx["foundation_doc"]["values"], dtype=np.float64)
+            npy_path = td_path / "emb_digest_redact.npy"
+            np.save(npy_path, arr)
+            actual_sha = hashlib.sha256(npy_path.read_bytes()).hexdigest()
+            expected_sha = hashlib.sha256(b"mismatched-expected-digest").hexdigest()
+            self.assertNotEqual(actual_sha, expected_sha)
+
+            manifest = copy.deepcopy(fx["foundation_doc"])
+            del manifest["values"]
+            manifest["values_npy"] = npy_path.name
+            manifest["values_sha256"] = expected_sha
+
+            with self.assertRaisesRegex(FT.FeatureError, "sha256 mismatch") as ctx_load:
+                FT.load_foundation_manifest(manifest, base_dir=td_path)
+            self.assertNotIn(expected_sha, str(ctx_load.exception))
+            self.assertNotIn(actual_sha, str(ctx_load.exception))
+
+            with self.assertRaisesRegex(FT.FeatureError, "sha256 mismatch") as ctx_ad:
+                FT.FoundationScoreAdapter(manifest, export_meta=fx["export_meta"], base_dir=td_path)
+            self.assertNotIn(expected_sha, str(ctx_ad.exception))
+            self.assertNotIn(actual_sha, str(ctx_ad.exception))
+
+    def test_values_npy_refuses_timedelta64_and_datetime64_before_np_load(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            n_rows = len(fx["samples"])
+            n_cols = len(fx["foundation_doc"]["feature_names"])
+
+            for label, dt in (
+                ("timedelta64", np.dtype("timedelta64[ns]")),
+                ("datetime64", np.dtype("datetime64[ns]")),
+            ):
+                with self.subTest(bad_dtype=label):
+                    buf = io.BytesIO()
+                    np.save(buf, np.zeros((n_rows, n_cols), dtype=dt))
+                    manifest = self._manifest_for_npy(fx["foundation_doc"], td_path, f"bad_{label}.npy", buf.getvalue())
+                    with mock.patch.object(FT.np, "load", wraps=FT.np.load) as load_spy:
+                        with self.assertRaisesRegex(FT.FeatureError, "dtype must be numeric"):
+                            FT.load_foundation_manifest(manifest, base_dir=td_path)
+                        self.assertEqual(load_spy.call_count, 0)
+                        with self.assertRaisesRegex(FT.FeatureError, "dtype must be numeric"):
+                            FT.FoundationScoreAdapter(manifest, export_meta=fx["export_meta"], base_dir=td_path)
+                        self.assertEqual(load_spy.call_count, 0)
+
+            # Valid float, signed integer, and unsigned integer kinds still load cleanly.
+            for label, dt in (
+                ("float_kind", np.float32),
+                ("signed_int_kind", np.int64),
+                ("unsigned_int_kind", np.uint8),
+            ):
+                with self.subTest(valid_dtype=label):
+                    buf = io.BytesIO()
+                    arr = np.ones((n_rows, n_cols), dtype=dt)
+                    np.save(buf, arr)
+                    manifest = self._manifest_for_npy(fx["foundation_doc"], td_path, f"ok_{label}.npy", buf.getvalue())
+                    _, loaded, _ = FT.load_foundation_manifest(manifest, base_dir=td_path)
+                    self.assertEqual(loaded.shape, (n_rows, n_cols))
+                    self.assertEqual(loaded.dtype, np.float64)
+
+    def test_foundation_loader_and_fold_samples_direct_fault_guards(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            base_doc = fx["foundation_doc"]
+            arr = np.asarray(base_doc["values"], dtype=np.float64)
+
+            # Truncated .npy header raises exact FeatureError (not plain ValueError) before np.load.
+            for tlabel, raw_trunc in (
+                ("trunc_magic", b"\x93NUMPY\x01"),
+                ("trunc_len", b"\x93NUMPY\x01\x00"),
+                ("trunc_body", b"\x93NUMPY\x01\x00\x40\x00{'descr':"),
+            ):
+                with self.subTest(truncated_header=tlabel):
+                    manifest = self._manifest_for_npy(base_doc, td_path, f"{tlabel}.npy", raw_trunc)
+                    with mock.patch.object(FT.np, "load", wraps=FT.np.load) as load_spy:
+                        with self.assertRaises(FT.FeatureError) as ctx:
+                            FT.load_foundation_manifest(manifest, base_dir=td_path)
+                        self.assertIs(type(ctx.exception), FT.FeatureError)
+                        self.assertEqual(load_spy.call_count, 0)
+
+            # Repeated sample ID refused directly on load_foundation_manifest.
+            dup_samples = copy.deepcopy(base_doc)
+            dup_samples["samples"][1] = dup_samples["samples"][0]
+            with self.assertRaisesRegex(FT.FeatureError, "duplicate sample"):
+                FT.load_foundation_manifest(dup_samples)
+
+            # Repeated feature_names refused directly on load_foundation_manifest.
+            dup_feats = copy.deepcopy(base_doc)
+            dup_feats["feature_names"][1] = dup_feats["feature_names"][0]
+            with self.assertRaisesRegex(FT.FeatureError, "duplicate feature_names"):
+                FT.load_foundation_manifest(dup_feats)
+
+            # Manifest with both values and values_npy refused directly on load_foundation_manifest.
+            npy_path = td_path / "both_emb.npy"
+            np.save(npy_path, arr)
+            both_doc = copy.deepcopy(base_doc)
+            both_doc["values_npy"] = npy_path.name
+            both_doc["values_sha256"] = hashlib.sha256(npy_path.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(FT.FeatureError, "exactly one"):
+                FT.load_foundation_manifest(both_doc, base_dir=td_path)
+
+            # Short inline row raises exact FeatureError (not plain ValueError).
+            short_row = copy.deepcopy(base_doc)
+            short_row["values"][0] = short_row["values"][0][:-1]
+            with self.assertRaisesRegex(FT.FeatureError, "length does not match") as ctx_short:
+                FT.load_foundation_manifest(short_row)
+            self.assertIs(type(ctx_short.exception), FT.FeatureError)
+
+            # Huge integer cell (10**400) raises exact FeatureError (not OverflowError), both dict and JSON file.
+            huge_cell = copy.deepcopy(base_doc)
+            huge_cell["values"][0][0] = 10 ** 400
+            with self.assertRaisesRegex(FT.FeatureError, "overflows float64") as ctx_huge:
+                FT.load_foundation_manifest(huge_cell)
+            self.assertIs(type(ctx_huge.exception), FT.FeatureError)
+            huge_path = td_path / "huge_cell_manifest.json"
+            huge_path.write_text(json.dumps(huge_cell), encoding="utf-8")
+            with self.assertRaisesRegex(FT.FeatureError, "overflows float64") as ctx_huge_file:
+                FT.load_foundation_manifest(huge_path)
+            self.assertIs(type(ctx_huge_file.exception), FT.FeatureError)
+
+            # +/-inf values refused directly on load_foundation_manifest (inline and .npy).
+            for inf_label, inf_val in (("pos_inf", float("inf")), ("neg_inf", float("-inf"))):
+                with self.subTest(inf_inline=inf_label):
+                    inf_doc = copy.deepcopy(base_doc)
+                    inf_doc["values"][0][0] = inf_val
+                    with self.assertRaisesRegex(FT.FeatureError, "cannot contain"):
+                        FT.load_foundation_manifest(inf_doc)
+
+            inf_arr = arr.copy()
+            inf_arr[0, 0] = np.inf
+            inf_buf = io.BytesIO()
+            np.save(inf_buf, inf_arr)
+            inf_npy_doc = self._manifest_for_npy(base_doc, td_path, "inf_vals.npy", inf_buf.getvalue())
+            with self.assertRaisesRegex(FT.FeatureError, "cannot contain"):
+                FT.load_foundation_manifest(inf_npy_doc, base_dir=td_path)
+
+            # Fold file listing a sample twice refused directly on fold_file_samples.
+            dup_in_test = copy.deepcopy(fx["fold_doc"])
+            dup_in_test["test"][0].append(fx["samples"][0])
+            with self.assertRaisesRegex(FT.FeatureError, "more than once"):
+                FT.fold_file_samples(dup_in_test)
+
+            dup_across_roles = copy.deepcopy(fx["fold_doc"])
+            dup_across_roles["train"] = [fx["samples"][0]]
+            with self.assertRaisesRegex(FT.FeatureError, "more than once"):
+                FT.fold_file_samples(dup_across_roles)
 
 
 if __name__ == "__main__":

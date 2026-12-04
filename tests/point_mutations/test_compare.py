@@ -198,6 +198,117 @@ class L2LogisticSolverAndScreeningTests(unittest.TestCase):
         # Unconverged 1e-3 must be rejected; converged 10.0 beats converged 100.0.
         self.assertEqual(row["picked_lambda"], 10.0)
         self.assertEqual(row["converged"], 1)
+        self.assertEqual(row["inner_failed_grid_points"], 1)
+        self.assertEqual(row["inner_all_grid_failed"], 0)
+
+    def test_fit_l2_logistic_refuses_bool_lambda_and_tol(self):
+        X = np.array([[1.0], [-1.0], [1.0], [-1.0]], dtype=np.float64)
+        y = np.array([True, False, True, False], dtype=bool)
+        for bad_lam in (True, False):
+            with self.subTest(bad_lam=bad_lam):
+                with self.assertRaisesRegex(CMP.Refuse, "lambda must be finite"):
+                    CMP.fit_l2_logistic(X, y, bad_lam)
+        for bad_tol in (True, False):
+            with self.subTest(bad_tol=bad_tol):
+                with self.assertRaisesRegex(CMP.Refuse, "tol must be finite"):
+                    CMP.fit_l2_logistic(X, y, 1.0, tol=bad_tol)
+
+        with tempfile.TemporaryDirectory() as td:
+            fx = build_synthetic_dataset(Path(td))
+            export = CMP.ExportDataset(fx["export_dir"])
+            arm = CMP.make_kmer31_arm(export, floor=3)
+            with self.assertRaisesRegex(CMP.Refuse, "lambda_grid"):
+                CMP.compare_representations(export, "lineage", 42, [arm], lambda_grid=(True,))
+            with self.assertRaisesRegex(CMP.Refuse, "tol must be finite"):
+                CMP.compare_representations(export, "lineage", 42, [arm], tol=True)
+
+    def test_inner_grid_failure_counts_partial_and_all_failed_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            fx = build_synthetic_dataset(Path(td))
+            export = CMP.ExportDataset(fx["export_dir"])
+
+            # Case 1: 1 of 7 inner grid points fails convergence (1e-3 at max_iter=7); remaining 6 converge.
+            x_partial = np.where(export.y, 2.0, -2.0)[:, None]
+            _, folds, _, _ = CMP.load_folds(export, "lineage", 42)
+            in_tr_0 = np.flatnonzero(folds[0]["train"] & (folds[0]["inner"] != 0))
+            self.assertFalse(CMP.fit_l2_logistic(x_partial[in_tr_0], export.y[in_tr_0], 1e-3, max_iter=7)["converged"])
+            for lam in CMP.DEFAULT_LAMBDA_GRID[1:]:
+                self.assertTrue(CMP.fit_l2_logistic(x_partial[in_tr_0], export.y[in_tr_0], lam, max_iter=7)["converged"])
+
+            arm_partial = CMP.ArmSpec(
+                "partial_grid_fail",
+                "synthetic_probe",
+                lambda tr, ev, y_tr: (x_partial[tr], x_partial[ev], None),
+            )
+            rep_partial, _ = CMP.compare_representations(
+                export, "lineage", 42, [arm_partial], max_iter=7
+            )
+            arm_p_rep = rep_partial["arms"][0]
+            self.assertEqual(arm_p_rep["inner_all_grid_failed_folds"], 0)
+            for frow in arm_p_rep["folds"]:
+                self.assertEqual(frow["inner_failed_grid_points"], 1)
+                self.assertEqual(frow["inner_all_grid_failed"], 0)
+                self.assertEqual(frow["picked_lambda"], 1e-2)
+
+            # Case 2: all 7 of 7 inner grid points fail convergence (scale=10 at max_iter=1);
+            # deterministic lowest-loss fallback still picks lambda cleanly.
+            x_all = np.where(export.y, 10.0, -10.0)[:, None]
+            for lam in CMP.DEFAULT_LAMBDA_GRID:
+                self.assertFalse(CMP.fit_l2_logistic(x_all[in_tr_0], export.y[in_tr_0], lam, max_iter=1)["converged"])
+
+            arm_all = CMP.ArmSpec(
+                "all_grid_fail",
+                "synthetic_probe",
+                lambda tr, ev, y_tr: (x_all[tr], x_all[ev], None),
+            )
+            rep_all_a, _ = CMP.compare_representations(
+                export, "lineage", 42, [arm_all], max_iter=1
+            )
+            rep_all_b, _ = CMP.compare_representations(
+                export, "lineage", 42, [arm_all], max_iter=1
+            )
+            self.assertEqual(CMP.dump_report(rep_all_a), CMP.dump_report(rep_all_b))
+            arm_a_rep = rep_all_a["arms"][0]
+            self.assertEqual(arm_a_rep["inner_all_grid_failed_folds"], len(folds))
+            self.assertGreaterEqual(arm_a_rep["inner_all_grid_failed_folds"], 1)
+            for frow in arm_a_rep["folds"]:
+                self.assertEqual(frow["inner_failed_grid_points"], 7)
+                self.assertEqual(frow["inner_all_grid_failed"], 1)
+                self.assertEqual(frow["picked_lambda"], 1e-3)
+
+            # Case 3: all 7 grid points fail with tied losses -> fallback tie rule picks largest lambda (1000.0).
+            def _all_fail_null(X_in, y_in, lam, **kwargs):
+                del y_in, lam, kwargs
+                return {
+                    "coef": np.zeros(X_in.shape[1], dtype=np.float64),
+                    "intercept": 0.0,
+                    "converged": False,
+                    "n_iter": 1,
+                    "null_fit": True,
+                    "grad_norm": 1.0,
+                }
+
+            with mock.patch.object(CMP, "fit_l2_logistic", side_effect=_all_fail_null):
+                rep_tied, _ = CMP.compare_representations(export, "lineage", 42, [arm_all], max_iter=1)
+            arm_t_rep = rep_tied["arms"][0]
+            self.assertEqual(arm_t_rep["inner_all_grid_failed_folds"], len(folds))
+            for frow in arm_t_rep["folds"]:
+                self.assertEqual(frow["inner_failed_grid_points"], 7)
+                self.assertEqual(frow["inner_all_grid_failed"], 1)
+                self.assertEqual(frow["picked_lambda"], 1000.0)
+
+            # validate_report must refuse reports missing any of the three new inner-failure count keys.
+            missing_arm_key = copy.deepcopy(rep_partial)
+            del missing_arm_key["arms"][0]["inner_all_grid_failed_folds"]
+            with self.assertRaisesRegex(CMP.Refuse, "arm keys mismatch"):
+                CMP.validate_report(missing_arm_key, forbidden_ids=export.samples)
+
+            for fold_key in ("inner_failed_grid_points", "inner_all_grid_failed"):
+                with self.subTest(missing_fold_key=fold_key):
+                    missing_f = copy.deepcopy(rep_partial)
+                    del missing_f["arms"][0]["folds"][0][fold_key]
+                    with self.assertRaisesRegex(CMP.Refuse, "fold keys mismatch"):
+                        CMP.validate_report(missing_f, forbidden_ids=export.samples)
 
 
 class CompareEndToEndTests(unittest.TestCase):
@@ -640,11 +751,18 @@ class CompareEndToEndTests(unittest.TestCase):
             first_sample = fx["samples"][0]
             first_locus = fx["target_genes"][0]
 
-            def _make_export(tag: str, meta_bytes: bytes | None, *, include_matrix: bool = True, meta_is_dir: bool = False) -> Path:
+            def _make_export(
+                tag: str,
+                meta_bytes: bytes | None,
+                *,
+                include_matrix: bool = True,
+                matrix_bytes: bytes | None = None,
+                meta_is_dir: bool = False,
+            ) -> Path:
                 edir = td_path / f"exp_{tag}"
                 edir.mkdir(parents=True, exist_ok=True)
                 if include_matrix:
-                    (edir / "matrix.bin").write_bytes(base_matrix)
+                    (edir / "matrix.bin").write_bytes(base_matrix if matrix_bytes is None else matrix_bytes)
                 if meta_is_dir:
                     (edir / "dataset.json").mkdir()
                 elif meta_bytes is not None:
@@ -670,7 +788,7 @@ class CompareEndToEndTests(unittest.TestCase):
             def _run_expect_refused(case_name: str, extra_args: list[str], *, out_path: Path | None = None) -> None:
                 target_out = out_path if out_path is not None else (td_path / f"refused_{case_name}.json")
                 done = subprocess.run(
-                    [sys.executable, "-I", "-B", str(script), "run", *extra_args, "--out", str(target_out)],
+                    [sys.executable, "-I", "-B", "-W", "error", str(script), "run", *extra_args, "--out", str(target_out)],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -725,21 +843,48 @@ class CompareEndToEndTests(unittest.TestCase):
                 edir = _make_export(f"drop_{missing_key}", _meta_drop(missing_key))
                 broken_cases.append((f"export_missing_{missing_key}", ["--export", str(edir), "--scheme", "lineage", "--seed", "42"], None))
 
+            def _rehash_plan(m: dict) -> None:
+                p = m["splits"][0]["plan"]
+                p["sha256"] = CMP.canonical_plan_sha256(p)
+
+            def _set_plan_field(m: dict, key: str, val) -> None:
+                m["splits"][0]["plan"][key] = val
+                _rehash_plan(m)
+
+            def _shorten_first_inner_row(m: dict) -> None:
+                m["splits"][0]["plan"]["inner"][0] = m["splits"][0]["plan"]["inner"][0][:-1]
+                _rehash_plan(m)
+
             bad_meta_mutations = (
                 ("rev_bool", lambda m: m.__setitem__("evaluation_revision", True)),
+                ("rev_float", lambda m: m.__setitem__("evaluation_revision", 14.0)),
+                ("id_empty", lambda m: m.__setitem__("id", "")),
+                ("id_blank", lambda m: m.__setitem__("id", "   ")),
                 ("samples_int", lambda m: m.__setitem__("samples", 123)),
                 ("samples_elem_int", lambda m: m["samples"].__setitem__(0, 999)),
+                ("samples_duplicate", lambda m: m["samples"].__setitem__(1, m["samples"][0])),
                 ("resistant_int", lambda m: m.__setitem__("resistant", 123)),
                 ("resistant_str_elem", lambda m: m["resistant"].__setitem__(0, "true")),
                 ("rows_bool", lambda m: m.__setitem__("rows", True)),
                 ("rows_str", lambda m: m.__setitem__("rows", "80")),
                 ("cols_bool", lambda m: m.__setitem__("cols", True)),
+                ("cols_float", lambda m: m.__setitem__("cols", float(len(m["samples"])))),
                 ("words_bool", lambda m: m.__setitem__("words", True)),
+                ("min_support_zero", lambda m: m.__setitem__("min_support", 0)),
                 ("splits_int", lambda m: m.__setitem__("splits", 123)),
+                ("splits_elem_str", lambda m: m.__setitem__("splits", ["not-a-split-object"])),
                 ("splits_plan_null", lambda m: m.__setitem__("splits", [{"plan": None}])),
-                ("plan_k_bool", lambda m: (m["splits"][0]["plan"].__setitem__("k", True), m["splits"][0]["plan"].__setitem__("sha256", CMP.canonical_plan_sha256(m["splits"][0]["plan"])))),
-                ("plan_outer_bad", lambda m: (m["splits"][0]["plan"].__setitem__("outer", ["bad"] * len(m["samples"])), m["splits"][0]["plan"].__setitem__("sha256", CMP.canonical_plan_sha256(m["splits"][0]["plan"])))),
-                ("plan_inner_bad", lambda m: (m["splits"][0]["plan"].__setitem__("inner", "bad"), m["splits"][0]["plan"].__setitem__("sha256", CMP.canonical_plan_sha256(m["splits"][0]["plan"])))),
+                ("plan_k_bool", lambda m: _set_plan_field(m, "k", True)),
+                ("plan_seed_float", lambda m: _set_plan_field(m, "seed", 42.0)),
+                ("plan_repeat_false", lambda m: _set_plan_field(m, "repeat", False)),
+                ("plan_outer_bad", lambda m: _set_plan_field(m, "outer", ["bad"] * len(m["samples"]))),
+                ("plan_outer_short", lambda m: _set_plan_field(m, "outer", m["splits"][0]["plan"]["outer"][:-1])),
+                ("plan_inner_bad", lambda m: _set_plan_field(m, "inner", "bad")),
+                ("plan_inner_extra", lambda m: _set_plan_field(m, "inner", m["splits"][0]["plan"]["inner"] + [list(m["splits"][0]["plan"]["inner"][0])])),
+                ("plan_inner_short", lambda m: _set_plan_field(m, "inner", m["splits"][0]["plan"]["inner"][:-1])),
+                ("plan_inner_row_short", _shorten_first_inner_row),
+                ("dups_number", lambda m: m.__setitem__("duplicates", 5)),
+                ("dups_num_group", lambda m: m.__setitem__("duplicates", [5])),
                 ("dups_bool_idx", lambda m: m.__setitem__("duplicates", [[True, 1]])),
                 ("dups_oob_idx", lambda m: m.__setitem__("duplicates", [[0, 9999]])),
             )
@@ -747,12 +892,54 @@ class CompareEndToEndTests(unittest.TestCase):
                 edir = _make_export(f"mut_{tag}", _meta_with(fn))
                 broken_cases.append((f"export_{tag}", ["--export", str(edir), "--scheme", "lineage", "--seed", "42"], None))
 
+            # Export with 1 word too many per row + matching padded matrix.bin size and sha256.
+            extra_words = int(base_meta["words"]) + 1
+            padded_mat = b"\x00" * (int(base_meta["rows"]) * extra_words * 8)
+            extra_words_meta = copy.deepcopy(base_meta)
+            extra_words_meta["words"] = extra_words
+            extra_words_meta["matrix_sha256"] = hashlib.sha256(padded_mat).hexdigest()
+            edir_extra_words = _make_export(
+                "words_extra",
+                json.dumps(extra_words_meta).encode("utf-8"),
+                matrix_bytes=padded_mat,
+            )
+            broken_cases.append(("export_words_extra", ["--export", str(edir_extra_words), "--scheme", "lineage", "--seed", "42"], None))
+
+            # Export with 8-byte matrix.bin and matching sha256 (size mismatch must stop before reshape).
+            short_mat = b"\x00" * 8
+            short_mat_meta = copy.deepcopy(base_meta)
+            short_mat_meta["matrix_sha256"] = hashlib.sha256(short_mat).hexdigest()
+            edir_short_mat = _make_export(
+                "matrix_short_matching_sha",
+                json.dumps(short_mat_meta).encode("utf-8"),
+                matrix_bytes=short_mat,
+            )
+            broken_cases.append(("export_matrix_short_matching_sha", ["--export", str(edir_short_mat), "--scheme", "lineage", "--seed", "42"], None))
+
+            # Export with 1 bit flipped in matrix.bin (digest mismatch).
+            flipped_mat = bytes([base_matrix[0] ^ 1]) + base_matrix[1:]
+            edir_bitflip = _make_export(
+                "matrix_bit_flip",
+                json.dumps(base_meta).encode("utf-8"),
+                matrix_bytes=flipped_mat,
+            )
+            broken_cases.append(("export_matrix_bit_flip", ["--export", str(edir_bitflip), "--scheme", "lineage", "--seed", "42"], None))
+
             edir_no_mat = _make_export("no_matrix", json.dumps(base_meta).encode("utf-8"), include_matrix=False)
             broken_cases.append(("export_missing_matrix", ["--export", str(edir_no_mat), "--scheme", "lineage", "--seed", "42"], None))
 
             # --- Fold-file (study-whole) broken cases ---
             ff_dir = td_path / "fold_is_dir"
             ff_dir.mkdir()
+            # Fold file with empty test: [] (all samples placed in train so omission check alone cannot hide it).
+            ff_empty_test = {**base_fold, "test": [], "train": list(fx["samples"]), "unused": []}
+            # Fold file listing a cohort sample twice while covering every sample.
+            ff_dup_sample = copy.deepcopy(base_fold)
+            ff_dup_sample["test"][0].append(first_sample)
+            # Fold file omitting one cohort sample while keeping remaining folds class-balanced.
+            ff_omit_sample = copy.deepcopy(base_fold)
+            ff_omit_sample["test"][-1] = ff_omit_sample["test"][-1][:-1]
+
             ff_cases = (
                 ("missing", td_path / "missing_fold.json"),
                 ("dir", ff_dir),
@@ -763,6 +950,9 @@ class CompareEndToEndTests(unittest.TestCase):
                 ("missing_test", _write_json("fold_no_test.json", {k: v for k, v in base_fold.items() if k != "test"})),
                 ("missing_train", _write_json("fold_no_train.json", {k: v for k, v in base_fold.items() if k != "train"})),
                 ("missing_unused", _write_json("fold_no_unused.json", {k: v for k, v in base_fold.items() if k != "unused"})),
+                ("test_empty", _write_json("fold_test_empty.json", ff_empty_test)),
+                ("duplicate_sample", _write_json("fold_dup_sample.json", ff_dup_sample)),
+                ("omits_sample", _write_json("fold_omit_sample.json", ff_omit_sample)),
                 ("test_int", _write_json("fold_test_int.json", {**base_fold, "test": 123})),
                 ("test_elem_int", _write_json("fold_test_elem_int.json", {**base_fold, "test": [123]})),
                 ("test_flat_str", _write_json("fold_test_flat.json", {**base_fold, "test": [first_sample]})),
@@ -788,16 +978,48 @@ class CompareEndToEndTests(unittest.TestCase):
             v_reg_int = copy.deepcopy(base_vars)
             v_reg_int["regions"] = 123
 
+            # All three variant manifest shapes (full target+regions, target_genes only, minimal) with bad dataset / isolates.
+            v_shape_full = copy.deepcopy(base_vars)
+            v_shape_genes = {k: v for k, v in copy.deepcopy(base_vars).items() if k != "regions"}
+            v_shape_minimal = {"dataset": base_vars["dataset"], "isolates": copy.deepcopy(base_vars["isolates"])}
+            var_shape_cases: list[tuple[str, Path]] = []
+            for shape_tag, shape_doc in (
+                ("full", v_shape_full),
+                ("genes_only", v_shape_genes),
+                ("minimal", v_shape_minimal),
+            ):
+                bad_ds = copy.deepcopy(shape_doc)
+                bad_ds["dataset"] = "other_synthetic_dataset"
+                var_shape_cases.append((f"dataset_mismatch_{shape_tag}", _write_json(f"vars_ds_mismatch_{shape_tag}.json", bad_ds)))
+
+                no_iso = copy.deepcopy(shape_doc)
+                del no_iso["isolates"]
+                var_shape_cases.append((f"isolates_missing_{shape_tag}", _write_json(f"vars_iso_missing_{shape_tag}.json", no_iso)))
+
+                list_iso = copy.deepcopy(shape_doc)
+                list_iso["isolates"] = []
+                var_shape_cases.append((f"isolates_list_{shape_tag}", _write_json(f"vars_iso_list_{shape_tag}.json", list_iso)))
+
+                int_iso = copy.deepcopy(shape_doc)
+                int_iso["isolates"] = 123
+                var_shape_cases.append((f"isolates_int_{shape_tag}", _write_json(f"vars_iso_num_{shape_tag}.json", int_iso)))
+
+            v_ds_missing = {k: v for k, v in copy.deepcopy(base_vars).items() if k != "dataset"}
+            v_ds_int = {**copy.deepcopy(base_vars), "dataset": 123}
+
             var_cases = (
                 ("missing", td_path / "missing_vars.json"),
                 ("non_utf8", _write_bytes("vars_non_utf8.json", b"\xff\xfe\x00\x80")),
                 ("not_json", _write_bytes("vars_not_json.json", b"{not json")),
                 ("top_list", _write_bytes("vars_list.json", b"[]\n")),
+                ("dataset_missing", _write_json("vars_ds_missing.json", v_ds_missing)),
+                ("dataset_int", _write_json("vars_ds_int.json", v_ds_int)),
                 ("iso_null", _write_json("vars_iso_null.json", v_iso_null)),
                 ("iso_int", _write_json("vars_iso_int.json", v_iso_int)),
                 ("iso_pos_bool", _write_json("vars_iso_pos_bool.json", v_iso_bad_entry)),
                 ("tg_int", _write_json("vars_tg_int.json", v_tg_int)),
                 ("regions_int", _write_json("vars_reg_int.json", v_reg_int)),
+                *var_shape_cases,
             )
             for tag, vpath in var_cases:
                 broken_cases.append((
@@ -815,6 +1037,48 @@ class CompareEndToEndTests(unittest.TestCase):
             f_bad_npy["values_npy"] = bad_zip_npy.name
             f_bad_npy["values_sha256"] = hashlib.sha256(bad_zip_npy.read_bytes()).hexdigest()
 
+            # Truncated .npy headers (raises ValueError inside numpy.lib.format without header guard).
+            trunc_hdr_magic = _write_bytes("cli_trunc_magic.npy", b"\x93NUMPY\x01")
+            trunc_hdr_len = _write_bytes("cli_trunc_len.npy", b"\x93NUMPY\x01\x00")
+            trunc_hdr_body = _write_bytes("cli_trunc_body.npy", b"\x93NUMPY\x01\x00\x40\x00{'descr':")
+            f_trunc_magic = {
+                **{k: v for k, v in copy.deepcopy(base_found).items() if k != "values"},
+                "values_npy": trunc_hdr_magic.name,
+                "values_sha256": hashlib.sha256(trunc_hdr_magic.read_bytes()).hexdigest(),
+            }
+            f_trunc_len = {
+                **{k: v for k, v in copy.deepcopy(base_found).items() if k != "values"},
+                "values_npy": trunc_hdr_len.name,
+                "values_sha256": hashlib.sha256(trunc_hdr_len.read_bytes()).hexdigest(),
+            }
+            f_trunc_body = {
+                **{k: v for k, v in copy.deepcopy(base_found).items() if k != "values"},
+                "values_npy": trunc_hdr_body.name,
+                "values_sha256": hashlib.sha256(trunc_hdr_body.read_bytes()).hexdigest(),
+            }
+
+            f_dup_feat = copy.deepcopy(base_found)
+            f_dup_feat["feature_names"][1] = f_dup_feat["feature_names"][0]
+
+            valid_npy_path = td_path / "cli_valid_emb.npy"
+            np.save(valid_npy_path, np.asarray(base_found["values"], dtype=np.float64))
+            f_both_vals_npy = copy.deepcopy(base_found)
+            f_both_vals_npy["values_npy"] = valid_npy_path.name
+            f_both_vals_npy["values_sha256"] = hashlib.sha256(valid_npy_path.read_bytes()).hexdigest()
+
+            f_short_row = copy.deepcopy(base_found)
+            f_short_row["values"][0] = f_short_row["values"][0][:-1]
+
+            f_huge_cell = copy.deepcopy(base_found)
+            f_huge_cell["values"][0][0] = 10 ** 400
+
+            f_audit_checked_num = copy.deepcopy(base_found)
+            f_audit_checked_num["exposure_audit"]["audit_evidence"]["checked_at_utc"] = 12345
+            f_audit_checked_list = copy.deepcopy(base_found)
+            f_audit_checked_list["exposure_audit"]["audit_evidence"]["checked_at_utc"] = ["2026-11-27T00:00:00Z"]
+            f_audit_claimed_list = copy.deepcopy(base_found)
+            f_audit_claimed_list["exposure_audit"]["claimed_ceiling"] = ["retrospective_only"]
+
             found_cases = (
                 ("missing", td_path / "missing_found.json"),
                 ("non_utf8", _write_bytes("found_non_utf8.json", b"\xff\xfe\x00\x80")),
@@ -822,6 +1086,16 @@ class CompareEndToEndTests(unittest.TestCase):
                 ("top_list", _write_bytes("found_list.json", b"[]\n")),
                 ("val_bool", _write_json("found_val_bool.json", f_val_bool)),
                 ("corrupt_npy", _write_json("found_corrupt_npy.json", f_bad_npy)),
+                ("trunc_npy_magic", _write_json("found_trunc_magic.json", f_trunc_magic)),
+                ("trunc_npy_len", _write_json("found_trunc_len.json", f_trunc_len)),
+                ("trunc_npy_body", _write_json("found_trunc_body.json", f_trunc_body)),
+                ("dup_feature_names", _write_json("found_dup_feat.json", f_dup_feat)),
+                ("both_values_and_npy", _write_json("found_both_vals_npy.json", f_both_vals_npy)),
+                ("short_inline_row", _write_json("found_short_row.json", f_short_row)),
+                ("huge_int_cell", _write_json("found_huge_cell.json", f_huge_cell)),
+                ("audit_checked_num", _write_json("found_audit_checked_num.json", f_audit_checked_num)),
+                ("audit_checked_list", _write_json("found_audit_checked_list.json", f_audit_checked_list)),
+                ("audit_claimed_list", _write_json("found_audit_claimed_list.json", f_audit_claimed_list)),
             )
             for tag, fpath in found_cases:
                 broken_cases.append((
@@ -839,7 +1113,7 @@ class CompareEndToEndTests(unittest.TestCase):
                 out_dir,
             ))
 
-            self.assertGreaterEqual(len(broken_cases), 50)
+            self.assertEqual(len(broken_cases), 112)
             for case_name, extra_args, out_override in broken_cases:
                 with self.subTest(broken_case=case_name):
                     _run_expect_refused(case_name, extra_args, out_path=out_override)
@@ -1230,6 +1504,391 @@ class CompareEndToEndTests(unittest.TestCase):
                     )
                     self.assertEqual(len(done.stderr.strip().splitlines()), 1)
                     self.assertFalse(out_path.exists())
+
+    def test_surrogate_strings_refused_at_load_on_lineage_and_study_whole(self):
+        script = SCRIPTS_DIR / "compare.py"
+        surrogate = "\ud800"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            base_meta = json.loads((fx["export_dir"] / "dataset.json").read_text(encoding="utf-8"))
+            base_matrix = (fx["export_dir"] / "matrix.bin").read_bytes()
+            base_fold = json.loads(fx["fold_file"].read_text(encoding="utf-8"))
+
+            def _make_surrogate_case(tag: str, meta_mutator, fold_mutator=None) -> tuple[Path, Path]:
+                edir = td_path / f"sur_exp_{tag}"
+                edir.mkdir()
+                (edir / "matrix.bin").write_bytes(base_matrix)
+                m = copy.deepcopy(base_meta)
+                meta_mutator(m)
+                (edir / "dataset.json").write_text(json.dumps(m, ensure_ascii=True), encoding="utf-8")
+                fdoc = copy.deepcopy(base_fold)
+                if fold_mutator is not None:
+                    fold_mutator(fdoc)
+                fpath = td_path / f"sur_fold_{tag}.json"
+                fpath.write_text(json.dumps(fdoc, ensure_ascii=True), encoding="utf-8")
+                return edir, fpath
+
+            export_surrogate_cases = (
+                (
+                    "export_id",
+                    lambda m: m.__setitem__("id", f"syn_{surrogate}_ds"),
+                    lambda f: f.__setitem__("dataset", f"syn_{surrogate}_ds"),
+                ),
+                (
+                    "sample_zero",
+                    lambda m: m["samples"].__setitem__(0, f"syn_{surrogate}_iso"),
+                    lambda f: f["test"][0].__setitem__(0, f"syn_{surrogate}_iso"),
+                ),
+                (
+                    "input_fingerprint",
+                    lambda m: m.__setitem__("input_fingerprint", f"fp_{surrogate}_hex"),
+                    None,
+                ),
+                (
+                    "dataset_field",
+                    lambda m: m.__setitem__("dataset", f"syn_{surrogate}_meta"),
+                    None,
+                ),
+            )
+            for tag, meta_mut, fold_mut in export_surrogate_cases:
+                edir, fpath = _make_surrogate_case(tag, meta_mut, fold_mut)
+                with self.subTest(direct_export=tag):
+                    with self.assertRaisesRegex(CMP.Refuse, "not valid UTF-8"):
+                        CMP.ExportDataset(edir)
+                for scheme, fold_args in (
+                    ("lineage", []),
+                    ("study-whole", ["--fold-file", str(fpath)]),
+                ):
+                    with self.subTest(cli_case=tag, scheme=scheme):
+                        out_path = td_path / f"out_sur_{tag}_{scheme}.json"
+                        done = subprocess.run(
+                            [
+                                sys.executable,
+                                "-I",
+                                "-B",
+                                "-W",
+                                "error",
+                                str(script),
+                                "run",
+                                "--export",
+                                str(edir),
+                                "--scheme",
+                                scheme,
+                                "--seed",
+                                "42",
+                                *fold_args,
+                                "--out",
+                                str(out_path),
+                            ],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(done.returncode, 1, f"{tag}/{scheme}: stderr={done.stderr!r}")
+                        self.assertEqual(done.stdout, "")
+                        self.assertNotIn("Traceback", done.stderr)
+                        self.assertNotIn("UnicodeEncodeError", done.stderr)
+                        self.assertTrue(done.stderr.startswith("compare.py: refused: "))
+                        self.assertIn("not valid UTF-8", done.stderr)
+                        self.assertEqual(len(done.stderr.strip().splitlines()), 1)
+                        self.assertFalse(out_path.exists())
+
+            # Clean export with lone surrogate in fold-file sample IDs (test, train, unused) and in scheme.
+            clean_export = CMP.ExportDataset(fx["export_dir"])
+            with self.assertRaisesRegex(CMP.Refuse, "not valid UTF-8"):
+                CMP.load_folds(clean_export, f"lineage{surrogate}", 42)
+
+            for ftag, fmut in (
+                ("test_sample", lambda f: f["test"][0].__setitem__(0, f"syn_{surrogate}_fold")),
+                ("train_sample", lambda f: f.__setitem__("train", [f"syn_{surrogate}_train"])),
+                ("unused_sample", lambda f: f.__setitem__("unused", [f"syn_{surrogate}_unused"])),
+            ):
+                fdoc = copy.deepcopy(base_fold)
+                fmut(fdoc)
+                fpath = td_path / f"sur_only_fold_{ftag}.json"
+                fpath.write_text(json.dumps(fdoc, ensure_ascii=True), encoding="utf-8")
+                with self.subTest(fold_surrogate=ftag):
+                    with self.assertRaisesRegex(CMP.Refuse, "not valid UTF-8"):
+                        CMP.load_folds(clean_export, "study-whole", 42, fold_file=fpath)
+                    out_path = td_path / f"out_sur_fold_{ftag}.json"
+                    done = subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-B",
+                            "-W",
+                            "error",
+                            str(script),
+                            "run",
+                            "--export",
+                            str(fx["export_dir"]),
+                            "--scheme",
+                            "study-whole",
+                            "--seed",
+                            "42",
+                            "--fold-file",
+                            str(fpath),
+                            "--out",
+                            str(out_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(done.returncode, 1)
+                    self.assertEqual(done.stdout, "")
+                    self.assertNotIn("Traceback", done.stderr)
+                    self.assertTrue(done.stderr.startswith("compare.py: refused: "))
+                    self.assertIn("not valid UTF-8", done.stderr)
+                    self.assertEqual(len(done.stderr.strip().splitlines()), 1)
+                    self.assertFalse(out_path.exists())
+
+    def test_export_id_and_input_fingerprint_genome_shape_refused_before_any_fit(self):
+        script = SCRIPTS_DIR / "compare.py"
+        gids = synthetic_genome_shape_ids(2, seed=777)
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            base_meta = json.loads((fx["export_dir"] / "dataset.json").read_text(encoding="utf-8"))
+            base_matrix = (fx["export_dir"] / "matrix.bin").read_bytes()
+
+            non_ascii_ver = chr(0x0662) + "." + chr(0x0660)
+            cases = (
+                ("export_id_ascii", "id", f"cohort_{gids[0]}", gids[0]),
+                ("fingerprint_ascii", "input_fingerprint", f"fp_{gids[1]}", gids[1]),
+                ("export_id_non_ascii_digits", "id", f"cohort_{non_ascii_ver}", non_ascii_ver),
+                ("fingerprint_non_ascii_digits", "input_fingerprint", f"fp_{non_ascii_ver}", non_ascii_ver),
+            )
+            for tag, field, bad_val, forbidden_echo in cases:
+                edir = td_path / f"shape_exp_{tag}"
+                edir.mkdir()
+                (edir / "matrix.bin").write_bytes(base_matrix)
+                meta = copy.deepcopy(base_meta)
+                meta[field] = bad_val
+                (edir / "dataset.json").write_text(json.dumps(meta), encoding="utf-8")
+
+                with self.subTest(case=tag):
+                    with self.assertRaisesRegex(CMP.Refuse, "genome-ID shape") as ctx:
+                        CMP.ExportDataset(edir)
+                    self.assertNotIn(forbidden_echo, str(ctx.exception))
+
+                    out_path = td_path / f"out_shape_{tag}.json"
+                    err_chunks: list[str] = []
+
+                    class _ErrSink:
+                        def write(self, s: str) -> int:
+                            err_chunks.append(s)
+                            return len(s)
+
+                    with mock.patch.object(CMP, "fit_l2_logistic", wraps=CMP.fit_l2_logistic) as fit_spy:
+                        with mock.patch.object(sys, "stderr", _ErrSink()):
+                            rc = CMP.main([
+                                "run",
+                                "--export",
+                                str(edir),
+                                "--scheme",
+                                "lineage",
+                                "--seed",
+                                "42",
+                                "--out",
+                                str(out_path),
+                            ])
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(fit_spy.call_count, 0)
+                    self.assertFalse(out_path.exists())
+                    err_text = "".join(err_chunks)
+                    self.assertTrue(err_text.startswith("compare.py: refused: "))
+                    self.assertIn("genome-ID shape", err_text)
+                    self.assertNotIn(forbidden_echo, err_text)
+                    self.assertNotIn("Traceback", err_text)
+
+                    cli_out = td_path / f"cli_shape_{tag}.json"
+                    done = subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-B",
+                            "-W",
+                            "error",
+                            str(script),
+                            "run",
+                            "--export",
+                            str(edir),
+                            "--scheme",
+                            "lineage",
+                            "--seed",
+                            "42",
+                            "--out",
+                            str(cli_out),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(done.returncode, 1)
+                    self.assertEqual(done.stdout, "")
+                    self.assertNotIn("Traceback", done.stderr)
+                    self.assertNotIn(forbidden_echo, done.stderr)
+                    self.assertTrue(done.stderr.startswith("compare.py: refused: "))
+                    self.assertEqual(len(done.stderr.strip().splitlines()), 1)
+                    self.assertFalse(cli_out.exists())
+
+    def test_cli_refuses_scaling_overflow_with_and_without_pca_under_w_error(self):
+        script = SCRIPTS_DIR / "compare.py"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            overflow_doc = copy.deepcopy(fx["foundation_doc"])
+            n_rows = len(overflow_doc["samples"])
+            n_cols = len(overflow_doc["feature_names"])
+            overflow_doc["values"] = [
+                [(-1e308 if (r + c) % 2 == 0 else 1e308) for c in range(n_cols)]
+                for r in range(n_rows)
+            ]
+            f_path = td_path / "found_overflow.json"
+            f_path.write_text(json.dumps(overflow_doc), encoding="utf-8")
+
+            for label, pca_args in (("with_pca", ["--pca-components", "2"]), ("without_pca", [])):
+                with self.subTest(mode=label):
+                    out_path = td_path / f"out_overflow_{label}.json"
+                    done = subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-B",
+                            "-W",
+                            "error",
+                            str(script),
+                            "run",
+                            "--export",
+                            str(fx["export_dir"]),
+                            "--scheme",
+                            "lineage",
+                            "--seed",
+                            "42",
+                            "--foundation",
+                            str(f_path),
+                            *pca_args,
+                            "--out",
+                            str(out_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(done.returncode, 1, f"{label}: stderr={done.stderr!r}")
+                    self.assertEqual(done.stdout, "")
+                    self.assertNotIn("Traceback", done.stderr)
+                    self.assertNotIn("RuntimeWarning", done.stderr)
+                    self.assertTrue(done.stderr.startswith("compare.py: refused: "))
+                    self.assertIn("non-finite during scaling", done.stderr)
+                    self.assertEqual(len(done.stderr.strip().splitlines()), 1)
+                    self.assertFalse(out_path.exists())
+
+    def test_cli_refuses_values_npy_digest_mismatch_redacted_and_timedelta_dtype(self):
+        script = SCRIPTS_DIR / "compare.py"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            arr = np.asarray(fx["foundation_doc"]["values"], dtype=np.float64)
+            n_rows, n_cols = arr.shape
+
+            # Case 1: values_npy digest mismatch must echo neither expected nor actual sha256.
+            npy_path = td_path / "emb_valid.npy"
+            np.save(npy_path, arr)
+            actual_sha = hashlib.sha256(npy_path.read_bytes()).hexdigest()
+            expected_sha = hashlib.sha256(b"wrong-expected-digest").hexdigest()
+            self.assertNotEqual(actual_sha, expected_sha)
+
+            m_mismatch = copy.deepcopy(fx["foundation_doc"])
+            del m_mismatch["values"]
+            m_mismatch["values_npy"] = npy_path.name
+            m_mismatch["values_sha256"] = expected_sha
+            m_mismatch_path = td_path / "found_sha_mismatch.json"
+            m_mismatch_path.write_text(json.dumps(m_mismatch), encoding="utf-8")
+
+            out_sha = td_path / "out_sha_mismatch.json"
+            done_sha = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-W",
+                    "error",
+                    str(script),
+                    "run",
+                    "--export",
+                    str(fx["export_dir"]),
+                    "--scheme",
+                    "lineage",
+                    "--seed",
+                    "42",
+                    "--foundation",
+                    str(m_mismatch_path),
+                    "--out",
+                    str(out_sha),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(done_sha.returncode, 1)
+            self.assertEqual(done_sha.stdout, "")
+            self.assertNotIn("Traceback", done_sha.stderr)
+            self.assertTrue(done_sha.stderr.startswith("compare.py: refused: "))
+            self.assertIn("sha256 mismatch", done_sha.stderr)
+            self.assertNotIn(expected_sha, done_sha.stderr)
+            self.assertNotIn(actual_sha, done_sha.stderr)
+            self.assertEqual(len(done_sha.stderr.strip().splitlines()), 1)
+            self.assertFalse(out_sha.exists())
+
+            # Case 2: timedelta64 and datetime64 .npy arrays with matching sha256 must refuse cleanly.
+            for dtag, np_dtype in (
+                ("timedelta64", np.dtype("timedelta64[ns]")),
+                ("datetime64", np.dtype("datetime64[ns]")),
+            ):
+                with self.subTest(dtype=dtag):
+                    dt_path = td_path / f"emb_{dtag}.npy"
+                    np.save(dt_path, np.zeros((n_rows, n_cols), dtype=np_dtype))
+                    m_dt = copy.deepcopy(fx["foundation_doc"])
+                    del m_dt["values"]
+                    m_dt["values_npy"] = dt_path.name
+                    m_dt["values_sha256"] = hashlib.sha256(dt_path.read_bytes()).hexdigest()
+                    m_dt_path = td_path / f"found_{dtag}.json"
+                    m_dt_path.write_text(json.dumps(m_dt), encoding="utf-8")
+                    out_dt = td_path / f"out_{dtag}.json"
+                    done_dt = subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-B",
+                            "-W",
+                            "error",
+                            str(script),
+                            "run",
+                            "--export",
+                            str(fx["export_dir"]),
+                            "--scheme",
+                            "lineage",
+                            "--seed",
+                            "42",
+                            "--foundation",
+                            str(m_dt_path),
+                            "--out",
+                            str(out_dt),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(done_dt.returncode, 1)
+                    self.assertEqual(done_dt.stdout, "")
+                    self.assertNotIn("Traceback", done_dt.stderr)
+                    self.assertTrue(done_dt.stderr.startswith("compare.py: refused: "))
+                    self.assertIn("dtype must be numeric", done_dt.stderr)
+                    self.assertEqual(len(done_dt.stderr.strip().splitlines()), 1)
+                    self.assertFalse(out_dt.exists())
 
 
 if __name__ == "__main__":
