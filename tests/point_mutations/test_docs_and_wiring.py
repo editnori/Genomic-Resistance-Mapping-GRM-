@@ -1,4 +1,9 @@
-"""Documentation, dependency hygiene, and CI wiring checks for Track B."""
+"""Documentation, dependency hygiene, Rule 5 shape checks, and CI wiring checks for Track B.
+
+All test inputs and runtime-built labels in this suite are made up; no real
+genome, gene, variant, or residue coordinate is permitted in Track B docs,
+scripts, or tests.
+"""
 
 from __future__ import annotations
 
@@ -65,6 +70,7 @@ class DocsAndHygieneTests(unittest.TestCase):
 
     def test_point_mutation_plan_contains_required_protocol_sections(self):
         text = PM_PLAN_DOC.read_text(encoding="utf-8")
+        self.assertNotIn("\u2013", text)
         self.assertNotIn("\u2014", text)
         for token in (
             "Not run yet.",
@@ -125,11 +131,51 @@ class DocsAndHygieneTests(unittest.TestCase):
                     self.assertNotIn("skip" + "Test", source)
                     self.assertNotIn("unittest." + "skip", source)
 
+    def test_rule5_no_gene_or_variant_shapes_in_track_b_files(self):
+        gene_shape_re = re.compile(r"\b[a-z]{3}[A-Z][A-Za-z0-9_]*\b")
+        variant_shape_re = re.compile(r"\b[A-Z][0-9]{2,4}[A-Z]\b")
+        allowed_gene_shape = frozenset({"sub" + "Test"})
+        banned_tokens = (
+            "RR" + "DR",
+            "QR" + "DR",
+            "TE" + "M-1",
+            "Fo" + "lA",
+            "DH" + "FR",
+            "PB" + "P3",
+            "pb" + "p5",
+            "rr" + "s",
+            "gi" + "d",
+            "S3" + "15",
+        )
+        banned_re = re.compile(r"\b(?:" + "|".join(re.escape(tok) for tok in banned_tokens) + r")\b")
+        paths = (
+            [PM_PLAN_DOC, FOUR_TRACK_DOC]
+            + sorted(SCRIPTS_DIR.glob("*.py"))
+            + sorted(pathlib.Path(ROOT / SUITE).glob("*.py"))
+        )
+        for path in paths:
+            text = path.read_text(encoding="utf-8")
+            with self.subTest(file=str(path.relative_to(ROOT))):
+                self.assertNotIn("\u2013", text, f"{path.name} contains en-dash")
+                self.assertNotIn("\u2014", text, f"{path.name} contains em-dash")
+                gene_hits = [m for m in gene_shape_re.findall(text) if m not in allowed_gene_shape]
+                var_hits = variant_shape_re.findall(text)
+                banned_hits = banned_re.findall(text)
+                self.assertEqual(gene_hits, [], f"{path.name} has gene-shaped tokens: {gene_hits}")
+                self.assertEqual(var_hits, [], f"{path.name} has variant-shaped tokens: {var_hits}")
+                self.assertEqual(banned_hits, [], f"{path.name} has banned locus/marker/region tokens: {banned_hits}")
+
     def test_ci_and_ci_doc_wire_suite(self):
         wf = WORKFLOW.read_text(encoding="utf-8")
         job = wf.split("\n  python:\n", 1)[1].split("\n    steps:", 1)[0]
         self.assertIn(f"          - suite: {SUITE}\n            top: .\n", job)
         self.assertEqual(job.count(f"suite: {SUITE}\n"), 1)
+        wf_lines = job.splitlines()
+        suite_idx = wf_lines.index(f"          - suite: {SUITE}")
+        self.assertTrue(
+            suite_idx > 0 and wf_lines[suite_idx - 1].startswith("          # SYNTHETIC "),
+            "ci.yml must place a # SYNTHETIC comment directly above tests/point_mutations",
+        )
 
         ci_text = CI_DOC.read_text(encoding="utf-8")
         rows = [line for line in ci_text.split("\n") if line.startswith("| `python`")]

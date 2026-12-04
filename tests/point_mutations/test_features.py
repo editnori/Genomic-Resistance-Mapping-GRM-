@@ -1,4 +1,9 @@
-"""Unit tests for fold-leak-free feature builders (`features.py`)."""
+"""Unit tests for fold-leak-free feature builders (`features.py`).
+
+All test inputs, locus labels, region labels, and variant tokens in this module
+are made up and constructed at run time; no real genome, gene, variant, or
+residue coordinate is used.
+"""
 
 from __future__ import annotations
 
@@ -11,36 +16,56 @@ from pathlib import Path
 
 import numpy as np
 
-from tests.point_mutations.common import EA, FT, build_synthetic_dataset, sample_exposure_audit
+from tests.point_mutations.common import (
+    EA,
+    FT,
+    build_synthetic_dataset,
+    sample_exposure_audit,
+    synthetic_change,
+    synthetic_del,
+    synthetic_locus,
+    synthetic_region,
+)
 
 
 class ProteinVariantEncoderTests(unittest.TestCase):
     def test_train_only_vocabulary_and_unseen_variant_count(self):
+        loc1 = synthetic_locus(1)
+        loc2 = synthetic_locus(2)
+        loc_off = synthetic_locus(99)
+        c1 = synthetic_change("MIS", 12)
+        c_syn1 = synthetic_change("SYN", 18)
+        c_off = synthetic_change("MIS", 5)
+        c2 = synthetic_change("MIS", 22)
+        c_u1 = synthetic_change("MIS", 25)
+        c_u2 = synthetic_change("MIS", 32)
+        c_syn2 = synthetic_change("SYN", 90)
+
         train = [
             [
-                {"gene": "gyrA", "change": "S83L", "pos": 83, "kind": "missense"},
-                {"gene": "gyrA", "change": "S83L", "pos": 83, "kind": "missense"},  # duplicate ignored
-                {"gene": "gyrA", "change": "A90A", "pos": 90, "kind": "synonymous"},  # excluded by default
-                {"gene": "offTarget", "change": "K1R", "pos": 1, "kind": "missense"},  # outside target_genes
+                {"gene": loc1, "change": c1, "pos": 12, "kind": "missense"},
+                {"gene": loc1, "change": c1, "pos": 12, "kind": "missense"},  # duplicate ignored
+                {"gene": loc1, "change": c_syn1, "pos": 18, "kind": "synonymous"},  # excluded by default
+                {"gene": loc_off, "change": c_off, "pos": 5, "kind": "missense"},  # outside target_genes
             ],
             [
-                {"gene": "parC", "change": "S80I", "pos": 80, "kind": "missense"},
+                {"gene": loc2, "change": c2, "pos": 22, "kind": "missense"},
             ],
         ]
         test = [
             [
-                {"gene": "gyrA", "change": "S83L", "pos": 83, "kind": "missense"},
-                {"gene": "gyrA", "change": "D87N", "pos": 87, "kind": "missense"},  # unseen 1
-                {"gene": "parC", "change": "E84K", "pos": 84, "kind": "missense"},  # unseen 2
-                {"gene": "parC", "change": "E84K", "pos": 84, "kind": "missense"},  # dup unseen counted once
-                {"gene": "gyrA", "change": "V99V", "pos": 99, "kind": "synonymous"},  # ignored
+                {"gene": loc1, "change": c1, "pos": 12, "kind": "missense"},
+                {"gene": loc1, "change": c_u1, "pos": 25, "kind": "missense"},  # unseen 1
+                {"gene": loc2, "change": c_u2, "pos": 32, "kind": "missense"},  # unseen 2
+                {"gene": loc2, "change": c_u2, "pos": 32, "kind": "missense"},  # dup unseen counted once
+                {"gene": loc1, "change": c_syn2, "pos": 90, "kind": "synonymous"},  # ignored
             ],
             [],
         ]
-        enc = FT.ProteinVariantEncoder(target_genes=["gyrA", "parC"])
+        enc = FT.ProteinVariantEncoder(target_genes=[loc1, loc2])
         X_tr = enc.fit_transform(train)
-        self.assertEqual(enc.vocabulary_, (("gyrA", "S83L"), ("parC", "S80I")))
-        self.assertEqual(enc.feature_names_, ("gyrA:S83L", "parC:S80I", "unseen_variant_count"))
+        self.assertEqual(enc.vocabulary_, ((loc1, c1), (loc2, c2)))
+        self.assertEqual(enc.feature_names_, (f"{loc1}:{c1}", f"{loc2}:{c2}", "unseen_variant_count"))
         np.testing.assert_array_equal(X_tr, np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
 
         vocab_before = enc.vocabulary_
@@ -49,29 +74,34 @@ class ProteinVariantEncoderTests(unittest.TestCase):
         np.testing.assert_array_equal(X_te, np.array([[1.0, 0.0, 2.0], [0.0, 0.0, 0.0]]))
 
     def test_catalogue_only_and_union_modes_and_support_bounds(self):
+        loc3 = synthetic_locus(3)
+        c_cat = synthetic_change("MIS", 12)
+        c_hi = synthetic_change("MIS", 32)
+        c_lo = synthetic_change("MIS", 25)
+
         train = [
-            [{"gene": "rpoB", "change": "S450L", "kind": "missense"}],
-            [{"gene": "rpoB", "change": "S450L", "kind": "missense"}],
-            [{"gene": "rpoB", "change": "H445Y", "kind": "missense"}],
+            [{"gene": loc3, "change": c_hi, "kind": "missense"}],
+            [{"gene": loc3, "change": c_hi, "kind": "missense"}],
+            [{"gene": loc3, "change": c_lo, "kind": "missense"}],
         ]
         cat_only = FT.ProteinVariantEncoder(
-            target_genes=["rpoB"],
-            frozen_catalogue_variants=[("rpoB", "D435V")],
+            target_genes=[loc3],
+            frozen_catalogue_variants=[(loc3, c_cat)],
             vocabulary_mode="catalogue_only",
         )
         X_cat = cat_only.fit_transform(train)
-        self.assertEqual(cat_only.vocabulary_, (("rpoB", "D435V"),))
+        self.assertEqual(cat_only.vocabulary_, ((loc3, c_cat),))
         # Every isolate carries 1 unseen non-catalogue variant.
         np.testing.assert_array_equal(X_cat, np.array([[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]]))
 
         union = FT.ProteinVariantEncoder(
-            target_genes=["rpoB"],
-            frozen_catalogue_variants=[("rpoB", "D435V")],
+            target_genes=[loc3],
+            frozen_catalogue_variants=[(loc3, c_cat)],
             vocabulary_mode="train_union_catalogue",
             min_support=2,
         )
         union.fit(train)
-        self.assertEqual(union.vocabulary_, (("rpoB", "D435V"), ("rpoB", "S450L")))
+        self.assertEqual(union.vocabulary_, ((loc3, c_cat), (loc3, c_hi)))
 
     def test_transform_before_fit_raises(self):
         enc = FT.ProteinVariantEncoder()
@@ -81,59 +111,65 @@ class ProteinVariantEncoderTests(unittest.TestCase):
 
 class BurdenEncoderTests(unittest.TestCase):
     def test_gene_and_region_burden_counts_and_train_only_standardization(self):
+        loc3 = synthetic_locus(3)
+        reg3 = synthetic_region(3)
         regions = [
-            {"gene": "rpoB", "region": "RRDR", "start": 426, "end": 452},
+            {"gene": loc3, "region": reg3, "start": 20, "end": 60},
         ]
         train = [
             [
-                {"gene": "rpoB", "change": "S450L", "pos": 450, "kind": "missense"},
-                {"gene": "rpoB", "change": "A100A", "pos": 100, "kind": "synonymous"},
+                {"gene": loc3, "change": synthetic_change("MIS", 32), "pos": 32, "kind": "missense"},
+                {"gene": loc3, "change": synthetic_change("SYN", 90), "pos": 90, "kind": "synonymous"},
             ],
             [
-                {"gene": "rpoB", "change": "del_451_455", "pos_start": 451, "pos_end": 455, "kind": "inframe_deletion"},
-                {"gene": "rpoB", "change": "Q432*", "pos": 432, "kind": "nonsense"},
+                {"gene": loc3, "change": synthetic_del(58, 64), "pos_start": 58, "pos_end": 64, "kind": "inframe_deletion"},
+                {"gene": loc3, "change": synthetic_change("STOP", 25), "pos": 25, "kind": "nonsense"},
             ],
         ]
-        enc_raw = FT.BurdenEncoder(target_genes=["rpoB"], regions=regions, standardize=False)
+        enc_raw = FT.BurdenEncoder(target_genes=[loc3], regions=regions, standardize=False)
         X_raw = enc_raw.fit_transform(train)
         self.assertEqual(
             enc_raw.feature_names_,
             (
-                "gene:rpoB:synonymous",
-                "gene:rpoB:nonsynonymous",
-                "gene:rpoB:truncating",
-                "gene:rpoB:indel",
-                "region:rpoB:RRDR:synonymous",
-                "region:rpoB:RRDR:nonsynonymous",
-                "region:rpoB:RRDR:truncating",
-                "region:rpoB:RRDR:indel",
+                f"gene:{loc3}:synonymous",
+                f"gene:{loc3}:nonsynonymous",
+                f"gene:{loc3}:truncating",
+                f"gene:{loc3}:indel",
+                f"region:{loc3}:{reg3}:synonymous",
+                f"region:{loc3}:{reg3}:nonsynonymous",
+                f"region:{loc3}:{reg3}:truncating",
+                f"region:{loc3}:{reg3}:indel",
             ),
         )
-        # Row 0: gene syn=1, nonsyn=1; region nonsyn=1 (A100A outside RRDR)
-        # Row 1: gene trunc=1, indel=1; region trunc=1, indel=1 (span 451..455 overlaps 426..452)
+        # Row 0: gene syn=1, nonsyn=1; region nonsyn=1 (pos 90 outside synthetic region 20..60)
+        # Row 1: gene trunc=1, indel=1; region trunc=1, indel=1 (span 58..64 overlaps 20..60)
         expected = np.array([
             [1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0],
         ])
         np.testing.assert_array_equal(X_raw, expected)
 
-        enc_std = FT.BurdenEncoder(target_genes=["rpoB"], regions=regions, standardize=True)
+        enc_std = FT.BurdenEncoder(target_genes=[loc3], regions=regions, standardize=True)
         X_std = enc_std.fit_transform(train)
-        # Constant column (region:rpoB:RRDR:synonymous) gets scale 0 -> 0.0 even on test with huge count.
+        # Constant region synonymous column gets scale 0 -> 0.0 even on test with a nonzero count.
         self.assertEqual(enc_std.scale_[4], 0.0)
         self.assertTrue(np.all(np.isfinite(X_std)))
-        test_mut = [[{"gene": "rpoB", "change": "L440L", "pos": 440, "kind": "synonymous"}]]
+        test_mut = [[{"gene": loc3, "change": synthetic_change("SYN", 35), "pos": 35, "kind": "synonymous"}]]
         X_te = enc_std.transform(test_mut)
         self.assertEqual(X_te[0, 4], 0.0)
 
     def test_invalid_region_or_unknown_kind_raises(self):
+        loc1 = synthetic_locus(1)
+        loc3 = synthetic_locus(3)
+        reg1 = synthetic_region(1)
+        reg3 = synthetic_region(3)
         with self.assertRaises(FT.FeatureError):
-            FT.BurdenEncoder(target_genes=["gyrA"], regions=[{"gene": "rpoB", "region": "RRDR", "start": 426, "end": 452}])
+            FT.BurdenEncoder(target_genes=[loc1], regions=[{"gene": loc3, "region": reg3, "start": 20, "end": 60}])
         with self.assertRaises(FT.FeatureError):
-            FT.BurdenEncoder(target_genes=["gyrA"], regions=[{"gene": "gyrA", "region": "QRDR", "start": 106, "end": 67}])
-        enc = FT.BurdenEncoder(target_genes=["gyrA"])
+            FT.BurdenEncoder(target_genes=[loc1], regions=[{"gene": loc1, "region": reg1, "start": 40, "end": 10}])
+        enc = FT.BurdenEncoder(target_genes=[loc1])
         with self.assertRaisesRegex(FT.FeatureError, "known variant kind"):
-            enc.fit([[{"gene": "gyrA", "change": "S83L", "pos": 83, "kind": "unknown_kind"}]])
+            enc.fit([[{"gene": loc1, "change": synthetic_change("MIS", 12), "pos": 12, "kind": "unknown_kind"}]])
 
 
 class FoundationScoreAdapterTests(unittest.TestCase):

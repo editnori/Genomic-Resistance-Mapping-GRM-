@@ -1,4 +1,9 @@
-"""End-to-end unit tests for fixed-learner comparator (`compare.py`)."""
+"""End-to-end unit tests for fixed-learner comparator (`compare.py`).
+
+All test inputs, locus labels, region labels, and variant tokens used in this
+module are made up and constructed at run time; no real genome, gene, variant,
+or residue coordinate is used.
+"""
 
 from __future__ import annotations
 

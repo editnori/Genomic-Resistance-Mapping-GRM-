@@ -1,5 +1,9 @@
 """Planted-fault leakage tests for Track B encoders and comparator.
 
+All test inputs, locus labels, region labels, and variant tokens in this module
+are made up and constructed at run time; no real genome, gene, variant, or
+residue coordinate is used.
+
 1. Clean invariance checks: mutate every outer test isolate's label, 31-mer
    vector, protein variants, burden counts, and foundation-model embeddings in
    each outer fold, and assert that EVERY fitted encoder vocabulary, burden
@@ -21,7 +25,14 @@ from typing import Any
 
 import numpy as np
 
-from tests.point_mutations.common import CMP, FT, build_synthetic_dataset
+from tests.point_mutations.common import (
+    CMP,
+    FT,
+    build_synthetic_dataset,
+    synthetic_change,
+    synthetic_del,
+    synthetic_locus,
+)
 
 
 def _mutate_outer_test_fold(
@@ -41,14 +52,23 @@ def _mutate_outer_test_fold(
     mut_export.kmer_dense[te_idx, :] = 1 - mut_export.kmer_dense[te_idx, :]
 
     # 3. Replace outer test variants with extreme test-only novel variants and huge burdens.
+    locus_1 = synthetic_locus(1)
+    locus_2 = synthetic_locus(2)
+    locus_3 = synthetic_locus(3)
     mut_vars = copy.deepcopy(isolates_variants)
     for k, i in enumerate(te_idx):
         mut_vars[int(i)] = [
-            {"gene": "gyrA", "change": f"LEAK_TEST_{k}", "pos": 83, "kind": "missense"},
-            {"gene": "gyrA", "change": f"LEAK_STOP_{k}", "pos": 85, "kind": "nonsense"},
-            {"gene": "parC", "change": f"LEAK_DEL_{k}", "pos_start": 70, "pos_end": 75, "kind": "inframe_deletion"},
-            {"gene": "rpoB", "change": f"LEAK_SYN_{k}", "pos": 430, "kind": "synonymous"},
-            {"gene": "rpoB", "change": f"LEAK_RPOB_{k}", "pos": 445, "kind": "missense"},
+            {"gene": locus_1, "change": synthetic_change(f"LEAK_MIS_{k}", 12), "pos": 12, "kind": "missense"},
+            {"gene": locus_1, "change": synthetic_change(f"LEAK_STOP_{k}", 18), "pos": 18, "kind": "nonsense"},
+            {
+                "gene": locus_2,
+                "change": synthetic_del(20 + k, 24 + k),
+                "pos_start": 20,
+                "pos_end": 24,
+                "kind": "inframe_deletion",
+            },
+            {"gene": locus_3, "change": synthetic_change(f"LEAK_SYN_{k}", 25), "pos": 25, "kind": "synonymous"},
+            {"gene": locus_3, "change": synthetic_change(f"LEAK_ALT_{k}", 32), "pos": 32, "kind": "missense"},
         ]
 
     # 4. Perturb outer test foundation embeddings by extreme shifts.

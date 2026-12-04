@@ -1,4 +1,9 @@
-"""Unit tests for Track B three-exposure pretraining audit (`exposure_audit.py`)."""
+"""Unit tests for Track B three-exposure pretraining audit (`exposure_audit.py`).
+
+All audit records, checkpoint identifiers, and corpus fixtures in this module
+are made up and constructed at run time; no real genome, gene, variant, or
+residue coordinate is used.
+"""
 
 from __future__ import annotations
 
