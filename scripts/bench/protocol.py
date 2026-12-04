@@ -240,6 +240,11 @@ def load_m_datasets(lists_tsv: Path | None = None) -> frozenset[str]:
     return frozenset(out)
 
 
+def normalize_dataset_name(name: str) -> str:
+    """Normalize a dataset name by trimming spaces, lowercasing, and folding underscore runs."""
+    return re.sub(r"_+", "_", name.strip().lower())
+
+
 def resolve_dataset_in_m(dataset: str, explicit_in_m: bool | None = None) -> bool:
     """Resolve and check a dataset's M mark against the committed 274-dataset table.
 
@@ -252,10 +257,17 @@ def resolve_dataset_in_m(dataset: str, explicit_in_m: bool | None = None) -> boo
       non-M datasets), raises ValueError refusing the conflicting mark.
     - If `explicit_in_m` matches the table's mark, returns that mark.
 
-    For any dataset outside the 274 committed datasets:
-    - Requires an explicit boolean `explicit_in_m` (True or False) and returns
-      it as given; refuses None with BenchError and any non-bool with ValueError.
+    For any dataset not equal to a committed name in the 274-dataset registry:
+    - If its normalized form (`normalize_dataset_name`: trim spaces, lowercase,
+      fold runs of underscores) matches any of the 36 held M datasets, raises
+      ValueError even when `explicit_in_m` is True or False (near-miss held M
+      names must match the committed name exactly).
+    - Otherwise requires an explicit boolean `explicit_in_m` (True or False) and
+      returns it as given; refuses None with BenchError and any non-bool with
+      ValueError.
     """
+    if not isinstance(dataset, str):
+        raise ValueError(f"dataset must be str, got {dataset!r}")
     if explicit_in_m is not None and not isinstance(explicit_in_m, bool):
         raise ValueError(f"{dataset}: in_m must be bool or None, got {explicit_in_m!r}")
     all_274, m_36 = load_rev14_m_registry()
@@ -267,6 +279,14 @@ def resolve_dataset_in_m(dataset: str, explicit_in_m: bool | None = None) -> boo
                 f"conflicting with caller in_m={explicit_in_m}"
             )
         return table_in_m
+    norm_ds = normalize_dataset_name(dataset)
+    m_by_norm = {normalize_dataset_name(ds): ds for ds in m_36}
+    if norm_ds in m_by_norm:
+        committed = m_by_norm[norm_ds]
+        raise ValueError(
+            f"refused: dataset {dataset!r} is a near-miss of held M dataset {committed!r}; "
+            f"held M dataset names must match the committed name exactly"
+        )
     require(
         explicit_in_m is not None,
         f"refused: dataset {dataset!r} is outside the committed rev14 M-mark table (274 datasets); "

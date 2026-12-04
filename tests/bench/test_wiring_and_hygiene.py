@@ -299,6 +299,15 @@ class WiringAndHygieneTests(unittest.TestCase):
         self.assertNotIn("< 1 ms", doc_text)
         self.assertNotIn("< 1 ms", (SCRIPTS_BENCH / "score.py").read_text(encoding="utf-8"))
 
+        # Ruling 169 doc checks: StarAMR Quality Module, Mykrobe exact genome_id & run plan, near-miss held M names
+        self.assertIn("`Quality Module`", doc_text)
+        self.assertIn("`passed`", doc_text)
+        self.assertIn("no lone-entry fallback", doc_text)
+        self.assertIn("name its sample by the exact `genome_id`", doc_text)
+        self.assertIn("folding runs of underscores", doc_text)
+        myk_man = json.loads((ADAPTERS_DIR / "mykrobe" / "manifest.json").read_text(encoding="utf-8"))
+        self.assertIn("genome_id", myk_man["genotype_to_drug_rule"])
+
         # Finding 25: TBProfiler parser cites docs/tbprofiler-comparison.md (Method), not record.py rules
         pre_text = (SCRIPTS_BENCH / "pretrained.py").read_text(encoding="utf-8")
         self.assertIn("docs/tbprofiler-comparison.md", pre_text)

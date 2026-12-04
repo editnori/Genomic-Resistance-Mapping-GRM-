@@ -1627,6 +1627,72 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         self.assertNotEqual(disc["mcnemar_p"], mcnemar_exact_p(40, 2))
         self.assertNotEqual(disc["mcnemar_p"], mcnemar_exact_p(12, 6))
 
+    def test_ruling169_near_miss_held_m_names_stopped_in_both_scorers(self):
+        """Ruling 169 Item 4: both score_pretrained_cohort and score_trainable_cohort
+        stop with ValueError on all 3 near-miss forms (spaces, case, underscore runs)
+        across all 36 held M datasets (108 cases + triple underscore), even when
+        in_m=False or in_m=True is explicitly supplied."""
+        amr = load_adapter("amrfinderplus")
+        xgb = load_adapter("xgboost")
+        vocab = load_vocabulary(DRUGS_RS)
+        slug_to_ab = {drug_slug(ab): ab for ab in vocab.drugs}
+        _, m_36 = load_rev14_m_registry()
+        self.assertEqual(len(m_36), 36)
+
+        prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
+        base_fold = {
+            "fold": 0, "n": 60, "tp": 28, "fp": 2, "tn": 28, "fn": 2,
+            "no_call_r": 0, "no_call_s": 0, "i_r": 0, "i_s": 0, "failure_r": 0, "failure_s": 0,
+        }
+        base_ep = _make_endpoint(
+            "staphylococcus_aureus__vancomycin",
+            "staphylococcus_aureus",
+            "vancomycin",
+            TIER_SUPPORTED_PRIMARY,
+            id_seed=8600,
+            reading="tool_default",
+            in_m=False,
+        )
+
+        core_cases = 0
+        for ds_id in sorted(m_36):
+            sp, ab_slug = ds_id.split("__", 1)
+            ab = slug_to_ab.get(ab_slug)
+            if ab is None:
+                ab = next(
+                    cd
+                    for (s, cd) in amr.species_support
+                    if s == sp and drug_slug(cd) == ab_slug
+                )
+            near_misses = [
+                ("spaces", f" {ds_id} "),
+                ("upper", ds_id.upper()),
+                ("single_underscore", ds_id.replace("__", "_")),
+                ("triple_underscore", ds_id.replace("__", "___")),
+            ]
+            for form_name, bad_ds in near_misses:
+                if form_name in ("spaces", "upper", "single_underscore"):
+                    core_cases += 1
+                for in_m_val in (False, True, None):
+                    ep_bad = dataclasses.replace(
+                        base_ep, dataset=bad_ds, species_slug=sp, canonical_drug=ab, in_m=in_m_val
+                    )
+                    run_bad = {
+                        "dataset": bad_ds,
+                        "species_slug": sp,
+                        "canonical_drug": ab,
+                        "selection_role": SELECTION_ROLE_INTERNAL_CV,
+                        "support_tier": TIER_SUPPORTED_PRIMARY,
+                        "in_m": in_m_val,
+                        "folds": [base_fold],
+                    }
+                    with self.subTest(dataset=ds_id, form=form_name, in_m=in_m_val):
+                        with self.assertRaisesRegex(ValueError, "near-miss of held M dataset"):
+                            score_pretrained_cohort(amr, [ep_bad], split_scheme="lineage", time_provenance=prov, n_resamples=40)
+                        with self.assertRaisesRegex(ValueError, "near-miss of held M dataset"):
+                            score_trainable_cohort(xgb, [run_bad], split_scheme="lineage", time_provenance=prov, n_resamples=40)
+        self.assertEqual(core_cases, 108)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,10 +11,10 @@ Every tool output parser requires an explicit caller-supplied finished-run mark
 carrying `run_completed=True`, integer exit code `0`, and the output's byte
 count and SHA-256 (`FinishedRunMark` / `make_finished_run_mark`). This draft
 takes no mark itself because it runs no tool; parsers only check the mark the
-caller hands in. Without that mark, with a missing, `None`, or nonzero exit
-code, with a mark lacking a byte count or SHA-256 digest, on output bytes
-differing from the caller-supplied mark (including row-boundary cuts or byte
-edits relative to that mark), or on empty, missing-trailing-newline,
+caller hands in. Without that mark, with a missing, `None`, non-integer, or
+nonzero exit code, with a mark lacking a byte count or SHA-256 digest, on output
+bytes differing from the caller-supplied mark (including row-boundary cuts or
+byte edits relative to that mark), or on empty, missing-trailing-newline,
 mid-row/JSON cut, malformed, or disallowed-status output, every call is
 `failure` and not `S`. Unsupported endpoints, `no_call`, `I` (intermediate),
 and runtime failures are not mapped to Susceptible (`S`).
@@ -400,8 +400,11 @@ def _check_finished_run_mark(
         eff_bytes = output_byte_count
         eff_sha = output_sha256
 
-    if eff_exit is not None and (isinstance(eff_exit, bool) or not isinstance(eff_exit, int) or eff_exit != 0):
-        return f"tool_nonzero_exit:{eff_exit}"
+    if eff_exit is not None:
+        if isinstance(eff_exit, bool) or not isinstance(eff_exit, int):
+            return f"tool_non_integer_exit_code:{type(eff_exit).__name__}"
+        if eff_exit != 0:
+            return f"tool_nonzero_exit:{eff_exit}"
     if eff_completed is not True:
         return "tool_run_not_completed"
     if eff_exit is None:
@@ -1586,8 +1589,11 @@ def parse_mykrobe_json(
 ) -> list[dict[str, Any]]:
     """Parse Mykrobe JSON output into canonical genome_calls records.
 
-    Mykrobe emits 'R', 'S', 'r' (minor/intermediate -> canonical 'I', NEVER S),
-    and 'N'/'U'/'F' (-> canonical 'no_call').
+    Requires the top-level JSON object to contain a dict keyed by the exact
+    `genome_id` (no lone-entry fallback; missing or non-dict `doc[genome_id]`
+    maps every expected drug to `failure`). Mykrobe emits 'R', 'S', 'r'
+    (minor/intermediate -> canonical 'I', NEVER S), and 'N'/'U'/'F'
+    (-> canonical 'no_call').
     """
     require(reading in ("tool_default", "strict_r_only"), f"unknown mykrobe reading: {reading!r}")
     mark_err = _check_finished_run_mark(
@@ -1608,13 +1614,9 @@ def parse_mykrobe_json(
     if genome_id in doc and isinstance(doc[genome_id], dict):
         sample_doc = doc[genome_id]
     else:
-        sample_entries = [v for k, v in doc.items() if k != "status" and isinstance(v, dict)]
-        if len(sample_entries) == 1:
-            sample_doc = sample_entries[0]
-        else:
-            return _failure_records(
-                genome_id, species_slug, reading, expected_tool_drugs, "mykrobe_missing_sample_entry"
-            )
+        return _failure_records(
+            genome_id, species_slug, reading, expected_tool_drugs, "mykrobe_missing_sample_entry"
+        )
     susc = sample_doc.get("susceptibility")
     if not isinstance(susc, dict) or len(susc) == 0:
         return _failure_records(

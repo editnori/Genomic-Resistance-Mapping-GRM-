@@ -38,6 +38,7 @@ from scripts.bench.protocol import (
     load_fold_file,
     load_m_datasets,
     load_rev14_m_registry,
+    normalize_dataset_name,
     parse_iso_date,
     resolve_dataset_in_m,
     validate_external_cohort,
@@ -175,6 +176,51 @@ class VocabularyTests(unittest.TestCase):
                 with self.subTest(dataset=ds, bad_in_m=bad_val):
                     with self.assertRaisesRegex(ValueError, "in_m must be bool or None"):
                         resolve_dataset_in_m(ds, bad_val)  # type: ignore[arg-type]
+
+    def test_ruling169_resolve_dataset_in_m_near_miss_all_36_held_m_and_zero_collisions(self):
+        """Ruling 169 Item 4: any dataset name matching one of the 36 held M datasets
+        after trimming spaces, lowercasing, and folding underscore runs stops with
+        ValueError even when explicit_in_m is False, True, or None (108 core near-miss
+        cases across all 36 held M datasets plus expanded/mixed forms), and 0 of the
+        238 non-M datasets collide with the 36 held M datasets under normalization."""
+        all_274, m_36 = load_rev14_m_registry()
+        non_m_238 = all_274 - m_36
+        self.assertEqual(len(m_36), 36)
+        self.assertEqual(len(non_m_238), 238)
+
+        # Verify 0 collisions among the 36 held M datasets and 0 collisions against the 238 non-M datasets
+        m_norms = {normalize_dataset_name(ds): ds for ds in m_36}
+        self.assertEqual(len(m_norms), 36)
+        collisions = [ds for ds in non_m_238 if normalize_dataset_name(ds) in m_norms]
+        self.assertEqual(collisions, [])
+
+        # 3 primary near-miss forms on ALL 36 held M datasets = 108 cases (plus triple underscore & mixed case)
+        core_cases = 0
+        for ds in sorted(m_36):
+            forms = [
+                ("spaces", f" {ds} "),
+                ("upper", ds.upper()),
+                ("single_underscore", ds.replace("__", "_")),
+                ("mixed_case", ds.title()),
+                ("triple_underscore", ds.replace("__", "___")),
+                ("combined", f"  {ds.upper().replace('__', '___')}  "),
+            ]
+            for form_name, near_miss in forms:
+                self.assertNotEqual(near_miss, ds)
+                self.assertEqual(normalize_dataset_name(near_miss), normalize_dataset_name(ds))
+                if form_name in ("spaces", "upper", "single_underscore"):
+                    core_cases += 1
+                for explicit_in_m in (False, True, None):
+                    with self.subTest(dataset=ds, form=form_name, explicit_in_m=explicit_in_m):
+                        with self.assertRaisesRegex(ValueError, "near-miss of held M dataset"):
+                            resolve_dataset_in_m(near_miss, explicit_in_m)
+        self.assertEqual(core_cases, 108)
+
+        # Exact committed names and non-colliding outside-table names still work as specified
+        self.assertIs(resolve_dataset_in_m("staphylococcus_aureus__vancomycin", None), True)
+        self.assertIs(resolve_dataset_in_m("staphylococcus_aureus__vancomycin", True), True)
+        self.assertIs(resolve_dataset_in_m("vibrio_cholerae__meropenem", False), False)
+        self.assertIs(resolve_dataset_in_m("vibrio_cholerae__meropenem", True), True)
 
     def test_ruling165_p7_p8_p9_m_registry_cross_checks_and_custom_in_m_parsing(self):
         """Kills P7 (F36 protocol.py:214), P8 (F37 protocol.py:223), and P9 (F38 protocol.py:238):

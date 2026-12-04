@@ -24,6 +24,7 @@ from scripts.bench.pretrained import (
     RESFINDER_TOP_STATUS_ALLOWLIST,
     TBPROFILER_QC_STATUS_ALLOWLIST,
     TBPROFILER_TOP_STATUS_ALLOWLIST,
+    _RESFINDER_ENTRY_NO_CALL_WORDS,
     combine_proxy_calls,
     make_finished_run_mark,
     parse_amrfinderplus_tsv,
@@ -850,6 +851,295 @@ class PretrainedParsersTests(unittest.TestCase):
             "S",
         )
 
+    def test_ruling169_mykrobe_exact_genome_id_lookup_9_shapes_kills_x37_x38(self):
+        """Ruling 169 Item 1 + kills X37 and X38: Mykrobe requires exact doc[genome_id]
+        dict lookup with zero lone-entry fallback. Verifies 3 shapes with genome_id
+        read genome_id's exact calls and 6 shapes without genome_id (plus non-dict
+        genome_id values) read failure ('mykrobe_missing_sample_entry') on every drug."""
+        gid = synthetic_genome_ids(1, seed=23)[0]
+        drugs = ["Rifampicin", "Isoniazid", "Pyrazinamide"]
+        sample_doc = {
+            "susceptibility": {
+                "Rifampicin": {"predict": "R"},
+                "Isoniazid": {"predict": "S"},
+                "Pyrazinamide": {"predict": "r"},
+            }
+        }
+        other_doc = {
+            "susceptibility": {
+                "Rifampicin": {"predict": "S"},
+                "Isoniazid": {"predict": "R"},
+                "Pyrazinamide": {"predict": "S"},
+            }
+        }
+        other_doc2 = {
+            "susceptibility": {
+                "Rifampicin": {"predict": "S"},
+                "Isoniazid": {"predict": "S"},
+                "Pyrazinamide": {"predict": "S"},
+            }
+        }
+
+        # 3 shapes WITH genome_id's key -> read genome_id's exact calls (kills X38)
+        valid_shapes = [
+            ("1_alone", {gid: sample_doc}),
+            ("2_status_and_gid", {"status": "ok", gid: sample_doc}),
+            ("3_gid_and_other", {gid: sample_doc, "other_sample": other_doc}),
+            ("3b_other_first_then_gid", {"other_sample": other_doc, gid: sample_doc}),
+        ]
+        for shape_name, doc in valid_shapes:
+            with self.subTest(shape=shape_name):
+                payload = json.dumps(doc)
+                recs = {
+                    r["tool_drug"]: r
+                    for r in parse_mykrobe_json(
+                        payload, gid, "mycobacterium_tuberculosis", drugs, "tool_default",
+                        finished_mark=make_finished_run_mark(payload),
+                    )
+                }
+                self.assertEqual(recs["Rifampicin"]["call"], "R")
+                self.assertEqual(recs["Isoniazid"]["call"], "S")
+                self.assertEqual(recs["Pyrazinamide"]["call"], "I")
+
+        # 6 shapes WITHOUT genome_id's key + non-dict genome_id -> failure on EVERY drug (0 mapped to S; kills X37)
+        missing_shapes = [
+            ("4_empty", {}),
+            ("5_lone_other", {"other_sample": other_doc}),
+            ("6_status_and_lone_other", {"status": "ok", "other_sample": other_doc}),
+            ("7_lone_other_and_non_dict_meta", {"other_sample": other_doc, "version": "0.12"}),
+            ("8_two_other_samples", {"other_a": other_doc, "other_b": other_doc2}),
+            ("9_other_and_object_meta", {"other_sample": other_doc, "meta": {"version": "0.12"}}),
+            ("nondict_gid_str", {gid: "not_a_dict", "other_sample": other_doc}),
+            ("nondict_gid_none", {gid: None, "other_sample": other_doc}),
+            ("nondict_gid_list", {gid: ["not_a_dict"]}),
+        ]
+        for shape_name, doc in missing_shapes:
+            with self.subTest(shape=shape_name):
+                payload = json.dumps(doc)
+                recs = parse_mykrobe_json(
+                    payload, gid, "mycobacterium_tuberculosis", drugs, "tool_default",
+                    finished_mark=make_finished_run_mark(payload),
+                )
+                self.assertEqual(len(recs), len(drugs))
+                for rec in recs:
+                    validate_genome_call_record(rec)
+                    self.assertNotEqual(rec["call"], "S")
+                    self.assertEqual(rec["call"], "failure")
+                    self.assertEqual(rec["reason"], "mykrobe_missing_sample_entry")
+
+    def test_ruling169_non_integer_exit_code_across_all_7_parsers_kills_x40(self):
+        """Ruling 169 Item 3 + kills X40: exit_code=0.0 (plus True, False, '0')
+        maps every expected drug to failure with a non-integer reason (never
+        'tool_nonzero_exit:0.0') across ALL 7 pretrained parsers, while actual
+        non-zero integer exit codes keep 'tool_nonzero_exit:<int>'."""
+        gid = synthetic_genome_ids(1, seed=24)[0]
+        tok = synthetic_determinants(1, seed=124)[0]
+        amr_full = (
+            "Element symbol\tElement type\tElement subtype\tScope\tMethod\tClass\tSubclass\n"
+            f"{tok}\tAMR\tAMR\tcore\tEXACTX\tBETA-LACTAM\tCARBAPENEM\n"
+        )
+        rgi_full = (
+            "ORF_ID\tCut_Off\tBest_Hit_ARO\tDrug Class\tResistance Mechanism\tAntibiotic\n"
+            f"orf1\tPerfect\t{tok}\tcarbapenem\tantibiotic inactivation\tmeropenem\n"
+        )
+        star_full = f"Isolate ID\tQuality Module\tPredicted Phenotype\n{gid}\tPassed\tampicillin\n"
+        kleb_full = f"strain\tspecies\tBla_Carb_acquired\tFlq_mutations\n{gid}\tKlebsiella pneumoniae\t{tok}\t-\n"
+        resf_full = json.dumps({
+            "phenotypes": {
+                "ampicillin": {"amr_resistant": True},
+                "colistin": {"amr_resistant": False},
+            }
+        })
+        tbp_full = json.dumps({
+            "dr_variants": [],
+            "qc": {"status": "pass", "target_qc": [{"percent_depth_pass": 100.0, "drugs": ["rifampicin", "amikacin"]}]},
+        })
+        myk_full = json.dumps({
+            gid: {
+                "susceptibility": {
+                    "Rifampicin": {"predict": "R"},
+                    "Isoniazid": {"predict": "S"},
+                }
+            }
+        })
+        all_7 = [
+            ("amrfinderplus", parse_amrfinderplus_tsv, amr_full, "escherichia_coli", ["CARBAPENEM", "TETRACYCLINE"], "tool_default"),
+            ("resfinder_pointfinder", parse_resfinder_json, resf_full, "escherichia_coli", ["ampicillin", "colistin"], "pheno_default"),
+            ("card_rgi", parse_card_rgi_tsv, rgi_full, "escherichia_coli", ["meropenem", "ciprofloxacin"], "strict_perfect"),
+            ("staramr", parse_staramr_summary_tsv, star_full, "salmonella_enterica", ["ampicillin", "ciprofloxacin"], "tool_default"),
+            ("kleborate", parse_kleborate_tsv, kleb_full, "klebsiella_pneumoniae", ["Bla_Carb_acquired", "Flq_mutations"], "tool_default"),
+            ("tbprofiler", parse_tbprofiler_json, tbp_full, "mycobacterium_tuberculosis", ["rifampicin", "amikacin"], "who_assoc"),
+            ("mykrobe", parse_mykrobe_json, myk_full, "mycobacterium_tuberculosis", ["Rifampicin", "Isoniazid"], "tool_default"),
+        ]
+        self.assertEqual(len(all_7), 7)
+
+        for tool_name, fn, text, sp, drugs, reading in all_7:
+            raw = text.encode("utf-8")
+            digest = sha256_bytes(raw)
+            # Baseline integer exit_code=0 succeeds cleanly (at least one S call)
+            ok_recs = fn(text, gid, sp, drugs, reading, finished_mark=make_finished_run_mark(text, exit_code=0))
+            self.assertEqual(len(ok_recs), len(drugs))
+            self.assertIn("S", [r["call"] for r in ok_recs], tool_name)
+
+            # Non-integer exit codes: 0.0, True, False, "0" -> failure with non_integer reason across all 7 parsers
+            for bad_exit in (0.0, True, False, "0"):
+                expected_reason = f"tool_non_integer_exit_code:{type(bad_exit).__name__}"
+                variants = [
+                    ("dict_mark", {"finished_mark": {"run_completed": True, "exit_code": bad_exit, "byte_count": len(raw), "sha256": digest}}),
+                    ("helper_mark", {"finished_mark": make_finished_run_mark(text, exit_code=bad_exit)}),  # type: ignore[arg-type]
+                    ("kwargs", {"run_completed": True, "exit_code": bad_exit, "output_byte_count": len(raw), "output_sha256": digest}),
+                ]
+                for mode_name, kwargs in variants:
+                    with self.subTest(tool=tool_name, exit_code=bad_exit, mode=mode_name):
+                        recs = fn(text, gid, sp, drugs, reading, **kwargs)
+                        self.assertEqual(len(recs), len(drugs))
+                        for rec in recs:
+                            validate_genome_call_record(rec)
+                            self.assertEqual(rec["call"], "failure")
+                            self.assertIn("non_integer", rec["reason"])
+                            self.assertNotIn("tool_nonzero_exit", rec["reason"])
+                            self.assertEqual(rec["reason"], expected_reason)
+
+            # Actual non-zero integer exit code still produces tool_nonzero_exit:1
+            with self.subTest(tool=tool_name, exit_code=1):
+                recs = fn(text, gid, sp, drugs, reading, finished_mark=make_finished_run_mark(text, exit_code=1))
+                self.assertEqual(len(recs), len(drugs))
+                for rec in recs:
+                    self.assertEqual(rec["call"], "failure")
+                    self.assertEqual(rec["reason"], "tool_nonzero_exit:1")
+
+    def test_ruling169_resfinder_call_phenotype_and_no_call_words_kills_x25_x26_x27_x28(self):
+        """Ruling 169 Item 6: kills X25 (phenotype key unread), X26 (allow-list check
+        on call/phenotype removed), X27 (blank/non-text call/phenotype pass), and
+        X28 (_RESFINDER_ENTRY_NO_CALL_WORDS branch on entry status emptied)."""
+        gid = synthetic_genome_ids(1, seed=25)[0]
+        twenty_failure_words = (
+            "failed",
+            "failure",
+            "error",
+            "aborted",
+            "incomplete",
+            "crash",
+            "crashed",
+            "timeout",
+            "timed_out",
+            "killed",
+            "oom_killed",
+            "segfault",
+            "terminated",
+            "cancelled",
+            "interrupted",
+            "halted",
+            "corrupt",
+            "truncated",
+            "warning",
+            "unknown",
+        )
+        self.assertEqual(len(twenty_failure_words), 20)
+        self.assertEqual(len(set(twenty_failure_words)), 20)
+
+        # Kills X25 and X26: 20 distinct failure words x 2 keys ("call", "phenotype") = 40 cases -> failure
+        checks = 0
+        for extra_key in ("call", "phenotype"):
+            for word in twenty_failure_words:
+                checks += 1
+                with self.subTest(key=extra_key, failure_word=word):
+                    payload = json.dumps({
+                        "phenotypes": {
+                            "ampicillin": {"amr_resistant": False, extra_key: word},
+                        }
+                    })
+                    recs = parse_resfinder_json(
+                        payload, gid, "escherichia_coli", ["ampicillin"], "pheno_default",
+                        finished_mark=make_finished_run_mark(payload),
+                    )
+                    self.assertEqual(recs[0]["call"], "failure")
+                    self.assertEqual(recs[0]["reason"], f"resfinder_entry_{extra_key}:{word}")
+        self.assertEqual(checks, 40)
+
+        # Kills X27: blank, number, bool, and list values on BOTH "call" and "phenotype" -> failure
+        bad_non_text_and_blank = ("", "   ", 0, 1, 2.5, True, False, ["R"], [])
+        for extra_key in ("call", "phenotype"):
+            for bad_val in bad_non_text_and_blank:
+                with self.subTest(key=extra_key, bad_val=bad_val):
+                    payload = json.dumps({
+                        "phenotypes": {
+                            "ampicillin": {"amr_resistant": False, extra_key: bad_val},
+                        }
+                    })
+                    recs = parse_resfinder_json(
+                        payload, gid, "escherichia_coli", ["ampicillin"], "pheno_default",
+                        finished_mark=make_finished_run_mark(payload),
+                    )
+                    self.assertEqual(recs[0]["call"], "failure")
+                    self.assertEqual(recs[0]["reason"], f"resfinder_entry_blank_or_invalid_{extra_key}")
+
+        # Kills X28: EVERY word in _RESFINDER_ENTRY_NO_CALL_WORDS on entry "status" -> no_call
+        self.assertEqual(_RESFINDER_ENTRY_NO_CALL_WORDS, frozenset({"no_call", "uncalled", "partial"}))
+        for word in sorted(_RESFINDER_ENTRY_NO_CALL_WORDS):
+            for variant in (word, f"  {word.upper()}  "):
+                with self.subTest(entry_status_no_call=variant):
+                    payload = json.dumps({
+                        "phenotypes": {
+                            "ampicillin": {"amr_resistant": False, "status": variant},
+                        }
+                    })
+                    recs = parse_resfinder_json(
+                        payload, gid, "escherichia_coli", ["ampicillin"], "pheno_default",
+                        finished_mark=make_finished_run_mark(payload),
+                    )
+                    self.assertEqual(recs[0]["call"], "no_call")
+                    self.assertEqual(recs[0]["reason"], "resfinder_partial_or_no_call")
+
+    def test_ruling169_tbprofiler_target_qc_blank_null_nontext_status_kills_x35(self):
+        """Ruling 169 Item 6 + kills X35: blank, null, number, bool, and list values
+        on TB-Profiler target_qc[*].status map to failure both with drugs set and
+        with drugs empty (never read as 'pass' -> 'S')."""
+        gid = synthetic_genome_ids(1, seed=26)[0]
+        bad_statuses = ("", "   ", None, 1, True, ["pass"])
+        for bad_st in bad_statuses:
+            # 1. With drugs set on the bad target_qc row -> that drug maps to failure, other covered drug stays S
+            with self.subTest(mode="drugs_set", bad_status=bad_st):
+                payload = json.dumps({
+                    "dr_variants": [],
+                    "qc": {
+                        "status": "pass",
+                        "target_qc": [
+                            {"status": bad_st, "percent_depth_pass": 100.0, "drugs": ["rifampicin"]},
+                            {"status": "pass", "percent_depth_pass": 100.0, "drugs": ["amikacin"]},
+                        ],
+                    },
+                })
+                recs = {
+                    r["tool_drug"]: r
+                    for r in parse_tbprofiler_json(
+                        payload, gid, "mycobacterium_tuberculosis", ["rifampicin", "amikacin"], "who_assoc",
+                        finished_mark=make_finished_run_mark(payload),
+                    )
+                }
+                self.assertEqual(recs["rifampicin"]["call"], "failure")
+                self.assertEqual(recs["rifampicin"]["reason"], "tbprofiler_drug_failure")
+                self.assertEqual(recs["amikacin"]["call"], "S")
+
+            # 2. With drugs empty on the bad target_qc row -> whole genome maps to failure
+            with self.subTest(mode="drugs_empty", bad_status=bad_st):
+                payload = json.dumps({
+                    "dr_variants": [],
+                    "qc": {
+                        "status": "pass",
+                        "target_qc": [
+                            {"status": bad_st, "percent_depth_pass": 100.0, "drugs": []},
+                            {"status": "pass", "percent_depth_pass": 100.0, "drugs": ["rifampicin"]},
+                        ],
+                    },
+                })
+                recs = parse_tbprofiler_json(
+                    payload, gid, "mycobacterium_tuberculosis", ["rifampicin"], "who_assoc",
+                    finished_mark=make_finished_run_mark(payload),
+                )
+                self.assertEqual(recs[0]["call"], "failure")
+                self.assertEqual(recs[0]["reason"], "tbprofiler_blank_target_qc_status")
+
 
 class PretrainedExecutionAndProjectionTests(unittest.TestCase):
     def test_proxy_call_combination_precedence(self):
@@ -1430,6 +1720,152 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
                     project_onto_fold_file(adapter, [], u_doc, u_ff, in_m=bad_in_m)  # type: ignore[arg-type]
                 with self.assertRaisesRegex(ValueError, "in_m must be bool or None"):
                     project_onto_external_cohort(adapter, [], u_ext, in_m=bad_in_m)  # type: ignore[arg-type]
+
+    def test_ruling169_text_and_bytes_i_record_ids_stopped_across_3_projections_kills_x10(self):
+        """Ruling 169 Item 6 + kills X10: empty str '', empty bytes b'', non-empty str 'g1',
+        and non-empty bytes b'g1' passed as i_record_genome_ids on a held M dataset are
+        refused at all 3 pretrained projections."""
+        adapter = load_adapter("amrfinderplus")
+        gids = synthetic_genome_ids(6, seed=460, prefix="syn_x10")
+        truth = [True, False, True, False, True, False]
+        lineages = [0, 0, 1, 1, 2, 2]
+        held_m_cases = (
+            ("staphylococcus_aureus__vancomycin", "staphylococcus_aureus", "vancomycin"),
+            ("escherichia_coli__ciprofloxacin", "escherichia_coli", "ciprofloxacin"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            for idx, (ds_id, sp, ab) in enumerate(held_m_cases):
+                compact_doc = {
+                    "id": ds_id,
+                    "species_slug": sp,
+                    "antibiotic": ab,
+                    "sid": list(gids),
+                    "y": list(truth),
+                    "lineage": list(lineages),
+                    "splits": {"random": {"test_fold": [0, 0, 1, 1, 2, 2]}},
+                }
+                ff_path = tdir / f"x10_ff_{idx}.json"
+                ff_path.write_text(
+                    json.dumps({
+                        "format": "grm-fold-file-v1",
+                        "dataset": ds_id,
+                        "scheme": "study-whole",
+                        "test": [gids[:4]],
+                        "train": gids[4:5],
+                        "unused": gids[5:6],
+                    }),
+                    encoding="utf-8",
+                )
+                ext_doc = {
+                    "format": EXTERNAL_COHORT_FORMAT,
+                    "cohort_name": f"synth_x10_{idx}",
+                    "dataset": ds_id,
+                    "species_slug": sp,
+                    "antibiotic": ab,
+                    "selection_role": "evaluation_only",
+                    "deduplicated": True,
+                    "samples": list(gids),
+                    "resistant": list(truth),
+                    "lineage": list(lineages),
+                }
+                for bad_i_ids in ("", b"", "g1", b"g1"):
+                    with self.subTest(dataset=ds_id, i_record_genome_ids=bad_i_ids):
+                        with self.assertRaisesRegex(BenchError, "must be a list, tuple, or set of genome IDs"):
+                            project_onto_rev14_dataset(
+                                adapter, [], compact_doc, "random", i_record_genome_ids=bad_i_ids  # type: ignore[arg-type]
+                            )
+                        with self.assertRaisesRegex(BenchError, "must be a list, tuple, or set of genome IDs"):
+                            project_onto_fold_file(
+                                adapter, [], compact_doc, ff_path, i_record_genome_ids=bad_i_ids  # type: ignore[arg-type]
+                            )
+                        with self.assertRaisesRegex(BenchError, "must be a list, tuple, or set of genome IDs"):
+                            project_onto_external_cohort(
+                                adapter, [], ext_doc, i_record_genome_ids=bad_i_ids  # type: ignore[arg-type]
+                            )
+
+    def test_ruling169_near_miss_held_m_names_stopped_across_3_pretrained_projections(self):
+        """Ruling 169 Item 4: all 3 near-miss forms (spaces, case, underscore runs) across
+        all 36 held M datasets (108 cases + expanded underscores) stop with ValueError at
+        all 3 pretrained projections even when in_m=False or in_m=True is explicitly given."""
+        adapter = load_adapter("amrfinderplus")
+        vocab = load_vocabulary(DRUGS_RS)
+        slug_to_ab = {drug_slug(ab): ab for ab in vocab.drugs}
+        _, m_36 = load_rev14_m_registry()
+        self.assertEqual(len(m_36), 36)
+
+        gids = synthetic_genome_ids(6, seed=465, prefix="syn_nm")
+        truth = [True, False, True, False, True, False]
+        lineages = [0, 0, 1, 1, 2, 2]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ff_path = Path(tmp) / "near_miss_ff.json"
+            three_form_cases = 0
+            for ds_id in sorted(m_36):
+                sp, ab_slug = ds_id.split("__", 1)
+                ab = slug_to_ab.get(ab_slug)
+                if ab is None:
+                    ab = next(
+                        cd
+                        for (s, cd) in adapter.species_support
+                        if s == sp and drug_slug(cd) == ab_slug
+                    )
+                near_misses = [
+                    ("spaces", f" {ds_id} "),
+                    ("upper", ds_id.upper()),
+                    ("single_underscore", ds_id.replace("__", "_")),
+                    ("triple_underscore", ds_id.replace("__", "___")),
+                ]
+                for form_name, bad_ds in near_misses:
+                    if form_name in ("spaces", "upper", "single_underscore"):
+                        three_form_cases += 1
+                    compact_doc = {
+                        "id": bad_ds,
+                        "species_slug": sp,
+                        "antibiotic": ab,
+                        "sid": list(gids),
+                        "y": list(truth),
+                        "lineage": list(lineages),
+                        "splits": {"random": {"test_fold": [0, 0, 1, 1, 2, 2]}},
+                    }
+                    ff_path.write_text(
+                        json.dumps({
+                            "format": "grm-fold-file-v1",
+                            "dataset": bad_ds,
+                            "scheme": "study-whole",
+                            "test": [gids[:4]],
+                            "train": gids[4:5],
+                            "unused": gids[5:6],
+                        }),
+                        encoding="utf-8",
+                    )
+                    ext_doc = {
+                        "format": EXTERNAL_COHORT_FORMAT,
+                        "cohort_name": "synth_nm_ext",
+                        "dataset": bad_ds,
+                        "species_slug": sp,
+                        "antibiotic": ab,
+                        "selection_role": "evaluation_only",
+                        "deduplicated": True,
+                        "samples": list(gids),
+                        "resistant": list(truth),
+                        "lineage": list(lineages),
+                    }
+                    for in_m_val in (False, True, None):
+                        with self.subTest(dataset=ds_id, form=form_name, in_m=in_m_val):
+                            with self.assertRaisesRegex(ValueError, "near-miss of held M dataset"):
+                                project_onto_rev14_dataset(
+                                    adapter, [], compact_doc, "random", in_m=in_m_val, i_record_genome_ids=[]
+                                )
+                            with self.assertRaisesRegex(ValueError, "near-miss of held M dataset"):
+                                project_onto_fold_file(
+                                    adapter, [], compact_doc, ff_path, in_m=in_m_val, i_record_genome_ids=[]
+                                )
+                            with self.assertRaisesRegex(ValueError, "near-miss of held M dataset"):
+                                project_onto_external_cohort(
+                                    adapter, [], ext_doc, in_m=in_m_val, i_record_genome_ids=[]
+                                )
+            self.assertEqual(three_form_cases, 108)
 
 
 if __name__ == "__main__":

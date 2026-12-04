@@ -709,6 +709,66 @@ class TrainableExecutionAndLeakageTests(unittest.TestCase):
                         in_m=bad_in_m,  # type: ignore[arg-type]
                     )
 
+    def test_ruling169_near_miss_held_m_names_stopped_in_run_trainable_dataset(self):
+        """Ruling 169 Item 4: run_trainable_dataset stops with ValueError on all 3
+        near-miss forms (spaces, case, underscore runs) across all 36 held M datasets
+        (108 cases + triple underscore), even when in_m=False or in_m=True is passed."""
+        xgb = load_adapter("xgboost")
+        amr = load_adapter("amrfinderplus")
+        vocab = load_vocabulary(DRUGS_RS)
+        slug_to_ab = {drug_slug(ab): ab for ab in vocab.drugs}
+        _, m_36 = load_rev14_m_registry()
+        self.assertEqual(len(m_36), 36)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            exp_dir, base_meta, _ = build_synthetic_export(
+                tdir / "nm_base",
+                species_slug="escherichia_coli",
+                antibiotic="tetracycline",
+                n_samples=60,
+                n_features=16,
+                k_folds=3,
+                seed=42,
+            )
+            core_cases = 0
+            for ds_id in sorted(m_36):
+                sp, ab_slug = ds_id.split("__", 1)
+                ab = slug_to_ab.get(ab_slug)
+                if ab is None:
+                    ab = next(
+                        cd
+                        for (s, cd) in amr.species_support
+                        if s == sp and drug_slug(cd) == ab_slug
+                    )
+                near_misses = [
+                    ("spaces", f" {ds_id} "),
+                    ("upper", ds_id.upper()),
+                    ("single_underscore", ds_id.replace("__", "_")),
+                    ("triple_underscore", ds_id.replace("__", "___")),
+                ]
+                for form_name, bad_ds in near_misses:
+                    if form_name in ("spaces", "upper", "single_underscore"):
+                        core_cases += 1
+                    meta = copy.deepcopy(base_meta)
+                    meta["id"] = bad_ds
+                    meta["species_slug"] = sp
+                    meta["antibiotic"] = ab
+                    (exp_dir / "dataset.json").write_bytes(canonical_json_bytes(meta))
+                    for in_m_val in (False, True, None):
+                        with self.subTest(dataset=ds_id, form=form_name, in_m=in_m_val):
+                            with self.assertRaisesRegex(ValueError, "near-miss of held M dataset"):
+                                run_trainable_dataset(
+                                    xgb,
+                                    exp_dir,
+                                    "lineage",
+                                    42,
+                                    fitter=_synthetic_linear_fitter,
+                                    in_m=in_m_val,
+                                    i_record_genome_ids=[],
+                                )
+            self.assertEqual(core_cases, 108)
+
     def test_loss_clip_partial_scores_s_call_loss_and_cutoff_tie_kills_t11_t12_t15_t16(self):
         """Kills planted faults T11 (LOSS_CLIP), T12 (partial None scores omit loss_sum),
         T15 (score == 0.5 -> R in default fitter and helper), and T16 (loss includes S calls)."""
