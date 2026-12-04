@@ -7,8 +7,11 @@ Measures:
    binomial sum over EVERY `k` in `0 .. m // 2` (50,001 values).
 2. Clopper-Pearson 95% CI error (`clopper_pearson_ci`) at
    `n = CLOPPER_PEARSON_MAX_N` (10,000,000) against a 60-digit Decimal
-   incomplete-beta reference across a documented grid covering boundaries,
-   log-spaced counts, dense proportions, and the center around `n // 2`.
+   incomplete-beta reference across the documented 95-point deterministic grid
+   (boundaries, log-spaced counts, dense 2% quantiles, and center around
+   `n // 2`) PLUS a deterministic seeded sample of 1,000 additional unique `k`
+   values across `0 .. n` (1,095 measured `k` values in total; largest observed
+   error on the measured `k` values, NOT a bound over every `k`).
 
 Run from the repository root:
     python3 -I -B scripts/bench/measure_stat_caps.py
@@ -18,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import decimal
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -33,6 +37,9 @@ from scripts.bench.score import (
     clopper_pearson_ci,
     mcnemar_exact_p,
 )
+
+CLOPPER_PEARSON_SAMPLE_SEED = 20261204
+CLOPPER_PEARSON_SAMPLE_COUNT = 1000
 
 # Exact even Bernoulli numbers B_2 .. B_24 as (k, numerator, denominator) for
 # 70-digit Stirling series of ln(Gamma(m)).
@@ -276,12 +283,76 @@ def clopper_pearson_grid(n: int = CLOPPER_PEARSON_MAX_N) -> list[int]:
     return sorted(k for k in pts if 0 <= k <= n)
 
 
+def clopper_pearson_seeded_sample(
+    n: int = CLOPPER_PEARSON_MAX_N,
+    *,
+    sample_count: int = CLOPPER_PEARSON_SAMPLE_COUNT,
+    seed: int = CLOPPER_PEARSON_SAMPLE_SEED,
+    exclude: set[int] | None = None,
+) -> list[int]:
+    """Deterministic seeded sample of `sample_count` additional unique k values in 0..=n.
+
+    Uses SHA-256 counter-mode rejection sampling (Python stdlib only) so every
+    draw is unbiased over 0..=n and strictly disjoint from `exclude`.
+    """
+    if sample_count < 0:
+        raise ValueError(f"sample_count must be non-negative, got {sample_count}")
+    excluded = {k for k in (exclude or ()) if 0 <= k <= n}
+    available = (n + 1) - len(excluded)
+    if sample_count > available:
+        raise ValueError(f"cannot draw {sample_count} unique k values from {available} remaining in 0..={n}")
+    if sample_count == 0:
+        return []
+    span = n + 1
+    limit = (1 << 64) - ((1 << 64) % span)
+    chosen: set[int] = set()
+    ctr = 0
+    while len(chosen) < sample_count:
+        digest = hashlib.sha256(f"grm-cp-sample|{seed}|{n}|{ctr}".encode("ascii")).digest()
+        ctr += 1
+        val = int.from_bytes(digest[:8], "little")
+        if val >= limit:
+            continue
+        k = val % span
+        if k not in excluded and k not in chosen:
+            chosen.add(k)
+    return sorted(chosen)
+
+
+def clopper_pearson_combined_k(
+    n: int = CLOPPER_PEARSON_MAX_N,
+    *,
+    sample_count: int = CLOPPER_PEARSON_SAMPLE_COUNT,
+    seed: int = CLOPPER_PEARSON_SAMPLE_SEED,
+) -> tuple[list[int], list[int], list[int]]:
+    """Return (grid_ks, seeded_sample_ks, combined_sorted_ks) for Clopper-Pearson cap measurement."""
+    grid_ks = clopper_pearson_grid(n)
+    sample_ks = clopper_pearson_seeded_sample(n, sample_count=sample_count, seed=seed, exclude=set(grid_ks))
+    combined_ks = sorted(set(grid_ks) | set(sample_ks))
+    return grid_ks, sample_ks, combined_ks
+
+
 def measure_clopper_pearson_grid(
     n: int = CLOPPER_PEARSON_MAX_N,
     grid: list[int] | None = None,
+    *,
+    sample_count: int = CLOPPER_PEARSON_SAMPLE_COUNT,
+    seed: int = CLOPPER_PEARSON_SAMPLE_SEED,
 ) -> dict[str, Any]:
-    """Measure max absolute error of `clopper_pearson_ci(k, n)` vs 60-digit Decimal reference."""
-    ks = clopper_pearson_grid(n) if grid is None else list(grid)
+    """Measure largest observed absolute error of `clopper_pearson_ci(k, n)` vs 60-digit Decimal reference.
+
+    When `grid` is omitted, measures the 95-point deterministic grid plus
+    `sample_count` additional seeded random `k` values across `0..=n` (largest
+    error on the measured `k` values, NOT a bound over every `k`).
+    """
+    if grid is None:
+        grid_ks, sample_ks, ks = clopper_pearson_combined_k(n, sample_count=sample_count, seed=seed)
+        used_seed: int | None = seed if sample_ks else None
+    else:
+        grid_ks = list(grid)
+        sample_ks = []
+        ks = grid_ks
+        used_seed = None
     max_err = decimal.Decimal(0)
     worst_k = 0
     worst_end = "lo"
@@ -329,7 +400,11 @@ def measure_clopper_pearson_grid(
 
     return {
         "n": n,
+        "grid_k_count": len(grid_ks),
+        "seeded_sample_k_count": len(sample_ks),
+        "seeded_sample_seed": used_seed,
         "k_values_checked": len(ks),
+        "is_exhaustive_bound": False,
         "bound_inversions": inversions,
         "max_abs_error": float(max_err),
         "max_abs_error_str": f"{max_err:.12e}",
@@ -341,22 +416,32 @@ def measure_clopper_pearson_grid(
     }
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="measure_stat_caps.py",
-        description="Measure exact max absolute errors at MCNEMAR_MAX_DISCORDANT and CLOPPER_PEARSON_MAX_N.",
+        description="Measure exact McNemar error and Clopper-Pearson measured-k error at tested caps.",
     )
     ap.add_argument("--mcnemar-m", type=int, default=MCNEMAR_MAX_DISCORDANT)
     ap.add_argument("--cp-n", type=int, default=CLOPPER_PEARSON_MAX_N)
+    ap.add_argument("--cp-sample-count", type=int, default=CLOPPER_PEARSON_SAMPLE_COUNT)
+    ap.add_argument("--cp-seed", type=int, default=CLOPPER_PEARSON_SAMPLE_SEED)
     ap.add_argument("--skip-cp", action="store_true")
     ap.add_argument("--skip-mcnemar", action="store_true")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
 
     report: dict[str, Any] = {}
     if not args.skip_mcnemar:
         report["mcnemar"] = measure_mcnemar_exhaustive(args.mcnemar_m)
     if not args.skip_cp:
-        report["clopper_pearson"] = measure_clopper_pearson_grid(args.cp_n)
+        report["clopper_pearson"] = measure_clopper_pearson_grid(
+            args.cp_n,
+            sample_count=args.cp_sample_count,
+            seed=args.cp_seed,
+        )
     print(json.dumps(report, sort_keys=True, indent=2))
     return 0
 

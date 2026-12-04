@@ -499,6 +499,54 @@ class TrainableExecutionAndLeakageTests(unittest.TestCase):
             res_unk = run_trainable_dataset(xgb, ds_unk, "lineage", 42, fitter=counting_fitter, in_m=False)
             self.assertFalse(res_unk["in_m"])
 
+    def test_ruling165_p10_outside_cohort_i_ids_refused_and_empty_passes(self):
+        """Kills P10 (F59 trainable.py:630): an I-record ID list containing any genome
+        outside the export cohort is refused; empty list/set passes on held M dataset."""
+        xgb = load_adapter("xgboost")
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            ds_m, meta_m, _ = build_synthetic_export(
+                tdir / "auto_m_p10",
+                species_slug="escherichia_coli",
+                antibiotic="ciprofloxacin",
+                n_samples=100,
+                seed=42,
+            )
+            bad_i_ids = [meta_m["samples"][0], "syn_outside_export_cohort_9999"]
+            with self.assertRaisesRegex(BenchError, "outside export cohort"):
+                run_trainable_dataset(
+                    xgb,
+                    ds_m,
+                    "lineage",
+                    42,
+                    fitter=_synthetic_linear_fitter,
+                    i_record_genome_ids=bad_i_ids,
+                )
+            # Also refused with explicit in_m=True on a non-M dataset
+            ds_plain, meta_plain, _ = build_synthetic_export(tdir / "plain_p10", n_samples=100, seed=42)
+            with self.assertRaisesRegex(BenchError, "outside export cohort"):
+                run_trainable_dataset(
+                    xgb,
+                    ds_plain,
+                    "lineage",
+                    42,
+                    fitter=_synthetic_linear_fitter,
+                    in_m=True,
+                    i_record_genome_ids=[meta_plain["samples"][0], "syn_outside_export_cohort_8888"],
+                )
+            # Empty list [] and empty set() pass cleanly on held M dataset
+            res_empty = run_trainable_dataset(
+                xgb,
+                ds_m,
+                "lineage",
+                42,
+                fitter=_synthetic_linear_fitter,
+                i_record_genome_ids=[],
+            )
+            self.assertTrue(res_empty["in_m"])
+            self.assertEqual(res_empty["m_dropped_counts"]["dropped_n"], 0)
+            self.assertEqual(sum(f["n"] for f in res_empty["folds_without_i_records"]), 100)
+
     def test_loss_clip_partial_scores_s_call_loss_and_cutoff_tie_kills_t11_t12_t15_t16(self):
         """Kills planted faults T11 (LOSS_CLIP), T12 (partial None scores omit loss_sum),
         T15 (score == 0.5 -> R in default fitter and helper), and T16 (loss includes S calls)."""

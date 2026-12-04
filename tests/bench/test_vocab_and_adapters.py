@@ -130,6 +130,82 @@ class VocabularyTests(unittest.TestCase):
         with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
             resolve_dataset_in_m("synthetic_sp__unknown_drug", None)
 
+    def test_ruling165_p7_p8_p9_m_registry_cross_checks_and_custom_in_m_parsing(self):
+        """Kills P7 (F36 protocol.py:214), P8 (F37 protocol.py:223), and P9 (F38 protocol.py:238):
+        - P7: synthetic non-M dataset table naming an unknown extra dataset is refused,
+        - P8: synthetic lists.tsv with one M mark flipped to disagree is refused,
+        - P9: blank, '0', and non-'1' marks in a custom list do NOT count as M."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            rev14_p = tdir / "rev14.tsv"
+            not_m_ok = tdir / "not_m_ok.tsv"
+            lists_ok = tdir / "lists_ok.tsv"
+            rev14_p.write_text(
+                "dataset\nsp_a__drug_1\nsp_a__drug_2\nsp_b__drug_3\n",
+                encoding="utf-8",
+            )
+            not_m_ok.write_text(
+                "dataset\nsp_a__drug_1\nsp_b__drug_3\n",
+                encoding="utf-8",
+            )
+            lists_ok.write_text(
+                "dataset\tin_M\nsp_a__drug_1\t0\nsp_a__drug_2\t1\n",
+                encoding="utf-8",
+            )
+            # Baseline valid synthetic registry loads cleanly
+            all_ds, m_ds = load_rev14_m_registry(
+                rev14_tsv=rev14_p, refit_not_m_tsv=not_m_ok, c3_lists_tsv=lists_ok
+            )
+            self.assertEqual(all_ds, frozenset({"sp_a__drug_1", "sp_a__drug_2", "sp_b__drug_3"}))
+            self.assertEqual(m_ds, frozenset({"sp_a__drug_2"}))
+
+            # Kills P7 (F36): refit non-M table naming an unknown extra dataset is refused
+            not_m_extra = tdir / "not_m_extra.tsv"
+            not_m_extra.write_text(
+                "dataset\nsp_a__drug_1\nsp_b__drug_3\nsp_unknown__drug_extra\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(BenchError, "outside rev14 dataset list"):
+                load_rev14_m_registry(
+                    rev14_tsv=rev14_p, refit_not_m_tsv=not_m_extra, c3_lists_tsv=lists_ok
+                )
+
+            # Kills P8 (F37): lists.tsv with one M mark flipped (0->1 and 1->0) is refused
+            lists_flip_a = tdir / "lists_flip_a.tsv"
+            lists_flip_a.write_text(
+                "dataset\tin_M\nsp_a__drug_1\t1\nsp_a__drug_2\t1\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(BenchError, "M-mark mismatch"):
+                load_rev14_m_registry(
+                    rev14_tsv=rev14_p, refit_not_m_tsv=not_m_ok, c3_lists_tsv=lists_flip_a
+                )
+            lists_flip_b = tdir / "lists_flip_b.tsv"
+            lists_flip_b.write_text(
+                "dataset\tin_M\nsp_a__drug_1\t0\nsp_a__drug_2\t0\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(BenchError, "M-mark mismatch"):
+                load_rev14_m_registry(
+                    rev14_tsv=rev14_p, refit_not_m_tsv=not_m_ok, c3_lists_tsv=lists_flip_b
+                )
+
+            # Kills P9 (F38): blank, '0', and other non-'1' marks in custom list do NOT count as M
+            custom_lists = tdir / "custom_lists.tsv"
+            custom_lists.write_text(
+                "dataset\tin_M\n"
+                "ds_marked_one\t1\n"
+                "ds_marked_zero\t0\n"
+                "ds_marked_blank\t\n"
+                "ds_marked_two\t2\n"
+                "ds_marked_true\ttrue\n"
+                "ds_marked_yes\tyes\n"
+                "ds_marked_m\tM\n"
+                "ds_marked_padded\t 1 \n",
+                encoding="utf-8",
+            )
+            self.assertEqual(load_m_datasets(custom_lists), frozenset({"ds_marked_one"}))
+
     def test_n03_parse_iso_date_rejects_compact_and_iso_week_formats(self):
         """Kills planted fault N03: strict YYYY-MM-DD regex rejects compact and ISO week dates."""
         parsed = parse_iso_date("sample_date", "2020-01-01")

@@ -580,15 +580,17 @@ class LambdaRunner:
             raise
 
         for rp in all_unit_files:
+            safe_name = scrub_genome_ids(rp.name, self.known_genome_ids)
             try:
                 try:
                     rel_for_scan = rp.relative_to(self.out_dir.resolve()).as_posix()
                 except ValueError:
                     rel_for_scan = rp.name
+                safe_rel = scrub_genome_ids(rel_for_scan, self.known_genome_ids)
                 scan_text_zero_id(
                     rel_for_scan,
                     known_genome_ids=self.known_genome_ids,
-                    label=f"result_path:{rp.name}",
+                    label=f"result_path:{safe_rel}",
                 )
                 is_result_json = rp in explicit_result_set
                 if not is_result_json and rp.suffix.lower() == ".json":
@@ -604,10 +606,10 @@ class LambdaRunner:
                     scan_text_zero_id(
                         rp.read_text(encoding="utf-8", errors="replace"),
                         known_genome_ids=self.known_genome_ids,
-                        label=rp.name,
+                        label=safe_name,
                     )
             except Exception as exc:  # noqa: BLE001
-                self._write_failed(f"hygiene:{rp.name}", str(exc))
+                self._write_failed(f"hygiene:{safe_name}", str(exc))
                 raise
 
         # Write run-level DONE sentinel with SHA-256 sums of manifest + all verified result files

@@ -7,15 +7,17 @@ digest so identical FASTA assemblies under distinct genome IDs run once and
 project calls to all matching IDs, while a single genome_id pointing to two
 conflicting file paths stops on conflict.
 
-Every tool output parser requires an explicit finished-run mark carrying
-`run_completed=True`, clean exit code `0`, and the output's byte count and
-SHA-256 recorded by the runner when the tool exited (`FinishedRunMark` /
-`make_finished_run_mark`). Without that mark, with a mark lacking a byte count
-or SHA-256 digest, on output bytes differing from the mark (catching post-exit
-truncation or corruption, including row-boundary cuts), or on empty,
-missing-trailing-newline, mid-row/JSON cut, malformed, or error output, every
-call is `failure` and not `S`. Unsupported endpoints, `no_call`, `I`
-(intermediate), and runtime failures are not mapped to Susceptible (`S`).
+Every tool output parser requires an explicit caller-supplied finished-run mark
+carrying `run_completed=True`, integer exit code `0`, and the output's byte
+count and SHA-256 (`FinishedRunMark` / `make_finished_run_mark`). This draft
+takes no mark itself because it runs no tool; parsers only check the mark the
+caller hands in. Without that mark, with a missing, `None`, or nonzero exit
+code, with a mark lacking a byte count or SHA-256 digest, on output bytes
+differing from the caller-supplied mark (including row-boundary cuts or byte
+edits relative to that mark), or on empty, missing-trailing-newline,
+mid-row/JSON cut, malformed, or disallowed-status output, every call is
+`failure` and not `S`. Unsupported endpoints, `no_call`, `I` (intermediate),
+and runtime failures are not mapped to Susceptible (`S`).
 """
 
 from __future__ import annotations
@@ -44,6 +46,7 @@ from scripts.bench.protocol import (
     load_fold_file,
     refuse_repo_path,
     require,
+    resolve_dataset_in_m,
     sha256_bytes,
     sha256_file,
     validate_external_cohort,
@@ -297,24 +300,37 @@ def _failure_records(
     ]
 
 
-_FAILURE_STATUS_WORDS = frozenset({
-    "failed",
-    "failure",
-    "error",
-    "aborted",
-    "incomplete",
-    "crash",
-    "crashed",
+# Short named allow-lists of success words (matched after `.strip().lower()`)
+# for the 5 JSON status fields. Any other word maps to `failure`.
+_COMMON_SUCCESS_STATUS_WORDS = frozenset({
+    "ok",
+    "pass",
+    "passed",
+    "success",
+    "succeeded",
+    "complete",
+    "completed",
 })
+RESFINDER_TOP_STATUS_ALLOWLIST = _COMMON_SUCCESS_STATUS_WORDS
+TBPROFILER_TOP_STATUS_ALLOWLIST = _COMMON_SUCCESS_STATUS_WORDS
+MYKROBE_TOP_STATUS_ALLOWLIST = _COMMON_SUCCESS_STATUS_WORDS
+RESFINDER_ENTRY_STATUS_ALLOWLIST = _COMMON_SUCCESS_STATUS_WORDS
+TBPROFILER_QC_STATUS_ALLOWLIST = _COMMON_SUCCESS_STATUS_WORDS
+
+_RESFINDER_ENTRY_UNSUPPORTED_WORDS = frozenset({"unsupported", "not_supported", "n/a"})
+_RESFINDER_ENTRY_INTERMEDIATE_WORDS = frozenset({"i", "intermediate", "reduced_susceptibility"})
+_RESFINDER_ENTRY_NO_CALL_WORDS = frozenset({"no_call", "uncalled", "partial"})
+_RESFINDER_ENTRY_CALL_WORDS = frozenset({"r", "s", "resistant", "susceptible", "sensitive"})
 
 
 @dataclass(frozen=True)
 class FinishedRunMark:
-    """Finished-run completion mark recorded by the runner when a tool exits.
+    """Caller-supplied finished-run completion mark handed to a parser.
 
-    Carries exit status together with the output's byte count and SHA-256 taken
-    at tool exit so parsers refuse missing marks, marks lacking a digest, and
-    any post-exit truncation or byte modification.
+    Carries exit status together with the output's byte count and SHA-256 so
+    parsers refuse missing marks, marks lacking an exit code or digest, and
+    output bytes that differ from the mark the caller hands in. This draft
+    takes no mark itself because it runs no tool.
     """
 
     run_completed: bool
@@ -384,10 +400,12 @@ def _check_finished_run_mark(
         eff_bytes = output_byte_count
         eff_sha = output_sha256
 
-    if eff_exit is not None and (isinstance(eff_exit, bool) or eff_exit != 0):
+    if eff_exit is not None and (isinstance(eff_exit, bool) or not isinstance(eff_exit, int) or eff_exit != 0):
         return f"tool_nonzero_exit:{eff_exit}"
     if eff_completed is not True:
         return "tool_run_not_completed"
+    if eff_exit is None:
+        return "finished_mark_missing_exit_code"
     if eff_bytes is None or isinstance(eff_bytes, bool) or not isinstance(eff_bytes, int) or eff_bytes < 0:
         return "finished_mark_missing_byte_count"
     if not isinstance(eff_sha, str) or not SHA256_HEX_RE.fullmatch(eff_sha):
@@ -443,8 +461,17 @@ def _reject_nonfinite_json(token: str) -> Any:
     raise ValueError(f"non-finite JSON constant: {token}")
 
 
-def _parse_json_strict(json_text: str) -> dict[str, Any] | str:
-    """Strictly parse a JSON tool output; return an error reason string on empty, cut-short, or error JSON."""
+def _parse_json_strict(
+    json_text: str,
+    *,
+    allowed_top_statuses: frozenset[str],
+) -> dict[str, Any] | str:
+    """Strictly parse a JSON tool output; return an error reason string on empty, cut-short, or error JSON.
+
+    When a top-level `status` key is present, its `.strip().lower()` value MUST
+    appear in `allowed_top_statuses`; any other word (or blank/non-string value)
+    maps to `failure`. An absent top-level `status` key keeps today's reading.
+    """
     if not isinstance(json_text, str) or not json_text.strip():
         return "empty_tool_output"
     try:
@@ -455,9 +482,13 @@ def _parse_json_strict(json_text: str) -> dict[str, Any] | str:
         return "json_root_not_object"
     if doc.get("error") or doc.get("errors") or doc.get("traceback"):
         return "tool_reported_error"
-    status = str(doc.get("status") or "").strip().lower()
-    if status in _FAILURE_STATUS_WORDS:
-        return f"tool_reported_status:{status}"
+    if "status" in doc:
+        raw_status = doc["status"]
+        if not isinstance(raw_status, str) or not raw_status.strip():
+            return "tool_reported_blank_or_invalid_status"
+        status = raw_status.strip().lower()
+        if status not in allowed_top_statuses:
+            return f"tool_reported_status:{status}"
     return doc
 
 
@@ -479,11 +510,12 @@ def parse_amrfinderplus_tsv(
 ) -> list[dict[str, Any]]:
     """Parse AMRFinderPlus TSV output into canonical genome_calls records.
 
-    Requires a finished-run mark with clean exit code and matching output byte
-    count and SHA-256. Missing marks, marks lacking a digest, altered/post-exit
-    truncated bytes, empty output, missing trailing newline, mid-row cuts, or
-    error output yield `failure`; partial hits yield `no_call`; unsupported
-    species/drug pairs yield `unsupported`; intermediate markers yield `I`.
+    Requires a caller-supplied finished-run mark with clean exit code `0` and
+    matching output byte count and SHA-256. Missing marks, marks lacking an exit
+    code or digest, output bytes differing from the caller-supplied mark, empty
+    output, missing trailing newline, mid-row cuts, or error output yield
+    `failure`; partial hits yield `no_call`; unsupported species/drug pairs
+    yield `unsupported`; intermediate markers yield `I`.
     """
     require(
         reading in ("tool_default", "tool_default_intact", "genes_core", "genes_all_scopes"),
@@ -669,7 +701,7 @@ def parse_resfinder_json(
     if mark_err is not None:
         return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, mark_err)
 
-    doc = _parse_json_strict(json_text)
+    doc = _parse_json_strict(json_text, allowed_top_statuses=RESFINDER_TOP_STATUS_ALLOWLIST)
     if isinstance(doc, str):
         return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, f"resfinder_{doc}")
 
@@ -719,9 +751,8 @@ def parse_resfinder_json(
             })
             continue
 
-        status = str(entry.get("status") or entry.get("call") or entry.get("phenotype") or "").strip().lower()
         amr_res = entry.get("amr_resistant")
-        if entry.get("error") or status in ("error", "failed", "failure"):
+        if entry.get("error") or entry.get("errors"):
             out.append({
                 "genome_id": genome_id,
                 "species_slug": species_slug,
@@ -731,7 +762,53 @@ def parse_resfinder_json(
                 "reason": "resfinder_entry_failure",
             })
             continue
-        if status in ("unsupported", "not_supported", "n/a") or entry.get("amr_species_relevant") is False:
+
+        entry_outcome: tuple[str, str] | None = None
+        if "status" in entry:
+            raw_st = entry["status"]
+            if not isinstance(raw_st, str) or not raw_st.strip():
+                entry_outcome = ("failure", "resfinder_entry_blank_or_invalid_status")
+            else:
+                st = raw_st.strip().lower()
+                if st in _RESFINDER_ENTRY_UNSUPPORTED_WORDS:
+                    entry_outcome = ("unsupported", "resfinder_species_or_drug_unsupported")
+                elif st in _RESFINDER_ENTRY_INTERMEDIATE_WORDS:
+                    entry_outcome = ("I", "resfinder_intermediate")
+                elif st in _RESFINDER_ENTRY_NO_CALL_WORDS:
+                    entry_outcome = ("no_call", "resfinder_partial_or_no_call")
+                elif st not in RESFINDER_ENTRY_STATUS_ALLOWLIST:
+                    entry_outcome = ("failure", f"resfinder_entry_status:{st}")
+        if entry_outcome is None:
+            for extra_key in ("call", "phenotype"):
+                if extra_key in entry and entry[extra_key] is not None:
+                    raw_ev = entry[extra_key]
+                    if not isinstance(raw_ev, str) or not raw_ev.strip():
+                        entry_outcome = ("failure", f"resfinder_entry_blank_or_invalid_{extra_key}")
+                        break
+                    ev = raw_ev.strip().lower()
+                    if ev in _RESFINDER_ENTRY_UNSUPPORTED_WORDS:
+                        entry_outcome = ("unsupported", "resfinder_species_or_drug_unsupported")
+                        break
+                    if ev in _RESFINDER_ENTRY_INTERMEDIATE_WORDS:
+                        entry_outcome = ("I", "resfinder_intermediate")
+                        break
+                    if ev in _RESFINDER_ENTRY_NO_CALL_WORDS:
+                        entry_outcome = ("no_call", "resfinder_partial_or_no_call")
+                        break
+                    if ev not in RESFINDER_ENTRY_STATUS_ALLOWLIST and ev not in _RESFINDER_ENTRY_CALL_WORDS:
+                        entry_outcome = ("failure", f"resfinder_entry_{extra_key}:{ev}")
+                        break
+        if entry_outcome is not None:
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": entry_outcome[0],
+                "reason": entry_outcome[1],
+            })
+            continue
+        if entry.get("amr_species_relevant") is False:
             out.append({
                 "genome_id": genome_id,
                 "species_slug": species_slug,
@@ -741,9 +818,7 @@ def parse_resfinder_json(
                 "reason": "resfinder_species_or_drug_unsupported",
             })
             continue
-        if status in ("i", "intermediate", "reduced_susceptibility") or (
-            isinstance(amr_res, str) and amr_res.strip().lower() in ("i", "intermediate", "reduced_susceptibility")
-        ):
+        if isinstance(amr_res, str) and amr_res.strip().lower() in _RESFINDER_ENTRY_INTERMEDIATE_WORDS:
             out.append({
                 "genome_id": genome_id,
                 "species_slug": species_slug,
@@ -753,7 +828,7 @@ def parse_resfinder_json(
                 "reason": "resfinder_intermediate",
             })
             continue
-        if status in ("no_call", "uncalled", "partial", "incomplete", "unknown") or entry.get("partial") is True or amr_res is None:
+        if entry.get("partial") is True or amr_res is None:
             out.append({
                 "genome_id": genome_id,
                 "species_slug": species_slug,
@@ -1303,7 +1378,7 @@ def parse_tbprofiler_json(
     if mark_err is not None:
         return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, mark_err)
 
-    doc = _parse_json_strict(json_text)
+    doc = _parse_json_strict(json_text, allowed_top_statuses=TBPROFILER_TOP_STATUS_ALLOWLIST)
     if isinstance(doc, str):
         return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, f"tbprofiler_{doc}")
 
@@ -1319,7 +1394,7 @@ def parse_tbprofiler_json(
             genome_id, species_slug, reading, expected_tool_drugs, "tbprofiler_missing_or_blank_qc_status"
         )
     qc_status = qc_status_raw.strip().lower()
-    if qc_status in _FAILURE_STATUS_WORDS:
+    if qc_status not in TBPROFILER_QC_STATUS_ALLOWLIST:
         return _failure_records(
             genome_id, species_slug, reading, expected_tool_drugs, f"tbprofiler_qc_status:{qc_status}"
         )
@@ -1385,8 +1460,21 @@ def parse_tbprofiler_json(
     for tqc in target_qc:
         if not isinstance(tqc, dict):
             return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "tbprofiler_malformed_target_qc_row")
-        cov_raw = tqc.get("percent_depth_pass")
         tqc_drugs = [str(d).strip().lower() for d in (tqc.get("drugs") or []) if str(d).strip()]
+        if "status" in tqc:
+            tqc_st_raw = tqc["status"]
+            if not isinstance(tqc_st_raw, str) or not tqc_st_raw.strip():
+                if tqc_drugs:
+                    fail_drugs.update(tqc_drugs)
+                    continue
+                return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "tbprofiler_blank_target_qc_status")
+            tqc_st = tqc_st_raw.strip().lower()
+            if tqc_st not in TBPROFILER_QC_STATUS_ALLOWLIST:
+                if tqc_drugs:
+                    fail_drugs.update(tqc_drugs)
+                    continue
+                return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, f"tbprofiler_target_qc_status:{tqc_st}")
+        cov_raw = tqc.get("percent_depth_pass")
         if cov_raw is None:
             uncovered_drugs.update(tqc_drugs)
             continue
@@ -1513,18 +1601,20 @@ def parse_mykrobe_json(
     if mark_err is not None:
         return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, mark_err)
 
-    doc = _parse_json_strict(json_text)
+    doc = _parse_json_strict(json_text, allowed_top_statuses=MYKROBE_TOP_STATUS_ALLOWLIST)
     if isinstance(doc, str):
         return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, f"mykrobe_{doc}")
 
     if genome_id in doc and isinstance(doc[genome_id], dict):
         sample_doc = doc[genome_id]
-    elif len(doc) == 1 and isinstance(next(iter(doc.values())), dict):
-        sample_doc = next(iter(doc.values()))
     else:
-        return _failure_records(
-            genome_id, species_slug, reading, expected_tool_drugs, "mykrobe_missing_sample_entry"
-        )
+        sample_entries = [v for k, v in doc.items() if k != "status" and isinstance(v, dict)]
+        if len(sample_entries) == 1:
+            sample_doc = sample_entries[0]
+        else:
+            return _failure_records(
+                genome_id, species_slug, reading, expected_tool_drugs, "mykrobe_missing_sample_entry"
+            )
     susc = sample_doc.get("susceptibility")
     if not isinstance(susc, dict) or len(susc) == 0:
         return _failure_records(
@@ -1736,6 +1826,38 @@ def _read_dataset_selection_role(dataset_doc: dict[str, Any], ds_id: str, *, req
     return role
 
 
+def _resolve_m_and_i_ids(
+    dataset: str,
+    in_m: bool | None,
+    i_record_genome_ids: list[str] | tuple[str, ...] | set[str] | None,
+    cohort_genome_ids: list[str],
+) -> tuple[bool, tuple[str, ...]]:
+    """Resolve M-dataset mark and validate mandatory I-record genome list for held M datasets.
+
+    Matches `scripts/bench/trainable.py`: stops when a held M dataset comes with
+    no list (`None`/absent) or with any I-record ID outside the cohort; an empty
+    list (`[]`/`set()`) passes.
+    """
+    resolved_in_m = resolve_dataset_in_m(dataset, in_m)
+    if not resolved_in_m:
+        return False, ()
+    require(
+        i_record_genome_ids is not None,
+        f"{dataset}: marked M dataset requires i_record_genome_ids for second reading (docs/assumption-plan-corrections.md)",
+    )
+    require(
+        not isinstance(i_record_genome_ids, (str, bytes)),
+        f"{dataset}: i_record_genome_ids must be a list, tuple, or set of genome IDs",
+    )
+    i_set = set(i_record_genome_ids)
+    cohort_set = set(cohort_genome_ids)
+    require(
+        i_set <= cohort_set,
+        f"{dataset}: i_record_genome_ids contains genome(s) outside cohort",
+    )
+    return True, tuple(sorted(i_set))
+
+
 def project_onto_rev14_dataset(
     adapter: AdapterSpec,
     records: list[dict[str, Any]],
@@ -1752,6 +1874,7 @@ def project_onto_rev14_dataset(
 
     Accepts either a `grm export` dataset.json or a rev14 compact report dict.
     Refuses any comparator score outside [0, 1] or non-finite with ValueError.
+    Stops when a held M dataset lacks `i_record_genome_ids` or names any ID outside the cohort.
     """
     require(adapter.mode == MODE_PRETRAINED, f"{adapter.tool}: expected pretrained adapter")
     require(split_scheme in ("random", "lineage"), f"rev14 drawn split must be random or lineage, got {split_scheme!r}")
@@ -1798,6 +1921,8 @@ def project_onto_rev14_dataset(
     else:
         raise BenchError(f"{ds_id}: unrecognized rev14 dataset format")
 
+    resolved_in_m, i_ids = _resolve_m_and_i_ids(ds_id, in_m, i_record_genome_ids, gids)
+
     call_index = _index_genome_calls(records, use_reading)
     tier, unsup_reason, projected = _project_calls_for_genomes(adapter, sp, ab, gids, call_index, use_reading)
 
@@ -1808,7 +1933,6 @@ def project_onto_rev14_dataset(
             require(len(scs) == len(gids), f"{ds_id}: comparator {comp_name} length mismatch")
             comp_calls[comp_name] = tuple(_score_to_binary_call(s, float(score_cutoff)) for s in scs)
 
-    i_ids = tuple(sorted(set(i_record_genome_ids or ())))
     return ProjectedEndpoint(
         dataset=ds_id,
         species_slug=sp,
@@ -1824,7 +1948,7 @@ def project_onto_rev14_dataset(
         calls=projected,
         fold_of=tuple(fold_of),
         comparator_calls=comp_calls,
-        in_m=in_m,
+        in_m=resolved_in_m,
         i_record_genome_ids=i_ids,
     )
 
@@ -1843,7 +1967,8 @@ def project_onto_fold_file(
     """Project pretrained genome_calls onto a grm-fold-file-v1 split (study-whole, time, etc.).
 
     Only genomes assigned to `test` folds are scored; `train` and `unused` genomes
-    are excluded from test evaluation.
+    are excluded from test evaluation. Stops when a held M dataset lacks
+    `i_record_genome_ids` or names any ID outside the dataset cohort.
     """
     require(adapter.mode == MODE_PRETRAINED, f"{adapter.tool}: expected pretrained adapter")
     use_reading = reading or adapter.primary_reading
@@ -1861,6 +1986,8 @@ def project_onto_fold_file(
     all_truth = [bool(v) for v in (dataset_doc["resistant"] if is_export else dataset_doc["y"])]
     all_lineages = list(dataset_doc["lineage"])
     idx_of = {g: i for i, g in enumerate(all_gids)}
+
+    resolved_in_m, i_ids = _resolve_m_and_i_ids(ds_id, in_m, i_record_genome_ids, all_gids)
 
     ff = load_fold_file(fold_file_path, expected_dataset=ds_id, sample_ids=all_gids)
 
@@ -1891,7 +2018,6 @@ def project_onto_fold_file(
                 vals.append(c)
             comp_calls[comp_name] = tuple(vals)
 
-    i_ids = tuple(sorted(set(i_record_genome_ids or ())))
     return ProjectedEndpoint(
         dataset=ds_id,
         species_slug=sp,
@@ -1908,7 +2034,7 @@ def project_onto_fold_file(
         fold_of=tuple(test_folds),
         fold_file_sha256=ff.sha256,
         comparator_calls=comp_calls,
-        in_m=in_m,
+        in_m=resolved_in_m,
         i_record_genome_ids=i_ids,
     )
 
@@ -1925,7 +2051,8 @@ def project_onto_external_cohort(
 ) -> ProjectedEndpoint:
     """Project pretrained genome_calls onto an external deduplicated validation cohort.
 
-    Strictly enforces selection_role == 'evaluation_only'.
+    Strictly enforces selection_role == 'evaluation_only'. Stops when a held M
+    dataset lacks `i_record_genome_ids` or names any ID outside the cohort.
     """
     require(adapter.mode == MODE_PRETRAINED, f"{adapter.tool}: expected pretrained adapter")
     use_reading = reading or adapter.primary_reading
@@ -1940,6 +2067,8 @@ def project_onto_external_cohort(
     lineages: list[int | str | None] = (
         list(cohort_doc["lineage"]) if cohort_doc.get("lineage") is not None else [None] * len(gids)
     )
+
+    resolved_in_m, i_ids = _resolve_m_and_i_ids(ds_id, in_m, i_record_genome_ids, gids)
 
     call_index = _index_genome_calls(records, use_reading)
     tier, unsup_reason, projected = _project_calls_for_genomes(adapter, sp, ab, gids, call_index, use_reading)
@@ -1956,7 +2085,6 @@ def project_onto_external_cohort(
                 vals.append(c)
             comp_calls[comp_name] = tuple(vals)
 
-    i_ids = tuple(sorted(set(i_record_genome_ids or ())))
     return ProjectedEndpoint(
         dataset=ds_id,
         species_slug=sp,
@@ -1972,6 +2100,6 @@ def project_onto_external_cohort(
         calls=projected,
         fold_of=tuple(0 for _ in gids),
         comparator_calls=comp_calls,
-        in_m=in_m,
+        in_m=resolved_in_m,
         i_record_genome_ids=i_ids,
     )

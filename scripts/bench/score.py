@@ -2,10 +2,13 @@
 
 Implements (using Python stdlib + numpy only; zero scipy dependency):
 - Exact Clopper-Pearson 95% CIs (Lentz continued-fraction regularized incomplete
-  beta + 64-step bisection), capped at n <= 10,000,000 (measured max absolute
-  error 1.841e-12 vs 60-digit Decimal reference at n = 10,000,000, k = 1,000,000
-  via scripts/bench/measure_stat_caps.py; refuses n > 10,000,000 with a
-  single-line ValueError).
+  beta + 64-step bisection), capped at n <= 10,000,000 (largest observed
+  absolute error 2.875e-12 [2.874604306434e-12] vs 60-digit Decimal reference
+  at n = 10,000,000 across 1,095 measured k values -- 95-point grid + 1,000
+  seeded random k values with seed 20261204 -- worst at k = 4,472,495, lo
+  bound, via scripts/bench/measure_stat_caps.py; this is the largest error on
+  the 1,095 measured k values and is NOT a bound over every k; refuses
+  n > 10,000,000 with a single-line ValueError).
 - Wilson 95% CIs (matching scripts/c9-pick/score.py).
 - Exact two-sided McNemar p-values on paired discordance counts
   (tool_only_right vs learner_only_right): exact integer math.comb for
@@ -73,7 +76,9 @@ SCAN_PY = SCRIPTS_DIR / "c7-outside" / "scan.py"
 MIN_CLASS = 25
 Z_95 = 1.959963984540054
 CLOPPER_PEARSON_MAX_N = 10_000_000
-CLOPPER_PEARSON_CAP_MEASURED_MAX_ERR = 1.841e-12
+CLOPPER_PEARSON_CAP_MEASURED_K_COUNT = 1095
+CLOPPER_PEARSON_CAP_MEASURED_MAX_ERR = 2.875e-12
+CLOPPER_PEARSON_CAP_MEASURED_MAX_ERR_12 = "2.874604306434e-12"
 MCNEMAR_MAX_DISCORDANT = 100_000
 MCNEMAR_CAP_MEASURED_MAX_ERR = 2.441e-10
 BOOTSTRAP_RESAMPLES = 4000
@@ -257,9 +262,13 @@ def clopper_pearson_ci(k: int, n: int, alpha: float = 0.05) -> tuple[float | Non
     """Exact Clopper-Pearson (1 - alpha) CI for binomial proportion k / n.
 
     Tested upper cap: n <= CLOPPER_PEARSON_MAX_N (10,000,000).
-    Measured max absolute error at n = 10,000,000 against a 60-digit Decimal
-    reference: 1.841e-12 (no bound inversion; lo <= k/n <= hi across k).
-    Refuses n > 10,000,000 with a single-line ValueError.
+    Largest observed absolute error at n = 10,000,000 against a 60-digit
+    Decimal reference across 1,095 measured k values (95-point deterministic
+    grid + 1,000 seeded random k values, seed 20261204): 2.875e-12
+    (2.874604306434e-12 at k = 4,472,495, lo bound; no bound inversion,
+    lo <= k/n <= hi across measured k; largest error on the 1,095 measured k
+    values, NOT a bound over every k). Refuses n > 10,000,000 with a
+    single-line ValueError.
     """
     if isinstance(k, bool) or isinstance(n, bool) or not isinstance(k, int) or not isinstance(n, int):
         raise ValueError(f"clopper_pearson_ci requires integer k and n, got k={k!r}, n={n!r}")
@@ -287,7 +296,7 @@ def mcnemar_exact_p(tool_only_right: int, learner_only_right: int) -> float:
     log-space ratio recurrence for 1,000 < m <= MCNEMAR_MAX_DISCORDANT (100,000).
     Measured max absolute error over all 50,001 k values at m = 100,000 against
     an exact big-integer binomial sum: 2.441e-10 at k = 49,980
-    (scripts/bench/measure_stat_caps.py; single call < 1 ms, zero list allocation).
+    (scripts/bench/measure_stat_caps.py; zero list allocation).
     Refuses m > 100,000 with a single-line ValueError.
     """
     if (

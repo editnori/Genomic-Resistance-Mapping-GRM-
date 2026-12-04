@@ -272,16 +272,30 @@ class WiringAndHygieneTests(unittest.TestCase):
         # Finding 6: neither page names nonexistent reference/bench/
         self.assertNotIn("reference/bench/", doc_text)
         self.assertNotIn("reference/bench/", ci_text)
-        # Finding 9: page names every file an ID can be written to
+        # Finding 9 (Ruling 163 & Ruling 165): page names every file an ID can be written to,
+        # including the .tmp twin a crash between write and rename can leave beside each ID-bearing file
         for id_file_kind in (
             "genome_calls.jsonl",
+            "genome_calls.jsonl.tmp",
             ".oof.json",
+            ".oof.json.tmp",
             "`DONE`",
+            "`DONE.tmp`",
+            "`FAILED.tmp`",
             "checkpoints/",
             "logs/timing.tsv",
             "side logs under `logs/`",
         ):
             self.assertIn(id_file_kind, doc_text, f"docs/benchmark-harness.md missing ID-holding file kind {id_file_kind}")
+
+        # Ruling 165 Findings 1, 3, 5, 6 doc checks
+        self.assertIn("takes no mark itself", doc_text)
+        self.assertIn("absent top-level `status`", doc_text.lower())
+        self.assertIn("1,095", doc_text)
+        self.assertIn("2.875e-12", doc_text)
+        self.assertIn("not a bound over every `k`", doc_text)
+        self.assertNotIn("< 1 ms", doc_text)
+        self.assertNotIn("< 1 ms", (SCRIPTS_BENCH / "score.py").read_text(encoding="utf-8"))
 
         # Finding 25: TBProfiler parser cites docs/tbprofiler-comparison.md (Method), not record.py rules
         pre_text = (SCRIPTS_BENCH / "pretrained.py").read_text(encoding="utf-8")

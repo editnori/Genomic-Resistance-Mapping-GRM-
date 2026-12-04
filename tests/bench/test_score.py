@@ -18,18 +18,40 @@ at runtime from parts). Covers:
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import dataclasses
+import decimal
 import importlib.util
+import io
+import json
 import math
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
-from scripts.bench.measure_bootstrap_coverage import measure_species_coverage_row
+from scripts.bench import measure_stat_caps
+from scripts.bench.measure_bootstrap_coverage import (
+    main as coverage_main,
+    measure_species_coverage_row,
+)
 from scripts.bench.measure_stat_caps import (
+    CLOPPER_PEARSON_SAMPLE_COUNT,
+    CLOPPER_PEARSON_SAMPLE_SEED,
+    _dec_beta_ppf,
+    _dec_lgamma_int,
+    _dec_pi,
+    _dec_reg_beta_and_pdf,
+    build_arg_parser as stat_caps_arg_parser,
+    clopper_pearson_combined_k,
+    clopper_pearson_grid,
+    clopper_pearson_seeded_sample,
+    main as stat_caps_main,
     measure_clopper_pearson_grid,
     measure_mcnemar_exhaustive,
 )
@@ -54,7 +76,9 @@ from scripts.bench.score import (
     BOOTSTRAP_HI_INDEX,
     BOOTSTRAP_LO_INDEX,
     BOOTSTRAP_RESAMPLES,
+    CLOPPER_PEARSON_CAP_MEASURED_K_COUNT,
     CLOPPER_PEARSON_CAP_MEASURED_MAX_ERR,
+    CLOPPER_PEARSON_CAP_MEASURED_MAX_ERR_12,
     CLOPPER_PEARSON_MAX_N,
     MCNEMAR_CAP_MEASURED_MAX_ERR,
     MCNEMAR_MAX_DISCORDANT,
@@ -283,10 +307,16 @@ class StatisticalPrimitivesTests(unittest.TestCase):
         self.assertIn("exceeds tested cap", str(cm.exception))
 
     def test_finding4_stat_caps_measurement_script_and_mcnemar_49980(self):
-        """Ruling 163 Finding 4: verify exact cap error constants, McNemar worst-case
-        k = 49,980 at m = 100,000, and committed measure_stat_caps.py functions."""
+        """Ruling 163 Finding 4 + Ruling 165 Finding 5 + kills P11 (F10), P12 (F12), P13 (F13), P14 (F09):
+        - pins exact grid size (95), seeded sample size (1,000), and combined size (1,095),
+        - reruns the 95-point grid at n=10,000,000 and compares full 12-digit max error (including hi bound),
+        - verifies the worst k (4,472,495, lo bound) from the 1,095 measured k values to 12 digits,
+        - verifies full 12-digit precision at n=1,000 and <1e-35 Newton convergence (kills F09),
+        - pins measure_stat_caps.py CLI default arguments (m=100,000, cp_n=10,000,000, sample_count=1,000)."""
         self.assertEqual(MCNEMAR_CAP_MEASURED_MAX_ERR, 2.441e-10)
-        self.assertEqual(CLOPPER_PEARSON_CAP_MEASURED_MAX_ERR, 1.841e-12)
+        self.assertEqual(CLOPPER_PEARSON_CAP_MEASURED_K_COUNT, 1095)
+        self.assertEqual(CLOPPER_PEARSON_CAP_MEASURED_MAX_ERR, 2.875e-12)
+        self.assertEqual(CLOPPER_PEARSON_CAP_MEASURED_MAX_ERR_12, "2.874604306434e-12")
         p_worst = mcnemar_exact_p(49_980, 50_020)
         self.assertEqual(p_worst, 0.901846793436)
         self.assertAlmostEqual(p_worst, 0.901846793191879731, delta=2.5e-10)
@@ -296,11 +326,98 @@ class StatisticalPrimitivesTests(unittest.TestCase):
         self.assertEqual(mc_small["k_values_checked"], 601)
         self.assertLess(mc_small["max_abs_error"], 1.0e-11)
 
+        # Kills P11 (F10): pin exact 95-point grid and >= 1,000 seeded sample size
+        grid_ks, sample_ks, combined_ks = clopper_pearson_combined_k(CLOPPER_PEARSON_MAX_N)
+        self.assertEqual(len(grid_ks), 95)
+        self.assertEqual(CLOPPER_PEARSON_SAMPLE_COUNT, 1000)
+        self.assertGreaterEqual(len(sample_ks), 1000)
+        self.assertEqual(len(sample_ks), 1000)
+        self.assertEqual(len(combined_ks), 1095)
+        self.assertTrue(set(grid_ks).isdisjoint(sample_ks))
+        self.assertEqual(
+            sample_ks,
+            clopper_pearson_seeded_sample(
+                CLOPPER_PEARSON_MAX_N,
+                sample_count=CLOPPER_PEARSON_SAMPLE_COUNT,
+                seed=CLOPPER_PEARSON_SAMPLE_SEED,
+                exclude=set(grid_ks),
+            ),
+        )
+        # Representative 2% quantile points from step in range(1, 50)
+        self.assertIn(200_000, grid_ks)
+        self.assertIn(4_800_000, grid_ks)
+        self.assertIn(9_800_000, grid_ks)
+        self.assertIn(4_472_495, sample_ks)
+
+        # Kills P12 (F12) & P14 (F09): rerun 95-point grid at n=10,000,000 and verify full 12-digit hi-bound max
+        cp_grid_res = measure_clopper_pearson_grid(CLOPPER_PEARSON_MAX_N, grid=grid_ks)
+        self.assertEqual(cp_grid_res["n"], CLOPPER_PEARSON_MAX_N)
+        self.assertEqual(cp_grid_res["k_values_checked"], 95)
+        self.assertEqual(cp_grid_res["bound_inversions"], 0)
+        self.assertEqual(cp_grid_res["worst_k"], 1_000_000)
+        self.assertEqual(cp_grid_res["worst_end"], "hi")
+        self.assertEqual(cp_grid_res["max_abs_error_str"], "1.841303958593e-12")
+        self.assertEqual(cp_grid_res["max_abs_error_4sig"], "1.841e-12")
+
+        # Verify worst point from the 1,095 measured k values (k=4,472,495, lo bound) to 12 digits
+        cp_worst_res = measure_clopper_pearson_grid(CLOPPER_PEARSON_MAX_N, grid=[4_472_495])
+        self.assertEqual(cp_worst_res["worst_k"], 4_472_495)
+        self.assertEqual(cp_worst_res["worst_end"], "lo")
+        self.assertEqual(cp_worst_res["max_abs_error_str"], CLOPPER_PEARSON_CAP_MEASURED_MAX_ERR_12)
+        self.assertEqual(cp_worst_res["max_abs_error_4sig"], "2.875e-12")
+
+        # Kills P14 (F09): full 12-digit check at n=1,000 AND direct _dec_beta_ppf residual < 1e-35
         cp_small = measure_clopper_pearson_grid(n=1000, grid=[0, 1, 500, 999, 1000])
         self.assertEqual(cp_small["n"], 1000)
         self.assertEqual(cp_small["k_values_checked"], 5)
         self.assertEqual(cp_small["bound_inversions"], 0)
-        self.assertLess(cp_small["max_abs_error"], 1.0e-11)
+        self.assertEqual(cp_small["worst_k"], 1)
+        self.assertEqual(cp_small["worst_end"], "lo")
+        self.assertEqual(cp_small["max_abs_error_str"], "4.912940431337e-13")
+
+        with decimal.localcontext() as ctx:
+            ctx.prec = 60
+            half_ln_2pi = (2 * _dec_pi(60)).ln() / 2
+            target = decimal.Decimal("0.025")
+            got_lo, _ = clopper_pearson_ci(500, 1000)
+            root = _dec_beta_ppf(target, 500, 501, float(got_lo) + 1e-11, half_ln_2pi)
+            log_norm = (
+                _dec_lgamma_int(1001, half_ln_2pi)
+                - _dec_lgamma_int(500, half_ln_2pi)
+                - _dec_lgamma_int(501, half_ln_2pi)
+            )
+            cdf_at_root, _ = _dec_reg_beta_and_pdf(root, 500, 501, log_norm)
+            self.assertLess(abs(cdf_at_root - target), decimal.Decimal("1e-35"))
+
+        # Kills P13 (F13): verify measure_stat_caps.py CLI default arguments (m=100,000, cp_n=10,000,000, sample_count=1,000)
+        parsed_defaults = stat_caps_arg_parser().parse_args([])
+        self.assertEqual(parsed_defaults.mcnemar_m, MCNEMAR_MAX_DISCORDANT)
+        self.assertEqual(parsed_defaults.cp_n, CLOPPER_PEARSON_MAX_N)
+        self.assertEqual(parsed_defaults.cp_sample_count, CLOPPER_PEARSON_SAMPLE_COUNT)
+        self.assertEqual(parsed_defaults.cp_seed, CLOPPER_PEARSON_SAMPLE_SEED)
+
+        seen_mc_args: list[int] = []
+        seen_cp_args: list[tuple[int, int, int]] = []
+
+        def fake_mc(m: int):
+            seen_mc_args.append(m)
+            return {"m": m}
+
+        def fake_cp(n: int, *, sample_count: int, seed: int):
+            seen_cp_args.append((n, sample_count, seed))
+            return {"n": n, "sample_count": sample_count, "seed": seed}
+
+        buf = io.StringIO()
+        with (
+            mock.patch.object(measure_stat_caps, "measure_mcnemar_exhaustive", side_effect=fake_mc),
+            mock.patch.object(measure_stat_caps, "measure_clopper_pearson_grid", side_effect=fake_cp),
+            contextlib.redirect_stdout(buf),
+        ):
+            rc = stat_caps_main([])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_mc_args, [100_000])
+        self.assertEqual(seen_cp_args, [(10_000_000, 1000, 20261204)])
+        self.assertEqual(json.loads(buf.getvalue())["mcnemar"]["m"], 100_000)
 
     def test_worst_and_best_bounds_under_no_call_and_failure(self):
         b = bounds_under_uncalled(tp=36, fp=2, tn=38, fn=4, uncalled_r=10, uncalled_s=10)
@@ -647,6 +764,60 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         self.assertGreaterEqual(diff_ci["valid_draw_count"], 3800)
         self.assertEqual(diff_ci["ba_diff_ci_lo"], 0.0)
         self.assertEqual(diff_ci["ba_diff_ci_hi"], 0.0)
+
+    def test_ruling165_p6_lineage_bootstrap_two_endpoints_sparse_class_preserves_valid_draws(self):
+        """Kills P6 (F47 score.py:726): with two endpoints where one has a sparse class
+        (~37% NaN draws) and the other is valid on every draw (4,000/4,000), the across-endpoint
+        median keeps all 4,000 draws where at least one endpoint is valid instead of dropping
+        every draw where the sparse endpoint is NaN."""
+        gids = tuple(synthetic_genome_ids(80, seed=515, prefix="syn_p6"))
+        # 40 lineage clusters, 2 genomes per cluster:
+        # - ep_dense has 1 R and 1 S in EVERY cluster -> 4,000/4,000 valid draws.
+        # - ep_sparse has 1 R in cluster 0 ONLY and 79 S -> ~2,530 valid draws (< 3,800).
+        lineages = tuple(i // 2 for i in range(80))
+        ep_dense = ProjectedEndpoint(
+            dataset="mycobacterium_tuberculosis__rifampin",
+            species_slug="mycobacterium_tuberculosis",
+            canonical_drug="rifampin",
+            split_scheme="lineage",
+            selection_role=SELECTION_ROLE_INTERNAL_CV,
+            support_tier=TIER_SUPPORTED_PRIMARY,
+            unsupported_reason="-",
+            reading="who_assoc",
+            genome_ids=gids,
+            truth=tuple(i % 2 == 0 for i in range(80)),
+            lineages=lineages,
+            calls=tuple("R" if i % 2 == 0 else "S" for i in range(80)),
+            fold_of=tuple(0 for _ in range(80)),
+            in_m=False,
+        )
+        ep_sparse = ProjectedEndpoint(
+            dataset="mycobacterium_tuberculosis__kanamycin",
+            species_slug="mycobacterium_tuberculosis",
+            canonical_drug="kanamycin",
+            split_scheme="lineage",
+            selection_role=SELECTION_ROLE_INTERNAL_CV,
+            support_tier=TIER_SUPPORTED_PRIMARY,
+            unsupported_reason="-",
+            reading="who_assoc",
+            genome_ids=gids,
+            truth=tuple(i == 0 for i in range(80)),
+            lineages=lineages,
+            calls=tuple("R" if i == 0 else "S" for i in range(80)),
+            fold_of=tuple(0 for _ in range(80)),
+            in_m=False,
+        )
+        lb = lineage_cluster_bootstrap([ep_dense, ep_sparse], "bench|p6|two_endpoints")
+        dense_ba = lb["per_endpoint"][ep_dense.dataset]["balanced_accuracy"]
+        sparse_ba = lb["per_endpoint"][ep_sparse.dataset]["balanced_accuracy"]
+        med_ba = lb["median_metrics"]["balanced_accuracy"]
+        self.assertEqual(dense_ba["valid_draw_count"], 4000)
+        self.assertLess(sparse_ba["valid_draw_count"], 3800)
+        self.assertIsNone(sparse_ba["ci_lo"])
+        # Kills F47: ~np.all(np.isnan(mat), axis=0) keeps all 4,000 draws!
+        self.assertEqual(med_ba["valid_draw_count"], 4000)
+        self.assertIsNotNone(med_ba["median_ci_lo"])
+        self.assertIsNotNone(med_ba["median_ci_hi"])
 
     def test_time_split_provenance_strict_manifest_pins_kills_p12_p13_p14_p15_s20(self):
         """Finding 6 + kills planted faults P12, P13, P14, P15, S20."""
@@ -1128,15 +1299,49 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             score_trainable_cohort(xgb, [run_unk], split_scheme="lineage", time_provenance=prov)
 
     def test_finding14_bootstrap_coverage_generator_reproduces_page_row(self):
-        """Ruling 163 Finding 14: reruns one row (Species, 6 clusters, seed 20261203)
-        from the committed bootstrap coverage generator and verifies exact agreement
-        with `docs/benchmark-harness.md`."""
-        row = measure_species_coverage_row(6)
-        self.assertEqual(row["cases"], 200)
-        self.assertEqual(row["resamples"], 4000)
-        self.assertTrue(row["coarse_cluster_warning"])
+        """Ruling 163 Finding 14 + Ruling 165 kills P15 (F15), P16 (F16), P17 (F17), P18 (F18), P19 (F19):
+        runs the entire `scripts/bench/measure_bootstrap_coverage.py --format markdown` script,
+        pins all 7 printed rows (including 6-cluster, 20-cluster false warning, and lineage BA/sens/spec),
+        and verifies exact agreement with the table in `docs/benchmark-harness.md`."""
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "scripts/bench/measure_bootstrap_coverage.py", "--format", "markdown"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"measure_bootstrap_coverage.py failed:\n{proc.stderr}")
+        printed_lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        # Kills P18 (F18): 2 header lines + all 7 data rows = 9 lines total
+        self.assertEqual(len(printed_lines), 9)
+        data_rows = printed_lines[2:]
+        self.assertEqual(len(data_rows), 7)
+
+        # Kills P15 (F15), P16 (F16), P17 (F17): pin exact rows including 6-cluster, 20-cluster false, and lineage BA/sens/spec
+        expected_rows = [
+            "| Species, 6 clusters | 200 | mean 177/200 (88.5%), median 186/200 (93.0%) | `true` |",
+            "| Species, 8 clusters | 200 | mean 181/200 (90.5%), median 188/200 (94.0%) | `true` |",
+            "| Species, 10 clusters | 200 | mean 183/200 (91.5%), median 192/200 (96.0%) | `true` |",
+            "| Species, 12 clusters | 200 | mean 184/200 (92.0%), median 188/200 (94.0%) | `true` |",
+            "| Species, 15 clusters | 200 | mean 182/200 (91.0%), median 188/200 (94.0%) | `true` |",
+            "| Species, 20 clusters | 200 | mean 190/200 (95.0%), median 188/200 (94.0%) | `false` |",
+            "| Lineage, 40 clusters | 200 | BA 189/200 (94.5%), sens 191/200 (95.5%), spec 189/200 (94.5%) | N/A |",
+        ]
+        self.assertEqual(data_rows, expected_rows)
+
+        # Kills P19 (F19): exact printed markdown table matches docs/benchmark-harness.md verbatim
         page_text = (REPO_ROOT / "docs" / "benchmark-harness.md").read_text(encoding="utf-8")
-        self.assertIn(row["markdown_row"], page_text)
+        printed_table = "\n".join(printed_lines)
+        self.assertIn(printed_table, page_text)
+
+        # Also exercise JSON output mode cleanly on small case count
+        json_buf = io.StringIO()
+        with contextlib.redirect_stdout(json_buf):
+            rc_json = coverage_main(["--cases", "2", "--resamples", "40", "--format", "json"])
+        self.assertEqual(rc_json, 0)
+        parsed_rows = json.loads(json_buf.getvalue())
+        self.assertEqual(len(parsed_rows), 7)
+        self.assertFalse(parsed_rows[5]["coarse_cluster_warning"])
 
     def test_new_planted_faults_n25_n26_n39_n40_n41_n42_n43(self):
         """Ruling 163 Finding 16: kills planted faults N25, N26, N39, N40, N41, N42, N43."""

@@ -586,10 +586,68 @@ class LambdaRunnerTests(unittest.TestCase):
                 write_result_atomic(res_p, clean_doc, known_genome_ids=known_ids)
                 return res_p
 
-            with self.assertRaisesRegex(BenchError, "genome id hit"):
+            with self.assertRaisesRegex(BenchError, "genome id hit") as cm_fname:
                 r_fname.run([WorkUnit("u1", "ok")], write_leaky_filename)
             self.assertFalse((out_fname / "DONE").exists())
             self.assertTrue((out_fname / "FAILED").is_file())
+            # Ruling 165 Finding 8: raised exception text holds NO known genome ID!
+            self.assertNotIn(hyphen_id, str(cm_fname.exception))
+            self.assertIn("[genome_id]", str(cm_fname.exception))
+            self.assertNotIn(hyphen_id, (out_fname / "FAILED").read_text(encoding="utf-8"))
+
+    def test_ruling165_finding8_and_p5_folder_component_id_refused_and_exception_scrubbed(self):
+        """Ruling 165 Finding 8 + kills P5 (F44):
+        - a known genome ID in a directory/folder component of a result path (with a
+          clean filename) is refused before DONE (kills P5 / F44), and
+        - the raised exception message AND FAILED file text hold NO known genome ID
+          for both folder-component leaks and filename leaks (Finding 8)."""
+        adapter = load_adapter("tbprofiler")
+        dot_id = runtime_dot_id(seed=935)
+        hyphen_id = "syn-iso-folder-01"
+        base_ids = set(synthetic_genome_ids(58, seed=935, prefix="syn_fld"))
+        known_ids = base_ids | {hyphen_id, dot_id}
+        clean_doc = _clean_result_doc(adapter, known_ids)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            db_file = tdir / "db.bin"
+            db_file.write_bytes(b"synthetic-db")
+            db_sha = hash_path_deterministic(db_file)
+
+            cases = (
+                ("folder_hyphen", hyphen_id, lambda rdir: rdir / hyphen_id / "clean.result.json"),
+                ("folder_dot", dot_id, lambda rdir: rdir / f"sub_{dot_id}" / "clean.result.json"),
+                ("filename_dot", dot_id, lambda rdir: rdir / f"run.{dot_id}.json"),
+            )
+            for label, leaked_id, make_path in cases:
+                with self.subTest(case=label):
+                    out_case = tdir / f"out_{label}"
+                    runner = LambdaRunner(
+                        adapter,
+                        out_case,
+                        split_scheme="lineage",
+                        time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                        offline=True,
+                        db_path=db_file,
+                        expected_db_sha256=db_sha,
+                        known_genome_ids=known_ids,
+                    )
+
+                    def write_in_leaky_path(unit, env, rdir, path_fn=make_path):
+                        res_p = path_fn(rdir)
+                        write_result_atomic(res_p, clean_doc, known_genome_ids=known_ids)
+                        return res_p
+
+                    with self.assertRaisesRegex(BenchError, "genome id hit") as cm:
+                        runner.run([WorkUnit("u1", "ok")], write_in_leaky_path)
+                    self.assertFalse((out_case / "DONE").exists())
+                    self.assertTrue((out_case / "FAILED").is_file())
+                    exc_text = str(cm.exception)
+                    failed_text = (out_case / "FAILED").read_text(encoding="utf-8")
+                    self.assertNotIn(leaked_id, exc_text)
+                    self.assertIn("[genome_id]", exc_text)
+                    self.assertNotIn(leaked_id, failed_text)
+                    self.assertIn("[genome_id]", failed_text)
 
     def test_new_planted_faults_n44_n45_n46_n48_n49(self):
         """Ruling 163 Finding 16: kills planted faults N44, N45, N46, N48, N49."""
