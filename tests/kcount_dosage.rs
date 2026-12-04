@@ -3120,9 +3120,55 @@ fn listed_subcommands(help_stdout: &str) -> Vec<String> {
     names
 }
 
+/// Extracts one option's `Options:` entry (flag header + wrapped description
+/// lines) from raw clap `--help` output, folding whitespace runs to one space.
+fn extract_option_entry(help_stdout: &str, flag: &str) -> Option<String> {
+    let mut in_options = false;
+    let mut entry: Option<String> = None;
+    let mut entry_indent = 0usize;
+    for line in help_stdout.lines() {
+        if !in_options {
+            if line.trim() == "Options:" {
+                in_options = true;
+            }
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if entry.is_some() {
+                break;
+            }
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent == 0 {
+            break;
+        }
+        let is_opt_header = trimmed.starts_with('-') && (entry.is_none() || indent <= entry_indent);
+        if is_opt_header {
+            if entry.is_some() {
+                break;
+            }
+            let matches_flag = trimmed
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .any(|tok| tok == flag);
+            if matches_flag {
+                entry_indent = indent;
+                entry = Some(trimmed.to_string());
+            }
+        } else if let Some(ref mut acc) = entry {
+            acc.push(' ');
+            acc.push_str(trimmed);
+        }
+    }
+    entry.map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
 #[test]
 fn help_lists_kcount_subcommands_n01() {
-    // 1) Top-level `grm --help` lists `kcount` and names all kcount subcommands.
+    // 1) Top-level `grm --help` lists `kcount` and names every kcount subcommand
+    //    in its exact list phrase (so dropping `` `op` `` from `combine (`op`)` or
+    //    `` `matrix-export` `` from `export (`matrix-export`)` fails this test).
     let top = grm_bin().arg("--help").output().unwrap();
     assert!(
         top.status.success(),
@@ -3132,22 +3178,23 @@ fn help_lists_kcount_subcommands_n01() {
     let top_out = String::from_utf8(top.stdout).unwrap();
     let kcount_entry = extract_command_entry(&top_out, "kcount")
         .unwrap_or_else(|| panic!("grm --help missing kcount subcommand:\n{top_out}"));
+    let norm = kcount_entry
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     for expected in [
         "Count canonical k-mers",
-        "archive",
-        "expand",
-        "preflight",
-        "inspect",
-        "`convert-v1`",
-        "`op`",
-        "`matrix-export`",
-        "`build-core-panel`",
-        "`dosage`",
+        "archive, expand, preflight, inspect,",
+        "convert (`convert-v1`)",
+        "combine (`op`)",
+        "export (`matrix-export`)",
+        "build core panels (`build-core-panel`)",
+        "extract dosage (`dosage`)",
         "`.kset` v1 carries no digest and passes unchecked in `op` and `matrix-export`",
     ] {
         assert!(
-            kcount_entry.contains(expected),
-            "grm --help kcount entry missing {expected:?}:\n{kcount_entry}"
+            norm.contains(expected),
+            "grm --help kcount entry missing {expected:?}:\n{norm}"
         );
     }
 
@@ -3191,6 +3238,100 @@ fn help_lists_kcount_subcommands_n01() {
         assert!(
             op_cmds.iter().any(|c| c == cmd),
             "grm kcount op --help missing subcommand {cmd:?} (found {op_cmds:?}):\n{op_out}"
+        );
+    }
+
+    // 4) `grm kcount matrix-export --help` documents control-character refusal on
+    //    `--sample-names`, `--core-panel`, and `--expected-fold-id`.
+    let mat = grm_bin()
+        .args(["kcount", "matrix-export", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        mat.status.success(),
+        "grm kcount matrix-export --help failed: {}",
+        String::from_utf8_lossy(&mat.stderr)
+    );
+    let mat_out = String::from_utf8(mat.stdout).unwrap();
+    for (flag, required_phrases) in [
+        ("--sample-names", &["control characters", "refused"][..]),
+        (
+            "--core-panel",
+            &["fold_id", "control characters", "refused", "any mode"][..],
+        ),
+        (
+            "--expected-fold-id",
+            &["control characters", "refused", "every mode"][..],
+        ),
+    ] {
+        let entry = extract_option_entry(&mat_out, flag).unwrap_or_else(|| {
+            panic!("grm kcount matrix-export --help missing {flag}:\n{mat_out}")
+        });
+        for phrase in required_phrases {
+            assert!(
+                entry.contains(phrase),
+                "matrix-export --help {flag} missing {phrase:?}:\n{entry}"
+            );
+        }
+    }
+
+    // 5) `grm kcount dosage --help` documents control-character refusal on
+    //    `--core-panel`, `--name`, `--expected-fold-id`, and `--targets`.
+    let dos = grm_bin()
+        .args(["kcount", "dosage", "--help"])
+        .output()
+        .unwrap();
+    assert!(
+        dos.status.success(),
+        "grm kcount dosage --help failed: {}",
+        String::from_utf8_lossy(&dos.stderr)
+    );
+    let dos_out = String::from_utf8(dos.stdout).unwrap();
+    for (flag, required_phrases) in [
+        (
+            "--core-panel",
+            &["fold_id", "control characters", "refused"][..],
+        ),
+        ("--name", &["control characters"][..]),
+        ("--expected-fold-id", &["control characters"][..]),
+        ("--targets", &["control characters"][..]),
+    ] {
+        let entry = extract_option_entry(&dos_out, flag)
+            .unwrap_or_else(|| panic!("grm kcount dosage --help missing {flag}:\n{dos_out}"));
+        for phrase in required_phrases {
+            assert!(
+                entry.contains(phrase),
+                "dosage --help {flag} missing {phrase:?}:\n{entry}"
+            );
+        }
+    }
+
+    // 6) `grm kcount build-core-panel --help` and `grm kcount op <action> --help`
+    //    document control-character checks on `--fold-id` and `--name`.
+    let bcp = grm_bin()
+        .args(["kcount", "build-core-panel", "--help"])
+        .output()
+        .unwrap();
+    assert!(bcp.status.success());
+    let bcp_out = String::from_utf8(bcp.stdout).unwrap();
+    let fold_entry = extract_option_entry(&bcp_out, "--fold-id")
+        .unwrap_or_else(|| panic!("build-core-panel --help missing --fold-id:\n{bcp_out}"));
+    assert!(
+        fold_entry.contains("control characters"),
+        "build-core-panel --help --fold-id missing control-character note:\n{fold_entry}"
+    );
+    for subcmd in ["union", "intersect", "diff", "symdiff"] {
+        let op_sub = grm_bin()
+            .args(["kcount", "op", subcmd, "--help"])
+            .output()
+            .unwrap();
+        assert!(op_sub.status.success());
+        let op_sub_out = String::from_utf8(op_sub.stdout).unwrap();
+        let name_entry = extract_option_entry(&op_sub_out, "--name")
+            .unwrap_or_else(|| panic!("op {subcmd} --help missing --name:\n{op_sub_out}"));
+        assert!(
+            name_entry.contains("control characters"),
+            "op {subcmd} --help --name missing control-character note:\n{name_entry}"
         );
     }
 }
@@ -3949,4 +4090,354 @@ fn cli_dosage_and_panels_reject_control_characters_and_accept_clean_names() {
     assert_eq!(dj["fold_id"], clean_fold);
     assert_eq!(dj["dosage_status"], "ok");
     assert_eq!(dj["targets"][0]["target"], clean_target);
+}
+
+#[test]
+fn cli_dosage_and_panels_reject_leading_and_trailing_control_chars() {
+    // Synthetic / made-up inputs only.
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let pool = gen_distinct_kmers_u64(167001, k, 14);
+    let core = pool[0..10].to_vec();
+    let target_ok = pool[10..12].to_vec();
+    let target_alt = pool[12..14].to_vec();
+
+    let clean_panel = CorePanel::new(
+        k,
+        InputType::Reads,
+        Some("fold-clean".to_string()),
+        core.clone(),
+    )
+    .unwrap();
+    let clean_panel_path = write_text(
+        dir.path(),
+        "panel_clean_b.json",
+        &serde_json::to_string(&clean_panel).unwrap(),
+    );
+
+    let mut items: Vec<(String, u32)> = core.iter().map(|s| (s.clone(), 20)).collect();
+    items.extend(target_ok.iter().map(|s| (s.clone(), 40)));
+    items.extend(target_alt.iter().map(|s| (s.clone(), 60)));
+    let tab_path = dir.path().join("boundary_sample.ktab");
+    write_ktab_u64(&tab_path, "sample", k, InputModality::Reads, &items);
+
+    // Whitespace controls (\t, \n, U+0085) plus C0/DEL/C1 edge chars.
+    let cli_boundary_chars: [(&str, char); 7] = [
+        ("tab", '\t'),
+        ("lf", '\n'),
+        ("nel", '\u{0085}'),
+        ("us", '\x1f'),
+        ("del", '\x7f'),
+        ("c1_start", '\u{0080}'),
+        ("c1_end", '\u{009f}'),
+    ];
+    let json_boundary_chars: [(&str, char); 8] = [
+        ("tab", '\t'),
+        ("lf", '\n'),
+        ("nel", '\u{0085}'),
+        ("nul", '\0'),
+        ("us", '\x1f'),
+        ("del", '\x7f'),
+        ("c1_start", '\u{0080}'),
+        ("c1_end", '\u{009f}'),
+    ];
+
+    // 1) CLI `grm kcount dosage --name` and `--expected-fold-id`, plus
+    //    `grm kcount build-core-panel --fold-id`: leading and trailing separately.
+    for (label, c) in cli_boundary_chars {
+        for (end_lbl, bad) in [
+            ("leading", format!("{c}val")),
+            ("trailing", format!("val{c}")),
+        ] {
+            let out_dn = dir.path().join(format!("d_name_{label}_{end_lbl}.json"));
+            let res_dn = grm_bin()
+                .args([
+                    "kcount",
+                    "dosage",
+                    "--table",
+                    tab_path.to_str().unwrap(),
+                    "--core-panel",
+                    clean_panel_path.to_str().unwrap(),
+                    "--name",
+                    &bad,
+                    "--out",
+                    out_dn.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                res_dn.status.code(),
+                Some(1),
+                "CLI dosage --name accepted {label} {end_lbl}"
+            );
+            assert!(
+                String::from_utf8_lossy(&res_dn.stderr).contains("control characters"),
+                "CLI dosage --name ({label} {end_lbl}) stderr: {}",
+                String::from_utf8_lossy(&res_dn.stderr)
+            );
+            assert!(!out_dn.exists());
+
+            let out_ef = dir.path().join(format!("d_ef_{label}_{end_lbl}.json"));
+            let res_ef = grm_bin()
+                .args([
+                    "kcount",
+                    "dosage",
+                    "--table",
+                    tab_path.to_str().unwrap(),
+                    "--core-panel",
+                    clean_panel_path.to_str().unwrap(),
+                    "--expected-fold-id",
+                    &bad,
+                    "--out",
+                    out_ef.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                res_ef.status.code(),
+                Some(1),
+                "CLI dosage --expected-fold-id accepted {label} {end_lbl}"
+            );
+            assert!(
+                String::from_utf8_lossy(&res_ef.stderr).contains("control characters"),
+                "CLI dosage --expected-fold-id ({label} {end_lbl}) stderr: {}",
+                String::from_utf8_lossy(&res_ef.stderr)
+            );
+            assert!(!out_ef.exists());
+
+            let out_bcp = dir.path().join(format!("bcp_{label}_{end_lbl}.json"));
+            let res_bcp = grm_bin()
+                .args([
+                    "kcount",
+                    "build-core-panel",
+                    "--input",
+                    tab_path.to_str().unwrap(),
+                    "--k",
+                    "21",
+                    "--input-type",
+                    "reads",
+                    "--fold-id",
+                    &bad,
+                    "--out",
+                    out_bcp.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                res_bcp.status.code(),
+                Some(1),
+                "CLI build-core-panel --fold-id accepted {label} {end_lbl}"
+            );
+            assert!(
+                String::from_utf8_lossy(&res_bcp.stderr).contains("control characters"),
+                "CLI build-core-panel --fold-id ({label} {end_lbl}) stderr: {}",
+                String::from_utf8_lossy(&res_bcp.stderr)
+            );
+            assert!(!out_bcp.exists());
+        }
+    }
+
+    // 2) CLI `grm kcount matrix-export --expected-fold-id` across pa, counts, and dosage:
+    //    leading, middle, and trailing separately.
+    for (label, c) in cli_boundary_chars {
+        for (pos, bad) in [
+            ("leading", format!("{c}fold")),
+            ("middle", format!("fo{c}ld")),
+            ("trailing", format!("fold{c}")),
+        ] {
+            for mode in ["pa", "counts", "dosage"] {
+                let out_m = dir.path().join(format!("m_ef_{mode}_{label}_{pos}"));
+                let mut cmd = grm_bin();
+                cmd.args([
+                    "kcount",
+                    "matrix-export",
+                    "--input",
+                    tab_path.to_str().unwrap(),
+                    "--out-dir",
+                    out_m.to_str().unwrap(),
+                    "--mode",
+                    mode,
+                    "--expected-fold-id",
+                    &bad,
+                ]);
+                if mode == "dosage" {
+                    cmd.args(["--core-panel", clean_panel_path.to_str().unwrap()]);
+                }
+                let res_m = cmd.output().unwrap();
+                assert_eq!(
+                    res_m.status.code(),
+                    Some(1),
+                    "CLI matrix-export --mode {mode} --expected-fold-id accepted {label} {pos}"
+                );
+                assert!(
+                    String::from_utf8_lossy(&res_m.stderr).contains("control characters"),
+                    "CLI matrix-export --mode {mode} --expected-fold-id ({label} {pos}) stderr: {}",
+                    String::from_utf8_lossy(&res_m.stderr)
+                );
+                assert!(!out_m.exists());
+            }
+        }
+    }
+
+    // 3) Forged CorePanel JSON with valid recomputed panel_sha256: leading, middle, and
+    //    trailing control characters (including JSON \u0000) refused by CLI dosage and
+    //    matrix-export in --mode pa, --mode counts, and --mode dosage.
+    for (label, c) in json_boundary_chars {
+        for (pos, bad) in [
+            ("leading", format!("{c}fold")),
+            ("middle", format!("fo{c}ld")),
+            ("trailing", format!("fold{c}")),
+        ] {
+            let forged_panel = CorePanel {
+                schema_version: 1,
+                k,
+                input_type: InputType::Reads,
+                fold_id: Some(bad.clone()),
+                panel_sha256: compute_panel_sha256(
+                    1,
+                    k,
+                    InputType::Reads,
+                    Some(&bad),
+                    &clean_panel.kmers,
+                ),
+                kmers: clean_panel.kmers.clone(),
+            };
+            let bad_panel_path = write_text(
+                dir.path(),
+                &format!("panel_b_{label}_{pos}.json"),
+                &serde_json::to_string(&forged_panel).unwrap(),
+            );
+
+            // dosage --core-panel
+            let out_d = dir.path().join(format!("d_cp_{label}_{pos}.json"));
+            let res_d = grm_bin()
+                .args([
+                    "kcount",
+                    "dosage",
+                    "--table",
+                    tab_path.to_str().unwrap(),
+                    "--core-panel",
+                    bad_panel_path.to_str().unwrap(),
+                    "--out",
+                    out_d.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                res_d.status.code(),
+                Some(1),
+                "CLI dosage --core-panel accepted {label} {pos}"
+            );
+            assert!(
+                String::from_utf8_lossy(&res_d.stderr).contains("control characters"),
+                "CLI dosage --core-panel ({label} {pos}) stderr: {}",
+                String::from_utf8_lossy(&res_d.stderr)
+            );
+            assert!(!out_d.exists());
+
+            // matrix-export --mode pa/counts/dosage --core-panel
+            for mode in ["pa", "counts", "dosage"] {
+                let out_m = dir.path().join(format!("m_cp_{mode}_{label}_{pos}"));
+                let res_m = grm_bin()
+                    .args([
+                        "kcount",
+                        "matrix-export",
+                        "--input",
+                        tab_path.to_str().unwrap(),
+                        "--out-dir",
+                        out_m.to_str().unwrap(),
+                        "--mode",
+                        mode,
+                        "--core-panel",
+                        bad_panel_path.to_str().unwrap(),
+                    ])
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    res_m.status.code(),
+                    Some(1),
+                    "CLI matrix-export --mode {mode} --core-panel accepted {label} {pos}"
+                );
+                assert!(
+                    String::from_utf8_lossy(&res_m.stderr).contains("control characters"),
+                    "CLI matrix-export --mode {mode} --core-panel ({label} {pos}) stderr: {}",
+                    String::from_utf8_lossy(&res_m.stderr)
+                );
+                assert!(!out_m.exists());
+            }
+        }
+    }
+
+    // 4) TargetPanel JSON with leading and trailing control characters (including JSON \u0000)
+    //    refused by CLI `grm kcount dosage --targets`.
+    for (label, c) in json_boundary_chars {
+        for (end_lbl, bad) in [
+            ("leading", format!("{c}locus")),
+            ("trailing", format!("locus{c}")),
+        ] {
+            let mut map = BTreeMap::new();
+            map.insert("ok_locus".to_string(), target_ok.clone());
+            map.insert(bad, target_alt.clone());
+            let bad_tp = TargetPanel { k, targets: map };
+            let bad_tp_path = write_text(
+                dir.path(),
+                &format!("tp_b_{label}_{end_lbl}.json"),
+                &serde_json::to_string(&bad_tp).unwrap(),
+            );
+            let out_t = dir.path().join(format!("d_tp_{label}_{end_lbl}.json"));
+            let res_t = grm_bin()
+                .args([
+                    "kcount",
+                    "dosage",
+                    "--table",
+                    tab_path.to_str().unwrap(),
+                    "--core-panel",
+                    clean_panel_path.to_str().unwrap(),
+                    "--targets",
+                    bad_tp_path.to_str().unwrap(),
+                    "--out",
+                    out_t.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                res_t.status.code(),
+                Some(1),
+                "CLI dosage --targets accepted {label} {end_lbl}"
+            );
+            assert!(
+                String::from_utf8_lossy(&res_t.stderr).contains("control characters"),
+                "CLI dosage --targets ({label} {end_lbl}) stderr: {}",
+                String::from_utf8_lossy(&res_t.stderr)
+            );
+            assert!(!out_t.exists());
+        }
+    }
+
+    // 5) Clean --core-panel and --expected-fold-id succeed under --mode pa and --mode counts.
+    for mode in ["pa", "counts"] {
+        let out_ok = dir.path().join(format!("m_ok_{mode}"));
+        let res_ok = grm_bin()
+            .args([
+                "kcount",
+                "matrix-export",
+                "--input",
+                tab_path.to_str().unwrap(),
+                "--out-dir",
+                out_ok.to_str().unwrap(),
+                "--mode",
+                mode,
+                "--core-panel",
+                clean_panel_path.to_str().unwrap(),
+                "--expected-fold-id",
+                "fold-clean",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            res_ok.status.success(),
+            "CLI matrix-export --mode {mode} clean panel+fold failed: {}",
+            String::from_utf8_lossy(&res_ok.stderr)
+        );
+    }
 }

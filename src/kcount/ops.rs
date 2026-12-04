@@ -605,12 +605,17 @@ pub fn export_matrix(
             "max_prevalence ({mxp}) must be >= min_prevalence ({mp})"
         );
     }
+    if let Some(expected_fold) = &cfg.dosage.expected_fold_id {
+        ensure_no_control_chars("expected_fold_id", expected_fold)?;
+    }
+    if let Some(panel) = &cfg.core_panel {
+        panel.validate()?;
+    }
     if cfg.mode == MatrixMode::Dosage {
-        let panel = cfg
+        let _panel = cfg
             .core_panel
             .as_ref()
             .context("--core-panel is required for --mode dosage")?;
-        panel.validate()?;
         validate_dosage_config(&cfg.dosage)?;
     }
     let sample_names = resolve_sample_names(inputs.len(), cfg.sample_names.as_deref())?;
@@ -1602,5 +1607,382 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err_fold:#}").contains("control characters"));
         assert!(!out_fold.exists());
+    }
+
+    #[test]
+    fn sample_names_and_set_op_reject_all_65_control_chars_at_boundaries() {
+        // Synthetic / made-up inputs only.
+        let all_65 = crate::kcount::all_65_control_chars();
+        let dir = tempfile::tempdir().unwrap();
+        let k = 21;
+        let k1 = rep_kmer("ACGT", k);
+        let k2 = rep_kmer("TGCA", k);
+        let a = dir.path().join("a.ktab");
+        let b = dir.path().join("b.ktab");
+        make_ktab_u64(&a, k, InputModality::Reads, &[(&k1, 4), (&k2, 6)]);
+        make_ktab_u64(&b, k, InputModality::Reads, &[(&k1, 3)]);
+        let missing = [
+            dir.path().join("missing_a.ktab"),
+            dir.path().join("missing_b.ktab"),
+        ];
+
+        // 1) All 65 control chars at start, middle, and end (195 cases) on
+        //    resolve_sample_names and run_set_op.
+        let mut checked = 0usize;
+        for &c in &all_65 {
+            for (pos, bad) in [
+                ("start", format!("{c}clean")),
+                ("middle", format!("cl{c}ean")),
+                ("end", format!("clean{c}")),
+            ] {
+                let err_sn = resolve_sample_names(1, Some(std::slice::from_ref(&bad))).unwrap_err();
+                assert!(
+                    format!("{err_sn:#}").contains("control characters"),
+                    "resolve_sample_names U+{:04X} ({pos}): {err_sn:#}",
+                    c as u32
+                );
+                let out = dir.path().join(format!("op_{:04x}_{pos}.ktab", c as u32));
+                let err_op = run_set_op(
+                    SetOp::Union,
+                    &missing,
+                    &out,
+                    &SetOpConfig {
+                        sample_name: bad,
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+                assert!(
+                    format!("{err_op:#}").contains("control characters"),
+                    "run_set_op U+{:04X} ({pos}): {err_op:#}",
+                    c as u32
+                );
+                assert!(!out.exists());
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 195);
+
+        // 2) Leading and trailing whitespace/boundary controls (\t, \n, U+0085,
+        //    \0, U+001F, U+007F, U+0080, U+009F) separately across all SetOp variants,
+        //    real .ktab/.grk outputs, resolve_sample_names (2nd element), and export_matrix.
+        let boundary_chars: [(&str, char); 8] = [
+            ("tab", '\t'),
+            ("lf", '\n'),
+            ("nel", '\u{0085}'),
+            ("nul", '\0'),
+            ("us", '\x1f'),
+            ("del", '\x7f'),
+            ("c1_start", '\u{0080}'),
+            ("c1_end", '\u{009f}'),
+        ];
+        for (label, c) in boundary_chars {
+            for (end_lbl, bad) in [
+                ("leading", format!("{c}name")),
+                ("trailing", format!("name{c}")),
+            ] {
+                let err_sn2 =
+                    resolve_sample_names(2, Some(&["clean".to_string(), bad.clone()])).unwrap_err();
+                assert!(
+                    format!("{err_sn2:#}").contains("control characters"),
+                    "resolve_sample_names[1] {label} {end_lbl}: {err_sn2:#}"
+                );
+
+                for op in [SetOp::Union, SetOp::Intersect, SetOp::Diff, SetOp::SymDiff] {
+                    let out = dir.path().join(format!("b_{op:?}_{label}_{end_lbl}.ktab"));
+                    let err = run_set_op(
+                        op,
+                        &missing,
+                        &out,
+                        &SetOpConfig {
+                            sample_name: bad.clone(),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap_err();
+                    assert!(
+                        format!("{err:#}").contains("control characters"),
+                        "run_set_op {op:?} {label} {end_lbl}: {err:#}"
+                    );
+                    assert!(!out.exists());
+                }
+
+                // Real inputs (.ktab and presence-only .grk).
+                let out_k = dir.path().join(format!("real_{label}_{end_lbl}.ktab"));
+                let err_k = run_set_op(
+                    SetOp::Union,
+                    &[a.clone(), b.clone()],
+                    &out_k,
+                    &SetOpConfig {
+                        sample_name: bad.clone(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+                assert!(format!("{err_k:#}").contains("control characters"));
+                assert!(!out_k.exists());
+
+                let out_g = dir.path().join(format!("real_{label}_{end_lbl}.grk"));
+                let err_g = run_set_op(
+                    SetOp::Union,
+                    &[a.clone(), b.clone()],
+                    &out_g,
+                    &SetOpConfig {
+                        sample_name: bad.clone(),
+                        presence_only_out: true,
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+                assert!(format!("{err_g:#}").contains("control characters"));
+                assert!(!out_g.exists());
+
+                // export_matrix with bad sample_names in Pa and Counts modes.
+                for mode in [MatrixMode::Pa, MatrixMode::Counts] {
+                    let out_m = dir
+                        .path()
+                        .join(format!("mat_sn_{mode:?}_{label}_{end_lbl}"));
+                    let err_m = export_matrix(
+                        std::slice::from_ref(&a),
+                        &out_m,
+                        &MatrixExportConfig {
+                            mode,
+                            sample_names: Some(vec![bad.clone()]),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap_err();
+                    assert!(
+                        format!("{err_m:#}").contains("control characters"),
+                        "export_matrix sample_names {mode:?} {label} {end_lbl}: {err_m:#}"
+                    );
+                    assert!(!out_m.exists());
+                }
+            }
+        }
+
+        // Clean names with leading/trailing ASCII space still pass.
+        let ok_sn = resolve_sample_names(2, Some(&[" s1".to_string(), "s2 ".to_string()])).unwrap();
+        assert_eq!(ok_sn, vec![" s1", "s2 "]);
+        let ok_ktab = dir.path().join("space_clean.ktab");
+        let sum = run_set_op(
+            SetOp::Union,
+            &[a, b],
+            &ok_ktab,
+            &SetOpConfig {
+                sample_name: " sample ".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(sum.sample, " sample ");
+    }
+
+    #[test]
+    fn matrix_export_all_modes_reject_control_chars_at_boundaries_before_open() {
+        // Synthetic / made-up inputs only.
+        use crate::kcount::dosage::{InputType, compute_panel_sha256};
+
+        let all_65 = crate::kcount::all_65_control_chars();
+        let dir = tempfile::tempdir().unwrap();
+        let k = 21;
+        let k1 = rep_kmer("ACGT", k);
+        let k2 = rep_kmer("ATGC", k);
+        let good_panel = CorePanel::new(
+            k,
+            InputType::Reads,
+            Some("fold-clean".to_string()),
+            vec![k1.clone(), k2.clone()],
+        )
+        .unwrap();
+        let tab = dir.path().join("real_sample.ktab");
+        make_ktab_u64(&tab, k, InputModality::Reads, &[(&k1, 20), (&k2, 22)]);
+        let missing = [dir.path().join("missing_sample.ktab")];
+
+        let forge_panel = |bad_fold: &str| CorePanel {
+            schema_version: 1,
+            k,
+            input_type: InputType::Reads,
+            fold_id: Some(bad_fold.to_string()),
+            panel_sha256: compute_panel_sha256(
+                1,
+                k,
+                InputType::Reads,
+                Some(bad_fold),
+                &good_panel.kmers,
+            ),
+            kmers: good_panel.kmers.clone(),
+        };
+
+        // 1) All 65 control chars at start, middle, and end (195 cases) in
+        //    expected_fold_id and forged core_panel.fold_id across Pa, Counts, and Dosage.
+        let mut checked = 0usize;
+        for &c in &all_65 {
+            for (pos, bad) in [
+                ("start", format!("{c}fold")),
+                ("middle", format!("fo{c}ld")),
+                ("end", format!("fold{c}")),
+            ] {
+                let forged = forge_panel(&bad);
+                for mode in [MatrixMode::Pa, MatrixMode::Counts, MatrixMode::Dosage] {
+                    let out_ef = dir
+                        .path()
+                        .join(format!("ef_{mode:?}_{:04x}_{pos}", c as u32));
+                    let err_ef = export_matrix(
+                        &missing,
+                        &out_ef,
+                        &MatrixExportConfig {
+                            mode,
+                            core_panel: if mode == MatrixMode::Dosage {
+                                Some(good_panel.clone())
+                            } else {
+                                None
+                            },
+                            dosage: DosageConfig {
+                                expected_fold_id: Some(bad.clone()),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap_err();
+                    assert!(
+                        format!("{err_ef:#}").contains("control characters"),
+                        "export_matrix expected_fold_id {mode:?} U+{:04X} ({pos}): {err_ef:#}",
+                        c as u32
+                    );
+                    assert!(!out_ef.exists());
+
+                    let out_cp = dir
+                        .path()
+                        .join(format!("cp_{mode:?}_{:04x}_{pos}", c as u32));
+                    let err_cp = export_matrix(
+                        &missing,
+                        &out_cp,
+                        &MatrixExportConfig {
+                            mode,
+                            core_panel: Some(forged.clone()),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap_err();
+                    assert!(
+                        format!("{err_cp:#}").contains("control characters"),
+                        "export_matrix core_panel {mode:?} U+{:04X} ({pos}): {err_cp:#}",
+                        c as u32
+                    );
+                    assert!(!out_cp.exists());
+                }
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 195);
+
+        // 2) Real synthetic table: leading, middle, and trailing \t, \n, U+0085, \0,
+        //    U+001F, U+007F, U+0080, U+009F refused in Pa, Counts, and Dosage modes.
+        for (label, c) in [
+            ("tab", '\t'),
+            ("lf", '\n'),
+            ("nel", '\u{0085}'),
+            ("nul", '\0'),
+            ("us", '\x1f'),
+            ("del", '\x7f'),
+            ("c1_start", '\u{0080}'),
+            ("c1_end", '\u{009f}'),
+        ] {
+            for (pos, bad) in [
+                ("leading", format!("{c}fold")),
+                ("middle", format!("fo{c}ld")),
+                ("trailing", format!("fold{c}")),
+            ] {
+                let forged = forge_panel(&bad);
+                for mode in [MatrixMode::Pa, MatrixMode::Counts, MatrixMode::Dosage] {
+                    let out_ef = dir.path().join(format!("real_ef_{mode:?}_{label}_{pos}"));
+                    let err_ef = export_matrix(
+                        std::slice::from_ref(&tab),
+                        &out_ef,
+                        &MatrixExportConfig {
+                            mode,
+                            core_panel: if mode == MatrixMode::Dosage {
+                                Some(good_panel.clone())
+                            } else {
+                                None
+                            },
+                            dosage: DosageConfig {
+                                expected_fold_id: Some(bad.clone()),
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap_err();
+                    assert!(
+                        format!("{err_ef:#}").contains("control characters"),
+                        "real export_matrix expected_fold_id {mode:?} {label} {pos}: {err_ef:#}"
+                    );
+                    assert!(!out_ef.exists());
+
+                    let out_cp = dir.path().join(format!("real_cp_{mode:?}_{label}_{pos}"));
+                    let err_cp = export_matrix(
+                        std::slice::from_ref(&tab),
+                        &out_cp,
+                        &MatrixExportConfig {
+                            mode,
+                            core_panel: Some(forged.clone()),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap_err();
+                    assert!(
+                        format!("{err_cp:#}").contains("control characters"),
+                        "real export_matrix core_panel {mode:?} {label} {pos}: {err_cp:#}"
+                    );
+                    assert!(!out_cp.exists());
+                }
+
+                // dosage.sample_name at leading and trailing ends in Dosage mode.
+                let out_dn = dir.path().join(format!("real_dn_{label}_{pos}"));
+                let err_dn = export_matrix(
+                    &missing,
+                    &out_dn,
+                    &MatrixExportConfig {
+                        mode: MatrixMode::Dosage,
+                        core_panel: Some(good_panel.clone()),
+                        dosage: DosageConfig {
+                            sample_name: bad,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .unwrap_err();
+                assert!(
+                    format!("{err_dn:#}").contains("control characters"),
+                    "export_matrix dosage.sample_name {label} {pos}: {err_dn:#}"
+                );
+                assert!(!out_dn.exists());
+            }
+        }
+
+        // 3) Clean expected_fold_id and clean core_panel succeed in Pa, Counts, and Dosage.
+        for mode in [MatrixMode::Pa, MatrixMode::Counts, MatrixMode::Dosage] {
+            let out_ok = dir.path().join(format!("ok_{mode:?}"));
+            let manifest = export_matrix(
+                std::slice::from_ref(&tab),
+                &out_ok,
+                &MatrixExportConfig {
+                    mode,
+                    core_panel: Some(good_panel.clone()),
+                    dosage: DosageConfig {
+                        expected_fold_id: Some("fold-clean".to_string()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(manifest.mode, mode);
+            assert_eq!(manifest.n_samples, 1);
+        }
     }
 }
