@@ -1834,9 +1834,10 @@ def _resolve_m_and_i_ids(
 ) -> tuple[bool, tuple[str, ...]]:
     """Resolve M-dataset mark and validate mandatory I-record genome list for held M datasets.
 
-    Matches `scripts/bench/trainable.py`: stops when a held M dataset comes with
-    no list (`None`/absent) or with any I-record ID outside the cohort; an empty
-    list (`[]`/`set()`) passes.
+    Matches `scripts/bench/trainable.py`: refuses any explicit `in_m` differing
+    from the committed 274-dataset table with `ValueError`, stops when a held M
+    dataset comes with no list (`None`/absent) or with any I-record ID outside
+    the cohort; an empty list (`[]`/`set()`) passes.
     """
     resolved_in_m = resolve_dataset_in_m(dataset, in_m)
     if not resolved_in_m:

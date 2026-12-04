@@ -130,6 +130,52 @@ class VocabularyTests(unittest.TestCase):
         with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
             resolve_dataset_in_m("synthetic_sp__unknown_drug", None)
 
+    def test_resolve_dataset_in_m_refuses_conflicting_marks_all_274_and_non_bool(self):
+        """Pre-review fix: for all 274 committed datasets (36 held M + 238 non-M),
+        a stated in_m differing from the table raises ValueError; matching marks
+        pass; datasets outside the 274 accept explicit bool in_m and refuse None
+        or non-bool."""
+        all_274, m_36 = load_rev14_m_registry()
+        non_m_238 = all_274 - m_36
+        self.assertEqual(len(all_274), 274)
+        self.assertEqual(len(m_36), 36)
+        self.assertEqual(len(non_m_238), 238)
+
+        # All 36 held M datasets: None -> True, True -> True, False -> ValueError
+        for ds in sorted(m_36):
+            with self.subTest(held_m_dataset=ds):
+                self.assertIs(resolve_dataset_in_m(ds, None), True)
+                self.assertIs(resolve_dataset_in_m(ds, True), True)
+                with self.assertRaisesRegex(ValueError, "conflicting with caller in_m=False"):
+                    resolve_dataset_in_m(ds, False)
+
+        # All 238 committed non-M datasets: None -> False, False -> False, True -> ValueError
+        for ds in sorted(non_m_238):
+            with self.subTest(non_m_dataset=ds):
+                self.assertIs(resolve_dataset_in_m(ds, None), False)
+                self.assertIs(resolve_dataset_in_m(ds, False), False)
+                with self.assertRaisesRegex(ValueError, "conflicting with caller in_m=True"):
+                    resolve_dataset_in_m(ds, True)
+
+        # Outside-table datasets: explicit bool accepted, None refused
+        for ds_out in ("vibrio_cholerae__meropenem", "synthetic_sp__unknown_drug"):
+            self.assertNotIn(ds_out, all_274)
+            self.assertIs(resolve_dataset_in_m(ds_out, True), True)
+            self.assertIs(resolve_dataset_in_m(ds_out, False), False)
+            with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
+                resolve_dataset_in_m(ds_out, None)
+
+        # Non-bool explicit_in_m refused across held M, non-M, and outside-table datasets
+        for ds in (
+            "staphylococcus_aureus__vancomycin",
+            "escherichia_coli__tetracycline",
+            "vibrio_cholerae__meropenem",
+        ):
+            for bad_val in (0, 1, "true", "false", "", []):
+                with self.subTest(dataset=ds, bad_in_m=bad_val):
+                    with self.assertRaisesRegex(ValueError, "in_m must be bool or None"):
+                        resolve_dataset_in_m(ds, bad_val)  # type: ignore[arg-type]
+
     def test_ruling165_p7_p8_p9_m_registry_cross_checks_and_custom_in_m_parsing(self):
         """Kills P7 (F36 protocol.py:214), P8 (F37 protocol.py:223), and P9 (F38 protocol.py:238):
         - P7: synthetic non-M dataset table naming an unknown extra dataset is refused,

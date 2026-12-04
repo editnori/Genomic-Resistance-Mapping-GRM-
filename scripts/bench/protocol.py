@@ -241,23 +241,38 @@ def load_m_datasets(lists_tsv: Path | None = None) -> frozenset[str]:
 
 
 def resolve_dataset_in_m(dataset: str, explicit_in_m: bool | None = None) -> bool:
-    """Resolve a dataset's M mark from the committed 274-dataset table when unset.
+    """Resolve and check a dataset's M mark against the committed 274-dataset table.
 
-    If `explicit_in_m` is explicitly True or False, returns it directly.
-    If `explicit_in_m` is None (unset), looks up `dataset` in the committed
-    revision-14 registry (274 datasets, 36 marked M) and raises BenchError if
-    `dataset` is outside that committed list.
+    For any dataset present in the committed revision-14 registry (274 datasets:
+    36 held M datasets and 238 non-M datasets):
+    - If `explicit_in_m` is None (unset), returns the table's mark (True for
+      the 36 held M datasets, False for the 238 non-M datasets).
+    - If `explicit_in_m` is explicitly passed and differs from the table's mark
+      (either False on any of the 36 held M datasets or True on any of the 238
+      non-M datasets), raises ValueError refusing the conflicting mark.
+    - If `explicit_in_m` matches the table's mark, returns that mark.
+
+    For any dataset outside the 274 committed datasets:
+    - Requires an explicit boolean `explicit_in_m` (True or False) and returns
+      it as given; refuses None with BenchError and any non-bool with ValueError.
     """
-    if explicit_in_m is not None:
-        require(isinstance(explicit_in_m, bool), f"{dataset}: in_m must be bool or None, got {explicit_in_m!r}")
-        return explicit_in_m
+    if explicit_in_m is not None and not isinstance(explicit_in_m, bool):
+        raise ValueError(f"{dataset}: in_m must be bool or None, got {explicit_in_m!r}")
     all_274, m_36 = load_rev14_m_registry()
+    if dataset in all_274:
+        table_in_m = dataset in m_36
+        if explicit_in_m is not None and explicit_in_m != table_in_m:
+            raise ValueError(
+                f"refused: dataset {dataset!r} has committed rev14 M mark in_m={table_in_m}, "
+                f"conflicting with caller in_m={explicit_in_m}"
+            )
+        return table_in_m
     require(
-        dataset in all_274,
+        explicit_in_m is not None,
         f"refused: dataset {dataset!r} is outside the committed rev14 M-mark table (274 datasets); "
         f"caller must explicitly state in_m=True or in_m=False",
     )
-    return dataset in m_36
+    return explicit_in_m
 
 
 # ------------------------------------------------------------------ adapter registry

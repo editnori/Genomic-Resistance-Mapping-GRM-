@@ -70,6 +70,7 @@ from scripts.bench.protocol import (
     TIME_PROVENANCE_RETRO_SAME_DB,
     canonical_json_bytes,
     load_adapter,
+    load_rev14_m_registry,
     validate_time_provenance,
 )
 from scripts.bench.score import (
@@ -105,7 +106,7 @@ from scripts.bench.score import (
     write_result_atomic,
 )
 from scripts.bench.trainable import run_trainable_dataset
-from scripts.bench.vocab import REPO_ROOT
+from scripts.bench.vocab import DRUGS_RS, REPO_ROOT, drug_slug, load_vocabulary
 from tests.bench.common import (
     build_synthetic_export,
     runtime_accession_probes,
@@ -443,9 +444,9 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         eps = [
             # Eligible primary (28 R called, 28 S called; marked M with 6 I-record genomes)
             _make_endpoint(
-                "mycobacterium_tuberculosis__rifampin",
+                "mycobacterium_tuberculosis__isoniazid",
                 "mycobacterium_tuberculosis",
-                "rifampin",
+                "isoniazid",
                 TIER_SUPPORTED_PRIMARY,
                 n_r=30,
                 n_s=30,
@@ -459,9 +460,9 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             ),
             # Eligible primary (exact 25 R / 25 S boundary, tied with learner -> kills S16!)
             _make_endpoint(
-                "mycobacterium_tuberculosis__isoniazid",
+                "mycobacterium_tuberculosis__rifampin",
                 "mycobacterium_tuberculosis",
-                "isoniazid",
+                "rifampin",
                 TIER_SUPPORTED_PRIMARY,
                 n_r=25,
                 n_s=25,
@@ -582,21 +583,21 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         self.assertEqual(kan_pw["learner_metrics"]["tp"], 26)
         self.assertEqual(kan_pw["learner_metrics"]["fn"], 0)
 
-        # Kills S16: isoniazid tie (d == 0.0) counted in equal=1, NOT tool_ahead!
+        # Kills S16: rifampin tie (d == 0.0) counted in equal=1, NOT tool_ahead!
         pw_sum = doc1["summary_primary"]["pairwise_common_support"]["scm:lineage"]
         self.assertEqual(pw_sum["equal"], 1)
         self.assertEqual(pw_sum["tool_ahead"], 1)
         self.assertEqual(pw_sum["learner_ahead"], 0)
 
-        # Finding 7: marked M dataset (rifampin) has 2 readings; unmarked (isoniazid) has 1 reading!
-        rif_ep = ep_by_id["mycobacterium_tuberculosis__rifampin"]
+        # Finding 7: marked M dataset (isoniazid) has 2 readings; unmarked (rifampin) has 1 reading!
         inh_ep = ep_by_id["mycobacterium_tuberculosis__isoniazid"]
-        self.assertTrue(rif_ep["in_m"])
-        self.assertEqual(sorted(rif_ep["m_readings"].keys()), ["all_scored", "without_i_records"])
-        self.assertEqual(rif_ep["m_readings"]["without_i_records"]["dropped_n"], 6)
-        self.assertEqual(rif_ep["m_readings"]["without_i_records"]["counts"]["total_n"], 54)
-        self.assertFalse(inh_ep["in_m"])
-        self.assertEqual(list(inh_ep["m_readings"].keys()), ["all_scored"])
+        rif_ep = ep_by_id["mycobacterium_tuberculosis__rifampin"]
+        self.assertTrue(inh_ep["in_m"])
+        self.assertEqual(sorted(inh_ep["m_readings"].keys()), ["all_scored", "without_i_records"])
+        self.assertEqual(inh_ep["m_readings"]["without_i_records"]["dropped_n"], 6)
+        self.assertEqual(inh_ep["m_readings"]["without_i_records"]["counts"]["total_n"], 54)
+        self.assertFalse(rif_ep["in_m"])
+        self.assertEqual(list(rif_ep["m_readings"].keys()), ["all_scored"])
 
         # Tier isolation
         self.assertEqual(doc1["summary_primary"]["eligible_endpoints"], 3)
@@ -1126,9 +1127,9 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
 
             # Synthetic trainable run with 30 R called and ONLY 24 S called -> MUST be ineligible (kills S23!)
             r_low_s = copy.deepcopy(r2)
-            r_low_s["dataset"] = "staphylococcus_aureus__oxacillin"
+            r_low_s["dataset"] = "staphylococcus_aureus__erythromycin"
             r_low_s["species_slug"] = "staphylococcus_aureus"
-            r_low_s["canonical_drug"] = "oxacillin"
+            r_low_s["canonical_drug"] = "erythromycin"
             r_low_s["in_m"] = False
             r_low_s["folds"] = [
                 {
@@ -1160,8 +1161,8 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             self.assertEqual(tdoc["summary_primary"]["eligible_endpoints"], 2)
             ep_map = {e["dataset"]: e for e in tdoc["endpoints"]}
             # S23 killed
-            self.assertFalse(ep_map["staphylococcus_aureus__oxacillin"]["eligible_common_support"])
-            self.assertEqual(ep_map["staphylococcus_aureus__oxacillin"]["ineligible_reason"], "below_min_class_25")
+            self.assertFalse(ep_map["staphylococcus_aureus__erythromycin"]["eligible_common_support"])
+            self.assertEqual(ep_map["staphylococcus_aureus__erythromycin"]["ineligible_reason"], "below_min_class_25")
             # Finding 7 + Finding 13 dual readings on marked M trainable dataset vs single reading on unmarked
             self.assertEqual(sorted(ep_map["escherichia_coli__ciprofloxacin"]["m_readings"].keys()), ["all_scored", "without_i_records"])
             self.assertEqual(ep_map["escherichia_coli__ciprofloxacin"]["m_readings"]["without_i_records"]["dropped_n"], 8)
@@ -1297,6 +1298,171 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         run_unk = dict(run_not_m, dataset="vibrio_cholerae__meropenem", species_slug="vibrio_cholerae", canonical_drug="meropenem")
         with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
             score_trainable_cohort(xgb, [run_unk], split_scheme="lineage", time_provenance=prov)
+
+    def test_conflicting_in_m_refused_all_36_held_m_and_non_m_across_both_scorers(self):
+        """Pre-review fix: both score_pretrained_cohort and score_trainable_cohort
+        refuse in_m=False on all 36 held M datasets and refuse in_m=True on committed
+        non-M datasets with ValueError, accept matching explicit marks, and still
+        serve outside-table datasets with explicit bool in_m."""
+        amr = load_adapter("amrfinderplus")
+        xgb = load_adapter("xgboost")
+        vocab = load_vocabulary(DRUGS_RS)
+        slug_to_ab = {drug_slug(ab): ab for ab in vocab.drugs}
+        all_274, m_36 = load_rev14_m_registry()
+        self.assertEqual(len(all_274), 274)
+        self.assertEqual(len(m_36), 36)
+
+        prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
+        base_fold = {
+            "fold": 0, "n": 60, "tp": 28, "fp": 2, "tn": 28, "fn": 2,
+            "no_call_r": 0, "no_call_s": 0, "i_r": 0, "i_s": 0, "failure_r": 0, "failure_s": 0,
+        }
+
+        def _make_run(ds_id: str, sp: str, ab: str, in_m_val: object, *, with_no_i: bool = False) -> dict[str, object]:
+            run: dict[str, object] = {
+                "dataset": ds_id,
+                "species_slug": sp,
+                "canonical_drug": ab,
+                "selection_role": SELECTION_ROLE_INTERNAL_CV,
+                "support_tier": TIER_SUPPORTED_PRIMARY,
+                "in_m": in_m_val,
+                "folds": [base_fold],
+            }
+            if with_no_i:
+                run["folds_without_i_records"] = [dict(base_fold, n=56, tp=26, tn=26)]
+                run["m_dropped_counts"] = {"dropped_r": 2, "dropped_s": 2, "dropped_n": 4}
+            return run
+
+        # 1. All 36 held M datasets: in_m=False refused with ValueError on BOTH scorers;
+        #    matching in_m=True passes on BOTH scorers with both readings.
+        checked_m = 0
+        for idx, ds_id in enumerate(sorted(m_36)):
+            sp, ab_slug = ds_id.split("__", 1)
+            ab = slug_to_ab.get(ab_slug)
+            if ab is None:
+                ab = next(
+                    cd
+                    for (s, cd) in amr.species_support
+                    if s == sp and drug_slug(cd) == ab_slug
+                )
+            ep_false = _make_endpoint(
+                ds_id, sp, ab, TIER_SUPPORTED_PRIMARY,
+                id_seed=8200 + idx, reading="tool_default", in_m=False,
+            )
+            ep_true = dataclasses.replace(ep_false, in_m=True)
+            run_false = _make_run(ds_id, sp, ab, False)
+            run_true = _make_run(ds_id, sp, ab, True, with_no_i=True)
+            with self.subTest(held_m_dataset=ds_id):
+                with self.assertRaisesRegex(ValueError, "conflicting with caller in_m=False"):
+                    score_pretrained_cohort(amr, [ep_false], split_scheme="lineage", time_provenance=prov, n_resamples=40)
+                with self.assertRaisesRegex(ValueError, "conflicting with caller in_m=False"):
+                    score_trainable_cohort(xgb, [run_false], split_scheme="lineage", time_provenance=prov, n_resamples=40)
+
+                doc_p = score_pretrained_cohort(
+                    amr, [ep_true], split_scheme="lineage", time_provenance=prov,
+                    n_resamples=40, known_genome_ids=set(ep_true.genome_ids),
+                )
+                self.assertIs(doc_p["endpoints"][0]["in_m"], True)
+                self.assertEqual(sorted(doc_p["endpoints"][0]["m_readings"].keys()), ["all_scored", "without_i_records"])
+
+                doc_t = score_trainable_cohort(
+                    xgb, [run_true], split_scheme="lineage", time_provenance=prov, n_resamples=40
+                )
+                self.assertIs(doc_t["endpoints"][0]["in_m"], True)
+                self.assertEqual(sorted(doc_t["endpoints"][0]["m_readings"].keys()), ["all_scored", "without_i_records"])
+            checked_m += 1
+        self.assertEqual(checked_m, 36)
+
+        # 2. Committed non-M datasets (from the 238): in_m=True refused with ValueError on BOTH scorers;
+        #    matching in_m=False passes on BOTH scorers with 1 reading.
+        non_m_samples = (
+            ("mycobacterium_tuberculosis__rifampin", "mycobacterium_tuberculosis", "rifampin"),
+            ("escherichia_coli__tetracycline", "escherichia_coli", "tetracycline"),
+            ("staphylococcus_aureus__erythromycin", "staphylococcus_aureus", "erythromycin"),
+        )
+        for idx, (ds_id, sp, ab) in enumerate(non_m_samples):
+            self.assertIn(ds_id, all_274 - m_36)
+            ep_true = _make_endpoint(
+                ds_id, sp, ab, TIER_SUPPORTED_PRIMARY,
+                id_seed=8300 + idx, reading="tool_default", in_m=True,
+            )
+            ep_false = dataclasses.replace(ep_true, in_m=False)
+            run_true = _make_run(ds_id, sp, ab, True, with_no_i=True)
+            run_false = _make_run(ds_id, sp, ab, False)
+            with self.subTest(non_m_dataset=ds_id):
+                with self.assertRaisesRegex(ValueError, "conflicting with caller in_m=True"):
+                    score_pretrained_cohort(amr, [ep_true], split_scheme="lineage", time_provenance=prov, n_resamples=40)
+                with self.assertRaisesRegex(ValueError, "conflicting with caller in_m=True"):
+                    score_trainable_cohort(xgb, [run_true], split_scheme="lineage", time_provenance=prov, n_resamples=40)
+
+                doc_p = score_pretrained_cohort(
+                    amr, [ep_false], split_scheme="lineage", time_provenance=prov,
+                    n_resamples=40, known_genome_ids=set(ep_false.genome_ids),
+                )
+                self.assertIs(doc_p["endpoints"][0]["in_m"], False)
+                self.assertEqual(list(doc_p["endpoints"][0]["m_readings"].keys()), ["all_scored"])
+
+                doc_t = score_trainable_cohort(
+                    xgb, [run_false], split_scheme="lineage", time_provenance=prov, n_resamples=40
+                )
+                self.assertIs(doc_t["endpoints"][0]["in_m"], False)
+                self.assertEqual(list(doc_t["endpoints"][0]["m_readings"].keys()), ["all_scored"])
+
+        # 3. Outside-table dataset: in_m=None refused, explicit in_m=True and in_m=False pass on BOTH scorers
+        unk_ds = "vibrio_cholerae__meropenem"
+        self.assertNotIn(unk_ds, all_274)
+        ep_u_none = _make_endpoint(
+            unk_ds, "vibrio_cholerae", "meropenem", TIER_SUPPORTED_PRIMARY,
+            id_seed=8400, reading="tool_default", in_m=None, i_record_count=4,
+        )
+        with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
+            score_pretrained_cohort(amr, [ep_u_none], split_scheme="lineage", time_provenance=prov, n_resamples=40)
+        with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
+            score_trainable_cohort(
+                xgb, [_make_run(unk_ds, "vibrio_cholerae", "meropenem", None)],
+                split_scheme="lineage", time_provenance=prov, n_resamples=40,
+            )
+
+        ep_u_true = dataclasses.replace(ep_u_none, in_m=True)
+        doc_up_true = score_pretrained_cohort(
+            amr, [ep_u_true], split_scheme="lineage", time_provenance=prov,
+            n_resamples=40, known_genome_ids=set(ep_u_true.genome_ids),
+        )
+        self.assertIs(doc_up_true["endpoints"][0]["in_m"], True)
+        self.assertEqual(sorted(doc_up_true["endpoints"][0]["m_readings"].keys()), ["all_scored", "without_i_records"])
+
+        doc_ut_true = score_trainable_cohort(
+            xgb, [_make_run(unk_ds, "vibrio_cholerae", "meropenem", True, with_no_i=True)],
+            split_scheme="lineage", time_provenance=prov, n_resamples=40,
+        )
+        self.assertIs(doc_ut_true["endpoints"][0]["in_m"], True)
+        self.assertEqual(sorted(doc_ut_true["endpoints"][0]["m_readings"].keys()), ["all_scored", "without_i_records"])
+
+        ep_u_false = dataclasses.replace(ep_u_none, in_m=False)
+        doc_up_false = score_pretrained_cohort(
+            amr, [ep_u_false], split_scheme="lineage", time_provenance=prov,
+            n_resamples=40, known_genome_ids=set(ep_u_false.genome_ids),
+        )
+        self.assertIs(doc_up_false["endpoints"][0]["in_m"], False)
+        self.assertEqual(list(doc_up_false["endpoints"][0]["m_readings"].keys()), ["all_scored"])
+
+        doc_ut_false = score_trainable_cohort(
+            xgb, [_make_run(unk_ds, "vibrio_cholerae", "meropenem", False)],
+            split_scheme="lineage", time_provenance=prov, n_resamples=40,
+        )
+        self.assertIs(doc_ut_false["endpoints"][0]["in_m"], False)
+        self.assertEqual(list(doc_ut_false["endpoints"][0]["m_readings"].keys()), ["all_scored"])
+
+        # 4. Non-bool in_m refused with ValueError on BOTH scorers
+        for bad_in_m in (0, 1, "true"):
+            ep_bad = dataclasses.replace(ep_u_none, in_m=bad_in_m)  # type: ignore[arg-type]
+            with self.assertRaisesRegex(ValueError, "in_m must be bool or None"):
+                score_pretrained_cohort(amr, [ep_bad], split_scheme="lineage", time_provenance=prov, n_resamples=40)
+            with self.assertRaisesRegex(ValueError, "in_m must be bool or None"):
+                score_trainable_cohort(
+                    xgb, [_make_run(unk_ds, "vibrio_cholerae", "meropenem", bad_in_m)],
+                    split_scheme="lineage", time_provenance=prov, n_resamples=40,
+                )
 
     def test_finding14_bootstrap_coverage_generator_reproduces_page_row(self):
         """Ruling 163 Finding 14 + Ruling 165 kills P15 (F15), P16 (F16), P17 (F17), P18 (F18), P19 (F19):

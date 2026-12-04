@@ -22,9 +22,10 @@ Implements (using Python stdlib + numpy only; zero scipy dependency):
   >= 25 R and >= 25 S, alongside full-denominator coverage across all 4 tiers.
 - Side-by-side dual readings for datasets marked M (`all_scored` and
   `without_i_records`, no refit) per docs/assumption-plan-corrections.md,
-  auto-resolved from the committed 274-dataset M-mark registry when `in_m` is
-  unset (stopping on datasets outside the registry unless the caller states
-  their mark).
+  resolved and verified against the committed 274-dataset M-mark registry
+  (refusing any explicit `in_m` that differs from the committed table with
+  `ValueError`, and stopping on datasets outside the 274 unless the caller
+  states an explicit boolean `in_m`).
 - Strict separation of support tiers (`supported_primary` only in primary
   medians; `supported_ungraded` and `proxy_class` reported separately;
   `unsupported` counted in coverage denominator only and NEVER mapped to S).

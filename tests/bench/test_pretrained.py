@@ -1243,7 +1243,7 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
                 checked += 1
             self.assertEqual(checked, 36)
 
-            # Also verify grm export format + explicit in_m=True on non-M dataset + unknown dataset
+            # Also verify grm export format + unknown dataset
             _, meta_m, _ = build_synthetic_export(
                 tdir / "m_exp", species_slug="escherichia_coli", antibiotic="ciprofloxacin", n_samples=20, seed=42
             )
@@ -1268,6 +1268,168 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
                 project_onto_rev14_dataset(adapter, [], unk_doc, "random", in_m=True)
             ep_unk = project_onto_rev14_dataset(adapter, [], unk_doc, "random", in_m=False)
             self.assertFalse(ep_unk.in_m)
+
+    def test_conflicting_in_m_refused_all_36_held_m_and_non_m_across_3_projections(self):
+        """Pre-review fix: all 3 pretrained projections refuse in_m=False on all 36
+        held M datasets and refuse in_m=True on committed non-M datasets with
+        ValueError, accept matching explicit marks, and still serve outside-table
+        datasets with explicit bool in_m."""
+        adapter = load_adapter("amrfinderplus")
+        vocab = load_vocabulary(DRUGS_RS)
+        slug_to_ab = {drug_slug(ab): ab for ab in vocab.drugs}
+        all_274, m_36 = load_rev14_m_registry()
+        self.assertEqual(len(all_274), 274)
+        self.assertEqual(len(m_36), 36)
+
+        gids = synthetic_genome_ids(6, seed=455, prefix="syn_pm")
+        truth = [True, False, True, False, True, False]
+        lineages = [0, 0, 1, 1, 2, 2]
+
+        def _build_docs(tdir: Path, tag: str, ds_id: str, sp: str, ab: str):
+            compact_doc = {
+                "id": ds_id,
+                "species_slug": sp,
+                "antibiotic": ab,
+                "sid": list(gids),
+                "y": list(truth),
+                "lineage": list(lineages),
+                "splits": {"random": {"test_fold": [0, 0, 1, 1, 2, 2]}},
+            }
+            ff_path = tdir / f"ff_{tag}.json"
+            ff_path.write_text(
+                json.dumps({
+                    "format": "grm-fold-file-v1",
+                    "dataset": ds_id,
+                    "scheme": "study-whole",
+                    "test": [gids[:4]],
+                    "train": gids[4:5],
+                    "unused": gids[5:6],
+                }),
+                encoding="utf-8",
+            )
+            ext_doc = {
+                "format": EXTERNAL_COHORT_FORMAT,
+                "cohort_name": f"synth_ext_{tag}",
+                "dataset": ds_id,
+                "species_slug": sp,
+                "antibiotic": ab,
+                "selection_role": "evaluation_only",
+                "deduplicated": True,
+                "samples": list(gids),
+                "resistant": list(truth),
+                "lineage": list(lineages),
+            }
+            return compact_doc, ff_path, ext_doc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # 1. All 36 held M datasets: in_m=False refused with ValueError across all 3 projections;
+            #    matching in_m=True (with i_record_genome_ids=[]) passes across all 3 projections.
+            checked_m = 0
+            for idx, ds_id in enumerate(sorted(m_36)):
+                sp, ab_slug = ds_id.split("__", 1)
+                ab = slug_to_ab.get(ab_slug)
+                if ab is None:
+                    ab = next(
+                        cd
+                        for (s, cd) in adapter.species_support
+                        if s == sp and drug_slug(cd) == ab_slug
+                    )
+                compact_doc, ff_path, ext_doc = _build_docs(tdir, f"m_{idx:02d}", ds_id, sp, ab)
+                with self.subTest(held_m_dataset=ds_id):
+                    for i_arg in (None, []):
+                        with self.assertRaisesRegex(ValueError, "conflicting with caller in_m=False"):
+                            project_onto_rev14_dataset(
+                                adapter, [], compact_doc, "random", in_m=False, i_record_genome_ids=i_arg
+                            )
+                        with self.assertRaisesRegex(ValueError, "conflicting with caller in_m=False"):
+                            project_onto_fold_file(
+                                adapter, [], compact_doc, ff_path, in_m=False, i_record_genome_ids=i_arg
+                            )
+                        with self.assertRaisesRegex(ValueError, "conflicting with caller in_m=False"):
+                            project_onto_external_cohort(
+                                adapter, [], ext_doc, in_m=False, i_record_genome_ids=i_arg
+                            )
+                    ep_r = project_onto_rev14_dataset(
+                        adapter, [], compact_doc, "random", in_m=True, i_record_genome_ids=[]
+                    )
+                    ep_f = project_onto_fold_file(
+                        adapter, [], compact_doc, ff_path, in_m=True, i_record_genome_ids=[]
+                    )
+                    ep_e = project_onto_external_cohort(
+                        adapter, [], ext_doc, in_m=True, i_record_genome_ids=[]
+                    )
+                    for ep in (ep_r, ep_f, ep_e):
+                        self.assertIs(ep.in_m, True)
+                        self.assertEqual(ep.i_record_genome_ids, ())
+                checked_m += 1
+            self.assertEqual(checked_m, 36)
+
+            # 2. Committed non-M datasets (from the 238): in_m=True refused with ValueError across all 3;
+            #    matching in_m=False passes across all 3.
+            non_m_samples = (
+                ("mycobacterium_tuberculosis__rifampin", "mycobacterium_tuberculosis", "rifampin"),
+                ("escherichia_coli__tetracycline", "escherichia_coli", "tetracycline"),
+                ("staphylococcus_aureus__erythromycin", "staphylococcus_aureus", "erythromycin"),
+            )
+            for idx, (ds_id, sp, ab) in enumerate(non_m_samples):
+                self.assertIn(ds_id, all_274 - m_36)
+                compact_doc, ff_path, ext_doc = _build_docs(tdir, f"nm_{idx:02d}", ds_id, sp, ab)
+                with self.subTest(non_m_dataset=ds_id):
+                    with self.assertRaisesRegex(ValueError, "conflicting with caller in_m=True"):
+                        project_onto_rev14_dataset(
+                            adapter, [], compact_doc, "random", in_m=True, i_record_genome_ids=[]
+                        )
+                    with self.assertRaisesRegex(ValueError, "conflicting with caller in_m=True"):
+                        project_onto_fold_file(
+                            adapter, [], compact_doc, ff_path, in_m=True, i_record_genome_ids=[]
+                        )
+                    with self.assertRaisesRegex(ValueError, "conflicting with caller in_m=True"):
+                        project_onto_external_cohort(
+                            adapter, [], ext_doc, in_m=True, i_record_genome_ids=[]
+                        )
+                    ep_r = project_onto_rev14_dataset(adapter, [], compact_doc, "random", in_m=False)
+                    ep_f = project_onto_fold_file(adapter, [], compact_doc, ff_path, in_m=False)
+                    ep_e = project_onto_external_cohort(adapter, [], ext_doc, in_m=False)
+                    for ep in (ep_r, ep_f, ep_e):
+                        self.assertIs(ep.in_m, False)
+                        self.assertEqual(ep.i_record_genome_ids, ())
+
+            # 3. Outside-table dataset: in_m=None refused, explicit in_m=True and in_m=False pass on all 3
+            unk_ds = "vibrio_cholerae__meropenem"
+            self.assertNotIn(unk_ds, all_274)
+            u_doc, u_ff, u_ext = _build_docs(tdir, "unk", unk_ds, "vibrio_cholerae", "meropenem")
+            with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
+                project_onto_rev14_dataset(adapter, [], u_doc, "random")
+            with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
+                project_onto_fold_file(adapter, [], u_doc, u_ff)
+            with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
+                project_onto_external_cohort(adapter, [], u_ext)
+
+            for ep in (
+                project_onto_rev14_dataset(adapter, [], u_doc, "random", in_m=True, i_record_genome_ids=[gids[0]]),
+                project_onto_fold_file(adapter, [], u_doc, u_ff, in_m=True, i_record_genome_ids=[gids[0]]),
+                project_onto_external_cohort(adapter, [], u_ext, in_m=True, i_record_genome_ids=[gids[0]]),
+            ):
+                self.assertIs(ep.in_m, True)
+                self.assertEqual(ep.i_record_genome_ids, (gids[0],))
+
+            for ep in (
+                project_onto_rev14_dataset(adapter, [], u_doc, "random", in_m=False),
+                project_onto_fold_file(adapter, [], u_doc, u_ff, in_m=False),
+                project_onto_external_cohort(adapter, [], u_ext, in_m=False),
+            ):
+                self.assertIs(ep.in_m, False)
+                self.assertEqual(ep.i_record_genome_ids, ())
+
+            # 4. Non-bool in_m refused with ValueError across all 3 projections
+            for bad_in_m in (0, 1, "false"):
+                with self.assertRaisesRegex(ValueError, "in_m must be bool or None"):
+                    project_onto_rev14_dataset(adapter, [], u_doc, "random", in_m=bad_in_m)  # type: ignore[arg-type]
+                with self.assertRaisesRegex(ValueError, "in_m must be bool or None"):
+                    project_onto_fold_file(adapter, [], u_doc, u_ff, in_m=bad_in_m)  # type: ignore[arg-type]
+                with self.assertRaisesRegex(ValueError, "in_m must be bool or None"):
+                    project_onto_external_cohort(adapter, [], u_ext, in_m=bad_in_m)  # type: ignore[arg-type]
 
 
 if __name__ == "__main__":

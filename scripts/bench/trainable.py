@@ -582,9 +582,11 @@ def run_trainable_dataset(
 
     Reads `selection_role` directly from the export's `dataset.json` and stops
     if it is missing, unknown, conflicts with a caller-supplied role, or is
-    `evaluation_only`. When `in_m` is unset (`None`), resolves it from the
-    committed revision-14 M-mark table (stopping on unknown datasets unless the
-    caller states `in_m`). For datasets marked M, computes the second reading
+    `evaluation_only`. Resolves and checks `in_m` against the committed
+    274-dataset revision-14 M-mark table (refusing with `ValueError` whenever
+    a caller passes an `in_m` mark that differs from the committed table, and
+    stopping on unknown datasets outside the 274 unless the caller states an
+    explicit boolean `in_m`). For datasets marked M, computes the second reading
     (dropping `i_record_genome_ids`) from the identical outer-fold predictions
     with zero refitting.
     """

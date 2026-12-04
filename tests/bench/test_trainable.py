@@ -26,6 +26,7 @@ from scripts.bench.protocol import (
     SELECTION_ROLE_INTERNAL_CV,
     canonical_json_bytes,
     load_adapter,
+    load_rev14_m_registry,
 )
 from scripts.bench.trainable import (
     CUTOFF,
@@ -40,7 +41,7 @@ from scripts.bench.trainable import (
     verify_fold_parity,
     write_oof_scratch,
 )
-from scripts.bench.vocab import REPO_ROOT
+from scripts.bench.vocab import DRUGS_RS, REPO_ROOT, drug_slug, load_vocabulary
 from tests.bench.common import (
     build_matching_reference_docs,
     build_synthetic_export,
@@ -423,12 +424,19 @@ class TrainableExecutionAndLeakageTests(unittest.TestCase):
     def test_m_dataset_dual_reading_without_refit(self):
         """Finding 7 + Ruling 163 Finding 13: marked M trainable dataset computes
         folds_without_i_records with zero refitting (fitter called once per fold),
-        both when `in_m=True` is explicit and when `in_m` is unset (`None`) on a
-        committed M dataset; unknown dataset with `in_m=None` stops."""
+        both when `in_m=True` is explicit on an outside-table or held M dataset and
+        when `in_m` is unset (`None`) on a committed M dataset; unknown dataset with
+        `in_m=None` stops."""
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
-            # 1. Explicit in_m=True on non-M dataset
-            ds_dir, meta, _ = build_synthetic_export(tdir / "explicit", n_samples=100, seed=42)
+            # 1. Explicit in_m=True on an outside-table dataset
+            ds_dir, meta, _ = build_synthetic_export(
+                tdir / "explicit",
+                species_slug="vibrio_cholerae",
+                antibiotic="meropenem",
+                n_samples=100,
+                seed=42,
+            )
             i_ids = meta["samples"][:10]
             call_count = {"n": 0}
 
@@ -486,17 +494,10 @@ class TrainableExecutionAndLeakageTests(unittest.TestCase):
                 run_trainable_dataset(xgb, ds_m, "lineage", 42, fitter=counting_fitter)
 
             # 3. Finding 13: dataset outside committed 274-dataset table with in_m unset -> refused!
-            ds_unk, _, _ = build_synthetic_export(
-                tdir / "unknown_ds",
-                species_slug="vibrio_cholerae",
-                antibiotic="meropenem",
-                n_samples=100,
-                seed=42,
-            )
             with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
-                run_trainable_dataset(xgb, ds_unk, "lineage", 42, fitter=counting_fitter)
+                run_trainable_dataset(xgb, ds_dir, "lineage", 42, fitter=counting_fitter)
             # Explicit in_m=False on dataset outside committed table is accepted
-            res_unk = run_trainable_dataset(xgb, ds_unk, "lineage", 42, fitter=counting_fitter, in_m=False)
+            res_unk = run_trainable_dataset(xgb, ds_dir, "lineage", 42, fitter=counting_fitter, in_m=False)
             self.assertFalse(res_unk["in_m"])
 
     def test_ruling165_p10_outside_cohort_i_ids_refused_and_empty_passes(self):
@@ -522,17 +523,23 @@ class TrainableExecutionAndLeakageTests(unittest.TestCase):
                     fitter=_synthetic_linear_fitter,
                     i_record_genome_ids=bad_i_ids,
                 )
-            # Also refused with explicit in_m=True on a non-M dataset
-            ds_plain, meta_plain, _ = build_synthetic_export(tdir / "plain_p10", n_samples=100, seed=42)
+            # Also refused with explicit in_m=True on an outside-table dataset
+            ds_out, meta_out, _ = build_synthetic_export(
+                tdir / "out_p10",
+                species_slug="vibrio_cholerae",
+                antibiotic="meropenem",
+                n_samples=100,
+                seed=42,
+            )
             with self.assertRaisesRegex(BenchError, "outside export cohort"):
                 run_trainable_dataset(
                     xgb,
-                    ds_plain,
+                    ds_out,
                     "lineage",
                     42,
                     fitter=_synthetic_linear_fitter,
                     in_m=True,
-                    i_record_genome_ids=[meta_plain["samples"][0], "syn_outside_export_cohort_8888"],
+                    i_record_genome_ids=[meta_out["samples"][0], "syn_outside_export_cohort_8888"],
                 )
             # Empty list [] and empty set() pass cleanly on held M dataset
             res_empty = run_trainable_dataset(
@@ -546,6 +553,161 @@ class TrainableExecutionAndLeakageTests(unittest.TestCase):
             self.assertTrue(res_empty["in_m"])
             self.assertEqual(res_empty["m_dropped_counts"]["dropped_n"], 0)
             self.assertEqual(sum(f["n"] for f in res_empty["folds_without_i_records"]), 100)
+
+    def test_conflicting_in_m_refused_all_36_held_m_and_non_m_in_run_trainable_dataset(self):
+        """Pre-review fix: run_trainable_dataset refuses in_m=False on all 36 held M
+        datasets and refuses in_m=True on committed non-M datasets with ValueError,
+        accepts matching explicit marks, and still serves outside-table datasets
+        with explicit bool in_m."""
+        xgb = load_adapter("xgboost")
+        amr = load_adapter("amrfinderplus")
+        vocab = load_vocabulary(DRUGS_RS)
+        slug_to_ab = {drug_slug(ab): ab for ab in vocab.drugs}
+        all_274, m_36 = load_rev14_m_registry()
+        self.assertEqual(len(all_274), 274)
+        self.assertEqual(len(m_36), 36)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # Build one base synthetic export once and clone its matrix.bin / structure per dataset
+            base_dir, base_meta, _ = build_synthetic_export(
+                tdir / "base",
+                species_slug="escherichia_coli",
+                antibiotic="tetracycline",
+                n_samples=60,
+                n_features=16,
+                k_folds=3,
+                seed=42,
+            )
+            base_matrix_bytes = (base_dir / "matrix.bin").read_bytes()
+
+            def _make_export_for(tag: str, ds_id: str, sp: str, ab: str) -> tuple[Path, dict]:
+                exp_dir = tdir / tag
+                exp_dir.mkdir(parents=True, exist_ok=True)
+                (exp_dir / "matrix.bin").write_bytes(base_matrix_bytes)
+                meta = copy.deepcopy(base_meta)
+                meta["id"] = ds_id
+                meta["species_slug"] = sp
+                meta["antibiotic"] = ab
+                (exp_dir / "dataset.json").write_bytes(canonical_json_bytes(meta))
+                return exp_dir, meta
+
+            # 1. All 36 held M datasets: in_m=False refused with ValueError
+            checked_m = 0
+            for idx, ds_id in enumerate(sorted(m_36)):
+                sp, ab_slug = ds_id.split("__", 1)
+                ab = slug_to_ab.get(ab_slug)
+                if ab is None:
+                    ab = next(
+                        cd
+                        for (s, cd) in amr.species_support
+                        if s == sp and drug_slug(cd) == ab_slug
+                    )
+                exp_dir, _ = _make_export_for(f"m_{idx:02d}", ds_id, sp, ab)
+                with self.subTest(held_m_dataset=ds_id):
+                    for i_arg in (None, []):
+                        with self.assertRaisesRegex(ValueError, "conflicting with caller in_m=False"):
+                            run_trainable_dataset(
+                                xgb,
+                                exp_dir,
+                                "lineage",
+                                42,
+                                fitter=_synthetic_linear_fitter,
+                                in_m=False,
+                                i_record_genome_ids=i_arg,
+                            )
+                checked_m += 1
+            self.assertEqual(checked_m, 36)
+
+            # Matching explicit in_m=True passes on held M datasets (including 36th dataset)
+            for tag, ds_id, sp, ab in (
+                ("m_match_0", "staphylococcus_aureus__vancomycin", "staphylococcus_aureus", "vancomycin"),
+                ("m_match_1", "escherichia_coli__ciprofloxacin", "escherichia_coli", "ciprofloxacin"),
+            ):
+                exp_dir, _ = _make_export_for(tag, ds_id, sp, ab)
+                res_ok = run_trainable_dataset(
+                    xgb,
+                    exp_dir,
+                    "lineage",
+                    42,
+                    fitter=_synthetic_linear_fitter,
+                    in_m=True,
+                    i_record_genome_ids=[],
+                )
+                self.assertIs(res_ok["in_m"], True)
+                self.assertEqual(len(res_ok["folds_without_i_records"]), 3)
+
+            # 2. Committed non-M datasets (from the 238): in_m=True refused with ValueError;
+            #    matching in_m=False passes.
+            non_m_samples = (
+                ("escherichia_coli__tetracycline", "escherichia_coli", "tetracycline"),
+                ("klebsiella_pneumoniae__ciprofloxacin", "klebsiella_pneumoniae", "ciprofloxacin"),
+                ("staphylococcus_aureus__erythromycin", "staphylococcus_aureus", "erythromycin"),
+            )
+            for idx, (ds_id, sp, ab) in enumerate(non_m_samples):
+                self.assertIn(ds_id, all_274 - m_36)
+                exp_dir, _ = _make_export_for(f"nm_{idx:02d}", ds_id, sp, ab)
+                with self.subTest(non_m_dataset=ds_id):
+                    with self.assertRaisesRegex(ValueError, "conflicting with caller in_m=True"):
+                        run_trainable_dataset(
+                            xgb,
+                            exp_dir,
+                            "lineage",
+                            42,
+                            fitter=_synthetic_linear_fitter,
+                            in_m=True,
+                            i_record_genome_ids=[],
+                        )
+                    res_nm = run_trainable_dataset(
+                        xgb,
+                        exp_dir,
+                        "lineage",
+                        42,
+                        fitter=_synthetic_linear_fitter,
+                        in_m=False,
+                    )
+                    self.assertIs(res_nm["in_m"], False)
+                    self.assertIsNone(res_nm["folds_without_i_records"])
+
+            # 3. Outside-table dataset: in_m=None refused, explicit in_m=True and in_m=False pass
+            unk_dir, unk_meta = _make_export_for(
+                "unk", "vibrio_cholerae__meropenem", "vibrio_cholerae", "meropenem"
+            )
+            with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
+                run_trainable_dataset(xgb, unk_dir, "lineage", 42, fitter=_synthetic_linear_fitter)
+            res_u_true = run_trainable_dataset(
+                xgb,
+                unk_dir,
+                "lineage",
+                42,
+                fitter=_synthetic_linear_fitter,
+                in_m=True,
+                i_record_genome_ids=unk_meta["samples"][:4],
+            )
+            self.assertIs(res_u_true["in_m"], True)
+            self.assertEqual(res_u_true["m_dropped_counts"]["dropped_n"], 4)
+            res_u_false = run_trainable_dataset(
+                xgb,
+                unk_dir,
+                "lineage",
+                42,
+                fitter=_synthetic_linear_fitter,
+                in_m=False,
+            )
+            self.assertIs(res_u_false["in_m"], False)
+            self.assertIsNone(res_u_false["folds_without_i_records"])
+
+            # 4. Non-bool in_m refused with ValueError
+            for bad_in_m in (0, 1, "false"):
+                with self.assertRaisesRegex(ValueError, "in_m must be bool or None"):
+                    run_trainable_dataset(
+                        xgb,
+                        unk_dir,
+                        "lineage",
+                        42,
+                        fitter=_synthetic_linear_fitter,
+                        in_m=bad_in_m,  # type: ignore[arg-type]
+                    )
 
     def test_loss_clip_partial_scores_s_call_loss_and_cutoff_tie_kills_t11_t12_t15_t16(self):
         """Kills planted faults T11 (LOSS_CLIP), T12 (partial None scores omit loss_sum),

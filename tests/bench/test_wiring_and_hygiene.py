@@ -288,12 +288,14 @@ class WiringAndHygieneTests(unittest.TestCase):
         ):
             self.assertIn(id_file_kind, doc_text, f"docs/benchmark-harness.md missing ID-holding file kind {id_file_kind}")
 
-        # Ruling 165 Findings 1, 3, 5, 6 doc checks
+        # Ruling 165 Findings 1, 3, 5, 6 and conflicting-in_m doc checks
         self.assertIn("takes no mark itself", doc_text)
         self.assertIn("absent top-level `status`", doc_text.lower())
         self.assertIn("1,095", doc_text)
         self.assertIn("2.875e-12", doc_text)
         self.assertIn("not a bound over every `k`", doc_text)
+        self.assertIn("differs from the committed table stops the run with `ValueError`", doc_text)
+        self.assertIn("outside the 274 committed datasets", doc_text)
         self.assertNotIn("< 1 ms", doc_text)
         self.assertNotIn("< 1 ms", (SCRIPTS_BENCH / "score.py").read_text(encoding="utf-8"))
 
