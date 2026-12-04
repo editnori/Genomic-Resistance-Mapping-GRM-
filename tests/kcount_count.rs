@@ -2062,12 +2062,12 @@ fn stale_dead_pid_spill_cleaned_and_signals_leave_zero_spill_files() {
 
     let dead_dir = spill_root.join(format!("grm-kcount-{dead_pid}-0"));
     fs::create_dir_all(&dead_dir).unwrap();
-    fs::write(dead_dir.join("p0000.skm"), b"stale").unwrap();
+    fs::write(dead_dir.join("stage1.tmp"), b"stale").unwrap();
 
     let live_pid = std::process::id();
     let live_dir = spill_root.join(format!("grm-kcount-{live_pid}-999999"));
     fs::create_dir_all(&live_dir).unwrap();
-    fs::write(live_dir.join("keep.skm"), b"live").unwrap();
+    fs::write(live_dir.join("keep.tmp"), b"live").unwrap();
 
     let tiny_fa = dir.path().join("tiny.fa");
     let tiny_seq = "ACGT".repeat(9);
@@ -2986,6 +2986,11 @@ fn cli_stale_spill_cleanup_preserves_unsafe_dirs_and_cleans_valid_dead_dirs() {
     fs::create_dir(&foreign_dead).unwrap();
     fs::write(foreign_dead.join("keep.txt"), b"foreign").unwrap();
 
+    let skm_dead = spill_root.join(format!("grm-kcount-{dead_pid}-4"));
+    fs::create_dir(&skm_dead).unwrap();
+    fs::write(skm_dead.join("stage1.tmp"), b"keep-skm").unwrap();
+    fs::write(skm_dead.join("p0000.skm"), b"legacy-skm").unwrap();
+
     let real_target = dir.path().join("outside_real");
     fs::create_dir(&real_target).unwrap();
     fs::write(real_target.join("stage1.tmp"), b"outside").unwrap();
@@ -3024,9 +3029,155 @@ fn cli_stale_spill_cleanup_preserves_unsafe_dirs_and_cleans_valid_dead_dirs() {
     assert!(nested_dead.join("sub").is_dir());
     assert!(nested_dead.join("stage1.tmp").is_file());
     assert!(foreign_dead.join("keep.txt").is_file());
+    assert!(skm_dead.join("stage1.tmp").is_file());
+    assert!(skm_dead.join("p0000.skm").is_file());
     assert!(sym_dead.is_symlink());
     assert!(real_target.join("stage1.tmp").is_file());
     assert!(live_dir.join("stage1.tmp").is_file());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_stale_spill_cleanup_protects_run_inputs_and_outputs() {
+    use std::os::unix::fs::symlink;
+
+    // Synthetic / made-up FASTA inputs placed inside dead stale spill dirs.
+    let dir = tempfile::tempdir().unwrap();
+    let spill_root = dir.path().join("spills");
+    fs::create_dir_all(&spill_root).unwrap();
+
+    let mut short = Command::new("true").spawn().unwrap();
+    let dead_pid = short.id();
+    let _ = short.wait().unwrap();
+
+    // Unrelated valid dead dir that should still be cleaned up.
+    let valid_dead = spill_root.join(format!("grm-kcount-{dead_pid}-0"));
+    fs::create_dir(&valid_dead).unwrap();
+    fs::write(valid_dead.join("stage1.tmp"), b"stale").unwrap();
+
+    // 1) Direct `.tmp` input file placed inside a dead stale spill dir.
+    let input_dead = spill_root.join(format!("grm-kcount-{dead_pid}-1"));
+    fs::create_dir(&input_dead).unwrap();
+    let seq1 = "ACGTACGTACGTACGTACGTACGTACGT";
+    let fa_in_dead = input_dead.join("x.tmp");
+    let fa1_bytes = format!(">syn1\n{seq1}\n");
+    fs::write(&fa_in_dead, &fa1_bytes).unwrap();
+    fs::write(input_dead.join("stage1.tmp"), b"sibling-in").unwrap();
+
+    // 2) Symlinked input pointing from outside into a `.tmp` file inside a dead
+    //    spill dir so parent-dir protection alone cannot mask child (dev, ino)
+    //    protection.
+    let sym_in_dead = spill_root.join(format!("grm-kcount-{dead_pid}-2"));
+    fs::create_dir(&sym_in_dead).unwrap();
+    let seq2 = "TTTTGGGGCCCCAAAATTTTGGGGCCCC";
+    let target_in_dead = sym_in_dead.join("y.tmp");
+    let fa2_bytes = format!(">syn2\n{seq2}\n");
+    fs::write(&target_in_dead, &fa2_bytes).unwrap();
+    fs::write(sym_in_dead.join("stage1.tmp"), b"sibling-sym-in").unwrap();
+    let sym_input_link = dir.path().join("linked_input.fa");
+    symlink(&target_in_dead, &sym_input_link).unwrap();
+
+    // 3) Existing `.tmp` output path inside a dead spill dir.
+    let existing_out_dead = spill_root.join(format!("grm-kcount-{dead_pid}-3"));
+    fs::create_dir(&existing_out_dead).unwrap();
+    let meta_in_dead = existing_out_dead.join("meta.tmp");
+    fs::write(&meta_in_dead, b"existing-meta-sentinel").unwrap();
+    fs::write(existing_out_dead.join("sibling.tmp"), b"sibling-out").unwrap();
+
+    // 4) Non-existent primary output inside a dead spill dir (parent-dir protection).
+    let new_out_dead = spill_root.join(format!("grm-kcount-{dead_pid}-4"));
+    fs::create_dir(&new_out_dead).unwrap();
+    fs::write(new_out_dead.join("stage1.tmp"), b"sibling-new-out").unwrap();
+    let out_in_dead = new_out_dead.join("result.ktab");
+
+    // First verify that when a run fails in Stage 1 (e.g. --input-type reads on
+    // FASTA), cleanup does NOT delete the existing `.tmp` output or input files.
+    let fail_run = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            fa_in_dead.to_str().unwrap(),
+            "--input",
+            sym_input_link.to_str().unwrap(),
+            "--input-type",
+            "reads",
+            "--k",
+            "15",
+            "--tmp-dir",
+            spill_root.to_str().unwrap(),
+            "--out",
+            out_in_dead.to_str().unwrap(),
+            "--meta-out",
+            meta_in_dead.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !fail_run.status.success(),
+        "FASTQ-only flag on FASTA input must fail"
+    );
+    assert!(!valid_dead.exists(), "unrelated dead dir should be cleaned");
+    assert_eq!(fs::read_to_string(&fa_in_dead).unwrap(), fa1_bytes);
+    assert!(input_dead.join("stage1.tmp").is_file());
+    assert_eq!(fs::read_to_string(&target_in_dead).unwrap(), fa2_bytes);
+    assert!(sym_in_dead.join("stage1.tmp").is_file());
+    assert_eq!(
+        fs::read(&meta_in_dead).unwrap(),
+        b"existing-meta-sentinel",
+        "existing .tmp output must not be deleted by stale-spill cleanup"
+    );
+    assert!(existing_out_dead.join("sibling.tmp").is_file());
+    assert!(new_out_dead.join("stage1.tmp").is_file());
+
+    // Recreate unrelated dead dir and run the full succeeding count.
+    fs::create_dir(&valid_dead).unwrap();
+    fs::write(valid_dead.join("stage1.tmp"), b"stale2").unwrap();
+
+    let slow = slow_count_records(
+        &[
+            ("syn1".into(), seq1.into(), None),
+            ("syn2".into(), seq2.into(), None),
+        ],
+        15,
+        0,
+        1,
+    );
+    let ok_run = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            fa_in_dead.to_str().unwrap(),
+            "--input",
+            sym_input_link.to_str().unwrap(),
+            "--k",
+            "15",
+            "--tmp-dir",
+            spill_root.to_str().unwrap(),
+            "--out",
+            out_in_dead.to_str().unwrap(),
+            "--meta-out",
+            meta_in_dead.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_run.status.success(),
+        "protected-path count failed: {}",
+        String::from_utf8_lossy(&ok_run.stderr)
+    );
+    assert!(!valid_dead.exists(), "unrelated dead dir must be cleaned");
+    assert_eq!(fs::read_to_string(&fa_in_dead).unwrap(), fa1_bytes);
+    assert!(input_dead.join("stage1.tmp").is_file());
+    assert_eq!(fs::read_to_string(&target_in_dead).unwrap(), fa2_bytes);
+    assert!(sym_in_dead.join("stage1.tmp").is_file());
+    assert!(existing_out_dead.join("sibling.tmp").is_file());
+    assert!(new_out_dead.join("stage1.tmp").is_file());
+    assert_eq!(decode_ktab_to_map(&out_in_dead, 15), slow.counts);
+    let meta_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&meta_in_dead).unwrap()).unwrap();
+    assert_eq!(meta_json["distinct_retained"], slow.counts.len() as u64);
 }
 
 #[test]

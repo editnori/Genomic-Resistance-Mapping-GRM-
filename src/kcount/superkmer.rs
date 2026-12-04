@@ -48,7 +48,7 @@ use ring::digest::{Context as Sha256Context, SHA256};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{BufRead, BufWriter, Seek, SeekFrom, Write};
@@ -306,7 +306,7 @@ fn parse_spill_dir_pid(name: &str) -> Option<u32> {
 /// process's or other user's spill folders untouched.
 #[cfg(target_os = "linux")]
 fn cleanup_stale_spill_dirs_for_uid(parent: &Path, my_uid: u32) -> usize {
-    cleanup_stale_spill_dirs_in_proc(parent, my_uid, Path::new("/proc"))
+    cleanup_stale_spill_dirs_in_proc(parent, my_uid, Path::new("/proc"), &HashSet::new())
 }
 
 /// Removes stale `grm-kcount-<old_pid>-<nonce>` spill folders in `parent`
@@ -1645,27 +1645,102 @@ const COUNT_MODE_U16_ESC: u8 = 2;
 
 #[cfg(target_os = "linux")]
 fn is_known_spill_file_name(name: &str) -> bool {
-    let valid_ext = name.ends_with(".tmp") || name.ends_with(".skm");
-    valid_ext && name.len() > 4 && !name.starts_with('.')
+    name.ends_with(".tmp") && name.len() > 4 && !name.starts_with('.')
+}
+
+#[cfg(target_os = "linux")]
+fn record_protected_path_ids(
+    path: &Path,
+    allow_missing_leaf: bool,
+    out: &mut HashSet<(u64, u64)>,
+) -> bool {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    match fs::metadata(parent) {
+        Ok(m) => {
+            out.insert((m.dev(), m.ino()));
+        }
+        Err(_) => return false,
+    }
+    match fs::symlink_metadata(path) {
+        Ok(m) => {
+            out.insert((m.dev(), m.ino()));
+        }
+        Err(e) if allow_missing_leaf && e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    match fs::metadata(path) {
+        Ok(m) => {
+            out.insert((m.dev(), m.ino()));
+        }
+        Err(e) if allow_missing_leaf && e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn collect_protected_spill_ids(
+    inputs: &[PathBuf],
+    cfg: &CountConfig,
+) -> Option<HashSet<(u64, u64)>> {
+    let mut protected = HashSet::new();
+    for input in inputs {
+        if !record_protected_path_ids(input, false, &mut protected) {
+            return None;
+        }
+    }
+    let mut outputs: Vec<&Path> = vec![cfg.out_path.as_path()];
+    if let Some(p) = cfg.gr_kset_out.as_deref() {
+        outputs.push(p);
+    }
+    if let Some(p) = cfg.profile_out.as_deref() {
+        outputs.push(p);
+    }
+    if let Some(p) = cfg.hist_out.as_deref() {
+        outputs.push(p);
+    }
+    if let Some(p) = cfg.meta_out.as_deref() {
+        outputs.push(p);
+    }
+    for out_path in outputs {
+        if !record_protected_path_ids(out_path, true, &mut protected) {
+            return None;
+        }
+        let part_path = confine::suffixed(out_path, ".part");
+        if !record_protected_path_ids(&part_path, true, &mut protected) {
+            return None;
+        }
+    }
+    Some(protected)
 }
 
 /// Safely removes a single stale `grm-kcount-<old_pid>-<nonce>` directory
 /// owned by `my_uid` without calling recursive `remove_dir_all`.
 ///
-/// Phase 1 inspects every direct child via `symlink_metadata` before deleting
-/// anything: if any child is a subdirectory, symlink, non-regular file,
-/// hard-linked file (`nlink != 1`), owned by another UID, or lacks a known
-/// spill extension (`.tmp` or `.skm`), this fails closed and leaves the entire
-/// directory untouched. Phase 2 unlinks only the verified `(dev, ino)` regular
-/// files and removes the empty directory via non-recursive `remove_dir`.
+/// Phase 1 inspects the directory and every direct child via
+/// `symlink_metadata` before deleting anything: if the directory or any child
+/// matches a protected `(dev, ino)` from the current run's inputs or outputs,
+/// or if any child is a subdirectory, symlink, non-regular file, hard-linked
+/// file (`nlink != 1`), owned by another UID, or lacks the `.tmp` spill
+/// extension, this fails closed and leaves the entire directory untouched.
+/// Phase 2 unlinks only the verified `(dev, ino)` regular files and removes
+/// the empty directory via non-recursive `remove_dir`.
 #[cfg(target_os = "linux")]
-fn remove_stale_spill_dir_safe(dir: &Path, my_uid: u32) -> bool {
+fn remove_stale_spill_dir_safe(
+    dir: &Path,
+    my_uid: u32,
+    protected_ids: &HashSet<(u64, u64)>,
+) -> bool {
     let Ok(dir_meta) = fs::symlink_metadata(dir) else {
         return false;
     };
     if dir_meta.uid() != my_uid
         || !dir_meta.file_type().is_dir()
         || dir_meta.file_type().is_symlink()
+        || protected_ids.contains(&(dir_meta.dev(), dir_meta.ino()))
     {
         return false;
     }
@@ -1687,10 +1762,15 @@ fn remove_stale_spill_dir_safe(dir: &Path, my_uid: u32) -> bool {
         let Ok(cm) = fs::symlink_metadata(&child_path) else {
             return false;
         };
-        if !cm.file_type().is_file() || cm.uid() != my_uid || cm.nlink() != 1 {
+        let child_id = (cm.dev(), cm.ino());
+        if !cm.file_type().is_file()
+            || cm.uid() != my_uid
+            || cm.nlink() != 1
+            || protected_ids.contains(&child_id)
+        {
             return false;
         }
-        verified_files.push((child_path, (cm.dev(), cm.ino())));
+        verified_files.push((child_path, child_id));
     }
     for (child_path, expected_id) in verified_files {
         match fs::symlink_metadata(&child_path) {
@@ -1714,10 +1794,15 @@ fn remove_stale_spill_dir_safe(dir: &Path, my_uid: u32) -> bool {
 
 /// Removes stale `grm-kcount-<old_pid>-<nonce>` spill folders in `parent`
 /// owned by `my_uid` whose `<old_pid>` is absent under `proc_root`, using
-/// two-phase non-recursive removal and leaving live, foreign, or unexpected
-/// directories untouched.
+/// two-phase non-recursive removal and leaving live, protected, foreign, or
+/// unexpected directories untouched.
 #[cfg(target_os = "linux")]
-fn cleanup_stale_spill_dirs_in_proc(parent: &Path, my_uid: u32, proc_root: &Path) -> usize {
+fn cleanup_stale_spill_dirs_in_proc(
+    parent: &Path,
+    my_uid: u32,
+    proc_root: &Path,
+    protected_ids: &HashSet<(u64, u64)>,
+) -> usize {
     let Ok(entries) = fs::read_dir(parent) else {
         return 0;
     };
@@ -1738,11 +1823,34 @@ fn cleanup_stale_spill_dirs_in_proc(parent: &Path, my_uid: u32, proc_root: &Path
         if pid == my_pid || !dead {
             continue;
         }
-        if remove_stale_spill_dir_safe(&entry.path(), my_uid) {
+        if remove_stale_spill_dir_safe(&entry.path(), my_uid, protected_ids) {
             removed += 1;
         }
     }
     removed
+}
+
+fn cleanup_stale_spill_dirs_for_run(parent: &Path, inputs: &[PathBuf], cfg: &CountConfig) -> usize {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (parent, inputs, cfg);
+        0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(self_meta) = fs::metadata("/proc/self") else {
+            return 0;
+        };
+        let Some(protected_ids) = collect_protected_spill_ids(inputs, cfg) else {
+            return 0;
+        };
+        cleanup_stale_spill_dirs_in_proc(
+            parent,
+            self_meta.uid(),
+            Path::new("/proc"),
+            &protected_ids,
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2883,21 +2991,27 @@ fn est_stage3_superbucket_mem_bytes<K: KmerKey>(sb_entries: u64) -> u64 {
     sb_entries.saturating_mul(per_entry)
 }
 
-/// Computes Stage 3 sort-task concurrency, respecting both `max_workers`
-/// (from `RAYON_NUM_THREADS` and `--max-memory-mb`) and the Stage 3 working
-/// memory budget so Stage 3 never oversubscribes Rayon's global thread pool.
+/// Computes Stage 3 sort-task concurrency as
+/// `min(effective_workers, n_non_empty_buckets, 4)` (1 when `max_workers <= 1`,
+/// `n_non_empty_buckets <= 1`, or `total_entries < 4096`), where
+/// `4 = BUCKETS_PER_SUPER` is the number of output buckets per super-bucket.
+///
+/// Because `effective_workers` returns `1` for `--max-memory-mb <= 96`,
+/// `min(RAYON_NUM_THREADS, 2)` for `97..=192`, `min(RAYON_NUM_THREADS, 4)` for
+/// `193..=384`, and `RAYON_NUM_THREADS` for `>= 385`, Stage 3 runs 1 sequential
+/// worker on the calling thread for `<= 96 MiB`, at most 2 workers for
+/// `97..=192 MiB`, and at most `min(RAYON_NUM_THREADS, 4)` workers for
+/// `>= 193 MiB`, without oversubscribing Rayon's worker budget.
 #[inline]
 fn stage3_sort_workers(
     max_workers: usize,
-    stage3_budget_bytes: usize,
     n_non_empty_buckets: usize,
     total_entries: usize,
 ) -> usize {
     if max_workers <= 1 || n_non_empty_buckets <= 1 || total_entries < 4096 {
         return 1;
     }
-    let mem_workers = (stage3_budget_bytes / (8 * 1024 * 1024)).max(1);
-    max_workers.min(mem_workers).min(n_non_empty_buckets)
+    max_workers.min(n_non_empty_buckets).min(BUCKETS_PER_SUPER)
 }
 
 fn sort_sub_buckets_with_cap<K: KmerKey, F>(
@@ -2938,14 +3052,10 @@ fn sort_sub_buckets_with_cap<K: KmerKey, F>(
     }
 }
 
-fn sort_sub_buckets_bounded<K: KmerKey>(
-    sub_buckets: &mut [Vec<(K, u32)>],
-    max_workers: usize,
-    stage3_budget_bytes: usize,
-) {
+fn sort_sub_buckets_bounded<K: KmerKey>(sub_buckets: &mut [Vec<(K, u32)>], max_workers: usize) {
     let n_non_empty = sub_buckets.iter().filter(|v| v.len() > 1).count();
     let total_entries: usize = sub_buckets.iter().map(Vec::len).sum();
-    let w = stage3_sort_workers(max_workers, stage3_budget_bytes, n_non_empty, total_entries);
+    let w = stage3_sort_workers(max_workers, n_non_empty, total_entries);
     sort_sub_buckets_with_cap(sub_buckets, w, |entries| {
         entries.sort_unstable_by_key(|&(key, _)| key);
     });
@@ -3611,10 +3721,9 @@ fn flush_stage3_run_bufs<K: KmerKey>(
     runs_file_pos: &mut u64,
     tmp_base: Option<&Path>,
     max_workers: usize,
-    stage3_mem_budget: usize,
     chunk_entry_cap: usize,
 ) -> Result<()> {
-    sort_sub_buckets_bounded(run_bufs, max_workers, stage3_mem_budget);
+    sort_sub_buckets_bounded(run_bufs, max_workers);
     let entry_bytes = (K::WIDTH_BYTES + 4) as u64;
     for (run_buf, runs) in run_bufs.iter_mut().zip(bucket_runs.iter_mut()) {
         if run_buf.is_empty() {
@@ -3694,7 +3803,6 @@ fn process_stage3_superbucket_external<K: KmerKey>(
                 &mut runs_file_pos,
                 tmp_base,
                 max_workers,
-                stage3_mem_budget,
                 chunk_entry_cap,
             )?;
             buffered_entries = 0;
@@ -3710,7 +3818,6 @@ fn process_stage3_superbucket_external<K: KmerKey>(
             &mut runs_file_pos,
             tmp_base,
             max_workers,
-            stage3_mem_budget,
             chunk_entry_cap,
         )?;
     }
@@ -4256,7 +4363,7 @@ pub fn count_inputs(inputs: &[PathBuf], cfg: &CountConfig) -> Result<CountSummar
     check_duplicate_outputs(inputs, cfg)?;
 
     let spill_parent = cfg.tmp_dir.clone().unwrap_or_else(std::env::temp_dir);
-    let _ = cleanup_stale_spill_dirs(&spill_parent);
+    let _ = cleanup_stale_spill_dirs_for_run(&spill_parent, inputs, cfg);
 
     if cfg.k <= MAX_K_U64 {
         count_inputs_generic::<u64>(inputs, cfg, m)
@@ -4687,7 +4794,7 @@ fn count_inputs_generic<K: SortableKmerKey>(
             }
         }
 
-        sort_sub_buckets_bounded(&mut sub_buckets, max_workers, stage3_mem_budget);
+        sort_sub_buckets_bounded(&mut sub_buckets, max_workers);
 
         for (r, entries) in sub_buckets.into_iter().enumerate() {
             let b = base_bucket + r;
@@ -5729,15 +5836,47 @@ mod tests {
     #[test]
     fn stage3_sort_workers_and_bounded_pool_never_oversubscribe() {
         // Synthetic / made-up integer key-count pairs; no real sequence data.
-        assert_eq!(stage3_sort_workers(1, 64 * 1024 * 1024, 4, 10_000), 1);
-        assert_eq!(stage3_sort_workers(8, 64 * 1024 * 1024, 1, 10_000), 1);
-        assert_eq!(stage3_sort_workers(8, 64 * 1024 * 1024, 4, 4095), 1);
-        assert_eq!(stage3_sort_workers(8, 256 * 1024, 4, 4096), 1);
-        assert_eq!(stage3_sort_workers(8, 16 * 1024 * 1024, 4, 4096), 2);
-        assert_eq!(stage3_sort_workers(2, 64 * 1024 * 1024, 4, 4096), 2);
-        assert_eq!(stage3_sort_workers(3, 64 * 1024 * 1024, 4, 4096), 3);
-        assert_eq!(stage3_sort_workers(8, 64 * 1024 * 1024, 4, 4096), 4);
-        assert_eq!(stage3_sort_workers(8, 64 * 1024 * 1024, 2, 4096), 2);
+        assert_eq!(stage3_sort_workers(1, 4, 10_000), 1);
+        assert_eq!(stage3_sort_workers(8, 0, 10_000), 1);
+        assert_eq!(stage3_sort_workers(8, 1, 10_000), 1);
+        assert_eq!(stage3_sort_workers(8, 4, 4095), 1);
+        assert_eq!(stage3_sort_workers(2, 4, 4096), 2);
+        assert_eq!(stage3_sort_workers(3, 4, 4096), 3);
+        assert_eq!(stage3_sort_workers(4, 4, 4096), 4);
+        assert_eq!(stage3_sort_workers(8, 4, 4096), 4);
+        assert_eq!(stage3_sort_workers(8, 8, 4096), 4);
+        assert_eq!(stage3_sort_workers(8, 2, 4096), 2);
+        assert_eq!(stage3_sort_workers(8, 3, 4096), 3);
+
+        // Verify exact budget boundaries with effective_workers.
+        assert_eq!(stage3_sort_workers(effective_workers(1), 4, 4096), 1);
+        assert_eq!(stage3_sort_workers(effective_workers(64), 4, 4096), 1);
+        assert_eq!(stage3_sort_workers(effective_workers(96), 4, 4096), 1);
+        let threads = rayon::current_num_threads().max(1);
+        assert_eq!(
+            stage3_sort_workers(effective_workers(97), 4, 4096),
+            threads.min(2)
+        );
+        assert_eq!(
+            stage3_sort_workers(effective_workers(192), 4, 4096),
+            threads.min(2)
+        );
+        assert_eq!(
+            stage3_sort_workers(effective_workers(193), 4, 4096),
+            threads.min(4)
+        );
+        assert_eq!(
+            stage3_sort_workers(effective_workers(384), 4, 4096),
+            threads.min(4)
+        );
+        assert_eq!(
+            stage3_sort_workers(effective_workers(385), 4, 4096),
+            threads.min(4)
+        );
+        assert_eq!(
+            stage3_sort_workers(effective_workers(512), 4, 4096),
+            threads.min(4)
+        );
 
         // Run inside a dedicated 4-thread Rayon pool with worker_cap = 2 across
         // 8 synthetic buckets; peak concurrent sort tasks must stay <= 2.
@@ -6450,6 +6589,12 @@ mod tests {
         assert!(g_sym_dir.is_dir());
         assert_eq!(fs::read(&sym_target).unwrap(), b"keep-me");
 
+        // 0) Only `.tmp` (non-hidden, len > 4) is recognized as a spill file name.
+        assert!(is_known_spill_file_name("stage1.tmp"));
+        assert!(!is_known_spill_file_name("p0000.skm"));
+        assert!(!is_known_spill_file_name(".tmp"));
+        assert!(!is_known_spill_file_name("notes.txt"));
+
         // 3) Build a synthetic procfs root with live PID 4242 and absent PID 999_888.
         let proc_root = dir.path().join("mock_proc");
         fs::create_dir(&proc_root).unwrap();
@@ -6459,15 +6604,15 @@ mod tests {
         let dead_pid = 999_888u32;
         let live_pid = 4242u32;
 
-        // Valid stale dirs: empty and containing known `.tmp`/`.skm` regular files.
+        // Valid stale dirs: empty and containing known `.tmp` regular files.
         let dead_empty = spill_root.join(format!("grm-kcount-{dead_pid}-0"));
         fs::create_dir(&dead_empty).unwrap();
         let dead_valid = spill_root.join(format!("grm-kcount-{dead_pid}-1"));
         fs::create_dir(&dead_valid).unwrap();
         fs::write(dead_valid.join("stage1.tmp"), b"stale1").unwrap();
-        fs::write(dead_valid.join("p0000.skm"), b"stale2").unwrap();
+        fs::write(dead_valid.join("stage2_shards.tmp"), b"stale2").unwrap();
 
-        // Unsafe / active entries that MUST NOT be touched:
+        // Unsafe / active / protected entries that MUST NOT be touched:
         let live_dir = spill_root.join(format!("grm-kcount-{live_pid}-0"));
         fs::create_dir(&live_dir).unwrap();
         fs::write(live_dir.join("stage1.tmp"), b"live").unwrap();
@@ -6498,9 +6643,34 @@ mod tests {
         let top_symlink = spill_root.join(format!("grm-kcount-{dead_pid}-6"));
         symlink(&real_outside_dir, &top_symlink).unwrap();
 
+        // Dead `.skm` extension is no longer recognized and must fail closed.
+        let dead_skm_file = spill_root.join(format!("grm-kcount-{dead_pid}-7"));
+        fs::create_dir(&dead_skm_file).unwrap();
+        fs::write(dead_skm_file.join("stage1.tmp"), b"keep-with-skm").unwrap();
+        fs::write(dead_skm_file.join("p0000.skm"), b"legacy-skm").unwrap();
+
+        // Protected child `(dev, ino)` (without protecting the directory itself)
+        // must fail closed and leave the entire directory untouched.
+        let dead_protected_file = spill_root.join(format!("grm-kcount-{dead_pid}-8"));
+        fs::create_dir(&dead_protected_file).unwrap();
+        fs::write(dead_protected_file.join("stage1.tmp"), b"keep-with-prot").unwrap();
+        let protected_child = dead_protected_file.join("x.tmp");
+        fs::write(&protected_child, b"protected-input").unwrap();
+
+        // Protected directory `(dev, ino)` must fail closed and leave the dir untouched.
+        let dead_protected_dir = spill_root.join(format!("grm-kcount-{dead_pid}-9"));
+        fs::create_dir(&dead_protected_dir).unwrap();
+        fs::write(dead_protected_dir.join("stage1.tmp"), b"keep-prot-dir").unwrap();
+
+        let mut protected_ids = HashSet::new();
+        let prot_child_meta = fs::symlink_metadata(&protected_child).unwrap();
+        protected_ids.insert((prot_child_meta.dev(), prot_child_meta.ino()));
+        let prot_dir_meta = fs::symlink_metadata(&dead_protected_dir).unwrap();
+        protected_ids.insert((prot_dir_meta.dev(), prot_dir_meta.ino()));
+
         // Unmounted procfs (missing `self/`) fails closed: removes 0.
         assert_eq!(
-            cleanup_stale_spill_dirs_in_proc(&spill_root, my_uid, &proc_root),
+            cleanup_stale_spill_dirs_in_proc(&spill_root, my_uid, &proc_root, &protected_ids),
             0
         );
         assert!(dead_empty.exists() && dead_valid.exists());
@@ -6509,13 +6679,13 @@ mod tests {
         fs::create_dir(proc_root.join("self")).unwrap();
         fs::create_dir(proc_root.join(live_pid.to_string())).unwrap();
         assert_eq!(
-            cleanup_stale_spill_dirs_in_proc(&spill_root, my_uid, &proc_root),
+            cleanup_stale_spill_dirs_in_proc(&spill_root, my_uid, &proc_root, &protected_ids),
             2
         );
         assert!(!dead_empty.exists());
         assert!(!dead_valid.exists());
 
-        // Every live or unsafe directory and all their contents remain untouched.
+        // Every live, protected, or unsafe directory and all contents remain untouched.
         assert!(live_dir.join("stage1.tmp").is_file());
         assert!(dead_subdir.join("nested").is_dir());
         assert!(dead_subdir.join("stage1.tmp").is_file());
@@ -6528,6 +6698,11 @@ mod tests {
         assert!(top_symlink.is_symlink());
         assert!(real_outside_dir.join("stage1.tmp").is_file());
         assert_eq!(fs::read(&sym_target).unwrap(), b"keep-me");
+        assert!(dead_skm_file.join("stage1.tmp").is_file());
+        assert!(dead_skm_file.join("p0000.skm").is_file());
+        assert!(dead_protected_file.join("stage1.tmp").is_file());
+        assert_eq!(fs::read(&protected_child).unwrap(), b"protected-input");
+        assert!(dead_protected_dir.join("stage1.tmp").is_file());
     }
 
     #[test]
