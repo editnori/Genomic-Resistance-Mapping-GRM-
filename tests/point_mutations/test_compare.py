@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import io
 import json
 import math
 import subprocess
@@ -30,6 +31,7 @@ from tests.point_mutations.common import (
     build_synthetic_dataset,
     sample_exposure_audit,
     synthetic_genome_shape_ids,
+    synthetic_sample_ids,
 )
 
 
@@ -946,9 +948,9 @@ class CompareEndToEndTests(unittest.TestCase):
                     self.assertEqual(len(done.stderr.strip().splitlines()), 1)
                     self.assertFalse(out_path.exists())
 
-            # Direct top-level main() guard catches unexpected ValueError and RecursionError cleanly too.
+            # JSON parse boundary in _read_json_object converts ValueError/RecursionError into Refuse without echoing raw text.
             for exc_cls in (ValueError, RecursionError):
-                with self.subTest(main_guard=exc_cls.__name__):
+                with self.subTest(parse_boundary=exc_cls.__name__):
                     err_chunks: list[str] = []
 
                     class _ErrSink:
@@ -956,7 +958,7 @@ class CompareEndToEndTests(unittest.TestCase):
                             err_chunks.append(s)
                             return len(s)
 
-                    with mock.patch.object(CMP, "ExportDataset", side_effect=exc_cls("sentinel-raw-main-err")):
+                    with mock.patch.object(CMP.json, "loads", side_effect=exc_cls("sentinel-raw-parse-err")):
                         with mock.patch.object(sys, "stderr", _ErrSink()):
                             rc = CMP.main([
                                 "run",
@@ -972,7 +974,7 @@ class CompareEndToEndTests(unittest.TestCase):
                     self.assertEqual(rc, 1)
                     err_text = "".join(err_chunks)
                     self.assertTrue(err_text.startswith("compare.py: refused: "))
-                    self.assertNotIn("sentinel-raw-main-err", err_text)
+                    self.assertNotIn("sentinel-raw-parse-err", err_text)
                     self.assertNotIn("Traceback", err_text)
 
     def test_refusal_messages_omit_raw_duplicates_and_metadata_values(self):
@@ -1100,6 +1102,134 @@ class CompareEndToEndTests(unittest.TestCase):
             with self.assertRaises(CMP.Refuse) as ctx_ff:
                 CMP.load_folds(clean_export, "study-whole", 42, fold_file=bad_fold_path)
             self.assertNotIn(sentinel, str(ctx_ff.exception))
+
+    def test_main_propagates_internal_fit_value_error_instead_of_refusing(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            out_path = td_path / "fit_bug_out.json"
+            err_chunks: list[str] = []
+
+            class _ErrSink:
+                def write(self, s: str) -> int:
+                    err_chunks.append(s)
+                    return len(s)
+
+            with mock.patch.object(CMP, "fit_l2_logistic", side_effect=ValueError("synthetic fit bug")):
+                with mock.patch.object(sys, "stderr", _ErrSink()):
+                    with self.assertRaisesRegex(ValueError, "synthetic fit bug"):
+                        CMP.main([
+                            "run",
+                            "--export",
+                            str(fx["export_dir"]),
+                            "--scheme",
+                            "lineage",
+                            "--seed",
+                            "42",
+                            "--out",
+                            str(out_path),
+                        ])
+
+            self.assertEqual("".join(err_chunks), "")
+            self.assertFalse(out_path.exists())
+
+    def test_cli_refuses_forged_huge_npy_wrong_shape_truncated_and_trailing_bytes(self):
+        script = SCRIPTS_DIR / "compare.py"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            arr = np.asarray(fx["foundation_doc"]["values"], dtype=np.float64)
+            n_rows, n_cols = arr.shape
+
+            def _craft_npy(header_text: str, payload: bytes) -> bytes:
+                hdr_raw = header_text.encode("latin1")
+                pad = (64 - ((10 + len(hdr_raw) + 1) % 64)) % 64
+                hdr_padded = hdr_raw + (b" " * pad) + b"\n"
+                return b"\x93NUMPY\x01\x00" + len(hdr_padded).to_bytes(2, "little") + hdr_padded + payload
+
+            def _save_npy(data: np.ndarray) -> bytes:
+                buf = io.BytesIO()
+                np.save(buf, data)
+                return buf.getvalue()
+
+            def _write_manifest(tag: str, raw_npy: bytes, *, extra_sample: bool = False) -> Path:
+                npy_name = f"cli_{tag}.npy"
+                (td_path / npy_name).write_bytes(raw_npy)
+                doc = copy.deepcopy(fx["foundation_doc"])
+                del doc["values"]
+                if extra_sample:
+                    doc["samples"].append(synthetic_sample_ids(1, seed=9922)[0])
+                doc["values_npy"] = npy_name
+                doc["values_sha256"] = hashlib.sha256(raw_npy).hexdigest()
+                mpath = td_path / f"manifest_{tag}.json"
+                mpath.write_text(json.dumps(doc), encoding="utf-8")
+                return mpath
+
+            valid_bytes = _save_npy(arr)
+            cli_npy_cases = (
+                (
+                    "forged_over_20gib",
+                    _write_manifest(
+                        "forged_over_20gib",
+                        _craft_npy(
+                            "{'descr': '<f4', 'fortran_order': False, 'shape': (100000, 60000), }",
+                            b"\x00" * 16,
+                        ),
+                    ),
+                ),
+                ("wrong_rows", _write_manifest("wrong_rows", _save_npy(np.zeros((n_rows + 1, n_cols), dtype=np.float64)))),
+                ("wrong_cols", _write_manifest("wrong_cols", _save_npy(np.zeros((n_rows, n_cols + 1), dtype=np.float64)))),
+                ("one_dimensional", _write_manifest("one_dimensional", _save_npy(np.zeros((n_rows * n_cols,), dtype=np.float64)))),
+                ("three_dimensional", _write_manifest("three_dimensional", _save_npy(np.zeros((n_rows, n_cols, 1), dtype=np.float64)))),
+                (
+                    "extra_sample_export_mismatch",
+                    _write_manifest(
+                        "extra_sample_export_mismatch",
+                        _save_npy(np.zeros((n_rows + 1, n_cols), dtype=np.float64)),
+                        extra_sample=True,
+                    ),
+                ),
+                ("truncated_payload", _write_manifest("truncated_payload", valid_bytes[:-16])),
+                ("extra_trailing_bytes", _write_manifest("extra_trailing_bytes", valid_bytes + (b"\x00" * 8))),
+                ("unsupported_version", _write_manifest("unsupported_version", b"\x93NUMPY\x04\x00" + b"\x00" * 16)),
+                ("corrupt_header", _write_manifest("corrupt_header", _craft_npy("{corrupt header", b"\x00" * 16))),
+            )
+
+            for tag, mpath in cli_npy_cases:
+                with self.subTest(cli_npy_case=tag):
+                    out_path = td_path / f"out_npy_{tag}.json"
+                    done = subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-B",
+                            str(script),
+                            "run",
+                            "--export",
+                            str(fx["export_dir"]),
+                            "--scheme",
+                            "lineage",
+                            "--seed",
+                            "42",
+                            "--foundation",
+                            str(mpath),
+                            "--out",
+                            str(out_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(done.returncode, 1, f"{tag}: stderr={done.stderr!r}")
+                    self.assertEqual(done.stdout, "")
+                    self.assertNotIn("Traceback", done.stderr)
+                    self.assertNotIn("MemoryError", done.stderr)
+                    self.assertTrue(
+                        done.stderr.startswith("compare.py: refused: "),
+                        f"{tag}: unexpected stderr={done.stderr!r}",
+                    )
+                    self.assertEqual(len(done.stderr.strip().splitlines()), 1)
+                    self.assertFalse(out_path.exists())
 
 
 if __name__ == "__main__":

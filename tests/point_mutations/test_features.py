@@ -17,6 +17,7 @@ from pathlib import Path
 from unittest import mock
 
 import numpy as np
+from numpy.lib import format as np_format
 
 from tests.point_mutations.common import (
     EA,
@@ -716,6 +717,205 @@ class FoundationScoreAdapterTests(unittest.TestCase):
             with self.assertRaises(FT.FeatureError) as ctx_ds:
                 FT.FoundationScoreAdapter(bad_ds, export_meta=fx["export_meta"])
             self.assertNotIn(sentinel, str(ctx_ds.exception))
+
+    def _craft_npy_bytes(
+        self,
+        header_text: str | bytes,
+        payload: bytes,
+        *,
+        version: tuple[int, int] = (1, 0),
+    ) -> bytes:
+        hdr_raw = header_text.encode("latin1") if isinstance(header_text, str) else header_text
+        if version == (1, 0):
+            prefix_len = 10
+            pad = (64 - ((prefix_len + len(hdr_raw) + 1) % 64)) % 64
+            hdr_padded = hdr_raw + (b" " * pad) + b"\n"
+            return b"\x93NUMPY\x01\x00" + len(hdr_padded).to_bytes(2, "little") + hdr_padded + payload
+        prefix_len = 12
+        pad = (64 - ((prefix_len + len(hdr_raw) + 1) % 64)) % 64
+        hdr_padded = hdr_raw + (b" " * pad) + b"\n"
+        return b"\x93NUMPY" + bytes(version) + len(hdr_padded).to_bytes(4, "little") + hdr_padded + payload
+
+    def _manifest_for_npy(
+        self,
+        base_doc: dict,
+        td_path: Path,
+        filename: str,
+        raw_bytes: bytes,
+    ) -> dict:
+        npy_path = td_path / filename
+        npy_path.write_bytes(raw_bytes)
+        manifest = copy.deepcopy(base_doc)
+        del manifest["values"]
+        manifest["values_npy"] = filename
+        manifest["values_sha256"] = hashlib.sha256(raw_bytes).hexdigest()
+        return manifest
+
+    def test_npy_forged_huge_header_refused_before_allocation_without_memory_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+
+            forged_cases = (
+                (
+                    "forged_float32_over_20gib",
+                    (1, 0),
+                    "{'descr': '<f4', 'fortran_order': False, 'shape': (100000, 60000), }",
+                    (100_000, 60_000),
+                ),
+                (
+                    "forged_float64_over_35gib",
+                    (2, 0),
+                    "{'descr': '<f8', 'fortran_order': False, 'shape': (100000, 50000), }",
+                    (100_000, 50_000),
+                ),
+            )
+            for label, ver, hdr_text, claimed_shape in forged_cases:
+                with self.subTest(case=label):
+                    raw_forged = self._craft_npy_bytes(hdr_text, b"\x00" * 16, version=ver)
+                    manifest = self._manifest_for_npy(fx["foundation_doc"], td_path, f"{label}.npy", raw_forged)
+                    with mock.patch.object(FT.np, "load", wraps=FT.np.load) as load_spy:
+                        with self.assertRaises(FT.FeatureError):
+                            FT.load_foundation_manifest(manifest, base_dir=td_path)
+                        self.assertEqual(load_spy.call_count, 0)
+                        with self.assertRaises(FT.FeatureError):
+                            FT.FoundationScoreAdapter(manifest, export_meta=fx["export_meta"], base_dir=td_path)
+                        self.assertEqual(load_spy.call_count, 0)
+
+                    # Even when expected_shape matches the forged header, payload byte count still refuses in O(1) memory.
+                    with self.assertRaisesRegex(FT.FeatureError, "payload size mismatch"):
+                        FT._validate_npy_header(raw_forged, expected_shape=claimed_shape)
+
+    def test_npy_wrong_shape_and_expected_sample_count_refused_before_np_load(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            n_rows = len(fx["samples"])
+            n_cols = len(fx["foundation_doc"]["feature_names"])
+
+            def _save_bytes(arr: np.ndarray) -> bytes:
+                buf = io.BytesIO()
+                np.save(buf, arr)
+                return buf.getvalue()
+
+            wrong_shape_cases = (
+                ("wrong_rows", _save_bytes(np.zeros((n_rows + 1, n_cols), dtype=np.float64))),
+                ("wrong_cols", _save_bytes(np.zeros((n_rows, n_cols + 1), dtype=np.float64))),
+                ("one_dimensional", _save_bytes(np.zeros((n_rows * n_cols,), dtype=np.float64))),
+                ("three_dimensional", _save_bytes(np.zeros((n_rows, n_cols, 1), dtype=np.float64))),
+                (
+                    "bool_shape",
+                    self._craft_npy_bytes(
+                        f"{{'descr': '<f8', 'fortran_order': False, 'shape': (True, {n_cols}), }}",
+                        b"\x00" * (n_cols * 8),
+                    ),
+                ),
+                (
+                    "negative_shape",
+                    self._craft_npy_bytes(
+                        f"{{'descr': '<f8', 'fortran_order': False, 'shape': (-{n_rows}, {n_cols}), }}",
+                        b"\x00" * 16,
+                    ),
+                ),
+            )
+            for label, raw_bytes in wrong_shape_cases:
+                with self.subTest(case=label):
+                    manifest = self._manifest_for_npy(fx["foundation_doc"], td_path, f"shape_{label}.npy", raw_bytes)
+                    with mock.patch.object(FT.np, "load", wraps=FT.np.load) as load_spy:
+                        with self.assertRaises(FT.FeatureError):
+                            FT.load_foundation_manifest(manifest, base_dir=td_path)
+                        self.assertEqual(load_spy.call_count, 0)
+
+            # Manifest with n_rows + 1 samples and matching (n_rows + 1, n_cols) .npy is refused before np.load
+            # when expected_n_samples / export_meta expects n_rows.
+            extra_id = synthetic_sample_ids(1, seed=9911)[0]
+            extra_doc = copy.deepcopy(fx["foundation_doc"])
+            extra_doc["samples"].append(extra_id)
+            extra_bytes = _save_bytes(np.zeros((n_rows + 1, n_cols), dtype=np.float64))
+            extra_manifest = self._manifest_for_npy(extra_doc, td_path, "extra_sample.npy", extra_bytes)
+            with mock.patch.object(FT.np, "load", wraps=FT.np.load) as load_spy:
+                with self.assertRaisesRegex(FT.FeatureError, "expected sample count"):
+                    FT.load_foundation_manifest(extra_manifest, base_dir=td_path, expected_n_samples=n_rows)
+                self.assertEqual(load_spy.call_count, 0)
+                with self.assertRaisesRegex(FT.FeatureError, "expected sample count"):
+                    FT.FoundationScoreAdapter(extra_manifest, export_meta=fx["export_meta"], base_dir=td_path)
+                self.assertEqual(load_spy.call_count, 0)
+
+    def test_npy_truncated_trailing_versions_and_corrupt_headers_validated_before_np_load(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            arr = np.asarray(fx["foundation_doc"]["values"], dtype=np.float64)
+            n_rows, n_cols = arr.shape
+
+            # Valid .npy format versions (1, 0), (2, 0), (3, 0) and Fortran-order arrays load cleanly.
+            for ver in ((1, 0), (2, 0), (3, 0)):
+                with self.subTest(valid_version=ver):
+                    buf = io.BytesIO()
+                    np_format.write_array(buf, arr, version=ver)
+                    manifest = self._manifest_for_npy(
+                        fx["foundation_doc"], td_path, f"valid_v_{ver[0]}_{ver[1]}.npy", buf.getvalue()
+                    )
+                    _, loaded, _ = FT.load_foundation_manifest(manifest, base_dir=td_path)
+                    np.testing.assert_array_equal(loaded, arr)
+
+            fortran_buf = io.BytesIO()
+            np.save(fortran_buf, np.asfortranarray(arr))
+            m_fortran = self._manifest_for_npy(fx["foundation_doc"], td_path, "valid_fortran.npy", fortran_buf.getvalue())
+            _, loaded_f, _ = FT.load_foundation_manifest(m_fortran, base_dir=td_path)
+            np.testing.assert_array_equal(loaded_f, arr)
+
+            # Truncated payload and extra trailing bytes on exact expected shape are refused before np.load.
+            valid_buf = io.BytesIO()
+            np.save(valid_buf, arr)
+            valid_bytes = valid_buf.getvalue()
+            truncated_bytes = valid_bytes[:-16]
+            trailing_bytes = valid_bytes + (b"\x00" * 8)
+
+            for label, bad_bytes in (("truncated_payload", truncated_bytes), ("extra_trailing_bytes", trailing_bytes)):
+                with self.subTest(payload_case=label):
+                    manifest = self._manifest_for_npy(fx["foundation_doc"], td_path, f"{label}.npy", bad_bytes)
+                    with mock.patch.object(FT.np, "load", wraps=FT.np.load) as load_spy:
+                        with self.assertRaisesRegex(FT.FeatureError, "payload size mismatch"):
+                            FT.load_foundation_manifest(manifest, base_dir=td_path)
+                        self.assertEqual(load_spy.call_count, 0)
+
+            # Unsupported format versions, corrupt headers, and non-numeric dtypes refuse before np.load without echoing raw bytes.
+            sentinel = "sentinel-raw-npy-header-token"
+            bad_header_cases = (
+                ("unsupported_version", b"\x93NUMPY\x04\x00" + b"\x00" * 16),
+                ("corrupt_syntax", self._craft_npy_bytes(f"{{{sentinel} bad syntax", b"\x00" * 16)),
+                ("non_utf8_ver_three", self._craft_npy_bytes(b"\xff\xfe\x00\x80", b"\x00" * 16, version=(3, 0))),
+                (
+                    "object_dtype",
+                    self._craft_npy_bytes(
+                        f"{{'descr': '|O', 'fortran_order': False, 'shape': ({n_rows}, {n_cols}), }}",
+                        b"\x00" * 16,
+                    ),
+                ),
+                (
+                    "complex_dtype",
+                    self._craft_npy_bytes(
+                        f"{{'descr': '<c16', 'fortran_order': False, 'shape': ({n_rows}, {n_cols}), }}",
+                        b"\x00" * (n_rows * n_cols * 16),
+                    ),
+                ),
+                (
+                    "unicode_dtype",
+                    self._craft_npy_bytes(
+                        f"{{'descr': '<U4', 'fortran_order': False, 'shape': ({n_rows}, {n_cols}), }}",
+                        b"\x00" * (n_rows * n_cols * 16),
+                    ),
+                ),
+            )
+            for label, bad_bytes in bad_header_cases:
+                with self.subTest(header_case=label):
+                    manifest = self._manifest_for_npy(fx["foundation_doc"], td_path, f"hdr_{label}.npy", bad_bytes)
+                    with mock.patch.object(FT.np, "load", wraps=FT.np.load) as load_spy:
+                        with self.assertRaises(FT.FeatureError) as ctx:
+                            FT.load_foundation_manifest(manifest, base_dir=td_path)
+                        self.assertEqual(load_spy.call_count, 0)
+                        self.assertNotIn(sentinel, str(ctx.exception))
 
 
 if __name__ == "__main__":

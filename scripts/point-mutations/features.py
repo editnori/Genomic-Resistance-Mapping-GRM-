@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Iterable, Sequence
 
 import numpy as np
+from numpy.lib import format as np_format
 
 
 def _load_exposure_audit():
@@ -469,14 +470,98 @@ class BurdenEncoder:
         return h.hexdigest()
 
 
+def _validate_npy_header(
+    npy_bytes: bytes,
+    expected_shape: tuple[int, int],
+    *,
+    expected_n_samples: int | None = None,
+) -> tuple[tuple[int, int], np.dtype, int]:
+    """Parse and validate a .npy header and payload byte size before array allocation."""
+    _need(npy_bytes.startswith(b"\x93NUMPY"), "values_npy is not a valid .npy file")
+    try:
+        with io.BytesIO(npy_bytes) as hdr_buf:
+            version = np_format.read_magic(hdr_buf)
+            if version == (1, 0):
+                shape, fortran_order, dtype = np_format.read_array_header_1_0(hdr_buf)
+            elif version == (2, 0):
+                shape, fortran_order, dtype = np_format.read_array_header_2_0(hdr_buf)
+            elif version == (3, 0):
+                shape, fortran_order, dtype = np_format._read_array_header(hdr_buf, version=(3, 0))
+            else:
+                raise FeatureError("values_npy uses an unsupported .npy format version")
+            header_end_pos = hdr_buf.tell()
+    except FeatureError:
+        raise
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        EOFError,
+        UnicodeDecodeError,
+        RecursionError,
+        SyntaxError,
+        OverflowError,
+        IndexError,
+        UserWarning,
+    ) as exc:
+        raise FeatureError(f"cannot parse values_npy header ({type(exc).__name__})") from exc
+    except Exception as exc:
+        if type(exc).__name__ == "TokenError":
+            raise FeatureError("cannot parse values_npy header (TokenError)") from exc
+        raise
+
+    _need(isinstance(fortran_order, bool), "values_npy header has invalid fortran_order flag")
+    _need(
+        isinstance(dtype, np.dtype)
+        and not dtype.hasobject
+        and dtype.names is None
+        and dtype.subdtype is None
+        and dtype.itemsize > 0
+        and (np.issubdtype(dtype, np.floating) or np.issubdtype(dtype, np.integer)),
+        "values_npy dtype must be numeric",
+    )
+    _need(
+        isinstance(shape, tuple)
+        and len(shape) == 2
+        and _is_strict_int(shape[0])
+        and _is_strict_int(shape[1])
+        and shape[0] >= 0
+        and shape[1] >= 0,
+        "values_npy must contain a single 2D numeric NumPy array",
+    )
+    if expected_n_samples is not None:
+        _need(
+            shape[0] == expected_n_samples,
+            f"values_npy row count does not match expected sample count ({expected_n_samples})",
+        )
+    _need(
+        shape == expected_shape,
+        f"values_npy shape does not match expected {expected_shape}",
+    )
+    remaining_bytes = len(npy_bytes) - header_end_pos
+    expected_payload_bytes = shape[0] * shape[1] * dtype.itemsize
+    _need(
+        remaining_bytes == expected_payload_bytes,
+        f"values_npy payload size mismatch: expected {expected_payload_bytes} bytes, got {remaining_bytes}",
+    )
+    return shape, dtype, header_end_pos
+
+
 def load_foundation_manifest(
     manifest_or_path: dict[str, Any] | str | Path,
     base_dir: str | Path | None = None,
+    *,
+    expected_n_samples: int | None = None,
 ) -> tuple[dict[str, Any], np.ndarray, dict[str, Any]]:
     """Load and validate a `grm-rep-foundation-v1` manifest and its exposure audit.
 
     Returns `(manifest_meta, raw_values_float64, validated_exposure_audit)`.
     """
+    if expected_n_samples is not None:
+        _need(
+            _is_strict_int(expected_n_samples) and expected_n_samples >= 1,
+            "expected_n_samples must be an integer >= 1",
+        )
     if isinstance(manifest_or_path, (str, Path)):
         mpath = Path(manifest_or_path)
         try:
@@ -539,14 +624,21 @@ def load_foundation_manifest(
                 else:
                     _need(isinstance(cell, (int, float)) and not isinstance(cell, bool),
                           f"foundation manifest values[{i}][{j}] must be numeric or null")
-                    converted.append(float(cell))
+                    try:
+                        converted.append(float(cell))
+                    except OverflowError as exc:
+                        raise FeatureError(f"foundation manifest values[{i}][{j}] overflows float64") from exc
             rows_float.append(converted)
         arr = np.asarray(rows_float, dtype=np.float64)
     else:
         npy_rel = manifest["values_npy"]
         _need(isinstance(npy_rel, str) and bool(npy_rel.strip()), "values_npy must be a non-empty relative path")
-        npy_path = (root / npy_rel).resolve()
-        _need(npy_path.is_file(), "values_npy file does not exist")
+        try:
+            npy_path = (root / npy_rel).resolve()
+            is_npy_file = npy_path.is_file()
+        except (OSError, ValueError) as exc:
+            raise FeatureError(f"cannot read values_npy ({type(exc).__name__})") from exc
+        _need(is_npy_file, "values_npy file does not exist")
         expected_sha = manifest.get("values_sha256")
         _need(
             isinstance(expected_sha, str) and bool(EA.SHA256_RE.fullmatch(expected_sha)),
@@ -558,7 +650,12 @@ def load_foundation_manifest(
             raise FeatureError(f"cannot read values_npy ({type(exc).__name__})") from exc
         actual_sha = hashlib.sha256(npy_bytes).hexdigest()
         _need(actual_sha == expected_sha, f"values_npy sha256 mismatch: expected {expected_sha}, got {actual_sha}")
-        _need(npy_bytes.startswith(b"\x93NUMPY"), "values_npy is not a valid .npy file")
+        expected_shape = (len(samples), len(feature_names))
+        _validate_npy_header(
+            npy_bytes,
+            expected_shape,
+            expected_n_samples=expected_n_samples,
+        )
         try:
             with io.BytesIO(npy_bytes) as npy_buf:
                 loaded = np.load(npy_buf, allow_pickle=False)
@@ -569,8 +666,8 @@ def load_foundation_manifest(
             np.issubdtype(loaded.dtype, np.floating) or np.issubdtype(loaded.dtype, np.integer),
             "values_npy dtype must be numeric",
         )
-        _need(loaded.ndim == 2 and loaded.shape == (len(samples), len(feature_names)),
-              f"values_npy shape {loaded.shape} != {(len(samples), len(feature_names))}")
+        _need(loaded.ndim == 2 and loaded.shape == expected_shape,
+              f"values_npy shape does not match expected {expected_shape}")
         arr = np.asarray(loaded, dtype=np.float64)
 
     _need(not bool(np.any(np.isinf(arr))), "foundation manifest values cannot contain +/-inf")
@@ -659,7 +756,24 @@ class FoundationScoreAdapter:
         pca_components: int | None = None,
         impute_missing: bool = False,
     ) -> None:
-        meta, raw, audit = load_foundation_manifest(manifest_or_path, base_dir=base_dir)
+        expected_n_samples: int | None = None
+        if isinstance(export_meta, dict) and isinstance(export_meta.get("samples"), list) and len(export_meta["samples"]) > 0:
+            expected_n_samples = len(export_meta["samples"])
+        elif isinstance(sample_order, (list, tuple)) and len(sample_order) > 0:
+            expected_n_samples = len(sample_order)
+        elif isinstance(fold_doc, dict) and fold_doc.get("format") == "grm-fold-file-v1":
+            try:
+                f_samples = fold_file_samples(fold_doc)
+            except FeatureError:
+                f_samples = []
+            if f_samples:
+                expected_n_samples = len(f_samples)
+
+        meta, raw, audit = load_foundation_manifest(
+            manifest_or_path,
+            base_dir=base_dir,
+            expected_n_samples=expected_n_samples,
+        )
         self.exposure_audit_: dict[str, Any] = audit
         self.claim_ceiling_: str = audit["effective_claim_ceiling"]
         self.manifest_meta_: dict[str, Any] = meta

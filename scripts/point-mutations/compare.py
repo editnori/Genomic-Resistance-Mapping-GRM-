@@ -170,7 +170,11 @@ def _is_strict_num(v: Any) -> bool:
 
 def _read_json_object(path: Path, label: str) -> tuple[dict[str, Any], bytes]:
     """Read a UTF-8 JSON object from `path`, refusing I/O, decode, parse, or top-type errors."""
-    _need(path.is_file(), f"missing {label}: {path}")
+    try:
+        is_file = path.is_file()
+    except (OSError, ValueError) as exc:
+        raise Refuse(f"cannot read {label} {path}: {type(exc).__name__}") from exc
+    _need(is_file, f"missing {label}: {path}")
     try:
         raw_bytes = path.read_bytes()
     except OSError as exc:
@@ -326,7 +330,11 @@ class ExportDataset:
             _validate_duplicates(m["duplicates"], self.n)
 
         mpath = self.path / "matrix.bin"
-        _need(mpath.is_file(), f"missing matrix.bin in {self.path}")
+        try:
+            is_file = mpath.is_file()
+        except (OSError, ValueError) as exc:
+            raise Refuse(f"cannot read matrix.bin in {self.path}: {type(exc).__name__}") from exc
+        _need(is_file, f"missing matrix.bin in {self.path}")
         try:
             mbytes = mpath.read_bytes()
         except OSError as exc:
@@ -1307,10 +1315,19 @@ def dump_report(report: dict[str, Any]) -> str:
 
 def write_atomic(path: str | Path, text: str) -> None:
     p = Path(path)
+    if not p.name:
+        raise OSError("output path has no filename")
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, p)
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------- CLI
@@ -1383,13 +1400,13 @@ def main(argv: list[str] | None = None) -> int:
             arms,
             fold_file=args.fold_file,
         )
-        write_atomic(args.out, dump_report(report))
+        try:
+            write_atomic(args.out, dump_report(report))
+        except OSError as exc:
+            raise Refuse(f"cannot write output ({type(exc).__name__})") from exc
     except (Refuse, EA.AuditError, FT.FeatureError) as exc:
         msg = " ".join(str(exc).splitlines())
         print(f"compare.py: refused: {msg}", file=sys.stderr)
-        return 1
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
-        print(f"compare.py: refused: input/output error ({type(exc).__name__})", file=sys.stderr)
         return 1
 
     print(f"compare.py: wrote {len(report['arms'])} arms on {report['dataset']} ({report['scheme']} s{report['seed']})")

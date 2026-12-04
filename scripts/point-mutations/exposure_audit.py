@@ -449,9 +449,6 @@ def main(argv: list[str] | None = None) -> int:
         msg = " ".join(str(exc).splitlines())
         print(f"exposure_audit.py: refused: {msg}", file=sys.stderr)
         return 1
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
-        print(f"exposure_audit.py: refused: input/output error ({type(exc).__name__})", file=sys.stderr)
-        return 1
     print(json.dumps(validated, sort_keys=True, indent=2))
     return 0
 
