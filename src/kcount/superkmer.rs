@@ -306,35 +306,7 @@ fn parse_spill_dir_pid(name: &str) -> Option<u32> {
 /// process's or other user's spill folders untouched.
 #[cfg(target_os = "linux")]
 fn cleanup_stale_spill_dirs_for_uid(parent: &Path, my_uid: u32) -> usize {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(entries) = fs::read_dir(parent) else {
-        return 0;
-    };
-    let my_pid = std::process::id();
-    let mut removed = 0usize;
-    for entry in entries.flatten() {
-        let Ok(name) = entry.file_name().into_string() else {
-            continue;
-        };
-        let Some(pid) = parse_spill_dir_pid(&name) else {
-            continue;
-        };
-        if pid == my_pid || !is_pid_dead(pid) {
-            continue;
-        }
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.uid() == my_uid
-            && meta.file_type().is_dir()
-            && !meta.file_type().is_symlink()
-            && fs::remove_dir_all(&path).is_ok()
-        {
-            removed += 1;
-        }
-    }
-    removed
+    cleanup_stale_spill_dirs_in_proc(parent, my_uid, Path::new("/proc"))
 }
 
 /// Removes stale `grm-kcount-<old_pid>-<nonce>` spill folders in `parent`
@@ -378,6 +350,43 @@ fn create_spill_dir(parent: &Path) -> Result<PathBuf> {
     bail!("could not allocate unique spill directory")
 }
 
+/// RAII cleanup guard for the transient `grm-kcount-<pid>-<nonce>` directory
+/// and file path used while creating an open-and-unlinked anonymous spill
+/// descriptor. Always unlinks the regular spill file (when present) and
+/// removes the empty directory via non-recursive `remove_dir` on drop,
+/// covering normal return, open errors, and panic unwinds without
+/// `remove_dir_all`.
+struct SpillDirGuard {
+    dir_path: PathBuf,
+    file_path: Option<PathBuf>,
+}
+
+impl SpillDirGuard {
+    fn new(dir_path: PathBuf, file_path: PathBuf) -> Self {
+        Self {
+            dir_path,
+            file_path: Some(file_path),
+        }
+    }
+}
+
+impl Drop for SpillDirGuard {
+    fn drop(&mut self) {
+        if let Some(ref fp) = self.file_path
+            && let Ok(meta) = fs::symlink_metadata(fp)
+            && meta.file_type().is_file()
+        {
+            let _ = fs::remove_file(fp);
+        }
+        if let Ok(meta) = fs::symlink_metadata(&self.dir_path)
+            && meta.file_type().is_dir()
+            && !meta.file_type().is_symlink()
+        {
+            let _ = fs::remove_dir(&self.dir_path);
+        }
+    }
+}
+
 /// Allocates a private (`0o700` dir / `0o600` file) temporary spill file
 /// inside `grm-kcount-<pid>-<nonce>`, then immediately unlinks the file and
 /// removes the empty directory while holding the open `File` descriptor.
@@ -390,24 +399,15 @@ fn create_anonymous_spill_file(base: Option<&Path>, label: &str) -> Result<File>
     let parent = base.map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let dir_path = create_spill_dir(&parent)?;
     let file_path = dir_path.join(format!("{label}.tmp"));
-    let open_res = OpenOptions::new()
+    let _guard = SpillDirGuard::new(dir_path, file_path.clone());
+    OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(&file_path);
-    match open_res {
-        Ok(file) => {
-            let _ = fs::remove_file(&file_path);
-            let _ = fs::remove_dir(&dir_path);
-            Ok(file)
-        }
-        Err(e) => {
-            let _ = fs::remove_dir_all(&dir_path);
-            Err(e).with_context(|| format!("create spill file {}", file_path.display()))
-        }
-    }
+        .open(&file_path)
+        .with_context(|| format!("create spill file {}", file_path.display()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1627,6 +1627,124 @@ pub fn finalize_u32_count(raw: u64, allow_saturation: bool) -> Result<(u32, bool
     }
 }
 
+/// Hard upper limit on `--sketch-size` (`0..=100_000`) to prevent unbounded
+/// sketch vector allocation and multi-gigabyte summary JSON payloads.
+pub const MAX_SKETCH_SIZE: usize = 100_000;
+
+/// Maximum simultaneous run readers merged in a single Stage 3 external-sort
+/// pass; buckets with more runs are compacted in multi-pass bounded merges.
+const MAX_STAGE3_MERGE_FANIN: usize = 32;
+
+/// Output chunk size used while streaming Stage 3 Golomb-Rice key and count
+/// payloads directly into `.ktab` and `.grk` writers.
+const STAGE3_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+const COUNT_MODE_ALL_ONE: u8 = 0;
+const COUNT_MODE_TIERED: u8 = 1;
+const COUNT_MODE_U16_ESC: u8 = 2;
+
+#[cfg(target_os = "linux")]
+fn is_known_spill_file_name(name: &str) -> bool {
+    let valid_ext = name.ends_with(".tmp") || name.ends_with(".skm");
+    valid_ext && name.len() > 4 && !name.starts_with('.')
+}
+
+/// Safely removes a single stale `grm-kcount-<old_pid>-<nonce>` directory
+/// owned by `my_uid` without calling recursive `remove_dir_all`.
+///
+/// Phase 1 inspects every direct child via `symlink_metadata` before deleting
+/// anything: if any child is a subdirectory, symlink, non-regular file,
+/// hard-linked file (`nlink != 1`), owned by another UID, or lacks a known
+/// spill extension (`.tmp` or `.skm`), this fails closed and leaves the entire
+/// directory untouched. Phase 2 unlinks only the verified `(dev, ino)` regular
+/// files and removes the empty directory via non-recursive `remove_dir`.
+#[cfg(target_os = "linux")]
+fn remove_stale_spill_dir_safe(dir: &Path, my_uid: u32) -> bool {
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if dir_meta.uid() != my_uid
+        || !dir_meta.file_type().is_dir()
+        || dir_meta.file_type().is_symlink()
+    {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut verified_files: Vec<(PathBuf, (u64, u64))> = Vec::new();
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            return false;
+        };
+        let Ok(name) = entry.file_name().into_string() else {
+            return false;
+        };
+        if !is_known_spill_file_name(&name) {
+            return false;
+        }
+        let child_path = entry.path();
+        let Ok(cm) = fs::symlink_metadata(&child_path) else {
+            return false;
+        };
+        if !cm.file_type().is_file() || cm.uid() != my_uid || cm.nlink() != 1 {
+            return false;
+        }
+        verified_files.push((child_path, (cm.dev(), cm.ino())));
+    }
+    for (child_path, expected_id) in verified_files {
+        match fs::symlink_metadata(&child_path) {
+            Ok(cm)
+                if cm.file_type().is_file()
+                    && cm.uid() == my_uid
+                    && (cm.dev(), cm.ino()) == expected_id =>
+            {
+                if let Err(e) = fs::remove_file(&child_path)
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return false,
+        }
+    }
+    fs::remove_dir(dir).is_ok()
+}
+
+/// Removes stale `grm-kcount-<old_pid>-<nonce>` spill folders in `parent`
+/// owned by `my_uid` whose `<old_pid>` is absent under `proc_root`, using
+/// two-phase non-recursive removal and leaving live, foreign, or unexpected
+/// directories untouched.
+#[cfg(target_os = "linux")]
+fn cleanup_stale_spill_dirs_in_proc(parent: &Path, my_uid: u32, proc_root: &Path) -> usize {
+    let Ok(entries) = fs::read_dir(parent) else {
+        return 0;
+    };
+    let my_pid = std::process::id();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Some(pid) = parse_spill_dir_pid(&name) else {
+            continue;
+        };
+        let dead = if proc_root == Path::new("/proc") {
+            is_pid_dead(pid)
+        } else {
+            is_pid_dead_in_proc(proc_root, pid)
+        };
+        if pid == my_pid || !dead {
+            continue;
+        }
+        if remove_stale_spill_dir_safe(&entry.path(), my_uid) {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 // ---------------------------------------------------------------------------
 // Stage 2: Worker-capped partition counting & packed anonymous shard pool
 // ---------------------------------------------------------------------------
@@ -2313,6 +2431,53 @@ fn create_rw_part(part: &Path) -> Result<File> {
         .with_context(|| format!("create {}", part.display()))
 }
 
+/// RAII cleanup guard for a `<target>.part` temporary file.
+///
+/// Captures the `(dev, ino)` identity of the freshly created regular `.part`
+/// file and removes it on drop unless disarmed after a successful atomic
+/// rename. On drop, re-checks `symlink_metadata` so a symlink or a live
+/// `.part` file replaced concurrently by another process is never unlinked.
+struct PartFileGuard {
+    part: PathBuf,
+    dev_ino: (u64, u64),
+    armed: bool,
+}
+
+impl PartFileGuard {
+    fn create_rw(part: PathBuf) -> Result<(File, Self)> {
+        let file = create_rw_part(&part)?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("inspect {}", part.display()))?;
+        let guard = Self {
+            part,
+            dev_ino: (meta.dev(), meta.ino()),
+            armed: true,
+        };
+        Ok((file, guard))
+    }
+
+    fn finish_into(mut self, target: &Path) -> Result<()> {
+        confine::replace_with(&self.part, target)?;
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for PartFileGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&self.part)
+            && meta.file_type().is_file()
+            && (meta.dev(), meta.ino()) == self.dev_ino
+        {
+            let _ = fs::remove_file(&self.part);
+        }
+    }
+}
+
 fn hash_file_excluding_slot(file: &File, slot_start: usize, slot_end: usize) -> Result<[u8; 32]> {
     let file_len = file.metadata()?.len();
     ensure!(
@@ -2347,15 +2512,14 @@ fn hash_file_excluding_slot(file: &File, slot_start: usize, slot_end: usize) -> 
 
 struct StreamingGrkWriter {
     target: PathBuf,
-    part: PathBuf,
     writer: Option<BufWriter<File>>,
+    part_guard: Option<PartFileGuard>,
     name: String,
     k: usize,
     modality: InputModality,
     offsets: [u64; BUCKETS + 1],
     bucket_counts: [u32; BUCKETS],
     cur_offset: u64,
-    finished: bool,
 }
 
 impl StreamingGrkWriter {
@@ -2369,7 +2533,7 @@ impl StreamingGrkWriter {
         }
         confine::regular_or_absent(path)?;
         let part = confine::suffixed(path, ".part");
-        let file = create_rw_part(&part)?;
+        let (file, part_guard) = PartFileGuard::create_rw(part)?;
         let mut writer = BufWriter::with_capacity(128 * 1024, file);
         let table_len = ((BUCKETS + 1) as u64)
             .checked_mul(8)
@@ -2382,29 +2546,36 @@ impl StreamingGrkWriter {
         writer.seek(SeekFrom::Start(data_start))?;
         Ok(Self {
             target: path.to_path_buf(),
-            part,
             writer: Some(writer),
+            part_guard: Some(part_guard),
             name: name.to_string(),
             k,
             modality,
             offsets: [0u64; BUCKETS + 1],
             bucket_counts: [0u32; BUCKETS],
             cur_offset: 0,
-            finished: false,
         })
     }
 
-    fn write_bucket(&mut self, bucket: usize, count: u32, key_payload: &[u8]) -> Result<()> {
+    fn begin_bucket(&mut self, bucket: usize, count: u32) {
         self.offsets[bucket] = self.cur_offset;
         self.bucket_counts[bucket] = count;
-        if !key_payload.is_empty() {
-            self.writer.as_mut().unwrap().write_all(key_payload)?;
+    }
+
+    fn write_key_chunk(&mut self, key_chunk: &[u8]) -> Result<()> {
+        if !key_chunk.is_empty() {
+            self.writer.as_mut().unwrap().write_all(key_chunk)?;
             self.cur_offset = self
                 .cur_offset
-                .checked_add(key_payload.len() as u64)
+                .checked_add(key_chunk.len() as u64)
                 .context("grk payload offset overflow")?;
         }
         Ok(())
+    }
+
+    fn write_bucket(&mut self, bucket: usize, count: u32, key_payload: &[u8]) -> Result<()> {
+        self.begin_bucket(bucket, count);
+        self.write_key_chunk(key_payload)
     }
 
     fn finish(mut self) -> Result<()> {
@@ -2446,26 +2617,25 @@ impl StreamingGrkWriter {
         w.flush()?;
         drop(self.writer.take());
 
-        confine::replace_with(&self.part, &self.target)?;
-        self.finished = true;
-        Ok(())
+        self.part_guard
+            .take()
+            .expect("grk part guard present")
+            .finish_into(&self.target)
     }
 }
 
 impl Drop for StreamingGrkWriter {
     fn drop(&mut self) {
         self.writer = None;
-        if !self.finished && confine::regular_or_absent(&self.part).unwrap_or(false) {
-            let _ = fs::remove_file(&self.part);
-        }
+        self.part_guard = None;
     }
 }
 
 struct StreamingKtabWriter {
     target: PathBuf,
-    part: PathBuf,
     writer: Option<BufWriter<File>>,
     counts_tmp_writer: Option<BufWriter<File>>,
+    part_guard: Option<PartFileGuard>,
     counts_mem_buf: Vec<u8>,
     name: String,
     k: usize,
@@ -2479,7 +2649,6 @@ struct StreamingKtabWriter {
     bucket_counts: [u32; BUCKETS],
     cur_key_offset: u64,
     cur_count_offset: u64,
-    finished: bool,
 }
 
 impl StreamingKtabWriter {
@@ -2504,7 +2673,7 @@ impl StreamingKtabWriter {
         }
         confine::regular_or_absent(path)?;
         let part = confine::suffixed(path, ".part");
-        let file = create_rw_part(&part)?;
+        let (file, part_guard) = PartFileGuard::create_rw(part)?;
         let mut writer = BufWriter::with_capacity(128 * 1024, file);
         let table_len = ((BUCKETS + 1) as u64)
             .checked_mul(16)
@@ -2529,9 +2698,9 @@ impl StreamingKtabWriter {
 
         Ok(Self {
             target: path.to_path_buf(),
-            part,
             writer: Some(writer),
             counts_tmp_writer,
+            part_guard: Some(part_guard),
             counts_mem_buf: Vec::new(),
             name: name.to_string(),
             k,
@@ -2545,8 +2714,41 @@ impl StreamingKtabWriter {
             bucket_counts: [0u32; BUCKETS],
             cur_key_offset: 0,
             cur_count_offset: 0,
-            finished: false,
         })
+    }
+
+    fn begin_bucket(&mut self, bucket: usize, count: u32) {
+        self.key_offsets[bucket] = self.cur_key_offset;
+        self.bucket_counts[bucket] = count;
+        if !self.presence_only {
+            self.count_offsets[bucket] = self.cur_count_offset;
+        }
+    }
+
+    fn write_key_chunk(&mut self, key_chunk: &[u8]) -> Result<()> {
+        if !key_chunk.is_empty() {
+            self.writer.as_mut().unwrap().write_all(key_chunk)?;
+            self.cur_key_offset = self
+                .cur_key_offset
+                .checked_add(key_chunk.len() as u64)
+                .context("ktab key offset overflow")?;
+        }
+        Ok(())
+    }
+
+    fn write_count_chunk(&mut self, count_chunk: &[u8]) -> Result<()> {
+        if !self.presence_only && !count_chunk.is_empty() {
+            if let Some(ref mut cw) = self.counts_tmp_writer {
+                cw.write_all(count_chunk)?;
+            } else {
+                self.counts_mem_buf.extend_from_slice(count_chunk);
+            }
+            self.cur_count_offset = self
+                .cur_count_offset
+                .checked_add(count_chunk.len() as u64)
+                .context("ktab count offset overflow")?;
+        }
+        Ok(())
     }
 
     fn write_bucket(
@@ -2556,30 +2758,9 @@ impl StreamingKtabWriter {
         key_payload: &[u8],
         count_payload: &[u8],
     ) -> Result<()> {
-        self.key_offsets[bucket] = self.cur_key_offset;
-        self.bucket_counts[bucket] = count;
-        if !key_payload.is_empty() {
-            self.writer.as_mut().unwrap().write_all(key_payload)?;
-            self.cur_key_offset = self
-                .cur_key_offset
-                .checked_add(key_payload.len() as u64)
-                .context("ktab key offset overflow")?;
-        }
-        if !self.presence_only {
-            self.count_offsets[bucket] = self.cur_count_offset;
-            if !count_payload.is_empty() {
-                if let Some(ref mut cw) = self.counts_tmp_writer {
-                    cw.write_all(count_payload)?;
-                } else {
-                    self.counts_mem_buf.extend_from_slice(count_payload);
-                }
-                self.cur_count_offset = self
-                    .cur_count_offset
-                    .checked_add(count_payload.len() as u64)
-                    .context("ktab count offset overflow")?;
-            }
-        }
-        Ok(())
+        self.begin_bucket(bucket, count);
+        self.write_key_chunk(key_payload)?;
+        self.write_count_chunk(count_payload)
     }
 
     fn finish(mut self) -> Result<()> {
@@ -2657,10 +2838,12 @@ impl StreamingKtabWriter {
         w.write_all(&digest)?;
         w.flush()?;
         drop(self.writer.take());
+        self.counts_tmp_writer = None;
 
-        confine::replace_with(&self.part, &self.target)?;
-        self.finished = true;
-        Ok(())
+        self.part_guard
+            .take()
+            .expect("ktab part guard present")
+            .finish_into(&self.target)
     }
 }
 
@@ -2668,10 +2851,902 @@ impl Drop for StreamingKtabWriter {
     fn drop(&mut self) {
         self.writer = None;
         self.counts_tmp_writer = None;
-        if !self.finished && confine::regular_or_absent(&self.part).unwrap_or(false) {
-            let _ = fs::remove_file(&self.part);
+        self.part_guard = None;
+    }
+}
+
+/// Working-memory budget for Stage 3 super-bucket loading, sorting, and
+/// streaming Golomb-Rice / count encoding.
+#[inline]
+fn stage3_memory_budget(budget_bytes: usize) -> usize {
+    #[cfg(test)]
+    if let Some(override_bytes) = STAGE3_BUDGET_OVERRIDE_HOOK.with(std::cell::Cell::get) {
+        return override_bytes.max(1024);
+    }
+    (budget_bytes / 3).max(256 * 1024)
+}
+
+#[inline]
+fn stage3_merge_fanin() -> usize {
+    #[cfg(test)]
+    if let Some(override_fanin) = STAGE3_FANIN_OVERRIDE_HOOK.with(std::cell::Cell::get) {
+        return override_fanin.max(2);
+    }
+    MAX_STAGE3_MERGE_FANIN
+}
+
+/// Conservative working-memory estimate for loading a full super-bucket (4
+/// output buckets) plus encoding scratch buffers in RAM at once.
+#[inline]
+fn est_stage3_superbucket_mem_bytes<K: KmerKey>(sb_entries: u64) -> u64 {
+    let per_entry = (std::mem::size_of::<(K, u32)>() + std::mem::size_of::<K>() + 8) as u64;
+    sb_entries.saturating_mul(per_entry)
+}
+
+/// Computes Stage 3 sort-task concurrency, respecting both `max_workers`
+/// (from `RAYON_NUM_THREADS` and `--max-memory-mb`) and the Stage 3 working
+/// memory budget so Stage 3 never oversubscribes Rayon's global thread pool.
+#[inline]
+fn stage3_sort_workers(
+    max_workers: usize,
+    stage3_budget_bytes: usize,
+    n_non_empty_buckets: usize,
+    total_entries: usize,
+) -> usize {
+    if max_workers <= 1 || n_non_empty_buckets <= 1 || total_entries < 4096 {
+        return 1;
+    }
+    let mem_workers = (stage3_budget_bytes / (8 * 1024 * 1024)).max(1);
+    max_workers.min(mem_workers).min(n_non_empty_buckets)
+}
+
+fn sort_sub_buckets_with_cap<K: KmerKey, F>(
+    sub_buckets: &mut [Vec<(K, u32)>],
+    worker_cap: usize,
+    sort_fn: F,
+) where
+    F: Fn(&mut Vec<(K, u32)>) + Sync,
+{
+    let w = worker_cap.min(sub_buckets.len());
+    if w <= 1 {
+        for entries in sub_buckets {
+            sort_fn(entries);
+        }
+        return;
+    }
+    let slots: Vec<Mutex<Vec<(K, u32)>>> = sub_buckets
+        .iter_mut()
+        .map(|v| Mutex::new(std::mem::take(v)))
+        .collect();
+    let next_idx = AtomicUsize::new(0);
+    (0..w).into_par_iter().for_each(|_| {
+        loop {
+            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+            if idx >= slots.len() {
+                break;
+            }
+            let mut guard = slots[idx]
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            sort_fn(&mut guard);
+        }
+    });
+    for (dst, slot) in sub_buckets.iter_mut().zip(slots) {
+        *dst = slot
+            .into_inner()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+}
+
+fn sort_sub_buckets_bounded<K: KmerKey>(
+    sub_buckets: &mut [Vec<(K, u32)>],
+    max_workers: usize,
+    stage3_budget_bytes: usize,
+) {
+    let n_non_empty = sub_buckets.iter().filter(|v| v.len() > 1).count();
+    let total_entries: usize = sub_buckets.iter().map(Vec::len).sum();
+    let w = stage3_sort_workers(max_workers, stage3_budget_bytes, n_non_empty, total_entries);
+    sort_sub_buckets_with_cap(sub_buckets, w, |entries| {
+        entries.sort_unstable_by_key(|&(key, _)| key);
+    });
+}
+
+/// Streams `(rel_bucket, key, count)` entries from all packed chunks belonging
+/// to super-bucket `sb`, validating chunk alignment, 64 KiB carry-over across
+/// refills, and bucket membership within `sb`.
+fn stream_shard_superbucket<K: KmerKey, F>(
+    shard_file: &File,
+    chunks: &[(u64, u64)],
+    k: usize,
+    sb: usize,
+    shard_read_buf: &mut [u8],
+    mut on_entry: F,
+) -> Result<()>
+where
+    F: FnMut(usize, K, u32) -> Result<()>,
+{
+    let entry_bytes = K::WIDTH_BYTES + 4;
+    let base_bucket = sb * BUCKETS_PER_SUPER;
+    for &(chunk_off, chunk_len) in chunks {
+        ensure!(
+            chunk_len.is_multiple_of(entry_bytes as u64),
+            "truncated output shard chunk in super-bucket {sb}"
+        );
+        let mut pos = chunk_off;
+        let end = chunk_off
+            .checked_add(chunk_len)
+            .context("output shard chunk offset overflow")?;
+        let mut carry = [0u8; 20];
+        let mut carry_len = 0usize;
+        while pos < end {
+            let take = (end - pos).min(shard_read_buf.len() as u64) as usize;
+            shard_file
+                .read_exact_at(&mut shard_read_buf[..take], pos)
+                .with_context(|| format!("read output shard super-bucket {sb}"))?;
+            pos += take as u64;
+            let mut slice = &shard_read_buf[..take];
+            if carry_len > 0 {
+                let need = entry_bytes - carry_len;
+                let fill = need.min(slice.len());
+                carry[carry_len..carry_len + fill].copy_from_slice(&slice[..fill]);
+                carry_len += fill;
+                slice = &slice[fill..];
+                if carry_len == entry_bytes {
+                    let key = decode_le_key::<K>(&carry[..K::WIDTH_BYTES]);
+                    let count =
+                        u32::from_le_bytes(carry[K::WIDTH_BYTES..entry_bytes].try_into().unwrap());
+                    let bucket = key.bucket_of(k, BUCKET_BITS);
+                    let rel = bucket
+                        .checked_sub(base_bucket)
+                        .filter(|&r| r < BUCKETS_PER_SUPER)
+                        .with_context(|| {
+                            format!(
+                                "corrupt output shard entry: bucket {bucket} outside super-bucket {sb}"
+                            )
+                        })?;
+                    on_entry(rel, key, count)?;
+                    carry_len = 0;
+                }
+            }
+            let full_len = (slice.len() / entry_bytes) * entry_bytes;
+            let mut off = 0usize;
+            while off < full_len {
+                let rec = &slice[off..off + entry_bytes];
+                let key = decode_le_key::<K>(&rec[..K::WIDTH_BYTES]);
+                let count =
+                    u32::from_le_bytes(rec[K::WIDTH_BYTES..entry_bytes].try_into().unwrap());
+                let bucket = key.bucket_of(k, BUCKET_BITS);
+                let rel = bucket
+                    .checked_sub(base_bucket)
+                    .filter(|&r| r < BUCKETS_PER_SUPER)
+                    .with_context(|| {
+                        format!(
+                            "corrupt output shard entry: bucket {bucket} outside super-bucket {sb}"
+                        )
+                    })?;
+                on_entry(rel, key, count)?;
+                off += entry_bytes;
+            }
+            let rem = &slice[full_len..];
+            if !rem.is_empty() {
+                carry[..rem.len()].copy_from_slice(rem);
+                carry_len = rem.len();
+            }
+        }
+        ensure!(
+            carry_len == 0,
+            "truncated output shard chunk in super-bucket {sb}"
+        );
+    }
+    Ok(())
+}
+
+struct Stage3OutputState {
+    primary_ktab: Option<StreamingKtabWriter>,
+    primary_grk: Option<StreamingGrkWriter>,
+    sidecar_grk: Option<StreamingGrkWriter>,
+    fnv: Fnv,
+    keys_sha: Sha256Context,
+    counts_sha: Sha256Context,
+    sketch_hex: Vec<String>,
+    sketch_size: usize,
+    presence_only: bool,
+}
+
+impl Stage3OutputState {
+    #[inline]
+    fn record_hash_and_sketch<K: KmerKey>(&mut self, key: K, count: u32) {
+        key.with_le_bytes(|kb| {
+            self.fnv.bytes(kb);
+            self.keys_sha.update(kb);
+            self.counts_sha.update(kb);
+        });
+        self.counts_sha.update(&count.to_le_bytes());
+        if self.sketch_hex.len() < self.sketch_size {
+            self.sketch_hex.push(key.to_hex());
         }
     }
+
+    fn begin_bucket(&mut self, bucket: usize, count: u32) {
+        if let Some(ref mut kw) = self.primary_ktab {
+            kw.begin_bucket(bucket, count);
+        }
+        if let Some(ref mut gw) = self.primary_grk {
+            gw.begin_bucket(bucket, count);
+        }
+        if let Some(ref mut sg) = self.sidecar_grk {
+            sg.begin_bucket(bucket, count);
+        }
+    }
+
+    fn write_key_chunk(&mut self, chunk: &[u8]) -> Result<()> {
+        if let Some(ref mut kw) = self.primary_ktab {
+            kw.write_key_chunk(chunk)?;
+        }
+        if let Some(ref mut gw) = self.primary_grk {
+            gw.write_key_chunk(chunk)?;
+        }
+        if let Some(ref mut sg) = self.sidecar_grk {
+            sg.write_key_chunk(chunk)?;
+        }
+        Ok(())
+    }
+
+    fn write_count_chunk(&mut self, chunk: &[u8]) -> Result<()> {
+        if let Some(ref mut kw) = self.primary_ktab {
+            kw.write_count_chunk(chunk)?;
+        }
+        Ok(())
+    }
+
+    fn write_bucket(
+        &mut self,
+        bucket: usize,
+        count: u32,
+        key_payload: &[u8],
+        count_payload: &[u8],
+    ) -> Result<()> {
+        if let Some(ref mut kw) = self.primary_ktab {
+            kw.write_bucket(bucket, count, key_payload, count_payload)?;
+        }
+        if let Some(ref mut gw) = self.primary_grk {
+            gw.write_bucket(bucket, count, key_payload)?;
+        }
+        if let Some(ref mut sg) = self.sidecar_grk {
+            sg.write_bucket(bucket, count, key_payload)?;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<(Fnv, Sha256Context, Sha256Context, Vec<String>)> {
+        if let Some(kw) = self.primary_ktab {
+            kw.finish()?;
+        }
+        if let Some(gw) = self.primary_grk {
+            gw.finish()?;
+        }
+        if let Some(sg) = self.sidecar_grk {
+            sg.finish()?;
+        }
+        Ok((self.fnv, self.keys_sha, self.counts_sha, self.sketch_hex))
+    }
+}
+
+/// Metadata for one sorted `(K, u32)` run packed into a Stage 3 anonymous
+/// external-sort file.
+#[derive(Clone, Copy, Debug)]
+struct Stage3RunMeta<K: KmerKey> {
+    offset: u64,
+    len_bytes: u64,
+    n_entries: u64,
+    last_key: K,
+}
+
+#[inline]
+fn stage3_run_read_buf_cap<K: KmerKey>(stage3_mem_budget: usize, n_runs: usize) -> usize {
+    let entry_bytes = K::WIDTH_BYTES + 4;
+    let raw = (stage3_mem_budget / (4 * n_runs.max(1))).clamp(entry_bytes * 16, 32 * 1024);
+    (raw / entry_bytes).max(1) * entry_bytes
+}
+
+struct Stage3RunReader<K: KmerKey> {
+    pos: u64,
+    end: u64,
+    buf: Vec<u8>,
+    buf_pos: usize,
+    buf_len: usize,
+    buf_cap: usize,
+    _marker: std::marker::PhantomData<K>,
+}
+
+impl<K: KmerKey> Stage3RunReader<K> {
+    fn new(offset: u64, len_bytes: u64, buf_cap: usize) -> Result<Self> {
+        let end = offset
+            .checked_add(len_bytes)
+            .context("Stage 3 sorted run offset overflow")?;
+        Ok(Self {
+            pos: offset,
+            end,
+            buf: Vec::new(),
+            buf_pos: 0,
+            buf_len: 0,
+            buf_cap,
+            _marker: std::marker::PhantomData,
+        })
+    }
+
+    fn next_entry(&mut self, file: &File) -> Result<Option<(K, u32)>> {
+        let entry_bytes = K::WIDTH_BYTES + 4;
+        if self.buf_pos == self.buf_len {
+            if self.pos >= self.end {
+                self.buf.clear();
+                self.buf.shrink_to_fit();
+                return Ok(None);
+            }
+            let rem = self.end - self.pos;
+            let take = rem.min(self.buf_cap as u64) as usize;
+            ensure!(
+                take >= entry_bytes && take.is_multiple_of(entry_bytes),
+                "truncated Stage 3 sorted run"
+            );
+            if self.buf.len() < take {
+                self.buf.resize(take, 0);
+            }
+            file.read_exact_at(&mut self.buf[..take], self.pos)
+                .context("read Stage 3 sorted run")?;
+            self.pos += take as u64;
+            self.buf_pos = 0;
+            self.buf_len = take;
+        }
+        let rec = &self.buf[self.buf_pos..self.buf_pos + entry_bytes];
+        self.buf_pos += entry_bytes;
+        let key = decode_le_key::<K>(&rec[..K::WIDTH_BYTES]);
+        let count = u32::from_le_bytes(rec[K::WIDTH_BYTES..entry_bytes].try_into().unwrap());
+        Ok(Some((key, count)))
+    }
+}
+
+fn merge_stage3_runs<K: KmerKey, F>(
+    readers: &mut [Stage3RunReader<K>],
+    runs_file: &File,
+    mut on_entry: F,
+) -> Result<()>
+where
+    F: FnMut(K, u32) -> Result<()>,
+{
+    let mut heap: BinaryHeap<Reverse<(K, usize, u32)>> = BinaryHeap::with_capacity(readers.len());
+    for (r_idx, reader) in readers.iter_mut().enumerate() {
+        if let Some((key, count)) = reader.next_entry(runs_file)? {
+            heap.push(Reverse((key, r_idx, count)));
+        }
+    }
+    while let Some(Reverse((key, r_idx, count))) = heap.pop() {
+        on_entry(key, count)?;
+        if let Some((nk, nc)) = readers[r_idx].next_entry(runs_file)? {
+            heap.push(Reverse((nk, r_idx, nc)));
+        }
+    }
+    Ok(())
+}
+
+/// Compacts Stage 3 sorted runs for a single output bucket in multi-pass
+/// bounded-fan-in merges whenever `runs.len() > max_fanin`, releasing each
+/// prior anonymous merge file as soon as the next pass completes.
+fn compact_stage3_runs_if_needed<K: KmerKey>(
+    bucket: usize,
+    mut active_runs: Vec<Stage3RunMeta<K>>,
+    initial_runs_file: &File,
+    tmp_base: Option<&Path>,
+    stage3_mem_budget: usize,
+    max_fanin: usize,
+) -> Result<(Vec<Stage3RunMeta<K>>, Option<File>)> {
+    let entry_bytes = (K::WIDTH_BYTES + 4) as u64;
+    let fanin = max_fanin.max(2);
+    let mut owned_file: Option<File> = None;
+
+    while active_runs.len() > fanin {
+        let src_file: &File = owned_file.as_ref().unwrap_or(initial_runs_file);
+        let next_file = create_anonymous_spill_file(tmp_base, "stage3_merge")?;
+        let mut w = BufWriter::with_capacity(64 * 1024, next_file);
+        let mut next_pos = 0u64;
+        let mut next_runs = Vec::with_capacity(active_runs.len().div_ceil(fanin));
+
+        for group in active_runs.chunks(fanin) {
+            let buf_cap = stage3_run_read_buf_cap::<K>(stage3_mem_budget, group.len());
+            let mut readers: Vec<Stage3RunReader<K>> = group
+                .iter()
+                .map(|m| Stage3RunReader::new(m.offset, m.len_bytes, buf_cap))
+                .collect::<Result<Vec<_>>>()?;
+            let start_off = next_pos;
+            let mut merged_count = 0u64;
+            let mut last_key = K::from_u128(0);
+            let mut prev_key: Option<K> = None;
+            merge_stage3_runs(&mut readers, src_file, |key, count| {
+                if let Some(pk) = prev_key {
+                    ensure!(
+                        pk < key,
+                        "Stage 3 bucket {bucket} has duplicate or out-of-order key during run merge"
+                    );
+                }
+                prev_key = Some(key);
+                last_key = key;
+                key.with_le_bytes(|kb| w.write_all(kb))?;
+                w.write_all(&count.to_le_bytes())?;
+                merged_count += 1;
+                Ok(())
+            })?;
+            let byte_len = merged_count
+                .checked_mul(entry_bytes)
+                .context("Stage 3 merged run byte length overflow")?;
+            next_pos = next_pos
+                .checked_add(byte_len)
+                .context("Stage 3 merged run offset overflow")?;
+            if merged_count > 0 {
+                next_runs.push(Stage3RunMeta {
+                    offset: start_off,
+                    len_bytes: byte_len,
+                    n_entries: merged_count,
+                    last_key,
+                });
+            }
+        }
+        w.flush()?;
+        owned_file = Some(w.into_inner().map_err(|e| e.into_error())?);
+        active_runs = next_runs;
+    }
+
+    Ok((active_runs, owned_file))
+}
+
+/// LSB-first 128-bit accumulator matching `format::BitWriter` bit for bit
+/// while flushing encoded chunks in bounded memory.
+struct StreamingBitWriter {
+    acc: u128,
+    bits: u32,
+}
+
+impl StreamingBitWriter {
+    fn new() -> Self {
+        Self { acc: 0, bits: 0 }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64, n: u32, out: &mut Vec<u8>) {
+        if n == 0 {
+            return;
+        }
+        debug_assert!(n <= 64);
+        let masked = if n == 64 { v } else { v & ((1u64 << n) - 1) };
+        self.acc |= (masked as u128) << self.bits;
+        self.bits += n;
+        if self.bits >= 64 {
+            out.extend_from_slice(&(self.acc as u64).to_le_bytes());
+            self.acc >>= 64;
+            self.bits -= 64;
+        }
+    }
+
+    #[inline]
+    fn write_u128(&mut self, v: u128, n: u32, out: &mut Vec<u8>) {
+        if n <= 64 {
+            self.write_u64(v as u64, n, out);
+        } else {
+            self.write_u64(v as u64, 64, out);
+            self.write_u64((v >> 64) as u64, n - 64, out);
+        }
+    }
+
+    #[inline]
+    fn write_unary_streaming<F>(
+        &mut self,
+        mut q: u64,
+        out: &mut Vec<u8>,
+        mut flush: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&mut Vec<u8>) -> Result<()>,
+    {
+        while q >= 64 {
+            self.write_u64(u64::MAX, 64, out);
+            q -= 64;
+            if out.len() >= STAGE3_STREAM_CHUNK_BYTES {
+                flush(out)?;
+            }
+        }
+        if q > 0 {
+            self.write_u64((1u64 << q) - 1, q as u32, out);
+        }
+        self.write_u64(0, 1, out);
+        Ok(())
+    }
+
+    fn finish(mut self, out: &mut Vec<u8>) {
+        while self.bits > 0 {
+            out.push(self.acc as u8);
+            self.acc >>= 8;
+            self.bits = self.bits.saturating_sub(8);
+        }
+    }
+}
+
+/// Finalizes one output bucket directly from its sorted on-disk runs via a
+/// two-pass k-way merge: Pass 1 selects exact Golomb-Rice parameter `best_r`,
+/// exact count encoding mode, and updates digests/sketch; Pass 2 streams
+/// Golomb-Rice key and count bytes in 64 KiB chunks directly into the output
+/// writers with bit-for-bit parity against `format::encode_bucket_keys` and
+/// `format::encode_bucket_counts`.
+#[allow(clippy::too_many_arguments)]
+fn encode_stage3_bucket_streaming<K: KmerKey>(
+    bucket: usize,
+    k: usize,
+    runs: Vec<Stage3RunMeta<K>>,
+    initial_runs_file: &File,
+    tmp_base: Option<&Path>,
+    stage3_mem_budget: usize,
+    max_fanin: usize,
+    out_state: &mut Stage3OutputState,
+    key_chunk_buf: &mut Vec<u8>,
+    count_chunk_buf: &mut Vec<u8>,
+) -> Result<()> {
+    if runs.is_empty() {
+        return out_state.write_bucket(bucket, 0, &[], &[]);
+    }
+
+    let (active_runs, owned_file) = compact_stage3_runs_if_needed(
+        bucket,
+        runs,
+        initial_runs_file,
+        tmp_base,
+        stage3_mem_budget,
+        max_fanin,
+    )?;
+    let runs_file: &File = owned_file.as_ref().unwrap_or(initial_runs_file);
+
+    let total_n_u64 = active_runs
+        .iter()
+        .try_fold(0u64, |acc, r| acc.checked_add(r.n_entries))
+        .context("Stage 3 bucket entry count overflow")?;
+    if total_n_u64 == 0 {
+        return out_state.write_bucket(bucket, 0, &[], &[]);
+    }
+    let b_count = u32::try_from(total_n_u64).context("bucket count exceeds u32")?;
+    let last_key_u128 = active_runs
+        .iter()
+        .map(|r| r.last_key.to_u128())
+        .max()
+        .unwrap();
+
+    let low_bits = 2 * k as u32 - BUCKET_BITS;
+    let floor = K::bucket_floor(bucket, k, BUCKET_BITS).to_u128();
+    let n = b_count as usize;
+    ensure!(
+        last_key_u128 >= floor,
+        "Stage 3 bucket {bucket} key below bucket floor"
+    );
+    let span = (last_key_u128 - floor).saturating_sub((n - 1) as u128);
+    let mean_ln2 = (span as f64 / n as f64) * std::f64::consts::LN_2;
+    let base_r = if mean_ln2 < 1.0 {
+        0u32
+    } else {
+        (mean_ln2.log2().round() as u32).min(low_bits)
+    };
+    let r_lo = base_r.saturating_sub(1);
+    let r_hi = (base_r + 1).min(low_bits);
+    let mut q_sums = [0u128; 3];
+
+    let buf_cap = stage3_run_read_buf_cap::<K>(stage3_mem_budget, active_runs.len());
+    let mut pass1_readers: Vec<Stage3RunReader<K>> = active_runs
+        .iter()
+        .map(|m| Stage3RunReader::new(m.offset, m.len_bytes, buf_cap))
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut prev_key: Option<K> = None;
+    let mut prev_u128 = floor;
+    let mut seen = 0u64;
+    let mut all_ones = true;
+    let mut tiered_bytes = 0u64;
+    let mut u16_bytes = 0u64;
+
+    merge_stage3_runs(&mut pass1_readers, runs_file, |key, count| {
+        if let Some(pk) = prev_key {
+            ensure!(
+                pk < key,
+                "Stage 3 bucket {bucket} has duplicate or out-of-order key"
+            );
+        }
+        let v = key.to_u128();
+        ensure!(v >= floor, "Stage 3 bucket {bucket} key below bucket floor");
+        let gap = if seen == 0 {
+            v - prev_u128
+        } else {
+            v - prev_u128 - 1
+        };
+        prev_key = Some(key);
+        prev_u128 = v;
+        seen += 1;
+
+        for (ci, r) in (r_lo..=r_hi).enumerate() {
+            q_sums[ci] = q_sums[ci].saturating_add(gap >> r);
+        }
+        out_state.record_hash_and_sketch(key, count);
+
+        if count != 1 {
+            all_ones = false;
+        }
+        tiered_bytes += if count < 254 {
+            1
+        } else if count < 65_535 {
+            3
+        } else {
+            5
+        };
+        u16_bytes += if count < 65_535 { 2 } else { 6 };
+        Ok(())
+    })?;
+    drop(pass1_readers);
+    ensure!(
+        seen == total_n_u64,
+        "Stage 3 bucket {bucket} count mismatch ({seen} != {total_n_u64})"
+    );
+
+    let mut best_r = base_r;
+    let mut best_bits = u128::MAX;
+    for (ci, r) in (r_lo..=r_hi).enumerate() {
+        let cost = (n as u128) * ((r + 1) as u128) + q_sums[ci];
+        if cost < best_bits {
+            best_bits = cost;
+            best_r = r;
+        }
+    }
+    let count_mode = if all_ones {
+        COUNT_MODE_ALL_ONE
+    } else if tiered_bytes <= u16_bytes {
+        COUNT_MODE_TIERED
+    } else {
+        COUNT_MODE_U16_ESC
+    };
+
+    let write_counts = !out_state.presence_only && out_state.primary_ktab.is_some();
+    out_state.begin_bucket(bucket, b_count);
+
+    key_chunk_buf.clear();
+    key_chunk_buf.push(best_r as u8);
+    count_chunk_buf.clear();
+    if write_counts {
+        count_chunk_buf.push(count_mode);
+    }
+
+    let rem_mask = if best_r == 128 {
+        u128::MAX
+    } else {
+        (1u128 << best_r) - 1
+    };
+    let mut bit_writer = StreamingBitWriter::new();
+    let mut prev_u128 = floor;
+    let mut idx = 0u64;
+
+    let mut pass2_readers: Vec<Stage3RunReader<K>> = active_runs
+        .iter()
+        .map(|m| Stage3RunReader::new(m.offset, m.len_bytes, buf_cap))
+        .collect::<Result<Vec<_>>>()?;
+
+    merge_stage3_runs(&mut pass2_readers, runs_file, |key, count| {
+        let v = key.to_u128();
+        let gap = if idx == 0 {
+            v - prev_u128
+        } else {
+            v - prev_u128 - 1
+        };
+        prev_u128 = v;
+        idx += 1;
+
+        let q = u64::try_from(gap >> best_r).context("Golomb-Rice quotient exceeds u64")?;
+        bit_writer.write_unary_streaming(q, key_chunk_buf, |buf| {
+            out_state.write_key_chunk(buf)?;
+            buf.clear();
+            Ok(())
+        })?;
+        bit_writer.write_u128(gap & rem_mask, best_r, key_chunk_buf);
+        if key_chunk_buf.len() >= STAGE3_STREAM_CHUNK_BYTES {
+            out_state.write_key_chunk(key_chunk_buf)?;
+            key_chunk_buf.clear();
+        }
+
+        if write_counts {
+            match count_mode {
+                COUNT_MODE_ALL_ONE => {}
+                COUNT_MODE_TIERED => {
+                    if count < 254 {
+                        count_chunk_buf.push(count as u8);
+                    } else if count < 65_535 {
+                        count_chunk_buf.push(254);
+                        count_chunk_buf.extend_from_slice(&(count as u16).to_le_bytes());
+                    } else {
+                        count_chunk_buf.push(255);
+                        count_chunk_buf.extend_from_slice(&count.to_le_bytes());
+                    }
+                }
+                _ => {
+                    if count < 65_535 {
+                        count_chunk_buf.extend_from_slice(&(count as u16).to_le_bytes());
+                    } else {
+                        count_chunk_buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
+                        count_chunk_buf.extend_from_slice(&count.to_le_bytes());
+                    }
+                }
+            }
+            if count_chunk_buf.len() >= STAGE3_STREAM_CHUNK_BYTES {
+                out_state.write_count_chunk(count_chunk_buf)?;
+                count_chunk_buf.clear();
+            }
+        }
+        Ok(())
+    })?;
+    drop(pass2_readers);
+
+    bit_writer.finish(key_chunk_buf);
+    if !key_chunk_buf.is_empty() {
+        out_state.write_key_chunk(key_chunk_buf)?;
+        key_chunk_buf.clear();
+    }
+    if write_counts && !count_chunk_buf.is_empty() {
+        out_state.write_count_chunk(count_chunk_buf)?;
+        count_chunk_buf.clear();
+    }
+    if key_chunk_buf.capacity() > 2 * STAGE3_STREAM_CHUNK_BYTES {
+        *key_chunk_buf = Vec::new();
+    }
+    if count_chunk_buf.capacity() > 2 * STAGE3_STREAM_CHUNK_BYTES {
+        *count_chunk_buf = Vec::new();
+    }
+    drop(owned_file);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_stage3_run_bufs<K: KmerKey>(
+    run_bufs: &mut [Vec<(K, u32)>; BUCKETS_PER_SUPER],
+    bucket_runs: &mut [Vec<Stage3RunMeta<K>>; BUCKETS_PER_SUPER],
+    runs_writer: &mut Option<BufWriter<File>>,
+    runs_file_pos: &mut u64,
+    tmp_base: Option<&Path>,
+    max_workers: usize,
+    stage3_mem_budget: usize,
+    chunk_entry_cap: usize,
+) -> Result<()> {
+    sort_sub_buckets_bounded(run_bufs, max_workers, stage3_mem_budget);
+    let entry_bytes = (K::WIDTH_BYTES + 4) as u64;
+    for (run_buf, runs) in run_bufs.iter_mut().zip(bucket_runs.iter_mut()) {
+        if run_buf.is_empty() {
+            continue;
+        }
+        if runs_writer.is_none() {
+            let f = create_anonymous_spill_file(tmp_base, "stage3_runs")?;
+            *runs_writer = Some(BufWriter::with_capacity(64 * 1024, f));
+        }
+        let w = runs_writer.as_mut().unwrap();
+        let offset = *runs_file_pos;
+        let n_entries = run_buf.len() as u64;
+        let last_key = run_buf.last().unwrap().0;
+        for &(key, count) in run_buf.iter() {
+            key.with_le_bytes(|kb| w.write_all(kb))?;
+            w.write_all(&count.to_le_bytes())?;
+        }
+        let len_bytes = n_entries
+            .checked_mul(entry_bytes)
+            .context("Stage 3 run byte length overflow")?;
+        *runs_file_pos = runs_file_pos
+            .checked_add(len_bytes)
+            .context("Stage 3 run file offset overflow")?;
+        runs.push(Stage3RunMeta {
+            offset,
+            len_bytes,
+            n_entries,
+            last_key,
+        });
+        run_buf.clear();
+        if run_buf.capacity() > chunk_entry_cap {
+            *run_buf = Vec::new();
+        }
+    }
+    Ok(())
+}
+
+/// Processes an oversized Stage 3 super-bucket within `stage3_mem_budget` by
+/// chunking it into bounded sorted runs inside a single open-and-unlinked
+/// anonymous file, then finalizing each of its 4 output buckets via streaming
+/// k-way merge and chunked Golomb-Rice / count encoding.
+#[allow(clippy::too_many_arguments)]
+fn process_stage3_superbucket_external<K: KmerKey>(
+    shard_file: &File,
+    chunks: &[(u64, u64)],
+    k: usize,
+    sb: usize,
+    tmp_base: Option<&Path>,
+    max_workers: usize,
+    stage3_mem_budget: usize,
+    shard_read_buf: &mut [u8],
+    out_state: &mut Stage3OutputState,
+    key_chunk_buf: &mut Vec<u8>,
+    count_chunk_buf: &mut Vec<u8>,
+) -> Result<()> {
+    #[cfg(test)]
+    STAGE3_EXTERNAL_SPILLS.with(|c| c.set(c.get() + 1));
+
+    let entry_mem = std::mem::size_of::<(K, u32)>();
+    let chunk_entry_cap = (stage3_mem_budget / (2 * entry_mem)).max(256);
+    let mut run_bufs: [Vec<(K, u32)>; BUCKETS_PER_SUPER] =
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut buffered_entries = 0usize;
+    let mut bucket_runs: [Vec<Stage3RunMeta<K>>; BUCKETS_PER_SUPER] =
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut runs_writer: Option<BufWriter<File>> = None;
+    let mut runs_file_pos = 0u64;
+
+    stream_shard_superbucket::<K, _>(shard_file, chunks, k, sb, shard_read_buf, |rel, key, c| {
+        run_bufs[rel].push((key, c));
+        buffered_entries += 1;
+        if buffered_entries >= chunk_entry_cap {
+            flush_stage3_run_bufs(
+                &mut run_bufs,
+                &mut bucket_runs,
+                &mut runs_writer,
+                &mut runs_file_pos,
+                tmp_base,
+                max_workers,
+                stage3_mem_budget,
+                chunk_entry_cap,
+            )?;
+            buffered_entries = 0;
+        }
+        Ok(())
+    })?;
+
+    if buffered_entries > 0 {
+        flush_stage3_run_bufs(
+            &mut run_bufs,
+            &mut bucket_runs,
+            &mut runs_writer,
+            &mut runs_file_pos,
+            tmp_base,
+            max_workers,
+            stage3_mem_budget,
+            chunk_entry_cap,
+        )?;
+    }
+    drop(run_bufs);
+
+    let runs_file = match runs_writer.take() {
+        Some(mut w) => {
+            w.flush()?;
+            Some(w.into_inner().map_err(|e| e.into_error())?)
+        }
+        None => None,
+    };
+
+    let base_bucket = sb * BUCKETS_PER_SUPER;
+    let max_fanin = stage3_merge_fanin();
+    for (r, runs) in bucket_runs.into_iter().enumerate() {
+        let bucket = base_bucket + r;
+        if let Some(ref rf) = runs_file {
+            encode_stage3_bucket_streaming(
+                bucket,
+                k,
+                runs,
+                rf,
+                tmp_base,
+                stage3_mem_budget,
+                max_fanin,
+                out_state,
+                key_chunk_buf,
+                count_chunk_buf,
+            )?;
+        } else {
+            out_state.write_bucket(bucket, 0, &[], &[])?;
+        }
+    }
+    drop(runs_file);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -3005,137 +4080,126 @@ fn write_profiles_indexed_streaming<K: KmerKey>(
     let n_threads = effective_workers(max_memory_mb);
     let chunk_target_bytes = (budget_bytes / 16).clamp(512 * 1024, 4 * 1024 * 1024);
 
-    let file = create_rw_part(&part)?;
+    let (file, part_guard) = PartFileGuard::create_rw(part)?;
     let mut writer = BufWriter::with_capacity(128 * 1024, file);
-    let result = (|| -> Result<()> {
-        writer.write_all(&[0u8; PROF_HEADER_LEN])?;
+    writer.write_all(&[0u8; PROF_HEADER_LEN])?;
 
-        let mut total_sequences = 0u64;
-        let mut total_bases = 0u64;
-        let mut max_count_observed = 0u32;
-        let mut chunk = ProfileChunk::default();
-        let mut seq_enc_buf = Vec::with_capacity(512);
-        let mut seq_out_buf = Vec::with_capacity(64 * 1024);
+    let mut total_sequences = 0u64;
+    let mut total_bases = 0u64;
+    let mut max_count_observed = 0u32;
+    let mut chunk = ProfileChunk::default();
+    let mut seq_enc_buf = Vec::with_capacity(512);
+    let mut seq_out_buf = Vec::with_capacity(64 * 1024);
 
-        for path in inputs {
-            let mut reader = ProfileSeqReader::open(path, keep_record_ids, total_sequences)?;
-            while reader.fill_chunk(&mut chunk, chunk_target_bytes)? {
-                let n_recs = chunk.records.len();
-                if n_threads <= 1 || n_recs <= 1 {
-                    seq_out_buf.clear();
-                    for rec in &chunk.records {
-                        let (sl, mv) = encode_single_profile_record(
-                            rec,
-                            &chunk,
-                            &index,
-                            min_qual,
-                            keep_record_ids,
-                            space64,
-                            space128,
-                            &mut seq_enc_buf,
-                            &mut seq_out_buf,
-                        )?;
-                        total_bases = total_bases
-                            .checked_add(sl)
-                            .context("profile total_bases overflow")?;
-                        if mv > max_count_observed {
-                            max_count_observed = mv;
-                        }
-                    }
-                    writer.write_all(&seq_out_buf)?;
-                } else {
-                    let group_size = n_recs.div_ceil(n_threads).max(1);
-                    let chunk_ref = &chunk;
-                    let parts: Vec<(Vec<u8>, u64, u32)> = chunk
-                        .records
-                        .par_chunks(group_size)
-                        .map(|slice| -> Result<(Vec<u8>, u64, u32)> {
-                            let mut enc_buf = Vec::with_capacity(512);
-                            let mut out_buf = Vec::with_capacity(slice.len() * 48);
-                            let mut sub_bases = 0u64;
-                            let mut sub_max = 0u32;
-                            for rec in slice {
-                                let (sl, mv) = encode_single_profile_record(
-                                    rec,
-                                    chunk_ref,
-                                    &index,
-                                    min_qual,
-                                    keep_record_ids,
-                                    space64,
-                                    space128,
-                                    &mut enc_buf,
-                                    &mut out_buf,
-                                )?;
-                                sub_bases = sub_bases
-                                    .checked_add(sl)
-                                    .context("profile total_bases overflow")?;
-                                if mv > sub_max {
-                                    sub_max = mv;
-                                }
-                            }
-                            Ok((out_buf, sub_bases, sub_max))
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-
-                    for (out_buf, sub_bases, sub_max) in parts {
-                        writer.write_all(&out_buf)?;
-                        total_bases = total_bases
-                            .checked_add(sub_bases)
-                            .context("profile total_bases overflow")?;
-                        if sub_max > max_count_observed {
-                            max_count_observed = sub_max;
-                        }
+    for path in inputs {
+        let mut reader = ProfileSeqReader::open(path, keep_record_ids, total_sequences)?;
+        while reader.fill_chunk(&mut chunk, chunk_target_bytes)? {
+            let n_recs = chunk.records.len();
+            if n_threads <= 1 || n_recs <= 1 {
+                seq_out_buf.clear();
+                for rec in &chunk.records {
+                    let (sl, mv) = encode_single_profile_record(
+                        rec,
+                        &chunk,
+                        &index,
+                        min_qual,
+                        keep_record_ids,
+                        space64,
+                        space128,
+                        &mut seq_enc_buf,
+                        &mut seq_out_buf,
+                    )?;
+                    total_bases = total_bases
+                        .checked_add(sl)
+                        .context("profile total_bases overflow")?;
+                    if mv > max_count_observed {
+                        max_count_observed = mv;
                     }
                 }
-                total_sequences += n_recs as u64;
-            }
-        }
-
-        let prof_saturated =
-            if table_is_grk || total_sequences == 0 || max_count_observed < MAX_COUNT {
-                0
+                writer.write_all(&seq_out_buf)?;
             } else {
-                saturated_counts
-            };
-        let flags: u8 = if prof_saturated > 0 {
-            FLAG_PROF_SATURATED_COUNTS
-        } else {
-            0
-        };
+                let group_size = n_recs.div_ceil(n_threads).max(1);
+                let chunk_ref = &chunk;
+                let parts: Vec<(Vec<u8>, u64, u32)> = chunk
+                    .records
+                    .par_chunks(group_size)
+                    .map(|slice| -> Result<(Vec<u8>, u64, u32)> {
+                        let mut enc_buf = Vec::with_capacity(512);
+                        let mut out_buf = Vec::with_capacity(slice.len() * 48);
+                        let mut sub_bases = 0u64;
+                        let mut sub_max = 0u32;
+                        for rec in slice {
+                            let (sl, mv) = encode_single_profile_record(
+                                rec,
+                                chunk_ref,
+                                &index,
+                                min_qual,
+                                keep_record_ids,
+                                space64,
+                                space128,
+                                &mut enc_buf,
+                                &mut out_buf,
+                            )?;
+                            sub_bases = sub_bases
+                                .checked_add(sl)
+                                .context("profile total_bases overflow")?;
+                            if mv > sub_max {
+                                sub_max = mv;
+                            }
+                        }
+                        Ok((out_buf, sub_bases, sub_max))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
 
-        let mut prefix = [0u8; PROF_DIGEST_START];
-        prefix[0..8].copy_from_slice(MAGIC_PROF1);
-        prefix[8] = k as u8;
-        prefix[9] = modality.as_byte();
-        prefix[10] = flags;
-        // prefix[11] reserved = 0
-        prefix[12..16].copy_from_slice(&max_count_observed.to_le_bytes());
-        prefix[16..24].copy_from_slice(&total_sequences.to_le_bytes());
-        prefix[24..32].copy_from_slice(&total_bases.to_le_bytes());
-        prefix[32..40].copy_from_slice(&prof_saturated.to_le_bytes());
-
-        writer.flush()?;
-        writer.seek(SeekFrom::Start(0))?;
-        writer.write_all(&prefix)?;
-        writer.flush()?;
-
-        let digest =
-            hash_file_excluding_slot(writer.get_ref(), PROF_DIGEST_START, PROF_DIGEST_END)?;
-        writer.seek(SeekFrom::Start(PROF_DIGEST_START as u64))?;
-        writer.write_all(&digest)?;
-        writer.flush()?;
-        Ok(())
-    })();
-    drop(writer);
-    match result {
-        Ok(()) => confine::replace_with(&part, prof_path),
-        Err(e) => {
-            if confine::regular_or_absent(&part).unwrap_or(false) {
-                let _ = fs::remove_file(&part);
+                for (out_buf, sub_bases, sub_max) in parts {
+                    writer.write_all(&out_buf)?;
+                    total_bases = total_bases
+                        .checked_add(sub_bases)
+                        .context("profile total_bases overflow")?;
+                    if sub_max > max_count_observed {
+                        max_count_observed = sub_max;
+                    }
+                }
             }
-            Err(e)
+            total_sequences += n_recs as u64;
         }
     }
+
+    let prof_saturated = if table_is_grk || total_sequences == 0 || max_count_observed < MAX_COUNT {
+        0
+    } else {
+        saturated_counts
+    };
+    let flags: u8 = if prof_saturated > 0 {
+        FLAG_PROF_SATURATED_COUNTS
+    } else {
+        0
+    };
+
+    let mut prefix = [0u8; PROF_DIGEST_START];
+    prefix[0..8].copy_from_slice(MAGIC_PROF1);
+    prefix[8] = k as u8;
+    prefix[9] = modality.as_byte();
+    prefix[10] = flags;
+    // prefix[11] reserved = 0
+    prefix[12..16].copy_from_slice(&max_count_observed.to_le_bytes());
+    prefix[16..24].copy_from_slice(&total_sequences.to_le_bytes());
+    prefix[24..32].copy_from_slice(&total_bases.to_le_bytes());
+    prefix[32..40].copy_from_slice(&prof_saturated.to_le_bytes());
+
+    writer.flush()?;
+    writer.seek(SeekFrom::Start(0))?;
+    writer.write_all(&prefix)?;
+    writer.flush()?;
+
+    let digest = hash_file_excluding_slot(writer.get_ref(), PROF_DIGEST_START, PROF_DIGEST_END)?;
+    writer.seek(SeekFrom::Start(PROF_DIGEST_START as u64))?;
+    writer.write_all(&digest)?;
+    writer.flush()?;
+    drop(writer);
+    #[cfg(test)]
+    run_before_profile_replace_hook(prof_path);
+    part_guard.finish_into(prof_path)
 }
 
 // ---------------------------------------------------------------------------
@@ -3161,6 +4225,11 @@ pub fn count_inputs(inputs: &[PathBuf], cfg: &CountConfig) -> Result<CountSummar
         );
     }
     ensure!(cfg.max_memory_mb >= 1, "max_memory_mb must be >= 1");
+    ensure!(
+        cfg.sketch_size <= MAX_SKETCH_SIZE,
+        "sketch_size ({}) exceeds maximum ({MAX_SKETCH_SIZE})",
+        cfg.sketch_size
+    );
     ensure!(
         cfg.partitions.is_power_of_two() && (16..=1024).contains(&cfg.partitions),
         "partitions must be a power of 2 in 16..=1024, got {}",
@@ -3503,8 +4572,10 @@ fn count_inputs_generic<K: SortableKmerKey>(
         .unwrap_or(if f1 > 0 { 1 } else { 0 });
 
     // -----------------------------------------------------------------------
-    // Stage 3: Stream final .ktab / .grk one super-bucket (4 buckets) at a time
+    // Stage 3: Memory- and pool-bounded streaming finalization (.ktab / .grk)
     // -----------------------------------------------------------------------
+    let stage3_mem_budget = stage3_memory_budget(budget_bytes);
+    let scratch_cap_bytes = (stage3_mem_budget / 4).max(64 * 1024);
     let spill_counts_tmp_base = if !cfg.presence_only_out && !presence_only && use_sharded_streaming
     {
         Some(cfg.tmp_dir.as_deref())
@@ -3512,7 +4583,7 @@ fn count_inputs_generic<K: SortableKmerKey>(
         None
     };
 
-    let mut primary_ktab = if !cfg.presence_only_out {
+    let primary_ktab = if !cfg.presence_only_out {
         Some(StreamingKtabWriter::create(
             &cfg.out_path,
             &cfg.sample_name,
@@ -3527,7 +4598,7 @@ fn count_inputs_generic<K: SortableKmerKey>(
     } else {
         None
     };
-    let mut primary_grk = if cfg.presence_only_out {
+    let primary_grk = if cfg.presence_only_out {
         Some(StreamingGrkWriter::create(
             &cfg.out_path,
             &cfg.sample_name,
@@ -3537,7 +4608,7 @@ fn count_inputs_generic<K: SortableKmerKey>(
     } else {
         None
     };
-    let mut sidecar_grk = match &cfg.gr_kset_out {
+    let sidecar_grk = match &cfg.gr_kset_out {
         Some(p) => Some(StreamingGrkWriter::create(
             p,
             &cfg.sample_name,
@@ -3547,10 +4618,21 @@ fn count_inputs_generic<K: SortableKmerKey>(
         None => None,
     };
 
-    let mut fnv = Fnv::new();
-    let mut keys_sha = Sha256Context::new(&SHA256);
-    let mut counts_sha = Sha256Context::new(&SHA256);
-    let mut sketch_hex = Vec::with_capacity(cfg.sketch_size);
+    let sketch_init_cap = cfg
+        .sketch_size
+        .min(usize::try_from(distinct_retained).unwrap_or(usize::MAX))
+        .min(4096);
+    let mut out_state = Stage3OutputState {
+        primary_ktab,
+        primary_grk,
+        sidecar_grk,
+        fnv: Fnv::new(),
+        keys_sha: Sha256Context::new(&SHA256),
+        counts_sha: Sha256Context::new(&SHA256),
+        sketch_hex: Vec::with_capacity(sketch_init_cap),
+        sketch_size: cfg.sketch_size,
+        presence_only,
+    };
 
     let mut keys_buf: Vec<K> = Vec::new();
     let mut counts_buf: Vec<u32> = Vec::new();
@@ -3566,94 +4648,46 @@ fn count_inputs_generic<K: SortableKmerKey>(
 
         if let Some((ref shard_file_opt, ref shard_chunks)) = shard_spill {
             if let Some(shard_file) = shard_file_opt.as_ref() {
-                for &(chunk_off, chunk_len) in &shard_chunks[sb] {
-                    ensure!(
-                        chunk_len.is_multiple_of(entry_bytes as u64),
-                        "truncated output shard chunk in super-bucket {sb}"
-                    );
-                    let mut pos = chunk_off;
-                    let end = chunk_off + chunk_len;
-                    let mut carry = [0u8; 20];
-                    let mut carry_len = 0usize;
-                    while pos < end {
-                        let take = (end - pos).min(shard_read_buf.len() as u64) as usize;
-                        shard_file
-                            .read_exact_at(&mut shard_read_buf[..take], pos)
-                            .with_context(|| format!("read output shard super-bucket {sb}"))?;
-                        pos += take as u64;
-                        let mut slice = &shard_read_buf[..take];
-                        if carry_len > 0 {
-                            let need = entry_bytes - carry_len;
-                            let fill = need.min(slice.len());
-                            carry[carry_len..carry_len + fill].copy_from_slice(&slice[..fill]);
-                            carry_len += fill;
-                            slice = &slice[fill..];
-                            if carry_len == entry_bytes {
-                                let key = decode_le_key::<K>(&carry[..K::WIDTH_BYTES]);
-                                let count = u32::from_le_bytes(
-                                    carry[K::WIDTH_BYTES..entry_bytes].try_into().unwrap(),
-                                );
-                                let bucket = key.bucket_of(cfg.k, BUCKET_BITS);
-                                let rel = bucket
-                                    .checked_sub(base_bucket)
-                                    .filter(|&r| r < BUCKETS_PER_SUPER)
-                                    .with_context(|| {
-                                        format!(
-                                            "corrupt output shard entry: bucket {bucket} outside super-bucket {sb}"
-                                        )
-                                    })?;
-                                sub_buckets[rel].push((key, count));
-                                carry_len = 0;
-                            }
-                        }
-                        let full_len = (slice.len() / entry_bytes) * entry_bytes;
-                        let mut off = 0usize;
-                        while off < full_len {
-                            let rec = &slice[off..off + entry_bytes];
-                            let key = decode_le_key::<K>(&rec[..K::WIDTH_BYTES]);
-                            let count = u32::from_le_bytes(
-                                rec[K::WIDTH_BYTES..entry_bytes].try_into().unwrap(),
-                            );
-                            let bucket = key.bucket_of(cfg.k, BUCKET_BITS);
-                            let rel = bucket
-                                .checked_sub(base_bucket)
-                                .filter(|&r| r < BUCKETS_PER_SUPER)
-                                .with_context(|| {
-                                    format!(
-                                        "corrupt output shard entry: bucket {bucket} outside super-bucket {sb}"
-                                    )
-                                })?;
-                            sub_buckets[rel].push((key, count));
-                            off += entry_bytes;
-                        }
-                        let rem = &slice[full_len..];
-                        if !rem.is_empty() {
-                            carry[..rem.len()].copy_from_slice(rem);
-                            carry_len = rem.len();
-                        }
-                    }
-                    ensure!(
-                        carry_len == 0,
-                        "truncated output shard chunk in super-bucket {sb}"
-                    );
+                let sb_disk_bytes = shard_chunks[sb]
+                    .iter()
+                    .try_fold(0u64, |acc, &(_, len)| acc.checked_add(len))
+                    .context("Stage 3 super-bucket byte size overflow")?;
+                let sb_entries = sb_disk_bytes / (entry_bytes as u64);
+                if est_stage3_superbucket_mem_bytes::<K>(sb_entries) > stage3_mem_budget as u64 {
+                    process_stage3_superbucket_external::<K>(
+                        shard_file,
+                        &shard_chunks[sb],
+                        cfg.k,
+                        sb,
+                        cfg.tmp_dir.as_deref(),
+                        max_workers,
+                        stage3_mem_budget,
+                        &mut shard_read_buf,
+                        &mut out_state,
+                        &mut key_payload_buf,
+                        &mut count_payload_buf,
+                    )?;
+                    continue;
                 }
+                stream_shard_superbucket::<K, _>(
+                    shard_file,
+                    &shard_chunks[sb],
+                    cfg.k,
+                    sb,
+                    &mut shard_read_buf,
+                    |rel, key, count| {
+                        sub_buckets[rel].push((key, count));
+                        Ok(())
+                    },
+                )?;
             }
         } else if let Some(ref mut all_buckets) = in_mem_buckets {
-            for r in 0..BUCKETS_PER_SUPER {
-                sub_buckets[r] = std::mem::take(&mut all_buckets[base_bucket + r]);
+            for (r, dst) in sub_buckets.iter_mut().enumerate() {
+                *dst = std::mem::take(&mut all_buckets[base_bucket + r]);
             }
         }
 
-        let sb_total: usize = sub_buckets.iter().map(Vec::len).sum();
-        if w_stage2 > 1 && sb_total >= 4096 {
-            sub_buckets.par_iter_mut().for_each(|entries| {
-                entries.sort_unstable_by_key(|&(key, _)| key);
-            });
-        } else {
-            for entries in &mut sub_buckets {
-                entries.sort_unstable_by_key(|&(key, _)| key);
-            }
-        }
+        sort_sub_buckets_bounded(&mut sub_buckets, max_workers, stage3_mem_budget);
 
         for (r, entries) in sub_buckets.into_iter().enumerate() {
             let b = base_bucket + r;
@@ -3664,15 +4698,7 @@ fn count_inputs_generic<K: SortableKmerKey>(
             counts_buf.reserve(entries.len());
 
             for (key, count) in entries {
-                key.with_le_bytes(|kb| {
-                    fnv.bytes(kb);
-                    keys_sha.update(kb);
-                    counts_sha.update(kb);
-                });
-                counts_sha.update(&count.to_le_bytes());
-                if sketch_hex.len() < cfg.sketch_size {
-                    sketch_hex.push(key.to_hex());
-                }
+                out_state.record_hash_and_sketch(key, count);
                 keys_buf.push(key);
                 counts_buf.push(count);
             }
@@ -3681,18 +4707,23 @@ fn count_inputs_generic<K: SortableKmerKey>(
             key_payload_buf.clear();
             encode_bucket_keys(cfg.k, b, &keys_buf, &mut key_payload_buf);
 
-            if let Some(ref mut kw) = primary_ktab {
-                count_payload_buf.clear();
-                if !presence_only && !counts_buf.is_empty() {
-                    encode_bucket_counts(&counts_buf, &mut count_payload_buf);
-                }
-                kw.write_bucket(b, b_count, &key_payload_buf, &count_payload_buf)?;
+            count_payload_buf.clear();
+            if !presence_only && !counts_buf.is_empty() && out_state.primary_ktab.is_some() {
+                encode_bucket_counts(&counts_buf, &mut count_payload_buf);
             }
-            if let Some(ref mut gw) = primary_grk {
-                gw.write_bucket(b, b_count, &key_payload_buf)?;
+            out_state.write_bucket(b, b_count, &key_payload_buf, &count_payload_buf)?;
+
+            if keys_buf.capacity() * std::mem::size_of::<K>() > scratch_cap_bytes {
+                keys_buf = Vec::new();
             }
-            if let Some(ref mut sg) = sidecar_grk {
-                sg.write_bucket(b, b_count, &key_payload_buf)?;
+            if counts_buf.capacity() * std::mem::size_of::<u32>() > scratch_cap_bytes {
+                counts_buf = Vec::new();
+            }
+            if key_payload_buf.capacity() > scratch_cap_bytes {
+                key_payload_buf = Vec::new();
+            }
+            if count_payload_buf.capacity() > scratch_cap_bytes {
+                count_payload_buf = Vec::new();
             }
         }
     }
@@ -3705,15 +4736,7 @@ fn count_inputs_generic<K: SortableKmerKey>(
     drop(count_payload_buf);
     drop(shard_read_buf);
 
-    if let Some(kw) = primary_ktab {
-        kw.finish()?;
-    }
-    if let Some(gw) = primary_grk {
-        gw.finish()?;
-    }
-    if let Some(sg) = sidecar_grk {
-        sg.finish()?;
-    }
+    let (fnv, keys_sha, counts_sha, sketch_hex) = out_state.finish()?;
 
     // -----------------------------------------------------------------------
     // Optional indexed parallel streaming .prof.bin pass
@@ -3899,6 +4922,85 @@ impl Drop for RawCountAddHookGuard {
 pub(crate) fn set_raw_count_add_hook(add: u64) -> RawCountAddHookGuard {
     RAW_COUNT_ADD_HOOK.with(|slot| slot.set(add));
     RawCountAddHookGuard
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static STAGE3_BUDGET_OVERRIDE_HOOK: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    static STAGE3_FANIN_OVERRIDE_HOOK: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    static STAGE3_EXTERNAL_SPILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BEFORE_PROFILE_REPLACE_HOOK: std::cell::RefCell<Option<IndexDecodeHookFn>> =
+        std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+struct Stage3BudgetOverrideGuard;
+
+#[cfg(test)]
+impl Drop for Stage3BudgetOverrideGuard {
+    fn drop(&mut self) {
+        STAGE3_BUDGET_OVERRIDE_HOOK.with(|slot| slot.set(None));
+    }
+}
+
+#[cfg(test)]
+fn set_stage3_budget_override_hook(bytes: usize) -> Stage3BudgetOverrideGuard {
+    STAGE3_BUDGET_OVERRIDE_HOOK.with(|slot| slot.set(Some(bytes)));
+    Stage3BudgetOverrideGuard
+}
+
+#[cfg(test)]
+struct Stage3FaninOverrideGuard;
+
+#[cfg(test)]
+impl Drop for Stage3FaninOverrideGuard {
+    fn drop(&mut self) {
+        STAGE3_FANIN_OVERRIDE_HOOK.with(|slot| slot.set(None));
+    }
+}
+
+#[cfg(test)]
+fn set_stage3_fanin_override_hook(fanin: usize) -> Stage3FaninOverrideGuard {
+    STAGE3_FANIN_OVERRIDE_HOOK.with(|slot| slot.set(Some(fanin)));
+    Stage3FaninOverrideGuard
+}
+
+#[cfg(test)]
+fn take_stage3_external_spills() -> usize {
+    STAGE3_EXTERNAL_SPILLS.with(|slot| slot.replace(0))
+}
+
+#[cfg(test)]
+fn run_before_profile_replace_hook(path: &Path) {
+    BEFORE_PROFILE_REPLACE_HOOK.with(|slot| {
+        if let Some(f) = slot.borrow_mut().as_mut() {
+            f(path);
+        }
+    });
+}
+
+#[cfg(test)]
+struct BeforeProfileReplaceHookGuard;
+
+#[cfg(test)]
+impl Drop for BeforeProfileReplaceHookGuard {
+    fn drop(&mut self) {
+        BEFORE_PROFILE_REPLACE_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn set_before_profile_replace_hook<F: FnMut(&Path) + 'static>(
+    hook: F,
+) -> BeforeProfileReplaceHookGuard {
+    BEFORE_PROFILE_REPLACE_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    BeforeProfileReplaceHookGuard
 }
 
 #[cfg(test)]
@@ -4622,5 +5724,866 @@ mod tests {
         zero_left.merge_from(nonzero_right);
         assert_eq!(zero_left.saturated_total, 4);
         assert_eq!(zero_left.saturated_retained, 1);
+    }
+
+    #[test]
+    fn stage3_sort_workers_and_bounded_pool_never_oversubscribe() {
+        // Synthetic / made-up integer key-count pairs; no real sequence data.
+        assert_eq!(stage3_sort_workers(1, 64 * 1024 * 1024, 4, 10_000), 1);
+        assert_eq!(stage3_sort_workers(8, 64 * 1024 * 1024, 1, 10_000), 1);
+        assert_eq!(stage3_sort_workers(8, 64 * 1024 * 1024, 4, 4095), 1);
+        assert_eq!(stage3_sort_workers(8, 256 * 1024, 4, 4096), 1);
+        assert_eq!(stage3_sort_workers(8, 16 * 1024 * 1024, 4, 4096), 2);
+        assert_eq!(stage3_sort_workers(2, 64 * 1024 * 1024, 4, 4096), 2);
+        assert_eq!(stage3_sort_workers(3, 64 * 1024 * 1024, 4, 4096), 3);
+        assert_eq!(stage3_sort_workers(8, 64 * 1024 * 1024, 4, 4096), 4);
+        assert_eq!(stage3_sort_workers(8, 64 * 1024 * 1024, 2, 4096), 2);
+
+        // Run inside a dedicated 4-thread Rayon pool with worker_cap = 2 across
+        // 8 synthetic buckets; peak concurrent sort tasks must stay <= 2.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(4)
+            .build()
+            .unwrap();
+        let mut buckets: Vec<Vec<(u64, u32)>> = (0..8u64)
+            .map(|b| {
+                (0..32u64)
+                    .rev()
+                    .map(|i| (b * 100 + i, (i as u32) + 1))
+                    .collect()
+            })
+            .collect();
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        pool.install(|| {
+            sort_sub_buckets_with_cap(&mut buckets, 2, |entries| {
+                let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                entries.sort_unstable_by_key(|&(key, _)| key);
+                active.fetch_sub(1, Ordering::SeqCst);
+            });
+        });
+        assert!(
+            peak.load(Ordering::SeqCst) <= 2,
+            "Stage 3 sort oversubscribed worker_cap=2 with peak={}",
+            peak.load(Ordering::SeqCst)
+        );
+        for (b, entries) in buckets.iter().enumerate() {
+            assert_eq!(entries.len(), 32);
+            assert!(
+                entries.windows(2).all(|w| w[0].0 < w[1].0),
+                "bucket {b} not strictly sorted"
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_bucket_encoder_matches_format_encoder_across_all_count_modes_and_k() {
+        // Synthetic / made-up keys and count profiles; no real sequence data.
+        let dir = tempfile::tempdir().unwrap();
+
+        fn write_runs<K: KmerKey>(
+            entries: &[(K, u32)],
+            n_runs: usize,
+            tmp_dir: &Path,
+        ) -> (File, Vec<Stage3RunMeta<K>>) {
+            let mut per_run: Vec<Vec<(K, u32)>> = vec![Vec::new(); n_runs];
+            for (idx, &item) in entries.iter().enumerate() {
+                per_run[idx % n_runs].push(item);
+            }
+            let file = create_anonymous_spill_file(Some(tmp_dir), "test_s3_runs").unwrap();
+            let mut w = BufWriter::new(file);
+            let mut pos = 0u64;
+            let entry_bytes = (K::WIDTH_BYTES + 4) as u64;
+            let mut metas = Vec::new();
+            for mut run in per_run {
+                if run.is_empty() {
+                    continue;
+                }
+                run.sort_unstable_by_key(|&(key, _)| key);
+                let start = pos;
+                let last_key = run.last().unwrap().0;
+                for &(key, c) in &run {
+                    key.with_le_bytes(|kb| w.write_all(kb).unwrap());
+                    w.write_all(&c.to_le_bytes()).unwrap();
+                }
+                let len_bytes = (run.len() as u64) * entry_bytes;
+                pos += len_bytes;
+                metas.push(Stage3RunMeta {
+                    offset: start,
+                    len_bytes,
+                    n_entries: run.len() as u64,
+                    last_key,
+                });
+            }
+            w.flush().unwrap();
+            (w.into_inner().unwrap(), metas)
+        }
+
+        // 1) Multi-pass fan-in compaction check (7 runs compacted at fanin = 2).
+        let bucket = 3usize;
+        let k31 = 31usize;
+        let floor31 = u64::bucket_floor(bucket, k31, BUCKET_BITS);
+        let fanin_entries: Vec<(u64, u32)> = (0..70u64)
+            .map(|i| (floor31 + i * 17 + 5, ((i % 5) as u32) + 1))
+            .collect();
+        let (fanin_file, fanin_runs) = write_runs(&fanin_entries, 7, dir.path());
+        assert_eq!(fanin_runs.len(), 7);
+        let (compacted, owned_opt) = compact_stage3_runs_if_needed(
+            bucket,
+            fanin_runs,
+            &fanin_file,
+            Some(dir.path()),
+            4096,
+            2,
+        )
+        .unwrap();
+        assert!(compacted.len() <= 2);
+        assert!(owned_opt.is_some());
+        drop(owned_opt);
+        drop(fanin_file);
+
+        // 2) Exact byte-for-byte parity across ALL_ONE, TIERED tie (4 == 4),
+        // TIERED full range, and U16_ESC (including 0xFFFF escape at 65_535/u32::MAX)
+        // for both u64 (k = 5, 15, 31, 32) and u128 (k = 33, 64).
+        let count_cases: &[(&str, &[u32])] = &[
+            ("all_one", &[1, 1, 1, 1, 1, 1, 1]),
+            ("tiered_exact_tie", &[10, 254]),
+            (
+                "tiered_bounds",
+                &[1, 1, 1, 1, 253, 254, 65_534, 65_535, 65_536, u32::MAX],
+            ),
+            (
+                "u16_esc_bounds",
+                &[254, 255, 1000, 65_534, 65_535, 65_536, u32::MAX],
+            ),
+        ];
+
+        for &(label, counts_pat) in count_cases {
+            for &k in &[15usize, 31, 32] {
+                let floor = u64::bucket_floor(bucket, k, BUCKET_BITS);
+                let entries: Vec<(u64, u32)> = counts_pat
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &c)| (floor + (i as u64) * 97 + 3, c))
+                    .collect();
+                let keys: Vec<u64> = entries.iter().map(|&(key, _)| key).collect();
+                let sat = entries.iter().filter(|&&(_, c)| c == u32::MAX).count() as u64;
+                let max_c = entries.iter().map(|&(_, c)| c).max().unwrap_or(0);
+                let pres = entries.iter().all(|&(_, c)| c == 1);
+
+                let ref_ktab = dir.path().join(format!("ref_{label}_k{k}.ktab"));
+                let ref_grk = dir.path().join(format!("ref_{label}_k{k}.grk"));
+                write_ktab(
+                    &ref_ktab,
+                    "sample",
+                    k,
+                    InputModality::Reads,
+                    1,
+                    sat,
+                    &entries,
+                )
+                .unwrap();
+                write_gr_kset(&ref_grk, "sample", k, InputModality::Reads, &keys).unwrap();
+
+                let (runs_file, runs) = write_runs(&entries, 5, dir.path());
+                let st_ktab = dir.path().join(format!("st_{label}_k{k}.ktab"));
+                let st_grk = dir.path().join(format!("st_{label}_k{k}.grk"));
+                let mut out_state = Stage3OutputState {
+                    primary_ktab: Some(
+                        StreamingKtabWriter::create(
+                            &st_ktab,
+                            "sample",
+                            k,
+                            InputModality::Reads,
+                            1,
+                            max_c,
+                            sat,
+                            pres,
+                            Some(Some(dir.path())),
+                        )
+                        .unwrap(),
+                    ),
+                    primary_grk: None,
+                    sidecar_grk: Some(
+                        StreamingGrkWriter::create(&st_grk, "sample", k, InputModality::Reads)
+                            .unwrap(),
+                    ),
+                    fnv: Fnv::new(),
+                    keys_sha: Sha256Context::new(&SHA256),
+                    counts_sha: Sha256Context::new(&SHA256),
+                    sketch_hex: Vec::new(),
+                    sketch_size: 4,
+                    presence_only: pres,
+                };
+                let mut kbuf = Vec::new();
+                let mut cbuf = Vec::new();
+                for b in 0..BUCKETS {
+                    if b == bucket {
+                        encode_stage3_bucket_streaming(
+                            b,
+                            k,
+                            runs.clone(),
+                            &runs_file,
+                            Some(dir.path()),
+                            2048,
+                            2,
+                            &mut out_state,
+                            &mut kbuf,
+                            &mut cbuf,
+                        )
+                        .unwrap();
+                    } else {
+                        out_state.write_bucket(b, 0, &[], &[]).unwrap();
+                    }
+                }
+                let (_, _, _, sketch) = out_state.finish().unwrap();
+                assert_eq!(sketch.len(), entries.len().min(4));
+                assert_eq!(
+                    fs::read(&ref_ktab).unwrap(),
+                    fs::read(&st_ktab).unwrap(),
+                    "ktab mismatch for {label} k={k}"
+                );
+                assert_eq!(
+                    fs::read(&ref_grk).unwrap(),
+                    fs::read(&st_grk).unwrap(),
+                    "grk mismatch for {label} k={k}"
+                );
+            }
+
+            for &k in &[33usize, 64] {
+                let floor = u128::bucket_floor(bucket, k, BUCKET_BITS);
+                let entries: Vec<(u128, u32)> = counts_pat
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &c)| (floor + (i as u128) * 1021 + 11, c))
+                    .collect();
+                let keys: Vec<u128> = entries.iter().map(|&(key, _)| key).collect();
+                let sat = entries.iter().filter(|&&(_, c)| c == u32::MAX).count() as u64;
+                let max_c = entries.iter().map(|&(_, c)| c).max().unwrap_or(0);
+                let pres = entries.iter().all(|&(_, c)| c == 1);
+
+                let ref_ktab = dir.path().join(format!("ref_{label}_k{k}.ktab"));
+                let ref_grk = dir.path().join(format!("ref_{label}_k{k}.grk"));
+                write_ktab(
+                    &ref_ktab,
+                    "sample",
+                    k,
+                    InputModality::Reads,
+                    1,
+                    sat,
+                    &entries,
+                )
+                .unwrap();
+                write_gr_kset(&ref_grk, "sample", k, InputModality::Reads, &keys).unwrap();
+
+                let (runs_file, runs) = write_runs(&entries, 5, dir.path());
+                let st_ktab = dir.path().join(format!("st_{label}_k{k}.ktab"));
+                let st_grk = dir.path().join(format!("st_{label}_k{k}.grk"));
+                let mut out_state = Stage3OutputState {
+                    primary_ktab: Some(
+                        StreamingKtabWriter::create(
+                            &st_ktab,
+                            "sample",
+                            k,
+                            InputModality::Reads,
+                            1,
+                            max_c,
+                            sat,
+                            pres,
+                            Some(Some(dir.path())),
+                        )
+                        .unwrap(),
+                    ),
+                    primary_grk: None,
+                    sidecar_grk: Some(
+                        StreamingGrkWriter::create(&st_grk, "sample", k, InputModality::Reads)
+                            .unwrap(),
+                    ),
+                    fnv: Fnv::new(),
+                    keys_sha: Sha256Context::new(&SHA256),
+                    counts_sha: Sha256Context::new(&SHA256),
+                    sketch_hex: Vec::new(),
+                    sketch_size: 4,
+                    presence_only: pres,
+                };
+                let mut kbuf = Vec::new();
+                let mut cbuf = Vec::new();
+                for b in 0..BUCKETS {
+                    if b == bucket {
+                        encode_stage3_bucket_streaming(
+                            b,
+                            k,
+                            runs.clone(),
+                            &runs_file,
+                            Some(dir.path()),
+                            2048,
+                            2,
+                            &mut out_state,
+                            &mut kbuf,
+                            &mut cbuf,
+                        )
+                        .unwrap();
+                    } else {
+                        out_state.write_bucket(b, 0, &[], &[]).unwrap();
+                    }
+                }
+                let _ = out_state.finish().unwrap();
+                assert_eq!(
+                    fs::read(&ref_ktab).unwrap(),
+                    fs::read(&st_ktab).unwrap(),
+                    "ktab mismatch for {label} k={k}"
+                );
+                assert_eq!(
+                    fs::read(&ref_grk).unwrap(),
+                    fs::read(&st_grk).unwrap(),
+                    "grk mismatch for {label} k={k}"
+                );
+            }
+        }
+
+        // 3) Counted .ktab where bucket 3 has all-1 counts (COUNT_MODE_ALL_ONE)
+        // while bucket 4 has count 5 (so table presence_only == false).
+        let f3 = u64::bucket_floor(3, k31, BUCKET_BITS);
+        let f4 = u64::bucket_floor(4, k31, BUCKET_BITS);
+        let b3_entries: Vec<(u64, u32)> = (0..6u64).map(|i| (f3 + i * 31 + 1, 1)).collect();
+        let b4_entries: Vec<(u64, u32)> = vec![(f4 + 7, 5)];
+        let mut combined_entries = b3_entries.clone();
+        combined_entries.extend_from_slice(&b4_entries);
+        let ref_all_one_counted = dir.path().join("ref_all_one_counted.ktab");
+        write_ktab(
+            &ref_all_one_counted,
+            "sample",
+            k31,
+            InputModality::Reads,
+            1,
+            0,
+            &combined_entries,
+        )
+        .unwrap();
+        let (r3_file, r3_runs) = write_runs(&b3_entries, 3, dir.path());
+        let (r4_file, r4_runs) = write_runs(&b4_entries, 1, dir.path());
+        let st_all_one_counted = dir.path().join("st_all_one_counted.ktab");
+        let mut out_ao = Stage3OutputState {
+            primary_ktab: Some(
+                StreamingKtabWriter::create(
+                    &st_all_one_counted,
+                    "sample",
+                    k31,
+                    InputModality::Reads,
+                    1,
+                    5,
+                    0,
+                    false,
+                    Some(Some(dir.path())),
+                )
+                .unwrap(),
+            ),
+            primary_grk: None,
+            sidecar_grk: None,
+            fnv: Fnv::new(),
+            keys_sha: Sha256Context::new(&SHA256),
+            counts_sha: Sha256Context::new(&SHA256),
+            sketch_hex: Vec::new(),
+            sketch_size: 4,
+            presence_only: false,
+        };
+        let mut kbuf = Vec::new();
+        let mut cbuf = Vec::new();
+        for b in 0..BUCKETS {
+            if b == 3 {
+                encode_stage3_bucket_streaming(
+                    b,
+                    k31,
+                    r3_runs.clone(),
+                    &r3_file,
+                    Some(dir.path()),
+                    2048,
+                    2,
+                    &mut out_ao,
+                    &mut kbuf,
+                    &mut cbuf,
+                )
+                .unwrap();
+            } else if b == 4 {
+                encode_stage3_bucket_streaming(
+                    b,
+                    k31,
+                    r4_runs.clone(),
+                    &r4_file,
+                    Some(dir.path()),
+                    2048,
+                    2,
+                    &mut out_ao,
+                    &mut kbuf,
+                    &mut cbuf,
+                )
+                .unwrap();
+            } else {
+                out_ao.write_bucket(b, 0, &[], &[]).unwrap();
+            }
+        }
+        let _ = out_ao.finish().unwrap();
+        assert_eq!(
+            fs::read(&ref_all_one_counted).unwrap(),
+            fs::read(&st_all_one_counted).unwrap()
+        );
+
+        // 4) k = 5 edge case (low_bits = 0, single key at exact bucket floor).
+        let floor5 = u64::bucket_floor(bucket, 5, BUCKET_BITS);
+        let entries5 = vec![(floor5, 7u32)];
+        let ref_k5 = dir.path().join("ref_k5.ktab");
+        write_ktab(
+            &ref_k5,
+            "sample",
+            5,
+            InputModality::Assembly,
+            1,
+            0,
+            &entries5,
+        )
+        .unwrap();
+        let (runs5_file, runs5) = write_runs(&entries5, 1, dir.path());
+        let st_k5 = dir.path().join("st_k5.ktab");
+        let mut out5 = Stage3OutputState {
+            primary_ktab: Some(
+                StreamingKtabWriter::create(
+                    &st_k5,
+                    "sample",
+                    5,
+                    InputModality::Assembly,
+                    1,
+                    7,
+                    0,
+                    false,
+                    Some(Some(dir.path())),
+                )
+                .unwrap(),
+            ),
+            primary_grk: None,
+            sidecar_grk: None,
+            fnv: Fnv::new(),
+            keys_sha: Sha256Context::new(&SHA256),
+            counts_sha: Sha256Context::new(&SHA256),
+            sketch_hex: Vec::new(),
+            sketch_size: 4,
+            presence_only: false,
+        };
+        let mut kbuf = Vec::new();
+        let mut cbuf = Vec::new();
+        for b in 0..BUCKETS {
+            if b == bucket {
+                encode_stage3_bucket_streaming(
+                    b,
+                    5,
+                    runs5.clone(),
+                    &runs5_file,
+                    Some(dir.path()),
+                    2048,
+                    2,
+                    &mut out5,
+                    &mut kbuf,
+                    &mut cbuf,
+                )
+                .unwrap();
+            } else {
+                out5.write_bucket(b, 0, &[], &[]).unwrap();
+            }
+        }
+        let _ = out5.finish().unwrap();
+        assert_eq!(fs::read(&ref_k5).unwrap(), fs::read(&st_k5).unwrap());
+    }
+
+    #[test]
+    fn stage3_external_run_sort_and_multipass_merge_match_in_memory_byte_for_byte() {
+        // Synthetic / made-up pseudorandom DNA sequence generated from a fixed
+        // integer seed; no real genomic sequence or accession.
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut seq = String::with_capacity(140_000);
+        for _ in 0..140_000 {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            let base = b"ACGT"[(state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 62) as usize];
+            seq.push(base as char);
+        }
+        let fa_path = dir.path().join("syn_stage3.fa");
+        // Emit two copies of the first 20,000 bp plus the full 140,000 bp so
+        // both count=1 and count>=2 k-mers appear across all 256 super-buckets.
+        fs::write(&fa_path, format!(">s1\n{seq}\n>s2\n{}\n", &seq[..20_000])).unwrap();
+
+        for &k in &[31usize, 35] {
+            let tmp_spill = dir.path().join(format!("tmp_k{k}"));
+            fs::create_dir_all(&tmp_spill).unwrap();
+
+            let mem_ktab = dir.path().join(format!("mem_k{k}.ktab"));
+            let mem_grk = dir.path().join(format!("mem_k{k}.grk"));
+            let mem_prof = dir.path().join(format!("mem_k{k}.prof.bin"));
+            let sum_mem = count_inputs(
+                std::slice::from_ref(&fa_path),
+                &CountConfig {
+                    k,
+                    max_memory_mb: 512,
+                    sketch_size: 64,
+                    out_path: mem_ktab.clone(),
+                    gr_kset_out: Some(mem_grk.clone()),
+                    profile_out: Some(mem_prof.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert!(!sum_mem.spilled_to_disk);
+
+            let ext_ktab = dir.path().join(format!("ext_k{k}.ktab"));
+            let ext_grk = dir.path().join(format!("ext_k{k}.grk"));
+            let ext_prof = dir.path().join(format!("ext_k{k}.prof.bin"));
+            let _ = take_stage3_external_spills();
+            let sum_ext = {
+                // Force Stage 3 external-run spilling and multi-pass fan-in = 2
+                // compaction on every super-bucket.
+                let _budget_guard = set_stage3_budget_override_hook(4096);
+                let _fanin_guard = set_stage3_fanin_override_hook(2);
+                count_inputs(
+                    std::slice::from_ref(&fa_path),
+                    &CountConfig {
+                        k,
+                        max_memory_mb: 1,
+                        sketch_size: 64,
+                        tmp_dir: Some(tmp_spill.clone()),
+                        out_path: ext_ktab.clone(),
+                        gr_kset_out: Some(ext_grk.clone()),
+                        profile_out: Some(ext_prof.clone()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+            };
+            let ext_spills = take_stage3_external_spills();
+            assert!(
+                ext_spills > 0,
+                "k={k}: expected Stage 3 external-run path to execute"
+            );
+            assert!(sum_ext.spilled_to_disk);
+            assert_eq!(sum_ext.fnv64, sum_mem.fnv64);
+            assert_eq!(sum_ext.keys_sha256, sum_mem.keys_sha256);
+            assert_eq!(sum_ext.counts_sha256, sum_mem.counts_sha256);
+            assert_eq!(sum_ext.sketch_hex, sum_mem.sketch_hex);
+            assert_eq!(sum_ext.histogram, sum_mem.histogram);
+            assert_eq!(fs::read(&ext_ktab).unwrap(), fs::read(&mem_ktab).unwrap());
+            assert_eq!(fs::read(&ext_grk).unwrap(), fs::read(&mem_grk).unwrap());
+            assert_eq!(fs::read(&ext_prof).unwrap(), fs::read(&mem_prof).unwrap());
+            assert_eq!(
+                fs::read_dir(&tmp_spill).unwrap().count(),
+                0,
+                "k={k}: leftover spill entries after Stage 3 external merge"
+            );
+        }
+    }
+
+    #[test]
+    fn part_file_guard_cleans_own_inode_on_error_and_preserves_replaced_live_file() {
+        use std::os::unix::fs::symlink;
+
+        // Synthetic / made-up files only; no real sequence data.
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1) Dropping an armed guard removes its own `.part` file.
+        let p1 = dir.path().join("drop_me.ktab.part");
+        {
+            let (mut f, _guard) = PartFileGuard::create_rw(p1.clone()).unwrap();
+            f.write_all(b"synthetic-partial").unwrap();
+            assert!(p1.is_file());
+        }
+        assert!(
+            !p1.exists(),
+            "armed PartFileGuard must remove .part on drop"
+        );
+
+        // 2) `finish_into` failing (e.g. target became a symlink) removes `.part`
+        // while leaving the symlink and its target untouched.
+        let p2_target = dir.path().join("blocked.ktab");
+        let p2_victim = dir.path().join("victim.txt");
+        fs::write(&p2_victim, b"synthetic-keep").unwrap();
+        symlink(&p2_victim, &p2_target).unwrap();
+        let p2_part = confine::suffixed(&p2_target, ".part");
+        let (mut f2, guard2) = PartFileGuard::create_rw(p2_part.clone()).unwrap();
+        f2.write_all(b"synthetic-data").unwrap();
+        drop(f2);
+        assert!(guard2.finish_into(&p2_target).is_err());
+        assert!(
+            !p2_part.exists(),
+            "failed finish_into must clean up its .part file"
+        );
+        assert_eq!(fs::read(&p2_victim).unwrap(), b"synthetic-keep");
+
+        // 3) If `.part` was replaced concurrently by a live file (new inode),
+        // dropping the old armed guard MUST NOT delete the live replacement.
+        let p3 = dir.path().join("live_replaced.ktab.part");
+        {
+            let (f3, _guard3) = PartFileGuard::create_rw(p3.clone()).unwrap();
+            drop(f3);
+            let live_tmp = dir.path().join("other_live.part");
+            fs::write(&live_tmp, b"live-process-bytes").unwrap();
+            fs::rename(&live_tmp, &p3).unwrap();
+        }
+        assert!(p3.is_file(), "live replaced .part file must be preserved");
+        assert_eq!(fs::read(&p3).unwrap(), b"live-process-bytes");
+
+        // 4) If `.part` was replaced by a symlink, dropping the guard MUST NOT
+        // delete the symlink or its target.
+        let p4 = dir.path().join("symlink_replaced.ktab.part");
+        {
+            let (f4, _guard4) = PartFileGuard::create_rw(p4.clone()).unwrap();
+            drop(f4);
+            fs::remove_file(&p4).unwrap();
+            symlink(&p2_victim, &p4).unwrap();
+        }
+        assert!(p4.is_symlink(), "symlink at .part path must not be removed");
+        assert_eq!(fs::read(&p2_victim).unwrap(), b"synthetic-keep");
+
+        // 5) StreamingKtabWriter::create failing during `stage3_counts` spill
+        // creation (when tmp_base is a regular file) must clean up `<out>.part`.
+        let not_a_dir = dir.path().join("not_a_dir");
+        fs::write(&not_a_dir, b"synthetic").unwrap();
+        let fail_ktab = dir.path().join("fail_spill.ktab");
+        let fail_ktab_part = confine::suffixed(&fail_ktab, ".part");
+        let res = StreamingKtabWriter::create(
+            &fail_ktab,
+            "sample",
+            11,
+            InputModality::Assembly,
+            1,
+            5,
+            0,
+            false,
+            Some(Some(&not_a_dir)),
+        );
+        assert!(res.is_err());
+        assert!(
+            !fail_ktab_part.exists(),
+            "StreamingKtabWriter::create must clean up .part on spill creation error"
+        );
+
+        // 6) write_profiles_indexed_streaming failing at `replace_with` must
+        // clean up `<prof>.part` and leave the blocking target intact.
+        let k = 11usize;
+        let space = KmerSpace64::new(k);
+        let kmer = "ACGTACGTACG";
+        let key = space.mix(space.canonical(kmer).unwrap());
+        let ktab_path = dir.path().join("p_src.ktab");
+        write_ktab(
+            &ktab_path,
+            "sample",
+            k,
+            InputModality::Assembly,
+            1,
+            0,
+            &[(key, 3)],
+        )
+        .unwrap();
+        let fa_path = dir.path().join("p_src.fa");
+        fs::write(&fa_path, format!(">s1\n{kmer}\n")).unwrap();
+        let prof_target = dir.path().join("p_blocked.prof.bin");
+        let prof_part = confine::suffixed(&prof_target, ".part");
+        let err = {
+            let _hook = set_before_profile_replace_hook(move |p| {
+                fs::create_dir(p).unwrap();
+            });
+            write_profiles_indexed_streaming::<u64>(
+                &[fa_path],
+                &ktab_path,
+                false,
+                &prof_target,
+                k,
+                InputModality::Assembly,
+                0,
+                0,
+                false,
+                64,
+                64 * 1024 * 1024,
+            )
+            .unwrap_err()
+        };
+        assert!(
+            format!("{err:#}").contains("non-regular-file"),
+            "unexpected profile replace error: {err:#}"
+        );
+        assert!(prof_target.is_dir());
+        assert!(
+            !prof_part.exists(),
+            "write_profiles_indexed_streaming leaked .part after replace_with failure"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn spill_dir_guard_and_safe_stale_spill_cleanup_fail_closed_on_foreign_entries() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        // Synthetic / made-up files and mock procfs directory; no real data.
+        let dir = tempfile::tempdir().unwrap();
+        let my_uid = fs::metadata("/proc/self").unwrap().uid();
+
+        // 1) SpillDirGuard cleans its regular file and empty dir on drop.
+        let g_dir = dir.path().join("grm-kcount-guard-dir");
+        fs::create_dir(&g_dir).unwrap();
+        let g_file = g_dir.join("stage1.tmp");
+        fs::write(&g_file, b"synthetic").unwrap();
+        {
+            let _guard = SpillDirGuard::new(g_dir.clone(), g_file.clone());
+        }
+        assert!(!g_file.exists() && !g_dir.exists());
+
+        // 2) SpillDirGuard refuses to unlink a symlink placed at file_path.
+        let sym_target = dir.path().join("sym_keep.txt");
+        fs::write(&sym_target, b"keep-me").unwrap();
+        let g_sym_dir = dir.path().join("grm-kcount-guard-sym");
+        fs::create_dir(&g_sym_dir).unwrap();
+        let g_sym_file = g_sym_dir.join("stage1.tmp");
+        symlink(&sym_target, &g_sym_file).unwrap();
+        {
+            let _guard = SpillDirGuard::new(g_sym_dir.clone(), g_sym_file.clone());
+        }
+        assert!(g_sym_file.is_symlink());
+        assert!(g_sym_dir.is_dir());
+        assert_eq!(fs::read(&sym_target).unwrap(), b"keep-me");
+
+        // 3) Build a synthetic procfs root with live PID 4242 and absent PID 999_888.
+        let proc_root = dir.path().join("mock_proc");
+        fs::create_dir(&proc_root).unwrap();
+        let spill_root = dir.path().join("spills");
+        fs::create_dir(&spill_root).unwrap();
+
+        let dead_pid = 999_888u32;
+        let live_pid = 4242u32;
+
+        // Valid stale dirs: empty and containing known `.tmp`/`.skm` regular files.
+        let dead_empty = spill_root.join(format!("grm-kcount-{dead_pid}-0"));
+        fs::create_dir(&dead_empty).unwrap();
+        let dead_valid = spill_root.join(format!("grm-kcount-{dead_pid}-1"));
+        fs::create_dir(&dead_valid).unwrap();
+        fs::write(dead_valid.join("stage1.tmp"), b"stale1").unwrap();
+        fs::write(dead_valid.join("p0000.skm"), b"stale2").unwrap();
+
+        // Unsafe / active entries that MUST NOT be touched:
+        let live_dir = spill_root.join(format!("grm-kcount-{live_pid}-0"));
+        fs::create_dir(&live_dir).unwrap();
+        fs::write(live_dir.join("stage1.tmp"), b"live").unwrap();
+
+        let dead_subdir = spill_root.join(format!("grm-kcount-{dead_pid}-2"));
+        fs::create_dir_all(dead_subdir.join("nested")).unwrap();
+        fs::write(dead_subdir.join("stage1.tmp"), b"keep-with-nested").unwrap();
+
+        let dead_symlink_child = spill_root.join(format!("grm-kcount-{dead_pid}-3"));
+        fs::create_dir(&dead_symlink_child).unwrap();
+        fs::write(dead_symlink_child.join("stage1.tmp"), b"keep-with-sym").unwrap();
+        symlink(&sym_target, dead_symlink_child.join("stage2.tmp")).unwrap();
+
+        let dead_unknown_file = spill_root.join(format!("grm-kcount-{dead_pid}-4"));
+        fs::create_dir(&dead_unknown_file).unwrap();
+        fs::write(dead_unknown_file.join("stage1.tmp"), b"keep-with-txt").unwrap();
+        fs::write(dead_unknown_file.join("notes.txt"), b"foreign").unwrap();
+
+        let dead_hardlink = spill_root.join(format!("grm-kcount-{dead_pid}-5"));
+        fs::create_dir(&dead_hardlink).unwrap();
+        let outside_hl = dir.path().join("outside_hl.tmp");
+        fs::write(&outside_hl, b"hardlink-target").unwrap();
+        fs::hard_link(&outside_hl, dead_hardlink.join("stage1.tmp")).unwrap();
+
+        let real_outside_dir = dir.path().join("real_outside");
+        fs::create_dir(&real_outside_dir).unwrap();
+        fs::write(real_outside_dir.join("stage1.tmp"), b"outside").unwrap();
+        let top_symlink = spill_root.join(format!("grm-kcount-{dead_pid}-6"));
+        symlink(&real_outside_dir, &top_symlink).unwrap();
+
+        // Unmounted procfs (missing `self/`) fails closed: removes 0.
+        assert_eq!(
+            cleanup_stale_spill_dirs_in_proc(&spill_root, my_uid, &proc_root),
+            0
+        );
+        assert!(dead_empty.exists() && dead_valid.exists());
+
+        // Mounted procfs (`self/` + `4242/` exist): removes ONLY the 2 valid dead dirs.
+        fs::create_dir(proc_root.join("self")).unwrap();
+        fs::create_dir(proc_root.join(live_pid.to_string())).unwrap();
+        assert_eq!(
+            cleanup_stale_spill_dirs_in_proc(&spill_root, my_uid, &proc_root),
+            2
+        );
+        assert!(!dead_empty.exists());
+        assert!(!dead_valid.exists());
+
+        // Every live or unsafe directory and all their contents remain untouched.
+        assert!(live_dir.join("stage1.tmp").is_file());
+        assert!(dead_subdir.join("nested").is_dir());
+        assert!(dead_subdir.join("stage1.tmp").is_file());
+        assert!(dead_symlink_child.join("stage1.tmp").is_file());
+        assert!(dead_symlink_child.join("stage2.tmp").is_symlink());
+        assert!(dead_unknown_file.join("stage1.tmp").is_file());
+        assert!(dead_unknown_file.join("notes.txt").is_file());
+        assert!(dead_hardlink.join("stage1.tmp").is_file());
+        assert_eq!(fs::read(&outside_hl).unwrap(), b"hardlink-target");
+        assert!(top_symlink.is_symlink());
+        assert!(real_outside_dir.join("stage1.tmp").is_file());
+        assert_eq!(fs::read(&sym_target).unwrap(), b"keep-me");
+    }
+
+    #[test]
+    fn sketch_size_cap_enforced_in_count_inputs_and_zero_allowed() {
+        // Synthetic / made-up tiny FASTA record; no real sequence data.
+        let dir = tempfile::tempdir().unwrap();
+        let fa_path = dir.path().join("syn_sketch.fa");
+        fs::write(&fa_path, ">s1\nACGTACGTACGTACGTACGTACGT\n").unwrap();
+
+        // sketch_size = 0 is allowed and returns an empty sketch.
+        let s0 = count_inputs(
+            std::slice::from_ref(&fa_path),
+            &CountConfig {
+                k: 11,
+                sketch_size: 0,
+                out_path: dir.path().join("s0.ktab"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(s0.sketch_hex.is_empty());
+
+        // sketch_size = MAX_SKETCH_SIZE is allowed and capped by retained keys.
+        let smax = count_inputs(
+            std::slice::from_ref(&fa_path),
+            &CountConfig {
+                k: 11,
+                sketch_size: MAX_SKETCH_SIZE,
+                out_path: dir.path().join("smax.ktab"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(smax.sketch_hex.len() as u64, smax.distinct_retained);
+
+        // Exceeding MAX_SKETCH_SIZE fails upfront before creating parent dirs.
+        for bad_size in [MAX_SKETCH_SIZE + 1, usize::MAX] {
+            let missing_parent = dir.path().join(format!("should_not_exist_{bad_size}"));
+            let err = count_inputs(
+                std::slice::from_ref(&fa_path),
+                &CountConfig {
+                    k: 11,
+                    sketch_size: bad_size,
+                    out_path: missing_parent.join("bad.ktab"),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("sketch_size"),
+                "unexpected error for bad_size={bad_size}: {err:#}"
+            );
+            assert!(
+                !missing_parent.exists(),
+                "invalid sketch_size must fail before creating output parent dir"
+            );
+        }
     }
 }

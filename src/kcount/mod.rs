@@ -55,7 +55,7 @@ use crate::kcount::spss::{
     MAGIC_SPSS1, archive_auto, expand_to_gr, expand_to_kset_v1, expand_to_ktab,
     read_spss_header_from_file, refuse_archive_output_same_as_input, verify_spss_from_file,
 };
-use crate::kcount::superkmer::{CountConfig, InputTypeChoice, count_inputs};
+use crate::kcount::superkmer::{CountConfig, InputTypeChoice, MAX_SKETCH_SIZE, count_inputs};
 use crate::kset::{BUCKETS, KsetReader};
 use crate::matrix::{REVIEWED_COLUMNS, ensure_reviewed};
 use anyhow::{Context, Result, bail, ensure};
@@ -131,8 +131,12 @@ pub enum KcountCommand {
         /// Phred base-quality floor for FASTQ inputs; bases below break windows like `N`.
         #[arg(long, default_value_t = 0)]
         min_qual: u8,
-        /// Bottom-`s` MinHash sketch size.
-        #[arg(long, default_value_t = 1000)]
+        /// Bottom-`s` MinHash sketch size (`0..=100000`).
+        #[arg(
+            long,
+            default_value_t = 1000,
+            value_parser = RangedU64ValueParser::<usize>::new().range(0..=MAX_SKETCH_SIZE as u64)
+        )]
         sketch_size: usize,
         /// Target working-memory budget in MiB for chunked partitioning, merge,
         /// and spilling.
