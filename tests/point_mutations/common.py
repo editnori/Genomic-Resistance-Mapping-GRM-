@@ -28,19 +28,34 @@ SUITE = "tests/point_mutations"
 
 
 def synthetic_locus(index: int) -> str:
-    return f"SYN_LOCUS_{index:02d}"
+    return f"syn-locus-{index:02d}"
 
 
 def synthetic_region(index: int) -> str:
-    return f"SYN_REGION_{index:02d}"
+    return f"syn-region-{index:02d}"
 
 
 def synthetic_change(tag: str, pos: int) -> str:
-    return f"SYN_{tag}_{pos:04d}"
+    return f"syn-{tag.lower()}-{pos:04d}"
 
 
 def synthetic_del(start: int, end: int) -> str:
-    return f"SYN_DEL_{start:04d}_{end:04d}"
+    return f"syn-del-{start:04d}-{end:04d}"
+
+
+def synthetic_sample_ids(n_samples: int, seed: int = 42) -> list[str]:
+    """Generate seeded synthetic isolate IDs in a shape no biological database uses."""
+    rng = np.random.default_rng(20261203 + int(seed))
+    tag = int(rng.integers(100_000, 999_999))
+    return [f"syn-iso-{tag:06d}-{i:03d}" for i in range(n_samples)]
+
+
+def synthetic_genome_shape_ids(n_samples: int, seed: int = 42) -> list[str]:
+    """Generate seeded genome-id-shaped tokens with 10 digits before the dot (no real taxon)."""
+    rng = np.random.default_rng(20261204 + int(seed))
+    prefix = int(rng.integers(1_000_000_000, 9_999_999_999))
+    offset = int(rng.integers(1000, 8999))
+    return [f"{prefix}.{offset + i}" for i in range(n_samples)]
 
 
 def load_module(short_name: str, path: Path | None = None):
@@ -120,13 +135,19 @@ def build_synthetic_dataset(
     seed: int = 42,
     n_outer_folds: int = 3,
     n_inner_folds: int = 3,
+    id_mode: str = "non_db",
 ) -> dict[str, Any]:
     """Build a complete synthetic `grm-dataset-export-v1` + `grm-fold-file-v1` +
     protein variants + foundation manifest fixture in `base_dir`."""
     rng = np.random.default_rng(20261127 + seed)
-    samples = [f"573.{1001 + i}" for i in range(n_samples)]
+    if id_mode == "genome_shape":
+        samples = synthetic_genome_shape_ids(n_samples, seed=seed)
+    elif id_mode == "non_db":
+        samples = synthetic_sample_ids(n_samples, seed=seed)
+    else:
+        raise ValueError(f"unsupported id_mode: {id_mode!r}")
     # Construct 9 balanced lineages (5 samples each) with both classes per outer fold.
-    lineages = [f"L{i // 5}" for i in range(n_samples)]
+    lineages = [f"lin-{i // 5:02d}" for i in range(n_samples)]
     outer = np.array([(i // 5) % n_outer_folds for i in range(n_samples)], dtype=np.int64)
     # Assign balanced resistant labels so every outer and inner fold holds both classes.
     y = np.array([(i % 2 == 0) for i in range(n_samples)], dtype=bool)

@@ -1,4 +1,4 @@
-"""Planted-fault leakage tests for Track B encoders and comparator.
+"""Fold-leakage invariance and comparator isolation tests for Track B.
 
 All test inputs, locus labels, region labels, and variant tokens in this module
 are made up and constructed at run time; no real genome, gene, variant, or
@@ -9,15 +9,21 @@ residue coordinate is used.
    each outer fold, and assert that EVERY fitted encoder vocabulary, burden
    scaler, foundation scaler/PCA projection matrix, selected inner lambda, and
    training-fold weight vector + intercept is bit-for-bit identical.
-2. Planted-fault negative controls: intentionally inject five concrete leakage
-   bugs (full-cohort vocabulary, full-cohort burden scaling, full-cohort PCA,
-   outer-test lambda selection, and outer-test refit inclusion) and verify that
-   our exact invariance assertion FAILS on every planted fault.
+2. Leaky encoder/selector controls: this test refits five leaky encoders and
+   selectors itself (full-cohort vocabulary, full-cohort burden scaling,
+   full-cohort PCA, outer-test lambda selection, and outer-test refit
+   inclusion) and confirms each leak alters the fitted artifact.
+3. Direct comparator fold-isolation checks against `compare.py`: verify that
+   inner null-fit prevalence uses inner-train labels alone, outer null-fit
+   prevalence uses outer-train labels alone, and `study-whole` unused rows
+   cannot enter training.
 """
 
 from __future__ import annotations
 
 import copy
+import json
+import math
 import tempfile
 import unittest
 from pathlib import Path
@@ -45,21 +51,17 @@ def _mutate_outer_test_fold(
     mut_export = copy.deepcopy(export)
     te_idx = np.flatnonzero(test_mask)
 
-    # 1. Flip every outer test label.
     mut_export.y[te_idx] = ~mut_export.y[te_idx]
-
-    # 2. Flip every outer test 31-mer bit.
     mut_export.kmer_dense[te_idx, :] = 1 - mut_export.kmer_dense[te_idx, :]
 
-    # 3. Replace outer test variants with extreme test-only novel variants and huge burdens.
     locus_1 = synthetic_locus(1)
     locus_2 = synthetic_locus(2)
     locus_3 = synthetic_locus(3)
     mut_vars = copy.deepcopy(isolates_variants)
     for k, i in enumerate(te_idx):
         mut_vars[int(i)] = [
-            {"gene": locus_1, "change": synthetic_change(f"LEAK_MIS_{k}", 12), "pos": 12, "kind": "missense"},
-            {"gene": locus_1, "change": synthetic_change(f"LEAK_STOP_{k}", 18), "pos": 18, "kind": "nonsense"},
+            {"gene": locus_1, "change": synthetic_change(f"leak_mis_{k}", 12), "pos": 12, "kind": "missense"},
+            {"gene": locus_1, "change": synthetic_change(f"leak_stop_{k}", 18), "pos": 18, "kind": "nonsense"},
             {
                 "gene": locus_2,
                 "change": synthetic_del(20 + k, 24 + k),
@@ -67,11 +69,10 @@ def _mutate_outer_test_fold(
                 "pos_end": 24,
                 "kind": "inframe_deletion",
             },
-            {"gene": locus_3, "change": synthetic_change(f"LEAK_SYN_{k}", 25), "pos": 25, "kind": "synonymous"},
-            {"gene": locus_3, "change": synthetic_change(f"LEAK_ALT_{k}", 32), "pos": 32, "kind": "missense"},
+            {"gene": locus_3, "change": synthetic_change(f"leak_syn_{k}", 25), "pos": 25, "kind": "synonymous"},
+            {"gene": locus_3, "change": synthetic_change(f"leak_alt_{k}", 32), "pos": 32, "kind": "missense"},
         ]
 
-    # 4. Perturb outer test foundation embeddings by extreme shifts.
     mut_fdoc = copy.deepcopy(foundation_doc)
     test_sample_set = {export.samples[int(i)] for i in te_idx}
     for row_i, sid in enumerate(mut_fdoc["samples"]):
@@ -213,10 +214,184 @@ class LeakageInvarianceTests(unittest.TestCase):
                         _assert_fold_artifacts_identical(self, clean, mutated)
 
 
-class PlantedFaultLeakageDetectionTests(unittest.TestCase):
-    """Plant five deliberate leakage faults and prove the invariance harness catches each one."""
+class ComparatorFoldIsolationTests(unittest.TestCase):
+    """Direct tests catching comparator leaks (inner null rate, outer null rate, unused rows)."""
 
-    def test_fault1_full_cohort_variant_vocabulary_is_caught(self):
+    def test_inner_null_rate_uses_inner_train_labels_only(self):
+        # Outer train: 24 rows split into 3 inner folds of 8 rows each (7 R, 1 S per inner fold -> in_tr rate = 14/16 = 0.875).
+        # Constant null prediction at 0.875 gives inner balanced log-loss = -0.5*(ln(0.875)+ln(0.125)) = 1.1065.
+        # Outer test: 24 rows (0 R, 24 S -> global y has 21 R, 27 S = 0.4375 -> balanced log-loss = 0.7010!).
+        n_tr = 24
+        n_te = 24
+        n = n_tr + n_te
+        y = np.zeros(n, dtype=bool)
+        inner = np.full(n, -1, dtype=np.int64)
+        for j in range(3):
+            base = j * 8
+            y[base : base + 7] = True
+            y[base + 7] = False
+            inner[base : base + 8] = j
+        # Outer test labels: heavily susceptible so global prevalence sits near 0.5 while inner-train prevalence is 0.875.
+        y[n_tr : n_tr + 3] = True
+        y[n_tr + 3 :] = False
+
+        train_mask = np.zeros(n, dtype=bool)
+        train_mask[:n_tr] = True
+        test_mask = ~train_mask
+        fo = {"fold": 0, "train": train_mask, "test": test_mask, "inner": inner}
+
+        # Construct a 1D feature with small conflicting signs across inner folds:
+        # At lam=1.0, each inner split fits a small non-null weight predicting slightly
+        # wrong on inner validation, giving pooled balanced log-loss ~0.72 (strictly
+        # between the leaked global null loss ~0.693 and the true inner-train null loss
+        # 1.1065). At lam=1e12, coef shrinks below ZERO_COEF_TOL=1e-12 -> null_fit=True.
+        # Clean code uses inner-train prevalence 14/16=0.875 (loss 1.1065 > 0.72) and
+        # picks 1.0; leaking global prevalence 24/48=0.50 (loss 0.6931 < 0.72) would
+        # wrongly pick 1e12.
+        x = np.zeros(n, dtype=np.float64)
+        x[0:7] = -0.5
+        x[7] = 0.5
+        x[8:15] = 0.2
+        x[15] = -0.2
+        x[16:23] = 0.2
+        x[23] = -0.2
+
+        arm = CMP.ArmSpec(
+            "inner_null_probe",
+            "synthetic_probe",
+            lambda tr, ev, y_tr: (x[tr, None], x[ev, None], None),
+        )
+        grid = (1.0, 1e12)
+
+        # Clean run: outer test has 3 R, 21 S -> global y = 24 R, 24 S (prevalence 0.50).
+        row_a, _, diag_a = CMP._evaluate_arm_fold(arm, y, fo, 3, grid, CMP.DEFAULT_TOL, CMP.DEFAULT_MAX_ITER)
+        self.assertEqual(row_a["picked_lambda"], 1.0)
+
+        # Mutated outer test labels: outer test flipped to 21 R, 3 S -> global y = 42 R, 6 S (prevalence 0.875).
+        y_mut = y.copy()
+        y_mut[test_mask] = ~y_mut[test_mask]
+        row_b, _, diag_b = CMP._evaluate_arm_fold(arm, y_mut, fo, 3, grid, CMP.DEFAULT_TOL, CMP.DEFAULT_MAX_ITER)
+        self.assertEqual(row_b["picked_lambda"], 1.0)
+        self.assertEqual(diag_a["picked_lambda"], diag_b["picked_lambda"])
+        self.assertEqual(diag_a["coef"].tobytes(), diag_b["coef"].tobytes())
+
+    def test_outer_null_rate_uses_outer_train_prevalence_only(self):
+        # Outer train: 24 rows (18 R, 6 S -> prevalence 0.75).
+        # Outer test: 24 rows (2 R, 22 S -> global y has 20 R, 28 S -> prevalence 20/48 = 0.4167 < 0.5).
+        n_tr = 24
+        n_te = 24
+        n = n_tr + n_te
+        y = np.zeros(n, dtype=bool)
+        inner = np.full(n, -1, dtype=np.int64)
+        for j in range(3):
+            base = j * 8
+            y[base : base + 6] = True
+            y[base + 6 : base + 8] = False
+            inner[base : base + 8] = j
+        y[n_tr : n_tr + 2] = True
+        y[n_tr + 2 :] = False
+
+        train_mask = np.zeros(n, dtype=bool)
+        train_mask[:n_tr] = True
+        test_mask = ~train_mask
+        fo = {"fold": 0, "train": train_mask, "test": test_mask, "inner": inner}
+
+        null_arm = CMP.ArmSpec(
+            "outer_null_probe",
+            "synthetic_null",
+            lambda tr, ev, y_tr: (
+                np.zeros((tr.shape[0], 0), dtype=np.float64),
+                np.zeros((ev.shape[0], 0), dtype=np.float64),
+                None,
+            ),
+        )
+        row, te_scores, _ = CMP._evaluate_arm_fold(
+            null_arm, y, fo, 3, CMP.DEFAULT_LAMBDA_GRID, CMP.DEFAULT_TOL, CMP.DEFAULT_MAX_ITER
+        )
+        self.assertEqual(row["null_fit"], 1)
+        np.testing.assert_allclose(te_scores, np.full(n_te, 0.75), atol=1e-12)
+        # At score 0.75 >= 0.5, all 24 test rows are called resistant (tp=2, fp=22, tn=0, fn=0).
+        self.assertEqual(row["calls"]["tp"], 2)
+        self.assertEqual(row["calls"]["fp"], 22)
+        self.assertEqual(row["calls"]["tn"], 0)
+        self.assertEqual(row["calls"]["fn"], 0)
+        expected_loss = 2 * (-math.log(0.75)) + 22 * (-math.log(0.25))
+        self.assertAlmostEqual(row["calls"]["loss_sum"], expected_loss, places=10)
+
+        # Mutating outer test labels must leave null-fit test scores identical.
+        y_mut = y.copy()
+        y_mut[test_mask] = ~y_mut[test_mask]
+        _, te_scores_mut, _ = CMP._evaluate_arm_fold(
+            null_arm, y_mut, fo, 3, CMP.DEFAULT_LAMBDA_GRID, CMP.DEFAULT_TOL, CMP.DEFAULT_MAX_ITER
+        )
+        np.testing.assert_array_equal(te_scores, te_scores_mut)
+
+    def test_study_whole_unused_rows_do_not_enter_training(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            export = CMP.ExportDataset(fx["export_dir"])
+
+            # Put the last 9 samples in "unused" and split the first 36 across 3 balanced study folds (12 each).
+            samples = list(export.samples)
+            unused_ids = samples[36:]
+            unused_mask = np.zeros(export.n, dtype=bool)
+            unused_mask[36:] = True
+            fold_doc = {
+                "format": "grm-fold-file-v1",
+                "dataset": fx["dataset_id"],
+                "scheme": "study-whole",
+                "test": [samples[0:12], samples[12:24], samples[24:36]],
+                "train": [],
+                "unused": unused_ids,
+            }
+            fold_path = td_path / "study_with_unused.json"
+            fold_path.write_text(json.dumps(fold_doc, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+            _, folds, floor, _ = CMP.load_folds(export, "study-whole", 42, fold_file=fold_path)
+            for fo in folds:
+                self.assertFalse(bool(np.any(fo["train"] & unused_mask)))
+                self.assertFalse(bool(np.any(fo["test"] & unused_mask)))
+                self.assertTrue(bool(np.all(fo["inner"][unused_mask] == -1)))
+                self.assertEqual(int(np.sum(fo["train"])), 24)
+                self.assertEqual(int(np.sum(fo["test"])), 12)
+
+            # Mutate ALL unused rows' labels, 31-mers, variants, and foundation embeddings:
+            # fitted artifacts on every fold must stay bit-for-bit identical.
+            mut_export, mut_vars, mut_fdoc = _mutate_outer_test_fold(
+                export, fx["isolates_variants"], fx["foundation_doc"], unused_mask
+            )
+            for f in range(3):
+                with self.subTest(fold=f):
+                    clean = _extract_fold_artifacts(
+                        export,
+                        fx["isolates_variants"],
+                        fx["foundation_doc"],
+                        fx["target_genes"],
+                        fx["regions"],
+                        "study-whole",
+                        fold_path,
+                        fold_doc,
+                        target_fold=f,
+                    )
+                    mutated = _extract_fold_artifacts(
+                        mut_export,
+                        mut_vars,
+                        mut_fdoc,
+                        fx["target_genes"],
+                        fx["regions"],
+                        "study-whole",
+                        fold_path,
+                        fold_doc,
+                        target_fold=f,
+                    )
+                    _assert_fold_artifacts_identical(self, clean, mutated)
+
+
+class LeakyEncoderControlTests(unittest.TestCase):
+    """Refit five leaky encoders/selectors ourselves and prove invariance checks detect each."""
+
+    def test_control1_full_cohort_variant_vocabulary_is_detected(self):
         with tempfile.TemporaryDirectory() as td:
             fx = build_synthetic_dataset(Path(td))
             export = CMP.ExportDataset(fx["export_dir"])
@@ -225,13 +400,12 @@ class PlantedFaultLeakageDetectionTests(unittest.TestCase):
             _, mut_vars, _ = _mutate_outer_test_fold(
                 export, fx["isolates_variants"], fx["foundation_doc"], fo["test"]
             )
-            # Leaky encoder: fits on entire cohort instead of train_idx.
             e_clean = FT.ProteinVariantEncoder(target_genes=fx["target_genes"]).fit(fx["isolates_variants"])
             e_mut = FT.ProteinVariantEncoder(target_genes=fx["target_genes"]).fit(mut_vars)
             self.assertNotEqual(e_clean.vocabulary_, e_mut.vocabulary_)
             self.assertNotEqual(e_clean.state_fingerprint(), e_mut.state_fingerprint())
 
-    def test_fault2_full_cohort_burden_scaler_is_caught(self):
+    def test_control2_full_cohort_burden_scaler_is_detected(self):
         with tempfile.TemporaryDirectory() as td:
             fx = build_synthetic_dataset(Path(td))
             export = CMP.ExportDataset(fx["export_dir"])
@@ -245,7 +419,7 @@ class PlantedFaultLeakageDetectionTests(unittest.TestCase):
             self.assertNotEqual(b_clean.mean_.tobytes(), b_mut.mean_.tobytes())
             self.assertNotEqual(b_clean.state_fingerprint(), b_mut.state_fingerprint())
 
-    def test_fault3_full_cohort_foundation_pca_is_caught(self):
+    def test_control3_full_cohort_foundation_pca_is_detected(self):
         with tempfile.TemporaryDirectory() as td:
             fx = build_synthetic_dataset(Path(td))
             export = CMP.ExportDataset(fx["export_dir"])
@@ -264,7 +438,7 @@ class PlantedFaultLeakageDetectionTests(unittest.TestCase):
             self.assertNotEqual(f_clean.components_.tobytes(), f_mut.components_.tobytes())
             self.assertNotEqual(f_clean.state_fingerprint(), f_mut.state_fingerprint())
 
-    def test_fault4_outer_test_lambda_selection_is_caught(self):
+    def test_control4_outer_test_lambda_selection_is_detected(self):
         with tempfile.TemporaryDirectory() as td:
             fx = build_synthetic_dataset(Path(td))
             export = CMP.ExportDataset(fx["export_dir"])
@@ -292,7 +466,7 @@ class PlantedFaultLeakageDetectionTests(unittest.TestCase):
             lam_flipped = leaky_pick(~export.y[te_idx])
             self.assertNotEqual(lam_clean, lam_flipped)
 
-    def test_fault5_outer_test_included_in_refit_is_caught(self):
+    def test_control5_outer_test_included_in_refit_is_detected(self):
         with tempfile.TemporaryDirectory() as td:
             fx = build_synthetic_dataset(Path(td))
             export = CMP.ExportDataset(fx["export_dir"])

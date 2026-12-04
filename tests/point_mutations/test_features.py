@@ -25,47 +25,48 @@ from tests.point_mutations.common import (
     synthetic_del,
     synthetic_locus,
     synthetic_region,
+    synthetic_sample_ids,
 )
 
 
 class ProteinVariantEncoderTests(unittest.TestCase):
     def test_train_only_vocabulary_and_unseen_variant_count(self):
-        loc1 = synthetic_locus(1)
-        loc2 = synthetic_locus(2)
+        loc_1 = synthetic_locus(1)
+        loc_2 = synthetic_locus(2)
         loc_off = synthetic_locus(99)
-        c1 = synthetic_change("MIS", 12)
-        c_syn1 = synthetic_change("SYN", 18)
-        c_off = synthetic_change("MIS", 5)
-        c2 = synthetic_change("MIS", 22)
-        c_u1 = synthetic_change("MIS", 25)
-        c_u2 = synthetic_change("MIS", 32)
-        c_syn2 = synthetic_change("SYN", 90)
+        c_1 = synthetic_change("mis", 12)
+        c_syn_1 = synthetic_change("syn", 18)
+        c_off = synthetic_change("mis", 5)
+        c_2 = synthetic_change("mis", 22)
+        c_u1 = synthetic_change("mis", 25)
+        c_u2 = synthetic_change("mis", 32)
+        c_syn_2 = synthetic_change("syn", 90)
 
         train = [
             [
-                {"gene": loc1, "change": c1, "pos": 12, "kind": "missense"},
-                {"gene": loc1, "change": c1, "pos": 12, "kind": "missense"},  # duplicate ignored
-                {"gene": loc1, "change": c_syn1, "pos": 18, "kind": "synonymous"},  # excluded by default
+                {"gene": loc_1, "change": c_1, "pos": 12, "kind": "missense"},
+                {"gene": loc_1, "change": c_1, "pos": 12, "kind": "missense"},  # duplicate ignored
+                {"gene": loc_1, "change": c_syn_1, "pos": 18, "kind": "synonymous"},  # excluded by default
                 {"gene": loc_off, "change": c_off, "pos": 5, "kind": "missense"},  # outside target_genes
             ],
             [
-                {"gene": loc2, "change": c2, "pos": 22, "kind": "missense"},
+                {"gene": loc_2, "change": c_2, "pos": 22, "kind": "missense"},
             ],
         ]
         test = [
             [
-                {"gene": loc1, "change": c1, "pos": 12, "kind": "missense"},
-                {"gene": loc1, "change": c_u1, "pos": 25, "kind": "missense"},  # unseen 1
-                {"gene": loc2, "change": c_u2, "pos": 32, "kind": "missense"},  # unseen 2
-                {"gene": loc2, "change": c_u2, "pos": 32, "kind": "missense"},  # dup unseen counted once
-                {"gene": loc1, "change": c_syn2, "pos": 90, "kind": "synonymous"},  # ignored
+                {"gene": loc_1, "change": c_1, "pos": 12, "kind": "missense"},
+                {"gene": loc_1, "change": c_u1, "pos": 25, "kind": "missense"},  # unseen 1
+                {"gene": loc_2, "change": c_u2, "pos": 32, "kind": "missense"},  # unseen 2
+                {"gene": loc_2, "change": c_u2, "pos": 32, "kind": "missense"},  # dup unseen counted once
+                {"gene": loc_1, "change": c_syn_2, "pos": 90, "kind": "synonymous"},  # ignored
             ],
             [],
         ]
-        enc = FT.ProteinVariantEncoder(target_genes=[loc1, loc2])
+        enc = FT.ProteinVariantEncoder(target_genes=[loc_1, loc_2])
         X_tr = enc.fit_transform(train)
-        self.assertEqual(enc.vocabulary_, ((loc1, c1), (loc2, c2)))
-        self.assertEqual(enc.feature_names_, (f"{loc1}:{c1}", f"{loc2}:{c2}", "unseen_variant_count"))
+        self.assertEqual(enc.vocabulary_, ((loc_1, c_1), (loc_2, c_2)))
+        self.assertEqual(enc.feature_names_, (f"{loc_1}:{c_1}", f"{loc_2}:{c_2}", "unseen_variant_count"))
         np.testing.assert_array_equal(X_tr, np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]))
 
         vocab_before = enc.vocabulary_
@@ -73,35 +74,64 @@ class ProteinVariantEncoderTests(unittest.TestCase):
         self.assertEqual(enc.vocabulary_, vocab_before)
         np.testing.assert_array_equal(X_te, np.array([[1.0, 0.0, 2.0], [0.0, 0.0, 0.0]]))
 
-    def test_catalogue_only_and_union_modes_and_support_bounds(self):
-        loc3 = synthetic_locus(3)
-        c_cat = synthetic_change("MIS", 12)
-        c_hi = synthetic_change("MIS", 32)
-        c_lo = synthetic_change("MIS", 25)
+    def test_catalogue_only_union_modes_and_exact_upper_support_bound(self):
+        loc_3 = synthetic_locus(3)
+        c_cat = synthetic_change("mis", 12)
+        c_all = synthetic_change("mis", 15)
+        c_hi = synthetic_change("mis", 32)
+        c_lo = synthetic_change("mis", 25)
 
         train = [
-            [{"gene": loc3, "change": c_hi, "kind": "missense"}],
-            [{"gene": loc3, "change": c_hi, "kind": "missense"}],
-            [{"gene": loc3, "change": c_lo, "kind": "missense"}],
+            [{"gene": loc_3, "change": c_all, "kind": "missense"}, {"gene": loc_3, "change": c_hi, "kind": "missense"}],
+            [{"gene": loc_3, "change": c_all, "kind": "missense"}, {"gene": loc_3, "change": c_hi, "kind": "missense"}],
+            [{"gene": loc_3, "change": c_all, "kind": "missense"}, {"gene": loc_3, "change": c_hi, "kind": "missense"}],
+            [{"gene": loc_3, "change": c_all, "kind": "missense"}, {"gene": loc_3, "change": c_lo, "kind": "missense"}],
         ]
         cat_only = FT.ProteinVariantEncoder(
-            target_genes=[loc3],
-            frozen_catalogue_variants=[(loc3, c_cat)],
+            target_genes=[loc_3],
+            frozen_catalogue_variants=[(loc_3, c_cat)],
             vocabulary_mode="catalogue_only",
         )
         X_cat = cat_only.fit_transform(train)
-        self.assertEqual(cat_only.vocabulary_, ((loc3, c_cat),))
-        # Every isolate carries 1 unseen non-catalogue variant.
-        np.testing.assert_array_equal(X_cat, np.array([[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]]))
+        self.assertEqual(cat_only.vocabulary_, ((loc_3, c_cat),))
+        np.testing.assert_array_equal(X_cat, np.array([[0.0, 2.0], [0.0, 2.0], [0.0, 2.0], [0.0, 2.0]]))
 
+        # With n_train=4 and max_support_margin=1, upper bound is exactly 3:
+        # c_hi (support 3) must be kept while c_all (support 4) is excluded.
+        bounded = FT.ProteinVariantEncoder(
+            target_genes=[loc_3],
+            vocabulary_mode="train_only",
+            min_support=2,
+            max_support_margin=1,
+        )
+        bounded.fit(train)
+        self.assertEqual(bounded.vocabulary_, ((loc_3, c_hi),))
+
+        # With max_support_margin=0, upper bound is n_train=4 so c_all is kept too.
         union = FT.ProteinVariantEncoder(
-            target_genes=[loc3],
-            frozen_catalogue_variants=[(loc3, c_cat)],
+            target_genes=[loc_3],
+            frozen_catalogue_variants=[(loc_3, c_cat)],
             vocabulary_mode="train_union_catalogue",
             min_support=2,
+            max_support_margin=0,
         )
         union.fit(train)
-        self.assertEqual(union.vocabulary_, ((loc3, c_cat), (loc3, c_hi)))
+        self.assertEqual(union.vocabulary_, ((loc_3, c_cat), (loc_3, c_all), (loc_3, c_hi)))
+
+    def test_refusal_message_omits_gene_and_change_names(self):
+        loc_1 = synthetic_locus(1)
+        loc_out = synthetic_locus(77)
+        chg_out = synthetic_change("secret", 888)
+        with self.assertRaises(FT.FeatureError) as ctx:
+            FT.ProteinVariantEncoder(
+                target_genes=[loc_1],
+                frozen_catalogue_variants=[(loc_out, chg_out)],
+            )
+        msg = str(ctx.exception)
+        self.assertIn("entry 0 of 1", msg)
+        self.assertIn("1 target genes", msg)
+        self.assertNotIn(loc_out, msg)
+        self.assertNotIn(chg_out, msg)
 
     def test_transform_before_fit_raises(self):
         enc = FT.ProteinVariantEncoder()
@@ -110,70 +140,114 @@ class ProteinVariantEncoderTests(unittest.TestCase):
 
 
 class BurdenEncoderTests(unittest.TestCase):
-    def test_gene_and_region_burden_counts_and_train_only_standardization(self):
-        loc3 = synthetic_locus(3)
-        reg3 = synthetic_region(3)
+    def test_gene_and_region_burden_counts_dedupe_boundaries_stop_gained_and_population_sd(self):
+        loc_3 = synthetic_locus(3)
+        reg_3 = synthetic_region(3)
         regions = [
-            {"gene": loc3, "region": reg3, "start": 20, "end": 60},
+            {"gene": loc_3, "region": reg_3, "start": 20, "end": 60},
         ]
+        # Row 0: duplicate entry inside region counted once; stop_gained counted as truncating (not nonsynonymous);
+        #        variant ending on exact region start (pos_start=15, pos_end=20) must overlap [20, 60];
+        #        variant ending at 19 (pos_end=19) must not overlap [20, 60].
+        # Row 1: indel starting on exact region end (pos_start=60, pos_end=64) must overlap [20, 60];
+        #        point variant at 61 must not overlap [20, 60].
         train = [
             [
-                {"gene": loc3, "change": synthetic_change("MIS", 32), "pos": 32, "kind": "missense"},
-                {"gene": loc3, "change": synthetic_change("SYN", 90), "pos": 90, "kind": "synonymous"},
+                {"gene": loc_3, "change": synthetic_change("mis", 20), "pos_start": 15, "pos_end": 20, "kind": "missense"},
+                {"gene": loc_3, "change": synthetic_change("mis", 20), "pos_start": 15, "pos_end": 20, "kind": "missense"},
+                {"gene": loc_3, "change": synthetic_change("stop", 25), "pos": 25, "kind": "stop_gained"},
+                {"gene": loc_3, "change": synthetic_change("syn", 19), "pos_start": 15, "pos_end": 19, "kind": "synonymous"},
             ],
             [
-                {"gene": loc3, "change": synthetic_del(58, 64), "pos_start": 58, "pos_end": 64, "kind": "inframe_deletion"},
-                {"gene": loc3, "change": synthetic_change("STOP", 25), "pos": 25, "kind": "nonsense"},
+                {"gene": loc_3, "change": synthetic_del(60, 64), "pos_start": 60, "pos_end": 64, "kind": "inframe_deletion"},
+                {"gene": loc_3, "change": synthetic_change("syn", 61), "pos": 61, "kind": "synonymous"},
             ],
         ]
-        enc_raw = FT.BurdenEncoder(target_genes=[loc3], regions=regions, standardize=False)
+        enc_raw = FT.BurdenEncoder(target_genes=[loc_3], regions=regions, standardize=False)
         X_raw = enc_raw.fit_transform(train)
         self.assertEqual(
             enc_raw.feature_names_,
             (
-                f"gene:{loc3}:synonymous",
-                f"gene:{loc3}:nonsynonymous",
-                f"gene:{loc3}:truncating",
-                f"gene:{loc3}:indel",
-                f"region:{loc3}:{reg3}:synonymous",
-                f"region:{loc3}:{reg3}:nonsynonymous",
-                f"region:{loc3}:{reg3}:truncating",
-                f"region:{loc3}:{reg3}:indel",
+                f"gene:{loc_3}:synonymous",
+                f"gene:{loc_3}:nonsynonymous",
+                f"gene:{loc_3}:truncating",
+                f"gene:{loc_3}:indel",
+                f"region:{loc_3}:{reg_3}:synonymous",
+                f"region:{loc_3}:{reg_3}:nonsynonymous",
+                f"region:{loc_3}:{reg_3}:truncating",
+                f"region:{loc_3}:{reg_3}:indel",
             ),
         )
-        # Row 0: gene syn=1, nonsyn=1; region nonsyn=1 (pos 90 outside synthetic region 20..60)
-        # Row 1: gene trunc=1, indel=1; region trunc=1, indel=1 (span 58..64 overlaps 20..60)
+        # Row 0: gene syn=1, nonsyn=1 (deduped), trunc=1 (stop_gained), indel=0;
+        #        region syn=0 (15..19 outside), nonsyn=1 (15..20 touches start=20), trunc=1, indel=0
+        # Row 1: gene syn=1, nonsyn=0, trunc=0, indel=1;
+        #        region syn=0 (61 outside), nonsyn=0, trunc=0, indel=1 (60..64 touches end=60)
         expected = np.array([
-            [1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
         ])
         np.testing.assert_array_equal(X_raw, expected)
 
-        enc_std = FT.BurdenEncoder(target_genes=[loc3], regions=regions, standardize=True)
+        # Standardizer uses population SD (ddof=0): for column [1.0, 0.0], mean=0.5, pop sd=0.5, scale=2.0.
+        enc_std = FT.BurdenEncoder(target_genes=[loc_3], regions=regions, standardize=True)
         X_std = enc_std.fit_transform(train)
+        self.assertAlmostEqual(float(enc_std.mean_[1]), 0.5, places=12)
+        self.assertAlmostEqual(float(enc_std.scale_[1]), 2.0, places=12)
+        np.testing.assert_allclose(X_std[:, 1], np.array([1.0, -1.0]), atol=1e-12)
         # Constant region synonymous column gets scale 0 -> 0.0 even on test with a nonzero count.
         self.assertEqual(enc_std.scale_[4], 0.0)
         self.assertTrue(np.all(np.isfinite(X_std)))
-        test_mut = [[{"gene": loc3, "change": synthetic_change("SYN", 35), "pos": 35, "kind": "synonymous"}]]
+        test_mut = [[{"gene": loc_3, "change": synthetic_change("syn", 35), "pos": 35, "kind": "synonymous"}]]
         X_te = enc_std.transform(test_mut)
         self.assertEqual(X_te[0, 4], 0.0)
 
-    def test_invalid_region_or_unknown_kind_raises(self):
-        loc1 = synthetic_locus(1)
-        loc3 = synthetic_locus(3)
-        reg1 = synthetic_region(1)
-        reg3 = synthetic_region(3)
+    def test_standardizer_uses_population_sd_on_known_column(self):
+        X = np.array([[0.0], [2.0]], dtype=np.float64)
+        mean, scale = FT._fit_standardizer(X)
+        self.assertAlmostEqual(float(mean[0]), 1.0, places=12)
+        self.assertAlmostEqual(float(scale[0]), 1.0, places=12)
+
+    def test_invalid_region_or_unknown_kind_refuses_without_printing_names(self):
+        loc_1 = synthetic_locus(1)
+        loc_out = synthetic_locus(83)
+        reg_1 = synthetic_region(1)
+        reg_out = synthetic_region(83)
+        chg_bad = synthetic_change("badkind", 44)
+
+        with self.assertRaises(FT.FeatureError) as ctx_reg:
+            FT.BurdenEncoder(target_genes=[loc_1], regions=[{"gene": loc_out, "region": reg_out, "start": 20, "end": 60}])
+        msg_reg = str(ctx_reg.exception)
+        self.assertIn("region spec 0 of 1", msg_reg)
+        self.assertNotIn(loc_out, msg_reg)
+        self.assertNotIn(reg_out, msg_reg)
+
+        with self.assertRaises(FT.FeatureError) as ctx_dup:
+            FT.BurdenEncoder(
+                target_genes=[loc_1],
+                regions=[
+                    {"gene": loc_1, "region": reg_1, "start": 10, "end": 20},
+                    {"gene": loc_1, "region": reg_1, "start": 30, "end": 40},
+                ],
+            )
+        msg_dup = str(ctx_dup.exception)
+        self.assertIn("region spec 1 of 2", msg_dup)
+        self.assertNotIn(loc_1, msg_dup)
+        self.assertNotIn(reg_1, msg_dup)
+
         with self.assertRaises(FT.FeatureError):
-            FT.BurdenEncoder(target_genes=[loc1], regions=[{"gene": loc3, "region": reg3, "start": 20, "end": 60}])
-        with self.assertRaises(FT.FeatureError):
-            FT.BurdenEncoder(target_genes=[loc1], regions=[{"gene": loc1, "region": reg1, "start": 40, "end": 10}])
-        enc = FT.BurdenEncoder(target_genes=[loc1])
-        with self.assertRaisesRegex(FT.FeatureError, "known variant kind"):
-            enc.fit([[{"gene": loc1, "change": synthetic_change("MIS", 12), "pos": 12, "kind": "unknown_kind"}]])
+            FT.BurdenEncoder(target_genes=[loc_1], regions=[{"gene": loc_1, "region": reg_1, "start": 40, "end": 10}])
+
+        enc = FT.BurdenEncoder(target_genes=[loc_1])
+        with self.assertRaisesRegex(FT.FeatureError, "known variant kind") as ctx_kind:
+            enc.fit([[{"gene": loc_1, "change": chg_bad, "pos": 12, "kind": "unknown_kind"}]])
+        msg_kind = str(ctx_kind.exception)
+        self.assertIn("isolate 0 of 1, entry 0 of 1", msg_kind)
+        self.assertNotIn(loc_1, msg_kind)
+        self.assertNotIn(chg_bad, msg_kind)
 
 
 class FoundationScoreAdapterTests(unittest.TestCase):
-    def test_missing_or_invalid_exposure_audit_is_refused(self):
+    def test_missing_or_invalid_exposure_audit_and_dup_json_keys_are_refused(self):
         with tempfile.TemporaryDirectory() as td:
             fx = build_synthetic_dataset(Path(td))
             bad = copy.deepcopy(fx["foundation_doc"])
@@ -186,7 +260,13 @@ class FoundationScoreAdapterTests(unittest.TestCase):
             with self.assertRaisesRegex(EA.AuditError, "AlphaGenome"):
                 FT.FoundationScoreAdapter(ag2, export_meta=fx["export_meta"])
 
-    def test_alignment_to_export_and_fold_file_and_pca_determinism(self):
+            raw_text = fx["foundation_file"].read_text(encoding="utf-8").strip()
+            dup_path = Path(td) / "dup_foundation.json"
+            dup_path.write_text(raw_text[:-1] + ', "dataset": "synthetic_species__ciprofloxacin"}', encoding="utf-8")
+            with self.assertRaisesRegex(EA.AuditError, "duplicate key"):
+                FT.FoundationScoreAdapter(dup_path, export_meta=fx["export_meta"])
+
+    def test_alignment_to_export_and_fold_file_including_unused_ids(self):
         with tempfile.TemporaryDirectory() as td:
             fx = build_synthetic_dataset(Path(td))
             adapter = FT.FoundationScoreAdapter(
@@ -207,11 +287,23 @@ class FoundationScoreAdapterTests(unittest.TestCase):
             self.assertEqual(X_te.shape, (15, 4))
             self.assertEqual(adapter.feature_names_, ("pc_0", "pc_1", "pc_2", "pc_3"))
 
-            # Aligning strictly via fold_doc alone works identically.
+            # Aligning via fold_doc that explicitly contains train + unused samples must keep unused IDs.
+            samples = fx["samples"]
+            fold_with_unused = {
+                "format": "grm-fold-file-v1",
+                "dataset": fx["dataset_id"],
+                "scheme": "study-whole",
+                "test": [samples[:10], samples[10:20], samples[20:30]],
+                "train": samples[30:38],
+                "unused": samples[38:],
+            }
+            self.assertEqual(set(FT.fold_file_samples(fold_with_unused)), set(samples))
+            self.assertEqual(len(FT.fold_file_samples(fold_with_unused)), len(samples))
+
             adapter_ff = FT.FoundationScoreAdapter(
                 fx["foundation_doc"],
-                fold_doc=fx["fold_doc"],
-                sample_order=fx["samples"],
+                fold_doc=fold_with_unused,
+                sample_order=samples,
                 standardize=True,
                 pca_components=4,
             )
@@ -219,6 +311,88 @@ class FoundationScoreAdapterTests(unittest.TestCase):
             X_te_2 = adapter_ff.transform(te_idx)
             np.testing.assert_array_equal(X_tr, X_tr_2)
             np.testing.assert_array_equal(X_te, X_te_2)
+
+    def test_pca_centering_sign_canonical_transform_and_more_components_than_rows(self):
+        # Off-centre matrix: asymmetric mean [100.0, 200.0] (not orthogonal to [1, -1]),
+        # with variance lying strictly along [1, -1] so both uncentred PCA fit and
+        # uncentred PCA transform produce large errors.
+        X_off = np.array(
+            [
+                [100.0 + 3.0, 200.0 - 3.0],
+                [100.0 + 1.0, 200.0 - 1.0],
+                [100.0 - 1.0, 200.0 + 1.0],
+                [100.0 - 3.0, 200.0 + 3.0],
+            ],
+            dtype=np.float64,
+        )
+        comps = FT._deterministic_pca_components(X_off, n_components=1)
+        expected_dir = np.array([[1.0 / np.sqrt(2.0), -1.0 / np.sqrt(2.0)]], dtype=np.float64)
+        # Canonical sign: largest-abs coordinate must be strictly positive.
+        self.assertGreater(float(comps[0, int(np.argmax(np.abs(comps[0])))]), 0.0)
+        np.testing.assert_allclose(comps, expected_dir, atol=1e-12)
+
+        # Also test through FoundationScoreAdapter(standardize=False, pca_components=1):
+        # transform must center by pca_center_ so training rows map to zero-mean fitted scores.
+        ids = synthetic_sample_ids(4, seed=701)
+        manifest_off = {
+            "format": "grm-rep-foundation-v1",
+            "dataset": "syn_pca_offcenter",
+            "representation_kind": "embedding",
+            "exposure_audit": sample_exposure_audit(),
+            "samples": ids,
+            "feature_names": ["f0", "f1"],
+            "values": X_off.tolist(),
+        }
+        ad_off = FT.FoundationScoreAdapter(manifest_off, standardize=False, pca_components=1)
+        idx_4 = np.arange(4, dtype=np.int64)
+        scores_tr = ad_off.fit_transform(idx_4)
+        expected_scores = (X_off - np.mean(X_off, axis=0)) @ expected_dir.T
+        np.testing.assert_allclose(scores_tr, expected_scores, atol=1e-12)
+        self.assertAlmostEqual(float(np.mean(scores_tr)), 0.0, places=12)
+
+        # More requested PCA components (12) than rows (5) must cap at k = min(12, 5, 8) = 5 without IndexError.
+        rng = np.random.default_rng(702)
+        X_small_n = rng.normal(5.0, 2.0, size=(5, 8))
+        ids_5 = synthetic_sample_ids(5, seed=702)
+        manifest_wide = {
+            "format": "grm-rep-foundation-v1",
+            "dataset": "syn_pca_small_n",
+            "representation_kind": "embedding",
+            "exposure_audit": sample_exposure_audit(),
+            "samples": ids_5,
+            "feature_names": [f"dim_{j}" for j in range(8)],
+            "values": X_small_n.tolist(),
+        }
+        ad_wide = FT.FoundationScoreAdapter(manifest_wide, standardize=False, pca_components=12)
+        scores_5 = ad_wide.fit_transform(np.arange(5, dtype=np.int64))
+        self.assertEqual(ad_wide.components_.shape, (5, 8))
+        self.assertEqual(scores_5.shape, (5, 5))
+        for i in range(5):
+            row = ad_wide.components_[i]
+            self.assertGreater(float(row[int(np.argmax(np.abs(row)))]), 0.0)
+
+    def test_mean_imputation_differs_from_median_on_skewed_column(self):
+        ids = synthetic_sample_ids(5, seed=703)
+        manifest = {
+            "format": "grm-rep-foundation-v1",
+            "dataset": "syn_skewed_impute",
+            "representation_kind": "embedding",
+            "exposure_audit": sample_exposure_audit(),
+            "samples": ids,
+            "feature_names": ["skew_col", "clean_col"],
+            "values": [
+                [0.0, 1.0],
+                [0.0, 2.0],
+                [0.0, 3.0],
+                [100.0, 4.0],
+                [None, 5.0],
+            ],
+        }
+        ad = FT.FoundationScoreAdapter(manifest, standardize=False, impute_missing=True)
+        X = ad.fit_transform(np.arange(5, dtype=np.int64))
+        # Training mean of [0, 0, 0, 100] is 25.0 (whereas median would be 0.0).
+        self.assertAlmostEqual(float(ad.impute_means_[0]), 25.0, places=12)
+        self.assertAlmostEqual(float(X[4, 0]), 25.0, places=12)
 
     def test_npy_loading_and_sha256_verification(self):
         with tempfile.TemporaryDirectory() as td:
@@ -241,18 +415,27 @@ class FoundationScoreAdapterTests(unittest.TestCase):
             idx = np.arange(len(fx["samples"]), dtype=np.int64)
             np.testing.assert_array_equal(ad_inline.fit_transform(idx), ad_npy.fit_transform(idx))
 
-            # Tampered hash must be refused.
             manifest["values_sha256"] = "0" * 64
             with self.assertRaisesRegex(FT.FeatureError, "sha256 mismatch"):
                 FT.FoundationScoreAdapter(manifest, export_meta=fx["export_meta"], base_dir=td_path)
 
-    def test_sample_mismatch_and_missing_value_gating(self):
+    def test_sample_mismatch_extra_sample_and_missing_value_gating(self):
         with tempfile.TemporaryDirectory() as td:
             fx = build_synthetic_dataset(Path(td))
+            unlisted_id = synthetic_sample_ids(1, seed=9999)[0]
+
+            # Replaced sample (missing=1, extra=1) is refused.
             bad_samples = copy.deepcopy(fx["foundation_doc"])
-            bad_samples["samples"][0] = "999.9999"
+            bad_samples["samples"][0] = unlisted_id
             with self.assertRaisesRegex(FT.FeatureError, "sample mismatch"):
                 FT.FoundationScoreAdapter(bad_samples, export_meta=fx["export_meta"])
+
+            # Superset manifest with all target samples plus 1 extra sample (missing=0, extra=1) must be refused.
+            extra_manifest = copy.deepcopy(fx["foundation_doc"])
+            extra_manifest["samples"].append(unlisted_id)
+            extra_manifest["values"].append([0.0] * len(extra_manifest["feature_names"]))
+            with self.assertRaisesRegex(FT.FeatureError, "missing=0, extra=1"):
+                FT.FoundationScoreAdapter(extra_manifest, export_meta=fx["export_meta"])
 
             with_nan = copy.deepcopy(fx["foundation_doc"])
             with_nan["values"][0][0] = None
