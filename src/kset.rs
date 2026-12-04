@@ -955,6 +955,7 @@ mod tests {
 
     #[test]
     fn fingerprint_fasta_matches_kset_digest_and_species_sketch_for_plain_and_gz() {
+        // All sequences and genome identifiers in this test are synthetic/made-up.
         let dir = tempfile::tempdir().unwrap();
         let mut rng = ChaCha8Rng::seed_from_u64(42);
         let c1: Vec<u8> = (0..12_000)
@@ -964,9 +965,9 @@ mod tests {
             .map(|_| b"ACGT"[rng.random_range(0..4)])
             .collect();
         let fasta_text = [b">c1 desc\n".as_slice(), &c1, b"\n>c2\n", &c2, b"\n"].concat();
-        let plain = dir.path().join("g.fna");
+        let plain = dir.path().join("syn_g.fna");
         std::fs::write(&plain, &fasta_text).unwrap();
-        let gz = dir.path().join("g.fna.gz");
+        let gz = dir.path().join("syn_g.fna.gz");
         let mut enc =
             flate2::write::GzEncoder::new(File::create(&gz).unwrap(), flate2::Compression::fast());
         enc.write_all(&fasta_text).unwrap();
@@ -989,13 +990,19 @@ mod tests {
             Some(&values31[..1000.min(values31.len())])
         );
 
-        let sp_sketch =
-            crate::species_check::sketch_fasta("g", &plain, &KmerSpace::new(21), 1000).unwrap();
+        let sp_sketch = crate::species_check::sketch_fasta(
+            "syn_g",
+            &plain,
+            &KmerSpace::new(crate::species_check::K),
+            crate::species_check::SKETCH,
+        )
+        .unwrap();
         assert_eq!(fp_plain.sketch_k21, sp_sketch.sketch);
     }
 
     #[test]
     fn assembly_sha256_normalizes_layout_and_separates_from_kset_identity() {
+        // All sequences and genome identifiers in this test are synthetic/made-up.
         let dir = tempfile::tempdir().unwrap();
         let mut rng = ChaCha8Rng::seed_from_u64(99);
         let c1: String = (0..500)
@@ -1039,5 +1046,93 @@ mod tests {
         assert_eq!(f1.sha256_k31, f3.sha256_k31);
         assert_ne!(f1.assembly_sha256, f3.assembly_sha256);
         assert_eq!(f3.contigs, 3);
+    }
+
+    #[test]
+    fn fingerprint_hashes_pin_endianness_whitespace_strand_and_contig_boundaries() {
+        // All inputs and sequences in this test are synthetic/made-up.
+        // Kills K02: sha256_kmers encodes u64 values in little-endian byte order.
+        let sample_vals = [1u64, 0x0102_0304_0506_0708u64];
+        let mut expected_ctx = ring::digest::Context::new(&ring::digest::SHA256);
+        for v in sample_vals {
+            expected_ctx.update(&v.to_le_bytes());
+        }
+        let expected_le = hex_digest(expected_ctx.finish().as_ref());
+        assert_eq!(sha256_kmers(&sample_vals), expected_le);
+
+        // Kills K03: normalize_acgtn skips all ASCII whitespace including tabs and CR.
+        assert_eq!(normalize_acgtn(b"ac\tGT\r\n "), b"ACGT");
+        let dir = tempfile::tempdir().unwrap();
+        let clean = dir.path().join("clean.fna");
+        let tabbed = dir.path().join("tabbed.fna");
+        let mut rng = ChaCha8Rng::seed_from_u64(314);
+        let bases: String = (0..120)
+            .map(|_| b"ACGT"[rng.random_range(0..4)] as char)
+            .collect();
+        std::fs::write(&clean, format!(">c1\n{bases}\n")).unwrap();
+        std::fs::write(
+            &tabbed,
+            format!(">c1\n{}\t{}\r\n", &bases[..60], &bases[60..]),
+        )
+        .unwrap();
+        let fp_clean = fingerprint_fasta(&clean, 31, 21, 50).unwrap();
+        let fp_tabbed = fingerprint_fasta(&tabbed, 31, 21, 50).unwrap();
+        assert_eq!(fp_clean.assembly_sha256, fp_tabbed.assembly_sha256);
+
+        // Kills K06: canonicalize_contig picks the lexicographically smaller strand.
+        assert_eq!(canonicalize_contig(b"TTTT"), b"AAAA");
+        assert_eq!(canonicalize_contig(b"AAAA"), b"AAAA");
+        assert_eq!(canonicalize_contig(b"GGGG"), b"CCCC");
+
+        // Kills K08: sha256_normalized_contigs length-delimits each contig so two
+        // 2-contig sets with the same sorted concatenation hash differently.
+        let mut split_a = vec![canonicalize_contig(b"AAAA"), canonicalize_contig(b"GGGG")];
+        let mut split_b = vec![canonicalize_contig(b"AA"), canonicalize_contig(b"AACCCC")];
+        assert_eq!(split_a, vec![b"AAAA".to_vec(), b"CCCC".to_vec()]);
+        assert_eq!(split_b, vec![b"AA".to_vec(), b"AACCCC".to_vec()]);
+        assert_eq!(
+            [split_a[0].as_slice(), split_a[1].as_slice()].concat(),
+            [split_b[0].as_slice(), split_b[1].as_slice()].concat()
+        );
+        assert_ne!(
+            sha256_normalized_contigs(&mut split_a),
+            sha256_normalized_contigs(&mut split_b)
+        );
+    }
+
+    #[test]
+    fn fingerprint_sketch_k21_matches_species_check_with_ambiguous_bases() {
+        // All sequences and genome identifiers in this test are synthetic/made-up.
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = ChaCha8Rng::seed_from_u64(2026);
+        let alphabet = b"ACGTACGTACGTACGTACGTNRY";
+        let mut buf = Vec::new();
+        for c in 0..4 {
+            buf.extend_from_slice(format!(">syn_contig_{c}\n").as_bytes());
+            for _ in 0..10_000 {
+                buf.push(alphabet[rng.random_range(0..alphabet.len())]);
+            }
+            buf.push(b'\n');
+        }
+        let path = dir.path().join("syn_parity.fna");
+        std::fs::write(&path, &buf).unwrap();
+
+        let fp = fingerprint_fasta(
+            &path,
+            31,
+            crate::species_check::K,
+            crate::species_check::SKETCH,
+        )
+        .unwrap();
+        let sp = crate::species_check::sketch_fasta(
+            "syn_parity",
+            &path,
+            &KmerSpace::new(crate::species_check::K),
+            crate::species_check::SKETCH,
+        )
+        .unwrap();
+        assert_eq!(fp.sketch_k21.len(), crate::species_check::SKETCH);
+        assert_eq!(fp.sketch_k21, sp.sketch);
+        assert_eq!(fp.bp, sp.length);
     }
 }

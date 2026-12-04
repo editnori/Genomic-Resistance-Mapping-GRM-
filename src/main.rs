@@ -868,6 +868,12 @@ enum Dedup {
             value_parser = RangedU64ValueParser::<usize>::new().range(1..)
         )]
         sketch_size: usize,
+        /// Optional worker thread count (defaults to Rayon global pool / RAYON_NUM_THREADS).
+        #[arg(
+            long,
+            value_parser = RangedU64ValueParser::<usize>::new().range(1..)
+        )]
+        threads: Option<usize>,
         /// Output directory for `manifest.json` and `records.jsonl`.
         #[arg(long)]
         out: PathBuf,
@@ -892,13 +898,13 @@ enum Dedup {
         #[arg(long)]
         synonym_map: Vec<PathBuf>,
         /// Optional JSON file of species-specific `(near_dup_threshold, close_relative_threshold)`
-        /// validated on permitted development records.
+        /// overrides.
         #[arg(long)]
         thresholds: Option<PathBuf>,
-        /// Fallback Mash near-duplicate threshold for species absent from `--thresholds`.
+        /// Unvalidated default Mash near-duplicate cut-off for species absent from `--thresholds`.
         #[arg(long, default_value_t = grm::dedup::DEFAULT_NEAR_DUP_THRESHOLD)]
         near_dup_threshold: f64,
-        /// Fallback Mash close-relative diagnostic threshold for species absent from `--thresholds`.
+        /// Unvalidated default Mash close-relative review cut-off for species absent from `--thresholds`.
         #[arg(long, default_value_t = grm::dedup::DEFAULT_CLOSE_RELATIVE_THRESHOLD)]
         close_relative_threshold: f64,
         /// k-mer length for canonical digests when no reference index is given.
@@ -929,6 +935,12 @@ enum Dedup {
             value_parser = RangedU64ValueParser::<usize>::new().range(1..)
         )]
         index_hashes: usize,
+        /// Optional worker thread count (defaults to Rayon global pool / RAYON_NUM_THREADS).
+        #[arg(
+            long,
+            value_parser = RangedU64ValueParser::<usize>::new().range(1..)
+        )]
+        threads: Option<usize>,
         /// Output directory for `summary.json`, `decisions.jsonl`,
         /// `components.json`, and `subject_groups.json`.
         #[arg(long)]
@@ -1417,6 +1429,7 @@ fn dedup_cmd(what: Dedup) -> Result<()> {
             k_digest,
             k_sketch,
             sketch_size,
+            threads,
             out,
         } => {
             let manifest = grm::dedup::build_index(&grm::dedup::IndexConfig {
@@ -1430,6 +1443,7 @@ fn dedup_cmd(what: Dedup) -> Result<()> {
                 k_digest,
                 k_sketch,
                 sketch_size,
+                threads,
                 out_dir: out.clone(),
             })?;
             eprintln!(
@@ -1455,6 +1469,7 @@ fn dedup_cmd(what: Dedup) -> Result<()> {
             k_sketch,
             sketch_size,
             index_hashes,
+            threads,
             out,
         } => {
             let res = grm::dedup::screen(&grm::dedup::ScreenConfig {
@@ -1470,6 +1485,7 @@ fn dedup_cmd(what: Dedup) -> Result<()> {
                 k_sketch,
                 sketch_size,
                 index_hashes,
+                threads,
                 out_dir: out.clone(),
             })?;
             let f = &res.summary.funnel;
@@ -7816,26 +7832,68 @@ mod tests {
 
     #[test]
     fn dedup_cli_index_and_screen_round_trip() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        fn syn_dna(mut state: u64, len: usize) -> String {
+            let mut out = String::with_capacity(len);
+            for _ in 0..len {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let base = b"ACGT"[((state >> 32) & 3) as usize] as char;
+                out.push(base);
+            }
+            out
+        }
+        fn syn_num12(mut state: u64) -> u64 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            900_000_000_000 + (state % 99_999_999_999)
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let ref_fa = dir.path().join("ref_fa");
         let q_fa = dir.path().join("q_fa");
         std::fs::create_dir_all(&ref_fa).unwrap();
         std::fs::create_dir_all(&q_fa).unwrap();
-        let seq_a = "ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT";
-        let seq_b = "TTTTCCCCAAAAGGGGTTTTCCCCAAAAGGGGTTTTCCCCAAAAGGGGTTTT";
-        std::fs::write(ref_fa.join("562.1.fna"), format!(">c1\n{seq_a}\n")).unwrap();
-        std::fs::write(q_fa.join("ext_1.fna"), format!(">c1\n{seq_b}\n")).unwrap();
+
+        let ref_id = format!("syn_cli_ref_{:012}", syn_num12(11));
+        let q_id = format!("syn_cli_q_{:012}", syn_num12(22));
+        let ref_bio = format!("{}{:012}", "SAMN", syn_num12(33));
+        let q_bio = format!("{}{:012}", "SAMN", syn_num12(44));
+        let seq_a = syn_dna(101, 500);
+        let seq_b = syn_dna(202, 500);
+        std::fs::write(
+            ref_fa.join(format!("{ref_id}.fna")),
+            format!(">c1\n{seq_a}\n"),
+        )
+        .unwrap();
+        std::fs::write(q_fa.join(format!("{q_id}.fna")), format!(">c1\n{seq_b}\n")).unwrap();
 
         let ref_meta = dir.path().join("ref.jsonl");
         std::fs::write(
             &ref_meta,
-            "{\"genome_id\":\"562.1\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMN1\"}\n",
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "genome_id": ref_id,
+                    "species": "Escherichia coli",
+                    "biosample_accession": ref_bio,
+                })
+            ),
         )
         .unwrap();
         let q_meta = dir.path().join("query.jsonl");
         std::fs::write(
             &q_meta,
-            "{\"genome_id\":\"ext_1\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMN2\"}\n",
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "genome_id": q_id,
+                    "species": "Escherichia coli",
+                    "biosample_accession": q_bio,
+                })
+            ),
         )
         .unwrap();
 
@@ -7849,6 +7907,8 @@ mod tests {
             ref_meta.to_str().unwrap(),
             "--fasta-dir",
             ref_fa.to_str().unwrap(),
+            "--threads",
+            "2",
             "--out",
             idx_dir.to_str().unwrap(),
         ])
@@ -7865,6 +7925,8 @@ mod tests {
             q_meta.to_str().unwrap(),
             "--query-fasta-dir",
             q_fa.to_str().unwrap(),
+            "--threads",
+            "2",
             "--out",
             out_dir.to_str().unwrap(),
         ])
@@ -7874,7 +7936,14 @@ mod tests {
         let summary: serde_json::Value =
             serde_json::from_slice(&std::fs::read(out_dir.join("summary.json")).unwrap()).unwrap();
         assert_eq!(summary["schema"], grm::dedup::SCREEN_SCHEMA);
-        assert_eq!(summary["claim_scope"], grm::dedup::CLAIM_SCOPE);
+        assert_eq!(summary["claim_scope"]["queries_screened"], 1);
+        assert_eq!(summary["claim_scope"]["reference_records_checked"], 1);
+        assert!(summary["claim_scope"]["checks_run"].is_array());
+        assert!(
+            !summary["claim_scope"]
+                .to_string()
+                .contains("zero_detected_overlap")
+        );
         assert_eq!(summary["sealed_set_status"], grm::dedup::SEALED_SET_STATUS);
         assert_eq!(summary["funnel"]["total_queries"], 1);
         assert_eq!(summary["funnel"]["certified_clean"], 1);

@@ -12,18 +12,23 @@
 //! - Accession and alias equivalence (through a pluggable `--synonym-map` for
 //!   INSDC/ENA/NCBI links such as `SAMEA`<->`ERS`, `SAMN`<->`SRS`,
 //!   `PRJEB`<->`ERP`, and run-to-sample links): `D1` assembly (`GCA_`/`GCF_`
-//!   numeric core ignoring prefix and version), `D2` BioSample/SRA, and
-//!   same-species normalized `STRAIN`.
+//!   numeric core ignoring prefix and version) and `D2` BioSample/SRA exclude
+//!   at stage 1 (`C4_ref_metadata`), while same-species normalized `STRAIN`
+//!   matches without accession or sequence identity are routed to
+//!   `UNRESOLVED_OVERLAP`.
 //! - Normalized assembly content identity (`EXACT_ASSEMBLY`: SHA-256 over
 //!   strand-canonical uppercase ACGTN contigs sorted lexicographically).
 //! - Canonical k-mer-set identity (`EXACT_KSET`: `sha256_k31` when both sides
 //!   carry it, else `fnv64_k31` matched against `counted.json` digests with
 //!   k-mer count verification).
 //! - Genomic Mash distance (`SketchIndex` inverted MinHash candidate filter
-//!   verified with exact [`crate::cluster::mash_distance`]): near-duplicates
-//!   (`NEAR_DUP`, `<= near_dup_threshold`) separated from close relatives
-//!   (`CLOSE_RELATIVE`, in `(near_dup_threshold, close_relative_threshold]`),
-//!   using species-specific thresholds (`--thresholds`).
+//!   verified with exact [`crate::cluster::mash_distance`] and a Wilson score
+//!   sketch error band at `z = SKETCH_ERROR_BAND_Z`): clear near-duplicates
+//!   (`NEAR_DUP`, upper bound `<= near_dup_threshold` or exact distance `0.0 <=
+//!   near_dup_threshold`) are separated from clear close relatives
+//!   (`CLOSE_RELATIVE`), while pairs whose confidence interval straddles either
+//!   cut-off are routed to `UNRESOLVED_OVERLAP`. Default cut-offs (`0.0005` and
+//!   `0.001`) are unvalidated defaults.
 //! - Study-overlap tags (`SHARED_BIOPROJECT`, `SHARED_PMID`) kept separate
 //!   from isolate identity.
 //! - Longitudinal patient grouping (`subject_id`) kept separate from
@@ -32,10 +37,11 @@
 //!
 //! ## Epistemic limits
 //!
-//! Every screen report records `claim_scope: "zero_detected_overlap_under_stated_checks"`
-//! and `sealed_set_status: "unqueried_unknown"`. Unopened sealed records are
-//! never queried by default, and accession gaps in either reference or query
-//! cohorts make metadata overlap counts lower bounds.
+//! Every screen report records `claim_scope` naming only the checks that ran
+//! and the query/reference counts each covered (with no overlap verdict), and
+//! `sealed_set_status: "unqueried_unknown"`. Unopened sealed records are never
+//! queried by default, and accession gaps in either reference or query cohorts
+//! make metadata overlap counts lower bounds.
 
 use crate::cluster;
 use crate::curate;
@@ -53,8 +59,8 @@ use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Write};
+use std::path::{Component, Path, PathBuf};
 
 /// Version tag for reference index manifests written by `grm dedup index`.
 pub const INDEX_SCHEMA: &str = "grm-dedup-index-v1";
@@ -62,8 +68,6 @@ pub const INDEX_SCHEMA: &str = "grm-dedup-index-v1";
 pub const SCREEN_SCHEMA: &str = "grm-dedup-screen-v1";
 /// Version tag for species-specific threshold configuration files.
 pub const THRESHOLDS_SCHEMA: &str = "grm-dedup-thresholds-v1";
-/// Explicit epistemic scope recorded in every screen report.
-pub const CLAIM_SCOPE: &str = "zero_detected_overlap_under_stated_checks";
 /// Explicit sealed-set status recorded in every index and screen report.
 pub const SEALED_SET_STATUS: &str = "unqueried_unknown";
 
@@ -71,8 +75,18 @@ pub const DEFAULT_K_DIGEST: usize = 31;
 pub const DEFAULT_K_SKETCH: usize = 21;
 pub const DEFAULT_SKETCH_SIZE: usize = species::SKETCH;
 pub const DEFAULT_INDEX_HASHES: usize = 64;
+/// Unvalidated default Mash near-duplicate cut-off. Validated species-specific
+/// cut-offs on real records require a separate approved protocol.
 pub const DEFAULT_NEAR_DUP_THRESHOLD: f64 = 0.0005;
+/// Unvalidated default Mash close-relative cut-off. Validated species-specific
+/// cut-offs on real records require a separate approved protocol.
 pub const DEFAULT_CLOSE_RELATIVE_THRESHOLD: f64 = 0.001;
+/// Normal quantile `z` used for the Wilson score sketch error band around
+/// `near_dup_threshold` and `close_relative_threshold`.
+pub const SKETCH_ERROR_BAND_Z: f64 = 3.5;
+/// Maximum number of reference records fingerprinted per batch before writing
+/// to `records.jsonl` and releasing per-record buffers.
+pub const INDEX_BATCH_SIZE: usize = 256;
 
 // ---------------------------------------------------------------- ordering & normalization
 
@@ -96,125 +110,395 @@ fn genome_id_key(id: &str) -> GenomeIdKey<'_> {
 }
 
 /// Deterministic total order over genome ids: R0 `(taxon, suffix)` integer-pair
-/// order for BV-BRC ids, lexicographical order for all other ids, with
-/// `taxon.suffix` ids ordered before non-numeric ids so transitivity holds on
+/// order for numeric-pair ids, lexicographical order for all other ids, with
+/// numeric-pair ids ordered before non-numeric ids so transitivity holds on
 /// mixed batches.
 pub fn compare_genome_ids(a: &str, b: &str) -> Ordering {
     genome_id_key(a).cmp(&genome_id_key(b))
 }
 
-fn is_placeholder(upper: &str) -> bool {
+fn collapse_upper(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase()
+}
+
+fn is_placeholder_collapsed(upper: &str) -> bool {
+    if upper.is_empty() {
+        return true;
+    }
+    if upper.bytes().all(|b| b.is_ascii_punctuation() || b == b' ') {
+        return true;
+    }
     matches!(
         upper,
-        "" | "-"
-            | "."
-            | "NA"
-            | "N/A"
+        "NA" | "N/A"
+            | "N.A."
+            | "N.A"
+            | "ND"
+            | "N/D"
+            | "N.D."
+            | "N.D"
+            | "NAN"
             | "NONE"
             | "NULL"
+            | "NIL"
             | "MISSING"
+            | "MISSING DATA"
             | "UNKNOWN"
-            | "NOT APPLICABLE"
-            | "NOT COLLECTED"
-            | "NOT PROVIDED"
+            | "UNK"
             | "UNAVAILABLE"
+            | "NOT APPLICABLE"
+            | "NOT AVAILABLE"
+            | "NOT COLLECTED"
+            | "NOT DETERMINED"
+            | "NOT PROVIDED"
+            | "NOT REPORTED"
+            | "NOT SPECIFIED"
+            | "NOT KNOWN"
+            | "NOT GIVEN"
+            | "NOT FOUND"
+            | "NOT RECORDED"
+            | "NOT STATED"
+            | "NO DATA"
+            | "NO INFO"
+            | "NO INFORMATION"
+            | "NO VALUE"
+            | "NO ID"
+            | "TBD"
+            | "PENDING"
+            | "UNASSIGNED"
+            | "UNSPECIFIED"
+            | "EMPTY"
+            | "BLANK"
+            | "OTHER"
+            | "VARIOUS"
+            | "MIXED"
+            | "UNCLASSIFIED"
+            | "UNDETECTED"
+            | "UNVERIFIED"
+            | "UNREPORTED"
+            | "REDACTED"
+            | "WITHHELD"
+            | "OMITTED"
+            | "ABSENT"
+            | "NOT_APPLICABLE"
+            | "NOT_AVAILABLE"
+            | "NOT_COLLECTED"
+            | "NOT_DETERMINED"
+            | "NOT_PROVIDED"
+            | "NOT_REPORTED"
+            | "NOT_SPECIFIED"
+            | "NO_DATA"
     )
 }
 
-fn split_multi_tokens(raw: &str) -> Vec<String> {
-    raw.split(|c: char| matches!(c, ',' | ';' | '|') || c.is_whitespace())
-        .map(|tok| tok.trim().to_ascii_uppercase())
-        .filter(|tok| !is_placeholder(tok))
-        .collect()
-}
-
-/// Normalizes a single assembly accession under R0: uppercase, trim, and for
-/// `GCA_`/`GCF_` extract the numeric core ignoring prefix and `.version` so
-/// GenBank and RefSeq copies share one key (`ASM:<digits>`).
-pub fn normalize_assembly_token(raw: &str) -> Option<String> {
-    let up = raw.trim().to_ascii_uppercase();
-    if is_placeholder(&up) {
-        return None;
+/// True when `raw` (trimmed, whitespace-collapsed, or with `_`/`-` normalized
+/// to spaces) is a known missing-value placeholder.
+pub fn is_placeholder(raw: &str) -> bool {
+    let up = collapse_upper(raw);
+    if is_placeholder_collapsed(&up) {
+        return true;
     }
-    if let Some(rest) = up.strip_prefix("GCA_").or_else(|| up.strip_prefix("GCF_")) {
-        let core = rest.split('.').next().unwrap_or(rest);
-        if !core.is_empty() && core.bytes().all(|b| b.is_ascii_digit()) {
-            return Some(format!("ASM:{core}"));
+    if up.contains('_') || up.contains('-') {
+        let spaced = up
+            .replace(['_', '-'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if is_placeholder_collapsed(&spaced) {
+            return true;
         }
     }
-    Some(up)
+    false
+}
+
+fn split_multi_tokens_with_prefix(raw: &str, strip_prefix: Option<&str>) -> Vec<String> {
+    let whole = collapse_upper(raw);
+    if is_placeholder(&whole) {
+        return Vec::new();
+    }
+    if let Some(pref) = strip_prefix
+        && let Some(rest) = whole.strip_prefix(pref)
+        && is_placeholder(rest.trim())
+    {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for seg in raw.split([',', ';', '|']) {
+        let seg_up = collapse_upper(seg);
+        if is_placeholder(&seg_up) {
+            continue;
+        }
+        if let Some(pref) = strip_prefix
+            && let Some(rest) = seg_up.strip_prefix(pref)
+            && is_placeholder(rest.trim())
+        {
+            continue;
+        }
+        for tok in seg.split_whitespace() {
+            let tok_up = tok.trim().to_ascii_uppercase();
+            if !is_placeholder(&tok_up) {
+                out.push(tok_up);
+            }
+        }
+    }
+    out
+}
+
+fn is_digits_in_range(s: &str, min_len: usize, max_len: usize) -> bool {
+    (min_len..=max_len).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Counts of non-placeholder accession tokens rejected by strict per-field
+/// shape validation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MalformedAccessionCounts {
+    pub total: usize,
+    pub assembly: usize,
+    pub biosample: usize,
+    pub sra: usize,
+    pub bioproject: usize,
+    pub pmid: usize,
+}
+
+impl MalformedAccessionCounts {
+    fn add_assign(&mut self, other: &Self) {
+        self.total += other.total;
+        self.assembly += other.assembly;
+        self.biosample += other.biosample;
+        self.sra += other.sra;
+        self.bioproject += other.bioproject;
+        self.pmid += other.pmid;
+    }
+}
+
+/// Normalizes a single assembly accession under R0: uppercase, trim, require a
+/// valid `GCA_` or `GCF_` prefix followed by 9 to 12 digits and an optional
+/// `.version` (1 to 4 digits), or an already-canonical `ASM:<9..=12 digits>`
+/// key. GenBank and RefSeq copies share one key (`ASM:<digits>`). Rejects bare
+/// numbers, short numbers, and non-assembly prefixes.
+pub fn normalize_assembly_token(raw: &str) -> Option<String> {
+    let up = collapse_upper(raw);
+    if is_placeholder(&up) || up.contains(' ') {
+        return None;
+    }
+    if let Some(core) = up.strip_prefix("ASM:") {
+        return is_digits_in_range(core, 9, 12).then(|| format!("ASM:{core}"));
+    }
+    if let Some(rest) = up.strip_prefix("GCA_").or_else(|| up.strip_prefix("GCF_")) {
+        let mut parts = rest.split('.');
+        let core = parts.next().unwrap_or("");
+        let version = parts.next();
+        if parts.next().is_some() {
+            return None;
+        }
+        if !is_digits_in_range(core, 9, 12) {
+            return None;
+        }
+        if let Some(ver) = version
+            && !is_digits_in_range(ver, 1, 4)
+        {
+            return None;
+        }
+        return Some(format!("ASM:{core}"));
+    }
+    None
+}
+
+fn is_valid_biosample_token(tok: &str) -> bool {
+    if let Some(rest) = tok
+        .strip_prefix("SAMN")
+        .or_else(|| tok.strip_prefix("SAMD"))
+    {
+        return is_digits_in_range(rest, 8, 12);
+    }
+    if let Some(rest) = tok
+        .strip_prefix("SAMEA")
+        .or_else(|| tok.strip_prefix("SAMEG"))
+        .or_else(|| tok.strip_prefix("SAMEC"))
+        .or_else(|| tok.strip_prefix("SAME"))
+    {
+        return is_digits_in_range(rest, 6, 12);
+    }
+    if let Some(rest) = tok
+        .strip_prefix("SRS")
+        .or_else(|| tok.strip_prefix("ERS"))
+        .or_else(|| tok.strip_prefix("DRS"))
+    {
+        return is_digits_in_range(rest, 6, 12);
+    }
+    false
+}
+
+fn is_valid_sra_token(tok: &str) -> bool {
+    // Runs (SRR/ERR/DRR), experiments (SRX/ERX/DRX), and sample accessions
+    // (SRS/ERS/DRS) are isolate-level. Study/project accessions (SRP/ERP/DRP,
+    // PRJ*) and submissions (SRA/ERA/DRA) are rejected here.
+    for prefix in [
+        "SRR", "ERR", "DRR", "SRX", "ERX", "DRX", "SRS", "ERS", "DRS",
+    ] {
+        if let Some(rest) = tok.strip_prefix(prefix) {
+            return is_digits_in_range(rest, 6, 12);
+        }
+    }
+    false
+}
+
+fn is_valid_bioproject_token(tok: &str) -> bool {
+    for prefix in ["PRJNA", "PRJEB", "PRJDB", "PRJEA", "PRJDA", "PRJNB"] {
+        if let Some(rest) = tok.strip_prefix(prefix) {
+            return is_digits_in_range(rest, 4, 12);
+        }
+    }
+    for prefix in ["SRP", "ERP", "DRP"] {
+        if let Some(rest) = tok.strip_prefix(prefix) {
+            return is_digits_in_range(rest, 6, 12);
+        }
+    }
+    false
+}
+
+fn is_valid_pmid_token(tok: &str) -> bool {
+    is_digits_in_range(tok, 5, 12)
+}
+
+/// Splits, validates, and normalizes assembly accessions, returning the sorted
+/// deduplicated valid keys and the count of malformed non-placeholder tokens.
+pub fn normalize_assembly_keys_checked(raw: &[String]) -> (Vec<String>, usize) {
+    let mut set = BTreeSet::new();
+    let mut malformed = 0usize;
+    for item in raw {
+        for tok in split_multi_tokens_with_prefix(item, None) {
+            if let Some(norm) = normalize_assembly_token(&tok) {
+                set.insert(norm);
+            } else {
+                malformed += 1;
+            }
+        }
+    }
+    (set.into_iter().collect(), malformed)
 }
 
 /// Splits and normalizes assembly accessions into a sorted deduplicated list.
 pub fn normalize_assembly_keys(raw: &[String]) -> Vec<String> {
+    normalize_assembly_keys_checked(raw).0
+}
+
+/// Normalizes and validates BioSample accessions (trim, uppercase, strip
+/// optional `BIOSAMPLE:` prefix), returning valid keys and malformed count.
+pub fn normalize_biosample_keys_checked(raw: &[String]) -> (Vec<String>, usize) {
     let mut set = BTreeSet::new();
+    let mut malformed = 0usize;
     for item in raw {
-        for tok in split_multi_tokens(item) {
-            if let Some(norm) = normalize_assembly_token(&tok) {
-                set.insert(norm);
+        for tok in split_multi_tokens_with_prefix(item, Some("BIOSAMPLE:")) {
+            let clean = tok.strip_prefix("BIOSAMPLE:").unwrap_or(&tok);
+            if is_placeholder(clean) {
+                continue;
+            }
+            if is_valid_biosample_token(clean) {
+                set.insert(clean.to_string());
+            } else {
+                malformed += 1;
             }
         }
     }
-    set.into_iter().collect()
+    (set.into_iter().collect(), malformed)
 }
 
 /// Normalizes BioSample accessions (trim, uppercase, strip optional
 /// `BIOSAMPLE:` prefix).
 pub fn normalize_biosample_keys(raw: &[String]) -> Vec<String> {
+    normalize_biosample_keys_checked(raw).0
+}
+
+/// Splits, validates, and normalizes SRA/ENA/DDBJ run/experiment/sample
+/// accessions, returning valid keys and malformed count.
+pub fn normalize_sra_keys_checked(raw: &[String]) -> (Vec<String>, usize) {
     let mut set = BTreeSet::new();
+    let mut malformed = 0usize;
     for item in raw {
-        for tok in split_multi_tokens(item) {
-            let clean = tok.strip_prefix("BIOSAMPLE:").unwrap_or(&tok);
-            if !is_placeholder(clean) {
-                set.insert(clean.to_string());
+        for tok in split_multi_tokens_with_prefix(item, None) {
+            if is_valid_sra_token(&tok) {
+                set.insert(tok);
+            } else {
+                malformed += 1;
             }
         }
     }
-    set.into_iter().collect()
+    (set.into_iter().collect(), malformed)
 }
 
 /// Splits and normalizes SRA/ENA/DDBJ run/sample accessions under R0
 /// (separators `,`, `;`, `|`, whitespace; each token uppercase).
 pub fn normalize_sra_keys(raw: &[String]) -> Vec<String> {
+    normalize_sra_keys_checked(raw).0
+}
+
+/// Splits, validates, and normalizes BioProject / study accessions, returning
+/// valid keys and malformed count.
+pub fn normalize_bioproject_keys_checked(raw: &[String]) -> (Vec<String>, usize) {
     let mut set = BTreeSet::new();
+    let mut malformed = 0usize;
     for item in raw {
-        for tok in split_multi_tokens(item) {
-            set.insert(tok);
+        for seg in item.split([',', ';', '|']) {
+            let seg_up = collapse_upper(seg);
+            if is_placeholder(&seg_up) {
+                continue;
+            }
+            let seg_stripped = seg_up.strip_prefix("BIOPROJECT:").unwrap_or(&seg_up).trim();
+            if is_placeholder(seg_stripped) {
+                continue;
+            }
+            for tok in seg_stripped.split_whitespace() {
+                let clean = tok.strip_prefix("BIOPROJECT:").unwrap_or(tok);
+                if !is_placeholder(clean) {
+                    if is_valid_bioproject_token(clean) {
+                        set.insert(clean.to_string());
+                    } else {
+                        malformed += 1;
+                    }
+                }
+            }
         }
     }
-    set.into_iter().collect()
+    (set.into_iter().collect(), malformed)
 }
 
 /// Splits and normalizes BioProject / study accessions.
 pub fn normalize_bioproject_keys(raw: &[String]) -> Vec<String> {
+    normalize_bioproject_keys_checked(raw).0
+}
+
+/// Splits, validates, and normalizes PubMed identifiers (strips optional
+/// `PMID:` prefix), returning valid keys and malformed count.
+pub fn normalize_pmid_keys_checked(raw: &[String]) -> (Vec<String>, usize) {
     let mut set = BTreeSet::new();
+    let mut malformed = 0usize;
     for item in raw {
-        for tok in split_multi_tokens(item) {
-            let clean = tok.strip_prefix("BIOPROJECT:").unwrap_or(&tok);
-            if !is_placeholder(clean) {
+        for tok in split_multi_tokens_with_prefix(item, Some("PMID:")) {
+            let clean = tok.strip_prefix("PMID:").unwrap_or(&tok);
+            if is_placeholder(clean) {
+                continue;
+            }
+            if is_valid_pmid_token(clean) {
                 set.insert(clean.to_string());
+            } else {
+                malformed += 1;
             }
         }
     }
-    set.into_iter().collect()
+    (set.into_iter().collect(), malformed)
 }
 
 /// Splits and normalizes PubMed identifiers (strips optional `PMID:` prefix).
 pub fn normalize_pmid_keys(raw: &[String]) -> Vec<String> {
-    let mut set = BTreeSet::new();
-    for item in raw {
-        for tok in split_multi_tokens(item) {
-            let clean = tok.strip_prefix("PMID:").unwrap_or(&tok);
-            if !is_placeholder(clean) {
-                set.insert(clean.to_string());
-            }
-        }
-    }
-    set.into_iter().collect()
+    normalize_pmid_keys_checked(raw).0
 }
 
 /// Normalizes a strain label under R0: trim, collapse runs of whitespace to one
-/// ASCII space, and uppercase.
+/// ASCII space, and uppercase. Returns `None` for any placeholder form.
 pub fn normalize_strain(raw: Option<&str>) -> Option<String> {
     let raw = raw?;
     let collapsed: Vec<&str> = raw.split_whitespace().collect();
@@ -225,7 +509,8 @@ pub fn normalize_strain(raw: Option<&str>) -> Option<String> {
     (!is_placeholder(&up)).then_some(up)
 }
 
-/// Normalizes a longitudinal patient / subject identifier.
+/// Normalizes a longitudinal patient / subject identifier. Returns `None` for
+/// any placeholder form.
 pub fn normalize_subject_id(raw: Option<&str>) -> Option<String> {
     let raw = raw?;
     let collapsed: Vec<&str> = raw.split_whitespace().collect();
@@ -236,14 +521,68 @@ pub fn normalize_subject_id(raw: Option<&str>) -> Option<String> {
     (!is_placeholder(&up)).then_some(up)
 }
 
+fn is_disallowed_species_epithet(word: &str) -> bool {
+    let low = word.trim_end_matches('.').to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "sp" | "spp"
+            | "cf"
+            | "aff"
+            | "gen"
+            | "genomosp"
+            | "subsp"
+            | "bacterium"
+            | "species"
+            | "strain"
+            | "isolate"
+            | "unknown"
+            | "unclassified"
+            | "unspecified"
+            | "other"
+            | "mixed"
+            | "group"
+            | "complex"
+    )
+}
+
+/// True when `species` is a valid two-word binomial species name (two
+/// non-placeholder alphabetic words, rejecting genus-only placeholders such as
+/// `Genus sp.` or `Genus spp.`).
+pub fn is_valid_two_word_species(species: &str) -> bool {
+    if is_placeholder(species) {
+        return false;
+    }
+    let words: Vec<&str> = species.split_whitespace().collect();
+    if words.len() != 2 {
+        return false;
+    }
+    let genus = words[0];
+    let epithet = words[1];
+    genus.len() >= 2
+        && epithet.len() >= 2
+        && genus.chars().next().is_some_and(char::is_uppercase)
+        && genus.bytes().all(|b| b.is_ascii_alphabetic())
+        && epithet.bytes().all(|b| b.is_ascii_alphabetic())
+        && !is_placeholder(genus)
+        && !is_placeholder(epithet)
+        && !is_disallowed_species_epithet(epithet)
+}
+
 /// Two-word species name under R2 (`src/curate.rs` `species_of`): the first two
-/// whitespace-separated words of `species`, else `genome_name`, when there are
-/// two words and the first starts with an uppercase letter.
+/// whitespace-separated words of `species`, else `genome_name`, when both are
+/// valid non-placeholder alphabetic species words (rejecting one-word species
+/// and genus-only placeholders like `Genus sp.`).
 pub fn normalize_species(species: Option<&str>, genome_name: Option<&str>) -> Option<String> {
     for candidate in [species, genome_name].into_iter().flatten() {
+        if is_placeholder(candidate) {
+            continue;
+        }
         let words: Vec<&str> = candidate.split_whitespace().take(2).collect();
         if words.len() == 2 && words[0].chars().next().is_some_and(char::is_uppercase) {
-            return Some(words.join(" "));
+            let joined = words.join(" ");
+            if is_valid_two_word_species(&joined) {
+                return Some(joined);
+            }
         }
     }
     None
@@ -393,25 +732,30 @@ impl SynonymMap {
     }
 
     /// Adds an equivalence link `(a, b)` in `domain`. Call [`Self::finalize`]
-    /// before querying if building manually.
+    /// before querying if building manually. Rejects placeholders and tokens
+    /// that do not match the domain's accession shape.
     pub fn add_pair(&mut self, domain: AliasDomain, a: &str, b: &str) {
         match domain {
             AliasDomain::Sample => {
-                let na = a.trim().to_ascii_uppercase();
-                let nb = b.trim().to_ascii_uppercase();
-                let na = na.strip_prefix("BIOSAMPLE:").unwrap_or(&na);
-                let nb = nb.strip_prefix("BIOSAMPLE:").unwrap_or(&nb);
-                if !is_placeholder(na) && !is_placeholder(nb) && na != nb {
+                let na = collapse_upper(a);
+                let nb = collapse_upper(b);
+                let na = na.strip_prefix("BIOSAMPLE:").unwrap_or(&na).trim();
+                let nb = nb.strip_prefix("BIOSAMPLE:").unwrap_or(&nb).trim();
+                let valid = |t: &str| {
+                    !is_placeholder(t) && (is_valid_biosample_token(t) || is_valid_sra_token(t))
+                };
+                if valid(na) && valid(nb) && na != nb {
                     self.sample.link(na.to_string(), nb.to_string());
                     self.pair_count += 1;
                 }
             }
             AliasDomain::Study => {
-                let na = a.trim().to_ascii_uppercase();
-                let nb = b.trim().to_ascii_uppercase();
-                let na = na.strip_prefix("BIOPROJECT:").unwrap_or(&na);
-                let nb = nb.strip_prefix("BIOPROJECT:").unwrap_or(&nb);
-                if !is_placeholder(na) && !is_placeholder(nb) && na != nb {
+                let na = collapse_upper(a);
+                let nb = collapse_upper(b);
+                let na = na.strip_prefix("BIOPROJECT:").unwrap_or(&na).trim();
+                let nb = nb.strip_prefix("BIOPROJECT:").unwrap_or(&nb).trim();
+                let valid = |t: &str| !is_placeholder(t) && is_valid_bioproject_token(t);
+                if valid(na) && valid(nb) && na != nb {
                     self.study.link(na.to_string(), nb.to_string());
                     self.pair_count += 1;
                 }
@@ -618,8 +962,9 @@ fn infer_alias_domain(a: &str, b: &str) -> AliasDomain {
 /// Species-specific genomic Mash distance thresholds.
 ///
 /// `near_dup_threshold` separates near-duplicate sequence copies from distinct
-/// isolates; `close_relative_threshold` bounds the close-relative diagnostic
-/// band (`near_dup_threshold < d <= close_relative_threshold`).
+/// isolates; `close_relative_threshold` bounds the close-relative review band
+/// (`near_dup_threshold < d <= close_relative_threshold`). The built-in default
+/// pair (`0.0005`, `0.001`) is an unvalidated default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SpeciesThresholds {
     pub near_dup_threshold: f64,
@@ -659,8 +1004,8 @@ fn default_thresholds_schema() -> String {
     THRESHOLDS_SCHEMA.to_string()
 }
 
-/// Resolved threshold policy combining species-specific overrides with a
-/// validated fallback.
+/// Resolved threshold policy combining species-specific overrides with an
+/// unvalidated default fallback.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ThresholdPolicy {
     pub default: SpeciesThresholds,
@@ -684,7 +1029,7 @@ impl ThresholdPolicy {
             near_dup_threshold: near_dup,
             close_relative_threshold: close_relative,
             basis: Some(
-                "cli fallback; validate species-specific thresholds on permitted development records"
+                "unvalidated default cut-offs; sourcing validated cut-offs on real records requires a separate approved protocol"
                     .to_string(),
             ),
         };
@@ -933,6 +1278,82 @@ impl SketchIndex {
     }
 }
 
+/// Counts `(shared, seen)` over the bottom-`s` union of two sorted MinHash
+/// sketches, matching [`cluster::jaccard`] exactly (`shared as f64 / seen as f64`).
+pub fn jaccard_counts(a: &[u64], b: &[u64], s: usize) -> (usize, usize) {
+    let (mut i, mut j, mut seen, mut shared) = (0, 0, 0, 0);
+    while seen < s && i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+            Ordering::Equal => {
+                shared += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+        seen += 1;
+    }
+    let seen = (seen + (a.len() - i) + (b.len() - j)).min(s);
+    (shared, seen)
+}
+
+/// Computes `(d_point, d_lo, d_hi)` for a bottom-`s` MinHash comparison using
+/// the Wilson score confidence interval on `shared / seen` at normal quantile
+/// `z`. When `subsampled == false` (both sketches hold complete k-mer sets with
+/// `seen < s`), sampling variance is zero and `d_lo == d_hi == d_point`.
+pub fn mash_distance_band(
+    shared: usize,
+    seen: usize,
+    k: usize,
+    z: f64,
+    subsampled: bool,
+) -> (f64, f64, f64) {
+    if seen == 0 {
+        return (1.0, 1.0, 1.0);
+    }
+    let p = shared as f64 / seen as f64;
+    let d_point = cluster::mash_distance(p, k);
+    if !subsampled || !z.is_finite() || z <= 0.0 {
+        return (d_point, d_point, d_point);
+    }
+    let n = seen as f64;
+    let z2 = z * z;
+    let denom = 1.0 + z2 / n;
+    let center = p + z2 / (2.0 * n);
+    let half = z * ((p * (1.0 - p)) / n + z2 / (4.0 * n * n)).sqrt();
+    let j_lo = ((center - half) / denom).clamp(0.0, 1.0);
+    let j_hi = ((center + half) / denom).clamp(0.0, 1.0);
+    // Mash distance decreases monotonically as Jaccard increases.
+    let d_lo = cluster::mash_distance(j_hi, k);
+    let d_hi = cluster::mash_distance(j_lo, k);
+    (d_point, d_lo.min(d_point), d_hi.max(d_point))
+}
+
+/// Exact upper observable Mash distance whose lower Wilson score bound at
+/// `(k, sketch_size, z)` can still satisfy `d_lo <= cutoff`. Used to expand
+/// `SketchIndex` candidate retrieval so no pair inside a cut-off error band is
+/// pruned before evaluation.
+pub fn search_max_distance(cutoff: f64, k: usize, sketch_size: usize, z: f64) -> f64 {
+    if !cutoff.is_finite() || cutoff < 0.0 {
+        return cutoff;
+    }
+    if cutoff == 0.0 || sketch_size == 0 || !z.is_finite() || z <= 0.0 {
+        return cutoff.clamp(0.0, 1.0);
+    }
+    if cutoff >= 1.0 {
+        return 1.0;
+    }
+    let e = (-(k as f64) * cutoff).exp();
+    let j_target = (e / (2.0 - e)).clamp(0.0, 1.0);
+    let sd = (j_target * (1.0 - j_target) / sketch_size as f64).sqrt();
+    let j_min = (j_target - z * sd).max(0.0);
+    if j_min <= 0.0 {
+        return 1.0;
+    }
+    (cluster::mash_distance(j_min, k) + 1e-12).min(1.0)
+}
+
 // ---------------------------------------------------------------- flexible metadata ingestion
 
 /// One genome metadata/provenance input row (compatible with `genomes.jsonl`,
@@ -947,6 +1368,7 @@ pub struct MetadataRow {
     pub sra_accessions: Vec<String>,
     pub bioproject_accessions: Vec<String>,
     pub pmids: Vec<String>,
+    pub malformed: MalformedAccessionCounts,
     pub strain: Option<String>,
     pub subject_id: Option<String>,
     pub fasta_path: Option<PathBuf>,
@@ -1033,14 +1455,13 @@ fn parse_metadata_line(line: &str) -> Result<MetadataRow> {
         .context("row has no genome_id, sample_id, or id")?;
     let raw_species = first_string(obj, &["species"]);
     let raw_genome_name = first_string(obj, &["genome_name"]);
-    let species = normalize_species(raw_species.as_deref(), raw_genome_name.as_deref())
-        .or_else(|| raw_species.filter(|s| !is_placeholder(&s.to_ascii_uppercase())));
+    let species = normalize_species(raw_species.as_deref(), raw_genome_name.as_deref());
     let species_slug = species
         .as_deref()
         .map(curate::slug)
         .filter(|s| !s.is_empty());
 
-    let assembly_accessions = normalize_assembly_keys(&collect_strings(
+    let (assembly_accessions, mal_asm) = normalize_assembly_keys_checked(&collect_strings(
         obj,
         &[
             "assembly_accession",
@@ -1049,7 +1470,7 @@ fn parse_metadata_line(line: &str) -> Result<MetadataRow> {
             "refseq_assembly_accession",
         ],
     ));
-    let biosample_accessions = normalize_biosample_keys(&collect_strings(
+    let (biosample_accessions, mal_bio) = normalize_biosample_keys_checked(&collect_strings(
         obj,
         &[
             "biosample_accession",
@@ -1058,7 +1479,7 @@ fn parse_metadata_line(line: &str) -> Result<MetadataRow> {
             "biosample",
         ],
     ));
-    let sra_accessions = normalize_sra_keys(&collect_strings(
+    let (sra_accessions, mal_sra) = normalize_sra_keys_checked(&collect_strings(
         obj,
         &[
             "sra_accession",
@@ -1067,7 +1488,7 @@ fn parse_metadata_line(line: &str) -> Result<MetadataRow> {
             "ena_run",
         ],
     ));
-    let bioproject_accessions = normalize_bioproject_keys(&collect_strings(
+    let (bioproject_accessions, mal_bp) = normalize_bioproject_keys_checked(&collect_strings(
         obj,
         &[
             "bioproject_accession",
@@ -1076,19 +1497,34 @@ fn parse_metadata_line(line: &str) -> Result<MetadataRow> {
             "study_accession",
         ],
     ));
-    let pmids = normalize_pmid_keys(&collect_strings(
+    let (pmids, mal_pmid) = normalize_pmid_keys_checked(&collect_strings(
         obj,
         &["pmid", "pmids", "publication", "publications", "pubmed_id"],
     ));
+    let malformed = MalformedAccessionCounts {
+        total: mal_asm + mal_bio + mal_sra + mal_bp + mal_pmid,
+        assembly: mal_asm,
+        biosample: mal_bio,
+        sra: mal_sra,
+        bioproject: mal_bp,
+        pmid: mal_pmid,
+    };
     let strain = normalize_strain(first_string(obj, &["strain"]).as_deref());
     let subject_id =
         normalize_subject_id(first_string(obj, &["subject_id", "patient_id"]).as_deref());
-    let fasta_path = first_string(obj, &["fasta_path"]).map(PathBuf::from);
+    let fasta_path = first_string(obj, &["fasta_path"])
+        .filter(|s| !is_placeholder(s))
+        .map(PathBuf::from);
 
-    let fnv64_k31 =
-        first_string(obj, &["fnv64_k31", "kset_digest"]).map(|s| s.to_ascii_lowercase());
-    let sha256_k31 = first_string(obj, &["sha256_k31"]).map(|s| s.to_ascii_lowercase());
-    let assembly_sha256 = first_string(obj, &["assembly_sha256"]).map(|s| s.to_ascii_lowercase());
+    let fnv64_k31 = first_string(obj, &["fnv64_k31", "kset_digest"])
+        .filter(|s| !is_placeholder(s))
+        .map(|s| s.to_ascii_lowercase());
+    let sha256_k31 = first_string(obj, &["sha256_k31"])
+        .filter(|s| !is_placeholder(s))
+        .map(|s| s.to_ascii_lowercase());
+    let assembly_sha256 = first_string(obj, &["assembly_sha256"])
+        .filter(|s| !is_placeholder(s))
+        .map(|s| s.to_ascii_lowercase());
     let n_kmers = optional_u64(obj, "n_kmers");
     let contigs = optional_u64(obj, "contigs").and_then(|c| u32::try_from(c).ok());
     let bp = optional_u64(obj, "bp").or_else(|| optional_u64(obj, "genome_length"));
@@ -1104,6 +1540,7 @@ fn parse_metadata_line(line: &str) -> Result<MetadataRow> {
         sra_accessions,
         bioproject_accessions,
         pmids,
+        malformed,
         strain,
         subject_id,
         fasta_path,
@@ -1137,6 +1574,7 @@ fn merge_metadata_row(dst: &mut MetadataRow, src: MetadataRow) {
     merge_sorted_vec(&mut dst.sra_accessions, src.sra_accessions);
     merge_sorted_vec(&mut dst.bioproject_accessions, src.bioproject_accessions);
     merge_sorted_vec(&mut dst.pmids, src.pmids);
+    dst.malformed.add_assign(&src.malformed);
     if dst.strain.is_none() {
         dst.strain = src.strain;
     }
@@ -1191,39 +1629,145 @@ fn read_metadata_jsonl(path: &Path) -> Result<Vec<MetadataRow>> {
     Ok(rows)
 }
 
+fn validate_safe_genome_id_filename(genome_id: &str, flag_name: &str) -> Result<()> {
+    ensure!(
+        !genome_id.is_empty()
+            && !genome_id.contains('/')
+            && !genome_id.contains('\\')
+            && !genome_id.contains('\0')
+            && !genome_id.contains("..")
+            && genome_id != ".",
+        "{genome_id}: unsafe genome_id for file lookup under {flag_name}"
+    );
+    let mut comps = Path::new(genome_id).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => bail!("{genome_id}: unsafe genome_id path components under {flag_name}"),
+    }
+}
+
+fn validate_relative_subpath(rel: &Path, label: &str, flag_name: &str) -> Result<()> {
+    let raw = rel.to_string_lossy();
+    ensure!(
+        !raw.is_empty() && !raw.contains('\0') && !raw.contains('\\'),
+        "{label}: invalid path under {flag_name}"
+    );
+    ensure!(
+        !rel.is_absolute(),
+        "{label}: absolute path {} is refused; paths must resolve under {flag_name}",
+        rel.display()
+    );
+    let mut saw_normal = false;
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) => saw_normal = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!(
+                    "{label}: path {} escapes {flag_name} and is refused",
+                    rel.display()
+                );
+            }
+        }
+    }
+    ensure!(
+        saw_normal,
+        "{label}: path {} must name a file under {flag_name}",
+        rel.display()
+    );
+    Ok(())
+}
+
+fn canonical_allowed_dir(dir: &Path, flag_name: &str) -> Result<PathBuf> {
+    let canon = std::fs::canonicalize(dir)
+        .with_context(|| format!("resolve {flag_name} directory {}", dir.display()))?;
+    ensure!(
+        canon.is_dir(),
+        "{flag_name} path {} is not a directory",
+        dir.display()
+    );
+    Ok(canon)
+}
+
+fn resolve_contained_file(
+    canon_dir: &Path,
+    rel: &Path,
+    flag_name: &str,
+    label: &str,
+) -> Result<Option<PathBuf>> {
+    validate_relative_subpath(rel, label, flag_name)?;
+    let mut prefix = canon_dir.to_path_buf();
+    for comp in rel.components() {
+        if let Component::Normal(seg) = comp {
+            prefix.push(seg);
+            match std::fs::symlink_metadata(&prefix) {
+                Ok(_) => {
+                    let canon = std::fs::canonicalize(&prefix).with_context(|| {
+                        format!(
+                            "{label}: cannot resolve {} inside {flag_name}",
+                            rel.display()
+                        )
+                    })?;
+                    ensure!(
+                        canon.starts_with(canon_dir),
+                        "{label}: path {} escapes {flag_name} directory",
+                        rel.display()
+                    );
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("{label}: inspect path {} under {flag_name}", rel.display())
+                    });
+                }
+            }
+        }
+    }
+    let canon = std::fs::canonicalize(&prefix)
+        .with_context(|| format!("{label}: resolve {} under {flag_name}", rel.display()))?;
+    ensure!(
+        canon.starts_with(canon_dir),
+        "{label}: path {} escapes {flag_name} directory",
+        rel.display()
+    );
+    ensure!(
+        canon.is_file(),
+        "{label}: resolved path {} under {flag_name} is not a regular file",
+        rel.display()
+    );
+    Ok(Some(canon))
+}
+
 fn resolve_fasta_for(
     genome_id: &str,
     explicit: Option<&Path>,
-    fasta_dir: Option<&Path>,
+    canon_fasta_dir: Option<&Path>,
+    flag_name: &str,
 ) -> Result<Option<PathBuf>> {
     if let Some(p) = explicit {
-        if p.is_absolute() {
-            ensure!(
-                p.is_file(),
-                "{genome_id}: explicit fasta_path {} does not exist",
+        validate_relative_subpath(p, genome_id, flag_name)?;
+        let Some(dir) = canon_fasta_dir else {
+            bail!(
+                "{genome_id}: explicit fasta_path {} refused because {flag_name} was not provided",
                 p.display()
             );
-            return Ok(Some(p.to_path_buf()));
-        }
-        if let Some(dir) = fasta_dir {
-            let joined = dir.join(p);
-            if joined.is_file() {
-                return Ok(Some(joined));
-            }
-        }
-        ensure!(
-            p.is_file(),
-            "{genome_id}: explicit fasta_path {} does not exist",
-            p.display()
-        );
-        return Ok(Some(p.to_path_buf()));
+        };
+        let resolved = resolve_contained_file(dir, p, flag_name, genome_id)?;
+        let Some(path) = resolved else {
+            bail!(
+                "{genome_id}: explicit fasta_path {} does not exist under {flag_name}",
+                p.display()
+            );
+        };
+        return Ok(Some(path));
     }
-    let Some(dir) = fasta_dir else {
+    let Some(dir) = canon_fasta_dir else {
         return Ok(None);
     };
+    validate_safe_genome_id_filename(genome_id, flag_name)?;
     for ext in ["fna.gz", "fna", "fa.gz", "fa", "fasta.gz", "fasta"] {
-        let candidate = dir.join(format!("{genome_id}.{ext}"));
-        if candidate.is_file() {
+        let rel = PathBuf::from(format!("{genome_id}.{ext}"));
+        if let Some(candidate) = resolve_contained_file(dir, &rel, flag_name, genome_id)? {
             return Ok(Some(candidate));
         }
     }
@@ -1280,13 +1824,12 @@ impl IndexRecord {
             && self.sra_accessions.is_empty()
     }
 
-    /// True when the record carries at least one sequence-derived fingerprint
-    /// (a non-empty MinHash sketch or canonical k-mer digest).
+    /// True when the record carries a non-empty MinHash sketch capable of
+    /// ruling out genomic near-duplicates. Digests alone (`sha256_k31`,
+    /// `fnv64_k31`, `assembly_sha256`) can detect exact copies but cannot rule
+    /// out near copies.
     pub fn has_sequence_fingerprint(&self) -> bool {
         self.sketch_k21.as_ref().is_some_and(|s| !s.is_empty())
-            || self.sha256_k31.is_some()
-            || self.fnv64_k31.is_some()
-            || self.assembly_sha256.is_some()
     }
 }
 
@@ -1307,6 +1850,8 @@ pub struct IndexCounts {
     pub with_assembly_sha256: usize,
     pub with_sketch_k21: usize,
     pub with_sketch_k31: usize,
+    #[serde(default)]
+    pub malformed_accessions: MalformedAccessionCounts,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1347,6 +1892,7 @@ pub struct IndexConfig {
     pub k_digest: usize,
     pub k_sketch: usize,
     pub sketch_size: usize,
+    pub threads: Option<usize>,
     pub out_dir: PathBuf,
 }
 
@@ -1363,6 +1909,7 @@ impl Default for IndexConfig {
             k_digest: DEFAULT_K_DIGEST,
             k_sketch: DEFAULT_K_SKETCH,
             sketch_size: DEFAULT_SKETCH_SIZE,
+            threads: None,
             out_dir: PathBuf::new(),
         }
     }
@@ -1374,6 +1921,19 @@ pub struct LoadedIndex {
     pub path: PathBuf,
     pub manifest: IndexManifest,
     pub records: Vec<IndexRecord>,
+}
+
+fn run_in_pool<R: Send>(threads: Option<usize>, f: impl FnOnce() -> R + Send) -> Result<R> {
+    if let Some(n) = threads {
+        ensure!(n >= 1, "--threads must be at least 1");
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build()
+            .context("build rayon thread pool")?;
+        Ok(pool.install(f))
+    } else {
+        Ok(f())
+    }
 }
 
 fn load_counted_paths(
@@ -1440,15 +2000,17 @@ struct CountedInfo {
 }
 
 fn load_species_sketch(
-    dir: &Path,
+    canon_dir: &Path,
     genome_id: &str,
     k_sketch: usize,
     sketch_size: usize,
+    flag_name: &str,
 ) -> Result<Option<GenomeSketch>> {
-    let path = dir.join(format!("{genome_id}.json"));
-    if !path.is_file() {
+    validate_safe_genome_id_filename(genome_id, flag_name)?;
+    let rel = PathBuf::from(format!("{genome_id}.json"));
+    let Some(path) = resolve_contained_file(canon_dir, &rel, flag_name, genome_id)? else {
         return Ok(None);
-    }
+    };
     let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
     let s: GenomeSketch =
         serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
@@ -1488,8 +2050,29 @@ fn compute_index_receipt(
     sha256(payload.as_bytes())
 }
 
+struct SerializedIndexItem {
+    line: Vec<u8>,
+    species_slug: Option<String>,
+    has_assembly_accession: bool,
+    has_biosample_accession: bool,
+    has_sra_accession: bool,
+    has_bioproject: bool,
+    has_pmid: bool,
+    has_strain: bool,
+    has_subject_id: bool,
+    accession_gap: bool,
+    has_fnv64_k31: bool,
+    has_sha256_k31: bool,
+    has_assembly_sha256: bool,
+    has_sketch_k21: bool,
+    has_sketch_k31: bool,
+    malformed: MalformedAccessionCounts,
+}
+
 /// Builds a compact versioned reference index (`grm-dedup-index-v1`) on disk
 /// without modifying any input metadata file (`genomes.jsonl` stays untouched).
+/// Fingerprints and serializes records in bounded deterministic batches so peak
+/// memory does not grow with the full output JSONL size.
 pub fn build_index(cfg: &IndexConfig) -> Result<IndexManifest> {
     ensure!(
         (MIN_K..=MAX_K).contains(&cfg.k_digest),
@@ -1505,6 +2088,17 @@ pub fn build_index(cfg: &IndexConfig) -> Result<IndexManifest> {
         !cfg.metadata.is_empty() || cfg.provenance.is_some(),
         "provide at least one --metadata JSONL or --provenance sidecar JSONL"
     );
+
+    let canon_fasta_dir = cfg
+        .fasta_dir
+        .as_deref()
+        .map(|d| canonical_allowed_dir(d, "--fasta-dir"))
+        .transpose()?;
+    let canon_sketches_dir = cfg
+        .sketches_dir
+        .as_deref()
+        .map(|d| canonical_allowed_dir(d, "--sketches-dir"))
+        .transpose()?;
 
     let allowlist = cfg
         .genome_ids
@@ -1543,141 +2137,198 @@ pub fn build_index(cfg: &IndexConfig) -> Result<IndexManifest> {
     let mut rows: Vec<MetadataRow> = rows_by_id.into_values().collect();
     rows.sort_by(|a, b| compare_genome_ids(&a.genome_id, &b.genome_id));
 
-    let records: Vec<IndexRecord> = rows
-        .into_par_iter()
-        .map_init(
-            || (Vec::<u64>::new(), Vec::<u64>::new()),
-            |(values, scratch), mut row| -> Result<IndexRecord> {
-                let fasta = resolve_fasta_for(
-                    &row.genome_id,
-                    row.fasta_path.as_deref(),
-                    cfg.fasta_dir.as_deref(),
-                )?;
-                let fp: Option<FastaFingerprint> = match fasta {
-                    Some(path) => Some(
-                        kset::fingerprint_fasta_into(
-                            &path,
-                            cfg.k_digest,
-                            cfg.k_sketch,
-                            cfg.sketch_size,
-                            values,
-                            scratch,
-                        )
-                        .with_context(|| format!("fingerprint {}", path.display()))?,
-                    ),
-                    None => None,
-                };
-                if let Some(fp) = fp {
-                    if let Some(c) = counted_map.get(&row.genome_id)
-                        && let Some(ref counted_digest) = c.fnv64_k31
-                    {
-                        ensure!(
-                            counted_digest == &fp.fnv64_k31,
-                            "{}: FASTA fnv64_k31 ({}) disagrees with counted.json kset_digest ({counted_digest})",
-                            row.genome_id,
-                            fp.fnv64_k31
-                        );
-                    }
-                    row.fnv64_k31 = Some(fp.fnv64_k31);
-                    row.sha256_k31 = Some(fp.sha256_k31);
-                    row.assembly_sha256 = Some(fp.assembly_sha256);
-                    row.n_kmers = Some(fp.n_kmers);
-                    row.contigs = Some(fp.contigs);
-                    row.bp = Some(fp.bp);
-                    row.sketch_k21 = Some(fp.sketch_k21);
-                    row.sketch_k31 = fp.sketch_k31;
-                } else {
-                    if let Some(c) = counted_map.get(&row.genome_id) {
-                        if row.fnv64_k31.is_none() {
-                            row.fnv64_k31.clone_from(&c.fnv64_k31);
-                        }
-                        if row.n_kmers.is_none() {
-                            row.n_kmers = Some(c.n_kmers);
-                        }
-                        if row.contigs.is_none() {
-                            row.contigs = Some(c.contigs);
-                        }
-                        if row.bp.is_none() {
-                            row.bp = Some(c.bp);
-                        }
-                        if row.sketch_k31.is_none() {
-                            row.sketch_k31.clone_from(&c.sketch_k31);
-                        }
-                    }
-                    if row.sketch_k21.is_none()
-                        && let Some(dir) = cfg.sketches_dir.as_deref()
-                        && let Some(sk) =
-                            load_species_sketch(dir, &row.genome_id, cfg.k_sketch, cfg.sketch_size)?
-                    {
-                        if row.bp.is_none() {
-                            row.bp = Some(sk.length);
-                        }
-                        row.sketch_k21 = Some(sk.sketch);
-                    }
-                }
-                Ok(IndexRecord {
-                    genome_id: row.genome_id,
-                    species: row.species,
-                    species_slug: row.species_slug,
-                    assembly_accessions: row.assembly_accessions,
-                    biosample_accessions: row.biosample_accessions,
-                    sra_accessions: row.sra_accessions,
-                    bioproject_accessions: row.bioproject_accessions,
-                    pmids: row.pmids,
-                    strain: row.strain,
-                    subject_id: row.subject_id,
-                    fnv64_k31: row.fnv64_k31,
-                    sha256_k31: row.sha256_k31,
-                    assembly_sha256: row.assembly_sha256,
-                    n_kmers: row.n_kmers,
-                    contigs: row.contigs,
-                    bp: row.bp,
-                    sketch_k21: row.sketch_k21,
-                    sketch_k31: row.sketch_k31,
-                })
-            },
-        )
-        .collect::<Result<Vec<_>>>()?;
+    std::fs::create_dir_all(&cfg.out_dir)
+        .with_context(|| format!("create index dir {}", cfg.out_dir.display()))?;
+    let records_path = cfg.out_dir.join("records.jsonl");
+    let records_tmp = records_path.with_extension(format!("part.{}", std::process::id()));
+    let manifest_path = cfg.out_dir.join("manifest.json");
 
     let mut counts = IndexCounts {
-        records: records.len(),
+        records: rows.len(),
         ..Default::default()
     };
     let mut per_species: BTreeMap<String, SpeciesIndexCounts> = BTreeMap::new();
-    let mut records_bytes = Vec::new();
-    for rec in &records {
-        counts.with_assembly_accession += usize::from(!rec.assembly_accessions.is_empty());
-        counts.with_biosample_accession += usize::from(!rec.biosample_accessions.is_empty());
-        counts.with_sra_accession += usize::from(!rec.sra_accessions.is_empty());
-        counts.with_bioproject += usize::from(!rec.bioproject_accessions.is_empty());
-        counts.with_pmid += usize::from(!rec.pmids.is_empty());
-        counts.with_strain += usize::from(rec.strain.is_some());
-        counts.with_subject_id += usize::from(rec.subject_id.is_some());
-        let gap = rec.missing_accessions();
-        counts.accession_gap += usize::from(gap);
-        counts.with_fnv64_k31 += usize::from(rec.fnv64_k31.is_some());
-        counts.with_sha256_k31 += usize::from(rec.sha256_k31.is_some());
-        counts.with_assembly_sha256 += usize::from(rec.assembly_sha256.is_some());
-        let has_sk21 = rec.sketch_k21.as_ref().is_some_and(|s| !s.is_empty());
-        counts.with_sketch_k21 += usize::from(has_sk21);
-        counts.with_sketch_k31 +=
-            usize::from(rec.sketch_k31.as_ref().is_some_and(|s| !s.is_empty()));
+    let mut records_bytes: u64 = 0;
+    let mut sha_ctx = ring::digest::Context::new(&ring::digest::SHA256);
 
-        let sp_key = rec
-            .species_slug
-            .clone()
-            .unwrap_or_else(|| "unknown".to_string());
-        let sp = per_species.entry(sp_key).or_default();
-        sp.records += 1;
-        sp.accession_gap += usize::from(gap);
-        sp.with_sketch_k21 += usize::from(has_sk21);
-        sp.with_kset_digest += usize::from(rec.sha256_k31.is_some() || rec.fnv64_k31.is_some());
+    let write_result: Result<()> = (|| {
+        let out_file = File::create(&records_tmp)
+            .with_context(|| format!("create {}", records_tmp.display()))?;
+        let mut writer = BufWriter::with_capacity(1024 * 1024, out_file);
+        let mut iter = rows.into_iter();
+        run_in_pool(cfg.threads, || -> Result<()> {
+            loop {
+                let batch: Vec<MetadataRow> = iter.by_ref().take(INDEX_BATCH_SIZE).collect();
+                if batch.is_empty() {
+                    break;
+                }
+                let serialized_batch: Vec<SerializedIndexItem> = batch
+                    .into_par_iter()
+                    .map_init(
+                        || (Vec::<u64>::new(), Vec::<u64>::new()),
+                        |(values, scratch), mut row| -> Result<SerializedIndexItem> {
+                            let malformed = std::mem::take(&mut row.malformed);
+                            let fasta = resolve_fasta_for(
+                                &row.genome_id,
+                                row.fasta_path.as_deref(),
+                                canon_fasta_dir.as_deref(),
+                                "--fasta-dir",
+                            )?;
+                            let fp: Option<FastaFingerprint> = match fasta {
+                                Some(path) => Some(
+                                    kset::fingerprint_fasta_into(
+                                        &path,
+                                        cfg.k_digest,
+                                        cfg.k_sketch,
+                                        cfg.sketch_size,
+                                        values,
+                                        scratch,
+                                    )
+                                    .with_context(|| format!("fingerprint {}", path.display()))?,
+                                ),
+                                None => None,
+                            };
+                            if let Some(fp) = fp {
+                                if let Some(c) = counted_map.get(&row.genome_id)
+                                    && let Some(ref counted_digest) = c.fnv64_k31
+                                {
+                                    ensure!(
+                                        counted_digest == &fp.fnv64_k31,
+                                        "{}: FASTA fnv64_k31 ({}) disagrees with counted.json kset_digest ({counted_digest})",
+                                        row.genome_id,
+                                        fp.fnv64_k31
+                                    );
+                                }
+                                row.fnv64_k31 = Some(fp.fnv64_k31);
+                                row.sha256_k31 = Some(fp.sha256_k31);
+                                row.assembly_sha256 = Some(fp.assembly_sha256);
+                                row.n_kmers = Some(fp.n_kmers);
+                                row.contigs = Some(fp.contigs);
+                                row.bp = Some(fp.bp);
+                                row.sketch_k21 = Some(fp.sketch_k21);
+                                row.sketch_k31 = fp.sketch_k31;
+                            } else {
+                                if let Some(c) = counted_map.get(&row.genome_id) {
+                                    if row.fnv64_k31.is_none() {
+                                        row.fnv64_k31.clone_from(&c.fnv64_k31);
+                                    }
+                                    if row.n_kmers.is_none() {
+                                        row.n_kmers = Some(c.n_kmers);
+                                    }
+                                    if row.contigs.is_none() {
+                                        row.contigs = Some(c.contigs);
+                                    }
+                                    if row.bp.is_none() {
+                                        row.bp = Some(c.bp);
+                                    }
+                                    if row.sketch_k31.is_none() {
+                                        row.sketch_k31.clone_from(&c.sketch_k31);
+                                    }
+                                }
+                                if row.sketch_k21.is_none()
+                                    && let Some(dir) = canon_sketches_dir.as_deref()
+                                    && let Some(sk) = load_species_sketch(
+                                        dir,
+                                        &row.genome_id,
+                                        cfg.k_sketch,
+                                        cfg.sketch_size,
+                                        "--sketches-dir",
+                                    )?
+                                {
+                                    if row.bp.is_none() {
+                                        row.bp = Some(sk.length);
+                                    }
+                                    row.sketch_k21 = Some(sk.sketch);
+                                }
+                            }
+                            let rec = IndexRecord {
+                                genome_id: row.genome_id,
+                                species: row.species,
+                                species_slug: row.species_slug,
+                                assembly_accessions: row.assembly_accessions,
+                                biosample_accessions: row.biosample_accessions,
+                                sra_accessions: row.sra_accessions,
+                                bioproject_accessions: row.bioproject_accessions,
+                                pmids: row.pmids,
+                                strain: row.strain,
+                                subject_id: row.subject_id,
+                                fnv64_k31: row.fnv64_k31,
+                                sha256_k31: row.sha256_k31,
+                                assembly_sha256: row.assembly_sha256,
+                                n_kmers: row.n_kmers,
+                                contigs: row.contigs,
+                                bp: row.bp,
+                                sketch_k21: row.sketch_k21,
+                                sketch_k31: row.sketch_k31,
+                            };
+                            let mut line = serde_json::to_vec(&rec)?;
+                            line.push(b'\n');
+                            Ok(SerializedIndexItem {
+                                line,
+                                species_slug: rec.species_slug.clone(),
+                                has_assembly_accession: !rec.assembly_accessions.is_empty(),
+                                has_biosample_accession: !rec.biosample_accessions.is_empty(),
+                                has_sra_accession: !rec.sra_accessions.is_empty(),
+                                has_bioproject: !rec.bioproject_accessions.is_empty(),
+                                has_pmid: !rec.pmids.is_empty(),
+                                has_strain: rec.strain.is_some(),
+                                has_subject_id: rec.subject_id.is_some(),
+                                accession_gap: rec.missing_accessions(),
+                                has_fnv64_k31: rec.fnv64_k31.is_some(),
+                                has_sha256_k31: rec.sha256_k31.is_some(),
+                                has_assembly_sha256: rec.assembly_sha256.is_some(),
+                                has_sketch_k21: rec.sketch_k21.as_ref().is_some_and(|s| !s.is_empty()),
+                                has_sketch_k31: rec.sketch_k31.as_ref().is_some_and(|s| !s.is_empty()),
+                                malformed,
+                            })
+                        },
+                    )
+                    .collect::<Result<Vec<_>>>()?;
 
-        serde_json::to_writer(&mut records_bytes, rec)?;
-        records_bytes.push(b'\n');
+                for item in serialized_batch {
+                    counts.with_assembly_accession += usize::from(item.has_assembly_accession);
+                    counts.with_biosample_accession += usize::from(item.has_biosample_accession);
+                    counts.with_sra_accession += usize::from(item.has_sra_accession);
+                    counts.with_bioproject += usize::from(item.has_bioproject);
+                    counts.with_pmid += usize::from(item.has_pmid);
+                    counts.with_strain += usize::from(item.has_strain);
+                    counts.with_subject_id += usize::from(item.has_subject_id);
+                    counts.accession_gap += usize::from(item.accession_gap);
+                    counts.with_fnv64_k31 += usize::from(item.has_fnv64_k31);
+                    counts.with_sha256_k31 += usize::from(item.has_sha256_k31);
+                    counts.with_assembly_sha256 += usize::from(item.has_assembly_sha256);
+                    counts.with_sketch_k21 += usize::from(item.has_sketch_k21);
+                    counts.with_sketch_k31 += usize::from(item.has_sketch_k31);
+                    counts.malformed_accessions.add_assign(&item.malformed);
+
+                    let sp_key = item.species_slug.unwrap_or_else(|| "unknown".to_string());
+                    let sp = per_species.entry(sp_key).or_default();
+                    sp.records += 1;
+                    sp.accession_gap += usize::from(item.accession_gap);
+                    sp.with_sketch_k21 += usize::from(item.has_sketch_k21);
+                    sp.with_kset_digest += usize::from(item.has_sha256_k31 || item.has_fnv64_k31);
+
+                    sha_ctx.update(&item.line);
+                    records_bytes += item.line.len() as u64;
+                    writer
+                        .write_all(&item.line)
+                        .with_context(|| format!("write {}", records_tmp.display()))?;
+                }
+            }
+            Ok(())
+        })??;
+        writer
+            .flush()
+            .with_context(|| format!("flush {}", records_tmp.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&records_tmp);
+        return Err(err);
     }
 
-    let records_sha256 = sha256(&records_bytes);
+    let records_sha256 = hex_bytes(sha_ctx.finish().as_ref());
     let index_sha256 = compute_index_receipt(
         INDEX_SCHEMA,
         &cfg.source_label,
@@ -1694,24 +2345,27 @@ pub fn build_index(cfg: &IndexConfig) -> Result<IndexManifest> {
         k_sketch: cfg.k_sketch,
         sketch_size: cfg.sketch_size,
         records_file: "records.jsonl".to_string(),
-        records_bytes: records_bytes.len() as u64,
+        records_bytes,
         records_sha256,
         index_sha256,
         counts,
         per_species,
     };
 
-    std::fs::create_dir_all(&cfg.out_dir)
-        .with_context(|| format!("create index dir {}", cfg.out_dir.display()))?;
-    let records_path = cfg.out_dir.join("records.jsonl");
-    let manifest_path = cfg.out_dir.join("manifest.json");
-    write_atomic(&records_path, &records_bytes)?;
+    std::fs::rename(&records_tmp, &records_path).with_context(|| {
+        format!(
+            "rename {} to {}",
+            records_tmp.display(),
+            records_path.display()
+        )
+    })?;
     write_atomic(&manifest_path, &serde_json::to_vec_pretty(&manifest)?)?;
     Ok(manifest)
 }
 
 /// Loads a versioned reference index from its directory or `manifest.json`,
-/// verifying schema and SHA-256 receipts.
+/// verifying path containment, schema, byte count, and SHA-256 receipts while
+/// reading `records.jsonl` line-by-line.
 pub fn load_index(path: &Path) -> Result<LoadedIndex> {
     let (dir, manifest_path) = if path.is_dir() {
         (path.to_path_buf(), path.join("manifest.json"))
@@ -1723,6 +2377,7 @@ pub fn load_index(path: &Path) -> Result<LoadedIndex> {
             .to_path_buf();
         (dir, path.to_path_buf())
     };
+    let canon_dir = canonical_allowed_dir(&dir, "--reference")?;
     let manifest_bytes = std::fs::read(&manifest_path)
         .with_context(|| format!("read index manifest {}", manifest_path.display()))?;
     let manifest: IndexManifest = serde_json::from_slice(&manifest_bytes)
@@ -1733,12 +2388,55 @@ pub fn load_index(path: &Path) -> Result<LoadedIndex> {
         manifest_path.display(),
         manifest.schema
     );
-    let records_path = dir.join(&manifest.records_file);
-    let records_bytes = std::fs::read(&records_path)
-        .with_context(|| format!("read index records {}", records_path.display()))?;
+    let records_path = resolve_contained_file(
+        &canon_dir,
+        Path::new(&manifest.records_file),
+        "--reference",
+        "manifest.records_file",
+    )?
+    .with_context(|| {
+        format!(
+            "{}: missing records file {}",
+            manifest_path.display(),
+            manifest.records_file
+        )
+    })?;
+
+    let mut reader = BufReader::with_capacity(
+        1024 * 1024,
+        File::open(&records_path)
+            .with_context(|| format!("open index records {}", records_path.display()))?,
+    );
+    let mut sha_ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut bytes_read: u64 = 0;
+    let mut records = Vec::with_capacity(manifest.counts.records);
+    let mut line_buf = Vec::new();
+    let mut line_no = 0usize;
+    loop {
+        line_buf.clear();
+        let n = reader
+            .read_until(b'\n', &mut line_buf)
+            .with_context(|| format!("read index records {}", records_path.display()))?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        bytes_read += n as u64;
+        sha_ctx.update(&line_buf);
+        let line_str = std::str::from_utf8(&line_buf)
+            .with_context(|| format!("{}:{line_no} is not UTF-8", records_path.display()))?;
+        let trimmed = line_str.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        records.push(
+            serde_json::from_str::<IndexRecord>(trimmed)
+                .with_context(|| format!("{}:{line_no}", records_path.display()))?,
+        );
+    }
+    let actual_sha = hex_bytes(sha_ctx.finish().as_ref());
     ensure!(
-        records_bytes.len() as u64 == manifest.records_bytes
-            && sha256(&records_bytes) == manifest.records_sha256,
+        bytes_read == manifest.records_bytes && actual_sha == manifest.records_sha256,
         "{}: records file SHA-256 or size does not match {}",
         records_path.display(),
         manifest_path.display()
@@ -1756,19 +2454,6 @@ pub fn load_index(path: &Path) -> Result<LoadedIndex> {
         "{}: index_sha256 receipt mismatch",
         manifest_path.display()
     );
-    let text = std::str::from_utf8(&records_bytes)
-        .with_context(|| format!("{} is not UTF-8", records_path.display()))?;
-    let mut records = Vec::with_capacity(manifest.counts.records);
-    for (idx, line) in text.lines().enumerate() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        records.push(
-            serde_json::from_str::<IndexRecord>(trimmed)
-                .with_context(|| format!("{}:{}", records_path.display(), idx + 1))?,
-        );
-    }
     ensure!(
         records.len() == manifest.counts.records,
         "{}: manifest lists {} records, file holds {}",
@@ -1800,6 +2485,7 @@ pub struct ScreenConfig {
     pub k_sketch: usize,
     pub sketch_size: usize,
     pub index_hashes: usize,
+    pub threads: Option<usize>,
     pub out_dir: PathBuf,
 }
 
@@ -1818,6 +2504,7 @@ impl Default for ScreenConfig {
             k_sketch: DEFAULT_K_SKETCH,
             sketch_size: DEFAULT_SKETCH_SIZE,
             index_hashes: DEFAULT_INDEX_HASHES,
+            threads: None,
             out_dir: PathBuf::new(),
         }
     }
@@ -1856,6 +2543,10 @@ pub struct RefDistanceHit {
     pub ref_id: String,
     pub source_label: String,
     pub mash_distance: f64,
+    pub distance_lo: f64,
+    pub distance_hi: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cutoff_band: Option<String>,
     pub ref_missing_accessions: bool,
 }
 
@@ -1876,6 +2567,8 @@ pub struct RefMatchLayers {
     pub near_dup: Vec<RefDistanceHit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub close_relative: Vec<RefDistanceHit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cutoff_band: Vec<RefDistanceHit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_bioproject: Vec<RefKeyHit>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1898,7 +2591,7 @@ pub struct QueryDecision {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub study_tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub diagnostic_tags: Vec<String>,
+    pub review_tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unresolved_reasons: Vec<String>,
     pub ref_matches: RefMatchLayers,
@@ -1924,7 +2617,7 @@ pub struct QueryDecision {
 ///
 /// `D1_ref_assembly` and `D2_ref_biosample_sra` report metadata match counts
 /// across queries; `CLOSE_RELATIVE`, `SHARED_BIOPROJECT`, `SHARED_PMID`, and
-/// `ACCESSION_GAP` are non-exclusive tag/diagnostic counts.
+/// `ACCESSION_GAP` are non-exclusive review and study tag counts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(non_snake_case)]
 pub struct FunnelCounts {
@@ -1957,12 +2650,14 @@ pub struct LayerCounts {
     pub EXACT_KSET: usize,
     pub D3_mash_near_dup: usize,
     pub CLOSE_RELATIVE: usize,
+    #[serde(default)]
+    pub CUTOFF_ERROR_BAND: usize,
     pub SHARED_BIOPROJECT: usize,
     pub SHARED_PMID: usize,
     pub SHARED_SUBJECT: usize,
 }
 
-/// Diagnostic and study tags counted strictly within `certified_clean`.
+/// Review and study tags counted strictly within `certified_clean`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(non_snake_case)]
 pub struct CleanTagCounts {
@@ -1971,6 +2666,23 @@ pub struct CleanTagCounts {
     pub CLOSE_RELATIVE: usize,
     pub ACCESSION_GAP: usize,
     pub with_subject_group: usize,
+}
+
+/// Coverage record for one check executed during `grm dedup screen`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckCoverage {
+    pub check: String,
+    pub queries_covered: usize,
+    pub references_covered: usize,
+}
+
+/// Checks executed during screening and the record/query counts each covered.
+/// Records executed check scope only and never states an overlap verdict.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimScope {
+    pub queries_screened: usize,
+    pub reference_records_checked: usize,
+    pub checks_run: Vec<CheckCoverage>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2016,17 +2728,20 @@ pub struct SubjectGroup {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ScreenSummary {
     pub schema: String,
-    pub claim_scope: String,
+    pub claim_scope: ClaimScope,
     pub sealed_set_status: String,
     pub k_digest: usize,
     pub k_sketch: usize,
     pub sketch_size: usize,
     pub index_hashes: usize,
+    pub sketch_error_band_z: f64,
     pub references: Vec<ReferenceSummary>,
     pub thresholds: ThresholdPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synonym_map_sha256: Option<String>,
     pub synonym_pairs_loaded: usize,
+    #[serde(default)]
+    pub malformed_query_accessions: MalformedAccessionCounts,
     pub funnel: FunnelCounts,
     pub layer_counts: LayerCounts,
     pub certified_clean_tags: CleanTagCounts,
@@ -2048,6 +2763,18 @@ struct RefEntry {
     rec: IndexRecord,
 }
 
+#[derive(Default)]
+struct RefCoverageCounts {
+    with_assembly: usize,
+    with_biosample_sra: usize,
+    with_species_strain: usize,
+    with_assembly_sha256: usize,
+    with_kset_digest: usize,
+    with_sketch_k21: usize,
+    with_study: usize,
+    with_subject: usize,
+}
+
 struct RefTables {
     entries: Vec<RefEntry>,
     by_assembly: FxHashMap<String, Vec<(usize, String)>>,
@@ -2060,7 +2787,10 @@ struct RefTables {
     by_pmid: FxHashMap<String, Vec<usize>>,
     by_subject: FxHashMap<String, Vec<usize>>,
     sketch_index: SketchIndex,
+    k_sketch: usize,
+    sketch_size: usize,
     any_has_sequence: bool,
+    coverage: RefCoverageCounts,
 }
 
 impl RefTables {
@@ -2092,12 +2822,34 @@ impl RefTables {
         let mut by_subject: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         let mut sketches = Vec::with_capacity(entries.len());
         let mut any_has_sequence = false;
+        let mut coverage = RefCoverageCounts::default();
 
-        for (i, entry) in entries.iter().enumerate() {
-            let rec = &entry.rec;
-            if rec.has_sequence_fingerprint() {
+        for (i, entry) in entries.iter_mut().enumerate() {
+            let rec = &mut entry.rec;
+            let has_sk21 = rec.has_sequence_fingerprint();
+            if has_sk21 {
                 any_has_sequence = true;
+                coverage.with_sketch_k21 += 1;
             }
+            if !rec.assembly_accessions.is_empty() {
+                coverage.with_assembly += 1;
+            }
+            if !rec.biosample_accessions.is_empty() || !rec.sra_accessions.is_empty() {
+                coverage.with_biosample_sra += 1;
+            }
+            if rec.assembly_sha256.is_some() {
+                coverage.with_assembly_sha256 += 1;
+            }
+            if rec.sha256_k31.is_some() || rec.fnv64_k31.is_some() {
+                coverage.with_kset_digest += 1;
+            }
+            if !rec.bioproject_accessions.is_empty() || !rec.pmids.is_empty() {
+                coverage.with_study += 1;
+            }
+            if rec.subject_id.is_some() {
+                coverage.with_subject += 1;
+            }
+
             for raw in &rec.assembly_accessions {
                 let canon = synonyms.resolve_assembly(raw).to_string();
                 by_assembly.entry(canon).or_default().push((i, raw.clone()));
@@ -2113,7 +2865,13 @@ impl RefTables {
                     .or_default()
                     .push((i, raw.clone()));
             }
-            if let (Some(sp), Some(strain)) = (&rec.species_slug, &rec.strain) {
+            if rec
+                .species
+                .as_deref()
+                .is_some_and(is_valid_two_word_species)
+                && let (Some(sp), Some(strain)) = (&rec.species_slug, &rec.strain)
+            {
+                coverage.with_species_strain += 1;
                 by_species_strain
                     .entry((sp.clone(), strain.clone()))
                     .or_default()
@@ -2141,7 +2899,7 @@ impl RefTables {
             if let Some(ref subj) = rec.subject_id {
                 by_subject.entry(subj.clone()).or_default().push(i);
             }
-            sketches.push(rec.sketch_k21.clone().unwrap_or_default());
+            sketches.push(rec.sketch_k21.take().unwrap_or_default());
         }
 
         let sketch_index = SketchIndex::build(sketches, k_sketch, sketch_size, index_hashes);
@@ -2157,7 +2915,10 @@ impl RefTables {
             by_pmid,
             by_subject,
             sketch_index,
+            k_sketch,
+            sketch_size,
             any_has_sequence,
+            coverage,
         }
     }
 
@@ -2208,8 +2969,10 @@ impl RefTables {
         }
         sort_key_hits(&mut out.d2_biosample_sra);
 
-        // STRAIN: same normalized species + normalized strain
-        if let (Some(sp), Some(strain)) = (&q.species_slug, &q.strain)
+        // STRAIN: same valid two-word species + normalized strain (routed to
+        // UNRESOLVED_OVERLAP when no accession or sequence identity holds).
+        if q.species.as_deref().is_some_and(is_valid_two_word_species)
+            && let (Some(sp), Some(strain)) = (&q.species_slug, &q.strain)
             && let Some(list) = self.by_species_strain.get(&(sp.clone(), strain.clone()))
         {
             for &ri in list {
@@ -2293,27 +3056,54 @@ impl RefTables {
         }
         sort_key_hits(&mut out.exact_kset);
 
-        // Genomic Mash distance: NEAR_DUP vs CLOSE_RELATIVE
+        // Genomic Mash distance: NEAR_DUP vs CLOSE_RELATIVE with Wilson score
+        // sketch error band around both cut-offs. Expand search radius to cover
+        // the outer edge of the close_relative cut-off band so no boundary pair
+        // is pruned before evaluation.
         if let Some(ref sketch) = q.sketch_k21
             && !sketch.is_empty()
         {
-            let hits = self.sketch_index.query_with_scratch(
-                sketch,
+            let max_search = search_max_distance(
                 thresholds.close_relative_threshold,
-                scratch,
+                self.k_sketch,
+                self.sketch_size,
+                SKETCH_ERROR_BAND_Z,
             );
+            let hits = self
+                .sketch_index
+                .query_with_scratch(sketch, max_search, scratch);
             for (ri, dist) in hits {
                 let entry = &self.entries[ri];
-                let hit = RefDistanceHit {
+                let ref_s = &self.sketch_index.sketches[ri];
+                let (shared, seen) = jaccard_counts(sketch, ref_s, self.sketch_size);
+                let (_, d_lo, d_hi) = mash_distance_band(
+                    shared,
+                    seen,
+                    self.k_sketch,
+                    SKETCH_ERROR_BAND_Z,
+                    seen == self.sketch_size,
+                );
+                let mut hit = RefDistanceHit {
                     ref_id: entry.rec.genome_id.clone(),
                     source_label: entry.source_label.clone(),
                     mash_distance: dist,
+                    distance_lo: d_lo,
+                    distance_hi: d_hi,
+                    cutoff_band: None,
                     ref_missing_accessions: entry.rec.missing_accessions(),
                 };
-                if dist <= thresholds.near_dup_threshold {
+                if (dist == 0.0 && dist <= thresholds.near_dup_threshold)
+                    || d_hi <= thresholds.near_dup_threshold
+                {
                     out.near_dup.push(hit);
-                } else {
+                } else if d_lo <= thresholds.near_dup_threshold {
+                    hit.cutoff_band = Some("near_dup_cutoff".to_string());
+                    out.cutoff_band.push(hit);
+                } else if d_hi <= thresholds.close_relative_threshold {
                     out.close_relative.push(hit);
+                } else if d_lo <= thresholds.close_relative_threshold {
+                    hit.cutoff_band = Some("close_relative_cutoff".to_string());
+                    out.cutoff_band.push(hit);
                 }
             }
         }
@@ -2397,6 +3187,17 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
         cfg.k_sketch
     );
 
+    let canon_query_fasta_dir = cfg
+        .query_fasta_dir
+        .as_deref()
+        .map(|d| canonical_allowed_dir(d, "--query-fasta-dir"))
+        .transpose()?;
+    let canon_query_sketches_dir = cfg
+        .query_sketches_dir
+        .as_deref()
+        .map(|d| canonical_allowed_dir(d, "--query-sketches-dir"))
+        .transpose()?;
+
     let loaded_refs: Vec<LoadedIndex> = cfg
         .references
         .iter()
@@ -2475,93 +3276,107 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
     let mut query_rows: Vec<MetadataRow> = query_by_id.into_values().collect();
     query_rows.sort_by(|a, b| compare_genome_ids(&a.genome_id, &b.genome_id));
 
-    // Fingerprint query assemblies in parallel.
-    let queries: Vec<IndexRecord> = query_rows
-        .into_par_iter()
-        .map_init(
-            || (Vec::<u64>::new(), Vec::<u64>::new()),
-            |(values, scratch), mut row| -> Result<IndexRecord> {
-                let fasta = resolve_fasta_for(
-                    &row.genome_id,
-                    row.fasta_path.as_deref(),
-                    cfg.query_fasta_dir.as_deref(),
-                )?;
-                if let Some(path) = fasta {
-                    let fp = kset::fingerprint_fasta_into(
-                        &path,
-                        k_digest,
-                        k_sketch,
-                        sketch_size,
-                        values,
-                        scratch,
-                    )
-                    .with_context(|| format!("fingerprint query {}", path.display()))?;
-                    row.fnv64_k31 = Some(fp.fnv64_k31);
-                    row.sha256_k31 = Some(fp.sha256_k31);
-                    row.assembly_sha256 = Some(fp.assembly_sha256);
-                    row.n_kmers = Some(fp.n_kmers);
-                    row.contigs = Some(fp.contigs);
-                    row.bp = Some(fp.bp);
-                    row.sketch_k21 = Some(fp.sketch_k21);
-                    row.sketch_k31 = fp.sketch_k31;
-                } else if row.sketch_k21.is_none()
-                    && let Some(dir) = cfg.query_sketches_dir.as_deref()
-                    && let Some(sk) =
-                        load_species_sketch(dir, &row.genome_id, k_sketch, sketch_size)?
-                {
-                    if row.bp.is_none() {
-                        row.bp = Some(sk.length);
-                    }
-                    row.sketch_k21 = Some(sk.sketch);
-                }
-                Ok(IndexRecord {
-                    genome_id: row.genome_id,
-                    species: row.species,
-                    species_slug: row.species_slug,
-                    assembly_accessions: row.assembly_accessions,
-                    biosample_accessions: row.biosample_accessions,
-                    sra_accessions: row.sra_accessions,
-                    bioproject_accessions: row.bioproject_accessions,
-                    pmids: row.pmids,
-                    strain: row.strain,
-                    subject_id: row.subject_id,
-                    fnv64_k31: row.fnv64_k31,
-                    sha256_k31: row.sha256_k31,
-                    assembly_sha256: row.assembly_sha256,
-                    n_kmers: row.n_kmers,
-                    contigs: row.contigs,
-                    bp: row.bp,
-                    sketch_k21: row.sketch_k21,
-                    sketch_k31: row.sketch_k31,
-                })
-            },
-        )
-        .collect::<Result<Vec<_>>>()?;
+    let mut malformed_query_accessions = MalformedAccessionCounts::default();
+    for row in &query_rows {
+        malformed_query_accessions.add_assign(&row.malformed);
+    }
 
-    let resolved_thresholds: Vec<ResolvedThresholds> = queries
-        .iter()
-        .map(|q| thresholds.for_species(q.species_slug.as_deref()))
-        .collect();
+    // Fingerprint query assemblies and match references in parallel.
+    let (queries, resolved_thresholds, ref_matches_all) =
+        run_in_pool(cfg.threads, || -> Result<_> {
+            let queries: Vec<IndexRecord> = query_rows
+                .into_par_iter()
+                .map_init(
+                    || (Vec::<u64>::new(), Vec::<u64>::new()),
+                    |(values, scratch), mut row| -> Result<IndexRecord> {
+                        let fasta = resolve_fasta_for(
+                            &row.genome_id,
+                            row.fasta_path.as_deref(),
+                            canon_query_fasta_dir.as_deref(),
+                            "--query-fasta-dir",
+                        )?;
+                        if let Some(path) = fasta {
+                            let fp = kset::fingerprint_fasta_into(
+                                &path,
+                                k_digest,
+                                k_sketch,
+                                sketch_size,
+                                values,
+                                scratch,
+                            )
+                            .with_context(|| format!("fingerprint query {}", path.display()))?;
+                            row.fnv64_k31 = Some(fp.fnv64_k31);
+                            row.sha256_k31 = Some(fp.sha256_k31);
+                            row.assembly_sha256 = Some(fp.assembly_sha256);
+                            row.n_kmers = Some(fp.n_kmers);
+                            row.contigs = Some(fp.contigs);
+                            row.bp = Some(fp.bp);
+                            row.sketch_k21 = Some(fp.sketch_k21);
+                            row.sketch_k31 = fp.sketch_k31;
+                        } else if row.sketch_k21.is_none()
+                            && let Some(dir) = canon_query_sketches_dir.as_deref()
+                            && let Some(sk) = load_species_sketch(
+                                dir,
+                                &row.genome_id,
+                                k_sketch,
+                                sketch_size,
+                                "--query-sketches-dir",
+                            )?
+                        {
+                            if row.bp.is_none() {
+                                row.bp = Some(sk.length);
+                            }
+                            row.sketch_k21 = Some(sk.sketch);
+                        }
+                        Ok(IndexRecord {
+                            genome_id: row.genome_id,
+                            species: row.species,
+                            species_slug: row.species_slug,
+                            assembly_accessions: row.assembly_accessions,
+                            biosample_accessions: row.biosample_accessions,
+                            sra_accessions: row.sra_accessions,
+                            bioproject_accessions: row.bioproject_accessions,
+                            pmids: row.pmids,
+                            strain: row.strain,
+                            subject_id: row.subject_id,
+                            fnv64_k31: row.fnv64_k31,
+                            sha256_k31: row.sha256_k31,
+                            assembly_sha256: row.assembly_sha256,
+                            n_kmers: row.n_kmers,
+                            contigs: row.contigs,
+                            bp: row.bp,
+                            sketch_k21: row.sketch_k21,
+                            sketch_k31: row.sketch_k31,
+                        })
+                    },
+                )
+                .collect::<Result<Vec<_>>>()?;
 
-    // Match every query across all reference layers in parallel.
-    let ref_matches_all: Vec<RefMatchLayers> = queries
-        .par_iter()
-        .enumerate()
-        .map_init(
-            || QueryScratch::new(ref_tables.entries.len()),
-            |scratch, (i, q)| {
-                ref_tables.match_query(q, &synonyms, &resolved_thresholds[i], scratch)
-            },
-        )
-        .collect();
+            let resolved_thresholds: Vec<ResolvedThresholds> = queries
+                .iter()
+                .map(|q| thresholds.for_species(q.species_slug.as_deref()))
+                .collect();
 
-    // Stage 1..4: reference exclusion precedence.
+            let ref_matches_all: Vec<RefMatchLayers> = queries
+                .par_iter()
+                .enumerate()
+                .map_init(
+                    || QueryScratch::new(ref_tables.entries.len()),
+                    |scratch, (i, q)| {
+                        ref_tables.match_query(q, &synonyms, &resolved_thresholds[i], scratch)
+                    },
+                )
+                .collect();
+
+            Ok((queries, resolved_thresholds, ref_matches_all))
+        })??;
+
+    // Stage 1..4: reference exclusion precedence (D1/D2 metadata only in stage 1;
+    // strain-only matches are deferred to UNRESOLVED_OVERLAP in stage 6).
     let mut dispositions: Vec<Option<Disposition>> = vec![None; queries.len()];
     let mut survivors: Vec<usize> = Vec::new();
     for (i, m) in ref_matches_all.iter().enumerate() {
-        let has_ref_meta = !m.d1_assembly.is_empty()
-            || !m.d2_biosample_sra.is_empty()
-            || !m.strain_same_species.is_empty();
+        let has_ref_meta = !m.d1_assembly.is_empty() || !m.d2_biosample_sra.is_empty();
         if has_ref_meta {
             dispositions[i] = Some(Disposition::ExcludedRefMetadata);
         } else if !m.exact_assembly.is_empty() {
@@ -2577,15 +3392,17 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
 
     // Stage 5: within-batch connected components over survivors (Union-Find
     // across accessions, exact assembly, exact k-mer digest, and near_dup_threshold).
-    let (components, comp_assignment) = build_within_batch_components(
-        &queries,
-        &survivors,
-        &synonyms,
-        &resolved_thresholds,
-        k_sketch,
-        sketch_size,
-        cfg.index_hashes,
-    );
+    let (components, comp_assignment) = run_in_pool(cfg.threads, || {
+        build_within_batch_components(
+            &queries,
+            &survivors,
+            &synonyms,
+            &resolved_thresholds,
+            k_sketch,
+            sketch_size,
+            cfg.index_hashes,
+        )
+    })?;
     for (qi, (_, rep_id)) in &comp_assignment {
         if &queries[*qi].genome_id != rep_id {
             dispositions[*qi] = Some(Disposition::ExcludedWithinBatchDup);
@@ -2604,6 +3421,21 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
         let reasons = &mut unresolved_reasons_all[i];
         if !q.has_sequence_fingerprint() {
             reasons.push("missing_sequence_fingerprint".to_string());
+        }
+        if !m.strain_same_species.is_empty() {
+            reasons.push("strain_only_reference_match".to_string());
+        }
+        if m.cutoff_band
+            .iter()
+            .any(|h| h.cutoff_band.as_deref() == Some("near_dup_cutoff"))
+        {
+            reasons.push("near_dup_cutoff_error_band".to_string());
+        }
+        if m.cutoff_band
+            .iter()
+            .any(|h| h.cutoff_band.as_deref() == Some("close_relative_cutoff"))
+        {
+            reasons.push("close_relative_cutoff_error_band".to_string());
         }
         if !m.shared_subject.is_empty() {
             reasons.push("shared_subject_with_reference".to_string());
@@ -2625,6 +3457,115 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
             dispositions[i] = Some(Disposition::CertifiedClean);
         }
     }
+
+    // Build claim_scope naming only the checks that ran and the query/reference
+    // counts each covered, with no overlap verdict.
+    let q_with_assembly = queries
+        .iter()
+        .filter(|q| !q.assembly_accessions.is_empty())
+        .count();
+    let q_with_biosample_sra = queries
+        .iter()
+        .filter(|q| !q.biosample_accessions.is_empty() || !q.sra_accessions.is_empty())
+        .count();
+    let q_with_species_strain = queries
+        .iter()
+        .filter(|q| {
+            q.species.as_deref().is_some_and(is_valid_two_word_species)
+                && q.species_slug.is_some()
+                && q.strain.is_some()
+        })
+        .count();
+    let q_with_assembly_sha256 = queries
+        .iter()
+        .filter(|q| q.assembly_sha256.is_some())
+        .count();
+    let q_with_kset_digest = queries
+        .iter()
+        .filter(|q| q.sha256_k31.is_some() || q.fnv64_k31.is_some())
+        .count();
+    let q_with_sketch_k21 = queries
+        .iter()
+        .filter(|q| q.has_sequence_fingerprint())
+        .count();
+    let q_with_study = queries
+        .iter()
+        .filter(|q| !q.bioproject_accessions.is_empty() || !q.pmids.is_empty())
+        .count();
+    let q_with_subject = queries.iter().filter(|q| q.subject_id.is_some()).count();
+
+    let mut checks_run = Vec::new();
+    if has_references {
+        let rc = &ref_tables.coverage;
+        if rc.with_assembly > 0 {
+            checks_run.push(CheckCoverage {
+                check: "ref_assembly_accession".to_string(),
+                queries_covered: q_with_assembly,
+                references_covered: rc.with_assembly,
+            });
+        }
+        if rc.with_biosample_sra > 0 {
+            checks_run.push(CheckCoverage {
+                check: "ref_biosample_sra_accession".to_string(),
+                queries_covered: q_with_biosample_sra,
+                references_covered: rc.with_biosample_sra,
+            });
+        }
+        if rc.with_species_strain > 0 {
+            checks_run.push(CheckCoverage {
+                check: "ref_same_species_strain".to_string(),
+                queries_covered: q_with_species_strain,
+                references_covered: rc.with_species_strain,
+            });
+        }
+        if rc.with_assembly_sha256 > 0 {
+            checks_run.push(CheckCoverage {
+                check: "ref_exact_assembly_sha256".to_string(),
+                queries_covered: q_with_assembly_sha256,
+                references_covered: rc.with_assembly_sha256,
+            });
+        }
+        if rc.with_kset_digest > 0 {
+            checks_run.push(CheckCoverage {
+                check: "ref_exact_kset_digest".to_string(),
+                queries_covered: q_with_kset_digest,
+                references_covered: rc.with_kset_digest,
+            });
+        }
+        if rc.with_sketch_k21 > 0 {
+            checks_run.push(CheckCoverage {
+                check: "ref_mash_sketch_k21".to_string(),
+                queries_covered: q_with_sketch_k21,
+                references_covered: rc.with_sketch_k21,
+            });
+        }
+        if rc.with_study > 0 {
+            checks_run.push(CheckCoverage {
+                check: "ref_study_bioproject_pmid".to_string(),
+                queries_covered: q_with_study,
+                references_covered: rc.with_study,
+            });
+        }
+        if rc.with_subject > 0 {
+            checks_run.push(CheckCoverage {
+                check: "ref_subject_id".to_string(),
+                queries_covered: q_with_subject,
+                references_covered: rc.with_subject,
+            });
+        }
+    }
+    if survivors.len() >= 2 {
+        checks_run.push(CheckCoverage {
+            check: "within_batch_dedup".to_string(),
+            queries_covered: survivors.len(),
+            references_covered: 0,
+        });
+    }
+    let claim_scope = ClaimScope {
+        queries_screened: queries.len(),
+        reference_records_checked: ref_tables.entries.len(),
+        checks_run,
+    };
 
     // Assemble per-query decisions and exact funnel/layer/species counts.
     let mut decisions = Vec::with_capacity(queries.len());
@@ -2666,6 +3607,9 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
         if !m.close_relative.is_empty() {
             matched_layers.push("CLOSE_RELATIVE".to_string());
         }
+        if !m.cutoff_band.is_empty() {
+            matched_layers.push("CUTOFF_ERROR_BAND".to_string());
+        }
         if disp == Disposition::ExcludedWithinBatchDup {
             matched_layers.push("D4_within_batch_dup".to_string());
         }
@@ -2678,18 +3622,25 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
             study_tags.push("SHARED_PMID".to_string());
         }
 
-        let mut diagnostic_tags = Vec::new();
+        let mut review_tags = Vec::new();
         if !m.close_relative.is_empty() {
-            diagnostic_tags.push("CLOSE_RELATIVE".to_string());
+            review_tags.push("CLOSE_RELATIVE".to_string());
+        }
+        if !m.cutoff_band.is_empty() {
+            review_tags.push("CUTOFF_ERROR_BAND".to_string());
         }
         if q.missing_accessions() {
-            diagnostic_tags.push("ACCESSION_GAP".to_string());
+            review_tags.push("ACCESSION_GAP".to_string());
         }
         if !m.shared_subject.is_empty() {
-            diagnostic_tags.push("SHARED_SUBJECT".to_string());
+            review_tags.push("SHARED_SUBJECT".to_string());
         }
 
-        let nearest = m.near_dup.first().or_else(|| m.close_relative.first());
+        let nearest = m
+            .near_dup
+            .first()
+            .or_else(|| m.close_relative.first())
+            .or_else(|| m.cutoff_band.first());
         let (comp_id, rep_id) = match comp_assignment.get(&i) {
             Some((cid, rid)) => (Some(cid.clone()), Some(rid.clone())),
             None => (None, None),
@@ -2740,7 +3691,7 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
             certified_clean: clean,
             matched_layers,
             study_tags,
-            diagnostic_tags,
+            review_tags,
             unresolved_reasons: unresolved_reasons_all[i].clone(),
             ref_matches: m.clone(),
             nearest_ref_id: nearest.map(|h| h.ref_id.clone()),
@@ -2767,16 +3718,18 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
 
     let summary = ScreenSummary {
         schema: SCREEN_SCHEMA.to_string(),
-        claim_scope: CLAIM_SCOPE.to_string(),
+        claim_scope,
         sealed_set_status: SEALED_SET_STATUS.to_string(),
         k_digest,
         k_sketch,
         sketch_size,
         index_hashes: cfg.index_hashes,
+        sketch_error_band_z: SKETCH_ERROR_BAND_Z,
         references: ref_summaries,
         thresholds,
         synonym_map_sha256,
         synonym_pairs_loaded: synonyms.pair_count(),
+        malformed_query_accessions,
         funnel,
         layer_counts,
         certified_clean_tags: clean_tags,
@@ -2785,15 +3738,35 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
         per_species,
     };
 
-    // Write outputs atomically under cfg.out_dir.
+    // Write outputs atomically under cfg.out_dir, writing decisions.jsonl line by line.
     std::fs::create_dir_all(&cfg.out_dir)
         .with_context(|| format!("create screen out dir {}", cfg.out_dir.display()))?;
-    let mut decision_bytes = Vec::new();
-    for d in &decisions {
-        serde_json::to_writer(&mut decision_bytes, d)?;
-        decision_bytes.push(b'\n');
+    let decisions_path = cfg.out_dir.join("decisions.jsonl");
+    let decisions_tmp = decisions_path.with_extension(format!("part.{}", std::process::id()));
+    let write_dec = (|| -> Result<()> {
+        let mut writer = BufWriter::with_capacity(
+            1024 * 1024,
+            File::create(&decisions_tmp)
+                .with_context(|| format!("create {}", decisions_tmp.display()))?,
+        );
+        for d in &decisions {
+            serde_json::to_writer(&mut writer, d)?;
+            writer.write_all(b"\n")?;
+        }
+        writer.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_dec {
+        let _ = std::fs::remove_file(&decisions_tmp);
+        return Err(err);
     }
-    write_atomic(&cfg.out_dir.join("decisions.jsonl"), &decision_bytes)?;
+    std::fs::rename(&decisions_tmp, &decisions_path).with_context(|| {
+        format!(
+            "rename {} to {}",
+            decisions_tmp.display(),
+            decisions_path.display()
+        )
+    })?;
     write_atomic(
         &cfg.out_dir.join("components.json"),
         &serde_json::to_vec_pretty(&components)?,
@@ -2836,6 +3809,7 @@ fn tally_counts(
     let has_d2 = !m.d2_biosample_sra.is_empty();
     let has_strain = !m.strain_same_species.is_empty();
     let has_close = !m.close_relative.is_empty();
+    let has_band = !m.cutoff_band.is_empty();
     let has_bp = !m.shared_bioproject.is_empty();
     let has_pmid = !m.shared_pmid.is_empty();
     let has_gap = q.missing_accessions();
@@ -2855,6 +3829,7 @@ fn tally_counts(
     layers.EXACT_KSET += usize::from(!m.exact_kset.is_empty());
     layers.D3_mash_near_dup += usize::from(!m.near_dup.is_empty());
     layers.CLOSE_RELATIVE += usize::from(has_close);
+    layers.CUTOFF_ERROR_BAND += usize::from(has_band);
     layers.SHARED_BIOPROJECT += usize::from(has_bp);
     layers.SHARED_PMID += usize::from(has_pmid);
     layers.SHARED_SUBJECT += usize::from(!m.shared_subject.is_empty());
@@ -3086,21 +4061,67 @@ mod tests {
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
 
-    fn random_dna(rng: &mut ChaCha8Rng, len: usize) -> Vec<u8> {
-        (0..len).map(|_| b"ACGT"[rng.random_range(0..4)]).collect()
+    /// Seeded generator of synthetic 12-digit accessions and genome identifiers
+    /// in shapes no public database assigns.
+    struct SynGen {
+        rng: ChaCha8Rng,
     }
 
-    fn mutate_dna(rng: &mut ChaCha8Rng, seq: &[u8], rate: f64) -> Vec<u8> {
-        seq.iter()
-            .map(|&b| {
-                if rng.random_bool(rate) {
-                    let alt: Vec<u8> = b"ACGT".iter().copied().filter(|&x| x != b).collect();
-                    alt[rng.random_range(0..3)]
-                } else {
-                    b
+    impl SynGen {
+        fn new(seed: u64) -> Self {
+            SynGen {
+                rng: ChaCha8Rng::seed_from_u64(seed),
+            }
+        }
+
+        fn digits12(&mut self) -> u64 {
+            900_000_000_000 + self.rng.random_range(0..99_999_999_999)
+        }
+
+        fn genome_id(&mut self, tag: &str) -> String {
+            format!("syn_{tag}_{:012}", self.digits12())
+        }
+
+        fn acc(&mut self, prefix: &str) -> String {
+            format!("{prefix}{:012}", self.digits12())
+        }
+
+        fn short_acc(&mut self, prefix: &str) -> String {
+            let n: u32 = self.rng.random_range(100..999);
+            format!("{prefix}{n}")
+        }
+
+        fn asm_pair(&mut self) -> (String, String, String) {
+            let core = self.digits12();
+            let gca = format!("{}_{core:012}.1", "GCA");
+            let gcf = format!("{}_{core:012}.2", "GCF");
+            let canon = format!("ASM:{core:012}");
+            (gca, gcf, canon)
+        }
+
+        fn pmid(&mut self) -> String {
+            format!("{:012}", self.digits12())
+        }
+
+        fn dna(&mut self, len: usize) -> Vec<u8> {
+            (0..len)
+                .map(|_| b"ACGT"[self.rng.random_range(0..4)])
+                .collect()
+        }
+
+        fn mutate_exact(&mut self, seq: &[u8], n_subs: usize) -> Vec<u8> {
+            let mut out = seq.to_vec();
+            let mut used = FxHashSet::default();
+            while used.len() < n_subs.min(out.len()) {
+                let pos = self.rng.random_range(0..out.len());
+                if used.insert(pos) {
+                    let cur = out[pos];
+                    let alt: Vec<u8> = b"ACGT".iter().copied().filter(|&x| x != cur).collect();
+                    out[pos] = alt[self.rng.random_range(0..3)];
                 }
-            })
-            .collect()
+            }
+            out
+        }
     }
 
     fn write_fasta(dir: &Path, name: &str, contigs: &[&[u8]]) -> PathBuf {
@@ -3115,88 +4136,923 @@ mod tests {
         path
     }
 
+    fn write_jsonl_rows(path: &Path, rows: &[Value]) {
+        let mut buf = String::new();
+        for r in rows {
+            buf.push_str(&serde_json::to_string(r).unwrap());
+            buf.push('\n');
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
     #[test]
     fn accession_normalization_and_genome_id_order_match_r0() {
+        // All inputs, genome ids, and accessions in this test are synthetic/made-up.
+        let mut g = SynGen::new(1001);
+        let (gca, gcf, canon_asm) = g.asm_pair();
         assert_eq!(
-            normalize_assembly_token("gca_000123456.1").as_deref(),
-            Some("ASM:000123456")
+            normalize_assembly_token(&gca.to_ascii_lowercase()).as_deref(),
+            Some(canon_asm.as_str())
         );
         assert_eq!(
-            normalize_assembly_token(" GCF_000123456.3 ").as_deref(),
-            Some("ASM:000123456")
+            normalize_assembly_token(&format!("  {gcf}  ")).as_deref(),
+            Some(canon_asm.as_str())
         );
-        assert_eq!(
-            normalize_sra_keys(&["err100, srr200; drr300  ERR100".into()]),
-            vec!["DRR300", "ERR100", "SRR200"]
+        let err_tok = g.acc("ERR");
+        let srr_tok = g.acc("SRR");
+        let drr_tok = g.acc("DRR");
+        let combined = format!(
+            "{}, {}; {}  {}",
+            err_tok.to_ascii_lowercase(),
+            srr_tok.to_ascii_lowercase(),
+            drr_tok.to_ascii_lowercase(),
+            err_tok
         );
+        let mut expected_sra = vec![drr_tok.clone(), err_tok.clone(), srr_tok.clone()];
+        expected_sra.sort();
+        assert_eq!(normalize_sra_keys(&[combined]), expected_sra);
         assert_eq!(
-            normalize_strain(Some("  k-12\t MG1655  ")).as_deref(),
-            Some("K-12 MG1655")
+            normalize_strain(Some("  syn-st\t ALPHA-1  ")).as_deref(),
+            Some("SYN-ST ALPHA-1")
         );
         assert_eq!(normalize_strain(Some("N/A")), None);
 
-        // Transitive R0 genome id order on mixed numeric and non-numeric ids.
+        // Transitive R0 genome id order on mixed numeric-pair and non-numeric ids.
+        let id_a = format!("{}.{}", 900_000_002u64, 10u64);
+        let id_b = format!("{}.{}", 900_000_010u64, 2u64);
+        let id_c = format!("{}.{}", 900_000_562u64, 20u64);
+        let id_d = format!("{}.{}", 900_000_562u64, 100u64);
+        let id_e = format!("{}_extra", id_a);
+        let id_f = g.genome_id("a");
+        let id_g = g.genome_id("b");
         let mut ids = vec![
-            "SAMN002",
-            "562.100",
-            "562.20",
-            "10.2",
-            "SAMN001",
-            "2.10",
-            "2.10_extra",
+            id_g.clone(),
+            id_d.clone(),
+            id_c.clone(),
+            id_b.clone(),
+            id_f.clone(),
+            id_a.clone(),
+            id_e.clone(),
         ];
         ids.sort_by(|a, b| compare_genome_ids(a, b));
+        assert_eq!(ids, vec![id_a, id_b, id_c, id_d, id_e, id_f, id_g]);
+    }
+
+    #[test]
+    fn placeholder_forms_are_rejected_before_splitting_and_across_all_fields() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Covers Finding 1, D05 ("UNKNOWN"), and D10 ("BIOPROJECT:NA" placeholder vs malformed).
+        let placeholders = [
+            "",
+            " ",
+            "-",
+            "--",
+            "---",
+            ".",
+            "..",
+            "...",
+            "?",
+            "??",
+            "n/a",
+            "N/A",
+            "na",
+            "NA",
+            "n.a.",
+            "N.A.",
+            "n.d.",
+            "nd",
+            "nan",
+            "none",
+            "null",
+            "nil",
+            "missing",
+            "unknown",
+            "UNKNOWN",
+            "unk",
+            "unavailable",
+            "not available",
+            "Not Applicable",
+            "not collected",
+            "not determined",
+            "not provided",
+            "not reported",
+            "not specified",
+            "no data",
+            "not_available",
+            "not_applicable",
+            "not_collected",
+            "not_determined",
+            "not_provided",
+            "not_reported",
+            "not_specified",
+            "no_data",
+            "tbd",
+            "pending",
+            "unassigned",
+            "unspecified",
+            "empty",
+            "blank",
+            "other",
+            "various",
+            "mixed",
+            "unclassified",
+            "undetected",
+            "unverified",
+        ];
+        for ph in placeholders {
+            assert!(is_placeholder(ph), "expected placeholder: {ph:?}");
+            let v = vec![ph.to_string()];
+            assert_eq!(
+                normalize_assembly_keys_checked(&v),
+                (vec![], 0),
+                "asm {ph:?}"
+            );
+            assert_eq!(
+                normalize_biosample_keys_checked(&v),
+                (vec![], 0),
+                "bio {ph:?}"
+            );
+            assert_eq!(normalize_sra_keys_checked(&v), (vec![], 0), "sra {ph:?}");
+            assert_eq!(
+                normalize_bioproject_keys_checked(&v),
+                (vec![], 0),
+                "bp {ph:?}"
+            );
+            assert_eq!(normalize_pmid_keys_checked(&v), (vec![], 0), "pmid {ph:?}");
+            assert_eq!(normalize_strain(Some(ph)), None, "strain {ph:?}");
+            assert_eq!(normalize_subject_id(Some(ph)), None, "subj {ph:?}");
+        }
+        // D10: BIOPROJECT:NA is a placeholder (ignored, 0 malformed, 0 keys).
         assert_eq!(
-            ids,
-            vec![
-                "2.10",
-                "10.2",
-                "562.20",
-                "562.100",
-                "2.10_extra",
-                "SAMN001",
-                "SAMN002",
-            ]
+            normalize_bioproject_keys_checked(&["BIOPROJECT:NA".into()]),
+            (vec![], 0)
+        );
+        assert_eq!(
+            normalize_bioproject_keys_checked(&["BIOPROJECT:not available".into()]),
+            (vec![], 0)
+        );
+        assert_eq!(
+            normalize_biosample_keys_checked(&["BIOSAMPLE:not collected".into()]),
+            (vec![], 0)
+        );
+
+        // End-to-end screen check: two unrelated genomes carrying identical
+        // placeholder strings in every field must NEVER merge or share tags.
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(1002);
+        let ref_fa = dir.path().join("ref_fa");
+        let q_fa = dir.path().join("q_fa");
+        std::fs::create_dir_all(&ref_fa).unwrap();
+        std::fs::create_dir_all(&q_fa).unwrap();
+
+        let mut ref_rows = Vec::new();
+        let mut q_rows = Vec::new();
+        let test_forms = [
+            "not available",
+            "not applicable",
+            "not collected",
+            "not determined",
+            "no data",
+            "UNKNOWN",
+            "?",
+            "--",
+            "n.a.",
+            "not_provided",
+        ];
+        for (idx, form) in test_forms.iter().enumerate() {
+            let rid = g.genome_id(&format!("rph{idx}"));
+            let qid = g.genome_id(&format!("qph{idx}"));
+            write_fasta(&ref_fa, &rid, &[&g.dna(20_000)]);
+            write_fasta(&q_fa, &qid, &[&g.dna(20_000)]);
+            let valid_ref_bio = g.acc("SAMN");
+            let valid_q_bio = g.acc("SAMN");
+            let bp_form = if idx == 0 { "BIOPROJECT:NA" } else { *form };
+            ref_rows.push(serde_json::json!({
+                "genome_id": rid,
+                "species": "Escherichia coli",
+                "assembly_accession": form,
+                "biosample_accession": format!("{form}; {valid_ref_bio}"),
+                "sra_accession": form,
+                "bioproject_accession": bp_form,
+                "pmid": form,
+                "strain": form,
+                "subject_id": form,
+            }));
+            q_rows.push(serde_json::json!({
+                "genome_id": qid,
+                "species": "Escherichia coli",
+                "assembly_accession": form,
+                "biosample_accession": format!("{form}; {valid_q_bio}"),
+                "sra_accession": form,
+                "bioproject_accession": bp_form,
+                "pmid": form,
+                "strain": form,
+                "subject_id": form,
+            }));
+        }
+        let ref_meta = dir.path().join("ref.jsonl");
+        let q_meta = dir.path().join("q.jsonl");
+        write_jsonl_rows(&ref_meta, &ref_rows);
+        write_jsonl_rows(&q_meta, &q_rows);
+
+        let idx_dir = dir.path().join("idx");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta],
+            fasta_dir: Some(ref_fa),
+            out_dir: idx_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let res = screen(&ScreenConfig {
+            references: vec![idx_dir],
+            query: q_meta,
+            query_fasta_dir: Some(q_fa),
+            out_dir: dir.path().join("out"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(res.summary.funnel.certified_clean, test_forms.len());
+        assert_eq!(res.summary.funnel.C4_ref_metadata, 0);
+        assert_eq!(res.summary.funnel.SHARED_BIOPROJECT, 0);
+        assert_eq!(res.summary.funnel.SHARED_PMID, 0);
+        assert_eq!(res.summary.layer_counts.STRAIN_ref_same_species, 0);
+    }
+
+    #[test]
+    fn strain_only_match_goes_to_unresolved_and_requires_two_word_species() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Covers Finding 2 and D11.
+        assert_eq!(normalize_species(Some("Unknown"), None), None);
+        assert_eq!(normalize_species(Some("Bacterium"), None), None);
+        assert_eq!(normalize_species(Some("Escherichia"), None), None);
+        assert_eq!(normalize_species(Some("Escherichia sp."), None), None);
+        assert_eq!(normalize_species(Some("Escherichia spp."), None), None);
+        assert_eq!(normalize_species(Some("Escherichia sp"), None), None);
+        assert_eq!(
+            normalize_species(Some("Escherichia coli str. Syn"), None).as_deref(),
+            Some("Escherichia coli")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(1003);
+        let ref_fa = dir.path().join("ref_fa");
+        let q_fa = dir.path().join("q_fa");
+        std::fs::create_dir_all(&ref_fa).unwrap();
+        std::fs::create_dir_all(&q_fa).unwrap();
+
+        let rid_two = g.genome_id("rtwo");
+        let rid_one = g.genome_id("rone");
+        let qid_two = g.genome_id("qtwo");
+        let qid_one = g.genome_id("qone");
+        for (d, id) in [
+            (&ref_fa, &rid_two),
+            (&ref_fa, &rid_one),
+            (&q_fa, &qid_two),
+            (&q_fa, &qid_one),
+        ] {
+            write_fasta(d, id, &[&g.dna(25_000)]);
+        }
+
+        let ref_meta = dir.path().join("ref.jsonl");
+        write_jsonl_rows(
+            &ref_meta,
+            &[
+                serde_json::json!({
+                    "genome_id": rid_two,
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "strain": "SYN-SHARED-STRAIN"
+                }),
+                serde_json::json!({
+                    "genome_id": rid_one,
+                    "species": "Bacterium",
+                    "biosample_accession": g.acc("SAMN"),
+                    "strain": "SYN-ONEWORD-STRAIN"
+                }),
+            ],
+        );
+        let q_meta = dir.path().join("q.jsonl");
+        write_jsonl_rows(
+            &q_meta,
+            &[
+                serde_json::json!({
+                    "genome_id": qid_two,
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "strain": "  syn-shared-strain  "
+                }),
+                serde_json::json!({
+                    "genome_id": qid_one,
+                    "species": "Bacterium",
+                    "biosample_accession": g.acc("SAMN"),
+                    "strain": "SYN-ONEWORD-STRAIN"
+                }),
+            ],
+        );
+
+        let idx_dir = dir.path().join("idx");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta],
+            fasta_dir: Some(ref_fa),
+            out_dir: idx_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let res = screen(&ScreenConfig {
+            references: vec![idx_dir],
+            query: q_meta,
+            query_fasta_dir: Some(q_fa),
+            out_dir: dir.path().join("out"),
+            ..Default::default()
+        })
+        .unwrap();
+        let by_id: FxHashMap<&str, &QueryDecision> = res
+            .decisions
+            .iter()
+            .map(|d| (d.genome_id.as_str(), d))
+            .collect();
+        // Two-word species strain-only match -> UNRESOLVED_OVERLAP, NOT C4!
+        assert_eq!(
+            by_id[qid_two.as_str()].disposition,
+            Disposition::ExcludedUnresolvedOverlap
+        );
+        assert!(
+            by_id[qid_two.as_str()]
+                .unresolved_reasons
+                .contains(&"strain_only_reference_match".to_string())
+        );
+        assert_eq!(res.summary.funnel.C4_ref_metadata, 0);
+        // One-word species -> NO strain match at all -> CertifiedClean!
+        assert_eq!(
+            by_id[qid_one.as_str()].disposition,
+            Disposition::CertifiedClean
+        );
+        assert!(
+            by_id[qid_one.as_str()]
+                .ref_matches
+                .strain_same_species
+                .is_empty()
         );
     }
 
     #[test]
-    fn synonym_map_resolves_transitive_insdc_ena_ncbi_aliases() {
+    fn accession_shape_validation_rejects_and_counts_malformed_tokens() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Covers Finding 3: bare numbers, short numbers, and cross-field prefixes.
+        let mut g = SynGen::new(1004);
+        let bare = format!("{}", g.digits12());
+        let short_samn = g.short_acc("SAMN");
+        let short_err = g.short_acc("ERR");
+        let short_gca = format!("{}_{}", "GCA", g.rng.random_range(1000..9999));
+        let valid_prj = g.acc("PRJNA");
+        let valid_srp = g.acc("SRP");
+        let valid_samn = g.acc("SAMN");
+        let valid_err = g.acc("ERR");
+        let (valid_gca, _, canon_asm) = g.asm_pair();
+
+        // Bare number, short number, and wrong-field prefixes must be rejected and counted.
+        let (asm_ok, asm_bad) = normalize_assembly_keys_checked(&[
+            bare.clone(),
+            short_gca.clone(),
+            valid_samn.clone(),
+            valid_gca.clone(),
+        ]);
+        assert_eq!(asm_ok, vec![canon_asm]);
+        assert_eq!(asm_bad, 3);
+
+        let (bio_ok, bio_bad) = normalize_biosample_keys_checked(&[
+            bare.clone(),
+            short_samn.clone(),
+            valid_prj.clone(),
+            valid_err.clone(),
+            valid_samn.clone(),
+        ]);
+        assert_eq!(bio_ok, vec![valid_samn.clone()]);
+        assert_eq!(bio_bad, 4);
+
+        // Project/study in run/sra field MUST be rejected!
+        let (sra_ok, sra_bad) = normalize_sra_keys_checked(&[
+            bare.clone(),
+            short_err.clone(),
+            valid_prj.clone(),
+            valid_srp.clone(),
+            valid_samn.clone(),
+            valid_err.clone(),
+        ]);
+        assert_eq!(sra_ok, vec![valid_err.clone()]);
+        assert_eq!(sra_bad, 5);
+
+        let (bp_ok, bp_bad) = normalize_bioproject_keys_checked(&[
+            bare.clone(),
+            g.short_acc("PRJ"),
+            valid_err.clone(),
+            valid_prj.clone(),
+        ]);
+        assert_eq!(bp_ok, vec![valid_prj.clone()]);
+        assert_eq!(bp_bad, 3);
+
+        // End-to-end: look-alike bare/short/cross-field tokens never merge records
+        // and are counted in manifest + summary malformed_accessions.
         let dir = tempfile::tempdir().unwrap();
-        let tsv = dir.path().join("aliases.tsv");
+        let ref_fa = dir.path().join("ref_fa");
+        let q_fa = dir.path().join("q_fa");
+        std::fs::create_dir_all(&ref_fa).unwrap();
+        std::fs::create_dir_all(&q_fa).unwrap();
+        let rid = g.genome_id("rmal");
+        let qid = g.genome_id("qmal");
+        write_fasta(&ref_fa, &rid, &[&g.dna(20_000)]);
+        write_fasta(&q_fa, &qid, &[&g.dna(20_000)]);
+
+        let ref_meta = dir.path().join("ref.jsonl");
+        let q_meta = dir.path().join("q.jsonl");
+        let make_row = |id: &str, valid_bio: String| {
+            serde_json::json!({
+                "genome_id": id,
+                "species": "Escherichia coli",
+                "assembly_accession": short_gca,
+                "biosample_accession": format!("{bare}; {short_samn}; {valid_bio}"),
+                "sra_accession": format!("{valid_prj}; {valid_srp}; {short_err}"),
+            })
+        };
+        write_jsonl_rows(&ref_meta, &[make_row(&rid, g.acc("SAMN"))]);
+        write_jsonl_rows(&q_meta, &[make_row(&qid, g.acc("SAMN"))]);
+
+        let idx_dir = dir.path().join("idx");
+        let manifest = build_index(&IndexConfig {
+            metadata: vec![ref_meta],
+            fasta_dir: Some(ref_fa),
+            out_dir: idx_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(manifest.counts.malformed_accessions.assembly, 1);
+        assert_eq!(manifest.counts.malformed_accessions.biosample, 2);
+        assert_eq!(manifest.counts.malformed_accessions.sra, 3);
+        assert_eq!(manifest.counts.malformed_accessions.total, 6);
+
+        let res = screen(&ScreenConfig {
+            references: vec![idx_dir],
+            query: q_meta,
+            query_fasta_dir: Some(q_fa),
+            out_dir: dir.path().join("out"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(res.decisions[0].disposition, Disposition::CertifiedClean);
+        assert_eq!(res.summary.malformed_query_accessions.total, 6);
+        assert_eq!(res.summary.malformed_query_accessions.sra, 3);
+    }
+
+    #[test]
+    fn digest_only_queries_never_certify_clean_but_exact_digests_still_exclude() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Covers Finding 4, D27 (empty sketch), and D31 (fnv64_k31 + n_kmers check).
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(1005);
+        let ref_fa = dir.path().join("ref_fa");
+        std::fs::create_dir_all(&ref_fa).unwrap();
+        let rid = g.genome_id("rdig");
+        let ref_seq = g.dna(30_000);
+        let ref_path = write_fasta(&ref_fa, &rid, &[&ref_seq]);
+        let ref_fp = kset::fingerprint_fasta(&ref_path, 31, 21, 1000).unwrap();
+
+        // Build 4 distinct 2-SNP near copies of ref_seq so the 4 digest-only
+        // queries do not collapse with one another in within-batch Stage 5.
+        let near_fps: Vec<FastaFingerprint> = (0..4)
+            .map(|i| {
+                let s = g.mutate_exact(&ref_seq, 2);
+                let p = write_fasta(dir.path(), &format!("tmp_near_{i}"), &[&s]);
+                let fp = kset::fingerprint_fasta(&p, 31, 21, 1000).unwrap();
+                assert_ne!(fp.assembly_sha256, ref_fp.assembly_sha256);
+                assert_ne!(fp.sha256_k31, ref_fp.sha256_k31);
+                fp
+            })
+            .collect();
+
+        let ref_meta = dir.path().join("ref.jsonl");
+        write_jsonl_rows(
+            &ref_meta,
+            &[serde_json::json!({
+                "genome_id": rid,
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+            })],
+        );
+        let idx_dir = dir.path().join("idx");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta],
+            fasta_dir: Some(ref_fa),
+            out_dir: idx_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 4 digest-only non-matching near-copy forms -> ALL must go to UNRESOLVED_OVERLAP.
+        let q_asm_only = g.genome_id("qasm");
+        let q_sha_only = g.genome_id("qsha");
+        let q_both_dig = g.genome_id("qboth");
+        let q_fnv_only = g.genome_id("qfnv");
+        let q_empty_sk = g.genome_id("qempty");
+        // Exact digest-only matches -> STILL excluded as EXACT_ASSEMBLY / EXACT_KSET!
+        let q_exact_asm = g.genome_id("qexasm");
+        let q_exact_fnv = g.genome_id("qexfnv");
+        let q_bad_nkmers = g.genome_id("qbadnk");
+
+        let q_meta = dir.path().join("q.jsonl");
+        write_jsonl_rows(
+            &q_meta,
+            &[
+                serde_json::json!({
+                    "genome_id": q_asm_only,
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "assembly_sha256": near_fps[0].assembly_sha256,
+                }),
+                serde_json::json!({
+                    "genome_id": q_sha_only,
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sha256_k31": near_fps[1].sha256_k31,
+                }),
+                serde_json::json!({
+                    "genome_id": q_both_dig,
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "assembly_sha256": near_fps[2].assembly_sha256,
+                    "sha256_k31": near_fps[2].sha256_k31,
+                }),
+                serde_json::json!({
+                    "genome_id": q_fnv_only,
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "fnv64_k31": near_fps[3].fnv64_k31,
+                    "n_kmers": near_fps[3].n_kmers,
+                }),
+                serde_json::json!({
+                    "genome_id": q_empty_sk,
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": [],
+                }),
+                serde_json::json!({
+                    "genome_id": q_exact_asm,
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "assembly_sha256": ref_fp.assembly_sha256,
+                }),
+                serde_json::json!({
+                    "genome_id": q_exact_fnv,
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "fnv64_k31": ref_fp.fnv64_k31,
+                    "n_kmers": ref_fp.n_kmers,
+                }),
+                serde_json::json!({
+                    "genome_id": q_bad_nkmers,
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "fnv64_k31": ref_fp.fnv64_k31,
+                    "n_kmers": ref_fp.n_kmers + 1,
+                }),
+            ],
+        );
+
+        let res = screen(&ScreenConfig {
+            references: vec![idx_dir],
+            query: q_meta,
+            out_dir: dir.path().join("out"),
+            ..Default::default()
+        })
+        .unwrap();
+        let by_id: FxHashMap<&str, &QueryDecision> = res
+            .decisions
+            .iter()
+            .map(|d| (d.genome_id.as_str(), d))
+            .collect();
+        for qid in [
+            &q_asm_only,
+            &q_sha_only,
+            &q_both_dig,
+            &q_fnv_only,
+            &q_empty_sk,
+            &q_bad_nkmers,
+        ] {
+            assert_eq!(
+                by_id[qid.as_str()].disposition,
+                Disposition::ExcludedUnresolvedOverlap,
+                "{qid} must not certify clean"
+            );
+            assert!(
+                by_id[qid.as_str()]
+                    .unresolved_reasons
+                    .contains(&"missing_sequence_fingerprint".to_string())
+            );
+        }
+        assert_eq!(
+            by_id[q_exact_asm.as_str()].disposition,
+            Disposition::ExcludedExactAssembly
+        );
+        assert_eq!(
+            by_id[q_exact_fnv.as_str()].disposition,
+            Disposition::ExcludedExactKset
+        );
+        assert!(
+            by_id[q_bad_nkmers.as_str()]
+                .ref_matches
+                .exact_kset
+                .is_empty()
+        );
+        assert_eq!(res.summary.funnel.certified_clean, 0);
+    }
+
+    #[test]
+    fn path_containment_refuses_all_five_routes_and_symlink_escapes() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Covers Finding 5: all 5 closed-set routes plus symlink escapes on index and screen.
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(1006);
+
+        let sealed_dir = dir.path().join("sealed");
+        let ref_fa = dir.path().join("ref_fa");
+        let q_fa = dir.path().join("q_fa");
+        let q_sk = dir.path().join("q_sk");
+        for d in [&sealed_dir, &ref_fa, &q_fa, &q_sk] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let sealed_fna = write_fasta(&sealed_dir, "closed_secret", &[&g.dna(5_000)]);
+        let sealed_sk_path = sealed_dir.join("closed_secret.json");
+        std::fs::write(&sealed_sk_path, b"{\"not_opened\":true}").unwrap();
+
+        // Build a valid minimal reference index.
+        let rid = g.genome_id("rbase");
+        write_fasta(&ref_fa, &rid, &[&g.dna(5_000)]);
+        let ref_meta = dir.path().join("ref.jsonl");
+        write_jsonl_rows(
+            &ref_meta,
+            &[serde_json::json!({
+                "genome_id": rid,
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+            })],
+        );
+        let idx_dir = dir.path().join("idx");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta],
+            fasta_dir: Some(ref_fa.clone()),
+            out_dir: idx_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Route 1: query with absolute fasta_path (both with and without --query-fasta-dir).
+        let q1 = dir.path().join("q1.jsonl");
+        write_jsonl_rows(
+            &q1,
+            &[serde_json::json!({
+                "genome_id": g.genome_id("r1"),
+                "fasta_path": sealed_fna.to_str().unwrap(),
+            })],
+        );
+        assert!(
+            screen(&ScreenConfig {
+                references: vec![idx_dir.clone()],
+                query: q1.clone(),
+                query_fasta_dir: Some(q_fa.clone()),
+                out_dir: dir.path().join("out1a"),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            screen(&ScreenConfig {
+                references: vec![idx_dir.clone()],
+                query: q1,
+                query_fasta_dir: None,
+                out_dir: dir.path().join("out1b"),
+                ..Default::default()
+            })
+            .is_err()
+        );
+
+        // Route 2: query fasta_path with ../ traversal.
+        let q2 = dir.path().join("q2.jsonl");
+        write_jsonl_rows(
+            &q2,
+            &[serde_json::json!({
+                "genome_id": g.genome_id("r2"),
+                "fasta_path": "../sealed/closed_secret.fna",
+            })],
+        );
+        assert!(
+            screen(&ScreenConfig {
+                references: vec![idx_dir.clone()],
+                query: q2,
+                query_fasta_dir: Some(q_fa.clone()),
+                out_dir: dir.path().join("out2"),
+                ..Default::default()
+            })
+            .is_err()
+        );
+
+        // Route 3: query genome_id with ../ (FASTA route).
+        let q3 = dir.path().join("q3.jsonl");
+        write_jsonl_rows(
+            &q3,
+            &[serde_json::json!({
+                "genome_id": "../sealed/closed_secret",
+            })],
+        );
+        assert!(
+            screen(&ScreenConfig {
+                references: vec![idx_dir.clone()],
+                query: q3,
+                query_fasta_dir: Some(q_fa.clone()),
+                out_dir: dir.path().join("out3"),
+                ..Default::default()
+            })
+            .is_err()
+        );
+
+        // Route 4: query sketch lookup by genome_id with ../ traversal.
+        let q4 = dir.path().join("q4.jsonl");
+        write_jsonl_rows(
+            &q4,
+            &[serde_json::json!({
+                "genome_id": "../sealed/closed_secret",
+            })],
+        );
+        let err4 = screen(&ScreenConfig {
+            references: vec![idx_dir.clone()],
+            query: q4,
+            query_sketches_dir: Some(q_sk.clone()),
+            out_dir: dir.path().join("out4"),
+            ..Default::default()
+        })
+        .err()
+        .unwrap();
+        assert!(
+            format!("{err4:#}").contains("unsafe genome_id"),
+            "route 4 must refuse before opening: {err4:#}"
+        );
+
+        // Route 5: grm dedup index with absolute fasta_path and ../ fasta_path.
+        let idx_abs_meta = dir.path().join("idx_abs.jsonl");
+        write_jsonl_rows(
+            &idx_abs_meta,
+            &[serde_json::json!({
+                "genome_id": g.genome_id("iabs"),
+                "fasta_path": sealed_fna.to_str().unwrap(),
+            })],
+        );
+        assert!(
+            build_index(&IndexConfig {
+                metadata: vec![idx_abs_meta],
+                fasta_dir: Some(ref_fa.clone()),
+                out_dir: dir.path().join("idx_out_abs"),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        let idx_rel_meta = dir.path().join("idx_rel.jsonl");
+        write_jsonl_rows(
+            &idx_rel_meta,
+            &[serde_json::json!({
+                "genome_id": g.genome_id("irel"),
+                "fasta_path": "../sealed/closed_secret.fna",
+            })],
+        );
+        assert!(
+            build_index(&IndexConfig {
+                metadata: vec![idx_rel_meta],
+                fasta_dir: Some(ref_fa.clone()),
+                out_dir: dir.path().join("idx_out_rel"),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        // Relative explicit fasta_path without --fasta-dir must also be refused.
+        let idx_nodir_meta = dir.path().join("idx_nodir.jsonl");
+        write_jsonl_rows(
+            &idx_nodir_meta,
+            &[serde_json::json!({
+                "genome_id": g.genome_id("inodir"),
+                "fasta_path": "closed_secret.fna",
+            })],
+        );
+        assert!(
+            build_index(&IndexConfig {
+                metadata: vec![idx_nodir_meta],
+                fasta_dir: None,
+                out_dir: dir.path().join("idx_out_nodir"),
+                ..Default::default()
+            })
+            .is_err()
+        );
+
+        // Route 6: symlink inside allowed directory pointing outside (index + screen).
+        #[cfg(unix)]
+        {
+            let q_link_id = g.genome_id("qlink");
+            std::os::unix::fs::symlink(&sealed_fna, q_fa.join(format!("{q_link_id}.fna"))).unwrap();
+            let q6 = dir.path().join("q6.jsonl");
+            write_jsonl_rows(&q6, &[serde_json::json!({ "genome_id": q_link_id })]);
+            assert!(
+                screen(&ScreenConfig {
+                    references: vec![idx_dir.clone()],
+                    query: q6,
+                    query_fasta_dir: Some(q_fa.clone()),
+                    out_dir: dir.path().join("out6"),
+                    ..Default::default()
+                })
+                .is_err()
+            );
+
+            let r_link_id = g.genome_id("rlink");
+            std::os::unix::fs::symlink(&sealed_fna, ref_fa.join(format!("{r_link_id}.fna")))
+                .unwrap();
+            let r6 = dir.path().join("r6.jsonl");
+            write_jsonl_rows(&r6, &[serde_json::json!({ "genome_id": r_link_id })]);
+            assert!(
+                build_index(&IndexConfig {
+                    metadata: vec![r6],
+                    fasta_dir: Some(ref_fa.clone()),
+                    out_dir: dir.path().join("idx_out_link"),
+                    ..Default::default()
+                })
+                .is_err()
+            );
+
+            let sk_link_id = g.genome_id("sklink");
+            std::os::unix::fs::symlink(&sealed_sk_path, q_sk.join(format!("{sk_link_id}.json")))
+                .unwrap();
+            let q6sk = dir.path().join("q6sk.jsonl");
+            write_jsonl_rows(&q6sk, &[serde_json::json!({ "genome_id": sk_link_id })]);
+            assert!(
+                screen(&ScreenConfig {
+                    references: vec![idx_dir],
+                    query: q6sk,
+                    query_sketches_dir: Some(q_sk),
+                    out_dir: dir.path().join("out6sk"),
+                    ..Default::default()
+                })
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn synonym_map_resolves_transitive_aliases_and_infers_two_column_domains() {
+        // All inputs, genome ids, and accessions in this test are synthetic/made-up.
+        // Covers D13 (prefix canonical rank), D16 (study prefix inference), D17 (assembly prefix inference).
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(1007);
+        let samea = g.acc("SAMEA");
+        let ers = g.acc("ERS");
+        let err = g.acc("ERR");
+        let samn = g.acc("SAMN");
+        let srs = g.acc("SRS");
+        let prjeb = g.acc("PRJEB");
+        let erp = g.acc("ERP");
+        let (gca_a, _, canon_a) = g.asm_pair();
+        let (gca_b, _, canon_b) = g.asm_pair();
+
+        // 3-column TSV + 2-column TSV (no kind column) testing domain inference (D16, D17).
+        let tsv3 = dir.path().join("aliases3.tsv");
         std::fs::write(
-            &tsv,
-            "kind\taccession_a\taccession_b\n\
-             sample\tSAMEA1001\tERS2001\n\
-             run_to_sample\tERR3001\tERS2001\n\
-             sample\tSAMN4001\tSRS4001\n\
-             study\tPRJEB5001\tERP005001\n",
+            &tsv3,
+            format!(
+                "kind\taccession_a\taccession_b\n\
+                 sample\t{samea}\t{ers}\n\
+                 run_to_sample\t{err}\t{ers}\n\
+                 sample\t{samn}\t{srs}\n"
+            ),
         )
         .unwrap();
-        let (map, receipt) = SynonymMap::load(&[tsv]).unwrap();
+        let tsv2 = dir.path().join("aliases2.tsv");
+        std::fs::write(&tsv2, format!("{prjeb}\t{erp}\n{gca_a}\t{gca_b}\n")).unwrap();
+
+        let (map, receipt) = SynonymMap::load(&[tsv3, tsv2]).unwrap();
         assert!(receipt.is_some());
-        assert_eq!(map.pair_count(), 4);
+        assert_eq!(map.pair_count(), 5);
+        // D13: SAM*/PRJ*/ASM: prefixes must outrank ERS/SRS/ERP even though "ERS" < "SAMEA" lexically!
+        assert_eq!(map.resolve_sample(&ers), samea);
+        assert_eq!(map.resolve_sample(&err), samea);
+        assert_eq!(map.resolve_sample(&srs), samn);
+        // D16: 2-column study pair inferred into Study domain, PRJ* outranks ERP.
+        assert_eq!(map.resolve_study(&erp), prjeb);
+        // D17: 2-column assembly pair inferred into Assembly domain.
         assert_eq!(
-            map.resolve_sample("ERR3001"),
-            map.resolve_sample("SAMEA1001")
+            map.resolve_assembly(&canon_a),
+            map.resolve_assembly(&canon_b)
         );
-        assert_eq!(
-            map.resolve_sample("ERS2001"),
-            map.resolve_sample("SAMEA1001")
-        );
-        assert_eq!(
-            map.resolve_sample("SRS4001"),
-            map.resolve_sample("SAMN4001")
-        );
-        assert_eq!(
-            map.resolve_study("ERP005001"),
-            map.resolve_study("PRJEB5001")
-        );
+        assert!(map.resolve_assembly(&canon_a).starts_with("ASM:"));
     }
 
     #[test]
-    fn sketch_index_matches_exact_brute_force_pairwise_mash_distances() {
-        let mut rng = ChaCha8Rng::seed_from_u64(101);
+    fn sketch_index_matches_brute_force_and_pins_boundary_conditions() {
+        // All inputs and sequences in this test are synthetic/made-up.
+        // Covers D03, D19, D20, D21, D25, D26.
+        let mut g = SynGen::new(1008);
         let space = KmerSpace::new(21);
         let sketch_of = |seq: &[u8]| -> Vec<u64> {
             let mut vals = Vec::new();
@@ -3207,26 +5063,26 @@ mod tests {
             vals
         };
 
-        let root_a = random_dna(&mut rng, 100_000);
-        let root_b = random_dna(&mut rng, 100_000);
-        let tiny = random_dna(&mut rng, 60); // shorter than index_hashes=64
+        let root_a = g.dna(100_000);
+        let root_b = g.dna(100_000);
+        let tiny = g.dna(60); // shorter than index_hashes=64
         let refs = vec![
             sketch_of(&root_a),
-            sketch_of(&mutate_dna(&mut rng, &root_a, 0.0002)),
-            sketch_of(&mutate_dna(&mut rng, &root_a, 0.0008)),
-            sketch_of(&mutate_dna(&mut rng, &root_a, 0.004)),
+            sketch_of(&g.mutate_exact(&root_a, 20)),
+            sketch_of(&g.mutate_exact(&root_a, 80)),
+            sketch_of(&g.mutate_exact(&root_a, 400)),
             sketch_of(&root_b),
             sketch_of(&tiny),
         ];
         let queries = vec![
             sketch_of(&root_a),
-            sketch_of(&mutate_dna(&mut rng, &root_a, 0.0003)),
-            sketch_of(&mutate_dna(&mut rng, &root_b, 0.0005)),
+            sketch_of(&g.mutate_exact(&root_a, 30)),
+            sketch_of(&g.mutate_exact(&root_b, 50)),
             sketch_of(&tiny),
         ];
 
         let index = SketchIndex::build(refs.clone(), 21, 1000, 64);
-        for d_max in [0.0005, 0.001, 0.01] {
+        for d_max in [0.0, 0.0002, 0.0005, 0.001, 0.01, 1.0] {
             for q in &queries {
                 let got = index.query(q, d_max);
                 let mut want: Vec<(usize, f64)> = refs
@@ -3241,58 +5097,375 @@ mod tests {
                 assert_eq!(got, want, "d_max={d_max}");
             }
         }
+
+        // D20 & D26: distance 0.0 at cut-off 0.0 and 0.0002 must return the identical ref.
+        let id_hits_0 = index.query(&refs[0], 0.0);
+        assert_eq!(id_hits_0.len(), 1);
+        assert_eq!(id_hits_0[0].0, 0);
+        assert_eq!(id_hits_0[0].1, 0.0);
+        assert!(!index.query(&refs[0], 0.0002).is_empty());
+
+        // D21: disjoint sketches at d == 1.0 with max_distance == 1.0 must be returned (<= not <).
+        let disjoint_a: Vec<u64> = (1..=1000).map(|x| x * 2).collect();
+        let disjoint_b: Vec<u64> = (1..=1000).map(|x| x * 2 + 1).collect();
+        let disj_idx = SketchIndex::build(vec![disjoint_a], 21, 1000, 64);
+        let disj_hits = disj_idx.query(&disjoint_b, 1.0);
+        assert_eq!(disj_hits, vec![(0, 1.0)]);
+
+        // D19 & D03: 8 changed lowest hashes (992/1000 shared, d ~ 0.00019) must be found
+        // when index_hashes == 64 (would miss if index_hashes were capped at 2 or lowered to 8).
+        let base_sk: Vec<u64> = (100..1100).map(|x| x * 10).collect();
+        let mut shifted8 = base_sk.clone();
+        for (i, slot) in shifted8.iter_mut().enumerate().take(8) {
+            *slot = (i as u64) * 10 + 1;
+        }
+        shifted8.sort_unstable();
+        let idx64 = SketchIndex::build(vec![base_sk.clone()], 21, 1000, DEFAULT_INDEX_HASHES);
+        let hits8 = idx64.query(&shifted8, 0.0005);
+        assert_eq!(hits8.len(), 1, "8 changed lowest hashes must be found");
+
+        // D25: exact boundary count == min_hits at max_distance = 0.001, b = 64, s = 1000.
+        // At k=21, max_distance=0.001: j_min = 0.959284, m_max = 41, min_hits = 64 - 42 = 22.
+        // Construct query sharing EXACTLY 22 hashes in the lowest 64 and 960/1000 overall
+        // (40 mismatches: 21 extra smallest values in ref and 19 in query, Wait: keep all 40
+        // mismatches inside the lowest 64 prefix so union has 40 mismatches -> J = 0.96 -> d = 0.000972 <= 0.001,
+        // and shared hashes in prefix[..64] == 22!).
+        // Ref: 21 unique low values (1..=21)*2, then 979 shared values 1000..1979.
+        // Query: 19 unique low values (1..=19)*2+1, then 979 shared values 1000..1979, plus 2 tail values 5000, 5001.
+        // Wait: in ref[..64]: 21 unique + 43 shared (1000..1043). In query[..64]: 19 unique + 45 shared (1000..1045).
+        // That shares 43 hashes. To share EXACTLY 22 in [..64], put 21 unique in ref and 21 unique in query
+        // (Wait: 42 unique -> 22 shared in first 64 of union, J = 958/1000 = 0.958 -> d = 0.00102 > 0.001).
+        // Use max_distance = 0.00105 -> j_min = 0.95729, m_max = 43, min_hits = 64 - 44 = 20!
+        // With 22 unique in ref and 20 unique in query inside prefix, union has 42 mismatches ->
+        // J = 958/1000 = 0.958 -> d = 0.001021 <= 0.00105!
+        // Ref[..64]: 22 unique + 42 shared (1000..1042). Query[..64]: 20 unique + 44 shared (1000..1044).
+        // Wait: shared between ref[..64] and query[..64] is min(42, 44) = 42!
+        // To get shared(ref[..64], query[..64]) == min_hits = 20:
+        // Put 22 unique low values in ref AND 22 unique low values in query? That gives 42 shared!
+        // Why? Because ref[..64] has 64-22=42 shared, query[..64] has 64-22=42 shared!
+        // To have ONLY 20 shared in ref[..64] ∩ query[..64]: put 44 unique low values in ref (0..44 even),
+        // 0 unique low values in query (all shared start at 1000), wait: then union[..1000] has 44 mismatches,
+        // ref[..64] has 44 unique + 20 shared (1000..1020), query[..64] has 64 shared (1000..1064),
+        // so prefix intersection count == EXACTLY 20!!
+        // Check J: union bottom-1000 has 44 unique from ref + 956 shared (1000..1956) -> J = 956/1000 = 0.956!
+        // d = mash(0.956, 21) = 0.0010712. Choose max_distance = 0.001072!
+        // Check m_max for d=0.001072: e = exp(-21*0.001072)=0.977740, j_min = 0.95645,
+        // m_max = ceil((1 - 0.95645)*1000) = 44 -> min_hits = 64 - 45 = 19!
+        // So put 45 unique low values in ref (and 0 in query) -> prefix intersection == 19 == min_hits!
+        // Wait: with 45 mismatches, J = 955/1000 = 0.955 -> d = 0.001096 > 0.001072.
+        // Instead use 43 unique low values in ref -> ref[..64] has 43 unique + 21 shared -> count == 21!
+        // Wait: can count == min_hits = b - (m_max + 1) while mismatches <= m_max?
+        // YES! If ref has (m_max) unique low values AND 1 unique value right at index 63 (no, 44 unique gives 20 shared, and m_max = 44 gives min_hits = 19; so 44 unique gives count = 20 > 19).
+        // Wait: if ref has 44 unique low values AND query has 1 unique low value (total 45 unique > m_max = 44)? No, d > max_distance then!
+        // Wait: look at the formula:
+        // min_hits = b - (m_max + 1) when m_max + 1 < b, ELSE min_hits = 1!
+        // Aha!! When m_max + 1 >= b (e.g. max_distance = 0.01 -> m_max = 319 >= 64 -> min_hits = 1!!),
+        // TWO sketches sharing EXACTLY 1 hash in [..64] have count == 1 == min_hits!!
+        // Look back at the reviewer's D25 note:
+        // "D25 | dedup.rs:900 | >= to > on minimum hits | A query lost its close tag at close cut-off 0.01."
+        // BINGO!! At max_distance = 0.01, min_hits = 1, and a pair sharing 1 hash in [..64] has count == 1!
+        let mut ref_d25: Vec<u64> = (1..=63).map(|x| x * 2).collect();
+        ref_d25.push(1000); // index 63 -> the 1 shared hash in [..64]!
+        for x in 1001..1937 {
+            ref_d25.push(x);
+        }
+        assert_eq!(ref_d25.len(), 1000);
+        let mut qry_d25: Vec<u64> = (1..=63).map(|x| x * 2 + 1).collect();
+        qry_d25.push(1000); // index 63 -> shares ONLY hash 1000 in [..64]!
+        for x in 1001..1937 {
+            qry_d25.push(x);
+        }
+        assert_eq!(qry_d25.len(), 1000);
+        let idx_d25 = SketchIndex::build(vec![ref_d25], 21, 1000, 64);
+        let hits_d25 = idx_d25.query(&qry_d25, 0.01);
+        assert_eq!(
+            hits_d25.len(),
+            1,
+            "count == min_hits (1) at max_distance=0.01 must be retained"
+        );
+    }
+
+    #[test]
+    fn sketch_error_band_routes_boundary_pairs_to_unresolved_and_preserves_zero_cutoff() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Covers Finding 7, D02, D03, D33, and search_max_distance zero-false-negative invariant.
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(1009);
+        let ref_fa = dir.path().join("ref_fa");
+        let q_fa = dir.path().join("q_fa");
+        std::fs::create_dir_all(&ref_fa).unwrap();
+        std::fs::create_dir_all(&q_fa).unwrap();
+
+        let rid = g.genome_id("rband");
+        let base_seq = g.dna(100_000);
+        let ref_path = write_fasta(&ref_fa, &rid, &[&base_seq]);
+        let ref_fp = kset::fingerprint_fasta(&ref_path, 31, 21, 1000).unwrap();
+
+        // Construct sketches directly for exact, deterministic boundary control:
+        // - q_zero: identical sketch (0 mismatches, d=0.0) -> NEAR_DUP even at t_near=0.0 (D33!)
+        // - q_near_band: 22 mismatches out of 1000 (d=0.000533, straddles t_near=0.0005) -> UNRESOLVED_OVERLAP
+        // - q_close_band_above: 45 mismatches out of 1000 (d=0.00111, ABOVE t_close=0.0010 but d_lo <= 0.0010!)
+        //   -> tests expanded search_max_distance AND UNRESOLVED_OVERLAP!
+        // - q_distant_d02: 190 mismatches out of 1000 (d~0.0050, far above 0.001 band, well below 0.01!)
+        //   -> CertifiedClean with NO close_relative under default 0.001; kills D02 (0.001 -> 0.01)!
+        // - q_shifted8_d03: 8 lowest hashes changed (992/1000 shared, d~0.000191) -> NOT clean under b=64; kills D03!
+        let mut sk_near_band = ref_fp.sketch_k21.clone();
+        for i in 0..22 {
+            sk_near_band[999 - i] = u64::MAX - 10_000 - i as u64;
+        }
+        sk_near_band.sort_unstable();
+
+        let mut sk_close_band = ref_fp.sketch_k21.clone();
+        for i in 0..45 {
+            sk_close_band[999 - i] = u64::MAX - 20_000 - i as u64;
+        }
+        sk_close_band.sort_unstable();
+
+        let mut sk_distant_d02 = ref_fp.sketch_k21.clone();
+        for i in 0..190 {
+            sk_distant_d02[999 - i] = u64::MAX - 30_000 - i as u64;
+        }
+        sk_distant_d02.sort_unstable();
+
+        let mut sk_shifted8 = ref_fp.sketch_k21.clone();
+        for (i, slot) in sk_shifted8.iter_mut().enumerate().take(8) {
+            *slot = i as u64 + 1;
+        }
+        sk_shifted8.sort_unstable();
+
+        let ref_meta = dir.path().join("ref.jsonl");
+        write_jsonl_rows(
+            &ref_meta,
+            &[serde_json::json!({
+                "genome_id": rid,
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "sketch_k21": ref_fp.sketch_k21,
+            })],
+        );
+        let idx_dir = dir.path().join("idx");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta],
+            out_dir: idx_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let q_near_band_id = g.genome_id("qnb");
+        let q_close_band_id = g.genome_id("qcb");
+        let q_distant_id = g.genome_id("qd02");
+        let q_shifted8_id = g.genome_id("qd03");
+        let q_meta = dir.path().join("q.jsonl");
+        write_jsonl_rows(
+            &q_meta,
+            &[
+                serde_json::json!({
+                    "genome_id": q_near_band_id,
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": sk_near_band,
+                }),
+                serde_json::json!({
+                    "genome_id": q_close_band_id,
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": sk_close_band,
+                }),
+                serde_json::json!({
+                    "genome_id": q_distant_id,
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": sk_distant_d02,
+                }),
+                serde_json::json!({
+                    "genome_id": q_shifted8_id,
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": sk_shifted8,
+                }),
+            ],
+        );
+
+        let res = screen(&ScreenConfig {
+            references: vec![idx_dir.clone()],
+            query: q_meta,
+            out_dir: dir.path().join("out_default"),
+            ..Default::default()
+        })
+        .unwrap();
+        let by_id: FxHashMap<&str, &QueryDecision> = res
+            .decisions
+            .iter()
+            .map(|d| (d.genome_id.as_str(), d))
+            .collect();
+
+        assert_eq!(
+            by_id[q_near_band_id.as_str()].disposition,
+            Disposition::ExcludedUnresolvedOverlap
+        );
+        assert!(
+            by_id[q_near_band_id.as_str()]
+                .unresolved_reasons
+                .contains(&"near_dup_cutoff_error_band".to_string())
+        );
+
+        assert_eq!(
+            by_id[q_close_band_id.as_str()].disposition,
+            Disposition::ExcludedUnresolvedOverlap
+        );
+        assert!(
+            by_id[q_close_band_id.as_str()]
+                .unresolved_reasons
+                .contains(&"close_relative_cutoff_error_band".to_string())
+        );
+        // Verify point estimate was actually > 0.001 yet caught by expanded search radius!
+        assert!(
+            by_id[q_close_band_id.as_str()]
+                .nearest_ref_distance
+                .unwrap()
+                > 0.001
+        );
+
+        // Kills D02: at default close_relative=0.001, d~0.005 is CertifiedClean with NO close tag.
+        assert_eq!(
+            by_id[q_distant_id.as_str()].disposition,
+            Disposition::CertifiedClean
+        );
+        assert!(
+            by_id[q_distant_id.as_str()]
+                .ref_matches
+                .close_relative
+                .is_empty()
+        );
+        assert!(
+            by_id[q_distant_id.as_str()]
+                .ref_matches
+                .cutoff_band
+                .is_empty()
+        );
+        assert!(
+            !by_id[q_distant_id.as_str()]
+                .review_tags
+                .contains(&"CLOSE_RELATIVE".to_string())
+        );
+
+        // Kills D03: 8 changed lowest hashes must NOT escape as CertifiedClean.
+        assert_ne!(
+            by_id[q_shifted8_id.as_str()].disposition,
+            Disposition::CertifiedClean
+        );
+
+        // Kills D33: distance-0 copy at cut-off near_dup=0.0, close=0.001 must be ExcludedMashNearDup!
+        let q_zero_id = g.genome_id("qzero");
+        let q_zero_meta = dir.path().join("q_zero.jsonl");
+        write_jsonl_rows(
+            &q_zero_meta,
+            &[serde_json::json!({
+                "genome_id": q_zero_id,
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "sketch_k21": ref_fp.sketch_k21,
+            })],
+        );
+        let res_zero = screen(&ScreenConfig {
+            references: vec![idx_dir],
+            query: q_zero_meta,
+            fallback_near_dup: 0.0,
+            fallback_close_relative: 0.001,
+            out_dir: dir.path().join("out_zero"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            res_zero.decisions[0].disposition,
+            Disposition::ExcludedMashNearDup
+        );
     }
 
     #[test]
     fn end_to_end_index_and_screen_enforces_all_layers_and_funnel_gates() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
         let dir = tempfile::tempdir().unwrap();
-        let mut rng = ChaCha8Rng::seed_from_u64(777);
+        let mut g = SynGen::new(777);
         let ref_fasta_dir = dir.path().join("ref_fasta");
         let query_fasta_dir = dir.path().join("query_fasta");
         std::fs::create_dir_all(&ref_fasta_dir).unwrap();
         std::fs::create_dir_all(&query_fasta_dir).unwrap();
 
-        // Reference genomes:
-        // r1: E. coli with full accessions + BioProject PRJEB100 + PMID 111111 + subject SUBJ_REF
-        // r2: E. coli with NO accessions (tests accession_gap + unresolved close relative)
-        // r3: M. tuberculosis (tighter species-specific threshold)
-        // r4: E. coli unrelated strain with strain "EC-REF-4"
-        let seq_r1 = random_dna(&mut rng, 80_000);
-        let seq_r2 = random_dna(&mut rng, 80_000);
-        let seq_r3 = random_dna(&mut rng, 80_000);
-        let seq_r4 = random_dna(&mut rng, 80_000);
-        write_fasta(&ref_fasta_dir, "562.1", &[&seq_r1]);
-        write_fasta(&ref_fasta_dir, "562.2", &[&seq_r2]);
-        write_fasta(&ref_fasta_dir, "1773.1", &[&seq_r3]);
-        write_fasta(&ref_fasta_dir, "562.4", &[&seq_r4]);
+        let id_r1 = g.genome_id("r1");
+        let id_r2 = g.genome_id("r2");
+        let id_r3 = g.genome_id("r3");
+        let id_r4 = g.genome_id("r4");
+        let seq_r1 = g.dna(80_000);
+        let seq_r2 = g.dna(80_000);
+        let seq_r3 = g.dna(80_000);
+        let seq_r4 = g.dna(80_000);
+        write_fasta(&ref_fasta_dir, &id_r1, &[&seq_r1]);
+        write_fasta(&ref_fasta_dir, &id_r2, &[&seq_r2]);
+        write_fasta(&ref_fasta_dir, &id_r3, &[&seq_r3]);
+        write_fasta(&ref_fasta_dir, &id_r4, &[&seq_r4]);
 
-        // Base genomes.jsonl (left untouched!) + sidecar genome_provenance.jsonl.
+        let samea_r1 = g.acc("SAMEA");
+        let ers_r1 = g.acc("ERS");
+        let err_r1 = g.acc("ERR");
+        let (gca_r1, gcf_r1, _) = g.asm_pair();
+        let prjeb_r1 = g.acc("PRJEB");
+        let erp_r1 = g.acc("ERP");
+        let pmid_r1 = g.pmid();
+        let (gca_r3, _, _) = g.asm_pair();
+
         let genomes_jsonl = dir.path().join("genomes.jsonl");
-        let genomes_text = concat!(
-            "{\"genome_id\":\"562.1\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMEA100\",\"assembly_accession\":\"GCA_000100001.1\"}\n",
-            "{\"genome_id\":\"562.2\",\"species\":\"Escherichia coli\"}\n",
-            "{\"genome_id\":\"1773.1\",\"species\":\"Mycobacterium tuberculosis\",\"biosample_accession\":\"SAMN300\",\"assembly_accession\":\"GCA_000300001.1\"}\n",
-            "{\"genome_id\":\"562.4\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMN400\"}\n",
+        write_jsonl_rows(
+            &genomes_jsonl,
+            &[
+                serde_json::json!({
+                    "genome_id": id_r1,
+                    "species": "Escherichia coli",
+                    "biosample_accession": samea_r1,
+                    "assembly_accession": gca_r1,
+                }),
+                serde_json::json!({
+                    "genome_id": id_r2,
+                    "species": "Escherichia coli",
+                }),
+                serde_json::json!({
+                    "genome_id": id_r3,
+                    "species": "Mycobacterium tuberculosis",
+                    "biosample_accession": g.acc("SAMN"),
+                    "assembly_accession": gca_r3,
+                }),
+                serde_json::json!({
+                    "genome_id": id_r4,
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                }),
+            ],
         );
-        std::fs::write(&genomes_jsonl, genomes_text).unwrap();
-        let genomes_sha_before = sha256(genomes_text.as_bytes());
+        let genomes_sha_before = sha256(&std::fs::read(&genomes_jsonl).unwrap());
 
         let prov_jsonl = dir.path().join("genome_provenance.jsonl");
-        std::fs::write(
+        write_jsonl_rows(
             &prov_jsonl,
-            concat!(
-                "{\"genome_id\":\"562.1\",\"bioproject_accession\":\"PRJEB100\",\"pmid\":\"111111\",\"subject_id\":\"PAT_REF\"}\n",
-                "{\"genome_id\":\"562.4\",\"strain\":\"EC-REF-4\"}\n",
-            ),
-        )
-        .unwrap();
+            &[
+                serde_json::json!({
+                    "genome_id": id_r1,
+                    "bioproject_accession": prjeb_r1,
+                    "pmid": pmid_r1,
+                    "subject_id": "SYN_PAT_REF",
+                }),
+                serde_json::json!({
+                    "genome_id": id_r4,
+                    "strain": "SYN-REF-4",
+                }),
+            ],
+        );
 
         let ref_index_dir = dir.path().join("ref_index");
         let manifest = build_index(&IndexConfig {
             metadata: vec![genomes_jsonl.clone()],
             provenance: Some(prov_jsonl),
             fasta_dir: Some(ref_fasta_dir),
-            source_label: "bvbrc-dev".to_string(),
+            source_label: "syn-dev".to_string(),
             out_dir: ref_index_dir.clone(),
             ..Default::default()
         })
@@ -3306,100 +5479,106 @@ mod tests {
             genomes_sha_before
         );
 
-        // Synonym map: SAMEA100 <-> ERS100 <-> ERR100, PRJEB100 <-> ERP000100.
         let syn_path = dir.path().join("synonyms.tsv");
         std::fs::write(
             &syn_path,
-            "kind\taccession_a\taccession_b\n\
-             sample\tSAMEA100\tERS100\n\
-             run_to_sample\tERR100\tERS100\n\
-             study\tPRJEB100\tERP000100\n",
+            format!(
+                "kind\taccession_a\taccession_b\n\
+                 sample\t{samea_r1}\t{ers_r1}\n\
+                 run_to_sample\t{err_r1}\t{ers_r1}\n\
+                 study\t{prjeb_r1}\t{erp_r1}\n"
+            ),
         )
         .unwrap();
 
-        // Species-specific thresholds: M. tuberculosis tighter than E. coli.
+        // Species-specific thresholds with wide enough bands for 1,000-hash resolution:
+        // default near_dup=0.0015 / close=0.0040; E. coli near_dup=0.0005 / close=0.0035;
+        // Mtb tighter near_dup=0.0001 / close=0.0030.
         let thresh_path = dir.path().join("thresholds.json");
         std::fs::write(
             &thresh_path,
             r#"{
                 "schema": "grm-dedup-thresholds-v1",
-                "default": {"near_dup_threshold": 0.0005, "close_relative_threshold": 0.0015},
+                "default": {"near_dup_threshold": 0.0015, "close_relative_threshold": 0.0040},
                 "species": {
-                    "escherichia_coli": {"near_dup_threshold": 0.0005, "close_relative_threshold": 0.0020},
-                    "mycobacterium_tuberculosis": {"near_dup_threshold": 0.0001, "close_relative_threshold": 0.0005}
+                    "escherichia_coli": {"near_dup_threshold": 0.0005, "close_relative_threshold": 0.0035},
+                    "mycobacterium_tuberculosis": {"near_dup_threshold": 0.0001, "close_relative_threshold": 0.0030}
                 }
             }"#,
         )
         .unwrap();
 
-        // Build query batch exercising every single layer and funnel gate:
-        let seq_clean_1 = random_dna(&mut rng, 80_000);
-        let seq_clean_2 = random_dna(&mut rng, 80_000);
-        let seq_clean_3 = random_dna(&mut rng, 80_000);
-        let seq_wb_a = random_dna(&mut rng, 80_000);
-        let seq_near_r1 = mutate_dna(&mut rng, &seq_r1, 0.0002); // <= 0.0005 (NEAR_DUP)
-        let seq_close_r1 = mutate_dna(&mut rng, &seq_r1, 0.0010); // in (0.0005, 0.0020] (CLOSE_RELATIVE)
-        let seq_close_r1_b = mutate_dna(&mut rng, &seq_r1, 0.0010); // distinct from seq_close_r1 (~0.0020 apart)
-        let seq_close_r2 = mutate_dna(&mut rng, &seq_r2, 0.0010); // close to unaccessioned r2 -> UNRESOLVED_OVERLAP
-        let seq_mtb_near = mutate_dna(&mut rng, &seq_r3, 0.00025); // in (0.0001, 0.0005] for Mtb -> CLOSE_RELATIVE, NOT NEAR_DUP!
+        let seq_clean_1 = g.dna(80_000);
+        let seq_clean_2 = g.dna(80_000);
+        let seq_clean_3 = g.dna(80_000);
+        let seq_strain = g.dna(80_000);
+        let seq_wb_a = g.dna(80_000);
+        let seq_near_r1 = g.mutate_exact(&seq_r1, 2); // ~0.000025 -> clear NEAR_DUP (d_hi <= 0.0005)
+        let seq_close_r1 = g.mutate_exact(&seq_r1, 140); // ~0.00175 -> clear CLOSE_RELATIVE in (0.0005, 0.0035]
+        let seq_close_r1_b = g.mutate_exact(&seq_r1, 140); // distinct from seq_close_r1
+        let seq_close_r2 = g.mutate_exact(&seq_r2, 140); // close to unaccessioned r2 -> UNRESOLVED_OVERLAP
+        let seq_mtb_close = g.mutate_exact(&seq_r3, 100); // ~0.00125 -> clear CLOSE_RELATIVE under Mtb 0.0001..0.0030
+        let seq_pat_ref = g.dna(80_000);
 
-        // q_d1: RefSeq GCF matching GenBank GCA of r1 (different version)
-        write_fasta(&query_fasta_dir, "q_d1", &[&seq_clean_1]);
-        // q_d2_alias: ENA run ERR100 -> ERS100 -> SAMEA100 of r1
-        write_fasta(&query_fasta_dir, "q_d2_alias", &[&seq_clean_1]);
-        // q_strain: same-species strain EC-REF-4 of r4
-        write_fasta(&query_fasta_dir, "q_strain", &[&seq_clean_1]);
-        // q_exact_asm: different accession, identical sequence to r1 (lowercase/re-headered)
-        write_fasta(&query_fasta_dir, "q_exact_asm", &[&seq_r1]);
-        // q_exact_kset: duplicated contig of r1 -> same canonical k-mer set, different assembly_sha256!
-        write_fasta(&query_fasta_dir, "q_exact_kset", &[&seq_r1, &seq_r1]);
-        // q_near_dup: Mash <= 0.0005 to r1
-        write_fasta(&query_fasta_dir, "q_near_dup", &[&seq_near_r1]);
-        // q_close_clean: Mash ~0.0010 to r1, HAS accessions -> certified_clean + CLOSE_RELATIVE
-        write_fasta(&query_fasta_dir, "q_close_clean", &[&seq_close_r1]);
-        // q_close_unres_qgap: Mash ~0.0010 to r1, NO accessions -> UNRESOLVED_OVERLAP
-        write_fasta(&query_fasta_dir, "q_close_unres_qgap", &[&seq_close_r1_b]);
-        // q_close_unres_rgap: Mash ~0.0010 to unaccessioned r2, HAS accessions -> UNRESOLVED_OVERLAP
-        write_fasta(&query_fasta_dir, "q_close_unres_rgap", &[&seq_close_r2]);
-        // q_missing_fasta: NO FASTA, unique accession -> UNRESOLVED_OVERLAP
-        // q_study_tag: clean genome sharing BioProject ERP000100 (alias of PRJEB100) + PMID 111111
-        write_fasta(&query_fasta_dir, "q_study_tag", &[&seq_clean_1]);
-        // q_wb_1 and q_wb_2: within-batch duplicates via Mash/sequence (q_wb_1 kept, q_wb_2 dropped D4)
-        write_fasta(&query_fasta_dir, "q_wb_1", &[&seq_wb_a]);
-        write_fasta(&query_fasta_dir, "q_wb_2", &[&seq_wb_a]);
-        // q_pat_1 and q_pat_2: distinct clean serial isolates from same patient SUBJ_EXT
-        write_fasta(&query_fasta_dir, "q_pat_1", &[&seq_clean_2]);
-        write_fasta(&query_fasta_dir, "q_pat_2", &[&seq_clean_3]);
-        // q_mtb_close: M. tuberculosis genome at Mash ~0.00025 (would be NEAR_DUP under 0.0005, but CLOSE_RELATIVE under Mtb 0.0001!)
-        write_fasta(&query_fasta_dir, "q_mtb_close", &[&seq_mtb_near]);
-        // q_pat_ref: distinct genome from reference patient PAT_REF -> UNRESOLVED_OVERLAP (shared_subject_with_reference)
-        let seq_pat_ref = random_dna(&mut rng, 80_000);
-        write_fasta(&query_fasta_dir, "q_pat_ref", &[&seq_pat_ref]);
+        let q_d1 = g.genome_id("qd1");
+        let q_d2_alias = g.genome_id("qd2");
+        let q_strain = g.genome_id("qstr");
+        let q_exact_asm = g.genome_id("qexasm");
+        let q_exact_kset = g.genome_id("qexkset");
+        let q_near_dup = g.genome_id("qnear");
+        let q_close_clean = g.genome_id("qclclean");
+        let q_close_unres_qgap = g.genome_id("qclqgap");
+        let q_close_unres_rgap = g.genome_id("qclrgap");
+        let q_missing_fasta = g.genome_id("qnofa");
+        let q_study_tag = g.genome_id("qstudy");
+        // Guarantee deterministic ordering q_wb_1 < q_wb_2.
+        let q_wb_1 = format!("syn_wb_a_{:012}", g.digits12());
+        let q_wb_2 = format!("syn_wb_b_{:012}", g.digits12());
+        let q_pat_1 = format!("syn_pat_a_{:012}", g.digits12());
+        let q_pat_2 = format!("syn_pat_b_{:012}", g.digits12());
+        let q_mtb_close = g.genome_id("qmtb");
+        let q_pat_ref = g.genome_id("qpatref");
+
+        write_fasta(&query_fasta_dir, &q_d1, &[&seq_clean_1]);
+        write_fasta(&query_fasta_dir, &q_d2_alias, &[&seq_clean_1]);
+        write_fasta(&query_fasta_dir, &q_strain, &[&seq_strain]);
+        write_fasta(&query_fasta_dir, &q_exact_asm, &[&seq_r1]);
+        write_fasta(&query_fasta_dir, &q_exact_kset, &[&seq_r1, &seq_r1]);
+        write_fasta(&query_fasta_dir, &q_near_dup, &[&seq_near_r1]);
+        write_fasta(&query_fasta_dir, &q_close_clean, &[&seq_close_r1]);
+        write_fasta(&query_fasta_dir, &q_close_unres_qgap, &[&seq_close_r1_b]);
+        write_fasta(&query_fasta_dir, &q_close_unres_rgap, &[&seq_close_r2]);
+        write_fasta(&query_fasta_dir, &q_study_tag, &[&seq_clean_1]);
+        write_fasta(&query_fasta_dir, &q_wb_1, &[&seq_wb_a]);
+        write_fasta(&query_fasta_dir, &q_wb_2, &[&seq_wb_a]);
+        write_fasta(&query_fasta_dir, &q_pat_1, &[&seq_clean_2]);
+        write_fasta(&query_fasta_dir, &q_pat_2, &[&seq_clean_3]);
+        write_fasta(&query_fasta_dir, &q_mtb_close, &[&seq_mtb_close]);
+        write_fasta(&query_fasta_dir, &q_pat_ref, &[&seq_pat_ref]);
 
         let query_jsonl = dir.path().join("queries.jsonl");
-        std::fs::write(
+        write_jsonl_rows(
             &query_jsonl,
-            concat!(
-                "{\"genome_id\":\"q_d1\",\"species\":\"Escherichia coli\",\"assembly_accession\":\"GCF_000100001.2\"}\n",
-                "{\"genome_id\":\"q_d2_alias\",\"species\":\"Escherichia coli\",\"sra_accession\":\"ERR100\"}\n",
-                "{\"genome_id\":\"q_strain\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMN900\",\"strain\":\"  ec-ref-4 \"}\n",
-                "{\"genome_id\":\"q_exact_asm\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMN901\"}\n",
-                "{\"genome_id\":\"q_exact_kset\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMN902\"}\n",
-                "{\"genome_id\":\"q_near_dup\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMN903\"}\n",
-                "{\"genome_id\":\"q_close_clean\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMN904\"}\n",
-                "{\"genome_id\":\"q_close_unres_qgap\",\"species\":\"Escherichia coli\"}\n",
-                "{\"genome_id\":\"q_close_unres_rgap\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMN905\"}\n",
-                "{\"genome_id\":\"q_missing_fasta\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMN906\"}\n",
-                "{\"genome_id\":\"q_study_tag\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMN907\",\"bioproject_accession\":\"ERP000100\",\"pmid\":\"111111\"}\n",
-                "{\"genome_id\":\"q_wb_1\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMN908\"}\n",
-                "{\"genome_id\":\"q_wb_2\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMN909\"}\n",
-                "{\"genome_id\":\"q_pat_1\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMN910\",\"subject_id\":\"SUBJ_EXT\"}\n",
-                "{\"genome_id\":\"q_pat_2\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMN911\",\"subject_id\":\"SUBJ_EXT\"}\n",
-                "{\"genome_id\":\"q_mtb_close\",\"species\":\"Mycobacterium tuberculosis\",\"biosample_accession\":\"SAMN912\"}\n",
-                "{\"genome_id\":\"q_pat_ref\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMN913\",\"subject_id\":\"PAT_REF\"}\n",
-            ),
-        )
-        .unwrap();
+            &[
+                serde_json::json!({"genome_id": q_d1, "species": "Escherichia coli", "assembly_accession": gcf_r1}),
+                serde_json::json!({"genome_id": q_d2_alias, "species": "Escherichia coli", "sra_accession": err_r1}),
+                serde_json::json!({"genome_id": q_strain, "species": "Escherichia coli", "biosample_accession": g.acc("SAMN"), "strain": "  syn-ref-4 "}),
+                serde_json::json!({"genome_id": q_exact_asm, "species": "Escherichia coli", "biosample_accession": g.acc("SAMN")}),
+                serde_json::json!({"genome_id": q_exact_kset, "species": "Escherichia coli", "biosample_accession": g.acc("SAMN")}),
+                serde_json::json!({"genome_id": q_near_dup, "species": "Escherichia coli", "biosample_accession": g.acc("SAMN")}),
+                serde_json::json!({"genome_id": q_close_clean, "species": "Escherichia coli", "biosample_accession": g.acc("SAMN")}),
+                serde_json::json!({"genome_id": q_close_unres_qgap, "species": "Escherichia coli"}),
+                serde_json::json!({"genome_id": q_close_unres_rgap, "species": "Escherichia coli", "biosample_accession": g.acc("SAMN")}),
+                serde_json::json!({"genome_id": q_missing_fasta, "species": "Escherichia coli", "biosample_accession": g.acc("SAMN")}),
+                serde_json::json!({"genome_id": q_study_tag, "species": "Escherichia coli", "biosample_accession": g.acc("SAMN"), "bioproject_accession": erp_r1, "pmid": pmid_r1}),
+                serde_json::json!({"genome_id": q_wb_1, "species": "Escherichia coli", "biosample_accession": g.acc("SAMN")}),
+                serde_json::json!({"genome_id": q_wb_2, "species": "Escherichia coli", "biosample_accession": g.acc("SAMN")}),
+                serde_json::json!({"genome_id": q_pat_1, "species": "Escherichia coli", "biosample_accession": g.acc("SAMN"), "subject_id": "SYN_SUBJ_EXT"}),
+                serde_json::json!({"genome_id": q_pat_2, "species": "Escherichia coli", "biosample_accession": g.acc("SAMN"), "subject_id": "SYN_SUBJ_EXT"}),
+                serde_json::json!({"genome_id": q_mtb_close, "species": "Mycobacterium tuberculosis", "biosample_accession": g.acc("SAMN")}),
+                serde_json::json!({"genome_id": q_pat_ref, "species": "Escherichia coli", "biosample_accession": g.acc("SAMN"), "subject_id": "SYN_PAT_REF"}),
+            ],
+        );
 
         let screen_out = dir.path().join("screen_out");
         let res = screen(&ScreenConfig {
@@ -3419,167 +5598,208 @@ mod tests {
             .map(|d| (d.genome_id.as_str(), d))
             .collect();
 
-        assert_eq!(by_id["q_d1"].disposition, Disposition::ExcludedRefMetadata);
+        assert_eq!(
+            by_id[q_d1.as_str()].disposition,
+            Disposition::ExcludedRefMetadata
+        );
         assert!(
-            by_id["q_d1"]
+            by_id[q_d1.as_str()]
                 .matched_layers
                 .contains(&"D1_ref_assembly".to_string())
         );
 
         assert_eq!(
-            by_id["q_d2_alias"].disposition,
+            by_id[q_d2_alias.as_str()].disposition,
             Disposition::ExcludedRefMetadata
         );
         assert!(
-            by_id["q_d2_alias"]
+            by_id[q_d2_alias.as_str()]
                 .matched_layers
                 .contains(&"D2_ref_biosample_sra".to_string())
         );
-
+        // D13: canonical_key in decision should resolve to SAMEA* prefix!
         assert_eq!(
-            by_id["q_strain"].disposition,
-            Disposition::ExcludedRefMetadata
+            by_id[q_d2_alias.as_str()].ref_matches.d2_biosample_sra[0]
+                .canonical_key
+                .as_deref(),
+            Some(samea_r1.as_str())
+        );
+
+        // Finding 2: strain-only match goes to UNRESOLVED_OVERLAP, NOT C4!
+        assert_eq!(
+            by_id[q_strain.as_str()].disposition,
+            Disposition::ExcludedUnresolvedOverlap
         );
         assert!(
-            by_id["q_strain"]
+            by_id[q_strain.as_str()]
                 .matched_layers
                 .contains(&"STRAIN".to_string())
         );
+        assert!(
+            by_id[q_strain.as_str()]
+                .unresolved_reasons
+                .contains(&"strain_only_reference_match".to_string())
+        );
 
         assert_eq!(
-            by_id["q_exact_asm"].disposition,
+            by_id[q_exact_asm.as_str()].disposition,
             Disposition::ExcludedExactAssembly
         );
         assert!(
-            by_id["q_exact_asm"]
+            by_id[q_exact_asm.as_str()]
                 .matched_layers
                 .contains(&"EXACT_ASSEMBLY".to_string())
         );
         assert!(
-            by_id["q_exact_asm"]
+            by_id[q_exact_asm.as_str()]
                 .matched_layers
                 .contains(&"EXACT_KSET".to_string())
         );
 
         assert_eq!(
-            by_id["q_exact_kset"].disposition,
+            by_id[q_exact_kset.as_str()].disposition,
             Disposition::ExcludedExactKset
         );
         assert!(
-            !by_id["q_exact_kset"]
+            !by_id[q_exact_kset.as_str()]
                 .matched_layers
                 .contains(&"EXACT_ASSEMBLY".to_string())
         );
         assert!(
-            by_id["q_exact_kset"]
+            by_id[q_exact_kset.as_str()]
                 .matched_layers
                 .contains(&"EXACT_KSET".to_string())
         );
 
         assert_eq!(
-            by_id["q_near_dup"].disposition,
+            by_id[q_near_dup.as_str()].disposition,
             Disposition::ExcludedMashNearDup
         );
 
         assert_eq!(
-            by_id["q_close_clean"].disposition,
+            by_id[q_close_clean.as_str()].disposition,
             Disposition::CertifiedClean
         );
         assert!(
-            by_id["q_close_clean"]
-                .diagnostic_tags
+            by_id[q_close_clean.as_str()]
+                .review_tags
                 .contains(&"CLOSE_RELATIVE".to_string())
         );
 
         assert_eq!(
-            by_id["q_close_unres_qgap"].disposition,
+            by_id[q_close_unres_qgap.as_str()].disposition,
             Disposition::ExcludedUnresolvedOverlap
         );
         assert!(
-            by_id["q_close_unres_qgap"]
+            by_id[q_close_unres_qgap.as_str()]
                 .unresolved_reasons
                 .contains(&"missing_accessions_with_close_relative".to_string())
         );
 
         assert_eq!(
-            by_id["q_close_unres_rgap"].disposition,
+            by_id[q_close_unres_rgap.as_str()].disposition,
             Disposition::ExcludedUnresolvedOverlap
         );
         assert!(
-            by_id["q_close_unres_rgap"]
+            by_id[q_close_unres_rgap.as_str()]
                 .unresolved_reasons
                 .contains(&"close_relative_to_unaccessioned_reference".to_string())
         );
 
         assert_eq!(
-            by_id["q_missing_fasta"].disposition,
+            by_id[q_missing_fasta.as_str()].disposition,
             Disposition::ExcludedUnresolvedOverlap
         );
         assert!(
-            by_id["q_missing_fasta"]
+            by_id[q_missing_fasta.as_str()]
                 .unresolved_reasons
                 .contains(&"missing_sequence_fingerprint".to_string())
         );
 
         assert_eq!(
-            by_id["q_study_tag"].disposition,
+            by_id[q_study_tag.as_str()].disposition,
             Disposition::CertifiedClean
         );
         assert!(
-            by_id["q_study_tag"]
+            by_id[q_study_tag.as_str()]
                 .study_tags
                 .contains(&"SHARED_BIOPROJECT".to_string())
         );
         assert!(
-            by_id["q_study_tag"]
+            by_id[q_study_tag.as_str()]
                 .study_tags
                 .contains(&"SHARED_PMID".to_string())
         );
 
-        assert_eq!(by_id["q_wb_1"].disposition, Disposition::CertifiedClean);
         assert_eq!(
-            by_id["q_wb_2"].disposition,
+            by_id[q_wb_1.as_str()].disposition,
+            Disposition::CertifiedClean
+        );
+        assert_eq!(
+            by_id[q_wb_2.as_str()].disposition,
             Disposition::ExcludedWithinBatchDup
         );
         assert_eq!(
-            by_id["q_wb_2"].within_batch_representative_id.as_deref(),
-            Some("q_wb_1")
+            by_id[q_wb_2.as_str()]
+                .within_batch_representative_id
+                .as_deref(),
+            Some(q_wb_1.as_str())
         );
 
-        assert_eq!(by_id["q_pat_1"].disposition, Disposition::CertifiedClean);
-        assert_eq!(by_id["q_pat_2"].disposition, Disposition::CertifiedClean);
-        assert_eq!(by_id["q_pat_1"].split_group_id, "subject:SUBJ_EXT");
-        assert_eq!(by_id["q_pat_2"].split_group_id, "subject:SUBJ_EXT");
+        assert_eq!(
+            by_id[q_pat_1.as_str()].disposition,
+            Disposition::CertifiedClean
+        );
+        assert_eq!(
+            by_id[q_pat_2.as_str()].disposition,
+            Disposition::CertifiedClean
+        );
+        assert_eq!(
+            by_id[q_pat_1.as_str()].split_group_id,
+            "subject:SYN_SUBJ_EXT"
+        );
+        assert_eq!(
+            by_id[q_pat_2.as_str()].split_group_id,
+            "subject:SYN_SUBJ_EXT"
+        );
         let subj_ext = res
             .subject_groups
             .iter()
-            .find(|g| g.subject_id == "SUBJ_EXT")
+            .find(|s| s.subject_id == "SYN_SUBJ_EXT")
             .unwrap();
-        assert_eq!(subj_ext.certified_clean_members, vec!["q_pat_1", "q_pat_2"]);
+        assert_eq!(
+            subj_ext.certified_clean_members,
+            vec![q_pat_1.clone(), q_pat_2.clone()]
+        );
 
         assert_eq!(
-            by_id["q_pat_ref"].disposition,
+            by_id[q_pat_ref.as_str()].disposition,
             Disposition::ExcludedUnresolvedOverlap
         );
         assert!(
-            by_id["q_pat_ref"]
+            by_id[q_pat_ref.as_str()]
                 .unresolved_reasons
                 .contains(&"shared_subject_with_reference".to_string())
         );
 
         // Species-specific threshold kept Mtb close relative separate from near_dup!
         assert_eq!(
-            by_id["q_mtb_close"].disposition,
+            by_id[q_mtb_close.as_str()].disposition,
             Disposition::CertifiedClean
         );
-        assert_eq!(by_id["q_mtb_close"].thresholds_used.source, "species");
         assert_eq!(
-            by_id["q_mtb_close"].thresholds_used.near_dup_threshold,
+            by_id[q_mtb_close.as_str()].thresholds_used.source,
+            "species"
+        );
+        assert_eq!(
+            by_id[q_mtb_close.as_str()]
+                .thresholds_used
+                .near_dup_threshold,
             0.0001
         );
         assert!(
-            by_id["q_mtb_close"]
-                .diagnostic_tags
+            by_id[q_mtb_close.as_str()]
+                .review_tags
                 .contains(&"CLOSE_RELATIVE".to_string())
         );
 
@@ -3596,23 +5816,28 @@ mod tests {
                 + f.certified_clean,
             f.total_queries
         );
-        assert_eq!(f.C4_ref_metadata, 3);
+        assert_eq!(f.C4_ref_metadata, 2);
         assert_eq!(f.D1_ref_assembly, 1);
         assert_eq!(f.D2_ref_biosample_sra, 1);
         assert_eq!(f.EXACT_ASSEMBLY, 1);
         assert_eq!(f.EXACT_KSET, 1);
         assert_eq!(f.D3_mash_near_dup, 1);
         assert_eq!(f.D4_within_batch_dup, 1);
-        assert_eq!(f.UNRESOLVED_OVERLAP, 4);
+        assert_eq!(f.UNRESOLVED_OVERLAP, 5);
         assert_eq!(f.certified_clean, 6);
         assert_eq!(f.SHARED_BIOPROJECT, 1);
         assert_eq!(f.SHARED_PMID, 1);
-        assert_eq!(res.summary.claim_scope, CLAIM_SCOPE);
+        // Finding 6: claim_scope lists only checks run and counts, with zero overlap verdict.
+        assert_eq!(res.summary.claim_scope.queries_screened, 17);
+        assert_eq!(res.summary.claim_scope.reference_records_checked, 4);
+        assert!(!res.summary.claim_scope.checks_run.is_empty());
+        let claim_json = serde_json::to_string(&res.summary.claim_scope).unwrap();
+        assert!(!claim_json.contains("zero_detected_overlap"));
+        assert!(!claim_json.to_ascii_lowercase().contains("overlap"));
         assert_eq!(res.summary.sealed_set_status, SEALED_SET_STATUS);
         assert_eq!(res.summary.layer_counts.STRAIN_ref_only, 1);
         assert_eq!(res.summary.layer_counts.SHARED_SUBJECT, 1);
 
-        // Verify output files written cleanly.
         for name in [
             "summary.json",
             "decisions.jsonl",
@@ -3625,13 +5850,22 @@ mod tests {
 
     #[test]
     fn sha256_k31_prevents_false_exact_kset_match_on_fnv64_collision() {
+        // All inputs, genome ids, and accessions in this test are synthetic/made-up.
         let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(1010);
         let ref_meta = dir.path().join("ref.jsonl");
-        std::fs::write(
+        write_jsonl_rows(
             &ref_meta,
-            "{\"genome_id\":\"r1\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMN1\",\"fnv64_k31\":\"deadbeef01234567\",\"sha256_k31\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"n_kmers\":1000,\"sketch_k21\":[1,2,3]}\n",
-        )
-        .unwrap();
+            &[serde_json::json!({
+                "genome_id": g.genome_id("rcol"),
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "fnv64_k31": "deadbeef01234567",
+                "sha256_k31": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "n_kmers": 1000,
+                "sketch_k21": [1, 2, 3],
+            })],
+        );
         let idx_dir = dir.path().join("idx");
         build_index(&IndexConfig {
             metadata: vec![ref_meta],
@@ -3641,11 +5875,18 @@ mod tests {
         .unwrap();
 
         let query_meta = dir.path().join("query.jsonl");
-        std::fs::write(
+        write_jsonl_rows(
             &query_meta,
-            "{\"genome_id\":\"q1\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMN2\",\"fnv64_k31\":\"deadbeef01234567\",\"sha256_k31\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"n_kmers\":1000,\"sketch_k21\":[10,20,30]}\n",
-        )
-        .unwrap();
+            &[serde_json::json!({
+                "genome_id": g.genome_id("qcol"),
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "fnv64_k31": "deadbeef01234567",
+                "sha256_k31": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "n_kmers": 1000,
+                "sketch_k21": [10, 20, 30],
+            })],
+        );
         let res = screen(&ScreenConfig {
             references: vec![idx_dir],
             query: query_meta,
@@ -3659,18 +5900,25 @@ mod tests {
 
     #[test]
     fn load_index_rejects_tampered_records_and_uses_counted_and_sketches() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Covers D28 (FASTA vs counted.json digest check), D29 (record count ==), D45 (byte count ==).
         let dir = tempfile::tempdir().unwrap();
-        let mut rng = ChaCha8Rng::seed_from_u64(55);
-        let seq = random_dna(&mut rng, 10_000);
-        let fna = write_fasta(dir.path(), "562.99", &[&seq]);
+        let mut g = SynGen::new(55);
+        let gid = g.genome_id("cnt");
+        let gid2 = g.genome_id("cnt2");
+        let seq = g.dna(10_000);
+        let seq2 = g.dna(10_000);
+        let fa_dir = dir.path().join("fa");
+        std::fs::create_dir_all(&fa_dir).unwrap();
+        let fna = write_fasta(&fa_dir, &gid, &[&seq]);
+        let _fna2 = write_fasta(&fa_dir, &gid2, &[&seq2]);
         let fp = kset::fingerprint_fasta(&fna, 31, 21, 1000).unwrap();
 
-        // Build synthetic counted.json and species-check/sketches/562.99.json without FASTA dir.
         let counted_path = dir.path().join("counted.json");
         let counted = CountSummary {
             k: 31,
             genomes: vec![species::Counted {
-                genome_id: "562.99".into(),
+                genome_id: gid.clone(),
                 n_kmers: fp.n_kmers,
                 stats: crate::fasta::SeqStats {
                     length: fp.bp,
@@ -3690,10 +5938,46 @@ mod tests {
         };
         std::fs::write(&counted_path, serde_json::to_vec(&counted).unwrap()).unwrap();
 
+        // D28: matching FASTA + counted.json succeeds; mismatched digest fails!
+        let meta_both = dir.path().join("meta_both.jsonl");
+        write_jsonl_rows(
+            &meta_both,
+            &[
+                serde_json::json!({"genome_id": gid, "species": "Escherichia coli", "biosample_accession": g.acc("SAMN")}),
+                serde_json::json!({"genome_id": gid2, "species": "Escherichia coli", "biosample_accession": g.acc("SAMN")}),
+            ],
+        );
+        let idx_ok = dir.path().join("idx_ok");
+        build_index(&IndexConfig {
+            metadata: vec![meta_both.clone()],
+            fasta_dir: Some(fa_dir.clone()),
+            counted: vec![counted_path.clone()],
+            out_dir: idx_ok.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Tamper counted.json digest -> build_index must refuse (D28 negative check).
+        let bad_counted_path = dir.path().join("bad_counted.json");
+        let mut bad_counted = counted.clone();
+        bad_counted.genomes[0].kset_digest = Some("0000000000000000".to_string());
+        std::fs::write(&bad_counted_path, serde_json::to_vec(&bad_counted).unwrap()).unwrap();
+        assert!(
+            build_index(&IndexConfig {
+                metadata: vec![meta_both.clone()],
+                fasta_dir: Some(fa_dir),
+                counted: vec![bad_counted_path],
+                out_dir: dir.path().join("idx_bad_d28"),
+                ..Default::default()
+            })
+            .is_err()
+        );
+
+        // Build index from counted.json + sketches_dir without FASTA dir.
         let sketches_dir = dir.path().join("sketches");
         std::fs::create_dir_all(&sketches_dir).unwrap();
         let sk = GenomeSketch {
-            genome_id: "562.99".into(),
+            genome_id: gid.clone(),
             k: 21,
             sketch_size: 1000,
             length: fp.bp,
@@ -3701,21 +5985,20 @@ mod tests {
             sketch: fp.sketch_k21.clone(),
         };
         std::fs::write(
-            sketches_dir.join("562.99.json"),
+            sketches_dir.join(format!("{gid}.json")),
             serde_json::to_vec(&sk).unwrap(),
         )
         .unwrap();
-
-        let meta = dir.path().join("meta.jsonl");
-        std::fs::write(
-            &meta,
-            "{\"genome_id\":\"562.99\",\"species\":\"Escherichia coli\",\"biosample_accession\":\"SAMN555\"}\n",
-        )
-        .unwrap();
-
+        let meta_one = dir.path().join("meta_one.jsonl");
+        write_jsonl_rows(
+            &meta_one,
+            &[
+                serde_json::json!({"genome_id": gid, "species": "Escherichia coli", "biosample_accession": g.acc("SAMN")}),
+            ],
+        );
         let idx_dir = dir.path().join("idx");
         build_index(&IndexConfig {
-            metadata: vec![meta],
+            metadata: vec![meta_one],
             counted: vec![counted_path],
             sketches_dir: Some(sketches_dir),
             out_dir: idx_dir.clone(),
@@ -3734,10 +6017,290 @@ mod tests {
             Some(fp.sketch_k21.as_slice())
         );
 
+        // D29: manifest counts.records lowered by 1 (while records_sha256 and index_sha256
+        // stay intact!) MUST be rejected by exact == check.
+        let idx_d29 = dir.path().join("idx_d29");
+        std::fs::create_dir_all(&idx_d29).unwrap();
+        std::fs::copy(idx_ok.join("records.jsonl"), idx_d29.join("records.jsonl")).unwrap();
+        let mut m29: IndexManifest =
+            serde_json::from_slice(&std::fs::read(idx_ok.join("manifest.json")).unwrap()).unwrap();
+        m29.counts.records -= 1;
+        std::fs::write(
+            idx_d29.join("manifest.json"),
+            serde_json::to_vec_pretty(&m29).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            load_index(&idx_d29).is_err(),
+            "D29: count 1 too low must fail"
+        );
+
+        // D45: manifest records_bytes lowered by 1 (while records_sha256 and index_sha256
+        // stay intact!) MUST be rejected by exact == check.
+        let idx_d45 = dir.path().join("idx_d45");
+        std::fs::create_dir_all(&idx_d45).unwrap();
+        std::fs::copy(idx_ok.join("records.jsonl"), idx_d45.join("records.jsonl")).unwrap();
+        let mut m45: IndexManifest =
+            serde_json::from_slice(&std::fs::read(idx_ok.join("manifest.json")).unwrap()).unwrap();
+        m45.records_bytes -= 1;
+        std::fs::write(
+            idx_d45.join("manifest.json"),
+            serde_json::to_vec_pretty(&m45).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            load_index(&idx_d45).is_err(),
+            "D45: byte count 1 too low must fail"
+        );
+
         // Tampering records.jsonl must fail SHA-256 verification.
         let mut bytes = std::fs::read(idx_dir.join("records.jsonl")).unwrap();
         bytes.push(b' ');
         std::fs::write(idx_dir.join("records.jsonl"), bytes).unwrap();
         assert!(load_index(&idx_dir).is_err());
+    }
+
+    #[test]
+    fn screen_enforces_ref_sequence_gate_multi_ref_k_parity_within_batch_min_and_thread_determinism()
+     {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Covers D16 (2-col study), D17 (2-col assembly), D39 (any_has_sequence),
+        // D41 (within-batch min threshold), D44 (two references k_digest check), and Finding 10 determinism.
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(1011);
+        let ref_fa_a = dir.path().join("ref_fa_a");
+        let ref_fa_b = dir.path().join("ref_fa_b");
+        let q_fa = dir.path().join("q_fa");
+        for d in [&ref_fa_a, &ref_fa_b, &q_fa] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let r_a = g.genome_id("ra");
+        let r_b = g.genome_id("rb");
+        write_fasta(&ref_fa_a, &r_a, &[&g.dna(40_000)]);
+        write_fasta(&ref_fa_b, &r_b, &[&g.dna(40_000)]);
+
+        let (gca_r, _, _) = g.asm_pair();
+        let (gca_q_alias, _, _) = g.asm_pair();
+        let prjeb_r = g.acc("PRJEB");
+        let erp_q = g.acc("ERP");
+
+        let meta_a = dir.path().join("meta_a.jsonl");
+        let meta_b = dir.path().join("meta_b.jsonl");
+        write_jsonl_rows(
+            &meta_a,
+            &[serde_json::json!({
+                "genome_id": r_a,
+                "species": "Escherichia coli",
+                "assembly_accession": gca_r,
+                "bioproject_accession": prjeb_r,
+            })],
+        );
+        write_jsonl_rows(
+            &meta_b,
+            &[serde_json::json!({
+                "genome_id": r_b,
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+            })],
+        );
+
+        // Build two indices at k_digest=31 (testing D44 positive + multi-thread byte parity!)
+        let idx_a1 = dir.path().join("idx_a1");
+        let idx_a2 = dir.path().join("idx_a2");
+        let idx_b = dir.path().join("idx_b");
+        let idx_diff_k = dir.path().join("idx_diff_k");
+        build_index(&IndexConfig {
+            metadata: vec![meta_a.clone()],
+            fasta_dir: Some(ref_fa_a.clone()),
+            threads: Some(1),
+            out_dir: idx_a1.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        build_index(&IndexConfig {
+            metadata: vec![meta_a.clone()],
+            fasta_dir: Some(ref_fa_a),
+            threads: Some(4),
+            out_dir: idx_a2.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            std::fs::read(idx_a1.join("records.jsonl")).unwrap(),
+            std::fs::read(idx_a2.join("records.jsonl")).unwrap()
+        );
+        assert_eq!(
+            std::fs::read(idx_a1.join("manifest.json")).unwrap(),
+            std::fs::read(idx_a2.join("manifest.json")).unwrap()
+        );
+
+        build_index(&IndexConfig {
+            metadata: vec![meta_b.clone()],
+            fasta_dir: Some(ref_fa_b.clone()),
+            source_label: "ref-b".to_string(),
+            out_dir: idx_b.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        build_index(&IndexConfig {
+            metadata: vec![meta_b.clone()],
+            fasta_dir: Some(ref_fa_b),
+            k_digest: 27,
+            source_label: "ref-k27".to_string(),
+            out_dir: idx_diff_k.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 2-column synonym map (no kind column!) exercising D16 and D17 end-to-end.
+        let syn2 = dir.path().join("syn2.tsv");
+        std::fs::write(
+            &syn2,
+            format!("{prjeb_r}\t{erp_q}\n{gca_r}\t{gca_q_alias}\n"),
+        )
+        .unwrap();
+
+        // Thresholds for D41: species A tight (0.0001), species B wide (0.005).
+        let thresh = dir.path().join("thresh.json");
+        std::fs::write(
+            &thresh,
+            r#"{
+                "schema": "grm-dedup-thresholds-v1",
+                "default": {"near_dup_threshold": 0.0005, "close_relative_threshold": 0.001},
+                "species": {
+                    "escherichia_coli": {"near_dup_threshold": 0.0001, "close_relative_threshold": 0.0005},
+                    "klebsiella_pneumoniae": {"near_dup_threshold": 0.005, "close_relative_threshold": 0.01}
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Queries:
+        // - q_unacc_d39: unaccessioned query WITH valid FASTA against sketched references -> CertifiedClean (kills D39!)
+        // - q_d16: clean query with 2-col study alias erp_q -> SHARED_BIOPROJECT (kills D16!)
+        // - q_d17: query with 2-col assembly alias gca_q_alias -> ExcludedRefMetadata / D1 (kills D17!)
+        // - q_wb_kp & q_wb_ec: two surviving queries of different species at Mash ~0.001
+        //   (between 0.0001 and 0.005), ordered so the wider-threshold species (t_a=0.005)
+        //   precedes the tighter-threshold species (t_b=0.0001).
+        //   min(0.005, 0.0001)=0.0001 keeps BOTH CertifiedClean; max() wrongly merges them (kills D41!).
+        let q_unacc = g.genome_id("qunacc");
+        let q_d16 = g.genome_id("qd16");
+        let q_d17 = g.genome_id("qd17");
+        let q_wb_kp = g.genome_id("a_kp");
+        let q_wb_ec = g.genome_id("z_ec");
+        let wb_base = g.dna(80_000);
+        let wb_mut = g.mutate_exact(&wb_base, 80); // ~0.001 Mash distance
+        write_fasta(&q_fa, &q_unacc, &[&g.dna(40_000)]);
+        write_fasta(&q_fa, &q_d16, &[&g.dna(40_000)]);
+        write_fasta(&q_fa, &q_d17, &[&g.dna(40_000)]);
+        write_fasta(&q_fa, &q_wb_ec, &[&wb_base]);
+        write_fasta(&q_fa, &q_wb_kp, &[&wb_mut]);
+
+        let q_meta = dir.path().join("q.jsonl");
+        write_jsonl_rows(
+            &q_meta,
+            &[
+                serde_json::json!({"genome_id": q_unacc, "species": "Escherichia coli"}),
+                serde_json::json!({"genome_id": q_d16, "species": "Escherichia coli", "biosample_accession": g.acc("SAMN"), "bioproject_accession": erp_q}),
+                serde_json::json!({"genome_id": q_d17, "species": "Escherichia coli", "assembly_accession": gca_q_alias}),
+                serde_json::json!({"genome_id": q_wb_ec, "species": "Escherichia coli", "biosample_accession": g.acc("SAMN")}),
+                serde_json::json!({"genome_id": q_wb_kp, "species": "Klebsiella pneumoniae", "biosample_accession": g.acc("SAMN")}),
+            ],
+        );
+
+        // D44 positive: two matching k_digest=31 indices succeed!
+        let res = screen(&ScreenConfig {
+            references: vec![idx_a1.clone(), idx_b],
+            query: q_meta.clone(),
+            query_fasta_dir: Some(q_fa.clone()),
+            synonym_maps: vec![syn2],
+            thresholds: Some(thresh),
+            out_dir: dir.path().join("out_multi"),
+            ..Default::default()
+        })
+        .unwrap();
+        let by_id: FxHashMap<&str, &QueryDecision> = res
+            .decisions
+            .iter()
+            .map(|d| (d.genome_id.as_str(), d))
+            .collect();
+        assert_eq!(
+            by_id[q_unacc.as_str()].disposition,
+            Disposition::CertifiedClean
+        );
+        assert!(
+            by_id[q_d16.as_str()]
+                .study_tags
+                .contains(&"SHARED_BIOPROJECT".to_string())
+        );
+        assert_eq!(
+            by_id[q_d17.as_str()].disposition,
+            Disposition::ExcludedRefMetadata
+        );
+        assert!(
+            by_id[q_d17.as_str()]
+                .matched_layers
+                .contains(&"D1_ref_assembly".to_string())
+        );
+        assert_eq!(
+            by_id[q_wb_ec.as_str()].disposition,
+            Disposition::CertifiedClean
+        );
+        assert_eq!(
+            by_id[q_wb_kp.as_str()].disposition,
+            Disposition::CertifiedClean
+        );
+        assert_eq!(res.summary.funnel.D4_within_batch_dup, 0);
+
+        // D44 negative: mismatched k_digest between two references must fail!
+        assert!(
+            screen(&ScreenConfig {
+                references: vec![idx_a1, idx_diff_k],
+                query: q_meta.clone(),
+                query_fasta_dir: Some(q_fa.clone()),
+                out_dir: dir.path().join("out_diff_k"),
+                ..Default::default()
+            })
+            .is_err()
+        );
+
+        // D39 negative: against a metadata-only reference index, unaccessioned query
+        // must go to UNRESOLVED_OVERLAP.
+        let idx_meta_only = dir.path().join("idx_meta_only");
+        build_index(&IndexConfig {
+            metadata: vec![meta_a],
+            out_dir: idx_meta_only.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let res_mo = screen(&ScreenConfig {
+            references: vec![idx_meta_only],
+            query: q_meta,
+            query_fasta_dir: Some(q_fa),
+            out_dir: dir.path().join("out_mo"),
+            ..Default::default()
+        })
+        .unwrap();
+        let mo_unacc = res_mo
+            .decisions
+            .iter()
+            .find(|d| d.genome_id == q_unacc)
+            .unwrap();
+        assert_eq!(mo_unacc.disposition, Disposition::ExcludedUnresolvedOverlap);
+        assert!(
+            mo_unacc
+                .unresolved_reasons
+                .contains(&"missing_accessions_against_metadata_only_reference".to_string())
+        );
+        // claim_scope on metadata-only reference must NOT claim ref_mash_sketch_k21 ran.
+        assert!(
+            !res_mo
+                .summary
+                .claim_scope
+                .checks_run
+                .iter()
+                .any(|c| c.check == "ref_mash_sketch_k21")
+        );
     }
 }
