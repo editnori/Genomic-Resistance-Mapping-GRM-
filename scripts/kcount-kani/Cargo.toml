@@ -1,0 +1,9 @@
+[package]
+name = "grm-kcount-kani"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Standalone Kani CBMC formal verification and exact algebraic proof harness for grm kcount bit-level and checked-header kernels."
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

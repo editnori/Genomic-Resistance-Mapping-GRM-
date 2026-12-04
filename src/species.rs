@@ -12,6 +12,8 @@ use crate::cluster;
 use crate::confine::{self, Writes, sync_dir};
 use crate::dna::KmerSpace;
 use crate::fasta::SeqStats;
+use crate::kcount::format::{MAGIC_GRKSET, MAGIC_KTAB, MAGIC_PROF1};
+use crate::kcount::spss::MAGIC_SPSS1;
 use crate::kset::{self, KsetReader};
 use crate::layout::{Layout, remove_if_present};
 use crate::matrix;
@@ -439,6 +441,216 @@ pub struct Structure {
     pub sketch_size: usize,
 }
 
+/// Which per-genome k-mer file format `grm matrix` and `grm structure` read
+/// from `species/<slug>/ksets/`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KmerInputFormat {
+    /// Resolve uniquely across `.kset`, `.grk`, and `.spss`; refuse if two or
+    /// more formats exist for the same genome.
+    #[default]
+    Auto,
+    Kset,
+    Grk,
+    Spss,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolvedFormat {
+    Kset,
+    Grk,
+    Spss,
+}
+
+impl ResolvedFormat {
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Kset => "kset",
+            Self::Grk => "grk",
+            Self::Spss => "spss",
+        }
+    }
+
+    fn expected_magic(self) -> &'static [u8; 8] {
+        match self {
+            Self::Kset => b"GRMKSET1",
+            Self::Grk => MAGIC_GRKSET,
+            Self::Spss => MAGIC_SPSS1,
+        }
+    }
+
+    fn magic_label(self) -> &'static str {
+        match self {
+            Self::Kset => "GRMKSET1",
+            Self::Grk => "GRMKGR1",
+            Self::Spss => "GRMSPS1",
+        }
+    }
+}
+
+fn verify_extension_magic(path: &Path, expected: ResolvedFormat) -> Result<()> {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut magic = [0u8; 8];
+    let mut got = 0usize;
+    while got < magic.len() {
+        let n = file
+            .read(&mut magic[got..])
+            .with_context(|| format!("read the header of {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        got += n;
+    }
+    anyhow::ensure!(
+        got == 8,
+        "{} is truncated before 8-byte format magic (expected {})",
+        path.display(),
+        expected.magic_label()
+    );
+    if &magic == expected.expected_magic() {
+        return Ok(());
+    }
+    if &magic == MAGIC_KTAB {
+        anyhow::bail!(
+            "{}: counted .ktab (GRMKTB1) files are not accepted by grm matrix or grm structure; convert to presence-only .grk or .kset first",
+            path.display()
+        );
+    }
+    if &magic == MAGIC_PROF1 {
+        anyhow::bail!(
+            "{}: positional profile .prof.bin (GRMPRF1) files are not accepted; expected {} (.{})",
+            path.display(),
+            expected.magic_label(),
+            expected.extension()
+        );
+    }
+    anyhow::bail!(
+        "{}: file magic does not match .{} extension (expected {})",
+        path.display(),
+        expected.extension(),
+        expected.magic_label()
+    )
+}
+
+fn missing_kmer_path_err(kdir: &Path, genome_id: &str, format: KmerInputFormat) -> anyhow::Error {
+    match format {
+        KmerInputFormat::Auto => {
+            let p_kset = kdir.join(format!("{genome_id}.kset"));
+            let p_grk = kdir.join(format!("{genome_id}.grk"));
+            let p_spss = kdir.join(format!("{genome_id}.spss"));
+            let p_ktab = kdir.join(format!("{genome_id}.ktab"));
+            if std::fs::symlink_metadata(&p_ktab).is_ok() {
+                anyhow::anyhow!(
+                    "no supported k-mer file found for {genome_id} (searched {}, {}, {}); found counted {} which is not accepted by grm matrix/structure (convert to presence-only .grk or .kset first)",
+                    p_kset.display(),
+                    p_grk.display(),
+                    p_spss.display(),
+                    p_ktab.display()
+                )
+            } else {
+                anyhow::anyhow!(
+                    "no k-mer file found for {genome_id}; searched {}, {}, {}",
+                    p_kset.display(),
+                    p_grk.display(),
+                    p_spss.display()
+                )
+            }
+        }
+        KmerInputFormat::Kset => {
+            anyhow::anyhow!(
+                "missing k-mer file {}",
+                kdir.join(format!("{genome_id}.kset")).display()
+            )
+        }
+        KmerInputFormat::Grk => {
+            anyhow::anyhow!(
+                "missing k-mer file {}",
+                kdir.join(format!("{genome_id}.grk")).display()
+            )
+        }
+        KmerInputFormat::Spss => {
+            anyhow::anyhow!(
+                "missing k-mer file {}",
+                kdir.join(format!("{genome_id}.spss")).display()
+            )
+        }
+    }
+}
+
+fn resolve_kmer_path_if_present(
+    kdir: &Path,
+    genome_id: &str,
+    format: KmerInputFormat,
+) -> Result<Option<(PathBuf, ResolvedFormat)>> {
+    let explicit = |resolved: ResolvedFormat| -> Result<Option<(PathBuf, ResolvedFormat)>> {
+        let path = kdir.join(format!("{genome_id}.{}", resolved.extension()));
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {
+                verify_extension_magic(&path, resolved)?;
+                Ok(Some((path, resolved)))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("inspect {}", path.display())),
+        }
+    };
+    match format {
+        KmerInputFormat::Kset => explicit(ResolvedFormat::Kset),
+        KmerInputFormat::Grk => explicit(ResolvedFormat::Grk),
+        KmerInputFormat::Spss => explicit(ResolvedFormat::Spss),
+        KmerInputFormat::Auto => {
+            let candidates = [
+                ResolvedFormat::Kset,
+                ResolvedFormat::Grk,
+                ResolvedFormat::Spss,
+            ];
+            let mut found = Vec::new();
+            for resolved in candidates {
+                let path = kdir.join(format!("{genome_id}.{}", resolved.extension()));
+                match std::fs::symlink_metadata(&path) {
+                    Ok(_) => found.push((path, resolved)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(e).with_context(|| format!("inspect {}", path.display()));
+                    }
+                }
+            }
+            match found.len() {
+                0 => Ok(None),
+                1 => {
+                    let (path, resolved) = found.into_iter().next().unwrap();
+                    verify_extension_magic(&path, resolved)?;
+                    Ok(Some((path, resolved)))
+                }
+                _ => {
+                    let names: Vec<String> = found
+                        .iter()
+                        .map(|(p, _)| {
+                            p.file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| p.display().to_string())
+                        })
+                        .collect();
+                    anyhow::bail!(
+                        "ambiguous k-mer inputs for {genome_id} in {}: found multiple formats ({}); pass --input-format <kset|grk|spss> to choose one",
+                        kdir.display(),
+                        names.join(", ")
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn resolve_kmer_path(
+    kdir: &Path,
+    genome_id: &str,
+    format: KmerInputFormat,
+) -> Result<(PathBuf, ResolvedFormat)> {
+    match resolve_kmer_path_if_present(kdir, genome_id, format)? {
+        Some(hit) => Ok(hit),
+        None => Err(missing_kmer_path_err(kdir, genome_id, format)),
+    }
+}
+
 /// Lineage structure from each genome's bottom-sketch, written to
 /// structure.json as every command without `--disk-sparse` always has. A
 /// genome whose kset is gone but whose sketch counted.json records (only a
@@ -446,7 +658,19 @@ pub struct Structure {
 /// sketched from that record, so `grm structure` runs after
 /// `grm matrix --disk-sparse`; any other missing kset fails as before.
 pub fn structure(layout: &Layout, slug: &str) -> Result<Structure> {
-    structure_as(layout, slug, Writes::Stock, 0)
+    structure_with_format(layout, slug, KmerInputFormat::Auto)
+}
+
+/// `structure` resolving per-genome k-mer inputs from `species/<slug>/ksets/`
+/// according to `format` (`.kset`, `.grk`, `.spss`, or unambiguous `auto`) when
+/// present on disk, and using the cached sketch in `counted.json` only for a
+/// genome with no file of the format read.
+pub fn structure_with_format(
+    layout: &Layout,
+    slug: &str,
+    format: KmerInputFormat,
+) -> Result<Structure> {
+    structure_as(layout, slug, Writes::Stock, 0, format)
 }
 
 /// `structure` on the `--disk-sparse` path: each kset read must hold the
@@ -454,19 +678,32 @@ pub fn structure(layout: &Layout, slug: &str) -> Result<Structure> {
 /// `confine`), and with a nonzero `reserve` the write must leave that many
 /// bytes free.
 pub fn structure_disk_sparse(layout: &Layout, slug: &str, reserve: u64) -> Result<Structure> {
-    structure_as(layout, slug, Writes::Confined, reserve)
+    structure_as(
+        layout,
+        slug,
+        Writes::Confined,
+        reserve,
+        KmerInputFormat::Kset,
+    )
 }
 
-fn structure_as(layout: &Layout, slug: &str, writes: Writes, reserve: u64) -> Result<Structure> {
+fn structure_as(
+    layout: &Layout,
+    slug: &str,
+    writes: Writes,
+    reserve: u64,
+    format: KmerInputFormat,
+) -> Result<Structure> {
     let counted = load_counted(layout, slug)?;
     let kset_digests = counted.kset_digests("structure")?;
     let kdir = layout.kset_dir(slug);
     let sketches: Vec<Vec<u64>> = counted
         .genomes
         .par_iter()
-        .map(|g| {
-            let path = kdir.join(format!("{}.kset", g.genome_id));
-            if std::fs::symlink_metadata(&path).is_err() {
+        .zip(&kset_digests)
+        .map(|(g, expected_digest)| {
+            let Some((path, resolved)) = resolve_kmer_path_if_present(&kdir, &g.genome_id, format)?
+            else {
                 match (&g.sketch, writes) {
                     (Some(sketch), _) => {
                         anyhow::ensure!(
@@ -479,21 +716,25 @@ fn structure_as(layout: &Layout, slug: &str, writes: Writes, reserve: u64) -> Re
                     (None, Writes::Confined) => {
                         anyhow::bail!("no kset or cached sketch for {}", g.genome_id)
                     }
-                    // Fails opening the kset, as before.
-                    (None, Writes::Stock) => {}
+                    (None, Writes::Stock) => {
+                        return Err(missing_kmer_path_err(&kdir, &g.genome_id, format));
+                    }
                 }
+            };
+            if resolved == ResolvedFormat::Kset {
+                let (k, sketch) = matrix::sketch_file(&path, SKETCH)?;
+                if writes == Writes::Confined {
+                    anyhow::ensure!(
+                        k == counted.k,
+                        "{} holds {k}-mers, not the counted {}-mers",
+                        path.display(),
+                        counted.k
+                    );
+                }
+                Ok(sketch)
+            } else {
+                matrix::sketch_file_checked(&path, SKETCH, counted.k, &g.genome_id, expected_digest)
             }
-            let reader = KsetReader::open(&path)?;
-            if writes == Writes::Confined {
-                anyhow::ensure!(
-                    reader.k == counted.k,
-                    "{} holds {}-mers, not the counted {}-mers",
-                    path.display(),
-                    reader.k,
-                    counted.k
-                );
-            }
-            reader.sketch(SKETCH)
         })
         .collect::<Result<_>>()?;
     let n = sketches.len();
@@ -553,29 +794,69 @@ pub fn check_column_blocks(width: usize) -> Result<()> {
 }
 
 /// Merges ksets in counted order, which becomes the matrix column order.
-/// `column_blocks` of None opens every kset at once (`matrix::build`).
-/// Some(width) merges through partials of `width` genomes each in
+/// `column_blocks` of None opens every kset at once (`matrix::build`), except
+/// when `.spss` archives are present and the cohort exceeds
+/// `matrix::SPSS_DIRECT_LIMIT` (64), in which case it automatically routes
+/// through 64-genome column blocks so peak RAM stays bounded.
+/// `Some(width)` merges through partials of `width` genomes each in
 /// `Layout::partials_dir`, which writes the same matrix files with `width`
-/// ksets open at a time, saves the matrix, and then removes the partials
-/// (see docs/matrix-scaling.md). The ksets are kept either way.
+/// inputs open at a time, saves the matrix, and then removes the partials
+/// (see docs/matrix-scaling.md). The inputs are kept either way.
 pub fn build_matrix(
     layout: &Layout,
     slug: &str,
     min_support: u32,
     column_blocks: Option<usize>,
 ) -> Result<matrix::MatrixSummary> {
-    build_matrix_with(layout, slug, min_support, column_blocks, &|dir| {
+    build_matrix_with_format(
+        layout,
+        slug,
+        min_support,
+        column_blocks,
+        KmerInputFormat::Auto,
+    )
+}
+
+/// `build_matrix` resolving per-genome inputs according to `format` (`.kset`,
+/// `.grk`, `.spss`, or unambiguous `auto`).
+pub fn build_matrix_with_format(
+    layout: &Layout,
+    slug: &str,
+    min_support: u32,
+    column_blocks: Option<usize>,
+    format: KmerInputFormat,
+) -> Result<matrix::MatrixSummary> {
+    build_matrix_impl(layout, slug, min_support, column_blocks, format, &|dir| {
         std::fs::remove_dir_all(dir)
     })
 }
 
 /// `build_matrix`, with the removal of the partials folder passed in so
 /// that a test can make it fail.
+#[cfg(test)]
 fn build_matrix_with(
     layout: &Layout,
     slug: &str,
     min_support: u32,
     column_blocks: Option<usize>,
+    remove_partials: &dyn Fn(&Path) -> std::io::Result<()>,
+) -> Result<matrix::MatrixSummary> {
+    build_matrix_impl(
+        layout,
+        slug,
+        min_support,
+        column_blocks,
+        KmerInputFormat::Auto,
+        remove_partials,
+    )
+}
+
+fn build_matrix_impl(
+    layout: &Layout,
+    slug: &str,
+    min_support: u32,
+    column_blocks: Option<usize>,
+    format: KmerInputFormat,
     remove_partials: &dyn Fn(&Path) -> std::io::Result<()>,
 ) -> Result<matrix::MatrixSummary> {
     // A bad width, a linked partials folder, or one that holds a
@@ -589,22 +870,35 @@ fn build_matrix_with(
     }
     let counted = load_counted(layout, slug)?;
     let digests = counted.kset_digests("matrix")?;
+    // The column cap, before any source is resolved, opened, or expanded.
+    matrix::ensure_reviewed(counted.genomes.len(), matrix::REVIEWED_COLUMNS)?;
     let kdir = layout.kset_dir(slug);
-    let paths: Vec<PathBuf> = counted
-        .genomes
-        .iter()
-        .map(|g| kdir.join(format!("{}.kset", g.genome_id)))
-        .collect();
+    let mut paths = Vec::with_capacity(counted.genomes.len());
+    let mut has_spss = false;
+    let mut has_non_v1 = false;
+    for g in &counted.genomes {
+        let (path, resolved) = resolve_kmer_path(&kdir, &g.genome_id, format)?;
+        has_spss |= resolved == ResolvedFormat::Spss;
+        has_non_v1 |= resolved != ResolvedFormat::Kset;
+        paths.push(path);
+    }
     let threads_chunk = rayon::current_num_threads() * 2;
-    let Some(width) = column_blocks else {
-        let mut m = matrix::build(&paths, min_support, threads_chunk)?;
-        m.summary.kset_digests = digests;
-        m.save(&layout.matrix_dir(slug))?;
-        return Ok(m.summary);
+    let effective_column_blocks = match column_blocks {
+        Some(width) => Some(width),
+        None if has_spss && paths.len() > matrix::SPSS_DIRECT_LIMIT => {
+            let width = matrix::SPSS_DIRECT_LIMIT;
+            check_column_blocks(width)?;
+            refuse_linked_partials(&dir)?;
+            refuse_sparse_runs(&dir)?;
+            eprintln!(
+                "  {slug}: {} genomes include .spss inputs (> {} direct limit); routing through {width}-genome column blocks",
+                paths.len(),
+                matrix::SPSS_DIRECT_LIMIT
+            );
+            Some(width)
+        }
+        None => None,
     };
-    // The column cap, before any block is written, as `matrix::build`
-    // checks it before any kset is opened.
-    matrix::ensure_reviewed(paths.len(), matrix::REVIEWED_COLUMNS)?;
     let columns: Vec<matrix::Column> = counted
         .genomes
         .iter()
@@ -614,6 +908,16 @@ fn build_matrix_with(
             kset_digest: d.clone(),
         })
         .collect();
+    let Some(width) = effective_column_blocks else {
+        let mut m = if has_non_v1 {
+            matrix::build_checked(&paths, &columns, counted.k, min_support, threads_chunk)?
+        } else {
+            matrix::build(&paths, min_support, threads_chunk)?
+        };
+        m.summary.kset_digests = digests;
+        m.save(&layout.matrix_dir(slug))?;
+        return Ok(m.summary);
+    };
     let saved = build_in_blocks(
         &paths,
         &columns,
@@ -712,15 +1016,14 @@ fn build_in_blocks(
         let out = dir.join(format!("block-{block:04}.kpart"));
         let first = block * width;
         // A full disk shows up here: the block and its file say where.
-        let r = matrix::write_partial(paths, columns, first, &out, threads_chunk, 0).with_context(
-            || {
+        let r = matrix::write_partial_for_k(paths, columns, k, first, &out, threads_chunk, 0)
+            .with_context(|| {
                 format!(
                     "write column block {block} (columns {first}..{}) to {}",
                     first + columns.len(),
                     out.display()
                 )
-            },
-        )?;
+            })?;
         eprintln!(
             "  block {block}: columns {first}..{}, {} k-mers ({} in every genome of the block), {} bytes",
             first + columns.len(),
