@@ -174,15 +174,15 @@ def _read_json_object(path: Path, label: str) -> tuple[dict[str, Any], bytes]:
     try:
         raw_bytes = path.read_bytes()
     except OSError as exc:
-        raise Refuse(f"cannot read {label} {path}: {exc}") from exc
+        raise Refuse(f"cannot read {label} {path}: {type(exc).__name__}") from exc
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError as exc:
-        raise Refuse(f"{label} {path} is not valid UTF-8: {exc}") from exc
+        raise Refuse(f"{label} {path} is not valid UTF-8") from exc
     try:
         doc = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise Refuse(f"{label} {path} is not valid JSON: {exc}") from exc
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        raise Refuse(f"{label} {path} is not valid JSON ({type(exc).__name__})") from exc
     _need(isinstance(doc, dict), f"{label} {path} must be a JSON object")
     return doc, raw_bytes
 
@@ -192,12 +192,16 @@ def _validate_duplicates(raw_dups: Any, n_samples: int) -> list[list[int]]:
     _need(isinstance(raw_dups, list), "export 'duplicates' must be a list of index lists")
     out: list[list[int]] = []
     for g_idx, grp in enumerate(raw_dups):
-        _need(isinstance(grp, list), f"export duplicates[{g_idx}] must be a list of sample indices")
+        _need(
+            isinstance(grp, list),
+            f"export duplicates group {g_idx} of {len(raw_dups)} must be a list of sample indices",
+        )
         parsed: list[int] = []
-        for idx in grp:
+        for e_idx, idx in enumerate(grp):
             _need(
                 _is_strict_int(idx) and 0 <= idx < n_samples,
-                f"export duplicates[{g_idx}] contains invalid sample index {idx!r}",
+                f"export duplicates group {g_idx} of {len(raw_dups)}, entry {e_idx} of {len(grp)} "
+                f"must be an integer index in [0, {n_samples})",
             )
             parsed.append(idx)
         out.append(parsed)
@@ -289,8 +293,7 @@ class ExportDataset:
         self.meta = m
         _need(m.get("format") == "grm-dataset-export-v1", "not a grm-dataset-export-v1 file")
         rev = m.get("evaluation_revision")
-        _need(_is_strict_int(rev) and rev == REVISION,
-              f"evaluation_revision is {rev!r}, expected {REVISION}")
+        _need(_is_strict_int(rev) and rev == REVISION, f"evaluation_revision must be {REVISION}")
         _need(isinstance(m.get("id"), str) and bool(m["id"].strip()), "export missing non-empty string 'id'")
         _need(
             isinstance(m.get("input_fingerprint"), str) and bool(m["input_fingerprint"].strip()),
@@ -327,7 +330,7 @@ class ExportDataset:
         try:
             mbytes = mpath.read_bytes()
         except OSError as exc:
-            raise Refuse(f"cannot read matrix.bin in {self.path}: {exc}") from exc
+            raise Refuse(f"cannot read matrix.bin in {self.path}: {type(exc).__name__}") from exc
         expected_bytes = m_rows * m_words * 8
         _need(len(mbytes) == expected_bytes, "matrix.bin size mismatch")
         actual_sha = hashlib.sha256(mbytes).hexdigest()
@@ -360,26 +363,25 @@ def load_folds(
     fold_file: str | Path | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], int, str | None]:
     """Load and verify outer + inner fold definitions without leaking test rows."""
-    _need(_is_strict_int(seed), f"seed must be an integer, got {seed!r}")
+    _need(_is_strict_int(seed), "seed must be an integer")
     if scheme in DRAWN_SCHEMES:
         _need(fold_file is None, f"fold_file cannot be provided for drawn scheme {scheme!r}")
         split = export.split_entry(scheme)
         _need(split is not None, f"export lacks split {scheme!r}")
         plan = split.get("plan")
         _need(isinstance(plan, dict), "split entry missing 'plan' object")
-        _need(plan.get("scheme") == scheme, f"plan scheme mismatch: {plan.get('scheme')!r}")
+        _need(plan.get("scheme") == scheme, "plan scheme mismatch")
         plan_seed = plan.get("seed")
         plan_repeat = plan.get("repeat", 0)
         _need(
             _is_strict_int(plan_seed) and plan_seed == seed and _is_strict_int(plan_repeat) and plan_repeat == 0,
-            f"plan seed {plan_seed!r} != {seed}",
+            f"plan seed/repeat mismatch (expected seed {seed}, repeat 0)",
         )
         plan_sha = plan.get("sha256")
         _need(isinstance(plan_sha, str) and canonical_plan_sha256(plan) == plan_sha, "split plan sha256 mismatch")
-        _need(not plan.get("unavailable_reason"),
-              f"split {scheme!r} is unavailable: {plan.get('unavailable_reason')}")
+        _need(not plan.get("unavailable_reason"), f"split {scheme!r} is unavailable")
         k = plan.get("k")
-        _need(_is_strict_int(k) and k >= 1, f"plan 'k' must be an integer >= 1, got {k!r}")
+        _need(_is_strict_int(k) and k >= 1, "plan 'k' must be an integer >= 1")
         raw_outer = plan.get("outer")
         _need(isinstance(raw_outer, list) and len(raw_outer) == export.n, "plan outer length mismatch")
         _need(
@@ -415,7 +417,7 @@ def load_folds(
         ff_sha = hashlib.sha256(fbytes).hexdigest()
         _need(doc.get("format") == "grm-fold-file-v1", "not a grm-fold-file-v1 file")
         _need(doc.get("dataset") == export.meta["id"], "fold file dataset differs from export")
-        _need(doc.get("scheme") == STUDY_SCHEME, f"fold file scheme is {doc.get('scheme')!r}, not {STUDY_SCHEME!r}")
+        _need(doc.get("scheme") == STUDY_SCHEME, f"fold file scheme must be {STUDY_SCHEME!r}")
         raw_test = doc.get("test")
         raw_train = doc.get("train")
         raw_unused = doc.get("unused")
@@ -479,7 +481,7 @@ def load_folds(
             folds.append({"fold": f, "train": train, "test": test, "inner": inner})
         plan_info = {"sha256": None, "inner_k": INNER_K}
     else:
-        raise Refuse(f"unsupported scheme: {scheme!r}")
+        raise Refuse("unsupported scheme")
 
     # Strict fold hygiene invariants.
     inner_k = plan_info["inner_k"]
@@ -649,9 +651,9 @@ def fit_l2_logistic(
     `tol`. Uses a direct (p+1)x(p+1) primal solve when p <= n, and a Woodbury
     n x n SPD solve when p > n.
     """
-    _need(_is_strict_num(lam) and lam > 0.0 and math.isfinite(lam), f"lambda must be finite and > 0, got {lam!r}")
-    _need(_is_strict_int(max_iter) and max_iter >= 1, f"max_iter must be an integer >= 1, got {max_iter!r}")
-    _need(_is_strict_num(tol) and tol > 0.0 and math.isfinite(tol), f"tol must be finite and > 0, got {tol!r}")
+    _need(_is_strict_num(lam) and lam > 0.0 and math.isfinite(lam), "lambda must be finite and > 0")
+    _need(_is_strict_int(max_iter) and max_iter >= 1, "max_iter must be an integer >= 1")
+    _need(_is_strict_num(tol) and tol > 0.0 and math.isfinite(tol), "tol must be finite and > 0")
     X = np.ascontiguousarray(X, dtype=np.float64)
     n, p = X.shape
     yb = y.astype(bool)
@@ -1133,8 +1135,8 @@ def compare_representations(
     )
     lam_grid = tuple(float(x) for x in lambda_grid)
     _need(len(lam_grid) > 0, "lambda_grid must be non-empty")
-    _need(_is_strict_num(tol) and tol > 0.0 and math.isfinite(tol), f"tol must be finite and > 0, got {tol!r}")
-    _need(_is_strict_int(max_iter) and max_iter >= 1, f"max_iter must be an integer >= 1, got {max_iter!r}")
+    _need(_is_strict_num(tol) and tol > 0.0 and math.isfinite(tol), "tol must be finite and > 0")
+    _need(_is_strict_int(max_iter) and max_iter >= 1, "max_iter must be an integer >= 1")
 
     # Enforce audit-string genome-ID shape check before any fit runs.
     for arm in arms:
@@ -1256,22 +1258,25 @@ def _iter_report_strings(obj: Any):
 def validate_report(report: dict[str, Any], forbidden_ids: Sequence[str] | None = None) -> None:
     """Enforce exact `grm-rep-compare-v1` schema keys and zero-ID string hygiene."""
     _need(isinstance(report, dict), "report must be a JSON object")
-    _need(set(report.keys()) == REPORT_KEYS, f"report keys mismatch: {sorted(set(report) ^ REPORT_KEYS)}")
-    _need(report["format"] == FORMAT, f"unexpected format: {report['format']!r}")
+    _need(
+        set(report.keys()) == REPORT_KEYS,
+        f"report keys mismatch (missing {len(REPORT_KEYS - set(report))}, extra {len(set(report) - REPORT_KEYS)})",
+    )
+    _need(report["format"] == FORMAT, f"unexpected format (expected {FORMAT!r})")
     _need(
         _is_strict_int(report["evaluation_revision"]) and report["evaluation_revision"] == REVISION,
-        f"unexpected revision: {report['evaluation_revision']!r}",
+        f"unexpected revision (expected {REVISION})",
     )
     _need(isinstance(report["arms"], list), "report 'arms' must be a list")
     for arm in report["arms"]:
         _need(isinstance(arm, dict), "report arm entry must be a JSON object")
-        _need(set(arm.keys()) == ARM_KEYS, f"arm keys mismatch: {sorted(set(arm) ^ ARM_KEYS)}")
+        _need(set(arm.keys()) == ARM_KEYS, "arm keys mismatch")
         _need(isinstance(arm["pooled_metrics"], dict), "pooled_metrics must be a JSON object")
         _need(set(arm["pooled_metrics"].keys()) == POOLED_KEYS, "pooled_metrics keys mismatch")
         _need(isinstance(arm["folds"], list), "arm 'folds' must be a list")
         for row in arm["folds"]:
             _need(isinstance(row, dict), "arm fold entry must be a JSON object")
-            _need(set(row.keys()) == FOLD_KEYS, f"fold keys mismatch: {sorted(set(row) ^ FOLD_KEYS)}")
+            _need(set(row.keys()) == FOLD_KEYS, "fold keys mismatch")
             _need(isinstance(row["calls"], dict), "fold 'calls' must be a JSON object")
             _need(set(row["calls"].keys()) == CALL_KEYS, "fold calls keys mismatch")
             for k, v in row.items():
@@ -1281,7 +1286,7 @@ def validate_report(report: dict[str, Any], forbidden_ids: Sequence[str] | None 
     _need(isinstance(report["pairwise_vs_baseline"], list), "report 'pairwise_vs_baseline' must be a list")
     for pw in report["pairwise_vs_baseline"]:
         _need(isinstance(pw, dict), "pairwise entry must be a JSON object")
-        _need(set(pw.keys()) == PAIRWISE_KEYS, f"pairwise keys mismatch: {sorted(set(pw) ^ PAIRWISE_KEYS)}")
+        _need(set(pw.keys()) == PAIRWISE_KEYS, "pairwise keys mismatch")
 
     fids = tuple(fid for fid in (forbidden_ids or ()) if isinstance(fid, str) and fid)
     export_id_hits = 0
@@ -1379,9 +1384,12 @@ def main(argv: list[str] | None = None) -> int:
             fold_file=args.fold_file,
         )
         write_atomic(args.out, dump_report(report))
-    except (Refuse, EA.AuditError, FT.FeatureError, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (Refuse, EA.AuditError, FT.FeatureError) as exc:
         msg = " ".join(str(exc).splitlines())
         print(f"compare.py: refused: {msg}", file=sys.stderr)
+        return 1
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        print(f"compare.py: refused: input/output error ({type(exc).__name__})", file=sys.stderr)
         return 1
 
     print(f"compare.py: wrote {len(report['arms'])} arms on {report['dataset']} ({report['scheme']} s{report['seed']})")

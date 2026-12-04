@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -576,6 +578,144 @@ class FoundationScoreAdapterTests(unittest.TestCase):
                     field_patch(bad_doc["exposure_audit"])
                     with self.assertRaisesRegex(EA.AuditError, "genome-id shape"):
                         FT.FoundationScoreAdapter(bad_doc, export_meta=fx["export_meta"])
+
+    def test_foundation_loader_refuses_huge_int_and_deep_nesting_cleanly(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            huge_int = td_path / "huge_int.json"
+            huge_int.write_text("9" * 5000, encoding="utf-8")
+            huge_int_obj = td_path / "huge_int_obj.json"
+            huge_int_obj.write_text('{"x": ' + ("9" * 5000) + "}", encoding="utf-8")
+            deep_brackets = td_path / "deep_brackets.json"
+            deep_brackets.write_text(("[" * 100_000) + ("]" * 100_000), encoding="utf-8")
+
+            for label, path, forbidden_echo in (
+                ("huge_int_top", huge_int, "9" * 50),
+                ("huge_int_obj", huge_int_obj, "9" * 50),
+                ("deep_brackets", deep_brackets, "[" * 50),
+            ):
+                with self.subTest(case=label):
+                    with self.assertRaises(FT.FeatureError) as ctx:
+                        FT.load_foundation_manifest(path)
+                    self.assertNotIn(forbidden_echo, str(ctx.exception))
+
+    def test_npy_loaded_from_single_read_hashed_bytes_without_second_disk_read(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            arr = np.asarray(fx["foundation_doc"]["values"], dtype=np.float64)
+            tampered = np.full_like(arr, 999.0)
+
+            npy_path = (td_path / "single_read_emb.npy").resolve()
+            np.save(npy_path, arr)
+            orig_bytes = npy_path.read_bytes()
+            sha = hashlib.sha256(orig_bytes).hexdigest()
+
+            tamper_buf = io.BytesIO()
+            np.save(tamper_buf, tampered)
+            tamper_bytes = tamper_buf.getvalue()
+
+            manifest = copy.deepcopy(fx["foundation_doc"])
+            del manifest["values"]
+            manifest["values_npy"] = npy_path.name
+            manifest["values_sha256"] = sha
+            mpath = td_path / "manifest_single_read.json"
+            mpath.write_text(json.dumps(manifest), encoding="utf-8")
+
+            npy_open_count = 0
+            real_io_open = io.open
+            real_read_bytes = Path.read_bytes
+            bypass_count = False
+
+            def _counting_open(file, *args, **kwargs):
+                nonlocal npy_open_count
+                if not bypass_count and isinstance(file, (str, Path)):
+                    try:
+                        if Path(file).resolve() == npy_path:
+                            npy_open_count += 1
+                    except OSError:
+                        pass
+                return real_io_open(file, *args, **kwargs)
+
+            def _read_bytes_then_overwrite(self_path: Path) -> bytes:
+                nonlocal bypass_count
+                data = real_read_bytes(self_path)
+                if self_path.resolve() == npy_path:
+                    # Simulate a TOCTOU swap on disk right after the hashed read completes.
+                    bypass_count = True
+                    try:
+                        with real_io_open(npy_path, "wb") as fh:
+                            fh.write(tamper_bytes)
+                    finally:
+                        bypass_count = False
+                return data
+
+            with mock.patch.object(io, "open", side_effect=_counting_open), mock.patch(
+                "builtins.open", side_effect=_counting_open
+            ), mock.patch.object(Path, "read_bytes", autospec=True, side_effect=_read_bytes_then_overwrite):
+                _, loaded_arr, _ = FT.load_foundation_manifest(mpath)
+
+            self.assertEqual(npy_open_count, 1, f"expected 1 open of .npy file, saw {npy_open_count}")
+            np.testing.assert_array_equal(loaded_arr, arr)
+
+    def test_feature_refusal_messages_omit_raw_values(self):
+        sentinel = "sentinel-unredacted-feature-probe"
+        loc_1 = synthetic_locus(1)
+        reg_1 = synthetic_region(1)
+
+        with self.assertRaises(FT.FeatureError) as ctx_reg_key:
+            FT.BurdenEncoder(
+                target_genes=[loc_1],
+                regions=[{"gene": loc_1, "region": reg_1, "start": 1, "end": 5, sentinel: 1}],
+            )
+        self.assertNotIn(sentinel, str(ctx_reg_key.exception))
+
+        enc = FT.BurdenEncoder(target_genes=[loc_1])
+        with self.assertRaises(FT.FeatureError) as ctx_kind:
+            enc.fit([[{"gene": loc_1, "change": synthetic_change("mis", 10), "pos": 10, "kind": sentinel}]])
+        self.assertNotIn(sentinel, str(ctx_kind.exception))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+
+            bad_fmt = copy.deepcopy(fx["foundation_doc"])
+            bad_fmt["format"] = sentinel
+            with self.assertRaises(FT.FeatureError) as ctx_fmt:
+                FT.load_foundation_manifest(bad_fmt)
+            self.assertNotIn(sentinel, str(ctx_fmt.exception))
+
+            bad_rep = copy.deepcopy(fx["foundation_doc"])
+            bad_rep["representation_kind"] = sentinel
+            with self.assertRaises(FT.FeatureError) as ctx_rep:
+                FT.load_foundation_manifest(bad_rep)
+            self.assertNotIn(sentinel, str(ctx_rep.exception))
+
+            missing_npy = copy.deepcopy(fx["foundation_doc"])
+            del missing_npy["values"]
+            missing_npy["values_npy"] = f"{sentinel}.npy"
+            missing_npy["values_sha256"] = "0" * 64
+            with self.assertRaises(FT.FeatureError) as ctx_npy_path:
+                FT.load_foundation_manifest(missing_npy, base_dir=td_path)
+            self.assertNotIn(sentinel, str(ctx_npy_path.exception))
+
+            struct_npy = td_path / "struct.npy"
+            n_rows = len(fx["samples"])
+            n_cols = len(fx["foundation_doc"]["feature_names"])
+            np.save(struct_npy, np.zeros((n_rows, n_cols), dtype=np.dtype([(sentinel, "<f8")])))
+            m_struct = copy.deepcopy(fx["foundation_doc"])
+            del m_struct["values"]
+            m_struct["values_npy"] = struct_npy.name
+            m_struct["values_sha256"] = hashlib.sha256(struct_npy.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(FT.FeatureError, "dtype must be numeric") as ctx_dtype:
+                FT.load_foundation_manifest(m_struct, base_dir=td_path)
+            self.assertNotIn(sentinel, str(ctx_dtype.exception))
+
+            bad_ds = copy.deepcopy(fx["foundation_doc"])
+            bad_ds["dataset"] = sentinel
+            with self.assertRaises(FT.FeatureError) as ctx_ds:
+                FT.FoundationScoreAdapter(bad_ds, export_meta=fx["export_meta"])
+            self.assertNotIn(sentinel, str(ctx_ds.exception))
 
 
 if __name__ == "__main__":

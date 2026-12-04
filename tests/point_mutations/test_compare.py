@@ -853,6 +853,254 @@ class CompareEndToEndTests(unittest.TestCase):
             with self.assertRaisesRegex(CMP.Refuse, "target_genes"):
                 CMP._load_variants_manifest(td_path / "vars_tg_int.json", clean_export)
 
+    def test_cli_and_loaders_refuse_huge_int_and_deep_nesting_without_traceback(self):
+        script = SCRIPTS_DIR / "compare.py"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            base_matrix = (fx["export_dir"] / "matrix.bin").read_bytes()
+
+            huge_int_bytes = ("9" * 5000).encode("utf-8")
+            huge_int_obj_bytes = ('{"n": ' + ("9" * 5000) + "}").encode("utf-8")
+            deep_brackets_bytes = (("[" * 100_000) + ("]" * 100_000)).encode("utf-8")
+            payloads = (
+                ("huge_int_top", huge_int_bytes, "9" * 50),
+                ("huge_int_obj", huge_int_obj_bytes, "9" * 50),
+                ("deep_brackets", deep_brackets_bytes, "[" * 50),
+            )
+
+            # Direct Python JSON loader (_read_json_object / ExportDataset) must raise Refuse (not ValueError/RecursionError).
+            for plabel, pbytes, forbidden_echo in payloads:
+                edir = td_path / f"exp_{plabel}"
+                edir.mkdir()
+                (edir / "matrix.bin").write_bytes(base_matrix)
+                (edir / "dataset.json").write_bytes(pbytes)
+                with self.subTest(direct_export=plabel):
+                    with self.assertRaises(CMP.Refuse) as ctx:
+                        CMP.ExportDataset(edir)
+                    self.assertNotIn(forbidden_echo, str(ctx.exception))
+
+            # CLI compare.py run across dataset, fold-file, variants, and foundation JSON inputs.
+            cli_cases: list[tuple[str, list[str], str]] = []
+            for plabel, pbytes, forbidden_echo in payloads:
+                edir = td_path / f"exp_{plabel}"
+                cli_cases.append((
+                    f"export_{plabel}",
+                    ["--export", str(edir), "--scheme", "lineage", "--seed", "42"],
+                    forbidden_echo,
+                ))
+                ff_path = td_path / f"fold_{plabel}.json"
+                ff_path.write_bytes(pbytes)
+                cli_cases.append((
+                    f"fold_{plabel}",
+                    ["--export", str(fx["export_dir"]), "--scheme", "study-whole", "--seed", "42", "--fold-file", str(ff_path)],
+                    forbidden_echo,
+                ))
+                var_path = td_path / f"vars_{plabel}.json"
+                var_path.write_bytes(pbytes)
+                cli_cases.append((
+                    f"variants_{plabel}",
+                    ["--export", str(fx["export_dir"]), "--scheme", "lineage", "--seed", "42", "--variants", str(var_path)],
+                    forbidden_echo,
+                ))
+                fnd_path = td_path / f"found_{plabel}.json"
+                fnd_path.write_bytes(pbytes)
+                cli_cases.append((
+                    f"foundation_{plabel}",
+                    ["--export", str(fx["export_dir"]), "--scheme", "lineage", "--seed", "42", "--foundation", str(fnd_path)],
+                    forbidden_echo,
+                ))
+
+            # Also test 5,000-digit integer embedded inside foundation exposure_audit JSON.
+            audit_huge_path = td_path / "found_audit_huge_int.json"
+            raw_found = json.dumps(fx["foundation_doc"])
+            audit_huge_path.write_text(
+                raw_found.replace('"checked_at_utc": "unverified"', '"checked_at_utc": ' + ("9" * 5000)),
+                encoding="utf-8",
+            )
+            cli_cases.append((
+                "foundation_audit_huge_int",
+                ["--export", str(fx["export_dir"]), "--scheme", "lineage", "--seed", "42", "--foundation", str(audit_huge_path)],
+                "9" * 50,
+            ))
+
+            for case_name, extra_args, forbidden_echo in cli_cases:
+                with self.subTest(cli_case=case_name):
+                    out_path = td_path / f"out_{case_name}.json"
+                    done = subprocess.run(
+                        [sys.executable, "-I", "-B", str(script), "run", *extra_args, "--out", str(out_path)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(done.returncode, 1, f"{case_name}: stderr={done.stderr!r}")
+                    self.assertEqual(done.stdout, "")
+                    self.assertNotIn("Traceback", done.stderr)
+                    self.assertNotIn("Traceback", done.stdout)
+                    self.assertNotIn(forbidden_echo, done.stderr)
+                    self.assertNotIn(forbidden_echo, done.stdout)
+                    self.assertTrue(
+                        done.stderr.startswith("compare.py: refused: "),
+                        f"{case_name}: unexpected stderr={done.stderr!r}",
+                    )
+                    self.assertEqual(len(done.stderr.strip().splitlines()), 1)
+                    self.assertFalse(out_path.exists())
+
+            # Direct top-level main() guard catches unexpected ValueError and RecursionError cleanly too.
+            for exc_cls in (ValueError, RecursionError):
+                with self.subTest(main_guard=exc_cls.__name__):
+                    err_chunks: list[str] = []
+
+                    class _ErrSink:
+                        def write(self, s: str) -> int:
+                            err_chunks.append(s)
+                            return len(s)
+
+                    with mock.patch.object(CMP, "ExportDataset", side_effect=exc_cls("sentinel-raw-main-err")):
+                        with mock.patch.object(sys, "stderr", _ErrSink()):
+                            rc = CMP.main([
+                                "run",
+                                "--export",
+                                str(fx["export_dir"]),
+                                "--scheme",
+                                "lineage",
+                                "--seed",
+                                "42",
+                                "--out",
+                                str(td_path / "guard_out.json"),
+                            ])
+                    self.assertEqual(rc, 1)
+                    err_text = "".join(err_chunks)
+                    self.assertTrue(err_text.startswith("compare.py: refused: "))
+                    self.assertNotIn("sentinel-raw-main-err", err_text)
+                    self.assertNotIn("Traceback", err_text)
+
+    def test_refusal_messages_omit_raw_duplicates_and_metadata_values(self):
+        script = SCRIPTS_DIR / "compare.py"
+        sentinel = "sentinel-unredacted-compare-probe"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            base_meta = json.loads((fx["export_dir"] / "dataset.json").read_text(encoding="utf-8"))
+            base_matrix = (fx["export_dir"] / "matrix.bin").read_bytes()
+
+            # Direct _validate_duplicates reports group/entry indices and counts only, never the bad entry value.
+            with self.assertRaises(CMP.Refuse) as ctx_dup:
+                CMP._validate_duplicates([[0, sentinel]], len(fx["samples"]))
+            msg_dup = str(ctx_dup.exception)
+            self.assertIn("group 0 of 1", msg_dup)
+            self.assertIn("entry 1 of 2", msg_dup)
+            self.assertNotIn(sentinel, msg_dup)
+
+            # Export dataset.json containing sentinel in duplicates -> CLI refusal must not echo sentinel.
+            dup_dir = td_path / "exp_dup_sentinel"
+            dup_dir.mkdir()
+            (dup_dir / "matrix.bin").write_bytes(base_matrix)
+            dup_meta = copy.deepcopy(base_meta)
+            dup_meta["duplicates"] = [[0, sentinel]]
+            (dup_dir / "dataset.json").write_text(json.dumps(dup_meta), encoding="utf-8")
+
+            with self.assertRaises(CMP.Refuse) as ctx_exp_dup:
+                CMP.ExportDataset(dup_dir)
+            self.assertNotIn(sentinel, str(ctx_exp_dup.exception))
+
+            out_dup = td_path / "out_dup_sentinel.json"
+            done_dup = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(script),
+                    "run",
+                    "--export",
+                    str(dup_dir),
+                    "--scheme",
+                    "lineage",
+                    "--seed",
+                    "42",
+                    "--out",
+                    str(out_dup),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(done_dup.returncode, 1)
+            self.assertEqual(done_dup.stdout, "")
+            self.assertNotIn("Traceback", done_dup.stderr)
+            self.assertNotIn(sentinel, done_dup.stderr)
+            self.assertNotIn(sentinel, done_dup.stdout)
+            self.assertIn("group 0 of 1", done_dup.stderr)
+            self.assertIn("entry 1 of 2", done_dup.stderr)
+            self.assertEqual(len(done_dup.stderr.strip().splitlines()), 1)
+            self.assertFalse(out_dup.exists())
+
+            # Foundation manifest with invalid checked_at_utc sentinel run via compare.py CLI omits sentinel.
+            bad_fdoc = copy.deepcopy(fx["foundation_doc"])
+            bad_fdoc["exposure_audit"]["audit_evidence"]["checked_at_utc"] = sentinel
+            bad_fpath = td_path / "found_ts_sentinel.json"
+            bad_fpath.write_text(json.dumps(bad_fdoc), encoding="utf-8")
+            done_f = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    str(script),
+                    "run",
+                    "--export",
+                    str(fx["export_dir"]),
+                    "--scheme",
+                    "lineage",
+                    "--seed",
+                    "42",
+                    "--foundation",
+                    str(bad_fpath),
+                    "--out",
+                    str(td_path / "out_found_ts_sentinel.json"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(done_f.returncode, 1)
+            self.assertEqual(done_f.stdout, "")
+            self.assertNotIn("Traceback", done_f.stderr)
+            self.assertNotIn(sentinel, done_f.stderr)
+            self.assertNotIn(sentinel, done_f.stdout)
+            self.assertEqual(len(done_f.stderr.strip().splitlines()), 1)
+
+            # Other export/fold refusal paths omit raw file values.
+            rev_dir = td_path / "exp_rev_sentinel"
+            rev_dir.mkdir()
+            (rev_dir / "matrix.bin").write_bytes(base_matrix)
+            rev_meta = copy.deepcopy(base_meta)
+            rev_meta["evaluation_revision"] = sentinel
+            (rev_dir / "dataset.json").write_text(json.dumps(rev_meta), encoding="utf-8")
+            with self.assertRaises(CMP.Refuse) as ctx_rev:
+                CMP.ExportDataset(rev_dir)
+            self.assertNotIn(sentinel, str(ctx_rev.exception))
+
+            unavail_dir = td_path / "exp_unavail_sentinel"
+            unavail_dir.mkdir()
+            (unavail_dir / "matrix.bin").write_bytes(base_matrix)
+            unavail_meta = copy.deepcopy(base_meta)
+            unavail_meta["splits"][0]["plan"]["unavailable_reason"] = sentinel
+            unavail_meta["splits"][0]["plan"]["sha256"] = CMP.canonical_plan_sha256(unavail_meta["splits"][0]["plan"])
+            (unavail_dir / "dataset.json").write_text(json.dumps(unavail_meta), encoding="utf-8")
+            unavail_exp = CMP.ExportDataset(unavail_dir)
+            with self.assertRaises(CMP.Refuse) as ctx_unavail:
+                CMP.load_folds(unavail_exp, "lineage", 42)
+            self.assertNotIn(sentinel, str(ctx_unavail.exception))
+
+            bad_fold = copy.deepcopy(fx["fold_doc"])
+            bad_fold["scheme"] = sentinel
+            bad_fold_path = td_path / "fold_scheme_sentinel.json"
+            bad_fold_path.write_text(json.dumps(bad_fold), encoding="utf-8")
+            clean_export = CMP.ExportDataset(fx["export_dir"])
+            with self.assertRaises(CMP.Refuse) as ctx_ff:
+                CMP.load_folds(clean_export, "study-whole", 42, fold_file=bad_fold_path)
+            self.assertNotIn(sentinel, str(ctx_ff.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

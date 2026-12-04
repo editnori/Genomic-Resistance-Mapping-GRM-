@@ -419,6 +419,7 @@ class DocsAndHygieneTests(unittest.TestCase):
             "datetime",
             "hashlib",
             "importlib",
+            "io",
             "json",
             "math",
             "numpy",

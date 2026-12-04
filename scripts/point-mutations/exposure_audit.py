@@ -156,8 +156,8 @@ def _parse_utc_timestamp(raw: str) -> datetime:
         parsed = datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     except ValueError as exc:
         raise AuditError(
-            f"audit_evidence.checked_at_utc must be a valid ISO-8601 UTC timestamp "
-            f"(YYYY-MM-DDTHH:MM:SSZ) or 'unverified': {exc}"
+            "audit_evidence.checked_at_utc must be a valid ISO-8601 UTC timestamp "
+            "(YYYY-MM-DDTHH:MM:SSZ) or 'unverified'"
         ) from exc
     canonical = (
         f"{parsed.year:04d}-{parsed.month:02d}-{parsed.day:02d}"
@@ -174,7 +174,7 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, val in pairs:
         if key in out:
-            raise AuditError(f"exposure audit JSON contains duplicate key: {key!r}")
+            raise AuditError("JSON object contains a duplicate key")
         out[key] = val
     return out
 
@@ -199,15 +199,15 @@ def derive_claim_ceiling(
     """Derive the maximum permissible interpretive claim and capping reasons."""
     _need(
         isinstance(sequence_overlap_status, str) and sequence_overlap_status in SEQUENCE_OVERLAP_STATUSES,
-        f"invalid sequence_overlap_status: {sequence_overlap_status!r}",
+        f"invalid sequence_overlap_status; allowed: {sorted(SEQUENCE_OVERLAP_STATUSES)}",
     )
     _need(
         isinstance(phenotype_annotation_status, str) and phenotype_annotation_status in PHENOTYPE_ANNOTATION_STATUSES,
-        f"invalid phenotype_annotation_status: {phenotype_annotation_status!r}",
+        f"invalid phenotype_annotation_status; allowed: {sorted(PHENOTYPE_ANNOTATION_STATUSES)}",
     )
     _need(
         isinstance(eval_tuning_status, str) and eval_tuning_status in EVAL_TUNING_STATUSES,
-        f"invalid eval_tuning_status: {eval_tuning_status!r}",
+        f"invalid eval_tuning_status; allowed: {sorted(EVAL_TUNING_STATUSES)}",
     )
 
     reasons: list[str] = []
@@ -260,15 +260,15 @@ def validate_exposure_audit(
     missing = sorted(REQUIRED_TOP_KEYS - keys)
     extra = sorted(keys - ALLOWED_TOP_KEYS)
     _need(not missing, f"exposure audit missing required keys: {missing}")
-    _need(not extra, f"exposure audit contains unlisted keys: {extra}")
+    _need(not extra, f"exposure audit contains unlisted keys ({len(extra)})")
 
-    _need(record["format"] == FORMAT, f"exposure audit format must be {FORMAT!r}, got {record['format']!r}")
+    _need(record["format"] == FORMAT, f"exposure audit format must be {FORMAT!r}")
 
     raw_family = _require_nonempty_str(record["model_family"], "model_family", max_len=64)
     _check_excluded_family_mention(raw_family, "model_family")
     _need(
         raw_family in ALLOWED_MODEL_FAMILIES,
-        f"unsupported model_family {raw_family!r}; allowed: {sorted(ALLOWED_MODEL_FAMILIES)}",
+        f"unsupported model_family; allowed: {sorted(ALLOWED_MODEL_FAMILIES)}",
     )
 
     checkpoint_id = _require_nonempty_str(record["checkpoint_id"], "checkpoint_id", max_len=256)
@@ -283,7 +283,11 @@ def validate_exposure_audit(
     corpus = record["training_corpus"]
     _need(isinstance(corpus, dict), "training_corpus must be a JSON object")
     c_keys = set(corpus.keys())
-    _need(c_keys == REQUIRED_CORPUS_KEYS, f"training_corpus keys must be {sorted(REQUIRED_CORPUS_KEYS)}, got {sorted(c_keys)}")
+    _need(
+        c_keys == REQUIRED_CORPUS_KEYS,
+        f"training_corpus keys must be {sorted(REQUIRED_CORPUS_KEYS)} "
+        f"(missing {len(REQUIRED_CORPUS_KEYS - c_keys)}, extra {len(c_keys - REQUIRED_CORPUS_KEYS)})",
+    )
     corpus_name = _require_nonempty_str(corpus["name"], "training_corpus.name")
     _check_excluded_family_mention(corpus_name, "training_corpus.name")
     _check_no_genome_id_shape(corpus_name, "training_corpus.name")
@@ -300,23 +304,33 @@ def validate_exposure_audit(
     norm_scope = _normalize_family_key(tax_scope)
     _need(
         norm_scope not in DISALLOWED_TAXONOMIC_SCOPE_KEYS,
-        f"training_corpus.taxonomic_scope {tax_scope!r} is incompatible with bacterial genomes",
+        "training_corpus.taxonomic_scope is incompatible with bacterial genomes",
     )
 
     seq_status = record["sequence_overlap_status"]
     pheno_status = record["phenotype_annotation_status"]
     tune_status = record["eval_tuning_status"]
-    _need(isinstance(seq_status, str) and seq_status in SEQUENCE_OVERLAP_STATUSES,
-          f"invalid sequence_overlap_status: {seq_status!r}")
-    _need(isinstance(pheno_status, str) and pheno_status in PHENOTYPE_ANNOTATION_STATUSES,
-          f"invalid phenotype_annotation_status: {pheno_status!r}")
-    _need(isinstance(tune_status, str) and tune_status in EVAL_TUNING_STATUSES,
-          f"invalid eval_tuning_status: {tune_status!r}")
+    _need(
+        isinstance(seq_status, str) and seq_status in SEQUENCE_OVERLAP_STATUSES,
+        f"invalid sequence_overlap_status; allowed: {sorted(SEQUENCE_OVERLAP_STATUSES)}",
+    )
+    _need(
+        isinstance(pheno_status, str) and pheno_status in PHENOTYPE_ANNOTATION_STATUSES,
+        f"invalid phenotype_annotation_status; allowed: {sorted(PHENOTYPE_ANNOTATION_STATUSES)}",
+    )
+    _need(
+        isinstance(tune_status, str) and tune_status in EVAL_TUNING_STATUSES,
+        f"invalid eval_tuning_status; allowed: {sorted(EVAL_TUNING_STATUSES)}",
+    )
 
     evidence = record["audit_evidence"]
     _need(isinstance(evidence, dict), "audit_evidence must be a JSON object")
     e_keys = set(evidence.keys())
-    _need(e_keys == REQUIRED_EVIDENCE_KEYS, f"audit_evidence keys must be {sorted(REQUIRED_EVIDENCE_KEYS)}, got {sorted(e_keys)}")
+    _need(
+        e_keys == REQUIRED_EVIDENCE_KEYS,
+        f"audit_evidence keys must be {sorted(REQUIRED_EVIDENCE_KEYS)} "
+        f"(missing {len(REQUIRED_EVIDENCE_KEYS - e_keys)}, extra {len(e_keys - REQUIRED_EVIDENCE_KEYS)})",
+    )
     ev_method = _require_nonempty_str(evidence["method"], "audit_evidence.method", max_len=256)
     _check_no_genome_id_shape(ev_method, "audit_evidence.method")
     ev_checked = evidence["checked_at_utc"]
@@ -333,7 +347,7 @@ def validate_exposure_audit(
         parsed_ts = _parse_utc_timestamp(ev_checked)
         _need(
             parsed_ts <= ref_now,
-            f"audit_evidence.checked_at_utc {ev_checked!r} is after the run clock",
+            "audit_evidence.checked_at_utc is after the run clock",
         )
     ev_notes = evidence["notes"]
     _need(isinstance(ev_notes, str) and len(ev_notes) <= 1024, "audit_evidence.notes must be a string (<= 1024 chars)")
@@ -345,7 +359,7 @@ def validate_exposure_audit(
         claimed = record["claimed_ceiling"]
         _need(
             isinstance(claimed, str) and claimed in CLAIM_CEILING_RANK,
-            f"invalid claimed_ceiling: {claimed!r}",
+            f"invalid claimed_ceiling; allowed: {list(CLAIM_CEILING_ORDER)}",
         )
         _need(
             CLAIM_CEILING_RANK[claimed] <= CLAIM_CEILING_RANK[derived],
@@ -402,7 +416,7 @@ def min_claim_ceiling(ceilings: list[str]) -> str:
     """Return the strictest (lowest-rank) claim ceiling across combined arms."""
     _need(bool(ceilings), "ceilings must be non-empty")
     for c in ceilings:
-        _need(isinstance(c, str) and c in CLAIM_CEILING_RANK, f"unknown claim ceiling: {c!r}")
+        _need(isinstance(c, str) and c in CLAIM_CEILING_RANK, "unknown claim ceiling")
     return min(ceilings, key=lambda c: CLAIM_CEILING_RANK[c])
 
 
@@ -416,8 +430,10 @@ def load_and_validate(
     try:
         text = p.read_text(encoding="utf-8")
         raw = loads_json_strict(text)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise AuditError(f"cannot read exposure audit {p}: {exc}") from exc
+    except AuditError:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        raise AuditError(f"cannot read exposure audit {p}: {type(exc).__name__}") from exc
     return validate_exposure_audit(raw, now_utc=now_utc)
 
 
@@ -432,6 +448,9 @@ def main(argv: list[str] | None = None) -> int:
     except AuditError as exc:
         msg = " ".join(str(exc).splitlines())
         print(f"exposure_audit.py: refused: {msg}", file=sys.stderr)
+        return 1
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+        print(f"exposure_audit.py: refused: input/output error ({type(exc).__name__})", file=sys.stderr)
         return 1
     print(json.dumps(validated, sort_keys=True, indent=2))
     return 0

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import io
 import json
 import sys
 from pathlib import Path
@@ -172,7 +173,10 @@ class ProteinVariantEncoder:
         include_synonymous: bool = False,
         include_unseen_side_feature: bool = True,
     ) -> None:
-        _need(vocabulary_mode in ALLOWED_VOCAB_MODES, f"invalid vocabulary_mode: {vocabulary_mode!r}")
+        _need(
+            vocabulary_mode in ALLOWED_VOCAB_MODES,
+            f"invalid vocabulary_mode; allowed: {sorted(ALLOWED_VOCAB_MODES)}",
+        )
         _need(_is_strict_int(min_support) and min_support >= 1, "min_support must be an integer >= 1")
         _need(_is_strict_int(max_support_margin) and max_support_margin >= 0, "max_support_margin must be an integer >= 0")
         if target_genes is not None:
@@ -344,7 +348,8 @@ class BurdenEncoder:
             _need(isinstance(reg, dict), f"region spec {r_idx_in} of {len(raw_regions)} must be a dict")
             _need(
                 set(reg.keys()) == {"gene", "region", "start", "end"},
-                f"region spec {r_idx_in} of {len(raw_regions)} must have keys gene, region, start, end; got {sorted(reg.keys())}",
+                f"region spec {r_idx_in} of {len(raw_regions)} must have keys gene, region, start, end "
+                f"(got {len(reg)} keys)",
             )
             gene = reg["gene"]
             rname = reg["region"]
@@ -412,7 +417,7 @@ class BurdenEncoder:
                 _need(
                     kind is not None and kind in KIND_TO_BURDEN,
                     f"BurdenEncoder requires known variant kind at isolate {row_i} of {n}, "
-                    f"entry {entry_i} of {len(iso)} (got {kind!r})",
+                    f"entry {entry_i} of {len(iso)}",
                 )
                 bucket = KIND_TO_BURDEN[kind]
                 ci = cons_idx[bucket]
@@ -477,8 +482,10 @@ def load_foundation_manifest(
         try:
             text = mpath.read_text(encoding="utf-8")
             manifest = EA.loads_json_strict(text)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise FeatureError(f"cannot read foundation manifest {mpath}: {exc}") from exc
+        except AuditError:
+            raise
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+            raise FeatureError(f"cannot read foundation manifest {mpath}: {type(exc).__name__}") from exc
         root = mpath.parent if base_dir is None else Path(base_dir)
     else:
         manifest = manifest_or_path
@@ -487,7 +494,7 @@ def load_foundation_manifest(
     _need(isinstance(manifest, dict), "foundation manifest must be a JSON object")
     _need(
         manifest.get("format") == FOUNDATION_MANIFEST_FORMAT,
-        f"foundation manifest format must be {FOUNDATION_MANIFEST_FORMAT!r}, got {manifest.get('format')!r}",
+        f"foundation manifest format must be {FOUNDATION_MANIFEST_FORMAT!r}",
     )
     if "exposure_audit" not in manifest or manifest["exposure_audit"] is None:
         raise AuditError("foundation manifest is missing required 'exposure_audit' record")
@@ -496,7 +503,7 @@ def load_foundation_manifest(
     rep_kind = manifest.get("representation_kind")
     _need(
         isinstance(rep_kind, str) and rep_kind in ALLOWED_FOUNDATION_KINDS,
-        f"invalid representation_kind: {rep_kind!r}",
+        f"invalid representation_kind; allowed: {sorted(ALLOWED_FOUNDATION_KINDS)}",
     )
     dataset = manifest.get("dataset")
     _need(isinstance(dataset, str) and bool(dataset.strip()), "foundation manifest requires non-empty 'dataset'")
@@ -539,7 +546,7 @@ def load_foundation_manifest(
         npy_rel = manifest["values_npy"]
         _need(isinstance(npy_rel, str) and bool(npy_rel.strip()), "values_npy must be a non-empty relative path")
         npy_path = (root / npy_rel).resolve()
-        _need(npy_path.is_file(), f"values_npy file does not exist: {npy_path}")
+        _need(npy_path.is_file(), "values_npy file does not exist")
         expected_sha = manifest.get("values_sha256")
         _need(
             isinstance(expected_sha, str) and bool(EA.SHA256_RE.fullmatch(expected_sha)),
@@ -548,18 +555,19 @@ def load_foundation_manifest(
         try:
             npy_bytes = npy_path.read_bytes()
         except OSError as exc:
-            raise FeatureError(f"cannot read values_npy {npy_path}: {exc}") from exc
+            raise FeatureError(f"cannot read values_npy ({type(exc).__name__})") from exc
         actual_sha = hashlib.sha256(npy_bytes).hexdigest()
         _need(actual_sha == expected_sha, f"values_npy sha256 mismatch: expected {expected_sha}, got {actual_sha}")
-        _need(npy_bytes.startswith(b"\x93NUMPY"), f"values_npy {npy_path} is not a valid .npy file")
+        _need(npy_bytes.startswith(b"\x93NUMPY"), "values_npy is not a valid .npy file")
         try:
-            loaded = np.load(npy_path, allow_pickle=False)
-        except (OSError, ValueError, EOFError) as exc:
-            raise FeatureError(f"cannot load values_npy {npy_path}: {exc}") from exc
+            with io.BytesIO(npy_bytes) as npy_buf:
+                loaded = np.load(npy_buf, allow_pickle=False)
+        except (OSError, ValueError, EOFError, RecursionError) as exc:
+            raise FeatureError(f"cannot load values_npy ({type(exc).__name__})") from exc
         _need(isinstance(loaded, np.ndarray), "values_npy must contain a single 2D numeric NumPy array")
         _need(
             np.issubdtype(loaded.dtype, np.floating) or np.issubdtype(loaded.dtype, np.integer),
-            f"values_npy dtype must be numeric, got {loaded.dtype}",
+            "values_npy dtype must be numeric",
         )
         _need(loaded.ndim == 2 and loaded.shape == (len(samples), len(feature_names)),
               f"values_npy shape {loaded.shape} != {(len(samples), len(feature_names))}")
@@ -586,7 +594,7 @@ def align_samples_to_order(
     """Align manifest rows to `target_samples`, requiring exact 1-to-1 sample set match."""
     _need(
         manifest_meta["dataset"] == expected_dataset,
-        f"foundation manifest dataset {manifest_meta['dataset']!r} != {expected_dataset!r}",
+        "foundation manifest dataset differs from expected dataset",
     )
     src_samples = manifest_meta["samples"]
     _need(len(target_samples) == len(set(target_samples)), "target_samples contains duplicates")

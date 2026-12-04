@@ -484,6 +484,109 @@ class ExposureAuditTests(unittest.TestCase):
         with self.assertRaises(EA.AuditError):
             EA.min_claim_ceiling([["unhashable"]])
 
+    def test_json_int_digit_limit_and_deep_nesting_refused_in_loader_and_cli(self):
+        script = SCRIPTS_DIR / "exposure_audit.py"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            huge_int = td_path / "huge_int.json"
+            huge_int.write_text("9" * 5000, encoding="utf-8")
+            huge_int_obj = td_path / "huge_int_obj.json"
+            huge_int_obj.write_text('{"n": ' + ("9" * 5000) + "}", encoding="utf-8")
+            deep_brackets = td_path / "deep_brackets.json"
+            deep_brackets.write_text(("[" * 100_000) + ("]" * 100_000), encoding="utf-8")
+
+            cases = (
+                ("huge_int_top", huge_int, "9" * 50),
+                ("huge_int_obj", huge_int_obj, "9" * 50),
+                ("deep_brackets", deep_brackets, "[" * 50),
+            )
+            for label, target_path, forbidden_echo in cases:
+                with self.subTest(case=label):
+                    with self.assertRaises(EA.AuditError) as ctx:
+                        EA.load_and_validate(target_path, now_utc=FIXED_CLOCK)
+                    self.assertNotIn(forbidden_echo, str(ctx.exception))
+
+                    done = subprocess.run(
+                        [sys.executable, "-I", "-B", str(script), "validate", str(target_path)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(done.returncode, 1)
+                    self.assertEqual(done.stdout, "")
+                    self.assertNotIn("Traceback", done.stderr)
+                    self.assertNotIn("Traceback", done.stdout)
+                    self.assertNotIn(forbidden_echo, done.stderr)
+                    self.assertNotIn(forbidden_echo, done.stdout)
+                    self.assertTrue(
+                        done.stderr.startswith("exposure_audit.py: refused: "),
+                        f"unexpected stderr for {label}: {done.stderr!r}",
+                    )
+                    self.assertEqual(len(done.stderr.strip().splitlines()), 1)
+
+    def test_refusal_messages_omit_raw_checked_at_utc_and_other_audit_values(self):
+        script = SCRIPTS_DIR / "exposure_audit.py"
+        sentinel = "sentinel-unredacted-audit-probe"
+
+        # Invalid checked_at_utc triggers datetime.strptime ValueError; raw value must not appear.
+        bad_ts_rec = sample_exposure_audit(
+            sequence_overlap_status="verified_disjoint",
+            checked_at_utc=sentinel,
+        )
+        with self.assertRaises(EA.AuditError) as ctx_ts:
+            EA.validate_exposure_audit(bad_ts_rec, now_utc=FIXED_CLOCK)
+        self.assertNotIn(sentinel, str(ctx_ts.exception))
+
+        # Check CLI output on the same invalid checked_at_utc file.
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            bad_ts_path = td_path / "bad_ts_sentinel.json"
+            bad_ts_path.write_text(json.dumps(bad_ts_rec), encoding="utf-8")
+            done = subprocess.run(
+                [sys.executable, "-I", "-B", str(script), "validate", str(bad_ts_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(done.returncode, 1)
+            self.assertEqual(done.stdout, "")
+            self.assertNotIn("Traceback", done.stderr)
+            self.assertNotIn(sentinel, done.stderr)
+            self.assertNotIn(sentinel, done.stdout)
+            self.assertTrue(done.stderr.startswith("exposure_audit.py: refused: "))
+            self.assertEqual(len(done.stderr.strip().splitlines()), 1)
+
+            # Duplicate key JSON must not echo the duplicated raw key name.
+            dup_path = td_path / "dup_sentinel.json"
+            dup_path.write_text(f'{{"{sentinel}": 1, "{sentinel}": 2}}', encoding="utf-8")
+            with self.assertRaisesRegex(EA.AuditError, "duplicate key") as ctx_dup:
+                EA.load_and_validate(dup_path, now_utc=FIXED_CLOCK)
+            self.assertNotIn(sentinel, str(ctx_dup.exception))
+
+        # Other audit fields and extra keys must also omit raw file tokens.
+        mutations = (
+            ("unlisted_top_key", lambda r: r.__setitem__(sentinel, "x")),
+            ("bad_format", lambda r: r.__setitem__("format", sentinel)),
+            ("bad_family", lambda r: r.__setitem__("model_family", sentinel)),
+            ("bad_corpus_key", lambda r: r["training_corpus"].__setitem__(sentinel, "x")),
+            ("bad_seq_status", lambda r: r.__setitem__("sequence_overlap_status", sentinel)),
+            ("bad_pheno_status", lambda r: r.__setitem__("phenotype_annotation_status", sentinel)),
+            ("bad_tune_status", lambda r: r.__setitem__("eval_tuning_status", sentinel)),
+            ("bad_evidence_key", lambda r: r["audit_evidence"].__setitem__(sentinel, "x")),
+            ("bad_claimed", lambda r: r.__setitem__("claimed_ceiling", sentinel)),
+        )
+        for label, mutator in mutations:
+            with self.subTest(field=label):
+                rec = sample_exposure_audit()
+                mutator(rec)
+                with self.assertRaises(EA.AuditError) as ctx_mut:
+                    EA.validate_exposure_audit(rec, now_utc=FIXED_CLOCK)
+                self.assertNotIn(sentinel, str(ctx_mut.exception))
+
+        with self.assertRaises(EA.AuditError) as ctx_ceil:
+            EA.min_claim_ceiling([sentinel])
+        self.assertNotIn(sentinel, str(ctx_ceil.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
