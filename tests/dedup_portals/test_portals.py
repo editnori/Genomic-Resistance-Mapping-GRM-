@@ -474,21 +474,31 @@ class PortalNormalizersTest(unittest.TestCase):
                 self.assertIn(bad_hdr.name, err_lines[0])
                 self.assertIn("row 1", err_lines[0])
 
-                # Case 4: Short row (50 rows -> 50 out, exit 0, exact accounting)
+                # Case 4: Short row (50 rows -> 49 out, 1 refused, naming row number only)
                 short_tsv = tdir / f"{portal}_short.tsv"
                 _write_portal_tsv(short_tsv, portal, 50, seed=300 + idx, short_row_idx=10)
                 out_short = tdir / f"{portal}_short.jsonl"
                 proc = _run_cli(["--portal", portal, "--input", str(short_tsv), "--out", str(out_short)])
                 self.assertEqual(proc.returncode, 0, f"{portal} short: {proc.stderr}")
-                self.assertEqual(len(out_short.read_text(encoding="utf-8").splitlines()), 50)
+                self.assertEqual(len(out_short.read_text(encoding="utf-8").splitlines()), 49)
+                self.assertIn("rows_in=50 rows_out=49 rows_merged=0 rows_refused=1", proc.stderr)
+                refuse_lines = [ln for ln in proc.stderr.splitlines() if ln.startswith("refused:")]
+                self.assertEqual(len(refuse_lines), 1, f"{portal} short refuse line: {proc.stderr}")
+                self.assertIn("row 12", refuse_lines[0])
+                self.assertNotIn(short_tsv.name, refuse_lines[0])
 
-                # Case 5: Long row (50 rows -> 50 out, exit 0, exact accounting)
+                # Case 5: Long row (50 rows -> 49 out, 1 refused, naming row number only)
                 long_tsv = tdir / f"{portal}_long.tsv"
                 _write_portal_tsv(long_tsv, portal, 50, seed=400 + idx, long_row_idx=10)
                 out_long = tdir / f"{portal}_long.jsonl"
                 proc = _run_cli(["--portal", portal, "--input", str(long_tsv), "--out", str(out_long)])
                 self.assertEqual(proc.returncode, 0, f"{portal} long: {proc.stderr}")
-                self.assertEqual(len(out_long.read_text(encoding="utf-8").splitlines()), 50)
+                self.assertEqual(len(out_long.read_text(encoding="utf-8").splitlines()), 49)
+                self.assertIn("rows_in=50 rows_out=49 rows_merged=0 rows_refused=1", proc.stderr)
+                refuse_lines = [ln for ln in proc.stderr.splitlines() if ln.startswith("refused:")]
+                self.assertEqual(len(refuse_lines), 1, f"{portal} long refuse line: {proc.stderr}")
+                self.assertIn("row 12", refuse_lines[0])
+                self.assertNotIn(long_tsv.name, refuse_lines[0])
 
                 # Case 6: Repeated compatible row (51 in -> 50 out, 1 merged, 0 refused)
                 rep_tsv = tdir / f"{portal}_rep.tsv"
@@ -713,6 +723,367 @@ class PortalNormalizersTest(unittest.TestCase):
             portals.normalize_rows("ebi_amr", [{"species": "Escherichia coli"}])
         with self.assertRaises(portals.PortalInputError):
             portals.canonical_portal("not_a_portal")
+
+    def test_repeated_key_biosample_conflict_refused_and_run_or_assembly_merges_all_five_portals(self):
+        # All inputs, genome ids, and accessions in this test are synthetic/made-up.
+        # Covers Finding 3 across all 5 portals: different BioSamples under one key
+        # are refused and counted, while rows differing only in runs or assemblies merge.
+        g = _SynGen(109)
+
+        def make_pair(portal: str, *, diff_bio: bool = False, diff_run: bool = False, diff_asm: bool = False):
+            key = g.syn_id(f"k_{portal}")
+            bio1 = g.acc("SAMEA")
+            bio2 = g.acc("SAMEA") if diff_bio else bio1
+            ers1 = g.acc("ERS")
+            err1 = g.acc("ERR")
+            err2 = g.acc("ERR") if diff_run else err1
+            gca1 = g.asm("GCA", 1)
+            gca2 = g.asm("GCA", 2) if diff_asm else gca1
+
+            if portal == "ebi_amr":
+                return [
+                    {
+                        "genome_id": key,
+                        "BioSample_ID": bio1,
+                        "secondary_sample_accession": ers1,
+                        "run_accession": err1,
+                        "assembly_accession": gca1,
+                        "species": "Escherichia coli",
+                    },
+                    {
+                        "genome_id": key,
+                        "BioSample_ID": bio2,
+                        "secondary_sample_accession": ers1,
+                        "run_accession": err2,
+                        "assembly_accession": gca2,
+                        "species": "Escherichia coli",
+                    },
+                ], (err1, err2), (gca1, gca2)
+            if portal == "cryptic":
+                return [
+                    {
+                        "UNIQUEID": key,
+                        "BIOSAMPLE": bio1,
+                        "ENA_SAMPLE": ers1,
+                        "ENA_RUN": err1,
+                        "assembly_accession": gca1,
+                    },
+                    {
+                        "UNIQUEID": key,
+                        "BIOSAMPLE": bio2,
+                        "ENA_SAMPLE": ers1,
+                        "ENA_RUN": err2,
+                        "assembly_accession": gca2,
+                    },
+                ], (err1, err2), (gca1, gca2)
+            if portal == "ncbi_pd":
+                return [
+                    {
+                        "target_acc": key,
+                        "biosample_acc": bio1,
+                        "sra_sample": ers1,
+                        "Run": err1,
+                        "asm_acc": gca1,
+                        "scientific_name": "Salmonella enterica",
+                    },
+                    {
+                        "target_acc": key,
+                        "biosample_acc": bio2,
+                        "sra_sample": ers1,
+                        "Run": err2,
+                        "asm_acc": gca2,
+                        "scientific_name": "Salmonella enterica",
+                    },
+                ], (err1, err2), (gca1, gca2)
+            if portal == "enterobase":
+                return [
+                    {
+                        "Uberstrain": key,
+                        "Sample ID": bio1,
+                        "Secondary Sample Accession": ers1,
+                        "Accession": err1,
+                        "Assembly Accession": gca1,
+                        "Species": "Escherichia coli",
+                    },
+                    {
+                        "Uberstrain": key,
+                        "Sample ID": bio2,
+                        "Secondary Sample Accession": ers1,
+                        "Accession": err2,
+                        "Assembly Accession": gca2,
+                        "Species": "Escherichia coli",
+                    },
+                ], (err1, err2), (gca1, gca2)
+            if portal == "pubmlst":
+                pid = str(g.rng.randrange(100, 9999)) if hasattr(g, "rng") else str(g.num12() % 9000 + 100)
+                return [
+                    {
+                        "id": pid,
+                        "database": "syn_db",
+                        "biosample_accession": bio1,
+                        "ena_sample": ers1,
+                        "ena_run_accession": err1,
+                        "assembly_accession": gca1,
+                        "species": "Neisseria gonorrhoeae",
+                    },
+                    {
+                        "id": pid,
+                        "database": "syn_db",
+                        "biosample_accession": bio2,
+                        "ena_sample": ers1,
+                        "ena_run_accession": err2,
+                        "assembly_accession": gca2,
+                        "species": "Neisseria gonorrhoeae",
+                    },
+                ], (err1, err2), (gca1, gca2)
+            raise ValueError(portal)
+
+        for portal in ("ebi_amr", "cryptic", "ncbi_pd", "enterobase", "pubmlst"):
+            # Different BioSample -> both rows refused and counted.
+            rows_conflict, _, _ = make_pair(portal, diff_bio=True)
+            recs, syns, stats = portals.normalize_rows_with_stats(portal, rows_conflict)
+            self.assertEqual(recs, [], f"{portal}: biosample conflict must emit 0 records")
+            self.assertEqual(syns, [], f"{portal}: biosample conflict must emit 0 synonyms")
+            self.assertEqual(stats["rows_in"], 2, portal)
+            self.assertEqual(stats["rows_out"], 0, portal)
+            self.assertEqual(stats["rows_merged"], 0, portal)
+            self.assertEqual(stats["rows_refused"], 2, portal)
+            self.assertEqual(stats["conflicting_keys_refused"], 1, portal)
+
+            # Same BioSample, different runs -> merged cleanly.
+            rows_run, (err1, err2), _ = make_pair(portal, diff_run=True)
+            recs_r, _, stats_r = portals.normalize_rows_with_stats(portal, rows_run)
+            self.assertEqual(len(recs_r), 1, portal)
+            self.assertEqual(stats_r["rows_in"], 2, portal)
+            self.assertEqual(stats_r["rows_out"], 1, portal)
+            self.assertEqual(stats_r["rows_merged"], 1, portal)
+            self.assertEqual(stats_r["rows_refused"], 0, portal)
+            self.assertEqual(recs_r[0]["sra_accession"], ";".join(sorted([err1, err2])), portal)
+
+            # Same BioSample, different assemblies -> merged cleanly.
+            rows_asm, _, (gca1, gca2) = make_pair(portal, diff_asm=True)
+            recs_a, _, stats_a = portals.normalize_rows_with_stats(portal, rows_asm)
+            self.assertEqual(len(recs_a), 1, portal)
+            self.assertEqual(stats_a["rows_in"], 2, portal)
+            self.assertEqual(stats_a["rows_out"], 1, portal)
+            self.assertEqual(stats_a["rows_merged"], 1, portal)
+            self.assertEqual(stats_a["rows_refused"], 0, portal)
+            self.assertEqual(recs_a[0]["assembly_accession"], ";".join(sorted([gca1, gca2])), portal)
+
+    def test_wrong_field_count_csv_and_extra_none_key_refused(self):
+        # All inputs, genome ids, and accessions in this test are synthetic/made-up.
+        # Covers Finding 5 on CSV files and direct rows carrying None extra-column key.
+        g = _SynGen(110)
+        b1, b2, b3 = g.acc("SAMEA"), g.acc("SAMEA"), g.acc("SAMEA")
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = pathlib.Path(tmp)
+            csv_path = tdir / "ebi_mixed_width.csv"
+            csv_path.write_text(
+                f"BioSample_ID,species,strain\n"
+                f"{b1},Escherichia coli\n"
+                f"{b2},Escherichia coli,SYN-OK\n"
+                f"{b3},Escherichia coli,SYN-LONG,extra_val\n",
+                encoding="utf-8",
+            )
+            out_path = tdir / "out.jsonl"
+            proc = _run_cli(["--portal", "ebi_amr", "--input", str(csv_path), "--out", str(out_path)])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            recs = [json.loads(ln) for ln in out_path.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(recs), 1)
+            self.assertEqual(recs[0]["genome_id"], b2)
+            self.assertIn("rows_in=3 rows_out=1 rows_merged=0 rows_refused=2", proc.stderr)
+            refuse_lines = [ln for ln in proc.stderr.splitlines() if ln.startswith("refused:")]
+            self.assertEqual(len(refuse_lines), 2, proc.stderr)
+            self.assertIn("row 2", refuse_lines[0])
+            self.assertIn("row 4", refuse_lines[1])
+            for ln in refuse_lines:
+                self.assertNotIn(csv_path.name, ln)
+                self.assertNotIn(b1, ln)
+                self.assertNotIn(b3, ln)
+
+        # Direct call carrying None key (as csv.DictReader used to produce) is also refused.
+        recs2, _, stats2 = portals.normalize_rows_with_stats(
+            "ebi_amr",
+            [
+                {"BioSample_ID": b1, "species": "Escherichia coli", None: ["extra"]},
+                {"BioSample_ID": b2, "species": "Escherichia coli"},
+            ],
+        )
+        self.assertEqual(len(recs2), 1)
+        self.assertEqual(recs2[0]["genome_id"], b2)
+        self.assertEqual(stats2["rows_refused"], 1)
+        self.assertEqual(stats2["refused_reasons"].get("wrong_field_count"), 1)
+
+    def test_surviving_portal_faults_q01_through_q16_are_all_caught(self):
+        # All inputs, genome ids, and accessions in this test are synthetic/made-up.
+        # Explicitly kills all 9 surviving reviewer portal faults:
+        # Q01, Q02, Q04, Q07, Q10, Q11, Q14, Q15, Q16.
+        g = _SynGen(111)
+
+        # Q01 (portals.py:243): hyphenated placeholder treated as placeholder, not value.
+        self.assertIsNone(portals._clean_text("not-available"))
+        self.assertIsNone(portals._clean_text("not-collected"))
+        self.assertIsNone(portals._clean_text("no-data"))
+        b_q01 = g.acc("SAMEA")
+        recs_q01, _ = portals.normalize_rows(
+            "ebi_amr",
+            [{"BioSample_ID": b_q01, "species": "Escherichia coli", "strain": "not-available"}],
+        )
+        self.assertEqual(len(recs_q01), 1)
+        self.assertNotIn("strain", recs_q01[0])
+
+        # Q02 (portals.py:315): punctuation-only --pubmlst-db falls back to "default".
+        self.assertEqual(portals._slugify_db("---!!!"), "default")
+
+        # Q14 (portals.py:1149): normalize_rows_with_stats preserves database argument.
+        recs_q14, _, stats_q14 = portals.normalize_rows_with_stats(
+            "pubmlst",
+            [{"id": "77", "species": "Neisseria gonorrhoeae"}],
+            database="syn_custom_db",
+        )
+        self.assertEqual(stats_q14["rows_out"], 1)
+        self.assertEqual(recs_q14[0]["genome_id"], "pubmlst:syn_custom_db:77")
+
+        # Q10 (portals.py:990): key seen 3 times with a conflict drops ALL 3 rows (never keeps 3rd).
+        k_q10 = g.syn_id("q10")
+        b_q10 = g.acc("SAMEA")
+        recs_q10, _, stats_q10 = portals.normalize_rows_with_stats(
+            "ebi_amr",
+            [
+                {"genome_id": k_q10, "BioSample_ID": b_q10, "species": "Escherichia coli"},
+                {"genome_id": k_q10, "BioSample_ID": b_q10, "species": "Klebsiella pneumoniae"},
+                {"genome_id": k_q10, "BioSample_ID": b_q10, "species": "Escherichia coli"},
+            ],
+        )
+        self.assertEqual(recs_q10, [])
+        self.assertEqual(stats_q10["rows_in"], 3)
+        self.assertEqual(stats_q10["rows_out"], 0)
+        self.assertEqual(stats_q10["rows_merged"], 0)
+        self.assertEqual(stats_q10["rows_refused"], 3)
+        self.assertEqual(stats_q10["conflicting_keys_refused"], 1)
+
+        # Q11 (portals.py:1019): repeated key with different fasta_path is refused.
+        k_q11 = g.syn_id("q11")
+        b_q11 = g.acc("SAMEA")
+        recs_q11, _, stats_q11 = portals.normalize_rows_with_stats(
+            "ebi_amr",
+            [
+                {"genome_id": k_q11, "BioSample_ID": b_q11, "species": "Escherichia coli", "fasta_path": "a.fna"},
+                {"genome_id": k_q11, "BioSample_ID": b_q11, "species": "Escherichia coli", "fasta_path": "b.fna"},
+            ],
+        )
+        self.assertEqual(recs_q11, [])
+        self.assertEqual(stats_q11["rows_in"], 2)
+        self.assertEqual(stats_q11["rows_out"], 0)
+        self.assertEqual(stats_q11["rows_refused"], 2)
+        self.assertEqual(stats_q11["conflicting_keys_refused"], 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = pathlib.Path(tmp)
+
+            # Q02 CLI: --pubmlst-db of punctuation alone falls back to "default".
+            pm_punct = tdir / "pm_punct.tsv"
+            _write_portal_tsv(pm_punct, "pubmlst", 3, seed=901)
+            out_punct = tdir / "pm_punct.jsonl"
+            proc = _run_cli([
+                "--portal", "pubmlst",
+                "--pubmlst-db=---!!!",
+                "--input", str(pm_punct),
+                "--out", str(out_punct),
+            ])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            punct_recs = [json.loads(ln) for ln in out_punct.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(punct_recs), 3)
+            self.assertTrue(all(r["genome_id"].startswith("pubmlst:default:") for r in punct_recs))
+
+            # Q04 (portals.py:369): UTF-8 BOM at start of file stripped cleanly in ALL 5 portals!
+            # Q07 (portals.py:453): TSV field STARTING with '"' parses cleanly with quoting disabled in ALL 5 portals!
+            for idx, portal in enumerate(("ebi_amr", "cryptic", "ncbi_pd", "enterobase", "pubmlst")):
+                plain = tdir / f"{portal}_plain.tsv"
+                _write_portal_tsv(plain, portal, 10, seed=910 + idx)
+                bom_path = tdir / f"{portal}_bom.tsv"
+                bom_path.write_bytes(b"\xef\xbb\xbf" + plain.read_bytes())
+                out_plain = tdir / f"{portal}_plain.jsonl"
+                out_bom = tdir / f"{portal}_bom.jsonl"
+                p1 = _run_cli(["--portal", portal, "--input", str(plain), "--out", str(out_plain)])
+                p2 = _run_cli(["--portal", portal, "--input", str(bom_path), "--out", str(out_bom)])
+                self.assertEqual(p1.returncode, 0, f"{portal} plain: {p1.stderr}")
+                self.assertEqual(p2.returncode, 0, f"{portal} bom: {p2.stderr}")
+                recs_plain = [json.loads(ln) for ln in out_plain.read_text(encoding="utf-8").splitlines()]
+                recs_bom = [json.loads(ln) for ln in out_bom.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(recs_bom), 10, portal)
+                if portal != "pubmlst":
+                    self.assertEqual(recs_bom, recs_plain, f"{portal} BOM output must match plain")
+                else:
+                    self.assertEqual(
+                        [r["genome_id"].rsplit(":", 1)[-1] for r in recs_bom],
+                        [r["genome_id"].rsplit(":", 1)[-1] for r in recs_plain],
+                    )
+
+                # Q07: field STARTING with '"' on row 3 (strain / Name / isolate column).
+                qstart = tdir / f"{portal}_qstart.tsv"
+                lines = plain.read_text(encoding="utf-8").splitlines()
+                hdr = lines[0].split("\t")
+                target_col = next(
+                    i for i, col in enumerate(hdr) if col.lower() in ("strain", "name", "isolate")
+                )
+                row_fields = lines[3].split("\t")
+                row_fields[target_col] = '"SYN-LEAD-QUOTE-3'
+                lines[3] = "\t".join(row_fields)
+                qstart.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                out_qs = tdir / f"{portal}_qstart.jsonl"
+                pq = _run_cli(["--portal", portal, "--input", str(qstart), "--out", str(out_qs)])
+                self.assertEqual(pq.returncode, 0, f"{portal} leading quote: {pq.stderr}")
+                qs_recs = [json.loads(ln) for ln in out_qs.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(qs_recs), 10, f"{portal} leading quote must keep all 10 rows")
+                self.assertTrue(
+                    any(r.get("strain") == '"SYN-LEAD-QUOTE-3' for r in qs_recs),
+                    f"{portal} leading quote must preserve literal leading quote",
+                )
+
+            # Q15 (portals.py:1256): 2 PubMLST files with same stem keep all rows.
+            dir_a = tdir / "alpha"
+            dir_b = tdir / "beta"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            pm_s1 = dir_a / "isolates.tsv"
+            pm_s2 = dir_b / "isolates.tsv"
+            _write_portal_tsv(pm_s1, "pubmlst", 10, seed=920)
+            _write_portal_tsv(pm_s2, "pubmlst", 10, seed=921)
+            out_q15 = tdir / "q15.jsonl"
+            p15 = _run_cli([
+                "--portal", "pubmlst",
+                "--input", str(pm_s1),
+                "--input", str(pm_s2),
+                "--out", str(out_q15),
+            ])
+            self.assertEqual(p15.returncode, 0, p15.stderr)
+            recs_q15 = [json.loads(ln) for ln in out_q15.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(recs_q15), 20)
+            self.assertIn("rows_in=20 rows_out=20 rows_merged=0 rows_refused=0", p15.stderr)
+
+            # Q16 (portals.py:1265): 2 PubMLST files with same stem in folders of SAME name keep all rows.
+            sub_a = tdir / "one" / "shared"
+            sub_b = tdir / "two" / "shared"
+            sub_a.mkdir(parents=True)
+            sub_b.mkdir(parents=True)
+            pm_d1 = sub_a / "isolates.tsv"
+            pm_d2 = sub_b / "isolates.tsv"
+            _write_portal_tsv(pm_d1, "pubmlst", 10, seed=922)
+            _write_portal_tsv(pm_d2, "pubmlst", 10, seed=923)
+            out_q16 = tdir / "q16.jsonl"
+            p16 = _run_cli([
+                "--portal", "pubmlst",
+                "--input", str(pm_d1),
+                "--input", str(pm_d2),
+                "--out", str(out_q16),
+            ])
+            self.assertEqual(p16.returncode, 0, p16.stderr)
+            recs_q16 = [json.loads(ln) for ln in out_q16.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(recs_q16), 20)
+            self.assertIn("rows_in=20 rows_out=20 rows_merged=0 rows_refused=0", p16.stderr)
+            self.assertTrue(any(r["genome_id"].startswith("pubmlst:shared_isolates:") for r in recs_q16))
+            self.assertTrue(any(r["genome_id"].startswith("pubmlst:shared_isolates_2:") for r in recs_q16))
 
 
 if __name__ == "__main__":

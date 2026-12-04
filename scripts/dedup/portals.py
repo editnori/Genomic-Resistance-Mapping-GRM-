@@ -326,8 +326,18 @@ def _default_pubmlst_db_for_path(path: pathlib.Path) -> str:
     return _slugify_db(name)
 
 
+class _WrongFieldCountRow(dict):  # type: ignore[type-arg]
+    """Internal sentinel for a delimited row whose field count differs from the header."""
+
+    def __init__(self, row_no: int, got_fields: int, expected_fields: int) -> None:
+        super().__init__()
+        self.row_no = row_no
+        self.got_fields = got_fields
+        self.expected_fields = expected_fields
+
+
 def _ci_lookup(row: Mapping[str, object]) -> dict[str, object]:
-    return {k.strip().lower(): v for k, v in row.items() if k is not None}
+    return {k.strip().lower(): v for k, v in row.items()}
 
 
 def _first_col(ci_row: Mapping[str, object], names: Iterable[str]) -> str | None:
@@ -450,16 +460,26 @@ def read_table_rows_with_count(
     handle = io.StringIO(text, newline="")
     try:
         if delim == "\t":
-            reader = csv.DictReader(handle, delimiter=delim, quoting=csv.QUOTE_NONE)
+            reader = csv.reader(handle, delimiter=delim, quoting=csv.QUOTE_NONE)
         else:
-            reader = csv.DictReader(handle, delimiter=delim)
-        if reader.fieldnames is None:
+            reader = csv.reader(handle, delimiter=delim)
+        header = next(reader, None)
+        if header is None or not any(c.strip() for c in header):
             if portal is not None:
                 raise PortalInputError(f"{path}: row 1: missing header")
             return [], 0
         if portal is not None:
-            validate_header(portal, reader.fieldnames, path, row_no=1)
-        rows = [dict(row) for row in reader]
+            validate_header(portal, header, path, row_no=1)
+        expected_cols = len(header)
+        rows = []
+        for fields in reader:
+            if not fields:
+                continue
+            row_no = reader.line_num
+            if len(fields) != expected_cols:
+                rows.append(_WrongFieldCountRow(row_no, len(fields), expected_cols))
+            else:
+                rows.append(dict(zip(header, fields)))
     except csv.Error as exc:
         raise PortalInputError(f"{path}: row {reader.line_num}: CSV parse error: {exc}") from None
 
@@ -547,6 +567,8 @@ def _extract_ebi_amr(
         "portal": "ebi_amr",
         "species": species,
         "biosample_accessions": biosamples + [s for s in secondary_samples if s not in biosamples],
+        "_primary_biosamples": biosamples,
+        "_secondary_samples": secondary_samples,
         "assembly_accessions": assemblies,
         "sra_accessions": runs,
         "bioproject_accessions": bioprojects + [s for s in secondary_studies if s not in bioprojects],
@@ -634,6 +656,8 @@ def _extract_cryptic(
         "portal": "cryptic",
         "species": species,
         "biosample_accessions": biosamples + [e for e in ena_samples if e not in biosamples],
+        "_primary_biosamples": biosamples,
+        "_secondary_samples": ena_samples,
         "assembly_accessions": assemblies,
         "sra_accessions": runs,
         "bioproject_accessions": bioprojects + [s for s in ena_studies if s not in bioprojects],
@@ -725,6 +749,8 @@ def _extract_ncbi_pd(
         "portal": "ncbi_pd",
         "species": species,
         "biosample_accessions": biosamples + [s for s in secondary_samples if s not in biosamples],
+        "_primary_biosamples": biosamples,
+        "_secondary_samples": secondary_samples,
         "assembly_accessions": assemblies,
         "sra_accessions": runs,
         "bioproject_accessions": bioprojects + [s for s in secondary_studies if s not in bioprojects],
@@ -806,6 +832,8 @@ def _extract_enterobase(
         "portal": "enterobase",
         "species": species,
         "biosample_accessions": biosamples + [s for s in secondary_samples if s not in biosamples],
+        "_primary_biosamples": biosamples,
+        "_secondary_samples": secondary_samples,
         "assembly_accessions": assemblies,
         "sra_accessions": runs,
         "bioproject_accessions": bioprojects + [s for s in secondary_studies if s not in bioprojects],
@@ -913,6 +941,8 @@ def _extract_pubmlst(
         "portal": "pubmlst",
         "species": species,
         "biosample_accessions": biosamples + [e for e in ena_samples if e not in biosamples],
+        "_primary_biosamples": biosamples,
+        "_secondary_samples": ena_samples,
         "assembly_accessions": assemblies,
         "sra_accessions": runs,
         "bioproject_accessions": bioprojects + [s for s in ena_studies if s not in bioprojects],
@@ -943,6 +973,23 @@ def _scalars_conflict(field: str, a: object, b: object) -> bool:
     return sa != sb
 
 
+def _biosamples_conflict(
+    existing_primary: set[str],
+    rec_primary: set[str],
+    existing_secondary: set[str],
+    rec_secondary: set[str],
+    existing_all: set[str],
+    rec_all: set[str],
+) -> bool:
+    if existing_primary and rec_primary and existing_primary != rec_primary:
+        return True
+    if existing_secondary and rec_secondary and existing_secondary != rec_secondary:
+        return True
+    if existing_all and rec_all and existing_all.isdisjoint(rec_all):
+        return True
+    return False
+
+
 def normalize_row_batches(
     portal: str,
     batches: Iterable[tuple[str, str | None, Iterable[Mapping[str, object]], int | None]],
@@ -950,11 +997,12 @@ def normalize_row_batches(
     """Normalizes one or more portal file batches with exact per-file row accounting.
 
     Each batch tuple is `(source_label, default_db, rows, expected_rows_in)`.
-    Compatible repeated rows for the same `genome_id` are merged and counted in
+    Compatible repeated rows for the same `genome_id` (including rows that
+    differ only in sequencing runs or assemblies) are merged and counted in
     `rows_merged`. Rows for the same `genome_id` with conflicting non-empty
-    scalar metadata (`species`, `strain`, `subject_id`, `fasta_path`) are all
-    refused and counted in `rows_refused` so conflicting metadata is never
-    silently dropped.
+    BioSamples or scalar metadata (`species`, `strain`, `subject_id`,
+    `fasta_path`) are all refused and counted in `rows_refused` so conflicting
+    metadata is never silently dropped.
     """
     portal_name = canonical_portal(portal)
     extract = EXTRACTORS[portal_name]
@@ -962,6 +1010,7 @@ def normalize_row_batches(
     conflicted_keys: set[str] = set()
     per_file: list[dict[str, object]] = []
     refused_reasons: dict[str, int] = {}
+    refused_row_messages: list[str] = []
 
     for file_idx, (source_label, default_db, rows, expected_in) in enumerate(batches):
         fstat: dict[str, object] = {
@@ -975,6 +1024,25 @@ def normalize_row_batches(
         checked_cols = False
         for row_idx, raw_row in enumerate(rows, 1):
             fstat["rows_in"] = int(fstat["rows_in"]) + 1
+            if isinstance(raw_row, _WrongFieldCountRow):
+                fstat["rows_refused"] = int(fstat["rows_refused"]) + 1
+                refused_reasons["wrong_field_count"] = (
+                    refused_reasons.get("wrong_field_count", 0) + 1
+                )
+                refused_row_messages.append(
+                    f"row {raw_row.row_no}: field count {raw_row.got_fields} "
+                    f"does not match header field count {raw_row.expected_fields}"
+                )
+                continue
+            if None in raw_row:
+                fstat["rows_refused"] = int(fstat["rows_refused"]) + 1
+                refused_reasons["wrong_field_count"] = (
+                    refused_reasons.get("wrong_field_count", 0) + 1
+                )
+                refused_row_messages.append(
+                    f"row {row_idx + 1}: unexpected extra fields beyond header"
+                )
+                continue
             ci_row = _ci_lookup(raw_row)
             if not checked_cols:
                 validate_header(portal_name, ci_row.keys(), source_label, row_no=row_idx)
@@ -994,13 +1062,19 @@ def normalize_row_batches(
                 )
                 continue
 
+            rec_primary_bio = set(rec.get("_primary_biosamples", []))  # type: ignore[arg-type]
+            rec_secondary_bio = set(rec.get("_secondary_samples", []))  # type: ignore[arg-type]
+            rec_all_bio = set(rec["biosample_accessions"])  # type: ignore[arg-type]
+
             existing = merged.get(gid)
             if existing is None:
                 merged[gid] = {
                     "genome_id": gid,
                     "portal": portal_name,
                     "species": rec["species"],
-                    "biosample_accessions": set(rec["biosample_accessions"]),
+                    "biosample_accessions": rec_all_bio,
+                    "_primary_biosamples": rec_primary_bio,
+                    "_secondary_samples": rec_secondary_bio,
                     "assembly_accessions": set(rec["assembly_accessions"]),
                     "sra_accessions": set(rec["sra_accessions"]),
                     "bioproject_accessions": set(rec["bioproject_accessions"]),
@@ -1017,6 +1091,13 @@ def normalize_row_batches(
                 has_conflict = any(
                     _scalars_conflict(scalar, existing[scalar], rec[scalar])
                     for scalar in ("species", "strain", "subject_id", "fasta_path")
+                ) or _biosamples_conflict(
+                    existing["_primary_biosamples"],  # type: ignore[arg-type]
+                    rec_primary_bio,
+                    existing["_secondary_samples"],  # type: ignore[arg-type]
+                    rec_secondary_bio,
+                    existing["biosample_accessions"],  # type: ignore[arg-type]
+                    rec_all_bio,
                 )
                 if has_conflict:
                     conflicted_keys.add(gid)
@@ -1038,6 +1119,8 @@ def normalize_row_batches(
                     )
                     del merged[gid]
                 else:
+                    existing["_primary_biosamples"].update(rec_primary_bio)  # type: ignore[union-attr]
+                    existing["_secondary_samples"].update(rec_secondary_bio)  # type: ignore[union-attr]
                     for field in (
                         "biosample_accessions",
                         "assembly_accessions",
@@ -1134,6 +1217,7 @@ def normalize_row_batches(
         "rows_refused": total_refused,
         "conflicting_keys_refused": len(conflicted_keys),
         "refused_reasons": dict(sorted(refused_reasons.items())),
+        "refused_row_messages": refused_row_messages,
         "per_file": per_file,
     }
     return records_out, sorted(synonyms_set), stats
@@ -1300,6 +1384,8 @@ def main(argv: list[str] | None = None) -> int:
             raise PortalInputError(
                 f"{args.out}: wrote {n_rec} JSONL records, expected {stats['rows_out']}"
             )
+        for note in stats["refused_row_messages"]:  # type: ignore[union-attr]
+            print(f"refused: {note}", file=sys.stderr)
         for fstat in stats["per_file"]:  # type: ignore[union-attr]
             print(
                 f"{portal_name} file {fstat['source']}: "

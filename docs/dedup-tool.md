@@ -11,11 +11,11 @@ Every screen summary written by `grm dedup screen` carries two explicit status f
 
 Deduplication cannot prove absolute absence of overlap across all public and private databases. In particular:
 
-- **Unopened sealed records are never queried by default.** Screening checks only the reference indices explicitly passed via `--reference`. Every file path opened from metadata/query rows or derived from `genome_id` must resolve inside an explicitly supplied directory flag (`--fasta-dir`, `--sketches-dir`, `--query-fasta-dir`, or `--query-sketches-dir`); absolute paths, `..` traversal components, path separators in `genome_id`, missing directory flags, and symlinks leaving the named directory are refused before opening.
+- **Unopened sealed records are never queried by default.** Screening checks only the reference indices explicitly passed via `--reference`. Every file path opened from metadata/query rows, derived from `genome_id`, or discovered under `--reference` (`manifest.json` and `records_file`) or `--counted` (`counted.json` and child `<dir>/counted.json`) must resolve inside its explicitly supplied directory flag (`--fasta-dir`, `--sketches-dir`, `--query-fasta-dir`, `--query-sketches-dir`, `--reference`, or `--counted`); absolute paths, `..` traversal components, path separators in `genome_id`, missing directory flags, and symlinks leaving the named directory are refused before opening.
 - **Accession gaps make metadata overlap counts lower bounds.** Reference and query isolates without valid assembly, BioSample, or SRA accessions cannot be linked by accession alone (`ACCESSION_GAP` is counted for both references and queries). Tokens that fail strict per-field prefix and digit-shape checks (bare numbers, short numbers, or cross-field prefixes such as project/study accessions in the run field) are rejected and counted under `malformed_accessions` / `malformed_query_accessions`.
 - **Missing sequences prevent clean certification.** Only a FASTA file or a non-empty `sketch_k21` counts as a sequence fingerprint capable of ruling out near duplicates. Queries carrying only exact digests (`assembly_sha256`, `sha256_k31`, or `fnv64_k31` without a FASTA or non-empty `sketch_k21`) can still be excluded as `EXACT_ASSEMBLY` or `EXACT_KSET` when an exact digest matches, and otherwise go to `UNRESOLVED_OVERLAP` (`missing_sequence_fingerprint`) rather than `certified_clean`.
 - **Study overlap is not isolate identity.** Sharing a BioProject (`SHARED_BIOPROJECT`) or publication (`SHARED_PMID`) is tagged separately and never conflated with isolate duplication.
-- **Close relatedness is not same-specimen identity.** Genomic near-duplicates are separated from close relatives using a sketch error band around both cut-offs. The built-in cut-offs (`0.0005` and `0.001`) are **unvalidated defaults**; sourcing validated species-specific cut-offs on real records requires a separate approved protocol fixed by a ruling first.
+- **Close relatedness is not same-specimen identity.** Genomic near-duplicates are separated from close relatives using a Wilson score sketch error band around both cut-offs. The built-in cut-offs (`0.0005` and `0.001`) and `z = 3.5` are **unvalidated defaults**; sourcing validated species-specific cut-offs on real records requires a separate approved protocol fixed by a ruling first. Under the default `1,000`-hash `k = 21` sketch at `z = 3.5`, a `NEAR_DUP` (`D3_mash_near_dup`) call requires `4` or fewer differing hashes (`0..=4` out of `1,000`), no pair is called `CLOSE_RELATIVE` because the two cut-off bands overlap, `5` to `62` differing hashes go to `UNRESOLVED_OVERLAP`, and `63` or more differing hashes stay clean.
 
 ## In-memory FASTA fingerprinting
 
@@ -81,28 +81,30 @@ Each query record in `decisions.jsonl` reports every matching layer independentl
 2. **Normalized assembly content (`EXACT_ASSEMBLY`):** exact `assembly_sha256` match against a reference record.
 3. **Canonical k-mer-set identity (`EXACT_KSET`):** matches on `sha256_k31` when both query and reference carry it (rejecting any 64-bit FNV collision where `fnv64_k31` agrees but `sha256_k31` differs), or on `fnv64_k31` with `n_kmers` and optional `sketch_k31` consistency when one side came from `counted.json`.
 4. **Genomic Mash distance (`NEAR_DUP`, `CLOSE_RELATIVE`, and `CUTOFF_ERROR_BAND`):**
-   - `SketchIndex` builds an inverted posting index over the lowest `index_hashes` (default 64) values of each reference bottom-`s` sketch and expands its candidate search radius via `search_max_distance(close_relative_threshold, k_sketch, sketch_size, z)` (at `k = 21`, `s = 1000`, `t_close = 0.001`, `z = 3.5`: search radius `0.001557`) so no pair inside either cut-off's error band is pruned before evaluation.
-   - For each candidate pair with `shared` matching hashes out of `seen` union hashes (when subsampled, `seen == sketch_size`), `mash_distance_band` computes the Wilson score confidence interval `[J_lo, J_hi]` at `z = 3.5` (`SKETCH_ERROR_BAND_Z = 3.5`) and maps it monotonically to `[distance_lo, distance_hi]`:
+   - `SketchIndex` builds an inverted posting index over the lowest `index_hashes` (default 64) values of each reference bottom-`s` sketch and expands its candidate search radius via the normal approximation `search_max_distance(close_relative_threshold, k_sketch, sketch_size, z)` (at `k = 21`, `s = 1000`, `t_close = 0.001`, unvalidated default `z = 3.5`: search radius `0.001557`) so no pair inside either cut-off's error band is pruned before evaluation.
+   - For each candidate pair with `shared` matching hashes out of `seen` union hashes (when subsampled, `seen == sketch_size`), `mash_distance_band` computes the Wilson score confidence interval `[J_lo, J_hi]` at the unvalidated default `z = 3.5` (`SKETCH_ERROR_BAND_Z = 3.5`) and maps it monotonically to `[distance_lo, distance_hi]`:
      - Clear near duplicate (`NEAR_DUP` / `D3_mash_near_dup`): `(mash_distance == 0.0 && mash_distance <= near_dup_threshold)` or `distance_hi <= near_dup_threshold`.
      - Near-duplicate cut-off error band (`CUTOFF_ERROR_BAND` -> `UNRESOLVED_OVERLAP`, `near_dup_cutoff_error_band`): `distance_lo <= near_dup_threshold < distance_hi`.
      - Clear close relative (`CLOSE_RELATIVE`): `distance_lo > near_dup_threshold` and `distance_hi <= close_relative_threshold`.
      - Close-relative cut-off error band (`CUTOFF_ERROR_BAND` -> `UNRESOLVED_OVERLAP`, `close_relative_cutoff_error_band`): `distance_lo <= close_relative_threshold < distance_hi`.
      - Clear non-match: `distance_lo > close_relative_threshold`.
+   - Under the default `1,000`-hash `k = 21` sketch with unvalidated default cut-offs (`0.0005` and `0.001`) and unvalidated default `z = 3.5`, a near-duplicate call needs `4` or fewer differing hashes (`0..=4`), no pair is called a close relative, and `5` to `62` differing hashes go to `UNRESOLVED_OVERLAP`.
    - When both sketches hold complete k-mer sets (`seen < sketch_size`), sampling variance is zero and `[distance_lo, distance_hi]` collapses to `[mash_distance, mash_distance]`.
+   - Each query retains at most `MAX_HITS_PER_LAYER = 16` deterministic top hits per layer in `decisions.jsonl` (nearest by Mash distance for distance layers, smallest by `genome_id` for key layers) while recording exact pre-truncation hit counts across every layer under `ref_matches.total_hits`, and writes each finished query decision out to `decisions.jsonl` instead of holding all decisions in RAM.
 5. **Within-batch connected components (`D4_within_batch_dup`):**
-   - Surviving queries are linked via Union-Find across normalized/alias-resolved assembly accessions, BioSample/SRA accessions, exact `assembly_sha256`, exact k-mer digest, and within-batch Mash distance `<= min(near_dup_a, near_dup_b)`.
+   - Surviving queries are linked via Union-Find across normalized/alias-resolved assembly accessions, BioSample/SRA accessions, exact `assembly_sha256`, exact k-mer digest, and within-batch `mash_distance_band` against `t_min = min(near_dup_a, near_dup_b)`: pairs with `distance_hi <= t_min` (or sketch distance `0.0 <= t_min`) link into one component, unlinked pairs inside the band (`distance_lo <= t_min < distance_hi`) send both queries to `UNRESOLVED_OVERLAP` (`within_batch_near_dup_cutoff_error_band`), and pairs with `distance_lo > t_min` stay separate.
    - Each component elects the deterministic smallest `genome_id` under R0 `(taxon, suffix)` / lexicographical order as representative and excludes the remaining members (`components.json`).
 6. **Longitudinal patient grouping (`subject_id`):**
    - Serial isolates sharing a normalized `subject_id` are grouped in `subject_groups.json` and share `split_group_id: "subject:<id>"` so downstream splits keep serial patient samples together without collapsing distinct serial isolates as `D4`.
    - A query sharing `subject_id` with a reference genome is flagged as `UNRESOLVED_OVERLAP` (`shared_subject_with_reference`).
 7. **Unresolved overlap gating (`UNRESOLVED_OVERLAP`):**
-   - Surviving representatives are excluded from `certified_clean` as `UNRESOLVED_OVERLAP` when they lack a non-empty `sketch_k21` (`missing_sequence_fingerprint`), match a reference only on same-species strain (`strain_only_reference_match`), sit inside the Wilson sketch error band of `near_dup_threshold` (`near_dup_cutoff_error_band`) or `close_relative_threshold` (`close_relative_cutoff_error_band`), share a reference `subject_id`, fall in `CLOSE_RELATIVE` with missing query accessions (`missing_accessions_with_close_relative`) or against an unaccessioned reference (`close_relative_to_unaccessioned_reference`), or have missing accessions against a metadata-only reference index.
+   - Surviving representatives are excluded from `certified_clean` as `UNRESOLVED_OVERLAP` when they lack a non-empty `sketch_k21` (`missing_sequence_fingerprint`), match a reference only on same-species strain (`strain_only_reference_match`), sit inside the Wilson sketch error band of `near_dup_threshold` (`near_dup_cutoff_error_band`), `close_relative_threshold` (`close_relative_cutoff_error_band`), or a within-batch near-duplicate cut-off (`within_batch_near_dup_cutoff_error_band`), share a reference `subject_id`, fall in `CLOSE_RELATIVE` with missing query accessions (`missing_accessions_with_close_relative`) or against an unaccessioned reference (`close_relative_to_unaccessioned_reference`), or have missing accessions against a metadata-only reference index.
 8. **Study-overlap tagging (`SHARED_BIOPROJECT`, `SHARED_PMID`):**
    - Tagged independently on each decision (after `--synonym-map` study alias resolution) without excluding distinct isolates or conflating study overlap with isolate identity.
 
-### Measured cut-off error band on synthetic walks (`k = 21`, `s = 1000`, `z = 3.5`)
+### Measured cut-off error band on synthetic walks (`k = 21`, `s = 1000`, unvalidated default `z = 3.5`)
 
-On synthetic substitution walks moving 1 distinct base substitution per step away from a reference copy under the unvalidated default cut-offs (`0.0005` and `0.001`), the Wilson score error band at `z = 3.5` spans `6..37` mismatches (`d` in `[0.000143, 0.000906]`) around `0.0005` and `20..63` mismatches (`d` in `[0.000483, 0.001586]`) around `0.001`, producing `0` miscalls across all 4 walks:
+On synthetic substitution walks moving 1 distinct base substitution per step away from a reference copy under the unvalidated default cut-offs (`0.0005` and `0.001`) and unvalidated default `z = 3.5`, `mash_distance_band` gives exact Wilson score error-band edges of `5` to `36` differing hashes out of `1,000` (`d` in `[0.000119, 0.000881]`) around `0.0005` and `19` to `62` differing hashes out of `1,000` (`d` in `[0.000459, 0.001548]`) around `0.001` (`0` to `4` differing hashes call `D3_mash_near_dup`, `0` pairs call `CLOSE_RELATIVE`, `5` to `62` go to `UNRESOLVED_OVERLAP`, and `63` or more stay clean), producing `0` miscalls across all 4 walks:
 
 | Synthetic walk | Steps | Exact | Near dup (`D3`) | `UNRESOLVED_OVERLAP` (`near_dup` band) | `UNRESOLVED_OVERLAP` (`close_rel` band) | Clean (no call) | True crossings | Miscalls |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -111,7 +113,7 @@ On synthetic substitution walks moving 1 distinct base substitution per step awa
 | 40,000 bp, seed 3 | 80 | 0 | 1 to 9 | 10 to 38 | 39 to 63 | 64 to 80 | 20 and 40 | 0 |
 | 500,000 bp, seed 4 | 800 | 0 | 1 to 21 | 22 to 412 | 413 to 761 | 762 to 800 | 250 and 500 | 0 |
 
-Across 1,000 independent synthetic 40,000 bp pairs per cohort under the unvalidated defaults (`0.0005`, `0.001`):
+Across 1,000 independent synthetic 40,000 bp pairs per cohort under the unvalidated default cut-offs (`0.0005`, `0.001`) and unvalidated default `z = 3.5`:
 
 - 1,000 close relatives (true distance `0.00075`, 30 substitutions): `0` called `D3_mash_near_dup`, `0` certified clean untagged, `1,000` routed to `UNRESOLVED_OVERLAP`.
 - 1,000 near copies at true distance `0.00030` (12 substitutions): `7` called `D3_mash_near_dup`, `993` routed to `UNRESOLVED_OVERLAP`, `0` certified clean.
@@ -130,10 +132,13 @@ Measured in WSL Ubuntu 24.04 on 100,000 synthetic 6,000 bp references and 500 sy
 | `grm dedup index`, 100,000 x 6,000 bp | 8 | 20.86 s | 164,176 KB (160.3 MiB) | 1.64 KB / record | exit 0, bytes identical to 1 thread |
 | `grm dedup screen`, 100,000 refs x 500 queries | 1 | 19.36 s | 2,297,724 KB (2,243.9 MiB) | 22.98 KB / ref record | exit 0 |
 | `grm dedup screen`, 100,000 refs x 500 queries | 8 | 19.89 s | 2,297,356 KB (2,243.5 MiB) | 22.97 KB / ref record | exit 0, 4 of 4 files identical to 1 thread; 0/150 near copies clean, 0/150 close relatives miscalled, 200/200 distant clean |
+| `grm dedup screen`, clonal 10,000 refs x 5,000 queries (10,000 bp, 2 random substitutions per copy, hit cap `K = 16`) | 8 | 29.10 s | 418,800 KB (409.0 MiB) | 41.88 KB / ref record | exit 0 under `ulimit -v 8388608` (8 GiB); all 50,000,000 ref-query pairs inside search radius (`min = max = 10,000` hits/query), `<= 16` hits kept per layer, `decisions.jsonl` = 22,335,678 B, `D3 = 878`, `D4 = 48`, `UNRESOLVED_OVERLAP = 4,074`, `certified_clean = 0` |
+
+In the clonal `10,000` references x `5,000` queries run above (all copies drawn from one synthetic `10,000 bp` genome with `2` random substitutions so every one of the `50,000,000` reference-query pairs sits inside the default search radius), keeping at most `MAX_HITS_PER_LAYER = 16` nearest hits per query per layer (while reporting exact pre-truncation counts in `ref_matches.total_hits`) and writing each finished query decision out to `decisions.jsonl` instead of holding all decisions in RAM kept peak RSS at `418,800 KB` (`409.0 MiB`) in `29.10 s` (exit code `0` under an `8 GiB` `ulimit -v` cap).
 
 ### Species-specific thresholds (`--thresholds`)
 
-`--thresholds <json>` accepts a `grm-dedup-thresholds-v1` document mapping normalized species slugs (or two-word species names) to `(near_dup_threshold, close_relative_threshold)` pairs. The values `0.0005` and `0.001` below are **unvalidated defaults**; sourcing validated species-specific cut-offs on real records requires a separate approved protocol fixed by a ruling first:
+`--thresholds <json>` accepts a `grm-dedup-thresholds-v1` document mapping normalized species slugs (or two-word species names) to `(near_dup_threshold, close_relative_threshold)` pairs. The values `0.0005`, `0.001`, and `z = 3.5` are **unvalidated defaults**; sourcing validated species-specific cut-offs on real records requires a separate approved protocol fixed by a ruling first:
 
 ```json
 {
@@ -194,16 +199,16 @@ total_queries
 | `D2_ref_biosample_sra` | Queries matching a reference BioSample, SRA run/experiment/sample, or INSDC/ENA alias. |
 | `EXACT_ASSEMBLY` | Remaining queries excluded at stage 2 by exact `assembly_sha256`. |
 | `EXACT_KSET` | Remaining queries excluded at stage 3 by exact canonical k-mer-set digest (`sha256_k31` or verified `fnv64_k31`). |
-| `D3_mash_near_dup` | Remaining queries excluded at stage 4 as unambiguous genomic near-duplicates (`distance_hi <= near_dup_threshold`, or exact distance `0.0 <= near_dup_threshold`). |
+| `D3_mash_near_dup` | Remaining queries excluded at stage 4 as unambiguous genomic near-duplicates (`distance_hi <= near_dup_threshold`, or sketch distance `0.0 <= near_dup_threshold`). |
 | `CLOSE_RELATIVE` | Non-exclusive count of queries with an unambiguous reference hit above the `near_dup_threshold` band and with `distance_hi <= close_relative_threshold`. |
 | `D4_within_batch_dup` | Non-representative members of within-batch connected components excluded at stage 5. |
-| `UNRESOLVED_OVERLAP` | Remaining queries excluded at stage 6 because sequence checks were absent, a strain-only reference match occurred, a sketch distance fell inside a cut-off error band, or close-relative/patient overlap could not be resolved. |
+| `UNRESOLVED_OVERLAP` | Remaining queries excluded at stage 6 because sequence checks were absent, a strain-only reference match occurred, a sketch distance fell inside a cut-off error band (against a reference or within-batch), or close-relative/patient overlap could not be resolved. |
 | `SHARED_BIOPROJECT` | Non-exclusive count of queries sharing a BioProject or study alias with a reference genome. |
 | `SHARED_PMID` | Non-exclusive count of queries sharing a publication PMID with a reference genome. |
 | `ACCESSION_GAP` | Non-exclusive count of queries lacking valid assembly, BioSample, and SRA accessions. |
 | `certified_clean` | Queries surviving all exclusion stages (`claim_scope` lists only the checks that ran and the counts each covered). |
 
-Marginal (non-exclusive) hit totals for every layer (including `CUTOFF_ERROR_BAND` and `STRAIN_ref_only`) are reported separately in `summary.json` under `layer_counts`, and review/study tags within `certified_clean` alone are reported under `certified_clean_tags`. Per-query review tags are recorded under `review_tags` in `decisions.jsonl`.
+Marginal (non-exclusive) hit totals for every layer (including `CUTOFF_ERROR_BAND` and `STRAIN_ref_only`) are reported separately in `summary.json` under `layer_counts`, review/study tags within `certified_clean` alone are reported under `certified_clean_tags`, the per-layer hit cap is recorded under `max_hits_per_layer`, and synonym rows failing per-domain shape validation are counted under `synonym_rows_refused` alongside `synonym_pairs_loaded`. Per-query review tags are recorded under `review_tags` in `decisions.jsonl`.
 
 ## External portal metadata normalizers (`scripts/dedup/portals.py`)
 
@@ -219,9 +224,9 @@ Marginal (non-exclusive) hit totals for every layer (including `CUTOFF_ERROR_BAN
 
 Key safety guarantees of `scripts/dedup/portals.py`:
 
-- **Quoting disabled for tab-separated files:** TSV inputs are parsed with `csv.QUOTE_NONE` so stray `"` characters never swallow rows.
+- **Quoting disabled for tab-separated files and exact row width checked:** TSV inputs are parsed with `csv.QUOTE_NONE` so stray `"` characters (including fields starting with `"`) never swallow rows. Every delimited row's field count is checked against the header length; any row with fewer or more fields than the header is refused, counted in `rows_refused` (`wrong_field_count`), and reported by row number and field counts only.
 - **Per-file and total row accounting:** Every input file reports `rows_in`, `rows_out`, `rows_merged`, and `rows_refused` and fails with exit code `2` if `rows_in != rows_out + rows_merged + rows_refused`.
-- **Conflicting rows refused:** Compatible repeated rows for one `genome_id` (such as multi-row AST exports) merge and increment `rows_merged`. Rows for one `genome_id` with conflicting non-empty `species`, `strain`, `subject_id`, or `fasta_path` are all refused and counted in `rows_refused` so conflicting metadata is never silently dropped.
+- **Conflicting rows refused:** Compatible repeated rows for one `genome_id` (such as multi-row AST exports, or rows differing only in sequencing runs or assemblies) merge and increment `rows_merged`. Rows for one `genome_id` naming different BioSamples or conflicting non-empty `species`, `strain`, `subject_id`, or `fasta_path` are all refused and counted in `rows_refused` so conflicting metadata is never silently dropped.
 - **PubMLST database namespacing and numeric IDs:** PubMLST `genome_id` values include the database name (`pubmlst:<db>:<id>`, taken from the `database`/`db`/`scheme` column, `--pubmlst-db`, or a unique per-input-file stem) so rows from two PubMLST databases never collide. Any PubMLST row lacking a numeric `id` is refused (`rows_refused`).
 - **Clean exit-code-2 errors without tracebacks:** Invalid UTF-8 bytes (naming the file and byte offset) and missing or unrecognized headers across all 5 portals (including EnteroBase) print one error line to stderr and exit with code `2`.
 

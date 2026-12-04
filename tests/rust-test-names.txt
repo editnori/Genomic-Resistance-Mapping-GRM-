@@ -318,9 +318,13 @@ src/lib.rs cutoff::tests::the_truth_is_the_final_models_on_the_scored_set
 src/lib.rs cutoff::tests::the_truths_forest_reads_a_scored_genome_on_the_screened_features
 src/lib.rs dedup::tests::accession_normalization_and_genome_id_order_match_r0
 src/lib.rs dedup::tests::accession_shape_validation_rejects_and_counts_malformed_tokens
+src/lib.rs dedup::tests::bounded_hits_and_decision_writing_keep_top_k_nearest_and_exact_totals
+src/lib.rs dedup::tests::containment_refuses_symlinked_manifest_counted_routes_and_parent_dir_reentry
 src/lib.rs dedup::tests::digest_only_queries_never_certify_clean_but_exact_digests_still_exclude
 src/lib.rs dedup::tests::end_to_end_index_and_screen_enforces_all_layers_and_funnel_gates
 src/lib.rs dedup::tests::load_index_rejects_tampered_records_and_uses_counted_and_sketches
+src/lib.rs dedup::tests::mash_distance_band_pins_default_edges_wilson_values_and_surviving_band_faults
+src/lib.rs dedup::tests::normalization_edge_cases_kill_surviving_faults_n02_n03_n08_n09_n11_n14_n15
 src/lib.rs dedup::tests::path_containment_refuses_all_five_routes_and_symlink_escapes
 src/lib.rs dedup::tests::placeholder_forms_are_rejected_before_splitting_and_across_all_fields
 src/lib.rs dedup::tests::screen_enforces_ref_sequence_gate_multi_ref_k_parity_within_batch_min_and_thread_determinism
@@ -328,7 +332,9 @@ src/lib.rs dedup::tests::sha256_k31_prevents_false_exact_kset_match_on_fnv64_col
 src/lib.rs dedup::tests::sketch_error_band_routes_boundary_pairs_to_unresolved_and_preserves_zero_cutoff
 src/lib.rs dedup::tests::sketch_index_matches_brute_force_and_pins_boundary_conditions
 src/lib.rs dedup::tests::strain_only_match_goes_to_unresolved_and_requires_two_word_species
+src/lib.rs dedup::tests::synonym_map_counts_refused_rows_and_infers_prj_only_two_column_study
 src/lib.rs dedup::tests::synonym_map_resolves_transitive_aliases_and_infers_two_column_domains
+src/lib.rs dedup::tests::within_batch_error_band_links_clear_near_flags_band_and_keeps_clean
 src/lib.rs dna::tests::canonical_matches_a_naive_reference_on_both_strands
 src/lib.rs dna::tests::canonical_matches_both_strands
 src/lib.rs dna::tests::fused_canonical_with_stats_matches_separate_passes
