@@ -392,6 +392,10 @@ src/lib.rs kcount::ops::tests::modality_propagation_and_extension_validation
 src/lib.rs kcount::ops::tests::post_open_and_post_decode_toctou_rejected_in_ops_and_matrix_export
 src/lib.rs kcount::ops::tests::reviewed_columns_cap_rejects_before_opening_files
 src/lib.rs kcount::ops::tests::sample_names_reject_all_control_characters
+src/lib.rs kcount::ops::tests::streaming_op_mid_stream_errors_leave_no_part_or_spill_and_preserve_existing_out
+src/lib.rs kcount::ops::tests::streaming_writer_invariants_and_drop_cleanup
+src/lib.rs kcount::ops::tests::streaming_writer_matches_buffered_writers_byte_for_byte
+src/lib.rs kcount::ops::tests::unchecked_kset_v1_opt_in_and_structural_validation_in_ops_and_matrix_export
 src/lib.rs kcount::ops::tests::union_checked_summation_and_opt_in_saturation
 src/lib.rs kcount::preflight::tests::adaptive_freq_sketch_breaks_peak_ties_to_smallest_count
 src/lib.rs kcount::preflight::tests::adaptive_freq_sketch_pins_65536_cap_and_shift_transition
@@ -1137,8 +1141,11 @@ tests/kcount_ops.rs cli_matrix_export_duplicate_sample_names_refused_o07
 tests/kcount_ops.rs cli_matrix_export_max_prevalence_exact_half_on_six_tables_o22
 tests/kcount_ops.rs cli_op_and_matrix_export_end_to_end
 tests/kcount_ops.rs cli_op_and_matrix_export_third_input_different_k_refused_o09
+tests/kcount_ops.rs cli_op_and_matrix_export_unchecked_kset_v1_flag_and_validation
 tests/kcount_ops.rs cli_op_diff_presence_only_writes_grk_m03
 tests/kcount_ops.rs cli_op_intersect_returns_intersection_count_not_union_m02
+tests/kcount_ops.rs cli_op_streaming_error_cleanup_preserves_existing_target_and_refuses_symlinks
+tests/kcount_ops.rs cli_op_streaming_memory_capped_multi_bucket_union
 tests/kcount_ops.rs cli_op_union_exact_two_pow_32_sum_exits_one_o17
 tests/kcount_ops.rs cli_op_union_single_input_exits_one_o01
 tests/kcount_ops.rs cli_sample_names_reject_control_characters
