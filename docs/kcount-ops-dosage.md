@@ -15,8 +15,35 @@ This page documents streaming k-mer set algebra (`grm kcount op`), matrix export
 
 - **Column cap (`REVIEWED_COLUMNS = 4,096`):** Enforced before opening any input file so passing more than 4,096 paths fails immediately without touching the filesystem.
 - **Input integrity and equal `k`:** Stored SHA-256 header digests on `.grk` and `.ktab` inputs are verified on open (`AnyTableReader::open`), decoded `.ktab` counts are checked against header `min_count`, `max_count_observed`, and `saturated_counts <= counts_at_cap`, on-disk digest slots and file lengths are re-verified after decoding before finalizing output, and inputs with unequal `k` are rejected. Because legacy `.kset` v1 (`GRMKSET1`) carries no header checksum, `grm kcount op` refuses any `.kset` v1 input unless `--allow-unchecked-kset` is passed explicitly; with `--allow-unchecked-kset`, every decoded key in every bucket (`0..1024`) is validated to be strictly ascending, to belong to its bucket, to lie strictly below `4^k`, and to unmix to a canonical k-mer (though because `.kset` v1 carries no checksum, a flipped gap byte that still leaves decoded keys sorted, canonical, and in their bucket passes that check).
-- **Output extension check and input-overwrite guard:** Output paths must end in `.ktab` by default, or `.grk` when `--presence-only` is set; mismatched extensions, symlink targets or `.part` files, and outputs resolving to any input file are refused.
-- **Streaming one-bucket-at-a-time `.part` writer:** `grm kcount op` streams each finished bucket directly into `<out>.part` using single-bucket reusable buffers rather than buffering all 1,024 output buckets in RAM. For counted `.ktab` outputs, encoded bucket counts spill lazily to an anonymous temporary file in the output directory only after a non-1 count appears, and are appended before rewinding to write header offsets and the streaming 32-byte SHA-256 digest. `<out>.part` is renamed over `<out>` only after all 1,024 buckets decode and input `.ktab` totals and digest slots re-verify; any mid-stream error removes `<out>.part` (and any newly created empty parent directories) without modifying an existing file at `<out>`. On a synthetic 2-table 31-mer workload combining two `149.6 MB` (`142.6 MiB`) `.ktab` tables into a `287.1 MB` (`273.8 MiB`, `50,039,910` k-mers) counted `.ktab` union, peak RSS measured `8.9 MiB` (`9,088 KiB`, `7.20 s`) and passed under a `32 MiB` virtual-memory ceiling (`ulimit -v 32768`), compared with `7.8 MiB` (`7,936 KiB`, `3.93 s`) for `intersect` (`6.5 MB`) and `8.6 MiB` (`8,832 KiB`, `7.34 s`) for a `237.1 MB` (`226.1 MiB`) `--presence-only` `.grk` union.
+- **Output extension check and input-overwrite guard:** Output paths must end in `.ktab` by default, or `.grk` when `--presence-only` is set; mismatched extensions, symlink targets, and outputs resolving to any input file are refused.
+- **Streaming one-bucket-at-a-time per-run staging writer:** `grm kcount op` streams each finished bucket directly into a unique per-run sibling staging file (`<out>.part.<pid>.<seq>.<nanos>`) created with `create_new` (`O_CREAT | O_EXCL | O_NOFOLLOW`, mode `0o600`, retrying on `AlreadyExists` and never deleting another run's staging file) using single-bucket reusable buffers rather than buffering all 1,024 output buckets in RAM. Each run renames its own unique staging file alone over `<out>` only after all 1,024 buckets decode and input `.ktab` totals and digest slots re-verify. Three operational properties apply:
+  - **Sudden stops:** Normal error exits remove only that run's own staging file and any newly created empty parent directories automatically without modifying an existing file at `<out>`, whereas a sudden stop (such as `SIGKILL` or power loss) can leave a unique staging file (`<out>.part.<...>`) and newly created empty parent directories behind in the output path; any leftover staging file from an earlier run neither blocks later runs nor reaches `<out>`.
+  - **Counted `.ktab` disk headroom:** For counted `.ktab` outputs, encoded bucket counts spill lazily to an anonymous unlinked temporary file in the output directory only after a non-1 count appears, and are appended before rewinding to write header offsets and the streaming 32-byte SHA-256 digest; a counted `.ktab` output therefore needs temporary disk space in the output directory for its spilled count bytes in addition to the staging table file.
+  - **Working memory scaling:** Working memory grows with the number of input tables (one streaming reader per input, up to `4,096`) and the size of the largest single output bucket rather than the whole output table.
+- **Reproducible streaming benchmark (`origin/main` `4842fc80` vs streaming writer):** Measured side by side with `/usr/bin/time -v` on one exact synthetic pair of `32,000,000`-base FASTA files generated with seeds `11` and `12` using the script below and counted with `grm kcount count --k 31 --min-count 1` (`seed11.ktab`: `154,528,602` bytes / `147.37 MiB`, `31,999,970` k-mers; `seed12.ktab`: `154,528,816` bytes / `147.37 MiB`, `31,999,970` k-mers):
+
+```python
+"""One seeded made-up random sequence as FASTA. usage: fasta.py <seed> <bases> <out>"""
+import random, sys
+seed, n, out = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+rng = random.Random(seed)
+with open(out, "w") as f:
+    f.write(">r1\n")
+    left = n
+    while left > 0:
+        m = min(left, 1 << 20)
+        s = "".join(rng.choices("ACGT", k=m))
+        for i in range(0, m, 80):
+            f.write(s[i:i + 80] + "\n")
+        left -= m
+```
+
+| Command (`seed11.ktab` + `seed12.ktab`, `k = 31`) | Output size (`n_kmers_out`) | `main` (`4842fc80`) peak RSS / wall | Streaming (`HEAD`) peak RSS / wall | `cmp` vs `main` |
+|---|---:|---:|---:|---|
+| `op union` (`.ktab`) | `301,036,668` B (`287.09 MiB`, `63,999,940`) | `304,896 KiB` (`297.75 MiB`) / `8.51 s` | `9,088 KiB` (`8.88 MiB`) / `7.96 s` | byte-identical |
+| `op union` (`.ktab`, `ulimit -v 32768`) | `301,036,668` B (`287.09 MiB`, `63,999,940`) | n/a (exceeds `32 MiB` cap) | `9,216 KiB` (`9.00 MiB`) / `8.10 s` | byte-identical |
+| `op intersect` (`.ktab`) | `20,582` B (`20.10 KiB`, `0`) | `7,808 KiB` (`7.63 MiB`) / `3.97 s` | `7,808 KiB` (`7.63 MiB`) / `4.05 s` | byte-identical |
+| `op union --presence-only` (`.grk`) | `301,028,460` B (`287.08 MiB`, `63,999,940`) | `304,896 KiB` (`297.75 MiB`) / `8.74 s` | `9,216 KiB` (`9.00 MiB`) / `7.69 s` | byte-identical |
 - **Presence-only `.ktab` outputs:** When writing `.ktab` (without `--presence-only`), `op` writes the `.ktab` as presence-only whenever every emitted count is `1` or the output is empty (`n_kmers_out == 0`). Because reads dosage requires a non-presence-only `.ktab`, `grm kcount dosage` and `grm kcount matrix-export --mode dosage` refuse such an output under a `reads` core panel.
 - **Modality propagation:** Output headers record `reads` if every input records `reads`, `assembly` if every input records `assembly`, and `unknown` otherwise (including any `.kset` v1 input or mixed modalities).
 - **Default sample naming:** When `--name` is omitted, output headers and JSON summaries record `"sample"`. Input file stems and paths are never copied into outputs.

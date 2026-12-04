@@ -29,6 +29,52 @@ fn rep_kmer(pattern: &str, k: usize) -> String {
     pattern.chars().cycle().take(k).collect()
 }
 
+fn is_staging_name(name: &str) -> bool {
+    name.ends_with(".part") || name.contains(".part.") || name.starts_with(".grm-ops-counts-")
+}
+
+fn assert_no_staging_files(dir: &Path) {
+    for entry in fs::read_dir(dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!is_staging_name(&name), "leftover staging file: {name}");
+    }
+}
+
+fn assert_cli_inspect_verified(path: &Path) -> serde_json::Value {
+    let inspect = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            path.to_str().unwrap(),
+            "--verify",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        inspect.status.success(),
+        "CLI inspect --verify ({}) failed: {}",
+        path.display(),
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    let rep: serde_json::Value = serde_json::from_slice(&inspect.stdout).unwrap();
+    assert_eq!(
+        rep["verified"],
+        true,
+        "CLI inspect --verify ({}) did not report verified=true: {rep}",
+        path.display()
+    );
+    rep
+}
+
+fn synth_key_in_bucket_u64(k: usize, bucket: usize, offset: u64) -> u64 {
+    u64::bucket_floor(bucket, k, BUCKET_BITS) + offset
+}
+
+fn synth_key_in_bucket_u128(k: usize, bucket: usize, offset: u128) -> u128 {
+    u128::bucket_floor(bucket, k, BUCKET_BITS) + offset
+}
+
 fn sha256_file(path: &Path) -> String {
     let bytes = fs::read(path).unwrap();
     let mut ctx = Sha256Context::new(&SHA256);
@@ -2116,15 +2162,8 @@ fn cli_op_streaming_memory_capped_multi_bucket_union() {
     assert_eq!(summary["presence_only"], false);
     assert_eq!(summary["saturated_counts"], 0);
 
-    // Verify zero leftover .part or counts spill files.
-    for entry in fs::read_dir(dir.path()).unwrap() {
-        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-        assert!(!name.ends_with(".part"), "leftover .part file: {name}");
-        assert!(
-            !name.starts_with(".grm-ops-counts-"),
-            "leftover spill file: {name}"
-        );
-    }
+    // Verify zero leftover .part* or counts spill files.
+    assert_no_staging_files(dir.path());
 
     // Verify EVERY single k-mer and count across all 1,024 buckets!
     let reader = KtabReader::open_verified(&union_ktab).unwrap();
@@ -2190,6 +2229,7 @@ fn cli_op_streaming_memory_capped_multi_bucket_union() {
             .unwrap();
         assert_eq!(got_k, sb.u_keys, "union .grk key mismatch in bucket {b}");
     }
+    assert_no_staging_files(dir.path());
 }
 
 #[test]
@@ -2255,7 +2295,7 @@ fn cli_op_and_matrix_export_unchecked_kset_v1_flag_and_validation() {
                 "op {sub} {pos} stderr missing opt-in message: {stderr}"
             );
             assert!(!out.exists());
-            assert!(!out.with_extension("ktab.part").exists());
+            assert_no_staging_files(dir.path());
         }
 
         let mat_dir = dir.path().join(format!("refuse_mat_{pos}"));
@@ -2421,6 +2461,38 @@ fn cli_op_and_matrix_export_unchecked_kset_v1_flag_and_validation() {
             .unwrap();
         let want_pal: Vec<(u64, u32)> = mixed.iter().map(|&m| (m, 2)).collect();
         assert_eq!(pal_entries, want_pal);
+        assert_no_staging_files(dir.path());
+
+        let pal_grk_out = dir.path().join(format!("pal_union_k{even_k}.grk"));
+        let res_pg = grm_bin()
+            .args([
+                "kcount",
+                "op",
+                "union",
+                "--presence-only",
+                "--input",
+                pal_v1.to_str().unwrap(),
+                "--input",
+                pal_grk.to_str().unwrap(),
+                "--out",
+                pal_grk_out.to_str().unwrap(),
+                "--allow-unchecked-kset",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            res_pg.status.success(),
+            "even-k={even_k} palindrome grk union failed: {}",
+            String::from_utf8_lossy(&res_pg.stderr)
+        );
+        assert_eq!(
+            GrKsetReader::open_verified(&pal_grk_out)
+                .unwrap()
+                .read_all::<u64>()
+                .unwrap(),
+            mixed
+        );
+        assert_no_staging_files(dir.path());
 
         let pal_mat = dir.path().join(format!("pal_mat_k{even_k}"));
         let res_pm = grm_bin()
@@ -2503,7 +2575,7 @@ fn cli_op_and_matrix_export_unchecked_kset_v1_flag_and_validation() {
             );
         }
         assert!(!out_op.exists());
-        assert!(!out_op.with_extension("ktab.part").exists());
+        assert_no_staging_files(dir.path());
 
         let mat_dir = dir.path().join(format!("corrupt_v1_mat_{label}"));
         let res_mat = grm_bin()
@@ -2683,7 +2755,7 @@ fn cli_op_streaming_error_cleanup_preserves_existing_target_and_refuses_symlinks
         .unwrap();
     assert_eq!(res_fail.status.code(), Some(1));
     assert_eq!(fs::read(&existing).unwrap(), b"keep-existing-content");
-    assert!(!dir.path().join("keep_me.ktab.part").exists());
+    assert_no_staging_files(dir.path());
 
     // Symlink at --out is refused without modifying its target.
     let victim = dir.path().join("victim.dat");
@@ -2706,7 +2778,7 @@ fn cli_op_streaming_error_cleanup_preserves_existing_target_and_refuses_symlinks
         .unwrap();
     assert_eq!(res_sym.status.code(), Some(1));
     assert_eq!(fs::read(&victim).unwrap(), b"untouched-victim");
-    assert!(!dir.path().join("sym_out.ktab.part").exists());
+    assert_no_staging_files(dir.path());
 
     // Output equal to an input is refused without modifying the input.
     let ta_before = fs::read(&ta).unwrap();
@@ -2727,4 +2799,819 @@ fn cli_op_streaming_error_cleanup_preserves_existing_target_and_refuses_symlinks
     assert_eq!(res_same.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&res_same.stderr).contains("same file as input"));
     assert_eq!(fs::read(&ta).unwrap(), ta_before);
+    assert_no_staging_files(dir.path());
+}
+
+fn write_synth_pair_ktab(
+    dir: &Path,
+    prefix: &str,
+    k: usize,
+    n_per_bucket: usize,
+    seed_salt: u64,
+) -> (PathBuf, PathBuf) {
+    let mut a_bc = [0u32; BUCKETS];
+    let mut b_bc = [0u32; BUCKETS];
+    let mut a_kp = vec![Vec::new(); BUCKETS];
+    let mut a_cp = vec![Vec::new(); BUCKETS];
+    let mut b_kp = vec![Vec::new(); BUCKETS];
+    let mut b_cp = vec![Vec::new(); BUCKETS];
+    let mut a_max = 0u32;
+    let mut b_max = 0u32;
+
+    let low_bits = 2 * (k as u32) - BUCKET_BITS;
+    let bucket_span = 1u64 << low_bits;
+    let base_step = bucket_span / (n_per_bucket as u64 + 500);
+    let half_step = (base_step / 2).max(1);
+
+    let mut a_keys = Vec::with_capacity(n_per_bucket);
+    let mut a_counts = Vec::with_capacity(n_per_bucket);
+    let mut b_keys = Vec::with_capacity(n_per_bucket);
+    let mut b_counts = Vec::with_capacity(n_per_bucket);
+
+    for b in 0..BUCKETS {
+        a_keys.clear();
+        a_counts.clear();
+        b_keys.clear();
+        b_counts.clear();
+
+        let floor = (b as u64) << low_bits;
+        let mut state = ((b as u64) + 1)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add(seed_salt);
+        let mut cur = floor;
+        for j in 0..n_per_bucket {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let gap = half_step + (state % half_step);
+            cur += gap;
+            match j % 3 {
+                0 => {
+                    let ca = ((b + j + (seed_salt as usize)) % 240 + 2) as u32;
+                    a_keys.push(cur);
+                    a_counts.push(ca);
+                    a_max = a_max.max(ca);
+                }
+                1 => {
+                    let cb = ((b + j + (seed_salt as usize)) % 240 + 3) as u32;
+                    b_keys.push(cur);
+                    b_counts.push(cb);
+                    b_max = b_max.max(cb);
+                }
+                _ => {
+                    let ca = ((j % 180) + 2) as u32;
+                    let cb = ((j % 220) + 4) as u32;
+                    a_keys.push(cur);
+                    a_counts.push(ca);
+                    b_keys.push(cur);
+                    b_counts.push(cb);
+                    a_max = a_max.max(ca);
+                    b_max = b_max.max(cb);
+                }
+            }
+        }
+        a_bc[b] = a_keys.len() as u32;
+        b_bc[b] = b_keys.len() as u32;
+        encode_bucket_keys(k, b, &a_keys, &mut a_kp[b]);
+        encode_bucket_counts(&a_counts, &mut a_cp[b]);
+        encode_bucket_keys(k, b, &b_keys, &mut b_kp[b]);
+        encode_bucket_counts(&b_counts, &mut b_cp[b]);
+    }
+
+    let a_path = dir.join(format!("{prefix}_a.ktab"));
+    let b_path = dir.join(format!("{prefix}_b.ktab"));
+    write_ktab_from_buckets(
+        &a_path,
+        &KtabWriteMeta {
+            name: "sample",
+            k,
+            modality: InputModality::Reads,
+            min_count: 1,
+            max_count_observed: a_max,
+            saturated_counts: 0,
+            presence_only: false,
+        },
+        &a_bc,
+        &a_kp,
+        &a_cp,
+    )
+    .unwrap();
+    write_ktab_from_buckets(
+        &b_path,
+        &KtabWriteMeta {
+            name: "sample",
+            k,
+            modality: InputModality::Reads,
+            min_count: 1,
+            max_count_observed: b_max,
+            saturated_counts: 0,
+            presence_only: false,
+        },
+        &b_bc,
+        &b_kp,
+        &b_cp,
+    )
+    .unwrap();
+    (a_path, b_path)
+}
+
+#[test]
+fn cli_op_concurrent_same_output_path_never_corrupts_or_leaks_staging() {
+    // Synthetic stress test spawning 2 concurrent `grm kcount op union` processes
+    // targeting the exact same output path (.ktab and .grk) with two distinct input pairs.
+    let dir = tempfile::tempdir().unwrap();
+    let k = 31usize;
+    let (p1_a, p1_b) = write_synth_pair_ktab(dir.path(), "pair1", k, 400, 0xbf58_476d_1ce4_e5b9);
+    let (p2_a, p2_b) = write_synth_pair_ktab(dir.path(), "pair2", k, 650, 0x94d0_49bb_1331_11eb);
+
+    let run_union_ref = |a: &Path, b: &Path, out: &Path, presence_only: bool| -> Vec<u8> {
+        let mut cmd = grm_bin();
+        cmd.args([
+            "kcount",
+            "op",
+            "union",
+            "--input",
+            a.to_str().unwrap(),
+            "--input",
+            b.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        if presence_only {
+            cmd.arg("--presence-only");
+        }
+        let res = cmd.output().unwrap();
+        assert!(
+            res.status.success(),
+            "reference union ({}) failed: {}",
+            out.display(),
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert_cli_inspect_verified(out);
+        fs::read(out).unwrap()
+    };
+
+    let ref_dir = dir.path().join("refs");
+    fs::create_dir_all(&ref_dir).unwrap();
+    let ref1_ktab = run_union_ref(&p1_a, &p1_b, &ref_dir.join("ref1.ktab"), false);
+    let ref2_ktab = run_union_ref(&p2_a, &p2_b, &ref_dir.join("ref2.ktab"), false);
+    assert_ne!(ref1_ktab.len(), ref2_ktab.len());
+    assert_ne!(ref1_ktab, ref2_ktab);
+
+    let ref1_grk = run_union_ref(&p1_a, &p1_b, &ref_dir.join("ref1.grk"), true);
+    let ref2_grk = run_union_ref(&p2_a, &p2_b, &ref_dir.join("ref2.grk"), true);
+    assert_ne!(ref1_grk.len(), ref2_grk.len());
+    assert_ne!(ref1_grk, ref2_grk);
+    assert_no_staging_files(&ref_dir);
+
+    let spawn_union = |a: &Path, b: &Path, out: &Path, presence_only: bool| {
+        let mut cmd = grm_bin();
+        cmd.args([
+            "kcount",
+            "op",
+            "union",
+            "--input",
+            a.to_str().unwrap(),
+            "--input",
+            b.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        if presence_only {
+            cmd.arg("--presence-only");
+        }
+        cmd.stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+
+    // 24 concurrent .ktab pairs + 12 concurrent .grk pairs on identical output path.
+    for (fmt, presence_only, iters, ref1, ref2) in [
+        ("ktab", false, 24usize, &ref1_ktab, &ref2_ktab),
+        ("grk", true, 12usize, &ref1_grk, &ref2_grk),
+    ] {
+        for iter in 0..iters {
+            let iter_dir = dir.path().join(format!("race_{fmt}_{iter}"));
+            fs::create_dir_all(&iter_dir).unwrap();
+            let shared_out = iter_dir.join(format!("shared.{fmt}"));
+            if iter % 2 == 1 {
+                // Pre-seed target on odd iterations to also exercise concurrent replacement.
+                fs::write(&shared_out, ref1).unwrap();
+            }
+            let (first, second) = if iter % 2 == 0 {
+                (
+                    spawn_union(&p1_a, &p1_b, &shared_out, presence_only),
+                    spawn_union(&p2_a, &p2_b, &shared_out, presence_only),
+                )
+            } else {
+                (
+                    spawn_union(&p2_a, &p2_b, &shared_out, presence_only),
+                    spawn_union(&p1_a, &p1_b, &shared_out, presence_only),
+                )
+            };
+            let o1 = first.wait_with_output().unwrap();
+            let o2 = second.wait_with_output().unwrap();
+            assert!(
+                o1.status.success(),
+                "race {fmt} iter {iter} child 1 failed: {}",
+                String::from_utf8_lossy(&o1.stderr)
+            );
+            assert!(
+                o2.status.success(),
+                "race {fmt} iter {iter} child 2 failed: {}",
+                String::from_utf8_lossy(&o2.stderr)
+            );
+
+            assert_cli_inspect_verified(&shared_out);
+            let got = fs::read(&shared_out).unwrap();
+            assert!(
+                got == *ref1 || got == *ref2,
+                "race {fmt} iter {iter}: output ({} B) matched neither ref1 ({} B) nor ref2 ({} B)",
+                got.len(),
+                ref1.len(),
+                ref2.len()
+            );
+            assert_no_staging_files(&iter_dir);
+        }
+    }
+}
+
+#[test]
+fn cli_op_streaming_lazy_spill_bucket0_and_singleton_early_bucket_f24_f26() {
+    // Synthetic counted .ktab unions killing F24 (bucket 0 marker loop starting at 1)
+    // and F26 (early bucket marker gated on bucket_counts[b] > 1 instead of > 0).
+    let dir = tempfile::tempdir().unwrap();
+
+    // Case A (F24): bucket 0 holds 2 keys of count 1 before bucket 512 triggers lazy count spill.
+    let k = 21usize;
+    let f24_dir = dir.path().join("f24");
+    fs::create_dir_all(&f24_dir).unwrap();
+    let a24 = f24_dir.join("a24.ktab");
+    let b24 = f24_dir.join("b24.ktab");
+    let k_b0_1 = synth_key_in_bucket_u64(k, 0, 11);
+    let k_b0_2 = synth_key_in_bucket_u64(k, 0, 29);
+    let k_b512 = synth_key_in_bucket_u64(k, 512, 7);
+    write_ktab(
+        &a24,
+        "sample",
+        k,
+        InputModality::Reads,
+        1,
+        0,
+        &[(k_b0_1, 1), (k_b512, 4)],
+    )
+    .unwrap();
+    write_ktab(
+        &b24,
+        "sample",
+        k,
+        InputModality::Reads,
+        1,
+        0,
+        &[(k_b0_2, 1), (k_b512, 6)],
+    )
+    .unwrap();
+    let out24 = f24_dir.join("union24.ktab");
+    let res24 = grm_bin()
+        .args([
+            "kcount",
+            "op",
+            "union",
+            "--input",
+            a24.to_str().unwrap(),
+            "--input",
+            b24.to_str().unwrap(),
+            "--out",
+            out24.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res24.status.success(),
+        "F24 union failed: {}",
+        String::from_utf8_lossy(&res24.stderr)
+    );
+    assert_no_staging_files(&f24_dir);
+    assert_cli_inspect_verified(&out24);
+
+    let r24 = KtabReader::open_verified(&out24).unwrap();
+    assert_eq!(r24.bucket_len(0), 2, "F24 requires bucket_counts[0] >= 1");
+    assert!(!r24.presence_only);
+    let mut kbuf = Vec::new();
+    let mut cbuf = Vec::new();
+    let mut bk = Vec::new();
+    let mut bc = Vec::new();
+    r24.read_bucket::<u64>(0, &mut kbuf, &mut cbuf, &mut bk, &mut bc)
+        .unwrap();
+    assert_eq!(bk, vec![k_b0_1, k_b0_2]);
+    assert_eq!(bc, vec![1, 1]);
+    let ref24 = f24_dir.join("ref24.ktab");
+    write_ktab(
+        &ref24,
+        DEFAULT_SAMPLE_NAME,
+        k,
+        InputModality::Reads,
+        1,
+        0,
+        &[(k_b0_1, 1), (k_b0_2, 1), (k_b512, 10)],
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(&out24).unwrap(),
+        fs::read(&ref24).unwrap(),
+        "F24 streaming output differed byte-for-byte from reference"
+    );
+
+    // Case B (F26): early bucket 7 holds EXACTLY 1 key of count 1 (bucket 0 empty)
+    // before bucket 512 triggers lazy count spill.
+    let f26_dir = dir.path().join("f26");
+    fs::create_dir_all(&f26_dir).unwrap();
+    let a26 = f26_dir.join("a26.ktab");
+    let b26 = f26_dir.join("b26.ktab");
+    let k_b7_only = synth_key_in_bucket_u64(k, 7, 13);
+    write_ktab(
+        &a26,
+        "sample",
+        k,
+        InputModality::Reads,
+        1,
+        0,
+        &[(k_b7_only, 1), (k_b512, 3)],
+    )
+    .unwrap();
+    write_ktab(
+        &b26,
+        "sample",
+        k,
+        InputModality::Reads,
+        1,
+        0,
+        &[(k_b512, 5)],
+    )
+    .unwrap();
+    let out26 = f26_dir.join("union26.ktab");
+    let res26 = grm_bin()
+        .args([
+            "kcount",
+            "op",
+            "union",
+            "--input",
+            a26.to_str().unwrap(),
+            "--input",
+            b26.to_str().unwrap(),
+            "--out",
+            out26.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res26.status.success(),
+        "F26 union failed: {}",
+        String::from_utf8_lossy(&res26.stderr)
+    );
+    assert_no_staging_files(&f26_dir);
+    assert_cli_inspect_verified(&out26);
+
+    let r26 = KtabReader::open_verified(&out26).unwrap();
+    assert_eq!(r26.bucket_len(0), 0);
+    assert_eq!(
+        r26.bucket_len(7),
+        1,
+        "F26 requires an early bucket with exact bucket_counts[b] == 1"
+    );
+    assert!(!r26.presence_only);
+    bk.clear();
+    bc.clear();
+    r26.read_bucket::<u64>(7, &mut kbuf, &mut cbuf, &mut bk, &mut bc)
+        .unwrap();
+    assert_eq!(bk, vec![k_b7_only]);
+    assert_eq!(bc, vec![1]);
+    let ref26 = f26_dir.join("ref26.ktab");
+    write_ktab(
+        &ref26,
+        DEFAULT_SAMPLE_NAME,
+        k,
+        InputModality::Reads,
+        1,
+        0,
+        &[(k_b7_only, 1), (k_b512, 8)],
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(&out26).unwrap(),
+        fs::read(&ref26).unwrap(),
+        "F26 streaming output differed byte-for-byte from reference"
+    );
+
+    // Case C: combined bucket-0 exact-1-key + later-bucket spill on u128 (k = 33).
+    let k33 = 33usize;
+    let c_dir = dir.path().join("f24_f26_k33");
+    fs::create_dir_all(&c_dir).unwrap();
+    let a33 = c_dir.join("a33.ktab");
+    let b33 = c_dir.join("b33.ktab");
+    let u0 = synth_key_in_bucket_u128(k33, 0, 5);
+    let u900 = synth_key_in_bucket_u128(k33, 900, 19);
+    write_ktab(
+        &a33,
+        "sample",
+        k33,
+        InputModality::Reads,
+        1,
+        0,
+        &[(u0, 1), (u900, 2)],
+    )
+    .unwrap();
+    write_ktab(
+        &b33,
+        "sample",
+        k33,
+        InputModality::Reads,
+        1,
+        0,
+        &[(u900, 7)],
+    )
+    .unwrap();
+    let out33 = c_dir.join("union33.ktab");
+    let res33 = grm_bin()
+        .args([
+            "kcount",
+            "op",
+            "union",
+            "--input",
+            a33.to_str().unwrap(),
+            "--input",
+            b33.to_str().unwrap(),
+            "--out",
+            out33.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res33.status.success(),
+        "k=33 bucket-0 singleton union failed: {}",
+        String::from_utf8_lossy(&res33.stderr)
+    );
+    assert_no_staging_files(&c_dir);
+    assert_cli_inspect_verified(&out33);
+    let r33 = KtabReader::open_verified(&out33).unwrap();
+    assert_eq!(r33.bucket_len(0), 1);
+    let ref33 = c_dir.join("ref33.ktab");
+    write_ktab(
+        &ref33,
+        DEFAULT_SAMPLE_NAME,
+        k33,
+        InputModality::Reads,
+        1,
+        0,
+        &[(u0, 1), (u900, 9)],
+    )
+    .unwrap();
+    assert_eq!(fs::read(&out33).unwrap(), fs::read(&ref33).unwrap());
+}
+
+#[test]
+fn cli_op_streaming_k21_k32_k33_byte_parity_and_verify_f10_f16() {
+    // Synthetic CLI streaming tests at k = 21, k = 32 (MAX_K_U64 boundary), and k = 33 (u128)
+    // across .ktab and .grk (including .grk intersect) killing F10 and F16.
+    let dir = tempfile::tempdir().unwrap();
+
+    // u64 widths: k = 21 and k = 32 (k = 32 kills F10: k <= MAX_K_U64 -> k < MAX_K_U64).
+    for k in [21usize, 32usize] {
+        let kdir = dir.path().join(format!("k{k}"));
+        fs::create_dir_all(&kdir).unwrap();
+        let a_entries = vec![
+            (synth_key_in_bucket_u64(k, 0, 3), 1u32),
+            (synth_key_in_bucket_u64(k, 5, 17), 1),
+            (synth_key_in_bucket_u64(k, 300, 41), 4),
+            (synth_key_in_bucket_u64(k, 777, 99), 9),
+        ];
+        let b_entries = vec![
+            (synth_key_in_bucket_u64(k, 0, 3), 1u32),
+            (synth_key_in_bucket_u64(k, 300, 41), 6),
+            (synth_key_in_bucket_u64(k, 900, 12), 2),
+        ];
+        let a_path = kdir.join("a.ktab");
+        let b_path = kdir.join("b.ktab");
+        write_ktab(&a_path, "s", k, InputModality::Reads, 1, 0, &a_entries).unwrap();
+        write_ktab(&b_path, "s", k, InputModality::Reads, 1, 0, &b_entries).unwrap();
+
+        let cases: [(&str, Vec<(u64, u32)>); 4] = [
+            (
+                "union",
+                vec![
+                    (synth_key_in_bucket_u64(k, 0, 3), 2),
+                    (synth_key_in_bucket_u64(k, 5, 17), 1),
+                    (synth_key_in_bucket_u64(k, 300, 41), 10),
+                    (synth_key_in_bucket_u64(k, 777, 99), 9),
+                    (synth_key_in_bucket_u64(k, 900, 12), 2),
+                ],
+            ),
+            (
+                "intersect",
+                vec![
+                    (synth_key_in_bucket_u64(k, 0, 3), 1),
+                    (synth_key_in_bucket_u64(k, 300, 41), 4),
+                ],
+            ),
+            (
+                "diff",
+                vec![
+                    (synth_key_in_bucket_u64(k, 5, 17), 1),
+                    (synth_key_in_bucket_u64(k, 777, 99), 9),
+                ],
+            ),
+            (
+                "symdiff",
+                vec![
+                    (synth_key_in_bucket_u64(k, 5, 17), 1),
+                    (synth_key_in_bucket_u64(k, 777, 99), 9),
+                    (synth_key_in_bucket_u64(k, 900, 12), 2),
+                ],
+            ),
+        ];
+
+        for (sub, expected_entries) in cases {
+            for presence_only in [false, true] {
+                let ext = if presence_only { "grk" } else { "ktab" };
+                let run_dir = kdir.join(format!("{sub}_{ext}"));
+                fs::create_dir_all(&run_dir).unwrap();
+                let out = run_dir.join(format!("out.{ext}"));
+                let ref_out = run_dir.join(format!("ref.{ext}"));
+
+                let mut cmd = grm_bin();
+                cmd.args([
+                    "kcount",
+                    "op",
+                    sub,
+                    "--input",
+                    a_path.to_str().unwrap(),
+                    "--input",
+                    b_path.to_str().unwrap(),
+                    "--out",
+                    out.to_str().unwrap(),
+                ]);
+                if presence_only {
+                    cmd.arg("--presence-only");
+                }
+                let res = cmd.output().unwrap();
+                assert!(
+                    res.status.success(),
+                    "k={k} {sub} ({ext}) failed: {}",
+                    String::from_utf8_lossy(&res.stderr)
+                );
+                assert_no_staging_files(&run_dir);
+                assert_cli_inspect_verified(&out);
+
+                if presence_only {
+                    let expected_keys: Vec<u64> =
+                        expected_entries.iter().map(|&(key, _)| key).collect();
+                    write_gr_kset(
+                        &ref_out,
+                        DEFAULT_SAMPLE_NAME,
+                        k,
+                        InputModality::Reads,
+                        &expected_keys,
+                    )
+                    .unwrap();
+                } else {
+                    write_ktab(
+                        &ref_out,
+                        DEFAULT_SAMPLE_NAME,
+                        k,
+                        InputModality::Reads,
+                        1,
+                        0,
+                        &expected_entries,
+                    )
+                    .unwrap();
+                }
+                assert_eq!(
+                    fs::read(&out).unwrap(),
+                    fs::read(&ref_out).unwrap(),
+                    "k={k} {sub} ({ext}) byte-for-byte parity mismatch"
+                );
+            }
+        }
+    }
+
+    // u128 width: k = 33 (immediately above MAX_K_U64).
+    let k = 33usize;
+    let kdir = dir.path().join("k33");
+    fs::create_dir_all(&kdir).unwrap();
+    let a_entries = vec![
+        (synth_key_in_bucket_u128(k, 0, 3), 1u32),
+        (synth_key_in_bucket_u128(k, 9, 25), 1),
+        (synth_key_in_bucket_u128(k, 400, 55), 5),
+        (synth_key_in_bucket_u128(k, 888, 101), 11),
+    ];
+    let b_entries = vec![
+        (synth_key_in_bucket_u128(k, 0, 3), 1u32),
+        (synth_key_in_bucket_u128(k, 400, 55), 7),
+        (synth_key_in_bucket_u128(k, 1000, 14), 3),
+    ];
+    let a_path = kdir.join("a.ktab");
+    let b_path = kdir.join("b.ktab");
+    write_ktab(&a_path, "s", k, InputModality::Reads, 1, 0, &a_entries).unwrap();
+    write_ktab(&b_path, "s", k, InputModality::Reads, 1, 0, &b_entries).unwrap();
+
+    let cases128: [(&str, Vec<(u128, u32)>); 4] = [
+        (
+            "union",
+            vec![
+                (synth_key_in_bucket_u128(k, 0, 3), 2),
+                (synth_key_in_bucket_u128(k, 9, 25), 1),
+                (synth_key_in_bucket_u128(k, 400, 55), 12),
+                (synth_key_in_bucket_u128(k, 888, 101), 11),
+                (synth_key_in_bucket_u128(k, 1000, 14), 3),
+            ],
+        ),
+        (
+            "intersect",
+            vec![
+                (synth_key_in_bucket_u128(k, 0, 3), 1),
+                (synth_key_in_bucket_u128(k, 400, 55), 5),
+            ],
+        ),
+        (
+            "diff",
+            vec![
+                (synth_key_in_bucket_u128(k, 9, 25), 1),
+                (synth_key_in_bucket_u128(k, 888, 101), 11),
+            ],
+        ),
+        (
+            "symdiff",
+            vec![
+                (synth_key_in_bucket_u128(k, 9, 25), 1),
+                (synth_key_in_bucket_u128(k, 888, 101), 11),
+                (synth_key_in_bucket_u128(k, 1000, 14), 3),
+            ],
+        ),
+    ];
+
+    for (sub, expected_entries) in cases128 {
+        for presence_only in [false, true] {
+            let ext = if presence_only { "grk" } else { "ktab" };
+            let run_dir = kdir.join(format!("{sub}_{ext}"));
+            fs::create_dir_all(&run_dir).unwrap();
+            let out = run_dir.join(format!("out.{ext}"));
+            let ref_out = run_dir.join(format!("ref.{ext}"));
+
+            let mut cmd = grm_bin();
+            cmd.args([
+                "kcount",
+                "op",
+                sub,
+                "--input",
+                a_path.to_str().unwrap(),
+                "--input",
+                b_path.to_str().unwrap(),
+                "--out",
+                out.to_str().unwrap(),
+            ]);
+            if presence_only {
+                cmd.arg("--presence-only");
+            }
+            let res = cmd.output().unwrap();
+            assert!(
+                res.status.success(),
+                "k=33 {sub} ({ext}) failed: {}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+            assert_no_staging_files(&run_dir);
+            assert_cli_inspect_verified(&out);
+
+            if presence_only {
+                let expected_keys: Vec<u128> =
+                    expected_entries.iter().map(|&(key, _)| key).collect();
+                write_gr_kset(
+                    &ref_out,
+                    DEFAULT_SAMPLE_NAME,
+                    k,
+                    InputModality::Reads,
+                    &expected_keys,
+                )
+                .unwrap();
+            } else {
+                write_ktab(
+                    &ref_out,
+                    DEFAULT_SAMPLE_NAME,
+                    k,
+                    InputModality::Reads,
+                    1,
+                    0,
+                    &expected_entries,
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                fs::read(&out).unwrap(),
+                fs::read(&ref_out).unwrap(),
+                "k=33 {sub} ({ext}) byte-for-byte parity mismatch"
+            );
+        }
+    }
+}
+
+#[test]
+fn cli_op_preexisting_stale_part_files_neither_block_nor_reach_output_f01() {
+    // Synthetic inputs verifying pre-existing stale `<out>.part` and `<out>.part.99999.0`
+    // files neither block a new run, nor get deleted/overwritten, nor reach `<out>` (kills F01).
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21usize;
+    let k1 = synth_key_in_bucket_u64(k, 0, 7);
+    let k2 = synth_key_in_bucket_u64(k, 250, 19);
+    let a = dir.path().join("a.ktab");
+    let b = dir.path().join("b.ktab");
+    write_ktab(&a, "s", k, InputModality::Reads, 1, 0, &[(k1, 2), (k2, 3)]).unwrap();
+    write_ktab(&b, "s", k, InputModality::Reads, 1, 0, &[(k1, 4)]).unwrap();
+
+    let sentinel = b"STALE-SENTINEL-GARBAGE-BYTES-DO-NOT-REACH-OUT";
+    for presence_only in [false, true] {
+        let ext = if presence_only { "grk" } else { "ktab" };
+        let sub_dir = dir.path().join(format!("stale_{ext}"));
+        fs::create_dir_all(&sub_dir).unwrap();
+        let out = sub_dir.join(format!("union.{ext}"));
+        let stale_legacy = sub_dir.join(format!("union.{ext}.part"));
+        let stale_unique = sub_dir.join(format!("union.{ext}.part.99999.0"));
+        fs::write(&stale_legacy, sentinel).unwrap();
+        fs::write(&stale_unique, sentinel).unwrap();
+
+        let mut cmd = grm_bin();
+        cmd.args([
+            "kcount",
+            "op",
+            "union",
+            "--input",
+            a.to_str().unwrap(),
+            "--input",
+            b.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        if presence_only {
+            cmd.arg("--presence-only");
+        }
+        let res = cmd.output().unwrap();
+        assert!(
+            res.status.success(),
+            "stale .part ({ext}) blocked run: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert_cli_inspect_verified(&out);
+
+        let ref_out = dir.path().join(format!("ref_f01.{ext}"));
+        if presence_only {
+            write_gr_kset(
+                &ref_out,
+                DEFAULT_SAMPLE_NAME,
+                k,
+                InputModality::Reads,
+                &[k1, k2],
+            )
+            .unwrap();
+        } else {
+            write_ktab(
+                &ref_out,
+                DEFAULT_SAMPLE_NAME,
+                k,
+                InputModality::Reads,
+                1,
+                0,
+                &[(k1, 6), (k2, 3)],
+            )
+            .unwrap();
+        }
+        let out_bytes = fs::read(&out).unwrap();
+        assert_eq!(out_bytes, fs::read(&ref_out).unwrap());
+        assert!(
+            !out_bytes.windows(sentinel.len()).any(|w| w == sentinel),
+            "stale sentinel bytes leaked into {ext} output"
+        );
+
+        // Pre-existing stale files were NEVER deleted or modified, and zero NEW staging files remain.
+        assert_eq!(fs::read(&stale_legacy).unwrap(), sentinel);
+        assert_eq!(fs::read(&stale_unique).unwrap(), sentinel);
+        let legacy_name = stale_legacy
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let unique_name = stale_unique
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        for entry in fs::read_dir(&sub_dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            if name == legacy_name || name == unique_name {
+                continue;
+            }
+            assert!(
+                !is_staging_name(&name),
+                "unexpected leftover staging file in {ext} stale test: {name}"
+            );
+        }
+    }
 }

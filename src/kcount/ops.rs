@@ -9,7 +9,7 @@
 //! `--allow-unchecked-kset` (`allow_unchecked_kset = true`) is explicitly
 //! enabled (and validate every decoded v1 key per bucket when enabled),
 //! enforce output path extensions, stream output buckets one at a time via
-//! atomic `.part` staging without buffering all 1,024 output buckets in RAM,
+//! atomic per-run staging files without buffering all 1,024 output buckets in RAM,
 //! refuse silent `u32` count clamping unless `--allow-saturation` is
 //! explicitly enabled, and default sample labels to `"sample"` (for set ops)
 //! or `"s000001"`.. (for `matrix-export`) so input filenames and paths are
@@ -35,9 +35,10 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const GRK_HEADER_LEN: usize = 72;
 const GRK_DIGEST_START: usize = 40;
@@ -276,17 +277,54 @@ fn resolve_sample_names(n_samples: usize, supplied: Option<&[String]>) -> Result
     }
 }
 
-fn create_rw_part(part: &Path) -> Result<File> {
-    if confine::regular_or_absent(part)? {
-        fs::remove_file(part).with_context(|| format!("remove {}", part.display()))?;
+fn create_unique_rw_part_with_seq(
+    target: &Path,
+    pid: u32,
+    nanos: u128,
+    seq_counter: &AtomicU64,
+) -> Result<(PathBuf, File)> {
+    for _ in 0..1024 {
+        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+        let part = confine::suffixed(target, &format!(".part.{pid}.{seq}.{nanos}"));
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&part)
+        {
+            Ok(file) => return Ok((part, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("create {}", part.display())),
+        }
     }
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(part)
-        .with_context(|| format!("create {}", part.display()))
+    bail!(
+        "failed to allocate unique staging file for {}",
+        target.display()
+    )
+}
+
+/// Creates a unique per-run read-write staging file beside `target` using
+/// `O_CREAT | O_EXCL | O_NOFOLLOW` (mode `0o600`), retrying on `AlreadyExists`
+/// without ever removing any pre-existing file.
+fn create_unique_rw_part(target: &Path) -> Result<(PathBuf, File)> {
+    static PART_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos());
+    create_unique_rw_part_with_seq(target, pid, nanos, &PART_SEQ)
+}
+
+fn remove_owned_part(part: &Path, expected_dev_ino: (u64, u64)) {
+    if let Ok(m) = fs::symlink_metadata(part)
+        && m.file_type().is_file()
+        && (m.dev(), m.ino()) == expected_dev_ino
+    {
+        let _ = fs::remove_file(part);
+    }
 }
 
 /// Creates an anonymous (immediately unlinked on Unix) read-write temporary
@@ -363,6 +401,7 @@ fn hash_file_excluding_slot(file: &File, slot_start: usize, slot_end: usize) -> 
 struct StreamingGrkWriter {
     target: PathBuf,
     part: PathBuf,
+    part_dev_ino: (u64, u64),
     created_dirs: Vec<PathBuf>,
     writer: Option<BufWriter<File>>,
     name: String,
@@ -402,17 +441,26 @@ impl StreamingGrkWriter {
             spss::remove_created_dirs(&created_dirs);
             return Err(e);
         }
-        let part = confine::suffixed(path, ".part");
-        let file = match create_rw_part(&part) {
-            Ok(f) => f,
+        let (part, file) = match create_unique_rw_part(path) {
+            Ok(pair) => pair,
             Err(e) => {
                 spss::remove_created_dirs(&created_dirs);
                 return Err(e);
             }
         };
+        let part_dev_ino = match file.metadata() {
+            Ok(m) => (m.dev(), m.ino()),
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(&part);
+                spss::remove_created_dirs(&created_dirs);
+                return Err(e).with_context(|| format!("stat {}", part.display()));
+            }
+        };
         let mut this = Self {
             target: path.to_path_buf(),
             part,
+            part_dev_ino,
             created_dirs,
             writer: Some(BufWriter::with_capacity(128 * 1024, file)),
             name: name.to_string(),
@@ -526,9 +574,7 @@ impl Drop for StreamingGrkWriter {
     fn drop(&mut self) {
         self.writer = None;
         if !self.finished {
-            if confine::regular_or_absent(&self.part).unwrap_or(false) {
-                let _ = fs::remove_file(&self.part);
-            }
+            remove_owned_part(&self.part, self.part_dev_ino);
             spss::remove_created_dirs(&self.created_dirs);
         }
     }
@@ -537,6 +583,7 @@ impl Drop for StreamingGrkWriter {
 struct StreamingKtabWriter {
     target: PathBuf,
     part: PathBuf,
+    part_dev_ino: (u64, u64),
     created_dirs: Vec<PathBuf>,
     writer: Option<BufWriter<File>>,
     counts_spill: Option<BufWriter<File>>,
@@ -579,17 +626,26 @@ impl StreamingKtabWriter {
             spss::remove_created_dirs(&created_dirs);
             return Err(e);
         }
-        let part = confine::suffixed(path, ".part");
-        let file = match create_rw_part(&part) {
-            Ok(f) => f,
+        let (part, file) = match create_unique_rw_part(path) {
+            Ok(pair) => pair,
             Err(e) => {
                 spss::remove_created_dirs(&created_dirs);
                 return Err(e);
             }
         };
+        let part_dev_ino = match file.metadata() {
+            Ok(m) => (m.dev(), m.ino()),
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(&part);
+                spss::remove_created_dirs(&created_dirs);
+                return Err(e).with_context(|| format!("stat {}", part.display()));
+            }
+        };
         let mut this = Self {
             target: path.to_path_buf(),
             part,
+            part_dev_ino,
             created_dirs,
             writer: Some(BufWriter::with_capacity(128 * 1024, file)),
             counts_spill: None,
@@ -838,9 +894,7 @@ impl Drop for StreamingKtabWriter {
         self.writer = None;
         self.counts_spill = None;
         if !self.finished {
-            if confine::regular_or_absent(&self.part).unwrap_or(false) {
-                let _ = fs::remove_file(&self.part);
-            }
+            remove_owned_part(&self.part, self.part_dev_ino);
             spss::remove_created_dirs(&self.created_dirs);
         }
     }
@@ -937,7 +991,8 @@ fn validate_ktab_input_totals(
 
 /// Runs a streaming bucket-by-bucket merge-join set operation (`union`,
 /// `intersect`, `diff`, or `symdiff`) across 2 to `REVIEWED_COLUMNS` tables,
-/// streaming finished buckets one at a time into `<out_path>.part`.
+/// streaming finished buckets one at a time into a unique per-run staging file
+/// beside `out_path` before atomically renaming it into place.
 ///
 /// Refuses legacy `.kset` v1 (`GRMKSET1`, no header checksum) inputs unless
 /// `cfg.allow_unchecked_kset` is `true`, and validates every decoded v1 key
@@ -1599,6 +1654,17 @@ mod tests {
         pattern.chars().cycle().take(k).collect()
     }
 
+    fn is_staging_name(name: &str) -> bool {
+        name.ends_with(".part") || name.contains(".part.") || name.starts_with(".grm-ops-counts-")
+    }
+
+    fn assert_no_staging_files(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            assert!(!is_staging_name(&name), "leftover staging file: {name}");
+        }
+    }
+
     fn xor_byte_in_place(path: &Path, offset: u64, mask: u8) {
         let mut f = OpenOptions::new()
             .read(true)
@@ -2011,10 +2077,7 @@ mod tests {
                         !out_op.exists(),
                         "run_set_op wrote output despite {label} {phase} {kind}"
                     );
-                    assert!(
-                        !confine::suffixed(&out_op, ".part").exists(),
-                        "run_set_op left .part behind after {label} {phase} {kind}"
-                    );
+                    assert_no_staging_files(dir.path());
 
                     // Same check for export_matrix (leaves zero output or .part files).
                     fs::write(&target, raw).unwrap();
@@ -2266,6 +2329,7 @@ mod tests {
                     fs::read(&ref_out).unwrap(),
                     "{label}: streaming bytes differed from buffered reference writer"
                 );
+                assert_no_staging_files(dir.path());
             };
 
         compare_op_with_ref("union_ktab", SetOp::Union, false, true);
@@ -2318,6 +2382,7 @@ mod tests {
                 fs::read(&empty_ref).unwrap(),
                 "empty output (po={presence_only_out}) byte parity mismatch"
             );
+            assert_no_staging_files(dir.path());
         }
 
         // All-1 .ktab parity (intersect of two presence-only tables).
@@ -2353,6 +2418,7 @@ mod tests {
             fs::read(&ones_stream).unwrap(),
             fs::read(&ones_ref).unwrap()
         );
+        assert_no_staging_files(dir.path());
 
         // u128 (k = 64) parity with late non-1 transition and saturation.
         let k64 = 64usize;
@@ -2396,11 +2462,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read(&w_stream).unwrap(), fs::read(&w_ref).unwrap());
+        assert_no_staging_files(dir.path());
     }
 
     #[test]
     fn streaming_writer_invariants_and_drop_cleanup() {
-        // Synthetic inputs checking direct StreamingGrkWriter and StreamingKtabWriter guards.
+        // Synthetic inputs checking direct StreamingGrkWriter and StreamingKtabWriter guards,
+        // unique per-run staging creation/retry, and post-finish zero staging files.
+        use std::os::unix::fs::symlink;
+
         let dir = tempfile::tempdir().unwrap();
 
         // Out-of-order bucket and incomplete finish on StreamingGrkWriter.
@@ -2413,8 +2483,8 @@ mod tests {
         gw.write_bucket(0, 0, &[]).unwrap();
         assert!(gw.finish().is_err());
         assert!(!grk_nested.exists());
-        assert!(!confine::suffixed(&grk_nested, ".part").exists());
         assert!(!dir.path().join("new_grk_dir").exists());
+        assert_no_staging_files(dir.path());
 
         // Out-of-order bucket, bad payload, and inconsistent finish metadata on StreamingKtabWriter.
         let ktab_nested = dir.path().join("new_ktab_dir/sub/out.ktab");
@@ -2427,11 +2497,11 @@ mod tests {
         encode_bucket_keys(21, 0, &[synth_key_in_bucket_u64(21, 0, 1)], &mut k0);
         assert!(kw.write_bucket(0, 1, &k0, true, &[]).is_err());
         kw.write_bucket(0, 1, &k0, false, &[]).unwrap();
-        // Drop without finish: .part and freshly created dirs must be removed.
+        // Drop without finish: unique staging file and freshly created dirs must be removed.
         drop(kw);
         assert!(!ktab_nested.exists());
-        assert!(!confine::suffixed(&ktab_nested, ".part").exists());
         assert!(!dir.path().join("new_ktab_dir").exists());
+        assert_no_staging_files(dir.path());
 
         // Finish metadata checks on a full 1024-bucket ktab stream.
         let mut c0 = Vec::new();
@@ -2454,13 +2524,67 @@ mod tests {
                 "{label}: finish should reject inconsistent metadata"
             );
             assert!(!p.exists());
-            assert!(!confine::suffixed(&p, ".part").exists());
+            assert_no_staging_files(dir.path());
         }
+
+        // Successful finish for BOTH .grk and .ktab leaves zero staging files behind (kills F16).
+        let ok_grk = dir.path().join("ok_finish.grk");
+        let mut gw_ok =
+            StreamingGrkWriter::create(&ok_grk, "sample", 21, InputModality::Assembly).unwrap();
+        gw_ok.write_bucket(0, 1, &k0).unwrap();
+        for b in 1..BUCKETS {
+            gw_ok.write_bucket(b, 0, &[]).unwrap();
+        }
+        gw_ok.finish().unwrap();
+        assert_eq!(GrKsetReader::open_verified(&ok_grk).unwrap().n_kmers, 1);
+        assert_no_staging_files(dir.path());
+
+        let ok_ktab = dir.path().join("ok_finish.ktab");
+        let mut kw_ok =
+            StreamingKtabWriter::create(&ok_ktab, "sample", 21, InputModality::Reads).unwrap();
+        kw_ok.write_bucket(0, 1, &k0, true, &c0).unwrap();
+        for b in 1..BUCKETS {
+            kw_ok.write_bucket(b, 0, &[], true, &[]).unwrap();
+        }
+        kw_ok.finish(1, 5, 0, false).unwrap();
+        assert_eq!(KtabReader::open_verified(&ok_ktab).unwrap().n_kmers, 1);
+        assert_no_staging_files(dir.path());
+
+        // Unique staging helper retries past pre-existing regular files and symlinks without
+        // removing or following them, creates mode 0o600, and remove_owned_part checks inode.
+        let retry_dir = tempfile::tempdir().unwrap();
+        let target = retry_dir.path().join("race.ktab");
+        let existing_reg = confine::suffixed(&target, ".part.42.0.7");
+        fs::write(&existing_reg, b"other-run-bytes").unwrap();
+        let victim = retry_dir.path().join("victim.dat");
+        fs::write(&victim, b"victim-untouched").unwrap();
+        let existing_link = confine::suffixed(&target, ".part.42.1.7");
+        symlink(&victim, &existing_link).unwrap();
+
+        let seq = AtomicU64::new(0);
+        let (created_path, created_file) =
+            create_unique_rw_part_with_seq(&target, 42, 7, &seq).unwrap();
+        assert_eq!(created_path, confine::suffixed(&target, ".part.42.2.7"));
+        let created_meta = created_file.metadata().unwrap();
+        assert_eq!(created_meta.mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&existing_reg).unwrap(), b"other-run-bytes");
+        assert!(existing_link.is_symlink());
+        assert_eq!(fs::read(&victim).unwrap(), b"victim-untouched");
+
+        let dev_ino = (created_meta.dev(), created_meta.ino());
+        drop(created_file);
+        // Wrong (dev, ino) must NOT remove a file.
+        remove_owned_part(&existing_reg, dev_ino);
+        assert_eq!(fs::read(&existing_reg).unwrap(), b"other-run-bytes");
+        // Matching (dev, ino) removes ONLY our owned staging file.
+        remove_owned_part(&created_path, dev_ino);
+        assert!(!created_path.exists());
+        assert_eq!(fs::read(&existing_reg).unwrap(), b"other-run-bytes");
     }
 
     #[test]
     fn streaming_op_mid_stream_errors_leave_no_part_or_spill_and_preserve_existing_out() {
-        // Synthetic inputs ensuring failed streaming ops clean up .part and spill files,
+        // Synthetic inputs ensuring failed streaming ops clean up unique staging and spill files,
         // roll back new dirs, preserve pre-existing targets, and refuse symlinks / input overwrites.
         use std::os::unix::fs::symlink;
 
@@ -2508,15 +2632,7 @@ mod tests {
         .unwrap_err();
         assert!(format!("{err:#}").contains("allow-saturation"));
         assert_eq!(fs::read(&existing).unwrap(), b"existing-sentinel-bytes");
-        assert!(!confine::suffixed(&existing, ".part").exists());
-        for entry in fs::read_dir(dir.path()).unwrap() {
-            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-            assert!(!name.ends_with(".part"), "leftover .part: {name}");
-            assert!(
-                !name.starts_with(".grm-ops-counts-"),
-                "leftover spill: {name}"
-            );
-        }
+        assert_no_staging_files(dir.path());
 
         // 2) Nested non-existent parent dirs rolled back on mid-stream error.
         let nested_out = dir.path().join("fresh_dir/nested/fail.ktab");
@@ -2530,8 +2646,10 @@ mod tests {
             .is_err()
         );
         assert!(!dir.path().join("fresh_dir").exists());
+        assert_no_staging_files(dir.path());
 
-        // 3) Symlink at target and symlink at .part are both refused without modifying victim.
+        // 3) Symlink at target is refused without modifying victim; a pre-existing symlink
+        //    at legacy `<out>.part` is neither followed nor removed while unique staging succeeds.
         let victim = dir.path().join("victim.txt");
         fs::write(&victim, b"untouched").unwrap();
         let link_out = dir.path().join("link_out.ktab");
@@ -2546,21 +2664,31 @@ mod tests {
             .is_err()
         );
         assert_eq!(fs::read(&victim).unwrap(), b"untouched");
-        assert!(!confine::suffixed(&link_out, ".part").exists());
+        assert_no_staging_files(dir.path());
 
         let part_link_out = dir.path().join("part_link.ktab");
-        symlink(&victim, confine::suffixed(&part_link_out, ".part")).unwrap();
-        assert!(
-            run_set_op(
-                SetOp::Intersect,
-                &[a.clone(), b.clone()],
-                &part_link_out,
-                &SetOpConfig::default(),
-            )
-            .is_err()
-        );
+        let legacy_part_link = confine::suffixed(&part_link_out, ".part");
+        symlink(&victim, &legacy_part_link).unwrap();
+        run_set_op(
+            SetOp::Intersect,
+            &[a.clone(), b.clone()],
+            &part_link_out,
+            &SetOpConfig::default(),
+        )
+        .unwrap();
         assert_eq!(fs::read(&victim).unwrap(), b"untouched");
-        assert!(!part_link_out.exists());
+        assert!(legacy_part_link.is_symlink());
+        assert_eq!(
+            KtabReader::open_verified(&part_link_out).unwrap().n_kmers,
+            2
+        );
+        for entry in fs::read_dir(dir.path()).unwrap() {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            if name == "part_link.ktab.part" {
+                continue;
+            }
+            assert!(!is_staging_name(&name), "leftover staging file: {name}");
+        }
 
         // 4) Output colliding with an input is refused without modifying the input.
         let a_before = fs::read(&a).unwrap();
@@ -2684,7 +2812,7 @@ mod tests {
                 );
             }
             assert!(!op_out.exists());
-            assert!(!confine::suffixed(&op_out, ".part").exists());
+            assert_no_staging_files(dir.path());
 
             let mat_dir = dir.path().join(format!("bad_v1_mat_{label}"));
             let err_mat = export_matrix(
