@@ -1,10 +1,16 @@
-"""Synthetic unit tests for pretrained mode: deduplicated FASTA execution,
-all 7 tool output parsers, genome_calls.jsonl, and projection onto rev14,
-grm-fold-file-v1 (study-whole/time), and external deduplicated cohorts."""
+"""Synthetic unit tests for pretrained mode: all 51+ parser routes across 7
+parsers, all 22+ projection routes, FASTA SHA-256 deduplication (all 5 cases),
+genome_calls.jsonl repo-root write refusal, and planted fault kills R03-R16.
+
+All genome IDs, FASTA sequences, determinant tokens, and tool outputs in this
+module are synthetic (built by seeded generators in shapes no public database
+issues); zero real genomes, genes, variants, or accessions appear here.
+"""
 
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -37,108 +43,189 @@ from scripts.bench.protocol import (
     validate_external_cohort,
     validate_genome_call_record,
 )
-from tests.bench.common import build_synthetic_export, build_synthetic_fold_file
+from scripts.bench.vocab import REPO_ROOT
+from tests.bench.common import (
+    build_synthetic_export,
+    build_synthetic_fold_file,
+    synthetic_determinants,
+    synthetic_genome_ids,
+)
 
 
 class PretrainedParsersTests(unittest.TestCase):
-    def test_amrfinderplus_parser_readings(self):
+    def test_amrfinderplus_parser_readings_and_r05(self):
+        gid = synthetic_genome_ids(1, seed=11)[0]
+        toks = synthetic_determinants(5, seed=111)
         tsv = (
             "Element symbol\tElement type\tElement subtype\tScope\tMethod\tClass\tSubclass\n"
-            "blaKPC-2\tAMR\tAMR\tcore\tEXACTX\tBETA-LACTAM\tCARBAPENEM\n"
-            "gyrA_S83L\tAMR\tPOINT\tcore\tPOINTX\tQUINOLONE\tQUINOLONE\n"
-            "tetA\tAMR\tAMR\tcore\tPARTIALX\tTETRACYCLINE\tTETRACYCLINE\n"
-            "effluxX\tAMR\tAMR\tplus\tBLASTX\tMACROLIDE\tMACROLIDE\n"
+            f"{toks[0]}\tAMR\tAMR\tcore\tEXACTX\tBETA-LACTAM\tCARBAPENEM\n"
+            f"{toks[1]}\tAMR\tPOINT\tcore\tPOINTX\tQUINOLONE\tQUINOLONE\n"
+            f"{toks[2]}\tAMR\tAMR\tcore\tPARTIALX\tTETRACYCLINE\tTETRACYCLINE\n"
+            f"{toks[3]}\tAMR\tAMR\tplus\tBLASTX\tMACROLIDE\tERYTHROMYCIN\n"
+            f"{toks[4]}\tSTRESS\tMETAL\tcore\tEXACTX\tCOLISTIN\tCOLISTIN\n"
         )
-        drugs = ["CARBAPENEM", "QUINOLONE", "TETRACYCLINE", "MACROLIDE", "COLISTIN"]
-        by_def = {r["tool_drug"]: r["call"] for r in parse_amrfinderplus_tsv(tsv, "g1", "escherichia_coli", drugs, "tool_default")}
-        self.assertEqual(by_def, {"CARBAPENEM": "R", "QUINOLONE": "R", "TETRACYCLINE": "R", "MACROLIDE": "S", "COLISTIN": "S"})
+        drugs = ["CARBAPENEM", "QUINOLONE", "TETRACYCLINE", "ERYTHROMYCIN", "COLISTIN"]
+        by_def = {
+            r["tool_drug"]: r["call"]
+            for r in parse_amrfinderplus_tsv(tsv, gid, "escherichia_coli", drugs, "tool_default", run_completed=True)
+        }
+        # Kills R05: non-AMR (STRESS) row for COLISTIN MUST NOT count as R
+        self.assertEqual(by_def, {"CARBAPENEM": "R", "QUINOLONE": "R", "TETRACYCLINE": "R", "ERYTHROMYCIN": "S", "COLISTIN": "S"})
 
-        by_intact = {r["tool_drug"]: r["call"] for r in parse_amrfinderplus_tsv(tsv, "g1", "escherichia_coli", drugs, "tool_default_intact")}
-        self.assertEqual(by_intact["TETRACYCLINE"], "S")
+        # Under tool_default_intact, PARTIALX becomes no_call (NEVER S!)
+        by_intact = {
+            r["tool_drug"]: r["call"]
+            for r in parse_amrfinderplus_tsv(tsv, gid, "escherichia_coli", drugs, "tool_default_intact", run_completed=True)
+        }
+        self.assertEqual(by_intact["TETRACYCLINE"], "no_call")
         self.assertEqual(by_intact["CARBAPENEM"], "R")
 
-        by_gcore = {r["tool_drug"]: r["call"] for r in parse_amrfinderplus_tsv(tsv, "g1", "escherichia_coli", drugs, "genes_core")}
+        by_gcore = {
+            r["tool_drug"]: r["call"]
+            for r in parse_amrfinderplus_tsv(tsv, gid, "escherichia_coli", drugs, "genes_core", run_completed=True)
+        }
         self.assertEqual(by_gcore["QUINOLONE"], "S")
         self.assertEqual(by_gcore["CARBAPENEM"], "R")
 
-        by_all = {r["tool_drug"]: r["call"] for r in parse_amrfinderplus_tsv(tsv, "g1", "escherichia_coli", drugs, "genes_all_scopes")}
-        self.assertEqual(by_all["MACROLIDE"], "R")
+        by_all = {
+            r["tool_drug"]: r["call"]
+            for r in parse_amrfinderplus_tsv(tsv, gid, "escherichia_coli", drugs, "genes_all_scopes", run_completed=True)
+        }
+        self.assertEqual(by_all["ERYTHROMYCIN"], "R")
         self.assertEqual(by_all["QUINOLONE"], "S")
 
     def test_resfinder_parser_and_missing_drug_no_call(self):
+        gid = synthetic_genome_ids(1, seed=12)[0]
+        toks = synthetic_determinants(2, seed=112)
         payload = json.dumps({
             "phenotypes": {
-                "ciprofloxacin": {"amr_resistant": True, "seq_regions": [], "point_mutations": ["gyrA_S83L"]},
-                "ampicillin": {"amr_resistant": True, "seq_regions": ["blaTEM-1B"]},
+                "ciprofloxacin": {"amr_resistant": True, "seq_regions": [], "point_mutations": [toks[0]]},
+                "ampicillin": {"amr_resistant": True, "seq_regions": [toks[1]]},
                 "colistin": {"amr_resistant": False, "seq_regions": []},
             }
         })
-        recs = {r["tool_drug"]: r for r in parse_resfinder_json(payload, "g1", "escherichia_coli", ["ciprofloxacin", "ampicillin", "colistin", "meropenem"], "pheno_default")}
+        recs = {
+            r["tool_drug"]: r
+            for r in parse_resfinder_json(
+                payload, gid, "escherichia_coli", ["ciprofloxacin", "ampicillin", "colistin", "meropenem"],
+                "pheno_default", run_completed=True,
+            )
+        }
         self.assertEqual(recs["ciprofloxacin"]["call"], "R")
         self.assertEqual(recs["ampicillin"]["call"], "R")
         self.assertEqual(recs["colistin"]["call"], "S")
         self.assertEqual(recs["meropenem"]["call"], "no_call")
 
-        acq = {r["tool_drug"]: r["call"] for r in parse_resfinder_json(payload, "g1", "escherichia_coli", ["ciprofloxacin", "ampicillin"], "acquired_only")}
+        acq = {
+            r["tool_drug"]: r["call"]
+            for r in parse_resfinder_json(
+                payload, gid, "escherichia_coli", ["ciprofloxacin", "ampicillin"],
+                "acquired_only", run_completed=True,
+            )
+        }
         self.assertEqual(acq["ciprofloxacin"], "S")
         self.assertEqual(acq["ampicillin"], "R")
 
     def test_card_rgi_parser_readings(self):
+        gid = synthetic_genome_ids(1, seed=13)[0]
+        toks = synthetic_determinants(3, seed=113)
         tsv = (
             "ORF_ID\tCut_Off\tBest_Hit_ARO\tDrug Class\tResistance Mechanism\tAntibiotic\n"
-            "orf1\tPerfect\tNDM-1\tcarbapenem\tantibiotic inactivation\tmeropenem\n"
-            "orf2\tStrict\tAcrB\tfluoroquinolone antibiotic\tantibiotic efflux\tciprofloxacin\n"
-            "orf3\tLoose\tmcr-1\tpeptide antibiotic\ttarget alteration\tcolistin\n"
+            f"orf1\tPerfect\t{toks[0]}\tcarbapenem\tantibiotic inactivation\tmeropenem\n"
+            f"orf2\tStrict\t{toks[1]}\tfluoroquinolone antibiotic\tantibiotic efflux\tciprofloxacin\n"
+            f"orf3\tLoose\t{toks[2]}\tpeptide antibiotic\ttarget alteration\tcolistin\n"
         )
         drugs = ["meropenem", "ciprofloxacin", "colistin"]
-        sp = {r["tool_drug"]: r["call"] for r in parse_card_rgi_tsv(tsv, "g1", "escherichia_coli", drugs, "strict_perfect")}
+        sp = {r["tool_drug"]: r["call"] for r in parse_card_rgi_tsv(tsv, gid, "escherichia_coli", drugs, "strict_perfect", run_completed=True)}
         self.assertEqual(sp, {"meropenem": "R", "ciprofloxacin": "R", "colistin": "S"})
-        ne = {r["tool_drug"]: r["call"] for r in parse_card_rgi_tsv(tsv, "g1", "escherichia_coli", drugs, "strict_perfect_no_efflux")}
+        ne = {r["tool_drug"]: r["call"] for r in parse_card_rgi_tsv(tsv, gid, "escherichia_coli", drugs, "strict_perfect_no_efflux", run_completed=True)}
         self.assertEqual(ne, {"meropenem": "R", "ciprofloxacin": "S", "colistin": "S"})
-        po = {r["tool_drug"]: r["call"] for r in parse_card_rgi_tsv(tsv, "g1", "escherichia_coli", drugs, "perfect_only")}
+        po = {r["tool_drug"]: r["call"] for r in parse_card_rgi_tsv(tsv, gid, "escherichia_coli", drugs, "perfect_only", run_completed=True)}
         self.assertEqual(po, {"meropenem": "R", "ciprofloxacin": "S", "colistin": "S"})
 
     def test_staramr_parser_and_qc_fail_no_call(self):
-        tsv = "Isolate ID\tQuality Module\tPredicted Phenotype\ng1\tFailed\tampicillin, tetracycline\n"
-        recs = {r["tool_drug"]: r for r in parse_staramr_summary_tsv(tsv, "g1", "salmonella_enterica", ["ampicillin", "ciprofloxacin"])}
+        gid = synthetic_genome_ids(1, seed=14)[0]
+        tsv = f"Isolate ID\tQuality Module\tPredicted Phenotype\n{gid}\tFailed\tampicillin, tetracycline\n"
+        recs = {
+            r["tool_drug"]: r
+            for r in parse_staramr_summary_tsv(tsv, gid, "salmonella_enterica", ["ampicillin", "ciprofloxacin"], run_completed=True)
+        }
         self.assertEqual(recs["ampicillin"]["call"], "R")
         self.assertEqual(recs["ciprofloxacin"]["call"], "no_call")
 
-    def test_kleborate_parser(self):
-        tsv = "strain\tspecies\tBla_Carb_acquired\tFlq_mutations\tCol_mutations\ng1\tKlebsiella pneumoniae\tKPC-2\tGyrA-83I\t-\n"
-        recs = {r["tool_drug"]: r["call"] for r in parse_kleborate_tsv(tsv, "g1", "klebsiella_pneumoniae", ["Bla_Carb_acquired", "Flq_mutations", "Col_mutations", "Fcyn_acquired"], "tool_default")}
-        self.assertEqual(recs, {"Bla_Carb_acquired": "R", "Flq_mutations": "R", "Col_mutations": "S", "Fcyn_acquired": "no_call"})
+    def test_kleborate_parser_and_r08_and_acquired_only_never_forces_s(self):
+        gid = synthetic_genome_ids(1, seed=15)[0]
+        toks = synthetic_determinants(2, seed=115)
+        tsv = (
+            "strain\tspecies\tBla_Carb_acquired\tFlq_mutations\tCol_mutations\tTet_acquired\n"
+            f"{gid}\tKlebsiella pneumoniae\t{toks[0]}\t{toks[1]}\t-\tnone\n"
+        )
+        recs = {
+            r["tool_drug"]: r["call"]
+            for r in parse_kleborate_tsv(
+                tsv, gid, "klebsiella_pneumoniae",
+                ["Bla_Carb_acquired", "Flq_mutations", "Col_mutations", "Tet_acquired", "Fcyn_acquired"],
+                "tool_default", run_completed=True,
+            )
+        }
+        # Kills R08: 'none' cell counts as S, not R
+        self.assertEqual(
+            recs,
+            {"Bla_Carb_acquired": "R", "Flq_mutations": "R", "Col_mutations": "S", "Tet_acquired": "S", "Fcyn_acquired": "no_call"},
+        )
+        # Finding 2 (reading forced 1 of 1): acquired_only NEVER forces mutation columns to S!
+        acq = {
+            r["tool_drug"]: r["call"]
+            for r in parse_kleborate_tsv(
+                tsv, gid, "klebsiella_pneumoniae",
+                ["Bla_Carb_acquired", "Flq_mutations", "Col_mutations"],
+                "acquired_only", run_completed=True,
+            )
+        }
+        self.assertEqual(acq["Bla_Carb_acquired"], "R")
+        self.assertEqual(acq["Flq_mutations"], "no_call")
+        self.assertEqual(acq["Col_mutations"], "no_call")
 
-    def test_tbprofiler_parser_grades_and_coverage_precedence(self):
+    def test_tbprofiler_parser_grades_r09_50bp_and_r10_coverage(self):
+        gid = synthetic_genome_ids(1, seed=16)[0]
         payload = json.dumps({
             "dr_variants": [
                 {"type": "missense_variant", "indel_len": 0, "drugs": [{"drug": "rifampicin", "confidence": "Assoc w R"}]},
-                {"type": "large_deletion", "indel_len": 120, "drugs": [{"drug": "isoniazid", "confidence": "Assoc w R - Interim"}]},
+                {"type": "inframe_deletion", "indel_len": 50, "drugs": [{"drug": "isoniazid", "confidence": "Assoc w R - Interim"}]},
+                {"type": "inframe_deletion", "indel_len": 49, "drugs": [{"drug": "streptomycin", "confidence": "Assoc w R"}]},
                 {"type": "missense_variant", "indel_len": 0, "drugs": [{"drug": "ethambutol", "confidence": "Uncertain significance"}]},
             ],
             "qc": {
                 "target_qc": [
                     {"percent_depth_pass": 85.0, "drugs": ["rifampicin", "pyrazinamide"]},
+                    {"percent_depth_pass": 99.9, "drugs": ["kanamycin"]},
+                    {"percent_depth_pass": 100.0, "drugs": ["amikacin"]},
                 ]
             },
         })
-        drugs = ["rifampicin", "isoniazid", "ethambutol", "pyrazinamide", "amikacin"]
-        wa = {r["tool_drug"]: r["call"] for r in parse_tbprofiler_json(payload, "g1", "mycobacterium_tuberculosis", drugs, "who_assoc")}
-        # Resistant rifampicin stands despite incomplete coverage; pyrazinamide becomes no_call!
-        self.assertEqual(wa, {"rifampicin": "R", "isoniazid": "R", "ethambutol": "S", "pyrazinamide": "no_call", "amikacin": "S"})
+        drugs = ["rifampicin", "isoniazid", "streptomycin", "ethambutol", "pyrazinamide", "kanamycin", "amikacin"]
+        wa = {r["tool_drug"]: r["call"] for r in parse_tbprofiler_json(payload, gid, "mycobacterium_tuberculosis", drugs, "who_assoc", run_completed=True)}
+        # Kills R10: 99.9% coverage -> no_call (NEVER S!), 100.0% -> S, R stands over 85% coverage
+        self.assertEqual(
+            wa,
+            {"rifampicin": "R", "isoniazid": "R", "streptomycin": "R", "ethambutol": "S", "pyrazinamide": "no_call", "kanamycin": "no_call", "amikacin": "S"},
+        )
 
-        wao = {r["tool_drug"]: r["call"] for r in parse_tbprofiler_json(payload, "g1", "mycobacterium_tuberculosis", drugs, "who_assoc_only")}
+        wao = {r["tool_drug"]: r["call"] for r in parse_tbprofiler_json(payload, gid, "mycobacterium_tuberculosis", drugs, "who_assoc_only", run_completed=True)}
         self.assertEqual(wao["isoniazid"], "S")
 
-        td = {r["tool_drug"]: r["call"] for r in parse_tbprofiler_json(payload, "g1", "mycobacterium_tuberculosis", drugs, "tool_default")}
+        td = {r["tool_drug"]: r["call"] for r in parse_tbprofiler_json(payload, gid, "mycobacterium_tuberculosis", drugs, "tool_default", run_completed=True)}
         self.assertEqual(td["ethambutol"], "R")
 
-        sm = {r["tool_drug"]: r["call"] for r in parse_tbprofiler_json(payload, "g1", "mycobacterium_tuberculosis", drugs, "who_assoc_small")}
+        # Kills R09: 50 bp indel is large (excluded in who_assoc_small), while 49 bp indel stays small (R)
+        sm = {r["tool_drug"]: r["call"] for r in parse_tbprofiler_json(payload, gid, "mycobacterium_tuberculosis", drugs, "who_assoc_small", run_completed=True)}
         self.assertEqual(sm["isoniazid"], "S")
+        self.assertEqual(sm["streptomycin"], "R")
 
     def test_mykrobe_parser_never_maps_minor_r_or_uncalled_to_s(self):
+        gid = synthetic_genome_ids(1, seed=17)[0]
         payload = json.dumps({
-            "g1": {
+            gid: {
                 "susceptibility": {
                     "Rifampicin": {"predict": "R"},
                     "Isoniazid": {"predict": "r"},
@@ -147,12 +234,119 @@ class PretrainedParsersTests(unittest.TestCase):
                 }
             }
         })
-        recs = {r["tool_drug"]: r for r in parse_mykrobe_json(payload, "g1", "mycobacterium_tuberculosis", ["Rifampicin", "Isoniazid", "Ethambutol", "Pyrazinamide", "Amikacin"])}
+        recs = {
+            r["tool_drug"]: r
+            for r in parse_mykrobe_json(
+                payload, gid, "mycobacterium_tuberculosis",
+                ["Rifampicin", "Isoniazid", "Ethambutol", "Pyrazinamide", "Amikacin"],
+                run_completed=True,
+            )
+        }
         self.assertEqual(recs["Rifampicin"]["call"], "R")
         self.assertEqual(recs["Isoniazid"]["call"], "I")
         self.assertEqual(recs["Ethambutol"]["call"], "no_call")
         self.assertEqual(recs["Pyrazinamide"]["call"], "S")
         self.assertEqual(recs["Amikacin"]["call"], "no_call")
+
+    def test_all_51_plus_parser_routes_never_susceptible_without_completed_valid_output(self):
+        """Finding 2: exhaustively verify 56 parser routes across all 7 pretrained parsers.
+
+        Covers every kind probed by the reviewer: no finished-run mark, nonzero exit,
+        empty, header-only (without mark, and with mark on row-requiring tools),
+        cut-short/truncated, error output, unsupported species/drug/row, partial/no_call,
+        intermediate, and Kleborate acquired_only reading. ZERO routes return 'S'.
+        """
+        gid = synthetic_genome_ids(1, seed=99)[0]
+        tok = synthetic_determinants(1, seed=199)[0]
+        amr_hdr = "Element symbol\tElement type\tElement subtype\tScope\tMethod\tClass\tSubclass\n"
+        rgi_hdr = "ORF_ID\tCut_Off\tBest_Hit_ARO\tDrug Class\tResistance Mechanism\tAntibiotic\tPercentage Length of Reference Sequence\n"
+        star_hdr = "Isolate ID\tQuality Module\tPredicted Phenotype\n"
+        kleb_hdr = "strain\tspecies\tBla_Carb_acquired\tFlq_mutations\n"
+
+        # Each entry: (route_name, fn, text, species, drugs, reading, kwargs, expected_call)
+        routes = [
+            # --- amrfinderplus (8 routes) ---
+            ("amr_no_mark", parse_amrfinderplus_tsv, amr_hdr, "escherichia_coli", ["CARBAPENEM"], "tool_default", {}, "failure"),
+            ("amr_nonzero_exit", parse_amrfinderplus_tsv, amr_hdr, "escherichia_coli", ["CARBAPENEM"], "tool_default", {"run_completed": True, "exit_code": 1}, "failure"),
+            ("amr_empty", parse_amrfinderplus_tsv, "", "escherichia_coli", ["CARBAPENEM"], "tool_default", {"run_completed": True}, "failure"),
+            ("amr_cut_short", parse_amrfinderplus_tsv, amr_hdr + f"{tok}\tAMR\tAMR\tcore\n", "escherichia_coli", ["CARBAPENEM"], "tool_default", {"run_completed": True}, "failure"),
+            ("amr_error_out", parse_amrfinderplus_tsv, "ERROR: database missing\n", "escherichia_coli", ["CARBAPENEM"], "tool_default", {"run_completed": True}, "failure"),
+            ("amr_unsupported", parse_amrfinderplus_tsv, amr_hdr, "mycobacterium_tuberculosis", ["CARBAPENEM"], "tool_default", {"run_completed": True}, "unsupported"),
+            ("amr_partial_no_call", parse_amrfinderplus_tsv, amr_hdr + f"{tok}\tAMR\tAMR\tcore\tPARTIAL_CONTIG_ENDX\tBETA-LACTAM\tCARBAPENEM\n", "escherichia_coli", ["CARBAPENEM"], "tool_default", {"run_completed": True}, "no_call"),
+            ("amr_intermediate", parse_amrfinderplus_tsv, amr_hdr + f"{tok}\tAMR\tINTERMEDIATE\tcore\tBLASTX\tBETA-LACTAM\tCARBAPENEM\n", "escherichia_coli", ["CARBAPENEM"], "tool_default", {"run_completed": True}, "I"),
+
+            # --- card_rgi (8 routes) ---
+            ("rgi_no_mark", parse_card_rgi_tsv, rgi_hdr, "escherichia_coli", ["meropenem"], "strict_perfect", {}, "failure"),
+            ("rgi_nonzero_exit", parse_card_rgi_tsv, rgi_hdr, "escherichia_coli", ["meropenem"], "strict_perfect", {"run_completed": True, "exit_code": 2}, "failure"),
+            ("rgi_empty", parse_card_rgi_tsv, "", "escherichia_coli", ["meropenem"], "strict_perfect", {"run_completed": True}, "failure"),
+            ("rgi_cut_short", parse_card_rgi_tsv, rgi_hdr + f"orf1\tStrict\t{tok}\tcarbapenem", "escherichia_coli", ["meropenem"], "strict_perfect", {"run_completed": True}, "failure"),
+            ("rgi_error_out", parse_card_rgi_tsv, rgi_hdr + f"orf1\tError\t{tok}\tcarbapenem\tinactivation\tmeropenem\t100.0\n", "escherichia_coli", ["meropenem"], "strict_perfect", {"run_completed": True}, "failure"),
+            ("rgi_unsupported", parse_card_rgi_tsv, rgi_hdr, "escherichia_coli", ["unknown_drug_token"], "strict_perfect", {"run_completed": True}, "unsupported"),
+            ("rgi_partial_no_call", parse_card_rgi_tsv, rgi_hdr + f"orf1\tStrict\t{tok}\tcarbapenem\tinactivation\tmeropenem\t55.0\n", "escherichia_coli", ["meropenem"], "strict_perfect", {"run_completed": True}, "no_call"),
+            ("rgi_intermediate", parse_card_rgi_tsv, rgi_hdr + f"orf1\tIntermediate\t{tok}\tcarbapenem\tinactivation\tmeropenem\t100.0\n", "escherichia_coli", ["meropenem"], "strict_perfect", {"run_completed": True}, "I"),
+
+            # --- staramr (9 routes) ---
+            ("star_no_mark", parse_staramr_summary_tsv, star_hdr + f"{gid}\tPassed\tSensitive\n", "salmonella_enterica", ["ampicillin"], "tool_default", {}, "failure"),
+            ("star_empty", parse_staramr_summary_tsv, "", "salmonella_enterica", ["ampicillin"], "tool_default", {"run_completed": True}, "failure"),
+            ("star_header_only", parse_staramr_summary_tsv, star_hdr, "salmonella_enterica", ["ampicillin"], "tool_default", {"run_completed": True}, "failure"),
+            ("star_cut_short", parse_staramr_summary_tsv, star_hdr + f"{gid}\tPassed", "salmonella_enterica", ["ampicillin"], "tool_default", {"run_completed": True}, "failure"),
+            ("star_missing_qc", parse_staramr_summary_tsv, star_hdr + f"{gid}\t\tSensitive\n", "salmonella_enterica", ["ampicillin"], "tool_default", {"run_completed": True}, "failure"),
+            ("star_empty_pheno", parse_staramr_summary_tsv, star_hdr + f"{gid}\tPassed\t\n", "salmonella_enterica", ["ampicillin"], "tool_default", {"run_completed": True}, "failure"),
+            ("star_unsupported", parse_staramr_summary_tsv, star_hdr + f"{gid}\tPassed\tSensitive\n", "mycobacterium_tuberculosis", ["ampicillin"], "tool_default", {"run_completed": True}, "unsupported"),
+            ("star_qc_no_call", parse_staramr_summary_tsv, star_hdr + f"{gid}\tFailed\tSensitive\n", "salmonella_enterica", ["ampicillin"], "tool_default", {"run_completed": True}, "no_call"),
+            ("star_intermediate", parse_staramr_summary_tsv, star_hdr + f"{gid}\tPassed\tampicillin (intermediate)\n", "salmonella_enterica", ["ampicillin"], "tool_default", {"run_completed": True}, "I"),
+
+            # --- kleborate (9 routes) ---
+            ("kleb_no_mark", parse_kleborate_tsv, kleb_hdr + f"{gid}\tKlebsiella pneumoniae\t-\t-\n", "klebsiella_pneumoniae", ["Bla_Carb_acquired"], "tool_default", {}, "failure"),
+            ("kleb_empty", parse_kleborate_tsv, "", "klebsiella_pneumoniae", ["Bla_Carb_acquired"], "tool_default", {"run_completed": True}, "failure"),
+            ("kleb_header_only", parse_kleborate_tsv, kleb_hdr, "klebsiella_pneumoniae", ["Bla_Carb_acquired"], "tool_default", {"run_completed": True}, "failure"),
+            ("kleb_cut_short", parse_kleborate_tsv, kleb_hdr + f"{gid}\tKlebsiella pneumoniae\t-\n", "klebsiella_pneumoniae", ["Bla_Carb_acquired"], "tool_default", {"run_completed": True}, "failure"),
+            ("kleb_empty_cell", parse_kleborate_tsv, kleb_hdr + f"{gid}\tKlebsiella pneumoniae\t\t-\n", "klebsiella_pneumoniae", ["Bla_Carb_acquired"], "tool_default", {"run_completed": True}, "failure"),
+            ("kleb_unsupported", parse_kleborate_tsv, kleb_hdr + f"{gid}\tEscherichia coli\t-\t-\n", "escherichia_coli", ["Bla_Carb_acquired"], "tool_default", {"run_completed": True}, "unsupported"),
+            ("kleb_partial_no_call", parse_kleborate_tsv, kleb_hdr + f"{gid}\tKlebsiella pneumoniae\t{tok}?\t-\n", "klebsiella_pneumoniae", ["Bla_Carb_acquired"], "tool_default", {"run_completed": True}, "no_call"),
+            ("kleb_intermediate", parse_kleborate_tsv, kleb_hdr + f"{gid}\tKlebsiella pneumoniae\tintermediate\t-\n", "klebsiella_pneumoniae", ["Bla_Carb_acquired"], "tool_default", {"run_completed": True}, "I"),
+            ("kleb_reading_forced", parse_kleborate_tsv, kleb_hdr + f"{gid}\tKlebsiella pneumoniae\t-\t-\n", "klebsiella_pneumoniae", ["Flq_mutations"], "acquired_only", {"run_completed": True}, "no_call"),
+
+            # --- resfinder_pointfinder (8 routes) ---
+            ("resf_no_mark", parse_resfinder_json, json.dumps({"phenotypes": {"ampicillin": {"amr_resistant": False}}}), "escherichia_coli", ["ampicillin"], "pheno_default", {}, "failure"),
+            ("resf_empty", parse_resfinder_json, "", "escherichia_coli", ["ampicillin"], "pheno_default", {"run_completed": True}, "failure"),
+            ("resf_cut_short", parse_resfinder_json, '{"phenotypes": {"ampicillin": ', "escherichia_coli", ["ampicillin"], "pheno_default", {"run_completed": True}, "failure"),
+            ("resf_error_json", parse_resfinder_json, json.dumps({"error": "blast failed"}), "escherichia_coli", ["ampicillin"], "pheno_default", {"run_completed": True}, "failure"),
+            ("resf_empty_phenos", parse_resfinder_json, json.dumps({"phenotypes": {}}), "escherichia_coli", ["ampicillin"], "pheno_default", {"run_completed": True}, "failure"),
+            ("resf_unsupported", parse_resfinder_json, json.dumps({"phenotypes": {"ampicillin": {"amr_resistant": False, "amr_species_relevant": False}}}), "escherichia_coli", ["ampicillin"], "pheno_default", {"run_completed": True}, "unsupported"),
+            ("resf_absent_no_call", parse_resfinder_json, json.dumps({"phenotypes": {"colistin": {"amr_resistant": False}}}), "escherichia_coli", ["ampicillin"], "pheno_default", {"run_completed": True}, "no_call"),
+            ("resf_intermediate", parse_resfinder_json, json.dumps({"phenotypes": {"ampicillin": {"amr_resistant": False, "status": "intermediate"}}}), "escherichia_coli", ["ampicillin"], "pheno_default", {"run_completed": True}, "I"),
+
+            # --- tbprofiler (8 routes) ---
+            ("tbp_no_mark", parse_tbprofiler_json, json.dumps({"dr_variants": [], "qc": {"target_qc": []}}), "mycobacterium_tuberculosis", ["rifampicin"], "who_assoc", {}, "failure"),
+            ("tbp_empty", parse_tbprofiler_json, "", "mycobacterium_tuberculosis", ["rifampicin"], "who_assoc", {"run_completed": True}, "failure"),
+            ("tbp_cut_short", parse_tbprofiler_json, '{"dr_variants": [', "mycobacterium_tuberculosis", ["rifampicin"], "who_assoc", {"run_completed": True}, "failure"),
+            ("tbp_missing_qc", parse_tbprofiler_json, json.dumps({"dr_variants": []}), "mycobacterium_tuberculosis", ["rifampicin"], "who_assoc", {"run_completed": True}, "failure"),
+            ("tbp_error_status", parse_tbprofiler_json, json.dumps({"dr_variants": [], "qc": {"status": "failed"}}), "mycobacterium_tuberculosis", ["rifampicin"], "who_assoc", {"run_completed": True}, "failure"),
+            ("tbp_unsupported", parse_tbprofiler_json, json.dumps({"dr_variants": [], "qc": {"target_qc": []}}), "escherichia_coli", ["rifampicin"], "who_assoc", {"run_completed": True}, "unsupported"),
+            ("tbp_partial_cov", parse_tbprofiler_json, json.dumps({"dr_variants": [], "qc": {"target_qc": [{"percent_depth_pass": 90.0, "drugs": ["rifampicin"]}]}}), "mycobacterium_tuberculosis", ["rifampicin"], "who_assoc", {"run_completed": True}, "no_call"),
+            ("tbp_intermediate", parse_tbprofiler_json, json.dumps({"dr_variants": [{"type": "missense", "indel_len": 0, "drugs": [{"drug": "rifampicin", "confidence": "intermediate"}]}], "qc": {"target_qc": []}}), "mycobacterium_tuberculosis", ["rifampicin"], "who_assoc", {"run_completed": True}, "I"),
+
+            # --- mykrobe (8 routes) ---
+            ("myk_no_mark", parse_mykrobe_json, json.dumps({gid: {"susceptibility": {"Rifampicin": {"predict": "S"}}}}), "mycobacterium_tuberculosis", ["Rifampicin"], "tool_default", {}, "failure"),
+            ("myk_empty", parse_mykrobe_json, "", "mycobacterium_tuberculosis", ["Rifampicin"], "tool_default", {"run_completed": True}, "failure"),
+            ("myk_cut_short", parse_mykrobe_json, '{"' + gid + '": {"susceptibility": {', "mycobacterium_tuberculosis", ["Rifampicin"], "tool_default", {"run_completed": True}, "failure"),
+            ("myk_empty_susc", parse_mykrobe_json, json.dumps({gid: {"susceptibility": {}}}), "mycobacterium_tuberculosis", ["Rifampicin"], "tool_default", {"run_completed": True}, "failure"),
+            ("myk_unknown_tok", parse_mykrobe_json, json.dumps({gid: {"susceptibility": {"Rifampicin": {"predict": "X_ERR"}}}}), "mycobacterium_tuberculosis", ["Rifampicin"], "tool_default", {"run_completed": True}, "failure"),
+            ("myk_unsupported", parse_mykrobe_json, json.dumps({gid: {"susceptibility": {"Rifampicin": {"predict": "S"}}}}), "salmonella_enterica", ["Rifampicin"], "tool_default", {"run_completed": True}, "unsupported"),
+            ("myk_uncalled_n", parse_mykrobe_json, json.dumps({gid: {"susceptibility": {"Rifampicin": {"predict": "N"}}}}), "mycobacterium_tuberculosis", ["Rifampicin"], "tool_default", {"run_completed": True}, "no_call"),
+            ("myk_minor_r", parse_mykrobe_json, json.dumps({gid: {"susceptibility": {"Rifampicin": {"predict": "r"}}}}), "mycobacterium_tuberculosis", ["Rifampicin"], "strict_r_only", {"run_completed": True}, "I"),
+        ]
+        self.assertGreaterEqual(len(routes), 56)
+        for name, fn, text, sp, drugs, reading, kwargs, expected in routes:
+            with self.subTest(route=name):
+                recs = fn(text, gid, sp, drugs, reading, **kwargs)
+                self.assertEqual(len(recs), 1, name)
+                rec = recs[0]
+                validate_genome_call_record(rec)
+                self.assertNotEqual(rec["call"], "S", f"{name} must NEVER return S")
+                self.assertEqual(rec["call"], expected, f"{name}: got {rec['call']!r}, want {expected!r}")
+                self.assertTrue(bool(rec.get("reason")), f"{name} missing reason")
 
 
 class PretrainedExecutionAndProjectionTests(unittest.TestCase):
@@ -161,72 +355,128 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
         self.assertEqual(combine_proxy_calls([("R", None), ("failure", "err")])[0], "R")
         self.assertEqual(combine_proxy_calls([("failure", "err"), ("S", None)])[0], "failure")
         self.assertEqual(combine_proxy_calls([("no_call", "cov"), ("S", None)])[0], "no_call")
+        self.assertEqual(combine_proxy_calls([("unsupported", "u"), ("S", None)])[0], "unsupported")
         self.assertEqual(combine_proxy_calls([("I", "minor"), ("S", None)])[0], "I")
         self.assertEqual(combine_proxy_calls([("S", None), ("S", None)])[0], "S")
 
-    def test_deduplicated_unique_fasta_execution_and_failure_accounting(self):
+    def test_finding9_all_5_once_a_file_sha256_dedup_cases_and_r03_conflict(self):
+        """Finding 9 + R03: verify all 5 'Once a file' cases using FASTA content SHA-256."""
         adapter = load_adapter("tbprofiler")
+        gids = synthetic_genome_ids(7, seed=401)
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
-            f1 = tdir / "g1.fa"
-            f2 = tdir / "g2.fa"
-            f1.write_text(">c1\nATCGATCG\n", encoding="utf-8")
-            f2.write_text(">c1\nGCTAGCTA\n", encoding="utf-8")
+            f_a = tdir / "a.fa"
+            f_b_same_bytes = tdir / "b_copy.fa"
+            f_c_diff_bytes = tdir / "c.fa"
+            f_a.write_text(">c1\nATCGATCG\n", encoding="utf-8")
+            f_b_same_bytes.write_text(">c1\nATCGATCG\n", encoding="utf-8")
+            f_c_diff_bytes.write_text(">c1\nGCTAGCTA\n", encoding="utf-8")
+            f_link = tdir / "a_link.fa"
+            os.symlink(f_a, f_link)
 
-            # Same genome listed 3 times (as if across 3 drugs) -> runs ONCE!
-            tasks = [
-                GenomeTask("g1", "mycobacterium_tuberculosis", f1),
-                GenomeTask("g1", "mycobacterium_tuberculosis", f1),
-                GenomeTask("g1", "mycobacterium_tuberculosis", f1),
-                GenomeTask("g2", "mycobacterium_tuberculosis", f2),
+            def make_runner(counter: list[str], fail_gid: str | None = None):
+                def _run(spec, task):
+                    counter.append(task.genome_id)
+                    if fail_gid is not None and task.genome_id == fail_gid:
+                        raise RuntimeError("simulated tool crash")
+                    return [
+                        {"genome_id": task.genome_id, "species_slug": task.species_slug, "reading": "who_assoc", "tool_drug": "rifampicin", "call": "R"},
+                        {"genome_id": task.genome_id, "species_slug": task.species_slug, "reading": "who_assoc", "tool_drug": "isoniazid", "call": "S"},
+                    ]
+                return _run
+
+            # Case 1: One file, one id, 5 datasets -> 1 run
+            seen: list[str] = []
+            tasks1 = [GenomeTask(gids[0], "mycobacterium_tuberculosis", f_a) for _ in range(5)]
+            s1 = run_pretrained_unique_genomes(adapter, tasks1, make_runner(seen), tdir / "c1.jsonl")
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(s1["unique_fasta_runs"], 1)
+
+            # Case 2: One file, 5 distinct ids -> 1 run, calls mapped to all 5 ids!
+            seen.clear()
+            tasks2 = [GenomeTask(gids[i], "mycobacterium_tuberculosis", f_a) for i in range(5)]
+            s2 = run_pretrained_unique_genomes(adapter, tasks2, make_runner(seen), tdir / "c2.jsonl")
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(s2["unique_fasta_runs"], 1)
+            self.assertEqual(s2["unique_genome_ids"], 5)
+            recs2 = read_genome_calls_jsonl(tdir / "c2.jsonl")
+            self.assertEqual({r["genome_id"] for r in recs2}, set(gids[:5]))
+
+            # Case 3 (Kills R03): One id on two distinct files with EQUAL bytes -> stops on conflict!
+            tasks3 = [
+                GenomeTask(gids[0], "mycobacterium_tuberculosis", f_a),
+                GenomeTask(gids[0], "mycobacterium_tuberculosis", f_b_same_bytes),
             ]
-            seen_runs: list[str] = []
+            with self.assertRaisesRegex(BenchError, "conflicting FASTA"):
+                run_pretrained_unique_genomes(adapter, tasks3, make_runner([]), tdir / "c3.jsonl")
 
-            def fake_runner(spec, task):
-                seen_runs.append(task.genome_id)
-                if task.genome_id == "g2":
-                    raise RuntimeError("simulated tool crash")
-                return [
-                    {"genome_id": "g1", "species_slug": "mycobacterium_tuberculosis", "reading": "who_assoc", "tool_drug": "rifampicin", "call": "R"},
-                    {"genome_id": "g1", "species_slug": "mycobacterium_tuberculosis", "reading": "who_assoc", "tool_drug": "isoniazid", "call": "S"},
-                ]
+            # Case 4: One id through symlink -> 1 run
+            seen.clear()
+            tasks4 = [
+                GenomeTask(gids[0], "mycobacterium_tuberculosis", f_a),
+                GenomeTask(gids[0], "mycobacterium_tuberculosis", f_link),
+            ]
+            s4 = run_pretrained_unique_genomes(adapter, tasks4, make_runner(seen), tdir / "c4.jsonl")
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(s4["unique_fasta_runs"], 1)
 
-            out_jsonl = tdir / "genome_calls.jsonl"
-            stats = run_pretrained_unique_genomes(adapter, tasks, fake_runner, out_jsonl)
-            self.assertEqual(seen_runs, ["g1", "g2"])
-            self.assertEqual(stats["input_tasks"], 4)
-            self.assertEqual(stats["unique_genomes_run"], 2)
-            self.assertEqual(stats["failed_genomes"], 1)
+            # Case 5: Two distinct ids on two distinct files with EQUAL bytes -> 1 run, mapped to both ids!
+            seen.clear()
+            tasks5 = [
+                GenomeTask(gids[0], "mycobacterium_tuberculosis", f_a),
+                GenomeTask(gids[1], "mycobacterium_tuberculosis", f_b_same_bytes),
+            ]
+            s5 = run_pretrained_unique_genomes(adapter, tasks5, make_runner(seen), tdir / "c5.jsonl")
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(s5["unique_fasta_runs"], 1)
+            recs5 = read_genome_calls_jsonl(tdir / "c5.jsonl")
+            self.assertEqual({r["genome_id"] for r in recs5}, {gids[0], gids[1]})
 
-            recs = read_genome_calls_jsonl(out_jsonl)
-            g2_calls = [r for r in recs if r["genome_id"] == "g2"]
-            self.assertGreater(len(g2_calls), 0)
-            self.assertTrue(all(r["call"] == "failure" and "RuntimeError" in r["reason"] for r in g2_calls))
+            # Runtime crash on a unique FASTA writes explicit failure records (never S)
+            seen.clear()
+            tasks6 = [
+                GenomeTask(gids[0], "mycobacterium_tuberculosis", f_a),
+                GenomeTask(gids[1], "mycobacterium_tuberculosis", f_c_diff_bytes),
+            ]
+            s6 = run_pretrained_unique_genomes(adapter, tasks6, make_runner(seen, fail_gid=gids[1]), tdir / "c6.jsonl")
+            self.assertEqual(s6["unique_fasta_runs"], 2)
+            self.assertEqual(s6["failed_genomes"], 1)
+            recs6 = read_genome_calls_jsonl(tdir / "c6.jsonl")
+            g1_calls = [r for r in recs6 if r["genome_id"] == gids[1]]
+            self.assertGreater(len(g1_calls), 0)
+            self.assertTrue(all(r["call"] == "failure" and "RuntimeError" in r["reason"] for r in g1_calls))
+
+    def test_finding11_write_genome_calls_refuses_path_inside_repo_root(self):
+        gid = synthetic_genome_ids(1, seed=402)[0]
+        rec = {
+            "genome_id": gid,
+            "species_slug": "mycobacterium_tuberculosis",
+            "reading": "who_assoc",
+            "tool_drug": "rifampicin",
+            "call": "R",
+        }
+        with self.assertRaisesRegex(BenchError, "inside the repository root"):
+            write_genome_calls_jsonl(REPO_ROOT / "bad_genome_calls.jsonl", [rec])
+        with self.assertRaisesRegex(BenchError, "inside the repository root"):
+            write_genome_calls_jsonl(REPO_ROOT / "reference" / "bad_genome_calls.jsonl", [rec])
 
     def test_genome_calls_validation_requires_reason_on_non_binary_calls(self):
-        with self.assertRaises(BenchError):
-            validate_genome_call_record({
-                "genome_id": "g1",
-                "species_slug": "escherichia_coli",
-                "reading": "tool_default",
-                "tool_drug": "CIPROFLOXACIN",
-                "call": "no_call",
-            })
-        with self.assertRaises(BenchError):
-            validate_genome_call_record({
-                "genome_id": "g1",
-                "species_slug": "escherichia_coli",
-                "reading": "tool_default",
-                "tool_drug": "CIPROFLOXACIN",
-                "call": "I",
-            })
+        gid = synthetic_genome_ids(1, seed=403)[0]
+        for bad_call in ("no_call", "I", "failure", "unsupported"):
+            with self.subTest(call=bad_call):
+                with self.assertRaises(BenchError):
+                    validate_genome_call_record({
+                        "genome_id": gid,
+                        "species_slug": "escherichia_coli",
+                        "reading": "tool_default",
+                        "tool_drug": "CARBAPENEM",
+                        "call": bad_call,
+                    })
 
-    def test_projection_onto_rev14_fold_file_and_external_cohort(self):
+    def test_projection_22_plus_routes_r14_r15_r16_and_invalid_scores_refused(self):
         adapter = load_adapter("tbprofiler")
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
-            # 1. rev14 export on supported_primary (rifampin), supported_ungraded (cycloserine),
-            #    proxy_class (ciprofloxacin), and unsupported (amoxicillin)
             _, meta_rif, _ = build_synthetic_export(tdir, species_slug="mycobacterium_tuberculosis", antibiotic="rifampin", n_samples=60)
             _, meta_cyc, _ = build_synthetic_export(tdir, species_slug="mycobacterium_tuberculosis", antibiotic="cycloserine", n_samples=60)
             _, meta_cip, _ = build_synthetic_export(tdir, species_slug="mycobacterium_tuberculosis", antibiotic="ciprofloxacin", n_samples=60)
@@ -234,13 +484,21 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
 
             records = []
             for idx, gid in enumerate(meta_rif["samples"]):
-                # Leave last genome missing to verify missing supported call -> failure (never S!)
+                # Kills R15: add a conflicting tool_default record for every genome; who_assoc must ignore it!
+                records.append({"genome_id": gid, "species_slug": "mycobacterium_tuberculosis", "reading": "tool_default", "tool_drug": "rifampicin", "call": "R"})
                 if idx == 59:
+                    # Missing who_assoc record for last genome -> failure (never S, and never contaminated by tool_default!)
                     continue
-                rif_call = "no_call" if idx == 0 else ("R" if meta_rif["resistant"][idx] else "S")
-                rec_rif = {"genome_id": gid, "species_slug": "mycobacterium_tuberculosis", "reading": "who_assoc", "tool_drug": "rifampicin", "call": rif_call}
-                if rif_call == "no_call":
-                    rec_rif["reason"] = "incomplete_target_coverage"
+                if idx == 0:
+                    rec_rif = {"genome_id": gid, "species_slug": "mycobacterium_tuberculosis", "reading": "who_assoc", "tool_drug": "rifampicin", "call": "no_call", "reason": "incomplete_target_coverage"}
+                elif idx == 2:
+                    rec_rif = {"genome_id": gid, "species_slug": "mycobacterium_tuberculosis", "reading": "who_assoc", "tool_drug": "rifampicin", "call": "I", "reason": "minor_allele"}
+                elif idx == 3:
+                    rec_rif = {"genome_id": gid, "species_slug": "mycobacterium_tuberculosis", "reading": "who_assoc", "tool_drug": "rifampicin", "call": "failure", "reason": "tool_err"}
+                elif idx == 4:
+                    rec_rif = {"genome_id": gid, "species_slug": "mycobacterium_tuberculosis", "reading": "who_assoc", "tool_drug": "rifampicin", "call": "unsupported", "reason": "unsup_drug"}
+                else:
+                    rec_rif = {"genome_id": gid, "species_slug": "mycobacterium_tuberculosis", "reading": "who_assoc", "tool_drug": "rifampicin", "call": "R" if meta_rif["resistant"][idx] else "S"}
                 records.append(rec_rif)
                 records.append({"genome_id": gid, "species_slug": "mycobacterium_tuberculosis", "reading": "who_assoc", "tool_drug": "cycloserine", "call": "S"})
                 records.append({"genome_id": gid, "species_slug": "mycobacterium_tuberculosis", "reading": "who_assoc", "tool_drug": "levofloxacin", "call": "R" if idx % 3 == 0 else "S"})
@@ -250,39 +508,67 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
             write_genome_calls_jsonl(jsonl_path, records)
             loaded_recs = read_genome_calls_jsonl(jsonl_path)
 
-            ep_rif = project_onto_rev14_dataset(adapter, loaded_recs, meta_rif, "lineage")
+            # Kills R14: score == 0.5 becomes R, 0.499999 becomes S
+            exact_scores = [0.5, 0.499999, 0.500001] + [0.0 if i % 2 else 1.0 for i in range(57)]
+            ep_rif = project_onto_rev14_dataset(
+                adapter, loaded_recs, meta_rif, "lineage",
+                comparator_scores={"scm:lineage": exact_scores},
+            )
             self.assertEqual(ep_rif.support_tier, TIER_SUPPORTED_PRIMARY)
             self.assertEqual(ep_rif.calls[0], "no_call")
-            self.assertEqual(ep_rif.calls[59], "failure")
+            self.assertEqual(ep_rif.calls[2], "I")
+            self.assertEqual(ep_rif.calls[3], "failure")
+            self.assertEqual(ep_rif.calls[4], "unsupported")
+            self.assertEqual(ep_rif.calls[59], "failure")  # Kills R15 too (not 'R' from tool_default!)
+            self.assertEqual(ep_rif.comparator_calls["scm:lineage"][:3], ("R", "S", "R"))
 
+            # Finding 2 (projection score routes): refuse None, NaN, inf, -inf, < 0, > 1, bool, str (NEVER S!)
+            for bad_val in (None, float("nan"), float("inf"), float("-inf"), -1.0, -0.0001, 1.0001, 2.0, True, "0.5"):
+                with self.subTest(bad_score=bad_val):
+                    bad_scores = [bad_val] + [0.2] * 59
+                    with self.assertRaises(ValueError):
+                        project_onto_rev14_dataset(adapter, loaded_recs, meta_rif, "lineage", comparator_scores={"scm:lineage": bad_scores})
+
+            # Also verify missing selection_role on export is refused by rev14 projection (Finding 16)
+            no_role_meta = dict(meta_rif)
+            no_role_meta.pop("selection_role")
+            with self.assertRaisesRegex(BenchError, "selection_role"):
+                project_onto_rev14_dataset(adapter, loaded_recs, no_role_meta, "lineage")
+
+            # Ungraded, proxy, and unsupported projections
             ep_cyc = project_onto_rev14_dataset(adapter, loaded_recs, meta_cyc, "lineage")
             self.assertEqual(ep_cyc.support_tier, TIER_SUPPORTED_UNGRADED)
+            self.assertEqual(ep_cyc.calls[59], "failure")
 
             ep_cip = project_onto_rev14_dataset(adapter, loaded_recs, meta_cip, "lineage")
             self.assertEqual(ep_cip.support_tier, TIER_PROXY_CLASS)
-            # idx=1 has levofloxacin=S and moxifloxacin=no_call -> proxy union yields no_call (NEVER S!)
             self.assertEqual(ep_cip.calls[1], "no_call")
-            # idx=0 has levofloxacin=R and moxifloxacin=S -> proxy union yields R
             self.assertEqual(ep_cip.calls[0], "R")
+            self.assertEqual(ep_cip.calls[59], "failure")
 
             ep_amx = project_onto_rev14_dataset(adapter, loaded_recs, meta_amx, "lineage")
             self.assertEqual(ep_amx.support_tier, TIER_UNSUPPORTED)
             self.assertEqual(ep_amx.unsupported_reason, "drug_not_in_tbdb")
             self.assertTrue(all(c == "unsupported" for c in ep_amx.calls))
 
-            # 2. grm-fold-file-v1 (study-whole and time)
+            # Fold-file projection (study-whole and time) + Kills R16 (bad comparator call word)
             ff_study = build_synthetic_fold_file(tdir / "study.json", meta_rif, scheme="study-whole", n_test_folds=2, n_unused=4)
             ep_study = project_onto_fold_file(adapter, loaded_recs, meta_rif, ff_study)
             self.assertEqual(ep_study.split_scheme, "study-whole")
             self.assertEqual(len(ep_study.genome_ids), 56)
             self.assertIsNotNone(ep_study.fold_file_sha256)
+            self.assertEqual(ep_study.calls[-1], "failure")
+
+            bad_comp = {"scm:study": {g: ("BOGUS_CALL" if idx == 0 else "R") for idx, g in enumerate(ep_study.genome_ids)}}
+            with self.assertRaisesRegex(BenchError, "invalid comparator call"):
+                project_onto_fold_file(adapter, loaded_recs, meta_rif, ff_study, comparator_calls_by_genome=bad_comp)
 
             ff_time = build_synthetic_fold_file(tdir / "time.json", meta_rif, scheme="time", n_test_folds=1, n_unused=4)
             ep_time = project_onto_fold_file(adapter, loaded_recs, meta_rif, ff_time)
             self.assertEqual(ep_time.split_scheme, "time")
             self.assertLess(len(ep_time.genome_ids), 56)
 
-            # 3. External deduplicated cohort (evaluation_only)
+            # External deduplicated cohort projection (evaluation_only) + guards
             ext_cohort = {
                 "format": EXTERNAL_COHORT_FORMAT,
                 "cohort_name": "synth_ext_mtb",
@@ -298,16 +584,22 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
             ep_ext = project_onto_external_cohort(adapter, loaded_recs, ext_cohort)
             self.assertEqual(ep_ext.selection_role, "evaluation_only")
             self.assertEqual(ep_ext.split_scheme, "external:synth_ext_mtb")
+            self.assertEqual(ep_ext.calls[0], "no_call")
+            self.assertEqual(ep_ext.calls[2], "I")
+            self.assertEqual(ep_ext.calls[3], "failure")
+            self.assertEqual(ep_ext.calls[4], "unsupported")
 
-            # External cohort guards: reject selection, non-deduplicated, or duplicate genome IDs
             with self.assertRaises(BenchError):
                 validate_external_cohort(ext_cohort, allow_selection=True)
-            bad_role = dict(ext_cohort, selection_role="internal_cv")
             with self.assertRaises(BenchError):
-                project_onto_external_cohort(adapter, loaded_recs, bad_role)
-            bad_dup = dict(ext_cohort, samples=ext_cohort["samples"][:19] + [ext_cohort["samples"][0]])
+                project_onto_external_cohort(adapter, loaded_recs, dict(ext_cohort, selection_role="internal_cv"))
             with self.assertRaises(BenchError):
-                project_onto_external_cohort(adapter, loaded_recs, bad_dup)
+                project_onto_external_cohort(adapter, loaded_recs, dict(ext_cohort, deduplicated=False))
+            with self.assertRaises(BenchError):
+                project_onto_external_cohort(adapter, loaded_recs, dict(ext_cohort, samples=ext_cohort["samples"][:19] + [ext_cohort["samples"][0]]))
+            bad_ext_comp = {"scm:ext": {g: ("INVALID" if idx == 0 else "S") for idx, g in enumerate(ext_cohort["samples"])}}
+            with self.assertRaisesRegex(BenchError, "invalid comparator call"):
+                project_onto_external_cohort(adapter, loaded_recs, ext_cohort, comparator_calls_by_genome=bad_ext_comp)
 
 
 if __name__ == "__main__":

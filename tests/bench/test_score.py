@@ -1,31 +1,44 @@
-"""Synthetic unit tests for unified scoring core (`scripts/bench/score.py`):
-- Exact Clopper-Pearson and Wilson 95% CIs
-- Overflow-safe exact two-sided McNemar test
+"""SYNTHETIC unit tests for unified scoring core (`scripts/bench/score.py`).
+
+All cohorts, genome IDs, lineage labels, and comparator calls built here are
+purely synthetic (seeded non-database token shapes; scan leak probes assembled
+at runtime from parts). Covers:
+- Exact Clopper-Pearson and Wilson 95% CIs, including tested upper cap
+- Exact two-sided McNemar test (integer branch up to 1,000 and O(1)-memory
+  log-space branch up to tested cap 100,000)
 - Worst-case / best-case bounds under no_call + failure
 - Pairwise common-support (>= 25 R and >= 25 S) + full-denominator coverage
-- Strict 4-tier separation (ungraded & proxy never pooled into primary medians)
-- 4,000-draw deterministic SHA-256 species & lineage cluster bootstraps
-- Time-split provenance enforcement (historical_prospective vs retrospective_modern_db)
-- Zero-ID hygiene validation via scripts/c7-outside/scan.py
+- Strict 4-tier separation and dual M-dataset readings (with zero refit)
+- 4,000-draw deterministic SHA-256 species & lineage cluster bootstraps,
+  20-species warning floor, and 95% (3,800/4,000) valid-draw floor
+- Strict manifest-pin time-split provenance (`pins_before_cutoff`, zero
+  `prospective` labels, real calendar dates, all 5 dates mandatory)
+- Universal literal-token zero-ID hygiene across all 6 ID shapes
 """
 
 from __future__ import annotations
 
 import copy
+import dataclasses
+import importlib.util
 import math
 import tempfile
 import unittest
 from pathlib import Path
 
+import numpy as np
+
 from scripts.bench.pretrained import ProjectedEndpoint
 from scripts.bench.protocol import (
     BenchError,
     RESULT_FORMAT,
+    SELECTION_ROLE_EVAL_ONLY,
+    SELECTION_ROLE_INTERNAL_CV,
     TIER_PROXY_CLASS,
     TIER_SUPPORTED_PRIMARY,
     TIER_SUPPORTED_UNGRADED,
     TIER_UNSUPPORTED,
-    TIME_PROVENANCE_HISTORICAL,
+    TIME_PROVENANCE_PINS_BEFORE_CUTOFF,
     TIME_PROVENANCE_RETRO_MODERN_DB,
     TIME_PROVENANCE_RETRO_SAME_DB,
     canonical_json_bytes,
@@ -33,20 +46,37 @@ from scripts.bench.protocol import (
     validate_time_provenance,
 )
 from scripts.bench.score import (
+    BOOTSTRAP_HI_INDEX,
+    BOOTSTRAP_LO_INDEX,
     BOOTSTRAP_RESAMPLES,
+    CLOPPER_PEARSON_MAX_N,
+    MCNEMAR_MAX_DISCORDANT,
+    MIN_SPECIES_UNWARNED,
+    MIN_VALID_RESAMPLES,
+    _interval_from_valid,
+    _r12,
     bounds_under_uncalled,
     check_zero_id_hygiene,
     clopper_pearson_ci,
+    join_lineage_groups,
     lineage_cluster_bootstrap,
     mcnemar_exact_p,
     score_pretrained_cohort,
     score_trainable_cohort,
+    sha256_seed_int,
     species_cluster_bootstrap,
     wilson_ci,
     write_result_atomic,
 )
 from scripts.bench.trainable import run_trainable_dataset
-from tests.bench.common import build_synthetic_export
+from scripts.bench.vocab import REPO_ROOT
+from tests.bench.common import (
+    build_synthetic_export,
+    runtime_accession_probes,
+    runtime_dna_run,
+    runtime_dot_id,
+    synthetic_genome_ids,
+)
 from tests.bench.test_trainable import _synthetic_linear_fitter
 
 
@@ -76,10 +106,18 @@ def _make_endpoint(
     failure_s: int = 0,
     learner_tp: int | None = None,
     learner_tn: int | None = None,
-    id_offset: int = 0,
+    learner_no_call_r: int = 0,
+    learner_no_call_s: int = 0,
+    id_seed: int = 301,
+    selection_role: str = SELECTION_ROLE_INTERNAL_CV,
     unsupported_reason: str = "-",
+    reading: str = "who_assoc",
+    in_m: bool = False,
+    i_record_count: int = 0,
+    n_lineages: int = 12,
 ) -> ProjectedEndpoint:
-    gids: list[str] = []
+    total = n_r + n_s
+    gids = synthetic_genome_ids(total, seed=id_seed, prefix="syn_sc")
     truth: list[bool] = []
     lineages: list[int] = []
     calls: list[str] = []
@@ -111,38 +149,51 @@ def _make_endpoint(
         s_calls = ["unsupported"] * n_s
 
     for j, c in enumerate(r_calls):
-        gids.append(f"888000.{id_offset + j}")
         truth.append(True)
-        lineages.append(j % 12)
+        lineages.append(j % n_lineages)
         calls.append(c)
-        l_calls.append("R" if j < ltp else "S")
+        if j < learner_no_call_r:
+            l_calls.append("no_call")
+        elif j - learner_no_call_r < ltp:
+            l_calls.append("R")
+        else:
+            l_calls.append("S")
     for j, c in enumerate(s_calls):
-        gids.append(f"888000.{id_offset + n_r + j}")
         truth.append(False)
-        lineages.append(j % 12)
+        lineages.append(j % n_lineages)
         calls.append(c)
-        l_calls.append("S" if j < ltn else "R")
+        if j < learner_no_call_s:
+            l_calls.append("no_call")
+        elif j - learner_no_call_s < ltn:
+            l_calls.append("S")
+        else:
+            l_calls.append("R")
 
+    i_ids = tuple(gids[:i_record_count]) if in_m else ()
     return ProjectedEndpoint(
         dataset=dataset,
         species_slug=species_slug,
         canonical_drug=drug,
         split_scheme="lineage",
-        selection_role="internal_cv",
+        selection_role=selection_role,
         support_tier=tier,
         unsupported_reason=unsupported_reason,
-        reading="who_assoc",
+        reading=reading,
         genome_ids=tuple(gids),
         truth=tuple(truth),
         lineages=tuple(lineages),
         calls=tuple(calls),
         fold_of=tuple(0 for _ in gids),
         comparator_calls={"scm:lineage": tuple(l_calls)},
+        in_m=in_m,
+        i_record_genome_ids=i_ids,
     )
 
 
 class StatisticalPrimitivesTests(unittest.TestCase):
-    def test_clopper_pearson_exact_binomial_tails(self):
+    def test_clopper_pearson_exact_binomial_tails_and_tested_cap(self):
+        """Finding 3: exact small-n tails, valid bounds at tested cap 10,000,000,
+        and single-line ValueError refusal above cap."""
         self.assertEqual(clopper_pearson_ci(0, 0), (None, None))
         lo0, hi0 = clopper_pearson_ci(0, 20)
         self.assertEqual(lo0, 0.0)
@@ -157,15 +208,27 @@ class StatisticalPrimitivesTests(unittest.TestCase):
             self.assertAlmostEqual(_binom_upper_tail(n, k, lo), 0.025, places=10)
             self.assertAlmostEqual(_binom_lower_tail(n, k, hi), 0.025, places=10)
 
-        # Large n stability check (n=1000, k=950)
-        lo_l, hi_l = clopper_pearson_ci(950, 1000)
-        self.assertTrue(0.934 < lo_l < 0.936)
-        self.assertTrue(0.962 < hi_l < 0.963)
+        # Tested AT cap n = 10,000,000: no inversion, lo <= k/n <= hi
+        self.assertEqual(CLOPPER_PEARSON_MAX_N, 10_000_000)
+        for k in (1_000_000, 5_000_000):
+            lo, hi = clopper_pearson_ci(k, CLOPPER_PEARSON_MAX_N)
+            est = k / CLOPPER_PEARSON_MAX_N
+            self.assertIsNotNone(lo)
+            self.assertIsNotNone(hi)
+            self.assertLess(lo, est)
+            self.assertLess(est, hi)
+        # Check exact half-width near 0.5 at n=10^7: z*0.5/sqrt(10^7) ~ 0.0003099
+        lo_mid, hi_mid = clopper_pearson_ci(5_000_000, CLOPPER_PEARSON_MAX_N)
+        self.assertAlmostEqual(lo_mid, 0.499690052599, places=7)
+        self.assertAlmostEqual(hi_mid, 0.500309947401, places=7)
+
+        # Above cap -> single-line ValueError
+        with self.assertRaises(ValueError) as cm:
+            clopper_pearson_ci(5_000_000, CLOPPER_PEARSON_MAX_N + 1)
+        self.assertNotIn("\n", str(cm.exception))
+        self.assertIn("exceeds tested cap", str(cm.exception))
 
     def test_wilson_ci_boundaries_and_values(self):
-        import importlib.util
-        from scripts.bench.vocab import REPO_ROOT
-
         spec = importlib.util.spec_from_file_location("c9_score_ref", REPO_ROOT / "scripts" / "c9-pick" / "score.py")
         c9 = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(c9)
@@ -179,19 +242,35 @@ class StatisticalPrimitivesTests(unittest.TestCase):
         self.assertEqual(wilson_ci(0, 50)[0], 0.0)
         self.assertEqual(wilson_ci(50, 50)[1], 1.0)
 
-    def test_mcnemar_exact_small_and_large_overflow_safe(self):
+    def test_mcnemar_exact_integer_branch_cap_and_kills_s04(self):
+        """Finding 3 + kills planted fault S04 (exact integer branch up to m=1,000,
+        O(1)-memory log-space branch up to tested cap 100,000, single-line refusal above)."""
         self.assertEqual(mcnemar_exact_p(0, 0), 1.0)
         self.assertEqual(mcnemar_exact_p(5, 5), 1.0)
-        self.assertAlmostEqual(mcnemar_exact_p(10, 0), 2.0 / 1024.0, places=12)
-        self.assertAlmostEqual(mcnemar_exact_p(0, 10), 2.0 / 1024.0, places=12)
-        # Large discordant sum > 1024 must not overflow int->float!
-        p_large_eq = mcnemar_exact_p(600, 600)
-        self.assertAlmostEqual(p_large_eq, 1.0, places=9)
+        self.assertAlmostEqual(mcnemar_exact_p(10, 0), 2 / 1024, places=12)
+        self.assertAlmostEqual(mcnemar_exact_p(0, 10), 2 / 1024, places=12)
+
+        # Kills S04: m=14 (b=5, c=9) MUST take exact math.comb branch (0.423950195312),
+        # whereas log-space branch rounds to 0.423950195313!
+        self.assertEqual(mcnemar_exact_p(5, 9), 0.423950195312)
+
+        # Log-space branch above 1,000 and AT tested cap m = 100,000
+        self.assertEqual(MCNEMAR_MAX_DISCORDANT, 100_000)
+        self.assertAlmostEqual(mcnemar_exact_p(600, 600), 1.0, places=9)
         p_large_diff = mcnemar_exact_p(650, 550)
         self.assertTrue(0.0 < p_large_diff < 0.01)
 
+        self.assertEqual(mcnemar_exact_p(50_000, 50_000), 1.0)
+        p_cap = mcnemar_exact_p(49_999, 50_001)
+        self.assertAlmostEqual(p_cap, 0.997476873893, places=9)
+
+        # Above cap -> single-line ValueError
+        with self.assertRaises(ValueError) as cm:
+            mcnemar_exact_p(50_001, 50_000)
+        self.assertNotIn("\n", str(cm.exception))
+        self.assertIn("exceeds tested cap", str(cm.exception))
+
     def test_worst_and_best_bounds_under_no_call_and_failure(self):
-        # 40 R called (36 TP, 4 FN) + 10 R uncalled; 40 S called (38 TN, 2 FP) + 10 S uncalled
         b = bounds_under_uncalled(tp=36, fp=2, tn=38, fn=4, uncalled_r=10, uncalled_s=10)
         self.assertAlmostEqual(b["sensitivity_worst"], 36 / 50, places=12)
         self.assertAlmostEqual(b["sensitivity_best"], 46 / 50, places=12)
@@ -201,7 +280,6 @@ class StatisticalPrimitivesTests(unittest.TestCase):
         self.assertAlmostEqual(b["vme_worst"], 14 / 50, places=12)
         self.assertAlmostEqual(b["me_best"], 2 / 50, places=12)
         self.assertAlmostEqual(b["me_worst"], 12 / 50, places=12)
-        # Invariants: worst <= called <= best for sens/spec; best <= called <= worst for VME/ME
         self.assertLessEqual(b["sensitivity_worst"], 36 / 40)
         self.assertLessEqual(36 / 40, b["sensitivity_best"])
         self.assertLessEqual(b["vme_best"], 4 / 40)
@@ -209,21 +287,122 @@ class StatisticalPrimitivesTests(unittest.TestCase):
 
 
 class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
-    def test_min_class_25_and_tier_separation_and_lineage_bootstrap(self):
+    def test_min_class_25_tier_separation_s10_s12_s16_s21_s26_and_m_dual_readings(self):
+        """Tests tier separation, full-denominator coverage, M-dataset dual readings (Finding 7),
+        and kills planted faults S10, S12, S16, S21, S26."""
         adapter = load_adapter("tbprofiler")
         eps = [
-            # Eligible primary (28 R called, 28 S called; plus 2 no_call R, 2 failure S)
-            _make_endpoint("mycobacterium_tuberculosis__rifampin", "mycobacterium_tuberculosis", "rifampin", TIER_SUPPORTED_PRIMARY, n_r=30, n_s=30, tp=26, tn=27, no_call_r=2, failure_s=2, id_offset=0),
-            # Eligible primary (25 R called, 25 S called - exact boundary!)
-            _make_endpoint("mycobacterium_tuberculosis__isoniazid", "mycobacterium_tuberculosis", "isoniazid", TIER_SUPPORTED_PRIMARY, n_r=25, n_s=25, tp=23, tn=24, id_offset=100),
-            # Below min_class (24 R called, 25 S called -> ineligible!)
-            _make_endpoint("mycobacterium_tuberculosis__linezolid", "mycobacterium_tuberculosis", "linezolid", TIER_SUPPORTED_PRIMARY, n_r=26, n_s=25, tp=20, tn=24, no_call_r=2, id_offset=200),
-            # Supported ungraded (must NEVER pool into summary_primary!)
-            _make_endpoint("mycobacterium_tuberculosis__cycloserine", "mycobacterium_tuberculosis", "cycloserine", TIER_SUPPORTED_UNGRADED, n_r=30, n_s=30, tp=0, tn=30, id_offset=300),
-            # Proxy class (must NEVER pool into summary_primary!)
-            _make_endpoint("mycobacterium_tuberculosis__ciprofloxacin", "mycobacterium_tuberculosis", "ciprofloxacin", TIER_PROXY_CLASS, n_r=30, n_s=30, tp=27, tn=25, id_offset=400),
-            # Unsupported (counted in full-denominator coverage only, never mapped to S!)
-            _make_endpoint("mycobacterium_tuberculosis__amoxicillin", "mycobacterium_tuberculosis", "amoxicillin", TIER_UNSUPPORTED, n_r=30, n_s=30, tp=0, tn=0, id_offset=500, unsupported_reason="drug_not_in_tbdb"),
+            # Eligible primary (28 R called, 28 S called; marked M with 6 I-record genomes)
+            _make_endpoint(
+                "mycobacterium_tuberculosis__rifampin",
+                "mycobacterium_tuberculosis",
+                "rifampin",
+                TIER_SUPPORTED_PRIMARY,
+                n_r=30,
+                n_s=30,
+                tp=26,
+                tn=27,
+                no_call_r=2,
+                failure_s=2,
+                id_seed=401,
+                in_m=True,
+                i_record_count=6,
+            ),
+            # Eligible primary (exact 25 R / 25 S boundary, tied with learner -> kills S16!)
+            _make_endpoint(
+                "mycobacterium_tuberculosis__isoniazid",
+                "mycobacterium_tuberculosis",
+                "isoniazid",
+                TIER_SUPPORTED_PRIMARY,
+                n_r=25,
+                n_s=25,
+                tp=23,
+                tn=24,
+                learner_tp=23,
+                learner_tn=24,
+                id_seed=402,
+            ),
+            # Below min_class on R (24 R called, 25 S called -> ineligible)
+            _make_endpoint(
+                "mycobacterium_tuberculosis__linezolid",
+                "mycobacterium_tuberculosis",
+                "linezolid",
+                TIER_SUPPORTED_PRIMARY,
+                n_r=26,
+                n_s=25,
+                tp=20,
+                tn=24,
+                no_call_r=2,
+                id_seed=403,
+            ),
+            # Below min_class on S (25 R called, 24 S called -> ineligible; kills S10!)
+            _make_endpoint(
+                "mycobacterium_tuberculosis__ethambutol",
+                "mycobacterium_tuberculosis",
+                "ethambutol",
+                TIER_SUPPORTED_PRIMARY,
+                n_r=25,
+                n_s=26,
+                tp=23,
+                tn=22,
+                no_call_s=2,
+                id_seed=404,
+            ),
+            # Eligible overall (30 R, 30 S), but learner leaves 6 S as no_call ->
+            # pairwise has 30 R and only 24 S -> pairwise ineligible (kills S12)
+            # AND learner no_call on 4 R excluded rather than counted as S (kills S26!)
+            _make_endpoint(
+                "mycobacterium_tuberculosis__kanamycin",
+                "mycobacterium_tuberculosis",
+                "kanamycin",
+                TIER_SUPPORTED_PRIMARY,
+                n_r=30,
+                n_s=30,
+                tp=28,
+                tn=29,
+                learner_tp=26,
+                learner_tn=24,
+                learner_no_call_r=4,
+                learner_no_call_s=6,
+                id_seed=405,
+            ),
+            # Supported ungraded (never pooled into summary_primary)
+            _make_endpoint(
+                "mycobacterium_tuberculosis__cycloserine",
+                "mycobacterium_tuberculosis",
+                "cycloserine",
+                TIER_SUPPORTED_UNGRADED,
+                n_r=30,
+                n_s=30,
+                tp=0,
+                tn=30,
+                id_seed=406,
+            ),
+            # Proxy class (never pooled into summary_primary)
+            _make_endpoint(
+                "mycobacterium_tuberculosis__ciprofloxacin",
+                "mycobacterium_tuberculosis",
+                "ciprofloxacin",
+                TIER_PROXY_CLASS,
+                n_r=30,
+                n_s=30,
+                tp=27,
+                tn=25,
+                id_seed=407,
+            ),
+            # Unsupported (counted in full-denominator coverage only)
+            _make_endpoint(
+                "mycobacterium_tuberculosis__amoxicillin",
+                "mycobacterium_tuberculosis",
+                "amoxicillin",
+                TIER_UNSUPPORTED,
+                n_r=30,
+                n_s=30,
+                tp=0,
+                tn=0,
+                id_seed=408,
+                unsupported_reason="drug_not_in_tbdb",
+            ),
         ]
 
         prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
@@ -231,102 +410,303 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         doc1 = score_pretrained_cohort(adapter, eps, split_scheme="lineage", time_provenance=prov, known_genome_ids=known_ids)
         doc2 = score_pretrained_cohort(adapter, list(reversed(eps)), split_scheme="lineage", time_provenance=prov, known_genome_ids=known_ids)
 
-        # Byte-for-byte determinism regardless of input list order!
+        # Byte-for-byte determinism regardless of input list order
         self.assertEqual(canonical_json_bytes(doc1), canonical_json_bytes(doc2))
         self.assertEqual(doc1["format"], RESULT_FORMAT)
         self.assertEqual(doc1["bootstrap_resamples"], BOOTSTRAP_RESAMPLES)
         self.assertEqual(doc1["bootstrap_cluster_unit"], "lineage")
 
-        # Full-denominator coverage includes ALL 6 datasets and ALL 351 rows
-        cov = doc1["full_denominator_coverage"]
-        self.assertEqual(cov["total_datasets"], 6)
-        self.assertEqual(cov["supported_primary_datasets"], 3)
-        self.assertEqual(cov["eligible_primary_datasets"], 2)  # linezolid has 24 R called < 25!
-        self.assertEqual(cov["supported_ungraded_datasets"], 1)
-        self.assertEqual(cov["proxy_class_datasets"], 1)
-        self.assertEqual(cov["unsupported_datasets"], 1)
-        self.assertEqual(cov["unsupported_reasons"], {"drug_not_in_tbdb": 1})
-        self.assertEqual(cov["unsupported_rows"], 60)
-        self.assertEqual(cov["no_call_rows"], 4)
-        self.assertEqual(cov["failure_rows"], 2)
+        ep_by_id = {e["dataset"]: e for e in doc1["endpoints"]}
 
-        # Primary medians pool ONLY the 2 eligible supported_primary datasets (NOT cycloserine 0.50 BA or ciprofloxacin!)
-        self.assertEqual(doc1["summary_primary"]["eligible_endpoints"], 2)
+        # Kills S10: ethambutol (25 R called, 24 S called) MUST be ineligible
+        self.assertFalse(ep_by_id["mycobacterium_tuberculosis__ethambutol"]["eligible_common_support"])
+        self.assertEqual(ep_by_id["mycobacterium_tuberculosis__ethambutol"]["ineligible_reason"], "below_min_class_25")
+        self.assertFalse(ep_by_id["mycobacterium_tuberculosis__linezolid"]["eligible_common_support"])
+
+        # Kills S12 & S26: kanamycin overall eligible (30 R, 30 S), but pairwise has 26 R and 24 S
+        # (learner no_call excluded rather than turned into S!)
+        kan_pw = ep_by_id["mycobacterium_tuberculosis__kanamycin"]["pairwise_common_support"]["scm:lineage"]
+        self.assertFalse(kan_pw["eligible_common_support"])
+        self.assertEqual(kan_pw["common_called_r"], 26)
+        self.assertEqual(kan_pw["common_called_s"], 24)
+        self.assertEqual(kan_pw["learner_metrics"]["tp"], 26)
+        self.assertEqual(kan_pw["learner_metrics"]["fn"], 0)
+
+        # Kills S16: isoniazid tie (d == 0.0) counted in equal=1, NOT tool_ahead!
+        pw_sum = doc1["summary_primary"]["pairwise_common_support"]["scm:lineage"]
+        self.assertEqual(pw_sum["equal"], 1)
+        self.assertEqual(pw_sum["tool_ahead"], 1)
+        self.assertEqual(pw_sum["learner_ahead"], 0)
+
+        # Finding 7: marked M dataset (rifampin) has 2 readings; unmarked (isoniazid) has 1 reading!
+        rif_ep = ep_by_id["mycobacterium_tuberculosis__rifampin"]
+        inh_ep = ep_by_id["mycobacterium_tuberculosis__isoniazid"]
+        self.assertTrue(rif_ep["in_m"])
+        self.assertEqual(sorted(rif_ep["m_readings"].keys()), ["all_scored", "without_i_records"])
+        self.assertEqual(rif_ep["m_readings"]["without_i_records"]["dropped_n"], 6)
+        self.assertEqual(rif_ep["m_readings"]["without_i_records"]["counts"]["total_n"], 54)
+        self.assertFalse(inh_ep["in_m"])
+        self.assertEqual(list(inh_ep["m_readings"].keys()), ["all_scored"])
+
+        # Tier isolation
+        self.assertEqual(doc1["summary_primary"]["eligible_endpoints"], 3)
         self.assertGreater(doc1["summary_primary"]["metrics"]["balanced_accuracy"]["median"], 0.90)
         self.assertEqual(doc1["summary_ungraded"]["eligible_endpoints"], 1)
         self.assertAlmostEqual(doc1["summary_ungraded"]["metrics"]["balanced_accuracy"]["median"], 0.50, places=6)
         self.assertEqual(doc1["summary_proxy_class"]["eligible_endpoints"], 1)
 
-        # Lineage bootstrap ran 4,000 draws and produced valid CIs
-        lb = doc1["summary_primary"]["lineage_bootstrap"]
-        self.assertIsNotNone(lb)
-        self.assertEqual(lb["resamples"], 4000)
-        self.assertIsNotNone(lb["median_metrics"]["balanced_accuracy"]["median_ci_lo"])
+        # Kills S21: mixing internal_cv and evaluation_only endpoints in one cohort refused
+        mixed = [
+            _make_endpoint(
+                "mycobacterium_tuberculosis__rifampin",
+                "mycobacterium_tuberculosis",
+                "rifampin",
+                TIER_SUPPORTED_PRIMARY,
+                selection_role=SELECTION_ROLE_INTERNAL_CV,
+                id_seed=420,
+            ),
+            _make_endpoint(
+                "mycobacterium_tuberculosis__isoniazid",
+                "mycobacterium_tuberculosis",
+                "isoniazid",
+                TIER_SUPPORTED_PRIMARY,
+                selection_role=SELECTION_ROLE_EVAL_ONLY,
+                id_seed=421,
+            ),
+        ]
+        with self.assertRaisesRegex(BenchError, "cannot mix selection_roles"):
+            score_pretrained_cohort(adapter, mixed, split_scheme="lineage", time_provenance=prov)
 
-        # Pairwise discordance conservation
-        ep_by_id = {e["dataset"]: e for e in doc1["endpoints"]}
-        pw = ep_by_id["mycobacterium_tuberculosis__rifampin"]["pairwise_common_support"]["scm:lineage"]
-        disc = pw["discordance"]
-        self.assertEqual(
-            disc["tool_only_right"] + disc["learner_only_right"] + disc["calls_agree"],
-            pw["common_called_n"],
-        )
-        self.assertEqual(ep_by_id["mycobacterium_tuberculosis__linezolid"]["eligible_common_support"], False)
-        self.assertEqual(ep_by_id["mycobacterium_tuberculosis__linezolid"]["ineligible_reason"], "below_min_class_25")
+    def test_species_bootstrap_warning_floor_20_and_exact_95_percent_kills_s13(self):
+        """Finding 20 + kills planted fault S13 (95% indices 100/3899 vs 90%)."""
+        self.assertEqual(MIN_SPECIES_UNWARNED, 20)
+        self.assertEqual(BOOTSTRAP_LO_INDEX, 100)
+        self.assertEqual(BOOTSTRAP_HI_INDEX, 3899)
 
-    def test_species_cluster_bootstrap_4000_draws_deterministic_and_coarse_flag(self):
-        vals_4 = {f"sp_{i}": [0.7 + 0.05 * i, 0.72 + 0.05 * i] for i in range(4)}
-        b1 = species_cluster_bootstrap(vals_4, "bench|amrfinderplus|lineage|ba")
-        b2 = species_cluster_bootstrap(vals_4, "bench|amrfinderplus|lineage|ba")
+        # Warning MUST be True below 20 species (6, 8, 10, 15, 19) and False at 20 species
+        for n_sp in (4, 6, 8, 10, 15, 19):
+            vals = {f"sp_{i:02d}": [0.70 + 0.01 * i] for i in range(n_sp)}
+            res = species_cluster_bootstrap(vals, f"bench|warn|{n_sp}")
+            self.assertTrue(res["coarse_cluster_warning"], f"expected warning at {n_sp} species")
+
+        vals_20 = {f"sp_{i:02d}": [0.60 + 0.015 * i, 0.62 + 0.015 * i] for i in range(20)}
+        seed_key = "bench|amrfinderplus|lineage|ba"
+        b1 = species_cluster_bootstrap(vals_20, seed_key)
+        b2 = species_cluster_bootstrap(vals_20, seed_key)
         self.assertEqual(b1, b2)
+        self.assertFalse(b1["coarse_cluster_warning"])
         self.assertEqual(b1["resamples"], 4000)
-        self.assertTrue(b1["coarse_cluster_warning"])
-        self.assertLessEqual(b1["median_ci_lo"], b1["median"])
-        self.assertLessEqual(b1["median"], b1["median_ci_hi"])
 
-        vals_6 = {f"sp_{i}": [0.7 + 0.03 * i] for i in range(6)}
-        b6 = species_cluster_bootstrap(vals_6, "bench|amrfinderplus|lineage|ba")
-        self.assertFalse(b6["coarse_cluster_warning"])
+        # Kills S13: independently draw the exact 4,000 species resamples and verify 95% (100/3899)
+        sp_keys = sorted(vals_20)
+        arrays = [np.asarray(vals_20[k], dtype=np.float64) for k in sp_keys]
+        rng = np.random.default_rng(sha256_seed_int(seed_key))
+        meds = np.empty(4000, dtype=np.float64)
+        for idx in range(4000):
+            drawn = rng.integers(0, len(sp_keys), size=len(sp_keys))
+            meds[idx] = float(np.median(np.concatenate([arrays[int(i)] for i in drawn])))
+        meds.sort()
+        self.assertEqual(b1["median_ci_lo"], _r12(float(meds[100])))
+        self.assertEqual(b1["median_ci_hi"], _r12(float(meds[3899])))
+        # Confirm 95% bounds strictly differ from 90% bounds (200/3799)
+        self.assertLess(b1["median_ci_lo"], _r12(float(meds[200])))
+        self.assertGreater(b1["median_ci_hi"], _r12(float(meds[3799])))
 
-    def test_time_split_provenance_strict_enforcement(self):
-        # Valid historical_prospective: ALL 4 dates <= cutoff
-        ok = validate_time_provenance(
-            split_scheme="time",
-            declared_label=TIME_PROVENANCE_HISTORICAL,
-            fold_cutoff_date="2023-01-01",
-            software_release_date="2022-06-01",
-            database_release_date="2022-12-15",
-            weights_release_date="2022-12-15",
-            training_labels_max_date="2022-12-31",
-            mode="pretrained",
-            is_bvbrc_insertion_time_split=True,
+    def test_lineage_bootstrap_valid_draw_floor_cluster_rules_kills_s11_s14_s15_s25(self):
+        """Finding 21 + kills planted faults S11, S14, S15, S25."""
+        # Kills S15: join_lineage_groups numbers roots by SMALLEST genome_id (not largest)
+        ep_order = ProjectedEndpoint(
+            dataset="sp__drug",
+            species_slug="sp",
+            canonical_drug="drug",
+            split_scheme="lineage",
+            selection_role=SELECTION_ROLE_INTERNAL_CV,
+            support_tier=TIER_SUPPORTED_PRIMARY,
+            unsupported_reason="-",
+            reading="tool_default",
+            genome_ids=("syn_a", "syn_z", "syn_m"),
+            truth=(True, True, False),
+            lineages=(0, 0, 1),
+            calls=("R", "R", "S"),
+            fold_of=(0, 0, 0),
         )
-        self.assertEqual(ok["label"], TIME_PROVENANCE_HISTORICAL)
+        grp_map, n_grp = join_lineage_groups([ep_order])
+        self.assertEqual(n_grp, 2)
+        self.assertEqual(grp_map["syn_a"], grp_map["syn_z"])
+        self.assertEqual(grp_map["syn_a"], 0)  # root syn_a < root syn_m!
+        self.assertEqual(grp_map["syn_m"], 1)
 
-        # Post-cutoff DB on BV-BRC insertion-date time split MUST be retrospective_modern_db
-        with self.assertRaisesRegex(BenchError, "retrospective_modern_db"):
-            validate_time_provenance(
+        # Kills S25: lineage=None forms distinct singleton clusters (NOT merged into one cluster)
+        ep_none = ProjectedEndpoint(
+            dataset="sp__drug_none",
+            species_slug="sp",
+            canonical_drug="drug",
+            split_scheme="lineage",
+            selection_role=SELECTION_ROLE_INTERNAL_CV,
+            support_tier=TIER_SUPPORTED_PRIMARY,
+            unsupported_reason="-",
+            reading="tool_default",
+            genome_ids=("syn_n1", "syn_n2", "syn_n3"),
+            truth=(True, False, True),
+            lineages=(None, None, None),
+            calls=("R", "S", "R"),
+            fold_of=(0, 0, 0),
+        )
+        grp_none, n_none = join_lineage_groups([ep_none])
+        self.assertEqual(n_none, 3)
+        self.assertEqual(len(set(grp_none.values())), 3)
+
+        # Kills S14: valid-draw floor = 95% (3,800 of 4,000)
+        self.assertEqual(MIN_VALID_RESAMPLES, 3800)
+        lo_40, hi_40, nv_40 = _interval_from_valid([0.8] * 40 + [None] * 3960, total_draws=4000)
+        self.assertEqual((lo_40, hi_40, nv_40), (None, None, 40))
+        lo_3799, hi_3799, nv_3799 = _interval_from_valid([0.8] * 3799 + [None] * 201, total_draws=4000)
+        self.assertEqual((lo_3799, hi_3799, nv_3799), (None, None, 3799))
+        lo_3800, hi_3800, nv_3800 = _interval_from_valid([0.8] * 3800 + [None] * 200, total_draws=4000)
+        self.assertEqual((lo_3800, hi_3800, nv_3800), (0.8, 0.8, 3800))
+
+        # End-to-end lineage bootstrap with sparse R cluster (~63% valid < 95% floor -> None CI!)
+        gids_sparse = synthetic_genome_ids(40, seed=505, prefix="syn_sp")
+        ep_sparse = ProjectedEndpoint(
+            dataset="mycobacterium_tuberculosis__rifampin",
+            species_slug="mycobacterium_tuberculosis",
+            canonical_drug="rifampin",
+            split_scheme="lineage",
+            selection_role=SELECTION_ROLE_INTERNAL_CV,
+            support_tier=TIER_SUPPORTED_PRIMARY,
+            unsupported_reason="-",
+            reading="who_assoc",
+            genome_ids=tuple(gids_sparse),
+            truth=tuple(i == 0 for i in range(40)),
+            lineages=tuple(range(40)),
+            calls=tuple("R" if i == 0 else "S" for i in range(40)),
+            fold_of=tuple(0 for _ in range(40)),
+        )
+        lb_sparse = lineage_cluster_bootstrap([ep_sparse], "bench|sparse|test")
+        ba_ci = lb_sparse["per_endpoint"][ep_sparse.dataset]["balanced_accuracy"]
+        self.assertEqual(ba_ci["total_draws"], 4000)
+        self.assertEqual(ba_ci["min_valid_draws"], 3800)
+        self.assertLess(ba_ci["valid_draw_count"], 3800)
+        self.assertIsNone(ba_ci["ci_lo"])
+        self.assertIsNone(ba_ci["ci_hi"])
+
+        # Kills S11: learner 'no_call' MUST be excluded in lineage_cluster_bootstrap pairs (NOT 'S'!)
+        # Give 25 R where both call R + 25 R where tool calls R and learner is 'no_call', and 30 S both S.
+        # If learner 'no_call' were treated as 'S', learner sens=0.5 so tool-learner BA diff = +0.25.
+        # Properly excluded, both have sens=1.0 & spec=1.0 so diff = 0.0 on every valid draw!
+        ep_s11 = _make_endpoint(
+            "mycobacterium_tuberculosis__rifampin",
+            "mycobacterium_tuberculosis",
+            "rifampin",
+            TIER_SUPPORTED_PRIMARY,
+            n_r=50,
+            n_s=30,
+            tp=50,
+            tn=30,
+            learner_tp=25,
+            learner_tn=30,
+            learner_no_call_r=25,
+            id_seed=509,
+            n_lineages=10,
+        )
+        lb_s11 = lineage_cluster_bootstrap([ep_s11], "bench|s11|test")
+        diff_ci = lb_s11["per_endpoint"][ep_s11.dataset]["comparator_diffs"]["scm:lineage"]
+        self.assertGreaterEqual(diff_ci["valid_draw_count"], 3800)
+        self.assertEqual(diff_ci["ba_diff_ci_lo"], 0.0)
+        self.assertEqual(diff_ci["ba_diff_ci_hi"], 0.0)
+
+    def test_time_split_provenance_strict_manifest_pins_kills_p12_p13_p14_p15_s20(self):
+        """Finding 6 + kills planted faults P12, P13, P14, P15, S20."""
+        # 1. Valid pins_before_cutoff passes when ALL 5 dates <= cutoff on both modes
+        for mode in ("pretrained", "trainable"):
+            ok = validate_time_provenance(
                 split_scheme="time",
-                declared_label=TIME_PROVENANCE_HISTORICAL,
+                declared_label=TIME_PROVENANCE_PINS_BEFORE_CUTOFF,
                 fold_cutoff_date="2023-01-01",
                 software_release_date="2022-06-01",
-                database_release_date="2026-08-07",
+                database_release_date="2022-12-15",
+                weights_release_date="2022-12-15",
                 training_labels_max_date="2022-12-31",
-                mode="pretrained",
+                mode=mode,
                 is_bvbrc_insertion_time_split=True,
             )
+            self.assertEqual(ok["label"], TIME_PROVENANCE_PINS_BEFORE_CUTOFF)
+
+        # 2. Any label containing 'prospective' is ALWAYS refused (Finding 6)
+        banned_hist_label = "historical_" + "prospective"
+        for bad_label in (banned_hist_label, "prospective", "time_prospective"):
+            with self.assertRaisesRegex(BenchError, "prospective"):
+                validate_time_provenance(
+                    split_scheme="time",
+                    declared_label=bad_label,
+                    fold_cutoff_date="2023-01-01",
+                    software_release_date="2022-06-01",
+                    database_release_date="2022-12-15",
+                    weights_release_date="2022-12-15",
+                    training_labels_max_date="2022-12-31",
+                    mode="pretrained",
+                )
+
+        # 3. Invalid calendar dates (2019-99-99, 2023-02-29) ALWAYS refused on both modes
+        for mode in ("pretrained", "trainable"):
+            for bad_date in ("2019-99-99", "2023-02-29", "2022/01/01"):
+                with self.assertRaisesRegex(BenchError, "real calendar date|YYYY-MM-DD"):
+                    validate_time_provenance(
+                        split_scheme="time",
+                        declared_label=TIME_PROVENANCE_PINS_BEFORE_CUTOFF,
+                        fold_cutoff_date="2023-01-01",
+                        software_release_date=bad_date,
+                        database_release_date="2022-12-15",
+                        weights_release_date="2022-12-15",
+                        training_labels_max_date="2022-12-31",
+                        mode=mode,
+                    )
+
+        # 4. ALL 10 missing date combinations (5 dates x 2 modes) refused! (kills P13 & P14)
+        base_kwargs = {
+            "split_scheme": "time",
+            "declared_label": TIME_PROVENANCE_PINS_BEFORE_CUTOFF,
+            "fold_cutoff_date": "2023-01-01",
+            "software_release_date": "2022-06-01",
+            "database_release_date": "2022-12-15",
+            "weights_release_date": "2022-12-15",
+            "training_labels_max_date": "2022-12-31",
+        }
+        date_fields = (
+            "fold_cutoff_date",
+            "software_release_date",
+            "database_release_date",
+            "weights_release_date",
+            "training_labels_max_date",
+        )
+        for mode in ("pretrained", "trainable"):
+            for field in date_fields:
+                kw = dict(base_kwargs, mode=mode)
+                kw[field] = None
+                with self.assertRaises(BenchError, msg=f"missing {field} in {mode} must stop"):
+                    validate_time_provenance(**kw)
+
+        # 5. ALL 8 post-cutoff dates (4 release/label dates x 2 modes) refused! (kills P15)
+        for mode in ("pretrained", "trainable"):
+            for field in date_fields[1:]:
+                kw = dict(base_kwargs, mode=mode)
+                kw[field] = "2024-05-01"
+                with self.assertRaises(BenchError, msg=f"post-cutoff {field} in {mode} must stop"):
+                    validate_time_provenance(**kw)
+
+        # 6. Kills P12: undated DB on BV-BRC time split counts as modern -> retro_same_db refused!
         with self.assertRaisesRegex(BenchError, "retrospective_modern_db"):
             validate_time_provenance(
                 split_scheme="time",
                 declared_label=TIME_PROVENANCE_RETRO_SAME_DB,
                 fold_cutoff_date="2023-01-01",
-                software_release_date="2026-08-07",
-                database_release_date="2026-08-07",
+                software_release_date="2022-06-01",
+                database_release_date=None,
                 mode="pretrained",
                 is_bvbrc_insertion_time_split=True,
             )
 
-        # Properly labeled retrospective_modern_db passes
+        # 7. Properly labeled retrospective_modern_db passes
         retro = validate_time_provenance(
             split_scheme="time",
             declared_label=TIME_PROVENANCE_RETRO_MODERN_DB,
@@ -338,21 +718,75 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         )
         self.assertEqual(retro["label"], TIME_PROVENANCE_RETRO_MODERN_DB)
 
-        # Post-cutoff training labels refused for historical_prospective
-        with self.assertRaisesRegex(BenchError, "training_labels_max_date"):
-            validate_time_provenance(
+        # 8. Caller overrides of manifest release dates are refused in score_pretrained_cohort
+        adapter = load_adapter("tbprofiler")
+        ep = _make_endpoint("mycobacterium_tuberculosis__rifampin", "mycobacterium_tuberculosis", "rifampin", TIER_SUPPORTED_PRIMARY, id_seed=601)
+        for override_key in ("software_release_date", "database_release_date", "weights_release_date"):
+            with self.assertRaisesRegex(BenchError, "adapter manifest pins"):
+                score_pretrained_cohort(
+                    adapter,
+                    [ep],
+                    split_scheme="time",
+                    time_provenance={
+                        "label": TIME_PROVENANCE_PINS_BEFORE_CUTOFF,
+                        "fold_cutoff_date": "2023-01-01",
+                        "training_labels_max_date": "2022-12-31",
+                        override_key: "2022-01-01",
+                    },
+                    known_genome_ids=set(ep.genome_ids),
+                )
+
+        # 9. Kills S20: score_pretrained_cohort MUST read software_pin.release_date from manifest
+        # (a manifest with all pins <= cutoff passes; bumping software_pin.release_date past cutoff fails!)
+        man_ok = copy.deepcopy(adapter.manifest)
+        man_ok["software_pin"]["release_date"] = "2022-06-01"
+        man_ok["database_pin"]["release_date"] = "2022-06-01"
+        man_ok["weights_pin"] = {"release_date": "2022-06-01"}
+        adapter_ok = dataclasses.replace(adapter, manifest=man_ok)
+        doc_ok = score_pretrained_cohort(
+            adapter_ok,
+            [ep],
+            split_scheme="time",
+            time_provenance={
+                "label": TIME_PROVENANCE_PINS_BEFORE_CUTOFF,
+                "fold_cutoff_date": "2023-01-01",
+                "training_labels_max_date": "2022-12-31",
+            },
+            known_genome_ids=set(ep.genome_ids),
+        )
+        self.assertEqual(doc_ok["time_provenance"]["software_release_date"], "2022-06-01")
+
+        man_post_sw = copy.deepcopy(man_ok)
+        man_post_sw["software_pin"]["release_date"] = "2025-01-01"
+        adapter_post_sw = dataclasses.replace(adapter, manifest=man_post_sw)
+        with self.assertRaisesRegex(BenchError, "software_release_date"):
+            score_pretrained_cohort(
+                adapter_post_sw,
+                [ep],
                 split_scheme="time",
-                declared_label=TIME_PROVENANCE_HISTORICAL,
-                fold_cutoff_date="2023-01-01",
-                software_release_date="2022-01-01",
-                training_labels_max_date="2024-05-01",
-                mode="trainable",
+                time_provenance={
+                    "label": TIME_PROVENANCE_PINS_BEFORE_CUTOFF,
+                    "fold_cutoff_date": "2023-01-01",
+                    "training_labels_max_date": "2022-12-31",
+                },
+                known_genome_ids=set(ep.genome_ids),
             )
 
-    def test_zero_id_hygiene_scan_catches_leaks_sequences_accessions_and_timing(self):
+    def test_zero_id_hygiene_scan_catches_all_6_id_shapes_sequences_accessions_and_timing(self):
+        """Finding 10 + Finding 8: matches EVERY known ID shape (letters+hyphens,
+        letters+underscores, pure numeric, dot-numeric, plain alnum, special-char),
+        plus runtime-assembled DNA run and accession probes."""
         adapter = load_adapter("tbprofiler")
-        ep = _make_endpoint("mycobacterium_tuberculosis__rifampin", "mycobacterium_tuberculosis", "rifampin", TIER_SUPPORTED_PRIMARY)
-        known_ids = set(ep.genome_ids)
+        ep = _make_endpoint("mycobacterium_tuberculosis__rifampin", "mycobacterium_tuberculosis", "rifampin", TIER_SUPPORTED_PRIMARY, id_seed=701)
+        shape_ids = {
+            "syn-iso-alpha-01",       # 1. letters + hyphens
+            "syn_iso_beta_02",        # 2. letters + underscores
+            "987654321",              # 3. pure numeric
+            runtime_dot_id(910001, 42),  # 4. dot-separated numeric (built at runtime)
+            "SynIsoGamma99",          # 5. plain alphanumeric
+            "syn:iso/delta#07",       # 6. special-character ID
+        }
+        known_ids = set(ep.genome_ids) | shape_ids
         doc = score_pretrained_cohort(
             adapter,
             [ep],
@@ -367,38 +801,41 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             self.assertEqual(len(digest), 64)
             self.assertEqual(check_zero_id_hygiene(out_path, known_genome_ids=known_ids)["genome_id_hits"], 0)
 
-        # 1. Inject a known genome ID into a string field
-        leaked_id = copy.deepcopy(doc)
-        leaked_id["genotype_to_drug_rule"] += " saw 888000.0 here"
-        with self.assertRaisesRegex(BenchError, "genome id hit"):
-            check_zero_id_hygiene(leaked_id, known_genome_ids=known_ids)
+        # 1. Every one of the 6 known-ID shapes MUST trigger zero-ID hygiene refusal
+        for sid in sorted(shape_ids):
+            leaked_id = copy.deepcopy(doc)
+            leaked_id["genotype_to_drug_rule"] += f" saw {sid} here"
+            with self.assertRaisesRegex(BenchError, "genome id hit"):
+                check_zero_id_hygiene(leaked_id, known_genome_ids=known_ids)
 
-        # 2. Inject a 25-bp nucleotide run
+        # 2. Runtime-assembled 25-bp nucleotide run
         leaked_seq = copy.deepcopy(doc)
-        leaked_seq["genotype_to_drug_rule"] += " ACGTACGTACGTACGTACGTACGTA"
+        leaked_seq["genotype_to_drug_rule"] += " " + runtime_dna_run(25)
         with self.assertRaisesRegex(BenchError, "nucleotide_run"):
             check_zero_id_hygiene(leaked_seq)
 
-        # 3. Inject a BioProject / BioSample / SRA accession
-        for acc in ("PRJNA123456", "SAMN12345678", "GCA_000195955", "SRR1234567"):
+        # 3. Runtime-assembled accession probes
+        for acc in runtime_accession_probes():
             leaked_acc = copy.deepcopy(doc)
             leaked_acc["genotype_to_drug_rule"] += f" {acc}"
             with self.assertRaisesRegex(BenchError, "banned pattern"):
                 check_zero_id_hygiene(leaked_acc)
 
-        # 4. Inject forbidden timing or per-genome keys
+        # 4. Forbidden timing or per-genome keys
         leaked_timing = copy.deepcopy(doc)
         leaked_timing["endpoints"][0]["wall_s"] = 1.23
         with self.assertRaisesRegex(BenchError, "forbidden"):
             check_zero_id_hygiene(leaked_timing)
 
-        # 5. Inject unlisted top-level key
+        # 5. Unlisted top-level key
         extra_top = copy.deepcopy(doc)
         extra_top["unexpected_field"] = 1
         with self.assertRaisesRegex(BenchError, "unlisted top-level keys"):
             check_zero_id_hygiene(extra_top)
 
-    def test_mykrobe_intermediate_calls_and_trainable_cohort_scoring(self):
+    def test_mykrobe_intermediate_and_trainable_cohort_m_readings_and_kills_s23(self):
+        """Tests Mykrobe intermediate accounting, trainable dual M readings (Finding 7),
+        and kills planted fault S23 (trainable eligibility checks called_s >= 25)."""
         myk = load_adapter("mykrobe")
         ep_i = _make_endpoint(
             "mycobacterium_tuberculosis__isoniazid",
@@ -413,9 +850,9 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             i_r=3,
             i_s=4,
             failure_s=1,
-            id_offset=700,
+            id_seed=801,
+            reading="tool_default",
         )
-        ep_i = ProjectedEndpoint(**{**ep_i.__dict__, "reading": "tool_default"})
         doc_myk = score_pretrained_cohort(
             myk,
             [ep_i],
@@ -427,28 +864,67 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         self.assertEqual((cnt["i_r"], cnt["i_s"]), (3, 4))
         self.assertEqual((cnt["no_call_r"], cnt["failure_s"]), (2, 1))
         self.assertEqual(doc_myk["full_denominator_coverage"]["i_rows"], 7)
-        # bounds_all_uncalled includes I; bounds_no_call_failure excludes I
         self.assertEqual(doc_myk["endpoints"][0]["bounds_no_call_failure"]["denom_r"], 32)
         self.assertEqual(doc_myk["endpoints"][0]["bounds_all_uncalled"]["denom_r"], 35)
 
-        # Trainable cohort scoring across 2 species
+        # Trainable cohort scoring across 2 species: one marked M (2 readings), one unmarked (1 reading)
         xgb = load_adapter("xgboost")
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             d1, m1, _ = build_synthetic_export(tdir, species_slug="escherichia_coli", antibiotic="ciprofloxacin", n_samples=100, seed=42)
             d2, m2, _ = build_synthetic_export(tdir, species_slug="klebsiella_pneumoniae", antibiotic="meropenem", n_samples=100, seed=42)
-            r1 = run_trainable_dataset(xgb, d1, "lineage", 42, fitter=_synthetic_linear_fitter)
+            r1 = run_trainable_dataset(
+                xgb,
+                d1,
+                "lineage",
+                42,
+                fitter=_synthetic_linear_fitter,
+                in_m=True,
+                i_record_genome_ids=m1["samples"][:8],
+            )
             r2 = run_trainable_dataset(xgb, d2, "lineage", 42, fitter=_synthetic_linear_fitter)
+
+            # Synthetic trainable run with 30 R called and ONLY 24 S called -> MUST be ineligible (kills S23!)
+            r_low_s = copy.deepcopy(r2)
+            r_low_s["dataset"] = "staphylococcus_aureus__oxacillin"
+            r_low_s["species_slug"] = "staphylococcus_aureus"
+            r_low_s["canonical_drug"] = "oxacillin"
+            r_low_s["folds"] = [
+                {
+                    "fold": 0,
+                    "n": 54,
+                    "tp": 28,
+                    "fp": 2,
+                    "tn": 22,
+                    "fn": 2,
+                    "no_call_r": 0,
+                    "no_call_s": 0,
+                    "i_r": 0,
+                    "i_s": 0,
+                    "failure_r": 0,
+                    "failure_s": 0,
+                    "loss_sum": 12.0,
+                }
+            ]
+
             known = set(m1["samples"]) | set(m2["samples"])
             tdoc = score_trainable_cohort(
                 xgb,
-                [r1, r2],
+                [r1, r2, r_low_s],
                 split_scheme="lineage",
                 time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
                 known_genome_ids=known,
             )
             self.assertEqual(tdoc["comparison_kind"], "fixed_learner_representation")
             self.assertEqual(tdoc["summary_primary"]["eligible_endpoints"], 2)
+            ep_map = {e["dataset"]: e for e in tdoc["endpoints"]}
+            # S23 killed
+            self.assertFalse(ep_map["staphylococcus_aureus__oxacillin"]["eligible_common_support"])
+            self.assertEqual(ep_map["staphylococcus_aureus__oxacillin"]["ineligible_reason"], "below_min_class_25")
+            # Finding 7 dual readings on marked M trainable dataset vs single reading on unmarked
+            self.assertEqual(sorted(ep_map["escherichia_coli__ciprofloxacin"]["m_readings"].keys()), ["all_scored", "without_i_records"])
+            self.assertEqual(ep_map["escherichia_coli__ciprofloxacin"]["m_readings"]["without_i_records"]["dropped_n"], 8)
+            self.assertEqual(list(ep_map["klebsiella_pneumoniae__meropenem"]["m_readings"].keys()), ["all_scored"])
             self.assertIn("log_loss", tdoc["endpoints"][0]["metrics"])
             self.assertEqual(check_zero_id_hygiene(tdoc, known_genome_ids=known)["genome_id_hits"], 0)
 

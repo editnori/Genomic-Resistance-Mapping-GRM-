@@ -1,31 +1,43 @@
-"""Pretrained AMR tool execution, parsers, genome_calls.jsonl, and split projection.
+"""Pretrained AMR tool parsing, genome_calls.jsonl, and split projection.
 
-Pretrained adapters run ONCE per unique genome FASTA (not once per genome-drug
-row), emit canonical genome_calls.jsonl records, and project those genome-level
-calls onto:
-- GRM rev14 random and lineage splits (from grm export dataset.json or compact reports),
-- grm-fold-file-v1 splits (study-whole, time, or other fold-file schemes),
-- external deduplicated cohorts (selection_role='evaluation_only').
+This module scores calls produced by a caller-supplied runner; no published AMR
+tool CLI is executed here (executors wait for a run plan ruled on by the lead).
+Pretrained execution deduplicates by (species_slug, FASTA SHA-256) content
+digest so identical FASTA assemblies under distinct genome IDs run once and
+project calls to all matching IDs, while a single genome_id pointing to two
+conflicting file paths stops on conflict.
 
-Unsupported drugs, no_call, I (intermediate), and runtime failures are NEVER
-mapped to Susceptible ('S').
+Every tool output parser requires an explicit finished-run mark
+(`run_completed=True` and clean exit code). Without that mark, or on empty,
+cut-short, malformed, or error output, every call is `failure` and NEVER `S`.
+Unsupported endpoints, `no_call`, `I` (intermediate), and runtime failures are
+never mapped to Susceptible (`S`).
 """
 
 from __future__ import annotations
 
 import csv
+import functools
 import io
 import json
+import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from scripts.bench.protocol import (
+    ADAPTERS_DIR,
     AdapterSpec,
     BenchError,
     MODE_PRETRAINED,
+    SELECTION_ROLE_INTERNAL_CV,
     TIER_UNSUPPORTED,
+    VALID_CALLS,
+    VALID_SELECTION_ROLES,
+    load_adapter,
     load_fold_file,
+    refuse_repo_path,
     require,
     sha256_file,
     validate_external_cohort,
@@ -37,20 +49,23 @@ from scripts.bench.vocab import DRUGS_RS, load_vocabulary
 # 1. Any explicit R -> R (resistant determinant takes precedence over incomplete coverage/I).
 # 2. Else any failure -> failure.
 # 3. Else any no_call -> no_call.
-# 4. Else any I -> I (never mapped to S).
-# 5. Else all S -> S.
-_CALL_PRECEDENCE = {"R": 4, "failure": 3, "no_call": 2, "I": 1, "S": 0}
+# 4. Else any unsupported -> unsupported.
+# 5. Else any I -> I (never mapped to S).
+# 6. Else all S -> S.
+_CALL_PRECEDENCE = {"R": 5, "failure": 4, "no_call": 3, "unsupported": 2, "I": 1, "S": 0}
 
 
 def combine_proxy_calls(calls: list[tuple[str, str | None]]) -> tuple[str, str | None]:
     """Deterministically combine calls across multiple mapped tool_drugs (e.g., proxy rules).
 
     Each item is (call, reason). Returns (combined_call, combined_reason).
-    Never maps failure, no_call, or I to S.
+    Never maps failure, no_call, unsupported, or I to S.
     """
     require(len(calls) >= 1, "combine_proxy_calls requires at least one call")
+    for c, _ in calls:
+        require(c in _CALL_PRECEDENCE, f"combine_proxy_calls: invalid call {c!r}")
     best_call, best_reason = max(calls, key=lambda item: _CALL_PRECEDENCE[item[0]])
-    if best_call in ("failure", "no_call", "I") and not best_reason:
+    if best_call in ("failure", "no_call", "unsupported", "I") and not best_reason:
         best_reason = f"proxy_{best_call}"
     return best_call, best_reason
 
@@ -59,8 +74,8 @@ def combine_proxy_calls(calls: list[tuple[str, str | None]]) -> tuple[str, str |
 
 
 def write_genome_calls_jsonl(path: Path | str, records: list[dict[str, Any]]) -> int:
-    """Validate and write canonical genome_calls.jsonl records in deterministic sorted order."""
-    p = Path(path)
+    """Validate and write canonical genome_calls.jsonl records outside the repository root."""
+    p = refuse_repo_path(path, "genome_calls.jsonl")
     p.parent.mkdir(parents=True, exist_ok=True)
     validated = [validate_genome_call_record(dict(r)) for r in records]
     validated.sort(key=lambda r: (r["species_slug"], r["genome_id"], r["reading"], r["tool_drug"]))
@@ -74,7 +89,7 @@ def write_genome_calls_jsonl(path: Path | str, records: list[dict[str, Any]]) ->
         lines.append(json.dumps(r, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False))
     tmp = p.with_name(p.name + ".tmp")
     tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-    tmp.replace(p)
+    os.replace(tmp, p)
     return len(validated)
 
 
@@ -111,9 +126,10 @@ class GenomeTask:
 
 
 def deduplicate_genomes(tasks: list[GenomeTask]) -> list[GenomeTask]:
-    """Deduplicate genome-drug pairs down to one run per unique (species_slug, genome_id).
+    """Deduplicate genome-drug pairs down to one task per unique genome_id.
 
-    Verifies that a repeated genome_id never points to conflicting species or FASTA paths.
+    Verifies that a repeated genome_id never points to conflicting species or
+    conflicting resolved FASTA paths (even when two distinct files hold equal bytes).
     """
     by_id: dict[str, GenomeTask] = {}
     for t in tasks:
@@ -136,19 +152,28 @@ def run_pretrained_unique_genomes(
     *,
     reading: str | None = None,
 ) -> dict[str, Any]:
-    """Run a pretrained adapter ONCE per unique genome FASTA and write genome_calls.jsonl.
+    """Run a caller-supplied pretrained runner ONCE per unique (species_slug, FASTA SHA-256).
 
-    If `runner` raises an exception on a genome, records explicit `failure` records
-    for all tool drugs relevant to that species (never silent S!).
+    Identical FASTA bytes under multiple distinct genome_ids execute the runner
+    once and map the validated call records to every matching genome_id. A single
+    genome_id pointing to two distinct file paths stops on conflict.
+    If `runner` raises an exception, explicit `failure` records are written for
+    every affected genome_id and all relevant tool drugs (never silent S).
     """
     require(adapter.mode == MODE_PRETRAINED, f"{adapter.tool}: expected pretrained adapter, got {adapter.mode!r}")
     use_reading = reading or adapter.primary_reading
     require(use_reading in adapter.manifest["readings"], f"{adapter.tool}: unknown reading {use_reading!r}")
+    refuse_repo_path(out_jsonl, "genome_calls.jsonl")
 
     unique_tasks = deduplicate_genomes(tasks)
     all_records: list[dict[str, Any]] = []
     fasta_hashes: dict[str, str] = {}
-    failed_genomes = 0
+    groups_by_content: dict[tuple[str, str], list[GenomeTask]] = {}
+    for task in unique_tasks:
+        require(task.fasta_path.is_file(), f"missing FASTA for genome {task.genome_id}: {task.fasta_path}")
+        digest = sha256_file(task.fasta_path)
+        fasta_hashes[task.genome_id] = digest
+        groups_by_content.setdefault((task.species_slug, digest), []).append(task)
 
     # Tool drugs relevant for each species (for explicit failure accounting).
     species_tool_drugs: dict[str, list[str]] = {}
@@ -157,40 +182,170 @@ def run_pretrained_unique_genomes(
             species_tool_drugs.setdefault(sp, []).extend(entry.tool_drugs)
     species_tool_drugs = {sp: sorted(set(tds)) for sp, tds in species_tool_drugs.items()}
 
-    for task in unique_tasks:
-        require(task.fasta_path.is_file(), f"missing FASTA for genome {task.genome_id}: {task.fasta_path}")
-        fasta_hashes[task.genome_id] = sha256_file(task.fasta_path)
+    failed_genomes = 0
+    unique_fasta_runs = 0
+
+    for (species_slug, _digest), group in sorted(
+        groups_by_content.items(),
+        key=lambda item: (item[0][0], item[1][0].genome_id, item[0][1]),
+    ):
+        rep_task = group[0]
+        unique_fasta_runs += 1
         try:
-            recs = runner(adapter, task)
+            recs = runner(adapter, rep_task)
+            validated_rep: list[dict[str, Any]] = []
             for rec in recs:
                 validate_genome_call_record(rec)
-                require(rec["genome_id"] == task.genome_id, "runner emitted mismatched genome_id")
-                require(rec["species_slug"] == task.species_slug, "runner emitted mismatched species_slug")
-            all_records.extend(recs)
+                require(rec["genome_id"] == rep_task.genome_id, "runner emitted mismatched genome_id")
+                require(rec["species_slug"] == rep_task.species_slug, "runner emitted mismatched species_slug")
+                validated_rep.append(rec)
+            for member in group:
+                for rec in validated_rep:
+                    mapped = dict(rec)
+                    mapped["genome_id"] = member.genome_id
+                    all_records.append(mapped)
         except Exception as exc:  # noqa: BLE001
-            failed_genomes += 1
             reason = f"runtime_failure:{type(exc).__name__}"
-            tds = species_tool_drugs.get(task.species_slug) or ["__genome__"]
-            for td in tds:
-                all_records.append({
-                    "genome_id": task.genome_id,
-                    "species_slug": task.species_slug,
-                    "reading": use_reading,
-                    "tool_drug": td,
-                    "call": "failure",
-                    "reason": reason,
-                })
+            tds = species_tool_drugs.get(species_slug) or ["__genome__"]
+            for member in group:
+                failed_genomes += 1
+                for td in tds:
+                    all_records.append({
+                        "genome_id": member.genome_id,
+                        "species_slug": member.species_slug,
+                        "reading": use_reading,
+                        "tool_drug": td,
+                        "call": "failure",
+                        "reason": reason,
+                    })
 
     n_written = write_genome_calls_jsonl(out_jsonl, all_records)
     return {
         "tool": adapter.tool,
         "reading": use_reading,
         "input_tasks": len(tasks),
-        "unique_genomes_run": len(unique_tasks),
+        "unique_genome_ids": len(unique_tasks),
+        "unique_genomes_run": unique_fasta_runs,
+        "unique_fasta_runs": unique_fasta_runs,
         "failed_genomes": failed_genomes,
         "records_written": n_written,
         "unique_fasta_sha256_count": len(set(fasta_hashes.values())),
     }
+
+
+# ------------------------------------------------------------------ parser guard helpers
+
+
+@functools.lru_cache(maxsize=16)
+def _cached_adapter(tool: str) -> AdapterSpec:
+    return load_adapter(tool, adapters_dir=ADAPTERS_DIR)
+
+
+def _unsupported_reason_for_tool_drug(tool: str, species_slug: str, tool_drug: str) -> str | None:
+    """Return an explicit unsupported reason if (species_slug, tool_drug) is unsupported by `tool`."""
+    spec = _cached_adapter(tool)
+    supported_species = {
+        sp for (sp, _), entry in spec.species_support.items() if entry.support_tier != TIER_UNSUPPORTED
+    }
+    if species_slug not in supported_species:
+        return f"{tool}_unsupported_species:{species_slug}"
+    td_low = tool_drug.strip().lower()
+    known_tds = {e.tool_drug.lower() for e in spec.drug_map}
+    if td_low not in known_tds:
+        return f"{tool}_unsupported_drug:{tool_drug}"
+    supported_tds_for_sp = {
+        td.lower()
+        for (sp, _), entry in spec.species_support.items()
+        if sp == species_slug and entry.support_tier != TIER_UNSUPPORTED
+        for td in entry.tool_drugs
+    }
+    if td_low not in supported_tds_for_sp:
+        return f"{tool}_unsupported_pair:{species_slug}:{tool_drug}"
+    return None
+
+
+def _failure_records(
+    genome_id: str,
+    species_slug: str,
+    reading: str,
+    expected_tool_drugs: list[str],
+    reason: str,
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "genome_id": genome_id,
+            "species_slug": species_slug,
+            "reading": reading,
+            "tool_drug": td,
+            "call": "failure",
+            "reason": reason,
+        }
+        for td in sorted(set(expected_tool_drugs))
+    ]
+
+
+def _check_finished_run_mark(run_completed: bool, exit_code: int | None) -> str | None:
+    if exit_code is not None and (isinstance(exit_code, bool) or exit_code != 0):
+        return f"tool_nonzero_exit:{exit_code}"
+    if run_completed is not True:
+        return "tool_run_not_completed"
+    return None
+
+
+def _parse_tsv_strict(
+    tsv_text: str,
+    required_cols: tuple[str, ...],
+    alt_required_cols: tuple[tuple[str, ...], ...] = (),
+) -> tuple[list[str], list[dict[str, str]]] | str:
+    """Strictly parse a TSV tool output; return an error reason string on empty, cut-short, or malformed input."""
+    if not isinstance(tsv_text, str) or not tsv_text.strip():
+        return "empty_tool_output"
+    if not tsv_text.endswith("\n"):
+        return "truncated_tsv_no_trailing_newline"
+    try:
+        rows_raw = list(csv.reader(io.StringIO(tsv_text), delimiter="\t"))
+    except csv.Error:
+        return "malformed_tsv_syntax"
+    if not rows_raw or not rows_raw[0]:
+        return "empty_tsv_header"
+    header = rows_raw[0]
+    if len(set(header)) != len(header):
+        return "duplicate_tsv_header_column"
+    header_set = set(header)
+    for col in required_cols:
+        if col not in header_set:
+            return f"missing_required_tsv_column:{col}"
+    for group in alt_required_cols:
+        if not any(col in header_set for col in group):
+            return f"missing_required_tsv_column:{'/'.join(group)}"
+    rows: list[dict[str, str]] = []
+    for cells in rows_raw[1:]:
+        if len(cells) != len(header):
+            return "truncated_or_malformed_tsv_row"
+        rows.append(dict(zip(header, cells)))
+    return header, rows
+
+
+def _reject_nonfinite_json(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token}")
+
+
+def _parse_json_strict(json_text: str) -> dict[str, Any] | str:
+    """Strictly parse a JSON tool output; return an error reason string on empty, cut-short, or error JSON."""
+    if not isinstance(json_text, str) or not json_text.strip():
+        return "empty_tool_output"
+    try:
+        doc = json.loads(json_text, parse_constant=_reject_nonfinite_json)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return "malformed_or_truncated_json"
+    if not isinstance(doc, dict):
+        return "json_root_not_object"
+    if doc.get("error") or doc.get("errors") or doc.get("traceback"):
+        return "tool_reported_error"
+    status = str(doc.get("status") or "").strip().lower()
+    if status in ("failed", "failure", "error", "aborted", "incomplete", "crash", "crashed"):
+        return f"tool_reported_status:{status}"
+    return doc
 
 
 # ------------------------------------------------------------------ 7 pretrained output parsers
@@ -202,53 +357,164 @@ def parse_amrfinderplus_tsv(
     species_slug: str,
     expected_tool_drugs: list[str],
     reading: str = "tool_default",
+    *,
+    run_completed: bool = False,
+    exit_code: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Parse AMRFinderPlus TSV output into canonical genome_calls records."""
+    """Parse AMRFinderPlus TSV output into canonical genome_calls records.
+
+    Requires `run_completed=True` (and clean exit code). Empty, truncated, or
+    error output yields `failure`; partial hits yield `no_call`; unsupported
+    species/drug pairs yield `unsupported`; intermediate markers yield `I`.
+    """
     require(
         reading in ("tool_default", "tool_default_intact", "genes_core", "genes_all_scopes"),
         f"unknown amrfinderplus reading: {reading!r}",
     )
-    reader = csv.DictReader(io.StringIO(tsv_text), delimiter="\t")
-    hit_tokens: set[str] = set()
-    for row in reader:
+    mark_err = _check_finished_run_mark(run_completed, exit_code)
+    if mark_err is not None:
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, mark_err)
+
+    parsed = _parse_tsv_strict(
+        tsv_text,
+        required_cols=("Scope", "Method", "Class", "Subclass"),
+        alt_required_cols=(("Element type", "Type"), ("Element subtype", "Subtype")),
+    )
+    if isinstance(parsed, str):
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, f"amrfinderplus_{parsed}")
+    _, rows = parsed
+
+    r_tokens: set[str] = set()
+    fail_tokens: set[str] = set()
+    no_call_tokens: set[str] = set()
+    unsup_tokens: set[str] = set()
+    i_tokens: set[str] = set()
+
+    for row in rows:
         etype = (row.get("Element type") or row.get("Type") or "").strip().upper()
-        if etype != "AMR":
-            continue
         scope = (row.get("Scope") or "").strip().lower()
         method = (row.get("Method") or "").strip().upper()
         subtype = (row.get("Element subtype") or row.get("Subtype") or "").strip().upper()
 
-        if reading == "tool_default" and scope != "core":
-            continue
-        if reading == "tool_default_intact":
-            if scope != "core" or "PARTIAL" in method or "INTERNAL_STOP" in method:
-                continue
-        if reading == "genes_core":
-            if scope != "core" or subtype == "POINT" or method == "POINTX":
-                continue
-        if reading == "genes_all_scopes":
-            if scope not in ("core", "plus") or subtype == "POINT" or method == "POINTX":
-                continue
-
+        row_tokens: set[str] = set()
         for col in ("Subclass", "Class"):
             val = (row.get(col) or "").strip()
             if val:
                 for tok in val.split("/"):
                     t = tok.strip().upper()
                     if t:
-                        hit_tokens.add(t)
-                hit_tokens.add(val.upper())
+                        row_tokens.add(t)
+                row_tokens.add(val.upper())
+
+        if etype in ("ERROR", "FAILURE", "FAILED") or method in ("ERROR", "FAILURE", "FAILED"):
+            if row_tokens:
+                fail_tokens |= row_tokens
+                continue
+            return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "amrfinderplus_error_row")
+
+        if etype in ("UNSUPPORTED", "NOT_SUPPORTED") or method in ("UNSUPPORTED", "NOT_SUPPORTED") or subtype in ("UNSUPPORTED", "NOT_SUPPORTED"):
+            unsup_tokens |= row_tokens
+            continue
+
+        if etype != "AMR":
+            continue
+
+        if scope and scope not in ("core", "plus"):
+            if row_tokens:
+                fail_tokens |= row_tokens
+            continue
+
+        if reading in ("tool_default", "tool_default_intact", "genes_core") and scope != "core":
+            continue
+        if reading == "genes_all_scopes" and scope not in ("core", "plus"):
+            continue
+        if reading in ("genes_core", "genes_all_scopes") and (subtype == "POINT" or method == "POINTX"):
+            continue
+
+        if subtype in ("INTERMEDIATE", "I", "REDUCED_SUSCEPTIBILITY") or method in ("INTERMEDIATE", "I", "REDUCED_SUSCEPTIBILITY"):
+            i_tokens |= row_tokens
+            continue
+
+        if method in ("NO_CALL", "UNCALLED", "INCOMPLETE") or subtype == "NO_CALL":
+            no_call_tokens |= row_tokens
+            continue
+
+        if "PARTIAL_CONTIG_END" in method:
+            no_call_tokens |= row_tokens
+            continue
+
+        if reading == "tool_default_intact" and ("PARTIAL" in method or "INTERNAL_STOP" in method):
+            no_call_tokens |= row_tokens
+            continue
+
+        r_tokens |= row_tokens
 
     out: list[dict[str, Any]] = []
     for td in sorted(set(expected_tool_drugs)):
-        call = "R" if td.upper() in hit_tokens else "S"
-        out.append({
-            "genome_id": genome_id,
-            "species_slug": species_slug,
-            "reading": reading,
-            "tool_drug": td,
-            "call": call,
-        })
+        unsup = _unsupported_reason_for_tool_drug("amrfinderplus", species_slug, td)
+        tdu = td.upper()
+        if unsup is not None:
+            rec: dict[str, Any] = {
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "unsupported",
+                "reason": unsup,
+            }
+        elif tdu in r_tokens:
+            rec = {
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "R",
+            }
+        elif tdu in fail_tokens:
+            rec = {
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "failure",
+                "reason": "amrfinderplus_row_failure",
+            }
+        elif tdu in no_call_tokens:
+            rec = {
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "no_call",
+                "reason": "amrfinderplus_partial_or_no_call",
+            }
+        elif tdu in unsup_tokens:
+            rec = {
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "unsupported",
+                "reason": "amrfinderplus_row_unsupported",
+            }
+        elif tdu in i_tokens:
+            rec = {
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "I",
+                "reason": "amrfinderplus_intermediate",
+            }
+        else:
+            rec = {
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "S",
+            }
+        out.append(rec)
     return out
 
 
@@ -258,15 +524,45 @@ def parse_resfinder_json(
     species_slug: str,
     expected_tool_drugs: list[str],
     reading: str = "pheno_default",
+    *,
+    run_completed: bool = False,
+    exit_code: int | None = None,
 ) -> list[dict[str, Any]]:
     """Parse ResFinder/PointFinder v4 JSON output into canonical genome_calls records."""
     require(reading in ("pheno_default", "acquired_only"), f"unknown resfinder reading: {reading!r}")
-    doc = json.loads(json_text)
-    phenos = doc.get("phenotypes") or {}
+    mark_err = _check_finished_run_mark(run_completed, exit_code)
+    if mark_err is not None:
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, mark_err)
+
+    doc = _parse_json_strict(json_text)
+    if isinstance(doc, str):
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, f"resfinder_{doc}")
+
+    phenos = doc.get("phenotypes")
+    if not isinstance(phenos, dict) or len(phenos) == 0:
+        return _failure_records(
+            genome_id, species_slug, reading, expected_tool_drugs, "resfinder_missing_or_empty_phenotypes"
+        )
+
     out: list[dict[str, Any]] = []
     for td in sorted(set(expected_tool_drugs)):
-        entry = phenos.get(td) or phenos.get(td.lower())
-        if entry is None:
+        unsup = _unsupported_reason_for_tool_drug("resfinder_pointfinder", species_slug, td)
+        if unsup is not None:
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "unsupported",
+                "reason": unsup,
+            })
+            continue
+
+        if td in phenos:
+            entry = phenos[td]
+        elif td.lower() in phenos:
+            entry = phenos[td.lower()]
+        else:
             out.append({
                 "genome_id": genome_id,
                 "species_slug": species_slug,
@@ -276,13 +572,78 @@ def parse_resfinder_json(
                 "reason": "drug_absent_in_resfinder_output",
             })
             continue
+
+        if not isinstance(entry, dict):
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "failure",
+                "reason": "malformed_resfinder_phenotype_entry",
+            })
+            continue
+
+        status = str(entry.get("status") or entry.get("call") or entry.get("phenotype") or "").strip().lower()
+        amr_res = entry.get("amr_resistant")
+        if entry.get("error") or status in ("error", "failed", "failure"):
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "failure",
+                "reason": "resfinder_entry_failure",
+            })
+            continue
+        if status in ("unsupported", "not_supported", "n/a") or entry.get("amr_species_relevant") is False:
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "unsupported",
+                "reason": "resfinder_species_or_drug_unsupported",
+            })
+            continue
+        if status in ("i", "intermediate", "reduced_susceptibility") or (
+            isinstance(amr_res, str) and amr_res.strip().lower() in ("i", "intermediate", "reduced_susceptibility")
+        ):
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "I",
+                "reason": "resfinder_intermediate",
+            })
+            continue
+        if status in ("no_call", "uncalled", "partial", "incomplete", "unknown") or entry.get("partial") is True or amr_res is None:
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "no_call",
+                "reason": "resfinder_partial_or_no_call",
+            })
+            continue
+        if not isinstance(amr_res, bool):
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "failure",
+                "reason": f"invalid_resfinder_amr_resistant:{amr_res!r}",
+            })
+            continue
+
         if reading == "acquired_only":
-            # Only count acquired seq_regions, not point_mutations
-            seq_regs = entry.get("amr_species_relevant", True)
             has_acq = bool(entry.get("seq_regions") or entry.get("acquired_resistant"))
-            is_r = bool(seq_regs and has_acq)
+            is_r = has_acq
         else:
-            is_r = bool(entry.get("amr_resistant"))
+            is_r = amr_res
         out.append({
             "genome_id": genome_id,
             "species_slug": species_slug,
@@ -299,40 +660,153 @@ def parse_card_rgi_tsv(
     species_slug: str,
     expected_tool_drugs: list[str],
     reading: str = "strict_perfect",
+    *,
+    run_completed: bool = False,
+    exit_code: int | None = None,
 ) -> list[dict[str, Any]]:
     """Parse CARD RGI main TSV output into canonical genome_calls records."""
     require(
         reading in ("strict_perfect", "strict_perfect_no_efflux", "perfect_only"),
         f"unknown card_rgi reading: {reading!r}",
     )
-    reader = csv.DictReader(io.StringIO(tsv_text), delimiter="\t")
+    mark_err = _check_finished_run_mark(run_completed, exit_code)
+    if mark_err is not None:
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, mark_err)
+
+    parsed = _parse_tsv_strict(
+        tsv_text,
+        required_cols=("ORF_ID", "Cut_Off", "Drug Class", "Resistance Mechanism", "Antibiotic"),
+    )
+    if isinstance(parsed, str):
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, f"card_rgi_{parsed}")
+    _, rows = parsed
+
     allowed_cutoffs = {"Perfect"} if reading == "perfect_only" else {"Perfect", "Strict"}
-    hit_tokens: set[str] = set()
-    for row in reader:
+    r_tokens: set[str] = set()
+    fail_tokens: set[str] = set()
+    no_call_tokens: set[str] = set()
+    unsup_tokens: set[str] = set()
+    i_tokens: set[str] = set()
+
+    for row in rows:
         cutoff = (row.get("Cut_Off") or "").strip()
-        if cutoff not in allowed_cutoffs:
-            continue
+        cutoff_low = cutoff.lower()
         mech = (row.get("Resistance Mechanism") or "").strip().lower()
-        if reading == "strict_perfect_no_efflux" and mech == "antibiotic efflux":
-            continue
+        row_tokens: set[str] = set()
         for col in ("Antibiotic", "Drug Class"):
             val = (row.get(col) or "").strip()
             if val:
                 for tok in val.split(";"):
                     t = tok.strip().lower()
                     if t:
-                        hit_tokens.add(t)
+                        row_tokens.add(t)
+
+        if cutoff_low in ("error", "failed", "failure"):
+            if row_tokens:
+                fail_tokens |= row_tokens
+                continue
+            return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "card_rgi_error_row")
+
+        if cutoff_low in ("unsupported", "not_supported"):
+            unsup_tokens |= row_tokens
+            continue
+
+        if cutoff_low in ("i", "intermediate", "reduced_susceptibility") or mech in ("intermediate", "reduced susceptibility"):
+            i_tokens |= row_tokens
+            continue
+
+        if cutoff_low in ("nudged", "partial", "incomplete", "no_call", "uncalled"):
+            no_call_tokens |= row_tokens
+            continue
+
+        if cutoff not in allowed_cutoffs:
+            continue
+
+        if reading == "strict_perfect_no_efflux" and mech == "antibiotic efflux":
+            continue
+
+        pct_len_raw = (row.get("Percentage Length of Reference Sequence") or "").strip()
+        if pct_len_raw:
+            try:
+                pct_len = float(pct_len_raw)
+            except ValueError:
+                fail_tokens |= row_tokens
+                continue
+            if not math.isfinite(pct_len) or pct_len < 0.0:
+                fail_tokens |= row_tokens
+                continue
+            if pct_len < 80.0:
+                no_call_tokens |= row_tokens
+                continue
+
+        r_tokens |= row_tokens
 
     out: list[dict[str, Any]] = []
     for td in sorted(set(expected_tool_drugs)):
-        call = "R" if td.lower() in hit_tokens else "S"
-        out.append({
-            "genome_id": genome_id,
-            "species_slug": species_slug,
-            "reading": reading,
-            "tool_drug": td,
-            "call": call,
-        })
+        unsup = _unsupported_reason_for_tool_drug("card_rgi", species_slug, td)
+        tdl = td.lower()
+        if unsup is not None:
+            rec: dict[str, Any] = {
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "unsupported",
+                "reason": unsup,
+            }
+        elif tdl in r_tokens:
+            rec = {
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "R",
+            }
+        elif tdl in fail_tokens:
+            rec = {
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "failure",
+                "reason": "card_rgi_row_failure",
+            }
+        elif tdl in no_call_tokens:
+            rec = {
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "no_call",
+                "reason": "card_rgi_partial_or_no_call",
+            }
+        elif tdl in unsup_tokens:
+            rec = {
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "unsupported",
+                "reason": "card_rgi_row_unsupported",
+            }
+        elif tdl in i_tokens:
+            rec = {
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "I",
+                "reason": "card_rgi_intermediate",
+            }
+        else:
+            rec = {
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "S",
+            }
+        out.append(rec)
     return out
 
 
@@ -342,24 +816,103 @@ def parse_staramr_summary_tsv(
     species_slug: str,
     expected_tool_drugs: list[str],
     reading: str = "tool_default",
+    *,
+    run_completed: bool = False,
+    exit_code: int | None = None,
 ) -> list[dict[str, Any]]:
     """Parse StarAMR summary.tsv output into canonical genome_calls records."""
     require(reading == "tool_default", f"unknown staramr reading: {reading!r}")
-    rows = list(csv.DictReader(io.StringIO(tsv_text), delimiter="\t"))
-    require(len(rows) == 1, f"staramr summary.tsv must contain 1 row for {genome_id}, got {len(rows)}")
+    mark_err = _check_finished_run_mark(run_completed, exit_code)
+    if mark_err is not None:
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, mark_err)
+
+    parsed = _parse_tsv_strict(
+        tsv_text,
+        required_cols=("Isolate ID", "Quality Module", "Predicted Phenotype"),
+    )
+    if isinstance(parsed, str):
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, f"staramr_{parsed}")
+    _, rows = parsed
+    if len(rows) != 1:
+        return _failure_records(
+            genome_id, species_slug, reading, expected_tool_drugs, f"staramr_expected_1_row_got_{len(rows)}"
+        )
+
     row = rows[0]
-    qc = (row.get("Quality Module") or "Passed").strip().lower()
+    isolate = (row.get("Isolate ID") or "").strip()
+    if not isolate:
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "staramr_empty_isolate_id")
+
+    qc_raw = (row.get("Quality Module") or "").strip()
+    if not qc_raw:
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "staramr_missing_quality_module")
+    qc = qc_raw.lower()
+    if qc not in ("passed", "failed"):
+        return _failure_records(
+            genome_id, species_slug, reading, expected_tool_drugs, f"staramr_invalid_quality_module:{qc}"
+        )
+
     pheno_raw = (row.get("Predicted Phenotype") or "").strip()
-    predicted: set[str] = set()
-    if pheno_raw and pheno_raw.lower() != "sensitive":
-        for tok in pheno_raw.split(","):
-            t = tok.strip().lower()
-            if t and t != "sensitive":
-                predicted.add(t)
+    if not pheno_raw:
+        return _failure_records(
+            genome_id, species_slug, reading, expected_tool_drugs, "staramr_empty_predicted_phenotype"
+        )
+
+    predicted_r: set[str] = set()
+    fail_drugs: set[str] = set()
+    no_call_drugs: set[str] = set()
+    unsup_drugs: set[str] = set()
+    i_drugs: set[str] = set()
+    genome_fail = False
+    genome_no_call = False
+    genome_i = False
+    genome_unsup = False
+
+    for raw_tok in pheno_raw.split(","):
+        t = raw_tok.strip().lower()
+        if not t or t == "sensitive":
+            continue
+        if t in ("error", "failed", "failure"):
+            genome_fail = True
+        elif t in ("no_call", "no call", "uncalled", "partial", "incomplete", "unknown"):
+            genome_no_call = True
+        elif t in ("intermediate", "reduced susceptibility", "i"):
+            genome_i = True
+        elif t in ("unsupported", "not supported", "not_supported"):
+            genome_unsup = True
+        elif t.endswith(" (intermediate)") or t.endswith(":i"):
+            drug_tok = t.rsplit(" (", 1)[0].rsplit(":", 1)[0].strip()
+            if drug_tok:
+                i_drugs.add(drug_tok)
+        elif t.endswith(" (partial)") or t.endswith(" (no_call)") or t.endswith(":no_call"):
+            drug_tok = t.rsplit(" (", 1)[0].rsplit(":", 1)[0].strip()
+            if drug_tok:
+                no_call_drugs.add(drug_tok)
+        elif t.endswith(" (unsupported)") or t.endswith(":unsupported"):
+            drug_tok = t.rsplit(" (", 1)[0].rsplit(":", 1)[0].strip()
+            if drug_tok:
+                unsup_drugs.add(drug_tok)
+        elif t.endswith(" (error)") or t.endswith(" (failure)") or t.endswith(":failure"):
+            drug_tok = t.rsplit(" (", 1)[0].rsplit(":", 1)[0].strip()
+            if drug_tok:
+                fail_drugs.add(drug_tok)
+        else:
+            predicted_r.add(t)
 
     out: list[dict[str, Any]] = []
     for td in sorted(set(expected_tool_drugs)):
-        if td.lower() in predicted:
+        unsup = _unsupported_reason_for_tool_drug("staramr", species_slug, td)
+        tdl = td.lower()
+        if unsup is not None:
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "unsupported",
+                "reason": unsup,
+            })
+        elif tdl in predicted_r:
             out.append({
                 "genome_id": genome_id,
                 "species_slug": species_slug,
@@ -367,14 +920,41 @@ def parse_staramr_summary_tsv(
                 "tool_drug": td,
                 "call": "R",
             })
-        elif qc == "failed":
+        elif genome_fail or tdl in fail_drugs:
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "failure",
+                "reason": "staramr_phenotype_failure",
+            })
+        elif qc == "failed" or genome_no_call or tdl in no_call_drugs:
             out.append({
                 "genome_id": genome_id,
                 "species_slug": species_slug,
                 "reading": reading,
                 "tool_drug": td,
                 "call": "no_call",
-                "reason": "staramr_quality_module_failed",
+                "reason": "staramr_quality_module_failed" if qc == "failed" else "staramr_partial_or_no_call",
+            })
+        elif genome_unsup or tdl in unsup_drugs:
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "unsupported",
+                "reason": "staramr_phenotype_unsupported",
+            })
+        elif genome_i or tdl in i_drugs:
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "I",
+                "reason": "staramr_intermediate",
             })
         else:
             out.append({
@@ -393,19 +973,47 @@ def parse_kleborate_tsv(
     species_slug: str,
     expected_tool_drugs: list[str],
     reading: str = "tool_default",
+    *,
+    run_completed: bool = False,
+    exit_code: int | None = None,
 ) -> list[dict[str, Any]]:
     """Parse Kleborate TSV output into canonical genome_calls records.
 
-    tool_drug names correspond to Kleborate resistance column tokens (e.g.
-    Bla_Carb_acquired, Bla_ESBL_acquired, Flq_mutations, Col_mutations, etc.).
+    tool_drug names correspond to Kleborate drug-class resistance columns (e.g.
+    Bla_Carb_acquired, Bla_ESBL_acquired, Flq_mutations, Col_mutations).
+    Under `acquired_only`, mutation columns emit `no_call` rather than forcing `S`.
     """
     require(reading in ("tool_default", "acquired_only"), f"unknown kleborate reading: {reading!r}")
-    rows = list(csv.DictReader(io.StringIO(tsv_text), delimiter="\t"))
-    require(len(rows) == 1, f"kleborate TSV must contain 1 row for {genome_id}, got {len(rows)}")
+    mark_err = _check_finished_run_mark(run_completed, exit_code)
+    if mark_err is not None:
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, mark_err)
+
+    parsed = _parse_tsv_strict(tsv_text, required_cols=("strain", "species"))
+    if isinstance(parsed, str):
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, f"kleborate_{parsed}")
+    _, rows = parsed
+    if len(rows) != 1:
+        return _failure_records(
+            genome_id, species_slug, reading, expected_tool_drugs, f"kleborate_expected_1_row_got_{len(rows)}"
+        )
     row = rows[0]
+    sp_cell = (row.get("species") or "").strip()
+    if not sp_cell or sp_cell.lower() in ("error", "failed", "failure"):
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "kleborate_invalid_species_cell")
 
     out: list[dict[str, Any]] = []
     for td in sorted(set(expected_tool_drugs)):
+        unsup = _unsupported_reason_for_tool_drug("kleborate", species_slug, td)
+        if unsup is not None:
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "unsupported",
+                "reason": unsup,
+            })
+            continue
         if td not in row:
             out.append({
                 "genome_id": genome_id,
@@ -416,17 +1024,69 @@ def parse_kleborate_tsv(
                 "reason": "kleborate_column_absent",
             })
             continue
+        val = (row[td] or "").strip()
+        vl = val.lower()
+        if not val:
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "failure",
+                "reason": "kleborate_empty_cell",
+            })
+            continue
+        if vl in ("error", "failed", "failure"):
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "failure",
+                "reason": f"kleborate_cell_failure:{vl}",
+            })
+            continue
+        if vl in ("unsupported", "not_supported", "n/a", "na"):
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "unsupported",
+                "reason": f"kleborate_cell_unsupported:{vl}",
+            })
+            continue
+        if vl in ("no_call", "uncalled", "unknown", "?", "incomplete", "partial") or val.endswith("?") or "partial" in vl:
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "no_call",
+                "reason": "kleborate_partial_or_no_call",
+            })
+            continue
+        if vl in ("i", "intermediate", "reduced_susceptibility"):
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "I",
+                "reason": "kleborate_intermediate",
+            })
+            continue
         if reading == "acquired_only" and "mutations" in td.lower():
             out.append({
                 "genome_id": genome_id,
                 "species_slug": species_slug,
                 "reading": reading,
                 "tool_drug": td,
-                "call": "S",
+                "call": "no_call",
+                "reason": "kleborate_mutations_excluded_in_acquired_only",
             })
             continue
-        val = (row[td] or "").strip()
-        is_r = bool(val and val != "-" and val.lower() != "none")
+        is_r = bool(val != "-" and vl != "none")
         out.append({
             "genome_id": genome_id,
             "species_slug": species_slug,
@@ -443,29 +1103,88 @@ def parse_tbprofiler_json(
     species_slug: str,
     expected_tool_drugs: list[str],
     reading: str = "who_assoc",
+    *,
+    run_completed: bool = False,
+    exit_code: int | None = None,
 ) -> list[dict[str, Any]]:
     """Parse TBProfiler JSON output into canonical genome_calls records.
 
-    Matches scripts/tbprofiler-comparison/record.py:
+    Matches the four TBProfiler reading rules documented in
+    docs/tbprofiler-comparison.md (Method; names listed in
+    scripts/tbprofiler-comparison/record.py::WAYS):
     - who_assoc: Assoc w R or Assoc w R - Interim
     - who_assoc_only: Assoc w R alone
     - tool_default: any reported dr_variant for the drug
     - who_assoc_small: who_assoc excluding large deletions / >=50 bp indels
-    - Uncovered target loci produce no_call unless a resistant call stands.
+    - Uncovered target loci (<100% depth pass) produce no_call unless a
+      resistant call stands.
     """
     require(
         reading in ("who_assoc", "who_assoc_only", "tool_default", "who_assoc_small"),
         f"unknown tbprofiler reading: {reading!r}",
     )
-    doc = json.loads(json_text)
+    mark_err = _check_finished_run_mark(run_completed, exit_code)
+    if mark_err is not None:
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, mark_err)
+
+    doc = _parse_json_strict(json_text)
+    if isinstance(doc, str):
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, f"tbprofiler_{doc}")
+
+    dr_variants = doc.get("dr_variants")
+    qc = doc.get("qc")
+    if not isinstance(dr_variants, list) or not isinstance(qc, dict):
+        return _failure_records(
+            genome_id, species_slug, reading, expected_tool_drugs, "tbprofiler_missing_dr_variants_or_qc"
+        )
+    qc_status = str(qc.get("status") or "").strip().lower()
+    if qc_status in ("failed", "failure", "error", "aborted"):
+        return _failure_records(
+            genome_id, species_slug, reading, expected_tool_drugs, f"tbprofiler_qc_status:{qc_status}"
+        )
+    target_qc = qc.get("target_qc")
+    if target_qc is not None and not isinstance(target_qc, list):
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "tbprofiler_malformed_target_qc")
+
     r_drugs: set[str] = set()
-    for var in doc.get("dr_variants") or []:
+    fail_drugs: set[str] = set()
+    uncovered_drugs: set[str] = set()
+    unsup_drugs: set[str] = set()
+    i_drugs: set[str] = set()
+
+    for var in dr_variants:
+        if not isinstance(var, dict):
+            return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "tbprofiler_malformed_variant")
         var_type = (var.get("type") or "").lower()
-        is_large = "large_deletion" in var_type or int(var.get("indel_len") or 0) >= 50
-        for d_entry in var.get("drugs") or []:
+        try:
+            indel_len = int(var.get("indel_len") or 0)
+        except (TypeError, ValueError):
+            return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "tbprofiler_invalid_indel_len")
+        is_large = "large_deletion" in var_type or indel_len >= 50
+        drugs_list = var.get("drugs")
+        if drugs_list is None:
+            continue
+        if not isinstance(drugs_list, list):
+            return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "tbprofiler_malformed_drugs")
+        for d_entry in drugs_list:
+            if not isinstance(d_entry, dict):
+                return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "tbprofiler_malformed_drug_entry")
             drug = (d_entry.get("drug") or "").strip().lower()
             conf = (d_entry.get("confidence") or "").strip()
+            conf_low = conf.lower()
             if not drug:
+                continue
+            if conf_low in ("error", "failed", "failure"):
+                fail_drugs.add(drug)
+                continue
+            if conf_low in ("unsupported", "not_supported"):
+                unsup_drugs.add(drug)
+                continue
+            if conf_low in ("no_call", "uncalled", "partial", "incomplete"):
+                uncovered_drugs.add(drug)
+                continue
+            if conf_low in ("i", "intermediate", "reduced_susceptibility"):
+                i_drugs.add(drug)
                 continue
             if reading == "tool_default":
                 r_drugs.add(drug)
@@ -479,24 +1198,54 @@ def parse_tbprofiler_json(
                 if conf in ("Assoc w R", "Assoc w R - Interim") and not is_large:
                     r_drugs.add(drug)
 
-    uncovered_drugs: set[str] = set()
-    qc = doc.get("qc") or {}
-    for tqc in qc.get("target_qc") or []:
-        cov = float(tqc.get("percent_depth_pass", 100.0))
+    for tqc in target_qc or []:
+        if not isinstance(tqc, dict):
+            return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "tbprofiler_malformed_target_qc_row")
+        cov_raw = tqc.get("percent_depth_pass")
+        tqc_drugs = [str(d).strip().lower() for d in (tqc.get("drugs") or []) if str(d).strip()]
+        if cov_raw is None:
+            uncovered_drugs.update(tqc_drugs)
+            continue
+        try:
+            cov = float(cov_raw)
+        except (TypeError, ValueError):
+            fail_drugs.update(tqc_drugs)
+            continue
+        if not math.isfinite(cov) or cov < 0.0 or cov > 100.0:
+            fail_drugs.update(tqc_drugs)
+            continue
         if cov < 100.0:
-            for d in tqc.get("drugs") or []:
-                uncovered_drugs.add(str(d).strip().lower())
+            uncovered_drugs.update(tqc_drugs)
 
     out: list[dict[str, Any]] = []
     for td in sorted(set(expected_tool_drugs)):
+        unsup = _unsupported_reason_for_tool_drug("tbprofiler", species_slug, td)
         tdl = td.lower()
-        if tdl in r_drugs:
+        if unsup is not None:
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "unsupported",
+                "reason": unsup,
+            })
+        elif tdl in r_drugs:
             out.append({
                 "genome_id": genome_id,
                 "species_slug": species_slug,
                 "reading": reading,
                 "tool_drug": td,
                 "call": "R",
+            })
+        elif tdl in fail_drugs:
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "failure",
+                "reason": "tbprofiler_drug_failure",
             })
         elif tdl in uncovered_drugs:
             out.append({
@@ -506,6 +1255,24 @@ def parse_tbprofiler_json(
                 "tool_drug": td,
                 "call": "no_call",
                 "reason": "incomplete_target_coverage",
+            })
+        elif tdl in unsup_drugs:
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "unsupported",
+                "reason": "tbprofiler_drug_unsupported",
+            })
+        elif tdl in i_drugs:
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "I",
+                "reason": "tbprofiler_intermediate",
             })
         else:
             out.append({
@@ -524,6 +1291,9 @@ def parse_mykrobe_json(
     species_slug: str,
     expected_tool_drugs: list[str],
     reading: str = "tool_default",
+    *,
+    run_completed: bool = False,
+    exit_code: int | None = None,
 ) -> list[dict[str, Any]]:
     """Parse Mykrobe JSON output into canonical genome_calls records.
 
@@ -531,17 +1301,41 @@ def parse_mykrobe_json(
     and 'N'/'U'/'F' (-> canonical 'no_call').
     """
     require(reading in ("tool_default", "strict_r_only"), f"unknown mykrobe reading: {reading!r}")
-    doc = json.loads(json_text)
+    mark_err = _check_finished_run_mark(run_completed, exit_code)
+    if mark_err is not None:
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, mark_err)
+
+    doc = _parse_json_strict(json_text)
+    if isinstance(doc, str):
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, f"mykrobe_{doc}")
+
     if genome_id in doc and isinstance(doc[genome_id], dict):
         sample_doc = doc[genome_id]
-    elif len(doc) == 1:
+    elif len(doc) == 1 and isinstance(next(iter(doc.values())), dict):
         sample_doc = next(iter(doc.values()))
     else:
-        raise BenchError(f"mykrobe JSON does not contain sample entry for {genome_id}")
-    susc = sample_doc.get("susceptibility") or {}
+        return _failure_records(
+            genome_id, species_slug, reading, expected_tool_drugs, "mykrobe_missing_sample_entry"
+        )
+    susc = sample_doc.get("susceptibility")
+    if not isinstance(susc, dict) or len(susc) == 0:
+        return _failure_records(
+            genome_id, species_slug, reading, expected_tool_drugs, "mykrobe_missing_or_empty_susceptibility"
+        )
 
     out: list[dict[str, Any]] = []
     for td in sorted(set(expected_tool_drugs)):
+        unsup = _unsupported_reason_for_tool_drug("mykrobe", species_slug, td)
+        if unsup is not None:
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "unsupported",
+                "reason": unsup,
+            })
+            continue
         entry = susc.get(td)
         if entry is None:
             out.append({
@@ -553,7 +1347,18 @@ def parse_mykrobe_json(
                 "reason": "drug_absent_in_mykrobe_output",
             })
             continue
+        if not isinstance(entry, dict):
+            out.append({
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "failure",
+                "reason": "mykrobe_malformed_drug_entry",
+            })
+            continue
         pred = str(entry.get("predict") or "").strip()
+        pred_low = pred.lower()
         if pred == "R":
             rec: dict[str, Any] = {
                 "genome_id": genome_id,
@@ -570,7 +1375,7 @@ def parse_mykrobe_json(
                 "tool_drug": td,
                 "call": "S",
             }
-        elif pred == "r":
+        elif pred == "r" or pred_low in ("i", "intermediate", "reduced_susceptibility"):
             # Minor-allele / intermediate call: NEVER mapped to S!
             rec = {
                 "genome_id": genome_id,
@@ -580,7 +1385,7 @@ def parse_mykrobe_json(
                 "call": "I",
                 "reason": "mykrobe_minor_allele_r",
             }
-        elif pred in ("N", "U", "F", ""):
+        elif pred in ("N", "U", "F", "") or pred_low in ("no_call", "uncalled", "partial", "incomplete"):
             rec = {
                 "genome_id": genome_id,
                 "species_slug": species_slug,
@@ -588,6 +1393,15 @@ def parse_mykrobe_json(
                 "tool_drug": td,
                 "call": "no_call",
                 "reason": f"mykrobe_uncalled_{pred or 'empty'}",
+            }
+        elif pred_low in ("unsupported", "not_supported"):
+            rec = {
+                "genome_id": genome_id,
+                "species_slug": species_slug,
+                "reading": reading,
+                "tool_drug": td,
+                "call": "unsupported",
+                "reason": "mykrobe_drug_unsupported",
             }
         else:
             rec = {
@@ -638,6 +1452,21 @@ class ProjectedEndpoint:
     fold_of: tuple[int, ...]  # outer test fold index (0 for single-split external cohorts)
     fold_file_sha256: str | None = None
     comparator_calls: dict[str, tuple[str, ...]] | None = None
+    in_m: bool = False
+    i_record_genome_ids: tuple[str, ...] = ()
+
+
+def _score_to_binary_call(score: Any, cutoff: float = 0.5) -> str:
+    """Convert a finite probability score in [0, 1] to 'R' (>= cutoff) or 'S'.
+
+    Refuses None, bool, NaN, inf, -inf, < 0.0, or > 1.0 with ValueError (NEVER S).
+    """
+    if score is None or isinstance(score, bool) or not isinstance(score, (int, float)):
+        raise ValueError(f"learner score must be a finite number in [0, 1], got {score!r}")
+    val = float(score)
+    if not math.isfinite(val) or val < 0.0 or val > 1.0:
+        raise ValueError(f"learner score out of [0, 1]: {score!r}")
+    return "R" if val >= cutoff else "S"
 
 
 def _index_genome_calls(
@@ -690,6 +1519,15 @@ def _project_calls_for_genomes(
     return support.support_tier, "-", tuple(projected)
 
 
+def _read_dataset_selection_role(dataset_doc: dict[str, Any], ds_id: str, *, required: bool) -> str:
+    role = dataset_doc.get("selection_role")
+    if role is None:
+        require(not required, f"{ds_id}: dataset export missing required selection_role")
+        return SELECTION_ROLE_INTERNAL_CV
+    require(role in VALID_SELECTION_ROLES, f"{ds_id}: invalid selection_role {role!r}")
+    return role
+
+
 def project_onto_rev14_dataset(
     adapter: AdapterSpec,
     records: list[dict[str, Any]],
@@ -697,17 +1535,22 @@ def project_onto_rev14_dataset(
     split_scheme: str,
     *,
     reading: str | None = None,
-    comparator_scores: dict[str, list[float]] | None = None,
+    comparator_scores: dict[str, list[Any]] | None = None,
     score_cutoff: float = 0.5,
+    in_m: bool = False,
+    i_record_genome_ids: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> ProjectedEndpoint:
     """Project pretrained genome_calls onto a GRM rev14 dataset (random or lineage split).
 
     Accepts either a `grm export` dataset.json or a rev14 compact report dict.
+    Refuses any comparator score outside [0, 1] or non-finite with ValueError.
     """
     require(adapter.mode == MODE_PRETRAINED, f"{adapter.tool}: expected pretrained adapter")
     require(split_scheme in ("random", "lineage"), f"rev14 drawn split must be random or lineage, got {split_scheme!r}")
     use_reading = reading or adapter.primary_reading
     require(use_reading in adapter.manifest["readings"], f"{adapter.tool}: unknown reading {use_reading!r}")
+    if isinstance(score_cutoff, bool) or not isinstance(score_cutoff, (int, float)) or not math.isfinite(float(score_cutoff)) or not (0.0 <= float(score_cutoff) <= 1.0):
+        raise ValueError(f"score_cutoff must be finite in [0, 1], got {score_cutoff!r}")
 
     vocab = load_vocabulary(DRUGS_RS)
     ds_id = dataset_doc["id"]
@@ -721,6 +1564,7 @@ def project_onto_rev14_dataset(
             dataset_doc.get("evaluation_revision") == 14,
             f"{ds_id}: evaluation_revision {dataset_doc.get('evaluation_revision')} != 14",
         )
+        selection_role = _read_dataset_selection_role(dataset_doc, ds_id, required=True)
         gids = list(dataset_doc["samples"])
         truth = [bool(v) for v in dataset_doc["resistant"]]
         lineages: list[int | str | None] = list(dataset_doc["lineage"])
@@ -736,6 +1580,7 @@ def project_onto_rev14_dataset(
         fold_of = [int(f) for f in split_entry["plan"]["outer"]]
     elif "sid" in dataset_doc:
         # rev14 compact report
+        selection_role = _read_dataset_selection_role(dataset_doc, ds_id, required=False)
         gids = list(dataset_doc["sid"])
         truth = [bool(v) for v in dataset_doc["y"]]
         lineages = list(dataset_doc["lineage"])
@@ -753,14 +1598,15 @@ def project_onto_rev14_dataset(
         comp_calls = {}
         for comp_name, scs in sorted(comparator_scores.items()):
             require(len(scs) == len(gids), f"{ds_id}: comparator {comp_name} length mismatch")
-            comp_calls[comp_name] = tuple("R" if float(s) >= score_cutoff else "S" for s in scs)
+            comp_calls[comp_name] = tuple(_score_to_binary_call(s, float(score_cutoff)) for s in scs)
 
+    i_ids = tuple(sorted(set(i_record_genome_ids or ())))
     return ProjectedEndpoint(
         dataset=ds_id,
         species_slug=sp,
         canonical_drug=ab,
         split_scheme=split_scheme,
-        selection_role="internal_cv",
+        selection_role=selection_role,
         support_tier=tier,
         unsupported_reason=unsup_reason,
         reading=use_reading,
@@ -770,6 +1616,8 @@ def project_onto_rev14_dataset(
         calls=projected,
         fold_of=tuple(fold_of),
         comparator_calls=comp_calls,
+        in_m=bool(in_m),
+        i_record_genome_ids=i_ids,
     )
 
 
@@ -781,6 +1629,8 @@ def project_onto_fold_file(
     *,
     reading: str | None = None,
     comparator_calls_by_genome: dict[str, dict[str, str]] | None = None,
+    in_m: bool = False,
+    i_record_genome_ids: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> ProjectedEndpoint:
     """Project pretrained genome_calls onto a grm-fold-file-v1 split (study-whole, time, etc.).
 
@@ -797,8 +1647,10 @@ def project_onto_fold_file(
     ab = dataset_doc["antibiotic"]
     require(vocab.is_canonical(ab), f"{ds_id}: antibiotic {ab!r} is not canonical in src/drugs.rs")
 
-    all_gids = list(dataset_doc["samples"] if "samples" in dataset_doc else dataset_doc["sid"])
-    all_truth = [bool(v) for v in (dataset_doc["resistant"] if "resistant" in dataset_doc else dataset_doc["y"])]
+    is_export = "samples" in dataset_doc
+    selection_role = _read_dataset_selection_role(dataset_doc, ds_id, required=is_export)
+    all_gids = list(dataset_doc["samples"] if is_export else dataset_doc["sid"])
+    all_truth = [bool(v) for v in (dataset_doc["resistant"] if is_export else dataset_doc["y"])]
     all_lineages = list(dataset_doc["lineage"])
     idx_of = {g: i for i, g in enumerate(all_gids)}
 
@@ -827,16 +1679,17 @@ def project_onto_fold_file(
             for g in test_gids:
                 require(g in mapping, f"{ds_id}: comparator {comp_name} missing test genome")
                 c = mapping[g]
-                require(c in ("R", "S", "I", "no_call", "failure"), f"invalid comparator call {c!r}")
+                require(c in VALID_CALLS, f"invalid comparator call {c!r}")
                 vals.append(c)
             comp_calls[comp_name] = tuple(vals)
 
+    i_ids = tuple(sorted(set(i_record_genome_ids or ())))
     return ProjectedEndpoint(
         dataset=ds_id,
         species_slug=sp,
         canonical_drug=ab,
         split_scheme=ff.scheme,
-        selection_role="internal_cv",
+        selection_role=selection_role,
         support_tier=tier,
         unsupported_reason=unsup_reason,
         reading=use_reading,
@@ -847,6 +1700,8 @@ def project_onto_fold_file(
         fold_of=tuple(test_folds),
         fold_file_sha256=ff.sha256,
         comparator_calls=comp_calls,
+        in_m=bool(in_m),
+        i_record_genome_ids=i_ids,
     )
 
 
@@ -857,6 +1712,8 @@ def project_onto_external_cohort(
     *,
     reading: str | None = None,
     comparator_calls_by_genome: dict[str, dict[str, str]] | None = None,
+    in_m: bool = False,
+    i_record_genome_ids: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> ProjectedEndpoint:
     """Project pretrained genome_calls onto an external deduplicated validation cohort.
 
@@ -887,10 +1744,11 @@ def project_onto_external_cohort(
             for g in gids:
                 require(g in mapping, f"{ds_id}: comparator {comp_name} missing external genome")
                 c = mapping[g]
-                require(c in ("R", "S", "I", "no_call", "failure"), f"invalid comparator call {c!r}")
+                require(c in VALID_CALLS, f"invalid comparator call {c!r}")
                 vals.append(c)
             comp_calls[comp_name] = tuple(vals)
 
+    i_ids = tuple(sorted(set(i_record_genome_ids or ())))
     return ProjectedEndpoint(
         dataset=ds_id,
         species_slug=sp,
@@ -906,4 +1764,6 @@ def project_onto_external_cohort(
         calls=projected,
         fold_of=tuple(0 for _ in gids),
         comparator_calls=comp_calls,
+        in_m=bool(in_m),
+        i_record_genome_ids=i_ids,
     )

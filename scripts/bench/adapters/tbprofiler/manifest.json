@@ -5,6 +5,7 @@
     "name": "tbdb",
     "release_date": "2025-02-01",
     "required_offline": true,
+    "sha256": null,
     "version": "3ed1cb99"
   },
   "display_name": "TBProfiler",

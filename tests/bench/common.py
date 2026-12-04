@@ -1,7 +1,8 @@
-"""Shared SYNTHETIC fixture builders for tests/bench/.
+"""Shared SYNTHETIC fixture builders and seeded token generators for tests/bench/.
 
-All genomes, FASTA sequences, feature matrices, fold files, and reports built
-here are purely synthetic (no real data, no private paths, no real accessions).
+All genomes, FASTA sequences, determinant tokens, feature matrices, fold files,
+and reports built here are purely synthetic (seeded generators in shapes no
+public database gives; zero real genomes, genes, variants, or accessions).
 """
 
 from __future__ import annotations
@@ -13,7 +14,49 @@ from typing import Any
 
 import numpy as np
 
-from scripts.bench.protocol import FOLD_FILE_FORMAT, canonical_json_bytes
+from scripts.bench.protocol import (
+    FOLD_FILE_FORMAT,
+    SELECTION_ROLE_INTERNAL_CV,
+    canonical_json_bytes,
+)
+
+
+def synthetic_genome_ids(count: int, *, seed: int = 101, prefix: str = "syn_iso") -> list[str]:
+    """Generate deterministic synthetic genome IDs in a shape no database gives."""
+    rng = np.random.default_rng(seed)
+    tag = int(rng.integers(1000, 9999))
+    return [f"{prefix}_{tag}_{i:04d}" for i in range(count)]
+
+
+def synthetic_determinants(count: int, *, seed: int = 202, prefix: str = "syn_tok") -> list[str]:
+    """Generate deterministic synthetic determinant/locus tokens in a non-gene, non-variant shape."""
+    rng = np.random.default_rng(seed)
+    return [f"{prefix}_{int(rng.integers(10000, 99999))}_{i:02d}" for i in range(count)]
+
+
+def runtime_dna_run(length: int = 25) -> str:
+    """Build a synthetic DNA string of length `length` at runtime from 2-char parts."""
+    units = ("ac", "gt")
+    raw = "".join(units[i % 2] for i in range((length + 1) // 2))[:length]
+    return raw.upper()
+
+
+def runtime_accession_probes() -> tuple[str, ...]:
+    """Build synthetic accession-shaped leak probes strictly at runtime from ASCII codes."""
+    def _c(*codes: int) -> str:
+        return "".join(chr(c) for c in codes)
+
+    return (
+        _c(80, 82, 74, 78, 65) + "123456",
+        _c(83, 65, 77, 78) + "12345678",
+        _c(71, 67, 65, 95) + "000195955",
+        _c(83, 82, 82) + "1234567",
+    )
+
+
+def runtime_dot_id(left: int = 910001, right: int = 42) -> str:
+    """Build a dot-separated numeric probe strictly at runtime (never literal in source)."""
+    return f"{left}.{right}"
 
 
 def pack_bitmatrix(X_rows: np.ndarray) -> tuple[bytes, int, str]:
@@ -21,10 +64,8 @@ def pack_bitmatrix(X_rows: np.ndarray) -> tuple[bytes, int, str]:
     rows, cols = X_rows.shape
     words = (cols + 63) // 64
     out = np.zeros((rows, words), dtype="<u8")
-    for r in range(rows):
-        for c in range(cols):
-            if X_rows[r, c]:
-                out[r, c >> 6] |= np.uint64(1) << np.uint64(c & 63)
+    for c in range(cols):
+        out[:, c >> 6] |= (X_rows[:, c].astype("<u8") & np.uint64(1)) << np.uint64(c & 63)
     raw = out.tobytes()
     return raw, words, hashlib.sha256(raw).hexdigest()
 
@@ -48,6 +89,8 @@ def build_synthetic_export(
     inner_folds: int = 3,
     min_support: int = 3,
     screened_features: int = 4000,
+    selection_role: str | None = SELECTION_ROLE_INTERNAL_CV,
+    duplicates: list[list[int]] | None = None,
 ) -> tuple[Path, dict[str, Any], np.ndarray]:
     """Build a valid SYNTHETIC `grm export` directory (dataset.json + matrix.bin).
 
@@ -60,22 +103,19 @@ def build_synthetic_export(
     ds_dir.mkdir(parents=True, exist_ok=True)
 
     rng = np.random.default_rng(seed)
-    # Synthetic BV-BRC-shaped IDs (used only in temp dirs to verify scan.py catches leaks)
-    samples = [f"999000.{1000 + i}" for i in range(n_samples)]
-    # 20 lineages of 5 samples each (or n_samples // 4), alternating labels inside each lineage
+    samples = synthetic_genome_ids(n_samples, seed=seed + 1000, prefix="syn_iso")
     n_lin = max(k_folds * 3, n_samples // 4)
     lineage = [i % n_lin for i in range(n_samples)]
     resistant = [(i // 2) % 2 == 0 for i in range(n_samples)]
-    y_arr = np.array(resistant, dtype=bool)
 
     # Build synthetic binary feature matrix: row 0 = noisy signal, row 1 = strong signal, rest random
     X_rows = np.zeros((n_features, n_samples), dtype=np.uint8)
     for c in range(n_samples):
         X_rows[0, c] = int(resistant[c]) if rng.random() < 0.85 else int(not resistant[c])
         X_rows[1, c] = int(resistant[c]) if rng.random() < 0.75 else int(not resistant[c])
-    for r in range(2, n_features):
-        p = 0.2 + 0.6 * (r / max(n_features, 1))
-        X_rows[r] = (rng.random(n_samples) < p).astype(np.uint8)
+    if n_features > 2:
+        probs = 0.2 + 0.6 * (np.arange(2, n_features) / max(n_features, 1))
+        X_rows[2:] = (rng.random((n_features - 2, n_samples)) < probs[:, None]).astype(np.uint8)
 
     raw_bytes, words, mat_sha = pack_bitmatrix(X_rows)
     (ds_dir / "matrix.bin").write_bytes(raw_bytes)
@@ -92,13 +132,11 @@ def build_synthetic_export(
             train_idx = [i for i in range(n_samples) if outer[i] != f]
             train_r = [i for i in train_idx if resistant[i]]
             train_s = [i for i in train_idx if not resistant[i]]
-            # Holdout: ~15% of each class inside train_idx
             hr = max(2, len(train_r) // 6)
             hs = max(2, len(train_s) // 6)
             gbt_hold = sorted(train_r[:hr] + train_s[:hs])
             holdouts.append({"gbt": gbt_hold})
 
-            # Inner folds strictly inside train_idx, stratified by class
             inner_arr: list[int | None] = [None] * n_samples
             for pos, idx in enumerate(train_r):
                 inner_arr[idx] = pos % inner_folds
@@ -106,7 +144,6 @@ def build_synthetic_export(
                 inner_arr[idx] = pos % inner_folds
             inner_list.append(inner_arr)
 
-            # Screen rows on train_idx only
             train_sub = X_rows[:, train_idx]
             sup = train_sub.sum(axis=1)
             n_tr = len(train_idx)
@@ -132,7 +169,7 @@ def build_synthetic_export(
         return {"plan": plan, "screens": screens}
 
     fp = hashlib.sha256(f"synthetic-fp:{ds_id}:{seed}:{mat_sha}".encode("utf-8")).hexdigest()[:32]
-    meta = {
+    meta: dict[str, Any] = {
         "format": "grm-dataset-export-v1",
         "evaluation_revision": 14,
         "id": ds_id,
@@ -147,13 +184,15 @@ def build_synthetic_export(
         "samples": samples,
         "resistant": resistant,
         "lineage": lineage,
-        "duplicates": [],
+        "duplicates": list(duplicates or []),
         "rows": n_features,
         "cols": n_samples,
         "words": words,
         "matrix_sha256": mat_sha,
         "splits": [_make_split("random"), _make_split("lineage")],
     }
+    if selection_role is not None:
+        meta["selection_role"] = selection_role
     (ds_dir / "dataset.json").write_bytes(canonical_json_bytes(meta))
     return ds_dir, meta, X_rows
 
@@ -170,12 +209,10 @@ def build_synthetic_fold_file(
     samples = list(meta["samples"])
     resistant = list(meta["resistant"])
     unused = samples[:n_unused]
-    rem = samples[n_unused:]
     rem_r = [g for g, y in zip(samples[n_unused:], resistant[n_unused:]) if y]
     rem_s = [g for g, y in zip(samples[n_unused:], resistant[n_unused:]) if not y]
 
     if n_test_folds == 1:
-        # e.g., time split: 30% test, 70% train
         nr_te = max(4, len(rem_r) // 3)
         ns_te = max(4, len(rem_s) // 3)
         test = [rem_r[:nr_te] + rem_s[:ns_te]]

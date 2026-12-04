@@ -1,4 +1,10 @@
-"""Unit tests for src/drugs.rs vocabulary parsing and all 11 adapter registries."""
+"""Unit tests for src/drugs.rs vocabulary parsing, adapter registries, and protocol guards.
+
+This module reads only the repository's committed tables (src/drugs.rs,
+scripts/c3-inputs/lists.tsv, and scripts/bench/adapters/) plus synthetic
+mutated copies created in temporary directories outside the repository; it
+reads no real genome, isolate, or phenotype record.
+"""
 
 from __future__ import annotations
 
@@ -11,12 +17,16 @@ from pathlib import Path
 
 from scripts.bench.protocol import (
     ADAPTERS_DIR,
+    ALL_ADAPTER_REGISTRIES,
     ALL_TOOLS,
     BenchError,
     COMPARISON_END_TO_END,
     COMPARISON_FIXED_LEARNER,
+    EXTERNAL_COHORT_FORMAT,
+    FOLD_FILE_FORMAT,
     MODE_PRETRAINED,
     MODE_TRAINABLE,
+    NO_EXECUTOR_TOOLS,
     PRETRAINED_TOOLS,
     TIER_PROXY_CLASS,
     TIER_SUPPORTED_PRIMARY,
@@ -25,8 +35,13 @@ from scripts.bench.protocol import (
     TRAINABLE_TOOLS,
     load_adapter,
     load_all_adapters,
+    load_fold_file,
+    load_m_datasets,
+    validate_external_cohort,
+    validate_genome_call_record,
 )
-from scripts.bench.vocab import DRUGS_RS, REPO_ROOT, dataset_id, drug_slug, load_vocabulary
+from scripts.bench.vocab import DRUGS_RS, REPO_ROOT, _extract_slice, dataset_id, drug_slug, load_vocabulary
+from tests.bench.common import synthetic_genome_ids
 
 
 class VocabularyTests(unittest.TestCase):
@@ -40,9 +55,14 @@ class VocabularyTests(unittest.TestCase):
         self.assertIn("avibactam", v.inhibitors)
         self.assertEqual(v.overrides["rifampicin"], "rifampin")
 
+    def test_v01_empty_drug_list_refused(self):
+        # Kills planted fault V01 (vocab.py:37 empty slice accepted)
+        empty_rs = 'const GRM_VOCABULARY: &[&str] = &[];\n'
+        with self.assertRaisesRegex(ValueError, "parsed empty"):
+            _extract_slice(empty_rs, "GRM_VOCABULARY")
+
     def test_canonical_rules_match_src_drugs_rs(self):
         v = load_vocabulary(DRUGS_RS)
-        # Valid single and combination names
         for good in (
             "meropenem",
             "amoxicillin/clavulanate",
@@ -54,7 +74,6 @@ class VocabularyTests(unittest.TestCase):
         ):
             self.assertTrue(v.is_canonical(good), good)
 
-        # Invalid orderings, non-canonical overrides, uppercase, duplicates, unknown
         for bad in (
             "rifampicin",
             "trimethoprim/sulfamethoxazole",
@@ -76,7 +95,7 @@ class VocabularyTests(unittest.TestCase):
         self.assertEqual(v.class_of("ceftazidime/avibactam"), "cephalosporin + inhibitor")
         self.assertEqual(v.class_of("sulfamethoxazole/trimethoprim"), "folate pathway combination")
 
-    def test_rev14_lists_match_canonical_vocab_and_slugs(self):
+    def test_rev14_lists_match_canonical_vocab_and_m_datasets(self):
         v = load_vocabulary(DRUGS_RS)
         lists_tsv = REPO_ROOT / "scripts" / "c3-inputs" / "lists.tsv"
         with lists_tsv.open(encoding="utf-8", newline="") as fh:
@@ -87,13 +106,29 @@ class VocabularyTests(unittest.TestCase):
             self.assertTrue(v.is_canonical(ab), f"rev14 antibiotic not canonical: {ab}")
             self.assertEqual(dataset_id(r["species_slug"], ab), r["dataset"])
             self.assertEqual(r["dataset"].split("__", 1)[1], drug_slug(ab))
+        m_sets = load_m_datasets()
+        self.assertEqual(len(m_sets), 35)
+        self.assertIn("mycobacterium_tuberculosis__isoniazid", m_sets)
 
 
 class AdapterRegistryTests(unittest.TestCase):
-    def test_all_11_adapters_load_and_validate_against_src_drugs_rs(self):
-        adapters = load_all_adapters(ADAPTERS_DIR)
-        self.assertEqual(set(adapters), set(ALL_TOOLS))
+    def test_all_11_adapters_load_zero_made_up_db_digests_and_kover_no_executor(self):
+        adapters = load_all_adapters(ADAPTERS_DIR, include_no_executor=True)
+        self.assertEqual(set(adapters), set(ALL_ADAPTER_REGISTRIES))
         self.assertEqual(len(adapters), 11)
+
+        # Finding 4: kover is NOT in active runnable ALL_TOOLS and is explicitly marked no executor
+        self.assertNotIn("kover", ALL_TOOLS)
+        self.assertEqual(NO_EXECUTOR_TOOLS, ("kover",))
+        self.assertEqual(len(ALL_TOOLS), 10)
+        self.assertIs(adapters["kover"].manifest.get("executor_available"), False)
+
+        # Finding 13: 0 of 11 manifests carry a made-up DB digest
+        for tool, spec in adapters.items():
+            db_pin = spec.manifest["database_pin"]
+            if db_pin is not None:
+                self.assertIn("sha256", db_pin, tool)
+                self.assertIsNone(db_pin["sha256"], f"{tool} must not carry a made-up database sha256")
 
         for tool in PRETRAINED_TOOLS:
             spec = adapters[tool]
@@ -105,11 +140,12 @@ class AdapterRegistryTests(unittest.TestCase):
         for tool in TRAINABLE_TOOLS:
             spec = adapters[tool]
             self.assertEqual(spec.mode, MODE_TRAINABLE)
+            self.assertEqual(spec.comparison_kind, COMPARISON_FIXED_LEARNER)
             self.assertEqual(len(spec.species_support), 274, tool)
-            if tool == "kover":
-                self.assertEqual(spec.comparison_kind, COMPARISON_END_TO_END)
-            else:
-                self.assertEqual(spec.comparison_kind, COMPARISON_FIXED_LEARNER)
+
+        self.assertEqual(adapters["kover"].mode, MODE_TRAINABLE)
+        self.assertEqual(adapters["kover"].comparison_kind, COMPARISON_END_TO_END)
+        self.assertEqual(len(adapters["kover"].species_support), 274)
 
     def test_tbprofiler_matches_committed_rev14_tier_structure(self):
         spec = load_adapter("tbprofiler")
@@ -124,7 +160,6 @@ class AdapterRegistryTests(unittest.TestCase):
         self.assertEqual(ungr, ["cycloserine", "para-aminosalicylic acid"])
         self.assertEqual(prox, ["ciprofloxacin", "ofloxacin", "prothionamide", "rifabutin"])
         self.assertEqual(unsup, ["amoxicillin", "nicotinamide"])
-        # All non-Mtb species must be unsupported with explicit reason
         non_mtb = [e for (sp, _), e in spec.species_support.items() if sp != "mycobacterium_tuberculosis"]
         self.assertEqual(len(non_mtb), 252)
         self.assertTrue(all(e.support_tier == TIER_UNSUPPORTED and e.unsupported_reason == "species_not_mtb" for e in non_mtb))
@@ -144,7 +179,6 @@ class AdapterRegistryTests(unittest.TestCase):
         self.assertEqual(spec.bootstrap_cluster_unit, "lineage")
         self.assertTrue(spec.manifest["i_handling"]["tool_emits_intermediate"])
         self.assertEqual(spec.manifest["i_handling"]["policy"], "separate_count_never_map_to_s")
-        # S. enterica non-typhi must be explicitly unsupported
         salm = [e for (sp, _), e in spec.species_support.items() if sp == "salmonella_enterica"]
         self.assertTrue(all(e.support_tier == TIER_UNSUPPORTED and e.unsupported_reason == "mykrobe_panel_typhi_only" for e in salm))
 
@@ -154,7 +188,7 @@ class AdapterRegistryTests(unittest.TestCase):
         self.assertEqual(entry.support_tier, TIER_UNSUPPORTED)
         self.assertEqual(entry.unsupported_reason, "not_in_precommitted_support_registry")
 
-    def test_corrupted_adapter_registries_are_refused(self):
+    def test_corrupted_adapter_registries_and_p03_p04_fault_kills(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "adapters"
             shutil.copytree(ADAPTERS_DIR / "tbprofiler", root / "tbprofiler")
@@ -175,13 +209,118 @@ class AdapterRegistryTests(unittest.TestCase):
                 load_adapter("tbprofiler", adapters_dir=root)
             sp_path.write_text(orig_sp, encoding="utf-8")
 
-            # 3. Bad i_handling policy in manifest.json
+            # 3. Kills P03: unsupported row naming a tool drug instead of '-'
+            p03_sp = orig_sp.replace(
+                "mycobacterium_tuberculosis\tamoxicillin\tunsupported\t-\tdrug_not_in_tbdb",
+                "mycobacterium_tuberculosis\tamoxicillin\tunsupported\trifampicin\tdrug_not_in_tbdb",
+            )
+            self.assertNotEqual(p03_sp, orig_sp)
+            sp_path.write_text(p03_sp, encoding="utf-8")
+            with self.assertRaisesRegex(BenchError, "tool_drugs='-'"):
+                load_adapter("tbprofiler", adapters_dir=root)
+            sp_path.write_text(orig_sp, encoding="utf-8")
+
+            # 4. Kills P04: repeated (species_slug, canonical_drug) row in species_support.tsv
+            dup_line = orig_sp.splitlines()[1] + "\n"
+            sp_path.write_text(orig_sp + dup_line, encoding="utf-8")
+            with self.assertRaisesRegex(BenchError, "duplicate"):
+                load_adapter("tbprofiler", adapters_dir=root)
+            sp_path.write_text(orig_sp, encoding="utf-8")
+
+            # 5. Bad i_handling policy in manifest.json
             m_path = root / "tbprofiler" / "manifest.json"
-            m_doc = json.loads(m_path.read_text(encoding="utf-8"))
+            orig_m = m_path.read_text(encoding="utf-8")
+            m_doc = json.loads(orig_m)
             m_doc["i_handling"]["policy"] = "map_i_to_s"
             m_path.write_text(json.dumps(m_doc), encoding="utf-8")
             with self.assertRaises(BenchError):
                 load_adapter("tbprofiler", adapters_dir=root)
+
+            # 6. Invalid calendar date in manifest software_pin.release_date
+            m_doc = json.loads(orig_m)
+            m_doc["software_pin"]["release_date"] = "2019-99-99"
+            m_path.write_text(json.dumps(m_doc), encoding="utf-8")
+            with self.assertRaisesRegex(BenchError, "real calendar date"):
+                load_adapter("tbprofiler", adapters_dir=root)
+
+    def test_protocol_p05_p06_p07_p08_p10_fault_kills(self):
+        gids = synthetic_genome_ids(6, seed=71)
+
+        # Kills P05: arbitrary call word rejected
+        with self.assertRaisesRegex(BenchError, "invalid call"):
+            validate_genome_call_record({
+                "genome_id": gids[0],
+                "species_slug": "escherichia_coli",
+                "reading": "tool_default",
+                "tool_drug": "CARBAPENEM",
+                "call": "maybe_resistant",
+            })
+
+        # Kills P06: scores outside [0, 1] rejected (above 1, below 0, NaN, inf)
+        for bad_score in (1.01, -0.01, float("nan"), float("inf"), float("-inf"), True):
+            with self.subTest(bad_score=bad_score):
+                with self.assertRaisesRegex(BenchError, "score"):
+                    validate_genome_call_record({
+                        "genome_id": gids[0],
+                        "species_slug": "escherichia_coli",
+                        "reading": "tool_default",
+                        "tool_drug": "CARBAPENEM",
+                        "call": "R",
+                        "score": bad_score,
+                    })
+
+        # Unsupported call requires non-empty reason
+        with self.assertRaisesRegex(BenchError, "non-empty reason"):
+            validate_genome_call_record({
+                "genome_id": gids[0],
+                "species_slug": "escherichia_coli",
+                "reading": "tool_default",
+                "tool_drug": "CARBAPENEM",
+                "call": "unsupported",
+            })
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # Kills P07: genome listed twice in a fold file
+            dup_ff = tdir / "dup.json"
+            dup_ff.write_text(json.dumps({
+                "format": FOLD_FILE_FORMAT,
+                "dataset": "escherichia_coli__ciprofloxacin",
+                "scheme": "study-whole",
+                "test": [[gids[0], gids[1]]],
+                "train": [gids[1], gids[2], gids[3], gids[4]],
+                "unused": [gids[5]],
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(BenchError, "twice"):
+                load_fold_file(dup_ff, expected_dataset="escherichia_coli__ciprofloxacin", sample_ids=gids)
+
+            # Kills P08: fold file leaves samples out
+            omit_ff = tdir / "omit.json"
+            omit_ff.write_text(json.dumps({
+                "format": FOLD_FILE_FORMAT,
+                "dataset": "escherichia_coli__ciprofloxacin",
+                "scheme": "study-whole",
+                "test": [[gids[0], gids[1]]],
+                "train": [gids[2], gids[3]],
+                "unused": [gids[4]],
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(BenchError, "leaves out"):
+                load_fold_file(omit_ff, expected_dataset="escherichia_coli__ciprofloxacin", sample_ids=gids)
+
+        # Kills P10: non-deduplicated external cohort rejected
+        ext_cohort = {
+            "format": EXTERNAL_COHORT_FORMAT,
+            "cohort_name": "synth_ext",
+            "dataset": "escherichia_coli__ciprofloxacin",
+            "species_slug": "escherichia_coli",
+            "antibiotic": "ciprofloxacin",
+            "selection_role": "evaluation_only",
+            "deduplicated": False,
+            "samples": gids[:4],
+            "resistant": [True, False, True, False],
+        }
+        with self.assertRaisesRegex(BenchError, "deduplicated=true"):
+            validate_external_cohort(ext_cohort, allow_selection=False)
 
 
 if __name__ == "__main__":

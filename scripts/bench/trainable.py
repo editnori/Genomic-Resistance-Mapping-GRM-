@@ -4,18 +4,24 @@ Runs per (dataset, split, outer_fold) consuming:
 - `grm export` directories (`dataset.json` + `matrix.bin`) on `random` or `lineage`, or
 - `grm-fold-file-v1` files (`study-whole`, `time`, or other reviewed fold-file schemes).
 
+No published tool has been run by this harness yet; real library runs wait for
+a run plan ruled on by the lead. `kover` has no built-in executor here.
+
 Guarantees:
 - Fold parity enforcement via `scripts/c7-outside/plans.py` (shape by class AND
   membership by genome SHA-256, plus release `input_fingerprint` at seed 42).
+- Mandatory `selection_role` read directly from the export's `dataset.json`;
+  external cohorts (`selection_role='evaluation_only'`) and exports lacking a
+  role are refused.
 - Every learned preprocessing step (support filtering, chi-square feature
   screening, column scaling, hyperparameter tuning over `inner` / `holdouts`)
-  fits strictly inside outer training folds; outer test labels are physically
-  withheld from every fitter.
-- External cohorts (`selection_role='evaluation_only'`) are refused for tuning
-  or model selection.
+  fits strictly inside training folds; for `elasticnet`, feature screening runs
+  inside each inner CV fold while the penalty grid sits on the outer training
+  fold. Outer test labels are physically withheld from every fitter.
 - Emits per-fold counts `{fold, n, tp, fp, tn, fn, no_call_r, no_call_s, i_r, i_s,
-  failure_r, failure_s, loss_sum}` with zero genome IDs, plus optional local-only
-  out-of-fold score vectors strictly in a scratch directory (never committed).
+  failure_r, failure_s, loss_sum}` with zero genome IDs, optional second-reading
+  counts for M datasets without refitting, and optional local-only out-of-fold
+  score vectors strictly outside the repository root.
 """
 
 from __future__ import annotations
@@ -36,10 +42,11 @@ from scripts.bench.protocol import (
     DRAWN_SCHEMES,
     EVALUATION_REVISION,
     MODE_TRAINABLE,
-    SELECTION_ROLE_INTERNAL_CV,
+    VALID_SELECTION_ROLES,
     assert_selection_allowed,
     canonical_json_bytes,
     load_fold_file,
+    refuse_repo_path,
     require,
 )
 
@@ -79,6 +86,22 @@ def _get_plans() -> Any:
     if _PLANS is None:
         _PLANS = _load_c7_module("bench_c7_plans", "plans.py")
     return _PLANS
+
+
+def scores_to_binary_calls(scores: Any, cutoff: float = CUTOFF) -> tuple[str, ...]:
+    """Convert finite scores in [0, 1] to binary R/S calls (score >= cutoff -> 'R').
+
+    Refuses None, bool, NaN, inf, -inf, < 0.0, or > 1.0 with ValueError.
+    """
+    out: list[str] = []
+    for sc in scores:
+        if sc is None or isinstance(sc, bool) or not isinstance(sc, (int, float, np.floating, np.integer)):
+            raise ValueError(f"trainable score must be finite in [0, 1], got {sc!r}")
+        v = float(sc)
+        if not math.isfinite(v) or v < 0.0 or v > 1.0:
+            raise ValueError(f"trainable score out of [0, 1]: {sc!r}")
+        out.append("R" if v >= cutoff else "S")
+    return tuple(out)
 
 
 # ------------------------------------------------------------------ fold parity (plans.py)
@@ -255,7 +278,9 @@ class FoldFitContext:
     """Strictly training-side context passed to a trainable fitter.
 
     Contains ZERO outer test labels and ZERO genome IDs, making outer-test
-    label leakage structurally impossible.
+    label leakage structurally impossible. For `elasticnet`, `inner_X_train`
+    holds one feature matrix per inner CV fold screened strictly on that inner
+    fold's training split.
     """
 
     tool: str
@@ -269,6 +294,7 @@ class FoldFitContext:
     inner_folds: np.ndarray  # shape (n_train,) int in 0..INNER_K-1
     sample_weights_fit: np.ndarray  # shape (n_train,) float64 balanced on fit_mask
     sample_weights_train: np.ndarray  # shape (n_train,) float64 balanced on train
+    inner_X_train: tuple[np.ndarray, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -292,7 +318,7 @@ def _default_library_fitter(ctx: FoldFitContext) -> FoldPredictions:
     if ctx.X_train.shape[1] == 0:
         prev = float(np.mean(ctx.y_train))
         scores = tuple(prev for _ in range(n_test))
-        calls = tuple("R" if prev >= CUTOFF else "S" for _ in range(n_test))
+        calls = scores_to_binary_calls(scores, CUTOFF)
         return FoldPredictions(calls=calls, scores=scores, meta={"constant": 1})
 
     # Reconstruct local combined arrays ONLY over train + test, with y_test masked to False
@@ -308,15 +334,16 @@ def _default_library_fitter(ctx: FoldFitContext) -> FoldPredictions:
     if ctx.tool == "xgboost":
         sc, info = outside.fit_xgboost(X_comb, y_comb, fo_local, w_comb)
         scores = tuple(float(v) for v in sc)
-        calls = tuple("R" if v >= CUTOFF else "S" for v in scores)
+        calls = scores_to_binary_calls(scores, CUTOFF)
         return FoldPredictions(calls=calls, scores=scores, meta=info)
     if ctx.tool == "lightgbm":
         sc, info = outside.fit_lightgbm(X_comb, y_comb, fo_local, w_comb)
         scores = tuple(float(v) for v in sc)
-        calls = tuple("R" if v >= CUTOFF else "S" for v in scores)
+        calls = scores_to_binary_calls(scores, CUTOFF)
         return FoldPredictions(calls=calls, scores=scores, meta=info)
     if ctx.tool == "elasticnet":
-        # Train-only scaled grid search over inner folds using outside.enet_path
+        # Penalty grid sits on outer training fold; feature screening runs strictly
+        # inside each inner CV fold (ctx.inner_X_train[j]).
         Xtr_u8 = ctx.X_train.astype(np.uint8)
         Xte_u8 = ctx.X_test.astype(np.uint8)
         tr_idx = np.arange(n_train)
@@ -325,9 +352,10 @@ def _default_library_fitter(ctx: FoldFitContext) -> FoldPredictions:
         n_points = sum(len(l) for _, l in points)
         if n_points == 0:
             prev = float(np.mean(ctx.y_train))
+            scores = tuple(prev for _ in range(n_test))
             return FoldPredictions(
-                calls=tuple("R" if prev >= CUTOFF else "S" for _ in range(n_test)),
-                scores=tuple(prev for _ in range(n_test)),
+                calls=scores_to_binary_calls(scores, CUTOFF),
+                scores=scores,
                 meta={"constant": 1, "null_fit": 1},
             )
         pooled = {(m, i): np.full(n_train, np.nan) for m, lams in points for i in range(len(lams))}
@@ -337,12 +365,19 @@ def _default_library_fitter(ctx: FoldFitContext) -> FoldPredictions:
             held = np.flatnonzero(~part)
             pj = np.flatnonzero(part)
             wj = outside.class_weights(ctx.y_train, part)
-            sj = outside.scaled(Xtr_u8, pj)
+            Xj_u8 = ctx.inner_X_train[j].astype(np.uint8) if ctx.inner_X_train is not None else Xtr_u8
+            if Xj_u8.shape[1] == 0:
+                prev_j = float(np.mean(ctx.y_train[pj]))
+                for mix, lams in points:
+                    for i in range(len(lams)):
+                        pooled[(mix, i)][held] = prev_j
+                continue
+            sj = outside.scaled(Xj_u8, pj)
             for mix, lams in points:
-                for i, (coef, b, ok) in enumerate(outside.enet_path(Xtr_u8[pj], ctx.y_train[pj], wj[pj], sj, mix, lams, ctx.seed)):
+                for i, (coef, b, ok) in enumerate(outside.enet_path(Xj_u8[pj], ctx.y_train[pj], wj[pj], sj, mix, lams, ctx.seed)):
                     if not ok:
                         bad.add((mix, i))
-                    pooled[(mix, i)][held] = outside.predict_linear(Xtr_u8[held], sj, coef, b)
+                    pooled[(mix, i)][held] = outside.predict_linear(Xj_u8[held], sj, coef, b)
         best = None
         for mix, lams in points:
             for i, lam in enumerate(lams):
@@ -354,9 +389,10 @@ def _default_library_fitter(ctx: FoldFitContext) -> FoldPredictions:
                     best = (key, mix, i)
         if best is None:
             prev = float(np.mean(ctx.y_train))
+            scores = tuple(prev for _ in range(n_test))
             return FoldPredictions(
-                calls=tuple("R" if prev >= CUTOFF else "S" for _ in range(n_test)),
-                scores=tuple(prev for _ in range(n_test)),
+                calls=scores_to_binary_calls(scores, CUTOFF),
+                scores=scores,
                 meta={"constant": 1, "null_fit": 1, "refit_converged": 0},
             )
         _, mix, i = best
@@ -365,14 +401,15 @@ def _default_library_fitter(ctx: FoldFitContext) -> FoldPredictions:
         nonzero = int(np.sum(coef != 0))
         if nonzero == 0:
             prev = float(np.mean(ctx.y_train))
+            scores = tuple(prev for _ in range(n_test))
             return FoldPredictions(
-                calls=tuple("R" if prev >= CUTOFF else "S" for _ in range(n_test)),
-                scores=tuple(prev for _ in range(n_test)),
+                calls=scores_to_binary_calls(scores, CUTOFF),
+                scores=scores,
                 meta={"constant": 1, "null_fit": 1, "nonzero": 0, "refit_converged": int(ok)},
             )
         sc = outside.predict_linear(Xte_u8, scale_r, coef, b)
         scores = tuple(float(v) for v in sc)
-        calls = tuple("R" if v >= CUTOFF else "S" for v in scores)
+        calls = scores_to_binary_calls(scores, CUTOFF)
         return FoldPredictions(
             calls=calls,
             scores=scores,
@@ -380,7 +417,7 @@ def _default_library_fitter(ctx: FoldFitContext) -> FoldPredictions:
         )
     if ctx.tool == "kover":
         raise BenchError(
-            "kover real CLI requires FASTA contigs via run_lambda executor; supply a custom fitter for matrix-mode tests"
+            "kover has no built-in executor in this harness (executors wait for a lead-ruled run plan); supply a caller fitter"
         )
     raise BenchError(f"unsupported trainable tool: {ctx.tool!r}")
 
@@ -445,7 +482,10 @@ def fold_call_counts(
             if sc is None:
                 has_all_called_scores = False
             else:
-                require(math.isfinite(float(sc)) and 0.0 <= float(sc) <= 1.0, f"score out of [0, 1]: {sc!r}")
+                require(
+                    not isinstance(sc, bool) and isinstance(sc, (int, float)) and math.isfinite(float(sc)) and 0.0 <= float(sc) <= 1.0,
+                    f"score out of [0, 1]: {sc!r}",
+                )
                 p = min(max(float(sc), LOSS_CLIP), 1.0 - LOSS_CLIP)
                 loss_terms.append(-math.log(p) if y else -math.log(1.0 - p))
 
@@ -483,16 +523,12 @@ def write_oof_scratch(
     calls: list[str | None],
     scores: list[float | None],
 ) -> Path:
-    """Write local-only out-of-fold score vector strictly in scratch (never committed).
+    """Write local-only out-of-fold score vector strictly outside the repository root.
 
-    Refuses if `scratch_dir` is inside `reference/` or overlaps `result_dir`.
+    Refuses if `scratch_dir` is inside the repository root (including `reference/`)
+    or overlaps `result_dir`.
     """
-    sdir = Path(scratch_dir).resolve()
-    ref_dir = (REPO_ROOT / "reference").resolve()
-    require(
-        sdir != ref_dir and ref_dir not in sdir.parents,
-        "refused: out-of-fold score vectors may never be written inside reference/",
-    )
+    sdir = refuse_repo_path(scratch_dir, "out-of-fold scratch vector")
     if result_dir is not None:
         rdir = Path(result_dir).resolve()
         require(
@@ -531,21 +567,25 @@ def run_trainable_dataset(
     seed: int,
     *,
     fold_file: Path | str | None = None,
-    selection_role: str = SELECTION_ROLE_INTERNAL_CV,
+    selection_role: str | None = None,
     fitter: Callable[[FoldFitContext], FoldPredictions] | None = None,
     reference_result_doc: dict[str, Any] | None = None,
     reference_report_doc: dict[str, Any] | None = None,
     release_report_doc: dict[str, Any] | None = None,
     oof_scratch_dir: Path | str | None = None,
     result_dir: Path | str | None = None,
+    in_m: bool = False,
+    i_record_genome_ids: list[str] | tuple[str, ...] | set[str] | None = None,
 ) -> dict[str, Any]:
     """Run one trainable adapter across all outer folds of a dataset export.
 
-    Returns a zero-ID per-dataset summary dictionary containing per-fold counts
-    and fold-parity metadata, ready for aggregation by `score.py`.
+    Reads `selection_role` directly from the export's `dataset.json` and stops
+    if it is missing, unknown, conflicts with a caller-supplied role, or is
+    `evaluation_only`. For datasets marked `in_m=True`, computes the second
+    reading (dropping `i_record_genome_ids`) from the identical outer-fold
+    predictions with zero refitting.
     """
     require(adapter.mode == MODE_TRAINABLE, f"{adapter.tool}: expected trainable adapter, got {adapter.mode!r}")
-    assert_selection_allowed(selection_role, f"training/tuning trainable adapter {adapter.tool}")
 
     outside = _get_outside()
     try:
@@ -557,6 +597,35 @@ def run_trainable_dataset(
     sp = ex.meta["species_slug"]
     ab = ex.meta["antibiotic"]
     require(ex.meta["evaluation_revision"] == EVALUATION_REVISION, f"{dataset}: revision != {EVALUATION_REVISION}")
+
+    # Mandatory selection_role read directly from export metadata
+    export_role = ex.meta.get("selection_role")
+    require(
+        export_role is not None,
+        f"{dataset}: export dataset.json missing required selection_role",
+    )
+    require(
+        export_role in VALID_SELECTION_ROLES,
+        f"{dataset}: unknown export selection_role {export_role!r}",
+    )
+    if selection_role is not None:
+        require(selection_role in VALID_SELECTION_ROLES, f"unknown selection_role {selection_role!r}")
+        require(
+            selection_role == export_role,
+            f"{dataset}: caller selection_role {selection_role!r} conflicts with export selection_role {export_role!r}",
+        )
+    assert_selection_allowed(export_role, f"training/tuning trainable adapter {adapter.tool}")
+
+    if in_m:
+        require(
+            i_record_genome_ids is not None,
+            f"{dataset}: marked M dataset requires i_record_genome_ids for second reading (docs/assumption-plan-corrections.md)",
+        )
+        i_set = set(i_record_genome_ids)
+        cohort_set = set(ex.meta["samples"])
+        require(i_set <= cohort_set, f"{dataset}: i_record_genome_ids contains genome(s) outside export cohort")
+    else:
+        i_set = set()
 
     parity_info: dict[str, Any] | None = None
     if scheme in DRAWN_SCHEMES:
@@ -580,6 +649,11 @@ def run_trainable_dataset(
         floor = plan["floor"]
 
     support = adapter.support_for(sp, ab)
+    if fitter is None:
+        require(
+            adapter.executor_available,
+            f"{adapter.tool} has no built-in executor in this harness (executors wait for a lead-ruled run plan); supply a caller fitter",
+        )
     use_fitter = fitter or _default_library_fitter
 
     if folds is None:
@@ -592,7 +666,7 @@ def run_trainable_dataset(
             "canonical_drug": ab,
             "split_scheme": scheme,
             "seed": seed,
-            "selection_role": selection_role,
+            "selection_role": export_role,
             "support_tier": support.support_tier,
             "unsupported_reason": support.unsupported_reason,
             "evaluation_revision": EVALUATION_REVISION,
@@ -602,16 +676,23 @@ def run_trainable_dataset(
             "fold_file_sha256": ff_sha,
             "fold_parity": parity_info,
             "unavailable_reason": plan.get("unavailable_reason"),
+            "in_m": bool(in_m),
             "folds": [],
+            "folds_without_i_records": [] if in_m else None,
+            "m_dropped_counts": {"dropped_r": 0, "dropped_s": 0, "dropped_n": 0} if in_m else None,
             "oof_scratch_path": None,
         }
 
     outside.check_folds(folds, ex.y, ex.n)
     y = ex.y
+    samples = ex.meta["samples"]
     oof_scores: list[float | None] = [None] * ex.n
     oof_calls: list[str | None] = [None] * ex.n
     oof_fold_of: list[int] = [-1] * ex.n
     fold_rows: list[dict[str, Any]] = []
+    fold_rows_no_i: list[dict[str, Any]] = []
+    dropped_r_total = 0
+    dropped_s_total = 0
 
     for fo in folds:
         train = fo["train"]
@@ -619,7 +700,7 @@ def run_trainable_dataset(
         tr_idx = np.flatnonzero(train)
         te_idx = np.flatnonzero(test)
 
-        # Screening strictly on outer training genomes ONLY (never reading test genomes!)
+        # Screening strictly on training genomes ONLY (never reading test labels!).
         rows = fo["screened_rows"]
         if rows is None:
             n_cand, tops = outside.screen_fold(ex.x, train, y, floor, {"train": train})
@@ -627,6 +708,22 @@ def run_trainable_dataset(
             n_candidates = int(n_cand)
         else:
             n_candidates = int(fo["candidates"])
+
+        # For elasticnet, also screen strictly inside each inner CV fold (neither
+        # support filter nor chi-square ranking reads held-out inner fold j).
+        inner_X_train: tuple[np.ndarray, ...] | None = None
+        if adapter.tool == "elasticnet":
+            inner_mats: list[np.ndarray] = []
+            for j in range(INNER_K):
+                inner_mask = train & (fo["inner"] != j)
+                _, inner_tops = outside.screen_fold(ex.x, inner_mask, y, floor, {"inner": inner_mask})
+                j_rows = inner_tops["inner"]
+                if j_rows.shape[0] > 0:
+                    Xj_all = outside.dense(np.asarray(ex.x[np.sort(j_rows)]), ex.n)
+                    inner_mats.append(np.ascontiguousarray(Xj_all[tr_idx]))
+                else:
+                    inner_mats.append(np.zeros((tr_idx.shape[0], 0), dtype=np.uint8))
+            inner_X_train = tuple(inner_mats)
 
         if rows.shape[0] > 0:
             X_all = outside.dense(np.asarray(ex.x[np.sort(rows)]), ex.n)
@@ -656,6 +753,7 @@ def run_trainable_dataset(
             inner_folds=inner_local,
             sample_weights_fit=w_fit,
             sample_weights_train=w_train,
+            inner_X_train=inner_X_train,
         )
 
         try:
@@ -681,6 +779,25 @@ def run_trainable_dataset(
             **counts,
         }
         fold_rows.append(fold_row)
+
+        if in_m:
+            # Second reading: identical outer-fold predictions with I-record genomes dropped, NO refit.
+            keep_local = [li for li, gi in enumerate(te_idx) if samples[int(gi)] not in i_set]
+            drop_local = [li for li, gi in enumerate(te_idx) if samples[int(gi)] in i_set]
+            dropped_r_total += sum(1 for li in drop_local if bool(y[int(te_idx[li])]))
+            dropped_s_total += sum(1 for li in drop_local if not bool(y[int(te_idx[li])]))
+            kept_truth = np.array([bool(y[int(te_idx[li])]) for li in keep_local], dtype=bool)
+            kept_calls = tuple(preds.calls[li] for li in keep_local)
+            kept_scores = tuple(preds.scores[li] for li in keep_local)
+            counts_no_i = fold_call_counts(kept_truth, kept_calls, kept_scores)
+            fold_rows_no_i.append({
+                "fold": int(fo["fold"]),
+                "n_train": int(tr_idx.shape[0]),
+                "n_train_resistant": int(np.sum(y_train)),
+                "n_candidates": n_candidates,
+                "n_screened": int(rows.shape[0]),
+                **counts_no_i,
+            })
 
         for local_i, global_i in enumerate(te_idx):
             oof_fold_of[int(global_i)] = int(fo["fold"])
@@ -712,7 +829,7 @@ def run_trainable_dataset(
         "canonical_drug": ab,
         "split_scheme": scheme,
         "seed": seed,
-        "selection_role": selection_role,
+        "selection_role": export_role,
         "support_tier": support.support_tier,
         "unsupported_reason": support.unsupported_reason,
         "evaluation_revision": EVALUATION_REVISION,
@@ -722,6 +839,17 @@ def run_trainable_dataset(
         "fold_file_sha256": ff_sha,
         "fold_parity": parity_info,
         "unavailable_reason": None,
+        "in_m": bool(in_m),
         "folds": fold_rows,
+        "folds_without_i_records": fold_rows_no_i if in_m else None,
+        "m_dropped_counts": (
+            {
+                "dropped_r": dropped_r_total,
+                "dropped_s": dropped_s_total,
+                "dropped_n": dropped_r_total + dropped_s_total,
+            }
+            if in_m
+            else None
+        ),
         "oof_scratch_path": oof_path_str,
     }

@@ -1,42 +1,51 @@
 # Unified published AMR tool benchmark harness
 
-This page specifies Track A (`scripts/bench/`): a revision-14-safe, offline-capable benchmark harness for comparing published antimicrobial resistance (AMR) prediction tools against GRM's learners on identical isolates, splits, and scoring rules.
+Not run yet. No published antimicrobial resistance (AMR) tool has been executed by this harness.
 
-The harness produces deterministic, zero-ID result summaries (`grm-bench-result-v1`) and separates end-to-end delivered pipeline comparisons from fixed-learner representation comparisons. No external validation cohort may enter tuning or model selection, and no unsupported endpoint, `no_call`, `I` (intermediate), or runtime failure is ever mapped to Susceptible (`S`).
+This page specifies Track A (`scripts/bench/`): a revision-14-safe, offline-capable benchmark harness for scoring calls produced by a caller-supplied runner against GRM's learners on identical isolates, splits, and scoring rules. Tool-specific executors wait for a run plan ruled on by the lead.
+
+The harness produces deterministic, zero-ID result summaries (`grm-bench-result-v1`) and separates end-to-end delivered pipeline comparisons from fixed-learner representation comparisons. No external validation cohort may enter tuning or model selection, and no unsupported endpoint, `no_call`, `I` (intermediate), partial hit, truncated output, or runtime failure is ever mapped to Susceptible (`S`).
 
 ## Two-mode adapter protocol
 
-Every tool under `scripts/bench/adapters/<tool>/` declares its mode and comparison scope in `manifest.json` (`grm-bench-adapter-v1`), its drug name mapping in `drug_map.tsv`, and its pre-committed species-drug support tiers in `species_support.tsv`.
+Every tool under `scripts/bench/adapters/<tool>/` declares its mode and comparison scope in `manifest.json` (`grm-bench-adapter-v1`), its drug name mapping in `drug_map.tsv`, and its pre-committed species-drug support tiers in `species_support.tsv`. Database digests (`database_pin.sha256`) stay `null` in all committed manifests until a lead-ruled run plan fixes the real databases; zero manifests carry a made-up digest.
 
-| Tool | Mode | Comparison kind | Bootstrap cluster unit | Emits `I` |
-| --- | --- | --- | --- | --- |
-| `amrfinderplus` | `pretrained` | `end_to_end_pipeline` | `species` | No |
-| `resfinder_pointfinder` | `pretrained` | `end_to_end_pipeline` | `species` | No |
-| `card_rgi` | `pretrained` | `end_to_end_pipeline` | `species` | No |
-| `staramr` | `pretrained` | `end_to_end_pipeline` | `species` | No |
-| `kleborate` | `pretrained` | `end_to_end_pipeline` | `lineage` | No |
-| `tbprofiler` | `pretrained` | `end_to_end_pipeline` | `lineage` | No |
-| `mykrobe` | `pretrained` | `end_to_end_pipeline` | `lineage` | Yes (`r` mapped to `I`) |
-| `kover` | `trainable` | `end_to_end_pipeline` | `species` | No |
-| `xgboost` | `trainable` | `fixed_learner_representation` | `species` | No |
-| `lightgbm` | `trainable` | `fixed_learner_representation` | `species` | No |
-| `elasticnet` | `trainable` | `fixed_learner_representation` | `species` | No |
+Active pipeline tools (10 tools; none executed yet):
+
+| Tool | Mode | Comparison kind | Bootstrap cluster unit | Emits `I` | Execution status |
+| --- | --- | --- | --- | --- | --- |
+| `amrfinderplus` | `pretrained` | `end_to_end_pipeline` | `species` | No | Caller-supplied runner (not run yet) |
+| `resfinder_pointfinder` | `pretrained` | `end_to_end_pipeline` | `species` | No | Caller-supplied runner (not run yet) |
+| `card_rgi` | `pretrained` | `end_to_end_pipeline` | `species` | No | Caller-supplied runner (not run yet) |
+| `staramr` | `pretrained` | `end_to_end_pipeline` | `species` | No | Caller-supplied runner (not run yet) |
+| `kleborate` | `pretrained` | `end_to_end_pipeline` | `lineage` | No | Caller-supplied runner (not run yet) |
+| `tbprofiler` | `pretrained` | `end_to_end_pipeline` | `lineage` | No | Caller-supplied runner (not run yet) |
+| `mykrobe` | `pretrained` | `end_to_end_pipeline` | `lineage` | Yes (`r` mapped to `I`) | Caller-supplied runner (not run yet) |
+| `xgboost` | `trainable` | `fixed_learner_representation` | `species` | No | Pinned library fitter via `outside.py` (not run yet) |
+| `lightgbm` | `trainable` | `fixed_learner_representation` | `species` | No | Pinned library fitter via `outside.py` (not run yet) |
+| `elasticnet` | `trainable` | `fixed_learner_representation` | `species` | No | Pinned library fitter via `outside.py` (not run yet) |
+
+Registry-only adapter with no executor: `kover` has pre-committed adapter tables under `scripts/bench/adapters/kover/` (`executor_available: false`) and is excluded from the active runnable pipeline list (`ALL_TOOLS` and `run_lambda.py`). Any real `kover` executor waits for a lead-ruled run plan.
 
 ### Pretrained mode (`scripts/bench/pretrained.py`)
 
-Pretrained callers run once per unique genome FASTA rather than once per genome-drug row. Each tool emits canonical `genome_calls.jsonl` records in local scratch storage (never committed):
+Pretrained callers deduplicate execution by `(species_slug, FASTA SHA-256)` content digest so identical FASTA files submitted under multiple distinct `genome_id`s execute the caller-supplied runner once and project the resulting calls to every matching `genome_id`. A single `genome_id` pointing to two distinct resolved file paths stops on conflict even when both files hold identical bytes; a symlink to the same file resolves to one run.
+
+Each tool emits canonical `genome_calls.jsonl` records in local scratch storage outside the repository root:
 
 ```json
 {"call":"R","genome_id":"<id>","reading":"who_assoc","species_slug":"mycobacterium_tuberculosis","tool_drug":"rifampicin"}
 ```
 
-Required keys are `genome_id`, `species_slug`, `reading`, `tool_drug`, and `call` (`"R"`, `"S"`, `"I"`, `"no_call"`, or `"failure"`). Optional keys are `score` (finite float in `[0, 1]`) and `reason` (mandatory non-empty string whenever `call` is `"no_call"`, `"failure"`, or `"I"`).
+Required keys are `genome_id`, `species_slug`, `reading`, `tool_drug`, and `call` (`"R"`, `"S"`, `"I"`, `"no_call"`, `"failure"`, or `"unsupported"`). Optional keys are `score` (finite float in `[0, 1]`) and `reason` (mandatory non-empty string whenever `call` is `"no_call"`, `"failure"`, `"I"`, or `"unsupported"`).
 
-When a genome-level runtime error occurs, the harness writes explicit `"failure"` records rather than omitting the genome or defaulting to `"S"`. When projecting multi-drug proxy mappings (such as TBProfiler `levofloxacin,moxifloxacin` mapped to `ciprofloxacin`), calls combine deterministically by precedence `R > failure > no_call > I > S`, so a detected resistance determinant stands over incomplete coverage while failures, no-calls, and `I` never collapse to `"S"`.
+Every one of the 7 pretrained output parsers (`amrfinderplus`, `resfinder_pointfinder`, `card_rgi`, `staramr`, `kleborate`, `tbprofiler`, `mykrobe`) requires an explicit finished-run mark (`run_completed=True` and clean exit code `0`). Without that mark, every expected drug maps to `"failure"` and never `"S"`. Empty output, missing trailing newline or truncated rows/JSON, missing required columns or schema fields, and explicit tool error markers map to `"failure"`. Partial hits (such as contig-end partial hits, partial hits excluded by an intact reading, or `< 100%` target depth coverage) and missing per-drug entries map to `"no_call"`. Unsupported species or drug pairs map to `"unsupported"`. Intermediate markers map to `"I"`. Under Kleborate's `acquired_only` reading, mutation columns map to `"no_call"` rather than forcing `"S"`.
+
+When projecting multi-drug proxy mappings (such as TBProfiler `levofloxacin,moxifloxacin` mapped to `ciprofloxacin`), calls combine deterministically by precedence `R > failure > no_call > unsupported > I > S`, so a detected resistance determinant stands over incomplete coverage while failures, no-calls, unsupported calls, and `I` never collapse to `"S"`. When projecting comparator learner scores, any score that is `None`, non-numeric, `NaN`, infinite, `< 0.0`, or `> 1.0` is refused with `ValueError` and never mapped to `"S"`; a score equal to the cutoff (`0.5`) calls `"R"`.
 
 Genome-level calls project onto three split types:
 
-1. GRM revision 14 drawn splits (`random`, `lineage`) from `grm export` `dataset.json` or revision 14 compact reports.
+1. GRM revision 14 drawn splits (`random`, `lineage`) from `grm export` `dataset.json` (which must declare `selection_role`) or revision 14 compact reports.
 2. Supplied fold files (`grm-fold-file-v1`, matching `src/learn/foldfile.rs`) for `study-whole`, `time`, and other reviewed partitions, scoring only `test` folds and recording the raw-byte SHA-256 of the fold file.
 3. External deduplicated cohorts (`grm-external-cohort-v1`), which must declare `deduplicated: true` and `selection_role: "evaluation_only"`. Any attempt to perform tuning, threshold selection, or tool/model selection on an `evaluation_only` cohort is refused.
 
@@ -44,10 +53,11 @@ Genome-level calls project onto three split types:
 
 Trainable tools run per `(dataset, split, outer_fold)` consuming `grm export` (`dataset.json` + `matrix.bin`) or a `grm-fold-file-v1` partition:
 
+- **Mandatory export role.** `run_trainable_dataset` reads `selection_role` directly from the export's `dataset.json` and stops if it is missing, unknown, conflicts with a caller argument, or equals `"evaluation_only"`.
 - **Fold parity.** Drawn splits verify exact outer-fold parity against GRM's own reports via `scripts/c7-outside/plans.py`: fold counts by class (`export_shape` vs. `result_shape`), outer-fold membership by sorted genome-ID SHA-256 (`export_members` vs. `report_members`), and seed-42 `input_fingerprint`.
-- **Training-only preprocessing and tuning.** Every learned step (candidate support floor, chi-square feature screening, feature standardization, inner cross-validation, and boosting early-stopping holdouts) executes strictly on outer training folds. Outer test labels are withheld from the `FoldFitContext` passed to every fitter.
+- **Training-only preprocessing and inner-fold screening.** Every learned step (candidate support floor, chi-square feature screening, feature standardization, inner cross-validation, and boosting early-stopping holdouts) executes strictly on training folds. For `elasticnet`, chi-square feature screening runs strictly inside each inner CV fold on that inner fold's training split (`train & (inner != j)`), while the penalty grid stays on the outer training fold. Outer test labels are withheld from the `FoldFitContext` passed to every fitter.
 - **Per-fold accounting.** Each outer fold emits `{fold, n, n_train, n_train_resistant, n_candidates, n_screened, tp, fp, tn, fn, no_call_r, no_call_s, i_r, i_s, failure_r, failure_s}` plus optional `loss_sum` (clipped to `[1e-4, 1 - 1e-4]` as in `src/cutoff.rs`).
-- **Local-only out-of-fold vectors.** Optional out-of-fold score vectors for selective-calling interop (`grm-bench-oof-scratch-v1`) may be written only to an explicit scratch directory verified to sit outside `reference/` and outside the result output directory.
+- **Local-only out-of-fold vectors.** Optional out-of-fold score vectors for selective-calling interop (`grm-bench-oof-scratch-v1`) may be written only to an explicit scratch directory verified by `Path.resolve()` to sit outside the repository root and strictly separate from the result output directory.
 
 ### Canonical drug vocabulary and `I` handling
 
@@ -56,8 +66,8 @@ Trainable tools run per `(dataset, split, outer_fold)` consuming `grm export` (`
 Every adapter manifest declares:
 
 - `i_handling`: whether the tool emits intermediate calls and its policy (`"separate_count_never_map_to_s"`). Tools such as Mykrobe that emit minor-allele or intermediate tokens (`"r"`) map them to canonical `"I"`, counted separately in `i_r` and `i_s`, and never mapped to `"S"`.
-- `genotype_to_drug_rule`: the deterministic rule translating tool output into `"R"`, `"S"`, `"I"`, `"no_call"`, or `"failure"`.
-- `comparison_kind`: `"end_to_end_pipeline"` for delivered FASTA-to-call pipelines (`amrfinderplus`, `resfinder_pointfinder`, `card_rgi`, `staramr`, `kleborate`, `tbprofiler`, `mykrobe`, `kover`) vs. `"fixed_learner_representation"` for external learners fit on GRM's exported feature representation (`xgboost`, `lightgbm`, `elasticnet`).
+- `genotype_to_drug_rule`: the deterministic rule translating tool output into `"R"`, `"S"`, `"I"`, `"no_call"`, `"failure"`, or `"unsupported"`.
+- `comparison_kind`: `"end_to_end_pipeline"` for delivered FASTA-to-call pipelines (`amrfinderplus`, `resfinder_pointfinder`, `card_rgi`, `staramr`, `kleborate`, `tbprofiler`, `mykrobe`) vs. `"fixed_learner_representation"` for external learners fit on GRM's exported feature representation (`xgboost`, `lightgbm`, `elasticnet`).
 
 ## Four-tier pre-committed support registry
 
@@ -72,33 +82,66 @@ Before running a tool, every `(species_slug, canonical_drug)` endpoint in the 27
 
 Any `(species_slug, canonical_drug)` pair absent from `species_support.tsv` (such as an unmapped external-cohort endpoint) defaults to `unsupported` (`not_in_precommitted_support_registry`) and is never mapped to `"S"`.
 
+## M datasets dual-reading rule
+
+Under the label rule fixed in `docs/assumption-plan-corrections.md` (`Label rule` and `M run`), 36 of the 274 revision-14 datasets are marked `M` (holding a genome-antibiotic pair with `S`+`I` or `I`+`R` lab records under `r-or-s-wins`; 35 lie in lineage set `L`, listed with `in_M = 1` in `scripts/c3-inputs/lists.tsv`).
+
+Every endpoint marked `in_m: true` reports both readings side by side in `endpoints[*].m_readings` with zero refitting:
+
+1. `all_scored`: scored on all eligible genomes under `r-or-s-wins`.
+2. `without_i_records`: scored from the identical predictions/calls after dropping genomes whose lab records for that antibiotic hold an intermediate (`I`) call, with no model refit, applying the same 25-per-class eligibility floor and recording `dropped_r`, `dropped_s`, `dropped_n`, and `small_list_flag` (true when either dropped class holds 1 to 4 genomes per `docs/assumption-plan-corrections.md`, `Small lists`).
+
+Unmarked datasets (`in_m: false`) emit one reading (`all_scored`). A claim on a marked `M` dataset stands only if it holds in both readings.
+
 ## Time-split provenance rule
 
-Time-split evaluations must carry a validated `time_provenance` block enforced by `protocol.validate_time_provenance`:
+Time-split evaluations must carry a validated `time_provenance` block enforced by `protocol.validate_time_provenance`. Time splits inside BV-BRC are never labeled prospective; any label containing `"prospective"` is refused. Release dates (`software_release_date`, `database_release_date`, `weights_release_date`) are taken strictly from the adapter manifest pins and never from operator CLI flags or caller overrides. Every date is parsed as a real calendar date via `datetime.date.fromisoformat`.
 
-- **`historical_prospective`** is accepted only when `fold_cutoff_date`, `software_release_date`, `training_labels_max_date`, and (for pretrained tools) `database_release_date` and any `weights_release_date` are all explicitly provided as `YYYY-MM-DD` and dated on or before `fold_cutoff_date`.
-- **`retrospective_modern_db`** is mandatory whenever a pretrained tool with a modern or post-cutoff database or software release is run on a BV-BRC insertion-date time split (`is_bvbrc_insertion_time_split: true`). Attempting to stamp such a run as `historical_prospective` raises `BenchError`.
-- **`retrospective_same_db`** and **`external_retrospective`** label non-prospective splits within BV-BRC or across external cohorts.
+- **`pins_before_cutoff`** is accepted only when `fold_cutoff_date`, `software_release_date`, `database_release_date`, `weights_release_date`, and `training_labels_max_date` are all present, valid calendar dates, and dated on or before `fold_cutoff_date` (for both pretrained and trainable modes). Missing any one stops the run.
+- **`retrospective_modern_db`** is mandatory whenever a pretrained tool with a modern, post-cutoff, or undated database/software release is run on a BV-BRC insertion-date time split (`is_bvbrc_insertion_time_split: true`).
+- **`retrospective_same_db`** and **`external_retrospective`** label retrospective splits within BV-BRC or across external cohorts.
 
 ## Unified scoring core (`grm-bench-result-v1`)
 
 `scripts/bench/score.py` aggregates projected calls or trainable fold counts into a deterministic `grm-bench-result-v1` JSON document using only Python's standard library and NumPy:
 
 - **Pairwise common-support and full-denominator coverage.** For each comparator learner, tool and learner are restricted to the identical set of isolates where both emit a binary `"R"` or `"S"` call, requiring `called_r >= 25` and `called_s >= 25` for eligibility (`eligible_common_support`). Paired discordance (`tool_only_right`, `learner_only_right`, `both_right`, `both_wrong`, `calls_agree`) and exact two-sided McNemar `mcnemar_p` are reported alongside `full_denominator_coverage` across all four support tiers.
-- **Binomial confidence intervals.** Every endpoint rate (`sensitivity`, `specificity`, `vme`, `me`) carries both exact Clopper-Pearson 95% CIs (regularized incomplete beta continued fraction with bisection) and Wilson score 95% CIs.
+- **Exact Clopper-Pearson and McNemar tested caps and measured errors.**
+  - `clopper_pearson_ci(k, n)`: regularized incomplete beta continued fraction + 64-step bisection, capped at `n <= 10,000,000` (`CLOPPER_PEARSON_MAX_N`). Measured max absolute error at `n = 10,000,000` against a 60-digit `decimal` reference is `1.841e-12` (with `lo <= k / n <= hi` and zero bound inversion). Counts above `10,000,000` raise a single-line `ValueError`.
+  - `mcnemar_exact_p(b, c)`: exact integer `math.comb` for `m = b + c <= 1,000` and O(1)-memory log-space ratio sum for `1,000 < m <= 100,000` (`MCNEMAR_MAX_DISCORDANT`). Measured max absolute error at `m = 100,000` against a 60-digit `decimal` reference is `1.072e-10` (< 1 ms per call, zero list allocation). Counts above `100,000` raise a single-line `ValueError`.
+  - Wilson score 95% CIs are reported alongside Clopper-Pearson CIs for every rate.
 - **No-call and failure sensitivity bounds.** Every endpoint reports worst-case and best-case bounds for sensitivity, specificity, VME, ME, and balanced accuracy under `no_call + failure` (`bounds_no_call_failure`) and under all uncalled categories (`bounds_all_uncalled`).
-- **Clustered bootstraps (4,000 draws, deterministic SHA-256 seed).**
-  - Multi-species tools (`bootstrap_cluster_unit: "species"`) resample sorted species with replacement (4,000 draws, 95% interval at the 101st and 3,900th sorted draws) and set `coarse_cluster_warning: true` when fewer than 6 species enter the set.
-  - Single-species and species-complex tools (`tbprofiler`, `mykrobe`, `kleborate`; `bootstrap_cluster_unit: "lineage"`) join lineage clusters across endpoints by union-find ordered by smallest genome ID and draw 4,000 lineage-cluster resamples.
-- **Zero-ID hygiene and determinism.** `grm-bench-result-v1` contains no genome IDs, no per-genome predictions, no raw features or sequences, no wall clock, and no peak RSS. `check_zero_id_hygiene` enforces a strict top-level key allow-list, a recursive forbidden-key check, accession/sequence regex scans, and `scripts/c7-outside/scan.py`'s exact genome-ID token scan.
+- **Clustered bootstraps (4,000 draws, deterministic SHA-256 seed) and empirical synthetic coverage.**
+  - Multi-species tools (`bootstrap_cluster_unit: "species"`) resample sorted species with replacement (4,000 draws, 95% interval at the 101st and 3,900th sorted draws via `BOOTSTRAP_LO_INDEX = 100` and `BOOTSTRAP_HI_INDEX = 3899`). Based on the 200-case synthetic coverage measurement below, `coarse_cluster_warning: true` triggers whenever fewer than 20 species enter the set (`MIN_SPECIES_UNWARNED = 20`).
+  - Single-species and species-complex tools (`tbprofiler`, `mykrobe`, `kleborate`; `bootstrap_cluster_unit: "lineage"`) join lineage clusters across endpoints by union-find ordered by smallest genome ID and draw 4,000 lineage-cluster resamples. Every interval records `valid_draw_count`, `total_draws`, and `min_valid_draws`, and omits the interval (`null`) whenever `valid_draw_count` falls below the 95% floor (`3,800` of `4,000` draws).
+
+Measured empirical 95% CI coverage on 200 synthetic cases per setting (species seed `20261203`: species means `N(0.80, 0.08^2)`, 3 endpoints/species with `N(0, 0.02^2)` noise; lineage seed `20261204`: 40 clusters x 10 genomes with cluster rates `Uniform(0.65, 0.95)` for R and `Uniform(0.75, 0.95)` for S):
+
+| Bootstrap setting | Synthetic cases | Measured 95% CI coverage | `coarse_cluster_warning` |
+| --- | --- | --- | --- |
+| Species, 6 clusters | 200 | mean 176/200 (88.0%), median 190/200 (95.0%) | `true` |
+| Species, 8 clusters | 200 | mean 179/200 (89.5%), median 186/200 (93.0%) | `true` |
+| Species, 10 clusters | 200 | mean 178/200 (89.0%), median 184/200 (92.0%) | `true` |
+| Species, 12 clusters | 200 | mean 180/200 (90.0%), median 184/200 (92.0%) | `true` |
+| Species, 15 clusters | 200 | mean 184/200 (92.0%), median 180/200 (90.0%) | `true` |
+| Species, 20 clusters | 200 | mean 190/200 (95.0%), median 187/200 (93.5%) | `false` |
+| Lineage, 40 clusters | 200 | BA 187/200 (93.5%), sens 182/200 (91.0%), spec 196/200 (98.0%) | N/A |
+
+- **Zero-ID hygiene, ID-holding files, and repository-path refusal.** `grm-bench-result-v1` contains no genome IDs, no per-genome predictions, no raw features or sequences, no wall clock, and no peak RSS. `check_zero_id_hygiene` enforces a strict top-level key allow-list, a recursive forbidden-key check, accession/sequence regex scans, and universal literal-token scanning for every known genome ID regardless of shape (letters, hyphens, underscores, numeric, or `digits.digits`, alongside `scripts/c7-outside/scan.py`). Four kinds of scratch/run files hold genome IDs or unit IDs:
+  1. `genome_calls.jsonl` (written by `scripts/bench/pretrained.py`),
+  2. out-of-fold scratch files `*.oof.json` (written by `scripts/bench/trainable.py`),
+  3. runner checkpoint sentinel filenames `checkpoints/<unit_id>.DONE` / `.FAILED` (written by `scripts/bench/run_lambda.py`), and
+  4. `logs/timing.tsv` (written by `scripts/bench/run_lambda.py`).
+  All three writers resolve their target path with `Path.resolve()` and refuse any path inside the repository root.
 
 ## Lambda execution runner (`scripts/bench/run_lambda.py`)
 
 `scripts/bench/run_lambda.py` provides the execution harness for Lambda hosts:
 
-- **Pinned `run-manifest.json`.** Records tool version, database pin, deterministic SHA-256 of the local database directory/file, SHA-256 of `manifest.json`, `drug_map.tsv`, and `species_support.tsv`, Python/NumPy versions, optional environment lock SHA-256, `offline` flag, `split_scheme`, `selection_role`, and validated `time_provenance`.
-- **Offline mode (`--offline`).** Strips proxy environment variables, exports offline environment flags (`GRM_BENCH_OFFLINE=1`, `HF_HUB_OFFLINE=1`, `CONDA_OFFLINE=1`, `PIP_NO_INDEX=1`, `NO_NETWORK=1`), requires `--db-path` for pretrained adapters, and verifies `--expected-db-sha256` before starting work.
-- **Atomic checkpointing and timing separation.** Completed work units write atomic `checkpoints/<unit_id>.DONE` sentinels keyed to the `run-manifest.json` SHA-256; failures write `checkpoints/<unit_id>.FAILED` and run-level `FAILED` with known genome IDs scrubbed. Resuming an existing output directory skips completed units and refuses any configuration or pin change. Wall seconds, CPU seconds, and peak RSS are written exclusively to `logs/timing.tsv`. The run-level `DONE` file (listing `SHA256SUMS` of `run-manifest.json` and every result file) is written only after every result JSON passes `check_zero_id_hygiene`.
+- **Pinned `run-manifest.json` with unit payload hashes.** Records tool version, database pin, deterministic SHA-256 of the local database directory/file, SHA-256 of `manifest.json`, `drug_map.tsv`, and `species_support.tsv`, SHA-256 of every `(unit_id, payload_sha256)` entry (`units_sha256` and `unit_entry_sha256s`, keeping `run-manifest.json` zero-ID), Python/NumPy versions, optional environment lock SHA-256, `offline` flag, `split_scheme`, validated `selection_role` (refusing unknown roles and refusing `evaluation_only` on trainable preflights/runs), and validated `time_provenance` (taking release dates strictly from manifest pins).
+- **Mandatory DB SHA-256 pin and `--known-ids`.** Every pretrained run or preflight requires `--db-path` and a pinned database SHA-256 (from `database_pin.sha256` once a run plan sets it, or `--expected-db-sha256`), and stops on missing or mismatched digest. The CLI stops unless `--known-ids` supplies a non-empty list of known genome IDs.
+- **Offline mode (`--offline`).** Strips proxy environment variables and exports offline environment flags (`GRM_BENCH_OFFLINE=1`, `HF_HUB_OFFLINE=1`, `CONDA_OFFLINE=1`, `PIP_NO_INDEX=1`, `NO_NETWORK=1`).
+- **Atomic checkpointing, `DONE` removal, and universal hygiene scan.** Starting a run or refusing a resume removes any existing `DONE` sentinel immediately so stale `DONE` never survives a failed rerun or sits beside `FAILED`. Completed units write atomic `checkpoints/<unit_id>.DONE` sentinels keyed to both `manifest_sha256` and `payload_sha256`; failures write `checkpoints/<unit_id>.FAILED` and run-level `FAILED` with every known genome ID (regardless of shape) scrubbed. Resuming an existing output directory skips completed units only when manifest and payload digests match, and refuses any configuration, pin, or payload change. Wall seconds, CPU seconds, and peak RSS are written exclusively to `logs/timing.tsv`. The run-level `DONE` file is written only after `run-manifest.json` and every file written under `results/` pass the zero-ID hygiene gate.
 
 ## Verification
 
@@ -112,15 +155,18 @@ done
 python3 -I -B -W error -m unittest discover -s tests/bench -t . -v
 ```
 
-Preflight a Lambda manifest in offline dry-run mode:
+Preflight a Lambda manifest from the repository root in offline dry-run mode (trainable adapter; pretrained adapters additionally require `--db-path <local-db>` and `--expected-db-sha256 <sha256>` until a lead-ruled run plan pins `database_pin.sha256`):
 
 ```sh
-python3 -I scripts/bench/run_lambda.py \
-  --tool tbprofiler \
-  --out /tmp/bench-preflight \
+PREFLIGHT_TMP="$(mktemp -d)"
+printf 'syn_iso_0001\nsyn_iso_0002\n' > "$PREFLIGHT_TMP/known_ids.txt"
+python3 -s -B -m scripts.bench.run_lambda \
+  --tool xgboost \
+  --out "$PREFLIGHT_TMP/out" \
   --split-scheme lineage \
   --time-provenance retrospective_same_db \
+  --known-ids "$PREFLIGHT_TMP/known_ids.txt" \
   --offline \
-  --db-path /path/to/local/tbdb \
   --dry-run
+rm -rf "$PREFLIGHT_TMP"
 ```

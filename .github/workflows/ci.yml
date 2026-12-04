@@ -344,6 +344,9 @@ jobs:
           # SYNTHETIC bacterial assemblies and paired-end noisy FASTQ cohorts built in the test; it runs scripts/kmer-bench/ (synthetic, parity, runners, cli) using the standard library alone, checks committed golden grm fixtures, reads no real genome, and checks docs/ci.md wiring.
           - suite: tests/kmer_bench
             top: .
+          # SYNTHETIC parser outputs, exports, fold files, cohorts, and mock databases built in the test (plus the committed adapter tables and src/drugs.rs vocabulary); it runs scripts/bench/ using Python stdlib + numpy only, executes the docs/benchmark-harness.md preflight command, reads no real genome or score, and checks docs/ci.md wiring.
+          - suite: tests/bench
+            top: .
     env:
       SUITE: ${{ matrix.suite }}
       TOP: ${{ matrix.top }}

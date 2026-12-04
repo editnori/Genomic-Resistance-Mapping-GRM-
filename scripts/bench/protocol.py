@@ -6,13 +6,15 @@ Implements:
 - Canonical genome_calls.jsonl record validation.
 - grm-fold-file-v1 validation (matching src/learn/foldfile.rs).
 - External deduplicated cohort validation (selection_role: evaluation_only).
-- Time-split provenance enforcement (historical_prospective vs
-  retrospective_modern_db).
+- Time-split provenance enforcement (pins_before_cutoff vs
+  retrospective_modern_db), taking release dates strictly from manifest pins.
+- Repository-root output path refusal for ID-holding writers.
 """
 
 from __future__ import annotations
 
 import csv
+import datetime
 import hashlib
 import json
 import math
@@ -21,10 +23,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from scripts.bench.vocab import DRUGS_RS, DrugVocabulary, load_vocabulary
+from scripts.bench.vocab import DRUGS_RS, REPO_ROOT, DrugVocabulary, load_vocabulary
 
 BENCH_DIR = Path(__file__).resolve().parent
 ADAPTERS_DIR = BENCH_DIR / "adapters"
+C3_LISTS_TSV = REPO_ROOT / "scripts" / "c3-inputs" / "lists.tsv"
 
 ADAPTER_SCHEMA_VERSION = "grm-bench-adapter-v1"
 RESULT_FORMAT = "grm-bench-result-v1"
@@ -51,17 +54,17 @@ VALID_SUPPORT_TIERS = frozenset({
     TIER_UNSUPPORTED,
 })
 
-VALID_CALLS = frozenset({"R", "S", "I", "no_call", "failure"})
+VALID_CALLS = frozenset({"R", "S", "I", "no_call", "failure", "unsupported"})
 BINARY_CALLS = frozenset({"R", "S"})
 VALID_MAP_KINDS = frozenset({"exact", "combination", "proxy_class"})
 VALID_BOOTSTRAP_UNITS = frozenset({"species", "lineage"})
 
-TIME_PROVENANCE_HISTORICAL = "historical_prospective"
+TIME_PROVENANCE_PINS_BEFORE_CUTOFF = "pins_before_cutoff"
 TIME_PROVENANCE_RETRO_MODERN_DB = "retrospective_modern_db"
 TIME_PROVENANCE_RETRO_SAME_DB = "retrospective_same_db"
 TIME_PROVENANCE_EXTERNAL_RETRO = "external_retrospective"
 VALID_TIME_PROVENANCES = frozenset({
-    TIME_PROVENANCE_HISTORICAL,
+    TIME_PROVENANCE_PINS_BEFORE_CUTOFF,
     TIME_PROVENANCE_RETRO_MODERN_DB,
     TIME_PROVENANCE_RETRO_SAME_DB,
     TIME_PROVENANCE_EXTERNAL_RETRO,
@@ -81,17 +84,21 @@ PRETRAINED_TOOLS = (
     "mykrobe",
 )
 TRAINABLE_TOOLS = (
-    "kover",
     "xgboost",
     "lightgbm",
     "elasticnet",
 )
+NO_EXECUTOR_TOOLS = (
+    "kover",
+)
 ALL_TOOLS = PRETRAINED_TOOLS + TRAINABLE_TOOLS
+ALL_ADAPTER_REGISTRIES = PRETRAINED_TOOLS + TRAINABLE_TOOLS + NO_EXECUTOR_TOOLS
 
 DRAWN_SCHEMES = frozenset({"random", "lineage"})
 SCHEME_RE = re.compile(r"^[a-z0-9-]{1,48}$")
 SPECIES_SLUG_RE = re.compile(r"^[a-z]+_[a-z]+$")
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 FOLD_FILE_KEYS = frozenset({"format", "dataset", "scheme", "test", "train", "unused"})
 GENOME_CALL_REQUIRED_KEYS = frozenset({"genome_id", "species_slug", "reading", "tool_drug", "call"})
@@ -153,6 +160,40 @@ def canonical_json_bytes(obj: Any) -> bytes:
     return text.encode("utf-8")
 
 
+def parse_iso_date(name: str, val: Any) -> datetime.date:
+    """Parse a strict YYYY-MM-DD calendar date using datetime.date.fromisoformat."""
+    require(
+        isinstance(val, str) and bool(ISO_DATE_RE.fullmatch(val)),
+        f"{name} must be YYYY-MM-DD, got {val!r}",
+    )
+    try:
+        return datetime.date.fromisoformat(val)
+    except ValueError as exc:
+        raise BenchError(f"{name} is not a real calendar date: {val!r}") from exc
+
+
+def refuse_repo_path(path: Path | str, purpose: str) -> Path:
+    """Resolve `path` and refuse if it lies inside the repository root."""
+    resolved = Path(path).resolve()
+    repo_root = REPO_ROOT.resolve()
+    require(
+        resolved != repo_root and repo_root not in resolved.parents,
+        f"refused: {purpose} cannot be written inside the repository root ({repo_root})",
+    )
+    return resolved
+
+
+def load_m_datasets(lists_tsv: Path = C3_LISTS_TSV) -> frozenset[str]:
+    """Return the committed M dataset IDs from scripts/c3-inputs/lists.tsv (in_M == '1')."""
+    require(lists_tsv.is_file(), f"missing M dataset list: {lists_tsv}")
+    out: set[str] = set()
+    with lists_tsv.open("r", encoding="utf-8", newline="") as fh:
+        for row in csv.DictReader(fh, delimiter="\t"):
+            if row.get("in_M") == "1":
+                out.add(row["dataset"])
+    return frozenset(out)
+
+
 # ------------------------------------------------------------------ adapter registry
 
 
@@ -200,6 +241,10 @@ class AdapterSpec:
     @property
     def bootstrap_cluster_unit(self) -> str:
         return self.manifest["bootstrap_cluster_unit"]
+
+    @property
+    def executor_available(self) -> bool:
+        return bool(self.manifest.get("executor_available", True))
 
     def support_for(self, species_slug: str, canonical_drug: str) -> SupportEntry:
         """Return pre-committed support entry; unknown pairs are strictly unsupported."""
@@ -279,10 +324,7 @@ def validate_manifest(manifest: dict[str, Any], expected_tool: str | None = None
         f"{tool}: software_pin must specify package and version",
     )
     if sw.get("release_date") is not None:
-        require(
-            isinstance(sw["release_date"], str) and bool(ISO_DATE_RE.fullmatch(sw["release_date"])),
-            f"{tool}: software_pin.release_date must be YYYY-MM-DD",
-        )
+        parse_iso_date(f"{tool}: software_pin.release_date", sw["release_date"])
     db = manifest["database_pin"]
     if manifest["mode"] == MODE_PRETRAINED:
         require(
@@ -294,12 +336,31 @@ def validate_manifest(manifest: dict[str, Any], expected_tool: str | None = None
             f"{tool}: pretrained adapter database_pin must specify name and version",
         )
         if db.get("release_date") is not None:
+            parse_iso_date(f"{tool}: database_pin.release_date", db["release_date"])
+        db_sha = db.get("sha256")
+        if db_sha is not None:
             require(
-                isinstance(db["release_date"], str) and bool(ISO_DATE_RE.fullmatch(db["release_date"])),
-                f"{tool}: database_pin.release_date must be YYYY-MM-DD",
+                isinstance(db_sha, str) and bool(SHA256_HEX_RE.fullmatch(db_sha)),
+                f"{tool}: database_pin.sha256 must be null or 64-char lowercase hex",
             )
     else:
         require(db is None or isinstance(db, dict), f"{tool}: database_pin must be null or object")
+        if isinstance(db, dict):
+            if db.get("release_date") is not None:
+                parse_iso_date(f"{tool}: database_pin.release_date", db["release_date"])
+            db_sha = db.get("sha256")
+            if db_sha is not None:
+                require(
+                    isinstance(db_sha, str) and bool(SHA256_HEX_RE.fullmatch(db_sha)),
+                    f"{tool}: database_pin.sha256 must be null or 64-char lowercase hex",
+                )
+    wt = manifest.get("weights_pin")
+    if wt is not None:
+        require(isinstance(wt, dict), f"{tool}: weights_pin must be null or object")
+        if wt.get("release_date") is not None:
+            parse_iso_date(f"{tool}: weights_pin.release_date", wt["release_date"])
+    if "executor_available" in manifest:
+        require(isinstance(manifest["executor_available"], bool), f"{tool}: executor_available must be bool")
     require(isinstance(manifest["supports_scores"], bool), f"{tool}: supports_scores must be bool")
 
 
@@ -422,9 +483,12 @@ def load_adapter(
 def load_all_adapters(
     adapters_dir: Path = ADAPTERS_DIR,
     vocab: DrugVocabulary | None = None,
+    *,
+    include_no_executor: bool = True,
 ) -> dict[str, AdapterSpec]:
     v = vocab if vocab is not None else load_vocabulary(DRUGS_RS)
-    return {tool: load_adapter(tool, adapters_dir=adapters_dir, vocab=v) for tool in ALL_TOOLS}
+    tools = ALL_ADAPTER_REGISTRIES if include_no_executor else ALL_TOOLS
+    return {tool: load_adapter(tool, adapters_dir=adapters_dir, vocab=v) for tool in tools}
 
 
 # ------------------------------------------------------------------ genome_calls.jsonl validation
@@ -451,7 +515,7 @@ def validate_genome_call_record(record: dict[str, Any]) -> dict[str, Any]:
         )
     if "reason" in record and record["reason"] is not None:
         require(isinstance(record["reason"], str), "genome_calls.reason must be str or null")
-    if call in ("no_call", "failure", "I"):
+    if call in ("no_call", "failure", "I", "unsupported"):
         require(
             isinstance(record.get("reason"), str) and bool(record["reason"].strip()),
             f"genome_calls record with call={call!r} must provide a non-empty reason",
@@ -595,6 +659,15 @@ def assert_selection_allowed(selection_role: str, purpose: str) -> None:
 # ------------------------------------------------------------------ time-split provenance
 
 
+def reject_caller_pin_date_overrides(time_provenance: dict[str, Any]) -> None:
+    """Refuse any attempt to override manifest release dates from caller or CLI arguments."""
+    for key in ("software_release_date", "database_release_date", "weights_release_date"):
+        if key in time_provenance and time_provenance[key] is not None:
+            raise BenchError(
+                f"refused: {key} must come strictly from adapter manifest pins, not caller or CLI overrides"
+            )
+
+
 def validate_time_provenance(
     *,
     split_scheme: str,
@@ -609,31 +682,33 @@ def validate_time_provenance(
 ) -> dict[str, Any]:
     """Enforce strict time-split provenance labeling.
 
-    A `historical_prospective` label is accepted ONLY if:
-    - `fold_cutoff_date` is a valid ISO date YYYY-MM-DD;
-    - `software_release_date` is valid and <= `fold_cutoff_date`;
-    - `training_labels_max_date` is valid and <= `fold_cutoff_date`;
-    - For pretrained tools, `database_release_date` is valid and <= `fold_cutoff_date`
-      (and `weights_release_date`, if present, is <= `fold_cutoff_date`);
-    - For trainable tools, any supplied `database_release_date` or `weights_release_date`
-      is <= `fold_cutoff_date`;
-    - If `is_bvbrc_insertion_time_split` is True and a modern database (dated after
-      `fold_cutoff_date` or with undated DB) is used, the label MUST be
-      `retrospective_modern_db`.
+    A `pins_before_cutoff` label (never labeled prospective) is accepted ONLY if:
+    - `fold_cutoff_date` is a valid calendar ISO date YYYY-MM-DD;
+    - `software_release_date` is a valid calendar date <= `fold_cutoff_date`;
+    - `training_labels_max_date` is a valid calendar date <= `fold_cutoff_date`;
+    - `database_release_date` is a valid calendar date <= `fold_cutoff_date`;
+    - `weights_release_date` is a valid calendar date <= `fold_cutoff_date`;
+    - If `is_bvbrc_insertion_time_split` is True and a modern or undated
+      database/software/weights release is used for a pretrained tool, the label
+      MUST be `retrospective_modern_db`.
     """
+    require(
+        isinstance(declared_label, str) and "prospective" not in declared_label.lower(),
+        f"refused: time-split provenance label must never contain 'prospective', got {declared_label!r}",
+    )
     require(declared_label in VALID_TIME_PROVENANCES, f"invalid time_provenance label {declared_label!r}")
 
-    def _check_date(name: str, val: str | None) -> str | None:
+    def _check_date(name: str, val: str | None) -> tuple[str | None, datetime.date | None]:
         if val is None:
-            return None
-        require(isinstance(val, str) and bool(ISO_DATE_RE.fullmatch(val)), f"{name} must be YYYY-MM-DD, got {val!r}")
-        return val
+            return None, None
+        parsed = parse_iso_date(name, val)
+        return val, parsed
 
-    cutoff = _check_date("fold_cutoff_date", fold_cutoff_date)
-    sw_date = _check_date("software_release_date", software_release_date)
-    db_date = _check_date("database_release_date", database_release_date)
-    wt_date = _check_date("weights_release_date", weights_release_date)
-    lbl_date = _check_date("training_labels_max_date", training_labels_max_date)
+    cutoff_str, cutoff = _check_date("fold_cutoff_date", fold_cutoff_date)
+    sw_str, sw_date = _check_date("software_release_date", software_release_date)
+    db_str, db_date = _check_date("database_release_date", database_release_date)
+    wt_str, wt_date = _check_date("weights_release_date", weights_release_date)
+    lbl_str, lbl_date = _check_date("training_labels_max_date", training_labels_max_date)
 
     modern_db_detected = False
     if cutoff is not None and mode == MODE_PRETRAINED:
@@ -648,40 +723,46 @@ def validate_time_provenance(
         require(
             declared_label == TIME_PROVENANCE_RETRO_MODERN_DB,
             f"BV-BRC insertion-date time split with modern or post-cutoff database/software "
-            f"(cutoff={cutoff}, sw={sw_date}, db={db_date}, weights={wt_date}) MUST be labeled "
+            f"(cutoff={cutoff_str}, sw={sw_str}, db={db_str}, weights={wt_str}) MUST be labeled "
             f"{TIME_PROVENANCE_RETRO_MODERN_DB!r}, not {declared_label!r}",
         )
 
-    if declared_label == TIME_PROVENANCE_HISTORICAL:
-        require(cutoff is not None, "historical_prospective requires fold_cutoff_date")
-        require(sw_date is not None and sw_date <= cutoff, f"historical_prospective requires software_release_date ({sw_date}) <= fold_cutoff_date ({cutoff})")
+    if declared_label == TIME_PROVENANCE_PINS_BEFORE_CUTOFF:
+        require(cutoff is not None, "pins_before_cutoff requires fold_cutoff_date")
+        require(
+            sw_date is not None and sw_date <= cutoff,
+            f"pins_before_cutoff requires software_release_date ({sw_str}) <= fold_cutoff_date ({cutoff_str})",
+        )
         require(
             lbl_date is not None and lbl_date <= cutoff,
-            f"historical_prospective requires training_labels_max_date ({lbl_date}) <= fold_cutoff_date ({cutoff})",
+            f"pins_before_cutoff requires training_labels_max_date ({lbl_str}) <= fold_cutoff_date ({cutoff_str})",
         )
         if mode == MODE_PRETRAINED:
             require(
                 db_date is not None and db_date <= cutoff,
-                f"historical_prospective pretrained run requires database_release_date ({db_date}) <= fold_cutoff_date ({cutoff})",
+                f"pins_before_cutoff pretrained run requires database_release_date ({db_str}) <= fold_cutoff_date ({cutoff_str})",
             )
-            if wt_date is not None:
-                require(
-                    wt_date <= cutoff,
-                    f"historical_prospective requires weights_release_date ({wt_date}) <= fold_cutoff_date ({cutoff})",
-                )
+            require(
+                wt_date is not None and wt_date <= cutoff,
+                f"pins_before_cutoff pretrained run requires weights_release_date ({wt_str}) <= fold_cutoff_date ({cutoff_str})",
+            )
         else:
-            if db_date is not None:
-                require(db_date <= cutoff, f"historical_prospective requires database_release_date ({db_date}) <= {cutoff}")
-            if wt_date is not None:
-                require(wt_date <= cutoff, f"historical_prospective requires weights_release_date ({wt_date}) <= {cutoff}")
+            require(
+                db_date is not None and db_date <= cutoff,
+                f"pins_before_cutoff trainable run requires database_release_date ({db_str}) <= fold_cutoff_date ({cutoff_str})",
+            )
+            require(
+                wt_date is not None and wt_date <= cutoff,
+                f"pins_before_cutoff trainable run requires weights_release_date ({wt_str}) <= fold_cutoff_date ({cutoff_str})",
+            )
 
     return {
         "split_scheme": split_scheme,
         "label": declared_label,
-        "fold_cutoff_date": cutoff,
-        "software_release_date": sw_date,
-        "database_release_date": db_date,
-        "weights_release_date": wt_date,
-        "training_labels_max_date": lbl_date,
+        "fold_cutoff_date": cutoff_str,
+        "software_release_date": sw_str,
+        "database_release_date": db_str,
+        "weights_release_date": wt_str,
+        "training_labels_max_date": lbl_str,
         "is_bvbrc_insertion_time_split": bool(is_bvbrc_insertion_time_split),
     }

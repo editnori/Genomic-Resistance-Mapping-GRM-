@@ -5,6 +5,7 @@
     "name": "ncbi-amrfinderplus-db",
     "release_date": "2026-08-07",
     "required_offline": true,
+    "sha256": null,
     "version": "2026-08-07.1"
   },
   "display_name": "AMRFinderPlus",

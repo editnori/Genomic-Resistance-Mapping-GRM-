@@ -2,21 +2,31 @@
 
 Implements (using Python stdlib + numpy only; zero scipy dependency):
 - Exact Clopper-Pearson 95% CIs (Lentz continued-fraction regularized incomplete
-  beta + 64-step bisection, accurate to < 1e-13).
+  beta + 64-step bisection), capped at n <= 10,000,000 (measured max absolute
+  error 1.841e-12 vs 60-digit Decimal reference at n = 10,000,000; refuses
+  n > 10,000,000 with a single-line ValueError).
 - Wilson 95% CIs (matching scripts/c9-pick/score.py).
 - Exact two-sided McNemar p-values on paired discordance counts
-  (tool_only_right vs learner_only_right), overflow-safe for large m.
+  (tool_only_right vs learner_only_right): exact integer math.comb for
+  m <= 1,000 and O(1)-memory log-space ratio sum for 1,000 < m <= 100,000
+  (measured max absolute error 1.072e-10 vs 60-digit Decimal reference at
+  m = 100,000; refuses m > 100,000 with a single-line ValueError).
 - Worst-case and best-case sensitivity, specificity, VME, ME, and balanced
   accuracy bounds under `no_call + failure` (and all uncalled categories).
 - Pairwise common-support comparison on identical called isolates requiring
   >= 25 R and >= 25 S, alongside full-denominator coverage across all 4 tiers.
+- Side-by-side dual readings for datasets marked M (`all_scored` and
+  `without_i_records`, no refit) per docs/assumption-plan-corrections.md.
 - Strict separation of support tiers (`supported_primary` only in primary
   medians; `supported_ungraded` and `proxy_class` reported separately;
   `unsupported` counted in coverage denominator only and NEVER mapped to S).
-- 4,000-draw deterministic SHA-256 species-clustered bootstrap (multi-species)
-  and lineage-clustered bootstrap (single-species tools: tbprofiler, mykrobe).
-- Zero-ID hygiene validation reusing `scripts/c7-outside/scan.py` rules plus
-  strict recursive schema allow-lists and banned sequence/accession patterns.
+- 4,000-draw deterministic SHA-256 species-clustered bootstrap (warning below
+  20 species based on measured synthetic coverage) and lineage-clustered
+  bootstrap (recording valid_draw_count / total_draws and omitting intervals
+  below the 95% floor of 3,800 of 4,000 valid draws).
+- Universal literal-token zero-ID hygiene validation (matching every known ID
+  regardless of shape alongside scripts/c7-outside/scan.py rules, strict
+  recursive schema allow-lists, and banned sequence/accession patterns).
 """
 
 from __future__ import annotations
@@ -43,6 +53,7 @@ from scripts.bench.protocol import (
     TIER_SUPPORTED_UNGRADED,
     TIER_UNSUPPORTED,
     canonical_json_bytes,
+    reject_caller_pin_date_overrides,
     require,
     validate_time_provenance,
 )
@@ -52,13 +63,23 @@ SCAN_PY = SCRIPTS_DIR / "c7-outside" / "scan.py"
 
 MIN_CLASS = 25
 Z_95 = 1.959963984540054
+CLOPPER_PEARSON_MAX_N = 10_000_000
+CLOPPER_PEARSON_CAP_MEASURED_MAX_ERR = 1.841e-12
+MCNEMAR_MAX_DISCORDANT = 100_000
+MCNEMAR_CAP_MEASURED_MAX_ERR = 1.072e-10
 BOOTSTRAP_RESAMPLES = 4000
 BOOTSTRAP_LO_INDEX = 100   # 101st of 4,000 (0-based)
 BOOTSTRAP_HI_INDEX = 3899  # 3,900th of 4,000 (0-based)
-MIN_VALID_RESAMPLES = 40
-MIN_SPECIES_UNWARNED = 6
+MIN_VALID_RESAMPLE_FRACTION = 0.95
+MIN_VALID_RESAMPLES = 3800  # 95% of 4,000 draws
+MIN_SPECIES_UNWARNED = 20
 
-# Banned patterns for zero-ID / zero-sequence hygiene (mirroring scan.py + tbprofiler/amrfinderplus)
+# General literal identifier token rule plus numeric dot-token rule from scan.py
+LITERAL_ID_TOKEN = re.compile(r"[A-Za-z0-9_.-]+")
+ID_SEGMENT_RE = re.compile(r"[^_-]+")
+GENOME_ID_TOKEN = re.compile(r"(?<![\w.])\d+\.\d+(?![A-Za-z0-9])")
+
+# Banned patterns for zero-ID / zero-sequence hygiene
 BANNED_PATTERNS = (
     ("nucleotide_run", re.compile(r"(?i)[acgt]{20,}")),
     ("bioproject_accession", re.compile(r"\bPRJ[A-Z]{1,2}\d+")),
@@ -86,6 +107,7 @@ FORBIDDEN_KEYS = frozenset({
     "peak_kb",
     "oof_scratch_path",
     "fasta_path",
+    "i_record_genome_ids",
 })
 
 RESULT_TOP_KEYS = frozenset({
@@ -223,10 +245,23 @@ def _beta_ppf(q: float, a: float, b: float) -> float:
 
 
 def clopper_pearson_ci(k: int, n: int, alpha: float = 0.05) -> tuple[float | None, float | None]:
-    """Exact Clopper-Pearson (1 - alpha) CI for binomial proportion k / n."""
-    if n <= 0:
+    """Exact Clopper-Pearson (1 - alpha) CI for binomial proportion k / n.
+
+    Tested upper cap: n <= CLOPPER_PEARSON_MAX_N (10,000,000).
+    Measured max absolute error at n = 10,000,000 against a 60-digit Decimal
+    reference: 1.841e-12 (no bound inversion; lo <= k/n <= hi across k).
+    Refuses n > 10,000,000 with a single-line ValueError.
+    """
+    if isinstance(k, bool) or isinstance(n, bool) or not isinstance(k, int) or not isinstance(n, int):
+        raise ValueError(f"clopper_pearson_ci requires integer k and n, got k={k!r}, n={n!r}")
+    if n < 0:
+        raise ValueError(f"clopper_pearson_ci: n must be non-negative, got {n}")
+    if n == 0:
         return None, None
-    require(0 <= k <= n, f"clopper_pearson_ci: invalid k={k}, n={n}")
+    if n > CLOPPER_PEARSON_MAX_N:
+        raise ValueError(f"clopper_pearson_ci: n={n} exceeds tested cap {CLOPPER_PEARSON_MAX_N}")
+    if k < 0 or k > n:
+        raise ValueError(f"clopper_pearson_ci: invalid k={k}, n={n}")
     half = alpha / 2.0
     lo = 0.0 if k == 0 else _beta_ppf(half, float(k), float(n - k + 1))
     hi = 1.0 if k == n else _beta_ppf(1.0 - half, float(k + 1), float(n - k))
@@ -239,11 +274,26 @@ def clopper_pearson_ci(k: int, n: int, alpha: float = 0.05) -> tuple[float | Non
 def mcnemar_exact_p(tool_only_right: int, learner_only_right: int) -> float:
     """Exact two-sided McNemar test p-value from discordant pair counts (b, c).
 
-    Overflow-safe for arbitrary m = b + c (exact integer comb for m <= 1000,
-    log-space binomial probabilities via lgamma for m > 1000).
+    Uses exact integer math.comb for m = b + c <= 1,000 and an O(1)-memory
+    log-space ratio recurrence for 1,000 < m <= MCNEMAR_MAX_DISCORDANT (100,000).
+    Measured max absolute error at m = 100,000 against a 60-digit Decimal
+    reference: 1.072e-10 (single call < 1 ms, zero list allocation).
+    Refuses m > 100,000 with a single-line ValueError.
     """
-    require(tool_only_right >= 0 and learner_only_right >= 0, "McNemar counts must be non-negative")
+    if (
+        isinstance(tool_only_right, bool)
+        or isinstance(learner_only_right, bool)
+        or not isinstance(tool_only_right, int)
+        or not isinstance(learner_only_right, int)
+    ):
+        raise ValueError("mcnemar_exact_p requires integer counts")
+    if tool_only_right < 0 or learner_only_right < 0:
+        raise ValueError("mcnemar_exact_p counts must be non-negative")
     m = tool_only_right + learner_only_right
+    if m > MCNEMAR_MAX_DISCORDANT:
+        raise ValueError(
+            f"mcnemar_exact_p: discordant count m={m} exceeds tested cap {MCNEMAR_MAX_DISCORDANT}"
+        )
     if m == 0:
         return 1.0
     k = min(tool_only_right, learner_only_right)
@@ -251,16 +301,24 @@ def mcnemar_exact_p(tool_only_right: int, learner_only_right: int) -> float:
         numer = sum(math.comb(m, i) for i in range(k + 1))
         p = math.ldexp(float(numer), 1 - m)
         return _r12(min(1.0, p)) or 0.0
-    # Log-space sum for large m > 1000
-    ln_half_m = -m * math.log(2.0)
-    lg_m1 = math.lgamma(m + 1)
-    log_terms = [
-        lg_m1 - math.lgamma(i + 1) - math.lgamma(m - i + 1) + ln_half_m
-        for i in range(k + 1)
-    ]
-    max_lt = max(log_terms)
-    tail = math.exp(max_lt) * math.fsum(math.exp(lt - max_lt) for lt in log_terms)
-    return _r12(min(1.0, 2.0 * tail)) or 0.0
+    # O(1)-memory log-space mode term + downward binomial ratio sum for 1,000 < m <= 100,000
+    log_pk = (
+        math.lgamma(m + 1)
+        - math.lgamma(k + 1)
+        - math.lgamma(m - k + 1)
+        - m * math.log(2.0)
+    )
+    if log_pk < -745.0:
+        return 0.0
+    pk = math.exp(log_pk)
+    ratio_sum = 1.0
+    cur = 1.0
+    for i in range(k, 0, -1):
+        cur *= i / (m - i + 1)
+        ratio_sum += cur
+        if cur < 1.0e-18 * ratio_sum:
+            break
+    return _r12(min(1.0, 2.0 * pk * ratio_sum)) or 0.0
 
 
 # ------------------------------------------------------------------ rates and bounds
@@ -358,6 +416,21 @@ def sha256_seed_int(seed_key: str) -> int:
     return int.from_bytes(digest[:8], "little")
 
 
+def _percentile_95_indices(n: int) -> tuple[int, int]:
+    """Return 0-based (lo, hi) 95% percentile indices (100, 3899 at n=4,000)."""
+    if n == BOOTSTRAP_RESAMPLES:
+        return BOOTSTRAP_LO_INDEX, BOOTSTRAP_HI_INDEX
+    lo_idx = round(0.025 * (n - 1))
+    return lo_idx, n - 1 - lo_idx
+
+
+def min_valid_draws_for(n_resamples: int) -> int:
+    """Minimum valid draws required to print a lineage bootstrap interval (95%, 3,800 of 4,000)."""
+    if n_resamples == BOOTSTRAP_RESAMPLES:
+        return MIN_VALID_RESAMPLES
+    return math.ceil(MIN_VALID_RESAMPLE_FRACTION * n_resamples)
+
+
 def species_cluster_bootstrap(
     values_by_species: dict[str, list[float]],
     seed_key: str,
@@ -366,7 +439,10 @@ def species_cluster_bootstrap(
     """Species-clustered bootstrap (default 4,000 draws, deterministic SHA-256 seed).
 
     Resamples sorted species with replacement, pools all eligible endpoint values
-    of each drawn species, and returns 95% percentile intervals for median and mean.
+    of each drawn species, and returns 95% percentile intervals (101st and 3,900th
+    sorted draws at 4,000 resamples). Sets `coarse_cluster_warning: True` below
+    MIN_SPECIES_UNWARNED (20 species) where empirical 200-case synthetic coverage
+    falls short of nominal 95%.
     """
     sp_keys = sorted(k for k, vals in values_by_species.items() if vals)
     n_species = len(sp_keys)
@@ -416,8 +492,7 @@ def species_cluster_bootstrap(
         means[b] = float(np.mean(sample))
     meds.sort()
     means.sort()
-    lo_idx = round(0.025 * (n_resamples - 1))
-    hi_idx = n_resamples - 1 - lo_idx
+    lo_idx, hi_idx = _percentile_95_indices(n_resamples)
     return {
         "cluster_unit": "species",
         "n_clusters": n_species,
@@ -466,13 +541,18 @@ def join_lineage_groups(endpoints: list[ProjectedEndpoint]) -> tuple[dict[str, i
     return {g: idx[find(g)] for g in parent}, len(roots)
 
 
-def _interval_from_valid(values: list[float | None]) -> tuple[float | None, float | None, int]:
+def _interval_from_valid(
+    values: list[float | None],
+    total_draws: int | None = None,
+) -> tuple[float | None, float | None, int]:
+    """Return 95% interval from valid draws, or (None, None, nv) below the 95% valid-draw floor."""
+    n_total = len(values) if total_draws is None else total_draws
+    floor = min_valid_draws_for(n_total)
     valid = sorted(x for x in values if x is not None)
     nv = len(valid)
-    if nv < MIN_VALID_RESAMPLES:
+    if nv < floor:
         return None, None, nv
-    lo_idx = round(0.025 * (nv - 1))
-    hi_idx = nv - 1 - lo_idx
+    lo_idx, hi_idx = _percentile_95_indices(nv)
     return _r12(valid[lo_idx]), _r12(valid[hi_idx]), nv
 
 
@@ -486,13 +566,18 @@ def lineage_cluster_bootstrap(
     Resamples joined lineage clusters with replacement across all passed endpoints
     and computes per-endpoint and across-endpoint median 95% CIs for sensitivity,
     specificity, balanced accuracy, VME, ME, and comparator BA differences.
+    Records `valid_draw_count` and `total_draws` and omits intervals when
+    `valid_draw_count < min_valid_draws` (3,800 of 4,000 = 95%).
     """
+    min_valid = min_valid_draws_for(n_resamples)
     if not endpoints:
         return {
             "cluster_unit": "lineage",
             "n_clusters": 0,
             "n_endpoints": 0,
             "resamples": n_resamples,
+            "total_draws": n_resamples,
+            "min_valid_draws": min_valid,
             "seed_sha256_prefix": hashlib.sha256(seed_key.encode("utf-8")).hexdigest()[:16],
             "per_endpoint": {},
             "median_metrics": {},
@@ -506,6 +591,8 @@ def lineage_cluster_bootstrap(
             "n_clusters": n_groups,
             "n_endpoints": len(endpoints),
             "resamples": n_resamples,
+            "total_draws": n_resamples,
+            "min_valid_draws": min_valid,
             "seed_sha256_prefix": hashlib.sha256(seed_key.encode("utf-8")).hexdigest()[:16],
             "per_endpoint": {},
             "median_metrics": {},
@@ -570,8 +657,15 @@ def lineage_cluster_bootstrap(
         ep_out: dict[str, Any] = {}
         for mname, arr in mdict.items():
             vals = [None if math.isnan(float(v)) else float(v) for v in arr]
-            lo, hi, nv = _interval_from_valid(vals)
-            ep_out[mname] = {"ci_lo": lo, "ci_hi": hi, "valid_resamples": nv}
+            lo, hi, nv = _interval_from_valid(vals, total_draws=n_resamples)
+            ep_out[mname] = {
+                "ci_lo": lo,
+                "ci_hi": hi,
+                "valid_draw_count": nv,
+                "total_draws": n_resamples,
+                "min_valid_draws": min_valid,
+                "valid_resamples": nv,
+            }
 
         # Paired comparator common-support bootstrap
         comp_out: dict[str, Any] = {}
@@ -595,8 +689,15 @@ def lineage_cluster_bootstrap(
                 diff = t_ba - l_ba
                 ep_diff_draws[(ep.dataset, cname)] = diff
                 dvals = [None if math.isnan(float(v)) else float(v) for v in diff]
-                lo, hi, nv = _interval_from_valid(dvals)
-                comp_out[cname] = {"ba_diff_ci_lo": lo, "ba_diff_ci_hi": hi, "valid_resamples": nv}
+                lo, hi, nv = _interval_from_valid(dvals, total_draws=n_resamples)
+                comp_out[cname] = {
+                    "ba_diff_ci_lo": lo,
+                    "ba_diff_ci_hi": hi,
+                    "valid_draw_count": nv,
+                    "total_draws": n_resamples,
+                    "min_valid_draws": min_valid,
+                    "valid_resamples": nv,
+                }
         ep_out["comparator_diffs"] = comp_out
         per_endpoint_ci[ep.dataset] = ep_out
 
@@ -609,8 +710,15 @@ def lineage_cluster_bootstrap(
             col = mat[:, b]
             finite = col[~np.isnan(col)]
             med_vals.append(float(np.median(finite)) if finite.size else None)
-        lo, hi, nv = _interval_from_valid(med_vals)
-        median_metrics[mname] = {"median_ci_lo": lo, "median_ci_hi": hi, "valid_resamples": nv}
+        lo, hi, nv = _interval_from_valid(med_vals, total_draws=n_resamples)
+        median_metrics[mname] = {
+            "median_ci_lo": lo,
+            "median_ci_hi": hi,
+            "valid_draw_count": nv,
+            "total_draws": n_resamples,
+            "min_valid_draws": min_valid,
+            "valid_resamples": nv,
+        }
 
     median_comp_diffs: dict[str, Any] = {}
     for cname in comp_names:
@@ -623,14 +731,23 @@ def lineage_cluster_bootstrap(
             col = mat[:, b]
             finite = col[~np.isnan(col)]
             med_vals.append(float(np.median(finite)) if finite.size else None)
-        lo, hi, nv = _interval_from_valid(med_vals)
-        median_comp_diffs[cname] = {"median_ba_diff_ci_lo": lo, "median_ba_diff_ci_hi": hi, "valid_resamples": nv}
+        lo, hi, nv = _interval_from_valid(med_vals, total_draws=n_resamples)
+        median_comp_diffs[cname] = {
+            "median_ba_diff_ci_lo": lo,
+            "median_ba_diff_ci_hi": hi,
+            "valid_draw_count": nv,
+            "total_draws": n_resamples,
+            "min_valid_draws": min_valid,
+            "valid_resamples": nv,
+        }
 
     return {
         "cluster_unit": "lineage",
         "n_clusters": n_groups,
         "n_endpoints": len(endpoints),
         "resamples": n_resamples,
+        "total_draws": n_resamples,
+        "min_valid_draws": min_valid,
         "seed_sha256_prefix": hashlib.sha256(seed_key.encode("utf-8")).hexdigest()[:16],
         "per_endpoint": per_endpoint_ci,
         "median_metrics": median_metrics,
@@ -641,14 +758,22 @@ def lineage_cluster_bootstrap(
 # ------------------------------------------------------------------ endpoint & cohort scoring
 
 
-def _score_projected_endpoint(ep: ProjectedEndpoint, min_class: int = MIN_CLASS) -> dict[str, Any]:
+def _score_projected_subset(
+    dataset: str,
+    support_tier: str,
+    unsupported_reason: str,
+    truth: list[bool] | tuple[bool, ...],
+    calls: list[str] | tuple[str, ...],
+    comparator_calls: dict[str, tuple[str, ...]] | None,
+    min_class: int,
+) -> dict[str, Any]:
     tp = fp = tn = fn = 0
     no_call_r = no_call_s = 0
     i_r = i_s = 0
     failure_r = failure_s = 0
     unsupported_r = unsupported_s = 0
 
-    for y, c in zip(ep.truth, ep.calls):
+    for y, c in zip(truth, calls):
         if c == "R":
             tp += int(y)
             fp += int(not y)
@@ -668,7 +793,7 @@ def _score_projected_endpoint(ep: ProjectedEndpoint, min_class: int = MIN_CLASS)
             unsupported_r += int(y)
             unsupported_s += int(not y)
         else:
-            raise BenchError(f"{ep.dataset}: invalid projected call {c!r}")
+            raise BenchError(f"{dataset}: invalid projected call {c!r}")
 
     total_r = tp + fn + no_call_r + i_r + failure_r + unsupported_r
     total_s = tn + fp + no_call_s + i_s + failure_s + unsupported_s
@@ -678,12 +803,12 @@ def _score_projected_endpoint(ep: ProjectedEndpoint, min_class: int = MIN_CLASS)
     called_n = called_r + called_s
 
     eligible = (
-        ep.support_tier != TIER_UNSUPPORTED
+        support_tier != TIER_UNSUPPORTED
         and called_r >= min_class
         and called_s >= min_class
     )
-    if ep.support_tier == TIER_UNSUPPORTED:
-        ineligible_reason: str | None = f"unsupported:{ep.unsupported_reason}"
+    if support_tier == TIER_UNSUPPORTED:
+        ineligible_reason: str | None = f"unsupported:{unsupported_reason}"
     elif not eligible:
         ineligible_reason = f"below_min_class_{min_class}"
     else:
@@ -691,12 +816,12 @@ def _score_projected_endpoint(ep: ProjectedEndpoint, min_class: int = MIN_CLASS)
 
     # Pairwise common-support comparisons on identical called isolates
     pairwise: dict[str, Any] = {}
-    if ep.support_tier != TIER_UNSUPPORTED and ep.comparator_calls:
-        for cname, ccalls in sorted(ep.comparator_calls.items()):
+    if support_tier != TIER_UNSUPPORTED and comparator_calls:
+        for cname, ccalls in sorted(comparator_calls.items()):
             p_t_tp = p_t_fp = p_t_tn = p_t_fn = 0
             p_l_tp = p_l_fp = p_l_tn = p_l_fn = 0
             tool_only = learner_only = both_right = both_wrong = 0
-            for y, tc, lc in zip(ep.truth, ep.calls, ccalls):
+            for y, tc, lc in zip(truth, calls, ccalls):
                 if tc not in ("R", "S") or lc not in ("R", "S"):
                     continue
                 t_r = tc == "R"
@@ -757,14 +882,8 @@ def _score_projected_endpoint(ep: ProjectedEndpoint, min_class: int = MIN_CLASS)
             }
 
     return {
-        "dataset": ep.dataset,
-        "species_slug": ep.species_slug,
-        "canonical_drug": ep.canonical_drug,
-        "support_tier": ep.support_tier,
-        "unsupported_reason": ep.unsupported_reason,
         "eligible_common_support": eligible,
         "ineligible_reason": ineligible_reason,
-        "fold_file_sha256": ep.fold_file_sha256,
         "counts": {
             "total_n": total_n,
             "total_r": total_r,
@@ -803,6 +922,74 @@ def _score_projected_endpoint(ep: ProjectedEndpoint, min_class: int = MIN_CLASS)
             no_call_s + failure_s + i_s + unsupported_s,
         ),
         "pairwise_common_support": pairwise,
+    }
+
+
+def _score_projected_endpoint(ep: ProjectedEndpoint, min_class: int = MIN_CLASS) -> dict[str, Any]:
+    primary_reading = _score_projected_subset(
+        ep.dataset,
+        ep.support_tier,
+        ep.unsupported_reason,
+        ep.truth,
+        ep.calls,
+        ep.comparator_calls,
+        min_class,
+    )
+    m_readings: dict[str, Any] = {
+        "all_scored": {
+            "reading_kind": "r_or_s_wins_all_scored",
+            **primary_reading,
+        }
+    }
+    if ep.in_m:
+        i_set = set(ep.i_record_genome_ids)
+        keep_idx = [idx for idx, gid in enumerate(ep.genome_ids) if gid not in i_set]
+        drop_idx = [idx for idx, gid in enumerate(ep.genome_ids) if gid in i_set]
+        dropped_r = sum(1 for idx in drop_idx if ep.truth[idx])
+        dropped_s = sum(1 for idx in drop_idx if not ep.truth[idx])
+        kept_truth = [ep.truth[idx] for idx in keep_idx]
+        kept_calls = [ep.calls[idx] for idx in keep_idx]
+        kept_comp: dict[str, tuple[str, ...]] | None = None
+        if ep.comparator_calls is not None:
+            kept_comp = {
+                cname: tuple(ccalls[idx] for idx in keep_idx)
+                for cname, ccalls in ep.comparator_calls.items()
+            }
+        second_reading = _score_projected_subset(
+            ep.dataset,
+            ep.support_tier,
+            ep.unsupported_reason,
+            kept_truth,
+            kept_calls,
+            kept_comp,
+            min_class,
+        )
+        m_readings["without_i_records"] = {
+            "reading_kind": "without_i_records_no_refit",
+            "dropped_r": dropped_r,
+            "dropped_s": dropped_s,
+            "dropped_n": dropped_r + dropped_s,
+            "small_list_flag": (0 < dropped_r < 5) or (0 < dropped_s < 5),
+            **second_reading,
+        }
+
+    return {
+        "dataset": ep.dataset,
+        "species_slug": ep.species_slug,
+        "canonical_drug": ep.canonical_drug,
+        "support_tier": ep.support_tier,
+        "unsupported_reason": ep.unsupported_reason,
+        "in_m": bool(ep.in_m),
+        "eligible_common_support": primary_reading["eligible_common_support"],
+        "ineligible_reason": primary_reading["ineligible_reason"],
+        "fold_file_sha256": ep.fold_file_sha256,
+        "counts": primary_reading["counts"],
+        "coverage": primary_reading["coverage"],
+        "metrics": primary_reading["metrics"],
+        "bounds_no_call_failure": primary_reading["bounds_no_call_failure"],
+        "bounds_all_uncalled": primary_reading["bounds_all_uncalled"],
+        "pairwise_common_support": primary_reading["pairwise_common_support"],
+        "m_readings": m_readings,
     }
 
 
@@ -931,14 +1118,15 @@ def score_pretrained_cohort(
     require(len(readings) == 1, f"cannot mix readings in one result: {sorted(readings)}")
     reading = next(iter(readings))
 
-    # Validate time provenance
+    # Validate time provenance strictly from adapter manifest pins (never caller overrides!)
+    reject_caller_pin_date_overrides(time_provenance)
     prov = validate_time_provenance(
         split_scheme=split_scheme,
         declared_label=time_provenance["label"],
         fold_cutoff_date=time_provenance.get("fold_cutoff_date"),
-        software_release_date=time_provenance.get("software_release_date", adapter.manifest["software_pin"].get("release_date")),
-        database_release_date=time_provenance.get("database_release_date", (adapter.manifest["database_pin"] or {}).get("release_date")),
-        weights_release_date=time_provenance.get("weights_release_date"),
+        software_release_date=adapter.manifest["software_pin"].get("release_date"),
+        database_release_date=(adapter.manifest["database_pin"] or {}).get("release_date"),
+        weights_release_date=(adapter.manifest.get("weights_pin") or {}).get("release_date"),
         training_labels_max_date=time_provenance.get("training_labels_max_date"),
         mode=adapter.mode,
         is_bvbrc_insertion_time_split=bool(time_provenance.get("is_bvbrc_insertion_time_split", False)),
@@ -1025,6 +1213,73 @@ def score_pretrained_cohort(
     return doc
 
 
+def _aggregate_trainable_folds(
+    folds: list[dict[str, Any]],
+    tier: str,
+    unavail: str | None,
+    min_class: int,
+) -> dict[str, Any]:
+    tp = sum(int(f["tp"]) for f in folds)
+    fp = sum(int(f["fp"]) for f in folds)
+    tn = sum(int(f["tn"]) for f in folds)
+    fn = sum(int(f["fn"]) for f in folds)
+    nc_r = sum(int(f["no_call_r"]) for f in folds)
+    nc_s = sum(int(f["no_call_s"]) for f in folds)
+    i_r = sum(int(f.get("i_r", 0)) for f in folds)
+    i_s = sum(int(f.get("i_s", 0)) for f in folds)
+    fail_r = sum(int(f["failure_r"]) for f in folds)
+    fail_s = sum(int(f["failure_s"]) for f in folds)
+    loss_vals = [f["loss_sum"] for f in folds if "loss_sum" in f and f["loss_sum"] is not None]
+    loss_sum = float(math.fsum(loss_vals)) if (loss_vals and len(loss_vals) == len(folds)) else None
+
+    called_r = tp + fn
+    called_s = tn + fp
+    called_n = called_r + called_s
+    total_r = called_r + nc_r + i_r + fail_r
+    total_s = called_s + nc_s + i_s + fail_s
+    total_n = total_r + total_s
+
+    eligible = unavail is None and tier != TIER_UNSUPPORTED and called_r >= min_class and called_s >= min_class
+    inelig_reason = (
+        f"unavailable:{unavail}"
+        if unavail is not None
+        else (f"below_min_class_{min_class}" if not eligible else None)
+    )
+    return {
+        "eligible_common_support": eligible,
+        "ineligible_reason": inelig_reason,
+        "counts": {
+            "total_n": total_n,
+            "total_r": total_r,
+            "total_s": total_s,
+            "called_n": called_n,
+            "called_r": called_r,
+            "called_s": called_s,
+            "tp": tp,
+            "fp": fp,
+            "tn": tn,
+            "fn": fn,
+            "no_call_r": nc_r,
+            "no_call_s": nc_s,
+            "i_r": i_r,
+            "i_s": i_s,
+            "failure_r": fail_r,
+            "failure_s": fail_s,
+            "unsupported_r": 0,
+            "unsupported_s": 0,
+        },
+        "coverage": {
+            "all": _r12(called_n / total_n) if total_n > 0 else None,
+            "resistant": _r12(called_r / total_r) if total_r > 0 else None,
+            "susceptible": _r12(called_s / total_s) if total_s > 0 else None,
+        },
+        "metrics": compute_binary_metrics(tp, fp, tn, fn, loss_sum=loss_sum),
+        "bounds_no_call_failure": bounds_under_uncalled(tp, fp, tn, fn, nc_r + fail_r, nc_s + fail_s),
+        "bounds_all_uncalled": bounds_under_uncalled(tp, fp, tn, fn, nc_r + fail_r + i_r, nc_s + fail_s + i_s),
+        "pairwise_common_support": {},
+    }
+
+
 def score_trainable_cohort(
     adapter: AdapterSpec,
     dataset_runs: list[dict[str, Any]],
@@ -1043,13 +1298,15 @@ def score_trainable_cohort(
     require(len(roles) == 1, f"cannot mix selection_roles: {sorted(roles)}")
     selection_role = next(iter(roles))
 
+    # Release dates strictly from adapter manifest pins (never caller overrides!)
+    reject_caller_pin_date_overrides(time_provenance)
     prov = validate_time_provenance(
         split_scheme=split_scheme,
         declared_label=time_provenance["label"],
         fold_cutoff_date=time_provenance.get("fold_cutoff_date"),
-        software_release_date=time_provenance.get("software_release_date", adapter.manifest["software_pin"].get("release_date")),
-        database_release_date=time_provenance.get("database_release_date"),
-        weights_release_date=time_provenance.get("weights_release_date"),
+        software_release_date=adapter.manifest["software_pin"].get("release_date"),
+        database_release_date=(adapter.manifest["database_pin"] or {}).get("release_date"),
+        weights_release_date=(adapter.manifest.get("weights_pin") or {}).get("release_date"),
         training_labels_max_date=time_provenance.get("training_labels_max_date"),
         mode=adapter.mode,
         is_bvbrc_insertion_time_split=bool(time_provenance.get("is_bvbrc_insertion_time_split", False)),
@@ -1058,34 +1315,34 @@ def score_trainable_cohort(
     ep_rows: list[dict[str, Any]] = []
     for run in sorted_runs:
         folds = run.get("folds") or []
-        tp = sum(int(f["tp"]) for f in folds)
-        fp = sum(int(f["fp"]) for f in folds)
-        tn = sum(int(f["tn"]) for f in folds)
-        fn = sum(int(f["fn"]) for f in folds)
-        nc_r = sum(int(f["no_call_r"]) for f in folds)
-        nc_s = sum(int(f["no_call_s"]) for f in folds)
-        i_r = sum(int(f.get("i_r", 0)) for f in folds)
-        i_s = sum(int(f.get("i_s", 0)) for f in folds)
-        fail_r = sum(int(f["failure_r"]) for f in folds)
-        fail_s = sum(int(f["failure_s"]) for f in folds)
-        loss_vals = [f["loss_sum"] for f in folds if "loss_sum" in f and f["loss_sum"] is not None]
-        loss_sum = float(math.fsum(loss_vals)) if (loss_vals and len(loss_vals) == len(folds)) else None
-
-        called_r = tp + fn
-        called_s = tn + fp
-        called_n = called_r + called_s
-        total_r = called_r + nc_r + i_r + fail_r
-        total_s = called_s + nc_s + i_s + fail_s
-        total_n = total_r + total_s
-
         tier = run["support_tier"]
         unavail = run.get("unavailable_reason")
-        eligible = unavail is None and tier != TIER_UNSUPPORTED and called_r >= min_class and called_s >= min_class
-        inelig_reason = (
-            f"unavailable:{unavail}"
-            if unavail is not None
-            else (f"below_min_class_{min_class}" if not eligible else None)
-        )
+        primary_agg = _aggregate_trainable_folds(folds, tier, unavail, min_class)
+        in_m = bool(run.get("in_m", False))
+        m_readings: dict[str, Any] = {
+            "all_scored": {
+                "reading_kind": "r_or_s_wins_all_scored",
+                **primary_agg,
+            }
+        }
+        if in_m:
+            no_i_folds = run.get("folds_without_i_records")
+            require(
+                no_i_folds is not None,
+                f"{run['dataset']}: marked M trainable run missing folds_without_i_records",
+            )
+            second_agg = _aggregate_trainable_folds(no_i_folds, tier, unavail, min_class)
+            drops = run.get("m_dropped_counts") or {"dropped_r": 0, "dropped_s": 0, "dropped_n": 0}
+            dr = int(drops.get("dropped_r", 0))
+            ds = int(drops.get("dropped_s", 0))
+            m_readings["without_i_records"] = {
+                "reading_kind": "without_i_records_no_refit",
+                "dropped_r": dr,
+                "dropped_s": ds,
+                "dropped_n": dr + ds,
+                "small_list_flag": (0 < dr < 5) or (0 < ds < 5),
+                **second_agg,
+            }
 
         ep_rows.append({
             "dataset": run["dataset"],
@@ -1093,42 +1350,21 @@ def score_trainable_cohort(
             "canonical_drug": run["canonical_drug"],
             "support_tier": tier,
             "unsupported_reason": run.get("unsupported_reason", "-"),
-            "eligible_common_support": eligible,
-            "ineligible_reason": inelig_reason,
+            "in_m": in_m,
+            "eligible_common_support": primary_agg["eligible_common_support"],
+            "ineligible_reason": primary_agg["ineligible_reason"],
             "input_fingerprint": run.get("input_fingerprint"),
             "matrix_sha256": run.get("matrix_sha256"),
             "plan_sha256": run.get("plan_sha256"),
             "fold_file_sha256": run.get("fold_file_sha256"),
             "folds": folds,
-            "counts": {
-                "total_n": total_n,
-                "total_r": total_r,
-                "total_s": total_s,
-                "called_n": called_n,
-                "called_r": called_r,
-                "called_s": called_s,
-                "tp": tp,
-                "fp": fp,
-                "tn": tn,
-                "fn": fn,
-                "no_call_r": nc_r,
-                "no_call_s": nc_s,
-                "i_r": i_r,
-                "i_s": i_s,
-                "failure_r": fail_r,
-                "failure_s": fail_s,
-                "unsupported_r": 0,
-                "unsupported_s": 0,
-            },
-            "coverage": {
-                "all": _r12(called_n / total_n) if total_n > 0 else None,
-                "resistant": _r12(called_r / total_r) if total_r > 0 else None,
-                "susceptible": _r12(called_s / total_s) if total_s > 0 else None,
-            },
-            "metrics": compute_binary_metrics(tp, fp, tn, fn, loss_sum=loss_sum),
-            "bounds_no_call_failure": bounds_under_uncalled(tp, fp, tn, fn, nc_r + fail_r, nc_s + fail_s),
-            "bounds_all_uncalled": bounds_under_uncalled(tp, fp, tn, fn, nc_r + fail_r + i_r, nc_s + fail_s + i_s),
-            "pairwise_common_support": {},
+            "counts": primary_agg["counts"],
+            "coverage": primary_agg["coverage"],
+            "metrics": primary_agg["metrics"],
+            "bounds_no_call_failure": primary_agg["bounds_no_call_failure"],
+            "bounds_all_uncalled": primary_agg["bounds_all_uncalled"],
+            "pairwise_common_support": primary_agg["pairwise_common_support"],
+            "m_readings": m_readings,
         })
 
     tot_rows = sum(r["counts"]["total_n"] for r in ep_rows)
@@ -1192,7 +1428,124 @@ def score_trainable_cohort(
     return doc
 
 
-# ------------------------------------------------------------------ zero-ID hygiene (scan.py rules)
+# ------------------------------------------------------------------ zero-ID hygiene (all ID shapes + scan.py)
+
+
+def _strip_file_endings(token: str):
+    """Yield token, trailing-dot-stripped token, and stems with letter file endings removed."""
+    yield token
+    cur = token.rstrip(".")
+    if cur and cur != token:
+        yield cur
+    while "." in cur:
+        stem, ext = cur.rsplit(".", 1)
+        if not stem or not ext or not any(ch.isalpha() for ch in ext):
+            break
+        cur = stem
+        yield cur
+
+
+def _compile_extra_id_pattern(ids: set[str]) -> re.Pattern[str] | None:
+    extra = [gid for gid in ids if gid and not LITERAL_ID_TOKEN.fullmatch(gid)]
+    if not extra:
+        return None
+    return re.compile(
+        r"(?<![A-Za-z0-9.])(?:"
+        + "|".join(re.escape(gid) for gid in sorted(extra, key=len, reverse=True))
+        + r")(?![A-Za-z0-9])"
+    )
+
+
+def find_known_id_spans(text: str, known_ids: set[str]) -> list[tuple[int, int]]:
+    """Return sorted non-overlapping (start, end) spans of every known ID in `text`, regardless of shape."""
+    ids = {gid for gid in known_ids if isinstance(gid, str) and gid}
+    if not ids:
+        return []
+    max_parts = max((len(ID_SEGMENT_RE.findall(gid)) or 1 for gid in ids), default=1)
+    extra_pattern = _compile_extra_id_pattern(ids)
+    matched: set[tuple[int, int]] = set()
+
+    for m in LITERAL_ID_TOKEN.finditer(text):
+        tok = m.group(0)
+        matched_whole = False
+        for cand in _strip_file_endings(tok):
+            if cand in ids:
+                matched.add((m.start(), m.start() + len(cand)))
+                matched_whole = True
+                break
+        if matched_whole:
+            continue
+        if "_" in tok or "-" in tok:
+            segs = [(s.start(), s.end()) for s in ID_SEGMENT_RE.finditer(tok)]
+            i = 0
+            while i < len(segs):
+                found = False
+                max_j = min(len(segs), i + max_parts)
+                for j in range(max_j, i, -1):
+                    seg_start = segs[i][0]
+                    seg_end = segs[j - 1][1]
+                    sub = tok[seg_start:seg_end]
+                    for cand in _strip_file_endings(sub):
+                        if cand in ids:
+                            matched.add((m.start() + seg_start, m.start() + seg_start + len(cand)))
+                            i = j
+                            found = True
+                            break
+                    if found:
+                        break
+                if not found:
+                    i += 1
+
+    for m in GENOME_ID_TOKEN.finditer(text):
+        if m.group(0) in ids:
+            matched.add((m.start(), m.end()))
+
+    if extra_pattern is not None:
+        for m in extra_pattern.finditer(text):
+            matched.add((m.start(), m.end()))
+
+    # Merge/remove overlapping spans (keep longest first)
+    ordered = sorted(matched, key=lambda sp: (sp[0], -(sp[1] - sp[0])))
+    clean: list[tuple[int, int]] = []
+    last_end = -1
+    for start, end in ordered:
+        if start >= last_end:
+            clean.append((start, end))
+            last_end = end
+    return clean
+
+
+def count_known_id_hits(text: str, known_ids: set[str]) -> int:
+    """Count occurrences of any known genome ID in `text`, matching all ID shapes."""
+    return len(find_known_id_spans(text, known_ids))
+
+
+def scan_text_zero_id(
+    raw_text: str,
+    *,
+    known_genome_ids: set[str] | None = None,
+    species_json_paths: list[Path | str] | None = None,
+    label: str = "file",
+) -> dict[str, int]:
+    """Scan arbitrary text written by a unit for banned patterns and every known genome ID."""
+    for pat_label, pat in BANNED_PATTERNS:
+        hits = len(pat.findall(raw_text))
+        require(hits == 0, f"{label} hygiene violation: {hits} hit(s) matching banned pattern {pat_label}")
+
+    scan = _load_scan()
+    ids: set[str] = set(known_genome_ids or ())
+    for sp_path in species_json_paths or ():
+        ids |= scan.ids_of(str(sp_path))
+
+    genome_hits = 0
+    if ids:
+        # Match every known ID token regardless of shape (plus scan.py dot-token rule)
+        genome_hits = count_known_id_hits(raw_text, ids)
+        scan_hits = sum(1 for m in scan.TOKEN.finditer(raw_text) if m.group(0) in ids)
+        genome_hits = max(genome_hits, scan_hits)
+        require(genome_hits == 0, f"zero-ID scan violation: {genome_hits} genome id hit(s) in {label}")
+
+    return {"genome_id_hits": genome_hits, "banned_pattern_hits": 0}
 
 
 def _walk_keys(obj: Any, path: str = "$") -> list[str]:
@@ -1214,11 +1567,12 @@ def check_zero_id_hygiene(
     known_genome_ids: set[str] | None = None,
     species_json_paths: list[Path | str] | None = None,
 ) -> dict[str, int]:
-    """Validate `grm-bench-result-v1` schema keys and zero-ID hygiene using scripts/c7-outside/scan.py.
+    """Validate `grm-bench-result-v1` schema keys and universal zero-ID hygiene.
 
-    Refuses any genome ID hit, banned sequence/accession shape, unlisted top-level
-    key, or forbidden nested key (e.g., genome_id, predictions, scores, wall_s, peak_rss_kb).
-    Never prints matched genome IDs.
+    Refuses any known genome ID hit regardless of token shape (letters, hyphens,
+    underscores, numeric, or digits.digits), any banned sequence/accession shape,
+    any unlisted top-level key, or any forbidden nested key. Never prints matched
+    genome IDs.
     """
     if isinstance(doc_or_path, (Path, str)):
         p = Path(doc_or_path)
@@ -1238,21 +1592,17 @@ def check_zero_id_hygiene(
     forbidden = _walk_keys(doc)
     require(not forbidden, f"result holds forbidden zero-ID/timing keys: {forbidden[:10]}")
 
-    for label, pat in BANNED_PATTERNS:
-        hits = len(pat.findall(raw_text))
-        require(hits == 0, f"result hygiene violation: {hits} hit(s) matching banned pattern {label}")
-
-    scan = _load_scan()
-    ids: set[str] = set(known_genome_ids or ())
-    for sp_path in species_json_paths or ():
-        ids |= scan.ids_of(str(sp_path))
-
-    genome_hits = 0
-    if ids:
-        genome_hits = sum(1 for m in scan.TOKEN.finditer(raw_text) if m.group(0) in ids)
-        require(genome_hits == 0, f"zero-ID scan violation: {genome_hits} genome id hit(s) in result")
-
-    return {"genome_id_hits": genome_hits, "banned_pattern_hits": 0, "forbidden_key_hits": 0}
+    counts = scan_text_zero_id(
+        raw_text,
+        known_genome_ids=known_genome_ids,
+        species_json_paths=species_json_paths,
+        label="result",
+    )
+    return {
+        "genome_id_hits": counts["genome_id_hits"],
+        "banned_pattern_hits": counts["banned_pattern_hits"],
+        "forbidden_key_hits": 0,
+    }
 
 
 def write_result_atomic(path: Path | str, doc: dict[str, Any], *, known_genome_ids: set[str] | None = None) -> str:

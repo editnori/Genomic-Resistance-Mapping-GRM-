@@ -5,6 +5,7 @@
     "name": "card-data",
     "release_date": "2024-09-01",
     "required_offline": true,
+    "sha256": null,
     "version": "3.3.0"
   },
   "display_name": "CARD RGI",
