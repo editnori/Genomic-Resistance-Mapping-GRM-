@@ -304,15 +304,15 @@ fn parse_spill_dir_pid(name: &str) -> Option<u32> {
 /// Removes stale `grm-kcount-<old_pid>-<nonce>` spill folders in `parent`
 /// owned by `my_uid` whose `<old_pid>` is no longer alive, leaving any live
 /// process's or other user's spill folders untouched.
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn cleanup_stale_spill_dirs_for_uid(parent: &Path, my_uid: u32) -> usize {
     cleanup_stale_spill_dirs_in_proc(parent, my_uid, Path::new("/proc"), &HashSet::new())
 }
 
 /// Removes stale `grm-kcount-<old_pid>-<nonce>` spill folders in `parent`
-/// owned by the current user whose `<old_pid>` is no longer alive, leaving any
-/// live process's or other user's spill folders untouched.
-pub fn cleanup_stale_spill_dirs(parent: &Path) -> usize {
+/// owned by the current user whose `<old_pid>` is no longer alive.
+#[cfg(test)]
+pub(crate) fn cleanup_stale_spill_dirs(parent: &Path) -> usize {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = parent;
@@ -1627,10 +1627,6 @@ pub fn finalize_u32_count(raw: u64, allow_saturation: bool) -> Result<(u32, bool
     }
 }
 
-/// Hard upper limit on `--sketch-size` (`0..=100_000`) to prevent unbounded
-/// sketch vector allocation and multi-gigabyte summary JSON payloads.
-pub const MAX_SKETCH_SIZE: usize = 100_000;
-
 /// Maximum simultaneous run readers merged in a single Stage 3 external-sort
 /// pass; buckets with more runs are compacted in multi-pass bounded merges.
 const MAX_STAGE3_MERGE_FANIN: usize = 32;
@@ -1643,9 +1639,23 @@ const COUNT_MODE_ALL_ONE: u8 = 0;
 const COUNT_MODE_TIERED: u8 = 1;
 const COUNT_MODE_U16_ESC: u8 = 2;
 
+/// Exact 6 spill filenames written by `create_anonymous_spill_file`.
+/// Because `create_anonymous_spill_file` unlinks each file immediately after
+/// `create_new` before any byte is written, only 0-byte files with one of
+/// these exact names can be genuine `SIGKILL` leftovers.
+#[cfg(target_os = "linux")]
+const KNOWN_SPILL_FILE_NAMES: [&str; 6] = [
+    "stage1.tmp",
+    "stage2_shards.tmp",
+    "stage2_subruns.tmp",
+    "stage3_counts.tmp",
+    "stage3_merge.tmp",
+    "stage3_runs.tmp",
+];
+
 #[cfg(target_os = "linux")]
 fn is_known_spill_file_name(name: &str) -> bool {
-    name.ends_with(".tmp") && name.len() > 4 && !name.starts_with('.')
+    KNOWN_SPILL_FILE_NAMES.contains(&name)
 }
 
 #[cfg(target_os = "linux")]
@@ -1724,10 +1734,12 @@ fn collect_protected_spill_ids(
 /// `symlink_metadata` before deleting anything: if the directory or any child
 /// matches a protected `(dev, ino)` from the current run's inputs or outputs,
 /// or if any child is a subdirectory, symlink, non-regular file, hard-linked
-/// file (`nlink != 1`), owned by another UID, or lacks the `.tmp` spill
-/// extension, this fails closed and leaves the entire directory untouched.
-/// Phase 2 unlinks only the verified `(dev, ino)` regular files and removes
-/// the empty directory via non-recursive `remove_dir`.
+/// file (`nlink != 1`), non-empty (`len != 0`), owned by another UID, or not
+/// one of the exact 6 spill names in [`KNOWN_SPILL_FILE_NAMES`], this fails
+/// closed and leaves the entire directory untouched.
+/// Phase 2 re-verifies file type, UID, `nlink == 1`, `len == 0`, and exact
+/// `(dev, ino)` identity before unlinking each file, then removes the empty
+/// directory via non-recursive `remove_dir`.
 #[cfg(target_os = "linux")]
 fn remove_stale_spill_dir_safe(
     dir: &Path,
@@ -1766,17 +1778,22 @@ fn remove_stale_spill_dir_safe(
         if !cm.file_type().is_file()
             || cm.uid() != my_uid
             || cm.nlink() != 1
+            || cm.len() != 0
             || protected_ids.contains(&child_id)
         {
             return false;
         }
         verified_files.push((child_path, child_id));
     }
+    #[cfg(test)]
+    run_stale_spill_between_passes_hook(dir);
     for (child_path, expected_id) in verified_files {
         match fs::symlink_metadata(&child_path) {
             Ok(cm)
                 if cm.file_type().is_file()
                     && cm.uid() == my_uid
+                    && cm.nlink() == 1
+                    && cm.len() == 0
                     && (cm.dev(), cm.ino()) == expected_id =>
             {
                 if let Err(e) = fs::remove_file(&child_path)
@@ -2523,28 +2540,46 @@ fn record_counted_kmer<K: KmerKey>(
 // Stage 3: Streaming verified .grk and .ktab writers (O(1) bucket RAM)
 // ---------------------------------------------------------------------------
 
-/// Creates a fresh `.part` temporary opened read-write with `O_NOFOLLOW`,
-/// matching `confine::create_part` while letting the writer stream-hash the
-/// already-open descriptor without reopening by path.
-fn create_rw_part(part: &Path) -> Result<File> {
-    if confine::regular_or_absent(part)? {
-        fs::remove_file(part).with_context(|| format!("remove {}", part.display()))?;
+static PART_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Creates a fresh per-run staging file next to `target` opened read-write with
+/// `O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600` on Unix), retrying on
+/// `AlreadyExists` and never deleting an existing file.
+fn create_unique_rw_part(target: &Path) -> Result<(PathBuf, File)> {
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for _ in 0..4096 {
+        let seq = PART_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let part = confine::suffixed(target, &format!(".part.{pid}.{nanos}.{seq}"));
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&part)
+        {
+            Ok(file) => return Ok((part, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e).with_context(|| format!("create {}", part.display())),
+        }
     }
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(part)
-        .with_context(|| format!("create {}", part.display()))
+    bail!(
+        "could not allocate unique staging file for {}",
+        target.display()
+    )
 }
 
-/// RAII cleanup guard for a `<target>.part` temporary file.
+/// RAII cleanup guard for a unique per-run `<target>.part.<pid>.<nanos>.<seq>`
+/// staging file.
 ///
-/// Captures the `(dev, ino)` identity of the freshly created regular `.part`
-/// file and removes it on drop unless disarmed after a successful atomic
-/// rename. On drop, re-checks `symlink_metadata` so a symlink or a live
-/// `.part` file replaced concurrently by another process is never unlinked.
+/// Captures the `(dev, ino)` identity of the freshly created regular staging
+/// file and removes only that file on drop unless disarmed after a successful
+/// atomic rename. On drop, re-checks `symlink_metadata` so a symlink or a file
+/// replaced concurrently at that path is never unlinked.
 struct PartFileGuard {
     part: PathBuf,
     dev_ino: (u64, u64),
@@ -2552,17 +2587,26 @@ struct PartFileGuard {
 }
 
 impl PartFileGuard {
-    fn create_rw(part: PathBuf) -> Result<(File, Self)> {
-        let file = create_rw_part(&part)?;
-        let meta = file
-            .metadata()
-            .with_context(|| format!("inspect {}", part.display()))?;
+    fn create_rw(target: &Path) -> Result<(File, Self)> {
+        let (part, file) = create_unique_rw_part(target)?;
+        let meta = match file.metadata() {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = fs::remove_file(&part);
+                return Err(e).with_context(|| format!("inspect {}", part.display()));
+            }
+        };
         let guard = Self {
             part,
             dev_ino: (meta.dev(), meta.ino()),
             armed: true,
         };
         Ok((file, guard))
+    }
+
+    #[cfg(test)]
+    fn path(&self) -> &Path {
+        &self.part
     }
 
     fn finish_into(mut self, target: &Path) -> Result<()> {
@@ -2640,8 +2684,7 @@ impl StreamingGrkWriter {
             fs::create_dir_all(parent)?;
         }
         confine::regular_or_absent(path)?;
-        let part = confine::suffixed(path, ".part");
-        let (file, part_guard) = PartFileGuard::create_rw(part)?;
+        let (file, part_guard) = PartFileGuard::create_rw(path)?;
         let mut writer = BufWriter::with_capacity(128 * 1024, file);
         let table_len = ((BUCKETS + 1) as u64)
             .checked_mul(8)
@@ -2780,8 +2823,7 @@ impl StreamingKtabWriter {
             fs::create_dir_all(parent)?;
         }
         confine::regular_or_absent(path)?;
-        let part = confine::suffixed(path, ".part");
-        let (file, part_guard) = PartFileGuard::create_rw(part)?;
+        let (file, part_guard) = PartFileGuard::create_rw(path)?;
         let mut writer = BufWriter::with_capacity(128 * 1024, file);
         let table_len = ((BUCKETS + 1) as u64)
             .checked_mul(16)
@@ -2992,8 +3034,9 @@ fn est_stage3_superbucket_mem_bytes<K: KmerKey>(sb_entries: u64) -> u64 {
 }
 
 /// Computes Stage 3 sort-task concurrency as
-/// `min(effective_workers, n_non_empty_buckets, 4)` (1 when `max_workers <= 1`,
-/// `n_non_empty_buckets <= 1`, or `total_entries < 4096`), where
+/// `min(effective_workers, buckets_to_sort, 4)` (1 when `max_workers <= 1`,
+/// `buckets_to_sort <= 1`, or `total_entries < 4096`), where
+/// `buckets_to_sort` is the number of buckets with 2 keys or more and
 /// `4 = BUCKETS_PER_SUPER` is the number of output buckets per super-bucket.
 ///
 /// Because `effective_workers` returns `1` for `--max-memory-mb <= 96`,
@@ -3003,15 +3046,11 @@ fn est_stage3_superbucket_mem_bytes<K: KmerKey>(sb_entries: u64) -> u64 {
 /// `97..=192 MiB`, and at most `min(RAYON_NUM_THREADS, 4)` workers for
 /// `>= 193 MiB`, without oversubscribing Rayon's worker budget.
 #[inline]
-fn stage3_sort_workers(
-    max_workers: usize,
-    n_non_empty_buckets: usize,
-    total_entries: usize,
-) -> usize {
-    if max_workers <= 1 || n_non_empty_buckets <= 1 || total_entries < 4096 {
+fn stage3_sort_workers(max_workers: usize, buckets_to_sort: usize, total_entries: usize) -> usize {
+    if max_workers <= 1 || buckets_to_sort <= 1 || total_entries < 4096 {
         return 1;
     }
-    max_workers.min(n_non_empty_buckets).min(BUCKETS_PER_SUPER)
+    max_workers.min(buckets_to_sort).min(BUCKETS_PER_SUPER)
 }
 
 fn sort_sub_buckets_with_cap<K: KmerKey, F>(
@@ -3053,9 +3092,9 @@ fn sort_sub_buckets_with_cap<K: KmerKey, F>(
 }
 
 fn sort_sub_buckets_bounded<K: KmerKey>(sub_buckets: &mut [Vec<(K, u32)>], max_workers: usize) {
-    let n_non_empty = sub_buckets.iter().filter(|v| v.len() > 1).count();
+    let buckets_to_sort = sub_buckets.iter().filter(|v| v.len() > 1).count();
     let total_entries: usize = sub_buckets.iter().map(Vec::len).sum();
-    let w = stage3_sort_workers(max_workers, n_non_empty, total_entries);
+    let w = stage3_sort_workers(max_workers, buckets_to_sort, total_entries);
     sort_sub_buckets_with_cap(sub_buckets, w, |entries| {
         entries.sort_unstable_by_key(|&(key, _)| key);
     });
@@ -3459,6 +3498,8 @@ impl StreamingBitWriter {
         while q >= 64 {
             self.write_u64(u64::MAX, 64, out);
             q -= 64;
+            #[cfg(test)]
+            record_stage3_peak_chunk_bytes(out.len());
             if out.len() >= STAGE3_STREAM_CHUNK_BYTES {
                 flush(out)?;
             }
@@ -3657,6 +3698,8 @@ fn encode_stage3_bucket_streaming<K: KmerKey>(
             Ok(())
         })?;
         bit_writer.write_u128(gap & rem_mask, best_r, key_chunk_buf);
+        #[cfg(test)]
+        record_stage3_peak_chunk_bytes(key_chunk_buf.len());
         if key_chunk_buf.len() >= STAGE3_STREAM_CHUNK_BYTES {
             out_state.write_key_chunk(key_chunk_buf)?;
             key_chunk_buf.clear();
@@ -3685,6 +3728,8 @@ fn encode_stage3_bucket_streaming<K: KmerKey>(
                     }
                 }
             }
+            #[cfg(test)]
+            record_stage3_peak_chunk_bytes(count_chunk_buf.len());
             if count_chunk_buf.len() >= STAGE3_STREAM_CHUNK_BYTES {
                 out_state.write_count_chunk(count_chunk_buf)?;
                 count_chunk_buf.clear();
@@ -3695,9 +3740,15 @@ fn encode_stage3_bucket_streaming<K: KmerKey>(
     drop(pass2_readers);
 
     bit_writer.finish(key_chunk_buf);
+    #[cfg(test)]
+    record_stage3_peak_chunk_bytes(key_chunk_buf.len());
     if !key_chunk_buf.is_empty() {
         out_state.write_key_chunk(key_chunk_buf)?;
         key_chunk_buf.clear();
+    }
+    #[cfg(test)]
+    if write_counts {
+        record_stage3_peak_chunk_bytes(count_chunk_buf.len());
     }
     if write_counts && !count_chunk_buf.is_empty() {
         out_state.write_count_chunk(count_chunk_buf)?;
@@ -3730,6 +3781,8 @@ fn flush_stage3_run_bufs<K: KmerKey>(
             continue;
         }
         if runs_writer.is_none() {
+            #[cfg(test)]
+            run_stage3_spill_fail_hook()?;
             let f = create_anonymous_spill_file(tmp_base, "stage3_runs")?;
             *runs_writer = Some(BufWriter::with_capacity(64 * 1024, f));
         }
@@ -3795,6 +3848,8 @@ fn process_stage3_superbucket_external<K: KmerKey>(
     stream_shard_superbucket::<K, _>(shard_file, chunks, k, sb, shard_read_buf, |rel, key, c| {
         run_bufs[rel].push((key, c));
         buffered_entries += 1;
+        #[cfg(test)]
+        record_stage3_peak_entries(buffered_entries);
         if buffered_entries >= chunk_entry_cap {
             flush_stage3_run_bufs(
                 &mut run_bufs,
@@ -4179,7 +4234,6 @@ fn write_profiles_indexed_streaming<K: KmerKey>(
         fs::create_dir_all(parent)?;
     }
     confine::regular_or_absent(prof_path)?;
-    let part = confine::suffixed(prof_path, ".part");
 
     let index = CompactKmerIndex::<K>::load_from_table(table_path, table_is_grk)?;
     let space64 = (k <= MAX_K_U64).then(|| KmerSpace64::new(k));
@@ -4187,7 +4241,7 @@ fn write_profiles_indexed_streaming<K: KmerKey>(
     let n_threads = effective_workers(max_memory_mb);
     let chunk_target_bytes = (budget_bytes / 16).clamp(512 * 1024, 4 * 1024 * 1024);
 
-    let (file, part_guard) = PartFileGuard::create_rw(part)?;
+    let (file, part_guard) = PartFileGuard::create_rw(prof_path)?;
     let mut writer = BufWriter::with_capacity(128 * 1024, file);
     writer.write_all(&[0u8; PROF_HEADER_LEN])?;
 
@@ -4332,11 +4386,6 @@ pub fn count_inputs(inputs: &[PathBuf], cfg: &CountConfig) -> Result<CountSummar
         );
     }
     ensure!(cfg.max_memory_mb >= 1, "max_memory_mb must be >= 1");
-    ensure!(
-        cfg.sketch_size <= MAX_SKETCH_SIZE,
-        "sketch_size ({}) exceeds maximum ({MAX_SKETCH_SIZE})",
-        cfg.sketch_size
-    );
     ensure!(
         cfg.partitions.is_power_of_two() && (16..=1024).contains(&cfg.partitions),
         "partitions must be a power of 2 in 16..=1024, got {}",
@@ -4794,6 +4843,12 @@ fn count_inputs_generic<K: SortableKmerKey>(
             }
         }
 
+        #[cfg(test)]
+        {
+            let loaded_entries: usize = sub_buckets.iter().map(Vec::len).sum();
+            record_stage3_peak_entries(loaded_entries);
+        }
+
         sort_sub_buckets_bounded(&mut sub_buckets, max_workers);
 
         for (r, entries) in sub_buckets.into_iter().enumerate() {
@@ -5032,14 +5087,116 @@ pub(crate) fn set_raw_count_add_hook(add: u64) -> RawCountAddHookGuard {
 }
 
 #[cfg(test)]
+type Stage3SpillFailHookFn = Box<dyn FnMut() -> Result<()>>;
+
+#[cfg(test)]
 std::thread_local! {
     static STAGE3_BUDGET_OVERRIDE_HOOK: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
     static STAGE3_FANIN_OVERRIDE_HOOK: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
     static STAGE3_EXTERNAL_SPILLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STAGE3_PEAK_ENTRIES_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STAGE3_PEAK_CHUNK_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STAGE3_SPILL_FAIL_HOOK: std::cell::RefCell<Option<Stage3SpillFailHookFn>> =
+        std::cell::RefCell::new(None);
+    #[cfg(target_os = "linux")]
+    static STALE_SPILL_BETWEEN_PASSES_HOOK: std::cell::RefCell<Option<IndexDecodeHookFn>> =
+        std::cell::RefCell::new(None);
     static BEFORE_PROFILE_REPLACE_HOOK: std::cell::RefCell<Option<IndexDecodeHookFn>> =
         std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn record_stage3_peak_entries(n: usize) {
+    STAGE3_PEAK_ENTRIES_HELD.with(|c| {
+        if n > c.get() {
+            c.set(n);
+        }
+    });
+}
+
+#[cfg(test)]
+fn take_stage3_peak_entries() -> usize {
+    STAGE3_PEAK_ENTRIES_HELD.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+fn record_stage3_peak_chunk_bytes(n: usize) {
+    STAGE3_PEAK_CHUNK_BYTES.with(|c| {
+        if n > c.get() {
+            c.set(n);
+        }
+    });
+}
+
+#[cfg(test)]
+fn take_stage3_peak_chunk_bytes() -> usize {
+    STAGE3_PEAK_CHUNK_BYTES.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+fn run_stage3_spill_fail_hook() -> Result<()> {
+    STAGE3_SPILL_FAIL_HOOK.with(|slot| {
+        if let Some(f) = slot.borrow_mut().as_mut() {
+            f()
+        } else {
+            Ok(())
+        }
+    })
+}
+
+#[cfg(test)]
+struct Stage3SpillFailHookGuard;
+
+#[cfg(test)]
+impl Drop for Stage3SpillFailHookGuard {
+    fn drop(&mut self) {
+        STAGE3_SPILL_FAIL_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn set_stage3_spill_fail_hook<F: FnMut() -> Result<()> + 'static>(
+    hook: F,
+) -> Stage3SpillFailHookGuard {
+    STAGE3_SPILL_FAIL_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    Stage3SpillFailHookGuard
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn run_stale_spill_between_passes_hook(dir: &Path) {
+    STALE_SPILL_BETWEEN_PASSES_HOOK.with(|slot| {
+        if let Some(f) = slot.borrow_mut().as_mut() {
+            f(dir);
+        }
+    });
+}
+
+#[cfg(all(test, target_os = "linux"))]
+struct StaleSpillBetweenPassesHookGuard;
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for StaleSpillBetweenPassesHookGuard {
+    fn drop(&mut self) {
+        STALE_SPILL_BETWEEN_PASSES_HOOK.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn set_stale_spill_between_passes_hook<F: FnMut(&Path) + 'static>(
+    hook: F,
+) -> StaleSpillBetweenPassesHookGuard {
+    STALE_SPILL_BETWEEN_PASSES_HOOK.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(hook));
+    });
+    StaleSpillBetweenPassesHookGuard
 }
 
 #[cfg(test)]
@@ -6421,73 +6578,120 @@ mod tests {
         }
     }
 
+    fn staging_part_files_in(dir: &Path) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|s| s.contains(".part"))
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
     #[test]
     fn part_file_guard_cleans_own_inode_on_error_and_preserves_replaced_live_file() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{MetadataExt, symlink};
+        use std::sync::Arc;
 
         // Synthetic / made-up files only; no real sequence data.
         let dir = tempfile::tempdir().unwrap();
 
-        // 1) Dropping an armed guard removes its own `.part` file.
-        let p1 = dir.path().join("drop_me.ktab.part");
+        // 1) Dropping an armed guard removes its own unique staging file,
+        // without touching a stale `.part` file or another concurrent staging file.
+        let p1_target = dir.path().join("drop_me.ktab");
+        let stale_part = confine::suffixed(&p1_target, ".part");
+        fs::write(&stale_part, b"stale-part-from-crash").unwrap();
+        let (p1_a_path, p1_b_path);
         {
-            let (mut f, _guard) = PartFileGuard::create_rw(p1.clone()).unwrap();
-            f.write_all(b"synthetic-partial").unwrap();
-            assert!(p1.is_file());
+            let (mut fa, ga) = PartFileGuard::create_rw(&p1_target).unwrap();
+            let (mut fb, gb) = PartFileGuard::create_rw(&p1_target).unwrap();
+            p1_a_path = ga.path().to_path_buf();
+            p1_b_path = gb.path().to_path_buf();
+            assert_ne!(p1_a_path, p1_b_path, "concurrent staging paths must differ");
+            assert_ne!(p1_a_path, stale_part);
+            assert_eq!(fa.metadata().unwrap().mode() & 0o777, 0o600);
+            assert_eq!(fb.metadata().unwrap().mode() & 0o777, 0o600);
+            fa.write_all(b"synthetic-partial-a").unwrap();
+            fb.write_all(b"synthetic-partial-b").unwrap();
+            assert!(p1_a_path.is_file() && p1_b_path.is_file());
         }
         assert!(
-            !p1.exists(),
-            "armed PartFileGuard must remove .part on drop"
+            !p1_a_path.exists() && !p1_b_path.exists(),
+            "armed PartFileGuards must remove their unique staging files on drop"
         );
+        assert_eq!(
+            fs::read(&stale_part).unwrap(),
+            b"stale-part-from-crash",
+            "unique staging creation must never delete an existing .part file"
+        );
+        fs::remove_file(&stale_part).unwrap();
 
-        // 2) `finish_into` failing (e.g. target became a symlink) removes `.part`
-        // while leaving the symlink and its target untouched.
+        // 2) `finish_into` failing (e.g. target became a symlink) removes the
+        // unique staging file while leaving the symlink and its target untouched.
         let p2_target = dir.path().join("blocked.ktab");
         let p2_victim = dir.path().join("victim.txt");
         fs::write(&p2_victim, b"synthetic-keep").unwrap();
         symlink(&p2_victim, &p2_target).unwrap();
-        let p2_part = confine::suffixed(&p2_target, ".part");
-        let (mut f2, guard2) = PartFileGuard::create_rw(p2_part.clone()).unwrap();
+        let (mut f2, guard2) = PartFileGuard::create_rw(&p2_target).unwrap();
+        let p2_part = guard2.path().to_path_buf();
         f2.write_all(b"synthetic-data").unwrap();
         drop(f2);
         assert!(guard2.finish_into(&p2_target).is_err());
         assert!(
             !p2_part.exists(),
-            "failed finish_into must clean up its .part file"
+            "failed finish_into must clean up its unique staging file"
         );
         assert_eq!(fs::read(&p2_victim).unwrap(), b"synthetic-keep");
 
-        // 3) If `.part` was replaced concurrently by a live file (new inode),
-        // dropping the old armed guard MUST NOT delete the live replacement.
-        let p3 = dir.path().join("live_replaced.ktab.part");
+        // 3) If a staging path was replaced concurrently by a live file (new
+        // inode), dropping the old armed guard MUST NOT delete the replacement.
+        let p3_target = dir.path().join("live_replaced.ktab");
+        let p3_part;
         {
-            let (f3, _guard3) = PartFileGuard::create_rw(p3.clone()).unwrap();
+            let (f3, guard3) = PartFileGuard::create_rw(&p3_target).unwrap();
+            p3_part = guard3.path().to_path_buf();
             drop(f3);
-            let live_tmp = dir.path().join("other_live.part");
+            let live_tmp = dir.path().join("other_live.tmp");
             fs::write(&live_tmp, b"live-process-bytes").unwrap();
-            fs::rename(&live_tmp, &p3).unwrap();
+            fs::rename(&live_tmp, &p3_part).unwrap();
         }
-        assert!(p3.is_file(), "live replaced .part file must be preserved");
-        assert_eq!(fs::read(&p3).unwrap(), b"live-process-bytes");
+        assert!(
+            p3_part.is_file(),
+            "live replaced staging file must be preserved"
+        );
+        assert_eq!(fs::read(&p3_part).unwrap(), b"live-process-bytes");
+        fs::remove_file(&p3_part).unwrap();
 
-        // 4) If `.part` was replaced by a symlink, dropping the guard MUST NOT
-        // delete the symlink or its target.
-        let p4 = dir.path().join("symlink_replaced.ktab.part");
+        // 4) If a staging path was replaced by a symlink, dropping the guard
+        // MUST NOT delete the symlink or its target.
+        let p4_target = dir.path().join("symlink_replaced.ktab");
+        let p4_part;
         {
-            let (f4, _guard4) = PartFileGuard::create_rw(p4.clone()).unwrap();
+            let (f4, guard4) = PartFileGuard::create_rw(&p4_target).unwrap();
+            p4_part = guard4.path().to_path_buf();
             drop(f4);
-            fs::remove_file(&p4).unwrap();
-            symlink(&p2_victim, &p4).unwrap();
+            fs::remove_file(&p4_part).unwrap();
+            symlink(&p2_victim, &p4_part).unwrap();
         }
-        assert!(p4.is_symlink(), "symlink at .part path must not be removed");
+        assert!(
+            p4_part.is_symlink(),
+            "symlink at staging path must not be removed"
+        );
         assert_eq!(fs::read(&p2_victim).unwrap(), b"synthetic-keep");
+        fs::remove_file(&p4_part).unwrap();
 
         // 5) StreamingKtabWriter::create failing during `stage3_counts` spill
-        // creation (when tmp_base is a regular file) must clean up `<out>.part`.
+        // creation (when tmp_base is a regular file) must clean up its staging file.
+        let spill_err_dir = dir.path().join("spill_create_err");
+        fs::create_dir(&spill_err_dir).unwrap();
         let not_a_dir = dir.path().join("not_a_dir");
         fs::write(&not_a_dir, b"synthetic").unwrap();
-        let fail_ktab = dir.path().join("fail_spill.ktab");
-        let fail_ktab_part = confine::suffixed(&fail_ktab, ".part");
+        let fail_ktab = spill_err_dir.join("fail_spill.ktab");
         let res = StreamingKtabWriter::create(
             &fail_ktab,
             "sample",
@@ -6501,17 +6705,19 @@ mod tests {
         );
         assert!(res.is_err());
         assert!(
-            !fail_ktab_part.exists(),
-            "StreamingKtabWriter::create must clean up .part on spill creation error"
+            staging_part_files_in(&spill_err_dir).is_empty(),
+            "StreamingKtabWriter::create must clean up staging file on spill creation error"
         );
 
         // 6) write_profiles_indexed_streaming failing at `replace_with` must
-        // clean up `<prof>.part` and leave the blocking target intact.
+        // clean up its unique staging file and leave the blocking target intact.
+        let prof_dir = dir.path().join("prof_err");
+        fs::create_dir(&prof_dir).unwrap();
         let k = 11usize;
         let space = KmerSpace64::new(k);
         let kmer = "ACGTACGTACG";
         let key = space.mix(space.canonical(kmer).unwrap());
-        let ktab_path = dir.path().join("p_src.ktab");
+        let ktab_path = prof_dir.join("p_src.ktab");
         write_ktab(
             &ktab_path,
             "sample",
@@ -6522,10 +6728,9 @@ mod tests {
             &[(key, 3)],
         )
         .unwrap();
-        let fa_path = dir.path().join("p_src.fa");
+        let fa_path = prof_dir.join("p_src.fa");
         fs::write(&fa_path, format!(">s1\n{kmer}\n")).unwrap();
-        let prof_target = dir.path().join("p_blocked.prof.bin");
-        let prof_part = confine::suffixed(&prof_target, ".part");
+        let prof_target = prof_dir.join("p_blocked.prof.bin");
         let err = {
             let _hook = set_before_profile_replace_hook(move |p| {
                 fs::create_dir(p).unwrap();
@@ -6551,8 +6756,87 @@ mod tests {
         );
         assert!(prof_target.is_dir());
         assert!(
-            !prof_part.exists(),
-            "write_profiles_indexed_streaming leaked .part after replace_with failure"
+            staging_part_files_in(&prof_dir).is_empty(),
+            "write_profiles_indexed_streaming leaked staging file after replace_with failure"
+        );
+
+        // 7) Full `count_inputs` failing during Stage 3 external spill AFTER
+        // both `.ktab` and `.grk` unique staging files already exist on disk
+        // must exercise PartFileGuard::drop, delete both staging files, and
+        // preserve pre-existing files at the target paths unmodified.
+        let s3_fail_dir = dir.path().join("stage3_spill_after_staging");
+        fs::create_dir(&s3_fail_dir).unwrap();
+        let mut st = 0x55aa_1234_9876_fedcu64;
+        let mut syn_seq = String::with_capacity(100_000);
+        for _ in 0..100_000 {
+            st ^= st >> 12;
+            st ^= st << 25;
+            st ^= st >> 27;
+            let b = b"ACGT"[(st.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 62) as usize];
+            syn_seq.push(b as char);
+        }
+        let s3_fa = s3_fail_dir.join("syn.fa");
+        fs::write(&s3_fa, format!(">s1\n{syn_seq}\n")).unwrap();
+        let s3_out_ktab = s3_fail_dir.join("existing.ktab");
+        let s3_out_grk = s3_fail_dir.join("existing.grk");
+        fs::write(&s3_out_ktab, b"pre-existing-ktab-sentinel").unwrap();
+        fs::write(&s3_out_grk, b"pre-existing-grk-sentinel").unwrap();
+        let s3_tmp = s3_fail_dir.join("tmp");
+        fs::create_dir(&s3_tmp).unwrap();
+
+        let observed_staging = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let obs_clone = Arc::clone(&observed_staging);
+        let s3_dir_clone = s3_fail_dir.clone();
+        let err = {
+            let _budget_guard = set_stage3_budget_override_hook(4096);
+            let _fail_guard = set_stage3_spill_fail_hook(move || {
+                let live_parts = staging_part_files_in(&s3_dir_clone);
+                *obs_clone.lock().unwrap() = live_parts;
+                bail!("injected stage3 spill failure after staging creation")
+            });
+            count_inputs(
+                std::slice::from_ref(&s3_fa),
+                &CountConfig {
+                    k: 31,
+                    max_memory_mb: 1,
+                    tmp_dir: Some(s3_tmp.clone()),
+                    out_path: s3_out_ktab.clone(),
+                    gr_kset_out: Some(s3_out_grk.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err()
+        };
+        assert!(
+            format!("{err:#}").contains("injected stage3 spill failure"),
+            "unexpected stage3 spill error: {err:#}"
+        );
+        let seen_parts = observed_staging.lock().unwrap().clone();
+        assert_eq!(
+            seen_parts.len(),
+            2,
+            "expected both .ktab and .grk staging files to exist on disk before Stage 3 spill failure: {seen_parts:?}"
+        );
+        for p in &seen_parts {
+            assert!(
+                !p.exists(),
+                "staging file {} leaked after Stage 3 spill error",
+                p.display()
+            );
+        }
+        assert!(
+            staging_part_files_in(&s3_fail_dir).is_empty(),
+            "zero staging files must remain after Stage 3 spill error"
+        );
+        assert_eq!(
+            fs::read(&s3_out_ktab).unwrap(),
+            b"pre-existing-ktab-sentinel",
+            "pre-existing .ktab must remain untouched on Stage 3 spill error"
+        );
+        assert_eq!(
+            fs::read(&s3_out_grk).unwrap(),
+            b"pre-existing-grk-sentinel",
+            "pre-existing .grk must remain untouched on Stage 3 spill error"
         );
     }
 
@@ -6569,7 +6853,7 @@ mod tests {
         let g_dir = dir.path().join("grm-kcount-guard-dir");
         fs::create_dir(&g_dir).unwrap();
         let g_file = g_dir.join("stage1.tmp");
-        fs::write(&g_file, b"synthetic").unwrap();
+        fs::write(&g_file, b"").unwrap();
         {
             let _guard = SpillDirGuard::new(g_dir.clone(), g_file.clone());
         }
@@ -6589,11 +6873,24 @@ mod tests {
         assert!(g_sym_dir.is_dir());
         assert_eq!(fs::read(&sym_target).unwrap(), b"keep-me");
 
-        // 0) Only `.tmp` (non-hidden, len > 4) is recognized as a spill file name.
-        assert!(is_known_spill_file_name("stage1.tmp"));
-        assert!(!is_known_spill_file_name("p0000.skm"));
-        assert!(!is_known_spill_file_name(".tmp"));
-        assert!(!is_known_spill_file_name("notes.txt"));
+        // 0) Only the exact 6 counter spill names are recognized.
+        for exact in KNOWN_SPILL_FILE_NAMES {
+            assert!(is_known_spill_file_name(exact), "missing {exact}");
+        }
+        for rejected in [
+            "p0000.skm",
+            ".tmp",
+            ".hidden.tmp",
+            "old_output.tmp",
+            "out.tmp",
+            "stage2.tmp",
+            "notes.txt",
+        ] {
+            assert!(
+                !is_known_spill_file_name(rejected),
+                "unexpectedly accepted {rejected}"
+            );
+        }
 
         // 3) Build a synthetic procfs root with live PID 4242 and absent PID 999_888.
         let proc_root = dir.path().join("mock_proc");
@@ -6604,63 +6901,78 @@ mod tests {
         let dead_pid = 999_888u32;
         let live_pid = 4242u32;
 
-        // Valid stale dirs: empty and containing known `.tmp` regular files.
+        // Valid stale dirs: empty and containing 0-byte files from the exact 6 names.
         let dead_empty = spill_root.join(format!("grm-kcount-{dead_pid}-0"));
         fs::create_dir(&dead_empty).unwrap();
         let dead_valid = spill_root.join(format!("grm-kcount-{dead_pid}-1"));
         fs::create_dir(&dead_valid).unwrap();
-        fs::write(dead_valid.join("stage1.tmp"), b"stale1").unwrap();
-        fs::write(dead_valid.join("stage2_shards.tmp"), b"stale2").unwrap();
+        for name in KNOWN_SPILL_FILE_NAMES {
+            fs::write(dead_valid.join(name), b"").unwrap();
+        }
 
-        // Unsafe / active / protected entries that MUST NOT be touched:
+        // Unsafe / active / non-empty / unknown-name / protected entries that MUST NOT be touched:
         let live_dir = spill_root.join(format!("grm-kcount-{live_pid}-0"));
         fs::create_dir(&live_dir).unwrap();
-        fs::write(live_dir.join("stage1.tmp"), b"live").unwrap();
+        fs::write(live_dir.join("stage1.tmp"), b"").unwrap();
 
         let dead_subdir = spill_root.join(format!("grm-kcount-{dead_pid}-2"));
         fs::create_dir_all(dead_subdir.join("nested")).unwrap();
-        fs::write(dead_subdir.join("stage1.tmp"), b"keep-with-nested").unwrap();
+        fs::write(dead_subdir.join("stage1.tmp"), b"").unwrap();
 
         let dead_symlink_child = spill_root.join(format!("grm-kcount-{dead_pid}-3"));
         fs::create_dir(&dead_symlink_child).unwrap();
-        fs::write(dead_symlink_child.join("stage1.tmp"), b"keep-with-sym").unwrap();
-        symlink(&sym_target, dead_symlink_child.join("stage2.tmp")).unwrap();
+        fs::write(dead_symlink_child.join("stage1.tmp"), b"").unwrap();
+        symlink(&sym_target, dead_symlink_child.join("stage2_shards.tmp")).unwrap();
 
         let dead_unknown_file = spill_root.join(format!("grm-kcount-{dead_pid}-4"));
         fs::create_dir(&dead_unknown_file).unwrap();
-        fs::write(dead_unknown_file.join("stage1.tmp"), b"keep-with-txt").unwrap();
-        fs::write(dead_unknown_file.join("notes.txt"), b"foreign").unwrap();
+        fs::write(dead_unknown_file.join("stage1.tmp"), b"").unwrap();
+        fs::write(dead_unknown_file.join("notes.txt"), b"").unwrap();
 
         let dead_hardlink = spill_root.join(format!("grm-kcount-{dead_pid}-5"));
         fs::create_dir(&dead_hardlink).unwrap();
         let outside_hl = dir.path().join("outside_hl.tmp");
-        fs::write(&outside_hl, b"hardlink-target").unwrap();
+        fs::write(&outside_hl, b"").unwrap();
         fs::hard_link(&outside_hl, dead_hardlink.join("stage1.tmp")).unwrap();
 
         let real_outside_dir = dir.path().join("real_outside");
         fs::create_dir(&real_outside_dir).unwrap();
-        fs::write(real_outside_dir.join("stage1.tmp"), b"outside").unwrap();
+        fs::write(real_outside_dir.join("stage1.tmp"), b"").unwrap();
         let top_symlink = spill_root.join(format!("grm-kcount-{dead_pid}-6"));
         symlink(&real_outside_dir, &top_symlink).unwrap();
 
-        // Dead `.skm` extension is no longer recognized and must fail closed.
         let dead_skm_file = spill_root.join(format!("grm-kcount-{dead_pid}-7"));
         fs::create_dir(&dead_skm_file).unwrap();
-        fs::write(dead_skm_file.join("stage1.tmp"), b"keep-with-skm").unwrap();
-        fs::write(dead_skm_file.join("p0000.skm"), b"legacy-skm").unwrap();
+        fs::write(dead_skm_file.join("stage1.tmp"), b"").unwrap();
+        fs::write(dead_skm_file.join("p0000.skm"), b"").unwrap();
 
-        // Protected child `(dev, ino)` (without protecting the directory itself)
+        // Protected 0-byte known spill child `(dev, ino)` (without protecting the dir)
         // must fail closed and leave the entire directory untouched.
         let dead_protected_file = spill_root.join(format!("grm-kcount-{dead_pid}-8"));
         fs::create_dir(&dead_protected_file).unwrap();
-        fs::write(dead_protected_file.join("stage1.tmp"), b"keep-with-prot").unwrap();
-        let protected_child = dead_protected_file.join("x.tmp");
-        fs::write(&protected_child, b"protected-input").unwrap();
+        fs::write(dead_protected_file.join("stage1.tmp"), b"").unwrap();
+        let protected_child = dead_protected_file.join("stage3_runs.tmp");
+        fs::write(&protected_child, b"").unwrap();
 
-        // Protected directory `(dev, ino)` must fail closed and leave the dir untouched.
+        // Protected directory `(dev, ino)` containing 0-byte known spill file must stay untouched.
         let dead_protected_dir = spill_root.join(format!("grm-kcount-{dead_pid}-9"));
         fs::create_dir(&dead_protected_dir).unwrap();
-        fs::write(dead_protected_dir.join("stage1.tmp"), b"keep-prot-dir").unwrap();
+        fs::write(dead_protected_dir.join("stage1.tmp"), b"").unwrap();
+
+        // Non-empty known spill file (data > 0 bytes) must stay untouched.
+        let dead_nonempty = spill_root.join(format!("grm-kcount-{dead_pid}-10"));
+        fs::create_dir(&dead_nonempty).unwrap();
+        fs::write(dead_nonempty.join("stage1.tmp"), b"payload-data").unwrap();
+
+        // Older `.tmp` output not in exact 6 names (even at 0 bytes) must stay untouched.
+        let dead_old_tmp = spill_root.join(format!("grm-kcount-{dead_pid}-11"));
+        fs::create_dir(&dead_old_tmp).unwrap();
+        fs::write(dead_old_tmp.join("old_output.tmp"), b"").unwrap();
+
+        // Hidden `.tmp` file (even at 0 bytes) must stay untouched (kills B06).
+        let dead_hidden_tmp = spill_root.join(format!("grm-kcount-{dead_pid}-12"));
+        fs::create_dir(&dead_hidden_tmp).unwrap();
+        fs::write(dead_hidden_tmp.join(".hidden.tmp"), b"").unwrap();
 
         let mut protected_ids = HashSet::new();
         let prot_child_meta = fs::symlink_metadata(&protected_child).unwrap();
@@ -6685,28 +6997,743 @@ mod tests {
         assert!(!dead_empty.exists());
         assert!(!dead_valid.exists());
 
-        // Every live, protected, or unsafe directory and all contents remain untouched.
+        // Every live, protected, non-empty, unknown-name, hidden, or unsafe dir stays untouched.
         assert!(live_dir.join("stage1.tmp").is_file());
         assert!(dead_subdir.join("nested").is_dir());
         assert!(dead_subdir.join("stage1.tmp").is_file());
         assert!(dead_symlink_child.join("stage1.tmp").is_file());
-        assert!(dead_symlink_child.join("stage2.tmp").is_symlink());
+        assert!(dead_symlink_child.join("stage2_shards.tmp").is_symlink());
         assert!(dead_unknown_file.join("stage1.tmp").is_file());
         assert!(dead_unknown_file.join("notes.txt").is_file());
         assert!(dead_hardlink.join("stage1.tmp").is_file());
-        assert_eq!(fs::read(&outside_hl).unwrap(), b"hardlink-target");
+        assert!(outside_hl.is_file());
         assert!(top_symlink.is_symlink());
         assert!(real_outside_dir.join("stage1.tmp").is_file());
         assert_eq!(fs::read(&sym_target).unwrap(), b"keep-me");
         assert!(dead_skm_file.join("stage1.tmp").is_file());
         assert!(dead_skm_file.join("p0000.skm").is_file());
         assert!(dead_protected_file.join("stage1.tmp").is_file());
-        assert_eq!(fs::read(&protected_child).unwrap(), b"protected-input");
+        assert!(protected_child.is_file());
         assert!(dead_protected_dir.join("stage1.tmp").is_file());
+        assert_eq!(
+            fs::read(dead_nonempty.join("stage1.tmp")).unwrap(),
+            b"payload-data"
+        );
+        assert!(dead_old_tmp.join("old_output.tmp").is_file());
+        assert!(dead_hidden_tmp.join(".hidden.tmp").is_file());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_spill_cleanup_second_pass_refuses_swapped_inode_nonempty_or_hardlinked() {
+        use std::os::unix::fs::MetadataExt;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        // Synthetic / made-up files only; no real data.
+        let dir = tempfile::tempdir().unwrap();
+        let my_uid = fs::metadata("/proc/self").unwrap().uid();
+        let empty_prot = HashSet::new();
+
+        // (a) Same-name swap to a NEW 0-byte file with a different inode between
+        // Pass 1 and Pass 2 MUST fail closed (directly kills B11).
+        let swap_dir = dir.path().join("grm-kcount-999888-swap");
+        fs::create_dir(&swap_dir).unwrap();
+        let swap_child = swap_dir.join("stage1.tmp");
+        fs::write(&swap_child, b"").unwrap();
+        let old_ino = fs::symlink_metadata(&swap_child).unwrap().ino();
+        let replacement_src = dir.path().join("replacement_empty.tmp");
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran_hook = Arc::clone(&ran);
+        let new_ino_slot = Arc::new(AtomicU64::new(0));
+        let new_ino_hook = Arc::clone(&new_ino_slot);
+        let removed = {
+            let _hook = set_stale_spill_between_passes_hook(move |d| {
+                let target = d.join("stage1.tmp");
+                // Create replacement BEFORE rename so kernel assigns a distinct inode.
+                fs::write(&replacement_src, b"").unwrap();
+                let repl_ino = fs::symlink_metadata(&replacement_src).unwrap().ino();
+                assert_ne!(repl_ino, old_ino, "replacement must have distinct inode");
+                fs::rename(&replacement_src, &target).unwrap();
+                new_ino_hook.store(repl_ino, Ordering::SeqCst);
+                ran_hook.store(true, Ordering::SeqCst);
+            });
+            remove_stale_spill_dir_safe(&swap_dir, my_uid, &empty_prot)
+        };
+        assert!(ran.load(Ordering::SeqCst), "pause hook did not run");
+        assert!(
+            !removed,
+            "Pass 2 must refuse to remove same-name swapped 0-byte file with new inode"
+        );
+        assert!(swap_child.is_file());
+        assert_eq!(
+            fs::symlink_metadata(&swap_child).unwrap().ino(),
+            new_ino_slot.load(Ordering::SeqCst)
+        );
+        assert!(swap_dir.is_dir());
+
+        // (b) Same-inode write making the file non-empty between Pass 1 and Pass 2
+        // MUST fail closed (kills dropping Pass 2 cm.len() == 0 check).
+        let grow_dir = dir.path().join("grm-kcount-999888-grow");
+        fs::create_dir(&grow_dir).unwrap();
+        let grow_child = grow_dir.join("stage1.tmp");
+        fs::write(&grow_child, b"").unwrap();
+        let grow_ino = fs::symlink_metadata(&grow_child).unwrap().ino();
+        let ran_b = Arc::new(AtomicBool::new(false));
+        let ran_b_hook = Arc::clone(&ran_b);
+        let removed_b = {
+            let _hook = set_stale_spill_between_passes_hook(move |d| {
+                let target = d.join("stage1.tmp");
+                let mut f = OpenOptions::new().write(true).open(&target).unwrap();
+                f.write_all(b"fresh-data").unwrap();
+                assert_eq!(
+                    fs::symlink_metadata(&target).unwrap().ino(),
+                    grow_ino,
+                    "in-place write must preserve inode"
+                );
+                ran_b_hook.store(true, Ordering::SeqCst);
+            });
+            remove_stale_spill_dir_safe(&grow_dir, my_uid, &empty_prot)
+        };
+        assert!(ran_b.load(Ordering::SeqCst));
+        assert!(
+            !removed_b,
+            "Pass 2 must refuse to remove file that became non-empty"
+        );
+        assert_eq!(fs::read(&grow_child).unwrap(), b"fresh-data");
+        assert!(grow_dir.is_dir());
+
+        // (c) Adding a hardlink between Pass 1 and Pass 2 MUST fail closed
+        // (kills dropping Pass 2 cm.nlink() == 1 check).
+        let hl_dir = dir.path().join("grm-kcount-999888-hl");
+        fs::create_dir(&hl_dir).unwrap();
+        let hl_child = hl_dir.join("stage1.tmp");
+        fs::write(&hl_child, b"").unwrap();
+        let hl_link = dir.path().join("extra_hardlink.tmp");
+        let hl_link_hook = hl_link.clone();
+        let removed_c = {
+            let _hook = set_stale_spill_between_passes_hook(move |d| {
+                fs::hard_link(d.join("stage1.tmp"), &hl_link_hook).unwrap();
+            });
+            remove_stale_spill_dir_safe(&hl_dir, my_uid, &empty_prot)
+        };
+        assert!(
+            !removed_c,
+            "Pass 2 must refuse to remove file that gained a hardlink"
+        );
+        assert!(hl_child.is_file());
+        assert!(hl_link.is_file());
+        assert!(hl_dir.is_dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_spill_cleanup_protects_all_five_output_flags_individually() {
+        // Synthetic / made-up paths only; kills B16 (--gr-kset-out),
+        // B17 (--profile-out), B18 (--hist-out), plus --out and --meta-out.
+        let dir = tempfile::tempdir().unwrap();
+        let input_fa = dir.path().join("syn_in.fa");
+        fs::write(&input_fa, ">s1\nACGTACGTACGTACGT\n").unwrap();
+
+        let mut short = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = short.id();
+        let _ = short.wait().unwrap();
+
+        let outside_out = dir.path().join("outside.ktab");
+        let flags = ["out", "gr_kset_out", "profile_out", "hist_out", "meta_out"];
+        for (idx, flag) in flags.iter().enumerate() {
+            let spill_root = dir.path().join(format!("spills_{idx}_{flag}"));
+            fs::create_dir(&spill_root).unwrap();
+
+            let protected_dead = spill_root.join(format!("grm-kcount-{dead_pid}-1"));
+            fs::create_dir(&protected_dead).unwrap();
+            fs::write(protected_dead.join("stage1.tmp"), b"").unwrap();
+
+            let unrelated_dead = spill_root.join(format!("grm-kcount-{dead_pid}-2"));
+            fs::create_dir(&unrelated_dead).unwrap();
+            fs::write(unrelated_dead.join("stage1.tmp"), b"").unwrap();
+
+            let mut cfg = CountConfig {
+                k: 11,
+                out_path: outside_out.clone(),
+                tmp_dir: Some(spill_root.clone()),
+                ..Default::default()
+            };
+            match *flag {
+                "out" => cfg.out_path = protected_dead.join("res.ktab"),
+                "gr_kset_out" => cfg.gr_kset_out = Some(protected_dead.join("res.grk")),
+                "profile_out" => cfg.profile_out = Some(protected_dead.join("res.prof.bin")),
+                "hist_out" => cfg.hist_out = Some(protected_dead.join("res.hist.json")),
+                "meta_out" => cfg.meta_out = Some(protected_dead.join("res.meta.json")),
+                _ => unreachable!(),
+            }
+
+            let removed = cleanup_stale_spill_dirs_for_run(
+                &spill_root,
+                std::slice::from_ref(&input_fa),
+                &cfg,
+            );
+            assert_eq!(
+                removed, 1,
+                "flag={flag}: expected only unrelated dead dir removed"
+            );
+            assert!(
+                !unrelated_dead.exists(),
+                "flag={flag}: unrelated dead dir should be cleaned"
+            );
+            assert!(
+                protected_dead.join("stage1.tmp").is_file(),
+                "flag={flag}: protected output dead dir must not be deleted"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_spill_cleanup_skips_all_dirs_when_input_cannot_be_stated() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        // Synthetic / made-up paths only; kills B25.
+        struct ChmodRestoreGuard(PathBuf);
+        impl Drop for ChmodRestoreGuard {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let spill_root = dir.path().join("spills");
+        fs::create_dir(&spill_root).unwrap();
+
+        let mut short = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = short.id();
+        let _ = short.wait().unwrap();
+
+        let valid_dead = spill_root.join(format!("grm-kcount-{dead_pid}-0"));
+        fs::create_dir(&valid_dead).unwrap();
+        fs::write(valid_dead.join("stage1.tmp"), b"").unwrap();
+
+        let cfg = CountConfig {
+            k: 11,
+            out_path: dir.path().join("out.ktab"),
+            tmp_dir: Some(spill_root.clone()),
+            ..Default::default()
+        };
+
+        // 1) Missing input file cannot be stat'd -> cleanup must return 0 and
+        // leave the valid removable dead spill dir untouched.
+        let missing_input = dir.path().join("does_not_exist.fa");
+        assert_eq!(
+            cleanup_stale_spill_dirs_for_run(
+                &spill_root,
+                std::slice::from_ref(&missing_input),
+                &cfg
+            ),
+            0
+        );
+        assert!(
+            valid_dead.join("stage1.tmp").is_file(),
+            "cleanup must not remove dirs when an input path cannot be stat'd"
+        );
+
+        // 2) Plain non-root user: input inside a 0o000 unreadable directory
+        // fails stat with PermissionDenied -> cleanup must return 0.
+        let my_uid = fs::metadata("/proc/self").unwrap().uid();
+        if my_uid != 0 {
+            let locked_dir = dir.path().join("locked_input_dir");
+            fs::create_dir(&locked_dir).unwrap();
+            let locked_input = locked_dir.join("in.fa");
+            fs::write(&locked_input, ">s1\nACGTACGTACGTACGT\n").unwrap();
+            fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+            let _restore = ChmodRestoreGuard(locked_dir.clone());
+
+            assert_eq!(
+                cleanup_stale_spill_dirs_for_run(
+                    &spill_root,
+                    std::slice::from_ref(&locked_input),
+                    &cfg
+                ),
+                0
+            );
+            assert!(
+                valid_dead.join("stage1.tmp").is_file(),
+                "cleanup must not remove dirs when an input dir is unreadable"
+            );
+        }
+
+        // 3) Control: once input can be stat'd, the exact same valid dead dir IS cleaned.
+        let ok_input = dir.path().join("ok_in.fa");
+        fs::write(&ok_input, ">s1\nACGTACGTACGTACGT\n").unwrap();
+        assert_eq!(
+            cleanup_stale_spill_dirs_for_run(&spill_root, std::slice::from_ref(&ok_input), &cfg),
+            1
+        );
+        assert!(!valid_dead.exists());
     }
 
     #[test]
-    fn sketch_size_cap_enforced_in_count_inputs_and_zero_allowed() {
+    fn stage3_watermarks_bound_entries_and_stream_chunks() {
+        // Synthetic / made-up pseudorandom DNA and synthetic bucket keys only.
+        // Kills A03 (Stage 3 share 9x), A04 (run cap 64x), A06 (flush 1000x late),
+        // and A19 (STAGE3_STREAM_CHUNK_BYTES = 64 MiB).
+        let dir = tempfile::tempdir().unwrap();
+
+        // Part 1 (A03, A04, A06): real max_memory_mb = 1 without budget override
+        // on 2.0 Mbp k = 35 (u128). At 1 MiB budget, stage3_mem_budget = 349,525 B
+        // and chunk_entry_cap = 349,525 / (2 * 32) = 5,461 entries, whereas each
+        // super-bucket holds ~7,812 entries (~437 KiB > 349,525 B).
+        let mut st = 0x2026_1204_cafe_babeu64;
+        let mut seq = String::with_capacity(2_000_000);
+        for _ in 0..2_000_000 {
+            st ^= st >> 12;
+            st ^= st << 25;
+            st ^= st >> 27;
+            let b = b"ACGT"[(st.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 62) as usize];
+            seq.push(b as char);
+        }
+        let fa_path = dir.path().join("syn_wm.fa");
+        fs::write(&fa_path, format!(">s1\n{seq}\n")).unwrap();
+        let tmp_dir = dir.path().join("wm_tmp");
+        fs::create_dir(&tmp_dir).unwrap();
+        let out_ktab = dir.path().join("wm.ktab");
+
+        let _ = take_stage3_external_spills();
+        let _ = take_stage3_peak_entries();
+        let summary = count_inputs(
+            std::slice::from_ref(&fa_path),
+            &CountConfig {
+                k: 35,
+                max_memory_mb: 1,
+                tmp_dir: Some(tmp_dir),
+                out_path: out_ktab.clone(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let ext_spills = take_stage3_external_spills();
+        let peak_entries = take_stage3_peak_entries();
+        assert!(
+            summary.distinct_retained > 1_999_000,
+            "unexpected distinct_retained={}",
+            summary.distinct_retained
+        );
+        assert!(
+            ext_spills >= 250,
+            "expected real 1 MiB Stage 3 external spill across super-buckets, got {ext_spills}"
+        );
+        // Literal bound for 1 MiB / 3 / (2 * 32) = 5,461 so A03/A04/A06 cannot move it.
+        assert!(
+            peak_entries > 0 && peak_entries <= 5_461,
+            "Stage 3 peak entries held ({peak_entries}) exceeded 5,461 entry budget"
+        );
+        let reader = KtabReader::open_verified(&out_ktab).unwrap();
+        assert_eq!(reader.n_kmers, summary.distinct_retained);
+
+        // Part 2 (A19): single bucket emitting > 200 KiB key and count payloads
+        // must flush in 64 KiB chunks so peak_chunk_bytes stays <= 128 KiB (literal).
+        let bucket = 7usize;
+        let k31 = 31usize;
+        let floor = u64::bucket_floor(bucket, k31, BUCKET_BITS);
+        let entries: Vec<(u64, u32)> = (0..100_000u64)
+            .map(|i| (floor + i * 65_537 + 1, 255))
+            .collect();
+        let runs_file = create_anonymous_spill_file(Some(dir.path()), "stage3_runs").unwrap();
+        let mut rw = BufWriter::new(runs_file);
+        for &(key, c) in &entries {
+            key.with_le_bytes(|kb| rw.write_all(kb).unwrap());
+            rw.write_all(&c.to_le_bytes()).unwrap();
+        }
+        rw.flush().unwrap();
+        let runs_file = rw.into_inner().unwrap();
+        let run_meta = vec![Stage3RunMeta {
+            offset: 0,
+            len_bytes: (entries.len() as u64) * 12,
+            n_entries: entries.len() as u64,
+            last_key: entries.last().unwrap().0,
+        }];
+
+        let chunk_ktab = dir.path().join("chunk_wm.ktab");
+        let ref_ktab = dir.path().join("chunk_ref.ktab");
+        write_ktab(
+            &ref_ktab,
+            "sample",
+            k31,
+            InputModality::Assembly,
+            1,
+            0,
+            &entries,
+        )
+        .unwrap();
+
+        let _ = take_stage3_peak_chunk_bytes();
+        let mut out_state = Stage3OutputState {
+            primary_ktab: Some(
+                StreamingKtabWriter::create(
+                    &chunk_ktab,
+                    "sample",
+                    k31,
+                    InputModality::Assembly,
+                    1,
+                    255,
+                    0,
+                    false,
+                    Some(Some(dir.path())),
+                )
+                .unwrap(),
+            ),
+            primary_grk: None,
+            sidecar_grk: None,
+            fnv: Fnv::new(),
+            keys_sha: Sha256Context::new(&SHA256),
+            counts_sha: Sha256Context::new(&SHA256),
+            sketch_hex: Vec::new(),
+            sketch_size: 4,
+            presence_only: false,
+        };
+        let mut kbuf = Vec::new();
+        let mut cbuf = Vec::new();
+        for b in 0..BUCKETS {
+            if b == bucket {
+                encode_stage3_bucket_streaming(
+                    b,
+                    k31,
+                    run_meta.clone(),
+                    &runs_file,
+                    Some(dir.path()),
+                    349_525,
+                    MAX_STAGE3_MERGE_FANIN,
+                    &mut out_state,
+                    &mut kbuf,
+                    &mut cbuf,
+                )
+                .unwrap();
+            } else {
+                out_state.write_bucket(b, 0, &[], &[]).unwrap();
+            }
+        }
+        let _ = out_state.finish().unwrap();
+        let peak_chunk_bytes = take_stage3_peak_chunk_bytes();
+        let file_len = fs::metadata(&chunk_ktab).unwrap().len();
+        assert!(
+            file_len > 350_000,
+            "expected bucket payload > 350 KB, got {file_len}"
+        );
+        assert!(
+            (64 * 1024..=128 * 1024).contains(&peak_chunk_bytes),
+            "Stage 3 peak chunk buffer ({peak_chunk_bytes} B) outside [64 KiB, 128 KiB]"
+        );
+        assert_eq!(fs::read(&chunk_ktab).unwrap(), fs::read(&ref_ktab).unwrap());
+    }
+
+    #[test]
+    fn stage3_streaming_encoder_edge_cases_kill_a14_a16_a22_a23() {
+        // Synthetic / made-up integer key-count sets only; no real sequence data.
+        // Kills A14 (base_r round vs floor), A16 (tiered count threshold 254 vs 253),
+        // A22 (write_u128 high-half bits > 64), and A23 (unary run of exact q = 64).
+        let dir = tempfile::tempdir().unwrap();
+
+        fn verify_bucket_via_external_stage3<K: KmerKey>(
+            dir: &Path,
+            label: &str,
+            k: usize,
+            bucket: usize,
+            entries: &[(K, u32)],
+            budget_bytes: usize,
+        ) -> (u8, Option<u8>) {
+            let sb = bucket / BUCKETS_PER_SUPER;
+            let base_bucket = sb * BUCKETS_PER_SUPER;
+            let entry_bytes = (K::WIDTH_BYTES + 4) as u64;
+
+            // Write entries into a synthetic Stage 2 shard file (interleaved so
+            // external run splitting + k-way merging is exercised).
+            let shard_file = create_anonymous_spill_file(Some(dir), "stage2_shards").unwrap();
+            let mut sw = BufWriter::new(shard_file);
+            for idx in (0..entries.len())
+                .step_by(2)
+                .chain((1..entries.len()).step_by(2))
+            {
+                let (key, c) = entries[idx];
+                key.with_le_bytes(|kb| sw.write_all(kb).unwrap());
+                sw.write_all(&c.to_le_bytes()).unwrap();
+            }
+            sw.flush().unwrap();
+            let shard_file = sw.into_inner().unwrap();
+            let shard_chunks = vec![(0u64, (entries.len() as u64) * entry_bytes)];
+
+            let keys: Vec<K> = entries.iter().map(|&(key, _)| key).collect();
+            let counts: Vec<u32> = entries.iter().map(|&(_, c)| c).collect();
+            let max_c = counts.iter().copied().max().unwrap_or(0);
+            let sat = counts.iter().filter(|&&c| c == MAX_COUNT).count() as u64;
+            let pres = counts.iter().all(|&c| c == 1);
+
+            let mut ref_key_bytes = Vec::new();
+            encode_bucket_keys(k, bucket, &keys, &mut ref_key_bytes);
+            let mut ref_count_bytes = Vec::new();
+            if !pres && !counts.is_empty() {
+                encode_bucket_counts(&counts, &mut ref_count_bytes);
+            }
+
+            let ref_ktab = dir.join(format!("ref_{label}.ktab"));
+            let ref_grk = dir.join(format!("ref_{label}.grk"));
+            write_ktab(
+                &ref_ktab,
+                "sample",
+                k,
+                InputModality::Assembly,
+                1,
+                sat,
+                entries,
+            )
+            .unwrap();
+            write_gr_kset(&ref_grk, "sample", k, InputModality::Assembly, &keys).unwrap();
+
+            let st_ktab = dir.join(format!("st_{label}.ktab"));
+            let st_grk = dir.join(format!("st_{label}.grk"));
+            let mut out_state = Stage3OutputState {
+                primary_ktab: Some(
+                    StreamingKtabWriter::create(
+                        &st_ktab,
+                        "sample",
+                        k,
+                        InputModality::Assembly,
+                        1,
+                        max_c,
+                        sat,
+                        pres,
+                        Some(Some(dir)),
+                    )
+                    .unwrap(),
+                ),
+                primary_grk: None,
+                sidecar_grk: Some(
+                    StreamingGrkWriter::create(&st_grk, "sample", k, InputModality::Assembly)
+                        .unwrap(),
+                ),
+                fnv: Fnv::new(),
+                keys_sha: Sha256Context::new(&SHA256),
+                counts_sha: Sha256Context::new(&SHA256),
+                sketch_hex: Vec::new(),
+                sketch_size: 4,
+                presence_only: pres,
+            };
+            let mut shard_read_buf = vec![0u8; 64 * 1024];
+            let mut kbuf = Vec::new();
+            let mut cbuf = Vec::new();
+            let s3_budget = stage3_memory_budget(budget_bytes);
+            for b in 0..base_bucket {
+                out_state.write_bucket(b, 0, &[], &[]).unwrap();
+            }
+            process_stage3_superbucket_external::<K>(
+                &shard_file,
+                &shard_chunks,
+                k,
+                sb,
+                Some(dir),
+                1,
+                s3_budget,
+                &mut shard_read_buf,
+                &mut out_state,
+                &mut kbuf,
+                &mut cbuf,
+            )
+            .unwrap();
+            for b in (base_bucket + BUCKETS_PER_SUPER)..BUCKETS {
+                out_state.write_bucket(b, 0, &[], &[]).unwrap();
+            }
+            let _ = out_state.finish().unwrap();
+
+            assert_eq!(
+                fs::read(&st_ktab).unwrap(),
+                fs::read(&ref_ktab).unwrap(),
+                "{label}: streaming .ktab diverged from reference"
+            );
+            assert_eq!(
+                fs::read(&st_grk).unwrap(),
+                fs::read(&ref_grk).unwrap(),
+                "{label}: streaming .grk diverged from reference"
+            );
+
+            // Verify decoded keys and counts round-trip through verified readers.
+            let kr = KtabReader::open_verified(&st_ktab).unwrap();
+            let mut dec_keys = Vec::new();
+            let mut dec_counts = Vec::new();
+            let mut kb = Vec::new();
+            let mut cb = Vec::new();
+            kr.read_bucket::<K>(bucket, &mut kb, &mut cb, &mut dec_keys, &mut dec_counts)
+                .unwrap();
+            assert_eq!(dec_keys, keys, "{label}: decoded ktab keys mismatch");
+            assert_eq!(dec_counts, counts, "{label}: decoded ktab counts mismatch");
+            assert_eq!(kb, ref_key_bytes, "{label}: raw encoded key bytes mismatch");
+            if !pres {
+                assert_eq!(
+                    cb, ref_count_bytes,
+                    "{label}: raw encoded count bytes mismatch"
+                );
+            }
+
+            let gr = GrKsetReader::open_verified(&st_grk).unwrap();
+            let mut gr_keys = Vec::new();
+            let mut gkb = Vec::new();
+            gr.read_bucket::<K>(bucket, &mut gkb, &mut gr_keys).unwrap();
+            assert_eq!(gr_keys, keys, "{label}: decoded grk keys mismatch");
+
+            (ref_key_bytes[0], ref_count_bytes.first().copied())
+        }
+
+        // 1) A14: k = 31, budget 1 MiB, 200,000 keys in ONE bucket with every 15th
+        // gap = 0, 3 of 15 gaps = 7, and 11 of 15 gaps = 2 so mean gap ~= 2.8667,
+        // mean_ln2 sits in [1.8, 2.0), log2(mean_ln2).round() == 1 -> window [0, 1, 2]
+        // picks optimal best_r = 2, whereas .floor() == 0 misses 2.
+        {
+            let k = 31usize;
+            let bucket = 0usize;
+            let floor = u64::bucket_floor(bucket, k, BUCKET_BITS);
+            let n = 200_000usize;
+            let mut entries = Vec::with_capacity(n);
+            let mut cur = floor;
+            for i in 0..n {
+                let gap: u64 = match i % 15 {
+                    0 => 0,
+                    1..=3 => 7,
+                    _ => 2,
+                };
+                cur = if i == 0 { floor + gap } else { cur + 1 + gap };
+                entries.push((cur, 1u32));
+            }
+            let span = (entries.last().unwrap().0 - floor) - (n as u64 - 1);
+            let mean_ln2 = (span as f64 / n as f64) * std::f64::consts::LN_2;
+            assert!(
+                (1.8..2.0).contains(&mean_ln2),
+                "A14 setup mean_ln2={mean_ln2} outside [1.8, 2.0)"
+            );
+            assert_eq!(mean_ln2.log2().round() as u32, 1);
+            assert_eq!(mean_ln2.log2().floor() as u32, 0);
+            let (best_r, _) = verify_bucket_via_external_stage3(
+                dir.path(),
+                "a14_round_base_r",
+                k,
+                bucket,
+                &entries,
+                1024 * 1024,
+            );
+            assert_eq!(best_r, 2, "A14 setup must select best_r = 2");
+        }
+
+        // 2) A16: k = 31, budget 1 MiB, 12,000 keys each counted 253 times (tiered
+        // 1B/entry beats u16 2B/entry) plus a separate 12,000-key set at count 254
+        // (u16 2B/entry beats tiered 3B/entry).
+        {
+            let k = 31usize;
+            let bucket = 1usize;
+            let floor = u64::bucket_floor(bucket, k, BUCKET_BITS);
+            let entries_253: Vec<(u64, u32)> = (0..12_000u64)
+                .map(|i| (floor + i * 5 + 1, 253u32))
+                .collect();
+            let (_, mode_253) = verify_bucket_via_external_stage3(
+                dir.path(),
+                "a16_count_253",
+                k,
+                bucket,
+                &entries_253,
+                1024 * 1024,
+            );
+            assert_eq!(
+                mode_253,
+                Some(COUNT_MODE_TIERED),
+                "count=253 must choose COUNT_MODE_TIERED"
+            );
+
+            let entries_254: Vec<(u64, u32)> = (0..12_000u64)
+                .map(|i| (floor + i * 5 + 1, 254u32))
+                .collect();
+            let (_, mode_254) = verify_bucket_via_external_stage3(
+                dir.path(),
+                "a16_count_254",
+                k,
+                bucket,
+                &entries_254,
+                1024 * 1024,
+            );
+            assert_eq!(
+                mode_254,
+                Some(COUNT_MODE_U16_ESC),
+                "count=254 must choose COUNT_MODE_U16_ESC"
+            );
+        }
+
+        // 3) A23: k = 31, budget 1 MiB, 200,000 consecutive keys (gap = 0, forcing
+        // best_r = 0) followed by 100 pairs with key gap == 64 (exact quotient q == 64).
+        {
+            let k = 31usize;
+            let bucket = 2usize;
+            let floor = u64::bucket_floor(bucket, k, BUCKET_BITS);
+            let mut entries = Vec::with_capacity(200_200);
+            for i in 0..200_000u64 {
+                entries.push((floor + i, 1u32));
+            }
+            let mut cur = entries.last().unwrap().0;
+            for _ in 0..100 {
+                cur += 1 + 64;
+                entries.push((cur, 1u32));
+                cur += 1;
+                entries.push((cur, 1u32));
+            }
+            let (best_r, _) = verify_bucket_via_external_stage3(
+                dir.path(),
+                "a23_unary_q64",
+                k,
+                bucket,
+                &entries,
+                1024 * 1024,
+            );
+            assert_eq!(best_r, 0, "A23 setup must select best_r = 0 so q == 64");
+        }
+
+        // 4) A22: k = 55 and k = 64 sparse keys in one bucket with best_r > 64
+        // and non-zero high-half remainder bits (rem >> 64 != 0).
+        for &(k, shift) in &[(55usize, 82u32), (64usize, 96u32)] {
+            let bucket = 5usize;
+            let floor = u128::bucket_floor(bucket, k, BUCKET_BITS);
+            let mut entries = Vec::with_capacity(16);
+            let mut cur = floor;
+            for i in 0..16u128 {
+                let gap = (1u128 << shift)
+                    | ((i + 3) << 65)
+                    | (0x1234_5678_9abc_def0u128 ^ i.wrapping_mul(0x9e37_79b9));
+                cur = if i == 0 { floor + gap } else { cur + 1 + gap };
+                entries.push((cur, (i as u32) + 1));
+            }
+            let (best_r, _) = verify_bucket_via_external_stage3(
+                dir.path(),
+                &format!("a22_u128_high_half_k{k}"),
+                k,
+                bucket,
+                &entries,
+                1024 * 1024,
+            );
+            assert!(
+                best_r > 64,
+                "A22 k={k} setup must pick best_r > 64, got {best_r}"
+            );
+            let rem_mask = (1u128 << best_r) - 1;
+            let mut prev = floor;
+            let mut saw_nonzero_hi = false;
+            for (i, &(key, _)) in entries.iter().enumerate() {
+                let gap = if i == 0 { key - prev } else { key - prev - 1 };
+                prev = key;
+                if ((gap & rem_mask) >> 64) != 0 {
+                    saw_nonzero_hi = true;
+                }
+            }
+            assert!(
+                saw_nonzero_hi,
+                "A22 k={k} must exercise non-zero high-half remainder bits"
+            );
+        }
+    }
+
+    #[test]
+    fn sketch_size_allows_zero_and_uncapped_large_values() {
         // Synthetic / made-up tiny FASTA record; no real sequence data.
         let dir = tempfile::tempdir().unwrap();
         let fa_path = dir.path().join("syn_sketch.fa");
@@ -6725,40 +7752,20 @@ mod tests {
         .unwrap();
         assert!(s0.sketch_hex.is_empty());
 
-        // sketch_size = MAX_SKETCH_SIZE is allowed and capped by retained keys.
-        let smax = count_inputs(
-            std::slice::from_ref(&fa_path),
-            &CountConfig {
-                k: 11,
-                sketch_size: MAX_SKETCH_SIZE,
-                out_path: dir.path().join("smax.ktab"),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(smax.sketch_hex.len() as u64, smax.distinct_retained);
-
-        // Exceeding MAX_SKETCH_SIZE fails upfront before creating parent dirs.
-        for bad_size in [MAX_SKETCH_SIZE + 1, usize::MAX] {
-            let missing_parent = dir.path().join(format!("should_not_exist_{bad_size}"));
-            let err = count_inputs(
+        // Values above 100,000 are accepted without cap (matching `main`) and
+        // lazily bounded by the number of retained k-mers.
+        for large_size in [100_001usize, 250_000, usize::MAX] {
+            let res = count_inputs(
                 std::slice::from_ref(&fa_path),
                 &CountConfig {
                     k: 11,
-                    sketch_size: bad_size,
-                    out_path: missing_parent.join("bad.ktab"),
+                    sketch_size: large_size,
+                    out_path: dir.path().join(format!("s_{large_size}.ktab")),
                     ..Default::default()
                 },
             )
-            .unwrap_err();
-            assert!(
-                format!("{err:#}").contains("sketch_size"),
-                "unexpected error for bad_size={bad_size}: {err:#}"
-            );
-            assert!(
-                !missing_parent.exists(),
-                "invalid sketch_size must fail before creating output parent dir"
-            );
+            .unwrap();
+            assert_eq!(res.sketch_hex.len() as u64, res.distinct_retained);
         }
     }
 }

@@ -433,12 +433,17 @@ src/lib.rs kcount::superkmer::tests::partition_stats_merge_from_sums_saturated_t
 src/lib.rs kcount::superkmer::tests::proc_pid_liveness_and_stale_spill_cleanup_fail_closed
 src/lib.rs kcount::superkmer::tests::profile_seq_reader_rejects_mixed_fasta_fastq_and_streams_fasta
 src/lib.rs kcount::superkmer::tests::profile_writer_clears_saturated_counts_when_max_below_cap
-src/lib.rs kcount::superkmer::tests::sketch_size_cap_enforced_in_count_inputs_and_zero_allowed
+src/lib.rs kcount::superkmer::tests::sketch_size_allows_zero_and_uncapped_large_values
 src/lib.rs kcount::superkmer::tests::spill_dir_guard_and_safe_stale_spill_cleanup_fail_closed_on_foreign_entries
 src/lib.rs kcount::superkmer::tests::spill_dir_name_parser_validates_strict_format
 src/lib.rs kcount::superkmer::tests::stage1_partition_store_spills_during_ingest_when_budget_exceeded
 src/lib.rs kcount::superkmer::tests::stage3_external_run_sort_and_multipass_merge_match_in_memory_byte_for_byte
 src/lib.rs kcount::superkmer::tests::stage3_sort_workers_and_bounded_pool_never_oversubscribe
+src/lib.rs kcount::superkmer::tests::stage3_streaming_encoder_edge_cases_kill_a14_a16_a22_a23
+src/lib.rs kcount::superkmer::tests::stage3_watermarks_bound_entries_and_stream_chunks
+src/lib.rs kcount::superkmer::tests::stale_spill_cleanup_protects_all_five_output_flags_individually
+src/lib.rs kcount::superkmer::tests::stale_spill_cleanup_second_pass_refuses_swapped_inode_nonempty_or_hardlinked
+src/lib.rs kcount::superkmer::tests::stale_spill_cleanup_skips_all_dirs_when_input_cannot_be_stated
 src/lib.rs kcount::superkmer::tests::stale_spill_cleanup_skips_other_uid_dirs
 src/lib.rs kcount::superkmer::tests::streaming_bucket_encoder_matches_format_encoder_across_all_count_modes_and_k
 src/lib.rs kcount::superkmer::tests::streaming_run_encoder_matches_format_encoder_and_bounds_runs_to_256
@@ -1053,6 +1058,7 @@ tests/kcount_archive.rs rehashed_spss_validation_rejects_malformed_fields_and_du
 tests/kcount_archive.rs round_trip_byte_for_byte_kset_v1_u64_and_grk_u128
 tests/kcount_archive.rs spss_reads_pre_fix_cli_archives_with_unchanged_digest
 tests/kcount_archive.rs spss_rejects_every_single_byte_flip
+tests/kcount_count.rs cli_concurrent_same_output_leaves_verified_table_and_zero_staging_files
 tests/kcount_count.rs cli_count_contracts_no_filename_leak_modality_minimizer_and_extensions
 tests/kcount_count.rs cli_default_min_qual_is_zero_and_retains_q0_bases
 tests/kcount_count.rs cli_error_during_spill_leaves_zero_part_files
@@ -1060,7 +1066,7 @@ tests/kcount_count.rs cli_help_lists_kcount_and_count_subcommands
 tests/kcount_count.rs cli_json_writers_create_missing_parent_directories
 tests/kcount_count.rs cli_profile_labels_continue_across_multiple_input_files
 tests/kcount_count.rs cli_rejects_fastq_longer_quality_line_and_bad_separator
-tests/kcount_count.rs cli_sketch_size_cap_and_zero_boundary
+tests/kcount_count.rs cli_sketch_size_allows_zero_and_above_100000
 tests/kcount_count.rs cli_stage3_bounded_external_spill_matches_in_memory_and_threads
 tests/kcount_count.rs cli_stale_spill_cleanup_preserves_unsafe_dirs_and_cleans_valid_dead_dirs
 tests/kcount_count.rs cli_stale_spill_cleanup_protects_run_inputs_and_outputs
