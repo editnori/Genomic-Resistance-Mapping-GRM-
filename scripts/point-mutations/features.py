@@ -7,11 +7,11 @@ selection, imputation, standardization, or PCA fitting.
 
 Builders provided:
 - `ProteinVariantEncoder`: protein-aligned known-target variant presence matrix
-  built strictly from training isolates and/or a frozen published target
-  catalogue, with an explicit `unseen_variant_count` side-feature.
+  built strictly from training isolates and/or caller-supplied catalogue
+  variant pairs, with an explicit `unseen_variant_count` side-feature.
 - `BurdenEncoder`: per-gene and per-predefined-region synonymous,
-  nonsynonymous, truncating, and indel burden counts from frozen public region
-  coordinates, with optional training-fold-only standardization.
+  nonsynonymous, truncating, and indel burden counts from caller-supplied
+  region coordinates, with optional training-fold-only standardization.
 - `FoundationScoreAdapter`: precomputed per-isolate zero-shot LLRs or
   embeddings from ESM-2, Evo 2, ProkBERT, or Bacformer aligned strictly to
   `grm-dataset-export-v1` or `grm-fold-file-v1` row manifests, gated on a
@@ -155,10 +155,10 @@ def _deterministic_pca_components(X_scaled: np.ndarray, n_components: int) -> np
 class ProteinVariantEncoder:
     """Protein-aligned known-target variant encoder with explicit unseen-variant side-feature.
 
-    Vocabulary is built strictly inside the training fold (`train_only`), from a
-    frozen published target catalogue (`catalogue_only`), or their union
+    Vocabulary is built strictly inside the training fold (`train_only`), from
+    caller-supplied catalogue pairs (`catalogue_only`), or their union
     (`train_union_catalogue`). Test isolates are encoded strictly through the
-    frozen fitted vocabulary; any distinct eligible variant outside the fitted
+    fitted vocabulary; any distinct eligible variant outside the fitted
     vocabulary is counted in the explicit `unseen_variant_count` column.
     """
 
@@ -180,13 +180,24 @@ class ProteinVariantEncoder:
         )
         if self.target_genes is not None:
             _need(all(bool(g) for g in self.target_genes), "target_genes cannot contain blank names")
-        self.frozen_catalogue_variants: tuple[tuple[str, str], ...] = tuple(
-            sorted({(g.strip(), c.strip()) for g, c in (frozen_catalogue_variants or ())})
-        )
-        for g, c in self.frozen_catalogue_variants:
-            _need(bool(g) and bool(c), "frozen_catalogue_variants cannot contain blank gene/change")
+        raw_catalogue = list(frozen_catalogue_variants or ())
+        cat_pairs: set[tuple[str, str]] = set()
+        for idx, pair in enumerate(raw_catalogue):
+            g, c = pair
+            g_s = g.strip() if isinstance(g, str) else ""
+            c_s = c.strip() if isinstance(c, str) else ""
+            _need(
+                bool(g_s) and bool(c_s),
+                f"frozen_catalogue_variants entry {idx} of {len(raw_catalogue)} has blank gene or change",
+            )
             if self.target_genes is not None:
-                _need(g in self.target_genes, f"catalogue variant gene {g!r} is outside target_genes")
+                _need(
+                    g_s in self.target_genes,
+                    f"frozen_catalogue_variants entry {idx} of {len(raw_catalogue)} is outside target_genes "
+                    f"({len(self.target_genes)} target genes configured)",
+                )
+            cat_pairs.add((g_s, c_s))
+        self.frozen_catalogue_variants: tuple[tuple[str, str], ...] = tuple(sorted(cat_pairs))
         self.vocabulary_mode = vocabulary_mode
         self.min_support = min_support
         self.max_support_margin = max_support_margin
@@ -269,7 +280,7 @@ class BurdenEncoder:
 
     Aggregates per-gene and per-predefined-region counts across canonical
     consequence classes (`synonymous`, `nonsynonymous`, `truncating`, `indel`).
-    Target genes and active-site/region coordinates are frozen prior to fitting;
+    Target genes and active-site/region coordinates are supplied prior to fitting;
     standardization parameters are fit strictly on training rows.
     """
 
@@ -284,25 +295,41 @@ class BurdenEncoder:
         self.target_genes: tuple[str, ...] = tuple(genes)
         self._gene_set: frozenset[str] = frozenset(genes)
 
+        raw_regions = list(regions or ())
         parsed_regions: list[tuple[str, str, int, int]] = []
         seen_reg: set[tuple[str, str]] = set()
-        for reg in regions or ():
-            _need(isinstance(reg, dict), "each region spec must be a dict")
+        for r_idx_in, reg in enumerate(raw_regions):
+            _need(isinstance(reg, dict), f"region spec {r_idx_in} of {len(raw_regions)} must be a dict")
             _need(
                 set(reg.keys()) == {"gene", "region", "start", "end"},
-                f"region spec must have keys gene, region, start, end; got {sorted(reg.keys())}",
+                f"region spec {r_idx_in} of {len(raw_regions)} must have keys gene, region, start, end; got {sorted(reg.keys())}",
             )
             gene = reg["gene"]
             rname = reg["region"]
             start = reg["start"]
             end = reg["end"]
-            _need(isinstance(gene, str) and gene.strip() in self._gene_set,
-                  f"region gene {gene!r} is not in target_genes")
-            _need(isinstance(rname, str) and bool(rname.strip()), "region name must be non-empty string")
-            _need(_is_strict_int(start) and start >= 1, "region start must be integer >= 1")
-            _need(_is_strict_int(end) and end >= start, "region end must be integer >= start")
+            _need(
+                isinstance(gene, str) and gene.strip() in self._gene_set,
+                f"region spec {r_idx_in} of {len(raw_regions)} references a gene outside target_genes "
+                f"({len(self._gene_set)} target genes configured)",
+            )
+            _need(
+                isinstance(rname, str) and bool(rname.strip()),
+                f"region spec {r_idx_in} of {len(raw_regions)} name must be non-empty string",
+            )
+            _need(
+                _is_strict_int(start) and start >= 1,
+                f"region spec {r_idx_in} of {len(raw_regions)} start must be integer >= 1",
+            )
+            _need(
+                _is_strict_int(end) and end >= start,
+                f"region spec {r_idx_in} of {len(raw_regions)} end must be integer >= start",
+            )
             key = (gene.strip(), rname.strip())
-            _need(key not in seen_reg, f"duplicate region specification: {key}")
+            _need(
+                key not in seen_reg,
+                f"region spec {r_idx_in} of {len(raw_regions)} duplicates an earlier region specification",
+            )
             seen_reg.add(key)
             parsed_regions.append((key[0], key[1], start, end))
         self.regions: tuple[tuple[str, str, int, int], ...] = tuple(sorted(parsed_regions))
@@ -335,12 +362,15 @@ class BurdenEncoder:
         for row_i, iso in enumerate(isolates):
             seen_gene_variants: set[tuple[str, str, str]] = set()
             seen_reg_variants: set[tuple[int, str, str]] = set()
-            for entry in iso:
+            for entry_i, entry in enumerate(iso):
                 gene, change, pos_start, pos_end, kind = _parse_variant_entry(entry)
                 if gene not in self._gene_set:
                     continue
-                _need(kind is not None and kind in KIND_TO_BURDEN,
-                      f"BurdenEncoder requires known variant kind, got {kind!r} on {gene}:{change}")
+                _need(
+                    kind is not None and kind in KIND_TO_BURDEN,
+                    f"BurdenEncoder requires known variant kind at isolate {row_i} of {n}, "
+                    f"entry {entry_i} of {len(iso)} (got {kind!r})",
+                )
                 bucket = KIND_TO_BURDEN[kind]
                 ci = cons_idx[bucket]
                 g_key = (gene, change, bucket)
@@ -401,7 +431,7 @@ def load_foundation_manifest(
     """
     if isinstance(manifest_or_path, (str, Path)):
         mpath = Path(manifest_or_path)
-        manifest = json.loads(mpath.read_text(encoding="utf-8"))
+        manifest = EA.loads_json_strict(mpath.read_text(encoding="utf-8"))
         root = mpath.parent if base_dir is None else Path(base_dir)
     else:
         manifest = manifest_or_path

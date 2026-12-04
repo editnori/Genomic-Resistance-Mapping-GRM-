@@ -10,8 +10,9 @@ scores/embeddings, and concatenated hybrid arms) under the EXACT SAME:
   training fold),
 - cohort row support,
 - downstream learner (deterministic pure-NumPy L2-regularized class-balanced
-  logistic regression solved via exact primal/Woodbury Newton-IRLS),
-- regularization grid and tie-breaking rule (larger lambda on exact ties).
+  logistic regression solved via primal/Woodbury Newton-IRLS until the gradient
+  norm falls below tol),
+- regularization grid and tie-breaking rule (larger lambda on ties).
 
 All encoders, screens, scalers, and PCA projections are fit strictly inside
 each training partition (inner training folds during hyperparameter selection,
@@ -146,7 +147,7 @@ PAIRWISE_KEYS = frozenset({
     "delta_log_loss",
 })
 
-GENOME_ID_TOKEN_RE = re.compile(r"(?<![\w.])\d+\.\d+(?!\d)")
+GENOME_ID_SHAPE_RE = re.compile(r"\d+\.\d+")
 
 
 class Refuse(Exception):
@@ -520,8 +521,9 @@ def fit_l2_logistic(
     """Deterministic class-balanced L2-regularized logistic regression (pure NumPy).
 
     Solves min_{w, b} (1/n) sum_i omega_i log(1 + exp(-y'_i (x_i . w + b))) + (lam/2) ||w||^2
-    via exact Newton-IRLS with Armijo line search. Uses a direct (p+1)x(p+1)
-    primal solve when p <= n, and an exact Woodbury n x n SPD solve when p > n.
+    via Newton-IRLS with Armijo line search until the gradient norm falls below
+    `tol`. Uses a direct (p+1)x(p+1) primal solve when p <= n, and a Woodbury
+    n x n SPD solve when p > n.
     """
     _need(lam > 0.0 and math.isfinite(lam), f"lambda must be finite and > 0, got {lam!r}")
     X = np.ascontiguousarray(X, dtype=np.float64)
@@ -593,7 +595,7 @@ def fit_l2_logistic(
             dw = step[:p]
             db = float(step[p])
         else:
-            # Exact Woodbury solve for H_ww = X^T diag(s) X + lam I_p.
+            # Woodbury SPD solve for H_ww = X^T diag(s) X + lam I_p.
             sqrt_s = np.sqrt(s)
             assert K is not None
             M = (K * (sqrt_s[:, None] * sqrt_s[None, :])) / lam
@@ -966,7 +968,7 @@ def _evaluate_arm_fold(
         "constant": constant,
         "calls": fold_calls(te_scores, y[te_idx]),
     }
-    diagnostics = {
+    fit_state = {
         "fold": int(fo["fold"]),
         "picked_lambda": picked_lam,
         "encoder": fitted_encoder,
@@ -975,7 +977,7 @@ def _evaluate_arm_fold(
         "converged": bool(refit["converged"]),
         "null_fit": bool(refit["null_fit"]),
     }
-    return fold_row, te_scores, diagnostics
+    return fold_row, te_scores, fit_state
 
 
 def compare_representations(
@@ -992,8 +994,8 @@ def compare_representations(
 ) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
     """Run fixed-learner comparison across `arms` on identical folds and support.
 
-    Returns `(report, diagnostics)`. `report` is the zero-ID `grm-rep-compare-v1`
-    JSON-ready dict; `diagnostics` holds in-memory fitted objects per arm/fold
+    Returns `(report, fit_states)`. `report` is the zero-ID `grm-rep-compare-v1`
+    JSON-ready dict; `fit_states` holds in-memory fitted objects per arm/fold
     for unit and leakage verification and is never written to the report.
     """
     _need(len(arms) > 0, "at least one representation arm is required")
@@ -1016,21 +1018,21 @@ def compare_representations(
         tested_mask |= fo["test"]
 
     arm_reports: list[dict[str, Any]] = []
-    arm_diagnostics: dict[str, list[dict[str, Any]]] = {}
+    arm_fit_states: dict[str, list[dict[str, Any]]] = {}
     arm_pooled: dict[str, dict[str, Any]] = {}
 
     for arm in arms:
         fold_rows: list[dict[str, Any]] = []
-        fold_diags: list[dict[str, Any]] = []
+        fold_states: list[dict[str, Any]] = []
         for fo in folds:
-            row, _, diag = _evaluate_arm_fold(
+            row, _, st = _evaluate_arm_fold(
                 arm, export.y, fo, plan_info["inner_k"], lam_grid, tol, max_iter
             )
             fold_rows.append(row)
-            fold_diags.append(diag)
+            fold_states.append(st)
         pooled = pooled_metrics(fold_rows)
         arm_pooled[arm.name] = pooled
-        arm_diagnostics[arm.name] = fold_diags
+        arm_fit_states[arm.name] = fold_states
         arm_reports.append({
             "arm": arm.name,
             "kind": arm.kind,
@@ -1094,11 +1096,25 @@ def compare_representations(
         "pairwise_vs_baseline": pairwise,
     }
     validate_report(report, forbidden_ids=export.samples)
-    return report, arm_diagnostics
+    return report, arm_fit_states
+
+
+def _iter_report_strings(obj: Any):
+    """Yield every string key and string value in a JSON object; leave numbers unread."""
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                yield k
+            yield from _iter_report_strings(v)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            yield from _iter_report_strings(item)
 
 
 def validate_report(report: dict[str, Any], forbidden_ids: Sequence[str] | None = None) -> None:
-    """Enforce exact `grm-rep-compare-v1` schema keys and zero-ID hygiene."""
+    """Enforce exact `grm-rep-compare-v1` schema keys and zero-ID string hygiene."""
     _need(set(report.keys()) == REPORT_KEYS, f"report keys mismatch: {sorted(set(report) ^ REPORT_KEYS)}")
     _need(report["format"] == FORMAT, f"unexpected format: {report['format']!r}")
     _need(report["evaluation_revision"] == REVISION, f"unexpected revision: {report['evaluation_revision']!r}")
@@ -1115,11 +1131,16 @@ def validate_report(report: dict[str, Any], forbidden_ids: Sequence[str] | None 
     for pw in report["pairwise_vs_baseline"]:
         _need(set(pw.keys()) == PAIRWISE_KEYS, f"pairwise keys mismatch: {sorted(set(pw) ^ PAIRWISE_KEYS)}")
 
-    if forbidden_ids:
-        id_set = set(forbidden_ids)
-        text = dump_report(report)
-        hits = [m.group(0) for m in GENOME_ID_TOKEN_RE.finditer(text) if m.group(0) in id_set]
-        _need(not hits, f"report leaked {len(hits)} genome id token(s)")
+    fids = tuple(fid for fid in (forbidden_ids or ()) if isinstance(fid, str) and fid)
+    export_id_hits = 0
+    shape_hits = 0
+    for text in _iter_report_strings(report):
+        for fid in fids:
+            if fid in text:
+                export_id_hits += 1
+        shape_hits += len(GENOME_ID_SHAPE_RE.findall(text))
+    _need(export_id_hits == 0, f"report leaked {export_id_hits} export id substring(s) in string fields")
+    _need(shape_hits == 0, f"report matched {shape_hits} genome-id shape token(s) in string fields")
 
 
 def dump_report(report: dict[str, Any]) -> str:

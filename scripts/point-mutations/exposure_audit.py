@@ -3,10 +3,15 @@
 Every pretrained foundation-model representation arm evaluated in Track B must
 carry a validated `grm-rep-exposure-v1` audit record. Validation checks:
 
-1. Model family eligibility: bacterial/prokaryotic sequence or protein models
+1. Model family eligibility (name-based screen; a run plan pins each allowed
+   checkpoint by digest): bacterial/prokaryotic sequence or protein models
    (`esm2`, `evo2`, `prokbert`, `bacformer`) are admitted; mammalian eukaryotic
-   regulatory models (`alphagenome2`) are explicitly refused for bacterial AMR.
-2. Checkpoint identity and training corpus provenance (SHA-256 pinned).
+   regulatory models (`alphagenome2`) are explicitly refused across
+   `model_family`, `checkpoint_id`, `training_corpus.name`, and
+   `training_corpus.sources`, and disallowed taxonomic scopes are normalized
+   before comparison.
+2. Checkpoint identity and training corpus provenance (SHA-256 pinned), with
+   strict JSON parsing refusing duplicate keys.
 3. Three independent exposure axes:
    - `sequence_overlap_status`: whether evaluation genomes/proteins appeared in
      unsupervised pretraining corpora;
@@ -14,8 +19,10 @@ carry a validated `grm-rep-exposure-v1` audit record. Validation checks:
      catalogues influenced model weights;
    - `eval_tuning_status`: whether checkpoint, layer, prompt, or pooling choices
      were touched after inspecting evaluation outcomes.
-4. Deterministic claim-ceiling derivation: unknown or overlapping sequence
-   exposure caps claims at `retrospective_only` (never
+4. Calendar-valid UTC timestamps (`YYYY-MM-DDTHH:MM:SSZ`) not after the run's
+   own clock, required for `verified_disjoint`.
+5. Deterministic claim-ceiling derivation: unknown or overlapping sequence
+   exposure caps claims at `retrospective_only` (not
    `certified_unseen_sequence`); phenotype/catalogue exposure caps at
    `non_independent_retrospective`; evaluation-time tuning caps at
    `contaminated_exploratory`.
@@ -27,6 +34,7 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import re
 import sys
@@ -126,6 +134,41 @@ def _normalize_family_key(raw: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", raw.strip().lower())
 
 
+DISALLOWED_TAXONOMIC_SCOPE_KEYS = frozenset(_normalize_family_key(s) for s in DISALLOWED_TAXONOMIC_SCOPES)
+
+
+def _check_excluded_family_mention(raw: str, field: str) -> None:
+    norm = _normalize_family_key(raw)
+    for excluded_key, reason in EXCLUDED_MODEL_FAMILIES.items():
+        if excluded_key in norm:
+            raise AuditError(f"{field} references excluded model family: {reason}")
+
+
+def _parse_utc_timestamp(raw: str) -> datetime:
+    _need(
+        bool(UTC_TS_RE.fullmatch(raw)),
+        "audit_evidence.checked_at_utc must be ISO-8601 UTC (YYYY-MM-DDTHH:MM:SSZ) or 'unverified'",
+    )
+    try:
+        return datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError as exc:
+        raise AuditError(f"audit_evidence.checked_at_utc is not a valid calendar date/time: {exc}") from exc
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise AuditError(f"exposure audit JSON contains duplicate key: {key!r}")
+        out[key] = val
+    return out
+
+
+def loads_json_strict(text: str) -> Any:
+    """Parse JSON while refusing repeated keys in any object."""
+    return json.loads(text, object_pairs_hook=_reject_duplicate_keys)
+
+
 def _require_nonempty_str(value: Any, field: str, max_len: int = 256) -> str:
     _need(isinstance(value, str), f"{field} must be a string")
     stripped = value.strip()
@@ -181,9 +224,22 @@ def derive_claim_ceiling(
     return "certified_unseen_sequence", reasons
 
 
-def validate_exposure_audit(record: Any) -> dict[str, Any]:
+def validate_exposure_audit(
+    record: Any,
+    *,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
     """Strictly validate a `grm-rep-exposure-v1` audit dict and return a normalized copy."""
     _need(isinstance(record, dict), "exposure audit record must be a JSON object")
+
+    if now_utc is None:
+        ref_now = datetime.now(timezone.utc)
+    else:
+        _need(
+            isinstance(now_utc, datetime) and now_utc.tzinfo is not None,
+            "now_utc must be a timezone-aware datetime",
+        )
+        ref_now = now_utc.astimezone(timezone.utc)
 
     keys = set(record.keys())
     missing = sorted(REQUIRED_TOP_KEYS - keys)
@@ -194,15 +250,14 @@ def validate_exposure_audit(record: Any) -> dict[str, Any]:
     _need(record["format"] == FORMAT, f"exposure audit format must be {FORMAT!r}, got {record['format']!r}")
 
     raw_family = _require_nonempty_str(record["model_family"], "model_family", max_len=64)
-    norm_family = _normalize_family_key(raw_family)
-    if norm_family in EXCLUDED_MODEL_FAMILIES:
-        raise AuditError(EXCLUDED_MODEL_FAMILIES[norm_family])
+    _check_excluded_family_mention(raw_family, "model_family")
     _need(
         raw_family in ALLOWED_MODEL_FAMILIES,
         f"unsupported model_family {raw_family!r}; allowed: {sorted(ALLOWED_MODEL_FAMILIES)}",
     )
 
     checkpoint_id = _require_nonempty_str(record["checkpoint_id"], "checkpoint_id", max_len=256)
+    _check_excluded_family_mention(checkpoint_id, "checkpoint_id")
     checkpoint_sha256 = record["checkpoint_sha256"]
     _need(
         isinstance(checkpoint_sha256, str) and bool(SHA256_RE.fullmatch(checkpoint_sha256)),
@@ -214,13 +269,17 @@ def validate_exposure_audit(record: Any) -> dict[str, Any]:
     c_keys = set(corpus.keys())
     _need(c_keys == REQUIRED_CORPUS_KEYS, f"training_corpus keys must be {sorted(REQUIRED_CORPUS_KEYS)}, got {sorted(c_keys)}")
     corpus_name = _require_nonempty_str(corpus["name"], "training_corpus.name")
+    _check_excluded_family_mention(corpus_name, "training_corpus.name")
     corpus_ver = _require_nonempty_str(corpus["version_or_cutoff"], "training_corpus.version_or_cutoff", max_len=128)
     sources = corpus["sources"]
     _need(isinstance(sources, list) and len(sources) > 0, "training_corpus.sources must be a non-empty list")
     norm_sources = [_require_nonempty_str(s, f"training_corpus.sources[{i}]", max_len=128) for i, s in enumerate(sources)]
+    for i, src in enumerate(norm_sources):
+        _check_excluded_family_mention(src, f"training_corpus.sources[{i}]")
     tax_scope = _require_nonempty_str(corpus["taxonomic_scope"], "training_corpus.taxonomic_scope", max_len=64)
+    norm_scope = _normalize_family_key(tax_scope)
     _need(
-        tax_scope.lower() not in DISALLOWED_TAXONOMIC_SCOPES,
+        norm_scope not in DISALLOWED_TAXONOMIC_SCOPE_KEYS,
         f"training_corpus.taxonomic_scope {tax_scope!r} is incompatible with bacterial genomes",
     )
 
@@ -241,11 +300,20 @@ def validate_exposure_audit(record: Any) -> dict[str, Any]:
     ev_method = _require_nonempty_str(evidence["method"], "audit_evidence.method", max_len=256)
     ev_checked = evidence["checked_at_utc"]
     _need(
-        isinstance(ev_checked, str) and (ev_checked == "unverified" or bool(UTC_TS_RE.fullmatch(ev_checked))),
+        isinstance(ev_checked, str),
         "audit_evidence.checked_at_utc must be ISO-8601 UTC (YYYY-MM-DDTHH:MM:SSZ) or 'unverified'",
     )
-    if seq_status == "verified_disjoint":
-        _need(ev_checked != "unverified", "verified_disjoint sequence_overlap_status requires a checked_at_utc timestamp")
+    if ev_checked == "unverified":
+        _need(
+            seq_status != "verified_disjoint",
+            "verified_disjoint sequence_overlap_status requires a checked_at_utc timestamp",
+        )
+    else:
+        parsed_ts = _parse_utc_timestamp(ev_checked)
+        _need(
+            parsed_ts <= ref_now,
+            f"audit_evidence.checked_at_utc {ev_checked!r} is after the run clock",
+        )
     ev_notes = evidence["notes"]
     _need(isinstance(ev_notes, str) and len(ev_notes) <= 1024, "audit_evidence.notes must be a string (<= 1024 chars)")
 
@@ -316,14 +384,18 @@ def min_claim_ceiling(ceilings: list[str]) -> str:
     return min(ceilings, key=lambda c: CLAIM_CEILING_RANK[c])
 
 
-def load_and_validate(path: str | Path) -> dict[str, Any]:
-    """Load an exposure audit JSON file and validate it."""
+def load_and_validate(
+    path: str | Path,
+    *,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Load an exposure audit JSON file (refusing duplicate keys) and validate it."""
     p = Path(path)
     try:
-        raw = json.loads(p.read_text(encoding="utf-8"))
+        raw = loads_json_strict(p.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         raise AuditError(f"cannot read exposure audit {p}: {exc}") from exc
-    return validate_exposure_audit(raw)
+    return validate_exposure_audit(raw, now_utc=now_utc)
 
 
 def main(argv: list[str] | None = None) -> int:
