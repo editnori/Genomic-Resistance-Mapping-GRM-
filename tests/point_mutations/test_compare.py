@@ -8,18 +8,22 @@ or residue coordinate is used.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
+import math
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
 from tests.point_mutations.common import (
     C7_SCAN,
     CMP,
+    EA,
     FT,
     SCAN_SCRIPT,
     SCRIPTS_DIR,
@@ -121,6 +125,77 @@ class L2LogisticSolverAndScreeningTests(unittest.TestCase):
         self.assertAlmostEqual(pooled["vme"], 0.3, places=12)
         self.assertAlmostEqual(pooled["me"], 0.2, places=12)
         self.assertAlmostEqual(pooled["log_loss"], 0.5, places=12)
+
+    def test_fold_calls_and_pooled_log_loss_pin_outer_1e4_clip(self):
+        # Predicted scores past the 1e-4 clip must clip to [1e-4, 1 - 1e-4], NOT 1e-9.
+        scores_extreme = np.array([1e-12, 1.0 - 1e-12], dtype=np.float64)
+        labels = np.array([True, False], dtype=bool)
+        calls = CMP.fold_calls(scores_extreme, labels)
+        expected_one = -math.log(1e-4)
+        self.assertAlmostEqual(calls["loss_sum"], 2.0 * expected_one, places=10)
+        pooled = CMP.pooled_metrics([{"calls": calls}])
+        self.assertAlmostEqual(pooled["log_loss"], expected_one, places=10)
+
+        # Boundary scores 0.0 and 1.0 on both wrong and right labels clip to [1e-4, 1 - 1e-4].
+        calls_right = CMP.fold_calls(np.array([1.0, 0.0], dtype=np.float64), labels)
+        self.assertAlmostEqual(calls_right["loss_sum"], 2.0 * (-math.log(1.0 - 1e-4)), places=10)
+
+        # Inner balanced log loss pins the 1e-9 inner clip (exact float64 evaluation at 1 - (1 - 1e-9)).
+        inner_extreme = CMP.inner_balanced_log_loss(np.array([0.0, 1.0], dtype=np.float64), labels)
+        self.assertAlmostEqual(inner_extreme, -math.log(1e-9), places=6)
+
+    def test_inner_grid_rejects_unconverged_lambda_point(self):
+        # Construct a balanced separable fold where lam=1e-3 fails to converge in max_iter=3
+        # yet has much lower inner loss than converged lam=10.0 and lam=100.0.
+        n_tr = 24
+        n_te = 12
+        n_all = n_tr + n_te
+        y = np.array([i % 2 == 0 for i in range(n_all)], dtype=bool)
+        x = np.where(y, 2.0, -2.0)[:, None]
+        train_mask = np.zeros(n_all, dtype=bool)
+        train_mask[:n_tr] = True
+        test_mask = ~train_mask
+        inner = np.full(n_all, -1, dtype=np.int64)
+        for j in range(3):
+            inner[j * 8 : (j + 1) * 8] = j
+        fo = {"fold": 0, "train": train_mask, "test": test_mask, "inner": inner}
+
+        # Verify prerequisites directly on inner split 0.
+        in_tr_0 = np.flatnonzero(train_mask & (inner != 0))
+        in_va_0 = np.flatnonzero(train_mask & (inner == 0))
+        fit_small = CMP.fit_l2_logistic(x[in_tr_0], y[in_tr_0], 1e-3, tol=CMP.DEFAULT_TOL, max_iter=3)
+        fit_mid = CMP.fit_l2_logistic(x[in_tr_0], y[in_tr_0], 10.0, tol=CMP.DEFAULT_TOL, max_iter=3)
+        fit_big = CMP.fit_l2_logistic(x[in_tr_0], y[in_tr_0], 100.0, tol=CMP.DEFAULT_TOL, max_iter=3)
+        self.assertFalse(fit_small["converged"])
+        self.assertTrue(fit_mid["converged"])
+        self.assertTrue(fit_big["converged"])
+        loss_small = CMP.inner_balanced_log_loss(
+            CMP.predict_l2_logistic(x[in_va_0], fit_small["coef"], fit_small["intercept"]),
+            y[in_va_0],
+        )
+        loss_mid = CMP.inner_balanced_log_loss(
+            CMP.predict_l2_logistic(x[in_va_0], fit_mid["coef"], fit_mid["intercept"]),
+            y[in_va_0],
+        )
+        self.assertLess(loss_small, loss_mid)
+
+        arm = CMP.ArmSpec(
+            "separable_probe",
+            "synthetic_probe",
+            lambda tr, ev, y_tr: (x[tr], x[ev], None),
+        )
+        row, _, _ = CMP._evaluate_arm_fold(
+            arm,
+            y,
+            fo,
+            3,
+            (1e-3, 10.0, 100.0),
+            CMP.DEFAULT_TOL,
+            max_iter=3,
+        )
+        # Unconverged 1e-3 must be rejected; converged 10.0 beats converged 100.0.
+        self.assertEqual(row["picked_lambda"], 10.0)
+        self.assertEqual(row["converged"], 1)
 
 
 class CompareEndToEndTests(unittest.TestCase):
@@ -281,6 +356,151 @@ class CompareEndToEndTests(unittest.TestCase):
             with self.assertRaisesRegex(CMP.Refuse, "export id substring"):
                 CMP.compare_representations(leaky_export, "lineage", 42, [arm_kmer])
 
+    def test_validate_report_refuses_genome_id_as_dict_key_and_glued_unlisted_shapes(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path, id_mode="non_db")
+            export = CMP.ExportDataset(fx["export_dir"])
+            _, _, floor, _ = CMP.load_folds(export, "lineage", 42)
+            arm_kmer = CMP.make_kmer31_arm(export, floor=floor)
+            adapter = FT.FoundationScoreAdapter(fx["foundation_file"], export_meta=export.meta, pca_components=4)
+            arm_esm = CMP.make_foundation_arm(adapter)
+            report, _ = CMP.compare_representations(export, "lineage", 42, [arm_kmer, arm_esm])
+
+            non_db_id = export.samples[0]
+            unlisted_id = synthetic_genome_shape_ids(2, seed=911)[1]
+
+            # Dict-key plants inside dicts without fixed-key schema checks (value is numeric 0, not a string).
+            p_key_lc = copy.deepcopy(report)
+            p_key_lc["learner_control"][unlisted_id] = 0
+            with self.assertRaisesRegex(CMP.Refuse, "genome-id shape"):
+                CMP.validate_report(p_key_lc, forbidden_ids=export.samples)
+
+            p_key_audit = copy.deepcopy(report)
+            p_key_audit["arms"][1]["exposure_audits"][0][unlisted_id] = 0
+            with self.assertRaisesRegex(CMP.Refuse, "genome-id shape"):
+                CMP.validate_report(p_key_audit, forbidden_ids=export.samples)
+
+            p_key_export = copy.deepcopy(report)
+            p_key_export["learner_control"][non_db_id] = 0
+            with self.assertRaisesRegex(CMP.Refuse, "export id substring"):
+                CMP.validate_report(p_key_export, forbidden_ids=export.samples)
+
+            # Unlisted genome-shaped tokens glued after a letter, after '_', before letters, and between letters.
+            glued_forms = (
+                ("after_letter", f"prefix{unlisted_id}"),
+                ("after_underscore", f"zq_{unlisted_id}"),
+                ("before_letters", f"{unlisted_id}suffix"),
+                ("between_letters", f"a{unlisted_id}b"),
+            )
+            for label, glued in glued_forms:
+                with self.subTest(glued_form=label):
+                    p_glued = copy.deepcopy(report)
+                    p_glued["arms"][1]["exposure_audits"][0]["checkpoint_id"] = glued
+                    with self.assertRaisesRegex(CMP.Refuse, "genome-id shape"):
+                        CMP.validate_report(p_glued, forbidden_ids=export.samples)
+
+    def test_dotted_version_in_audit_refused_at_manifest_load_before_any_fit(self):
+        script = SCRIPTS_DIR / "compare.py"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            dotted_cases = (
+                ("corpus_version", lambda a: a["training_corpus"].__setitem__("version_or_cutoff", "2021.04")),
+                ("checkpoint_version", lambda a: a.__setitem__("checkpoint_id", "synthetic/esm2_v1.5")),
+                ("corpus_name", lambda a: a["training_corpus"].__setitem__("name", "Corpus 2.0")),
+                ("corpus_source", lambda a: a["training_corpus"].__setitem__("sources", ["UniRef50", "RefSeq 2021.04"])),
+                ("audit_notes", lambda a: a["audit_evidence"].__setitem__("notes", "Audit v1.5 record.")),
+            )
+            for label, mutator in dotted_cases:
+                with self.subTest(case=label):
+                    bad_fdoc = copy.deepcopy(fx["foundation_doc"])
+                    mutator(bad_fdoc["exposure_audit"])
+                    bad_path = td_path / f"dotted_{label}.json"
+                    bad_path.write_text(json.dumps(bad_fdoc), encoding="utf-8")
+                    out_path = td_path / f"out_{label}.json"
+
+                    # Prove refusal occurs during manifest load before fit_l2_logistic is ever invoked.
+                    err_chunks: list[str] = []
+
+                    class _ErrSink:
+                        def write(self, s: str) -> int:
+                            err_chunks.append(s)
+                            return len(s)
+
+                    with mock.patch.object(CMP, "fit_l2_logistic", wraps=CMP.fit_l2_logistic) as fit_spy:
+                        with mock.patch.object(sys, "stderr", _ErrSink()):
+                            rc = CMP.main([
+                                "run",
+                                "--export",
+                                str(fx["export_dir"]),
+                                "--scheme",
+                                "lineage",
+                                "--seed",
+                                "42",
+                                "--foundation",
+                                str(bad_path),
+                                "--out",
+                                str(out_path),
+                            ])
+                        self.assertEqual(rc, 1)
+                        self.assertEqual(fit_spy.call_count, 0)
+                        self.assertFalse(out_path.exists())
+                        err_text = "".join(err_chunks)
+                        self.assertTrue(err_text.startswith("compare.py: refused: "))
+                        self.assertIn("genome-id shape", err_text)
+                        self.assertNotIn("Traceback", err_text)
+
+            # Also verify via CLI subprocess for corpus 2021.04 and checkpoint v1.5.
+            for label in ("corpus_version", "checkpoint_version"):
+                with self.subTest(cli_case=label):
+                    bad_path = td_path / f"dotted_{label}.json"
+                    out_path = td_path / f"cli_out_{label}.json"
+                    done = subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-B",
+                            str(script),
+                            "run",
+                            "--export",
+                            str(fx["export_dir"]),
+                            "--scheme",
+                            "lineage",
+                            "--seed",
+                            "42",
+                            "--foundation",
+                            str(bad_path),
+                            "--out",
+                            str(out_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(done.returncode, 1)
+                    self.assertEqual(done.stdout, "")
+                    self.assertNotIn("Traceback", done.stderr)
+                    self.assertTrue(done.stderr.startswith("compare.py: refused: "))
+                    self.assertIn("genome-id shape", done.stderr)
+                    self.assertEqual(len(done.stderr.strip().splitlines()), 1)
+                    self.assertFalse(out_path.exists())
+
+            # Direct compare_representations call with dotted audit also refuses before any arm builds/fits.
+            export = CMP.ExportDataset(fx["export_dir"])
+            bad_audit = EA.validate_exposure_audit(fx["foundation_doc"]["exposure_audit"])
+            bad_audit["training_corpus"]["version_or_cutoff"] = "2021.04"
+            build_calls = []
+
+            def _should_not_run(tr, ev, y_tr):
+                build_calls.append(1)
+                return np.zeros((tr.shape[0], 0), dtype=np.float64), np.zeros((ev.shape[0], 0), dtype=np.float64), None
+
+            arm_bad = CMP.ArmSpec("bad_audit_arm", "foundation", _should_not_run, exposure_audits=[bad_audit])
+            with self.assertRaisesRegex(CMP.Refuse, "genome-id shape"):
+                CMP.compare_representations(export, "lineage", 42, [arm_bad])
+            self.assertEqual(build_calls, [])
+
     def test_load_folds_refuses_split_duplicate_group_and_one_class_test_fold(self):
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -404,6 +624,234 @@ class CompareEndToEndTests(unittest.TestCase):
             )
             self.assertEqual(done_bad.returncode, 1)
             self.assertIn("sha256 mismatch", done_bad.stderr)
+
+    def test_cli_refuses_all_broken_input_file_shapes_without_traceback(self):
+        script = SCRIPTS_DIR / "compare.py"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            base_meta = json.loads((fx["export_dir"] / "dataset.json").read_text(encoding="utf-8"))
+            base_matrix = (fx["export_dir"] / "matrix.bin").read_bytes()
+            base_fold = json.loads(fx["fold_file"].read_text(encoding="utf-8"))
+            base_vars = json.loads(fx["variants_file"].read_text(encoding="utf-8"))
+            base_found = json.loads(fx["foundation_file"].read_text(encoding="utf-8"))
+            first_sample = fx["samples"][0]
+            first_locus = fx["target_genes"][0]
+
+            def _make_export(tag: str, meta_bytes: bytes | None, *, include_matrix: bool = True, meta_is_dir: bool = False) -> Path:
+                edir = td_path / f"exp_{tag}"
+                edir.mkdir(parents=True, exist_ok=True)
+                if include_matrix:
+                    (edir / "matrix.bin").write_bytes(base_matrix)
+                if meta_is_dir:
+                    (edir / "dataset.json").mkdir()
+                elif meta_bytes is not None:
+                    (edir / "dataset.json").write_bytes(meta_bytes)
+                return edir
+
+            def _meta_with(mutator) -> bytes:
+                m = copy.deepcopy(base_meta)
+                mutator(m)
+                return json.dumps(m).encode("utf-8")
+
+            def _meta_drop(key: str) -> bytes:
+                return _meta_with(lambda m: m.pop(key, None))
+
+            def _write_bytes(name: str, payload: bytes) -> Path:
+                p = td_path / name
+                p.write_bytes(payload)
+                return p
+
+            def _write_json(name: str, obj) -> Path:
+                return _write_bytes(name, json.dumps(obj).encode("utf-8"))
+
+            def _run_expect_refused(case_name: str, extra_args: list[str], *, out_path: Path | None = None) -> None:
+                target_out = out_path if out_path is not None else (td_path / f"refused_{case_name}.json")
+                done = subprocess.run(
+                    [sys.executable, "-I", "-B", str(script), "run", *extra_args, "--out", str(target_out)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(done.returncode, 1, f"{case_name}: expected rc=1, got {done.returncode}; stderr={done.stderr!r}")
+                self.assertEqual(done.stdout, "", f"{case_name}: unexpected stdout={done.stdout!r}")
+                self.assertNotIn("Traceback", done.stderr, f"{case_name}: leaked traceback:\n{done.stderr}")
+                self.assertNotIn("Traceback", done.stdout, f"{case_name}: leaked traceback:\n{done.stdout}")
+                self.assertTrue(
+                    done.stderr.startswith("compare.py: refused: "),
+                    f"{case_name}: unexpected refusal format: {done.stderr!r}",
+                )
+                self.assertEqual(
+                    len(done.stderr.strip().splitlines()),
+                    1,
+                    f"{case_name}: expected single refusal line, got {done.stderr!r}",
+                )
+                if out_path is None:
+                    self.assertFalse(target_out.exists(), f"{case_name}: refused run wrote output file")
+
+            # Build 40+ broken input file cases across export, matrix, fold-file, variants, foundation, and out.
+            broken_cases: list[tuple[str, list[str], Path | None]] = []
+
+            # --- Export dataset.json & matrix.bin cases ---
+            broken_cases.append(("export_missing_dir", ["--export", str(td_path / "no_such_dir"), "--scheme", "lineage", "--seed", "42"], None))
+            broken_cases.append(("export_missing_meta", ["--export", str(_make_export("no_meta", None)), "--scheme", "lineage", "--seed", "42"], None))
+            broken_cases.append(("export_meta_is_dir", ["--export", str(_make_export("meta_dir", None, meta_is_dir=True)), "--scheme", "lineage", "--seed", "42"], None))
+            broken_cases.append(("export_non_utf8", ["--export", str(_make_export("non_utf8", b"\xff\xfe\x00\x80")), "--scheme", "lineage", "--seed", "42"], None))
+            broken_cases.append(("export_not_json", ["--export", str(_make_export("not_json", b"{broken json")), "--scheme", "lineage", "--seed", "42"], None))
+            for top_label, top_bytes in (
+                ("top_list", b"[1, 2, 3]\n"),
+                ("top_int", b"123\n"),
+                ("top_str", b'"text"\n'),
+                ("top_bool", b"true\n"),
+                ("top_null", b"null\n"),
+            ):
+                edir = _make_export(f"meta_{top_label}", top_bytes)
+                broken_cases.append((f"export_{top_label}", ["--export", str(edir), "--scheme", "lineage", "--seed", "42"], None))
+
+            for missing_key in (
+                "id",
+                "input_fingerprint",
+                "samples",
+                "resistant",
+                "rows",
+                "cols",
+                "words",
+                "matrix_sha256",
+                "min_support",
+                "inner_folds",
+            ):
+                edir = _make_export(f"drop_{missing_key}", _meta_drop(missing_key))
+                broken_cases.append((f"export_missing_{missing_key}", ["--export", str(edir), "--scheme", "lineage", "--seed", "42"], None))
+
+            bad_meta_mutations = (
+                ("rev_bool", lambda m: m.__setitem__("evaluation_revision", True)),
+                ("samples_int", lambda m: m.__setitem__("samples", 123)),
+                ("samples_elem_int", lambda m: m["samples"].__setitem__(0, 999)),
+                ("resistant_int", lambda m: m.__setitem__("resistant", 123)),
+                ("resistant_str_elem", lambda m: m["resistant"].__setitem__(0, "true")),
+                ("rows_bool", lambda m: m.__setitem__("rows", True)),
+                ("rows_str", lambda m: m.__setitem__("rows", "80")),
+                ("cols_bool", lambda m: m.__setitem__("cols", True)),
+                ("words_bool", lambda m: m.__setitem__("words", True)),
+                ("splits_int", lambda m: m.__setitem__("splits", 123)),
+                ("splits_plan_null", lambda m: m.__setitem__("splits", [{"plan": None}])),
+                ("plan_k_bool", lambda m: (m["splits"][0]["plan"].__setitem__("k", True), m["splits"][0]["plan"].__setitem__("sha256", CMP.canonical_plan_sha256(m["splits"][0]["plan"])))),
+                ("plan_outer_bad", lambda m: (m["splits"][0]["plan"].__setitem__("outer", ["bad"] * len(m["samples"])), m["splits"][0]["plan"].__setitem__("sha256", CMP.canonical_plan_sha256(m["splits"][0]["plan"])))),
+                ("plan_inner_bad", lambda m: (m["splits"][0]["plan"].__setitem__("inner", "bad"), m["splits"][0]["plan"].__setitem__("sha256", CMP.canonical_plan_sha256(m["splits"][0]["plan"])))),
+                ("dups_bool_idx", lambda m: m.__setitem__("duplicates", [[True, 1]])),
+                ("dups_oob_idx", lambda m: m.__setitem__("duplicates", [[0, 9999]])),
+            )
+            for tag, fn in bad_meta_mutations:
+                edir = _make_export(f"mut_{tag}", _meta_with(fn))
+                broken_cases.append((f"export_{tag}", ["--export", str(edir), "--scheme", "lineage", "--seed", "42"], None))
+
+            edir_no_mat = _make_export("no_matrix", json.dumps(base_meta).encode("utf-8"), include_matrix=False)
+            broken_cases.append(("export_missing_matrix", ["--export", str(edir_no_mat), "--scheme", "lineage", "--seed", "42"], None))
+
+            # --- Fold-file (study-whole) broken cases ---
+            ff_dir = td_path / "fold_is_dir"
+            ff_dir.mkdir()
+            ff_cases = (
+                ("missing", td_path / "missing_fold.json"),
+                ("dir", ff_dir),
+                ("non_utf8", _write_bytes("fold_non_utf8.json", b"\xff\xfe\x00\x80")),
+                ("not_json", _write_bytes("fold_not_json.json", b"{not json")),
+                ("top_list", _write_bytes("fold_list.json", b"[]\n")),
+                ("top_null", _write_bytes("fold_null.json", b"null\n")),
+                ("missing_test", _write_json("fold_no_test.json", {k: v for k, v in base_fold.items() if k != "test"})),
+                ("missing_train", _write_json("fold_no_train.json", {k: v for k, v in base_fold.items() if k != "train"})),
+                ("missing_unused", _write_json("fold_no_unused.json", {k: v for k, v in base_fold.items() if k != "unused"})),
+                ("test_int", _write_json("fold_test_int.json", {**base_fold, "test": 123})),
+                ("test_elem_int", _write_json("fold_test_elem_int.json", {**base_fold, "test": [123]})),
+                ("test_flat_str", _write_json("fold_test_flat.json", {**base_fold, "test": [first_sample]})),
+                ("train_null", _write_json("fold_train_null.json", {**base_fold, "train": None})),
+                ("unused_elem_int", _write_json("fold_unused_int.json", {**base_fold, "unused": [123]})),
+            )
+            for tag, fpath in ff_cases:
+                broken_cases.append((
+                    f"fold_{tag}",
+                    ["--export", str(fx["export_dir"]), "--scheme", "study-whole", "--seed", "42", "--fold-file", str(fpath)],
+                    None,
+                ))
+
+            # --- Variants manifest broken cases ---
+            v_iso_null = copy.deepcopy(base_vars)
+            v_iso_null["isolates"][first_sample] = None
+            v_iso_int = copy.deepcopy(base_vars)
+            v_iso_int["isolates"][first_sample] = 123
+            v_iso_bad_entry = copy.deepcopy(base_vars)
+            v_iso_bad_entry["isolates"][first_sample] = [{"gene": first_locus, "change": "syn-mis-0010", "pos": True, "kind": "missense"}]
+            v_tg_int = copy.deepcopy(base_vars)
+            v_tg_int["target_genes"] = 123
+            v_reg_int = copy.deepcopy(base_vars)
+            v_reg_int["regions"] = 123
+
+            var_cases = (
+                ("missing", td_path / "missing_vars.json"),
+                ("non_utf8", _write_bytes("vars_non_utf8.json", b"\xff\xfe\x00\x80")),
+                ("not_json", _write_bytes("vars_not_json.json", b"{not json")),
+                ("top_list", _write_bytes("vars_list.json", b"[]\n")),
+                ("iso_null", _write_json("vars_iso_null.json", v_iso_null)),
+                ("iso_int", _write_json("vars_iso_int.json", v_iso_int)),
+                ("iso_pos_bool", _write_json("vars_iso_pos_bool.json", v_iso_bad_entry)),
+                ("tg_int", _write_json("vars_tg_int.json", v_tg_int)),
+                ("regions_int", _write_json("vars_reg_int.json", v_reg_int)),
+            )
+            for tag, vpath in var_cases:
+                broken_cases.append((
+                    f"variants_{tag}",
+                    ["--export", str(fx["export_dir"]), "--scheme", "lineage", "--seed", "42", "--variants", str(vpath)],
+                    None,
+                ))
+
+            # --- Foundation manifest broken cases ---
+            f_val_bool = copy.deepcopy(base_found)
+            f_val_bool["values"][0][0] = True
+            bad_zip_npy = _write_bytes("cli_corrupt.npy", b"PK\x03\x04corrupt")
+            f_bad_npy = copy.deepcopy(base_found)
+            del f_bad_npy["values"]
+            f_bad_npy["values_npy"] = bad_zip_npy.name
+            f_bad_npy["values_sha256"] = hashlib.sha256(bad_zip_npy.read_bytes()).hexdigest()
+
+            found_cases = (
+                ("missing", td_path / "missing_found.json"),
+                ("non_utf8", _write_bytes("found_non_utf8.json", b"\xff\xfe\x00\x80")),
+                ("not_json", _write_bytes("found_not_json.json", b"{not json")),
+                ("top_list", _write_bytes("found_list.json", b"[]\n")),
+                ("val_bool", _write_json("found_val_bool.json", f_val_bool)),
+                ("corrupt_npy", _write_json("found_corrupt_npy.json", f_bad_npy)),
+            )
+            for tag, fpath in found_cases:
+                broken_cases.append((
+                    f"foundation_{tag}",
+                    ["--export", str(fx["export_dir"]), "--scheme", "lineage", "--seed", "42", "--foundation", str(fpath)],
+                    None,
+                ))
+
+            # --- Output path is an existing directory (OSError on write_atomic) ---
+            out_dir = td_path / "out_is_dir"
+            out_dir.mkdir()
+            broken_cases.append((
+                "out_is_dir",
+                ["--export", str(fx["export_dir"]), "--scheme", "lineage", "--seed", "42"],
+                out_dir,
+            ))
+
+            self.assertGreaterEqual(len(broken_cases), 50)
+            for case_name, extra_args, out_override in broken_cases:
+                with self.subTest(broken_case=case_name):
+                    _run_expect_refused(case_name, extra_args, out_path=out_override)
+
+            # Direct Python API loaders must also convert decode/parse/schema errors into Refuse or FeatureError at load time.
+            clean_export = CMP.ExportDataset(fx["export_dir"])
+            with self.assertRaisesRegex(CMP.Refuse, "not valid UTF-8"):
+                CMP.ExportDataset(td_path / "exp_non_utf8")
+            with self.assertRaisesRegex(CMP.Refuse, "not valid JSON"):
+                CMP.ExportDataset(td_path / "exp_not_json")
+            with self.assertRaises(FT.FeatureError):
+                CMP._load_variants_manifest(td_path / "vars_iso_pos_bool.json", clean_export)
+            with self.assertRaisesRegex(CMP.Refuse, "target_genes"):
+                CMP._load_variants_manifest(td_path / "vars_tg_int.json", clean_export)
 
 
 if __name__ == "__main__":

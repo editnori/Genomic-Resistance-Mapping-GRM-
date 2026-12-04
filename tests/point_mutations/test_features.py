@@ -133,6 +133,44 @@ class ProteinVariantEncoderTests(unittest.TestCase):
         self.assertNotIn(loc_out, msg)
         self.assertNotIn(chg_out, msg)
 
+    def test_blank_catalogue_gene_or_change_refused_without_printing_tokens(self):
+        loc_secret = synthetic_locus(78)
+        chg_secret = synthetic_change("secret", 777)
+
+        for blank_change in ("", "   "):
+            with self.subTest(blank_change=blank_change):
+                with self.assertRaises(FT.FeatureError) as ctx_chg:
+                    FT.ProteinVariantEncoder(
+                        target_genes=[loc_secret],
+                        frozen_catalogue_variants=[(loc_secret, blank_change)],
+                    )
+                msg_chg = str(ctx_chg.exception)
+                self.assertIn("entry 0 of 1", msg_chg)
+                self.assertIn("blank gene or change", msg_chg)
+                self.assertNotIn(loc_secret, msg_chg)
+
+        for blank_gene in ("", "   "):
+            with self.subTest(blank_gene=blank_gene):
+                with self.assertRaises(FT.FeatureError) as ctx_gene:
+                    FT.ProteinVariantEncoder(
+                        target_genes=[loc_secret],
+                        frozen_catalogue_variants=[(blank_gene, chg_secret)],
+                    )
+                msg_gene = str(ctx_gene.exception)
+                self.assertIn("entry 0 of 1", msg_gene)
+                self.assertIn("blank gene or change", msg_gene)
+                self.assertNotIn(chg_secret, msg_gene)
+
+        for bad_tg in (123, loc_secret, [123], [""]):
+            with self.subTest(bad_target_genes=bad_tg):
+                with self.assertRaises(FT.FeatureError):
+                    FT.ProteinVariantEncoder(target_genes=bad_tg)
+
+        for bad_cat in (123, [(loc_secret,)], [(loc_secret, chg_secret, "extra")]):
+            with self.subTest(bad_catalogue=bad_cat):
+                with self.assertRaises(FT.FeatureError):
+                    FT.ProteinVariantEncoder(target_genes=[loc_secret], frozen_catalogue_variants=bad_cat)
+
     def test_transform_before_fit_raises(self):
         enc = FT.ProteinVariantEncoder()
         with self.assertRaises(FT.FeatureError):
@@ -244,6 +282,32 @@ class BurdenEncoderTests(unittest.TestCase):
         self.assertIn("isolate 0 of 1, entry 0 of 1", msg_kind)
         self.assertNotIn(loc_1, msg_kind)
         self.assertNotIn(chg_bad, msg_kind)
+
+    def test_region_start_zero_negative_bool_and_malformed_inputs_refused(self):
+        loc_1 = synthetic_locus(1)
+        reg_1 = synthetic_region(1)
+
+        for bad_start in (0, -1, True):
+            with self.subTest(bad_start=bad_start):
+                with self.assertRaisesRegex(FT.FeatureError, "start must be integer >= 1"):
+                    FT.BurdenEncoder(
+                        target_genes=[loc_1],
+                        regions=[{"gene": loc_1, "region": reg_1, "start": bad_start, "end": 10}],
+                    )
+
+        with self.assertRaisesRegex(FT.FeatureError, "end must be integer >= start"):
+            FT.BurdenEncoder(
+                target_genes=[loc_1],
+                regions=[{"gene": loc_1, "region": reg_1, "start": 1, "end": True}],
+            )
+
+        for bad_tg in (123, loc_1, [123], []):
+            with self.subTest(bad_target_genes=bad_tg):
+                with self.assertRaises(FT.FeatureError):
+                    FT.BurdenEncoder(target_genes=bad_tg)
+
+        with self.assertRaises(FT.FeatureError):
+            FT.BurdenEncoder(target_genes=[loc_1], regions=123)
 
 
 class FoundationScoreAdapterTests(unittest.TestCase):
@@ -445,6 +509,73 @@ class FoundationScoreAdapterTests(unittest.TestCase):
             ad_imp = FT.FoundationScoreAdapter(with_nan, export_meta=fx["export_meta"], impute_missing=True)
             X_imp = ad_imp.fit_transform(np.arange(30, dtype=np.int64))
             self.assertTrue(np.all(np.isfinite(X_imp)))
+
+    def test_foundation_manifest_refuses_broken_files_bad_npy_and_dotted_audit_versions(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+
+            # Missing, non-UTF-8, non-JSON, and non-object manifests raise FeatureError.
+            missing_path = td_path / "missing_manifest.json"
+            non_utf8 = td_path / "non_utf8_manifest.json"
+            non_utf8.write_bytes(b"\xff\xfe\x00\x80")
+            bad_json = td_path / "bad_json_manifest.json"
+            bad_json.write_text("{broken json", encoding="utf-8")
+            top_list = td_path / "top_list_manifest.json"
+            top_list.write_text("[1, 2]\n", encoding="utf-8")
+
+            for label, path in (
+                ("missing", missing_path),
+                ("non_utf8", non_utf8),
+                ("bad_json", bad_json),
+                ("top_list", top_list),
+            ):
+                with self.subTest(manifest_case=label):
+                    with self.assertRaises(FT.FeatureError):
+                        FT.load_foundation_manifest(path)
+
+            # Bad values_npy: non-npy zip header with matching sha256, and bool dtype .npy with matching sha256.
+            corrupt_npy = td_path / "corrupt.npy"
+            corrupt_npy.write_bytes(b"PK\x03\x04corrupt_zip_payload")
+            m_zip = copy.deepcopy(fx["foundation_doc"])
+            del m_zip["values"]
+            m_zip["values_npy"] = "corrupt.npy"
+            m_zip["values_sha256"] = hashlib.sha256(corrupt_npy.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(FT.FeatureError, "not a valid .npy file"):
+                FT.load_foundation_manifest(m_zip, base_dir=td_path)
+
+            bool_npy = td_path / "bool_arr.npy"
+            n_rows = len(fx["samples"])
+            n_cols = len(fx["foundation_doc"]["feature_names"])
+            np.save(bool_npy, np.zeros((n_rows, n_cols), dtype=bool))
+            m_bool = copy.deepcopy(fx["foundation_doc"])
+            del m_bool["values"]
+            m_bool["values_npy"] = "bool_arr.npy"
+            m_bool["values_sha256"] = hashlib.sha256(bool_npy.read_bytes()).hexdigest()
+            with self.assertRaisesRegex(FT.FeatureError, "dtype must be numeric"):
+                FT.load_foundation_manifest(m_bool, base_dir=td_path)
+
+            # Malformed fold_doc types raise FeatureError cleanly.
+            for bad_fold in (
+                {"format": "grm-fold-file-v1", "test": 123, "train": [], "unused": []},
+                {"format": "grm-fold-file-v1", "test": ["abc"], "train": [], "unused": []},
+                {"format": "grm-fold-file-v1", "test": [[]], "train": None, "unused": []},
+                {"format": "grm-fold-file-v1", "test": [[]], "train": [], "unused": [123]},
+            ):
+                with self.subTest(bad_fold=bad_fold):
+                    with self.assertRaises(FT.FeatureError):
+                        FT.fold_file_samples(bad_fold)
+
+            # Dotted version in audit strings is refused immediately at manifest load.
+            for label, field_patch in (
+                ("corpus_version", lambda a: a["training_corpus"].__setitem__("version_or_cutoff", "2021.04")),
+                ("checkpoint_id", lambda a: a.__setitem__("checkpoint_id", "synthetic/esm2_v1.5")),
+            ):
+                with self.subTest(dotted_audit=label):
+                    bad_doc = copy.deepcopy(fx["foundation_doc"])
+                    field_patch(bad_doc["exposure_audit"])
+                    with self.assertRaisesRegex(EA.AuditError, "genome-id shape"):
+                        FT.FoundationScoreAdapter(bad_doc, export_meta=fx["export_meta"])
 
 
 if __name__ == "__main__":

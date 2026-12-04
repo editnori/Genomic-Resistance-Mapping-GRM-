@@ -118,7 +118,7 @@ REQUIRED_EVIDENCE_KEYS = frozenset({
 })
 
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-UTC_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+GENOME_ID_SHAPE_RE = re.compile(r"\d+\.\d+")
 
 
 class AuditError(ValueError):
@@ -144,15 +144,30 @@ def _check_excluded_family_mention(raw: str, field: str) -> None:
             raise AuditError(f"{field} references excluded model family: {reason}")
 
 
+def _check_no_genome_id_shape(raw: str, field: str) -> None:
+    if GENOME_ID_SHAPE_RE.search(raw) is not None:
+        raise AuditError(
+            f"{field} contains a genome-id shape token (digits, dot, digits); dotted versions are refused"
+        )
+
+
 def _parse_utc_timestamp(raw: str) -> datetime:
-    _need(
-        bool(UTC_TS_RE.fullmatch(raw)),
-        "audit_evidence.checked_at_utc must be ISO-8601 UTC (YYYY-MM-DDTHH:MM:SSZ) or 'unverified'",
-    )
     try:
-        return datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        parsed = datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     except ValueError as exc:
-        raise AuditError(f"audit_evidence.checked_at_utc is not a valid calendar date/time: {exc}") from exc
+        raise AuditError(
+            f"audit_evidence.checked_at_utc must be a valid ISO-8601 UTC timestamp "
+            f"(YYYY-MM-DDTHH:MM:SSZ) or 'unverified': {exc}"
+        ) from exc
+    canonical = (
+        f"{parsed.year:04d}-{parsed.month:02d}-{parsed.day:02d}"
+        f"T{parsed.hour:02d}:{parsed.minute:02d}:{parsed.second:02d}Z"
+    )
+    _need(
+        raw == canonical,
+        "audit_evidence.checked_at_utc must use zero-padded ISO-8601 UTC (YYYY-MM-DDTHH:MM:SSZ)",
+    )
+    return parsed
 
 
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -183,15 +198,15 @@ def derive_claim_ceiling(
 ) -> tuple[str, list[str]]:
     """Derive the maximum permissible interpretive claim and capping reasons."""
     _need(
-        sequence_overlap_status in SEQUENCE_OVERLAP_STATUSES,
+        isinstance(sequence_overlap_status, str) and sequence_overlap_status in SEQUENCE_OVERLAP_STATUSES,
         f"invalid sequence_overlap_status: {sequence_overlap_status!r}",
     )
     _need(
-        phenotype_annotation_status in PHENOTYPE_ANNOTATION_STATUSES,
+        isinstance(phenotype_annotation_status, str) and phenotype_annotation_status in PHENOTYPE_ANNOTATION_STATUSES,
         f"invalid phenotype_annotation_status: {phenotype_annotation_status!r}",
     )
     _need(
-        eval_tuning_status in EVAL_TUNING_STATUSES,
+        isinstance(eval_tuning_status, str) and eval_tuning_status in EVAL_TUNING_STATUSES,
         f"invalid eval_tuning_status: {eval_tuning_status!r}",
     )
 
@@ -258,6 +273,7 @@ def validate_exposure_audit(
 
     checkpoint_id = _require_nonempty_str(record["checkpoint_id"], "checkpoint_id", max_len=256)
     _check_excluded_family_mention(checkpoint_id, "checkpoint_id")
+    _check_no_genome_id_shape(checkpoint_id, "checkpoint_id")
     checkpoint_sha256 = record["checkpoint_sha256"]
     _need(
         isinstance(checkpoint_sha256, str) and bool(SHA256_RE.fullmatch(checkpoint_sha256)),
@@ -270,13 +286,17 @@ def validate_exposure_audit(
     _need(c_keys == REQUIRED_CORPUS_KEYS, f"training_corpus keys must be {sorted(REQUIRED_CORPUS_KEYS)}, got {sorted(c_keys)}")
     corpus_name = _require_nonempty_str(corpus["name"], "training_corpus.name")
     _check_excluded_family_mention(corpus_name, "training_corpus.name")
+    _check_no_genome_id_shape(corpus_name, "training_corpus.name")
     corpus_ver = _require_nonempty_str(corpus["version_or_cutoff"], "training_corpus.version_or_cutoff", max_len=128)
+    _check_no_genome_id_shape(corpus_ver, "training_corpus.version_or_cutoff")
     sources = corpus["sources"]
     _need(isinstance(sources, list) and len(sources) > 0, "training_corpus.sources must be a non-empty list")
     norm_sources = [_require_nonempty_str(s, f"training_corpus.sources[{i}]", max_len=128) for i, s in enumerate(sources)]
     for i, src in enumerate(norm_sources):
         _check_excluded_family_mention(src, f"training_corpus.sources[{i}]")
+        _check_no_genome_id_shape(src, f"training_corpus.sources[{i}]")
     tax_scope = _require_nonempty_str(corpus["taxonomic_scope"], "training_corpus.taxonomic_scope", max_len=64)
+    _check_no_genome_id_shape(tax_scope, "training_corpus.taxonomic_scope")
     norm_scope = _normalize_family_key(tax_scope)
     _need(
         norm_scope not in DISALLOWED_TAXONOMIC_SCOPE_KEYS,
@@ -298,6 +318,7 @@ def validate_exposure_audit(
     e_keys = set(evidence.keys())
     _need(e_keys == REQUIRED_EVIDENCE_KEYS, f"audit_evidence keys must be {sorted(REQUIRED_EVIDENCE_KEYS)}, got {sorted(e_keys)}")
     ev_method = _require_nonempty_str(evidence["method"], "audit_evidence.method", max_len=256)
+    _check_no_genome_id_shape(ev_method, "audit_evidence.method")
     ev_checked = evidence["checked_at_utc"]
     _need(
         isinstance(ev_checked, str),
@@ -316,6 +337,7 @@ def validate_exposure_audit(
         )
     ev_notes = evidence["notes"]
     _need(isinstance(ev_notes, str) and len(ev_notes) <= 1024, "audit_evidence.notes must be a string (<= 1024 chars)")
+    _check_no_genome_id_shape(ev_notes, "audit_evidence.notes")
 
     derived, reasons = derive_claim_ceiling(seq_status, pheno_status, tune_status)
 
@@ -380,7 +402,7 @@ def min_claim_ceiling(ceilings: list[str]) -> str:
     """Return the strictest (lowest-rank) claim ceiling across combined arms."""
     _need(bool(ceilings), "ceilings must be non-empty")
     for c in ceilings:
-        _need(c in CLAIM_CEILING_RANK, f"unknown claim ceiling: {c!r}")
+        _need(isinstance(c, str) and c in CLAIM_CEILING_RANK, f"unknown claim ceiling: {c!r}")
     return min(ceilings, key=lambda c: CLAIM_CEILING_RANK[c])
 
 
@@ -392,8 +414,9 @@ def load_and_validate(
     """Load an exposure audit JSON file (refusing duplicate keys) and validate it."""
     p = Path(path)
     try:
-        raw = loads_json_strict(p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        text = p.read_text(encoding="utf-8")
+        raw = loads_json_strict(text)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise AuditError(f"cannot read exposure audit {p}: {exc}") from exc
     return validate_exposure_audit(raw, now_utc=now_utc)
 
@@ -407,7 +430,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         validated = load_and_validate(args.path)
     except AuditError as exc:
-        print(f"exposure_audit.py: refused: {exc}", file=sys.stderr)
+        msg = " ".join(str(exc).splitlines())
+        print(f"exposure_audit.py: refused: {msg}", file=sys.stderr)
         return 1
     print(json.dumps(validated, sort_keys=True, indent=2))
     return 0

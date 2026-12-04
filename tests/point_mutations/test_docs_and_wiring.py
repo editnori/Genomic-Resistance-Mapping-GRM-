@@ -280,6 +280,9 @@ class DocsAndHygieneTests(unittest.TestCase):
         self.assertIn("src/analysis.rs:56", text)
         self.assertIn("error rates among called isolates", text)
         self.assertNotIn("Not under this plan", text)
+        self.assertIn("validate_report", text)
+        self.assertIn("runs `scripts/c7-outside/scan.py` on its own synthetic reports", text)
+        self.assertNotIn("pass automated genome-ID scanning", text)
         for banned in (
             "diag" + "nostic",
             "clinical-" + "style",
@@ -343,6 +346,20 @@ class DocsAndHygieneTests(unittest.TestCase):
         self.assertIn("refits five leaky encoders/selectors itself", text)
         self.assertIn("reads names alone", text)
         self.assertIn("pins each allowed checkpoint by its SHA-256 digest", text)
+        # Finding 1: exact mechanism-split-result.md:326 learner counts on the 14 non-quinolone datasets.
+        self.assertIn("`scm`, `gbt`, and `lasso` are gene ahead on 14 of 14", text)
+        self.assertIn("`cart` is gene ahead on 13 and point ahead on 1", text)
+        self.assertIn("`rf` is gene ahead on 13 and the same on 1", text)
+        self.assertNotIn("all five 31-mer learners trail on", text)
+        # Finding 2: state only what actually runs (validate_report + test suite scan.py on synthetic reports).
+        self.assertIn("`validate_report` checks each report", text)
+        self.assertIn("runs `scripts/c7-outside/scan.py` on its own synthetic reports", text)
+        self.assertNotIn("written reports are also checked against", text)
+        compare_src = (SCRIPTS_DIR / "compare.py").read_text(encoding="utf-8")
+        self.assertNotIn("passing `scripts/c7-outside/scan.py`", compare_src)
+        self.assertIn("checked by `validate_report`", compare_src)
+        # Finding 5: explicit refusal of dotted versions (digits, a dot, and digits) in audit strings on manifest load.
+        self.assertIn("digits, a dot, and digits", text)
         for banned in (
             "diag" + "nostic",
             "clinical-" + "style",

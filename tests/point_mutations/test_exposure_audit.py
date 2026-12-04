@@ -7,7 +7,7 @@ residue coordinate is used.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import subprocess
 import sys
@@ -166,14 +166,28 @@ class ExposureAuditTests(unittest.TestCase):
                 with self.assertRaisesRegex(EA.AuditError, "checkpoint_id.*AlphaGenome"):
                     EA.validate_exposure_audit(rec, now_utc=FIXED_CLOCK)
 
-        for bad_corpus in ("AlphaGenome 2 mammalian tracks", "alphagenome2_corpus", "AlphaGenome_ENCODE"):
+        for bad_corpus in (
+            "AlphaGenome 2 mammalian tracks",
+            "Alpha Genome corpus",
+            "alpha-genome-tracks",
+            "alpha_genome_v2",
+            "alphagenome2_corpus",
+            "AlphaGenome_ENCODE",
+        ):
             with self.subTest(field="training_corpus.name", bad_corpus=bad_corpus):
                 rec = sample_exposure_audit(model_family="evo2")
                 rec["training_corpus"]["name"] = bad_corpus
                 with self.assertRaisesRegex(EA.AuditError, "training_corpus.name.*AlphaGenome"):
                     EA.validate_exposure_audit(rec, now_utc=FIXED_CLOCK)
 
-        for bad_src in ("AlphaGenome-2-train", "alphagenome2", "AlphaGenome_Tracks"):
+        for bad_ckpt_spaced in ("org/Alpha Genome base", "org/alpha-genome-ckpt"):
+            with self.subTest(field="checkpoint_id_spaced", bad_ckpt=bad_ckpt_spaced):
+                rec = sample_exposure_audit(model_family="evo2")
+                rec["checkpoint_id"] = bad_ckpt_spaced
+                with self.assertRaisesRegex(EA.AuditError, "checkpoint_id.*AlphaGenome"):
+                    EA.validate_exposure_audit(rec, now_utc=FIXED_CLOCK)
+
+        for bad_src in ("AlphaGenome-2-train", "Alpha Genome Tracks", "alphagenome2", "AlphaGenome_Tracks"):
             with self.subTest(field="training_corpus.sources", bad_src=bad_src):
                 rec = sample_exposure_audit(model_family="evo2")
                 rec["training_corpus"]["sources"] = ["RefSeq_Prokaryotes", bad_src]
@@ -229,11 +243,41 @@ class ExposureAuditTests(unittest.TestCase):
         with self.assertRaisesRegex(EA.AuditError, "after the run clock"):
             EA.validate_exposure_audit(year_2999)
 
-        # Missing Z suffix, offset suffix, non-padded date, and impossible calendar dates are refused.
+        # Valid leap day passes.
+        leap_ok = sample_exposure_audit(
+            sequence_overlap_status="verified_disjoint",
+            checked_at_utc="2024-02-29T23:59:59Z",
+        )
+        out_leap = EA.validate_exposure_audit(leap_ok, now_utc=FIXED_CLOCK)
+        self.assertEqual(out_leap["derived_claim_ceiling"], "certified_unseen_sequence")
+
+        # Non-UTC timezone-aware clock is converted to UTC before comparison.
+        plus_two_clock = datetime(2026, 12, 1, 14, 0, 0, tzinfo=timezone(timedelta(hours=2)))
+        out_tz = EA.validate_exposure_audit(at_clock, now_utc=plus_two_clock)
+        self.assertEqual(out_tz["derived_claim_ceiling"], "certified_unseen_sequence")
+        with self.assertRaisesRegex(EA.AuditError, "after the run clock"):
+            EA.validate_exposure_audit(after_clock, now_utc=plus_two_clock)
+
+        # Redundant time regex was removed in favor of strict strptime + zero-padded check.
+        self.assertFalse(hasattr(EA, "UTC_TS_RE"))
+
+        # Missing Z, lowercase z/t, offsets, fractional seconds, unpadded fields, whitespace, and bad calendar dates are refused.
         bad_timestamps = (
             "2026-11-27T00:00:00",
+            "2026-11-27T00:00:00z",
+            "2026-11-27t00:00:00Z",
             "2026-11-27T00:00:00+00:00",
+            "2026-11-27T00:00:00-05:00",
+            "2026-11-27T00:00:00.000Z",
+            "2026-11-27T00:00:00.5Z",
             "2026-1-5T00:00:00Z",
+            "2026-01-5T00:00:00Z",
+            "2026-1-05T00:00:00Z",
+            "2026-11-27T1:02:03Z",
+            "2026-11-27T01:2:03Z",
+            "2026-11-27T01:02:3Z",
+            " 2026-11-27T00:00:00Z",
+            "2026-11-27T00:00:00Z\n",
             "2026-13-45T25:61:61Z",
             "2026-02-29T00:00:00Z",
             "2026-04-31T12:00:00Z",
@@ -245,6 +289,34 @@ class ExposureAuditTests(unittest.TestCase):
                     checked_at_utc=bad_ts,
                 )
                 with self.assertRaises(EA.AuditError):
+                    EA.validate_exposure_audit(rec, now_utc=FIXED_CLOCK)
+
+    def test_naive_or_non_datetime_clock_is_refused(self):
+        rec = sample_exposure_audit(
+            sequence_overlap_status="verified_disjoint",
+            checked_at_utc="2026-11-27T00:00:00Z",
+        )
+        naive_clock = datetime(2026, 12, 1, 12, 0, 0)
+        with self.assertRaisesRegex(EA.AuditError, "timezone-aware"):
+            EA.validate_exposure_audit(rec, now_utc=naive_clock)
+        with self.assertRaisesRegex(EA.AuditError, "timezone-aware"):
+            EA.validate_exposure_audit(rec, now_utc="2026-12-01T12:00:00Z")
+
+    def test_audit_strings_with_dotted_versions_are_refused(self):
+        dotted_cases = (
+            ("checkpoint_id", lambda r: r.__setitem__("checkpoint_id", "synthetic/esm2_v1.5")),
+            ("training_corpus.name", lambda r: r["training_corpus"].__setitem__("name", "BacterialCorpus 2.0")),
+            ("training_corpus.version_or_cutoff", lambda r: r["training_corpus"].__setitem__("version_or_cutoff", "2021.04")),
+            ("training_corpus.sources", lambda r: r["training_corpus"].__setitem__("sources", ["UniRef50", "RefSeq 2021.04"])),
+            ("training_corpus.taxonomic_scope", lambda r: r["training_corpus"].__setitem__("taxonomic_scope", "prokaryotic_v1.2")),
+            ("audit_evidence.method", lambda r: r["audit_evidence"].__setitem__("method", "audit_v1.5")),
+            ("audit_evidence.notes", lambda r: r["audit_evidence"].__setitem__("notes", "Checked corpus release 2021.04.")),
+        )
+        for field_name, mutator in dotted_cases:
+            with self.subTest(field=field_name):
+                rec = sample_exposure_audit()
+                mutator(rec)
+                with self.assertRaisesRegex(EA.AuditError, "genome-id shape"):
                     EA.validate_exposure_audit(rec, now_utc=FIXED_CLOCK)
 
     def test_duplicate_json_keys_are_refused(self):
@@ -331,6 +403,86 @@ class ExposureAuditTests(unittest.TestCase):
             )
             self.assertEqual(done_dup.returncode, 1)
             self.assertIn("duplicate key", done_dup.stderr)
+
+    def test_cli_and_loader_refuse_broken_files_cleanly_without_traceback(self):
+        script = SCRIPTS_DIR / "exposure_audit.py"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            non_utf8 = td_path / "non_utf8.json"
+            non_utf8.write_bytes(b"\xff\xfe\x00\x80")
+            bad_json = td_path / "not_json.json"
+            bad_json.write_text("{not valid json", encoding="utf-8")
+            empty_file = td_path / "empty.json"
+            empty_file.write_text("", encoding="utf-8")
+            sub_dir = td_path / "dir_path"
+            sub_dir.mkdir()
+            missing_file = td_path / "does_not_exist.json"
+
+            top_list = td_path / "top_list.json"
+            top_list.write_text("[1, 2, 3]\n", encoding="utf-8")
+            top_int = td_path / "top_int.json"
+            top_int.write_text("42\n", encoding="utf-8")
+            top_str = td_path / "top_str.json"
+            top_str.write_text('"plain"\n', encoding="utf-8")
+            top_bool = td_path / "top_bool.json"
+            top_bool.write_text("true\n", encoding="utf-8")
+            top_null = td_path / "top_null.json"
+            top_null.write_text("null\n", encoding="utf-8")
+
+            bad_corpus_type = sample_exposure_audit()
+            bad_corpus_type["training_corpus"] = ["wrong"]
+            bad_corpus_path = td_path / "bad_corpus.json"
+            bad_corpus_path.write_text(json.dumps(bad_corpus_type), encoding="utf-8")
+
+            bad_status_type = sample_exposure_audit()
+            bad_status_type["sequence_overlap_status"] = ["unhashable"]
+            bad_status_path = td_path / "bad_status.json"
+            bad_status_path.write_text(json.dumps(bad_status_type), encoding="utf-8")
+
+            dotted_audit = sample_exposure_audit()
+            dotted_audit["training_corpus"]["version_or_cutoff"] = "2021.04"
+            dotted_path = td_path / "dotted_ver.json"
+            dotted_path.write_text(json.dumps(dotted_audit), encoding="utf-8")
+
+            cases = (
+                ("non_utf8", non_utf8),
+                ("not_json", bad_json),
+                ("empty", empty_file),
+                ("directory", sub_dir),
+                ("missing", missing_file),
+                ("top_list", top_list),
+                ("top_int", top_int),
+                ("top_str", top_str),
+                ("top_bool", top_bool),
+                ("top_null", top_null),
+                ("bad_corpus_type", bad_corpus_path),
+                ("bad_status_type", bad_status_path),
+                ("dotted_version", dotted_path),
+            )
+            for label, target_path in cases:
+                with self.subTest(case=label):
+                    with self.assertRaises(EA.AuditError):
+                        EA.load_and_validate(target_path, now_utc=FIXED_CLOCK)
+                    done = subprocess.run(
+                        [sys.executable, "-I", "-B", str(script), "validate", str(target_path)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(done.returncode, 1)
+                    self.assertEqual(done.stdout, "")
+                    self.assertNotIn("Traceback", done.stderr)
+                    self.assertNotIn("Traceback", done.stdout)
+                    self.assertTrue(
+                        done.stderr.startswith("exposure_audit.py: refused: "),
+                        f"unexpected stderr for {label}: {done.stderr!r}",
+                    )
+                    self.assertEqual(len(done.stderr.strip().splitlines()), 1)
+
+        with self.assertRaises(EA.AuditError):
+            EA.derive_claim_ceiling(["unhashable"], "none_verified", "frozen_preregistered")
+        with self.assertRaises(EA.AuditError):
+            EA.min_claim_ceiling([["unhashable"]])
 
 
 if __name__ == "__main__":

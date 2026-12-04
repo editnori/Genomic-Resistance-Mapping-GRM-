@@ -175,14 +175,40 @@ class ProteinVariantEncoder:
         _need(vocabulary_mode in ALLOWED_VOCAB_MODES, f"invalid vocabulary_mode: {vocabulary_mode!r}")
         _need(_is_strict_int(min_support) and min_support >= 1, "min_support must be an integer >= 1")
         _need(_is_strict_int(max_support_margin) and max_support_margin >= 0, "max_support_margin must be an integer >= 0")
-        self.target_genes: frozenset[str] | None = (
-            frozenset(g.strip() for g in target_genes) if target_genes is not None else None
-        )
-        if self.target_genes is not None:
-            _need(all(bool(g) for g in self.target_genes), "target_genes cannot contain blank names")
-        raw_catalogue = list(frozen_catalogue_variants or ())
+        if target_genes is not None:
+            _need(
+                not isinstance(target_genes, (str, bytes, dict)),
+                "target_genes must be a sequence of gene names",
+            )
+            try:
+                raw_tg = list(target_genes)
+            except TypeError as exc:
+                raise FeatureError("target_genes must be a sequence of gene names") from exc
+            _need(
+                all(isinstance(g, str) and bool(g.strip()) for g in raw_tg),
+                "target_genes must contain non-empty strings",
+            )
+            self.target_genes: frozenset[str] | None = frozenset(g.strip() for g in raw_tg)
+        else:
+            self.target_genes = None
+
+        if frozen_catalogue_variants is not None:
+            _need(
+                not isinstance(frozen_catalogue_variants, (str, bytes, dict)),
+                "frozen_catalogue_variants must be a sequence of (gene, change) pairs",
+            )
+            try:
+                raw_catalogue = list(frozen_catalogue_variants)
+            except TypeError as exc:
+                raise FeatureError("frozen_catalogue_variants must be a sequence of (gene, change) pairs") from exc
+        else:
+            raw_catalogue = []
         cat_pairs: set[tuple[str, str]] = set()
         for idx, pair in enumerate(raw_catalogue):
+            _need(
+                isinstance(pair, (list, tuple)) and len(pair) == 2,
+                f"frozen_catalogue_variants entry {idx} of {len(raw_catalogue)} must be a 2-item pair",
+            )
             g, c = pair
             g_s = g.strip() if isinstance(g, str) else ""
             c_s = c.strip() if isinstance(c, str) else ""
@@ -210,6 +236,7 @@ class ProteinVariantEncoder:
         self.feature_names_: tuple[str, ...] = ()
 
     def _eligible_variants(self, isolate_variants: Sequence[dict[str, Any]]) -> set[tuple[str, str]]:
+        _need(isinstance(isolate_variants, (list, tuple)), "isolate variant list must be a list")
         out: set[tuple[str, str]] = set()
         for entry in isolate_variants:
             gene, change, _, _, kind = _parse_variant_entry(entry)
@@ -290,12 +317,27 @@ class BurdenEncoder:
         regions: Sequence[dict[str, Any]] | None = None,
         standardize: bool = True,
     ) -> None:
-        genes = sorted({g.strip() for g in target_genes})
-        _need(bool(genes) and all(bool(g) for g in genes), "BurdenEncoder requires non-empty target_genes")
+        _need(
+            not isinstance(target_genes, (str, bytes, dict)),
+            "BurdenEncoder target_genes must be a sequence of gene names",
+        )
+        try:
+            raw_tg = list(target_genes)
+        except TypeError as exc:
+            raise FeatureError("BurdenEncoder target_genes must be a sequence of gene names") from exc
+        _need(
+            bool(raw_tg) and all(isinstance(g, str) and bool(g.strip()) for g in raw_tg),
+            "BurdenEncoder requires non-empty target_genes strings",
+        )
+        genes = sorted({g.strip() for g in raw_tg})
         self.target_genes: tuple[str, ...] = tuple(genes)
         self._gene_set: frozenset[str] = frozenset(genes)
 
-        raw_regions = list(regions or ())
+        if regions is not None:
+            _need(isinstance(regions, (list, tuple)), "BurdenEncoder regions must be a list or tuple")
+            raw_regions = list(regions)
+        else:
+            raw_regions = []
         parsed_regions: list[tuple[str, str, int, int]] = []
         seen_reg: set[tuple[str, str]] = set()
         for r_idx_in, reg in enumerate(raw_regions):
@@ -360,6 +402,7 @@ class BurdenEncoder:
         X = np.zeros((n, len(self.feature_names_)), dtype=np.float64)
         region_base = n_genes * n_cons
         for row_i, iso in enumerate(isolates):
+            _need(isinstance(iso, (list, tuple)), f"isolate {row_i} of {n} variant list must be a list")
             seen_gene_variants: set[tuple[str, str, str]] = set()
             seen_reg_variants: set[tuple[int, str, str]] = set()
             for entry_i, entry in enumerate(iso):
@@ -431,7 +474,11 @@ def load_foundation_manifest(
     """
     if isinstance(manifest_or_path, (str, Path)):
         mpath = Path(manifest_or_path)
-        manifest = EA.loads_json_strict(mpath.read_text(encoding="utf-8"))
+        try:
+            text = mpath.read_text(encoding="utf-8")
+            manifest = EA.loads_json_strict(text)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise FeatureError(f"cannot read foundation manifest {mpath}: {exc}") from exc
         root = mpath.parent if base_dir is None else Path(base_dir)
     else:
         manifest = manifest_or_path
@@ -498,9 +545,22 @@ def load_foundation_manifest(
             isinstance(expected_sha, str) and bool(EA.SHA256_RE.fullmatch(expected_sha)),
             "values_npy requires a valid 64-hex values_sha256 digest",
         )
-        actual_sha = hashlib.sha256(npy_path.read_bytes()).hexdigest()
+        try:
+            npy_bytes = npy_path.read_bytes()
+        except OSError as exc:
+            raise FeatureError(f"cannot read values_npy {npy_path}: {exc}") from exc
+        actual_sha = hashlib.sha256(npy_bytes).hexdigest()
         _need(actual_sha == expected_sha, f"values_npy sha256 mismatch: expected {expected_sha}, got {actual_sha}")
-        loaded = np.load(npy_path, allow_pickle=False)
+        _need(npy_bytes.startswith(b"\x93NUMPY"), f"values_npy {npy_path} is not a valid .npy file")
+        try:
+            loaded = np.load(npy_path, allow_pickle=False)
+        except (OSError, ValueError, EOFError) as exc:
+            raise FeatureError(f"cannot load values_npy {npy_path}: {exc}") from exc
+        _need(isinstance(loaded, np.ndarray), "values_npy must contain a single 2D numeric NumPy array")
+        _need(
+            np.issubdtype(loaded.dtype, np.floating) or np.issubdtype(loaded.dtype, np.integer),
+            f"values_npy dtype must be numeric, got {loaded.dtype}",
+        )
         _need(loaded.ndim == 2 and loaded.shape == (len(samples), len(feature_names)),
               f"values_npy shape {loaded.shape} != {(len(samples), len(feature_names))}")
         arr = np.asarray(loaded, dtype=np.float64)
@@ -543,11 +603,29 @@ def fold_file_samples(fold_doc: dict[str, Any]) -> list[str]:
     """Extract canonical ordered cohort sample IDs from a `grm-fold-file-v1` document."""
     _need(isinstance(fold_doc, dict) and fold_doc.get("format") == "grm-fold-file-v1",
           "not a grm-fold-file-v1 document")
+    raw_test = fold_doc.get("test")
+    raw_train = fold_doc.get("train")
+    raw_unused = fold_doc.get("unused")
+    _need(isinstance(raw_test, list), "grm-fold-file-v1 'test' must be a list of lists")
+    _need(isinstance(raw_train, list), "grm-fold-file-v1 'train' must be a list")
+    _need(isinstance(raw_unused, list), "grm-fold-file-v1 'unused' must be a list")
     listed: list[str] = []
-    for fold_ids in fold_doc.get("test", ()):
+    for f_idx, fold_ids in enumerate(raw_test):
+        _need(
+            isinstance(fold_ids, list) and all(isinstance(s, str) and bool(s.strip()) for s in fold_ids),
+            f"grm-fold-file-v1 test[{f_idx}] must be a list of non-empty strings",
+        )
         listed.extend(fold_ids)
-    listed.extend(fold_doc.get("train", ()))
-    listed.extend(fold_doc.get("unused", ()))
+    _need(
+        all(isinstance(s, str) and bool(s.strip()) for s in raw_train),
+        "grm-fold-file-v1 'train' must contain non-empty strings",
+    )
+    _need(
+        all(isinstance(s, str) and bool(s.strip()) for s in raw_unused),
+        "grm-fold-file-v1 'unused' must contain non-empty strings",
+    )
+    listed.extend(raw_train)
+    listed.extend(raw_unused)
     _need(len(listed) == len(set(listed)), "grm-fold-file-v1 lists a sample id more than once")
     return sorted(listed)
 
@@ -584,22 +662,52 @@ class FoundationScoreAdapter:
         self.impute_missing = bool(impute_missing)
 
         if export_meta is not None:
-            _need(export_meta.get("format") == "grm-dataset-export-v1", "export_meta is not grm-dataset-export-v1")
+            _need(isinstance(export_meta, dict) and export_meta.get("format") == "grm-dataset-export-v1",
+                  "export_meta is not grm-dataset-export-v1")
+            _need(isinstance(export_meta.get("id"), str) and bool(export_meta["id"].strip()),
+                  "export_meta missing non-empty string 'id'")
+            _need(
+                isinstance(export_meta.get("samples"), list)
+                and all(isinstance(s, str) and bool(s.strip()) for s in export_meta["samples"]),
+                "export_meta missing valid 'samples' list",
+            )
             target_dataset = export_meta["id"]
             target_samples = list(export_meta["samples"])
             if fold_doc is not None:
-                _need(fold_doc.get("format") == "grm-fold-file-v1", "fold_doc is not grm-fold-file-v1")
-                _need(fold_doc["dataset"] == target_dataset, "fold_doc dataset differs from export_meta")
+                _need(isinstance(fold_doc, dict) and fold_doc.get("format") == "grm-fold-file-v1",
+                      "fold_doc is not grm-fold-file-v1")
+                _need(isinstance(fold_doc.get("dataset"), str) and fold_doc["dataset"] == target_dataset,
+                      "fold_doc dataset differs from export_meta")
                 _need(set(fold_file_samples(fold_doc)) == set(target_samples),
                       "fold_doc samples differ from export_meta samples")
         elif fold_doc is not None:
+            _need(isinstance(fold_doc, dict) and fold_doc.get("format") == "grm-fold-file-v1",
+                  "fold_doc is not grm-fold-file-v1")
+            _need(isinstance(fold_doc.get("dataset"), str) and bool(fold_doc["dataset"].strip()),
+                  "fold_doc missing non-empty string 'dataset'")
             target_dataset = fold_doc["dataset"]
-            target_samples = list(sample_order) if sample_order is not None else fold_file_samples(fold_doc)
+            if sample_order is not None:
+                _need(
+                    isinstance(sample_order, (list, tuple))
+                    and all(isinstance(s, str) and bool(s.strip()) for s in sample_order),
+                    "sample_order must be a list of non-empty strings",
+                )
+                target_samples = list(sample_order)
+            else:
+                target_samples = fold_file_samples(fold_doc)
             _need(set(target_samples) == set(fold_file_samples(fold_doc)),
                   "sample_order does not match grm-fold-file-v1 cohort")
         else:
             target_dataset = meta["dataset"]
-            target_samples = list(sample_order) if sample_order is not None else list(meta["samples"])
+            if sample_order is not None:
+                _need(
+                    isinstance(sample_order, (list, tuple))
+                    and all(isinstance(s, str) and bool(s.strip()) for s in sample_order),
+                    "sample_order must be a list of non-empty strings",
+                )
+                target_samples = list(sample_order)
+            else:
+                target_samples = list(meta["samples"])
 
         aligned = align_samples_to_order(meta, raw, target_dataset, target_samples)
         if not self.impute_missing:
