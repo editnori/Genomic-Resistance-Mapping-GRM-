@@ -594,7 +594,7 @@ fn write_spss_from_mixed_inner<K: KmerKey>(
 /// `.kset` v1 (`GRMKSET1`) table: strictly ascending within the bucket,
 /// belonging to `bucket`, strictly below `4^k` (no non-zero bits at or above
 /// `2 * k`), and unmixing to a canonical k-mer.
-fn validate_v1_bucket_keys<K: KmerKey>(
+pub(crate) fn validate_v1_bucket_keys<K: KmerKey>(
     src: &Path,
     k: usize,
     bucket: usize,

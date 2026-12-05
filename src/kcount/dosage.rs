@@ -31,6 +31,7 @@
 //!   caller is responsible for excluding held-out test genomes from the
 //!   training input list.
 
+use crate::kcount::ensure_no_control_chars;
 use crate::kcount::format::{
     AnyTableReader, DEFAULT_SAMPLE_NAME, InputModality, KtabReader, MAX_COUNT, hex_bytes,
 };
@@ -214,6 +215,9 @@ impl CorePanel {
         kmers: Vec<String>,
     ) -> Result<Self> {
         ensure!((MIN_K..=MAX_K).contains(&k), "unsupported k {k}");
+        if let Some(id) = &fold_id {
+            ensure_no_control_chars("core panel fold_id", id)?;
+        }
         ensure!(
             !kmers.is_empty(),
             "core panel must contain at least 1 k-mer"
@@ -247,8 +251,9 @@ impl CorePanel {
         Ok(panel)
     }
 
-    /// Validates schema version, `k`, non-empty unique canonical k-mers, and
-    /// mandatory `panel_sha256` (including `fold_id`).
+    /// Validates schema version, `k`, `fold_id` (no control characters),
+    /// non-empty unique canonical k-mers, and mandatory `panel_sha256`
+    /// (including `fold_id`).
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.schema_version == CORE_PANEL_SCHEMA_VERSION,
@@ -260,6 +265,9 @@ impl CorePanel {
             "unsupported core panel k {}",
             self.k
         );
+        if let Some(id) = &self.fold_id {
+            ensure_no_control_chars("core panel fold_id", id)?;
+        }
         ensure!(
             !self.kmers.is_empty(),
             "core panel must contain at least 1 k-mer"
@@ -315,15 +323,19 @@ impl TargetPanel {
         Ok(panel)
     }
 
-    /// Validates `k`, requires every target to contain at least 1 k-mer,
-    /// validates each DNA k-mer at `self.k`, and refuses duplicate canonical
-    /// k-mers within any single target.
+    /// Validates `k`, refuses control characters in every target name,
+    /// requires every target to contain at least 1 k-mer, validates each DNA
+    /// k-mer at `self.k`, and refuses duplicate canonical k-mers within any
+    /// single target.
     pub fn validate(&self) -> Result<()> {
         ensure!(
             (MIN_K..=MAX_K).contains(&self.k),
             "unsupported target panel k {}",
             self.k
         );
+        for tname in self.targets.keys() {
+            ensure_no_control_chars("target name", tname)?;
+        }
         if self.k <= MAX_K_U64 {
             let sp = KmerSpace64::new(self.k);
             for (tname, kmers) in &self.targets {
@@ -676,7 +688,11 @@ pub struct SampleDosageReport {
     pub targets: Vec<TargetDosageSummary>,
 }
 
-fn validate_dosage_config(cfg: &DosageConfig) -> Result<()> {
+pub(crate) fn validate_dosage_config(cfg: &DosageConfig) -> Result<()> {
+    ensure_no_control_chars("sample name", &cfg.sample_name)?;
+    if let Some(expected_fold) = &cfg.expected_fold_id {
+        ensure_no_control_chars("expected_fold_id", expected_fold)?;
+    }
     ensure!(cfg.min_count >= 1, "min_count must be >= 1");
     ensure!(
         cfg.min_core_depth.is_finite() && cfg.min_core_depth > 0.0,
@@ -694,7 +710,6 @@ fn verify_modality_and_fold(
     core_panel: &CorePanel,
     cfg: &DosageConfig,
 ) -> Result<InputModality> {
-    validate_dosage_config(cfg)?;
     if let Some(expected_fold) = &cfg.expected_fold_id {
         ensure!(
             core_panel.fold_id.as_deref() == Some(expected_fold.as_str()),
@@ -739,6 +754,7 @@ pub fn extract_sample_dosage(
     cfg: &DosageConfig,
 ) -> Result<SampleDosageReport> {
     core_panel.validate()?;
+    validate_dosage_config(cfg)?;
     if let Some(q) = read_qc {
         q.validate()?;
     }
@@ -888,6 +904,7 @@ pub fn evaluate_table_core_coverage(
     cfg: &DosageConfig,
 ) -> Result<(DosageStatus, f64, f64)> {
     core_panel.validate()?;
+    validate_dosage_config(cfg)?;
     let tab = match reader {
         AnyTableReader::Tab(t) => t,
         _ => bail!(
@@ -1318,6 +1335,9 @@ pub fn build_training_fold_core_panel(
     ensure!(!tables.is_empty(), "at least one training table required");
     ensure_reviewed(tables.len(), REVIEWED_COLUMNS)?;
     ensure!((MIN_K..=MAX_K).contains(&cfg.k), "unsupported k {}", cfg.k);
+    if let Some(id) = &cfg.fold_id {
+        ensure_no_control_chars("core panel fold_id", id)?;
+    }
     ensure!(
         cfg.min_prevalence.is_finite() && cfg.min_prevalence > 0.0 && cfg.min_prevalence <= 1.0,
         "min_prevalence must be in (0.0, 1.0]"
@@ -2272,5 +2292,615 @@ mod tests {
         assert_eq!(ok.gc_fraction, Some(0.0));
         assert_eq!(ok.singleton_fraction, Some(1.0));
         assert_eq!(ok.usable_read_len_median, Some(0.0));
+    }
+
+    #[test]
+    fn core_panel_and_build_reject_control_characters_in_fold_id() {
+        // Synthetic / made-up inputs only.
+        let dir = tempfile::tempdir().unwrap();
+        let k = 21;
+        let k0 = rep_kmer("ACGT", k);
+        let k1 = rep_kmer("ATGC", k);
+        let base = CorePanel::new(k, InputType::Reads, None, vec![k0.clone(), k1.clone()]).unwrap();
+
+        let bad_cases = [
+            ("tab", "fold\t_0"),
+            ("lf", "fold\n_0"),
+            ("cr", "fold\r_0"),
+            ("nul", "fold\0_0"),
+            ("bel", "fold\x07_0"),
+            ("esc", "fold\x1b_0"),
+            ("us", "fold\x1f_0"),
+            ("del", "fold\x7f_0"),
+            ("c1_nel", "fold\u{0085}_0"),
+        ];
+
+        let missing = [dir.path().join("missing_train.ktab")];
+        for (label, bad) in bad_cases {
+            // CorePanel::new refuses control characters in fold_id.
+            let err_new = CorePanel::new(
+                k,
+                InputType::Reads,
+                Some(bad.to_string()),
+                vec![k0.clone(), k1.clone()],
+            )
+            .unwrap_err();
+            let msg_new = format!("{err_new:#}");
+            assert!(
+                msg_new.contains("control characters") && msg_new.contains("fold_id"),
+                "CorePanel::new {label}: unexpected error: {msg_new}"
+            );
+
+            // CorePanel::validate and CorePanel::load refuse control characters even when
+            // panel_sha256 matches the mutated fold_id.
+            let forged = CorePanel {
+                schema_version: 1,
+                k,
+                input_type: InputType::Reads,
+                fold_id: Some(bad.to_string()),
+                panel_sha256: compute_panel_sha256(1, k, InputType::Reads, Some(bad), &base.kmers),
+                kmers: base.kmers.clone(),
+            };
+            let err_val = forged.validate().unwrap_err();
+            assert!(
+                format!("{err_val:#}").contains("control characters"),
+                "CorePanel::validate {label}: unexpected error: {err_val:#}"
+            );
+            let panel_path = dir.path().join(format!("forged_fold_{label}.json"));
+            fs::write(&panel_path, serde_json::to_vec(&forged).unwrap()).unwrap();
+            let err_load = CorePanel::load(&panel_path).unwrap_err();
+            assert!(
+                format!("{err_load:#}").contains("control characters"),
+                "CorePanel::load {label}: unexpected error: {err_load:#}"
+            );
+
+            // build_training_fold_core_panel refuses bad fold_id before opening tables.
+            let err_build = build_training_fold_core_panel(
+                &missing,
+                &CorePanelBuildConfig {
+                    k,
+                    input_type: InputType::Reads,
+                    min_prevalence: 1.0,
+                    max_copy_factor: 1.5,
+                    max_kmers: 10,
+                    fold_id: Some(bad.to_string()),
+                },
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err_build:#}").contains("control characters"),
+                "build_training_fold_core_panel {label}: unexpected error: {err_build:#}"
+            );
+        }
+
+        // Clean printable ASCII (including space and ~) and non-control UTF-8 succeed.
+        for (idx, clean) in ["fold 1_a-b.~", "fold_é"].iter().enumerate() {
+            let p = CorePanel::new(
+                k,
+                InputType::Reads,
+                Some((*clean).to_string()),
+                vec![k0.clone(), k1.clone()],
+            )
+            .unwrap();
+            p.validate().unwrap();
+            let path = dir.path().join(format!("clean_fold_{idx}.json"));
+            fs::write(&path, serde_json::to_vec(&p).unwrap()).unwrap();
+            let loaded = CorePanel::load(&path).unwrap();
+            assert_eq!(loaded.fold_id.as_deref(), Some(*clean));
+        }
+    }
+
+    #[test]
+    fn target_panel_rejects_control_characters_in_target_names() {
+        // Synthetic / made-up inputs only.
+        let dir = tempfile::tempdir().unwrap();
+        let bad_cases = [
+            ("tab", "loc\tus"),
+            ("lf", "loc\nus"),
+            ("cr", "loc\rus"),
+            ("nul", "loc\0us"),
+            ("bel", "loc\x07us"),
+            ("esc", "loc\x1bus"),
+            ("us", "loc\x1fus"),
+            ("del", "loc\x7fus"),
+            ("c1_nel", "loc\u{0085}us"),
+        ];
+
+        for k in [21usize, 45usize] {
+            let k0 = rep_kmer("ACGTA", k);
+            let k1 = rep_kmer("CCGGA", k);
+
+            for (label, bad) in bad_cases {
+                let tp = TargetPanel {
+                    k,
+                    targets: BTreeMap::from([
+                        ("ok_locus".to_string(), vec![k0.clone()]),
+                        (bad.to_string(), vec![k1.clone()]),
+                    ]),
+                };
+                let err_val = tp.validate().unwrap_err();
+                let msg_val = format!("{err_val:#}");
+                assert!(
+                    msg_val.contains("control characters") && msg_val.contains("target name"),
+                    "TargetPanel::validate k={k} {label}: unexpected error: {msg_val}"
+                );
+
+                let path = dir.path().join(format!("bad_target_k{k}_{label}.json"));
+                fs::write(&path, serde_json::to_vec(&tp).unwrap()).unwrap();
+                let err_load = TargetPanel::load(&path).unwrap_err();
+                assert!(
+                    format!("{err_load:#}").contains("control characters"),
+                    "TargetPanel::load k={k} {label}: unexpected error: {err_load:#}"
+                );
+            }
+
+            // Clean non-control target names succeed.
+            let clean_tp = TargetPanel {
+                k,
+                targets: BTreeMap::from([
+                    ("locus 1_a-b.~".to_string(), vec![k0]),
+                    ("locus_é".to_string(), vec![k1]),
+                ]),
+            };
+            clean_tp.validate().unwrap();
+            let ok_path = dir.path().join(format!("clean_target_k{k}.json"));
+            fs::write(&ok_path, serde_json::to_vec(&clean_tp).unwrap()).unwrap();
+            let loaded = TargetPanel::load(&ok_path).unwrap();
+            assert_eq!(loaded.targets.len(), 2);
+        }
+    }
+
+    #[test]
+    fn dosage_config_rejects_control_characters_in_sample_name_and_expected_fold_id() {
+        // Synthetic / made-up inputs only.
+        let dir = tempfile::tempdir().unwrap();
+        let k = 21;
+        let sp = KmerSpace64::new(k);
+        let s0 = rep_kmer("ACGT", k);
+        let s1 = rep_kmer("ATGC", k);
+        let panel = CorePanel::new(
+            k,
+            InputType::Reads,
+            Some("fold-clean".to_string()),
+            vec![s0.clone(), s1.clone()],
+        )
+        .unwrap();
+
+        let mut entries = vec![
+            (sp.mix(sp.canonical(&s0).unwrap()), 20u32),
+            (sp.mix(sp.canonical(&s1).unwrap()), 22u32),
+        ];
+        entries.sort_unstable_by_key(|&(key, _)| key);
+        let tab = dir.path().join("reads.ktab");
+        write_ktab(&tab, "sample", k, InputModality::Reads, 1, 0, &entries).unwrap();
+        let reader = AnyTableReader::open(&tab).unwrap();
+        let missing = dir.path().join("does_not_exist.ktab");
+
+        let bad_cases = [
+            ("tab", "bad\tname"),
+            ("lf", "bad\nname"),
+            ("cr", "bad\rname"),
+            ("nul", "bad\0name"),
+            ("bel", "bad\x07name"),
+            ("esc", "bad\x1bname"),
+            ("us", "bad\x1fname"),
+            ("del", "bad\x7fname"),
+            ("c1_nel", "bad\u{0085}name"),
+        ];
+
+        for (label, bad) in bad_cases {
+            let bad_name_cfg = DosageConfig {
+                sample_name: bad.to_string(),
+                ..Default::default()
+            };
+            // Rejects before opening a missing table.
+            let err_miss =
+                extract_sample_dosage(&missing, &panel, None, None, &bad_name_cfg).unwrap_err();
+            assert!(
+                format!("{err_miss:#}").contains("control characters"),
+                "extract missing name {label}: unexpected error: {err_miss:#}"
+            );
+            let err_real =
+                extract_sample_dosage(&tab, &panel, None, None, &bad_name_cfg).unwrap_err();
+            assert!(
+                format!("{err_real:#}").contains("control characters"),
+                "extract real name {label}: unexpected error: {err_real:#}"
+            );
+            let err_cov = evaluate_table_core_coverage(&reader, &panel, &bad_name_cfg).unwrap_err();
+            assert!(
+                format!("{err_cov:#}").contains("control characters"),
+                "coverage name {label}: unexpected error: {err_cov:#}"
+            );
+
+            let bad_fold_cfg = DosageConfig {
+                expected_fold_id: Some(bad.to_string()),
+                ..Default::default()
+            };
+            let err_ef_miss =
+                extract_sample_dosage(&missing, &panel, None, None, &bad_fold_cfg).unwrap_err();
+            assert!(
+                format!("{err_ef_miss:#}").contains("control characters"),
+                "extract missing expected_fold_id {label}: unexpected error: {err_ef_miss:#}"
+            );
+            let err_ef_cov =
+                evaluate_table_core_coverage(&reader, &panel, &bad_fold_cfg).unwrap_err();
+            assert!(
+                format!("{err_ef_cov:#}").contains("control characters"),
+                "coverage expected_fold_id {label}: unexpected error: {err_ef_cov:#}"
+            );
+        }
+
+        // Clean non-control sample names pass and appear in SampleDosageReport.
+        for clean in ["sample 1_a-b.~", "sample_é"] {
+            let cfg = DosageConfig {
+                sample_name: clean.to_string(),
+                expected_fold_id: Some("fold-clean".to_string()),
+                ..Default::default()
+            };
+            let rep = extract_sample_dosage(&tab, &panel, None, None, &cfg).unwrap();
+            assert_eq!(rep.sample, clean);
+            assert_eq!(rep.dosage_status, DosageStatus::Ok);
+            let (status, _, _) = evaluate_table_core_coverage(&reader, &panel, &cfg).unwrap();
+            assert_eq!(status, DosageStatus::Ok);
+        }
+    }
+
+    #[test]
+    fn core_panel_and_build_reject_all_65_control_chars_at_boundaries() {
+        // Synthetic / made-up inputs only.
+        let all_65 = crate::kcount::all_65_control_chars();
+        let dir = tempfile::tempdir().unwrap();
+        let k = 21;
+        let sp = KmerSpace64::new(k);
+        let k0 = rep_kmer("ACGT", k);
+        let k1 = rep_kmer("ATGC", k);
+        let base = CorePanel::new(k, InputType::Reads, None, vec![k0.clone(), k1.clone()]).unwrap();
+        let missing = [dir.path().join("missing_train.ktab")];
+
+        let mut entries = vec![
+            (sp.mix(sp.canonical(&k0).unwrap()), 20u32),
+            (sp.mix(sp.canonical(&k1).unwrap()), 22u32),
+        ];
+        entries.sort_unstable_by_key(|&(key, _)| key);
+        let real_tab = dir.path().join("train.ktab");
+        write_ktab(&real_tab, "sample", k, InputModality::Reads, 1, 0, &entries).unwrap();
+
+        let mut checked = 0usize;
+        for &c in &all_65 {
+            for (pos, bad) in [
+                ("start", format!("{c}fold")),
+                ("middle", format!("fo{c}ld")),
+                ("end", format!("fold{c}")),
+            ] {
+                let err_new = CorePanel::new(
+                    k,
+                    InputType::Reads,
+                    Some(bad.clone()),
+                    vec![k0.clone(), k1.clone()],
+                )
+                .unwrap_err();
+                assert!(
+                    format!("{err_new:#}").contains("control characters"),
+                    "CorePanel::new U+{:04X} ({pos}): {err_new:#}",
+                    c as u32
+                );
+
+                let forged = CorePanel {
+                    schema_version: 1,
+                    k,
+                    input_type: InputType::Reads,
+                    fold_id: Some(bad.clone()),
+                    panel_sha256: compute_panel_sha256(
+                        1,
+                        k,
+                        InputType::Reads,
+                        Some(&bad),
+                        &base.kmers,
+                    ),
+                    kmers: base.kmers.clone(),
+                };
+                let err_val = forged.validate().unwrap_err();
+                assert!(
+                    format!("{err_val:#}").contains("control characters"),
+                    "CorePanel::validate U+{:04X} ({pos}): {err_val:#}",
+                    c as u32
+                );
+
+                let err_build = build_training_fold_core_panel(
+                    &missing,
+                    &CorePanelBuildConfig {
+                        k,
+                        input_type: InputType::Reads,
+                        min_prevalence: 1.0,
+                        max_copy_factor: 1.5,
+                        max_kmers: 10,
+                        fold_id: Some(bad),
+                    },
+                )
+                .unwrap_err();
+                assert!(
+                    format!("{err_build:#}").contains("control characters"),
+                    "build_training_fold_core_panel U+{:04X} ({pos}): {err_build:#}",
+                    c as u32
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 195);
+
+        // Leading and trailing boundary controls on CorePanel::load (JSON) and
+        // build_training_fold_core_panel (real table).
+        for (label, c) in [
+            ("tab", '\t'),
+            ("lf", '\n'),
+            ("nel", '\u{0085}'),
+            ("nul", '\0'),
+            ("us", '\x1f'),
+            ("del", '\x7f'),
+            ("c1_start", '\u{0080}'),
+            ("c1_end", '\u{009f}'),
+        ] {
+            for (end_lbl, bad) in [
+                ("leading", format!("{c}fold")),
+                ("trailing", format!("fold{c}")),
+            ] {
+                let forged = CorePanel {
+                    schema_version: 1,
+                    k,
+                    input_type: InputType::Reads,
+                    fold_id: Some(bad.clone()),
+                    panel_sha256: compute_panel_sha256(
+                        1,
+                        k,
+                        InputType::Reads,
+                        Some(&bad),
+                        &base.kmers,
+                    ),
+                    kmers: base.kmers.clone(),
+                };
+                let path = dir.path().join(format!("forged_{label}_{end_lbl}.json"));
+                fs::write(&path, serde_json::to_vec(&forged).unwrap()).unwrap();
+                let err_load = CorePanel::load(&path).unwrap_err();
+                assert!(
+                    format!("{err_load:#}").contains("control characters"),
+                    "CorePanel::load {label} {end_lbl}: {err_load:#}"
+                );
+
+                let err_build = build_training_fold_core_panel(
+                    std::slice::from_ref(&real_tab),
+                    &CorePanelBuildConfig {
+                        k,
+                        input_type: InputType::Reads,
+                        min_prevalence: 1.0,
+                        max_copy_factor: 1.5,
+                        max_kmers: 10,
+                        fold_id: Some(bad),
+                    },
+                )
+                .unwrap_err();
+                assert!(
+                    format!("{err_build:#}").contains("control characters"),
+                    "build_training_fold_core_panel real {label} {end_lbl}: {err_build:#}"
+                );
+            }
+        }
+
+        // Clean fold_id with leading/trailing ASCII spaces still succeeds.
+        let clean_fold = " fold-clean ";
+        let built = build_training_fold_core_panel(
+            std::slice::from_ref(&real_tab),
+            &CorePanelBuildConfig {
+                k,
+                input_type: InputType::Reads,
+                min_prevalence: 1.0,
+                max_copy_factor: 1.5,
+                max_kmers: 10,
+                fold_id: Some(clean_fold.to_string()),
+            },
+        )
+        .unwrap();
+        assert_eq!(built.fold_id.as_deref(), Some(clean_fold));
+        built.validate().unwrap();
+        let ok_path = dir.path().join("clean_space_panel.json");
+        fs::write(&ok_path, serde_json::to_vec(&built).unwrap()).unwrap();
+        assert_eq!(
+            CorePanel::load(&ok_path).unwrap().fold_id.as_deref(),
+            Some(clean_fold)
+        );
+    }
+
+    #[test]
+    fn target_panel_and_dosage_config_reject_all_65_control_chars_at_boundaries() {
+        // Synthetic / made-up inputs only.
+        let all_65 = crate::kcount::all_65_control_chars();
+        let dir = tempfile::tempdir().unwrap();
+        let k21 = 21;
+        let sp = KmerSpace64::new(k21);
+        let s0 = rep_kmer("ACGT", k21);
+        let s1 = rep_kmer("ATGC", k21);
+        let t0 = rep_kmer("CCGGA", k21);
+        let t0_k45 = rep_kmer("CCGGA", 45);
+        let panel = CorePanel::new(
+            k21,
+            InputType::Reads,
+            Some("fold-clean".to_string()),
+            vec![s0.clone(), s1.clone()],
+        )
+        .unwrap();
+
+        let mut entries = vec![
+            (sp.mix(sp.canonical(&s0).unwrap()), 20u32),
+            (sp.mix(sp.canonical(&s1).unwrap()), 22u32),
+            (sp.mix(sp.canonical(&t0).unwrap()), 40u32),
+        ];
+        entries.sort_unstable_by_key(|&(key, _)| key);
+        let tab = dir.path().join("reads.ktab");
+        write_ktab(&tab, "sample", k21, InputModality::Reads, 1, 0, &entries).unwrap();
+        let reader = AnyTableReader::open(&tab).unwrap();
+        let missing = dir.path().join("does_not_exist.ktab");
+
+        // 1) All 65 control chars at start, middle, and end (195 cases) on
+        //    TargetPanel::validate (k=21 and k=45) and validate_dosage_config
+        //    (both sample_name and expected_fold_id).
+        let mut checked = 0usize;
+        for &c in &all_65 {
+            for (pos, bad) in [
+                ("start", format!("{c}clean")),
+                ("middle", format!("cl{c}ean")),
+                ("end", format!("clean{c}")),
+            ] {
+                for (k, kmer) in [(k21, &t0), (45usize, &t0_k45)] {
+                    let tp = TargetPanel {
+                        k,
+                        targets: BTreeMap::from([(bad.clone(), vec![kmer.clone()])]),
+                    };
+                    let err_tp = tp.validate().unwrap_err();
+                    assert!(
+                        format!("{err_tp:#}").contains("control characters"),
+                        "TargetPanel::validate k={k} U+{:04X} ({pos}): {err_tp:#}",
+                        c as u32
+                    );
+                }
+
+                let err_dn = validate_dosage_config(&DosageConfig {
+                    sample_name: bad.clone(),
+                    ..Default::default()
+                })
+                .unwrap_err();
+                assert!(
+                    format!("{err_dn:#}").contains("control characters"),
+                    "validate_dosage_config sample_name U+{:04X} ({pos}): {err_dn:#}",
+                    c as u32
+                );
+
+                let err_ef = validate_dosage_config(&DosageConfig {
+                    expected_fold_id: Some(bad),
+                    ..Default::default()
+                })
+                .unwrap_err();
+                assert!(
+                    format!("{err_ef:#}").contains("control characters"),
+                    "validate_dosage_config expected_fold_id U+{:04X} ({pos}): {err_ef:#}",
+                    c as u32
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 195);
+
+        // 2) Leading and trailing boundary controls separately across TargetPanel::load,
+        //    extract_sample_dosage (missing + real table, sample_name + expected_fold_id + targets),
+        //    and evaluate_table_core_coverage (sample_name + expected_fold_id).
+        for (label, c) in [
+            ("tab", '\t'),
+            ("lf", '\n'),
+            ("nel", '\u{0085}'),
+            ("nul", '\0'),
+            ("us", '\x1f'),
+            ("del", '\x7f'),
+            ("c1_start", '\u{0080}'),
+            ("c1_end", '\u{009f}'),
+        ] {
+            for (end_lbl, bad) in [
+                ("leading", format!("{c}name")),
+                ("trailing", format!("name{c}")),
+            ] {
+                let tp = TargetPanel {
+                    k: k21,
+                    targets: BTreeMap::from([
+                        ("ok_locus".to_string(), vec![s0.clone()]),
+                        (bad.clone(), vec![t0.clone()]),
+                    ]),
+                };
+                let tp_path = dir.path().join(format!("tp_{label}_{end_lbl}.json"));
+                fs::write(&tp_path, serde_json::to_vec(&tp).unwrap()).unwrap();
+                let err_tp_load = TargetPanel::load(&tp_path).unwrap_err();
+                assert!(
+                    format!("{err_tp_load:#}").contains("control characters"),
+                    "TargetPanel::load {label} {end_lbl}: {err_tp_load:#}"
+                );
+                let err_tp_ext =
+                    extract_sample_dosage(&tab, &panel, Some(&tp), None, &DosageConfig::default())
+                        .unwrap_err();
+                assert!(
+                    format!("{err_tp_ext:#}").contains("control characters"),
+                    "extract_sample_dosage target {label} {end_lbl}: {err_tp_ext:#}"
+                );
+
+                let bad_name_cfg = DosageConfig {
+                    sample_name: bad.clone(),
+                    ..Default::default()
+                };
+                for (where_lbl, res) in [
+                    (
+                        "extract missing name",
+                        extract_sample_dosage(&missing, &panel, None, None, &bad_name_cfg)
+                            .map(|_| ()),
+                    ),
+                    (
+                        "extract real name",
+                        extract_sample_dosage(&tab, &panel, None, None, &bad_name_cfg).map(|_| ()),
+                    ),
+                    (
+                        "coverage name",
+                        evaluate_table_core_coverage(&reader, &panel, &bad_name_cfg).map(|_| ()),
+                    ),
+                ] {
+                    let err = res.unwrap_err();
+                    assert!(
+                        format!("{err:#}").contains("control characters"),
+                        "{where_lbl} {label} {end_lbl}: {err:#}"
+                    );
+                }
+
+                let bad_ef_cfg = DosageConfig {
+                    expected_fold_id: Some(bad),
+                    ..Default::default()
+                };
+                for (where_lbl, res) in [
+                    (
+                        "extract missing expected_fold_id",
+                        extract_sample_dosage(&missing, &panel, None, None, &bad_ef_cfg)
+                            .map(|_| ()),
+                    ),
+                    (
+                        "extract real expected_fold_id",
+                        extract_sample_dosage(&tab, &panel, None, None, &bad_ef_cfg).map(|_| ()),
+                    ),
+                    (
+                        "coverage expected_fold_id",
+                        evaluate_table_core_coverage(&reader, &panel, &bad_ef_cfg).map(|_| ()),
+                    ),
+                ] {
+                    let err = res.unwrap_err();
+                    assert!(
+                        format!("{err:#}").contains("control characters"),
+                        "{where_lbl} {label} {end_lbl}: {err:#}"
+                    );
+                }
+            }
+        }
+
+        // Clean names with leading/trailing ASCII space still pass.
+        let clean_tp = TargetPanel {
+            k: k21,
+            targets: BTreeMap::from([(" locus ".to_string(), vec![t0])]),
+        };
+        clean_tp.validate().unwrap();
+        let clean_cfg = DosageConfig {
+            sample_name: " sample ".to_string(),
+            expected_fold_id: Some("fold-clean".to_string()),
+            ..Default::default()
+        };
+        validate_dosage_config(&clean_cfg).unwrap();
+        let rep = extract_sample_dosage(&tab, &panel, Some(&clean_tp), None, &clean_cfg).unwrap();
+        assert_eq!(rep.sample, " sample ");
+        assert_eq!(rep.targets[0].target, " locus ");
+        assert_eq!(
+            evaluate_table_core_coverage(&reader, &panel, &clean_cfg)
+                .unwrap()
+                .0,
+            DosageStatus::Ok
+        );
     }
 }
