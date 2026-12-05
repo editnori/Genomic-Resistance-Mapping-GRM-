@@ -61,6 +61,7 @@ ALLOWED_TOP_IMPORTS = frozenset({
     "__future__",
     "argparse",
     "ast",
+    "asyncio",
     "collections",
     "contextlib",
     "copy",

@@ -571,6 +571,47 @@ class WorkUnit:
     payload: Any
 
 
+def _format_scrubbed_base_exit(
+    exc: BaseException,
+    known_genome_ids: set[str] | None,
+) -> tuple[str, int | None, str]:
+    if isinstance(exc, SystemExit):
+        if isinstance(exc.code, int) and not isinstance(exc.code, bool):
+            code = int(exc.code)
+            raw = f"runner exited (SystemExit): code {code}"
+            return "SystemExit", code, scrub_genome_ids(raw, known_genome_ids)
+        if exc.code is None:
+            return "SystemExit", 0, scrub_genome_ids("runner exited (SystemExit): code 0", known_genome_ids)
+        raw = f"runner exited (SystemExit): {exc.code}"
+        return "SystemExit", None, scrub_genome_ids(raw, known_genome_ids)
+    kind = "KeyboardInterrupt" if isinstance(exc, KeyboardInterrupt) else "GeneratorExit"
+    detail = str(exc)
+    raw = f"runner stopped ({kind}): {detail}" if detail else f"runner stopped ({kind})"
+    return kind, None, scrub_genome_ids(raw, known_genome_ids)
+
+
+def _format_scrubbed_error(
+    exc: Exception,
+    known_genome_ids: set[str] | None,
+) -> str:
+    if isinstance(exc, OSError):
+        detail = exc.strerror or "os error"
+        raw = f"runner I/O failed ({type(exc).__name__}): {detail}"
+    else:
+        raw = f"runner failed ({type(exc).__name__}): {exc}"
+    return scrub_genome_ids(raw, known_genome_ids)
+
+
+def _format_scrubbed_stop(
+    exc: BaseException,
+    known_genome_ids: set[str] | None,
+) -> str:
+    stop_name = type(exc).__name__
+    detail = str(exc)
+    raw = f"runner stopped ({stop_name}): {detail}" if detail else f"runner stopped ({stop_name})"
+    return scrub_genome_ids(raw, known_genome_ids)
+
+
 class LambdaRunner:
     """Checkpoint-safe, offline-capable benchmark runner for Lambda boxes."""
 
@@ -627,6 +668,35 @@ class LambdaRunner:
         _write_atomic(self.failed_path, body.encode("utf-8"))
         return safe
 
+    def _write_failed_after_handler(self, step: str, safe_msg: str) -> str:
+        base_exit_kind: str | None = None
+        base_exit_code: int | None = None
+        base_exit_msg: str | None = None
+        other_stop_msg: str | None = None
+        try:
+            if self.out_dir.is_dir():
+                safe_msg = self._write_failed(step, safe_msg)
+        except (KeyboardInterrupt, SystemExit, GeneratorExit) as exc:
+            base_exit_kind, base_exit_code, base_exit_msg = _format_scrubbed_base_exit(
+                exc,
+                self.known_genome_ids,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        except BaseException as exc:  # noqa: BLE001
+            other_stop_msg = _format_scrubbed_stop(exc, self.known_genome_ids)
+        if base_exit_kind == "KeyboardInterrupt":
+            raise KeyboardInterrupt(base_exit_msg)
+        if base_exit_kind == "SystemExit":
+            if base_exit_code is not None:
+                raise SystemExit(base_exit_code)
+            raise SystemExit(base_exit_msg)
+        if base_exit_kind == "GeneratorExit":
+            raise GeneratorExit(base_exit_msg)
+        if other_stop_msg is not None:
+            raise BenchError(other_stop_msg)
+        return safe_msg
+
     def run(
         self,
         units: list[WorkUnit],
@@ -649,6 +719,7 @@ class LambdaRunner:
         base_exit_kind: str | None = None
         base_exit_code: int | None = None
         base_exit_msg: str | None = None
+        other_stop_msg: str | None = None
         try:
             return self._run_impl(
                 units,
@@ -658,53 +729,36 @@ class LambdaRunner:
         except BenchError as exc:
             bench_msg = scrub_genome_ids(str(exc), self.known_genome_ids)
         except (KeyboardInterrupt, SystemExit, GeneratorExit) as exc:
-            if isinstance(exc, SystemExit):
-                base_exit_kind = "SystemExit"
-                if isinstance(exc.code, int) and not isinstance(exc.code, bool):
-                    base_exit_code = int(exc.code)
-                    raw_msg = f"runner exited (SystemExit): code {base_exit_code}"
-                elif exc.code is None:
-                    base_exit_code = 0
-                    raw_msg = "runner exited (SystemExit): code 0"
-                else:
-                    base_exit_code = None
-                    raw_msg = f"runner exited (SystemExit): {exc.code}"
-            else:
-                base_exit_kind = "KeyboardInterrupt" if isinstance(exc, KeyboardInterrupt) else "GeneratorExit"
-                detail = str(exc)
-                raw_msg = f"runner stopped ({base_exit_kind}): {detail}" if detail else f"runner stopped ({base_exit_kind})"
-            safe_msg = scrub_genome_ids(raw_msg, self.known_genome_ids)
-            try:
-                if self.out_dir.is_dir():
-                    safe_msg = self._write_failed("run_interrupted", safe_msg)
-            except Exception:  # noqa: BLE001
-                pass
-            base_exit_msg = safe_msg
+            base_exit_kind, base_exit_code, base_exit_msg = _format_scrubbed_base_exit(
+                exc,
+                self.known_genome_ids,
+            )
         except Exception as exc:  # noqa: BLE001
-            if isinstance(exc, OSError):
-                detail = exc.strerror or "os error"
-                raw_msg = f"runner I/O failed ({type(exc).__name__}): {detail}"
-            else:
-                raw_msg = f"runner failed ({type(exc).__name__}): {exc}"
-            safe_msg = scrub_genome_ids(raw_msg, self.known_genome_ids)
-            try:
-                if self.out_dir.is_dir():
-                    safe_msg = self._write_failed("run_error", safe_msg)
-            except Exception:  # noqa: BLE001
-                pass
-            unexpected_msg = safe_msg
+            unexpected_msg = _format_scrubbed_error(exc, self.known_genome_ids)
+        except BaseException as exc:  # noqa: BLE001
+            other_stop_msg = _format_scrubbed_stop(exc, self.known_genome_ids)
+
         if bench_msg is not None:
             raise BenchError(bench_msg)
-        if base_exit_kind == "KeyboardInterrupt":
-            raise KeyboardInterrupt(base_exit_msg)
-        if base_exit_kind == "SystemExit":
-            if base_exit_code is not None:
-                raise SystemExit(base_exit_code)
-            raise SystemExit(base_exit_msg)
-        if base_exit_kind == "GeneratorExit":
-            raise GeneratorExit(base_exit_msg)
+        if base_exit_kind is not None:
+            base_exit_msg = self._write_failed_after_handler(
+                "run_interrupted",
+                base_exit_msg or f"runner stopped ({base_exit_kind})",
+            )
+            if base_exit_kind == "KeyboardInterrupt":
+                raise KeyboardInterrupt(base_exit_msg)
+            if base_exit_kind == "SystemExit":
+                if base_exit_code is not None:
+                    raise SystemExit(base_exit_code)
+                raise SystemExit(base_exit_msg)
+            if base_exit_kind == "GeneratorExit":
+                raise GeneratorExit(base_exit_msg)
         if unexpected_msg is not None:
+            unexpected_msg = self._write_failed_after_handler("run_error", unexpected_msg)
             raise BenchError(unexpected_msg)
+        if other_stop_msg is not None:
+            other_stop_msg = self._write_failed_after_handler("run_stopped", other_stop_msg)
+            raise BenchError(other_stop_msg)
         raise BenchError("runner exited without result")
 
     def _run_impl(
@@ -1189,8 +1243,9 @@ def main(argv: list[str] | None = None) -> int:
             exit_code = 130
         elif isinstance(exc, SystemExit):
             if isinstance(exc.code, int) and not isinstance(exc.code, bool):
-                exit_code = int(exc.code)
-                raw_msg = f"SystemExit: code {exit_code}"
+                raw_code = int(exc.code)
+                exit_code = raw_code if 0 <= raw_code <= 255 else 1
+                raw_msg = f"SystemExit: code {raw_code}"
             elif exc.code is None:
                 exit_code = 0
                 raw_msg = "SystemExit: code 0"
@@ -1205,7 +1260,8 @@ def main(argv: list[str] | None = None) -> int:
             detail = exc.strerror or "os error"
             raw_msg = f"{type(exc).__name__}: {detail}"
         else:
-            raw_msg = f"{type(exc).__name__}: {exc}"
+            detail = str(exc)
+            raw_msg = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
         safe_msg = scrub_genome_ids(raw_msg, known_ids)
         one_line = re.sub(r"[\r\n]+", " ", safe_msg).strip() or type(exc).__name__
         while one_line.lower().startswith("refused:"):
