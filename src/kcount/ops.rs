@@ -3469,4 +3469,287 @@ mod tests {
             assert_eq!(manifest.n_samples, 1);
         }
     }
+
+    #[test]
+    fn create_unique_rw_part_records_live_pid_low_seq_and_unix_nanos() {
+        // Synthetic test killing N11 (pid fixed at 0), N12 (nanos fixed at 0),
+        // and N13 (PART_SEQ starting at u64::MAX). Runs in a fresh self-exec
+        // child so PART_SEQ is untouched even under parallel cargo test runs.
+        const CHILD_ENV: &str = "GRM_TEST_UNIQUE_PART_CHILD";
+        const TEST_NAME: &str =
+            "kcount::ops::tests::create_unique_rw_part_records_live_pid_low_seq_and_unix_nanos";
+
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(&exe)
+                .args(["--exact", TEST_NAME, "--nocapture", "--test-threads=1"])
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "child failed:\nstdout:\n{stdout}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("sample.ktab");
+        let prefix = format!("{}.part.", target.to_str().unwrap());
+        let expected_pid = std::process::id();
+        assert!(expected_pid > 0, "process id must be non-zero");
+        let expected_pid_str = expected_pid.to_string();
+
+        let parse_part = |part: &Path| -> (u64, u128) {
+            let part_str = part.to_str().unwrap();
+            let suffix = part_str
+                .strip_prefix(&prefix)
+                .unwrap_or_else(|| panic!("staging path {part_str:?} missing prefix {prefix:?}"));
+            let fields: Vec<&str> = suffix.split('.').collect();
+            assert_eq!(
+                fields.len(),
+                3,
+                "expected <pid>.<seq>.<nanos> suffix, got {suffix:?}"
+            );
+            assert_eq!(
+                fields[0], expected_pid_str,
+                "staging pid mismatch (got {:?}, expected {expected_pid_str:?})",
+                fields[0]
+            );
+            let seq: u64 = fields[1]
+                .parse()
+                .unwrap_or_else(|e| panic!("invalid seq {:?}: {e}", fields[1]));
+            assert!(
+                seq < 1_000_000_000,
+                "staging seq {seq} must start near 0, far below u64::MAX"
+            );
+            assert_eq!(
+                fields[2].len(),
+                19,
+                "unix nanosecond timestamp must be 19 digits, got {:?}",
+                fields[2]
+            );
+            assert!(
+                fields[2].bytes().all(|b| b.is_ascii_digit()),
+                "unix nanosecond timestamp must contain only ASCII digits: {:?}",
+                fields[2]
+            );
+            let nanos: u128 = fields[2]
+                .parse()
+                .unwrap_or_else(|e| panic!("invalid nanos {:?}: {e}", fields[2]));
+            assert!(
+                nanos >= 1_000_000_000_000_000_000,
+                "unix nanosecond timestamp {nanos} below 19-digit floor"
+            );
+            (seq, nanos)
+        };
+
+        let (part1, file1) = create_unique_rw_part(&target).unwrap();
+        assert_eq!(file1.metadata().unwrap().mode() & 0o777, 0o600);
+        let (seq1, nanos1) = parse_part(&part1);
+
+        let (part2, file2) = create_unique_rw_part(&target).unwrap();
+        assert_eq!(file2.metadata().unwrap().mode() & 0o777, 0o600);
+        let (seq2, nanos2) = parse_part(&part2);
+
+        assert_eq!(seq1, 0, "fresh process PART_SEQ must start at 0");
+        assert_eq!(seq2, 1, "second staging call must increment PART_SEQ to 1");
+        assert!(seq2 > seq1);
+        assert!(nanos2 >= nanos1);
+        assert_ne!(part1, part2);
+
+        drop(file1);
+        drop(file2);
+        fs::remove_file(&part1).unwrap();
+        fs::remove_file(&part2).unwrap();
+        assert_no_staging_files(dir.path());
+    }
+
+    #[test]
+    fn counted_set_op_succeeds_from_read_only_cwd() {
+        // Synthetic counted .ktab union run from a chmod 0o555 working directory
+        // via race-free self-exec subprocess, triggering the lazy count spill so
+        // spilling into "." instead of the output parent fails (kills F22).
+        use std::os::unix::fs::PermissionsExt;
+
+        const CHILD_ENV: &str = "GRM_TEST_F22_CHILD";
+        const ENV_A: &str = "GRM_TEST_F22_A";
+        const ENV_B: &str = "GRM_TEST_F22_B";
+        const ENV_OUT: &str = "GRM_TEST_F22_OUT";
+        const TEST_NAME: &str = "kcount::ops::tests::counted_set_op_succeeds_from_read_only_cwd";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let a = PathBuf::from(std::env::var_os(ENV_A).expect("missing input A env"));
+            let b = PathBuf::from(std::env::var_os(ENV_B).expect("missing input B env"));
+            let out = PathBuf::from(std::env::var_os(ENV_OUT).expect("missing out env"));
+
+            let probe_err = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(".cwd_probe_f22.tmp")
+                .expect_err("child working directory must be read-only");
+            assert_eq!(probe_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+            let summary = run_set_op(SetOp::Union, &[a, b], &out, &SetOpConfig::default()).unwrap();
+            assert!(!summary.presence_only);
+            assert_eq!(summary.n_kmers_out, 3);
+            assert_eq!(summary.max_count_out, 300);
+            return;
+        }
+
+        struct RestoreDirModeGuard(PathBuf);
+        impl Drop for RestoreDirModeGuard {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let in_dir = dir.path().join("inputs");
+        let out_dir = dir.path().join("outputs");
+        let ro_cwd = dir.path().join("ro_cwd");
+        fs::create_dir_all(&in_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&ro_cwd).unwrap();
+
+        let k = 21usize;
+        let k_b1 = synth_key_in_bucket_u64(k, 1, 7);
+        let k_b200 = synth_key_in_bucket_u64(k, 200, 19);
+        let k_b512 = synth_key_in_bucket_u64(k, 512, 31);
+        let a_path = in_dir.join("a.ktab");
+        let b_path = in_dir.join("b.ktab");
+        write_ktab(
+            &a_path,
+            DEFAULT_SAMPLE_NAME,
+            k,
+            InputModality::Reads,
+            1,
+            0,
+            &[(k_b1, 1), (k_b200, 4), (k_b512, 100)],
+        )
+        .unwrap();
+        write_ktab(
+            &b_path,
+            DEFAULT_SAMPLE_NAME,
+            k,
+            InputModality::Reads,
+            1,
+            0,
+            &[(k_b200, 6), (k_b512, 200)],
+        )
+        .unwrap();
+
+        let out_path = out_dir.join("union.ktab");
+        fs::set_permissions(&ro_cwd, fs::Permissions::from_mode(0o555)).unwrap();
+        let _ro_guard = RestoreDirModeGuard(ro_cwd.clone());
+
+        let probe_err = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(ro_cwd.join("probe.tmp"))
+            .expect_err("chmod 0o555 directory must refuse file creation");
+        assert_eq!(probe_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(&exe)
+            .current_dir(&ro_cwd)
+            .args(["--exact", TEST_NAME, "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .env(ENV_A, &a_path)
+            .env(ENV_B, &b_path)
+            .env(ENV_OUT, &out_path)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "read-only cwd child failed:\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let reader = KtabReader::open_verified(&out_path).unwrap();
+        assert!(!reader.presence_only);
+        assert_eq!(reader.n_kmers, 3);
+        assert_eq!(reader.max_count_observed, 300);
+        assert_eq!(
+            reader.read_all::<u64>().unwrap(),
+            vec![(k_b1, 1), (k_b200, 10), (k_b512, 300)]
+        );
+        assert!(
+            fs::read_dir(&ro_cwd).unwrap().next().is_none(),
+            "read-only working directory must remain completely empty"
+        );
+        assert_no_staging_files(&out_dir);
+    }
+
+    #[test]
+    fn overlong_output_name_under_new_dirs_leaves_no_dir_behind() {
+        // Synthetic inputs giving a 240-byte output filename under 2 new parent
+        // directories for both .ktab and .grk so staging name creation fails
+        // with ENAMETOOLONG after mkdir and must remove both new dirs (kills G4 and K4).
+        let dir = tempfile::tempdir().unwrap();
+        let in_dir = dir.path().join("inputs");
+        fs::create_dir_all(&in_dir).unwrap();
+
+        let k = 21usize;
+        let k1 = synth_key_in_bucket_u64(k, 5, 11);
+        let a_path = in_dir.join("a.ktab");
+        let b_path = in_dir.join("b.ktab");
+        write_ktab(
+            &a_path,
+            DEFAULT_SAMPLE_NAME,
+            k,
+            InputModality::Reads,
+            1,
+            0,
+            &[(k1, 2)],
+        )
+        .unwrap();
+        write_ktab(
+            &b_path,
+            DEFAULT_SAMPLE_NAME,
+            k,
+            InputModality::Reads,
+            1,
+            0,
+            &[(k1, 3)],
+        )
+        .unwrap();
+
+        for (presence_only_out, ext, top_dir_name, child_dir_name) in [
+            (false, "ktab", "new_ktab_parent", "new_ktab_child"),
+            (true, "grk", "new_grk_parent", "new_grk_child"),
+        ] {
+            let stem_len = 240 - 1 - ext.len();
+            let long_filename = format!("{}.{ext}", "k".repeat(stem_len));
+            assert_eq!(long_filename.len(), 240);
+
+            let top_dir = dir.path().join(top_dir_name);
+            let out_path = top_dir.join(child_dir_name).join(&long_filename);
+            assert!(!top_dir.exists());
+
+            let err = run_set_op(
+                SetOp::Union,
+                &[a_path.clone(), b_path.clone()],
+                &out_path,
+                &SetOpConfig {
+                    presence_only_out,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(".part."),
+                "{ext}: expected staging creation error after mkdir, got: {msg}"
+            );
+            assert!(
+                !top_dir.exists(),
+                "{ext}: newly created parent directory {} was left behind",
+                top_dir.display()
+            );
+        }
+    }
 }

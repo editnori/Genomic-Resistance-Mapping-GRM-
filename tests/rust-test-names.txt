@@ -393,9 +393,12 @@ src/lib.rs kcount::key::tests::u128_golden_mix_unmix_vectors_for_k33_45_61_64
 src/lib.rs kcount::key::tests::u128_mixer_balances_top_bits_at_k61
 src/lib.rs kcount::key::tests::u128_round_trips_511_values_at_every_k_from_33_to_64
 src/lib.rs kcount::ops::tests::count_zero_ktab_round_trips_through_set_ops
+src/lib.rs kcount::ops::tests::counted_set_op_succeeds_from_read_only_cwd
+src/lib.rs kcount::ops::tests::create_unique_rw_part_records_live_pid_low_seq_and_unix_nanos
 src/lib.rs kcount::ops::tests::matrix_export_all_modes_reject_control_chars_at_boundaries_before_open
 src/lib.rs kcount::ops::tests::matrix_export_dosage_rejects_control_characters_before_open
 src/lib.rs kcount::ops::tests::modality_propagation_and_extension_validation
+src/lib.rs kcount::ops::tests::overlong_output_name_under_new_dirs_leaves_no_dir_behind
 src/lib.rs kcount::ops::tests::post_open_and_post_decode_toctou_rejected_in_ops_and_matrix_export
 src/lib.rs kcount::ops::tests::reviewed_columns_cap_rejects_before_opening_files
 src/lib.rs kcount::ops::tests::sample_names_and_set_op_reject_all_65_control_chars_at_boundaries
