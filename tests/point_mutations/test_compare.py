@@ -7,8 +7,10 @@ or residue coordinate is used.
 
 from __future__ import annotations
 
+import array
 import asyncio
 import collections
+import collections.abc
 import concurrent.futures
 import contextvars
 import copy
@@ -3099,7 +3101,7 @@ class CompareEndToEndTests(unittest.TestCase):
 
     def test_numpy_sample_order_accepted_and_misordered_or_invalid_samples_refused(self):
         expected_order_msg = "foundation adapter sample order does not match active export.samples"
-        expected_invalid_msg = "foundation adapter samples_ must be a 1-D sequence or 1-D numpy array"
+        expected_invalid_msg = "foundation adapter samples_ must be a 1-D sequence or 1-D numpy array of strings"
         expected_arm_order_msg = "foundation arm sample order does not match export.samples"
         self.assertNotEqual(expected_invalid_msg, expected_order_msg)
 
@@ -3210,14 +3212,55 @@ class CompareEndToEndTests(unittest.TestCase):
             self._assert_zero_id_single_line(str(ctx_make_rev.exception), export.samples)
             self.assertEqual(fit_spy.call_count, 0)
 
-            # Invalid samples_ shapes and text/byte types are refused with their own distinct zero-ID message
-            # across samples, snapshot, and _select_rows.
+            # Invalid samples_ shapes, non-string element containers, and text/byte/array types are refused
+            # with their own distinct zero-ID message across samples, snapshot, and _select_rows.
+            def _make_char_array() -> array.array:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                    return array.array("u", "".join(export.samples))
+
+            def _make_object_user_string() -> np.ndarray:
+                arr = np.empty(len(export.samples), dtype=object)
+                arr[0] = collections.UserString(export.samples[0])
+                for idx in range(1, len(export.samples)):
+                    arr[idx] = export.samples[idx]
+                return arr
+
+            class _BareIndexedSamples:
+                def __init__(self, items: list[str]) -> None:
+                    self._items = tuple(items)
+
+                def __len__(self) -> int:
+                    return len(self._items)
+
+                def __getitem__(self, idx: int) -> str:
+                    return self._items[idx]
+
+            self.assertNotIsInstance(_BareIndexedSamples(export.samples), collections.abc.Sequence)
+
             invalid_case_builders = (
                 ("str", lambda: ",".join(export.samples)),
                 ("bytes", lambda: export.samples[0].encode("utf-8")),
                 ("bytearray", lambda: bytearray(export.samples[0].encode("utf-8"))),
                 ("memoryview", lambda: memoryview(export.samples[0].encode("utf-8"))),
                 ("user_string", lambda: collections.UserString(",".join(export.samples))),
+                ("array_char", _make_char_array),
+                ("array_byte", lambda: array.array("B", export.samples[0].encode("ascii"))),
+                ("array_byte_empty", lambda: array.array("B", b"")),
+                ("range", lambda: range(len(export.samples))),
+                ("list_int", lambda: list(range(len(export.samples)))),
+                ("tuple_bytes", lambda: tuple(sid.encode("ascii") for sid in export.samples)),
+                ("list_user_string", lambda: [collections.UserString(export.samples[0]), *export.samples[1:]]),
+                ("tuple_none", lambda: (None, *export.samples[1:])),
+                ("bare_indexed", lambda: _BareIndexedSamples(export.samples)),
+                ("numpy_bytes", lambda: np.array([sid.encode("ascii") for sid in export.samples])),
+                ("numpy_bytes_empty", lambda: np.array([], dtype="S1")),
+                ("numpy_int", lambda: np.arange(len(export.samples), dtype=np.int64)),
+                ("numpy_int_empty", lambda: np.array([], dtype=np.int64)),
+                ("numpy_object_int", lambda: np.array([1, *export.samples[1:]], dtype=object)),
+                ("numpy_object_bytes", lambda: np.array([export.samples[0].encode("ascii"), *export.samples[1:]], dtype=object)),
+                ("numpy_object_user_string", _make_object_user_string),
+                ("numpy_object_none", lambda: np.array([None, *export.samples[1:]], dtype=object)),
                 ("numpy_0d", lambda: np.array(export.samples[0])),
                 ("numpy_2d_row", lambda: np.array([export.samples])),
                 ("numpy_2d_col", lambda: np.array(export.samples).reshape(-1, 1)),
@@ -3901,6 +3944,159 @@ class CompareEndToEndTests(unittest.TestCase):
                 saved_ctx.run(lambda: ordered_adapter.clone_unfitted().fit_transform(probe_idx)),
                 baseline_ordered,
             )
+            self.assertIsNone(FT._ACTIVE_EXPORT_SAMPLES.get())
+
+    def test_copied_context_from_study_whole_asyncio_worker_retains_check_after_return(self):
+        expected_order_msg = "foundation adapter sample order does not match active export.samples"
+        expected_invalid_msg = "foundation adapter samples_ must be a 1-D sequence or 1-D numpy array of strings"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path, id_mode="genome_shape")
+            export = CMP.ExportDataset(fx["export_dir"])
+            probe_idx = np.arange(10, dtype=np.int64)
+
+            ordered_adapter = FT.FoundationScoreAdapter(
+                fx["foundation_doc"],
+                export_meta=export.meta,
+                pca_components=4,
+            )
+            misordered_adapter = FT.FoundationScoreAdapter(fx["foundation_doc"], pca_components=4)
+            self.assertNotEqual(tuple(misordered_adapter.samples), tuple(export.samples))
+
+            baseline_ordered = ordered_adapter.clone_unfitted().fit_transform(probe_idx)
+            baseline_misordered = misordered_adapter.clone_unfitted().fit_transform(probe_idx)
+
+            captured_contexts: list[contextvars.Context] = []
+            off_main_flags: list[bool] = []
+
+            def _build_in_asyncio_worker(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
+                del y_train
+
+                def _worker():
+                    off_main_flags.append(threading.current_thread() is not threading.main_thread())
+                    if not captured_contexts:
+                        captured_contexts.append(contextvars.copy_context())
+                    enc = ordered_adapter.clone_unfitted()
+                    return enc.fit_transform(train_idx), enc.transform(eval_idx), enc
+
+                async def _run():
+                    return await asyncio.to_thread(_worker)
+
+                return asyncio.run(_run())
+
+            arm_capture = CMP.ArmSpec(
+                f"foundation_{ordered_adapter.exposure_audit_['model_family']}",
+                "foundation",
+                _build_in_asyncio_worker,
+                exposure_audits=[ordered_adapter.exposure_audit_],
+                sample_order=tuple(export.samples),
+            )
+            rep_cap, _ = CMP.compare_representations(
+                export,
+                "study-whole",
+                42,
+                [arm_capture],
+                fold_file=fx["fold_file"],
+            )
+            self.assertEqual(len(rep_cap["arms"]), 1)
+            self.assertTrue(off_main_flags and all(off_main_flags))
+            self.assertEqual(len(captured_contexts), 1)
+            saved_ctx = captured_contexts[0]
+
+            # Main context is reset on return, so direct misordered read runs unchecked.
+            self.assertIsNone(FT._ACTIVE_EXPORT_SAMPLES.get())
+            np.testing.assert_array_equal(
+                misordered_adapter.clone_unfitted().fit_transform(probe_idx),
+                baseline_misordered,
+            )
+
+            # Context copied on the asyncio worker during study-whole keeps the check after return,
+            # both on the main thread and when invoked on a separate pool thread.
+            with self.assertRaises(FT.FeatureError) as ctx_main:
+                saved_ctx.run(lambda: misordered_adapter.clone_unfitted().fit_transform(probe_idx))
+            self.assertIs(type(ctx_main.exception), FT.FeatureError)
+            self.assertEqual(str(ctx_main.exception), expected_order_msg)
+            self._assert_zero_id_single_line(str(ctx_main.exception), export.samples)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                with self.assertRaises(FT.FeatureError) as ctx_pool:
+                    pool.submit(
+                        saved_ctx.run,
+                        lambda: misordered_adapter.clone_unfitted().fit_transform(probe_idx),
+                    ).result()
+            self.assertIs(type(ctx_pool.exception), FT.FeatureError)
+            self.assertEqual(str(ctx_pool.exception), expected_order_msg)
+            self._assert_zero_id_single_line(str(ctx_pool.exception), export.samples)
+
+            # Invalid samples_ type is also refused in that retained copied context after return.
+            bad_type_adapter = FT.FoundationScoreAdapter(
+                fx["foundation_doc"],
+                export_meta=export.meta,
+                pca_components=4,
+            )
+            bad_type_adapter.samples_ = array.array("B", export.samples[0].encode("ascii"))
+            with self.assertRaises(FT.FeatureError) as ctx_bad_type:
+                saved_ctx.run(lambda: bad_type_adapter.clone_unfitted().fit_transform(probe_idx))
+            self.assertIs(type(ctx_bad_type.exception), FT.FeatureError)
+            self.assertEqual(str(ctx_bad_type.exception), expected_invalid_msg)
+            self._assert_zero_id_single_line(str(ctx_bad_type.exception), export.samples)
+
+            # Ordered reads in that retained context still match baseline and main stays reset.
+            np.testing.assert_array_equal(
+                saved_ctx.run(lambda: ordered_adapter.clone_unfitted().fit_transform(probe_idx)),
+                baseline_ordered,
+            )
+            self.assertIsNone(FT._ACTIVE_EXPORT_SAMPLES.get())
+
+    def test_foundation_arm_snapshot_preserves_impute_missing_false_and_refuses_nan(self):
+        expected_nan_msg = "non-finite values in training foundation matrix"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path, id_mode="genome_shape")
+            export = CMP.ExportDataset(fx["export_dir"])
+
+            adapter_clean = FT.FoundationScoreAdapter(
+                fx["foundation_doc"],
+                export_meta=export.meta,
+                impute_missing=False,
+                pca_components=4,
+            )
+            arm_clean = CMP.make_foundation_arm(adapter_clean)
+            arm_name = arm_clean.name
+
+            # Mutating the original adapter after make_foundation_arm must not flip the snapshot.
+            adapter_clean.impute_missing = True
+            adapter_clean._raw_matrix[0, 0] = np.nan
+
+            rep_clean, st_clean = CMP.compare_representations(export, "lineage", 42, [arm_clean])
+            self.assertEqual(len(rep_clean["arms"]), 1)
+            self.assertTrue(len(st_clean[arm_name]) > 0)
+            for fold_state in st_clean[arm_name]:
+                self.assertFalse(fold_state["encoder"].impute_missing)
+
+            # A snapshot taken with impute_missing=False on a matrix containing NaN cells
+            # keeps impute_missing=False and refuses NaN even after the original is flipped to True.
+            adapter_nan = FT.FoundationScoreAdapter(
+                fx["foundation_doc"],
+                export_meta=export.meta,
+                impute_missing=False,
+                pca_components=4,
+            )
+            n_cols = adapter_nan._raw_matrix.shape[1]
+            for row_i in range(0, adapter_nan._raw_matrix.shape[0], 4):
+                adapter_nan._raw_matrix[row_i, row_i % n_cols] = np.nan
+            self.assertTrue(bool(np.isnan(adapter_nan._raw_matrix).any()))
+
+            arm_nan = CMP.make_foundation_arm(adapter_nan)
+            adapter_nan.impute_missing = True
+
+            with mock.patch.object(CMP, "fit_l2_logistic", wraps=CMP.fit_l2_logistic) as fit_spy:
+                with self.assertRaises(FT.FeatureError) as ctx_nan:
+                    CMP.compare_representations(export, "lineage", 42, [arm_nan])
+            self.assertIs(type(ctx_nan.exception), FT.FeatureError)
+            self.assertEqual(str(ctx_nan.exception), expected_nan_msg)
+            self._assert_zero_id_single_line(str(ctx_nan.exception), export.samples)
+            self.assertEqual(fit_spy.call_count, 0)
             self.assertIsNone(FT._ACTIVE_EXPORT_SAMPLES.get())
 
 

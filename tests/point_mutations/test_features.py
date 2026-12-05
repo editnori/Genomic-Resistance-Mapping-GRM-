@@ -7,12 +7,16 @@ residue coordinate is used.
 
 from __future__ import annotations
 
+import array
+import collections
+import collections.abc
 import copy
 import hashlib
 import io
 import json
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -1323,17 +1327,84 @@ class FoundationScoreAdapterTests(unittest.TestCase):
                         for sid in fx["samples"]:
                             self.assertNotIn(sid, msg)
 
+    def _invalid_samples_cases(self, samples: list[str]):
+        def _make_char_array() -> array.array:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                return array.array("u", "".join(samples))
+
+        def _make_object_user_string() -> np.ndarray:
+            arr = np.empty(len(samples), dtype=object)
+            arr[0] = collections.UserString(samples[0])
+            for idx in range(1, len(samples)):
+                arr[idx] = samples[idx]
+            return arr
+
+        class _BareIndexedSamples:
+            def __init__(self, items: list[str]) -> None:
+                self._items = tuple(items)
+
+            def __len__(self) -> int:
+                return len(self._items)
+
+            def __getitem__(self, idx: int) -> str:
+                return self._items[idx]
+
+        bare = _BareIndexedSamples(samples)
+        self.assertNotIsInstance(bare, collections.abc.Sequence)
+
+        return (
+            ("str", lambda: ",".join(samples)),
+            ("bytes", lambda: samples[0].encode("utf-8")),
+            ("bytearray", lambda: bytearray(samples[0].encode("utf-8"))),
+            ("memoryview", lambda: memoryview(samples[0].encode("utf-8"))),
+            ("user_string", lambda: collections.UserString(",".join(samples))),
+            ("array_char", _make_char_array),
+            ("array_byte", lambda: array.array("B", samples[0].encode("ascii"))),
+            ("array_byte_empty", lambda: array.array("B", b"")),
+            ("range", lambda: range(len(samples))),
+            ("list_int", lambda: list(range(len(samples)))),
+            ("tuple_bytes", lambda: tuple(sid.encode("ascii") for sid in samples)),
+            ("list_user_string", lambda: [collections.UserString(samples[0]), *samples[1:]]),
+            ("tuple_none", lambda: (None, *samples[1:])),
+            ("bare_indexed", lambda: _BareIndexedSamples(samples)),
+            ("numpy_bytes", lambda: np.array([sid.encode("ascii") for sid in samples])),
+            ("numpy_bytes_empty", lambda: np.array([], dtype="S1")),
+            ("numpy_int", lambda: np.arange(len(samples), dtype=np.int64)),
+            ("numpy_int_empty", lambda: np.array([], dtype=np.int64)),
+            ("numpy_object_int", lambda: np.array([1, *samples[1:]], dtype=object)),
+            ("numpy_object_bytes", lambda: np.array([samples[0].encode("ascii"), *samples[1:]], dtype=object)),
+            ("numpy_object_user_string", _make_object_user_string),
+            ("numpy_object_none", lambda: np.array([None, *samples[1:]], dtype=object)),
+            ("numpy_0d", lambda: np.array(samples[0])),
+            ("numpy_2d_row", lambda: np.array([samples])),
+            ("numpy_2d_col", lambda: np.array(samples).reshape(-1, 1)),
+            ("set", lambda: set(samples)),
+            ("dict", lambda: {sid: idx for idx, sid in enumerate(samples)}),
+            ("generator", lambda: (sid for sid in samples)),
+            ("none", lambda: None),
+            ("int_scalar", lambda: 42),
+        )
+
     def test_foundation_adapter_snapshot_deep_copy_and_docstring_coverage(self):
+        coerce_doc = " ".join((FT._coerce_sample_ids.__doc__ or "").split())
+        self.assertIn("1-D collections.abc.Sequence or 1-D numpy array of strings", coerce_doc)
+        self.assertIn("text, bytes, and array.array", coerce_doc)
+
         doc = " ".join((FT.FoundationScoreAdapter.__doc__ or "").split())
         for phrase in (
+            "1-D collections.abc.Sequence or 1-D numpy array of strings",
+            "array.array",
             "make_foundation_arm",
             "snapshot copy",
             "stops before any fit",
             "_select_rows",
+            "takes samples_ as the rows' order",
             "comparison's own context",
             "context copied during",
             "keeps the check after",
             "Every other read is unchecked",
+            "overwriting samples_",
             "another context on any thread",
             "fresh context on the comparison's thread",
             "context copied before the call",
@@ -1342,6 +1413,7 @@ class FoundationScoreAdapterTests(unittest.TestCase):
             "_raw_matrix",
         ):
             self.assertIn(phrase, doc, f"missing docstring coverage phrase: {phrase!r}")
+        self.assertNotIn("spawned or forked before the call", doc)
 
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -1409,6 +1481,88 @@ class FoundationScoreAdapterTests(unittest.TestCase):
                     self.assertEqual(FT._ACTIVE_EXPORT_SAMPLES.get(), tuple(fx["samples"]))
                     raise RuntimeError("forced exit")
             self.assertIsNone(FT._ACTIVE_EXPORT_SAMPLES.get())
+
+    def test_foundation_adapter_samples_property_coerces_valid_and_refuses_invalid_forms(self):
+        expected_invalid_msg = "foundation adapter samples_ must be a 1-D sequence or 1-D numpy array of strings"
+
+        class _StringSequence(collections.abc.Sequence):
+            def __init__(self, items: list[str]) -> None:
+                self._items = tuple(items)
+
+            def __len__(self) -> int:
+                return len(self._items)
+
+            def __getitem__(self, idx):
+                return self._items[idx]
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path, id_mode="genome_shape")
+            adapter = FT.FoundationScoreAdapter(
+                fx["foundation_doc"],
+                export_meta=fx["export_meta"],
+                pca_components=4,
+            )
+
+            # Valid 1-D numpy unicode array, 1-D numpy object array of strings, and custom Sequence.
+            arr_unicode = np.array(fx["samples"])
+            adapter.samples_ = arr_unicode
+            coerced_unicode = adapter.samples
+            arr_unicode[:] = arr_unicode[::-1]
+            self.assertIsInstance(coerced_unicode, tuple)
+            self.assertEqual(coerced_unicode, tuple(fx["samples"]))
+
+            arr_object = np.array(fx["samples"], dtype=object)
+            adapter.samples_ = arr_object
+            coerced_object = adapter.samples
+            arr_object[:] = arr_object[::-1]
+            self.assertIsInstance(coerced_object, tuple)
+            self.assertEqual(coerced_object, tuple(fx["samples"]))
+
+            adapter.samples_ = _StringSequence(fx["samples"])
+            coerced_seq = adapter.samples
+            self.assertIsInstance(coerced_seq, tuple)
+            self.assertEqual(coerced_seq, tuple(fx["samples"]))
+
+            for label, make_bad in self._invalid_samples_cases(fx["samples"]):
+                with self.subTest(invalid_samples=label):
+                    adapter.samples_ = make_bad()
+                    with self.assertRaises(FT.FeatureError) as ctx:
+                        _ = adapter.samples
+                    self.assertIs(type(ctx.exception), FT.FeatureError)
+                    self.assertEqual(str(ctx.exception), expected_invalid_msg)
+                    self.assertEqual(len(str(ctx.exception).splitlines()), 1)
+                    for sid in fx["samples"]:
+                        self.assertNotIn(sid, str(ctx.exception))
+
+    def test_foundation_adapter_snapshot_refuses_invalid_samples_forms(self):
+        expected_invalid_msg = "foundation adapter samples_ must be a 1-D sequence or 1-D numpy array of strings"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path, id_mode="genome_shape")
+            adapter = FT.FoundationScoreAdapter(
+                fx["foundation_doc"],
+                export_meta=fx["export_meta"],
+                pca_components=4,
+            )
+
+            arr_object = np.array(fx["samples"], dtype=object)
+            adapter.samples_ = arr_object
+            snap_object = adapter.snapshot()
+            arr_object[:] = arr_object[::-1]
+            self.assertIsInstance(snap_object.samples_, tuple)
+            self.assertEqual(snap_object.samples_, tuple(fx["samples"]))
+
+            for label, make_bad in self._invalid_samples_cases(fx["samples"]):
+                with self.subTest(invalid_samples=label):
+                    adapter.samples_ = make_bad()
+                    with self.assertRaises(FT.FeatureError) as ctx:
+                        adapter.snapshot()
+                    self.assertIs(type(ctx.exception), FT.FeatureError)
+                    self.assertEqual(str(ctx.exception), expected_invalid_msg)
+                    self.assertEqual(len(str(ctx.exception).splitlines()), 1)
+                    for sid in fx["samples"]:
+                        self.assertNotIn(sid, str(ctx.exception))
 
 
 if __name__ == "__main__":

@@ -414,13 +414,11 @@ class DocsAndHygieneTests(unittest.TestCase):
         self.assertNotIn("Froz" + "en", owned)
 
     def test_scripts_and_tests_use_stdlib_and_numpy_only_with_no_skips(self):
-        allowed = {
+        script_allowed = {
             "__future__",
             "argparse",
-            "ast",
-            "asyncio",
+            "array",
             "collections",
-            "concurrent",
             "contextlib",
             "contextvars",
             "copy",
@@ -433,28 +431,44 @@ class DocsAndHygieneTests(unittest.TestCase):
             "numpy",
             "os",
             "pathlib",
-            "random",
             "re",
+            "sys",
+            "typing",
+        }
+        test_allowed = script_allowed | {
+            "ast",
+            "asyncio",
+            "concurrent",
+            "random",
             "struct",
             "subprocess",
-            "sys",
             "tempfile",
+            "tests",
             "threading",
-            "typing",
             "unittest",
             "warnings",
-            "tests",
         }
+        self.assertNotIn("asyncio", script_allowed)
+        self.assertNotIn("threading", script_allowed)
         paths = sorted(SCRIPTS_DIR.glob("*.py")) + sorted(pathlib.Path(ROOT / SUITE).glob("*.py"))
         for path in paths:
             source = path.read_text(encoding="utf-8")
+            is_test = path.parent.name == "point_mutations"
+            allowed = test_allowed if is_test else script_allowed
             with self.subTest(file=path.name):
-                imports = set(re.findall(r"^(?:import|from) ([a-zA-Z_]+)", source, re.M))
+                tree = ast.parse(source)
+                imports: set[str] = set()
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        for alias in node.names:
+                            imports.add(alias.name.split(".")[0])
+                    elif isinstance(node, ast.ImportFrom) and node.module:
+                        imports.add(node.module.split(".")[0])
                 self.assertLessEqual(imports, allowed, f"{path.name} has disallowed imports: {imports - allowed}")
                 self.assertNotIn("url" + "lib", source)
                 self.assertNotIn("sock" + "et", source)
                 self.assertIsNone(re.search(r"[\"'](/(home|Users|mnt|tmp|root|opt|srv)/|[A-Za-z]:\\)", source))
-                if path.parent.name == "point_mutations":
+                if is_test:
                     self.assertNotIn("skip" + "Test", source)
                     skip_lines = [line.strip() for line in source.splitlines() if ("unittest." + "skip") in line]
                     expected_skips = (

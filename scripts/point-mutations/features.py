@@ -21,6 +21,7 @@ Builders provided:
 
 from __future__ import annotations
 
+import array
 import collections
 import collections.abc
 import contextlib
@@ -802,15 +803,19 @@ def active_export_sample_order(samples: Sequence[str]):
 
 
 def _coerce_sample_ids(raw_samples: Any) -> tuple[str, ...]:
-    """Coerce a 1-D non-text sequence or 1-D numpy array of sample IDs into a tuple."""
+    """Coerce a 1-D collections.abc.Sequence or 1-D numpy array of strings, other than text, bytes, and array.array, into a tuple."""
     if isinstance(raw_samples, np.ndarray):
-        if raw_samples.ndim == 1:
-            return tuple(raw_samples.tolist())
+        if raw_samples.ndim == 1 and raw_samples.dtype.kind in ("U", "O"):
+            items = tuple(raw_samples.tolist())
+            if all(isinstance(item, str) for item in items):
+                return items
     elif isinstance(raw_samples, collections.abc.Sequence) and not isinstance(
-        raw_samples, (str, bytes, bytearray, memoryview, collections.UserString)
+        raw_samples, (str, bytes, bytearray, memoryview, collections.UserString, array.array)
     ):
-        return tuple(raw_samples)
-    raise FeatureError("foundation adapter samples_ must be a 1-D sequence or 1-D numpy array")
+        items = tuple(raw_samples)
+        if all(isinstance(item, str) for item in items):
+            return items
+    raise FeatureError("foundation adapter samples_ must be a 1-D sequence or 1-D numpy array of strings")
 
 
 class FoundationScoreAdapter:
@@ -820,19 +825,22 @@ class FoundationScoreAdapter:
     validation, aligns rows strictly to `dataset.json` or `grm-fold-file-v1`,
     and fits optional mean imputation, standardization, and deterministic PCA
     projection strictly on outer training rows. Row order is exposed on
-    `samples` (`samples_`). An arm from `make_foundation_arm` runs on its own
+    `samples` (`samples_`), where `_coerce_sample_ids` accepts a 1-D
+    collections.abc.Sequence or 1-D numpy array of strings, other than text,
+    bytes, and array.array. An arm from `make_foundation_arm` runs on its own
     snapshot copy and stops before any fit when its sample order differs from
-    `export.samples`. The context-variable check in `_select_rows` covers reads
-    in the comparison's own context and in a context copied during the
-    `compare_representations` call (such as via `contextvars.copy_context()` or
-    `asyncio.to_thread`), stopping on the first read with zero sample IDs in
-    the error when `samples_` differs from `export.samples` or has an invalid
-    type; a context copied during the call keeps the check after
-    `compare_representations` returns, while the comparison's own context is
-    reset on return. Every other read is unchecked: another context on any
-    thread (including a fresh context on the comparison's thread or a context
-    copied before the call), another process (spawned or forked before the
-    call), a subclass that replaces `_select_rows`, and a direct read of
+    `export.samples`. The context-variable check in `_select_rows` takes
+    samples_ as the rows' order and covers reads in the comparison's own
+    context and in a context copied during the `compare_representations` call
+    (such as via `contextvars.copy_context()` or `asyncio.to_thread`), stopping
+    on the first read with zero sample IDs in the error when samples_ differs
+    from `export.samples` or has an invalid type; a context copied during the
+    call keeps the check after `compare_representations` returns, while the
+    comparison's own context is reset on return. Every other read is unchecked:
+    overwriting samples_ to match `export.samples` while leaving `_raw_matrix`
+    rows as loaded, another context on any thread (including a fresh context on
+    the comparison's thread or a context copied before the call), another
+    process, a subclass that replaces `_select_rows`, and a direct read of
     `_raw_matrix`.
     """
 
