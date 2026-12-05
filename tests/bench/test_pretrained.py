@@ -901,7 +901,9 @@ class PretrainedParsersTests(unittest.TestCase):
                 self.assertEqual(recs["Isoniazid"]["call"], "S")
                 self.assertEqual(recs["Pyrazinamide"]["call"], "I")
 
-        # 6 shapes WITHOUT genome_id's key + non-dict genome_id -> failure on EVERY drug (0 mapped to S; kills X37)
+        # 6 shapes WITHOUT genome_id's key (including another sample beside a list) + non-dict/mismatched-case/space
+        # genome_id keys -> failure on EVERY drug (0 mapped to S; kills X37 and H12)
+        self.assertNotEqual(gid.upper(), gid)
         missing_shapes = [
             ("4_empty", {}),
             ("5_lone_other", {"other_sample": other_doc}),
@@ -909,6 +911,11 @@ class PretrainedParsersTests(unittest.TestCase):
             ("7_lone_other_and_non_dict_meta", {"other_sample": other_doc, "version": "0.12"}),
             ("8_two_other_samples", {"other_a": other_doc, "other_b": other_doc2}),
             ("9_other_and_object_meta", {"other_sample": other_doc, "meta": {"version": "0.12"}}),
+            ("9b_other_and_list_meta", {"other_sample": other_doc, "notes": ["x"]}),
+            ("h12_upper_alone", {gid.upper(): sample_doc}),
+            ("h12_upper_beside_other", {gid.upper(): sample_doc, "other_sample": other_doc}),
+            ("h12_trailing_space_alone", {f"{gid} ": sample_doc}),
+            ("h12_trailing_space_beside_other", {f"{gid} ": sample_doc, "other_sample": other_doc}),
             ("nondict_gid_str", {gid: "not_a_dict", "other_sample": other_doc}),
             ("nondict_gid_none", {gid: None, "other_sample": other_doc}),
             ("nondict_gid_list", {gid: ["not_a_dict"]}),
@@ -1000,13 +1007,80 @@ class PretrainedParsersTests(unittest.TestCase):
                             self.assertNotIn("tool_nonzero_exit", rec["reason"])
                             self.assertEqual(rec["reason"], expected_reason)
 
-            # Actual non-zero integer exit code still produces tool_nonzero_exit:1
-            with self.subTest(tool=tool_name, exit_code=1):
-                recs = fn(text, gid, sp, drugs, reading, finished_mark=make_finished_run_mark(text, exit_code=1))
-                self.assertEqual(len(recs), len(drugs))
-                for rec in recs:
-                    self.assertEqual(rec["call"], "failure")
-                    self.assertEqual(rec["reason"], "tool_nonzero_exit:1")
+            # Ruling 174 Item 2: non-integer finished_mark exit_code (0.0, False) cannot be hidden by caller exit_code=0,
+            # and non-integer byte_count cannot be hidden by caller output_byte_count=len(raw)
+            for bad_exit in (0.0, False):
+                expected_reason = f"tool_non_integer_exit_code:{type(bad_exit).__name__}"
+                pair_variants = [
+                    (
+                        "dict_mark_with_int_kwarg_0",
+                        {
+                            "finished_mark": {"run_completed": True, "exit_code": bad_exit, "byte_count": len(raw), "sha256": digest},
+                            "exit_code": 0,
+                        },
+                    ),
+                    (
+                        "helper_mark_with_int_kwarg_0",
+                        {
+                            "finished_mark": make_finished_run_mark(text, exit_code=bad_exit),  # type: ignore[arg-type]
+                            "exit_code": 0,
+                        },
+                    ),
+                    (
+                        "int_mark_0_with_bad_kwarg",
+                        {
+                            "finished_mark": make_finished_run_mark(text, exit_code=0),
+                            "exit_code": bad_exit,
+                        },
+                    ),
+                ]
+                for mode_name, kwargs in pair_variants:
+                    with self.subTest(tool=tool_name, exit_code=bad_exit, mode=mode_name):
+                        recs = fn(text, gid, sp, drugs, reading, **kwargs)
+                        self.assertEqual(len(recs), len(drugs))
+                        for rec in recs:
+                            validate_genome_call_record(rec)
+                            self.assertEqual(rec["call"], "failure")
+                            self.assertIn("non_integer", rec["reason"])
+                            self.assertEqual(rec["reason"], expected_reason)
+
+            for bad_bytes in (float(len(raw)), False):
+                with self.subTest(tool=tool_name, bad_bytes=bad_bytes, mode="mark_bad_bytes_with_int_kwarg"):
+                    recs = fn(
+                        text,
+                        gid,
+                        sp,
+                        drugs,
+                        reading,
+                        finished_mark={"run_completed": True, "exit_code": 0, "byte_count": bad_bytes, "sha256": digest},
+                        output_byte_count=len(raw),
+                    )
+                    self.assertEqual(len(recs), len(drugs))
+                    for rec in recs:
+                        validate_genome_call_record(rec)
+                        self.assertEqual(rec["call"], "failure")
+                        self.assertEqual(rec["reason"], "finished_mark_missing_byte_count")
+
+            # Actual non-zero integer exit codes (both +1 and -1, killing H09) produce tool_nonzero_exit:<int>
+            for nonzero_exit in (1, -1):
+                for mode_name, kwargs in (
+                    ("helper_mark", {"finished_mark": make_finished_run_mark(text, exit_code=nonzero_exit)}),
+                    (
+                        "dict_mark",
+                        {"finished_mark": {"run_completed": True, "exit_code": nonzero_exit, "byte_count": len(raw), "sha256": digest}},
+                    ),
+                    (
+                        "kwargs",
+                        {"run_completed": True, "exit_code": nonzero_exit, "output_byte_count": len(raw), "output_sha256": digest},
+                    ),
+                ):
+                    with self.subTest(tool=tool_name, exit_code=nonzero_exit, mode=mode_name):
+                        recs = fn(text, gid, sp, drugs, reading, **kwargs)
+                        self.assertEqual(len(recs), len(drugs))
+                        for rec in recs:
+                            validate_genome_call_record(rec)
+                            self.assertEqual(rec["call"], "failure")
+                            self.assertEqual(rec["reason"], f"tool_nonzero_exit:{nonzero_exit}")
 
     def test_ruling169_resfinder_call_phenotype_and_no_call_words_kills_x25_x26_x27_x28(self):
         """Ruling 169 Item 6: kills X25 (phenotype key unread), X26 (allow-list check
@@ -1139,6 +1213,316 @@ class PretrainedParsersTests(unittest.TestCase):
                 )
                 self.assertEqual(recs[0]["call"], "failure")
                 self.assertEqual(recs[0]["reason"], "tbprofiler_blank_target_qc_status")
+
+    def test_ruling174_staramr_and_kleborate_exact_genome_id_matching(self):
+        """Ruling 174 Item 1 (kills R174-STARAMR-ID and R174-KLEBORATE-ID):
+        StarAMR (`Isolate ID`) and Kleborate (`strain`) require exact equality with
+        `genome_id`. An output containing only another isolate's row (with susceptible
+        calls), mismatched case, trailing/leading space, or blank ID maps EVERY
+        expected drug to `failure` with 0 drugs mapped to `S`."""
+        gid, other_gid = synthetic_genome_ids(2, seed=27)
+        self.assertNotEqual(gid, other_gid)
+        self.assertNotEqual(gid.upper(), gid)
+
+        # --- StarAMR ---
+        star_hdr = "Isolate ID\tQuality Module\tPredicted Phenotype\n"
+        star_drugs = ["ampicillin", "ciprofloxacin", "tetracycline"]
+        star_ok = star_hdr + f"{gid}\tPassed\tSensitive\n"
+        ok_star_recs = parse_staramr_summary_tsv(
+            star_ok, gid, "salmonella_enterica", star_drugs, "tool_default",
+            finished_mark=make_finished_run_mark(star_ok),
+        )
+        self.assertEqual([r["call"] for r in ok_star_recs], ["S", "S", "S"])
+
+        star_bad_ids = [
+            ("other_isolate_susceptible", other_gid, "staramr_isolate_id_mismatch"),
+            ("upper_case", gid.upper(), "staramr_isolate_id_mismatch"),
+            ("trailing_space", f"{gid} ", "staramr_isolate_id_mismatch"),
+            ("leading_space", f" {gid}", "staramr_isolate_id_mismatch"),
+            ("empty", "", "staramr_empty_isolate_id"),
+            ("whitespace_only", "   ", "staramr_empty_isolate_id"),
+        ]
+        for case_name, row_id, expected_reason in star_bad_ids:
+            with self.subTest(tool="staramr", case=case_name):
+                tsv = star_hdr + f"{row_id}\tPassed\tSensitive\n"
+                recs = parse_staramr_summary_tsv(
+                    tsv, gid, "salmonella_enterica", star_drugs, "tool_default",
+                    finished_mark=make_finished_run_mark(tsv),
+                )
+                self.assertEqual(len(recs), len(star_drugs))
+                self.assertEqual(sum(1 for r in recs if r["call"] == "S"), 0)
+                for rec in recs:
+                    validate_genome_call_record(rec)
+                    self.assertEqual(rec["call"], "failure")
+                    self.assertEqual(rec["reason"], expected_reason)
+
+        # --- Kleborate ---
+        kleb_hdr = "strain\tspecies\tBla_Carb_acquired\tFlq_mutations\tTet_acquired\n"
+        kleb_drugs = ["Bla_Carb_acquired", "Flq_mutations", "Tet_acquired"]
+        kleb_ok = kleb_hdr + f"{gid}\tKlebsiella pneumoniae\t-\t-\tnone\n"
+        ok_kleb_recs = parse_kleborate_tsv(
+            kleb_ok, gid, "klebsiella_pneumoniae", kleb_drugs, "tool_default",
+            finished_mark=make_finished_run_mark(kleb_ok),
+        )
+        self.assertEqual([r["call"] for r in ok_kleb_recs], ["S", "S", "S"])
+
+        kleb_bad_ids = [
+            ("other_strain_susceptible", other_gid, "kleborate_strain_id_mismatch"),
+            ("upper_case", gid.upper(), "kleborate_strain_id_mismatch"),
+            ("trailing_space", f"{gid} ", "kleborate_strain_id_mismatch"),
+            ("leading_space", f" {gid}", "kleborate_strain_id_mismatch"),
+            ("empty", "", "kleborate_empty_strain_id"),
+            ("whitespace_only", "   ", "kleborate_empty_strain_id"),
+        ]
+        for case_name, row_id, expected_reason in kleb_bad_ids:
+            with self.subTest(tool="kleborate", case=case_name):
+                tsv = kleb_hdr + f"{row_id}\tKlebsiella pneumoniae\t-\t-\tnone\n"
+                recs = parse_kleborate_tsv(
+                    tsv, gid, "klebsiella_pneumoniae", kleb_drugs, "tool_default",
+                    finished_mark=make_finished_run_mark(tsv),
+                )
+                self.assertEqual(len(recs), len(kleb_drugs))
+                self.assertEqual(sum(1 for r in recs if r["call"] == "S"), 0)
+                for rec in recs:
+                    validate_genome_call_record(rec)
+                    self.assertEqual(rec["call"], "failure")
+                    self.assertEqual(rec["reason"], expected_reason)
+
+    def test_ruling174_pretrained_fault_kills_q01_to_q20_and_w04(self):
+        """Ruling 174 Findings 8-19 and 21-26: kills Q01-Q08, Q10, Q12-Q15, Q17-Q20, and W04."""
+        gid = synthetic_genome_ids(1, seed=28)[0]
+        tok = synthetic_determinants(1, seed=128)[0]
+
+        # --- AMRFinderPlus: Q01, Q02, Q03, Q04 ---
+        amr_hdr = "Element symbol\tElement type\tElement subtype\tScope\tMethod\tClass\tSubclass\n"
+
+        # Q01: Element type NOT_SUPPORTED -> unsupported
+        amr_q01 = amr_hdr + f"{tok}\tNOT_SUPPORTED\tAMR\tcore\tEXACTX\tBETA-LACTAM\tCARBAPENEM\n"
+        rec_q01 = parse_amrfinderplus_tsv(
+            amr_q01, gid, "escherichia_coli", ["CARBAPENEM"], "tool_default",
+            finished_mark=make_finished_run_mark(amr_q01),
+        )[0]
+        validate_genome_call_record(rec_q01)
+        self.assertEqual(rec_q01["call"], "unsupported")
+        self.assertEqual(rec_q01["reason"], "amrfinderplus_row_unsupported")
+
+        # Q02: unknown Scope (neither core nor plus) -> failure
+        amr_q02 = amr_hdr + f"{tok}\tAMR\tAMR\texperimental\tEXACTX\tBETA-LACTAM\tCARBAPENEM\n"
+        rec_q02 = parse_amrfinderplus_tsv(
+            amr_q02, gid, "escherichia_coli", ["CARBAPENEM"], "tool_default",
+            finished_mark=make_finished_run_mark(amr_q02),
+        )[0]
+        validate_genome_call_record(rec_q02)
+        self.assertEqual(rec_q02["call"], "failure")
+        self.assertEqual(rec_q02["reason"], "amrfinderplus_row_failure")
+
+        # Q03: Class cell joined by "/" -> R on each mapped drug
+        amr_q03 = amr_hdr + f"{tok}\tAMR\tAMR\tcore\tEXACTX\tCARBAPENEM/TETRACYCLINE\t\n"
+        recs_q03 = {
+            r["tool_drug"]: r["call"]
+            for r in parse_amrfinderplus_tsv(
+                amr_q03, gid, "escherichia_coli", ["CARBAPENEM", "TETRACYCLINE"], "tool_default",
+                finished_mark=make_finished_run_mark(amr_q03),
+            )
+        }
+        self.assertEqual(recs_q03, {"CARBAPENEM": "R", "TETRACYCLINE": "R"})
+
+        # Q04: Method INCOMPLETE -> no_call
+        amr_q04 = amr_hdr + f"{tok}\tAMR\tAMR\tcore\tINCOMPLETE\tBETA-LACTAM\tCARBAPENEM\n"
+        rec_q04 = parse_amrfinderplus_tsv(
+            amr_q04, gid, "escherichia_coli", ["CARBAPENEM"], "tool_default",
+            finished_mark=make_finished_run_mark(amr_q04),
+        )[0]
+        validate_genome_call_record(rec_q04)
+        self.assertEqual(rec_q04["call"], "no_call")
+        self.assertEqual(rec_q04["reason"], "amrfinderplus_partial_or_no_call")
+
+        # --- CARD-RGI: Q05, Q06, Q07, Q08, Q10 ---
+        rgi_hdr = (
+            "ORF_ID\tCut_Off\tBest_Hit_ARO\tDrug Class\tResistance Mechanism\tAntibiotic\t"
+            "Percentage Length of Reference Sequence\n"
+        )
+
+        # Q05: Cut_Off "Failed" -> failure (both drug-specific and row-wide)
+        rgi_q05 = rgi_hdr + f"orf1\tFailed\t{tok}\tcarbapenem\tantibiotic inactivation\tmeropenem\t100.0\n"
+        rec_q05 = parse_card_rgi_tsv(
+            rgi_q05, gid, "escherichia_coli", ["meropenem"], "strict_perfect",
+            finished_mark=make_finished_run_mark(rgi_q05),
+        )[0]
+        validate_genome_call_record(rec_q05)
+        self.assertEqual(rec_q05["call"], "failure")
+        self.assertEqual(rec_q05["reason"], "card_rgi_row_failure")
+        rgi_q05_wide = rgi_hdr + f"orf1\tFailed\t{tok}\t\tantibiotic inactivation\t\t100.0\n"
+        rec_q05_wide = parse_card_rgi_tsv(
+            rgi_q05_wide, gid, "escherichia_coli", ["meropenem"], "strict_perfect",
+            finished_mark=make_finished_run_mark(rgi_q05_wide),
+        )[0]
+        self.assertEqual(rec_q05_wide["call"], "failure")
+        self.assertEqual(rec_q05_wide["reason"], "card_rgi_error_row")
+
+        # Q06: Cut_Off "not_supported" -> unsupported
+        rgi_q06 = rgi_hdr + f"orf1\tnot_supported\t{tok}\tcarbapenem\tantibiotic inactivation\tmeropenem\t100.0\n"
+        rec_q06 = parse_card_rgi_tsv(
+            rgi_q06, gid, "escherichia_coli", ["meropenem"], "strict_perfect",
+            finished_mark=make_finished_run_mark(rgi_q06),
+        )[0]
+        validate_genome_call_record(rec_q06)
+        self.assertEqual(rec_q06["call"], "unsupported")
+        self.assertEqual(rec_q06["reason"], "card_rgi_row_unsupported")
+
+        # Q07: Cut_Off "Nudged" -> no_call
+        rgi_q07 = rgi_hdr + f"orf1\tNudged\t{tok}\tcarbapenem\tantibiotic inactivation\tmeropenem\t100.0\n"
+        rec_q07 = parse_card_rgi_tsv(
+            rgi_q07, gid, "escherichia_coli", ["meropenem"], "strict_perfect",
+            finished_mark=make_finished_run_mark(rgi_q07),
+        )[0]
+        validate_genome_call_record(rec_q07)
+        self.assertEqual(rec_q07["call"], "no_call")
+        self.assertEqual(rec_q07["reason"], "card_rgi_partial_or_no_call")
+
+        # Q08: coverage nan and inf -> failure
+        for bad_cov in ("nan", "inf", "-inf"):
+            with self.subTest(rgi_cov=bad_cov):
+                rgi_q08 = rgi_hdr + f"orf1\tStrict\t{tok}\tcarbapenem\tantibiotic inactivation\tmeropenem\t{bad_cov}\n"
+                rec_q08 = parse_card_rgi_tsv(
+                    rgi_q08, gid, "escherichia_coli", ["meropenem"], "strict_perfect",
+                    finished_mark=make_finished_run_mark(rgi_q08),
+                )[0]
+                validate_genome_call_record(rec_q08)
+                self.assertEqual(rec_q08["call"], "failure")
+                self.assertEqual(rec_q08["reason"], "card_rgi_row_failure")
+
+        # Q10: drug cell joined by ";" -> R on each mapped drug
+        rgi_q10 = rgi_hdr + f"orf1\tPerfect\t{tok}\t\tantibiotic inactivation\tmeropenem; ciprofloxacin\t100.0\n"
+        recs_q10 = {
+            r["tool_drug"]: r["call"]
+            for r in parse_card_rgi_tsv(
+                rgi_q10, gid, "escherichia_coli", ["meropenem", "ciprofloxacin"], "strict_perfect",
+                finished_mark=make_finished_run_mark(rgi_q10),
+            )
+        }
+        self.assertEqual(recs_q10, {"meropenem": "R", "ciprofloxacin": "R"})
+
+        # --- StarAMR: Q12, Q13, Q14 ---
+        star_hdr = "Isolate ID\tQuality Module\tPredicted Phenotype\n"
+
+        # Q12: Quality Module "pass" (not "passed") -> failure
+        for bad_qc in ("pass", "PASS", "ok", "warning"):
+            with self.subTest(star_qc=bad_qc):
+                star_q12 = star_hdr + f"{gid}\t{bad_qc}\tSensitive\n"
+                rec_q12 = parse_staramr_summary_tsv(
+                    star_q12, gid, "salmonella_enterica", ["ampicillin"], "tool_default",
+                    finished_mark=make_finished_run_mark(star_q12),
+                )[0]
+                validate_genome_call_record(rec_q12)
+                self.assertEqual(rec_q12["call"], "failure")
+                self.assertEqual(rec_q12["reason"], f"staramr_invalid_quality_module:{bad_qc.lower()}")
+
+        # Q13: token ending " (partial)" -> no_call
+        star_q13 = star_hdr + f"{gid}\tPassed\tampicillin (partial)\n"
+        recs_q13 = {
+            r["tool_drug"]: r
+            for r in parse_staramr_summary_tsv(
+                star_q13, gid, "salmonella_enterica", ["ampicillin", "ciprofloxacin"], "tool_default",
+                finished_mark=make_finished_run_mark(star_q13),
+            )
+        }
+        validate_genome_call_record(recs_q13["ampicillin"])
+        self.assertEqual(recs_q13["ampicillin"]["call"], "no_call")
+        self.assertEqual(recs_q13["ampicillin"]["reason"], "staramr_partial_or_no_call")
+        self.assertEqual(recs_q13["ciprofloxacin"]["call"], "S")
+
+        # Q14: token ending " (unsupported)" -> unsupported
+        star_q14 = star_hdr + f"{gid}\tPassed\tampicillin (unsupported)\n"
+        recs_q14 = {
+            r["tool_drug"]: r
+            for r in parse_staramr_summary_tsv(
+                star_q14, gid, "salmonella_enterica", ["ampicillin", "ciprofloxacin"], "tool_default",
+                finished_mark=make_finished_run_mark(star_q14),
+            )
+        }
+        validate_genome_call_record(recs_q14["ampicillin"])
+        self.assertEqual(recs_q14["ampicillin"]["call"], "unsupported")
+        self.assertEqual(recs_q14["ampicillin"]["reason"], "staramr_phenotype_unsupported")
+        self.assertEqual(recs_q14["ciprofloxacin"]["call"], "S")
+
+        # --- Kleborate: Q15, Q17 ---
+        kleb_hdr = "strain\tspecies\tBla_Carb_acquired\n"
+
+        # Q15: species cell "error" -> failure
+        for bad_sp in ("error", "ERROR", "failed", "failure"):
+            with self.subTest(kleb_species=bad_sp):
+                kleb_q15 = kleb_hdr + f"{gid}\t{bad_sp}\t-\n"
+                rec_q15 = parse_kleborate_tsv(
+                    kleb_q15, gid, "klebsiella_pneumoniae", ["Bla_Carb_acquired"], "tool_default",
+                    finished_mark=make_finished_run_mark(kleb_q15),
+                )[0]
+                validate_genome_call_record(rec_q15)
+                self.assertEqual(rec_q15["call"], "failure")
+                self.assertEqual(rec_q15["reason"], "kleborate_invalid_species_cell")
+
+        # Q17: cell "n/a" -> unsupported
+        kleb_q17 = kleb_hdr + f"{gid}\tKlebsiella pneumoniae\tn/a\n"
+        rec_q17 = parse_kleborate_tsv(
+            kleb_q17, gid, "klebsiella_pneumoniae", ["Bla_Carb_acquired"], "tool_default",
+            finished_mark=make_finished_run_mark(kleb_q17),
+        )[0]
+        validate_genome_call_record(rec_q17)
+        self.assertEqual(rec_q17["call"], "unsupported")
+        self.assertEqual(rec_q17["reason"], "kleborate_cell_unsupported:n/a")
+
+        # --- Mykrobe: Q18, Q19, Q20 ---
+        # Q18: drug entry with no "predict" key -> no_call
+        for missing_entry in ({}, {"called_by": {}}):
+            with self.subTest(mykrobe_missing_predict=missing_entry):
+                myk_q18 = json.dumps({gid: {"susceptibility": {"Rifampicin": missing_entry}}})
+                rec_q18 = parse_mykrobe_json(
+                    myk_q18, gid, "mycobacterium_tuberculosis", ["Rifampicin"], "tool_default",
+                    finished_mark=make_finished_run_mark(myk_q18),
+                )[0]
+                validate_genome_call_record(rec_q18)
+                self.assertEqual(rec_q18["call"], "no_call")
+                self.assertEqual(rec_q18["reason"], "mykrobe_uncalled_empty")
+
+        # Q19: predict "I" and "intermediate" -> I
+        for inter_tok in ("I", "intermediate"):
+            with self.subTest(mykrobe_predict=inter_tok):
+                myk_q19 = json.dumps({gid: {"susceptibility": {"Rifampicin": {"predict": inter_tok}}}})
+                rec_q19 = parse_mykrobe_json(
+                    myk_q19, gid, "mycobacterium_tuberculosis", ["Rifampicin"], "tool_default",
+                    finished_mark=make_finished_run_mark(myk_q19),
+                )[0]
+                validate_genome_call_record(rec_q19)
+                self.assertEqual(rec_q19["call"], "I")
+                self.assertEqual(rec_q19["reason"], "mykrobe_minor_allele_r")
+
+        # Q20: predict "unsupported" -> unsupported
+        myk_q20 = json.dumps({gid: {"susceptibility": {"Rifampicin": {"predict": "unsupported"}}}})
+        rec_q20 = parse_mykrobe_json(
+            myk_q20, gid, "mycobacterium_tuberculosis", ["Rifampicin"], "tool_default",
+            finished_mark=make_finished_run_mark(myk_q20),
+        )[0]
+        validate_genome_call_record(rec_q20)
+        self.assertEqual(rec_q20["call"], "unsupported")
+        self.assertEqual(rec_q20["reason"], "mykrobe_drug_unsupported")
+
+        # --- W04: top-level JSON list ([] and [{"status": "ok"}]) -> failure on ALL 3 JSON parsers ---
+        json_parsers = [
+            ("resfinder", parse_resfinder_json, "escherichia_coli", ["ampicillin", "colistin"], "pheno_default"),
+            ("tbprofiler", parse_tbprofiler_json, "mycobacterium_tuberculosis", ["rifampicin", "amikacin"], "who_assoc"),
+            ("mykrobe", parse_mykrobe_json, "mycobacterium_tuberculosis", ["Rifampicin", "Isoniazid"], "tool_default"),
+        ]
+        for list_payload in ("[]", '[{"status": "ok"}]'):
+            mark = make_finished_run_mark(list_payload)
+            for prefix, fn, sp, drugs, reading in json_parsers:
+                with self.subTest(json_parser=prefix, payload=list_payload):
+                    recs = fn(list_payload, gid, sp, drugs, reading, finished_mark=mark)
+                    self.assertEqual(len(recs), len(drugs))
+                    self.assertEqual(sum(1 for r in recs if r["call"] == "S"), 0)
+                    for rec in recs:
+                        validate_genome_call_record(rec)
+                        self.assertEqual(rec["call"], "failure")
+                        self.assertEqual(rec["reason"], f"{prefix}_json_root_not_object")
 
 
 class PretrainedExecutionAndProjectionTests(unittest.TestCase):

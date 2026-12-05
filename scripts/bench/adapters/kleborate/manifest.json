@@ -9,7 +9,7 @@
     "version": "3.1.3"
   },
   "display_name": "Kleborate",
-  "genotype_to_drug_rule": "Within Klebsiella pneumoniae species complex, calls R when any mapped Kleborate resistance column contains a non-'-' determinant; absent columns yield no_call and non-KpSC species are unsupported.",
+  "genotype_to_drug_rule": "Run plan requires each Kleborate run to name its input by the exact genome_id so output TSV strain equals genome_id (blank or mismatched strain -> failure). Within Klebsiella pneumoniae species complex, calls R when any mapped Kleborate resistance column contains a non-'-' determinant; absent columns yield no_call and non-KpSC species are unsupported.",
   "i_handling": {
     "description": "Kleborate reports AMR locus/mutation presence strings or '-' without an I category; any I token is counted separately and never mapped to S.",
     "policy": "separate_count_never_map_to_s",

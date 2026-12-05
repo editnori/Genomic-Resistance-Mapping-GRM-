@@ -299,14 +299,19 @@ class WiringAndHygieneTests(unittest.TestCase):
         self.assertNotIn("< 1 ms", doc_text)
         self.assertNotIn("< 1 ms", (SCRIPTS_BENCH / "score.py").read_text(encoding="utf-8"))
 
-        # Ruling 169 doc checks: StarAMR Quality Module, Mykrobe exact genome_id & run plan, near-miss held M names
+        # Ruling 169 & Ruling 174 doc checks: StarAMR Isolate ID & Quality Module, Kleborate strain,
+        # Mykrobe exact genome_id & run plan, near-miss held M names
         self.assertIn("`Quality Module`", doc_text)
         self.assertIn("`passed`", doc_text)
+        self.assertIn("staramr_isolate_id_mismatch", doc_text)
+        self.assertIn("kleborate_strain_id_mismatch", doc_text)
         self.assertIn("no lone-entry fallback", doc_text)
         self.assertIn("name its sample by the exact `genome_id`", doc_text)
+        self.assertIn("name its input by the exact `genome_id`", doc_text)
         self.assertIn("folding runs of underscores", doc_text)
-        myk_man = json.loads((ADAPTERS_DIR / "mykrobe" / "manifest.json").read_text(encoding="utf-8"))
-        self.assertIn("genome_id", myk_man["genotype_to_drug_rule"])
+        for id_checked_tool in ("staramr", "kleborate", "mykrobe"):
+            tool_man = json.loads((ADAPTERS_DIR / id_checked_tool / "manifest.json").read_text(encoding="utf-8"))
+            self.assertIn("genome_id", tool_man["genotype_to_drug_rule"], id_checked_tool)
 
         # Finding 25: TBProfiler parser cites docs/tbprofiler-comparison.md (Method), not record.py rules
         pre_text = (SCRIPTS_BENCH / "pretrained.py").read_text(encoding="utf-8")

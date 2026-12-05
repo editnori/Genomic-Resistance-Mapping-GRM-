@@ -9,7 +9,7 @@
     "version": "resfinder-2.3.2"
   },
   "display_name": "StarAMR",
-  "genotype_to_drug_rule": "Calls R if the mapped drug token appears in StarAMR summary.tsv Predicted Phenotype (combining ResFinder and --pointfinder-organism where supported); calls no_call when Quality Module fails with no resistance hit; otherwise S.",
+  "genotype_to_drug_rule": "Run plan requires each StarAMR run to name its input by the exact genome_id so summary.tsv Isolate ID equals genome_id (blank or mismatched Isolate ID -> failure). Calls R if the mapped drug token appears in StarAMR summary.tsv Predicted Phenotype (combining ResFinder and --pointfinder-organism where supported); calls no_call when Quality Module fails with no resistance hit; otherwise S.",
   "i_handling": {
     "description": "StarAMR summary.tsv emits resistance tokens or Sensitive without I; any I token is counted separately and never mapped to S.",
     "policy": "separate_count_never_map_to_s",

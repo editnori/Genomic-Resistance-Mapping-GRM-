@@ -384,6 +384,16 @@ def _check_finished_run_mark(
             m_sha = finished_mark.get("output_sha256", finished_mark.get("sha256"))
         else:
             return "invalid_finished_run_mark"
+        if m_exit is not None and (isinstance(m_exit, bool) or not isinstance(m_exit, int)):
+            return f"tool_non_integer_exit_code:{type(m_exit).__name__}"
+        if exit_code is not None and (isinstance(exit_code, bool) or not isinstance(exit_code, int)):
+            return f"tool_non_integer_exit_code:{type(exit_code).__name__}"
+        if m_bytes is not None and (isinstance(m_bytes, bool) or not isinstance(m_bytes, int)):
+            return "finished_mark_missing_byte_count"
+        if output_byte_count is not None and (
+            isinstance(output_byte_count, bool) or not isinstance(output_byte_count, int)
+        ):
+            return "finished_mark_missing_byte_count"
         if exit_code is not None and m_exit is not None and exit_code != m_exit:
             return "conflicting_finished_run_mark"
         if output_byte_count is not None and m_bytes is not None and output_byte_count != m_bytes:
@@ -1046,7 +1056,11 @@ def parse_staramr_summary_tsv(
     output_sha256: str | None = None,
     finished_mark: FinishedRunMark | dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Parse StarAMR summary.tsv output into canonical genome_calls records."""
+    """Parse StarAMR summary.tsv output into canonical genome_calls records.
+
+    Requires the single summary row's `Isolate ID` to equal `genome_id` exactly
+    (blank or mismatched `Isolate ID` maps every expected drug to `failure`).
+    """
     require(reading == "tool_default", f"unknown staramr reading: {reading!r}")
     mark_err = _check_finished_run_mark(
         tsv_text,
@@ -1072,9 +1086,11 @@ def parse_staramr_summary_tsv(
         )
 
     row = rows[0]
-    isolate = (row.get("Isolate ID") or "").strip()
-    if not isolate:
+    raw_isolate = row.get("Isolate ID")
+    if not isinstance(raw_isolate, str) or not raw_isolate.strip():
         return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "staramr_empty_isolate_id")
+    if raw_isolate != genome_id:
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "staramr_isolate_id_mismatch")
 
     qc_raw = (row.get("Quality Module") or "").strip()
     if not qc_raw:
@@ -1215,6 +1231,8 @@ def parse_kleborate_tsv(
 ) -> list[dict[str, Any]]:
     """Parse Kleborate TSV output into canonical genome_calls records.
 
+    Requires the single output row's `strain` to equal `genome_id` exactly
+    (blank or mismatched `strain` maps every expected drug to `failure`).
     tool_drug names correspond to Kleborate drug-class resistance columns (e.g.
     Bla_Carb_acquired, Bla_ESBL_acquired, Flq_mutations, Col_mutations).
     Under `acquired_only`, mutation columns emit `no_call` rather than forcing `S`.
@@ -1240,6 +1258,11 @@ def parse_kleborate_tsv(
             genome_id, species_slug, reading, expected_tool_drugs, f"kleborate_expected_1_row_got_{len(rows)}"
         )
     row = rows[0]
+    raw_strain = row.get("strain")
+    if not isinstance(raw_strain, str) or not raw_strain.strip():
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "kleborate_empty_strain_id")
+    if raw_strain != genome_id:
+        return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "kleborate_strain_id_mismatch")
     sp_cell = (row.get("species") or "").strip()
     if not sp_cell or sp_cell.lower() in ("error", "failed", "failure"):
         return _failure_records(genome_id, species_slug, reading, expected_tool_drugs, "kleborate_invalid_species_cell")

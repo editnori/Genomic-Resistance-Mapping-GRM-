@@ -222,6 +222,45 @@ class VocabularyTests(unittest.TestCase):
         self.assertIs(resolve_dataset_in_m("vibrio_cholerae__meropenem", False), False)
         self.assertIs(resolve_dataset_in_m("vibrio_cholerae__meropenem", True), True)
 
+    def test_ruling174_near_miss_whitespace_quad_underscore_and_non_held_kills_h01_h02_h04(self):
+        """Ruling 174 Findings 4, 5, and 20 (kills H01, H02, and H04):
+        - H01: tab and no-break space at each end of a near-miss held M dataset name stop with ValueError.
+        - H02: 4 underscores in a row in a near-miss held M dataset name stop with ValueError.
+        - H04: near-miss of a non-held dataset name goes on cleanly with its explicit bool in_m mark."""
+        all_274, m_36 = load_rev14_m_registry()
+        non_m_238 = all_274 - m_36
+        self.assertEqual(len(m_36), 36)
+        self.assertEqual(len(non_m_238), 238)
+
+        # Kills H01 and H02 across all 36 held M datasets
+        for ds in sorted(m_36):
+            near_misses = [
+                ("leading_tab", f"\t{ds}"),
+                ("trailing_tab", f"{ds}\t"),
+                ("leading_nbsp", f"\u00a0{ds}"),
+                ("trailing_nbsp", f"{ds}\u00a0"),
+                ("quad_underscore", ds.replace("__", "____")),
+            ]
+            for form_name, bad_ds in near_misses:
+                self.assertNotEqual(bad_ds, ds)
+                for explicit_in_m in (False, True, None):
+                    with self.subTest(held_m_dataset=ds, form=form_name, explicit_in_m=explicit_in_m):
+                        with self.assertRaisesRegex(ValueError, "near-miss of held M dataset"):
+                            resolve_dataset_in_m(bad_ds, explicit_in_m)
+
+        # Kills H04: near-miss of a non-held dataset goes on cleanly with explicit bool in_m (False and True)
+        for non_held in sorted(non_m_238):
+            for form_name, near_non_held in (
+                ("spaces", f" {non_held} "),
+                ("upper", non_held.upper()),
+            ):
+                self.assertNotIn(near_non_held, all_274)
+                with self.subTest(non_held_dataset=non_held, form=form_name):
+                    self.assertIs(resolve_dataset_in_m(near_non_held, False), False)
+                    self.assertIs(resolve_dataset_in_m(near_non_held, True), True)
+                    with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
+                        resolve_dataset_in_m(near_non_held, None)
+
     def test_ruling165_p7_p8_p9_m_registry_cross_checks_and_custom_in_m_parsing(self):
         """Kills P7 (F36 protocol.py:214), P8 (F37 protocol.py:223), and P9 (F38 protocol.py:238):
         - P7: synthetic non-M dataset table naming an unknown extra dataset is refused,
