@@ -963,6 +963,23 @@ class LambdaRunnerTests(unittest.TestCase):
             self.assertEqual(done_two["results/u1.result.json"], sha256_file(out_two / "results" / "u1.result.json"))
             self.assertEqual(done_two["results/u2.result.json"], sha256_file(out_two / "results" / "u2.result.json"))
 
+            # T4 hardening: when a completed unit's result is missing and the rerun fails,
+            # no stale checkpoints/<unit_id>.DONE mark may survive beside FAILED.
+            u1_done = out_dir / "checkpoints" / "u1.DONE"
+            u1_fail = out_dir / "checkpoints" / "u1.FAILED"
+            self.assertTrue(u1_done.is_file())
+            res_u1.unlink()
+            with self.assertRaises(BenchError):
+                runner.run(
+                    units_one,
+                    lambda u, e, rd: (_ for _ in ()).throw(RuntimeError("rerun failed after missing result")),
+                )
+            self.assertFalse(u1_done.exists())
+            self.assertFalse(u1_done.is_symlink())
+            self.assertTrue(u1_fail.is_file())
+            self.assertFalse((out_dir / "DONE").exists())
+            self.assertTrue((out_dir / "FAILED").is_file())
+
     def test_ruling182_resume_reruns_on_changed_result_file(self):
         """Ruling 182: 1-byte-changed result file on resume forces rerun and restores clean output.
         Kills planted fault R182-CHANGED-RESULT."""
@@ -1014,6 +1031,23 @@ class LambdaRunnerTests(unittest.TestCase):
             done_sums = _parse_done_sums(out_dir / "DONE")
             self.assertEqual(set(done_sums.keys()), {"run-manifest.json", "results/u1.result.json"})
             self.assertEqual(done_sums["results/u1.result.json"], orig_sha)
+
+            # T4 hardening: when a completed unit's result is changed and the rerun fails,
+            # no stale checkpoints/<unit_id>.DONE mark may survive beside FAILED.
+            u1_done = out_dir / "checkpoints" / "u1.DONE"
+            u1_fail = out_dir / "checkpoints" / "u1.FAILED"
+            self.assertTrue(u1_done.is_file())
+            res_u1.write_bytes(tampered_bytes)
+            with self.assertRaises(BenchError):
+                runner.run(
+                    units,
+                    lambda u, e, rd: (_ for _ in ()).throw(RuntimeError("rerun failed after changed result")),
+                )
+            self.assertFalse(u1_done.exists())
+            self.assertFalse(u1_done.is_symlink())
+            self.assertTrue(u1_fail.is_file())
+            self.assertFalse((out_dir / "DONE").exists())
+            self.assertTrue((out_dir / "FAILED").is_file())
 
     def test_ruling182_resume_reruns_on_mark_without_result_hash(self):
         """Ruling 182: checkpoint mark lacking valid result hashes forces rerun and rewrites mark.
@@ -2000,7 +2034,7 @@ class LambdaRunnerTests(unittest.TestCase):
             self.assertTrue(target_mark.is_file())
             self.assertEqual(target_mark.read_text(encoding="utf-8"), valid_text)
 
-    def test_runner_handles_symlinked_outdir_tuple_paths_caller_links_and_rerun_marks(self):
+    def test_runner_keeps_linked_outdir_name_refuses_caller_links_and_clears_stale_marks(self):
         """Verifies symlinked output dirs, tuple result paths, caller symlink refusal, and
         checkpoint mark cleanup across failed/good reruns (kills Ruling 184 Group 3:
         K04, K54, K35, K17, K40, K31, K32)."""
@@ -2586,6 +2620,570 @@ class LambdaRunnerTests(unittest.TestCase):
             with mock.patch.object(LambdaRunner, "run", new=raise_interrupt):
                 with self.assertRaises(KeyboardInterrupt):
                     lambda_main(argv)
+
+    def test_disk_io_failures_on_all_nine_paths_raise_scrubbed_bench_error_without_path_or_context(self):
+        """OSError on each of the 9 disk-I/O lines in run_lambda.py (including the 3 writes
+        inside inner except handlers) raises a scrubbed BenchError with type + strerror alone,
+        zero listed IDs or raw paths, empty __cause__ and __context__, best-effort FAILED,
+        and 1-line CLI stderr with no traceback and no double refused prefix."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp).resolve()
+            adapter = load_adapter("tbprofiler")
+            dot_id = runtime_dot_id(seed=1901)
+            unlisted_tok = "unlisted_path_secret"
+            base_ids = set(synthetic_genome_ids(59, seed=1901, prefix="syn_dio"))
+            known_ids = base_ids | {dot_id}
+            result_doc = _clean_result_doc(adapter, known_ids)
+            db_file = tdir / "tbdb.bin"
+            db_file.write_bytes(b"synthetic-disk-io-db")
+            db_sha = hash_path_deterministic(db_file)
+            ids_file = tdir / "known_ids.txt"
+            ids_file.write_text("\n".join(sorted(known_ids)) + "\n", encoding="utf-8")
+
+            units = [WorkUnit("u1", {"part": 1})]
+            real_write_atomic = _write_atomic
+            real_is_symlink = Path.is_symlink
+            real_unlink = Path.unlink
+            real_run = LambdaRunner.run
+
+            def exec_clean(unit: WorkUnit, env: dict[str, str], rdir: Path) -> Path:
+                res_p = rdir / "u1.result.json"
+                write_result_atomic(res_p, result_doc, known_genome_ids=known_ids)
+                return res_p
+
+            def exec_boom(unit: WorkUnit, env: dict[str, str], rdir: Path) -> Path:
+                raise RuntimeError(f"unit boom on {dot_id} and {unlisted_tok}")
+
+            def _make_runner(out_dir: Path, *, env_lock: Path | None = None) -> LambdaRunner:
+                return LambdaRunner(
+                    adapter,
+                    out_dir,
+                    split_scheme="lineage",
+                    time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                    offline=True,
+                    db_path=db_file,
+                    expected_db_sha256=db_sha,
+                    env_lock_path=env_lock,
+                    known_genome_ids=known_ids,
+                )
+
+            def _verify_case(
+                case_name: str,
+                setup_fn,
+                patch_factory,
+                case_executor,
+                *,
+                expect_failed_file: bool,
+                env_lock: Path | None = None,
+            ) -> None:
+                with self.subTest(disk_io_case=case_name):
+                    # 1. Direct LambdaRunner.run() check
+                    out_direct = tdir / f"direct_{case_name}_{unlisted_tok}_{dot_id}"
+                    runner_direct = _make_runner(out_direct, env_lock=env_lock)
+                    setup_fn(runner_direct, out_direct)
+                    hits_direct = {"n": 0}
+                    with patch_factory(runner_direct, out_direct, hits_direct):
+                        with self.assertRaises(BenchError) as cm:
+                            runner_direct.run(units, case_executor)
+                    self.assertGreaterEqual(hits_direct["n"], 1, f"{case_name} hook did not fire")
+                    exc = cm.exception
+                    self.assertIsNone(exc.__cause__)
+                    self.assertIsNone(exc.__context__)
+                    exc_str = str(exc)
+                    exc_repr = repr(exc)
+                    self.assertIn("PermissionError", exc_str)
+                    self.assertIn("Permission denied", exc_str)
+                    for leaked in (dot_id, unlisted_tok, str(out_direct), out_direct.name):
+                        self.assertNotIn(leaked, exc_str)
+                        self.assertNotIn(leaked, exc_repr)
+                    if expect_failed_file:
+                        self.assertTrue((out_direct / "FAILED").is_file())
+                        failed_text = (out_direct / "FAILED").read_text(encoding="utf-8")
+                        for leaked in (dot_id, unlisted_tok, str(out_direct), out_direct.name):
+                            self.assertNotIn(leaked, failed_text)
+                    else:
+                        self.assertFalse((out_direct / "FAILED").exists())
+
+                    # 2. CLI main() check through real LambdaRunner.run()
+                    out_cli = tdir / f"cli_{case_name}_{unlisted_tok}_{dot_id}"
+                    runner_cli_seed = _make_runner(out_cli, env_lock=env_lock)
+                    setup_fn(runner_cli_seed, out_cli)
+                    hits_cli = {"n": 0}
+                    cli_argv = [
+                        "--tool", "tbprofiler",
+                        "--out", str(out_cli),
+                        "--split-scheme", "lineage",
+                        "--time-provenance", TIME_PROVENANCE_RETRO_SAME_DB,
+                        "--known-ids", str(ids_file),
+                        "--offline",
+                        "--db-path", str(db_file),
+                        "--expected-db-sha256", db_sha,
+                        "--dry-run",
+                    ]
+                    if env_lock is not None:
+                        cli_argv.extend(["--env-lock", str(env_lock)])
+
+                    def passthrough_run(self_runner, _u, executor=None, **kwargs):
+                        return real_run(self_runner, units, case_executor, **kwargs)
+
+                    err_buf = io.StringIO()
+                    with mock.patch.object(LambdaRunner, "run", new=passthrough_run):
+                        with patch_factory(runner_cli_seed, out_cli, hits_cli):
+                            with contextlib.redirect_stderr(err_buf):
+                                rc = lambda_main(cli_argv)
+                    self.assertGreaterEqual(hits_cli["n"], 1, f"{case_name} CLI hook did not fire")
+                    stderr_text = err_buf.getvalue()
+                    self.assertEqual(rc, 1)
+                    self.assertNotIn("Traceback", stderr_text)
+                    self.assertEqual(len(stderr_text.strip().splitlines()), 1)
+                    self.assertTrue(stderr_text.startswith("run_lambda.py: refused: "))
+                    self.assertNotIn("refused: refused:", stderr_text.lower())
+                    self.assertIn("PermissionError", stderr_text)
+                    self.assertIn("Permission denied", stderr_text)
+                    for leaked in (dot_id, unlisted_tok, str(out_cli), out_cli.name):
+                        self.assertNotIn(leaked, stderr_text)
+
+            # Case 1 (line 492): _verify_resume_mark u_done.is_symlink() raises OSError
+            def setup_completed(r: LambdaRunner, od: Path) -> None:
+                r.run(units, exec_clean)
+
+            def patch_line_492(r: LambdaRunner, od: Path, hits: dict[str, int]):
+                target = r._unit_done("u1")
+
+                def fake_is_symlink(path_self: Path) -> bool:
+                    if path_self == target:
+                        hits["n"] += 1
+                        raise PermissionError(13, "Permission denied", str(path_self))
+                    return real_is_symlink(path_self)
+
+                return mock.patch.object(Path, "is_symlink", fake_is_symlink)
+
+            _verify_case("line_492_resume_mark_stat", setup_completed, patch_line_492, exec_clean, expect_failed_file=True)
+
+            # Case 2 (line 724): preflight except handler _write_failed raises OSError (FAILED write also fails)
+            missing_lock = tdir / f"missing_{unlisted_tok}_{dot_id}.lock"
+
+            def patch_line_724(r: LambdaRunner, od: Path, hits: dict[str, int]):
+                target = r.failed_path
+
+                def fake_write(path: Path, data: bytes) -> None:
+                    if path == target:
+                        hits["n"] += 1
+                        raise PermissionError(13, "Permission denied", str(path))
+                    return real_write_atomic(path, data)
+
+                return mock.patch("scripts.bench.run_lambda._write_atomic", side_effect=fake_write)
+
+            _verify_case(
+                "line_724_preflight_write_failed",
+                lambda r, od: None,
+                patch_line_724,
+                exec_clean,
+                expect_failed_file=False,
+                env_lock=missing_lock,
+            )
+
+            # Case 3 (line 741): _write_atomic(self.manifest_path, manifest_bytes) raises OSError
+            def patch_line_741(r: LambdaRunner, od: Path, hits: dict[str, int]):
+                target = r.manifest_path
+
+                def fake_write(path: Path, data: bytes) -> None:
+                    if path == target:
+                        hits["n"] += 1
+                        raise PermissionError(13, "Permission denied", str(path))
+                    return real_write_atomic(path, data)
+
+                return mock.patch("scripts.bench.run_lambda._write_atomic", side_effect=fake_write)
+
+            _verify_case("line_741_manifest_write", lambda r, od: None, patch_line_741, exec_clean, expect_failed_file=True)
+
+            # Case 4 (line 747): self.failed_path.unlink() raises OSError
+            def setup_stale_failed(r: LambdaRunner, od: Path) -> None:
+                od.mkdir(parents=True, exist_ok=True)
+                (od / "FAILED").write_text("step=prior\nerror=old\n", encoding="utf-8")
+
+            def patch_line_747(r: LambdaRunner, od: Path, hits: dict[str, int]):
+                target = r.failed_path
+
+                def fake_unlink(path_self: Path, *args, **kwargs) -> None:
+                    if path_self == target:
+                        hits["n"] += 1
+                        raise PermissionError(13, "Permission denied", str(path_self))
+                    return real_unlink(path_self, *args, **kwargs)
+
+                return mock.patch.object(Path, "unlink", fake_unlink)
+
+            _verify_case("line_747_stale_failed_unlink", setup_stale_failed, patch_line_747, exec_clean, expect_failed_file=True)
+
+            # Case 5 (line 784): stale u_done.unlink() raises OSError
+            def setup_stale_u_done(r: LambdaRunner, od: Path) -> None:
+                r.run(units, exec_clean)
+                (od / "results" / "u1.result.json").unlink()
+
+            def patch_line_784(r: LambdaRunner, od: Path, hits: dict[str, int]):
+                target = r._unit_done("u1")
+
+                def fake_unlink(path_self: Path, *args, **kwargs) -> None:
+                    if path_self == target:
+                        hits["n"] += 1
+                        raise PermissionError(13, "Permission denied", str(path_self))
+                    return real_unlink(path_self, *args, **kwargs)
+
+                return mock.patch.object(Path, "unlink", fake_unlink)
+
+            _verify_case("line_784_stale_unit_done_unlink", setup_stale_u_done, patch_line_784, exec_clean, expect_failed_file=True)
+
+            # Case 6 (line 822): _append_timing_row inside unit except handler raises OSError
+            def patch_line_822(r: LambdaRunner, od: Path, hits: dict[str, int]):
+                def fake_append(tp: Path, row: dict[str, object]) -> None:
+                    hits["n"] += 1
+                    raise PermissionError(13, "Permission denied", str(tp))
+
+                return mock.patch("scripts.bench.run_lambda._append_timing_row", side_effect=fake_append)
+
+            _verify_case("line_822_unit_fail_timing_append", lambda r, od: None, patch_line_822, exec_boom, expect_failed_file=True)
+
+            # Case 7 (line 836): _write_atomic(u_fail, ...) inside unit except handler raises OSError
+            def patch_line_836(r: LambdaRunner, od: Path, hits: dict[str, int]):
+                target = r._unit_failed("u1")
+
+                def fake_write(path: Path, data: bytes) -> None:
+                    if path == target:
+                        hits["n"] += 1
+                        raise PermissionError(13, "Permission denied", str(path))
+                    return real_write_atomic(path, data)
+
+                return mock.patch("scripts.bench.run_lambda._write_atomic", side_effect=fake_write)
+
+            _verify_case("line_836_unit_fail_mark_write", lambda r, od: None, patch_line_836, exec_boom, expect_failed_file=True)
+
+            # Case 8 (line 858): _write_atomic(u_done, ...) after unit success raises OSError
+            def patch_line_858(r: LambdaRunner, od: Path, hits: dict[str, int]):
+                target = r._unit_done("u1")
+
+                def fake_write(path: Path, data: bytes) -> None:
+                    if path == target:
+                        hits["n"] += 1
+                        raise PermissionError(13, "Permission denied", str(path))
+                    return real_write_atomic(path, data)
+
+                return mock.patch("scripts.bench.run_lambda._write_atomic", side_effect=fake_write)
+
+            _verify_case("line_858_unit_done_mark_write", lambda r, od: None, patch_line_858, exec_clean, expect_failed_file=True)
+
+            # Case 9 (line 1015): _write_atomic(self.done_path, ...) raises OSError
+            def patch_line_1015(r: LambdaRunner, od: Path, hits: dict[str, int]):
+                target = r.done_path
+
+                def fake_write(path: Path, data: bytes) -> None:
+                    if path == target:
+                        hits["n"] += 1
+                        raise PermissionError(13, "Permission denied", str(path))
+                    return real_write_atomic(path, data)
+
+                return mock.patch("scripts.bench.run_lambda._write_atomic", side_effect=fake_write)
+
+            _verify_case("line_1015_run_done_write", lambda r, od: None, patch_line_1015, exec_clean, expect_failed_file=True)
+
+            # Real read-only out_dir (non-root POSIX): best-effort FAILED write skips cleanly
+            if hasattr(os, "geteuid") and os.geteuid() != 0:
+                ro_out = tdir / f"ro_outdir_{unlisted_tok}_{dot_id}"
+                ro_out.mkdir()
+                (ro_out / "checkpoints").mkdir()
+                (ro_out / "results").mkdir()
+                (ro_out / "logs").mkdir()
+                os.chmod(ro_out, 0o500)
+                try:
+                    runner_ro = _make_runner(ro_out)
+                    with self.assertRaises(BenchError) as cm_ro:
+                        runner_ro.run(units, exec_clean)
+                    self.assertIsNone(cm_ro.exception.__cause__)
+                    self.assertIsNone(cm_ro.exception.__context__)
+                    self.assertIn("PermissionError", str(cm_ro.exception))
+                    for leaked in (dot_id, unlisted_tok, str(ro_out), ro_out.name):
+                        self.assertNotIn(leaked, str(cm_ro.exception))
+                        self.assertNotIn(leaked, repr(cm_ro.exception))
+                finally:
+                    os.chmod(ro_out, 0o700)
+
+    def test_known_ids_loader_redacts_file_path_across_all_error_cases(self):
+        """load_known_ids_file() and CLI main() never echo the --known-ids file path on
+        missing file, non-regular/broken-symlink path, unreadable/invalid-UTF-8 file,
+        empty file, invalid JSON, bad JSON shape, or zero-ID file."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp).resolve()
+            dot_id = runtime_dot_id(seed=1902)
+            path_secret = "secret_known_ids_path_tok"
+            out_dir = tdir / "cli_out_known_ids"
+
+            missing_path = tdir / f"missing_{path_secret}_{dot_id}.txt"
+            dir_path = tdir / f"dir_{path_secret}_{dot_id}"
+            dir_path.mkdir()
+            broken_link = tdir / f"broken_link_{path_secret}_{dot_id}.txt"
+            os.symlink(tdir / f"nonexistent_target_{dot_id}.txt", broken_link)
+            bad_utf8_path = tdir / f"bad_utf8_{path_secret}_{dot_id}.txt"
+            bad_utf8_path.write_bytes(b"\xff\xfe\xfd\x80")
+            unreadable_path = tdir / f"unreadable_{path_secret}_{dot_id}.txt"
+            unreadable_path.write_text("syn_ok_0001\n", encoding="utf-8")
+            empty_path = tdir / f"empty_{path_secret}_{dot_id}.txt"
+            empty_path.write_text("   \n\t\n", encoding="utf-8")
+            bad_json_path = tdir / f"bad_json_{path_secret}_{dot_id}.json"
+            bad_json_path.write_text("{broken json\n", encoding="utf-8")
+            bad_shape_json_path = tdir / f"bad_shape_{path_secret}_{dot_id}.json"
+            bad_shape_json_path.write_text('{"other": 1}\n', encoding="utf-8")
+            zero_ids_path = tdir / f"zero_ids_{path_secret}_{dot_id}.txt"
+            zero_ids_path.write_text("# comment only\n", encoding="utf-8")
+
+            cases = (
+                ("missing_file", missing_path, "not found", None),
+                ("directory_non_regular", dir_path, "not found", None),
+                ("broken_symlink", broken_link, "not found", None),
+                ("invalid_utf8", bad_utf8_path, "valid UTF-8", None),
+                (
+                    "unreadable_oserror",
+                    unreadable_path,
+                    "cannot be read",
+                    lambda p: mock.patch.object(
+                        Path,
+                        "read_text",
+                        side_effect=PermissionError(13, "Permission denied", str(p)),
+                    ),
+                ),
+                ("empty_file", empty_path, "is empty", None),
+                ("invalid_json", bad_json_path, "invalid JSON", None),
+                ("bad_json_shape", bad_shape_json_path, "must hold 'genomes' list", None),
+                ("zero_ids", zero_ids_path, "zero genome IDs", None),
+            )
+            for label, bad_path, expected_re, patcher in cases:
+                with self.subTest(known_ids_case=label):
+                    ctx = patcher(bad_path) if patcher is not None else contextlib.nullcontext()
+                    with ctx:
+                        with self.assertRaisesRegex(BenchError, expected_re) as cm:
+                            load_known_ids_file(bad_path)
+                    exc = cm.exception
+                    self.assertIsNone(exc.__cause__)
+                    self.assertIsNone(exc.__context__)
+                    for leaked in (dot_id, path_secret, str(bad_path), bad_path.name):
+                        self.assertNotIn(leaked, str(exc))
+                        self.assertNotIn(leaked, repr(exc))
+
+                    err_buf = io.StringIO()
+                    ctx_cli = patcher(bad_path) if patcher is not None else contextlib.nullcontext()
+                    with ctx_cli:
+                        with contextlib.redirect_stderr(err_buf):
+                            rc = lambda_main([
+                                "--tool", "xgboost",
+                                "--out", str(out_dir),
+                                "--split-scheme", "lineage",
+                                "--time-provenance", TIME_PROVENANCE_RETRO_SAME_DB,
+                                "--known-ids", str(bad_path),
+                                "--offline",
+                                "--dry-run",
+                            ])
+                    stderr_text = err_buf.getvalue()
+                    self.assertEqual(rc, 1)
+                    self.assertNotIn("Traceback", stderr_text)
+                    self.assertEqual(len(stderr_text.strip().splitlines()), 1)
+                    self.assertTrue(stderr_text.startswith("run_lambda.py: refused: "))
+                    self.assertNotIn("refused: refused:", stderr_text.lower())
+                    for leaked in (dot_id, path_secret, str(bad_path), bad_path.name):
+                        self.assertNotIn(leaked, stderr_text)
+
+            if hasattr(os, "geteuid") and os.geteuid() != 0:
+                os.chmod(unreadable_path, 0o000)
+                try:
+                    with self.assertRaisesRegex(BenchError, "cannot be read") as cm_perm:
+                        load_known_ids_file(unreadable_path)
+                    self.assertIsNone(cm_perm.exception.__cause__)
+                    self.assertIsNone(cm_perm.exception.__context__)
+                    for leaked in (dot_id, path_secret, str(unreadable_path), unreadable_path.name):
+                        self.assertNotIn(leaked, str(cm_perm.exception))
+                        self.assertNotIn(leaked, repr(cm_perm.exception))
+                finally:
+                    os.chmod(unreadable_path, 0o600)
+
+    def test_cli_parser_error_prints_single_fixed_line_without_repeating_arguments(self):
+        """CLI argparse errors exit 2 with one fixed stderr line repeating zero argument
+        values (including when a listed genome ID is passed to --tool or another flag)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp).resolve()
+            dot_id = runtime_dot_id(seed=1903)
+            hyphen_id = "syn-cli-arg-token-03"
+            ids_file = tdir / "known_ids.txt"
+            ids_file.write_text(f"{dot_id}\n{hyphen_id}\n", encoding="utf-8")
+
+            bad_invocations = (
+                (
+                    "listed_dot_id_as_tool",
+                    dot_id,
+                    [
+                        "--tool", dot_id,
+                        "--out", str(tdir / "out_a"),
+                        "--split-scheme", "lineage",
+                        "--time-provenance", TIME_PROVENANCE_RETRO_SAME_DB,
+                        "--known-ids", str(ids_file),
+                        "--dry-run",
+                    ],
+                ),
+                (
+                    "listed_hyphen_id_as_tool",
+                    hyphen_id,
+                    [
+                        "--tool", hyphen_id,
+                        "--out", str(tdir / "out_b"),
+                        "--split-scheme", "lineage",
+                        "--time-provenance", TIME_PROVENANCE_RETRO_SAME_DB,
+                        "--known-ids", str(ids_file),
+                        "--dry-run",
+                    ],
+                ),
+                (
+                    "unknown_flag_with_listed_id",
+                    dot_id,
+                    [
+                        "--tool", "xgboost",
+                        "--out", str(tdir / "out_c"),
+                        "--split-scheme", "lineage",
+                        "--time-provenance", TIME_PROVENANCE_RETRO_SAME_DB,
+                        f"--unexpected-{dot_id}",
+                    ],
+                ),
+            )
+            for label, secret_id, argv in bad_invocations:
+                with self.subTest(parse_case=label):
+                    err_buf = io.StringIO()
+                    with contextlib.redirect_stderr(err_buf):
+                        with self.assertRaises(SystemExit) as cm:
+                            lambda_main(argv)
+                    self.assertEqual(cm.exception.code, 2)
+                    stderr_text = err_buf.getvalue()
+                    self.assertEqual(stderr_text, "run_lambda.py: refused: invalid command-line arguments\n")
+                    self.assertEqual(len(stderr_text.strip().splitlines()), 1)
+                    self.assertNotIn(secret_id, stderr_text)
+                    self.assertNotIn("usage:", stderr_text.lower())
+                    self.assertNotIn("Traceback", stderr_text)
+                    self.assertNotIn("refused: refused:", stderr_text.lower())
+
+            # Subprocess check for invalid --tool carrying a listed ID
+            proc = subprocess.run(
+                [
+                    sys.executable, "-I", "-B", "scripts/bench/run_lambda.py",
+                    "--tool", dot_id,
+                    "--out", str(tdir / "out_sub"),
+                    "--split-scheme", "lineage",
+                    "--time-provenance", TIME_PROVENANCE_RETRO_SAME_DB,
+                    "--known-ids", str(ids_file),
+                    "--dry-run",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(proc.stderr, "run_lambda.py: refused: invalid command-line arguments\n")
+            self.assertNotIn(dot_id, proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+
+    def test_cli_main_avoids_duplicate_refused_prefix(self):
+        """CLI main() emits a single 'run_lambda.py: refused: ' prefix even when the
+        caught BenchError message already begins with 'refused:' (in any case)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp).resolve()
+            ids_file = tdir / "known_ids.txt"
+            ids_file.write_text("syn_ref_0001\nsyn_ref_0002\n", encoding="utf-8")
+
+            # 1. Real refusal from runner (output directory inside repository root)
+            err_repo = io.StringIO()
+            with contextlib.redirect_stderr(err_repo):
+                rc_repo = lambda_main([
+                    "--tool", "xgboost",
+                    "--out", str(REPO_ROOT / "refused_probe_dir"),
+                    "--split-scheme", "lineage",
+                    "--time-provenance", TIME_PROVENANCE_RETRO_SAME_DB,
+                    "--known-ids", str(ids_file),
+                    "--offline",
+                    "--dry-run",
+                ])
+            stderr_repo = err_repo.getvalue()
+            self.assertEqual(rc_repo, 1)
+            self.assertEqual(len(stderr_repo.strip().splitlines()), 1)
+            self.assertTrue(stderr_repo.startswith("run_lambda.py: refused: "))
+            self.assertNotIn("refused: refused:", stderr_repo.lower())
+            self.assertNotIn("Traceback", stderr_repo)
+
+            # 2. Explicit BenchError messages starting with lowercase/mixed-case "refused:"
+            argv = [
+                "--tool", "xgboost",
+                "--out", str(tdir / "cli_refused_case"),
+                "--split-scheme", "lineage",
+                "--time-provenance", TIME_PROVENANCE_RETRO_SAME_DB,
+                "--known-ids", str(ids_file),
+                "--offline",
+                "--dry-run",
+            ]
+            for raw_err in ("refused: manifest mismatch", "REFUSED: pinned digest missing", "Refused: blocked"):
+                with self.subTest(raw_err=raw_err):
+                    err_buf = io.StringIO()
+                    with mock.patch.object(LambdaRunner, "run", side_effect=BenchError(raw_err)):
+                        with contextlib.redirect_stderr(err_buf):
+                            rc = lambda_main(argv)
+                    stderr_text = err_buf.getvalue()
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(len(stderr_text.strip().splitlines()), 1)
+                    self.assertTrue(stderr_text.startswith("run_lambda.py: refused: "))
+                    self.assertNotIn("refused: refused:", stderr_text.lower())
+                    self.assertNotIn("Traceback", stderr_text)
+
+    def test_cli_unit_failure_flattens_two_line_error_to_single_scrubbed_stderr_line(self):
+        """A unit failing with a 2-line error through CLI main() prints exactly 1 scrubbed
+        stderr line with zero listed IDs, zero traceback, and no duplicate refused prefix
+        (independent TA4 guard on the unit-failure path)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp).resolve()
+            dot_id = runtime_dot_id(seed=1904)
+            hyphen_id = "syn-two-line-unit-04"
+            base_ids = set(synthetic_genome_ids(8, seed=1904, prefix="syn_ta4"))
+            known_ids = base_ids | {dot_id, hyphen_id}
+            ids_file = tdir / "known_ids.txt"
+            ids_file.write_text("\n".join(sorted(known_ids)) + "\n", encoding="utf-8")
+            out_dir = tdir / "cli_two_line_unit"
+            real_run = LambdaRunner.run
+
+            def run_two_line_failing_unit(self_runner, _units, executor=None, **kwargs):
+                def fail_two_lines(unit: WorkUnit, env: dict[str, str], rdir: Path) -> Path:
+                    raise RuntimeError(f"first line on {dot_id}\nsecond line on {hyphen_id}")
+
+                return real_run(self_runner, [WorkUnit("u1", "p1")], fail_two_lines, **kwargs)
+
+            err_buf = io.StringIO()
+            with mock.patch.object(LambdaRunner, "run", new=run_two_line_failing_unit):
+                with contextlib.redirect_stderr(err_buf):
+                    rc = lambda_main([
+                        "--tool", "xgboost",
+                        "--out", str(out_dir),
+                        "--split-scheme", "lineage",
+                        "--time-provenance", TIME_PROVENANCE_RETRO_SAME_DB,
+                        "--known-ids", str(ids_file),
+                        "--offline",
+                        "--dry-run",
+                    ])
+            stderr_text = err_buf.getvalue()
+            self.assertEqual(rc, 1)
+            self.assertNotIn("Traceback", stderr_text)
+            self.assertEqual(len(stderr_text.strip().splitlines()), 1)
+            self.assertTrue(stderr_text.startswith("run_lambda.py: refused: "))
+            self.assertNotIn("refused: refused:", stderr_text.lower())
+            self.assertIn("first line", stderr_text)
+            self.assertIn("second line", stderr_text)
+            self.assertIn("[genome_id]", stderr_text)
+            self.assertNotIn(dot_id, stderr_text)
+            self.assertNotIn(hyphen_id, stderr_text)
+            for sentinel in (out_dir / "FAILED", out_dir / "checkpoints" / "u1.FAILED"):
+                self.assertTrue(sentinel.is_file())
+                stext = sentinel.read_text(encoding="utf-8")
+                self.assertNotIn(dot_id, stext)
+                self.assertNotIn(hyphen_id, stext)
 
 
 if __name__ == "__main__":

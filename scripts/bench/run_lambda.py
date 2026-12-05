@@ -37,7 +37,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NoReturn
 
 # Allow direct invocation (`python3 -I scripts/bench/run_lambda.py`) as well as
 # module invocation (`python3 -s -B -m scripts.bench.run_lambda`) from repo root.
@@ -115,17 +115,30 @@ def scrub_genome_ids(text: str, known_genome_ids: set[str] | None = None) -> str
 def load_known_ids_file(path: Path | str) -> set[str]:
     """Load a non-empty set of known genome IDs from a plain-text list or species JSON."""
     p = Path(path)
-    require(p.is_file(), f"known-IDs file not found: {p}")
-    raw = p.read_text(encoding="utf-8")
+    read_err: str | None = None
+    is_regular = False
+    raw = ""
+    try:
+        is_regular = p.is_file()
+        if is_regular:
+            raw = p.read_text(encoding="utf-8")
+    except OSError as exc:
+        detail = exc.strerror or "os error"
+        read_err = f"known-IDs file cannot be read ({type(exc).__name__}: {detail})"
+    except UnicodeDecodeError as exc:
+        read_err = f"known-IDs file is not valid UTF-8 ({type(exc).__name__}: {exc.reason})"
+    if read_err is not None:
+        raise BenchError(read_err)
+    require(is_regular, "known-IDs file not found")
     stripped = raw.strip()
-    require(bool(stripped), f"known-IDs file is empty: {p}")
+    require(bool(stripped), "known-IDs file is empty")
     ids: set[str] = set()
     if stripped.startswith("{") or stripped.startswith("["):
         json_err: str | None = None
         try:
             doc = json.loads(stripped)
         except json.JSONDecodeError as exc:
-            json_err = f"known-IDs file {p}: invalid JSON: {exc}"
+            json_err = f"known-IDs file contains invalid JSON: {exc}"
         if json_err is not None:
             raise BenchError(json_err)
         if isinstance(doc, dict) and isinstance(doc.get("genomes"), list):
@@ -137,13 +150,13 @@ def load_known_ids_file(path: Path | str) -> set[str]:
                 if isinstance(item, str) and item.strip():
                     ids.add(item.strip())
         else:
-            raise BenchError(f"known-IDs JSON {p} must hold 'genomes' list or list of ID strings")
+            raise BenchError("known-IDs JSON must hold 'genomes' list or list of ID strings")
     else:
         for line in raw.splitlines():
             tok = line.strip()
             if tok and not tok.startswith("#"):
                 ids.add(tok)
-    require(len(ids) > 0, f"known-IDs file {p} lists zero genome IDs")
+    require(len(ids) > 0, "known-IDs file lists zero genome IDs")
     return ids
 
 
@@ -631,6 +644,42 @@ class LambdaRunner:
         returned path) is scanned by the universal zero-ID hygiene gate before
         writing `DONE`.
         """
+        existing_bench_err: BenchError | None = None
+        unexpected_msg: str | None = None
+        try:
+            return self._run_impl(
+                units,
+                executor,
+                result_paths_to_verify=result_paths_to_verify,
+            )
+        except BenchError as exc:
+            existing_bench_err = exc
+        except Exception as exc:  # noqa: BLE001
+            if isinstance(exc, OSError):
+                detail = exc.strerror or "os error"
+                raw_msg = f"runner I/O failed ({type(exc).__name__}): {detail}"
+            else:
+                raw_msg = f"runner failed ({type(exc).__name__}): {exc}"
+            safe_msg = scrub_genome_ids(raw_msg, self.known_genome_ids)
+            try:
+                if self.out_dir.is_dir():
+                    safe_msg = self._write_failed("run_error", raw_msg)
+            except Exception:  # noqa: BLE001
+                pass
+            unexpected_msg = safe_msg
+        if existing_bench_err is not None:
+            raise existing_bench_err
+        if unexpected_msg is not None:
+            raise BenchError(unexpected_msg)
+        raise BenchError("runner exited without result")
+
+    def _run_impl(
+        self,
+        units: list[WorkUnit],
+        executor: Callable[[WorkUnit, dict[str, str], Path], Path | list[Path] | tuple[Path, ...] | None],
+        *,
+        result_paths_to_verify: list[Path] | None = None,
+    ) -> dict[str, Any]:
         out_root = refuse_repo_path(
             self.out_dir,
             "LambdaRunner output directory (checkpoints, logs/timing.tsv, results)",
@@ -1027,8 +1076,15 @@ class LambdaRunner:
         }
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(
+class _RedactedArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser that prints one fixed error line repeating no argument value."""
+
+    def error(self, message: str) -> NoReturn:
+        self.exit(2, f"{self.prog}: refused: invalid command-line arguments\n")
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = _RedactedArgumentParser(
         prog="run_lambda.py",
         description="Track A Lambda benchmark runner (preflight/manifest CLI; release dates come strictly from manifest pins).",
     )
@@ -1046,6 +1102,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expected-db-sha256", default=None)
     ap.add_argument("--env-lock", default=None)
     ap.add_argument("--dry-run", action="store_true", help="Validate adapter, known-IDs, offline DB pin, and write run-manifest.json without running units.")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_arg_parser()
     args = ap.parse_args(argv)
 
     known_ids: set[str] | None = None
@@ -1085,10 +1146,21 @@ def main(argv: list[str] | None = None) -> int:
         print("run_lambda.py: pass --dry-run for preflight or invoke LambdaRunner from a task driver", file=sys.stderr)
         return 2
     except Exception as exc:  # noqa: BLE001
-        raw_msg = str(exc) if isinstance(exc, BenchError) else f"{type(exc).__name__}: {exc}"
+        if isinstance(exc, BenchError):
+            raw_msg = str(exc)
+        elif isinstance(exc, OSError):
+            detail = exc.strerror or "os error"
+            raw_msg = f"{type(exc).__name__}: {detail}"
+        else:
+            raw_msg = f"{type(exc).__name__}: {exc}"
         safe_msg = scrub_genome_ids(raw_msg, known_ids)
         one_line = re.sub(r"[\r\n]+", " ", safe_msg).strip() or type(exc).__name__
-        print(f"run_lambda.py: refused: {one_line}", file=sys.stderr)
+        while one_line.lower().startswith("refused:"):
+            one_line = one_line[len("refused:"):].lstrip()
+        if one_line:
+            print(f"run_lambda.py: refused: {one_line}", file=sys.stderr)
+        else:
+            print("run_lambda.py: refused", file=sys.stderr)
         return 1
 
 
