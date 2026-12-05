@@ -321,6 +321,7 @@ src/lib.rs dedup::tests::accession_shape_validation_rejects_and_counts_malformed
 src/lib.rs dedup::tests::bounded_hits_and_decision_writing_keep_top_k_nearest_and_exact_totals
 src/lib.rs dedup::tests::candidate_search_catches_disjoint_prefix_64_at_close_cutoff_0015_and_s2000
 src/lib.rs dedup::tests::candidate_search_full_scan_fallback_and_within_batch_disjoint_prefix_64
+src/lib.rs dedup::tests::candidate_search_mixed_species_override_full_scan_and_exact_cutoff_boundary
 src/lib.rs dedup::tests::containment_refuses_symlinked_manifest_counted_routes_and_parent_dir_reentry
 src/lib.rs dedup::tests::digest_only_queries_never_certify_clean_but_exact_digests_still_exclude
 src/lib.rs dedup::tests::distance_hit_materializes_lower_bound_and_close_relative_band_label
@@ -342,6 +343,7 @@ src/lib.rs dedup::tests::synonym_map_resolves_transitive_aliases_and_infers_two_
 src/lib.rs dedup::tests::top_k_dist_replaces_full_buffer_when_nearer_hits_arrive_later
 src/lib.rs dedup::tests::top_k_key_keeps_smallest_ids_across_interleaved_accessions
 src/lib.rs dedup::tests::within_batch_error_band_links_clear_near_flags_band_and_keeps_clean
+src/lib.rs dedup::tests::within_batch_index_hashes_override_no_sketch_and_requested_prefix
 src/lib.rs dedup::tests::within_batch_near_dup_component_lists_mash_near_dup_reason
 src/lib.rs dedup::tests::within_batch_rep_external_band_goes_unresolved_and_non_rep_goes_d4
 src/lib.rs dna::tests::canonical_matches_a_naive_reference_on_both_strands

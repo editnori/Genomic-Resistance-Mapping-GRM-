@@ -1422,12 +1422,40 @@ class PortalNormalizersTest(unittest.TestCase):
                 f'{b1},"Escherichia coli,SYN-A\n'
                 f'{b2},Escherichia coli,SYN-B"\n',
             ),
+            (
+                "stray_quote_pair_first_col_same_width",
+                f"BioSample_ID,species,strain\n"
+                f'"{b1},Escherichia coli,SYN-A\n'
+                f'{b2}",Escherichia coli,SYN-B\n'
+                f"{b3},Escherichia coli,SYN-C\n",
+            ),
+            (
+                "stray_quote_pair_middle_col_same_width",
+                f"BioSample_ID,species,strain\n"
+                f'{b1},"Escherichia coli,SYN-A\n'
+                f'{b2},Escherichia coli",SYN-B\n'
+                f"{b3},Escherichia coli,SYN-C\n",
+            ),
+            (
+                "stray_quote_pair_last_col_same_width",
+                f"BioSample_ID,species,strain\n"
+                f'{b1},Escherichia coli,"SYN-A\n'
+                f'{b2},Escherichia coli,SYN-B"\n'
+                f"{b3},Escherichia coli,SYN-C\n",
+            ),
+            (
+                "stray_quote_pair_last_col_same_width_crlf",
+                f"BioSample_ID,species,strain\r\n"
+                f'{b1},Escherichia coli,"SYN-A\r\n'
+                f'{b2},Escherichia coli,SYN-B"\r\n'
+                f"{b3},Escherichia coli,SYN-C\r\n",
+            ),
         )
         with tempfile.TemporaryDirectory() as tmp:
             tdir = pathlib.Path(tmp)
             for name, content in bad_cases:
                 bad_csv = tdir / f"ebi_{name}.csv"
-                bad_csv.write_text(content, encoding="utf-8")
+                bad_csv.write_bytes(content.encode("utf-8"))
                 with self.assertRaises(portals.PortalInputError, msg=name):
                     portals.read_table_rows_with_count(bad_csv, portal="ebi_amr")
 
@@ -1438,6 +1466,69 @@ class PortalNormalizersTest(unittest.TestCase):
                 self.assertEqual(len(err_lines), 1, f"{name}: expected 1 stderr line, got {proc.stderr}")
                 self.assertNotIn("Traceback", proc.stderr)
                 self.assertFalse(out_path.exists(), f"{name}: failed run must not write output")
+
+            # A valid RFC-4180 quoted field that spans lines and holds fewer than
+            # len(header) - 1 commas (here 1 comma in a 3-column CSV) must read as 1 row with exit 0.
+            good_csv = tdir / "ebi_multiline_one_comma.csv"
+            good_csv.write_bytes(
+                (
+                    "BioSample_ID,species,strain\n"
+                    f'{b1},Escherichia coli,"SYN-PART1, PART2\nLINE2"\n'
+                ).encode("utf-8")
+            )
+            rows, raw_in = portals.read_table_rows_with_count(good_csv, portal="ebi_amr")
+            self.assertEqual(raw_in, 1)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["strain"], "SYN-PART1, PART2\nLINE2")
+
+            good_out = tdir / "out_multiline_one_comma.jsonl"
+            proc_ok = _run_cli(["--portal", "ebi_amr", "--input", str(good_csv), "--out", str(good_out)])
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+            self.assertIn("rows_in=1 rows_out=1 rows_merged=0 rows_refused=0", proc_ok.stderr)
+            good_recs = [json.loads(ln) for ln in good_out.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(good_recs), 1)
+            self.assertEqual(good_recs[0]["genome_id"], b1)
+            self.assertEqual(good_recs[0]["strain"], "SYN-PART1, PART2 LINE2")
+
+    def test_tsv_non_crlf_unicode_line_separators_read_cleanly(self):
+        # All inputs, genome ids, and accessions in this test are synthetic/made-up.
+        # TSV line counting breaks only on CR, LF, and CRLF, so the 8 extra line
+        # separators that str.splitlines() splits on must read cleanly inside TSV fields.
+        g = _SynGen(119)
+        extra_seps = ("\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
+        ids = [g.acc("SAMEA") for _ in extra_seps]
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = pathlib.Path(tmp)
+            for tag, eol, trailing in (
+                ("lf", "\n", True),
+                ("crlf", "\r\n", True),
+                ("cr", "\r", True),
+                ("lf_no_trailing_eol", "\n", False),
+            ):
+                tsv_path = tdir / f"ebi_sep_{tag}.tsv"
+                lines = ["BioSample_ID\tspecies\tstrain"]
+                for idx, (acc, ch) in enumerate(zip(ids, extra_seps)):
+                    lines.append(f"{acc}\tEscherichia coli\tSYN-LEFT{idx}{ch}RIGHT{idx}")
+                payload = eol.join(lines) + (eol if trailing else "")
+                tsv_path.write_bytes(payload.encode("utf-8"))
+
+                rows, raw_in = portals.read_table_rows_with_count(tsv_path, portal="ebi_amr")
+                self.assertEqual(raw_in, len(extra_seps), tag)
+                self.assertEqual(len(rows), len(extra_seps), tag)
+                for idx, ch in enumerate(extra_seps):
+                    self.assertEqual(rows[idx]["strain"], f"SYN-LEFT{idx}{ch}RIGHT{idx}", f"{tag}:{idx}")
+
+                out_path = tdir / f"out_sep_{tag}.jsonl"
+                proc = _run_cli(["--portal", "ebi_amr", "--input", str(tsv_path), "--out", str(out_path)])
+                self.assertEqual(proc.returncode, 0, f"{tag}: {proc.stderr}")
+                self.assertIn(
+                    f"rows_in={len(extra_seps)} rows_out={len(extra_seps)} rows_merged=0 rows_refused=0",
+                    proc.stderr,
+                    tag,
+                )
+                cli_recs = [json.loads(ln) for ln in out_path.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(cli_recs), len(extra_seps), tag)
+                self.assertEqual(sorted(r["genome_id"] for r in cli_recs), sorted(ids), tag)
 
 
 if __name__ == "__main__":

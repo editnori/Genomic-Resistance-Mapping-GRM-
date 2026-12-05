@@ -209,6 +209,7 @@ _SPLIT_SEG_RE = re.compile(r"[,;|]+")
 _SPLIT_RE = re.compile(r"[,;|\s]+")
 _PMID_NUM_RE = re.compile(r"^(?:PMID:)?(\d+)$", re.IGNORECASE)
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+_CRLF_RE = re.compile(r"\r\n|\r|\n")
 
 
 class PortalInputError(ValueError):
@@ -403,6 +404,16 @@ def validate_header(
         )
 
 
+def _split_cr_lf_lines(text: str) -> list[str]:
+    """Splits text only on CR, LF, and CRLF, matching `io.StringIO(..., newline="")`."""
+    if not text:
+        return []
+    lines = _CRLF_RE.split(text)
+    if text.endswith(("\r", "\n")):
+        lines.pop()
+    return lines
+
+
 def read_table_rows_with_count(
     path: pathlib.Path,
     delimiter: str | None = None,
@@ -411,12 +422,14 @@ def read_table_rows_with_count(
     """Reads TSV, CSV, or JSONL (plain or `.gz`) rows and returns `(rows, raw_rows_in)`.
 
     Disables CSV quoting on tab-separated tables (`csv.QUOTE_NONE`) with exact
-    physical line-count verification so stray `"` characters never swallow rows.
-    Uses strict RFC-4180 CSV parsing (`strict=True`) on comma-separated tables
-    so valid quoted multiline fields (`\\n` or `\\r\\n`) read as one logical row
-    while unclosed/stray quotes and multiline rows with mismatched field counts
-    fail closed with `PortalInputError`. Validates UTF-8 with byte offsets and
-    checks headers when `portal` is given.
+    physical line-count verification breaking only on CR, LF, and CRLF so stray
+    `"` characters never swallow rows and non-CRLF line separators inside fields
+    do not trigger false row-count mismatches. Uses strict RFC-4180 CSV parsing
+    (`strict=True`) on comma-separated tables so valid quoted multiline fields
+    (`\\n` or `\\r\\n`) read as one logical row while unclosed/stray quotes,
+    multiline rows with mismatched field counts, and multiline fields containing
+    at least `len(header) - 1` delimiters fail closed with `PortalInputError`.
+    Validates UTF-8 with byte offsets and checks headers when `portal` is given.
     """
     text = _read_utf8_text(path)
     name_low = path.name.lower()
@@ -443,7 +456,7 @@ def read_table_rows_with_count(
             raise PortalInputError(f"{path}: row 1: empty JSONL input")
         return rows, len(rows)
 
-    lines = text.splitlines()
+    lines = _split_cr_lf_lines(text)
     if not lines or not lines[0].strip():
         if portal is not None:
             raise PortalInputError(f"{path}: row 1: missing header")
@@ -491,6 +504,14 @@ def read_table_rows_with_count(
                     )
                 rows.append(_WrongFieldCountRow(start_line, len(fields), expected_cols))
             else:
+                if delim != "\t" and any(
+                    ("\n" in field or "\r" in field) and field.count(delim) >= expected_cols - 1
+                    for field in fields
+                ):
+                    raise PortalInputError(
+                        f"{path}: row {start_line}: multiline CSV field contains at least "
+                        f"{expected_cols - 1} delimiters"
+                    )
                 rows.append(dict(zip(header, fields)))
     except csv.Error as exc:
         raise PortalInputError(f"{path}: row {reader.line_num}: CSV parse error: {exc}") from None

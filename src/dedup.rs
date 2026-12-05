@@ -9368,6 +9368,10 @@ mod tests {
 
         // (1a) Extreme cut-off at s = 1000: even 0 shared hashes sits inside the Wilson band.
         assert_eq!(
+            min_shared_for_band(1000, 21, SKETCH_ERROR_BAND_Z, 1.0),
+            Some(0)
+        );
+        assert_eq!(
             min_shared_for_band(1000, 21, SKETCH_ERROR_BAND_Z, 0.25),
             Some(0)
         );
@@ -9482,6 +9486,17 @@ mod tests {
                 .all(|h| !narrow_qry[..64].contains(h))
         );
         let narrow_idx = SketchIndex::build(vec![narrow_ref.clone()], 21, 1000, 64);
+        let full_scan_idx = SketchIndex::build_full_scan(vec![narrow_ref.clone()], 21, 1000);
+        assert!(full_scan_idx.is_full_scan());
+        assert!(!narrow_idx.is_full_scan());
+        assert_eq!(jaccard_counts(&narrow_ref, &narrow_qry, 1000), (936, 1000));
+        let radius_936 = cluster::mash_distance(936.0 / 1000.0, 21);
+        let boundary_hits = narrow_idx.query(&narrow_qry, radius_936);
+        assert_eq!(
+            boundary_hits.len(),
+            1,
+            "narrow SketchIndex must fall back to full scan at exact m_max == index_hashes boundary (needed_prefix = 65 > 64)"
+        );
         let narrow_hits = narrow_idx.query(&narrow_qry, 0.0022);
         assert_eq!(
             narrow_hits.len(),
@@ -9573,6 +9588,390 @@ mod tests {
                 d.unresolved_reasons
                     .contains(&"within_batch_near_dup_cutoff_error_band".to_string())
             );
+        }
+    }
+
+    #[test]
+    fn candidate_search_mixed_species_override_full_scan_and_exact_cutoff_boundary() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Covers:
+        // (1) Species override reaching full-scan (near_dup = close_relative = 0.18) beside the
+        //     default prefix cut-offs (0.0005 / 0.001) at index_hashes = 64 and 1000, with a pair
+        //     sharing 0 hashes on both reference-index and within-batch paths.
+        // (2) Exact cut-off equal to a pair's own Wilson lower bound d_lo (914 shared of 1000,
+        //     lowest 86 hashes completely disjoint) on both reference-index and within-batch paths.
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(2186);
+
+        assert_eq!(
+            min_shared_for_band(1000, 21, SKETCH_ERROR_BAND_Z, 0.18),
+            Some(0)
+        );
+        assert_eq!(
+            band_search_plan(1000, 21, SKETCH_ERROR_BAND_Z, 0.18),
+            BandSearchPlan::FullScan
+        );
+
+        let thresh_mixed = dir.path().join("thresh_mixed_018.json");
+        std::fs::write(
+            &thresh_mixed,
+            r#"{
+                "schema": "grm-dedup-thresholds-v1",
+                "default": {"near_dup_threshold": 0.0005, "close_relative_threshold": 0.001},
+                "species": {
+                    "klebsiella_pneumoniae": {"near_dup_threshold": 0.18, "close_relative_threshold": 0.18}
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let sk_kp_a: Vec<u64> = (1..=1000).map(|x| x * 3).collect();
+        let sk_kp_b: Vec<u64> = (1..=1000).map(|x| x * 3 + 1).collect();
+        let sk_ecoli: Vec<u64> = (1..=1000).map(|x| x * 3 + 2).collect();
+        assert_eq!(jaccard_counts(&sk_kp_a, &sk_kp_b, 1000), (0, 1000));
+        assert_eq!(jaccard_counts(&sk_kp_a, &sk_ecoli, 1000), (0, 1000));
+        assert_eq!(jaccard_counts(&sk_kp_b, &sk_ecoli, 1000), (0, 1000));
+
+        // (1a) Reference-index path: species override 0.18 beside default, at index_hashes = 64 and 1000.
+        let ref_meta = dir.path().join("ref_mixed.jsonl");
+        write_jsonl_rows(
+            &ref_meta,
+            &[serde_json::json!({
+                "genome_id": "syn_r186_ref_kp",
+                "species": "Klebsiella pneumoniae",
+                "biosample_accession": g.acc("SAMN"),
+                "sketch_k21": sk_kp_a,
+            })],
+        );
+        let idx_mixed = dir.path().join("idx_mixed");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta],
+            out_dir: idx_mixed.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let q_ref_mixed = dir.path().join("q_ref_mixed.jsonl");
+        write_jsonl_rows(
+            &q_ref_mixed,
+            &[
+                serde_json::json!({
+                    "genome_id": "syn_r186_q_kp",
+                    "species": "Klebsiella pneumoniae",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": sk_kp_b,
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_r186_q_ecoli",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": sk_ecoli,
+                }),
+            ],
+        );
+
+        for requested_ih in [DEFAULT_INDEX_HASHES, 1000] {
+            let res = screen(&ScreenConfig {
+                references: vec![idx_mixed.clone()],
+                query: q_ref_mixed.clone(),
+                thresholds: Some(thresh_mixed.clone()),
+                index_hashes: requested_ih,
+                out_dir: dir.path().join(format!("out_ref_mixed_{requested_ih}")),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(res.summary.index_hashes, requested_ih);
+            assert_eq!(res.summary.funnel.certified_clean, 1);
+            assert_eq!(res.summary.funnel.UNRESOLVED_OVERLAP, 1);
+            let dec = read_decisions(&res.decisions_path).unwrap();
+            let by_id: FxHashMap<&str, &QueryDecision> =
+                dec.iter().map(|d| (d.genome_id.as_str(), d)).collect();
+            assert_eq!(
+                by_id["syn_r186_q_ecoli"].disposition,
+                Disposition::CertifiedClean
+            );
+            let kp_dec = by_id["syn_r186_q_kp"];
+            assert_eq!(kp_dec.disposition, Disposition::ExcludedUnresolvedOverlap);
+            assert!(
+                kp_dec
+                    .unresolved_reasons
+                    .contains(&"near_dup_cutoff_error_band".to_string())
+            );
+        }
+
+        // (1b) Within-batch path: species override 0.18 beside default, at index_hashes = 64 and 1000.
+        let q_wb_mixed = dir.path().join("q_wb_mixed.jsonl");
+        write_jsonl_rows(
+            &q_wb_mixed,
+            &[
+                serde_json::json!({
+                    "genome_id": "syn_r186_wb_ecoli",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": sk_ecoli,
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_r186_wb_kp1",
+                    "species": "Klebsiella pneumoniae",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": sk_kp_a,
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_r186_wb_kp2",
+                    "species": "Klebsiella pneumoniae",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": sk_kp_b,
+                }),
+            ],
+        );
+
+        for requested_ih in [DEFAULT_INDEX_HASHES, 1000] {
+            let res = screen(&ScreenConfig {
+                references: vec![],
+                query: q_wb_mixed.clone(),
+                thresholds: Some(thresh_mixed.clone()),
+                index_hashes: requested_ih,
+                out_dir: dir.path().join(format!("out_wb_mixed_{requested_ih}")),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(res.summary.index_hashes, requested_ih);
+            assert_eq!(res.summary.funnel.certified_clean, 1);
+            assert_eq!(res.summary.funnel.UNRESOLVED_OVERLAP, 2);
+            let dec = read_decisions(&res.decisions_path).unwrap();
+            let by_id: FxHashMap<&str, &QueryDecision> =
+                dec.iter().map(|d| (d.genome_id.as_str(), d)).collect();
+            assert_eq!(
+                by_id["syn_r186_wb_ecoli"].disposition,
+                Disposition::CertifiedClean
+            );
+            for qid in ["syn_r186_wb_kp1", "syn_r186_wb_kp2"] {
+                let d = by_id[qid];
+                assert_eq!(d.disposition, Disposition::ExcludedUnresolvedOverlap);
+                assert!(
+                    d.unresolved_reasons
+                        .contains(&"within_batch_near_dup_cutoff_error_band".to_string())
+                );
+            }
+        }
+
+        // (2) Cut-off strictly equal to a pair's own Wilson lower bound d_lo (914 shared of 1000,
+        // lowest 86 hashes completely disjoint so reducing needed_prefix from 87 to 86 misses it).
+        let mut ref_86: Vec<u64> = (1..=86).map(|x| x * 2).collect();
+        ref_86.extend(10_000..10_914);
+        let mut qry_86: Vec<u64> = (10_000..10_914).collect();
+        qry_86.extend(80_000..80_086);
+        assert_eq!(jaccard_counts(&ref_86, &qry_86, 1000), (914, 1000));
+        assert!(ref_86[..86].iter().all(|h| !qry_86[..86].contains(h)));
+        let (_, exact_d_lo, exact_d_hi) =
+            mash_distance_band(914, 1000, 21, SKETCH_ERROR_BAND_Z, true);
+        assert!(exact_d_lo < exact_d_hi);
+        assert_eq!(
+            min_shared_for_band(1000, 21, SKETCH_ERROR_BAND_Z, exact_d_lo),
+            Some(914)
+        );
+
+        // (2a) Reference-index path at exact_d_lo.
+        let ref_meta_eq = dir.path().join("ref_eq.jsonl");
+        write_jsonl_rows(
+            &ref_meta_eq,
+            &[serde_json::json!({
+                "genome_id": "syn_r186_ref_eq",
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "sketch_k21": ref_86,
+            })],
+        );
+        let idx_eq = dir.path().join("idx_eq");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta_eq],
+            out_dir: idx_eq.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let q_meta_eq = dir.path().join("q_ref_eq.jsonl");
+        write_jsonl_rows(
+            &q_meta_eq,
+            &[serde_json::json!({
+                "genome_id": "syn_r186_q_eq",
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "sketch_k21": qry_86,
+            })],
+        );
+        let res_ref_eq = screen(&ScreenConfig {
+            references: vec![idx_eq],
+            query: q_meta_eq,
+            fallback_near_dup: 0.0005,
+            fallback_close_relative: exact_d_lo,
+            out_dir: dir.path().join("out_ref_eq"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(res_ref_eq.summary.index_hashes, 87);
+        assert_eq!(res_ref_eq.summary.funnel.certified_clean, 0);
+        assert_eq!(res_ref_eq.summary.funnel.UNRESOLVED_OVERLAP, 1);
+        let dec_ref_eq = read_decisions(&res_ref_eq.decisions_path).unwrap();
+        assert!(
+            dec_ref_eq[0]
+                .unresolved_reasons
+                .contains(&"close_relative_cutoff_error_band".to_string())
+        );
+
+        // (2b) Within-batch path at exact_d_lo.
+        let q_wb_eq = dir.path().join("q_wb_eq.jsonl");
+        write_jsonl_rows(
+            &q_wb_eq,
+            &[
+                serde_json::json!({
+                    "genome_id": "syn_r186_wb_eq1",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": ref_86,
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_r186_wb_eq2",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": qry_86,
+                }),
+            ],
+        );
+        let res_wb_eq = screen(&ScreenConfig {
+            references: vec![],
+            query: q_wb_eq,
+            fallback_near_dup: exact_d_lo,
+            fallback_close_relative: exact_d_lo,
+            out_dir: dir.path().join("out_wb_eq"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(res_wb_eq.summary.index_hashes, 87);
+        assert_eq!(res_wb_eq.summary.funnel.certified_clean, 0);
+        assert_eq!(res_wb_eq.summary.funnel.UNRESOLVED_OVERLAP, 2);
+        for d in read_decisions(&res_wb_eq.decisions_path).unwrap() {
+            assert_eq!(d.disposition, Disposition::ExcludedUnresolvedOverlap);
+            assert!(
+                d.unresolved_reasons
+                    .contains(&"within_batch_near_dup_cutoff_error_band".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn within_batch_index_hashes_override_no_sketch_and_requested_prefix() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Covers:
+        // (1) Single query holding species override 0.0015 in a within-batch run -> index_hashes == 87.
+        // (2) Within-batch run with no query holding a sketch -> index_hashes falls back to
+        //     ref_tables.sketch_index.index_hashes() (64, not 0).
+        // (3) Within-batch runs at default cut-offs with index_hashes = 64 and 1000 ->
+        //     summary index_hashes preserves 64 and 1000 respectively.
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(2187);
+
+        let sk_a: Vec<u64> = (1..=1000).map(|x| x * 2).collect();
+        let sk_b: Vec<u64> = (1..=1000).map(|x| x * 2 + 1).collect();
+
+        // (1) Exactly 1 query holds species override 0.0015 (prefix 87).
+        let thresh_single = dir.path().join("thresh_single_0015.json");
+        std::fs::write(
+            &thresh_single,
+            r#"{
+                "schema": "grm-dedup-thresholds-v1",
+                "default": {"near_dup_threshold": 0.0005, "close_relative_threshold": 0.001},
+                "species": {
+                    "klebsiella_pneumoniae": {"near_dup_threshold": 0.0015, "close_relative_threshold": 0.002}
+                }
+            }"#,
+        )
+        .unwrap();
+        let q_single = dir.path().join("q_single_override.jsonl");
+        write_jsonl_rows(
+            &q_single,
+            &[
+                serde_json::json!({
+                    "genome_id": "syn_r186_w03_ecoli",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": sk_a,
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_r186_w03_kp",
+                    "species": "Klebsiella pneumoniae",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": sk_b,
+                }),
+            ],
+        );
+        let res_w03 = screen(&ScreenConfig {
+            references: vec![],
+            query: q_single,
+            thresholds: Some(thresh_single),
+            out_dir: dir.path().join("out_w03"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(res_w03.summary.index_hashes, 87);
+        assert_eq!(res_w03.summary.funnel.certified_clean, 2);
+
+        // (2) No query has a sketch -> within_batch_index_hashes is None -> fallback to ref_tables (64).
+        let q_no_sketch = dir.path().join("q_no_sketch.jsonl");
+        write_jsonl_rows(
+            &q_no_sketch,
+            &[
+                serde_json::json!({
+                    "genome_id": "syn_r186_w06_q1",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_r186_w06_q2",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                }),
+            ],
+        );
+        let res_w06 = screen(&ScreenConfig {
+            references: vec![],
+            query: q_no_sketch,
+            out_dir: dir.path().join("out_w06"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(res_w06.summary.index_hashes, DEFAULT_INDEX_HASHES);
+        assert!(res_w06.summary.index_hashes > 0);
+
+        // (3) Default cut-offs at requested index_hashes = 64 and 1000.
+        let q_defaults = dir.path().join("q_wb_defaults.jsonl");
+        write_jsonl_rows(
+            &q_defaults,
+            &[
+                serde_json::json!({
+                    "genome_id": "syn_r186_w07_q1",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": sk_a,
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_r186_w07_q2",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": sk_b,
+                }),
+            ],
+        );
+        for requested_ih in [DEFAULT_INDEX_HASHES, 1000] {
+            let res_w07 = screen(&ScreenConfig {
+                references: vec![],
+                query: q_defaults.clone(),
+                index_hashes: requested_ih,
+                out_dir: dir.path().join(format!("out_w07_{requested_ih}")),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(res_w07.summary.index_hashes, requested_ih);
+            assert_eq!(res_w07.summary.funnel.certified_clean, 2);
         }
     }
 }
