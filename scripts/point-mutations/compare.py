@@ -1,0 +1,1601 @@
+"""Fixed-learner representation comparator for Track B (`grm-rep-compare-v1`).
+
+Compares representation arms (31-mer baseline from `grm export`, protein-aligned
+known-target variants, gene/active-site burden, pretrained foundation-model
+scores/embeddings, and concatenated hybrid arms) under the EXACT SAME:
+
+- outer folds (`lineage` or `random` from `grm-dataset-export-v1`, or
+  `study-whole` from `grm-fold-file-v1`),
+- inner folds (fold-safe group-preserving inner partition inside each outer
+  training fold),
+- cohort row support,
+- downstream learner (deterministic pure-NumPy L2-regularized class-balanced
+  logistic regression solved via primal/Woodbury Newton-IRLS until the gradient
+  norm falls below tol),
+- regularization grid and tie-breaking rule (larger lambda on ties).
+
+All encoders, screens, scalers, and PCA projections are fit strictly inside
+each training partition (inner training folds during hyperparameter selection,
+and outer training fold for the final refit). Outer test rows never inform
+feature extraction, scaling, projection, lambda selection, or model weights.
+
+Output JSON (`grm-rep-compare-v1`) holds zero genome IDs, zero per-genome rows,
+zero sequences/variants/positions, zero weights, and no wall-clock timestamps;
+repeated runs emit byte-identical JSON checked by `validate_report` (and the
+test suite runs `scripts/c7-outside/scan.py` on its own synthetic reports).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import math
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+import numpy as np
+
+
+def _load_sibling(name: str, filename: str):
+    key = f"grm_point_mutations.{name}"
+    if key in sys.modules:
+        return sys.modules[key]
+    path = Path(__file__).resolve().parent / filename
+    spec = importlib.util.spec_from_file_location(key, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[key] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+EA = _load_sibling("exposure_audit", "exposure_audit.py")
+FT = _load_sibling("features", "features.py")
+
+FORMAT = "grm-rep-compare-v1"
+REVISION = 14
+DRAWN_SCHEMES = ("lineage", "random")
+STUDY_SCHEME = "study-whole"
+INNER_K = 3
+CUTOFF = 0.5
+LOSS_CLIP = 1e-4  # matches src/cutoff.rs and scripts/c7-outside/outside.py
+INNER_LOSS_CLIP = 1e-9  # matches learn::lasso::log_loss
+DEFAULT_LAMBDA_GRID = (1e-3, 1e-2, 1e-1, 1.0, 10.0, 100.0, 1000.0)
+DEFAULT_TOL = 1e-9
+DEFAULT_MAX_ITER = 60
+ZERO_COEF_TOL = 1e-12
+KMER_SCREEN_DEFAULT = 4000
+
+REPORT_KEYS = frozenset({
+    "format",
+    "evaluation_revision",
+    "dataset",
+    "scheme",
+    "seed",
+    "input_fingerprint",
+    "plan_sha256",
+    "matrix_sha256",
+    "fold_file_sha256",
+    "samples",
+    "resistant",
+    "tested",
+    "tested_resistant",
+    "min_support",
+    "baseline_arm",
+    "learner_control",
+    "scope_note",
+    "arms",
+    "pairwise_vs_baseline",
+})
+
+ARM_KEYS = frozenset({
+    "arm",
+    "kind",
+    "claim_ceiling",
+    "exposure_audits",
+    "pooled_metrics",
+    "constant_folds",
+    "null_fit_folds",
+    "unconverged_folds",
+    "inner_all_grid_failed_folds",
+    "folds",
+})
+
+FOLD_KEYS = frozenset({
+    "fold",
+    "train",
+    "train_resistant",
+    "test",
+    "test_resistant",
+    "n_features",
+    "picked_lambda",
+    "converged",
+    "null_fit",
+    "constant",
+    "inner_failed_grid_points",
+    "inner_all_grid_failed",
+    "calls",
+})
+
+CALL_KEYS = frozenset({"n", "tp", "fp", "tn", "fn", "loss_sum"})
+
+POOLED_KEYS = frozenset({
+    "n",
+    "tp",
+    "fp",
+    "tn",
+    "fn",
+    "balanced_accuracy",
+    "recall",
+    "specificity",
+    "vme",
+    "me",
+    "log_loss",
+})
+
+PAIRWISE_KEYS = frozenset({
+    "arm",
+    "baseline_arm",
+    "common_tested_n",
+    "delta_balanced_accuracy",
+    "delta_recall",
+    "delta_specificity",
+    "delta_vme",
+    "delta_me",
+    "delta_log_loss",
+})
+
+GENOME_ID_SHAPE_RE = re.compile(r"\d+\.\d+")
+
+
+class Refuse(Exception):
+    """Raised when an input fails scientific, alignment, audit, or hygiene gates."""
+
+
+def _need(cond: bool, message: str) -> None:
+    if not cond:
+        raise Refuse(message)
+
+
+def _is_strict_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_strict_num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _require_utf8_text(text: str, label: str) -> None:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise Refuse(f"{label} is not valid UTF-8") from exc
+
+
+def _read_json_object(path: Path, label: str) -> tuple[dict[str, Any], bytes]:
+    """Read a UTF-8 JSON object from `path`, refusing I/O, decode, parse, or top-type errors."""
+    try:
+        is_file = path.is_file()
+    except (OSError, ValueError) as exc:
+        raise Refuse(f"cannot read {label} {path}: {type(exc).__name__}") from exc
+    _need(is_file, f"missing {label}: {path}")
+    try:
+        raw_bytes = path.read_bytes()
+    except OSError as exc:
+        raise Refuse(f"cannot read {label} {path}: {type(exc).__name__}") from exc
+    try:
+        text = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise Refuse(f"{label} {path} is not valid UTF-8") from exc
+    try:
+        doc = json.loads(text)
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+        raise Refuse(f"{label} {path} is not valid JSON ({type(exc).__name__})") from exc
+    _need(isinstance(doc, dict), f"{label} {path} must be a JSON object")
+    return doc, raw_bytes
+
+
+def _validate_duplicates(raw_dups: Any, n_samples: int) -> list[list[int]]:
+    """Validate optional export `duplicates` index groups."""
+    _need(isinstance(raw_dups, list), "export 'duplicates' must be a list of index lists")
+    out: list[list[int]] = []
+    for g_idx, grp in enumerate(raw_dups):
+        _need(
+            isinstance(grp, list),
+            f"export duplicates group {g_idx} of {len(raw_dups)} must be a list of sample indices",
+        )
+        parsed: list[int] = []
+        for e_idx, idx in enumerate(grp):
+            _need(
+                _is_strict_int(idx) and 0 <= idx < n_samples,
+                f"export duplicates group {g_idx} of {len(raw_dups)}, entry {e_idx} of {len(grp)} "
+                f"must be an integer index in [0, {n_samples})",
+            )
+            parsed.append(idx)
+        out.append(parsed)
+    return out
+
+
+# ---------------------------------------------------------------- export & fold loading
+
+def canonical_plan_sha256(plan: dict[str, Any]) -> str:
+    body = {k: v for k, v in plan.items() if k != "sha256"}
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _draw_rng(*parts: Any) -> np.random.Generator:
+    digest = hashlib.sha256("|".join(str(p) for p in parts).encode("utf-8")).digest()
+    return np.random.default_rng(int.from_bytes(digest[:8], "little"))
+
+
+def _both_classes(mask: np.ndarray, y: np.ndarray) -> bool:
+    n = int(np.sum(mask))
+    pos = int(np.sum(mask & y))
+    return 0 < pos < n
+
+
+def _stratified_folds(y: np.ndarray, k: int, rng: np.random.Generator) -> np.ndarray:
+    fold = np.zeros(y.shape[0], dtype=np.int64)
+    for cls in (True, False):
+        members = np.flatnonzero(y == cls)
+        members = members[rng.permutation(members.shape[0])]
+        fold[members] = np.arange(members.shape[0]) % k
+    return fold
+
+
+def _grouped_folds(y: np.ndarray, groups: Sequence[Any], k: int, rng: np.random.Generator) -> np.ndarray:
+    members: dict[Any, list[int]] = {}
+    for i, g in enumerate(groups):
+        members.setdefault(g, []).append(i)
+    order = [members[g] for g in sorted(members)]
+    order = [order[j] for j in rng.permutation(len(order))]
+    order.sort(key=lambda m: -len(m))
+    total_r = float(np.sum(y))
+    total_s = float(y.shape[0]) - total_r
+    load = [[0.0, 0.0] for _ in range(k)]
+    fold = np.zeros(y.shape[0], dtype=np.int64)
+    for m in order:
+        r = float(sum(1 for i in m if y[i]))
+        s = len(m) - r
+
+        def cost(f: int) -> float:
+            lr, ls = load[f]
+            return (
+                ((lr + r) ** 2 - lr ** 2) / max(total_r, 1.0) ** 2
+                + ((ls + s) ** 2 - ls ** 2) / max(total_s, 1.0) ** 2
+            )
+
+        best = min(range(k), key=cost)
+        load[best][0] += r
+        load[best][1] += s
+        fold[m] = best
+    return fold
+
+
+def _training_folds(
+    y: np.ndarray,
+    train: np.ndarray,
+    groups: Sequence[Any] | None,
+    k: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    idx = np.flatnonzero(train)
+    local = (
+        _grouped_folds(y[idx], [groups[i] for i in idx], k, rng)
+        if groups is not None
+        else _stratified_folds(y[idx], k, rng)
+    )
+    out = np.full(y.shape[0], -1, dtype=np.int64)
+    out[idx] = local
+    return out
+
+
+class ExportDataset:
+    """Validated reader for a `grm export` directory (`dataset.json` + `matrix.bin`)."""
+
+    def __init__(self, export_dir: str | Path) -> None:
+        self.path = Path(export_dir)
+        meta_path = self.path / "dataset.json"
+        m, _ = _read_json_object(meta_path, "export dataset.json")
+        self.meta = m
+        _need(m.get("format") == "grm-dataset-export-v1", "not a grm-dataset-export-v1 file")
+        rev = m.get("evaluation_revision")
+        _need(_is_strict_int(rev) and rev == REVISION, f"evaluation_revision must be {REVISION}")
+        if "dataset" in m and isinstance(m["dataset"], str):
+            _require_utf8_text(m["dataset"], "export 'dataset'")
+        export_id = m.get("id")
+        _need(isinstance(export_id, str) and bool(export_id.strip()), "export missing non-empty string 'id'")
+        _require_utf8_text(export_id, "export 'id'")
+        _need(
+            EA.GENOME_ID_SHAPE_RE.search(export_id) is None,
+            "export_id contains disallowed genome-ID shape",
+        )
+        input_fp = m.get("input_fingerprint")
+        _need(
+            isinstance(input_fp, str) and bool(input_fp.strip()),
+            "export missing non-empty string 'input_fingerprint'",
+        )
+        _require_utf8_text(input_fp, "export 'input_fingerprint'")
+        _need(
+            EA.GENOME_ID_SHAPE_RE.search(input_fp) is None,
+            "input_fingerprint contains disallowed genome-ID shape",
+        )
+        raw_samples = m.get("samples")
+        _need(isinstance(raw_samples, list) and len(raw_samples) > 0, "invalid samples list in export")
+        for s_idx, s in enumerate(raw_samples):
+            _need(isinstance(s, str) and bool(s.strip()), "export samples must be non-empty strings")
+            _require_utf8_text(s, f"export samples[{s_idx}]")
+        self.samples: tuple[str, ...] = tuple(raw_samples)
+        self.n: int = len(self.samples)
+        _need(len(set(self.samples)) == self.n, "export lists duplicate sample ids")
+
+        raw_resistant = m.get("resistant")
+        _need(isinstance(raw_resistant, list), "export missing 'resistant' list")
+        _need(all(isinstance(v, bool) for v in raw_resistant), "export 'resistant' entries must be booleans")
+        self.y: np.ndarray = np.array(raw_resistant, dtype=bool)
+        cols = m.get("cols")
+        _need(_is_strict_int(cols) and cols == self.n and self.y.shape[0] == self.n, "export cols/labels mismatch")
+        words = (self.n + 63) // 64
+        m_words = m.get("words")
+        _need(_is_strict_int(m_words) and m_words == words, "export words count does not match samples")
+        m_rows = m.get("rows")
+        _need(_is_strict_int(m_rows) and m_rows >= 0, "export 'rows' must be an integer >= 0")
+        expected_sha = m.get("matrix_sha256")
+        _need(isinstance(expected_sha, str) and bool(expected_sha.strip()), "export missing 'matrix_sha256'")
+        if "duplicates" in m:
+            _validate_duplicates(m["duplicates"], self.n)
+
+        mpath = self.path / "matrix.bin"
+        try:
+            is_file = mpath.is_file()
+        except (OSError, ValueError) as exc:
+            raise Refuse(f"cannot read matrix.bin in {self.path}: {type(exc).__name__}") from exc
+        _need(is_file, f"missing matrix.bin in {self.path}")
+        try:
+            mbytes = mpath.read_bytes()
+        except OSError as exc:
+            raise Refuse(f"cannot read matrix.bin in {self.path}: {type(exc).__name__}") from exc
+        expected_bytes = m_rows * m_words * 8
+        _need(len(mbytes) == expected_bytes, "matrix.bin size mismatch")
+        actual_sha = hashlib.sha256(mbytes).hexdigest()
+        _need(actual_sha == expected_sha, "matrix.bin sha256 mismatch")
+        if m_rows > 0:
+            raw = np.frombuffer(mbytes, dtype="<u8").reshape((m_rows, m_words))
+            bits = np.unpackbits(raw.view(np.uint8), axis=1, bitorder="little")[:, : self.n]
+            self.kmer_dense: np.ndarray = np.ascontiguousarray(bits.T, dtype=np.uint8)
+        else:
+            self.kmer_dense = np.zeros((self.n, 0), dtype=np.uint8)
+
+    def split_entry(self, scheme: str) -> dict[str, Any] | None:
+        splits = self.meta.get("splits")
+        if splits is None:
+            return None
+        _need(isinstance(splits, list), "export 'splits' must be a list")
+        for idx, s in enumerate(splits):
+            _need(isinstance(s, dict), f"export splits[{idx}] must be a JSON object")
+            plan = s.get("plan")
+            _need(isinstance(plan, dict), f"export splits[{idx}].plan must be a JSON object")
+            if plan.get("scheme") == scheme:
+                return s
+        return None
+
+
+def load_folds(
+    export: ExportDataset,
+    scheme: str,
+    seed: int,
+    fold_file: str | Path | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]], int, str | None]:
+    """Load and verify outer + inner fold definitions without leaking test rows."""
+    _need(isinstance(scheme, str), "unsupported scheme")
+    _require_utf8_text(scheme, "scheme")
+    _need(_is_strict_int(seed), "seed must be an integer")
+    if scheme in DRAWN_SCHEMES:
+        _need(fold_file is None, f"fold_file cannot be provided for drawn scheme {scheme!r}")
+        split = export.split_entry(scheme)
+        _need(split is not None, f"export lacks split {scheme!r}")
+        plan = split.get("plan")
+        _need(isinstance(plan, dict), "split entry missing 'plan' object")
+        _need(plan.get("scheme") == scheme, "plan scheme mismatch")
+        plan_seed = plan.get("seed")
+        plan_repeat = plan.get("repeat", 0)
+        _need(
+            _is_strict_int(plan_seed) and plan_seed == seed and _is_strict_int(plan_repeat) and plan_repeat == 0,
+            f"plan seed/repeat mismatch (expected seed {seed}, repeat 0)",
+        )
+        plan_sha = plan.get("sha256")
+        _need(isinstance(plan_sha, str) and canonical_plan_sha256(plan) == plan_sha, "split plan sha256 mismatch")
+        _need(not plan.get("unavailable_reason"), f"split {scheme!r} is unavailable")
+        k = plan.get("k")
+        _need(_is_strict_int(k) and k >= 1, "plan 'k' must be an integer >= 1")
+        raw_outer = plan.get("outer")
+        _need(isinstance(raw_outer, list) and len(raw_outer) == export.n, "plan outer length mismatch")
+        _need(
+            all(_is_strict_int(v) and 0 <= v < k for v in raw_outer),
+            "plan outer entries must be integer fold indices in [0, k)",
+        )
+        outer = np.array(raw_outer, dtype=np.int64)
+        raw_inner = plan.get("inner")
+        _need(isinstance(raw_inner, list) and len(raw_inner) == k, "plan inner length mismatch")
+        folds: list[dict[str, Any]] = []
+        for f in range(k):
+            test = outer == f
+            train = ~test
+            inner_row = raw_inner[f]
+            _need(isinstance(inner_row, list) and len(inner_row) == export.n, f"plan inner[{f}] length mismatch")
+            _need(
+                all(v is None or (_is_strict_int(v) and v >= 0) for v in inner_row),
+                f"plan inner[{f}] entries must be non-negative integers or null",
+            )
+            inner = np.array([-1 if v is None else v for v in inner_row], dtype=np.int64)
+            folds.append({"fold": f, "train": train, "test": test, "inner": inner})
+        raw_floor = export.meta.get("min_support")
+        _need(_is_strict_int(raw_floor) and raw_floor >= 1, "export 'min_support' must be an integer >= 1")
+        raw_inner_k = export.meta.get("inner_folds")
+        _need(_is_strict_int(raw_inner_k) and raw_inner_k >= 1, "export 'inner_folds' must be an integer >= 1")
+        floor = raw_floor
+        ff_sha = None
+        plan_info = {"sha256": plan_sha, "inner_k": raw_inner_k}
+    elif scheme == STUDY_SCHEME:
+        _need(fold_file is not None, "study-whole scheme requires a grm-fold-file-v1 file")
+        fpath = Path(fold_file)
+        doc, fbytes = _read_json_object(fpath, "fold file")
+        ff_sha = hashlib.sha256(fbytes).hexdigest()
+        _need(doc.get("format") == "grm-fold-file-v1", "not a grm-fold-file-v1 file")
+        if isinstance(doc.get("dataset"), str):
+            _require_utf8_text(doc["dataset"], "fold file 'dataset'")
+        _need(doc.get("dataset") == export.meta["id"], "fold file dataset differs from export")
+        if isinstance(doc.get("scheme"), str):
+            _require_utf8_text(doc["scheme"], "fold file 'scheme'")
+        _need(doc.get("scheme") == STUDY_SCHEME, f"fold file scheme must be {STUDY_SCHEME!r}")
+        raw_test = doc.get("test")
+        raw_train = doc.get("train")
+        raw_unused = doc.get("unused")
+        _need(isinstance(raw_test, list) and len(raw_test) > 0, "fold file 'test' must be a non-empty list")
+        for f_idx, ids in enumerate(raw_test):
+            _need(
+                isinstance(ids, list) and all(isinstance(g, str) and bool(g.strip()) for g in ids),
+                f"fold file test[{f_idx}] must be a list of non-empty strings",
+            )
+            for g in ids:
+                _require_utf8_text(g, f"fold file test[{f_idx}] sample id")
+        _need(
+            isinstance(raw_train, list) and all(isinstance(g, str) and bool(g.strip()) for g in raw_train),
+            "fold file 'train' must be a list of non-empty strings",
+        )
+        for g in raw_train:
+            _require_utf8_text(g, "fold file 'train' sample id")
+        _need(
+            isinstance(raw_unused, list) and all(isinstance(g, str) and bool(g.strip()) for g in raw_unused),
+            "fold file 'unused' must be a list of non-empty strings",
+        )
+        for g in raw_unused:
+            _require_utf8_text(g, "fold file 'unused' sample id")
+
+        col = {g: i for i, g in enumerate(export.samples)}
+        roles = np.full(export.n, -3, dtype=np.int64)
+        listed = (
+            [(g, f) for f, ids in enumerate(raw_test) for g in ids]
+            + [(g, -1) for g in raw_train]
+            + [(g, -2) for g in raw_unused]
+        )
+        _need(len({g for g, _ in listed}) == len(listed), "fold file lists a sample twice")
+        _need(all(g in col for g, _ in listed), "fold file lists a sample outside export cohort")
+        for g, r in listed:
+            roles[col[g]] = r
+        _need(bool(np.all(roles != -3)), "fold file omits a cohort sample")
+
+        used = roles != -2
+        floor = max(3, int(np.sum(used)) // 200)
+        raw_dups = export.meta["duplicates"] if "duplicates" in export.meta else []
+        validated_dups = _validate_duplicates(raw_dups, export.n)
+        dups = [[i for i in g if used[i]] for g in validated_dups]
+        dups = [g for g in dups if len(g) > 1]
+
+        # Group-preserve duplicate groups (and lineages when available) inside study inner folds.
+        groups: list[int] | None = None
+        if dups:
+            groups = list(range(export.n))
+            for members in dups:
+                for i in members:
+                    groups[i] = members[0]
+
+        folds = []
+        for f in range(len(raw_test)):
+            test = roles == f
+            train = (roles == -1) | ((roles >= 0) & (roles != f))
+            for g in dups:
+                _need(not (any(test[i] for i in g) and any(train[i] for i in g)),
+                      f"study outer fold {f} splits a k-mer-identical duplicate group")
+            inner = _training_folds(
+                export.y,
+                train,
+                groups,
+                INNER_K,
+                _draw_rng(export.meta["id"], STUDY_SCHEME, seed, f, "inner"),
+            )
+            folds.append({"fold": f, "train": train, "test": test, "inner": inner})
+        plan_info = {"sha256": None, "inner_k": INNER_K}
+    else:
+        raise Refuse("unsupported scheme")
+
+    # Strict fold hygiene invariants.
+    inner_k = plan_info["inner_k"]
+    for fo in folds:
+        f, train, test, inner = fo["fold"], fo["train"], fo["test"], fo["inner"]
+        _need(not bool(np.any(train & test)), f"fold {f} overlaps train and test")
+        _need(bool(np.all((inner >= 0) == train)), f"fold {f} inner folds do not match training rows")
+        _need(bool(np.all(inner < inner_k)), f"fold {f} has inner fold index >= {inner_k}")
+        _need(_both_classes(train, export.y), f"fold {f} training rows lack a class")
+        _need(_both_classes(test, export.y), f"fold {f} test rows lack a class")
+        for j in range(inner_k):
+            _need(_both_classes(train & (inner != j), export.y), f"fold {f} inner train {j} lacks a class")
+            _need(_both_classes(train & (inner == j), export.y), f"fold {f} inner val {j} lacks a class")
+
+    return plan_info, folds, floor, ff_sha
+
+
+# ---------------------------------------------------------------- 31-mer fold-safe encoder
+
+def _chi_square_screen(
+    X_bin: np.ndarray,
+    y: np.ndarray,
+    floor: int,
+    max_features: int,
+) -> np.ndarray:
+    """Fold-safe 31-mer candidate filter + chi-square top-k (matching GRM rules)."""
+    n_train, n_cols = X_bin.shape
+    if n_cols == 0:
+        return np.zeros(0, dtype=np.int64)
+    lo, hi = floor, n_train - floor
+    support = X_bin.sum(axis=0, dtype=np.int64)
+    keep_mask = (support >= lo) & (support <= hi)
+    cand = np.flatnonzero(keep_mask)
+    if cand.size == 0:
+        return np.zeros(0, dtype=np.int64)
+
+    # Deduplicate identical training patterns keeping lowest feature index.
+    sub = X_bin[:, cand]
+    seen: dict[bytes, int] = {}
+    unique_cols: list[int] = []
+    for pos_i in range(cand.size):
+        col_bytes = np.ascontiguousarray(sub[:, pos_i]).tobytes()
+        if col_bytes not in seen:
+            col_idx = int(cand[pos_i])
+            seen[col_bytes] = col_idx
+            unique_cols.append(col_idx)
+    uniq = np.array(unique_cols, dtype=np.int64)
+
+    pos_mask = y.astype(bool)
+    np_ = float(np.sum(pos_mask))
+    nn = float(n_train) - np_
+    sub_u = X_bin[:, uniq]
+    a = sub_u[pos_mask].sum(axis=0, dtype=np.float64)
+    b = sub_u[~pos_mask].sum(axis=0, dtype=np.float64)
+    c = np_ - a
+    d = nn - b
+    denom = (a + b) * (c + d) * np_ * nn
+    diff = a * d - b * c
+    scores = np.zeros(uniq.shape[0], dtype=np.float64)
+    nz = denom != 0.0
+    scores[nz] = float(n_train) * (diff[nz] * diff[nz]) / denom[nz]
+
+    order = np.lexsort((uniq, -scores))
+    chosen = uniq[order[:max_features]]
+    chosen.sort()
+    return chosen
+
+
+class Kmer31FoldEncoder:
+    """Fold-safe 31-mer screener and standardizer built on `grm export` binary matrix."""
+
+    def __init__(
+        self,
+        kmer_dense: np.ndarray,
+        floor: int,
+        max_features: int = KMER_SCREEN_DEFAULT,
+        standardize: bool = True,
+    ) -> None:
+        self._dense = kmer_dense
+        self.floor = int(floor)
+        self.max_features = int(max_features)
+        self.standardize = bool(standardize)
+        self.selected_cols_: np.ndarray = np.zeros(0, dtype=np.int64)
+        self.mean_: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.scale_: np.ndarray = np.zeros(0, dtype=np.float64)
+        self.fitted_: bool = False
+
+    def fit(self, train_idx: np.ndarray, y_train: np.ndarray) -> "Kmer31FoldEncoder":
+        X_tr_bin = self._dense[train_idx]
+        self.selected_cols_ = _chi_square_screen(X_tr_bin, y_train, self.floor, self.max_features)
+        if self.selected_cols_.size == 0:
+            self.mean_ = np.zeros(0, dtype=np.float64)
+            self.scale_ = np.zeros(0, dtype=np.float64)
+        else:
+            X_sel = X_tr_bin[:, self.selected_cols_].astype(np.float64)
+            if self.standardize:
+                self.mean_, self.scale_ = FT._fit_standardizer(X_sel)
+            else:
+                self.mean_ = np.zeros(X_sel.shape[1], dtype=np.float64)
+                self.scale_ = np.ones(X_sel.shape[1], dtype=np.float64)
+        self.fitted_ = True
+        return self
+
+    def transform(self, idx: np.ndarray) -> np.ndarray:
+        _need(self.fitted_, "Kmer31FoldEncoder must be fitted before transform")
+        if self.selected_cols_.size == 0:
+            return np.zeros((idx.shape[0], 0), dtype=np.float64)
+        X = self._dense[idx][:, self.selected_cols_].astype(np.float64)
+        if not self.standardize:
+            return X
+        return FT._apply_standardizer(X, self.mean_, self.scale_)
+
+    def state_fingerprint(self) -> str:
+        _need(self.fitted_, "Kmer31FoldEncoder must be fitted before fingerprinting")
+        h = hashlib.sha256()
+        h.update(np.ascontiguousarray(self.selected_cols_, dtype="<i8").tobytes())
+        h.update(np.ascontiguousarray(self.mean_, dtype="<f8").tobytes())
+        h.update(np.ascontiguousarray(self.scale_, dtype="<f8").tobytes())
+        return h.hexdigest()
+
+
+# ---------------------------------------------------------------- deterministic L2 logistic regression
+
+def class_balanced_weights(y: np.ndarray) -> np.ndarray:
+    """Balanced sample weights summing to len(y), matching GRM's class weights."""
+    yb = y.astype(bool)
+    n = float(yb.shape[0])
+    pos = float(np.sum(yb))
+    neg = n - pos
+    return np.where(yb, n / (2.0 * max(pos, 1.0)), n / (2.0 * max(neg, 1.0))).astype(np.float64)
+
+
+def _sigmoid(z: np.ndarray) -> np.ndarray:
+    zc = np.clip(z, -500.0, 500.0)
+    return np.where(zc >= 0.0, 1.0 / (1.0 + np.exp(-zc)), np.exp(zc) / (1.0 + np.exp(zc)))
+
+
+def _logistic_objective(
+    X: np.ndarray,
+    y_f: np.ndarray,
+    w_norm: np.ndarray,
+    coef: np.ndarray,
+    intercept: float,
+    lam: float,
+) -> float:
+    z = X @ coef + intercept
+    # Stable log(1 + exp(z)) - y * z = softplus(z) - y * z
+    log1p_exp = np.logaddexp(0.0, z)
+    nll = float(np.sum(w_norm * (log1p_exp - y_f * z)))
+    return nll + 0.5 * lam * float(np.dot(coef, coef))
+
+
+def fit_l2_logistic(
+    X: np.ndarray,
+    y: np.ndarray,
+    lam: float,
+    *,
+    tol: float = DEFAULT_TOL,
+    max_iter: int = DEFAULT_MAX_ITER,
+    gram: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Deterministic class-balanced L2-regularized logistic regression (pure NumPy).
+
+    Solves min_{w, b} (1/n) sum_i omega_i log(1 + exp(-y'_i (x_i . w + b))) + (lam/2) ||w||^2
+    via Newton-IRLS with Armijo line search until the gradient norm falls below
+    `tol`. Uses a direct (p+1)x(p+1) primal solve when p <= n, and a Woodbury
+    n x n SPD solve when p > n.
+    """
+    _need(_is_strict_num(lam) and lam > 0.0 and math.isfinite(lam), "lambda must be finite and > 0")
+    _need(_is_strict_int(max_iter) and max_iter >= 1, "max_iter must be an integer >= 1")
+    _need(_is_strict_num(tol) and tol > 0.0 and math.isfinite(tol), "tol must be finite and > 0")
+    X = np.ascontiguousarray(X, dtype=np.float64)
+    n, p = X.shape
+    yb = y.astype(bool)
+    y_f = yb.astype(np.float64)
+    w_sample = class_balanced_weights(yb)
+    w_norm = w_sample / float(n)
+
+    if p == 0:
+        return {
+            "coef": np.zeros(0, dtype=np.float64),
+            "intercept": 0.0,
+            "converged": True,
+            "n_iter": 0,
+            "null_fit": True,
+            "grad_norm": 0.0,
+        }
+
+    # Check if every column has zero gradient at (0, 0) (e.g. all-zero / constant matrix).
+    p0 = np.full(n, 0.5, dtype=np.float64)
+    g0_w = X.T @ (w_norm * (p0 - y_f))
+    if float(np.max(np.abs(g0_w))) <= ZERO_COEF_TOL:
+        return {
+            "coef": np.zeros(p, dtype=np.float64),
+            "intercept": 0.0,
+            "converged": True,
+            "n_iter": 0,
+            "null_fit": True,
+            "grad_norm": 0.0,
+        }
+
+    coef = np.zeros(p, dtype=np.float64)
+    intercept = 0.0
+    use_woodbury = p > n
+    K = gram if (use_woodbury and gram is not None) else (X @ X.T if use_woodbury else None)
+
+    converged = False
+    n_iter = 0
+    grad_norm = float("inf")
+    obj = _logistic_objective(X, y_f, w_norm, coef, intercept, lam)
+
+    for it in range(1, max_iter + 1):
+        n_iter = it
+        z = X @ coef + intercept
+        prob = _sigmoid(z)
+        resid = w_norm * (prob - y_f)
+        g_w = X.T @ resid + lam * coef
+        g_b = float(np.sum(resid))
+        grad_norm = float(max(np.max(np.abs(g_w)), abs(g_b)))
+        if grad_norm <= tol:
+            converged = True
+            break
+
+        s = np.maximum(w_norm * prob * (1.0 - prob), 1e-16)
+        if not use_woodbury:
+            Xs = X * s[:, None]
+            H = np.empty((p + 1, p + 1), dtype=np.float64)
+            H[:p, :p] = X.T @ Xs
+            H[:p, :p].flat[:: p + 1] += lam
+            col_b = X.T @ s
+            H[:p, p] = col_b
+            H[p, :p] = col_b
+            H[p, p] = float(np.sum(s))
+            rhs = np.empty(p + 1, dtype=np.float64)
+            rhs[:p] = -g_w
+            rhs[p] = -g_b
+            step = np.linalg.solve(H, rhs)
+            dw = step[:p]
+            db = float(step[p])
+        else:
+            # Woodbury SPD solve for H_ww = X^T diag(s) X + lam I_p.
+            sqrt_s = np.sqrt(s)
+            assert K is not None
+            M = (K * (sqrt_s[:, None] * sqrt_s[None, :])) / lam
+            M.flat[:: n + 1] += 1.0
+            h_wb = X.T @ s
+            h_bb = float(np.sum(s))
+            # Solve H_ww [u1, u2] = [-g_w, h_wb] simultaneously.
+            R = np.column_stack((-g_w, h_wb))  # p x 2
+            BR = sqrt_s[:, None] * (X @ R)  # n x 2
+            Z_sol = np.linalg.solve(M, BR)  # n x 2
+            U = (R - (X.T @ (sqrt_s[:, None] * Z_sol)) / lam) / lam  # p x 2
+            u1 = U[:, 0]
+            u2 = U[:, 1]
+            schur = max(h_bb - float(np.dot(h_wb, u2)), 1e-16)
+            db = (-g_b - float(np.dot(h_wb, u1))) / schur
+            dw = u1 - db * u2
+
+        directional = float(np.dot(g_w, dw)) + g_b * db
+        if directional >= 0.0:
+            # Fallback to steepest descent if numerical noise flips curvature.
+            dw = -g_w
+            db = -g_b
+            directional = float(np.dot(g_w, dw)) + g_b * db
+
+        alpha = 1.0
+        accepted = False
+        for _ in range(30):
+            cand_w = coef + alpha * dw
+            cand_b = intercept + alpha * db
+            cand_obj = _logistic_objective(X, y_f, w_norm, cand_w, cand_b, lam)
+            if cand_obj <= obj + 1e-4 * alpha * directional + 1e-15:
+                coef = cand_w
+                intercept = cand_b
+                obj = cand_obj
+                accepted = True
+                break
+            alpha *= 0.5
+        if not accepted:
+            break
+
+    # Final gradient check after last step.
+    z = X @ coef + intercept
+    prob = _sigmoid(z)
+    resid = w_norm * (prob - y_f)
+    g_w = X.T @ resid + lam * coef
+    g_b = float(np.sum(resid))
+    grad_norm = float(max(np.max(np.abs(g_w)), abs(g_b)))
+    if grad_norm <= tol:
+        converged = True
+
+    coef = np.where(np.abs(coef) <= ZERO_COEF_TOL, 0.0, coef)
+    null_fit = bool(np.all(coef == 0.0))
+    return {
+        "coef": coef,
+        "intercept": float(intercept),
+        "converged": converged,
+        "n_iter": n_iter,
+        "null_fit": null_fit,
+        "grad_norm": grad_norm,
+    }
+
+
+def predict_l2_logistic(X: np.ndarray, coef: np.ndarray, intercept: float) -> np.ndarray:
+    X_arr = np.ascontiguousarray(X, dtype=np.float64)
+    coef_arr = np.ascontiguousarray(coef, dtype=np.float64)
+    b = float(intercept)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+        scores = X_arr @ coef_arr + b
+    _need(bool(np.all(np.isfinite(scores))), "linear prediction scores became non-finite")
+    with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+        probs = _sigmoid(scores)
+    _need(bool(np.all(np.isfinite(probs))), "linear prediction scores became non-finite")
+    return probs
+
+
+def inner_balanced_log_loss(scores: np.ndarray, y: np.ndarray) -> float:
+    """Class-balanced mean log loss for inner-fold hyperparameter selection."""
+    yb = y.astype(bool)
+    n = yb.shape[0]
+    pos = float(np.sum(yb))
+    p = np.clip(scores, INNER_LOSS_CLIP, 1.0 - INNER_LOSS_CLIP)
+    terms = np.where(
+        yb,
+        -np.log(p) * n / (2.0 * max(pos, 1.0)),
+        -np.log(1.0 - p) * n / (2.0 * max(n - pos, 1.0)),
+    )
+    return float(np.sum(terms)) / max(n, 1)
+
+
+def fold_calls(scores: np.ndarray, y: np.ndarray) -> dict[str, Any]:
+    """Confusion counts at 0.5 cutoff and clipped log loss sum (matches src/cutoff.rs)."""
+    yb = y.astype(bool)
+    p = np.clip(scores, LOSS_CLIP, 1.0 - LOSS_CLIP)
+    pred = scores >= CUTOFF
+    loss_sum = float(np.sum(np.where(yb, -np.log(p), -np.log(1.0 - p))))
+    return {
+        "n": int(yb.shape[0]),
+        "tp": int(np.sum(pred & yb)),
+        "fp": int(np.sum(pred & ~yb)),
+        "tn": int(np.sum(~pred & ~yb)),
+        "fn": int(np.sum(~pred & yb)),
+        "loss_sum": loss_sum,
+    }
+
+
+def pooled_metrics(fold_rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """Pool outer-fold calls into dataset-level classification and calibration metrics."""
+    n = sum(r["calls"]["n"] for r in fold_rows)
+    tp = sum(r["calls"]["tp"] for r in fold_rows)
+    fp = sum(r["calls"]["fp"] for r in fold_rows)
+    tn = sum(r["calls"]["tn"] for r in fold_rows)
+    fn = sum(r["calls"]["fn"] for r in fold_rows)
+    loss_sum = sum(r["calls"]["loss_sum"] for r in fold_rows)
+    n_pos = tp + fn
+    n_neg = tn + fp
+    recall = tp / n_pos if n_pos > 0 else 0.0
+    specificity = tn / n_neg if n_neg > 0 else 0.0
+    ba = 0.5 * (recall + specificity)
+    vme = fn / n_pos if n_pos > 0 else 0.0
+    me = fp / n_neg if n_neg > 0 else 0.0
+    log_loss = loss_sum / n if n > 0 else 0.0
+    return {
+        "n": n,
+        "tp": tp,
+        "fp": fp,
+        "tn": tn,
+        "fn": fn,
+        "balanced_accuracy": ba,
+        "recall": recall,
+        "specificity": specificity,
+        "vme": vme,
+        "me": me,
+        "log_loss": log_loss,
+    }
+
+
+# ---------------------------------------------------------------- representation arm specs
+
+class ArmSpec:
+    """One representation arm in a fixed-learner comparison.
+
+    `build_fold_pair(train_idx, eval_idx, y_train)` must fit strictly on
+    `train_idx` (never reading `eval_idx` labels or values) and return
+    `(X_train, X_eval, fitted_state)`.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        kind: str,
+        build_fn: Callable[[np.ndarray, np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray, Any]],
+        *,
+        exposure_audits: list[dict[str, Any]] | None = None,
+        sample_order: Sequence[str] | None = None,
+        expected_n_samples: int | None = None,
+        component_arms: Sequence["ArmSpec"] | None = None,
+    ) -> None:
+        _need(isinstance(name, str) and bool(name.strip()), "arm name must be non-empty")
+        if sample_order is not None:
+            _need(
+                isinstance(sample_order, Sequence)
+                and not isinstance(sample_order, (str, bytes, bytearray))
+                and all(isinstance(s, str) and bool(s.strip()) for s in sample_order),
+                "arm sample_order must be a sequence of non-empty strings",
+            )
+        if expected_n_samples is not None:
+            _need(
+                _is_strict_int(expected_n_samples) and expected_n_samples >= 0,
+                "arm expected_n_samples must be an integer >= 0",
+            )
+        if component_arms is not None:
+            _need(
+                isinstance(component_arms, Sequence)
+                and not isinstance(component_arms, (str, bytes, bytearray))
+                and all(isinstance(a, ArmSpec) for a in component_arms),
+                "arm component_arms must be a sequence of ArmSpec objects",
+            )
+        self.name = name.strip()
+        self.kind = kind
+        self._build_fn = build_fn
+        self.exposure_audits: list[dict[str, Any]] = list(exposure_audits or ())
+        self.sample_order: tuple[str, ...] | None = tuple(sample_order) if sample_order is not None else None
+        self.expected_n_samples: int | None = expected_n_samples
+        self.component_arms: tuple[ArmSpec, ...] = tuple(component_arms) if component_arms is not None else ()
+
+    @property
+    def claim_ceiling(self) -> str:
+        if not self.exposure_audits:
+            return "retrospective_internal_split"
+        return EA.min_claim_ceiling([a["effective_claim_ceiling"] for a in self.exposure_audits])
+
+    def fit_transform_pair(
+        self,
+        train_idx: np.ndarray,
+        eval_idx: np.ndarray,
+        y_train: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, Any]:
+        X_tr, X_ev, state = self._build_fn(train_idx, eval_idx, y_train)
+        _need(X_tr.ndim == 2 and X_ev.ndim == 2, f"arm {self.name}: feature matrices must be 2D")
+        _need(X_tr.shape[0] == train_idx.shape[0], f"arm {self.name}: X_train row mismatch")
+        _need(X_ev.shape[0] == eval_idx.shape[0], f"arm {self.name}: X_eval row mismatch")
+        _need(X_tr.shape[1] == X_ev.shape[1], f"arm {self.name}: X_train/X_eval column mismatch")
+        _need(bool(np.all(np.isfinite(X_tr))) and bool(np.all(np.isfinite(X_ev))),
+              f"arm {self.name}: non-finite feature values")
+        return X_tr, X_ev, state
+
+
+def make_kmer31_arm(
+    export: ExportDataset,
+    floor: int,
+    *,
+    name: str = "kmer31",
+    max_features: int = KMER_SCREEN_DEFAULT,
+    standardize: bool = True,
+) -> ArmSpec:
+    def _build(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
+        enc = Kmer31FoldEncoder(export.kmer_dense, floor=floor, max_features=max_features, standardize=standardize)
+        enc.fit(train_idx, y_train)
+        return enc.transform(train_idx), enc.transform(eval_idx), enc
+
+    return ArmSpec(name=name, kind="kmer31", build_fn=_build)
+
+
+def make_protein_variant_arm(
+    isolates_aligned: Sequence[Sequence[dict[str, Any]]],
+    *,
+    name: str = "protein_variants",
+    target_genes: Sequence[str] | None = None,
+    frozen_catalogue_variants: Sequence[tuple[str, str]] | None = None,
+    vocabulary_mode: str = "train_only",
+    min_support: int = 1,
+    max_support_margin: int = 0,
+    include_synonymous: bool = False,
+    include_unseen_side_feature: bool = True,
+) -> ArmSpec:
+    """Build a fold-safe protein-variant arm from per-isolate variant lists.
+
+    `isolates_aligned` must be a sequence following `export.samples` order with
+    exact length `len(export.samples)`. Its length is recorded on the returned
+    `ArmSpec` and verified against `export.samples` before any fit runs.
+    """
+    _need(
+        isinstance(isolates_aligned, Sequence)
+        and not isinstance(isolates_aligned, (str, bytes, bytearray)),
+        "protein_variants arm isolates_aligned must be a sequence in export.samples order",
+    )
+    isolates_seq = tuple(isolates_aligned)
+
+    def _build(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
+        del y_train
+        enc = FT.ProteinVariantEncoder(
+            target_genes=target_genes,
+            frozen_catalogue_variants=frozen_catalogue_variants,
+            vocabulary_mode=vocabulary_mode,
+            min_support=min_support,
+            max_support_margin=max_support_margin,
+            include_synonymous=include_synonymous,
+            include_unseen_side_feature=include_unseen_side_feature,
+        )
+        tr_isos = [isolates_seq[int(i)] for i in train_idx]
+        ev_isos = [isolates_seq[int(i)] for i in eval_idx]
+        X_tr = enc.fit_transform(tr_isos)
+        X_ev = enc.transform(ev_isos)
+        return X_tr, X_ev, enc
+
+    return ArmSpec(
+        name=name,
+        kind="protein_variants",
+        build_fn=_build,
+        expected_n_samples=len(isolates_seq),
+    )
+
+
+def make_burden_arm(
+    isolates_aligned: Sequence[Sequence[dict[str, Any]]],
+    target_genes: Sequence[str],
+    *,
+    regions: Sequence[dict[str, Any]] | None = None,
+    standardize: bool = True,
+    name: str = "gene_burden",
+) -> ArmSpec:
+    """Build a fold-safe gene and predefined-region burden arm.
+
+    `isolates_aligned` must be a sequence following `export.samples` order with
+    exact length `len(export.samples)`. Its length is recorded on the returned
+    `ArmSpec` and verified against `export.samples` before any fit runs.
+    """
+    _need(
+        isinstance(isolates_aligned, Sequence)
+        and not isinstance(isolates_aligned, (str, bytes, bytearray)),
+        "gene_burden arm isolates_aligned must be a sequence in export.samples order",
+    )
+    isolates_seq = tuple(isolates_aligned)
+
+    def _build(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
+        del y_train
+        enc = FT.BurdenEncoder(target_genes=target_genes, regions=regions, standardize=standardize)
+        tr_isos = [isolates_seq[int(i)] for i in train_idx]
+        ev_isos = [isolates_seq[int(i)] for i in eval_idx]
+        X_tr = enc.fit_transform(tr_isos)
+        X_ev = enc.transform(ev_isos)
+        return X_tr, X_ev, enc
+
+    return ArmSpec(
+        name=name,
+        kind="gene_burden",
+        build_fn=_build,
+        expected_n_samples=len(isolates_seq),
+    )
+
+
+def make_foundation_arm(
+    adapter: FT.FoundationScoreAdapter,
+    *,
+    name: str | None = None,
+) -> ArmSpec:
+    """Build a fold-safe foundation-model arm from a validated `FoundationScoreAdapter`.
+
+    Snapshots `adapter` and records `sample_order` so `compare_representations`
+    verifies exact ordered equality with `export.samples` before any fit runs.
+    """
+    _need(isinstance(adapter, FT.FoundationScoreAdapter), "foundation arm requires a FoundationScoreAdapter")
+    adapter_snapshot = adapter.snapshot()
+    arm_name = name or f"foundation_{adapter_snapshot.exposure_audit_['model_family']}"
+    sample_order = tuple(adapter_snapshot.samples)
+
+    def _build(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
+        del y_train
+        enc = adapter_snapshot.clone_unfitted()
+        X_tr = enc.fit_transform(train_idx)
+        X_ev = enc.transform(eval_idx)
+        return X_tr, X_ev, enc
+
+    return ArmSpec(
+        name=arm_name,
+        kind="foundation",
+        build_fn=_build,
+        exposure_audits=[adapter_snapshot.exposure_audit_],
+        sample_order=sample_order,
+    )
+
+
+def make_concat_arm(name: str, arms: Sequence[ArmSpec]) -> ArmSpec:
+    """Concatenate two or more representation arms fold-safely under one learner."""
+    _need(
+        isinstance(arms, Sequence)
+        and not isinstance(arms, (str, bytes, bytearray))
+        and len(arms) >= 2
+        and all(isinstance(a, ArmSpec) for a in arms),
+        "concat arm requires at least two component arms",
+    )
+    arms_tuple = tuple(arms)
+    audits: list[dict[str, Any]] = []
+    for a in arms_tuple:
+        audits.extend(a.exposure_audits)
+
+    def _build(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
+        tr_parts: list[np.ndarray] = []
+        ev_parts: list[np.ndarray] = []
+        states: dict[str, Any] = {}
+        for a in arms_tuple:
+            X_tr, X_ev, st = a.fit_transform_pair(train_idx, eval_idx, y_train)
+            tr_parts.append(X_tr)
+            ev_parts.append(X_ev)
+            states[a.name] = st
+        X_tr_all = np.concatenate(tr_parts, axis=1) if tr_parts else np.zeros((train_idx.shape[0], 0), dtype=np.float64)
+        X_ev_all = np.concatenate(ev_parts, axis=1) if ev_parts else np.zeros((eval_idx.shape[0], 0), dtype=np.float64)
+        return X_tr_all, X_ev_all, states
+
+    return ArmSpec(
+        name=name,
+        kind="concat",
+        build_fn=_build,
+        exposure_audits=audits,
+        component_arms=arms_tuple,
+    )
+
+
+# ---------------------------------------------------------------- comparator core
+
+def _evaluate_arm_fold(
+    arm: ArmSpec,
+    y: np.ndarray,
+    fo: dict[str, Any],
+    inner_k: int,
+    lambda_grid: Sequence[float],
+    tol: float,
+    max_iter: int,
+) -> tuple[dict[str, Any], np.ndarray, dict[str, Any]]:
+    """Run inner-fold lambda selection + outer-train refit strictly inside outer fold `fo`."""
+    train_mask = fo["train"]
+    test_mask = fo["test"]
+    inner = fo["inner"]
+    tr_idx = np.flatnonzero(train_mask)
+    te_idx = np.flatnonzero(test_mask)
+
+    # Inner-fold CV strictly on outer training rows; every encoder refits inside each inner train split.
+    n_lam = len(lambda_grid)
+    pooled_inner_preds = np.full((n_lam, tr_idx.shape[0]), np.nan, dtype=np.float64)
+    local_pos = {int(g_i): l_i for l_i, g_i in enumerate(tr_idx)}
+    inner_failed = [False] * n_lam
+
+    for j in range(inner_k):
+        in_tr = np.flatnonzero(train_mask & (inner != j))
+        in_va = np.flatnonzero(train_mask & (inner == j))
+        X_in_tr, X_in_va, _ = arm.fit_transform_pair(in_tr, in_va, y[in_tr])
+        gram = (X_in_tr @ X_in_tr.T) if X_in_tr.shape[1] > X_in_tr.shape[0] else None
+        va_local = np.array([local_pos[int(g_i)] for g_i in in_va], dtype=np.int64)
+        prev_rate = float(np.sum(y[in_tr])) / float(in_tr.shape[0])
+        for li, lam in enumerate(lambda_grid):
+            fit_j = fit_l2_logistic(X_in_tr, y[in_tr], lam, tol=tol, max_iter=max_iter, gram=gram)
+            if not fit_j["converged"]:
+                inner_failed[li] = True
+            if fit_j["null_fit"]:
+                preds = np.full(in_va.shape[0], prev_rate, dtype=np.float64)
+            else:
+                preds = predict_l2_logistic(X_in_va, fit_j["coef"], fit_j["intercept"])
+            pooled_inner_preds[li, va_local] = preds
+
+    # Pick lambda minimizing pooled inner class-balanced log loss; ties go to larger lambda.
+    best_choice: tuple[tuple[float, float], int] | None = None
+    for li, lam in enumerate(lambda_grid):
+        if inner_failed[li]:
+            continue
+        loss = round(inner_balanced_log_loss(pooled_inner_preds[li], y[tr_idx]), 12)
+        key = (loss, -round(float(lam), 12))
+        if best_choice is None or key < best_choice[0]:
+            best_choice = (key, li)
+
+    inner_failed_grid_points = int(sum(1 for failed in inner_failed if failed))
+    inner_all_grid_failed = int(best_choice is None)
+
+    # Fallback if every inner grid point failed convergence: still pick lowest loss deterministically.
+    if best_choice is None:
+        for li, lam in enumerate(lambda_grid):
+            loss = round(inner_balanced_log_loss(pooled_inner_preds[li], y[tr_idx]), 12)
+            key = (loss, -round(float(lam), 12))
+            if best_choice is None or key < best_choice[0]:
+                best_choice = (key, li)
+
+    assert best_choice is not None
+    picked_lam = float(lambda_grid[best_choice[1]])
+
+    # Outer-fold refit strictly on outer training rows, then predict outer test rows.
+    X_tr, X_te, fitted_encoder = arm.fit_transform_pair(tr_idx, te_idx, y[tr_idx])
+    refit = fit_l2_logistic(X_tr, y[tr_idx], picked_lam, tol=tol, max_iter=max_iter)
+    if refit["null_fit"]:
+        te_scores = np.full(te_idx.shape[0], float(np.sum(y[tr_idx])) / float(tr_idx.shape[0]), dtype=np.float64)
+        constant = 1
+    else:
+        te_scores = predict_l2_logistic(X_te, refit["coef"], refit["intercept"])
+        constant = 0
+
+    fold_row = {
+        "fold": int(fo["fold"]),
+        "train": int(tr_idx.shape[0]),
+        "train_resistant": int(np.sum(y[tr_idx])),
+        "test": int(te_idx.shape[0]),
+        "test_resistant": int(np.sum(y[te_idx])),
+        "n_features": int(X_tr.shape[1]),
+        "picked_lambda": picked_lam,
+        "converged": int(refit["converged"]),
+        "null_fit": int(refit["null_fit"]),
+        "constant": constant,
+        "inner_failed_grid_points": inner_failed_grid_points,
+        "inner_all_grid_failed": inner_all_grid_failed,
+        "calls": fold_calls(te_scores, y[te_idx]),
+    }
+    fit_state = {
+        "fold": int(fo["fold"]),
+        "picked_lambda": picked_lam,
+        "encoder": fitted_encoder,
+        "coef": refit["coef"].copy(),
+        "intercept": float(refit["intercept"]),
+        "converged": bool(refit["converged"]),
+        "null_fit": bool(refit["null_fit"]),
+    }
+    return fold_row, te_scores, fit_state
+
+
+def _iter_arms_recursive(arms: Sequence[ArmSpec]):
+    for arm in arms:
+        yield arm
+        if arm.component_arms:
+            yield from _iter_arms_recursive(arm.component_arms)
+
+
+def compare_representations(
+    export: ExportDataset,
+    scheme: str,
+    seed: int,
+    arms: Sequence[ArmSpec],
+    *,
+    fold_file: str | Path | None = None,
+    baseline_arm: str | None = None,
+    lambda_grid: Sequence[float] = DEFAULT_LAMBDA_GRID,
+    tol: float = DEFAULT_TOL,
+    max_iter: int = DEFAULT_MAX_ITER,
+) -> tuple[dict[str, Any], dict[str, list[dict[str, Any]]]]:
+    """Run fixed-learner comparison across `arms` on identical folds and support.
+
+    Returns `(report, fit_states)`. `report` is the zero-ID `grm-rep-compare-v1`
+    JSON-ready dict; `fit_states` holds in-memory fitted objects per arm/fold
+    for unit and leakage verification and is never written to the report.
+    """
+    _need(len(arms) > 0, "at least one representation arm is required")
+    arm_names = [a.name for a in arms]
+    _need(len(set(arm_names)) == len(arm_names), "duplicate arm names")
+    _need(
+        all(_is_strict_num(x) and x > 0.0 and math.isfinite(x) for x in lambda_grid),
+        "lambda_grid must contain finite values > 0",
+    )
+    lam_grid = tuple(float(x) for x in lambda_grid)
+    _need(len(lam_grid) > 0, "lambda_grid must be non-empty")
+    _need(_is_strict_num(tol) and tol > 0.0 and math.isfinite(tol), "tol must be finite and > 0")
+    _need(_is_strict_int(max_iter) and max_iter >= 1, "max_iter must be an integer >= 1")
+
+    # Enforce audit-string genome-ID shape check before any fit runs.
+    for arm in arms:
+        for audit in arm.exposure_audits:
+            for text in _iter_report_strings(audit):
+                _need(
+                    GENOME_ID_SHAPE_RE.search(text) is None,
+                    f"arm {arm.name!r} exposure audit contains a genome-id shape token; dotted versions are refused",
+                )
+
+    # Enforce sample-order and isolate-list length alignment before any fit runs.
+    export_samples = tuple(export.samples)
+    export_n = len(export_samples)
+    for leaf in _iter_arms_recursive(arms):
+        if leaf.kind == "foundation":
+            _need(
+                leaf.sample_order is not None,
+                "foundation arm missing sample_order",
+            )
+            _need(
+                tuple(leaf.sample_order) == export_samples,
+                "foundation arm sample order does not match export.samples",
+            )
+        elif leaf.sample_order is not None:
+            _need(
+                tuple(leaf.sample_order) == export_samples,
+                "arm sample order does not match export.samples",
+            )
+        if leaf.kind == "protein_variants":
+            _need(
+                leaf.expected_n_samples is not None,
+                "protein_variants arm missing expected_n_samples",
+            )
+            _need(
+                leaf.expected_n_samples == export_n,
+                f"protein_variants arm isolate list length ({leaf.expected_n_samples}) "
+                f"does not match export.samples ({export_n})",
+            )
+        elif leaf.kind == "gene_burden":
+            _need(
+                leaf.expected_n_samples is not None,
+                "gene_burden arm missing expected_n_samples",
+            )
+            _need(
+                leaf.expected_n_samples == export_n,
+                f"gene_burden arm isolate list length ({leaf.expected_n_samples}) "
+                f"does not match export.samples ({export_n})",
+            )
+        elif leaf.expected_n_samples is not None:
+            _need(
+                leaf.expected_n_samples == export_n,
+                f"arm isolate list length ({leaf.expected_n_samples}) "
+                f"does not match export.samples ({export_n})",
+            )
+
+    plan_info, folds, floor, ff_sha = load_folds(export, scheme, seed, fold_file=fold_file)
+
+    if baseline_arm is None:
+        base_name = "kmer31" if "kmer31" in arm_names else arm_names[0]
+    else:
+        _need(baseline_arm in arm_names, f"baseline_arm {baseline_arm!r} not in arms {arm_names}")
+        base_name = baseline_arm
+
+    tested_mask = np.zeros(export.n, dtype=bool)
+    for fo in folds:
+        tested_mask |= fo["test"]
+
+    arm_reports: list[dict[str, Any]] = []
+    arm_fit_states: dict[str, list[dict[str, Any]]] = {}
+    arm_pooled: dict[str, dict[str, Any]] = {}
+
+    with FT.active_export_sample_order(export.samples):
+        for arm in arms:
+            fold_rows: list[dict[str, Any]] = []
+            fold_states: list[dict[str, Any]] = []
+            for fo in folds:
+                row, _, st = _evaluate_arm_fold(
+                    arm, export.y, fo, plan_info["inner_k"], lam_grid, tol, max_iter
+                )
+                fold_rows.append(row)
+                fold_states.append(st)
+            pooled = pooled_metrics(fold_rows)
+            arm_pooled[arm.name] = pooled
+            arm_fit_states[arm.name] = fold_states
+            arm_reports.append({
+                "arm": arm.name,
+                "kind": arm.kind,
+                "claim_ceiling": arm.claim_ceiling,
+                "exposure_audits": [EA.summarize_audit_for_report(a) for a in arm.exposure_audits],
+                "pooled_metrics": pooled,
+                "constant_folds": sum(r["constant"] for r in fold_rows),
+                "null_fit_folds": sum(r["null_fit"] for r in fold_rows),
+                "unconverged_folds": sum(1 - r["converged"] for r in fold_rows),
+                "inner_all_grid_failed_folds": int(sum(r["inner_all_grid_failed"] for r in fold_rows)),
+                "folds": fold_rows,
+            })
+
+    base_metrics = arm_pooled[base_name]
+    pairwise: list[dict[str, Any]] = []
+    for arm in arms:
+        if arm.name == base_name:
+            continue
+        m = arm_pooled[arm.name]
+        _need(m["n"] == base_metrics["n"], f"arm {arm.name} tested support differs from baseline {base_name}")
+        pairwise.append({
+            "arm": arm.name,
+            "baseline_arm": base_name,
+            "common_tested_n": m["n"],
+            "delta_balanced_accuracy": round(m["balanced_accuracy"] - base_metrics["balanced_accuracy"], 12),
+            "delta_recall": round(m["recall"] - base_metrics["recall"], 12),
+            "delta_specificity": round(m["specificity"] - base_metrics["specificity"], 12),
+            "delta_vme": round(m["vme"] - base_metrics["vme"], 12),
+            "delta_me": round(m["me"] - base_metrics["me"], 12),
+            "delta_log_loss": round(m["log_loss"] - base_metrics["log_loss"], 12),
+        })
+
+    report = {
+        "format": FORMAT,
+        "evaluation_revision": REVISION,
+        "dataset": export.meta["id"],
+        "scheme": scheme,
+        "seed": int(seed),
+        "input_fingerprint": export.meta["input_fingerprint"],
+        "plan_sha256": plan_info["sha256"],
+        "matrix_sha256": export.meta["matrix_sha256"],
+        "fold_file_sha256": ff_sha,
+        "samples": export.n,
+        "resistant": int(np.sum(export.y)),
+        "tested": int(np.sum(tested_mask)),
+        "tested_resistant": int(np.sum(tested_mask & export.y)),
+        "min_support": floor,
+        "baseline_arm": base_name,
+        "learner_control": {
+            "learner": "l2_logistic_newton",
+            "class_weight": "balanced_on_training_fold",
+            "lambda_grid": list(lam_grid),
+            "inner_folds": plan_info["inner_k"],
+            "cutoff": CUTOFF,
+            "loss_clip": LOSS_CLIP,
+            "tol": tol,
+            "max_iter": max_iter,
+            "tie_rule": "larger_lambda",
+        },
+        "scope_note": "Retrospective comparison inside one database; not external or clinical validation.",
+        "arms": arm_reports,
+        "pairwise_vs_baseline": pairwise,
+    }
+    validate_report(report, forbidden_ids=export.samples)
+    return report, arm_fit_states
+
+
+def _iter_report_strings(obj: Any):
+    """Yield every string key and string value in a JSON object; leave numbers unread."""
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                yield k
+            yield from _iter_report_strings(v)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            yield from _iter_report_strings(item)
+
+
+def validate_report(report: dict[str, Any], forbidden_ids: Sequence[str] | None = None) -> None:
+    """Enforce exact `grm-rep-compare-v1` schema keys and zero-ID string hygiene."""
+    _need(isinstance(report, dict), "report must be a JSON object")
+    _need(
+        set(report.keys()) == REPORT_KEYS,
+        f"report keys mismatch (missing {len(REPORT_KEYS - set(report))}, extra {len(set(report) - REPORT_KEYS)})",
+    )
+    _need(report["format"] == FORMAT, f"unexpected format (expected {FORMAT!r})")
+    _need(
+        _is_strict_int(report["evaluation_revision"]) and report["evaluation_revision"] == REVISION,
+        f"unexpected revision (expected {REVISION})",
+    )
+    _need(isinstance(report["arms"], list), "report 'arms' must be a list")
+    for arm in report["arms"]:
+        _need(isinstance(arm, dict), "report arm entry must be a JSON object")
+        _need(set(arm.keys()) == ARM_KEYS, "arm keys mismatch")
+        _need(isinstance(arm["pooled_metrics"], dict), "pooled_metrics must be a JSON object")
+        _need(set(arm["pooled_metrics"].keys()) == POOLED_KEYS, "pooled_metrics keys mismatch")
+        _need(isinstance(arm["folds"], list), "arm 'folds' must be a list")
+        for row in arm["folds"]:
+            _need(isinstance(row, dict), "arm fold entry must be a JSON object")
+            _need(set(row.keys()) == FOLD_KEYS, "fold keys mismatch")
+            _need(isinstance(row["calls"], dict), "fold 'calls' must be a JSON object")
+            _need(set(row["calls"].keys()) == CALL_KEYS, "fold calls keys mismatch")
+            for k, v in row.items():
+                if k != "calls":
+                    _need(isinstance(v, (int, float)) and not isinstance(v, bool),
+                          f"fold field {k!r} must be numeric")
+    _need(isinstance(report["pairwise_vs_baseline"], list), "report 'pairwise_vs_baseline' must be a list")
+    for pw in report["pairwise_vs_baseline"]:
+        _need(isinstance(pw, dict), "pairwise entry must be a JSON object")
+        _need(set(pw.keys()) == PAIRWISE_KEYS, "pairwise keys mismatch")
+
+    fids = tuple(fid for fid in (forbidden_ids or ()) if isinstance(fid, str) and fid)
+    export_id_hits = 0
+    shape_hits = 0
+    for text in _iter_report_strings(report):
+        for fid in fids:
+            if fid in text:
+                export_id_hits += 1
+        shape_hits += len(GENOME_ID_SHAPE_RE.findall(text))
+    _need(export_id_hits == 0, f"report leaked {export_id_hits} export id substring(s) in string fields")
+    _need(shape_hits == 0, f"report matched {shape_hits} genome-id shape token(s) in string fields")
+
+
+def dump_report(report: dict[str, Any]) -> str:
+    """Deterministic canonical JSON serialization (no timestamps, sorted keys)."""
+    return json.dumps(report, sort_keys=True, indent=2, ensure_ascii=True) + "\n"
+
+
+def write_atomic(path: str | Path, text: str) -> None:
+    p = Path(path)
+    if not p.name:
+        raise OSError("output path has no filename")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(p.name + ".tmp")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+# ---------------------------------------------------------------- CLI
+
+def _load_variants_manifest(path: str | Path, export: ExportDataset) -> tuple[list[list[dict[str, Any]]], dict[str, Any]]:
+    doc, _ = _read_json_object(Path(path), "variants manifest")
+    _need(doc.get("dataset") == export.meta["id"], "variants manifest dataset differs from export")
+    by_sample = doc.get("isolates")
+    _need(isinstance(by_sample, dict), "variants manifest requires 'isolates' mapping")
+    _need(set(by_sample.keys()) == set(export.samples),
+          "variants manifest sample set does not match export cohort")
+    aligned: list[list[dict[str, Any]]] = []
+    for idx, s in enumerate(export.samples):
+        entries = by_sample[s]
+        _need(isinstance(entries, list), f"variants manifest isolate {idx} of {export.n} must be a list")
+        for entry in entries:
+            FT._parse_variant_entry(entry)
+        aligned.append(list(entries))
+    if "target_genes" in doc and doc["target_genes"] is not None:
+        tg = doc["target_genes"]
+        _need(
+            isinstance(tg, list) and all(isinstance(g, str) and bool(g.strip()) for g in tg),
+            "variants manifest 'target_genes' must be a list of non-empty strings",
+        )
+    if "regions" in doc and doc["regions"] is not None:
+        _need(isinstance(doc["regions"], list), "variants manifest 'regions' must be a list")
+    return aligned, doc
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="compare.py", description="Track B fixed-learner representation comparator.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="Compare representation arms on one exported dataset.")
+    r.add_argument("--export", required=True, help="grm export directory (dataset.json + matrix.bin)")
+    r.add_argument("--scheme", required=True, choices=DRAWN_SCHEMES + (STUDY_SCHEME,))
+    r.add_argument("--seed", required=True, type=int)
+    r.add_argument("--fold-file", help="grm-fold-file-v1 JSON (required for study-whole)")
+    r.add_argument("--variants", help="JSON manifest of per-isolate protein-aligned target variants")
+    r.add_argument("--foundation", action="append", default=[],
+                   help="Path to grm-rep-foundation-v1 manifest (may be repeated)")
+    r.add_argument("--pca-components", type=int, default=None,
+                   help="Optional fold-safe PCA dimension for foundation arms")
+    r.add_argument("--out", required=True, help="Output path for grm-rep-compare-v1 JSON")
+    args = ap.parse_args(argv)
+
+    try:
+        export = ExportDataset(args.export)
+        _, _, floor, _ = load_folds(export, args.scheme, args.seed, fold_file=args.fold_file)
+        fold_doc = _read_json_object(Path(args.fold_file), "fold file")[0] if args.fold_file else None
+        arms: list[ArmSpec] = [make_kmer31_arm(export, floor=floor)]
+        if args.variants:
+            aligned_vars, vdoc = _load_variants_manifest(args.variants, export)
+            target_genes = vdoc.get("target_genes")
+            regions = vdoc.get("regions")
+            arms.append(make_protein_variant_arm(aligned_vars, target_genes=target_genes))
+            if target_genes:
+                arms.append(make_burden_arm(aligned_vars, target_genes=target_genes, regions=regions))
+        for fpath in args.foundation:
+            adapter = FT.FoundationScoreAdapter(
+                fpath,
+                export_meta=export.meta,
+                fold_doc=fold_doc,
+                pca_components=args.pca_components,
+            )
+            arms.append(make_foundation_arm(adapter))
+        report, _ = compare_representations(
+            export,
+            args.scheme,
+            args.seed,
+            arms,
+            fold_file=args.fold_file,
+        )
+        try:
+            write_atomic(args.out, dump_report(report))
+        except OSError as exc:
+            raise Refuse(f"cannot write output ({type(exc).__name__})") from exc
+    except (Refuse, EA.AuditError, FT.FeatureError) as exc:
+        msg = " ".join(str(exc).splitlines())
+        print(f"compare.py: refused: {msg}", file=sys.stderr)
+        return 1
+
+    print(f"compare.py: wrote {len(report['arms'])} arms on {report['dataset']} ({report['scheme']} s{report['seed']})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
