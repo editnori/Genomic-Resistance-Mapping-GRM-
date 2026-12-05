@@ -1283,6 +1283,10 @@ class FoundationScoreAdapterTests(unittest.TestCase):
         self.assertIn("snapshot", doc)
         self.assertIn("_select_rows", doc)
         self.assertIn("outside `compare_representations`", doc)
+        self.assertIn("contextvars.copy_context()", doc)
+        self.assertIn("no copied context", doc)
+        self.assertIn("subclass that replaces", doc)
+        self.assertIn("_raw_matrix", doc)
 
         expected_msg = "values_npy uses an unsupported .npy format version"
         with tempfile.TemporaryDirectory() as td:
@@ -1343,6 +1347,8 @@ class FoundationScoreAdapterTests(unittest.TestCase):
             adapter._raw_matrix[:] = -99.0
             adapter.samples_ = tuple(reversed(adapter.samples_))
             adapter.exposure_audit_["checkpoint_id"] = "mutated/checkpoint"
+            adapter.exposure_audit_["training_corpus"]["name"] = "mutated_nested_corpus"
+            adapter.exposure_audit_["training_corpus"]["sources"][0] = "mutated_nested_source"
             adapter.manifest_meta_["samples"].reverse()
             adapter.standardize = False
             adapter.pca_components = 1
