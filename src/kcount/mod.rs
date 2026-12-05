@@ -287,14 +287,22 @@ pub enum KcountCommand {
     },
     /// Streaming bucket-by-bucket set algebra (`union`, `intersect`, `diff`,
     /// `symdiff`) across 2 to 4,096 `.kset` v1, `.grk`, or `.ktab` tables.
-    /// `.kset` v1 inputs carry no digest and pass unchecked.
+    /// Refuses legacy `.kset` v1 (`GRMKSET1`, no header checksum) inputs
+    /// unless `--allow-unchecked-kset` is passed (validating every decoded
+    /// key; because `.kset` v1 carries no checksum, a flipped gap byte that
+    /// still leaves decoded keys sorted, canonical, and in their bucket
+    /// passes this check).
     Op {
         #[command(subcommand)]
         action: OpCommand,
     },
     /// Stream a sparse or dense feature matrix (`pa`, `counts`, or `dosage`)
     /// capped at 4,096 tables (1 to 4,096 inputs), defaulting column names to
-    /// `"s000001"`.. `.kset` v1 inputs carry no digest and pass unchecked.
+    /// `"s000001"`.. Refuses legacy `.kset` v1 (`GRMKSET1`, no header
+    /// checksum) inputs unless `--allow-unchecked-kset` is passed (validating
+    /// every decoded key; because `.kset` v1 carries no checksum, a flipped
+    /// gap byte that still leaves decoded keys sorted, canonical, and in
+    /// their bucket passes this check).
     MatrixExport {
         /// One to 4,096 input tables (`.kset` v1, `.grk`, or `.ktab`; `--mode
         /// dosage` requires verified counted `.ktab` tables matching the core
@@ -325,18 +333,22 @@ pub enum KcountCommand {
         max_prevalence: Option<f64>,
         /// Optional explicit sample column names (one per input, comma- or
         /// flag-separated; defaults to `"s000001"`, `"s000002"`, ... so input
-        /// file names are never copied into outputs).
+        /// file names are never copied into outputs; values containing control
+        /// characters are refused).
         #[arg(long, value_delimiter = ',')]
         sample_names: Vec<String>,
         /// Core k-mer panel JSON with canonical `panel_sha256` (required for
-        /// `--mode dosage`).
+        /// `--mode dosage`; when supplied in any mode, a panel whose `fold_id`
+        /// contains control characters is refused).
         #[arg(long)]
         core_panel: Option<PathBuf>,
         /// Optional input modality assertion (`reads` or `assembly`) checked
         /// alongside each table's stored `.ktab` header modality.
         #[arg(long, value_enum)]
         input_type: Option<DosageInputTypeArg>,
-        /// Optional fold identifier verified against `panel.fold_id`.
+        /// Optional fold identifier verified against `panel.fold_id` in `--mode
+        /// dosage` (values containing control characters are refused in every
+        /// mode).
         #[arg(long)]
         expected_fold_id: Option<String>,
         /// Minimum count required for a core k-mer to count as detected in
@@ -349,6 +361,13 @@ pub enum KcountCommand {
         /// Minimum fraction of core k-mers detected in `--mode dosage`.
         #[arg(long, default_value_t = 0.80)]
         min_core_breadth: f64,
+        /// Explicitly accept legacy `.kset` v1 (`GRMKSET1`) inputs, which
+        /// carry no header checksum, validating every decoded key; because
+        /// `.kset` v1 carries no checksum, a flipped gap byte that still
+        /// leaves decoded keys sorted, canonical, and in their bucket passes
+        /// this check.
+        #[arg(long)]
+        allow_unchecked_kset: bool,
     },
     /// Build a single-copy core k-mer panel JSON with canonical `panel_sha256`
     /// from 1 to 4,096 training-fold tables (caller must exclude held-out test
@@ -380,7 +399,8 @@ pub enum KcountCommand {
         /// Maximum number of core k-mers to retain in the panel.
         #[arg(long, default_value_t = 10_000)]
         max_kmers: usize,
-        /// Optional fold identifier recorded in the panel metadata.
+        /// Optional fold identifier recorded in the panel metadata (must not
+        /// contain control characters).
         #[arg(long)]
         fold_id: Option<String>,
         /// Optional output core panel JSON path (prints to stdout when
@@ -394,11 +414,13 @@ pub enum KcountCommand {
         /// Counted `.ktab` (`GRMKTB1\0`) file for the sample.
         #[arg(long)]
         table: PathBuf,
-        /// Single-copy core k-mer panel JSON with mandatory `panel_sha256`.
+        /// Single-copy core k-mer panel JSON with mandatory `panel_sha256`
+        /// (a panel whose `fold_id` contains control characters is refused).
         #[arg(long)]
         core_panel: PathBuf,
         /// Sample label written into the JSON report (defaults to `"sample"`
-        /// so input file paths are never copied into outputs).
+        /// so input file paths are never copied into outputs; must not contain
+        /// control characters).
         #[arg(long)]
         name: Option<String>,
         /// Optional input modality assertion (`reads` or `assembly`); when
@@ -406,10 +428,12 @@ pub enum KcountCommand {
         /// match `panel.input_type`.
         #[arg(long, value_enum)]
         input_type: Option<DosageInputTypeArg>,
-        /// Optional fold identifier verified against `panel.fold_id`.
+        /// Optional fold identifier verified against `panel.fold_id` (must not
+        /// contain control characters).
         #[arg(long)]
         expected_fold_id: Option<String>,
-        /// Optional target/plasmid k-mer panel JSON.
+        /// Optional target/plasmid k-mer panel JSON (target names must not
+        /// contain control characters).
         #[arg(long)]
         targets: Option<PathBuf>,
         /// Optional QC JSON: a bare object of QC fields, or a wrapper
@@ -455,7 +479,8 @@ pub enum OpCommand {
         /// Output table path (`.ktab`, or `.grk` with `--presence-only`).
         #[arg(long)]
         out: PathBuf,
-        /// Sample name written into the output header (defaults to `"sample"`).
+        /// Sample name written into the output header (defaults to `"sample"`;
+        /// must not contain control characters).
         #[arg(long)]
         name: Option<String>,
         /// Write presence-only `.grk` output instead of counted `.ktab`.
@@ -466,6 +491,13 @@ pub enum OpCommand {
         /// failing.
         #[arg(long)]
         allow_saturation: bool,
+        /// Explicitly accept legacy `.kset` v1 (`GRMKSET1`) inputs, which
+        /// carry no header checksum, validating every decoded key; because
+        /// `.kset` v1 carries no checksum, a flipped gap byte that still
+        /// leaves decoded keys sorted, canonical, and in their bucket passes
+        /// this check.
+        #[arg(long)]
+        allow_unchecked_kset: bool,
     },
     /// Intersection of 2 to 4,096 tables (minimum count across inputs).
     Intersect {
@@ -474,12 +506,20 @@ pub enum OpCommand {
         /// Output table path (`.ktab`, or `.grk` with `--presence-only`).
         #[arg(long)]
         out: PathBuf,
-        /// Sample name written into the output header (defaults to `"sample"`).
+        /// Sample name written into the output header (defaults to `"sample"`;
+        /// must not contain control characters).
         #[arg(long)]
         name: Option<String>,
         /// Write presence-only `.grk` output instead of counted `.ktab`.
         #[arg(long)]
         presence_only: bool,
+        /// Explicitly accept legacy `.kset` v1 (`GRMKSET1`) inputs, which
+        /// carry no header checksum, validating every decoded key; because
+        /// `.kset` v1 carries no checksum, a flipped gap byte that still
+        /// leaves decoded keys sorted, canonical, and in their bucket passes
+        /// this check.
+        #[arg(long)]
+        allow_unchecked_kset: bool,
     },
     /// Set difference: keys in input 0 absent from all subsequent inputs.
     Diff {
@@ -488,12 +528,20 @@ pub enum OpCommand {
         /// Output table path (`.ktab`, or `.grk` with `--presence-only`).
         #[arg(long)]
         out: PathBuf,
-        /// Sample name written into the output header (defaults to `"sample"`).
+        /// Sample name written into the output header (defaults to `"sample"`;
+        /// must not contain control characters).
         #[arg(long)]
         name: Option<String>,
         /// Write presence-only `.grk` output instead of counted `.ktab`.
         #[arg(long)]
         presence_only: bool,
+        /// Explicitly accept legacy `.kset` v1 (`GRMKSET1`) inputs, which
+        /// carry no header checksum, validating every decoded key; because
+        /// `.kset` v1 carries no checksum, a flipped gap byte that still
+        /// leaves decoded keys sorted, canonical, and in their bucket passes
+        /// this check.
+        #[arg(long)]
+        allow_unchecked_kset: bool,
     },
     /// Symmetric difference: keys present in an odd number of inputs (counts
     /// summed with checked `u64` arithmetic; capped at `2^32 - 1` only under
@@ -504,7 +552,8 @@ pub enum OpCommand {
         /// Output table path (`.ktab`, or `.grk` with `--presence-only`).
         #[arg(long)]
         out: PathBuf,
-        /// Sample name written into the output header (defaults to `"sample"`).
+        /// Sample name written into the output header (defaults to `"sample"`;
+        /// must not contain control characters).
         #[arg(long)]
         name: Option<String>,
         /// Write presence-only `.grk` output instead of counted `.ktab`.
@@ -515,6 +564,13 @@ pub enum OpCommand {
         /// failing.
         #[arg(long)]
         allow_saturation: bool,
+        /// Explicitly accept legacy `.kset` v1 (`GRMKSET1`) inputs, which
+        /// carry no header checksum, validating every decoded key; because
+        /// `.kset` v1 carries no checksum, a flipped gap byte that still
+        /// leaves decoded keys sorted, canonical, and in their bucket passes
+        /// this check.
+        #[arg(long)]
+        allow_unchecked_kset: bool,
     },
 }
 
@@ -756,6 +812,34 @@ pub(crate) fn refuse_output_same_as_inputs(inputs: &[&Path], out: &Path) -> Resu
     }
 }
 
+/// Returns all 65 Unicode control characters: ASCII C0 (`U+0000..=U+001F`),
+/// ASCII DEL (`U+007F`), and Unicode C1 (`U+0080..=U+009F`).
+#[cfg(test)]
+pub(crate) fn all_65_control_chars() -> Vec<char> {
+    let chars: Vec<char> = (0x00u8..=0x1fu8)
+        .map(char::from)
+        .chain(std::iter::once('\x7f'))
+        .chain((0x0080u32..=0x009fu32).map(|cp| char::from_u32(cp).unwrap()))
+        .collect();
+    assert_eq!(chars.len(), 65, "expected exact 65 control characters");
+    assert!(
+        chars.iter().all(|c| c.is_control()),
+        "every entry in all_65_control_chars must satisfy char::is_control()"
+    );
+    chars
+}
+
+/// Refuses any control character (`char::is_control`), covering all ASCII C0
+/// controls (`0x00..=0x1f`, including `\0`, `\t`, `\n`, `\r`, ESC), ASCII DEL
+/// (`0x7f`), and Unicode C1 controls (`U+0080..=U+009F`).
+pub(crate) fn ensure_no_control_chars(label: &str, value: &str) -> Result<()> {
+    ensure!(
+        !value.chars().any(char::is_control),
+        "{label} {value:?} must not contain control characters"
+    );
+    Ok(())
+}
+
 /// Writes `val` as pretty-printed JSON atomically via `<path>.part` and rename,
 /// creating missing parent directories when needed.
 pub fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<()> {
@@ -928,52 +1012,76 @@ pub fn run_cli(args: KcountArgs) -> Result<()> {
             Ok(())
         }
         KcountCommand::Op { action } => {
-            let (op, input, out, name, presence_only, allow_saturation) = match action {
-                OpCommand::Union {
-                    input,
-                    out,
-                    name,
-                    presence_only,
-                    allow_saturation,
-                } => (
-                    SetOp::Union,
-                    input,
-                    out,
-                    name,
-                    presence_only,
-                    allow_saturation,
-                ),
-                OpCommand::Intersect {
-                    input,
-                    out,
-                    name,
-                    presence_only,
-                } => (SetOp::Intersect, input, out, name, presence_only, false),
-                OpCommand::Diff {
-                    input,
-                    out,
-                    name,
-                    presence_only,
-                } => (SetOp::Diff, input, out, name, presence_only, false),
-                OpCommand::Symdiff {
-                    input,
-                    out,
-                    name,
-                    presence_only,
-                    allow_saturation,
-                } => (
-                    SetOp::SymDiff,
-                    input,
-                    out,
-                    name,
-                    presence_only,
-                    allow_saturation,
-                ),
-            };
+            let (op, input, out, name, presence_only, allow_saturation, allow_unchecked_kset) =
+                match action {
+                    OpCommand::Union {
+                        input,
+                        out,
+                        name,
+                        presence_only,
+                        allow_saturation,
+                        allow_unchecked_kset,
+                    } => (
+                        SetOp::Union,
+                        input,
+                        out,
+                        name,
+                        presence_only,
+                        allow_saturation,
+                        allow_unchecked_kset,
+                    ),
+                    OpCommand::Intersect {
+                        input,
+                        out,
+                        name,
+                        presence_only,
+                        allow_unchecked_kset,
+                    } => (
+                        SetOp::Intersect,
+                        input,
+                        out,
+                        name,
+                        presence_only,
+                        false,
+                        allow_unchecked_kset,
+                    ),
+                    OpCommand::Diff {
+                        input,
+                        out,
+                        name,
+                        presence_only,
+                        allow_unchecked_kset,
+                    } => (
+                        SetOp::Diff,
+                        input,
+                        out,
+                        name,
+                        presence_only,
+                        false,
+                        allow_unchecked_kset,
+                    ),
+                    OpCommand::Symdiff {
+                        input,
+                        out,
+                        name,
+                        presence_only,
+                        allow_saturation,
+                        allow_unchecked_kset,
+                    } => (
+                        SetOp::SymDiff,
+                        input,
+                        out,
+                        name,
+                        presence_only,
+                        allow_saturation,
+                        allow_unchecked_kset,
+                    ),
+                };
             let cfg = SetOpConfig {
                 sample_name: name.unwrap_or_else(|| DEFAULT_SAMPLE_NAME.to_string()),
                 presence_only_out: presence_only,
                 allow_saturation,
+                allow_unchecked_kset,
             };
             let summary = run_set_op(op, &input, &out, &cfg)?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
@@ -995,6 +1103,7 @@ pub fn run_cli(args: KcountArgs) -> Result<()> {
             min_count,
             min_core_depth,
             min_core_breadth,
+            allow_unchecked_kset,
         } => {
             ensure!(!input.is_empty(), "matrix-export requires at least 1 input");
             ensure_reviewed(input.len(), REVIEWED_COLUMNS)?;
@@ -1024,6 +1133,7 @@ pub fn run_cli(args: KcountArgs) -> Result<()> {
                     min_core_depth,
                     min_core_breadth,
                 },
+                allow_unchecked_kset,
             };
             let manifest = export_matrix(&input, &out_dir, &cfg)?;
             println!("{}", serde_json::to_string_pretty(&manifest)?);
@@ -2716,5 +2826,97 @@ mod tests {
         assert_eq!(reader.max_count_observed, u32::MAX);
         assert!(reader.saturated_counts > 0);
         assert_eq!(reader.saturated_counts, reader.n_kmers);
+    }
+
+    #[test]
+    fn ensure_no_control_chars_rejects_ascii_and_c1_controls_and_accepts_printable() {
+        // Synthetic / made-up inputs only.
+        for b in 0u8..=0x7f {
+            let s = format!("pre{}post", b as char);
+            let res = ensure_no_control_chars("sample name", &s);
+            if b < 0x20 || b == 0x7f {
+                let err = res.unwrap_err();
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains("control characters"),
+                    "ASCII control byte 0x{b:02x} unexpected error: {msg}"
+                );
+            } else {
+                res.unwrap_or_else(|e| {
+                    panic!("printable ASCII byte 0x{b:02x} rejected unexpectedly: {e:#}")
+                });
+            }
+        }
+        for cp in 0x80u32..=0x9f {
+            let c = char::from_u32(cp).unwrap();
+            let s = format!("pre{c}post");
+            let err = ensure_no_control_chars("fold_id", &s).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("control characters"),
+                "C1 control U+{cp:04X} unexpected error: {err:#}"
+            );
+        }
+        for clean in ["sample", "s_1-2.3", "sample alpha~", "fold_é", "locus_α"] {
+            ensure_no_control_chars("label", clean).unwrap();
+        }
+    }
+
+    #[test]
+    fn ensure_no_control_chars_rejects_all_65_controls_at_start_middle_and_end() {
+        // Synthetic / made-up inputs only.
+        let all_65 = all_65_control_chars();
+        assert_eq!(all_65.len(), 65);
+        assert!(all_65.iter().all(|c| c.is_control()));
+
+        let mut cases_checked = 0usize;
+        for &c in &all_65 {
+            for (pos, val) in [
+                ("start", format!("{c}clean")),
+                ("middle", format!("cl{c}ean")),
+                ("end", format!("clean{c}")),
+            ] {
+                let err = ensure_no_control_chars("sample name", &val).unwrap_err();
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains("control characters"),
+                    "control U+{:04X} at {pos} unexpected error: {msg}",
+                    c as u32
+                );
+                cases_checked += 1;
+            }
+            let single_err = ensure_no_control_chars("sample name", &c.to_string()).unwrap_err();
+            assert!(
+                format!("{single_err:#}").contains("control characters"),
+                "single control U+{:04X} unexpected error: {single_err:#}",
+                c as u32
+            );
+        }
+        assert_eq!(cases_checked, 195);
+
+        // Clean printable ASCII (0x20..=0x7e) at start, middle, and end still pass,
+        // including leading and trailing ASCII space (0x20), plus non-control UTF-8.
+        for b in 0x20u8..=0x7eu8 {
+            let c = char::from(b);
+            assert!(!c.is_control());
+            for val in [
+                format!("{c}clean"),
+                format!("cl{c}ean"),
+                format!("clean{c}"),
+            ] {
+                ensure_no_control_chars("label", &val).unwrap_or_else(|e| {
+                    panic!("printable ASCII 0x{b:02x} in {val:?} rejected unexpectedly: {e:#}")
+                });
+            }
+        }
+        for clean in [
+            " clean",
+            "clean ",
+            "fold_é",
+            "locus_α",
+            "\u{00a0}clean",
+            "clean\u{00a0}",
+        ] {
+            ensure_no_control_chars("label", clean).unwrap();
+        }
     }
 }

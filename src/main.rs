@@ -807,8 +807,9 @@ enum Command {
     /// inspect, convert (`convert-v1`), combine (`op`), export
     /// (`matrix-export`), build core panels (`build-core-panel`), and extract
     /// dosage (`dosage`) on verified k-mer tables (`.grk`, `.ktab`,
-    /// `.prof.bin`, `.spss`) and legacy `.kset` v1 inputs (`.kset` v1 carries
-    /// no digest and passes unchecked in `op` and `matrix-export`).
+    /// `.prof.bin`, `.spss`) and legacy `.kset` v1 inputs (`archive`, `op`,
+    /// and `matrix-export` refuse unchecked `.kset` v1 without
+    /// `--allow-unchecked-kset`).
     Kcount(grm::kcount::KcountArgs),
 }
 
