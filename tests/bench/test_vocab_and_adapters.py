@@ -1,0 +1,565 @@
+"""Unit tests for src/drugs.rs vocabulary parsing, adapter registries, and protocol guards.
+
+This module reads only the repository's committed tables (src/drugs.rs,
+scripts/c3-inputs/lists.tsv, and scripts/bench/adapters/) plus synthetic
+mutated copies created in temporary directories outside the repository; it
+reads no real genome, isolate, or phenotype record.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from scripts.bench.protocol import (
+    ADAPTERS_DIR,
+    ALL_ADAPTER_REGISTRIES,
+    ALL_TOOLS,
+    BenchError,
+    COMPARISON_END_TO_END,
+    COMPARISON_FIXED_LEARNER,
+    EXTERNAL_COHORT_FORMAT,
+    FOLD_FILE_FORMAT,
+    MODE_PRETRAINED,
+    MODE_TRAINABLE,
+    NO_EXECUTOR_TOOLS,
+    PRETRAINED_TOOLS,
+    TIER_PROXY_CLASS,
+    TIER_SUPPORTED_PRIMARY,
+    TIER_SUPPORTED_UNGRADED,
+    TIER_UNSUPPORTED,
+    TRAINABLE_TOOLS,
+    load_adapter,
+    load_all_adapters,
+    load_fold_file,
+    load_m_datasets,
+    load_rev14_m_registry,
+    normalize_dataset_name,
+    parse_iso_date,
+    resolve_dataset_in_m,
+    validate_external_cohort,
+    validate_genome_call_record,
+)
+from scripts.bench.vocab import DRUGS_RS, REPO_ROOT, _extract_slice, dataset_id, drug_slug, load_vocabulary
+from tests.bench.common import synthetic_genome_ids
+
+
+class VocabularyTests(unittest.TestCase):
+    def test_parses_src_drugs_rs_vocabulary_and_inhibitors(self):
+        v = load_vocabulary(DRUGS_RS)
+        self.assertGreaterEqual(len(v.drugs), 130)
+        self.assertIn("meropenem", v.drugs)
+        self.assertIn("rifampin", v.drugs)
+        self.assertIn("para-aminosalicylic acid", v.drugs)
+        self.assertIn("clavulanate", v.inhibitors)
+        self.assertIn("avibactam", v.inhibitors)
+        self.assertEqual(v.overrides["rifampicin"], "rifampin")
+
+    def test_v01_empty_drug_list_refused(self):
+        # Kills planted fault V01 (vocab.py:37 empty slice accepted)
+        empty_rs = 'const GRM_VOCABULARY: &[&str] = &[];\n'
+        with self.assertRaisesRegex(ValueError, "parsed empty"):
+            _extract_slice(empty_rs, "GRM_VOCABULARY")
+
+    def test_canonical_rules_match_src_drugs_rs(self):
+        v = load_vocabulary(DRUGS_RS)
+        for good in (
+            "meropenem",
+            "amoxicillin/clavulanate",
+            "ceftazidime/avibactam",
+            "sulfamethoxazole/trimethoprim",
+            "dalfopristin/quinupristin",
+            "para-aminosalicylic acid",
+            "cefpodoxime/ceftriaxone",
+        ):
+            self.assertTrue(v.is_canonical(good), good)
+
+        for bad in (
+            "rifampicin",
+            "trimethoprim/sulfamethoxazole",
+            "clavulanate/amoxicillin",
+            "quinupristin/dalfopristin",
+            "Meropenem",
+            "meropenem/meropenem",
+            "clavulanate",
+            "not_a_drug",
+            "",
+        ):
+            self.assertFalse(v.is_canonical(bad), bad)
+
+        self.assertEqual(v.canonicalize("Rifampicin"), "rifampin")
+        self.assertEqual(v.canonicalize("trimethoprim/sulfamethoxazole"), "sulfamethoxazole/trimethoprim")
+        self.assertEqual(v.canonicalize("amoxicillin/clavulanic acid"), "amoxicillin/clavulanate")
+        self.assertEqual(v.class_of("meropenem"), "carbapenem")
+        self.assertEqual(v.class_of("amoxicillin/clavulanate"), "penicillin + inhibitor")
+        self.assertEqual(v.class_of("ceftazidime/avibactam"), "cephalosporin + inhibitor")
+        self.assertEqual(v.class_of("sulfamethoxazole/trimethoprim"), "folate pathway combination")
+
+    def test_rev14_lists_match_canonical_vocab_and_m_datasets(self):
+        v = load_vocabulary(DRUGS_RS)
+        lists_tsv = REPO_ROOT / "scripts" / "c3-inputs" / "lists.tsv"
+        with lists_tsv.open(encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh, delimiter="\t"))
+        self.assertEqual(len(rows), 268)
+        for r in rows:
+            ab = r["antibiotic"]
+            self.assertTrue(v.is_canonical(ab), f"rev14 antibiotic not canonical: {ab}")
+            self.assertEqual(dataset_id(r["species_slug"], ab), r["dataset"])
+            self.assertEqual(r["dataset"].split("__", 1)[1], drug_slug(ab))
+        all_274, m_36 = load_rev14_m_registry()
+        self.assertEqual(len(all_274), 274)
+        self.assertEqual(len(m_36), 36)
+        m_sets = load_m_datasets()
+        self.assertEqual(m_sets, m_36)
+        l_m_sets = load_m_datasets(lists_tsv)
+        self.assertEqual(len(l_m_sets), 35)
+        self.assertTrue(l_m_sets < m_36)
+        # 36th held M dataset (outside lineage set L and outside the 238 non-M refit datasets)
+        self.assertEqual(m_36 - l_m_sets, frozenset({"staphylococcus_aureus__vancomycin"}))
+        self.assertIn("mycobacterium_tuberculosis__isoniazid", m_sets)
+
+        # Finding 13: resolve_dataset_in_m auto-resolves known rev14 datasets and stops on unknown when unset
+        self.assertIs(resolve_dataset_in_m("staphylococcus_aureus__vancomycin", None), True)
+        self.assertIs(resolve_dataset_in_m("mycobacterium_tuberculosis__isoniazid", None), True)
+        self.assertIs(resolve_dataset_in_m("mycobacterium_tuberculosis__rifampin", None), False)
+        self.assertIs(resolve_dataset_in_m("synthetic_sp__unknown_drug", True), True)
+        self.assertIs(resolve_dataset_in_m("synthetic_sp__unknown_drug", False), False)
+        with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
+            resolve_dataset_in_m("synthetic_sp__unknown_drug", None)
+
+    def test_resolve_dataset_in_m_refuses_conflicting_marks_all_274_and_non_bool(self):
+        """Pre-review fix: for all 274 committed datasets (36 held M + 238 non-M),
+        a stated in_m differing from the table raises ValueError; matching marks
+        pass; datasets outside the 274 accept explicit bool in_m and refuse None
+        or non-bool."""
+        all_274, m_36 = load_rev14_m_registry()
+        non_m_238 = all_274 - m_36
+        self.assertEqual(len(all_274), 274)
+        self.assertEqual(len(m_36), 36)
+        self.assertEqual(len(non_m_238), 238)
+
+        # All 36 held M datasets: None -> True, True -> True, False -> ValueError
+        for ds in sorted(m_36):
+            with self.subTest(held_m_dataset=ds):
+                self.assertIs(resolve_dataset_in_m(ds, None), True)
+                self.assertIs(resolve_dataset_in_m(ds, True), True)
+                with self.assertRaisesRegex(ValueError, "conflicting with caller in_m=False"):
+                    resolve_dataset_in_m(ds, False)
+
+        # All 238 committed non-M datasets: None -> False, False -> False, True -> ValueError
+        for ds in sorted(non_m_238):
+            with self.subTest(non_m_dataset=ds):
+                self.assertIs(resolve_dataset_in_m(ds, None), False)
+                self.assertIs(resolve_dataset_in_m(ds, False), False)
+                with self.assertRaisesRegex(ValueError, "conflicting with caller in_m=True"):
+                    resolve_dataset_in_m(ds, True)
+
+        # Outside-table datasets: explicit bool accepted, None refused
+        for ds_out in ("vibrio_cholerae__meropenem", "synthetic_sp__unknown_drug"):
+            self.assertNotIn(ds_out, all_274)
+            self.assertIs(resolve_dataset_in_m(ds_out, True), True)
+            self.assertIs(resolve_dataset_in_m(ds_out, False), False)
+            with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
+                resolve_dataset_in_m(ds_out, None)
+
+        # Non-bool explicit_in_m refused across held M, non-M, and outside-table datasets
+        for ds in (
+            "staphylococcus_aureus__vancomycin",
+            "escherichia_coli__tetracycline",
+            "vibrio_cholerae__meropenem",
+        ):
+            for bad_val in (0, 1, "true", "false", "", []):
+                with self.subTest(dataset=ds, bad_in_m=bad_val):
+                    with self.assertRaisesRegex(ValueError, "in_m must be bool or None"):
+                        resolve_dataset_in_m(ds, bad_val)  # type: ignore[arg-type]
+
+    def test_ruling169_resolve_dataset_in_m_near_miss_all_36_held_m_and_zero_collisions(self):
+        """Ruling 169 Item 4: any dataset name matching one of the 36 held M datasets
+        after trimming spaces, lowercasing, and folding underscore runs stops with
+        ValueError even when explicit_in_m is False, True, or None (108 core near-miss
+        cases across all 36 held M datasets plus expanded/mixed forms), and 0 of the
+        238 non-M datasets collide with the 36 held M datasets under normalization."""
+        all_274, m_36 = load_rev14_m_registry()
+        non_m_238 = all_274 - m_36
+        self.assertEqual(len(m_36), 36)
+        self.assertEqual(len(non_m_238), 238)
+
+        # Verify 0 collisions among the 36 held M datasets and 0 collisions against the 238 non-M datasets
+        m_norms = {normalize_dataset_name(ds): ds for ds in m_36}
+        self.assertEqual(len(m_norms), 36)
+        collisions = [ds for ds in non_m_238 if normalize_dataset_name(ds) in m_norms]
+        self.assertEqual(collisions, [])
+
+        # 3 primary near-miss forms on ALL 36 held M datasets = 108 cases (plus triple underscore & mixed case)
+        core_cases = 0
+        for ds in sorted(m_36):
+            forms = [
+                ("spaces", f" {ds} "),
+                ("upper", ds.upper()),
+                ("single_underscore", ds.replace("__", "_")),
+                ("mixed_case", ds.title()),
+                ("triple_underscore", ds.replace("__", "___")),
+                ("combined", f"  {ds.upper().replace('__', '___')}  "),
+            ]
+            for form_name, near_miss in forms:
+                self.assertNotEqual(near_miss, ds)
+                self.assertEqual(normalize_dataset_name(near_miss), normalize_dataset_name(ds))
+                if form_name in ("spaces", "upper", "single_underscore"):
+                    core_cases += 1
+                for explicit_in_m in (False, True, None):
+                    with self.subTest(dataset=ds, form=form_name, explicit_in_m=explicit_in_m):
+                        with self.assertRaisesRegex(ValueError, "near-miss of held M dataset"):
+                            resolve_dataset_in_m(near_miss, explicit_in_m)
+        self.assertEqual(core_cases, 108)
+
+        # Exact committed names and non-colliding outside-table names still work as specified
+        self.assertIs(resolve_dataset_in_m("staphylococcus_aureus__vancomycin", None), True)
+        self.assertIs(resolve_dataset_in_m("staphylococcus_aureus__vancomycin", True), True)
+        self.assertIs(resolve_dataset_in_m("vibrio_cholerae__meropenem", False), False)
+        self.assertIs(resolve_dataset_in_m("vibrio_cholerae__meropenem", True), True)
+
+    def test_ruling174_near_miss_whitespace_quad_underscore_and_non_held_kills_h01_h02_h04(self):
+        """Ruling 174 Findings 4, 5, and 20 (kills H01, H02, and H04):
+        - H01: tab and no-break space at each end of a near-miss held M dataset name stop with ValueError.
+        - H02: 4 underscores in a row in a near-miss held M dataset name stop with ValueError.
+        - H04: near-miss of a non-held dataset name goes on cleanly with its explicit bool in_m mark."""
+        all_274, m_36 = load_rev14_m_registry()
+        non_m_238 = all_274 - m_36
+        self.assertEqual(len(m_36), 36)
+        self.assertEqual(len(non_m_238), 238)
+
+        # Kills H01 and H02 across all 36 held M datasets
+        for ds in sorted(m_36):
+            near_misses = [
+                ("leading_tab", f"\t{ds}"),
+                ("trailing_tab", f"{ds}\t"),
+                ("leading_nbsp", f"\u00a0{ds}"),
+                ("trailing_nbsp", f"{ds}\u00a0"),
+                ("quad_underscore", ds.replace("__", "____")),
+            ]
+            for form_name, bad_ds in near_misses:
+                self.assertNotEqual(bad_ds, ds)
+                for explicit_in_m in (False, True, None):
+                    with self.subTest(held_m_dataset=ds, form=form_name, explicit_in_m=explicit_in_m):
+                        with self.assertRaisesRegex(ValueError, "near-miss of held M dataset"):
+                            resolve_dataset_in_m(bad_ds, explicit_in_m)
+
+        # Kills H04: near-miss of a non-held dataset goes on cleanly with explicit bool in_m (False and True)
+        for non_held in sorted(non_m_238):
+            for form_name, near_non_held in (
+                ("spaces", f" {non_held} "),
+                ("upper", non_held.upper()),
+            ):
+                self.assertNotIn(near_non_held, all_274)
+                with self.subTest(non_held_dataset=non_held, form=form_name):
+                    self.assertIs(resolve_dataset_in_m(near_non_held, False), False)
+                    self.assertIs(resolve_dataset_in_m(near_non_held, True), True)
+                    with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
+                        resolve_dataset_in_m(near_non_held, None)
+
+    def test_ruling165_p7_p8_p9_m_registry_cross_checks_and_custom_in_m_parsing(self):
+        """Kills P7 (F36 protocol.py:214), P8 (F37 protocol.py:223), and P9 (F38 protocol.py:238):
+        - P7: synthetic non-M dataset table naming an unknown extra dataset is refused,
+        - P8: synthetic lists.tsv with one M mark flipped to disagree is refused,
+        - P9: blank, '0', and non-'1' marks in a custom list do NOT count as M."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            rev14_p = tdir / "rev14.tsv"
+            not_m_ok = tdir / "not_m_ok.tsv"
+            lists_ok = tdir / "lists_ok.tsv"
+            rev14_p.write_text(
+                "dataset\nsp_a__drug_1\nsp_a__drug_2\nsp_b__drug_3\n",
+                encoding="utf-8",
+            )
+            not_m_ok.write_text(
+                "dataset\nsp_a__drug_1\nsp_b__drug_3\n",
+                encoding="utf-8",
+            )
+            lists_ok.write_text(
+                "dataset\tin_M\nsp_a__drug_1\t0\nsp_a__drug_2\t1\n",
+                encoding="utf-8",
+            )
+            # Baseline valid synthetic registry loads cleanly
+            all_ds, m_ds = load_rev14_m_registry(
+                rev14_tsv=rev14_p, refit_not_m_tsv=not_m_ok, c3_lists_tsv=lists_ok
+            )
+            self.assertEqual(all_ds, frozenset({"sp_a__drug_1", "sp_a__drug_2", "sp_b__drug_3"}))
+            self.assertEqual(m_ds, frozenset({"sp_a__drug_2"}))
+
+            # Kills P7 (F36): refit non-M table naming an unknown extra dataset is refused
+            not_m_extra = tdir / "not_m_extra.tsv"
+            not_m_extra.write_text(
+                "dataset\nsp_a__drug_1\nsp_b__drug_3\nsp_unknown__drug_extra\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(BenchError, "outside rev14 dataset list"):
+                load_rev14_m_registry(
+                    rev14_tsv=rev14_p, refit_not_m_tsv=not_m_extra, c3_lists_tsv=lists_ok
+                )
+
+            # Kills P8 (F37): lists.tsv with one M mark flipped (0->1 and 1->0) is refused
+            lists_flip_a = tdir / "lists_flip_a.tsv"
+            lists_flip_a.write_text(
+                "dataset\tin_M\nsp_a__drug_1\t1\nsp_a__drug_2\t1\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(BenchError, "M-mark mismatch"):
+                load_rev14_m_registry(
+                    rev14_tsv=rev14_p, refit_not_m_tsv=not_m_ok, c3_lists_tsv=lists_flip_a
+                )
+            lists_flip_b = tdir / "lists_flip_b.tsv"
+            lists_flip_b.write_text(
+                "dataset\tin_M\nsp_a__drug_1\t0\nsp_a__drug_2\t0\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(BenchError, "M-mark mismatch"):
+                load_rev14_m_registry(
+                    rev14_tsv=rev14_p, refit_not_m_tsv=not_m_ok, c3_lists_tsv=lists_flip_b
+                )
+
+            # Kills P9 (F38): blank, '0', and other non-'1' marks in custom list do NOT count as M
+            custom_lists = tdir / "custom_lists.tsv"
+            custom_lists.write_text(
+                "dataset\tin_M\n"
+                "ds_marked_one\t1\n"
+                "ds_marked_zero\t0\n"
+                "ds_marked_blank\t\n"
+                "ds_marked_two\t2\n"
+                "ds_marked_true\ttrue\n"
+                "ds_marked_yes\tyes\n"
+                "ds_marked_m\tM\n"
+                "ds_marked_padded\t 1 \n",
+                encoding="utf-8",
+            )
+            self.assertEqual(load_m_datasets(custom_lists), frozenset({"ds_marked_one"}))
+
+    def test_n03_parse_iso_date_rejects_compact_and_iso_week_formats(self):
+        """Kills planted fault N03: strict YYYY-MM-DD regex rejects compact and ISO week dates."""
+        parsed = parse_iso_date("sample_date", "2020-01-01")
+        self.assertEqual((parsed.year, parsed.month, parsed.day), (2020, 1, 1))
+        for bad in ("20200101", "2020-W01-1", "2020-W01-7", "2020-1-1"):
+            with self.subTest(bad_date=bad):
+                with self.assertRaisesRegex(BenchError, "YYYY-MM-DD"):
+                    parse_iso_date("sample_date", bad)
+
+
+class AdapterRegistryTests(unittest.TestCase):
+    def test_all_11_adapters_load_zero_made_up_db_digests_and_kover_no_executor(self):
+        adapters = load_all_adapters(ADAPTERS_DIR, include_no_executor=True)
+        self.assertEqual(set(adapters), set(ALL_ADAPTER_REGISTRIES))
+        self.assertEqual(len(adapters), 11)
+
+        # Finding 4: kover is NOT in active runnable ALL_TOOLS and is explicitly marked no executor
+        self.assertNotIn("kover", ALL_TOOLS)
+        self.assertEqual(NO_EXECUTOR_TOOLS, ("kover",))
+        self.assertEqual(len(ALL_TOOLS), 10)
+        self.assertIs(adapters["kover"].manifest.get("executor_available"), False)
+        # Finding 11: kover manifest explicitly calls its fit planned (no code calls it)
+        self.assertTrue(adapters["kover"].manifest["genotype_to_drug_rule"].lower().startswith("planned"))
+
+        # Finding 13: 0 of 11 manifests carry a made-up DB digest
+        for tool, spec in adapters.items():
+            db_pin = spec.manifest["database_pin"]
+            if db_pin is not None:
+                self.assertIn("sha256", db_pin, tool)
+                self.assertIsNone(db_pin["sha256"], f"{tool} must not carry a made-up database sha256")
+
+        for tool in PRETRAINED_TOOLS:
+            spec = adapters[tool]
+            self.assertEqual(spec.mode, MODE_PRETRAINED)
+            self.assertEqual(spec.comparison_kind, COMPARISON_END_TO_END)
+            self.assertIsNotNone(spec.manifest["database_pin"])
+            self.assertEqual(len(spec.species_support), 274, tool)
+
+        for tool in TRAINABLE_TOOLS:
+            spec = adapters[tool]
+            self.assertEqual(spec.mode, MODE_TRAINABLE)
+            self.assertEqual(spec.comparison_kind, COMPARISON_FIXED_LEARNER)
+            self.assertEqual(len(spec.species_support), 274, tool)
+
+        self.assertEqual(adapters["kover"].mode, MODE_TRAINABLE)
+        self.assertEqual(adapters["kover"].comparison_kind, COMPARISON_END_TO_END)
+        self.assertEqual(len(adapters["kover"].species_support), 274)
+
+    def test_tbprofiler_matches_committed_rev14_tier_structure(self):
+        spec = load_adapter("tbprofiler")
+        self.assertEqual(spec.bootstrap_cluster_unit, "lineage")
+        mtb = {ab: e for (sp, ab), e in spec.species_support.items() if sp == "mycobacterium_tuberculosis"}
+        self.assertEqual(len(mtb), 22)
+        prim = sorted(ab for ab, e in mtb.items() if e.support_tier == TIER_SUPPORTED_PRIMARY)
+        ungr = sorted(ab for ab, e in mtb.items() if e.support_tier == TIER_SUPPORTED_UNGRADED)
+        prox = sorted(ab for ab, e in mtb.items() if e.support_tier == TIER_PROXY_CLASS)
+        unsup = sorted(ab for ab, e in mtb.items() if e.support_tier == TIER_UNSUPPORTED)
+        self.assertEqual(len(prim), 14)
+        self.assertEqual(ungr, ["cycloserine", "para-aminosalicylic acid"])
+        self.assertEqual(prox, ["ciprofloxacin", "ofloxacin", "prothionamide", "rifabutin"])
+        self.assertEqual(unsup, ["amoxicillin", "nicotinamide"])
+        non_mtb = [e for (sp, _), e in spec.species_support.items() if sp != "mycobacterium_tuberculosis"]
+        self.assertEqual(len(non_mtb), 252)
+        self.assertTrue(all(e.support_tier == TIER_UNSUPPORTED and e.unsupported_reason == "species_not_mtb" for e in non_mtb))
+
+    def test_amrfinderplus_matches_253_published_rule_endpoints(self):
+        spec = load_adapter("amrfinderplus")
+        self.assertEqual(spec.bootstrap_cluster_unit, "species")
+        prim = [e for e in spec.species_support.values() if e.support_tier == TIER_SUPPORTED_PRIMARY]
+        prox = [e for e in spec.species_support.values() if e.support_tier == TIER_PROXY_CLASS]
+        unsup = [e for e in spec.species_support.values() if e.support_tier == TIER_UNSUPPORTED]
+        self.assertEqual(len(prim), 241)
+        self.assertEqual(len(prox), 12)
+        self.assertEqual(len(unsup), 21)
+
+    def test_mykrobe_declares_explicit_intermediate_handling_and_lineage_bootstrap(self):
+        spec = load_adapter("mykrobe")
+        self.assertEqual(spec.bootstrap_cluster_unit, "lineage")
+        self.assertTrue(spec.manifest["i_handling"]["tool_emits_intermediate"])
+        self.assertEqual(spec.manifest["i_handling"]["policy"], "separate_count_never_map_to_s")
+        salm = [e for (sp, _), e in spec.species_support.items() if sp == "salmonella_enterica"]
+        self.assertTrue(all(e.support_tier == TIER_UNSUPPORTED and e.unsupported_reason == "mykrobe_panel_typhi_only" for e in salm))
+
+    def test_unknown_species_drug_pair_defaults_to_unsupported_never_susceptible(self):
+        spec = load_adapter("kleborate")
+        entry = spec.support_for("vibrio_cholerae", "meropenem")
+        self.assertEqual(entry.support_tier, TIER_UNSUPPORTED)
+        self.assertEqual(entry.unsupported_reason, "not_in_precommitted_support_registry")
+
+    def test_corrupted_adapter_registries_and_p03_p04_fault_kills(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "adapters"
+            shutil.copytree(ADAPTERS_DIR / "tbprofiler", root / "tbprofiler")
+
+            # 1. Invalid canonical drug in drug_map.tsv
+            dm_path = root / "tbprofiler" / "drug_map.tsv"
+            orig_dm = dm_path.read_text(encoding="utf-8")
+            dm_path.write_text(orig_dm + "fake_drug\trifampicin\texact\tbad spelling\n", encoding="utf-8")
+            with self.assertRaises(BenchError):
+                load_adapter("tbprofiler", adapters_dir=root)
+            dm_path.write_text(orig_dm, encoding="utf-8")
+
+            # 2. Missing unsupported_reason on unsupported row
+            sp_path = root / "tbprofiler" / "species_support.tsv"
+            orig_sp = sp_path.read_text(encoding="utf-8")
+            sp_path.write_text(orig_sp.replace("drug_not_in_tbdb", "-"), encoding="utf-8")
+            with self.assertRaises(BenchError):
+                load_adapter("tbprofiler", adapters_dir=root)
+            sp_path.write_text(orig_sp, encoding="utf-8")
+
+            # 3. Kills P03: unsupported row naming a tool drug instead of '-'
+            p03_sp = orig_sp.replace(
+                "mycobacterium_tuberculosis\tamoxicillin\tunsupported\t-\tdrug_not_in_tbdb",
+                "mycobacterium_tuberculosis\tamoxicillin\tunsupported\trifampicin\tdrug_not_in_tbdb",
+            )
+            self.assertNotEqual(p03_sp, orig_sp)
+            sp_path.write_text(p03_sp, encoding="utf-8")
+            with self.assertRaisesRegex(BenchError, "tool_drugs='-'"):
+                load_adapter("tbprofiler", adapters_dir=root)
+            sp_path.write_text(orig_sp, encoding="utf-8")
+
+            # 4. Kills P04: repeated (species_slug, canonical_drug) row in species_support.tsv
+            dup_line = orig_sp.splitlines()[1] + "\n"
+            sp_path.write_text(orig_sp + dup_line, encoding="utf-8")
+            with self.assertRaisesRegex(BenchError, "duplicate"):
+                load_adapter("tbprofiler", adapters_dir=root)
+            sp_path.write_text(orig_sp, encoding="utf-8")
+
+            # 5. Bad i_handling policy in manifest.json
+            m_path = root / "tbprofiler" / "manifest.json"
+            orig_m = m_path.read_text(encoding="utf-8")
+            m_doc = json.loads(orig_m)
+            m_doc["i_handling"]["policy"] = "map_i_to_s"
+            m_path.write_text(json.dumps(m_doc), encoding="utf-8")
+            with self.assertRaises(BenchError):
+                load_adapter("tbprofiler", adapters_dir=root)
+
+            # 6. Invalid calendar date in manifest software_pin.release_date
+            m_doc = json.loads(orig_m)
+            m_doc["software_pin"]["release_date"] = "2019-99-99"
+            m_path.write_text(json.dumps(m_doc), encoding="utf-8")
+            with self.assertRaisesRegex(BenchError, "real calendar date"):
+                load_adapter("tbprofiler", adapters_dir=root)
+
+    def test_protocol_p05_p06_p07_p08_p10_fault_kills(self):
+        gids = synthetic_genome_ids(6, seed=71)
+
+        # Kills P05: arbitrary call word rejected
+        with self.assertRaisesRegex(BenchError, "invalid call"):
+            validate_genome_call_record({
+                "genome_id": gids[0],
+                "species_slug": "escherichia_coli",
+                "reading": "tool_default",
+                "tool_drug": "CARBAPENEM",
+                "call": "maybe_resistant",
+            })
+
+        # Kills P06: scores outside [0, 1] rejected (above 1, below 0, NaN, inf)
+        for bad_score in (1.01, -0.01, float("nan"), float("inf"), float("-inf"), True):
+            with self.subTest(bad_score=bad_score):
+                with self.assertRaisesRegex(BenchError, "score"):
+                    validate_genome_call_record({
+                        "genome_id": gids[0],
+                        "species_slug": "escherichia_coli",
+                        "reading": "tool_default",
+                        "tool_drug": "CARBAPENEM",
+                        "call": "R",
+                        "score": bad_score,
+                    })
+
+        # Unsupported call requires non-empty reason
+        with self.assertRaisesRegex(BenchError, "non-empty reason"):
+            validate_genome_call_record({
+                "genome_id": gids[0],
+                "species_slug": "escherichia_coli",
+                "reading": "tool_default",
+                "tool_drug": "CARBAPENEM",
+                "call": "unsupported",
+            })
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # Kills P07: genome listed twice in a fold file
+            dup_ff = tdir / "dup.json"
+            dup_ff.write_text(json.dumps({
+                "format": FOLD_FILE_FORMAT,
+                "dataset": "escherichia_coli__ciprofloxacin",
+                "scheme": "study-whole",
+                "test": [[gids[0], gids[1]]],
+                "train": [gids[1], gids[2], gids[3], gids[4]],
+                "unused": [gids[5]],
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(BenchError, "twice"):
+                load_fold_file(dup_ff, expected_dataset="escherichia_coli__ciprofloxacin", sample_ids=gids)
+
+            # Kills P08: fold file leaves samples out
+            omit_ff = tdir / "omit.json"
+            omit_ff.write_text(json.dumps({
+                "format": FOLD_FILE_FORMAT,
+                "dataset": "escherichia_coli__ciprofloxacin",
+                "scheme": "study-whole",
+                "test": [[gids[0], gids[1]]],
+                "train": [gids[2], gids[3]],
+                "unused": [gids[4]],
+            }), encoding="utf-8")
+            with self.assertRaisesRegex(BenchError, "leaves out"):
+                load_fold_file(omit_ff, expected_dataset="escherichia_coli__ciprofloxacin", sample_ids=gids)
+
+        # Kills P10: non-deduplicated external cohort rejected
+        ext_cohort = {
+            "format": EXTERNAL_COHORT_FORMAT,
+            "cohort_name": "synth_ext",
+            "dataset": "escherichia_coli__ciprofloxacin",
+            "species_slug": "escherichia_coli",
+            "antibiotic": "ciprofloxacin",
+            "selection_role": "evaluation_only",
+            "deduplicated": False,
+            "samples": gids[:4],
+            "resistant": [True, False, True, False],
+        }
+        with self.assertRaisesRegex(BenchError, "deduplicated=true"):
+            validate_external_cohort(ext_cohort, allow_selection=False)
+
+
+if __name__ == "__main__":
+    unittest.main()
