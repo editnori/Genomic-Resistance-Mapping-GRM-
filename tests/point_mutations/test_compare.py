@@ -12,10 +12,12 @@ import hashlib
 import io
 import json
 import math
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -309,6 +311,16 @@ class L2LogisticSolverAndScreeningTests(unittest.TestCase):
                     del missing_f["arms"][0]["folds"][0][fold_key]
                     with self.assertRaisesRegex(CMP.Refuse, "fold keys mismatch"):
                         CMP.validate_report(missing_f, forbidden_ids=export.samples)
+
+    def test_predict_l2_logistic_underflow_returns_half_without_warning(self):
+        X_tiny = np.array([[1e-200, 1e-200]], dtype=np.float64)
+        coef_tiny = np.array([1e-200, 1e-200], dtype=np.float64)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            probs = CMP.predict_l2_logistic(X_tiny, coef_tiny, 0.0)
+        self.assertEqual(probs.shape, (1,))
+        self.assertEqual(probs.dtype, np.float64)
+        self.assertEqual(probs.tolist(), [0.5])
 
 
 class CompareEndToEndTests(unittest.TestCase):
@@ -2015,6 +2027,67 @@ class CompareEndToEndTests(unittest.TestCase):
                         self.assertIn("float64 range", done.stderr)
                         self.assertEqual(len(done.stderr.strip().splitlines()), 1)
                         self.assertFalse(out_path.exists())
+
+    @unittest.skipIf(np.finfo(np.longdouble).nmant != 63, "requires 80-bit extended longdouble")
+    def test_cli_refuses_longdouble_pseudo_nan_with_missing_values_message_under_w_error(self):
+        raw = struct.pack("<QH", 0x4000000000000000, 0x7FFF) + bytes(6)
+        self.assertEqual(len(raw), np.dtype(np.longdouble).itemsize)
+        pseudo_nan = np.frombuffer(raw, dtype=np.longdouble)[0]
+
+        script = SCRIPTS_DIR / "compare.py"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            arr_ld = np.asarray(fx["foundation_doc"]["values"], dtype=np.longdouble)
+            arr_ld[0, 0] = pseudo_nan
+            npy_path = td_path / "cli_ld_pseudo_nan.npy"
+            np.save(npy_path, arr_ld)
+
+            doc = copy.deepcopy(fx["foundation_doc"])
+            del doc["values"]
+            doc["values_npy"] = npy_path.name
+            doc["values_sha256"] = hashlib.sha256(npy_path.read_bytes()).hexdigest()
+            m_path = td_path / "found_ld_pseudo_nan.json"
+            m_path.write_text(json.dumps(doc), encoding="utf-8")
+
+            for flag_label, py_flags in (
+                ("site_safe", ["-s", "-P", "-B", "-W", "error"]),
+                ("isolated", ["-I", "-B", "-W", "error"]),
+            ):
+                with self.subTest(flags=flag_label):
+                    out_path = td_path / f"out_ld_pseudo_nan_{flag_label}.json"
+                    done = subprocess.run(
+                        [
+                            sys.executable,
+                            *py_flags,
+                            str(script),
+                            "run",
+                            "--export",
+                            str(fx["export_dir"]),
+                            "--scheme",
+                            "lineage",
+                            "--seed",
+                            "42",
+                            "--foundation",
+                            str(m_path),
+                            "--out",
+                            str(out_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(done.returncode, 1, f"{flag_label}: stderr={done.stderr!r}")
+                    self.assertEqual(done.stdout, "")
+                    self.assertNotIn("Traceback", done.stderr)
+                    self.assertNotIn("RuntimeWarning", done.stderr)
+                    self.assertTrue(done.stderr.startswith("compare.py: refused: "))
+                    self.assertIn(
+                        "foundation manifest contains missing/NaN values with impute_missing=False",
+                        done.stderr,
+                    )
+                    self.assertEqual(len(done.stderr.strip().splitlines()), 1)
+                    self.assertFalse(out_path.exists())
 
     def test_inner_grid_six_of_seven_failed_keeps_all_failed_flag_zero(self):
         with tempfile.TemporaryDirectory() as td:

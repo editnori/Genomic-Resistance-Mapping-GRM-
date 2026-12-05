@@ -430,11 +430,13 @@ class DocsAndHygieneTests(unittest.TestCase):
             "pathlib",
             "random",
             "re",
+            "struct",
             "subprocess",
             "sys",
             "tempfile",
             "typing",
             "unittest",
+            "warnings",
             "tests",
         }
         paths = sorted(SCRIPTS_DIR.glob("*.py")) + sorted(pathlib.Path(ROOT / SUITE).glob("*.py"))
@@ -448,7 +450,17 @@ class DocsAndHygieneTests(unittest.TestCase):
                 self.assertIsNone(re.search(r"[\"'](/(home|Users|mnt|tmp|root|opt|srv)/|[A-Za-z]:\\)", source))
                 if path.parent.name == "point_mutations":
                     self.assertNotIn("skip" + "Test", source)
-                    self.assertNotIn("unittest." + "skip", source)
+                    skip_lines = [line.strip() for line in source.splitlines() if ("unittest." + "skip") in line]
+                    expected_skips = (
+                        [
+                            "@"
+                            + "unittest."
+                            + 'skipIf(np.finfo(np.longdouble).nmant != 63, "requires 80-bit extended longdouble")',
+                        ]
+                        if path.name == "test_compare.py"
+                        else []
+                    )
+                    self.assertEqual(skip_lines, expected_skips)
 
     def test_rule5_shape_guard_across_track_b_and_shared_files(self):
         paths = (
