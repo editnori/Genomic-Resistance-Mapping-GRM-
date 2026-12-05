@@ -3500,3 +3500,94 @@ fn cli_concurrent_same_output_leaves_verified_table_and_zero_staging_files() {
     );
     run_pair_stress("race_grk", "shared.grk", true, 12, &ref_grk_a, &ref_grk_b);
 }
+
+#[test]
+fn cli_sketch_size_above_100000_retains_every_entry() {
+    // Deterministic synthetic DNA only; kills S03 (clamping sketch_size at 100,000).
+    const SKETCH_SIZE: usize = 105_000;
+    const SEQ_LEN: usize = 140_000;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = 0x2026_1205_a1b2_c3d4u64;
+    let mut seq = String::with_capacity(SEQ_LEN);
+    for _ in 0..SEQ_LEN {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let base = b"ACGT"[(state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 62) as usize];
+        seq.push(base as char);
+    }
+
+    let fa_path = dir.path().join("syn_sketch_large.fa");
+    fs::write(&fa_path, format!(">s1\n{seq}\n")).unwrap();
+    let out_ktab = dir.path().join("syn_sketch_large.ktab");
+    let out_meta = dir.path().join("syn_sketch_large.meta.json");
+
+    let run = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            fa_path.to_str().unwrap(),
+            "--k",
+            "31",
+            "--sketch-size",
+            &SKETCH_SIZE.to_string(),
+            "--out",
+            out_ktab.to_str().unwrap(),
+            "--meta-out",
+            out_meta.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "kcount count with --sketch-size {SKETCH_SIZE} failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let summary: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    let distinct_retained = summary["distinct_retained"].as_u64().unwrap();
+    assert!(
+        distinct_retained > SKETCH_SIZE as u64,
+        "synthetic input must produce strictly more distinct 31-mers than {SKETCH_SIZE}, got {distinct_retained}"
+    );
+    let sketch = summary["sketch_hex"].as_array().unwrap();
+    assert_eq!(
+        sketch.len(),
+        SKETCH_SIZE,
+        "sketch must hold every requested entry above 100,000"
+    );
+    for pair in sketch.windows(2) {
+        let a = pair[0].as_str().unwrap();
+        let b = pair[1].as_str().unwrap();
+        assert_eq!(a.len(), 16);
+        assert!(a < b, "sketch entries must be strictly sorted: {a} >= {b}");
+    }
+    assert_eq!(sketch.last().unwrap().as_str().unwrap().len(), 16);
+
+    let meta: serde_json::Value = serde_json::from_slice(&fs::read(&out_meta).unwrap()).unwrap();
+    assert_eq!(meta["sketch_hex"], summary["sketch_hex"]);
+
+    let insp = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            out_ktab.to_str().unwrap(),
+            "--verify",
+            "--sketch",
+            &SKETCH_SIZE.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        insp.status.success(),
+        "kcount inspect --verify failed: {}",
+        String::from_utf8_lossy(&insp.stderr)
+    );
+    let ij: serde_json::Value = serde_json::from_slice(&insp.stdout).unwrap();
+    assert_eq!(ij["verified"], true);
+    assert_eq!(ij["n_kmers"].as_u64().unwrap(), distinct_retained);
+    assert_eq!(ij["sketch_hex"], summary["sketch_hex"]);
+}

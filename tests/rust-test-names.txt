@@ -441,7 +441,10 @@ src/lib.rs kcount::superkmer::tests::stage3_external_run_sort_and_multipass_merg
 src/lib.rs kcount::superkmer::tests::stage3_sort_workers_and_bounded_pool_never_oversubscribe
 src/lib.rs kcount::superkmer::tests::stage3_streaming_encoder_edge_cases_kill_a14_a16_a22_a23
 src/lib.rs kcount::superkmer::tests::stage3_watermarks_bound_entries_and_stream_chunks
+src/lib.rs kcount::superkmer::tests::stale_spill_cleanup_keeps_near_name_suffix_and_uppercase_files
+src/lib.rs kcount::superkmer::tests::stale_spill_cleanup_pass1_keeps_all_six_files_with_nonempty_fifo_or_hardlink
 src/lib.rs kcount::superkmer::tests::stale_spill_cleanup_protects_all_five_output_flags_individually
+src/lib.rs kcount::superkmer::tests::stale_spill_cleanup_second_pass_refuses_fifo_swapped_in_between_passes
 src/lib.rs kcount::superkmer::tests::stale_spill_cleanup_second_pass_refuses_swapped_inode_nonempty_or_hardlinked
 src/lib.rs kcount::superkmer::tests::stale_spill_cleanup_skips_all_dirs_when_input_cannot_be_stated
 src/lib.rs kcount::superkmer::tests::stale_spill_cleanup_skips_other_uid_dirs
@@ -1066,6 +1069,7 @@ tests/kcount_count.rs cli_help_lists_kcount_and_count_subcommands
 tests/kcount_count.rs cli_json_writers_create_missing_parent_directories
 tests/kcount_count.rs cli_profile_labels_continue_across_multiple_input_files
 tests/kcount_count.rs cli_rejects_fastq_longer_quality_line_and_bad_separator
+tests/kcount_count.rs cli_sketch_size_above_100000_retains_every_entry
 tests/kcount_count.rs cli_sketch_size_allows_zero_and_above_100000
 tests/kcount_count.rs cli_stage3_bounded_external_spill_matches_in_memory_and_threads
 tests/kcount_count.rs cli_stale_spill_cleanup_preserves_unsafe_dirs_and_cleans_valid_dead_dirs

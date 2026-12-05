@@ -2579,7 +2579,7 @@ fn create_unique_rw_part(target: &Path) -> Result<(PathBuf, File)> {
 /// Captures the `(dev, ino)` identity of the freshly created regular staging
 /// file and removes only that file on drop unless disarmed after a successful
 /// atomic rename. On drop, re-checks `symlink_metadata` so a symlink or a file
-/// replaced concurrently at that path is never unlinked.
+/// replaced before the check is not unlinked.
 struct PartFileGuard {
     part: PathBuf,
     dev_ino: (u64, u64),
@@ -7766,6 +7766,345 @@ mod tests {
             )
             .unwrap();
             assert_eq!(res.sketch_hex.len() as u64, res.distinct_retained);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_spill_cleanup_keeps_near_name_suffix_and_uppercase_files() {
+        use std::os::unix::fs::MetadataExt;
+
+        // Synthetic / made-up files and mock procfs only; kills H04 (suffix match)
+        // and H05 (case-insensitive match) at `is_known_spill_file_name`.
+        for known in KNOWN_SPILL_FILE_NAMES {
+            assert!(is_known_spill_file_name(known), "missing exact {known}");
+            let suffixed = format!("keep_{known}");
+            assert!(
+                !is_known_spill_file_name(&suffixed),
+                "suffix near-name must be rejected: {suffixed}"
+            );
+            let upper = known.to_uppercase();
+            assert!(
+                !is_known_spill_file_name(&upper),
+                "upper-case near-name must be rejected: {upper}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let my_uid = fs::metadata("/proc/self").unwrap().uid();
+        let proc_root = dir.path().join("mock_proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        let spill_root = dir.path().join("spills");
+        fs::create_dir(&spill_root).unwrap();
+
+        let dead_pid = 999_888u32;
+        let control_name = format!("grm-kcount-{dead_pid}-0");
+        assert_eq!(parse_spill_dir_pid(&control_name), Some(dead_pid));
+        let control_dir = spill_root.join(&control_name);
+        fs::create_dir(&control_dir).unwrap();
+        for name in KNOWN_SPILL_FILE_NAMES {
+            fs::write(control_dir.join(name), b"").unwrap();
+        }
+
+        let mut kept_dirs: Vec<(PathBuf, Vec<String>)> = Vec::new();
+        let mut nonce = 1usize;
+        for known in KNOWN_SPILL_FILE_NAMES {
+            let suffixed = format!("keep_{known}");
+            let upper = known.to_uppercase();
+
+            // 1) Near-name file alone (suffix and upper-case).
+            let suffix_alone_name = format!("grm-kcount-{dead_pid}-{nonce}");
+            nonce += 1;
+            assert_eq!(parse_spill_dir_pid(&suffix_alone_name), Some(dead_pid));
+            let suffix_alone = spill_root.join(&suffix_alone_name);
+            fs::create_dir(&suffix_alone).unwrap();
+            fs::write(suffix_alone.join(&suffixed), b"").unwrap();
+            kept_dirs.push((suffix_alone, vec![suffixed.clone()]));
+
+            let upper_alone_name = format!("grm-kcount-{dead_pid}-{nonce}");
+            nonce += 1;
+            assert_eq!(parse_spill_dir_pid(&upper_alone_name), Some(dead_pid));
+            let upper_alone = spill_root.join(&upper_alone_name);
+            fs::create_dir(&upper_alone).unwrap();
+            fs::write(upper_alone.join(&upper), b"").unwrap();
+            kept_dirs.push((upper_alone, vec![upper.clone()]));
+
+            // 2) Near-name file alongside the other 5 empty known spill files.
+            let suffix_mixed_name = format!("grm-kcount-{dead_pid}-{nonce}");
+            nonce += 1;
+            assert_eq!(parse_spill_dir_pid(&suffix_mixed_name), Some(dead_pid));
+            let suffix_mixed = spill_root.join(&suffix_mixed_name);
+            fs::create_dir(&suffix_mixed).unwrap();
+            let mut suffix_names = Vec::with_capacity(KNOWN_SPILL_FILE_NAMES.len());
+            for other in KNOWN_SPILL_FILE_NAMES.iter().filter(|&&n| n != known) {
+                fs::write(suffix_mixed.join(other), b"").unwrap();
+                suffix_names.push((*other).to_string());
+            }
+            fs::write(suffix_mixed.join(&suffixed), b"").unwrap();
+            suffix_names.push(suffixed);
+            kept_dirs.push((suffix_mixed, suffix_names));
+
+            let upper_mixed_name = format!("grm-kcount-{dead_pid}-{nonce}");
+            nonce += 1;
+            assert_eq!(parse_spill_dir_pid(&upper_mixed_name), Some(dead_pid));
+            let upper_mixed = spill_root.join(&upper_mixed_name);
+            fs::create_dir(&upper_mixed).unwrap();
+            let mut upper_names = Vec::with_capacity(KNOWN_SPILL_FILE_NAMES.len());
+            for other in KNOWN_SPILL_FILE_NAMES.iter().filter(|&&n| n != known) {
+                fs::write(upper_mixed.join(other), b"").unwrap();
+                upper_names.push((*other).to_string());
+            }
+            fs::write(upper_mixed.join(&upper), b"").unwrap();
+            upper_names.push(upper);
+            kept_dirs.push((upper_mixed, upper_names));
+        }
+
+        let empty_prot = HashSet::new();
+        assert_eq!(
+            cleanup_stale_spill_dirs_in_proc(&spill_root, my_uid, &proc_root, &empty_prot),
+            1,
+            "only the valid control stale spill dir should be removed"
+        );
+        assert!(!control_dir.exists(), "control stale dir should be removed");
+        for (kept_dir, names) in &kept_dirs {
+            assert!(
+                kept_dir.is_dir(),
+                "near-name spill dir must stay: {}",
+                kept_dir.display()
+            );
+            for name in names {
+                assert!(
+                    kept_dir.join(name).is_file(),
+                    "file {name} in {} must stay",
+                    kept_dir.display()
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_spill_cleanup_pass1_keeps_all_six_files_with_nonempty_fifo_or_hardlink() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        // Synthetic / made-up files and mock procfs only; kills H06 (Pass 1 len),
+        // B07 (Pass 1 is_file), and B09 (Pass 1 nlink) regardless of read_dir order.
+        let dir = tempfile::tempdir().unwrap();
+        let my_uid = fs::metadata("/proc/self").unwrap().uid();
+        let proc_root = dir.path().join("mock_proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        let spill_root = dir.path().join("spills");
+        fs::create_dir(&spill_root).unwrap();
+
+        let dead_pid = 999_888u32;
+        let control_name = format!("grm-kcount-{dead_pid}-0");
+        assert_eq!(parse_spill_dir_pid(&control_name), Some(dead_pid));
+        let control_dir = spill_root.join(&control_name);
+        fs::create_dir(&control_dir).unwrap();
+        for name in KNOWN_SPILL_FILE_NAMES {
+            fs::write(control_dir.join(name), b"").unwrap();
+        }
+
+        let mut nonempty_dirs: Vec<(PathBuf, &str)> = Vec::new();
+        let mut fifo_dirs: Vec<(PathBuf, &str)> = Vec::new();
+        let mut hardlink_dirs: Vec<(PathBuf, &str, PathBuf)> = Vec::new();
+
+        let mut nonce = 1usize;
+        for (idx, &bad_name) in KNOWN_SPILL_FILE_NAMES.iter().enumerate() {
+            // (a) 1-byte regular file among 5 empty known spill files (kills H06).
+            let ne_name = format!("grm-kcount-{dead_pid}-{nonce}");
+            nonce += 1;
+            assert_eq!(parse_spill_dir_pid(&ne_name), Some(dead_pid));
+            let ne_dir = spill_root.join(&ne_name);
+            fs::create_dir(&ne_dir).unwrap();
+            for &other in KNOWN_SPILL_FILE_NAMES.iter().filter(|&&n| n != bad_name) {
+                fs::write(ne_dir.join(other), b"").unwrap();
+            }
+            fs::write(ne_dir.join(bad_name), b"x").unwrap();
+            nonempty_dirs.push((ne_dir, bad_name));
+
+            // (b) 0-byte FIFO among 5 empty known spill files (kills B07).
+            let fifo_name = format!("grm-kcount-{dead_pid}-{nonce}");
+            nonce += 1;
+            assert_eq!(parse_spill_dir_pid(&fifo_name), Some(dead_pid));
+            let fifo_dir = spill_root.join(&fifo_name);
+            fs::create_dir(&fifo_dir).unwrap();
+            for &other in KNOWN_SPILL_FILE_NAMES.iter().filter(|&&n| n != bad_name) {
+                fs::write(fifo_dir.join(other), b"").unwrap();
+            }
+            let fifo_path = fifo_dir.join(bad_name);
+            let status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mkfifo failed: {status}");
+            let fm = fs::symlink_metadata(&fifo_path).unwrap();
+            assert!(fm.file_type().is_fifo());
+            assert_eq!(fm.len(), 0);
+            assert_eq!(fm.nlink(), 1);
+            fifo_dirs.push((fifo_dir, bad_name));
+
+            // (c) 0-byte hard-linked regular file among 5 empty known spill files (kills B09).
+            let hl_name = format!("grm-kcount-{dead_pid}-{nonce}");
+            nonce += 1;
+            assert_eq!(parse_spill_dir_pid(&hl_name), Some(dead_pid));
+            let hl_dir = spill_root.join(&hl_name);
+            fs::create_dir(&hl_dir).unwrap();
+            for &other in KNOWN_SPILL_FILE_NAMES.iter().filter(|&&n| n != bad_name) {
+                fs::write(hl_dir.join(other), b"").unwrap();
+            }
+            let outside_hl = dir.path().join(format!("outside_hl_{idx}.tmp"));
+            fs::write(&outside_hl, b"").unwrap();
+            let hl_path = hl_dir.join(bad_name);
+            fs::hard_link(&outside_hl, &hl_path).unwrap();
+            let hm = fs::symlink_metadata(&hl_path).unwrap();
+            assert!(hm.file_type().is_file());
+            assert_eq!(hm.len(), 0);
+            assert_eq!(hm.nlink(), 2);
+            hardlink_dirs.push((hl_dir, bad_name, outside_hl));
+        }
+
+        let empty_prot = HashSet::new();
+        assert_eq!(
+            cleanup_stale_spill_dirs_in_proc(&spill_root, my_uid, &proc_root, &empty_prot),
+            1,
+            "only the valid control stale spill dir should be removed"
+        );
+        assert!(!control_dir.exists(), "control stale dir should be removed");
+
+        for (ne_dir, bad_name) in &nonempty_dirs {
+            assert!(ne_dir.is_dir(), "non-empty spill dir must stay");
+            for &name in &KNOWN_SPILL_FILE_NAMES {
+                let p = ne_dir.join(name);
+                assert!(
+                    p.is_file(),
+                    "file {name} in {} must stay after Pass 1 rejects 1-byte {bad_name}",
+                    ne_dir.display()
+                );
+                if name == *bad_name {
+                    assert_eq!(fs::read(&p).unwrap(), b"x");
+                } else {
+                    assert_eq!(fs::symlink_metadata(&p).unwrap().len(), 0);
+                }
+            }
+        }
+
+        for (fifo_dir, bad_name) in &fifo_dirs {
+            assert!(fifo_dir.is_dir(), "FIFO spill dir must stay");
+            for &name in &KNOWN_SPILL_FILE_NAMES {
+                let p = fifo_dir.join(name);
+                let m = fs::symlink_metadata(&p).unwrap_or_else(|e| {
+                    panic!(
+                        "entry {name} in {} vanished when FIFO {bad_name} was present: {e}",
+                        fifo_dir.display()
+                    )
+                });
+                if name == *bad_name {
+                    assert!(m.file_type().is_fifo());
+                } else {
+                    assert!(m.file_type().is_file());
+                    assert_eq!(m.len(), 0);
+                }
+            }
+        }
+
+        for (hl_dir, bad_name, outside_hl) in &hardlink_dirs {
+            assert!(hl_dir.is_dir(), "hard-linked spill dir must stay");
+            assert!(outside_hl.is_file(), "outside hardlink target must stay");
+            for &name in &KNOWN_SPILL_FILE_NAMES {
+                let p = hl_dir.join(name);
+                let m = fs::symlink_metadata(&p).unwrap_or_else(|e| {
+                    panic!(
+                        "file {name} in {} vanished when hardlink {bad_name} was present: {e}",
+                        hl_dir.display()
+                    )
+                });
+                assert!(m.file_type().is_file());
+                assert_eq!(m.len(), 0);
+                if name == *bad_name {
+                    assert_eq!(m.nlink(), 2);
+                } else {
+                    assert_eq!(m.nlink(), 1);
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_spill_cleanup_second_pass_refuses_fifo_swapped_in_between_passes() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        // Synthetic / made-up files only; kills H10 (Pass 2 `cm.file_type().is_file()`).
+        // Unlinking the 0-byte spill file and immediately running `mkfifo` at the
+        // same path reuses the freed inode on ext4 so `(dev, ino)`, `uid`,
+        // `nlink == 1`, and `len == 0` all still match Pass 1, leaving Pass 2's
+        // `cm.file_type().is_file()` check as the sole guard.
+        let dir = tempfile::tempdir().unwrap();
+        let my_uid = fs::metadata("/proc/self").unwrap().uid();
+        let empty_prot = HashSet::new();
+
+        for attempt in 0..16 {
+            let fifo_dir_name = format!("grm-kcount-999888-{attempt}");
+            assert_eq!(parse_spill_dir_pid(&fifo_dir_name), Some(999_888));
+            let fifo_dir = dir.path().join(&fifo_dir_name);
+            fs::create_dir(&fifo_dir).unwrap();
+            let fifo_child = fifo_dir.join("stage1.tmp");
+            fs::write(&fifo_child, b"").unwrap();
+            let old_id = {
+                let m = fs::symlink_metadata(&fifo_child).unwrap();
+                (m.dev(), m.ino())
+            };
+
+            let ran = Arc::new(AtomicBool::new(false));
+            let ran_hook = Arc::clone(&ran);
+            let same_ino = Arc::new(AtomicBool::new(false));
+            let same_ino_hook = Arc::clone(&same_ino);
+
+            let removed = {
+                let _hook = set_stale_spill_between_passes_hook(move |d| {
+                    let target = d.join("stage1.tmp");
+                    fs::remove_file(&target).unwrap();
+                    let status = std::process::Command::new("mkfifo")
+                        .arg(&target)
+                        .status()
+                        .unwrap();
+                    assert!(status.success(), "mkfifo failed: {status}");
+                    let m = fs::symlink_metadata(&target).unwrap();
+                    assert!(m.file_type().is_fifo());
+                    assert_eq!(m.len(), 0);
+                    assert_eq!(m.nlink(), 1);
+                    if (m.dev(), m.ino()) == old_id {
+                        same_ino_hook.store(true, Ordering::SeqCst);
+                    }
+                    ran_hook.store(true, Ordering::SeqCst);
+                });
+                remove_stale_spill_dir_safe(&fifo_dir, my_uid, &empty_prot)
+            };
+
+            assert!(
+                ran.load(Ordering::SeqCst),
+                "between-passes hook did not run"
+            );
+            assert!(
+                !removed,
+                "Pass 2 must refuse to remove a spill file replaced with a FIFO"
+            );
+            let after_meta =
+                fs::symlink_metadata(&fifo_child).expect("swapped-in FIFO must stay after cleanup");
+            assert!(
+                after_meta.file_type().is_fifo(),
+                "swapped-in entry must remain a FIFO"
+            );
+            assert!(
+                fifo_dir.is_dir(),
+                "spill directory holding swapped-in FIFO must stay"
+            );
+            if same_ino.load(Ordering::SeqCst) {
+                break;
+            }
         }
     }
 }
