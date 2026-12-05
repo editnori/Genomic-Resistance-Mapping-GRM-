@@ -1183,9 +1183,12 @@ fn cli_sample_names_reject_control_characters() {
     for (label, bad_name) in [
         ("bel", "s\x07one"),
         ("esc", "s\x1bone"),
+        ("us", "s\x1fone"),
         ("del", "s\x7fone"),
         ("c1_nel", "s\u{0085}one"),
         ("tab", "s\tone"),
+        ("lf", "s\none"),
+        ("cr", "s\rone"),
     ] {
         let out_dir = dir.path().join(format!("ctrl_{label}"));
         let res = grm_bin()
@@ -1864,4 +1867,452 @@ fn cli_op_diff_presence_only_writes_grk_m03() {
         .collect();
     expected.sort_unstable();
     assert_eq!(decoded, expected);
+}
+
+#[test]
+fn cli_op_name_rejects_control_characters_and_accepts_clean_names() {
+    // Synthetic / made-up inputs only.
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let k1 = rep_kmer("ACGT", k);
+    let k2 = rep_kmer("TGCA", k);
+    let ta = dir.path().join("op_ctrl_a.ktab");
+    let tb = dir.path().join("op_ctrl_b.ktab");
+    build_ktab_u64(
+        &ta,
+        "sample",
+        k,
+        InputModality::Reads,
+        &[(k1.as_str(), 4), (k2.as_str(), 6)],
+    );
+    build_ktab_u64(&tb, "sample", k, InputModality::Reads, &[(k1.as_str(), 3)]);
+
+    let cli_bad_names = [
+        ("tab", "s\tone"),
+        ("lf", "s\none"),
+        ("cr", "s\rone"),
+        ("bel", "s\x07one"),
+        ("esc", "s\x1bone"),
+        ("us", "s\x1fone"),
+        ("del", "s\x7fone"),
+        ("c1_nel", "s\u{0085}one"),
+    ];
+
+    for subcmd in ["union", "intersect", "diff", "symdiff"] {
+        for (label, bad_name) in cli_bad_names {
+            let out = dir.path().join(format!("op_{subcmd}_{label}.ktab"));
+            let res = grm_bin()
+                .args([
+                    "kcount",
+                    "op",
+                    subcmd,
+                    "--input",
+                    ta.to_str().unwrap(),
+                    "--input",
+                    tb.to_str().unwrap(),
+                    "--out",
+                    out.to_str().unwrap(),
+                    "--name",
+                    bad_name,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "CLI op {subcmd} accepted control character ({label})"
+            );
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains("control characters"),
+                "CLI op {subcmd} ({label}) unexpected stderr: {stderr}"
+            );
+            assert!(!out.exists(), "CLI op {subcmd} ({label}) wrote output file");
+        }
+    }
+
+    // Also verify --presence-only (.grk) output refuses control characters.
+    let out_grk_bad = dir.path().join("op_grk_bad.grk");
+    let res_grk = grm_bin()
+        .args([
+            "kcount",
+            "op",
+            "union",
+            "--input",
+            ta.to_str().unwrap(),
+            "--input",
+            tb.to_str().unwrap(),
+            "--out",
+            out_grk_bad.to_str().unwrap(),
+            "--presence-only",
+            "--name",
+            "s\tone",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(res_grk.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&res_grk.stderr).contains("control characters"));
+    assert!(!out_grk_bad.exists());
+
+    // Interior NUL (\0) cannot cross OS argv, so verify the library entry point directly.
+    let out_nul = dir.path().join("op_nul.ktab");
+    let err_nul = run_set_op(
+        SetOp::Union,
+        &[ta.clone(), tb.clone()],
+        &out_nul,
+        &SetOpConfig {
+            sample_name: "s\0one".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(format!("{err_nul:#}").contains("control characters"));
+    assert!(!out_nul.exists());
+
+    // Clean non-control name passes CLI op union (both .ktab and .grk) and round-trips.
+    let clean_name = "sample 1_a-b.~";
+    let out_ktab = dir.path().join("op_clean.ktab");
+    let res_ok = grm_bin()
+        .args([
+            "kcount",
+            "op",
+            "union",
+            "--input",
+            ta.to_str().unwrap(),
+            "--input",
+            tb.to_str().unwrap(),
+            "--out",
+            out_ktab.to_str().unwrap(),
+            "--name",
+            clean_name,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res_ok.status.success(),
+        "CLI op union clean name failed: {}",
+        String::from_utf8_lossy(&res_ok.stderr)
+    );
+    let j: serde_json::Value = serde_json::from_slice(&res_ok.stdout).unwrap();
+    assert_eq!(j["sample"], clean_name);
+    assert_eq!(
+        KtabReader::open_verified(&out_ktab).unwrap().name,
+        clean_name
+    );
+
+    let out_grk = dir.path().join("op_clean.grk");
+    let res_grk_ok = grm_bin()
+        .args([
+            "kcount",
+            "op",
+            "union",
+            "--input",
+            ta.to_str().unwrap(),
+            "--input",
+            tb.to_str().unwrap(),
+            "--out",
+            out_grk.to_str().unwrap(),
+            "--presence-only",
+            "--name",
+            clean_name,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        res_grk_ok.status.success(),
+        "CLI op union --presence-only clean name failed: {}",
+        String::from_utf8_lossy(&res_grk_ok.stderr)
+    );
+    let jg: serde_json::Value = serde_json::from_slice(&res_grk_ok.stdout).unwrap();
+    assert_eq!(jg["sample"], clean_name);
+    assert_eq!(
+        GrKsetReader::open_verified(&out_grk).unwrap().name,
+        clean_name
+    );
+}
+
+#[test]
+fn cli_op_and_matrix_export_reject_leading_and_trailing_control_chars() {
+    // Synthetic / made-up inputs only.
+    let dir = tempfile::tempdir().unwrap();
+    let k = 21;
+    let k1 = rep_kmer("ACGT", k);
+    let k2 = rep_kmer("TGCA", k);
+    let ta = dir.path().join("boundary_a.ktab");
+    let tb = dir.path().join("boundary_b.ktab");
+    build_ktab_u64(
+        &ta,
+        "sample",
+        k,
+        InputModality::Reads,
+        &[(k1.as_str(), 4), (k2.as_str(), 6)],
+    );
+    build_ktab_u64(&tb, "sample", k, InputModality::Reads, &[(k1.as_str(), 3)]);
+
+    // Whitespace controls (\t, \n, U+0085) plus C0/DEL/C1 edge chars (CLI argv safe).
+    let cli_boundary_chars: [(&str, char); 7] = [
+        ("tab", '\t'),
+        ("lf", '\n'),
+        ("nel", '\u{0085}'),
+        ("us", '\x1f'),
+        ("del", '\x7f'),
+        ("c1_start", '\u{0080}'),
+        ("c1_end", '\u{009f}'),
+    ];
+    let ws_boundary_chars: [(&str, char); 3] = [("tab", '\t'), ("lf", '\n'), ("nel", '\u{0085}')];
+
+    // 1) CLI `grm kcount op union --name`: leading and trailing separately for all 7 chars.
+    for (label, c) in cli_boundary_chars {
+        for (end_lbl, bad) in [
+            ("leading", format!("{c}one")),
+            ("trailing", format!("one{c}")),
+        ] {
+            let out = dir.path().join(format!("op_u_{label}_{end_lbl}.ktab"));
+            let res = grm_bin()
+                .args([
+                    "kcount",
+                    "op",
+                    "union",
+                    "--input",
+                    ta.to_str().unwrap(),
+                    "--input",
+                    tb.to_str().unwrap(),
+                    "--out",
+                    out.to_str().unwrap(),
+                    "--name",
+                    &bad,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "CLI op union --name accepted {label} {end_lbl}"
+            );
+            let stderr = String::from_utf8_lossy(&res.stderr);
+            assert!(
+                stderr.contains("control characters"),
+                "CLI op union --name ({label} {end_lbl}) unexpected stderr: {stderr}"
+            );
+            assert!(!out.exists());
+        }
+    }
+
+    // Also cover intersect, diff, symdiff, and --presence-only with leading & trailing
+    // \t, \n, and U+0085.
+    for (label, c) in ws_boundary_chars {
+        for (end_lbl, bad) in [
+            ("leading", format!("{c}one")),
+            ("trailing", format!("one{c}")),
+        ] {
+            for subcmd in ["intersect", "diff", "symdiff"] {
+                let out = dir
+                    .path()
+                    .join(format!("op_{subcmd}_{label}_{end_lbl}.ktab"));
+                let res = grm_bin()
+                    .args([
+                        "kcount",
+                        "op",
+                        subcmd,
+                        "--input",
+                        ta.to_str().unwrap(),
+                        "--input",
+                        tb.to_str().unwrap(),
+                        "--out",
+                        out.to_str().unwrap(),
+                        "--name",
+                        &bad,
+                    ])
+                    .output()
+                    .unwrap();
+                assert_eq!(res.status.code(), Some(1));
+                assert!(String::from_utf8_lossy(&res.stderr).contains("control characters"));
+                assert!(!out.exists());
+            }
+            let out_g = dir.path().join(format!("op_grk_{label}_{end_lbl}.grk"));
+            let res_g = grm_bin()
+                .args([
+                    "kcount",
+                    "op",
+                    "union",
+                    "--input",
+                    ta.to_str().unwrap(),
+                    "--input",
+                    tb.to_str().unwrap(),
+                    "--out",
+                    out_g.to_str().unwrap(),
+                    "--presence-only",
+                    "--name",
+                    &bad,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(res_g.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&res_g.stderr).contains("control characters"));
+            assert!(!out_g.exists());
+        }
+    }
+
+    // 2) CLI `grm kcount matrix-export --sample-names`: leading and trailing separately
+    //    for single-sample and comma-separated multi-sample inputs.
+    for (label, c) in cli_boundary_chars {
+        for (end_lbl, bad) in [
+            ("leading", format!("{c}one")),
+            ("trailing", format!("one{c}")),
+        ] {
+            let out_dir = dir.path().join(format!("mat_sn_{label}_{end_lbl}"));
+            let res = grm_bin()
+                .args([
+                    "kcount",
+                    "matrix-export",
+                    "--input",
+                    ta.to_str().unwrap(),
+                    "--out-dir",
+                    out_dir.to_str().unwrap(),
+                    "--sample-names",
+                    &bad,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(
+                res.status.code(),
+                Some(1),
+                "CLI matrix-export --sample-names accepted {label} {end_lbl}"
+            );
+            assert!(
+                String::from_utf8_lossy(&res.stderr).contains("control characters"),
+                "CLI matrix-export --sample-names ({label} {end_lbl}) stderr: {}",
+                String::from_utf8_lossy(&res.stderr)
+            );
+            assert!(!out_dir.exists());
+        }
+    }
+    for (label, c) in ws_boundary_chars {
+        for (end_lbl, bad_pair) in [
+            ("leading", format!("clean,{c}two")),
+            ("trailing", format!("clean,two{c}")),
+        ] {
+            let out_dir = dir.path().join(format!("mat_sn2_{label}_{end_lbl}"));
+            let res = grm_bin()
+                .args([
+                    "kcount",
+                    "matrix-export",
+                    "--input",
+                    ta.to_str().unwrap(),
+                    "--input",
+                    tb.to_str().unwrap(),
+                    "--out-dir",
+                    out_dir.to_str().unwrap(),
+                    "--mode",
+                    "counts",
+                    "--sample-names",
+                    &bad_pair,
+                ])
+                .output()
+                .unwrap();
+            assert_eq!(res.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&res.stderr).contains("control characters"));
+            assert!(!out_dir.exists());
+        }
+    }
+
+    // 3) CLI `grm kcount matrix-export --mode pa --expected-fold-id` and
+    //    `--mode counts --expected-fold-id`: start, middle, and end refused before open.
+    for mode in ["pa", "counts"] {
+        for (label, c) in cli_boundary_chars {
+            for (pos, bad) in [
+                ("leading", format!("{c}fold")),
+                ("middle", format!("fo{c}ld")),
+                ("trailing", format!("fold{c}")),
+            ] {
+                let out_dir = dir.path().join(format!("mat_ef_{mode}_{label}_{pos}"));
+                let res = grm_bin()
+                    .args([
+                        "kcount",
+                        "matrix-export",
+                        "--input",
+                        ta.to_str().unwrap(),
+                        "--out-dir",
+                        out_dir.to_str().unwrap(),
+                        "--mode",
+                        mode,
+                        "--expected-fold-id",
+                        &bad,
+                    ])
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    res.status.code(),
+                    Some(1),
+                    "CLI matrix-export --mode {mode} --expected-fold-id accepted {label} {pos}"
+                );
+                let stderr = String::from_utf8_lossy(&res.stderr);
+                assert!(
+                    stderr.contains("control characters"),
+                    "CLI matrix-export --mode {mode} --expected-fold-id ({label} {pos}) stderr: {stderr}"
+                );
+                assert!(!out_dir.exists());
+            }
+        }
+
+        // Clean --expected-fold-id succeeds in pa and counts modes.
+        let out_ok = dir.path().join(format!("mat_ef_{mode}_clean"));
+        let res_ok = grm_bin()
+            .args([
+                "kcount",
+                "matrix-export",
+                "--input",
+                ta.to_str().unwrap(),
+                "--out-dir",
+                out_ok.to_str().unwrap(),
+                "--mode",
+                mode,
+                "--expected-fold-id",
+                "fold-clean",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            res_ok.status.success(),
+            "CLI matrix-export --mode {mode} clean --expected-fold-id failed: {}",
+            String::from_utf8_lossy(&res_ok.stderr)
+        );
+    }
+
+    // 4) Library NUL (\0) at leading and trailing ends in run_set_op and export_matrix
+    //    (cannot cross OS argv).
+    for (end_lbl, bad) in [("leading", "\0sample"), ("trailing", "sample\0")] {
+        let out_op = dir.path().join(format!("lib_nul_op_{end_lbl}.ktab"));
+        let err_op = run_set_op(
+            SetOp::Union,
+            &[ta.clone(), tb.clone()],
+            &out_op,
+            &SetOpConfig {
+                sample_name: bad.to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{err_op:#}").contains("control characters"));
+        assert!(!out_op.exists());
+
+        for mode in [MatrixMode::Pa, MatrixMode::Counts] {
+            let out_ef = dir.path().join(format!("lib_nul_ef_{mode:?}_{end_lbl}"));
+            let err_ef = export_matrix(
+                std::slice::from_ref(&ta),
+                &out_ef,
+                &MatrixExportConfig {
+                    mode,
+                    dosage: grm::kcount::dosage::DosageConfig {
+                        expected_fold_id: Some(bad.to_string()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(format!("{err_ef:#}").contains("control characters"));
+            assert!(!out_ef.exists());
+        }
+    }
 }
