@@ -61,11 +61,14 @@ from tests.bench.common import (
 )
 
 
-def _clean_result_doc(adapter, known_ids: set[str]):
+def _clean_result_doc(adapter, known_ids: set[str], *, flip_first_call: bool = False):
     gids = sorted(known_ids)
     n = len(gids)
     truth = tuple(i < n // 2 for i in range(n))
-    calls = tuple("R" if y else "S" for y in truth)
+    calls_list = ["R" if y else "S" for y in truth]
+    if flip_first_call and calls_list:
+        calls_list[0] = "S" if calls_list[0] == "R" else "R"
+    calls = tuple(calls_list)
     ep = ProjectedEndpoint(
         dataset="mycobacterium_tuberculosis__rifampin",
         species_slug="mycobacterium_tuberculosis",
@@ -1399,6 +1402,599 @@ class LambdaRunnerTests(unittest.TestCase):
                         runner_sab.run(units, exec_sabotage)
                     self.assertFalse((out_sab / "DONE").exists())
                     self.assertTrue((out_sab / "FAILED").is_file())
+
+    def test_ruling184_finding7_scrubbed_bench_error_and_suppressed_cause(self):
+        """Ruling 184 Finding 7: every _write_failed path raises a scrubbed BenchError from None
+        so neither str(exc), repr(exc), FAILED, nor chained cause/context holds a genome ID."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp).resolve()
+            adapter = load_adapter("tbprofiler")
+            dot_id = runtime_dot_id(seed=984)
+            base_ids = set(synthetic_genome_ids(59, seed=984, prefix="syn_f7"))
+            known_ids = base_ids | {dot_id}
+            result_doc = _clean_result_doc(adapter, known_ids)
+            db_file = tdir / "tbdb.bin"
+            db_file.write_bytes(b"synthetic-r184-db")
+            db_sha = hash_path_deterministic(db_file)
+
+            def _assert_scrubbed_bench_error(
+                exc: BenchError,
+                out_dir: Path,
+                *,
+                expected_step: str,
+                leaked: str,
+            ) -> None:
+                self.assertFalse((out_dir / "DONE").exists())
+                self.assertTrue((out_dir / "FAILED").is_file())
+                failed_text = (out_dir / "FAILED").read_text(encoding="utf-8")
+                self.assertIn(f"step={expected_step}\n", failed_text)
+                self.assertNotIn(leaked, str(exc))
+                self.assertNotIn(leaked, repr(exc))
+                self.assertNotIn(leaked, failed_text)
+                self.assertIn("[genome_id]", str(exc))
+                self.assertIn("[genome_id]", failed_text)
+                self.assertIsNone(exc.__cause__)
+                self.assertTrue(exc.__suppress_context__)
+
+            # 1. Primary Finding 7 path (run_lambda.py:890 via score.py:1624 unlisted top-level key)
+            out_unlisted = tdir / "run_unlisted_key"
+            runner_unlisted = LambdaRunner(
+                adapter,
+                out_unlisted,
+                split_scheme="lineage",
+                time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                offline=True,
+                db_path=db_file,
+                expected_db_sha256=db_sha,
+                known_genome_ids=known_ids,
+            )
+
+            def exec_unlisted_key(unit: WorkUnit, env: dict[str, str], rdir: Path) -> Path:
+                bad_doc = dict(result_doc)
+                bad_doc[dot_id] = "unexpected_extra"
+                p = rdir / "u1.result.json"
+                p.write_text(json.dumps(bad_doc, sort_keys=True) + "\n", encoding="utf-8")
+                return p
+
+            with self.assertRaisesRegex(BenchError, "unlisted top-level keys") as cm_unlisted:
+                runner_unlisted.run([WorkUnit("u1", "p1")], exec_unlisted_key)
+            _assert_scrubbed_bench_error(
+                cm_unlisted.exception,
+                out_unlisted,
+                expected_step="hygiene:u1.result.json",
+                leaked=dot_id,
+            )
+
+            # 2. Preflight path (run_lambda.py:654): missing env_lock_path holding dot_id
+            xgb = load_adapter("xgboost")
+            out_pre = tdir / "run_preflight_scrub"
+            runner_pre = LambdaRunner(
+                xgb,
+                out_pre,
+                split_scheme="lineage",
+                time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                offline=True,
+                env_lock_path=tdir / f"missing_{dot_id}.lock",
+                known_genome_ids=known_ids,
+            )
+            with self.assertRaises(BenchError) as cm_pre:
+                runner_pre.run([], lambda u, e, rd: None)
+            _assert_scrubbed_bench_error(
+                cm_pre.exception,
+                out_pre,
+                expected_step="preflight",
+                leaked=dot_id,
+            )
+
+            # 3. Unit execution failure path (run_lambda.py:747): unit raises raw exception holding dot_id
+            out_unit = tdir / "run_unit_scrub"
+            runner_unit = LambdaRunner(
+                xgb,
+                out_unit,
+                split_scheme="lineage",
+                time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                offline=True,
+                known_genome_ids=known_ids,
+            )
+            with self.assertRaises(BenchError) as cm_unit:
+                runner_unit.run(
+                    [WorkUnit("u1", "p1")],
+                    lambda u, e, rd: (_ for _ in ()).throw(RuntimeError(f"boom on {dot_id}")),
+                )
+            _assert_scrubbed_bench_error(
+                cm_unit.exception,
+                out_unit,
+                expected_step="unit:u1",
+                leaked=dot_id,
+            )
+            self.assertNotIn(dot_id, (out_unit / "checkpoints" / "u1.FAILED").read_text(encoding="utf-8"))
+
+            # 4. Manifest hygiene path (run_lambda.py:860): manifest removed inside out_dir named with dot_id
+            out_man = tdir / f"run_man_{dot_id}"
+            runner_man = LambdaRunner(
+                xgb,
+                out_man,
+                split_scheme="lineage",
+                time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                offline=True,
+                known_genome_ids=known_ids,
+            )
+
+            def exec_drop_manifest(unit: WorkUnit, env: dict[str, str], rdir: Path) -> Path:
+                res_p = rdir / "u1.result.json"
+                write_result_atomic(res_p, result_doc, known_genome_ids=known_ids)
+                (out_man / "run-manifest.json").unlink()
+                return res_p
+
+            with self.assertRaises(BenchError) as cm_man:
+                runner_man.run([WorkUnit("u1", "p1")], exec_drop_manifest)
+            _assert_scrubbed_bench_error(
+                cm_man.exception,
+                out_man,
+                expected_step="hygiene:run-manifest.json",
+                leaked=dot_id,
+            )
+
+            # 5. result_verify (run_lambda.py:847) and done_verify (run_lambda.py:910) paths
+            for fail_call, step_name in ((2, "result_verify"), (3, "done_verify")):
+                with self.subTest(scrub_step=step_name):
+                    out_step = tdir / f"run_step_{step_name}"
+                    runner_step = LambdaRunner(
+                        xgb,
+                        out_step,
+                        split_scheme="lineage",
+                        time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                        offline=True,
+                        known_genome_ids=known_ids,
+                    )
+                    call_counter = {"n": 0}
+                    real_sha = sha256_file
+
+                    def spy_sha(path: Path, target_call=fail_call) -> str:
+                        call_counter["n"] += 1
+                        if call_counter["n"] == target_call:
+                            raise OSError(f"read failed for {dot_id}")
+                        return real_sha(path)
+
+                    def exec_clean(unit: WorkUnit, env: dict[str, str], rdir: Path) -> Path:
+                        res_p = rdir / "u1.result.json"
+                        write_result_atomic(res_p, result_doc, known_genome_ids=known_ids)
+                        return res_p
+
+                    with mock.patch("scripts.bench.run_lambda.sha256_file", side_effect=spy_sha):
+                        with self.assertRaises(BenchError) as cm_step:
+                            runner_step.run([WorkUnit("u1", "p1")], exec_clean)
+                    _assert_scrubbed_bench_error(
+                        cm_step.exception,
+                        out_step,
+                        expected_step=step_name,
+                        leaked=dot_id,
+                    )
+
+    def test_ruling184_group1_multi_result_conflict_copied_mark_and_outside_results_dir(self):
+        """Ruling 184 Group 1: kills K18, K36, K24, K57, K50, K51."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp).resolve()
+            adapter, known_ids, result_doc, db_file, db_sha = self._make_ruling182_fixture(tdir, seed=985)
+            result_doc_alt = _clean_result_doc(adapter, known_ids, flip_first_call=True)
+
+            def _make_runner(name: str) -> tuple[Path, LambdaRunner]:
+                out_d = tdir / name
+                return out_d, LambdaRunner(
+                    adapter,
+                    out_d,
+                    split_scheme="lineage",
+                    time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                    offline=True,
+                    db_path=db_file,
+                    expected_db_sha256=db_sha,
+                    known_genome_ids=known_ids,
+                )
+
+            # 1. K18: 2 results with the first gone -> resume MUST rerun, restore p1, list both in DONE and hashes
+            out_k18, runner_k18 = _make_runner("run_k18")
+            ran_k18: list[str] = []
+
+            def exec_two_results(unit: WorkUnit, env: dict[str, str], rdir: Path) -> list[Path]:
+                ran_k18.append(unit.unit_id)
+                p1 = rdir / "u1_first.result.json"
+                p2 = rdir / "u1_second.result.json"
+                write_result_atomic(p1, result_doc, known_genome_ids=known_ids)
+                write_result_atomic(p2, result_doc_alt, known_genome_ids=known_ids)
+                return [p1, p2]
+
+            s1 = runner_k18.run([WorkUnit("u1", "p1")], exec_two_results)
+            self.assertEqual(s1["units_executed"], 1)
+            self.assertEqual(s1["units_skipped"], 0)
+            self.assertEqual(s1["results_verified"], 2)
+            p1_path = out_k18 / "results" / "u1_first.result.json"
+            p2_path = out_k18 / "results" / "u1_second.result.json"
+            mark_k18 = (out_k18 / "checkpoints" / "u1.DONE").read_text(encoding="utf-8")
+            self.assertIn("results/u1_first.result.json", mark_k18)
+            self.assertIn("results/u1_second.result.json", mark_k18)
+
+            p1_path.unlink()
+            self.assertFalse(p1_path.exists())
+            self.assertTrue(p2_path.is_file())
+            ran_k18.clear()
+            s2 = runner_k18.run([WorkUnit("u1", "p1")], exec_two_results)
+            self.assertEqual(s2["status"], "DONE")
+            self.assertEqual(s2["units_skipped"], 0)
+            self.assertEqual(s2["units_executed"], 1)
+            self.assertEqual(s2["results_verified"], 2)
+            self.assertEqual(ran_k18, ["u1"])
+            self.assertTrue(p1_path.is_file())
+            self.assertTrue(p2_path.is_file())
+            done_k18 = _parse_done_sums(out_k18 / "DONE")
+            self.assertEqual(
+                set(done_k18.keys()),
+                {"run-manifest.json", "results/u1_first.result.json", "results/u1_second.result.json"},
+            )
+            self.assertEqual(done_k18["results/u1_first.result.json"], sha256_file(p1_path))
+            self.assertEqual(done_k18["results/u1_second.result.json"], sha256_file(p2_path))
+            mark_k18_after = (out_k18 / "checkpoints" / "u1.DONE").read_text(encoding="utf-8")
+            self.assertIn("results/u1_first.result.json", mark_k18_after)
+            self.assertIn("results/u1_second.result.json", mark_k18_after)
+
+            # 2. K36: 2 units overwrite the exact same path with different valid JSON bytes -> refused
+            out_k36, runner_k36 = _make_runner("run_k36")
+
+            def exec_same_path_conflict(unit: WorkUnit, env: dict[str, str], rdir: Path) -> Path:
+                shared = rdir / "shared.result.json"
+                doc = result_doc if unit.unit_id == "u1" else result_doc_alt
+                write_result_atomic(shared, doc, known_genome_ids=known_ids)
+                return shared
+
+            with self.assertRaisesRegex(BenchError, "conflicting SHA-256"):
+                runner_k36.run([WorkUnit("u1", "p1"), WorkUnit("u2", "p2")], exec_same_path_conflict)
+            self.assertFalse((out_k36 / "DONE").exists())
+            self.assertTrue((out_k36 / "FAILED").is_file())
+            self.assertFalse((out_k36 / "checkpoints" / "u2.DONE").exists())
+            self.assertTrue((out_k36 / "checkpoints" / "u2.FAILED").is_file())
+
+            # 3. K24 & K57: Mark copied from another unit (unit_a -> unit_b) MUST be rejected and rerun
+            out_copy2, runner_copy2 = _make_runner("run_k24_k57_two")
+            ran_copy2: list[str] = []
+
+            def exec_named(unit: WorkUnit, env: dict[str, str], rdir: Path) -> Path:
+                ran_copy2.append(unit.unit_id)
+                res_p = rdir / f"{unit.unit_id}.result.json"
+                write_result_atomic(res_p, result_doc, known_genome_ids=known_ids)
+                return res_p
+
+            units_ab = [WorkUnit("unit_a", "same_payload"), WorkUnit("unit_b", "same_payload")]
+            runner_copy2.run(units_ab, exec_named)
+            mark_a_text = (out_copy2 / "checkpoints" / "unit_a.DONE").read_text(encoding="utf-8")
+            self.assertIn("unit=unit_a\n", mark_a_text)
+            (out_copy2 / "checkpoints" / "unit_b.DONE").write_text(mark_a_text, encoding="utf-8")
+            ran_copy2.clear()
+            s_ab = runner_copy2.run(units_ab, exec_named)
+            self.assertEqual(s_ab["status"], "DONE")
+            self.assertEqual(s_ab["units_skipped"], 1)
+            self.assertEqual(s_ab["units_executed"], 1)
+            self.assertEqual(ran_copy2, ["unit_b"])
+            self.assertIn("unit=unit_b\n", (out_copy2 / "checkpoints" / "unit_b.DONE").read_text(encoding="utf-8"))
+
+            out_copy1, runner_copy1 = _make_runner("run_k24_k57_one")
+            ran_copy1: list[str] = []
+
+            def exec_single_b(unit: WorkUnit, env: dict[str, str], rdir: Path) -> Path:
+                ran_copy1.append(unit.unit_id)
+                res_p = rdir / f"{unit.unit_id}.result.json"
+                write_result_atomic(res_p, result_doc, known_genome_ids=known_ids)
+                return res_p
+
+            unit_b_only = [WorkUnit("unit_b", "same_payload")]
+            runner_copy1.run(unit_b_only, exec_single_b)
+            orig_b_mark = (out_copy1 / "checkpoints" / "unit_b.DONE").read_text(encoding="utf-8")
+            copied_foreign_unit_mark = orig_b_mark.replace("unit=unit_b\n", "unit=unit_a\n", 1)
+            (out_copy1 / "checkpoints" / "unit_b.DONE").write_text(copied_foreign_unit_mark, encoding="utf-8")
+            ran_copy1.clear()
+            s_b1 = runner_copy1.run(unit_b_only, exec_single_b)
+            self.assertEqual(s_b1["status"], "DONE")
+            self.assertEqual(s_b1["units_skipped"], 0)
+            self.assertEqual(s_b1["units_executed"], 1)
+            self.assertEqual(ran_copy1, ["unit_b"])
+
+            # 4. K50: Returned valid result JSON inside out_dir outside results/ passes validation,
+            # counts in results_verified, and appears in DONE
+            out_k50, runner_k50 = _make_runner("run_k50")
+            ran_k50: list[str] = []
+
+            def exec_custom_dir(unit: WorkUnit, env: dict[str, str], rdir: Path) -> Path:
+                ran_k50.append(unit.unit_id)
+                custom_p = out_k50 / "custom_out" / "u1.json"
+                write_result_atomic(custom_p, result_doc, known_genome_ids=known_ids)
+                return custom_p
+
+            s_k50 = runner_k50.run([WorkUnit("u1", "p1")], exec_custom_dir)
+            self.assertEqual(s_k50["status"], "DONE")
+            self.assertEqual(s_k50["units_executed"], 1)
+            self.assertEqual(s_k50["results_verified"], 1)
+            custom_file = out_k50 / "custom_out" / "u1.json"
+            done_k50 = _parse_done_sums(out_k50 / "DONE")
+            self.assertEqual(set(done_k50.keys()), {"run-manifest.json", "custom_out/u1.json"})
+            self.assertEqual(done_k50["custom_out/u1.json"], sha256_file(custom_file))
+
+            ran_k50.clear()
+            s_k50_res = runner_k50.run([WorkUnit("u1", "p1")], exec_custom_dir)
+            self.assertEqual(s_k50_res["units_skipped"], 1)
+            self.assertEqual(s_k50_res["units_executed"], 0)
+            self.assertEqual(s_k50_res["results_verified"], 1)
+            self.assertEqual(ran_k50, [])
+
+            # 5. K51: Returned file that is NOT a valid result schema MUST be refused before DONE
+            for label, make_bad_path in (
+                ("custom_out_bad_json", lambda out_d, rdir: out_d / "custom_out" / "bad.json"),
+                ("results_dir_bad_json", lambda out_d, rdir: rdir / "bad.json"),
+            ):
+                with self.subTest(k51_case=label):
+                    out_k51, runner_k51 = _make_runner(f"run_k51_{label}")
+
+                    def exec_non_result(unit: WorkUnit, env: dict[str, str], rdir: Path, fn=make_bad_path, od=out_k51) -> Path:
+                        bad_p = fn(od, rdir)
+                        bad_p.parent.mkdir(parents=True, exist_ok=True)
+                        bad_p.write_text('{"not_a_result": true}\n', encoding="utf-8")
+                        return bad_p
+
+                    with self.assertRaisesRegex(BenchError, "result format"):
+                        runner_k51.run([WorkUnit("u1", "p1")], exec_non_result)
+                    self.assertFalse((out_k51 / "DONE").exists())
+                    self.assertTrue((out_k51 / "FAILED").is_file())
+
+    def test_ruling184_group2_malformed_and_symlinked_checkpoint_marks(self):
+        """Ruling 184 Group 2: kills K21, K22, K23, K25, K26, K28."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp).resolve()
+            adapter, known_ids, result_doc, db_file, db_sha = self._make_ruling182_fixture(tdir, seed=986)
+            out_dir = tdir / "run_group2"
+            runner = LambdaRunner(
+                adapter,
+                out_dir,
+                split_scheme="lineage",
+                time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                offline=True,
+                db_path=db_file,
+                expected_db_sha256=db_sha,
+                known_genome_ids=known_ids,
+            )
+            ran: list[str] = []
+
+            def exec_unit(unit: WorkUnit, env: dict[str, str], rdir: Path) -> Path:
+                ran.append(unit.unit_id)
+                out_res = rdir / f"{unit.unit_id}.result.json"
+                write_result_atomic(out_res, result_doc, known_genome_ids=known_ids)
+                return out_res
+
+            units = [WorkUnit("u1", {"part": 1})]
+            s_init = runner.run(units, exec_unit)
+            self.assertEqual(s_init["status"], "DONE")
+            mark_path = out_dir / "checkpoints" / "u1.DONE"
+            valid_text = mark_path.read_text(encoding="utf-8")
+            real_payload_sha = hash_unit_payload(units[0].payload)
+            fake_payload_sha = ("0" if real_payload_sha[0] != "0" else "1") * 64
+
+            base_header = (
+                f"unit=u1\n"
+                f"manifest_sha256={s_init['manifest_sha256']}\n"
+                f"payload_sha256={real_payload_sha}\n"
+            )
+            text_cases = (
+                ("k21_junk_line", valid_text + "junk_line\n"),
+                ("k22_repeated_key", valid_text + "unit=u1\n"),
+                (
+                    "k25_changed_payload",
+                    valid_text.replace(f"payload_sha256={real_payload_sha}\n", f"payload_sha256={fake_payload_sha}\n", 1),
+                ),
+                ("k26_extra_key", valid_text + "extra_field=1\n"),
+                ("k28_int_hash", base_header + 'result_file_hashes={"results/u1.result.json":12345}\n'),
+                ("k28_null_hash", base_header + 'result_file_hashes={"results/u1.result.json":null}\n'),
+            )
+            for label, bad_text in text_cases:
+                with self.subTest(group2_case=label):
+                    mark_path.write_text(bad_text, encoding="utf-8")
+                    ran.clear()
+                    s_res = runner.run(units, exec_unit)
+                    self.assertEqual(s_res["status"], "DONE")
+                    self.assertEqual(s_res["units_skipped"], 0)
+                    self.assertEqual(s_res["units_executed"], 1)
+                    self.assertEqual(ran, ["u1"])
+                    self.assertEqual(mark_path.read_text(encoding="utf-8"), valid_text)
+
+            # K23: Linked checkpoint mark -> rejected, symlink unlinked, rerun writes regular file, target intact
+            target_mark = tdir / "real_mark_target.DONE"
+            target_mark.write_text(valid_text, encoding="utf-8")
+            mark_path.unlink()
+            os.symlink(target_mark, mark_path)
+            self.assertTrue(mark_path.is_symlink())
+            ran.clear()
+            s_link = runner.run(units, exec_unit)
+            self.assertEqual(s_link["status"], "DONE")
+            self.assertEqual(s_link["units_skipped"], 0)
+            self.assertEqual(s_link["units_executed"], 1)
+            self.assertEqual(ran, ["u1"])
+            self.assertFalse(mark_path.is_symlink())
+            self.assertTrue(mark_path.is_file())
+            self.assertTrue(target_mark.is_file())
+            self.assertEqual(target_mark.read_text(encoding="utf-8"), valid_text)
+
+    def test_ruling184_group3_symlink_outdir_tuple_caller_link_and_rerun_marks(self):
+        """Ruling 184 Group 3: kills K04, K54, K35, K17, K40, K31, K32."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp).resolve()
+            adapter, known_ids, result_doc, db_file, db_sha = self._make_ruling182_fixture(tdir, seed=987)
+            result_doc_alt = _clean_result_doc(adapter, known_ids, flip_first_call=True)
+
+            # 1. K04, K54, K35: Output directory named through a symlink (clean run + resumed run)
+            real_out = tdir / "real_out"
+            real_out.mkdir()
+            link_out = tdir / "link_out"
+            os.symlink(real_out, link_out)
+            runner_sym = LambdaRunner(
+                adapter,
+                link_out,
+                split_scheme="lineage",
+                time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                offline=True,
+                db_path=db_file,
+                expected_db_sha256=db_sha,
+                known_genome_ids=known_ids,
+            )
+            ran_sym: list[str] = []
+
+            def exec_via_link(unit: WorkUnit, env: dict[str, str], rdir: Path) -> Path:
+                ran_sym.append(unit.unit_id)
+                via_link = link_out / "results" / "u1.json"
+                write_result_atomic(via_link, result_doc, known_genome_ids=known_ids)
+                return via_link
+
+            s_sym1 = runner_sym.run([WorkUnit("u1", "p1")], exec_via_link)
+            self.assertEqual(s_sym1["status"], "DONE")
+            self.assertEqual(s_sym1["units_executed"], 1)
+            self.assertEqual(s_sym1["units_skipped"], 0)
+            self.assertEqual(s_sym1["results_verified"], 1)
+            mark_sym_text = (real_out / "checkpoints" / "u1.DONE").read_text(encoding="utf-8")
+            self.assertNotIn("link_out", mark_sym_text)
+            self.assertNotIn("..", mark_sym_text)
+            hashes_line = [ln for ln in mark_sym_text.splitlines() if ln.startswith("result_file_hashes=")][0]
+            recorded_hashes = json.loads(hashes_line.split("=", 1)[1])
+            self.assertEqual(list(recorded_hashes.keys()), ["results/u1.json"])
+            self.assertEqual(recorded_hashes["results/u1.json"], sha256_file(real_out / "results" / "u1.json"))
+
+            ran_sym.clear()
+            s_sym2 = runner_sym.run([WorkUnit("u1", "p1")], exec_via_link)
+            self.assertEqual(s_sym2["status"], "DONE")
+            self.assertEqual(s_sym2["units_skipped"], 1)
+            self.assertEqual(s_sym2["units_executed"], 0)
+            self.assertEqual(s_sym2["results_verified"], 1)
+            self.assertEqual(ran_sym, [])
+
+            # 2. K17: Unit returns a tuple of 2 valid result paths (clean run + resumed run)
+            out_tup = tdir / "run_k17_tuple"
+            runner_tup = LambdaRunner(
+                adapter,
+                out_tup,
+                split_scheme="lineage",
+                time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                offline=True,
+                db_path=db_file,
+                expected_db_sha256=db_sha,
+                known_genome_ids=known_ids,
+            )
+            ran_tup: list[str] = []
+
+            def exec_tuple(unit: WorkUnit, env: dict[str, str], rdir: Path) -> tuple[Path, Path]:
+                ran_tup.append(unit.unit_id)
+                p1 = rdir / "u1_a.result.json"
+                p2 = rdir / "u1_b.result.json"
+                write_result_atomic(p1, result_doc, known_genome_ids=known_ids)
+                write_result_atomic(p2, result_doc_alt, known_genome_ids=known_ids)
+                return (p1, p2)
+
+            s_tup1 = runner_tup.run([WorkUnit("u1", "p1")], exec_tuple)
+            self.assertEqual(s_tup1["status"], "DONE")
+            self.assertEqual(s_tup1["units_executed"], 1)
+            self.assertEqual(s_tup1["results_verified"], 2)
+            done_tup = _parse_done_sums(out_tup / "DONE")
+            self.assertEqual(
+                set(done_tup.keys()),
+                {"run-manifest.json", "results/u1_a.result.json", "results/u1_b.result.json"},
+            )
+            tup_mark = (out_tup / "checkpoints" / "u1.DONE").read_text(encoding="utf-8")
+            self.assertIn("results/u1_a.result.json", tup_mark)
+            self.assertIn("results/u1_b.result.json", tup_mark)
+
+            ran_tup.clear()
+            s_tup2 = runner_tup.run([WorkUnit("u1", "p1")], exec_tuple)
+            self.assertEqual(s_tup2["status"], "DONE")
+            self.assertEqual(s_tup2["units_skipped"], 1)
+            self.assertEqual(s_tup2["units_executed"], 0)
+            self.assertEqual(s_tup2["results_verified"], 2)
+            self.assertEqual(ran_tup, [])
+
+            # 3. K40: Caller path in result_paths_to_verify that is a symlink inside out_dir -> refused
+            out_k40 = tdir / "run_k40_caller_link"
+            runner_k40 = LambdaRunner(
+                adapter,
+                out_k40,
+                split_scheme="lineage",
+                time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                offline=True,
+                db_path=db_file,
+                expected_db_sha256=db_sha,
+                known_genome_ids=known_ids,
+            )
+
+            def exec_u1_clean(unit: WorkUnit, env: dict[str, str], rdir: Path) -> Path:
+                res_p = rdir / "u1.result.json"
+                write_result_atomic(res_p, result_doc, known_genome_ids=known_ids)
+                return res_p
+
+            runner_k40.run([WorkUnit("u1", "p1")], exec_u1_clean)
+            caller_link = out_k40 / "caller_link.json"
+            os.symlink(out_k40 / "results" / "u1.result.json", caller_link)
+            with self.assertRaisesRegex(BenchError, "result_paths_to_verify path is a symlink"):
+                runner_k40.run([WorkUnit("u1", "p1")], exec_u1_clean, result_paths_to_verify=[caller_link])
+            self.assertFalse((out_k40 / "DONE").exists())
+            self.assertTrue((out_k40 / "FAILED").is_file())
+
+            # 4. K31: Marks after a failed rerun -> checkpoints/u1.DONE MUST be absent while u1.FAILED exists
+            out_k31 = tdir / "run_k31_failed_rerun"
+            runner_k31 = LambdaRunner(
+                adapter,
+                out_k31,
+                split_scheme="lineage",
+                time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                offline=True,
+                db_path=db_file,
+                expected_db_sha256=db_sha,
+                known_genome_ids=known_ids,
+            )
+            runner_k31.run([WorkUnit("u1", "p1")], exec_u1_clean)
+            u_done_k31 = out_k31 / "checkpoints" / "u1.DONE"
+            u_fail_k31 = out_k31 / "checkpoints" / "u1.FAILED"
+            self.assertTrue(u_done_k31.is_file())
+            (out_k31 / "results" / "u1.result.json").unlink()
+            with self.assertRaises(BenchError):
+                runner_k31.run(
+                    [WorkUnit("u1", "p1")],
+                    lambda u, e, rd: (_ for _ in ()).throw(RuntimeError("rerun failure")),
+                )
+            self.assertFalse(u_done_k31.exists())
+            self.assertFalse(u_done_k31.is_symlink())
+            self.assertTrue(u_fail_k31.is_file())
+            self.assertFalse((out_k31 / "DONE").exists())
+            self.assertTrue((out_k31 / "FAILED").is_file())
+
+            # 5. K32: Marks after a good rerun -> checkpoints/u1.FAILED MUST be absent while u1.DONE exists
+            out_k32 = tdir / "run_k32_good_rerun"
+            runner_k32 = LambdaRunner(
+                adapter,
+                out_k32,
+                split_scheme="lineage",
+                time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                offline=True,
+                db_path=db_file,
+                expected_db_sha256=db_sha,
+                known_genome_ids=known_ids,
+            )
+            u_done_k32 = out_k32 / "checkpoints" / "u1.DONE"
+            u_fail_k32 = out_k32 / "checkpoints" / "u1.FAILED"
+            with self.assertRaises(BenchError):
+                runner_k32.run(
+                    [WorkUnit("u1", "p1")],
+                    lambda u, e, rd: (_ for _ in ()).throw(RuntimeError("initial failure")),
+                )
+            self.assertTrue(u_fail_k32.is_file())
+            self.assertFalse(u_done_k32.exists())
+            s_k32 = runner_k32.run([WorkUnit("u1", "p1")], exec_u1_clean)
+            self.assertEqual(s_k32["status"], "DONE")
+            self.assertEqual(s_k32["units_executed"], 1)
+            self.assertFalse(u_fail_k32.exists())
+            self.assertFalse(u_fail_k32.is_symlink())
+            self.assertTrue(u_done_k32.is_file())
+            self.assertTrue((out_k32 / "DONE").is_file())
+            self.assertFalse((out_k32 / "FAILED").exists())
 
 
 if __name__ == "__main__":

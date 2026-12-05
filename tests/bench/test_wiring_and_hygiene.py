@@ -313,11 +313,16 @@ class WiringAndHygieneTests(unittest.TestCase):
             tool_man = json.loads((ADAPTERS_DIR / id_checked_tool / "manifest.json").read_text(encoding="utf-8"))
             self.assertIn("genome_id", tool_man["genotype_to_drug_rule"], id_checked_tool)
 
-        # Ruling 182 doc checks: checkpoint result-file SHA-256 and output-dir containment on finish, resume, and DONE
+        # Ruling 182 & Ruling 184 doc checks: checkpoint result-file SHA-256, output-dir containment,
+        # and unreturned files under results/ listed in DONE as found
         self.assertIn("`result_file_hashes`", doc_text)
         self.assertIn("outside the output directory", doc_text)
         self.assertIn("matches its recorded SHA-256 on disk", doc_text)
         self.assertIn("carries no result hash", doc_text)
+        self.assertIn(
+            "files under `results/` that no unit returned are listed in `DONE` as found, with no record to check them against",
+            doc_text,
+        )
 
         # Finding 25: TBProfiler parser cites docs/tbprofiler-comparison.md (Method), not record.py rules
         pre_text = (SCRIPTS_BENCH / "pretrained.py").read_text(encoding="utf-8")

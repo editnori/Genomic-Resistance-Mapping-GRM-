@@ -581,12 +581,13 @@ class LambdaRunner:
         if self.done_path.exists():
             self.done_path.unlink()
 
-    def _write_failed(self, step: str, detail: str) -> None:
+    def _write_failed(self, step: str, detail: str) -> str:
         self._remove_done_if_present()
         safe_step = scrub_genome_ids(step, self.known_genome_ids)
         safe = scrub_genome_ids(detail, self.known_genome_ids)
         body = f"step={safe_step}\nerror={safe}\n"
         _write_atomic(self.failed_path, body.encode("utf-8"))
+        return safe
 
     def run(
         self,
@@ -650,8 +651,8 @@ class LambdaRunner:
                 unit_payload_hashes=payload_hashes,
             )
         except Exception as exc:  # noqa: BLE001
-            self._write_failed("preflight", str(exc))
-            raise
+            safe = self._write_failed("preflight", str(exc))
+            raise BenchError(safe) from None
 
         manifest_bytes = canonical_json_bytes(manifest)
         manifest_sha = sha256_bytes(manifest_bytes)
@@ -659,8 +660,8 @@ class LambdaRunner:
             prev_bytes = self.manifest_path.read_bytes()
             if prev_bytes != manifest_bytes:
                 msg = "refused: existing run-manifest.json differs; cannot resume with changed config, pins, or unit payloads"
-                self._write_failed("manifest_resume_check", msg)
-                raise BenchError(msg)
+                safe = self._write_failed("manifest_resume_check", msg)
+                raise BenchError(safe) from None
         else:
             _write_atomic(self.manifest_path, manifest_bytes)
 
@@ -744,7 +745,7 @@ class LambdaRunner:
                 safe_err = scrub_genome_ids(f"{type(exc).__name__}: {exc}", self.known_genome_ids)
                 _write_atomic(u_fail, f"unit={safe_unit}\nerror={safe_err}\n".encode("utf-8"))
                 self._write_failed(f"unit:{safe_unit}", safe_err)
-                raise BenchError(f"unit {safe_unit} failed: {safe_err}") from exc
+                raise BenchError(f"unit {safe_unit} failed: {safe_err}") from None
 
             wall = round(time.monotonic() - t0, 6)
             cpu = round(_cpu_seconds() - c0, 6)
@@ -843,8 +844,8 @@ class LambdaRunner:
                 )
                 results_dir_files.add(rp)
         except Exception as exc:  # noqa: BLE001
-            self._write_failed("result_verify", str(exc))
-            raise
+            safe = self._write_failed("result_verify", str(exc))
+            raise BenchError(safe) from None
 
         # Mandatory universal zero-ID hygiene scan over run-manifest.json AND EVERY verified/results file
         all_unit_files = sorted(set(verified_hashes.keys()) | results_dir_files)
@@ -856,8 +857,8 @@ class LambdaRunner:
                 label="run-manifest.json",
             )
         except Exception as exc:  # noqa: BLE001
-            self._write_failed("hygiene:run-manifest.json", str(exc))
-            raise
+            safe = self._write_failed("hygiene:run-manifest.json", str(exc))
+            raise BenchError(safe) from None
 
         for rp in all_unit_files:
             safe_name = scrub_genome_ids(rp.name, self.known_genome_ids)
@@ -886,8 +887,8 @@ class LambdaRunner:
                         label=safe_name,
                     )
             except Exception as exc:  # noqa: BLE001
-                self._write_failed(f"hygiene:{safe_name}", str(exc))
-                raise
+                safe = self._write_failed(f"hygiene:{safe_name}", str(exc))
+                raise BenchError(safe) from None
 
         # Write run-level DONE sentinel with SHA-256 sums of manifest + all verified result files
         sum_lines = [f"{manifest_sha}  run-manifest.json"]
@@ -906,8 +907,8 @@ class LambdaRunner:
                 rel = rp.relative_to(out_root).as_posix()
                 sum_lines.append(f"{digest}  {rel}")
         except Exception as exc:  # noqa: BLE001
-            self._write_failed("done_verify", str(exc))
-            raise
+            safe = self._write_failed("done_verify", str(exc))
+            raise BenchError(safe) from None
         _write_atomic(self.done_path, ("\n".join(sum_lines) + "\n").encode("utf-8"))
 
         return {
