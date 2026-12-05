@@ -1085,6 +1085,256 @@ class PortalNormalizersTest(unittest.TestCase):
             self.assertTrue(any(r["genome_id"].startswith("pubmlst:shared_isolates:") for r in recs_q16))
             self.assertTrue(any(r["genome_id"].startswith("pubmlst:shared_isolates_2:") for r in recs_q16))
 
+    def test_blank_line_between_rows_skipped_and_all_rows_written(self):
+        # All inputs, genome ids, and accessions in this test are synthetic/made-up.
+        # Covers Finding 20 (P03 at portals.py:476): a blank line between rows is skipped and
+        # every non-empty data row is written.
+        g = _SynGen(112)
+        b1, b2, b3 = g.acc("SAMEA"), g.acc("SAMEA"), g.acc("SAMEA")
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = pathlib.Path(tmp)
+            for ext, sep in (("tsv", "\t"), ("csv", ",")):
+                in_path = tdir / f"ebi_blank.{ext}"
+                in_path.write_text(
+                    f"BioSample_ID{sep}species{sep}strain\n"
+                    f"{b1}{sep}Escherichia coli{sep}SYN-B1\n"
+                    f"\n"
+                    f"{b2}{sep}Escherichia coli{sep}SYN-B2\n"
+                    f"\n"
+                    f"{b3}{sep}Escherichia coli{sep}SYN-B3\n",
+                    encoding="utf-8",
+                )
+                rows, raw_in = portals.read_table_rows_with_count(in_path, portal="ebi_amr")
+                self.assertEqual(raw_in, 3, ext)
+                self.assertEqual(len(rows), 3, ext)
+
+                out_path = tdir / f"ebi_blank_{ext}.jsonl"
+                proc = _run_cli(["--portal", "ebi_amr", "--input", str(in_path), "--out", str(out_path)])
+                self.assertEqual(proc.returncode, 0, f"{ext}: {proc.stderr}")
+                self.assertIn("rows_in=3 rows_out=3 rows_merged=0 rows_refused=0", proc.stderr)
+                recs = [json.loads(ln) for ln in out_path.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(sorted(r["genome_id"] for r in recs), sorted([b1, b2, b3]))
+
+    def test_conflicting_secondary_samples_under_same_primary_refused(self):
+        # All inputs, genome ids, and accessions in this test are synthetic/made-up.
+        # Covers Finding 21 (P05 at portals.py:986): 2 rows of one key naming the same primary
+        # BioSample but different second samples are both refused.
+        g = _SynGen(113)
+        key_bad = g.syn_id("p05_bad")
+        key_ok = g.syn_id("p05_ok")
+        samea = g.acc("SAMEA")
+        ers1, ers2 = g.acc("ERS"), g.acc("ERS")
+        recs, syns, stats = portals.normalize_rows_with_stats(
+            "ebi_amr",
+            [
+                {
+                    "genome_id": key_bad,
+                    "BioSample_ID": samea,
+                    "secondary_sample_accession": ers1,
+                    "species": "Escherichia coli",
+                },
+                {
+                    "genome_id": key_bad,
+                    "BioSample_ID": samea,
+                    "secondary_sample_accession": ers2,
+                    "species": "Escherichia coli",
+                },
+            ],
+        )
+        self.assertEqual(recs, [])
+        self.assertEqual(syns, [])
+        self.assertEqual(stats["rows_in"], 2)
+        self.assertEqual(stats["rows_out"], 0)
+        self.assertEqual(stats["rows_merged"], 0)
+        self.assertEqual(stats["rows_refused"], 2)
+        self.assertEqual(stats["conflicting_keys_refused"], 1)
+
+        recs_ok, _, stats_ok = portals.normalize_rows_with_stats(
+            "ebi_amr",
+            [
+                {
+                    "genome_id": key_ok,
+                    "BioSample_ID": samea,
+                    "secondary_sample_accession": ers1,
+                    "species": "Escherichia coli",
+                },
+                {
+                    "genome_id": key_ok,
+                    "BioSample_ID": samea,
+                    "secondary_sample_accession": ers1,
+                    "species": "Escherichia coli",
+                },
+            ],
+        )
+        self.assertEqual(len(recs_ok), 1)
+        self.assertEqual(stats_ok["rows_out"], 1)
+        self.assertEqual(stats_ok["rows_merged"], 1)
+        self.assertEqual(stats_ok["rows_refused"], 0)
+
+    def test_disjoint_primary_and_secondary_samples_under_same_key_refused(self):
+        # All inputs, genome ids, and accessions in this test are synthetic/made-up.
+        # Covers Finding 22 (P06 at portals.py:988): 2 rows of one key with no sample in common
+        # (one naming only primary, one naming only secondary) are both refused.
+        g = _SynGen(114)
+        key_bad = g.syn_id("p06_bad")
+        key_ok = g.syn_id("p06_ok")
+        samea = g.acc("SAMEA")
+        ers1, ers2 = g.acc("ERS"), g.acc("ERS")
+        recs, syns, stats = portals.normalize_rows_with_stats(
+            "ebi_amr",
+            [
+                {
+                    "genome_id": key_bad,
+                    "BioSample_ID": samea,
+                    "secondary_sample_accession": "",
+                    "species": "Escherichia coli",
+                },
+                {
+                    "genome_id": key_bad,
+                    "BioSample_ID": "",
+                    "secondary_sample_accession": ers2,
+                    "species": "Escherichia coli",
+                },
+            ],
+        )
+        self.assertEqual(recs, [])
+        self.assertEqual(syns, [])
+        self.assertEqual(stats["rows_in"], 2)
+        self.assertEqual(stats["rows_out"], 0)
+        self.assertEqual(stats["rows_merged"], 0)
+        self.assertEqual(stats["rows_refused"], 2)
+        self.assertEqual(stats["conflicting_keys_refused"], 1)
+
+        recs_ok, _, stats_ok = portals.normalize_rows_with_stats(
+            "ebi_amr",
+            [
+                {
+                    "genome_id": key_ok,
+                    "BioSample_ID": samea,
+                    "secondary_sample_accession": "",
+                    "species": "Escherichia coli",
+                },
+                {
+                    "genome_id": key_ok,
+                    "BioSample_ID": samea,
+                    "secondary_sample_accession": ers1,
+                    "species": "Escherichia coli",
+                },
+            ],
+        )
+        self.assertEqual(len(recs_ok), 1)
+        self.assertEqual(stats_ok["rows_out"], 1)
+        self.assertEqual(stats_ok["rows_merged"], 1)
+        self.assertEqual(stats_ok["rows_refused"], 0)
+
+    def test_python_api_short_row_refusal_reasons_count_wrong_field_count(self):
+        # All inputs, genome ids, and accessions in this test are synthetic/made-up.
+        # Covers Finding 23 (P08 at portals.py:1030): the Python call's refusal reasons count a
+        # short row as wrong_field_count.
+        g = _SynGen(115)
+        b1, b2, b3 = g.acc("SAMEA"), g.acc("SAMEA"), g.acc("SAMEA")
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = pathlib.Path(tmp)
+            one_short = tdir / "one_short.tsv"
+            one_short.write_text(
+                f"BioSample_ID\tspecies\tstrain\n"
+                f"{b1}\tEscherichia coli\n"
+                f"{b2}\tEscherichia coli\tSYN-OK\n",
+                encoding="utf-8",
+            )
+            rows1, raw1 = portals.read_table_rows_with_count(one_short, portal="ebi_amr")
+            recs1, _, stats1 = portals.normalize_row_batches(
+                "ebi_amr",
+                [(str(one_short), None, rows1, raw1)],
+            )
+            self.assertEqual(len(recs1), 1)
+            self.assertEqual(recs1[0]["genome_id"], b2)
+            self.assertEqual(stats1["rows_in"], 2)
+            self.assertEqual(stats1["rows_out"], 1)
+            self.assertEqual(stats1["rows_refused"], 1)
+            self.assertEqual(stats1["refused_reasons"].get("wrong_field_count"), 1)
+
+            two_short = tdir / "two_short.tsv"
+            two_short.write_text(
+                f"BioSample_ID\tspecies\tstrain\n"
+                f"{b1}\tEscherichia coli\n"
+                f"{b2}\tEscherichia coli\tSYN-OK\n"
+                f"{b3}\tEscherichia coli\n",
+                encoding="utf-8",
+            )
+            rows2, raw2 = portals.read_table_rows_with_count(two_short, portal="ebi_amr")
+            recs2, _, stats2 = portals.normalize_row_batches(
+                "ebi_amr",
+                [(str(two_short), None, rows2, raw2)],
+            )
+            self.assertEqual(len(recs2), 1)
+            self.assertEqual(recs2[0]["genome_id"], b2)
+            self.assertEqual(stats2["rows_in"], 3)
+            self.assertEqual(stats2["rows_out"], 1)
+            self.assertEqual(stats2["rows_refused"], 2)
+            self.assertEqual(stats2["refused_reasons"].get("wrong_field_count"), 2)
+
+    def test_three_rows_same_key_third_biosample_conflict_after_merge_refused(self):
+        # All inputs, genome ids, and accessions in this test are synthetic/made-up.
+        # Covers Finding 24 (P10 at portals.py:1122): 3 rows of one key where a primary BioSample
+        # is learned or preserved across merge and the third row names a different BioSample are
+        # all refused.
+        g = _SynGen(116)
+        ers = g.acc("ERS")
+        samea1, samea2 = g.acc("SAMEA"), g.acc("SAMEA")
+
+        # Row 1 lacks primary, row 2 introduces samea1, row 3 names samea2 -> all 3 refused.
+        k1 = g.syn_id("p10_seq1")
+        recs1, syns1, stats1 = portals.normalize_rows_with_stats(
+            "ebi_amr",
+            [
+                {"genome_id": k1, "BioSample_ID": "", "secondary_sample_accession": ers, "species": "Escherichia coli"},
+                {"genome_id": k1, "BioSample_ID": samea1, "secondary_sample_accession": ers, "species": "Escherichia coli"},
+                {"genome_id": k1, "BioSample_ID": samea2, "secondary_sample_accession": ers, "species": "Escherichia coli"},
+            ],
+        )
+        self.assertEqual(recs1, [])
+        self.assertEqual(syns1, [])
+        self.assertEqual(stats1["rows_in"], 3)
+        self.assertEqual(stats1["rows_out"], 0)
+        self.assertEqual(stats1["rows_merged"], 0)
+        self.assertEqual(stats1["rows_refused"], 3)
+        self.assertEqual(stats1["conflicting_keys_refused"], 1)
+
+        # Row 1 names samea1, row 2 lacks primary, row 3 names samea2 -> all 3 refused.
+        k2 = g.syn_id("p10_seq2")
+        recs2, syns2, stats2 = portals.normalize_rows_with_stats(
+            "ebi_amr",
+            [
+                {"genome_id": k2, "BioSample_ID": samea1, "secondary_sample_accession": ers, "species": "Escherichia coli"},
+                {"genome_id": k2, "BioSample_ID": "", "secondary_sample_accession": ers, "species": "Escherichia coli"},
+                {"genome_id": k2, "BioSample_ID": samea2, "secondary_sample_accession": ers, "species": "Escherichia coli"},
+            ],
+        )
+        self.assertEqual(recs2, [])
+        self.assertEqual(syns2, [])
+        self.assertEqual(stats2["rows_in"], 3)
+        self.assertEqual(stats2["rows_out"], 0)
+        self.assertEqual(stats2["rows_merged"], 0)
+        self.assertEqual(stats2["rows_refused"], 3)
+        self.assertEqual(stats2["conflicting_keys_refused"], 1)
+
+        # Compatible 3-row merge: row 1 lacks primary, rows 2 and 3 both name samea1 -> merges cleanly.
+        k3 = g.syn_id("p10_ok")
+        recs3, _, stats3 = portals.normalize_rows_with_stats(
+            "ebi_amr",
+            [
+                {"genome_id": k3, "BioSample_ID": "", "secondary_sample_accession": ers, "species": "Escherichia coli"},
+                {"genome_id": k3, "BioSample_ID": samea1, "secondary_sample_accession": ers, "species": "Escherichia coli"},
+                {"genome_id": k3, "BioSample_ID": samea1, "secondary_sample_accession": ers, "species": "Escherichia coli"},
+            ],
+        )
+        self.assertEqual(len(recs3), 1)
+        self.assertEqual(stats3["rows_in"], 3)
+        self.assertEqual(stats3["rows_out"], 1)
+        self.assertEqual(stats3["rows_merged"], 2)
+        self.assertEqual(stats3["rows_refused"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

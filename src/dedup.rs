@@ -8188,4 +8188,699 @@ mod tests {
                 .is_empty()
         );
     }
+
+    #[test]
+    fn top_k_dist_replaces_full_buffer_when_nearer_hits_arrive_later() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Covers Finding 9 (K03 at push_top_k_dist): nearer hits arriving after the 16 places
+        // fill must displace farther hits so the query keeps the 16 nearest.
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(2010);
+
+        let base_sk: Vec<u64> = (30_000..31_000).map(|x| x * 100).collect();
+        let make_sk = |mismatches: usize, tag: u64| -> Vec<u64> {
+            let mut s = base_sk.clone();
+            for i in 0..mismatches {
+                s[999 - i] = u64::MAX - (tag * 10_000) - i as u64;
+            }
+            s.sort_unstable();
+            s
+        };
+
+        // Reference ids sort lexicographically: r000..r015 arrive first and fill all 16 slots
+        // (r000 at 1 mismatch, r001..r015 at 3 mismatches); then r016 (0 mismatches) and
+        // r017..r031 (2 mismatches) arrive later and must displace all 3-mismatch hits.
+        let mut ref_rows = Vec::new();
+        for i in 0..32usize {
+            let rid = format!("syn_k03_r{i:03}");
+            let mm = match i {
+                0 => 1,
+                1..=15 => 3,
+                16 => 0,
+                _ => 2,
+            };
+            ref_rows.push(serde_json::json!({
+                "genome_id": rid,
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "sketch_k21": make_sk(mm, (i + 1) as u64),
+            }));
+        }
+
+        let ref_meta = dir.path().join("ref.jsonl");
+        write_jsonl_rows(&ref_meta, &ref_rows);
+        let idx_dir = dir.path().join("idx");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta],
+            out_dir: idx_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let q_meta = dir.path().join("q.jsonl");
+        write_jsonl_rows(
+            &q_meta,
+            &[serde_json::json!({
+                "genome_id": "syn_k03_q",
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "sketch_k21": base_sk,
+            })],
+        );
+
+        let res = screen(&ScreenConfig {
+            references: vec![idx_dir],
+            query: q_meta,
+            out_dir: dir.path().join("out"),
+            ..Default::default()
+        })
+        .unwrap();
+        let decisions = read_decisions(&res.decisions_path).unwrap();
+        assert_eq!(decisions.len(), 1);
+        let d = &decisions[0];
+        assert_eq!(d.disposition, Disposition::ExcludedMashNearDup);
+        assert!(!d.certified_clean);
+        assert_eq!(d.ref_matches.total_hits.near_dup, 32);
+        assert_eq!(d.ref_matches.near_dup.len(), MAX_HITS_PER_LAYER);
+
+        let got_ids: Vec<&str> = d
+            .ref_matches
+            .near_dup
+            .iter()
+            .map(|h| h.ref_id.as_str())
+            .collect();
+        let mut want_ids = vec!["syn_k03_r016".to_string(), "syn_k03_r000".to_string()];
+        for i in 17..=30usize {
+            want_ids.push(format!("syn_k03_r{i:03}"));
+        }
+        let want_refs: Vec<&str> = want_ids.iter().map(String::as_str).collect();
+        assert_eq!(got_ids, want_refs);
+        assert_eq!(d.ref_matches.near_dup[0].mash_distance, 0.0);
+        assert!(d.ref_matches.near_dup[1].mash_distance > 0.0);
+        assert!(d.ref_matches.near_dup[2].mash_distance > d.ref_matches.near_dup[1].mash_distance);
+    }
+
+    #[test]
+    fn top_k_key_keeps_smallest_ids_across_interleaved_accessions() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Covers Finding 10 (K05 at push_top_k_key): 2 accessions whose hits interleave by id
+        // must yield the 16 smallest reference ids.
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(2011);
+
+        let (gca_1, _, canon_1) = g.asm_pair();
+        let (gca_2, _, canon_2) = g.asm_pair();
+        let (gca_first, gca_second) = if canon_1 < canon_2 {
+            (gca_1, gca_2)
+        } else {
+            (gca_2, gca_1)
+        };
+
+        // Odd ids carry the lexicographically smaller accession so they arrive first and fill
+        // all 16 slots; even ids carry the larger accession and arrive second.
+        let mut ref_rows = Vec::new();
+        for i in 0..32usize {
+            let rid = format!("syn_k05_r{i:03}");
+            let asm = if i % 2 == 1 { &gca_first } else { &gca_second };
+            ref_rows.push(serde_json::json!({
+                "genome_id": rid,
+                "species": "Escherichia coli",
+                "assembly_accession": asm,
+                "biosample_accession": g.acc("SAMN"),
+            }));
+        }
+
+        let ref_meta = dir.path().join("ref.jsonl");
+        write_jsonl_rows(&ref_meta, &ref_rows);
+        let idx_dir = dir.path().join("idx");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta],
+            out_dir: idx_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let q_meta = dir.path().join("q.jsonl");
+        write_jsonl_rows(
+            &q_meta,
+            &[serde_json::json!({
+                "genome_id": "syn_k05_q",
+                "species": "Escherichia coli",
+                "assembly_accession": format!("{gca_first};{gca_second}"),
+                "biosample_accession": g.acc("SAMN"),
+            })],
+        );
+
+        let res = screen(&ScreenConfig {
+            references: vec![idx_dir],
+            query: q_meta,
+            out_dir: dir.path().join("out"),
+            ..Default::default()
+        })
+        .unwrap();
+        let decisions = read_decisions(&res.decisions_path).unwrap();
+        assert_eq!(decisions.len(), 1);
+        let d = &decisions[0];
+        assert_eq!(d.disposition, Disposition::ExcludedRefMetadata);
+        assert!(!d.certified_clean);
+        assert_eq!(d.ref_matches.total_hits.d1_assembly, 32);
+        assert_eq!(d.ref_matches.d1_assembly.len(), MAX_HITS_PER_LAYER);
+
+        let got_ids: Vec<&str> = d
+            .ref_matches
+            .d1_assembly
+            .iter()
+            .map(|h| h.ref_id.as_str())
+            .collect();
+        let want_ids: Vec<String> = (0..16usize).map(|i| format!("syn_k05_r{i:03}")).collect();
+        let want_refs: Vec<&str> = want_ids.iter().map(String::as_str).collect();
+        assert_eq!(got_ids, want_refs);
+    }
+
+    #[test]
+    fn distance_hit_materializes_lower_bound_and_close_relative_band_label() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Covers Finding 11 (K07: distance_lo materialized from d_lo <= mash_distance) and
+        // Finding 12 (K10: close-band hit carries cutoff_band = Some("close_relative_cutoff")).
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(2012);
+
+        let base_sk: Vec<u64> = (40_000..41_000).map(|x| x * 100).collect();
+        let make_sk = |mismatches: usize, tag: u64| -> Vec<u64> {
+            let mut s = base_sk.clone();
+            for i in 0..mismatches {
+                s[999 - i] = u64::MAX - (tag * 10_000) - i as u64;
+            }
+            s.sort_unstable();
+            s
+        };
+
+        let ref_meta = dir.path().join("ref.jsonl");
+        write_jsonl_rows(
+            &ref_meta,
+            &[serde_json::json!({
+                "genome_id": "syn_k07_r0",
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "sketch_k21": base_sk,
+            })],
+        );
+        let idx_dir = dir.path().join("idx");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta],
+            out_dir: idx_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 2 mismatches -> near_dup; 20 mismatches -> near_dup_cutoff band;
+        // 45 mismatches -> close_relative_cutoff band (d_lo > 0.0005 and d_lo <= 0.001 < d_hi).
+        let q_meta = dir.path().join("q.jsonl");
+        write_jsonl_rows(
+            &q_meta,
+            &[
+                serde_json::json!({
+                    "genome_id": "syn_k07_q_near",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": make_sk(2, 1),
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_k07_q_nband",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": make_sk(20, 2),
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_k10_q_cband",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": make_sk(45, 3),
+                }),
+            ],
+        );
+
+        let res = screen(&ScreenConfig {
+            references: vec![idx_dir],
+            query: q_meta,
+            out_dir: dir.path().join("out"),
+            ..Default::default()
+        })
+        .unwrap();
+        let decisions = read_decisions(&res.decisions_path).unwrap();
+        let by_id: FxHashMap<&str, &QueryDecision> = decisions
+            .iter()
+            .map(|d| (d.genome_id.as_str(), d))
+            .collect();
+
+        let d_near = by_id["syn_k07_q_near"];
+        assert_eq!(d_near.ref_matches.near_dup.len(), 1);
+        let h_near = &d_near.ref_matches.near_dup[0];
+        let (pt2, lo2, hi2) = mash_distance_band(998, 1000, 21, SKETCH_ERROR_BAND_Z, true);
+        assert!(h_near.distance_lo <= h_near.mash_distance);
+        assert!(h_near.mash_distance < h_near.distance_hi);
+        assert!((h_near.distance_lo - lo2).abs() < 1e-12);
+        assert!((h_near.mash_distance - pt2).abs() < 1e-12);
+        assert!((h_near.distance_hi - hi2).abs() < 1e-12);
+        assert!(h_near.cutoff_band.is_none());
+
+        let d_nband = by_id["syn_k07_q_nband"];
+        assert_eq!(d_nband.ref_matches.cutoff_band.len(), 1);
+        let h_nband = &d_nband.ref_matches.cutoff_band[0];
+        let (pt20, lo20, hi20) = mash_distance_band(980, 1000, 21, SKETCH_ERROR_BAND_Z, true);
+        assert!(0.0 < h_nband.distance_lo && h_nband.distance_lo < h_nband.mash_distance);
+        assert!(h_nband.mash_distance < h_nband.distance_hi);
+        assert!((h_nband.distance_lo - lo20).abs() < 1e-12);
+        assert!((h_nband.mash_distance - pt20).abs() < 1e-12);
+        assert!((h_nband.distance_hi - hi20).abs() < 1e-12);
+        assert_eq!(h_nband.cutoff_band.as_deref(), Some("near_dup_cutoff"));
+
+        let d_cband = by_id["syn_k10_q_cband"];
+        assert_eq!(d_cband.disposition, Disposition::ExcludedUnresolvedOverlap);
+        assert!(!d_cband.certified_clean);
+        assert_eq!(d_cband.ref_matches.cutoff_band.len(), 1);
+        let h_cband = &d_cband.ref_matches.cutoff_band[0];
+        let (pt45, lo45, hi45) = mash_distance_band(955, 1000, 21, SKETCH_ERROR_BAND_Z, true);
+        assert!(0.0 < h_cband.distance_lo && h_cband.distance_lo < h_cband.mash_distance);
+        assert!(h_cband.mash_distance < h_cband.distance_hi);
+        assert!((h_cband.distance_lo - lo45).abs() < 1e-12);
+        assert!((h_cband.mash_distance - pt45).abs() < 1e-12);
+        assert!((h_cband.distance_hi - hi45).abs() < 1e-12);
+        assert_eq!(
+            h_cband.cutoff_band.as_deref(),
+            Some("close_relative_cutoff")
+        );
+    }
+
+    #[test]
+    fn within_batch_rep_external_band_goes_unresolved_and_non_rep_goes_d4() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Covers Finding 13 (W05: rep vs non-rep guard) and Finding 14 (W09: external band check).
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(2013);
+
+        let make_base = |offset: u64| -> Vec<u64> { (0..1000).map(|i| offset + i * 100).collect() };
+        let mutate_range = |base: &[u64], start: usize, count: usize, tag: u64| -> Vec<u64> {
+            let mut s = base.to_vec();
+            for i in 0..count {
+                s[start + i] = u64::MAX - tag * 10_000 - i as u64;
+            }
+            s.sort_unstable();
+            s
+        };
+
+        let thresh = dir.path().join("thresh.json");
+        std::fs::write(
+            &thresh,
+            r#"{
+                "schema": "grm-dedup-thresholds-v1",
+                "default": {"near_dup_threshold": 0.0005, "close_relative_threshold": 0.001},
+                "species": {
+                    "klebsiella_pneumoniae": {"near_dup_threshold": 0.005, "close_relative_threshold": 0.01}
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Case A: component {syn_w_a1 (rep), syn_w_a2 (member)} linked by 2 mismatches, while
+        // outside singleton syn_w_a3 sits at 25 mismatches from rep (d_lo <= 0.0005 < dist < d_hi)
+        // and 27 mismatches from member. Rep goes UNRESOLVED_OVERLAP; member goes D4 without
+        // CUTOFF_ERROR_BAND; outside singleton goes UNRESOLVED_OVERLAP.
+        let base_a = make_base(10_000_000);
+        let sk_a_rep = base_a.clone();
+        let sk_a_mem = mutate_range(&base_a, 900, 2, 1);
+        let sk_a_out = mutate_range(&base_a, 975, 25, 2);
+
+        // Case B: component {syn_w_b1 (rep, t_a=0.005), syn_w_b2 (member, t_a=0.005)} linked by
+        // shared BioSample with an internal band (181 mismatches -> had_band[rep] == true), plus
+        // an outside query syn_w_b3 (t_b=0.0005) at 50 mismatches: inside search radius of t_a,
+        // yet d_lo > t_min = 0.0005, so rep stays CertifiedClean.
+        let base_b = make_base(20_000_000);
+        let shared_bio_b = g.acc("SAMN");
+        let sk_b_rep = base_b.clone();
+        let sk_b_mem = mutate_range(&base_b, 800, 181, 3);
+        let sk_b_out = mutate_range(&base_b, 950, 50, 4);
+        let (d_b_out, d_b_out_lo, _) = mash_distance_band(950, 1000, 21, SKETCH_ERROR_BAND_Z, true);
+        assert!(d_b_out <= search_max_distance(0.005, 21, 1000, SKETCH_ERROR_BAND_Z));
+        assert!(d_b_out_lo > 0.0005);
+
+        // Case C: component {syn_w_c1 (rep), syn_w_c2 (member)} linked by shared BioSample where
+        // only the non-representative member sits in the band with outside singleton syn_w_c3.
+        let base_c_rep = make_base(30_000_000);
+        let base_c_mem = make_base(40_000_000);
+        let shared_bio_c = g.acc("SAMN");
+        let sk_c_out = mutate_range(&base_c_mem, 988, 12, 5);
+
+        let q_meta = dir.path().join("q.jsonl");
+        write_jsonl_rows(
+            &q_meta,
+            &[
+                serde_json::json!({"genome_id": "syn_w_a1", "species": "Escherichia coli", "biosample_accession": g.acc("SAMN"), "sketch_k21": sk_a_rep}),
+                serde_json::json!({"genome_id": "syn_w_a2", "species": "Escherichia coli", "biosample_accession": g.acc("SAMN"), "sketch_k21": sk_a_mem}),
+                serde_json::json!({"genome_id": "syn_w_a3", "species": "Escherichia coli", "biosample_accession": g.acc("SAMN"), "sketch_k21": sk_a_out}),
+                serde_json::json!({"genome_id": "syn_w_b1", "species": "Klebsiella pneumoniae", "biosample_accession": shared_bio_b, "sketch_k21": sk_b_rep}),
+                serde_json::json!({"genome_id": "syn_w_b2", "species": "Klebsiella pneumoniae", "biosample_accession": shared_bio_b, "sketch_k21": sk_b_mem}),
+                serde_json::json!({"genome_id": "syn_w_b3", "species": "Escherichia coli", "biosample_accession": g.acc("SAMN"), "sketch_k21": sk_b_out}),
+                serde_json::json!({"genome_id": "syn_w_c1", "species": "Escherichia coli", "biosample_accession": shared_bio_c, "sketch_k21": base_c_rep}),
+                serde_json::json!({"genome_id": "syn_w_c2", "species": "Escherichia coli", "biosample_accession": shared_bio_c, "sketch_k21": base_c_mem}),
+                serde_json::json!({"genome_id": "syn_w_c3", "species": "Escherichia coli", "biosample_accession": g.acc("SAMN"), "sketch_k21": sk_c_out}),
+            ],
+        );
+
+        let res = screen(&ScreenConfig {
+            references: vec![],
+            query: q_meta,
+            thresholds: Some(thresh),
+            out_dir: dir.path().join("out"),
+            ..Default::default()
+        })
+        .unwrap();
+        let decisions = read_decisions(&res.decisions_path).unwrap();
+        let by_id: FxHashMap<&str, &QueryDecision> = decisions
+            .iter()
+            .map(|d| (d.genome_id.as_str(), d))
+            .collect();
+
+        // Case A assertions
+        let rep_a = by_id["syn_w_a1"];
+        assert_eq!(rep_a.disposition, Disposition::ExcludedUnresolvedOverlap);
+        assert!(!rep_a.certified_clean);
+        assert!(
+            rep_a
+                .unresolved_reasons
+                .contains(&"within_batch_near_dup_cutoff_error_band".to_string())
+        );
+        assert!(rep_a.review_tags.contains(&"CUTOFF_ERROR_BAND".to_string()));
+        assert_eq!(
+            rep_a.within_batch_representative_id.as_deref(),
+            Some("syn_w_a1")
+        );
+
+        let mem_a = by_id["syn_w_a2"];
+        assert_eq!(mem_a.disposition, Disposition::ExcludedWithinBatchDup);
+        assert!(!mem_a.certified_clean);
+        assert_eq!(
+            mem_a.within_batch_representative_id.as_deref(),
+            Some("syn_w_a1")
+        );
+        assert!(!mem_a.review_tags.contains(&"CUTOFF_ERROR_BAND".to_string()));
+        assert!(
+            !mem_a
+                .matched_layers
+                .contains(&"CUTOFF_ERROR_BAND".to_string())
+        );
+
+        let out_a = by_id["syn_w_a3"];
+        assert_eq!(out_a.disposition, Disposition::ExcludedUnresolvedOverlap);
+        assert!(!out_a.certified_clean);
+        assert!(
+            out_a
+                .unresolved_reasons
+                .contains(&"within_batch_near_dup_cutoff_error_band".to_string())
+        );
+
+        // Case B assertions
+        let rep_b = by_id["syn_w_b1"];
+        assert_eq!(rep_b.disposition, Disposition::CertifiedClean);
+        assert!(rep_b.certified_clean);
+        assert!(!rep_b.review_tags.contains(&"CUTOFF_ERROR_BAND".to_string()));
+        assert_eq!(
+            by_id["syn_w_b2"].disposition,
+            Disposition::ExcludedWithinBatchDup
+        );
+        assert_eq!(by_id["syn_w_b3"].disposition, Disposition::CertifiedClean);
+
+        // Case C assertions
+        assert_eq!(by_id["syn_w_c1"].disposition, Disposition::CertifiedClean);
+        assert!(by_id["syn_w_c1"].certified_clean);
+        assert_eq!(
+            by_id["syn_w_c2"].disposition,
+            Disposition::ExcludedWithinBatchDup
+        );
+        assert!(!by_id["syn_w_c2"].certified_clean);
+        assert_eq!(
+            by_id["syn_w_c3"].disposition,
+            Disposition::ExcludedUnresolvedOverlap
+        );
+        assert!(
+            by_id["syn_w_c3"]
+                .unresolved_reasons
+                .contains(&"within_batch_near_dup_cutoff_error_band".to_string())
+        );
+    }
+
+    #[test]
+    fn excluded_decisions_serialize_certified_clean_false_and_single_d1_total_hits() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Covers Finding 15 (B02: certified_clean == false on excluded record), Finding 16
+        // (Z01: layer total of 1 is serialized), and Finding 17 (Z02: record with 1 assembly hit
+        // and no other keeps its total_hits object).
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(2014);
+
+        let (gca_shared, _, _) = g.asm_pair();
+        let (gca_clean, _, _) = g.asm_pair();
+        let sk_ref: Vec<u64> = (50_000..51_000).map(|x| x * 100).collect();
+        let sk_q1: Vec<u64> = (60_000..61_000).map(|x| x * 100).collect();
+        let sk_q2: Vec<u64> = (70_000..71_000).map(|x| x * 100).collect();
+
+        let ref_meta = dir.path().join("ref.jsonl");
+        write_jsonl_rows(
+            &ref_meta,
+            &[serde_json::json!({
+                "genome_id": "syn_bz_ref",
+                "species": "Escherichia coli",
+                "assembly_accession": gca_shared,
+                "biosample_accession": g.acc("SAMN"),
+                "sketch_k21": sk_ref,
+            })],
+        );
+        let idx_dir = dir.path().join("idx");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta],
+            out_dir: idx_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let q_meta = dir.path().join("q.jsonl");
+        write_jsonl_rows(
+            &q_meta,
+            &[
+                serde_json::json!({
+                    "genome_id": "syn_bz_q_d1",
+                    "species": "Klebsiella pneumoniae",
+                    "assembly_accession": gca_shared,
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": sk_q1,
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_bz_q_clean",
+                    "species": "Klebsiella pneumoniae",
+                    "assembly_accession": gca_clean,
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": sk_q2,
+                }),
+            ],
+        );
+
+        let res = screen(&ScreenConfig {
+            references: vec![idx_dir],
+            query: q_meta,
+            out_dir: dir.path().join("out"),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let decisions = read_decisions(&res.decisions_path).unwrap();
+        let by_id: FxHashMap<&str, &QueryDecision> = decisions
+            .iter()
+            .map(|d| (d.genome_id.as_str(), d))
+            .collect();
+
+        let raw_lines: Vec<Value> = std::fs::read_to_string(&res.decisions_path)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let raw_by_id: FxHashMap<&str, &Value> = raw_lines
+            .iter()
+            .map(|v| (v["genome_id"].as_str().unwrap(), v))
+            .collect();
+
+        let d_excl = by_id["syn_bz_q_d1"];
+        assert_eq!(d_excl.disposition, Disposition::ExcludedRefMetadata);
+        assert!(!d_excl.certified_clean);
+        assert_eq!(d_excl.ref_matches.d1_assembly.len(), 1);
+        assert_eq!(d_excl.ref_matches.total_hits.d1_assembly, 1);
+
+        let raw_excl = raw_by_id["syn_bz_q_d1"];
+        assert_eq!(raw_excl["certified_clean"], serde_json::json!(false));
+        let totals_obj = raw_excl["ref_matches"]
+            .get("total_hits")
+            .expect("total_hits must be serialized when d1_assembly == 1")
+            .as_object()
+            .unwrap();
+        assert_eq!(totals_obj.len(), 1);
+        assert_eq!(totals_obj["d1_assembly"], serde_json::json!(1));
+
+        let d_clean = by_id["syn_bz_q_clean"];
+        assert_eq!(d_clean.disposition, Disposition::CertifiedClean);
+        assert!(d_clean.certified_clean);
+        let raw_clean = raw_by_id["syn_bz_q_clean"];
+        assert_eq!(raw_clean["certified_clean"], serde_json::json!(true));
+        assert!(raw_clean["ref_matches"].get("total_hits").is_none());
+    }
+
+    #[test]
+    fn summary_coverage_counts_fnv64_only_and_sha256_only_queries() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Covers Finding 18 (O01 at QueryCoverageCounts::observe): a query carrying only the
+        // 64-bit fnv64_k31 digest must count in claim_scope ref_exact_kset_digest coverage.
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(2015);
+
+        let ref_meta = dir.path().join("ref.jsonl");
+        write_jsonl_rows(
+            &ref_meta,
+            &[serde_json::json!({
+                "genome_id": "syn_o01_ref",
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "fnv64_k31": "0123456789abcdef",
+            })],
+        );
+        let idx_dir = dir.path().join("idx");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta],
+            out_dir: idx_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let q_meta = dir.path().join("q.jsonl");
+        write_jsonl_rows(
+            &q_meta,
+            &[
+                serde_json::json!({
+                    "genome_id": "syn_o01_q_fnv_only",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "fnv64_k31": "fedcba9876543210",
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_o01_q_sha_only",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sha256_k31": "a".repeat(64),
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_o01_q_none",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                }),
+            ],
+        );
+
+        let res = screen(&ScreenConfig {
+            references: vec![idx_dir],
+            query: q_meta,
+            out_dir: dir.path().join("out"),
+            ..Default::default()
+        })
+        .unwrap();
+        let kset_cov = res
+            .summary
+            .claim_scope
+            .checks_run
+            .iter()
+            .find(|c| c.check == "ref_exact_kset_digest")
+            .expect("ref_exact_kset_digest must appear in claim_scope.checks_run");
+        assert_eq!(kset_cov.references_covered, 1);
+        assert_eq!(kset_cov.queries_covered, 2);
+    }
+
+    #[test]
+    fn within_batch_near_dup_component_lists_mash_near_dup_reason() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Covers Finding 19 (R01 at reasons_from_mask): a near-copy component must list
+        // "mash_near_dup" in components.json edge_reasons.
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(2016);
+
+        let base_sk: Vec<u64> = (80_000..81_000).map(|x| x * 100).collect();
+        let mut near_sk = base_sk.clone();
+        near_sk[999] = u64::MAX - 101;
+        near_sk[998] = u64::MAX - 102;
+        near_sk.sort_unstable();
+
+        let (gca_shared, _, _) = g.asm_pair();
+        let sk_far_a: Vec<u64> = (90_000..91_000).map(|x| x * 100).collect();
+        let sk_far_b: Vec<u64> = (100_000..101_000).map(|x| x * 100).collect();
+
+        let q_meta = dir.path().join("q.jsonl");
+        write_jsonl_rows(
+            &q_meta,
+            &[
+                serde_json::json!({
+                    "genome_id": "syn_r01_m1",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": base_sk,
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_r01_m2",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": near_sk,
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_r01_a1",
+                    "species": "Escherichia coli",
+                    "assembly_accession": gca_shared,
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": sk_far_a,
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_r01_a2",
+                    "species": "Escherichia coli",
+                    "assembly_accession": gca_shared,
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": sk_far_b,
+                }),
+            ],
+        );
+
+        let out_dir = dir.path().join("out");
+        let res = screen(&ScreenConfig {
+            references: vec![],
+            query: q_meta,
+            out_dir: out_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let comps: Vec<BatchComponent> =
+            serde_json::from_slice(&std::fs::read(out_dir.join("components.json")).unwrap())
+                .unwrap();
+        assert_eq!(comps, res.components);
+        assert_eq!(comps.len(), 2);
+
+        let near_comp = comps
+            .iter()
+            .find(|c| c.representative_id == "syn_r01_m1")
+            .expect("near-dup component must be written");
+        assert_eq!(near_comp.members, vec!["syn_r01_m1", "syn_r01_m2"]);
+        assert_eq!(near_comp.edge_reasons, vec!["mash_near_dup".to_string()]);
+
+        let asm_comp = comps
+            .iter()
+            .find(|c| c.representative_id == "syn_r01_a1")
+            .expect("assembly component must be written");
+        assert_eq!(asm_comp.members, vec!["syn_r01_a1", "syn_r01_a2"]);
+        assert_eq!(
+            asm_comp.edge_reasons,
+            vec!["assembly_accession".to_string()]
+        );
+    }
 }
