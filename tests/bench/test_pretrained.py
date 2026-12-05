@@ -1007,9 +1007,10 @@ class PretrainedParsersTests(unittest.TestCase):
                             self.assertNotIn("tool_nonzero_exit", rec["reason"])
                             self.assertEqual(rec["reason"], expected_reason)
 
-            # Ruling 174 Item 2: non-integer finished_mark exit_code (0.0, False) cannot be hidden by caller exit_code=0,
-            # and non-integer byte_count cannot be hidden by caller output_byte_count=len(raw)
-            for bad_exit in (0.0, False):
+            # Ruling 174 Item 2 + Ruling 180 (Y03/Y06): non-integer finished_mark or caller exit_code
+            # cannot be hidden by caller exit_code=0 or misreported as conflicting_finished_run_mark,
+            # and non-integer byte_count or output_byte_count returns finished_mark_missing_byte_count
+            for bad_exit in (0.0, False, True, "0", 1.5):
                 expected_reason = f"tool_non_integer_exit_code:{type(bad_exit).__name__}"
                 pair_variants = [
                     (
@@ -1044,22 +1045,31 @@ class PretrainedParsersTests(unittest.TestCase):
                             self.assertIn("non_integer", rec["reason"])
                             self.assertEqual(rec["reason"], expected_reason)
 
-            for bad_bytes in (float(len(raw)), False):
-                with self.subTest(tool=tool_name, bad_bytes=bad_bytes, mode="mark_bad_bytes_with_int_kwarg"):
-                    recs = fn(
-                        text,
-                        gid,
-                        sp,
-                        drugs,
-                        reading,
-                        finished_mark={"run_completed": True, "exit_code": 0, "byte_count": bad_bytes, "sha256": digest},
-                        output_byte_count=len(raw),
-                    )
-                    self.assertEqual(len(recs), len(drugs))
-                    for rec in recs:
-                        validate_genome_call_record(rec)
-                        self.assertEqual(rec["call"], "failure")
-                        self.assertEqual(rec["reason"], "finished_mark_missing_byte_count")
+            for bad_bytes in (float(len(raw)), float(len(raw)) + 0.5, False, True, "0"):
+                byte_variants = [
+                    (
+                        "mark_bad_bytes_with_int_kwarg",
+                        {
+                            "finished_mark": {"run_completed": True, "exit_code": 0, "byte_count": bad_bytes, "sha256": digest},
+                            "output_byte_count": len(raw),
+                        },
+                    ),
+                    (
+                        "valid_mark_with_bad_kwarg_bytes",
+                        {
+                            "finished_mark": make_finished_run_mark(text, exit_code=0),
+                            "output_byte_count": bad_bytes,
+                        },
+                    ),
+                ]
+                for mode_name, kwargs in byte_variants:
+                    with self.subTest(tool=tool_name, bad_bytes=bad_bytes, mode=mode_name):
+                        recs = fn(text, gid, sp, drugs, reading, **kwargs)
+                        self.assertEqual(len(recs), len(drugs))
+                        for rec in recs:
+                            validate_genome_call_record(rec)
+                            self.assertEqual(rec["call"], "failure")
+                            self.assertEqual(rec["reason"], "finished_mark_missing_byte_count")
 
             # Actual non-zero integer exit codes (both +1 and -1, killing H09) produce tool_nonzero_exit:<int>
             for nonzero_exit in (1, -1):
@@ -1523,6 +1533,239 @@ class PretrainedParsersTests(unittest.TestCase):
                         validate_genome_call_record(rec)
                         self.assertEqual(rec["call"], "failure")
                         self.assertEqual(rec["reason"], f"{prefix}_json_root_not_object")
+
+    def test_ruling180_parser_fault_table_kills_z01_to_z17(self):
+        """Ruling 180: 15-fault parser test table killing Z01-Z07, Z09-Z10, and Z12-Z17
+        (testing all 3 spellings at StarAMR line 1130 for Z03)."""
+        gid = synthetic_genome_ids(1, seed=29)[0]
+        star_hdr = "Isolate ID\tQuality Module\tPredicted Phenotype\n"
+        kleb_hdr = "strain\tspecies\tBla_Carb_acquired\tFlq_mutations\n"
+        ok_tbp_qc = {
+            "status": "pass",
+            "target_qc": [{"percent_depth_pass": 100.0, "drugs": ["rifampicin"]}],
+        }
+
+        # Each row: (case_id, parser_fn, payload, species, drugs, reading, expected_calls, expected_reasons)
+        rows = [
+            # Z01: StarAMR "failed" token -> failure
+            (
+                "Z01_staramr_failed",
+                parse_staramr_summary_tsv,
+                star_hdr + f"{gid}\tPassed\tfailed\n",
+                "salmonella_enterica",
+                ["ampicillin", "ciprofloxacin"],
+                "tool_default",
+                {"ampicillin": "failure", "ciprofloxacin": "failure"},
+                {"ampicillin": "staramr_phenotype_failure", "ciprofloxacin": "staramr_phenotype_failure"},
+            ),
+            # Z02: StarAMR "unknown" token -> no_call
+            (
+                "Z02_staramr_unknown",
+                parse_staramr_summary_tsv,
+                star_hdr + f"{gid}\tPassed\tunknown\n",
+                "salmonella_enterica",
+                ["ampicillin", "ciprofloxacin"],
+                "tool_default",
+                {"ampicillin": "no_call", "ciprofloxacin": "no_call"},
+                {"ampicillin": "staramr_partial_or_no_call", "ciprofloxacin": "staramr_partial_or_no_call"},
+            ),
+            # Z03: StarAMR all 3 unsupported spellings at line 1130 -> unsupported
+            (
+                "Z03_staramr_unsupported",
+                parse_staramr_summary_tsv,
+                star_hdr + f"{gid}\tPassed\tunsupported\n",
+                "salmonella_enterica",
+                ["ampicillin", "ciprofloxacin"],
+                "tool_default",
+                {"ampicillin": "unsupported", "ciprofloxacin": "unsupported"},
+                {"ampicillin": "staramr_phenotype_unsupported", "ciprofloxacin": "staramr_phenotype_unsupported"},
+            ),
+            (
+                "Z03_staramr_not_supported_space",
+                parse_staramr_summary_tsv,
+                star_hdr + f"{gid}\tPassed\tnot supported\n",
+                "salmonella_enterica",
+                ["ampicillin", "ciprofloxacin"],
+                "tool_default",
+                {"ampicillin": "unsupported", "ciprofloxacin": "unsupported"},
+                {"ampicillin": "staramr_phenotype_unsupported", "ciprofloxacin": "staramr_phenotype_unsupported"},
+            ),
+            (
+                "Z03_staramr_not_supported_underscore",
+                parse_staramr_summary_tsv,
+                star_hdr + f"{gid}\tPassed\tnot_supported\n",
+                "salmonella_enterica",
+                ["ampicillin", "ciprofloxacin"],
+                "tool_default",
+                {"ampicillin": "unsupported", "ciprofloxacin": "unsupported"},
+                {"ampicillin": "staramr_phenotype_unsupported", "ciprofloxacin": "staramr_phenotype_unsupported"},
+            ),
+            # Z04: StarAMR <drug>:i token -> I on that drug, S on other drug
+            (
+                "Z04_staramr_colon_i",
+                parse_staramr_summary_tsv,
+                star_hdr + f"{gid}\tPassed\tampicillin:i\n",
+                "salmonella_enterica",
+                ["ampicillin", "ciprofloxacin"],
+                "tool_default",
+                {"ampicillin": "I", "ciprofloxacin": "S"},
+                {"ampicillin": "staramr_intermediate", "ciprofloxacin": None},
+            ),
+            # Z05: StarAMR bare "intermediate" token -> genome-wide I on every expected drug
+            (
+                "Z05_staramr_genome_intermediate",
+                parse_staramr_summary_tsv,
+                star_hdr + f"{gid}\tPassed\tintermediate\n",
+                "salmonella_enterica",
+                ["ampicillin", "ciprofloxacin"],
+                "tool_default",
+                {"ampicillin": "I", "ciprofloxacin": "I"},
+                {"ampicillin": "staramr_intermediate", "ciprofloxacin": "staramr_intermediate"},
+            ),
+            # Z06: Kleborate "failed" cell -> failure
+            (
+                "Z06_kleborate_failed",
+                parse_kleborate_tsv,
+                kleb_hdr + f"{gid}\tKlebsiella pneumoniae\tfailed\t-\n",
+                "klebsiella_pneumoniae",
+                ["Bla_Carb_acquired", "Flq_mutations"],
+                "tool_default",
+                {"Bla_Carb_acquired": "failure", "Flq_mutations": "S"},
+                {"Bla_Carb_acquired": "kleborate_cell_failure:failed", "Flq_mutations": None},
+            ),
+            # Z07: Kleborate "reduced_susceptibility" cell -> I
+            (
+                "Z07_kleborate_reduced_susceptibility",
+                parse_kleborate_tsv,
+                kleb_hdr + f"{gid}\tKlebsiella pneumoniae\treduced_susceptibility\t-\n",
+                "klebsiella_pneumoniae",
+                ["Bla_Carb_acquired", "Flq_mutations"],
+                "tool_default",
+                {"Bla_Carb_acquired": "I", "Flq_mutations": "S"},
+                {"Bla_Carb_acquired": "kleborate_intermediate", "Flq_mutations": None},
+            ),
+            # Z09: Mykrobe lower-case "s" -> failure (NOT S)
+            (
+                "Z09_mykrobe_lowercase_s",
+                parse_mykrobe_json,
+                json.dumps({gid: {"susceptibility": {"Rifampicin": {"predict": "s"}}}}),
+                "mycobacterium_tuberculosis",
+                ["Rifampicin"],
+                "tool_default",
+                {"Rifampicin": "failure"},
+                {"Rifampicin": "mykrobe_unknown_token_s"},
+            ),
+            # Z10: Mykrobe "F" -> no_call
+            (
+                "Z10_mykrobe_token_f",
+                parse_mykrobe_json,
+                json.dumps({gid: {"susceptibility": {"Rifampicin": {"predict": "F"}}}}),
+                "mycobacterium_tuberculosis",
+                ["Rifampicin"],
+                "tool_default",
+                {"Rifampicin": "no_call"},
+                {"Rifampicin": "mykrobe_uncalled_F"},
+            ),
+            # Z12: ResFinder entry with "errors" -> failure
+            (
+                "Z12_resfinder_entry_errors",
+                parse_resfinder_json,
+                json.dumps({"phenotypes": {"ampicillin": {"amr_resistant": False, "errors": ["contig_error"]}}}),
+                "escherichia_coli",
+                ["ampicillin"],
+                "pheno_default",
+                {"ampicillin": "failure"},
+                {"ampicillin": "resfinder_entry_failure"},
+            ),
+            # Z13: ResFinder entry with partial=True -> no_call
+            (
+                "Z13_resfinder_entry_partial",
+                parse_resfinder_json,
+                json.dumps({"phenotypes": {"ampicillin": {"amr_resistant": False, "partial": True}}}),
+                "escherichia_coli",
+                ["ampicillin"],
+                "pheno_default",
+                {"ampicillin": "no_call"},
+                {"ampicillin": "resfinder_partial_or_no_call"},
+            ),
+            # Z14: ResFinder acquired_resistant alone -> R under acquired_only
+            (
+                "Z14_resfinder_acquired_resistant_only",
+                parse_resfinder_json,
+                json.dumps({"phenotypes": {"ampicillin": {"amr_resistant": True, "acquired_resistant": True}}}),
+                "escherichia_coli",
+                ["ampicillin"],
+                "acquired_only",
+                {"ampicillin": "R"},
+                {"ampicillin": None},
+            ),
+            # Z15: TB-Profiler confidence "failed" -> failure
+            (
+                "Z15_tbprofiler_confidence_failed",
+                parse_tbprofiler_json,
+                json.dumps({
+                    "dr_variants": [
+                        {"type": "missense_variant", "indel_len": 0, "drugs": [{"drug": "rifampicin", "confidence": "failed"}]}
+                    ],
+                    "qc": ok_tbp_qc,
+                }),
+                "mycobacterium_tuberculosis",
+                ["rifampicin"],
+                "who_assoc",
+                {"rifampicin": "failure"},
+                {"rifampicin": "tbprofiler_drug_failure"},
+            ),
+            # Z16: TB-Profiler confidence "partial" -> no_call
+            (
+                "Z16_tbprofiler_confidence_partial",
+                parse_tbprofiler_json,
+                json.dumps({
+                    "dr_variants": [
+                        {"type": "missense_variant", "indel_len": 0, "drugs": [{"drug": "rifampicin", "confidence": "partial"}]}
+                    ],
+                    "qc": ok_tbp_qc,
+                }),
+                "mycobacterium_tuberculosis",
+                ["rifampicin"],
+                "who_assoc",
+                {"rifampicin": "no_call"},
+                {"rifampicin": "incomplete_target_coverage"},
+            ),
+            # Z17: TB-Profiler target_qc percent_depth_pass > 100.0 (150) -> failure
+            (
+                "Z17_tbprofiler_cov_over_100",
+                parse_tbprofiler_json,
+                json.dumps({
+                    "dr_variants": [],
+                    "qc": {"status": "pass", "target_qc": [{"percent_depth_pass": 150, "drugs": ["rifampicin"]}]},
+                }),
+                "mycobacterium_tuberculosis",
+                ["rifampicin"],
+                "who_assoc",
+                {"rifampicin": "failure"},
+                {"rifampicin": "tbprofiler_drug_failure"},
+            ),
+        ]
+
+        self.assertEqual(len(rows), 17)
+        for case_id, fn, payload, sp, drugs, reading, expected_calls, expected_reasons in rows:
+            with self.subTest(case=case_id):
+                recs = fn(
+                    payload,
+                    gid,
+                    sp,
+                    drugs,
+                    reading,
+                    finished_mark=make_finished_run_mark(payload),
+                )
+                self.assertEqual(len(recs), len(drugs), case_id)
+                by_drug = {r["tool_drug"]: r for r in recs}
+                self.assertEqual(set(by_drug.keys()), set(drugs), case_id)
+                for td in drugs:
+                    rec = by_drug[td]
+                    validate_genome_call_record(rec)
+                    self.assertEqual(rec["call"], expected_calls[td], f"{case_id}:{td}")
+                    self.assertEqual(rec.get("reason"), expected_reasons[td], f"{case_id}:{td}")
 
 
 class PretrainedExecutionAndProjectionTests(unittest.TestCase):
