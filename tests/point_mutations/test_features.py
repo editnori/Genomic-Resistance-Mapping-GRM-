@@ -1570,6 +1570,65 @@ class FoundationScoreAdapterTests(unittest.TestCase):
                     for sid in fx["samples"]:
                         self.assertNotIn(sid, str(ctx.exception))
 
+    def test_non_string_sample_id_at_every_position_refused_across_samples_snapshot_and_select_rows(self):
+        """Placing 42 or None at every sample ID index in a list or 1-D NumPy object array is refused with the exact type message by samples, snapshot, and _select_rows."""
+        expected_msg = "foundation adapter samples_ must be a 1-D sequence or 1-D numpy array of strings"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path, id_mode="genome_shape")
+            adapter = FT.FoundationScoreAdapter(
+                fx["foundation_doc"],
+                export_meta=fx["export_meta"],
+                pca_components=4,
+            )
+            base_samples = tuple(adapter.samples)
+            self.assertGreaterEqual(len(base_samples), 4)
+            idx = np.arange(min(4, len(base_samples)), dtype=np.int64)
+
+            for pos in range(len(base_samples)):
+                for bad_val in (42, None):
+                    bad_list = list(base_samples)
+                    bad_list[pos] = bad_val
+                    bad_arr = np.empty(len(base_samples), dtype=object)
+                    bad_arr[:] = base_samples
+                    bad_arr[pos] = bad_val
+
+                    for form_name, bad_samples in (("list", bad_list), ("numpy_object", bad_arr)):
+                        adapter.samples_ = bad_samples
+                        with self.assertRaises(FT.FeatureError) as ctx_s:
+                            _ = adapter.samples
+                        self.assertIs(type(ctx_s.exception), FT.FeatureError)
+                        self.assertEqual(
+                            str(ctx_s.exception),
+                            expected_msg,
+                            f"samples {form_name} pos={pos} val={bad_val!r}",
+                        )
+
+                        adapter.samples_ = bad_samples
+                        with self.assertRaises(FT.FeatureError) as ctx_sn:
+                            adapter.snapshot()
+                        self.assertIs(type(ctx_sn.exception), FT.FeatureError)
+                        self.assertEqual(
+                            str(ctx_sn.exception),
+                            expected_msg,
+                            f"snapshot {form_name} pos={pos} val={bad_val!r}",
+                        )
+
+                        adapter.samples_ = bad_samples
+                        with FT.active_export_sample_order(base_samples):
+                            with self.assertRaises(FT.FeatureError) as ctx_sr:
+                                adapter._select_rows(idx)
+                        self.assertIs(type(ctx_sr.exception), FT.FeatureError)
+                        self.assertEqual(
+                            str(ctx_sr.exception),
+                            expected_msg,
+                            f"_select_rows {form_name} pos={pos} val={bad_val!r}",
+                        )
+
+            adapter.samples_ = base_samples
+            self.assertEqual(adapter.samples, base_samples)
+            self.assertIsNone(FT._ACTIVE_EXPORT_SAMPLES.get())
+
 
 if __name__ == "__main__":
     unittest.main()
