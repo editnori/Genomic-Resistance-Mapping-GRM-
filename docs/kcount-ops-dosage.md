@@ -14,15 +14,43 @@ This page documents streaming k-mer set algebra (`grm kcount op`), matrix export
 ### Guardrails and metadata contracts
 
 - **Column cap (`REVIEWED_COLUMNS = 4,096`):** Enforced before opening any input file so passing more than 4,096 paths fails immediately without touching the filesystem.
-- **Input integrity and equal `k`:** Stored SHA-256 header digests on `.grk` and `.ktab` inputs are verified on open (`AnyTableReader::open`), decoded `.ktab` counts are checked against header `min_count`, `max_count_observed`, and `saturated_counts <= counts_at_cap`, on-disk digest slots and file lengths are re-verified after decoding before writing output, and inputs with unequal `k` are rejected. Legacy `.kset` v1 inputs carry no digest and pass unchecked; the unchecked-v1 opt-in flag and checks from pull request #220 come to `op` and `matrix-export` in a later pull request.
-- **Output extension check:** Output paths must end in `.ktab` by default, or `.grk` when `--presence-only` is set; mismatched extensions are refused.
+- **Input integrity and equal `k`:** Stored SHA-256 header digests on `.grk` and `.ktab` inputs are verified on open (`AnyTableReader::open`), decoded `.ktab` counts are checked against header `min_count`, `max_count_observed`, and `saturated_counts <= counts_at_cap`, on-disk digest slots and file lengths are re-verified after decoding before finalizing output, and inputs with unequal `k` are rejected. Because legacy `.kset` v1 (`GRMKSET1`) carries no header checksum, `grm kcount op` refuses any `.kset` v1 input unless `--allow-unchecked-kset` is passed explicitly; with `--allow-unchecked-kset`, every decoded key in every bucket (`0..1024`) is validated to be strictly ascending, to belong to its bucket, to lie strictly below `4^k`, and to unmix to a canonical k-mer (though because `.kset` v1 carries no checksum, a flipped gap byte that still leaves decoded keys sorted, canonical, and in their bucket passes that check).
+- **Output extension check and input-overwrite guard:** Output paths must end in `.ktab` by default, or `.grk` when `--presence-only` is set; mismatched extensions, symlink targets, and outputs resolving to any input file are refused.
+- **Streaming one-bucket-at-a-time per-run staging writer:** `grm kcount op` streams each finished bucket directly into a unique per-run sibling staging file (`<out>.part.<pid>.<seq>.<nanos>`) created with `create_new` (`O_CREAT | O_EXCL | O_NOFOLLOW`, mode `0o600`, retrying on `AlreadyExists` and never deleting another run's staging file) using single-bucket reusable buffers rather than buffering all 1,024 output buckets in RAM. Each run renames its own unique staging file alone over `<out>` only after all 1,024 buckets decode and input `.ktab` totals and digest slots re-verify; the finished table keeps file mode `0600` (where `main` gave `0644`), and an output name over `220` bytes can be refused, since the staging name adds up to `35` bytes. Three operational properties apply:
+  - **Sudden stops:** Normal error exits remove only that run's own staging file and any newly created empty parent directories automatically without modifying an existing file at `<out>`. By contrast, `KILL`, `TERM`, `Ctrl-C`, or power loss can leave the run's staging file (`<out>.part.<...>`) inside any directories the run made, and no rerun removes it; a rerun neither blocks on it nor copies it to `<out>`, and keeps each such file, which can be as large as the output. Any leftover staging file can be removed by hand once no run writes that output.
+  - **Counted `.ktab` disk headroom:** For counted `.ktab` outputs, encoded bucket counts spill lazily to an anonymous unlinked temporary file in the output directory only after a non-1 count appears, and are appended before rewinding to write header offsets and the streaming 32-byte SHA-256 digest; a counted `.ktab` output therefore needs temporary disk space in the output directory for its spilled count bytes in addition to the staging table file.
+  - **Working memory scaling:** Working memory grows with the number of input tables (one streaming reader per input, up to `4,096`) and the size of the largest single output bucket rather than the whole output table. The benchmark memory figure below holds for keys spread over every bucket; memory follows the largest bucket when keys crowd into one.
+- **Reproducible streaming benchmark (`origin/main` `4842fc80` vs streaming writer):** Measured side by side with `/usr/bin/time -v` on one exact synthetic pair of `32,000,000`-base FASTA files generated with seeds `11` and `12` using the script below and counted with `grm kcount count --k 31 --min-count 1` (`seed11.ktab`: `154,528,602` bytes / `147.37 MiB`, `31,999,970` k-mers; `seed12.ktab`: `154,528,816` bytes / `147.37 MiB`, `31,999,970` k-mers):
+
+```python
+"""One seeded made-up random sequence as FASTA. usage: fasta.py <seed> <bases> <out>"""
+import random, sys
+seed, n, out = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+rng = random.Random(seed)
+with open(out, "w") as f:
+    f.write(">r1\n")
+    left = n
+    while left > 0:
+        m = min(left, 1 << 20)
+        s = "".join(rng.choices("ACGT", k=m))
+        for i in range(0, m, 80):
+            f.write(s[i:i + 80] + "\n")
+        left -= m
+```
+
+| Command (`seed11.ktab` + `seed12.ktab`, `k = 31`) | Output size (`n_kmers_out`) | `main` (`4842fc80`) peak RSS / wall | Streaming (`HEAD`) peak RSS / wall | `cmp` vs `main` |
+|---|---:|---:|---:|---|
+| `op union` (`.ktab`) | `301,036,668` B (`287.09 MiB`, `63,999,940`) | `304,896 KiB` (`297.75 MiB`) / `8.51 s` | `9,088 KiB` (`8.88 MiB`) / `7.96 s` | byte-identical |
+| `op union` (`.ktab`, `ulimit -v 32768`) | `301,036,668` B (`287.09 MiB`, `63,999,940`) | n/a (exceeds `32 MiB` cap) | `9,216 KiB` (`9.00 MiB`) / `8.10 s` | byte-identical |
+| `op intersect` (`.ktab`) | `20,582` B (`20.10 KiB`, `0`) | `7,808 KiB` (`7.63 MiB`) / `3.97 s` | `7,808 KiB` (`7.63 MiB`) / `4.05 s` | byte-identical |
+| `op union --presence-only` (`.grk`) | `301,028,460` B (`287.08 MiB`, `63,999,940`) | `304,896 KiB` (`297.75 MiB`) / `8.74 s` | `9,216 KiB` (`9.00 MiB`) / `7.69 s` | byte-identical |
 - **Presence-only `.ktab` outputs:** When writing `.ktab` (without `--presence-only`), `op` writes the `.ktab` as presence-only whenever every emitted count is `1` or the output is empty (`n_kmers_out == 0`). Because reads dosage requires a non-presence-only `.ktab`, `grm kcount dosage` and `grm kcount matrix-export --mode dosage` refuse such an output under a `reads` core panel.
 - **Modality propagation:** Output headers record `reads` if every input records `reads`, `assembly` if every input records `assembly`, and `unknown` otherwise (including any `.kset` v1 input or mixed modalities).
 - **Default sample naming:** When `--name` is omitted, output headers and JSON summaries record `"sample"`. Input file stems and paths are never copied into outputs. Explicit `--name` values containing control characters (ASCII `0x00..=0x1f`, `0x7f`, or Unicode C1 controls) are refused.
 
 ## 2. Matrix export capped at 4,096 tables (`grm kcount matrix-export`)
 
-`grm kcount matrix-export` checks `REVIEWED_COLUMNS` (`4,096`) before opening any core panel or input table, then streams 1 to `4,096` input tables (`.grk` and `.ktab` inputs are verified by header SHA-256; `.kset` v1 inputs carry no digest and pass unchecked, and `#220`'s unchecked-v1 flag and checks come to `op` and `matrix-export` in a later pull request) bucket by bucket into four deterministic files under `--out-dir` (`missing_mask.tsv`, `features.tsv`, and `matrix.tsv` are staged as `.part` files and finalized only after all buckets decode and `.ktab` header totals validate, leaving no partial output files behind on mid-stream errors):
+`grm kcount matrix-export` checks `REVIEWED_COLUMNS` (`4,096`) before opening any core panel or input table, then streams 1 to `4,096` input tables (`.grk` and `.ktab` inputs are verified by header SHA-256; legacy `.kset` v1 inputs are refused unless `--allow-unchecked-kset` is passed explicitly, in which case every decoded v1 key in every bucket is validated to be strictly ascending, in its bucket, strictly below `4^k`, and canonical, with the same no-checksum caveat as `grm kcount archive` and `grm kcount op`; `--mode dosage` always refuses `.kset` v1 even when `--allow-unchecked-kset` is set) bucket by bucket into four deterministic files under `--out-dir` (`missing_mask.tsv`, `features.tsv`, and `matrix.tsv` are staged as `.part` files and finalized only after all buckets decode and `.ktab` header totals validate, leaving no partial output files behind on mid-stream errors):
 
 - `features.tsv`: `feature_idx`, `mixed_key_hex`, `kmer_seq`, `support`. `support` counts raw table presence across all input tables, including samples flagged `missing_core_coverage = 1` in `--mode dosage`.
 - `matrix.tsv`:
@@ -69,10 +97,10 @@ The resulting `CorePanel` JSON records its canonical `panel_sha256` (covering `f
 ## 4. CLI usage
 
 ```text
-grm kcount op union     --input <T1> --input <T2> [...] --out <OUT.ktab|OUT.grk> [--name <NAME>] [--presence-only] [--allow-saturation]
-grm kcount op intersect --input <T1> --input <T2> [...] --out <OUT.ktab|OUT.grk> [--name <NAME>] [--presence-only]
-grm kcount op diff      --input <T1> --input <T2> [...] --out <OUT.ktab|OUT.grk> [--name <NAME>] [--presence-only]
-grm kcount op symdiff   --input <T1> --input <T2> [...] --out <OUT.ktab|OUT.grk> [--name <NAME>] [--presence-only] [--allow-saturation]
+grm kcount op union     --input <T1> --input <T2> [...] --out <OUT.ktab|OUT.grk> [--name <NAME>] [--presence-only] [--allow-saturation] [--allow-unchecked-kset]
+grm kcount op intersect --input <T1> --input <T2> [...] --out <OUT.ktab|OUT.grk> [--name <NAME>] [--presence-only] [--allow-unchecked-kset]
+grm kcount op diff      --input <T1> --input <T2> [...] --out <OUT.ktab|OUT.grk> [--name <NAME>] [--presence-only] [--allow-unchecked-kset]
+grm kcount op symdiff   --input <T1> --input <T2> [...] --out <OUT.ktab|OUT.grk> [--name <NAME>] [--presence-only] [--allow-saturation] [--allow-unchecked-kset]
 
 grm kcount matrix-export --input <T1> [--input <T2> ...] --out-dir <DIR> \
   [--mode pa|counts|dosage] [--layout sparse|dense] \
@@ -80,7 +108,8 @@ grm kcount matrix-export --input <T1> [--input <T2> ...] --out-dir <DIR> \
   [--min-prevalence <F>] [--max-prevalence <F>] \
   [--sample-names <S1,S2,...>] \
   [--core-panel <PANEL.json>] [--input-type reads|assembly] [--expected-fold-id <ID>] \
-  [--min-count <N>] [--min-core-depth <F>] [--min-core-breadth <F>]
+  [--min-count <N>] [--min-core-depth <F>] [--min-core-breadth <F>] \
+  [--allow-unchecked-kset]
 
 grm kcount build-core-panel --input <T1> [--input <T2> ...] --k <5..=64> \
   --input-type reads|assembly [--min-prevalence <F>] [--max-copy-factor <F>] \

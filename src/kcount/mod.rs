@@ -287,14 +287,22 @@ pub enum KcountCommand {
     },
     /// Streaming bucket-by-bucket set algebra (`union`, `intersect`, `diff`,
     /// `symdiff`) across 2 to 4,096 `.kset` v1, `.grk`, or `.ktab` tables.
-    /// `.kset` v1 inputs carry no digest and pass unchecked.
+    /// Refuses legacy `.kset` v1 (`GRMKSET1`, no header checksum) inputs
+    /// unless `--allow-unchecked-kset` is passed (validating every decoded
+    /// key; because `.kset` v1 carries no checksum, a flipped gap byte that
+    /// still leaves decoded keys sorted, canonical, and in their bucket
+    /// passes this check).
     Op {
         #[command(subcommand)]
         action: OpCommand,
     },
     /// Stream a sparse or dense feature matrix (`pa`, `counts`, or `dosage`)
     /// capped at 4,096 tables (1 to 4,096 inputs), defaulting column names to
-    /// `"s000001"`.. `.kset` v1 inputs carry no digest and pass unchecked.
+    /// `"s000001"`.. Refuses legacy `.kset` v1 (`GRMKSET1`, no header
+    /// checksum) inputs unless `--allow-unchecked-kset` is passed (validating
+    /// every decoded key; because `.kset` v1 carries no checksum, a flipped
+    /// gap byte that still leaves decoded keys sorted, canonical, and in
+    /// their bucket passes this check).
     MatrixExport {
         /// One to 4,096 input tables (`.kset` v1, `.grk`, or `.ktab`; `--mode
         /// dosage` requires verified counted `.ktab` tables matching the core
@@ -353,6 +361,13 @@ pub enum KcountCommand {
         /// Minimum fraction of core k-mers detected in `--mode dosage`.
         #[arg(long, default_value_t = 0.80)]
         min_core_breadth: f64,
+        /// Explicitly accept legacy `.kset` v1 (`GRMKSET1`) inputs, which
+        /// carry no header checksum, validating every decoded key; because
+        /// `.kset` v1 carries no checksum, a flipped gap byte that still
+        /// leaves decoded keys sorted, canonical, and in their bucket passes
+        /// this check.
+        #[arg(long)]
+        allow_unchecked_kset: bool,
     },
     /// Build a single-copy core k-mer panel JSON with canonical `panel_sha256`
     /// from 1 to 4,096 training-fold tables (caller must exclude held-out test
@@ -476,6 +491,13 @@ pub enum OpCommand {
         /// failing.
         #[arg(long)]
         allow_saturation: bool,
+        /// Explicitly accept legacy `.kset` v1 (`GRMKSET1`) inputs, which
+        /// carry no header checksum, validating every decoded key; because
+        /// `.kset` v1 carries no checksum, a flipped gap byte that still
+        /// leaves decoded keys sorted, canonical, and in their bucket passes
+        /// this check.
+        #[arg(long)]
+        allow_unchecked_kset: bool,
     },
     /// Intersection of 2 to 4,096 tables (minimum count across inputs).
     Intersect {
@@ -491,6 +513,13 @@ pub enum OpCommand {
         /// Write presence-only `.grk` output instead of counted `.ktab`.
         #[arg(long)]
         presence_only: bool,
+        /// Explicitly accept legacy `.kset` v1 (`GRMKSET1`) inputs, which
+        /// carry no header checksum, validating every decoded key; because
+        /// `.kset` v1 carries no checksum, a flipped gap byte that still
+        /// leaves decoded keys sorted, canonical, and in their bucket passes
+        /// this check.
+        #[arg(long)]
+        allow_unchecked_kset: bool,
     },
     /// Set difference: keys in input 0 absent from all subsequent inputs.
     Diff {
@@ -506,6 +535,13 @@ pub enum OpCommand {
         /// Write presence-only `.grk` output instead of counted `.ktab`.
         #[arg(long)]
         presence_only: bool,
+        /// Explicitly accept legacy `.kset` v1 (`GRMKSET1`) inputs, which
+        /// carry no header checksum, validating every decoded key; because
+        /// `.kset` v1 carries no checksum, a flipped gap byte that still
+        /// leaves decoded keys sorted, canonical, and in their bucket passes
+        /// this check.
+        #[arg(long)]
+        allow_unchecked_kset: bool,
     },
     /// Symmetric difference: keys present in an odd number of inputs (counts
     /// summed with checked `u64` arithmetic; capped at `2^32 - 1` only under
@@ -528,6 +564,13 @@ pub enum OpCommand {
         /// failing.
         #[arg(long)]
         allow_saturation: bool,
+        /// Explicitly accept legacy `.kset` v1 (`GRMKSET1`) inputs, which
+        /// carry no header checksum, validating every decoded key; because
+        /// `.kset` v1 carries no checksum, a flipped gap byte that still
+        /// leaves decoded keys sorted, canonical, and in their bucket passes
+        /// this check.
+        #[arg(long)]
+        allow_unchecked_kset: bool,
     },
 }
 
@@ -969,52 +1012,76 @@ pub fn run_cli(args: KcountArgs) -> Result<()> {
             Ok(())
         }
         KcountCommand::Op { action } => {
-            let (op, input, out, name, presence_only, allow_saturation) = match action {
-                OpCommand::Union {
-                    input,
-                    out,
-                    name,
-                    presence_only,
-                    allow_saturation,
-                } => (
-                    SetOp::Union,
-                    input,
-                    out,
-                    name,
-                    presence_only,
-                    allow_saturation,
-                ),
-                OpCommand::Intersect {
-                    input,
-                    out,
-                    name,
-                    presence_only,
-                } => (SetOp::Intersect, input, out, name, presence_only, false),
-                OpCommand::Diff {
-                    input,
-                    out,
-                    name,
-                    presence_only,
-                } => (SetOp::Diff, input, out, name, presence_only, false),
-                OpCommand::Symdiff {
-                    input,
-                    out,
-                    name,
-                    presence_only,
-                    allow_saturation,
-                } => (
-                    SetOp::SymDiff,
-                    input,
-                    out,
-                    name,
-                    presence_only,
-                    allow_saturation,
-                ),
-            };
+            let (op, input, out, name, presence_only, allow_saturation, allow_unchecked_kset) =
+                match action {
+                    OpCommand::Union {
+                        input,
+                        out,
+                        name,
+                        presence_only,
+                        allow_saturation,
+                        allow_unchecked_kset,
+                    } => (
+                        SetOp::Union,
+                        input,
+                        out,
+                        name,
+                        presence_only,
+                        allow_saturation,
+                        allow_unchecked_kset,
+                    ),
+                    OpCommand::Intersect {
+                        input,
+                        out,
+                        name,
+                        presence_only,
+                        allow_unchecked_kset,
+                    } => (
+                        SetOp::Intersect,
+                        input,
+                        out,
+                        name,
+                        presence_only,
+                        false,
+                        allow_unchecked_kset,
+                    ),
+                    OpCommand::Diff {
+                        input,
+                        out,
+                        name,
+                        presence_only,
+                        allow_unchecked_kset,
+                    } => (
+                        SetOp::Diff,
+                        input,
+                        out,
+                        name,
+                        presence_only,
+                        false,
+                        allow_unchecked_kset,
+                    ),
+                    OpCommand::Symdiff {
+                        input,
+                        out,
+                        name,
+                        presence_only,
+                        allow_saturation,
+                        allow_unchecked_kset,
+                    } => (
+                        SetOp::SymDiff,
+                        input,
+                        out,
+                        name,
+                        presence_only,
+                        allow_saturation,
+                        allow_unchecked_kset,
+                    ),
+                };
             let cfg = SetOpConfig {
                 sample_name: name.unwrap_or_else(|| DEFAULT_SAMPLE_NAME.to_string()),
                 presence_only_out: presence_only,
                 allow_saturation,
+                allow_unchecked_kset,
             };
             let summary = run_set_op(op, &input, &out, &cfg)?;
             println!("{}", serde_json::to_string_pretty(&summary)?);
@@ -1036,6 +1103,7 @@ pub fn run_cli(args: KcountArgs) -> Result<()> {
             min_count,
             min_core_depth,
             min_core_breadth,
+            allow_unchecked_kset,
         } => {
             ensure!(!input.is_empty(), "matrix-export requires at least 1 input");
             ensure_reviewed(input.len(), REVIEWED_COLUMNS)?;
@@ -1065,6 +1133,7 @@ pub fn run_cli(args: KcountArgs) -> Result<()> {
                     min_core_depth,
                     min_core_breadth,
                 },
+                allow_unchecked_kset,
             };
             let manifest = export_matrix(&input, &out_dir, &cfg)?;
             println!("{}", serde_json::to_string_pretty(&manifest)?);

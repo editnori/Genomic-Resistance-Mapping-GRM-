@@ -3190,7 +3190,7 @@ fn help_lists_kcount_subcommands_n01() {
         "export (`matrix-export`)",
         "build core panels (`build-core-panel`)",
         "extract dosage (`dosage`)",
-        "`.kset` v1 carries no digest and passes unchecked in `op` and `matrix-export`",
+        "`archive`, `op`, and `matrix-export` refuse unchecked `.kset` v1 without `--allow-unchecked-kset`",
     ] {
         assert!(
             norm.contains(expected),
@@ -3338,17 +3338,29 @@ fn help_lists_kcount_subcommands_n01() {
 
 #[test]
 fn help_states_the_unchecked_kset_v1_note_h01() {
-    for args in [["kcount", "op"], ["kcount", "matrix-export"]] {
-        let h = help_text(&args);
+    for args in [&["kcount", "op"][..], &["kcount", "matrix-export"][..]] {
+        let h = help_text(args);
         assert!(
-            h.contains("`.kset` v1 inputs carry no digest and pass unchecked"),
-            "{args:?} help must carry the unchecked .kset v1 note, got: {h}"
+            h.contains("Refuses legacy `.kset` v1 (`GRMKSET1`, no header checksum) inputs unless `--allow-unchecked-kset` is passed"),
+            "{args:?} help must state the unchecked .kset v1 opt-in refusal, got: {h}"
         );
     }
+    for sub in ["union", "intersect", "diff", "symdiff"] {
+        let h = help_text(&["kcount", "op", sub]);
+        assert!(
+            h.contains("--allow-unchecked-kset") && h.contains("no header checksum"),
+            "kcount op {sub} help must document --allow-unchecked-kset, got: {h}"
+        );
+    }
+    let hm = help_text(&["kcount", "matrix-export"]);
+    assert!(
+        hm.contains("--allow-unchecked-kset"),
+        "matrix-export help must list --allow-unchecked-kset, got: {hm}"
+    );
     let h = help_text(&["kcount"]);
     assert!(
-        h.contains("`.kset` v1 carries no digest and passes unchecked in `op` and `matrix-export`"),
-        "kcount help must carry the unchecked .kset v1 note, got: {h}"
+        h.contains("`archive`, `op`, and `matrix-export` refuse unchecked `.kset` v1 without `--allow-unchecked-kset`"),
+        "kcount help must state the unchecked .kset v1 opt-in refusal, got: {h}"
     );
 }
 
