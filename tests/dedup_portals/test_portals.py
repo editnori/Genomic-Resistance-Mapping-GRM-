@@ -1406,7 +1406,7 @@ class PortalNormalizersTest(unittest.TestCase):
             (
                 "unclosed_eof",
                 None,
-                None,
+                ": row 3: CSV parse error: unexpected end of data",
                 f"BioSample_ID,species,strain\n"
                 f'{b1},Escherichia coli,"SYN-UNCLOSED\n'
                 f"{b2},Escherichia coli,SYN-SWALLOWED\n",
@@ -1414,7 +1414,7 @@ class PortalNormalizersTest(unittest.TestCase):
             (
                 "mid_row_stray_quote_merging_rows",
                 None,
-                None,
+                ": row 3: CSV parse error: ',' expected after '\"'",
                 f"BioSample_ID,species,strain\n"
                 f'{b1},"Escherichia coli,SYN-BAD\n'
                 f'{b2},"Klebsiella pneumoniae",SYN-NEXT\n',
@@ -1422,7 +1422,7 @@ class PortalNormalizersTest(unittest.TestCase):
             (
                 "stray_quote_after_closing_quote",
                 None,
-                None,
+                ": row 2: CSV parse error: ',' expected after '\"'",
                 f"BioSample_ID,species,strain\n"
                 f'{b1},Escherichia coli,"SYN-Q"trailing\n'
                 f"{b2},Escherichia coli,SYN-OK\n",
@@ -1514,8 +1514,9 @@ class PortalNormalizersTest(unittest.TestCase):
                         delimiter=delim_override,
                         portal="ebi_amr",
                     )
-                if expected_msg is not None:
-                    self.assertIn(expected_msg, str(ctx.exception), name)
+                self.assertIsNotNone(expected_msg, name)
+                self.assertNotEqual(expected_msg, "", name)
+                self.assertIn(expected_msg, str(ctx.exception), name)
 
                 out_path = tdir / f"out_{name}.jsonl"
                 cli_args = ["--portal", "ebi_amr", "--input", str(bad_csv), "--out", str(out_path)]
@@ -1526,8 +1527,7 @@ class PortalNormalizersTest(unittest.TestCase):
                 err_lines = [ln for ln in proc.stderr.splitlines() if ln.strip()]
                 self.assertEqual(len(err_lines), 1, f"{name}: expected 1 stderr line, got {proc.stderr}")
                 self.assertNotIn("Traceback", proc.stderr)
-                if expected_msg is not None:
-                    self.assertIn(expected_msg, proc.stderr, name)
+                self.assertIn(expected_msg, proc.stderr, name)
                 self.assertFalse(out_path.exists(), f"{name}: failed run must not write output")
 
             # A valid one-line quoted CSV field holding len(header) delimiters (3 commas in
@@ -1652,6 +1652,43 @@ class PortalNormalizersTest(unittest.TestCase):
                 proc_sp.stderr,
             )
             self.assertEqual(len(out_sp.read_text(encoding="utf-8").splitlines()), 19)
+
+            # Same 20-record short-row stray-pair CSV with lone CR (\r, no \n) line breaks.
+            short_pair_cr_csv = tdir / "ebi_20_short_pair_cr.csv"
+            raw_cr_bytes = ("\r".join(lines_20) + "\r").encode("utf-8")
+            self.assertNotIn(b"\n", raw_cr_bytes)
+            self.assertIn(b"\r", raw_cr_bytes)
+            short_pair_cr_csv.write_bytes(raw_cr_bytes)
+
+            rows_sp_cr, raw_sp_cr = portals.read_table_rows_with_count(short_pair_cr_csv, portal="ebi_amr")
+            self.assertEqual(raw_sp_cr, 19)
+            self.assertEqual(len(rows_sp_cr), 19)
+            self.assertIn("\r", str(rows_sp_cr[5]["species"]))
+            self.assertNotIn("\n", str(rows_sp_cr[5]["species"]))
+            recs_sp_cr, _, stats_sp_cr = portals.normalize_row_batches(
+                "ebi_amr",
+                [(str(short_pair_cr_csv), None, rows_sp_cr, raw_sp_cr)],
+            )
+            self.assertEqual(len(recs_sp_cr), 19)
+            self.assertEqual(stats_sp_cr["rows_in"], 19)
+            self.assertEqual(stats_sp_cr["rows_out"], 19)
+            self.assertEqual(stats_sp_cr["rows_merged"], 0)
+            self.assertEqual(stats_sp_cr["rows_refused"], 0)
+            self.assertEqual(stats_sp_cr["rows_multiline"], 1)
+            self.assertEqual(stats_sp_cr["per_file"][0]["rows_multiline"], 1)
+
+            out_sp_cr = tdir / "out_short_pair_cr.jsonl"
+            proc_sp_cr = _run_cli(["--portal", "ebi_amr", "--input", str(short_pair_cr_csv), "--out", str(out_sp_cr)])
+            self.assertEqual(proc_sp_cr.returncode, 0, proc_sp_cr.stderr)
+            self.assertIn(
+                f"ebi_amr file {short_pair_cr_csv}: rows_in=19 rows_out=19 rows_merged=0 rows_refused=0 rows_multiline=1",
+                proc_sp_cr.stderr,
+            )
+            self.assertIn(
+                f"ebi_amr: rows_in=19 rows_out=19 rows_merged=0 rows_refused=0 rows_multiline=1 -> {out_sp_cr}",
+                proc_sp_cr.stderr,
+            )
+            self.assertEqual(len(out_sp_cr.read_text(encoding="utf-8").splitlines()), 19)
 
             # File with zero multiline fields reports rows_multiline == 0.
             plain_csv = tdir / "ebi_5_plain.csv"
@@ -1840,11 +1877,15 @@ class PortalNormalizersTest(unittest.TestCase):
                 for idx, obj in enumerate(objs):
                     self.assertEqual(cli_recs[ids[idx]]["fasta_path"], obj["fasta_path"], f"{tag}:{idx}")
 
-            # (2) Synonym merge TSVs with raw U+0085, U+2028, and U+2029 inside and at field edges.
+            # (2) Synonym merge TSVs (LF, CRLF, and lone-CR) with raw U+0085, U+2028, and
+            # U+2029 inside and at field edges.
             s1, e1 = g.acc("SAMEA"), g.acc("ERS")
             s2, e2 = g.acc("SAMEA"), g.acc("ERS")
             s3, e3 = g.acc("SAMEA"), g.acc("ERS")
             s4, e4 = g.acc("SAMEA"), g.acc("ERS")
+            s5, e5 = g.acc("SAMEA"), g.acc("ERS")
+            s6, e6 = g.acc("SAMEA"), g.acc("ERS")
+            s7, e7 = g.acc("SAMEA"), g.acc("ERS")
             raw_pairs = [
                 ("sample", f"{s1}\x85MID", f"{e1}\x85MID"),
                 ("sample", f"{s2}\u2028MID", f"{e2}\u2028MID"),
@@ -1852,8 +1893,15 @@ class PortalNormalizersTest(unittest.TestCase):
                 ("run_to_sample", f"{s4}\x85", f"{e4}\u2028"),
                 ("run_to_sample", f"\u2029{s1}", "\u2029"),
             ]
+            syn_c_pairs = [
+                ("sample", f"{s5}\x85CR", f"{e5}\x85CR"),
+                ("sample", f"{s6}\u2028CR", f"{e6}\u2028CR"),
+                ("run_to_sample", f"{s7}\u2029CR", f"{e7}\u2029CR"),
+            ]
+            all_raw_pairs = raw_pairs + syn_c_pairs
             syn_a = tdir / "syn_unicode_a.tsv"
             syn_b = tdir / "syn_unicode_b.tsv"
+            syn_c = tdir / "syn_unicode_c.tsv"
             syn_a_bytes = (
                 "kind\taccession_a\taccession_b\n"
                 + "\n".join(f"{k}\t{a}\t{b}" for k, a, b in raw_pairs[:3])
@@ -1864,14 +1912,25 @@ class PortalNormalizersTest(unittest.TestCase):
                 + "\r\n".join(f"{k}\t{a}\t{b}" for k, a, b in raw_pairs[3:])
                 + "\r\n"
             ).encode("utf-8")
+            syn_c_bytes = (
+                "kind\taccession_a\taccession_b\r"
+                + "\r".join(f"{k}\t{a}\t{b}" for k, a, b in syn_c_pairs)
+                + "\r"
+            ).encode("utf-8")
             self.assertIn(b"\xc2\x85", syn_a_bytes)
             self.assertIn(b"\xe2\x80\xa8", syn_a_bytes)
             self.assertIn(b"\xe2\x80\xa9", syn_a_bytes)
+            self.assertNotIn(b"\n", syn_c_bytes)
+            self.assertIn(b"\r", syn_c_bytes)
+            self.assertIn(b"\xc2\x85", syn_c_bytes)
+            self.assertIn(b"\xe2\x80\xa8", syn_c_bytes)
+            self.assertIn(b"\xe2\x80\xa9", syn_c_bytes)
             syn_a.write_bytes(syn_a_bytes)
             syn_b.write_bytes(syn_b_bytes)
+            syn_c.write_bytes(syn_c_bytes)
 
             expected_rows = []
-            for k, a, b in raw_pairs:
+            for k, a, b in all_raw_pairs:
                 k_norm, a_norm, b_norm = k.lower(), a.upper(), b.upper()
                 if k_norm in ("sample", "study", "assembly") and b_norm < a_norm:
                     a_norm, b_norm = b_norm, a_norm
@@ -1881,18 +1940,51 @@ class PortalNormalizersTest(unittest.TestCase):
             ]
 
             merged_api = tdir / "syn_merged_api.tsv"
-            n_merged = portals.merge_synonym_tsvs([syn_a, syn_b], merged_api)
+            n_merged = portals.merge_synonym_tsvs([syn_a, syn_b, syn_c], merged_api)
             self.assertEqual(n_merged, len(expected_rows))
             api_lines = portals._split_cr_lf_lines(merged_api.read_text(encoding="utf-8"))
             self.assertEqual(api_lines, expected_lines)
 
             merged_cli = tdir / "syn_merged_cli.tsv"
             proc_syn = _run_cli([
-                "--merge-synonyms", str(syn_a), str(syn_b),
+                "--merge-synonyms", str(syn_a), str(syn_b), str(syn_c),
                 "--synonym-out", str(merged_cli),
             ])
             self.assertEqual(proc_syn.returncode, 0, proc_syn.stderr)
             self.assertEqual(merged_cli.read_bytes(), merged_api.read_bytes())
+
+    def test_jsonl_crlf_invalid_json_reports_physical_row_number(self):
+        # All inputs, genome ids, and accessions in this test are synthetic/made-up.
+        # CRLF line breaks in JSONL count as one line break each, so invalid JSON on
+        # the 3rd physical line reports row 3 (not row 5 as splitting CR and LF separately would).
+        g = _SynGen(122)
+        b1, b2 = g.acc("SAMEA"), g.acc("SAMEA")
+        line1 = json.dumps({"BioSample_ID": b1, "species": "Escherichia coli"})
+        line2 = json.dumps({"BioSample_ID": b2, "species": "Escherichia coli"})
+        raw_bytes = f"{line1}\r\n{line2}\r\n{{bad json\r\n".encode("utf-8")
+        self.assertIn(b"\r\n", raw_bytes)
+        self.assertEqual(raw_bytes.count(b"\r\n"), 3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = pathlib.Path(tmp)
+            bad_jsonl = tdir / "ebi_crlf_bad_row3.jsonl"
+            bad_jsonl.write_bytes(raw_bytes)
+
+            with self.assertRaises(portals.PortalInputError) as ctx:
+                portals.read_table_rows_with_count(bad_jsonl, portal="ebi_amr")
+            err_msg = str(ctx.exception)
+            self.assertIn(": row 3: invalid JSON:", err_msg)
+            self.assertNotIn(": row 5:", err_msg)
+
+            out_path = tdir / "out_crlf_bad_row3.jsonl"
+            proc = _run_cli(["--portal", "ebi_amr", "--input", str(bad_jsonl), "--out", str(out_path)])
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            err_lines = [ln for ln in proc.stderr.splitlines() if ln.strip()]
+            self.assertEqual(len(err_lines), 1, f"expected 1 stderr line, got {proc.stderr}")
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertIn(": row 3: invalid JSON:", proc.stderr)
+            self.assertNotIn(": row 5:", proc.stderr)
+            self.assertFalse(out_path.exists(), "failed run must not write output")
 
 
 if __name__ == "__main__":
