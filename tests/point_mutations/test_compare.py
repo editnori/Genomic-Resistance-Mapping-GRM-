@@ -1890,6 +1890,333 @@ class CompareEndToEndTests(unittest.TestCase):
                     self.assertEqual(len(done_dt.stderr.strip().splitlines()), 1)
                     self.assertFalse(out_dt.exists())
 
+    def test_cli_and_predict_refuse_linear_score_overflow_under_w_error(self):
+        # Direct predict_l2_logistic refusal on positive/negative/intercept overflow and inf-inf NaN.
+        direct_cases = (
+            ("pos_matmul", np.array([[1.79e308]], dtype=np.float64), np.array([2.0], dtype=np.float64), 0.0),
+            ("neg_matmul", np.array([[1.79e308]], dtype=np.float64), np.array([-2.0], dtype=np.float64), 0.0),
+            ("intercept_add", np.array([[1.79e308]], dtype=np.float64), np.array([1.0], dtype=np.float64), 1.79e308),
+            (
+                "inf_cancel_nan",
+                np.array([[1.79e308, -1.79e308]], dtype=np.float64),
+                np.array([2.0, 2.0], dtype=np.float64),
+                0.0,
+            ),
+        )
+        for label, X_in, coef_in, b_in in direct_cases:
+            with self.subTest(direct_case=label):
+                with self.assertRaisesRegex(CMP.Refuse, "non-finite") as ctx:
+                    CMP.predict_l2_logistic(X_in, coef_in, b_in)
+                self.assertEqual(len(str(ctx.exception).splitlines()), 1)
+
+        # CLI run on a single made-up 1.79e308 cell with no PCA and with PCA under both -s -P and -I with -W error.
+        script = SCRIPTS_DIR / "compare.py"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            overflow_doc = copy.deepcopy(fx["foundation_doc"])
+            overflow_doc["values"][0][0] = 1.79e308
+            f_path = td_path / "found_single_cell_overflow.json"
+            f_path.write_text(json.dumps(overflow_doc), encoding="utf-8")
+
+            for flag_label, py_flags in (
+                ("site_safe", ["-s", "-P", "-B", "-W", "error"]),
+                ("isolated", ["-I", "-B", "-W", "error"]),
+            ):
+                for pca_label, pca_args in (("without_pca", []), ("with_pca", ["--pca-components", "2"])):
+                    with self.subTest(flags=flag_label, mode=pca_label):
+                        out_path = td_path / f"out_pred_overflow_{flag_label}_{pca_label}.json"
+                        done = subprocess.run(
+                            [
+                                sys.executable,
+                                *py_flags,
+                                str(script),
+                                "run",
+                                "--export",
+                                str(fx["export_dir"]),
+                                "--scheme",
+                                "lineage",
+                                "--seed",
+                                "42",
+                                "--foundation",
+                                str(f_path),
+                                *pca_args,
+                                "--out",
+                                str(out_path),
+                            ],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(done.returncode, 1, f"{flag_label}/{pca_label}: stderr={done.stderr!r}")
+                        self.assertEqual(done.stdout, "")
+                        self.assertNotIn("Traceback", done.stderr)
+                        self.assertNotIn("RuntimeWarning", done.stderr)
+                        self.assertTrue(done.stderr.startswith("compare.py: refused: "))
+                        self.assertIn("linear prediction scores became non-finite", done.stderr)
+                        self.assertEqual(len(done.stderr.strip().splitlines()), 1)
+                        self.assertFalse(out_path.exists())
+
+    def test_cli_refuses_longdouble_npy_overflow_naming_float64_range_under_w_error(self):
+        self.assertGreater(np.finfo(np.longdouble).max, np.longdouble("1e500"))
+        script = SCRIPTS_DIR / "compare.py"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            base_ld = np.asarray(fx["foundation_doc"]["values"], dtype=np.longdouble)
+
+            for val_label, extreme_val in (
+                ("pos_overflow", np.longdouble("1e500")),
+                ("neg_overflow", -np.longdouble("1e500")),
+            ):
+                arr_ld = base_ld.copy()
+                arr_ld[0, 0] = extreme_val
+                npy_path = td_path / f"cli_ld_{val_label}.npy"
+                np.save(npy_path, arr_ld)
+                doc = copy.deepcopy(fx["foundation_doc"])
+                del doc["values"]
+                doc["values_npy"] = npy_path.name
+                doc["values_sha256"] = hashlib.sha256(npy_path.read_bytes()).hexdigest()
+                m_path = td_path / f"found_ld_{val_label}.json"
+                m_path.write_text(json.dumps(doc), encoding="utf-8")
+
+                for flag_label, py_flags in (
+                    ("site_safe", ["-s", "-P", "-B", "-W", "error"]),
+                    ("isolated", ["-I", "-B", "-W", "error"]),
+                ):
+                    with self.subTest(value=val_label, flags=flag_label):
+                        out_path = td_path / f"out_ld_{val_label}_{flag_label}.json"
+                        done = subprocess.run(
+                            [
+                                sys.executable,
+                                *py_flags,
+                                str(script),
+                                "run",
+                                "--export",
+                                str(fx["export_dir"]),
+                                "--scheme",
+                                "lineage",
+                                "--seed",
+                                "42",
+                                "--foundation",
+                                str(m_path),
+                                "--out",
+                                str(out_path),
+                            ],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(done.returncode, 1, f"{val_label}/{flag_label}: stderr={done.stderr!r}")
+                        self.assertEqual(done.stdout, "")
+                        self.assertNotIn("Traceback", done.stderr)
+                        self.assertNotIn("RuntimeWarning", done.stderr)
+                        self.assertTrue(done.stderr.startswith("compare.py: refused: "))
+                        self.assertIn("float64 range", done.stderr)
+                        self.assertEqual(len(done.stderr.strip().splitlines()), 1)
+                        self.assertFalse(out_path.exists())
+
+    def test_inner_grid_six_of_seven_failed_keeps_all_failed_flag_zero(self):
+        with tempfile.TemporaryDirectory() as td:
+            fx = build_synthetic_dataset(Path(td))
+            export = CMP.ExportDataset(fx["export_dir"])
+            _, folds, _, _ = CMP.load_folds(export, "lineage", 42)
+            x_six_fail = np.where(export.y, 2.0, -2.0)[:, None]
+
+            # Verify prerequisites directly: 6 of 7 grid points fail at max_iter=1, only 1000.0 converges.
+            in_tr_first = np.flatnonzero(folds[0]["train"] & (folds[0]["inner"] != 0))
+            for lam in CMP.DEFAULT_LAMBDA_GRID[:-1]:
+                self.assertFalse(
+                    CMP.fit_l2_logistic(x_six_fail[in_tr_first], export.y[in_tr_first], lam, max_iter=1)["converged"]
+                )
+            self.assertTrue(
+                CMP.fit_l2_logistic(
+                    x_six_fail[in_tr_first], export.y[in_tr_first], CMP.DEFAULT_LAMBDA_GRID[-1], max_iter=1
+                )["converged"]
+            )
+
+            arm = CMP.ArmSpec(
+                "six_of_seven_grid_fail",
+                "synthetic_probe",
+                lambda tr, ev, y_tr: (x_six_fail[tr], x_six_fail[ev], None),
+            )
+            rep, _ = CMP.compare_representations(export, "lineage", 42, [arm], max_iter=1)
+            arm_rep = rep["arms"][0]
+            self.assertEqual(arm_rep["inner_all_grid_failed_folds"], 0)
+            for frow in arm_rep["folds"]:
+                self.assertEqual(frow["inner_failed_grid_points"], 6)
+                self.assertEqual(frow["inner_all_grid_failed"], 0)
+                self.assertEqual(frow["picked_lambda"], 1000.0)
+                self.assertEqual(frow["converged"], 1)
+
+    def test_inner_grid_single_inner_fold_failure_rejects_point(self):
+        n_tr = 24
+        n_te = 12
+        n_all = n_tr + n_te
+        y = np.array([i % 2 == 0 for i in range(n_all)], dtype=bool)
+        train_mask = np.zeros(n_all, dtype=bool)
+        train_mask[:n_tr] = True
+        test_mask = ~train_mask
+        inner = np.full(n_all, -1, dtype=np.int64)
+        for j in range(3):
+            inner[j * 8 : (j + 1) * 8] = j
+        fo = {"fold": 0, "train": train_mask, "test": test_mask, "inner": inner}
+        tr_idx = np.flatnonzero(train_mask)
+        local_pos = {int(g_i): l_i for l_i, g_i in enumerate(tr_idx)}
+
+        for failing_inner in (0, 1, 2):
+            with self.subTest(failing_inner_fold=failing_inner):
+                x_fold = (np.where(inner == failing_inner, 0.2, 2.5) * np.where(y, 1.0, -1.0))[:, None]
+                preds_small = np.empty(tr_idx.shape[0], dtype=np.float64)
+                preds_mid = np.empty(tr_idx.shape[0], dtype=np.float64)
+                for j in range(3):
+                    in_tr = np.flatnonzero(train_mask & (inner != j))
+                    in_va = np.flatnonzero(train_mask & (inner == j))
+                    va_local = np.array([local_pos[int(g_i)] for g_i in in_va], dtype=np.int64)
+                    fit_small = CMP.fit_l2_logistic(x_fold[in_tr], y[in_tr], 1e-3, max_iter=8)
+                    fit_mid = CMP.fit_l2_logistic(x_fold[in_tr], y[in_tr], 10.0, max_iter=8)
+                    fit_big = CMP.fit_l2_logistic(x_fold[in_tr], y[in_tr], 100.0, max_iter=8)
+                    # lam=1e-3 fails ONLY on inner fold failing_inner and converges on the other two.
+                    self.assertEqual(fit_small["converged"], j != failing_inner)
+                    self.assertTrue(fit_mid["converged"])
+                    self.assertTrue(fit_big["converged"])
+                    preds_small[va_local] = CMP.predict_l2_logistic(
+                        x_fold[in_va], fit_small["coef"], fit_small["intercept"]
+                    )
+                    preds_mid[va_local] = CMP.predict_l2_logistic(
+                        x_fold[in_va], fit_mid["coef"], fit_mid["intercept"]
+                    )
+
+                # Verify lam=1e-3 would win on inner loss if its single-fold failure were ignored.
+                loss_small = CMP.inner_balanced_log_loss(preds_small, y[tr_idx])
+                loss_mid = CMP.inner_balanced_log_loss(preds_mid, y[tr_idx])
+                self.assertLess(loss_small, loss_mid)
+
+                arm = CMP.ArmSpec(
+                    "single_inner_fail_probe",
+                    "synthetic_probe",
+                    lambda tr, ev, y_tr, arr=x_fold: (arr[tr], arr[ev], None),
+                )
+                row, _, _ = CMP._evaluate_arm_fold(
+                    arm,
+                    y,
+                    fo,
+                    3,
+                    (1e-3, 10.0, 100.0),
+                    CMP.DEFAULT_TOL,
+                    max_iter=8,
+                )
+                self.assertEqual(row["inner_failed_grid_points"], 1)
+                self.assertEqual(row["inner_all_grid_failed"], 0)
+                self.assertEqual(row["picked_lambda"], 10.0)
+
+    def test_export_three_space_sample_id_stops_in_one_line(self):
+        script = SCRIPTS_DIR / "compare.py"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            base_meta = json.loads((fx["export_dir"] / "dataset.json").read_text(encoding="utf-8"))
+            base_matrix = (fx["export_dir"] / "matrix.bin").read_bytes()
+
+            edir = td_path / "exp_three_space_sample"
+            edir.mkdir()
+            (edir / "matrix.bin").write_bytes(base_matrix)
+            bad_meta = copy.deepcopy(base_meta)
+            bad_meta["samples"][0] = "   "
+            (edir / "dataset.json").write_text(json.dumps(bad_meta), encoding="utf-8")
+
+            with self.assertRaisesRegex(CMP.Refuse, "non-empty strings") as ctx:
+                CMP.ExportDataset(edir)
+            self.assertEqual(len(str(ctx.exception).splitlines()), 1)
+
+            for flag_label, py_flags in (
+                ("site_safe", ["-s", "-P", "-B", "-W", "error"]),
+                ("isolated", ["-I", "-B", "-W", "error"]),
+            ):
+                with self.subTest(flags=flag_label):
+                    out_path = td_path / f"out_three_space_{flag_label}.json"
+                    done = subprocess.run(
+                        [
+                            sys.executable,
+                            *py_flags,
+                            str(script),
+                            "run",
+                            "--export",
+                            str(edir),
+                            "--scheme",
+                            "lineage",
+                            "--seed",
+                            "42",
+                            "--out",
+                            str(out_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(done.returncode, 1, f"{flag_label}: stderr={done.stderr!r}")
+                    self.assertEqual(done.stdout, "")
+                    self.assertNotIn("Traceback", done.stderr)
+                    self.assertTrue(done.stderr.startswith("compare.py: refused: "))
+                    self.assertIn("non-empty strings", done.stderr)
+                    self.assertEqual(len(done.stderr.strip().splitlines()), 1)
+                    self.assertFalse(out_path.exists())
+
+    def test_fold_file_number_in_test_list_stops_in_one_line(self):
+        script = SCRIPTS_DIR / "compare.py"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            clean_export = CMP.ExportDataset(fx["export_dir"])
+            base_fold = json.loads(fx["fold_file"].read_text(encoding="utf-8"))
+
+            for case_label, bad_item in (("number_in_test", 123), ("spaces_in_test", "   ")):
+                bad_fold = copy.deepcopy(base_fold)
+                bad_fold["test"][0][0] = bad_item
+                fpath = td_path / f"fold_{case_label}.json"
+                fpath.write_text(json.dumps(bad_fold), encoding="utf-8")
+
+                with self.subTest(direct_case=case_label):
+                    with self.assertRaisesRegex(CMP.Refuse, "list of non-empty strings") as ctx:
+                        CMP.load_folds(clean_export, "study-whole", 42, fold_file=fpath)
+                    self.assertEqual(len(str(ctx.exception).splitlines()), 1)
+
+                for flag_label, py_flags in (
+                    ("site_safe", ["-s", "-P", "-B", "-W", "error"]),
+                    ("isolated", ["-I", "-B", "-W", "error"]),
+                ):
+                    with self.subTest(cli_case=case_label, flags=flag_label):
+                        out_path = td_path / f"out_{case_label}_{flag_label}.json"
+                        done = subprocess.run(
+                            [
+                                sys.executable,
+                                *py_flags,
+                                str(script),
+                                "run",
+                                "--export",
+                                str(fx["export_dir"]),
+                                "--scheme",
+                                "study-whole",
+                                "--seed",
+                                "42",
+                                "--fold-file",
+                                str(fpath),
+                                "--out",
+                                str(out_path),
+                            ],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(done.returncode, 1, f"{case_label}/{flag_label}: stderr={done.stderr!r}")
+                        self.assertEqual(done.stdout, "")
+                        self.assertNotIn("Traceback", done.stderr)
+                        self.assertNotIn("AttributeError", done.stderr)
+                        self.assertTrue(done.stderr.startswith("compare.py: refused: "))
+                        self.assertIn("list of non-empty strings", done.stderr)
+                        self.assertEqual(len(done.stderr.strip().splitlines()), 1)
+                        self.assertFalse(out_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

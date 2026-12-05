@@ -829,7 +829,16 @@ def fit_l2_logistic(
 
 
 def predict_l2_logistic(X: np.ndarray, coef: np.ndarray, intercept: float) -> np.ndarray:
-    return _sigmoid(np.ascontiguousarray(X, dtype=np.float64) @ coef + float(intercept))
+    X_arr = np.ascontiguousarray(X, dtype=np.float64)
+    coef_arr = np.ascontiguousarray(coef, dtype=np.float64)
+    b = float(intercept)
+    with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+        scores = X_arr @ coef_arr + b
+    _need(bool(np.all(np.isfinite(scores))), "linear prediction scores became non-finite")
+    with np.errstate(over="ignore", under="ignore", invalid="ignore", divide="ignore"):
+        probs = _sigmoid(scores)
+    _need(bool(np.all(np.isfinite(probs))), "linear prediction scores became non-finite")
+    return probs
 
 
 def inner_balanced_log_loss(scores: np.ndarray, y: np.ndarray) -> float:

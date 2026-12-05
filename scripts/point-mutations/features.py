@@ -703,7 +703,13 @@ def load_foundation_manifest(
         )
         _need(loaded.ndim == 2 and loaded.shape == expected_shape,
               f"values_npy shape does not match expected {expected_shape}")
-        arr = np.asarray(loaded, dtype=np.float64)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            was_finite = np.isfinite(loaded)
+            arr = np.asarray(loaded, dtype=np.float64)
+        _need(
+            not bool(np.any(was_finite & np.isinf(arr))),
+            "values_npy contains finite values outside the float64 range",
+        )
 
     _need(not bool(np.any(np.isinf(arr))), "foundation manifest values cannot contain +/-inf")
 

@@ -1156,6 +1156,127 @@ class FoundationScoreAdapterTests(unittest.TestCase):
             with self.assertRaisesRegex(FT.FeatureError, "more than once"):
                 FT.fold_file_samples(dup_across_roles)
 
+    def test_values_npy_longdouble_overflow_refused_naming_float64_range(self):
+        self.assertGreater(np.finfo(np.longdouble).max, np.longdouble("1e500"))
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            base_doc = fx["foundation_doc"]
+            base_ld = np.asarray(base_doc["values"], dtype=np.longdouble)
+
+            overflow_cases = (
+                ("pos_overflow", lambda a: a.__setitem__((0, 0), np.longdouble("1e500"))),
+                ("neg_overflow", lambda a: a.__setitem__((0, 0), -np.longdouble("1e500"))),
+                (
+                    "overflow_with_nan",
+                    lambda a: (
+                        a.__setitem__((0, 0), np.longdouble("1e500")),
+                        a.__setitem__((0, 1), np.longdouble("nan")),
+                    ),
+                ),
+            )
+            for label, mutator in overflow_cases:
+                with self.subTest(longdouble_overflow=label):
+                    arr_ld = base_ld.copy()
+                    mutator(arr_ld)
+                    self.assertTrue(bool(np.isfinite(arr_ld[0, 0])))
+                    buf = io.BytesIO()
+                    np.save(buf, arr_ld)
+                    manifest = self._manifest_for_npy(base_doc, td_path, f"ld_{label}.npy", buf.getvalue())
+                    with self.assertRaisesRegex(FT.FeatureError, "float64 range") as ctx_load:
+                        FT.load_foundation_manifest(manifest, base_dir=td_path)
+                    self.assertIs(type(ctx_load.exception), FT.FeatureError)
+                    self.assertEqual(len(str(ctx_load.exception).splitlines()), 1)
+                    with self.assertRaisesRegex(FT.FeatureError, "float64 range") as ctx_ad:
+                        FT.FoundationScoreAdapter(manifest, export_meta=fx["export_meta"], base_dir=td_path)
+                    self.assertIs(type(ctx_ad.exception), FT.FeatureError)
+                    self.assertEqual(len(str(ctx_ad.exception).splitlines()), 1)
+
+            # Pre-existing +/-inf in longdouble .npy still hits the explicit +/-inf refusal, not float64 range.
+            for label, inf_val in (("pos_inf", np.longdouble("inf")), ("neg_inf", -np.longdouble("inf"))):
+                with self.subTest(longdouble_inf=label):
+                    arr_inf = base_ld.copy()
+                    arr_inf[0, 0] = inf_val
+                    buf = io.BytesIO()
+                    np.save(buf, arr_inf)
+                    manifest = self._manifest_for_npy(base_doc, td_path, f"ld_{label}.npy", buf.getvalue())
+                    with self.assertRaisesRegex(FT.FeatureError, "cannot contain") as ctx_inf:
+                        FT.load_foundation_manifest(manifest, base_dir=td_path)
+                    self.assertNotIn("float64 range", str(ctx_inf.exception))
+
+            # In-range longdouble and sub-float64 underflow load cleanly without RuntimeWarning.
+            for label, mutator in (
+                ("in_range", lambda a: None),
+                ("underflow_to_zero", lambda a: a.__setitem__((0, 0), np.longdouble("1e-500"))),
+            ):
+                with self.subTest(longdouble_ok=label):
+                    arr_ok = base_ld.copy()
+                    mutator(arr_ok)
+                    buf = io.BytesIO()
+                    np.save(buf, arr_ok)
+                    manifest = self._manifest_for_npy(base_doc, td_path, f"ld_ok_{label}.npy", buf.getvalue())
+                    _, loaded, _ = FT.load_foundation_manifest(manifest, base_dir=td_path)
+                    self.assertEqual(loaded.shape, base_ld.shape)
+                    self.assertEqual(loaded.dtype, np.float64)
+                    self.assertTrue(bool(np.all(np.isfinite(loaded))))
+
+    def test_imputation_mean_overflow_with_scaling_off_stops_in_one_line(self):
+        ids = synthetic_sample_ids(4, seed=749)
+        cases = (
+            (
+                "missing_in_train",
+                [
+                    [1e308, 1.0],
+                    [1e308, 2.0],
+                    [None, 3.0],
+                    [1e308, 4.0],
+                ],
+                np.array([0, 1, 2, 3], dtype=np.int64),
+            ),
+            (
+                "missing_only_in_eval",
+                [
+                    [1e308, 1.0],
+                    [1e308, 2.0],
+                    [1e308, 3.0],
+                    [None, 4.0],
+                ],
+                np.array([0, 1, 2], dtype=np.int64),
+            ),
+        )
+        for label, values, train_idx in cases:
+            with self.subTest(case=label):
+                manifest = {
+                    "format": "grm-rep-foundation-v1",
+                    "dataset": "syn_impute_unscaled_probe",
+                    "representation_kind": "embedding",
+                    "exposure_audit": sample_exposure_audit(),
+                    "samples": ids,
+                    "feature_names": ["dim_a", "dim_b"],
+                    "values": values,
+                }
+                ad_fit = FT.FoundationScoreAdapter(
+                    manifest,
+                    standardize=False,
+                    pca_components=None,
+                    impute_missing=True,
+                )
+                with self.assertRaisesRegex(FT.FeatureError, "non-finite during scaling") as ctx_fit:
+                    ad_fit.fit(train_idx)
+                self.assertIs(type(ctx_fit.exception), FT.FeatureError)
+                self.assertEqual(len(str(ctx_fit.exception).splitlines()), 1)
+
+                ad_ft = FT.FoundationScoreAdapter(
+                    manifest,
+                    standardize=False,
+                    pca_components=None,
+                    impute_missing=True,
+                )
+                with self.assertRaisesRegex(FT.FeatureError, "non-finite during scaling") as ctx_ft:
+                    ad_ft.fit_transform(train_idx)
+                self.assertIs(type(ctx_ft.exception), FT.FeatureError)
+                self.assertEqual(len(str(ctx_ft.exception).splitlines()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
