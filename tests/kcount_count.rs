@@ -2062,12 +2062,12 @@ fn stale_dead_pid_spill_cleaned_and_signals_leave_zero_spill_files() {
 
     let dead_dir = spill_root.join(format!("grm-kcount-{dead_pid}-0"));
     fs::create_dir_all(&dead_dir).unwrap();
-    fs::write(dead_dir.join("p0000.skm"), b"stale").unwrap();
+    fs::write(dead_dir.join("stage1.tmp"), b"").unwrap();
 
     let live_pid = std::process::id();
     let live_dir = spill_root.join(format!("grm-kcount-{live_pid}-999999"));
     fs::create_dir_all(&live_dir).unwrap();
-    fs::write(live_dir.join("keep.skm"), b"live").unwrap();
+    fs::write(live_dir.join("keep.tmp"), b"live").unwrap();
 
     let tiny_fa = dir.path().join("tiny.fa");
     let tiny_seq = "ACGT".repeat(9);
@@ -2743,4 +2743,851 @@ fn cli_help_lists_kcount_and_count_subcommands() {
         !count_help_out.to_ascii_lowercase().contains("bounded"),
         "grm kcount count --help still mentions bounded:\n{count_help_out}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 12. Rulings 140 and 141: Stage 3 memory/pool bounding, safe stale-spill
+//     cleanup, .part error cleanup, and --sketch-size cap
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_stage3_bounded_external_spill_matches_in_memory_and_threads() {
+    // Synthetic / made-up 1.8 Mbp random DNA sequence from a fixed seed;
+    // no real genomic sequence, gene, variant, or accession.
+    // At k = 35 (u128) and --max-memory-mb 1 (Stage 3 budget = 349,525 B),
+    // each of the 256 super-buckets holds ~7,031 entries (~393,736 B > 349,525 B),
+    // triggering real production Stage 3 external-run spilling and streaming
+    // Golomb-Rice / count finalization without test hooks.
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(141_001);
+    let seq = random_dna(&mut rng, 1_800_000);
+    let fa_path = dir.path().join("syn_stage3_ext.fa");
+    fs::write(
+        &fa_path,
+        format!(">syn1\n{seq}\n>syn2\n{}\n", &seq[..5_000]),
+    )
+    .unwrap();
+
+    let mem_ktab = dir.path().join("mem.ktab");
+    let mem_grk = dir.path().join("mem.grk");
+    let mem_out = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            fa_path.to_str().unwrap(),
+            "--k",
+            "35",
+            "--max-memory-mb",
+            "512",
+            "--out",
+            mem_ktab.to_str().unwrap(),
+            "--gr-kset-out",
+            mem_grk.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        mem_out.status.success(),
+        "in-memory count failed: {}",
+        String::from_utf8_lossy(&mem_out.stderr)
+    );
+    let mem_j: serde_json::Value = serde_json::from_slice(&mem_out.stdout).unwrap();
+    assert_eq!(mem_j["spilled_to_disk"], false);
+
+    let mem_ktab_sha = sha256_file(&mem_ktab);
+    let mem_grk_sha = sha256_file(&mem_grk);
+
+    for threads in ["1", "4"] {
+        let spill_tmp = dir.path().join(format!("s3_tmp_t{threads}"));
+        fs::create_dir_all(&spill_tmp).unwrap();
+        let spill_ktab = dir.path().join(format!("spill_t{threads}.ktab"));
+        let spill_grk = dir.path().join(format!("spill_t{threads}.grk"));
+
+        let run = grm_bin()
+            .env("RAYON_NUM_THREADS", threads)
+            .args([
+                "kcount",
+                "count",
+                "--input",
+                fa_path.to_str().unwrap(),
+                "--k",
+                "35",
+                "--max-memory-mb",
+                "1",
+                "--tmp-dir",
+                spill_tmp.to_str().unwrap(),
+                "--out",
+                spill_ktab.to_str().unwrap(),
+                "--gr-kset-out",
+                spill_grk.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "spill threads={threads} failed: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let j: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+        assert_eq!(j["spilled_to_disk"], true);
+        assert_eq!(j["distinct_retained"], mem_j["distinct_retained"]);
+        assert_eq!(j["fnv64"], mem_j["fnv64"]);
+        assert_eq!(j["keys_sha256"], mem_j["keys_sha256"]);
+        assert_eq!(j["counts_sha256"], mem_j["counts_sha256"]);
+        assert_eq!(j["sketch_hex"], mem_j["sketch_hex"]);
+        assert_eq!(
+            sha256_file(&spill_ktab),
+            mem_ktab_sha,
+            "ktab differed at threads={threads}"
+        );
+        assert_eq!(
+            sha256_file(&spill_grk),
+            mem_grk_sha,
+            "grk differed at threads={threads}"
+        );
+        assert_eq!(
+            fs::read_dir(&spill_tmp).unwrap().count(),
+            0,
+            "leftover spill files at threads={threads}"
+        );
+
+        let insp = grm_bin()
+            .args([
+                "kcount",
+                "inspect",
+                "--input",
+                spill_ktab.to_str().unwrap(),
+                "--verify",
+            ])
+            .output()
+            .unwrap();
+        assert!(insp.status.success());
+        let ij: serde_json::Value = serde_json::from_slice(&insp.stdout).unwrap();
+        assert_eq!(ij["verified"], true);
+    }
+}
+
+#[test]
+fn cli_sketch_size_allows_zero_and_above_100000() {
+    // Synthetic / made-up tiny FASTA input; no real sequence data.
+    let dir = tempfile::tempdir().unwrap();
+    let fa_path = dir.path().join("syn_sketch_cli.fa");
+    fs::write(&fa_path, ">s1\nACGTACGTACGTACGTACGTACGT\n").unwrap();
+
+    let help = grm_bin()
+        .args(["kcount", "count", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_str = String::from_utf8(help.stdout).unwrap();
+    assert!(
+        !help_str.contains("0..=100000"),
+        "help must not advertise removed sketch-size cap:\n{help_str}"
+    );
+
+    let out0 = dir.path().join("s0.ktab");
+    let run0 = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            fa_path.to_str().unwrap(),
+            "--k",
+            "11",
+            "--sketch-size",
+            "0",
+            "--out",
+            out0.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run0.status.success(),
+        "--sketch-size 0 failed: {}",
+        String::from_utf8_lossy(&run0.stderr)
+    );
+    let j0: serde_json::Value = serde_json::from_slice(&run0.stdout).unwrap();
+    assert_eq!(j0["sketch_hex"].as_array().unwrap().len(), 0);
+
+    for large in ["100001", "250000"] {
+        let out_large = dir.path().join(format!("s_{large}.ktab"));
+        let run_large = grm_bin()
+            .args([
+                "kcount",
+                "count",
+                "--input",
+                fa_path.to_str().unwrap(),
+                "--k",
+                "11",
+                "--sketch-size",
+                large,
+                "--out",
+                out_large.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            run_large.status.success(),
+            "--sketch-size {large} failed: {}",
+            String::from_utf8_lossy(&run_large.stderr)
+        );
+        let j: serde_json::Value = serde_json::from_slice(&run_large.stdout).unwrap();
+        assert_eq!(
+            j["sketch_hex"].as_array().unwrap().len() as u64,
+            j["distinct_retained"].as_u64().unwrap()
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_stale_spill_cleanup_preserves_unsafe_dirs_and_cleans_valid_dead_dirs() {
+    use std::os::unix::fs::symlink;
+
+    // Synthetic / made-up FASTA input and temporary spill directories.
+    let dir = tempfile::tempdir().unwrap();
+    let spill_root = dir.path().join("spills");
+    fs::create_dir_all(&spill_root).unwrap();
+
+    let mut short = Command::new("true").spawn().unwrap();
+    let dead_pid = short.id();
+    let _ = short.wait().unwrap();
+
+    // Valid dead dir with 0-byte known counter spill filename: MUST be removed.
+    let valid_dead = spill_root.join(format!("grm-kcount-{dead_pid}-0"));
+    fs::create_dir(&valid_dead).unwrap();
+    fs::write(valid_dead.join("stage1.tmp"), b"").unwrap();
+
+    let nested_dead = spill_root.join(format!("grm-kcount-{dead_pid}-1"));
+    fs::create_dir_all(nested_dead.join("sub")).unwrap();
+    fs::write(nested_dead.join("stage1.tmp"), b"").unwrap();
+
+    let foreign_dead = spill_root.join(format!("grm-kcount-{dead_pid}-2"));
+    fs::create_dir(&foreign_dead).unwrap();
+    fs::write(foreign_dead.join("keep.txt"), b"").unwrap();
+
+    let skm_dead = spill_root.join(format!("grm-kcount-{dead_pid}-4"));
+    fs::create_dir(&skm_dead).unwrap();
+    fs::write(skm_dead.join("stage1.tmp"), b"").unwrap();
+    fs::write(skm_dead.join("p0000.skm"), b"").unwrap();
+
+    // Non-empty known spill file (data > 0 bytes): MUST stay untouched.
+    let nonempty_dead = spill_root.join(format!("grm-kcount-{dead_pid}-5"));
+    fs::create_dir(&nonempty_dead).unwrap();
+    fs::write(nonempty_dead.join("stage1.tmp"), b"spill-data").unwrap();
+
+    // Older `.tmp` file not in the 6 counter spill names (even at 0 bytes): MUST stay untouched.
+    let old_tmp_dead = spill_root.join(format!("grm-kcount-{dead_pid}-6"));
+    fs::create_dir(&old_tmp_dead).unwrap();
+    fs::write(old_tmp_dead.join("old_output.tmp"), b"").unwrap();
+
+    // Hidden `.tmp` file (even at 0 bytes): MUST stay untouched (kills B06).
+    let hidden_tmp_dead = spill_root.join(format!("grm-kcount-{dead_pid}-7"));
+    fs::create_dir(&hidden_tmp_dead).unwrap();
+    fs::write(hidden_tmp_dead.join(".hidden.tmp"), b"").unwrap();
+
+    let real_target = dir.path().join("outside_real");
+    fs::create_dir(&real_target).unwrap();
+    fs::write(real_target.join("stage1.tmp"), b"").unwrap();
+    let sym_dead = spill_root.join(format!("grm-kcount-{dead_pid}-3"));
+    symlink(&real_target, &sym_dead).unwrap();
+
+    let live_dir = spill_root.join(format!("grm-kcount-{}-0", std::process::id()));
+    fs::create_dir(&live_dir).unwrap();
+    fs::write(live_dir.join("stage1.tmp"), b"").unwrap();
+
+    let fa_path = dir.path().join("syn_cleanup.fa");
+    fs::write(&fa_path, format!(">s1\n{}\n", "ACGT".repeat(9))).unwrap();
+    let out_ktab = dir.path().join("syn_cleanup.ktab");
+
+    let run = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            fa_path.to_str().unwrap(),
+            "--k",
+            "21",
+            "--tmp-dir",
+            spill_root.to_str().unwrap(),
+            "--out",
+            out_ktab.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "cleanup cli run failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(!valid_dead.exists(), "valid dead spill dir must be removed");
+    assert!(nested_dead.join("sub").is_dir());
+    assert!(nested_dead.join("stage1.tmp").is_file());
+    assert!(foreign_dead.join("keep.txt").is_file());
+    assert!(skm_dead.join("stage1.tmp").is_file());
+    assert!(skm_dead.join("p0000.skm").is_file());
+    assert_eq!(
+        fs::read(nonempty_dead.join("stage1.tmp")).unwrap(),
+        b"spill-data"
+    );
+    assert!(old_tmp_dead.join("old_output.tmp").is_file());
+    assert!(hidden_tmp_dead.join(".hidden.tmp").is_file());
+    assert!(sym_dead.is_symlink());
+    assert!(real_target.join("stage1.tmp").is_file());
+    assert!(live_dir.join("stage1.tmp").is_file());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cli_stale_spill_cleanup_protects_run_inputs_and_outputs() {
+    use std::os::unix::fs::symlink;
+
+    // Synthetic / made-up FASTA inputs and all 5 output flags placed inside
+    // dead stale spill dirs containing 0-byte `stage1.tmp` siblings so each
+    // protection guard is independently exercised (including B16, B17, B18).
+    let dir = tempfile::tempdir().unwrap();
+    let spill_root = dir.path().join("spills");
+    fs::create_dir_all(&spill_root).unwrap();
+
+    let mut short = Command::new("true").spawn().unwrap();
+    let dead_pid = short.id();
+    let _ = short.wait().unwrap();
+
+    // Unrelated valid dead dir (0-byte `stage1.tmp`) that should be cleaned up.
+    let valid_dead = spill_root.join(format!("grm-kcount-{dead_pid}-0"));
+    fs::create_dir(&valid_dead).unwrap();
+    fs::write(valid_dead.join("stage1.tmp"), b"").unwrap();
+
+    // 1) Direct `.tmp` input file placed inside a dead stale spill dir.
+    let input_dead = spill_root.join(format!("grm-kcount-{dead_pid}-1"));
+    fs::create_dir(&input_dead).unwrap();
+    let seq1 = "ACGTACGTACGTACGTACGTACGTACGT";
+    let fa_in_dead = input_dead.join("x.tmp");
+    let fa1_bytes = format!(">syn1\n{seq1}\n");
+    fs::write(&fa_in_dead, &fa1_bytes).unwrap();
+    fs::write(input_dead.join("stage1.tmp"), b"").unwrap();
+
+    // 2) Symlinked 0-byte `stage1.tmp` input pointing from outside into a dead
+    //    spill dir so parent-dir protection alone cannot mask child (dev, ino)
+    //    protection even when the target is 0 bytes with a known spill name.
+    let sym_in_dead = spill_root.join(format!("grm-kcount-{dead_pid}-2"));
+    fs::create_dir(&sym_in_dead).unwrap();
+    let empty_target_in_dead = sym_in_dead.join("stage1.tmp");
+    fs::write(&empty_target_in_dead, b"").unwrap();
+    let sym_input_link = dir.path().join("linked_empty_input.fa");
+    symlink(&empty_target_in_dead, &sym_input_link).unwrap();
+
+    // 3) All 5 output flags (`--out`, `--gr-kset-out`, `--profile-out`,
+    //    `--hist-out`, `--meta-out`), each in its own dead spill dir with ONLY
+    //    a 0-byte `stage1.tmp` sibling (plus an existing sentinel for meta-out
+    //    on the Stage-1-failure pass).
+    let out_dead = spill_root.join(format!("grm-kcount-{dead_pid}-3"));
+    fs::create_dir(&out_dead).unwrap();
+    fs::write(out_dead.join("stage1.tmp"), b"").unwrap();
+    let out_in_dead = out_dead.join("result.ktab");
+
+    let grk_dead = spill_root.join(format!("grm-kcount-{dead_pid}-4"));
+    fs::create_dir(&grk_dead).unwrap();
+    fs::write(grk_dead.join("stage1.tmp"), b"").unwrap();
+    let grk_in_dead = grk_dead.join("sidecar.grk");
+
+    let prof_dead = spill_root.join(format!("grm-kcount-{dead_pid}-5"));
+    fs::create_dir(&prof_dead).unwrap();
+    fs::write(prof_dead.join("stage1.tmp"), b"").unwrap();
+    let prof_in_dead = prof_dead.join("out.prof.bin");
+
+    let hist_dead = spill_root.join(format!("grm-kcount-{dead_pid}-6"));
+    fs::create_dir(&hist_dead).unwrap();
+    fs::write(hist_dead.join("stage1.tmp"), b"").unwrap();
+    let hist_in_dead = hist_dead.join("out.hist.json");
+
+    let meta_dead = spill_root.join(format!("grm-kcount-{dead_pid}-7"));
+    fs::create_dir(&meta_dead).unwrap();
+    fs::write(meta_dead.join("stage1.tmp"), b"").unwrap();
+    let meta_in_dead = meta_dead.join("meta.tmp");
+    fs::write(&meta_in_dead, b"existing-meta-sentinel").unwrap();
+
+    // First verify that when a run fails in Stage 1 (--input-type reads on FASTA),
+    // cleanup removes only `valid_dead` and leaves all 5 output dirs and inputs intact.
+    let fail_run = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            fa_in_dead.to_str().unwrap(),
+            "--input",
+            sym_input_link.to_str().unwrap(),
+            "--input-type",
+            "reads",
+            "--k",
+            "15",
+            "--tmp-dir",
+            spill_root.to_str().unwrap(),
+            "--out",
+            out_in_dead.to_str().unwrap(),
+            "--gr-kset-out",
+            grk_in_dead.to_str().unwrap(),
+            "--profile-out",
+            prof_in_dead.to_str().unwrap(),
+            "--hist-out",
+            hist_in_dead.to_str().unwrap(),
+            "--meta-out",
+            meta_in_dead.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !fail_run.status.success(),
+        "FASTQ-only flag on FASTA input must fail"
+    );
+    assert!(!valid_dead.exists(), "unrelated dead dir should be cleaned");
+    assert_eq!(fs::read_to_string(&fa_in_dead).unwrap(), fa1_bytes);
+    assert!(input_dead.join("stage1.tmp").is_file());
+    assert!(empty_target_in_dead.is_file());
+    assert!(out_dead.join("stage1.tmp").is_file());
+    assert!(grk_dead.join("stage1.tmp").is_file());
+    assert!(prof_dead.join("stage1.tmp").is_file());
+    assert!(hist_dead.join("stage1.tmp").is_file());
+    assert!(meta_dead.join("stage1.tmp").is_file());
+    assert_eq!(
+        fs::read(&meta_in_dead).unwrap(),
+        b"existing-meta-sentinel",
+        "existing .tmp output must not be deleted by stale-spill cleanup"
+    );
+
+    // Recreate unrelated dead dir and run the full succeeding count writing all 5 outputs.
+    fs::create_dir(&valid_dead).unwrap();
+    fs::write(valid_dead.join("stage1.tmp"), b"").unwrap();
+
+    let slow = slow_count_records(&[("syn1".into(), seq1.into(), None)], 15, 0, 1);
+    let ok_run = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            fa_in_dead.to_str().unwrap(),
+            "--input",
+            sym_input_link.to_str().unwrap(),
+            "--k",
+            "15",
+            "--tmp-dir",
+            spill_root.to_str().unwrap(),
+            "--out",
+            out_in_dead.to_str().unwrap(),
+            "--gr-kset-out",
+            grk_in_dead.to_str().unwrap(),
+            "--profile-out",
+            prof_in_dead.to_str().unwrap(),
+            "--hist-out",
+            hist_in_dead.to_str().unwrap(),
+            "--meta-out",
+            meta_in_dead.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_run.status.success(),
+        "protected-path count failed: {}",
+        String::from_utf8_lossy(&ok_run.stderr)
+    );
+    assert!(!valid_dead.exists(), "unrelated dead dir must be cleaned");
+    assert_eq!(fs::read_to_string(&fa_in_dead).unwrap(), fa1_bytes);
+    assert!(input_dead.join("stage1.tmp").is_file());
+    assert!(empty_target_in_dead.is_file());
+    assert!(out_dead.join("stage1.tmp").is_file());
+    assert!(grk_dead.join("stage1.tmp").is_file());
+    assert!(prof_dead.join("stage1.tmp").is_file());
+    assert!(hist_dead.join("stage1.tmp").is_file());
+    assert!(meta_dead.join("stage1.tmp").is_file());
+    assert_eq!(decode_ktab_to_map(&out_in_dead, 15), slow.counts);
+    assert!(grk_in_dead.is_file());
+    assert!(prof_in_dead.is_file());
+    assert!(hist_in_dead.is_file());
+    let meta_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&meta_in_dead).unwrap()).unwrap();
+    assert_eq!(meta_json["distinct_retained"], slow.counts.len() as u64);
+}
+
+fn staging_files_in_dir(dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s.contains(".part"))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn cli_error_during_spill_leaves_zero_part_files() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    struct ChmodRestore(PathBuf);
+    impl Drop for ChmodRestore {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    // Synthetic / made-up FASTA large enough to trigger Stage 2 spilling at
+    // --max-memory-mb 1; passing a regular file as --tmp-dir forces spill
+    // creation to fail cleanly with zero staging files left behind.
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(140_002);
+    let fa_path = dir.path().join("syn_part_err.fa");
+    fs::write(
+        &fa_path,
+        format!(">s1\n{}\n", random_dna(&mut rng, 120_000)),
+    )
+    .unwrap();
+
+    let not_a_dir = dir.path().join("tmp_is_file");
+    fs::write(&not_a_dir, b"synthetic").unwrap();
+
+    let out_dir_a = dir.path().join("out_a");
+    fs::create_dir(&out_dir_a).unwrap();
+    let out_ktab = out_dir_a.join("fail_out.ktab");
+    let out_grk = out_dir_a.join("fail_sidecar.grk");
+    let run = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            fa_path.to_str().unwrap(),
+            "--k",
+            "31",
+            "--max-memory-mb",
+            "1",
+            "--tmp-dir",
+            not_a_dir.to_str().unwrap(),
+            "--out",
+            out_ktab.to_str().unwrap(),
+            "--gr-kset-out",
+            out_grk.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!run.status.success(), "run with file --tmp-dir must fail");
+    assert!(!out_ktab.exists());
+    assert!(!out_grk.exists());
+    assert!(
+        staging_files_in_dir(&out_dir_a).is_empty(),
+        "leftover staging files after spill failure: {:?}",
+        staging_files_in_dir(&out_dir_a)
+    );
+
+    // End-to-end CLI failure AFTER primary `.ktab` unique staging file already
+    // exists on disk (plain non-root user): writable dir for `--out` with a
+    // pre-existing sentinel file, read-only `0o555` dir for `--gr-kset-out` so
+    // `StreamingKtabWriter::create` creates its staging file first and then
+    // `StreamingGrkWriter::create` fails with PermissionDenied, exercising
+    // `PartFileGuard::drop` in the real binary.
+    if fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0) != 0 {
+        let writable_dir = dir.path().join("writable_out");
+        let readonly_dir = dir.path().join("readonly_grk");
+        fs::create_dir(&writable_dir).unwrap();
+        fs::create_dir(&readonly_dir).unwrap();
+        let existing_ktab = writable_dir.join("keep.ktab");
+        fs::write(&existing_ktab, b"existing-ktab-bytes").unwrap();
+        fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore = ChmodRestore(readonly_dir.clone());
+
+        let blocked_grk = readonly_dir.join("blocked.grk");
+        let run2 = grm_bin()
+            .args([
+                "kcount",
+                "count",
+                "--input",
+                fa_path.to_str().unwrap(),
+                "--k",
+                "31",
+                "--max-memory-mb",
+                "64",
+                "--out",
+                existing_ktab.to_str().unwrap(),
+                "--gr-kset-out",
+                blocked_grk.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !run2.status.success(),
+            "run with read-only --gr-kset-out dir must fail"
+        );
+        assert!(
+            staging_files_in_dir(&writable_dir).is_empty(),
+            "primary .ktab staging file leaked on sidecar creation failure: {:?}",
+            staging_files_in_dir(&writable_dir)
+        );
+        assert!(
+            staging_files_in_dir(&readonly_dir).is_empty(),
+            "sidecar staging file leaked"
+        );
+        assert_eq!(
+            fs::read(&existing_ktab).unwrap(),
+            b"existing-ktab-bytes",
+            "pre-existing output file must remain intact on failure"
+        );
+    }
+}
+
+#[test]
+fn cli_concurrent_same_output_leaves_verified_table_and_zero_staging_files() {
+    // Synthetic / made-up FASTA inputs A and B with distinct k-mer tables;
+    // stresses 2 concurrent `grm kcount count` processes writing the exact
+    // same output path (24 rounds for `.ktab`, 12 rounds for `--presence-only` `.grk`).
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha8Rng::seed_from_u64(170_234);
+    let seq_a = random_dna(&mut rng, 40_000);
+    let seq_b = random_dna(&mut rng, 42_000);
+    let fa_a = dir.path().join("syn_a.fa");
+    let fa_b = dir.path().join("syn_b.fa");
+    fs::write(&fa_a, format!(">a1\n{seq_a}\n>a2\n{}\n", &seq_a[..4_000])).unwrap();
+    fs::write(&fa_b, format!(">b1\n{seq_b}\n>b2\n{}\n", &seq_b[..5_000])).unwrap();
+
+    // Generate reference `.ktab` and `.grk` bytes for A and B sequentially.
+    let ref_ktab_a_path = dir.path().join("ref_a.ktab");
+    let ref_ktab_b_path = dir.path().join("ref_b.ktab");
+    let ref_grk_a_path = dir.path().join("ref_a.grk");
+    let ref_grk_b_path = dir.path().join("ref_b.grk");
+    for (fa, out, presence) in [
+        (&fa_a, &ref_ktab_a_path, false),
+        (&fa_b, &ref_ktab_b_path, false),
+        (&fa_a, &ref_grk_a_path, true),
+        (&fa_b, &ref_grk_b_path, true),
+    ] {
+        let mut cmd = grm_bin();
+        cmd.args([
+            "kcount",
+            "count",
+            "--input",
+            fa.to_str().unwrap(),
+            "--k",
+            "21",
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        if presence {
+            cmd.arg("--presence-only");
+        }
+        let res = cmd.output().unwrap();
+        assert!(
+            res.status.success(),
+            "ref run failed: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+    let ref_ktab_a = fs::read(&ref_ktab_a_path).unwrap();
+    let ref_ktab_b = fs::read(&ref_ktab_b_path).unwrap();
+    let ref_grk_a = fs::read(&ref_grk_a_path).unwrap();
+    let ref_grk_b = fs::read(&ref_grk_b_path).unwrap();
+    assert_ne!(ref_ktab_a, ref_ktab_b);
+    assert_ne!(ref_grk_a, ref_grk_b);
+
+    let run_pair_stress = |subdir_name: &str,
+                           file_name: &str,
+                           presence: bool,
+                           rounds: usize,
+                           ref_a: &[u8],
+                           ref_b: &[u8]| {
+        let out_dir = dir.path().join(subdir_name);
+        fs::create_dir(&out_dir).unwrap();
+        let shared_out = out_dir.join(file_name);
+
+        for round in 0..rounds {
+            let mut cmd_a = grm_bin();
+            cmd_a
+                .env("RAYON_NUM_THREADS", "1")
+                .args([
+                    "kcount",
+                    "count",
+                    "--input",
+                    fa_a.to_str().unwrap(),
+                    "--k",
+                    "21",
+                    "--out",
+                    shared_out.to_str().unwrap(),
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut cmd_b = grm_bin();
+            cmd_b
+                .env("RAYON_NUM_THREADS", "1")
+                .args([
+                    "kcount",
+                    "count",
+                    "--input",
+                    fa_b.to_str().unwrap(),
+                    "--k",
+                    "21",
+                    "--out",
+                    shared_out.to_str().unwrap(),
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if presence {
+                cmd_a.arg("--presence-only");
+                cmd_b.arg("--presence-only");
+            }
+
+            let child_a = cmd_a.spawn().unwrap();
+            let child_b = cmd_b.spawn().unwrap();
+            let out_a = child_a.wait_with_output().unwrap();
+            let out_b = child_b.wait_with_output().unwrap();
+
+            assert!(
+                out_a.status.success(),
+                "{subdir_name} round {round}: run A failed: {}",
+                String::from_utf8_lossy(&out_a.stderr)
+            );
+            assert!(
+                out_b.status.success(),
+                "{subdir_name} round {round}: run B failed: {}",
+                String::from_utf8_lossy(&out_b.stderr)
+            );
+
+            let insp = grm_bin()
+                .args([
+                    "kcount",
+                    "inspect",
+                    "--input",
+                    shared_out.to_str().unwrap(),
+                    "--verify",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                insp.status.success(),
+                "{subdir_name} round {round}: inspect --verify failed: {}",
+                String::from_utf8_lossy(&insp.stderr)
+            );
+            let ij: serde_json::Value = serde_json::from_slice(&insp.stdout).unwrap();
+            assert_eq!(
+                ij["verified"], true,
+                "{subdir_name} round {round}: not verified"
+            );
+
+            let actual = fs::read(&shared_out).unwrap();
+            assert!(
+                actual == ref_a || actual == ref_b,
+                "{subdir_name} round {round}: final output ({} bytes) matched neither reference ({} / {} bytes)",
+                actual.len(),
+                ref_a.len(),
+                ref_b.len()
+            );
+
+            let leftover_parts = staging_files_in_dir(&out_dir);
+            assert!(
+                leftover_parts.is_empty(),
+                "{subdir_name} round {round}: leftover staging files: {leftover_parts:?}"
+            );
+        }
+    };
+
+    run_pair_stress(
+        "race_ktab",
+        "shared.ktab",
+        false,
+        24,
+        &ref_ktab_a,
+        &ref_ktab_b,
+    );
+    run_pair_stress("race_grk", "shared.grk", true, 12, &ref_grk_a, &ref_grk_b);
+}
+
+#[test]
+fn cli_sketch_size_above_100000_retains_every_entry() {
+    // Deterministic synthetic DNA only; kills S03 (clamping sketch_size at 100,000).
+    const SKETCH_SIZE: usize = 105_000;
+    const SEQ_LEN: usize = 140_000;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = 0x2026_1205_a1b2_c3d4u64;
+    let mut seq = String::with_capacity(SEQ_LEN);
+    for _ in 0..SEQ_LEN {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let base = b"ACGT"[(state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 62) as usize];
+        seq.push(base as char);
+    }
+
+    let fa_path = dir.path().join("syn_sketch_large.fa");
+    fs::write(&fa_path, format!(">s1\n{seq}\n")).unwrap();
+    let out_ktab = dir.path().join("syn_sketch_large.ktab");
+    let out_meta = dir.path().join("syn_sketch_large.meta.json");
+
+    let run = grm_bin()
+        .args([
+            "kcount",
+            "count",
+            "--input",
+            fa_path.to_str().unwrap(),
+            "--k",
+            "31",
+            "--sketch-size",
+            &SKETCH_SIZE.to_string(),
+            "--out",
+            out_ktab.to_str().unwrap(),
+            "--meta-out",
+            out_meta.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "kcount count with --sketch-size {SKETCH_SIZE} failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let summary: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    let distinct_retained = summary["distinct_retained"].as_u64().unwrap();
+    assert!(
+        distinct_retained > SKETCH_SIZE as u64,
+        "synthetic input must produce strictly more distinct 31-mers than {SKETCH_SIZE}, got {distinct_retained}"
+    );
+    let sketch = summary["sketch_hex"].as_array().unwrap();
+    assert_eq!(
+        sketch.len(),
+        SKETCH_SIZE,
+        "sketch must hold every requested entry above 100,000"
+    );
+    for pair in sketch.windows(2) {
+        let a = pair[0].as_str().unwrap();
+        let b = pair[1].as_str().unwrap();
+        assert_eq!(a.len(), 16);
+        assert!(a < b, "sketch entries must be strictly sorted: {a} >= {b}");
+    }
+    assert_eq!(sketch.last().unwrap().as_str().unwrap().len(), 16);
+
+    let meta: serde_json::Value = serde_json::from_slice(&fs::read(&out_meta).unwrap()).unwrap();
+    assert_eq!(meta["sketch_hex"], summary["sketch_hex"]);
+
+    let insp = grm_bin()
+        .args([
+            "kcount",
+            "inspect",
+            "--input",
+            out_ktab.to_str().unwrap(),
+            "--verify",
+            "--sketch",
+            &SKETCH_SIZE.to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        insp.status.success(),
+        "kcount inspect --verify failed: {}",
+        String::from_utf8_lossy(&insp.stderr)
+    );
+    let ij: serde_json::Value = serde_json::from_slice(&insp.stdout).unwrap();
+    assert_eq!(ij["verified"], true);
+    assert_eq!(ij["n_kmers"].as_u64().unwrap(), distinct_retained);
+    assert_eq!(ij["sketch_hex"], summary["sketch_hex"]);
 }
