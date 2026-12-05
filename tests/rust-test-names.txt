@@ -319,6 +319,8 @@ src/lib.rs cutoff::tests::the_truths_forest_reads_a_scored_genome_on_the_screene
 src/lib.rs dedup::tests::accession_normalization_and_genome_id_order_match_r0
 src/lib.rs dedup::tests::accession_shape_validation_rejects_and_counts_malformed_tokens
 src/lib.rs dedup::tests::bounded_hits_and_decision_writing_keep_top_k_nearest_and_exact_totals
+src/lib.rs dedup::tests::candidate_search_catches_disjoint_prefix_64_at_close_cutoff_0015_and_s2000
+src/lib.rs dedup::tests::candidate_search_full_scan_fallback_and_within_batch_disjoint_prefix_64
 src/lib.rs dedup::tests::containment_refuses_symlinked_manifest_counted_routes_and_parent_dir_reentry
 src/lib.rs dedup::tests::digest_only_queries_never_certify_clean_but_exact_digests_still_exclude
 src/lib.rs dedup::tests::distance_hit_materializes_lower_bound_and_close_relative_band_label

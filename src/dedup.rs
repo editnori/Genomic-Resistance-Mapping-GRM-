@@ -1144,16 +1144,24 @@ impl ThresholdPolicy {
 /// MinHash sketch for sub-millisecond candidate filtering before exact
 /// [`cluster::mash_distance`] verification.
 ///
-/// For any pair whose sketches both hold at least `index_hashes` values, every
-/// shared hash within the `index_hashes` smallest elements of their union is
-/// guaranteed to appear in both prefixes. When the maximum mismatch count
-/// allowed by `max_distance` is below `index_hashes`, the hit-count prefilter
-/// is exact (zero false negatives). Sketches shorter than `index_hashes` are
-/// checked directly.
+/// For any configured cut-off and sketch size, [`band_search_plan`] computes the
+/// exact minimum shared hash count `min_shared` directly from
+/// [`mash_distance_band`]. When `min_shared >= 1`, indexing the lowest
+/// `prefix_len = (max_mismatches + 1).min(sketch_size)` hashes (floored by the
+/// requested `index_hashes`, default `64`) guarantees by the pigeonhole
+/// principle that every pair inside either Wilson error band shares at least
+/// one indexed prefix hash (zero missed pairs). Index postings scale linearly
+/// with `prefix_len` (`64` hashes/genome at default `s = 1,000` / `0.001` where
+/// the exact minimum required prefix is `63`, `87` at `s = 1,000` / `0.0015`,
+/// and `113` at `s = 2,000` / `0.001`). When `min_shared == 0` or a query needs
+/// a wider prefix than built, lookup falls back to comparing every reference
+/// (`O(N_ref)` comparisons per query). Sketches shorter than `index_hashes` are
+/// also checked directly.
 pub struct SketchIndex {
     k: usize,
     sketch_size: usize,
     index_hashes: usize,
+    full_scan: bool,
     sketches: Vec<Vec<u64>>,
     postings: FxHashMap<u64, Vec<u32>>,
     short_refs: Vec<u32>,
@@ -1172,6 +1180,27 @@ impl QueryScratch {
             touched: Vec::new(),
         }
     }
+}
+
+fn min_shared_for_distance(sketch_size: usize, k: usize, max_distance: f64) -> Option<usize> {
+    if sketch_size == 0 || !max_distance.is_finite() || max_distance < 0.0 {
+        return None;
+    }
+    if max_distance >= 1.0 {
+        return Some(0);
+    }
+    let mut lo = 0usize;
+    let mut hi = sketch_size + 1;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let j = mid as f64 / sketch_size as f64;
+        if cluster::mash_distance(j, k) <= max_distance {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    (lo <= sketch_size).then_some(lo)
 }
 
 impl SketchIndex {
@@ -1199,10 +1228,34 @@ impl SketchIndex {
             k,
             sketch_size,
             index_hashes,
+            full_scan: false,
             sketches,
             postings,
             short_refs,
         }
+    }
+
+    /// Builds a [`SketchIndex`] that skips posting construction and compares
+    /// every reference sketch on each query (used when every active cut-off has
+    /// `min_shared == 0`).
+    pub fn build_full_scan(sketches: Vec<Vec<u64>>, k: usize, sketch_size: usize) -> Self {
+        SketchIndex {
+            k,
+            sketch_size,
+            index_hashes: 0,
+            full_scan: true,
+            sketches,
+            postings: FxHashMap::default(),
+            short_refs: Vec::new(),
+        }
+    }
+
+    pub fn index_hashes(&self) -> usize {
+        self.index_hashes
+    }
+
+    pub fn is_full_scan(&self) -> bool {
+        self.full_scan
     }
 
     pub fn len(&self) -> usize {
@@ -1251,10 +1304,15 @@ impl SketchIndex {
         {
             return;
         }
-        if scratch.counts.len() < self.sketches.len() {
-            scratch.counts.resize(self.sketches.len(), 0);
-        }
-        if max_distance >= 1.0 {
+        let Some(min_shared) = min_shared_for_distance(self.sketch_size, self.k, max_distance)
+        else {
+            return;
+        };
+        let m_max = self.sketch_size.saturating_sub(min_shared);
+        let needed_prefix = (m_max + 1).min(self.sketch_size);
+        let needs_full_scan =
+            self.full_scan || min_shared == 0 || needed_prefix > self.index_hashes;
+        if needs_full_scan {
             for (i, ref_s) in self.sketches.iter().enumerate() {
                 if ref_s.is_empty() {
                     continue;
@@ -1273,14 +1331,17 @@ impl SketchIndex {
             return;
         }
 
+        if scratch.counts.len() < self.sketches.len() {
+            scratch.counts.resize(self.sketches.len(), 0);
+        }
+
         let b = self.index_hashes;
-        let e = (-(self.k as f64) * max_distance).exp();
-        let j_min = e / (2.0 - e);
-        let m_max = ((1.0 - j_min).max(0.0) * (self.sketch_size as f64)).ceil() as usize;
-        // Deterministic zero-false-negative threshold when both sketches have >= B
-        // values and m_max + 1 < B; otherwise fall back to >= 1 shared prefix hash.
-        let min_hits = if sketch.len() >= b && m_max + 1 < b {
-            (b - (m_max + 1)) as u32
+        // Exact pigeonhole lower bound: when both sketches hold >= B values and
+        // m_max < B, at least B - m_max shared hashes appear in both B-prefixes.
+        // If either sketch is shorter than B, at least 1 shared hash appears in
+        // both prefixes (and refs shorter than B are also scanned directly).
+        let min_hits = if sketch.len() >= b {
+            (b - m_max) as u32
         } else {
             1u32
         };
@@ -1396,10 +1457,86 @@ pub fn mash_distance_band(
     (d_point, d_lo.min(d_point), d_hi.max(d_point))
 }
 
-/// Normal approximation to the upper observable Mash distance whose lower
-/// Wilson score bound at `(k, sketch_size, z)` can still satisfy
-/// `d_lo <= cutoff`. Used to expand `SketchIndex` candidate retrieval so no
-/// pair inside a cut-off error band is pruned before evaluation.
+/// Exact candidate-search plan derived directly from [`mash_distance_band`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BandSearchPlan {
+    /// No sketch pair can satisfy `d_lo <= cutoff` (e.g. negative/non-finite
+    /// cut-off or `sketch_size == 0`).
+    Empty,
+    /// Every pair with `d_lo <= cutoff` shares at least `min_shared >= 1`
+    /// hashes and has at most `max_mismatches = sketch_size - min_shared`
+    /// mismatches, so indexing `prefix_len = (max_mismatches + 1).min(sketch_size)`
+    /// lowest hashes guarantees at least one shared prefix hash.
+    Prefix {
+        min_shared: usize,
+        max_mismatches: usize,
+        prefix_len: usize,
+        max_distance: f64,
+    },
+    /// Even `0` shared hashes satisfies `d_lo <= cutoff`; every sketch must be
+    /// compared directly.
+    FullScan,
+}
+
+/// Returns the exact smallest number of shared hashes `shared` in
+/// `0..=sketch_size` whose lower Wilson score bound from
+/// [`mash_distance_band`] (with `subsampled = true`) satisfies `d_lo <= cutoff`.
+///
+/// Returns `None` when `sketch_size == 0`, `cutoff` is not finite, or
+/// `cutoff < 0.0`. Returns `Some(0)` when even zero shared hashes sits inside
+/// the error band (`d_lo <= cutoff`), requiring a full scan.
+pub fn min_shared_for_band(sketch_size: usize, k: usize, z: f64, cutoff: f64) -> Option<usize> {
+    if sketch_size == 0 || !cutoff.is_finite() || cutoff < 0.0 {
+        return None;
+    }
+    if cutoff >= 1.0 {
+        return Some(0);
+    }
+    // `mash_distance_band(shared, sketch_size, k, z, true).1` (`d_lo`) decreases
+    // monotonically as `shared` increases from `0` to `sketch_size`.
+    let mut lo = 0usize;
+    let mut hi = sketch_size + 1;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let (_, d_lo, _) = mash_distance_band(mid, sketch_size, k, z, true);
+        if d_lo <= cutoff {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    (lo <= sketch_size).then_some(lo)
+}
+
+/// Computes the exact [`BandSearchPlan`] directly from [`mash_distance_band`]
+/// for any `(sketch_size, k, z, cutoff)` so candidate search skips zero pairs
+/// inside the Wilson score error band.
+pub fn band_search_plan(sketch_size: usize, k: usize, z: f64, cutoff: f64) -> BandSearchPlan {
+    let Some(min_shared) = min_shared_for_band(sketch_size, k, z, cutoff) else {
+        return BandSearchPlan::Empty;
+    };
+    if min_shared == 0 {
+        return BandSearchPlan::FullScan;
+    }
+    let max_mismatches = sketch_size.saturating_sub(min_shared);
+    let prefix_len = (max_mismatches + 1).min(sketch_size);
+    let d_at_min_shared = cluster::mash_distance(min_shared as f64 / sketch_size as f64, k);
+    let max_distance = d_at_min_shared.max(cutoff).min(1.0);
+    if max_distance >= 1.0 {
+        return BandSearchPlan::FullScan;
+    }
+    BandSearchPlan::Prefix {
+        min_shared,
+        max_mismatches,
+        prefix_len,
+        max_distance,
+    }
+}
+
+/// Exact upper observable Mash distance whose lower Wilson score bound at
+/// `(k, sketch_size, z)` can still satisfy `d_lo <= cutoff`, computed directly
+/// via [`mash_distance_band`]. Used to expand [`SketchIndex`] candidate
+/// retrieval so no pair inside a cut-off error band is pruned before evaluation.
 pub fn search_max_distance(cutoff: f64, k: usize, sketch_size: usize, z: f64) -> f64 {
     if !cutoff.is_finite() || cutoff < 0.0 {
         return cutoff;
@@ -1407,17 +1544,43 @@ pub fn search_max_distance(cutoff: f64, k: usize, sketch_size: usize, z: f64) ->
     if cutoff == 0.0 || sketch_size == 0 || !z.is_finite() || z <= 0.0 {
         return cutoff.clamp(0.0, 1.0);
     }
-    if cutoff >= 1.0 {
-        return 1.0;
+    match band_search_plan(sketch_size, k, z, cutoff) {
+        BandSearchPlan::Empty => cutoff,
+        BandSearchPlan::FullScan => 1.0,
+        BandSearchPlan::Prefix { max_distance, .. } => max_distance,
     }
-    let e = (-(k as f64) * cutoff).exp();
-    let j_target = (e / (2.0 - e)).clamp(0.0, 1.0);
-    let sd = (j_target * (1.0 - j_target) / sketch_size as f64).sqrt();
-    let j_min = (j_target - z * sd).max(0.0);
-    if j_min <= 0.0 {
-        return 1.0;
+}
+
+fn build_sketch_index_for_cutoffs(
+    sketches: Vec<Vec<u64>>,
+    k_sketch: usize,
+    sketch_size: usize,
+    requested_index_hashes: usize,
+    cutoffs: impl IntoIterator<Item = f64>,
+) -> SketchIndex {
+    let mut required_prefix = 0usize;
+    let mut saw_prefix_cutoff = false;
+    let mut saw_full_scan_cutoff = false;
+    for cutoff in cutoffs {
+        match band_search_plan(sketch_size, k_sketch, SKETCH_ERROR_BAND_Z, cutoff) {
+            BandSearchPlan::Empty => {}
+            BandSearchPlan::Prefix { prefix_len, .. } => {
+                saw_prefix_cutoff = true;
+                required_prefix = required_prefix.max(prefix_len);
+            }
+            BandSearchPlan::FullScan => {
+                saw_full_scan_cutoff = true;
+            }
+        }
     }
-    (cluster::mash_distance(j_min, k) + 1e-12).min(1.0)
+    if saw_full_scan_cutoff && !saw_prefix_cutoff {
+        return SketchIndex::build_full_scan(sketches, k_sketch, sketch_size);
+    }
+    let effective_prefix = requested_index_hashes
+        .max(required_prefix)
+        .max(1)
+        .min(sketch_size.max(1));
+    SketchIndex::build(sketches, k_sketch, sketch_size, effective_prefix)
 }
 
 // ---------------------------------------------------------------- flexible metadata ingestion
@@ -3038,6 +3201,7 @@ impl RefTables {
     fn build(
         loaded: Vec<LoadedIndex>,
         synonyms: &SynonymMap,
+        thresholds: &ThresholdPolicy,
         k_sketch: usize,
         sketch_size: usize,
         index_hashes: usize,
@@ -3153,7 +3317,16 @@ impl RefTables {
             sketches.push(rec.sketch_k21.take().unwrap_or_default());
         }
 
-        let sketch_index = SketchIndex::build(sketches, k_sketch, sketch_size, index_hashes);
+        let ref_cutoffs = std::iter::once(&thresholds.default)
+            .chain(thresholds.species.values())
+            .map(|t| t.near_dup_threshold.max(t.close_relative_threshold));
+        let sketch_index = build_sketch_index_for_cutoffs(
+            sketches,
+            k_sketch,
+            sketch_size,
+            index_hashes,
+            ref_cutoffs,
+        );
         RefTables {
             entries,
             entry_rank,
@@ -3385,12 +3558,11 @@ impl RefTables {
         if let Some(ref sketch) = q.sketch_k21
             && !sketch.is_empty()
         {
-            let max_search = search_max_distance(
-                thresholds.close_relative_threshold,
-                self.k_sketch,
-                self.sketch_size,
-                SKETCH_ERROR_BAND_Z,
-            );
+            let t_max = thresholds
+                .near_dup_threshold
+                .max(thresholds.close_relative_threshold);
+            let max_search =
+                search_max_distance(t_max, self.k_sketch, self.sketch_size, SKETCH_ERROR_BAND_Z);
             let mut top_near: Vec<DistCand> = Vec::new();
             let mut top_close: Vec<DistCand> = Vec::new();
             let mut top_band: Vec<DistCand> = Vec::new();
@@ -3930,6 +4102,7 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
     let ref_tables = RefTables::build(
         loaded_refs,
         &synonyms,
+        &thresholds,
         k_sketch,
         sketch_size,
         cfg.index_hashes,
@@ -3960,7 +4133,15 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
     let excluded_tmp = cfg.out_dir.join(format!("excluded.part.{pid}"));
     let survivors_tmp = cfg.out_dir.join(format!("survivors.part.{pid}"));
 
-    let run_result = (|| -> Result<(ScreenTallies, QueryCoverageCounts, Vec<BatchComponent>, usize)> {
+    struct ScreenRunOutcome {
+        tallies: ScreenTallies,
+        q_cov: QueryCoverageCounts,
+        components: Vec<BatchComponent>,
+        survivor_count: usize,
+        within_batch_index_hashes: Option<usize>,
+    }
+
+    let run_result = (|| -> Result<ScreenRunOutcome> {
         let mut decisions_writer = BufWriter::with_capacity(
             1024 * 1024,
             File::create(&decisions_tmp)
@@ -4146,7 +4327,13 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
         let survivor_count = survivors.len();
         if survivor_count == 0 {
             decisions_writer.flush()?;
-            return Ok((tallies, q_cov, Vec::new(), 0));
+            return Ok(ScreenRunOutcome {
+                tallies,
+                q_cov,
+                components: Vec::new(),
+                survivor_count: 0,
+                within_batch_index_hashes: None,
+            });
         }
 
         // Phase 2 (Stage 5): within-batch connected components and error band
@@ -4155,6 +4342,7 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
             components,
             assignment: comp_assignment,
             within_batch_band,
+            index_hashes: within_batch_index_hashes,
         } = run_in_pool(cfg.threads, || {
             build_within_batch_components(
                 &survivors,
@@ -4280,12 +4468,24 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
         }
 
         decisions_writer.flush()?;
-        Ok((tallies, q_cov, components, survivor_count))
+        Ok(ScreenRunOutcome {
+            tallies,
+            q_cov,
+            components,
+            survivor_count,
+            within_batch_index_hashes,
+        })
     })();
 
     let _ = std::fs::remove_file(&excluded_tmp);
     let _ = std::fs::remove_file(&survivors_tmp);
-    let (tallies, q_cov, components, survivor_count) = match run_result {
+    let ScreenRunOutcome {
+        tallies,
+        q_cov,
+        components,
+        survivor_count,
+        within_batch_index_hashes,
+    } = match run_result {
         Ok(res) => res,
         Err(err) => {
             let _ = std::fs::remove_file(&decisions_tmp);
@@ -4386,6 +4586,12 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
         )
         .collect();
 
+    let effective_index_hashes = if has_references {
+        ref_tables.sketch_index.index_hashes()
+    } else {
+        within_batch_index_hashes.unwrap_or_else(|| ref_tables.sketch_index.index_hashes())
+    };
+
     let summary = ScreenSummary {
         schema: SCREEN_SCHEMA.to_string(),
         claim_scope,
@@ -4393,7 +4599,7 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
         k_digest,
         k_sketch,
         sketch_size,
-        index_hashes: cfg.index_hashes,
+        index_hashes: effective_index_hashes,
         sketch_error_band_z: SKETCH_ERROR_BAND_Z,
         max_hits_per_layer: MAX_HITS_PER_LAYER,
         references: ref_summaries,
@@ -4522,6 +4728,7 @@ struct WithinBatchResult {
     components: Vec<BatchComponent>,
     assignment: FxHashMap<usize, (String, String)>,
     within_batch_band: Vec<bool>,
+    index_hashes: Option<usize>,
 }
 
 /// Union-Find connected-component deduplication over surviving queries across:
@@ -4546,6 +4753,7 @@ fn build_within_batch_components(
             components: Vec::new(),
             assignment: FxHashMap::default(),
             within_batch_band: vec![false; n],
+            index_hashes: None,
         };
     }
     let mut uf = UnionFind::new(n);
@@ -4641,15 +4849,27 @@ fn build_within_batch_components(
         .map(|q| q.sketch_k21.clone().unwrap_or_default())
         .collect();
     let batch_index = if sketches.iter().any(|s| !s.is_empty()) {
-        Some(SketchIndex::build(
+        let mut seen_cutoffs: FxHashSet<u64> = FxHashSet::default();
+        let mut wb_cutoffs: Vec<f64> = Vec::new();
+        for (q, sk) in survivors.iter().zip(sketches.iter()) {
+            if !sk.is_empty() {
+                let t = q.thresholds_used.near_dup_threshold;
+                if seen_cutoffs.insert(t.to_bits()) {
+                    wb_cutoffs.push(t);
+                }
+            }
+        }
+        Some(build_sketch_index_for_cutoffs(
             sketches,
             k_sketch,
             sketch_size,
             index_hashes,
+            wb_cutoffs,
         ))
     } else {
         None
     };
+    let batch_index_hashes = batch_index.as_ref().map(SketchIndex::index_hashes);
 
     if let Some(ref batch_index) = batch_index {
         const WB_CHUNK: usize = 64;
@@ -4825,6 +5045,7 @@ fn build_within_batch_components(
         components,
         assignment,
         within_batch_band,
+        index_hashes: batch_index_hashes,
     }
 }
 
@@ -5912,54 +6133,34 @@ mod tests {
         let hits8 = idx64.query(&shifted8, 0.0005);
         assert_eq!(hits8.len(), 1, "8 changed lowest hashes must be found");
 
-        // D25: exact boundary count == min_hits at max_distance = 0.001, b = 64, s = 1000.
-        // At k=21, max_distance=0.001: j_min = 0.959284, m_max = 41, min_hits = 64 - 42 = 22.
-        // Construct query sharing EXACTLY 22 hashes in the lowest 64 and 960/1000 overall
-        // (40 mismatches: 21 extra smallest values in ref and 19 in query, Wait: keep all 40
-        // mismatches inside the lowest 64 prefix so union has 40 mismatches -> J = 0.96 -> d = 0.000972 <= 0.001,
-        // and shared hashes in prefix[..64] == 22!).
-        // Ref: 21 unique low values (1..=21)*2, then 979 shared values 1000..1979.
-        // Query: 19 unique low values (1..=19)*2+1, then 979 shared values 1000..1979, plus 2 tail values 5000, 5001.
-        // Wait: in ref[..64]: 21 unique + 43 shared (1000..1043). In query[..64]: 19 unique + 45 shared (1000..1045).
-        // That shares 43 hashes. To share EXACTLY 22 in [..64], put 21 unique in ref and 21 unique in query
-        // (Wait: 42 unique -> 22 shared in first 64 of union, J = 958/1000 = 0.958 -> d = 0.00102 > 0.001).
-        // Use max_distance = 0.00105 -> j_min = 0.95729, m_max = 43, min_hits = 64 - 44 = 20!
-        // With 22 unique in ref and 20 unique in query inside prefix, union has 42 mismatches ->
-        // J = 958/1000 = 0.958 -> d = 0.001021 <= 0.00105!
-        // Ref[..64]: 22 unique + 42 shared (1000..1042). Query[..64]: 20 unique + 44 shared (1000..1044).
-        // Wait: shared between ref[..64] and query[..64] is min(42, 44) = 42!
-        // To get shared(ref[..64], query[..64]) == min_hits = 20:
-        // Put 22 unique low values in ref AND 22 unique low values in query? That gives 42 shared!
-        // Why? Because ref[..64] has 64-22=42 shared, query[..64] has 64-22=42 shared!
-        // To have ONLY 20 shared in ref[..64] ∩ query[..64]: put 44 unique low values in ref (0..44 even),
-        // 0 unique low values in query (all shared start at 1000), wait: then union[..1000] has 44 mismatches,
-        // ref[..64] has 44 unique + 20 shared (1000..1020), query[..64] has 64 shared (1000..1064),
-        // so prefix intersection count == EXACTLY 20!!
-        // Check J: union bottom-1000 has 44 unique from ref + 956 shared (1000..1956) -> J = 956/1000 = 0.956!
-        // d = mash(0.956, 21) = 0.0010712. Choose max_distance = 0.001072!
-        // Check m_max for d=0.001072: e = exp(-21*0.001072)=0.977740, j_min = 0.95645,
-        // m_max = ceil((1 - 0.95645)*1000) = 44 -> min_hits = 64 - 45 = 19!
-        // So put 45 unique low values in ref (and 0 in query) -> prefix intersection == 19 == min_hits!
-        // Wait: with 45 mismatches, J = 955/1000 = 0.955 -> d = 0.001096 > 0.001072.
-        // Instead use 43 unique low values in ref -> ref[..64] has 43 unique + 21 shared -> count == 21!
-        // Wait: can count == min_hits = b - (m_max + 1) while mismatches <= m_max?
-        // YES! If ref has (m_max) unique low values AND 1 unique value right at index 63 (no, 44 unique gives 20 shared, and m_max = 44 gives min_hits = 19; so 44 unique gives count = 20 > 19).
-        // Wait: if ref has 44 unique low values AND query has 1 unique low value (total 45 unique > m_max = 44)? No, d > max_distance then!
-        // Wait: look at the formula:
-        // min_hits = b - (m_max + 1) when m_max + 1 < b, ELSE min_hits = 1!
-        // Aha!! When m_max + 1 >= b (e.g. max_distance = 0.01 -> m_max = 319 >= 64 -> min_hits = 1!!),
-        // TWO sketches sharing EXACTLY 1 hash in [..64] have count == 1 == min_hits!!
-        // Look back at the reviewer's D25 note:
-        // "D25 | dedup.rs:900 | >= to > on minimum hits | A query lost its close tag at close cut-off 0.01."
-        // BINGO!! At max_distance = 0.01, min_hits = 1, and a pair sharing 1 hash in [..64] has count == 1!
+        // D25: pin exact `count == min_hits` retention on the postings path
+        // (max_distance = 0.001, b = 64, m_max = 40 -> min_hits = 24) and
+        // full-scan retention when max_distance = 0.01 exceeds b = 64.
+        let mut ref_d25_post: Vec<u64> = (1..=40).map(|x| x * 2).collect();
+        for x in 1000..1960 {
+            ref_d25_post.push(x);
+        }
+        assert_eq!(ref_d25_post.len(), 1000);
+        let mut qry_d25_post: Vec<u64> = (1000..1960).collect();
+        for x in 5000..5040 {
+            qry_d25_post.push(x);
+        }
+        assert_eq!(qry_d25_post.len(), 1000);
+        let idx_d25_post = SketchIndex::build(vec![ref_d25_post], 21, 1000, 64);
+        assert_eq!(
+            idx_d25_post.query(&qry_d25_post, 0.001).len(),
+            1,
+            "count == min_hits (24) on postings path must be retained"
+        );
+
         let mut ref_d25: Vec<u64> = (1..=63).map(|x| x * 2).collect();
-        ref_d25.push(1000); // index 63 -> the 1 shared hash in [..64]!
+        ref_d25.push(1000);
         for x in 1001..1937 {
             ref_d25.push(x);
         }
         assert_eq!(ref_d25.len(), 1000);
         let mut qry_d25: Vec<u64> = (1..=63).map(|x| x * 2 + 1).collect();
-        qry_d25.push(1000); // index 63 -> shares ONLY hash 1000 in [..64]!
+        qry_d25.push(1000);
         for x in 1001..1937 {
             qry_d25.push(x);
         }
@@ -5969,7 +6170,7 @@ mod tests {
         assert_eq!(
             hits_d25.len(),
             1,
-            "count == min_hits (1) at max_distance=0.01 must be retained"
+            "pair sharing 1 hash in [..64] at max_distance=0.01 must be retained"
         );
     }
 
@@ -7851,7 +8052,9 @@ mod tests {
             search_r >= d_62,
             "search_max_distance ({search_r}) must reach m=62 edge ({d_62})"
         );
-        assert!(search_r > 0.00155 && search_r < 0.00160);
+        let (d_63, d_63_lo, _) = mash_distance_band(937, 1000, 21, SKETCH_ERROR_BAND_Z, true);
+        assert!(d_63_lo > DEFAULT_CLOSE_RELATIVE_THRESHOLD);
+        assert!(search_r < d_63);
 
         // N17: jaccard_counts on sketches shorter than sketch_size (tail elements counted in seen).
         assert_eq!(jaccard_counts(&[1, 2, 3, 4, 5], &[1, 2, 3], 1000), (3, 5));
@@ -8882,5 +9085,494 @@ mod tests {
             asm_comp.edge_reasons,
             vec!["assembly_accession".to_string()]
         );
+    }
+
+    #[test]
+    fn candidate_search_catches_disjoint_prefix_64_at_close_cutoff_0015_and_s2000() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Pins exact BandSearchPlan prefix lengths computed from mash_distance_band and verifies
+        // zero missed error-band pairs when the lowest 64 hashes are completely disjoint under
+        // close_relative_threshold = 0.0015 (s = 1000) and default 0.001 (s = 2000).
+        let plan_default = band_search_plan(
+            DEFAULT_SKETCH_SIZE,
+            DEFAULT_K_SKETCH,
+            SKETCH_ERROR_BAND_Z,
+            DEFAULT_CLOSE_RELATIVE_THRESHOLD,
+        );
+        assert!(matches!(
+            plan_default,
+            BandSearchPlan::Prefix {
+                min_shared: 938,
+                max_mismatches: 62,
+                prefix_len: 63,
+                ..
+            }
+        ));
+        let plan_0015 = band_search_plan(1000, 21, SKETCH_ERROR_BAND_Z, 0.0015);
+        assert!(matches!(
+            plan_0015,
+            BandSearchPlan::Prefix {
+                min_shared: 914,
+                max_mismatches: 86,
+                prefix_len: 87,
+                ..
+            }
+        ));
+        let plan_s2000 = band_search_plan(2000, 21, SKETCH_ERROR_BAND_Z, 0.001);
+        assert!(matches!(
+            plan_s2000,
+            BandSearchPlan::Prefix {
+                min_shared: 1888,
+                max_mismatches: 112,
+                prefix_len: 113,
+                ..
+            }
+        ));
+
+        let make_prefix_disjoint_pair =
+            |s: usize, ref_low_unique: usize, qry_low_unique: usize| -> (Vec<u64>, Vec<u64>) {
+                let shared_n = s - ref_low_unique - qry_low_unique;
+                let mut ref_sk: Vec<u64> = (1..=ref_low_unique as u64).map(|x| x * 2).collect();
+                for x in 10_000..(10_000 + shared_n as u64) {
+                    ref_sk.push(x);
+                }
+                for x in 50_000..(50_000 + qry_low_unique as u64) {
+                    ref_sk.push(x);
+                }
+                let mut qry_sk: Vec<u64> = (1..=qry_low_unique as u64).map(|x| x * 2 + 1).collect();
+                for x in 10_000..(10_000 + shared_n as u64) {
+                    qry_sk.push(x);
+                }
+                for x in 80_000..(80_000 + ref_low_unique as u64) {
+                    qry_sk.push(x);
+                }
+                assert_eq!(ref_sk.len(), s);
+                assert_eq!(qry_sk.len(), s);
+                (ref_sk, qry_sk)
+            };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(2178);
+
+        // (a) Hosted-review pair at ~0.001601 under close cut-off 0.0015 whose lowest 64 hashes
+        // are completely disjoint, plus exact outer band edge (m = 86, lowest 86 disjoint).
+        let (ref_64, qry_64) = make_prefix_disjoint_pair(1000, 64, 0);
+        let (sh64, seen64) = jaccard_counts(&ref_64, &qry_64, 1000);
+        assert_eq!((sh64, seen64), (936, 1000));
+        let (d64, lo64, hi64) = mash_distance_band(sh64, seen64, 21, SKETCH_ERROR_BAND_Z, true);
+        assert!((d64 - 0.0016011).abs() < 1e-5);
+        assert!(lo64 <= 0.0015 && 0.0015 < hi64);
+        assert!(
+            ref_64[..64].iter().all(|h| !qry_64[..64].contains(h)),
+            "lowest 64 hashes must be completely disjoint"
+        );
+
+        let (ref_86, qry_86) = make_prefix_disjoint_pair(1000, 86, 0);
+        let (sh86, seen86) = jaccard_counts(&ref_86, &qry_86, 1000);
+        assert_eq!((sh86, seen86), (914, 1000));
+        let (_, lo86, hi86) = mash_distance_band(sh86, seen86, 21, SKETCH_ERROR_BAND_Z, true);
+        assert!(lo86 <= 0.0015 && 0.0015 < hi86);
+        assert!(ref_86[..86].iter().all(|h| !qry_86[..86].contains(h)));
+
+        let ref_meta_0015 = dir.path().join("ref_0015.jsonl");
+        write_jsonl_rows(
+            &ref_meta_0015,
+            &[
+                serde_json::json!({
+                    "genome_id": "syn_r178_ref64",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": ref_64,
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_r178_ref86",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": ref_86,
+                }),
+            ],
+        );
+        let idx_0015 = dir.path().join("idx_0015");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta_0015],
+            out_dir: idx_0015.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let q_meta_0015 = dir.path().join("q_0015.jsonl");
+        write_jsonl_rows(
+            &q_meta_0015,
+            &[
+                serde_json::json!({
+                    "genome_id": "syn_r178_q64",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": qry_64,
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_r178_q86",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": qry_86,
+                }),
+            ],
+        );
+
+        let res_0015 = screen(&ScreenConfig {
+            references: vec![idx_0015.clone()],
+            query: q_meta_0015.clone(),
+            fallback_near_dup: 0.0005,
+            fallback_close_relative: 0.0015,
+            out_dir: dir.path().join("out_0015"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(res_0015.summary.index_hashes, 87);
+        assert_eq!(res_0015.summary.funnel.certified_clean, 0);
+        assert_eq!(res_0015.summary.funnel.UNRESOLVED_OVERLAP, 2);
+        let dec_0015 = read_decisions(&res_0015.decisions_path).unwrap();
+        let by_id_0015: FxHashMap<&str, &QueryDecision> =
+            dec_0015.iter().map(|d| (d.genome_id.as_str(), d)).collect();
+        for qid in ["syn_r178_q64", "syn_r178_q86"] {
+            let d = by_id_0015[qid];
+            assert_eq!(
+                d.disposition,
+                Disposition::ExcludedUnresolvedOverlap,
+                "{qid}"
+            );
+            assert!(!d.certified_clean, "{qid}");
+            assert!(
+                d.unresolved_reasons
+                    .contains(&"close_relative_cutoff_error_band".to_string()),
+                "{qid}"
+            );
+            assert!(
+                d.ref_matches
+                    .cutoff_band
+                    .iter()
+                    .any(|h| h.cutoff_band.as_deref() == Some("close_relative_cutoff")),
+                "{qid}"
+            );
+        }
+
+        // Default setting (s = 1000, t_close = 0.001) keeps index_hashes == 64 (zero default overhead).
+        let res_def = screen(&ScreenConfig {
+            references: vec![idx_0015],
+            query: q_meta_0015,
+            out_dir: dir.path().join("out_def"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(res_def.summary.index_hashes, DEFAULT_INDEX_HASHES);
+
+        // (b) 2,000-hash sketches at default cut-off 0.001 whose lowest 64 hashes differ completely
+        // (104 mismatches and exact outer edge 112 mismatches) must both be caught and NOT clean.
+        let (ref_2k_104, qry_2k_104) = make_prefix_disjoint_pair(2000, 64, 40);
+        assert!(
+            ref_2k_104[..64]
+                .iter()
+                .all(|h| !qry_2k_104[..64].contains(h))
+        );
+        let (ref_2k_112, qry_2k_112) = make_prefix_disjoint_pair(2000, 112, 0);
+        assert!(
+            ref_2k_112[..112]
+                .iter()
+                .all(|h| !qry_2k_112[..112].contains(h))
+        );
+        let (sh2k, seen2k) = jaccard_counts(&ref_2k_112, &qry_2k_112, 2000);
+        assert_eq!((sh2k, seen2k), (1888, 2000));
+        let (_, lo2k, hi2k) = mash_distance_band(sh2k, seen2k, 21, SKETCH_ERROR_BAND_Z, true);
+        assert!(
+            lo2k <= DEFAULT_CLOSE_RELATIVE_THRESHOLD && DEFAULT_CLOSE_RELATIVE_THRESHOLD < hi2k
+        );
+
+        let ref_meta_2k = dir.path().join("ref_2k.jsonl");
+        write_jsonl_rows(
+            &ref_meta_2k,
+            &[
+                serde_json::json!({
+                    "genome_id": "syn_r178_ref2k_104",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": ref_2k_104,
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_r178_ref2k_112",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": ref_2k_112,
+                }),
+            ],
+        );
+        let idx_2k = dir.path().join("idx_2k");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta_2k],
+            sketch_size: 2000,
+            out_dir: idx_2k.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let q_meta_2k = dir.path().join("q_2k.jsonl");
+        write_jsonl_rows(
+            &q_meta_2k,
+            &[
+                serde_json::json!({
+                    "genome_id": "syn_r178_q2k_104",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": qry_2k_104,
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_r178_q2k_112",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": qry_2k_112,
+                }),
+            ],
+        );
+
+        let res_2k = screen(&ScreenConfig {
+            references: vec![idx_2k],
+            query: q_meta_2k,
+            out_dir: dir.path().join("out_2k"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(res_2k.summary.sketch_size, 2000);
+        assert_eq!(res_2k.summary.index_hashes, 113);
+        assert_eq!(res_2k.summary.funnel.certified_clean, 0);
+        assert_eq!(res_2k.summary.funnel.UNRESOLVED_OVERLAP, 2);
+        let dec_2k = read_decisions(&res_2k.decisions_path).unwrap();
+        for d in &dec_2k {
+            assert_eq!(d.disposition, Disposition::ExcludedUnresolvedOverlap);
+            assert!(!d.certified_clean);
+            assert!(
+                d.unresolved_reasons
+                    .contains(&"close_relative_cutoff_error_band".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn candidate_search_full_scan_fallback_and_within_batch_disjoint_prefix_64() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Covers:
+        // (1) min_shared == 0 full-scan fallback at extreme cut-off and short sketch size,
+        // (2) query-time full-scan fallback when SketchIndex was built with a narrower prefix,
+        // (3) within-batch band detection for pairs whose lowest 64 hashes differ completely
+        //     under near_dup = 0.0015 (s = 1000) and near_dup = 0.001 (s = 2000).
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(2179);
+
+        // (1a) Extreme cut-off at s = 1000: even 0 shared hashes sits inside the Wilson band.
+        assert_eq!(
+            min_shared_for_band(1000, 21, SKETCH_ERROR_BAND_Z, 0.25),
+            Some(0)
+        );
+        assert_eq!(
+            band_search_plan(1000, 21, SKETCH_ERROR_BAND_Z, 0.25),
+            BandSearchPlan::FullScan
+        );
+        let disj_ref: Vec<u64> = (1..=1000).map(|x| x * 2).collect();
+        let disj_qry: Vec<u64> = (1..=1000).map(|x| x * 2 + 1).collect();
+        let ref_meta_fs = dir.path().join("ref_fs.jsonl");
+        write_jsonl_rows(
+            &ref_meta_fs,
+            &[serde_json::json!({
+                "genome_id": "syn_r178_fs_ref",
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "sketch_k21": disj_ref,
+            })],
+        );
+        let idx_fs = dir.path().join("idx_fs");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta_fs],
+            out_dir: idx_fs.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let q_meta_fs = dir.path().join("q_fs.jsonl");
+        write_jsonl_rows(
+            &q_meta_fs,
+            &[serde_json::json!({
+                "genome_id": "syn_r178_fs_q",
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "sketch_k21": disj_qry,
+            })],
+        );
+        let res_fs = screen(&ScreenConfig {
+            references: vec![idx_fs],
+            query: q_meta_fs,
+            fallback_near_dup: 0.0005,
+            fallback_close_relative: 0.25,
+            out_dir: dir.path().join("out_fs"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(res_fs.summary.index_hashes, 0);
+        assert_eq!(res_fs.summary.funnel.certified_clean, 0);
+        assert_eq!(res_fs.summary.funnel.UNRESOLVED_OVERLAP, 1);
+        let dec_fs = read_decisions(&res_fs.decisions_path).unwrap();
+        assert!(
+            dec_fs[0]
+                .unresolved_reasons
+                .contains(&"close_relative_cutoff_error_band".to_string())
+        );
+
+        // (1b) Short sketch (s = 10) at cut-off 0.05 -> min_shared == 0 -> full-scan finds disjoint pair.
+        assert_eq!(
+            min_shared_for_band(10, 21, SKETCH_ERROR_BAND_Z, 0.05),
+            Some(0)
+        );
+        let short_ref: Vec<u64> = (1..=10).map(|x| x * 2).collect();
+        let short_qry: Vec<u64> = (1..=10).map(|x| x * 2 + 1).collect();
+        let ref_meta_short = dir.path().join("ref_short.jsonl");
+        write_jsonl_rows(
+            &ref_meta_short,
+            &[serde_json::json!({
+                "genome_id": "syn_r178_short_ref",
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "sketch_k21": short_ref,
+            })],
+        );
+        let idx_short = dir.path().join("idx_short");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta_short],
+            sketch_size: 10,
+            out_dir: idx_short.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let q_meta_short = dir.path().join("q_short.jsonl");
+        write_jsonl_rows(
+            &q_meta_short,
+            &[serde_json::json!({
+                "genome_id": "syn_r178_short_q",
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "sketch_k21": short_qry,
+            })],
+        );
+        let res_short = screen(&ScreenConfig {
+            references: vec![idx_short],
+            query: q_meta_short,
+            fallback_near_dup: 0.0005,
+            fallback_close_relative: 0.05,
+            out_dir: dir.path().join("out_short"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(res_short.summary.index_hashes, 0);
+        assert_eq!(res_short.summary.funnel.UNRESOLVED_OVERLAP, 1);
+
+        // (2) Direct SketchIndex built with narrow prefix (64) falls back to full scan when
+        // queried at max_distance requiring a wider prefix (m = 64 -> needed_prefix = 65 > 64).
+        let mut narrow_ref: Vec<u64> = (1..=64).map(|x| x * 2).collect();
+        narrow_ref.extend(10_000..10_936);
+        let mut narrow_qry: Vec<u64> = (10_000..10_936).collect();
+        narrow_qry.extend(50_000..50_064);
+        assert!(
+            narrow_ref[..64]
+                .iter()
+                .all(|h| !narrow_qry[..64].contains(h))
+        );
+        let narrow_idx = SketchIndex::build(vec![narrow_ref.clone()], 21, 1000, 64);
+        let narrow_hits = narrow_idx.query(&narrow_qry, 0.0022);
+        assert_eq!(
+            narrow_hits.len(),
+            1,
+            "narrow SketchIndex must fall back to full scan when needed_prefix > index_hashes"
+        );
+
+        // (3a) Within-batch pair whose lowest 64 hashes differ completely under near_dup = 0.0015 (s = 1000).
+        let q_wb_0015 = dir.path().join("q_wb_0015.jsonl");
+        write_jsonl_rows(
+            &q_wb_0015,
+            &[
+                serde_json::json!({
+                    "genome_id": "syn_r178_wb1",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": narrow_ref,
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_r178_wb2",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": narrow_qry,
+                }),
+            ],
+        );
+        let res_wb_0015 = screen(&ScreenConfig {
+            references: vec![],
+            query: q_wb_0015,
+            fallback_near_dup: 0.0015,
+            fallback_close_relative: 0.002,
+            out_dir: dir.path().join("out_wb_0015"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(res_wb_0015.summary.index_hashes, 87);
+        assert_eq!(res_wb_0015.summary.funnel.certified_clean, 0);
+        assert_eq!(res_wb_0015.summary.funnel.UNRESOLVED_OVERLAP, 2);
+        for d in read_decisions(&res_wb_0015.decisions_path).unwrap() {
+            assert_eq!(d.disposition, Disposition::ExcludedUnresolvedOverlap);
+            assert!(
+                d.unresolved_reasons
+                    .contains(&"within_batch_near_dup_cutoff_error_band".to_string())
+            );
+        }
+
+        // (3b) Within-batch pair at s = 2000, near_dup = 0.001 whose lowest 64 hashes differ completely.
+        let mut wb2k_a: Vec<u64> = (1..=64).map(|x| x * 2).collect();
+        wb2k_a.extend(10_000..11_896);
+        wb2k_a.extend(50_000..50_040);
+        let mut wb2k_b: Vec<u64> = (1..=40).map(|x| x * 2 + 1).collect();
+        wb2k_b.extend(10_000..11_896);
+        wb2k_b.extend(80_000..80_064);
+        assert!(wb2k_a[..64].iter().all(|h| !wb2k_b[..64].contains(h)));
+        let q_wb_2k = dir.path().join("q_wb_2k.jsonl");
+        write_jsonl_rows(
+            &q_wb_2k,
+            &[
+                serde_json::json!({
+                    "genome_id": "syn_r178_wb2k_1",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": wb2k_a,
+                }),
+                serde_json::json!({
+                    "genome_id": "syn_r178_wb2k_2",
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": wb2k_b,
+                }),
+            ],
+        );
+        let res_wb_2k = screen(&ScreenConfig {
+            references: vec![],
+            query: q_wb_2k,
+            fallback_near_dup: 0.001,
+            fallback_close_relative: 0.002,
+            sketch_size: 2000,
+            out_dir: dir.path().join("out_wb_2k"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(res_wb_2k.summary.index_hashes, 113);
+        assert_eq!(res_wb_2k.summary.funnel.certified_clean, 0);
+        assert_eq!(res_wb_2k.summary.funnel.UNRESOLVED_OVERLAP, 2);
+        for d in read_decisions(&res_wb_2k.decisions_path).unwrap() {
+            assert_eq!(d.disposition, Disposition::ExcludedUnresolvedOverlap);
+            assert!(
+                d.unresolved_reasons
+                    .contains(&"within_batch_near_dup_cutoff_error_band".to_string())
+            );
+        }
     }
 }

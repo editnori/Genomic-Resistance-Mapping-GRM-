@@ -410,9 +410,13 @@ def read_table_rows_with_count(
 ) -> tuple[list[dict[str, object]], int]:
     """Reads TSV, CSV, or JSONL (plain or `.gz`) rows and returns `(rows, raw_rows_in)`.
 
-    Disables CSV quoting on tab-separated tables so stray `"` characters never
-    swallow rows, validates UTF-8 with byte offsets, and checks headers when
-    `portal` is given.
+    Disables CSV quoting on tab-separated tables (`csv.QUOTE_NONE`) with exact
+    physical line-count verification so stray `"` characters never swallow rows.
+    Uses strict RFC-4180 CSV parsing (`strict=True`) on comma-separated tables
+    so valid quoted multiline fields (`\\n` or `\\r\\n`) read as one logical row
+    while unclosed/stray quotes and multiline rows with mismatched field counts
+    fail closed with `PortalInputError`. Validates UTF-8 with byte offsets and
+    checks headers when `portal` is given.
     """
     text = _read_utf8_text(path)
     name_low = path.name.lower()
@@ -456,13 +460,12 @@ def read_table_rows_with_count(
     else:
         delim = delimiter
 
-    raw_rows_in = sum(1 for ln in lines[1:] if ln != "")
     handle = io.StringIO(text, newline="")
+    if delim == "\t":
+        reader = csv.reader(handle, delimiter=delim, quoting=csv.QUOTE_NONE)
+    else:
+        reader = csv.reader(handle, delimiter=delim, strict=True)
     try:
-        if delim == "\t":
-            reader = csv.reader(handle, delimiter=delim, quoting=csv.QUOTE_NONE)
-        else:
-            reader = csv.reader(handle, delimiter=delim)
         header = next(reader, None)
         if header is None or not any(c.strip() for c in header):
             if portal is not None:
@@ -472,21 +475,34 @@ def read_table_rows_with_count(
             validate_header(portal, header, path, row_no=1)
         expected_cols = len(header)
         rows = []
+        prev_line_num = reader.line_num
         for fields in reader:
+            end_line = reader.line_num
+            line_span = end_line - prev_line_num
+            start_line = prev_line_num + 1
+            prev_line_num = end_line
             if not fields:
                 continue
-            row_no = reader.line_num
             if len(fields) != expected_cols:
-                rows.append(_WrongFieldCountRow(row_no, len(fields), expected_cols))
+                if delim != "\t" and line_span > 1:
+                    raise PortalInputError(
+                        f"{path}: row {start_line}: multiline CSV row has {len(fields)} fields, "
+                        f"expected {expected_cols}"
+                    )
+                rows.append(_WrongFieldCountRow(start_line, len(fields), expected_cols))
             else:
                 rows.append(dict(zip(header, fields)))
     except csv.Error as exc:
         raise PortalInputError(f"{path}: row {reader.line_num}: CSV parse error: {exc}") from None
 
-    if len(rows) != raw_rows_in:
-        raise PortalInputError(
-            f"{path}: row count mismatch: parsed {len(rows)} rows from {raw_rows_in} non-empty data lines"
-        )
+    if delim == "\t":
+        raw_rows_in = sum(1 for ln in lines[1:] if ln != "")
+        if len(rows) != raw_rows_in:
+            raise PortalInputError(
+                f"{path}: row count mismatch: parsed {len(rows)} rows from {raw_rows_in} non-empty data lines"
+            )
+    else:
+        raw_rows_in = len(rows)
     return rows, raw_rows_in
 
 

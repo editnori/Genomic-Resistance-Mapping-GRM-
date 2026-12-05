@@ -1335,6 +1335,110 @@ class PortalNormalizersTest(unittest.TestCase):
         self.assertEqual(stats3["rows_merged"], 2)
         self.assertEqual(stats3["rows_refused"], 0)
 
+    def test_csv_quoted_multiline_fields_lf_and_crlf_read_as_single_row(self):
+        # All inputs, genome ids, and accessions in this test are synthetic/made-up.
+        # Valid RFC-4180 quoted CSV fields containing LF or CRLF line breaks (including
+        # escaped quotes and embedded blank lines) must read as 1 logical row with exit 0.
+        g = _SynGen(117)
+        b1, b2, b3 = g.acc("SAMEA"), g.acc("SAMEA"), g.acc("SAMEA")
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = pathlib.Path(tmp)
+            for tag, eol in (("lf", "\n"), ("crlf", "\r\n")):
+                csv_path = tdir / f"ebi_multiline_{tag}.csv"
+                payload = (
+                    f"BioSample_ID,species,strain,notes{eol}"
+                    f'{b1},Escherichia coli,"SYN-ML{eol}LINE2","note ""q""{eol}{eol}tail"{eol}'
+                    f"{eol}"
+                    f"{b2},Escherichia coli,SYN-PLAIN,plain{eol}"
+                    f'{b3},"Klebsiella{eol}pneumoniae",SYN-K3,"alpha{eol}beta"{eol}'
+                )
+                csv_path.write_bytes(payload.encode("utf-8"))
+
+                rows, raw_in = portals.read_table_rows_with_count(csv_path, portal="ebi_amr")
+                self.assertEqual(raw_in, 3, tag)
+                self.assertEqual(len(rows), 3, tag)
+                self.assertEqual(rows[0]["strain"], f"SYN-ML{eol}LINE2", tag)
+                self.assertEqual(rows[0]["notes"], f'note "q"{eol}{eol}tail', tag)
+                self.assertEqual(rows[2]["species"], f"Klebsiella{eol}pneumoniae", tag)
+
+                recs, _, stats = portals.normalize_row_batches(
+                    "ebi_amr",
+                    [(str(csv_path), None, rows, raw_in)],
+                )
+                self.assertEqual(len(recs), 3, tag)
+                self.assertEqual(stats["rows_in"], 3, tag)
+                self.assertEqual(stats["rows_out"], 3, tag)
+                self.assertEqual(stats["rows_merged"], 0, tag)
+                self.assertEqual(stats["rows_refused"], 0, tag)
+
+                out_path = tdir / f"ebi_multiline_{tag}.jsonl"
+                proc = _run_cli(["--portal", "ebi_amr", "--input", str(csv_path), "--out", str(out_path)])
+                self.assertEqual(proc.returncode, 0, f"{tag}: {proc.stderr}")
+                self.assertIn("rows_in=3 rows_out=3 rows_merged=0 rows_refused=0", proc.stderr)
+                cli_recs = {
+                    r["genome_id"]: r
+                    for r in (json.loads(ln) for ln in out_path.read_text(encoding="utf-8").splitlines())
+                }
+                self.assertEqual(sorted(cli_recs), sorted([b1, b2, b3]), tag)
+                self.assertEqual(cli_recs[b1]["strain"], "SYN-ML LINE2", tag)
+                self.assertEqual(cli_recs[b2]["strain"], "SYN-PLAIN", tag)
+                self.assertEqual(cli_recs[b3]["species"], "Klebsiella pneumoniae", tag)
+
+    def test_csv_stray_quotes_merging_rows_refused_with_exit_2(self):
+        # All inputs, genome ids, and accessions in this test are synthetic/made-up.
+        # Stray or unclosed quotes in CSV that merge rows must still fail closed with
+        # PortalInputError (exit code 2, single stderr line, no traceback).
+        g = _SynGen(118)
+        b1, b2, b3 = g.acc("SAMEA"), g.acc("SAMEA"), g.acc("SAMEA")
+        bad_cases = (
+            (
+                "unclosed_eof",
+                f"BioSample_ID,species,strain\n"
+                f'{b1},Escherichia coli,"SYN-UNCLOSED\n'
+                f"{b2},Escherichia coli,SYN-SWALLOWED\n",
+            ),
+            (
+                "mid_row_stray_quote_merging_rows",
+                f"BioSample_ID,species,strain\n"
+                f'{b1},"Escherichia coli,SYN-BAD\n'
+                f'{b2},"Klebsiella pneumoniae",SYN-NEXT\n',
+            ),
+            (
+                "stray_quote_after_closing_quote",
+                f"BioSample_ID,species,strain\n"
+                f'{b1},Escherichia coli,"SYN-Q"trailing\n'
+                f"{b2},Escherichia coli,SYN-OK\n",
+            ),
+            (
+                "unclosed_col1_closed_at_next_row_eol",
+                f"BioSample_ID,species,strain\n"
+                f'"{b1},Escherichia coli,SYN-A\n'
+                f'{b2},Escherichia coli,SYN-B"\n'
+                f"{b3},Escherichia coli,SYN-C\n",
+            ),
+            (
+                "unclosed_col2_closed_at_next_row_eol",
+                f"BioSample_ID,species,strain\n"
+                f'{b1},"Escherichia coli,SYN-A\n'
+                f'{b2},Escherichia coli,SYN-B"\n',
+            ),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = pathlib.Path(tmp)
+            for name, content in bad_cases:
+                bad_csv = tdir / f"ebi_{name}.csv"
+                bad_csv.write_text(content, encoding="utf-8")
+                with self.assertRaises(portals.PortalInputError, msg=name):
+                    portals.read_table_rows_with_count(bad_csv, portal="ebi_amr")
+
+                out_path = tdir / f"out_{name}.jsonl"
+                proc = _run_cli(["--portal", "ebi_amr", "--input", str(bad_csv), "--out", str(out_path)])
+                self.assertEqual(proc.returncode, 2, f"{name}: {proc.stderr}")
+                err_lines = [ln for ln in proc.stderr.splitlines() if ln.strip()]
+                self.assertEqual(len(err_lines), 1, f"{name}: expected 1 stderr line, got {proc.stderr}")
+                self.assertNotIn("Traceback", proc.stderr)
+                self.assertFalse(out_path.exists(), f"{name}: failed run must not write output")
+
 
 if __name__ == "__main__":
     unittest.main()
