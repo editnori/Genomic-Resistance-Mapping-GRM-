@@ -1352,6 +1352,7 @@ class FoundationScoreAdapterTests(unittest.TestCase):
 
         bare = _BareIndexedSamples(samples)
         self.assertNotIsInstance(bare, collections.abc.Sequence)
+        self.assertGreaterEqual(len(samples), 3)
 
         return (
             ("str", lambda: ",".join(samples)),
@@ -1364,6 +1365,10 @@ class FoundationScoreAdapterTests(unittest.TestCase):
             ("array_byte_empty", lambda: array.array("B", b"")),
             ("range", lambda: range(len(samples))),
             ("list_int", lambda: list(range(len(samples)))),
+            (
+                "list_int_middle",
+                lambda: [*samples[: len(samples) // 2], 42, *samples[len(samples) // 2 + 1 :]],
+            ),
             ("tuple_bytes", lambda: tuple(sid.encode("ascii") for sid in samples)),
             ("list_user_string", lambda: [collections.UserString(samples[0]), *samples[1:]]),
             ("tuple_none", lambda: (None, *samples[1:])),
@@ -1376,6 +1381,7 @@ class FoundationScoreAdapterTests(unittest.TestCase):
             ("numpy_object_bytes", lambda: np.array([samples[0].encode("ascii"), *samples[1:]], dtype=object)),
             ("numpy_object_user_string", _make_object_user_string),
             ("numpy_object_none", lambda: np.array([None, *samples[1:]], dtype=object)),
+            ("numpy_object_none_last", lambda: np.array([*samples[:-1], None], dtype=object)),
             ("numpy_0d", lambda: np.array(samples[0])),
             ("numpy_2d_row", lambda: np.array([samples])),
             ("numpy_2d_col", lambda: np.array(samples).reshape(-1, 1)),

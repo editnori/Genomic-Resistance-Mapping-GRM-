@@ -3237,6 +3237,7 @@ class CompareEndToEndTests(unittest.TestCase):
                     return self._items[idx]
 
             self.assertNotIsInstance(_BareIndexedSamples(export.samples), collections.abc.Sequence)
+            self.assertGreaterEqual(len(export.samples), 3)
 
             invalid_case_builders = (
                 ("str", lambda: ",".join(export.samples)),
@@ -3249,6 +3250,10 @@ class CompareEndToEndTests(unittest.TestCase):
                 ("array_byte_empty", lambda: array.array("B", b"")),
                 ("range", lambda: range(len(export.samples))),
                 ("list_int", lambda: list(range(len(export.samples)))),
+                (
+                    "list_int_middle",
+                    lambda: [*export.samples[: len(export.samples) // 2], 42, *export.samples[len(export.samples) // 2 + 1 :]],
+                ),
                 ("tuple_bytes", lambda: tuple(sid.encode("ascii") for sid in export.samples)),
                 ("list_user_string", lambda: [collections.UserString(export.samples[0]), *export.samples[1:]]),
                 ("tuple_none", lambda: (None, *export.samples[1:])),
@@ -3261,6 +3266,7 @@ class CompareEndToEndTests(unittest.TestCase):
                 ("numpy_object_bytes", lambda: np.array([export.samples[0].encode("ascii"), *export.samples[1:]], dtype=object)),
                 ("numpy_object_user_string", _make_object_user_string),
                 ("numpy_object_none", lambda: np.array([None, *export.samples[1:]], dtype=object)),
+                ("numpy_object_none_last", lambda: np.array([*export.samples[:-1], None], dtype=object)),
                 ("numpy_0d", lambda: np.array(export.samples[0])),
                 ("numpy_2d_row", lambda: np.array([export.samples])),
                 ("numpy_2d_col", lambda: np.array(export.samples).reshape(-1, 1)),
