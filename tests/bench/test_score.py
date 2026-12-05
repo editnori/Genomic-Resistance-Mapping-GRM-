@@ -1069,11 +1069,12 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(BenchError, "forbidden"):
             check_zero_id_hygiene(leaked_timing)
 
-        # 5. Unlisted top-level key
+        # 5. Unlisted top-level key (reports count only, zero key names echoed)
         extra_top = copy.deepcopy(doc)
         extra_top["unexpected_field"] = 1
-        with self.assertRaisesRegex(BenchError, "unlisted top-level keys"):
+        with self.assertRaisesRegex(BenchError, r"1 unlisted top-level key\(s\)") as cm_extra:
             check_zero_id_hygiene(extra_top)
+        self.assertNotIn("unexpected_field", str(cm_extra.exception))
 
     def test_mykrobe_intermediate_and_trainable_cohort_m_readings_and_kills_s23(self):
         """Tests Mykrobe intermediate accounting, trainable dual M readings (Finding 7),
@@ -1692,6 +1693,52 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "near-miss of held M dataset"):
                             score_trainable_cohort(xgb, [run_bad], split_scheme="lineage", time_provenance=prov, n_resamples=40)
         self.assertEqual(core_cases, 108)
+
+    def test_unlisted_top_level_keys_report_count_without_echoing_key_names(self):
+        """Refuses unlisted top-level keys by count only, echoing zero key names
+        even when a key looks like a genome ID outside known_genome_ids
+        (kills R188-SCORE-KEYNAME)."""
+        tb = load_adapter("tbprofiler")
+        ep = _make_endpoint(
+            "mycobacterium_tuberculosis__rifampin",
+            "mycobacterium_tuberculosis",
+            "rifampin",
+            TIER_SUPPORTED_PRIMARY,
+            id_seed=8801,
+            reading="who_assoc",
+        )
+        known_ids = set(ep.genome_ids)
+        doc = score_pretrained_cohort(
+            tb,
+            [ep],
+            split_scheme="lineage",
+            time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+            known_genome_ids=known_ids,
+        )
+
+        # 1. Single unlisted top-level key shaped like a dot genome ID NOT in known_genome_ids
+        unlisted_dot_one = runtime_dot_id(seed=18801)
+        self.assertNotIn(unlisted_dot_one, known_ids)
+        bad_one = copy.deepcopy(doc)
+        bad_one[unlisted_dot_one] = "extra_value"
+        with self.assertRaisesRegex(BenchError, r"1 unlisted top-level key\(s\)") as cm_one:
+            check_zero_id_hygiene(bad_one, known_genome_ids=known_ids)
+        self.assertNotIn(unlisted_dot_one, str(cm_one.exception))
+        self.assertNotIn(unlisted_dot_one, repr(cm_one.exception))
+
+        # 2. Two unlisted top-level keys NOT in known_genome_ids -> reports count 2 and echoes neither
+        unlisted_dot_two = runtime_dot_id(seed=18802)
+        unlisted_hyphen = "syn-unlisted-token-99"
+        self.assertNotIn(unlisted_dot_two, known_ids)
+        self.assertNotIn(unlisted_hyphen, known_ids)
+        bad_two = copy.deepcopy(doc)
+        bad_two[unlisted_dot_two] = 1
+        bad_two[unlisted_hyphen] = 2
+        with self.assertRaisesRegex(BenchError, r"2 unlisted top-level key\(s\)") as cm_two:
+            check_zero_id_hygiene(bad_two, known_genome_ids=known_ids)
+        for key_name in (unlisted_dot_two, unlisted_hyphen):
+            self.assertNotIn(key_name, str(cm_two.exception))
+            self.assertNotIn(key_name, repr(cm_two.exception))
 
 
 if __name__ == "__main__":

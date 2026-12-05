@@ -1621,7 +1621,7 @@ def check_zero_id_hygiene(
     require(doc.get("format") == RESULT_FORMAT, f"result format {doc.get('format')!r} != {RESULT_FORMAT!r}")
     extra_top = set(doc) - RESULT_TOP_KEYS
     missing_top = RESULT_TOP_KEYS - set(doc)
-    require(not extra_top, f"result holds unlisted top-level keys: {sorted(extra_top)}")
+    require(not extra_top, f"result holds {len(extra_top)} unlisted top-level key(s)")
     require(not missing_top, f"result missing top-level keys: {sorted(missing_top)}")
 
     forbidden = _walk_keys(doc)

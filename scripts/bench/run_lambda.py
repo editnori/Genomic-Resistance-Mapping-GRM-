@@ -121,10 +121,13 @@ def load_known_ids_file(path: Path | str) -> set[str]:
     require(bool(stripped), f"known-IDs file is empty: {p}")
     ids: set[str] = set()
     if stripped.startswith("{") or stripped.startswith("["):
+        json_err: str | None = None
         try:
             doc = json.loads(stripped)
         except json.JSONDecodeError as exc:
-            raise BenchError(f"known-IDs file {p}: invalid JSON: {exc}") from exc
+            json_err = f"known-IDs file {p}: invalid JSON: {exc}"
+        if json_err is not None:
+            raise BenchError(json_err)
         if isinstance(doc, dict) and isinstance(doc.get("genomes"), list):
             for entry in doc["genomes"]:
                 if isinstance(entry, dict) and isinstance(entry.get("id"), str) and entry["id"].strip():
@@ -476,12 +479,15 @@ def _verify_resume_mark(
     manifest_sha: str,
     payload_sha: str,
     out_root: Path,
+    known_genome_ids: set[str] | None = None,
 ) -> dict[Path, str] | None:
     """Validate a unit's checkpoint mark and every recorded result file on disk.
 
     Returns `{resolved_path: sha256_hex}` only when manifest hash, payload hash,
     recorded result-file SHA-256 digests, containment inside `out_root`,
     regular-file existence, and live SHA-256 equality all hold; otherwise None.
+    Raises a scrubbed `BenchError` (with empty `__cause__` and `__context__`)
+    when an existing recorded result file cannot be read on resume.
     """
     if u_done.is_symlink() or not u_done.is_file():
         return None
@@ -517,11 +523,30 @@ def _verify_resume_mark(
             resolved = candidate.resolve()
         except (OSError, RuntimeError):
             return None
-        if not _is_safe_resume_relpath(rel_str, candidate, resolved, out_root):
+        read_failed: str | None = None
+        is_safe = False
+        is_regular = False
+        actual_sha: str | None = None
+        try:
+            is_safe = _is_safe_resume_relpath(rel_str, candidate, resolved, out_root)
+            if is_safe:
+                is_regular = candidate.is_file()
+                if is_regular:
+                    actual_sha = sha256_file(candidate)
+        except OSError as exc:
+            safe_unit = scrub_genome_ids(unit_id, known_genome_ids)
+            detail = f"{type(exc).__name__}: {exc.strerror}" if exc.strerror else type(exc).__name__
+            read_failed = scrub_genome_ids(
+                f"refused: resume cannot read recorded result file for unit {safe_unit} ({detail})",
+                known_genome_ids,
+            )
+        if read_failed is not None:
+            raise BenchError(read_failed)
+        if not is_safe:
             return None
-        if not candidate.is_file():
+        if not is_regular:
             return None
-        if sha256_file(candidate) != expected_sha:
+        if actual_sha != expected_sha:
             return None
         verified[resolved] = expected_sha
     return verified
@@ -611,22 +636,67 @@ class LambdaRunner:
             "LambdaRunner output directory (checkpoints, logs/timing.tsv, results)",
         )
         # Remove any pre-existing DONE sentinel immediately on start/rerun/refused resume.
-        self._remove_done_if_present()
+        done_rm_failed: str | None = None
+        try:
+            self._remove_done_if_present()
+        except OSError as exc:
+            detail = f"{type(exc).__name__}: {exc.strerror}" if exc.strerror else type(exc).__name__
+            done_rm_failed = scrub_genome_ids(
+                f"refused: cannot clear existing DONE sentinel ({detail})",
+                self.known_genome_ids,
+            )
+        if done_rm_failed is not None:
+            raise BenchError(done_rm_failed)
+
+        for idx, u in enumerate(units):
+            if (
+                not isinstance(u.unit_id, str)
+                or not re.fullmatch(r"[A-Za-z0-9._-]+", u.unit_id)
+                or ".." in u.unit_id
+            ):
+                msg = scrub_genome_ids(
+                    f"invalid unit_id for checkpoint filename: unit at index {idx}",
+                    self.known_genome_ids,
+                )
+                if self.out_dir.is_dir():
+                    try:
+                        msg = self._write_failed("unit_validate", msg)
+                    except OSError:
+                        pass
+                raise BenchError(msg)
 
         sorted_units = sorted(units, key=lambda u: u.unit_id)
-        require(len({u.unit_id for u in sorted_units}) == len(sorted_units), "duplicate unit_id")
-        for u in sorted_units:
-            require(
-                bool(re.fullmatch(r"[A-Za-z0-9._-]+", u.unit_id)) and ".." not in u.unit_id,
-                f"invalid unit_id for checkpoint filename: {u.unit_id!r}",
-            )
+        if len({u.unit_id for u in sorted_units}) != len(sorted_units):
+            msg = "duplicate unit_id"
+            if self.out_dir.is_dir():
+                try:
+                    msg = self._write_failed("unit_validate", msg)
+                except OSError:
+                    pass
+            raise BenchError(msg)
 
-        self.out_dir.mkdir(parents=True, exist_ok=True)
-        self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
-        self.results_dir.mkdir(parents=True, exist_ok=True)
-        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        mkdir_failed: str | None = None
+        try:
+            self.out_dir.mkdir(parents=True, exist_ok=True)
+            self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
+            self.results_dir.mkdir(parents=True, exist_ok=True)
+            self.logs_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            detail = f"{type(exc).__name__}: {exc.strerror}" if exc.strerror else type(exc).__name__
+            mkdir_failed = scrub_genome_ids(
+                f"refused: cannot create output directory ({detail})",
+                self.known_genome_ids,
+            )
+            if self.out_dir.is_dir():
+                try:
+                    mkdir_failed = self._write_failed("output_dir_mkdir", mkdir_failed)
+                except OSError:
+                    pass
+        if mkdir_failed is not None:
+            raise BenchError(mkdir_failed)
 
         # Preflight: require known genome IDs, DB SHA-256 pin, valid role, provenance, and payload hashes
+        preflight_failed: str | None = None
         try:
             require(
                 self.known_genome_ids is not None and len(self.known_genome_ids) > 0,
@@ -651,19 +721,26 @@ class LambdaRunner:
                 unit_payload_hashes=payload_hashes,
             )
         except Exception as exc:  # noqa: BLE001
-            safe = self._write_failed("preflight", str(exc))
-            raise BenchError(safe) from None
+            preflight_failed = self._write_failed("preflight", str(exc))
+        if preflight_failed is not None:
+            raise BenchError(preflight_failed)
 
         manifest_bytes = canonical_json_bytes(manifest)
         manifest_sha = sha256_bytes(manifest_bytes)
+        manifest_resume_failed: str | None = None
         if self.manifest_path.exists():
-            prev_bytes = self.manifest_path.read_bytes()
-            if prev_bytes != manifest_bytes:
-                msg = "refused: existing run-manifest.json differs; cannot resume with changed config, pins, or unit payloads"
-                safe = self._write_failed("manifest_resume_check", msg)
-                raise BenchError(safe) from None
+            try:
+                prev_bytes = self.manifest_path.read_bytes()
+            except OSError as exc:
+                manifest_resume_failed = self._write_failed("manifest_resume_check", str(exc))
+            else:
+                if prev_bytes != manifest_bytes:
+                    msg = "refused: existing run-manifest.json differs; cannot resume with changed config, pins, or unit payloads"
+                    manifest_resume_failed = self._write_failed("manifest_resume_check", msg)
         else:
             _write_atomic(self.manifest_path, manifest_bytes)
+        if manifest_resume_failed is not None:
+            raise BenchError(manifest_resume_failed)
 
         # Clear stale run-level FAILED sentinel before executing
         if self.failed_path.exists():
@@ -677,13 +754,22 @@ class LambdaRunner:
             u_done = self._unit_done(unit.unit_id)
             u_fail = self._unit_failed(unit.unit_id)
             p_sha = payload_hashes[unit.unit_id]
-            resumed_hashes = _verify_resume_mark(
-                u_done,
-                unit_id=unit.unit_id,
-                manifest_sha=manifest_sha,
-                payload_sha=p_sha,
-                out_root=out_root,
-            )
+            resume_failed: str | None = None
+            resumed_hashes: dict[Path, str] | None = None
+            try:
+                resumed_hashes = _verify_resume_mark(
+                    u_done,
+                    unit_id=unit.unit_id,
+                    manifest_sha=manifest_sha,
+                    payload_sha=p_sha,
+                    out_root=out_root,
+                    known_genome_ids=self.known_genome_ids,
+                )
+            except BenchError as exc:
+                safe_unit = scrub_genome_ids(unit.unit_id, self.known_genome_ids)
+                resume_failed = self._write_failed(f"resume_verify:{safe_unit}", str(exc))
+            if resume_failed is not None:
+                raise BenchError(resume_failed)
             if resumed_hashes is not None:
                 conflict = any(
                     rp in expected_result_hashes and expected_result_hashes[rp] != digest
@@ -701,6 +787,7 @@ class LambdaRunner:
 
             t0 = time.monotonic()
             c0 = _cpu_seconds()
+            unit_failed: str | None = None
             try:
                 res_path = executor(unit, dict(self.env), self.results_dir)
                 safe_unit_check = scrub_genome_ids(unit.unit_id, self.known_genome_ids)
@@ -708,10 +795,13 @@ class LambdaRunner:
                 unit_result_hashes: dict[str, str] = {}
                 unit_resolved_hashes: dict[Path, str] = {}
                 for candidate in unit_paths:
+                    resolved: Path | None = None
                     try:
                         resolved = candidate.resolve()
-                    except (OSError, RuntimeError) as exc:
-                        raise BenchError(f"unit {safe_unit_check} returned unresolvable result path") from exc
+                    except (OSError, RuntimeError):
+                        resolved = None
+                    if resolved is None:
+                        raise BenchError(f"unit {safe_unit_check} returned unresolvable result path")
                     if not _is_path_inside_dir(candidate, resolved, out_root, self._raw_out_dir):
                         raise BenchError(f"unit {safe_unit_check} returned result path outside output directory")
                     if _has_symlink_to_target(candidate, out_root, self._raw_out_dir):
@@ -745,7 +835,9 @@ class LambdaRunner:
                 safe_err = scrub_genome_ids(f"{type(exc).__name__}: {exc}", self.known_genome_ids)
                 _write_atomic(u_fail, f"unit={safe_unit}\nerror={safe_err}\n".encode("utf-8"))
                 self._write_failed(f"unit:{safe_unit}", safe_err)
-                raise BenchError(f"unit {safe_unit} failed: {safe_err}") from None
+                unit_failed = scrub_genome_ids(f"unit {safe_unit} failed: {safe_err}", self.known_genome_ids)
+            if unit_failed is not None:
+                raise BenchError(unit_failed)
 
             wall = round(time.monotonic() - t0, 6)
             cpu = round(_cpu_seconds() - c0, 6)
@@ -778,13 +870,17 @@ class LambdaRunner:
         # and verify every file under results/ is a regular non-symlink file inside out_dir.
         verified_hashes: dict[Path, str] = {}
         results_dir_files: set[Path] = set()
+        verify_failed: str | None = None
         try:
             for extra_path in result_paths_to_verify or []:
                 candidate = Path(extra_path)
+                resolved: Path | None = None
                 try:
                     resolved = candidate.resolve()
-                except (OSError, RuntimeError) as exc:
-                    raise BenchError("refused: result_paths_to_verify contains unresolvable path") from exc
+                except (OSError, RuntimeError):
+                    resolved = None
+                if resolved is None:
+                    raise BenchError("refused: result_paths_to_verify contains unresolvable path")
                 require(
                     _is_path_inside_dir(candidate, resolved, out_root, self._raw_out_dir),
                     "refused: result_paths_to_verify path lies outside output directory",
@@ -844,12 +940,14 @@ class LambdaRunner:
                 )
                 results_dir_files.add(rp)
         except Exception as exc:  # noqa: BLE001
-            safe = self._write_failed("result_verify", str(exc))
-            raise BenchError(safe) from None
+            verify_failed = self._write_failed("result_verify", str(exc))
+        if verify_failed is not None:
+            raise BenchError(verify_failed)
 
         # Mandatory universal zero-ID hygiene scan over run-manifest.json AND EVERY verified/results file
         all_unit_files = sorted(set(verified_hashes.keys()) | results_dir_files)
         explicit_result_set = set(verified_hashes.keys())
+        manifest_hygiene_failed: str | None = None
         try:
             scan_text_zero_id(
                 self.manifest_path.read_text(encoding="utf-8"),
@@ -857,11 +955,13 @@ class LambdaRunner:
                 label="run-manifest.json",
             )
         except Exception as exc:  # noqa: BLE001
-            safe = self._write_failed("hygiene:run-manifest.json", str(exc))
-            raise BenchError(safe) from None
+            manifest_hygiene_failed = self._write_failed("hygiene:run-manifest.json", str(exc))
+        if manifest_hygiene_failed is not None:
+            raise BenchError(manifest_hygiene_failed)
 
         for rp in all_unit_files:
             safe_name = scrub_genome_ids(rp.name, self.known_genome_ids)
+            unit_hygiene_failed: str | None = None
             try:
                 rel_for_scan = rp.relative_to(out_root).as_posix()
                 safe_rel = scrub_genome_ids(rel_for_scan, self.known_genome_ids)
@@ -887,11 +987,13 @@ class LambdaRunner:
                         label=safe_name,
                     )
             except Exception as exc:  # noqa: BLE001
-                safe = self._write_failed(f"hygiene:{safe_name}", str(exc))
-                raise BenchError(safe) from None
+                unit_hygiene_failed = self._write_failed(f"hygiene:{safe_name}", str(exc))
+            if unit_hygiene_failed is not None:
+                raise BenchError(unit_hygiene_failed)
 
         # Write run-level DONE sentinel with SHA-256 sums of manifest + all verified result files
         sum_lines = [f"{manifest_sha}  run-manifest.json"]
+        done_failed: str | None = None
         try:
             for rp in all_unit_files:
                 require(
@@ -907,8 +1009,9 @@ class LambdaRunner:
                 rel = rp.relative_to(out_root).as_posix()
                 sum_lines.append(f"{digest}  {rel}")
         except Exception as exc:  # noqa: BLE001
-            safe = self._write_failed("done_verify", str(exc))
-            raise BenchError(safe) from None
+            done_failed = self._write_failed("done_verify", str(exc))
+        if done_failed is not None:
+            raise BenchError(done_failed)
         _write_atomic(self.done_path, ("\n".join(sum_lines) + "\n").encode("utf-8"))
 
         return {
@@ -945,6 +1048,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true", help="Validate adapter, known-IDs, offline DB pin, and write run-manifest.json without running units.")
     args = ap.parse_args(argv)
 
+    known_ids: set[str] | None = None
     try:
         require(
             args.known_ids is not None,
@@ -980,8 +1084,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         print("run_lambda.py: pass --dry-run for preflight or invoke LambdaRunner from a task driver", file=sys.stderr)
         return 2
-    except BenchError as exc:
-        print(f"run_lambda.py: refused: {exc}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001
+        raw_msg = str(exc) if isinstance(exc, BenchError) else f"{type(exc).__name__}: {exc}"
+        safe_msg = scrub_genome_ids(raw_msg, known_ids)
+        one_line = re.sub(r"[\r\n]+", " ", safe_msg).strip() or type(exc).__name__
+        print(f"run_lambda.py: refused: {one_line}", file=sys.stderr)
         return 1
 
 
