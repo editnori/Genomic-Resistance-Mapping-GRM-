@@ -919,12 +919,37 @@ class ArmSpec:
         build_fn: Callable[[np.ndarray, np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray, Any]],
         *,
         exposure_audits: list[dict[str, Any]] | None = None,
+        sample_order: Sequence[str] | None = None,
+        expected_n_samples: int | None = None,
+        component_arms: Sequence["ArmSpec"] | None = None,
     ) -> None:
         _need(isinstance(name, str) and bool(name.strip()), "arm name must be non-empty")
+        if sample_order is not None:
+            _need(
+                isinstance(sample_order, Sequence)
+                and not isinstance(sample_order, (str, bytes, bytearray))
+                and all(isinstance(s, str) and bool(s.strip()) for s in sample_order),
+                "arm sample_order must be a sequence of non-empty strings",
+            )
+        if expected_n_samples is not None:
+            _need(
+                _is_strict_int(expected_n_samples) and expected_n_samples >= 0,
+                "arm expected_n_samples must be an integer >= 0",
+            )
+        if component_arms is not None:
+            _need(
+                isinstance(component_arms, Sequence)
+                and not isinstance(component_arms, (str, bytes, bytearray))
+                and all(isinstance(a, ArmSpec) for a in component_arms),
+                "arm component_arms must be a sequence of ArmSpec objects",
+            )
         self.name = name.strip()
         self.kind = kind
         self._build_fn = build_fn
         self.exposure_audits: list[dict[str, Any]] = list(exposure_audits or ())
+        self.sample_order: tuple[str, ...] | None = tuple(sample_order) if sample_order is not None else None
+        self.expected_n_samples: int | None = expected_n_samples
+        self.component_arms: tuple[ArmSpec, ...] = tuple(component_arms) if component_arms is not None else ()
 
     @property
     def claim_ceiling(self) -> str:
@@ -976,6 +1001,19 @@ def make_protein_variant_arm(
     include_synonymous: bool = False,
     include_unseen_side_feature: bool = True,
 ) -> ArmSpec:
+    """Build a fold-safe protein-variant arm from per-isolate variant lists.
+
+    `isolates_aligned` must be a sequence following `export.samples` order with
+    exact length `len(export.samples)`. Its length is recorded on the returned
+    `ArmSpec` and verified against `export.samples` before any fit runs.
+    """
+    _need(
+        isinstance(isolates_aligned, Sequence)
+        and not isinstance(isolates_aligned, (str, bytes, bytearray)),
+        "protein_variants arm isolates_aligned must be a sequence in export.samples order",
+    )
+    isolates_seq = tuple(isolates_aligned)
+
     def _build(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
         del y_train
         enc = FT.ProteinVariantEncoder(
@@ -987,13 +1025,18 @@ def make_protein_variant_arm(
             include_synonymous=include_synonymous,
             include_unseen_side_feature=include_unseen_side_feature,
         )
-        tr_isos = [isolates_aligned[int(i)] for i in train_idx]
-        ev_isos = [isolates_aligned[int(i)] for i in eval_idx]
+        tr_isos = [isolates_seq[int(i)] for i in train_idx]
+        ev_isos = [isolates_seq[int(i)] for i in eval_idx]
         X_tr = enc.fit_transform(tr_isos)
         X_ev = enc.transform(ev_isos)
         return X_tr, X_ev, enc
 
-    return ArmSpec(name=name, kind="protein_variants", build_fn=_build)
+    return ArmSpec(
+        name=name,
+        kind="protein_variants",
+        build_fn=_build,
+        expected_n_samples=len(isolates_seq),
+    )
 
 
 def make_burden_arm(
@@ -1004,16 +1047,34 @@ def make_burden_arm(
     standardize: bool = True,
     name: str = "gene_burden",
 ) -> ArmSpec:
+    """Build a fold-safe gene and predefined-region burden arm.
+
+    `isolates_aligned` must be a sequence following `export.samples` order with
+    exact length `len(export.samples)`. Its length is recorded on the returned
+    `ArmSpec` and verified against `export.samples` before any fit runs.
+    """
+    _need(
+        isinstance(isolates_aligned, Sequence)
+        and not isinstance(isolates_aligned, (str, bytes, bytearray)),
+        "gene_burden arm isolates_aligned must be a sequence in export.samples order",
+    )
+    isolates_seq = tuple(isolates_aligned)
+
     def _build(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
         del y_train
         enc = FT.BurdenEncoder(target_genes=target_genes, regions=regions, standardize=standardize)
-        tr_isos = [isolates_aligned[int(i)] for i in train_idx]
-        ev_isos = [isolates_aligned[int(i)] for i in eval_idx]
+        tr_isos = [isolates_seq[int(i)] for i in train_idx]
+        ev_isos = [isolates_seq[int(i)] for i in eval_idx]
         X_tr = enc.fit_transform(tr_isos)
         X_ev = enc.transform(ev_isos)
         return X_tr, X_ev, enc
 
-    return ArmSpec(name=name, kind="gene_burden", build_fn=_build)
+    return ArmSpec(
+        name=name,
+        kind="gene_burden",
+        build_fn=_build,
+        expected_n_samples=len(isolates_seq),
+    )
 
 
 def make_foundation_arm(
@@ -1021,8 +1082,15 @@ def make_foundation_arm(
     *,
     name: str | None = None,
 ) -> ArmSpec:
+    """Build a fold-safe foundation-model arm from a validated `FoundationScoreAdapter`.
+
+    Records `sample_order = tuple(adapter.samples)` on the returned `ArmSpec` so
+    `compare_representations` verifies exact ordered equality with
+    `export.samples` before any fit runs.
+    """
     _need(isinstance(adapter, FT.FoundationScoreAdapter), "foundation arm requires a FoundationScoreAdapter")
     arm_name = name or f"foundation_{adapter.exposure_audit_['model_family']}"
+    sample_order = tuple(adapter.samples)
 
     def _build(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
         del y_train
@@ -1036,21 +1104,29 @@ def make_foundation_arm(
         kind="foundation",
         build_fn=_build,
         exposure_audits=[adapter.exposure_audit_],
+        sample_order=sample_order,
     )
 
 
 def make_concat_arm(name: str, arms: Sequence[ArmSpec]) -> ArmSpec:
     """Concatenate two or more representation arms fold-safely under one learner."""
-    _need(len(arms) >= 2, "concat arm requires at least two component arms")
+    _need(
+        isinstance(arms, Sequence)
+        and not isinstance(arms, (str, bytes, bytearray))
+        and len(arms) >= 2
+        and all(isinstance(a, ArmSpec) for a in arms),
+        "concat arm requires at least two component arms",
+    )
+    arms_tuple = tuple(arms)
     audits: list[dict[str, Any]] = []
-    for a in arms:
+    for a in arms_tuple:
         audits.extend(a.exposure_audits)
 
     def _build(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
         tr_parts: list[np.ndarray] = []
         ev_parts: list[np.ndarray] = []
         states: dict[str, Any] = {}
-        for a in arms:
+        for a in arms_tuple:
             X_tr, X_ev, st = a.fit_transform_pair(train_idx, eval_idx, y_train)
             tr_parts.append(X_tr)
             ev_parts.append(X_ev)
@@ -1059,7 +1135,13 @@ def make_concat_arm(name: str, arms: Sequence[ArmSpec]) -> ArmSpec:
         X_ev_all = np.concatenate(ev_parts, axis=1) if ev_parts else np.zeros((eval_idx.shape[0], 0), dtype=np.float64)
         return X_tr_all, X_ev_all, states
 
-    return ArmSpec(name=name, kind="concat", build_fn=_build, exposure_audits=audits)
+    return ArmSpec(
+        name=name,
+        kind="concat",
+        build_fn=_build,
+        exposure_audits=audits,
+        component_arms=arms_tuple,
+    )
 
 
 # ---------------------------------------------------------------- comparator core
@@ -1164,6 +1246,13 @@ def _evaluate_arm_fold(
     return fold_row, te_scores, fit_state
 
 
+def _iter_arms_recursive(arms: Sequence[ArmSpec]):
+    for arm in arms:
+        yield arm
+        if arm.component_arms:
+            yield from _iter_arms_recursive(arm.component_arms)
+
+
 def compare_representations(
     export: ExportDataset,
     scheme: str,
@@ -1202,6 +1291,51 @@ def compare_representations(
                     GENOME_ID_SHAPE_RE.search(text) is None,
                     f"arm {arm.name!r} exposure audit contains a genome-id shape token; dotted versions are refused",
                 )
+
+    # Enforce sample-order and isolate-list length alignment before any fit runs.
+    export_samples = tuple(export.samples)
+    export_n = len(export_samples)
+    for leaf in _iter_arms_recursive(arms):
+        if leaf.kind == "foundation":
+            _need(
+                leaf.sample_order is not None,
+                "foundation arm missing sample_order",
+            )
+            _need(
+                tuple(leaf.sample_order) == export_samples,
+                "foundation arm sample order does not match export.samples",
+            )
+        elif leaf.sample_order is not None:
+            _need(
+                tuple(leaf.sample_order) == export_samples,
+                "arm sample order does not match export.samples",
+            )
+        if leaf.kind == "protein_variants":
+            _need(
+                leaf.expected_n_samples is not None,
+                "protein_variants arm missing expected_n_samples",
+            )
+            _need(
+                leaf.expected_n_samples == export_n,
+                f"protein_variants arm isolate list length ({leaf.expected_n_samples}) "
+                f"does not match export.samples ({export_n})",
+            )
+        elif leaf.kind == "gene_burden":
+            _need(
+                leaf.expected_n_samples is not None,
+                "gene_burden arm missing expected_n_samples",
+            )
+            _need(
+                leaf.expected_n_samples == export_n,
+                f"gene_burden arm isolate list length ({leaf.expected_n_samples}) "
+                f"does not match export.samples ({export_n})",
+            )
+        elif leaf.expected_n_samples is not None:
+            _need(
+                leaf.expected_n_samples == export_n,
+                f"arm isolate list length ({leaf.expected_n_samples}) "
+                f"does not match export.samples ({export_n})",
+            )
 
     plan_info, folds, floor, ff_sha = load_folds(export, scheme, seed, fold_file=fold_file)
 

@@ -195,6 +195,9 @@ class ProteinVariantEncoder:
     (`train_union_catalogue`). Test isolates are encoded strictly through the
     fitted vocabulary; any distinct eligible variant outside the fitted
     vocabulary is counted in the explicit `unseen_variant_count` column.
+    When wrapped by `compare.py` (`make_protein_variant_arm`), the caller's
+    per-isolate list follows `export.samples` order with length
+    `len(export.samples)`.
     """
 
     def __init__(
@@ -347,6 +350,8 @@ class BurdenEncoder:
     consequence classes (`synonymous`, `nonsynonymous`, `truncating`, `indel`).
     Target genes and active-site/region coordinates are supplied prior to fitting;
     standardization parameters are fit strictly on training rows.
+    When wrapped by `compare.py` (`make_burden_arm`), the caller's per-isolate
+    list follows `export.samples` order with length `len(export.samples)`.
     """
 
     def __init__(
@@ -782,7 +787,9 @@ class FoundationScoreAdapter:
     Ingests a `grm-rep-foundation-v1` manifest, enforces `grm-rep-exposure-v1`
     validation, aligns rows strictly to `dataset.json` or `grm-fold-file-v1`,
     and fits optional mean imputation, standardization, and deterministic PCA
-    projection strictly on outer training rows.
+    projection strictly on outer training rows. Row order is exposed on
+    `samples` (`samples_`) and checked for exact ordered equality against
+    `export.samples` by `compare.py` before any fit runs.
     """
 
     def __init__(
@@ -887,6 +894,10 @@ class FoundationScoreAdapter:
         self.components_: np.ndarray | None = None
         self.pca_center_: np.ndarray | None = None
         self.feature_names_: tuple[str, ...] = ()
+
+    @property
+    def samples(self) -> tuple[str, ...]:
+        return self.samples_
 
     @property
     def n_samples(self) -> int:
