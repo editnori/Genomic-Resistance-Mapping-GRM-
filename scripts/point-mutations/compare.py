@@ -1084,17 +1084,17 @@ def make_foundation_arm(
 ) -> ArmSpec:
     """Build a fold-safe foundation-model arm from a validated `FoundationScoreAdapter`.
 
-    Records `sample_order = tuple(adapter.samples)` on the returned `ArmSpec` so
-    `compare_representations` verifies exact ordered equality with
-    `export.samples` before any fit runs.
+    Snapshots `adapter` and records `sample_order` so `compare_representations`
+    verifies exact ordered equality with `export.samples` before any fit runs.
     """
     _need(isinstance(adapter, FT.FoundationScoreAdapter), "foundation arm requires a FoundationScoreAdapter")
-    arm_name = name or f"foundation_{adapter.exposure_audit_['model_family']}"
-    sample_order = tuple(adapter.samples)
+    adapter_snapshot = adapter.snapshot()
+    arm_name = name or f"foundation_{adapter_snapshot.exposure_audit_['model_family']}"
+    sample_order = tuple(adapter_snapshot.samples)
 
     def _build(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
         del y_train
-        enc = adapter.clone_unfitted()
+        enc = adapter_snapshot.clone_unfitted()
         X_tr = enc.fit_transform(train_idx)
         X_ev = enc.transform(eval_idx)
         return X_tr, X_ev, enc
@@ -1103,7 +1103,7 @@ def make_foundation_arm(
         name=arm_name,
         kind="foundation",
         build_fn=_build,
-        exposure_audits=[adapter.exposure_audit_],
+        exposure_audits=[adapter_snapshot.exposure_audit_],
         sample_order=sample_order,
     )
 
@@ -1353,30 +1353,31 @@ def compare_representations(
     arm_fit_states: dict[str, list[dict[str, Any]]] = {}
     arm_pooled: dict[str, dict[str, Any]] = {}
 
-    for arm in arms:
-        fold_rows: list[dict[str, Any]] = []
-        fold_states: list[dict[str, Any]] = []
-        for fo in folds:
-            row, _, st = _evaluate_arm_fold(
-                arm, export.y, fo, plan_info["inner_k"], lam_grid, tol, max_iter
-            )
-            fold_rows.append(row)
-            fold_states.append(st)
-        pooled = pooled_metrics(fold_rows)
-        arm_pooled[arm.name] = pooled
-        arm_fit_states[arm.name] = fold_states
-        arm_reports.append({
-            "arm": arm.name,
-            "kind": arm.kind,
-            "claim_ceiling": arm.claim_ceiling,
-            "exposure_audits": [EA.summarize_audit_for_report(a) for a in arm.exposure_audits],
-            "pooled_metrics": pooled,
-            "constant_folds": sum(r["constant"] for r in fold_rows),
-            "null_fit_folds": sum(r["null_fit"] for r in fold_rows),
-            "unconverged_folds": sum(1 - r["converged"] for r in fold_rows),
-            "inner_all_grid_failed_folds": int(sum(r["inner_all_grid_failed"] for r in fold_rows)),
-            "folds": fold_rows,
-        })
+    with FT.active_export_sample_order(export.samples):
+        for arm in arms:
+            fold_rows: list[dict[str, Any]] = []
+            fold_states: list[dict[str, Any]] = []
+            for fo in folds:
+                row, _, st = _evaluate_arm_fold(
+                    arm, export.y, fo, plan_info["inner_k"], lam_grid, tol, max_iter
+                )
+                fold_rows.append(row)
+                fold_states.append(st)
+            pooled = pooled_metrics(fold_rows)
+            arm_pooled[arm.name] = pooled
+            arm_fit_states[arm.name] = fold_states
+            arm_reports.append({
+                "arm": arm.name,
+                "kind": arm.kind,
+                "claim_ceiling": arm.claim_ceiling,
+                "exposure_audits": [EA.summarize_audit_for_report(a) for a in arm.exposure_audits],
+                "pooled_metrics": pooled,
+                "constant_folds": sum(r["constant"] for r in fold_rows),
+                "null_fit_folds": sum(r["null_fit"] for r in fold_rows),
+                "unconverged_folds": sum(1 - r["converged"] for r in fold_rows),
+                "inner_all_grid_failed_folds": int(sum(r["inner_all_grid_failed"] for r in fold_rows)),
+                "folds": fold_rows,
+            })
 
     base_metrics = arm_pooled[base_name]
     pairwise: list[dict[str, Any]] = []

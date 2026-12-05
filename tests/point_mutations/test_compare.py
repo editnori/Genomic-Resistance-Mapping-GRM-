@@ -2586,6 +2586,499 @@ class CompareEndToEndTests(unittest.TestCase):
                     )
                     self.assertEqual(cli_out.read_bytes(), CMP.dump_report(direct_report).encode("utf-8"))
 
+    def _assert_zero_id_single_line(self, msg: str, forbidden_ids) -> None:
+        self.assertEqual(len(msg.splitlines()), 1)
+        self.assertIsNone(CMP.GENOME_ID_SHAPE_RE.search(msg))
+        for sid in forbidden_ids:
+            self.assertNotIn(sid, msg)
+
+    def _make_counting_dummy_build(self, counter: list[int]):
+        def _build(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
+            del y_train
+            counter[0] += 1
+            X_tr = np.zeros((train_idx.shape[0], 2), dtype=np.float64)
+            X_ev = np.zeros((eval_idx.shape[0], 2), dtype=np.float64)
+            X_tr[:, 0] = (train_idx % 2).astype(np.float64)
+            X_ev[:, 0] = (eval_idx % 2).astype(np.float64)
+            return X_tr, X_ev, {"calls": counter[0]}
+
+        return _build
+
+    def test_hand_built_arms_reading_misordered_adapter_stop_at_first_read_and_reset_context(self):
+        expected_msg = "foundation adapter sample order does not match active export.samples"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path, id_mode="genome_shape")
+            export = CMP.ExportDataset(fx["export_dir"])
+
+            misordered_adapter = FT.FoundationScoreAdapter(fx["foundation_doc"], pca_components=4)
+            self.assertEqual(set(misordered_adapter.samples), set(export.samples))
+            self.assertNotEqual(tuple(misordered_adapter.samples), tuple(export.samples))
+
+            outside_idx = np.arange(10, dtype=np.int64)
+            baseline_outside = misordered_adapter.clone_unfitted().fit_transform(outside_idx)
+
+            prefitted_misordered = misordered_adapter.clone_unfitted().fit(outside_idx)
+            baseline_outside_transform = prefitted_misordered.transform(outside_idx)
+
+            def _build_fit_transform(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
+                del y_train
+                enc = misordered_adapter.clone_unfitted()
+                X_tr = enc.fit_transform(train_idx)
+                X_ev = enc.transform(eval_idx)
+                return X_tr, X_ev, enc
+
+            def _build_transform_only(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
+                del y_train
+                X_tr = prefitted_misordered.transform(train_idx)
+                X_ev = prefitted_misordered.transform(eval_idx)
+                return X_tr, X_ev, prefitted_misordered
+
+            hand_arms = (
+                (
+                    "spoofed_foundation",
+                    CMP.ArmSpec(
+                        "hand_spoofed_foundation",
+                        "foundation",
+                        _build_fit_transform,
+                        exposure_audits=[misordered_adapter.exposure_audit_],
+                        sample_order=tuple(export.samples),
+                    ),
+                ),
+                (
+                    "zq_custom_kind",
+                    CMP.ArmSpec(
+                        "hand_custom_kind",
+                        "zq_custom",
+                        _build_fit_transform,
+                    ),
+                ),
+                (
+                    "capital_foundation_kind",
+                    CMP.ArmSpec(
+                        "hand_capital_foundation",
+                        "Foundation",
+                        _build_fit_transform,
+                    ),
+                ),
+                (
+                    "prefitted_transform_only",
+                    CMP.ArmSpec(
+                        "hand_prefitted_transform",
+                        "zq_custom",
+                        _build_transform_only,
+                    ),
+                ),
+            )
+
+            self.assertIsNone(FT._ACTIVE_EXPORT_SAMPLES.get())
+            orig_select_rows = FT.FoundationScoreAdapter._select_rows
+            for label, bad_arm in hand_arms:
+                with self.subTest(arm_case=label):
+                    with mock.patch.object(
+                        FT.FoundationScoreAdapter,
+                        "_select_rows",
+                        autospec=True,
+                        side_effect=orig_select_rows,
+                    ) as select_spy, mock.patch.object(
+                        CMP, "fit_l2_logistic", wraps=CMP.fit_l2_logistic
+                    ) as fit_spy:
+                        with self.assertRaises(FT.FeatureError) as ctx:
+                            CMP.compare_representations(export, "lineage", 42, [bad_arm])
+                    self.assertIs(type(ctx.exception), FT.FeatureError)
+                    self.assertEqual(str(ctx.exception), expected_msg)
+                    self._assert_zero_id_single_line(str(ctx.exception), export.samples)
+                    self.assertEqual(select_spy.call_count, 1)
+                    self.assertEqual(fit_spy.call_count, 0)
+                    self.assertIsNone(FT._ACTIVE_EXPORT_SAMPLES.get())
+
+                    # Outside compare_representations, the same misordered adapter still works unchanged.
+                    after_exc_ft = misordered_adapter.clone_unfitted().fit_transform(outside_idx)
+                    np.testing.assert_array_equal(after_exc_ft, baseline_outside)
+                    after_exc_tr = prefitted_misordered.transform(outside_idx)
+                    np.testing.assert_array_equal(after_exc_tr, baseline_outside_transform)
+
+            # After a normal returning compare_representations call, context is also reset.
+            ordered_adapter = FT.FoundationScoreAdapter(
+                fx["foundation_doc"], export_meta=export.meta, pca_components=4
+            )
+            rep_ok, _ = CMP.compare_representations(
+                export, "lineage", 42, [CMP.make_foundation_arm(ordered_adapter)]
+            )
+            self.assertEqual(len(rep_ok["arms"]), 1)
+            self.assertIsNone(FT._ACTIVE_EXPORT_SAMPLES.get())
+            after_ok = misordered_adapter.clone_unfitted().fit_transform(outside_idx)
+            np.testing.assert_array_equal(after_ok, baseline_outside)
+
+    def test_foundation_arm_snapshot_survives_adapter_reread_and_in_place_mutation(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path, id_mode="genome_shape")
+            unsorted_export = self._build_unsorted_export(fx, td_path / "unsorted_export")
+            self.assertNotEqual(list(unsorted_export.samples), sorted(unsorted_export.samples))
+
+            adapter_base = FT.FoundationScoreAdapter(
+                fx["foundation_doc"],
+                export_meta=unsorted_export.meta,
+                pca_components=4,
+            )
+            rep_base, st_base = CMP.compare_representations(
+                unsorted_export,
+                "lineage",
+                42,
+                [CMP.make_foundation_arm(adapter_base)],
+            )
+            base_bytes = CMP.dump_report(rep_base)
+            arm_name = rep_base["arms"][0]["arm"]
+
+            # Case 1: re-read the adapter in place with a different (fold-file-only sorted) order after arm build.
+            with self.subTest(case="reread_different_order"):
+                adapter_reread = FT.FoundationScoreAdapter(
+                    fx["foundation_doc"],
+                    export_meta=unsorted_export.meta,
+                    pca_components=4,
+                )
+                arm_from_snap = CMP.make_foundation_arm(adapter_reread)
+                adapter_reread.__init__(
+                    fx["foundation_doc"],
+                    fold_doc=fx["fold_doc"],
+                    pca_components=4,
+                )
+                self.assertEqual(adapter_reread.samples, tuple(sorted(unsorted_export.samples)))
+                self.assertNotEqual(adapter_reread.samples, tuple(unsorted_export.samples))
+
+                rep_after, st_after = CMP.compare_representations(
+                    unsorted_export,
+                    "lineage",
+                    42,
+                    [arm_from_snap],
+                )
+                self.assertEqual(rep_after, rep_base)
+                self.assertEqual(CMP.dump_report(rep_after), base_bytes)
+                for fold_i in range(len(st_base[arm_name])):
+                    np.testing.assert_array_equal(
+                        st_after[arm_name][fold_i]["coef"], st_base[arm_name][fold_i]["coef"]
+                    )
+                    self.assertEqual(
+                        st_after[arm_name][fold_i]["intercept"], st_base[arm_name][fold_i]["intercept"]
+                    )
+
+            # Case 2: mutate matrix, settings, and audit in place (keeping sample order unchanged).
+            with self.subTest(case="mutate_matrix_and_settings_in_place"):
+                adapter_mut = FT.FoundationScoreAdapter(
+                    fx["foundation_doc"],
+                    export_meta=unsorted_export.meta,
+                    pca_components=4,
+                )
+                arm_from_snap_mut = CMP.make_foundation_arm(adapter_mut)
+                adapter_mut._raw_matrix[:] = -123.0
+                adapter_mut.standardize = False
+                adapter_mut.pca_components = 1
+                adapter_mut.exposure_audit_["checkpoint_id"] = "tampered/checkpoint"
+
+                rep_mut, st_mut = CMP.compare_representations(
+                    unsorted_export,
+                    "lineage",
+                    42,
+                    [arm_from_snap_mut],
+                )
+                self.assertEqual(rep_mut, rep_base)
+                self.assertEqual(CMP.dump_report(rep_mut), base_bytes)
+                for fold_i in range(len(st_base[arm_name])):
+                    np.testing.assert_array_equal(
+                        st_mut[arm_name][fold_i]["coef"], st_base[arm_name][fold_i]["coef"]
+                    )
+                    self.assertEqual(
+                        st_mut[arm_name][fold_i]["intercept"], st_base[arm_name][fold_i]["intercept"]
+                    )
+
+    def test_hand_built_foundation_arm_missing_sample_order_refused_before_fit(self):
+        expected_msg = "foundation arm missing sample_order"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path, id_mode="genome_shape")
+            export = CMP.ExportDataset(fx["export_dir"])
+            arm_kmer = CMP.make_kmer31_arm(export, floor=3)
+
+            counter = [0]
+            arm_missing = CMP.ArmSpec(
+                "hand_missing_order",
+                "foundation",
+                self._make_counting_dummy_build(counter),
+                sample_order=None,
+            )
+            arm_concat = CMP.make_concat_arm("concat_missing_order", [arm_kmer, arm_missing])
+
+            for mode, arms in (
+                ("direct", [arm_missing]),
+                ("after_valid_arm", [arm_kmer, arm_missing]),
+                ("concat", [arm_concat]),
+            ):
+                with self.subTest(mode=mode):
+                    counter[0] = 0
+                    with mock.patch.object(CMP, "fit_l2_logistic", wraps=CMP.fit_l2_logistic) as fit_spy:
+                        with self.assertRaises(CMP.Refuse) as ctx:
+                            CMP.compare_representations(export, "lineage", 42, arms)
+                    self.assertIs(type(ctx.exception), CMP.Refuse)
+                    self.assertEqual(str(ctx.exception), expected_msg)
+                    self._assert_zero_id_single_line(str(ctx.exception), export.samples)
+                    self.assertEqual(fit_spy.call_count, 0)
+                    self.assertEqual(counter[0], 0)
+
+    def test_hand_built_custom_kind_arm_wrong_sample_order_refused_before_fit(self):
+        expected_msg = "arm sample order does not match export.samples"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path, id_mode="genome_shape")
+            export = CMP.ExportDataset(fx["export_dir"])
+            arm_kmer = CMP.make_kmer31_arm(export, floor=3)
+
+            counter = [0]
+            arm_bad_order = CMP.ArmSpec(
+                "hand_custom_order",
+                "custom_order",
+                self._make_counting_dummy_build(counter),
+                sample_order=tuple(reversed(export.samples)),
+            )
+            arm_concat = CMP.make_concat_arm("concat_custom_order", [arm_kmer, arm_bad_order])
+
+            for mode, arms in (
+                ("direct", [arm_bad_order]),
+                ("after_valid_arm", [arm_kmer, arm_bad_order]),
+                ("concat", [arm_concat]),
+            ):
+                with self.subTest(mode=mode):
+                    counter[0] = 0
+                    with mock.patch.object(CMP, "fit_l2_logistic", wraps=CMP.fit_l2_logistic) as fit_spy:
+                        with self.assertRaises(CMP.Refuse) as ctx:
+                            CMP.compare_representations(export, "lineage", 42, arms)
+                    self.assertIs(type(ctx.exception), CMP.Refuse)
+                    self.assertEqual(str(ctx.exception), expected_msg)
+                    self._assert_zero_id_single_line(str(ctx.exception), export.samples)
+                    self.assertEqual(fit_spy.call_count, 0)
+                    self.assertEqual(counter[0], 0)
+
+    def test_hand_built_custom_kind_arm_wrong_expected_length_refused_before_fit(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path, id_mode="genome_shape")
+            export = CMP.ExportDataset(fx["export_dir"])
+            arm_kmer = CMP.make_kmer31_arm(export, floor=3)
+
+            for label, bad_len in (("plus_one", export.n + 1), ("minus_one", export.n - 1)):
+                expected_msg = (
+                    f"arm isolate list length ({bad_len}) does not match export.samples ({export.n})"
+                )
+                counter = [0]
+                arm_bad_len = CMP.ArmSpec(
+                    f"hand_custom_len_{label}",
+                    "custom_len",
+                    self._make_counting_dummy_build(counter),
+                    expected_n_samples=bad_len,
+                )
+                arm_concat = CMP.make_concat_arm(f"concat_custom_len_{label}", [arm_kmer, arm_bad_len])
+
+                for mode, arms in (
+                    ("direct", [arm_bad_len]),
+                    ("after_valid_arm", [arm_kmer, arm_bad_len]),
+                    ("concat", [arm_concat]),
+                ):
+                    with self.subTest(length_case=label, mode=mode):
+                        counter[0] = 0
+                        with mock.patch.object(CMP, "fit_l2_logistic", wraps=CMP.fit_l2_logistic) as fit_spy:
+                            with self.assertRaises(CMP.Refuse) as ctx:
+                                CMP.compare_representations(export, "lineage", 42, arms)
+                        self.assertIs(type(ctx.exception), CMP.Refuse)
+                        self.assertEqual(str(ctx.exception), expected_msg)
+                        self._assert_zero_id_single_line(str(ctx.exception), export.samples)
+                        self.assertEqual(fit_spy.call_count, 0)
+                        self.assertEqual(counter[0], 0)
+
+    def test_foundation_first_row_outside_export_matching_tail_refused_before_fit(self):
+        expected_msg = "foundation arm sample order does not match export.samples"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path, id_mode="genome_shape")
+            export = CMP.ExportDataset(fx["export_dir"])
+            arm_kmer = CMP.make_kmer31_arm(export, floor=3)
+
+            outsider_id = synthetic_genome_shape_ids(1, seed=9999)[0]
+            self.assertNotIn(outsider_id, set(export.samples))
+            self.assertIsNotNone(CMP.GENOME_ID_SHAPE_RE.search(outsider_id))
+
+            src_idx = {sid: i for i, sid in enumerate(fx["foundation_doc"]["samples"])}
+            row_zero_manifest = copy.deepcopy(fx["foundation_doc"])
+            row_zero_manifest["samples"] = [outsider_id] + list(export.samples[1:])
+            row_zero_manifest["values"] = [
+                fx["foundation_doc"]["values"][src_idx[sid]] for sid in export.samples
+            ]
+
+            adapter_bad_head = FT.FoundationScoreAdapter(row_zero_manifest, pca_components=4)
+            self.assertEqual(adapter_bad_head.samples[0], outsider_id)
+            self.assertEqual(adapter_bad_head.samples[1:], tuple(export.samples[1:]))
+            self.assertNotEqual(adapter_bad_head.samples, tuple(export.samples))
+
+            arm_bad = CMP.make_foundation_arm(adapter_bad_head)
+            forbidden = tuple(export.samples) + (outsider_id,)
+
+            for mode, arms in (
+                ("direct", [arm_bad]),
+                ("after_valid_arm", [arm_kmer, arm_bad]),
+            ):
+                with self.subTest(mode=mode):
+                    with mock.patch.object(CMP, "fit_l2_logistic", wraps=CMP.fit_l2_logistic) as fit_spy:
+                        with self.assertRaises(CMP.Refuse) as ctx:
+                            CMP.compare_representations(export, "lineage", 42, arms)
+                    self.assertIs(type(ctx.exception), CMP.Refuse)
+                    self.assertEqual(str(ctx.exception), expected_msg)
+                    self._assert_zero_id_single_line(str(ctx.exception), forbidden)
+                    self.assertEqual(fit_spy.call_count, 0)
+
+    def test_nested_concat_inside_concat_misordered_foundation_refused_before_fit(self):
+        expected_msg = "foundation arm sample order does not match export.samples"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path, id_mode="genome_shape")
+            export = CMP.ExportDataset(fx["export_dir"])
+
+            misordered_adapter = FT.FoundationScoreAdapter(fx["foundation_doc"], pca_components=4)
+            self.assertNotEqual(tuple(misordered_adapter.samples), tuple(export.samples))
+
+            arm_kmer_in = CMP.make_kmer31_arm(export, floor=3, name="kmer_inner")
+            arm_bad = CMP.make_foundation_arm(misordered_adapter, name="nested_bad_foundation")
+            arm_var = CMP.make_protein_variant_arm(
+                fx["isolates_variants"], target_genes=fx["target_genes"], name="var_outer"
+            )
+            inner_concat = CMP.make_concat_arm("inner_concat", [arm_kmer_in, arm_bad])
+            outer_concat = CMP.make_concat_arm("outer_concat", [inner_concat, arm_var])
+            arm_kmer_top = CMP.make_kmer31_arm(export, floor=3, name="kmer_top")
+
+            for mode, arms in (
+                ("direct_nested", [outer_concat]),
+                ("after_valid_arm", [arm_kmer_top, outer_concat]),
+            ):
+                with self.subTest(mode=mode):
+                    with mock.patch.object(CMP, "fit_l2_logistic", wraps=CMP.fit_l2_logistic) as fit_spy:
+                        with self.assertRaises(CMP.Refuse) as ctx:
+                            CMP.compare_representations(export, "lineage", 42, arms)
+                    self.assertIs(type(ctx.exception), CMP.Refuse)
+                    self.assertEqual(str(ctx.exception), expected_msg)
+                    self._assert_zero_id_single_line(str(ctx.exception), export.samples)
+                    self.assertEqual(fit_spy.call_count, 0)
+
+    def test_concat_with_misordered_foundation_arm_first_refused_before_fit(self):
+        expected_found_msg = "foundation arm sample order does not match export.samples"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path, id_mode="genome_shape")
+            export = CMP.ExportDataset(fx["export_dir"])
+
+            misordered_adapter = FT.FoundationScoreAdapter(fx["foundation_doc"], pca_components=4)
+            self.assertNotEqual(tuple(misordered_adapter.samples), tuple(export.samples))
+
+            arm_bad = CMP.make_foundation_arm(misordered_adapter, name="first_bad_foundation")
+            arm_kmer_in = CMP.make_kmer31_arm(export, floor=3, name="kmer_second")
+            concat_bad_first = CMP.make_concat_arm("concat_bad_first", [arm_bad, arm_kmer_in])
+            arm_kmer_top = CMP.make_kmer31_arm(export, floor=3, name="kmer_top")
+
+            for mode, arms in (
+                ("direct_concat", [concat_bad_first]),
+                ("after_valid_arm", [arm_kmer_top, concat_bad_first]),
+            ):
+                with self.subTest(case="foundation_first", mode=mode):
+                    with mock.patch.object(CMP, "fit_l2_logistic", wraps=CMP.fit_l2_logistic) as fit_spy:
+                        with self.assertRaises(CMP.Refuse) as ctx:
+                            CMP.compare_representations(export, "lineage", 42, arms)
+                    self.assertIs(type(ctx.exception), CMP.Refuse)
+                    self.assertEqual(str(ctx.exception), expected_found_msg)
+                    self._assert_zero_id_single_line(str(ctx.exception), export.samples)
+                    self.assertEqual(fit_spy.call_count, 0)
+
+            bad_var = CMP.make_protein_variant_arm(
+                list(fx["isolates_variants"]) + [[]],
+                target_genes=fx["target_genes"],
+                name="first_bad_var",
+            )
+            concat_var_first = CMP.make_concat_arm("concat_bad_var_first", [bad_var, arm_kmer_in])
+            expected_var_msg = (
+                f"protein_variants arm isolate list length ({export.n + 1}) "
+                f"does not match export.samples ({export.n})"
+            )
+            for mode, arms in (
+                ("direct_concat", [concat_var_first]),
+                ("after_valid_arm", [arm_kmer_top, concat_var_first]),
+            ):
+                with self.subTest(case="variants_first", mode=mode):
+                    with mock.patch.object(CMP, "fit_l2_logistic", wraps=CMP.fit_l2_logistic) as fit_spy:
+                        with self.assertRaises(CMP.Refuse) as ctx:
+                            CMP.compare_representations(export, "lineage", 42, arms)
+                    self.assertIs(type(ctx.exception), CMP.Refuse)
+                    self.assertEqual(str(ctx.exception), expected_var_msg)
+                    self._assert_zero_id_single_line(str(ctx.exception), export.samples)
+                    self.assertEqual(fit_spy.call_count, 0)
+
+    def test_cli_refuses_unknown_npy_format_versions_four_and_nine_with_exact_message(self):
+        script = SCRIPTS_DIR / "compare.py"
+        expected_stderr = "compare.py: refused: values_npy uses an unsupported .npy format version"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path, id_mode="genome_shape")
+            arr = np.asarray(fx["foundation_doc"]["values"], dtype="<f8")
+            n_rows, n_cols = arr.shape
+            hdr_raw = f"{{'descr': '<f8', 'fortran_order': False, 'shape': ({n_rows}, {n_cols}), }}".encode("ascii")
+            pad = (64 - ((12 + len(hdr_raw) + 1) % 64)) % 64
+            hdr_padded = hdr_raw + (b" " * pad) + b"\n"
+            payload = arr.tobytes()
+
+            for major, minor in ((4, 0), (9, 9)):
+                with self.subTest(version=(major, minor)):
+                    npy_bytes = (
+                        b"\x93NUMPY"
+                        + bytes((major, minor))
+                        + len(hdr_padded).to_bytes(4, "little")
+                        + hdr_padded
+                        + payload
+                    )
+                    npy_name = f"cli_unknown_ver_{major}_{minor}.npy"
+                    (td_path / npy_name).write_bytes(npy_bytes)
+                    manifest = copy.deepcopy(fx["foundation_doc"])
+                    del manifest["values"]
+                    manifest["values_npy"] = npy_name
+                    manifest["values_sha256"] = hashlib.sha256(npy_bytes).hexdigest()
+                    manifest_path = td_path / f"cli_unknown_ver_{major}_{minor}.json"
+                    manifest_path.write_text(json.dumps(manifest, sort_keys=True) + "\n", encoding="utf-8")
+                    out_path = td_path / f"out_unknown_ver_{major}_{minor}.json"
+
+                    done = subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-B",
+                            "-W",
+                            "error",
+                            str(script),
+                            "run",
+                            "--export",
+                            str(fx["export_dir"]),
+                            "--scheme",
+                            "lineage",
+                            "--seed",
+                            "42",
+                            "--foundation",
+                            str(manifest_path),
+                            "--out",
+                            str(out_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(done.returncode, 1, done.stderr)
+                    self.assertEqual(done.stdout, "")
+                    self.assertEqual(done.stderr.strip(), expected_stderr)
+                    self._assert_zero_id_single_line(done.stderr.strip(), fx["samples"])
+                    self.assertFalse(out_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

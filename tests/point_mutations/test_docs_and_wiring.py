@@ -418,6 +418,8 @@ class DocsAndHygieneTests(unittest.TestCase):
             "__future__",
             "argparse",
             "ast",
+            "contextlib",
+            "contextvars",
             "copy",
             "datetime",
             "hashlib",

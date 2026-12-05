@@ -1277,6 +1277,89 @@ class FoundationScoreAdapterTests(unittest.TestCase):
                 self.assertIs(type(ctx_ft.exception), FT.FeatureError)
                 self.assertEqual(len(str(ctx_ft.exception).splitlines()), 1)
 
+    def test_npy_unknown_format_versions_four_and_nine_refused_with_exact_version_message(self):
+        doc = FT.FoundationScoreAdapter.__doc__ or ""
+        self.assertIn("make_foundation_arm", doc)
+        self.assertIn("snapshot", doc)
+        self.assertIn("_select_rows", doc)
+        self.assertIn("outside `compare_representations`", doc)
+
+        expected_msg = "values_npy uses an unsupported .npy format version"
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path, id_mode="genome_shape")
+            arr = np.asarray(fx["foundation_doc"]["values"], dtype="<f8")
+            n_rows, n_cols = arr.shape
+            hdr_text = f"{{'descr': '<f8', 'fortran_order': False, 'shape': ({n_rows}, {n_cols}), }}"
+            payload = arr.tobytes()
+
+            for major, minor in ((4, 0), (9, 9)):
+                with self.subTest(version=(major, minor)):
+                    raw_bytes = self._craft_npy_bytes(hdr_text, payload, version=(major, minor))
+                    with self.assertRaises(FT.FeatureError) as ctx_hdr:
+                        FT._validate_npy_header(raw_bytes, expected_shape=(n_rows, n_cols))
+                    self.assertIs(type(ctx_hdr.exception), FT.FeatureError)
+                    self.assertEqual(str(ctx_hdr.exception), expected_msg)
+                    self.assertEqual(len(str(ctx_hdr.exception).splitlines()), 1)
+
+                    manifest = self._manifest_for_npy(
+                        fx["foundation_doc"],
+                        td_path,
+                        f"unknown_ver_{major}_{minor}.npy",
+                        raw_bytes,
+                    )
+                    with mock.patch.object(FT.np, "load", wraps=FT.np.load) as load_spy:
+                        with self.assertRaises(FT.FeatureError) as ctx_load:
+                            FT.load_foundation_manifest(manifest, base_dir=td_path)
+                        self.assertIs(type(ctx_load.exception), FT.FeatureError)
+                        self.assertEqual(str(ctx_load.exception), expected_msg)
+                        self.assertEqual(load_spy.call_count, 0)
+
+                        with self.assertRaises(FT.FeatureError) as ctx_ad:
+                            FT.FoundationScoreAdapter(
+                                manifest,
+                                export_meta=fx["export_meta"],
+                                base_dir=td_path,
+                            )
+                        self.assertIs(type(ctx_ad.exception), FT.FeatureError)
+                        self.assertEqual(str(ctx_ad.exception), expected_msg)
+                        self.assertEqual(load_spy.call_count, 0)
+
+                    for msg in (str(ctx_hdr.exception), str(ctx_load.exception), str(ctx_ad.exception)):
+                        for sid in fx["samples"]:
+                            self.assertNotIn(sid, msg)
+
+            # Verify snapshot isolation and context-variable reset outside compare_representations.
+            adapter = FT.FoundationScoreAdapter(
+                fx["foundation_doc"],
+                export_meta=fx["export_meta"],
+                pca_components=4,
+            )
+            snap = adapter.snapshot()
+            expected_raw = snap._raw_matrix.copy()
+            expected_samples = snap.samples_
+            expected_audit = copy.deepcopy(snap.exposure_audit_)
+
+            adapter._raw_matrix[:] = -99.0
+            adapter.samples_ = tuple(reversed(adapter.samples_))
+            adapter.exposure_audit_["checkpoint_id"] = "mutated/checkpoint"
+            adapter.manifest_meta_["samples"].reverse()
+            adapter.standardize = False
+            adapter.pca_components = 1
+
+            np.testing.assert_array_equal(snap._raw_matrix, expected_raw)
+            self.assertEqual(snap.samples_, expected_samples)
+            self.assertEqual(snap.exposure_audit_, expected_audit)
+            self.assertTrue(snap.standardize)
+            self.assertEqual(snap.pca_components, 4)
+
+            self.assertIsNone(FT._ACTIVE_EXPORT_SAMPLES.get())
+            with self.assertRaises(RuntimeError):
+                with FT.active_export_sample_order(fx["samples"]):
+                    self.assertEqual(FT._ACTIVE_EXPORT_SAMPLES.get(), tuple(fx["samples"]))
+                    raise RuntimeError("forced exit")
+            self.assertIsNone(FT._ACTIVE_EXPORT_SAMPLES.get())
+
 
 if __name__ == "__main__":
     unittest.main()

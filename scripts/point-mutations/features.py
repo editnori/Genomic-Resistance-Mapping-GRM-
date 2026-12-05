@@ -21,6 +21,9 @@ Builders provided:
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
+import copy
 import hashlib
 import importlib.util
 import io
@@ -781,6 +784,21 @@ def fold_file_samples(fold_doc: dict[str, Any]) -> list[str]:
     return sorted(listed)
 
 
+_ACTIVE_EXPORT_SAMPLES: contextvars.ContextVar[tuple[str, ...] | None] = contextvars.ContextVar(
+    "_ACTIVE_EXPORT_SAMPLES", default=None
+)
+
+
+@contextlib.contextmanager
+def active_export_sample_order(samples: Sequence[str]):
+    """Bind the active `export.samples` order for `FoundationScoreAdapter._select_rows`."""
+    token = _ACTIVE_EXPORT_SAMPLES.set(tuple(samples))
+    try:
+        yield
+    finally:
+        _ACTIVE_EXPORT_SAMPLES.reset(token)
+
+
 class FoundationScoreAdapter:
     """Fold-safe adapter for precomputed foundation-model scores/embeddings.
 
@@ -788,8 +806,12 @@ class FoundationScoreAdapter:
     validation, aligns rows strictly to `dataset.json` or `grm-fold-file-v1`,
     and fits optional mean imputation, standardization, and deterministic PCA
     projection strictly on outer training rows. Row order is exposed on
-    `samples` (`samples_`) and checked for exact ordered equality against
-    `export.samples` by `compare.py` before any fit runs.
+    `samples` (`samples_`). An arm built by `make_foundation_arm` runs on an
+    independent snapshot taken when the arm is built and stops before any fit
+    when its sample order differs from `export.samples`. Any adapter read
+    inside `compare_representations` stops at its first read in `_select_rows`
+    when `samples_` differs from `export.samples`, with zero sample IDs in the
+    error, while behavior outside `compare_representations` stays unchanged.
     """
 
     def __init__(
@@ -904,6 +926,14 @@ class FoundationScoreAdapter:
         return int(self._raw_matrix.shape[0])
 
     def _select_rows(self, indices: Sequence[int] | np.ndarray) -> np.ndarray:
+        expected = _ACTIVE_EXPORT_SAMPLES.get()
+        if expected is not None:
+            _need(
+                isinstance(self.samples_, Sequence)
+                and not isinstance(self.samples_, (str, bytes, bytearray))
+                and tuple(self.samples_) == expected,
+                "foundation adapter sample order does not match active export.samples",
+            )
         idx = np.asarray(indices, dtype=np.int64)
         _need(idx.ndim == 1, "indices must be a 1D index sequence")
         if idx.size > 0:
@@ -1001,6 +1031,27 @@ class FoundationScoreAdapter:
         obj.samples_ = self.samples_
         obj._raw_matrix = self._raw_matrix
         obj.raw_feature_names_ = self.raw_feature_names_
+        obj.fitted_ = False
+        obj.impute_means_ = None
+        obj.mean_ = None
+        obj.scale_ = None
+        obj.components_ = None
+        obj.pca_center_ = None
+        obj.feature_names_ = ()
+        return obj
+
+    def snapshot(self) -> "FoundationScoreAdapter":
+        """Create an independent unfitted snapshot isolated from later adapter mutations."""
+        obj = object.__new__(FoundationScoreAdapter)
+        obj.exposure_audit_ = copy.deepcopy(self.exposure_audit_)
+        obj.claim_ceiling_ = self.claim_ceiling_
+        obj.manifest_meta_ = copy.deepcopy(self.manifest_meta_)
+        obj.standardize = bool(self.standardize)
+        obj.pca_components = self.pca_components
+        obj.impute_missing = bool(self.impute_missing)
+        obj.samples_ = tuple(self.samples_)
+        obj._raw_matrix = np.array(self._raw_matrix, dtype=np.float64, copy=True, order="C")
+        obj.raw_feature_names_ = tuple(self.raw_feature_names_)
         obj.fitted_ = False
         obj.impute_means_ = None
         obj.mean_ = None
