@@ -21,6 +21,8 @@ Builders provided:
 
 from __future__ import annotations
 
+import collections
+import collections.abc
 import contextlib
 import contextvars
 import copy
@@ -799,6 +801,18 @@ def active_export_sample_order(samples: Sequence[str]):
         _ACTIVE_EXPORT_SAMPLES.reset(token)
 
 
+def _coerce_sample_ids(raw_samples: Any) -> tuple[str, ...]:
+    """Coerce a 1-D non-text sequence or 1-D numpy array of sample IDs into a tuple."""
+    if isinstance(raw_samples, np.ndarray):
+        if raw_samples.ndim == 1:
+            return tuple(raw_samples.tolist())
+    elif isinstance(raw_samples, collections.abc.Sequence) and not isinstance(
+        raw_samples, (str, bytes, bytearray, memoryview, collections.UserString)
+    ):
+        return tuple(raw_samples)
+    raise FeatureError("foundation adapter samples_ must be a 1-D sequence or 1-D numpy array")
+
+
 class FoundationScoreAdapter:
     """Fold-safe adapter for precomputed foundation-model scores/embeddings.
 
@@ -806,16 +820,20 @@ class FoundationScoreAdapter:
     validation, aligns rows strictly to `dataset.json` or `grm-fold-file-v1`,
     and fits optional mean imputation, standardization, and deterministic PCA
     projection strictly on outer training rows. Row order is exposed on
-    `samples` (`samples_`). An arm built by `make_foundation_arm` runs on an
-    independent snapshot taken when the arm is built and stops before any fit
-    if its sample order differs from `export.samples`. Inside
-    `compare_representations`, a read on the comparison's thread or in a
-    context copied from it (`contextvars.copy_context()`) stops at its first
-    read in `_select_rows` when `samples_` differs from `export.samples` (with
-    zero sample IDs in the error), while reads outside `compare_representations`
-    stay unchanged. The `_select_rows` check cannot see three routes: a worker
-    thread started with no copied context, a subclass that replaces
-    `_select_rows`, or a direct read of `_raw_matrix`.
+    `samples` (`samples_`). An arm from `make_foundation_arm` runs on its own
+    snapshot copy and stops before any fit when its sample order differs from
+    `export.samples`. The context-variable check in `_select_rows` covers reads
+    in the comparison's own context and in a context copied during the
+    `compare_representations` call (such as via `contextvars.copy_context()` or
+    `asyncio.to_thread`), stopping on the first read with zero sample IDs in
+    the error when `samples_` differs from `export.samples` or has an invalid
+    type; a context copied during the call keeps the check after
+    `compare_representations` returns, while the comparison's own context is
+    reset on return. Every other read is unchecked: another context on any
+    thread (including a fresh context on the comparison's thread or a context
+    copied before the call), another process (spawned or forked before the
+    call), a subclass that replaces `_select_rows`, and a direct read of
+    `_raw_matrix`.
     """
 
     def __init__(
@@ -923,12 +941,7 @@ class FoundationScoreAdapter:
 
     @property
     def samples(self) -> tuple[str, ...]:
-        raw_samples = self.samples_
-        if isinstance(raw_samples, np.ndarray) and raw_samples.ndim == 1:
-            return tuple(raw_samples.tolist())
-        if isinstance(raw_samples, Sequence) and not isinstance(raw_samples, (str, bytes, bytearray)):
-            return tuple(raw_samples)
-        return raw_samples
+        return _coerce_sample_ids(self.samples_)
 
     @property
     def n_samples(self) -> int:
@@ -937,17 +950,7 @@ class FoundationScoreAdapter:
     def _select_rows(self, indices: Sequence[int] | np.ndarray) -> np.ndarray:
         expected = _ACTIVE_EXPORT_SAMPLES.get()
         if expected is not None:
-            raw_samples = self.samples_
-            if isinstance(raw_samples, np.ndarray):
-                _need(
-                    raw_samples.ndim == 1,
-                    "foundation adapter samples_ must be a 1-D sequence or 1-D numpy array",
-                )
-                actual_samples = tuple(raw_samples.tolist())
-            elif isinstance(raw_samples, Sequence) and not isinstance(raw_samples, (str, bytes, bytearray)):
-                actual_samples = tuple(raw_samples)
-            else:
-                raise FeatureError("foundation adapter samples_ must be a 1-D sequence or 1-D numpy array")
+            actual_samples = _coerce_sample_ids(self.samples_)
             _need(
                 actual_samples == expected,
                 "foundation adapter sample order does not match active export.samples",
@@ -1067,17 +1070,7 @@ class FoundationScoreAdapter:
         obj.standardize = bool(self.standardize)
         obj.pca_components = self.pca_components
         obj.impute_missing = bool(self.impute_missing)
-        raw_samples = self.samples_
-        if isinstance(raw_samples, np.ndarray):
-            _need(
-                raw_samples.ndim == 1,
-                "foundation adapter samples_ must be a 1-D sequence or 1-D numpy array",
-            )
-            obj.samples_ = tuple(raw_samples.tolist())
-        elif isinstance(raw_samples, Sequence) and not isinstance(raw_samples, (str, bytes, bytearray)):
-            obj.samples_ = tuple(raw_samples)
-        else:
-            raise FeatureError("foundation adapter samples_ must be a 1-D sequence or 1-D numpy array")
+        obj.samples_ = _coerce_sample_ids(self.samples_)
         obj._raw_matrix = np.array(self._raw_matrix, dtype=np.float64, copy=True, order="C")
         obj.raw_feature_names_ = tuple(self.raw_feature_names_)
         obj.fitted_ = False

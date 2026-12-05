@@ -1278,16 +1278,6 @@ class FoundationScoreAdapterTests(unittest.TestCase):
                 self.assertEqual(len(str(ctx_ft.exception).splitlines()), 1)
 
     def test_npy_unknown_format_versions_four_and_nine_refused_with_exact_version_message(self):
-        doc = FT.FoundationScoreAdapter.__doc__ or ""
-        self.assertIn("make_foundation_arm", doc)
-        self.assertIn("snapshot", doc)
-        self.assertIn("_select_rows", doc)
-        self.assertIn("outside `compare_representations`", doc)
-        self.assertIn("contextvars.copy_context()", doc)
-        self.assertIn("no copied context", doc)
-        self.assertIn("subclass that replaces", doc)
-        self.assertIn("_raw_matrix", doc)
-
         expected_msg = "values_npy uses an unsupported .npy format version"
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -1333,7 +1323,30 @@ class FoundationScoreAdapterTests(unittest.TestCase):
                         for sid in fx["samples"]:
                             self.assertNotIn(sid, msg)
 
-            # Verify snapshot isolation and context-variable reset outside compare_representations.
+    def test_foundation_adapter_snapshot_deep_copy_and_docstring_coverage(self):
+        doc = " ".join((FT.FoundationScoreAdapter.__doc__ or "").split())
+        for phrase in (
+            "make_foundation_arm",
+            "snapshot copy",
+            "stops before any fit",
+            "_select_rows",
+            "comparison's own context",
+            "context copied during",
+            "keeps the check after",
+            "Every other read is unchecked",
+            "another context on any thread",
+            "fresh context on the comparison's thread",
+            "context copied before the call",
+            "another process",
+            "subclass that replaces",
+            "_raw_matrix",
+        ):
+            self.assertIn(phrase, doc, f"missing docstring coverage phrase: {phrase!r}")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path, id_mode="genome_shape")
+
             adapter = FT.FoundationScoreAdapter(
                 fx["foundation_doc"],
                 export_meta=fx["export_meta"],
@@ -1351,14 +1364,45 @@ class FoundationScoreAdapterTests(unittest.TestCase):
             adapter.exposure_audit_["training_corpus"]["sources"][0] = "mutated_nested_source"
             adapter.manifest_meta_["samples"].reverse()
             adapter.standardize = False
+            adapter.impute_missing = True
             adapter.pca_components = 1
 
             np.testing.assert_array_equal(snap._raw_matrix, expected_raw)
+            self.assertIsInstance(snap.samples_, tuple)
             self.assertEqual(snap.samples_, expected_samples)
             self.assertEqual(snap.exposure_audit_, expected_audit)
             self.assertTrue(snap.standardize)
+            self.assertFalse(snap.impute_missing)
             self.assertEqual(snap.pca_components, 4)
 
+            # Snapshot also copies mutable 1-D numpy array and list samples_ into an independent tuple.
+            adapter_np = FT.FoundationScoreAdapter(
+                fx["foundation_doc"],
+                export_meta=fx["export_meta"],
+                pca_components=4,
+            )
+            samples_arr = np.array(fx["samples"])
+            adapter_np.samples_ = samples_arr
+            snap_np = adapter_np.snapshot()
+            samples_arr[:] = samples_arr[::-1]
+            self.assertIsInstance(snap_np.samples_, tuple)
+            self.assertEqual(snap_np.samples_, tuple(fx["samples"]))
+
+            adapter_list = FT.FoundationScoreAdapter(
+                fx["foundation_doc"],
+                export_meta=fx["export_meta"],
+                pca_components=4,
+            )
+            samples_list = list(fx["samples"])
+            adapter_list.samples_ = samples_list
+            snap_list = adapter_list.snapshot()
+            samples_list.reverse()
+            self.assertIsInstance(snap_list.samples_, tuple)
+            self.assertEqual(snap_list.samples_, tuple(fx["samples"]))
+
+            self.assertIsNone(FT._ACTIVE_EXPORT_SAMPLES.get())
+            with FT.active_export_sample_order(fx["samples"]):
+                self.assertEqual(FT._ACTIVE_EXPORT_SAMPLES.get(), tuple(fx["samples"]))
             self.assertIsNone(FT._ACTIVE_EXPORT_SAMPLES.get())
             with self.assertRaises(RuntimeError):
                 with FT.active_export_sample_order(fx["samples"]):
