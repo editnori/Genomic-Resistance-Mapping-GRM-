@@ -422,13 +422,19 @@ def read_table_rows_with_count(
     """Reads TSV, CSV, or JSONL (plain or `.gz`) rows and returns `(rows, raw_rows_in)`.
 
     Disables CSV quoting on tab-separated tables (`csv.QUOTE_NONE`) with exact
-    physical line-count verification breaking only on CR, LF, and CRLF so stray
-    `"` characters never swallow rows and non-CRLF line separators inside fields
-    do not trigger false row-count mismatches. Uses strict RFC-4180 CSV parsing
-    (`strict=True`) on comma-separated tables so valid quoted multiline fields
-    (`\\n` or `\\r\\n`) read as one logical row while unclosed/stray quotes,
-    multiline rows with mismatched field counts, and multiline fields containing
-    at least `len(header) - 1` delimiters fail closed with `PortalInputError`.
+    physical line-count verification. TSV line counting and JSONL reading split
+    lines only on CR, LF, and CRLF, so raw U+0085, U+2028, and U+2029 inside
+    JSONL values (and all eight non-CR/LF Unicode line separators inside TSV
+    fields) read cleanly with exit code 0, and literal `"` characters inside
+    TSV fields never swallow rows. Uses strict RFC-4180 CSV parsing
+    (`strict=True`) on non-tab delimited tables: an unclosed quote at EOF,
+    invalid quote syntax, a multiline row whose field count differs from
+    `len(header)`, or a CSV field spanning lines with `len(header) - 1` or more
+    delimiters fails closed with `PortalInputError` (exit code 2). A CSV field
+    spanning lines with fewer than `len(header) - 1` delimiters (including a
+    stray quote pair over a short row that joins two records into one row with
+    `len(header) - 2` delimiters and a line break) reads as 1 row with exit
+    code 0 and is counted in `rows_multiline` by `normalize_row_batches`.
     Validates UTF-8 with byte offsets and checks headers when `portal` is given.
     """
     text = _read_utf8_text(path)
@@ -438,8 +444,8 @@ def read_table_rows_with_count(
     if stem_low.endswith(".jsonl") or stem_low.endswith(".ndjson"):
         rows: list[dict[str, object]] = []
         checked_header = False
-        for line_no, raw in enumerate(text.splitlines(), 1):
-            line = raw.strip()
+        for line_no, raw in enumerate(_split_cr_lf_lines(text), 1):
+            line = raw.strip(" \t")
             if not line:
                 continue
             try:
@@ -1039,7 +1045,10 @@ def normalize_row_batches(
     `rows_merged`. Rows for the same `genome_id` with conflicting non-empty
     BioSamples or scalar metadata (`species`, `strain`, `subject_id`,
     `fasta_path`) are all refused and counted in `rows_refused` so conflicting
-    metadata is never silently dropped.
+    metadata is never silently dropped. Any parsed data row containing a field
+    with a CR or LF line break is counted in `rows_multiline` per file and
+    totaled in the summary alongside `rows_in`, `rows_out`, `rows_merged`, and
+    `rows_refused` (orthogonal to `rows_in == rows_out + rows_merged + rows_refused`).
     """
     portal_name = canonical_portal(portal)
     extract = EXTRACTORS[portal_name]
@@ -1056,6 +1065,7 @@ def normalize_row_batches(
             "rows_out": 0,
             "rows_merged": 0,
             "rows_refused": 0,
+            "rows_multiline": 0,
         }
         per_file.append(fstat)
         checked_cols = False
@@ -1071,6 +1081,8 @@ def normalize_row_batches(
                     f"does not match header field count {raw_row.expected_fields}"
                 )
                 continue
+            if any(isinstance(v, str) and ("\n" in v or "\r" in v) for v in raw_row.values()):
+                fstat["rows_multiline"] = int(fstat["rows_multiline"]) + 1
             if None in raw_row:
                 fstat["rows_refused"] = int(fstat["rows_refused"]) + 1
                 refused_reasons["wrong_field_count"] = (
@@ -1224,11 +1236,13 @@ def normalize_row_batches(
     total_out = 0
     total_merged = 0
     total_refused = 0
+    total_multiline = 0
     for fstat in per_file:
         fi_in = int(fstat["rows_in"])
         fi_out = int(fstat["rows_out"])
         fi_merged = int(fstat["rows_merged"])
         fi_refused = int(fstat["rows_refused"])
+        fi_multiline = int(fstat["rows_multiline"])
         if fi_in != fi_out + fi_merged + fi_refused:
             raise PortalInputError(
                 f"{fstat['source']}: row accounting mismatch: "
@@ -1238,6 +1252,7 @@ def normalize_row_batches(
         total_out += fi_out
         total_merged += fi_merged
         total_refused += fi_refused
+        total_multiline += fi_multiline
 
     if total_out != len(records_out) or total_in != total_out + total_merged + total_refused:
         raise PortalInputError(
@@ -1252,6 +1267,7 @@ def normalize_row_batches(
         "rows_out": total_out,
         "rows_merged": total_merged,
         "rows_refused": total_refused,
+        "rows_multiline": total_multiline,
         "conflicting_keys_refused": len(conflicted_keys),
         "refused_reasons": dict(sorted(refused_reasons.items())),
         "refused_row_messages": refused_row_messages,
@@ -1304,14 +1320,14 @@ def write_synonym_tsv(path: pathlib.Path, pairs: Iterable[tuple[str, str, str]])
 
 
 def merge_synonym_tsvs(paths: Iterable[pathlib.Path], out_path: pathlib.Path) -> int:
+    """Merges synonym TSV files into one deduplicated TSV, splitting lines only on CR, LF, and CRLF."""
     pairs: set[tuple[str, str, str]] = set()
     for p in paths:
         text = _read_utf8_text(p)
-        for line_no, raw in enumerate(text.splitlines(), 1):
-            line = raw.strip()
-            if not line or line.startswith("#"):
+        for line_no, raw in enumerate(_split_cr_lf_lines(text), 1):
+            if not raw.strip(" \t") or raw.lstrip(" \t").startswith("#"):
                 continue
-            cols = [c.strip() for c in line.split("\t")]
+            cols = [c.strip(" \t") for c in raw.split("\t")]
             if line_no == 1 and cols and cols[0].lower() in ("kind", "domain", "type"):
                 continue
             if len(cols) < 3:
@@ -1427,12 +1443,14 @@ def main(argv: list[str] | None = None) -> int:
             print(
                 f"{portal_name} file {fstat['source']}: "
                 f"rows_in={fstat['rows_in']} rows_out={fstat['rows_out']} "
-                f"rows_merged={fstat['rows_merged']} rows_refused={fstat['rows_refused']}",
+                f"rows_merged={fstat['rows_merged']} rows_refused={fstat['rows_refused']} "
+                f"rows_multiline={fstat['rows_multiline']}",
                 file=sys.stderr,
             )
         msg = (
             f"{portal_name}: rows_in={stats['rows_in']} rows_out={n_rec} "
-            f"rows_merged={stats['rows_merged']} rows_refused={stats['rows_refused']} -> {args.out}"
+            f"rows_merged={stats['rows_merged']} rows_refused={stats['rows_refused']} "
+            f"rows_multiline={stats['rows_multiline']} -> {args.out}"
         )
         if args.synonym_out is not None:
             n_syn = write_synonym_tsv(args.synonym_out, synonyms)

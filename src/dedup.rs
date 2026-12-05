@@ -9356,7 +9356,7 @@ mod tests {
     }
 
     #[test]
-    fn candidate_search_full_scan_fallback_and_within_batch_disjoint_prefix_64() {
+    fn candidate_search_full_scan_boundary_predicates_and_within_batch_disjoint_prefix_64() {
         // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
         // Covers:
         // (1) min_shared == 0 full-scan fallback at extreme cut-off and short sketch size,
@@ -9864,7 +9864,7 @@ mod tests {
         // Covers:
         // (1) Single query holding species override 0.0015 in a within-batch run -> index_hashes == 87.
         // (2) Within-batch run with no query holding a sketch -> index_hashes falls back to
-        //     ref_tables.sketch_index.index_hashes() (64, not 0).
+        //     ref_tables.sketch_index.index_hashes() across index_hashes = 1, 64, and 1000.
         // (3) Within-batch runs at default cut-offs with index_hashes = 64 and 1000 ->
         //     summary index_hashes preserves 64 and 1000 respectively.
         let dir = tempfile::tempdir().unwrap();
@@ -9915,7 +9915,8 @@ mod tests {
         assert_eq!(res_w03.summary.index_hashes, 87);
         assert_eq!(res_w03.summary.funnel.certified_clean, 2);
 
-        // (2) No query has a sketch -> within_batch_index_hashes is None -> fallback to ref_tables (64).
+        // (2) No query has a sketch -> within_batch_index_hashes is None -> fallback to
+        //     ref_tables.sketch_index.index_hashes() across index_hashes = 1, 64, and 1000.
         let q_no_sketch = dir.path().join("q_no_sketch.jsonl");
         write_jsonl_rows(
             &q_no_sketch,
@@ -9932,15 +9933,35 @@ mod tests {
                 }),
             ],
         );
-        let res_w06 = screen(&ScreenConfig {
-            references: vec![],
-            query: q_no_sketch,
-            out_dir: dir.path().join("out_w06"),
-            ..Default::default()
-        })
-        .unwrap();
-        assert_eq!(res_w06.summary.index_hashes, DEFAULT_INDEX_HASHES);
-        assert!(res_w06.summary.index_hashes > 0);
+        for requested_ih in [1usize, DEFAULT_INDEX_HASHES, 1000usize] {
+            let res_w06 = screen(&ScreenConfig {
+                references: vec![],
+                query: q_no_sketch.clone(),
+                fallback_near_dup: 0.0,
+                fallback_close_relative: 0.0,
+                index_hashes: requested_ih,
+                out_dir: dir.path().join(format!("out_w06_zero_{requested_ih}")),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(res_w06.summary.index_hashes, requested_ih);
+        }
+        for (requested_ih, expected_ih) in [
+            (1usize, 63usize),
+            (DEFAULT_INDEX_HASHES, DEFAULT_INDEX_HASHES),
+            (1000usize, 1000usize),
+        ] {
+            let res_w06_def = screen(&ScreenConfig {
+                references: vec![],
+                query: q_no_sketch.clone(),
+                index_hashes: requested_ih,
+                out_dir: dir.path().join(format!("out_w06_def_{requested_ih}")),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(res_w06_def.summary.index_hashes, expected_ih);
+            assert!(res_w06_def.summary.index_hashes > 0);
+        }
 
         // (3) Default cut-offs at requested index_hashes = 64 and 1000.
         let q_defaults = dir.path().join("q_wb_defaults.jsonl");

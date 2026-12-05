@@ -1370,11 +1370,20 @@ class PortalNormalizersTest(unittest.TestCase):
                 self.assertEqual(stats["rows_out"], 3, tag)
                 self.assertEqual(stats["rows_merged"], 0, tag)
                 self.assertEqual(stats["rows_refused"], 0, tag)
+                self.assertEqual(stats["rows_multiline"], 2, tag)
+                self.assertEqual(stats["per_file"][0]["rows_multiline"], 2, tag)
 
                 out_path = tdir / f"ebi_multiline_{tag}.jsonl"
                 proc = _run_cli(["--portal", "ebi_amr", "--input", str(csv_path), "--out", str(out_path)])
                 self.assertEqual(proc.returncode, 0, f"{tag}: {proc.stderr}")
-                self.assertIn("rows_in=3 rows_out=3 rows_merged=0 rows_refused=0", proc.stderr)
+                self.assertIn(
+                    f"ebi_amr file {csv_path}: rows_in=3 rows_out=3 rows_merged=0 rows_refused=0 rows_multiline=2",
+                    proc.stderr,
+                )
+                self.assertIn(
+                    f"ebi_amr: rows_in=3 rows_out=3 rows_merged=0 rows_refused=0 rows_multiline=2 -> {out_path}",
+                    proc.stderr,
+                )
                 cli_recs = {
                     r["genome_id"]: r
                     for r in (json.loads(ln) for ln in out_path.read_text(encoding="utf-8").splitlines())
@@ -1384,33 +1393,44 @@ class PortalNormalizersTest(unittest.TestCase):
                 self.assertEqual(cli_recs[b2]["strain"], "SYN-PLAIN", tag)
                 self.assertEqual(cli_recs[b3]["species"], "Klebsiella pneumoniae", tag)
 
-    def test_csv_stray_quotes_merging_rows_refused_with_exit_2(self):
+    def test_csv_multiline_delimiter_bar_stops_n_minus_1_and_allows_valid_quoted_fields(self):
         # All inputs, genome ids, and accessions in this test are synthetic/made-up.
-        # Stray or unclosed quotes in CSV that merge rows must still fail closed with
-        # PortalInputError (exit code 2, single stderr line, no traceback).
+        # Verifies strict RFC-4180 quote errors, multiline row-width mismatches, and the
+        # n - 1 delimiter bar on multiline CSV fields (LF, CRLF, CR-only, and non-comma
+        # delimiters), while allowing valid single-line quoted fields with >= n delimiters
+        # and multiline quoted fields with fewer than n - 1 delimiters.
         g = _SynGen(118)
         b1, b2, b3 = g.acc("SAMEA"), g.acc("SAMEA"), g.acc("SAMEA")
+        bar_msg = "multiline CSV field contains at least 2 delimiters"
         bad_cases = (
             (
                 "unclosed_eof",
+                None,
+                None,
                 f"BioSample_ID,species,strain\n"
                 f'{b1},Escherichia coli,"SYN-UNCLOSED\n'
                 f"{b2},Escherichia coli,SYN-SWALLOWED\n",
             ),
             (
                 "mid_row_stray_quote_merging_rows",
+                None,
+                None,
                 f"BioSample_ID,species,strain\n"
                 f'{b1},"Escherichia coli,SYN-BAD\n'
                 f'{b2},"Klebsiella pneumoniae",SYN-NEXT\n',
             ),
             (
                 "stray_quote_after_closing_quote",
+                None,
+                None,
                 f"BioSample_ID,species,strain\n"
                 f'{b1},Escherichia coli,"SYN-Q"trailing\n'
                 f"{b2},Escherichia coli,SYN-OK\n",
             ),
             (
                 "unclosed_col1_closed_at_next_row_eol",
+                None,
+                "multiline CSV row has 1 fields, expected 3",
                 f"BioSample_ID,species,strain\n"
                 f'"{b1},Escherichia coli,SYN-A\n'
                 f'{b2},Escherichia coli,SYN-B"\n'
@@ -1418,12 +1438,16 @@ class PortalNormalizersTest(unittest.TestCase):
             ),
             (
                 "unclosed_col2_closed_at_next_row_eol",
+                None,
+                "multiline CSV row has 2 fields, expected 3",
                 f"BioSample_ID,species,strain\n"
                 f'{b1},"Escherichia coli,SYN-A\n'
                 f'{b2},Escherichia coli,SYN-B"\n',
             ),
             (
                 "stray_quote_pair_first_col_same_width",
+                None,
+                bar_msg,
                 f"BioSample_ID,species,strain\n"
                 f'"{b1},Escherichia coli,SYN-A\n'
                 f'{b2}",Escherichia coli,SYN-B\n'
@@ -1431,6 +1455,8 @@ class PortalNormalizersTest(unittest.TestCase):
             ),
             (
                 "stray_quote_pair_middle_col_same_width",
+                None,
+                bar_msg,
                 f"BioSample_ID,species,strain\n"
                 f'{b1},"Escherichia coli,SYN-A\n'
                 f'{b2},Escherichia coli",SYN-B\n'
@@ -1438,6 +1464,8 @@ class PortalNormalizersTest(unittest.TestCase):
             ),
             (
                 "stray_quote_pair_last_col_same_width",
+                None,
+                bar_msg,
                 f"BioSample_ID,species,strain\n"
                 f'{b1},Escherichia coli,"SYN-A\n'
                 f'{b2},Escherichia coli,SYN-B"\n'
@@ -1445,27 +1473,102 @@ class PortalNormalizersTest(unittest.TestCase):
             ),
             (
                 "stray_quote_pair_last_col_same_width_crlf",
+                None,
+                bar_msg,
                 f"BioSample_ID,species,strain\r\n"
                 f'{b1},Escherichia coli,"SYN-A\r\n'
                 f'{b2},Escherichia coli,SYN-B"\r\n'
                 f"{b3},Escherichia coli,SYN-C\r\n",
             ),
+            (
+                "stray_quote_pair_last_col_same_width_cr_only",
+                None,
+                bar_msg,
+                f"BioSample_ID,species,strain\r"
+                f'{b1},Escherichia coli,"SYN-A\r'
+                f'{b2},Escherichia coli,SYN-B"\r'
+                f"{b3},Escherichia coli,SYN-C\r",
+            ),
+            (
+                "stray_quote_pair_semicolon_delimiter",
+                ";",
+                bar_msg,
+                f"BioSample_ID;species;strain\n"
+                f'{b1};Escherichia coli;"SYN-A\n'
+                f'{b2};Escherichia coli;SYN-B"\n'
+                f"{b3};Escherichia coli;SYN-C\n",
+            ),
         )
         with tempfile.TemporaryDirectory() as tmp:
             tdir = pathlib.Path(tmp)
-            for name, content in bad_cases:
+            for name, delim_override, expected_msg, content in bad_cases:
+                if name == "stray_quote_pair_last_col_same_width_cr_only":
+                    self.assertNotIn("\n", content)
+                if name == "stray_quote_pair_semicolon_delimiter":
+                    self.assertNotIn(",", content)
                 bad_csv = tdir / f"ebi_{name}.csv"
                 bad_csv.write_bytes(content.encode("utf-8"))
-                with self.assertRaises(portals.PortalInputError, msg=name):
-                    portals.read_table_rows_with_count(bad_csv, portal="ebi_amr")
+                with self.assertRaises(portals.PortalInputError, msg=name) as ctx:
+                    portals.read_table_rows_with_count(
+                        bad_csv,
+                        delimiter=delim_override,
+                        portal="ebi_amr",
+                    )
+                if expected_msg is not None:
+                    self.assertIn(expected_msg, str(ctx.exception), name)
 
                 out_path = tdir / f"out_{name}.jsonl"
-                proc = _run_cli(["--portal", "ebi_amr", "--input", str(bad_csv), "--out", str(out_path)])
+                cli_args = ["--portal", "ebi_amr", "--input", str(bad_csv), "--out", str(out_path)]
+                if delim_override is not None:
+                    cli_args.extend(["--delimiter", delim_override])
+                proc = _run_cli(cli_args)
                 self.assertEqual(proc.returncode, 2, f"{name}: {proc.stderr}")
                 err_lines = [ln for ln in proc.stderr.splitlines() if ln.strip()]
                 self.assertEqual(len(err_lines), 1, f"{name}: expected 1 stderr line, got {proc.stderr}")
                 self.assertNotIn("Traceback", proc.stderr)
+                if expected_msg is not None:
+                    self.assertIn(expected_msg, proc.stderr, name)
                 self.assertFalse(out_path.exists(), f"{name}: failed run must not write output")
+
+            # A valid one-line quoted CSV field holding len(header) delimiters (3 commas in
+            # a 3-column CSV) must read as 1 row with exit 0 and rows_multiline == 0 (kills C04).
+            oneline_csv = tdir / "ebi_oneline_n_commas.csv"
+            oneline_csv.write_bytes(
+                (
+                    "BioSample_ID,species,strain\n"
+                    f'{b1},Escherichia coli,"SYN-P1, P2, P3, P4"\n'
+                ).encode("utf-8")
+            )
+            ol_rows, ol_in = portals.read_table_rows_with_count(oneline_csv, portal="ebi_amr")
+            self.assertEqual(ol_in, 1)
+            self.assertEqual(len(ol_rows), 1)
+            self.assertEqual(ol_rows[0]["strain"], "SYN-P1, P2, P3, P4")
+            ol_recs, _, ol_stats = portals.normalize_row_batches(
+                "ebi_amr",
+                [(str(oneline_csv), None, ol_rows, ol_in)],
+            )
+            self.assertEqual(len(ol_recs), 1)
+            self.assertEqual(ol_stats["rows_in"], 1)
+            self.assertEqual(ol_stats["rows_out"], 1)
+            self.assertEqual(ol_stats["rows_refused"], 0)
+            self.assertEqual(ol_stats["rows_multiline"], 0)
+            self.assertEqual(ol_stats["per_file"][0]["rows_multiline"], 0)
+
+            oneline_out = tdir / "out_oneline_n_commas.jsonl"
+            proc_ol = _run_cli(["--portal", "ebi_amr", "--input", str(oneline_csv), "--out", str(oneline_out)])
+            self.assertEqual(proc_ol.returncode, 0, proc_ol.stderr)
+            self.assertIn(
+                f"ebi_amr file {oneline_csv}: rows_in=1 rows_out=1 rows_merged=0 rows_refused=0 rows_multiline=0",
+                proc_ol.stderr,
+            )
+            self.assertIn(
+                f"ebi_amr: rows_in=1 rows_out=1 rows_merged=0 rows_refused=0 rows_multiline=0 -> {oneline_out}",
+                proc_ol.stderr,
+            )
+            ol_cli_recs = [json.loads(ln) for ln in oneline_out.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(ol_cli_recs), 1)
+            self.assertEqual(ol_cli_recs[0]["genome_id"], b1)
+            self.assertEqual(ol_cli_recs[0]["strain"], "SYN-P1, P2, P3, P4")
 
             # A valid RFC-4180 quoted field that spans lines and holds fewer than
             # len(header) - 1 commas (here 1 comma in a 3-column CSV) must read as 1 row with exit 0.
@@ -1484,11 +1587,141 @@ class PortalNormalizersTest(unittest.TestCase):
             good_out = tdir / "out_multiline_one_comma.jsonl"
             proc_ok = _run_cli(["--portal", "ebi_amr", "--input", str(good_csv), "--out", str(good_out)])
             self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
-            self.assertIn("rows_in=1 rows_out=1 rows_merged=0 rows_refused=0", proc_ok.stderr)
+            self.assertIn(
+                f"ebi_amr file {good_csv}: rows_in=1 rows_out=1 rows_merged=0 rows_refused=0 rows_multiline=1",
+                proc_ok.stderr,
+            )
+            self.assertIn(
+                f"ebi_amr: rows_in=1 rows_out=1 rows_merged=0 rows_refused=0 rows_multiline=1 -> {good_out}",
+                proc_ok.stderr,
+            )
             good_recs = [json.loads(ln) for ln in good_out.read_text(encoding="utf-8").splitlines()]
             self.assertEqual(len(good_recs), 1)
             self.assertEqual(good_recs[0]["genome_id"], b1)
             self.assertEqual(good_recs[0]["strain"], "SYN-PART1, PART2 LINE2")
+
+    def test_csv_rows_multiline_short_row_stray_pair_zero_and_multi_file(self):
+        # All inputs, genome ids, and accessions in this test are synthetic/made-up.
+        # A 20-record 4-column CSV where a stray quote pair over a row 1 field short joins
+        # 2 records into 1 row holding n - 2 = 2 commas and a line break reads as 19 rows
+        # with exit 0 and rows_multiline == 1 in per-file and summary accounting. A clean
+        # file reports rows_multiline == 0, and a 2-file run totals both files.
+        g = _SynGen(120)
+        ids_20 = [g.acc("SAMEA") for _ in range(20)]
+        ids_5 = [g.acc("SAMEA") for _ in range(5)]
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = pathlib.Path(tmp)
+            short_pair_csv = tdir / "ebi_20_short_pair.csv"
+            lines_20 = ["BioSample_ID,species,strain,notes"]
+            for i in range(20):
+                if i == 5:
+                    # Row 1 field short (3 fields instead of 4) with a stray opening quote.
+                    lines_20.append(f'{ids_20[5]},"Escherichia coli,SYN-R5')
+                elif i == 6:
+                    # Stray closing quote after 1 comma completes the 4-column joined row
+                    # whose multiline field contains n - 2 = 2 commas and 1 newline.
+                    lines_20.append(f'{ids_20[6]},Escherichia coli",SYN-R6,ok')
+                else:
+                    lines_20.append(f"{ids_20[i]},Escherichia coli,SYN-R{i},ok")
+            short_pair_csv.write_bytes(("\n".join(lines_20) + "\n").encode("utf-8"))
+
+            rows_sp, raw_sp = portals.read_table_rows_with_count(short_pair_csv, portal="ebi_amr")
+            self.assertEqual(raw_sp, 19)
+            self.assertEqual(len(rows_sp), 19)
+            recs_sp, _, stats_sp = portals.normalize_row_batches(
+                "ebi_amr",
+                [(str(short_pair_csv), None, rows_sp, raw_sp)],
+            )
+            self.assertEqual(len(recs_sp), 19)
+            self.assertEqual(stats_sp["rows_in"], 19)
+            self.assertEqual(stats_sp["rows_out"], 19)
+            self.assertEqual(stats_sp["rows_merged"], 0)
+            self.assertEqual(stats_sp["rows_refused"], 0)
+            self.assertEqual(stats_sp["rows_multiline"], 1)
+            self.assertEqual(stats_sp["per_file"][0]["rows_multiline"], 1)
+
+            out_sp = tdir / "out_short_pair.jsonl"
+            proc_sp = _run_cli(["--portal", "ebi_amr", "--input", str(short_pair_csv), "--out", str(out_sp)])
+            self.assertEqual(proc_sp.returncode, 0, proc_sp.stderr)
+            self.assertIn(
+                f"ebi_amr file {short_pair_csv}: rows_in=19 rows_out=19 rows_merged=0 rows_refused=0 rows_multiline=1",
+                proc_sp.stderr,
+            )
+            self.assertIn(
+                f"ebi_amr: rows_in=19 rows_out=19 rows_merged=0 rows_refused=0 rows_multiline=1 -> {out_sp}",
+                proc_sp.stderr,
+            )
+            self.assertEqual(len(out_sp.read_text(encoding="utf-8").splitlines()), 19)
+
+            # File with zero multiline fields reports rows_multiline == 0.
+            plain_csv = tdir / "ebi_5_plain.csv"
+            lines_5 = ["BioSample_ID,species,strain,notes"]
+            for i, acc in enumerate(ids_5):
+                lines_5.append(f"{acc},Escherichia coli,SYN-P{i},ok")
+            plain_csv.write_bytes(("\n".join(lines_5) + "\n").encode("utf-8"))
+
+            rows_pl, raw_pl = portals.read_table_rows_with_count(plain_csv, portal="ebi_amr")
+            recs_pl, _, stats_pl = portals.normalize_row_batches(
+                "ebi_amr",
+                [(str(plain_csv), None, rows_pl, raw_pl)],
+            )
+            self.assertEqual(len(recs_pl), 5)
+            self.assertEqual(stats_pl["rows_in"], 5)
+            self.assertEqual(stats_pl["rows_out"], 5)
+            self.assertEqual(stats_pl["rows_refused"], 0)
+            self.assertEqual(stats_pl["rows_multiline"], 0)
+            self.assertEqual(stats_pl["per_file"][0]["rows_multiline"], 0)
+
+            out_pl = tdir / "out_plain.jsonl"
+            proc_pl = _run_cli(["--portal", "ebi_amr", "--input", str(plain_csv), "--out", str(out_pl)])
+            self.assertEqual(proc_pl.returncode, 0, proc_pl.stderr)
+            self.assertIn(
+                f"ebi_amr file {plain_csv}: rows_in=5 rows_out=5 rows_merged=0 rows_refused=0 rows_multiline=0",
+                proc_pl.stderr,
+            )
+            self.assertIn(
+                f"ebi_amr: rows_in=5 rows_out=5 rows_merged=0 rows_refused=0 rows_multiline=0 -> {out_pl}",
+                proc_pl.stderr,
+            )
+
+            # 2-file run (1 multiline row + 0 multiline rows -> per-file 1 and 0, summary 1).
+            recs_two, _, stats_two = portals.normalize_row_batches(
+                "ebi_amr",
+                [
+                    (str(short_pair_csv), None, rows_sp, raw_sp),
+                    (str(plain_csv), None, rows_pl, raw_pl),
+                ],
+            )
+            self.assertEqual(len(recs_two), 24)
+            self.assertEqual(stats_two["rows_in"], 24)
+            self.assertEqual(stats_two["rows_out"], 24)
+            self.assertEqual(stats_two["rows_merged"], 0)
+            self.assertEqual(stats_two["rows_refused"], 0)
+            self.assertEqual(stats_two["rows_multiline"], 1)
+            self.assertEqual(stats_two["per_file"][0]["rows_multiline"], 1)
+            self.assertEqual(stats_two["per_file"][1]["rows_multiline"], 0)
+
+            out_two = tdir / "out_two_files.jsonl"
+            proc_two = _run_cli([
+                "--portal", "ebi_amr",
+                "--input", str(short_pair_csv),
+                "--input", str(plain_csv),
+                "--out", str(out_two),
+            ])
+            self.assertEqual(proc_two.returncode, 0, proc_two.stderr)
+            self.assertIn(
+                f"ebi_amr file {short_pair_csv}: rows_in=19 rows_out=19 rows_merged=0 rows_refused=0 rows_multiline=1",
+                proc_two.stderr,
+            )
+            self.assertIn(
+                f"ebi_amr file {plain_csv}: rows_in=5 rows_out=5 rows_merged=0 rows_refused=0 rows_multiline=0",
+                proc_two.stderr,
+            )
+            self.assertIn(
+                f"ebi_amr: rows_in=24 rows_out=24 rows_merged=0 rows_refused=0 rows_multiline=1 -> {out_two}",
+                proc_two.stderr,
+            )
+            self.assertEqual(len(out_two.read_text(encoding="utf-8").splitlines()), 24)
 
     def test_tsv_non_crlf_unicode_line_separators_read_cleanly(self):
         # All inputs, genome ids, and accessions in this test are synthetic/made-up.
@@ -1522,13 +1755,144 @@ class PortalNormalizersTest(unittest.TestCase):
                 proc = _run_cli(["--portal", "ebi_amr", "--input", str(tsv_path), "--out", str(out_path)])
                 self.assertEqual(proc.returncode, 0, f"{tag}: {proc.stderr}")
                 self.assertIn(
-                    f"rows_in={len(extra_seps)} rows_out={len(extra_seps)} rows_merged=0 rows_refused=0",
+                    f"rows_in={len(extra_seps)} rows_out={len(extra_seps)} rows_merged=0 rows_refused=0 rows_multiline=0",
                     proc.stderr,
                     tag,
                 )
                 cli_recs = [json.loads(ln) for ln in out_path.read_text(encoding="utf-8").splitlines()]
                 self.assertEqual(len(cli_recs), len(extra_seps), tag)
                 self.assertEqual(sorted(r["genome_id"] for r in cli_recs), sorted(ids), tag)
+
+    def test_jsonl_and_merge_synonyms_preserve_raw_unicode_line_separators(self):
+        # All inputs, genome ids, and accessions in this test are synthetic/made-up.
+        # JSONL reading and merge_synonym_tsvs split lines only on CR, LF, and CRLF, so raw
+        # U+0085, U+2028, and U+2029 inside JSONL values or synonym TSV fields read cleanly
+        # with exit 0 and exact values intact.
+        g = _SynGen(121)
+        seps = ("\x85", "\u2028", "\u2029")
+        ids = [g.acc("SAMEA") for _ in range(4)]
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = pathlib.Path(tmp)
+
+            # (1) JSONL with raw U+0085, U+2028, and U+2029 inside string values.
+            for tag, eol, trailing in (
+                ("lf", "\n", True),
+                ("crlf", "\r\n", True),
+                ("cr", "\r", True),
+                ("lf_no_trailing_eol", "\n", False),
+            ):
+                jsonl_path = tdir / f"ebi_unicode_{tag}.jsonl"
+                objs = [
+                    {
+                        "BioSample_ID": ids[0],
+                        "species": "Escherichia coli",
+                        "strain": f"SYN-NEL{seps[0]}TAIL",
+                        "fasta_path": f"asm_{seps[0]}_0.fna",
+                    },
+                    {
+                        "BioSample_ID": ids[1],
+                        "species": "Escherichia coli",
+                        "strain": f"SYN-LS{seps[1]}TAIL",
+                        "fasta_path": f"asm_{seps[1]}_1.fna",
+                    },
+                    {
+                        "BioSample_ID": ids[2],
+                        "species": "Escherichia coli",
+                        "strain": f"SYN-PS{seps[2]}TAIL",
+                        "fasta_path": f"asm_{seps[2]}_2.fna",
+                    },
+                    {
+                        "BioSample_ID": ids[3],
+                        "species": "Escherichia coli",
+                        "strain": f"SYN-ALL{seps[0]}A{seps[1]}B{seps[2]}C",
+                        "fasta_path": f"asm_{seps[0]}{seps[1]}{seps[2]}_3.fna",
+                    },
+                ]
+                raw_lines = [json.dumps(obj, ensure_ascii=False) for obj in objs]
+                raw_bytes = (eol.join(raw_lines) + (eol if trailing else "")).encode("utf-8")
+                self.assertIn(b"\xc2\x85", raw_bytes)
+                self.assertIn(b"\xe2\x80\xa8", raw_bytes)
+                self.assertIn(b"\xe2\x80\xa9", raw_bytes)
+                jsonl_path.write_bytes(raw_bytes)
+
+                rows, raw_in = portals.read_table_rows_with_count(jsonl_path, portal="ebi_amr")
+                self.assertEqual(raw_in, 4, tag)
+                self.assertEqual(rows, objs, tag)
+
+                out_path = tdir / f"out_jsonl_{tag}.jsonl"
+                proc = _run_cli(["--portal", "ebi_amr", "--input", str(jsonl_path), "--out", str(out_path)])
+                self.assertEqual(proc.returncode, 0, f"{tag}: {proc.stderr}")
+                self.assertIn(
+                    f"ebi_amr file {jsonl_path}: rows_in=4 rows_out=4 rows_merged=0 rows_refused=0 rows_multiline=0",
+                    proc.stderr,
+                    tag,
+                )
+                self.assertIn(
+                    f"ebi_amr: rows_in=4 rows_out=4 rows_merged=0 rows_refused=0 rows_multiline=0 -> {out_path}",
+                    proc.stderr,
+                    tag,
+                )
+                cli_recs = {
+                    r["genome_id"]: r
+                    for r in (json.loads(ln) for ln in out_path.read_text(encoding="utf-8").splitlines())
+                }
+                self.assertEqual(sorted(cli_recs), sorted(ids), tag)
+                for idx, obj in enumerate(objs):
+                    self.assertEqual(cli_recs[ids[idx]]["fasta_path"], obj["fasta_path"], f"{tag}:{idx}")
+
+            # (2) Synonym merge TSVs with raw U+0085, U+2028, and U+2029 inside and at field edges.
+            s1, e1 = g.acc("SAMEA"), g.acc("ERS")
+            s2, e2 = g.acc("SAMEA"), g.acc("ERS")
+            s3, e3 = g.acc("SAMEA"), g.acc("ERS")
+            s4, e4 = g.acc("SAMEA"), g.acc("ERS")
+            raw_pairs = [
+                ("sample", f"{s1}\x85MID", f"{e1}\x85MID"),
+                ("sample", f"{s2}\u2028MID", f"{e2}\u2028MID"),
+                ("sample", f"{s3}\u2029MID", f"{e3}\u2029MID"),
+                ("run_to_sample", f"{s4}\x85", f"{e4}\u2028"),
+                ("run_to_sample", f"\u2029{s1}", "\u2029"),
+            ]
+            syn_a = tdir / "syn_unicode_a.tsv"
+            syn_b = tdir / "syn_unicode_b.tsv"
+            syn_a_bytes = (
+                "kind\taccession_a\taccession_b\n"
+                + "\n".join(f"{k}\t{a}\t{b}" for k, a, b in raw_pairs[:3])
+                + "\n"
+            ).encode("utf-8")
+            syn_b_bytes = (
+                "kind\taccession_a\taccession_b\r\n"
+                + "\r\n".join(f"{k}\t{a}\t{b}" for k, a, b in raw_pairs[3:])
+                + "\r\n"
+            ).encode("utf-8")
+            self.assertIn(b"\xc2\x85", syn_a_bytes)
+            self.assertIn(b"\xe2\x80\xa8", syn_a_bytes)
+            self.assertIn(b"\xe2\x80\xa9", syn_a_bytes)
+            syn_a.write_bytes(syn_a_bytes)
+            syn_b.write_bytes(syn_b_bytes)
+
+            expected_rows = []
+            for k, a, b in raw_pairs:
+                k_norm, a_norm, b_norm = k.lower(), a.upper(), b.upper()
+                if k_norm in ("sample", "study", "assembly") and b_norm < a_norm:
+                    a_norm, b_norm = b_norm, a_norm
+                expected_rows.append((k_norm, a_norm, b_norm))
+            expected_lines = ["kind\taccession_a\taccession_b"] + [
+                f"{k}\t{a}\t{b}" for k, a, b in sorted(set(expected_rows))
+            ]
+
+            merged_api = tdir / "syn_merged_api.tsv"
+            n_merged = portals.merge_synonym_tsvs([syn_a, syn_b], merged_api)
+            self.assertEqual(n_merged, len(expected_rows))
+            api_lines = portals._split_cr_lf_lines(merged_api.read_text(encoding="utf-8"))
+            self.assertEqual(api_lines, expected_lines)
+
+            merged_cli = tdir / "syn_merged_cli.tsv"
+            proc_syn = _run_cli([
+                "--merge-synonyms", str(syn_a), str(syn_b),
+                "--synonym-out", str(merged_cli),
+            ])
+            self.assertEqual(proc_syn.returncode, 0, proc_syn.stderr)
+            self.assertEqual(merged_cli.read_bytes(), merged_api.read_bytes())
 
 
 if __name__ == "__main__":
