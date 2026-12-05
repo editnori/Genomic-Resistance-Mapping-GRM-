@@ -86,6 +86,7 @@ ALLOWED_TOP_IMPORTS = frozenset({
     "tempfile",
     "tests",
     "time",
+    "traceback",
     "typing",
     "unittest",
 })

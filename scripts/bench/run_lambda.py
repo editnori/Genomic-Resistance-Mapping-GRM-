@@ -644,8 +644,11 @@ class LambdaRunner:
         returned path) is scanned by the universal zero-ID hygiene gate before
         writing `DONE`.
         """
-        existing_bench_err: BenchError | None = None
+        bench_msg: str | None = None
         unexpected_msg: str | None = None
+        base_exit_kind: str | None = None
+        base_exit_code: int | None = None
+        base_exit_msg: str | None = None
         try:
             return self._run_impl(
                 units,
@@ -653,7 +656,30 @@ class LambdaRunner:
                 result_paths_to_verify=result_paths_to_verify,
             )
         except BenchError as exc:
-            existing_bench_err = exc
+            bench_msg = scrub_genome_ids(str(exc), self.known_genome_ids)
+        except (KeyboardInterrupt, SystemExit, GeneratorExit) as exc:
+            if isinstance(exc, SystemExit):
+                base_exit_kind = "SystemExit"
+                if isinstance(exc.code, int) and not isinstance(exc.code, bool):
+                    base_exit_code = int(exc.code)
+                    raw_msg = f"runner exited (SystemExit): code {base_exit_code}"
+                elif exc.code is None:
+                    base_exit_code = 0
+                    raw_msg = "runner exited (SystemExit): code 0"
+                else:
+                    base_exit_code = None
+                    raw_msg = f"runner exited (SystemExit): {exc.code}"
+            else:
+                base_exit_kind = "KeyboardInterrupt" if isinstance(exc, KeyboardInterrupt) else "GeneratorExit"
+                detail = str(exc)
+                raw_msg = f"runner stopped ({base_exit_kind}): {detail}" if detail else f"runner stopped ({base_exit_kind})"
+            safe_msg = scrub_genome_ids(raw_msg, self.known_genome_ids)
+            try:
+                if self.out_dir.is_dir():
+                    safe_msg = self._write_failed("run_interrupted", safe_msg)
+            except Exception:  # noqa: BLE001
+                pass
+            base_exit_msg = safe_msg
         except Exception as exc:  # noqa: BLE001
             if isinstance(exc, OSError):
                 detail = exc.strerror or "os error"
@@ -663,12 +689,20 @@ class LambdaRunner:
             safe_msg = scrub_genome_ids(raw_msg, self.known_genome_ids)
             try:
                 if self.out_dir.is_dir():
-                    safe_msg = self._write_failed("run_error", raw_msg)
+                    safe_msg = self._write_failed("run_error", safe_msg)
             except Exception:  # noqa: BLE001
                 pass
             unexpected_msg = safe_msg
-        if existing_bench_err is not None:
-            raise existing_bench_err
+        if bench_msg is not None:
+            raise BenchError(bench_msg)
+        if base_exit_kind == "KeyboardInterrupt":
+            raise KeyboardInterrupt(base_exit_msg)
+        if base_exit_kind == "SystemExit":
+            if base_exit_code is not None:
+                raise SystemExit(base_exit_code)
+            raise SystemExit(base_exit_msg)
+        if base_exit_kind == "GeneratorExit":
+            raise GeneratorExit(base_exit_msg)
         if unexpected_msg is not None:
             raise BenchError(unexpected_msg)
         raise BenchError("runner exited without result")
@@ -1071,8 +1105,8 @@ class LambdaRunner:
             "units_executed": executed,
             "units_skipped": skipped,
             "results_verified": len(all_unit_files),
-            "done_path": str(self.done_path),
-            "timing_path": str(self.timing_path),
+            "done_path": self.done_path.relative_to(out_root).as_posix(),
+            "timing_path": self.timing_path.relative_to(out_root).as_posix(),
         }
 
 
@@ -1145,9 +1179,28 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         print("run_lambda.py: pass --dry-run for preflight or invoke LambdaRunner from a task driver", file=sys.stderr)
         return 2
-    except Exception as exc:  # noqa: BLE001
+    except BaseException as exc:  # noqa: BLE001
+        exit_code = 1
         if isinstance(exc, BenchError):
             raw_msg = str(exc)
+        elif isinstance(exc, KeyboardInterrupt):
+            detail = str(exc)
+            raw_msg = f"KeyboardInterrupt: {detail}" if detail else "KeyboardInterrupt"
+            exit_code = 130
+        elif isinstance(exc, SystemExit):
+            if isinstance(exc.code, int) and not isinstance(exc.code, bool):
+                exit_code = int(exc.code)
+                raw_msg = f"SystemExit: code {exit_code}"
+            elif exc.code is None:
+                exit_code = 0
+                raw_msg = "SystemExit: code 0"
+            else:
+                exit_code = 1
+                raw_msg = f"SystemExit: {exc.code}"
+        elif isinstance(exc, GeneratorExit):
+            detail = str(exc)
+            raw_msg = f"GeneratorExit: {detail}" if detail else "GeneratorExit"
+            exit_code = 1
         elif isinstance(exc, OSError):
             detail = exc.strerror or "os error"
             raw_msg = f"{type(exc).__name__}: {detail}"
@@ -1161,7 +1214,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"run_lambda.py: refused: {one_line}", file=sys.stderr)
         else:
             print("run_lambda.py: refused", file=sys.stderr)
-        return 1
+        return exit_code
 
 
 if __name__ == "__main__":
