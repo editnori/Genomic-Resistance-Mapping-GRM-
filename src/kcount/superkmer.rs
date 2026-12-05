@@ -1789,13 +1789,7 @@ fn remove_stale_spill_dir_safe(
     run_stale_spill_between_passes_hook(dir);
     for (child_path, expected_id) in verified_files {
         match fs::symlink_metadata(&child_path) {
-            Ok(cm)
-                if cm.file_type().is_file()
-                    && cm.uid() == my_uid
-                    && cm.nlink() == 1
-                    && cm.len() == 0
-                    && (cm.dev(), cm.ino()) == expected_id =>
-            {
+            Ok(cm) if stale_spill_entry_unchanged(&cm, my_uid, expected_id.0, expected_id.1) => {
                 if let Err(e) = fs::remove_file(&child_path)
                     && e.kind() != std::io::ErrorKind::NotFound
                 {
@@ -1807,6 +1801,16 @@ fn remove_stale_spill_dir_safe(
         }
     }
     fs::remove_dir(dir).is_ok()
+}
+
+#[cfg(target_os = "linux")]
+fn stale_spill_entry_unchanged(cm: &fs::Metadata, my_uid: u32, dev: u64, ino: u64) -> bool {
+    cm.file_type().is_file()
+        && cm.uid() == my_uid
+        && cm.nlink() == 1
+        && cm.len() == 0
+        && cm.dev() == dev
+        && cm.ino() == ino
 }
 
 /// Removes stale `grm-kcount-<old_pid>-<nonce>` spill folders in `parent`
@@ -8104,6 +8108,176 @@ mod tests {
             );
             if same_ino.load(Ordering::SeqCst) {
                 break;
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_spill_entry_unchanged_checks_all_five_pass2_conditions() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        // Synthetic / made-up files only; deterministically covers every Pass 2
+        // condition in `stale_spill_entry_unchanged` (is_file, uid, nlink, len,
+        // dev, ino), killing H10 and all Pass 2 condition faults regardless of
+        // parallel test scheduling.
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1) Empty regular file (0 bytes, nlink == 1) with matching uid/dev/ino -> true.
+        let empty_path = dir.path().join("stage1.tmp");
+        fs::write(&empty_path, b"").unwrap();
+        let em = fs::symlink_metadata(&empty_path).unwrap();
+        assert!(em.file_type().is_file());
+        assert_eq!(em.nlink(), 1);
+        assert_eq!(em.len(), 0);
+        assert!(
+            stale_spill_entry_unchanged(&em, em.uid(), em.dev(), em.ino()),
+            "empty single-link regular file with matching uid/dev/ino must pass"
+        );
+
+        // 2) FIFO (0 bytes, nlink == 1) with its own uid/dev/ino -> false (kills H10).
+        let fifo_path = dir.path().join("stage2_shards.tmp");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        let fm = fs::symlink_metadata(&fifo_path).unwrap();
+        assert!(fm.file_type().is_fifo());
+        assert_eq!(fm.nlink(), 1);
+        assert_eq!(fm.len(), 0);
+        assert!(
+            !stale_spill_entry_unchanged(&fm, fm.uid(), fm.dev(), fm.ino()),
+            "FIFO must be rejected by Pass 2 file-type check"
+        );
+
+        // 3) 1-byte regular file with matching uid/dev/ino -> false (kills len == 0 fault).
+        let nonempty_path = dir.path().join("stage2_subruns.tmp");
+        fs::write(&nonempty_path, b"x").unwrap();
+        let nm = fs::symlink_metadata(&nonempty_path).unwrap();
+        assert!(nm.file_type().is_file());
+        assert_eq!(nm.nlink(), 1);
+        assert_eq!(nm.len(), 1);
+        assert!(
+            !stale_spill_entry_unchanged(&nm, nm.uid(), nm.dev(), nm.ino()),
+            "1-byte regular file must be rejected by Pass 2 len == 0 check"
+        );
+
+        // 4) Hard-linked 0-byte regular file (nlink == 2) with matching uid/dev/ino -> false.
+        let hl_a = dir.path().join("stage3_counts_a.tmp");
+        let hl_b = dir.path().join("stage3_counts.tmp");
+        fs::write(&hl_a, b"").unwrap();
+        fs::hard_link(&hl_a, &hl_b).unwrap();
+        let hm = fs::symlink_metadata(&hl_b).unwrap();
+        assert!(hm.file_type().is_file());
+        assert_eq!(hm.nlink(), 2);
+        assert_eq!(hm.len(), 0);
+        assert!(
+            !stale_spill_entry_unchanged(&hm, hm.uid(), hm.dev(), hm.ino()),
+            "hard-linked 0-byte regular file must be rejected by Pass 2 nlink == 1 check"
+        );
+
+        // 5) Wrong dev -> false.
+        assert!(
+            !stale_spill_entry_unchanged(&em, em.uid(), em.dev().wrapping_add(1), em.ino()),
+            "mismatched dev must be rejected by Pass 2 dev check"
+        );
+
+        // 6) Wrong ino -> false.
+        assert!(
+            !stale_spill_entry_unchanged(&em, em.uid(), em.dev(), em.ino().wrapping_add(1)),
+            "mismatched ino must be rejected by Pass 2 ino check"
+        );
+
+        // 7) Wrong my_uid -> false.
+        assert!(
+            !stale_spill_entry_unchanged(&em, em.uid().wrapping_add(1), em.dev(), em.ino()),
+            "mismatched uid must be rejected by Pass 2 uid check"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stale_spill_cleanup_keeps_near_name_trailing_text_files() {
+        use std::os::unix::fs::MetadataExt;
+
+        // Synthetic / made-up files and mock procfs only; rejects any spill name
+        // with trailing text after a known name (e.g. stage1.tmp.old), both alone
+        // and among the other 5 empty known spill files.
+        for known in KNOWN_SPILL_FILE_NAMES {
+            assert!(is_known_spill_file_name(known), "missing exact {known}");
+            let trailing = format!("{known}.old");
+            assert!(
+                !is_known_spill_file_name(&trailing),
+                "trailing-text near-name must be rejected: {trailing}"
+            );
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let my_uid = fs::metadata("/proc/self").unwrap().uid();
+        let proc_root = dir.path().join("mock_proc");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        let spill_root = dir.path().join("spills");
+        fs::create_dir(&spill_root).unwrap();
+
+        let dead_pid = 999_888u32;
+        let control_name = format!("grm-kcount-{dead_pid}-0");
+        assert_eq!(parse_spill_dir_pid(&control_name), Some(dead_pid));
+        let control_dir = spill_root.join(&control_name);
+        fs::create_dir(&control_dir).unwrap();
+        for name in KNOWN_SPILL_FILE_NAMES {
+            fs::write(control_dir.join(name), b"").unwrap();
+        }
+
+        let mut kept_dirs: Vec<(PathBuf, Vec<String>)> = Vec::new();
+        let mut nonce = 1usize;
+        for known in KNOWN_SPILL_FILE_NAMES {
+            let trailing = format!("{known}.old");
+
+            // 1) Near-name file with trailing text alone in a dead spill dir.
+            let alone_name = format!("grm-kcount-{dead_pid}-{nonce}");
+            nonce += 1;
+            assert_eq!(parse_spill_dir_pid(&alone_name), Some(dead_pid));
+            let alone_dir = spill_root.join(&alone_name);
+            fs::create_dir(&alone_dir).unwrap();
+            fs::write(alone_dir.join(&trailing), b"").unwrap();
+            kept_dirs.push((alone_dir, vec![trailing.clone()]));
+
+            // 2) Near-name file with trailing text among the other 5 empty known spill files.
+            let mixed_name = format!("grm-kcount-{dead_pid}-{nonce}");
+            nonce += 1;
+            assert_eq!(parse_spill_dir_pid(&mixed_name), Some(dead_pid));
+            let mixed_dir = spill_root.join(&mixed_name);
+            fs::create_dir(&mixed_dir).unwrap();
+            let mut mixed_names = Vec::with_capacity(KNOWN_SPILL_FILE_NAMES.len());
+            for other in KNOWN_SPILL_FILE_NAMES.iter().filter(|&&n| n != known) {
+                fs::write(mixed_dir.join(other), b"").unwrap();
+                mixed_names.push((*other).to_string());
+            }
+            fs::write(mixed_dir.join(&trailing), b"").unwrap();
+            mixed_names.push(trailing);
+            kept_dirs.push((mixed_dir, mixed_names));
+        }
+
+        let empty_prot = HashSet::new();
+        assert_eq!(
+            cleanup_stale_spill_dirs_in_proc(&spill_root, my_uid, &proc_root, &empty_prot),
+            1,
+            "only the valid control stale spill dir should be removed"
+        );
+        assert!(!control_dir.exists(), "control stale dir should be removed");
+        for (kept_dir, names) in &kept_dirs {
+            assert!(
+                kept_dir.is_dir(),
+                "trailing-text near-name spill dir must stay: {}",
+                kept_dir.display()
+            );
+            for name in names {
+                assert!(
+                    kept_dir.join(name).is_file(),
+                    "file {name} in {} must stay",
+                    kept_dir.display()
+                );
             }
         }
     }
