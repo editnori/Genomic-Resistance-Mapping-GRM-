@@ -326,12 +326,15 @@ src/lib.rs dedup::tests::containment_refuses_symlinked_manifest_counted_routes_a
 src/lib.rs dedup::tests::digest_only_queries_never_certify_clean_but_exact_digests_still_exclude
 src/lib.rs dedup::tests::distance_hit_materializes_lower_bound_and_close_relative_band_label
 src/lib.rs dedup::tests::end_to_end_index_and_screen_enforces_all_layers_and_funnel_gates
-src/lib.rs dedup::tests::exact_kset_fnv_ref_match_uses_shorter_k31_sketch_prefix
-src/lib.rs dedup::tests::exact_kset_fnv_within_batch_uses_shorter_k31_sketch_prefix
+src/lib.rs dedup::tests::exact_kset_fnv_ref_match_agrees_on_shorter_k31_prefix_and_refuses_mismatches
+src/lib.rs dedup::tests::exact_kset_fnv_ref_match_refuses_empty_k31_sketch_with_nonzero_kmers
+src/lib.rs dedup::tests::exact_kset_fnv_within_batch_agrees_on_shorter_k31_prefix_and_refuses_mismatches
+src/lib.rs dedup::tests::exact_kset_fnv_within_batch_refuses_empty_k31_sketch_with_nonzero_kmers
 src/lib.rs dedup::tests::excluded_decisions_serialize_certified_clean_false_and_single_d1_total_hits
 src/lib.rs dedup::tests::load_index_rejects_tampered_records_and_uses_counted_and_sketches
 src/lib.rs dedup::tests::mash_distance_band_pins_default_edges_wilson_values_and_surviving_band_faults
 src/lib.rs dedup::tests::nearest_ref_picks_smallest_distance_across_layers_and_breaks_ties_by_id
+src/lib.rs dedup::tests::nearest_ref_tie_breaking_uses_compare_genome_ids_order
 src/lib.rs dedup::tests::normalization_edge_cases_kill_surviving_faults_n02_n03_n08_n09_n11_n14_n15
 src/lib.rs dedup::tests::path_containment_refuses_all_five_routes_and_symlink_escapes
 src/lib.rs dedup::tests::placeholder_forms_are_rejected_before_splitting_and_across_all_fields

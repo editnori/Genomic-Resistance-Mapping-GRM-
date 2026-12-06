@@ -3178,10 +3178,34 @@ fn push_top_k_key<'a>(top: &mut Vec<KeyCand<'a>>, cand: KeyCand<'a>, k: usize) {
     }
 }
 
-/// Compares two sorted bottom-k k31 sketches over their shared shorter prefix
-/// so a 1,000-entry `counted.json` sketch and a shorter FASTA sketch agree when
-/// they come from the same k-mer set.
-fn k31_sketches_agree(a: &[u64], b: &[u64]) -> bool {
+/// Compares two optional sorted bottom-k k31 sketches over only their shared
+/// shorter prefix (`a.len().min(b.len())`) so a 1,000-entry `counted.json`
+/// sketch and a shorter FASTA sketch agree when they come from the same k-mer
+/// set.
+///
+/// Returns `false` if either sketch is empty while its side counts more than
+/// `0` k-mers, or if only one of the two present sketches is empty, so an
+/// empty sketch never vacuously agrees over a zero-length prefix. Returns
+/// `true` when one or both sketches are absent (`None`) and no present sketch
+/// is empty with more than `0` k-mers, or when both sketches are empty with
+/// `0` (or absent) k-mers.
+fn k31_sketches_agree(
+    a: Option<&[u64]>,
+    a_kmers: Option<u64>,
+    b: Option<&[u64]>,
+    b_kmers: Option<u64>,
+) -> bool {
+    if (a.is_some_and(|s| s.is_empty()) && a_kmers.is_some_and(|n| n > 0))
+        || (b.is_some_and(|s| s.is_empty()) && b_kmers.is_some_and(|n| n > 0))
+    {
+        return false;
+    }
+    let (Some(a), Some(b)) = (a, b) else {
+        return true;
+    };
+    if a.is_empty() != b.is_empty() {
+        return false;
+    }
     let prefix_len = a.len().min(b.len());
     a[..prefix_len] == b[..prefix_len]
 }
@@ -3536,9 +3560,12 @@ impl RefTables {
                 {
                     continue;
                 }
-                if let (Some(qs), Some(rs)) = (&q.sketch_k31, &ref_rec.sketch_k31)
-                    && !k31_sketches_agree(qs, rs)
-                {
+                if !k31_sketches_agree(
+                    q.sketch_k31.as_deref(),
+                    q.n_kmers,
+                    ref_rec.sketch_k31.as_deref(),
+                    ref_rec.n_kmers,
+                ) {
                     continue;
                 }
                 if seen_kset.insert(ri) {
@@ -3901,7 +3928,7 @@ impl ScreenTallies {
         .min_by(|a, b| {
             a.mash_distance
                 .total_cmp(&b.mash_distance)
-                .then_with(|| a.ref_id.cmp(&b.ref_id))
+                .then_with(|| compare_genome_ids(&a.ref_id, &b.ref_id))
         });
         let nearest_ref_id = nearest.map(|h| h.ref_id.clone());
         let nearest_ref_distance = nearest.map(|h| h.mash_distance);
@@ -4844,9 +4871,12 @@ fn build_within_batch_components(
                 {
                     continue;
                 }
-                if let (Some(ska), Some(skb)) = (&qa.sketch_k31, &qb.sketch_k31)
-                    && !k31_sketches_agree(ska, skb)
-                {
+                if !k31_sketches_agree(
+                    qa.sketch_k31.as_deref(),
+                    qa.n_kmers,
+                    qb.sketch_k31.as_deref(),
+                    qb.n_kmers,
+                ) {
                     continue;
                 }
                 uf.union(pa, pb);
@@ -10012,7 +10042,7 @@ mod tests {
     }
 
     #[test]
-    fn exact_kset_fnv_ref_match_uses_shorter_k31_sketch_prefix() {
+    fn exact_kset_fnv_ref_match_agrees_on_shorter_k31_prefix_and_refuses_mismatches() {
         // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
         let dir = tempfile::tempdir().unwrap();
         let mut g = SynGen::new(2201);
@@ -10030,7 +10060,7 @@ mod tests {
         let q_fna = write_fasta(&q_fa_dir, &q_id_d1, &[&seq]);
         let _ref_fna = write_fasta(&ref_fa_dir, &ref_id_d2, &[&seq]);
 
-        // Build real counted.json k31 digest + 1,000-entry sketch via the real k31 counter.
+        // Build a synthetic counted.json k31 digest and 1,000-entry sketch via the FASTA fingerprint code (`kset::fingerprint_fasta`).
         let fp_counted = kset::fingerprint_fasta(&q_fna, 31, 21, species::SKETCH).unwrap();
         assert!(fp_counted.n_kmers > 1500);
         assert_eq!(
@@ -10240,68 +10270,257 @@ mod tests {
             Some("fnv64_k31")
         );
 
-        // Negative check: mutate 1 hash inside 0..500 while keeping fnv64_k31 and n_kmers equal.
-        let mut mutated_sketch = fp_counted.sketch_k31.clone().unwrap();
-        mutated_sketch[499] ^= 1;
+        // Negative checks in both directions across the first (0), middle (250),
+        // and last (499) shared prefix entries while keeping fnv64_k31 and n_kmers equal.
+        for mut_idx in [0usize, 250, 499] {
+            let mut mutated_sketch = fp_counted.sketch_k31.clone().unwrap();
+            mutated_sketch[mut_idx] ^= 1;
 
-        let counted_d1_neg_path = dir.path().join("counted_d1_neg.json");
-        make_counted_file(
-            &counted_d1_neg_path,
-            &ref_id_d1,
-            Some(mutated_sketch.clone()),
-        );
-        let idx_d1_neg_dir = dir.path().join("idx_d1_neg");
-        build_index(&IndexConfig {
-            metadata: vec![ref_meta_d1],
-            counted: vec![counted_d1_neg_path],
-            sketch_size: 500,
-            out_dir: idx_d1_neg_dir.clone(),
-            ..Default::default()
-        })
-        .unwrap();
-        let res_d1_neg = screen(&ScreenConfig {
-            references: vec![idx_d1_neg_dir],
-            query: q_meta_d1,
-            query_fasta_dir: Some(q_fa_dir),
-            sketch_size: 500,
-            out_dir: dir.path().join("out_d1_neg"),
-            ..Default::default()
-        })
-        .unwrap();
-        let dec_d1_neg = read_decisions(&res_d1_neg.decisions_path).unwrap();
-        assert_eq!(dec_d1_neg.len(), 1);
-        assert!(dec_d1_neg[0].ref_matches.exact_kset.is_empty());
-        assert_eq!(dec_d1_neg[0].disposition, Disposition::CertifiedClean);
-        assert!(dec_d1_neg[0].certified_clean);
+            // Direction 1 negative check: shorter query (500) vs mutated longer ref (1,000).
+            let counted_d1_neg_path = dir.path().join(format!("counted_d1_neg_{mut_idx}.json"));
+            make_counted_file(
+                &counted_d1_neg_path,
+                &ref_id_d1,
+                Some(mutated_sketch.clone()),
+            );
+            let idx_d1_neg_dir = dir.path().join(format!("idx_d1_neg_{mut_idx}"));
+            build_index(&IndexConfig {
+                metadata: vec![ref_meta_d1.clone()],
+                counted: vec![counted_d1_neg_path],
+                sketch_size: 500,
+                out_dir: idx_d1_neg_dir.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+            let res_d1_neg = screen(&ScreenConfig {
+                references: vec![idx_d1_neg_dir],
+                query: q_meta_d1.clone(),
+                query_fasta_dir: Some(q_fa_dir.clone()),
+                sketch_size: 500,
+                out_dir: dir.path().join(format!("out_d1_neg_{mut_idx}")),
+                ..Default::default()
+            })
+            .unwrap();
+            let dec_d1_neg = read_decisions(&res_d1_neg.decisions_path).unwrap();
+            assert_eq!(dec_d1_neg.len(), 1);
+            assert!(
+                dec_d1_neg[0].ref_matches.exact_kset.is_empty(),
+                "d1 mismatch at shared index {mut_idx} must not link"
+            );
+            assert_eq!(dec_d1_neg[0].disposition, Disposition::CertifiedClean);
+            assert!(dec_d1_neg[0].certified_clean);
 
-        // Direction 2 negative check as well: mutated counted.json query must not link.
-        let counted_q_d2_neg_path = dir.path().join("counted_q_d2_neg.json");
-        make_counted_file(&counted_q_d2_neg_path, &q_id_d2, Some(mutated_sketch));
-        let q_counted_neg_idx_dir = dir.path().join("q_counted_neg_idx");
-        build_index(&IndexConfig {
-            metadata: vec![q_meta_d2_seed],
-            counted: vec![counted_q_d2_neg_path],
-            sketch_size: 500,
-            out_dir: q_counted_neg_idx_dir.clone(),
-            ..Default::default()
-        })
-        .unwrap();
-        let res_d2_neg = screen(&ScreenConfig {
-            references: vec![idx_d2_dir],
-            query: q_counted_neg_idx_dir.join("records.jsonl"),
-            sketch_size: 500,
-            out_dir: dir.path().join("out_d2_neg"),
-            ..Default::default()
-        })
-        .unwrap();
-        let dec_d2_neg = read_decisions(&res_d2_neg.decisions_path).unwrap();
-        assert_eq!(dec_d2_neg.len(), 1);
-        assert!(dec_d2_neg[0].ref_matches.exact_kset.is_empty());
-        assert_ne!(dec_d2_neg[0].disposition, Disposition::ExcludedExactKset);
+            // Direction 2 negative check: mutated longer counted.json query (1,000) vs shorter ref (500).
+            let counted_q_d2_neg_path = dir.path().join(format!("counted_q_d2_neg_{mut_idx}.json"));
+            make_counted_file(&counted_q_d2_neg_path, &q_id_d2, Some(mutated_sketch));
+            let q_counted_neg_idx_dir = dir.path().join(format!("q_counted_neg_idx_{mut_idx}"));
+            build_index(&IndexConfig {
+                metadata: vec![q_meta_d2_seed.clone()],
+                counted: vec![counted_q_d2_neg_path],
+                sketch_size: 500,
+                out_dir: q_counted_neg_idx_dir.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+            let res_d2_neg = screen(&ScreenConfig {
+                references: vec![idx_d2_dir.clone()],
+                query: q_counted_neg_idx_dir.join("records.jsonl"),
+                sketch_size: 500,
+                out_dir: dir.path().join(format!("out_d2_neg_{mut_idx}")),
+                ..Default::default()
+            })
+            .unwrap();
+            let dec_d2_neg = read_decisions(&res_d2_neg.decisions_path).unwrap();
+            assert_eq!(dec_d2_neg.len(), 1);
+            assert!(
+                dec_d2_neg[0].ref_matches.exact_kset.is_empty(),
+                "d2 mismatch at shared index {mut_idx} must not link"
+            );
+            assert_ne!(dec_d2_neg[0].disposition, Disposition::ExcludedExactKset);
+        }
     }
 
     #[test]
-    fn exact_kset_fnv_within_batch_uses_shorter_k31_sketch_prefix() {
+    fn exact_kset_fnv_ref_match_refuses_empty_k31_sketch_with_nonzero_kmers() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(2204);
+        let seq = g.dna(20_000);
+
+        let fa_dir = dir.path().join("fa");
+        std::fs::create_dir_all(&fa_dir).unwrap();
+        let seed_fna = write_fasta(&fa_dir, "syn_empty_ref_seed", &[&seq]);
+        let fp = kset::fingerprint_fasta(&seed_fna, 31, 21, 500).unwrap();
+        assert!(fp.n_kmers > 1500);
+        let nonempty_sk = fp.sketch_k31.clone().unwrap();
+        assert_eq!(nonempty_sk.len(), 500);
+
+        let zero_fna = write_fasta(&fa_dir, "syn_empty_ref_zero", &[b"ACGTACGTAC"]);
+        let fp_zero = kset::fingerprint_fasta(&zero_fna, 31, 21, 500).unwrap();
+        assert_eq!(fp_zero.n_kmers, 0);
+        assert_eq!(fp_zero.sketch_k31.as_deref(), Some(&[][..]));
+
+        let run_ref_case = |tag: &str,
+                            ref_n_kmers: Option<u64>,
+                            ref_sketch: Option<&[u64]>,
+                            q_n_kmers: Option<u64>,
+                            q_sketch: Option<&[u64]>,
+                            fnv: &str,
+                            g: &mut SynGen|
+         -> QueryDecision {
+            let ref_id = g.genome_id(&format!("ref_{tag}"));
+            let q_id = g.genome_id(&format!("qry_{tag}"));
+
+            let mut ref_obj = serde_json::json!({
+                "genome_id": ref_id,
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "fnv64_k31": fnv,
+            });
+            if let Some(nk) = ref_n_kmers {
+                ref_obj["n_kmers"] = serde_json::json!(nk);
+            }
+            if let Some(sk) = ref_sketch {
+                ref_obj["sketch_k31"] = serde_json::json!(sk);
+            }
+            let ref_meta = dir.path().join(format!("ref_{tag}.jsonl"));
+            write_jsonl_rows(&ref_meta, &[ref_obj]);
+            let idx_dir = dir.path().join(format!("idx_{tag}"));
+            build_index(&IndexConfig {
+                metadata: vec![ref_meta],
+                sketch_size: 500,
+                out_dir: idx_dir.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+
+            let mut q_obj = serde_json::json!({
+                "genome_id": q_id,
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "fnv64_k31": fnv,
+            });
+            if let Some(nk) = q_n_kmers {
+                q_obj["n_kmers"] = serde_json::json!(nk);
+            }
+            if let Some(sk) = q_sketch {
+                q_obj["sketch_k31"] = serde_json::json!(sk);
+            }
+            let q_meta = dir.path().join(format!("q_{tag}.jsonl"));
+            write_jsonl_rows(&q_meta, &[q_obj]);
+            let res = screen(&ScreenConfig {
+                references: vec![idx_dir],
+                query: q_meta,
+                sketch_size: 500,
+                out_dir: dir.path().join(format!("out_{tag}")),
+                ..Default::default()
+            })
+            .unwrap();
+            let dec = read_decisions(&res.decisions_path).unwrap();
+            assert_eq!(dec.len(), 1);
+            dec.into_iter().next().unwrap()
+        };
+
+        let empty: &[u64] = &[];
+        // Direction 1: empty query sketch with n_kmers > 0 vs non-empty reference sketch -> refused.
+        let d_q_empty = run_ref_case(
+            "q_empty_nz",
+            Some(fp.n_kmers),
+            Some(&nonempty_sk),
+            Some(fp.n_kmers),
+            Some(empty),
+            &fp.fnv64_k31,
+            &mut g,
+        );
+        assert!(d_q_empty.ref_matches.exact_kset.is_empty());
+        assert_ne!(d_q_empty.disposition, Disposition::ExcludedExactKset);
+
+        // Direction 2: non-empty query sketch vs empty reference sketch with n_kmers > 0 -> refused.
+        let d_r_empty = run_ref_case(
+            "r_empty_nz",
+            Some(fp.n_kmers),
+            Some(empty),
+            Some(fp.n_kmers),
+            Some(&nonempty_sk),
+            &fp.fnv64_k31,
+            &mut g,
+        );
+        assert!(d_r_empty.ref_matches.exact_kset.is_empty());
+        assert_ne!(d_r_empty.disposition, Disposition::ExcludedExactKset);
+
+        // Both sides empty with n_kmers > 0 -> refused.
+        let d_both_empty = run_ref_case(
+            "both_empty_nz",
+            Some(fp.n_kmers),
+            Some(empty),
+            Some(fp.n_kmers),
+            Some(empty),
+            &fp.fnv64_k31,
+            &mut g,
+        );
+        assert!(d_both_empty.ref_matches.exact_kset.is_empty());
+        assert_ne!(d_both_empty.disposition, Disposition::ExcludedExactKset);
+
+        // Asymmetric empty vs non-empty even when the empty side omits n_kmers -> refused.
+        let d_q_empty_no_n = run_ref_case(
+            "q_empty_none",
+            Some(fp.n_kmers),
+            Some(&nonempty_sk),
+            None,
+            Some(empty),
+            &fp.fnv64_k31,
+            &mut g,
+        );
+        assert!(d_q_empty_no_n.ref_matches.exact_kset.is_empty());
+        let d_r_empty_no_n = run_ref_case(
+            "r_empty_none",
+            None,
+            Some(empty),
+            Some(fp.n_kmers),
+            Some(&nonempty_sk),
+            &fp.fnv64_k31,
+            &mut g,
+        );
+        assert!(d_r_empty_no_n.ref_matches.exact_kset.is_empty());
+
+        // Empty sketch with n_kmers > 0 against an absent sketch on the other side -> refused.
+        let d_q_empty_vs_none = run_ref_case(
+            "q_empty_vs_none",
+            Some(fp.n_kmers),
+            None,
+            Some(fp.n_kmers),
+            Some(empty),
+            &fp.fnv64_k31,
+            &mut g,
+        );
+        assert!(d_q_empty_vs_none.ref_matches.exact_kset.is_empty());
+        let d_r_empty_vs_none = run_ref_case(
+            "r_empty_vs_none",
+            Some(fp.n_kmers),
+            Some(empty),
+            Some(fp.n_kmers),
+            None,
+            &fp.fnv64_k31,
+            &mut g,
+        );
+        assert!(d_r_empty_vs_none.ref_matches.exact_kset.is_empty());
+
+        // Control: both sides empty with 0 k-mers still link via fnv64_k31.
+        let d_both_zero = run_ref_case(
+            "both_empty_zero",
+            Some(0),
+            Some(empty),
+            Some(0),
+            Some(empty),
+            &fp_zero.fnv64_k31,
+            &mut g,
+        );
+        assert_eq!(d_both_zero.ref_matches.exact_kset.len(), 1);
+        assert_eq!(d_both_zero.disposition, Disposition::ExcludedExactKset);
+    }
+
+    #[test]
+    fn exact_kset_fnv_within_batch_agrees_on_shorter_k31_prefix_and_refuses_mismatches() {
         // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
         let dir = tempfile::tempdir().unwrap();
         let mut g = SynGen::new(2202);
@@ -10321,7 +10540,7 @@ mod tests {
 
         let run_case = |case_tag: &str,
                         shorter_first: bool,
-                        mutate_prefix: bool,
+                        mutate_idx: Option<usize>,
                         g: &mut SynGen|
          -> ScreenResult {
             // Genome ids are sorted by compare_genome_ids inside screen(); pick
@@ -10344,8 +10563,8 @@ mod tests {
             let _ = write_fasta(&case_fa_dir, &fa_id, &[&seq]);
 
             let mut cnt_sketch = fp_counted.sketch_k31.clone().unwrap();
-            if mutate_prefix {
-                cnt_sketch[499] ^= 1;
+            if let Some(idx) = mutate_idx {
+                cnt_sketch[idx] ^= 1;
             }
             let counted_path = dir.path().join(format!("counted_{case_tag}.json"));
             let summary = CountSummary {
@@ -10424,7 +10643,7 @@ mod tests {
 
         // Positive checks in both orderings (500-entry sketch on qa, then on qb).
         for (tag, shorter_first) in [("pos_short_first", true), ("pos_short_second", false)] {
-            let res = run_case(tag, shorter_first, false, &mut g);
+            let res = run_case(tag, shorter_first, None, &mut g);
             assert_eq!(res.components.len(), 1, "{tag}: expected 1 component");
             assert_eq!(res.components[0].members.len(), 2, "{tag}: 2 members");
             assert_eq!(
@@ -10446,21 +10665,199 @@ mod tests {
             assert_eq!(dup_count, 1, "{tag}: expected 1 within-batch dup decision");
         }
 
-        // Negative checks in both orderings: 1 hash changed inside 0..500 refuses the link.
-        for (tag, shorter_first) in [("neg_short_first", true), ("neg_short_second", false)] {
-            let res = run_case(tag, shorter_first, true, &mut g);
-            assert!(
-                res.components.is_empty(),
-                "{tag}: mutated prefix must not link"
-            );
-            assert_eq!(res.summary.funnel.D4_within_batch_dup, 0);
-            let dec = read_decisions(&res.decisions_path).unwrap();
-            assert!(
-                dec.iter()
-                    .all(|d| d.disposition != Disposition::ExcludedWithinBatchDup),
-                "{tag}: no query should be marked within-batch dup"
-            );
+        // Negative checks in both orderings across the first (0), middle (250),
+        // and last (499) shared prefix entries.
+        for mut_idx in [0usize, 250, 499] {
+            for (tag, shorter_first) in [
+                (format!("neg_short_first_{mut_idx}"), true),
+                (format!("neg_short_second_{mut_idx}"), false),
+            ] {
+                let res = run_case(&tag, shorter_first, Some(mut_idx), &mut g);
+                assert!(
+                    res.components.is_empty(),
+                    "{tag}: mutated prefix at index {mut_idx} must not link"
+                );
+                assert_eq!(res.summary.funnel.D4_within_batch_dup, 0);
+                let dec = read_decisions(&res.decisions_path).unwrap();
+                assert!(
+                    dec.iter()
+                        .all(|d| d.disposition != Disposition::ExcludedWithinBatchDup),
+                    "{tag}: no query should be marked within-batch dup"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn exact_kset_fnv_within_batch_refuses_empty_k31_sketch_with_nonzero_kmers() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(2205);
+        let seq = g.dna(20_000);
+
+        let fa_dir = dir.path().join("fa");
+        std::fs::create_dir_all(&fa_dir).unwrap();
+        let seed_fna = write_fasta(&fa_dir, "syn_empty_wb_seed", &[&seq]);
+        let fp = kset::fingerprint_fasta(&seed_fna, 31, 21, 500).unwrap();
+        assert!(fp.n_kmers > 1500);
+        let nonempty_sk = fp.sketch_k31.clone().unwrap();
+        assert_eq!(nonempty_sk.len(), 500);
+
+        let zero_fna = write_fasta(&fa_dir, "syn_empty_wb_zero", &[b"ACGTACGTAC"]);
+        let fp_zero = kset::fingerprint_fasta(&zero_fna, 31, 21, 500).unwrap();
+        assert_eq!(fp_zero.n_kmers, 0);
+        assert_eq!(fp_zero.sketch_k31.as_deref(), Some(&[][..]));
+
+        let run_wb_case = |tag: &str,
+                           a_n_kmers: Option<u64>,
+                           a_sketch: Option<&[u64]>,
+                           b_n_kmers: Option<u64>,
+                           b_sketch: Option<&[u64]>,
+                           fnv: &str,
+                           g: &mut SynGen|
+         -> ScreenResult {
+            let id_a = g.genome_id(&format!("wb_a_{tag}"));
+            let id_b = g.genome_id(&format!("wb_b_{tag}"));
+            assert_eq!(compare_genome_ids(&id_a, &id_b), std::cmp::Ordering::Less);
+
+            let mut row_a = serde_json::json!({
+                "genome_id": id_a,
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "fnv64_k31": fnv,
+            });
+            if let Some(nk) = a_n_kmers {
+                row_a["n_kmers"] = serde_json::json!(nk);
+            }
+            if let Some(sk) = a_sketch {
+                row_a["sketch_k31"] = serde_json::json!(sk);
+            }
+
+            let mut row_b = serde_json::json!({
+                "genome_id": id_b,
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "fnv64_k31": fnv,
+            });
+            if let Some(nk) = b_n_kmers {
+                row_b["n_kmers"] = serde_json::json!(nk);
+            }
+            if let Some(sk) = b_sketch {
+                row_b["sketch_k31"] = serde_json::json!(sk);
+            }
+
+            let q_meta = dir.path().join(format!("wb_{tag}.jsonl"));
+            write_jsonl_rows(&q_meta, &[row_a, row_b]);
+            screen(&ScreenConfig {
+                references: vec![],
+                query: q_meta,
+                sketch_size: 500,
+                out_dir: dir.path().join(format!("out_wb_{tag}")),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+
+        let empty: &[u64] = &[];
+        // Direction 1: side A empty with n_kmers > 0 vs side B non-empty -> refused.
+        let r_a_empty = run_wb_case(
+            "a_empty_nz",
+            Some(fp.n_kmers),
+            Some(empty),
+            Some(fp.n_kmers),
+            Some(&nonempty_sk),
+            &fp.fnv64_k31,
+            &mut g,
+        );
+        assert!(r_a_empty.components.is_empty());
+        assert_eq!(r_a_empty.summary.funnel.D4_within_batch_dup, 0);
+
+        // Direction 2: side A non-empty vs side B empty with n_kmers > 0 -> refused.
+        let r_b_empty = run_wb_case(
+            "b_empty_nz",
+            Some(fp.n_kmers),
+            Some(&nonempty_sk),
+            Some(fp.n_kmers),
+            Some(empty),
+            &fp.fnv64_k31,
+            &mut g,
+        );
+        assert!(r_b_empty.components.is_empty());
+        assert_eq!(r_b_empty.summary.funnel.D4_within_batch_dup, 0);
+
+        // Both sides empty with n_kmers > 0 -> refused.
+        let r_both_empty = run_wb_case(
+            "both_empty_nz",
+            Some(fp.n_kmers),
+            Some(empty),
+            Some(fp.n_kmers),
+            Some(empty),
+            &fp.fnv64_k31,
+            &mut g,
+        );
+        assert!(r_both_empty.components.is_empty());
+        assert_eq!(r_both_empty.summary.funnel.D4_within_batch_dup, 0);
+
+        // Asymmetric empty vs non-empty even when the empty side omits n_kmers -> refused.
+        let r_a_empty_no_n = run_wb_case(
+            "a_empty_none",
+            None,
+            Some(empty),
+            Some(fp.n_kmers),
+            Some(&nonempty_sk),
+            &fp.fnv64_k31,
+            &mut g,
+        );
+        assert!(r_a_empty_no_n.components.is_empty());
+        let r_b_empty_no_n = run_wb_case(
+            "b_empty_none",
+            Some(fp.n_kmers),
+            Some(&nonempty_sk),
+            None,
+            Some(empty),
+            &fp.fnv64_k31,
+            &mut g,
+        );
+        assert!(r_b_empty_no_n.components.is_empty());
+
+        // Empty sketch with n_kmers > 0 against an absent sketch on the other side -> refused.
+        let r_a_empty_vs_none = run_wb_case(
+            "a_empty_vs_none",
+            Some(fp.n_kmers),
+            Some(empty),
+            Some(fp.n_kmers),
+            None,
+            &fp.fnv64_k31,
+            &mut g,
+        );
+        assert!(r_a_empty_vs_none.components.is_empty());
+        let r_b_empty_vs_none = run_wb_case(
+            "b_empty_vs_none",
+            Some(fp.n_kmers),
+            None,
+            Some(fp.n_kmers),
+            Some(empty),
+            &fp.fnv64_k31,
+            &mut g,
+        );
+        assert!(r_b_empty_vs_none.components.is_empty());
+
+        // Control: both sides empty with 0 k-mers still link via fnv64_k31.
+        let r_both_zero = run_wb_case(
+            "both_empty_zero",
+            Some(0),
+            Some(empty),
+            Some(0),
+            Some(empty),
+            &fp_zero.fnv64_k31,
+            &mut g,
+        );
+        assert_eq!(r_both_zero.components.len(), 1);
+        assert_eq!(
+            r_both_zero.components[0].edge_reasons,
+            vec!["exact_kset_fnv64".to_string()]
+        );
+        assert_eq!(r_both_zero.summary.funnel.D4_within_batch_dup, 1);
     }
 
     #[test]
@@ -10546,7 +10943,7 @@ mod tests {
         assert_eq!(dec[0].nearest_ref_id.as_deref(), Some(band_ref_id));
         assert_eq!(dec[0].nearest_ref_distance, Some(band_dist));
 
-        // Part 2: exact distance ties across layers break deterministically by smaller ref_id
+        // Part 2: exact distance ties across layers break deterministically by compare_genome_ids
         // in both directions, and all three layers participate in nearest selection.
         let make_hit = |ref_id: &str, mash_distance: f64, band: Option<&str>| RefDistanceHit {
             ref_id: ref_id.to_string(),
@@ -10643,6 +11040,124 @@ mod tests {
         assert_eq!(
             eval_nearest(three_layers_near_min),
             (Some("syn_ref_z".to_string()), Some(0.0001))
+        );
+    }
+
+    #[test]
+    fn nearest_ref_tie_breaking_uses_compare_genome_ids_order() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        // Build synthetic numeric-pair ids ending in 9 and 10 where compare_genome_ids
+        // orders ...9 before ...10 while ASCII byte order puts ...10 before ...9.
+        let id_9 = format!("{}.{}", 900_000_562u64, 9u64);
+        let id_10 = format!("{}.{}", 900_000_562u64, 10u64);
+        let id_lex = "000_syn_ref".to_string();
+        assert_eq!(compare_genome_ids(&id_9, &id_10), std::cmp::Ordering::Less);
+        assert_eq!(id_9.cmp(&id_10), std::cmp::Ordering::Greater);
+        assert_eq!(compare_genome_ids(&id_9, &id_lex), std::cmp::Ordering::Less);
+        assert_eq!(id_9.cmp(&id_lex), std::cmp::Ordering::Greater);
+
+        let make_hit = |ref_id: &str, mash_distance: f64, band: Option<&str>| RefDistanceHit {
+            ref_id: ref_id.to_string(),
+            source_label: "syn_ref".to_string(),
+            mash_distance,
+            distance_lo: mash_distance * 0.5,
+            distance_hi: mash_distance * 1.5,
+            cutoff_band: band.map(str::to_string),
+            ref_missing_accessions: false,
+        };
+        let eval_nearest = |layers: RefMatchLayers| -> (Option<String>, Option<f64>) {
+            let mut tallies = ScreenTallies::new(1);
+            let d = tallies.build_decision(
+                "syn_q_num_tie".to_string(),
+                Some("Escherichia coli".to_string()),
+                Some("escherichia_coli".to_string()),
+                None,
+                false,
+                Disposition::ExcludedUnresolvedOverlap,
+                vec!["near_dup_cutoff_error_band".to_string()],
+                false,
+                layers,
+                None,
+                ResolvedThresholds {
+                    near_dup_threshold: 0.0005,
+                    close_relative_threshold: 0.0020,
+                    source: "default".to_string(),
+                },
+            );
+            (d.nearest_ref_id, d.nearest_ref_distance)
+        };
+
+        // Tied numeric-pair ids across close_relative and cutoff_band in both orders.
+        assert_eq!(
+            eval_nearest(RefMatchLayers {
+                close_relative: vec![make_hit(&id_9, 0.0005, None)],
+                cutoff_band: vec![make_hit(&id_10, 0.0005, Some("near_dup_cutoff"))],
+                ..Default::default()
+            }),
+            (Some(id_9.clone()), Some(0.0005))
+        );
+        assert_eq!(
+            eval_nearest(RefMatchLayers {
+                close_relative: vec![make_hit(&id_10, 0.0005, None)],
+                cutoff_band: vec![make_hit(&id_9, 0.0005, Some("near_dup_cutoff"))],
+                ..Default::default()
+            }),
+            (Some(id_9.clone()), Some(0.0005))
+        );
+
+        // Tied numeric-pair ids across near_dup and cutoff_band in both orders.
+        assert_eq!(
+            eval_nearest(RefMatchLayers {
+                near_dup: vec![make_hit(&id_9, 0.0005, None)],
+                cutoff_band: vec![make_hit(&id_10, 0.0005, Some("near_dup_cutoff"))],
+                ..Default::default()
+            }),
+            (Some(id_9.clone()), Some(0.0005))
+        );
+        assert_eq!(
+            eval_nearest(RefMatchLayers {
+                near_dup: vec![make_hit(&id_10, 0.0005, None)],
+                cutoff_band: vec![make_hit(&id_9, 0.0005, Some("near_dup_cutoff"))],
+                ..Default::default()
+            }),
+            (Some(id_9.clone()), Some(0.0005))
+        );
+
+        // Tied numeric-pair ids across near_dup and close_relative in both orders.
+        assert_eq!(
+            eval_nearest(RefMatchLayers {
+                near_dup: vec![make_hit(&id_9, 0.0005, None)],
+                close_relative: vec![make_hit(&id_10, 0.0005, None)],
+                ..Default::default()
+            }),
+            (Some(id_9.clone()), Some(0.0005))
+        );
+        assert_eq!(
+            eval_nearest(RefMatchLayers {
+                near_dup: vec![make_hit(&id_10, 0.0005, None)],
+                close_relative: vec![make_hit(&id_9, 0.0005, None)],
+                ..Default::default()
+            }),
+            (Some(id_9.clone()), Some(0.0005))
+        );
+
+        // Numeric-pair id also sorts before non-numeric ids under compare_genome_ids even when
+        // ASCII byte order would place "000_syn_ref" first.
+        assert_eq!(
+            eval_nearest(RefMatchLayers {
+                close_relative: vec![make_hit(&id_lex, 0.0005, None)],
+                cutoff_band: vec![make_hit(&id_9, 0.0005, Some("near_dup_cutoff"))],
+                ..Default::default()
+            }),
+            (Some(id_9.clone()), Some(0.0005))
+        );
+        assert_eq!(
+            eval_nearest(RefMatchLayers {
+                close_relative: vec![make_hit(&id_9, 0.0005, None)],
+                cutoff_band: vec![make_hit(&id_lex, 0.0005, Some("near_dup_cutoff"))],
+                ..Default::default()
+            }),
+            (Some(id_9), Some(0.0005))
         );
     }
 }
