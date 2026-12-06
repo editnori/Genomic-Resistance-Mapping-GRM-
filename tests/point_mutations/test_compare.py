@@ -5093,7 +5093,7 @@ class CompareEndToEndTests(unittest.TestCase):
                 self.assertEqual(CMP.dump_report(rep_packed), CMP.dump_report(rep_dense))
 
     def test_export_refuses_post_fstat_short_read_and_extra_byte(self):
-        """Short reads or extra bytes appearing past fstat size are refused with matrix.bin size mismatch."""
+        """Short reads or extra bytes appearing past fstat size are refused cleanly in bounded child runs."""
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             fx = build_synthetic_dataset(td_path)
@@ -5112,88 +5112,146 @@ class CompareEndToEndTests(unittest.TestCase):
             meta_empty["rows"] = 0
             meta_empty["matrix_sha256"] = hashlib.sha256(b"").hexdigest()
 
-            real_fstat = os.fstat
+            child_script = (
+                "import importlib.util, io, os, sys\n"
+                "from pathlib import Path\n"
+                "from unittest import mock\n"
+                "compare_path, export_dir_str, out_path_str, mutation_mode = sys.argv[1:5]\n"
+                "exp_dir = Path(export_dir_str)\n"
+                "out_path = Path(out_path_str)\n"
+                "mpath = exp_dir / 'matrix.bin'\n"
+                "initial_bytes = mpath.read_bytes()\n"
+                "spec = importlib.util.spec_from_file_location('cmp_post_fstat_probe', compare_path)\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "sys.modules['cmp_post_fstat_probe'] = mod\n"
+                "spec.loader.exec_module(mod)\n"
+                "real_fstat = os.fstat\n"
+                "def _apply_mutation(target: Path) -> None:\n"
+                "    if mutation_mode == 'truncate_one':\n"
+                "        os.truncate(target, len(initial_bytes) - 1)\n"
+                "    elif mutation_mode == 'append_one':\n"
+                "        with target.open('ab') as af:\n"
+                "            af.write(bytes([1]))\n"
+                "    else:\n"
+                "        raise AssertionError(f'unknown mutation_mode: {mutation_mode!r}')\n"
+                "orig_st = os.stat(mpath)\n"
+                "mutated = [False]\n"
+                "def _fstat_then_mutate(fd: int):\n"
+                "    st = real_fstat(fd)\n"
+                "    if not mutated[0] and st.st_dev == orig_st.st_dev and st.st_ino == orig_st.st_ino:\n"
+                "        mutated[0] = True\n"
+                "        _apply_mutation(mpath)\n"
+                "    return st\n"
+                "with mock.patch.object(mod.os, 'fstat', side_effect=_fstat_then_mutate):\n"
+                "    try:\n"
+                "        with mod.ExportDataset(exp_dir):\n"
+                "            pass\n"
+                "    except mod.Refuse as exc:\n"
+                "        if 'matrix.bin size mismatch' not in str(exc):\n"
+                "            raise AssertionError(f'unexpected Refuse message: {exc!r}') from exc\n"
+                "    else:\n"
+                "        raise AssertionError('ExportDataset unexpectedly accepted post-fstat mutation')\n"
+                "if not mutated[0]:\n"
+                "    raise AssertionError('fstat mutation hook did not fire during ExportDataset')\n"
+                "mpath.write_bytes(initial_bytes)\n"
+                "orig_st_cli = os.stat(mpath)\n"
+                "mutated_cli = [False]\n"
+                "def _fstat_then_mutate_cli(fd: int):\n"
+                "    st = real_fstat(fd)\n"
+                "    if not mutated_cli[0] and st.st_dev == orig_st_cli.st_dev and st.st_ino == orig_st_cli.st_ino:\n"
+                "        mutated_cli[0] = True\n"
+                "        _apply_mutation(mpath)\n"
+                "    return st\n"
+                "err_buf = io.StringIO()\n"
+                "with mock.patch.object(mod.os, 'fstat', side_effect=_fstat_then_mutate_cli):\n"
+                "    with mock.patch.object(sys, 'stderr', err_buf), mock.patch.object(sys, 'stdout', io.StringIO()):\n"
+                "        rc = mod.main([\n"
+                "            'run', '--export', str(exp_dir), '--scheme', 'lineage', '--seed', '42', '--out', str(out_path),\n"
+                "        ])\n"
+                "if not mutated_cli[0]:\n"
+                "    raise AssertionError('fstat mutation hook did not fire during main')\n"
+                "if rc != 1:\n"
+                "    raise AssertionError(f'expected rc=1, got {rc}; stderr={err_buf.getvalue()!r}')\n"
+                "err_text = err_buf.getvalue()\n"
+                "if 'matrix.bin size mismatch' not in err_text:\n"
+                "    raise AssertionError(f'missing size mismatch message in stderr: {err_text!r}')\n"
+                "if 'Traceback' in err_text:\n"
+                "    raise AssertionError(f'traceback leaked in stderr: {err_text!r}')\n"
+                "if out_path.exists():\n"
+                "    raise AssertionError('refused run unexpectedly wrote output file')\n"
+            )
 
-            def _run_case(tag: str, meta_doc: dict, initial_bytes: bytes, mutator) -> None:
+            def _run_case(
+                case_name: str,
+                tag: str,
+                meta_doc: dict,
+                initial_bytes: bytes,
+                mutation_mode: str,
+            ) -> None:
                 exp_dir = td_path / f"exp_post_fstat_{tag}"
                 exp_dir.mkdir(parents=True, exist_ok=True)
                 (exp_dir / "dataset.json").write_text(json.dumps(meta_doc), encoding="utf-8")
-                mpath = exp_dir / "matrix.bin"
-                mpath.write_bytes(initial_bytes)
-                orig_st = os.stat(mpath)
-                mutated = [False]
-
-                def _fstat_then_mutate(fd: int):
-                    st = real_fstat(fd)
-                    if not mutated[0] and st.st_dev == orig_st.st_dev and st.st_ino == orig_st.st_ino:
-                        mutated[0] = True
-                        mutator(mpath)
-                    return st
-
-                with mock.patch.object(CMP.os, "fstat", side_effect=_fstat_then_mutate):
-                    with self.assertRaisesRegex(CMP.Refuse, "matrix.bin size mismatch"):
-                        CMP.ExportDataset(exp_dir)
-                self.assertTrue(mutated[0])
-
-                # Reset matrix.bin and verify through main() CLI entry point as well.
-                mpath.write_bytes(initial_bytes)
-                orig_st_cli = os.stat(mpath)
-                mutated_cli = [False]
-
-                def _fstat_then_mutate_cli(fd: int):
-                    st = real_fstat(fd)
-                    if not mutated_cli[0] and st.st_dev == orig_st_cli.st_dev and st.st_ino == orig_st_cli.st_ino:
-                        mutated_cli[0] = True
-                        mutator(mpath)
-                    return st
-
+                (exp_dir / "matrix.bin").write_bytes(initial_bytes)
                 out_path = td_path / f"out_post_fstat_{tag}.json"
-                err_buf = io.StringIO()
-                with mock.patch.object(CMP.os, "fstat", side_effect=_fstat_then_mutate_cli):
-                    with mock.patch.object(sys, "stderr", err_buf), mock.patch.object(sys, "stdout", io.StringIO()):
-                        rc = CMP.main([
-                            "run",
-                            "--export",
+                try:
+                    done = subprocess.run(
+                        [
+                            sys.executable,
+                            "-I",
+                            "-B",
+                            "-W",
+                            "error",
+                            "-c",
+                            child_script,
+                            str(SCRIPTS_DIR / "compare.py"),
                             str(exp_dir),
-                            "--scheme",
-                            "lineage",
-                            "--seed",
-                            "42",
-                            "--out",
                             str(out_path),
-                        ])
-                self.assertTrue(mutated_cli[0])
-                self.assertEqual(rc, 1)
-                self.assertIn("matrix.bin size mismatch", err_buf.getvalue())
-                self.assertNotIn("Traceback", err_buf.getvalue())
-                self.assertFalse(out_path.exists())
-
-            def _append_one_byte(p: Path) -> None:
-                with p.open("ab") as af:
-                    af.write(b"\x01")
+                            mutation_mode,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=15,
+                    )
+                except subprocess.TimeoutExpired:
+                    self.fail(f"{case_name} timed out after 15 s")
+                self.assertEqual(
+                    done.returncode,
+                    0,
+                    msg=(
+                        f"{case_name}: rc={done.returncode}, "
+                        f"stdout={done.stdout!r}, stderr={done.stderr!r}"
+                    ),
+                )
+                self.assertEqual(done.stdout, "", msg=f"{case_name}: unexpected stdout={done.stdout!r}")
+                self.assertEqual(done.stderr, "", msg=f"{case_name}: unexpected stderr={done.stderr!r}")
+                self.assertFalse(out_path.exists(), msg=f"{case_name}: refused run wrote output file")
 
             with self.subTest(case="short_read_trailing_zero"):
                 _run_case(
+                    "short_read_trailing_zero",
                     "short_read",
                     meta_zero_tail,
                     mat_zero_tail,
-                    lambda p: os.truncate(p, len(mat_zero_tail) - 1),
+                    "truncate_one",
                 )
 
             with self.subTest(case="extra_byte_nonempty"):
                 _run_case(
+                    "extra_byte_nonempty",
                     "extra_nonempty",
                     meta_zero_tail,
                     mat_zero_tail,
-                    _append_one_byte,
+                    "append_one",
                 )
 
             with self.subTest(case="extra_byte_zero_rows"):
                 _run_case(
+                    "extra_byte_zero_rows",
                     "extra_zero_rows",
                     meta_empty,
                     b"",
-                    _append_one_byte,
+                    "append_one",
                 )
 
 
