@@ -5179,6 +5179,7 @@ class CompareEndToEndTests(unittest.TestCase):
                 "    raise AssertionError(f'traceback leaked in stderr: {err_text!r}')\n"
                 "if out_path.exists():\n"
                 "    raise AssertionError('refused run unexpectedly wrote output file')\n"
+                "print('post_fstat_child_ok', flush=True)\n"
             )
 
             def _run_case(
@@ -5223,7 +5224,11 @@ class CompareEndToEndTests(unittest.TestCase):
                         f"stdout={done.stdout!r}, stderr={done.stderr!r}"
                     ),
                 )
-                self.assertEqual(done.stdout, "", msg=f"{case_name}: unexpected stdout={done.stdout!r}")
+                self.assertEqual(
+                    done.stdout,
+                    "post_fstat_child_ok\n",
+                    msg=f"{case_name}: unexpected stdout={done.stdout!r}, stderr={done.stderr!r}",
+                )
                 self.assertEqual(done.stderr, "", msg=f"{case_name}: unexpected stderr={done.stderr!r}")
                 self.assertFalse(out_path.exists(), msg=f"{case_name}: refused run wrote output file")
 
