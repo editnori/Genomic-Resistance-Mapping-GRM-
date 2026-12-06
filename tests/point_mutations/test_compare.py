@@ -18,6 +18,7 @@ import hashlib
 import io
 import json
 import math
+import os
 import struct
 import subprocess
 import sys
@@ -805,7 +806,12 @@ class CompareEndToEndTests(unittest.TestCase):
             def _write_json(name: str, obj) -> Path:
                 return _write_bytes(name, json.dumps(obj).encode("utf-8"))
 
-            def _run_expect_refused(case_name: str, extra_args: list[str], *, out_path: Path | None = None) -> None:
+            def _run_expect_refused(
+                case_name: str,
+                extra_args: list[str],
+                *,
+                out_path: Path | None = None,
+            ) -> subprocess.CompletedProcess[str]:
                 target_out = out_path if out_path is not None else (td_path / f"refused_{case_name}.json")
                 done = subprocess.run(
                     [sys.executable, "-I", "-B", "-W", "error", str(script), "run", *extra_args, "--out", str(target_out)],
@@ -828,6 +834,7 @@ class CompareEndToEndTests(unittest.TestCase):
                 )
                 if out_path is None:
                     self.assertFalse(target_out.exists(), f"{case_name}: refused run wrote output file")
+                return done
 
             # Build 40+ broken input file cases across export, matrix, fold-file, variants, foundation, and out.
             broken_cases: list[tuple[str, list[str], Path | None]] = []
@@ -1133,10 +1140,17 @@ class CompareEndToEndTests(unittest.TestCase):
                 out_dir,
             ))
 
+            expected_stderr_messages = {
+                "export_words_extra": "export words count does not match samples",
+                "export_matrix_short_matching_sha": "matrix.bin size mismatch",
+                "export_matrix_bit_flip": "matrix.bin sha256 mismatch",
+            }
             self.assertEqual(len(broken_cases), 112)
             for case_name, extra_args, out_override in broken_cases:
                 with self.subTest(broken_case=case_name):
-                    _run_expect_refused(case_name, extra_args, out_path=out_override)
+                    done = _run_expect_refused(case_name, extra_args, out_path=out_override)
+                    if case_name in expected_stderr_messages:
+                        self.assertIn(expected_stderr_messages[case_name], done.stderr)
 
             # Direct Python API loaders must also convert decode/parse/schema errors into Refuse or FeatureError at load time.
             clean_export = CMP.ExportDataset(fx["export_dir"])
@@ -4106,8 +4120,8 @@ class CompareEndToEndTests(unittest.TestCase):
             self.assertIsNone(FT._ACTIVE_EXPORT_SAMPLES.get())
 
     def test_packed_screen_matches_dense_with_ties_repeated_patterns_and_padding_bits(self):
-        """Packed bit-word screening matches dense screening bit-for-bit across ties, duplicates, chunks, and padding."""
-        for n_samples, extra_rows, seed in ((67, 80, 101), (131, 4120, 202)):
+        """Packed bit-word screening matches dense screening bit-for-bit across ties, duplicates, chunks, last bytes, and padding."""
+        for n_samples, extra_rows, seed in ((67, 80, 101), (128, 120, 155), (131, 4120, 202)):
             with self.subTest(n_samples=n_samples, extra_rows=extra_rows):
                 with tempfile.TemporaryDirectory() as td:
                     td_path = Path(td)
@@ -4115,7 +4129,13 @@ class CompareEndToEndTests(unittest.TestCase):
                     n_outer = 3
                     n_inner = 3
                     words = (n_samples + 63) // 64
-                    self.assertGreater(words * 64, n_samples)
+                    rem_bits = n_samples % 64
+                    if n_samples == 128:
+                        self.assertEqual(words * 64, n_samples)
+                        self.assertEqual(rem_bits, 0)
+                    else:
+                        self.assertGreater(words * 64, n_samples)
+                        self.assertGreater(rem_bits, 0)
 
                     samples = synthetic_sample_ids(n_samples, seed=seed)
                     n_lineages = 9
@@ -4146,7 +4166,7 @@ class CompareEndToEndTests(unittest.TestCase):
                     }
                     plan_body["sha256"] = CMP.canonical_plan_sha256(plan_body)
 
-                    # Construct columns targeting fold 0 training/eval boundaries, exact ties, and repeated patterns.
+                    # Construct columns targeting fold 0 training/eval boundaries, exact ties, last bytes, and repeated patterns.
                     floor = 3
                     tr_zero = np.flatnonzero(outer != 0)
                     ev_zero = np.flatnonzero(outer == 0)
@@ -4184,16 +4204,31 @@ class CompareEndToEndTests(unittest.TestCase):
                     dup_train_eval_diff = dup_train_base.copy()
                     dup_train_eval_diff[ev_zero] = 1 - dup_train_eval_diff[ev_zero]
 
-                    # Duplicate across all 0..n-1 samples that will differ ONLY in padding bits.
+                    # Duplicate across all 0..n-1 samples that will differ ONLY in padding bits when rem_bits > 0.
                     dup_pad_base = tie_patterns[1].copy()
                     dup_pad_clone = dup_pad_base.copy()
 
                     # Interleave ties, boundaries, duplicates, and random columns across chunk boundaries.
                     cols.extend([col_below_lo, col_at_lo, col_at_hi, col_above_hi])
                     cols.append(dup_train_base)
+                    dup_pad_base_row = len(cols)
                     cols.append(dup_pad_base)
                     for idx_t in range(4):
                         cols.append(tie_patterns[idx_t])
+
+                    row_last_byte_idx: int | None = None
+                    if n_samples == 128:
+                        tr_w0_last = tr_zero[(tr_zero >= 56) & (tr_zero < 64)]
+                        tr_w1_last = tr_zero[(tr_zero >= 120) & (tr_zero < 128)]
+                        self.assertGreaterEqual(tr_w0_last.shape[0], floor)
+                        self.assertGreaterEqual(tr_w1_last.shape[0], floor)
+                        col_w0_last = np.zeros(n_samples, dtype=np.uint8)
+                        col_w0_last[tr_w0_last] = 1
+                        cols.append(col_w0_last)
+                        col_w1_last = np.zeros(n_samples, dtype=np.uint8)
+                        col_w1_last[tr_w1_last] = 1
+                        row_last_byte_idx = len(cols)
+                        cols.append(col_w1_last)
 
                     bg_first = (rng.random((n_samples, extra_rows // 2)) < 0.45).astype(np.uint8)
                     for j in range(bg_first.shape[1]):
@@ -4201,6 +4236,7 @@ class CompareEndToEndTests(unittest.TestCase):
 
                     # Place second half of ties and later duplicates after background rows (across chunks).
                     cols.append(dup_train_eval_diff)
+                    dup_pad_clone_row = len(cols)
                     cols.append(dup_pad_clone)
                     cols.append(col_at_lo.copy())
                     for idx_t in range(4, 8):
@@ -4210,10 +4246,17 @@ class CompareEndToEndTests(unittest.TestCase):
                     for j in range(bg_second.shape[1]):
                         cols.append(bg_second[:, j])
 
+                    # Place a uniquely top-scoring candidate at the highest row index so it must be kept in top-k.
+                    col_last_best = np.zeros(n_samples, dtype=np.uint8)
+                    col_last_best[tr_pos] = 1
+                    last_best_row = len(cols)
+                    cols.append(col_last_best)
+
                     X_bin = np.column_stack(cols).astype(np.uint8)
                     m_rows = int(X_bin.shape[1])
+                    self.assertEqual(last_best_row, m_rows - 1)
 
-                    # Pack rows into uint64 words and explicitly plant non-zero padding bits >= n_samples.
+                    # Pack rows into uint64 words and explicitly plant non-zero padding bits >= n_samples when present.
                     packed_u8 = np.packbits(X_bin.T, axis=1, bitorder="little")
                     pad_bytes = words * 8 - packed_u8.shape[1]
                     if pad_bytes > 0:
@@ -4221,22 +4264,26 @@ class CompareEndToEndTests(unittest.TestCase):
                             [packed_u8, np.zeros((m_rows, pad_bytes), dtype=np.uint8)],
                             axis=1,
                         )
+                    packed_u8 = np.ascontiguousarray(packed_u8, dtype=np.uint8)
                     packed_u64 = np.ascontiguousarray(packed_u8.view("<u8"), dtype="<u8")
-                    rem_bits = n_samples % 64
-                    pad_mask = np.uint64(~((1 << rem_bits) - 1) & 0xFFFFFFFFFFFFFFFF)
-                    self.assertNotEqual(int(pad_mask), 0)
-                    # Plant all-ones padding on floor-boundary rows and alternating patterns across all rows.
-                    packed_u64[0:4, -1] |= pad_mask
-                    for r_i in range(4, m_rows):
-                        if r_i % 2 == 0:
-                            packed_u64[r_i, -1] |= pad_mask
-                        else:
-                            low_pad_bit = np.uint64(1) << np.uint64(rem_bits)
-                            packed_u64[r_i, -1] |= low_pad_bit
-                    # Ensure dup_pad_base (row 5) and dup_pad_clone (row 10 + bg_first + 1) have different padding bits.
-                    dup_pad_clone_row = 10 + bg_first.shape[1] + 1
-                    packed_u64[5, -1] = (packed_u64[5, -1] & ~pad_mask) | (np.uint64(1) << np.uint64(rem_bits))
-                    packed_u64[dup_pad_clone_row, -1] = (packed_u64[dup_pad_clone_row, -1] & ~pad_mask) | pad_mask
+                    if rem_bits > 0:
+                        pad_mask = np.uint64(~((1 << rem_bits) - 1) & 0xFFFFFFFFFFFFFFFF)
+                        self.assertNotEqual(int(pad_mask), 0)
+                        # Plant all-ones padding on floor-boundary rows and alternating patterns across all rows.
+                        packed_u64[0:4, -1] |= pad_mask
+                        for r_i in range(4, m_rows):
+                            if r_i % 2 == 0:
+                                packed_u64[r_i, -1] |= pad_mask
+                            else:
+                                low_pad_bit = np.uint64(1) << np.uint64(rem_bits)
+                                packed_u64[r_i, -1] |= low_pad_bit
+                        # Ensure dup_pad_base and dup_pad_clone have different padding bits.
+                        packed_u64[dup_pad_base_row, -1] = (
+                            packed_u64[dup_pad_base_row, -1] & ~pad_mask
+                        ) | (np.uint64(1) << np.uint64(rem_bits))
+                        packed_u64[dup_pad_clone_row, -1] = (
+                            packed_u64[dup_pad_clone_row, -1] & ~pad_mask
+                        ) | pad_mask
 
                     export_dir = td_path / f"exp_{n_samples}"
                     export_dir.mkdir(parents=True, exist_ok=True)
@@ -4275,6 +4322,9 @@ class CompareEndToEndTests(unittest.TestCase):
                         side_effect=AssertionError("kmer_dense must not be accessed"),
                     ):
                         with CMP.ExportDataset(export_dir) as no_dense_exp:
+                            self.assertFalse(no_dense_exp.kmer_packed.flags.writeable)
+                            with self.assertRaises(ValueError):
+                                no_dense_exp.kmer_packed[0, 0] = 1
                             arm_no_dense = CMP.make_kmer31_arm(no_dense_exp, floor=floor, max_features=6)
                             rep_packed, _ = CMP.compare_representations(
                                 no_dense_exp,
@@ -4305,6 +4355,10 @@ class CompareEndToEndTests(unittest.TestCase):
                                     max_feat,
                                 )
                                 np.testing.assert_array_equal(packed_cols, dense_cols)
+                                if fo["fold"] == 0:
+                                    self.assertIn(last_best_row, packed_cols.tolist())
+                                    if row_last_byte_idx is not None and max_feat == 200:
+                                        self.assertIn(row_last_byte_idx, packed_cols.tolist())
 
                                 # Also verify small chunk boundaries splitting ties and repeated patterns.
                                 with mock.patch.object(CMP, "_SCREEN_ROW_CHUNK", 17):
@@ -4391,6 +4445,7 @@ class CompareEndToEndTests(unittest.TestCase):
                         with CMP.ExportDataset(empty_dir) as empty_exp:
                             self.assertEqual(empty_exp.n_rows, 0)
                             self.assertEqual(empty_exp.kmer_packed.shape, (0, words))
+                            self.assertFalse(empty_exp.kmer_packed.flags.writeable)
                             self.assertEqual(empty_exp.kmer_dense.shape, (n_samples, 0))
                             empty_cols = CMP._chi_square_screen_packed(
                                 empty_exp.kmer_packed,
@@ -4467,6 +4522,7 @@ class CompareEndToEndTests(unittest.TestCase):
                 "mod.ExportDataset.kmer_dense = property(_deny_dense)\n"
                 "with mod.ExportDataset(export_dir) as exp:\n"
                 "    assert isinstance(exp.kmer_packed, np.memmap)\n"
+                "    assert not exp.kmer_packed.flags.writeable\n"
                 "    assert exp.kmer_packed.shape == (120000, 16)\n"
                 "    arm = mod.make_kmer31_arm(exp, floor=5, max_features=64)\n"
                 "    tr_idx = np.arange(768, dtype=np.int64)\n"
@@ -4474,16 +4530,15 @@ class CompareEndToEndTests(unittest.TestCase):
                 "    X_tr, X_ev, enc = arm.fit_transform_pair(tr_idx, ev_idx, exp.y[tr_idx])\n"
                 "peak_kib = None\n"
                 "status_path = '/proc/self/status'\n"
-                "if os.path.isfile(status_path):\n"
-                "    with open(status_path, encoding='utf-8') as sf:\n"
-                "        for line in sf:\n"
-                "            if line.startswith('VmHWM:'):\n"
-                "                peak_kib = int(line.split()[1])\n"
-                "                break\n"
+                "if not os.path.isfile(status_path):\n"
+                "    raise RuntimeError('Linux /proc/self/status is unavailable for VmHWM measurement')\n"
+                "with open(status_path, encoding='utf-8') as sf:\n"
+                "    for line in sf:\n"
+                "        if line.startswith('VmHWM:'):\n"
+                "            peak_kib = int(line.split()[1])\n"
+                "            break\n"
                 "if peak_kib is None:\n"
-                "    import resource\n"
-                "    raw_rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)\n"
-                "    peak_kib = raw_rss // 1024 if sys.platform == 'darwin' else raw_rss\n"
+                "    raise RuntimeError('VmHWM entry missing from /proc/self/status')\n"
                 "print(json.dumps({\n"
                 "    'peak_rss_kib': peak_kib,\n"
                 "    'tr_shape': list(X_tr.shape),\n"
@@ -4510,6 +4565,382 @@ class CompareEndToEndTests(unittest.TestCase):
                 cap_kib,
                 f"peak RSS {peak_kib / 1024.0:.2f} MiB exceeded {cap_kib / 1024.0:.0f} MiB cap",
             )
+
+    def test_main_refuses_in_place_matrix_write_after_load_without_writing_report(self):
+        """In-place modification of matrix.bin after load is caught before report output with exit 1."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            orig_meta = (fx["export_dir"] / "dataset.json").read_bytes()
+            orig_mat = (fx["export_dir"] / "matrix.bin").read_bytes()
+            self.assertGreater(len(orig_mat), 256)
+
+            for case_label, byte_offset, stream_limit in (
+                ("first_byte", 0, None),
+                ("past_first_block", 200, 64),
+            ):
+                with self.subTest(case=case_label):
+                    exp_dir = td_path / f"inplace_{case_label}"
+                    exp_dir.mkdir(parents=True, exist_ok=True)
+                    (exp_dir / "dataset.json").write_bytes(orig_meta)
+                    mpath = exp_dir / "matrix.bin"
+                    mpath.write_bytes(orig_mat)
+                    out_path = td_path / f"out_inplace_{case_label}.json"
+
+                    real_compare = CMP.compare_representations
+                    mutated_flag = [False]
+
+                    def _compare_then_flip_in_place(*args, **kwargs):
+                        res = real_compare(*args, **kwargs)
+                        with open(mpath, "r+b") as fh:
+                            fh.seek(byte_offset)
+                            cur = fh.read(1)
+                            fh.seek(byte_offset)
+                            fh.write(bytes([cur[0] ^ 0x01]))
+                            fh.flush()
+                        mutated_flag[0] = True
+                        return res
+
+                    err_buf = io.StringIO()
+                    out_buf = io.StringIO()
+                    stream_ctx = (
+                        mock.patch.object(CMP, "_MATRIX_STREAM_BYTES", stream_limit)
+                        if stream_limit is not None
+                        else mock.patch.object(CMP, "_MATRIX_STREAM_BYTES", CMP._MATRIX_STREAM_BYTES)
+                    )
+                    with stream_ctx:
+                        with mock.patch.object(CMP, "compare_representations", side_effect=_compare_then_flip_in_place):
+                            with mock.patch.object(sys, "stderr", err_buf), mock.patch.object(sys, "stdout", out_buf):
+                                rc = CMP.main([
+                                    "run",
+                                    "--export",
+                                    str(exp_dir),
+                                    "--scheme",
+                                    "lineage",
+                                    "--seed",
+                                    "42",
+                                    "--out",
+                                    str(out_path),
+                                ])
+
+                    self.assertTrue(mutated_flag[0])
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(out_buf.getvalue(), "")
+                    err_text = err_buf.getvalue()
+                    self.assertTrue(err_text.startswith("compare.py: refused: "), err_text)
+                    self.assertIn("matrix.bin sha256 mismatch", err_text)
+                    self.assertNotIn("Traceback", err_text)
+                    self.assertEqual(len(err_text.strip().splitlines()), 1)
+                    self.assertFalse(out_path.exists())
+
+    def test_main_survives_atomic_rename_over_matrix_during_load_and_after_load(self):
+        """Atomic rename over matrix.bin after fstat or after load keeps the mapped inode intact."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            orig_meta = (fx["export_dir"] / "dataset.json").read_bytes()
+            orig_mat = (fx["export_dir"] / "matrix.bin").read_bytes()
+            corrupt_mat = bytes(b ^ 0xFF for b in orig_mat)
+            self.assertNotEqual(orig_mat, corrupt_mat)
+
+            base_out = td_path / "baseline_report.json"
+            with mock.patch.object(sys, "stdout", io.StringIO()), mock.patch.object(sys, "stderr", io.StringIO()):
+                rc_base = CMP.main([
+                    "run",
+                    "--export",
+                    str(fx["export_dir"]),
+                    "--scheme",
+                    "lineage",
+                    "--seed",
+                    "42",
+                    "--out",
+                    str(base_out),
+                ])
+            self.assertEqual(rc_base, 0)
+            baseline_bytes = base_out.read_bytes()
+
+            # Case A: atomic rename over matrix.bin after load (during fit, before post-fit re-hash).
+            exp_after = td_path / "exp_rename_after"
+            exp_after.mkdir(parents=True, exist_ok=True)
+            (exp_after / "dataset.json").write_bytes(orig_meta)
+            mpath_after = exp_after / "matrix.bin"
+            mpath_after.write_bytes(orig_mat)
+            decoy_after = td_path / "decoy_after.bin"
+            decoy_after.write_bytes(corrupt_mat)
+            out_after = td_path / "report_rename_after.json"
+
+            real_compare = CMP.compare_representations
+            renamed_after = [False]
+
+            def _compare_with_rename(*args, **kwargs):
+                res = real_compare(*args, **kwargs)
+                os.replace(decoy_after, mpath_after)
+                renamed_after[0] = True
+                return res
+
+            with mock.patch.object(CMP, "compare_representations", side_effect=_compare_with_rename):
+                with mock.patch.object(sys, "stdout", io.StringIO()), mock.patch.object(sys, "stderr", io.StringIO()):
+                    rc_after = CMP.main([
+                        "run",
+                        "--export",
+                        str(exp_after),
+                        "--scheme",
+                        "lineage",
+                        "--seed",
+                        "42",
+                        "--out",
+                        str(out_after),
+                    ])
+            self.assertTrue(renamed_after[0])
+            self.assertEqual(rc_after, 0)
+            self.assertEqual(out_after.read_bytes(), baseline_bytes)
+            self.assertEqual(mpath_after.read_bytes(), corrupt_mat)
+
+            # Case B: atomic rename immediately after fstat inside ExportDataset.__init__ (before mapping).
+            exp_race = td_path / "exp_rename_during_open"
+            exp_race.mkdir(parents=True, exist_ok=True)
+            (exp_race / "dataset.json").write_bytes(orig_meta)
+            mpath_race = exp_race / "matrix.bin"
+            mpath_race.write_bytes(orig_mat)
+            orig_st = os.stat(mpath_race)
+            decoy_race = td_path / "decoy_race.bin"
+            decoy_race.write_bytes(corrupt_mat)
+            out_race = td_path / "report_rename_during_open.json"
+
+            real_fstat = os.fstat
+            renamed_race = [False]
+
+            def _fstat_then_rename(fd: int):
+                st = real_fstat(fd)
+                if not renamed_race[0] and st.st_dev == orig_st.st_dev and st.st_ino == orig_st.st_ino:
+                    renamed_race[0] = True
+                    os.replace(decoy_race, mpath_race)
+                return st
+
+            with mock.patch.object(CMP.os, "fstat", side_effect=_fstat_then_rename):
+                with mock.patch.object(sys, "stdout", io.StringIO()), mock.patch.object(sys, "stderr", io.StringIO()):
+                    rc_race = CMP.main([
+                        "run",
+                        "--export",
+                        str(exp_race),
+                        "--scheme",
+                        "lineage",
+                        "--seed",
+                        "42",
+                        "--out",
+                        str(out_race),
+                    ])
+            self.assertTrue(renamed_race[0])
+            self.assertEqual(rc_race, 0)
+            self.assertEqual(out_race.read_bytes(), baseline_bytes)
+            self.assertEqual(mpath_race.read_bytes(), corrupt_mat)
+
+    def test_export_close_keeps_fitted_encoder_and_packed_view_safe_in_child_process(self):
+        """Closing ExportDataset drops only dataset refs so fitted encoders and held packed views stay valid."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            with CMP.ExportDataset(fx["export_dir"]) as ref_exp:
+                _, folds, floor, _ = CMP.load_folds(ref_exp, "lineage", 42)
+                tr_idx = np.flatnonzero(folds[0]["train"])
+                ev_idx = np.flatnonzero(folds[0]["test"])
+                dense_ref = ref_exp.kmer_dense
+                packed_ref_sha = hashlib.sha256(
+                    np.ascontiguousarray(ref_exp.kmer_packed, dtype="<u8").tobytes()
+                ).hexdigest()
+                enc_ref = CMP.Kmer31FoldEncoder(dense_ref, floor=floor, max_features=12).fit(
+                    tr_idx, ref_exp.y[tr_idx]
+                )
+                expected_sel = enc_ref.selected_cols_.tolist()
+                expected_ev_sha = hashlib.sha256(
+                    np.ascontiguousarray(enc_ref.transform(ev_idx), dtype="<f8").tobytes()
+                ).hexdigest()
+
+            child_script = (
+                "import gc, hashlib, importlib.util, json, sys\n"
+                "import numpy as np\n"
+                "export_dir, compare_path = sys.argv[1], sys.argv[2]\n"
+                "spec = importlib.util.spec_from_file_location('cmp_close_probe', compare_path)\n"
+                "mod = importlib.util.module_from_spec(spec)\n"
+                "sys.modules['cmp_close_probe'] = mod\n"
+                "spec.loader.exec_module(mod)\n"
+                "with mod.ExportDataset(export_dir) as ds:\n"
+                "    _, folds, floor, _ = mod.load_folds(ds, 'lineage', 42)\n"
+                "    tr_idx = np.flatnonzero(folds[0]['train'])\n"
+                "    ev_idx = np.flatnonzero(folds[0]['test'])\n"
+                "    held_packed = ds.kmer_packed\n"
+                "    enc = mod.Kmer31FoldEncoder(\n"
+                "        kmer_packed=ds.kmer_packed, n_samples=ds.n, floor=floor, max_features=12\n"
+                "    ).fit(tr_idx, ds.y[tr_idx])\n"
+                "ds.close()\n"
+                "assert ds.kmer_packed is None\n"
+                "gc.collect()\n"
+                "got_ev = enc.transform(ev_idx)\n"
+                "ev_sha = hashlib.sha256(np.ascontiguousarray(got_ev, dtype='<f8').tobytes()).hexdigest()\n"
+                "packed_sha = hashlib.sha256(np.ascontiguousarray(held_packed, dtype='<u8').tobytes()).hexdigest()\n"
+                "selected = enc.selected_cols_.tolist()\n"
+                "del got_ev, enc, held_packed, ds\n"
+                "gc.collect()\n"
+                "print(json.dumps({'selected': selected, 'ev_sha': ev_sha, 'packed_sha': packed_sha}))\n"
+            )
+            done = subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-B",
+                    "-W",
+                    "error",
+                    "-c",
+                    child_script,
+                    str(fx["export_dir"]),
+                    str(SCRIPTS_DIR / "compare.py"),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(done.returncode, 0, msg=f"rc={done.returncode}, stderr={done.stderr!r}")
+            self.assertEqual(done.stderr, "")
+            payload = json.loads(done.stdout)
+            self.assertEqual(payload["selected"], expected_sel)
+            self.assertEqual(payload["ev_sha"], expected_ev_sha)
+            self.assertEqual(payload["packed_sha"], packed_ref_sha)
+
+    def test_matrix_sha256_multi_block_and_make_kmer31_arm_exact_floor_and_readonly(self):
+        """Multi-block SHA-256 hashes all blocks, kmer_packed is read-only, and make_kmer31_arm keeps exact floor support."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            base_meta = (fx["export_dir"] / "dataset.json").read_bytes()
+            base_mat = (fx["export_dir"] / "matrix.bin").read_bytes()
+            self.assertGreater(len(base_mat), 256)
+
+            # Part A: multi-block hashing with small block size (64 bytes on >256-byte matrix.bin).
+            out_intact = td_path / "out_multiblock_ok.json"
+            with mock.patch.object(CMP, "_MATRIX_STREAM_BYTES", 64):
+                with CMP.ExportDataset(fx["export_dir"]) as ds_ok:
+                    self.assertFalse(ds_ok.kmer_packed.flags.writeable)
+                    with self.assertRaises(ValueError):
+                        ds_ok.kmer_packed[0, 0] = 1
+                with mock.patch.object(sys, "stdout", io.StringIO()), mock.patch.object(sys, "stderr", io.StringIO()):
+                    rc_ok = CMP.main([
+                        "run",
+                        "--export",
+                        str(fx["export_dir"]),
+                        "--scheme",
+                        "lineage",
+                        "--seed",
+                        "42",
+                        "--out",
+                        str(out_intact),
+                    ])
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(out_intact.exists())
+
+            for tag, flip_pos in (("after_block_first", 200), ("final_byte", len(base_mat) - 1)):
+                with self.subTest(multi_block_flip=tag):
+                    bad_dir = td_path / f"exp_flip_{tag}"
+                    bad_dir.mkdir(parents=True, exist_ok=True)
+                    (bad_dir / "dataset.json").write_bytes(base_meta)
+                    flipped = bytearray(base_mat)
+                    flipped[flip_pos] ^= 0x01
+                    (bad_dir / "matrix.bin").write_bytes(bytes(flipped))
+                    out_bad = td_path / f"out_flip_{tag}.json"
+                    err_buf = io.StringIO()
+                    with mock.patch.object(CMP, "_MATRIX_STREAM_BYTES", 64):
+                        with self.assertRaisesRegex(CMP.Refuse, "matrix.bin sha256 mismatch"):
+                            CMP.ExportDataset(bad_dir)
+                        with mock.patch.object(sys, "stderr", err_buf), mock.patch.object(sys, "stdout", io.StringIO()):
+                            rc_bad = CMP.main([
+                                "run",
+                                "--export",
+                                str(bad_dir),
+                                "--scheme",
+                                "lineage",
+                                "--seed",
+                                "42",
+                                "--out",
+                                str(out_bad),
+                            ])
+                    self.assertEqual(rc_bad, 1)
+                    self.assertIn("matrix.bin sha256 mismatch", err_buf.getvalue())
+                    self.assertNotIn("Traceback", err_buf.getvalue())
+                    self.assertFalse(out_bad.exists())
+
+            # Part B: make_kmer31_arm keeps a predictive row whose training support equals the exact min_support floor.
+            meta_doc = json.loads(base_meta.decode("utf-8"))
+            n_samples = len(meta_doc["samples"])
+            words = (n_samples + 63) // 64
+            y = np.array(meta_doc["resistant"], dtype=bool)
+            outer = np.array(meta_doc["splits"][0]["plan"]["outer"], dtype=np.int64)
+            floor = int(meta_doc["min_support"])
+            tr_idx = np.flatnonzero(outer != 0)
+            ev_idx = np.flatnonzero(outer == 0)
+            tr_pos = tr_idx[y[tr_idx]]
+            tr_neg = tr_idx[~y[tr_idx]]
+            n_tr = int(tr_idx.shape[0])
+
+            col_below = np.zeros(n_samples, dtype=np.uint8)
+            col_below[tr_pos[: floor - 1]] = 1
+
+            col_exact_lo = np.zeros(n_samples, dtype=np.uint8)
+            col_exact_lo[tr_pos[:floor]] = 1
+
+            col_exact_hi = np.zeros(n_samples, dtype=np.uint8)
+            col_exact_hi[tr_idx] = 1
+            col_exact_hi[tr_neg[:floor]] = 0
+
+            col_above = np.zeros(n_samples, dtype=np.uint8)
+            col_above[tr_idx] = 1
+            col_above[tr_neg[: floor - 1]] = 0
+
+            col_mid = np.zeros(n_samples, dtype=np.uint8)
+            col_mid[tr_pos[: floor + 3]] = 1
+
+            X_floor = np.column_stack([col_below, col_exact_lo, col_exact_hi, col_above, col_mid]).astype(np.uint8)
+            floor_bytes = _pack_binary_matrix(X_floor)
+            floor_dir = td_path / "exp_exact_floor"
+            floor_dir.mkdir(parents=True, exist_ok=True)
+            (floor_dir / "matrix.bin").write_bytes(floor_bytes)
+            floor_meta = copy.deepcopy(meta_doc)
+            floor_meta["rows"] = int(X_floor.shape[1])
+            floor_meta["words"] = words
+            floor_meta["matrix_sha256"] = hashlib.sha256(floor_bytes).hexdigest()
+            (floor_dir / "dataset.json").write_text(
+                json.dumps(floor_meta, sort_keys=True, indent=2) + "\n",
+                encoding="utf-8",
+            )
+
+            with CMP.ExportDataset(floor_dir) as floor_exp:
+                self.assertFalse(floor_exp.kmer_packed.flags.writeable)
+                with self.assertRaises(ValueError):
+                    floor_exp.kmer_packed[0, 0] = 1
+                arm_floor = CMP.make_kmer31_arm(floor_exp, floor=floor, max_features=10)
+                X_tr_arm, X_ev_arm, enc_arm = arm_floor.fit_transform_pair(tr_idx, ev_idx, y[tr_idx])
+                dense_expected = CMP._chi_square_screen(X_floor[tr_idx], y[tr_idx], floor, 10)
+                np.testing.assert_array_equal(enc_arm.selected_cols_, dense_expected)
+                self.assertEqual(enc_arm.selected_cols_.tolist(), [1, 2, 4])
+                self.assertEqual(X_tr_arm.shape, (n_tr, 3))
+                self.assertEqual(X_ev_arm.shape, (ev_idx.shape[0], 3))
+
+                rep_packed, _ = CMP.compare_representations(
+                    floor_exp,
+                    "lineage",
+                    42,
+                    [arm_floor],
+                    lambda_grid=(1.0,),
+                )
+                def _dense_floor(tr_i: np.ndarray, ev_i: np.ndarray, y_t: np.ndarray):
+                    enc_d = CMP.Kmer31FoldEncoder(X_floor, floor=floor, max_features=10).fit(tr_i, y_t)
+                    return enc_d.transform(tr_i), enc_d.transform(ev_i), enc_d
+                rep_dense, _ = CMP.compare_representations(
+                    floor_exp,
+                    "lineage",
+                    42,
+                    [CMP.ArmSpec(name="kmer31", kind="kmer31", build_fn=_dense_floor)],
+                    lambda_grid=(1.0,),
+                )
+                self.assertEqual(CMP.dump_report(rep_packed), CMP.dump_report(rep_dense))
 
 
 if __name__ == "__main__":
