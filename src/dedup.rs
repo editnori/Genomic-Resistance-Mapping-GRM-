@@ -3178,6 +3178,14 @@ fn push_top_k_key<'a>(top: &mut Vec<KeyCand<'a>>, cand: KeyCand<'a>, k: usize) {
     }
 }
 
+/// Compares two sorted bottom-k k31 sketches over their shared shorter prefix
+/// so a 1,000-entry `counted.json` sketch and a shorter FASTA sketch agree when
+/// they come from the same k-mer set.
+fn k31_sketches_agree(a: &[u64], b: &[u64]) -> bool {
+    let prefix_len = a.len().min(b.len());
+    a[..prefix_len] == b[..prefix_len]
+}
+
 struct RefTables {
     entries: Vec<RefEntry>,
     entry_rank: Vec<usize>,
@@ -3529,7 +3537,7 @@ impl RefTables {
                     continue;
                 }
                 if let (Some(qs), Some(rs)) = (&q.sketch_k31, &ref_rec.sketch_k31)
-                    && qs != rs
+                    && !k31_sketches_agree(qs, rs)
                 {
                     continue;
                 }
@@ -3883,11 +3891,18 @@ impl ScreenTallies {
             review_tags.push("SHARED_SUBJECT".to_string());
         }
 
-        let nearest = ref_matches
-            .near_dup
-            .first()
-            .or_else(|| ref_matches.close_relative.first())
-            .or_else(|| ref_matches.cutoff_band.first());
+        let nearest = [
+            ref_matches.near_dup.first(),
+            ref_matches.close_relative.first(),
+            ref_matches.cutoff_band.first(),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by(|a, b| {
+            a.mash_distance
+                .total_cmp(&b.mash_distance)
+                .then_with(|| a.ref_id.cmp(&b.ref_id))
+        });
         let nearest_ref_id = nearest.map(|h| h.ref_id.clone());
         let nearest_ref_distance = nearest.map(|h| h.mash_distance);
         let (comp_id, rep_id) = match comp {
@@ -4830,7 +4845,7 @@ fn build_within_batch_components(
                     continue;
                 }
                 if let (Some(ska), Some(skb)) = (&qa.sketch_k31, &qb.sketch_k31)
-                    && ska != skb
+                    && !k31_sketches_agree(ska, skb)
                 {
                     continue;
                 }
@@ -9994,5 +10009,640 @@ mod tests {
             assert_eq!(res_w07.summary.index_hashes, requested_ih);
             assert_eq!(res_w07.summary.funnel.certified_clean, 2);
         }
+    }
+
+    #[test]
+    fn exact_kset_fnv_ref_match_uses_shorter_k31_sketch_prefix() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(2201);
+        let seq = g.dna(20_000);
+
+        let ref_id_d1 = g.genome_id("ref_cnt");
+        let q_id_d1 = g.genome_id("qry_fa");
+        let ref_id_d2 = g.genome_id("ref_fa");
+        let q_id_d2 = g.genome_id("qry_cnt");
+
+        let q_fa_dir = dir.path().join("q_fa");
+        let ref_fa_dir = dir.path().join("ref_fa");
+        std::fs::create_dir_all(&q_fa_dir).unwrap();
+        std::fs::create_dir_all(&ref_fa_dir).unwrap();
+        let q_fna = write_fasta(&q_fa_dir, &q_id_d1, &[&seq]);
+        let _ref_fna = write_fasta(&ref_fa_dir, &ref_id_d2, &[&seq]);
+
+        // Build real counted.json k31 digest + 1,000-entry sketch via the real k31 counter.
+        let fp_counted = kset::fingerprint_fasta(&q_fna, 31, 21, species::SKETCH).unwrap();
+        assert!(fp_counted.n_kmers > 1500);
+        assert_eq!(
+            fp_counted.sketch_k31.as_ref().unwrap().len(),
+            species::SKETCH
+        );
+        let fp_short = kset::fingerprint_fasta(&q_fna, 31, 21, 500).unwrap();
+        assert_eq!(fp_short.sketch_k31.as_ref().unwrap().len(), 500);
+        assert_eq!(fp_short.fnv64_k31, fp_counted.fnv64_k31);
+        assert_eq!(fp_short.n_kmers, fp_counted.n_kmers);
+
+        let make_counted_file = |path: &Path, gid: &str, sketch: Option<Vec<u64>>| {
+            let summary = CountSummary {
+                k: 31,
+                genomes: vec![species::Counted {
+                    genome_id: gid.to_string(),
+                    n_kmers: fp_counted.n_kmers,
+                    stats: crate::fasta::SeqStats {
+                        length: fp_counted.bp,
+                        contigs: fp_counted.contigs,
+                        gc: 0.5,
+                        n50: fp_counted.bp,
+                        ambiguous: 0,
+                    },
+                    catalog_version: String::new(),
+                    kset_digest: Some(fp_counted.fnv64_k31.clone()),
+                    sketch,
+                    genes: vec![],
+                }],
+                missing_fasta: vec![],
+                failed: vec![],
+                pending: vec![],
+            };
+            std::fs::write(path, serde_json::to_vec(&summary).unwrap()).unwrap();
+        };
+
+        // Direction 1: shorter sketch on query (500 from FASTA vs 1,000 from counted.json ref).
+        let counted_d1_path = dir.path().join("counted_d1.json");
+        make_counted_file(&counted_d1_path, &ref_id_d1, fp_counted.sketch_k31.clone());
+        let loaded_counted =
+            load_counted_paths(std::slice::from_ref(&counted_d1_path), 31).unwrap();
+        assert_eq!(
+            loaded_counted[&ref_id_d1]
+                .sketch_k31
+                .as_ref()
+                .unwrap()
+                .len(),
+            1000
+        );
+
+        let ref_meta_d1 = dir.path().join("ref_meta_d1.jsonl");
+        write_jsonl_rows(
+            &ref_meta_d1,
+            &[serde_json::json!({
+                "genome_id": ref_id_d1,
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+            })],
+        );
+        let idx_d1_dir = dir.path().join("idx_d1");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta_d1.clone()],
+            counted: vec![counted_d1_path],
+            sketch_size: 500,
+            out_dir: idx_d1_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let idx_d1 = load_index(&idx_d1_dir).unwrap();
+        assert_eq!(idx_d1.manifest.sketch_size, 500);
+        let ref_rec_d1 = &idx_d1.records[0];
+        assert_eq!(ref_rec_d1.sketch_k31.as_ref().unwrap().len(), 1000);
+        assert!(ref_rec_d1.sketch_k21.is_none());
+        assert!(ref_rec_d1.sha256_k31.is_none());
+        assert!(ref_rec_d1.assembly_sha256.is_none());
+
+        let q_meta_d1 = dir.path().join("q_meta_d1.jsonl");
+        write_jsonl_rows(
+            &q_meta_d1,
+            &[serde_json::json!({
+                "genome_id": q_id_d1,
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+            })],
+        );
+        let res_d1 = screen(&ScreenConfig {
+            references: vec![idx_d1_dir],
+            query: q_meta_d1.clone(),
+            query_fasta_dir: Some(q_fa_dir.clone()),
+            sketch_size: 500,
+            out_dir: dir.path().join("out_d1"),
+            ..Default::default()
+        })
+        .unwrap();
+        let dec_d1 = read_decisions(&res_d1.decisions_path).unwrap();
+        assert_eq!(dec_d1.len(), 1);
+        assert_eq!(dec_d1[0].disposition, Disposition::ExcludedExactKset);
+        assert!(!dec_d1[0].certified_clean);
+        assert!(dec_d1[0].matched_layers.contains(&"EXACT_KSET".to_string()));
+        assert_eq!(dec_d1[0].ref_matches.exact_kset.len(), 1);
+        assert_eq!(dec_d1[0].ref_matches.exact_kset[0].ref_id, ref_id_d1);
+        assert_eq!(
+            dec_d1[0].ref_matches.exact_kset[0].canonical_key.as_deref(),
+            Some("fnv64_k31")
+        );
+
+        // Direction 2: shorter sketch on reference (500 from FASTA vs 1,000 from counted.json query).
+        let ref_meta_d2_raw = dir.path().join("ref_meta_d2_raw.jsonl");
+        write_jsonl_rows(
+            &ref_meta_d2_raw,
+            &[serde_json::json!({
+                "genome_id": ref_id_d2,
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+            })],
+        );
+        let idx_d2_raw_dir = dir.path().join("idx_d2_raw");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta_d2_raw],
+            fasta_dir: Some(ref_fa_dir),
+            sketch_size: 500,
+            out_dir: idx_d2_raw_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let idx_d2_raw = load_index(&idx_d2_raw_dir).unwrap();
+        let raw_ref_rec = &idx_d2_raw.records[0];
+        assert_eq!(raw_ref_rec.sketch_k31.as_ref().unwrap().len(), 500);
+
+        // Keep only FNV + 500-entry k31 sketch on the reference so only FNV exact-kset can link.
+        let ref_meta_d2 = dir.path().join("ref_meta_d2.jsonl");
+        write_jsonl_rows(
+            &ref_meta_d2,
+            &[serde_json::json!({
+                "genome_id": raw_ref_rec.genome_id,
+                "species": raw_ref_rec.species,
+                "biosample_accession": g.acc("SAMN"),
+                "fnv64_k31": raw_ref_rec.fnv64_k31,
+                "n_kmers": raw_ref_rec.n_kmers,
+                "sketch_k31": raw_ref_rec.sketch_k31,
+            })],
+        );
+        let idx_d2_dir = dir.path().join("idx_d2");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta_d2],
+            sketch_size: 500,
+            out_dir: idx_d2_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let idx_d2 = load_index(&idx_d2_dir).unwrap();
+        let ref_rec_d2 = &idx_d2.records[0];
+        assert_eq!(ref_rec_d2.sketch_k31.as_ref().unwrap().len(), 500);
+        assert!(ref_rec_d2.sketch_k21.is_none());
+        assert!(ref_rec_d2.sha256_k31.is_none());
+        assert!(ref_rec_d2.assembly_sha256.is_none());
+
+        let counted_q_d2_path = dir.path().join("counted_q_d2.json");
+        make_counted_file(&counted_q_d2_path, &q_id_d2, fp_counted.sketch_k31.clone());
+        let q_meta_d2_seed = dir.path().join("q_meta_d2_seed.jsonl");
+        write_jsonl_rows(
+            &q_meta_d2_seed,
+            &[serde_json::json!({
+                "genome_id": q_id_d2,
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+            })],
+        );
+        let q_counted_idx_dir = dir.path().join("q_counted_idx");
+        build_index(&IndexConfig {
+            metadata: vec![q_meta_d2_seed.clone()],
+            counted: vec![counted_q_d2_path],
+            sketch_size: 500,
+            out_dir: q_counted_idx_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let q_counted_loaded = load_index(&q_counted_idx_dir).unwrap();
+        assert_eq!(
+            q_counted_loaded.records[0]
+                .sketch_k31
+                .as_ref()
+                .unwrap()
+                .len(),
+            1000
+        );
+        assert!(q_counted_loaded.records[0].sketch_k21.is_none());
+        assert!(q_counted_loaded.records[0].sha256_k31.is_none());
+
+        let res_d2 = screen(&ScreenConfig {
+            references: vec![idx_d2_dir.clone()],
+            query: q_counted_idx_dir.join("records.jsonl"),
+            sketch_size: 500,
+            out_dir: dir.path().join("out_d2"),
+            ..Default::default()
+        })
+        .unwrap();
+        let dec_d2 = read_decisions(&res_d2.decisions_path).unwrap();
+        assert_eq!(dec_d2.len(), 1);
+        assert_eq!(dec_d2[0].disposition, Disposition::ExcludedExactKset);
+        assert!(!dec_d2[0].certified_clean);
+        assert!(dec_d2[0].matched_layers.contains(&"EXACT_KSET".to_string()));
+        assert_eq!(dec_d2[0].ref_matches.exact_kset.len(), 1);
+        assert_eq!(dec_d2[0].ref_matches.exact_kset[0].ref_id, ref_id_d2);
+        assert_eq!(
+            dec_d2[0].ref_matches.exact_kset[0].canonical_key.as_deref(),
+            Some("fnv64_k31")
+        );
+
+        // Negative check: mutate 1 hash inside 0..500 while keeping fnv64_k31 and n_kmers equal.
+        let mut mutated_sketch = fp_counted.sketch_k31.clone().unwrap();
+        mutated_sketch[499] ^= 1;
+
+        let counted_d1_neg_path = dir.path().join("counted_d1_neg.json");
+        make_counted_file(
+            &counted_d1_neg_path,
+            &ref_id_d1,
+            Some(mutated_sketch.clone()),
+        );
+        let idx_d1_neg_dir = dir.path().join("idx_d1_neg");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta_d1],
+            counted: vec![counted_d1_neg_path],
+            sketch_size: 500,
+            out_dir: idx_d1_neg_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let res_d1_neg = screen(&ScreenConfig {
+            references: vec![idx_d1_neg_dir],
+            query: q_meta_d1,
+            query_fasta_dir: Some(q_fa_dir),
+            sketch_size: 500,
+            out_dir: dir.path().join("out_d1_neg"),
+            ..Default::default()
+        })
+        .unwrap();
+        let dec_d1_neg = read_decisions(&res_d1_neg.decisions_path).unwrap();
+        assert_eq!(dec_d1_neg.len(), 1);
+        assert!(dec_d1_neg[0].ref_matches.exact_kset.is_empty());
+        assert_eq!(dec_d1_neg[0].disposition, Disposition::CertifiedClean);
+        assert!(dec_d1_neg[0].certified_clean);
+
+        // Direction 2 negative check as well: mutated counted.json query must not link.
+        let counted_q_d2_neg_path = dir.path().join("counted_q_d2_neg.json");
+        make_counted_file(&counted_q_d2_neg_path, &q_id_d2, Some(mutated_sketch));
+        let q_counted_neg_idx_dir = dir.path().join("q_counted_neg_idx");
+        build_index(&IndexConfig {
+            metadata: vec![q_meta_d2_seed],
+            counted: vec![counted_q_d2_neg_path],
+            sketch_size: 500,
+            out_dir: q_counted_neg_idx_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+        let res_d2_neg = screen(&ScreenConfig {
+            references: vec![idx_d2_dir],
+            query: q_counted_neg_idx_dir.join("records.jsonl"),
+            sketch_size: 500,
+            out_dir: dir.path().join("out_d2_neg"),
+            ..Default::default()
+        })
+        .unwrap();
+        let dec_d2_neg = read_decisions(&res_d2_neg.decisions_path).unwrap();
+        assert_eq!(dec_d2_neg.len(), 1);
+        assert!(dec_d2_neg[0].ref_matches.exact_kset.is_empty());
+        assert_ne!(dec_d2_neg[0].disposition, Disposition::ExcludedExactKset);
+    }
+
+    #[test]
+    fn exact_kset_fnv_within_batch_uses_shorter_k31_sketch_prefix() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(2202);
+        let seq = g.dna(20_000);
+
+        let fa_dir = dir.path().join("fa");
+        std::fs::create_dir_all(&fa_dir).unwrap();
+        let seed_fna = write_fasta(&fa_dir, "syn_wb_seed", &[&seq]);
+        let fp_counted = kset::fingerprint_fasta(&seed_fna, 31, 21, species::SKETCH).unwrap();
+        assert!(fp_counted.n_kmers > 1500);
+        assert_eq!(
+            fp_counted.sketch_k31.as_ref().unwrap().len(),
+            species::SKETCH
+        );
+        let fp_short = kset::fingerprint_fasta(&seed_fna, 31, 21, 500).unwrap();
+        assert_eq!(fp_short.sketch_k31.as_ref().unwrap().len(), 500);
+
+        let run_case = |case_tag: &str,
+                        shorter_first: bool,
+                        mutate_prefix: bool,
+                        g: &mut SynGen|
+         -> ScreenResult {
+            // Genome ids are sorted by compare_genome_ids inside screen(); pick
+            // syn_wb_a_* < syn_wb_b_* so shorter_first places the 500-entry sketch
+            // on qa (pa) and !shorter_first places it on qb (pb).
+            let id_first = g.genome_id("wb_a");
+            let id_second = g.genome_id("wb_b");
+            assert_eq!(
+                compare_genome_ids(&id_first, &id_second),
+                std::cmp::Ordering::Less
+            );
+            let (fa_id, cnt_id) = if shorter_first {
+                (id_first.clone(), id_second.clone())
+            } else {
+                (id_second.clone(), id_first.clone())
+            };
+
+            let case_fa_dir = dir.path().join(format!("fa_{case_tag}"));
+            std::fs::create_dir_all(&case_fa_dir).unwrap();
+            let _ = write_fasta(&case_fa_dir, &fa_id, &[&seq]);
+
+            let mut cnt_sketch = fp_counted.sketch_k31.clone().unwrap();
+            if mutate_prefix {
+                cnt_sketch[499] ^= 1;
+            }
+            let counted_path = dir.path().join(format!("counted_{case_tag}.json"));
+            let summary = CountSummary {
+                k: 31,
+                genomes: vec![species::Counted {
+                    genome_id: cnt_id.clone(),
+                    n_kmers: fp_counted.n_kmers,
+                    stats: crate::fasta::SeqStats {
+                        length: fp_counted.bp,
+                        contigs: fp_counted.contigs,
+                        gc: 0.5,
+                        n50: fp_counted.bp,
+                        ambiguous: 0,
+                    },
+                    catalog_version: String::new(),
+                    kset_digest: Some(fp_counted.fnv64_k31.clone()),
+                    sketch: Some(cnt_sketch),
+                    genes: vec![],
+                }],
+                missing_fasta: vec![],
+                failed: vec![],
+                pending: vec![],
+            };
+            std::fs::write(&counted_path, serde_json::to_vec(&summary).unwrap()).unwrap();
+
+            // Load the counted.json query through real load_counted_paths + build_index.
+            let cnt_seed_meta = dir.path().join(format!("cnt_seed_{case_tag}.jsonl"));
+            write_jsonl_rows(
+                &cnt_seed_meta,
+                &[serde_json::json!({
+                    "genome_id": cnt_id,
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                })],
+            );
+            let cnt_idx_dir = dir.path().join(format!("cnt_idx_{case_tag}"));
+            build_index(&IndexConfig {
+                metadata: vec![cnt_seed_meta],
+                counted: vec![counted_path],
+                sketch_size: 500,
+                out_dir: cnt_idx_dir.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+            let cnt_loaded = load_index(&cnt_idx_dir).unwrap();
+            assert_eq!(
+                cnt_loaded.records[0].sketch_k31.as_ref().unwrap().len(),
+                1000
+            );
+            assert!(cnt_loaded.records[0].sketch_k21.is_none());
+            assert!(cnt_loaded.records[0].sha256_k31.is_none());
+
+            let cnt_line = std::fs::read_to_string(cnt_idx_dir.join("records.jsonl")).unwrap();
+            let fa_row = serde_json::json!({
+                "genome_id": fa_id,
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+            });
+            let batch_meta = dir.path().join(format!("batch_{case_tag}.jsonl"));
+            let mut combined = String::new();
+            combined.push_str(&cnt_line);
+            combined.push_str(&serde_json::to_string(&fa_row).unwrap());
+            combined.push('\n');
+            std::fs::write(&batch_meta, combined).unwrap();
+
+            screen(&ScreenConfig {
+                references: vec![],
+                query: batch_meta,
+                query_fasta_dir: Some(case_fa_dir),
+                sketch_size: 500,
+                out_dir: dir.path().join(format!("out_{case_tag}")),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+
+        // Positive checks in both orderings (500-entry sketch on qa, then on qb).
+        for (tag, shorter_first) in [("pos_short_first", true), ("pos_short_second", false)] {
+            let res = run_case(tag, shorter_first, false, &mut g);
+            assert_eq!(res.components.len(), 1, "{tag}: expected 1 component");
+            assert_eq!(res.components[0].members.len(), 2, "{tag}: 2 members");
+            assert_eq!(
+                res.components[0].edge_reasons,
+                vec!["exact_kset_fnv64".to_string()],
+                "{tag}: must link strictly via FNV exact-kset"
+            );
+            assert_eq!(res.summary.funnel.D4_within_batch_dup, 1);
+            let dec = read_decisions(&res.decisions_path).unwrap();
+            assert_eq!(dec.len(), 2);
+            let dup_count = dec
+                .iter()
+                .filter(|d| {
+                    d.disposition == Disposition::ExcludedWithinBatchDup
+                        && d.matched_layers
+                            .contains(&"D4_within_batch_dup".to_string())
+                })
+                .count();
+            assert_eq!(dup_count, 1, "{tag}: expected 1 within-batch dup decision");
+        }
+
+        // Negative checks in both orderings: 1 hash changed inside 0..500 refuses the link.
+        for (tag, shorter_first) in [("neg_short_first", true), ("neg_short_second", false)] {
+            let res = run_case(tag, shorter_first, true, &mut g);
+            assert!(
+                res.components.is_empty(),
+                "{tag}: mutated prefix must not link"
+            );
+            assert_eq!(res.summary.funnel.D4_within_batch_dup, 0);
+            let dec = read_decisions(&res.decisions_path).unwrap();
+            assert!(
+                dec.iter()
+                    .all(|d| d.disposition != Disposition::ExcludedWithinBatchDup),
+                "{tag}: no query should be marked within-batch dup"
+            );
+        }
+    }
+
+    #[test]
+    fn nearest_ref_picks_smallest_distance_across_layers_and_breaks_ties_by_id() {
+        // All inputs, sequences, genome ids, and accessions in this test are synthetic/made-up.
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(2203);
+
+        // Part 1: end-to-end screen where a cutoff_band hit (~0.00024, m=10) is nearer
+        // than a close_relative hit (~0.00098, m=40), even though close_ref_id < band_ref_id.
+        let near_t = 0.0005;
+        let close_t = 0.0020;
+        let (band_dist, band_lo, band_hi) =
+            mash_distance_band(990, 1000, 21, SKETCH_ERROR_BAND_Z, true);
+        let (close_dist, close_lo, close_hi) =
+            mash_distance_band(960, 1000, 21, SKETCH_ERROR_BAND_Z, true);
+        assert!(band_lo <= near_t && band_hi > near_t);
+        assert!(close_lo > near_t && close_hi <= close_t);
+        assert!(band_dist < close_dist);
+
+        let q_sk: Vec<u64> = (1..=1000).map(|x| x * 10).collect();
+        let mut band_sk: Vec<u64> = q_sk[..990].to_vec();
+        band_sk.extend((1..=10).map(|x| 60_000 + x));
+        let mut close_sk: Vec<u64> = q_sk[..960].to_vec();
+        close_sk.extend((1..=40).map(|x| 50_000 + x));
+
+        let close_ref_id = "syn_a_close_ref";
+        let band_ref_id = "syn_z_band_ref";
+        assert!(close_ref_id < band_ref_id);
+
+        let ref_meta = dir.path().join("refs.jsonl");
+        write_jsonl_rows(
+            &ref_meta,
+            &[
+                serde_json::json!({
+                    "genome_id": close_ref_id,
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": close_sk,
+                }),
+                serde_json::json!({
+                    "genome_id": band_ref_id,
+                    "species": "Escherichia coli",
+                    "biosample_accession": g.acc("SAMN"),
+                    "sketch_k21": band_sk,
+                }),
+            ],
+        );
+        let idx_dir = dir.path().join("idx");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta],
+            out_dir: idx_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let q_meta = dir.path().join("query.jsonl");
+        write_jsonl_rows(
+            &q_meta,
+            &[serde_json::json!({
+                "genome_id": g.genome_id("qry_near"),
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "sketch_k21": q_sk,
+            })],
+        );
+        let res = screen(&ScreenConfig {
+            references: vec![idx_dir],
+            query: q_meta,
+            fallback_near_dup: near_t,
+            fallback_close_relative: close_t,
+            out_dir: dir.path().join("out"),
+            ..Default::default()
+        })
+        .unwrap();
+        let dec = read_decisions(&res.decisions_path).unwrap();
+        assert_eq!(dec.len(), 1);
+        assert!(dec[0].ref_matches.near_dup.is_empty());
+        assert_eq!(dec[0].ref_matches.close_relative.len(), 1);
+        assert_eq!(dec[0].ref_matches.close_relative[0].ref_id, close_ref_id);
+        assert_eq!(dec[0].ref_matches.cutoff_band.len(), 1);
+        assert_eq!(dec[0].ref_matches.cutoff_band[0].ref_id, band_ref_id);
+        assert_eq!(dec[0].nearest_ref_id.as_deref(), Some(band_ref_id));
+        assert_eq!(dec[0].nearest_ref_distance, Some(band_dist));
+
+        // Part 2: exact distance ties across layers break deterministically by smaller ref_id
+        // in both directions, and all three layers participate in nearest selection.
+        let make_hit = |ref_id: &str, mash_distance: f64, band: Option<&str>| RefDistanceHit {
+            ref_id: ref_id.to_string(),
+            source_label: "syn_ref".to_string(),
+            mash_distance,
+            distance_lo: mash_distance * 0.5,
+            distance_hi: mash_distance * 1.5,
+            cutoff_band: band.map(str::to_string),
+            ref_missing_accessions: false,
+        };
+        let eval_nearest = |layers: RefMatchLayers| -> (Option<String>, Option<f64>) {
+            let mut tallies = ScreenTallies::new(1);
+            let d = tallies.build_decision(
+                "syn_q_tie".to_string(),
+                Some("Escherichia coli".to_string()),
+                Some("escherichia_coli".to_string()),
+                None,
+                false,
+                Disposition::ExcludedUnresolvedOverlap,
+                vec!["near_dup_cutoff_error_band".to_string()],
+                false,
+                layers,
+                None,
+                ResolvedThresholds {
+                    near_dup_threshold: near_t,
+                    close_relative_threshold: close_t,
+                    source: "default".to_string(),
+                },
+            );
+            (d.nearest_ref_id, d.nearest_ref_distance)
+        };
+
+        // Tie direction 1: cutoff_band ("syn_ref_a") vs close_relative ("syn_ref_z").
+        let tie_band_small = RefMatchLayers {
+            close_relative: vec![make_hit("syn_ref_z", 0.0005, None)],
+            cutoff_band: vec![make_hit("syn_ref_a", 0.0005, Some("near_dup_cutoff"))],
+            ..Default::default()
+        };
+        assert_eq!(
+            eval_nearest(tie_band_small),
+            (Some("syn_ref_a".to_string()), Some(0.0005))
+        );
+
+        // Tie direction 2: close_relative ("syn_ref_a") vs cutoff_band ("syn_ref_z").
+        let tie_close_small = RefMatchLayers {
+            close_relative: vec![make_hit("syn_ref_a", 0.0005, None)],
+            cutoff_band: vec![make_hit("syn_ref_z", 0.0005, Some("near_dup_cutoff"))],
+            ..Default::default()
+        };
+        assert_eq!(
+            eval_nearest(tie_close_small),
+            (Some("syn_ref_a".to_string()), Some(0.0005))
+        );
+
+        // Same tie checks between near_dup and cutoff_band in both directions.
+        let tie_near_large = RefMatchLayers {
+            near_dup: vec![make_hit("syn_ref_z", 0.0005, None)],
+            cutoff_band: vec![make_hit("syn_ref_a", 0.0005, Some("near_dup_cutoff"))],
+            ..Default::default()
+        };
+        assert_eq!(
+            eval_nearest(tie_near_large),
+            (Some("syn_ref_a".to_string()), Some(0.0005))
+        );
+
+        let tie_near_small = RefMatchLayers {
+            near_dup: vec![make_hit("syn_ref_a", 0.0005, None)],
+            cutoff_band: vec![make_hit("syn_ref_z", 0.0005, Some("near_dup_cutoff"))],
+            ..Default::default()
+        };
+        assert_eq!(
+            eval_nearest(tie_near_small),
+            (Some("syn_ref_a".to_string()), Some(0.0005))
+        );
+
+        // All three layers present with distinct distances: smallest distance wins regardless of layer.
+        let three_layers_band_min = RefMatchLayers {
+            near_dup: vec![make_hit("syn_ref_a", 0.0003, None)],
+            close_relative: vec![make_hit("syn_ref_b", 0.0009, None)],
+            cutoff_band: vec![make_hit("syn_ref_z", 0.0002, Some("near_dup_cutoff"))],
+            ..Default::default()
+        };
+        assert_eq!(
+            eval_nearest(three_layers_band_min),
+            (Some("syn_ref_z".to_string()), Some(0.0002))
+        );
+
+        let three_layers_near_min = RefMatchLayers {
+            near_dup: vec![make_hit("syn_ref_z", 0.0001, None)],
+            close_relative: vec![make_hit("syn_ref_a", 0.0009, None)],
+            cutoff_band: vec![make_hit("syn_ref_b", 0.0002, Some("near_dup_cutoff"))],
+            ..Default::default()
+        };
+        assert_eq!(
+            eval_nearest(three_layers_near_min),
+            (Some("syn_ref_z".to_string()), Some(0.0001))
+        );
     }
 }
