@@ -344,6 +344,9 @@ jobs:
           # SYNTHETIC bacterial assemblies and paired-end noisy FASTQ cohorts built in the test; it runs scripts/kmer-bench/ (synthetic, parity, runners, cli) using the standard library alone, checks committed golden grm fixtures, reads no real genome, and checks docs/ci.md wiring.
           - suite: tests/kmer_bench
             top: .
+          # SYNTHETIC exports, fold files, runtime-built synthetic variant labels and foundation manifests built in the test; runs scripts/point-mutations/ (exposure_audit.py, features.py, compare.py), planted-fault leakage checks and Rule 5 hygiene scans (docs/point-mutation-plan.md).
+          - suite: tests/point_mutations
+            top: .
           # SYNTHETIC portal tables built in the test from a seeded generator; it runs scripts/dedup/portals.py using the standard library alone, reads no real genome or portal export, and checks docs/ci.md and workflow wiring.
           - suite: tests/dedup_portals
             top: .
