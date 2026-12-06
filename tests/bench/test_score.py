@@ -2731,6 +2731,402 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             self.assertIsNotNone(lb["median_comparator_diffs"]["lasso:lineage"]["median_ba_diff_ci_lo"])
             self.assertIsNotNone(lb["median_comparator_diffs"]["lasso:lineage"]["median_ba_diff_ci_hi"])
 
+    def test_lineage_comparator_and_tool_bootstrap_emit_intervals_at_two_lineage_groups(self):
+        """At the exact 2-lineage-group lower boundary, both a comparator whose
+        pairwise-eligible subset spans 2 lineage groups inside a larger cohort
+        and a tool whose own eligible cohort spans 2 lineage groups emit finite
+        bootstrap intervals through score_pretrained_cohort, _summarize_tier, and
+        direct lineage_cluster_bootstrap."""
+        tb = load_adapter("tbprofiler")
+        prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
+
+        gids_multi = tuple(synthetic_genome_ids(80, seed=9601, prefix="syn_2g_m"))
+        gids_two = tuple(synthetic_genome_ids(80, seed=9602, prefix="syn_2g_t"))
+        truth = tuple([True] * 40 + [False] * 40)
+        lin_multi = tuple([g for g in range(20) for _ in range(2)] * 2)
+        lin_two = tuple([0] * 20 + [1] * 20 + [0] * 20 + [1] * 20)
+
+        # ep_multi: 20 lineage groups; tool eligible (40 R, 40 S); scm ineligible
+        # (24 R, 40 S); lasso eligible (40 R, 40 S).
+        ep_multi = ProjectedEndpoint(
+            dataset="mycobacterium_tuberculosis__rifampin",
+            species_slug="mycobacterium_tuberculosis",
+            canonical_drug="rifampin",
+            split_scheme="lineage",
+            selection_role=SELECTION_ROLE_INTERNAL_CV,
+            support_tier=TIER_SUPPORTED_PRIMARY,
+            unsupported_reason="-",
+            reading="who_assoc",
+            genome_ids=gids_multi,
+            truth=truth,
+            lineages=lin_multi,
+            calls=tuple(
+                ["R" if (i // 2) < 18 else "S" for i in range(40)]
+                + ["S" if (i // 2) < 19 else "R" for i in range(40)]
+            ),
+            fold_of=tuple(0 for _ in gids_multi),
+            comparator_calls={
+                "scm:lineage": tuple(
+                    ["no_call" if i < 16 else "R" for i in range(40)]
+                    + ["S" for _ in range(40)]
+                ),
+                "lasso:lineage": tuple(
+                    ["R" if (i // 2) < 13 else "S" for i in range(40)]
+                    + ["S" if (i // 2) < 14 else "R" for i in range(40)]
+                ),
+            },
+            in_m=False,
+        )
+
+        # ep_two: exactly 2 lineage groups, each carrying 20 R and 20 S with
+        # distinct group-level accuracy and comparator differences:
+        # group 0 -> tool sens=0.95, spec=0.95, ba=0.95, vme=0.05, me=0.05;
+        #            scm ba=0.55 (diff +0.40); lasso ba=0.65 (diff +0.30).
+        # group 1 -> tool sens=0.70, spec=0.80, ba=0.75, vme=0.30, me=0.20;
+        #            scm ba=0.70 (diff +0.05); lasso ba=0.70 (diff +0.05).
+        ep_two = ProjectedEndpoint(
+            dataset="mycobacterium_tuberculosis__ethambutol",
+            species_slug="mycobacterium_tuberculosis",
+            canonical_drug="ethambutol",
+            split_scheme="lineage",
+            selection_role=SELECTION_ROLE_INTERNAL_CV,
+            support_tier=TIER_SUPPORTED_PRIMARY,
+            unsupported_reason="-",
+            reading="who_assoc",
+            genome_ids=gids_two,
+            truth=truth,
+            lineages=lin_two,
+            calls=tuple(
+                ["R" if i < 19 else "S" for i in range(20)]
+                + ["R" if i < 14 else "S" for i in range(20)]
+                + ["S" if i < 19 else "R" for i in range(20)]
+                + ["S" if i < 16 else "R" for i in range(20)]
+            ),
+            fold_of=tuple(0 for _ in gids_two),
+            comparator_calls={
+                "scm:lineage": tuple(
+                    ["R" if i < 10 else "S" for i in range(20)]
+                    + ["R" if i < 13 else "S" for i in range(20)]
+                    + ["S" if i < 12 else "R" for i in range(20)]
+                    + ["S" if i < 15 else "R" for i in range(20)]
+                ),
+                "lasso:lineage": tuple(
+                    ["R" if i < 12 else "S" for i in range(20)]
+                    + ["R" if i < 14 else "S" for i in range(20)]
+                    + ["S" if i < 14 else "R" for i in range(20)]
+                    + ["S" if i < 14 else "R" for i in range(20)]
+                ),
+            },
+            in_m=False,
+        )
+        ep_multi_base = dataclasses.replace(ep_multi, comparator_calls=None)
+        ep_two_base = dataclasses.replace(ep_two, comparator_calls=None)
+
+        # Confirm exact group counts: 22 for the combined cohort, 2 for ep_two alone.
+        self.assertEqual(join_lineage_groups([ep_multi, ep_two])[1], 22)
+        self.assertEqual(join_lineage_groups([ep_two])[1], 2)
+
+        seed_key = "grm-bench-v1|tbprofiler|who_assoc|lineage|supported_primary|lineage"
+        tool_ci_keys = (
+            "median_ci_lo",
+            "median_ci_hi",
+            "valid_draw_count",
+            "total_draws",
+            "min_valid_draws",
+            "valid_resamples",
+        )
+        ep_metric_ci_keys = (
+            "ci_lo",
+            "ci_hi",
+            "valid_draw_count",
+            "total_draws",
+            "min_valid_draws",
+            "valid_resamples",
+        )
+        comp_median_ci_keys = (
+            "median_ba_diff_ci_lo",
+            "median_ba_diff_ci_hi",
+            "valid_draw_count",
+            "total_draws",
+            "min_valid_draws",
+            "valid_resamples",
+        )
+        comp_ep_ci_keys = (
+            "ba_diff_ci_lo",
+            "ba_diff_ci_hi",
+            "valid_draw_count",
+            "total_draws",
+            "min_valid_draws",
+            "valid_resamples",
+        )
+        expected_tool_bounds = {
+            "sensitivity": (0.7, 0.95),
+            "specificity": (0.8, 0.95),
+            "balanced_accuracy": (0.75, 0.95),
+            "vme": (0.05, 0.3),
+            "me": (0.05, 0.2),
+        }
+        expected_comp_bounds = {
+            "scm:lineage": (0.05, 0.4),
+            "lasso:lineage": (0.05, 0.3),
+        }
+
+        doc_two = score_pretrained_cohort(
+            tb,
+            [ep_two],
+            split_scheme="lineage",
+            time_provenance=prov,
+            known_genome_ids=set(gids_two),
+        )
+        doc_two_base = score_pretrained_cohort(
+            tb,
+            [ep_two_base],
+            split_scheme="lineage",
+            time_provenance=prov,
+            known_genome_ids=set(gids_two),
+        )
+        lb_two_default = lineage_cluster_bootstrap([ep_two], seed_key)
+        lb_two_explicit = lineage_cluster_bootstrap(
+            [ep_two],
+            seed_key,
+            comparator_eligible_datasets={
+                "scm:lineage": {ep_two.dataset},
+                "lasso:lineage": {ep_two.dataset},
+            },
+        )
+
+        # Case 1: tool cohort spans 22 (>= 3) lineage groups while scm:lineage is
+        # pairwise-eligible only on ep_two (exactly 2 lineage groups).
+        with self.subTest(case="comparator_two_lineage_groups"):
+            known_ids = set(gids_multi) | set(gids_two)
+            doc = score_pretrained_cohort(
+                tb,
+                [ep_multi, ep_two],
+                split_scheme="lineage",
+                time_provenance=prov,
+                known_genome_ids=known_ids,
+            )
+            doc_base = score_pretrained_cohort(
+                tb,
+                [ep_multi_base, ep_two_base],
+                split_scheme="lineage",
+                time_provenance=prov,
+                known_genome_ids=known_ids,
+            )
+
+            # 1a. Through score_pretrained_cohort
+            summary = doc["summary_primary"]
+            self.assertEqual(summary["lineage_bootstrap"]["n_clusters"], 22)
+            self.assertEqual(summary["metrics"], doc_base["summary_primary"]["metrics"])
+
+            scm_ba = summary["pairwise_common_support"]["scm:lineage"]["ba_diff_tool_minus_learner"]
+            self.assertEqual(scm_ba["n_endpoints"], 1)
+            for key_name in comp_median_ci_keys:
+                self.assertIn(key_name, scm_ba)
+            self.assertIsNotNone(scm_ba["median_ba_diff_ci_lo"])
+            self.assertIsNotNone(scm_ba["median_ba_diff_ci_hi"])
+            self.assertTrue(math.isfinite(scm_ba["median_ba_diff_ci_lo"]))
+            self.assertTrue(math.isfinite(scm_ba["median_ba_diff_ci_hi"]))
+            self.assertEqual(
+                (scm_ba["median_ba_diff_ci_lo"], scm_ba["median_ba_diff_ci_hi"]),
+                expected_comp_bounds["scm:lineage"],
+            )
+            self.assertEqual(scm_ba["valid_draw_count"], BOOTSTRAP_RESAMPLES)
+            self.assertEqual(scm_ba["total_draws"], BOOTSTRAP_RESAMPLES)
+            self.assertEqual(scm_ba["min_valid_draws"], MIN_VALID_RESAMPLES)
+            self.assertEqual(scm_ba["valid_resamples"], BOOTSTRAP_RESAMPLES)
+            self.assertEqual(
+                scm_ba,
+                doc_two["summary_primary"]["pairwise_common_support"]["scm:lineage"]["ba_diff_tool_minus_learner"],
+            )
+
+            self.assertIn("scm:lineage", summary["lineage_bootstrap"]["median_comparator_diffs"])
+            scm_med = summary["lineage_bootstrap"]["median_comparator_diffs"]["scm:lineage"]
+            for key_name in comp_median_ci_keys:
+                self.assertIn(key_name, scm_med)
+            self.assertEqual(scm_med, lb_two_default["median_comparator_diffs"]["scm:lineage"])
+
+            self.assertIn(
+                "scm:lineage",
+                summary["lineage_bootstrap"]["per_endpoint"][ep_two.dataset]["comparator_diffs"],
+            )
+            scm_ep = summary["lineage_bootstrap"]["per_endpoint"][ep_two.dataset]["comparator_diffs"]["scm:lineage"]
+            for key_name in comp_ep_ci_keys:
+                self.assertIn(key_name, scm_ep)
+            self.assertIsNotNone(scm_ep["ba_diff_ci_lo"])
+            self.assertIsNotNone(scm_ep["ba_diff_ci_hi"])
+            self.assertTrue(math.isfinite(scm_ep["ba_diff_ci_lo"]))
+            self.assertTrue(math.isfinite(scm_ep["ba_diff_ci_hi"]))
+            self.assertEqual(
+                (scm_ep["ba_diff_ci_lo"], scm_ep["ba_diff_ci_hi"]),
+                expected_comp_bounds["scm:lineage"],
+            )
+            self.assertEqual(scm_ep["valid_draw_count"], BOOTSTRAP_RESAMPLES)
+            self.assertEqual(
+                scm_ep,
+                lb_two_default["per_endpoint"][ep_two.dataset]["comparator_diffs"]["scm:lineage"],
+            )
+            self.assertNotIn(
+                "scm:lineage",
+                summary["lineage_bootstrap"]["per_endpoint"][ep_multi.dataset]["comparator_diffs"],
+            )
+
+            lasso_ba = summary["pairwise_common_support"]["lasso:lineage"]["ba_diff_tool_minus_learner"]
+            self.assertEqual(lasso_ba["n_endpoints"], 2)
+            self.assertIsNotNone(lasso_ba["median_ba_diff_ci_lo"])
+            self.assertIsNotNone(lasso_ba["median_ba_diff_ci_hi"])
+
+            # 1b. Through direct _summarize_tier
+            rows = [_score_projected_endpoint(ep_multi), _score_projected_endpoint(ep_two)]
+            tier = _summarize_tier(
+                TIER_SUPPORTED_PRIMARY,
+                rows,
+                {ep_multi.dataset: ep_multi, ep_two.dataset: ep_two},
+                "lineage",
+                "grm-bench-v1|tbprofiler|who_assoc|lineage",
+                BOOTSTRAP_RESAMPLES,
+            )
+            self.assertEqual(
+                tier["pairwise_common_support"]["scm:lineage"]["ba_diff_tool_minus_learner"],
+                scm_ba,
+            )
+            self.assertEqual(
+                tier["lineage_bootstrap"]["median_comparator_diffs"]["scm:lineage"],
+                lb_two_default["median_comparator_diffs"]["scm:lineage"],
+            )
+            self.assertEqual(
+                tier["lineage_bootstrap"]["per_endpoint"][ep_two.dataset]["comparator_diffs"]["scm:lineage"],
+                lb_two_default["per_endpoint"][ep_two.dataset]["comparator_diffs"]["scm:lineage"],
+            )
+
+            # 1c. Through direct lineage_cluster_bootstrap (default and explicit eligibility map)
+            for lb in (
+                lineage_cluster_bootstrap([ep_multi, ep_two], seed_key),
+                lineage_cluster_bootstrap(
+                    [ep_multi, ep_two],
+                    seed_key,
+                    comparator_eligible_datasets={
+                        "scm:lineage": {ep_two.dataset},
+                        "lasso:lineage": {ep_multi.dataset, ep_two.dataset},
+                    },
+                ),
+            ):
+                self.assertEqual(lb["n_clusters"], 22)
+                self.assertIn("scm:lineage", lb["median_comparator_diffs"])
+                for key_name in comp_median_ci_keys:
+                    self.assertIn(key_name, lb["median_comparator_diffs"]["scm:lineage"])
+                self.assertEqual(
+                    lb["median_comparator_diffs"]["scm:lineage"],
+                    lb_two_default["median_comparator_diffs"]["scm:lineage"],
+                )
+                self.assertIn("scm:lineage", lb["per_endpoint"][ep_two.dataset]["comparator_diffs"])
+                for key_name in comp_ep_ci_keys:
+                    self.assertIn(key_name, lb["per_endpoint"][ep_two.dataset]["comparator_diffs"]["scm:lineage"])
+                self.assertEqual(
+                    lb["per_endpoint"][ep_two.dataset]["comparator_diffs"]["scm:lineage"],
+                    lb_two_default["per_endpoint"][ep_two.dataset]["comparator_diffs"]["scm:lineage"],
+                )
+                self.assertNotIn("scm:lineage", lb["per_endpoint"][ep_multi.dataset]["comparator_diffs"])
+
+        # Case 2: tool cohort itself spans exactly 2 lineage groups, with
+        # comparators eligible on those same 2 lineage groups.
+        with self.subTest(case="tool_two_lineage_groups"):
+            sum_two = doc_two["summary_primary"]
+            self.assertEqual(sum_two["lineage_bootstrap"]["n_clusters"], 2)
+            self.assertEqual(sum_two["metrics"], doc_two_base["summary_primary"]["metrics"])
+
+            # 2a. Through score_pretrained_cohort: all 5 tool metrics and both comparators
+            for mname, (exp_lo, exp_hi) in expected_tool_bounds.items():
+                m_summary = sum_two["metrics"][mname]
+                self.assertIn(mname, sum_two["lineage_bootstrap"]["median_metrics"])
+                m_boot = sum_two["lineage_bootstrap"]["median_metrics"][mname]
+                for target_dict in (m_summary, m_boot):
+                    for key_name in tool_ci_keys:
+                        self.assertIn(key_name, target_dict)
+                    self.assertIsNotNone(target_dict["median_ci_lo"])
+                    self.assertIsNotNone(target_dict["median_ci_hi"])
+                    self.assertTrue(math.isfinite(target_dict["median_ci_lo"]))
+                    self.assertTrue(math.isfinite(target_dict["median_ci_hi"]))
+                    self.assertEqual((target_dict["median_ci_lo"], target_dict["median_ci_hi"]), (exp_lo, exp_hi))
+                    self.assertEqual(target_dict["valid_draw_count"], BOOTSTRAP_RESAMPLES)
+                    self.assertEqual(target_dict["total_draws"], BOOTSTRAP_RESAMPLES)
+                    self.assertEqual(target_dict["min_valid_draws"], MIN_VALID_RESAMPLES)
+                    self.assertEqual(target_dict["valid_resamples"], BOOTSTRAP_RESAMPLES)
+
+                ep_m = sum_two["lineage_bootstrap"]["per_endpoint"][ep_two.dataset][mname]
+                for key_name in ep_metric_ci_keys:
+                    self.assertIn(key_name, ep_m)
+                self.assertIsNotNone(ep_m["ci_lo"])
+                self.assertIsNotNone(ep_m["ci_hi"])
+                self.assertTrue(math.isfinite(ep_m["ci_lo"]))
+                self.assertTrue(math.isfinite(ep_m["ci_hi"]))
+                self.assertEqual((ep_m["ci_lo"], ep_m["ci_hi"]), (exp_lo, exp_hi))
+                self.assertEqual(ep_m["valid_draw_count"], BOOTSTRAP_RESAMPLES)
+
+            for cname, (exp_lo, exp_hi) in expected_comp_bounds.items():
+                pw_ba = sum_two["pairwise_common_support"][cname]["ba_diff_tool_minus_learner"]
+                self.assertIn(cname, sum_two["lineage_bootstrap"]["median_comparator_diffs"])
+                med_c = sum_two["lineage_bootstrap"]["median_comparator_diffs"][cname]
+                for target_dict in (pw_ba, med_c):
+                    for key_name in comp_median_ci_keys:
+                        self.assertIn(key_name, target_dict)
+                    self.assertIsNotNone(target_dict["median_ba_diff_ci_lo"])
+                    self.assertIsNotNone(target_dict["median_ba_diff_ci_hi"])
+                    self.assertTrue(math.isfinite(target_dict["median_ba_diff_ci_lo"]))
+                    self.assertTrue(math.isfinite(target_dict["median_ba_diff_ci_hi"]))
+                    self.assertEqual(
+                        (target_dict["median_ba_diff_ci_lo"], target_dict["median_ba_diff_ci_hi"]),
+                        (exp_lo, exp_hi),
+                    )
+                    self.assertEqual(target_dict["valid_draw_count"], BOOTSTRAP_RESAMPLES)
+                    self.assertEqual(target_dict["total_draws"], BOOTSTRAP_RESAMPLES)
+                    self.assertEqual(target_dict["min_valid_draws"], MIN_VALID_RESAMPLES)
+                    self.assertEqual(target_dict["valid_resamples"], BOOTSTRAP_RESAMPLES)
+                self.assertEqual(med_c, lb_two_default["median_comparator_diffs"][cname])
+
+                ep_c = sum_two["lineage_bootstrap"]["per_endpoint"][ep_two.dataset]["comparator_diffs"][cname]
+                for key_name in comp_ep_ci_keys:
+                    self.assertIn(key_name, ep_c)
+                self.assertEqual((ep_c["ba_diff_ci_lo"], ep_c["ba_diff_ci_hi"]), (exp_lo, exp_hi))
+                self.assertEqual(ep_c["valid_draw_count"], BOOTSTRAP_RESAMPLES)
+                self.assertEqual(
+                    ep_c,
+                    lb_two_default["per_endpoint"][ep_two.dataset]["comparator_diffs"][cname],
+                )
+
+            # 2b. Through direct lineage_cluster_bootstrap (default and explicit eligibility map)
+            for lb in (lb_two_default, lb_two_explicit):
+                self.assertEqual(lb["n_clusters"], 2)
+                for mname, (exp_lo, exp_hi) in expected_tool_bounds.items():
+                    self.assertIn(mname, lb["median_metrics"])
+                    m_boot = lb["median_metrics"][mname]
+                    for key_name in tool_ci_keys:
+                        self.assertIn(key_name, m_boot)
+                    self.assertEqual((m_boot["median_ci_lo"], m_boot["median_ci_hi"]), (exp_lo, exp_hi))
+                    self.assertEqual(m_boot["valid_draw_count"], BOOTSTRAP_RESAMPLES)
+                    self.assertEqual(m_boot, sum_two["lineage_bootstrap"]["median_metrics"][mname])
+
+                    ep_m = lb["per_endpoint"][ep_two.dataset][mname]
+                    for key_name in ep_metric_ci_keys:
+                        self.assertIn(key_name, ep_m)
+                    self.assertEqual((ep_m["ci_lo"], ep_m["ci_hi"]), (exp_lo, exp_hi))
+                for cname, (exp_lo, exp_hi) in expected_comp_bounds.items():
+                    self.assertIn(cname, lb["median_comparator_diffs"])
+                    med_c = lb["median_comparator_diffs"][cname]
+                    for key_name in comp_median_ci_keys:
+                        self.assertIn(key_name, med_c)
+                    self.assertEqual(
+                        (med_c["median_ba_diff_ci_lo"], med_c["median_ba_diff_ci_hi"]),
+                        (exp_lo, exp_hi),
+                    )
+                    self.assertEqual(med_c["valid_draw_count"], BOOTSTRAP_RESAMPLES)
+                    self.assertEqual(med_c, sum_two["lineage_bootstrap"]["median_comparator_diffs"][cname])
+
+                    ep_c = lb["per_endpoint"][ep_two.dataset]["comparator_diffs"][cname]
+                    for key_name in comp_ep_ci_keys:
+                        self.assertIn(key_name, ep_c)
+                    self.assertEqual((ep_c["ba_diff_ci_lo"], ep_c["ba_diff_ci_hi"]), (exp_lo, exp_hi))
+
 
 if __name__ == "__main__":
     unittest.main()
