@@ -4602,10 +4602,14 @@ class LambdaRunnerTests(unittest.TestCase):
                 ("str_raises_generator_exit", _StrRaisesGeneratorExit(f"direct {orig_id}")),
             ):
                 with self.subTest(layer="safe_str_value", case=direct_label):
+                    got_str: str | None = None
+                    unexpected_type: str | None = None
                     try:
                         got_str = _safe_str_value(direct_exc)
-                    except BaseException as unexpected:
-                        self.fail(f"_safe_str_value leaked {type(unexpected).__name__}")
+                    except BaseException as unexpected:  # noqa: BLE001
+                        unexpected_type = type(unexpected).__name__
+                    if unexpected_type is not None:
+                        self.fail(f"_safe_str_value leaked {unexpected_type}")
                     self.assertIsNone(got_str)
 
             for label, make_exc, expected_cls, expected_type_name, expected_rc, expect_failed in cases:
@@ -5437,6 +5441,8 @@ class LambdaRunnerTests(unittest.TestCase):
                                 def flush(self) -> None:
                                     pass
 
+                            rc_pw: int | None = None
+                            unexpected_type: str | None = None
                             patch_target = "run" if outer_mode == "main_direct" else "_run_impl"
                             with mock.patch.object(
                                 LambdaRunner,
@@ -5446,8 +5452,10 @@ class LambdaRunnerTests(unittest.TestCase):
                                 with contextlib.redirect_stderr(_StoppingStderr()):
                                     try:
                                         rc_pw = lambda_main(_make_cli_argv(out_pw))
-                                    except BaseException as unexpected:
-                                        self.fail(f"main() leaked {type(unexpected).__name__} during stderr write")
+                                    except BaseException as unexpected:  # noqa: BLE001
+                                        unexpected_type = type(unexpected).__name__
+                            if unexpected_type is not None:
+                                self.fail(f"main() leaked {unexpected_type} during stderr write")
                             self.assertEqual(rc_pw, expected_print_rc)
                             joined_pw = "".join(written_chunks)
                             self.assertNotIn("Traceback", joined_pw)
@@ -5473,6 +5481,8 @@ class LambdaRunnerTests(unittest.TestCase):
                                     raise fn()
                                 return real_print(*p_args, **p_kwargs)
 
+                            rc_pb: int | None = None
+                            unexpected_type: str | None = None
                             patch_target = "run" if outer_mode == "main_direct" else "_run_impl"
                             with mock.patch.object(
                                 LambdaRunner,
@@ -5483,8 +5493,10 @@ class LambdaRunnerTests(unittest.TestCase):
                                     with mock.patch("builtins.print", side_effect=stopping_print):
                                         try:
                                             rc_pb = lambda_main(_make_cli_argv(out_pb))
-                                        except BaseException as unexpected:
-                                            self.fail(f"main() leaked {type(unexpected).__name__} during print")
+                                        except BaseException as unexpected:  # noqa: BLE001
+                                            unexpected_type = type(unexpected).__name__
+                            if unexpected_type is not None:
+                                self.fail(f"main() leaked {unexpected_type} during print")
                             self.assertEqual(print_calls["n"], 1)
                             self.assertEqual(rc_pb, expected_print_rc)
                             stderr_pb = err_pb.getvalue()
@@ -5905,14 +5917,18 @@ class LambdaRunnerTests(unittest.TestCase):
                             else contextlib.nullcontext()
                         )
                         err_buf = io.StringIO()
+                        rc: int | None = None
+                        unexpected_type: str | None = None
                         with run_ctx:
                             with extra_ctx_fn(out_cli):
                                 with write_patch_fn(out_cli, make_zero, cli_hits):
                                     with contextlib.redirect_stderr(err_buf):
                                         try:
                                             rc = lambda_main(cli_argv)
-                                        except BaseException as unexpected:
-                                            self.fail(f"main() leaked {type(unexpected).__name__} on {site_name}")
+                                        except BaseException as unexpected:  # noqa: BLE001
+                                            unexpected_type = type(unexpected).__name__
+                        if unexpected_type is not None:
+                            self.fail(f"main() leaked {unexpected_type} on {site_name}")
                         stderr_text = err_buf.getvalue()
                         self.assertEqual(cli_hits["n"], 1, f"{site_name} CLI write hook did not fire once")
                         self.assertEqual(rc, 1)
@@ -6345,13 +6361,17 @@ class LambdaRunnerTests(unittest.TestCase):
                     with self.subTest(stage="first_pass_main", injection=inj_label, case=label):
                         out_fpm = tdir / f"fp_main_{inj_label}_{label}"
                         err_fpm = io.StringIO()
+                        rc_fpm: int | None = None
+                        unexpected_type: str | None = None
                         with mock.patch.object(LambdaRunner, "run", side_effect=make_outer()):
                             with mock.patch(inj_target, side_effect=make_inj()):
                                 with contextlib.redirect_stderr(err_fpm):
                                     try:
                                         rc_fpm = lambda_main(_make_cli_argv(out_fpm))
-                                    except BaseException as unexpected:
-                                        self.fail(f"main() leaked {type(unexpected).__name__} on {inj_label}/{label}")
+                                    except BaseException as unexpected:  # noqa: BLE001
+                                        unexpected_type = type(unexpected).__name__
+                        if unexpected_type is not None:
+                            self.fail(f"main() leaked {unexpected_type} on {inj_label}/{label}")
                         stderr_fpm = err_fpm.getvalue()
                         self.assertEqual(rc_fpm, expected_rc)
                         self.assertNotIn("Traceback", stderr_fpm)
@@ -6505,13 +6525,17 @@ class LambdaRunnerTests(unittest.TestCase):
                     with self.subTest(layer="main_direct", mode=mode_tag, case=label):
                         out_d = tdir / f"cls_main_direct_{mode_tag}_{label}"
                         err_d = io.StringIO()
+                        rc_d: int | None = None
+                        unexpected_type: str | None = None
                         with mock.patch.object(LambdaRunner, "run", side_effect=make_exc()):
                             with fp_ctx_factory():
                                 with contextlib.redirect_stderr(err_d):
                                     try:
                                         rc_d = lambda_main(_make_cli_argv(out_d))
-                                    except BaseException as unexpected:
-                                        self.fail(f"main() leaked {type(unexpected).__name__}")
+                                    except BaseException as unexpected:  # noqa: BLE001
+                                        unexpected_type = type(unexpected).__name__
+                        if unexpected_type is not None:
+                            self.fail(f"main() leaked {unexpected_type}")
                         stderr_d = err_d.getvalue()
                         self.assertEqual(rc_d, 1)
                         self.assertNotIn("Traceback", stderr_d)
@@ -6527,13 +6551,17 @@ class LambdaRunnerTests(unittest.TestCase):
                         out_r = tdir / f"cls_main_run_{mode_tag}_{label}"
                         out_r.mkdir()
                         err_r = io.StringIO()
+                        rc_r: int | None = None
+                        unexpected_type: str | None = None
                         with mock.patch.object(LambdaRunner, "_run_impl", side_effect=make_exc()):
                             with fp_ctx_factory():
                                 with contextlib.redirect_stderr(err_r):
                                     try:
                                         rc_r = lambda_main(_make_cli_argv(out_r))
-                                    except BaseException as unexpected:
-                                        self.fail(f"main() leaked {type(unexpected).__name__}")
+                                    except BaseException as unexpected:  # noqa: BLE001
+                                        unexpected_type = type(unexpected).__name__
+                        if unexpected_type is not None:
+                            self.fail(f"main() leaked {unexpected_type}")
                         stderr_r = err_r.getvalue()
                         self.assertEqual(rc_r, 1)
                         self.assertNotIn("Traceback", stderr_r)
@@ -7191,12 +7219,16 @@ class LambdaRunnerTests(unittest.TestCase):
                             def flush(self) -> None:
                                 pass
 
+                        rc_pw: int | None = None
+                        unexpected_type: str | None = None
                         with mock.patch.object(LambdaRunner, patch_target, side_effect=outer_exc_fn()):
                             with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(_StoppingStderr()):
                                 try:
                                     rc_pw = lambda_main(_make_cli_argv(out_pw))
                                 except BaseException as unexpected:  # noqa: BLE001
-                                    self.fail(f"main() leaked {type(unexpected).__name__} during stderr write")
+                                    unexpected_type = type(unexpected).__name__
+                        if unexpected_type is not None:
+                            self.fail(f"main() leaked {unexpected_type} during stderr write")
                         self.assertEqual(rc_pw, 1)
                         self.assertEqual(out_buf.getvalue(), "")
                         joined_pw = "".join(written_chunks)
@@ -7222,13 +7254,17 @@ class LambdaRunnerTests(unittest.TestCase):
                                 raise fn()
                             return real_print(*p_args, **p_kwargs)
 
+                        rc_pb: int | None = None
+                        unexpected_type: str | None = None
                         with mock.patch.object(LambdaRunner, patch_target, side_effect=outer_exc_fn()):
                             with mock.patch("builtins.print", side_effect=stopping_print):
                                 with contextlib.redirect_stdout(out_buf_pb), contextlib.redirect_stderr(err_buf_pb):
                                     try:
                                         rc_pb = lambda_main(_make_cli_argv(out_pb))
                                     except BaseException as unexpected:  # noqa: BLE001
-                                        self.fail(f"main() leaked {type(unexpected).__name__} during print")
+                                        unexpected_type = type(unexpected).__name__
+                        if unexpected_type is not None:
+                            self.fail(f"main() leaked {unexpected_type} during print")
                         self.assertEqual(print_hits["n"], 1)
                         self.assertEqual(rc_pb, 1)
                         self.assertEqual(out_buf_pb.getvalue(), "")
@@ -7366,6 +7402,12 @@ class LambdaRunnerTests(unittest.TestCase):
             # 1. Direct helper checks guarded against KeyboardInterrupt
             with self.subTest(layer="helpers"):
                 probe = _ClassRaisesKeyboardInterruptError(f"outer err {dot_id}")
+                tname = ""
+                once_run: tuple[str, int | None, str] = ("", None, "")
+                once_cli: tuple[str, int | None, str] = ("", None, "")
+                fb_run: tuple[str, int | None, str] = ("", None, "")
+                fb_cli: tuple[str, int | None, str] = ("", None, "")
+                unexpected_type: str | None = None
                 try:
                     tname = _safe_type_name(probe, known_ids)
                     once_run = _format_caught_exception_once(probe, known_ids, for_cli=False)
@@ -7373,7 +7415,9 @@ class LambdaRunnerTests(unittest.TestCase):
                     fb_run = _format_fallback_outcome(probe, known_ids, for_cli=False)
                     fb_cli = _format_fallback_outcome(probe, known_ids, for_cli=True)
                 except BaseException as unexpected:  # noqa: BLE001
-                    self.fail(f"formatting helper leaked {type(unexpected).__name__}")
+                    unexpected_type = type(unexpected).__name__
+                if unexpected_type is not None:
+                    self.fail(f"formatting helper leaked {unexpected_type}")
                 self.assertEqual(tname, "_ClassRaisesKeyboardInterruptError")
                 self.assertEqual(once_run[0], "Exception")
                 self.assertEqual(once_run[1], 1)
@@ -7442,6 +7486,8 @@ class LambdaRunnerTests(unittest.TestCase):
                 with self.subTest(layer="main_direct", mode=mode_tag):
                     out_d = tdir / f"kbcls_main_direct_{mode_tag}"
                     err_d = io.StringIO()
+                    rc_d: int | None = None
+                    unexpected_type: str | None = None
                     with mock.patch.object(
                         LambdaRunner,
                         "run",
@@ -7452,7 +7498,9 @@ class LambdaRunnerTests(unittest.TestCase):
                                 try:
                                     rc_d = lambda_main(_make_cli_argv(out_d))
                                 except BaseException as unexpected:  # noqa: BLE001
-                                    self.fail(f"main() leaked {type(unexpected).__name__}")
+                                    unexpected_type = type(unexpected).__name__
+                    if unexpected_type is not None:
+                        self.fail(f"main() leaked {unexpected_type}")
                     stderr_d = err_d.getvalue()
                     self.assertEqual(rc_d, 1)
                     self.assertNotIn("Traceback", stderr_d)
@@ -7468,6 +7516,8 @@ class LambdaRunnerTests(unittest.TestCase):
                     out_r = tdir / f"kbcls_main_run_{mode_tag}"
                     out_r.mkdir()
                     err_r = io.StringIO()
+                    rc_r: int | None = None
+                    unexpected_type: str | None = None
                     with mock.patch.object(
                         LambdaRunner,
                         "_run_impl",
@@ -7478,7 +7528,9 @@ class LambdaRunnerTests(unittest.TestCase):
                                 try:
                                     rc_r = lambda_main(_make_cli_argv(out_r))
                                 except BaseException as unexpected:  # noqa: BLE001
-                                    self.fail(f"main() leaked {type(unexpected).__name__}")
+                                    unexpected_type = type(unexpected).__name__
+                    if unexpected_type is not None:
+                        self.fail(f"main() leaked {unexpected_type}")
                     stderr_r = err_r.getvalue()
                     self.assertEqual(rc_r, 1)
                     self.assertNotIn("Traceback", stderr_r)
@@ -7725,13 +7777,17 @@ class LambdaRunnerTests(unittest.TestCase):
                         )
                         err_buf = io.StringIO()
                         out_buf = io.StringIO()
+                        rc: int | None = None
+                        unexpected_type: str | None = None
                         with run_ctx:
                             with mock.patch.object(LambdaRunner, "_write_failed", new=fail_first_cli_write):
                                 with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
                                     try:
                                         rc = lambda_main(_make_cli_argv(out_cli))
                                     except BaseException as unexpected:  # noqa: BLE001
-                                        self.fail(f"main() leaked {type(unexpected).__name__} on {site_name}")
+                                        unexpected_type = type(unexpected).__name__
+                        if unexpected_type is not None:
+                            self.fail(f"main() leaked {unexpected_type} on {site_name}")
                         stderr_text = err_buf.getvalue()
                         self.assertEqual(cli_calls["n"], 1)
                         self.assertEqual(rc, 1)
@@ -7916,13 +7972,17 @@ class LambdaRunnerTests(unittest.TestCase):
 
                         out_buf = io.StringIO()
                         err_buf = io.StringIO()
+                        rc: int | None = None
+                        unexpected_type: str | None = None
                         with mock.patch.object(LambdaRunner, "_run_impl", side_effect=make_first()):
                             with mock.patch.object(LambdaRunner, "_write_failed", new=fail_after_cli_write):
                                 with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
                                     try:
                                         rc = lambda_main(_make_cli_argv(out_cli))
                                     except BaseException as unexpected:  # noqa: BLE001
-                                        self.fail(f"main() leaked {type(unexpected).__name__}")
+                                        unexpected_type = type(unexpected).__name__
+                        if unexpected_type is not None:
+                            self.fail(f"main() leaked {unexpected_type}")
                         stderr_text = err_buf.getvalue()
                         self.assertEqual(cli_calls["n"], 1)
                         self.assertEqual(rc, 1)
