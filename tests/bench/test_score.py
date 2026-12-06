@@ -22,6 +22,7 @@ import contextlib
 import copy
 import dataclasses
 import decimal
+import hashlib
 import importlib.util
 import io
 import json
@@ -3126,6 +3127,368 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                     for key_name in comp_ep_ci_keys:
                         self.assertIn(key_name, ep_c)
                     self.assertEqual((ep_c["ba_diff_ci_lo"], ep_c["ba_diff_ci_hi"]), (exp_lo, exp_hi))
+
+    def test_lineage_tool_bootstrap_omits_intervals_at_one_lineage_group(self):
+        """When a lineage-clustered tool's own eligible cohort spans exactly 1
+        lineage group, score_pretrained_cohort, _summarize_tier, and direct
+        lineage_cluster_bootstrap keep point estimates and omit all tool and
+        comparator bootstrap interval keys."""
+        tb = load_adapter("tbprofiler")
+        prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
+
+        gids_one = tuple(synthetic_genome_ids(80, seed=9701, prefix="syn_1g_tool"))
+        truth = tuple([True] * 40 + [False] * 40)
+        lin_one = tuple(0 for _ in range(80))
+
+        ep_one = ProjectedEndpoint(
+            dataset="mycobacterium_tuberculosis__rifampin",
+            species_slug="mycobacterium_tuberculosis",
+            canonical_drug="rifampin",
+            split_scheme="lineage",
+            selection_role=SELECTION_ROLE_INTERNAL_CV,
+            support_tier=TIER_SUPPORTED_PRIMARY,
+            unsupported_reason="-",
+            reading="who_assoc",
+            genome_ids=gids_one,
+            truth=truth,
+            lineages=lin_one,
+            calls=tuple(
+                ["R" if i < 34 else "S" for i in range(40)]
+                + ["S" if i < 36 else "R" for i in range(40)]
+            ),
+            fold_of=tuple(0 for _ in gids_one),
+            comparator_calls={
+                "scm:lineage": tuple(
+                    ["R" if i < 28 else "S" for i in range(40)]
+                    + ["S" if i < 30 else "R" for i in range(40)]
+                ),
+                "lasso:lineage": tuple(
+                    ["R" if i < 30 else "S" for i in range(40)]
+                    + ["S" if i < 32 else "R" for i in range(40)]
+                ),
+            },
+            in_m=False,
+        )
+
+        self.assertEqual(join_lineage_groups([ep_one])[1], 1)
+
+        forbidden_tool_keys = (
+            "median_ci_lo",
+            "median_ci_hi",
+            "valid_draw_count",
+            "total_draws",
+            "min_valid_draws",
+            "valid_resamples",
+            "ci_lo",
+            "ci_hi",
+        )
+        forbidden_comp_keys = (
+            "median_ba_diff_ci_lo",
+            "median_ba_diff_ci_hi",
+            "valid_draw_count",
+            "total_draws",
+            "min_valid_draws",
+            "valid_resamples",
+            "ba_diff_ci_lo",
+            "ba_diff_ci_hi",
+        )
+
+        # 1. Through score_pretrained_cohort
+        doc = score_pretrained_cohort(
+            tb,
+            [ep_one],
+            split_scheme="lineage",
+            time_provenance=prov,
+            known_genome_ids=set(gids_one),
+        )
+        summary = doc["summary_primary"]
+        lb_doc = summary["lineage_bootstrap"]
+        self.assertEqual(lb_doc["cluster_unit"], "lineage")
+        self.assertEqual(lb_doc["n_clusters"], 1)
+        self.assertEqual(lb_doc["n_endpoints"], 1)
+        self.assertEqual(lb_doc["per_endpoint"], {})
+        self.assertEqual(lb_doc["median_metrics"], {})
+        self.assertEqual(lb_doc["median_comparator_diffs"], {})
+
+        for mname in ("balanced_accuracy", "sensitivity", "specificity", "vme", "me"):
+            msum = summary["metrics"][mname]
+            self.assertEqual(msum["cluster_unit"], "lineage")
+            self.assertEqual(msum["n_endpoints"], 1)
+            self.assertIsNotNone(msum["median"])
+            self.assertEqual(msum["median"], msum["mean"])
+            self.assertEqual(set(msum.keys()), {"cluster_unit", "n_endpoints", "median", "mean"})
+            for key_name in forbidden_tool_keys:
+                self.assertNotIn(key_name, msum)
+
+        for cname in ("scm:lineage", "lasso:lineage"):
+            pw_ba = summary["pairwise_common_support"][cname]["ba_diff_tool_minus_learner"]
+            self.assertEqual(pw_ba["cluster_unit"], "lineage")
+            self.assertEqual(pw_ba["n_endpoints"], 1)
+            self.assertIsNotNone(pw_ba["median"])
+            self.assertEqual(pw_ba["median"], pw_ba["mean"])
+            self.assertEqual(set(pw_ba.keys()), {"cluster_unit", "n_endpoints", "median", "mean"})
+            for key_name in forbidden_comp_keys:
+                self.assertNotIn(key_name, pw_ba)
+
+        self.assertEqual(len(doc["endpoints"]), 1)
+        ep_row = doc["endpoints"][0]
+        self.assertTrue(ep_row["eligible_common_support"])
+        for key_name in forbidden_tool_keys + forbidden_comp_keys:
+            self.assertNotIn(key_name, ep_row)
+            self.assertNotIn(key_name, ep_row["metrics"])
+        for cname in ("scm:lineage", "lasso:lineage"):
+            self.assertTrue(ep_row["pairwise_common_support"][cname]["eligible_common_support"])
+            for key_name in forbidden_comp_keys:
+                self.assertNotIn(key_name, ep_row["pairwise_common_support"][cname])
+
+        # 2. Through direct _summarize_tier
+        tier = _summarize_tier(
+            TIER_SUPPORTED_PRIMARY,
+            [_score_projected_endpoint(ep_one)],
+            {ep_one.dataset: ep_one},
+            "lineage",
+            "grm-bench-v1|tbprofiler|who_assoc|lineage",
+            BOOTSTRAP_RESAMPLES,
+        )
+        self.assertEqual(tier, summary)
+
+        # 3. Through direct lineage_cluster_bootstrap (default and explicit eligibility map)
+        seed_key = "grm-bench-v1|tbprofiler|who_assoc|lineage|supported_primary|lineage"
+        for lb in (
+            lineage_cluster_bootstrap([ep_one], seed_key),
+            lineage_cluster_bootstrap(
+                [ep_one],
+                seed_key,
+                comparator_eligible_datasets={
+                    "scm:lineage": {ep_one.dataset},
+                    "lasso:lineage": {ep_one.dataset},
+                },
+            ),
+        ):
+            self.assertEqual(lb["cluster_unit"], "lineage")
+            self.assertEqual(lb["n_clusters"], 1)
+            self.assertEqual(lb["n_endpoints"], 1)
+            self.assertEqual(lb["per_endpoint"], {})
+            self.assertEqual(lb["median_metrics"], {})
+            self.assertEqual(lb["median_comparator_diffs"], {})
+
+    def test_species_cluster_bootstrap_two_species_emits_ends_and_one_species_is_null(self):
+        """species_cluster_bootstrap emits finite interval ends at exactly 2 species
+        (with coarse_cluster_warning=True) and returns None interval ends at 1 species."""
+        two = species_cluster_bootstrap(
+            {
+                "escherichia_coli": [0.70, 0.72],
+                "klebsiella_pneumoniae": [0.90, 0.92],
+            },
+            seed_key="syn|two_sp",
+            n_resamples=400,
+        )
+        self.assertEqual(two["cluster_unit"], "species")
+        self.assertEqual(two["n_clusters"], 2)
+        self.assertEqual(two["n_endpoints"], 4)
+        self.assertEqual(two["resamples"], 400)
+        self.assertTrue(two["coarse_cluster_warning"])
+        self.assertEqual(two["median"], 0.81)
+        self.assertEqual(two["mean"], 0.81)
+        for key_name in ("median_ci_lo", "median_ci_hi", "mean_ci_lo", "mean_ci_hi"):
+            val = two[key_name]
+            self.assertIsNotNone(val)
+            self.assertIsInstance(val, float)
+            self.assertTrue(math.isfinite(val))
+        self.assertLess(two["median_ci_lo"], two["median_ci_hi"])
+        self.assertLess(two["mean_ci_lo"], two["mean_ci_hi"])
+
+        one = species_cluster_bootstrap(
+            {"escherichia_coli": [0.70, 0.90]},
+            seed_key="syn|one_sp",
+            n_resamples=400,
+        )
+        self.assertEqual(one["cluster_unit"], "species")
+        self.assertEqual(one["n_clusters"], 1)
+        self.assertEqual(one["n_endpoints"], 2)
+        self.assertEqual(one["resamples"], 400)
+        self.assertTrue(one["coarse_cluster_warning"])
+        self.assertEqual(one["median"], 0.8)
+        self.assertEqual(one["mean"], 0.8)
+        self.assertIsNone(one["median_ci_lo"])
+        self.assertIsNone(one["median_ci_hi"])
+        self.assertIsNone(one["mean_ci_lo"])
+        self.assertIsNone(one["mean_ci_hi"])
+
+    def test_lineage_per_endpoint_comparator_interval_matches_independent_draws(self):
+        """With 12 distinct lineage groups on an eligible endpoint, the per-endpoint
+        comparator BA-difference 95% interval matches an independent 4,000-draw
+        resampling loop at the exact 100/3899 cutoffs with strictly separated
+        adjacent draws."""
+        tb = load_adapter("tbprofiler")
+        prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
+
+        # 12 lineage groups with distinct (n_r, n_s) and distinct tool/comparator counts;
+        # total R = 67 (>= 25), total S = 61 (>= 25), and every group has >= 3 R and >= 3 S
+        # so every resample is valid (nv == 4000) with distinct values at the 95% cutoffs.
+        group_specs = (
+            (3, 5, 3, 4, 1, 4),
+            (4, 3, 2, 2, 4, 3),
+            (5, 7, 5, 6, 3, 5),
+            (6, 4, 4, 3, 5, 4),
+            (7, 5, 6, 4, 3, 3),
+            (3, 8, 2, 7, 3, 5),
+            (5, 4, 5, 3, 2, 4),
+            (8, 3, 6, 2, 7, 2),
+            (4, 7, 3, 7, 2, 4),
+            (7, 6, 7, 5, 4, 6),
+            (6, 5, 4, 4, 6, 3),
+            (9, 4, 8, 3, 5, 4),
+        )
+        total_n = sum(nr + ns for nr, ns, _, _, _, _ in group_specs)
+        gids = tuple(synthetic_genome_ids(total_n, seed=9703, prefix="syn_12g"))
+
+        truth_list: list[bool] = []
+        lin_list: list[int] = []
+        tool_calls: list[str] = []
+        comp_calls: list[str] = []
+        for g_label, (nr, ns, t_tp, t_tn, c_tp, c_tn) in enumerate(group_specs):
+            for i in range(nr):
+                truth_list.append(True)
+                lin_list.append(g_label)
+                tool_calls.append("R" if i < t_tp else "S")
+                comp_calls.append("R" if i < c_tp else "S")
+            for i in range(ns):
+                truth_list.append(False)
+                lin_list.append(g_label)
+                tool_calls.append("S" if i < t_tn else "R")
+                comp_calls.append("S" if i < c_tn else "R")
+
+        ep = ProjectedEndpoint(
+            dataset="mycobacterium_tuberculosis__rifampin",
+            species_slug="mycobacterium_tuberculosis",
+            canonical_drug="rifampin",
+            split_scheme="lineage",
+            selection_role=SELECTION_ROLE_INTERNAL_CV,
+            support_tier=TIER_SUPPORTED_PRIMARY,
+            unsupported_reason="-",
+            reading="who_assoc",
+            genome_ids=gids,
+            truth=tuple(truth_list),
+            lineages=tuple(lin_list),
+            calls=tuple(tool_calls),
+            fold_of=tuple(0 for _ in gids),
+            comparator_calls={"scm:lineage": tuple(comp_calls)},
+            in_m=False,
+        )
+
+        n_groups = len(group_specs)
+        self.assertEqual(n_groups, 12)
+        self.assertEqual(join_lineage_groups([ep])[1], 12)
+
+        # Independent oracle: group by lineage label, order groups by smallest
+        # genome_id, derive the SHA-256 seed directly, draw 4,000 resamples,
+        # and compute exact per-draw t_ba - l_ba without score.py helpers.
+        by_lin: dict[tuple[str, str], list[int]] = {}
+        for idx, lin in enumerate(ep.lineages):
+            by_lin.setdefault((ep.species_slug, str(lin)), []).append(idx)
+        ordered_groups = sorted(
+            by_lin.values(),
+            key=lambda idxs: min(ep.genome_ids[i] for i in idxs),
+        )
+        self.assertEqual(len(ordered_groups), 12)
+
+        group_counts: list[tuple[int, int, int, int, int, int]] = []
+        for idxs in ordered_groups:
+            t_tp = t_fn = t_tn = t_fp = 0
+            c_tp = c_tn = 0
+            for i in idxs:
+                tc = ep.calls[i]
+                lc = ep.comparator_calls["scm:lineage"][i]
+                if tc not in ("R", "S") or lc not in ("R", "S"):
+                    continue
+                if ep.truth[i]:
+                    if tc == "R":
+                        t_tp += 1
+                    else:
+                        t_fn += 1
+                    if lc == "R":
+                        c_tp += 1
+                else:
+                    if tc == "S":
+                        t_tn += 1
+                    else:
+                        t_fp += 1
+                    if lc == "S":
+                        c_tn += 1
+            group_counts.append((t_tp, t_fn, t_tn, t_fp, c_tp, c_tn))
+
+        n_resamples = 4000
+        seed_key = "grm-bench-v1|tbprofiler|who_assoc|lineage|supported_primary|lineage"
+        seed = int.from_bytes(hashlib.sha256(seed_key.encode("utf-8")).digest()[:8], "little")
+        draws = np.random.default_rng(seed).integers(0, n_groups, size=(n_resamples, n_groups))
+
+        draw_diffs: list[float] = []
+        for row in draws.tolist():
+            t_tp = t_fn = t_tn = t_fp = c_tp = c_tn = 0
+            for g in row:
+                gt_tp, gt_fn, gt_tn, gt_fp, gc_tp, gc_tn = group_counts[g]
+                t_tp += gt_tp
+                t_fn += gt_fn
+                t_tn += gt_tn
+                t_fp += gt_fp
+                c_tp += gc_tp
+                c_tn += gc_tn
+            p_pos = t_tp + t_fn
+            p_neg = t_tn + t_fp
+            if p_pos > 0 and p_neg > 0:
+                t_ba = 0.5 * (t_tp / p_pos + t_tn / p_neg)
+                c_ba = 0.5 * (c_tp / p_pos + c_tn / p_neg)
+                draw_diffs.append(t_ba - c_ba)
+
+        sorted_diffs = sorted(draw_diffs)
+        nv = len(sorted_diffs)
+        self.assertEqual(nv, n_resamples)
+
+        lo_idx = 100
+        hi_idx = 3899
+        lo_80_idx = round(0.10 * (nv - 1))
+        hi_80_idx = nv - 1 - lo_80_idx
+
+        # Confirm strict separation at 1-draw-in neighbors and 80% cutoffs (raw and 12-decimal).
+        self.assertLess(sorted_diffs[lo_idx], sorted_diffs[lo_idx + 1])
+        self.assertLess(sorted_diffs[hi_idx - 1], sorted_diffs[hi_idx])
+        expected_lo = round(sorted_diffs[lo_idx], 12)
+        expected_hi = round(sorted_diffs[hi_idx], 12)
+        if expected_lo == 0.0:
+            expected_lo = 0.0
+        if expected_hi == 0.0:
+            expected_hi = 0.0
+        self.assertLess(expected_lo, round(sorted_diffs[lo_idx + 1], 12))
+        self.assertLess(round(sorted_diffs[hi_idx - 1], 12), expected_hi)
+        self.assertLess(expected_lo, round(sorted_diffs[lo_80_idx], 12))
+        self.assertLess(round(sorted_diffs[hi_80_idx], 12), expected_hi)
+
+        # 1. Direct lineage_cluster_bootstrap
+        lb = lineage_cluster_bootstrap([ep], seed_key=seed_key, n_resamples=n_resamples)
+        self.assertEqual(lb["n_clusters"], 12)
+        ep_ci = lb["per_endpoint"][ep.dataset]["comparator_diffs"]["scm:lineage"]
+        self.assertEqual(ep_ci["ba_diff_ci_lo"], expected_lo)
+        self.assertEqual(ep_ci["ba_diff_ci_hi"], expected_hi)
+        self.assertEqual(ep_ci["valid_draw_count"], nv)
+        self.assertEqual(ep_ci["total_draws"], n_resamples)
+        self.assertEqual(ep_ci["min_valid_draws"], 3800)
+        self.assertEqual(ep_ci["valid_resamples"], nv)
+        self.assertLess(ep_ci["ba_diff_ci_lo"], ep_ci["ba_diff_ci_hi"])
+
+        # 2. End-to-end score_pretrained_cohort with matching tier seed key
+        doc = score_pretrained_cohort(
+            tb,
+            [ep],
+            split_scheme="lineage",
+            time_provenance=prov,
+            n_resamples=n_resamples,
+            known_genome_ids=set(gids),
+        )
+        doc_ep_ci = doc["summary_primary"]["lineage_bootstrap"]["per_endpoint"][ep.dataset][
+            "comparator_diffs"
+        ]["scm:lineage"]
+        self.assertEqual(doc_ep_ci, ep_ci)
 
 
 if __name__ == "__main__":
