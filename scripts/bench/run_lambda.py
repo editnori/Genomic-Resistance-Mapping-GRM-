@@ -129,15 +129,23 @@ def load_known_ids_file(path: Path | str) -> set[str]:
         read_utf_exc = exc
     if read_os_exc is not None:
         safe_type = _safe_type_name(read_os_exc, None)
-        detail = (
-            read_os_exc.strerror
-            if isinstance(read_os_exc.strerror, str) and read_os_exc.strerror
-            else "os error"
-        )
+        plain_err = _safe_os_strerror(read_os_exc)
+        detail = plain_err if plain_err is not None else "os error"
         raise BenchError(f"known-IDs file cannot be read ({safe_type}: {detail})")
     if read_utf_exc is not None:
         safe_type = _safe_type_name(read_utf_exc, None)
-        raise BenchError(f"known-IDs file is not valid UTF-8 ({safe_type}: {read_utf_exc.reason})")
+        ok_reason, raw_reason = _safe_getattr(read_utf_exc, "reason")
+        plain_reason = (
+            _safe_str_value(raw_reason)
+            if ok_reason and isinstance(raw_reason, str)
+            else None
+        )
+        reason_detail = (
+            plain_reason
+            if plain_reason is not None and plain_reason.strip()
+            else "decode error"
+        )
+        raise BenchError(f"known-IDs file is not valid UTF-8 ({safe_type}: {reason_detail})")
     require(is_regular, "known-IDs file not found")
     stripped = raw.strip()
     require(bool(stripped), "known-IDs file is empty")
@@ -561,11 +569,8 @@ def _verify_resume_mark(
         if read_exc is not None:
             safe_unit = _safe_scrub(unit_id, known_genome_ids, fallback="unit")
             safe_type = _safe_type_name(read_exc, known_genome_ids)
-            detail = (
-                f"{safe_type}: {read_exc.strerror}"
-                if isinstance(read_exc.strerror, str) and read_exc.strerror
-                else safe_type
-            )
+            plain_err = _safe_os_strerror(read_exc)
+            detail = f"{safe_type}: {plain_err}" if plain_err is not None else safe_type
             read_failed = _safe_scrub(
                 f"refused: resume cannot read recorded result file for unit {safe_unit} ({detail})",
                 known_genome_ids,
@@ -588,18 +593,58 @@ class WorkUnit:
     payload: Any
 
 
-def _safe_str_value(obj: Any) -> str | None:
-    """Convert `obj` to str, propagating KeyboardInterrupt and returning None on other errors."""
+def _to_plain_str(val: str) -> str:
+    """Return an exact builtin `str`, stripping any `str` subclass overrides."""
+    if type(val) is str:
+        return val
+    return str.encode(val, "utf-8", "surrogatepass").decode("utf-8", "surrogatepass")
+
+
+def _safe_getattr(obj: Any, attr: str) -> tuple[bool, Any]:
+    """Read `getattr(obj, attr)`, propagating KeyboardInterrupt and returning `(False, None)` on other errors."""
     kbint: KeyboardInterrupt | None = None
+    ok = False
+    val: Any = None
     try:
-        return str(obj)
+        val = getattr(obj, attr)
+        ok = True
     except KeyboardInterrupt as exc:
         kbint = exc
     except BaseException:  # noqa: BLE001
-        return None
+        ok = False
     if kbint is not None:
         raise kbint
-    return None
+    return ok, val
+
+
+def _safe_str_value(obj: Any) -> str | None:
+    """Convert `obj` to a plain builtin str, propagating KeyboardInterrupt and returning None on other errors."""
+    kbint: KeyboardInterrupt | None = None
+    raw: Any = None
+    ok = False
+    try:
+        raw = str(obj)
+        if isinstance(raw, str):
+            raw = _to_plain_str(raw)
+            ok = type(raw) is str
+    except KeyboardInterrupt as exc:
+        kbint = exc
+    except BaseException:  # noqa: BLE001
+        ok = False
+    if kbint is not None:
+        raise kbint
+    return raw if ok else None
+
+
+def _safe_os_strerror(exc: OSError) -> str | None:
+    """Safely read `exc.strerror` as a non-empty plain builtin `str`, or None if unavailable."""
+    ok_err, raw_strerror = _safe_getattr(exc, "strerror")
+    if not ok_err or not isinstance(raw_strerror, str):
+        return None
+    plain = _safe_str_value(raw_strerror)
+    if plain is None or not plain.strip():
+        return None
+    return plain
 
 
 def _safe_scrub(
@@ -611,7 +656,8 @@ def _safe_scrub(
     """Scrub `text`, propagating KeyboardInterrupt and returning `fallback` on other errors."""
     kbint: KeyboardInterrupt | None = None
     try:
-        return scrub_genome_ids(text, known_genome_ids)
+        plain = _to_plain_str(text)
+        return _to_plain_str(scrub_genome_ids(plain, known_genome_ids))
     except KeyboardInterrupt as exc:
         kbint = exc
     except BaseException:  # noqa: BLE001
@@ -622,19 +668,23 @@ def _safe_scrub(
 
 
 def _safe_type_name(exc: BaseException, known_genome_ids: set[str] | None) -> str:
-    """Return a safe exception type name, replacing any name holding a listed ID with `error` or `stop`."""
+    """Return a safe plain-str exception type name, replacing any name holding a listed ID with `error` or `stop`."""
     fallback = "error" if isinstance(exc, Exception) else "stop"
     kbint: KeyboardInterrupt | None = None
     name: Any = None
+    ok = False
     try:
-        name = type(exc).__name__
+        raw_name = type(exc).__name__
+        if isinstance(raw_name, str):
+            name = _to_plain_str(raw_name)
+            ok = type(name) is str
     except KeyboardInterrupt as kb:
         kbint = kb
     except BaseException:  # noqa: BLE001
-        return fallback
+        ok = False
     if kbint is not None:
         raise kbint
-    if not isinstance(name, str) or not name.strip():
+    if not ok or not name.strip() or "\n" in name or "\r" in name:
         return fallback
     if known_genome_ids:
         low_name = name.lower()
@@ -650,9 +700,26 @@ def _is_zero_system_exit(exc: BaseException) -> bool:
     """Return True iff `exc` is SystemExit(0) or SystemExit(None)."""
     if not isinstance(exc, SystemExit):
         return False
-    if exc.code is None:
+    ok_code, exc_code = _safe_getattr(exc, "code")
+    if not ok_code:
+        return False
+    if exc_code is None:
         return True
-    return isinstance(exc.code, int) and not isinstance(exc.code, bool) and int(exc.code) == 0
+    if isinstance(exc_code, int) and not isinstance(exc_code, bool):
+        kbint: KeyboardInterrupt | None = None
+        ok_int = False
+        int_val = 1
+        try:
+            int_val = int(exc_code)
+            ok_int = True
+        except KeyboardInterrupt as kb:
+            kbint = kb
+        except BaseException:  # noqa: BLE001
+            ok_int = False
+        if kbint is not None:
+            raise kbint
+        return ok_int and int_val == 0
+    return False
 
 
 def _finalize_cli_line(msg: str, safe_type: str) -> str:
@@ -710,7 +777,11 @@ def _format_caught_exception_once(
         return "KeyboardInterrupt", None, msg
 
     if isinstance(exc, SystemExit):
-        exc_code = exc.code
+        ok_code, exc_code = _safe_getattr(exc, "code")
+        if not ok_code:
+            if for_cli:
+                return "SystemExit", 1, _finalize_cli_line(safe_type, safe_type)
+            return "SystemExit", None, f"runner exited ({safe_type})"
         if isinstance(exc_code, int) and not isinstance(exc_code, bool):
             raw_code = int(exc_code)
             cli_code = raw_code if 0 <= raw_code <= 255 else 1
@@ -753,7 +824,13 @@ def _format_caught_exception_once(
         return "GeneratorExit", None, msg
 
     if isinstance(exc, OSError):
-        detail = exc.strerror if isinstance(exc.strerror, str) and exc.strerror else "os error"
+        ok_err, raw_strerror = _safe_getattr(exc, "strerror")
+        if not ok_err:
+            if for_cli:
+                return "Exception", 1, _finalize_cli_line(safe_type, safe_type)
+            return "Exception", 1, f"runner I/O failed ({safe_type})"
+        plain_err = _safe_str_value(raw_strerror) if isinstance(raw_strerror, str) else None
+        detail = plain_err if plain_err is not None and plain_err.strip() else "os error"
         if for_cli:
             msg = _safe_scrub(f"{safe_type}: {detail}", known_genome_ids, fallback=safe_type)
             return "Exception", 1, _finalize_cli_line(msg, safe_type)
@@ -791,6 +868,73 @@ def _format_caught_exception_once(
     return "OtherStop", 1, msg
 
 
+def _format_fallback_outcome(
+    exc: BaseException,
+    known_genome_ids: set[str] | None,
+    *,
+    for_cli: bool,
+) -> tuple[str, int | None, str]:
+    """Return a safe fallback `(kind, exit_code, message)` using only the guarded type name."""
+    default_type = "error" if isinstance(exc, Exception) else "stop"
+    safe_type = default_type
+    kbint: KeyboardInterrupt | None = None
+    try:
+        candidate = _safe_type_name(exc, known_genome_ids)
+        if type(candidate) is str and candidate.strip():
+            safe_type = candidate
+    except KeyboardInterrupt as kb:
+        kbint = kb
+    except BaseException:  # noqa: BLE001
+        safe_type = default_type
+
+    if kbint is not None:
+        return (
+            "KeyboardInterrupt",
+            (130 if for_cli else None),
+            "run_lambda.py: refused: KeyboardInterrupt"
+            if for_cli
+            else "runner stopped (KeyboardInterrupt)",
+        )
+
+    if isinstance(exc, BenchError):
+        msg = f"run_lambda.py: refused: {safe_type}" if for_cli else safe_type
+        return "BenchError", 1, msg
+    if isinstance(exc, KeyboardInterrupt):
+        msg = (
+            f"run_lambda.py: refused: {safe_type}"
+            if for_cli
+            else f"runner stopped ({safe_type})"
+        )
+        return "KeyboardInterrupt", (130 if for_cli else None), msg
+    if isinstance(exc, SystemExit):
+        msg = (
+            f"run_lambda.py: refused: {safe_type}"
+            if for_cli
+            else f"runner exited ({safe_type})"
+        )
+        return "SystemExit", (1 if for_cli else None), msg
+    if isinstance(exc, GeneratorExit):
+        msg = (
+            f"run_lambda.py: refused: {safe_type}"
+            if for_cli
+            else f"runner stopped ({safe_type})"
+        )
+        return "GeneratorExit", (1 if for_cli else None), msg
+    if isinstance(exc, Exception):
+        msg = (
+            f"run_lambda.py: refused: {safe_type}"
+            if for_cli
+            else f"runner failed ({safe_type})"
+        )
+        return "Exception", 1, msg
+    msg = (
+        f"run_lambda.py: refused: {safe_type}"
+        if for_cli
+        else f"runner stopped ({safe_type})"
+    )
+    return "OtherStop", 1, msg
+
+
 def _format_caught_exception(
     exc: BaseException,
     known_genome_ids: set[str] | None,
@@ -799,22 +943,36 @@ def _format_caught_exception(
 ) -> tuple[str, int | None, str]:
     """Format and scrub a caught exception strictly after the caller's try/except closes."""
     kbint: KeyboardInterrupt | None = None
+    fmt_err: BaseException | None = None
     try:
-        return _format_caught_exception_once(exc, known_genome_ids, for_cli=for_cli)
+        return _format_caught_exception_once(
+            exc,
+            known_genome_ids,
+            for_cli=for_cli,
+        )
     except KeyboardInterrupt as kb:
         kbint = kb
+    except BaseException as err:  # noqa: BLE001
+        fmt_err = err
 
-    fallback_msg = (
-        "run_lambda.py: refused: KeyboardInterrupt"
-        if for_cli
-        else "runner stopped (KeyboardInterrupt)"
-    )
-    if kbint is None:
-        return "KeyboardInterrupt", (130 if for_cli else None), fallback_msg
-    try:
-        return _format_caught_exception_once(kbint, known_genome_ids, for_cli=for_cli)
-    except BaseException:  # noqa: BLE001
-        return "KeyboardInterrupt", (130 if for_cli else None), fallback_msg
+    if kbint is not None:
+        fallback_msg = (
+            "run_lambda.py: refused: KeyboardInterrupt"
+            if for_cli
+            else "runner stopped (KeyboardInterrupt)"
+        )
+        try:
+            return _format_caught_exception_once(
+                kbint,
+                known_genome_ids,
+                for_cli=for_cli,
+            )
+        except BaseException:  # noqa: BLE001
+            return "KeyboardInterrupt", (130 if for_cli else None), fallback_msg
+
+    if fmt_err is not None:
+        return _format_fallback_outcome(exc, known_genome_ids, for_cli=for_cli)
+    return _format_fallback_outcome(exc, known_genome_ids, for_cli=for_cli)
 
 
 class LambdaRunner:
@@ -879,16 +1037,20 @@ class LambdaRunner:
         safe_msg: str,
         *,
         keep_zero_exit_as_first: bool = True,
+        ignore_write_errors: bool = True,
     ) -> str:
+        write_err: Exception | None = None
         write_stop: BaseException | None = None
         try:
             if self.out_dir.is_dir():
                 safe_msg = self._write_failed(step, safe_msg)
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as exc:  # noqa: BLE001
+            write_err = exc
         except BaseException as exc:  # noqa: BLE001
             write_stop = exc
 
+        if write_err is not None and not ignore_write_errors:
+            write_stop = write_err
         if write_stop is None:
             return safe_msg
         if keep_zero_exit_as_first and _is_zero_system_exit(write_stop):
@@ -1002,11 +1164,8 @@ class LambdaRunner:
             done_rm_exc = exc
         if done_rm_exc is not None:
             safe_type = _safe_type_name(done_rm_exc, self.known_genome_ids)
-            detail = (
-                f"{safe_type}: {done_rm_exc.strerror}"
-                if isinstance(done_rm_exc.strerror, str) and done_rm_exc.strerror
-                else safe_type
-            )
+            plain_err = _safe_os_strerror(done_rm_exc)
+            detail = f"{safe_type}: {plain_err}" if plain_err is not None else safe_type
             done_rm_failed = _safe_scrub(
                 f"refused: cannot clear existing DONE sentinel ({detail})",
                 self.known_genome_ids,
@@ -1024,21 +1183,13 @@ class LambdaRunner:
                     f"invalid unit_id for checkpoint filename: unit at index {idx}",
                     self.known_genome_ids,
                 )
-                if self.out_dir.is_dir():
-                    try:
-                        msg = self._write_failed("unit_validate", msg)
-                    except OSError:
-                        pass
+                msg = self._write_failed_after_handler("unit_validate", msg)
                 raise BenchError(msg)
 
         sorted_units = sorted(units, key=lambda u: u.unit_id)
         if len({u.unit_id for u in sorted_units}) != len(sorted_units):
             msg = "duplicate unit_id"
-            if self.out_dir.is_dir():
-                try:
-                    msg = self._write_failed("unit_validate", msg)
-                except OSError:
-                    pass
+            msg = self._write_failed_after_handler("unit_validate", msg)
             raise BenchError(msg)
 
         mkdir_exc: OSError | None = None
@@ -1051,21 +1202,14 @@ class LambdaRunner:
             mkdir_exc = exc
         if mkdir_exc is not None:
             safe_type = _safe_type_name(mkdir_exc, self.known_genome_ids)
-            detail = (
-                f"{safe_type}: {mkdir_exc.strerror}"
-                if isinstance(mkdir_exc.strerror, str) and mkdir_exc.strerror
-                else safe_type
-            )
+            plain_err = _safe_os_strerror(mkdir_exc)
+            detail = f"{safe_type}: {plain_err}" if plain_err is not None else safe_type
             mkdir_failed = _safe_scrub(
                 f"refused: cannot create output directory ({detail})",
                 self.known_genome_ids,
                 fallback=f"refused: cannot create output directory ({safe_type})",
             )
-            if self.out_dir.is_dir():
-                try:
-                    mkdir_failed = self._write_failed("output_dir_mkdir", mkdir_failed)
-                except OSError:
-                    pass
+            mkdir_failed = self._write_failed_after_handler("output_dir_mkdir", mkdir_failed)
             raise BenchError(mkdir_failed)
 
         # Preflight: require known genome IDs, DB SHA-256 pin, valid role, provenance, and payload hashes
@@ -1096,9 +1240,10 @@ class LambdaRunner:
         except Exception as exc:  # noqa: BLE001
             preflight_exc = exc
         if preflight_exc is not None:
-            preflight_failed = self._write_failed(
+            preflight_failed = self._write_failed_after_handler(
                 "preflight",
                 _safe_exception_detail(preflight_exc, self.known_genome_ids),
+                ignore_write_errors=False,
             )
             raise BenchError(preflight_failed)
 
@@ -1113,13 +1258,18 @@ class LambdaRunner:
             except OSError as exc:
                 manifest_read_exc = exc
             if manifest_read_exc is not None:
-                manifest_resume_failed = self._write_failed(
+                manifest_resume_failed = self._write_failed_after_handler(
                     "manifest_resume_check",
                     _safe_exception_detail(manifest_read_exc, self.known_genome_ids),
+                    ignore_write_errors=False,
                 )
             elif prev_bytes != manifest_bytes:
                 msg = "refused: existing run-manifest.json differs; cannot resume with changed config, pins, or unit payloads"
-                manifest_resume_failed = self._write_failed("manifest_resume_check", msg)
+                manifest_resume_failed = self._write_failed_after_handler(
+                    "manifest_resume_check",
+                    msg,
+                    ignore_write_errors=False,
+                )
         else:
             _write_atomic(self.manifest_path, manifest_bytes)
         if manifest_resume_failed is not None:
@@ -1152,9 +1302,10 @@ class LambdaRunner:
                 resume_exc = exc
             if resume_exc is not None:
                 safe_unit = _safe_scrub(unit.unit_id, self.known_genome_ids, fallback="unit")
-                resume_failed = self._write_failed(
+                resume_failed = self._write_failed_after_handler(
                     f"resume_verify:{safe_unit}",
                     _safe_exception_detail(resume_exc, self.known_genome_ids),
+                    ignore_write_errors=False,
                 )
                 raise BenchError(resume_failed)
             if resumed_hashes is not None:
@@ -1232,7 +1383,11 @@ class LambdaRunner:
                 else:
                     safe_err = safe_type
                 _write_atomic(u_fail, f"unit={safe_unit}\nerror={safe_err}\n".encode("utf-8"))
-                self._write_failed(f"unit:{safe_unit}", safe_err)
+                self._write_failed_after_handler(
+                    f"unit:{safe_unit}",
+                    safe_err,
+                    ignore_write_errors=False,
+                )
                 unit_failed = _safe_scrub(
                     f"unit {safe_unit} failed: {safe_err}",
                     self.known_genome_ids,
@@ -1343,9 +1498,10 @@ class LambdaRunner:
         except Exception as exc:  # noqa: BLE001
             verify_exc = exc
         if verify_exc is not None:
-            verify_failed = self._write_failed(
+            verify_failed = self._write_failed_after_handler(
                 "result_verify",
                 _safe_exception_detail(verify_exc, self.known_genome_ids),
+                ignore_write_errors=False,
             )
             raise BenchError(verify_failed)
 
@@ -1362,9 +1518,10 @@ class LambdaRunner:
         except Exception as exc:  # noqa: BLE001
             manifest_hygiene_exc = exc
         if manifest_hygiene_exc is not None:
-            manifest_hygiene_failed = self._write_failed(
+            manifest_hygiene_failed = self._write_failed_after_handler(
                 "hygiene:run-manifest.json",
                 _safe_exception_detail(manifest_hygiene_exc, self.known_genome_ids),
+                ignore_write_errors=False,
             )
             raise BenchError(manifest_hygiene_failed)
 
@@ -1398,9 +1555,10 @@ class LambdaRunner:
             except Exception as exc:  # noqa: BLE001
                 unit_hygiene_exc = exc
             if unit_hygiene_exc is not None:
-                unit_hygiene_failed = self._write_failed(
+                unit_hygiene_failed = self._write_failed_after_handler(
                     f"hygiene:{safe_name}",
                     _safe_exception_detail(unit_hygiene_exc, self.known_genome_ids),
+                    ignore_write_errors=False,
                 )
                 raise BenchError(unit_hygiene_failed)
 
@@ -1424,9 +1582,10 @@ class LambdaRunner:
         except Exception as exc:  # noqa: BLE001
             done_exc = exc
         if done_exc is not None:
-            done_failed = self._write_failed(
+            done_failed = self._write_failed_after_handler(
                 "done_verify",
                 _safe_exception_detail(done_exc, self.known_genome_ids),
+                ignore_write_errors=False,
             )
             raise BenchError(done_failed)
         _write_atomic(self.done_path, ("\n".join(sum_lines) + "\n").encode("utf-8"))
@@ -1520,7 +1679,13 @@ def main(argv: list[str] | None = None) -> int:
     if caught is None:
         return 1
     _, exit_code, line = _format_caught_exception(caught, known_ids, for_cli=True)
-    print(line, file=sys.stderr)
+    print_interrupted = False
+    try:
+        print(line, file=sys.stderr)
+    except KeyboardInterrupt:
+        print_interrupted = True
+    if print_interrupted:
+        return 130
     return 1 if exit_code is None else exit_code
 
 

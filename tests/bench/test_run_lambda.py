@@ -47,6 +47,9 @@ from scripts.bench.run_lambda import (
     WorkUnit,
     _append_timing_row,
     _canonical_payload_repr,
+    _format_caught_exception_once,
+    _is_zero_system_exit,
+    _safe_str_value,
     _verify_resume_mark,
     _write_atomic,
     build_offline_env,
@@ -4434,6 +4437,14 @@ class LambdaRunnerTests(unittest.TestCase):
                 def __str__(self) -> str:
                     raise RuntimeError(f"generator str boom on {str_id}")
 
+            class _FailingStrCancelledError(asyncio.CancelledError):
+                def __str__(self) -> str:
+                    raise RuntimeError(f"cancelled str boom on {str_id}")
+
+            class _FailingStrSystemExit(SystemExit):
+                def __str__(self) -> str:
+                    raise RuntimeError(f"sysexit str boom on {str_id}")
+
             class _FailingStrCode:
                 def __init__(self, token: str) -> None:
                     self.token = token
@@ -4489,6 +4500,30 @@ class LambdaRunnerTests(unittest.TestCase):
                     lambda: _FailingStrGeneratorExit(f"orig gen {orig_id}"),
                     GeneratorExit,
                     "_FailingStrGeneratorExit",
+                    1,
+                    True,
+                ),
+                (
+                    "cancelled_error",
+                    lambda: _FailingStrCancelledError(f"orig cancel {orig_id}"),
+                    BenchError,
+                    "_FailingStrCancelledError",
+                    1,
+                    True,
+                ),
+                (
+                    "system_exit_subclass_text",
+                    lambda: _FailingStrSystemExit(f"orig sysexit {orig_id}"),
+                    SystemExit,
+                    "_FailingStrSystemExit",
+                    1,
+                    True,
+                ),
+                (
+                    "system_exit_subclass_bad_code",
+                    lambda: _FailingStrSystemExit(_FailingStrCode(orig_id)),
+                    SystemExit,
+                    "_FailingStrSystemExit",
                     1,
                     True,
                 ),
@@ -4882,6 +4917,71 @@ class LambdaRunnerTests(unittest.TestCase):
                         self.assertNotIn("Traceback", err_z.getvalue())
                         self.assertEqual(len(err_z.getvalue().strip().splitlines()), 1)
 
+            # 4. Non-zero SystemExit(1) during FAILED write propagates fresh SystemExit(1) and exits 1
+            nonzero_first_stops = (
+                ("runtime_error", lambda: RuntimeError(f"fail {dot_id}")),
+                ("keyboard_interrupt", lambda: KeyboardInterrupt(f"kb {dot_id}")),
+                ("system_exit_7", lambda: SystemExit(7)),
+            )
+            for first_label, make_first in nonzero_first_stops:
+                with self.subTest(layer="run_nonzero_write", first=first_label):
+                    out_nz = tdir / f"run_nz_{first_label}"
+                    out_nz.mkdir()
+                    runner_nz = _make_runner(out_nz)
+                    nz_calls = {"n": 0}
+
+                    def raise_one_on_write(step: str, detail: str) -> str:
+                        nz_calls["n"] += 1
+                        raise SystemExit(1)
+
+                    with mock.patch.object(runner_nz, "_run_impl", side_effect=make_first()):
+                        with mock.patch.object(runner_nz, "_write_failed", side_effect=raise_one_on_write):
+                            with self.assertRaises(SystemExit) as cm_nz:
+                                runner_nz.run([], lambda u, e, rd: None)
+                    self.assertEqual(nz_calls["n"], 1)
+                    exc_nz = cm_nz.exception
+                    self.assertIs(type(exc_nz), SystemExit)
+                    self.assertIs(type(exc_nz.code), int)
+                    self.assertEqual(exc_nz.code, 1)
+                    self.assertIsNone(exc_nz.__cause__)
+                    self.assertIsNone(exc_nz.__context__)
+                    tb_nz = "".join(traceback.format_exception(type(exc_nz), exc_nz, exc_nz.__traceback__))
+                    self.assertNotIn("During handling of the above exception", tb_nz)
+                    self.assertNotIn(dot_id, str(exc_nz))
+                    self.assertNotIn(dot_id, repr(exc_nz))
+                    self.assertNotIn(dot_id, tb_nz)
+
+                with self.subTest(layer="main_nonzero_write", first=first_label):
+                    out_nz_cli = tdir / f"main_nz_{first_label}"
+                    out_nz_cli.mkdir()
+                    nz_cli_calls = {"n": 0}
+
+                    def raise_one_on_cli_write(self_r, step: str, detail: str) -> str:
+                        nz_cli_calls["n"] += 1
+                        raise SystemExit(1)
+
+                    err_nz = io.StringIO()
+                    with mock.patch.object(LambdaRunner, "_run_impl", side_effect=make_first()):
+                        with mock.patch.object(LambdaRunner, "_write_failed", new=raise_one_on_cli_write):
+                            with contextlib.redirect_stderr(err_nz):
+                                rc_nz = lambda_main([
+                                    "--tool", "xgboost",
+                                    "--out", str(out_nz_cli),
+                                    "--split-scheme", "lineage",
+                                    "--time-provenance", TIME_PROVENANCE_RETRO_SAME_DB,
+                                    "--known-ids", str(ids_file),
+                                    "--offline",
+                                    "--dry-run",
+                                ])
+                    stderr_nz = err_nz.getvalue()
+                    self.assertEqual(nz_cli_calls["n"], 1)
+                    self.assertEqual(rc_nz, 1)
+                    self.assertNotIn("Traceback", stderr_nz)
+                    self.assertEqual(len(stderr_nz.strip().splitlines()), 1)
+                    self.assertTrue(stderr_nz.startswith("run_lambda.py: refused: "))
+                    self.assertNotIn("refused: refused:", stderr_nz.lower())
+                    self.assertNotIn(dot_id, stderr_nz)
+
     def test_second_keyboard_interrupt_during_formatting_leaves_context_and_stderr_clean(self):
         """A second KeyboardInterrupt (empty or carrying a listed ID) raised during str(exc),
         scrub_genome_ids, or formatting after a catch runs outside every except block
@@ -5183,24 +5283,546 @@ class LambdaRunnerTests(unittest.TestCase):
                 self.assertNotIn("During handling of the above exception", tb_fbm)
                 self.assertNotIn(dot_id_1, tb_fbm)
 
-            # 4. Static guard: handlers in run(), _write_failed_after_handler(), and main() contain zero calls
+            # 4. KeyboardInterrupt during main()'s stderr print line returns 130 with zero traceback or leak
+            for kb2_label, make_kb2 in kb2_variants:
+                for outer_mode in ("main_direct", "main_via_run"):
+                    # 4a. Raised inside sys.stderr.write
+                    with self.subTest(stage="print_stderr_write", outer=outer_mode, kb2=kb2_label):
+                        out_pw = tdir / f"print_write_{outer_mode}_{kb2_label}"
+                        out_pw.mkdir()
+                        written_chunks: list[str] = []
+
+                        class _InterruptingStderr:
+                            def write(self, text: str) -> int:
+                                written_chunks.append(text)
+                                raise make_kb2()
+
+                            def flush(self) -> None:
+                                pass
+
+                        patch_target = "run" if outer_mode == "main_direct" else "_run_impl"
+                        with mock.patch.object(
+                            LambdaRunner,
+                            patch_target,
+                            side_effect=RuntimeError(f"outer print fail {dot_id_1}"),
+                        ):
+                            with contextlib.redirect_stderr(_InterruptingStderr()):
+                                rc_pw = lambda_main(_make_cli_argv(out_pw))
+                        self.assertEqual(rc_pw, 130)
+                        joined_pw = "".join(written_chunks)
+                        self.assertNotIn("Traceback", joined_pw)
+                        for leaked in (dot_id_1, dot_id_2):
+                            self.assertNotIn(leaked, joined_pw)
+
+                    # 4b. Raised inside builtins.print when printing the CLI stderr line
+                    with self.subTest(stage="print_builtin", outer=outer_mode, kb2=kb2_label):
+                        out_pb = tdir / f"print_builtin_{outer_mode}_{kb2_label}"
+                        out_pb.mkdir()
+                        err_pb = io.StringIO()
+                        real_print = print
+                        print_calls = {"n": 0}
+
+                        def interrupting_print(*p_args, **p_kwargs):
+                            if p_kwargs.get("file") is sys.stderr:
+                                print_calls["n"] += 1
+                                raise make_kb2()
+                            return real_print(*p_args, **p_kwargs)
+
+                        patch_target = "run" if outer_mode == "main_direct" else "_run_impl"
+                        with mock.patch.object(
+                            LambdaRunner,
+                            patch_target,
+                            side_effect=RuntimeError(f"outer print fail {dot_id_1}"),
+                        ):
+                            with contextlib.redirect_stderr(err_pb):
+                                with mock.patch("builtins.print", side_effect=interrupting_print):
+                                    rc_pb = lambda_main(_make_cli_argv(out_pb))
+                        self.assertEqual(print_calls["n"], 1)
+                        self.assertEqual(rc_pb, 130)
+                        stderr_pb = err_pb.getvalue()
+                        self.assertNotIn("Traceback", stderr_pb)
+                        for leaked in (dot_id_1, dot_id_2):
+                            self.assertNotIn(leaked, stderr_pb)
+
+            # 5. Module-wide AST guard: every ExceptHandler across all functions in run_lambda.py contains zero calls
             rl_tree = ast.parse((REPO_ROOT / "scripts" / "bench" / "run_lambda.py").read_text(encoding="utf-8"))
-            checked_funcs: set[str] = set()
-            handler_calls: list[tuple[str, int]] = []
+            visited_funcs: set[str] = set()
+            handler_calls: list[tuple[str, int, str]] = []
             for node in ast.walk(rl_tree):
-                if isinstance(node, ast.FunctionDef) and node.name in {
-                    "run",
-                    "_write_failed_after_handler",
-                    "main",
-                }:
-                    checked_funcs.add(node.name)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    visited_funcs.add(node.name)
                     for sub in ast.walk(node):
                         if isinstance(sub, ast.ExceptHandler):
                             for inner in ast.walk(sub):
                                 if isinstance(inner, ast.Call):
-                                    handler_calls.append((node.name, inner.lineno))
-            self.assertEqual(checked_funcs, {"run", "_write_failed_after_handler", "main"})
+                                    handler_calls.append((node.name, inner.lineno, ast.unparse(inner)))
+            module_handler_calls = [
+                (sub.lineno, inner.lineno, ast.unparse(inner))
+                for sub in ast.walk(rl_tree)
+                if isinstance(sub, ast.ExceptHandler)
+                for inner in ast.walk(sub)
+                if isinstance(inner, ast.Call)
+            ]
+            required_funcs = {
+                "load_known_ids_file",
+                "_verify_resume_mark",
+                "_to_plain_str",
+                "_safe_getattr",
+                "_safe_str_value",
+                "_safe_os_strerror",
+                "_safe_scrub",
+                "_safe_type_name",
+                "_is_zero_system_exit",
+                "_format_caught_exception_once",
+                "_format_fallback_outcome",
+                "_format_caught_exception",
+                "_write_failed_after_handler",
+                "run",
+                "_run_impl",
+                "main",
+            }
+            self.assertTrue(required_funcs <= visited_funcs, f"missing functions: {required_funcs - visited_funcs}")
             self.assertEqual(handler_calls, [])
+            self.assertEqual(module_handler_calls, [])
+
+    def test_real_run_impl_zero_system_exit_during_failed_write_preserves_bench_error_and_exit_one(self):
+        """Driving real LambdaRunner._run_impl() (without mocking _run_impl) through both unit
+        failure and preflight failure when _write_failed raises SystemExit(0) or SystemExit(None)
+        preserves the first BenchError with empty __cause__ and __context__, exit code 1, single-line
+        scrubbed stderr without traceback, and zero listed IDs across run(), main(), and subprocess."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp).resolve()
+            xgb = load_adapter("xgboost")
+            dot_id = runtime_dot_id(seed=2026)
+            base_ids = set(synthetic_genome_ids(8, seed=2026, prefix="syn_ri"))
+            known_ids = base_ids | {dot_id}
+            ids_file = tdir / "known_ids.txt"
+            ids_file.write_text("\n".join(sorted(known_ids)) + "\n", encoding="utf-8")
+            missing_lock = tdir / f"missing_preflight_{dot_id}.lock"
+            real_run = LambdaRunner.run
+
+            def _make_runner(out_dir: Path, *, env_lock: Path | None = None) -> LambdaRunner:
+                return LambdaRunner(
+                    xgb,
+                    out_dir,
+                    split_scheme="lineage",
+                    time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                    offline=True,
+                    env_lock_path=env_lock,
+                    known_genome_ids=known_ids,
+                )
+
+            def exec_unit_boom(unit: WorkUnit, env: dict[str, str], rdir: Path) -> Path:
+                raise RuntimeError(f"real unit boom on {dot_id}")
+
+            zero_exits = (
+                ("zero_int", "0", lambda: SystemExit(0)),
+                ("zero_none", "None", lambda: SystemExit(None)),
+            )
+
+            sub_driver = "\n".join([
+                "import sys",
+                "sys.path.insert(0, '.')",
+                "from unittest import mock",
+                "from scripts.bench import run_lambda",
+                "branch = sys.argv[1]",
+                "zero_kind = sys.argv[2]",
+                "token = sys.argv[3]",
+                "argv = sys.argv[4:]",
+                "real_run = run_lambda.LambdaRunner.run",
+                "def fake_write(self_r, step, detail):",
+                "    raise SystemExit(0 if zero_kind == '0' else None)",
+                "def unit_exec(u, env, rdir):",
+                "    raise RuntimeError(f'sub unit boom on {token}')",
+                "def forward_run(self_r, _u, executor=None, **kw):",
+                "    return real_run(self_r, [run_lambda.WorkUnit('u1', 'p1')], unit_exec, **kw)",
+                "p_write = mock.patch.object(run_lambda.LambdaRunner, '_write_failed', new=fake_write)",
+                "p_run = mock.patch.object(run_lambda.LambdaRunner, 'run', new=forward_run) if branch == 'unit' else None",
+                "p_write.start()",
+                "if p_run is not None:",
+                "    p_run.start()",
+                "rc = run_lambda.main(argv)",
+                "if p_run is not None:",
+                "    p_run.stop()",
+                "p_write.stop()",
+                "sys.exit(rc)",
+            ])
+
+            for branch in ("unit", "preflight"):
+                for zero_label, zero_arg, make_zero in zero_exits:
+                    # 1. Direct real runner.run() -> real _run_impl()
+                    with self.subTest(layer="run", branch=branch, write_stop=zero_label):
+                        out_dir = tdir / f"ri_run_{branch}_{zero_label}"
+                        runner = _make_runner(
+                            out_dir,
+                            env_lock=missing_lock if branch == "preflight" else None,
+                        )
+                        calls = {"n": 0}
+
+                        def raise_zero(step: str, detail: str, fn=make_zero) -> str:
+                            calls["n"] += 1
+                            raise fn()
+
+                        units = [WorkUnit("u1", "p1")] if branch == "unit" else []
+                        exec_fn = exec_unit_boom if branch == "unit" else (lambda u, e, rd: None)
+                        with mock.patch.object(runner, "_write_failed", side_effect=raise_zero):
+                            with self.assertRaises(BenchError) as cm:
+                                runner.run(units, exec_fn)
+                        self.assertEqual(calls["n"], 1)
+                        exc = cm.exception
+                        self.assertIs(type(exc), BenchError)
+                        self.assertIsNone(exc.__cause__)
+                        self.assertIsNone(exc.__context__)
+                        tb_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+                        self.assertNotIn("During handling of the above exception", tb_text)
+                        self.assertIn("[genome_id]", str(exc))
+                        if branch == "unit":
+                            self.assertIn("unit u1 failed", str(exc))
+                        self.assertNotIn(dot_id, str(exc))
+                        self.assertNotIn(dot_id, repr(exc))
+                        self.assertNotIn(dot_id, tb_text)
+
+                    # 2. In-process main() -> real runner.run() -> real _run_impl()
+                    with self.subTest(layer="main", branch=branch, write_stop=zero_label):
+                        out_cli = tdir / f"ri_main_{branch}_{zero_label}"
+                        cli_argv = [
+                            "--tool", "xgboost",
+                            "--out", str(out_cli),
+                            "--split-scheme", "lineage",
+                            "--time-provenance", TIME_PROVENANCE_RETRO_SAME_DB,
+                            "--known-ids", str(ids_file),
+                            "--offline",
+                            "--dry-run",
+                        ]
+                        if branch == "preflight":
+                            cli_argv.extend(["--env-lock", str(missing_lock)])
+                        cli_calls = {"n": 0}
+
+                        def raise_zero_cli(self_r, step: str, detail: str, fn=make_zero) -> str:
+                            cli_calls["n"] += 1
+                            raise fn()
+
+                        def forward_unit_run(self_r, _u, executor=None, **kw):
+                            return real_run(self_r, [WorkUnit("u1", "p1")], exec_unit_boom, **kw)
+
+                        run_ctx = (
+                            mock.patch.object(LambdaRunner, "run", new=forward_unit_run)
+                            if branch == "unit"
+                            else contextlib.nullcontext()
+                        )
+                        err_buf = io.StringIO()
+                        with run_ctx:
+                            with mock.patch.object(LambdaRunner, "_write_failed", new=raise_zero_cli):
+                                with contextlib.redirect_stderr(err_buf):
+                                    rc = lambda_main(cli_argv)
+                        stderr_text = err_buf.getvalue()
+                        self.assertEqual(cli_calls["n"], 1)
+                        self.assertEqual(rc, 1)
+                        self.assertNotIn("Traceback", stderr_text)
+                        self.assertEqual(len(stderr_text.strip().splitlines()), 1)
+                        self.assertTrue(stderr_text.startswith("run_lambda.py: refused: "))
+                        self.assertNotIn("refused: refused:", stderr_text.lower())
+                        self.assertIn("[genome_id]", stderr_text)
+                        if branch == "unit":
+                            self.assertIn("unit u1 failed", stderr_text)
+                        self.assertNotIn(dot_id, stderr_text)
+
+                    # 3. Real subprocess end-to-end through real main(), run(), and _run_impl()
+                    with self.subTest(layer="subprocess", branch=branch, write_stop=zero_label):
+                        out_sub = tdir / f"ri_sub_{branch}_{zero_label}"
+                        sub_argv = [
+                            "--tool", "xgboost",
+                            "--out", str(out_sub),
+                            "--split-scheme", "lineage",
+                            "--time-provenance", TIME_PROVENANCE_RETRO_SAME_DB,
+                            "--known-ids", str(ids_file),
+                            "--offline",
+                            "--dry-run",
+                        ]
+                        if branch == "preflight":
+                            sub_argv.extend(["--env-lock", str(missing_lock)])
+                        proc = subprocess.run(
+                            [
+                                sys.executable, "-I", "-B", "-c", sub_driver,
+                                branch, zero_arg, dot_id, *sub_argv,
+                            ],
+                            cwd=str(REPO_ROOT),
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                        )
+                        self.assertEqual(proc.returncode, 1)
+                        self.assertEqual(proc.stdout, "")
+                        self.assertNotIn("Traceback", proc.stderr)
+                        self.assertEqual(len(proc.stderr.strip().splitlines()), 1)
+                        self.assertTrue(proc.stderr.startswith("run_lambda.py: refused: "))
+                        self.assertNotIn("refused: refused:", proc.stderr.lower())
+                        self.assertIn("[genome_id]", proc.stderr)
+                        if branch == "unit":
+                            self.assertIn("unit u1 failed", proc.stderr)
+                        self.assertNotIn(dot_id, proc.stderr)
+
+    def test_raising_attribute_reads_subclass_strings_and_first_pass_fallback(self):
+        """Plain str conversion in _safe_str_value, guarded SystemExit.code and OSError.strerror
+        reads, and the outer catch around _format_caught_exception_once keep zero listed IDs,
+        fresh raises with empty __cause__ and __context__, single-line stderr without traceback,
+        and exit code 1 across run() and main()."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp).resolve()
+            xgb = load_adapter("xgboost")
+            orig_id = runtime_dot_id(seed=2027)
+            read_id = "syn-badread-token-01"
+            base_ids = set(synthetic_genome_ids(8, seed=2027, prefix="syn_rd"))
+            known_ids = base_ids | {orig_id, read_id}
+            ids_file = tdir / "known_ids.txt"
+            ids_file.write_text("\n".join(sorted(known_ids)) + "\n", encoding="utf-8")
+
+            class _StripRaisingStr(str):
+                def strip(self, *args, **kwargs) -> str:
+                    raise RuntimeError(f"strip boom on {read_id}")
+
+            class _EvilStrReturnError(RuntimeError):
+                def __str__(self) -> str:
+                    return _StripRaisingStr(f"visible detail {orig_id}")
+
+            class _RaisingCodeSystemExit(SystemExit):
+                @property
+                def code(self):
+                    raise RuntimeError(f"code prop boom on {read_id}")
+
+            class _RaisingStrerrorOSError(OSError):
+                @property
+                def strerror(self):
+                    raise RuntimeError(f"strerror prop boom on {read_id}")
+
+            def _make_runner(out_dir: Path) -> LambdaRunner:
+                return LambdaRunner(
+                    xgb,
+                    out_dir,
+                    split_scheme="lineage",
+                    time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                    offline=True,
+                    known_genome_ids=known_ids,
+                )
+
+            def _make_cli_argv(out_dir: Path) -> list[str]:
+                return [
+                    "--tool", "xgboost",
+                    "--out", str(out_dir),
+                    "--split-scheme", "lineage",
+                    "--time-provenance", TIME_PROVENANCE_RETRO_SAME_DB,
+                    "--known-ids", str(ids_file),
+                    "--offline",
+                    "--dry-run",
+                ]
+
+            # 1. Direct helper checks (exact plain str, guarded .code, guarded .strerror)
+            plain_from_sub = _safe_str_value(_EvilStrReturnError())
+            self.assertIsNotNone(plain_from_sub)
+            self.assertIs(type(plain_from_sub), str)
+            self.assertEqual(plain_from_sub.strip(), f"visible detail {orig_id}")
+
+            plain_direct = _safe_str_value(_StripRaisingStr(f"direct {orig_id}"))
+            self.assertIsNotNone(plain_direct)
+            self.assertIs(type(plain_direct), str)
+            self.assertEqual(plain_direct.strip(), f"direct {orig_id}")
+
+            self.assertFalse(_is_zero_system_exit(_RaisingCodeSystemExit()))
+
+            kind_sc, code_sc, msg_sc = _format_caught_exception_once(
+                _RaisingCodeSystemExit(), known_ids, for_cli=False,
+            )
+            self.assertEqual((kind_sc, code_sc), ("SystemExit", None))
+            self.assertEqual(msg_sc, "runner exited (_RaisingCodeSystemExit)")
+            kind_sc_cli, code_sc_cli, msg_sc_cli = _format_caught_exception_once(
+                _RaisingCodeSystemExit(), known_ids, for_cli=True,
+            )
+            self.assertEqual((kind_sc_cli, code_sc_cli), ("SystemExit", 1))
+            self.assertEqual(msg_sc_cli, "run_lambda.py: refused: _RaisingCodeSystemExit")
+
+            kind_os, code_os, msg_os = _format_caught_exception_once(
+                _RaisingStrerrorOSError(), known_ids, for_cli=False,
+            )
+            self.assertEqual((kind_os, code_os), ("Exception", 1))
+            self.assertEqual(msg_os, "runner I/O failed (_RaisingStrerrorOSError)")
+            kind_os_cli, code_os_cli, msg_os_cli = _format_caught_exception_once(
+                _RaisingStrerrorOSError(), known_ids, for_cli=True,
+            )
+            self.assertEqual((kind_os_cli, code_os_cli), ("Exception", 1))
+            self.assertEqual(msg_os_cli, "run_lambda.py: refused: _RaisingStrerrorOSError")
+
+            # 2. All 3 raising reads + hostile str-subclass strerror through run() and main()
+            cases = (
+                (
+                    "str_subclass_strip_raises",
+                    lambda: _EvilStrReturnError(f"orig {orig_id}"),
+                    BenchError,
+                    "visible detail [genome_id]",
+                    "visible detail [genome_id]",
+                ),
+                (
+                    "system_exit_code_raises",
+                    lambda: _RaisingCodeSystemExit(f"orig {orig_id}"),
+                    SystemExit,
+                    "runner exited (_RaisingCodeSystemExit)",
+                    "_RaisingCodeSystemExit",
+                ),
+                (
+                    "oserror_strerror_raises",
+                    lambda: _RaisingStrerrorOSError(13, f"orig {orig_id}"),
+                    BenchError,
+                    "runner I/O failed (_RaisingStrerrorOSError)",
+                    "_RaisingStrerrorOSError",
+                ),
+                (
+                    "oserror_strerror_subclass_strip_raises",
+                    lambda: OSError(13, _StripRaisingStr(f"denied on {orig_id}")),
+                    BenchError,
+                    "runner I/O failed (PermissionError): denied on [genome_id]",
+                    "denied on [genome_id]",
+                ),
+            )
+
+            for label, make_exc, expected_cls, expected_run_sub, expected_cli_sub in cases:
+                # 2a. Through LambdaRunner.run()
+                with self.subTest(layer="run", case=label):
+                    out_dir = tdir / f"rd_run_{label}"
+                    out_dir.mkdir()
+                    runner = _make_runner(out_dir)
+                    orig = make_exc()
+                    with mock.patch.object(runner, "_run_impl", side_effect=orig):
+                        with self.assertRaises(expected_cls) as cm:
+                            runner.run([], lambda u, e, rd: None)
+                    caught = cm.exception
+                    self.assertIsNot(caught, orig)
+                    self.assertIs(type(caught), expected_cls)
+                    self.assertIsNone(caught.__cause__)
+                    self.assertIsNone(caught.__context__)
+                    tb_text = "".join(traceback.format_exception(type(caught), caught, caught.__traceback__))
+                    self.assertNotIn("During handling of the above exception", tb_text)
+                    self.assertIn(expected_run_sub, str(caught))
+                    for leaked in (orig_id, read_id):
+                        self.assertNotIn(leaked, str(caught))
+                        self.assertNotIn(leaked, repr(caught))
+                        self.assertNotIn(leaked, tb_text)
+                    self.assertTrue((out_dir / "FAILED").is_file())
+                    failed_text = (out_dir / "FAILED").read_text(encoding="utf-8")
+                    for leaked in (orig_id, read_id):
+                        self.assertNotIn(leaked, failed_text)
+
+                # 2b. Straight into main()
+                with self.subTest(layer="main_direct", case=label):
+                    out_d = tdir / f"rd_main_direct_{label}"
+                    err_d = io.StringIO()
+                    with mock.patch.object(LambdaRunner, "run", side_effect=make_exc()):
+                        with contextlib.redirect_stderr(err_d):
+                            rc_d = lambda_main(_make_cli_argv(out_d))
+                    stderr_d = err_d.getvalue()
+                    self.assertEqual(rc_d, 1)
+                    self.assertNotIn("Traceback", stderr_d)
+                    self.assertEqual(len(stderr_d.strip().splitlines()), 1)
+                    self.assertTrue(stderr_d.startswith("run_lambda.py: refused: "))
+                    self.assertNotIn("refused: refused:", stderr_d.lower())
+                    self.assertIn(expected_cli_sub, stderr_d)
+                    for leaked in (orig_id, read_id):
+                        self.assertNotIn(leaked, stderr_d)
+
+                # 2c. Through main() via real LambdaRunner.run()
+                with self.subTest(layer="main_via_run", case=label):
+                    out_r = tdir / f"rd_main_run_{label}"
+                    out_r.mkdir()
+                    err_r = io.StringIO()
+                    with mock.patch.object(LambdaRunner, "_run_impl", side_effect=make_exc()):
+                        with contextlib.redirect_stderr(err_r):
+                            rc_r = lambda_main(_make_cli_argv(out_r))
+                    stderr_r = err_r.getvalue()
+                    self.assertEqual(rc_r, 1)
+                    self.assertNotIn("Traceback", stderr_r)
+                    self.assertEqual(len(stderr_r.strip().splitlines()), 1)
+                    self.assertTrue(stderr_r.startswith("run_lambda.py: refused: "))
+                    self.assertNotIn("refused: refused:", stderr_r.lower())
+                    self.assertIn(expected_cli_sub, stderr_r)
+                    for leaked in (orig_id, read_id):
+                        self.assertNotIn(leaked, stderr_r)
+                    self.assertTrue((out_r / "FAILED").is_file())
+                    failed_r = (out_r / "FAILED").read_text(encoding="utf-8")
+                    for leaked in (orig_id, read_id):
+                        self.assertNotIn(leaked, failed_r)
+
+            # 3. Unexpected RuntimeError inside _format_caught_exception_once falls back to safe type name
+            first_pass_cases = (
+                ("runtime_error", lambda: RuntimeError(f"outer {orig_id}"), BenchError, "RuntimeError", 1),
+                ("bench_error", lambda: BenchError(f"outer {orig_id}"), BenchError, "BenchError", 1),
+                ("system_exit_str", lambda: SystemExit(f"outer {orig_id}"), SystemExit, "SystemExit", 1),
+                ("generator_exit", lambda: GeneratorExit(f"outer {orig_id}"), GeneratorExit, "GeneratorExit", 1),
+                ("cancelled_error", lambda: asyncio.CancelledError(f"outer {orig_id}"), BenchError, "CancelledError", 1),
+                ("keyboard_interrupt", lambda: KeyboardInterrupt(f"outer {orig_id}"), KeyboardInterrupt, "KeyboardInterrupt", 130),
+            )
+            for label, make_outer, expected_cls, expected_name, expected_rc in first_pass_cases:
+                with self.subTest(stage="first_pass_run", case=label):
+                    out_fp = tdir / f"fp_run_{label}"
+                    out_fp.mkdir()
+                    runner_fp = _make_runner(out_fp)
+                    orig_fp = make_outer()
+                    with mock.patch.object(runner_fp, "_run_impl", side_effect=orig_fp):
+                        with mock.patch(
+                            "scripts.bench.run_lambda._safe_str_value",
+                            side_effect=RuntimeError(f"first pass boom {read_id}"),
+                        ):
+                            with self.assertRaises(expected_cls) as cm_fp:
+                                runner_fp.run([], lambda u, e, rd: None)
+                    caught_fp = cm_fp.exception
+                    self.assertIsNot(caught_fp, orig_fp)
+                    self.assertIs(type(caught_fp), expected_cls)
+                    self.assertIsNone(caught_fp.__cause__)
+                    self.assertIsNone(caught_fp.__context__)
+                    tb_fp = "".join(traceback.format_exception(type(caught_fp), caught_fp, caught_fp.__traceback__))
+                    self.assertNotIn("During handling of the above exception", tb_fp)
+                    self.assertIn(expected_name, str(caught_fp))
+                    for leaked in (orig_id, read_id):
+                        self.assertNotIn(leaked, str(caught_fp))
+                        self.assertNotIn(leaked, repr(caught_fp))
+                        self.assertNotIn(leaked, tb_fp)
+                    if (out_fp / "FAILED").exists():
+                        failed_fp = (out_fp / "FAILED").read_text(encoding="utf-8")
+                        for leaked in (orig_id, read_id):
+                            self.assertNotIn(leaked, failed_fp)
+
+                with self.subTest(stage="first_pass_main", case=label):
+                    out_fpm = tdir / f"fp_main_{label}"
+                    err_fpm = io.StringIO()
+                    with mock.patch.object(LambdaRunner, "run", side_effect=make_outer()):
+                        with mock.patch(
+                            "scripts.bench.run_lambda._safe_str_value",
+                            side_effect=RuntimeError(f"first pass boom {read_id}"),
+                        ):
+                            with contextlib.redirect_stderr(err_fpm):
+                                rc_fpm = lambda_main(_make_cli_argv(out_fpm))
+                    stderr_fpm = err_fpm.getvalue()
+                    self.assertEqual(rc_fpm, expected_rc)
+                    self.assertNotIn("Traceback", stderr_fpm)
+                    self.assertEqual(len(stderr_fpm.strip().splitlines()), 1)
+                    self.assertEqual(stderr_fpm.strip(), f"run_lambda.py: refused: {expected_name}")
+                    for leaked in (orig_id, read_id):
+                        self.assertNotIn(leaked, stderr_fpm)
+
+            # 4. Even if _safe_type_name itself fails during fallback, safe error/stop fallback holds
+            with self.subTest(stage="first_pass_hostile_type_name"):
+                out_ht = tdir / "fp_hostile_type"
+                err_ht = io.StringIO()
+                with mock.patch.object(LambdaRunner, "run", side_effect=RuntimeError(f"outer {orig_id}")):
+                    with mock.patch(
+                        "scripts.bench.run_lambda._safe_type_name",
+                        side_effect=RuntimeError(f"type name boom {read_id}"),
+                    ):
+                        with contextlib.redirect_stderr(err_ht):
+                            rc_ht = lambda_main(_make_cli_argv(out_ht))
+                stderr_ht = err_ht.getvalue()
+                self.assertEqual(rc_ht, 1)
+                self.assertNotIn("Traceback", stderr_ht)
+                self.assertEqual(stderr_ht.strip(), "run_lambda.py: refused: error")
+                for leaked in (orig_id, read_id):
+                    self.assertNotIn(leaked, stderr_ht)
 
 
 if __name__ == "__main__":
