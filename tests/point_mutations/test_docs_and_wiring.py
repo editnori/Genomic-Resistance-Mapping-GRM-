@@ -100,6 +100,7 @@ RULE5_ALLOWLIST: dict[str, frozenset[str]] = {
         "SAME",
         "SAMN",
         "SCAN",
+        "SELF",
         "STOP",
         "YYYY",
         "ZERO",
