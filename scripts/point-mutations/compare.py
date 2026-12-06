@@ -365,69 +365,88 @@ class ExportDataset:
 
         mpath = self.path / "matrix.bin"
         expected_bytes = m_rows * m_words * 8
+        open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
         try:
-            with open(mpath, "rb") as fh:
-                st = os.fstat(fh.fileno())
-                _need((st.st_mode & 0o170000) == 0o100000, f"missing matrix.bin in {self.path}")
-                actual_bytes = int(st.st_size)
-                _need(actual_bytes == expected_bytes, "matrix.bin size mismatch")
-                if expected_bytes > 0:
-                    packed: np.ndarray = np.memmap(
-                        fh,
-                        dtype="<u8",
-                        mode="r",
-                        shape=(m_rows, m_words),
-                    )
-                else:
-                    packed = np.zeros((0, m_words), dtype="<u8")
-                packed.setflags(write=False)
-        except FileNotFoundError as exc:
+            fd = os.open(mpath, open_flags)
+        except OSError as exc:
             raise Refuse(f"missing matrix.bin in {self.path}") from exc
-        except (OSError, ValueError) as exc:
+        except ValueError as exc:
             raise Refuse(f"cannot read matrix.bin in {self.path}: {type(exc).__name__}") from exc
 
-        self.kmer_packed: np.ndarray | None = packed
-        self.verify_matrix_sha256()
+        try:
+            try:
+                st = os.fstat(fd)
+            except OSError as exc:
+                raise Refuse(f"cannot read matrix.bin in {self.path}: {type(exc).__name__}") from exc
+            _need((st.st_mode & 0o170000) == 0o100000, f"missing matrix.bin in {self.path}")
+            actual_bytes = int(st.st_size)
+            _need(actual_bytes == expected_bytes, "matrix.bin size mismatch")
+            try:
+                fh = os.fdopen(fd, "rb")
+            except OSError as exc:
+                raise Refuse(f"cannot read matrix.bin in {self.path}: {type(exc).__name__}") from exc
+        except BaseException:
+            os.close(fd)
+            raise
 
-    def verify_matrix_sha256(self) -> None:
-        """Hash the mapped `matrix.bin` bytes in blocks and refuse on digest mismatch."""
-        expected_bytes = self.n_rows * self.n_words * 8
+        step = max(1, int(_MATRIX_STREAM_BYTES))
+        with fh:
+            try:
+                if expected_bytes > 0:
+                    buf = bytearray(expected_bytes)
+                    with memoryview(buf) as view:
+                        pos = 0
+                        while pos < expected_bytes:
+                            end = min(pos + step, expected_bytes)
+                            n_read = fh.readinto(view[pos:end])
+                            if not n_read:
+                                raise Refuse("matrix.bin size mismatch")
+                            pos += n_read
+                    extra = fh.read(1)
+                    _need(len(extra) == 0, "matrix.bin size mismatch")
+                    ro_view = memoryview(buf).toreadonly()
+                    del buf
+                else:
+                    extra = fh.read(1)
+                    _need(len(extra) == 0, "matrix.bin size mismatch")
+                    ro_view = memoryview(b"").toreadonly()
+            except OSError as exc:
+                raise Refuse(f"cannot read matrix.bin in {self.path}: {type(exc).__name__}") from exc
+
         hasher = hashlib.sha256()
-        if expected_bytes > 0:
-            packed = self.kmer_packed
-            _need(packed is not None, "matrix.bin mapping is closed")
-            mm = getattr(packed, "_mmap", None)
-            if mm is not None:
-                mv = memoryview(mm)
-                try:
-                    total = len(mv)
-                    _need(total == expected_bytes, "matrix.bin size mismatch")
-                    step = max(1, int(_MATRIX_STREAM_BYTES))
-                    for start in range(0, total, step):
-                        hasher.update(mv[start : start + step])
-                finally:
-                    mv.release()
-            else:
-                contig = np.ascontiguousarray(packed, dtype="<u8")
-                mv = memoryview(contig)
-                try:
-                    mv_bytes = mv.cast("B")
-                    try:
-                        total = len(mv_bytes)
-                        _need(total == expected_bytes, "matrix.bin size mismatch")
-                        step = max(1, int(_MATRIX_STREAM_BYTES))
-                        for start in range(0, total, step):
-                            hasher.update(mv_bytes[start : start + step])
-                    finally:
-                        mv_bytes.release()
-                finally:
-                    mv.release()
+        total = len(ro_view)
+        _need(total == expected_bytes, "matrix.bin size mismatch")
+        for start in range(0, total, step):
+            hasher.update(ro_view[start : start + step])
         actual_sha = hasher.hexdigest()
-        _need(actual_sha == self.expected_matrix_sha256, "matrix.bin sha256 mismatch")
+        _need(actual_sha == expected_sha, "matrix.bin sha256 mismatch")
+
+        packed = np.frombuffer(ro_view, dtype="<u8").reshape((m_rows, m_words))
+        del ro_view
+
+        self._kmer_packed: np.ndarray | None = packed
+        self._closed: bool = False
+
+    @property
+    def kmer_packed(self) -> np.ndarray:
+        """Return the private read-only packed 31-mer matrix."""
+        if self._closed or self._kmer_packed is None:
+            raise ValueError("ExportDataset is closed")
+        return self._kmer_packed
+
+    @kmer_packed.setter
+    def kmer_packed(self, value: np.ndarray | None) -> None:
+        if value is None:
+            self._kmer_packed = None
+            self._closed = True
+        else:
+            self._kmer_packed = value
+            self._closed = False
 
     def close(self) -> None:
-        """Drop this dataset's reference to `kmer_packed` without force-unmapping live views."""
-        self.kmer_packed = None
+        """Drop this dataset's reference to `kmer_packed` while keeping live views valid."""
+        self._kmer_packed = None
+        self._closed = True
 
     def __enter__(self) -> "ExportDataset":
         return self
@@ -438,10 +457,10 @@ class ExportDataset:
     @property
     def kmer_dense(self) -> np.ndarray:
         """Unpack `kmer_packed` on demand as (n_samples, n_rows) uint8 without caching."""
+        packed = self.kmer_packed
         if self.n_rows == 0:
             return np.zeros((self.n, 0), dtype=np.uint8)
-        _need(self.kmer_packed is not None, "matrix.bin mapping is closed")
-        raw = np.ascontiguousarray(self.kmer_packed, dtype="<u8")
+        raw = np.ascontiguousarray(packed, dtype="<u8")
         bits = np.unpackbits(raw.view(np.uint8), axis=1, bitorder="little")[:, : self.n]
         return np.ascontiguousarray(bits.T, dtype=np.uint8)
 
@@ -1309,10 +1328,12 @@ def make_kmer31_arm(
     max_features: int = KMER_SCREEN_DEFAULT,
     standardize: bool = True,
 ) -> ArmSpec:
+    _ = export.kmer_packed
+
     def _build(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
-        _need(export.kmer_packed is not None, "matrix.bin mapping is closed")
+        packed = export.kmer_packed
         enc = Kmer31FoldEncoder(
-            kmer_packed=export.kmer_packed,
+            kmer_packed=packed,
             n_samples=export.n,
             floor=floor,
             max_features=max_features,
@@ -1919,7 +1940,6 @@ def main(argv: list[str] | None = None) -> int:
                 arms,
                 fold_file=args.fold_file,
             )
-            export.verify_matrix_sha256()
             try:
                 write_atomic(args.out, dump_report(report))
             except OSError as exc:
