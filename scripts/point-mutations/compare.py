@@ -71,6 +71,13 @@ DEFAULT_TOL = 1e-9
 DEFAULT_MAX_ITER = 60
 ZERO_COEF_TOL = 1e-12
 KMER_SCREEN_DEFAULT = 4000
+_MATRIX_STREAM_BYTES = 1 << 24
+_SCREEN_ROW_CHUNK = 4096
+_POPCOUNT_LUT = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
+_PATTERN_MIX_CACHE = (
+    np.random.default_rng(20261121).integers(1, 1 << 63, size=(2, 4096), dtype=np.uint64)
+    | np.uint64(1)
+)
 
 REPORT_KEYS = frozenset({
     "format",
@@ -352,26 +359,110 @@ class ExportDataset:
         if "duplicates" in m:
             _validate_duplicates(m["duplicates"], self.n)
 
+        self.expected_matrix_sha256: str = expected_sha
+        self.n_rows: int = m_rows
+        self.n_words: int = m_words
+
         mpath = self.path / "matrix.bin"
-        try:
-            is_file = mpath.is_file()
-        except (OSError, ValueError) as exc:
-            raise Refuse(f"cannot read matrix.bin in {self.path}: {type(exc).__name__}") from exc
-        _need(is_file, f"missing matrix.bin in {self.path}")
-        try:
-            mbytes = mpath.read_bytes()
-        except OSError as exc:
-            raise Refuse(f"cannot read matrix.bin in {self.path}: {type(exc).__name__}") from exc
         expected_bytes = m_rows * m_words * 8
-        _need(len(mbytes) == expected_bytes, "matrix.bin size mismatch")
-        actual_sha = hashlib.sha256(mbytes).hexdigest()
+        open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(mpath, open_flags)
+        except OSError as exc:
+            raise Refuse(f"missing matrix.bin in {self.path}") from exc
+        except ValueError as exc:
+            raise Refuse(f"cannot read matrix.bin in {self.path}: {type(exc).__name__}") from exc
+
+        try:
+            try:
+                st = os.fstat(fd)
+            except OSError as exc:
+                raise Refuse(f"cannot read matrix.bin in {self.path}: {type(exc).__name__}") from exc
+            _need((st.st_mode & 0o170000) == 0o100000, f"missing matrix.bin in {self.path}")
+            actual_bytes = int(st.st_size)
+            _need(actual_bytes == expected_bytes, "matrix.bin size mismatch")
+            try:
+                fh = os.fdopen(fd, "rb")
+            except OSError as exc:
+                raise Refuse(f"cannot read matrix.bin in {self.path}: {type(exc).__name__}") from exc
+        except BaseException:
+            os.close(fd)
+            raise
+
+        step = max(1, int(_MATRIX_STREAM_BYTES))
+        with fh:
+            try:
+                if expected_bytes > 0:
+                    buf = bytearray(expected_bytes)
+                    with memoryview(buf) as view:
+                        pos = 0
+                        while pos < expected_bytes:
+                            end = min(pos + step, expected_bytes)
+                            n_read = fh.readinto(view[pos:end])
+                            if not n_read:
+                                raise Refuse("matrix.bin size mismatch")
+                            pos += n_read
+                    extra = fh.read(1)
+                    _need(len(extra) == 0, "matrix.bin size mismatch")
+                    ro_view = memoryview(buf).toreadonly()
+                    del buf
+                else:
+                    extra = fh.read(1)
+                    _need(len(extra) == 0, "matrix.bin size mismatch")
+                    ro_view = memoryview(b"").toreadonly()
+            except OSError as exc:
+                raise Refuse(f"cannot read matrix.bin in {self.path}: {type(exc).__name__}") from exc
+
+        hasher = hashlib.sha256()
+        total = len(ro_view)
+        _need(total == expected_bytes, "matrix.bin size mismatch")
+        for start in range(0, total, step):
+            hasher.update(ro_view[start : start + step])
+        actual_sha = hasher.hexdigest()
         _need(actual_sha == expected_sha, "matrix.bin sha256 mismatch")
-        if m_rows > 0:
-            raw = np.frombuffer(mbytes, dtype="<u8").reshape((m_rows, m_words))
-            bits = np.unpackbits(raw.view(np.uint8), axis=1, bitorder="little")[:, : self.n]
-            self.kmer_dense: np.ndarray = np.ascontiguousarray(bits.T, dtype=np.uint8)
+
+        packed = np.frombuffer(ro_view, dtype="<u8").reshape((m_rows, m_words))
+        del ro_view
+
+        self._kmer_packed: np.ndarray | None = packed
+        self._closed: bool = False
+
+    @property
+    def kmer_packed(self) -> np.ndarray:
+        """Return the private read-only packed 31-mer matrix."""
+        if self._closed or self._kmer_packed is None:
+            raise ValueError("ExportDataset is closed")
+        return self._kmer_packed
+
+    @kmer_packed.setter
+    def kmer_packed(self, value: np.ndarray | None) -> None:
+        if value is None:
+            self._kmer_packed = None
+            self._closed = True
         else:
-            self.kmer_dense = np.zeros((self.n, 0), dtype=np.uint8)
+            self._kmer_packed = value
+            self._closed = False
+
+    def close(self) -> None:
+        """Drop this dataset's reference to `kmer_packed` while keeping live views valid."""
+        self._kmer_packed = None
+        self._closed = True
+
+    def __enter__(self) -> "ExportDataset":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    @property
+    def kmer_dense(self) -> np.ndarray:
+        """Unpack `kmer_packed` on demand as (n_samples, n_rows) uint8 without caching."""
+        packed = self.kmer_packed
+        if self.n_rows == 0:
+            return np.zeros((self.n, 0), dtype=np.uint8)
+        raw = np.ascontiguousarray(packed, dtype="<u8")
+        bits = np.unpackbits(raw.view(np.uint8), axis=1, bitorder="little")[:, : self.n]
+        return np.ascontiguousarray(bits.T, dtype=np.uint8)
 
     def split_entry(self, scheme: str) -> dict[str, Any] | None:
         splits = self.meta.get("splits")
@@ -593,17 +684,243 @@ def _chi_square_screen(
     return chosen
 
 
+def _pattern_mix(n_words: int) -> np.ndarray:
+    """Return deterministic odd uint64 mixing constants for `n_words` 64-bit words."""
+    if n_words <= _PATTERN_MIX_CACHE.shape[1]:
+        return _PATTERN_MIX_CACHE[:, :n_words]
+    return (
+        np.random.default_rng(20261121).integers(1, 1 << 63, size=(2, n_words), dtype=np.uint64)
+        | np.uint64(1)
+    )
+
+
+def _indices_to_words(indices: np.ndarray, n_samples: int, n_words: int) -> np.ndarray:
+    """Pack sample indices in [0, n_samples) into little-endian uint64 bitmask words."""
+    words = np.zeros(n_words, dtype="<u8")
+    idx = np.asarray(indices, dtype=np.int64)
+    if idx.size == 0:
+        return words
+    _need(idx.ndim == 1, "sample indices must be 1D")
+    _need(bool(np.all((idx >= 0) & (idx < n_samples))), "sample index out of range")
+    word_pos = idx >> 6
+    bit_vals = np.uint64(1) << (idx & 63).astype(np.uint64)
+    np.bitwise_or.at(words, word_pos, bit_vals)
+    return words
+
+
+def _popcount_u64(arr: np.ndarray) -> np.ndarray:
+    """Count set bits per row of a 2D uint64 array."""
+    if arr.shape[0] == 0:
+        return np.zeros(0, dtype=np.int64)
+    contig = np.ascontiguousarray(arr, dtype="<u8")
+    return _POPCOUNT_LUT[contig.view(np.uint8)].reshape(contig.shape[0], -1).sum(axis=1, dtype=np.int64)
+
+
+def _row_hash_u64(masked: np.ndarray) -> np.ndarray:
+    """Compute two deterministic 64-bit hashes per masked uint64 row."""
+    n_rows, n_words = masked.shape
+    if n_rows == 0:
+        return np.zeros((0, 2), dtype=np.uint64)
+    mix = _pattern_mix(n_words)
+    vals = np.asarray(masked, dtype=np.uint64)
+    out = np.zeros((n_rows, 2), dtype=np.uint64)
+    with np.errstate(over="ignore"):
+        for lane in range(2):
+            x = vals ^ mix[lane, :n_words]
+            x = (x ^ (x >> np.uint64(31))) * np.uint64(0x7FB5D329728EA185)
+            x = (x ^ (x >> np.uint64(27))) * np.uint64(0x81DADEF4BC2DD44D)
+            x = x ^ (x >> np.uint64(33))
+            acc = np.zeros(n_rows, dtype=np.uint64)
+            for j in range(n_words):
+                acc = (acc * np.uint64(0x9E3779B97F4A7C15)) ^ x[:, j]
+            out[:, lane] = acc
+    return out
+
+
+def _chi_square_screen_packed(
+    kmer_packed: np.ndarray,
+    n_samples: int,
+    train_idx: np.ndarray,
+    y_train: np.ndarray,
+    floor: int,
+    max_features: int,
+) -> np.ndarray:
+    """Fold-safe packed 31-mer candidate filter + chi-square top-k matching dense screening."""
+    m_rows, n_words = kmer_packed.shape
+    tr = np.asarray(train_idx, dtype=np.int64)
+    yb = np.asarray(y_train, dtype=bool)
+    _need(tr.ndim == 1 and yb.ndim == 1 and tr.shape[0] == yb.shape[0], "train_idx and y_train length mismatch")
+    n_train = int(tr.shape[0])
+    if m_rows == 0 or n_train == 0 or max_features <= 0:
+        return np.zeros(0, dtype=np.int64)
+    _need(bool(np.all((tr >= 0) & (tr < n_samples))), "train_idx out of range")
+    _need(np.unique(tr).shape[0] == n_train, "train_idx must not contain duplicate indices")
+
+    train_words = _indices_to_words(tr, n_samples, n_words)
+    pos_words = _indices_to_words(tr[yb], n_samples, n_words)
+    neg_words = _indices_to_words(tr[~yb], n_samples, n_words)
+
+    np_ = float(np.sum(yb))
+    nn = float(n_train) - np_
+    lo, hi = int(floor), n_train - int(floor)
+    chunk_rows = int(_SCREEN_ROW_CHUNK)
+    _need(chunk_rows >= 1, "screen chunk size must be >= 1")
+
+    cand_row_parts: list[np.ndarray] = []
+    cand_hash_parts: list[np.ndarray] = []
+    for start in range(0, m_rows, chunk_rows):
+        end = min(start + chunk_rows, m_rows)
+        block = np.asarray(kmer_packed[start:end], dtype="<u8")
+        masked = block & train_words
+        support = _popcount_u64(masked)
+        inside = np.flatnonzero((support >= lo) & (support <= hi))
+        if inside.size == 0:
+            continue
+        cand_row_parts.append(inside + start)
+        cand_hash_parts.append(_row_hash_u64(masked[inside]))
+
+    if not cand_row_parts:
+        return np.zeros(0, dtype=np.int64)
+
+    cand_rows = np.concatenate(cand_row_parts)
+    cand_hashes = np.concatenate(cand_hash_parts, axis=0)
+    del cand_row_parts, cand_hash_parts
+
+    # Deduplicate identical training patterns keeping lowest row index, verifying
+    # exact packed bits on every hash match so deduplication is collision-free.
+    sort_ord = np.lexsort((cand_rows, cand_hashes[:, 1], cand_hashes[:, 0]))
+    rows_s = cand_rows[sort_ord]
+    ha_s = cand_hashes[sort_ord, 0]
+    hb_s = cand_hashes[sort_ord, 1]
+    del cand_rows, cand_hashes, sort_ord
+
+    m_cand = int(rows_s.shape[0])
+    if m_cand == 1:
+        uniq = rows_s.copy()
+    else:
+        same_prev = (ha_s[1:] == ha_s[:-1]) & (hb_s[1:] == hb_s[:-1])
+        is_first = np.empty(m_cand, dtype=bool)
+        is_first[0] = True
+        is_first[1:] = ~same_prev
+        keep = is_first.copy()
+
+        dup_pos = np.flatnonzero(~is_first)
+        if dup_pos.size > 0:
+            first_indices = np.where(is_first, np.arange(m_cand, dtype=np.int64), 0)
+            bucket_start = np.maximum.accumulate(first_indices)
+            rep_pos = bucket_start[dup_pos]
+
+            collision_buckets: set[int] = set()
+            for s in range(0, dup_pos.size, chunk_rows):
+                e = min(s + chunk_rows, dup_pos.size)
+                dp = dup_pos[s:e]
+                rp = rep_pos[s:e]
+                dup_pats = np.asarray(kmer_packed[rows_s[dp]], dtype="<u8") & train_words
+                rep_pats = np.asarray(kmer_packed[rows_s[rp]], dtype="<u8") & train_words
+                exact_match = np.all(dup_pats == rep_pats, axis=1)
+                if not bool(np.all(exact_match)):
+                    for b_start in np.unique(rp[~exact_match]):
+                        collision_buckets.add(int(b_start))
+
+            if collision_buckets:
+                for b_start in sorted(collision_buckets):
+                    b_end = b_start + 1
+                    while b_end < m_cand and not is_first[b_end]:
+                        b_end += 1
+                    b_rows = rows_s[b_start:b_end]
+                    b_pats = np.asarray(kmer_packed[b_rows], dtype="<u8") & train_words
+                    seen_pats: set[bytes] = {b_pats[0].tobytes()}
+                    for off in range(1, b_rows.shape[0]):
+                        key = b_pats[off].tobytes()
+                        if key not in seen_pats:
+                            seen_pats.add(key)
+                            keep[b_start + off] = True
+
+        uniq = rows_s[keep]
+        uniq.sort()
+    del rows_s, ha_s, hb_s
+
+    a = np.zeros(uniq.shape[0], dtype=np.float64)
+    b = np.zeros(uniq.shape[0], dtype=np.float64)
+    for s in range(0, uniq.shape[0], chunk_rows):
+        e = min(s + chunk_rows, uniq.shape[0])
+        block_u = np.asarray(kmer_packed[uniq[s:e]], dtype="<u8")
+        a[s:e] = _popcount_u64(block_u & pos_words).astype(np.float64)
+        b[s:e] = _popcount_u64(block_u & neg_words).astype(np.float64)
+
+    c = np_ - a
+    d = nn - b
+    denom = (a + b) * (c + d) * np_ * nn
+    diff = a * d - b * c
+    scores = np.zeros(uniq.shape[0], dtype=np.float64)
+    nz = denom != 0.0
+    scores[nz] = float(n_train) * (diff[nz] * diff[nz]) / denom[nz]
+
+    order = np.lexsort((uniq, -scores))
+    chosen = uniq[order[:max_features]]
+    chosen.sort()
+    return chosen
+
+
+def _unpack_selected_rows(
+    kmer_packed: np.ndarray,
+    row_indices: np.ndarray,
+    sample_idx: np.ndarray,
+    n_samples: int,
+) -> np.ndarray:
+    """Unpack only `row_indices` for `sample_idx` into a (len(sample_idx), len(row_indices)) float64 array."""
+    s_idx = np.asarray(sample_idx, dtype=np.int64)
+    r_idx = np.asarray(row_indices, dtype=np.int64)
+    if r_idx.size == 0:
+        return np.zeros((s_idx.shape[0], 0), dtype=np.float64)
+    if s_idx.size == 0:
+        return np.zeros((0, r_idx.shape[0]), dtype=np.float64)
+    _need(bool(np.all((s_idx >= 0) & (s_idx < n_samples))), "sample index out of range")
+    sub = np.ascontiguousarray(kmer_packed[r_idx], dtype="<u8")
+    bits = np.unpackbits(sub.view(np.uint8), axis=1, bitorder="little")[:, :n_samples]
+    return np.asfortranarray(bits[:, s_idx].T, dtype=np.float64)
+
+
 class Kmer31FoldEncoder:
     """Fold-safe 31-mer screener and standardizer built on `grm export` binary matrix."""
 
     def __init__(
         self,
-        kmer_dense: np.ndarray,
-        floor: int,
+        kmer_dense: np.ndarray | None = None,
+        floor: int = 1,
         max_features: int = KMER_SCREEN_DEFAULT,
         standardize: bool = True,
+        *,
+        kmer_packed: np.ndarray | None = None,
+        n_samples: int | None = None,
     ) -> None:
-        self._dense = kmer_dense
+        if kmer_packed is not None:
+            _need(kmer_dense is None, "provide either kmer_dense or kmer_packed, not both")
+            _need(n_samples is not None and _is_strict_int(n_samples) and n_samples >= 0, "packed mode requires n_samples >= 0")
+            _need(
+                kmer_packed.ndim == 2 and kmer_packed.dtype.kind == "u" and kmer_packed.dtype.itemsize == 8,
+                "kmer_packed must be a 2D uint64 array",
+            )
+            _need(kmer_packed.shape[1] == (n_samples + 63) // 64, "kmer_packed word width does not match n_samples")
+            self._packed: np.ndarray | None = kmer_packed
+            self._n_samples: int = n_samples
+            self._dense: np.ndarray | None = None
+        else:
+            _need(kmer_dense is not None and kmer_dense.ndim == 2, "kmer matrix must be 2D")
+            if n_samples is not None:
+                _need(_is_strict_int(n_samples) and n_samples >= 0, "packed mode requires n_samples >= 0")
+                _need(
+                    kmer_dense.dtype.kind == "u" and kmer_dense.dtype.itemsize == 8,
+                    "kmer_packed must be a 2D uint64 array",
+                )
+                _need(kmer_dense.shape[1] == (n_samples + 63) // 64, "kmer_packed word width does not match n_samples")
+                self._packed = kmer_dense
+                self._n_samples = n_samples
+                self._dense = None
+            else:
+                self._packed = None
+                self._n_samples = int(kmer_dense.shape[0])
+                self._dense = kmer_dense
         self.floor = int(floor)
         self.max_features = int(max_features)
         self.standardize = bool(standardize)
@@ -613,18 +930,44 @@ class Kmer31FoldEncoder:
         self.fitted_: bool = False
 
     def fit(self, train_idx: np.ndarray, y_train: np.ndarray) -> "Kmer31FoldEncoder":
-        X_tr_bin = self._dense[train_idx]
-        self.selected_cols_ = _chi_square_screen(X_tr_bin, y_train, self.floor, self.max_features)
-        if self.selected_cols_.size == 0:
-            self.mean_ = np.zeros(0, dtype=np.float64)
-            self.scale_ = np.zeros(0, dtype=np.float64)
-        else:
-            X_sel = X_tr_bin[:, self.selected_cols_].astype(np.float64)
-            if self.standardize:
-                self.mean_, self.scale_ = FT._fit_standardizer(X_sel)
+        if self._packed is not None:
+            self.selected_cols_ = _chi_square_screen_packed(
+                self._packed,
+                self._n_samples,
+                train_idx,
+                y_train,
+                self.floor,
+                self.max_features,
+            )
+            if self.selected_cols_.size == 0:
+                self.mean_ = np.zeros(0, dtype=np.float64)
+                self.scale_ = np.zeros(0, dtype=np.float64)
             else:
-                self.mean_ = np.zeros(X_sel.shape[1], dtype=np.float64)
-                self.scale_ = np.ones(X_sel.shape[1], dtype=np.float64)
+                X_sel = _unpack_selected_rows(
+                    self._packed,
+                    self.selected_cols_,
+                    train_idx,
+                    self._n_samples,
+                )
+                if self.standardize:
+                    self.mean_, self.scale_ = FT._fit_standardizer(X_sel)
+                else:
+                    self.mean_ = np.zeros(X_sel.shape[1], dtype=np.float64)
+                    self.scale_ = np.ones(X_sel.shape[1], dtype=np.float64)
+        else:
+            assert self._dense is not None
+            X_tr_bin = self._dense[train_idx]
+            self.selected_cols_ = _chi_square_screen(X_tr_bin, y_train, self.floor, self.max_features)
+            if self.selected_cols_.size == 0:
+                self.mean_ = np.zeros(0, dtype=np.float64)
+                self.scale_ = np.zeros(0, dtype=np.float64)
+            else:
+                X_sel = X_tr_bin[:, self.selected_cols_].astype(np.float64)
+                if self.standardize:
+                    self.mean_, self.scale_ = FT._fit_standardizer(X_sel)
+                else:
+                    self.mean_ = np.zeros(X_sel.shape[1], dtype=np.float64)
+                    self.scale_ = np.ones(X_sel.shape[1], dtype=np.float64)
         self.fitted_ = True
         return self
 
@@ -632,7 +975,11 @@ class Kmer31FoldEncoder:
         _need(self.fitted_, "Kmer31FoldEncoder must be fitted before transform")
         if self.selected_cols_.size == 0:
             return np.zeros((idx.shape[0], 0), dtype=np.float64)
-        X = self._dense[idx][:, self.selected_cols_].astype(np.float64)
+        if self._packed is not None:
+            X = _unpack_selected_rows(self._packed, self.selected_cols_, idx, self._n_samples)
+        else:
+            assert self._dense is not None
+            X = self._dense[idx][:, self.selected_cols_].astype(np.float64)
         if not self.standardize:
             return X
         return FT._apply_standardizer(X, self.mean_, self.scale_)
@@ -981,8 +1328,17 @@ def make_kmer31_arm(
     max_features: int = KMER_SCREEN_DEFAULT,
     standardize: bool = True,
 ) -> ArmSpec:
+    _ = export.kmer_packed
+
     def _build(train_idx: np.ndarray, eval_idx: np.ndarray, y_train: np.ndarray):
-        enc = Kmer31FoldEncoder(export.kmer_dense, floor=floor, max_features=max_features, standardize=standardize)
+        packed = export.kmer_packed
+        enc = Kmer31FoldEncoder(
+            kmer_packed=packed,
+            n_samples=export.n,
+            floor=floor,
+            max_features=max_features,
+            standardize=standardize,
+        )
         enc.fit(train_idx, y_train)
         return enc.transform(train_idx), enc.transform(eval_idx), enc
 
@@ -1558,36 +1914,36 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     try:
-        export = ExportDataset(args.export)
-        _, _, floor, _ = load_folds(export, args.scheme, args.seed, fold_file=args.fold_file)
-        fold_doc = _read_json_object(Path(args.fold_file), "fold file")[0] if args.fold_file else None
-        arms: list[ArmSpec] = [make_kmer31_arm(export, floor=floor)]
-        if args.variants:
-            aligned_vars, vdoc = _load_variants_manifest(args.variants, export)
-            target_genes = vdoc.get("target_genes")
-            regions = vdoc.get("regions")
-            arms.append(make_protein_variant_arm(aligned_vars, target_genes=target_genes))
-            if target_genes:
-                arms.append(make_burden_arm(aligned_vars, target_genes=target_genes, regions=regions))
-        for fpath in args.foundation:
-            adapter = FT.FoundationScoreAdapter(
-                fpath,
-                export_meta=export.meta,
-                fold_doc=fold_doc,
-                pca_components=args.pca_components,
+        with ExportDataset(args.export) as export:
+            _, _, floor, _ = load_folds(export, args.scheme, args.seed, fold_file=args.fold_file)
+            fold_doc = _read_json_object(Path(args.fold_file), "fold file")[0] if args.fold_file else None
+            arms: list[ArmSpec] = [make_kmer31_arm(export, floor=floor)]
+            if args.variants:
+                aligned_vars, vdoc = _load_variants_manifest(args.variants, export)
+                target_genes = vdoc.get("target_genes")
+                regions = vdoc.get("regions")
+                arms.append(make_protein_variant_arm(aligned_vars, target_genes=target_genes))
+                if target_genes:
+                    arms.append(make_burden_arm(aligned_vars, target_genes=target_genes, regions=regions))
+            for fpath in args.foundation:
+                adapter = FT.FoundationScoreAdapter(
+                    fpath,
+                    export_meta=export.meta,
+                    fold_doc=fold_doc,
+                    pca_components=args.pca_components,
+                )
+                arms.append(make_foundation_arm(adapter))
+            report, _ = compare_representations(
+                export,
+                args.scheme,
+                args.seed,
+                arms,
+                fold_file=args.fold_file,
             )
-            arms.append(make_foundation_arm(adapter))
-        report, _ = compare_representations(
-            export,
-            args.scheme,
-            args.seed,
-            arms,
-            fold_file=args.fold_file,
-        )
-        try:
-            write_atomic(args.out, dump_report(report))
-        except OSError as exc:
-            raise Refuse(f"cannot write output ({type(exc).__name__})") from exc
+            try:
+                write_atomic(args.out, dump_report(report))
+            except OSError as exc:
+                raise Refuse(f"cannot write output ({type(exc).__name__})") from exc
     except (Refuse, EA.AuditError, FT.FeatureError) as exc:
         msg = " ".join(str(exc).splitlines())
         print(f"compare.py: refused: {msg}", file=sys.stderr)
