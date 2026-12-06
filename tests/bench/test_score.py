@@ -88,7 +88,9 @@ from scripts.bench.score import (
     _interval_from_valid,
     _percentile_95_indices,
     _r12,
+    _score_projected_endpoint,
     _strip_file_endings,
+    _summarize_tier,
     bounds_under_uncalled,
     check_zero_id_hygiene,
     clopper_pearson_ci,
@@ -1739,6 +1741,375 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         for key_name in (unlisted_dot_two, unlisted_hyphen):
             self.assertNotIn(key_name, str(cm_two.exception))
             self.assertNotIn(key_name, repr(cm_two.exception))
+
+    def test_lineage_comparator_bootstrap_uses_only_pairwise_eligible_endpoints(self):
+        """Lineage-clustered comparator intervals use strictly the pairwise-eligible
+        endpoints matching the comparator point estimate, stay independent per
+        comparator, and leave the tool's own metric intervals unchanged."""
+        tb = load_adapter("tbprofiler")
+        prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
+
+        def _clustered_endpoint(
+            dataset: str,
+            drug: str,
+            *,
+            gids: tuple[str, ...],
+            tool_r_clusters: int,
+            tool_s_clusters: int,
+            comparator_specs: dict[str, tuple[int, int, int, int]],
+        ) -> ProjectedEndpoint:
+            # 20 lineage clusters x (2 R + 2 S) = 80 isolates (40 R, 40 S).
+            n_clusters = 20
+            truth = tuple([True] * (2 * n_clusters) + [False] * (2 * n_clusters))
+            lineages = tuple([g for g in range(n_clusters) for _ in range(2)] * 2)
+            tool_calls = tuple(
+                ["R" if (i // 2) < tool_r_clusters else "S" for i in range(2 * n_clusters)]
+                + ["S" if (i // 2) < tool_s_clusters else "R" for i in range(2 * n_clusters)]
+            )
+            comp_calls: dict[str, tuple[str, ...]] = {}
+            for cname, (nc_r, nc_s, l_r_ok, l_s_ok) in comparator_specs.items():
+                r_part = [
+                    "no_call" if i < nc_r else ("R" if (i // 2) < l_r_ok else "S")
+                    for i in range(2 * n_clusters)
+                ]
+                s_part = [
+                    "no_call" if i < nc_s else ("S" if (i // 2) < l_s_ok else "R")
+                    for i in range(2 * n_clusters)
+                ]
+                comp_calls[cname] = tuple(r_part + s_part)
+            return ProjectedEndpoint(
+                dataset=dataset,
+                species_slug="mycobacterium_tuberculosis",
+                canonical_drug=drug,
+                split_scheme="lineage",
+                selection_role=SELECTION_ROLE_INTERNAL_CV,
+                support_tier=TIER_SUPPORTED_PRIMARY,
+                unsupported_reason="-",
+                reading="who_assoc",
+                genome_ids=gids,
+                truth=truth,
+                lineages=lineages,
+                calls=tool_calls,
+                fold_of=tuple(0 for _ in gids),
+                comparator_calls=comp_calls,
+                in_m=False,
+            )
+
+        gids_a1 = tuple(synthetic_genome_ids(80, seed=9101, prefix="syn_cmp_a"))
+        gids_a2 = tuple(synthetic_genome_ids(80, seed=9103, prefix="syn_cmp_c"))
+        gids_b = tuple(synthetic_genome_ids(80, seed=9102, prefix="syn_cmp_b"))
+
+        # ep_a1: tool-eligible (40 R, 40 S); scm eligible (40 R, 40 S, tool ahead +0.225);
+        # lasso ineligible (24 R, 40 S, tool far ahead); boost ineligible (40 R, 24 S).
+        ep_a1 = _clustered_endpoint(
+            "mycobacterium_tuberculosis__rifampin",
+            "rifampin",
+            gids=gids_a1,
+            tool_r_clusters=18,
+            tool_s_clusters=19,
+            comparator_specs={
+                "scm:lineage": (0, 0, 13, 15),
+                "lasso:lineage": (16, 0, 12, 10),
+                "boost:lineage": (0, 16, 20, 20),
+            },
+        )
+        # ep_a2: tool-eligible (40 R, 40 S); scm eligible (40 R, 40 S, tool ahead +0.325);
+        # lasso ineligible (40 R, 24 S, tool far ahead); boost ineligible (24 R, 40 S).
+        ep_a2 = _clustered_endpoint(
+            "mycobacterium_tuberculosis__ethambutol",
+            "ethambutol",
+            gids=gids_a2,
+            tool_r_clusters=19,
+            tool_s_clusters=19,
+            comparator_specs={
+                "scm:lineage": (0, 0, 12, 13),
+                "lasso:lineage": (0, 16, 10, 12),
+                "boost:lineage": (16, 0, 20, 20),
+            },
+        )
+        # ep_b: tool-eligible (40 R, 40 S); scm ineligible (40 R, 24 S, learner much better);
+        # lasso eligible (40 R, 40 S, learner ahead -0.35); boost ineligible (24 R, 40 S).
+        ep_b = _clustered_endpoint(
+            "mycobacterium_tuberculosis__kanamycin",
+            "kanamycin",
+            gids=gids_b,
+            tool_r_clusters=11,
+            tool_s_clusters=12,
+            comparator_specs={
+                "scm:lineage": (0, 16, 20, 20),
+                "lasso:lineage": (0, 0, 18, 19),
+                "boost:lineage": (16, 0, 20, 20),
+            },
+        )
+        ep_a1_no_comp = dataclasses.replace(ep_a1, comparator_calls=None)
+        ep_a2_no_comp = dataclasses.replace(ep_a2, comparator_calls=None)
+        ep_b_no_comp = dataclasses.replace(ep_b, comparator_calls=None)
+
+        known_ids = set(gids_a1) | set(gids_a2) | set(gids_b)
+        doc_all = score_pretrained_cohort(
+            tb, [ep_a1, ep_a2, ep_b], split_scheme="lineage", time_provenance=prov, known_genome_ids=known_ids
+        )
+        doc_only_a = score_pretrained_cohort(
+            tb, [ep_a1, ep_a2], split_scheme="lineage", time_provenance=prov, known_genome_ids=set(gids_a1) | set(gids_a2)
+        )
+        doc_only_b = score_pretrained_cohort(
+            tb, [ep_b], split_scheme="lineage", time_provenance=prov, known_genome_ids=set(gids_b)
+        )
+        doc_tool_baseline = score_pretrained_cohort(
+            tb,
+            [ep_a1_no_comp, ep_a2_no_comp, ep_b_no_comp],
+            split_scheme="lineage",
+            time_provenance=prov,
+            known_genome_ids=known_ids,
+        )
+
+        sum_all = doc_all["summary_primary"]
+        sum_a = doc_only_a["summary_primary"]
+        sum_b = doc_only_b["summary_primary"]
+        sum_base = doc_tool_baseline["summary_primary"]
+        seed_key = "grm-bench-v1|tbprofiler|who_assoc|lineage|supported_primary|lineage"
+
+        # 1. Comparator scm:lineage uses ONLY [ep_a1, ep_a2] (n_endpoints == 2, multi-endpoint median)
+        #    and matches [ep_a1, ep_a2]-only interval exactly.
+        scm_all = sum_all["pairwise_common_support"]["scm:lineage"]["ba_diff_tool_minus_learner"]
+        scm_only_a = sum_a["pairwise_common_support"]["scm:lineage"]["ba_diff_tool_minus_learner"]
+        self.assertEqual(scm_all["n_endpoints"], 2)
+        self.assertEqual(scm_all, scm_only_a)
+        self.assertIsNotNone(scm_all["median_ba_diff_ci_lo"])
+        self.assertIsNotNone(scm_all["median_ba_diff_ci_hi"])
+        self.assertLess(scm_all["median_ba_diff_ci_lo"], scm_all["median_ba_diff_ci_hi"])
+        self.assertEqual(
+            sum_all["lineage_bootstrap"]["median_comparator_diffs"]["scm:lineage"],
+            lineage_cluster_bootstrap([ep_a1, ep_a2], seed_key)["median_comparator_diffs"]["scm:lineage"],
+        )
+        self.assertIn("scm:lineage", sum_all["lineage_bootstrap"]["per_endpoint"][ep_a1.dataset]["comparator_diffs"])
+        self.assertIn("scm:lineage", sum_all["lineage_bootstrap"]["per_endpoint"][ep_a2.dataset]["comparator_diffs"])
+        self.assertNotIn("scm:lineage", sum_all["lineage_bootstrap"]["per_endpoint"][ep_b.dataset]["comparator_diffs"])
+
+        # Confirm wrongly including ep_b shifts scm:lineage's interval materially.
+        all_ds = {ep_a1.dataset, ep_a2.dataset, ep_b.dataset}
+        unfiltered_lb = lineage_cluster_bootstrap(
+            [ep_a1, ep_a2, ep_b],
+            seed_key,
+            comparator_eligible_datasets={
+                "scm:lineage": all_ds,
+                "lasso:lineage": all_ds,
+                "boost:lineage": all_ds,
+            },
+        )
+        unfiltered_scm = unfiltered_lb["median_comparator_diffs"]["scm:lineage"]
+        self.assertNotEqual(
+            (scm_all["median_ba_diff_ci_lo"], scm_all["median_ba_diff_ci_hi"]),
+            (unfiltered_scm["median_ba_diff_ci_lo"], unfiltered_scm["median_ba_diff_ci_hi"]),
+        )
+        self.assertGreater(scm_all["median_ba_diff_ci_lo"], unfiltered_scm["median_ba_diff_ci_lo"])
+
+        # 2. Comparator lasso:lineage independently uses ONLY ep_b (n_endpoints == 1) and matches ep_b-only interval.
+        lasso_all = sum_all["pairwise_common_support"]["lasso:lineage"]["ba_diff_tool_minus_learner"]
+        lasso_only_b = sum_b["pairwise_common_support"]["lasso:lineage"]["ba_diff_tool_minus_learner"]
+        self.assertEqual(lasso_all["n_endpoints"], 1)
+        self.assertEqual(lasso_all, lasso_only_b)
+        self.assertIsNotNone(lasso_all["median_ba_diff_ci_lo"])
+        self.assertIsNotNone(lasso_all["median_ba_diff_ci_hi"])
+        self.assertIn("lasso:lineage", sum_all["lineage_bootstrap"]["per_endpoint"][ep_b.dataset]["comparator_diffs"])
+        self.assertNotIn("lasso:lineage", sum_all["lineage_bootstrap"]["per_endpoint"][ep_a1.dataset]["comparator_diffs"])
+        self.assertNotIn("lasso:lineage", sum_all["lineage_bootstrap"]["per_endpoint"][ep_a2.dataset]["comparator_diffs"])
+        unfiltered_lasso = unfiltered_lb["median_comparator_diffs"]["lasso:lineage"]
+        self.assertLess(lasso_all["median_ba_diff_ci_hi"], 0.0)
+        self.assertGreater(unfiltered_lasso["median_ba_diff_ci_lo"], 0.0)
+
+        # 3. Comparator boost:lineage has 0 pairwise-eligible endpoints in the same summary -> NO interval.
+        boost_all = sum_all["pairwise_common_support"]["boost:lineage"]["ba_diff_tool_minus_learner"]
+        self.assertEqual(
+            boost_all,
+            {"cluster_unit": "lineage", "n_endpoints": 0, "median": None, "mean": None},
+        )
+        self.assertNotIn("boost:lineage", sum_all["lineage_bootstrap"]["median_comparator_diffs"])
+        for ds in (ep_a1.dataset, ep_a2.dataset, ep_b.dataset):
+            self.assertNotIn("boost:lineage", sum_all["lineage_bootstrap"]["per_endpoint"][ds]["comparator_diffs"])
+
+        # 4. Tool's own metric intervals over [ep_a1, ep_a2, ep_b] stay completely unchanged.
+        self.assertEqual(sum_all["metrics"], sum_base["metrics"])
+        self.assertEqual(
+            sum_all["lineage_bootstrap"]["median_metrics"],
+            sum_base["lineage_bootstrap"]["median_metrics"],
+        )
+        for mname in ("balanced_accuracy", "sensitivity", "specificity", "vme", "me"):
+            self.assertEqual(sum_all["metrics"][mname]["n_endpoints"], 3)
+            self.assertIsNotNone(sum_all["metrics"][mname]["median_ci_lo"])
+            self.assertIsNotNone(sum_all["metrics"][mname]["median_ci_hi"])
+            for ds in (ep_a1.dataset, ep_a2.dataset, ep_b.dataset):
+                self.assertEqual(
+                    sum_all["lineage_bootstrap"]["per_endpoint"][ds][mname],
+                    sum_base["lineage_bootstrap"]["per_endpoint"][ds][mname],
+                )
+
+        # 5. Direct lineage_cluster_bootstrap without explicit eligibility map enforces MIN_CLASS automatically.
+        direct_lb = lineage_cluster_bootstrap([ep_a1, ep_a2, ep_b], seed_key)
+        self.assertEqual(direct_lb["median_metrics"], sum_base["lineage_bootstrap"]["median_metrics"])
+        self.assertEqual(
+            direct_lb["median_comparator_diffs"],
+            sum_all["lineage_bootstrap"]["median_comparator_diffs"],
+        )
+
+        # 6. Shared-genome cohort via direct _summarize_tier: same invariance when endpoints share genomes.
+        ep_b_shared = dataclasses.replace(ep_b, genome_ids=gids_a1)
+        rows_shared = [_score_projected_endpoint(ep_a1), _score_projected_endpoint(ep_b_shared)]
+        rows_only_a1 = [_score_projected_endpoint(ep_a1)]
+        tier_shared = _summarize_tier(
+            TIER_SUPPORTED_PRIMARY,
+            rows_shared,
+            {ep_a1.dataset: ep_a1, ep_b_shared.dataset: ep_b_shared},
+            "lineage",
+            "grm-bench-v1|tbprofiler|who_assoc|lineage",
+            BOOTSTRAP_RESAMPLES,
+        )
+        tier_only_a1 = _summarize_tier(
+            TIER_SUPPORTED_PRIMARY,
+            rows_only_a1,
+            {ep_a1.dataset: ep_a1},
+            "lineage",
+            "grm-bench-v1|tbprofiler|who_assoc|lineage",
+            BOOTSTRAP_RESAMPLES,
+        )
+        self.assertEqual(
+            tier_shared["pairwise_common_support"]["scm:lineage"]["ba_diff_tool_minus_learner"],
+            tier_only_a1["pairwise_common_support"]["scm:lineage"]["ba_diff_tool_minus_learner"],
+        )
+        self.assertEqual(
+            tier_shared["pairwise_common_support"]["boost:lineage"]["ba_diff_tool_minus_learner"],
+            {"cluster_unit": "lineage", "n_endpoints": 0, "median": None, "mean": None},
+        )
+
+    def test_lineage_comparator_bootstrap_zero_eligible_omits_interval_keeps_tool_metrics(self):
+        """When zero endpoints meet a comparator's pairwise common-support floor,
+        the lineage summary reports n_endpoints == 0 with no comparator interval
+        while still computing the tool's own metric intervals cleanly."""
+        tb = load_adapter("tbprofiler")
+        prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
+
+        gids_1 = tuple(synthetic_genome_ids(80, seed=9201, prefix="syn_z1"))
+        gids_2 = tuple(synthetic_genome_ids(80, seed=9202, prefix="syn_z2"))
+        truth = tuple([True] * 40 + [False] * 40)
+        lineages = tuple([g for g in range(20) for _ in range(2)] * 2)
+
+        def _zero_elig_ep(
+            dataset: str,
+            drug: str,
+            gids: tuple[str, ...],
+            tool_r_ok: int,
+            tool_s_ok: int,
+            scm_nc_r: int,
+            scm_nc_s: int,
+            lasso_nc_r: int,
+            lasso_nc_s: int,
+        ) -> ProjectedEndpoint:
+            calls = tuple(
+                ["R" if (i // 2) < tool_r_ok else "S" for i in range(40)]
+                + ["S" if (i // 2) < tool_s_ok else "R" for i in range(40)]
+            )
+            scm_calls = tuple(
+                ["no_call" if i < scm_nc_r else "R" for i in range(40)]
+                + ["no_call" if i < scm_nc_s else "S" for i in range(40)]
+            )
+            lasso_calls = tuple(
+                ["no_call" if i < lasso_nc_r else "R" for i in range(40)]
+                + ["no_call" if i < lasso_nc_s else "S" for i in range(40)]
+            )
+            return ProjectedEndpoint(
+                dataset=dataset,
+                species_slug="mycobacterium_tuberculosis",
+                canonical_drug=drug,
+                split_scheme="lineage",
+                selection_role=SELECTION_ROLE_INTERNAL_CV,
+                support_tier=TIER_SUPPORTED_PRIMARY,
+                unsupported_reason="-",
+                reading="who_assoc",
+                genome_ids=gids,
+                truth=truth,
+                lineages=lineages,
+                calls=calls,
+                fold_of=tuple(0 for _ in gids),
+                comparator_calls={"scm:lineage": scm_calls, "lasso:lineage": lasso_calls},
+                in_m=False,
+            )
+
+        # Both endpoints meet tool floor (40 R, 40 S), but neither meets pairwise floor (24 R or 24 S).
+        ep_1 = _zero_elig_ep(
+            "mycobacterium_tuberculosis__rifampin", "rifampin", gids_1, 18, 19, 16, 0, 0, 16
+        )
+        ep_2 = _zero_elig_ep(
+            "mycobacterium_tuberculosis__kanamycin", "kanamycin", gids_2, 16, 17, 0, 16, 16, 0
+        )
+        ep_1_base = dataclasses.replace(ep_1, comparator_calls=None)
+        ep_2_base = dataclasses.replace(ep_2, comparator_calls=None)
+
+        known_ids = set(gids_1) | set(gids_2)
+        doc = score_pretrained_cohort(
+            tb, [ep_1, ep_2], split_scheme="lineage", time_provenance=prov, known_genome_ids=known_ids
+        )
+        doc_base = score_pretrained_cohort(
+            tb,
+            [ep_1_base, ep_2_base],
+            split_scheme="lineage",
+            time_provenance=prov,
+            known_genome_ids=known_ids,
+        )
+
+        summary = doc["summary_primary"]
+        self.assertEqual(summary["eligible_endpoints"], 2)
+        self.assertEqual(summary["lineage_bootstrap"]["median_comparator_diffs"], {})
+        for cname in ("scm:lineage", "lasso:lineage"):
+            ba_diff = summary["pairwise_common_support"][cname]["ba_diff_tool_minus_learner"]
+            self.assertEqual(ba_diff["n_endpoints"], 0)
+            self.assertIsNone(ba_diff["median"])
+            self.assertIsNone(ba_diff["mean"])
+            self.assertEqual(
+                set(ba_diff.keys()),
+                {"cluster_unit", "n_endpoints", "median", "mean"},
+            )
+            for forbidden_ci_key in (
+                "median_ba_diff_ci_lo",
+                "median_ba_diff_ci_hi",
+                "valid_draw_count",
+                "total_draws",
+                "min_valid_draws",
+                "valid_resamples",
+            ):
+                self.assertNotIn(forbidden_ci_key, ba_diff)
+        for ds in (ep_1.dataset, ep_2.dataset):
+            self.assertEqual(summary["lineage_bootstrap"]["per_endpoint"][ds]["comparator_diffs"], {})
+
+        # Tool's own metric intervals still compute cleanly and match no-comparator baseline.
+        self.assertEqual(summary["metrics"], doc_base["summary_primary"]["metrics"])
+        for mname in ("balanced_accuracy", "sensitivity", "specificity", "vme", "me"):
+            self.assertEqual(summary["metrics"][mname]["n_endpoints"], 2)
+            self.assertEqual(summary["metrics"][mname]["valid_draw_count"], BOOTSTRAP_RESAMPLES)
+            self.assertIsNotNone(summary["metrics"][mname]["median_ci_lo"])
+            self.assertIsNotNone(summary["metrics"][mname]["median_ci_hi"])
+
+        # Custom min_class=30: 28 R / 40 S passes default 25 but fails min_class=30 -> NO interval!
+        ep_custom = _zero_elig_ep(
+            "mycobacterium_tuberculosis__rifampin", "rifampin", gids_1, 18, 19, 12, 0, 0, 12
+        )
+        doc_custom = score_pretrained_cohort(
+            tb,
+            [ep_custom],
+            split_scheme="lineage",
+            time_provenance=prov,
+            min_class=30,
+            known_genome_ids=set(gids_1),
+        )
+        sum_custom = doc_custom["summary_primary"]
+        self.assertEqual(sum_custom["eligible_endpoints"], 1)
+        self.assertEqual(sum_custom["lineage_bootstrap"]["median_comparator_diffs"], {})
+        for cname in ("scm:lineage", "lasso:lineage"):
+            self.assertEqual(
+                sum_custom["pairwise_common_support"][cname]["ba_diff_tool_minus_learner"],
+                {"cluster_unit": "lineage", "n_endpoints": 0, "median": None, "mean": None},
+            )
+        self.assertIsNotNone(sum_custom["metrics"]["balanced_accuracy"]["median_ci_lo"])
+        self.assertIsNotNone(sum_custom["metrics"]["balanced_accuracy"]["median_ci_hi"])
 
 
 if __name__ == "__main__":

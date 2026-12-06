@@ -582,16 +582,54 @@ def _interval_from_valid(
     return _r12(valid[lo_idx]), _r12(valid[hi_idx]), nv
 
 
+def _is_pairwise_eligible(
+    ep: ProjectedEndpoint,
+    ccalls: tuple[str, ...],
+    min_class: int = MIN_CLASS,
+) -> bool:
+    """Return True iff `ep` meets the pairwise common-support floor against `ccalls`."""
+    if ep.support_tier == TIER_UNSUPPORTED:
+        return False
+    p_r = 0
+    p_s = 0
+    for y, tc, lc in zip(ep.truth, ep.calls, ccalls):
+        if tc not in ("R", "S") or lc not in ("R", "S"):
+            continue
+        if y:
+            p_r += 1
+        else:
+            p_s += 1
+    return p_r >= min_class and p_s >= min_class and p_r > 0 and p_s > 0
+
+
+def _draw_lineage_weights(n_groups: int, seed_key: str, n_resamples: int) -> np.ndarray:
+    """Draw deterministic (n_resamples, n_groups) multinomial cluster weight matrix."""
+    rng = np.random.default_rng(sha256_seed_int(seed_key))
+    # Pre-draw (n_resamples, n_groups) multinomial weight matrix W where each row sums to n_groups.
+    draws = rng.integers(0, n_groups, size=(n_resamples, n_groups))
+    weights = np.zeros((n_resamples, n_groups), dtype=np.float64)
+    row_ids = np.repeat(np.arange(n_resamples), n_groups)
+    np.add.at(weights, (row_ids, draws.ravel()), 1.0)
+    return weights
+
+
 def lineage_cluster_bootstrap(
     endpoints: list[ProjectedEndpoint],
     seed_key: str,
     n_resamples: int = BOOTSTRAP_RESAMPLES,
+    *,
+    min_class: int = MIN_CLASS,
+    comparator_eligible_datasets: dict[str, set[str]] | None = None,
 ) -> dict[str, Any]:
     """Lineage-cluster bootstrap (4,000 draws, deterministic SHA-256 seed) for single-species tools.
 
     Resamples joined lineage clusters with replacement across all passed endpoints
     and computes per-endpoint and across-endpoint median 95% CIs for sensitivity,
     specificity, balanced accuracy, VME, ME, and comparator BA differences.
+    For each comparator, only endpoints whose pairwise reading is eligible enter
+    that comparator's lineage-cluster bootstrap (using `comparator_eligible_datasets`
+    when provided, or `min_class` on common-called isolates otherwise), and
+    comparators with zero eligible endpoints omit any interval.
     Records `valid_draw_count` and `total_draws` and omits intervals when
     `valid_draw_count < min_valid_draws` (3,800 of 4,000 = 95%).
     """
@@ -625,12 +663,7 @@ def lineage_cluster_bootstrap(
             "median_comparator_diffs": {},
         }
 
-    rng = np.random.default_rng(sha256_seed_int(seed_key))
-    # Pre-draw (n_resamples, n_groups) multinomial weight matrix W where each row sums to n_groups.
-    draws = rng.integers(0, n_groups, size=(n_resamples, n_groups))
-    weights = np.zeros((n_resamples, n_groups), dtype=np.float64)
-    row_ids = np.repeat(np.arange(n_resamples), n_groups)
-    np.add.at(weights, (row_ids, draws.ravel()), 1.0)
+    weights = _draw_lineage_weights(n_groups, seed_key, n_resamples)
 
     comp_names = sorted({
         cname
@@ -641,7 +674,6 @@ def lineage_cluster_bootstrap(
 
     # Per-endpoint draw vectors: shape (n_resamples,) with NaN when class absent in draw
     ep_metric_draws: dict[str, dict[str, np.ndarray]] = {}
-    ep_diff_draws: dict[tuple[str, str], np.ndarray] = {}
     per_endpoint_ci: dict[str, dict[str, Any]] = {}
 
     for ep in endpoints:
@@ -692,39 +724,7 @@ def lineage_cluster_bootstrap(
                 "min_valid_draws": min_valid,
                 "valid_resamples": nv,
             }
-
-        # Paired comparator common-support bootstrap
-        comp_out: dict[str, Any] = {}
-        if ep.comparator_calls:
-            for cname, ccalls in sorted(ep.comparator_calls.items()):
-                t_pair = np.zeros((n_groups, 4), dtype=np.float64)
-                l_pair = np.zeros((n_groups, 4), dtype=np.float64)
-                for gid, y, tc, lc in zip(ep.genome_ids, ep.truth, ep.calls, ccalls):
-                    if tc not in ("R", "S") or lc not in ("R", "S"):
-                        continue
-                    g = group_of[gid]
-                    t_pair[g, 0 if (y and tc == "R") else 1 if ((not y) and tc == "R") else 2 if ((not y) and tc == "S") else 3] += 1.0
-                    l_pair[g, 0 if (y and lc == "R") else 1 if ((not y) and lc == "R") else 2 if ((not y) and lc == "S") else 3] += 1.0
-                ta = weights @ t_pair
-                la = weights @ l_pair
-                p_pos = ta[:, 0] + ta[:, 3]
-                p_neg = ta[:, 2] + ta[:, 1]
-                ok = (p_pos > 0) & (p_neg > 0)
-                t_ba = np.where(ok, 0.5 * (ta[:, 0] / np.where(ok, p_pos, 1.0) + ta[:, 2] / np.where(ok, p_neg, 1.0)), np.nan)
-                l_ba = np.where(ok, 0.5 * (la[:, 0] / np.where(ok, p_pos, 1.0) + la[:, 2] / np.where(ok, p_neg, 1.0)), np.nan)
-                diff = t_ba - l_ba
-                ep_diff_draws[(ep.dataset, cname)] = diff
-                dvals = [None if math.isnan(float(v)) else float(v) for v in diff]
-                lo, hi, nv = _interval_from_valid(dvals, total_draws=n_resamples)
-                comp_out[cname] = {
-                    "ba_diff_ci_lo": lo,
-                    "ba_diff_ci_hi": hi,
-                    "valid_draw_count": nv,
-                    "total_draws": n_resamples,
-                    "min_valid_draws": min_valid,
-                    "valid_resamples": nv,
-                }
-        ep_out["comparator_diffs"] = comp_out
+        ep_out["comparator_diffs"] = {}
         per_endpoint_ci[ep.dataset] = ep_out
 
     # Across-endpoint medians per resample
@@ -752,11 +752,81 @@ def lineage_cluster_bootstrap(
             "valid_resamples": nv,
         }
 
+    # Paired comparator common-support bootstrap restricted per comparator to its
+    # pairwise-eligible endpoints alone (never altering tool metric draws/bounds).
+    all_ep_key = frozenset(ep.dataset for ep in endpoints)
+    subset_draws_cache: dict[frozenset[str], tuple[dict[str, int], int, np.ndarray | None]] = {
+        all_ep_key: (group_of, n_groups, weights),
+    }
+
     median_comp_diffs: dict[str, Any] = {}
     for cname in comp_names:
-        cols = [ep_diff_draws[(ep.dataset, cname)] for ep in endpoints if (ep.dataset, cname) in ep_diff_draws]
-        if not cols:
+        if comparator_eligible_datasets is not None:
+            elig_set = comparator_eligible_datasets.get(cname, set())
+            comp_eps = [
+                ep
+                for ep in endpoints
+                if ep.comparator_calls and cname in ep.comparator_calls and ep.dataset in elig_set
+            ]
+        else:
+            comp_eps = [
+                ep
+                for ep in endpoints
+                if ep.comparator_calls
+                and cname in ep.comparator_calls
+                and _is_pairwise_eligible(ep, ep.comparator_calls[cname], min_class=min_class)
+            ]
+        if not comp_eps:
             continue
+
+        comp_key = frozenset(ep.dataset for ep in comp_eps)
+        if comp_key not in subset_draws_cache:
+            c_group_of, c_n_groups = join_lineage_groups(comp_eps)
+            c_weights = (
+                _draw_lineage_weights(c_n_groups, seed_key, n_resamples)
+                if c_n_groups >= 2
+                else None
+            )
+            subset_draws_cache[comp_key] = (c_group_of, c_n_groups, c_weights)
+
+        c_group_of, c_n_groups, c_weights = subset_draws_cache[comp_key]
+        if c_weights is None:
+            continue
+
+        cols: list[np.ndarray] = []
+        for ep in comp_eps:
+            comp_calls = ep.comparator_calls
+            if not comp_calls or cname not in comp_calls:
+                continue
+            ccalls = comp_calls[cname]
+            t_pair = np.zeros((c_n_groups, 4), dtype=np.float64)
+            l_pair = np.zeros((c_n_groups, 4), dtype=np.float64)
+            for gid, y, tc, lc in zip(ep.genome_ids, ep.truth, ep.calls, ccalls):
+                if tc not in ("R", "S") or lc not in ("R", "S"):
+                    continue
+                g = c_group_of[gid]
+                t_pair[g, 0 if (y and tc == "R") else 1 if ((not y) and tc == "R") else 2 if ((not y) and tc == "S") else 3] += 1.0
+                l_pair[g, 0 if (y and lc == "R") else 1 if ((not y) and lc == "R") else 2 if ((not y) and lc == "S") else 3] += 1.0
+            ta = c_weights @ t_pair
+            la = c_weights @ l_pair
+            p_pos = ta[:, 0] + ta[:, 3]
+            p_neg = ta[:, 2] + ta[:, 1]
+            ok = (p_pos > 0) & (p_neg > 0)
+            t_ba = np.where(ok, 0.5 * (ta[:, 0] / np.where(ok, p_pos, 1.0) + ta[:, 2] / np.where(ok, p_neg, 1.0)), np.nan)
+            l_ba = np.where(ok, 0.5 * (la[:, 0] / np.where(ok, p_pos, 1.0) + la[:, 2] / np.where(ok, p_neg, 1.0)), np.nan)
+            diff = t_ba - l_ba
+            cols.append(diff)
+            dvals = [None if math.isnan(float(v)) else float(v) for v in diff]
+            lo, hi, nv = _interval_from_valid(dvals, total_draws=n_resamples)
+            per_endpoint_ci[ep.dataset]["comparator_diffs"][cname] = {
+                "ba_diff_ci_lo": lo,
+                "ba_diff_ci_hi": hi,
+                "valid_draw_count": nv,
+                "total_draws": n_resamples,
+                "min_valid_draws": min_valid,
+                "valid_resamples": nv,
+            }
+
         mat = np.vstack(cols)
         lo, hi, nv = _median_draws_interval(mat)
         median_comp_diffs[cname] = {
@@ -1059,8 +1129,10 @@ def _summarize_tier(
         for cname in r["pairwise_common_support"]
     })
     pairwise_summary: dict[str, Any] = {}
+    pairwise_eligible_datasets: dict[str, set[str]] = {}
     for cname in comp_names:
         by_sp_diff: dict[str, list[float]] = {}
+        comp_elig_ds: set[str] = set()
         tool_ahead = learner_ahead = equal = 0
         tot_t_only = tot_l_only = 0
         for r in eligible_rows:
@@ -1070,6 +1142,7 @@ def _summarize_tier(
             d = pw["diff_tool_minus_learner"]["balanced_accuracy"]
             if d is None:
                 continue
+            comp_elig_ds.add(r["dataset"])
             by_sp_diff.setdefault(r["species_slug"], []).append(float(d))
             if d > 0:
                 tool_ahead += 1
@@ -1079,6 +1152,7 @@ def _summarize_tier(
                 equal += 1
             tot_t_only += pw["discordance"]["tool_only_right"]
             tot_l_only += pw["discordance"]["learner_only_right"]
+        pairwise_eligible_datasets[cname] = comp_elig_ds
         if cluster_unit == "species":
             boot = species_cluster_bootstrap(
                 by_sp_diff, f"{seed_prefix}|{tier_name}|pairwise|{cname}|ba", n_resamples=n_resamples
@@ -1104,7 +1178,10 @@ def _summarize_tier(
     lineage_boot: dict[str, Any] | None = None
     if cluster_unit == "lineage" and eligible_eps:
         lineage_boot = lineage_cluster_bootstrap(
-            eligible_eps, f"{seed_prefix}|{tier_name}|lineage", n_resamples=n_resamples
+            eligible_eps,
+            f"{seed_prefix}|{tier_name}|lineage",
+            n_resamples=n_resamples,
+            comparator_eligible_datasets=pairwise_eligible_datasets,
         )
         # Attach lineage bootstrap CIs into metrics_summary and pairwise_summary
         for mname, ci in lineage_boot.get("median_metrics", {}).items():
