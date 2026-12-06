@@ -325,6 +325,8 @@ src/lib.rs dedup::tests::candidate_search_mixed_species_override_full_scan_and_e
 src/lib.rs dedup::tests::containment_refuses_symlinked_manifest_counted_routes_and_parent_dir_reentry
 src/lib.rs dedup::tests::digest_only_queries_never_certify_clean_but_exact_digests_still_exclude
 src/lib.rs dedup::tests::distance_hit_materializes_lower_bound_and_close_relative_band_label
+src/lib.rs dedup::tests::empty_k31_sketch_with_nonzero_kmers_stops_on_load_in_build_index
+src/lib.rs dedup::tests::empty_k31_sketch_with_nonzero_kmers_stops_on_load_in_screen
 src/lib.rs dedup::tests::end_to_end_index_and_screen_enforces_all_layers_and_funnel_gates
 src/lib.rs dedup::tests::exact_kset_fnv_ref_match_agrees_on_shorter_k31_prefix_and_refuses_mismatches
 src/lib.rs dedup::tests::exact_kset_fnv_ref_match_refuses_empty_k31_sketch_with_nonzero_kmers
