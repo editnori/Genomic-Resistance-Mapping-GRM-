@@ -52,7 +52,9 @@ def _mutate_outer_test_fold(
     te_idx = np.flatnonzero(test_mask)
 
     mut_export.y[te_idx] = ~mut_export.y[te_idx]
-    mut_export.kmer_dense[te_idx, :] = 1 - mut_export.kmer_dense[te_idx, :]
+    if mut_export.n_rows > 0:
+        te_words = CMP._indices_to_words(te_idx, mut_export.n, mut_export.n_words)
+        mut_export.kmer_packed = np.asarray(mut_export.kmer_packed, dtype="<u8") ^ te_words
 
     locus_1 = synthetic_locus(1)
     locus_2 = synthetic_locus(2)
