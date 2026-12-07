@@ -1284,6 +1284,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             "no_call_r": 0, "no_call_s": 0, "i_r": 0, "i_s": 0, "failure_r": 0, "failure_s": 0,
         }
         run_m = {
+            "tool": "xgboost",
             "dataset": "staphylococcus_aureus__vancomycin",
             "species_slug": "staphylococcus_aureus",
             "canonical_drug": "vancomycin",
@@ -1295,6 +1296,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             "m_dropped_counts": {"dropped_r": 3, "dropped_s": 2, "dropped_n": 5},
         }
         run_not_m = {
+            "tool": "xgboost",
             "dataset": "escherichia_coli__tetracycline",
             "species_slug": "escherichia_coli",
             "canonical_drug": "tetracycline",
@@ -1335,6 +1337,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
 
         def _make_run(ds_id: str, sp: str, ab: str, in_m_val: object, *, with_no_i: bool = False) -> dict[str, object]:
             run: dict[str, object] = {
+                "tool": "xgboost",
                 "dataset": ds_id,
                 "species_slug": sp,
                 "canonical_drug": ab,
@@ -1540,6 +1543,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         xgb = load_adapter("xgboost")
         prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
         run_with_i = {
+            "tool": "xgboost",
             "dataset": "escherichia_coli__tetracycline",
             "species_slug": "escherichia_coli",
             "canonical_drug": "tetracycline",
@@ -1695,6 +1699,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                         base_ep, dataset=bad_ds, species_slug=sp, canonical_drug=ab, in_m=in_m_val
                     )
                     run_bad = {
+                        "tool": "xgboost",
                         "dataset": bad_ds,
                         "species_slug": sp,
                         "canonical_drug": ab,
@@ -3655,6 +3660,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             )
 
         trainable_run = {
+            "tool": "xgboost",
             "dataset": "mycobacterium_tuberculosis__rifampin",
             "species_slug": "mycobacterium_tuberculosis",
             "canonical_drug": "rifampin",
@@ -4234,6 +4240,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             include_scheme: bool = True,
         ) -> dict[str, object]:
             run: dict[str, object] = {
+                "tool": "xgboost",
                 "dataset": dataset,
                 "species_slug": species_slug,
                 "canonical_drug": drug,
@@ -4742,6 +4749,335 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                     self.assertIn("lineage", str(cm_first.exception))
                     self.assertIn(expected_tok, str(cm_first.exception))
                     self.assertNotIn(str(r_match["dataset"]), str(cm_first.exception))
+
+    def test_cohort_scorers_enforce_adapter_mode_and_trainable_run_tool(self):
+        """Both cohort scorers enforce adapter.mode (printing adapter tool and mode),
+        and score_trainable_cohort checks every run's 'tool' right after split_scheme,
+        printing only the failing run count and adapter.tool (never a run's tool value)."""
+        tb = load_adapter("tbprofiler")
+        amr = load_adapter("amrfinderplus")
+        xgb = load_adapter("xgboost")
+        enet = load_adapter("elasticnet")
+        prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
+        base_fold = {
+            "fold": 0, "n": 60, "tp": 28, "fp": 2, "tn": 28, "fn": 2,
+            "no_call_r": 0, "no_call_s": 0, "i_r": 0, "i_s": 0,
+            "failure_r": 0, "failure_s": 0,
+        }
+
+        def _make_tool_run(
+            dataset: str,
+            species_slug: str,
+            drug: str,
+            *,
+            tool: object = "xgboost",
+            include_tool: bool = True,
+            scheme: str = "lineage",
+            role: str = SELECTION_ROLE_INTERNAL_CV,
+            in_m: bool = False,
+        ) -> dict[str, object]:
+            run: dict[str, object] = {
+                "dataset": dataset,
+                "species_slug": species_slug,
+                "canonical_drug": drug,
+                "split_scheme": scheme,
+                "selection_role": role,
+                "support_tier": TIER_SUPPORTED_PRIMARY,
+                "in_m": in_m,
+                "folds": [base_fold],
+            }
+            if include_tool:
+                run["tool"] = tool
+            if in_m:
+                run["folds_without_i_records"] = [dict(base_fold, n=56, tp=26, tn=26)]
+                run["m_dropped_counts"] = {"dropped_r": 2, "dropped_s": 2, "dropped_n": 4}
+            return run
+
+        ep = _make_endpoint(
+            "mycobacterium_tuberculosis__rifampin",
+            "mycobacterium_tuberculosis",
+            "rifampin",
+            TIER_SUPPORTED_PRIMARY,
+            id_seed=9881,
+            split_scheme="lineage",
+            reading="who_assoc",
+            in_m=False,
+        )
+        r_xgb_a = _make_tool_run(
+            "escherichia_coli__ciprofloxacin",
+            "escherichia_coli",
+            "ciprofloxacin",
+            tool="xgboost",
+            in_m=True,
+        )
+        r_xgb_b = _make_tool_run(
+            "mycobacterium_tuberculosis__rifampin",
+            "mycobacterium_tuberculosis",
+            "rifampin",
+            tool="xgboost",
+            in_m=False,
+        )
+        self.assertLess(str(r_xgb_a["dataset"]), str(r_xgb_b["dataset"]))
+        known_ids = set(synthetic_genome_ids(8, seed=9882, prefix="syn_tl"))
+
+        # 1. Pretrained scorer refuses wrong-mode adapters, naming tool and mode (kills T7).
+        tb_hybrid = dataclasses.replace(tb, manifest={**tb.manifest, "mode": "hybrid"})
+        for bad_pre_adapter in (xgb, enet, tb_hybrid):
+            with self.subTest(wrong_pretrained_adapter=bad_pre_adapter.tool, mode=bad_pre_adapter.mode):
+                with self.assertRaises(BenchError) as cm_pre_mode:
+                    score_pretrained_cohort(
+                        bad_pre_adapter,
+                        [ep],
+                        split_scheme="lineage",
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids=set(ep.genome_ids),
+                    )
+                msg_pm = str(cm_pre_mode.exception)
+                self.assertIn(bad_pre_adapter.tool, msg_pm)
+                self.assertIn(bad_pre_adapter.mode, msg_pm)
+                self.assertIn("pretrained", msg_pm)
+
+        # 2. Trainable scorer refuses wrong-mode adapters, naming tool and mode (kills T6).
+        xgb_hybrid = dataclasses.replace(xgb, manifest={**xgb.manifest, "mode": "hybrid"})
+        for bad_tr_adapter in (tb, amr, xgb_hybrid):
+            with self.subTest(wrong_trainable_adapter=bad_tr_adapter.tool, mode=bad_tr_adapter.mode):
+                with self.assertRaises(BenchError) as cm_tr_mode:
+                    score_trainable_cohort(
+                        bad_tr_adapter,
+                        [r_xgb_a],
+                        split_scheme="lineage",
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids=known_ids,
+                    )
+                msg_tm = str(cm_tr_mode.exception)
+                self.assertIn(bad_tr_adapter.tool, msg_tm)
+                self.assertIn(bad_tr_adapter.mode, msg_tm)
+                self.assertIn("trainable", msg_tm)
+
+        # 3. Matching tool runs score cleanly across both xgboost and elasticnet.
+        doc_xgb = score_trainable_cohort(
+            xgb, [r_xgb_a, r_xgb_b], split_scheme="lineage", time_provenance=prov, n_resamples=40
+        )
+        self.assertEqual(doc_xgb["tool"], "xgboost")
+        self.assertEqual(len(doc_xgb["endpoints"]), 2)
+
+        r_enet_a = _make_tool_run(
+            "escherichia_coli__ciprofloxacin",
+            "escherichia_coli",
+            "ciprofloxacin",
+            tool="elasticnet",
+            in_m=True,
+        )
+        r_enet_b = _make_tool_run(
+            "mycobacterium_tuberculosis__rifampin",
+            "mycobacterium_tuberculosis",
+            "rifampin",
+            tool="elasticnet",
+            in_m=False,
+        )
+        doc_enet = score_trainable_cohort(
+            enet, [r_enet_a, r_enet_b], split_scheme="lineage", time_provenance=prov, n_resamples=40
+        )
+        self.assertEqual(doc_enet["tool"], "elasticnet")
+        self.assertEqual(len(doc_enet["endpoints"]), 2)
+
+        # 4. Elastic net run under xgboost adapter stops, printing count and adapter tool
+        #    while omitting the run's own tool (kills T1, T5).
+        with self.assertRaisesRegex(BenchError, "trainable run tool mismatch") as cm_enet:
+            score_trainable_cohort(
+                xgb,
+                [r_enet_b],
+                split_scheme="lineage",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids=known_ids,
+            )
+        msg_enet = str(cm_enet.exception)
+        self.assertIn("1 run(s)", msg_enet)
+        self.assertIn("'xgboost'", msg_enet)
+        self.assertNotIn("elasticnet", msg_enet)
+        self.assertNotIn(str(r_enet_b["dataset"]), msg_enet)
+
+        # 5. Missing tool key and non-string tool values (including integer) stop
+        #    (kills T1, T3, T5).
+        r_no_tool = _make_tool_run(
+            "mycobacterium_tuberculosis__rifampin",
+            "mycobacterium_tuberculosis",
+            "rifampin",
+            include_tool=False,
+        )
+        for case_name, bad_runs in (
+            ("no_tool_single", [r_no_tool]),
+            ("no_tool_second", [r_xgb_a, r_no_tool]),
+        ):
+            with self.subTest(missing_tool=case_name):
+                with self.assertRaisesRegex(BenchError, "trainable run tool mismatch") as cm_nt:
+                    score_trainable_cohort(
+                        xgb, bad_runs, split_scheme="lineage", time_provenance=prov, n_resamples=40
+                    )
+                msg_nt = str(cm_nt.exception)
+                self.assertIn("1 run(s)", msg_nt)
+                self.assertIn("'xgboost'", msg_nt)
+
+        for bad_tool_val in (42, None, True, ["xgboost"]):
+            r_bad_type = _make_tool_run(
+                "mycobacterium_tuberculosis__rifampin",
+                "mycobacterium_tuberculosis",
+                "rifampin",
+                tool=bad_tool_val,
+            )
+            with self.subTest(non_str_tool=bad_tool_val):
+                with self.assertRaisesRegex(BenchError, "trainable run tool mismatch") as cm_bt:
+                    score_trainable_cohort(
+                        xgb, [r_bad_type], split_scheme="lineage", time_provenance=prov, n_resamples=40
+                    )
+                msg_bt = str(cm_bt.exception)
+                self.assertIn("1 run(s)", msg_bt)
+                self.assertIn("'xgboost'", msg_bt)
+                if isinstance(bad_tool_val, int) and not isinstance(bad_tool_val, bool):
+                    self.assertNotIn(str(bad_tool_val), msg_bt)
+
+        # 6. 2 runs where only the second has a wrong tool (and 3 runs where 2 fail)
+        #    stop with the exact failing count and no run tool leaked (kills T2, T5).
+        with self.assertRaisesRegex(BenchError, "trainable run tool mismatch") as cm_second:
+            score_trainable_cohort(
+                xgb,
+                [r_xgb_a, r_enet_b],
+                split_scheme="lineage",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids=known_ids,
+            )
+        msg_second = str(cm_second.exception)
+        self.assertIn("1 run(s)", msg_second)
+        self.assertIn("'xgboost'", msg_second)
+        self.assertNotIn("elasticnet", msg_second)
+
+        r_bad_third = _make_tool_run(
+            "staphylococcus_aureus__erythromycin",
+            "staphylococcus_aureus",
+            "erythromycin",
+            include_tool=False,
+        )
+        with self.assertRaisesRegex(BenchError, "trainable run tool mismatch") as cm_two_bad:
+            score_trainable_cohort(
+                xgb,
+                [r_xgb_a, r_enet_b, r_bad_third],
+                split_scheme="lineage",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids=known_ids,
+            )
+        msg_two_bad = str(cm_two_bad.exception)
+        self.assertIn("2 run(s)", msg_two_bad)
+        self.assertIn("'xgboost'", msg_two_bad)
+        self.assertNotIn("elasticnet", msg_two_bad)
+
+        # 7. Near-miss tool strings (whitespace or case) and a lying str subclass
+        #    each stop without echoing the run tool (kills T4, T5).
+        class _LyingToolStr(str):
+            def __ne__(self, other: object) -> bool:
+                return False
+
+            def __eq__(self, other: object) -> bool:
+                return True
+
+        for bad_near_tool in (
+            "",
+            "xgboost ",
+            " xgboost",
+            "xgboost\t",
+            "xgboost\u00a0",
+            "XGBoost",
+            "Xgboost",
+            _LyingToolStr("elasticnet"),
+        ):
+            r_near_tool = _make_tool_run(
+                "mycobacterium_tuberculosis__rifampin",
+                "mycobacterium_tuberculosis",
+                "rifampin",
+                tool=bad_near_tool,
+            )
+            with self.subTest(near_tool=bad_near_tool):
+                with self.assertRaisesRegex(BenchError, "trainable run tool mismatch") as cm_near_t:
+                    score_trainable_cohort(
+                        xgb, [r_near_tool], split_scheme="lineage", time_provenance=prov, n_resamples=40
+                    )
+                msg_near_t = str(cm_near_t.exception)
+                self.assertIn("1 run(s)", msg_near_t)
+                self.assertIn("'xgboost'", msg_near_t)
+                if str.__str__(bad_near_tool):
+                    self.assertNotIn(str.__str__(bad_near_tool), msg_near_t)
+                else:
+                    self.assertNotIn("''", msg_near_t)
+
+        # 8. Listed genome ID as run tool stops with zero listed ID in message (kills T5).
+        secret_id = sorted(known_ids)[0]
+        for id_label, id_tool in (
+            ("bare_id", secret_id),
+            ("prefixed_id", f"tool:{secret_id}"),
+        ):
+            r_id_tool = _make_tool_run(
+                "mycobacterium_tuberculosis__rifampin",
+                "mycobacterium_tuberculosis",
+                "rifampin",
+                tool=id_tool,
+            )
+            with self.subTest(id_tool_case=id_label):
+                with self.assertRaisesRegex(BenchError, "trainable run tool mismatch") as cm_id_t:
+                    score_trainable_cohort(
+                        xgb,
+                        [r_id_tool],
+                        split_scheme="lineage",
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids=known_ids,
+                    )
+                msg_id_t = str(cm_id_t.exception)
+                self.assertIn("1 run(s)", msg_id_t)
+                self.assertIn("'xgboost'", msg_id_t)
+                self.assertNotIn(secret_id, msg_id_t)
+
+        # 9. Order: scheme check runs before tool check, and tool check runs before
+        #    duplicate-dataset, mixed-role, provenance, and in_m checks.
+        r_wrong_scheme_and_tool = _make_tool_run(
+            "mycobacterium_tuberculosis__rifampin",
+            "mycobacterium_tuberculosis",
+            "rifampin",
+            tool="elasticnet",
+            scheme="random",
+        )
+        with self.assertRaisesRegex(BenchError, "trainable run split_scheme mismatch"):
+            score_trainable_cohort(
+                xgb,
+                [r_wrong_scheme_and_tool],
+                split_scheme="lineage",
+                time_provenance={"label": "prospective"},
+                n_resamples=40,
+            )
+
+        r_dup_role_inm_wrong_tool = _make_tool_run(
+            str(r_xgb_a["dataset"]),
+            "escherichia_coli",
+            "ciprofloxacin",
+            tool="elasticnet",
+            scheme="lineage",
+            role=SELECTION_ROLE_EVAL_ONLY,
+            in_m=False,
+        )
+        with self.assertRaisesRegex(BenchError, "trainable run tool mismatch") as cm_order:
+            score_trainable_cohort(
+                xgb,
+                [r_xgb_a, r_dup_role_inm_wrong_tool],
+                split_scheme="lineage",
+                time_provenance={"label": "prospective"},
+                n_resamples=40,
+            )
+        self.assertIn("1 run(s)", str(cm_order.exception))
+        self.assertIn("'xgboost'", str(cm_order.exception))
+        self.assertNotIn("elasticnet", str(cm_order.exception))
 
 
 if __name__ == "__main__":

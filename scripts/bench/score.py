@@ -59,6 +59,8 @@ from scripts.bench.protocol import (
     AdapterSpec,
     BenchError,
     EVALUATION_REVISION,
+    MODE_PRETRAINED,
+    MODE_TRAINABLE,
     RESULT_FORMAT,
     TIER_PROXY_CLASS,
     TIER_SUPPORTED_PRIMARY,
@@ -1226,6 +1228,10 @@ def score_pretrained_cohort(
     known_genome_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Build a deterministic, zero-ID `grm-bench-result-v1` document for a pretrained tool."""
+    require(
+        adapter.mode == MODE_PRETRAINED,
+        f"{adapter.tool}: expected {MODE_PRETRAINED!r} adapter, got mode {adapter.mode!r}",
+    )
     require(len(endpoints) >= 1, "score_pretrained_cohort requires at least one endpoint")
     listed_ids: set[str] = {
         gid for gid in (known_genome_ids or ()) if isinstance(gid, str) and gid
@@ -1434,6 +1440,10 @@ def score_trainable_cohort(
     known_genome_ids: set[str] | None = None,
 ) -> dict[str, Any]:
     """Aggregate trainable per-fold runs into a deterministic, zero-ID `grm-bench-result-v1`."""
+    require(
+        adapter.mode == MODE_TRAINABLE,
+        f"{adapter.tool}: expected {MODE_TRAINABLE!r} adapter, got mode {adapter.mode!r}",
+    )
     require(len(dataset_runs) >= 1, "score_trainable_cohort requires at least one dataset run")
     listed_ids: set[str] = {
         gid for gid in (known_genome_ids or ()) if isinstance(gid, str) and gid
@@ -1460,6 +1470,17 @@ def score_trainable_cohort(
     require(
         not bad_schemes,
         f"trainable run split_scheme mismatch: requested {req_display}, got {', '.join(bad_schemes)}",
+    )
+    bad_tool_count = sum(
+        1
+        for r in dataset_runs
+        if "tool" not in r
+        or not isinstance(r["tool"], str)
+        or str.__str__(r["tool"]) != adapter.tool
+    )
+    require(
+        bad_tool_count == 0,
+        f"trainable run tool mismatch: {bad_tool_count} run(s) do not match adapter tool {adapter.tool!r}",
     )
     sorted_runs = sorted(dataset_runs, key=lambda r: r["dataset"])
     require(len({r["dataset"] for r in sorted_runs}) == len(sorted_runs), "duplicate dataset in trainable runs")
