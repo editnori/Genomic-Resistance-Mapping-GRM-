@@ -32,7 +32,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from scripts.bench.pretrained import ProjectedEndpoint
+from scripts.bench.pretrained import GenomeTask, ProjectedEndpoint
 from scripts.bench.protocol import (
     BenchError,
     SELECTION_ROLE_EVAL_ONLY,
@@ -8136,6 +8136,314 @@ class LambdaRunnerTests(unittest.TestCase):
                     self.assertNotIn("refused: refused:", err_text.lower())
                     self.assertFalse((out_dir / "DONE").exists())
                     self.assertFalse((out_dir / "run-manifest.json").exists())
+
+    def test_path_payload_content_change_stops_resume(self):
+        """A Path in a unit payload (including inside GenomeTask or a directory)
+        joins its hash with its content SHA-256 so changed bytes or renamed files
+        stop resume with the existing manifest refusal, while identical bytes skip
+        and missing, empty, broken, or unreadable paths stop without leaking the
+        path (kills P1-P7)."""
+        adapter = load_adapter("tbprofiler")
+        known_ids = set(synthetic_genome_ids(60, seed=943, prefix="syn_path"))
+        target_gid = sorted(known_ids)[0]
+        expected_manifest_stop = (
+            "refused: existing run-manifest.json differs; cannot resume with changed "
+            "config, pins, or unit payloads"
+        )
+        expected_path_stop = "refused: a unit payload path is missing, empty, or unreadable"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            db_file = tdir / "tbdb.bin"
+            db_file.write_bytes(b"syn-path-payload-db-v1\n")
+            db_sha = hash_path_deterministic(db_file)
+            result_doc = _clean_result_doc(adapter, known_ids)
+
+            def make_runner(out_dir: Path) -> LambdaRunner:
+                return LambdaRunner(
+                    adapter=adapter,
+                    out_dir=out_dir,
+                    split_scheme="lineage",
+                    time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                    db_path=db_file,
+                    expected_db_sha256=db_sha,
+                    known_genome_ids=known_ids,
+                    offline=True,
+                )
+
+            # 1. File Path payload: run once, same-length changed bytes with old mtime
+            #    stops resume with no DONE and 0 units executed; same bytes again skips
+            #    even with a bumped mtime (kills P1, P2, P3).
+            src_file = tdir / "input_payload.bin"
+            orig_bytes = b"payload-alpha-01\n"
+            alt_bytes = b"payload-alpha-02\n"
+            self.assertEqual(len(orig_bytes), len(alt_bytes))
+            src_file.write_bytes(orig_bytes)
+            orig_stat = src_file.stat()
+
+            file_out = tdir / "out_file"
+            file_calls: list[str] = []
+
+            def exec_file(unit: WorkUnit, env: dict[str, str], rdir: Path) -> Path:
+                file_calls.append(unit.unit_id)
+                out_p = rdir / f"{unit.unit_id}.json"
+                write_result_atomic(out_p, result_doc, known_genome_ids=known_ids)
+                return out_p
+
+            file_units = [WorkUnit("u_file", {"input_path": src_file})]
+            s1 = make_runner(file_out).run(file_units, exec_file)
+            self.assertEqual(s1["units_executed"], 1)
+            self.assertEqual(s1["units_skipped"], 0)
+            self.assertEqual(file_calls, ["u_file"])
+            self.assertTrue((file_out / "DONE").exists())
+
+            src_file.write_bytes(alt_bytes)
+            os.utime(src_file, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+            file_calls.clear()
+            with self.assertRaises(BenchError) as cm_file:
+                make_runner(file_out).run(file_units, exec_file)
+            self.assertEqual(str(cm_file.exception), expected_manifest_stop)
+            self.assertFalse((file_out / "DONE").exists())
+            self.assertEqual(file_calls, [])
+
+            # Rewrite identical original bytes (with bumped mtime): resume skips unit.
+            src_file.write_bytes(orig_bytes)
+            os.utime(
+                src_file,
+                ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns + 5_000_000_000),
+            )
+            file_calls.clear()
+            s2 = make_runner(file_out).run(file_units, exec_file)
+            self.assertEqual(s2["units_executed"], 0)
+            self.assertEqual(s2["units_skipped"], 1)
+            self.assertEqual(file_calls, [])
+            self.assertTrue((file_out / "DONE").exists())
+
+            # 2. GenomeTask payload whose FASTA changes stops the same way.
+            fasta_path = tdir / "sample.fna"
+            fasta_a = b">c1\n" + b"ACGT" * 8 + b"\n"
+            fasta_b = b">c1\n" + b"TGCA" * 8 + b"\n"
+            self.assertEqual(len(fasta_a), len(fasta_b))
+            fasta_path.write_bytes(fasta_a)
+            fasta_stat = fasta_path.stat()
+
+            gt_out = tdir / "out_gt"
+            gt_calls: list[str] = []
+
+            def exec_gt(unit: WorkUnit, env: dict[str, str], rdir: Path) -> Path:
+                gt_calls.append(unit.unit_id)
+                out_p = rdir / f"{unit.unit_id}.json"
+                write_result_atomic(out_p, result_doc, known_genome_ids=known_ids)
+                return out_p
+
+            gt_task = GenomeTask(
+                genome_id=target_gid,
+                species_slug="mycobacterium_tuberculosis",
+                fasta_path=fasta_path,
+            )
+            gt_units = [WorkUnit("u_gt", gt_task)]
+            s_gt1 = make_runner(gt_out).run(gt_units, exec_gt)
+            self.assertEqual(s_gt1["units_executed"], 1)
+            self.assertTrue((gt_out / "DONE").exists())
+
+            fasta_path.write_bytes(fasta_b)
+            os.utime(fasta_path, ns=(fasta_stat.st_atime_ns, fasta_stat.st_mtime_ns))
+            gt_calls.clear()
+            with self.assertRaises(BenchError) as cm_gt:
+                make_runner(gt_out).run(gt_units, exec_gt)
+            self.assertEqual(str(cm_gt.exception), expected_manifest_stop)
+            self.assertFalse((gt_out / "DONE").exists())
+            self.assertEqual(gt_calls, [])
+
+            fasta_path.write_bytes(fasta_a)
+            gt_calls.clear()
+            s_gt2 = make_runner(gt_out).run(gt_units, exec_gt)
+            self.assertEqual(s_gt2["units_executed"], 0)
+            self.assertEqual(s_gt2["units_skipped"], 1)
+            self.assertEqual(gt_calls, [])
+            self.assertTrue((gt_out / "DONE").exists())
+
+            # 3. Directory payload stops on 1-byte file edit and on file rename (kills P4).
+            dir_payload = tdir / "dir_payload"
+            (dir_payload / "sub").mkdir(parents=True)
+            inner_a = dir_payload / "a.txt"
+            inner_b = dir_payload / "sub" / "b.txt"
+            inner_a.write_bytes(b"dir-content-one\n")
+            inner_b.write_bytes(b"dir-content-two\n")
+            inner_a_stat = inner_a.stat()
+
+            dir_out = tdir / "out_dir"
+            dir_calls: list[str] = []
+
+            def exec_dir(unit: WorkUnit, env: dict[str, str], rdir: Path) -> Path:
+                dir_calls.append(unit.unit_id)
+                out_p = rdir / f"{unit.unit_id}.json"
+                write_result_atomic(out_p, result_doc, known_genome_ids=known_ids)
+                return out_p
+
+            dir_units = [WorkUnit("u_dir", {"input_dir": dir_payload})]
+            s_d1 = make_runner(dir_out).run(dir_units, exec_dir)
+            self.assertEqual(s_d1["units_executed"], 1)
+            self.assertTrue((dir_out / "DONE").exists())
+
+            # 1-byte change inside one file (same length, old mtime restored) stops resume.
+            inner_a.write_bytes(b"dir-content-onX\n")
+            os.utime(inner_a, ns=(inner_a_stat.st_atime_ns, inner_a_stat.st_mtime_ns))
+            dir_calls.clear()
+            with self.assertRaises(BenchError) as cm_dir_byte:
+                make_runner(dir_out).run(dir_units, exec_dir)
+            self.assertEqual(str(cm_dir_byte.exception), expected_manifest_stop)
+            self.assertFalse((dir_out / "DONE").exists())
+            self.assertEqual(dir_calls, [])
+
+            # Restore original byte: resume skips unit.
+            inner_a.write_bytes(b"dir-content-one\n")
+            dir_calls.clear()
+            s_d2 = make_runner(dir_out).run(dir_units, exec_dir)
+            self.assertEqual(s_d2["units_executed"], 0)
+            self.assertEqual(s_d2["units_skipped"], 1)
+            self.assertTrue((dir_out / "DONE").exists())
+
+            # Rename one file inside the directory (same bytes) stops resume.
+            renamed_a = dir_payload / "a_renamed.txt"
+            inner_a.rename(renamed_a)
+            dir_calls.clear()
+            with self.assertRaises(BenchError) as cm_dir_ren:
+                make_runner(dir_out).run(dir_units, exec_dir)
+            self.assertEqual(str(cm_dir_ren.exception), expected_manifest_stop)
+            self.assertFalse((dir_out / "DONE").exists())
+            self.assertEqual(dir_calls, [])
+            renamed_a.rename(inner_a)
+
+            # 4. Exact canonical repr and two files/dirs with identical bytes at
+            #    two paths hash apart (kills P7).
+            same_a = tdir / "same_a.bin"
+            same_b = tdir / "same_b.bin"
+            same_a.write_bytes(b"identical-bytes-v1\n")
+            same_b.write_bytes(b"identical-bytes-v1\n")
+            self.assertEqual(
+                _canonical_payload_repr(same_a),
+                {"__path__": str(same_a), "__sha256__": sha256_file(same_a)},
+            )
+            self.assertEqual(
+                _canonical_payload_repr(dir_payload),
+                {"__path__": str(dir_payload), "__sha256__": hash_path_deterministic(dir_payload)},
+            )
+            self.assertNotEqual(hash_unit_payload(same_a), hash_unit_payload(same_b))
+
+            dir_copy = tdir / "dir_payload_copy"
+            (dir_copy / "sub").mkdir(parents=True)
+            (dir_copy / "a.txt").write_bytes(b"dir-content-one\n")
+            (dir_copy / "sub" / "b.txt").write_bytes(b"dir-content-two\n")
+            self.assertNotEqual(hash_unit_payload(dir_payload), hash_unit_payload(dir_copy))
+
+            # 5. Missing path, empty directory, broken link, FIFO, NUL path, and read
+            #    error each stop with the ruled text, empty __context__/__cause__, and
+            #    zero parts of the path (kills P5, P6).
+            missing_p = tdir / f"secret_missing_{target_gid}" / "absent_leaf.bin"
+            empty_dir = tdir / f"secret_empty_{target_gid}"
+            empty_dir.mkdir()
+            empty_nested = tdir / f"secret_nested_{target_gid}"
+            (empty_nested / "empty_sub").mkdir(parents=True)
+            broken_link = tdir / f"secret_broken_{target_gid}.lnk"
+            os.symlink(tdir / f"nowhere_target_{target_gid}.bin", broken_link)
+            nul_path = Path(str(tdir / f"secret_nul_{target_gid}\x00leaf"))
+
+            bad_cases: list[tuple[str, Path, tuple[str, ...]]] = [
+                ("missing", missing_p, (str(missing_p), f"secret_missing_{target_gid}", "absent_leaf.bin", target_gid)),
+                ("empty_dir", empty_dir, (str(empty_dir), f"secret_empty_{target_gid}", target_gid)),
+                ("empty_nested", empty_nested, (str(empty_nested), f"secret_nested_{target_gid}", "empty_sub", target_gid)),
+                ("broken_link", broken_link, (str(broken_link), f"secret_broken_{target_gid}", f"nowhere_target_{target_gid}", target_gid)),
+                ("nul_path", nul_path, (f"secret_nul_{target_gid}", target_gid)),
+            ]
+            if hasattr(os, "mkfifo"):
+                fifo_p = tdir / f"secret_fifo_{target_gid}"
+                os.mkfifo(fifo_p)
+                bad_cases.append(("fifo", fifo_p, (str(fifo_p), f"secret_fifo_{target_gid}", target_gid)))
+
+            def check_bad_path(case_name: str, bad_p: Path, secret_parts: tuple[str, ...]) -> None:
+                with self.subTest(case=case_name, layer="direct"):
+                    with self.assertRaises(BenchError) as cm:
+                        hash_unit_payload({"input_path": bad_p})
+                    exc = cm.exception
+                    msg = str(exc)
+                    tb_text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+                    self.assertEqual(msg, expected_path_stop)
+                    self.assertIsNone(exc.__cause__)
+                    self.assertIsNone(exc.__context__)
+                    for part in secret_parts:
+                        self.assertNotIn(part, msg)
+                        self.assertNotIn(part, repr(exc))
+                        self.assertNotIn(part, tb_text)
+
+                with self.subTest(case=case_name, layer="runner"):
+                    bad_out = tdir / f"out_bad_{case_name}"
+                    bad_calls: list[str] = []
+                    with self.assertRaises(BenchError) as cm_run:
+                        make_runner(bad_out).run(
+                            [WorkUnit("u_bad", {"input_path": bad_p})],
+                            lambda u, e, rd: (bad_calls.append(u.unit_id), rd / "x.json")[1],
+                        )
+                    exc_r = cm_run.exception
+                    msg_r = str(exc_r)
+                    self.assertEqual(msg_r, expected_path_stop)
+                    self.assertIsNone(exc_r.__cause__)
+                    self.assertIsNone(exc_r.__context__)
+                    self.assertEqual(bad_calls, [])
+                    self.assertFalse((bad_out / "DONE").exists())
+                    failed_text = (bad_out / "FAILED").read_text(encoding="utf-8")
+                    self.assertIn(expected_path_stop, failed_text)
+                    for part in secret_parts:
+                        self.assertNotIn(part, msg_r)
+                        self.assertNotIn(part, failed_text)
+
+            for case_name, bad_p, secret_parts in bad_cases:
+                check_bad_path(case_name, bad_p, secret_parts)
+
+            # Read error from sha256_file keeps handler clean and leaks no path in message or __context__.
+            unreadable_p = tdir / f"secret_unreadable_{target_gid}.bin"
+            unreadable_p.write_bytes(b"cannot-read-me\n")
+            real_sha256_file = sha256_file
+
+            def _fail_only_on(blocked: Path):
+                def _wrapped(p: Path | str) -> str:
+                    if Path(p) == blocked:
+                        raise PermissionError(13, "Permission denied", str(blocked))
+                    return real_sha256_file(p)
+                return _wrapped
+
+            with mock.patch(
+                "scripts.bench.run_lambda.sha256_file",
+                side_effect=_fail_only_on(unreadable_p),
+            ):
+                check_bad_path(
+                    "unreadable_file_mock",
+                    unreadable_p,
+                    (str(unreadable_p), f"secret_unreadable_{target_gid}", target_gid),
+                )
+            if hasattr(os, "geteuid") and os.geteuid() != 0:
+                os.chmod(unreadable_p, 0o000)
+                try:
+                    check_bad_path(
+                        "unreadable_file_chmod",
+                        unreadable_p,
+                        (str(unreadable_p), f"secret_unreadable_{target_gid}", target_gid),
+                    )
+                finally:
+                    os.chmod(unreadable_p, 0o600)
+            unreadable_dir = tdir / f"secret_unreadable_dir_{target_gid}"
+            unreadable_dir.mkdir()
+            unreadable_inner = unreadable_dir / "item.bin"
+            unreadable_inner.write_bytes(b"dir-secret\n")
+            with mock.patch(
+                "scripts.bench.run_lambda.sha256_file",
+                side_effect=_fail_only_on(unreadable_inner),
+            ):
+                check_bad_path(
+                    "unreadable_dir_file_mock",
+                    unreadable_dir,
+                    (str(unreadable_dir), f"secret_unreadable_dir_{target_gid}", "item.bin", target_gid),
+                )
 
 
 if __name__ == "__main__":

@@ -204,7 +204,18 @@ def _canonical_payload_repr(obj: Any) -> Any:
     if isinstance(obj, bytes):
         return {"__bytes_sha256__": sha256_bytes(obj)}
     if isinstance(obj, Path):
-        return {"__path__": str(obj)}
+        digest: str | None = None
+        read_exc: Exception | None = None
+        try:
+            if obj.is_file():
+                digest = sha256_file(obj)
+            elif obj.is_dir():
+                digest = hash_path_deterministic(obj)
+        except (OSError, BenchError, ValueError) as exc:
+            read_exc = exc
+        if read_exc is not None or digest is None:
+            raise BenchError("refused: a unit payload path is missing, empty, or unreadable")
+        return {"__path__": str(obj), "__sha256__": digest}
     if isinstance(obj, dict):
         return {str(k): _canonical_payload_repr(v) for k, v in sorted(obj.items(), key=lambda kv: str(kv[0]))}
     if isinstance(obj, (list, tuple)):
