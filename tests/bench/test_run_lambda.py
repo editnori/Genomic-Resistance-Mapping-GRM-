@@ -8063,6 +8063,78 @@ class LambdaRunnerTests(unittest.TestCase):
                             self.assertNotIn(leaked, proc.stdout)
                         self.assertFalse((out_sub / "FAILED").exists())
 
+    def test_cli_bvbrc_time_split_without_fold_cutoff_date_returns_1(self):
+        """Passing --bvbrc-time-split without --fold-cutoff-date stops with
+        exit code 1 and names fold_cutoff_date, in both pretrained and
+        trainable CLI modes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            db_file = tdir / "db.bin"
+            db_file.write_bytes(b"syn-bvbrc-cutoff-db-v1\n")
+            db_sha = hash_path_deterministic(db_file)
+            ids_file = tdir / "known_ids.txt"
+            ids_file.write_text(
+                "\n".join(synthetic_genome_ids(5, seed=941, prefix="syn_bvbrc")) + "\n",
+                encoding="utf-8",
+            )
+
+            cases = (
+                (
+                    "pretrained_same_db",
+                    [
+                        "--tool", "amrfinderplus",
+                        "--split-scheme", "time",
+                        "--time-provenance", TIME_PROVENANCE_RETRO_SAME_DB,
+                        "--bvbrc-time-split",
+                        "--known-ids", str(ids_file),
+                        "--offline",
+                        "--db-path", str(db_file),
+                        "--expected-db-sha256", db_sha,
+                        "--dry-run",
+                    ],
+                ),
+                (
+                    "pretrained_modern_db",
+                    [
+                        "--tool", "amrfinderplus",
+                        "--split-scheme", "time",
+                        "--time-provenance", TIME_PROVENANCE_RETRO_MODERN_DB,
+                        "--bvbrc-time-split",
+                        "--known-ids", str(ids_file),
+                        "--offline",
+                        "--db-path", str(db_file),
+                        "--expected-db-sha256", db_sha,
+                        "--dry-run",
+                    ],
+                ),
+                (
+                    "trainable_same_db",
+                    [
+                        "--tool", "xgboost",
+                        "--split-scheme", "time",
+                        "--time-provenance", TIME_PROVENANCE_RETRO_SAME_DB,
+                        "--bvbrc-time-split",
+                        "--known-ids", str(ids_file),
+                        "--offline",
+                        "--dry-run",
+                    ],
+                ),
+            )
+            for name, base_args in cases:
+                with self.subTest(case=name):
+                    out_dir = tdir / f"out_{name}"
+                    out_buf = io.StringIO()
+                    err_buf = io.StringIO()
+                    with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                        rc = lambda_main(["--out", str(out_dir), *base_args])
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(out_buf.getvalue(), "")
+                    err_text = err_buf.getvalue()
+                    self.assertNotIn("Traceback", err_text)
+                    self.assertIn("fold_cutoff_date", err_text)
+                    self.assertNotIn("refused: refused:", err_text.lower())
+                    self.assertFalse((out_dir / "DONE").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

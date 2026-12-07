@@ -66,9 +66,11 @@ from scripts.bench.protocol import (
     TIER_SUPPORTED_PRIMARY,
     TIER_SUPPORTED_UNGRADED,
     TIER_UNSUPPORTED,
+    TIME_PROVENANCE_EXTERNAL_RETRO,
     TIME_PROVENANCE_PINS_BEFORE_CUTOFF,
     TIME_PROVENANCE_RETRO_MODERN_DB,
     TIME_PROVENANCE_RETRO_SAME_DB,
+    VALID_TIME_PROVENANCES,
     canonical_json_bytes,
     load_adapter,
     load_rev14_m_registry,
@@ -3503,6 +3505,39 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             "comparator_diffs"
         ]["scm:lineage"]
         self.assertEqual(doc_ep_ci, ep_ci)
+
+    def test_bvbrc_insertion_time_split_requires_cutoff_before_label_checks(self):
+        """With is_bvbrc_insertion_time_split=True, validate_time_provenance
+        stops without a valid fold_cutoff_date for every label and both modes,
+        before any label check."""
+        valid_labels = (
+            TIME_PROVENANCE_PINS_BEFORE_CUTOFF,
+            TIME_PROVENANCE_RETRO_MODERN_DB,
+            TIME_PROVENANCE_RETRO_SAME_DB,
+            TIME_PROVENANCE_EXTERNAL_RETRO,
+        )
+        self.assertEqual(set(valid_labels), set(VALID_TIME_PROVENANCES))
+        all_labels = (*valid_labels, "prospective", "unknown_label")
+
+        for mode in ("pretrained", "trainable"):
+            for label in all_labels:
+                for bad_cutoff in (None, "2023-02-29"):
+                    with self.subTest(mode=mode, label=label, cutoff=bad_cutoff):
+                        pattern = (
+                            r"BV-BRC insertion-date time split.*fold_cutoff_date"
+                            if bad_cutoff is None
+                            else r"fold_cutoff_date"
+                        )
+                        with self.assertRaisesRegex(BenchError, pattern):
+                            validate_time_provenance(
+                                split_scheme="time",
+                                declared_label=label,
+                                fold_cutoff_date=bad_cutoff,
+                                software_release_date=None,
+                                database_release_date=None,
+                                mode=mode,
+                                is_bvbrc_insertion_time_split=True,
+                            )
 
 
 if __name__ == "__main__":

@@ -103,7 +103,7 @@ Unmarked datasets (`in_m: false`) emit one reading (`all_scored`). A claim on a 
 Time-split evaluations must carry a validated `time_provenance` block enforced by `protocol.validate_time_provenance`. Time splits inside BV-BRC are never labeled prospective; any label containing `"prospective"` is refused. Release dates (`software_release_date`, `database_release_date`, `weights_release_date`) are taken strictly from the adapter manifest pins and never from operator CLI flags or caller overrides. Every date is parsed as a real calendar date via `datetime.date.fromisoformat`.
 
 - **`pins_before_cutoff`** is accepted only when `fold_cutoff_date`, `software_release_date`, `database_release_date`, `weights_release_date`, and `training_labels_max_date` are all present, valid calendar dates, and dated on or before `fold_cutoff_date` (for both pretrained and trainable modes). Missing any one stops the run.
-- **`retrospective_modern_db`** is mandatory whenever a pretrained tool with a modern, post-cutoff, or undated database/software release is run on a BV-BRC insertion-date time split (`is_bvbrc_insertion_time_split: true`).
+- **`retrospective_modern_db`** is mandatory whenever a pretrained tool with a modern, post-cutoff, or undated database/software release (or weights dated after the cutoff) is run on a BV-BRC insertion-date time split (`is_bvbrc_insertion_time_split: true`). Any BV-BRC insertion-date time split stops without a valid `fold_cutoff_date` in both pretrained and trainable modes before any label check.
 - **`retrospective_same_db`** and **`external_retrospective`** label retrospective splits within BV-BRC or across external cohorts.
 
 ## Unified scoring core (`grm-bench-result-v1`)

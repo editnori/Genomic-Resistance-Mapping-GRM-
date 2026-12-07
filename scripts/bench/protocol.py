@@ -783,29 +783,39 @@ def validate_time_provenance(
 ) -> dict[str, Any]:
     """Enforce strict time-split provenance labeling.
 
-    A `pins_before_cutoff` label (never labeled prospective) is accepted ONLY if:
-    - `fold_cutoff_date` is a valid calendar ISO date YYYY-MM-DD;
-    - `software_release_date` is a valid calendar date <= `fold_cutoff_date`;
-    - `training_labels_max_date` is a valid calendar date <= `fold_cutoff_date`;
-    - `database_release_date` is a valid calendar date <= `fold_cutoff_date`;
-    - `weights_release_date` is a valid calendar date <= `fold_cutoff_date`;
-    - If `is_bvbrc_insertion_time_split` is True and a modern or undated
-      database/software/weights release is used for a pretrained tool, the label
-      MUST be `retrospective_modern_db`.
+    - If `is_bvbrc_insertion_time_split` is True, `fold_cutoff_date` must be a
+      valid calendar ISO date YYYY-MM-DD in both modes (checked before any
+      label check).
+    - For a pretrained tool on a BV-BRC insertion-date time split, an undated
+      or post-cutoff database or software release counts as modern, and weights
+      count as modern only when dated after `fold_cutoff_date`; any modern pin
+      requires `retrospective_modern_db`.
+    - `pins_before_cutoff` (never labeled prospective) requires all 5 dates
+      (`fold_cutoff_date`, `software_release_date`, `database_release_date`,
+      `weights_release_date`, `training_labels_max_date`) to be valid calendar
+      ISO dates on or before `fold_cutoff_date`.
     """
-    require(
-        isinstance(declared_label, str) and "prospective" not in declared_label.lower(),
-        f"refused: time-split provenance label must never contain 'prospective', got {declared_label!r}",
-    )
-    require(declared_label in VALID_TIME_PROVENANCES, f"invalid time_provenance label {declared_label!r}")
-
     def _check_date(name: str, val: str | None) -> tuple[str | None, datetime.date | None]:
         if val is None:
             return None, None
         parsed = parse_iso_date(name, val)
         return val, parsed
 
-    cutoff_str, cutoff = _check_date("fold_cutoff_date", fold_cutoff_date)
+    if is_bvbrc_insertion_time_split:
+        cutoff_str, cutoff = _check_date("fold_cutoff_date", fold_cutoff_date)
+        require(
+            cutoff is not None,
+            "BV-BRC insertion-date time split requires a valid fold_cutoff_date",
+        )
+
+    require(
+        isinstance(declared_label, str) and "prospective" not in declared_label.lower(),
+        f"refused: time-split provenance label must never contain 'prospective', got {declared_label!r}",
+    )
+    require(declared_label in VALID_TIME_PROVENANCES, f"invalid time_provenance label {declared_label!r}")
+
+    if not is_bvbrc_insertion_time_split:
+        cutoff_str, cutoff = _check_date("fold_cutoff_date", fold_cutoff_date)
     sw_str, sw_date = _check_date("software_release_date", software_release_date)
     db_str, db_date = _check_date("database_release_date", database_release_date)
     wt_str, wt_date = _check_date("weights_release_date", weights_release_date)
