@@ -198,12 +198,13 @@ def hash_path_deterministic(path: Path | str) -> str:
         with os.scandir(directory) as entries:
             for entry in entries:
                 child = Path(entry.path)
-                if child.is_dir():
+                target = Path(os.path.realpath(child)) if entry.is_symlink() else child
+                if target.is_dir():
                     real = os.path.realpath(child)
                     require(real not in branch, "refused: a directory link loops back into its own tree")
-                    pending.append((Path(real), parts + (entry.name,), branch + (real,)))
-                elif child.is_file():
-                    files[parts + (entry.name,)] = child
+                    pending.append((target, parts + (entry.name,), branch + (real,)))
+                elif target.is_file():
+                    files[parts + (entry.name,)] = target
     require(len(files) > 0, f"database/asset directory is empty: {p}")
     h = hashlib.sha256()
     for parts in sorted(files):

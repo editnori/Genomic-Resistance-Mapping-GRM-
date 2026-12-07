@@ -8466,7 +8466,7 @@ class LambdaRunnerTests(unittest.TestCase):
                     (str(unreadable_dir), f"secret_unreadable_dir_{target_gid}", "item.bin", target_gid),
                 )
 
-            # Helpers for rows 6 to 15: `runs` expects DONE and the given executor calls;
+            # Helpers for rows 6 to 18: `runs` expects DONE and the given executor calls;
             # `stops` expects the given text, no DONE and 0 executor calls.
             link_calls: list[str] = []
 
@@ -8704,11 +8704,14 @@ class LambdaRunnerTests(unittest.TestCase):
             #     A second path to the same directory is hashed again, and a broken link, a
             #     link to itself and a named pipe are skipped. A hidden file, a mixed-case
             #     name and, where the file system takes it, a name that is not UTF-8 enter
-            #     with their exact name bytes (kills H05, H10, H20).
+            #     with their exact name bytes, and "a/c/y.txt" keeps its directory names in
+            #     order (kills H05, H10, H20, N14).
             order_dir = tdir / "order_dir"
             (order_dir / "a").mkdir(parents=True)
             (order_dir / "a" / "z.txt").write_bytes(b"order-z-v01\n")
             (order_dir / "a b.txt").write_bytes(b"order-ab-v01\n")
+            (order_dir / "a" / "c").mkdir()
+            (order_dir / "a" / "c" / "y.txt").write_bytes(b"order-acy-v01\n")
             (order_dir / ".hidden.txt").write_bytes(b"order-hidden-v01\n")
             (order_dir / "Mixed.TXT").write_bytes(b"order-mixed-v01\n")
             os.symlink("a", order_dir / "b_link", target_is_directory=True)
@@ -8729,8 +8732,10 @@ class LambdaRunnerTests(unittest.TestCase):
             order_lines = [
                 formula_line(b".hidden.txt", b"order-hidden-v01\n"),
                 formula_line(b"Mixed.TXT", b"order-mixed-v01\n"),
+                formula_line(b"a/c/y.txt", b"order-acy-v01\n"),
                 formula_line(b"a/z.txt", b"order-z-v01\n"),
                 formula_line(b"a b.txt", b"order-ab-v01\n"),
+                formula_line(b"b_link/c/y.txt", b"order-acy-v01\n"),
                 formula_line(b"b_link/z.txt", b"order-z-v01\n"),
             ]
             if raw_order_made:
@@ -8781,6 +8786,58 @@ class LambdaRunnerTests(unittest.TestCase):
             runs(tdir / "out_flink_dir", flink_units, 1)
             change_one_byte(flink_target)
             stops(tdir / "out_flink_dir", flink_units, expected_manifest_stop)
+
+            # 16. A payload reached through a short link to the directory that holds it,
+            #     where the real path of the payload's deepest directory passes 4,095 bytes:
+            #     the walk lists a plain directory by the path it came through, so the payload
+            #     runs, and a 1-byte change deep in that tree stops the next run. The tree is
+            #     made 1 directory at a time, so no single call passes 4,095 bytes (kills L9).
+            long_names = [f"long_{i:02d}_" + "x" * 192 for i in range(11)]
+            here = os.getcwd()
+            os.chdir(tdir)
+            try:
+                for name in ["long_holder", *long_names, "long_payload", *long_names]:
+                    os.mkdir(name)
+                    os.chdir(name)
+                with open("leaf.bin", "wb") as fh:
+                    fh.write(b"long-leaf-v01\n")
+            finally:
+                os.chdir(here)
+            long_real = os.path.join(os.path.realpath(tdir), "long_holder", *long_names, "long_payload", *long_names)
+            self.assertGreater(len(os.fsencode(long_real)), 4095)
+            long_link = tdir / "long_link"
+            os.symlink(tdir.joinpath("long_holder", *long_names), long_link, target_is_directory=True)
+            long_units = [WorkUnit("u_long", {"input_dir": long_link / "long_payload"})]
+            runs(tdir / "out_long", long_units, 1)
+            change_one_byte(long_link.joinpath("long_payload", *long_names, "leaf.bin"))
+            stops(tdir / "out_long", long_units, expected_manifest_stop)
+
+            # 17. A payload directory that holds 1 link whose own chain is 41 links to a file:
+            #     a 1-byte change in the file stops the next run.
+            # 18. The same for a chain of 41 links to a directory that holds a file. Linux
+            #     follows at most 40 links in one path, so the system cannot open the link,
+            #     and the walk resolves a link entry before it checks what the entry is
+            #     (kills L10, L11).
+            for kind in ("file", "dir"):
+                own_dir = tdir / f"own_chain_{kind}"
+                own_dir.mkdir()
+                (own_dir / "own.bin").write_bytes(b"own-chain-own-v01\n")
+                chain_end = tdir / f"own_chain_end_{kind}"
+                behind = chain_end
+                if kind == "dir":
+                    chain_end.mkdir()
+                    behind = chain_end / "behind.bin"
+                behind.write_bytes(b"own-chain-behind-v01\n")
+                chain_links = [tdir / f"own_chain_links_{kind}" / f"link_{k:02d}" for k in range(1, 41)]
+                chain_links[0].parent.mkdir()
+                for chain_link, pointee in zip(chain_links, [chain_end] + chain_links):
+                    os.symlink(pointee, chain_link, target_is_directory=(kind == "dir"))
+                os.symlink(chain_links[-1], own_dir / "chain.lnk", target_is_directory=(kind == "dir"))
+                self.assertFalse(os.path.exists(own_dir / "chain.lnk"))
+                own_units = [WorkUnit(f"u_own_chain_{kind}", {"input_dir": own_dir})]
+                runs(tdir / f"out_own_chain_{kind}", own_units, 1)
+                change_one_byte(behind)
+                stops(tdir / f"out_own_chain_{kind}", own_units, expected_manifest_stop)
 
 
 if __name__ == "__main__":
