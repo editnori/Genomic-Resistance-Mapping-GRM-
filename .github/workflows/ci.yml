@@ -347,6 +347,9 @@ jobs:
           # SYNTHETIC exports, fold files, runtime-built synthetic variant labels and foundation manifests built in the test; runs scripts/point-mutations/ (exposure_audit.py, features.py, compare.py), planted-fault leakage checks and Rule 5 hygiene scans (docs/point-mutation-plan.md).
           - suite: tests/point_mutations
             top: .
+          # SYNTHETIC portal tables built in the test from a seeded generator; it runs scripts/dedup/portals.py using the standard library alone, reads no real genome or portal export, and checks docs/ci.md and workflow wiring.
+          - suite: tests/dedup_portals
+            top: .
           # SYNTHETIC parser outputs, exports, fold files, cohorts, and mock databases built in the test (plus the committed adapter tables and src/drugs.rs vocabulary); it runs scripts/bench/ using Python stdlib + numpy only, executes the docs/benchmark-harness.md preflight command, reads no real genome or score, and checks docs/ci.md wiring.
           - suite: tests/bench
             top: .
