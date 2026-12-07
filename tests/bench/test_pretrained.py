@@ -2909,6 +2909,45 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
                         ep_base,
                     )
 
+                # A key that differs from a read key only by case or a trailing space
+                # is another key, so the result stays equal.
+                with self.subTest(path=path_name, case="tool_drug_other_case"):
+                    self.assertEqual(
+                        project_fn(
+                            base_records
+                            + [make_rec(target_gid, target_opposing, drug=tool_drug.upper())]
+                        ),
+                        ep_base,
+                    )
+                with self.subTest(path=path_name, case="genome_id_trailing_space"):
+                    self.assertEqual(
+                        project_fn(
+                            base_records + [make_rec(target_gid + " ", target_opposing)]
+                        ),
+                        ep_base,
+                    )
+
+                # The same record object listed twice stops with count 1.
+                same_obj = make_rec(target_gid, "R")
+                assert_stops(without_target + [same_obj, same_obj], 1, "same_object_twice")
+
+                # A repeat whose second record has no call still stops with count 1.
+                no_call = make_rec(target_gid, "R")
+                del no_call["call"]
+                assert_stops(
+                    without_target + [make_rec(target_gid, "R"), no_call],
+                    1,
+                    "repeat_without_call",
+                )
+
+                # A record of the projected reading that lacks a key field is refused.
+                for field in ("species_slug", "genome_id", "tool_drug"):
+                    broken = make_rec(target_gid, "R")
+                    del broken[field]
+                    with self.subTest(path=path_name, case=f"missing_{field}"):
+                        with self.assertRaises(KeyError):
+                            project_fn(base_records + [broken])
+
 
 if __name__ == "__main__":
     unittest.main()
