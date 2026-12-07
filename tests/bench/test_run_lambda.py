@@ -20,6 +20,7 @@ import ast
 import asyncio
 import contextlib
 import csv
+import hashlib
 import io
 import json
 import os
@@ -8444,6 +8445,232 @@ class LambdaRunnerTests(unittest.TestCase):
                     unreadable_dir,
                     (str(unreadable_dir), f"secret_unreadable_dir_{target_gid}", "item.bin", target_gid),
                 )
+
+            # Helpers for rows 6 to 12: `runs` expects DONE and the given executor calls;
+            # `stops` expects the given text, no DONE and 0 executor calls.
+            link_calls: list[str] = []
+
+            def exec_link(unit: WorkUnit, env: dict[str, str], rdir: Path) -> Path:
+                link_calls.append(unit.unit_id)
+                out_p = rdir / f"{unit.unit_id}.json"
+                write_result_atomic(out_p, result_doc, known_genome_ids=known_ids)
+                return out_p
+
+            def runs(out_dir: Path, units: list[WorkUnit], executed: int, factory=make_runner) -> None:
+                link_calls.clear()
+                summary = factory(out_dir).run(units, exec_link)
+                self.assertEqual(summary["units_executed"], executed)
+                self.assertEqual(summary["units_skipped"], len(units) - executed)
+                self.assertEqual(len(link_calls), executed)
+                self.assertTrue((out_dir / "DONE").exists())
+
+            def stops(out_dir: Path, units: list[WorkUnit], expected: str, factory=make_runner) -> None:
+                link_calls.clear()
+                with self.assertRaises(BenchError) as cm_stop:
+                    factory(out_dir).run(units, exec_link)
+                self.assertEqual(str(cm_stop.exception), expected)
+                self.assertFalse((out_dir / "DONE").exists())
+                self.assertEqual(link_calls, [])
+
+            def change_one_byte(f: Path) -> None:
+                st = f.stat()
+                data = bytearray(f.read_bytes())
+                data[0] ^= 0x01
+                f.write_bytes(bytes(data))
+                os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+                self.assertEqual(f.stat().st_size, st.st_size)
+
+            # 6. A payload that is a working link to a file hashes the target's bytes (kills L1, L2).
+            link_target = tdir / "link_target.bin"
+            link_target.write_bytes(b"link-target-v01\n")
+            file_link = tdir / "file_link.lnk"
+            os.symlink(link_target, file_link)
+            file_link_units = [WorkUnit("u_file_link", {"input_path": file_link})]
+            runs(tdir / "out_file_link", file_link_units, 1)
+            change_one_byte(link_target)
+            stops(tdir / "out_file_link", file_link_units, expected_manifest_stop)
+
+            # 7. A payload that is a link to a directory hashes the files behind it (kills L3).
+            linked_dir = tdir / "linked_dir"
+            (linked_dir / "sub").mkdir(parents=True)
+            (linked_dir / "top.txt").write_bytes(b"linked-top-v01\n")
+            (linked_dir / "sub" / "deep.txt").write_bytes(b"linked-deep-v01\n")
+            dir_link = tdir / "dir_link.lnk"
+            os.symlink(linked_dir, dir_link, target_is_directory=True)
+            dir_link_units = [WorkUnit("u_dir_link", {"input_dir": dir_link})]
+            runs(tdir / "out_dir_link", dir_link_units, 1)
+            change_one_byte(linked_dir / "sub" / "deep.txt")
+            stops(tdir / "out_dir_link", dir_link_units, expected_manifest_stop)
+
+            # 8. A payload directory that holds a link to another directory hashes the files
+            #    behind the link: a 1-byte change stops, putting the byte back skips, and a
+            #    new file behind the link stops (kills L4).
+            outer_dir = tdir / "outer_dir"
+            outer_dir.mkdir()
+            (outer_dir / "top.txt").write_bytes(b"outer-top-v01\n")
+            behind_dir = tdir / "behind_dir"
+            behind_dir.mkdir()
+            behind_file = behind_dir / "behind.txt"
+            behind_file.write_bytes(b"behind-v01\n")
+            os.symlink(behind_dir, outer_dir / "inner_link", target_is_directory=True)
+            outer_units = [WorkUnit("u_outer", {"input_dir": outer_dir})]
+            outer_out = tdir / "out_outer"
+            runs(outer_out, outer_units, 1)
+            change_one_byte(behind_file)
+            stops(outer_out, outer_units, expected_manifest_stop)
+            change_one_byte(behind_file)
+            runs(outer_out, outer_units, 0)
+            (behind_dir / "added.txt").write_bytes(b"added-v01\n")
+            stops(outer_out, outer_units, expected_manifest_stop)
+
+            # 9. A payload directory that holds a file whose name is not UTF-8 hashes the
+            #    name's bytes, and a 1-byte change to that file stops (kills L6). The row
+            #    runs where the file system takes the name.
+            raw_dir = tdir / "raw_name_dir"
+            raw_dir.mkdir()
+            raw_name = os.path.join(os.fsencode(raw_dir), b"raw-\xff-name.bin")
+            try:
+                with open(raw_name, "wb") as fh:
+                    fh.write(b"raw-name-v01\n")
+                raw_made = True
+            except OSError:
+                raw_made = False
+            if raw_made:
+                raw_units = [WorkUnit("u_raw", {"input_dir": raw_dir})]
+                runs(tdir / "out_raw", raw_units, 1)
+                change_one_byte(Path(os.fsdecode(raw_name)))
+                stops(tdir / "out_raw", raw_units, expected_manifest_stop)
+
+            # 10. A payload directory that holds a link back to itself, and one whose nested
+            #     directory holds a link back to its grandparent, stop with the ruled text and
+            #     no part of the path. The walk's own stop holds no path either (kills L7).
+            loop_dir = tdir / f"secret_loop_{target_gid}"
+            loop_dir.mkdir()
+            (loop_dir / "item.bin").write_bytes(b"loop-item-v01\n")
+            os.symlink(loop_dir, loop_dir / "back_link", target_is_directory=True)
+            nested_loop_dir = tdir / f"secret_nested_loop_{target_gid}"
+            (nested_loop_dir / "loop_mid" / "loop_low").mkdir(parents=True)
+            (nested_loop_dir / "loop_mid" / "loop_low" / "item.bin").write_bytes(b"loop-item-v02\n")
+            os.symlink(
+                nested_loop_dir / "loop_mid",
+                nested_loop_dir / "loop_mid" / "loop_low" / "loop_back",
+                target_is_directory=True,
+            )
+            for case_name, looping_dir, secret_parts in (
+                ("link_loop", loop_dir, (str(loop_dir), f"secret_loop_{target_gid}", "back_link", target_gid)),
+                (
+                    "nested_link_loop",
+                    nested_loop_dir,
+                    (str(nested_loop_dir), f"secret_nested_loop_{target_gid}", "loop_mid", "loop_low", "loop_back",
+                     target_gid),
+                ),
+            ):
+                with self.assertRaises(BenchError) as cm_loop:
+                    hash_path_deterministic(looping_dir)
+                self.assertEqual(str(cm_loop.exception), "refused: a directory link loops back into its own tree")
+                check_bad_path(case_name, looping_dir, secret_parts)
+
+            # 11. A payload directory that holds a subdirectory it cannot list (mode 000), or
+            #     one it can list but not enter (mode 400), stops with the ruled text and no
+            #     part of the path (kills L5). User 0 lists and enters every directory.
+            if hasattr(os, "geteuid") and os.geteuid() != 0:
+                for case_name, mode in (("unlistable_subdir", 0o000), ("unenterable_subdir", 0o400)):
+                    locked_dir = tdir / f"secret_{case_name}_{target_gid}"
+                    locked_sub = locked_dir / "locked_sub"
+                    locked_sub.mkdir(parents=True)
+                    (locked_dir / "open.bin").write_bytes(b"locked-open-v01\n")
+                    (locked_sub / "inner.bin").write_bytes(b"locked-inner-v01\n")
+                    os.chmod(locked_sub, mode)
+                    try:
+                        check_bad_path(
+                            case_name,
+                            locked_dir,
+                            (str(locked_dir), f"secret_{case_name}_{target_gid}", "locked_sub", target_gid),
+                        )
+                    finally:
+                        os.chmod(locked_sub, 0o700)
+
+            # 12. A database directory that holds a link to another directory passes its pin,
+            #     and a 1-byte change behind the link stops the next run with the database
+            #     mismatch (kills L4 on the pin).
+            db_dir = tdir / "db_dir"
+            db_dir.mkdir()
+            (db_dir / "db_top.bin").write_bytes(b"db-top-v01\n")
+            db_behind = tdir / "db_behind"
+            db_behind.mkdir()
+            db_behind_file = db_behind / "db_behind.bin"
+            db_behind_file.write_bytes(b"db-behind-v01\n")
+            os.symlink(db_behind, db_dir / "db_link", target_is_directory=True)
+            db_dir_sha = hash_path_deterministic(db_dir)
+
+            def make_db_runner(out_dir: Path) -> LambdaRunner:
+                return LambdaRunner(
+                    adapter=adapter,
+                    out_dir=out_dir,
+                    split_scheme="lineage",
+                    time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                    db_path=db_dir,
+                    expected_db_sha256=db_dir_sha,
+                    known_genome_ids=known_ids,
+                    offline=True,
+                )
+
+            db_units = [WorkUnit("u_db", {"input_label": "db-row"})]
+            runs(tdir / "out_db", db_units, 1, factory=make_db_runner)
+            change_one_byte(db_behind_file)
+            changed_db_sha = hash_path_deterministic(db_dir)
+            self.assertNotEqual(changed_db_sha, db_dir_sha)
+            stops(
+                tdir / "out_db",
+                db_units,
+                f"{adapter.tool}: database SHA-256 mismatch "
+                f"(got {changed_db_sha[:12]}, expected {db_dir_sha[:12]})",
+                factory=make_db_runner,
+            )
+
+            # 13. A small directory's digest equals its formula, whatever order the directory
+            #     lists its entries in. Files go in the order of their name parts, so "a/z.txt"
+            #     comes before "a b.txt", which the bytes of the joined names would put first.
+            #     A second path to the same directory is hashed again, and a broken link, a
+            #     link to itself and a named pipe are skipped.
+            order_dir = tdir / "order_dir"
+            (order_dir / "a").mkdir(parents=True)
+            (order_dir / "a" / "z.txt").write_bytes(b"order-z-v01\n")
+            (order_dir / "a b.txt").write_bytes(b"order-ab-v01\n")
+            os.symlink("a", order_dir / "b_link", target_is_directory=True)
+            os.symlink("absent.bin", order_dir / "broken.lnk")
+            os.symlink("self.lnk", order_dir / "self.lnk")
+            if hasattr(os, "mkfifo"):
+                os.mkfifo(order_dir / "pipe.fifo")
+            z_sha = hashlib.sha256(b"order-z-v01\n").hexdigest().encode("ascii")
+            ab_sha = hashlib.sha256(b"order-ab-v01\n").hexdigest().encode("ascii")
+            expected_order_sha = hashlib.sha256(
+                b"a/z.txt\0" + z_sha + b"\n" + b"a b.txt\0" + ab_sha + b"\n" + b"b_link/z.txt\0" + z_sha + b"\n"
+            ).hexdigest()
+            real_scandir = os.scandir
+
+            class ScandirByName:
+                """Lists a directory in name order, or its reverse, as `os.scandir` would."""
+
+                def __init__(self, path, reverse: bool):
+                    with real_scandir(path) as listing:
+                        self.entries = sorted(listing, key=lambda entry: entry.name, reverse=reverse)
+
+                def __iter__(self):
+                    return iter(self.entries)
+
+                def __enter__(self):
+                    return iter(self.entries)
+
+                def __exit__(self, *exc_info):
+                    return False
+
+            for reverse in (False, True):
+                with mock.patch(
+                    "scripts.bench.run_lambda.os.scandir",
+                    lambda path, reverse=reverse: ScandirByName(path, reverse),
+                ):
+                    self.assertEqual(hash_path_deterministic(order_dir), expected_order_sha)
 
 
 if __name__ == "__main__":

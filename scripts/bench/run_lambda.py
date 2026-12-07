@@ -179,18 +179,36 @@ def load_known_ids_file(path: Path | str) -> set[str]:
 
 
 def hash_path_deterministic(path: Path | str) -> str:
-    """Compute a deterministic SHA-256 over a file or directory tree (sorted relative paths)."""
+    """Compute a deterministic SHA-256 over a file or directory tree (sorted relative paths).
+
+    The walk follows links to files and to directories and skips broken links and
+    entries that are neither. It raises the listing error of a directory it cannot
+    list, and stops when a directory link leads back to a directory on its own
+    branch. Relative names are encoded with `os.fsencode`.
+    """
     p = Path(path)
     require(p.exists(), f"path to hash does not exist: {p}")
     if p.is_file():
         return sha256_file(p)
     require(p.is_dir(), f"expected file or directory: {p}")
-    h = hashlib.sha256()
-    files = sorted(f for f in p.rglob("*") if f.is_file())
+    files: dict[tuple[str, ...], Path] = {}
+    pending: list[tuple[Path, tuple[str, ...], tuple[str, ...]]] = [(p, (), (os.path.realpath(p),))]
+    while pending:
+        directory, parts, branch = pending.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                child = Path(entry.path)
+                if child.is_dir():
+                    real = os.path.realpath(child)
+                    require(real not in branch, "refused: a directory link loops back into its own tree")
+                    pending.append((child, parts + (entry.name,), branch + (real,)))
+                elif child.is_file():
+                    files[parts + (entry.name,)] = child
     require(len(files) > 0, f"database/asset directory is empty: {p}")
-    for f in files:
-        rel = f.relative_to(p).as_posix().encode("utf-8")
-        digest = sha256_file(f).encode("ascii")
+    h = hashlib.sha256()
+    for parts in sorted(files):
+        rel = os.fsencode("/".join(parts))
+        digest = sha256_file(files[parts]).encode("ascii")
         h.update(rel + b"\0" + digest + b"\n")
     return h.hexdigest()
 
