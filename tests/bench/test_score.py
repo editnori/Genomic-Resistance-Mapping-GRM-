@@ -3820,6 +3820,13 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             self.assertIn("external:synth_ext_mtb", str(cm_ext_bad.exception))
             self.assertNotIn(ep_ext.dataset, str(cm_ext_bad.exception))
 
+            for bad_cname in (" synth_ext_mtb", "synth_ext_mtb "):
+                with self.subTest(bad_cohort_name=bad_cname):
+                    with self.assertRaisesRegex(BenchError, "leading or trailing whitespace"):
+                        project_onto_external_cohort(
+                            tb, recs, dict(ext_doc, cohort_name=bad_cname), in_m=False
+                        )
+
         # 2. Single mismatched endpoint stops, naming both schemes and no ID
         #    (kills SS1).
         ep_random = _make_endpoint(
@@ -3895,21 +3902,126 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 for gid in all_mix_ids:
                     self.assertNotIn(gid, msg_mix)
 
-        # 4. Missing/blank/non-string endpoint scheme or invalid requested scheme stops.
-        for bad_ep_scheme in (None, "", "   ", 123):
+        # 3b. 3-scheme cohort (2 wrong schemes) reports BOTH wrong schemes and
+        #     no ID in either input order (kills Z25).
+        ep_study = _make_endpoint(
+            "staphylococcus_aureus__erythromycin",
+            "staphylococcus_aureus",
+            "erythromycin",
+            TIER_SUPPORTED_PRIMARY,
+            id_seed=9864,
+            split_scheme="study-whole",
+            reading="tool_default",
+            in_m=False,
+        )
+        all_three_ids = all_mix_ids | set(ep_study.genome_ids)
+        for order_name, trio in (
+            ("forward", [ep_match, ep_mismatch, ep_study]),
+            ("reversed", [ep_study, ep_mismatch, ep_match]),
+        ):
+            with self.subTest(three_scheme_order=order_name):
+                with self.assertRaises(BenchError) as cm_trio:
+                    score_pretrained_cohort(
+                        amr,
+                        trio,
+                        split_scheme="lineage",
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids=all_three_ids,
+                    )
+                msg_trio = str(cm_trio.exception)
+                self.assertIn("'lineage'", msg_trio)
+                self.assertIn("'random'", msg_trio)
+                self.assertIn("'study-whole'", msg_trio)
+                for ds_id in (ep_match.dataset, ep_mismatch.dataset, ep_study.dataset):
+                    self.assertNotIn(ds_id, msg_trio)
+                for gid in all_three_ids:
+                    self.assertNotIn(gid, msg_trio)
+
+        # 3c. Near-miss input schemes against "lineage" all stop (kills Z29, Z30).
+        for near_miss in ("lineage ", " lineage", "lineage\t", "Lineage"):
+            ep_near = dataclasses.replace(ep_match, split_scheme=near_miss)
+            with self.subTest(near_miss_scheme=near_miss):
+                with self.assertRaisesRegex(BenchError, "endpoint split_scheme mismatch") as cm_near:
+                    score_pretrained_cohort(
+                        amr,
+                        [ep_near],
+                        split_scheme="lineage",
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids=set(ep_near.genome_ids),
+                    )
+                msg_near = str(cm_near.exception)
+                self.assertIn("'lineage'", msg_near)
+                self.assertIn(repr(near_miss), msg_near)
+                self.assertNotIn(ep_near.dataset, msg_near)
+
+        # 4. Missing/blank/non-string endpoint scheme or invalid requested scheme
+        #    stops, asserting the formatted value (or fixed word) in the stop
+        #    (kills Z28) and withholding any scheme holding a listed ID.
+        for bad_ep_scheme, expected_tok in (
+            (None, "missing"),
+            ("", "''"),
+            ("   ", "'   '"),
+            (123, "invalid"),
+        ):
             ep_bad_s = dataclasses.replace(ep_match, split_scheme=bad_ep_scheme)  # type: ignore[arg-type]
             with self.subTest(bad_ep_scheme=bad_ep_scheme):
-                with self.assertRaisesRegex(BenchError, "split_scheme mismatch"):
+                with self.assertRaisesRegex(BenchError, "split_scheme mismatch") as cm_bad_ep:
                     score_pretrained_cohort(
                         amr, [ep_bad_s], split_scheme="lineage", time_provenance=prov, n_resamples=40
                     )
-        for bad_req in (None, "", "   ", " lineage "):
+                msg_bad_ep = str(cm_bad_ep.exception)
+                self.assertIn(expected_tok, msg_bad_ep)
+                if not isinstance(bad_ep_scheme, str) and bad_ep_scheme is not None:
+                    self.assertNotIn(str(bad_ep_scheme), msg_bad_ep)
+
+        for bad_req, expected_tok in (
+            (None, "missing"),
+            ("", "''"),
+            ("   ", "'   '"),
+            (" lineage ", "' lineage '"),
+            (123, "invalid"),
+        ):
             ep_same = dataclasses.replace(ep_match, split_scheme=bad_req)  # type: ignore[arg-type]
             with self.subTest(bad_req=bad_req):
-                with self.assertRaisesRegex(BenchError, "split_scheme must be a non-empty string"):
+                with self.assertRaisesRegex(BenchError, "split_scheme must be a non-empty string") as cm_bad_req:
                     score_pretrained_cohort(
                         amr, [ep_same], split_scheme=bad_req, time_provenance=prov, n_resamples=40  # type: ignore[arg-type]
                     )
+                msg_bad_req = str(cm_bad_req.exception)
+                self.assertIn(expected_tok, msg_bad_req)
+                if not isinstance(bad_req, str) and bad_req is not None:
+                    self.assertNotIn(str(bad_req), msg_bad_req)
+
+        # Listed ID in input scheme or requested scheme is withheld behind a fixed word
+        secret_id = synthetic_genome_ids(1, seed=9869, prefix="syn_sec")[0]
+        ep_gid = ep_match.genome_ids[0]
+        for label, ep_scheme_val, req_scheme_val, known_arg, expected_word, hidden_id in (
+            ("input_known_id", f"external:{secret_id}", "lineage", {secret_id}, "redacted", secret_id),
+            ("input_glued_id", f"scheme{secret_id}", "lineage", {secret_id}, "redacted", secret_id),
+            ("input_non_str_id", [secret_id], "lineage", {secret_id}, "invalid", secret_id),
+            ("input_ep_gid_no_known", f"external:{ep_gid}", "lineage", None, "redacted", ep_gid),
+            ("req_mismatch_known_id", "lineage", f"external:{secret_id}", {secret_id}, "redacted", secret_id),
+            ("req_invalid_space_id", "lineage", f" {secret_id} ", {secret_id}, "redacted", secret_id),
+            ("req_non_str_id", "lineage", [secret_id], {secret_id}, "invalid", secret_id),
+            ("req_ep_gid_no_known", "lineage", f"external:{ep_gid}", None, "redacted", ep_gid),
+        ):
+            ep_id_case = dataclasses.replace(ep_match, split_scheme=ep_scheme_val)  # type: ignore[arg-type]
+            with self.subTest(redacted_case=label):
+                with self.assertRaises(BenchError) as cm_red:
+                    score_pretrained_cohort(
+                        amr,
+                        [ep_id_case],
+                        split_scheme=req_scheme_val,  # type: ignore[arg-type]
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids=known_arg,
+                    )
+                msg_red = str(cm_red.exception)
+                self.assertIn(expected_word, msg_red)
+                self.assertNotIn(hidden_id, msg_red)
+                self.assertNotIn(ep_match.dataset, msg_red)
 
         # 5. Split-scheme check runs FIRST, before duplicate dataset, mixed
         #    selection_role, mixed reading, time_provenance, and in_m checks.
@@ -4085,6 +4197,61 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 for gid in known_ids:
                     self.assertNotIn(gid, msg_mix)
 
+        # 3b. 3-scheme cohort (2 wrong schemes) reports BOTH wrong schemes and
+        #     no ID in either input order (kills Z26).
+        r_study = _make_tr_run(
+            "staphylococcus_aureus__erythromycin",
+            "staphylococcus_aureus",
+            "erythromycin",
+            "study-whole",
+            in_m=False,
+        )
+        for order_name, trio in (
+            ("forward", [r_match, r_mismatch, r_study]),
+            ("reversed", [r_study, r_mismatch, r_match]),
+        ):
+            with self.subTest(three_scheme_order=order_name):
+                with self.assertRaises(BenchError) as cm_trio:
+                    score_trainable_cohort(
+                        xgb,
+                        trio,
+                        split_scheme="lineage",
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids=known_ids,
+                    )
+                msg_trio = str(cm_trio.exception)
+                self.assertIn("'lineage'", msg_trio)
+                self.assertIn("'random'", msg_trio)
+                self.assertIn("'study-whole'", msg_trio)
+                for ds_id in (str(r_match["dataset"]), str(r_mismatch["dataset"]), str(r_study["dataset"])):
+                    self.assertNotIn(ds_id, msg_trio)
+                for gid in known_ids:
+                    self.assertNotIn(gid, msg_trio)
+
+        # 3c. Near-miss input schemes against "lineage" all stop (kills Z31, Z32).
+        for near_miss in ("lineage ", " lineage", "lineage\t", "Lineage"):
+            r_near = _make_tr_run(
+                "mycobacterium_tuberculosis__rifampin",
+                "mycobacterium_tuberculosis",
+                "rifampin",
+                near_miss,
+            )
+            with self.subTest(near_miss_scheme=near_miss):
+                with self.assertRaisesRegex(BenchError, "trainable run split_scheme mismatch") as cm_near:
+                    score_trainable_cohort(
+                        xgb,
+                        [r_near],
+                        split_scheme="lineage",
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids=known_ids,
+                    )
+                msg_near = str(cm_near.exception)
+                self.assertIn("'lineage'", msg_near)
+                self.assertIn(repr(near_miss), msg_near)
+                self.assertNotIn(str(r_near["dataset"]), msg_near)
+
         # 4. Missing, None, blank, or non-string run split_scheme stops alone
         #    and as the second run in a cohort (kills SS2, SS3, SS4).
         r_absent = _make_tr_run(
@@ -4125,7 +4292,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 for gid in known_ids:
                     self.assertNotIn(gid, msg_miss)
 
-        for bad_val in ("", "   ", 123):
+        for bad_val, expected_tok in (("", "''"), ("   ", "'   '"), (123, "invalid")):
             r_bad_val = _make_tr_run(
                 "mycobacterium_tuberculosis__rifampin",
                 "mycobacterium_tuberculosis",
@@ -4133,12 +4300,22 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 bad_val,
             )
             with self.subTest(bad_run_scheme=bad_val):
-                with self.assertRaisesRegex(BenchError, "split_scheme mismatch"):
+                with self.assertRaisesRegex(BenchError, "split_scheme mismatch") as cm_bad_val:
                     score_trainable_cohort(
                         xgb, [r_bad_val], split_scheme="lineage", time_provenance=prov, n_resamples=40
                     )
+                msg_bad_val = str(cm_bad_val.exception)
+                self.assertIn(expected_tok, msg_bad_val)
+                if not isinstance(bad_val, str):
+                    self.assertNotIn(str(bad_val), msg_bad_val)
 
-        for bad_req in (None, "", "   ", " lineage "):
+        for bad_req, expected_tok in (
+            (None, "missing"),
+            ("", "''"),
+            ("   ", "'   '"),
+            (" lineage ", "' lineage '"),
+            (123, "invalid"),
+        ):
             r_same = _make_tr_run(
                 "mycobacterium_tuberculosis__rifampin",
                 "mycobacterium_tuberculosis",
@@ -4146,10 +4323,45 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 bad_req,
             )
             with self.subTest(bad_req=bad_req):
-                with self.assertRaisesRegex(BenchError, "split_scheme must be a non-empty string"):
+                with self.assertRaisesRegex(BenchError, "split_scheme must be a non-empty string") as cm_bad_req:
                     score_trainable_cohort(
                         xgb, [r_same], split_scheme=bad_req, time_provenance=prov, n_resamples=40  # type: ignore[arg-type]
                     )
+                msg_bad_req = str(cm_bad_req.exception)
+                self.assertIn(expected_tok, msg_bad_req)
+                if not isinstance(bad_req, str) and bad_req is not None:
+                    self.assertNotIn(str(bad_req), msg_bad_req)
+
+        # Listed ID in input run scheme or requested scheme is withheld behind a fixed word
+        tr_secret_id = sorted(known_ids)[0]
+        for label, run_scheme_val, req_scheme_val, expected_word in (
+            ("input_known_id", f"external:{tr_secret_id}", "lineage", "redacted"),
+            ("input_glued_id", f"scheme{tr_secret_id}", "lineage", "redacted"),
+            ("input_non_str_id", [tr_secret_id], "lineage", "invalid"),
+            ("req_mismatch_known_id", "lineage", f"external:{tr_secret_id}", "redacted"),
+            ("req_invalid_space_id", "lineage", f" {tr_secret_id} ", "redacted"),
+            ("req_non_str_id", "lineage", [tr_secret_id], "invalid"),
+        ):
+            r_id_case = _make_tr_run(
+                "mycobacterium_tuberculosis__rifampin",
+                "mycobacterium_tuberculosis",
+                "rifampin",
+                run_scheme_val,
+            )
+            with self.subTest(redacted_case=label):
+                with self.assertRaises(BenchError) as cm_red:
+                    score_trainable_cohort(
+                        xgb,
+                        [r_id_case],
+                        split_scheme=req_scheme_val,  # type: ignore[arg-type]
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids=known_ids,
+                    )
+                msg_red = str(cm_red.exception)
+                self.assertIn(expected_word, msg_red)
+                self.assertNotIn(tr_secret_id, msg_red)
+                self.assertNotIn(str(r_id_case["dataset"]), msg_red)
 
         # 5. Split-scheme check runs FIRST, before duplicate dataset, mixed
         #    selection_role, time_provenance, and in_m checks.

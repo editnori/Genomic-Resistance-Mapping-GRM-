@@ -108,7 +108,9 @@ Time-split evaluations must carry a validated `time_provenance` block enforced b
 
 ## Unified scoring core (`grm-bench-result-v1`)
 
-`scripts/bench/score.py` aggregates projected calls or trainable fold counts into a deterministic `grm-bench-result-v1` JSON document using only Python's standard library and NumPy. Both cohort scorers check every input first and refuse any endpoint or trainable run whose recorded `split_scheme` differs from the requested scheme (or is missing on a trainable run), naming both schemes and no ID:
+`scripts/bench/score.py` aggregates projected calls or trainable fold counts into a deterministic `grm-bench-result-v1` JSON document using only Python's standard library and NumPy. Both cohort scorers check every input first and refuse any endpoint or trainable run whose recorded `split_scheme` differs from the requested scheme (or is missing on a trainable run); the refusal names a scheme only when it is a string with no listed ID and withholds any scheme that holds a listed ID (or is not a string) behind a fixed word.
+
+The scoring core enforces these rules:
 
 - **Pairwise common-support and full-denominator coverage.** For each comparator learner, tool and learner are restricted to the identical set of isolates where both emit a binary `"R"` or `"S"` call, requiring `called_r >= 25` and `called_s >= 25` for eligibility (`eligible_common_support`). Paired discordance (`tool_only_right`, `learner_only_right`, `both_right`, `both_wrong`, `calls_agree`) and exact two-sided McNemar `mcnemar_p` are reported alongside `full_denominator_coverage` across all four support tiers.
 - **Exact Clopper-Pearson and McNemar tested caps and measured errors (`scripts/bench/measure_stat_caps.py`).**

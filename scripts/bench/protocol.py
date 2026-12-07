@@ -720,7 +720,12 @@ def validate_external_cohort(cohort: dict[str, Any], *, allow_selection: bool = 
         not allow_selection,
         "external validation cohorts have selection_role='evaluation_only' and cannot be used for tuning or model/tool selection",
     )
-    require(isinstance(cohort.get("cohort_name"), str) and bool(cohort["cohort_name"].strip()), "missing cohort_name")
+    cohort_name = cohort.get("cohort_name")
+    require(isinstance(cohort_name, str) and bool(cohort_name.strip()), "missing cohort_name")
+    require(
+        cohort_name == cohort_name.strip(),
+        "external cohort cohort_name must not have leading or trailing whitespace",
+    )
     require(isinstance(cohort.get("dataset"), str) and bool(cohort["dataset"].strip()), "missing dataset")
     sp = cohort.get("species_slug")
     require(isinstance(sp, str) and bool(SPECIES_SLUG_RE.fullmatch(sp)), f"invalid species_slug {sp!r}")

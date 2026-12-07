@@ -1202,6 +1202,18 @@ def _summarize_tier(
     }
 
 
+def _format_scheme_for_error(val: Any, listed_ids: set[str]) -> str:
+    """Format a split_scheme for refusal text: repr only for a string with no listed ID."""
+    if val is None:
+        return "missing"
+    if not isinstance(val, str):
+        return "invalid"
+    text = str.__str__(val)
+    if any(gid in text for gid in listed_ids if gid):
+        return "redacted"
+    return repr(text)
+
+
 def score_pretrained_cohort(
     adapter: AdapterSpec,
     endpoints: list[ProjectedEndpoint],
@@ -1214,13 +1226,21 @@ def score_pretrained_cohort(
 ) -> dict[str, Any]:
     """Build a deterministic, zero-ID `grm-bench-result-v1` document for a pretrained tool."""
     require(len(endpoints) >= 1, "score_pretrained_cohort requires at least one endpoint")
+    listed_ids: set[str] = {
+        gid for gid in (known_genome_ids or ()) if isinstance(gid, str) and gid
+    }
+    for e in endpoints:
+        for gid in e.genome_ids:
+            if isinstance(gid, str) and gid:
+                listed_ids.add(gid)
+    req_display = _format_scheme_for_error(split_scheme, listed_ids)
     require(
         isinstance(split_scheme, str) and bool(split_scheme.strip()) and split_scheme == split_scheme.strip(),
-        f"split_scheme must be a non-empty string, got {split_scheme!r}",
+        f"split_scheme must be a non-empty string, got {req_display}",
     )
     bad_schemes = sorted(
         {
-            "missing" if e.split_scheme is None else repr(e.split_scheme)
+            _format_scheme_for_error(e.split_scheme, listed_ids)
             for e in endpoints
             if not isinstance(e.split_scheme, str)
             or not e.split_scheme.strip()
@@ -1229,7 +1249,7 @@ def score_pretrained_cohort(
     )
     require(
         not bad_schemes,
-        f"endpoint split_scheme mismatch: requested {split_scheme!r}, got {', '.join(bad_schemes)}",
+        f"endpoint split_scheme mismatch: requested {req_display}, got {', '.join(bad_schemes)}",
     )
     sorted_eps = sorted(endpoints, key=lambda e: e.dataset)
     require(len({e.dataset for e in sorted_eps}) == len(sorted_eps), "duplicate dataset in endpoints")
@@ -1414,15 +1434,19 @@ def score_trainable_cohort(
 ) -> dict[str, Any]:
     """Aggregate trainable per-fold runs into a deterministic, zero-ID `grm-bench-result-v1`."""
     require(len(dataset_runs) >= 1, "score_trainable_cohort requires at least one dataset run")
+    listed_ids: set[str] = {
+        gid for gid in (known_genome_ids or ()) if isinstance(gid, str) and gid
+    }
+    req_display = _format_scheme_for_error(split_scheme, listed_ids)
     require(
         isinstance(split_scheme, str) and bool(split_scheme.strip()) and split_scheme == split_scheme.strip(),
-        f"split_scheme must be a non-empty string, got {split_scheme!r}",
+        f"split_scheme must be a non-empty string, got {req_display}",
     )
     bad_schemes = sorted(
         {
-            "missing"
-            if ("split_scheme" not in r or r["split_scheme"] is None)
-            else repr(r["split_scheme"])
+            _format_scheme_for_error(
+                None if "split_scheme" not in r else r["split_scheme"], listed_ids
+            )
             for r in dataset_runs
             if "split_scheme" not in r
             or not isinstance(r["split_scheme"], str)
@@ -1432,7 +1456,7 @@ def score_trainable_cohort(
     )
     require(
         not bad_schemes,
-        f"trainable run split_scheme mismatch: requested {split_scheme!r}, got {', '.join(bad_schemes)}",
+        f"trainable run split_scheme mismatch: requested {req_display}, got {', '.join(bad_schemes)}",
     )
     sorted_runs = sorted(dataset_runs, key=lambda r: r["dataset"])
     require(len({r["dataset"] for r in sorted_runs}) == len(sorted_runs), "duplicate dataset in trainable runs")
