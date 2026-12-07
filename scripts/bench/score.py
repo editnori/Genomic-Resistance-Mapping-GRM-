@@ -1258,6 +1258,15 @@ def score_pretrained_cohort(
         not bad_schemes,
         f"endpoint split_scheme mismatch: requested {req_display}, got {', '.join(bad_schemes)}",
     )
+    bad_tool_count = sum(
+        1
+        for e in endpoints
+        if not (type(e.tool) is str and e.tool == adapter.tool)
+    )
+    require(
+        bad_tool_count == 0,
+        f"pretrained endpoint tool mismatch: {bad_tool_count} endpoint(s) do not match adapter tool {adapter.tool!r}",
+    )
     sorted_eps = sorted(endpoints, key=lambda e: e.dataset)
     require(len({e.dataset for e in sorted_eps}) == len(sorted_eps), "duplicate dataset in endpoints")
     roles = {e.selection_role for e in sorted_eps}

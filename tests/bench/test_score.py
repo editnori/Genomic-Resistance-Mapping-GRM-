@@ -60,6 +60,7 @@ from scripts.bench.pretrained import (
     ProjectedEndpoint,
     project_onto_external_cohort,
     project_onto_fold_file,
+    project_onto_rev14_dataset,
 )
 from scripts.bench.protocol import (
     BenchError,
@@ -167,6 +168,7 @@ def _make_endpoint(
     in_m: bool | None = None,
     i_record_count: int = 0,
     n_lineages: int = 12,
+    tool: str | None = "tbprofiler",
 ) -> ProjectedEndpoint:
     total = n_r + n_s
     gids = synthetic_genome_ids(total, seed=id_seed, prefix="syn_sc")
@@ -239,6 +241,7 @@ def _make_endpoint(
         comparator_calls={"scm:lineage": tuple(l_calls)},
         in_m=in_m,
         i_record_genome_ids=i_ids,
+        tool=tool,
     )
 
 
@@ -1110,6 +1113,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             failure_s=1,
             id_seed=801,
             reading="tool_default",
+            tool="mykrobe",
         )
         doc_myk = score_pretrained_cohort(
             myk,
@@ -1207,6 +1211,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             reading="tool_default",
             in_m=None,
             i_record_count=6,
+            tool="amrfinderplus",
         )
         ep_m_36th = _make_endpoint(
             "staphylococcus_aureus__vancomycin",
@@ -1221,6 +1226,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             reading="tool_default",
             in_m=None,
             i_record_count=5,
+            tool="amrfinderplus",
         )
         ep_not_m = _make_endpoint(
             "mycobacterium_tuberculosis__rifampin",
@@ -1234,6 +1240,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             id_seed=813,
             reading="tool_default",
             in_m=None,
+            tool="amrfinderplus",
         )
         doc = score_pretrained_cohort(
             amr,
@@ -1264,6 +1271,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             id_seed=814,
             reading="tool_default",
             in_m=None,
+            tool="amrfinderplus",
         )
         with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
             score_pretrained_cohort(amr, [ep_unknown], split_scheme="lineage", time_provenance=prov)
@@ -1369,7 +1377,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 )
             ep_false = _make_endpoint(
                 ds_id, sp, ab, TIER_SUPPORTED_PRIMARY,
-                id_seed=8200 + idx, reading="tool_default", in_m=False,
+                id_seed=8200 + idx, reading="tool_default", in_m=False, tool="amrfinderplus",
             )
             ep_true = dataclasses.replace(ep_false, in_m=True)
             run_false = _make_run(ds_id, sp, ab, False)
@@ -1406,7 +1414,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             self.assertIn(ds_id, all_274 - m_36)
             ep_true = _make_endpoint(
                 ds_id, sp, ab, TIER_SUPPORTED_PRIMARY,
-                id_seed=8300 + idx, reading="tool_default", in_m=True,
+                id_seed=8300 + idx, reading="tool_default", in_m=True, tool="amrfinderplus",
             )
             ep_false = dataclasses.replace(ep_true, in_m=False)
             run_true = _make_run(ds_id, sp, ab, True, with_no_i=True)
@@ -1435,7 +1443,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         self.assertNotIn(unk_ds, all_274)
         ep_u_none = _make_endpoint(
             unk_ds, "vibrio_cholerae", "meropenem", TIER_SUPPORTED_PRIMARY,
-            id_seed=8400, reading="tool_default", in_m=None, i_record_count=4,
+            id_seed=8400, reading="tool_default", in_m=None, i_record_count=4, tool="amrfinderplus",
         )
         with self.assertRaisesRegex(BenchError, "outside the committed rev14 M-mark table"):
             score_pretrained_cohort(amr, [ep_u_none], split_scheme="lineage", time_provenance=prov, n_resamples=40)
@@ -1628,6 +1636,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             fold_of=tuple(0 for _ in range(61)),
             comparator_calls={"scm:lineage": tuple(learner_calls)},
             in_m=False,
+            tool="tbprofiler",
         )
         doc_n = score_pretrained_cohort(
             tb,
@@ -1676,6 +1685,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             id_seed=8600,
             reading="tool_default",
             in_m=False,
+            tool="amrfinderplus",
         )
 
         core_cases = 0
@@ -1818,6 +1828,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 fold_of=tuple(0 for _ in gids),
                 comparator_calls=comp_calls,
                 in_m=False,
+                tool="tbprofiler",
             )
 
         gids_a1 = tuple(synthetic_genome_ids(80, seed=9101, prefix="syn_cmp_a"))
@@ -2124,6 +2135,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 fold_of=tuple(0 for _ in gids),
                 comparator_calls={"scm:lineage": scm_calls, "lasso:lineage": lasso_calls},
                 in_m=False,
+                tool="tbprofiler",
             )
 
         # Both endpoints meet tool floor (40 R, 40 S), but neither meets pairwise floor (24 R or 24 S).
@@ -2241,6 +2253,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 )
             },
             in_m=False,
+            tool="tbprofiler",
         )
 
         # ep_mid: 20 clusters with 1 R + 1 S each plus 2 extra S in clusters 0 and 1
@@ -2271,6 +2284,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 )
             },
             in_m=False,
+            tool="tbprofiler",
         )
 
         # ep_lo: tool has 40 R, 40 S, but scm has 16 R, 40 S (below min_class=18).
@@ -2298,6 +2312,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 )
             },
             in_m=False,
+            tool="tbprofiler",
         )
 
         seed_key = "grm-bench-v1|tbprofiler|who_assoc|lineage|supported_primary|lineage"
@@ -2448,6 +2463,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 ),
             },
             in_m=False,
+            tool="tbprofiler",
         )
 
         # ep_zero: tool calls all 40 R and 40 S, but scm calls 0 R (p_r == 0) and
@@ -2480,6 +2496,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 ),
             },
             in_m=False,
+            tool="tbprofiler",
         )
 
         forbidden_ci_keys = (
@@ -2621,6 +2638,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 ),
             },
             in_m=False,
+            tool="tbprofiler",
         )
 
         # ep_one: ALL 80 isolates in ONE lineage group; tool eligible; scm eligible
@@ -2653,6 +2671,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 ),
             },
             in_m=False,
+            tool="tbprofiler",
         )
         ep_multi_base = dataclasses.replace(ep_multi, comparator_calls=None)
         ep_one_base = dataclasses.replace(ep_one, comparator_calls=None)
@@ -2799,6 +2818,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 ),
             },
             in_m=False,
+            tool="tbprofiler",
         )
 
         # ep_two: exactly 2 lineage groups, each carrying 20 R and 20 S with
@@ -2841,6 +2861,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 ),
             },
             in_m=False,
+            tool="tbprofiler",
         )
         ep_multi_base = dataclasses.replace(ep_multi, comparator_calls=None)
         ep_two_base = dataclasses.replace(ep_two, comparator_calls=None)
@@ -3190,6 +3211,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 ),
             },
             in_m=False,
+            tool="tbprofiler",
         )
 
         self.assertEqual(join_lineage_groups([ep_one])[1], 1)
@@ -3411,6 +3433,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             fold_of=tuple(0 for _ in gids),
             comparator_calls={"scm:lineage": tuple(comp_calls)},
             in_m=False,
+            tool="tbprofiler",
         )
 
         n_groups = len(group_specs)
@@ -3720,6 +3743,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                     reading="tool_default",
                     in_m=True,
                     i_record_count=4,
+                    tool="amrfinderplus",
                 )
                 ep_b = _make_endpoint(
                     "mycobacterium_tuberculosis__rifampin",
@@ -3731,6 +3755,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                     selection_role=role,
                     reading="tool_default",
                     in_m=False,
+                    tool="amrfinderplus",
                 )
                 doc = score_pretrained_cohort(
                     amr,
@@ -3876,6 +3901,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             reading="tool_default",
             in_m=True,
             i_record_count=4,
+            tool="amrfinderplus",
         )
         ep_mismatch = _make_endpoint(
             "mycobacterium_tuberculosis__rifampin",
@@ -3886,6 +3912,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             split_scheme="random",
             reading="tool_default",
             in_m=False,
+            tool="amrfinderplus",
         )
         self.assertLess(ep_match.dataset, ep_mismatch.dataset)
         all_mix_ids = set(ep_match.genome_ids) | set(ep_mismatch.genome_ids)
@@ -3922,6 +3949,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             split_scheme="study-whole",
             reading="tool_default",
             in_m=False,
+            tool="amrfinderplus",
         )
         all_three_ids = all_mix_ids | set(ep_study.genome_ids)
         for order_name, trio in (
@@ -5165,6 +5193,322 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         self.assertIn("1 run(s)", str(cm_order.exception))
         self.assertIn("'xgboost'", str(cm_order.exception))
         self.assertNotIn("elasticnet", str(cm_order.exception))
+
+    def test_pretrained_cohort_enforces_endpoint_tool(self):
+        """All 3 pretrained projections record adapter.tool on ProjectedEndpoint, and
+        score_pretrained_cohort requires every endpoint's tool to satisfy
+        type(e.tool) is str and e.tool == adapter.tool right after split_scheme,
+        printing only the failing endpoint count and adapter.tool
+        (kills E1, E2, E3, E4, E5, E6, E7a, E7b, E7c)."""
+        tb = load_adapter("tbprofiler")
+        myk = load_adapter("mykrobe")
+        prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
+
+        # 1. All 3 projections record adapter.tool and score under that adapter
+        #    (kills E7a, E7b, E7c).
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            _, meta_rif, _ = build_synthetic_export(
+                tdir,
+                species_slug="mycobacterium_tuberculosis",
+                antibiotic="rifampin",
+                n_samples=60,
+                seed=9891,
+            )
+            recs = [
+                {
+                    "genome_id": gid,
+                    "species_slug": "mycobacterium_tuberculosis",
+                    "reading": "tool_default",
+                    "tool_drug": "rifampicin",
+                    "call": "R" if y else "S",
+                }
+                for gid, y in zip(meta_rif["samples"], meta_rif["resistant"])
+            ]
+            ff_path = build_synthetic_fold_file(
+                tdir / "study.json", meta_rif, scheme="study-whole", n_test_folds=2, n_unused=4
+            )
+            ext_doc = {
+                "format": EXTERNAL_COHORT_FORMAT,
+                "cohort_name": "synth_ext_tool",
+                "dataset": "mycobacterium_tuberculosis__rifampin",
+                "species_slug": "mycobacterium_tuberculosis",
+                "antibiotic": "rifampin",
+                "selection_role": SELECTION_ROLE_EVAL_ONLY,
+                "deduplicated": True,
+                "samples": meta_rif["samples"],
+                "resistant": meta_rif["resistant"],
+                "lineage": meta_rif["lineage"],
+            }
+
+            ep_rev14 = project_onto_rev14_dataset(
+                tb, recs, meta_rif, "lineage", reading="tool_default", in_m=False
+            )
+            self.assertIs(type(ep_rev14.tool), str)
+            self.assertEqual(ep_rev14.tool, "tbprofiler")
+            doc_rev14 = score_pretrained_cohort(
+                tb,
+                [ep_rev14],
+                split_scheme="lineage",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids=set(ep_rev14.genome_ids),
+            )
+            self.assertEqual(doc_rev14["tool"], "tbprofiler")
+            self.assertEqual(len(doc_rev14["endpoints"]), 1)
+
+            ep_ff = project_onto_fold_file(
+                tb, recs, meta_rif, ff_path, reading="tool_default", in_m=False
+            )
+            self.assertIs(type(ep_ff.tool), str)
+            self.assertEqual(ep_ff.tool, "tbprofiler")
+            doc_ff = score_pretrained_cohort(
+                tb,
+                [ep_ff],
+                split_scheme="study-whole",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids=set(ep_ff.genome_ids),
+            )
+            self.assertEqual(doc_ff["tool"], "tbprofiler")
+            self.assertEqual(len(doc_ff["endpoints"]), 1)
+
+            ep_ext = project_onto_external_cohort(
+                tb, recs, ext_doc, reading="tool_default", in_m=False
+            )
+            self.assertIs(type(ep_ext.tool), str)
+            self.assertEqual(ep_ext.tool, "tbprofiler")
+            doc_ext = score_pretrained_cohort(
+                tb,
+                [ep_ext],
+                split_scheme="external:synth_ext_tool",
+                time_provenance={"label": TIME_PROVENANCE_EXTERNAL_RETRO},
+                n_resamples=40,
+                known_genome_ids=set(ep_ext.genome_ids),
+            )
+            self.assertEqual(doc_ext["tool"], "tbprofiler")
+            self.assertEqual(len(doc_ext["endpoints"]), 1)
+
+            # 2. Projected tbprofiler endpoint on shared reading tool_default
+            #    scored under mykrobe adapter stops with exact text (kills E1, E5).
+            with self.assertRaises(BenchError) as cm_proj_cross:
+                score_pretrained_cohort(
+                    myk,
+                    [ep_rev14],
+                    split_scheme="lineage",
+                    time_provenance=prov,
+                    n_resamples=40,
+                    known_genome_ids=set(ep_rev14.genome_ids),
+                )
+            self.assertEqual(
+                str(cm_proj_cross.exception),
+                "pretrained endpoint tool mismatch: 1 endpoint(s) do not match adapter tool 'mykrobe'",
+            )
+
+        ep_myk_a = _make_endpoint(
+            "mycobacterium_tuberculosis__ethambutol",
+            "mycobacterium_tuberculosis",
+            "ethambutol",
+            TIER_SUPPORTED_PRIMARY,
+            id_seed=9892,
+            split_scheme="lineage",
+            reading="tool_default",
+            in_m=False,
+            tool="mykrobe",
+        )
+        ep_tb_b = _make_endpoint(
+            "mycobacterium_tuberculosis__rifampin",
+            "mycobacterium_tuberculosis",
+            "rifampin",
+            TIER_SUPPORTED_PRIMARY,
+            id_seed=9893,
+            split_scheme="lineage",
+            reading="tool_default",
+            in_m=False,
+            tool="tbprofiler",
+        )
+        self.assertLess(ep_myk_a.dataset, ep_tb_b.dataset)
+        known_ids = set(ep_myk_a.genome_ids) | set(ep_tb_b.genome_ids)
+
+        # Matching mykrobe endpoint still scores cleanly.
+        doc_myk_ok = score_pretrained_cohort(
+            myk,
+            [ep_myk_a],
+            split_scheme="lineage",
+            time_provenance=prov,
+            n_resamples=40,
+            known_genome_ids=set(ep_myk_a.genome_ids),
+        )
+        self.assertEqual(doc_myk_ok["tool"], "mykrobe")
+        self.assertEqual(len(doc_myk_ok["endpoints"]), 1)
+
+        # 3. Hand-built tbprofiler endpoints on tool_default under mykrobe adapter
+        #    stop with exact text (kills E1, E5).
+        ep_tb_a = dataclasses.replace(ep_myk_a, tool="tbprofiler")
+        with self.assertRaises(BenchError) as cm_tb_pair:
+            score_pretrained_cohort(
+                myk,
+                [ep_tb_a, ep_tb_b],
+                split_scheme="lineage",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids=known_ids,
+            )
+        self.assertEqual(
+            str(cm_tb_pair.exception),
+            "pretrained endpoint tool mismatch: 2 endpoint(s) do not match adapter tool 'mykrobe'",
+        )
+
+        # 4. Endpoint with no tool (None), non-string tools (integer, bytes, bool, list,
+        #    raising __eq__), lying str subclass, and case/whitespace near-misses each
+        #    stop with exact text (kills E1, E3, E4, E5, E6).
+        class _LyingEndpointToolStr(str):
+            def __eq__(self, other: object) -> bool:
+                return True
+
+            def __ne__(self, other: object) -> bool:
+                return False
+
+            def __str__(self) -> str:
+                return "mykrobe"
+
+        class _ExactEndpointToolSubStr(str):
+            pass
+
+        class _RaisingEqEndpointTool:
+            def __eq__(self, other: object) -> bool:
+                raise RuntimeError("endpoint_tool_eq_boom")
+
+        for label, bad_tool in (
+            ("no_tool", None),
+            ("int_tool", 42),
+            ("bytes_tool", b"mykrobe"),
+            ("bool_tool", True),
+            ("list_tool", ["mykrobe"]),
+            ("raising_eq_tool", _RaisingEqEndpointTool()),
+            ("lying_str_sub", _LyingEndpointToolStr("tbprofiler")),
+            ("exact_str_sub", _ExactEndpointToolSubStr("mykrobe")),
+            ("empty_str", ""),
+            ("trailing_space", "mykrobe "),
+            ("leading_space", " mykrobe"),
+            ("trailing_tab", "mykrobe\t"),
+            ("nbsp_space", "mykrobe\u00a0"),
+            ("title_case", "Mykrobe"),
+            ("upper_case", "MYKROBE"),
+        ):
+            ep_bad = dataclasses.replace(ep_myk_a, tool=bad_tool)  # type: ignore[arg-type]
+            with self.subTest(bad_endpoint_tool=label):
+                with self.assertRaises(BenchError) as cm_bad:
+                    score_pretrained_cohort(
+                        myk,
+                        [ep_bad],
+                        split_scheme="lineage",
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids=known_ids,
+                    )
+                self.assertEqual(
+                    str(cm_bad.exception),
+                    "pretrained endpoint tool mismatch: 1 endpoint(s) do not match adapter tool 'mykrobe'",
+                )
+
+        # 5. 2 endpoints where only the second is wrong (and 3 where 2 fail) stop with
+        #    exact count and no endpoint tool printed (kills E2, E3, E5).
+        with self.assertRaises(BenchError) as cm_second:
+            score_pretrained_cohort(
+                myk,
+                [ep_myk_a, ep_tb_b],
+                split_scheme="lineage",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids=known_ids,
+            )
+        self.assertEqual(
+            str(cm_second.exception),
+            "pretrained endpoint tool mismatch: 1 endpoint(s) do not match adapter tool 'mykrobe'",
+        )
+
+        ep_no_tool_c = _make_endpoint(
+            "mycobacterium_tuberculosis__pyrazinamide",
+            "mycobacterium_tuberculosis",
+            "pyrazinamide",
+            TIER_SUPPORTED_PRIMARY,
+            id_seed=9894,
+            split_scheme="lineage",
+            reading="tool_default",
+            in_m=False,
+            tool=None,
+        )
+        with self.assertRaises(BenchError) as cm_two_bad:
+            score_pretrained_cohort(
+                myk,
+                [ep_myk_a, ep_tb_b, ep_no_tool_c],
+                split_scheme="lineage",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids=known_ids | set(ep_no_tool_c.genome_ids),
+            )
+        self.assertEqual(
+            str(cm_two_bad.exception),
+            "pretrained endpoint tool mismatch: 2 endpoint(s) do not match adapter tool 'mykrobe'",
+        )
+
+        # 6. Listed genome ID as endpoint tool stops with zero listed ID in message (kills E5).
+        secret_id = ep_myk_a.genome_ids[0]
+        for id_label, id_tool in (
+            ("bare_id", secret_id),
+            ("prefixed_id", f"tool:{secret_id}"),
+        ):
+            ep_id_tool = dataclasses.replace(ep_myk_a, tool=id_tool)
+            with self.subTest(id_endpoint_tool=id_label):
+                with self.assertRaises(BenchError) as cm_id:
+                    score_pretrained_cohort(
+                        myk,
+                        [ep_id_tool],
+                        split_scheme="lineage",
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids=known_ids,
+                    )
+                msg_id = str(cm_id.exception)
+                self.assertEqual(
+                    msg_id,
+                    "pretrained endpoint tool mismatch: 1 endpoint(s) do not match adapter tool 'mykrobe'",
+                )
+                self.assertNotIn(secret_id, msg_id)
+
+        # 7. Order: scheme check runs before endpoint tool check, and endpoint tool check
+        #    runs before duplicate-dataset, mixed-role, mixed-reading, provenance, and in_m checks.
+        ep_wrong_scheme_and_tool = dataclasses.replace(ep_tb_b, split_scheme="random")
+        with self.assertRaisesRegex(BenchError, "endpoint split_scheme mismatch"):
+            score_pretrained_cohort(
+                myk,
+                [ep_wrong_scheme_and_tool],
+                split_scheme="lineage",
+                time_provenance={"label": "prospective"},
+                n_resamples=40,
+                known_genome_ids=known_ids,
+            )
+
+        ep_dup_conflict_wrong_tool = dataclasses.replace(
+            ep_myk_a,
+            selection_role=SELECTION_ROLE_EVAL_ONLY,
+            reading="who_assoc",
+            tool="tbprofiler",
+        )
+        with self.assertRaises(BenchError) as cm_order_pre:
+            score_pretrained_cohort(
+                myk,
+                [ep_myk_a, ep_dup_conflict_wrong_tool],
+                split_scheme="lineage",
+                time_provenance={"label": "prospective"},
+                n_resamples=40,
+                known_genome_ids=known_ids,
+            )
+        self.assertEqual(
+            str(cm_order_pre.exception),
+            "pretrained endpoint tool mismatch: 1 endpoint(s) do not match adapter tool 'mykrobe'",
+        )
 
 
 if __name__ == "__main__":

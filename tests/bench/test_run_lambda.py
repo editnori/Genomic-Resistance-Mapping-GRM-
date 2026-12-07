@@ -92,6 +92,7 @@ def _clean_result_doc(adapter, known_ids: set[str], *, flip_first_call: bool = F
         lineages=tuple(i % 10 for i in range(n)),
         calls=calls,
         fold_of=tuple(0 for _ in range(n)),
+        tool=adapter.tool,
     )
     return score_pretrained_cohort(
         adapter,

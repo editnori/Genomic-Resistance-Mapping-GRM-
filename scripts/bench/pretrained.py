@@ -1777,6 +1777,7 @@ class ProjectedEndpoint:
     comparator_calls: dict[str, tuple[str, ...]] | None = None
     in_m: bool | None = None
     i_record_genome_ids: tuple[str, ...] = ()
+    tool: str | None = None
 
 
 def _score_to_binary_call(score: Any, cutoff: float = 0.5) -> str:
@@ -1977,6 +1978,7 @@ def project_onto_rev14_dataset(
         comparator_calls=comp_calls,
         in_m=resolved_in_m,
         i_record_genome_ids=i_ids,
+        tool=adapter.tool,
     )
 
 
@@ -2069,6 +2071,7 @@ def project_onto_fold_file(
         comparator_calls=comp_calls,
         in_m=resolved_in_m,
         i_record_genome_ids=i_ids,
+        tool=adapter.tool,
     )
 
 
@@ -2135,4 +2138,5 @@ def project_onto_external_cohort(
         comparator_calls=comp_calls,
         in_m=resolved_in_m,
         i_record_genome_ids=i_ids,
+        tool=adapter.tool,
     )
