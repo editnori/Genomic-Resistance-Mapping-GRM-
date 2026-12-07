@@ -1798,10 +1798,19 @@ def _index_genome_calls(
     reading: str,
 ) -> dict[tuple[str, str, str], dict[str, Any]]:
     index: dict[tuple[str, str, str], dict[str, Any]] = {}
+    dup_count = 0
     for r in records:
         if r["reading"] != reading:
             continue
-        index[(r["species_slug"], r["genome_id"], r["tool_drug"])] = r
+        key = (r["species_slug"], r["genome_id"], r["tool_drug"])
+        if key in index:
+            dup_count += 1
+        else:
+            index[key] = r
+    require(
+        dup_count == 0,
+        f"duplicate genome call records: {dup_count} record(s) repeat a species, genome and tool drug key",
+    )
     return index
 
 

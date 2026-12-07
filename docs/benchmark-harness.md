@@ -49,7 +49,7 @@ Genome-level calls project onto three split types:
 2. Supplied fold files (`grm-fold-file-v1`, matching `src/learn/foldfile.rs`) for `study-whole`, `time`, and other reviewed partitions, scoring only `test` folds and recording the raw-byte SHA-256 of the fold file.
 3. External deduplicated cohorts (`grm-external-cohort-v1`), which must declare `deduplicated: true` and `selection_role: "evaluation_only"`. Any attempt to perform tuning, threshold selection, or tool/model selection on an `evaluation_only` cohort is refused.
 
-Both `project_onto_rev14_dataset` and `project_onto_fold_file` stop on any `grm export` document whose `evaluation_revision` is not the integer `14` (without echoing the document's value); a compact report carries no revision field and projects without one.
+Both `project_onto_rev14_dataset` and `project_onto_fold_file` stop on any `grm export` document whose `evaluation_revision` is not the integer `14` (without echoing the document's value); a compact report carries no revision field and projects without one. All three projections also stop when records of the projected reading repeat a `(species_slug, genome_id, tool_drug)` key (including genome failure records), reporting only the duplicate count, as the file reader and writer also stop on repeated keys.
 
 ### Trainable mode (`scripts/bench/trainable.py`)
 

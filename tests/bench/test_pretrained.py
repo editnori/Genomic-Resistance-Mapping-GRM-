@@ -2630,6 +2630,285 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
             self.assertEqual(ep_ff_cmp.genome_ids, ep_ff_exp.genome_ids)
             self.assertEqual(ep_ff_cmp.calls, ep_ff_exp.calls)
 
+    def test_projections_refuse_duplicate_call_keys(self):
+        """All three projections refuse duplicate (species_slug, genome_id, tool_drug)
+        keys under the projected reading (including same-call repeats, triple repeats,
+        and repeated genome failure records), report only the duplicate count with no
+        listed genome ID, and leave other-reading, other-drug, and other-species
+        records untouched (kills D1-D8)."""
+        adapter = load_adapter("tbprofiler")
+        sp = "mycobacterium_tuberculosis"
+        ab = "rifampin"
+        tool_drug = "rifampicin"
+        other_drug = "ethambutol"
+        other_sp = "escherichia_coli"
+        proj_reading = "who_assoc"
+        other_reading = "tool_default"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            _, meta_rev14, _ = build_synthetic_export(
+                tdir,
+                species_slug=sp,
+                antibiotic=ab,
+                n_samples=60,
+                seed=470,
+            )
+            ds_id = str(meta_rev14["id"])
+            ff_path = build_synthetic_fold_file(
+                tdir / "dup_calls_ff.json",
+                meta_rev14,
+                scheme="study-whole",
+                n_test_folds=2,
+                n_unused=4,
+            )
+            ff_doc = json.loads(ff_path.read_text(encoding="utf-8"))
+            test_gids = [g for fold in ff_doc["test"] for g in fold]
+            target_gid = test_gids[0]
+            second_gid = test_gids[1]
+
+            ext_doc = {
+                "format": EXTERNAL_COHORT_FORMAT,
+                "cohort_name": "synth_dup_ext",
+                "dataset": ds_id,
+                "species_slug": sp,
+                "antibiotic": ab,
+                "selection_role": "evaluation_only",
+                "deduplicated": True,
+                "samples": list(meta_rev14["samples"]),
+                "resistant": list(meta_rev14["resistant"]),
+                "lineage": list(meta_rev14["lineage"]),
+            }
+
+            base_records = [
+                {
+                    "genome_id": gid,
+                    "species_slug": sp,
+                    "reading": proj_reading,
+                    "tool_drug": tool_drug,
+                    "call": "R" if idx % 2 == 0 else "S",
+                }
+                for idx, gid in enumerate(meta_rev14["samples"])
+            ]
+            target_base = next(r for r in base_records if r["genome_id"] == target_gid)
+            target_opposing = "S" if target_base["call"] == "R" else "R"
+            without_target = [r for r in base_records if r["genome_id"] != target_gid]
+            without_two = [
+                r for r in base_records if r["genome_id"] not in (target_gid, second_gid)
+            ]
+
+            def make_rec(
+                gid: str,
+                call: str,
+                *,
+                drug: str = tool_drug,
+                reading: str = proj_reading,
+                species: str = sp,
+                reason: str | None = None,
+            ) -> dict[str, object]:
+                rec: dict[str, object] = {
+                    "genome_id": gid,
+                    "species_slug": species,
+                    "reading": reading,
+                    "tool_drug": drug,
+                    "call": call,
+                }
+                if reason is not None:
+                    rec["reason"] = reason
+                return rec
+
+            projections = (
+                (
+                    "rev14_dataset",
+                    lambda recs: project_onto_rev14_dataset(
+                        adapter, recs, meta_rev14, "lineage", reading=proj_reading
+                    ),
+                ),
+                (
+                    "fold_file",
+                    lambda recs: project_onto_fold_file(
+                        adapter, recs, meta_rev14, ff_path, reading=proj_reading
+                    ),
+                ),
+                (
+                    "external_cohort",
+                    lambda recs: project_onto_external_cohort(
+                        adapter, recs, ext_doc, reading=proj_reading
+                    ),
+                ),
+            )
+
+            for path_name, project_fn in projections:
+                ep_base = project_fn(base_records)
+                self.assertEqual(ep_base.tool, "tbprofiler")
+                self.assertEqual(ep_base.support_tier, TIER_SUPPORTED_PRIMARY)
+                target_pos = ep_base.genome_ids.index(target_gid)
+
+                def assert_stops(
+                    recs: list[dict[str, object]], expected_count: int, case_name: str
+                ) -> None:
+                    want = (
+                        f"duplicate genome call records: {expected_count} record(s) "
+                        "repeat a species, genome and tool drug key"
+                    )
+                    with self.subTest(path=path_name, case=case_name):
+                        with self.assertRaises(BenchError) as cm:
+                            project_fn(recs)
+                        msg = str(cm.exception)
+                        self.assertEqual(msg, want)
+                        for gid in meta_rev14["samples"]:
+                            self.assertNotIn(gid, msg)
+                        self.assertNotIn(sp, msg)
+                        self.assertNotIn(tool_drug, msg)
+                        self.assertNotIn("__genome__", msg)
+
+                # Opposing calls in both orders stop with count 1 (kills D1, D2, D4, D5).
+                assert_stops(
+                    without_target
+                    + [make_rec(target_gid, "R"), make_rec(target_gid, "S")],
+                    1,
+                    "opposing_r_then_s",
+                )
+                assert_stops(
+                    without_target
+                    + [make_rec(target_gid, "S"), make_rec(target_gid, "R")],
+                    1,
+                    "opposing_s_then_r",
+                )
+
+                # Repeated key with the same call still stops with count 1 (kills D3).
+                assert_stops(
+                    without_target
+                    + [make_rec(target_gid, "R"), make_rec(target_gid, "R")],
+                    1,
+                    "same_call_r",
+                )
+                assert_stops(
+                    without_target
+                    + [make_rec(target_gid, "S"), make_rec(target_gid, "S")],
+                    1,
+                    "same_call_s",
+                )
+
+                # Three records sharing one key report count 2.
+                assert_stops(
+                    without_target
+                    + [
+                        make_rec(target_gid, "R"),
+                        make_rec(target_gid, "S"),
+                        make_rec(target_gid, "R"),
+                    ],
+                    2,
+                    "three_records_one_key",
+                )
+
+                # Two distinct keys each repeated once also report count 2.
+                assert_stops(
+                    without_two
+                    + [
+                        make_rec(target_gid, "R"),
+                        make_rec(target_gid, "S"),
+                        make_rec(second_gid, "S"),
+                        make_rec(second_gid, "S"),
+                    ],
+                    2,
+                    "two_keys_repeated_once_each",
+                )
+
+                # One genome failure record projects as failure; two stop with count 1 (kills D7).
+                with self.subTest(path=path_name, case="single_genome_failure_projects"):
+                    ep_gfail = project_fn(
+                        without_target
+                        + [
+                            make_rec(
+                                target_gid,
+                                "failure",
+                                drug="__genome__",
+                                reason="tool_crash",
+                            )
+                        ]
+                    )
+                    self.assertEqual(ep_gfail.calls[target_pos], "failure")
+
+                assert_stops(
+                    without_target
+                    + [
+                        make_rec(
+                            target_gid,
+                            "failure",
+                            drug="__genome__",
+                            reason="tool_crash",
+                        ),
+                        make_rec(
+                            target_gid,
+                            "failure",
+                            drug="__genome__",
+                            reason="tool_crash",
+                        ),
+                    ],
+                    1,
+                    "duplicate_genome_failure_same_reason",
+                )
+                assert_stops(
+                    without_target
+                    + [
+                        make_rec(
+                            target_gid,
+                            "failure",
+                            drug="__genome__",
+                            reason="tool_crash",
+                        ),
+                        make_rec(
+                            target_gid,
+                            "failure",
+                            drug="__genome__",
+                            reason="timeout",
+                        ),
+                    ],
+                    1,
+                    "duplicate_genome_failure_diff_reason",
+                )
+
+                # Same key under another reading leaves the result equal (kills D8).
+                other_reading_rec = make_rec(
+                    target_gid, target_opposing, reading=other_reading
+                )
+                with self.subTest(path=path_name, case="other_reading_after"):
+                    self.assertEqual(
+                        project_fn(base_records + [other_reading_rec]), ep_base
+                    )
+                with self.subTest(path=path_name, case="other_reading_before"):
+                    self.assertEqual(
+                        project_fn([other_reading_rec] + base_records), ep_base
+                    )
+                with self.subTest(path=path_name, case="other_reading_duplicate_ignored"):
+                    self.assertEqual(
+                        project_fn(
+                            base_records + [other_reading_rec, dict(other_reading_rec)]
+                        ),
+                        ep_base,
+                    )
+
+                # Another tool_drug for the same genome leaves the result equal (kills D6).
+                with self.subTest(path=path_name, case="distinct_tool_drug_same_genome"):
+                    self.assertEqual(
+                        project_fn(
+                            base_records
+                            + [make_rec(target_gid, target_opposing, drug=other_drug)]
+                        ),
+                        ep_base,
+                    )
+
+                # Another species_slug for the same genome and tool_drug leaves the result equal.
+                with self.subTest(path=path_name, case="distinct_species_same_genome"):
+                    self.assertEqual(
+                        project_fn(
+                            base_records
+                            + [make_rec(target_gid, target_opposing, species=other_sp)]
+                        ),
+                        ep_base,
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
