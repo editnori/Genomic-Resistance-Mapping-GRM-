@@ -3996,12 +3996,16 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
 
         # Listed ID in input scheme or requested scheme is withheld behind a fixed word
         # while the clean side ('lineage') stays printed (covers multi-endpoint IDs,
-        # string subclasses, escape redaction, and independent side redaction).
+        # string subclasses, escape redaction, quote-end IDs, raw-tab IDs, and independent side redaction).
         secret_id = synthetic_genome_ids(1, seed=9869, prefix="syn_sec")[0]
         ep_gid = ep_match.genome_ids[0]
         ctrl_tail = synthetic_genome_ids(1, seed=9870, prefix="ctrl")[0]
         ctrl_id = f"x05_{ctrl_tail}"
         ctrl_scheme = f"\x05_{ctrl_tail}"
+        quote_tail = synthetic_genome_ids(1, seed=9873, prefix="qt")[0]
+        quote_id = f"{quote_tail}'"
+        tab_head = synthetic_genome_ids(1, seed=9874, prefix="tb")[0]
+        tab_id = f"{tab_head}\tseg"
 
         class _BadReprScheme(str):
             def __repr__(self) -> str:
@@ -4025,6 +4029,8 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             ("input_non_str_id", [secret_id], "lineage", {secret_id}, "invalid", secret_id, True),
             ("input_ep_gid_no_known", f"external:{ep_gid}", "lineage", None, "redacted", ep_gid, True),
             ("input_ctrl_escape_id", ctrl_scheme, "lineage", {ctrl_id}, "redacted", ctrl_id, True),
+            ("input_quote_end_id", quote_tail, "lineage", {quote_id}, "redacted", quote_id, True),
+            ("input_raw_tab_id", f"external:{tab_id}", "lineage", {tab_id}, "redacted", tab_id, True),
             ("input_bad_repr_sub", _BadReprScheme(f"external:{secret_id}"), "lineage", {secret_id}, "redacted", secret_id, True),
             ("input_spoof_repr_ctrl", _SpoofReprScheme(ctrl_scheme), "lineage", {ctrl_id}, "redacted", ctrl_id, True),
             ("input_bad_contains_sub", _BadContainsScheme(f"external:{secret_id}"), "lineage", {secret_id}, "redacted", secret_id, True),
@@ -4035,6 +4041,8 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             ("req_ep_gid_no_known", "lineage", f"external:{ep_gid}", None, "redacted", ep_gid, True),
             ("req_ctrl_escape_id", "lineage", ctrl_scheme, {ctrl_id}, "redacted", ctrl_id, True),
             ("req_ctrl_space_id", "lineage", f" {ctrl_scheme} ", {ctrl_id}, "redacted", ctrl_id, False),
+            ("req_quote_end_id", "lineage", quote_tail, {quote_id}, "redacted", quote_id, True),
+            ("req_raw_tab_id", "lineage", f"external:{tab_id}", {tab_id}, "redacted", tab_id, True),
             ("req_bad_repr_sub", "lineage", _BadReprScheme(f"external:{secret_id}"), {secret_id}, "redacted", secret_id, True),
             ("req_spoof_repr_ctrl", "lineage", _SpoofReprScheme(ctrl_scheme), {ctrl_id}, "redacted", ctrl_id, True),
             ("req_bad_contains_sub", "lineage", _BadContainsScheme(f"external:{secret_id}"), {secret_id}, "redacted", secret_id, True),
@@ -4058,8 +4066,77 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 self.assertNotIn(hidden_id, msg_red)
                 self.assertNotIn(ep_match.dataset, msg_red)
 
-        # 2 endpoints with known_genome_ids=None where the first endpoint's scheme
-        # holds the second endpoint's genome ID (kills N07).
+        # Clean string subclasses holding no listed ID print their plain repr,
+        # never calling subclass __repr__ (kills E10).
+        class _LeakReprCleanScheme(str):
+            def __repr__(self) -> str:
+                return f"'{secret_id}'"
+
+        class _RaiseReprCleanScheme(str):
+            def __repr__(self) -> str:
+                raise RuntimeError("clean_repr_boom")
+
+        for sub_name, sub_val in (
+            ("leak_repr_input", _LeakReprCleanScheme("random")),
+            ("raise_repr_input", _RaiseReprCleanScheme("random")),
+        ):
+            ep_sub_clean = dataclasses.replace(ep_match, split_scheme=sub_val)
+            with self.subTest(clean_subclass_case=sub_name):
+                with self.assertRaisesRegex(BenchError, "endpoint split_scheme mismatch") as cm_sub:
+                    score_pretrained_cohort(
+                        amr,
+                        [ep_sub_clean],
+                        split_scheme="lineage",
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids={secret_id},
+                    )
+                msg_sub = str(cm_sub.exception)
+                self.assertIn("'lineage'", msg_sub)
+                self.assertIn("'random'", msg_sub)
+                self.assertNotIn(secret_id, msg_sub)
+                self.assertNotIn("redacted", msg_sub)
+
+        for sub_name, sub_req in (
+            ("leak_repr_req", _LeakReprCleanScheme("random")),
+            ("raise_repr_req", _RaiseReprCleanScheme("random")),
+        ):
+            with self.subTest(clean_subclass_case=sub_name):
+                with self.assertRaisesRegex(BenchError, "endpoint split_scheme mismatch") as cm_sub:
+                    score_pretrained_cohort(
+                        amr,
+                        [ep_match],
+                        split_scheme=sub_req,
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids={secret_id},
+                    )
+                msg_sub = str(cm_sub.exception)
+                self.assertIn("'lineage'", msg_sub)
+                self.assertIn("'random'", msg_sub)
+                self.assertNotIn(secret_id, msg_sub)
+                self.assertNotIn("redacted", msg_sub)
+
+        # Clean non-ASCII scheme prints its repr rather than ascii() (kills E7).
+        non_ascii_scheme = "cohort_\u00e9"
+        ep_non_ascii = dataclasses.replace(ep_match, split_scheme=non_ascii_scheme)
+        with self.assertRaisesRegex(BenchError, "endpoint split_scheme mismatch") as cm_na:
+            score_pretrained_cohort(
+                amr,
+                [ep_non_ascii],
+                split_scheme="lineage",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids=set(ep_non_ascii.genome_ids),
+            )
+        msg_na = str(cm_na.exception)
+        self.assertIn("'lineage'", msg_na)
+        self.assertIn(repr(non_ascii_scheme), msg_na)
+        self.assertNotIn(ep_non_ascii.dataset, msg_na)
+
+        # 2 endpoints with known_genome_ids=None: first endpoint's scheme holds
+        # second endpoint's ID (kills N07), and mirror where second endpoint's
+        # scheme holds first endpoint's ID (kills N07b).
         second_gid = ep_mismatch.genome_ids[0]
         self.assertNotIn(second_gid, ep_match.genome_ids)
         ep_first_holds_second = dataclasses.replace(ep_match, split_scheme=f"external:{second_gid}")
@@ -4079,6 +4156,26 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         self.assertNotIn(second_gid, msg_n07)
         self.assertNotIn(ep_match.dataset, msg_n07)
         self.assertNotIn(ep_mismatch.dataset, msg_n07)
+
+        first_gid = ep_match.genome_ids[0]
+        self.assertNotIn(first_gid, ep_mismatch.genome_ids)
+        ep_first_clean = dataclasses.replace(ep_match, split_scheme="lineage")
+        ep_second_holds_first = dataclasses.replace(ep_mismatch, split_scheme=f"external:{first_gid}")
+        with self.assertRaisesRegex(BenchError, "endpoint split_scheme mismatch") as cm_n07b:
+            score_pretrained_cohort(
+                amr,
+                [ep_first_clean, ep_second_holds_first],
+                split_scheme="lineage",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids=None,
+            )
+        msg_n07b = str(cm_n07b.exception)
+        self.assertIn("'lineage'", msg_n07b)
+        self.assertIn("redacted", msg_n07b)
+        self.assertNotIn(first_gid, msg_n07b)
+        self.assertNotIn(ep_match.dataset, msg_n07b)
+        self.assertNotIn(ep_mismatch.dataset, msg_n07b)
 
         # 5. Split-scheme check runs FIRST, before duplicate dataset, mixed
         #    selection_role, mixed reading, time_provenance, and in_m checks.
@@ -4391,11 +4488,15 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
 
         # Listed ID in input run scheme or requested scheme is withheld behind a fixed word
         # while the clean side ('lineage') stays printed (covers string subclasses,
-        # escape redaction, and independent side redaction).
+        # escape redaction, quote-end IDs, raw-tab IDs, and independent side redaction).
         tr_secret_id = sorted(known_ids)[0]
         tr_ctrl_tail = synthetic_genome_ids(1, seed=9872, prefix="tctrl")[0]
         tr_ctrl_id = f"x05_{tr_ctrl_tail}"
         tr_ctrl_scheme = f"\x05_{tr_ctrl_tail}"
+        tr_quote_tail = synthetic_genome_ids(1, seed=9875, prefix="tqt")[0]
+        tr_quote_id = f"{tr_quote_tail}'"
+        tr_tab_head = synthetic_genome_ids(1, seed=9876, prefix="ttb")[0]
+        tr_tab_id = f"{tr_tab_head}\tseg"
 
         class _TrBadReprScheme(str):
             def __repr__(self) -> str:
@@ -4418,6 +4519,8 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             ("input_glued_id", f"scheme{tr_secret_id}", "lineage", known_ids, "redacted", tr_secret_id, True),
             ("input_non_str_id", [tr_secret_id], "lineage", known_ids, "invalid", tr_secret_id, True),
             ("input_ctrl_escape_id", tr_ctrl_scheme, "lineage", {tr_ctrl_id}, "redacted", tr_ctrl_id, True),
+            ("input_quote_end_id", tr_quote_tail, "lineage", {tr_quote_id}, "redacted", tr_quote_id, True),
+            ("input_raw_tab_id", f"external:{tr_tab_id}", "lineage", {tr_tab_id}, "redacted", tr_tab_id, True),
             ("input_bad_repr_sub", _TrBadReprScheme(f"external:{tr_secret_id}"), "lineage", known_ids, "redacted", tr_secret_id, True),
             ("input_spoof_repr_ctrl", _TrSpoofReprScheme(tr_ctrl_scheme), "lineage", {tr_ctrl_id}, "redacted", tr_ctrl_id, True),
             ("input_bad_contains_sub", _TrBadContainsScheme(f"external:{tr_secret_id}"), "lineage", known_ids, "redacted", tr_secret_id, True),
@@ -4427,6 +4530,8 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             ("req_non_str_id", "lineage", [tr_secret_id], known_ids, "invalid", tr_secret_id, False),
             ("req_ctrl_escape_id", "lineage", tr_ctrl_scheme, {tr_ctrl_id}, "redacted", tr_ctrl_id, True),
             ("req_ctrl_space_id", "lineage", f" {tr_ctrl_scheme} ", {tr_ctrl_id}, "redacted", tr_ctrl_id, False),
+            ("req_quote_end_id", "lineage", tr_quote_tail, {tr_quote_id}, "redacted", tr_quote_id, True),
+            ("req_raw_tab_id", "lineage", f"external:{tr_tab_id}", {tr_tab_id}, "redacted", tr_tab_id, True),
             ("req_bad_repr_sub", "lineage", _TrBadReprScheme(f"external:{tr_secret_id}"), known_ids, "redacted", tr_secret_id, True),
             ("req_spoof_repr_ctrl", "lineage", _TrSpoofReprScheme(tr_ctrl_scheme), {tr_ctrl_id}, "redacted", tr_ctrl_id, True),
             ("req_bad_contains_sub", "lineage", _TrBadContainsScheme(f"external:{tr_secret_id}"), known_ids, "redacted", tr_secret_id, True),
@@ -4454,6 +4559,117 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                     self.assertIn("'lineage'", msg_red)
                 self.assertNotIn(hidden_id, msg_red)
                 self.assertNotIn(str(r_id_case["dataset"]), msg_red)
+
+        # Clean string subclasses holding no listed ID print their plain repr,
+        # never calling subclass __repr__ (kills E10).
+        class _TrLeakReprCleanScheme(str):
+            def __repr__(self) -> str:
+                return f"'{tr_secret_id}'"
+
+        class _TrRaiseReprCleanScheme(str):
+            def __repr__(self) -> str:
+                raise RuntimeError("clean_repr_boom")
+
+        for sub_name, sub_val in (
+            ("leak_repr_input", _TrLeakReprCleanScheme("random")),
+            ("raise_repr_input", _TrRaiseReprCleanScheme("random")),
+        ):
+            r_sub_clean = _make_tr_run(
+                "mycobacterium_tuberculosis__rifampin",
+                "mycobacterium_tuberculosis",
+                "rifampin",
+                sub_val,
+            )
+            with self.subTest(clean_subclass_case=sub_name):
+                with self.assertRaisesRegex(BenchError, "trainable run split_scheme mismatch") as cm_sub:
+                    score_trainable_cohort(
+                        xgb,
+                        [r_sub_clean],
+                        split_scheme="lineage",
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids=known_ids,
+                    )
+                msg_sub = str(cm_sub.exception)
+                self.assertIn("'lineage'", msg_sub)
+                self.assertIn("'random'", msg_sub)
+                self.assertNotIn(tr_secret_id, msg_sub)
+                self.assertNotIn("redacted", msg_sub)
+
+        for sub_name, sub_req in (
+            ("leak_repr_req", _TrLeakReprCleanScheme("random")),
+            ("raise_repr_req", _TrRaiseReprCleanScheme("random")),
+        ):
+            with self.subTest(clean_subclass_case=sub_name):
+                with self.assertRaisesRegex(BenchError, "trainable run split_scheme mismatch") as cm_sub:
+                    score_trainable_cohort(
+                        xgb,
+                        [r_match],
+                        split_scheme=sub_req,
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids=known_ids,
+                    )
+                msg_sub = str(cm_sub.exception)
+                self.assertIn("'lineage'", msg_sub)
+                self.assertIn("'random'", msg_sub)
+                self.assertNotIn(tr_secret_id, msg_sub)
+                self.assertNotIn("redacted", msg_sub)
+
+        # Clean non-ASCII scheme prints its repr rather than ascii() (kills E7).
+        tr_non_ascii_scheme = "cohort_\u00e9"
+        r_non_ascii = _make_tr_run(
+            "mycobacterium_tuberculosis__rifampin",
+            "mycobacterium_tuberculosis",
+            "rifampin",
+            tr_non_ascii_scheme,
+        )
+        with self.assertRaisesRegex(BenchError, "trainable run split_scheme mismatch") as cm_na:
+            score_trainable_cohort(
+                xgb,
+                [r_non_ascii],
+                split_scheme="lineage",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids=known_ids,
+            )
+        msg_na = str(cm_na.exception)
+        self.assertIn("'lineage'", msg_na)
+        self.assertIn(repr(tr_non_ascii_scheme), msg_na)
+        self.assertNotIn(str(r_non_ascii["dataset"]), msg_na)
+
+        # MappingProxyType run with matching scheme stops with missing (kills D3, D3b, D3c),
+        # while a dict subclass run with matching scheme scores (kills D4).
+        mapping_proxy_type = type(dict.__dict__)
+        r_proxy = mapping_proxy_type(r_match)
+        with self.assertRaisesRegex(BenchError, "trainable run split_scheme mismatch") as cm_proxy:
+            score_trainable_cohort(
+                xgb,
+                [r_proxy],  # type: ignore[list-item]
+                split_scheme="lineage",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids=known_ids,
+            )
+        msg_proxy = str(cm_proxy.exception)
+        self.assertIn("'lineage'", msg_proxy)
+        self.assertIn("missing", msg_proxy)
+        self.assertNotIn(str(r_match["dataset"]), msg_proxy)
+
+        class _DictRunSubclass(dict):
+            pass
+
+        r_dict_sub = _DictRunSubclass(r_match)
+        doc_sub = score_trainable_cohort(
+            xgb,
+            [r_dict_sub],
+            split_scheme="lineage",
+            time_provenance=prov,
+            n_resamples=40,
+            known_genome_ids=known_ids,
+        )
+        self.assertEqual(doc_sub["split_scheme"], "lineage")
+        self.assertEqual(len(doc_sub["endpoints"]), 1)
 
         # A trainable run that is a list stops with BenchError (kills N13).
         for list_case_name, bad_list_runs in (
