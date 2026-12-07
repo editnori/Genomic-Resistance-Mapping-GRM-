@@ -845,7 +845,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         # 2. Any label containing 'prospective' is ALWAYS refused (Finding 6)
         banned_hist_label = "historical_" + "prospective"
         for bad_label in (banned_hist_label, "prospective", "time_prospective"):
-            with self.assertRaisesRegex(BenchError, "prospective"):
+            with self.assertRaisesRegex(BenchError, "must never contain 'prospective'"):
                 validate_time_provenance(
                     split_scheme="time",
                     declared_label=bad_label,
@@ -3508,8 +3508,9 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
 
     def test_bvbrc_insertion_time_split_requires_cutoff_before_label_checks(self):
         """With is_bvbrc_insertion_time_split=True, validate_time_provenance
-        stops without a valid fold_cutoff_date for every label and both modes,
-        before any label check."""
+        and both cohort scorers stop without a valid fold_cutoff_date for every
+        label and both modes, before any label check; with a valid cutoff,
+        label rules, undated weights, and flag-off splits hold."""
         valid_labels = (
             TIME_PROVENANCE_PINS_BEFORE_CUTOFF,
             TIME_PROVENANCE_RETRO_MODERN_DB,
@@ -3519,15 +3520,15 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         self.assertEqual(set(valid_labels), set(VALID_TIME_PROVENANCES))
         all_labels = (*valid_labels, "prospective", "unknown_label")
 
+        bad_cutoffs = (
+            (None, r"BV-BRC insertion-date time split.*fold_cutoff_date"),
+            ("", r"fold_cutoff_date must be YYYY-MM-DD"),
+            ("2023-02-29", r"fold_cutoff_date is not a real calendar date"),
+        )
         for mode in ("pretrained", "trainable"):
             for label in all_labels:
-                for bad_cutoff in (None, "2023-02-29"):
+                for bad_cutoff, pattern in bad_cutoffs:
                     with self.subTest(mode=mode, label=label, cutoff=bad_cutoff):
-                        pattern = (
-                            r"BV-BRC insertion-date time split.*fold_cutoff_date"
-                            if bad_cutoff is None
-                            else r"fold_cutoff_date"
-                        )
                         with self.assertRaisesRegex(BenchError, pattern):
                             validate_time_provenance(
                                 split_scheme="time",
@@ -3538,6 +3539,133 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                                 mode=mode,
                                 is_bvbrc_insertion_time_split=True,
                             )
+
+        # Flag vs split_scheme independence (kills BG05, BG05B):
+        # - split_scheme="time" with flag off and no cutoff returns cleanly;
+        # - split_scheme="lineage" with flag on and no cutoff stops.
+        for mode in ("pretrained", "trainable"):
+            with self.subTest(case="flag_off_time_no_cutoff", mode=mode):
+                ok_time = validate_time_provenance(
+                    split_scheme="time",
+                    declared_label=TIME_PROVENANCE_RETRO_SAME_DB,
+                    fold_cutoff_date=None,
+                    software_release_date=None,
+                    database_release_date=None,
+                    mode=mode,
+                    is_bvbrc_insertion_time_split=False,
+                )
+                self.assertEqual(ok_time["label"], TIME_PROVENANCE_RETRO_SAME_DB)
+                self.assertIsNone(ok_time["fold_cutoff_date"])
+                self.assertFalse(ok_time["is_bvbrc_insertion_time_split"])
+
+            with self.subTest(case="flag_on_non_time_no_cutoff", mode=mode):
+                with self.assertRaisesRegex(
+                    BenchError, r"BV-BRC insertion-date time split.*fold_cutoff_date"
+                ):
+                    validate_time_provenance(
+                        split_scheme="lineage",
+                        declared_label=TIME_PROVENANCE_RETRO_SAME_DB,
+                        fold_cutoff_date=None,
+                        software_release_date=None,
+                        database_release_date=None,
+                        mode=mode,
+                        is_bvbrc_insertion_time_split=True,
+                    )
+
+        # With a valid cutoff, unknown and prospective labels each raise their
+        # own refusal message with the flag both on and off (kills BG13, BG14).
+        for flag in (True, False):
+            for mode in ("pretrained", "trainable"):
+                with self.subTest(case="unknown_valid_cutoff", flag=flag, mode=mode):
+                    with self.assertRaisesRegex(BenchError, r"invalid time_provenance label"):
+                        validate_time_provenance(
+                            split_scheme="time",
+                            declared_label="unknown_label",
+                            fold_cutoff_date="2023-01-01",
+                            software_release_date="2022-06-01",
+                            database_release_date="2022-12-15",
+                            mode=mode,
+                            is_bvbrc_insertion_time_split=flag,
+                        )
+                with self.subTest(case="prospective_valid_cutoff", flag=flag, mode=mode):
+                    with self.assertRaisesRegex(BenchError, r"must never contain 'prospective'"):
+                        validate_time_provenance(
+                            split_scheme="time",
+                            declared_label="prospective",
+                            fold_cutoff_date="2023-01-01",
+                            software_release_date="2022-06-01",
+                            database_release_date="2022-12-15",
+                            mode=mode,
+                            is_bvbrc_insertion_time_split=flag,
+                        )
+
+        # Undated weights do not count as modern when software/database pins
+        # precede the cutoff (kills BG06).
+        ok_undated_wt = validate_time_provenance(
+            split_scheme="time",
+            declared_label=TIME_PROVENANCE_RETRO_SAME_DB,
+            fold_cutoff_date="2023-01-01",
+            software_release_date="2022-06-01",
+            database_release_date="2022-12-15",
+            weights_release_date=None,
+            mode="pretrained",
+            is_bvbrc_insertion_time_split=True,
+        )
+        self.assertEqual(ok_undated_wt["label"], TIME_PROVENANCE_RETRO_SAME_DB)
+        self.assertIsNone(ok_undated_wt["weights_release_date"])
+
+        # Both cohort scorers forward is_bvbrc_insertion_time_split and stop
+        # without a cutoff (kills BG07A, BG07B).
+        prov_no_cutoff = {
+            "label": TIME_PROVENANCE_RETRO_SAME_DB,
+            "is_bvbrc_insertion_time_split": True,
+        }
+        ep = _make_endpoint(
+            "mycobacterium_tuberculosis__rifampin",
+            "mycobacterium_tuberculosis",
+            "rifampin",
+            TIER_SUPPORTED_PRIMARY,
+            id_seed=9711,
+            reading="who_assoc",
+            in_m=False,
+        )
+        with self.assertRaisesRegex(
+            BenchError, r"BV-BRC insertion-date time split.*fold_cutoff_date"
+        ):
+            score_pretrained_cohort(
+                load_adapter("tbprofiler"),
+                [ep],
+                split_scheme="time",
+                time_provenance=prov_no_cutoff,
+                n_resamples=40,
+                known_genome_ids=set(ep.genome_ids),
+            )
+
+        trainable_run = {
+            "dataset": "mycobacterium_tuberculosis__rifampin",
+            "species_slug": "mycobacterium_tuberculosis",
+            "canonical_drug": "rifampin",
+            "selection_role": SELECTION_ROLE_INTERNAL_CV,
+            "support_tier": TIER_SUPPORTED_PRIMARY,
+            "in_m": False,
+            "folds": [
+                {
+                    "fold": 0, "n": 60, "tp": 28, "fp": 2, "tn": 28, "fn": 2,
+                    "no_call_r": 0, "no_call_s": 0, "i_r": 0, "i_s": 0,
+                    "failure_r": 0, "failure_s": 0,
+                }
+            ],
+        }
+        with self.assertRaisesRegex(
+            BenchError, r"BV-BRC insertion-date time split.*fold_cutoff_date"
+        ):
+            score_trainable_cohort(
+                load_adapter("xgboost"),
+                [trainable_run],
+                split_scheme="time",
+                time_provenance=prov_no_cutoff,
+                n_resamples=40,
+            )
 
 
 if __name__ == "__main__":

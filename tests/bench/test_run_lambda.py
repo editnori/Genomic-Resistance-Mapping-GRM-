@@ -8134,6 +8134,7 @@ class LambdaRunnerTests(unittest.TestCase):
                     self.assertIn("fold_cutoff_date", err_text)
                     self.assertNotIn("refused: refused:", err_text.lower())
                     self.assertFalse((out_dir / "DONE").exists())
+                    self.assertFalse((out_dir / "run-manifest.json").exists())
 
 
 if __name__ == "__main__":
