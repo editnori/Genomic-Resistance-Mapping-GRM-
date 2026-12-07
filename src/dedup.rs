@@ -11591,6 +11591,74 @@ mod tests {
         assert_eq!(zero_dec.len(), 1);
         assert_eq!(zero_dec[0].ref_matches.exact_kset.len(), 1);
         assert_eq!(zero_dec[0].disposition, Disposition::ExcludedExactKset);
+
+        // 6. Boundary: n_kmers = 1 with empty sketch_k31 stops on load as both a counted.json
+        //    record and a metadata row, writing no index directory (kills NB1: n > 0 -> n > 1).
+        let seq_one = g.dna(31);
+        let one_fna = write_fasta(&fa_dir, "syn_stop_idx_one", &[&seq_one]);
+        let fp_one = kset::fingerprint_fasta(&one_fna, 31, 21, 500).unwrap();
+        assert_eq!(fp_one.n_kmers, 1);
+        assert_eq!(fp_one.sketch_k31.as_deref().map(<[u64]>::len), Some(1));
+
+        let one_cnt_id = g.genome_id("one_cnt_broken");
+        let one_counted = dir.path().join("counted_one_broken.json");
+        write_counted(
+            &one_counted,
+            &one_cnt_id,
+            1,
+            &fp_one.fnv64_k31,
+            Some(Vec::new()),
+        );
+        let one_cnt_direct_err = load_counted_paths(std::slice::from_ref(&one_counted), 31)
+            .err()
+            .expect("n_kmers = 1 with empty sketch_k31 must stop in load_counted_paths");
+        assert_err_msg(one_cnt_direct_err, "counted_one_broken.json");
+
+        let one_ref_meta = dir.path().join("one_ref_meta.jsonl");
+        write_jsonl_rows(
+            &one_ref_meta,
+            &[serde_json::json!({
+                "genome_id": one_cnt_id,
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+            })],
+        );
+        let idx_one_cnt = dir.path().join("idx_one_cnt_broken");
+        let err_one_cnt = build_index(&IndexConfig {
+            metadata: vec![one_ref_meta],
+            counted: vec![one_counted],
+            out_dir: idx_one_cnt.clone(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_err_msg(err_one_cnt, "counted_one_broken.json");
+        assert!(!idx_one_cnt.exists());
+
+        let one_meta_id = g.genome_id("one_meta_broken");
+        let one_meta = dir.path().join("meta_one_broken.jsonl");
+        write_jsonl_rows(
+            &one_meta,
+            &[serde_json::json!({
+                "genome_id": one_meta_id,
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "fnv64_k31": fp_one.fnv64_k31,
+                "n_kmers": 1,
+                "sketch_k31": [],
+            })],
+        );
+        let one_meta_direct_err = read_metadata_jsonl(&one_meta).unwrap_err();
+        assert_err_msg(one_meta_direct_err, "metadata row");
+
+        let idx_one_meta = dir.path().join("idx_one_meta_broken");
+        let err_one_meta = build_index(&IndexConfig {
+            metadata: vec![one_meta],
+            out_dir: idx_one_meta.clone(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_err_msg(err_one_meta, "metadata row");
+        assert!(!idx_one_meta.exists());
     }
 
     #[test]
@@ -11837,6 +11905,7 @@ mod tests {
         .err()
         .expect("screen must stop on split broken query rows");
         assert_err_and_no_outputs(err_split, "merged query metadata", &out_split);
+        assert!(!out_split.exists());
 
         // 5. Control: 0 k-mers with empty sketch_k31 across two within-batch queries loads
         //    cleanly and links into one component.
