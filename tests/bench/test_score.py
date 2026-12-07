@@ -64,6 +64,8 @@ from scripts.bench.pretrained import (
 from scripts.bench.protocol import (
     BenchError,
     EXTERNAL_COHORT_FORMAT,
+    MODE_PRETRAINED,
+    MODE_TRAINABLE,
     RESULT_FORMAT,
     SELECTION_ROLE_EVAL_ONLY,
     SELECTION_ROLE_INTERNAL_CV,
@@ -78,6 +80,7 @@ from scripts.bench.protocol import (
     VALID_TIME_PROVENANCES,
     canonical_json_bytes,
     load_adapter,
+    load_all_adapters,
     load_rev14_m_registry,
     validate_time_provenance,
 )
@@ -4755,7 +4758,6 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         and score_trainable_cohort checks every run's 'tool' right after split_scheme,
         printing only the failing run count and adapter.tool (never a run's tool value)."""
         tb = load_adapter("tbprofiler")
-        amr = load_adapter("amrfinderplus")
         xgb = load_adapter("xgboost")
         enet = load_adapter("elasticnet")
         prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
@@ -4820,9 +4822,16 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         self.assertLess(str(r_xgb_a["dataset"]), str(r_xgb_b["dataset"]))
         known_ids = set(synthetic_genome_ids(8, seed=9882, prefix="syn_tl"))
 
-        # 1. Pretrained scorer refuses wrong-mode adapters, naming tool and mode (kills T7).
+        # 1. Pretrained scorer refuses every registry trainable adapter and a hybrid adapter,
+        #    asserting the exact stop text (kills T7, K29, K31), and runs mode before scheme (kills K33).
+        all_adapters = load_all_adapters(include_no_executor=True)
+        registry_trainable = [a for a in all_adapters.values() if a.mode == MODE_TRAINABLE]
+        registry_pretrained = [a for a in all_adapters.values() if a.mode == MODE_PRETRAINED]
+        self.assertGreaterEqual(len(registry_trainable), 4)
+        self.assertGreaterEqual(len(registry_pretrained), 7)
+
         tb_hybrid = dataclasses.replace(tb, manifest={**tb.manifest, "mode": "hybrid"})
-        for bad_pre_adapter in (xgb, enet, tb_hybrid):
+        for bad_pre_adapter in (*registry_trainable, tb_hybrid):
             with self.subTest(wrong_pretrained_adapter=bad_pre_adapter.tool, mode=bad_pre_adapter.mode):
                 with self.assertRaises(BenchError) as cm_pre_mode:
                     score_pretrained_cohort(
@@ -4833,14 +4842,29 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                         n_resamples=40,
                         known_genome_ids=set(ep.genome_ids),
                     )
-                msg_pm = str(cm_pre_mode.exception)
-                self.assertIn(bad_pre_adapter.tool, msg_pm)
-                self.assertIn(bad_pre_adapter.mode, msg_pm)
-                self.assertIn("pretrained", msg_pm)
+                self.assertEqual(
+                    str(cm_pre_mode.exception),
+                    f"{bad_pre_adapter.tool}: expected 'pretrained' adapter, got mode {bad_pre_adapter.mode!r}",
+                )
 
-        # 2. Trainable scorer refuses wrong-mode adapters, naming tool and mode (kills T6).
+        with self.assertRaises(BenchError) as cm_pre_mode_order:
+            score_pretrained_cohort(
+                xgb,
+                [ep],
+                split_scheme="random",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids=set(ep.genome_ids),
+            )
+        self.assertEqual(
+            str(cm_pre_mode_order.exception),
+            "xgboost: expected 'pretrained' adapter, got mode 'trainable'",
+        )
+
+        # 2. Trainable scorer refuses every registry pretrained adapter and a hybrid adapter,
+        #    asserting the exact stop text (kills T6, K30, K32), and runs mode before scheme (kills K34).
         xgb_hybrid = dataclasses.replace(xgb, manifest={**xgb.manifest, "mode": "hybrid"})
-        for bad_tr_adapter in (tb, amr, xgb_hybrid):
+        for bad_tr_adapter in (*registry_pretrained, xgb_hybrid):
             with self.subTest(wrong_trainable_adapter=bad_tr_adapter.tool, mode=bad_tr_adapter.mode):
                 with self.assertRaises(BenchError) as cm_tr_mode:
                     score_trainable_cohort(
@@ -4851,10 +4875,24 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                         n_resamples=40,
                         known_genome_ids=known_ids,
                     )
-                msg_tm = str(cm_tr_mode.exception)
-                self.assertIn(bad_tr_adapter.tool, msg_tm)
-                self.assertIn(bad_tr_adapter.mode, msg_tm)
-                self.assertIn("trainable", msg_tm)
+                self.assertEqual(
+                    str(cm_tr_mode.exception),
+                    f"{bad_tr_adapter.tool}: expected 'trainable' adapter, got mode {bad_tr_adapter.mode!r}",
+                )
+
+        with self.assertRaises(BenchError) as cm_tr_mode_order:
+            score_trainable_cohort(
+                tb,
+                [r_xgb_a],
+                split_scheme="random",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids=known_ids,
+            )
+        self.assertEqual(
+            str(cm_tr_mode_order.exception),
+            "tbprofiler: expected 'trainable' adapter, got mode 'pretrained'",
+        )
 
         # 3. Matching tool runs score cleanly across both xgboost and elasticnet.
         doc_xgb = score_trainable_cohort(
@@ -4883,9 +4921,8 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         self.assertEqual(doc_enet["tool"], "elasticnet")
         self.assertEqual(len(doc_enet["endpoints"]), 2)
 
-        # 4. Elastic net run under xgboost adapter stops, printing count and adapter tool
-        #    while omitting the run's own tool (kills T1, T5).
-        with self.assertRaisesRegex(BenchError, "trainable run tool mismatch") as cm_enet:
+        # 4. Elastic net run under xgboost adapter stops with exact text (kills T1, T5, K17, K19).
+        with self.assertRaises(BenchError) as cm_enet:
             score_trainable_cohort(
                 xgb,
                 [r_enet_b],
@@ -4894,14 +4931,13 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 n_resamples=40,
                 known_genome_ids=known_ids,
             )
-        msg_enet = str(cm_enet.exception)
-        self.assertIn("1 run(s)", msg_enet)
-        self.assertIn("'xgboost'", msg_enet)
-        self.assertNotIn("elasticnet", msg_enet)
-        self.assertNotIn(str(r_enet_b["dataset"]), msg_enet)
+        self.assertEqual(
+            str(cm_enet.exception),
+            "trainable run tool mismatch: 1 run(s) do not match adapter tool 'xgboost'",
+        )
 
-        # 5. Missing tool key and non-string tool values (including integer) stop
-        #    (kills T1, T3, T5).
+        # 5. Missing tool key, non-string tool values (including bytes and integer),
+        #    and lying dict subclasses each stop with the tool stop (kills T1, T3, T5, K07, K35).
         r_no_tool = _make_tool_run(
             "mycobacterium_tuberculosis__rifampin",
             "mycobacterium_tuberculosis",
@@ -4913,15 +4949,16 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             ("no_tool_second", [r_xgb_a, r_no_tool]),
         ):
             with self.subTest(missing_tool=case_name):
-                with self.assertRaisesRegex(BenchError, "trainable run tool mismatch") as cm_nt:
+                with self.assertRaises(BenchError) as cm_nt:
                     score_trainable_cohort(
                         xgb, bad_runs, split_scheme="lineage", time_provenance=prov, n_resamples=40
                     )
-                msg_nt = str(cm_nt.exception)
-                self.assertIn("1 run(s)", msg_nt)
-                self.assertIn("'xgboost'", msg_nt)
+                self.assertEqual(
+                    str(cm_nt.exception),
+                    "trainable run tool mismatch: 1 run(s) do not match adapter tool 'xgboost'",
+                )
 
-        for bad_tool_val in (42, None, True, ["xgboost"]):
+        for bad_tool_val in (42, b"xgboost", None, True, ["xgboost"]):
             r_bad_type = _make_tool_run(
                 "mycobacterium_tuberculosis__rifampin",
                 "mycobacterium_tuberculosis",
@@ -4929,15 +4966,62 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 tool=bad_tool_val,
             )
             with self.subTest(non_str_tool=bad_tool_val):
-                with self.assertRaisesRegex(BenchError, "trainable run tool mismatch") as cm_bt:
+                with self.assertRaises(BenchError) as cm_bt:
                     score_trainable_cohort(
                         xgb, [r_bad_type], split_scheme="lineage", time_provenance=prov, n_resamples=40
                     )
-                msg_bt = str(cm_bt.exception)
-                self.assertIn("1 run(s)", msg_bt)
-                self.assertIn("'xgboost'", msg_bt)
-                if isinstance(bad_tool_val, int) and not isinstance(bad_tool_val, bool):
-                    self.assertNotIn(str(bad_tool_val), msg_bt)
+                self.assertEqual(
+                    str(cm_bt.exception),
+                    "trainable run tool mismatch: 1 run(s) do not match adapter tool 'xgboost'",
+                )
+
+        class _SecondReadIntToolDict(dict):
+            def __init__(self, *args: object, **kwargs: object) -> None:
+                super().__init__(*args, **kwargs)
+                self._tool_reads = 0
+
+            def __getitem__(self, key: object) -> object:
+                if key == "tool":
+                    self._tool_reads += 1
+                    if self._tool_reads == 1:
+                        return "xgboost"
+                    return 42
+                return super().__getitem__(key)
+
+            def get(self, key: object, default: object = None) -> object:
+                if key == "tool":
+                    return self[key]
+                return super().get(key, default)
+
+        class _FakeContainsToolDict(dict):
+            def __contains__(self, key: object) -> bool:
+                if key == "tool":
+                    return True
+                return super().__contains__(key)
+
+        r_int_tool_base = _make_tool_run(
+            "mycobacterium_tuberculosis__rifampin",
+            "mycobacterium_tuberculosis",
+            "rifampin",
+            tool=42,
+        )
+        for dict_label, lying_dict_run in (
+            ("second_read_int", _SecondReadIntToolDict(r_int_tool_base)),
+            ("fake_contains_no_key", _FakeContainsToolDict(r_no_tool)),
+        ):
+            with self.subTest(lying_tool_dict=dict_label):
+                with self.assertRaises(BenchError) as cm_ld:
+                    score_trainable_cohort(
+                        xgb,
+                        [lying_dict_run],
+                        split_scheme="lineage",
+                        time_provenance=prov,
+                        n_resamples=40,
+                    )
+                self.assertEqual(
+                    str(cm_ld.exception),
+                    "trainable run tool mismatch: 1 run(s) do not match adapter tool 'xgboost'",
+                )
 
         # 6. 2 runs where only the second has a wrong tool (and 3 runs where 2 fail)
         #    stop with the exact failing count and no run tool leaked (kills T2, T5).
@@ -4976,13 +5060,16 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         self.assertNotIn("elasticnet", msg_two_bad)
 
         # 7. Near-miss tool strings (whitespace or case) and a lying str subclass
-        #    each stop without echoing the run tool (kills T4, T5).
+        #    each stop without echoing the run tool (kills T4, T5, K09).
         class _LyingToolStr(str):
             def __ne__(self, other: object) -> bool:
                 return False
 
             def __eq__(self, other: object) -> bool:
                 return True
+
+            def __str__(self) -> str:
+                return "xgboost"
 
         for bad_near_tool in (
             "",

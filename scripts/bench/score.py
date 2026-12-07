@@ -1474,9 +1474,8 @@ def score_trainable_cohort(
     bad_tool_count = sum(
         1
         for r in dataset_runs
-        if "tool" not in r
-        or not isinstance(r["tool"], str)
-        or str.__str__(r["tool"]) != adapter.tool
+        if not isinstance(dict.get(r, "tool"), str)
+        or str.__str__(dict.get(r, "tool")) != adapter.tool
     )
     require(
         bad_tool_count == 0,
