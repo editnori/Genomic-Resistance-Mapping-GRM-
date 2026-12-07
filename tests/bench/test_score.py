@@ -3129,10 +3129,10 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                     self.assertEqual((ep_c["ba_diff_ci_lo"], ep_c["ba_diff_ci_hi"]), (exp_lo, exp_hi))
 
     def test_lineage_tool_bootstrap_omits_intervals_at_one_lineage_group(self):
-        """When a lineage-clustered tool's own eligible cohort spans exactly 1
-        lineage group, score_pretrained_cohort, _summarize_tier, and direct
-        lineage_cluster_bootstrap keep point estimates and omit all tool and
-        comparator bootstrap interval keys."""
+        """At 1 lineage group, the 2 summary paths (score_pretrained_cohort and
+        _summarize_tier) keep point estimates, and all 3 paths (those 2 plus
+        direct lineage_cluster_bootstrap) omit all tool and comparator interval
+        keys."""
         tb = load_adapter("tbprofiler")
         prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
 
@@ -3273,12 +3273,29 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             self.assertEqual(lb["median_comparator_diffs"], {})
 
     def test_species_cluster_bootstrap_two_species_emits_ends_and_one_species_is_null(self):
-        """species_cluster_bootstrap emits finite interval ends at exactly 2 species
-        (with coarse_cluster_warning=True) and returns None interval ends at 1 species."""
+        """At 2 species, species_cluster_bootstrap emits each species' own
+        median and mean as its 95% interval ends (with
+        coarse_cluster_warning=True), and returns None interval ends at 1 species."""
+        low_vals = [0.70, 0.72]
+        high_vals = [0.90, 0.92]
+        # Each species holds 2 values, so drawing 1 species twice (~1 in 4 draws
+        # each, well above the 2.5% tail cut) yields that species' own median
+        # and mean as the low and high ends.
+        low_sorted = sorted(low_vals)
+        high_sorted = sorted(high_vals)
+        expected_lo_med = round((low_sorted[0] + low_sorted[1]) / 2.0, 12)
+        expected_lo_mean = round(sum(low_vals) / len(low_vals), 12)
+        expected_hi_med = round((high_sorted[0] + high_sorted[1]) / 2.0, 12)
+        expected_hi_mean = round(sum(high_vals) / len(high_vals), 12)
+        self.assertEqual(expected_lo_med, 0.71)
+        self.assertEqual(expected_lo_mean, 0.71)
+        self.assertEqual(expected_hi_med, 0.91)
+        self.assertEqual(expected_hi_mean, 0.91)
+
         two = species_cluster_bootstrap(
             {
-                "escherichia_coli": [0.70, 0.72],
-                "klebsiella_pneumoniae": [0.90, 0.92],
+                "escherichia_coli": low_vals,
+                "klebsiella_pneumoniae": high_vals,
             },
             seed_key="syn|two_sp",
             n_resamples=400,
@@ -3290,13 +3307,10 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         self.assertTrue(two["coarse_cluster_warning"])
         self.assertEqual(two["median"], 0.81)
         self.assertEqual(two["mean"], 0.81)
-        for key_name in ("median_ci_lo", "median_ci_hi", "mean_ci_lo", "mean_ci_hi"):
-            val = two[key_name]
-            self.assertIsNotNone(val)
-            self.assertIsInstance(val, float)
-            self.assertTrue(math.isfinite(val))
-        self.assertLess(two["median_ci_lo"], two["median_ci_hi"])
-        self.assertLess(two["mean_ci_lo"], two["mean_ci_hi"])
+        self.assertEqual(two["median_ci_lo"], expected_lo_med)
+        self.assertEqual(two["median_ci_hi"], expected_hi_med)
+        self.assertEqual(two["mean_ci_lo"], expected_lo_mean)
+        self.assertEqual(two["mean_ci_hi"], expected_hi_mean)
 
         one = species_cluster_bootstrap(
             {"escherichia_coli": [0.70, 0.90]},
