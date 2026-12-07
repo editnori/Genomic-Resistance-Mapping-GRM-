@@ -45,9 +45,11 @@ When projecting multi-drug proxy mappings (such as TBProfiler `levofloxacin,moxi
 
 Genome-level calls project onto three split types:
 
-1. GRM revision 14 drawn splits (`random`, `lineage`) from `grm export` `dataset.json` (which must declare `selection_role`) or revision 14 compact reports.
+1. GRM revision 14 drawn splits (`random`, `lineage`) from `grm export` `dataset.json` (which must declare `selection_role` and `evaluation_revision: 14`) or revision 14 compact reports.
 2. Supplied fold files (`grm-fold-file-v1`, matching `src/learn/foldfile.rs`) for `study-whole`, `time`, and other reviewed partitions, scoring only `test` folds and recording the raw-byte SHA-256 of the fold file.
 3. External deduplicated cohorts (`grm-external-cohort-v1`), which must declare `deduplicated: true` and `selection_role: "evaluation_only"`. Any attempt to perform tuning, threshold selection, or tool/model selection on an `evaluation_only` cohort is refused.
+
+Both `project_onto_rev14_dataset` and `project_onto_fold_file` stop on any `grm export` document whose `evaluation_revision` is not `14` (without echoing the document's value); a compact report carries no revision field and projects without one.
 
 ### Trainable mode (`scripts/bench/trainable.py`)
 

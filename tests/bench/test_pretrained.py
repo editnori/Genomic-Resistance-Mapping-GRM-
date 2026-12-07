@@ -2494,6 +2494,116 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
                                 )
             self.assertEqual(three_form_cases, 108)
 
+    def test_export_evaluation_revision_checked_on_both_projection_paths(self):
+        """Both project_onto_rev14_dataset and project_onto_fold_file stop on any
+        grm export whose evaluation_revision is not 14 (without echoing the document's
+        value), while revision 14 exports and compact reports with no revision still project
+        (kills V1, V2, V3, V4, V5, V6)."""
+        adapter = load_adapter("tbprofiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            _, meta_rev14, _ = build_synthetic_export(
+                tdir,
+                species_slug="mycobacterium_tuberculosis",
+                antibiotic="rifampin",
+                n_samples=60,
+            )
+            ds_id = str(meta_rev14["id"])
+            expected_stop = f"{ds_id}: evaluation_revision is not 14"
+            listed_gid = str(meta_rev14["samples"][0])
+            ff_path = build_synthetic_fold_file(
+                tdir / "time.json",
+                meta_rev14,
+                scheme="time",
+                n_test_folds=1,
+                n_unused=4,
+            )
+            records = [
+                {
+                    "genome_id": gid,
+                    "species_slug": "mycobacterium_tuberculosis",
+                    "reading": "who_assoc",
+                    "tool_drug": "rifampicin",
+                    "call": "R" if meta_rev14["resistant"][idx] else "S",
+                }
+                for idx, gid in enumerate(meta_rev14["samples"])
+            ]
+
+            missing_sentinel = object()
+            for case_name, rev_val in (
+                ("rev_13", 13),
+                ("no_rev", missing_sentinel),
+                ("str_14", "14"),
+                ("listed_genome_id", listed_gid),
+            ):
+                bad_doc = dict(meta_rev14)
+                if rev_val is missing_sentinel:
+                    bad_doc.pop("evaluation_revision", None)
+                else:
+                    bad_doc["evaluation_revision"] = rev_val
+
+                with self.subTest(path="rev14_dataset", case=case_name):
+                    with self.assertRaises(BenchError) as cm_rev:
+                        project_onto_rev14_dataset(adapter, records, bad_doc, "lineage")
+                    msg_rev = str(cm_rev.exception)
+                    self.assertEqual(msg_rev, expected_stop)
+                    self.assertNotIn(listed_gid, msg_rev)
+
+                with self.subTest(path="fold_file", case=case_name):
+                    with self.assertRaises(BenchError) as cm_ff:
+                        project_onto_fold_file(adapter, records, bad_doc, ff_path)
+                    msg_ff = str(cm_ff.exception)
+                    self.assertEqual(msg_ff, expected_stop)
+                    self.assertNotIn(listed_gid, msg_ff)
+
+            # Revision check runs before selection_role check on both paths.
+            bad_rev_no_role = dict(meta_rev14, evaluation_revision=13)
+            bad_rev_no_role.pop("selection_role", None)
+            with self.assertRaises(BenchError) as cm_rev_order:
+                project_onto_rev14_dataset(adapter, records, bad_rev_no_role, "lineage")
+            self.assertEqual(str(cm_rev_order.exception), expected_stop)
+            with self.assertRaises(BenchError) as cm_ff_order:
+                project_onto_fold_file(adapter, records, bad_rev_no_role, ff_path)
+            self.assertEqual(str(cm_ff_order.exception), expected_stop)
+
+            # Revision 14 export still projects on both paths.
+            ep_rev14_exp = project_onto_rev14_dataset(adapter, records, meta_rev14, "lineage")
+            self.assertEqual(ep_rev14_exp.dataset, ds_id)
+            self.assertEqual(ep_rev14_exp.split_scheme, "lineage")
+            self.assertEqual(ep_rev14_exp.support_tier, TIER_SUPPORTED_PRIMARY)
+            self.assertEqual(len(ep_rev14_exp.genome_ids), 60)
+
+            ep_ff_exp = project_onto_fold_file(adapter, records, meta_rev14, ff_path)
+            self.assertEqual(ep_ff_exp.dataset, ds_id)
+            self.assertEqual(ep_ff_exp.split_scheme, "time")
+            self.assertEqual(ep_ff_exp.support_tier, TIER_SUPPORTED_PRIMARY)
+            self.assertIsNotNone(ep_ff_exp.fold_file_sha256)
+
+            # Compact report with no evaluation_revision key still projects on both paths (kills V4).
+            compact_doc = {
+                "id": ds_id,
+                "species_slug": "mycobacterium_tuberculosis",
+                "antibiotic": "rifampin",
+                "sid": list(meta_rev14["samples"]),
+                "y": list(meta_rev14["resistant"]),
+                "lineage": list(meta_rev14["lineage"]),
+                "splits": {"lineage": {"test_fold": [i % 5 for i in range(60)]}},
+            }
+            self.assertNotIn("evaluation_revision", compact_doc)
+
+            ep_rev14_cmp = project_onto_rev14_dataset(adapter, records, compact_doc, "lineage")
+            self.assertEqual(ep_rev14_cmp.dataset, ds_id)
+            self.assertEqual(ep_rev14_cmp.split_scheme, "lineage")
+            self.assertEqual(ep_rev14_cmp.support_tier, TIER_SUPPORTED_PRIMARY)
+            self.assertEqual(len(ep_rev14_cmp.genome_ids), 60)
+
+            ep_ff_cmp = project_onto_fold_file(adapter, records, compact_doc, ff_path)
+            self.assertEqual(ep_ff_cmp.dataset, ds_id)
+            self.assertEqual(ep_ff_cmp.split_scheme, "time")
+            self.assertEqual(ep_ff_cmp.support_tier, TIER_SUPPORTED_PRIMARY)
+            self.assertEqual(ep_ff_cmp.genome_ids, ep_ff_exp.genome_ids)
+            self.assertEqual(ep_ff_cmp.calls, ep_ff_exp.calls)
+
 
 if __name__ == "__main__":
     unittest.main()

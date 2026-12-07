@@ -1919,7 +1919,7 @@ def project_onto_rev14_dataset(
         # grm export dataset.json
         require(
             dataset_doc.get("evaluation_revision") == 14,
-            f"{ds_id}: evaluation_revision {dataset_doc.get('evaluation_revision')} != 14",
+            f"{ds_id}: evaluation_revision is not 14",
         )
         selection_role = _read_dataset_selection_role(dataset_doc, ds_id, required=True)
         gids = list(dataset_doc["samples"])
@@ -2007,6 +2007,11 @@ def project_onto_fold_file(
     require(vocab.is_canonical(ab), f"{ds_id}: antibiotic {ab!r} is not canonical in src/drugs.rs")
 
     is_export = "samples" in dataset_doc
+    if is_export:
+        require(
+            dataset_doc.get("evaluation_revision") == 14,
+            f"{ds_id}: evaluation_revision is not 14",
+        )
     selection_role = _read_dataset_selection_role(dataset_doc, ds_id, required=is_export)
     all_gids = list(dataset_doc["samples"] if is_export else dataset_doc["sid"])
     all_truth = [bool(v) for v in (dataset_doc["resistant"] if is_export else dataset_doc["y"])]
