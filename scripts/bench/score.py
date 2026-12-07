@@ -1209,9 +1209,10 @@ def _format_scheme_for_error(val: Any, listed_ids: set[str]) -> str:
     if not isinstance(val, str):
         return "invalid"
     text = str.__str__(val)
-    if any(gid in text for gid in listed_ids if gid):
+    rendered = repr(text)
+    if any(gid in text or gid in rendered for gid in listed_ids if gid):
         return "redacted"
-    return repr(text)
+    return rendered
 
 
 def score_pretrained_cohort(
@@ -1445,10 +1446,12 @@ def score_trainable_cohort(
     bad_schemes = sorted(
         {
             _format_scheme_for_error(
-                None if "split_scheme" not in r else r["split_scheme"], listed_ids
+                None if (not isinstance(r, dict) or "split_scheme" not in r) else r["split_scheme"],
+                listed_ids,
             )
             for r in dataset_runs
-            if "split_scheme" not in r
+            if not isinstance(r, dict)
+            or "split_scheme" not in r
             or not isinstance(r["split_scheme"], str)
             or not r["split_scheme"].strip()
             or r["split_scheme"] != split_scheme

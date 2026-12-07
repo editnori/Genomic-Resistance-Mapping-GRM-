@@ -563,7 +563,15 @@ class AdapterRegistryTests(unittest.TestCase):
         # External cohort_name refuses leading/trailing whitespace with its own message
         valid_ext = dict(ext_cohort, deduplicated=True)
         self.assertEqual(validate_external_cohort(valid_ext, allow_selection=False)["cohort_name"], "synth_ext")
-        for bad_name in (" synth_ext", "synth_ext ", " synth_ext ", "\tsynth_ext", "synth_ext\t"):
+        for bad_name in (
+            " synth_ext",
+            "synth_ext ",
+            " synth_ext ",
+            "\tsynth_ext",
+            "synth_ext\t",
+            "\nsynth_ext",
+            "synth_ext\u00a0",
+        ):
             with self.subTest(bad_cohort_name=bad_name):
                 with self.assertRaisesRegex(BenchError, "leading or trailing whitespace"):
                     validate_external_cohort(dict(valid_ext, cohort_name=bad_name), allow_selection=False)

@@ -3820,7 +3820,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             self.assertIn("external:synth_ext_mtb", str(cm_ext_bad.exception))
             self.assertNotIn(ep_ext.dataset, str(cm_ext_bad.exception))
 
-            for bad_cname in (" synth_ext_mtb", "synth_ext_mtb "):
+            for bad_cname in (" synth_ext_mtb", "synth_ext_mtb ", "\nsynth_ext_mtb", "synth_ext_mtb\u00a0"):
                 with self.subTest(bad_cohort_name=bad_cname):
                     with self.assertRaisesRegex(BenchError, "leading or trailing whitespace"):
                         project_onto_external_cohort(
@@ -3995,17 +3995,50 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                     self.assertNotIn(str(bad_req), msg_bad_req)
 
         # Listed ID in input scheme or requested scheme is withheld behind a fixed word
+        # while the clean side ('lineage') stays printed (covers multi-endpoint IDs,
+        # string subclasses, escape redaction, and independent side redaction).
         secret_id = synthetic_genome_ids(1, seed=9869, prefix="syn_sec")[0]
         ep_gid = ep_match.genome_ids[0]
-        for label, ep_scheme_val, req_scheme_val, known_arg, expected_word, hidden_id in (
-            ("input_known_id", f"external:{secret_id}", "lineage", {secret_id}, "redacted", secret_id),
-            ("input_glued_id", f"scheme{secret_id}", "lineage", {secret_id}, "redacted", secret_id),
-            ("input_non_str_id", [secret_id], "lineage", {secret_id}, "invalid", secret_id),
-            ("input_ep_gid_no_known", f"external:{ep_gid}", "lineage", None, "redacted", ep_gid),
-            ("req_mismatch_known_id", "lineage", f"external:{secret_id}", {secret_id}, "redacted", secret_id),
-            ("req_invalid_space_id", "lineage", f" {secret_id} ", {secret_id}, "redacted", secret_id),
-            ("req_non_str_id", "lineage", [secret_id], {secret_id}, "invalid", secret_id),
-            ("req_ep_gid_no_known", "lineage", f"external:{ep_gid}", None, "redacted", ep_gid),
+        ctrl_tail = synthetic_genome_ids(1, seed=9870, prefix="ctrl")[0]
+        ctrl_id = f"x05_{ctrl_tail}"
+        ctrl_scheme = f"\x05_{ctrl_tail}"
+
+        class _BadReprScheme(str):
+            def __repr__(self) -> str:
+                raise RuntimeError(f"repr_leak:{str.__str__(self)}")
+
+        class _SpoofReprScheme(str):
+            def __repr__(self) -> str:
+                return "'spoofed_scheme'"
+
+        class _BadContainsScheme(str):
+            def __contains__(self, item: object) -> bool:
+                raise RuntimeError(f"contains_leak:{str.__str__(self)}")
+
+        class _FalseContainsScheme(str):
+            def __contains__(self, item: object) -> bool:
+                return False
+
+        for label, ep_scheme_val, req_scheme_val, known_arg, expected_word, hidden_id, expect_lineage in (
+            ("input_known_id", f"external:{secret_id}", "lineage", {secret_id}, "redacted", secret_id, True),
+            ("input_glued_id", f"scheme{secret_id}", "lineage", {secret_id}, "redacted", secret_id, True),
+            ("input_non_str_id", [secret_id], "lineage", {secret_id}, "invalid", secret_id, True),
+            ("input_ep_gid_no_known", f"external:{ep_gid}", "lineage", None, "redacted", ep_gid, True),
+            ("input_ctrl_escape_id", ctrl_scheme, "lineage", {ctrl_id}, "redacted", ctrl_id, True),
+            ("input_bad_repr_sub", _BadReprScheme(f"external:{secret_id}"), "lineage", {secret_id}, "redacted", secret_id, True),
+            ("input_spoof_repr_ctrl", _SpoofReprScheme(ctrl_scheme), "lineage", {ctrl_id}, "redacted", ctrl_id, True),
+            ("input_bad_contains_sub", _BadContainsScheme(f"external:{secret_id}"), "lineage", {secret_id}, "redacted", secret_id, True),
+            ("input_false_contains_sub", _FalseContainsScheme(f"external:{secret_id}"), "lineage", {secret_id}, "redacted", secret_id, True),
+            ("req_mismatch_known_id", "lineage", f"external:{secret_id}", {secret_id}, "redacted", secret_id, True),
+            ("req_invalid_space_id", "lineage", f" {secret_id} ", {secret_id}, "redacted", secret_id, False),
+            ("req_non_str_id", "lineage", [secret_id], {secret_id}, "invalid", secret_id, False),
+            ("req_ep_gid_no_known", "lineage", f"external:{ep_gid}", None, "redacted", ep_gid, True),
+            ("req_ctrl_escape_id", "lineage", ctrl_scheme, {ctrl_id}, "redacted", ctrl_id, True),
+            ("req_ctrl_space_id", "lineage", f" {ctrl_scheme} ", {ctrl_id}, "redacted", ctrl_id, False),
+            ("req_bad_repr_sub", "lineage", _BadReprScheme(f"external:{secret_id}"), {secret_id}, "redacted", secret_id, True),
+            ("req_spoof_repr_ctrl", "lineage", _SpoofReprScheme(ctrl_scheme), {ctrl_id}, "redacted", ctrl_id, True),
+            ("req_bad_contains_sub", "lineage", _BadContainsScheme(f"external:{secret_id}"), {secret_id}, "redacted", secret_id, True),
+            ("req_false_contains_sub", "lineage", _FalseContainsScheme(f"external:{secret_id}"), {secret_id}, "redacted", secret_id, True),
         ):
             ep_id_case = dataclasses.replace(ep_match, split_scheme=ep_scheme_val)  # type: ignore[arg-type]
             with self.subTest(redacted_case=label):
@@ -4020,8 +4053,32 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                     )
                 msg_red = str(cm_red.exception)
                 self.assertIn(expected_word, msg_red)
+                if expect_lineage:
+                    self.assertIn("'lineage'", msg_red)
                 self.assertNotIn(hidden_id, msg_red)
                 self.assertNotIn(ep_match.dataset, msg_red)
+
+        # 2 endpoints with known_genome_ids=None where the first endpoint's scheme
+        # holds the second endpoint's genome ID (kills N07).
+        second_gid = ep_mismatch.genome_ids[0]
+        self.assertNotIn(second_gid, ep_match.genome_ids)
+        ep_first_holds_second = dataclasses.replace(ep_match, split_scheme=f"external:{second_gid}")
+        ep_second_clean = dataclasses.replace(ep_mismatch, split_scheme="lineage")
+        with self.assertRaisesRegex(BenchError, "endpoint split_scheme mismatch") as cm_n07:
+            score_pretrained_cohort(
+                amr,
+                [ep_first_holds_second, ep_second_clean],
+                split_scheme="lineage",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids=None,
+            )
+        msg_n07 = str(cm_n07.exception)
+        self.assertIn("'lineage'", msg_n07)
+        self.assertIn("redacted", msg_n07)
+        self.assertNotIn(second_gid, msg_n07)
+        self.assertNotIn(ep_match.dataset, msg_n07)
+        self.assertNotIn(ep_mismatch.dataset, msg_n07)
 
         # 5. Split-scheme check runs FIRST, before duplicate dataset, mixed
         #    selection_role, mixed reading, time_provenance, and in_m checks.
@@ -4333,14 +4390,47 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                     self.assertNotIn(str(bad_req), msg_bad_req)
 
         # Listed ID in input run scheme or requested scheme is withheld behind a fixed word
+        # while the clean side ('lineage') stays printed (covers string subclasses,
+        # escape redaction, and independent side redaction).
         tr_secret_id = sorted(known_ids)[0]
-        for label, run_scheme_val, req_scheme_val, expected_word in (
-            ("input_known_id", f"external:{tr_secret_id}", "lineage", "redacted"),
-            ("input_glued_id", f"scheme{tr_secret_id}", "lineage", "redacted"),
-            ("input_non_str_id", [tr_secret_id], "lineage", "invalid"),
-            ("req_mismatch_known_id", "lineage", f"external:{tr_secret_id}", "redacted"),
-            ("req_invalid_space_id", "lineage", f" {tr_secret_id} ", "redacted"),
-            ("req_non_str_id", "lineage", [tr_secret_id], "invalid"),
+        tr_ctrl_tail = synthetic_genome_ids(1, seed=9872, prefix="tctrl")[0]
+        tr_ctrl_id = f"x05_{tr_ctrl_tail}"
+        tr_ctrl_scheme = f"\x05_{tr_ctrl_tail}"
+
+        class _TrBadReprScheme(str):
+            def __repr__(self) -> str:
+                raise RuntimeError(f"repr_leak:{str.__str__(self)}")
+
+        class _TrSpoofReprScheme(str):
+            def __repr__(self) -> str:
+                return "'spoofed_scheme'"
+
+        class _TrBadContainsScheme(str):
+            def __contains__(self, item: object) -> bool:
+                raise RuntimeError(f"contains_leak:{str.__str__(self)}")
+
+        class _TrFalseContainsScheme(str):
+            def __contains__(self, item: object) -> bool:
+                return False
+
+        for label, run_scheme_val, req_scheme_val, ids_arg, expected_word, hidden_id, expect_lineage in (
+            ("input_known_id", f"external:{tr_secret_id}", "lineage", known_ids, "redacted", tr_secret_id, True),
+            ("input_glued_id", f"scheme{tr_secret_id}", "lineage", known_ids, "redacted", tr_secret_id, True),
+            ("input_non_str_id", [tr_secret_id], "lineage", known_ids, "invalid", tr_secret_id, True),
+            ("input_ctrl_escape_id", tr_ctrl_scheme, "lineage", {tr_ctrl_id}, "redacted", tr_ctrl_id, True),
+            ("input_bad_repr_sub", _TrBadReprScheme(f"external:{tr_secret_id}"), "lineage", known_ids, "redacted", tr_secret_id, True),
+            ("input_spoof_repr_ctrl", _TrSpoofReprScheme(tr_ctrl_scheme), "lineage", {tr_ctrl_id}, "redacted", tr_ctrl_id, True),
+            ("input_bad_contains_sub", _TrBadContainsScheme(f"external:{tr_secret_id}"), "lineage", known_ids, "redacted", tr_secret_id, True),
+            ("input_false_contains_sub", _TrFalseContainsScheme(f"external:{tr_secret_id}"), "lineage", known_ids, "redacted", tr_secret_id, True),
+            ("req_mismatch_known_id", "lineage", f"external:{tr_secret_id}", known_ids, "redacted", tr_secret_id, True),
+            ("req_invalid_space_id", "lineage", f" {tr_secret_id} ", known_ids, "redacted", tr_secret_id, False),
+            ("req_non_str_id", "lineage", [tr_secret_id], known_ids, "invalid", tr_secret_id, False),
+            ("req_ctrl_escape_id", "lineage", tr_ctrl_scheme, {tr_ctrl_id}, "redacted", tr_ctrl_id, True),
+            ("req_ctrl_space_id", "lineage", f" {tr_ctrl_scheme} ", {tr_ctrl_id}, "redacted", tr_ctrl_id, False),
+            ("req_bad_repr_sub", "lineage", _TrBadReprScheme(f"external:{tr_secret_id}"), known_ids, "redacted", tr_secret_id, True),
+            ("req_spoof_repr_ctrl", "lineage", _TrSpoofReprScheme(tr_ctrl_scheme), {tr_ctrl_id}, "redacted", tr_ctrl_id, True),
+            ("req_bad_contains_sub", "lineage", _TrBadContainsScheme(f"external:{tr_secret_id}"), known_ids, "redacted", tr_secret_id, True),
+            ("req_false_contains_sub", "lineage", _TrFalseContainsScheme(f"external:{tr_secret_id}"), known_ids, "redacted", tr_secret_id, True),
         ):
             r_id_case = _make_tr_run(
                 "mycobacterium_tuberculosis__rifampin",
@@ -4356,12 +4446,37 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                         split_scheme=req_scheme_val,  # type: ignore[arg-type]
                         time_provenance=prov,
                         n_resamples=40,
-                        known_genome_ids=known_ids,
+                        known_genome_ids=ids_arg,
                     )
                 msg_red = str(cm_red.exception)
                 self.assertIn(expected_word, msg_red)
-                self.assertNotIn(tr_secret_id, msg_red)
+                if expect_lineage:
+                    self.assertIn("'lineage'", msg_red)
+                self.assertNotIn(hidden_id, msg_red)
                 self.assertNotIn(str(r_id_case["dataset"]), msg_red)
+
+        # A trainable run that is a list stops with BenchError (kills N13).
+        for list_case_name, bad_list_runs in (
+            ("empty_list_single", [[]]),
+            ("key_list_single", [["split_scheme"]]),
+            ("empty_list_second", [r_match, []]),
+        ):
+            with self.subTest(list_run_case=list_case_name):
+                with self.assertRaisesRegex(BenchError, "trainable run split_scheme mismatch") as cm_list:
+                    score_trainable_cohort(
+                        xgb,
+                        bad_list_runs,  # type: ignore[arg-type]
+                        split_scheme="lineage",
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids=known_ids,
+                    )
+                msg_list = str(cm_list.exception)
+                self.assertIn("'lineage'", msg_list)
+                self.assertIn("missing", msg_list)
+                self.assertNotIn(str(r_match["dataset"]), msg_list)
+                for gid in known_ids:
+                    self.assertNotIn(gid, msg_list)
 
         # 5. Split-scheme check runs FIRST, before duplicate dataset, mixed
         #    selection_role, time_provenance, and in_m checks.
