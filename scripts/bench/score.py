@@ -1217,6 +1217,15 @@ def _format_scheme_for_error(val: Any, listed_ids: set[str]) -> str:
     return rendered
 
 
+def _endpoint_tool_matches(e: Any, tool: str) -> bool:
+    """True when an endpoint's tool is exactly the adapter's tool; a missing or unreadable tool fails."""
+    try:
+        value = e.tool
+    except Exception:
+        return False
+    return type(value) is str and value == tool
+
+
 def score_pretrained_cohort(
     adapter: AdapterSpec,
     endpoints: list[ProjectedEndpoint],
@@ -1261,7 +1270,7 @@ def score_pretrained_cohort(
     bad_tool_count = sum(
         1
         for e in endpoints
-        if not (type(e.tool) is str and e.tool == adapter.tool)
+        if not _endpoint_tool_matches(e, adapter.tool)
     )
     require(
         bad_tool_count == 0,

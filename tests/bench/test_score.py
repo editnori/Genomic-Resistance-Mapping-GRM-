@@ -5510,6 +5510,80 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             "pretrained endpoint tool mismatch: 1 endpoint(s) do not match adapter tool 'mykrobe'",
         )
 
+        # 8. An endpoint object with no tool attribute, and one whose tool read raises, stop.
+        class _NoToolEndpoint:
+            def __init__(self, **kw: object) -> None:
+                self.__dict__.update(kw)
+
+        class _RaisingToolReadEndpoint(ProjectedEndpoint):
+            def __getattribute__(self, name: str) -> object:
+                if name == "tool":
+                    raise RuntimeError("endpoint_tool_read_boom")
+                return super().__getattribute__(name)
+
+        no_tool_fields = {
+            f.name: getattr(ep_myk_a, f.name) for f in dataclasses.fields(ep_myk_a) if f.name != "tool"
+        }
+        for shape_label, shaped_ep in (
+            ("no_tool_attribute", _NoToolEndpoint(**no_tool_fields)),
+            ("raising_tool_read", _RaisingToolReadEndpoint(**no_tool_fields, tool="tbprofiler")),
+        ):
+            with self.subTest(endpoint_shape=shape_label):
+                with self.assertRaises(BenchError) as cm_shape:
+                    score_pretrained_cohort(
+                        myk,
+                        [shaped_ep],  # type: ignore[list-item]
+                        split_scheme="lineage",
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids=known_ids,
+                    )
+                self.assertEqual(
+                    str(cm_shape.exception),
+                    "pretrained endpoint tool mismatch: 1 endpoint(s) do not match adapter tool 'mykrobe'",
+                )
+
+        # 9. An endpoint built with no tool holds None and stops under every pretrained adapter,
+        #    and a matching tool built at run time still scores.
+        unset_tool_ep = ProjectedEndpoint(
+            **{f.name: getattr(ep_myk_a, f.name) for f in dataclasses.fields(ep_myk_a) if f.name != "tool"}
+        )
+        self.assertIsNone(unset_tool_ep.tool)
+        for pre_tool in (
+            "amrfinderplus",
+            "resfinder_pointfinder",
+            "card_rgi",
+            "staramr",
+            "kleborate",
+            "tbprofiler",
+            "mykrobe",
+        ):
+            with self.subTest(unset_tool_adapter=pre_tool):
+                with self.assertRaises(BenchError) as cm_unset:
+                    score_pretrained_cohort(
+                        load_adapter(pre_tool),
+                        [unset_tool_ep],
+                        split_scheme="lineage",
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids=known_ids,
+                    )
+                self.assertEqual(
+                    str(cm_unset.exception),
+                    f"pretrained endpoint tool mismatch: 1 endpoint(s) do not match adapter tool {pre_tool!r}",
+                )
+        runtime_tool = "".join(["myk", "robe"])
+        self.assertIsNot(runtime_tool, myk.tool)
+        doc_runtime = score_pretrained_cohort(
+            myk,
+            [dataclasses.replace(ep_myk_a, tool=runtime_tool)],
+            split_scheme="lineage",
+            time_provenance=prov,
+            n_resamples=40,
+            known_genome_ids=set(ep_myk_a.genome_ids),
+        )
+        self.assertEqual(doc_runtime, doc_myk_ok)
+
 
 if __name__ == "__main__":
     unittest.main()
