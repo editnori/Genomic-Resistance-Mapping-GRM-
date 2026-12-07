@@ -1918,7 +1918,8 @@ def project_onto_rev14_dataset(
     if "samples" in dataset_doc:
         # grm export dataset.json
         require(
-            dataset_doc.get("evaluation_revision") == 14,
+            type(dataset_doc.get("evaluation_revision")) is int
+            and dataset_doc.get("evaluation_revision") == 14,
             f"{ds_id}: evaluation_revision is not 14",
         )
         selection_role = _read_dataset_selection_role(dataset_doc, ds_id, required=True)
@@ -2009,7 +2010,8 @@ def project_onto_fold_file(
     is_export = "samples" in dataset_doc
     if is_export:
         require(
-            dataset_doc.get("evaluation_revision") == 14,
+            type(dataset_doc.get("evaluation_revision")) is int
+            and dataset_doc.get("evaluation_revision") == 14,
             f"{ds_id}: evaluation_revision is not 14",
         )
     selection_role = _read_dataset_selection_role(dataset_doc, ds_id, required=is_export)

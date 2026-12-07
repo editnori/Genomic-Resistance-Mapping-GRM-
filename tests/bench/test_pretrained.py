@@ -2529,12 +2529,24 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
                 for idx, gid in enumerate(meta_rev14["samples"])
             ]
 
+            class _RaisingEqRev:
+                def __eq__(self, other: object) -> bool:
+                    raise RuntimeError("eq_boom")
+
+            class _LyingIntRev(int):
+                def __eq__(self, other: object) -> bool:
+                    return True
+
             missing_sentinel = object()
             for case_name, rev_val in (
                 ("rev_13", 13),
+                ("rev_15", 15),
                 ("no_rev", missing_sentinel),
                 ("str_14", "14"),
                 ("listed_genome_id", listed_gid),
+                ("float_14", 14.0),
+                ("raising_eq", _RaisingEqRev()),
+                ("lying_int_sub", _LyingIntRev(13)),
             ):
                 bad_doc = dict(meta_rev14)
                 if rev_val is missing_sentinel:
@@ -2565,6 +2577,20 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
             with self.assertRaises(BenchError) as cm_ff_order:
                 project_onto_fold_file(adapter, records, bad_rev_no_role, ff_path)
             self.assertEqual(str(cm_ff_order.exception), expected_stop)
+
+            # A document holding both "samples" and "sid" is read as an export on both paths.
+            both_keys = dict(
+                meta_rev14,
+                evaluation_revision=13,
+                sid=list(meta_rev14["samples"]),
+                y=list(meta_rev14["resistant"]),
+            )
+            with self.assertRaises(BenchError) as cm_both_rev:
+                project_onto_rev14_dataset(adapter, records, both_keys, "lineage")
+            self.assertEqual(str(cm_both_rev.exception), expected_stop)
+            with self.assertRaises(BenchError) as cm_both_ff:
+                project_onto_fold_file(adapter, records, both_keys, ff_path)
+            self.assertEqual(str(cm_both_ff.exception), expected_stop)
 
             # Revision 14 export still projects on both paths.
             ep_rev14_exp = project_onto_rev14_dataset(adapter, records, meta_rev14, "lineage")
