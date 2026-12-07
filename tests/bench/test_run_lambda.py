@@ -120,6 +120,26 @@ def _parse_done_sums(done_path: Path) -> dict[str, str]:
     return entries
 
 
+_REAL_SCANDIR = os.scandir
+
+
+class _ScandirByName:
+    """Lists a directory in name order, or its reverse, as `os.scandir` would."""
+
+    def __init__(self, path, reverse: bool):
+        with _REAL_SCANDIR(path) as listing:
+            self.entries = sorted(listing, key=lambda entry: entry.name, reverse=reverse)
+
+    def __iter__(self):
+        return iter(self.entries)
+
+    def __enter__(self):
+        return iter(self.entries)
+
+    def __exit__(self, *exc_info):
+        return False
+
+
 class LambdaRunnerTests(unittest.TestCase):
     def test_offline_env_strips_proxies_and_sets_offline_flags(self):
         env = build_offline_env(
@@ -133,8 +153,9 @@ class LambdaRunnerTests(unittest.TestCase):
         self.assertEqual(env["NO_NETWORK"], "1")
 
     def test_db_hash_sorted_and_filename_sensitive_kills_l02_and_l03(self):
-        """Kills planted faults L02 (DB hash independent of rglob walk order)
-        and L03 (DB hash includes relative filenames, not just bytes)."""
+        """Kills planted faults L02 (the DB hash stays the same when `os.scandir` lists
+        the directory in reverse name order, so a walk that does not sort its files
+        fails here) and L03 (DB hash includes relative filenames, not just bytes)."""
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             db_a = tdir / "db_a"
@@ -142,11 +163,10 @@ class LambdaRunnerTests(unittest.TestCase):
             (db_a / "a_file.tsv").write_text("col1\tcol2\n1\t2\n", encoding="utf-8")
             (db_a / "b_file.tsv").write_text("col1\tcol2\n3\t4\n", encoding="utf-8")
 
-            # L02: reversed Path.rglob order MUST yield identical SHA-256
-            orig_rglob = Path.rglob
-            with mock.patch.object(Path, "rglob", lambda self, pat: iter(sorted(orig_rglob(self, pat)))):
+            # L02: entries listed in name order and in reverse MUST yield identical SHA-256
+            with mock.patch("scripts.bench.run_lambda.os.scandir", lambda path: _ScandirByName(path, False)):
                 h_fwd = hash_path_deterministic(db_a)
-            with mock.patch.object(Path, "rglob", lambda self, pat: iter(sorted(orig_rglob(self, pat), reverse=True))):
+            with mock.patch("scripts.bench.run_lambda.os.scandir", lambda path: _ScandirByName(path, True)):
                 h_rev = hash_path_deterministic(db_a)
             self.assertEqual(h_fwd, h_rev)
 
@@ -8446,7 +8466,7 @@ class LambdaRunnerTests(unittest.TestCase):
                     (str(unreadable_dir), f"secret_unreadable_dir_{target_gid}", "item.bin", target_gid),
                 )
 
-            # Helpers for rows 6 to 12: `runs` expects DONE and the given executor calls;
+            # Helpers for rows 6 to 15: `runs` expects DONE and the given executor calls;
             # `stops` expects the given text, no DONE and 0 executor calls.
             link_calls: list[str] = []
 
@@ -8541,9 +8561,13 @@ class LambdaRunnerTests(unittest.TestCase):
                 change_one_byte(Path(os.fsdecode(raw_name)))
                 stops(tdir / "out_raw", raw_units, expected_manifest_stop)
 
-            # 10. A payload directory that holds a link back to itself, and one whose nested
-            #     directory holds a link back to its grandparent, stop with the ruled text and
-            #     no part of the path. The walk's own stop holds no path either (kills L7).
+            # 10. A payload directory that holds a link back to itself, one whose nested
+            #     directory holds a link back to its grandparent, one whose nested directory
+            #     holds a relative link back to it, and one that holds a link to a directory
+            #     outside it which links back to itself, stop with the ruled text and no part
+            #     of the path. The walk's own stop holds no path either. The walk enters each
+            #     directory by its real path, so a missed loop would list without end: past
+            #     1,000 listings the row fails (kills L7, H08, H24).
             loop_dir = tdir / f"secret_loop_{target_gid}"
             loop_dir.mkdir()
             (loop_dir / "item.bin").write_bytes(b"loop-item-v01\n")
@@ -8556,6 +8580,30 @@ class LambdaRunnerTests(unittest.TestCase):
                 nested_loop_dir / "loop_mid" / "loop_low" / "loop_back",
                 target_is_directory=True,
             )
+            rel_loop_dir = tdir / f"secret_rel_loop_{target_gid}"
+            (rel_loop_dir / "rel_mid").mkdir(parents=True)
+            (rel_loop_dir / "rel_mid" / "item.bin").write_bytes(b"loop-item-v03\n")
+            os.symlink(
+                os.path.join("..", "..", rel_loop_dir.name),
+                rel_loop_dir / "rel_mid" / "rel_back",
+                target_is_directory=True,
+            )
+            below_loop_dir = tdir / f"secret_below_loop_{target_gid}"
+            below_loop_dir.mkdir()
+            (below_loop_dir / "item.bin").write_bytes(b"loop-item-v04\n")
+            outside_loop_dir = tdir / f"secret_outside_loop_{target_gid}"
+            outside_loop_dir.mkdir()
+            (outside_loop_dir / "item.bin").write_bytes(b"loop-item-v05\n")
+            os.symlink(outside_loop_dir, below_loop_dir / "out_link", target_is_directory=True)
+            os.symlink(outside_loop_dir, outside_loop_dir / "self_link", target_is_directory=True)
+            listings: list[object] = []
+
+            def bounded_scandir(path):
+                listings.append(path)
+                if len(listings) > 1000:
+                    self.fail("the walk keeps listing a tree that loops")
+                return _REAL_SCANDIR(path)
+
             for case_name, looping_dir, secret_parts in (
                 ("link_loop", loop_dir, (str(loop_dir), f"secret_loop_{target_gid}", "back_link", target_gid)),
                 (
@@ -8564,11 +8612,33 @@ class LambdaRunnerTests(unittest.TestCase):
                     (str(nested_loop_dir), f"secret_nested_loop_{target_gid}", "loop_mid", "loop_low", "loop_back",
                      target_gid),
                 ),
+                (
+                    "relative_link_loop",
+                    rel_loop_dir,
+                    (str(rel_loop_dir), f"secret_rel_loop_{target_gid}", "rel_mid", "rel_back", target_gid),
+                ),
+                (
+                    "loop_below_linked_dir",
+                    below_loop_dir,
+                    (str(below_loop_dir), f"secret_below_loop_{target_gid}", f"secret_outside_loop_{target_gid}",
+                     "out_link", "self_link", target_gid),
+                ),
             ):
-                with self.assertRaises(BenchError) as cm_loop:
-                    hash_path_deterministic(looping_dir)
-                self.assertEqual(str(cm_loop.exception), "refused: a directory link loops back into its own tree")
-                check_bad_path(case_name, looping_dir, secret_parts)
+                listings.clear()
+                with mock.patch("scripts.bench.run_lambda.os.scandir", bounded_scandir):
+                    with self.assertRaises(BenchError) as cm_loop:
+                        hash_path_deterministic(looping_dir)
+                    self.assertEqual(str(cm_loop.exception), "refused: a directory link loops back into its own tree")
+                    check_bad_path(case_name, looping_dir, secret_parts)
+
+            # 2 links with the same text in 2 different directories make no loop, and that
+            # payload hashes and runs (kills H08).
+            same_text_dir = tdir / "same_text_dir"
+            (same_text_dir / "same_sub" / "same_sub").mkdir(parents=True)
+            (same_text_dir / "same_sub" / "same_sub" / "deep.bin").write_bytes(b"same-text-v01\n")
+            os.symlink("same_sub", same_text_dir / "same_link", target_is_directory=True)
+            os.symlink("same_sub", same_text_dir / "same_sub" / "same_link", target_is_directory=True)
+            runs(tdir / "out_same_text", [WorkUnit("u_same_text", {"input_dir": same_text_dir})], 1)
 
             # 11. A payload directory that holds a subdirectory it cannot list (mode 000), or
             #     one it can list but not enter (mode 400), stops with the ruled text and no
@@ -8632,45 +8702,85 @@ class LambdaRunnerTests(unittest.TestCase):
             #     lists its entries in. Files go in the order of their name parts, so "a/z.txt"
             #     comes before "a b.txt", which the bytes of the joined names would put first.
             #     A second path to the same directory is hashed again, and a broken link, a
-            #     link to itself and a named pipe are skipped.
+            #     link to itself and a named pipe are skipped. A hidden file, a mixed-case
+            #     name and, where the file system takes it, a name that is not UTF-8 enter
+            #     with their exact name bytes (kills H05, H10, H20).
             order_dir = tdir / "order_dir"
             (order_dir / "a").mkdir(parents=True)
             (order_dir / "a" / "z.txt").write_bytes(b"order-z-v01\n")
             (order_dir / "a b.txt").write_bytes(b"order-ab-v01\n")
+            (order_dir / ".hidden.txt").write_bytes(b"order-hidden-v01\n")
+            (order_dir / "Mixed.TXT").write_bytes(b"order-mixed-v01\n")
             os.symlink("a", order_dir / "b_link", target_is_directory=True)
             os.symlink("absent.bin", order_dir / "broken.lnk")
             os.symlink("self.lnk", order_dir / "self.lnk")
             if hasattr(os, "mkfifo"):
                 os.mkfifo(order_dir / "pipe.fifo")
-            z_sha = hashlib.sha256(b"order-z-v01\n").hexdigest().encode("ascii")
-            ab_sha = hashlib.sha256(b"order-ab-v01\n").hexdigest().encode("ascii")
-            expected_order_sha = hashlib.sha256(
-                b"a/z.txt\0" + z_sha + b"\n" + b"a b.txt\0" + ab_sha + b"\n" + b"b_link/z.txt\0" + z_sha + b"\n"
-            ).hexdigest()
-            real_scandir = os.scandir
+            try:
+                with open(os.path.join(os.fsencode(order_dir), b"raw-\xfe.bin"), "wb") as fh:
+                    fh.write(b"order-raw-v01\n")
+                raw_order_made = True
+            except OSError:
+                raw_order_made = False
 
-            class ScandirByName:
-                """Lists a directory in name order, or its reverse, as `os.scandir` would."""
+            def formula_line(name: bytes, data: bytes) -> bytes:
+                return name + b"\0" + hashlib.sha256(data).hexdigest().encode("ascii") + b"\n"
 
-                def __init__(self, path, reverse: bool):
-                    with real_scandir(path) as listing:
-                        self.entries = sorted(listing, key=lambda entry: entry.name, reverse=reverse)
-
-                def __iter__(self):
-                    return iter(self.entries)
-
-                def __enter__(self):
-                    return iter(self.entries)
-
-                def __exit__(self, *exc_info):
-                    return False
+            order_lines = [
+                formula_line(b".hidden.txt", b"order-hidden-v01\n"),
+                formula_line(b"Mixed.TXT", b"order-mixed-v01\n"),
+                formula_line(b"a/z.txt", b"order-z-v01\n"),
+                formula_line(b"a b.txt", b"order-ab-v01\n"),
+                formula_line(b"b_link/z.txt", b"order-z-v01\n"),
+            ]
+            if raw_order_made:
+                order_lines.append(formula_line(b"raw-\xfe.bin", b"order-raw-v01\n"))
+            expected_order_sha = hashlib.sha256(b"".join(order_lines)).hexdigest()
 
             for reverse in (False, True):
                 with mock.patch(
                     "scripts.bench.run_lambda.os.scandir",
-                    lambda path, reverse=reverse: ScandirByName(path, reverse),
+                    lambda path, reverse=reverse: _ScandirByName(path, reverse),
                 ):
                     self.assertEqual(hash_path_deterministic(order_dir), expected_order_sha)
+
+            # 14. A payload directory reached through 42 nested directory links, each link
+            #     pointing to a directory that holds the next link: a 1-byte change behind
+            #     link 41, and then behind link 42, stops the next run. Linux follows at most
+            #     40 links in one path, so the walk lists each directory by its real path
+            #     (kills L8).
+            chain_dir = tdir / "chain_payload"
+            chain_dir.mkdir()
+            (chain_dir / "top.bin").write_bytes(b"chain-top-v01\n")
+            hops = [tdir / "chain_hops" / f"hop_{k:02d}" for k in range(1, 43)]
+            for holder, hop in zip([chain_dir] + hops, hops):
+                hop.mkdir(parents=True)
+                os.symlink(hop, holder / "next_link", target_is_directory=True)
+            behind_files = [hops[40] / "behind.bin", hops[41] / "behind.bin"]
+            for behind in behind_files:
+                behind.write_bytes(b"chain-behind-v01\n")
+            chain_units = [WorkUnit("u_chain", {"input_dir": chain_dir})]
+            chain_out = tdir / "out_chain"
+            runs(chain_out, chain_units, 1)
+            for behind in behind_files:
+                change_one_byte(behind)
+                stops(chain_out, chain_units, expected_manifest_stop)
+                change_one_byte(behind)
+                runs(chain_out, chain_units, 0)
+
+            # 15. A payload directory that holds a link to a file outside it hashes the
+            #     target's bytes: other bytes of the same length, with the old modification
+            #     time put back, stop the next run (kills H09, H22).
+            flink_dir = tdir / "file_link_dir"
+            flink_dir.mkdir()
+            (flink_dir / "own.bin").write_bytes(b"file-link-own-v01\n")
+            flink_target = tdir / "file_link_outside.bin"
+            flink_target.write_bytes(b"file-link-target-v01\n")
+            os.symlink(flink_target, flink_dir / "outside.lnk")
+            flink_units = [WorkUnit("u_flink_dir", {"input_dir": flink_dir})]
+            runs(tdir / "out_flink_dir", flink_units, 1)
+            change_one_byte(flink_target)
+            stops(tdir / "out_flink_dir", flink_units, expected_manifest_stop)
 
 
 if __name__ == "__main__":

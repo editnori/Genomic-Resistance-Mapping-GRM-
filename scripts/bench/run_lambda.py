@@ -201,7 +201,7 @@ def hash_path_deterministic(path: Path | str) -> str:
                 if child.is_dir():
                     real = os.path.realpath(child)
                     require(real not in branch, "refused: a directory link loops back into its own tree")
-                    pending.append((child, parts + (entry.name,), branch + (real,)))
+                    pending.append((Path(real), parts + (entry.name,), branch + (real,)))
                 elif child.is_file():
                     files[parts + (entry.name,)] = child
     require(len(files) > 0, f"database/asset directory is empty: {p}")
