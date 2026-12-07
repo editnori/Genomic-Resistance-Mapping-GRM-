@@ -1214,6 +1214,23 @@ def score_pretrained_cohort(
 ) -> dict[str, Any]:
     """Build a deterministic, zero-ID `grm-bench-result-v1` document for a pretrained tool."""
     require(len(endpoints) >= 1, "score_pretrained_cohort requires at least one endpoint")
+    require(
+        isinstance(split_scheme, str) and bool(split_scheme.strip()) and split_scheme == split_scheme.strip(),
+        f"split_scheme must be a non-empty string, got {split_scheme!r}",
+    )
+    bad_schemes = sorted(
+        {
+            "missing" if e.split_scheme is None else repr(e.split_scheme)
+            for e in endpoints
+            if not isinstance(e.split_scheme, str)
+            or not e.split_scheme.strip()
+            or e.split_scheme != split_scheme
+        }
+    )
+    require(
+        not bad_schemes,
+        f"endpoint split_scheme mismatch: requested {split_scheme!r}, got {', '.join(bad_schemes)}",
+    )
     sorted_eps = sorted(endpoints, key=lambda e: e.dataset)
     require(len({e.dataset for e in sorted_eps}) == len(sorted_eps), "duplicate dataset in endpoints")
     roles = {e.selection_role for e in sorted_eps}
@@ -1397,6 +1414,26 @@ def score_trainable_cohort(
 ) -> dict[str, Any]:
     """Aggregate trainable per-fold runs into a deterministic, zero-ID `grm-bench-result-v1`."""
     require(len(dataset_runs) >= 1, "score_trainable_cohort requires at least one dataset run")
+    require(
+        isinstance(split_scheme, str) and bool(split_scheme.strip()) and split_scheme == split_scheme.strip(),
+        f"split_scheme must be a non-empty string, got {split_scheme!r}",
+    )
+    bad_schemes = sorted(
+        {
+            "missing"
+            if ("split_scheme" not in r or r["split_scheme"] is None)
+            else repr(r["split_scheme"])
+            for r in dataset_runs
+            if "split_scheme" not in r
+            or not isinstance(r["split_scheme"], str)
+            or not r["split_scheme"].strip()
+            or r["split_scheme"] != split_scheme
+        }
+    )
+    require(
+        not bad_schemes,
+        f"trainable run split_scheme mismatch: requested {split_scheme!r}, got {', '.join(bad_schemes)}",
+    )
     sorted_runs = sorted(dataset_runs, key=lambda r: r["dataset"])
     require(len({r["dataset"] for r in sorted_runs}) == len(sorted_runs), "duplicate dataset in trainable runs")
     roles = {r["selection_role"] for r in sorted_runs}

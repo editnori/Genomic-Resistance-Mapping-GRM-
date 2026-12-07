@@ -56,9 +56,14 @@ from scripts.bench.measure_stat_caps import (
     measure_clopper_pearson_grid,
     measure_mcnemar_exhaustive,
 )
-from scripts.bench.pretrained import ProjectedEndpoint
+from scripts.bench.pretrained import (
+    ProjectedEndpoint,
+    project_onto_external_cohort,
+    project_onto_fold_file,
+)
 from scripts.bench.protocol import (
     BenchError,
+    EXTERNAL_COHORT_FORMAT,
     RESULT_FORMAT,
     SELECTION_ROLE_EVAL_ONLY,
     SELECTION_ROLE_INTERNAL_CV,
@@ -114,6 +119,7 @@ from scripts.bench.trainable import run_trainable_dataset
 from scripts.bench.vocab import DRUGS_RS, REPO_ROOT, drug_slug, load_vocabulary
 from tests.bench.common import (
     build_synthetic_export,
+    build_synthetic_fold_file,
     runtime_accession_probes,
     runtime_dna_run,
     runtime_dot_id,
@@ -151,6 +157,7 @@ def _make_endpoint(
     learner_no_call_r: int = 0,
     learner_no_call_s: int = 0,
     id_seed: int = 301,
+    split_scheme: str = "lineage",
     selection_role: str = SELECTION_ROLE_INTERNAL_CV,
     unsupported_reason: str = "-",
     reading: str = "who_assoc",
@@ -216,7 +223,7 @@ def _make_endpoint(
         dataset=dataset,
         species_slug=species_slug,
         canonical_drug=drug,
-        split_scheme="lineage",
+        split_scheme=split_scheme,
         selection_role=selection_role,
         support_tier=tier,
         unsupported_reason=unsupported_reason,
@@ -930,7 +937,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
 
         # 8. Caller overrides of manifest release dates are refused in score_pretrained_cohort
         adapter = load_adapter("tbprofiler")
-        ep = _make_endpoint("mycobacterium_tuberculosis__rifampin", "mycobacterium_tuberculosis", "rifampin", TIER_SUPPORTED_PRIMARY, id_seed=601)
+        ep = _make_endpoint("mycobacterium_tuberculosis__rifampin", "mycobacterium_tuberculosis", "rifampin", TIER_SUPPORTED_PRIMARY, id_seed=601, split_scheme="time")
         for override_key in ("software_release_date", "database_release_date", "weights_release_date"):
             with self.assertRaisesRegex(BenchError, "adapter manifest pins"):
                 score_pretrained_cohort(
@@ -1280,6 +1287,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             "dataset": "staphylococcus_aureus__vancomycin",
             "species_slug": "staphylococcus_aureus",
             "canonical_drug": "vancomycin",
+            "split_scheme": "lineage",
             "selection_role": SELECTION_ROLE_INTERNAL_CV,
             "support_tier": TIER_SUPPORTED_PRIMARY,
             "folds": [base_fold],
@@ -1290,6 +1298,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             "dataset": "escherichia_coli__tetracycline",
             "species_slug": "escherichia_coli",
             "canonical_drug": "tetracycline",
+            "split_scheme": "lineage",
             "selection_role": SELECTION_ROLE_INTERNAL_CV,
             "support_tier": TIER_SUPPORTED_PRIMARY,
             "folds": [base_fold],
@@ -1329,6 +1338,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 "dataset": ds_id,
                 "species_slug": sp,
                 "canonical_drug": ab,
+                "split_scheme": "lineage",
                 "selection_role": SELECTION_ROLE_INTERNAL_CV,
                 "support_tier": TIER_SUPPORTED_PRIMARY,
                 "in_m": in_m_val,
@@ -1533,6 +1543,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             "dataset": "escherichia_coli__tetracycline",
             "species_slug": "escherichia_coli",
             "canonical_drug": "tetracycline",
+            "split_scheme": "lineage",
             "selection_role": SELECTION_ROLE_INTERNAL_CV,
             "support_tier": TIER_SUPPORTED_PRIMARY,
             "in_m": False,
@@ -1687,6 +1698,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                         "dataset": bad_ds,
                         "species_slug": sp,
                         "canonical_drug": ab,
+                        "split_scheme": "lineage",
                         "selection_role": SELECTION_ROLE_INTERNAL_CV,
                         "support_tier": TIER_SUPPORTED_PRIMARY,
                         "in_m": in_m_val,
@@ -3626,6 +3638,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             "rifampin",
             TIER_SUPPORTED_PRIMARY,
             id_seed=9711,
+            split_scheme="time",
             reading="who_assoc",
             in_m=False,
         )
@@ -3645,6 +3658,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             "dataset": "mycobacterium_tuberculosis__rifampin",
             "species_slug": "mycobacterium_tuberculosis",
             "canonical_drug": "rifampin",
+            "split_scheme": "time",
             "selection_role": SELECTION_ROLE_INTERNAL_CV,
             "support_tier": TIER_SUPPORTED_PRIMARY,
             "in_m": False,
@@ -3666,6 +3680,525 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 time_provenance=prov_no_cutoff,
                 n_resamples=40,
             )
+
+    def test_pretrained_cohort_split_scheme_validation(self):
+        """score_pretrained_cohort checks every endpoint's split_scheme first,
+        refusing 1 mismatched input or a 2-scheme mix (naming both schemes and
+        no ID), while scoring matching random, lineage, fold-file, and
+        external:<name> cohorts."""
+        tb = load_adapter("tbprofiler")
+        amr = load_adapter("amrfinderplus")
+        prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
+
+        # 1. Matching cohorts score cleanly across random, lineage, fold-file,
+        #    and external:<name> schemes.
+        matching_cases = (
+            ("random", SELECTION_ROLE_INTERNAL_CV, prov),
+            ("lineage", SELECTION_ROLE_INTERNAL_CV, prov),
+            ("study-whole", SELECTION_ROLE_INTERNAL_CV, prov),
+            ("external:synth_ext_mtb", SELECTION_ROLE_EVAL_ONLY, {"label": TIME_PROVENANCE_EXTERNAL_RETRO}),
+        )
+        for idx, (scheme, role, case_prov) in enumerate(matching_cases):
+            with self.subTest(matching_scheme=scheme):
+                ep_a = _make_endpoint(
+                    "escherichia_coli__ciprofloxacin",
+                    "escherichia_coli",
+                    "ciprofloxacin",
+                    TIER_SUPPORTED_PRIMARY,
+                    id_seed=9801 + idx * 10,
+                    split_scheme=scheme,
+                    selection_role=role,
+                    reading="tool_default",
+                    in_m=True,
+                    i_record_count=4,
+                )
+                ep_b = _make_endpoint(
+                    "mycobacterium_tuberculosis__rifampin",
+                    "mycobacterium_tuberculosis",
+                    "rifampin",
+                    TIER_SUPPORTED_PRIMARY,
+                    id_seed=9802 + idx * 10,
+                    split_scheme=scheme,
+                    selection_role=role,
+                    reading="tool_default",
+                    in_m=False,
+                )
+                doc = score_pretrained_cohort(
+                    amr,
+                    [ep_a, ep_b],
+                    split_scheme=scheme,
+                    time_provenance=case_prov,
+                    n_resamples=40,
+                    known_genome_ids=set(ep_a.genome_ids) | set(ep_b.genome_ids),
+                )
+                self.assertEqual(doc["split_scheme"], scheme)
+                self.assertEqual(doc["time_provenance"]["split_scheme"], scheme)
+                self.assertEqual(len(doc["endpoints"]), 2)
+
+        # End-to-end projection outputs from project_onto_fold_file and
+        # project_onto_external_cohort score under their recorded schemes and
+        # refuse another scheme.
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            _, meta_rif, _ = build_synthetic_export(
+                tdir,
+                species_slug="mycobacterium_tuberculosis",
+                antibiotic="rifampin",
+                n_samples=60,
+                seed=9851,
+            )
+            recs = [
+                {
+                    "genome_id": gid,
+                    "species_slug": "mycobacterium_tuberculosis",
+                    "reading": "who_assoc",
+                    "tool_drug": "rifampicin",
+                    "call": "R" if y else "S",
+                }
+                for gid, y in zip(meta_rif["samples"], meta_rif["resistant"])
+            ]
+            ff_path = build_synthetic_fold_file(
+                tdir / "study.json", meta_rif, scheme="study-whole", n_test_folds=2, n_unused=4
+            )
+            ep_ff = project_onto_fold_file(tb, recs, meta_rif, ff_path, in_m=False)
+            self.assertEqual(ep_ff.split_scheme, "study-whole")
+            doc_ff = score_pretrained_cohort(
+                tb,
+                [ep_ff],
+                split_scheme="study-whole",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids=set(ep_ff.genome_ids),
+            )
+            self.assertEqual(doc_ff["split_scheme"], "study-whole")
+            with self.assertRaises(BenchError) as cm_ff_bad:
+                score_pretrained_cohort(
+                    tb,
+                    [ep_ff],
+                    split_scheme="lineage",
+                    time_provenance=prov,
+                    n_resamples=40,
+                    known_genome_ids=set(ep_ff.genome_ids),
+                )
+            self.assertIn("lineage", str(cm_ff_bad.exception))
+            self.assertIn("study-whole", str(cm_ff_bad.exception))
+            self.assertNotIn(ep_ff.dataset, str(cm_ff_bad.exception))
+
+            ext_doc = {
+                "format": EXTERNAL_COHORT_FORMAT,
+                "cohort_name": "synth_ext_mtb",
+                "dataset": "mycobacterium_tuberculosis__rifampin",
+                "species_slug": "mycobacterium_tuberculosis",
+                "antibiotic": "rifampin",
+                "selection_role": SELECTION_ROLE_EVAL_ONLY,
+                "deduplicated": True,
+                "samples": meta_rif["samples"],
+                "resistant": meta_rif["resistant"],
+                "lineage": meta_rif["lineage"],
+            }
+            ep_ext = project_onto_external_cohort(tb, recs, ext_doc, in_m=False)
+            self.assertEqual(ep_ext.split_scheme, "external:synth_ext_mtb")
+            doc_ext = score_pretrained_cohort(
+                tb,
+                [ep_ext],
+                split_scheme="external:synth_ext_mtb",
+                time_provenance={"label": TIME_PROVENANCE_EXTERNAL_RETRO},
+                n_resamples=40,
+                known_genome_ids=set(ep_ext.genome_ids),
+            )
+            self.assertEqual(doc_ext["split_scheme"], "external:synth_ext_mtb")
+            with self.assertRaises(BenchError) as cm_ext_bad:
+                score_pretrained_cohort(
+                    tb,
+                    [ep_ext],
+                    split_scheme="random",
+                    time_provenance={"label": TIME_PROVENANCE_EXTERNAL_RETRO},
+                    n_resamples=40,
+                    known_genome_ids=set(ep_ext.genome_ids),
+                )
+            self.assertIn("random", str(cm_ext_bad.exception))
+            self.assertIn("external:synth_ext_mtb", str(cm_ext_bad.exception))
+            self.assertNotIn(ep_ext.dataset, str(cm_ext_bad.exception))
+
+        # 2. Single mismatched endpoint stops, naming both schemes and no ID
+        #    (kills SS1).
+        ep_random = _make_endpoint(
+            "mycobacterium_tuberculosis__rifampin",
+            "mycobacterium_tuberculosis",
+            "rifampin",
+            TIER_SUPPORTED_PRIMARY,
+            id_seed=9861,
+            split_scheme="random",
+            reading="who_assoc",
+            in_m=False,
+        )
+        with self.assertRaises(BenchError) as cm_single:
+            score_pretrained_cohort(
+                tb,
+                [ep_random],
+                split_scheme="lineage",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids=set(ep_random.genome_ids),
+            )
+        msg_single = str(cm_single.exception)
+        self.assertIn("lineage", msg_single)
+        self.assertIn("random", msg_single)
+        self.assertNotIn(ep_random.dataset, msg_single)
+        for gid in ep_random.genome_ids:
+            self.assertNotIn(gid, msg_single)
+
+        # 3. 2-scheme mix stops in both input orders (first endpoint matches
+        #    both positionally and alphabetically by dataset -> kills SS1, SS3).
+        ep_match = _make_endpoint(
+            "escherichia_coli__ciprofloxacin",
+            "escherichia_coli",
+            "ciprofloxacin",
+            TIER_SUPPORTED_PRIMARY,
+            id_seed=9862,
+            split_scheme="lineage",
+            reading="tool_default",
+            in_m=True,
+            i_record_count=4,
+        )
+        ep_mismatch = _make_endpoint(
+            "mycobacterium_tuberculosis__rifampin",
+            "mycobacterium_tuberculosis",
+            "rifampin",
+            TIER_SUPPORTED_PRIMARY,
+            id_seed=9863,
+            split_scheme="random",
+            reading="tool_default",
+            in_m=False,
+        )
+        self.assertLess(ep_match.dataset, ep_mismatch.dataset)
+        all_mix_ids = set(ep_match.genome_ids) | set(ep_mismatch.genome_ids)
+        for order_name, pair in (
+            ("match_first", [ep_match, ep_mismatch]),
+            ("mismatch_first", [ep_mismatch, ep_match]),
+        ):
+            with self.subTest(order=order_name):
+                with self.assertRaises(BenchError) as cm_mix:
+                    score_pretrained_cohort(
+                        amr,
+                        pair,
+                        split_scheme="lineage",
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids=all_mix_ids,
+                    )
+                msg_mix = str(cm_mix.exception)
+                self.assertIn("lineage", msg_mix)
+                self.assertIn("random", msg_mix)
+                self.assertNotIn(ep_match.dataset, msg_mix)
+                self.assertNotIn(ep_mismatch.dataset, msg_mix)
+                for gid in all_mix_ids:
+                    self.assertNotIn(gid, msg_mix)
+
+        # 4. Missing/blank/non-string endpoint scheme or invalid requested scheme stops.
+        for bad_ep_scheme in (None, "", "   ", 123):
+            ep_bad_s = dataclasses.replace(ep_match, split_scheme=bad_ep_scheme)  # type: ignore[arg-type]
+            with self.subTest(bad_ep_scheme=bad_ep_scheme):
+                with self.assertRaisesRegex(BenchError, "split_scheme mismatch"):
+                    score_pretrained_cohort(
+                        amr, [ep_bad_s], split_scheme="lineage", time_provenance=prov, n_resamples=40
+                    )
+        for bad_req in (None, "", "   ", " lineage "):
+            ep_same = dataclasses.replace(ep_match, split_scheme=bad_req)  # type: ignore[arg-type]
+            with self.subTest(bad_req=bad_req):
+                with self.assertRaisesRegex(BenchError, "split_scheme must be a non-empty string"):
+                    score_pretrained_cohort(
+                        amr, [ep_same], split_scheme=bad_req, time_provenance=prov, n_resamples=40  # type: ignore[arg-type]
+                    )
+
+        # 5. Split-scheme check runs FIRST, before duplicate dataset, mixed
+        #    selection_role, mixed reading, time_provenance, and in_m checks.
+        ep_role_reading_inm = dataclasses.replace(
+            ep_mismatch,
+            dataset=ep_match.dataset,
+            selection_role=SELECTION_ROLE_EVAL_ONLY,
+            reading="strict_high_conf",
+            in_m=False,
+        )
+        bad_provs = (
+            {"label": "prospective"},
+            {"label": TIME_PROVENANCE_RETRO_SAME_DB, "is_bvbrc_insertion_time_split": True},
+            {
+                "label": TIME_PROVENANCE_PINS_BEFORE_CUTOFF,
+                "fold_cutoff_date": "2023-01-01",
+                "training_labels_max_date": "2022-12-31",
+                "software_release_date": "2022-01-01",
+            },
+        )
+        for bad_prov in bad_provs:
+            with self.subTest(first_check_prov=bad_prov["label"]):
+                with self.assertRaisesRegex(BenchError, "endpoint split_scheme mismatch") as cm_first:
+                    score_pretrained_cohort(
+                        amr,
+                        [ep_match, ep_role_reading_inm],
+                        split_scheme="lineage",
+                        time_provenance=bad_prov,
+                        n_resamples=40,
+                    )
+                self.assertIn("lineage", str(cm_first.exception))
+                self.assertIn("random", str(cm_first.exception))
+                self.assertNotIn(ep_match.dataset, str(cm_first.exception))
+
+    def test_trainable_cohort_split_scheme_validation(self):
+        """score_trainable_cohort checks every run's split_scheme first,
+        refusing 1 mismatched run, a missing run scheme, or a 2-scheme mix
+        (naming both schemes and no ID), while scoring matching random,
+        lineage, fold-file, and external:<name> cohorts."""
+        xgb = load_adapter("xgboost")
+        prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
+        base_fold = {
+            "fold": 0, "n": 60, "tp": 28, "fp": 2, "tn": 28, "fn": 2,
+            "no_call_r": 0, "no_call_s": 0, "i_r": 0, "i_s": 0,
+            "failure_r": 0, "failure_s": 0,
+        }
+
+        def _make_tr_run(
+            dataset: str,
+            species_slug: str,
+            drug: str,
+            scheme: object,
+            *,
+            role: str = SELECTION_ROLE_INTERNAL_CV,
+            in_m: bool = False,
+            include_scheme: bool = True,
+        ) -> dict[str, object]:
+            run: dict[str, object] = {
+                "dataset": dataset,
+                "species_slug": species_slug,
+                "canonical_drug": drug,
+                "selection_role": role,
+                "support_tier": TIER_SUPPORTED_PRIMARY,
+                "in_m": in_m,
+                "folds": [base_fold],
+            }
+            if include_scheme:
+                run["split_scheme"] = scheme
+            if in_m:
+                run["folds_without_i_records"] = [dict(base_fold, n=56, tp=26, tn=26)]
+                run["m_dropped_counts"] = {"dropped_r": 2, "dropped_s": 2, "dropped_n": 4}
+            return run
+
+        # 1. Matching cohorts score cleanly across random, lineage, fold-file
+        #    schemes (study-whole and time), and external:<name>.
+        matching_cases = (
+            ("random", SELECTION_ROLE_INTERNAL_CV, prov),
+            ("lineage", SELECTION_ROLE_INTERNAL_CV, prov),
+            ("study-whole", SELECTION_ROLE_INTERNAL_CV, prov),
+            ("time", SELECTION_ROLE_INTERNAL_CV, prov),
+            ("external:synth_ext_mtb", SELECTION_ROLE_EVAL_ONLY, {"label": TIME_PROVENANCE_EXTERNAL_RETRO}),
+        )
+        for scheme, role, case_prov in matching_cases:
+            with self.subTest(matching_scheme=scheme):
+                r_a = _make_tr_run(
+                    "escherichia_coli__ciprofloxacin",
+                    "escherichia_coli",
+                    "ciprofloxacin",
+                    scheme,
+                    role=role,
+                    in_m=True,
+                )
+                r_b = _make_tr_run(
+                    "mycobacterium_tuberculosis__rifampin",
+                    "mycobacterium_tuberculosis",
+                    "rifampin",
+                    scheme,
+                    role=role,
+                    in_m=False,
+                )
+                doc = score_trainable_cohort(
+                    xgb,
+                    [r_a, r_b],
+                    split_scheme=scheme,
+                    time_provenance=case_prov,
+                    n_resamples=40,
+                )
+                self.assertEqual(doc["split_scheme"], scheme)
+                self.assertEqual(doc["time_provenance"]["split_scheme"], scheme)
+                self.assertEqual(len(doc["endpoints"]), 2)
+
+        # 2. Single mismatched run stops, naming both schemes and no ID
+        #    (kills SS2).
+        r_random = _make_tr_run(
+            "mycobacterium_tuberculosis__rifampin",
+            "mycobacterium_tuberculosis",
+            "rifampin",
+            "random",
+        )
+        known_ids = set(synthetic_genome_ids(10, seed=9871, prefix="syn_tr"))
+        with self.assertRaises(BenchError) as cm_single:
+            score_trainable_cohort(
+                xgb,
+                [r_random],
+                split_scheme="lineage",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids=known_ids,
+            )
+        msg_single = str(cm_single.exception)
+        self.assertIn("lineage", msg_single)
+        self.assertIn("random", msg_single)
+        self.assertNotIn(r_random["dataset"], msg_single)
+        for gid in known_ids:
+            self.assertNotIn(gid, msg_single)
+
+        # 3. 2-scheme mix stops in both input orders (matching run first both
+        #    positionally and alphabetically -> kills SS2, SS3).
+        r_match = _make_tr_run(
+            "escherichia_coli__ciprofloxacin",
+            "escherichia_coli",
+            "ciprofloxacin",
+            "lineage",
+            in_m=True,
+        )
+        r_mismatch = _make_tr_run(
+            "mycobacterium_tuberculosis__rifampin",
+            "mycobacterium_tuberculosis",
+            "rifampin",
+            "random",
+            in_m=False,
+        )
+        self.assertLess(str(r_match["dataset"]), str(r_mismatch["dataset"]))
+        for order_name, pair in (
+            ("match_first", [r_match, r_mismatch]),
+            ("mismatch_first", [r_mismatch, r_match]),
+        ):
+            with self.subTest(order=order_name):
+                with self.assertRaises(BenchError) as cm_mix:
+                    score_trainable_cohort(
+                        xgb,
+                        pair,
+                        split_scheme="lineage",
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids=known_ids,
+                    )
+                msg_mix = str(cm_mix.exception)
+                self.assertIn("lineage", msg_mix)
+                self.assertIn("random", msg_mix)
+                self.assertNotIn(str(r_match["dataset"]), msg_mix)
+                self.assertNotIn(str(r_mismatch["dataset"]), msg_mix)
+                for gid in known_ids:
+                    self.assertNotIn(gid, msg_mix)
+
+        # 4. Missing, None, blank, or non-string run split_scheme stops alone
+        #    and as the second run in a cohort (kills SS2, SS3, SS4).
+        r_absent = _make_tr_run(
+            "mycobacterium_tuberculosis__rifampin",
+            "mycobacterium_tuberculosis",
+            "rifampin",
+            None,
+            include_scheme=False,
+        )
+        r_none = _make_tr_run(
+            "mycobacterium_tuberculosis__rifampin",
+            "mycobacterium_tuberculosis",
+            "rifampin",
+            None,
+            include_scheme=True,
+        )
+        for case_name, bad_runs in (
+            ("absent_single", [r_absent]),
+            ("absent_second", [r_match, r_absent]),
+            ("none_single", [r_none]),
+            ("none_second", [r_match, r_none]),
+        ):
+            with self.subTest(missing_case=case_name):
+                with self.assertRaises(BenchError) as cm_miss:
+                    score_trainable_cohort(
+                        xgb,
+                        bad_runs,
+                        split_scheme="lineage",
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids=known_ids,
+                    )
+                msg_miss = str(cm_miss.exception)
+                self.assertIn("lineage", msg_miss)
+                self.assertIn("missing", msg_miss)
+                self.assertNotIn(str(r_match["dataset"]), msg_miss)
+                self.assertNotIn(str(r_absent["dataset"]), msg_miss)
+                for gid in known_ids:
+                    self.assertNotIn(gid, msg_miss)
+
+        for bad_val in ("", "   ", 123):
+            r_bad_val = _make_tr_run(
+                "mycobacterium_tuberculosis__rifampin",
+                "mycobacterium_tuberculosis",
+                "rifampin",
+                bad_val,
+            )
+            with self.subTest(bad_run_scheme=bad_val):
+                with self.assertRaisesRegex(BenchError, "split_scheme mismatch"):
+                    score_trainable_cohort(
+                        xgb, [r_bad_val], split_scheme="lineage", time_provenance=prov, n_resamples=40
+                    )
+
+        for bad_req in (None, "", "   ", " lineage "):
+            r_same = _make_tr_run(
+                "mycobacterium_tuberculosis__rifampin",
+                "mycobacterium_tuberculosis",
+                "rifampin",
+                bad_req,
+            )
+            with self.subTest(bad_req=bad_req):
+                with self.assertRaisesRegex(BenchError, "split_scheme must be a non-empty string"):
+                    score_trainable_cohort(
+                        xgb, [r_same], split_scheme=bad_req, time_provenance=prov, n_resamples=40  # type: ignore[arg-type]
+                    )
+
+        # 5. Split-scheme check runs FIRST, before duplicate dataset, mixed
+        #    selection_role, time_provenance, and in_m checks.
+        r_conflict_mismatch = _make_tr_run(
+            str(r_match["dataset"]),
+            "escherichia_coli",
+            "ciprofloxacin",
+            "random",
+            role=SELECTION_ROLE_EVAL_ONLY,
+            in_m=False,
+        )
+        r_conflict_missing = _make_tr_run(
+            str(r_match["dataset"]),
+            "escherichia_coli",
+            "ciprofloxacin",
+            None,
+            role=SELECTION_ROLE_EVAL_ONLY,
+            in_m=False,
+            include_scheme=False,
+        )
+        bad_provs = (
+            {"label": "prospective"},
+            {"label": TIME_PROVENANCE_RETRO_SAME_DB, "is_bvbrc_insertion_time_split": True},
+            {
+                "label": TIME_PROVENANCE_PINS_BEFORE_CUTOFF,
+                "fold_cutoff_date": "2023-01-01",
+                "training_labels_max_date": "2022-12-31",
+                "software_release_date": "2022-01-01",
+            },
+        )
+        for bad_run_kind, bad_r, expected_tok in (
+            ("mismatch", r_conflict_mismatch, "random"),
+            ("missing", r_conflict_missing, "missing"),
+        ):
+            for bad_prov in bad_provs:
+                with self.subTest(first_check=bad_run_kind, prov=bad_prov["label"]):
+                    with self.assertRaisesRegex(
+                        BenchError, "trainable run split_scheme mismatch"
+                    ) as cm_first:
+                        score_trainable_cohort(
+                            xgb,
+                            [r_match, bad_r],
+                            split_scheme="lineage",
+                            time_provenance=bad_prov,
+                            n_resamples=40,
+                        )
+                    self.assertIn("lineage", str(cm_first.exception))
+                    self.assertIn(expected_tok, str(cm_first.exception))
+                    self.assertNotIn(str(r_match["dataset"]), str(cm_first.exception))
 
 
 if __name__ == "__main__":
