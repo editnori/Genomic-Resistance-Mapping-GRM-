@@ -98,6 +98,7 @@ from scripts.bench.score import (
     MCNEMAR_MAX_DISCORDANT,
     MIN_SPECIES_UNWARNED,
     MIN_VALID_RESAMPLES,
+    _compile_extra_id_pattern,
     _interval_from_valid,
     _percentile_95_indices,
     _full_denominator_coverage,
@@ -1119,12 +1120,15 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             both_ids["genotype_to_drug_rule"] += f" {species_ids['underscored']} {sp_id}"
             redacted_format = "result format redacted != 'grm-bench-result-v1'"
             result_file = Path(tmp) / "result.json"
-            for label, given_doc, text in (
+            species_id_rows = (
                 ("format holds an ID of file 2", dict(doc, format=f"synth-format-{sp_id}"), redacted_format),
                 ("format holds an ID of file 1", dict(doc, format=f"synth-format-{species_ids['underscored']}"),
                  redacted_format),
                 ("format respells an ID of file 2", dict(doc, format=f"synth-format-{sp_tab_value}"),
                  redacted_format),
+            )
+            for label, given_doc, text in (
+                *species_id_rows,
                 ("format holds a caller's ID", dict(doc, format=f"synth-format-{caller_id}"), redacted_format),
                 ("clean format", dict(doc, format="synth-format-v0"),
                  "result format 'synth-format-v0' != 'grm-bench-result-v1'"),
@@ -1148,9 +1152,21 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                         opened_paths = [c.args[0] for c in opened.call_args_list]
                         self.assertEqual([opened_paths.count(str(f)) for f in files], [1, 1])
 
+            # The format stop keeps out a species file's ID when the caller lists no IDs of its own, too.
+            for label, given_doc, text in species_id_rows:
+                result_file.write_bytes(canonical_json_bytes(given_doc))
+                for place, given in (("result dict", given_doc), ("written file", result_file)):
+                    with self.subTest(species_file=label, place=place, caller_ids="none"):
+                        with self.assertRaises(BenchError) as stop:
+                            check_zero_id_hygiene(given, species_json_paths=files)
+                        self.assertEqual(str(stop.exception), text)
+                        for sid in hidden_ids:
+                            self.assertNotIn(sid, _stop_text(stop.exception))
+
             # A species file that cannot be read stops with the scorer's own stop on both paths, the format stop's and
             # the scan's: the file's place, the error's type and its reason. Neither the stop nor its traceback
-            # shows any part of the file's path, and no file after the broken one is opened.
+            # shows any part of the file's path, and no file after the broken one is opened. The stop chains no read
+            # error: its cause and its context are both empty.
             missing_file = Path(tmp) / "species-missing.json"
             empty_file = Path(tmp) / "species-empty.json"
             empty_file.write_text("", encoding="utf-8")
@@ -1158,6 +1174,14 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             list_id_file.write_text(json.dumps({"genomes": [{"id": [sp_id]}]}), encoding="utf-8")
             no_id_file = Path(tmp) / "species-no-id.json"
             no_id_file.write_text(json.dumps({"genomes": [{"name": "synth-genome"}]}), encoding="utf-8")
+            folder_file = Path(tmp) / "species-folder.json"
+            folder_file.mkdir()
+            plain_file = Path(tmp) / "species-plain.json"
+            plain_file.write_text(json.dumps({"genomes": [{"id": sp_id}]}), encoding="utf-8")
+            through_file = plain_file / "species-through.json"
+            deep_file = Path(tmp) / "species-deep.json"
+            deep_file.write_text('{"genomes": [{"id": "%s"}], "rows": %s}' % (sp_id, "[" * 20_000 + "]" * 20_000),
+                                 encoding="utf-8")
             for label, broken, read_files, opens, text in (
                 ("missing file", missing_file, [species_file, missing_file], [1, 1],
                  "species file 2 of 2 cannot be read: FileNotFoundError: No such file or directory"),
@@ -1167,6 +1191,13 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                  "species file 2 of 2 cannot be read: TypeError: unhashable type: 'list'"),
                 ("a genome with no ID", no_id_file, [no_id_file], [1],
                  "species file 1 of 1 cannot be read: KeyError: 'id'"),
+                ("a directory where the file belongs", folder_file, [folder_file, second_file], [1, 0],
+                 "species file 1 of 2 cannot be read: IsADirectoryError: Is a directory"),
+                ("a path through a file", through_file, [species_file, through_file], [1, 1],
+                 "species file 2 of 2 cannot be read: NotADirectoryError: Not a directory"),
+                ("nesting 20,000 deep", deep_file, [species_file, deep_file], [1, 1],
+                 "species file 2 of 2 cannot be read: RecursionError: maximum recursion depth exceeded while decoding"
+                 " a JSON array from a unicode string"),
             ):
                 for path_name, given_doc in (("format stop", dict(doc, format="synth-format-v0")), ("scan", doc)):
                     result_file.write_bytes(canonical_json_bytes(given_doc))
@@ -1177,7 +1208,9 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                                 check_zero_id_hygiene(given, known_genome_ids={caller_id},
                                                       species_json_paths=read_files)
                             self.assertEqual(str(stop.exception), text)
-                            for hidden in (broken.name, Path(tmp).name, sp_id, caller_id):
+                            self.assertIsNone(stop.exception.__cause__)
+                            self.assertIsNone(stop.exception.__context__)
+                            for hidden in (broken.name, broken.parent.name, Path(tmp).name, sp_id, caller_id):
                                 self.assertNotIn(hidden, _stop_text(stop.exception))
                             opened_paths = [c.args[0] for c in opened.call_args_list]
                             self.assertEqual([opened_paths.count(str(f)) for f in read_files], opens)
@@ -1199,6 +1232,16 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         # Kills N35: endings split from right (rsplit), not left (split)
         self.assertIn(dot_id, list(_strip_file_endings(f"{dot_id}.json")))
         self.assertEqual(len(find_known_id_spans(f" _{dot_id}_.json ", {f"_{dot_id}_"})), 1)
+        # The pattern for IDs the literal-token reading cannot take lists them longest first and then by text, so 2
+        # equal lists of IDs in 2 orders give 1 pattern text, which Python's pattern cache compiles once. An ID that
+        # starts a longer ID still gives way to it.
+        pattern_ids = synthetic_genome_ids(3, seed=919, prefix="syn:pt")
+        longer_id = f"{pattern_ids[0]}/v2"
+        with self.subTest(pattern="1 list of IDs in 2 orders"):
+            given_ids = [*pattern_ids, longer_id]
+            self.assertEqual(_compile_extra_id_pattern(given_ids).pattern,
+                             _compile_extra_id_pattern(given_ids[::-1]).pattern)
+            self.assertEqual(find_known_id_spans(f"saw {longer_id} here", set(given_ids)), [(4, 4 + len(longer_id))])
 
         # 2. Runtime-assembled 25-bp nucleotide run
         leaked_seq = copy.deepcopy(doc)
