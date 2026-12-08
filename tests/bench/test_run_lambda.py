@@ -8466,7 +8466,7 @@ class LambdaRunnerTests(unittest.TestCase):
                     (str(unreadable_dir), f"secret_unreadable_dir_{target_gid}", "item.bin", target_gid),
                 )
 
-            # Helpers for rows 6 to 18: `runs` expects DONE and the given executor calls;
+            # Helpers for rows 6 to 21: `runs` expects DONE and the given executor calls;
             # `stops` expects the given text, no DONE and 0 executor calls.
             link_calls: list[str] = []
 
@@ -8811,6 +8811,21 @@ class LambdaRunnerTests(unittest.TestCase):
             runs(tdir / "out_long", long_units, 1)
             change_one_byte(long_link.joinpath("long_payload", *long_names, "leaf.bin"))
             stops(tdir / "out_long", long_units, expected_manifest_stop)
+            # The same tree given by the relative path "long_payload" from the directory that
+            # holds it: the deepest file's relative path stays under 4,096 bytes while its
+            # absolute path passes 4,095, so the payload runs, and a 1-byte change stops the
+            # next run (kills N16).
+            os.chdir(long_link)
+            try:
+                rel_leaf = os.path.join("long_payload", *long_names, "leaf.bin")
+                self.assertLess(len(os.fsencode(rel_leaf)), 4096)
+                self.assertGreater(len(os.fsencode(os.path.join(os.getcwd(), rel_leaf))), 4095)
+                rel_units = [WorkUnit("u_long_rel", {"input_dir": Path("long_payload")})]
+                runs(tdir / "out_long_rel", rel_units, 1)
+                change_one_byte(Path(rel_leaf))
+                stops(tdir / "out_long_rel", rel_units, expected_manifest_stop)
+            finally:
+                os.chdir(here)
 
             # 17. A payload directory that holds 1 link whose own chain is 41 links to a file:
             #     a 1-byte change in the file stops the next run.
@@ -8838,6 +8853,64 @@ class LambdaRunnerTests(unittest.TestCase):
                 runs(tdir / f"out_own_chain_{kind}", own_units, 1)
                 change_one_byte(behind)
                 stops(tdir / f"out_own_chain_{kind}", own_units, expected_manifest_stop)
+
+            # 19. A payload directory that holds a link to row 16's deepest file, whose real path
+            #     passes 4,095 bytes. The link's text goes through row 16's short link and stays
+            #     under 4,096 bytes, so the link opens: the walk reads the file through the link,
+            #     the payload runs, and a 1-byte change in the file stops the next run (kills L12).
+            far_dir = tdir / "far_file_dir"
+            far_dir.mkdir()
+            (far_dir / "own.bin").write_bytes(b"far-file-own-v01\n")
+            far_text = str(long_link.joinpath("long_payload", *long_names, "leaf.bin"))
+            self.assertLess(len(os.fsencode(far_text)), 4096)
+            os.symlink(far_text, far_dir / "far.lnk")
+            far_units = [WorkUnit("u_far_file", {"input_dir": far_dir})]
+            runs(tdir / "out_far_file", far_units, 1)
+            change_one_byte(Path(far_text))
+            stops(tdir / "out_far_file", far_units, expected_manifest_stop)
+
+            # 20. A payload directory that holds 1 link whose own chain is 1,000 links: the walk
+            #     stops with its own text and empty __context__/__cause__, and the payload stops
+            #     with the ruled text and no part of the path. Python resolves 1 link per nested
+            #     call, so the chain passes the recursion limit (kills L13).
+            deep_dir = tdir / f"secret_deep_chain_{target_gid}"
+            deep_dir.mkdir()
+            (deep_dir / "own.bin").write_bytes(b"deep-chain-own-v01\n")
+            deep_links = tdir / "deep_chain_links"
+            deep_links.mkdir()
+            (deep_links / "end.bin").write_bytes(b"deep-chain-end-v01\n")
+            pointee = "end.bin"
+            for k in range(999):
+                os.symlink(pointee, deep_links / f"link_{k:03d}")
+                pointee = f"link_{k:03d}"
+            os.symlink(deep_links / pointee, deep_dir / "deep.lnk")
+            with self.assertRaises(BenchError) as cm_deep:
+                hash_path_deterministic(deep_dir)
+            self.assertEqual(str(cm_deep.exception), "refused: a link chain is too long")
+            self.assertIsNone(cm_deep.exception.__cause__)
+            self.assertIsNone(cm_deep.exception.__context__)
+            check_bad_path(
+                "deep_link_chain",
+                deep_dir,
+                (str(deep_dir), f"secret_deep_chain_{target_gid}", "deep.lnk", target_gid),
+            )
+
+            # 21. A directory given by a relative path, whose plain subdirectory holds a link to
+            #     itself: the walk keeps a plain directory's real path on its branch, so the loop
+            #     stop comes at the link, before the subdirectory's second listing (kills N05).
+            plain_loop = tdir / "plain_loop_root"
+            (plain_loop / "plain_sub").mkdir(parents=True)
+            os.symlink(plain_loop / "plain_sub", plain_loop / "plain_sub" / "self_link", target_is_directory=True)
+            listings.clear()
+            os.chdir(tdir)
+            try:
+                with mock.patch("scripts.bench.run_lambda.os.scandir", bounded_scandir):
+                    with self.assertRaises(BenchError) as cm_plain_loop:
+                        hash_path_deterministic(Path("plain_loop_root"))
+            finally:
+                os.chdir(here)
+            self.assertEqual(str(cm_plain_loop.exception), "refused: a directory link loops back into its own tree")
+            self.assertEqual(len(listings), 2)
 
 
 if __name__ == "__main__":

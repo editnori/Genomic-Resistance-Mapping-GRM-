@@ -184,7 +184,8 @@ def hash_path_deterministic(path: Path | str) -> str:
     The walk follows links to files and to directories and skips broken links and
     entries that are neither. It raises the listing error of a directory it cannot
     list, and stops when a directory link leads back to a directory on its own
-    branch. Relative names are encoded with `os.fsencode`.
+    branch. A link chain too long to resolve stops with a refusal. Relative names
+    are encoded with `os.fsencode`.
     """
     p = Path(path)
     require(p.exists(), f"path to hash does not exist: {p}")
@@ -198,9 +199,16 @@ def hash_path_deterministic(path: Path | str) -> str:
         with os.scandir(directory) as entries:
             for entry in entries:
                 child = Path(entry.path)
-                target = Path(os.path.realpath(child)) if entry.is_symlink() else child
+                target = child
+                if entry.is_symlink() and not child.is_file():
+                    deep: RecursionError | None = None
+                    try:
+                        target = Path(os.path.realpath(child))
+                    except RecursionError as exc:
+                        deep = exc
+                    require(deep is None, "refused: a link chain is too long")
                 if target.is_dir():
-                    real = os.path.realpath(child)
+                    real = str(target) if entry.is_symlink() else os.path.realpath(child)
                     require(real not in branch, "refused: a directory link loops back into its own tree")
                     pending.append((target, parts + (entry.name,), branch + (real,)))
                 elif target.is_file():
