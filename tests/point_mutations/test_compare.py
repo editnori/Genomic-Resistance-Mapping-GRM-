@@ -1323,7 +1323,7 @@ class CompareEndToEndTests(unittest.TestCase):
                 fx = build_synthetic_dataset(td_path / "write_lease")
                 mpath = fx["export_dir"] / "matrix.bin"
                 # A child holds a write lease on matrix.bin through both opens, so each O_NONBLOCK open fails at once
-                # with EAGAIN, errno 11. The kernel signals the child at each open, and the child ignores the signal.
+                # with EAGAIN, errno 11. The kernel signals the child at the first open, and the child ignores the signal.
                 holder_code = (
                     "import fcntl, os, signal, sys\n"
                     "signal.signal(signal.SIGIO, signal.SIG_IGN)\n"
