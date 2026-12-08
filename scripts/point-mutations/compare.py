@@ -368,9 +368,9 @@ class ExportDataset:
         open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
         try:
             fd = os.open(mpath, open_flags)
-        except OSError as exc:
+        except FileNotFoundError as exc:
             raise Refuse(f"missing matrix.bin in {self.path}") from exc
-        except ValueError as exc:
+        except (OSError, ValueError) as exc:
             raise Refuse(f"cannot read matrix.bin in {self.path}: {type(exc).__name__}") from exc
 
         try:
