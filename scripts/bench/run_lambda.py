@@ -70,6 +70,7 @@ from scripts.bench.protocol import (
     validate_time_provenance,
 )
 from scripts.bench.score import (
+    _json_strings,
     check_zero_id_hygiene,
     find_known_id_spans,
     scan_text_zero_id,
@@ -95,11 +96,41 @@ def _cpu_seconds() -> float:
     return float(t.user + t.system)
 
 
+# A backslash, a quote of either kind, or a character outside printable ASCII: the characters `repr` or JSON escapes.
+_ESCAPED_ID_CHARACTER = re.compile(r"\\|[\"']|[^ -~]")
+
+
+def _known_id_spellings(known_genome_ids: set[str]) -> set[str]:
+    """Each known genome ID, and for an ID that holds a character `repr` or JSON escapes, 4 more spellings.
+
+    They are its `repr` spelling alone and inside a value that also holds `"`, where `repr` writes a `'` as `\\'`, and
+    its JSON spellings with and without ASCII escapes. Every other ID is spelled the same in all 4, so it gets none.
+    """
+    spellings: set[str] = set()
+    for gid in known_genome_ids:
+        if isinstance(gid, str) and gid:
+            spellings.add(gid)
+            if _ESCAPED_ID_CHARACTER.search(gid):
+                spellings.update(
+                    (
+                        repr(gid)[1:-1],
+                        repr('"' + gid)[2:-1],
+                        json.dumps(gid)[1:-1],
+                        json.dumps(gid, ensure_ascii=False)[1:-1],
+                    )
+                )
+    return spellings
+
+
 def scrub_genome_ids(text: str, known_genome_ids: set[str] | None = None) -> str:
-    """Scrub known genome IDs across all tested token shapes and delimited contexts from failure logs/sentinels."""
+    """Scrub known genome IDs across all tested token shapes and delimited contexts from failure logs/sentinels.
+
+    An error that prints an ID through `repr` or JSON respells a backslash, a quote, a control character or a
+    non-ASCII character, so each such ID's `repr` spellings and JSON spellings are scrubbed as well as the ID itself.
+    """
     if not known_genome_ids:
         return text
-    spans = find_known_id_spans(text, known_genome_ids)
+    spans = find_known_id_spans(text, _known_id_spellings(known_genome_ids))
     if not spans:
         return text
     parts: list[str] = []
@@ -110,6 +141,56 @@ def scrub_genome_ids(text: str, known_genome_ids: set[str] | None = None) -> str
         pos = end
     parts.append(text[pos:])
     return "".join(parts)
+
+
+def _decoded_json_parts(text: str) -> tuple[list[str], int] | None:
+    """The parts of `text` and its count of repeated keys, or None when it does not parse as JSON or nests too deep.
+
+    The parts are each decoded key and string value, then each number as the text writes it. JSON escaping respells
+    an ID that holds a quote, a backslash, a control character or a non-ASCII character, and a number holds an ID of
+    digits with no quotes around it, so the hygiene scan reads the parts as well as the raw text. `json.loads` keeps
+    only a repeated key's last value, so the count covers every object at any depth and the hygiene scan stops on it.
+    """
+    numbers: list[str] = []
+    repeated_keys = 0
+
+    def keep_number(convert: Callable[[str], Any]) -> Callable[[str], Any]:
+        def keep(token: str) -> Any:
+            numbers.append(token)
+            return convert(token)
+
+        return keep
+
+    def count_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal repeated_keys
+        obj = dict(pairs)
+        repeated_keys += len(pairs) - len(obj)
+        return obj
+
+    try:
+        doc = json.loads(
+            text,
+            parse_int=keep_number(int),
+            parse_float=keep_number(float),
+            parse_constant=keep_number(float),
+            object_pairs_hook=count_repeats,
+        )
+        return _json_strings(doc) + numbers, repeated_keys
+    except (ValueError, RecursionError):
+        return None
+
+
+def _scan_text_and_json_parts(text: str, known_genome_ids: set[str] | None, label: str) -> None:
+    """Scan `text` for known genome IDs, and when it parses as JSON, scan its parts and stop on a repeated key."""
+    parts = _decoded_json_parts(text)
+    scan_text_zero_id(
+        text,
+        known_genome_ids=known_genome_ids,
+        label=label,
+        decoded_strings=None if parts is None else parts[0],
+    )
+    if parts is not None:
+        require(parts[1] == 0, f"{label} hygiene violation: {parts[1]} repeated JSON key(s)")
 
 
 def load_known_ids_file(path: Path | str) -> set[str]:
@@ -1655,10 +1736,10 @@ class LambdaRunner:
         explicit_result_set = set(verified_hashes.keys())
         manifest_hygiene_exc: Exception | None = None
         try:
-            scan_text_zero_id(
+            _scan_text_and_json_parts(
                 self.manifest_path.read_text(encoding="utf-8"),
-                known_genome_ids=self.known_genome_ids,
-                label="run-manifest.json",
+                self.known_genome_ids,
+                "run-manifest.json",
             )
         except Exception as exc:  # noqa: BLE001
             manifest_hygiene_exc = exc
@@ -1692,10 +1773,10 @@ class LambdaRunner:
                 if is_result_json:
                     check_zero_id_hygiene(rp, known_genome_ids=self.known_genome_ids)
                 else:
-                    scan_text_zero_id(
+                    _scan_text_and_json_parts(
                         rp.read_text(encoding="utf-8", errors="replace"),
-                        known_genome_ids=self.known_genome_ids,
-                        label=safe_name,
+                        self.known_genome_ids,
+                        safe_name,
                     )
             except Exception as exc:  # noqa: BLE001
                 unit_hygiene_exc = exc

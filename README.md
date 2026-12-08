@@ -47,6 +47,7 @@ The VME ≤1.5% and ME ≤3% limits are an adapted research screen. They are not
 - **Read the results.** Open [genomicresistance.com](https://genomicresistance.com), download the reports from the [`data-rev14-274-20261112` release](https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/releases/tag/data-rev14-274-20261112), or browse [docs/INDEX.md](docs/INDEX.md).
 - **Run it.** [Setup](#setup) builds the pipeline and the dashboard. [Run](#run) scores one species and serves the result on your machine.
 - **Check a number.** [Checks](#checks) recomputes each learner's counts and balanced accuracy from the saved scores, apart from the code that wrote them.
+- **Use a tool alone.** [Standalone tools](#standalone-tools) lists the tools that run on their own inputs, apart from the pipeline.
 - **Reuse the name.** `assets/` holds the name beside the mark, for light and dark pages. The mark alone is `web/public/favicon.svg`.
 
 ## Status
@@ -161,6 +162,19 @@ ulimit -n 8192
 ```
 
 `grm fetch fasta` downloads only missing assemblies. `grm report` publishes saved results without recomputing them. Each build removes the report files it did not publish, so builds take turns through a lock on `data/report`, and a `grm report` started during another build waits for it to finish.
+
+## Standalone tools
+
+These tools run from one command on their own inputs, need no release report, and each has a suite in the hosted CI checks ([docs/ci.md](docs/ci.md)). They are separate from the stages above. `grm predict` and `grm export` are not listed, because both read a release's own outputs.
+
+| Tool | What it does | Command | CI suite |
+|---|---|---|---|
+| Benchmark harness | Scores calls from published AMR tools against GRM's learners on the same isolates, splits, and rules. It has adapters for Kover, AMRFinderPlus, and TBProfiler, among others, and no tool has been run through it yet ([docs/benchmark-harness.md](docs/benchmark-harness.md)) | `python3 -s -B -m scripts.bench.run_lambda --tool xgboost --out <dir> --split-scheme lineage --time-provenance retrospective_same_db --known-ids <ids> --offline --dry-run` | `tests/bench` |
+| Point-mutation comparison | Compares ways to represent point mutations for one fixed learner on one exported dataset. The plan is a draft and has not been run ([docs/point-mutation-plan.md](docs/point-mutation-plan.md)) | `python3 -I scripts/point-mutations/compare.py run --export <dir> --scheme lineage --seed <seed> --out <file>` | `tests/point_mutations` |
+| Deduplication | Builds a reference index from genome metadata, then screens a query batch against it for exact and near duplicates ([docs/dedup-tool.md](docs/dedup-tool.md)) | `grm dedup index --metadata <genomes.jsonl> --out <index>`, then `grm dedup screen --reference <index> --query <queries.jsonl> --out <dir>` | `tests/dedup_portals` and `cargo test` |
+| Selective-calling summary | Reads the files `grm learn --exp-selective` writes and tests, species by species, whether abstaining cuts very major errors ([docs/selective-calling.md](docs/selective-calling.md)) | `python3 -I scripts/selective/summarize.py <selective_dir> --out <summary_dir>` | `tests/selective` |
+| K-mer counter | Counts canonical k-mers in FASTA or FASTQ files within a memory budget and writes a verified table ([docs/kcount-counter.md](docs/kcount-counter.md)) | `grm kcount count --input <reads.fa> --k <k> --out <table.ktab>` | `cargo test` (`tests/kcount_*.rs`) |
+| K-mer counter benchmark | Generates a synthetic cohort and times k-mer counting and matrix tools on it. It has no page of its own | `python3 -I scripts/kmer-bench/cli.py generate --out <cohort>`, then `python3 -I scripts/kmer-bench/cli.py run --cohort-dir <cohort> --out-dir <out> --dry-run` | `tests/kmer_bench` |
 
 ## Evaluation
 
