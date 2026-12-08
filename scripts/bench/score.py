@@ -1204,6 +1204,35 @@ def _summarize_tier(
     }
 
 
+def _full_denominator_coverage(ep_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Count datasets per support tier and genome-drug rows per call kind over every endpoint row,
+    with the primary call rate over primary rows alone."""
+    tier_counts = Counter(r["support_tier"] for r in ep_rows)
+    unsup_reasons = Counter(r["unsupported_reason"] for r in ep_rows if r["support_tier"] == TIER_UNSUPPORTED)
+    tot_rows = sum(r["counts"]["total_n"] for r in ep_rows)
+    called_rows = sum(r["counts"]["called_n"] for r in ep_rows)
+    primary_rows = [r for r in ep_rows if r["support_tier"] == TIER_SUPPORTED_PRIMARY]
+    prim_tot = sum(r["counts"]["total_n"] for r in primary_rows)
+    prim_called = sum(r["counts"]["called_n"] for r in primary_rows)
+    return {
+        "total_datasets": len(ep_rows),
+        "supported_primary_datasets": tier_counts[TIER_SUPPORTED_PRIMARY],
+        "eligible_primary_datasets": sum(1 for r in primary_rows if r["eligible_common_support"]),
+        "supported_ungraded_datasets": tier_counts[TIER_SUPPORTED_UNGRADED],
+        "proxy_class_datasets": tier_counts[TIER_PROXY_CLASS],
+        "unsupported_datasets": tier_counts[TIER_UNSUPPORTED],
+        "unsupported_reasons": dict(sorted(unsup_reasons.items())),
+        "total_genome_drug_rows": tot_rows,
+        "called_rows": called_rows,
+        "no_call_rows": sum(r["counts"]["no_call_r"] + r["counts"]["no_call_s"] for r in ep_rows),
+        "i_rows": sum(r["counts"]["i_r"] + r["counts"]["i_s"] for r in ep_rows),
+        "failure_rows": sum(r["counts"]["failure_r"] + r["counts"]["failure_s"] for r in ep_rows),
+        "unsupported_rows": sum(r["counts"]["unsupported_r"] + r["counts"]["unsupported_s"] for r in ep_rows),
+        "full_cohort_call_rate": _r12(called_rows / tot_rows) if tot_rows > 0 else None,
+        "supported_primary_call_rate": _r12(prim_called / prim_tot) if prim_tot > 0 else None,
+    }
+
+
 def _format_scheme_for_error(val: Any, listed_ids: set[str]) -> str:
     """Format a split_scheme for refusal text: repr only for a string with no listed ID."""
     if val is None:
@@ -1303,39 +1332,10 @@ def score_pretrained_cohort(
     ep_rows = [_score_projected_endpoint(e, min_class=min_class) for e in sorted_eps]
 
     # Full-denominator coverage across ALL tiers
-    tier_counts = Counter(r["support_tier"] for r in ep_rows)
-    unsup_reasons = Counter(r["unsupported_reason"] for r in ep_rows if r["support_tier"] == TIER_UNSUPPORTED)
-    tot_rows = sum(r["counts"]["total_n"] for r in ep_rows)
-    called_rows = sum(r["counts"]["called_n"] for r in ep_rows)
-    nc_rows = sum(r["counts"]["no_call_r"] + r["counts"]["no_call_s"] for r in ep_rows)
-    i_rows = sum(r["counts"]["i_r"] + r["counts"]["i_s"] for r in ep_rows)
-    fail_rows = sum(r["counts"]["failure_r"] + r["counts"]["failure_s"] for r in ep_rows)
-    unsup_rows = sum(r["counts"]["unsupported_r"] + r["counts"]["unsupported_s"] for r in ep_rows)
-
+    coverage = _full_denominator_coverage(ep_rows)
     primary_rows = [r for r in ep_rows if r["support_tier"] == TIER_SUPPORTED_PRIMARY]
     ungraded_rows = [r for r in ep_rows if r["support_tier"] == TIER_SUPPORTED_UNGRADED]
     proxy_rows = [r for r in ep_rows if r["support_tier"] == TIER_PROXY_CLASS]
-
-    prim_tot = sum(r["counts"]["total_n"] for r in primary_rows)
-    prim_called = sum(r["counts"]["called_n"] for r in primary_rows)
-
-    coverage = {
-        "total_datasets": len(ep_rows),
-        "supported_primary_datasets": tier_counts[TIER_SUPPORTED_PRIMARY],
-        "eligible_primary_datasets": sum(1 for r in primary_rows if r["eligible_common_support"]),
-        "supported_ungraded_datasets": tier_counts[TIER_SUPPORTED_UNGRADED],
-        "proxy_class_datasets": tier_counts[TIER_PROXY_CLASS],
-        "unsupported_datasets": tier_counts[TIER_UNSUPPORTED],
-        "unsupported_reasons": dict(sorted(unsup_reasons.items())),
-        "total_genome_drug_rows": tot_rows,
-        "called_rows": called_rows,
-        "no_call_rows": nc_rows,
-        "i_rows": i_rows,
-        "failure_rows": fail_rows,
-        "unsupported_rows": unsup_rows,
-        "full_cohort_call_rate": _r12(called_rows / tot_rows) if tot_rows > 0 else None,
-        "supported_primary_call_rate": _r12(prim_called / prim_tot) if prim_tot > 0 else None,
-    }
 
     seed_prefix = f"grm-bench-v1|{adapter.tool}|{reading}|{split_scheme}"
     cluster_unit = adapter.bootstrap_cluster_unit
@@ -1574,26 +1574,10 @@ def score_trainable_cohort(
             "m_readings": m_readings,
         })
 
-    tot_rows = sum(r["counts"]["total_n"] for r in ep_rows)
-    called_rows = sum(r["counts"]["called_n"] for r in ep_rows)
+    coverage = _full_denominator_coverage(ep_rows)
     primary_rows = [r for r in ep_rows if r["support_tier"] == TIER_SUPPORTED_PRIMARY]
-    coverage = {
-        "total_datasets": len(ep_rows),
-        "supported_primary_datasets": len(primary_rows),
-        "eligible_primary_datasets": sum(1 for r in primary_rows if r["eligible_common_support"]),
-        "supported_ungraded_datasets": 0,
-        "proxy_class_datasets": 0,
-        "unsupported_datasets": 0,
-        "unsupported_reasons": {},
-        "total_genome_drug_rows": tot_rows,
-        "called_rows": called_rows,
-        "no_call_rows": sum(r["counts"]["no_call_r"] + r["counts"]["no_call_s"] for r in ep_rows),
-        "i_rows": sum(r["counts"]["i_r"] + r["counts"]["i_s"] for r in ep_rows),
-        "failure_rows": sum(r["counts"]["failure_r"] + r["counts"]["failure_s"] for r in ep_rows),
-        "unsupported_rows": 0,
-        "full_cohort_call_rate": _r12(called_rows / tot_rows) if tot_rows > 0 else None,
-        "supported_primary_call_rate": _r12(called_rows / tot_rows) if tot_rows > 0 else None,
-    }
+    ungraded_rows = [r for r in ep_rows if r["support_tier"] == TIER_SUPPORTED_UNGRADED]
+    proxy_rows = [r for r in ep_rows if r["support_tier"] == TIER_PROXY_CLASS]
 
     seed_prefix = f"grm-bench-v1|{adapter.tool}|{adapter.primary_reading}|{split_scheme}"
     doc = {
@@ -1624,10 +1608,10 @@ def score_trainable_cohort(
             TIER_SUPPORTED_PRIMARY, primary_rows, {}, adapter.bootstrap_cluster_unit, seed_prefix, n_resamples
         ),
         "summary_ungraded": _summarize_tier(
-            TIER_SUPPORTED_UNGRADED, [], {}, adapter.bootstrap_cluster_unit, seed_prefix, n_resamples
+            TIER_SUPPORTED_UNGRADED, ungraded_rows, {}, adapter.bootstrap_cluster_unit, seed_prefix, n_resamples
         ),
         "summary_proxy_class": _summarize_tier(
-            TIER_PROXY_CLASS, [], {}, adapter.bootstrap_cluster_unit, seed_prefix, n_resamples
+            TIER_PROXY_CLASS, proxy_rows, {}, adapter.bootstrap_cluster_unit, seed_prefix, n_resamples
         ),
         "endpoints": ep_rows,
     }

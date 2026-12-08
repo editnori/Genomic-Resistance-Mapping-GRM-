@@ -5584,6 +5584,152 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         )
         self.assertEqual(doc_runtime, doc_myk_ok)
 
+    def test_full_denominator_coverage_counts_every_support_tier(self):
+        """Both cohort scorers count each support tier from their endpoint rows,
+        keep each unsupported reason, and take the primary call rate from primary
+        rows alone: 1 trainable run outside the support registry with 50 binary
+        calls, a trainable cohort of all 4 tiers, and a pretrained cohort of all 4."""
+        prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
+        xgb = load_adapter("xgboost")
+        with tempfile.TemporaryDirectory() as tmp:
+            ds_dir, meta, _ = build_synthetic_export(
+                Path(tmp), species_slug="synth_species_qv", antibiotic="tetracycline", n_samples=50, seed=4103
+            )
+            hosted = run_trainable_dataset(xgb, ds_dir, "lineage", 4103, fitter=_synthetic_linear_fitter, in_m=False)
+        known = set(meta["samples"])
+        self.assertEqual(hosted["support_tier"], TIER_UNSUPPORTED)
+        self.assertEqual(hosted["unsupported_reason"], "not_in_precommitted_support_registry")
+
+        doc_hosted = score_trainable_cohort(
+            xgb, [hosted], split_scheme="lineage", time_provenance=prov, n_resamples=40, known_genome_ids=known
+        )
+        with self.subTest(cohort="hosted"):
+            self.assertEqual(
+                doc_hosted["full_denominator_coverage"],
+                {
+                    "total_datasets": 1,
+                    "supported_primary_datasets": 0,
+                    "eligible_primary_datasets": 0,
+                    "supported_ungraded_datasets": 0,
+                    "proxy_class_datasets": 0,
+                    "unsupported_datasets": 1,
+                    "unsupported_reasons": {"not_in_precommitted_support_registry": 1},
+                    "total_genome_drug_rows": 50,
+                    "called_rows": 50,
+                    "no_call_rows": 0,
+                    "i_rows": 0,
+                    "failure_rows": 0,
+                    "unsupported_rows": 0,
+                    "full_cohort_call_rate": 1.0,
+                    "supported_primary_call_rate": None,
+                },
+            )
+
+        def _run(species_slug: str, tier: str, reason: str, **counts: int) -> dict[str, object]:
+            fold = {
+                "fold": 0, "tp": 0, "fp": 0, "tn": 0, "fn": 0, "no_call_r": 0, "no_call_s": 0,
+                "i_r": 0, "i_s": 0, "failure_r": 0, "failure_s": 0,
+            }
+            fold.update(counts)
+            fold["n"] = sum(v for k, v in fold.items() if k != "fold")
+            return {
+                "tool": "xgboost",
+                "dataset": f"{species_slug}__tetracycline",
+                "species_slug": species_slug,
+                "canonical_drug": "tetracycline",
+                "split_scheme": "lineage",
+                "selection_role": SELECTION_ROLE_INTERNAL_CV,
+                "support_tier": tier,
+                "unsupported_reason": reason,
+                "in_m": False,
+                "folds": [fold],
+            }
+
+        # Called of total rows: primary 60 of 64, ungraded 60 of 70, proxy 60 of 68,
+        # unsupported 50 of 50 (hosted run) and 50 of 60.
+        mixed = [
+            hosted,
+            _run("synth_species_qa", TIER_SUPPORTED_PRIMARY, "-", tp=28, fn=2, tn=27, fp=3, no_call_r=2, no_call_s=1, failure_r=1),
+            _run("synth_species_qb", TIER_SUPPORTED_UNGRADED, "-", tp=26, fn=4, tn=25, fp=5, no_call_r=5, no_call_s=5),
+            _run("synth_species_qc", TIER_PROXY_CLASS, "-", tp=25, fn=5, tn=26, fp=4, i_r=1, i_s=2, failure_r=3, failure_s=2),
+            _run("synth_species_qd", TIER_UNSUPPORTED, "synth_registry_reason", tp=20, fn=10, tn=15, fp=5, no_call_r=4, no_call_s=6),
+        ]
+        doc_mixed = score_trainable_cohort(
+            xgb, mixed, split_scheme="lineage", time_provenance=prov, n_resamples=40, known_genome_ids=known
+        )
+        with self.subTest(cohort="mixed"):
+            self.assertEqual(
+                doc_mixed["full_denominator_coverage"],
+                {
+                    "total_datasets": 5,
+                    "supported_primary_datasets": 1,
+                    "eligible_primary_datasets": 1,
+                    "supported_ungraded_datasets": 1,
+                    "proxy_class_datasets": 1,
+                    "unsupported_datasets": 2,
+                    "unsupported_reasons": {"not_in_precommitted_support_registry": 1, "synth_registry_reason": 1},
+                    "total_genome_drug_rows": 312,
+                    "called_rows": 280,
+                    "no_call_rows": 23,
+                    "i_rows": 3,
+                    "failure_rows": 6,
+                    "unsupported_rows": 0,
+                    "full_cohort_call_rate": _r12(280 / 312),
+                    "supported_primary_call_rate": 0.9375,
+                },
+            )
+        for key, tier in (
+            ("summary_primary", TIER_SUPPORTED_PRIMARY),
+            ("summary_ungraded", TIER_SUPPORTED_UNGRADED),
+            ("summary_proxy_class", TIER_PROXY_CLASS),
+        ):
+            with self.subTest(summary=key):
+                self.assertEqual(doc_mixed[key]["support_tier"], tier)
+                self.assertEqual((doc_mixed[key]["total_endpoints"], doc_mixed[key]["eligible_endpoints"]), (1, 1))
+
+        # Pretrained, called of total rows: primary 58 of 60, ungraded 56 of 60,
+        # proxy 56 of 60, unsupported 0 of 40 (every call "unsupported").
+        tbp = load_adapter("tbprofiler")
+        eps = [
+            _make_endpoint("synth_species_pa__tetracycline", "synth_species_pa", "tetracycline", TIER_SUPPORTED_PRIMARY,
+                           tp=27, tn=28, no_call_r=1, failure_s=1, id_seed=4111, in_m=False),
+            _make_endpoint("synth_species_pb__tetracycline", "synth_species_pb", "tetracycline", TIER_SUPPORTED_UNGRADED,
+                           tp=26, tn=26, no_call_r=2, no_call_s=2, id_seed=4112, in_m=False),
+            _make_endpoint("synth_species_pc__tetracycline", "synth_species_pc", "tetracycline", TIER_PROXY_CLASS,
+                           tp=25, tn=25, i_r=3, i_s=1, id_seed=4113, in_m=False),
+            _make_endpoint("synth_species_pd__tetracycline", "synth_species_pd", "tetracycline", TIER_UNSUPPORTED,
+                           n_r=20, n_s=20, tp=0, tn=0, id_seed=4114, in_m=False, unsupported_reason="synth_registry_reason"),
+        ]
+        doc_pre = score_pretrained_cohort(
+            tbp,
+            eps,
+            split_scheme="lineage",
+            time_provenance=prov,
+            n_resamples=40,
+            known_genome_ids={g for ep in eps for g in ep.genome_ids},
+        )
+        with self.subTest(cohort="pretrained"):
+            self.assertEqual(
+                doc_pre["full_denominator_coverage"],
+                {
+                    "total_datasets": 4,
+                    "supported_primary_datasets": 1,
+                    "eligible_primary_datasets": 1,
+                    "supported_ungraded_datasets": 1,
+                    "proxy_class_datasets": 1,
+                    "unsupported_datasets": 1,
+                    "unsupported_reasons": {"synth_registry_reason": 1},
+                    "total_genome_drug_rows": 220,
+                    "called_rows": 170,
+                    "no_call_rows": 5,
+                    "i_rows": 4,
+                    "failure_rows": 1,
+                    "unsupported_rows": 40,
+                    "full_cohort_call_rate": _r12(170 / 220),
+                    "supported_primary_call_rate": _r12(58 / 60),
+                },
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
