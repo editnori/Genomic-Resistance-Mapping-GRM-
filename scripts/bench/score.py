@@ -1693,7 +1693,7 @@ def _compile_extra_id_pattern(ids: set[str]) -> re.Pattern[str] | None:
         return None
     return re.compile(
         r"(?<![A-Za-z0-9])(?:"
-        + "|".join(re.escape(gid) for gid in sorted(extra, key=len, reverse=True))
+        + "|".join(re.escape(gid) for gid in sorted(extra, key=lambda gid: (-len(gid), gid)))
         + r")(?![A-Za-z0-9])"
     )
 
