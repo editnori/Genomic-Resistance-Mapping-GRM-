@@ -12055,37 +12055,42 @@ mod tests {
 
         // 3. Split duplicate-ID rows that each load alone (row 1 has `sketch_k31: []` and no
         //    digest, row 2 has the digest and no sketch) merge into the same shape and stop
-        //    before build_index creates out_dir.
-        let split_id = g.genome_id("nocount_split");
-        let split_meta = dir.path().join("meta_nocount_split.jsonl");
-        write_jsonl_rows(
-            &split_meta,
-            &[
-                serde_json::json!({
-                    "genome_id": split_id,
-                    "species": "Escherichia coli",
-                    "biosample_accession": g.acc("SAMN"),
-                    "sketch_k31": [],
-                }),
-                serde_json::json!({
-                    "genome_id": split_id,
-                    "fnv64_k31": fp.fnv64_k31,
-                }),
-            ],
-        );
-        assert_eq!(read_metadata_jsonl(&split_meta).unwrap().len(), 2);
-        let idx_split = dir.path().join("idx_nocount_split");
-        let err_split = build_index(&IndexConfig {
-            metadata: vec![split_meta],
-            out_dir: idx_split.clone(),
-            ..Default::default()
-        })
-        .unwrap_err();
-        assert_no_count_err(err_split, &split_id, "merged metadata");
-        assert!(!idx_split.exists());
+        //    before build_index creates out_dir, under either digest key.
+        for (key, digest) in [
+            ("fnv64_k31", fp.fnv64_k31.clone()),
+            ("sha256_k31", fp.sha256_k31.clone()),
+        ] {
+            let split_id = g.genome_id(&format!("nocount_split_{key}"));
+            let mut digest_row = serde_json::json!({ "genome_id": split_id });
+            digest_row[key] = serde_json::json!(digest);
+            let split_meta = dir.path().join(format!("meta_nocount_split_{key}.jsonl"));
+            write_jsonl_rows(
+                &split_meta,
+                &[
+                    serde_json::json!({
+                        "genome_id": split_id,
+                        "species": "Escherichia coli",
+                        "biosample_accession": g.acc("SAMN"),
+                        "sketch_k31": [],
+                    }),
+                    digest_row,
+                ],
+            );
+            assert_eq!(read_metadata_jsonl(&split_meta).unwrap().len(), 2);
+            let idx_split = dir.path().join(format!("idx_nocount_split_{key}"));
+            let err_split = build_index(&IndexConfig {
+                metadata: vec![split_meta],
+                out_dir: idx_split.clone(),
+                ..Default::default()
+            })
+            .unwrap_err();
+            assert_no_count_err(err_split, &split_id, "merged metadata");
+            assert!(!idx_split.exists());
+        }
 
         // 4. Controls that load: a digest with `n_kmers: 0` and `sketch_k31: []`, a row with
-        //    `sketch_k31: []` and no digest, and a digest with no sketch and no `n_kmers`.
+        //    `sketch_k31: []` and no digest, a digest with no sketch and no `n_kmers`, and a
+        //    digest with a full sketch and no `n_kmers`.
         let zero_ref_id = g.genome_id("nocount_zero_ref");
         let zero_meta = dir.path().join("meta_nocount_zero.jsonl");
         write_jsonl_rows(
@@ -12191,8 +12196,8 @@ mod tests {
         );
         let copy_res = screen(&ScreenConfig {
             references: vec![digest_only_idx],
-            query: copy_q,
-            query_fasta_dir: Some(q_fa_dir),
+            query: copy_q.clone(),
+            query_fasta_dir: Some(q_fa_dir.clone()),
             sketch_size: 500,
             out_dir: dir.path().join("out_nocount_copy"),
             ..Default::default()
@@ -12202,6 +12207,54 @@ mod tests {
         assert_eq!(copy_dec.len(), 1);
         assert_eq!(copy_dec[0].ref_matches.exact_kset.len(), 1);
         assert_eq!(copy_dec[0].disposition, Disposition::ExcludedExactKset);
+
+        // A reference with a digest under either key, a full sketch and no `n_kmers` builds,
+        // keeps its 500 sketch values, and excludes the FASTA copy as ExcludedExactKset.
+        for (key, digest) in [
+            ("fnv64_k31", fp.fnv64_k31.clone()),
+            ("sha256_k31", fp.sha256_k31.clone()),
+        ] {
+            let full_id = g.genome_id(&format!("nocount_full_{key}"));
+            let mut full_row = serde_json::json!({
+                "genome_id": full_id,
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "sketch_k31": fp.sketch_k31,
+            });
+            full_row[key] = serde_json::json!(digest);
+            let full_meta = dir.path().join(format!("meta_nocount_full_{key}.jsonl"));
+            write_jsonl_rows(&full_meta, &[full_row]);
+            assert_eq!(read_metadata_jsonl(&full_meta).unwrap().len(), 1);
+            let full_idx = dir.path().join(format!("idx_nocount_full_{key}"));
+            build_index(&IndexConfig {
+                metadata: vec![full_meta],
+                sketch_size: 500,
+                out_dir: full_idx.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+            let full_loaded = load_index(&full_idx).unwrap();
+            assert_eq!(full_loaded.records.len(), 1);
+            assert_eq!(full_loaded.records[0].genome_id, full_id);
+            assert!(full_loaded.records[0].n_kmers.is_none());
+            assert_eq!(
+                full_loaded.records[0].sketch_k31.as_ref().map(Vec::len),
+                Some(500)
+            );
+            let full_res = screen(&ScreenConfig {
+                references: vec![full_idx],
+                query: copy_q.clone(),
+                query_fasta_dir: Some(q_fa_dir.clone()),
+                sketch_size: 500,
+                out_dir: dir.path().join(format!("out_nocount_full_{key}")),
+                ..Default::default()
+            })
+            .unwrap();
+            let full_dec = read_decisions(&full_res.decisions_path).unwrap();
+            assert_eq!(full_dec.len(), 1);
+            assert_eq!(full_dec[0].ref_matches.exact_kset.len(), 1);
+            assert_eq!(full_dec[0].disposition, Disposition::ExcludedExactKset);
+        }
     }
 
     #[test]
@@ -12383,7 +12436,7 @@ mod tests {
         );
         assert_eq!(load_index(&bare_pre).unwrap().records.len(), 1);
 
-        // Build one valid reference index for the query cases below.
+        // Build one valid reference index, with both digests, for the query cases below.
         let valid_ref_meta = dir.path().join("valid_nocount_ref.jsonl");
         write_jsonl_rows(
             &valid_ref_meta,
@@ -12392,6 +12445,7 @@ mod tests {
                 "species": "Escherichia coli",
                 "biosample_accession": g.acc("SAMN"),
                 "fnv64_k31": fp.fnv64_k31,
+                "sha256_k31": fp.sha256_k31,
                 "n_kmers": fp.n_kmers,
                 "sketch_k31": fp.sketch_k31,
             })],
@@ -12498,49 +12552,56 @@ mod tests {
         }
 
         // 4. Split duplicate-ID query rows that each load alone (row 2 has `sketch_k31: []` and
-        //    no digest, row 3 has the digest and no sketch) stop before screen creates out_dir.
-        let split_q_id = g.genome_id("q_nocount_split");
-        let split_q = dir.path().join("q_nocount_split.jsonl");
-        write_jsonl_rows(
-            &split_q,
-            &[
-                serde_json::json!({
-                    "genome_id": g.genome_id("q_nocount_split_valid"),
-                    "species": "Escherichia coli",
-                    "biosample_accession": g.acc("SAMN"),
-                    "fnv64_k31": fp.fnv64_k31,
-                    "n_kmers": fp.n_kmers,
-                    "sketch_k31": fp.sketch_k31,
-                }),
-                serde_json::json!({
-                    "genome_id": split_q_id,
-                    "species": "Escherichia coli",
-                    "biosample_accession": g.acc("SAMN"),
-                    "sketch_k31": [],
-                }),
-                serde_json::json!({
-                    "genome_id": split_q_id,
-                    "sha256_k31": fp.sha256_k31,
-                }),
-            ],
-        );
-        assert_eq!(read_metadata_jsonl(&split_q).unwrap().len(), 3);
-        let out_split = dir.path().join("out_nocount_split");
-        let err_split = screen(&ScreenConfig {
-            references: vec![valid_idx_dir.clone()],
-            query: split_q,
-            sketch_size: 500,
-            out_dir: out_split.clone(),
-            ..Default::default()
-        })
-        .err()
-        .expect("screen must stop on split query rows that merge into no n_kmers beside []");
-        assert_no_count_err(err_split, &split_q_id, "merged query metadata");
-        assert_no_outputs(&out_split);
+        //    no digest, row 3 has the digest and no sketch) stop before screen creates out_dir,
+        //    under either digest key.
+        for (key, digest) in [
+            ("sha256_k31", fp.sha256_k31.clone()),
+            ("fnv64_k31", fp.fnv64_k31.clone()),
+        ] {
+            let split_q_id = g.genome_id(&format!("q_nocount_split_{key}"));
+            let mut digest_row = serde_json::json!({ "genome_id": split_q_id });
+            digest_row[key] = serde_json::json!(digest);
+            let split_q = dir.path().join(format!("q_nocount_split_{key}.jsonl"));
+            write_jsonl_rows(
+                &split_q,
+                &[
+                    serde_json::json!({
+                        "genome_id": g.genome_id("q_nocount_split_valid"),
+                        "species": "Escherichia coli",
+                        "biosample_accession": g.acc("SAMN"),
+                        "fnv64_k31": fp.fnv64_k31,
+                        "n_kmers": fp.n_kmers,
+                        "sketch_k31": fp.sketch_k31,
+                    }),
+                    serde_json::json!({
+                        "genome_id": split_q_id,
+                        "species": "Escherichia coli",
+                        "biosample_accession": g.acc("SAMN"),
+                        "sketch_k31": [],
+                    }),
+                    digest_row,
+                ],
+            );
+            assert_eq!(read_metadata_jsonl(&split_q).unwrap().len(), 3);
+            let out_split = dir.path().join(format!("out_nocount_split_{key}"));
+            let err_split = screen(&ScreenConfig {
+                references: vec![valid_idx_dir.clone()],
+                query: split_q,
+                sketch_size: 500,
+                out_dir: out_split.clone(),
+                ..Default::default()
+            })
+            .err()
+            .expect("screen must stop on split query rows that merge into no n_kmers beside []");
+            assert_no_count_err(err_split, &split_q_id, "merged query metadata");
+            assert_no_outputs(&out_split);
+        }
 
         // 5. Controls that screen: a 0-k-mer query with its digest links to a 0-k-mer
         //    reference as ExcludedExactKset, a query with `sketch_k31: []` and no digest
-        //    screens, and a digest-only query links to the valid reference as ExcludedExactKset.
+        //    screens, and a query with a digest under either key, a full sketch and no
+        //    `n_kmers`, and a digest-only query, each link to the valid reference as
+        //    ExcludedExactKset.
         let zero_ref_meta = dir.path().join("zero_nocount_ref.jsonl");
         write_jsonl_rows(
             &zero_ref_meta,
@@ -12609,6 +12670,36 @@ mod tests {
         assert_eq!(bare_dec.len(), 1);
         assert_eq!(bare_dec[0].genome_id, bare_q_id);
         assert!(bare_dec[0].ref_matches.exact_kset.is_empty());
+
+        for (key, digest) in [
+            ("fnv64_k31", fp.fnv64_k31.clone()),
+            ("sha256_k31", fp.sha256_k31.clone()),
+        ] {
+            let full_q_id = g.genome_id(&format!("q_nocount_full_{key}"));
+            let mut full_row = serde_json::json!({
+                "genome_id": full_q_id,
+                "species": "Escherichia coli",
+                "biosample_accession": g.acc("SAMN"),
+                "sketch_k31": fp.sketch_k31,
+            });
+            full_row[key] = serde_json::json!(digest);
+            let full_q = dir.path().join(format!("q_nocount_full_{key}.jsonl"));
+            write_jsonl_rows(&full_q, &[full_row]);
+            assert_eq!(read_metadata_jsonl(&full_q).unwrap().len(), 1);
+            let full_res = screen(&ScreenConfig {
+                references: vec![valid_idx_dir.clone()],
+                query: full_q,
+                sketch_size: 500,
+                out_dir: dir.path().join(format!("out_nocount_full_{key}")),
+                ..Default::default()
+            })
+            .unwrap();
+            let full_dec = read_decisions(&full_res.decisions_path).unwrap();
+            assert_eq!(full_dec.len(), 1);
+            assert_eq!(full_dec[0].genome_id, full_q_id);
+            assert_eq!(full_dec[0].ref_matches.exact_kset.len(), 1);
+            assert_eq!(full_dec[0].disposition, Disposition::ExcludedExactKset);
+        }
 
         let digest_only_q = dir.path().join("q_nocount_digest_only.jsonl");
         write_jsonl_rows(
