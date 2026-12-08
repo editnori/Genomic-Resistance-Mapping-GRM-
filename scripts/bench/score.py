@@ -894,7 +894,9 @@ def _score_projected_subset(
             unsupported_r += int(y)
             unsupported_s += int(not y)
         else:
-            raise BenchError(f"{_shown_dataset(dataset, listed_ids)}: invalid projected call {c!r}")
+            raise BenchError(
+                f"{_shown_dataset(dataset, listed_ids)}: invalid projected call {_shown_value(c, listed_ids)}"
+            )
 
     total_r = tp + fn + no_call_r + i_r + failure_r + unsupported_r
     total_s = tn + fp + no_call_s + i_s + failure_s + unsupported_s
@@ -1212,11 +1214,18 @@ def _summarize_tier(
 
 def _full_denominator_coverage(ep_rows: list[dict[str, Any]], listed_ids: Any = ()) -> dict[str, Any]:
     """Count datasets per support tier and genome-drug rows per call kind over every endpoint row,
-    with the primary call rate over primary rows alone. Stops when an unsupported row's reason
-    is not text, is empty, or is "-", printing `redacted` in place of a dataset name that holds a listed ID."""
+    with the primary call rate over primary rows alone. Stops with the field name when a row has no
+    support tier or unsupported reason. Stops when an unsupported row's reason is not text, or is empty
+    or "-" once white space at its ends is dropped, the registry's own rule, printing `redacted` in place
+    of a dataset name that holds a listed ID, or the field name when that row has no dataset."""
     for r in ep_rows:
+        for field in ("support_tier", "unsupported_reason"):
+            require(field in r, f"an endpoint row has no {field}")
         reason = r["unsupported_reason"]
-        if not (r["support_tier"] != TIER_UNSUPPORTED or (isinstance(reason, str) and reason not in ("", "-"))):
+        if not (
+            r["support_tier"] != TIER_UNSUPPORTED or (isinstance(reason, str) and str.strip(reason) not in ("", "-"))
+        ):
+            require("dataset" in r, "an endpoint row has no dataset")
             shown = _shown_dataset(r["dataset"], listed_ids)
             raise BenchError(f"{shown}: the unsupported reason is missing or not text")
     tier_counts = Counter(r["support_tier"] for r in ep_rows)
@@ -1259,6 +1268,35 @@ def _format_scheme_for_error(val: Any, listed_ids: set[str]) -> str:
 def _shown_dataset(dataset: Any, listed_ids: Any) -> Any:
     """A dataset name for refusal text: as given, or `redacted` when it holds a listed ID."""
     return "redacted" if holds_listed_id(dataset, listed_ids) else dataset
+
+
+def _shown_value(value: Any, listed_ids: Any) -> str:
+    """A value for refusal text: the repr of text, the type name of anything else, or `redacted` when that
+    holds a listed ID."""
+    text = str.__str__(value) if isinstance(value, str) else type(value).__name__
+    if holds_listed_id(text, listed_ids):
+        return "redacted"
+    return repr(text) if isinstance(value, str) else text
+
+
+def _shown_values(values: Any, listed_ids: Any) -> str:
+    """A set of values for refusal text as a sorted list, or `redacted` when the printed list holds a listed ID.
+    Text sorts first, by its plain text, and anything else after it, by its type name."""
+    order = sorted(
+        values,
+        key=lambda v: (0, str.__str__(v)) if isinstance(v, str) else (1, type(v).__name__),
+    )
+    shown = "[" + ", ".join(_shown_value(v, listed_ids) for v in order) + "]"
+    return "redacted" if holds_listed_id(shown, listed_ids) else shown
+
+
+def _scheme_mismatch_text(kind: str, req_display: str, bad_schemes: list[str], listed_ids: Any) -> str:
+    """The scheme-mismatch refusal text. The schemes it got print as `redacted` when the whole text holds a
+    listed ID, so an ID that runs across the `, ` between 2 schemes stays out."""
+    text = f"{kind} split_scheme mismatch: requested {req_display}, got {', '.join(bad_schemes)}"
+    if holds_listed_id(text, listed_ids):
+        return f"{kind} split_scheme mismatch: requested {req_display}, got redacted"
+    return text
 
 
 def _endpoint_tool_matches(e: Any, tool: str) -> bool:
@@ -1305,10 +1343,8 @@ def score_pretrained_cohort(
             or e.split_scheme != split_scheme
         }
     )
-    require(
-        not bad_schemes,
-        f"endpoint split_scheme mismatch: requested {req_display}, got {', '.join(bad_schemes)}",
-    )
+    if bad_schemes:
+        raise BenchError(_scheme_mismatch_text("endpoint", req_display, bad_schemes, listed_ids))
     bad_tool_count = sum(
         1
         for e in endpoints
@@ -1321,10 +1357,12 @@ def score_pretrained_cohort(
     sorted_eps = sorted(endpoints, key=lambda e: e.dataset)
     require(len({e.dataset for e in sorted_eps}) == len(sorted_eps), "duplicate dataset in endpoints")
     roles = {e.selection_role for e in sorted_eps}
-    require(len(roles) == 1, f"cannot mix selection_roles in one result: {sorted(roles)}")
+    if len(roles) != 1:
+        raise BenchError(f"cannot mix selection_roles in one result: {_shown_values(roles, listed_ids)}")
     selection_role = next(iter(roles))
     readings = {e.reading for e in sorted_eps}
-    require(len(readings) == 1, f"cannot mix readings in one result: {sorted(readings)}")
+    if len(readings) != 1:
+        raise BenchError(f"cannot mix readings in one result: {_shown_values(readings, listed_ids)}")
     reading = next(iter(readings))
 
     # Validate time provenance strictly from adapter manifest pins (never caller overrides!)
@@ -1488,24 +1526,18 @@ def score_trainable_cohort(
         isinstance(split_scheme, str) and bool(split_scheme.strip()) and split_scheme == split_scheme.strip(),
         f"split_scheme must be a non-empty string, got {req_display}",
     )
+    # Each run's scheme is read once, as stored, as the tool check below reads the tool, so a dict subclass
+    # that answers a second read differently cannot pass the check with one value and print another.
+    run_schemes = [dict.get(r, "split_scheme") if isinstance(r, dict) else None for r in dataset_runs]
     bad_schemes = sorted(
         {
-            _format_scheme_for_error(
-                None if (not isinstance(r, dict) or "split_scheme" not in r) else r["split_scheme"],
-                listed_ids,
-            )
-            for r in dataset_runs
-            if not isinstance(r, dict)
-            or "split_scheme" not in r
-            or not isinstance(r["split_scheme"], str)
-            or not r["split_scheme"].strip()
-            or r["split_scheme"] != split_scheme
+            _format_scheme_for_error(scheme, listed_ids)
+            for scheme in run_schemes
+            if not isinstance(scheme, str) or not scheme.strip() or scheme != split_scheme
         }
     )
-    require(
-        not bad_schemes,
-        f"trainable run split_scheme mismatch: requested {req_display}, got {', '.join(bad_schemes)}",
-    )
+    if bad_schemes:
+        raise BenchError(_scheme_mismatch_text("trainable run", req_display, bad_schemes, listed_ids))
     bad_tool_count = sum(
         1
         for r in dataset_runs
@@ -1519,7 +1551,8 @@ def score_trainable_cohort(
     sorted_runs = sorted(dataset_runs, key=lambda r: r["dataset"])
     require(len({r["dataset"] for r in sorted_runs}) == len(sorted_runs), "duplicate dataset in trainable runs")
     roles = {r["selection_role"] for r in sorted_runs}
-    require(len(roles) == 1, f"cannot mix selection_roles: {sorted(roles)}")
+    if len(roles) != 1:
+        raise BenchError(f"cannot mix selection_roles: {_shown_values(roles, listed_ids)}")
     selection_role = next(iter(roles))
 
     # Release dates strictly from adapter manifest pins (never caller overrides!)
@@ -1554,7 +1587,7 @@ def score_trainable_cohort(
             no_i_folds = run.get("folds_without_i_records")
             require(
                 no_i_folds is not None,
-                f"{run['dataset']}: marked M trainable run missing folds_without_i_records",
+                f"{_shown_dataset(run['dataset'], listed_ids)}: marked M trainable run missing folds_without_i_records",
             )
             second_agg = _aggregate_trainable_folds(no_i_folds, tier, unsup_reason, unavail, min_class)
             drops = run.get("m_dropped_counts") or {"dropped_r": 0, "dropped_s": 0, "dropped_n": 0}
@@ -1804,7 +1837,8 @@ def _text_known_ids(known_genome_ids: Any) -> list[str]:
 
 def _read_json_parts(raw_text: str) -> tuple[Any, list[str], int]:
     """Decode a JSON text. Returns the document, the parts the known-ID reading takes (each decoded key and string
-    value, then each number as the text writes it), and how many repeated keys its objects hold."""
+    value, then each number as the text writes it), and how many extra copies of a repeated key its objects
+    hold, so a key written 3 times counts 2."""
     numbers: list[str] = []
     repeats = 0
 
@@ -1887,7 +1921,9 @@ def check_zero_id_hygiene(
         _, parts, _ = _read_json_parts(raw_text)
 
     require(isinstance(doc, dict), "result document must be a JSON object")
-    require(doc.get("format") == RESULT_FORMAT, f"result format {doc.get('format')!r} != {RESULT_FORMAT!r}")
+    fmt = doc.get("format")
+    if fmt != RESULT_FORMAT:
+        raise BenchError(f"result format {_shown_value(fmt, known_ids)} != {RESULT_FORMAT!r}")
     extra_top = set(doc) - RESULT_TOP_KEYS
     missing_top = RESULT_TOP_KEYS - set(doc)
     require(not extra_top, f"result holds {len(extra_top)} unlisted top-level key(s)")
