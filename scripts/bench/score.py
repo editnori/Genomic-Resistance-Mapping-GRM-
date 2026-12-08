@@ -1383,6 +1383,7 @@ def score_pretrained_cohort(
 def _aggregate_trainable_folds(
     folds: list[dict[str, Any]],
     tier: str,
+    unsupported_reason: str,
     unavail: str | None,
     min_class: int,
 ) -> dict[str, Any]:
@@ -1407,11 +1408,14 @@ def _aggregate_trainable_folds(
     total_n = total_r + total_s
 
     eligible = unavail is None and tier != TIER_UNSUPPORTED and called_r >= min_class and called_s >= min_class
-    inelig_reason = (
-        f"unavailable:{unavail}"
-        if unavail is not None
-        else (f"below_min_class_{min_class}" if not eligible else None)
-    )
+    if unavail is not None:
+        inelig_reason: str | None = f"unavailable:{unavail}"
+    elif tier == TIER_UNSUPPORTED:
+        inelig_reason = f"unsupported:{unsupported_reason}"
+    elif not eligible:
+        inelig_reason = f"below_min_class_{min_class}"
+    else:
+        inelig_reason = None
     return {
         "eligible_common_support": eligible,
         "ineligible_reason": inelig_reason,
@@ -1523,8 +1527,9 @@ def score_trainable_cohort(
     for run in sorted_runs:
         folds = run.get("folds") or []
         tier = run["support_tier"]
+        unsup_reason = run.get("unsupported_reason", "-")
         unavail = run.get("unavailable_reason")
-        primary_agg = _aggregate_trainable_folds(folds, tier, unavail, min_class)
+        primary_agg = _aggregate_trainable_folds(folds, tier, unsup_reason, unavail, min_class)
         in_m = resolve_dataset_in_m(run["dataset"], run.get("in_m"))
         m_readings: dict[str, Any] = {
             "all_scored": {
@@ -1538,7 +1543,7 @@ def score_trainable_cohort(
                 no_i_folds is not None,
                 f"{run['dataset']}: marked M trainable run missing folds_without_i_records",
             )
-            second_agg = _aggregate_trainable_folds(no_i_folds, tier, unavail, min_class)
+            second_agg = _aggregate_trainable_folds(no_i_folds, tier, unsup_reason, unavail, min_class)
             drops = run.get("m_dropped_counts") or {"dropped_r": 0, "dropped_s": 0, "dropped_n": 0}
             dr = int(drops.get("dropped_r", 0))
             ds = int(drops.get("dropped_s", 0))
@@ -1556,7 +1561,7 @@ def score_trainable_cohort(
             "species_slug": run["species_slug"],
             "canonical_drug": run["canonical_drug"],
             "support_tier": tier,
-            "unsupported_reason": run.get("unsupported_reason", "-"),
+            "unsupported_reason": unsup_reason,
             "in_m": in_m,
             "eligible_common_support": primary_agg["eligible_common_support"],
             "ineligible_reason": primary_agg["ineligible_reason"],

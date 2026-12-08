@@ -5730,6 +5730,92 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 },
             )
 
+    def test_trainable_unsupported_endpoint_reads_its_support_reason(self):
+        """An unsupported trainable run reads `unsupported:<its reason>` in both readings,
+        as a pretrained one does, even with 25 or more calls in each class. An unavailable
+        run keeps `unavailable:<reason>`, and a primary run under 25 calls in a class keeps
+        `below_min_class_25`."""
+        prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
+        xgb = load_adapter("xgboost")
+        with tempfile.TemporaryDirectory() as tmp:
+            ds_dir, meta, _ = build_synthetic_export(
+                Path(tmp), species_slug="synth_species_qv", antibiotic="tetracycline", n_samples=50, seed=4103
+            )
+            hosted = run_trainable_dataset(xgb, ds_dir, "lineage", 4103, fitter=_synthetic_linear_fitter, in_m=False)
+        known = set(meta["samples"])
+        self.assertEqual(hosted["support_tier"], TIER_UNSUPPORTED)
+
+        def _fold(**counts: int) -> dict[str, int]:
+            fold = {
+                "fold": 0, "tp": 0, "fp": 0, "tn": 0, "fn": 0, "no_call_r": 0, "no_call_s": 0,
+                "i_r": 0, "i_s": 0, "failure_r": 0, "failure_s": 0,
+            }
+            fold.update(counts)
+            fold["n"] = sum(v for k, v in fold.items() if k != "fold")
+            return fold
+
+        def _run(species_slug: str, tier: str, reason: str, folds: list[dict[str, int]]) -> dict[str, object]:
+            return {
+                "tool": "xgboost",
+                "dataset": f"{species_slug}__tetracycline",
+                "species_slug": species_slug,
+                "canonical_drug": "tetracycline",
+                "split_scheme": "lineage",
+                "selection_role": SELECTION_ROLE_INTERNAL_CV,
+                "support_tier": tier,
+                "unsupported_reason": reason,
+                "in_m": False,
+                "folds": folds,
+            }
+
+        # 30 resistant and 30 susceptible calls; 29 and 29 once 1 I record of each class drops.
+        steady = _run("synth_species_qd", TIER_UNSUPPORTED, "synth_registry_reason", [_fold(tp=28, fn=2, tn=27, fp=3)])
+        marked = {
+            **steady,
+            "in_m": True,
+            "folds_without_i_records": [_fold(tp=27, fn=2, tn=26, fp=3)],
+            "m_dropped_counts": {"dropped_r": 1, "dropped_s": 1, "dropped_n": 2},
+        }
+        # An unsupported run whose drawn split the export marks unavailable: no folds in either reading.
+        unavailable = {
+            **_run("synth_species_qe", TIER_UNSUPPORTED, "not_in_precommitted_support_registry", []),
+            "unavailable_reason": "synth_unavailable_reason",
+            "in_m": True,
+            "folds_without_i_records": [],
+            "m_dropped_counts": {"dropped_r": 0, "dropped_s": 0, "dropped_n": 0},
+        }
+        # 24 resistant and 30 susceptible calls.
+        thin = _run("synth_species_qf", TIER_SUPPORTED_PRIMARY, "-", [_fold(tp=20, fn=4, tn=28, fp=2)])
+
+        def _endpoints(runs: list[dict[str, object]]) -> dict[str, dict[str, object]]:
+            doc = score_trainable_cohort(
+                xgb, runs, split_scheme="lineage", time_provenance=prov, n_resamples=40, known_genome_ids=known
+            )
+            return {ep["species_slug"]: ep for ep in doc["endpoints"]}
+
+        mixed = _endpoints([steady, unavailable, thin])
+        marked_ep = _endpoints([marked])["synth_species_qd"]
+        cases = (
+            ("hosted", _endpoints([hosted])["synth_species_qv"], "unsupported:not_in_precommitted_support_registry"),
+            ("steady", mixed["synth_species_qd"], "unsupported:synth_registry_reason"),
+            ("marked", marked_ep, "unsupported:synth_registry_reason"),
+            ("unavailable", mixed["synth_species_qe"], "unavailable:synth_unavailable_reason"),
+            ("thin", mixed["synth_species_qf"], "below_min_class_25"),
+        )
+        for name, ep, label in cases:
+            with self.subTest(run=name):
+                self.assertIs(ep["eligible_common_support"], False)
+                self.assertEqual(ep["ineligible_reason"], label)
+                readings = ["all_scored", "without_i_records"] if name in ("marked", "unavailable") else ["all_scored"]
+                self.assertEqual(sorted(ep["m_readings"]), readings)
+                for reading in readings:
+                    self.assertIs(ep["m_readings"][reading]["eligible_common_support"], False)
+                    self.assertEqual(ep["m_readings"][reading]["ineligible_reason"], label)
+        steady_counts = mixed["synth_species_qd"]["counts"]
+        self.assertEqual((steady_counts["called_r"], steady_counts["called_s"]), (30, 30))
+        marked_second = marked_ep["m_readings"]["without_i_records"]["counts"]
+        self.assertEqual((marked_second["called_r"], marked_second["called_s"]), (29, 29))
+
 
 if __name__ == "__main__":
     unittest.main()
