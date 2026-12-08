@@ -5961,9 +5961,12 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
     def test_unsupported_run_with_no_text_reason_stops_both_scorers(self):
         """Both cohort scorers stop with a BenchError naming the dataset, never the reason, when an
         unsupported run's reason is a list, None, the number 7, bytes, a tuple, a dict, the float 7.5,
-        True, empty or "-", or a trainable run has no reason key. Each bad reason sits in the middle,
-        between a primary run with "-" and an unsupported run with text. The reason "-" also sits
-        first, last and alone. Both scorers sort runs by dataset, so qa is first and qc is last."""
+        True, a frozenset, a set, a bytearray, the complex number 7j, empty or "-", or a trainable run
+        has no reason key. Each bad reason sits in the middle, between a primary run with "-" and an
+        unsupported run with text. The reason "-" also sits first, last and alone; on the first and
+        last runs at once, where the stop names the first; and in the middle after a primary run
+        holding None, which the stop does not check. Both scorers sort runs by dataset, so qa is
+        first and qc is last."""
         prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
         xgb, tbp = load_adapter("xgboost"), load_adapter("tbprofiler")
         bad = object()
@@ -5997,6 +6000,22 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 "synth_species_qa__tetracycline: the unsupported reason is missing or not text",
                 (("synth_species_qa", TIER_UNSUPPORTED, bad, 4221),),
             ),
+            "first and last": (
+                "synth_species_qa__tetracycline: the unsupported reason is missing or not text",
+                (
+                    ("synth_species_qa", TIER_UNSUPPORTED, bad, 4221),
+                    ("synth_species_qb", TIER_SUPPORTED_PRIMARY, "-", 4222),
+                    ("synth_species_qc", TIER_UNSUPPORTED, bad, 4223),
+                ),
+            ),
+            "middle, primary none": (
+                "synth_species_qb__tetracycline: the unsupported reason is missing or not text",
+                (
+                    ("synth_species_qa", TIER_SUPPORTED_PRIMARY, None, 4221),
+                    ("synth_species_qb", TIER_UNSUPPORTED, bad, 4222),
+                    ("synth_species_qc", TIER_UNSUPPORTED, "synth_registry_reason", 4223),
+                ),
+            ),
         }
         cases = (
             ("middle", "list", ["synth_registry_reason"]),
@@ -6013,6 +6032,12 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             ("first", "dash", "-"),
             ("last", "dash", "-"),
             ("alone", "dash", "-"),
+            ("middle", "frozenset", frozenset({"synth_registry_reason"})),
+            ("middle", "set", {"synth_registry_reason"}),
+            ("middle", "bytearray", bytearray(b"synth_registry_reason")),
+            ("middle", "complex", 7j),
+            ("first and last", "dash", "-"),
+            ("middle, primary none", "dash", "-"),
         )
         for place, name, reason in cases:
             stop_text, layout = places[place]
