@@ -983,6 +983,38 @@ class LambdaRunnerTests(unittest.TestCase):
                 self.assertEqual(failed_text, f"step=hygiene:u1.long.txt\nerror={stop}\n")
                 self.assertNotIn(plain_id[1:], stop + failed_text)
 
+            # 14. The spellings belong to 1 set of known IDs: a run given other IDs, and a set that gains an ID, each
+            # scrub the repr of an escaped ID that only the newer set holds. Spellings built from a str subclass's own
+            # repr never reach a set of plain str IDs.
+            later_id = synthetic_genome_ids(1, seed=939, prefix="syn\\esc")[0]
+            self.assertNotIn(later_id, esc_known)
+            with self.subTest(spellings="a run given other IDs"):
+                for case, known, sid in (
+                    ("first", esc_known, respelled["backslash"]),
+                    ("other", known_ids | {later_id}, later_id),
+                ):
+
+                    def raise_spelled(unit, env, rdir, error=f"synth {sid!r}"):
+                        raise RuntimeError(error)
+
+                    stop, failed_text = run_respelled(tdir / f"spellings_{case}", raise_spelled, known=known)
+                    self.assertEqual(stop, "unit u1 failed: RuntimeError: synth '[genome_id]'")
+                    assert_no_spelling(sid, stop, failed_text)
+            with self.subTest(spellings="a set that gains an ID"):
+                grown = known_ids | {respelled["tab"]}
+                self.assertEqual(scrub_genome_ids(f"synth {respelled['tab']!r}", grown), "synth '[genome_id]'")
+                grown.add(later_id)
+                self.assertEqual(scrub_genome_ids(f"synth {later_id!r}", grown), "synth '[genome_id]'")
+            with self.subTest(spellings="a set of str subclasses"):
+
+                class _ReprStr(str):
+                    def __repr__(self) -> str:
+                        return "'zz\\qq'"
+
+                odd_text = "synth zz\\qq"
+                self.assertEqual(scrub_genome_ids(odd_text, {_ReprStr(later_id)}), "synth [genome_id]")
+                self.assertEqual(scrub_genome_ids(odd_text, {later_id}), odd_text)
+
     def test_ruling165_finding8_and_p5_folder_component_id_refused_and_exception_scrubbed(self):
         """Ruling 165 Finding 8 + kills P5 (F44):
         - a known genome ID in a directory/folder component of a result path (with a
@@ -1915,7 +1947,8 @@ class LambdaRunnerTests(unittest.TestCase):
             )
             self.assertNotIn(str(out_file), str(cm_mkdir.exception))
 
-            # Place 3: preflight (missing env_lock_path holding dot_id)
+            # Place 3: preflight (missing env_lock_path holding dot_id). The stop prints no part of the path, so it
+            # holds no placeholder.
             out_pre = tdir / "run_preflight_scrub"
             runner_pre = LambdaRunner(
                 xgb,
@@ -1933,7 +1966,58 @@ class LambdaRunnerTests(unittest.TestCase):
                 out_pre,
                 expected_step="preflight",
                 leaked=dot_id,
+                expect_placeholder=False,
             )
+
+            # An env lock that is missing, is a directory, or has a last name part of 300 bytes stops with a text
+            # that names the env lock and gives the error's type and plain reason alone, through a run and through
+            # the CLI's --env-lock.
+            ids_file = tdir / "known_ids_f7.txt"
+            ids_file.write_text("\n".join(sorted(known_ids)) + "\n", encoding="utf-8")
+            lock_dir = tdir / f"lock_dir_{dot_id}"
+            lock_dir.mkdir()
+            long_lock = f"long_{dot_id}_"
+            for lock_case, lock_path, reason in (
+                ("missing", tdir / f"missing_{dot_id}.lock", "FileNotFoundError: No such file or directory"),
+                ("directory", lock_dir, "IsADirectoryError: Is a directory"),
+                ("long_name", tdir / (long_lock + "x" * (300 - len(long_lock))), "OSError: File name too long"),
+            ):
+                lock_stop = f"refused: env lock cannot be read ({reason})"
+                for route in ("run", "cli"):
+                    with self.subTest(env_lock=lock_case, route=route):
+                        lock_out = tdir / f"env_lock_{lock_case}_{route}"
+                        if route == "run":
+                            lock_runner = LambdaRunner(
+                                xgb,
+                                lock_out,
+                                split_scheme="lineage",
+                                time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                                offline=True,
+                                env_lock_path=lock_path,
+                                known_genome_ids=known_ids,
+                            )
+                            with self.assertRaises(BenchError) as cm_lock:
+                                lock_runner.run([], lambda u, e, rd: None)
+                            self.assertEqual(str(cm_lock.exception), lock_stop)
+                        else:
+                            err_buf, out_buf = io.StringIO(), io.StringIO()
+                            with contextlib.redirect_stderr(err_buf), contextlib.redirect_stdout(out_buf):
+                                rc = lambda_main([
+                                    "--tool", "xgboost",
+                                    "--out", str(lock_out),
+                                    "--split-scheme", "lineage",
+                                    "--time-provenance", TIME_PROVENANCE_RETRO_SAME_DB,
+                                    "--known-ids", str(ids_file),
+                                    "--offline",
+                                    "--env-lock", str(lock_path),
+                                    "--dry-run",
+                                ])
+                            self.assertEqual(rc, 1)
+                            self.assertEqual(err_buf.getvalue(), f"run_lambda.py: {lock_stop}\n")
+                            self.assertEqual(out_buf.getvalue(), "")
+                        failed_text = (lock_out / "FAILED").read_text(encoding="utf-8")
+                        self.assertEqual(failed_text, f"step=preflight\nerror={lock_stop}\n")
+                        self.assertFalse((lock_out / "DONE").exists())
 
             # Place 4: manifest_resume_check (both manifest mismatch and unreadable manifest in dot_id dir)
             out_mcheck = tdir / f"run_mcheck_{dot_id}"
@@ -6129,7 +6213,7 @@ class LambdaRunnerTests(unittest.TestCase):
                     missing_lock,
                     lambda od: contextlib.nullcontext(),
                     lambda od, fn, h: _patch_write_failed(fn, h),
-                    "[genome_id]",
+                    "refused: env lock cannot be read (FileNotFoundError: No such file or directory)",
                 ),
                 (
                     "manifest_resume_read",
@@ -9051,7 +9135,10 @@ class LambdaRunnerTests(unittest.TestCase):
                 with mock.patch("scripts.bench.run_lambda.os.scandir", bounded_scandir):
                     with self.assertRaises(BenchError) as cm_loop:
                         hash_path_deterministic(looping_dir)
-                    self.assertEqual(str(cm_loop.exception), "refused: a directory link loops back into its own tree")
+                    self.assertEqual(
+                        str(cm_loop.exception),
+                        "refused: path to hash holds a directory link that loops back into its own tree",
+                    )
                     check_bad_path(case_name, looping_dir, secret_parts)
 
             # 2 links with the same text in 2 different directories make no loop, and that
@@ -9147,6 +9234,19 @@ class LambdaRunnerTests(unittest.TestCase):
                 ("listing_error", pin_dir, "refused: {} path cannot be read (PermissionError: Permission denied)",
                  refusing_scandir),
             ]
+            # A directory link back into the pin's own tree stops with the pin named, and a last name part of 300
+            # bytes, too long for the file system, stops with the OS error's type and plain reason alone.
+            pin_loop = tdir / f"secret_pin_loop_{target_gid}"
+            (pin_loop / "loop_sub").mkdir(parents=True)
+            (pin_loop / "top.bin").write_bytes(b"pin-loop-v01\n")
+            os.symlink(pin_loop, pin_loop / "loop_sub" / "back_link", target_is_directory=True)
+            long_pin = f"secret_pin_long_{target_gid}_"
+            pin_long = tdir / (long_pin + "x" * (300 - len(long_pin)))
+            self.assertEqual(len(os.fsencode(pin_long.name)), 300)
+            pin_cases += [
+                ("loop", pin_loop, "refused: {} path holds a directory link that loops back into its own tree", None),
+                ("long_name", pin_long, "refused: {} path cannot be read (OSError: File name too long)", None),
+            ]
             if hasattr(os, "mkfifo"):
                 pin_fifo = tdir / f"secret_pin_fifo_{target_gid}"
                 os.mkfifo(pin_fifo)
@@ -9192,7 +9292,10 @@ class LambdaRunnerTests(unittest.TestCase):
                         self.assertEqual(pin_failed, f"step=preflight\nerror={expected_pin_stop}\n")
                         self.assertEqual(link_calls, [])
                         self.assertFalse((pin_out / "DONE").exists())
-                        for part in (str(tdir), os.path.basename(pin_path), target_gid, "listed_sub", "locked_sub"):
+                        for part in (
+                            str(tdir), os.path.basename(pin_path), target_gid, "listed_sub", "locked_sub", "loop_sub",
+                            "back_link",
+                        ):
                             self.assertNotIn(part, str(cm_pin.exception))
                             self.assertNotIn(part, pin_failed)
 
@@ -9384,7 +9487,7 @@ class LambdaRunnerTests(unittest.TestCase):
             os.symlink(deep_links / pointee, deep_dir / "deep.lnk")
             with self.assertRaises(BenchError) as cm_deep:
                 hash_path_deterministic(deep_dir)
-            self.assertEqual(str(cm_deep.exception), "refused: a link chain is too long")
+            self.assertEqual(str(cm_deep.exception), "refused: path to hash holds a link chain that is too long")
             self.assertIsNone(cm_deep.exception.__cause__)
             self.assertIsNone(cm_deep.exception.__context__)
             check_bad_path(
@@ -9425,7 +9528,24 @@ class LambdaRunnerTests(unittest.TestCase):
                     except BenchError as exc:
                         over_stop = exc
                     self.assertIsNotNone(over_stop)
-                    self.assertEqual(str(over_stop), "refused: a link chain is too long")
+                    self.assertEqual(str(over_stop), "refused: path to hash holds a link chain that is too long")
+            # The cap by its number, not by LINK_CHAIN_CAP: a link to link_098 makes a chain of 100 links, which hashes,
+            # and a link to link_099 makes 101, which stops with a text that names the caller's role.
+            literal_100 = tdir / "literal_chain_100"
+            literal_100.mkdir()
+            os.symlink(deep_links / "link_098", literal_100 / "chain.lnk")
+            literal_101 = tdir / "literal_chain_101"
+            literal_101.mkdir()
+            os.symlink(deep_links / "link_099", literal_101 / "chain.lnk")
+            with self.subTest(link_chain_links=100):
+                self.assertEqual(
+                    hash_path_deterministic(literal_100),
+                    hashlib.sha256(formula_line(b"chain.lnk", b"deep-chain-end-v01\n")).hexdigest(),
+                )
+            with self.subTest(link_chain_links=101):
+                with self.assertRaises(BenchError) as cm_literal:
+                    hash_path_deterministic(literal_101, "asset path")
+                self.assertEqual(str(cm_literal.exception), "refused: asset path holds a link chain that is too long")
             runs(tdir / "out_cap_chain", [WorkUnit("u_cap_chain", {"input_dir": cap_dir})], 1)
             check_bad_path(
                 "over_cap_link_chain",
@@ -9464,8 +9584,32 @@ class LambdaRunnerTests(unittest.TestCase):
                         hash_path_deterministic(Path("plain_loop_root"))
             finally:
                 os.chdir(here)
-            self.assertEqual(str(cm_plain_loop.exception), "refused: a directory link loops back into its own tree")
+            self.assertEqual(
+                str(cm_plain_loop.exception),
+                "refused: path to hash holds a directory link that loops back into its own tree",
+            )
             self.assertEqual(len(listings), 2)
+            # The same walk, given the relative path "d" from climb/a/b, where d holds a directory link that climbs
+            # past the working directory as ../../../top: the link reaches climb/top, as it does for the absolute
+            # path, and not the other top beside the working directory.
+            climb = tdir / "climb"
+            (climb / "a" / "b" / "d").mkdir(parents=True)
+            (climb / "top").mkdir()
+            (climb / "top" / "f.bin").write_bytes(b"climb-target-v01\n")
+            (climb / "a" / "b" / "top").mkdir()
+            (climb / "a" / "b" / "top" / "f.bin").write_bytes(b"climb-other-v01\n")
+            os.symlink("../../../top", climb / "a" / "b" / "d" / "lnk", target_is_directory=True)
+            with self.subTest(walk="relative path, link climbs past the working directory"):
+                absolute_sha = hash_path_deterministic(climb / "a" / "b" / "d")
+                self.assertEqual(
+                    absolute_sha, hashlib.sha256(formula_line(b"lnk/f.bin", b"climb-target-v01\n")).hexdigest()
+                )
+                os.chdir(climb / "a" / "b")
+                try:
+                    relative_sha = hash_path_deterministic("d")
+                finally:
+                    os.chdir(here)
+                self.assertEqual(relative_sha, absolute_sha)
 
             # 22. A payload given as a PurePosixPath, or as an object whose __fspath__ gives bytes,
             #     runs, and a 1-byte change in its file stops the next run.
