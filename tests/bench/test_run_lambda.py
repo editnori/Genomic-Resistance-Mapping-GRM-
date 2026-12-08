@@ -30,7 +30,7 @@ import sys
 import tempfile
 import traceback
 import unittest
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest import mock
 
 from scripts.bench.pretrained import GenomeTask, ProjectedEndpoint
@@ -46,6 +46,7 @@ from scripts.bench.protocol import (
     sha256_file,
 )
 from scripts.bench.run_lambda import (
+    LINK_CHAIN_CAP,
     LambdaRunner,
     WorkUnit,
     _append_timing_row,
@@ -62,7 +63,7 @@ from scripts.bench.run_lambda import (
     hash_path_deterministic,
     hash_unit_payload,
     load_known_ids_file,
-    main as lambda_main,
+    main as _runner_main,
     scrub_genome_ids,
 )
 from scripts.bench.score import check_zero_id_hygiene, score_pretrained_cohort, write_result_atomic
@@ -72,6 +73,19 @@ from tests.bench.common import (
     synthetic_determinants,
     synthetic_genome_ids,
 )
+
+
+def lambda_main(argv: list[str] | None = None) -> int:
+    """The runner's main(), where a KeyboardInterrupt that escapes it fails the calling test.
+
+    unittest lets a KeyboardInterrupt end the whole suite with exit 130, which would hide every later result. A
+    test that expects main() to raise one calls `_runner_main` itself.
+    """
+    try:
+        return _runner_main(argv)
+    except KeyboardInterrupt:
+        pass
+    raise AssertionError("main() let a KeyboardInterrupt escape")
 
 
 def _clean_result_doc(adapter, known_ids: set[str], *, flip_first_call: bool = False):
@@ -651,8 +665,9 @@ class LambdaRunnerTests(unittest.TestCase):
 
             # 4. repr and JSON escaping respell an ID that holds a backslash, a non-ASCII letter (a \u escape in
             # ASCII JSON), a quote or a tab. The 5th ID holds a non-ASCII letter beside a control character, so its
-            # repr, JSON and ASCII JSON spellings all differ. Each ID stops the run in run-manifest.json and in a unit
-            # JSON file that is not a result, and no FAILED file or stop holds it in any spelling.
+            # repr, JSON and ASCII JSON spellings all differ. The 6th holds the delete character, which repr writes as
+            # \x7f and JSON keeps. Each ID stops the run in run-manifest.json and in a unit JSON file that is not a
+            # result, and no FAILED file or stop holds it in any spelling.
             respelled = {
                 kind: synthetic_genome_ids(1, seed=936, prefix=f"syn{ch}esc")[0]
                 for kind, ch in (
@@ -661,12 +676,20 @@ class LambdaRunnerTests(unittest.TestCase):
                     ("quote", '"'),
                     ("tab", "\t"),
                     ("non_ascii_and_control", "\u00e5\x1f"),
+                    ("delete", "\x7f"),
                 )
             }
             esc_known = known_ids | set(respelled.values())
 
             def assert_no_spelling(sid, *texts):
-                for spelled in {sid, repr(sid)[1:-1], json.dumps(sid)[1:-1], json.dumps(sid, ensure_ascii=False)[1:-1]}:
+                for spelled in {
+                    sid,
+                    repr(sid)[1:-1],
+                    ascii(sid)[1:-1],
+                    repr(sid.encode("utf-8"))[2:-1],
+                    json.dumps(sid)[1:-1],
+                    json.dumps(sid, ensure_ascii=False)[1:-1],
+                }:
                     for text in texts:
                         self.assertNotIn(spelled, text)
 
@@ -734,6 +757,53 @@ class LambdaRunnerTests(unittest.TestCase):
                     self.assertEqual(mark_text, f"unit=u1\nerror={scrubbed}\n")
                     self.assertEqual(stop, f"unit u1 failed: {scrubbed}")
 
+                # ascii(), a bytes repr, and 2 levels of repr and JSON: each form becomes 1 placeholder, and no
+                # text keeps the part of the ID after its escaped character.
+                with self.subTest(respelled_in="FAILED, nested", kind=kind):
+                    sid_bytes = sid.encode("utf-8")
+                    forms = (
+                        ascii(sid),
+                        repr(sid_bytes),
+                        repr(repr(sid)),
+                        json.dumps(json.dumps(sid)),
+                        json.dumps(repr(sid)),
+                        repr(json.dumps(sid)),
+                        ascii(json.dumps(sid, ensure_ascii=False)),
+                        repr(repr(sid_bytes)),
+                    )
+
+                    def raise_nested(unit, env, rdir, error="synth " + " | ".join(forms)):
+                        raise RuntimeError(error)
+
+                    out_case = tdir / f"respelled_failed_nested_{kind}"
+                    stop, failed_text = run_respelled(out_case, raise_nested)
+                    mark_text = (out_case / "checkpoints" / "u1.FAILED").read_text(encoding="utf-8")
+                    id_tail = sid[sid.index("esc"):]
+                    for text in (stop, failed_text, mark_text):
+                        self.assertEqual(text.count("[genome_id]"), len(forms))
+                        self.assertNotIn(id_tail, text)
+                    assert_no_spelling(sid, stop, failed_text, mark_text)
+
+            # An ID that holds a ' and a non-ASCII letter has 2 spellings in each of repr, ascii() and a bytes repr:
+            # alone, and inside a value that also holds ", where each writes the ' as \'. Each becomes 1 placeholder.
+            mixed_id = synthetic_genome_ids(1, seed=936, prefix="syn'\u00e5esc")[0]
+            with self.subTest(respelled_in="FAILED, beside a double quote"):
+                forms = [
+                    spell(value)
+                    for value in (mixed_id, '"' + mixed_id)
+                    for spell in (repr, ascii, lambda v: repr(v.encode("utf-8")))
+                ]
+
+                def raise_mixed(unit, env, rdir, error="synth " + " | ".join(forms)):
+                    raise RuntimeError(error)
+
+                out_case = tdir / "respelled_failed_mixed"
+                stop, failed_text = run_respelled(out_case, raise_mixed, known=esc_known | {mixed_id})
+                mark_text = (out_case / "checkpoints" / "u1.FAILED").read_text(encoding="utf-8")
+                for text in (stop, failed_text, mark_text):
+                    self.assertEqual(text.count("[genome_id]"), len(forms))
+                    self.assertNotIn(mixed_id[mixed_id.index("esc"):], text)
+
             # A unit file nested too deep to decode keeps the raw scan alone, so the run still closes. 5,000 levels
             # parse but are too deep to walk, and 100,000 levels do not parse.
             for depth in (5_000, 100_000):
@@ -797,8 +867,7 @@ class LambdaRunnerTests(unittest.TestCase):
                     self.assertEqual(failed_text, f"step=preflight\nerror={scrubbed}\n")
 
             # 6. A unit file with no known ID still lets the run close when it holds a byte that is not UTF-8, which the
-            # scan reads as a replacement character, or a 5,000-digit number, which is too long to convert, so the scan
-            # reads that file's raw text alone.
+            # scan reads as a replacement character, or a 5,000-digit number, which the scan keeps as its text.
             for name, data in (("u1.byte.txt", b"synth \xff note\n"), ("u1.long.txt", b"9" * 5_000 + b"\n")):
                 with self.subTest(clean_unit_file=name):
                     clean_runner = LambdaRunner(
@@ -868,6 +937,51 @@ class LambdaRunnerTests(unittest.TestCase):
                         stop, failed_text = run_respelled(tdir / f"repeated_key_{level}_{where}", exec_unit)
                         self.assertEqual(stop, f"{where} hygiene violation: 1 repeated JSON key(s)")
                         self.assertEqual(failed_text, f"step=hygiene:{where}\nerror={stop}\n")
+
+            # 12. A unit file the decoded scan cannot read is read whole, and a JSON string can hold JSON. Each is read
+            # for every spelling of a known ID, 2 levels deep, when it holds a backslash: a byte-order mark, JSON in
+            # a log line, JSON encoded twice in a log line, JSON Lines, JSON 5,000 levels deep and JSON inside a JSON
+            # string each stop the run on an escaped ID.
+            for kind in ("backslash", "tab"):
+                note = json.dumps({"note": f"synth {respelled[kind]}"})
+                for shape, where, text in (
+                    ("byte-order mark", "u1.notes.json", "\ufeff" + note),
+                    ("log line", "u1.log.txt", f"INFO synth unit u1 wrote {note}"),
+                    ("JSON Lines", "u1.notes.jsonl", json.dumps({"note": "synth"}) + "\n" + note),
+                    ("5,000 levels", "u1.deep.json", '{"a": ' * 5_000 + note + "}" * 5_000),
+                    ("JSON encoded twice", "u1.log2.txt", f"INFO synth unit u1 wrote {json.dumps(note)}"),
+                    ("JSON inside a JSON string", "u1.wrapped.json", json.dumps({"line": note})),
+                ):
+                    with self.subTest(unread_unit_file=shape, kind=kind):
+                        stop, failed_text = run_respelled(
+                            tdir / f"unread_{where}_{kind}", write_clean_plus(where, (text + "\n").encode("utf-8"))
+                        )
+                        self.assertEqual(stop, f"zero-ID scan violation: 1 genome id hit(s) in {where}")
+                        self.assertEqual(failed_text, f"step=hygiene:{where}\nerror={stop}\n")
+
+            # 13. A .json unit file too deep for the parser, or holding a number too long to convert, stops the run
+            # with a plain reason, never the parser's own error text.
+            for where, data, reason in (
+                ("u1.deep.json", b"[" * 100_000 + b"]" * 100_000, "its JSON nests too deep to read"),
+                ("u1.long.json", b'{"n": ' + b"9" * 5_000 + b"}", "its JSON holds a number too long to read"),
+            ):
+                with self.subTest(unreadable_json_unit_file=where):
+                    stop, failed_text = run_respelled(tdir / f"unreadable_{where}", write_clean_plus(where, data))
+                    self.assertEqual(stop, f"{where} hygiene violation: {reason}")
+                    self.assertEqual(failed_text, f"step=hygiene:{where}\nerror={stop}\n")
+
+            # A unit file of another name that holds such a number is still read in parts, so a known ID written
+            # with a \u escape, which the raw scan cannot read, stops the run.
+            plain_id = sorted(base_ids)[0]
+            hidden_id = f"\\u{ord(plain_id[0]):04x}{plain_id[1:]}"
+            long_doc = '{"n": ' + "9" * 5_000 + ', "note": "synth ' + hidden_id + '"}'
+            with self.subTest(long_number_beside_escaped_id="u1.long.txt"):
+                stop, failed_text = run_respelled(
+                    tdir / "long_number_escaped_id", write_clean_plus("u1.long.txt", long_doc.encode("ascii"))
+                )
+                self.assertEqual(stop, "zero-ID scan violation: 1 genome id hit(s) in u1.long.txt")
+                self.assertEqual(failed_text, f"step=hygiene:u1.long.txt\nerror={stop}\n")
+                self.assertNotIn(plain_id[1:], stop + failed_text)
 
     def test_ruling165_finding8_and_p5_folder_component_id_refused_and_exception_scrubbed(self):
         """Ruling 165 Finding 8 + kills P5 (F44):
@@ -2915,6 +3029,7 @@ class LambdaRunnerTests(unittest.TestCase):
             glued_refused_bench_cls = type(f"Bench{dot_id}RefusedOnly", (BenchError,), {})
             empty_cases = (
                 ("empty_runtime_error", RuntimeError(""), "run_lambda.py: refused: RuntimeError"),
+                ("blank_value_error", ValueError(" \t "), "run_lambda.py: refused: ValueError"),
                 ("empty_bench_error", BenchError(""), "run_lambda.py: refused: BenchError"),
                 ("glued_id_empty_bench_error", glued_empty_bench_cls(""), "run_lambda.py: refused: error"),
                 (
@@ -2935,6 +3050,23 @@ class LambdaRunnerTests(unittest.TestCase):
                     self.assertEqual(stderr_empty.strip().splitlines(), [expected_line])
                     self.assertNotIn(dot_id, stderr_empty)
                     self.assertNotIn(hyphen_id, stderr_empty)
+
+            # An OSError that holds a path, straight into main(), prints its type and plain reason alone.
+            secret_path = str(tdir / f"secret_{dot_id}" / "locked.bin")
+            with self.subTest(main_os_error="path in the error"):
+                err_os = io.StringIO()
+                with mock.patch.object(
+                    LambdaRunner, "run", side_effect=PermissionError(13, "Permission denied", secret_path)
+                ):
+                    with contextlib.redirect_stderr(err_os):
+                        rc_os = lambda_main(argv)
+                stderr_os = err_os.getvalue()
+                self.assertEqual(rc_os, 1)
+                self.assertEqual(
+                    stderr_os.strip().splitlines(), ["run_lambda.py: refused: PermissionError: Permission denied"]
+                )
+                for part in (secret_path, str(tdir), f"secret_{dot_id}", "locked.bin", dot_id):
+                    self.assertNotIn(part, stderr_os)
 
     def test_disk_io_failures_on_all_nine_paths_raise_scrubbed_bench_error_without_path_or_context(self):
         """OSError at each disk-I/O site in run_lambda.py (including writes inside inner
@@ -5641,7 +5773,7 @@ class LambdaRunnerTests(unittest.TestCase):
                         side_effect=KeyboardInterrupt(),
                     ):
                         with self.assertRaises(KeyboardInterrupt) as cm_fbm:
-                            lambda_main(_make_cli_argv(out_fb_main))
+                            _runner_main(_make_cli_argv(out_fb_main))
                 self.assertIsNone(cm_fbm.exception.__cause__)
                 self.assertIsNone(cm_fbm.exception.__context__)
                 tb_fbm = "".join(
@@ -8382,6 +8514,45 @@ class LambdaRunnerTests(unittest.TestCase):
                     self.assertFalse((out_dir / "DONE").exists())
                     self.assertFalse((out_dir / "run-manifest.json").exists())
 
+            # An empty or padded split scheme stops the same way, by the scorers' own rule, before run-manifest.json
+            # is written. The stop names the field and prints no value. LambdaRunner stops a scheme that is not text too.
+            split_stop = "refused: split_scheme must be a non-empty string with no whitespace at either end"
+            for idx, scheme in enumerate(("", " ", " lineage", "lineage ", "lineage\t", "\nlineage")):
+                with self.subTest(split_scheme=repr(scheme), layer="cli"):
+                    out_dir = tdir / f"out_split_cli_{idx}"
+                    err_buf = io.StringIO()
+                    out_buf = io.StringIO()
+                    with contextlib.redirect_stderr(err_buf), contextlib.redirect_stdout(out_buf):
+                        rc = lambda_main([
+                            "--out", str(out_dir),
+                            "--tool", "xgboost",
+                            "--split-scheme", scheme,
+                            "--time-provenance", TIME_PROVENANCE_RETRO_SAME_DB,
+                            "--known-ids", str(ids_file),
+                            "--offline",
+                            "--dry-run",
+                        ])
+                    self.assertEqual(rc, 1)
+                    self.assertEqual(err_buf.getvalue(), f"run_lambda.py: {split_stop}\n")
+                    self.assertEqual(out_buf.getvalue(), "")
+                    self.assertFalse((out_dir / "run-manifest.json").exists())
+                    self.assertFalse((out_dir / "DONE").exists())
+            for scheme in (" lineage", None):
+                with self.subTest(split_scheme=repr(scheme), layer="runner"):
+                    out_dir = tdir / f"out_split_runner_{scheme is None}"
+                    with self.assertRaises(BenchError) as cm_split:
+                        LambdaRunner(
+                            load_adapter("xgboost"),
+                            out_dir,
+                            split_scheme=scheme,
+                            time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                            offline=True,
+                            known_genome_ids=set(synthetic_genome_ids(5, seed=941, prefix="syn_bvbrc")),
+                        ).run([], lambda u, e, rd: None)
+                    self.assertEqual(str(cm_split.exception), split_stop)
+                    self.assertEqual((out_dir / "FAILED").read_text(encoding="utf-8"), f"step=preflight\nerror={split_stop}\n")
+                    self.assertFalse((out_dir / "run-manifest.json").exists())
+
     def test_path_payload_content_change_stops_resume(self):
         """A Path in a unit payload (including inside GenomeTask or a directory)
         joins its hash with its content SHA-256 so changed bytes or renamed files
@@ -8582,6 +8753,27 @@ class LambdaRunnerTests(unittest.TestCase):
             (dir_copy / "sub" / "b.txt").write_bytes(b"dir-content-two\n")
             self.assertNotEqual(hash_unit_payload(dir_payload), hash_unit_payload(dir_copy))
 
+            # A path-like value, such as a PurePosixPath or an object whose __fspath__ gives text or bytes, hashes its
+            # content with the digest a Path to the same file or directory gives. A str or bytes value stays a value.
+            class _FsPath:
+                def __init__(self, value):
+                    self.value = value
+
+                def __fspath__(self):
+                    return self.value
+
+            for like_name, like, as_path in (
+                ("pure_file", PurePosixPath(same_a), same_a),
+                ("fspath_text_file", _FsPath(str(same_a)), same_a),
+                ("fspath_bytes_file", _FsPath(os.fsencode(same_a)), same_a),
+                ("pure_dir", PurePosixPath(dir_payload), dir_payload),
+            ):
+                with self.subTest(path_like=like_name):
+                    self.assertEqual(_canonical_payload_repr(like), _canonical_payload_repr(as_path))
+                    self.assertEqual(hash_unit_payload({"input_path": like}), hash_unit_payload({"input_path": as_path}))
+            self.assertEqual(_canonical_payload_repr(str(same_a)), str(same_a))
+            self.assertEqual(list(_canonical_payload_repr(os.fsencode(same_a))), ["__bytes_sha256__"])
+
             # 5. Missing path, empty directory, broken link, FIFO, NUL path, and read
             #    error each stop with the ruled text, empty __context__/__cause__, and
             #    zero parts of the path (kills P5, P6).
@@ -8600,6 +8792,12 @@ class LambdaRunnerTests(unittest.TestCase):
                 ("empty_nested", empty_nested, (str(empty_nested), f"secret_nested_{target_gid}", "empty_sub", target_gid)),
                 ("broken_link", broken_link, (str(broken_link), f"secret_broken_{target_gid}", f"nowhere_target_{target_gid}", target_gid)),
                 ("nul_path", nul_path, (f"secret_nul_{target_gid}", target_gid)),
+                (
+                    "missing_pure_path",
+                    PurePosixPath(missing_p),
+                    (str(missing_p), f"secret_missing_{target_gid}", "absent_leaf.bin", target_gid),
+                ),
+                ("fspath_not_text", _FsPath(7), (target_gid,)),
             ]
             if hasattr(os, "mkfifo"):
                 fifo_p = tdir / f"secret_fifo_{target_gid}"
@@ -8922,6 +9120,81 @@ class LambdaRunnerTests(unittest.TestCase):
                 factory=make_db_runner,
             )
 
+            # A database pin and an asset pin each stop with a text that names the pin and gives no part of the
+            # path: a missing path, a named pipe, a directory that holds no file, and a subdirectory whose listing
+            # gives an OS error, which the stop gives as its type and plain reason alone. A subdirectory it cannot
+            # list for real (mode 000) stops the same way where the user is not user 0.
+            pin_dir = tdir / f"secret_pin_{target_gid}"
+            (pin_dir / "listed_sub").mkdir(parents=True)
+            (pin_dir / "top.bin").write_bytes(b"pin-top-v01\n")
+            (pin_dir / "listed_sub" / "inner.bin").write_bytes(b"pin-inner-v01\n")
+            pin_empty = tdir / f"secret_pin_empty_{target_gid}"
+            (pin_empty / "empty_sub").mkdir(parents=True)
+            pin_missing = tdir / f"secret_pin_missing_{target_gid}" / "absent.bin"
+            with self.assertRaises(BenchError) as cm_pin_direct:
+                hash_path_deterministic(pin_missing)
+            self.assertEqual(str(cm_pin_direct.exception), "path to hash does not exist")
+
+            def refusing_scandir(path):
+                if os.path.basename(os.fspath(path)) == "listed_sub":
+                    raise PermissionError(13, "Permission denied", os.fspath(path))
+                return _REAL_SCANDIR(path)
+
+            pin_cases = [
+                ("missing", pin_missing, "{} path does not exist", None),
+                ("empty", pin_empty, "{} path holds no file", None),
+                ("listing_error", pin_dir, "refused: {} path cannot be read (PermissionError: Permission denied)",
+                 refusing_scandir),
+            ]
+            if hasattr(os, "mkfifo"):
+                pin_fifo = tdir / f"secret_pin_fifo_{target_gid}"
+                os.mkfifo(pin_fifo)
+                pin_cases.append(("fifo", pin_fifo, "{} path is not a file or directory", None))
+            if hasattr(os, "geteuid") and os.geteuid() != 0:
+                pin_locked = tdir / f"secret_pin_locked_{target_gid}"
+                (pin_locked / "locked_sub").mkdir(parents=True)
+                (pin_locked / "open.bin").write_bytes(b"pin-open-v01\n")
+                pin_cases.append(
+                    ("locked", pin_locked, "refused: {} path cannot be read (PermissionError: Permission denied)", None)
+                )
+            for tool, role in (("tbprofiler", "database"), ("xgboost", "asset")):
+                for case_name, pin_path, expected_text, scandir_patch in pin_cases:
+                    with self.subTest(pin=role, case=case_name):
+                        expected_pin_stop = expected_text.format(role)
+                        pin_out = tdir / f"out_pin_{role}_{case_name}"
+                        pin_runner = LambdaRunner(
+                            adapter=load_adapter(tool),
+                            out_dir=pin_out,
+                            split_scheme="lineage",
+                            time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                            db_path=pin_path,
+                            expected_db_sha256=db_dir_sha,
+                            known_genome_ids=known_ids,
+                            offline=True,
+                        )
+                        patcher = (
+                            mock.patch("scripts.bench.run_lambda.os.scandir", scandir_patch)
+                            if scandir_patch is not None
+                            else contextlib.nullcontext()
+                        )
+                        if case_name == "locked":
+                            os.chmod(pin_path / "locked_sub", 0o000)
+                        link_calls.clear()
+                        try:
+                            with patcher, self.assertRaises(BenchError) as cm_pin:
+                                pin_runner.run([WorkUnit("u_pin", {"input_label": "pin-row"})], exec_link)
+                        finally:
+                            if case_name == "locked":
+                                os.chmod(pin_path / "locked_sub", 0o700)
+                        pin_failed = (pin_out / "FAILED").read_text(encoding="utf-8")
+                        self.assertEqual(str(cm_pin.exception), expected_pin_stop)
+                        self.assertEqual(pin_failed, f"step=preflight\nerror={expected_pin_stop}\n")
+                        self.assertEqual(link_calls, [])
+                        self.assertFalse((pin_out / "DONE").exists())
+                        for part in (str(tdir), os.path.basename(pin_path), target_gid, "listed_sub", "locked_sub"):
+                            self.assertNotIn(part, str(cm_pin.exception))
+                            self.assertNotIn(part, pin_failed)
+
             # 13. A small directory's digest equals its formula, whatever order the directory
             #     lists its entries in. Files go in the order of their name parts, so "a/z.txt"
             #     comes before "a b.txt", which the bytes of the joined names would put first.
@@ -9095,8 +9368,8 @@ class LambdaRunnerTests(unittest.TestCase):
 
             # 20. A payload directory that holds 1 link whose own chain is 1,000 links: the walk
             #     stops with its own text and empty __context__/__cause__, and the payload stops
-            #     with the ruled text and no part of the path. Python resolves 1 link per nested
-            #     call, so the chain passes the recursion limit (kills L13).
+            #     with the ruled text and no part of the path. The walk follows at most
+            #     LINK_CHAIN_CAP links to resolve 1 link entry, so the chain passes the cap.
             deep_dir = tdir / f"secret_deep_chain_{target_gid}"
             deep_dir.mkdir()
             (deep_dir / "own.bin").write_bytes(b"deep-chain-own-v01\n")
@@ -9118,6 +9391,63 @@ class LambdaRunnerTests(unittest.TestCase):
                 deep_dir,
                 (str(deep_dir), f"secret_deep_chain_{target_gid}", "deep.lnk", target_gid),
             )
+            # The cap itself: link_<k> above is a chain of k + 1 links, so a link to link_<cap - 2> makes a chain of
+            # exactly LINK_CHAIN_CAP links, which hashes and runs, and 1 more link stops. Each holds alone and with
+            # the call stack already deep, where Python 3.12's own resolver nests 1 call per link.
+            self.assertGreater(LINK_CHAIN_CAP, 41)
+            self.assertLess(LINK_CHAIN_CAP, 999)
+            cap_dir = tdir / "cap_chain"
+            cap_dir.mkdir()
+            os.symlink(deep_links / f"link_{LINK_CHAIN_CAP - 2:03d}", cap_dir / "cap.lnk")
+            over_dir = tdir / f"secret_over_cap_{target_gid}"
+            over_dir.mkdir()
+            os.symlink(deep_links / f"link_{LINK_CHAIN_CAP - 1:03d}", over_dir / "over.lnk")
+            cap_sha = hashlib.sha256(formula_line(b"cap.lnk", b"deep-chain-end-v01\n")).hexdigest()
+
+            def at_depth(frames, fn):
+                return fn() if frames <= 0 else at_depth(frames - 1, fn)
+
+            stack_depth = 0
+            frame = sys._getframe()
+            while frame is not None:
+                stack_depth += 1
+                frame = frame.f_back
+            # 60 frames are left: the walk needs far fewer, and a resolver that nests 1 call per link needs more.
+            deep_frames = sys.getrecursionlimit() - stack_depth - 60
+            for depth in (0, deep_frames):
+                with self.subTest(link_chain_cap="cap", depth=depth):
+                    self.assertEqual(at_depth(depth, lambda: hash_path_deterministic(cap_dir)), cap_sha)
+                with self.subTest(link_chain_cap="cap + 1", depth=depth):
+                    over_stop: BenchError | None = None
+                    try:
+                        at_depth(depth, lambda: hash_path_deterministic(over_dir))
+                    except BenchError as exc:
+                        over_stop = exc
+                    self.assertIsNotNone(over_stop)
+                    self.assertEqual(str(over_stop), "refused: a link chain is too long")
+            runs(tdir / "out_cap_chain", [WorkUnit("u_cap_chain", {"input_dir": cap_dir})], 1)
+            check_bad_path(
+                "over_cap_link_chain",
+                over_dir,
+                (str(over_dir), f"secret_over_cap_{target_gid}", "over.lnk", target_gid),
+            )
+            # A link whose text passes 150 times through 1 directory link resolves, since a link the walk has
+            # already resolved counts once, as Python 3.12 counts it. 2 links that point at each other lead nowhere,
+            # so the walk skips them as it skips a broken link.
+            hub_dir = tdir / "repeat_hub"
+            hub_dir.mkdir()
+            (hub_dir / "end.bin").write_bytes(b"repeat-end-v01\n")
+            os.symlink(".", hub_dir / "again")
+            repeat_dir = tdir / "repeat_link_dir"
+            repeat_dir.mkdir()
+            os.symlink(str(hub_dir) + "/again" * 150 + "/end.bin", repeat_dir / "repeat.lnk")
+            os.symlink("cycle_b.lnk", repeat_dir / "cycle_a.lnk")
+            os.symlink("cycle_a.lnk", repeat_dir / "cycle_b.lnk")
+            with self.subTest(link_chain_cap="1 link passed 150 times, beside 2 links in a loop"):
+                self.assertEqual(
+                    hash_path_deterministic(repeat_dir),
+                    hashlib.sha256(formula_line(b"repeat.lnk", b"repeat-end-v01\n")).hexdigest(),
+                )
 
             # 21. A directory given by a relative path, whose plain subdirectory holds a link to
             #     itself: the walk keeps a plain directory's real path on its branch, so the loop
@@ -9135,6 +9465,19 @@ class LambdaRunnerTests(unittest.TestCase):
                 os.chdir(here)
             self.assertEqual(str(cm_plain_loop.exception), "refused: a directory link loops back into its own tree")
             self.assertEqual(len(listings), 2)
+
+            # 22. A payload given as a PurePosixPath, or as an object whose __fspath__ gives bytes,
+            #     runs, and a 1-byte change in its file stops the next run.
+            for like_name, make_like in (
+                ("pure", PurePosixPath),
+                ("fspath_bytes", lambda p: _FsPath(os.fsencode(p))),
+            ):
+                like_file = tdir / f"path_like_{like_name}.bin"
+                like_file.write_bytes(b"path-like-v01\n")
+                like_units = [WorkUnit(f"u_like_{like_name}", {"input_path": make_like(like_file)})]
+                runs(tdir / f"out_like_{like_name}", like_units, 1)
+                change_one_byte(like_file)
+                stops(tdir / f"out_like_{like_name}", like_units, expected_manifest_stop)
 
 
 if __name__ == "__main__":
