@@ -1156,12 +1156,41 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                                           "test": [test_ids[:4], test_ids[4:]], "train": train_ids,
                                           "unused": unused_ids}), encoding="utf-8")
                 fold_ep = project_onto_fold_file(adapter, [], fold_doc, ff, in_m=True, i_record_genome_ids=[iid])
-                self.assertNotIn(iid, fold_ep.genome_ids)
-                self.assertIn(iid, fold_ep.i_record_genome_ids)
                 with self.subTest(final_scan="I-record ID in the dataset name", role=role):
+                    self.assertNotIn(iid, fold_ep.genome_ids)
+                    self.assertIn(iid, fold_ep.i_record_genome_ids)
                     with self.assertRaisesRegex(BenchError, "genome id hit") as stop:
                         score_pretrained_cohort(adapter, [fold_ep], split_scheme="study-whole", time_provenance=prov)
                     self.assertNotIn(iid, str(stop.exception))
+
+        # Every I-record ID counts: the later of 2 (the list is kept sorted, so a loop that reads the first alone
+        # misses it), the ID a second endpoint holds, and an ID used as the fold file's own scheme.
+        dash_ids = [g.replace("_", "-") for g in fold_ids]
+        with tempfile.TemporaryDirectory() as tmp:
+            def fold_endpoint(fname, ids, ds_id, i_ids, scheme="study-whole"):
+                fdoc = {"id": ds_id, "species_slug": "mycobacterium_tuberculosis", "antibiotic": "rifampin",
+                        "sid": ids, "y": [i % 2 == 0 for i in range(12)], "lineage": [i % 4 for i in range(12)]}
+                ff = Path(tmp) / f"{fname}.json"
+                ff.write_text(json.dumps({"format": "grm-fold-file-v1", "dataset": ds_id, "scheme": scheme,
+                                          "test": [ids[:4], ids[4:8]], "train": ids[8:10], "unused": ids[10:]}),
+                              encoding="utf-8")
+                return project_onto_fold_file(adapter, [], fdoc, ff, in_m=True, i_record_genome_ids=i_ids)
+
+            later = max(train_ids[0], unused_ids[0])
+            two = fold_endpoint("two", fold_ids, f"synth_{later}", [train_ids[0], unused_ids[0]])
+            ep_a = fold_endpoint("first", fold_ids, f"synth_{dash_ids[9]}", [train_ids[1]])
+            ep_b = fold_endpoint("second", dash_ids, "synth_second", [dash_ids[9]])
+            for label, eps, sid in (("later of 2 I-record IDs", [two], later),
+                                    ("I-record ID of the second endpoint", [ep_a, ep_b], dash_ids[9])):
+                with self.subTest(final_scan=label):
+                    with self.assertRaisesRegex(BenchError, "genome id hit") as stop:
+                        score_pretrained_cohort(adapter, eps, split_scheme="study-whole", time_provenance=prov)
+                    self.assertNotIn(sid, str(stop.exception))
+            with self.subTest(scheme_stop="I-record ID as the fold-file scheme"):
+                ep_s = fold_endpoint("scheme", dash_ids, "synth_scheme", [dash_ids[8]], scheme=dash_ids[8])
+                with self.assertRaisesRegex(BenchError, "split_scheme mismatch.*redacted") as stop:
+                    score_pretrained_cohort(adapter, [ep_s], split_scheme="study-whole", time_provenance=prov)
+                self.assertNotIn(dash_ids[8], str(stop.exception))
 
         # 6. Unlisted top-level key (reports count only, zero key names echoed)
         extra_top = copy.deepcopy(doc)
