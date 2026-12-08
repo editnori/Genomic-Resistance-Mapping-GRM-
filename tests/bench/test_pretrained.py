@@ -2487,6 +2487,61 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
                         project_onto_fold_file(adapter, [], doc, n_ff, in_m=False)
                     self.assertEqual(str(ctx.exception), expected)
 
+            # The stop for an I-record ID outside the cohort prints `redacted` for a name that holds that I-record ID
+            # in all 5 projection kinds. The 3 I-record stops still print a clean name, and a text I-record argument
+            # stops at the list-type check with that clean name, since its letters are not IDs.
+            o_name = f"{unk_ds}_{outside_gid}"
+            o_doc, o_ff, o_ext = _build_docs(tdir, "outside_named", o_name, "vibrio_cholerae", "meropenem")
+            docs_by_name = {
+                o_name: (o_doc, dict(n_export, id=o_name), o_ff, o_ext),
+                unk_ds: (u_doc, dict(n_export, id=unk_ds), u_ff, u_ext),
+            }
+            i_tail = "i_record_genome_ids for second reading (docs/assumption-plan-corrections.md)"
+            for case, name, i_arg, expected in (
+                ("outside_held_by_name", o_name, [outside_gid],
+                 "redacted: i_record_genome_ids contains genome(s) outside cohort"),
+                ("outside_clean", unk_ds, (gids[0], outside_gid),
+                 f"{unk_ds}: i_record_genome_ids contains genome(s) outside cohort"),
+                ("absent_clean", unk_ds, None, f"{unk_ds}: marked M dataset requires {i_tail}"),
+                ("text_clean", unk_ds, outside_gid,
+                 f"{unk_ds}: i_record_genome_ids must be a list, tuple, or set of genome IDs"),
+            ):
+                compact, export, ff, ext = docs_by_name[name]
+                for kind in ("rev14_compact", "rev14_export", "fold_compact", "fold_export", "external"):
+                    with self.subTest(i_record_stop=case, kind=kind):
+                        with self.assertRaises(BenchError) as ctx:
+                            kw = {"in_m": True, "i_record_genome_ids": i_arg}
+                            if kind == "rev14_compact":
+                                project_onto_rev14_dataset(adapter, [], compact, "random", **kw)
+                            elif kind == "rev14_export":
+                                project_onto_rev14_dataset(adapter, [], export, "random", **kw)
+                            elif kind == "fold_compact":
+                                project_onto_fold_file(adapter, [], compact, ff, **kw)
+                            elif kind == "fold_export":
+                                project_onto_fold_file(adapter, [], export, ff, **kw)
+                            else:
+                                project_onto_external_cohort(adapter, [], ext, **kw)
+                        self.assertEqual(str(ctx.exception), expected)
+                        printed = "".join(traceback.format_exception(ctx.exception))
+                        for gid in list(gids) + [outside_gid]:
+                            self.assertNotIn(gid, printed)
+
+            # A dataset given as a number, equal to a number sample ID, prints its type name in the stop for sample
+            # IDs that are not text.
+            number_id = 58213  # a made-up number used as both the dataset and 1 sample ID
+            num_compact = dict(n_doc, id=number_id, sid=[number_id, *gids[1:]])
+            num_export = dict(n_export, id=number_id, samples=[number_id, *gids[1:]])
+            for kind, call in (
+                ("rev14_compact", lambda: project_onto_rev14_dataset(adapter, [], num_compact, "random", in_m=False)),
+                ("rev14_export", lambda: project_onto_rev14_dataset(adapter, [], num_export, "random", in_m=False)),
+                ("fold_compact", lambda: project_onto_fold_file(adapter, [], num_compact, n_ff, in_m=False)),
+                ("fold_export", lambda: project_onto_fold_file(adapter, [], num_export, n_ff, in_m=False)),
+            ):
+                with self.subTest(number_dataset=kind):
+                    with self.assertRaises(BenchError) as ctx:
+                        call()
+                    self.assertEqual(str(ctx.exception), "int: 1 sample ID(s) are not text")
+
             # A clean name still prints in the comparator stops.
             with self.assertRaises(BenchError) as ctx:
                 project_onto_rev14_dataset(adapter, [], u_doc, "random", in_m=False, comparator_scores={"comp_a": [0.5]})
@@ -2690,6 +2745,7 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
                 ("str_14", "14"),
                 ("listed_genome_id", listed_gid),
                 ("float_14", 14.0),
+                ("bool_true", True),
                 ("raising_eq", _RaisingEqRev()),
                 ("lying_int_sub", _LyingIntRev(13)),
             ):
@@ -2782,6 +2838,7 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
                 ("str_14", "14"),
                 ("listed_genome_id", listed_gid),
                 ("float_14", 14.0),
+                ("bool_true", True),
                 ("raising_eq", _RaisingEqRev()),
                 ("lying_int_sub", _LyingIntRev(13)),
             ):

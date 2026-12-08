@@ -49,6 +49,7 @@ from scripts.bench.protocol import (
     refuse_repo_path,
     require,
     resolve_dataset_in_m,
+    shown_value,
 )
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent
@@ -589,50 +590,63 @@ def run_trainable_dataset(
     explicit boolean `in_m`). For datasets marked M, computes the second reading
     (dropping `i_record_genome_ids`) from the identical outer-fold predictions
     with zero refitting. When the export reader stops, the stop names the
-    `export_dir` field and the error's type, never the export's path or values.
+    `export_dir` field and the error's type, never the export's path or values,
+    and keeps no link to the reader's error. Each stop from the revision check to
+    the I-record check prints `redacted` in place of a dataset name or selection
+    role that holds one of the export's sample IDs or of the I-record IDs, read
+    as text.
     """
     require(adapter.mode == MODE_TRAINABLE, f"{adapter.tool}: expected trainable adapter, got {adapter.mode!r}")
 
     outside = _get_outside()
+    load_error = ""
     try:
         ex = outside.Export(str(export_dir))
     except (outside.Refuse, OSError, KeyError, ValueError) as exc:
-        # The reader's error can quote the export's revision or path, so the stop gives the field and the error's
-        # type alone and does not chain it.
-        raise BenchError(f"cannot load export_dir: the export reader stopped with {type(exc).__name__}") from None
+        load_error = type(exc).__name__
+    # The reader's error can quote the export's revision or path, so the stop gives the field and the error's type
+    # alone, and is raised after its block so it keeps no link to that error.
+    require(not load_error, f"cannot load export_dir: the export reader stopped with {load_error}")
 
     dataset = ex.meta["id"]
     sp = ex.meta["species_slug"]
     ab = ex.meta["antibiotic"]
-    require(ex.meta["evaluation_revision"] == EVALUATION_REVISION, f"{dataset}: revision != {EVALUATION_REVISION}")
+    listed = [str(gid) for gid in ex.meta["samples"]]
+    if isinstance(i_record_genome_ids, str):
+        listed.append(i_record_genome_ids)
+    elif isinstance(i_record_genome_ids, (list, tuple, set, frozenset)):
+        listed.extend(str(gid) for gid in i_record_genome_ids)
+    ds = shown_value(dataset, listed, quoted=False)
+    require(ex.meta["evaluation_revision"] == EVALUATION_REVISION, f"{ds}: revision != {EVALUATION_REVISION}")
 
     # Mandatory selection_role read directly from export metadata
     export_role = ex.meta.get("selection_role")
     require(
         export_role is not None,
-        f"{dataset}: export dataset.json missing required selection_role",
+        f"{ds}: export dataset.json missing required selection_role",
     )
     require(
         export_role in VALID_SELECTION_ROLES,
-        f"{dataset}: unknown export selection_role {export_role!r}",
+        f"{ds}: unknown export selection_role {shown_value(export_role, listed)}",
     )
     if selection_role is not None:
-        require(selection_role in VALID_SELECTION_ROLES, f"unknown selection_role {selection_role!r}")
+        require(selection_role in VALID_SELECTION_ROLES, f"unknown selection_role {shown_value(selection_role, listed)}")
         require(
             selection_role == export_role,
-            f"{dataset}: caller selection_role {selection_role!r} conflicts with export selection_role {export_role!r}",
+            f"{ds}: caller selection_role {shown_value(selection_role, listed)} conflicts with export selection_role "
+            f"{shown_value(export_role, listed)}",
         )
     assert_selection_allowed(export_role, f"training/tuning trainable adapter {adapter.tool}")
 
-    resolved_in_m = resolve_dataset_in_m(dataset, in_m)
+    resolved_in_m = resolve_dataset_in_m(dataset, in_m, listed_ids=listed)
     if resolved_in_m:
         require(
             i_record_genome_ids is not None,
-            f"{dataset}: marked M dataset requires i_record_genome_ids for second reading (docs/assumption-plan-corrections.md)",
+            f"{ds}: marked M dataset requires i_record_genome_ids for second reading (docs/assumption-plan-corrections.md)",
         )
         i_set = set(i_record_genome_ids)
         cohort_set = set(ex.meta["samples"])
-        require(i_set <= cohort_set, f"{dataset}: i_record_genome_ids contains genome(s) outside export cohort")
+        require(i_set <= cohort_set, f"{ds}: i_record_genome_ids contains genome(s) outside export cohort")
     else:
         i_set = set()
 

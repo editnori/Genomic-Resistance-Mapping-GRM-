@@ -193,6 +193,9 @@ class VocabularyTests(unittest.TestCase):
             (held_name, f"true_{gid}", [gid], f"{held_name}: in_m must be bool or None, got redacted"),
             (held_name, "true", [gid], f"{held_name}: in_m must be bool or None, got 'true'"),
             (held_name, 1, [gid], f"{held_name}: in_m must be bool or None, got int"),
+            # A listed ID with a tab, held in the name as its own repr spelling (a backslash and `t`).
+            (f"synthetic_sp__{gid}\\t1", 0, [f"{gid}\t1"], "redacted: in_m must be bool or None, got int"),
+            (held_name, f"true_{gid}\\t1", [f"{gid}\t1"], f"{held_name}: in_m must be bool or None, got redacted"),
         ):
             with self.subTest(stop=expected):
                 with self.assertRaises(ValueError) as ctx:
@@ -405,6 +408,10 @@ class VocabularyTests(unittest.TestCase):
                 self.assertEqual(str(ctx.exception), expected)
                 printed = "".join(traceback.format_exception(ctx.exception))
                 self.assertNotIn(str(val) if isinstance(val, str) else gid, printed)
+                # The parser's error is neither the stop's cause nor kept as its context, where a logger could
+                # still print it.
+                self.assertIsNone(ctx.exception.__cause__)
+                self.assertIsNone(ctx.exception.__context__)
 
     def test_time_provenance_label_stops_list_allowed_labels_and_never_print_the_label(self):
         """The prospective-label stop and the unknown-label stop say what was wrong and list the 4 allowed labels,
@@ -674,6 +681,42 @@ class AdapterRegistryTests(unittest.TestCase):
                     if held_id is not None:
                         self.assertNotIn(held_id, "".join(traceback.format_exception(ctx.exception)))
 
+            # A stop before the genome lists are read names the file as `fold file`, never its path or text, and
+            # gives a count, a field name, or a type and length; it keeps no link to the parser's error. The path
+            # and every value below hold a made-up ID. A drawn scheme is a committed name and still prints.
+            path_id = synthetic_genome_ids(1, seed=4433)[0]
+            id_dir = tdir / f"folds_{path_id}"
+            id_dir.mkdir()
+            base = {"format": FOLD_FILE_FORMAT, "dataset": clean, "scheme": "study-whole", **full}
+            for case, body, expected in (
+                ("parse_json", f'{{"format": "{path_id}"'.encode(), "fold file: parse error: JSONDecodeError"),
+                ("parse_utf8", b"\xff" + path_id.encode(), "fold file: parse error: UnicodeDecodeError"),
+                ("root", json.dumps([path_id]).encode(), "fold file: root must be an object"),
+                ("unknown", json.dumps({**base, path_id: 1, f"x_{path_id}": 2}).encode(),
+                 "fold file: 2 unknown field(s)"),
+                ("missing", json.dumps({k: v for k, v in base.items() if k != "unused"}).encode(),
+                 "fold file: missing fields ['unused']"),
+                ("format", json.dumps({**base, "format": f"{FOLD_FILE_FORMAT}-{path_id}"}).encode(),
+                 f"fold file format must be {FOLD_FILE_FORMAT!r}, got str of length {len(FOLD_FILE_FORMAT) + 1 + len(path_id)}"),
+                ("format_number", json.dumps({**base, "format": 1}).encode(),
+                 f"fold file format must be {FOLD_FILE_FORMAT!r}, got int"),
+                ("scheme", json.dumps({**base, "scheme": path_id}).encode(),
+                 f"fold file scheme must be 1 to 48 lowercase letters, digits and hyphens, got str of length {len(path_id)}"),
+                ("scheme_list", json.dumps({**base, "scheme": [path_id]}).encode(),
+                 "fold file scheme must be 1 to 48 lowercase letters, digits and hyphens, got list"),
+                ("scheme_drawn", json.dumps({**base, "scheme": "random"}).encode(),
+                 "fold file scheme 'random' conflicts with drawn split name"),
+            ):
+                with self.subTest(fold_file_early_stop=case):
+                    ff_path = id_dir / f"{case}_{path_id}.json"
+                    ff_path.write_bytes(body)
+                    with self.assertRaises(BenchError) as ctx:
+                        load_fold_file(ff_path, expected_dataset=clean, sample_ids=gids)
+                    self.assertEqual(str(ctx.exception), expected)
+                    self.assertIsNone(ctx.exception.__cause__)
+                    self.assertIsNone(ctx.exception.__context__)
+                    self.assertNotIn(path_id, "".join(traceback.format_exception(ctx.exception)))
+
         # Kills P10: non-deduplicated external cohort rejected
         ext_cohort = {
             "format": EXTERNAL_COHORT_FORMAT,
@@ -708,6 +751,39 @@ class AdapterRegistryTests(unittest.TestCase):
             with self.subTest(empty_cohort_name=empty_name):
                 with self.assertRaisesRegex(BenchError, "missing cohort_name"):
                     validate_external_cohort(dict(valid_ext, cohort_name=empty_name), allow_selection=False)
+
+        # The format, role, species and antibiotic stops print `redacted` for a value that holds one of the
+        # cohort's samples and still print a clean value; with no samples listed they print the type name alone.
+        fmt_text = repr(EXTERNAL_COHORT_FORMAT)
+        role_stop = "external validation cohort must declare selection_role='evaluation_only', got"
+        tab_id = f"{gids[3]}\t1"
+        for case, changes, held_id, expected in (
+            ("format_id", {"format": f"{EXTERNAL_COHORT_FORMAT}-{gids[0]}"}, gids[0],
+             f"external cohort format redacted != {fmt_text}"),
+            ("format_clean", {"format": "grm-external-cohort-v0"}, None,
+             f"external cohort format 'grm-external-cohort-v0' != {fmt_text}"),
+            ("role_id", {"selection_role": f"evaluation_only_{gids[1]}"}, gids[1], f"{role_stop} redacted"),
+            ("role_clean", {"selection_role": "internal_cv"}, None, f"{role_stop} 'internal_cv'"),
+            ("species_id", {"species_slug": f"sp_{gids[2]}"}, gids[2], "invalid species_slug redacted"),
+            ("species_clean", {"species_slug": "Synthetic_Species"}, None, "invalid species_slug 'Synthetic_Species'"),
+            ("antibiotic_id", {"antibiotic": f"drug_{gids[3]}"}, gids[3],
+             "external cohort antibiotic redacted not in src/drugs.rs"),
+            ("antibiotic_clean", {"antibiotic": "synthetic_drug"}, None,
+             "external cohort antibiotic 'synthetic_drug' not in src/drugs.rs"),
+            ("antibiotic_tab_id", {"samples": [*gids[:3], tab_id], "antibiotic": f"drug_{gids[3]}\\t1"}, gids[3],
+             "external cohort antibiotic redacted not in src/drugs.rs"),
+            ("format_no_samples", {"samples": None, "format": f"x_{gids[0]}"}, gids[0],
+             f"external cohort format str != {fmt_text}"),
+            ("role_empty_samples", {"samples": [], "selection_role": "internal_cv"}, None, f"{role_stop} str"),
+            ("species_text_samples", {"samples": gids[2], "species_slug": f"sp_{gids[2]}"}, gids[2],
+             "invalid species_slug str"),
+        ):
+            with self.subTest(external_cohort_stop=case):
+                with self.assertRaises(BenchError) as ctx:
+                    validate_external_cohort(dict(valid_ext, **changes), allow_selection=False)
+                self.assertEqual(str(ctx.exception), expected)
+                if held_id is not None:
+                    self.assertNotIn(held_id, "".join(traceback.format_exception(ctx.exception)))
 
 
 if __name__ == "__main__":
