@@ -124,7 +124,7 @@ def read_genome_calls_jsonl(path: Path | str) -> list[dict[str, Any]]:
                 rec = json.loads(line)
             except json.JSONDecodeError:
                 bad_json = True
-            # The parser's error quotes the line, so the stop gives the line number alone, and is raised after its
+            # The parser's error holds the line, so the stop gives the line number alone, and is raised after its
             # block so it keeps no link to that error.
             require(not bad_json, f"genome_calls.jsonl line {lineno}: invalid JSON")
             validate_genome_call_record(rec)
