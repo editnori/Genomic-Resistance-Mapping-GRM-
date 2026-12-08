@@ -1737,8 +1737,13 @@ def scan_text_zero_id(
     known_genome_ids: set[str] | None = None,
     species_json_paths: list[Path | str] | None = None,
     label: str = "file",
+    decoded_text: str | None = None,
 ) -> dict[str, int]:
-    """Scan arbitrary text written by a unit for banned patterns and every known genome ID."""
+    """Scan arbitrary text written by a unit for banned patterns and every known genome ID.
+
+    `decoded_text`, when given, holds a JSON document's decoded keys and string values, and is scanned for known
+    genome IDs too.
+    """
     for pat_label, pat in BANNED_PATTERNS:
         hits = len(pat.findall(raw_text))
         require(hits == 0, f"{label} hygiene violation: {hits} hit(s) matching banned pattern {pat_label}")
@@ -1750,13 +1755,34 @@ def scan_text_zero_id(
 
     genome_hits = 0
     if ids:
-        # Match known ID tokens across all tested shapes and delimited contexts (plus scan.py dot-token rule)
-        genome_hits = count_known_id_hits(raw_text, ids)
-        scan_hits = sum(1 for m in scan.TOKEN.finditer(raw_text) if m.group(0) in ids)
-        genome_hits = max(genome_hits, scan_hits)
+        # Match known ID tokens across all tested shapes and delimited contexts (plus scan.py dot-token rule).
+        # JSON escaping respells an ID that holds a quote, a backslash, a control character or a non-ASCII
+        # character, so the decoded strings are scanned as well as the raw text.
+        for text in (raw_text,) if decoded_text is None else (raw_text, decoded_text):
+            text_hits = max(
+                count_known_id_hits(text, ids),
+                sum(1 for m in scan.TOKEN.finditer(text) if m.group(0) in ids),
+            )
+            genome_hits = max(genome_hits, text_hits)
         require(genome_hits == 0, f"zero-ID scan violation: {genome_hits} genome id hit(s) in {label}")
 
     return {"genome_id_hits": genome_hits, "banned_pattern_hits": 0}
+
+
+def _json_strings(obj: Any) -> list[str]:
+    """Every string key and string value of a decoded JSON document, in document order."""
+    found: list[str] = []
+    if isinstance(obj, str):
+        found.append(obj)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                found.append(k)
+            found.extend(_json_strings(v))
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            found.extend(_json_strings(item))
+    return found
 
 
 def _walk_keys(obj: Any, path: str = "$") -> list[str]:
@@ -1784,7 +1810,9 @@ def check_zero_id_hygiene(
     with hyphens, letters with underscores, pure numeric, dot-separated numeric,
     plain alphanumeric, and punctuation-bearing tokens) and tested delimited
     contexts, any banned sequence/accession shape, any unlisted top-level key,
-    or any forbidden nested key. Never prints matched genome IDs.
+    or any forbidden nested key. Known IDs are matched in the raw JSON text and
+    in the decoded keys and string values, so an ID that JSON escaping respells
+    still stops. Never prints matched genome IDs.
     """
     if isinstance(doc_or_path, (Path, str)):
         p = Path(doc_or_path)
@@ -1809,6 +1837,7 @@ def check_zero_id_hygiene(
         known_genome_ids=known_genome_ids,
         species_json_paths=species_json_paths,
         label="result",
+        decoded_text="\n".join(_json_strings(doc)),
     )
     return {
         "genome_id_hits": counts["genome_id_hits"],

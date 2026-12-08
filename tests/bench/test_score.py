@@ -1192,7 +1192,39 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                     score_pretrained_cohort(adapter, [ep_s], split_scheme="study-whole", time_provenance=prov)
                 self.assertNotIn(dash_ids[8], str(stop.exception))
 
-        # 6. Unlisted top-level key (reports count only, zero key names echoed)
+        # 6. JSON escaping respells an ID that holds a quote, a backslash, a control character or a non-ASCII
+        # character. Each such ID still stops the scan in a string value, in a key, in a written file, and in the
+        # scorer's own final scan of an external cohort that lists it, and no stop prints it.
+        esc_fill = synthetic_genome_ids(11, seed=906, prefix="syn_esc")
+        for kind, sid in (("quote", 'syn"esc"one'), ("backslash", "syn\\esc\\two"), ("tab", "syn\tesc\tthree"),
+                          ("non-ASCII", "syn-esc-f\u00f6ur")):
+            in_value = copy.deepcopy(doc)
+            in_value["genotype_to_drug_rule"] += " " + sid
+            in_key = copy.deepcopy(doc)
+            in_key["adapter_hashes"][sid] = "0" * 64
+            for place, leaked in (("string value", in_value), ("key", in_key)):
+                with self.subTest(escaped_id=kind, place=place):
+                    with self.assertRaisesRegex(BenchError, "genome id hit") as stop:
+                        check_zero_id_hygiene(leaked, known_genome_ids={sid})
+                    self.assertNotIn(sid, str(stop.exception))
+            with self.subTest(escaped_id=kind, place="written file"), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "result.json"
+                out.write_bytes(canonical_json_bytes(in_value))
+                with self.assertRaisesRegex(BenchError, "genome id hit") as stop:
+                    check_zero_id_hygiene(out, known_genome_ids={sid})
+                self.assertNotIn(sid, str(stop.exception))
+            with self.subTest(escaped_id=kind, place="final scan"):
+                ext = {"format": EXTERNAL_COHORT_FORMAT, "cohort_name": "synth-esc", "dataset": f"synth {sid}",
+                       "species_slug": "mycobacterium_tuberculosis", "antibiotic": "rifampin",
+                       "selection_role": SELECTION_ROLE_EVAL_ONLY, "deduplicated": True, "samples": [sid, *esc_fill],
+                       "resistant": [i % 2 == 0 for i in range(12)], "lineage": [i % 4 for i in range(12)]}
+                ext_ep = project_onto_external_cohort(adapter, [], ext, in_m=False)
+                with self.assertRaisesRegex(BenchError, "genome id hit") as stop:
+                    score_pretrained_cohort(adapter, [ext_ep], split_scheme="external:synth-esc",
+                                            time_provenance={"label": TIME_PROVENANCE_EXTERNAL_RETRO})
+                self.assertNotIn(sid, str(stop.exception))
+
+        # 7. Unlisted top-level key (reports count only, zero key names echoed)
         extra_top = copy.deepcopy(doc)
         extra_top["unexpected_field"] = 1
         with self.assertRaisesRegex(BenchError, r"1 unlisted top-level key\(s\)") as cm_extra:
