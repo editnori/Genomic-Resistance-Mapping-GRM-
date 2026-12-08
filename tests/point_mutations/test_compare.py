@@ -1270,6 +1270,71 @@ class CompareEndToEndTests(unittest.TestCase):
             self.assertEqual(out_buf.getvalue(), "")
             self.assertFalse(out_path.exists())
 
+    def _assert_matrix_bin_refused(self, export_dir: Path, out_path: Path, expected: str) -> None:
+        """ExportDataset and main() each refuse the export with exactly `expected`; main() exits 1 with no stdout and no report."""
+        with self.assertRaises(CMP.Refuse) as caught:
+            CMP.ExportDataset(export_dir)
+        self.assertEqual(str(caught.exception), expected)
+        err_buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_buf), mock.patch.object(sys, "stdout", io.StringIO()) as out_buf:
+            rc = CMP.main([
+                "run",
+                "--export",
+                str(export_dir),
+                "--scheme",
+                "lineage",
+                "--seed",
+                "42",
+                "--out",
+                str(out_path),
+            ])
+        self.assertEqual(rc, 1)
+        self.assertEqual(err_buf.getvalue(), f"compare.py: refused: {expected}\n")
+        self.assertEqual(out_buf.getvalue(), "")
+        self.assertFalse(out_path.exists())
+
+    def test_cli_and_export_say_matrix_bin_link_loop_and_link_through_file_cannot_be_read(self):
+        """A matrix.bin link to itself, or a link through a regular file, is refused as cannot read, with the error's type."""
+        # The kernel refuses both opens for any user, user 0 included, so no hook stands in for the error.
+        cases = (
+            ("link_loop", "matrix.bin", "OSError"),
+            ("link_through_file", "dataset.json/matrix.bin", "NotADirectoryError"),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            for case_name, link_target, error_type in cases:
+                with self.subTest(case=case_name):
+                    fx = build_synthetic_dataset(td_path / case_name)
+                    mpath = fx["export_dir"] / "matrix.bin"
+                    mpath.unlink()
+                    os.symlink(link_target, mpath)
+                    self._assert_matrix_bin_refused(
+                        fx["export_dir"],
+                        td_path / f"report_{case_name}.json",
+                        f"cannot read matrix.bin in {fx['export_dir']}: {error_type}",
+                    )
+
+    def test_cli_and_export_say_absent_matrix_bin_or_link_to_nothing_is_missing(self):
+        """A matrix.bin that is not there, or a link to a file that is not there, is refused as missing."""
+        cases = (
+            ("absent", None),
+            ("link_to_nothing", "no_such_matrix.bin"),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            for case_name, link_target in cases:
+                with self.subTest(case=case_name):
+                    fx = build_synthetic_dataset(td_path / case_name)
+                    mpath = fx["export_dir"] / "matrix.bin"
+                    mpath.unlink()
+                    if link_target is not None:
+                        os.symlink(link_target, mpath)
+                    self._assert_matrix_bin_refused(
+                        fx["export_dir"],
+                        td_path / f"report_{case_name}.json",
+                        f"missing matrix.bin in {fx['export_dir']}",
+                    )
+
     def test_cli_and_loaders_refuse_huge_int_and_deep_nesting_without_traceback(self):
         script = SCRIPTS_DIR / "compare.py"
         with tempfile.TemporaryDirectory() as td:
