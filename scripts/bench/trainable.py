@@ -588,7 +588,8 @@ def run_trainable_dataset(
     stopping on unknown datasets outside the 274 unless the caller states an
     explicit boolean `in_m`). For datasets marked M, computes the second reading
     (dropping `i_record_genome_ids`) from the identical outer-fold predictions
-    with zero refitting.
+    with zero refitting. When the export reader stops, the stop names the
+    `export_dir` field and the error's type, never the export's path or values.
     """
     require(adapter.mode == MODE_TRAINABLE, f"{adapter.tool}: expected trainable adapter, got {adapter.mode!r}")
 
@@ -596,7 +597,9 @@ def run_trainable_dataset(
     try:
         ex = outside.Export(str(export_dir))
     except (outside.Refuse, OSError, KeyError, ValueError) as exc:
-        raise BenchError(f"cannot load export {export_dir}: {exc}") from exc
+        # The reader's error can quote the export's revision or path, so the stop gives the field and the error's
+        # type alone and does not chain it.
+        raise BenchError(f"cannot load export_dir: the export reader stopped with {type(exc).__name__}") from None
 
     dataset = ex.meta["id"]
     sp = ex.meta["species_slug"]
