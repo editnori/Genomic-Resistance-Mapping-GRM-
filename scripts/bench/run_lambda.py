@@ -70,6 +70,7 @@ from scripts.bench.protocol import (
     validate_time_provenance,
 )
 from scripts.bench.score import (
+    _json_strings,
     check_zero_id_hygiene,
     find_known_id_spans,
     scan_text_zero_id,
@@ -95,11 +96,24 @@ def _cpu_seconds() -> float:
     return float(t.user + t.system)
 
 
+def _known_id_spellings(known_genome_ids: set[str]) -> set[str]:
+    """Each known genome ID with its `repr` spelling and its JSON spellings, with and without ASCII escapes."""
+    spellings: set[str] = set()
+    for gid in known_genome_ids:
+        if isinstance(gid, str) and gid:
+            spellings.update((gid, repr(gid)[1:-1], json.dumps(gid)[1:-1], json.dumps(gid, ensure_ascii=False)[1:-1]))
+    return spellings
+
+
 def scrub_genome_ids(text: str, known_genome_ids: set[str] | None = None) -> str:
-    """Scrub known genome IDs across all tested token shapes and delimited contexts from failure logs/sentinels."""
+    """Scrub known genome IDs across all tested token shapes and delimited contexts from failure logs/sentinels.
+
+    An error that prints an ID through `repr` or JSON respells a backslash, a quote, a control character or a
+    non-ASCII character, so each ID's `repr` spelling and JSON spellings are scrubbed as well as the ID itself.
+    """
     if not known_genome_ids:
         return text
-    spans = find_known_id_spans(text, known_genome_ids)
+    spans = find_known_id_spans(text, _known_id_spellings(known_genome_ids))
     if not spans:
         return text
     parts: list[str] = []
@@ -110,6 +124,18 @@ def scrub_genome_ids(text: str, known_genome_ids: set[str] | None = None) -> str
         pos = end
     parts.append(text[pos:])
     return "".join(parts)
+
+
+def _decoded_json_strings(text: str) -> list[str] | None:
+    """The decoded keys and string values of `text`, or None when it does not parse as JSON or nests too deep to read.
+
+    JSON escaping respells an ID that holds a quote, a backslash, a control character or a non-ASCII character, so
+    the hygiene scan reads these strings as well as the raw text.
+    """
+    try:
+        return _json_strings(json.loads(text))
+    except (ValueError, RecursionError):
+        return None
 
 
 def load_known_ids_file(path: Path | str) -> set[str]:
@@ -1655,10 +1681,12 @@ class LambdaRunner:
         explicit_result_set = set(verified_hashes.keys())
         manifest_hygiene_exc: Exception | None = None
         try:
+            manifest_text = self.manifest_path.read_text(encoding="utf-8")
             scan_text_zero_id(
-                self.manifest_path.read_text(encoding="utf-8"),
+                manifest_text,
                 known_genome_ids=self.known_genome_ids,
                 label="run-manifest.json",
+                decoded_strings=_decoded_json_strings(manifest_text),
             )
         except Exception as exc:  # noqa: BLE001
             manifest_hygiene_exc = exc
@@ -1692,10 +1720,12 @@ class LambdaRunner:
                 if is_result_json:
                     check_zero_id_hygiene(rp, known_genome_ids=self.known_genome_ids)
                 else:
+                    unit_text = rp.read_text(encoding="utf-8", errors="replace")
                     scan_text_zero_id(
-                        rp.read_text(encoding="utf-8", errors="replace"),
+                        unit_text,
                         known_genome_ids=self.known_genome_ids,
                         label=safe_name,
+                        decoded_strings=_decoded_json_strings(unit_text),
                     )
             except Exception as exc:  # noqa: BLE001
                 unit_hygiene_exc = exc

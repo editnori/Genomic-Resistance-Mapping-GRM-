@@ -37,7 +37,9 @@ from scripts.bench.pretrained import GenomeTask, ProjectedEndpoint
 from scripts.bench.protocol import (
     BenchError,
     SELECTION_ROLE_EVAL_ONLY,
+    SELECTION_ROLE_INTERNAL_CV,
     TIER_SUPPORTED_PRIMARY,
+    TIME_PROVENANCE_EXTERNAL_RETRO,
     TIME_PROVENANCE_RETRO_MODERN_DB,
     TIME_PROVENANCE_RETRO_SAME_DB,
     load_adapter,
@@ -509,7 +511,8 @@ class LambdaRunnerTests(unittest.TestCase):
         """Finding 10 (Ruling 161) + Ruling 163 Findings 3 & 9: scrubs all 6 ID shapes
         across all 7 contexts (42/42 cases), stops all 42/42 runner sidecar cases
         before DONE, refuses result filenames holding a known ID, and requires non-empty
-        known_genome_ids."""
+        known_genome_ids. An ID that repr or JSON escaping respells stops the run in
+        run-manifest.json and in a unit file that is not a result, and FAILED holds no spelling of it."""
         adapter = load_adapter("tbprofiler")
         dot_id = runtime_dot_id(seed=930)
         hyphen_id = "syn-iso-dash-01"
@@ -644,6 +647,113 @@ class LambdaRunnerTests(unittest.TestCase):
             self.assertNotIn(hyphen_id, str(cm_fname.exception))
             self.assertIn("[genome_id]", str(cm_fname.exception))
             self.assertNotIn(hyphen_id, (out_fname / "FAILED").read_text(encoding="utf-8"))
+
+            # 4. repr and JSON escaping respell an ID that holds a backslash, a non-ASCII letter (a \u escape in
+            # ASCII JSON), a quote or a tab. The 5th ID holds a non-ASCII letter beside a control character, so its
+            # repr, JSON and ASCII JSON spellings all differ. Each ID stops the run in run-manifest.json and in a unit
+            # JSON file that is not a result, and no FAILED file or stop holds it in any spelling.
+            respelled = {
+                kind: synthetic_genome_ids(1, seed=936, prefix=f"syn{ch}esc")[0]
+                for kind, ch in (
+                    ("backslash", "\\"),
+                    ("non_ascii", "\u00e5"),
+                    ("quote", '"'),
+                    ("tab", "\t"),
+                    ("non_ascii_and_control", "\u00e5\x1f"),
+                )
+            }
+            esc_known = known_ids | set(respelled.values())
+
+            def assert_no_spelling(sid, *texts):
+                for spelled in {sid, repr(sid)[1:-1], json.dumps(sid)[1:-1], json.dumps(sid, ensure_ascii=False)[1:-1]}:
+                    for text in texts:
+                        self.assertNotIn(spelled, text)
+
+            def run_respelled(out_case, exec_unit, split_scheme="lineage", prov_label=TIME_PROVENANCE_RETRO_SAME_DB,
+                              selection_role=SELECTION_ROLE_INTERNAL_CV):
+                runner = LambdaRunner(
+                    adapter,
+                    out_case,
+                    split_scheme=split_scheme,
+                    time_provenance={"label": prov_label},
+                    selection_role=selection_role,
+                    offline=True,
+                    db_path=db_file,
+                    expected_db_sha256=db_sha,
+                    known_genome_ids=esc_known,
+                )
+                with self.assertRaises(BenchError) as cm_esc:
+                    runner.run([WorkUnit("u1", "ok")], exec_unit)
+                self.assertFalse((out_case / "DONE").exists())
+                return str(cm_esc.exception), (out_case / "FAILED").read_text(encoding="utf-8")
+
+            def write_clean(unit, env, rdir):
+                res_p = rdir / "clean.result.json"
+                write_result_atomic(res_p, clean_doc, known_genome_ids=esc_known)
+                return res_p
+
+            for kind, sid in respelled.items():
+                with self.subTest(respelled_in="run-manifest.json", kind=kind):
+                    stop, failed_text = run_respelled(
+                        tdir / f"respelled_manifest_{kind}",
+                        write_clean,
+                        split_scheme=f"external:synth-{sid}",
+                        prov_label=TIME_PROVENANCE_EXTERNAL_RETRO,
+                        selection_role=SELECTION_ROLE_EVAL_ONLY,
+                    )
+                    self.assertIn("genome id hit", stop)
+                    self.assertTrue(failed_text.startswith("step=hygiene:run-manifest.json\n"))
+                    assert_no_spelling(sid, stop, failed_text)
+
+                for note_name in ("u1.notes.json", "u1.notes.txt"):
+                    with self.subTest(respelled_in=note_name, kind=kind):
+                        note = json.dumps({"note": f"synth {sid}"})
+
+                        def write_clean_plus_note(unit, env, rdir, name=note_name, note=note):
+                            res_p = write_clean(unit, env, rdir)
+                            (rdir / name).write_text(note + "\n", encoding="utf-8")
+                            return res_p
+
+                        stop, failed_text = run_respelled(tdir / f"respelled_{note_name}_{kind}", write_clean_plus_note)
+                        self.assertIn("genome id hit", stop)
+                        self.assertTrue(failed_text.startswith(f"step=hygiene:{note_name}\n"))
+                        assert_no_spelling(sid, stop, failed_text)
+
+                with self.subTest(respelled_in="FAILED", kind=kind):
+                    error = f"synth {sid} as {sid!r}, {json.dumps(sid)} or {json.dumps(sid, ensure_ascii=False)}"
+
+                    def raise_respelled(unit, env, rdir, error=error):
+                        raise RuntimeError(error)
+
+                    out_case = tdir / f"respelled_failed_{kind}"
+                    stop, failed_text = run_respelled(out_case, raise_respelled)
+                    mark_text = (out_case / "checkpoints" / "u1.FAILED").read_text(encoding="utf-8")
+                    scrubbed = "RuntimeError: synth [genome_id] as '[genome_id]', \"[genome_id]\" or \"[genome_id]\""
+                    self.assertEqual(failed_text, f"step=unit:u1\nerror={scrubbed}\n")
+                    self.assertEqual(mark_text, f"unit=u1\nerror={scrubbed}\n")
+                    self.assertEqual(stop, f"unit u1 failed: {scrubbed}")
+
+            # A unit file nested too deep to decode keeps the raw scan alone, so the run still closes. 5,000 levels
+            # parse but are too deep to walk, and 100,000 levels do not parse.
+            for depth in (5_000, 100_000):
+                with self.subTest(deep_unit_file=depth):
+                    deep_runner = LambdaRunner(
+                        adapter,
+                        tdir / f"deep_unit_file_{depth}",
+                        split_scheme="lineage",
+                        time_provenance={"label": TIME_PROVENANCE_RETRO_SAME_DB},
+                        offline=True,
+                        db_path=db_file,
+                        expected_db_sha256=db_sha,
+                        known_genome_ids=esc_known,
+                    )
+
+                    def write_clean_plus_deep(unit, env, rdir, depth=depth):
+                        res_p = write_clean(unit, env, rdir)
+                        (rdir / "u1.deep.txt").write_text("[" * depth + "]" * depth + "\n", encoding="utf-8")
+                        return res_p
+
+                    self.assertEqual(deep_runner.run([WorkUnit("u1", "ok")], write_clean_plus_deep)["status"], "DONE")
 
     def test_ruling165_finding8_and_p5_folder_component_id_refused_and_exception_scrubbed(self):
         """Ruling 165 Finding 8 + kills P5 (F44):
