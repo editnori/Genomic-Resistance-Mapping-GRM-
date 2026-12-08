@@ -245,6 +245,28 @@ def _make_endpoint(
     )
 
 
+def _make_trainable_run(species_slug: str, drug: str, tier: str, reason: object, **counts: int) -> dict[str, object]:
+    """1 made-up xgboost run of 1 fold; every count not given is 0."""
+    fold = {
+        "fold": 0, "tp": 0, "fp": 0, "tn": 0, "fn": 0, "no_call_r": 0, "no_call_s": 0,
+        "i_r": 0, "i_s": 0, "failure_r": 0, "failure_s": 0,
+    }
+    fold.update(counts)
+    fold["n"] = sum(v for k, v in fold.items() if k != "fold")
+    return {
+        "tool": "xgboost",
+        "dataset": f"{species_slug}__{drug}",
+        "species_slug": species_slug,
+        "canonical_drug": drug,
+        "split_scheme": "lineage",
+        "selection_role": SELECTION_ROLE_INTERNAL_CV,
+        "support_tier": tier,
+        "unsupported_reason": reason,
+        "in_m": False,
+        "folds": [fold],
+    }
+
+
 class StatisticalPrimitivesTests(unittest.TestCase):
     def test_clopper_pearson_exact_binomial_tails_and_tested_cap(self):
         """Finding 3: exact small-n tails, valid bounds at tested cap 10,000,000,
@@ -5734,7 +5756,8 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         """An unsupported trainable run reads `unsupported:<its reason>` in both readings,
         as a pretrained one does, even with 25 or more calls in each class. An unavailable
         run keeps `unavailable:<reason>`, and a primary run under 25 calls in a class keeps
-        `below_min_class_25`."""
+        `below_min_class_25`. An ungraded or proxy run reads as a primary run does, and keeps the
+        reason `-` on its row with or without the key."""
         prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
         xgb = load_adapter("xgboost")
         with tempfile.TemporaryDirectory() as tmp:
@@ -5815,6 +5838,179 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         self.assertEqual((steady_counts["called_r"], steady_counts["called_s"]), (30, 30))
         marked_second = marked_ep["m_readings"]["without_i_records"]["counts"]
         self.assertEqual((marked_second["called_r"], marked_second["called_s"]), (29, 29))
+
+        # Ungraded and proxy runs: 24 resistant and 25 susceptible calls (below), or 25 and 25 (at).
+        # The ungraded run at 25 and the proxy run below carry no unsupported_reason key.
+        def _no_reason_key(run: dict[str, object]) -> dict[str, object]:
+            return {k: v for k, v in run.items() if k != "unsupported_reason"}
+
+        below, at = [_fold(tp=20, fn=4, tn=23, fp=2)], [_fold(tp=21, fn=4, tn=23, fp=2)]
+        floor = _endpoints([
+            _run("synth_species_qg", TIER_SUPPORTED_UNGRADED, "-", below),
+            _no_reason_key(_run("synth_species_qh", TIER_SUPPORTED_UNGRADED, "-", at)),
+            _no_reason_key(_run("synth_species_qi", TIER_PROXY_CLASS, "-", below)),
+            _run("synth_species_qj", TIER_PROXY_CLASS, "-", at),
+        ])
+        for name, slug, label in (
+            ("ungraded below", "synth_species_qg", "below_min_class_25"),
+            ("ungraded at", "synth_species_qh", None),
+            ("proxy below", "synth_species_qi", "below_min_class_25"),
+            ("proxy at", "synth_species_qj", None),
+        ):
+            with self.subTest(run=name):
+                ep = floor[slug]
+                self.assertIs(ep["eligible_common_support"], label is None)
+                self.assertEqual(ep["ineligible_reason"], label)
+                self.assertIs(ep["m_readings"]["all_scored"]["eligible_common_support"], label is None)
+                self.assertEqual(ep["m_readings"]["all_scored"]["ineligible_reason"], label)
+                self.assertEqual(ep["unsupported_reason"], "-")
+
+    def test_tier_counts_and_summaries_take_unequal_tiers_with_an_ineligible_run(self):
+        """Both cohort scorers count 4 primary, 3 ungraded, 2 proxy and 1 unsupported run, 1
+        ineligible in each tier, and each tier summary takes its own tier's runs: its total,
+        eligible count, species count and median sensitivity."""
+        prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
+        # Each run has 30 resistant and 30 susceptible genomes, with tn 28 and fp 2. A number is
+        # tp, with fn 30 - tp; None is the tier's ineligible run: tp 24, fn 0 and 6 resistant
+        # no calls, under the 25-call floor.
+        layout = (
+            ("synth_species_qa", "tetracycline", TIER_SUPPORTED_PRIMARY, 27),
+            ("synth_species_qa", "ampicillin", TIER_SUPPORTED_PRIMARY, 24),
+            ("synth_species_qb", "tetracycline", TIER_SUPPORTED_PRIMARY, 21),
+            ("synth_species_qc", "tetracycline", TIER_SUPPORTED_PRIMARY, None),
+            ("synth_species_qd", "tetracycline", TIER_SUPPORTED_UNGRADED, 18),
+            ("synth_species_qe", "tetracycline", TIER_SUPPORTED_UNGRADED, 15),
+            ("synth_species_qf", "tetracycline", TIER_SUPPORTED_UNGRADED, None),
+            ("synth_species_qg", "tetracycline", TIER_PROXY_CLASS, 12),
+            ("synth_species_qh", "tetracycline", TIER_PROXY_CLASS, None),
+            ("synth_species_qi", "tetracycline", TIER_UNSUPPORTED, 27),
+        )
+
+        def _counts(tp: int | None) -> dict[str, int]:
+            return {"tp": 24, "fn": 0, "no_call_r": 6} if tp is None else {"tp": tp, "fn": 30 - tp}
+
+        runs = [
+            _make_trainable_run(sp, drug, tier, "synth_registry_reason" if tier == TIER_UNSUPPORTED else "-",
+                                tn=28, fp=2, **_counts(tp))
+            for sp, drug, tier, tp in layout
+        ]
+        eps = [
+            _make_endpoint(f"{sp}__{drug}", sp, drug, tier, tn=28, id_seed=4201 + i, in_m=False,
+                           unsupported_reason="synth_registry_reason" if tier == TIER_UNSUPPORTED else "-",
+                           **{k: v for k, v in _counts(tp).items() if k != "fn"})
+            for i, (sp, drug, tier, tp) in enumerate(layout)
+        ]
+        doc_trainable = score_trainable_cohort(
+            load_adapter("xgboost"), runs, split_scheme="lineage", time_provenance=prov, n_resamples=40
+        )
+        doc_pre = score_pretrained_cohort(
+            load_adapter("tbprofiler"),
+            eps,
+            split_scheme="lineage",
+            time_provenance=prov,
+            n_resamples=40,
+            known_genome_ids={g for ep in eps for g in ep.genome_ids},
+        )
+
+        # Expected values worked by hand from the layout. Rows: 10 runs of 60 = 600. Called: 600 less
+        # 3 ineligible runs' 6 no calls = 582, or 522 for pretrained, whose unsupported endpoint calls
+        # none of its 60. Primary called: 60 + 60 + 60 + 54 = 234 of 240. Sensitivity medians: primary
+        # 27, 24 and 21 of 30 give 0.8; ungraded 18 and 15 give 0.55; proxy 12 gives 0.4.
+        tiers = {
+            "total_datasets": 10,
+            "supported_primary_datasets": 4,
+            "eligible_primary_datasets": 3,
+            "supported_ungraded_datasets": 3,
+            "proxy_class_datasets": 2,
+            "unsupported_datasets": 1,
+            "unsupported_reasons": {"synth_registry_reason": 1},
+            "total_genome_drug_rows": 600,
+            "no_call_rows": 18,
+            "i_rows": 0,
+            "failure_rows": 0,
+            "supported_primary_call_rate": _r12(234 / 240),
+        }
+        summaries = {
+            "summary_primary": (TIER_SUPPORTED_PRIMARY, 4, 3, 2, 0.8),
+            "summary_ungraded": (TIER_SUPPORTED_UNGRADED, 3, 2, 2, 0.55),
+            "summary_proxy_class": (TIER_PROXY_CLASS, 2, 1, 1, 0.4),
+        }
+        for scorer, doc, called, unsupported_rows in (
+            ("trainable", doc_trainable, 582, 0),
+            ("pretrained", doc_pre, 522, 60),
+        ):
+            with self.subTest(scorer=scorer, part="coverage"):
+                self.assertEqual(
+                    doc["full_denominator_coverage"],
+                    {
+                        **tiers,
+                        "called_rows": called,
+                        "unsupported_rows": unsupported_rows,
+                        "full_cohort_call_rate": _r12(called / 600),
+                    },
+                )
+            for key, expected in summaries.items():
+                with self.subTest(scorer=scorer, part=key):
+                    s = doc[key]
+                    self.assertEqual(
+                        (s["support_tier"], s["total_endpoints"], s["eligible_endpoints"], s["species_count"],
+                         s["metrics"]["sensitivity"]["median"]),
+                        expected,
+                    )
+
+    def test_unsupported_run_with_no_text_reason_stops_both_scorers(self):
+        """Both cohort scorers stop with a BenchError naming the dataset, never the reason, when an
+        unsupported run's reason is a list, None, a number, empty or "-", or a trainable run has no
+        reason key. The bad run sits between a primary run with "-" and an unsupported run with text."""
+        prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
+        xgb, tbp = load_adapter("xgboost"), load_adapter("tbprofiler")
+        stop_text = "synth_species_qb__tetracycline: the unsupported reason is missing or not text"
+        no_key = object()
+        cases = (
+            ("list", ["synth_registry_reason"]),
+            ("none", None),
+            ("number", 7),
+            ("empty", ""),
+            ("dash", "-"),
+            ("no key", no_key),
+        )
+        for name, reason in cases:
+            runs = [
+                _make_trainable_run(sp, "tetracycline", tier, r, tp=27, fn=3, tn=28, fp=2)
+                for sp, tier, r in (
+                    ("synth_species_qa", TIER_SUPPORTED_PRIMARY, "-"),
+                    ("synth_species_qb", TIER_UNSUPPORTED, reason),
+                    ("synth_species_qc", TIER_UNSUPPORTED, "synth_registry_reason"),
+                )
+            ]
+            if reason is no_key:
+                del runs[1]["unsupported_reason"]
+            with self.subTest(scorer="trainable", reason=name):
+                with self.assertRaises(BenchError) as cm:
+                    score_trainable_cohort(xgb, runs, split_scheme="lineage", time_provenance=prov, n_resamples=40)
+                self.assertEqual(str(cm.exception), stop_text)
+            if reason is no_key:
+                continue
+            eps = [
+                _make_endpoint(f"{sp}__tetracycline", sp, "tetracycline", tier, id_seed=seed, in_m=False,
+                               unsupported_reason=r)
+                for sp, tier, r, seed in (
+                    ("synth_species_qa", TIER_SUPPORTED_PRIMARY, "-", 4221),
+                    ("synth_species_qb", TIER_UNSUPPORTED, reason, 4222),
+                    ("synth_species_qc", TIER_UNSUPPORTED, "synth_registry_reason", 4223),
+                )
+            ]
+            with self.subTest(scorer="pretrained", reason=name):
+                with self.assertRaises(BenchError) as cm:
+                    score_pretrained_cohort(
+                        tbp,
+                        eps,
+                        split_scheme="lineage",
+                        time_provenance=prov,
+                        n_resamples=40,
+                        known_genome_ids={g for ep in eps for g in ep.genome_ids},
+                    )
+                self.assertEqual(str(cm.exception), stop_text)
 
 
 if __name__ == "__main__":

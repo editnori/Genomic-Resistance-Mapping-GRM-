@@ -1206,7 +1206,14 @@ def _summarize_tier(
 
 def _full_denominator_coverage(ep_rows: list[dict[str, Any]]) -> dict[str, Any]:
     """Count datasets per support tier and genome-drug rows per call kind over every endpoint row,
-    with the primary call rate over primary rows alone."""
+    with the primary call rate over primary rows alone. Stops when an unsupported row's reason
+    is not text, is empty, or is "-"."""
+    for r in ep_rows:
+        reason = r["unsupported_reason"]
+        require(
+            r["support_tier"] != TIER_UNSUPPORTED or (isinstance(reason, str) and reason not in ("", "-")),
+            f"{r['dataset']}: the unsupported reason is missing or not text",
+        )
     tier_counts = Counter(r["support_tier"] for r in ep_rows)
     unsup_reasons = Counter(r["unsupported_reason"] for r in ep_rows if r["support_tier"] == TIER_UNSUPPORTED)
     tot_rows = sum(r["counts"]["total_n"] for r in ep_rows)
