@@ -787,6 +787,23 @@ class TrainableExecutionAndLeakageTests(unittest.TestCase):
                  f"redacted: {outside_tail}"),
                 ("i_outside_clean", {}, {"in_m": True, "i_record_genome_ids": frozenset({outside_gid})}, BenchError,
                  f"{unk}: {outside_tail}"),
+                # Any iterable that is not text is read once into a list and listed: a generator still reaches the
+                # I-record check with its IDs.
+                ("conflict_i_frozenset", {"id": i_named},
+                 {"selection_role": SELECTION_ROLE_EVAL_ONLY, "i_record_genome_ids": frozenset({outside_gid})},
+                 BenchError, f"redacted: {conflict}"),
+                ("conflict_i_dict", {"id": i_named},
+                 {"selection_role": SELECTION_ROLE_EVAL_ONLY, "i_record_genome_ids": {outside_gid: 1}},
+                 BenchError, f"redacted: {conflict}"),
+                ("conflict_i_dict_keys", {"id": i_named},
+                 {"selection_role": SELECTION_ROLE_EVAL_ONLY, "i_record_genome_ids": {outside_gid: 1}.keys()},
+                 BenchError, f"redacted: {conflict}"),
+                ("conflict_i_generator", {"id": i_named},
+                 {"selection_role": SELECTION_ROLE_EVAL_ONLY, "i_record_genome_ids": (g for g in [outside_gid])},
+                 BenchError, f"redacted: {conflict}"),
+                ("i_outside_i_named_generator", {"id": i_named},
+                 {"in_m": True, "i_record_genome_ids": (g for g in [outside_gid])}, BenchError,
+                 f"redacted: {outside_tail}"),
             )
             outside_mod = _get_outside()
             for idx, (case, changes, kwargs, exc_type, expected) in enumerate(stops):

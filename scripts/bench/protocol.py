@@ -173,6 +173,25 @@ def shown_value(value: Any, listed_ids: Any, *, quoted: bool = True) -> str:
     return repr(text) if quoted else text
 
 
+def read_i_record_ids(i_record_genome_ids: Any) -> tuple[Any, list[str]]:
+    """Read a caller's I-record IDs once, before the first stop that names the dataset: give back the argument to
+    pass on, and the IDs as text, which a stop reads to print `redacted` in place of a name that holds one.
+
+    Text is 1 ID, read whole, and passes on as given. Any other iterable but bytes is read once into a list, which
+    passes on, so a generator still gives every ID. None, bytes and a value that is not iterable pass on as given
+    and list nothing, so each meets the same checks as before."""
+    if isinstance(i_record_genome_ids, str):
+        return i_record_genome_ids, [i_record_genome_ids]
+    if isinstance(i_record_genome_ids, bytes):
+        return i_record_genome_ids, []
+    try:
+        items = iter(i_record_genome_ids)
+    except TypeError:
+        return i_record_genome_ids, []
+    read = list(items)
+    return read, [str(gid) for gid in read]
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
