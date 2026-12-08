@@ -1800,9 +1800,7 @@ def scan_text_zero_id(
         require(hits == 0, f"{label} hygiene violation: {hits} hit(s) matching banned pattern {pat_label}")
 
     scan = _load_scan()
-    ids: set[str] = set(known_ids)
-    for sp_path in species_json_paths or ():
-        ids |= scan.ids_of(str(sp_path))
+    ids: set[str] = set(known_ids) | _species_file_ids(scan, species_json_paths)
 
     genome_hits = 0
     if ids:
@@ -1825,6 +1823,14 @@ def scan_text_zero_id(
         require(genome_hits == 0, f"zero-ID scan violation: {genome_hits} genome id hit(s) in {label}")
 
     return {"genome_id_hits": genome_hits, "banned_pattern_hits": 0}
+
+
+def _species_file_ids(scan: Any, species_json_paths: Any) -> set[Any]:
+    """Every genome ID the species files list, each file read once."""
+    ids: set[Any] = set()
+    for sp_path in species_json_paths or ():
+        ids |= scan.ids_of(str(sp_path))
+    return ids
 
 
 def _text_known_ids(known_genome_ids: Any) -> list[str]:
@@ -1906,7 +1912,8 @@ def check_zero_id_hygiene(
     value alone and in each number as the JSON text writes it, so an ID that
     JSON escaping respells still stops and no match runs across JSON
     punctuation. Never prints matched genome IDs: the known-ID, forbidden-key
-    and repeated-key stops give counts alone.
+    and repeated-key stops give counts alone, and the format stop prints
+    `redacted` for a format that holds a caller's or a species file's ID.
     """
     known_ids = _text_known_ids(known_genome_ids)
     if isinstance(doc_or_path, (Path, str)):
@@ -1923,7 +1930,11 @@ def check_zero_id_hygiene(
     require(isinstance(doc, dict), "result document must be a JSON object")
     fmt = doc.get("format")
     if fmt != RESULT_FORMAT:
-        raise BenchError(f"result format {_shown_value(fmt, known_ids)} != {RESULT_FORMAT!r}")
+        # The scan below never runs after this stop, so the stop reads the species files itself, once, and keeps
+        # out each text ID the scan would match.
+        species_ids = _species_file_ids(_load_scan(), species_json_paths)
+        listed_ids = [*known_ids, *(gid for gid in species_ids if isinstance(gid, str))]
+        raise BenchError(f"result format {_shown_value(fmt, listed_ids)} != {RESULT_FORMAT!r}")
     extra_top = set(doc) - RESULT_TOP_KEYS
     missing_top = RESULT_TOP_KEYS - set(doc)
     require(not extra_top, f"result holds {len(extra_top)} unlisted top-level key(s)")
