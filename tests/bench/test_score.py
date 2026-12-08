@@ -5967,9 +5967,10 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         last runs at once, where the stop names the first; in the middle after a primary run
         holding None, which the stop does not check; in the middle on a run whose tier equals the
         unsupported tier but is a new string, as a file read gives it; and on the 4th of 7 runs.
-        Both scorers sort runs by dataset, so the runs keep their letter order from qa. Last, an
-        unsupported run with the reason "x" and one whose reason holds a dash inside longer text
-        do not stop: both scorers score them and count each reason as it is."""
+        Both scorers sort runs by dataset, so the runs keep their letter order from qa. Last, 8
+        unsupported runs after a primary run do not stop. Their reasons are "x", a dash inside
+        longer text, a space inside, a leading dash, a trailing dash, a capital, a digit and a
+        non-ASCII letter. Both scorers score them and count each reason once, as written."""
         prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
         xgb, tbp = load_adapter("xgboost"), load_adapter("tbprofiler")
         bad = object()
@@ -6107,7 +6108,23 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             ("synth_species_qa", TIER_SUPPORTED_PRIMARY, "-", 4221),
             ("synth_species_qb", TIER_UNSUPPORTED, "x", 4222),
             ("synth_species_qc", TIER_UNSUPPORTED, "synth-registry-reason", 4223),
+            ("synth_species_qd", TIER_UNSUPPORTED, "synth reason", 4224),
+            ("synth_species_qe", TIER_UNSUPPORTED, "-synth", 4225),
+            ("synth_species_qf", TIER_UNSUPPORTED, "synth-", 4226),
+            ("synth_species_qg", TIER_UNSUPPORTED, "Synth", 4227),
+            ("synth_species_qh", TIER_UNSUPPORTED, "synth7", 4228),
+            ("synth_species_qi", TIER_UNSUPPORTED, "synth\u00e9", 4229),
         )
+        counts = {
+            "x": 1,
+            "synth-registry-reason": 1,
+            "synth reason": 1,
+            "-synth": 1,
+            "synth-": 1,
+            "Synth": 1,
+            "synth7": 1,
+            "synth\u00e9": 1,
+        }
         runs = [
             _make_trainable_run(sp, "tetracycline", tier, r, tp=27, fn=3, tn=28, fp=2)
             for sp, tier, r, _ in good
@@ -6117,13 +6134,13 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                            unsupported_reason=r)
             for sp, tier, r, seed in good
         ]
-        with self.subTest(scorer="trainable", place="middle and last", reason="1 character and dashed"):
+        with self.subTest(scorer="trainable", place="middle and last", reason="8 good reasons"):
             cov = score_trainable_cohort(
                 xgb, runs, split_scheme="lineage", time_provenance=prov, n_resamples=40
             )["full_denominator_coverage"]
-            self.assertEqual(cov["unsupported_datasets"], 2)
-            self.assertEqual(cov["unsupported_reasons"], {"synth-registry-reason": 1, "x": 1})
-        with self.subTest(scorer="pretrained", place="middle and last", reason="1 character and dashed"):
+            self.assertEqual(cov["unsupported_datasets"], 8)
+            self.assertEqual(cov["unsupported_reasons"], counts)
+        with self.subTest(scorer="pretrained", place="middle and last", reason="8 good reasons"):
             cov = score_pretrained_cohort(
                 tbp,
                 eps,
@@ -6132,8 +6149,8 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 n_resamples=40,
                 known_genome_ids={g for ep in eps for g in ep.genome_ids},
             )["full_denominator_coverage"]
-            self.assertEqual(cov["unsupported_datasets"], 2)
-            self.assertEqual(cov["unsupported_reasons"], {"synth-registry-reason": 1, "x": 1})
+            self.assertEqual(cov["unsupported_datasets"], 8)
+            self.assertEqual(cov["unsupported_reasons"], counts)
 
 
 if __name__ == "__main__":
