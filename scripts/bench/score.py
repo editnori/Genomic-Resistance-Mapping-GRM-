@@ -1879,7 +1879,7 @@ def check_zero_id_hygiene(
         p = Path(doc_or_path)
         raw_text = p.read_text(encoding="utf-8")
         doc, parts, repeats = _read_json_parts(raw_text)
-        require(repeats == 0, f"result file repeats {repeats} key(s)")
+        require(repeats == 0, f"result file repeats keys: {repeats} extra {'copy' if repeats == 1 else 'copies'}")
     else:
         doc = doc_or_path
         raw_text = canonical_json_bytes(doc).decode("utf-8")

@@ -1282,6 +1282,29 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             with self.assertRaisesRegex(BenchError, "genome id hit") as stop:
                 check_zero_id_hygiene(in_number_key, known_genome_ids={num_id})
             self.assertNotIn(num_id, _stop_text(stop.exception))
+        # A written file keeps each number as its text writes it. 1 known ID written as a whole number and 1 written
+        # as a fraction sit in 2 parts, and the stop counts both. Both IDs are made at run time. Hits add up inside 1
+        # part too, so 1 string that holds an ID twice also counts 2.
+        whole_id = runtime_dot_id(seed=913).replace(".", "")
+        fraction_id = runtime_dot_id(seed=914)
+        two_hits = r"^zero-ID scan violation: 2 genome id hit\(s\) in result$"
+        slots = {"min_class": whole_id, "bootstrap_resamples": fraction_id}
+        numbers_text = canonical_json_bytes({**doc, **{key: f"synth_slot_{key}" for key in slots}}).decode("utf-8")
+        for key, sid in slots.items():
+            numbers_text = numbers_text.replace(json.dumps(f"synth_slot_{key}"), sid, 1)
+        with self.subTest(place="number and fraction in a written file"), tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "result.json"
+            out.write_text(numbers_text, encoding="utf-8")
+            with self.assertRaisesRegex(BenchError, two_hits) as stop:
+                check_zero_id_hygiene(out, known_genome_ids={whole_id, fraction_id})
+            for sid in slots.values():
+                self.assertNotIn(sid, _stop_text(stop.exception))
+        in_twice = copy.deepcopy(doc)
+        in_twice["genotype_to_drug_rule"] += f" {whole_id} and {whole_id}"
+        with self.subTest(place="1 string that holds an ID twice"):
+            with self.assertRaisesRegex(BenchError, two_hits) as stop:
+                check_zero_id_hygiene(in_twice, known_genome_ids={whole_id})
+            self.assertNotIn(whole_id, _stop_text(stop.exception))
 
         # Each decoded string and each number is read alone, so a known ID that spans JSON punctuation in the raw
         # text is in no part, and a clean result passes as a dict and as a written file.
@@ -1294,19 +1317,25 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             self.assertEqual(check_zero_id_hygiene(out, known_genome_ids={span_id})["genome_id_hits"], 0)
 
         # A written file that repeats a key, at the top or deeper, stops: decoding keeps the last copy alone, so an ID
-        # in an earlier copy would go unread. The stop gives how many repeats and no ID.
+        # in an earlier copy would go unread. The stop counts the extra copies and prints no ID: 1 key in 3 copies has
+        # 2, and so do 2 keys in 1 endpoint that each repeat once.
         quote_id = 'syn"esc"one'
         clean_text = canonical_json_bytes(doc).decode("utf-8")
         first_ep = '"endpoints": [\n    {\n'
-        top_text = clean_text.replace("{\n", '{\n  "genotype_to_drug_rule": ' + json.dumps(quote_id) + ",\n", 1)
+        top_line = '  "genotype_to_drug_rule": ' + json.dumps(quote_id) + ",\n"
+        top_text = clean_text.replace("{\n", "{\n" + top_line, 1)
         deep_line = first_ep + '      "dataset": ' + json.dumps(quote_id) + ",\n"
+        two_keys = deep_line + '      "species_slug": ' + json.dumps(quote_id) + ",\n"
         for where, text, count in (("top", top_text, 1), ("nested", clean_text.replace(first_ep, deep_line, 1), 1),
-                                   ("both", top_text.replace(first_ep, deep_line, 1), 2)):
+                                   ("both", top_text.replace(first_ep, deep_line, 1), 2),
+                                   ("1 key in 3 copies", clean_text.replace("{\n", "{\n" + top_line * 2, 1), 2),
+                                   ("2 keys in 1 endpoint", clean_text.replace(first_ep, two_keys, 1), 2)):
+            copies = "1 extra copy" if count == 1 else f"{count} extra copies"
             with self.subTest(repeated_key=where), tempfile.TemporaryDirectory() as tmp:
                 self.assertEqual(text.count(json.dumps(quote_id)), count)
                 out = Path(tmp) / "result.json"
                 out.write_text(text, encoding="utf-8")
-                with self.assertRaisesRegex(BenchError, rf"^result file repeats {count} key\(s\)$") as stop:
+                with self.assertRaisesRegex(BenchError, rf"^result file repeats keys: {copies}$") as stop:
                     check_zero_id_hygiene(out, known_genome_ids=known_ids | {quote_id})
                 self.assertNotIn(quote_id, _stop_text(stop.exception))
 
@@ -1334,10 +1363,10 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         self.assertNotIn("unexpected_field", str(cm_extra.exception))
 
         # 8. Stops before the final scan print no ID. Each subtest reads the stop's type name, message and traceback.
-        # Known IDs that are not text (a number, None and a list) beside 1 text ID that leaks into the input stop
-        # both checks and both scorers, which give how many are not text.
+        # Known IDs that are not text (a number, None, a list and bytes) beside 1 text ID that leaks into the input stop
+        # both checks and both scorers, which give how many are not text. The empty string beside them is text.
         leaked = synthetic_genome_ids(1, seed=907, prefix="syn_mix")[0]
-        mixed = [leaked, 7, None, [leaked]]
+        mixed = [leaked, 7, None, [leaked], leaked.encode("ascii"), ""]
         leaked_doc = copy.deepcopy(doc)
         leaked_doc["genotype_to_drug_rule"] += " " + leaked
         leaked_ep = dataclasses.replace(ep, dataset=f"synth_{leaked}", in_m=False)
@@ -1359,7 +1388,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             )
             for label, call in checks:
                 with self.subTest(known_ids_not_text=label):
-                    with self.assertRaisesRegex(BenchError, r"^3 known genome ID\(s\) are not text$") as stop:
+                    with self.assertRaisesRegex(BenchError, r"^4 known genome ID\(s\) are not text$") as stop:
                         call()
                     self.assertNotIn(leaked, _stop_text(stop.exception))
 
@@ -1399,6 +1428,37 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                     score_trainable_cohort(xgboost, [run], split_scheme="lineage", time_provenance=prov,
                                            known_genome_ids={listed})
                 self.assertNotIn(listed, _stop_text(stop.exception))
+
+        # An empty known ID is text and matches nothing, so beside 1 ID the input lacks, the same 5 calls pass on
+        # clean input. A list of known IDs that can be read only once still reaches the trainable scorer's final scan.
+        with_empty = ["", leaked]
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_out = Path(tmp) / "result.json"
+            clean_out.write_bytes(canonical_json_bytes(doc))
+            clean_checks = (
+                ("text scan", lambda: scan_text_zero_id(doc["genotype_to_drug_rule"], known_genome_ids=with_empty)),
+                ("result dict", lambda: check_zero_id_hygiene(doc, known_genome_ids=with_empty)),
+                ("result file", lambda: check_zero_id_hygiene(clean_out, known_genome_ids=with_empty)),
+            )
+            for label, call in clean_checks:
+                with self.subTest(empty_known_id=label):
+                    self.assertEqual(call()["genome_id_hits"], 0)
+        clean_run = _make_trainable_run("mycobacterium_tuberculosis", "rifampin", TIER_SUPPORTED_PRIMARY, "-",
+                                        tp=27, fn=3, tn=28, fp=2)
+        clean_scorers = (
+            ("pretrained scorer", lambda: score_pretrained_cohort(adapter, [ep], split_scheme="lineage",
+                                                                 time_provenance=prov, known_genome_ids=with_empty)),
+            ("trainable scorer", lambda: score_trainable_cohort(xgboost, [clean_run], split_scheme="lineage",
+                                                                time_provenance=prov, known_genome_ids=with_empty)),
+        )
+        for label, call in clean_scorers:
+            with self.subTest(empty_known_id=label):
+                self.assertEqual(call()["format"], RESULT_FORMAT)
+        with self.subTest(final_scan="caller ID in a list read once", scorer="trainable"):
+            with self.assertRaisesRegex(BenchError, "genome id hit") as stop:
+                score_trainable_cohort(xgboost, [leaked_run], split_scheme="lineage", time_provenance=prov,
+                                       known_genome_ids=iter([leaked]))
+            self.assertNotIn(leaked, _stop_text(stop.exception))
 
         # An endpoint's ID fields hold text in a list or a tuple. Anything else stops the endpoint, which names the
         # field alone.
