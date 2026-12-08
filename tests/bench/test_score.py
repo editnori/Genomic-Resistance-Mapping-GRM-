@@ -5960,32 +5960,71 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
 
     def test_unsupported_run_with_no_text_reason_stops_both_scorers(self):
         """Both cohort scorers stop with a BenchError naming the dataset, never the reason, when an
-        unsupported run's reason is a list, None, a number, empty or "-", or a trainable run has no
-        reason key. The bad run sits between a primary run with "-" and an unsupported run with text."""
+        unsupported run's reason is a list, None, the number 7, bytes, a tuple, a dict, the float 7.5,
+        True, empty or "-", or a trainable run has no reason key. Each bad reason sits in the middle,
+        between a primary run with "-" and an unsupported run with text. The reason "-" also sits
+        first, last and alone. Both scorers sort runs by dataset, so qa is first and qc is last."""
         prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
         xgb, tbp = load_adapter("xgboost"), load_adapter("tbprofiler")
-        stop_text = "synth_species_qb__tetracycline: the unsupported reason is missing or not text"
+        bad = object()
         no_key = object()
+        places = {
+            "middle": (
+                "synth_species_qb__tetracycline: the unsupported reason is missing or not text",
+                (
+                    ("synth_species_qa", TIER_SUPPORTED_PRIMARY, "-", 4221),
+                    ("synth_species_qb", TIER_UNSUPPORTED, bad, 4222),
+                    ("synth_species_qc", TIER_UNSUPPORTED, "synth_registry_reason", 4223),
+                ),
+            ),
+            "first": (
+                "synth_species_qa__tetracycline: the unsupported reason is missing or not text",
+                (
+                    ("synth_species_qa", TIER_UNSUPPORTED, bad, 4221),
+                    ("synth_species_qb", TIER_SUPPORTED_PRIMARY, "-", 4222),
+                    ("synth_species_qc", TIER_UNSUPPORTED, "synth_registry_reason", 4223),
+                ),
+            ),
+            "last": (
+                "synth_species_qc__tetracycline: the unsupported reason is missing or not text",
+                (
+                    ("synth_species_qa", TIER_SUPPORTED_PRIMARY, "-", 4221),
+                    ("synth_species_qb", TIER_UNSUPPORTED, "synth_registry_reason", 4222),
+                    ("synth_species_qc", TIER_UNSUPPORTED, bad, 4223),
+                ),
+            ),
+            "alone": (
+                "synth_species_qa__tetracycline: the unsupported reason is missing or not text",
+                (("synth_species_qa", TIER_UNSUPPORTED, bad, 4221),),
+            ),
+        }
         cases = (
-            ("list", ["synth_registry_reason"]),
-            ("none", None),
-            ("number", 7),
-            ("empty", ""),
-            ("dash", "-"),
-            ("no key", no_key),
+            ("middle", "list", ["synth_registry_reason"]),
+            ("middle", "none", None),
+            ("middle", "number", 7),
+            ("middle", "empty", ""),
+            ("middle", "dash", "-"),
+            ("middle", "no key", no_key),
+            ("middle", "bytes", b"synth_registry_reason"),
+            ("middle", "tuple", ("synth_registry_reason",)),
+            ("middle", "dict", {"synth_registry_reason": 1}),
+            ("middle", "float", 7.5),
+            ("middle", "true", True),
+            ("first", "dash", "-"),
+            ("last", "dash", "-"),
+            ("alone", "dash", "-"),
         )
-        for name, reason in cases:
+        for place, name, reason in cases:
+            stop_text, layout = places[place]
+            rows = [(sp, tier, reason if r is bad else r, seed) for sp, tier, r, seed in layout]
             runs = [
                 _make_trainable_run(sp, "tetracycline", tier, r, tp=27, fn=3, tn=28, fp=2)
-                for sp, tier, r in (
-                    ("synth_species_qa", TIER_SUPPORTED_PRIMARY, "-"),
-                    ("synth_species_qb", TIER_UNSUPPORTED, reason),
-                    ("synth_species_qc", TIER_UNSUPPORTED, "synth_registry_reason"),
-                )
+                for sp, tier, r, _ in rows
             ]
-            if reason is no_key:
-                del runs[1]["unsupported_reason"]
-            with self.subTest(scorer="trainable", reason=name):
+            for run in runs:
+                if run["unsupported_reason"] is no_key:
+                    del run["unsupported_reason"]
+            with self.subTest(scorer="trainable", place=place, reason=name):
                 with self.assertRaises(BenchError) as cm:
                     score_trainable_cohort(xgb, runs, split_scheme="lineage", time_provenance=prov, n_resamples=40)
                 self.assertEqual(str(cm.exception), stop_text)
@@ -5994,13 +6033,9 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             eps = [
                 _make_endpoint(f"{sp}__tetracycline", sp, "tetracycline", tier, id_seed=seed, in_m=False,
                                unsupported_reason=r)
-                for sp, tier, r, seed in (
-                    ("synth_species_qa", TIER_SUPPORTED_PRIMARY, "-", 4221),
-                    ("synth_species_qb", TIER_UNSUPPORTED, reason, 4222),
-                    ("synth_species_qc", TIER_UNSUPPORTED, "synth_registry_reason", 4223),
-                )
+                for sp, tier, r, seed in rows
             ]
-            with self.subTest(scorer="pretrained", reason=name):
+            with self.subTest(scorer="pretrained", place=place, reason=name):
                 with self.assertRaises(BenchError) as cm:
                     score_pretrained_cohort(
                         tbp,
