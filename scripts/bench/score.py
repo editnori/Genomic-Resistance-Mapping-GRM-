@@ -67,6 +67,7 @@ from scripts.bench.protocol import (
     TIER_SUPPORTED_UNGRADED,
     TIER_UNSUPPORTED,
     canonical_json_bytes,
+    holds_listed_id,
     reject_caller_pin_date_overrides,
     require,
     resolve_dataset_in_m,
@@ -865,6 +866,7 @@ def _score_projected_subset(
     calls: list[str] | tuple[str, ...],
     comparator_calls: dict[str, tuple[str, ...]] | None,
     min_class: int,
+    listed_ids: Any = (),
 ) -> dict[str, Any]:
     tp = fp = tn = fn = 0
     no_call_r = no_call_s = 0
@@ -892,7 +894,7 @@ def _score_projected_subset(
             unsupported_r += int(y)
             unsupported_s += int(not y)
         else:
-            raise BenchError(f"{dataset}: invalid projected call {c!r}")
+            raise BenchError(f"{_shown_dataset(dataset, listed_ids)}: invalid projected call {c!r}")
 
     total_r = tp + fn + no_call_r + i_r + failure_r + unsupported_r
     total_s = tn + fp + no_call_s + i_s + failure_s + unsupported_s
@@ -1024,8 +1026,10 @@ def _score_projected_subset(
     }
 
 
-def _score_projected_endpoint(ep: ProjectedEndpoint, min_class: int = MIN_CLASS) -> dict[str, Any]:
-    in_m = resolve_dataset_in_m(ep.dataset, ep.in_m)
+def _score_projected_endpoint(
+    ep: ProjectedEndpoint, min_class: int = MIN_CLASS, listed_ids: Any = ()
+) -> dict[str, Any]:
+    in_m = resolve_dataset_in_m(ep.dataset, ep.in_m, listed_ids=listed_ids)
     primary_reading = _score_projected_subset(
         ep.dataset,
         ep.support_tier,
@@ -1034,6 +1038,7 @@ def _score_projected_endpoint(ep: ProjectedEndpoint, min_class: int = MIN_CLASS)
         ep.calls,
         ep.comparator_calls,
         min_class,
+        listed_ids,
     )
     m_readings: dict[str, Any] = {
         "all_scored": {
@@ -1063,6 +1068,7 @@ def _score_projected_endpoint(ep: ProjectedEndpoint, min_class: int = MIN_CLASS)
             kept_calls,
             kept_comp,
             min_class,
+            listed_ids,
         )
         m_readings["without_i_records"] = {
             "reading_kind": "without_i_records_no_refit",
@@ -1204,16 +1210,15 @@ def _summarize_tier(
     }
 
 
-def _full_denominator_coverage(ep_rows: list[dict[str, Any]]) -> dict[str, Any]:
+def _full_denominator_coverage(ep_rows: list[dict[str, Any]], listed_ids: Any = ()) -> dict[str, Any]:
     """Count datasets per support tier and genome-drug rows per call kind over every endpoint row,
     with the primary call rate over primary rows alone. Stops when an unsupported row's reason
-    is not text, is empty, or is "-"."""
+    is not text, is empty, or is "-", printing `redacted` in place of a dataset name that holds a listed ID."""
     for r in ep_rows:
         reason = r["unsupported_reason"]
-        require(
-            r["support_tier"] != TIER_UNSUPPORTED or (isinstance(reason, str) and reason not in ("", "-")),
-            f"{r['dataset']}: the unsupported reason is missing or not text",
-        )
+        if not (r["support_tier"] != TIER_UNSUPPORTED or (isinstance(reason, str) and reason not in ("", "-"))):
+            shown = _shown_dataset(r["dataset"], listed_ids)
+            raise BenchError(f"{shown}: the unsupported reason is missing or not text")
     tier_counts = Counter(r["support_tier"] for r in ep_rows)
     unsup_reasons = Counter(r["unsupported_reason"] for r in ep_rows if r["support_tier"] == TIER_UNSUPPORTED)
     tot_rows = sum(r["counts"]["total_n"] for r in ep_rows)
@@ -1246,11 +1251,14 @@ def _format_scheme_for_error(val: Any, listed_ids: set[str]) -> str:
         return "missing"
     if not isinstance(val, str):
         return "invalid"
-    text = str.__str__(val)
-    rendered = repr(text)
-    if any(gid in text or gid in rendered for gid in listed_ids if gid):
+    if holds_listed_id(val, listed_ids):
         return "redacted"
-    return rendered
+    return repr(str.__str__(val))
+
+
+def _shown_dataset(dataset: Any, listed_ids: Any) -> Any:
+    """A dataset name for refusal text: as given, or `redacted` when it holds a listed ID."""
+    return "redacted" if holds_listed_id(dataset, listed_ids) else dataset
 
 
 def _endpoint_tool_matches(e: Any, tool: str) -> bool:
@@ -1278,9 +1286,7 @@ def score_pretrained_cohort(
         f"{adapter.tool}: expected {MODE_PRETRAINED!r} adapter, got mode {adapter.mode!r}",
     )
     require(len(endpoints) >= 1, "score_pretrained_cohort requires at least one endpoint")
-    listed_ids: set[str] = {
-        gid for gid in (known_genome_ids or ()) if isinstance(gid, str) and gid
-    }
+    listed_ids: set[str] = {gid for gid in _text_known_ids(known_genome_ids) if gid}
     for e in endpoints:
         for gid in (*e.genome_ids, *e.i_record_genome_ids):
             if isinstance(gid, str) and gid:
@@ -1336,10 +1342,10 @@ def score_pretrained_cohort(
     )
 
     projected_map = {e.dataset: e for e in sorted_eps}
-    ep_rows = [_score_projected_endpoint(e, min_class=min_class) for e in sorted_eps]
+    ep_rows = [_score_projected_endpoint(e, min_class=min_class, listed_ids=listed_ids) for e in sorted_eps]
 
     # Full-denominator coverage across ALL tiers
-    coverage = _full_denominator_coverage(ep_rows)
+    coverage = _full_denominator_coverage(ep_rows, listed_ids)
     primary_rows = [r for r in ep_rows if r["support_tier"] == TIER_SUPPORTED_PRIMARY]
     ungraded_rows = [r for r in ep_rows if r["support_tier"] == TIER_SUPPORTED_UNGRADED]
     proxy_rows = [r for r in ep_rows if r["support_tier"] == TIER_PROXY_CLASS]
@@ -1383,9 +1389,9 @@ def score_pretrained_cohort(
         "endpoints": ep_rows,
     }
 
-    # The final scan also holds every genome ID the endpoints carry, their I-record IDs included, so a dataset name
-    # that holds one stops the scorer even when the caller lists no known IDs.
-    check_zero_id_hygiene(doc, known_genome_ids=set(known_genome_ids or ()) | listed_ids)
+    # The final scan holds the caller's known IDs and every genome ID the endpoints carry, their I-record IDs
+    # included, so a dataset name that holds one stops the scorer even when the caller lists no known IDs.
+    check_zero_id_hygiene(doc, known_genome_ids=listed_ids)
     return doc
 
 
@@ -1476,9 +1482,7 @@ def score_trainable_cohort(
         f"{adapter.tool}: expected {MODE_TRAINABLE!r} adapter, got mode {adapter.mode!r}",
     )
     require(len(dataset_runs) >= 1, "score_trainable_cohort requires at least one dataset run")
-    listed_ids: set[str] = {
-        gid for gid in (known_genome_ids or ()) if isinstance(gid, str) and gid
-    }
+    listed_ids: set[str] = {gid for gid in _text_known_ids(known_genome_ids) if gid}
     req_display = _format_scheme_for_error(split_scheme, listed_ids)
     require(
         isinstance(split_scheme, str) and bool(split_scheme.strip()) and split_scheme == split_scheme.strip(),
@@ -1539,7 +1543,7 @@ def score_trainable_cohort(
         unsup_reason = run.get("unsupported_reason", "-")
         unavail = run.get("unavailable_reason")
         primary_agg = _aggregate_trainable_folds(folds, tier, unsup_reason, unavail, min_class)
-        in_m = resolve_dataset_in_m(run["dataset"], run.get("in_m"))
+        in_m = resolve_dataset_in_m(run["dataset"], run.get("in_m"), listed_ids=listed_ids)
         m_readings: dict[str, Any] = {
             "all_scored": {
                 "reading_kind": "r_or_s_wins_all_scored",
@@ -1588,7 +1592,7 @@ def score_trainable_cohort(
             "m_readings": m_readings,
         })
 
-    coverage = _full_denominator_coverage(ep_rows)
+    coverage = _full_denominator_coverage(ep_rows, listed_ids)
     primary_rows = [r for r in ep_rows if r["support_tier"] == TIER_SUPPORTED_PRIMARY]
     ungraded_rows = [r for r in ep_rows if r["support_tier"] == TIER_SUPPORTED_UNGRADED]
     proxy_rows = [r for r in ep_rows if r["support_tier"] == TIER_PROXY_CLASS]
@@ -1629,7 +1633,7 @@ def score_trainable_cohort(
         ),
         "endpoints": ep_rows,
     }
-    check_zero_id_hygiene(doc, known_genome_ids=known_genome_ids)
+    check_zero_id_hygiene(doc, known_genome_ids=listed_ids)
     return doc
 
 
@@ -1752,15 +1756,18 @@ def scan_text_zero_id(
 ) -> dict[str, int]:
     """Scan arbitrary text written by a unit for banned patterns and every known genome ID.
 
-    `decoded_strings`, when given, holds a JSON document's decoded keys and string values. Each is scanned alone
-    for known genome IDs too, so no match runs across 2 neighbouring strings.
+    A known ID that is not text stops the scan, which gives only how many are not. `decoded_strings`, when given,
+    holds the parts of a JSON document: each decoded key and string value, and each number as the raw text writes
+    it. Known IDs are then read in each part alone, so no match runs across JSON punctuation or 2 neighbouring
+    strings, and the raw text is read for banned patterns alone. Text given without parts is read whole.
     """
+    known_ids = _text_known_ids(known_genome_ids)
     for pat_label, pat in BANNED_PATTERNS:
         hits = len(pat.findall(raw_text))
         require(hits == 0, f"{label} hygiene violation: {hits} hit(s) matching banned pattern {pat_label}")
 
     scan = _load_scan()
-    ids: set[str] = set(known_genome_ids or ())
+    ids: set[str] = set(known_ids)
     for sp_path in species_json_paths or ():
         ids |= scan.ids_of(str(sp_path))
 
@@ -1768,8 +1775,8 @@ def scan_text_zero_id(
     if ids:
         # Match known ID tokens across all tested shapes and delimited contexts (plus scan.py dot-token rule).
         # JSON escaping respells an ID that holds a quote, a backslash, a control character or a non-ASCII
-        # character, so the decoded strings are scanned as well as the raw text, each string alone. The known IDs
-        # are prepared once for the raw text and every string.
+        # character, so a JSON document is read in its decoded parts, each part alone. The known IDs are prepared
+        # once for every part.
         prepared = _prepare_known_ids(ids)
 
         def text_hits(text: str) -> int:
@@ -1778,12 +1785,45 @@ def scan_text_zero_id(
                 sum(1 for m in scan.TOKEN.finditer(text) if m.group(0) in ids),
             )
 
-        genome_hits = text_hits(raw_text)
-        if decoded_strings is not None:
-            genome_hits = max(genome_hits, sum(text_hits(s) for s in decoded_strings))
+        if decoded_strings is None:
+            genome_hits = text_hits(raw_text)
+        else:
+            genome_hits = sum(text_hits(part) for part in decoded_strings)
         require(genome_hits == 0, f"zero-ID scan violation: {genome_hits} genome id hit(s) in {label}")
 
     return {"genome_id_hits": genome_hits, "banned_pattern_hits": 0}
+
+
+def _text_known_ids(known_genome_ids: Any) -> list[str]:
+    """The caller's known genome IDs, read once. Stops when any is not text, giving only how many are not."""
+    known = list(known_genome_ids or ())
+    not_text = sum(1 for gid in known if not isinstance(gid, str))
+    require(not_text == 0, f"{not_text} known genome ID(s) are not text")
+    return known
+
+
+def _read_json_parts(raw_text: str) -> tuple[Any, list[str], int]:
+    """Decode a JSON text. Returns the document, the parts the known-ID reading takes (each decoded key and string
+    value, then each number as the text writes it), and how many repeated keys its objects hold."""
+    numbers: list[str] = []
+    repeats = 0
+
+    def keep(convert: Any) -> Any:
+        def parse(token: str) -> Any:
+            numbers.append(token)
+            return convert(token)
+        return parse
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        nonlocal repeats
+        obj = dict(items)
+        repeats += len(items) - len(obj)
+        return obj
+
+    doc = json.loads(
+        raw_text, object_pairs_hook=pairs, parse_int=keep(int), parse_float=keep(float), parse_constant=keep(float)
+    )
+    return doc, _json_strings(doc) + numbers, repeats
 
 
 def _json_strings(obj: Any) -> list[str]:
@@ -1827,17 +1867,24 @@ def check_zero_id_hygiene(
     with hyphens, letters with underscores, pure numeric, dot-separated numeric,
     plain alphanumeric, and punctuation-bearing tokens) and tested delimited
     contexts, any banned sequence/accession shape, any unlisted top-level key,
-    or any forbidden nested key. Known IDs are matched in the raw JSON text and
-    in each decoded key and string value alone, so an ID that JSON escaping
-    respells still stops. Never prints matched genome IDs.
+    any forbidden nested key, a result file that repeats a key, or a known ID
+    that is not text. Known IDs are matched in each decoded key and string
+    value alone and in each number as the JSON text writes it, so an ID that
+    JSON escaping respells still stops and no match runs across JSON
+    punctuation. Never prints matched genome IDs: the known-ID, forbidden-key
+    and repeated-key stops give counts alone.
     """
+    known_ids = _text_known_ids(known_genome_ids)
     if isinstance(doc_or_path, (Path, str)):
         p = Path(doc_or_path)
         raw_text = p.read_text(encoding="utf-8")
-        doc = json.loads(raw_text)
+        doc, parts, repeats = _read_json_parts(raw_text)
+        require(repeats == 0, f"result file repeats {repeats} key(s)")
     else:
         doc = doc_or_path
         raw_text = canonical_json_bytes(doc).decode("utf-8")
+        # Decoding the written text gives each key as JSON spells it, a number key included.
+        _, parts, _ = _read_json_parts(raw_text)
 
     require(isinstance(doc, dict), "result document must be a JSON object")
     require(doc.get("format") == RESULT_FORMAT, f"result format {doc.get('format')!r} != {RESULT_FORMAT!r}")
@@ -1847,14 +1894,14 @@ def check_zero_id_hygiene(
     require(not missing_top, f"result missing top-level keys: {sorted(missing_top)}")
 
     forbidden = _walk_keys(doc)
-    require(not forbidden, f"result holds forbidden zero-ID/timing keys: {forbidden[:10]}")
+    require(not forbidden, f"result holds {len(forbidden)} forbidden zero-ID/timing key(s)")
 
     counts = scan_text_zero_id(
         raw_text,
-        known_genome_ids=known_genome_ids,
+        known_genome_ids=known_ids,
         species_json_paths=species_json_paths,
         label="result",
-        decoded_strings=_json_strings(doc),
+        decoded_strings=parts,
     )
     return {
         "genome_id_hits": counts["genome_id_hits"],

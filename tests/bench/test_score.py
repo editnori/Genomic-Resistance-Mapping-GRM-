@@ -30,6 +30,7 @@ import math
 import subprocess
 import sys
 import tempfile
+import traceback
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -130,6 +131,11 @@ from tests.bench.common import (
     synthetic_genome_ids,
 )
 from tests.bench.test_trainable import _synthetic_linear_fitter
+
+
+def _stop_text(exc: BaseException) -> str:
+    """A stop's type name, message and whole traceback as 1 text, to check that none of them shows an ID."""
+    return "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
 
 
 def _binom_upper_tail(n: int, k: int, p: float) -> float:
@@ -1072,6 +1078,27 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                     with self.assertRaisesRegex(BenchError, "genome id hit"):
                         check_zero_id_hygiene(leaked_id, known_genome_ids=known_ids)
 
+        # A species file's IDs are matched like the caller's, between dots and inside an underscored token. The file
+        # is made up here, in a temp dir, and no caller lists its IDs.
+        by_context = dict(contexts)
+        species_ids = {"between_dots": dot_id, "underscored": "syn_iso_beta_02"}
+        with tempfile.TemporaryDirectory() as tmp:
+            species_file = Path(tmp) / "species.json"
+            genomes = {"genomes": [{"id": s} for s in species_ids.values()]}
+            species_file.write_text(json.dumps(genomes), encoding="utf-8")
+            for ctx_name, sid in species_ids.items():
+                sample_text = by_context[ctx_name](sid)
+                leaked_id = copy.deepcopy(doc)
+                leaked_id["genotype_to_drug_rule"] += " " + sample_text
+                with self.subTest(species_file=ctx_name, place="text"):
+                    with self.assertRaisesRegex(BenchError, "genome id hit") as stop:
+                        scan_text_zero_id(sample_text, species_json_paths=[species_file], label="ctx")
+                    self.assertNotIn(sid, _stop_text(stop.exception))
+                with self.subTest(species_file=ctx_name, place="result"):
+                    with self.assertRaisesRegex(BenchError, "genome id hit") as stop:
+                        check_zero_id_hygiene(leaked_id, species_json_paths=[species_file])
+                    self.assertNotIn(sid, _stop_text(stop.exception))
+
         # Explicit targeted kills for N30, N31, N32, N33, N34, N35:
         # Kills N30: plain alphanumeric ID inside hyphenated token (no '_' or '.')
         self.assertEqual(len(find_known_id_spans("pre-SynIsoGamma99-post", {"SynIsoGamma99"})), 1)
@@ -1108,6 +1135,16 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         leaked_timing["endpoints"][0]["wall_s"] = 1.23
         with self.assertRaisesRegex(BenchError, "forbidden"):
             check_zero_id_hygiene(leaked_timing)
+        # Forbidden keys under keys that are IDs: the stop gives how many and no path, so it prints no ID.
+        key_ids = sorted(ep.genome_ids)[:2]
+        leaked_paths = copy.deepcopy(doc)
+        for sid in key_ids:
+            leaked_paths["adapter_hashes"][sid] = {"wall_s": 1.0}
+        with self.subTest(forbidden="keys under ID keys"):
+            with self.assertRaisesRegex(BenchError, r"^result holds 2 forbidden zero-ID/timing key\(s\)$") as stop:
+                check_zero_id_hygiene(leaked_paths, known_genome_ids=known_ids)
+            for sid in key_ids:
+                self.assertNotIn(sid, _stop_text(stop.exception))
 
         # 5. The scorer's own final scan holds the caller's known IDs and every genome ID its endpoints carry. A
         # dataset named after an endpoint's first or last ID stops the scorer with no known IDs from the caller, or
@@ -1230,13 +1267,48 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                                             time_provenance={"label": TIME_PROVENANCE_EXTERNAL_RETRO})
                 self.assertNotIn(sid, str(stop.exception))
 
-        # The raw text is still read beside the decoded strings, since a number value is in no decoded string.
+        # A number value is in no decoded string, so each number is read as the JSON text writes it.
         in_number = copy.deepcopy(doc)
         in_number["min_class"] = 987654321
         with self.subTest(place="number value"):
             with self.assertRaisesRegex(BenchError, "genome id hit") as stop:
                 check_zero_id_hygiene(in_number, known_genome_ids={"987654321"})
             self.assertNotIn("987654321", str(stop.exception))
+        # A number key in a result given as a dict is read as JSON spells it. The number is made at run time.
+        num_id = runtime_dot_id(seed=912).replace(".", "")
+        in_number_key = copy.deepcopy(doc)
+        in_number_key["adapter_hashes"]["synth"] = {int(num_id): "0" * 64}
+        with self.subTest(place="number key"):
+            with self.assertRaisesRegex(BenchError, "genome id hit") as stop:
+                check_zero_id_hygiene(in_number_key, known_genome_ids={num_id})
+            self.assertNotIn(num_id, _stop_text(stop.exception))
+
+        # Each decoded string and each number is read alone, so a known ID that spans JSON punctuation in the raw
+        # text is in no part, and a clean result passes as a dict and as a written file.
+        span_id = f'format": "{RESULT_FORMAT}'
+        with self.subTest(punctuation_span="check"):
+            self.assertEqual(check_zero_id_hygiene(doc, known_genome_ids={span_id})["genome_id_hits"], 0)
+        with self.subTest(punctuation_span="written file"), tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "result.json"
+            out.write_bytes(canonical_json_bytes(doc))
+            self.assertEqual(check_zero_id_hygiene(out, known_genome_ids={span_id})["genome_id_hits"], 0)
+
+        # A written file that repeats a key, at the top or deeper, stops: decoding keeps the last copy alone, so an ID
+        # in an earlier copy would go unread. The stop gives how many repeats and no ID.
+        quote_id = 'syn"esc"one'
+        clean_text = canonical_json_bytes(doc).decode("utf-8")
+        first_ep = '"endpoints": [\n    {\n'
+        top_text = clean_text.replace("{\n", '{\n  "genotype_to_drug_rule": ' + json.dumps(quote_id) + ",\n", 1)
+        deep_line = first_ep + '      "dataset": ' + json.dumps(quote_id) + ",\n"
+        for where, text, count in (("top", top_text, 1), ("nested", clean_text.replace(first_ep, deep_line, 1), 1),
+                                   ("both", top_text.replace(first_ep, deep_line, 1), 2)):
+            with self.subTest(repeated_key=where), tempfile.TemporaryDirectory() as tmp:
+                self.assertEqual(text.count(json.dumps(quote_id)), count)
+                out = Path(tmp) / "result.json"
+                out.write_text(text, encoding="utf-8")
+                with self.assertRaisesRegex(BenchError, rf"^result file repeats {count} key\(s\)$") as stop:
+                    check_zero_id_hygiene(out, known_genome_ids=known_ids | {quote_id})
+                self.assertNotIn(quote_id, _stop_text(stop.exception))
 
         # A known ID made of a key and its value, joined by a newline or a space, is in no single string, so a clean
         # result still passes the check, and an external cohort that lists that ID still scores.
@@ -1248,6 +1320,11 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                                                  split_scheme="external:synth-esc",
                                                  time_provenance={"label": TIME_PROVENANCE_EXTERNAL_RETRO})
                 self.assertEqual(scored["format"], RESULT_FORMAT)
+        with self.subTest(punctuation_span="final scan"):
+            scored = score_pretrained_cohort(adapter, [esc_cohort("synth punctuation", span_id)],
+                                             split_scheme="external:synth-esc",
+                                             time_provenance={"label": TIME_PROVENANCE_EXTERNAL_RETRO})
+            self.assertEqual(scored["format"], RESULT_FORMAT)
 
         # 7. Unlisted top-level key (reports count only, zero key names echoed)
         extra_top = copy.deepcopy(doc)
@@ -1255,6 +1332,120 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(BenchError, r"1 unlisted top-level key\(s\)") as cm_extra:
             check_zero_id_hygiene(extra_top)
         self.assertNotIn("unexpected_field", str(cm_extra.exception))
+
+        # 8. Stops before the final scan print no ID. Each subtest reads the stop's type name, message and traceback.
+        # Known IDs that are not text (a number, None and a list) beside 1 text ID that leaks into the input stop
+        # both checks and both scorers, which give how many are not text.
+        leaked = synthetic_genome_ids(1, seed=907, prefix="syn_mix")[0]
+        mixed = [leaked, 7, None, [leaked]]
+        leaked_doc = copy.deepcopy(doc)
+        leaked_doc["genotype_to_drug_rule"] += " " + leaked
+        leaked_ep = dataclasses.replace(ep, dataset=f"synth_{leaked}", in_m=False)
+        leaked_run = _make_trainable_run("mycobacterium_tuberculosis", "rifampin", TIER_SUPPORTED_PRIMARY, "-",
+                                         tp=27, fn=3, tn=28, fp=2)
+        leaked_run["dataset"] = f"synth_{leaked}"
+        xgboost = load_adapter("xgboost")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "result.json"
+            out.write_bytes(canonical_json_bytes(leaked_doc))
+            checks = (
+                ("text scan", lambda: scan_text_zero_id(leaked_doc["genotype_to_drug_rule"], known_genome_ids=mixed)),
+                ("result dict", lambda: check_zero_id_hygiene(leaked_doc, known_genome_ids=mixed)),
+                ("result file", lambda: check_zero_id_hygiene(out, known_genome_ids=mixed)),
+                ("pretrained scorer", lambda: score_pretrained_cohort(adapter, [leaked_ep], split_scheme="lineage",
+                                                                      time_provenance=prov, known_genome_ids=mixed)),
+                ("trainable scorer", lambda: score_trainable_cohort(xgboost, [leaked_run], split_scheme="lineage",
+                                                                    time_provenance=prov, known_genome_ids=mixed)),
+            )
+            for label, call in checks:
+                with self.subTest(known_ids_not_text=label):
+                    with self.assertRaisesRegex(BenchError, r"^3 known genome ID\(s\) are not text$") as stop:
+                        call()
+                    self.assertNotIn(leaked, _stop_text(stop.exception))
+
+        # A dataset name that holds a listed ID prints as `redacted` in the stops before the final scan: an invalid
+        # call, an unsupported row with an empty reason, and in_m unset outside the 274 datasets. The pretrained
+        # dataset holds its own endpoint's ID, and the trainable dataset holds an ID the caller lists.
+        own_id = sorted(ep.genome_ids)[0]
+        own = dataclasses.replace(ep, dataset=f"synth_{own_id}", in_m=False)
+        unsupported = ("unsupported",) * len(ep.calls)
+        pretrained_stops = (
+            ("invalid call", dataclasses.replace(own, calls=("synth_call", *ep.calls[1:])),
+             r"^redacted: invalid projected call 'synth_call'$"),
+            ("empty reason", dataclasses.replace(own, support_tier=TIER_UNSUPPORTED, unsupported_reason="",
+                                                 calls=unsupported),
+             r"^redacted: the unsupported reason is missing or not text$"),
+            ("in_m unset", dataclasses.replace(own, in_m=None),
+             r"^refused: dataset redacted is outside the committed rev14 M-mark table"),
+        )
+        for label, named, pattern in pretrained_stops:
+            with self.subTest(redacted_dataset=label, scorer="pretrained"):
+                with self.assertRaisesRegex(BenchError, pattern) as stop:
+                    score_pretrained_cohort(adapter, [named], split_scheme="lineage", time_provenance=prov)
+                self.assertNotIn(own_id, _stop_text(stop.exception))
+        listed = synthetic_genome_ids(1, seed=908, prefix="syn_run")[0]
+        empty_reason = _make_trainable_run("mycobacterium_tuberculosis", "rifampin", TIER_UNSUPPORTED, "",
+                                           tp=27, fn=3, tn=28, fp=2)
+        unset_m = _make_trainable_run("mycobacterium_tuberculosis", "rifampin", TIER_SUPPORTED_PRIMARY, "-",
+                                      tp=27, fn=3, tn=28, fp=2)
+        unset_m["in_m"] = None
+        for label, run, pattern in (
+            ("empty reason", empty_reason, r"^redacted: the unsupported reason is missing or not text$"),
+            ("in_m unset", unset_m, r"^refused: dataset redacted is outside the committed rev14 M-mark table"),
+        ):
+            run["dataset"] = f"synth_{listed}"
+            with self.subTest(redacted_dataset=label, scorer="trainable"):
+                with self.assertRaisesRegex(BenchError, pattern) as stop:
+                    score_trainable_cohort(xgboost, [run], split_scheme="lineage", time_provenance=prov,
+                                           known_genome_ids={listed})
+                self.assertNotIn(listed, _stop_text(stop.exception))
+
+        # An endpoint's ID fields hold text in a list or a tuple. Anything else stops the endpoint, which names the
+        # field alone.
+        bad_fields = (
+            ("i_record_genome_ids", None),
+            ("i_record_genome_ids", own_id),
+            ("i_record_genome_ids", (own_id, 7)),
+            ("genome_ids", set(ep.genome_ids)),
+            ("genome_ids", (*ep.genome_ids[:-1], None)),
+        )
+        for field_name, bad in bad_fields:
+            with self.subTest(endpoint_field=field_name, value=type(bad).__name__):
+                with self.assertRaisesRegex(BenchError, rf"^ProjectedEndpoint {field_name} must be a list or tuple "
+                                                        rf"of strings$") as stop:
+                    dataclasses.replace(ep, **{field_name: bad})
+                stop_text = _stop_text(stop.exception)
+                for sid in ep.genome_ids:
+                    self.assertNotIn(sid, stop_text)
+        self.assertEqual(dataclasses.replace(ep, i_record_genome_ids=[own_id]).i_record_genome_ids, [own_id])
+
+        # A sample ID that is not text stops each projection, which gives the dataset and how many. A dataset named
+        # after one of its sample IDs prints as `redacted`. The fold file is never read.
+        num_ids = [int(runtime_dot_id(seed=s).replace(".", "")) for s in (909, 910)]
+        text_ids = synthetic_genome_ids(10, seed=911, prefix="syn_num")
+        sample_ids = [num_ids[0], *text_ids[:5], num_ids[1], *text_ids[5:]]
+
+        def sample_doc(ds_id, form):
+            base = {"id": ds_id, "species_slug": "mycobacterium_tuberculosis", "antibiotic": "rifampin",
+                    "lineage": [i % 4 for i in range(12)]}
+            if form == "export":
+                return {**base, "evaluation_revision": 14, "selection_role": SELECTION_ROLE_INTERNAL_CV,
+                        "samples": sample_ids, "resistant": [i % 2 == 0 for i in range(12)]}
+            return {**base, "sid": sample_ids, "y": [i % 2 == 0 for i in range(12)]}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            unread = Path(tmp) / "absent.json"
+            for ds_id, shown in (("synth_samples", "synth_samples"), (f"synth_{num_ids[1]}", "redacted")):
+                for form in ("compact", "export", "fold file"):
+                    with self.subTest(sample_ids=form, name=shown):
+                        with self.assertRaisesRegex(BenchError, rf"^{shown}: 2 sample ID\(s\) are not text$") as stop:
+                            if form == "fold file":
+                                project_onto_fold_file(adapter, [], sample_doc(ds_id, form), unread, in_m=False)
+                            else:
+                                project_onto_rev14_dataset(adapter, [], sample_doc(ds_id, form), "lineage", in_m=False)
+                        stop_text = _stop_text(stop.exception)
+                        for sid in [*map(str, num_ids), *text_ids]:
+                            self.assertNotIn(sid, stop_text)
 
     def test_mykrobe_intermediate_and_trainable_cohort_m_readings_and_kills_s23(self):
         """Tests Mykrobe intermediate accounting, trainable dual M readings (Finding 7),
