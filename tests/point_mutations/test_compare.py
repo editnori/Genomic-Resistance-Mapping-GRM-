@@ -1339,7 +1339,16 @@ class CompareEndToEndTests(unittest.TestCase):
                 )
                 os.close(ready_w)
                 try:
-                    self.assertEqual(os.read(ready_r, 4), b"held")
+                    # A child that stalls before it writes held is killed after 15 s. Its end of the pipe closes, the
+                    # read returns no bytes, and the case fails instead of hanging.
+                    stall_limit = threading.Timer(15, holder.kill)
+                    stall_limit.start()
+                    try:
+                        held = os.read(ready_r, 4)
+                    finally:
+                        stall_limit.cancel()
+                        stall_limit.join()
+                    self.assertEqual(held, b"held")
                     self._assert_matrix_bin_refused(
                         fx["export_dir"],
                         td_path / "report_write_lease.json",
