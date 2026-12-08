@@ -145,6 +145,16 @@ def require(cond: bool, message: str) -> None:
         raise BenchError(message)
 
 
+def holds_listed_id(value: Any, listed_ids: Any) -> bool:
+    """True when `value` is text that, as written or as its repr, holds a non-empty listed ID, so a stop prints
+    `redacted` in its place."""
+    if not isinstance(value, str):
+        return False
+    text = str.__str__(value)
+    rendered = repr(text)
+    return any(gid in text or gid in rendered for gid in listed_ids if gid)
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -245,7 +255,7 @@ def normalize_dataset_name(name: str) -> str:
     return re.sub(r"_+", "_", name.strip().lower())
 
 
-def resolve_dataset_in_m(dataset: str, explicit_in_m: bool | None = None) -> bool:
+def resolve_dataset_in_m(dataset: str, explicit_in_m: bool | None = None, *, listed_ids: Any = ()) -> bool:
     """Resolve and check a dataset's M mark against the committed 274-dataset table.
 
     For any dataset present in the committed revision-14 registry (274 datasets:
@@ -264,7 +274,8 @@ def resolve_dataset_in_m(dataset: str, explicit_in_m: bool | None = None) -> boo
       names must match the committed name exactly).
     - Otherwise requires an explicit boolean `explicit_in_m` (True or False) and
       returns it as given; refuses None with BenchError and any non-bool with
-      ValueError.
+      ValueError. The BenchError prints `redacted` in place of a name that holds
+      one of `listed_ids`.
     """
     if not isinstance(dataset, str):
         raise ValueError(f"dataset must be str, got {dataset!r}")
@@ -287,11 +298,12 @@ def resolve_dataset_in_m(dataset: str, explicit_in_m: bool | None = None) -> boo
             f"refused: dataset {dataset!r} is a near-miss of held M dataset {committed!r}; "
             f"held M dataset names must match the committed name exactly"
         )
-    require(
-        explicit_in_m is not None,
-        f"refused: dataset {dataset!r} is outside the committed rev14 M-mark table (274 datasets); "
-        f"caller must explicitly state in_m=True or in_m=False",
-    )
+    if explicit_in_m is None:
+        shown = "redacted" if holds_listed_id(dataset, listed_ids) else repr(dataset)
+        raise BenchError(
+            f"refused: dataset {shown} is outside the committed rev14 M-mark table (274 datasets); "
+            f"caller must explicitly state in_m=True or in_m=False"
+        )
     return explicit_in_m
 
 

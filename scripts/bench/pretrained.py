@@ -42,6 +42,7 @@ from scripts.bench.protocol import (
     TIER_UNSUPPORTED,
     VALID_CALLS,
     VALID_SELECTION_ROLES,
+    holds_listed_id,
     load_adapter,
     load_fold_file,
     refuse_repo_path,
@@ -1779,6 +1780,16 @@ class ProjectedEndpoint:
     i_record_genome_ids: tuple[str, ...] = ()
     tool: str | None = None
 
+    def __post_init__(self) -> None:
+        # The scorer's final scan reads text IDs alone, so an ID field that holds anything else stops here. The
+        # message names the field and never its value.
+        for field_name in ("genome_ids", "i_record_genome_ids"):
+            value = getattr(self, field_name)
+            require(
+                isinstance(value, (list, tuple)) and all(isinstance(gid, str) for gid in value),
+                f"ProjectedEndpoint {field_name} must be a list or tuple of strings",
+            )
+
 
 def _score_to_binary_call(score: Any, cutoff: float = 0.5) -> str:
     """Convert a finite probability score in [0, 1] to 'R' (>= cutoff) or 'S'.
@@ -1861,6 +1872,15 @@ def _read_dataset_selection_role(dataset_doc: dict[str, Any], ds_id: str, *, req
     return role
 
 
+def _require_text_sample_ids(ds_id: str, sample_ids: list[Any]) -> None:
+    """Stop when a sample ID is not text, giving the dataset, `redacted` if its name holds a sample ID, and the
+    count alone."""
+    not_text = sum(1 for gid in sample_ids if not isinstance(gid, str))
+    if not_text:
+        shown = "redacted" if holds_listed_id(ds_id, [str(gid) for gid in sample_ids]) else ds_id
+        raise BenchError(f"{shown}: {not_text} sample ID(s) are not text")
+
+
 def _resolve_m_and_i_ids(
     dataset: str,
     in_m: bool | None,
@@ -1934,6 +1954,7 @@ def project_onto_rev14_dataset(
         )
         selection_role = _read_dataset_selection_role(dataset_doc, ds_id, required=True)
         gids = list(dataset_doc["samples"])
+        _require_text_sample_ids(ds_id, gids)
         truth = [bool(v) for v in dataset_doc["resistant"]]
         lineages: list[int | str | None] = list(dataset_doc["lineage"])
         split_entry = next(
@@ -1950,6 +1971,7 @@ def project_onto_rev14_dataset(
         # rev14 compact report
         selection_role = _read_dataset_selection_role(dataset_doc, ds_id, required=False)
         gids = list(dataset_doc["sid"])
+        _require_text_sample_ids(ds_id, gids)
         truth = [bool(v) for v in dataset_doc["y"]]
         lineages = list(dataset_doc["lineage"])
         split_obj = (dataset_doc.get("splits") or {}).get(split_scheme)
@@ -2027,6 +2049,7 @@ def project_onto_fold_file(
         )
     selection_role = _read_dataset_selection_role(dataset_doc, ds_id, required=is_export)
     all_gids = list(dataset_doc["samples"] if is_export else dataset_doc["sid"])
+    _require_text_sample_ids(ds_id, all_gids)
     all_truth = [bool(v) for v in (dataset_doc["resistant"] if is_export else dataset_doc["y"])]
     all_lineages = list(dataset_doc["lineage"])
     idx_of = {g: i for i, g in enumerate(all_gids)}
