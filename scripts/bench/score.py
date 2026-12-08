@@ -1383,7 +1383,9 @@ def score_pretrained_cohort(
         "endpoints": ep_rows,
     }
 
-    check_zero_id_hygiene(doc, known_genome_ids=known_genome_ids)
+    # The final scan also holds the genome IDs the endpoints carry, so a dataset name that holds one stops the
+    # scorer even when the caller lists no known IDs.
+    check_zero_id_hygiene(doc, known_genome_ids=set(known_genome_ids or ()) | listed_ids)
     return doc
 
 

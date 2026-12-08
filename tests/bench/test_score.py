@@ -1109,6 +1109,32 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(BenchError, "forbidden"):
             check_zero_id_hygiene(leaked_timing)
 
+        # 5. The scorer's own final scan holds the caller's known IDs and the genome IDs its endpoints carry. A
+        # dataset named after an endpoint's ID stops the scorer with or without known IDs from the caller. A dataset
+        # named after an ID only the caller lists stops it when the caller lists that ID, and scores when nobody
+        # does. Each stop prints no ID. The same endpoint under its own name scores with no known IDs given.
+        prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
+        clean = score_pretrained_cohort(adapter, [ep], split_scheme="lineage", time_provenance=prov)
+        self.assertEqual(clean["endpoints"][0]["dataset"], ep.dataset)
+        gid = sorted(ep.genome_ids)[0]
+        cases = (
+            (gid, "endpoint", None),
+            (gid, "endpoint", set(ep.genome_ids)),
+            ("syn-iso-alpha-01", "caller", known_ids),
+        )
+        for sid, source, given in cases:
+            for name in (sid, f"synth_{sid}"):
+                named = dataclasses.replace(ep, dataset=name, in_m=False)
+                with self.subTest(final_scan=f"{source} ID in the dataset name", name=name[: -len(sid)] + "<id>",
+                                  known_ids="none" if given is None else "given"):
+                    with self.assertRaisesRegex(BenchError, "genome id hit") as stop:
+                        score_pretrained_cohort(adapter, [named], split_scheme="lineage", time_provenance=prov,
+                                                known_genome_ids=given)
+                    self.assertNotIn(sid, str(stop.exception))
+        unlisted = dataclasses.replace(ep, dataset="synth_syn-iso-alpha-01", in_m=False)
+        scored = score_pretrained_cohort(adapter, [unlisted], split_scheme="lineage", time_provenance=prov)
+        self.assertEqual(scored["endpoints"][0]["dataset"], "synth_syn-iso-alpha-01")
+
         # 5. Unlisted top-level key (reports count only, zero key names echoed)
         extra_top = copy.deepcopy(doc)
         extra_top["unexpected_field"] = 1
