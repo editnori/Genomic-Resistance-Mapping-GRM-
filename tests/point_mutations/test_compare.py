@@ -1293,12 +1293,14 @@ class CompareEndToEndTests(unittest.TestCase):
         self.assertEqual(out_buf.getvalue(), "")
         self.assertFalse(out_path.exists())
 
-    def test_cli_and_export_say_matrix_bin_link_loop_and_link_through_file_cannot_be_read(self):
-        """A matrix.bin link to itself, or a link through a regular file, is refused as cannot read, with the error's type."""
-        # The kernel refuses both opens for any user, user 0 included, so no hook stands in for the error.
+    def test_cli_and_export_say_matrix_bin_that_is_there_but_will_not_open_cannot_be_read(self):
+        """A matrix.bin link to itself, through a regular file or to a 300-letter name, or a node open refuses, is refused as cannot read, with the error's type."""
+        # The kernel refuses each open for any user, user 0 included, so no hook stands in for the error.
         cases = (
             ("link_loop", "matrix.bin", "OSError"),
             ("link_through_file", "dataset.json/matrix.bin", "NotADirectoryError"),
+            ("link_to_long_name", "n" * 300, "OSError"),
+            ("mknod_node", None, "OSError"),
         )
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -1307,7 +1309,11 @@ class CompareEndToEndTests(unittest.TestCase):
                     fx = build_synthetic_dataset(td_path / case_name)
                     mpath = fx["export_dir"] / "matrix.bin"
                     mpath.unlink()
-                    os.symlink(link_target, mpath)
+                    if link_target is None:
+                        # File type 0o140000 makes a node that any open refuses with ENXIO, errno 6.
+                        os.mknod(mpath, 0o140000 | 0o600)
+                    else:
+                        os.symlink(link_target, mpath)
                     self._assert_matrix_bin_refused(
                         fx["export_dir"],
                         td_path / f"report_{case_name}.json",
