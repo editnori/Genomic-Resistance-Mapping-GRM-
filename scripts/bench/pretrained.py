@@ -50,6 +50,7 @@ from scripts.bench.protocol import (
     resolve_dataset_in_m,
     sha256_bytes,
     sha256_file,
+    shown_value,
     validate_external_cohort,
     validate_genome_call_record,
 )
@@ -140,17 +141,18 @@ def deduplicate_genomes(tasks: list[GenomeTask]) -> list[GenomeTask]:
 
     Verifies that a repeated genome_id never points to conflicting species or
     conflicting resolved FASTA paths (even when two distinct files hold equal bytes).
+    The stop gives the count of conflicting genome IDs, never an ID or a path.
     """
     by_id: dict[str, GenomeTask] = {}
+    conflicting: set[str] = set()
     for t in tasks:
         if t.genome_id in by_id:
             prev = by_id[t.genome_id]
-            require(
-                prev.species_slug == t.species_slug and prev.fasta_path.resolve() == t.fasta_path.resolve(),
-                f"conflicting FASTA/species for genome {t.genome_id}",
-            )
+            if prev.species_slug != t.species_slug or prev.fasta_path.resolve() != t.fasta_path.resolve():
+                conflicting.add(t.genome_id)
             continue
         by_id[t.genome_id] = t
+    require(not conflicting, f"conflicting FASTA/species for {len(conflicting)} genome ID(s)")
     return sorted(by_id.values(), key=lambda t: (t.species_slug, t.genome_id))
 
 
@@ -179,8 +181,9 @@ def run_pretrained_unique_genomes(
     all_records: list[dict[str, Any]] = []
     fasta_hashes: dict[str, str] = {}
     groups_by_content: dict[tuple[str, str], list[GenomeTask]] = {}
+    missing = sum(1 for task in unique_tasks if not task.fasta_path.is_file())
+    require(not missing, f"missing FASTA for {missing} genome ID(s)")
     for task in unique_tasks:
-        require(task.fasta_path.is_file(), f"missing FASTA for genome {task.genome_id}: {task.fasta_path}")
         digest = sha256_file(task.fasta_path)
         fasta_hashes[task.genome_id] = digest
         groups_by_content.setdefault((task.species_slug, digest), []).append(task)
@@ -1863,12 +1866,33 @@ def _project_calls_for_genomes(
     return support.support_tier, "-", tuple(projected)
 
 
-def _read_dataset_selection_role(dataset_doc: dict[str, Any], ds_id: str, *, required: bool) -> str:
+def _listed_sample_ids(sample_ids: Any) -> list[str]:
+    """The text form of each sample ID a document lists, which a projection stop reads to print `redacted` in
+    place of a dataset name or value that holds one."""
+    return [str(gid) for gid in sample_ids] if isinstance(sample_ids, (list, tuple)) else []
+
+
+def _shown(value: Any, listed: list[str], *, quoted: bool = True, field: str | None = None) -> str:
+    """A caller's value as a projection stop prints it: `shown_value` against the document's sample IDs, and where
+    the document lists none, `field` or else the value's type name, so no caller value prints."""
+    if listed:
+        return shown_value(value, listed, quoted=quoted)
+    return field if field is not None else type(value).__name__
+
+
+def _require_revision_14(dataset_doc: dict[str, Any], ds_shown: str) -> None:
+    rev = dataset_doc.get("evaluation_revision")
+    require(type(rev) is int and rev == 14, f"{ds_shown}: evaluation_revision is not 14")
+
+
+def _read_dataset_selection_role(
+    dataset_doc: dict[str, Any], ds_shown: str, listed: list[str], *, required: bool
+) -> str:
     role = dataset_doc.get("selection_role")
     if role is None:
-        require(not required, f"{ds_id}: dataset export missing required selection_role")
+        require(not required, f"{ds_shown}: dataset export missing required selection_role")
         return SELECTION_ROLE_INTERNAL_CV
-    require(role in VALID_SELECTION_ROLES, f"{ds_id}: invalid selection_role {role!r}")
+    require(role in VALID_SELECTION_ROLES, f"{ds_shown}: invalid selection_role {_shown(role, listed)}")
     return role
 
 
@@ -1892,24 +1916,26 @@ def _resolve_m_and_i_ids(
     Matches `scripts/bench/trainable.py`: refuses any explicit `in_m` differing
     from the committed 274-dataset table with `ValueError`, stops when a held M
     dataset comes with no list (`None`/absent) or with any I-record ID outside
-    the cohort; an empty list (`[]`/`set()`) passes.
+    the cohort; an empty list (`[]`/`set()`) passes. Each stop prints `redacted`
+    in place of a dataset name that holds a cohort genome ID.
     """
-    resolved_in_m = resolve_dataset_in_m(dataset, in_m)
+    resolved_in_m = resolve_dataset_in_m(dataset, in_m, listed_ids=cohort_genome_ids)
     if not resolved_in_m:
         return False, ()
+    shown = _shown(dataset, cohort_genome_ids, quoted=False, field="dataset")
     require(
         i_record_genome_ids is not None,
-        f"{dataset}: marked M dataset requires i_record_genome_ids for second reading (docs/assumption-plan-corrections.md)",
+        f"{shown}: marked M dataset requires i_record_genome_ids for second reading (docs/assumption-plan-corrections.md)",
     )
     require(
         not isinstance(i_record_genome_ids, (str, bytes)),
-        f"{dataset}: i_record_genome_ids must be a list, tuple, or set of genome IDs",
+        f"{shown}: i_record_genome_ids must be a list, tuple, or set of genome IDs",
     )
     i_set = set(i_record_genome_ids)
     cohort_set = set(cohort_genome_ids)
     require(
         i_set <= cohort_set,
-        f"{dataset}: i_record_genome_ids contains genome(s) outside cohort",
+        f"{shown}: i_record_genome_ids contains genome(s) outside cohort",
     )
     return True, tuple(sorted(i_set))
 
@@ -1929,8 +1955,11 @@ def project_onto_rev14_dataset(
     """Project pretrained genome_calls onto a GRM rev14 dataset (random or lineage split).
 
     Accepts either a `grm export` dataset.json or a rev14 compact report dict.
+    Stops on an export, or a compact report that states an `evaluation_revision`,
+    whose revision is not the integer 14.
     Refuses any comparator score outside [0, 1] or non-finite with ValueError.
     Stops when a held M dataset lacks `i_record_genome_ids` or names any ID outside the cohort.
+    A stop that names the dataset prints `redacted` in place of a name or value that holds a sample ID.
     """
     require(adapter.mode == MODE_PRETRAINED, f"{adapter.tool}: expected pretrained adapter")
     require(split_scheme in ("random", "lineage"), f"rev14 drawn split must be random or lineage, got {split_scheme!r}")
@@ -1943,16 +1972,14 @@ def project_onto_rev14_dataset(
     ds_id = dataset_doc["id"]
     sp = dataset_doc["species_slug"]
     ab = dataset_doc["antibiotic"]
-    require(vocab.is_canonical(ab), f"{ds_id}: antibiotic {ab!r} is not canonical in src/drugs.rs")
+    listed = _listed_sample_ids(dataset_doc["samples"] if "samples" in dataset_doc else dataset_doc.get("sid"))
+    ds = _shown(ds_id, listed, quoted=False, field="dataset")
+    require(vocab.is_canonical(ab), f"{ds}: antibiotic {_shown(ab, listed)} is not canonical in src/drugs.rs")
 
     if "samples" in dataset_doc:
         # grm export dataset.json
-        require(
-            type(dataset_doc.get("evaluation_revision")) is int
-            and dataset_doc.get("evaluation_revision") == 14,
-            f"{ds_id}: evaluation_revision is not 14",
-        )
-        selection_role = _read_dataset_selection_role(dataset_doc, ds_id, required=True)
+        _require_revision_14(dataset_doc, ds)
+        selection_role = _read_dataset_selection_role(dataset_doc, ds, listed, required=True)
         gids = list(dataset_doc["samples"])
         _require_text_sample_ids(ds_id, gids)
         truth = [bool(v) for v in dataset_doc["resistant"]]
@@ -1961,24 +1988,27 @@ def project_onto_rev14_dataset(
             (s for s in dataset_doc.get("splits", []) if s["plan"]["scheme"] == split_scheme),
             None,
         )
-        require(split_entry is not None, f"{ds_id}: split {split_scheme!r} not present in dataset.json")
+        require(split_entry is not None, f"{ds}: split {split_scheme!r} not present in dataset.json")
+        unavailable = split_entry["plan"].get("unavailable_reason")
         require(
-            not split_entry["plan"].get("unavailable_reason"),
-            f"{ds_id}: split {split_scheme!r} is unavailable: {split_entry['plan'].get('unavailable_reason')}",
+            not unavailable,
+            f"{ds}: split {split_scheme!r} is unavailable: {_shown(unavailable, listed, quoted=False)}",
         )
         fold_of = [int(f) for f in split_entry["plan"]["outer"]]
     elif "sid" in dataset_doc:
-        # rev14 compact report
-        selection_role = _read_dataset_selection_role(dataset_doc, ds_id, required=False)
+        # rev14 compact report: one that states a revision must state 14, as an export does
+        if "evaluation_revision" in dataset_doc:
+            _require_revision_14(dataset_doc, ds)
+        selection_role = _read_dataset_selection_role(dataset_doc, ds, listed, required=False)
         gids = list(dataset_doc["sid"])
         _require_text_sample_ids(ds_id, gids)
         truth = [bool(v) for v in dataset_doc["y"]]
         lineages = list(dataset_doc["lineage"])
         split_obj = (dataset_doc.get("splits") or {}).get(split_scheme)
-        require(split_obj is not None, f"{ds_id}: split {split_scheme!r} not present in compact report")
+        require(split_obj is not None, f"{ds}: split {split_scheme!r} not present in compact report")
         fold_of = list(split_obj.get("test_fold", [0] * len(gids)))
     else:
-        raise BenchError(f"{ds_id}: unrecognized rev14 dataset format")
+        raise BenchError(f"{ds}: unrecognized rev14 dataset format")
 
     resolved_in_m, i_ids = _resolve_m_and_i_ids(ds_id, in_m, i_record_genome_ids, gids)
 
@@ -1989,7 +2019,10 @@ def project_onto_rev14_dataset(
     if comparator_scores is not None:
         comp_calls = {}
         for comp_name, scs in sorted(comparator_scores.items()):
-            require(len(scs) == len(gids), f"{ds_id}: comparator {comp_name} length mismatch")
+            require(
+                len(scs) == len(gids),
+                f"{ds}: comparator {_shown(comp_name, listed, quoted=False)} length mismatch",
+            )
             comp_calls[comp_name] = tuple(_score_to_binary_call(s, float(score_cutoff)) for s in scs)
 
     return ProjectedEndpoint(
@@ -2028,7 +2061,10 @@ def project_onto_fold_file(
 
     Only genomes assigned to `test` folds are scored; `train` and `unused` genomes
     are excluded from test evaluation. Stops when a held M dataset lacks
-    `i_record_genome_ids` or names any ID outside the dataset cohort.
+    `i_record_genome_ids` or names any ID outside the dataset cohort, and on an
+    export, or a compact report that states an `evaluation_revision`, whose
+    revision is not the integer 14. A stop that names the dataset prints
+    `redacted` in place of a name or value that holds a sample ID.
     """
     require(adapter.mode == MODE_PRETRAINED, f"{adapter.tool}: expected pretrained adapter")
     use_reading = reading or adapter.primary_reading
@@ -2038,16 +2074,14 @@ def project_onto_fold_file(
     ds_id = dataset_doc["id"]
     sp = dataset_doc["species_slug"]
     ab = dataset_doc["antibiotic"]
-    require(vocab.is_canonical(ab), f"{ds_id}: antibiotic {ab!r} is not canonical in src/drugs.rs")
-
     is_export = "samples" in dataset_doc
-    if is_export:
-        require(
-            type(dataset_doc.get("evaluation_revision")) is int
-            and dataset_doc.get("evaluation_revision") == 14,
-            f"{ds_id}: evaluation_revision is not 14",
-        )
-    selection_role = _read_dataset_selection_role(dataset_doc, ds_id, required=is_export)
+    listed = _listed_sample_ids(dataset_doc["samples"] if is_export else dataset_doc.get("sid"))
+    ds = _shown(ds_id, listed, quoted=False, field="dataset")
+    require(vocab.is_canonical(ab), f"{ds}: antibiotic {_shown(ab, listed)} is not canonical in src/drugs.rs")
+
+    if is_export or "evaluation_revision" in dataset_doc:
+        _require_revision_14(dataset_doc, ds)
+    selection_role = _read_dataset_selection_role(dataset_doc, ds, listed, required=is_export)
     all_gids = list(dataset_doc["samples"] if is_export else dataset_doc["sid"])
     _require_text_sample_ids(ds_id, all_gids)
     all_truth = [bool(v) for v in (dataset_doc["resistant"] if is_export else dataset_doc["y"])]
@@ -2079,7 +2113,9 @@ def project_onto_fold_file(
         for comp_name, mapping in sorted(comparator_calls_by_genome.items()):
             vals: list[str] = []
             for g in test_gids:
-                require(g in mapping, f"{ds_id}: comparator {comp_name} missing test genome")
+                if g not in mapping:
+                    # Built only on a stop, since the name check reads every sample ID.
+                    raise BenchError(f"{ds}: comparator {_shown(comp_name, listed, quoted=False)} missing test genome")
                 c = mapping[g]
                 require(c in VALID_CALLS, f"invalid comparator call {c!r}")
                 vals.append(c)
@@ -2120,7 +2156,9 @@ def project_onto_external_cohort(
     """Project pretrained genome_calls onto an external deduplicated validation cohort.
 
     Strictly enforces selection_role == 'evaluation_only'. Stops when a held M
-    dataset lacks `i_record_genome_ids` or names any ID outside the cohort.
+    dataset lacks `i_record_genome_ids` or names any ID outside the cohort. A
+    stop that names the dataset prints `redacted` in place of a name or value
+    that holds a sample ID.
     """
     require(adapter.mode == MODE_PRETRAINED, f"{adapter.tool}: expected pretrained adapter")
     use_reading = reading or adapter.primary_reading
@@ -2137,6 +2175,7 @@ def project_onto_external_cohort(
     )
 
     resolved_in_m, i_ids = _resolve_m_and_i_ids(ds_id, in_m, i_record_genome_ids, gids)
+    ds = _shown(ds_id, gids, quoted=False, field="dataset")
 
     call_index = _index_genome_calls(records, use_reading)
     tier, unsup_reason, projected = _project_calls_for_genomes(adapter, sp, ab, gids, call_index, use_reading)
@@ -2147,7 +2186,9 @@ def project_onto_external_cohort(
         for comp_name, mapping in sorted(comparator_calls_by_genome.items()):
             vals: list[str] = []
             for g in gids:
-                require(g in mapping, f"{ds_id}: comparator {comp_name} missing external genome")
+                if g not in mapping:
+                    # Built only on a stop, since the name check reads every sample ID.
+                    raise BenchError(f"{ds}: comparator {_shown(comp_name, gids, quoted=False)} missing external genome")
                 c = mapping[g]
                 require(c in VALID_CALLS, f"invalid comparator call {c!r}")
                 vals.append(c)
