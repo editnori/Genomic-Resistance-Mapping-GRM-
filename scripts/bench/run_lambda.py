@@ -96,41 +96,61 @@ def _cpu_seconds() -> float:
     return float(t.user + t.system)
 
 
-# A backslash, a quote of either kind, or a character outside printable ASCII: the characters `repr` or JSON escapes.
+# A backslash, a quote of either kind, or a character outside printable ASCII: the characters `repr`, `ascii`, a bytes
+# `repr` or JSON escapes.
 _ESCAPED_ID_CHARACTER = re.compile(r"\\|[\"']|[^ -~]")
 
 
-def _known_id_spellings(known_genome_ids: set[str]) -> set[str]:
-    """Each known genome ID, and for an ID that holds a character `repr` or JSON escapes, 4 more spellings.
+def _respellings(text: str) -> set[str]:
+    """How `repr`, `ascii`, a bytes `repr` and JSON write `text` inside a longer value, where that differs from `text`.
 
-    They are its `repr` spelling alone and inside a value that also holds `"`, where `repr` writes a `'` as `\\'`, and
-    its JSON spellings with and without ASCII escapes. Every other ID is spelled the same in all 4, so it gets none.
+    `repr`, `ascii` and a bytes `repr` write a `'` as `\\'` only inside a value that also holds `"`, so each gives 2
+    spellings. JSON gives 1 with ASCII escapes and 1 without. Each spelling that differs holds a backslash.
+    """
+    raw = text.encode("utf-8", "surrogatepass")
+    spellings = {
+        repr(text)[1:-1],
+        repr('"' + text)[2:-1],
+        ascii(text)[1:-1],
+        ascii('"' + text)[2:-1],
+        repr(raw)[2:-1],
+        repr(b'"' + raw)[3:-1],
+        json.dumps(text)[1:-1],
+        json.dumps(text, ensure_ascii=False)[1:-1],
+    }
+    spellings.discard(text)
+    return spellings
+
+
+def _known_id_spellings(known_genome_ids: set[str]) -> set[str]:
+    """Each known genome ID, and for an ID that holds a character `_respellings` escapes, its spellings 2 levels deep.
+
+    Level 1 is the ID's `_respellings`. Level 2 is the `_respellings` of each level 1 spelling: a `repr` of a `repr`,
+    JSON inside JSON, and their mixes. Every other ID is spelled the same at both levels, so it gets none.
     """
     spellings: set[str] = set()
     for gid in known_genome_ids:
         if isinstance(gid, str) and gid:
             spellings.add(gid)
             if _ESCAPED_ID_CHARACTER.search(gid):
-                spellings.update(
-                    (
-                        repr(gid)[1:-1],
-                        repr('"' + gid)[2:-1],
-                        json.dumps(gid)[1:-1],
-                        json.dumps(gid, ensure_ascii=False)[1:-1],
-                    )
-                )
+                first = _respellings(gid)
+                spellings |= first
+                for spelled in first:
+                    spellings |= _respellings(spelled)
     return spellings
 
 
 def scrub_genome_ids(text: str, known_genome_ids: set[str] | None = None) -> str:
     """Scrub known genome IDs across all tested token shapes and delimited contexts from failure logs/sentinels.
 
-    An error that prints an ID through `repr` or JSON respells a backslash, a quote, a control character or a
-    non-ASCII character, so each such ID's `repr` spellings and JSON spellings are scrubbed as well as the ID itself.
+    An error that prints an ID through `repr`, `ascii`, a bytes `repr` or JSON, once or twice over, respells a
+    backslash, a quote, a control character or a non-ASCII character, so each such spelling is scrubbed as well as
+    the ID itself. Every respelling holds a backslash, so a text with none is read for the IDs alone.
     """
     if not known_genome_ids:
         return text
-    spans = find_known_id_spans(text, _known_id_spellings(known_genome_ids))
+    spellings = _known_id_spellings(known_genome_ids) if "\\" in text else known_genome_ids
+    spans = find_known_id_spans(text, spellings)
     if not spans:
         return text
     parts: list[str] = []
@@ -146,20 +166,18 @@ def scrub_genome_ids(text: str, known_genome_ids: set[str] | None = None) -> str
 def _decoded_json_parts(text: str) -> tuple[list[str], int] | None:
     """The parts of `text` and its count of repeated keys, or None when it does not parse as JSON or nests too deep.
 
-    The parts are each decoded key and string value, then each number as the text writes it. JSON escaping respells
-    an ID that holds a quote, a backslash, a control character or a non-ASCII character, and a number holds an ID of
-    digits with no quotes around it, so the hygiene scan reads the parts as well as the raw text. `json.loads` keeps
-    only a repeated key's last value, so the count covers every object at any depth and the hygiene scan stops on it.
+    The parts are each decoded key and string value, then each number as the text writes it. A number is kept as its
+    text and never converted, so a number of any length parses. JSON escaping respells an ID that holds a quote, a
+    backslash, a control character or a non-ASCII character, and a number holds an ID of digits with no quotes around
+    it, so the hygiene scan reads known IDs in the parts alone, and reads the raw text only for banned patterns.
+    `json.loads` keeps only a repeated key's last value, so the count covers every object at any depth and the hygiene
+    scan stops on it.
     """
     numbers: list[str] = []
     repeated_keys = 0
 
-    def keep_number(convert: Callable[[str], Any]) -> Callable[[str], Any]:
-        def keep(token: str) -> Any:
-            numbers.append(token)
-            return convert(token)
-
-        return keep
+    def keep_number(token: str) -> None:
+        numbers.append(token)
 
     def count_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         nonlocal repeated_keys
@@ -170,9 +188,9 @@ def _decoded_json_parts(text: str) -> tuple[list[str], int] | None:
     try:
         doc = json.loads(
             text,
-            parse_int=keep_number(int),
-            parse_float=keep_number(float),
-            parse_constant=keep_number(float),
+            parse_int=keep_number,
+            parse_float=keep_number,
+            parse_constant=keep_number,
             object_pairs_hook=count_repeats,
         )
         return _json_strings(doc) + numbers, repeated_keys
@@ -181,11 +199,21 @@ def _decoded_json_parts(text: str) -> tuple[list[str], int] | None:
 
 
 def _scan_text_and_json_parts(text: str, known_genome_ids: set[str] | None, label: str) -> None:
-    """Scan `text` for known genome IDs, and when it parses as JSON, scan its parts and stop on a repeated key."""
+    """Scan `text` for known genome IDs, and when it parses as JSON, scan its parts and stop on a repeated key.
+
+    A text that does not parse, or nests too deep to walk, is read whole. An escaped ID can sit in such a text, as in
+    one with a byte-order mark, JSON inside a log line or JSON Lines, and in a part, as in a JSON string that holds
+    JSON. So when the text read, or any of its parts, holds a backslash, it is read for every spelling of each known
+    ID too.
+    """
     parts = _decoded_json_parts(text)
+    pieces = [text] if parts is None else parts[0]
+    scanned_ids = known_genome_ids
+    if known_genome_ids and any("\\" in piece for piece in pieces):
+        scanned_ids = [*known_genome_ids, *_known_id_spellings(known_genome_ids)]
     scan_text_zero_id(
         text,
-        known_genome_ids=known_genome_ids,
+        known_genome_ids=scanned_ids,
         label=label,
         decoded_strings=None if parts is None else parts[0],
     )
@@ -259,20 +287,91 @@ def load_known_ids_file(path: Path | str) -> set[str]:
     return ids
 
 
-def hash_path_deterministic(path: Path | str) -> str:
+# The most links the walk follows to resolve 1 link entry. Linux follows at most 40 links in 1 path, so the walk
+# resolves a longer chain itself, and past this many links it stops, at any call depth and on any Python version.
+LINK_CHAIN_CAP = 100
+
+
+def _real_link_path(link: str) -> str | None:
+    """The real path of `link`, resolved as Python 3.12's `os.path.realpath` does, or None past `LINK_CHAIN_CAP` links.
+
+    It follows links in a loop, where Python 3.12 nests 1 call per link, and a link it has already resolved counts
+    once. A link loop gives back the looping link itself, which leads to no file or directory, so the walk skips it
+    as it skips a broken link.
+    """
+    seen: dict[str, str | None] = {}
+    callers: list[tuple[str, str]] = []
+    followed = 0
+    path, rest = ("/", link[1:]) if link.startswith("/") else ("", link)
+    while True:
+        while rest:
+            name, _, rest = rest.partition("/")
+            if not name or name == ".":
+                continue
+            if name == "..":
+                if path:
+                    path, name = os.path.split(path)
+                    if name == "..":
+                        path = os.path.join(path, "..", "..")
+                else:
+                    path = ".."
+                continue
+            newpath = os.path.join(path, name)
+            if not os.path.islink(newpath):
+                path = newpath
+                continue
+            if newpath in seen:
+                cached = seen[newpath]
+                if cached is None:
+                    return os.path.abspath(newpath)
+                path = cached
+                continue
+            followed += 1
+            if followed > LINK_CHAIN_CAP:
+                return None
+            seen[newpath] = None
+            callers.append((newpath, rest))
+            link_text = os.readlink(newpath)
+            if link_text.startswith("/"):
+                path, rest = "/", link_text[1:]
+            else:
+                rest = link_text
+        if not callers:
+            return os.path.abspath(path)
+        newpath, rest = callers.pop()
+        seen[newpath] = path
+
+
+def hash_path_deterministic(path: Path | str, role: str = "path to hash") -> str:
     """Compute a deterministic SHA-256 over a file or directory tree (sorted relative paths).
 
     The walk follows links to files and to directories and skips broken links and
-    entries that are neither. It raises the listing error of a directory it cannot
-    list, and stops when a directory link leads back to a directory on its own
-    branch. A link chain too long to resolve stops with a refusal. Relative names
-    are encoded with `os.fsencode`.
+    entries that are neither. It resolves a link entry with `_real_link_path`, so a
+    link whose chain passes `LINK_CHAIN_CAP` (100) links stops with a refusal. It
+    stops when a directory link leads back to a directory on its own branch, and when
+    a directory it cannot list or a file it cannot read gives an OS error. Each stop
+    names `role` and gives no part of the path; an OS error gives only its type and
+    plain reason. Relative names are encoded with `os.fsencode`.
     """
     p = Path(path)
-    require(p.exists(), f"path to hash does not exist: {p}")
+    digest: str | None = None
+    os_exc: OSError | None = None
+    try:
+        digest = _hash_path_walk(p, role)
+    except OSError as exc:
+        os_exc = exc
+    if os_exc is not None:
+        reason = _safe_os_strerror(os_exc) or "os error"
+        raise BenchError(f"refused: {role} cannot be read ({_safe_type_name(os_exc, None)}: {reason})")
+    return digest
+
+
+def _hash_path_walk(p: Path, role: str) -> str:
+    """`hash_path_deterministic` up to its OS errors, which it leaves to its caller."""
+    require(p.exists(), f"{role} does not exist")
     if p.is_file():
         return sha256_file(p)
-    require(p.is_dir(), f"expected file or directory: {p}")
+    require(p.is_dir(), f"{role} is not a file or directory")
     files: dict[tuple[str, ...], Path] = {}
     pending: list[tuple[Path, tuple[str, ...], tuple[str, ...]]] = [(p, (), (os.path.realpath(p),))]
     while pending:
@@ -282,19 +381,16 @@ def hash_path_deterministic(path: Path | str) -> str:
                 child = Path(entry.path)
                 target = child
                 if entry.is_symlink() and not child.is_file():
-                    deep: RecursionError | None = None
-                    try:
-                        target = Path(os.path.realpath(child))
-                    except RecursionError as exc:
-                        deep = exc
-                    require(deep is None, "refused: a link chain is too long")
+                    real_text = _real_link_path(str(child))
+                    require(real_text is not None, "refused: a link chain is too long")
+                    target = Path(real_text)
                 if target.is_dir():
                     real = str(target) if entry.is_symlink() else os.path.realpath(child)
                     require(real not in branch, "refused: a directory link loops back into its own tree")
                     pending.append((target, parts + (entry.name,), branch + (real,)))
                 elif target.is_file():
                     files[parts + (entry.name,)] = target
-    require(len(files) > 0, f"database/asset directory is empty: {p}")
+    require(len(files) > 0, f"{role} holds no file")
     h = hashlib.sha256()
     for parts in sorted(files):
         rel = os.fsencode("/".join(parts))
@@ -311,19 +407,23 @@ def _canonical_payload_repr(obj: Any) -> Any:
         return obj
     if isinstance(obj, bytes):
         return {"__bytes_sha256__": sha256_bytes(obj)}
-    if isinstance(obj, Path):
+    if isinstance(obj, os.PathLike):
+        # Any path-like value, such as a PurePosixPath or an object with __fspath__, is read as the Path of its text,
+        # so it gives the digest a Path to the same file gives. A str or bytes value stays a value.
+        payload_path: Path | None = None
         digest: str | None = None
         read_exc: Exception | None = None
         try:
-            if obj.is_file():
-                digest = sha256_file(obj)
-            elif obj.is_dir():
-                digest = hash_path_deterministic(obj)
-        except (OSError, BenchError, ValueError) as exc:
+            payload_path = Path(os.fsdecode(os.fspath(obj)))
+            if payload_path.is_file():
+                digest = sha256_file(payload_path)
+            elif payload_path.is_dir():
+                digest = hash_path_deterministic(payload_path, "unit payload path")
+        except (OSError, BenchError, ValueError, TypeError) as exc:
             read_exc = exc
-        if read_exc is not None or digest is None:
+        if read_exc is not None or payload_path is None or digest is None:
             raise BenchError("refused: a unit payload path is missing, empty, or unreadable")
-        return {"__path__": str(obj), "__sha256__": digest}
+        return {"__path__": str(payload_path), "__sha256__": digest}
     if isinstance(obj, dict):
         return {str(k): _canonical_payload_repr(v) for k, v in sorted(obj.items(), key=lambda kv: str(kv[0]))}
     if isinstance(obj, (list, tuple)):
@@ -389,7 +489,7 @@ def verify_offline_db(
             db_path is not None,
             f"pretrained run for {adapter.tool} requires --db-path pointing to local database",
         )
-        actual = hash_path_deterministic(db_path)
+        actual = hash_path_deterministic(db_path, "database path")
         require(
             actual == pinned_sha,
             f"{adapter.tool}: database SHA-256 mismatch (got {actual[:12]}, expected {pinned_sha[:12]})",
@@ -407,7 +507,7 @@ def verify_offline_db(
             isinstance(pinned_sha, str) and bool(SHA256_HEX_RE.fullmatch(pinned_sha)),
             f"{adapter.tool}: trainable run given --db-path refused without a valid pinned asset SHA-256",
         )
-        actual = hash_path_deterministic(db_path)
+        actual = hash_path_deterministic(db_path, "asset path")
         require(
             actual == pinned_sha,
             f"{adapter.tool}: asset SHA-256 mismatch (got {actual[:12]}, expected {pinned_sha[:12]})",
@@ -454,6 +554,11 @@ def build_run_manifest(
         is_bvbrc_insertion_time_split=bool(time_provenance.get("is_bvbrc_insertion_time_split", False)),
     )
     env_lock_sha = sha256_file(Path(env_lock_path)) if env_lock_path is not None else None
+    # The scorers' own rule, so a run never writes a split scheme its scorer refuses.
+    require(
+        isinstance(split_scheme, str) and bool(split_scheme.strip()) and split_scheme == split_scheme.strip(),
+        "refused: split_scheme must be a non-empty string with no whitespace at either end",
+    )
 
     # Hash every (unit_id, payload_sha256) pair into zero-ID digests so any unit ID or payload change stops resume
     sorted_uids = sorted(unit_ids or ())
@@ -1764,12 +1869,20 @@ class LambdaRunner:
                 )
                 is_result_json = rp in explicit_result_set
                 if not is_result_json and rp.suffix.lower() == ".json":
+                    too_deep = False
+                    too_long = False
                     try:
                         parsed = json.loads(rp.read_text(encoding="utf-8"))
                         if isinstance(parsed, dict) and parsed.get("format") == RESULT_FORMAT:
                             is_result_json = True
                     except (json.JSONDecodeError, UnicodeDecodeError):
                         is_result_json = False
+                    except RecursionError:
+                        too_deep = True
+                    except ValueError:
+                        too_long = True
+                    require(not too_deep, f"{safe_name} hygiene violation: its JSON nests too deep to read")
+                    require(not too_long, f"{safe_name} hygiene violation: its JSON holds a number too long to read")
                 if is_result_json:
                     check_zero_id_hygiene(rp, known_genome_ids=self.known_genome_ids)
                 else:
