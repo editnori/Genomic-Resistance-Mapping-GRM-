@@ -9611,7 +9611,7 @@ class LambdaRunnerTests(unittest.TestCase):
                     os.chdir(here)
                 self.assertEqual(relative_sha, absolute_sha)
 
-            # 22.A payload given as a PurePosixPath, or as an object whose __fspath__ gives bytes,
+            # 22. A payload given as a PurePosixPath, or as an object whose __fspath__ gives bytes,
             #     runs, and a 1-byte change in its file stops the next run.
             for like_name, make_like in (
                 ("pure", PurePosixPath),
