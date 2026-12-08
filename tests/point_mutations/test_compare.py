@@ -1194,6 +1194,189 @@ class CompareEndToEndTests(unittest.TestCase):
             with self.assertRaisesRegex(CMP.Refuse, "target_genes"):
                 CMP._load_variants_manifest(td_path / "vars_tg_int.json", clean_export)
 
+    def test_cli_and_export_open_matrix_bin_with_o_nonblock(self):
+        """Each open of matrix.bin sets O_NONBLOCK where the platform has it, so a named pipe there cannot block the load."""
+        nonblock = getattr(os, "O_NONBLOCK", 0)
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            mpath = fx["export_dir"] / "matrix.bin"
+            out_path = td_path / "report_nonblock.json"
+            real_open = os.open
+            matrix_open_flags: list[int] = []
+
+            def _record_open(path, flags, *args, **kwargs):
+                if os.fspath(path) == os.fspath(mpath):
+                    matrix_open_flags.append(flags)
+                return real_open(path, flags, *args, **kwargs)
+
+            with mock.patch.object(CMP.os, "open", side_effect=_record_open):
+                with CMP.ExportDataset(fx["export_dir"]):
+                    pass
+                with mock.patch.object(sys, "stdout", io.StringIO()), mock.patch.object(sys, "stderr", io.StringIO()):
+                    rc = CMP.main([
+                        "run",
+                        "--export",
+                        str(fx["export_dir"]),
+                        "--scheme",
+                        "lineage",
+                        "--seed",
+                        "42",
+                        "--out",
+                        str(out_path),
+                    ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(matrix_open_flags), 2, "expected 1 open of matrix.bin per load")
+            for flags in matrix_open_flags:
+                self.assertEqual(flags & nonblock, nonblock, f"matrix.bin opened without O_NONBLOCK: flags={flags:#o}")
+
+    def test_cli_and_export_say_unreadable_matrix_bin_cannot_be_read(self):
+        """A matrix.bin the user cannot read is refused as cannot read, with the error's type, not as missing."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            mpath = fx["export_dir"] / "matrix.bin"
+            out_path = td_path / "report_unreadable.json"
+            expected = f"cannot read matrix.bin in {fx['export_dir']}: PermissionError"
+            os.chmod(mpath, 0)
+            # User 0 reads a file with no read permission, so for user 0 this hook makes the open fail instead.
+            as_user_0 = os.geteuid() == 0
+            real_open = os.open
+
+            def _open(path, *args, **kwargs):
+                if as_user_0 and os.fspath(path) == os.fspath(mpath):
+                    raise PermissionError(f"no read permission: {path}")
+                return real_open(path, *args, **kwargs)
+
+            with mock.patch.object(CMP.os, "open", side_effect=_open):
+                with self.assertRaises(CMP.Refuse) as caught:
+                    CMP.ExportDataset(fx["export_dir"])
+                err_buf = io.StringIO()
+                with mock.patch.object(sys, "stderr", err_buf), mock.patch.object(sys, "stdout", io.StringIO()) as out_buf:
+                    rc = CMP.main([
+                        "run",
+                        "--export",
+                        str(fx["export_dir"]),
+                        "--scheme",
+                        "lineage",
+                        "--seed",
+                        "42",
+                        "--out",
+                        str(out_path),
+                    ])
+            self.assertEqual(str(caught.exception), expected)
+            self.assertEqual(rc, 1)
+            self.assertEqual(err_buf.getvalue(), f"compare.py: refused: {expected}\n")
+            self.assertEqual(out_buf.getvalue(), "")
+            self.assertFalse(out_path.exists())
+
+    def _assert_matrix_bin_refused(self, export_dir: Path, out_path: Path, expected: str) -> None:
+        """ExportDataset and main() each refuse the export with exactly `expected`; main() exits 1 with no stdout and no report."""
+        with self.assertRaises(CMP.Refuse) as caught:
+            CMP.ExportDataset(export_dir)
+        self.assertEqual(str(caught.exception), expected)
+        err_buf = io.StringIO()
+        with mock.patch.object(sys, "stderr", err_buf), mock.patch.object(sys, "stdout", io.StringIO()) as out_buf:
+            rc = CMP.main([
+                "run",
+                "--export",
+                str(export_dir),
+                "--scheme",
+                "lineage",
+                "--seed",
+                "42",
+                "--out",
+                str(out_path),
+            ])
+        self.assertEqual(rc, 1)
+        self.assertEqual(err_buf.getvalue(), f"compare.py: refused: {expected}\n")
+        self.assertEqual(out_buf.getvalue(), "")
+        self.assertFalse(out_path.exists())
+
+    def test_cli_and_export_say_matrix_bin_that_is_there_but_will_not_open_cannot_be_read(self):
+        """A matrix.bin link to itself, through a regular file or to a 300-letter name, a node open refuses, or a file another process holds a write lease on, is refused as cannot read, with the error's type."""
+        # The kernel refuses each open in this test for any user, user 0 included, so no hook stands in for the error.
+        cases = (
+            ("link_loop", "matrix.bin", "OSError"),
+            ("link_through_file", "dataset.json/matrix.bin", "NotADirectoryError"),
+            ("link_to_long_name", "n" * 300, "OSError"),
+            ("mknod_node", None, "OSError"),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            for case_name, link_target, error_type in cases:
+                with self.subTest(case=case_name):
+                    fx = build_synthetic_dataset(td_path / case_name)
+                    mpath = fx["export_dir"] / "matrix.bin"
+                    mpath.unlink()
+                    if link_target is None:
+                        # File type 0o140000 makes a node that any open refuses with ENXIO, errno 6.
+                        os.mknod(mpath, 0o140000 | 0o600)
+                    else:
+                        os.symlink(link_target, mpath)
+                    self._assert_matrix_bin_refused(
+                        fx["export_dir"],
+                        td_path / f"report_{case_name}.json",
+                        f"cannot read matrix.bin in {fx['export_dir']}: {error_type}",
+                    )
+            with self.subTest(case="write_lease"):
+                fx = build_synthetic_dataset(td_path / "write_lease")
+                mpath = fx["export_dir"] / "matrix.bin"
+                # A child holds a write lease on matrix.bin through both opens, so each O_NONBLOCK open fails at once
+                # with EAGAIN, errno 11. The kernel signals the child at the first open, and the child ignores the signal.
+                holder_code = (
+                    "import fcntl, os, signal, sys\n"
+                    "signal.signal(signal.SIGIO, signal.SIG_IGN)\n"
+                    "f = open(sys.argv[1], 'r+b')\n"
+                    "fcntl.fcntl(f.fileno(), fcntl.F_SETLEASE, fcntl.F_WRLCK)\n"
+                    "os.write(1, b'held')\n"
+                    "os.read(0, 1)\n"
+                )
+                ready_r, ready_w = os.pipe()
+                release_r, release_w = os.pipe()
+                holder = subprocess.Popen(
+                    [sys.executable, "-I", "-c", holder_code, str(mpath)], stdin=release_r, stdout=ready_w
+                )
+                os.close(ready_w)
+                try:
+                    self.assertEqual(os.read(ready_r, 4), b"held")
+                    self._assert_matrix_bin_refused(
+                        fx["export_dir"],
+                        td_path / "report_write_lease.json",
+                        f"cannot read matrix.bin in {fx['export_dir']}: BlockingIOError",
+                    )
+                finally:
+                    # 1 byte tells the child to let go. The test still holds the read end, so the write cannot fail.
+                    os.write(release_w, b"x")
+                    for fd in (ready_r, release_r, release_w):
+                        os.close(fd)
+                    try:
+                        self.assertEqual(holder.wait(timeout=15), 0)
+                    finally:
+                        holder.kill()
+                        holder.wait()
+
+    def test_cli_and_export_say_absent_matrix_bin_or_link_to_nothing_is_missing(self):
+        """A matrix.bin that is not there, or a link to a file that is not there, is refused as missing."""
+        cases = (
+            ("absent", None),
+            ("link_to_nothing", "no_such_matrix.bin"),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            for case_name, link_target in cases:
+                with self.subTest(case=case_name):
+                    fx = build_synthetic_dataset(td_path / case_name)
+                    mpath = fx["export_dir"] / "matrix.bin"
+                    mpath.unlink()
+                    if link_target is not None:
+                        os.symlink(link_target, mpath)
+                    self._assert_matrix_bin_refused(
+                        fx["export_dir"],
+                        td_path / f"report_{case_name}.json",
+                        f"missing matrix.bin in {fx['export_dir']}",
+                    )
+
     def test_cli_and_loaders_refuse_huge_int_and_deep_nesting_without_traceback(self):
         script = SCRIPTS_DIR / "compare.py"
         with tempfile.TemporaryDirectory() as td:
@@ -5092,6 +5275,47 @@ class CompareEndToEndTests(unittest.TestCase):
                 )
                 self.assertEqual(CMP.dump_report(rep_packed), CMP.dump_report(rep_dense))
 
+    def test_main_loads_clean_export_past_one_real_hash_block(self):
+        """A clean export over 1 real hash block loads through main(), and its report equals the small export's."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            meta = json.loads((fx["export_dir"] / "dataset.json").read_text(encoding="utf-8"))
+            base_mat = (fx["export_dir"] / "matrix.bin").read_bytes()
+            row_bytes = int(meta["words"]) * 8
+            block = int(CMP._MATRIX_STREAM_BYTES)
+
+            # All-zero rows fill the first block, so the fixture's own rows sit in the second.
+            big_mat = bytes((block // row_bytes) * row_bytes) + base_mat
+            self.assertGreater(len(big_mat), block)
+            big_meta = copy.deepcopy(meta)
+            big_meta["rows"] = len(big_mat) // row_bytes
+            big_meta["matrix_sha256"] = hashlib.sha256(big_mat).hexdigest()
+            big_dir = td_path / "exp_past_one_block"
+            big_dir.mkdir()
+            (big_dir / "matrix.bin").write_bytes(big_mat)
+            (big_dir / "dataset.json").write_text(json.dumps(big_meta), encoding="utf-8")
+
+            reports = {}
+            for tag, export_dir in (("small", fx["export_dir"]), ("big", big_dir)):
+                out_path = td_path / f"report_{tag}.json"
+                err_buf = io.StringIO()
+                with mock.patch.object(sys, "stderr", err_buf), mock.patch.object(sys, "stdout", io.StringIO()):
+                    rc = CMP.main([
+                        "run",
+                        "--export",
+                        str(export_dir),
+                        "--scheme",
+                        "lineage",
+                        "--seed",
+                        "42",
+                        "--out",
+                        str(out_path),
+                    ])
+                self.assertEqual((rc, err_buf.getvalue()), (0, ""), f"{tag} export")
+                reports[tag] = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(reports["big"], {**reports["small"], "matrix_sha256": big_meta["matrix_sha256"]})
+
     def test_export_refuses_post_fstat_short_read_and_extra_byte(self):
         """Short reads or extra bytes appearing past fstat size are refused cleanly in bounded child runs."""
         with tempfile.TemporaryDirectory() as td:
@@ -5258,6 +5482,96 @@ class CompareEndToEndTests(unittest.TestCase):
                     b"",
                     "append_one",
                 )
+
+    def test_cli_refuses_matrix_bin_cut_or_grown_after_size_check(self):
+        """A matrix.bin cut or grown by 1 byte after its size check ends the command line with exit 1 and 1 refusal line."""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fx = build_synthetic_dataset(td_path)
+            base_meta = json.loads((fx["export_dir"] / "dataset.json").read_text(encoding="utf-8"))
+            base_mat = (fx["export_dir"] / "matrix.bin").read_bytes()
+
+            # A last row of zeros: a read that stops 1 byte short still matches the SHA-256.
+            mat_zero_tail = base_mat + bytes(int(base_meta["words"]) * 8)
+            meta_zero_tail = copy.deepcopy(base_meta)
+            meta_zero_tail["rows"] = int(base_meta["rows"]) + 1
+            meta_zero_tail["matrix_sha256"] = hashlib.sha256(mat_zero_tail).hexdigest()
+            meta_empty = copy.deepcopy(base_meta)
+            meta_empty["rows"] = 0
+            meta_empty["matrix_sha256"] = hashlib.sha256(b"").hexdigest()
+
+            # The child runs compare.py as the command line. Its os.fdopen hook cuts or grows matrix.bin
+            # by 1 byte after the size check and before the read.
+            child_script = (
+                "import os, runpy, sys\n"
+                "compare_path, matrix_path, change, fired_path = sys.argv[1:5]\n"
+                "sys.argv = [compare_path, *sys.argv[5:]]\n"
+                "target = os.stat(matrix_path)\n"
+                "real_fdopen = os.fdopen\n"
+                "def fdopen_then_change(fd, *args, **kwargs):\n"
+                "    st = os.fstat(fd)\n"
+                "    if (st.st_dev, st.st_ino) == (target.st_dev, target.st_ino) and not os.path.exists(fired_path):\n"
+                "        open(fired_path, 'x').close()\n"
+                "        if change == 'cut':\n"
+                "            os.truncate(matrix_path, st.st_size - 1)\n"
+                "        else:\n"
+                "            with open(matrix_path, 'ab') as grow:\n"
+                "                grow.write(b'\\x01')\n"
+                "    return real_fdopen(fd, *args, **kwargs)\n"
+                "os.fdopen = fdopen_then_change\n"
+                "runpy.run_path(compare_path, run_name='__main__')\n"
+            )
+
+            for case_name, meta_doc, matrix_bytes, change in (
+                ("short_read_trailing_zero", meta_zero_tail, mat_zero_tail, "cut"),
+                ("extra_byte_nonempty", meta_zero_tail, mat_zero_tail, "grow"),
+                ("extra_byte_zero_rows", meta_empty, b"", "grow"),
+            ):
+                with self.subTest(case=case_name):
+                    exp_dir = td_path / f"exp_cli_{case_name}"
+                    exp_dir.mkdir()
+                    (exp_dir / "dataset.json").write_text(json.dumps(meta_doc), encoding="utf-8")
+                    (exp_dir / "matrix.bin").write_bytes(matrix_bytes)
+                    out_path = td_path / f"report_cli_{case_name}.json"
+                    fired_path = td_path / f"fired_cli_{case_name}"
+                    try:
+                        done = subprocess.run(
+                            [
+                                sys.executable,
+                                "-I",
+                                "-B",
+                                "-W",
+                                "error",
+                                "-c",
+                                child_script,
+                                str(SCRIPTS_DIR / "compare.py"),
+                                str(exp_dir / "matrix.bin"),
+                                change,
+                                str(fired_path),
+                                "run",
+                                "--export",
+                                str(exp_dir),
+                                "--scheme",
+                                "lineage",
+                                "--seed",
+                                "42",
+                                "--out",
+                                str(out_path),
+                            ],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                            timeout=15,
+                        )
+                    except subprocess.TimeoutExpired:
+                        self.fail(f"{case_name}: compare.py timed out after 15 s")
+                    self.assertTrue(fired_path.exists(), f"{case_name}: the os.fdopen hook did not fire")
+                    self.assertEqual(
+                        (done.returncode, done.stdout, done.stderr),
+                        (1, "", "compare.py: refused: matrix.bin size mismatch\n"),
+                        case_name,
+                    )
+                    self.assertFalse(out_path.exists(), f"{case_name}: refused run wrote a report")
 
 
 if __name__ == "__main__":
