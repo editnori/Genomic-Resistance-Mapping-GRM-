@@ -1934,6 +1934,37 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
         with self.assertRaisesRegex(BenchError, "inside the repository root"):
             write_genome_calls_jsonl(REPO_ROOT / "reference" / "bad_genome_calls.jsonl", [rec])
 
+        # The 3 genome-call file stops name a record by its place or its line, and print no key, no line text and no
+        # part of the path; the bad-line stop keeps no link to the parser's error, which holds the line.
+        gc_ids = synthetic_genome_ids(3, seed=4021, prefix="syn_gc")
+        recs = [dict(rec, genome_id=g) for g in gc_ids]
+        rows = [json.dumps(r, sort_keys=True, separators=(",", ":")) for r in recs]
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp) / f"calls_{gc_ids[0]}"
+            tdir.mkdir()
+            written = tdir / f"write_{gc_ids[1]}.jsonl"
+            repeated = tdir / f"repeat_{gc_ids[1]}.jsonl"
+            repeated.write_text("\n".join([rows[0], rows[1], "", rows[1]]) + "\n", encoding="utf-8")
+            bad_line = tdir / f"bad_{gc_ids[1]}.jsonl"
+            bad_line.write_text(rows[0] + "\n" + rows[1][:-9] + "\n", encoding="utf-8")
+            for case, call, expected in (
+                ("write_repeated_key", lambda: write_genome_calls_jsonl(written, [recs[0], recs[1], dict(recs[0])]),
+                 "duplicate genome_calls.jsonl key: record 3 repeats the key of record 1"),
+                ("read_repeated_key", lambda: read_genome_calls_jsonl(repeated),
+                 "genome_calls.jsonl line 4: duplicate call record, same key as line 2"),
+                ("read_bad_line", lambda: read_genome_calls_jsonl(bad_line), "genome_calls.jsonl line 2: invalid JSON"),
+            ):
+                with self.subTest(genome_calls_file_stop=case):
+                    with self.assertRaises(BenchError) as ctx:
+                        call()
+                    self.assertEqual(str(ctx.exception), expected)
+                    self.assertIsNone(ctx.exception.__cause__)
+                    self.assertIsNone(ctx.exception.__context__)
+                    printed = "".join(traceback.format_exception(ctx.exception))
+                    for g in gc_ids:
+                        self.assertNotIn(g, printed)
+                    self.assertFalse(written.exists())
+
     def test_genome_calls_validation_requires_reason_on_non_binary_calls(self):
         gid = synthetic_genome_ids(1, seed=403)[0]
         for bad_call in ("no_call", "I", "failure", "unsupported"):
@@ -2525,6 +2556,90 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
                         printed = "".join(traceback.format_exception(ctx.exception))
                         for gid in list(gids) + [outside_gid]:
                             self.assertNotIn(gid, printed)
+
+            # From the first stop that names the dataset, a name that holds an I-record ID outside the cohort prints
+            # `redacted`, with the I-record IDs given in any container, in all 5 projection kinds.
+            def project(kind, compact, export, ff, ext, comparator=None, **kw):
+                if kind == "rev14_compact":
+                    scores = None if comparator is None else {comparator: [0.5]}
+                    return project_onto_rev14_dataset(adapter, [], compact, "random", comparator_scores=scores, **kw)
+                if kind == "rev14_export":
+                    scores = None if comparator is None else {comparator: [0.5]}
+                    return project_onto_rev14_dataset(adapter, [], export, "random", comparator_scores=scores, **kw)
+                calls = None if comparator is None else {comparator: {}}
+                if kind == "fold_compact":
+                    return project_onto_fold_file(adapter, [], compact, ff, comparator_calls_by_genome=calls, **kw)
+                if kind == "fold_export":
+                    return project_onto_fold_file(adapter, [], export, ff, comparator_calls_by_genome=calls, **kw)
+                return project_onto_external_cohort(adapter, [], ext, comparator_calls_by_genome=calls, **kw)
+
+            all_5 = ("rev14_compact", "rev14_export", "fold_compact", "fold_export", "external")
+            first_4 = all_5[:4]
+            number_sample = 58213  # a made-up number given as 1 sample ID
+            self.assertNotIn(str(number_sample), o_name)
+            comparator_tail = {
+                "rev14_compact": "length mismatch",
+                "rev14_export": "length mismatch",
+                "fold_compact": "missing test genome",
+                "fold_export": "missing test genome",
+                "external": "missing external genome",
+            }
+            for case, kinds, doc_edit, i_arg, kwargs, exc_type, expected in (
+                ("in_m_int_list", all_5, {}, lambda: [outside_gid], {"in_m": 0}, ValueError,
+                 "redacted: in_m must be bool or None, got int"),
+                ("in_m_unset_dict", all_5, {}, lambda: {outside_gid: 1}, {}, BenchError,
+                 f"refused: dataset redacted {tail_out}"),
+                ("text_named", all_5, {}, lambda: outside_gid, {"in_m": True}, BenchError,
+                 "redacted: i_record_genome_ids must be a list, tuple, or set of genome IDs"),
+                ("comparator_not_m_tuple", all_5, {}, lambda: (outside_gid,), {"in_m": False, "comparator": "comp_a"},
+                 BenchError, None),
+                ("revision_generator", first_4, {"evaluation_revision": 13}, lambda: (g for g in [outside_gid]),
+                 {"in_m": True}, BenchError, "redacted: evaluation_revision is not 14"),
+                ("antibiotic_keys", first_4, {"antibiotic": "not_a_drug"}, lambda: {outside_gid: 1}.keys(),
+                 {"in_m": True}, BenchError, "redacted: antibiotic 'not_a_drug' is not canonical in src/drugs.rs"),
+                ("role_frozenset", first_4, {"selection_role": "mystery_role"}, lambda: frozenset({outside_gid}),
+                 {"in_m": True}, BenchError, "redacted: invalid selection_role 'mystery_role'"),
+                ("number_sample_set", first_4, {"samples": [number_sample, *gids[1:]]}, lambda: {outside_gid},
+                 {"in_m": True}, BenchError, "redacted: 1 sample ID(s) are not text"),
+            ):
+                compact = dict(o_doc, **{("sid" if k == "samples" else k): v for k, v in doc_edit.items()})
+                export = dict(n_export, id=o_name, **doc_edit)
+                for kind in kinds:
+                    with self.subTest(i_record_named_stop=case, kind=kind):
+                        with self.assertRaises(exc_type) as ctx:
+                            project(kind, compact, export, o_ff, o_ext, i_record_genome_ids=i_arg(), **kwargs)
+                        want = expected or f"redacted: comparator comp_a {comparator_tail[kind]}"
+                        self.assertEqual(str(ctx.exception), want)
+                        printed = "".join(traceback.format_exception(ctx.exception))
+                        for gid in list(gids) + [outside_gid]:
+                            self.assertNotIn(gid, printed)
+
+            # The I-record argument is read once: a generator lists its IDs at the first stop and still gives them to
+            # the result, and a value that is not iterable lists nothing and meets the same checks as before. A
+            # document with an empty sample list still prints the field name, I-record IDs or not.
+            for kind in all_5:
+                with self.subTest(i_record_read_once=kind):
+                    with self.assertRaises(ValueError) as ctx:
+                        project(kind, o_doc, dict(n_export, id=o_name), o_ff, o_ext, in_m=0,
+                                i_record_genome_ids=(g for g in [outside_gid]))
+                    self.assertEqual(str(ctx.exception), "redacted: in_m must be bool or None, got int")
+                    u_export = dict(n_export, id=unk_ds)
+                    in_cohort = (g for g in gids[:2])
+                    ep = project(kind, u_doc, u_export, u_ff, u_ext, in_m=True, i_record_genome_ids=in_cohort)
+                    self.assertEqual(ep.i_record_genome_ids, tuple(sorted(gids[:2])))
+                    ep = project(kind, u_doc, u_export, u_ff, u_ext, in_m=False, i_record_genome_ids=7)
+                    self.assertEqual(ep.i_record_genome_ids, ())
+                    with self.assertRaises(TypeError):
+                        project(kind, u_doc, u_export, u_ff, u_ext, in_m=True, i_record_genome_ids=7)
+                    if kind != "external":
+                        e_compact = dict(u_doc, sid=[], y=[], lineage=[], splits={"random": {"test_fold": []}})
+                        e_export = dict(u_export, samples=[], resistant=[], lineage=[],
+                                        splits=[{"plan": {"scheme": "random", "outer": []}}])
+                        with self.assertRaises(BenchError) as ctx:
+                            project(kind, e_compact, e_export, u_ff, u_ext, in_m=True, i_record_genome_ids=outside_gid)
+                        self.assertEqual(
+                            str(ctx.exception), "dataset: i_record_genome_ids must be a list, tuple, or set of genome IDs"
+                        )
 
             # A dataset given as a number, equal to a number sample ID, prints its type name in the stop for sample
             # IDs that are not text.

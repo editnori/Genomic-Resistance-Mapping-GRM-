@@ -46,6 +46,7 @@ from scripts.bench.protocol import (
     assert_selection_allowed,
     canonical_json_bytes,
     load_fold_file,
+    read_i_record_ids,
     refuse_repo_path,
     require,
     resolve_dataset_in_m,
@@ -594,7 +595,8 @@ def run_trainable_dataset(
     and keeps no link to the reader's error. Each stop from the revision check to
     the I-record check prints `redacted` in place of a dataset name or selection
     role that holds one of the export's sample IDs or of the I-record IDs, read
-    as text.
+    as text: any iterable that is not text is read once into a list, and the
+    I-record check reads that list.
     """
     require(adapter.mode == MODE_TRAINABLE, f"{adapter.tool}: expected trainable adapter, got {adapter.mode!r}")
 
@@ -611,11 +613,8 @@ def run_trainable_dataset(
     dataset = ex.meta["id"]
     sp = ex.meta["species_slug"]
     ab = ex.meta["antibiotic"]
-    listed = [str(gid) for gid in ex.meta["samples"]]
-    if isinstance(i_record_genome_ids, str):
-        listed.append(i_record_genome_ids)
-    elif isinstance(i_record_genome_ids, (list, tuple, set, frozenset)):
-        listed.extend(str(gid) for gid in i_record_genome_ids)
+    i_record_genome_ids, i_listed = read_i_record_ids(i_record_genome_ids)
+    listed = [*(str(gid) for gid in ex.meta["samples"]), *i_listed]
     ds = shown_value(dataset, listed, quoted=False)
     require(ex.meta["evaluation_revision"] == EVALUATION_REVISION, f"{ds}: revision != {EVALUATION_REVISION}")
 
