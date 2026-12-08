@@ -48,6 +48,7 @@ from tests.bench.common import (
     build_synthetic_export,
     build_synthetic_fold_file,
     pack_bitmatrix,
+    synthetic_genome_ids,
 )
 
 
@@ -440,6 +441,9 @@ class TrainableExecutionAndLeakageTests(unittest.TestCase):
                     printed = "".join(traceback.format_exception(ctx.exception))
                     self.assertNotIn(gid, printed)
                     self.assertNotIn(str(tdir), printed)
+                    # The reader's error is neither the stop's cause nor kept as its context.
+                    self.assertIsNone(ctx.exception.__cause__)
+                    self.assertIsNone(ctx.exception.__context__)
 
     def test_m_dataset_dual_reading_without_refit(self):
         """Finding 7 + Ruling 163 Finding 13: marked M trainable dataset computes
@@ -728,6 +732,81 @@ class TrainableExecutionAndLeakageTests(unittest.TestCase):
                         fitter=_synthetic_linear_fitter,
                         in_m=bad_in_m,  # type: ignore[arg-type]
                     )
+
+            # 5. From the revision stop to the I-record stop, a name or selection role that holds one of the export's
+            #    sample IDs, or one of the I-record IDs read as text, prints `redacted`, and the in_m check reads the
+            #    same IDs; a clean name or role still prints. A text I-record argument counts as 1 ID.
+            samples = [str(g) for g in base_meta["samples"]]
+            outside_gid = synthetic_genome_ids(1, seed=4437, prefix="syn_tr")[0]
+            self.assertNotIn(outside_gid, samples)
+            unk = "vibrio_cholerae__meropenem"
+            named = f"{unk}_{samples[0]}"
+            i_named = f"{unk}_{outside_gid}"
+            tail_out = (
+                "is outside the committed rev14 M-mark table (274 datasets); "
+                "caller must explicitly state in_m=True or in_m=False"
+            )
+            i_tail = "i_record_genome_ids for second reading (docs/assumption-plan-corrections.md)"
+            conflict = "caller selection_role 'evaluation_only' conflicts with export selection_role 'internal_cv'"
+            outside_tail = "i_record_genome_ids contains genome(s) outside export cohort"
+            stops = (
+                ("revision_named", {"id": named, "evaluation_revision": 13}, {}, BenchError, "redacted: revision != 14"),
+                ("revision_i_named", {"id": i_named, "evaluation_revision": 13}, {"i_record_genome_ids": [outside_gid]},
+                 BenchError, "redacted: revision != 14"),
+                ("revision_clean", {"id": unk, "evaluation_revision": 13}, {}, BenchError, f"{unk}: revision != 14"),
+                ("role_absent_named", {"id": named, "selection_role": None}, {}, BenchError,
+                 "redacted: export dataset.json missing required selection_role"),
+                ("role_absent_i_text", {"id": i_named, "selection_role": None}, {"i_record_genome_ids": outside_gid},
+                 BenchError, "redacted: export dataset.json missing required selection_role"),
+                ("export_role_id", {"selection_role": f"role_{samples[1]}"}, {}, BenchError,
+                 f"{unk}: unknown export selection_role redacted"),
+                ("export_role_i_id", {"selection_role": f"role_{outside_gid}"}, {"i_record_genome_ids": (outside_gid,)},
+                 BenchError, f"{unk}: unknown export selection_role redacted"),
+                ("export_role_clean", {"selection_role": "mystery_role"}, {}, BenchError,
+                 f"{unk}: unknown export selection_role 'mystery_role'"),
+                ("export_role_int", {"selection_role": 7}, {}, BenchError, f"{unk}: unknown export selection_role int"),
+                ("caller_role_id", {}, {"selection_role": f"role_{samples[2]}"}, BenchError,
+                 "unknown selection_role redacted"),
+                ("caller_role_clean", {}, {"selection_role": "mystery_role"}, BenchError,
+                 "unknown selection_role 'mystery_role'"),
+                ("conflict_named", {"id": named}, {"selection_role": SELECTION_ROLE_EVAL_ONLY}, BenchError,
+                 f"redacted: {conflict}"),
+                ("conflict_clean", {}, {"selection_role": SELECTION_ROLE_EVAL_ONLY}, BenchError, f"{unk}: {conflict}"),
+                ("in_m_unset_named", {"id": named}, {}, BenchError, f"refused: dataset redacted {tail_out}"),
+                ("in_m_unset_i_named", {"id": i_named}, {"i_record_genome_ids": {outside_gid}}, BenchError,
+                 f"refused: dataset redacted {tail_out}"),
+                ("in_m_int_named", {"id": named}, {"in_m": 0}, ValueError,
+                 "redacted: in_m must be bool or None, got int"),
+                ("in_m_text_id", {}, {"in_m": f"yes_{samples[1]}"}, ValueError,
+                 f"{unk}: in_m must be bool or None, got redacted"),
+                ("i_absent_named", {"id": named}, {"in_m": True}, BenchError, f"redacted: marked M dataset requires {i_tail}"),
+                ("i_absent_clean", {}, {"in_m": True}, BenchError, f"{unk}: marked M dataset requires {i_tail}"),
+                ("i_outside_named", {"id": named}, {"in_m": True, "i_record_genome_ids": [outside_gid]}, BenchError,
+                 f"redacted: {outside_tail}"),
+                ("i_outside_i_named", {"id": i_named}, {"in_m": True, "i_record_genome_ids": [outside_gid]}, BenchError,
+                 f"redacted: {outside_tail}"),
+                ("i_outside_clean", {}, {"in_m": True, "i_record_genome_ids": frozenset({outside_gid})}, BenchError,
+                 f"{unk}: {outside_tail}"),
+            )
+            outside_mod = _get_outside()
+            for idx, (case, changes, kwargs, exc_type, expected) in enumerate(stops):
+                exp_dir = tdir / f"named_{idx:02d}"
+                exp_dir.mkdir(parents=True, exist_ok=True)
+                (exp_dir / "matrix.bin").write_bytes(base_matrix_bytes)
+                meta = dict(copy.deepcopy(base_meta), id=unk, species_slug="vibrio_cholerae", antibiotic="meropenem")
+                meta.update(changes)
+                meta = {k: v for k, v in meta.items() if v is not None}
+                (exp_dir / "dataset.json").write_bytes(canonical_json_bytes(meta))
+                # The export reader stops on a revision other than its own, so the runner's revision stop is reached
+                # with the reader's revision set to the export's.
+                revision = meta["evaluation_revision"]
+                with self.subTest(named_stop=case), mock.patch.object(outside_mod, "REVISION", revision):
+                    with self.assertRaises(exc_type) as ctx:
+                        run_trainable_dataset(xgb, exp_dir, "lineage", 42, fitter=_synthetic_linear_fitter, **kwargs)
+                    self.assertEqual(str(ctx.exception), expected)
+                    printed = "".join(traceback.format_exception(ctx.exception))
+                    for gid in samples + [outside_gid]:
+                        self.assertNotIn(gid, printed)
 
     def test_ruling169_near_miss_held_m_names_stopped_in_run_trainable_dataset(self):
         """Ruling 169 Item 4: run_trainable_dataset stops with ValueError on all 3

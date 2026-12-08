@@ -146,13 +146,20 @@ def require(cond: bool, message: str) -> None:
 
 
 def holds_listed_id(value: Any, listed_ids: Any) -> bool:
-    """True when `value` is text that, as written or as its repr, holds a non-empty listed ID, so a stop prints
+    """True when `value` is text that, as written or as its repr, holds a non-empty listed ID, or holds the ID's own
+    repr spelling without its quotes (an ID with a tab, written with a backslash and `t`), so a stop prints
     `redacted` in its place."""
     if not isinstance(value, str):
         return False
     text = str.__str__(value)
     rendered = repr(text)
-    return any(gid in text or gid in rendered for gid in listed_ids if gid)
+    return any(gid in text or gid in rendered or str.__repr__(gid)[1:-1] in text for gid in listed_ids if gid)
+
+
+def shown_shape(value: Any) -> str:
+    """A caller's value as a stop prints it where the value itself must not show: its type name, with its length
+    when it is text."""
+    return type(value).__name__ + (f" of length {len(str.__str__(value))}" if isinstance(value, str) else "")
 
 
 def shown_value(value: Any, listed_ids: Any, *, quoted: bool = True) -> str:
@@ -188,7 +195,7 @@ def parse_iso_date(name: str, val: Any) -> datetime.date:
     """Parse a strict YYYY-MM-DD calendar date using datetime.date.fromisoformat.
 
     A stop gives the field name and the value's type, with its length when it is text, and never the value."""
-    shape = type(val).__name__ + (f" of length {len(str.__str__(val))}" if isinstance(val, str) else "")
+    shape = shown_shape(val)
     require(
         isinstance(val, str) and bool(ISO_DATE_RE.fullmatch(val)),
         f"{name} must be YYYY-MM-DD, got {shape}",
@@ -196,8 +203,9 @@ def parse_iso_date(name: str, val: Any) -> datetime.date:
     try:
         return datetime.date.fromisoformat(val)
     except ValueError:
-        # The parser's own error can quote the value, so the stop does not chain it.
-        raise BenchError(f"{name} is not a real calendar date: got {shape}") from None
+        pass
+    # The parser's own error can quote the value, so the stop is raised after its block and keeps no link to it.
+    raise BenchError(f"{name} is not a real calendar date: got {shape}")
 
 
 def refuse_repo_path(path: Path | str, purpose: str) -> Path:
@@ -674,24 +682,32 @@ def load_fold_file(path: Path | str, expected_dataset: str | None = None, sample
     """Parse and strictly validate a grm-fold-file-v1 file (mirroring src/learn/foldfile.rs).
 
     A stop that names a dataset prints `redacted` in place of a name that holds one of the file's genome IDs or
-    of `sample_ids`."""
+    of `sample_ids`. A stop before the genome lists are read names the file as `fold file` and never prints its
+    path, its text, an unknown field's name, or a format or scheme that fails its check; it gives a count, a
+    committed field name, or the value's type and length."""
     p = Path(path)
     raw = p.read_bytes()
     digest = sha256_bytes(raw)
+    parse_error = ""
     try:
         doc = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise BenchError(f"fold file {p}: parse error: {exc}") from exc
-    require(isinstance(doc, dict), f"fold file {p}: root must be an object")
+        parse_error = type(exc).__name__
+    # The parser's own error quotes the file's text, so the stop is raised after its block and keeps no link to it.
+    require(not parse_error, f"fold file: parse error: {parse_error}")
+    require(isinstance(doc, dict), "fold file: root must be an object")
     extra = set(doc) - FOLD_FILE_KEYS
     missing = FOLD_FILE_KEYS - set(doc)
-    require(not extra, f"fold file {p}: unknown fields {sorted(extra)}")
-    require(not missing, f"fold file {p}: missing fields {sorted(missing)}")
-    require(doc["format"] == FOLD_FILE_FORMAT, f"fold file format {doc['format']!r} != {FOLD_FILE_FORMAT!r}")
+    require(not extra, f"fold file: {len(extra)} unknown field(s)")
+    require(not missing, f"fold file: missing fields {sorted(missing)}")
+    require(
+        doc["format"] == FOLD_FILE_FORMAT,
+        f"fold file format must be {FOLD_FILE_FORMAT!r}, got {shown_shape(doc['format'])}",
+    )
     scheme = doc["scheme"]
     require(
         isinstance(scheme, str) and bool(SCHEME_RE.fullmatch(scheme)),
-        f"fold file scheme {scheme!r} is not 1 to 48 lowercase letters, digits and hyphens",
+        f"fold file scheme must be 1 to 48 lowercase letters, digits and hyphens, got {shown_shape(scheme)}",
     )
     require(
         scheme not in DRAWN_SCHEMES,
@@ -743,16 +759,26 @@ def validate_external_cohort(cohort: dict[str, Any], *, allow_selection: bool = 
 
     External validation cohorts MUST declare selection_role == 'evaluation_only',
     and any attempt to use them for tuning or model/tool selection is refused.
+
+    A stop that prints the cohort's format, selection role, species or antibiotic prints `redacted` in place of a
+    value that holds one of the cohort's samples, and only the value's type name when the samples are not a
+    non-empty list.
     """
     require(isinstance(cohort, dict), "external cohort must be a JSON object")
+    samples = cohort.get("samples")
+    listed = [str(g) for g in samples] if isinstance(samples, list) else []
+
+    def shown(value: Any) -> str:
+        return shown_value(value, listed) if listed else type(value).__name__
+
     require(
         cohort.get("format") == EXTERNAL_COHORT_FORMAT,
-        f"external cohort format {cohort.get('format')!r} != {EXTERNAL_COHORT_FORMAT!r}",
+        f"external cohort format {shown(cohort.get('format'))} != {EXTERNAL_COHORT_FORMAT!r}",
     )
     role = cohort.get("selection_role")
     require(
         role == SELECTION_ROLE_EVAL_ONLY,
-        f"external validation cohort must declare selection_role={SELECTION_ROLE_EVAL_ONLY!r}, got {role!r}",
+        f"external validation cohort must declare selection_role={SELECTION_ROLE_EVAL_ONLY!r}, got {shown(role)}",
     )
     require(
         not allow_selection,
@@ -766,12 +792,14 @@ def validate_external_cohort(cohort: dict[str, Any], *, allow_selection: bool = 
     )
     require(isinstance(cohort.get("dataset"), str) and bool(cohort["dataset"].strip()), "missing dataset")
     sp = cohort.get("species_slug")
-    require(isinstance(sp, str) and bool(SPECIES_SLUG_RE.fullmatch(sp)), f"invalid species_slug {sp!r}")
+    require(isinstance(sp, str) and bool(SPECIES_SLUG_RE.fullmatch(sp)), f"invalid species_slug {shown(sp)}")
     ab = cohort.get("antibiotic")
     vocab = load_vocabulary(DRUGS_RS)
-    require(isinstance(ab, str) and vocab.is_canonical(ab), f"external cohort antibiotic {ab!r} not in src/drugs.rs")
+    require(
+        isinstance(ab, str) and vocab.is_canonical(ab),
+        f"external cohort antibiotic {shown(ab)} not in src/drugs.rs",
+    )
     require(cohort.get("deduplicated") is True, "external cohort must declare deduplicated=true")
-    samples = cohort.get("samples")
     resistant = cohort.get("resistant")
     require(
         isinstance(samples, list) and len(samples) >= 1 and all(isinstance(g, str) and g for g in samples),

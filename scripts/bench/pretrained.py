@@ -42,7 +42,6 @@ from scripts.bench.protocol import (
     TIER_UNSUPPORTED,
     VALID_CALLS,
     VALID_SELECTION_ROLES,
-    holds_listed_id,
     load_adapter,
     load_fold_file,
     refuse_repo_path,
@@ -1897,11 +1896,11 @@ def _read_dataset_selection_role(
 
 
 def _require_text_sample_ids(ds_id: str, sample_ids: list[Any]) -> None:
-    """Stop when a sample ID is not text, giving the dataset, `redacted` if its name holds a sample ID, and the
-    count alone."""
+    """Stop when a sample ID is not text, giving the dataset, `redacted` if its name holds a sample ID or its type
+    name if it is not text, and the count alone."""
     not_text = sum(1 for gid in sample_ids if not isinstance(gid, str))
     if not_text:
-        shown = "redacted" if holds_listed_id(ds_id, [str(gid) for gid in sample_ids]) else ds_id
+        shown = shown_value(ds_id, [str(gid) for gid in sample_ids], quoted=False)
         raise BenchError(f"{shown}: {not_text} sample ID(s) are not text")
 
 
@@ -1917,7 +1916,9 @@ def _resolve_m_and_i_ids(
     from the committed 274-dataset table with `ValueError`, stops when a held M
     dataset comes with no list (`None`/absent) or with any I-record ID outside
     the cohort; an empty list (`[]`/`set()`) passes. Each stop prints `redacted`
-    in place of a dataset name that holds a cohort genome ID.
+    in place of a dataset name that holds a cohort genome ID, and the stop for an
+    I-record ID outside the cohort also does so for a name that holds an I-record
+    ID, read as text.
     """
     resolved_in_m = resolve_dataset_in_m(dataset, in_m, listed_ids=cohort_genome_ids)
     if not resolved_in_m:
@@ -1933,10 +1934,10 @@ def _resolve_m_and_i_ids(
     )
     i_set = set(i_record_genome_ids)
     cohort_set = set(cohort_genome_ids)
-    require(
-        i_set <= cohort_set,
-        f"{shown}: i_record_genome_ids contains genome(s) outside cohort",
-    )
+    if not i_set <= cohort_set:
+        listed = [*cohort_genome_ids, *(str(gid) for gid in i_set)]
+        shown_outside = _shown(dataset, listed, quoted=False, field="dataset")
+        raise BenchError(f"{shown_outside}: i_record_genome_ids contains genome(s) outside cohort")
     return True, tuple(sorted(i_set))
 
 
