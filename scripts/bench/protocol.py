@@ -155,6 +155,17 @@ def holds_listed_id(value: Any, listed_ids: Any) -> bool:
     return any(gid in text or gid in rendered for gid in listed_ids if gid)
 
 
+def shown_value(value: Any, listed_ids: Any, *, quoted: bool = True) -> str:
+    """A caller's value as a stop prints it: its type name when it is not text, `redacted` when it holds a listed
+    ID, and otherwise the text, quoted when `quoted` is set."""
+    if not isinstance(value, str):
+        return type(value).__name__
+    if holds_listed_id(value, listed_ids):
+        return "redacted"
+    text = str.__str__(value)
+    return repr(text) if quoted else text
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -174,15 +185,19 @@ def canonical_json_bytes(obj: Any) -> bytes:
 
 
 def parse_iso_date(name: str, val: Any) -> datetime.date:
-    """Parse a strict YYYY-MM-DD calendar date using datetime.date.fromisoformat."""
+    """Parse a strict YYYY-MM-DD calendar date using datetime.date.fromisoformat.
+
+    A stop gives the field name and the value's type, with its length when it is text, and never the value."""
+    shape = type(val).__name__ + (f" of length {len(str.__str__(val))}" if isinstance(val, str) else "")
     require(
         isinstance(val, str) and bool(ISO_DATE_RE.fullmatch(val)),
-        f"{name} must be YYYY-MM-DD, got {val!r}",
+        f"{name} must be YYYY-MM-DD, got {shape}",
     )
     try:
         return datetime.date.fromisoformat(val)
-    except ValueError as exc:
-        raise BenchError(f"{name} is not a real calendar date: {val!r}") from exc
+    except ValueError:
+        # The parser's own error can quote the value, so the stop does not chain it.
+        raise BenchError(f"{name} is not a real calendar date: got {shape}") from None
 
 
 def refuse_repo_path(path: Path | str, purpose: str) -> Path:
@@ -274,13 +289,18 @@ def resolve_dataset_in_m(dataset: str, explicit_in_m: bool | None = None, *, lis
       names must match the committed name exactly).
     - Otherwise requires an explicit boolean `explicit_in_m` (True or False) and
       returns it as given; refuses None with BenchError and any non-bool with
-      ValueError. The BenchError prints `redacted` in place of a name that holds
-      one of `listed_ids`.
+      ValueError.
+
+    A stop prints `redacted` in place of a caller's name or value that holds one
+    of `listed_ids`, and a type name in place of a value that is not text.
     """
     if not isinstance(dataset, str):
-        raise ValueError(f"dataset must be str, got {dataset!r}")
+        raise ValueError(f"dataset must be str, got {type(dataset).__name__}")
     if explicit_in_m is not None and not isinstance(explicit_in_m, bool):
-        raise ValueError(f"{dataset}: in_m must be bool or None, got {explicit_in_m!r}")
+        raise ValueError(
+            f"{shown_value(dataset, listed_ids, quoted=False)}: in_m must be bool or None, "
+            f"got {shown_value(explicit_in_m, listed_ids)}"
+        )
     all_274, m_36 = load_rev14_m_registry()
     if dataset in all_274:
         table_in_m = dataset in m_36
@@ -294,12 +314,13 @@ def resolve_dataset_in_m(dataset: str, explicit_in_m: bool | None = None, *, lis
     m_by_norm = {normalize_dataset_name(ds): ds for ds in m_36}
     if norm_ds in m_by_norm:
         committed = m_by_norm[norm_ds]
+        shown = shown_value(dataset, listed_ids)
         raise ValueError(
-            f"refused: dataset {dataset!r} is a near-miss of held M dataset {committed!r}; "
+            f"refused: dataset {shown} is a near-miss of held M dataset {committed!r}; "
             f"held M dataset names must match the committed name exactly"
         )
     if explicit_in_m is None:
-        shown = "redacted" if holds_listed_id(dataset, listed_ids) else repr(dataset)
+        shown = shown_value(dataset, listed_ids)
         raise BenchError(
             f"refused: dataset {shown} is outside the committed rev14 M-mark table (274 datasets); "
             f"caller must explicitly state in_m=True or in_m=False"
@@ -650,7 +671,10 @@ class LoadedFoldFile:
 
 
 def load_fold_file(path: Path | str, expected_dataset: str | None = None, sample_ids: list[str] | None = None) -> LoadedFoldFile:
-    """Parse and strictly validate a grm-fold-file-v1 file (mirroring src/learn/foldfile.rs)."""
+    """Parse and strictly validate a grm-fold-file-v1 file (mirroring src/learn/foldfile.rs).
+
+    A stop that names a dataset prints `redacted` in place of a name that holds one of the file's genome IDs or
+    of `sample_ids`."""
     p = Path(path)
     raw = p.read_bytes()
     digest = sha256_bytes(raw)
@@ -687,21 +711,23 @@ def load_fold_file(path: Path | str, expected_dataset: str | None = None, sample
         )
     dataset = doc["dataset"]
     require(isinstance(dataset, str) and bool(dataset), "fold file dataset must be non-empty")
+    all_listed: list[str] = [g for fold_ids in test_folds for g in fold_ids] + list(doc["train"]) + list(doc["unused"])
+    ids = all_listed + ([] if sample_ids is None else [str(g) for g in sample_ids])
+    shown = shown_value(dataset, ids, quoted=False)
     if expected_dataset is not None:
         require(
             dataset == expected_dataset,
-            f"fold file is for dataset {dataset!r}, not {expected_dataset!r}",
+            f"fold file is for dataset {shown_value(dataset, ids)}, not {shown_value(expected_dataset, ids)}",
         )
-    all_listed: list[str] = [g for fold_ids in test_folds for g in fold_ids] + list(doc["train"]) + list(doc["unused"])
     require(len(set(all_listed)) == len(all_listed), "fold file lists a genome twice")
     if sample_ids is not None:
-        require(len(set(sample_ids)) == len(sample_ids), f"{dataset}: duplicate sample id in cohort")
+        require(len(set(sample_ids)) == len(sample_ids), f"{shown}: duplicate sample id in cohort")
         cohort_set = set(sample_ids)
         listed_set = set(all_listed)
         foreign = listed_set - cohort_set
-        require(not foreign, f"fold file names {len(foreign)} genome(s) outside cohort {dataset}")
+        require(not foreign, f"fold file names {len(foreign)} genome(s) outside cohort {shown}")
         absent = cohort_set - listed_set
-        require(not absent, f"fold file leaves out {len(absent)} sample(s) of cohort {dataset}")
+        require(not absent, f"fold file leaves out {len(absent)} sample(s) of cohort {shown}")
     return LoadedFoldFile(
         dataset=dataset,
         scheme=scheme,
@@ -825,11 +851,17 @@ def validate_time_provenance(
             "BV-BRC insertion-date time split requires a valid fold_cutoff_date",
         )
 
+    # The caller's label can hold a listed ID, so these 2 stops list the allowed labels and never print it.
+    allowed = sorted(VALID_TIME_PROVENANCES)
     require(
         isinstance(declared_label, str) and "prospective" not in declared_label.lower(),
-        f"refused: time-split provenance label must never contain 'prospective', got {declared_label!r}",
+        f"refused: time-split provenance label must be text and must never contain 'prospective'; "
+        f"it must be one of {allowed}",
     )
-    require(declared_label in VALID_TIME_PROVENANCES, f"invalid time_provenance label {declared_label!r}")
+    require(
+        declared_label in VALID_TIME_PROVENANCES,
+        f"invalid time_provenance label: it must be one of {allowed}",
+    )
 
     if not is_bvbrc_insertion_time_split:
         cutoff_str, cutoff = _check_date("fold_cutoff_date", fold_cutoff_date)

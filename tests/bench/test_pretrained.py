@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import traceback
 import unittest
 from pathlib import Path
 
@@ -1829,6 +1830,36 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
             with self.assertRaisesRegex(BenchError, "conflicting FASTA"):
                 run_pretrained_unique_genomes(adapter, tasks3, make_runner([]), tdir / "c3.jsonl")
 
+            # The conflicting-copy stop and the missing-file stop give counts alone, never a genome ID or a path.
+            for case, tasks, expected in (
+                ("conflict_1", tasks3, "conflicting FASTA/species for 1 genome ID(s)"),
+                ("conflict_2", tasks3 + [
+                    GenomeTask(gids[2], "mycobacterium_tuberculosis", f_a),
+                    GenomeTask(gids[2], "escherichia_coli", f_a),
+                    GenomeTask(gids[0], "mycobacterium_tuberculosis", f_c_diff_bytes),
+                ], "conflicting FASTA/species for 2 genome ID(s)"),
+                ("missing_1", [
+                    GenomeTask(gids[3], "mycobacterium_tuberculosis", f_a),
+                    GenomeTask(gids[4], "mycobacterium_tuberculosis", tdir / f"{gids[4]}.fa"),
+                ], "missing FASTA for 1 genome ID(s)"),
+                ("missing_2", [
+                    GenomeTask(gids[5], "mycobacterium_tuberculosis", tdir / f"{gids[5]}.fa"),
+                    GenomeTask(gids[5], "mycobacterium_tuberculosis", tdir / f"{gids[5]}.fa"),
+                    GenomeTask(gids[6], "mycobacterium_tuberculosis", tdir / f"{gids[6]}.fa"),
+                ], "missing FASTA for 2 genome ID(s)"),
+            ):
+                with self.subTest(run_stage_stop=case):
+                    out_path = tdir / f"{case}.jsonl"
+                    with self.assertRaises(BenchError) as ctx:
+                        run_pretrained_unique_genomes(adapter, tasks, make_runner([]), out_path)
+                    self.assertEqual(str(ctx.exception), expected)
+                    printed = "".join(traceback.format_exception(ctx.exception))
+                    for task in tasks:
+                        self.assertNotIn(task.genome_id, printed)
+                        self.assertNotIn(str(task.fasta_path), printed)
+                    self.assertNotIn(str(tdir), printed)
+                    self.assertFalse(out_path.exists())
+
             # Case 4: One id through symlink -> 1 run
             seen.clear()
             tasks4 = [
@@ -2348,6 +2379,119 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "in_m must be bool or None"):
                     project_onto_external_cohort(adapter, [], u_ext, in_m=bad_in_m)  # type: ignore[arg-type]
 
+            # 5. A name holding a cohort sample ID prints `redacted` in the in_m stops and the loader stops of all 3
+            #    projections; a clean name still prints, and a document that lists no sample ID prints no value.
+            outside_gid = synthetic_genome_ids(7, seed=455, prefix="syn_pm")[6]
+            self.assertNotIn(outside_gid, gids)
+            named = f"{unk_ds}_{gids[0]}"
+            n_doc, n_ff, n_ext = _build_docs(tdir, "named", named, "vibrio_cholerae", "meropenem")
+            n_export = {
+                "id": named,
+                "species_slug": "vibrio_cholerae",
+                "antibiotic": "meropenem",
+                "samples": list(gids),
+                "resistant": list(truth),
+                "lineage": list(lineages),
+                "evaluation_revision": 14,
+                "selection_role": "internal_cv",
+                "splits": [{"plan": {"scheme": "random", "outer": [0, 0, 1, 1, 2, 2]}}],
+            }
+            no_role = {k: v for k, v in n_export.items() if k != "selection_role"}
+            tail_out = (
+                "is outside the committed rev14 M-mark table (274 datasets); "
+                "caller must explicitly state in_m=True or in_m=False"
+            )
+            all_3 = ("rev14", "fold_file", "external")
+            first_2 = ("rev14", "fold_file")
+            stops = (
+                ("in_m_unset", all_3, {}, {}, BenchError, f"refused: dataset redacted {tail_out}"),
+                ("in_m_int", all_3, {}, {"in_m": 0}, ValueError, "redacted: in_m must be bool or None, got int"),
+                ("in_m_text_id", all_3, {}, {"in_m": f"yes_{gids[1]}"}, ValueError,
+                 "redacted: in_m must be bool or None, got redacted"),
+                ("i_ids_absent", all_3, {}, {"in_m": True}, BenchError,
+                 "redacted: marked M dataset requires i_record_genome_ids for second reading "
+                 "(docs/assumption-plan-corrections.md)"),
+                ("i_ids_text", all_3, {}, {"in_m": True, "i_record_genome_ids": gids[0]}, BenchError,
+                 "redacted: i_record_genome_ids must be a list, tuple, or set of genome IDs"),
+                ("i_ids_outside", all_3, {}, {"in_m": True, "i_record_genome_ids": [outside_gid]}, BenchError,
+                 "redacted: i_record_genome_ids contains genome(s) outside cohort"),
+                ("antibiotic_id", first_2, {"antibiotic": f"drug_{gids[1]}"}, {}, BenchError,
+                 "redacted: antibiotic redacted is not canonical in src/drugs.rs"),
+                ("revision_13", first_2, {"evaluation_revision": 13}, {}, BenchError,
+                 "redacted: evaluation_revision is not 14"),
+                ("role_id", first_2, {"selection_role": f"role_{gids[2]}"}, {}, BenchError,
+                 "redacted: invalid selection_role redacted"),
+                ("role_int", first_2, {"selection_role": 7}, {}, BenchError, "redacted: invalid selection_role int"),
+                ("compact_split_absent", ("rev14_lineage",), {}, {"in_m": False}, BenchError,
+                 "redacted: split 'lineage' not present in compact report"),
+                ("comparator_id", all_3, {}, {"in_m": False, "comparator": f"comp_{gids[4]}"}, BenchError, None),
+            )
+            for case, paths, doc_edit, kwargs, exc_type, expected in stops:
+                doc = dict(n_doc, **doc_edit)
+                ext = dict(n_ext, **doc_edit)
+                for path in paths:
+                    kw = dict(kwargs)
+                    comp = kw.pop("comparator", None)
+                    with self.subTest(named_stop=case, path=path):
+                        with self.assertRaises(exc_type) as ctx:
+                            if path.startswith("rev14"):
+                                scores = None if comp is None else {comp: [0.5]}
+                                split = "lineage" if path == "rev14_lineage" else "random"
+                                project_onto_rev14_dataset(adapter, [], doc, split, comparator_scores=scores, **kw)
+                            elif path == "fold_file":
+                                calls = None if comp is None else {comp: {}}
+                                project_onto_fold_file(adapter, [], doc, n_ff, comparator_calls_by_genome=calls, **kw)
+                            else:
+                                calls = None if comp is None else {comp: {}}
+                                project_onto_external_cohort(adapter, [], ext, comparator_calls_by_genome=calls, **kw)
+                        want = expected
+                        if want is None:
+                            want = {
+                                "rev14": "redacted: comparator redacted length mismatch",
+                                "fold_file": "redacted: comparator redacted missing test genome",
+                                "external": "redacted: comparator redacted missing external genome",
+                            }[path]
+                        self.assertEqual(str(ctx.exception), want)
+                        printed = "".join(traceback.format_exception(ctx.exception))
+                        for gid in list(gids) + [outside_gid]:
+                            self.assertNotIn(gid, printed)
+
+            export_stops = (
+                ("export_role_absent", no_role, "redacted: dataset export missing required selection_role"),
+                ("export_split_absent", dict(n_export, splits=[]), "redacted: split 'random' not present in dataset.json"),
+                ("export_split_unavailable_id",
+                 dict(n_export, splits=[{"plan": {"scheme": "random", "unavailable_reason": f"too few in {gids[3]}"}}]),
+                 "redacted: split 'random' is unavailable: redacted"),
+                ("export_split_unavailable_clean",
+                 dict(n_export, id=unk_ds, splits=[{"plan": {"scheme": "random", "unavailable_reason": "too few"}}]),
+                 f"{unk_ds}: split 'random' is unavailable: too few"),
+                ("antibiotic_clean", dict(n_export, id=unk_ds, antibiotic="not_a_drug"),
+                 f"{unk_ds}: antibiotic 'not_a_drug' is not canonical in src/drugs.rs"),
+                ("no_sample_list", {k: v for k, v in n_export.items() if k not in ("samples", "resistant")},
+                 "dataset: unrecognized rev14 dataset format"),
+                ("no_sample_list_antibiotic",
+                 {k: v for k, v in dict(n_export, antibiotic=f"drug_{gids[1]}").items() if k != "samples"},
+                 "dataset: antibiotic str is not canonical in src/drugs.rs"),
+            )
+            for case, doc, expected in export_stops:
+                with self.subTest(named_stop=case, path="rev14"):
+                    with self.assertRaises(BenchError) as ctx:
+                        project_onto_rev14_dataset(adapter, [], doc, "random", in_m=False)
+                    self.assertEqual(str(ctx.exception), expected)
+                    printed = "".join(traceback.format_exception(ctx.exception))
+                    for gid in gids:
+                        self.assertNotIn(gid, printed)
+            for case, doc, expected in export_stops[:1] + export_stops[4:5]:
+                with self.subTest(named_stop=case, path="fold_file"):
+                    with self.assertRaises(BenchError) as ctx:
+                        project_onto_fold_file(adapter, [], doc, n_ff, in_m=False)
+                    self.assertEqual(str(ctx.exception), expected)
+
+            # A clean name still prints in the comparator stops.
+            with self.assertRaises(BenchError) as ctx:
+                project_onto_rev14_dataset(adapter, [], u_doc, "random", in_m=False, comparator_scores={"comp_a": [0.5]})
+            self.assertEqual(str(ctx.exception), f"{unk_ds}: comparator comp_a length mismatch")
+
     def test_ruling169_text_and_bytes_i_record_ids_stopped_across_3_projections_kills_x10(self):
         """Ruling 169 Item 6 + kills X10: empty str '', empty bytes b'', non-empty str 'g1',
         and non-empty bytes b'g1' passed as i_record_genome_ids on a held M dataset are
@@ -2498,7 +2642,8 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
         """Both project_onto_rev14_dataset and project_onto_fold_file stop on any
         grm export whose evaluation_revision is not 14 (without echoing the document's
         value), while revision 14 exports and compact reports with no revision still project
-        (kills V1, V2, V3, V4, V5, V6)."""
+        (kills V1, V2, V3, V4, V5, V6). A compact report that states an evaluation_revision
+        other than the integer 14 stops on both paths, and one that states 14 projects."""
         adapter = load_adapter("tbprofiler")
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
@@ -2629,6 +2774,33 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
             self.assertEqual(ep_ff_cmp.support_tier, TIER_SUPPORTED_PRIMARY)
             self.assertEqual(ep_ff_cmp.genome_ids, ep_ff_exp.genome_ids)
             self.assertEqual(ep_ff_cmp.calls, ep_ff_exp.calls)
+
+            # A compact report that states a revision other than the integer 14 stops on both paths, as an export does.
+            for case_name, rev_val in (
+                ("rev_13", 13),
+                ("rev_15", 15),
+                ("str_14", "14"),
+                ("listed_genome_id", listed_gid),
+                ("float_14", 14.0),
+                ("raising_eq", _RaisingEqRev()),
+                ("lying_int_sub", _LyingIntRev(13)),
+            ):
+                compact_bad = dict(compact_doc, evaluation_revision=rev_val)
+                for path in ("rev14_dataset", "fold_file"):
+                    with self.subTest(compact_path=path, case=case_name):
+                        with self.assertRaises(BenchError) as cm_cmp:
+                            if path == "rev14_dataset":
+                                project_onto_rev14_dataset(adapter, records, compact_bad, "lineage")
+                            else:
+                                project_onto_fold_file(adapter, records, compact_bad, ff_path)
+                        self.assertEqual(str(cm_cmp.exception), expected_stop)
+                        self.assertNotIn(listed_gid, str(cm_cmp.exception))
+
+            compact_14 = dict(compact_doc, evaluation_revision=14)
+            ep_rev14_cmp14 = project_onto_rev14_dataset(adapter, records, compact_14, "lineage")
+            self.assertEqual(ep_rev14_cmp14, ep_rev14_cmp)
+            ep_ff_cmp14 = project_onto_fold_file(adapter, records, compact_14, ff_path)
+            self.assertEqual(ep_ff_cmp14, ep_ff_cmp)
 
     def test_projections_refuse_duplicate_call_keys(self):
         """All three projections refuse duplicate (species_slug, genome_id, tool_drug)

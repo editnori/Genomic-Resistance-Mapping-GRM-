@@ -12,6 +12,7 @@ import csv
 import json
 import shutil
 import tempfile
+import traceback
 import unittest
 from pathlib import Path
 
@@ -33,6 +34,7 @@ from scripts.bench.protocol import (
     TIER_SUPPORTED_UNGRADED,
     TIER_UNSUPPORTED,
     TRAINABLE_TOOLS,
+    VALID_TIME_PROVENANCES,
     load_adapter,
     load_all_adapters,
     load_fold_file,
@@ -43,6 +45,7 @@ from scripts.bench.protocol import (
     resolve_dataset_in_m,
     validate_external_cohort,
     validate_genome_call_record,
+    validate_time_provenance,
 )
 from scripts.bench.vocab import DRUGS_RS, REPO_ROOT, _extract_slice, dataset_id, drug_slug, load_vocabulary
 from tests.bench.common import synthetic_genome_ids
@@ -177,6 +180,26 @@ class VocabularyTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "in_m must be bool or None"):
                         resolve_dataset_in_m(ds, bad_val)  # type: ignore[arg-type]
 
+        # A stop prints a type name for a value that is not text and `redacted` for a name or value that holds a
+        # listed ID; a clean name and a clean text value still print.
+        gid = synthetic_genome_ids(1, seed=4419)[0]
+        number_id = 31  # a made-up number listed as an ID, as a caller's numeric IDs would be
+        held_name = "staphylococcus_aureus__vancomycin"
+        for dataset, in_m, listed, expected in (
+            (number_id, None, [str(number_id)], "dataset must be str, got int"),
+            (number_id, True, [], "dataset must be str, got int"),
+            (f"synthetic_sp__{gid}", 0, [gid], "redacted: in_m must be bool or None, got int"),
+            (f"synthetic_sp__{gid}", [gid], [gid], "redacted: in_m must be bool or None, got list"),
+            (held_name, f"true_{gid}", [gid], f"{held_name}: in_m must be bool or None, got redacted"),
+            (held_name, "true", [gid], f"{held_name}: in_m must be bool or None, got 'true'"),
+            (held_name, 1, [gid], f"{held_name}: in_m must be bool or None, got int"),
+        ):
+            with self.subTest(stop=expected):
+                with self.assertRaises(ValueError) as ctx:
+                    resolve_dataset_in_m(dataset, in_m, listed_ids=listed)  # type: ignore[arg-type]
+                self.assertEqual(str(ctx.exception), expected)
+                self.assertNotIn(gid, "".join(traceback.format_exception(ctx.exception)))
+
     def test_ruling169_resolve_dataset_in_m_near_miss_all_36_held_m_and_zero_collisions(self):
         """Ruling 169 Item 4: any dataset name matching one of the 36 held M datasets
         after trimming spaces, lowercasing, and folding underscore runs stops with
@@ -215,6 +238,23 @@ class VocabularyTests(unittest.TestCase):
                         with self.assertRaisesRegex(ValueError, "near-miss of held M dataset"):
                             resolve_dataset_in_m(near_miss, explicit_in_m)
         self.assertEqual(core_cases, 108)
+
+        # A near-miss name is a held name up to case, spaces and underscores, so no made-up genome ID can sit in it.
+        # The listed entry here is cut from the upper-case form instead, and the stop prints `redacted` for it; a
+        # near-miss name that holds no listed entry still prints.
+        held = sorted(m_36)[0]
+        near_miss = f" {held.upper()} "
+        piece = held.upper()[2:-2]
+        self.assertNotIn(piece, held)
+        tail = f"is a near-miss of held M dataset {held!r}; held M dataset names must match the committed name exactly"
+        for listed, expected in (
+            ([piece], f"refused: dataset redacted {tail}"),
+            ([], f"refused: dataset {near_miss!r} {tail}"),
+        ):
+            with self.subTest(near_miss_listed=len(listed)):
+                with self.assertRaises(ValueError) as ctx:
+                    resolve_dataset_in_m(near_miss, None, listed_ids=listed)
+                self.assertEqual(str(ctx.exception), expected)
 
         # Exact committed names and non-colliding outside-table names still work as specified
         self.assertIs(resolve_dataset_in_m("staphylococcus_aureus__vancomycin", None), True)
@@ -338,13 +378,69 @@ class VocabularyTests(unittest.TestCase):
             self.assertEqual(load_m_datasets(custom_lists), frozenset({"ds_marked_one"}))
 
     def test_n03_parse_iso_date_rejects_compact_and_iso_week_formats(self):
-        """Kills planted fault N03: strict YYYY-MM-DD regex rejects compact and ISO week dates."""
+        """Kills planted fault N03: strict YYYY-MM-DD regex rejects compact and ISO week dates.
+        A stop gives the field name and the value's type and length, never the value, and does not chain the
+        parser's own error, which quotes it."""
         parsed = parse_iso_date("sample_date", "2020-01-01")
         self.assertEqual((parsed.year, parsed.month, parsed.day), (2020, 1, 1))
         for bad in ("20200101", "2020-W01-1", "2020-W01-7", "2020-1-1"):
             with self.subTest(bad_date=bad):
                 with self.assertRaisesRegex(BenchError, "YYYY-MM-DD"):
                     parse_iso_date("sample_date", bad)
+
+        gid = synthetic_genome_ids(1, seed=4417)[0]
+        # Full-width digits pass the date pattern, and the parser's error then quotes the value.
+        wide_digits = "".join(chr(0xFF10 + int(ch)) if ch.isdigit() else ch for ch in "2020-01-01")
+        for val, expected in (
+            (gid, f"sample_date must be YYYY-MM-DD, got str of length {len(gid)}"),
+            (f"2020-01-01{gid}", f"sample_date must be YYYY-MM-DD, got str of length {10 + len(gid)}"),
+            (7, "sample_date must be YYYY-MM-DD, got int"),
+            (None, "sample_date must be YYYY-MM-DD, got NoneType"),
+            ("2023-02-29", "sample_date is not a real calendar date: got str of length 10"),
+            (wide_digits, "sample_date is not a real calendar date: got str of length 10"),
+        ):
+            with self.subTest(stop=expected):
+                with self.assertRaises(BenchError) as ctx:
+                    parse_iso_date("sample_date", val)
+                self.assertEqual(str(ctx.exception), expected)
+                printed = "".join(traceback.format_exception(ctx.exception))
+                self.assertNotIn(str(val) if isinstance(val, str) else gid, printed)
+
+    def test_time_provenance_label_stops_list_allowed_labels_and_never_print_the_label(self):
+        """The prospective-label stop and the unknown-label stop say what was wrong and list the 4 allowed labels,
+        never the caller's label, which can hold a genome ID."""
+        gid = synthetic_genome_ids(1, seed=4418)[0]
+        allowed = sorted(VALID_TIME_PROVENANCES)
+        self.assertEqual(len(allowed), 4)
+        prospective_stop = (
+            "refused: time-split provenance label must be text and must never contain 'prospective'; "
+            f"it must be one of {allowed}"
+        )
+        unknown_stop = f"invalid time_provenance label: it must be one of {allowed}"
+        dates = {
+            "fold_cutoff_date": "2020-01-01",
+            "software_release_date": "2019-01-01",
+            "database_release_date": "2019-01-01",
+            "weights_release_date": "2019-01-01",
+            "training_labels_max_date": "2019-01-01",
+            "mode": MODE_PRETRAINED,
+        }
+        ok = validate_time_provenance(split_scheme="time", declared_label="pins_before_cutoff", **dates)
+        self.assertEqual(ok["label"], "pins_before_cutoff")
+        for label, expected in (
+            (f"prospective_{gid}", prospective_stop),
+            (f"{gid}_PROSPECTIVE", prospective_stop),
+            (7, prospective_stop),
+            (None, prospective_stop),
+            (f"retrospective_{gid}", unknown_stop),
+            ("retrospective", unknown_stop),
+        ):
+            with self.subTest(label_type=type(label).__name__, stop=expected[:12]):
+                with self.assertRaises(BenchError) as ctx:
+                    validate_time_provenance(split_scheme="time", declared_label=label, **dates)  # type: ignore[arg-type]
+                self.assertEqual(str(ctx.exception), expected)
+                printed = "".join(traceback.format_exception(ctx.exception))
+                self.assertNotIn(gid, printed)
 
 
 class AdapterRegistryTests(unittest.TestCase):
@@ -544,6 +640,39 @@ class AdapterRegistryTests(unittest.TestCase):
             }), encoding="utf-8")
             with self.assertRaisesRegex(BenchError, "leaves out"):
                 load_fold_file(omit_ff, expected_dataset="escherichia_coli__ciprofloxacin", sample_ids=gids)
+
+            # A stop that names the dataset prints `redacted` for a name that holds a genome ID from the file's
+            # lists or from the cohort, and still prints a clean name.
+            clean = "escherichia_coli__ciprofloxacin"
+            foreign = synthetic_genome_ids(7, seed=71)[6]
+            self.assertNotIn(foreign, gids)
+            full = {"test": [[gids[0], gids[1]]], "train": [gids[2], gids[3], gids[4]], "unused": [gids[5]]}
+            for case, dataset, lists, expected_dataset, cohort, held_id, expected in (
+                ("absent_clean", clean, {**full, "unused": []}, clean, gids, None,
+                 f"fold file leaves out 1 sample(s) of cohort {clean}"),
+                ("absent_cohort_id", f"synthetic_sp__{gids[5]}", {**full, "unused": []}, None, gids, gids[5],
+                 "fold file leaves out 1 sample(s) of cohort redacted"),
+                ("foreign_file_id", f"synthetic_sp__{foreign}", {**full, "unused": [gids[5], foreign]}, None, gids,
+                 foreign, "fold file names 1 genome(s) outside cohort redacted"),
+                ("duplicate_cohort", f"synthetic_sp__{gids[1]}", full, None, gids + [gids[0]], gids[1],
+                 "redacted: duplicate sample id in cohort"),
+                ("mismatch_clean", clean, full, "escherichia_coli__tetracycline", gids, None,
+                 f"fold file is for dataset {clean!r}, not 'escherichia_coli__tetracycline'"),
+                ("mismatch_file_name", f"synthetic_sp__{gids[2]}", full, clean, gids, gids[2],
+                 f"fold file is for dataset redacted, not {clean!r}"),
+                ("mismatch_expected_name", clean, full, f"synthetic_sp__{gids[3]}", gids, gids[3],
+                 f"fold file is for dataset {clean!r}, not redacted"),
+            ):
+                with self.subTest(fold_file_stop=case):
+                    ff_path = tdir / f"{case}.json"
+                    ff_path.write_text(json.dumps({
+                        "format": FOLD_FILE_FORMAT, "dataset": dataset, "scheme": "study-whole", **lists,
+                    }), encoding="utf-8")
+                    with self.assertRaises(BenchError) as ctx:
+                        load_fold_file(ff_path, expected_dataset=expected_dataset, sample_ids=cohort)
+                    self.assertEqual(str(ctx.exception), expected)
+                    if held_id is not None:
+                        self.assertNotIn(held_id, "".join(traceback.format_exception(ctx.exception)))
 
         # Kills P10: non-deduplicated external cohort rejected
         ext_cohort = {

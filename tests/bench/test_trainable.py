@@ -14,6 +14,7 @@ import copy
 import json
 import math
 import tempfile
+import traceback
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -376,7 +377,8 @@ class TrainableExecutionAndLeakageTests(unittest.TestCase):
 
     def test_selection_role_read_from_export_and_evaluation_only_refused(self):
         """Finding 16: role comes from export dataset.json; missing, unknown, conflicting,
-        and evaluation_only roles are all refused."""
+        and evaluation_only roles are all refused. When the export reader stops, the stop
+        names the export_dir field and the error's type, never the export's revision or path."""
         adapter = load_adapter("xgboost")
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
@@ -420,6 +422,24 @@ class TrainableExecutionAndLeakageTests(unittest.TestCase):
                     selection_role=SELECTION_ROLE_EVAL_ONLY,
                     fitter=_synthetic_linear_fitter,
                 )
+
+            # 5. The export reader's stop names the field and the error's type, never the revision or the path.
+            ds_rev, meta_rev, _ = build_synthetic_export(tdir / "rev_id", n_samples=100, seed=42)
+            gid = str(meta_rev["samples"][0])
+            (ds_rev / "dataset.json").write_bytes(canonical_json_bytes(dict(meta_rev, evaluation_revision=gid)))
+            for case, export_dir, err_type in (
+                ("revision_holds_id", ds_rev, "Refuse"),
+                ("path_holds_id", tdir / f"absent_{gid}", "FileNotFoundError"),
+            ):
+                with self.subTest(export_reader_stop=case):
+                    with self.assertRaises(BenchError) as ctx:
+                        run_trainable_dataset(adapter, export_dir, "lineage", 42, fitter=_synthetic_linear_fitter)
+                    self.assertEqual(
+                        str(ctx.exception), f"cannot load export_dir: the export reader stopped with {err_type}"
+                    )
+                    printed = "".join(traceback.format_exception(ctx.exception))
+                    self.assertNotIn(gid, printed)
+                    self.assertNotIn(str(tdir), printed)
 
     def test_m_dataset_dual_reading_without_refit(self):
         """Finding 7 + Ruling 163 Finding 13: marked M trainable dataset computes
