@@ -1282,7 +1282,7 @@ def score_pretrained_cohort(
         gid for gid in (known_genome_ids or ()) if isinstance(gid, str) and gid
     }
     for e in endpoints:
-        for gid in e.genome_ids:
+        for gid in (*e.genome_ids, *e.i_record_genome_ids):
             if isinstance(gid, str) and gid:
                 listed_ids.add(gid)
     req_display = _format_scheme_for_error(split_scheme, listed_ids)
@@ -1383,8 +1383,8 @@ def score_pretrained_cohort(
         "endpoints": ep_rows,
     }
 
-    # The final scan also holds the genome IDs the endpoints carry, so a dataset name that holds one stops the
-    # scorer even when the caller lists no known IDs.
+    # The final scan also holds every genome ID the endpoints carry, their I-record IDs included, so a dataset name
+    # that holds one stops the scorer even when the caller lists no known IDs.
     check_zero_id_hygiene(doc, known_genome_ids=set(known_genome_ids or ()) | listed_ids)
     return doc
 

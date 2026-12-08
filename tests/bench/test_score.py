@@ -1109,17 +1109,21 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(BenchError, "forbidden"):
             check_zero_id_hygiene(leaked_timing)
 
-        # 5. The scorer's own final scan holds the caller's known IDs and the genome IDs its endpoints carry. A
-        # dataset named after an endpoint's ID stops the scorer with or without known IDs from the caller. A dataset
-        # named after an ID only the caller lists stops it when the caller lists that ID, and scores when nobody
-        # does. Each stop prints no ID. The same endpoint under its own name scores with no known IDs given.
+        # 5. The scorer's own final scan holds the caller's known IDs and every genome ID its endpoints carry. A
+        # dataset named after an endpoint's first or last ID stops the scorer with no known IDs from the caller, or
+        # with known IDs that leave it out. A dataset named after an ID only the caller lists stops it when the
+        # caller lists that ID, even in a list that can be read once, and scores when nobody does. A fold-file
+        # endpoint marked M keeps its I-record IDs apart from its test genomes, so a dataset named after a train or
+        # unused genome it lists stops the scorer too. Each stop prints no ID. The same endpoint under its own name
+        # scores with no known IDs given.
         prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
         clean = score_pretrained_cohort(adapter, [ep], split_scheme="lineage", time_provenance=prov)
         self.assertEqual(clean["endpoints"][0]["dataset"], ep.dataset)
         gid = sorted(ep.genome_ids)[0]
         cases = (
             (gid, "endpoint", None),
-            (gid, "endpoint", set(ep.genome_ids)),
+            (gid, "endpoint", set(shape_ids)),
+            (sorted(ep.genome_ids)[-1], "endpoint's last", None),
             ("syn-iso-alpha-01", "caller", known_ids),
         )
         for sid, source, given in cases:
@@ -1134,8 +1138,32 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         unlisted = dataclasses.replace(ep, dataset="synth_syn-iso-alpha-01", in_m=False)
         scored = score_pretrained_cohort(adapter, [unlisted], split_scheme="lineage", time_provenance=prov)
         self.assertEqual(scored["endpoints"][0]["dataset"], "synth_syn-iso-alpha-01")
+        with self.subTest(final_scan="caller ID in a list read once"):
+            with self.assertRaisesRegex(BenchError, "genome id hit") as stop:
+                score_pretrained_cohort(adapter, [unlisted], split_scheme="lineage", time_provenance=prov,
+                                        known_genome_ids=iter(["syn-iso-alpha-01"]))
+            self.assertNotIn("syn-iso-alpha-01", str(stop.exception))
+        fold_ids = synthetic_genome_ids(12, seed=905, prefix="syn_rp")
+        test_ids, train_ids, unused_ids = fold_ids[:8], fold_ids[8:10], fold_ids[10:]
+        with tempfile.TemporaryDirectory() as tmp:
+            for role, iid in (("train", train_ids[0]), ("unused", unused_ids[0])):
+                ds_id = f"synth_{iid}"
+                fold_doc = {"id": ds_id, "species_slug": "mycobacterium_tuberculosis", "antibiotic": "rifampin",
+                            "sid": fold_ids, "y": [i % 2 == 0 for i in range(12)],
+                            "lineage": [i % 4 for i in range(12)]}
+                ff = Path(tmp) / f"{role}.json"
+                ff.write_text(json.dumps({"format": "grm-fold-file-v1", "dataset": ds_id, "scheme": "study-whole",
+                                          "test": [test_ids[:4], test_ids[4:]], "train": train_ids,
+                                          "unused": unused_ids}), encoding="utf-8")
+                fold_ep = project_onto_fold_file(adapter, [], fold_doc, ff, in_m=True, i_record_genome_ids=[iid])
+                self.assertNotIn(iid, fold_ep.genome_ids)
+                self.assertIn(iid, fold_ep.i_record_genome_ids)
+                with self.subTest(final_scan="I-record ID in the dataset name", role=role):
+                    with self.assertRaisesRegex(BenchError, "genome id hit") as stop:
+                        score_pretrained_cohort(adapter, [fold_ep], split_scheme="study-whole", time_provenance=prov)
+                    self.assertNotIn(iid, str(stop.exception))
 
-        # 5. Unlisted top-level key (reports count only, zero key names echoed)
+        # 6. Unlisted top-level key (reports count only, zero key names echoed)
         extra_top = copy.deepcopy(doc)
         extra_top["unexpected_field"] = 1
         with self.assertRaisesRegex(BenchError, r"1 unlisted top-level key\(s\)") as cm_extra:
