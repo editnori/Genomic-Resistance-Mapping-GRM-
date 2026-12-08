@@ -1100,6 +1100,43 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                         check_zero_id_hygiene(leaked_id, species_json_paths=[species_file])
                     self.assertNotIn(sid, _stop_text(stop.exception))
 
+            # The format stop keeps out a species file's ID as the scan does, from either of 2 files, the second of
+            # which also lists a number ID, in a result dict and in a written file. A clean format still prints, and
+            # the scan counts 1 ID from each file. Each species file is opened once per call: by the stop when the
+            # format is wrong, and by the scan when it is right.
+            sp_id = synthetic_genome_ids(1, seed=917, prefix="syn_sp")[0]
+            second_file = Path(tmp) / "species-2.json"
+            second_file.write_text(json.dumps({"genomes": [{"id": 7}, {"id": sp_id}]}), encoding="utf-8")
+            files = [species_file, second_file]
+            both_ids = copy.deepcopy(doc)
+            both_ids["genotype_to_drug_rule"] += f" {species_ids['underscored']} {sp_id}"
+            redacted_format = "result format redacted != 'grm-bench-result-v1'"
+            result_file = Path(tmp) / "result.json"
+            for label, given_doc, text in (
+                ("format holds an ID of file 2", dict(doc, format=f"synth-format-{sp_id}"), redacted_format),
+                ("format holds an ID of file 1", dict(doc, format=f"synth-format-{species_ids['underscored']}"),
+                 redacted_format),
+                ("clean format", dict(doc, format="synth-format-v0"),
+                 "result format 'synth-format-v0' != 'grm-bench-result-v1'"),
+                ("an ID of each file", both_ids, "zero-ID scan violation: 2 genome id hit(s) in result"),
+                ("clean result", doc, None),
+            ):
+                result_file.write_bytes(canonical_json_bytes(given_doc))
+                for place, given in (("result dict", given_doc), ("written file", result_file)):
+                    count_opens = mock.patch("builtins.open", wraps=open)
+                    with self.subTest(species_file=label, place=place), count_opens as opened:
+                        if text is None:
+                            hits = check_zero_id_hygiene(given, species_json_paths=files)["genome_id_hits"]
+                            self.assertEqual(hits, 0)
+                        else:
+                            with self.assertRaises(BenchError) as stop:
+                                check_zero_id_hygiene(given, species_json_paths=files)
+                            self.assertEqual(str(stop.exception), text)
+                            for sid in (sp_id, species_ids["underscored"]):
+                                self.assertNotIn(sid, _stop_text(stop.exception))
+                        opened_paths = [c.args[0] for c in opened.call_args_list]
+                        self.assertEqual([opened_paths.count(str(f)) for f in files], [1, 1])
+
         # Explicit targeted kills for N30, N31, N32, N33, N34, N35:
         # Kills N30: plain alphanumeric ID inside hyphenated token (no '_' or '.')
         self.assertEqual(len(find_known_id_spans("pre-SynIsoGamma99-post", {"SynIsoGamma99"})), 1)
@@ -1433,13 +1470,21 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         # 6 more stops print `redacted` for a value that holds a listed ID and the type name of a value that is not
         # text: an invalid call, mixed roles in both scorers, mixed readings, a marked M run with no second fold
         # list, and the result format. A clean text value still prints. A known ID that runs across the `, `
-        # between 2 printed roles or 2 printed schemes, where neither value holds it alone, also stays out.
+        # between 2 printed roles or 2 printed schemes, where neither value holds it alone, also stays out, and so
+        # does 1 that starts in the requested scheme and ends in the printed one. A value with a tab whose repr
+        # spells a listed ID as a backslash and a t prints `redacted` too, since the stop would print that repr.
         clean = dataclasses.replace(ep, in_m=False)
         other = dataclasses.replace(clean, dataset="synth_species_qz__rifampin")
         own_value = f"synth_{own_id}"
-        role_span, scheme_span = "cv', 'synth", "alpha', 'synth"
+        role_span, scheme_span, req_span = "cv', 'synth", "alpha', 'synth", "age', got 'synth"
+        tab_gid = synthetic_genome_ids(1, seed=916, prefix="syn_tab")[0]
+        tab_id, tab_value = tab_gid.replace("_", "\\t", 1), "synth-" + tab_gid.replace("_", "\t", 1)
+        self.assertIn(tab_id, repr(tab_value))
+        self.assertNotIn(tab_id, tab_value)
         pretrained_value_stops = (
             ("invalid call holds an ID", [dataclasses.replace(clean, calls=(own_value, *ep.calls[1:]))], set(),
+             f"{ep.dataset}: invalid projected call redacted"),
+            ("invalid call respells an ID", [dataclasses.replace(clean, calls=(tab_value, *ep.calls[1:]))], {tab_id},
              f"{ep.dataset}: invalid projected call redacted"),
             ("invalid call not text", [dataclasses.replace(clean, calls=(7, *ep.calls[1:]))], set(),
              f"{ep.dataset}: invalid projected call int"),
@@ -1458,6 +1503,8 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             ("schemes join to an ID", [dataclasses.replace(clean, split_scheme="synth-alpha"),
                                        dataclasses.replace(other, split_scheme="synth-beta")], {scheme_span},
              "endpoint split_scheme mismatch: requested 'lineage', got redacted"),
+            ("requested and printed schemes join to an ID", [dataclasses.replace(clean, split_scheme="synth-gamma")],
+             {req_span}, "endpoint split_scheme mismatch: requested 'lineage', got redacted"),
             ("clean schemes", [dataclasses.replace(clean, split_scheme="synth-alpha"),
                                dataclasses.replace(other, split_scheme="synth-beta")], set(),
              "endpoint split_scheme mismatch: requested 'lineage', got 'synth-alpha', 'synth-beta'"),
@@ -1484,9 +1531,13 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
              "cannot mix selection_roles: redacted"),
             ("marked M run", [marked_m], {listed},
              "redacted: marked M trainable run missing folds_without_i_records"),
+            ("marked M run, clean name", [dict(run_a, dataset="synth_species_mm__rifampin", in_m=True)], {listed},
+             "synth_species_mm__rifampin: marked M trainable run missing folds_without_i_records"),
             ("schemes join to an ID", [dict(run_a, split_scheme="synth-alpha"),
                                        dict(run_a, dataset="synth_species_qz__rifampin", split_scheme="synth-beta")],
              {scheme_span}, "trainable run split_scheme mismatch: requested 'lineage', got redacted"),
+            ("requested and printed schemes join to an ID", [dict(run_a, split_scheme="synth-gamma")], {req_span},
+             "trainable run split_scheme mismatch: requested 'lineage', got redacted"),
         )
         for label, runs, known, text in trainable_value_stops:
             with self.subTest(redacted_value=label, scorer="trainable"):
@@ -1500,6 +1551,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         del missing_format["format"]
         format_stops = (
             ("format holds an ID", dict(doc, format=f"synth-format-{listed}"), "redacted"),
+            ("format respells an ID", dict(doc, format=tab_value), "redacted"),
             ("format not text", dict(doc, format=7), "int"),
             ("no format", missing_format, "NoneType"),
             ("clean format", dict(doc, format="synth-format-v0"), "'synth-format-v0'"),
@@ -1508,16 +1560,18 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             text = f"result format {shown} != 'grm-bench-result-v1'"
             with self.subTest(redacted_value=label, place="result dict"):
                 with self.assertRaises(BenchError) as stop:
-                    check_zero_id_hygiene(bad_doc, known_genome_ids=known_ids | {listed})
+                    check_zero_id_hygiene(bad_doc, known_genome_ids=known_ids | {listed, tab_id})
                 self.assertEqual(str(stop.exception), text)
-                self.assertNotIn(listed, _stop_text(stop.exception))
+                for hidden in (listed, tab_id):
+                    self.assertNotIn(hidden, _stop_text(stop.exception))
             with self.subTest(redacted_value=label, place="written file"), tempfile.TemporaryDirectory() as tmp:
                 out = Path(tmp) / "result.json"
                 out.write_bytes(canonical_json_bytes(bad_doc))
                 with self.assertRaises(BenchError) as stop:
-                    check_zero_id_hygiene(out, known_genome_ids=known_ids | {listed})
+                    check_zero_id_hygiene(out, known_genome_ids=known_ids | {listed, tab_id})
                 self.assertEqual(str(stop.exception), text)
-                self.assertNotIn(listed, _stop_text(stop.exception))
+                for hidden in (listed, tab_id):
+                    self.assertNotIn(hidden, _stop_text(stop.exception))
 
         # An empty known ID is text and matches nothing, so beside 1 ID the input lacks, the same 5 calls pass on
         # clean input. A list of known IDs that can be read only once still reaches the trainable scorer's final scan.
@@ -6526,7 +6580,8 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         reasons are "x", a dash inside longer text, a space inside, a leading dash, a trailing dash,
         a capital, a digit and a non-ASCII letter. Nor do 4 more: a text subclass, a reason with
         spaces at its ends, "y" and "xy". Both scorers score them and count each reason once, as
-        written."""
+        written. A text subclass whose own strip() disagrees with str.strip is read by str.strip: a
+        blank one whose strip gives text stops, and a good one whose strip gives nothing scores."""
         prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
         xgb, tbp = load_adapter("xgboost"), load_adapter("tbprofiler")
         bad = object()
@@ -6618,6 +6673,17 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             layout = places[place][1]
             self.assertEqual(len(layout), size)
             self.assertEqual([i for i, row in enumerate(layout) if row[2] is bad], [bad_index])
+
+        # A text subclass can answer its own strip() apart from str.strip, the registry's rule the scorers read: a
+        # blank reason whose own strip gives text stops, and a good reason whose own strip gives nothing scores.
+        class _StripSaysGood(str):
+            def strip(self, chars=None):
+                return "synth-registry-reason"
+
+        class _StripSaysBlank(str):
+            def strip(self, chars=None):
+                return ""
+
         cases = (
             ("middle", "list", ["synth_registry_reason"]),
             ("middle", "none", None),
@@ -6647,6 +6713,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             ("middle", "dash between line breaks", "\n-\n"),
             ("5th of 9", "dash", "-"),
             ("5th of 9", "blank", " "),
+            ("middle", "blank, its own strip gives text", _StripSaysGood(" ")),
         )
         for place, name, reason in cases:
             stop_text, layout = places[place]
@@ -6724,8 +6791,13 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             ("synth_species_qe", TIER_UNSUPPORTED, "xy", 4225),
         )
         more_counts = {"synth-subclass-reason": 1, " synth padded ": 1, "y": 1, "xy": 1}
+        strip_blank = (
+            ("synth_species_qa", TIER_SUPPORTED_PRIMARY, "-", 4221),
+            ("synth_species_qb", TIER_UNSUPPORTED, _StripSaysBlank("synth-strip-reason"), 4222),
+        )
         for label, layout, want, n_unsupported in (
-            ("8 good reasons", good, counts, 8), ("4 more good reasons", more_good, more_counts, 4)
+            ("8 good reasons", good, counts, 8), ("4 more good reasons", more_good, more_counts, 4),
+            ("good, its own strip gives nothing", strip_blank, {"synth-strip-reason": 1}, 1),
         ):
             runs = [
                 _make_trainable_run(sp, "tetracycline", tier, r, tp=27, fn=3, tn=28, fp=2)
