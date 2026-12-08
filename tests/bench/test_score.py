@@ -1100,14 +1100,21 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                         check_zero_id_hygiene(leaked_id, species_json_paths=[species_file])
                     self.assertNotIn(sid, _stop_text(stop.exception))
 
-            # The format stop keeps out a species file's ID as the scan does, from either of 2 files, the second of
-            # which also lists a number ID, in a result dict and in a written file. A clean format still prints, and
-            # the scan counts 1 ID from each file. Each species file is opened once per call: by the stop when the
+            # The format stop keeps out a species file's ID as the scan does, from either of 2 files, in a result dict
+            # and in a written file. The second file also lists number IDs and an ID's tab spelling, a backslash and a
+            # t, which the repr of a format with a real tab shows. The stop keeps out the caller's ID beside the
+            # species files too. A clean format still prints, though it holds the digits of the number ID 0, which the
+            # scan never matches.
+            # The scan counts 1 ID from each file. Each species file is opened once per call: by the stop when the
             # format is wrong, and by the scan when it is right.
             sp_id = synthetic_genome_ids(1, seed=917, prefix="syn_sp")[0]
+            sp_tab_id, sp_tab_value = sp_id.replace("_", "\\t", 1), sp_id.replace("_", "\t", 1)
+            caller_id = synthetic_genome_ids(1, seed=918, prefix="syn_cl")[0]
             second_file = Path(tmp) / "species-2.json"
-            second_file.write_text(json.dumps({"genomes": [{"id": 7}, {"id": sp_id}]}), encoding="utf-8")
+            second_rows = [{"id": 7}, {"id": 0}, {"id": sp_id}, {"id": sp_tab_id}]
+            second_file.write_text(json.dumps({"genomes": second_rows}), encoding="utf-8")
             files = [species_file, second_file]
+            hidden_ids = (sp_id, sp_tab_id, species_ids["underscored"], caller_id)
             both_ids = copy.deepcopy(doc)
             both_ids["genotype_to_drug_rule"] += f" {species_ids['underscored']} {sp_id}"
             redacted_format = "result format redacted != 'grm-bench-result-v1'"
@@ -1116,6 +1123,9 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 ("format holds an ID of file 2", dict(doc, format=f"synth-format-{sp_id}"), redacted_format),
                 ("format holds an ID of file 1", dict(doc, format=f"synth-format-{species_ids['underscored']}"),
                  redacted_format),
+                ("format respells an ID of file 2", dict(doc, format=f"synth-format-{sp_tab_value}"),
+                 redacted_format),
+                ("format holds a caller's ID", dict(doc, format=f"synth-format-{caller_id}"), redacted_format),
                 ("clean format", dict(doc, format="synth-format-v0"),
                  "result format 'synth-format-v0' != 'grm-bench-result-v1'"),
                 ("an ID of each file", both_ids, "zero-ID scan violation: 2 genome id hit(s) in result"),
@@ -1126,16 +1136,51 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                     count_opens = mock.patch("builtins.open", wraps=open)
                     with self.subTest(species_file=label, place=place), count_opens as opened:
                         if text is None:
-                            hits = check_zero_id_hygiene(given, species_json_paths=files)["genome_id_hits"]
+                            hits = check_zero_id_hygiene(given, known_genome_ids={caller_id},
+                                                         species_json_paths=files)["genome_id_hits"]
                             self.assertEqual(hits, 0)
                         else:
                             with self.assertRaises(BenchError) as stop:
-                                check_zero_id_hygiene(given, species_json_paths=files)
+                                check_zero_id_hygiene(given, known_genome_ids={caller_id}, species_json_paths=files)
                             self.assertEqual(str(stop.exception), text)
-                            for sid in (sp_id, species_ids["underscored"]):
+                            for sid in hidden_ids:
                                 self.assertNotIn(sid, _stop_text(stop.exception))
                         opened_paths = [c.args[0] for c in opened.call_args_list]
                         self.assertEqual([opened_paths.count(str(f)) for f in files], [1, 1])
+
+            # A species file that cannot be read stops with the scorer's own stop on both paths, the format stop's and
+            # the scan's: the file's place, the error's type and its reason. Neither the stop nor its traceback
+            # shows any part of the file's path, and no file after the broken one is opened.
+            missing_file = Path(tmp) / "species-missing.json"
+            empty_file = Path(tmp) / "species-empty.json"
+            empty_file.write_text("", encoding="utf-8")
+            list_id_file = Path(tmp) / "species-list-id.json"
+            list_id_file.write_text(json.dumps({"genomes": [{"id": [sp_id]}]}), encoding="utf-8")
+            no_id_file = Path(tmp) / "species-no-id.json"
+            no_id_file.write_text(json.dumps({"genomes": [{"name": "synth-genome"}]}), encoding="utf-8")
+            for label, broken, read_files, opens, text in (
+                ("missing file", missing_file, [species_file, missing_file], [1, 1],
+                 "species file 2 of 2 cannot be read: FileNotFoundError: No such file or directory"),
+                ("empty file", empty_file, [empty_file, second_file], [1, 0],
+                 "species file 1 of 2 cannot be read: JSONDecodeError: Expecting value: line 1 column 1 (char 0)"),
+                ("an ID that is a list", list_id_file, [species_file, list_id_file], [1, 1],
+                 "species file 2 of 2 cannot be read: TypeError: unhashable type: 'list'"),
+                ("a genome with no ID", no_id_file, [no_id_file], [1],
+                 "species file 1 of 1 cannot be read: KeyError: 'id'"),
+            ):
+                for path_name, given_doc in (("format stop", dict(doc, format="synth-format-v0")), ("scan", doc)):
+                    result_file.write_bytes(canonical_json_bytes(given_doc))
+                    for place, given in (("result dict", given_doc), ("written file", result_file)):
+                        count_opens = mock.patch("builtins.open", wraps=open)
+                        with self.subTest(species_file=label, path=path_name, place=place), count_opens as opened:
+                            with self.assertRaises(BenchError) as stop:
+                                check_zero_id_hygiene(given, known_genome_ids={caller_id},
+                                                      species_json_paths=read_files)
+                            self.assertEqual(str(stop.exception), text)
+                            for hidden in (broken.name, Path(tmp).name, sp_id, caller_id):
+                                self.assertNotIn(hidden, _stop_text(stop.exception))
+                            opened_paths = [c.args[0] for c in opened.call_args_list]
+                            self.assertEqual([opened_paths.count(str(f)) for f in read_files], opens)
 
         # Explicit targeted kills for N30, N31, N32, N33, N34, N35:
         # Kills N30: plain alphanumeric ID inside hyphenated token (no '_' or '.')

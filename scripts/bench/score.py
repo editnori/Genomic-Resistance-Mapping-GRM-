@@ -1826,10 +1826,19 @@ def scan_text_zero_id(
 
 
 def _species_file_ids(scan: Any, species_json_paths: Any) -> set[Any]:
-    """Every genome ID the species files list, each file read once."""
+    """Every genome ID the species files list, each file read once. A file that cannot be read stops with its
+    place among the files, the error's type and its reason, and no part of its path."""
+    paths = list(species_json_paths or ())
     ids: set[Any] = set()
-    for sp_path in species_json_paths or ():
-        ids |= scan.ids_of(str(sp_path))
+    for place, sp_path in enumerate(paths, start=1):
+        try:
+            ids |= scan.ids_of(str(sp_path))
+            continue
+        except Exception as exc:
+            # An OSError's own text names the path, so the stop takes its reason alone.
+            error = f"{type(exc).__name__}: {exc.strerror if isinstance(exc, OSError) else exc}"
+        # Raised outside the except clause, so the stop's traceback chains no read error and shows no path.
+        raise BenchError(f"species file {place} of {len(paths)} cannot be read: {error}")
     return ids
 
 
@@ -1913,7 +1922,9 @@ def check_zero_id_hygiene(
     JSON escaping respells still stops and no match runs across JSON
     punctuation. Never prints matched genome IDs: the known-ID, forbidden-key
     and repeated-key stops give counts alone, and the format stop prints
-    `redacted` for a format that holds a caller's or a species file's ID.
+    `redacted` for a format that holds a caller's ID or a species file's
+    text ID. A species file that cannot be read stops with its place among
+    the files, the error's type and its reason, and no part of its path.
     """
     known_ids = _text_known_ids(known_genome_ids)
     if isinstance(doc_or_path, (Path, str)):
