@@ -5964,9 +5964,12 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         True, a frozenset, a set, a bytearray, the complex number 7j, empty or "-", or a trainable run
         has no reason key. Each bad reason sits in the middle, between a primary run with "-" and an
         unsupported run with text. The reason "-" also sits first, last and alone; on the first and
-        last runs at once, where the stop names the first; and in the middle after a primary run
-        holding None, which the stop does not check. Both scorers sort runs by dataset, so qa is
-        first and qc is last."""
+        last runs at once, where the stop names the first; in the middle after a primary run
+        holding None, which the stop does not check; in the middle on a run whose tier equals the
+        unsupported tier but is a new string, as a file read gives it; and on the 4th of 7 runs.
+        Both scorers sort runs by dataset, so the runs keep their letter order from qa. Last, an
+        unsupported run with the reason "x" and one whose reason holds a dash inside longer text
+        do not stop: both scorers score them and count each reason as it is."""
         prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
         xgb, tbp = load_adapter("xgboost"), load_adapter("tbprofiler")
         bad = object()
@@ -6016,6 +6019,26 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                     ("synth_species_qc", TIER_UNSUPPORTED, "synth_registry_reason", 4223),
                 ),
             ),
+            "middle, tier read as text": (
+                "synth_species_qb__tetracycline: the unsupported reason is missing or not text",
+                (
+                    ("synth_species_qa", TIER_SUPPORTED_PRIMARY, "-", 4221),
+                    ("synth_species_qb", json.loads(json.dumps(TIER_UNSUPPORTED)), bad, 4222),
+                    ("synth_species_qc", TIER_UNSUPPORTED, "synth_registry_reason", 4223),
+                ),
+            ),
+            "4th of 7": (
+                "synth_species_qd__tetracycline: the unsupported reason is missing or not text",
+                (
+                    ("synth_species_qa", TIER_SUPPORTED_PRIMARY, "-", 4221),
+                    ("synth_species_qb", TIER_UNSUPPORTED, "synth_registry_reason", 4222),
+                    ("synth_species_qc", TIER_SUPPORTED_PRIMARY, "-", 4223),
+                    ("synth_species_qd", TIER_UNSUPPORTED, bad, 4224),
+                    ("synth_species_qe", TIER_UNSUPPORTED, "synth_registry_reason", 4225),
+                    ("synth_species_qf", TIER_SUPPORTED_PRIMARY, "-", 4226),
+                    ("synth_species_qg", TIER_UNSUPPORTED, "synth_registry_reason", 4227),
+                ),
+            ),
         }
         cases = (
             ("middle", "list", ["synth_registry_reason"]),
@@ -6038,6 +6061,8 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             ("middle", "complex", 7j),
             ("first and last", "dash", "-"),
             ("middle, primary none", "dash", "-"),
+            ("middle, tier read as text", "dash", "-"),
+            ("4th of 7", "dash", "-"),
         )
         for place, name, reason in cases:
             stop_text, layout = places[place]
@@ -6050,6 +6075,9 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 if run["unsupported_reason"] is no_key:
                     del run["unsupported_reason"]
             with self.subTest(scorer="trainable", place=place, reason=name):
+                if place == "middle, tier read as text":
+                    self.assertEqual(runs[1]["support_tier"], TIER_UNSUPPORTED)
+                    self.assertIsNot(runs[1]["support_tier"], TIER_UNSUPPORTED)
                 with self.assertRaises(BenchError) as cm:
                     score_trainable_cohort(xgb, runs, split_scheme="lineage", time_provenance=prov, n_resamples=40)
                 self.assertEqual(str(cm.exception), stop_text)
@@ -6061,6 +6089,9 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 for sp, tier, r, seed in rows
             ]
             with self.subTest(scorer="pretrained", place=place, reason=name):
+                if place == "middle, tier read as text":
+                    self.assertEqual(eps[1].support_tier, TIER_UNSUPPORTED)
+                    self.assertIsNot(eps[1].support_tier, TIER_UNSUPPORTED)
                 with self.assertRaises(BenchError) as cm:
                     score_pretrained_cohort(
                         tbp,
@@ -6071,6 +6102,38 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                         known_genome_ids={g for ep in eps for g in ep.genome_ids},
                     )
                 self.assertEqual(str(cm.exception), stop_text)
+
+        good = (
+            ("synth_species_qa", TIER_SUPPORTED_PRIMARY, "-", 4221),
+            ("synth_species_qb", TIER_UNSUPPORTED, "x", 4222),
+            ("synth_species_qc", TIER_UNSUPPORTED, "synth-registry-reason", 4223),
+        )
+        runs = [
+            _make_trainable_run(sp, "tetracycline", tier, r, tp=27, fn=3, tn=28, fp=2)
+            for sp, tier, r, _ in good
+        ]
+        eps = [
+            _make_endpoint(f"{sp}__tetracycline", sp, "tetracycline", tier, id_seed=seed, in_m=False,
+                           unsupported_reason=r)
+            for sp, tier, r, seed in good
+        ]
+        with self.subTest(scorer="trainable", place="middle and last", reason="1 character and dashed"):
+            cov = score_trainable_cohort(
+                xgb, runs, split_scheme="lineage", time_provenance=prov, n_resamples=40
+            )["full_denominator_coverage"]
+            self.assertEqual(cov["unsupported_datasets"], 2)
+            self.assertEqual(cov["unsupported_reasons"], {"synth-registry-reason": 1, "x": 1})
+        with self.subTest(scorer="pretrained", place="middle and last", reason="1 character and dashed"):
+            cov = score_pretrained_cohort(
+                tbp,
+                eps,
+                split_scheme="lineage",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids={g for ep in eps for g in ep.genome_ids},
+            )["full_denominator_coverage"]
+            self.assertEqual(cov["unsupported_datasets"], 2)
+            self.assertEqual(cov["unsupported_reasons"], {"synth-registry-reason": 1, "x": 1})
 
 
 if __name__ == "__main__":
