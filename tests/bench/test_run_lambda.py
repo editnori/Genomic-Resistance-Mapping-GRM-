@@ -2146,6 +2146,7 @@ class LambdaRunnerTests(unittest.TestCase):
                 out_bad_fmt,
                 expected_step="hygiene:u1.result.json",
                 leaked=dot_id,
+                expect_placeholder=False,
             )
 
         # Static guard: zero raise statements inside any except block in scripts/bench/run_lambda.py

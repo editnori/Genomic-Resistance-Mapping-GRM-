@@ -100,6 +100,7 @@ from scripts.bench.score import (
     MIN_VALID_RESAMPLES,
     _interval_from_valid,
     _percentile_95_indices,
+    _full_denominator_coverage,
     _r12,
     _score_projected_endpoint,
     _strip_file_endings,
@@ -1282,6 +1283,29 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             with self.assertRaisesRegex(BenchError, "genome id hit") as stop:
                 check_zero_id_hygiene(in_number_key, known_genome_ids={num_id})
             self.assertNotIn(num_id, _stop_text(stop.exception))
+        # A written file keeps each number as its text writes it. 1 known ID written as a whole number and 1 written
+        # as a fraction sit in 2 parts, and the stop counts both. Both IDs are made at run time. Hits add up inside 1
+        # part too, so 1 string that holds an ID twice also counts 2.
+        whole_id = runtime_dot_id(seed=913).replace(".", "")
+        fraction_id = runtime_dot_id(seed=914)
+        two_hits = r"^zero-ID scan violation: 2 genome id hit\(s\) in result$"
+        slots = {"min_class": whole_id, "bootstrap_resamples": fraction_id}
+        numbers_text = canonical_json_bytes({**doc, **{key: f"synth_slot_{key}" for key in slots}}).decode("utf-8")
+        for key, sid in slots.items():
+            numbers_text = numbers_text.replace(json.dumps(f"synth_slot_{key}"), sid, 1)
+        with self.subTest(place="number and fraction in a written file"), tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "result.json"
+            out.write_text(numbers_text, encoding="utf-8")
+            with self.assertRaisesRegex(BenchError, two_hits) as stop:
+                check_zero_id_hygiene(out, known_genome_ids={whole_id, fraction_id})
+            for sid in slots.values():
+                self.assertNotIn(sid, _stop_text(stop.exception))
+        in_twice = copy.deepcopy(doc)
+        in_twice["genotype_to_drug_rule"] += f" {whole_id} and {whole_id}"
+        with self.subTest(place="1 string that holds an ID twice"):
+            with self.assertRaisesRegex(BenchError, two_hits) as stop:
+                check_zero_id_hygiene(in_twice, known_genome_ids={whole_id})
+            self.assertNotIn(whole_id, _stop_text(stop.exception))
 
         # Each decoded string and each number is read alone, so a known ID that spans JSON punctuation in the raw
         # text is in no part, and a clean result passes as a dict and as a written file.
@@ -1294,19 +1318,25 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             self.assertEqual(check_zero_id_hygiene(out, known_genome_ids={span_id})["genome_id_hits"], 0)
 
         # A written file that repeats a key, at the top or deeper, stops: decoding keeps the last copy alone, so an ID
-        # in an earlier copy would go unread. The stop gives how many repeats and no ID.
+        # in an earlier copy would go unread. The stop counts the extra copies and prints no ID: 1 key in 3 copies has
+        # 2, and so do 2 keys in 1 endpoint that each repeat once.
         quote_id = 'syn"esc"one'
         clean_text = canonical_json_bytes(doc).decode("utf-8")
         first_ep = '"endpoints": [\n    {\n'
-        top_text = clean_text.replace("{\n", '{\n  "genotype_to_drug_rule": ' + json.dumps(quote_id) + ",\n", 1)
+        top_line = '  "genotype_to_drug_rule": ' + json.dumps(quote_id) + ",\n"
+        top_text = clean_text.replace("{\n", "{\n" + top_line, 1)
         deep_line = first_ep + '      "dataset": ' + json.dumps(quote_id) + ",\n"
+        two_keys = deep_line + '      "species_slug": ' + json.dumps(quote_id) + ",\n"
         for where, text, count in (("top", top_text, 1), ("nested", clean_text.replace(first_ep, deep_line, 1), 1),
-                                   ("both", top_text.replace(first_ep, deep_line, 1), 2)):
+                                   ("both", top_text.replace(first_ep, deep_line, 1), 2),
+                                   ("1 key in 3 copies", clean_text.replace("{\n", "{\n" + top_line * 2, 1), 2),
+                                   ("2 keys in 1 endpoint", clean_text.replace(first_ep, two_keys, 1), 2)):
+            copies = "1 extra copy" if count == 1 else f"{count} extra copies"
             with self.subTest(repeated_key=where), tempfile.TemporaryDirectory() as tmp:
                 self.assertEqual(text.count(json.dumps(quote_id)), count)
                 out = Path(tmp) / "result.json"
                 out.write_text(text, encoding="utf-8")
-                with self.assertRaisesRegex(BenchError, rf"^result file repeats {count} key\(s\)$") as stop:
+                with self.assertRaisesRegex(BenchError, rf"^result file repeats keys: {copies}$") as stop:
                     check_zero_id_hygiene(out, known_genome_ids=known_ids | {quote_id})
                 self.assertNotIn(quote_id, _stop_text(stop.exception))
 
@@ -1334,10 +1364,10 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         self.assertNotIn("unexpected_field", str(cm_extra.exception))
 
         # 8. Stops before the final scan print no ID. Each subtest reads the stop's type name, message and traceback.
-        # Known IDs that are not text (a number, None and a list) beside 1 text ID that leaks into the input stop
-        # both checks and both scorers, which give how many are not text.
+        # Known IDs that are not text (a number, None, a list and bytes) beside 1 text ID that leaks into the input stop
+        # both checks and both scorers, which give how many are not text. The empty string beside them is text.
         leaked = synthetic_genome_ids(1, seed=907, prefix="syn_mix")[0]
-        mixed = [leaked, 7, None, [leaked]]
+        mixed = [leaked, 7, None, [leaked], leaked.encode("ascii"), ""]
         leaked_doc = copy.deepcopy(doc)
         leaked_doc["genotype_to_drug_rule"] += " " + leaked
         leaked_ep = dataclasses.replace(ep, dataset=f"synth_{leaked}", in_m=False)
@@ -1359,7 +1389,7 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             )
             for label, call in checks:
                 with self.subTest(known_ids_not_text=label):
-                    with self.assertRaisesRegex(BenchError, r"^3 known genome ID\(s\) are not text$") as stop:
+                    with self.assertRaisesRegex(BenchError, r"^4 known genome ID\(s\) are not text$") as stop:
                         call()
                     self.assertNotIn(leaked, _stop_text(stop.exception))
 
@@ -1399,6 +1429,126 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                     score_trainable_cohort(xgboost, [run], split_scheme="lineage", time_provenance=prov,
                                            known_genome_ids={listed})
                 self.assertNotIn(listed, _stop_text(stop.exception))
+
+        # 6 more stops print `redacted` for a value that holds a listed ID and the type name of a value that is not
+        # text: an invalid call, mixed roles in both scorers, mixed readings, a marked M run with no second fold
+        # list, and the result format. A clean text value still prints. A known ID that runs across the `, `
+        # between 2 printed roles or 2 printed schemes, where neither value holds it alone, also stays out.
+        clean = dataclasses.replace(ep, in_m=False)
+        other = dataclasses.replace(clean, dataset="synth_species_qz__rifampin")
+        own_value = f"synth_{own_id}"
+        role_span, scheme_span = "cv', 'synth", "alpha', 'synth"
+        pretrained_value_stops = (
+            ("invalid call holds an ID", [dataclasses.replace(clean, calls=(own_value, *ep.calls[1:]))], set(),
+             f"{ep.dataset}: invalid projected call redacted"),
+            ("invalid call not text", [dataclasses.replace(clean, calls=(7, *ep.calls[1:]))], set(),
+             f"{ep.dataset}: invalid projected call int"),
+            ("role holds an ID", [clean, dataclasses.replace(other, selection_role=own_value)], set(),
+             "cannot mix selection_roles in one result: ['internal_cv', redacted]"),
+            ("role not text", [clean, dataclasses.replace(other, selection_role=7)], set(),
+             "cannot mix selection_roles in one result: ['internal_cv', int]"),
+            ("clean roles", [clean, dataclasses.replace(other, selection_role="synth-role")], set(),
+             "cannot mix selection_roles in one result: ['internal_cv', 'synth-role']"),
+            ("roles join to an ID", [clean, dataclasses.replace(other, selection_role="synth-role")], {role_span},
+             "cannot mix selection_roles in one result: redacted"),
+            ("reading holds an ID", [clean, dataclasses.replace(other, reading=own_value)], set(),
+             "cannot mix readings in one result: [redacted, 'who_assoc']"),
+            ("reading not text", [clean, dataclasses.replace(other, reading=None)], set(),
+             "cannot mix readings in one result: ['who_assoc', NoneType]"),
+            ("schemes join to an ID", [dataclasses.replace(clean, split_scheme="synth-alpha"),
+                                       dataclasses.replace(other, split_scheme="synth-beta")], {scheme_span},
+             "endpoint split_scheme mismatch: requested 'lineage', got redacted"),
+            ("clean schemes", [dataclasses.replace(clean, split_scheme="synth-alpha"),
+                               dataclasses.replace(other, split_scheme="synth-beta")], set(),
+             "endpoint split_scheme mismatch: requested 'lineage', got 'synth-alpha', 'synth-beta'"),
+        )
+        for label, eps, extra_known, text in pretrained_value_stops:
+            with self.subTest(redacted_value=label, scorer="pretrained"):
+                with self.assertRaises(BenchError) as stop:
+                    score_pretrained_cohort(adapter, eps, split_scheme="lineage", time_provenance=prov,
+                                            known_genome_ids=extra_known)
+                self.assertEqual(str(stop.exception), text)
+                for hidden in (own_id, *extra_known):
+                    self.assertNotIn(hidden, _stop_text(stop.exception))
+        run_a = _make_trainable_run("mycobacterium_tuberculosis", "rifampin", TIER_SUPPORTED_PRIMARY, "-",
+                                    tp=27, fn=3, tn=28, fp=2)
+        marked_m = dict(run_a, dataset=f"synth_{listed}", in_m=True)
+        trainable_value_stops = (
+            ("role holds an ID", [run_a, dict(run_a, dataset="synth_species_qz__rifampin",
+                                              selection_role=f"synth_{listed}")], {listed},
+             "cannot mix selection_roles: ['internal_cv', redacted]"),
+            ("role not text", [run_a, dict(run_a, dataset="synth_species_qz__rifampin", selection_role=7)], {listed},
+             "cannot mix selection_roles: ['internal_cv', int]"),
+            ("roles join to an ID", [run_a, dict(run_a, dataset="synth_species_qz__rifampin",
+                                                 selection_role="synth-role")], {role_span},
+             "cannot mix selection_roles: redacted"),
+            ("marked M run", [marked_m], {listed},
+             "redacted: marked M trainable run missing folds_without_i_records"),
+            ("schemes join to an ID", [dict(run_a, split_scheme="synth-alpha"),
+                                       dict(run_a, dataset="synth_species_qz__rifampin", split_scheme="synth-beta")],
+             {scheme_span}, "trainable run split_scheme mismatch: requested 'lineage', got redacted"),
+        )
+        for label, runs, known, text in trainable_value_stops:
+            with self.subTest(redacted_value=label, scorer="trainable"):
+                with self.assertRaises(BenchError) as stop:
+                    score_trainable_cohort(xgboost, runs, split_scheme="lineage", time_provenance=prov,
+                                           known_genome_ids=known)
+                self.assertEqual(str(stop.exception), text)
+                for hidden in known:
+                    self.assertNotIn(hidden, _stop_text(stop.exception))
+        missing_format = copy.deepcopy(doc)
+        del missing_format["format"]
+        format_stops = (
+            ("format holds an ID", dict(doc, format=f"synth-format-{listed}"), "redacted"),
+            ("format not text", dict(doc, format=7), "int"),
+            ("no format", missing_format, "NoneType"),
+            ("clean format", dict(doc, format="synth-format-v0"), "'synth-format-v0'"),
+        )
+        for label, bad_doc, shown in format_stops:
+            text = f"result format {shown} != 'grm-bench-result-v1'"
+            with self.subTest(redacted_value=label, place="result dict"):
+                with self.assertRaises(BenchError) as stop:
+                    check_zero_id_hygiene(bad_doc, known_genome_ids=known_ids | {listed})
+                self.assertEqual(str(stop.exception), text)
+                self.assertNotIn(listed, _stop_text(stop.exception))
+            with self.subTest(redacted_value=label, place="written file"), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "result.json"
+                out.write_bytes(canonical_json_bytes(bad_doc))
+                with self.assertRaises(BenchError) as stop:
+                    check_zero_id_hygiene(out, known_genome_ids=known_ids | {listed})
+                self.assertEqual(str(stop.exception), text)
+                self.assertNotIn(listed, _stop_text(stop.exception))
+
+        # An empty known ID is text and matches nothing, so beside 1 ID the input lacks, the same 5 calls pass on
+        # clean input. A list of known IDs that can be read only once still reaches the trainable scorer's final scan.
+        with_empty = ["", leaked]
+        with tempfile.TemporaryDirectory() as tmp:
+            clean_out = Path(tmp) / "result.json"
+            clean_out.write_bytes(canonical_json_bytes(doc))
+            clean_checks = (
+                ("text scan", lambda: scan_text_zero_id(doc["genotype_to_drug_rule"], known_genome_ids=with_empty)),
+                ("result dict", lambda: check_zero_id_hygiene(doc, known_genome_ids=with_empty)),
+                ("result file", lambda: check_zero_id_hygiene(clean_out, known_genome_ids=with_empty)),
+            )
+            for label, call in clean_checks:
+                with self.subTest(empty_known_id=label):
+                    self.assertEqual(call()["genome_id_hits"], 0)
+        clean_run = _make_trainable_run("mycobacterium_tuberculosis", "rifampin", TIER_SUPPORTED_PRIMARY, "-",
+                                        tp=27, fn=3, tn=28, fp=2)
+        clean_scorers = (
+            ("pretrained scorer", lambda: score_pretrained_cohort(adapter, [ep], split_scheme="lineage",
+                                                                 time_provenance=prov, known_genome_ids=with_empty)),
+            ("trainable scorer", lambda: score_trainable_cohort(xgboost, [clean_run], split_scheme="lineage",
+                                                                time_provenance=prov, known_genome_ids=with_empty)),
+        )
+        for label, call in clean_scorers:
+            with self.subTest(empty_known_id=label):
+                self.assertEqual(call()["format"], RESULT_FORMAT)
+        with self.subTest(final_scan="caller ID in a list read once", scorer="trainable"):
+            with self.assertRaisesRegex(BenchError, "genome id hit") as stop:
+                score_trainable_cohort(xgboost, [leaked_run], split_scheme="lineage", time_provenance=prov,
+                                       known_genome_ids=iter([leaked]))
+            self.assertNotIn(leaked, _stop_text(stop.exception))
 
         # An endpoint's ID fields hold text in a list or a tuple. Anything else stops the endpoint, which names the
         # field alone.
@@ -5062,6 +5212,39 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         self.assertEqual(doc_sub["split_scheme"], "lineage")
         self.assertEqual(len(doc_sub["endpoints"]), 1)
 
+        # A dict subclass whose scheme reads give "lineage" first and None after is read once, as stored, so the
+        # check never crashes: a stored "random" stops naming it, and a stored "lineage" scores.
+        class _FlipSchemeRun(dict):
+            def __getitem__(self, key):
+                if key != "split_scheme":
+                    return dict.__getitem__(self, key)
+                self.scheme_reads = getattr(self, "scheme_reads", 0) + 1
+                return "lineage" if self.scheme_reads == 1 else None
+
+        with self.subTest(flip_scheme_run="stored random"):
+            with self.assertRaises(BenchError) as cm_flip:
+                score_trainable_cohort(
+                    xgb,
+                    [_FlipSchemeRun(r_match, split_scheme="random")],
+                    split_scheme="lineage",
+                    time_provenance=prov,
+                    n_resamples=40,
+                    known_genome_ids=known_ids,
+                )
+            self.assertEqual(
+                str(cm_flip.exception), "trainable run split_scheme mismatch: requested 'lineage', got 'random'"
+            )
+        with self.subTest(flip_scheme_run="stored lineage"):
+            doc_flip = score_trainable_cohort(
+                xgb,
+                [_FlipSchemeRun(r_match)],
+                split_scheme="lineage",
+                time_provenance=prov,
+                n_resamples=40,
+                known_genome_ids=known_ids,
+            )
+            self.assertEqual(canonical_json_bytes(doc_flip), canonical_json_bytes(doc_sub))
+
         # A trainable run that is a list stops with BenchError (kills N13).
         for list_case_name, bad_list_runs in (
             ("empty_list_single", [[]]),
@@ -5941,7 +6124,9 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         """Both cohort scorers count each support tier from their endpoint rows,
         keep each unsupported reason, and take the primary call rate from primary
         rows alone: 1 trainable run outside the support registry with 50 binary
-        calls, a trainable cohort of all 4 tiers, and a pretrained cohort of all 4."""
+        calls, a trainable cohort of all 4 tiers, and a pretrained cohort of all 4.
+        The count itself takes every unsupported reason the registry holds, and
+        stops with the field name on a row that lacks one it reads."""
         prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
         xgb = load_adapter("xgboost")
         with tempfile.TemporaryDirectory() as tmp:
@@ -6082,6 +6267,42 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                     "supported_primary_call_rate": _r12(58 / 60),
                 },
             )
+
+        # Every unsupported reason the registry holds, and the reason for a pair outside it, scores and counts once
+        # per row. A row with no tier or no reason, or a row the reason check stops on with no dataset, stops with
+        # the field name; a primary row with no dataset still counts, as before.
+        zero_counts = dict.fromkeys(
+            ("total_n", "called_n", "no_call_r", "no_call_s", "i_r", "i_s", "failure_r", "failure_s",
+             "unsupported_r", "unsupported_s"),
+            0,
+        )
+
+        def coverage_row(i: int, tier: str, reason: object) -> dict[str, object]:
+            return {"dataset": f"synth_species_r{i}__tetracycline", "support_tier": tier, "unsupported_reason": reason,
+                    "eligible_common_support": False, "counts": dict(zero_counts)}
+
+        held = [tbp.support_for("synth_species_rz", "tetracycline").unsupported_reason]
+        for spec in load_all_adapters(include_no_executor=True).values():
+            held += [e.unsupported_reason for e in spec.species_support.values() if e.support_tier == TIER_UNSUPPORTED]
+        held_counts: dict[str, int] = {}
+        for reason in held:
+            held_counts[reason] = held_counts.get(reason, 0) + 1
+        with self.subTest(rows="every registry reason"):
+            self.assertGreater(len(held_counts), 1)
+            cov = _full_denominator_coverage([coverage_row(i, TIER_UNSUPPORTED, r) for i, r in enumerate(held)])
+            self.assertEqual(cov["unsupported_datasets"], len(held))
+            self.assertEqual(cov["unsupported_reasons"], held_counts)
+        for field in ("support_tier", "unsupported_reason", "dataset"):
+            no_field = coverage_row(1, TIER_UNSUPPORTED, "-")
+            del no_field[field]
+            with self.subTest(rows=f"no {field}"):
+                with self.assertRaises(BenchError) as stop:
+                    _full_denominator_coverage([coverage_row(0, TIER_SUPPORTED_PRIMARY, "-"), no_field])
+                self.assertEqual(str(stop.exception), f"an endpoint row has no {field}")
+        with self.subTest(rows="primary row with no dataset"):
+            primary_only = coverage_row(0, TIER_SUPPORTED_PRIMARY, "-")
+            del primary_only["dataset"]
+            self.assertEqual(_full_denominator_coverage([primary_only])["supported_primary_datasets"], 1)
 
     def test_trainable_unsupported_endpoint_reads_its_support_reason(self):
         """An unsupported trainable run reads `unsupported:<its reason>` in both readings,
@@ -6297,11 +6518,15 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
         unsupported run with text. The reason "-" also sits first, last and alone; on the first and
         last runs at once, where the stop names the first; in the middle after a primary run
         holding None, which the stop does not check; in the middle on a run whose tier equals the
-        unsupported tier but is a new string, as a file read gives it; and on the 4th of 7 runs.
-        Both scorers sort runs by dataset, so the runs keep their letter order from qa. Last, 8
-        unsupported runs after a primary run do not stop. Their reasons are "x", a dash inside
-        longer text, a space inside, a leading dash, a trailing dash, a capital, a digit and a
-        non-ASCII letter. Both scorers score them and count each reason once, as written."""
+        unsupported tier but is a new string, as a file read gives it; on the 4th of 7 runs; and on
+        the 5th of 9 runs, with 4 good runs on each side. A blank reason, a padded dash, a tab and a
+        line break, and a dash between line breaks stop too, as the registry refuses each once the
+        white space at its ends is dropped. Both scorers sort runs by dataset, so the runs keep their
+        letter order from qa. Last, 8 unsupported runs after a primary run do not stop. Their
+        reasons are "x", a dash inside longer text, a space inside, a leading dash, a trailing dash,
+        a capital, a digit and a non-ASCII letter. Nor do 4 more: a text subclass, a reason with
+        spaces at its ends, "y" and "xy". Both scorers score them and count each reason once, as
+        written."""
         prov = {"label": TIME_PROVENANCE_RETRO_SAME_DB}
         xgb, tbp = load_adapter("xgboost"), load_adapter("tbprofiler")
         bad = object()
@@ -6371,7 +6596,28 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                     ("synth_species_qg", TIER_UNSUPPORTED, "synth_registry_reason", 4227),
                 ),
             ),
+            "5th of 9": (
+                "synth_species_qe__tetracycline: the unsupported reason is missing or not text",
+                (
+                    ("synth_species_qa", TIER_UNSUPPORTED, "y", 4221),
+                    ("synth_species_qb", TIER_SUPPORTED_PRIMARY, "-", 4222),
+                    ("synth_species_qc", TIER_UNSUPPORTED, "z", 4223),
+                    ("synth_species_qd", TIER_UNSUPPORTED, "synth_registry_reason", 4224),
+                    ("synth_species_qe", TIER_UNSUPPORTED, bad, 4225),
+                    ("synth_species_qf", TIER_UNSUPPORTED, "synth_registry_reason", 4226),
+                    ("synth_species_qg", TIER_SUPPORTED_PRIMARY, "-", 4227),
+                    ("synth_species_qh", TIER_UNSUPPORTED, "synth_registry_reason", 4228),
+                    ("synth_species_qi", TIER_UNSUPPORTED, "synth_registry_reason", 4229),
+                ),
+            ),
         }
+        # Each long place keeps its size and its bad run's place, so a check of only the first or last 3 or 4 rows
+        # misses the bad run in at least 1 of them. The 9-run place's first 2 unsupported runs hold 1-character
+        # reasons, so a check that refuses those stops on the wrong run.
+        for place, size, bad_index in (("4th of 7", 7, 3), ("5th of 9", 9, 4)):
+            layout = places[place][1]
+            self.assertEqual(len(layout), size)
+            self.assertEqual([i for i, row in enumerate(layout) if row[2] is bad], [bad_index])
         cases = (
             ("middle", "list", ["synth_registry_reason"]),
             ("middle", "none", None),
@@ -6395,6 +6641,12 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             ("middle, primary none", "dash", "-"),
             ("middle, tier read as text", "dash", "-"),
             ("4th of 7", "dash", "-"),
+            ("middle", "blank", " "),
+            ("middle", "padded dash", " - "),
+            ("middle", "tab and line break", "\t\n"),
+            ("middle", "dash between line breaks", "\n-\n"),
+            ("5th of 9", "dash", "-"),
+            ("5th of 9", "blank", " "),
         )
         for place, name, reason in cases:
             stop_text, layout = places[place]
@@ -6456,32 +6708,51 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
             "synth7": 1,
             "synth\u00e9": 1,
         }
-        runs = [
-            _make_trainable_run(sp, "tetracycline", tier, r, tp=27, fn=3, tn=28, fp=2)
-            for sp, tier, r, _ in good
-        ]
-        eps = [
-            _make_endpoint(f"{sp}__tetracycline", sp, "tetracycline", tier, id_seed=seed, in_m=False,
-                           unsupported_reason=r)
-            for sp, tier, r, seed in good
-        ]
-        with self.subTest(scorer="trainable", place="middle and last", reason="8 good reasons"):
-            cov = score_trainable_cohort(
-                xgb, runs, split_scheme="lineage", time_provenance=prov, n_resamples=40
-            )["full_denominator_coverage"]
-            self.assertEqual(cov["unsupported_datasets"], 8)
-            self.assertEqual(cov["unsupported_reasons"], counts)
-        with self.subTest(scorer="pretrained", place="middle and last", reason="8 good reasons"):
-            cov = score_pretrained_cohort(
-                tbp,
-                eps,
-                split_scheme="lineage",
-                time_provenance=prov,
-                n_resamples=40,
-                known_genome_ids={g for ep in eps for g in ep.genome_ids},
-            )["full_denominator_coverage"]
-            self.assertEqual(cov["unsupported_datasets"], 8)
-            self.assertEqual(cov["unsupported_reasons"], counts)
+        self.assertIn(1, {len(r) for _, tier, r, _ in good if tier == TIER_UNSUPPORTED})
+
+        # The registry keeps a reason once white space at its ends is dropped, so these 4 also score, each counted
+        # as written: a text subclass, a reason with spaces at its ends, a second 1-character reason, and a
+        # 2-letter one.
+        class _ReasonText(str):
+            pass
+
+        more_good = (
+            ("synth_species_qa", TIER_SUPPORTED_PRIMARY, "-", 4221),
+            ("synth_species_qb", TIER_UNSUPPORTED, _ReasonText("synth-subclass-reason"), 4222),
+            ("synth_species_qc", TIER_UNSUPPORTED, " synth padded ", 4223),
+            ("synth_species_qd", TIER_UNSUPPORTED, "y", 4224),
+            ("synth_species_qe", TIER_UNSUPPORTED, "xy", 4225),
+        )
+        more_counts = {"synth-subclass-reason": 1, " synth padded ": 1, "y": 1, "xy": 1}
+        for label, layout, want, n_unsupported in (
+            ("8 good reasons", good, counts, 8), ("4 more good reasons", more_good, more_counts, 4)
+        ):
+            runs = [
+                _make_trainable_run(sp, "tetracycline", tier, r, tp=27, fn=3, tn=28, fp=2)
+                for sp, tier, r, _ in layout
+            ]
+            eps = [
+                _make_endpoint(f"{sp}__tetracycline", sp, "tetracycline", tier, id_seed=seed, in_m=False,
+                               unsupported_reason=r)
+                for sp, tier, r, seed in layout
+            ]
+            with self.subTest(scorer="trainable", place="middle and last", reason=label):
+                cov = score_trainable_cohort(
+                    xgb, runs, split_scheme="lineage", time_provenance=prov, n_resamples=40
+                )["full_denominator_coverage"]
+                self.assertEqual(cov["unsupported_datasets"], n_unsupported)
+                self.assertEqual(cov["unsupported_reasons"], want)
+            with self.subTest(scorer="pretrained", place="middle and last", reason=label):
+                cov = score_pretrained_cohort(
+                    tbp,
+                    eps,
+                    split_scheme="lineage",
+                    time_provenance=prov,
+                    n_resamples=40,
+                    known_genome_ids={g for ep in eps for g in ep.genome_ids},
+                )["full_denominator_coverage"]
+                self.assertEqual(cov["unsupported_datasets"], n_unsupported)
+                self.assertEqual(cov["unsupported_reasons"], want)
 
 
 if __name__ == "__main__":
