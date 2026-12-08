@@ -122,12 +122,23 @@ def _respellings(text: str) -> set[str]:
     return spellings
 
 
-def _known_id_spellings(known_genome_ids: set[str]) -> set[str]:
+# The last set of plain `str` known IDs that `_known_id_spellings` spelled, and its spellings.
+_last_spellings: tuple[frozenset[str], frozenset[str]] | None = None
+
+
+def _known_id_spellings(known_genome_ids: set[str]) -> frozenset[str]:
     """Each known genome ID, and for an ID that holds a character `_respellings` escapes, its spellings 2 levels deep.
 
     Level 1 is the ID's `_respellings`. Level 2 is the `_respellings` of each level 1 spelling: a `repr` of a `repr`,
-    JSON inside JSON, and their mixes. Every other ID is spelled the same at both levels, so it gets none.
+    JSON inside JSON, and their mixes. Every other ID is spelled the same at both levels, so it gets none. A run reads
+    every text against 1 set, so the spellings of the last set of plain `str` IDs are kept, and given again only for a
+    set that holds exactly the same IDs.
     """
+    global _last_spellings
+    plain = all(type(gid) is str for gid in known_genome_ids)
+    last = _last_spellings
+    if plain and last is not None and known_genome_ids == last[0]:
+        return last[1]
     spellings: set[str] = set()
     for gid in known_genome_ids:
         if isinstance(gid, str) and gid:
@@ -137,7 +148,10 @@ def _known_id_spellings(known_genome_ids: set[str]) -> set[str]:
                 spellings |= first
                 for spelled in first:
                     spellings |= _respellings(spelled)
-    return spellings
+    built = frozenset(spellings)
+    if plain:
+        _last_spellings = (frozenset(known_genome_ids), built)
+    return built
 
 
 def scrub_genome_ids(text: str, known_genome_ids: set[str] | None = None) -> str:
@@ -171,7 +185,8 @@ def _decoded_json_parts(text: str) -> tuple[list[str], int] | None:
     backslash, a control character or a non-ASCII character, and a number holds an ID of digits with no quotes around
     it, so the hygiene scan reads known IDs in the parts alone, and reads the raw text only for banned patterns.
     `json.loads` keeps only a repeated key's last value, so the count covers every object at any depth and the hygiene
-    scan stops on it.
+    scan stops on it. The scorer's `_read_json_parts` converts each number, so a number too long to convert stops it,
+    and this reader stays its own.
     """
     numbers: list[str] = []
     repeated_keys = 0
@@ -361,9 +376,14 @@ def hash_path_deterministic(path: Path | str, role: str = "path to hash") -> str
     except OSError as exc:
         os_exc = exc
     if os_exc is not None:
-        reason = _safe_os_strerror(os_exc) or "os error"
-        raise BenchError(f"refused: {role} cannot be read ({_safe_type_name(os_exc, None)}: {reason})")
+        raise BenchError(_unreadable_stop(role, os_exc))
     return digest
+
+
+def _unreadable_stop(role: str, exc: OSError) -> str:
+    """The stop for an OS error on reading `role`: the error's type and plain reason, and no part of the path."""
+    reason = _safe_os_strerror(exc) or "os error"
+    return f"refused: {role} cannot be read ({_safe_type_name(exc, None)}: {reason})"
 
 
 def _hash_path_walk(p: Path, role: str) -> str:
@@ -382,11 +402,13 @@ def _hash_path_walk(p: Path, role: str) -> str:
                 target = child
                 if entry.is_symlink() and not child.is_file():
                     real_text = _real_link_path(str(child))
-                    require(real_text is not None, "refused: a link chain is too long")
+                    require(real_text is not None, f"refused: {role} holds a link chain that is too long")
                     target = Path(real_text)
                 if target.is_dir():
                     real = str(target) if entry.is_symlink() else os.path.realpath(child)
-                    require(real not in branch, "refused: a directory link loops back into its own tree")
+                    require(
+                        real not in branch, f"refused: {role} holds a directory link that loops back into its own tree"
+                    )
                     pending.append((target, parts + (entry.name,), branch + (real,)))
                 elif target.is_file():
                     files[parts + (entry.name,)] = target
@@ -553,7 +575,14 @@ def build_run_manifest(
         mode=adapter.mode,
         is_bvbrc_insertion_time_split=bool(time_provenance.get("is_bvbrc_insertion_time_split", False)),
     )
-    env_lock_sha = sha256_file(Path(env_lock_path)) if env_lock_path is not None else None
+    env_lock_sha: str | None = None
+    lock_exc: OSError | None = None
+    try:
+        env_lock_sha = sha256_file(Path(env_lock_path)) if env_lock_path is not None else None
+    except OSError as exc:
+        lock_exc = exc
+    if lock_exc is not None:
+        raise BenchError(_unreadable_stop("env lock", lock_exc))
     # The scorers' own rule, so a run never writes a split scheme its scorer refuses.
     require(
         isinstance(split_scheme, str) and bool(split_scheme.strip()) and split_scheme == split_scheme.strip(),
