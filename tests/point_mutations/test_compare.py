@@ -1294,8 +1294,8 @@ class CompareEndToEndTests(unittest.TestCase):
         self.assertFalse(out_path.exists())
 
     def test_cli_and_export_say_matrix_bin_that_is_there_but_will_not_open_cannot_be_read(self):
-        """A matrix.bin link to itself, through a regular file or to a 300-letter name, or a node open refuses, is refused as cannot read, with the error's type."""
-        # The kernel refuses each open for any user, user 0 included, so no hook stands in for the error.
+        """A matrix.bin link to itself, through a regular file or to a 300-letter name, a node open refuses, or a file another process holds a write lease on, is refused as cannot read, with the error's type."""
+        # The kernel refuses each open in this test for any user, user 0 included, so no hook stands in for the error.
         cases = (
             ("link_loop", "matrix.bin", "OSError"),
             ("link_through_file", "dataset.json/matrix.bin", "NotADirectoryError"),
@@ -1319,6 +1319,42 @@ class CompareEndToEndTests(unittest.TestCase):
                         td_path / f"report_{case_name}.json",
                         f"cannot read matrix.bin in {fx['export_dir']}: {error_type}",
                     )
+            with self.subTest(case="write_lease"):
+                fx = build_synthetic_dataset(td_path / "write_lease")
+                mpath = fx["export_dir"] / "matrix.bin"
+                # A child holds a write lease on matrix.bin through both opens, so each O_NONBLOCK open fails at once
+                # with EAGAIN, errno 11. The kernel signals the child at each open, and the child ignores the signal.
+                holder_code = (
+                    "import fcntl, os, signal, sys\n"
+                    "signal.signal(signal.SIGIO, signal.SIG_IGN)\n"
+                    "f = open(sys.argv[1], 'r+b')\n"
+                    "fcntl.fcntl(f.fileno(), fcntl.F_SETLEASE, fcntl.F_WRLCK)\n"
+                    "os.write(1, b'held')\n"
+                    "os.read(0, 1)\n"
+                )
+                ready_r, ready_w = os.pipe()
+                release_r, release_w = os.pipe()
+                holder = subprocess.Popen(
+                    [sys.executable, "-I", "-c", holder_code, str(mpath)], stdin=release_r, stdout=ready_w
+                )
+                os.close(ready_w)
+                try:
+                    self.assertEqual(os.read(ready_r, 4), b"held")
+                    self._assert_matrix_bin_refused(
+                        fx["export_dir"],
+                        td_path / "report_write_lease.json",
+                        f"cannot read matrix.bin in {fx['export_dir']}: BlockingIOError",
+                    )
+                finally:
+                    # 1 byte tells the child to let go. The test still holds the read end, so the write cannot fail.
+                    os.write(release_w, b"x")
+                    for fd in (ready_r, release_r, release_w):
+                        os.close(fd)
+                    try:
+                        self.assertEqual(holder.wait(timeout=15), 0)
+                    finally:
+                        holder.kill()
+                        holder.wait()
 
     def test_cli_and_export_say_absent_matrix_bin_or_link_to_nothing_is_missing(self):
         """A matrix.bin that is not there, or a link to a file that is not there, is refused as missing."""
