@@ -275,7 +275,7 @@ The cap then keeps at most 2,000 genomes a species (`src/main.rs:39-40`). It pic
 
 The genomes analyzed are those of each species' genome matrix, 23,757 genomes in all (`src/report.rs:783-787`, `src/report.rs:995`). The highest count of any species is 2,000, and 8 of the 23 species sit at it.
 
-The rule of 25 and 25 runs again on the genomes kept (`src/analysis.rs:1884-1899`, `src/analysis.rs:958-962`). 274 of the 277 datasets have a report, and the other 3 have one class under 25 genomes (`README.md:54`).
+The rule of 25 and 25 runs again on the genomes kept (`src/analysis.rs:1884-1899`, `src/analysis.rs:958-962`). 274 of the 277 datasets have a report, and the other 3 have one class under 25 genomes (`README.md:55`).
 
 The species rows also count 113,547 genomes with a label of any kind on any drug, intermediate calls and labels worked out from a MIC included (`src/report.rs:984-995`). That count is no step of the path.
 
