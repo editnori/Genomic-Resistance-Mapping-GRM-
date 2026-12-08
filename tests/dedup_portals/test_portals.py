@@ -1606,8 +1606,8 @@ class PortalNormalizersTest(unittest.TestCase):
         # A 20-record 4-column CSV (with LF or lone CR line breaks) where a stray quote
         # pair over a row 1 field short joins 2 records into 1 row holding n - 2 = 2 commas
         # and a line break reads as 19 rows with exit 0 and rows_multiline == 1 in per-file
-        # and summary accounting. A clean file reports rows_multiline == 0, a 2-file run
-        # totals both files, and JSONL counts CR/LF only in top-level string values.
+        # and summary accounting. A clean file reports rows_multiline == 0, and a 2-file run
+        # totals both files.
         g = _SynGen(120)
         ids_20 = [g.acc("SAMEA") for _ in range(20)]
         ids_5 = [g.acc("SAMEA") for _ in range(5)]
@@ -1762,6 +1762,16 @@ class PortalNormalizersTest(unittest.TestCase):
             )
             self.assertEqual(len(out_two.read_text(encoding="utf-8").splitlines()), 24)
 
+    def test_jsonl_rows_multiline_counts_top_level_string_values_not_nested_list_or_dict_values(self):
+        # All inputs, genome ids, and accessions in this test are synthetic/made-up.
+        # JSONL counts a row as multiline when CR/LF sits in a top-level string value,
+        # and not when CR/LF sits only inside a nested list or dict value.
+        g = _SynGen(120)
+        # Seed 120's first 25 ids belong to the CSV test above; the 3 JSONL ids follow them.
+        for _ in range(25):
+            g.num12()
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = pathlib.Path(tmp)
             # JSONL row with CR/LF inside a top-level string counts rows_multiline == 1,
             # while CR/LF nested inside a JSONL list or dict value counts rows_multiline == 0.
             j_top, j_list, j_dict = g.acc("SAMEA"), g.acc("SAMEA"), g.acc("SAMEA")
