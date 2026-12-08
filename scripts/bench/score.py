@@ -1669,11 +1669,22 @@ def find_known_id_spans(text: str, known_ids: set[str]) -> list[tuple[int, int]]
     punctuation-bearing tokens) across standalone, trailing-dot, file-extension,
     numeric-ending, dot-bounded, hyphenated, and underscored contexts.
     """
+    return _known_id_spans(text, *_prepare_known_ids(known_ids))
+
+
+def _prepare_known_ids(known_ids: set[str]) -> tuple[set[str], int, re.Pattern[str] | None]:
+    """The known IDs, their most segments and their extra pattern, built once so that many texts can share them."""
     ids = {gid for gid in known_ids if isinstance(gid, str) and gid}
+    max_parts = max((len(ID_SEGMENT_RE.findall(gid)) or 1 for gid in ids), default=1)
+    return ids, max_parts, _compile_extra_id_pattern(ids)
+
+
+def _known_id_spans(
+    text: str, ids: set[str], max_parts: int, extra_pattern: re.Pattern[str] | None
+) -> list[tuple[int, int]]:
+    """`find_known_id_spans` for one text, with the known IDs prepared by `_prepare_known_ids`."""
     if not ids:
         return []
-    max_parts = max((len(ID_SEGMENT_RE.findall(gid)) or 1 for gid in ids), default=1)
-    extra_pattern = _compile_extra_id_pattern(ids)
     matched: set[tuple[int, int]] = set()
 
     for m in LITERAL_ID_TOKEN.finditer(text):
@@ -1737,12 +1748,12 @@ def scan_text_zero_id(
     known_genome_ids: set[str] | None = None,
     species_json_paths: list[Path | str] | None = None,
     label: str = "file",
-    decoded_text: str | None = None,
+    decoded_strings: list[str] | None = None,
 ) -> dict[str, int]:
     """Scan arbitrary text written by a unit for banned patterns and every known genome ID.
 
-    `decoded_text`, when given, holds a JSON document's decoded keys and string values, and is scanned for known
-    genome IDs too.
+    `decoded_strings`, when given, holds a JSON document's decoded keys and string values. Each is scanned alone
+    for known genome IDs too, so no match runs across 2 neighbouring strings.
     """
     for pat_label, pat in BANNED_PATTERNS:
         hits = len(pat.findall(raw_text))
@@ -1757,13 +1768,19 @@ def scan_text_zero_id(
     if ids:
         # Match known ID tokens across all tested shapes and delimited contexts (plus scan.py dot-token rule).
         # JSON escaping respells an ID that holds a quote, a backslash, a control character or a non-ASCII
-        # character, so the decoded strings are scanned as well as the raw text.
-        for text in (raw_text,) if decoded_text is None else (raw_text, decoded_text):
-            text_hits = max(
-                count_known_id_hits(text, ids),
+        # character, so the decoded strings are scanned as well as the raw text, each string alone. The known IDs
+        # are prepared once for the raw text and every string.
+        prepared = _prepare_known_ids(ids)
+
+        def text_hits(text: str) -> int:
+            return max(
+                len(_known_id_spans(text, *prepared)),
                 sum(1 for m in scan.TOKEN.finditer(text) if m.group(0) in ids),
             )
-            genome_hits = max(genome_hits, text_hits)
+
+        genome_hits = text_hits(raw_text)
+        if decoded_strings is not None:
+            genome_hits = max(genome_hits, sum(text_hits(s) for s in decoded_strings))
         require(genome_hits == 0, f"zero-ID scan violation: {genome_hits} genome id hit(s) in {label}")
 
     return {"genome_id_hits": genome_hits, "banned_pattern_hits": 0}
@@ -1811,8 +1828,8 @@ def check_zero_id_hygiene(
     plain alphanumeric, and punctuation-bearing tokens) and tested delimited
     contexts, any banned sequence/accession shape, any unlisted top-level key,
     or any forbidden nested key. Known IDs are matched in the raw JSON text and
-    in the decoded keys and string values, so an ID that JSON escaping respells
-    still stops. Never prints matched genome IDs.
+    in each decoded key and string value alone, so an ID that JSON escaping
+    respells still stops. Never prints matched genome IDs.
     """
     if isinstance(doc_or_path, (Path, str)):
         p = Path(doc_or_path)
@@ -1837,7 +1854,7 @@ def check_zero_id_hygiene(
         known_genome_ids=known_genome_ids,
         species_json_paths=species_json_paths,
         label="result",
-        decoded_text="\n".join(_json_strings(doc)),
+        decoded_strings=_json_strings(doc),
     )
     return {
         "genome_id_hits": counts["genome_id_hits"],

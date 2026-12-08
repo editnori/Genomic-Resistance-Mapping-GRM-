@@ -1193,16 +1193,26 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                 self.assertNotIn(dash_ids[8], str(stop.exception))
 
         # 6. JSON escaping respells an ID that holds a quote, a backslash, a control character or a non-ASCII
-        # character. Each such ID still stops the scan in a string value, in a key, in a written file, and in the
-        # scorer's own final scan of an external cohort that lists it, and no stop prints it.
+        # character. Each such ID still stops the scan in a string value, in a key, in a tuple, in a written file,
+        # and in the scorer's own final scan of an external cohort that lists it, and no stop prints it.
         esc_fill = synthetic_genome_ids(11, seed=906, prefix="syn_esc")
+
+        def esc_cohort(dataset, first):
+            ext = {"format": EXTERNAL_COHORT_FORMAT, "cohort_name": "synth-esc", "dataset": dataset,
+                   "species_slug": "mycobacterium_tuberculosis", "antibiotic": "rifampin",
+                   "selection_role": SELECTION_ROLE_EVAL_ONLY, "deduplicated": True, "samples": [first, *esc_fill],
+                   "resistant": [i % 2 == 0 for i in range(12)], "lineage": [i % 4 for i in range(12)]}
+            return project_onto_external_cohort(adapter, [], ext, in_m=False)
+
         for kind, sid in (("quote", 'syn"esc"one'), ("backslash", "syn\\esc\\two"), ("tab", "syn\tesc\tthree"),
                           ("non-ASCII", "syn-esc-f\u00f6ur")):
             in_value = copy.deepcopy(doc)
             in_value["genotype_to_drug_rule"] += " " + sid
             in_key = copy.deepcopy(doc)
             in_key["adapter_hashes"][sid] = "0" * 64
-            for place, leaked in (("string value", in_value), ("key", in_key)):
+            in_tuple = copy.deepcopy(doc)
+            in_tuple["genotype_to_drug_rule"] = ("synthetic rule", sid)
+            for place, leaked in (("string value", in_value), ("key", in_key), ("tuple", in_tuple)):
                 with self.subTest(escaped_id=kind, place=place):
                     with self.assertRaisesRegex(BenchError, "genome id hit") as stop:
                         check_zero_id_hygiene(leaked, known_genome_ids={sid})
@@ -1214,15 +1224,30 @@ class TierSeparationBootstrapAndProvenanceTests(unittest.TestCase):
                     check_zero_id_hygiene(out, known_genome_ids={sid})
                 self.assertNotIn(sid, str(stop.exception))
             with self.subTest(escaped_id=kind, place="final scan"):
-                ext = {"format": EXTERNAL_COHORT_FORMAT, "cohort_name": "synth-esc", "dataset": f"synth {sid}",
-                       "species_slug": "mycobacterium_tuberculosis", "antibiotic": "rifampin",
-                       "selection_role": SELECTION_ROLE_EVAL_ONLY, "deduplicated": True, "samples": [sid, *esc_fill],
-                       "resistant": [i % 2 == 0 for i in range(12)], "lineage": [i % 4 for i in range(12)]}
-                ext_ep = project_onto_external_cohort(adapter, [], ext, in_m=False)
                 with self.assertRaisesRegex(BenchError, "genome id hit") as stop:
-                    score_pretrained_cohort(adapter, [ext_ep], split_scheme="external:synth-esc",
+                    score_pretrained_cohort(adapter, [esc_cohort(f"synth {sid}", sid)],
+                                            split_scheme="external:synth-esc",
                                             time_provenance={"label": TIME_PROVENANCE_EXTERNAL_RETRO})
                 self.assertNotIn(sid, str(stop.exception))
+
+        # The raw text is still read beside the decoded strings, since a number value is in no decoded string.
+        in_number = copy.deepcopy(doc)
+        in_number["min_class"] = 987654321
+        with self.subTest(place="number value"):
+            with self.assertRaisesRegex(BenchError, "genome id hit") as stop:
+                check_zero_id_hygiene(in_number, known_genome_ids={"987654321"})
+            self.assertNotIn("987654321", str(stop.exception))
+
+        # A known ID made of a key and its value, joined by a newline or a space, is in no single string, so a clean
+        # result still passes the check, and an external cohort that lists that ID still scores.
+        for join, joined in (("newline", f"format\n{RESULT_FORMAT}"), ("space", f"format {RESULT_FORMAT}")):
+            with self.subTest(neighbour_join=join, place="check"):
+                self.assertEqual(check_zero_id_hygiene(doc, known_genome_ids={joined})["genome_id_hits"], 0)
+            with self.subTest(neighbour_join=join, place="final scan"):
+                scored = score_pretrained_cohort(adapter, [esc_cohort("synth neighbour", joined)],
+                                                 split_scheme="external:synth-esc",
+                                                 time_provenance={"label": TIME_PROVENANCE_EXTERNAL_RETRO})
+                self.assertEqual(scored["format"], RESULT_FORMAT)
 
         # 7. Unlisted top-level key (reports count only, zero key names echoed)
         extra_top = copy.deepcopy(doc)
