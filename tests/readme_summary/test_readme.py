@@ -495,8 +495,9 @@ def build_answers(f):
         f"{n(ov['miss_all5'])} of {n(ov['resistant'])} resistant genomes on {ov['datasets']} datasets, where chance "
         f"gives {round(float(ov['expected_all5']))} | No swap among the {len(f['learners'])} learners recovers these genomes "
         f"| [learner-overlap-result.md](docs/learner-overlap-result.md) |",
-        f"| Is there signal beyond lineage and study? | Inside {n(mt['groups'])} matched groups the learners' mean ranks "
-        f"the resistant genome first in {int(mt['estimate_ppm']) / 10000:.1f}% of {n(mt['pairs'])} pairs "
+        f"| Is there signal beyond lineage and study? | Weighting species, datasets and groups equally, the learners' "
+        f"mean ranks the resistant genome first {int(mt['estimate_ppm']) / 10000:.1f}% of the time in "
+        f"{n(mt['groups'])} matched groups ({n(mt['pairs'])} pairs), ties counting half "
         f"| Signal remains inside matched groups | [matched-accuracy.md](docs/matched-accuracy.md) |",
         f"| Do learners find resistance from acquired genes and from point mutations alike? | On {f['m1_datasets']} "
         f"datasets in {f['m1_species']} species, no difference shown | Neither kind is shown to be missed more "
