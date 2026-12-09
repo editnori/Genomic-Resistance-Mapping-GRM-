@@ -424,7 +424,7 @@ def build_answers(f):
         f"| Do learners find resistance from acquired genes and from point mutations alike? | On {f['m1_datasets']} "
         f"datasets in {f['m1_species']} species, no difference shown; {f['m2_pass']} of {f['m2_cells']} species and "
         f"drug class cells pass the vote over collection years, and {f['m2_moves']} of them move "
-        f"| No mechanism is shown to be missed | [mechanism-split-result.md](docs/mechanism-split-result.md) |",
+        f"| Neither kind is shown to be missed more | [mechanism-split-result.md](docs/mechanism-split-result.md) |",
         f"| Do learners find the resistance the known-gene rule cannot call? | Their mean finds {n(yc['resistant_called_mean5'])} "
         f"of {n(yc['resistant'])} resistant genomes the rule calls and {n(yn['resistant_called_mean5'])} of "
         f"{n(yn['resistant'])} it does not | Learning finds much of what the rule cannot call "
@@ -442,7 +442,7 @@ def build_answers(f):
         f"holds a large share of the disagreements; the caveat rule returns a caveat for {f['clinda_caveat']} of "
         f"{f['clinda_n']} | Labels cap the score; read those figures with their caveat "
         f"| [clindamycin-labels.md](docs/clindamycin-labels.md) |",
-        "| Does the MIC model hold on new lineages? | Not shown: the release rule's condition holds, and the maintainer "
+        "| Does the MIC model hold on new lineages? | The release rule's condition holds, and the maintainer "
         "rules what the site says | MIC stays open | [mic-comparison.md](docs/mic-comparison.md) |",
         f"| How much does the tree learners' tie rule move the figures? | On {tie['datasets.run']} datasets, a metric "
         f"changes for CART on {tie['cart.either.metrics_changed']}, RF on {tie['rf.either.metrics_changed']} and GBT on "
