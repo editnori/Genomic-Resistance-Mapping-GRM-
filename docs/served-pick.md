@@ -27,11 +27,11 @@ Outer fold f of the lineage split trains on its genomes T_f. The inner pick:
 - **No pick.** Each inner fold must hold both classes in its training and test genomes, and each inner fit's own tuning folds and holdouts must hold both classes; each inner training part must give a candidate. If a check fails, fold f has no pick and records why. A learner whose inner fit ends in an error is left out of fold f's pick; with none left, the fold has no pick. A fold with no pick serves the default's learner and is counted as such (question 4, ruled as taken).
 - **Ties.** The learners tied at the best figure are listed. The pick is the later in pipeline order, as `best_learner` breaks a tie, or the earlier with `--exp-pick-tie earlier`.
 
-`--exp-pick-inner 0` fits no inner fold: the run writes the default's pick and the outer calls only, which is what the twin needs. `--exp-pick` is refused beside `--learner-seed`, the `--exp-tie-*` options, `--exp-null-refit`, `--exp-mic` and `--exp-cohort`.
+`--exp-pick-inner 0` fits no inner fold: the run writes the default's pick and the outer calls only, which is what the twin needs. Above 0, `--exp-inputs` takes the arm `program` alone, and that run writes its result under a name of its own (The result file); every other arm is refused by name (`docs/input-arms.md`). `--exp-pick` is refused beside `--learner-seed`, the `--exp-tie-*` options, `--exp-null-refit`, `--exp-mic` and `--exp-cohort`.
 
 ## The result file
 
-`DIR/<dataset>.<scheme>-s<seed>.pick.json`, format `grm-c9-pick-1`:
+`DIR/<dataset>.<scheme>-s<seed>.pick.json`, format `grm-c9-pick-1`. A run of the C3 arm `program` with inner folds writes the same format and fields as `DIR/<dataset>.<scheme>-s<seed>.program.pick.json`, so it never stands where the default run's file is read; its `default` is the arm's own random-split pick. Each file holds:
 
 - the revision, dataset, scheme, seed, inner folds, tie rule, support floor, samples and tested genomes by class;
 - the split's reason it is unavailable, if it is;
@@ -90,7 +90,7 @@ Each step's log is copied with every genome id of the species written as `[genom
 
 ## Tests and planted faults
 
-`learn::inner_pick` holds 10 SYNTHETIC tests on a fixture of 150 genomes in 30 lineages, and `src/main.rs` one more on the flags. `tests/c9_pick` holds 74 tests: 40 SYNTHETIC tests of the scorer, the lists and the expected results, 20 SYNTHETIC tests of the result page's table script (`scripts/c9-pick/page_tables.py`), and 14 tests of `docs/served-pick-result.md` against `reference/served-pick/`. `scripts/c9-pick/planted_faults.py` plants each fault below in a copy of the tree and runs the test meant to catch it, which must fail.
+`learn::inner_pick` holds 14 SYNTHETIC tests on a fixture of 150 genomes in 30 lineages, 3 of them on the C3 arm `program`'s inner folds, and `src/main.rs` 2 more on the flags. `tests/c9_pick` holds 74 tests: 40 SYNTHETIC tests of the scorer, the lists and the expected results, 20 SYNTHETIC tests of the result page's table script (`scripts/c9-pick/page_tables.py`), and 14 tests of `docs/served-pick-result.md` against `reference/served-pick/`. `scripts/c9-pick/planted_faults.py` plants each fault below in a copy of the tree and runs the test meant to catch it, which must fail.
 
 | Fault | Caught by |
 |---|---|
