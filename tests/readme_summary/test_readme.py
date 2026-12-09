@@ -295,7 +295,7 @@ def figures():
                         r"(\d+) datasets, the same on (\d+) and worse on (\d+)\.")
     f["hyperopt"] = page_pin("docs/hyperopt-selection.md",
                              r"on (\d+) new synthetic cohorts the rule lost ([\d.]+) for SCM on the lineage split "
-                             r"\((\d+)% CI ([\d.]+) to ([\d.]+)\)")
+                             r"\((\d+)% CI ([\d.]+) to ([\d.]+)\) and stayed within ([\d.]+) in the other nine cells")
     f["c3_words"] = {r["arm"]: r for r in load_tsv(REF / "input-arms" / "page-arms.tsv")}
     f["c9_sets"] = datasets_species(REF / "served-pick")
     f["c9"] = next(r for r in load_tsv(REF / "served-pick" / "page-count.tsv")
@@ -352,6 +352,33 @@ def figures():
     scan = load_json(REF / "lasso-scan" / "rev14-20261115" / "results" / "compare.json")
     f["scan_n"] = len(scan)
     f["scan_same"] = sum(1 for d in scan if d["same_as_release"])
+
+    # Sentences the rows read from their pages, and the files that back them
+    page_pin("docs/mic-comparison.md", r"(No lineage interval lies wholly above 0)")
+    f["m1_sides"] = page_pin(
+        "docs/mechanism-split-result.md",
+        r"each learner's recall is higher on gene only, by more than [\d.]+, on (\d+) or (\d+) datasets, and higher on "
+        r"point only on (\d+) or (\d+)")
+    f["m2_years"] = page_pin(
+        "docs/mechanism-split-result.md",
+        r"M2 compares genomes collected in (\d+) to (\d+) with those collected in (\d+) to (\d+)")
+    f["m2_species"] = page_pin(
+        "docs/mechanism-split-result.md",
+        r"(\d+) of the (\d+) species and class cells pass the vote, all in (\d+) of the (\d+) species")
+    if (int(f["m2_species"][0]), int(f["m2_species"][1])) != (f["m2_pass"], f["m2_cells"]):
+        raise AssertionError("the page's M2 cells are not the file's")
+    if len({r["species"] for r in m2 if r["passes"] == "1"}) != int(f["m2_species"][2]):
+        raise AssertionError("the page's M2 species are not the file's")
+    f["scan_converged"] = page_pin(
+        "docs/lasso-stopping.md", r"- (\d+) of (\d+) datasets pass the registered scan's convergence test")
+    if int(f["scan_converged"][1]) != f["scan_n"]:
+        raise AssertionError("the page's scan datasets are not the file's")
+    if "best = the learner with the highest random-split score" not in unc["selection"]["note"]:
+        raise AssertionError("the best learner's definition changed")
+    f["tbp_higher"] = {
+        r["caller"].split(":")[0]: r["tool_higher"]
+        for r in load_tsv(REF / "tbprofiler-comparison" / "comparisons.tsv")
+        if r["way"] == "who_assoc" and r["set"] == "graded" and r["caller"].endswith(":lineage")}
     return f
 
 
@@ -411,8 +438,8 @@ def build_opening(f):
         f"The answer so far: on the easy test, a random split, the best of {len(f['learners'])} learners reaches a median "
         f"balanced accuracy of {pct(m['best:random']['value'])} over {m['best:random']['n']} datasets. With whole lineages "
         f"held out it reaches {pct(m['best:lineage']['value'])} over {m['best:lineage']['n']}. Holding out whole studies, "
-        f"or training on earlier dates alone, also reads worse than a random split. {eb['shown_to_meet_both']} of {eb['n']} datasets are shown to meet both error limits, "
-        f"so GRM stays a research tool."
+        f"or training on earlier dates alone, also reads worse than a random split. With the best learner, "
+        f"{eb['shown_to_meet_both']} of {eb['n']} datasets are shown to meet both error limits, so GRM stays a research tool."
     )
 
 
@@ -457,6 +484,8 @@ def build_answers(f):
     yc, yn = f["year_call"], f["year_no_call"]
     rho = f["catalogue_rho"]
     mic, hy = f["mic"], f["hyperopt"]
+    side, years, m2s = f["m1_sides"], f["m2_years"], f["m2_species"]
+    k = len(f["learners"])
     return [
         "| Asked | Answer | So what | Page |",
         "|---|---|---|---|",
@@ -470,71 +499,79 @@ def build_answers(f):
         f"{f4(m['cart:lineage']['value'])}, lasso {f4(m['lasso:lineage']['value'])}, GBT {f4(m['gbt:lineage']['value'])}, "
         f"RF {f4(m['rf:lineage']['value'])} ({m['scm:lineage']['n']} datasets each); SCM's paired gap to CART "
         f"({f4(pl['scm-cart:lineage']['value'])}) and to lasso ({f4(pl['scm-lasso:lineage']['value'])}) does not clear zero "
-        f"| The top 3 cannot be told apart | [release-summary.md](docs/release-summary.md) |",
-        f"| Is any dataset good enough for a lab? | {eb['shown_to_meet_both']} of {eb['n']} are shown to meet VME "
-        f"≤{bars['vme_bar'] * 100:.1f}% and ME ≤{bars['me_bar'] * 100:.0f}% by 95% intervals ({eb['shown_to_miss_one']} "
-        f"shown to miss, {eb['not_decided']} undecided); {gb['meets_wording']} of {gb['n']} meet FDA 2009 guidance wording "
-        f"| Research use only | [release-summary.md](docs/release-summary.md) |",
+        f"| SCM is not shown ahead of CART or lasso | [release-summary.md](docs/release-summary.md) |",
+        f"| Is any dataset good enough for a lab? | For the best learner, {eb['shown_to_meet_both']} of {eb['n']} are "
+        f"shown to meet VME ≤{bars['vme_bar'] * 100:.1f}% and ME ≤{bars['me_bar'] * 100:.0f}% by 95% intervals "
+        f"({eb['shown_to_miss_one']} shown to miss, {eb['not_decided']} undecided) | Research use only; "
+        f"{gb['meets_wording']} of {gb['n']} meet FDA 2009 guidance wording, which is no regulatory test "
+        f"| [release-summary.md](docs/release-summary.md) |",
         f"| Does learning beat the known-gene rule? | Rule ahead or within "
         f"{key_number(c_all, 'rule_ahead_or_within_2pt_lineage')} points on "
         f"{c_all['rule_ahead_or_within_2pt_lineage']} of {c_all['with_a_lineage_score']} datasets "
         f"({c_hi['rule_ahead_or_within_2pt_lineage']} of {c_hi['with_a_lineage_score']} where it scores ≥{band_floor}); "
-        f"learner ahead by over {key_number(c_all, 'rule_ahead_or_within_2pt_lineage')} points on {c_all['with_a_lineage_score'] - c_all['rule_ahead_or_within_2pt_lineage']} "
+        f"best learner ahead by over {key_number(c_all, 'rule_ahead_or_within_2pt_lineage')} points on "
+        f"{c_all['with_a_lineage_score'] - c_all['rule_ahead_or_within_2pt_lineage']} "
         f"of {c_all['with_a_lineage_score']} | Each wins somewhere | [release-summary.md](docs/release-summary.md) |",
         f"| Do other input settings help, in {f['h1_species']} species? | No single change is shown better than the default "
         f"across {f['h1_answered']} answered datasets (cap-4000 better {a['cap-4000']['better']} of "
         f"{a['cap-4000']['datasets']}; cap-1000 worse {a['cap-1000']['worse']} of {a['cap-1000']['datasets']}; budget-1000 "
         f"worse {a['budget-1000']['worse']} of {a['budget-1000']['datasets']}) | The release keeps its settings "
         f"| [input-comparison-runner.md](docs/input-comparison-runner.md) |",
-        f"| Where a learner misses and AMRFinderPlus does not, why? | The input lacks what the program reads on "
-        f"{f['d0']['miss_pairs_in_cause']} of {f['d0']['miss_pairs']} miss pairs | Other inputs were tested first "
-        f"| [refit-result.md](docs/refit-result.md) |",
+        f"| Where a learner misses and AMRFinderPlus does not, why? | No single {f['c3_default']}-mer row follows the "
+        f"program's call on the training genomes for {f['d0']['miss_pairs_in_cause']} of {f['d0']['miss_pairs']} miss pairs "
+        f"| Other inputs were tested first | [refit-result.md](docs/refit-result.md) |",
         f"| Does a learner choose the same features from fold to fold? | Across lineage folds a learner's chosen features "
         f"overlap by a median of {f3(f['c8_lo'])} to {f3(f['c8_hi'])} on {f['c8_defined']} of {f['c8_units']} datasets "
         f"| A model's features are not markers | [refit-result.md](docs/refit-result.md) |",
-        f"| Do the {len(f['learners'])} learners miss the same genomes? | All {len(f['learners'])} miss "
-        f"{n(ov['miss_all5'])} of {n(ov['resistant'])} resistant genomes on {ov['datasets']} datasets, where chance "
-        f"gives {round(float(ov['expected_all5']))} | No swap among the {len(f['learners'])} learners recovers these genomes "
+        f"| Do the {k} learners miss the same genomes? | On the lineage split all {k} miss "
+        f"{n(ov['miss_all5'])} of {n(ov['resistant'])} resistant genomes on {ov['datasets']} datasets, where independent "
+        f"misses would give {round(float(ov['expected_all5']))} | No swap among the {k} learners recovers these genomes "
         f"| [learner-overlap-result.md](docs/learner-overlap-result.md) |",
         f"| Is there signal beyond lineage and study? | Weighting species, datasets and groups equally, the learners' "
         f"mean ranks the resistant genome first {int(mt['estimate_ppm']) / 10000:.1f}% of the time in "
         f"{n(mt['groups'])} matched groups ({n(mt['pairs'])} pairs), ties counting half "
         f"| Signal remains inside matched groups | [matched-accuracy.md](docs/matched-accuracy.md) |",
-        f"| Do learners find resistance from acquired genes and from point mutations alike? | On {f['m1_datasets']} "
-        f"datasets in {f['m1_species']} species, no difference shown | Neither kind is shown to be missed more "
+        f"| Do learners find resistance from acquired genes and from point changes alike? | Across {f['m1_datasets']} "
+        f"datasets, each learner's recall is higher on gene-only genomes on {side[0]} or {side[1]} and on point-only "
+        f"genomes on {side[2]} or {side[3]}; the plan's test shows no difference "
+        f"| A lean to acquired genes that the plan's test does not show "
         f"| [mechanism-split-result.md](docs/mechanism-split-result.md) |",
-        f"| Does the mix of resistance calls move between collection years? | {f['m2_pass']} of {f['m2_cells']} species "
-        f"and drug class cells pass the vote over collection years, and {f['m2_moves']} of them move | No move shown "
+        f"| Does the mix of resistance calls move between collection years? | From {years[0]} to {years[1]} against "
+        f"{years[2]} to {years[3]}, {f['m2_pass']} of {f['m2_cells']} species and drug class cells can be read, all in "
+        f"{m2s[2]} of {m2s[3]} species, and {f['m2_moves']} move | No move shown "
         f"| [mechanism-split-result.md](docs/mechanism-split-result.md) |",
-        f"| Do learners find the resistance the known-gene rule cannot call? | Their mean finds {n(yc['resistant_called_mean5'])} "
-        f"of {n(yc['resistant'])} resistant genomes the rule calls and {n(yn['resistant_called_mean5'])} of "
-        f"{n(yn['resistant'])} it does not | Learning finds much of what the rule cannot call "
+        f"| Do learners find the resistance the known-gene rule does not call? | On the lineage split their mean vote "
+        f"calls {n(yc['resistant_called_mean5'])} of {n(yc['resistant'])} resistant genomes the rule calls and "
+        f"{n(yn['resistant_called_mean5'])} of {n(yn['resistant'])} it does not call "
+        f"| Learning finds much of what the rule does not call "
         f"| [mechanism-year-result.md](docs/mechanism-year-result.md) |",
         f"| How fast do *M. tuberculosis* lineages fill the catalogue? | Over {f['curve_reports']} reports, "
         f"{f['curve_with']} antibiotics have a graded variant; {f['curve_top']['antibiotic']} has the most, "
         f"{f['curve_top']['catalogue_variants']}, and {f['curve_top']['one_lineage_main']} of them sit in 1 main lineage "
-        f"only | Catalogue coverage depends on which lineages were deposited "
+        f"only | The count describes the deposits of one public database "
         f"| [lineage-curve-result.md](docs/lineage-curve-result.md) |",
-        f"| Does catalogue size track the resistant share or the count of resistant genomes? | Over "
-        f"{f['catalogue_n']} antibiotics the rank correlations are {f3(rho['resistant_share'])} and "
+        f"| Does the *M. tuberculosis* catalogue's size track the resistant share or the count of resistant genomes? "
+        f"| Over {f['catalogue_n']} antibiotics the rank correlations are {f3(rho['resistant_share'])} and "
         f"{f3(rho['resistant'])} | These numbers cannot tell the two apart "
         f"| [catalogue-size-result.md](docs/catalogue-size-result.md) |",
-        f"| Do clindamycin labels lean on single studies? | In each of the {f['clinda_n']} clindamycin datasets, 1 study "
-        f"holds a large share of the disagreements; the caveat rule returns a caveat for {f['clinda_caveat']} of "
-        f"{f['clinda_n']} | Read each clindamycin figure with its caveat "
+        f"| Do clindamycin labels lean on single studies? | In each of the {f['clinda_n']} clindamycin datasets 1 study "
+        f"holds most or a large share of the known-gene rule's disagreements with the reported label; "
+        f"{f['clinda_caveat']} of {f['clinda_n']} get a caveat | Read those {f['clinda_caveat']} figures with their caveat "
         f"| [clindamycin-labels.md](docs/clindamycin-labels.md) |",
         f"| Does the MIC model beat the training median on new lineages? | Better on {mic[0]} of {mic[1]} datasets, the "
-        f"same on {mic[2]} and worse on {mic[3]}; the maintainer rules what the site says | MIC stays open "
-        f"| [mic-comparison.md](docs/mic-comparison.md) |",
-        f"| How much does the tree learners' tie rule move the figures? | On {tie['datasets.run']} datasets, a metric "
-        f"changes for CART on {tie['cart.either.metrics_changed']}, RF on {tie['rf.either.metrics_changed']} and GBT on "
-        f"{tie['gbt.either.metrics_changed']} | A sensitivity, not a gain; the release keeps its rule "
-        f"| [tie-rule.md](docs/tie-rule.md) |",
+        f"same on {mic[2]} and worse on {mic[3]}, with no interval above zero "
+        f"| Not shown better; the maintainer rules what the site says | [mic-comparison.md](docs/mic-comparison.md) |",
+        f"| How much does the tree learners' tie rule move the figures? | On the {tie['datasets.run']} of "
+        f"{tie['datasets.release']} datasets run, a metric changes for CART on {tie['cart.either.metrics_changed']}, RF on "
+        f"{tie['rf.either.metrics_changed']} and GBT on {tie['gbt.either.metrics_changed']} "
+        f"| A sensitivity, not a gain; the release keeps its rule | [tie-rule.md](docs/tie-rule.md) |",
         f"| Do tuned learner settings beat the fixed defaults? | On {hy[0]} synthetic cohorts the tuning rule lost "
         f"{hy[1]} against the default for SCM on the lineage split ({hy[2]}% interval {hy[3]} to {hy[4]}) | The release "
-        f"keeps its fixed defaults | [hyperopt-selection.md](docs/hyperopt-selection.md) |",
-        f"| Does the lasso converge on the largest datasets? | {f['scan_same']} of {f['scan_n']} datasets refit to the "
-        f"release's figures bit for bit | The released lasso figures are reproducible | "
+        f"keeps its fixed defaults; the rule stayed within {hy[5]} in the other nine cells "
+        f"| [hyperopt-selection.md](docs/hyperopt-selection.md) |",
+        f"| Does the lasso converge on the datasets of its large-species scan? | {f['scan_converged'][0]} of "
+        f"{f['scan_n']} pass the scan's convergence test, and the release's lasso figures are reproduced bit for bit on "
+        f"{f['scan_same']} of {f['scan_n']} | Reproduced on these datasets; this says nothing about accuracy | "
         f"[lasso-stopping.md](docs/lasso-stopping.md) |",
     ]
 
@@ -547,6 +584,9 @@ def build_answers_intro(f):
         f"The {len(f['learners'])} learners are SCM (a short rule set), CART (one decision tree), lasso (a sparse logistic "
         "regression), GBT (gradient-boosted trees) and RF (a random forest). VME is the share of resistant genomes called "
         "susceptible, ME the reverse. The known-gene rule calls a genome resistant from the genes a catalog lists."
+        "\n\n"
+        "The best learner of a dataset is the one with the highest random-split score. That same score is reported for "
+        "it, so its random-split median is biased upward. Its lineage score is not used to choose it."
     )
 
 
@@ -581,29 +621,36 @@ def build_compared(f):
     dt, db = f["dense_totals"], f["dense_best5"]
     ar, asc = f["amrf_rule"], f["amrf_scm"]
     tb, ts = f["tbp_sum"], f["tbp_scm"]
+    th = f["tbp_higher"]
     oh = f["outside_holds"]
     od = f["od_totals"]
     t = f["time"]
     ss = f["study_sum"]
+    k = len(f["learners"])
 
     return [
         "| Compared with | Kind | Version | Datasets | Result | So what | Page |",
         "|---|---|---|---|---|---|---|",
-        f"| Kover | {PUBLISHED} | {f['kover_version']} | {kc['datasets']} smallest lineage-split | Kover minus GRM's SCM "
+        f"| Kover | {PUBLISHED} | {f['kover_version']} | {kc['datasets']}, the smallest eligible of each of "
+        f"{kc['species']} species | Kover minus GRM's SCM "
         f"balanced accuracy is {f4(kb['value'])}: lower on {kb['datasets_lower']} of {kc['datasets']}, higher on "
-        f"{kb['datasets_higher']} | GRM's SCM scores higher on most of them | [kover-comparison.md](docs/kover-comparison.md) |",
+        f"{kb['datasets_higher']} | GRM's SCM scores higher on most; not shown to carry to larger datasets "
+        f"| [kover-comparison.md](docs/kover-comparison.md) |",
         f"| AMRFinderPlus | {PUBLISHED} | {f['amrf_version']} | {ar['datasets']} in {ar['species']} species | The full "
-        f"program leads GRM's known-gene rule on {ar['ahead']} of {ar['datasets']}; SCM minus program is "
+        f"program is ahead of GRM's known-gene rule on {ar['ahead']} of {ar['datasets']}, level on {ar['level']} and "
+        f"behind on {ar['behind']}; SCM minus program has a median of "
         f"{float(asc['median']):+.4f} (95% species interval {float(asc['median_species_lo']):+.4f} to "
-        f"{float(asc['median_species_hi']):+.4f}) | The full program reads more than GRM's rule "
-        f"| [amrfinderplus-comparison.md](docs/amrfinderplus-comparison.md) |",
+        f"{float(asc['median_species_hi']):+.4f}) | The program is ahead of the rule more often than behind; SCM is not "
+        f"shown apart from it | [amrfinderplus-comparison.md](docs/amrfinderplus-comparison.md) |",
         f"| TBProfiler | {PUBLISHED} | {f['tbp_version']} | {tb['graded_endpoints']} graded *M. tuberculosis* drugs "
-        f"| TBProfiler scores higher than SCM on {ts['tool_higher']} of {ts['endpoints']} (SCM minus TBProfiler median "
-        f"{f4(ts['median_minus_tool'])}) | Close; the tool leads on more drugs "
+        f"| TBProfiler scores higher than SCM on {th['scm']} of {ts['endpoints']}, CART on {th['cart']}, lasso on "
+        f"{th['lasso']}, GBT on {th['gbt']} and RF on {th['rf']} (SCM minus TBProfiler median "
+        f"{f4(ts['median_minus_tool'])}) | The tool leads each learner on more drugs than it trails; SCM is closest "
         f"| [tbprofiler-comparison.md](docs/tbprofiler-comparison.md) |",
         f"| A dense neural network | {LEARNER} | 1 setting | {dt['datasets']} in {dt['species']} species | Median "
-        f"{f4(db['difference_median'])} balanced accuracy against the best of {len(f['learners'])} learners, higher on "
-        f"{db['positive']} of {dt['datasets']} | No gain shown | [dense-network.md](docs/dense-network.md) |",
+        f"{f4(db['difference_median'])} lineage balanced accuracy against the best of {k} learners picked in hindsight "
+        f"per dataset, which favours the {k}; higher on {db['positive']} of {dt['datasets']} "
+        f"| No gain shown, and none ruled out | [dense-network.md](docs/dense-network.md) |",
         f"| Newly deposited BV-BRC studies | Other data | Revision {f['outside_rev']} models | {n(f['outside_frozen'])} "
         f"genomes | The lineage figure holds on {oh['scm'][0]} of {oh['scm'][1]} datasets for SCM, {oh['cart'][0]} of "
         f"{oh['cart'][1]} for CART and {oh['lasso'][0]} of {oh['lasso'][1]} for lasso | New studies score below the "
@@ -614,7 +661,7 @@ def build_compared(f):
         f"({od['scm']['holds']} of {od['scm']['estimable']} datasets), CART in {od['cart']['plan_meets']} of "
         f"{od['cart']['species']} | Holds in most species, not all | [other-database-test.md](docs/other-database-test.md) |",
         f"| Study | Other split | BioProjects held whole | {ss['datasets']} in {ss['species']} species | Worse than random "
-        f"folds for {f['study_ll_worse']} of {len(f['learners'])} learners on log loss and specificity "
+        f"folds for {f['study_ll_worse']} of {k} learners on log loss and specificity "
         f"| Random folds flatter: a held-out study reads worse | [study-split.md](docs/study-split.md) |",
         f"| Date | Other split | Earlier public dates train | {t['datasets']} in {t['species']} species | Worse than a "
         f"size-matched random draw for {t['total_log_loss_worse']} of {t['learners']} learners on log loss and balanced "
@@ -711,7 +758,8 @@ def build_changes(f):
         keeps = f"GRM's {ours}" + (", until the maintainer rules" if not r["missed"] else "")
         rows.append(
             f"| {OUTSIDE}{name}, in place of GRM's {ours} | {c7_d} | {c7_s} | Better on {c['better']} of {c['entered']} "
-            f"datasets by a median of {f3(c['median_difference'])}; {verdict(r, carried=False)} | {keeps} "
+            f"datasets and worse on {c['worse']}, median difference {f3(c['median_difference'])}; "
+            f"{verdict(r, carried=False)} | {keeps} "
             f"| [outside-learners-result.md](docs/outside-learners-result.md) |")
     return rows
 
@@ -731,14 +779,16 @@ def build_lessons(f, rows):
         f"1. The easy test flatters: {pct(m['best:random']['value'])} on a random split falls to "
         f"{pct(m['best:lineage']['value'])} on unseen lineages; holding out whole studies, or training on earlier dates "
         f"alone, also reads worse than a random split.",
-        f"2. Learners score alike: the top 3 of {len(f['learners'])} cannot be told apart, and {len(c7_pass)} of "
+        f"2. The top learners score alike: SCM is not shown ahead of CART or lasso, and {len(c7_pass)} of "
         f"{len(c7_reads)} outside learners meet conditions {say_list(c7_pass[0]['met'])} and wait for the maintainer.",
         f"3. Misses are shared: all {len(f['learners'])} learners miss the same {n(ov['miss_all5'])} resistant genomes, "
-        f"and in each of the {f['clinda_n']} clindamycin datasets 1 study holds a large share of the disagreements.",
+        f"and in each of the {f['clinda_n']} clindamycin datasets 1 study holds most or a large share of the known-gene "
+        f"rule's disagreements with the reported label.",
         f"4. The input matters: of the changes to GRM's own settings, only one met conditions "
         f"{say_list(program['met'])}, the AMRFinderPlus program's calls as the input.",
         "5. Known genes and learning each win somewhere, so neither replaces the other.",
-        f"6. No dataset is ready for a lab: {eb['shown_to_meet_both']} of {eb['n']} are shown to meet both error limits.",
+        f"6. No dataset is ready for a lab: for the best learner, {eb['shown_to_meet_both']} of {eb['n']} are shown to "
+        f"meet both error limits.",
     ]
 
 
