@@ -25,6 +25,7 @@ from scripts.bench.protocol import (
     COMPARISON_FIXED_LEARNER,
     EXTERNAL_COHORT_FORMAT,
     FOLD_FILE_FORMAT,
+    MAX_I_RECORD_IDS,
     MODE_PRETRAINED,
     MODE_TRAINABLE,
     NO_EXECUTOR_TOOLS,
@@ -42,6 +43,7 @@ from scripts.bench.protocol import (
     load_rev14_m_registry,
     normalize_dataset_name,
     parse_iso_date,
+    read_i_record_ids,
     resolve_dataset_in_m,
     validate_external_cohort,
     validate_genome_call_record,
@@ -620,6 +622,40 @@ class AdapterRegistryTests(unittest.TestCase):
                 "call": "unsupported",
             })
 
+        # Any field of a record can hold a genome ID, so the 4 stops that read a caller's value print a count or the
+        # value's type, with its length when it is text; the missing-keys and reason stops keep their words.
+        rec_id = synthetic_genome_ids(1, seed=7101, prefix="syn_rc")[0]
+        good = {
+            "genome_id": gids[0],
+            "species_slug": "escherichia_coli",
+            "reading": "tool_default",
+            "tool_drug": "CARBAPENEM",
+            "call": "R",
+        }
+        call_words = "['I', 'R', 'S', 'failure', 'no_call', 'unsupported']"
+        score_stop = "genome_calls.score must be finite float in [0, 1], got"
+        for case, record, expected in (
+            ("unlisted_keys", dict(good, **{rec_id: 1, f"note_{rec_id}": 2}), "genome_calls record has 2 unlisted key(s)"),
+            ("species_slug", dict(good, species_slug=f"sp_{rec_id}"),
+             f"invalid species_slug: got str of length {3 + len(rec_id)}"),
+            ("call_text", dict(good, call=f"R_{rec_id}"),
+             f"invalid call: got str of length {2 + len(rec_id)}; must be one of {call_words}"),
+            ("call_number", dict(good, call=7), f"invalid call: got int; must be one of {call_words}"),
+            ("score_text", dict(good, score=rec_id), f"{score_stop} str of length {len(rec_id)}"),
+            ("score_number", dict(good, score=1.5), f"{score_stop} float"),
+            ("missing_keys_kept", {k: v for k, v in good.items() if k != "call"},
+             "genome_calls record missing keys: ['call']"),
+            ("reason_kept", dict(good, call="no_call"),
+             "genome_calls record with call='no_call' must provide a non-empty reason"),
+        ):
+            with self.subTest(genome_call_record_stop=case):
+                with self.assertRaises(BenchError) as ctx:
+                    validate_genome_call_record(record)
+                self.assertEqual(str(ctx.exception), expected)
+                printed = "".join(traceback.format_exception(ctx.exception))
+                self.assertNotIn(rec_id, printed)
+                self.assertNotIn(gids[0], printed)
+
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
             # Kills P07: genome listed twice in a fold file
@@ -680,6 +716,43 @@ class AdapterRegistryTests(unittest.TestCase):
                     self.assertEqual(str(ctx.exception), expected)
                     if held_id is not None:
                         self.assertNotIn(held_id, "".join(traceback.format_exception(ctx.exception)))
+
+            # The caller's I-record IDs are read for the 4 stops that name a dataset alone: a name that holds one prints
+            # `redacted` in each of them, and an I-record ID never counts as a member of the cohort.
+            i_id = synthetic_genome_ids(8, seed=71)[7]
+            self.assertNotIn(i_id, gids + [foreign])
+            i_named = f"synthetic_sp__{i_id}"
+            for case, dataset, lists, expected_dataset, cohort, expected in (
+                ("mismatch_file_name", i_named, full, clean, gids, f"fold file is for dataset redacted, not {clean!r}"),
+                ("mismatch_no_cohort", i_named, full, clean, None, f"fold file is for dataset redacted, not {clean!r}"),
+                ("mismatch_expected_name", clean, full, i_named, gids,
+                 f"fold file is for dataset {clean!r}, not redacted"),
+                ("duplicate_cohort", i_named, full, None, gids + [gids[0]], "redacted: duplicate sample id in cohort"),
+                ("foreign", i_named, {**full, "unused": [gids[5], foreign]}, None, gids,
+                 "fold file names 1 genome(s) outside cohort redacted"),
+                ("absent", i_named, {**full, "unused": []}, None, gids,
+                 "fold file leaves out 1 sample(s) of cohort redacted"),
+                ("not_a_member", clean, {**full, "unused": [gids[5], i_id]}, clean, gids,
+                 f"fold file names 1 genome(s) outside cohort {clean}"),
+            ):
+                with self.subTest(fold_file_i_record_stop=case):
+                    ff_path = tdir / f"i_{case}.json"
+                    ff_path.write_text(json.dumps({
+                        "format": FOLD_FILE_FORMAT, "dataset": dataset, "scheme": "study-whole", **lists,
+                    }), encoding="utf-8")
+                    with self.assertRaises(BenchError) as ctx:
+                        load_fold_file(ff_path, expected_dataset=expected_dataset, sample_ids=cohort, listed_ids=[i_id])
+                    self.assertEqual(str(ctx.exception), expected)
+                    self.assertNotIn(i_id, "".join(traceback.format_exception(ctx.exception)))
+            with self.subTest(fold_file_i_record_stop="clean_load"):
+                ff_path = tdir / "i_clean_load.json"
+                ff_path.write_text(json.dumps({
+                    "format": FOLD_FILE_FORMAT, "dataset": clean, "scheme": "study-whole", **full,
+                }), encoding="utf-8")
+                self.assertEqual(
+                    load_fold_file(ff_path, expected_dataset=clean, sample_ids=gids, listed_ids=[i_id]),
+                    load_fold_file(ff_path, expected_dataset=clean, sample_ids=gids),
+                )
 
             # A stop before the genome lists are read names the file as `fold file`, never its path or text, and
             # gives a count, a field name, or a type and length; it keeps no link to the parser's error. The path
@@ -784,6 +857,69 @@ class AdapterRegistryTests(unittest.TestCase):
                 self.assertEqual(str(ctx.exception), expected)
                 if held_id is not None:
                     self.assertNotIn(held_id, "".join(traceback.format_exception(ctx.exception)))
+
+        # The I-record helper reads at most 1,000,000 IDs from 1 argument. It draws 1 more to see the cap passed and
+        # stops with no ID printed, so an endless argument stops too; a generator that raises passes its own error on.
+        cap_ids = synthetic_genome_ids(3, seed=7103, prefix="syn_cap")
+        cap_stop = "i_record_genome_ids lists more than 1,000,000 IDs"
+        self.assertEqual(MAX_I_RECORD_IDS, 1_000_000)
+        with self.subTest(i_record_read="cap_reached"):
+            passed, listed = read_i_record_ids(iter([cap_ids[0]] * 1_000_000))
+            self.assertEqual((len(passed), len(listed)), (1_000_000, 1_000_000))
+        draws = [0]
+
+        def counted(n):
+            for _ in range(n):
+                draws[0] += 1
+                yield cap_ids[0]
+
+        # `iter` with a sentinel the function never gives never ends.
+        for case, arg, want_draws in (
+            ("cap_passed_by_1", iter([cap_ids[0]] * 1_000_001), None),
+            ("draws_stop_past_cap", counted(2_000_000), 1_000_001),
+            ("endless", iter(lambda: cap_ids[0], None), None),
+        ):
+            with self.subTest(i_record_read=case):
+                with self.assertRaises(BenchError) as ctx:
+                    read_i_record_ids(arg)
+                self.assertEqual(str(ctx.exception), cap_stop)
+                self.assertNotIn(cap_ids[0], "".join(traceback.format_exception(ctx.exception)))
+                if want_draws is not None:
+                    self.assertEqual(draws[0], want_draws)
+
+        class CallerStop(Exception):
+            pass
+
+        caller_stop = CallerStop("made-up caller stop")
+
+        def raising_generator():
+            yield cap_ids[0]
+            raise caller_stop
+
+        with self.subTest(i_record_read="raising_generator"):
+            with self.assertRaises(CallerStop) as ctx:
+                read_i_record_ids(raising_generator())
+            self.assertIs(ctx.exception, caller_stop)
+
+        # Bytes and a bytearray pass on as given. Each, as the argument or as an item, lists its UTF-8 text, a byte
+        # that is not UTF-8 kept as a surrogate escape, and its printed form, which an f-string writes.
+        id_bytes = cap_ids[0].encode()
+        for case, arg, want_listed in (
+            ("bytes", id_bytes, [cap_ids[0], f"b'{cap_ids[0]}'"]),
+            ("bytearray", bytearray(id_bytes), [cap_ids[0], f"bytearray(b'{cap_ids[0]}')"]),
+            ("bytes_not_utf8", b"\xff" + id_bytes, ["\udcff" + cap_ids[0], f"b'\\xff{cap_ids[0]}'"]),
+        ):
+            with self.subTest(i_record_read=case):
+                passed, listed = read_i_record_ids(arg)
+                self.assertIs(passed, arg)
+                self.assertEqual(listed, want_listed)
+        with self.subTest(i_record_read="bytes_items"):
+            items = [id_bytes, bytearray(cap_ids[1].encode()), cap_ids[2]]
+            passed, listed = read_i_record_ids(g for g in items)
+            self.assertEqual(passed, items)
+            self.assertEqual(
+                listed, [cap_ids[0], f"b'{cap_ids[0]}'", cap_ids[1], f"bytearray(b'{cap_ids[1]}')", cap_ids[2]]
+            )
 
 
 if __name__ == "__main__":

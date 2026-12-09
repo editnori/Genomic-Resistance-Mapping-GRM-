@@ -825,6 +825,30 @@ class TrainableExecutionAndLeakageTests(unittest.TestCase):
                     for gid in samples + [outside_gid]:
                         self.assertNotIn(gid, printed)
 
+            # The fold file's dataset stop reads the same I-record IDs: a name that holds one prints `redacted` on
+            # either side of the stop, with the IDs given as text or bytes.
+            for side, export_id, ff_id, expected in (
+                ("export_name", i_named, unk, f"fold file is for dataset {unk!r}, not redacted"),
+                ("file_name", unk, i_named, f"fold file is for dataset redacted, not {unk!r}"),
+            ):
+                exp_dir = tdir / f"ff_named_{side}"
+                exp_dir.mkdir(parents=True, exist_ok=True)
+                (exp_dir / "matrix.bin").write_bytes(base_matrix_bytes)
+                meta = dict(copy.deepcopy(base_meta), id=export_id, species_slug="vibrio_cholerae", antibiotic="meropenem")
+                (exp_dir / "dataset.json").write_bytes(canonical_json_bytes(meta))
+                ff_path = build_synthetic_fold_file(tdir / f"ff_named_{side}.json", dict(meta, id=ff_id))
+                for form, i_arg in (("list", lambda: [outside_gid]), ("bytes_item", lambda: [outside_gid.encode()])):
+                    with self.subTest(fold_file_i_record_stop=side, form=form):
+                        with self.assertRaises(BenchError) as ctx:
+                            run_trainable_dataset(
+                                xgb, exp_dir, "study-whole", 42, fold_file=ff_path, fitter=_synthetic_linear_fitter,
+                                in_m=False, i_record_genome_ids=i_arg(),
+                            )
+                        self.assertEqual(str(ctx.exception), expected)
+                        printed = "".join(traceback.format_exception(ctx.exception))
+                        for gid in samples + [outside_gid]:
+                            self.assertNotIn(gid, printed)
+
     def test_ruling169_near_miss_held_m_names_stopped_in_run_trainable_dataset(self):
         """Ruling 169 Item 4: run_trainable_dataset stops with ValueError on all 3
         near-miss forms (spaces, case, underscore runs) across all 36 held M datasets

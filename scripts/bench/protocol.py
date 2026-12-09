@@ -173,23 +173,40 @@ def shown_value(value: Any, listed_ids: Any, *, quoted: bool = True) -> str:
     return repr(text) if quoted else text
 
 
+# The most I-record IDs `read_i_record_ids` reads from 1 argument: about 8 times the 125,020 known genome IDs.
+MAX_I_RECORD_IDS = 1_000_000
+
+
+def _id_texts(gid: Any) -> list[str]:
+    """The text a name can hold for 1 I-record ID. Bytes and a bytearray give their UTF-8 text, a byte that is not
+    UTF-8 kept as the surrogate escape Python's file-name decoding gives it, and their printed form `b'...'`, which
+    an f-string writes; any other value gives the text `str` gives it."""
+    if isinstance(gid, (bytes, bytearray)):
+        return [bytes(gid).decode("utf-8", "surrogateescape"), str(gid)]
+    return [str(gid)]
+
+
 def read_i_record_ids(i_record_genome_ids: Any) -> tuple[Any, list[str]]:
     """Read a caller's I-record IDs once, before the first stop that names the dataset: give back the argument to
     pass on, and the IDs as text, which a stop reads to print `redacted` in place of a name that holds one.
 
-    Text is 1 ID, read whole, and passes on as given. Any other iterable but bytes is read once into a list, which
-    passes on, so a generator still gives every ID. None, bytes and a value that is not iterable pass on as given
-    and list nothing, so each meets the same checks as before."""
+    Text is 1 ID, read whole, and passes on as given, and so are bytes and a bytearray. Any other iterable is read
+    once into a list, which passes on, so a generator still gives every ID. Bytes, as the argument or as an item,
+    list as `_id_texts` gives them. The read stops past MAX_I_RECORD_IDS IDs with a stop that prints no ID, and an
+    error the iterable raises passes on as it is. None and a value that is not iterable pass on as given and list
+    nothing, so each meets the same checks as before."""
     if isinstance(i_record_genome_ids, str):
         return i_record_genome_ids, [i_record_genome_ids]
-    if isinstance(i_record_genome_ids, bytes):
-        return i_record_genome_ids, []
+    if isinstance(i_record_genome_ids, (bytes, bytearray)):
+        return i_record_genome_ids, _id_texts(i_record_genome_ids)
     try:
         items = iter(i_record_genome_ids)
     except TypeError:
         return i_record_genome_ids, []
-    read = list(items)
-    return read, [str(gid) for gid in read]
+    # `zip` draws from the range first, so it stops 1 ID past the cap and never draws from the argument again.
+    read = [gid for _, gid in zip(range(MAX_I_RECORD_IDS + 1), items)]
+    require(len(read) <= MAX_I_RECORD_IDS, f"i_record_genome_ids lists more than {MAX_I_RECORD_IDS:,} IDs")
+    return read, [text for gid in read for text in _id_texts(gid)]
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -656,23 +673,29 @@ def load_all_adapters(
 
 
 def validate_genome_call_record(record: dict[str, Any]) -> dict[str, Any]:
-    """Validate one canonical genome_calls.jsonl record."""
+    """Validate one canonical genome_calls.jsonl record.
+
+    Any field of a record can hold a genome ID, so a stop prints a count of unlisted keys, or a value's type with its
+    length when it is text, and never a caller's value; the missing-keys and reason stops print committed words."""
     require(isinstance(record, dict), "genome_calls record must be a JSON object")
     keys = set(record)
     missing = GENOME_CALL_REQUIRED_KEYS - keys
     extra = keys - GENOME_CALL_ALLOWED_KEYS
     require(not missing, f"genome_calls record missing keys: {sorted(missing)}")
-    require(not extra, f"genome_calls record has unlisted keys: {sorted(extra)}")
+    require(not extra, f"genome_calls record has {len(extra)} unlisted key(s)")
     for k in ("genome_id", "species_slug", "reading", "tool_drug"):
         require(isinstance(record[k], str) and bool(record[k].strip()), f"genome_calls.{k} must be non-empty str")
-    require(bool(SPECIES_SLUG_RE.fullmatch(record["species_slug"])), f"invalid species_slug: {record['species_slug']!r}")
+    require(
+        bool(SPECIES_SLUG_RE.fullmatch(record["species_slug"])),
+        f"invalid species_slug: got {shown_shape(record['species_slug'])}",
+    )
     call = record["call"]
-    require(call in VALID_CALLS, f"invalid call {call!r}; must be one of {sorted(VALID_CALLS)}")
+    require(call in VALID_CALLS, f"invalid call: got {shown_shape(call)}; must be one of {sorted(VALID_CALLS)}")
     if "score" in record and record["score"] is not None:
         sc = record["score"]
         require(
             isinstance(sc, (int, float)) and not isinstance(sc, bool) and math.isfinite(float(sc)) and 0.0 <= float(sc) <= 1.0,
-            f"genome_calls.score must be finite float in [0, 1], got {sc!r}",
+            f"genome_calls.score must be finite float in [0, 1], got {shown_shape(sc)}",
         )
     if "reason" in record and record["reason"] is not None:
         require(isinstance(record["reason"], str), "genome_calls.reason must be str or null")
@@ -697,13 +720,20 @@ class LoadedFoldFile:
     sha256: str
 
 
-def load_fold_file(path: Path | str, expected_dataset: str | None = None, sample_ids: list[str] | None = None) -> LoadedFoldFile:
+def load_fold_file(
+    path: Path | str,
+    expected_dataset: str | None = None,
+    sample_ids: list[str] | None = None,
+    *,
+    listed_ids: Any = (),
+) -> LoadedFoldFile:
     """Parse and strictly validate a grm-fold-file-v1 file (mirroring src/learn/foldfile.rs).
 
-    A stop that names a dataset prints `redacted` in place of a name that holds one of the file's genome IDs or
-    of `sample_ids`. A stop before the genome lists are read names the file as `fold file` and never prints its
-    path, its text, an unknown field's name, or a format or scheme that fails its check; it gives a count, a
-    committed field name, or the value's type and length."""
+    A stop that names a dataset prints `redacted` in place of a name that holds one of the file's genome IDs, of
+    `sample_ids`, or of `listed_ids`: the caller's I-record IDs as text, read for these name checks alone and never
+    counted as members of the cohort. A stop before the genome lists are read names the file as `fold file` and
+    never prints its path, its text, an unknown field's name, or a format or scheme that fails its check; it gives a
+    count, a committed field name, or the value's type and length."""
     p = Path(path)
     raw = p.read_bytes()
     digest = sha256_bytes(raw)
@@ -747,7 +777,7 @@ def load_fold_file(path: Path | str, expected_dataset: str | None = None, sample
     dataset = doc["dataset"]
     require(isinstance(dataset, str) and bool(dataset), "fold file dataset must be non-empty")
     all_listed: list[str] = [g for fold_ids in test_folds for g in fold_ids] + list(doc["train"]) + list(doc["unused"])
-    ids = all_listed + ([] if sample_ids is None else [str(g) for g in sample_ids])
+    ids = all_listed + ([] if sample_ids is None else [str(g) for g in sample_ids]) + [str(g) for g in listed_ids]
     shown = shown_value(dataset, ids, quoted=False)
     if expected_dataset is not None:
         require(

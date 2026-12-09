@@ -15,6 +15,7 @@ import tempfile
 import traceback
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import scripts.bench.pretrained as pretrained_mod
 from scripts.bench.pretrained import (
@@ -1947,12 +1948,46 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
             repeated.write_text("\n".join([rows[0], rows[1], "", rows[1]]) + "\n", encoding="utf-8")
             bad_line = tdir / f"bad_{gc_ids[1]}.jsonl"
             bad_line.write_text(rows[0] + "\n" + rows[1][:-9] + "\n", encoding="utf-8")
+            # A file that is not UTF-8, and an OS error on the file or its folder: the codec's error holds the bytes
+            # it read, and an OS error's text names the path. A file the user may not read is made by a stand-in for
+            # `open`, since user 0 reads any file.
+            not_utf8 = tdir / f"latin_{gc_ids[1]}.jsonl"
+            not_utf8.write_bytes(rows[0].encode() + b"\n" + gc_ids[2].encode() + b"\xff\n")
+            missing = tdir / f"absent_{gc_ids[2]}.jsonl"
+            long_name = tdir / (f"long_{gc_ids[2]}_" + "x" * 300)[:300]
+            blocker = tdir / f"file_{gc_ids[2]}"
+            blocker.write_text("made-up\n", encoding="utf-8")
+            full_dir = tdir / f"dir_{gc_ids[2]}.jsonl"
+            full_dir.mkdir()
+            (full_dir / "kept.txt").write_text("made-up\n", encoding="utf-8")
+            denied = PermissionError(13, "Permission denied", str(missing))
+
+            def read_denied():
+                with mock.patch.object(Path, "open", side_effect=denied):
+                    read_genome_calls_jsonl(missing)
+
+            unreadable = "genome_calls.jsonl cannot be read"
+            unwritable = "genome_calls.jsonl cannot be written"
             for case, call, expected in (
                 ("write_repeated_key", lambda: write_genome_calls_jsonl(written, [recs[0], recs[1], dict(recs[0])]),
                  "duplicate genome_calls.jsonl key: record 3 repeats the key of record 1"),
                 ("read_repeated_key", lambda: read_genome_calls_jsonl(repeated),
                  "genome_calls.jsonl line 4: duplicate call record, same key as line 2"),
                 ("read_bad_line", lambda: read_genome_calls_jsonl(bad_line), "genome_calls.jsonl line 2: invalid JSON"),
+                ("read_not_utf8", lambda: read_genome_calls_jsonl(not_utf8), "genome_calls.jsonl is not UTF-8 text"),
+                ("read_missing", lambda: read_genome_calls_jsonl(missing),
+                 f"{unreadable} (FileNotFoundError: No such file or directory)"),
+                ("read_directory", lambda: read_genome_calls_jsonl(tdir),
+                 f"{unreadable} (IsADirectoryError: Is a directory)"),
+                ("read_long_name", lambda: read_genome_calls_jsonl(long_name),
+                 f"{unreadable} (OSError: File name too long)"),
+                ("read_denied", read_denied, f"{unreadable} (PermissionError: Permission denied)"),
+                ("write_folder_is_file", lambda: write_genome_calls_jsonl(blocker / "calls.jsonl", recs),
+                 f"{unwritable} (FileExistsError: File exists)"),
+                ("write_long_name", lambda: write_genome_calls_jsonl(long_name, recs),
+                 f"{unwritable} (OSError: File name too long)"),
+                ("write_over_folder", lambda: write_genome_calls_jsonl(full_dir, recs),
+                 f"{unwritable} (IsADirectoryError: Is a directory)"),
             ):
                 with self.subTest(genome_calls_file_stop=case):
                     with self.assertRaises(BenchError) as ctx:
@@ -1964,6 +1999,27 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
                     for g in gc_ids:
                         self.assertNotIn(g, printed)
                     self.assertFalse(written.exists())
+
+            # An error that is not an OS error passes on unchanged from the reader and the writer, and a clean file
+            # reads the same records with any of the 3 line ends.
+            other = LookupError("made-up error")
+            for case, target, call in (
+                ("read_other_error", "open", lambda: read_genome_calls_jsonl(missing)),
+                ("write_other_error", "mkdir", lambda: write_genome_calls_jsonl(written, recs)),
+            ):
+                with self.subTest(genome_calls_file_stop=case):
+                    with mock.patch.object(Path, target, side_effect=other):
+                        with self.assertRaises(LookupError) as ctx:
+                            call()
+                    self.assertIs(ctx.exception, other)
+                    self.assertFalse(written.exists())
+            with self.subTest(genome_calls_line_ends="lf_crlf_cr"):
+                read_back = []
+                for tag, end in (("lf", "\n"), ("crlf", "\r\n"), ("cr", "\r")):
+                    ends = tdir / f"ends_{tag}.jsonl"
+                    ends.write_bytes((end.join(rows) + end).encode())
+                    read_back.append(read_genome_calls_jsonl(ends))
+                self.assertEqual(read_back, [recs, recs, recs])
 
     def test_genome_calls_validation_requires_reason_on_non_binary_calls(self):
         gid = synthetic_genome_ids(1, seed=403)[0]
@@ -2108,6 +2164,32 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
             bad_ext_comp = {"scm:ext": {g: ("INVALID" if idx == 0 else "S") for idx, g in enumerate(ext_cohort["samples"])}}
             with self.assertRaisesRegex(BenchError, "invalid comparator call"):
                 project_onto_external_cohort(adapter, loaded_recs, ext_cohort, comparator_calls_by_genome=bad_ext_comp)
+
+            # A dataset outside M takes an I-record ID outside the cohort, and a comparator named after that ID that
+            # misses 1 genome stops with `redacted` for its name, with the ID given in any container, bytes included.
+            # A name an f-string writes from bytes that are not UTF-8 holds their printed form.
+            ext_i_id = synthetic_genome_ids(1, seed=2111, prefix="syn_ei")[0]
+            self.assertNotIn(ext_i_id, ext_cohort["samples"])
+            not_utf8_id = b"\xff" + ext_i_id.encode()
+            for form, i_arg, comp_name in (
+                ("list", lambda: [ext_i_id], f"scm_{ext_i_id}"),
+                ("generator", lambda: (g for g in [ext_i_id]), f"scm_{ext_i_id}"),
+                ("bytes_item", lambda: [ext_i_id.encode()], f"scm_{ext_i_id}"),
+                ("bytes", lambda: ext_i_id.encode(), f"scm_{ext_i_id}"),
+                ("bytearray", lambda: bytearray(ext_i_id.encode()), f"scm_{ext_i_id}"),
+                ("bytes_item_printed", lambda: [not_utf8_id], f"scm_{not_utf8_id}"),
+            ):
+                short_comp = {comp_name: {g: "S" for g in ext_cohort["samples"][1:]}}
+                with self.subTest(external_comparator_name=form):
+                    with self.assertRaises(BenchError) as ctx:
+                        project_onto_external_cohort(
+                            adapter, loaded_recs, ext_cohort, comparator_calls_by_genome=short_comp, in_m=False,
+                            i_record_genome_ids=i_arg(),
+                        )
+                    self.assertEqual(
+                        str(ctx.exception), "mycobacterium_tuberculosis__rifampin: comparator redacted missing external genome"
+                    )
+                    self.assertNotIn(ext_i_id, "".join(traceback.format_exception(ctx.exception)))
 
     def test_ruling165_finding4_all_36_held_m_datasets_require_i_ids_across_3_projections(self):
         """Ruling 165 Finding 4: all 3 pretrained projections stop when ANY of the 36 held M
@@ -2613,6 +2695,30 @@ class PretrainedExecutionAndProjectionTests(unittest.TestCase):
                         printed = "".join(traceback.format_exception(ctx.exception))
                         for gid in list(gids) + [outside_gid]:
                             self.assertNotIn(gid, printed)
+
+            # The fold file's dataset stop reads the same I-record IDs: a name that holds one prints `redacted` on
+            # either side of the stop, with the IDs given in any container, bytes included.
+            for form, i_arg in (
+                ("list", lambda: [outside_gid]),
+                ("generator", lambda: (g for g in [outside_gid])),
+                ("bytes_item", lambda: [outside_gid.encode()]),
+                ("bytes", lambda: outside_gid.encode()),
+                ("bytearray_item", lambda: (bytearray(outside_gid.encode()),)),
+            ):
+                for side, compact, export, ff, expected in (
+                    ("export_name", o_doc, dict(n_export, id=o_name), u_ff,
+                     f"fold file is for dataset {unk_ds!r}, not redacted"),
+                    ("file_name", u_doc, dict(n_export, id=unk_ds), o_ff,
+                     f"fold file is for dataset redacted, not {unk_ds!r}"),
+                ):
+                    for kind in ("fold_compact", "fold_export"):
+                        with self.subTest(fold_file_i_record_stop=side, form=form, kind=kind):
+                            with self.assertRaises(BenchError) as ctx:
+                                project(kind, compact, export, ff, None, in_m=False, i_record_genome_ids=i_arg())
+                            self.assertEqual(str(ctx.exception), expected)
+                            printed = "".join(traceback.format_exception(ctx.exception))
+                            for gid in list(gids) + [outside_gid]:
+                                self.assertNotIn(gid, printed)
 
             # The I-record argument is read once: a generator lists its IDs at the first stop and still gives them to
             # the result, and a value that is not iterable lists nothing and meets the same checks as before. A

@@ -211,12 +211,16 @@ def verify_fold_parity(
 # ------------------------------------------------------------------ fold-file plans (study-whole, time, etc.)
 
 
-def build_fold_file_plan(ex: Any, fold_file_path: Path | str, seed: int) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
+def build_fold_file_plan(
+    ex: Any, fold_file_path: Path | str, seed: int, *, listed_ids: Any = ()
+) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
     """Build outer folds from any valid grm-fold-file-v1 (study-whole, time, etc.)
-    with inner folds and boosting holdouts drawn strictly inside each outer training fold."""
+    with inner folds and boosting holdouts drawn strictly inside each outer training fold.
+    The fold file's loader reads `listed_ids`, the caller's I-record IDs as text, to print
+    `redacted` in place of a dataset name that holds one."""
     outside = _get_outside()
     dataset = ex.meta["id"]
-    ff = load_fold_file(fold_file_path, expected_dataset=dataset, sample_ids=ex.meta["samples"])
+    ff = load_fold_file(fold_file_path, expected_dataset=dataset, sample_ids=ex.meta["samples"], listed_ids=listed_ids)
 
     col = {g: i for i, g in enumerate(ex.meta["samples"])}
     roles = np.full(ex.n, -3, dtype=np.int64)
@@ -595,8 +599,9 @@ def run_trainable_dataset(
     and keeps no link to the reader's error. Each stop from the revision check to
     the I-record check prints `redacted` in place of a dataset name or selection
     role that holds one of the export's sample IDs or of the I-record IDs, read
-    as text: any iterable that is not text is read once into a list, and the
-    I-record check reads that list.
+    as text by `read_i_record_ids`: any iterable but text, bytes and a bytearray
+    is read once into a list, and the I-record check reads that list. The fold
+    file's dataset stops read the same I-record IDs.
     """
     require(adapter.mode == MODE_TRAINABLE, f"{adapter.tool}: expected trainable adapter, got {adapter.mode!r}")
 
@@ -666,7 +671,7 @@ def run_trainable_dataset(
         floor = ex.meta["min_support"]
     else:
         require(fold_file is not None, f"split {scheme!r} requires a grm-fold-file-v1 path")
-        plan, folds, ff_sha = build_fold_file_plan(ex, fold_file, seed)
+        plan, folds, ff_sha = build_fold_file_plan(ex, fold_file, seed, listed_ids=i_listed)
         require(plan["scheme"] == scheme, f"fold file scheme {plan['scheme']!r} != requested {scheme!r}")
         floor = plan["floor"]
 
