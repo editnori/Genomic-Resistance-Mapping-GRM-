@@ -264,10 +264,6 @@ def figures():
     f["c7_count"] = {
         r["pair"]: r for r in load_tsv(REF / "outside-learners" / "page-count.tsv")
         if r["decides"] == "1" and r["split"] == "lineage" and r["measure"] == "balanced_accuracy"}
-    c7_cond = load_tsv(REF / "outside-learners" / "page-conditions.tsv")
-    f["c7_met"] = {
-        arm: sorted(int(r["condition"]) for r in c7_cond if r["arm"] == arm and r["decides"] == "1" and r["met"] == "1")
-        for arm in ("xgboost", "lightgbm", "elasticnet")}
     f["c7_sets"] = datasets_species(REF / "outside-learners")
 
     # Plan blocks C1 part B, C2, C3, C4, C5 and C9
@@ -277,27 +273,8 @@ def figures():
         for line in ("10", "15", "20")}
     f["c1_sets"] = datasets_species(REF / "cohort-result")
     f["c2_sets"] = datasets_species(REF / "cap-arms")
-    f["c2_carry"] = conditions(REF / "cap-arms", "cap-all")
-    f["c3_sets"] = datasets_species(REF / "input-arms")
-    c3 = load_tsv(REF / "input-arms" / "page-conditions.tsv")
-    c3_arms = sorted({r["arm"] for r in c3})
-    f["c3_arms"] = len(c3_arms)
-    f["c3_passing"] = [a for a in c3_arms
-                       if all(r["met"] == "1" for r in c3 if r["arm"] == a and r["reading"] == "ruling 15"
-                              and r["condition"] in ("1 and 2", "3", "4", "5"))]
-    f["c3_program"] = conditions(REF / "input-arms", "program")
-    c3_species = load_tsv(REF / "input-arms" / "page-species.tsv")
-    f["c3_a"] = sum(int(r["a_datasets"]) for r in c3_species)
-    f["c3_a_species"] = sum(1 for r in c3_species if int(r["a_datasets"]) > 0)
     f["c4_sets"] = datasets_species(REF / "screen-arms")
-    c4 = load_tsv(REF / "screen-arms" / "page-conditions.tsv")
-    c4_arms = sorted({r["arm"] for r in c4})
-    f["c4_arms"] = len(c4_arms)
-    f["c4_meet_1_2"] = sum(
-        1 for a in c4_arms
-        if all(r["met"] == "1" for r in c4 if r["arm"] == a and r["decides"] == "1" and r["condition"] in ("1", "2", "1 and 2")))
     f["c5_sets"] = datasets_species(REF / "settings-arms")
-    f["c5_carry"] = {a: conditions(REF / "settings-arms", a) for a in ("search", "cutoff")}
     f["c3_entered"] = next(
         r for r in load_tsv(REF / "input-arms" / "page-count.tsv")
         if r["decides"] == "1" and r["split"] == "lineage" and r["pair"] == "program-k31"
@@ -419,13 +396,6 @@ def arm_reading(directory, arm, column="arm"):
     if not rows:
         raise AssertionError(f"no deciding conditions for {arm} in {directory}")
     return {"met": sorted(met), "missed": sorted(missed), "carry": carry}
-
-
-def conditions(directory, arm):
-    """The learners that carry an arm by ruling 15's conditions 1 and 2."""
-    row = next(r for r in load_tsv(directory / "page-conditions.tsv")
-               if r["arm"] == arm and r["reading"] == "ruling 15" and r["condition"] == "1 and 2")
-    return int(row["learners"])
 
 
 # ---------------------------------------------------------------------------------------------------------------
