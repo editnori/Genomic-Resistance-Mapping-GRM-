@@ -28,10 +28,10 @@ Scores are balanced accuracy, the mean of sensitivity and specificity, from cros
 
 | Asked | Answer | So what | Page |
 |---|---|---|---|
-| How well does the best learner do on genomes whose close relatives it never saw? | Median balanced accuracy 0.9293 on a random split (274 datasets) and 0.8768 with lineages held out (268); the paired median drop is 0.0377, and 116 of 268 lose over 5 points | Trust the lineage figure; the random one leans on close relatives | [release-summary.md](docs/release-summary.md) |
+| How well does the best learner do on genomes whose close relatives it never saw? | Median 0.9293 on a random split (274 datasets) and 0.8768 with lineages held out (268); paired median drop 0.0377; 116 of 268 lose over 5 points | Trust the lineage figure; the random one leans on close relatives | [release-summary.md](docs/release-summary.md) |
 | Which learner is best? | On unseen lineages SCM 0.8708, CART 0.8684, lasso 0.8565, GBT 0.8409, RF 0.8124 (268 datasets each); SCM's paired gap to CART (0.0026) and to lasso (0.0046) does not clear zero | The top 3 cannot be told apart, so the learner is not the limit | [release-summary.md](docs/release-summary.md) |
-| Is any dataset good enough for a lab? | 0 of 268 are shown to meet VME ≤1.5% and ME ≤3% by 95% intervals (239 shown to miss, 29 not decided); 14 of 268 meet FDA 2009 guidance wording | Research use only | [release-summary.md](docs/release-summary.md) |
-| Does learning beat the known-gene rule? | The rule is ahead or within 2 points on 108 of 249 datasets (74 of 80 where the rule scores ≥0.85); the learner is ahead by over 2 points on 141 of 249 | Each wins somewhere | [release-summary.md](docs/release-summary.md) |
+| Is any dataset good enough for a lab? | 0 of 268 are shown to meet VME ≤1.5% and ME ≤3% by 95% intervals (239 shown to miss, 29 undecided); 14 of 268 meet FDA 2009 guidance wording | Research use only | [release-summary.md](docs/release-summary.md) |
+| Does learning beat the known-gene rule? | Rule ahead or within 2 points on 108 of 249 datasets (74 of 80 where it scores ≥0.85); learner ahead by over 2 points on 141 of 249 | Each wins somewhere | [release-summary.md](docs/release-summary.md) |
 | Do other input settings help, in 4 species? | No single change is shown better than the default across 49 answered datasets (cap-4000 better 31 of 49; cap-1000 worse 25 of 33; budget-1000 worse 37 of 49) | The release keeps its settings | [input-comparison-runner.md](docs/input-comparison-runner.md) |
 | Where a learner misses and AMRFinderPlus does not, why? | The input lacks what the program reads on 107 of 177 miss pairs | Other inputs were tested first | [refit-result.md](docs/refit-result.md) |
 | Does a learner choose the same features from fold to fold? | Across lineage folds a learner's chosen features overlap by a median of 0.050 to 0.183 on 238 datasets | A model's features are not markers | [refit-result.md](docs/refit-result.md) |
@@ -90,7 +90,7 @@ The assumption plan fixed a rule for each change before any fit. A change passes
 | Outside learner: LightGBM 4.6.0, in place of GRM's boosted trees | 233 | 23 | Better on 62 of 232 datasets by a median of 0.003; passes conditions 1 to 5; the maintainer rules next | GRM's boosted trees, until the maintainer rules | [outside-learners-result.md](docs/outside-learners-result.md) |
 | Outside learner: an elastic net, scikit-learn 1.7.2, in place of GRM's lasso | 233 | 23 | Better on 71 of 232 datasets by a median of 0.006; passes conditions 1 to 5; the maintainer rules next | GRM's lasso, until the maintainer rules | [outside-learners-result.md](docs/outside-learners-result.md) |
 
-## Takeaways
+## Lessons
 
 1. The easy test flatters: 92.9% on a random split falls to 87.7% on unseen lineages, and further on new studies and later dates.
 2. The learner is not the limit: the top 3 of 5 cannot be told apart, and outside learners gain little.
@@ -101,7 +101,7 @@ The assumption plan fixed a rule for each change before any fit. A change passes
 
 ## Tools
 
-| Tool | What it does | Size | Page |
+| Tool | Job | Size | Page |
 |---|---|---|---|
 | Pipeline, `grm` | Downloads the lab records and genomes, builds the datasets, scores the learners and writes the reports | 14 stages | [Stages](#stages) |
 | Site | Shows each report: scores, gene and panel evidence, and MIC predictions | 1 site | [genomicresistance.com](https://genomicresistance.com) |

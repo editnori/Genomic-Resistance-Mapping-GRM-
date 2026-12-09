@@ -24,7 +24,7 @@ REV14 = REF / "release-summary" / "rev14-274-20261112"
 BARRED = {"scripts/sampling-audit/README.md", "docs/species-check.md"}
 
 # The headings of parts 1 to 8 and the first heading of part 9.
-PARTS = ["Numbers", "Answers", "Compared", "Changes", "Takeaways", "Tools", "Open"]
+PARTS = ["Numbers", "Answers", "Compared", "Changes", "Lessons", "Tools", "Open"]
 FIRST_WORKING = "Use"
 
 # Each result page backs at least 1 row of parts 3 to 5, one question a row; the release summary backs exactly 4.
@@ -459,10 +459,10 @@ def build_answers(f):
     return [
         "| Asked | Answer | So what | Page |",
         "|---|---|---|---|",
-        f"| How well does the best learner do on genomes whose close relatives it never saw? | Median balanced accuracy "
+        f"| How well does the best learner do on genomes whose close relatives it never saw? | Median "
         f"{f4(m['best:random']['value'])} on a random split ({m['best:random']['n']} datasets) and "
-        f"{f4(m['best:lineage']['value'])} with lineages held out ({m['best:lineage']['n']}); the paired median drop is "
-        f"{f4(g['best:gap']['value'])}, and {s['best']['drop_over_5pt']} of {s['best']['n_both']} lose over "
+        f"{f4(m['best:lineage']['value'])} with lineages held out ({m['best:lineage']['n']}); paired median drop "
+        f"{f4(g['best:gap']['value'])}; {s['best']['drop_over_5pt']} of {s['best']['n_both']} lose over "
         f"{key_number(s['best'], 'drop_over_5pt')} points "
         f"| Trust the lineage figure; the random one leans on close relatives | [release-summary.md](docs/release-summary.md) |",
         f"| Which learner is best? | On unseen lineages SCM {f4(m['scm:lineage']['value'])}, CART "
@@ -472,13 +472,13 @@ def build_answers(f):
         f"| The top 3 cannot be told apart, so the learner is not the limit | [release-summary.md](docs/release-summary.md) |",
         f"| Is any dataset good enough for a lab? | {eb['shown_to_meet_both']} of {eb['n']} are shown to meet VME "
         f"≤{bars['vme_bar'] * 100:.1f}% and ME ≤{bars['me_bar'] * 100:.0f}% by 95% intervals ({eb['shown_to_miss_one']} "
-        f"shown to miss, {eb['not_decided']} not decided); {gb['meets_wording']} of {gb['n']} meet FDA 2009 guidance wording "
+        f"shown to miss, {eb['not_decided']} undecided); {gb['meets_wording']} of {gb['n']} meet FDA 2009 guidance wording "
         f"| Research use only | [release-summary.md](docs/release-summary.md) |",
-        f"| Does learning beat the known-gene rule? | The rule is ahead or within "
+        f"| Does learning beat the known-gene rule? | Rule ahead or within "
         f"{key_number(c_all, 'rule_ahead_or_within_2pt_lineage')} points on "
         f"{c_all['rule_ahead_or_within_2pt_lineage']} of {c_all['with_a_lineage_score']} datasets "
-        f"({c_hi['rule_ahead_or_within_2pt_lineage']} of {c_hi['with_a_lineage_score']} where the rule scores ≥{band_floor}); the "
-        f"learner is ahead by over {key_number(c_all, 'rule_ahead_or_within_2pt_lineage')} points on {c_all['with_a_lineage_score'] - c_all['rule_ahead_or_within_2pt_lineage']} "
+        f"({c_hi['rule_ahead_or_within_2pt_lineage']} of {c_hi['with_a_lineage_score']} where it scores ≥{band_floor}); "
+        f"learner ahead by over {key_number(c_all, 'rule_ahead_or_within_2pt_lineage')} points on {c_all['with_a_lineage_score'] - c_all['rule_ahead_or_within_2pt_lineage']} "
         f"of {c_all['with_a_lineage_score']} | Each wins somewhere | [release-summary.md](docs/release-summary.md) |",
         f"| Do other input settings help, in {f['h1_species']} species? | No single change is shown better than the default "
         f"across {f['h1_answered']} answered datasets (cap-4000 better {a['cap-4000']['better']} of "
@@ -682,7 +682,7 @@ def build_changes(f):
     return rows
 
 
-def build_takeaways(f, rows):
+def build_lessons(f, rows):
     m = f["unc"]["medians"]
     eb = f["unc"]["error_bars"]["rows"]["best:lineage"]
     ov = f["overlap"]
@@ -702,7 +702,7 @@ def build_takeaways(f, rows):
 
 def build_tools(rows):
     return [
-        "| Tool | What it does | Size | Page |",
+        "| Tool | Job | Size | Page |",
         "|---|---|---|---|",
         f"| Pipeline, `grm` | Downloads the lab records and genomes, builds the datasets, scores the learners and writes "
         f"the reports | {rows['stages']} stages | [Stages](#stages) |",
@@ -745,7 +745,7 @@ def build_head(text):
         "screen": build_screen(f),
         "Compared": "\n".join(build_compared(f)),
         "Changes": "\n".join(build_changes(f)),
-        "Takeaways": "\n".join(build_takeaways(f, rows)),
+        "Lessons": "\n".join(build_lessons(f, rows)),
         "Tools": "\n".join(build_tools(rows)),
     }
 
@@ -864,8 +864,8 @@ class Rows(unittest.TestCase):
             with self.subTest(row=row[0][:40]):
                 self.assertNotIn(" or ", row[0])
 
-    def test_takeaways_are_six_or_fewer(self):
-        items = [line for line in part(self.text, "Takeaways").split("\n") if re.match(r"\d+\. ", line)]
+    def test_lessons_are_six_or_fewer(self):
+        items = [line for line in part(self.text, "Lessons").split("\n") if re.match(r"\d+\. ", line)]
         self.assertTrue(0 < len(items) <= 6)
 
 
