@@ -425,7 +425,15 @@ pub struct Forest {
     pub trees: Vec<Tree>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// `fit_forest` calls on this thread, so a test sees a fit repeated.
+    pub(crate) static FOREST_FITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn fit_forest(x: &BitMatrix, y: &Bits, train: &Bits, params: &ForestParams) -> Forest {
+    #[cfg(test)]
+    FOREST_FITS.with(|n| n.set(n.get() + 1));
     let members: Vec<usize> = train.iter_ones().collect();
     let take = ((members.len() as f64) * params.subsample).round() as usize;
     let max_features = ((x.rows as f64).sqrt().ceil() as usize).max(1);

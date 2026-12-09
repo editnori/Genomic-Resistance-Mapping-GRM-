@@ -584,6 +584,28 @@ enum Command {
             ]
         )]
         exp_selective: Option<PathBuf>,
+        /// Off by default (docs/prediction-contract.md, Saved models): write
+        /// each dataset's final forest, boosted model and lasso whole, with a
+        /// k-mer for every feature they use, to <dir>/<dataset>.models.json,
+        /// for `grm predict --models`. Reports and every fit are those of a
+        /// run without it. Needs --force, so no kept report skips its file.
+        /// Refused beside --fold-file, --exp-mic, --exp-cohort,
+        /// --exp-inputs, --exp-screen, --exp-floor and --exp-settings, which
+        /// write no report or fit no report's final models.
+        #[arg(
+            long,
+            requires = "force",
+            conflicts_with_all = [
+                "fold_file",
+                "exp_mic",
+                "exp_cohort",
+                "exp_inputs",
+                "exp_screen",
+                "exp_floor",
+                "exp_settings",
+            ]
+        )]
+        save_models: Option<PathBuf>,
     },
     /// Run fetch, count, structure, matrix, and learn for each species, then
     /// build the report. Stages skip work that is already on disk.
@@ -721,6 +743,11 @@ enum Command {
         /// whose published form is not a complete model is refused.
         #[arg(long, value_enum, value_delimiter = ',')]
         learners: Vec<LearnerArg>,
+        /// The report's saved models (`grm learn --save-models`): adds the
+        /// forest (rf), boosted model (gbt) and whole lasso, once the file
+        /// is held to the report. Rows then name grm-predict-2.
+        #[arg(long)]
+        models: Option<PathBuf>,
         /// Output file; standard output when omitted.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -1179,8 +1206,12 @@ fn run(cli: Cli) -> Result<()> {
             exp_floor,
             exp_settings_folds,
             exp_selective,
+            save_models,
             ..
         } => {
+            if let Some(dir) = &save_models {
+                grm::saved_models::enable(dir)?;
+            }
             let cfg = learn_config(screened_features, seed, learner_seed, exp_tie_rule.into());
             // Every species is checked before the first fit or trace line.
             for s in &species {
@@ -1355,8 +1386,17 @@ fn run(cli: Cli) -> Result<()> {
             kset,
             matrix,
             learners,
+            models,
             out,
-        } => predict(&report, &fasta, &kset, matrix.as_deref(), &learners, out),
+        } => predict(
+            &report,
+            &fasta,
+            &kset,
+            matrix.as_deref(),
+            models.as_deref(),
+            &learners,
+            out,
+        ),
         Command::Report { kover } => report(&layout, &kover),
         Command::Export {
             species,
@@ -2581,6 +2621,8 @@ impl From<MicArmArg> for grm::learn::micplan::Arm {
 enum LearnerArg {
     Scm,
     Cart,
+    Rf,
+    Gbt,
     Lasso,
 }
 
@@ -2589,6 +2631,8 @@ impl From<LearnerArg> for grm::predict::Learner {
         match l {
             LearnerArg::Scm => Self::Scm,
             LearnerArg::Cart => Self::Cart,
+            LearnerArg::Rf => Self::Rf,
+            LearnerArg::Gbt => Self::Gbt,
             LearnerArg::Lasso => Self::Lasso,
         }
     }
@@ -2602,6 +2646,7 @@ fn predict(
     fasta: &[PathBuf],
     kset: &[PathBuf],
     matrix: Option<&std::path::Path>,
+    models: Option<&std::path::Path>,
     learners: &[LearnerArg],
     out: Option<PathBuf>,
 ) -> Result<()> {
@@ -2610,6 +2655,9 @@ fn predict(
         "give genomes with --fasta or --kset"
     );
     let mut model = grm::predict::Model::load(report)?;
+    if let Some(path) = models {
+        model.attach_saved(path)?;
+    }
     let requested: Vec<grm::predict::Learner> = learners.iter().map(|&l| l.into()).collect();
     let learners = model.learners(&requested)?;
     for (learner, why) in &model.incomplete {
@@ -8000,5 +8048,34 @@ mod tests {
         assert_eq!(summary["sealed_set_status"], grm::dedup::SEALED_SET_STATUS);
         assert_eq!(summary["funnel"]["total_queries"], 1);
         assert_eq!(summary["funnel"]["certified_clean"], 1);
+    }
+
+    /// `grm learn --save-models` needs --force, so no kept report skips its
+    /// file, and is refused beside the experiments that write no report or
+    /// fit no report's final models.
+    #[test]
+    fn save_models_needs_force_and_is_refused_beside_the_reportless_experiments() {
+        use clap::error::ErrorKind::{ArgumentConflict, MissingRequiredArgument};
+        let parse = |extra: &[&str]| {
+            let base = ["grm", "learn", "--species", "s", "--save-models", "out"];
+            Cli::try_parse_from(base.iter().chain(extra))
+                .map(|_| ())
+                .map_err(|e| e.kind())
+        };
+        assert_eq!(parse(&["--force"]), Ok(()));
+        assert_eq!(parse(&["--force", "--exp-tie-rule", "exact"]), Ok(()));
+        assert_eq!(parse(&[]), Err(MissingRequiredArgument));
+        for flag in [
+            ["--fold-file", "f"],
+            ["--exp-mic", "released"],
+            ["--exp-cohort", "c"],
+            ["--exp-inputs", "program"],
+            ["--exp-screen", "cmh"],
+            ["--exp-floor", "3"],
+            ["--exp-settings", "d"],
+        ] {
+            let args = ["--force", flag[0], flag[1]];
+            assert_eq!(parse(&args), Err(ArgumentConflict), "{}", flag[0]);
+        }
     }
 }

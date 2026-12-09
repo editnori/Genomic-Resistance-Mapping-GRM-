@@ -642,6 +642,12 @@ pub(crate) fn fit_traced(
     fit_inner(x, obj, fit_mask, valid, features, params, early_stop, None)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Boosted fits on this thread, so a test sees a fit repeated.
+    pub(crate) static GBT_FITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fit_inner(
     x: &BitMatrix,
@@ -653,6 +659,8 @@ fn fit_inner(
     early_stop: bool,
     init: Option<&[f64]>,
 ) -> (Gbt, Vec<f64>) {
+    #[cfg(test)]
+    GBT_FITS.with(|n| n.set(n.get() + 1));
     if let Objective::AftInterval { sigma, .. } = obj {
         assert!(
             sigma.is_finite() && *sigma > 0.0,

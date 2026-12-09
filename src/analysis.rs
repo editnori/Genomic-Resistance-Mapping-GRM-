@@ -331,7 +331,7 @@ pub fn base64(words: &[u64]) -> String {
 }
 
 /// Feature ids the final models refer to, in a fixed order of importance.
-fn model_features(m: &FinalModels) -> BTreeSet<u32> {
+pub(crate) fn model_features(m: &FinalModels) -> BTreeSet<u32> {
     let mut f = BTreeSet::new();
     for (rule, step) in m.scm.rules.iter().zip(&m.scm.steps) {
         f.insert(rule.feature);
@@ -880,13 +880,34 @@ fn analyze_dataset_as(
         &input.contigs,
         writes,
     )?;
-    let features = notes
+    let features: Vec<FeatureCard> = notes
         .into_iter()
         .map(|note| {
             let bits = base64(ds.x.row(note.feature as usize));
             FeatureCard { note, bits }
         })
         .collect();
+    // `grm learn --save-models`, off by default: the final forest, boosted
+    // model and lasso whole, in a file of their own. No report field moves.
+    if let Some(dir) = crate::saved_models::dir() {
+        let kept = out
+            .kept
+            .as_ref()
+            .with_context(|| format!("{}: the evaluation kept no final models", spec.id))?;
+        save_models(
+            &dir,
+            layout,
+            &input.matrix,
+            &input.contigs,
+            &ds,
+            &spec.id,
+            cfg,
+            &fingerprint,
+            kept,
+            out.finals.lasso.as_ref(),
+            &features,
+        )?;
+    }
 
     let n_kmers: u64 = (0..ds.n_features())
         .flat_map(|f| {
@@ -961,6 +982,49 @@ fn analyze_dataset_as(
         )?;
     }
     Ok(Some(report))
+}
+
+/// Writes the dataset's final forest, boosted model and lasso, as `out`
+/// kept them, to `dir` (`crate::saved_models`). A feature the report lists
+/// keeps the report's k-mer; the others get theirs by `annotate`'s rule.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_models(
+    dir: &std::path::Path,
+    layout: &Layout,
+    matrix: &FeatureMatrix,
+    contigs: &HashMap<String, u32>,
+    ds: &Dataset,
+    dataset: &str,
+    cfg: &EvalConfig,
+    fingerprint: &str,
+    kept: &eval::KeptModels,
+    lasso: Option<&crate::learn::lasso::LassoModel>,
+    cards: &[FeatureCard],
+) -> Result<std::path::PathBuf> {
+    let used = crate::saved_models::used(&kept.forest, &kept.gbt, lasso);
+    let mut kmers: BTreeMap<u32, (usize, String)> = cards
+        .iter()
+        .filter(|c| used.contains(&c.note.feature))
+        .map(|c| (c.note.feature, (c.note.n_kmers, c.note.kmer.clone())))
+        .collect();
+    let rest: BTreeSet<u32> = used
+        .iter()
+        .copied()
+        .filter(|f| !kmers.contains_key(f))
+        .collect();
+    kmers.extend(annotate::feature_kmers_as_listed(
+        layout, matrix, ds, &rest, contigs,
+    )?);
+    let saved = crate::saved_models::SavedModels::new(
+        dataset,
+        cfg,
+        fingerprint,
+        matrix.summary.k,
+        kept,
+        lasso,
+        &kmers,
+    )?;
+    saved.write(dir)
 }
 
 /// What `evaluate` reads for one dataset.
@@ -2623,6 +2687,15 @@ fn analyze_species_as(
                 // dataset, so one left from an earlier cohort has to go.
                 if remove_if_present(&path).with_context(|| format!("remove {}", path.display()))? {
                     eprintln!("    {}: removed its earlier report", spec.id);
+                }
+                // So do its saved models, with --save-models.
+                if let Some(dir) = crate::saved_models::dir() {
+                    let saved = crate::saved_models::path(&dir, &spec.id);
+                    if remove_if_present(&saved)
+                        .with_context(|| format!("remove {}", saved.display()))?
+                    {
+                        eprintln!("    {}: removed its earlier saved models", spec.id);
+                    }
                 }
                 // Remove earlier selective-calling outputs for this dataset too
                 // so summarize.py does not write rows for a dataset with no report.
