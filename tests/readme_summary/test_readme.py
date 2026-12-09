@@ -270,6 +270,10 @@ def figures():
     f["cap_all"], f["cap_release"] = (int(x.replace(",", "")) for x in caps.groups())
     f["c1_line_names"] = sorted({r["line"] for r in load_tsv(REF / "cohort-result" / "page-deciding.tsv")
                                  if r["row"] == "learner"}, key=int)
+    f["c1_release_line"] = next(
+        r["min_class"] for r in load_tsv(REF / "cohort-result" / "part-a-lines.tsv")
+        if r["added_to_the_277"] == "0" and r["removed_from_the_277"] == "0"
+        and int(r["datasets"]) == path["species"]["datasets_curated"])
     f["c9_sets"] = datasets_species(REF / "served-pick")
     f["c9"] = next(r for r in load_tsv(REF / "served-pick" / "page-count.tsv")
                    if r["answer"] == "read" and r["split"] == "lineage" and r["measure"] == "balanced_accuracy")
@@ -568,7 +572,7 @@ def build_changes(f):
     if len(lines) != 3:
         raise AssertionError(f"C1 lines changed: {lines}")
     e3 = f["c3_entered"]
-    min_class = load_json(DATA / "clindamycin-labels.json")["min_class"]
+    min_class = f["c1_release_line"]
     return [
         "| Change | Datasets | Species | Result by the plan's rule | The release keeps | Page |",
         "|---|---|---|---|---|---|",
