@@ -30,6 +30,7 @@ import sys
 import tempfile
 import traceback
 import unittest
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from unittest import mock
 
@@ -42,7 +43,9 @@ from scripts.bench.protocol import (
     TIME_PROVENANCE_EXTERNAL_RETRO,
     TIME_PROVENANCE_RETRO_MODERN_DB,
     TIME_PROVENANCE_RETRO_SAME_DB,
+    canonical_json_bytes,
     load_adapter,
+    sha256_bytes,
     sha256_file,
 )
 from scripts.bench.run_lambda import (
@@ -55,6 +58,7 @@ from scripts.bench.run_lambda import (
     _format_caught_exception_once,
     _format_fallback_outcome,
     _is_zero_system_exit,
+    _respellings,
     _safe_str_value,
     _safe_type_name,
     _verify_resume_mark,
@@ -1014,6 +1018,44 @@ class LambdaRunnerTests(unittest.TestCase):
                 odd_text = "synth zz\\qq"
                 self.assertEqual(scrub_genome_ids(odd_text, {_ReprStr(later_id)}), "synth [genome_id]")
                 self.assertEqual(scrub_genome_ids(odd_text, {later_id}), odd_text)
+            # The kept spellings go again only to a set of plain str IDs equal to the kept one. A smaller set leaves
+            # the repr of an ID that only the kept set holds, and an equal set of str subclasses gets the spellings of
+            # its own repr. IDs given as a generator, a map, a list iterator, or a list or generator that also holds a
+            # value that cannot be hashed, are read whole: each ID, as given and as its repr, scrubs as for a set.
+            later_text = f"synth {later_id!r}"
+            every_id = sorted(esc_known | {later_id})
+            every_text = " ".join(f"{gid} {gid!r}" for gid in every_id)
+            every_scrubbed = scrub_genome_ids(every_text, set(every_id))
+            for gid in every_id:
+                assert_no_spelling(gid, every_scrubbed)
+            with self.subTest(spellings="a subset of the kept set"):
+                kept = esc_known | {later_id}
+                self.assertEqual(scrub_genome_ids(later_text, kept), "synth '[genome_id]'")
+                self.assertEqual(scrub_genome_ids(later_text, kept - {later_id}), later_text)
+            with self.subTest(spellings="an equal set of str subclasses after the plain set"):
+                self.assertEqual(scrub_genome_ids(later_text, {later_id}), "synth '[genome_id]'")
+                self.assertEqual({_ReprStr(later_id)}, {later_id})
+                self.assertEqual(scrub_genome_ids(odd_text, {_ReprStr(later_id)}), "synth [genome_id]")
+            for form, make_ids in (
+                ("a generator", lambda: (gid for gid in every_id)),
+                ("a map", lambda: map(str, every_id)),
+                ("a list iterator", lambda: iter(every_id)),
+                ("a list that holds a value that cannot be hashed", lambda: [["synth"], *every_id]),
+                ("a generator that holds a value that cannot be hashed", lambda: (g for g in [["synth"], *every_id])),
+            ):
+                with self.subTest(spellings=form):
+                    self.assertEqual(scrub_genome_ids(every_text, make_ids()), every_scrubbed)
+            # A 2nd call with IDs equal to the kept set, as a set or as a dict's keys view, builds no spellings.
+            with self.subTest(spellings="an equal set and a keys view after the kept set"):
+                kept = esc_known | {later_id}
+                scrub_genome_ids(later_text, {later_id})
+                with mock.patch("scripts.bench.run_lambda._respellings", wraps=_respellings) as built:
+                    self.assertEqual(scrub_genome_ids(later_text, kept), "synth '[genome_id]'")
+                self.assertGreater(built.call_count, 0)
+                for same_ids in (set(kept), dict.fromkeys(kept).keys()):
+                    with mock.patch("scripts.bench.run_lambda._respellings", wraps=_respellings) as built:
+                        self.assertEqual(scrub_genome_ids(later_text, same_ids), "synth '[genome_id]'")
+                    self.assertEqual(built.call_count, 0, type(same_ids).__name__)
 
     def test_ruling165_finding8_and_p5_folder_component_id_refused_and_exception_scrubbed(self):
         """Ruling 165 Finding 8 + kills P5 (F44):
@@ -8973,6 +9015,199 @@ class LambdaRunnerTests(unittest.TestCase):
                     (str(unreadable_dir), f"secret_unreadable_dir_{target_gid}", "item.bin", target_gid),
                 )
 
+            # A payload value whose own code raises an OS error stops with the role, the nearest builtin OS error
+            # class and the system's text for the error's number, empty __cause__ and __context__, and no part of the
+            # path, at each place the payload's code runs: a repr, a dict key's str in the sort or after it, a key's
+            # ordering in the dict sort, the set sort and the JSON writer, a dataclass field's read, the iteration of
+            # a list, tuple, set or dict subclass, and 2 levels down. Each place raises its own error, then each error
+            # a raiser can shape: 1 argument, a 2nd file name, a reason text it wrote, an errno that is no int, a class
+            # whose name holds a made-up ID glued to letters, under a parent named like another builtin class, and a
+            # class whose metaclass replaces its MRO with one that raises.
+            value_path = str(tdir / f"secret_value_{target_gid}" / "value_leaf.bin")
+            second_path = str(tdir / f"secret_second_{target_gid}" / "second_leaf.bin")
+            value_parts = (
+                value_path,
+                f"secret_value_{target_gid}",
+                "value_leaf.bin",
+                target_gid,
+                second_path,
+                f"secret_second_{target_gid}",
+                "second_leaf.bin",
+            )
+            named_like_builtin = type("PermissionError", (FileNotFoundError,), {})
+            glued_error = type(f"Synth{target_gid}Gone", (named_like_builtin,), {})
+
+            class _MroOpens(type):
+                @property
+                def __mro__(cls) -> tuple:
+                    raise FileNotFoundError(2, "No such file or directory", value_path)
+
+            mro_error = _MroOpens("SynthMroGone", (FileNotFoundError,), {})
+            error_kind: list = [None]
+
+            def value_error(own: OSError) -> OSError:
+                return own if error_kind[0] is None else error_kind[0]()
+
+            class _ReprOpens:
+                def __repr__(self) -> str:
+                    raise value_error(FileNotFoundError(2, "No such file or directory", value_path))
+
+            class _KeyOpens:
+                def __init__(self, good_calls: int) -> None:
+                    self.good_calls = good_calls
+
+                def __str__(self) -> str:
+                    if self.good_calls == 0:
+                        raise value_error(PermissionError(13, "Permission denied", value_path))
+                    self.good_calls -= 1
+                    return "synth_key"
+
+            def keys_whose_order_opens(in_dict_sort: bool) -> dict:
+                str_calls: list[int] = []
+
+                class _OrderOpens(str):
+                    armed = False
+
+                    def __lt__(self, other: str) -> bool:
+                        if self.armed or getattr(other, "armed", False):
+                            raise value_error(NotADirectoryError(20, "Not a directory", value_path))
+                        return str.__lt__(self, other)
+
+                class _OrderKey:
+                    def __init__(self, text: str) -> None:
+                        self.text = text
+
+                    def __str__(self) -> str:
+                        # The dict sort reads each key's str once, so only the keys read after it can raise, unless
+                        # the dict sort's own compares raise too.
+                        str_calls.append(1)
+                        key = _OrderOpens(self.text)
+                        key.armed = in_dict_sort or len(str_calls) > 2
+                        return key
+
+                return {_OrderKey("a"): 1, _OrderKey("b"): 2}
+
+            class _HashableDict(dict):
+                __hash__ = object.__hash__
+
+            @dataclass
+            class _FieldOpens:
+                value: int = 0
+
+                def __getattribute__(self, name: str) -> object:
+                    if name == "value":
+                        raise value_error(IsADirectoryError(21, "Is a directory", value_path))
+                    return object.__getattribute__(self, name)
+
+            def iteration_opens(base: type, method: str, items: object) -> object:
+                def opens(self: object) -> object:
+                    raise value_error(FileNotFoundError(2, "No such file or directory", value_path))
+
+                return type("_IterationOpens", (base,), {method: opens})(items)
+
+            not_found = "FileNotFoundError: No such file or directory"
+            not_a_dir = "NotADirectoryError: Not a directory"
+            denied = "PermissionError: Permission denied"
+            value_cases = (
+                ("repr", lambda: {"x": _ReprOpens()}, not_found),
+                ("key in the sort", lambda: {_KeyOpens(0): 1, "b": 2}, denied),
+                ("key after the sort", lambda: {_KeyOpens(1): 1}, denied),
+                ("key order in the dict sort", lambda: keys_whose_order_opens(True), not_a_dir),
+                ("key order in the set sort", lambda: {"x": {_HashableDict(keys_whose_order_opens(False))}}, not_a_dir),
+                ("key order in the JSON writer", lambda: keys_whose_order_opens(False), not_a_dir),
+                ("field", lambda: {"x": _FieldOpens()}, "IsADirectoryError: Is a directory"),
+                ("list iteration", lambda: {"x": iteration_opens(list, "__iter__", [1])}, not_found),
+                ("tuple iteration", lambda: {"x": iteration_opens(tuple, "__iter__", (1,))}, not_found),
+                ("set iteration", lambda: {"x": iteration_opens(set, "__iter__", {1})}, not_found),
+                ("dict items", lambda: {"x": iteration_opens(dict, "items", {"a": 1})}, not_found),
+                ("nested", lambda: {"x": [{"y": _ReprOpens()}]}, not_found),
+            )
+            error_kinds = (
+                ("its own", None, None),
+                ("1 argument", lambda: OSError(value_path), "OSError: os error"),
+                (
+                    "a 2nd file name",
+                    lambda: OSError(2, "No such file or directory", value_path, None, second_path),
+                    not_found,
+                ),
+                ("a reason the raiser wrote", lambda: PermissionError(13, f"synth {value_path}"), denied),
+                ("an errno that is no int", lambda: OSError("synth", value_path), "OSError: os error"),
+                ("an ID in the class name", lambda: glued_error(2, "No such file or directory", value_path), not_found),
+                ("an MRO that raises", lambda: mro_error(2, "No such file or directory", value_path), not_found),
+            )
+            for kind_index, (kind, make_error, kind_reason) in enumerate(error_kinds):
+                error_kind[0] = make_error
+                for case_index, (value_case, make_value, own_reason) in enumerate(value_cases):
+                    value_stop = f"refused: unit payload value cannot be read ({kind_reason or own_reason})"
+                    with self.subTest(payload_value=value_case, error=kind, layer="direct"):
+                        with self.assertRaises(BenchError) as cm_value:
+                            hash_unit_payload(make_value())
+                        exc_v = cm_value.exception
+                        self.assertEqual(str(exc_v), value_stop)
+                        self.assertIsNone(exc_v.__cause__)
+                        self.assertIsNone(exc_v.__context__)
+                        tb_v = "".join(traceback.format_exception(type(exc_v), exc_v, exc_v.__traceback__))
+                        for part in value_parts:
+                            self.assertNotIn(part, tb_v)
+                    with self.subTest(payload_value=value_case, error=kind, layer="runner"):
+                        value_out = tdir / f"out_value_{kind_index}_{case_index}"
+                        value_calls: list[str] = []
+                        with self.assertRaises(BenchError) as cm_value_run:
+                            make_runner(value_out).run(
+                                [WorkUnit("u_value", make_value())],
+                                lambda u, e, rd: (value_calls.append(u.unit_id), rd / "x.json")[1],
+                            )
+                        exc_vr = cm_value_run.exception
+                        self.assertEqual(str(exc_vr), value_stop)
+                        self.assertIsNone(exc_vr.__cause__)
+                        self.assertIsNone(exc_vr.__context__)
+                        self.assertEqual(value_calls, [])
+                        self.assertFalse((value_out / "DONE").exists())
+                        value_failed = (value_out / "FAILED").read_text(encoding="utf-8")
+                        self.assertEqual(value_failed, f"step=preflight\nerror={value_stop}\n")
+                        tb_vr = "".join(traceback.format_exception(type(exc_vr), exc_vr, exc_vr.__traceback__))
+                        for part in value_parts:
+                            self.assertNotIn(part, tb_vr)
+            error_kind[0] = None
+
+            # An error that is not an OS error passes through: a ValueError keeps its type and its text is the run's
+            # stop, and a payload that nests past the recursion limit raises RecursionError. A payload whose keys,
+            # field and repr raise nothing hashes to the digest of its canonical form.
+            class _ReprFails:
+                def __repr__(self) -> str:
+                    raise ValueError("synth value error")
+
+            with self.subTest(payload_value="repr raises ValueError", layer="direct"):
+                with self.assertRaises(ValueError):
+                    hash_unit_payload({"x": _ReprFails()})
+            with self.subTest(payload_value="repr raises ValueError", layer="runner"):
+                value_error_out = tdir / "out_value_value_error"
+                with self.assertRaises(BenchError) as cm_value_error:
+                    make_runner(value_error_out).run([WorkUnit("u_value", {"x": _ReprFails()})], lambda u, e, rd: None)
+                self.assertEqual(str(cm_value_error.exception), "synth value error")
+                value_error_failed = (value_error_out / "FAILED").read_text(encoding="utf-8")
+                self.assertEqual(value_error_failed, "step=preflight\nerror=synth value error\n")
+            deep_value: list = []
+            for _ in range(sys.getrecursionlimit() + 1):
+                deep_value = [deep_value]
+            with self.subTest(payload_value="nests too deep", layer="direct"):
+                with self.assertRaises(RecursionError):
+                    hash_unit_payload(deep_value)
+
+            @dataclass
+            class _CleanField:
+                value: int = 1
+
+            class _CleanTag:
+                def __repr__(self) -> str:
+                    return "_CleanTag()"
+
+            with self.subTest(payload_value="clean keys, field and repr"):
+                self.assertEqual(
+                    hash_unit_payload({3: _CleanTag(), "b": [_CleanField()]}),
+                    sha256_bytes(canonical_json_bytes({"3": {"__repr__": "_CleanTag()"}, "b": [{"value": 1}]})),
+                )
+
             # Helpers for rows 6 to 21: `runs` expects DONE and the given executor calls;
             # `stops` expects the given text, no DONE and 0 executor calls.
             link_calls: list[str] = []
@@ -9591,7 +9826,7 @@ class LambdaRunnerTests(unittest.TestCase):
             self.assertEqual(len(listings), 2)
             # The same walk, given the relative path "d" from climb/a/b, where d holds a directory link that climbs
             # past the working directory as ../../../top: the link reaches climb/top, as it does for the absolute
-            # path, and not the other top beside the working directory.
+            # path, and not the other top inside the working directory.
             climb = tdir / "climb"
             (climb / "a" / "b" / "d").mkdir(parents=True)
             (climb / "top").mkdir()

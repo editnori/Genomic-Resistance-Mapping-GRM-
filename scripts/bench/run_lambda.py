@@ -37,7 +37,7 @@ import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, NoReturn
+from typing import Any, Callable, Iterable, NoReturn
 
 # Allow direct invocation (`python3 -I scripts/bench/run_lambda.py`) as well as
 # module invocation (`python3 -s -B -m scripts.bench.run_lambda`) from repo root.
@@ -126,15 +126,19 @@ def _respellings(text: str) -> set[str]:
 _last_spellings: tuple[frozenset[str], frozenset[str]] | None = None
 
 
-def _known_id_spellings(known_genome_ids: set[str]) -> frozenset[str]:
+def _known_id_spellings(known_genome_ids: Iterable[str]) -> frozenset[str]:
     """Each known genome ID, and for an ID that holds a character `_respellings` escapes, its spellings 2 levels deep.
 
     Level 1 is the ID's `_respellings`. Level 2 is the `_respellings` of each level 1 spelling: a `repr` of a `repr`,
     JSON inside JSON, and their mixes. Every other ID is spelled the same at both levels, so it gets none. A run reads
-    every text against 1 set, so the spellings of the last set of plain `str` IDs are kept, and given again only for a
-    set that holds exactly the same IDs.
+    every text against 1 set, so the spellings of the last set of plain `str` IDs are kept, and given again only for
+    IDs that compare equal to that set, such as an equal set or a dict's keys view. IDs given as an iterator, which
+    reads once, such as a generator or a `map`, are read into a tuple first, so they reach the build whole. Any other
+    iterable is read as given, so a list may still hold a value that cannot be hashed.
     """
     global _last_spellings
+    if iter(known_genome_ids) is known_genome_ids:
+        known_genome_ids = tuple(known_genome_ids)
     plain = all(type(gid) is str for gid in known_genome_ids)
     last = _last_spellings
     if plain and last is not None and known_genome_ids == last[0]:
@@ -154,7 +158,7 @@ def _known_id_spellings(known_genome_ids: set[str]) -> frozenset[str]:
     return built
 
 
-def scrub_genome_ids(text: str, known_genome_ids: set[str] | None = None) -> str:
+def scrub_genome_ids(text: str, known_genome_ids: Iterable[str] | None = None) -> str:
     """Scrub known genome IDs across all tested token shapes and delimited contexts from failure logs/sentinels.
 
     An error that prints an ID through `repr`, `ascii`, a bytes `repr` or JSON, once or twice over, respells a
@@ -213,7 +217,7 @@ def _decoded_json_parts(text: str) -> tuple[list[str], int] | None:
         return None
 
 
-def _scan_text_and_json_parts(text: str, known_genome_ids: set[str] | None, label: str) -> None:
+def _scan_text_and_json_parts(text: str, known_genome_ids: Iterable[str] | None, label: str) -> None:
     """Scan `text` for known genome IDs, and when it parses as JSON, scan its parts and stop on a repeated key.
 
     A text that does not parse, or nests too deep to walk, is read whole. An escaped ID can sit in such a text, as in
@@ -381,9 +385,55 @@ def hash_path_deterministic(path: Path | str, role: str = "path to hash") -> str
 
 
 def _unreadable_stop(role: str, exc: OSError) -> str:
-    """The stop for an OS error on reading `role`: the error's type and plain reason, and no part of the path."""
-    reason = _safe_os_strerror(exc) or "os error"
-    return f"refused: {role} cannot be read ({_safe_type_name(exc, None)}: {reason})"
+    """The stop for an OS error on reading `role`: its nearest builtin class and the system's text for its errno.
+
+    Neither is text the error's raiser wrote, so the stop holds no part of a path and no class name a caller chose.
+    """
+    return f"refused: {role} cannot be read ({_builtin_os_error_name(exc)}: {_os_error_reason(exc)})"
+
+
+# The builtin OS error classes, which `_builtin_os_error_name` matches by identity.
+_BUILTIN_OS_ERRORS = (
+    OSError,
+    BlockingIOError,
+    ChildProcessError,
+    ConnectionError,
+    BrokenPipeError,
+    ConnectionAbortedError,
+    ConnectionRefusedError,
+    ConnectionResetError,
+    FileExistsError,
+    FileNotFoundError,
+    InterruptedError,
+    IsADirectoryError,
+    NotADirectoryError,
+    PermissionError,
+    ProcessLookupError,
+    TimeoutError,
+)
+
+
+def _builtin_os_error_name(exc: OSError) -> str:
+    """The name of the first builtin OS error class in the MRO of the error's type, matched by identity.
+
+    The MRO is read from the class's own slot, so a metaclass cannot replace it, and a subclass whose name holds an ID
+    is named by its builtin parent.
+    """
+    for cls in type.__dict__["__mro__"].__get__(type(exc)):
+        if any(cls is builtin_cls for builtin_cls in _BUILTIN_OS_ERRORS):
+            return cls.__name__
+    return "OSError"
+
+
+def _os_error_reason(exc: OSError) -> str:
+    """`os.strerror` of the error's `errno` when it is a plain int, else `os error`: never the error's own text."""
+    ok, number = _safe_getattr(exc, "errno")
+    if ok and type(number) is int:
+        try:
+            return os.strerror(number)
+        except (OverflowError, ValueError):
+            pass
+    return "os error"
 
 
 def _hash_path_walk(p: Path, role: str) -> str:
@@ -459,8 +509,23 @@ def _canonical_payload_repr(obj: Any) -> Any:
 
 
 def hash_unit_payload(payload: Any) -> str:
-    """Compute a deterministic SHA-256 digest of a WorkUnit payload."""
-    return sha256_bytes(canonical_json_bytes(_canonical_payload_repr(payload)))
+    """Compute a deterministic SHA-256 digest of a WorkUnit payload.
+
+    Reading the payload runs its own code: a `repr`, a dict key's `str`, a key's ordering in a sort or in the JSON
+    writer, a dataclass field's read, and the iteration of a list, tuple, set or dict subclass. An OS error raised
+    there stops as the env lock does: the role, the nearest builtin OS error class and the system's text for the
+    error's number. The stop holds no text the payload's code wrote, so no part of a path and no name of the
+    payload's own error class. Any other error passes through.
+    """
+    canonical = b""
+    value_exc: OSError | None = None
+    try:
+        canonical = canonical_json_bytes(_canonical_payload_repr(payload))
+    except OSError as exc:
+        value_exc = exc
+    if value_exc is not None:
+        raise BenchError(_unreadable_stop("unit payload value", value_exc))
+    return sha256_bytes(canonical)
 
 
 def build_offline_env(base_env: dict[str, str] | None = None, *, offline: bool = True) -> dict[str, str]:
