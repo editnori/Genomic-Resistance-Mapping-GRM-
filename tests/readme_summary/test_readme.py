@@ -309,6 +309,7 @@ def figures():
     f["c8_lo"] = min(float(r["median"]) for r in c8)
     f["c8_hi"] = max(float(r["median"]) for r in c8)
     f["c8_units"] = int(c8[0]["units"])
+    f["c8_defined"] = int(c8[0]["defined"])
 
     # Learner overlap
     f["overlap"] = next(r for r in load_tsv(REF / "learner-overlap" / "pooled.tsv") if r["scope"] == "all")
@@ -489,8 +490,8 @@ def build_answers(f):
         f"{f['d0']['miss_pairs_in_cause']} of {f['d0']['miss_pairs']} miss pairs | Other inputs were tested first "
         f"| [refit-result.md](docs/refit-result.md) |",
         f"| Does a learner choose the same features from fold to fold? | Across lineage folds a learner's chosen features "
-        f"overlap by a median of {f3(f['c8_lo'])} to {f3(f['c8_hi'])} on {f['c8_units']} datasets | A model's features are "
-        f"not markers | [refit-result.md](docs/refit-result.md) |",
+        f"overlap by a median of {f3(f['c8_lo'])} to {f3(f['c8_hi'])} on {f['c8_defined']} of {f['c8_units']} datasets "
+        f"| A model's features are not markers | [refit-result.md](docs/refit-result.md) |",
         f"| Do the {len(f['learners'])} learners miss the same genomes? | All {len(f['learners'])} miss "
         f"{n(ov['miss_all5'])} of {n(ov['resistant'])} resistant genomes on {ov['datasets']} datasets, where chance "
         f"gives {round(float(ov['expected_all5']))} | No swap among the {len(f['learners'])} learners recovers these genomes "
