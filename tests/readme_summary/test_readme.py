@@ -185,6 +185,7 @@ def figures():
     od_species = load_tsv(REF / "other-database" / "species.tsv")
     f["od_genomes"] = sum(int(r["scored"]) for r in od_species)
     f["od_species"] = len(od_species)
+    f["od_revision"] = settings_value(REF / "other-database", "evaluation_revision")
     f["od_totals"] = {r["learner"]: r for r in load_tsv(REF / "other-database" / "totals.tsv")}
 
     inputs = load_json(DATA / "input-comparison.json")
@@ -542,7 +543,7 @@ def build_compared(f):
         f"{oh['cart'][1]} for CART and {oh['lasso'][0]} of {oh['lasso'][1]} for lasso | New studies score below the "
         f"lineage figure on most datasets | [outside-study-results.md](docs/outside-study-results.md), "
         f"[by species](docs/outside-study-results-by-species.md) |",
-        f"| NCBI | Other data | Revision 14 models | {n(f['od_genomes'])} genomes in {f['od_species']} species "
+        f"| NCBI | Other data | Revision {f['od_revision']} models | {n(f['od_genomes'])} genomes in {f['od_species']} species "
         f"| SCM meets the plan's rule in {od['scm']['plan_meets']} of {od['scm']['species']} species "
         f"({od['scm']['holds']} of {od['scm']['estimable']} datasets), CART in {od['cart']['plan_meets']} of "
         f"{od['cart']['species']} | Holds in most species, not all | [other-database-test.md](docs/other-database-test.md) |",
