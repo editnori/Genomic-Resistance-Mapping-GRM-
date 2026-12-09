@@ -18,7 +18,7 @@ A, B = "rev12-274-20261105", "rev14-274-20261112"
 NAMES = {"scm": "Set covering machine", "cart": "Decision tree", "rf": "Random forest", "gbt": "Boosted trees",
          "lasso": "Lasso", "best": "Best learner", "catalog": "Known-gene rule"}
 CAP = 2000  # the cap's default, src/main.rs:39-40
-MIN_CLASS = 25  # the rule of 25 resistant and 25 susceptible genomes, src/curate.rs:811 and README.md:133
+MIN_CLASS = 25  # the rule of 25 resistant and 25 susceptible genomes, src/curate.rs:811 and README.md:132
 SPECIES_CHECK = "species check: sequence is another species"  # src/curate.rs:543
 LENGTH = "genome length off species median"  # the reason of the one check whose count differs in the rebuilt table
 COPY = "rebuilt-table-20261121"  # counts of the table rebuilt on 21 Nov 2026, reference/release-summary/README.md
@@ -292,7 +292,7 @@ class Document(unittest.TestCase):
             f"(`src/report.rs:783-787`, `src/report.rs:995`). The highest count of any species is "
             f"{n(s['genomes_analyzed_highest'])}, and {s['species_at_highest']} of the {p['species_rows']} species sit at it.",
             f"{n(s['datasets_with_report'])} of the {n(s['datasets_curated'])} datasets have a report, and the other "
-            f"{n(s['datasets_curated'] - s['datasets_with_report'])} have one class under {MIN_CLASS} genomes (`README.md:133`).",
+            f"{n(s['datasets_curated'] - s['datasets_with_report'])} have one class under {MIN_CLASS} genomes (`README.md:132`).",
             f"The species rows also count {n(s['genomes_with_any_label'])} genomes with a label of any kind on any drug, "
             f"intermediate calls and labels worked out from a MIC included (`src/report.rs:984-995`). That count is no step "
             f"of the path.",
@@ -343,7 +343,7 @@ class Document(unittest.TestCase):
             ("docs/species-check.md", 100, f"{CHECK_FAILED} fail"),
             ("docs/species-check.md", 114, f"{n(s['genomes_analyzed'])} in all, and the file judges every one"),
             ("docs/species-check.md", 114, "None fails."),
-            ("README.md", 133, f"Of its {s['datasets_curated']} curated datasets, {s['datasets_with_report']} have a report and "
+            ("README.md", 132, f"Of its {s['datasets_curated']} curated datasets, {s['datasets_with_report']} have a report and "
                               f"{s['datasets_curated'] - s['datasets_with_report']} have none, because one class is under "
                               f"the minimum of {MIN_CLASS} genomes."),
         ]

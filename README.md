@@ -17,9 +17,8 @@ Each count stands alone: the tests ran on separate sets of datasets, so their co
 | Genomes analyzed | 23,757 of the 123,503 genomes those records name |
 | Datasets, each 1 species and 1 antibiotic | 277 made and 274 scored, in 23 species |
 | Models | 5 learners and 1 known-gene rule on every dataset |
-| Questions with a committed answer | 17 |
-| Outside tools, learners, data and splits compared | 9 |
-| Changes tested by the plan of 21 November | 6 |
+| Questions with a committed answer | 32: 17 answers, 9 comparisons and 6 changes |
+| Outside tools and learners compared | 7: 3 published tools and 4 other learners |
 | Tools built | 3: the pipeline with 14 stages, the site and 6 standalone tools |
 | Checks | 1,303 named Rust tests and 43 Python suites on every change |
 
@@ -53,17 +52,17 @@ The VME ≤1.5% and ME ≤3% limits are an adapted research screen. They are not
 
 GRM set beside published tools, other learners, other data and other splits.
 
-| Compared with | Version | Datasets | Result | So what | Page |
-|---|---|---|---|---|---|
-| Kover, a published learner | 2.0.7 | 12 smallest lineage-split | Kover minus GRM's SCM balanced accuracy is -0.0516: lower on 8 of 12, higher on 2 | GRM's SCM scores higher on most of them | [kover-comparison.md](docs/kover-comparison.md) |
-| AMRFinderPlus, the full program | 4.2.7 | 235 in 21 species | It leads GRM's known-gene rule on 94 of 235; SCM minus program is +0.0048 (95% species interval -0.0063 to +0.0466) | The full program reads more than GRM's rule | [amrfinderplus-comparison.md](docs/amrfinderplus-comparison.md) |
-| TBProfiler, on *M. tuberculosis* | 6.6.3 | 14 graded drugs | TBProfiler scores higher than SCM on 8 of 14 (SCM minus TBProfiler median -0.0058) | Close; the tool leads on more drugs | [tbprofiler-comparison.md](docs/tbprofiler-comparison.md) |
-| XGBoost, LightGBM and an elastic net | 3.0.5, 4.6.0 and scikit-learn 1.7.2 | 233 in 23 species | Better than GRM's own on 58, 62 and 71 of 232, by medians of 0.003, 0.003 and 0.006; conditions 1 to 4, 1 to 5 and 1 to 5 met | Small gains; the release keeps its learners until the maintainer rules | [outside-learners-result.md](docs/outside-learners-result.md) |
-| A dense neural network | 1 setting | 24 in 12 species | Median -0.0593 balanced accuracy against the best of 5 learners, higher on 1 of 24 | No gain | [dense-network.md](docs/dense-network.md) |
-| Newly deposited BV-BRC studies | Revision 12 models | 7,258 genomes | The lineage figure holds on 32 of 81 datasets for SCM, 23 of 81 for CART and 7 of 25 for lasso | New studies score below the lineage figure on most datasets | [outside-study-results.md](docs/outside-study-results.md), [by species](docs/outside-study-results-by-species.md) |
-| NCBI, another public database | Revision 14 models | 13,377 genomes in 9 species | SCM meets the plan's rule in 6 of 8 species (52 of 84 datasets), CART in 5 of 8 | Holds in most species, not all | [other-database-test.md](docs/other-database-test.md) |
-| Splits by study | BioProjects held whole | 70 in 9 species | Worse than random folds for 5 of 5 learners on log loss and specificity | Each step away from the training data costs accuracy | [study-split.md](docs/study-split.md) |
-| Splits by date | Earlier public dates train | 24 in 4 species | Worse than a size-matched random draw for 5 of 5 learners on log loss and balanced accuracy | The same | [time-split.md](docs/time-split.md) |
+| Compared with | Kind | Version | Datasets | Result | So what | Page |
+|---|---|---|---|---|---|---|
+| Kover | Published tool | 2.0.7 | 12 smallest lineage-split | Kover minus GRM's SCM balanced accuracy is -0.0516: lower on 8 of 12, higher on 2 | GRM's SCM scores higher on most of them | [kover-comparison.md](docs/kover-comparison.md) |
+| AMRFinderPlus | Published tool | 4.2.7 | 235 in 21 species | The full program leads GRM's known-gene rule on 94 of 235; SCM minus program is +0.0048 (95% species interval -0.0063 to +0.0466) | The full program reads more than GRM's rule | [amrfinderplus-comparison.md](docs/amrfinderplus-comparison.md) |
+| TBProfiler | Published tool | 6.6.3 | 14 graded *M. tuberculosis* drugs | TBProfiler scores higher than SCM on 8 of 14 (SCM minus TBProfiler median -0.0058) | Close; the tool leads on more drugs | [tbprofiler-comparison.md](docs/tbprofiler-comparison.md) |
+| XGBoost, LightGBM and an elastic net | Other learner | 3.0.5, 4.6.0 and scikit-learn 1.7.2 | 233 in 23 species | Better than GRM's own on 58, 62 and 71 of 232, by medians of 0.003, 0.003 and 0.006; conditions 1 to 4, 1 to 5 and 1 to 5 met | Small gains; the release keeps its learners until the maintainer rules | [outside-learners-result.md](docs/outside-learners-result.md) |
+| A dense neural network | Other learner | 1 setting | 24 in 12 species | Median -0.0593 balanced accuracy against the best of 5 learners, higher on 1 of 24 | No gain | [dense-network.md](docs/dense-network.md) |
+| Newly deposited BV-BRC studies | Other data | Revision 12 models | 7,258 genomes | The lineage figure holds on 32 of 81 datasets for SCM, 23 of 81 for CART and 7 of 25 for lasso | New studies score below the lineage figure on most datasets | [outside-study-results.md](docs/outside-study-results.md), [by species](docs/outside-study-results-by-species.md) |
+| NCBI | Other data | Revision 14 models | 13,377 genomes in 9 species | SCM meets the plan's rule in 6 of 8 species (52 of 84 datasets), CART in 5 of 8 | Holds in most species, not all | [other-database-test.md](docs/other-database-test.md) |
+| Study | Other split | BioProjects held whole | 70 in 9 species | Worse than random folds for 5 of 5 learners on log loss and specificity | Each step away from the training data costs accuracy | [study-split.md](docs/study-split.md) |
+| Date | Other split | Earlier public dates train | 24 in 4 species | Worse than a size-matched random draw for 5 of 5 learners on log loss and balanced accuracy | The same | [time-split.md](docs/time-split.md) |
 
 ## Changes
 
@@ -73,9 +72,9 @@ The assumption plan fixed a rule for each change before any fit. A change passes
 |---|---|---|---|---|---|
 | Fewer genomes a class: 10, 15 or 20 | 89 | 10 | No line is a candidate: 0, 0 and 1 of 5 learners meet the release row | 25 genomes a class | [cohort-result.md](docs/cohort-result.md) |
 | More genomes a species: the top 4,096 | 143 | 8 | 0 of 5 learners carry the change: no difference shown | 2,000 genomes a species | [cap-arms-result.md](docs/cap-arms-result.md) |
-| Other inputs: 5 arms | 233 | 23 | 1 of 5 passes: the AMRFinderPlus program's calls alone, carried by 4 of 5 learners | 31-mer presence, until the maintainer rules | [input-arms-result.md](docs/input-arms-result.md), [datasets of M](docs/input-arms-m-count.md) |
+| Other inputs: 5 arms | 233 | 23 | 1 of 5 passes: the AMRFinderPlus program's calls alone, carried by 4 of 5 learners on 203 of 204 datasets in 21 species | 31-mer presence, until the maintainer rules | [input-arms-result.md](docs/input-arms-result.md), [datasets of M](docs/input-arms-m-count.md) |
 | Another screen or floor: 3 arms | 233 | 23 | 0 of 3 meet the first 2 conditions | Its screen, budget and floor | [screen-arms-result.md](docs/screen-arms-result.md) |
-| Tuned settings, or a tuned cutoff | 55 | 8 | 0 and 0 of 5 learners carry them: no difference shown | Its settings and its 0.5 cutoff | [settings-arms-result.md](docs/settings-arms-result.md) |
+| Tuned settings, or a tuned cutoff | 55 | 8 | 0 and 0 of 5 learners carry them: no difference shown | Its settings and its cutoff | [settings-arms-result.md](docs/settings-arms-result.md) |
 | A learner picked inside training | 233 | 23 | Better on 37 of 232, worse on 39: no difference shown | Its pick | [served-pick-result.md](docs/served-pick-result.md) |
 
 ## Takeaways

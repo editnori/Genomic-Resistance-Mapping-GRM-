@@ -105,6 +105,13 @@ def f3(x):
     return f"{float(x):.3f}"
 
 
+def key_number(row, key):
+    """The threshold a committed key names, such as 5 in drop_over_5pt."""
+    if key not in row:
+        raise AssertionError(f"missing key {key}")
+    return re.search(r"(\d+(?:\.\d+)?)pt", key).group(1)
+
+
 def f4(x):
     return f"{float(x):.4f}"
 
@@ -252,6 +259,17 @@ def figures():
         if all(r["met"] == "1" for r in c4 if r["arm"] == a and r["decides"] == "1" and r["condition"] in ("1", "2", "1 and 2")))
     f["c5_sets"] = datasets_species(REF / "settings-arms")
     f["c5_carry"] = {a: conditions(REF / "settings-arms", a) for a in ("search", "cutoff")}
+    f["c3_entered"] = next(
+        r for r in load_tsv(REF / "input-arms" / "page-count.tsv")
+        if r["decides"] == "1" and r["split"] == "lineage" and r["pair"] == "program-k31"
+        and r["measure"] == "balanced_accuracy")
+    f["c3_default"] = re.match(r"K(\d+), the default$", next(
+        r["words"] for r in load_tsv(REF / "input-arms" / "page-arms.tsv") if r["arm"] == "k31")).group(1)
+    caps = re.search(r"`cap-all` \(the top ([\d,]+) genomes a species .*?`cap-2000` \(the release's ([\d,]+)\)",
+                     (REF / "cap-arms" / "README.md").read_text(encoding="utf-8"))
+    f["cap_all"], f["cap_release"] = (int(x.replace(",", "")) for x in caps.groups())
+    f["c1_line_names"] = sorted({r["line"] for r in load_tsv(REF / "cohort-result" / "page-deciding.tsv")
+                                 if r["row"] == "learner"}, key=int)
     f["c9_sets"] = datasets_species(REF / "served-pick")
     f["c9"] = next(r for r in load_tsv(REF / "served-pick" / "page-count.tsv")
                    if r["answer"] == "read" and r["split"] == "lineage" and r["measure"] == "balanced_accuracy")
@@ -358,9 +376,10 @@ def build_numbers(f, rows):
         f"| Datasets, each 1 species and 1 antibiotic | {n(species['datasets_curated'])} made and "
         f"{n(species['datasets_with_report'])} scored, in {f['summary']['species']} species |",
         f"| Models | {len(f['learners'])} learners and 1 known-gene rule on every dataset |",
-        f"| Questions with a committed answer | {rows['answers']} |",
-        f"| Outside tools, learners, data and splits compared | {rows['compared']} |",
-        f"| Changes tested by the plan of 21 November | {rows['changes']} |",
+        f"| Questions with a committed answer | {rows['answers'] + rows['compared'] + rows['changes']}: {rows['answers']} "
+        f"answers, {rows['compared']} comparisons and {rows['changes']} changes |",
+        f"| Outside tools and learners compared | {rows['published'] + rows['learners']}: {rows['published']} published tools and "
+        f"{rows['learners']} other learners |",
         f"| Tools built | {rows['tools']}: the pipeline with {rows['stages']} stages, the site and "
         f"{rows['standalone']} standalone tools |",
         f"| Checks | {n(rows['rust_tests'])} named Rust tests and {rows['python_suites']} Python suites on every change |",
@@ -376,7 +395,9 @@ def build_answers(f):
     gb = f["guid"]["rows"]["best:lineage"]
     s = f["summary"]
     c_all = f["cat"]["bands"]["all"]
-    c_hi = f["cat"]["bands"]["0.85 and up"]
+    band = next(b for b in f["cat"]["bands"] if b.endswith(" and up"))
+    c_hi = f["cat"]["bands"][band]
+    band_floor = band.split(" ")[0]
     a = f["h1_arms"]
     ov = f["overlap"]
     mt = f["matched"]
@@ -389,7 +410,8 @@ def build_answers(f):
         f"| How well does the best learner do on genomes whose close relatives it never saw? | Median balanced accuracy "
         f"{f4(m['best:random']['value'])} on a random split ({m['best:random']['n']} datasets) and "
         f"{f4(m['best:lineage']['value'])} with lineages held out ({m['best:lineage']['n']}); the paired median drop is "
-        f"{f4(g['best:gap']['value'])}, and {s['best']['drop_over_5pt']} of {s['best']['n_both']} lose over 5 points "
+        f"{f4(g['best:gap']['value'])}, and {s['best']['drop_over_5pt']} of {s['best']['n_both']} lose over "
+        f"{key_number(s['best'], 'drop_over_5pt')} points "
         f"| Trust the lineage figure; the random one leans on close relatives | [release-summary.md](docs/release-summary.md) |",
         f"| Which learner is best? | On unseen lineages SCM {f4(m['scm:lineage']['value'])}, CART "
         f"{f4(m['cart:lineage']['value'])}, lasso {f4(m['lasso:lineage']['value'])}, GBT {f4(m['gbt:lineage']['value'])}, "
@@ -400,10 +422,11 @@ def build_answers(f):
         f"≤{bars['vme_bar'] * 100:.1f}% and ME ≤{bars['me_bar'] * 100:.0f}% by 95% intervals ({eb['shown_to_miss_one']} "
         f"shown to miss, {eb['not_decided']} not decided); {gb['meets_wording']} of {gb['n']} meet FDA 2009 guidance wording "
         f"| Research use only | [release-summary.md](docs/release-summary.md) |",
-        f"| Does learning beat the known-gene rule? | The rule is ahead or within 2 points on "
+        f"| Does learning beat the known-gene rule? | The rule is ahead or within "
+        f"{key_number(c_all, 'rule_ahead_or_within_2pt_lineage')} points on "
         f"{c_all['rule_ahead_or_within_2pt_lineage']} of {c_all['with_a_lineage_score']} datasets "
-        f"({c_hi['rule_ahead_or_within_2pt_lineage']} of {c_hi['with_a_lineage_score']} where the rule scores ≥0.85); the "
-        f"learner is ahead by over 2 points on {c_all['with_a_lineage_score'] - c_all['rule_ahead_or_within_2pt_lineage']} "
+        f"({c_hi['rule_ahead_or_within_2pt_lineage']} of {c_hi['with_a_lineage_score']} where the rule scores ≥{band_floor}); the "
+        f"learner is ahead by over {key_number(c_all, 'rule_ahead_or_within_2pt_lineage')} points on {c_all['with_a_lineage_score'] - c_all['rule_ahead_or_within_2pt_lineage']} "
         f"of {c_all['with_a_lineage_score']} | Each wins somewhere | [release-summary.md](docs/release-summary.md) |",
         f"| Do other input settings help, in {f['h1_species']} species? | No single change is shown better than the default "
         f"across {f['h1_answered']} answered datasets (cap-4000 better {a['cap-4000']['better']} of "
@@ -464,6 +487,9 @@ def build_screen(f):
     )
 
 
+PUBLISHED, LEARNER = "Published tool", "Other learner"
+
+
 def build_compared(f):
     kc, kb = f["kover_cohort"], f["kover_ba"]
     dt, db = f["dense_totals"], f["dense_best5"]
@@ -483,42 +509,43 @@ def build_compared(f):
         return f"1 to {max(got)}" if got == list(range(1, max(got) + 1)) else ", ".join(map(str, got))
 
     return [
-        "| Compared with | Version | Datasets | Result | So what | Page |",
-        "|---|---|---|---|---|---|",
-        f"| Kover, a published learner | {f['kover_version']} | {kc['datasets']} smallest lineage-split | Kover minus GRM's "
-        f"SCM balanced accuracy is {f4(kb['value'])}: lower on {kb['datasets_lower']} of {kc['datasets']}, higher on "
+        "| Compared with | Kind | Version | Datasets | Result | So what | Page |",
+        "|---|---|---|---|---|---|---|",
+        f"| Kover | {PUBLISHED} | {f['kover_version']} | {kc['datasets']} smallest lineage-split | Kover minus GRM's SCM "
+        f"balanced accuracy is {f4(kb['value'])}: lower on {kb['datasets_lower']} of {kc['datasets']}, higher on "
         f"{kb['datasets_higher']} | GRM's SCM scores higher on most of them | [kover-comparison.md](docs/kover-comparison.md) |",
-        f"| AMRFinderPlus, the full program | {f['amrf_version']} | {ar['datasets']} in {ar['species']} species | It leads "
-        f"GRM's known-gene rule on {ar['ahead']} of {ar['datasets']}; SCM minus program is {float(asc['median']):+.4f} "
-        f"(95% species interval {float(asc['median_species_lo']):+.4f} to {float(asc['median_species_hi']):+.4f}) "
-        f"| The full program reads more than GRM's rule | [amrfinderplus-comparison.md](docs/amrfinderplus-comparison.md) |",
-        f"| TBProfiler, on *M. tuberculosis* | {f['tbp_version']} | {tb['graded_endpoints']} graded drugs | TBProfiler "
-        f"scores higher than SCM on {ts['tool_higher']} of {ts['endpoints']} (SCM minus TBProfiler median "
+        f"| AMRFinderPlus | {PUBLISHED} | {f['amrf_version']} | {ar['datasets']} in {ar['species']} species | The full "
+        f"program leads GRM's known-gene rule on {ar['ahead']} of {ar['datasets']}; SCM minus program is "
+        f"{float(asc['median']):+.4f} (95% species interval {float(asc['median_species_lo']):+.4f} to "
+        f"{float(asc['median_species_hi']):+.4f}) | The full program reads more than GRM's rule "
+        f"| [amrfinderplus-comparison.md](docs/amrfinderplus-comparison.md) |",
+        f"| TBProfiler | {PUBLISHED} | {f['tbp_version']} | {tb['graded_endpoints']} graded *M. tuberculosis* drugs "
+        f"| TBProfiler scores higher than SCM on {ts['tool_higher']} of {ts['endpoints']} (SCM minus TBProfiler median "
         f"{f4(ts['median_minus_tool'])}) | Close; the tool leads on more drugs "
         f"| [tbprofiler-comparison.md](docs/tbprofiler-comparison.md) |",
-        f"| XGBoost, LightGBM and an elastic net | {libs['xgboost']}, {libs['lightgbm']} and scikit-learn {libs['sklearn']} "
-        f"| {c7_d} in {c7_s} species | Better than GRM's own on {c7['xgboost-gbt']['better']}, "
+        f"| XGBoost, LightGBM and an elastic net | {LEARNER} | {libs['xgboost']}, {libs['lightgbm']} and scikit-learn "
+        f"{libs['sklearn']} | {c7_d} in {c7_s} species | Better than GRM's own on {c7['xgboost-gbt']['better']}, "
         f"{c7['lightgbm-gbt']['better']} and {c7['elasticnet-lasso']['better']} of {c7['xgboost-gbt']['entered']}, "
         f"by medians of {f3(c7['xgboost-gbt']['median_difference'])}, {f3(c7['lightgbm-gbt']['median_difference'])} and "
         f"{f3(c7['elasticnet-lasso']['median_difference'])}; conditions {conds('xgboost')}, {conds('lightgbm')} and "
         f"{conds('elasticnet')} met | Small gains; the release keeps its learners until the maintainer rules "
         f"| [outside-learners-result.md](docs/outside-learners-result.md) |",
-        f"| A dense neural network | 1 setting | {dt['datasets']} in {dt['species']} species | Median "
+        f"| A dense neural network | {LEARNER} | 1 setting | {dt['datasets']} in {dt['species']} species | Median "
         f"{f4(db['difference_median'])} balanced accuracy against the best of {len(f['learners'])} learners, higher on "
         f"{db['positive']} of {dt['datasets']} | No gain | [dense-network.md](docs/dense-network.md) |",
-        f"| Newly deposited BV-BRC studies | Revision {f['outside_rev']} models | {n(f['outside_frozen'])} genomes "
-        f"| The lineage figure holds on {oh['scm'][0]} of {oh['scm'][1]} datasets for SCM, {oh['cart'][0]} of "
+        f"| Newly deposited BV-BRC studies | Other data | Revision {f['outside_rev']} models | {n(f['outside_frozen'])} "
+        f"genomes | The lineage figure holds on {oh['scm'][0]} of {oh['scm'][1]} datasets for SCM, {oh['cart'][0]} of "
         f"{oh['cart'][1]} for CART and {oh['lasso'][0]} of {oh['lasso'][1]} for lasso | New studies score below the "
         f"lineage figure on most datasets | [outside-study-results.md](docs/outside-study-results.md), "
         f"[by species](docs/outside-study-results-by-species.md) |",
-        f"| NCBI, another public database | Revision 14 models | {n(f['od_genomes'])} genomes in {f['od_species']} species "
+        f"| NCBI | Other data | Revision 14 models | {n(f['od_genomes'])} genomes in {f['od_species']} species "
         f"| SCM meets the plan's rule in {od['scm']['plan_meets']} of {od['scm']['species']} species "
         f"({od['scm']['holds']} of {od['scm']['estimable']} datasets), CART in {od['cart']['plan_meets']} of "
         f"{od['cart']['species']} | Holds in most species, not all | [other-database-test.md](docs/other-database-test.md) |",
-        f"| Splits by study | BioProjects held whole | {ss['datasets']} in {ss['species']} species | Worse than random folds "
-        f"for {f['study_ll_worse']} of {len(f['learners'])} learners on log loss and specificity "
+        f"| Study | Other split | BioProjects held whole | {ss['datasets']} in {ss['species']} species | Worse than random "
+        f"folds for {f['study_ll_worse']} of {len(f['learners'])} learners on log loss and specificity "
         f"| Each step away from the training data costs accuracy | [study-split.md](docs/study-split.md) |",
-        f"| Splits by date | Earlier public dates train | {t['datasets']} in {t['species']} species | Worse than a "
+        f"| Date | Other split | Earlier public dates train | {t['datasets']} in {t['species']} species | Worse than a "
         f"size-matched random draw for {t['total_log_loss_worse']} of {t['learners']} learners on log loss and balanced "
         f"accuracy | The same | [time-split.md](docs/time-split.md) |",
     ]
@@ -537,21 +564,27 @@ def build_changes(f):
     passing = f["c3_passing"]
     if passing != ["program"]:
         raise AssertionError(f"C3 arms that pass changed: {passing}")
+    lines = f["c1_line_names"]
+    if len(lines) != 3:
+        raise AssertionError(f"C1 lines changed: {lines}")
+    e3 = f["c3_entered"]
+    min_class = load_json(DATA / "clindamycin-labels.json")["min_class"]
     return [
         "| Change | Datasets | Species | Result by the plan's rule | The release keeps | Page |",
         "|---|---|---|---|---|---|",
-        f"| Fewer genomes a class: 10, 15 or 20 | {c1d} | {c1s} | No line is a candidate: {l1['10']}, {l1['15']} and "
-        f"{l1['20']} of {k} learners meet the release row | 25 genomes a class | [cohort-result.md](docs/cohort-result.md) |",
-        f"| More genomes a species: the top 4,096 | {c2d} | {c2s} | {f['c2_carry']} of {k} learners carry the change: no "
-        f"difference shown | 2,000 genomes a species | [cap-arms-result.md](docs/cap-arms-result.md) |",
-        f"| Other inputs: {f['c3_arms']} arms | {c3d} | {c3s} | 1 of {f['c3_arms']} passes: the AMRFinderPlus program's "
-        f"calls alone, carried by {f['c3_program']} of {k} learners "
-        f"| 31-mer presence, until the maintainer rules | [input-arms-result.md](docs/input-arms-result.md), "
-        f"[datasets of M](docs/input-arms-m-count.md) |",
+        f"| Fewer genomes a class: {lines[0]}, {lines[1]} or {lines[2]} | {c1d} | {c1s} | No line is a candidate: "
+        f"{l1[lines[0]]}, {l1[lines[1]]} and {l1[lines[2]]} of {k} learners meet the release row "
+        f"| {min_class} genomes a class | [cohort-result.md](docs/cohort-result.md) |",
+        f"| More genomes a species: the top {n(f['cap_all'])} | {c2d} | {c2s} | {f['c2_carry']} of {k} learners carry the "
+        f"change: no difference shown | {n(f['cap_release'])} genomes a species | [cap-arms-result.md](docs/cap-arms-result.md) |",
+        f"| Other inputs: {f['c3_arms']} arms | {c3d} | {c3s} | {len(passing)} of {f['c3_arms']} passes: the AMRFinderPlus "
+        f"program's calls alone, carried by {f['c3_program']} of {k} learners on {e3['entered']} of {e3['datasets']} "
+        f"datasets in {e3['species']} species | {f['c3_default']}-mer presence, until the maintainer rules "
+        f"| [input-arms-result.md](docs/input-arms-result.md), [datasets of M](docs/input-arms-m-count.md) |",
         f"| Another screen or floor: {f['c4_arms']} arms | {c4d} | {c4s} | {f['c4_meet_1_2']} of {f['c4_arms']} meet the "
         f"first 2 conditions | Its screen, budget and floor | [screen-arms-result.md](docs/screen-arms-result.md) |",
         f"| Tuned settings, or a tuned cutoff | {c5d} | {c5s} | {f['c5_carry']['search']} and {f['c5_carry']['cutoff']} of "
-        f"{k} learners carry them: no difference shown | Its settings and its 0.5 cutoff "
+        f"{k} learners carry them: no difference shown | Its settings and its cutoff "
         f"| [settings-arms-result.md](docs/settings-arms-result.md) |",
         f"| A learner picked inside training | {c9d} | {c9s} | Better on {c9['better']} of {c9['entered']}, worse on "
         f"{c9['worse']}: no difference shown | Its pick | [served-pick-result.md](docs/served-pick-result.md) |",
@@ -599,6 +632,10 @@ def tree_counts(text):
         "standalone": len(table_rows(part(text, "Standalone tools"))),
         "tools": len(table_rows(part(text, "Tools"))),
     }
+    kinds = [row[1] for row in table_rows(part(text, "Compared"))]
+    rows["published"] = kinds.count(PUBLISHED)
+    rows["learners"] = sum(len(re.split(r", | and ", row[0])) for row in table_rows(part(text, "Compared"))
+                           if row[1] == LEARNER)
     names = (ROOT / "tests" / "rust-test-names.txt").read_text(encoding="utf-8").splitlines()
     rows["rust_tests"] = sum(1 for line in names if line and not line.startswith("#"))
     ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -711,9 +748,11 @@ class Rows(unittest.TestCase):
     def test_the_counts_are_the_readmes_own(self):
         rows = tree_counts(self.text)
         numbers = part(self.text, "Numbers")
-        self.assertIn(f"| Questions with a committed answer | {rows['answers']} |", numbers)
-        self.assertIn(f"| Outside tools, learners, data and splits compared | {rows['compared']} |", numbers)
-        self.assertIn(f"| Changes tested by the plan of 21 November | {rows['changes']} |", numbers)
+        total = rows["answers"] + rows["compared"] + rows["changes"]
+        self.assertIn(f"| Questions with a committed answer | {total}: {rows['answers']} answers, "
+                      f"{rows['compared']} comparisons and {rows['changes']} changes |", numbers)
+        self.assertIn(f"| Outside tools and learners compared | {rows['published'] + rows['learners']}: {rows['published']} "
+                      f"published tools and {rows['learners']} other learners |", numbers)
         self.assertLessEqual(len(table_rows(part(self.text, "Answers"))), 20)
 
     def test_takeaways_are_six_or_fewer(self):
