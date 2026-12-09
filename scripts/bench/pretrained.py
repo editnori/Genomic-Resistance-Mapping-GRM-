@@ -84,10 +84,25 @@ def combine_proxy_calls(calls: list[tuple[str, str | None]]) -> tuple[str, str |
 # ------------------------------------------------------------------ genome_calls.jsonl I/O
 
 
+def _os_failure(exc: OSError) -> str:
+    """An OS error as a file stop prints it: the error's type and its plain reason. The error's own text names the
+    path, so it never prints."""
+    reason = exc.strerror if isinstance(exc.strerror, str) and exc.strerror.strip() else "os error"
+    return f"{type(exc).__name__}: {reason}"
+
+
 def write_genome_calls_jsonl(path: Path | str, records: list[dict[str, Any]]) -> int:
-    """Validate and write canonical genome_calls.jsonl records outside the repository root."""
+    """Validate and write canonical genome_calls.jsonl records outside the repository root.
+
+    An OS error on the folder or the file stops with the error's type and plain reason, and no part of the path."""
     p = refuse_repo_path(path, "genome_calls.jsonl")
-    p.parent.mkdir(parents=True, exist_ok=True)
+    failure = ""
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        failure = _os_failure(exc)
+    # Raised after its block, so the stop keeps no link to the error, whose text names the path.
+    require(not failure, f"genome_calls.jsonl cannot be written ({failure})")
     validated = [validate_genome_call_record(dict(r)) for r in records]
     # Refuse a repeated (species_slug, genome_id, reading, tool_drug) key. The key holds the genome ID, so the stop
     # names both records by their places in `records`.
@@ -104,38 +119,55 @@ def write_genome_calls_jsonl(path: Path | str, records: list[dict[str, Any]]) ->
         json.dumps(r, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False) for r in validated
     ]
     tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-    os.replace(tmp, p)
+    try:
+        tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        os.replace(tmp, p)
+    except OSError as exc:
+        failure = _os_failure(exc)
+    require(not failure, f"genome_calls.jsonl cannot be written ({failure})")
     return len(validated)
 
 
 def read_genome_calls_jsonl(path: Path | str) -> list[dict[str, Any]]:
-    """Read and strictly validate every record in a genome_calls.jsonl file."""
+    """Read and strictly validate every record in a genome_calls.jsonl file.
+
+    A file that is not UTF-8 text stops with no byte of it, and an OS error on the file stops with the error's type
+    and plain reason, and no part of the path."""
     p = Path(path)
     records: list[dict[str, Any]] = []
     first_line: dict[tuple[str, str, str, str], int] = {}
-    with p.open("r", encoding="utf-8") as fh:
-        for lineno, raw in enumerate(fh, 1):
-            line = raw.strip()
-            if not line:
-                continue
-            bad_json = False
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                bad_json = True
-            # The parser's error holds the line, so the stop gives the line number alone, and is raised after its
-            # block so it keeps no link to that error.
-            require(not bad_json, f"genome_calls.jsonl line {lineno}: invalid JSON")
-            validate_genome_call_record(rec)
-            key = (rec["species_slug"], rec["genome_id"], rec["reading"], rec["tool_drug"])
-            # The key holds the genome ID, so the stop names both lines by number.
-            if key in first_line:
-                raise BenchError(
-                    f"genome_calls.jsonl line {lineno}: duplicate call record, same key as line {first_line[key]}"
-                )
-            first_line[key] = lineno
-            records.append(rec)
+    failure = ""
+    try:
+        with p.open("r", encoding="utf-8") as fh:
+            for lineno, raw in enumerate(fh, 1):
+                line = raw.strip()
+                if not line:
+                    continue
+                bad_json = False
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    bad_json = True
+                # The parser's error holds the line, so the stop gives the line number alone, and is raised after
+                # its block so it keeps no link to that error.
+                require(not bad_json, f"genome_calls.jsonl line {lineno}: invalid JSON")
+                validate_genome_call_record(rec)
+                key = (rec["species_slug"], rec["genome_id"], rec["reading"], rec["tool_drug"])
+                # The key holds the genome ID, so the stop names both lines by number.
+                if key in first_line:
+                    raise BenchError(
+                        f"genome_calls.jsonl line {lineno}: duplicate call record, same key as line {first_line[key]}"
+                    )
+                first_line[key] = lineno
+                records.append(rec)
+    except UnicodeDecodeError:
+        failure = "is not UTF-8 text"
+    except OSError as exc:
+        failure = f"cannot be read ({_os_failure(exc)})"
+    # The codec's error holds the bytes it read, and an OS error's text names the path, so the stop is raised after
+    # its block and keeps no link to either. The codec decodes the file in blocks, not lines, so the stop gives no
+    # line number.
+    require(not failure, f"genome_calls.jsonl {failure}")
     return records
 
 
@@ -2114,7 +2146,7 @@ def project_onto_fold_file(
 
     resolved_in_m, i_ids = _resolve_m_and_i_ids(ds_id, in_m, i_record_genome_ids, all_gids, i_listed)
 
-    ff = load_fold_file(fold_file_path, expected_dataset=ds_id, sample_ids=all_gids)
+    ff = load_fold_file(fold_file_path, expected_dataset=ds_id, sample_ids=all_gids, listed_ids=i_listed)
 
     test_gids: list[str] = []
     test_truth: list[bool] = []
