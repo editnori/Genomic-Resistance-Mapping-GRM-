@@ -3,32 +3,119 @@
   <img src="assets/wordmark-light.svg" width="322" height="80" alt="GRM, Genomic Resistance Mapping. The mark is a cube seen from one corner. Each side face is a stack of three tiles in two blues that swap from row to row, and the top face is coral.">
 </picture>
 
-GRM measures how well a bacterial isolate's genome predicts its laboratory antimicrobial susceptibility result. It uses public assemblies from BV-BRC (the Bacterial and Viral Bioinformatics Resource Center) that have a reported resistant (R) or susceptible (S) call.
+GRM asks one question: can a bacterium's genome tell whether an antibiotic will work on it, as the lab's test would? It learns from public BV-BRC genomes the lab has already tested, one dataset per species and antibiotic, and it is scored on genomes it has not seen. The site is [genomicresistance.com](https://genomicresistance.com).
 
-A Rust pipeline builds one dataset per species and antibiotic, cross-validates five learners on it, and writes a report. A React dashboard shows each report's model performance, gene and panel evidence, and MIC (minimum inhibitory concentration) predictions. The site is [genomicresistance.com](https://genomicresistance.com).
+The answer so far: on the easy test, a random split, the best of 5 learners reaches a median balanced accuracy of 92.9% over 274 datasets. With whole lineages held out it reaches 87.7% over 268, and holding out whole studies or later dates costs more. 0 of 268 datasets are shown to meet both error limits, so GRM stays a research tool.
 
-## What GRM found (Revision 14)
+## Numbers
 
-On public BV-BRC genomes, the best of five k-mer learners reaches a median balanced accuracy of 92.9% on random splits (274 datasets) and 87.7% with whole lineages held out (268 datasets). With lineages held out, 0 of 268 datasets are shown to meet both limits of the adapted research screen. Folds that hold whole studies out score worse than random folds on log loss and specificity for 5 of 5 learners. Every figure is retrospective. No external or clinical validation has been done.
+Each count stands alone: the tests ran on separate sets of datasets, so their counts do not add.
 
-| Question | Revision 14 finding | Details |
-| --- | --- | --- |
-| Coverage | 274 datasets across 23 species have a report (268 with a lineage split) | [release-summary.md](docs/release-summary.md) |
-| Random vs. lineage split (best learner) | Median balanced accuracy 0.9293 random (274) vs. 0.8768 lineage (268); paired median drop 0.0377, 116 of 268 lose >5 points | [release-summary.md](docs/release-summary.md) |
-| Five learners on unseen lineages | SCM 0.8708, CART 0.8684, lasso 0.8565, GBT 0.8409, RF 0.8124 (268 datasets each); SCM's paired gap to CART (0.0026) and to lasso (0.0046) does not clear zero | [release-summary.md](docs/release-summary.md) |
-| Adapted research error screen (lineage, best learner) | 0 of 268 shown to meet VME ≤1.5% and ME ≤3% by 95% intervals (239 shown to miss, 29 not decided); 14 of 268 meet FDA 2009 guidance wording | [release-summary.md](docs/release-summary.md) |
-| Known-gene rule vs. best learner (lineage) | Rule ahead or within 2 points on 108 of 249 (74 of 80 where rule ≥0.85); learner ahead by >2 points on 141 of 249 | [release-summary.md](docs/release-summary.md) |
-| Study split inside BV-BRC | Holding BioProjects whole scores worse than random folds for 5 of 5 learners on log loss and specificity across 70 datasets in 9 species (recall worse for RF and GBT) | [study-split.md](docs/study-split.md) |
-| Newly deposited BV-BRC studies | On 7,258 unseen-study genomes (rev 12 reports), lineage figures hold on 32 of 81 datasets for SCM, 23 of 81 for CART, and 7 of 25 for lasso | [outside-study-results.md](docs/outside-study-results.md) |
-| Another public database (NCBI) | On 13,377 genomes (9 species), SCM meets the plan's rule in 6 of 8 species (52 of 84 datasets; plus 14 of 25 in *E. coli* pilot), CART in 5 of 8 (50 of 84; plus 12 of 25 in *E. coli* pilot), lasso in 3 of the 4 species where it can be read (17 of its 24 datasets across the eight) | [other-database-test.md](docs/other-database-test.md) |
-| Input settings (4 species, H-1) | No single change shown better than default across 49 answered datasets (cap-4000 better 31 of 49; cap-1000 worse 25 of 33; budget-1000 worse 37 of 49) | [input-comparison-runner.md](docs/input-comparison-runner.md) |
-| First-public-day split | Training on earlier public dates scores worse than a size-matched random draw on log loss and balanced accuracy for 5 of 5 learners across 24 datasets in 4 species (recall worse for 2 of 5) | [time-split.md](docs/time-split.md) |
-| Kover 2.0.7 vs. GRM SCM | On the 12 smallest lineage-split datasets (1,118 genome-dataset entries), Kover minus GRM SCM balanced accuracy is -0.0516 (lower on 8 of 12, higher on 2, equal on 2) | [kover-comparison.md](docs/kover-comparison.md) |
-| Dense neural network | Across 24 datasets in 12 species (one setting on 4,000 screened features), no gain established: median -0.0593 balanced accuracy vs. hindsight best of 5 learners (higher on 1 of 24) | [dense-network.md](docs/dense-network.md) |
-| AMRFinderPlus 4.2.7 program | Across 235 datasets in 21 species, the full program leads GRM's known-gene rule on 94 of 235 (48 by >=10 points, 20 quinolones); SCM minus program median balanced accuracy is +0.0048 (95% species CI -0.0063 to +0.0466) | [amrfinderplus-comparison.md](docs/amrfinderplus-comparison.md) |
-| TBProfiler 6.6.3 (*M. tuberculosis*) | On 2,000 assemblies across 14 graded TB drugs (16 named endpoints, 819 no-calls), TBProfiler scores higher than SCM on 8 of 14 (SCM minus TBProfiler median -0.0058) | [tbprofiler-comparison.md](docs/tbprofiler-comparison.md) |
+| Count | Number |
+|---|---|
+| Lab records read | 1,285,111 |
+| Genomes analyzed | 23,757 of the 123,503 genomes those records name |
+| Datasets, each 1 species and 1 antibiotic | 277 made and 274 scored, in 23 species |
+| Models | 5 learners and 1 known-gene rule on every dataset |
+| Questions with a committed answer | 17 |
+| Outside tools, learners, data and splits compared | 9 |
+| Changes tested by the plan of 21 November | 6 |
+| Tools built | 3: the pipeline with 14 stages, the site and 6 standalone tools |
+| Checks | 1,303 named Rust tests and 43 Python suites on every change |
 
-The VME ≤1.5% and ME ≤3% limits are an adapted research screen. They are not an applicable FDA criterion, and meeting them does not make a learner fit for clinical use. Every number in the table above is verified against committed `reference/` and `web/src/data/` files by `tests/readme_summary`. See [docs/INDEX.md](docs/INDEX.md) for the full documentation map.
+## Answers
+
+Scores are balanced accuracy, the mean of sensitivity and specificity, from cross-validation on public BV-BRC genomes. A lineage split holds out whole lineages, so a test genome has no near relative in training.
+
+| Asked | Answer | So what | Page |
+|---|---|---|---|
+| How well does the best learner do on genomes whose close relatives it never saw? | Median balanced accuracy 0.9293 on a random split (274 datasets) and 0.8768 with lineages held out (268); the paired median drop is 0.0377, and 116 of 268 lose over 5 points | Trust the lineage figure; the random one leans on close relatives | [release-summary.md](docs/release-summary.md) |
+| Which learner is best? | On unseen lineages SCM 0.8708, CART 0.8684, lasso 0.8565, GBT 0.8409, RF 0.8124 (268 datasets each); SCM's paired gap to CART (0.0026) and to lasso (0.0046) does not clear zero | The top 3 cannot be told apart, so the learner is not the limit | [release-summary.md](docs/release-summary.md) |
+| Is any dataset good enough for a lab? | 0 of 268 are shown to meet VME ≤1.5% and ME ≤3% by 95% intervals (239 shown to miss, 29 not decided); 14 of 268 meet FDA 2009 guidance wording | Research use only | [release-summary.md](docs/release-summary.md) |
+| Does learning beat the known-gene rule? | The rule is ahead or within 2 points on 108 of 249 datasets (74 of 80 where the rule scores ≥0.85); the learner is ahead by over 2 points on 141 of 249 | Each wins somewhere | [release-summary.md](docs/release-summary.md) |
+| Do other input settings help, in 4 species? | No single change is shown better than the default across 49 answered datasets (cap-4000 better 31 of 49; cap-1000 worse 25 of 33; budget-1000 worse 37 of 49) | The release keeps its settings | [input-comparison-runner.md](docs/input-comparison-runner.md) |
+| Where a learner misses and AMRFinderPlus does not, why? | The input lacks what the program reads on 107 of 177 miss pairs; across lineage folds a learner's chosen features overlap by a median of 0.050 to 0.183 on 238 datasets | Other inputs were tested first; a model's features are not markers | [refit-result.md](docs/refit-result.md) |
+| Do the 5 learners miss the same genomes? | All 5 miss 6,316 of 93,786 resistant genomes on 268 datasets, where chance gives 657 | The misses sit in the data, not in one learner | [learner-overlap-result.md](docs/learner-overlap-result.md) |
+| Is there signal beyond lineage and study? | Inside 2,783 matched groups the learners' mean ranks the resistant genome first in 75.1% of 283,118 pairs | Real signal, smaller than the easy score | [matched-accuracy.md](docs/matched-accuracy.md) |
+| Do learners find resistance from acquired genes and from point mutations alike? | On 19 datasets in 5 species, no difference shown; 110 of 285 species and drug class cells pass the vote over collection years, and 0 of them move | No mechanism is shown to be missed | [mechanism-split-result.md](docs/mechanism-split-result.md) |
+| Do learners find the resistance the known-gene rule cannot call? | Their mean finds 41,800 of 47,364 resistant genomes the rule calls and 11,989 of 15,514 it does not | Learning finds much of what the rule cannot call | [mechanism-year-result.md](docs/mechanism-year-result.md) |
+| How fast do *M. tuberculosis* lineages fill the catalogue? | Over 20 reports, 18 antibiotics have a graded variant; ethionamide has the most, 136, and 121 of them sit in 1 main lineage only | Catalogue coverage depends on which lineages were deposited | [lineage-curve-result.md](docs/lineage-curve-result.md) |
+| Does catalogue size track the resistant share or the count of resistant genomes? | Over 16 antibiotics the rank correlations are 0.522 and 0.470 | These numbers cannot tell the two apart | [catalogue-size-result.md](docs/catalogue-size-result.md) |
+| Do clindamycin labels lean on single studies? | In each of the 6 clindamycin datasets, 1 study holds a large share of the disagreements; the caveat rule returns a caveat for 5 of 6 | Labels cap the score; read those figures with their caveat | [clindamycin-labels.md](docs/clindamycin-labels.md) |
+| Does the MIC model hold on new lineages? | Not shown: the release rule's condition holds, and the maintainer rules what the site says | MIC stays open | [mic-comparison.md](docs/mic-comparison.md) |
+| How much does the tree learners' tie rule move the figures? | On 169 datasets, a metric changes for CART on 61, RF on 166 and GBT on 149 | A sensitivity, not a gain; the release keeps its rule | [tie-rule.md](docs/tie-rule.md) |
+| Do tuned learner settings beat the fixed defaults? | No tuned setting replaces the default | The release keeps its fixed defaults | [hyperopt-selection.md](docs/hyperopt-selection.md) |
+| Does the lasso converge on the largest datasets? | 18 of 18 datasets refit to the release's figures bit for bit | The released lasso figures are reproducible | [lasso-stopping.md](docs/lasso-stopping.md) |
+
+The VME ≤1.5% and ME ≤3% limits are an adapted research screen. They are not an applicable FDA criterion, and meeting them does not make a learner fit for clinical use. Every figure is retrospective. No external or clinical validation has been done.
+
+## Compared
+
+GRM set beside published tools, other learners, other data and other splits.
+
+| Compared with | Version | Datasets | Result | So what | Page |
+|---|---|---|---|---|---|
+| Kover, a published learner | 2.0.7 | 12 smallest lineage-split | Kover minus GRM's SCM balanced accuracy is -0.0516: lower on 8 of 12, higher on 2 | GRM's SCM scores higher on most of them | [kover-comparison.md](docs/kover-comparison.md) |
+| AMRFinderPlus, the full program | 4.2.7 | 235 in 21 species | It leads GRM's known-gene rule on 94 of 235; SCM minus program is +0.0048 (95% species interval -0.0063 to +0.0466) | The full program reads more than GRM's rule | [amrfinderplus-comparison.md](docs/amrfinderplus-comparison.md) |
+| TBProfiler, on *M. tuberculosis* | 6.6.3 | 14 graded drugs | TBProfiler scores higher than SCM on 8 of 14 (SCM minus TBProfiler median -0.0058) | Close; the tool leads on more drugs | [tbprofiler-comparison.md](docs/tbprofiler-comparison.md) |
+| XGBoost, LightGBM and an elastic net | 3.0.5, 4.6.0 and scikit-learn 1.7.2 | 233 in 23 species | Better than GRM's own on 58, 62 and 71 of 232, by medians of 0.003, 0.003 and 0.006; conditions 1 to 4, 1 to 5 and 1 to 5 met | Small gains; the release keeps its learners until the maintainer rules | [outside-learners-result.md](docs/outside-learners-result.md) |
+| A dense neural network | 1 setting | 24 in 12 species | Median -0.0593 balanced accuracy against the best of 5 learners, higher on 1 of 24 | No gain | [dense-network.md](docs/dense-network.md) |
+| Newly deposited BV-BRC studies | Revision 12 models | 7,258 genomes | The lineage figure holds on 32 of 81 datasets for SCM, 23 of 81 for CART and 7 of 25 for lasso | New studies score below the lineage figure on most datasets | [outside-study-results.md](docs/outside-study-results.md), [by species](docs/outside-study-results-by-species.md) |
+| NCBI, another public database | Revision 14 models | 13,377 genomes in 9 species | SCM meets the plan's rule in 6 of 8 species (52 of 84 datasets), CART in 5 of 8 | Holds in most species, not all | [other-database-test.md](docs/other-database-test.md) |
+| Splits by study | BioProjects held whole | 70 in 9 species | Worse than random folds for 5 of 5 learners on log loss and specificity | Each step away from the training data costs accuracy | [study-split.md](docs/study-split.md) |
+| Splits by date | Earlier public dates train | 24 in 4 species | Worse than a size-matched random draw for 5 of 5 learners on log loss and balanced accuracy | The same | [time-split.md](docs/time-split.md) |
+
+## Changes
+
+The assumption plan fixed a rule for each change before any fit. A change passes only when it beats the release by that rule. "No difference shown" means the release keeps its setting, and it does not mean the two are equal.
+
+| Change | Datasets | Species | Result by the plan's rule | The release keeps | Page |
+|---|---|---|---|---|---|
+| Fewer genomes a class: 10, 15 or 20 | 89 | 10 | No line is a candidate: 0, 0 and 1 of 5 learners meet the release row | 25 genomes a class | [cohort-result.md](docs/cohort-result.md) |
+| More genomes a species: the top 4,096 | 143 | 8 | 0 of 5 learners carry the change: no difference shown | 2,000 genomes a species | [cap-arms-result.md](docs/cap-arms-result.md) |
+| Other inputs: 5 arms | 233 | 23 | 1 of 5 passes: the AMRFinderPlus program's calls alone, carried by 4 of 5 learners | 31-mer presence, until the maintainer rules | [input-arms-result.md](docs/input-arms-result.md), [datasets of M](docs/input-arms-m-count.md) |
+| Another screen or floor: 3 arms | 233 | 23 | 0 of 3 meet the first 2 conditions | Its screen, budget and floor | [screen-arms-result.md](docs/screen-arms-result.md) |
+| Tuned settings, or a tuned cutoff | 55 | 8 | 0 and 0 of 5 learners carry them: no difference shown | Its settings and its 0.5 cutoff | [settings-arms-result.md](docs/settings-arms-result.md) |
+| A learner picked inside training | 233 | 23 | Better on 37 of 232, worse on 39: no difference shown | Its pick | [served-pick-result.md](docs/served-pick-result.md) |
+
+## Takeaways
+
+1. The easy test flatters: 92.9% on a random split falls to 87.7% on unseen lineages, and further on new studies and later dates.
+2. The learner is not the limit: the top 3 of 5 cannot be told apart, and outside learners gain little.
+3. The data set the limit: all 5 learners miss the same 6,316 resistant genomes, and single studies shape the clindamycin labels.
+4. The input matters: of the changes to GRM's own settings, only one passed, the AMRFinderPlus program's calls as the input.
+5. Known genes and learning each win somewhere, so neither replaces the other.
+6. No dataset is ready for a lab: 0 of 268 are shown to meet both error limits.
+
+## Tools
+
+| Tool | What it does | Size | Page |
+|---|---|---|---|
+| Pipeline, `grm` | Downloads the lab records and genomes, builds the datasets, scores the learners and writes the reports | 14 stages | [Stages](#stages) |
+| Site | Shows each report: scores, gene and panel evidence, and MIC predictions | 1 site | [genomicresistance.com](https://genomicresistance.com) |
+| Standalone tools | Run on their own inputs, apart from the pipeline | 6 tools | [Standalone tools](#standalone-tools) |
+
+## Open
+
+| Plan | Status | Page |
+|---|---|---|
+| Mixing the learners' scores into one | Plan, gates and planted faults committed; not read yet | [combiner-result.md](docs/combiner-result.md) |
+| Split by time, staggered | Plan frozen; not run yet | [time-split-stagger.md](docs/time-split-stagger.md) |
+| Later lab records | Records set aside and counted with no fit; the test has not run | [assumption-plan-later-records.md](docs/assumption-plan-later-records.md) |
+| Published tools through one harness | Harness built; no tool run through it yet | [benchmark-harness.md](docs/benchmark-harness.md) |
+| Four tracks after revision fourteen | Draft, not fixed by a lead ruling; not run yet | [four-track-plan.md](docs/four-track-plan.md) |
+| Point mutations as input | Draft, not fixed by a lead ruling; not run yet | [point-mutation-plan.md](docs/point-mutation-plan.md) |
+| Association analysis | Planned; not run | [association-plan.md](docs/association-plan.md) |
+| The maintainer's rulings | The AMRFinderPlus program's calls as input, and LightGBM and the elastic net as learners, wait for the maintainer's ruling | [assumption-plan.md](docs/assumption-plan.md) |
+
+## Use
+
+- **Read the results.** Open [genomicresistance.com](https://genomicresistance.com), download the reports from the [`data-rev14-274-20261112` release](https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/releases/tag/data-rev14-274-20261112), or browse [docs/INDEX.md](docs/INDEX.md).
+- **Run it.** [Setup](#setup) builds the pipeline and the dashboard. [Run](#run) scores one species and serves the result on your machine.
+- **Check a number.** [Checks](#checks) recomputes each learner's counts and balanced accuracy from the saved scores, apart from the code that wrote them.
+- **Use a tool alone.** [Standalone tools](#standalone-tools) lists the tools that run on their own inputs, apart from the pipeline.
+- **Reuse the name.** `assets/` holds the name beside the mark, for light and dark pages. The mark alone is `web/public/favicon.svg`.
+
 
 ## Flow
 
@@ -41,15 +128,6 @@ The VME ≤1.5% and ME ≤3% limits are an adapted research screen. They are not
 | Report | the saved scores | one report per dataset, and the index the dashboard reads |
 
 [Stages](#stages) gives each step's command and output path.
-
-## Use
-
-- **Read the results.** Open [genomicresistance.com](https://genomicresistance.com), download the reports from the [`data-rev14-274-20261112` release](https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/releases/tag/data-rev14-274-20261112), or browse [docs/INDEX.md](docs/INDEX.md).
-- **Run it.** [Setup](#setup) builds the pipeline and the dashboard. [Run](#run) scores one species and serves the result on your machine.
-- **Check a number.** [Checks](#checks) recomputes each learner's counts and balanced accuracy from the saved scores, apart from the code that wrote them.
-- **Use a tool alone.** [Standalone tools](#standalone-tools) lists the tools that run on their own inputs, apart from the pipeline.
-- **Reuse the name.** `assets/` holds the name beside the mark, for light and dark pages. The mark alone is `web/public/favicon.svg`.
-
 ## Status
 
 The site serves evaluation revision 14. Of its 277 curated datasets, 274 have a report and 3 have none, because one class is under the minimum of 25 genomes. The 274 reports cover 23 species. The three without a report are *Escherichia coli* amoxicillin, *Klebsiella pneumoniae* cefotaxime, and *Staphylococcus aureus* methicillin. The published report lists them in `SKIPS.json`.
@@ -58,7 +136,7 @@ Every figure is internal validation: cross-validation on public BV-BRC genomes, 
 
 Read each learner's figures with their split and their evaluation revision. The lineage split holds out whole lineages, and a report records why when that split could not be formed. From revision 14 every learner's figures cover every isolate of the split ([docs/equal-scoring.md](docs/equal-scoring.md)).
 
-In each of the six clindamycin datasets one deposited study holds most or a large share of the disagreements between GRM's known-gene rule and the reported phenotype, and the datasets are of four kinds: measured dependence for `staphylococcus_aureus__clindamycin` and `campylobacter_coli__clindamycin`, one study for `enterococcus_faecium__clindamycin`, class balance with dependence not measured for `campylobacter_jejuni__clindamycin` and `streptococcus_agalactiae__clindamycin`, and no dependence under the plan's rule for `streptococcus_pneumoniae__clindamycin`. [docs/clindamycin-labels.md](docs/clindamycin-labels.md) says what each released clindamycin figure rests on.
+Each released clindamycin figure carries a kind of caveat, which [docs/clindamycin-labels.md](docs/clindamycin-labels.md) gives.
 
 For the full revision 5 to 14 change history, retired Vast host notes, and revision-5 `research.json` packaging details, see [docs/revision-history.md](docs/revision-history.md). Revision 14 was run for the same 274 datasets on 12 November 2026, from revision 12's inputs. Of the 274 reports, 162 differ from revision 12 only in the revision number and the run time, 39 in panel rows only, 48 only in the rows of a learner with a null fit, and 25 in both. The best learner changed in 21 datasets.
 

@@ -1,7 +1,11 @@
-"""Checks that README.md's Revision 14 lead paragraph and findings table match
-committed reference files, and that docs/INDEX.md lists every page under docs/.
+"""Checks that the first screens of README.md, its parts 1 to 8, match committed files.
+
+Every number in those parts is rebuilt here from a committed file under reference/ or web/src/data/, or counted
+from the README's own rows or from the tree. A line pointer into README.md must still land on its sentence, every
+relative link of the README must reach a file of the tree, and docs/INDEX.md must list every page under docs/.
 """
 
+import collections
 import csv
 import json
 import pathlib
@@ -12,7 +16,72 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 README = ROOT / "README.md"
 DOCS = ROOT / "docs"
 INDEX = DOCS / "INDEX.md"
-REV14 = ROOT / "reference" / "release-summary" / "rev14-274-20261112"
+REF = ROOT / "reference"
+DATA = ROOT / "web" / "src" / "data"
+REV14 = REF / "release-summary" / "rev14-274-20261112"
+
+# Pages the brief bars from every search and every copy of the tree.
+BARRED = {"scripts/sampling-audit/README.md", "docs/species-check.md"}
+
+# The headings of parts 1 to 8 and the first heading of part 9.
+PARTS = ["Numbers", "Answers", "Compared", "Changes", "Takeaways", "Tools", "Open"]
+FIRST_WORKING = "Use"
+
+# Each result page has exactly one row in parts 3 to 5, but the release summary, which answers 4 questions.
+RELEASE_PAGE = "docs/release-summary.md"
+RELEASE_ROWS = 4
+RESULT_PAGES = {
+    "Answers": [
+        RELEASE_PAGE,
+        "docs/input-comparison-runner.md",
+        "docs/refit-result.md",
+        "docs/learner-overlap-result.md",
+        "docs/matched-accuracy.md",
+        "docs/mechanism-split-result.md",
+        "docs/mechanism-year-result.md",
+        "docs/lineage-curve-result.md",
+        "docs/catalogue-size-result.md",
+        "docs/clindamycin-labels.md",
+        "docs/mic-comparison.md",
+        "docs/tie-rule.md",
+        "docs/hyperopt-selection.md",
+        "docs/lasso-stopping.md",
+    ],
+    "Compared": [
+        "docs/kover-comparison.md",
+        "docs/amrfinderplus-comparison.md",
+        "docs/tbprofiler-comparison.md",
+        "docs/outside-learners-result.md",
+        "docs/dense-network.md",
+        "docs/outside-study-results.md",
+        "docs/outside-study-results-by-species.md",
+        "docs/other-database-test.md",
+        "docs/study-split.md",
+        "docs/time-split.md",
+    ],
+    "Changes": [
+        "docs/cohort-result.md",
+        "docs/cap-arms-result.md",
+        "docs/input-arms-result.md",
+        "docs/input-arms-m-count.md",
+        "docs/screen-arms-result.md",
+        "docs/settings-arms-result.md",
+        "docs/served-pick-result.md",
+    ],
+}
+
+# Line pointers into README.md held by other files, each with the sentence it must land on.
+POINTERS = {
+    "docs/release-summary.md": [
+        "Of its 277 curated datasets, 274 have a report and 3 have none, because one class is under the minimum of 25 genomes."
+    ],
+    "tests/release_summary/test_document.py": [
+        "Of its 277 curated datasets, 274 have a report and 3 have none, because one class is under the minimum of 25 genomes."
+    ],
+}
+
+# Sentences the Givens export quotes from README.md, word for word (scripts/givens-export/spec.json).
+SPEC = ROOT / "scripts" / "givens-export" / "spec.json"
 
 
 def load_json(path):
@@ -24,210 +93,697 @@ def load_tsv(path):
         return list(csv.DictReader(f, delimiter="\t"))
 
 
-def build_lead_paragraph():
-    """Rebuild the README's Revision 14 lead paragraph from committed files."""
-    unc = load_json(REV14 / "uncertainty.json")
-    study_first = load_tsv(ROOT / "reference" / "study-split" / "first.tsv")
-    study_ll_worse = sum(
-        1 for r in study_first if r["contrast"] == "study" and r["measure"] == "log_loss" and r["reading"] == "worse"
-    )
-    m = unc["medians"]
-    eb = unc["error_bars"]["rows"]["best:lineage"]
-    return (
-        f"On public BV-BRC genomes, the best of five k-mer learners reaches a median balanced accuracy of "
-        f"{m['best:random']['value'] * 100:.1f}% on random splits ({m['best:random']['n']} datasets) and "
-        f"{m['best:lineage']['value'] * 100:.1f}% with whole lineages held out ({m['best:lineage']['n']} datasets). "
-        f"With lineages held out, {eb['shown_to_meet_both']} of {eb['n']} datasets are shown to meet both limits "
-        f"of the adapted research screen. Folds that hold whole studies out score worse than random folds on log loss "
-        f"and specificity for {study_ll_worse} of 5 learners. Every figure is retrospective. No external or clinical validation has been done."
-    )
+def n(x):
+    return f"{int(x):,}"
 
 
-def build_findings_table():
-    """Rebuild the README's 14-row Revision 14 summary table from committed files."""
+def pct(x):
+    return f"{float(x) * 100:.1f}%"
+
+
+def f3(x):
+    return f"{float(x):.3f}"
+
+
+def f4(x):
+    return f"{float(x):.4f}"
+
+
+def readme_text():
+    return README.read_text(encoding="utf-8")
+
+
+def part(text, heading):
+    """The text under '## heading' up to the next '## ' heading."""
+    start = text.index(f"\n## {heading}\n")
+    end = text.find("\n## ", start + 1)
+    return text[start:end if end != -1 else len(text)]
+
+
+def head(text):
+    """Parts 1 to 8: from the end of the wordmark to the first working section."""
+    start = text.index("</picture>") + len("</picture>")
+    end = text.index(f"\n## {FIRST_WORKING}\n")
+    return text[start:end]
+
+
+def table_rows(section):
+    """The body rows of the first table in a section, as lists of cells."""
+    lines = [line for line in section.split("\n") if line.startswith("|")]
+    return [[c.strip() for c in line.strip().strip("|").split("|")] for line in lines[2:]]
+
+
+def links(cell):
+    return re.findall(r"\]\(([^)]+)\)", cell)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Committed figures
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def figures():
+    """Every figure the README's parts 1 to 8 show, read from committed files."""
+    f = {}
     summary = load_json(REV14 / "summary.json")
     unc = load_json(REV14 / "uncertainty.json")
     cat = load_json(REV14 / "catalog.json")
     guid = load_json(REV14 / "guidance.json")
+    path = load_json(REV14 / "path.json")
+    f["summary"], f["unc"], f["cat"], f["guid"], f["path"] = summary, unc, cat, guid, path
+    f["learners"] = sorted(k.split(":")[0] for k in unc["medians"] if k.endswith(":lineage") and not k.startswith("best"))
 
-    study_sum = {r["key"]: r["value"] for r in load_tsv(ROOT / "reference" / "study-split" / "summary.tsv")}
-    study_first = load_tsv(ROOT / "reference" / "study-split" / "first.tsv")
-    study_ll_worse = sum(
-        1 for r in study_first if r["contrast"] == "study" and r["measure"] == "log_loss" and r["reading"] == "worse"
-    )
-    study_sp_worse = sum(
-        1 for r in study_first if r["contrast"] == "study" and r["measure"] == "specificity" and r["reading"] == "worse"
-    )
-    study_rec_worse = {
-        r["learner"] for r in study_first if r["contrast"] == "study" and r["measure"] == "recall" and r["reading"] == "worse"
-    }
-    if not (study_ll_worse == 5 and study_sp_worse == 5 and study_rec_worse == {"rf", "gbt"}):
-        raise AssertionError(
-            f"unexpected study-split readings: ll={study_ll_worse}, sp={study_sp_worse}, rec={study_rec_worse}"
-        )
+    study_first = load_tsv(REF / "study-split" / "first.tsv")
+    f["study_ll_worse"] = sum(
+        1 for r in study_first if r["contrast"] == "study" and r["measure"] == "log_loss" and r["reading"] == "worse")
+    f["study_sp_worse"] = sum(
+        1 for r in study_first if r["contrast"] == "study" and r["measure"] == "specificity" and r["reading"] == "worse")
+    f["study_rec_worse"] = {
+        r["learner"] for r in study_first if r["contrast"] == "study" and r["measure"] == "recall" and r["reading"] == "worse"}
+    f["study_sum"] = {r["key"]: r["value"] for r in load_tsv(REF / "study-split" / "summary.tsv")}
 
-    outside = load_json(ROOT / "web" / "src" / "data" / "outside-study.json")
+    outside = load_json(DATA / "outside-study.json")
     primary = next(p for p in outside["populations"] if p["id"] == "primary")
-    primary_frozen = sum(s["frozen"] for s in primary["species"])
+    f["outside_rev"] = outside["evaluation_revision"]
+    f["outside_frozen"] = sum(s["frozen"] for s in primary["species"])
     read_states = {"below", "consistent", "above"}
 
     def outside_holds(learner):
-        rows = [
-            r for r in primary["rows"]
-            if r["learner"] == learner and r["sensitivity"] in read_states and r["specificity"] in read_states
-        ]
-        holds = sum(1 for r in rows if r["sensitivity"] != "below" and r["specificity"] != "below")
-        return holds, len(rows)
+        rows = [r for r in primary["rows"]
+                if r["learner"] == learner and r["sensitivity"] in read_states and r["specificity"] in read_states]
+        return sum(1 for r in rows if r["sensitivity"] != "below" and r["specificity"] != "below"), len(rows)
 
-    scm_h, scm_n = outside_holds("scm")
-    cart_h, cart_n = outside_holds("cart")
-    lasso_h, lasso_n = outside_holds("lasso")
+    f["outside_holds"] = {k: outside_holds(k) for k in ("scm", "cart", "lasso")}
 
-    od_species = load_tsv(ROOT / "reference" / "other-database" / "species.tsv")
-    od_genomes = sum(int(r["scored"]) for r in od_species)
-    od_totals = {r["learner"]: r for r in load_tsv(ROOT / "reference" / "other-database" / "totals.tsv")}
-    od_learners = load_tsv(ROOT / "reference" / "other-database" / "learners.tsv")
-    ecoli_scm = next(r for r in od_learners if r["species"] == "escherichia_coli" and r["learner"] == "scm")
-    ecoli_cart = next(r for r in od_learners if r["species"] == "escherichia_coli" and r["learner"] == "cart")
-    lasso_assessable = int(od_totals["lasso"]["species"]) - int(od_totals["lasso"]["plan_not_assessable"])
+    od_species = load_tsv(REF / "other-database" / "species.tsv")
+    f["od_genomes"] = sum(int(r["scored"]) for r in od_species)
+    f["od_species"] = len(od_species)
+    f["od_totals"] = {r["learner"]: r for r in load_tsv(REF / "other-database" / "totals.tsv")}
 
-    inputs = load_json(ROOT / "web" / "src" / "data" / "input-comparison.json")
-    arms = {a["id"]: a["all"] for a in inputs["arms"]}
-    answered = sum(s["answered"] for s in inputs["species"])
+    inputs = load_json(DATA / "input-comparison.json")
+    f["h1_species"] = len(inputs["species"])
+    f["h1_arms"] = {a["id"]: a["all"] for a in inputs["arms"]}
+    f["h1_answered"] = sum(s["answered"] for s in inputs["species"])
 
-    time_sum = {r["name"]: r["value"] for r in load_tsv(ROOT / "reference" / "time-split" / "summary.tsv")}
+    f["time"] = {r["name"]: r["value"] for r in load_tsv(REF / "time-split" / "summary.tsv")}
 
-    kover_cohort = {r["measure"]: r["chosen"] for r in load_tsv(ROOT / "reference" / "kover-comparison" / "cohort.tsv")}
-    kover_ba = next(
-        r for r in load_tsv(ROOT / "reference" / "kover-comparison" / "summary.tsv") if r["measure"] == "balanced_accuracy"
+    f["kover_version"] = settings_value(REF / "kover-comparison", "kover_version").split()[1]
+    f["kover_cohort"] = {r["measure"]: r["chosen"] for r in load_tsv(REF / "kover-comparison" / "cohort.tsv")}
+    f["kover_ba"] = next(
+        r for r in load_tsv(REF / "kover-comparison" / "summary.tsv") if r["measure"] == "balanced_accuracy")
+
+    f["dense_totals"] = {r["key"]: r["value"] for r in load_tsv(REF / "dense-network" / "totals.tsv")}
+    f["dense_best5"] = next(
+        r for r in load_tsv(REF / "dense-network" / "summary.tsv")
+        if r["split"] == "lineage" and r["comparator"] == "best5" and r["measure"] == "balanced_accuracy")
+
+    amrf_sum = load_tsv(REF / "amrfinderplus-comparison" / "summary.tsv")
+    f["amrf_rule"] = next(
+        r for r in amrf_sum
+        if r["set"] == "primary-new-235" and r["measure"] == "ba" and r["contrast"] == "program_minus_known_gene_rule")
+    f["amrf_scm"] = next(
+        r for r in amrf_sum
+        if r["set"] == "primary-new-235" and r["measure"] == "ba" and r["contrast"] == "learner_minus_program:lineage:scm")
+    f["amrf_version"] = settings_value(REF / "amrfinderplus-comparison", "program_version")
+
+    f["tbp_sum"] = {r["name"]: r["value"] for r in load_tsv(REF / "tbprofiler-comparison" / "summary.tsv")}
+    f["tbp_scm"] = next(
+        r for r in load_tsv(REF / "tbprofiler-comparison" / "comparisons.tsv")
+        if r["way"] == "who_assoc" and r["set"] == "graded" and r["caller"] == "scm:lineage")
+    f["tbp_version"] = settings_value(REF / "tbprofiler-comparison", "tool_version")
+
+    # Plan block C7, outside learners
+    libs = load_tsv(REF / "outside-learners" / "page-libraries.tsv")[0]
+    f["c7_libs"] = libs
+    f["c7_count"] = {
+        r["pair"]: r for r in load_tsv(REF / "outside-learners" / "page-count.tsv")
+        if r["decides"] == "1" and r["split"] == "lineage" and r["measure"] == "balanced_accuracy"}
+    c7_cond = load_tsv(REF / "outside-learners" / "page-conditions.tsv")
+    f["c7_met"] = {
+        arm: sorted(int(r["condition"]) for r in c7_cond if r["arm"] == arm and r["decides"] == "1" and r["met"] == "1")
+        for arm in ("xgboost", "lightgbm", "elasticnet")}
+    f["c7_sets"] = datasets_species(REF / "outside-learners")
+
+    # Plan blocks C1 part B, C2, C3, C4, C5 and C9
+    f["c1_lines"] = {
+        line: sum(1 for r in load_tsv(REF / "cohort-result" / "page-deciding.tsv")
+                  if r["line"] == line and r["row"] == "learner" and r["meets"] == "1")
+        for line in ("10", "15", "20")}
+    f["c1_sets"] = datasets_species(REF / "cohort-result")
+    f["c2_sets"] = datasets_species(REF / "cap-arms")
+    f["c2_carry"] = conditions(REF / "cap-arms", "cap-all")
+    f["c3_sets"] = datasets_species(REF / "input-arms")
+    c3 = load_tsv(REF / "input-arms" / "page-conditions.tsv")
+    c3_arms = sorted({r["arm"] for r in c3})
+    f["c3_arms"] = len(c3_arms)
+    f["c3_passing"] = [a for a in c3_arms
+                       if all(r["met"] == "1" for r in c3 if r["arm"] == a and r["reading"] == "ruling 15"
+                              and r["condition"] in ("1 and 2", "3", "4", "5"))]
+    f["c3_program"] = conditions(REF / "input-arms", "program")
+    c3_species = load_tsv(REF / "input-arms" / "page-species.tsv")
+    f["c3_a"] = sum(int(r["a_datasets"]) for r in c3_species)
+    f["c3_a_species"] = sum(1 for r in c3_species if int(r["a_datasets"]) > 0)
+    f["c4_sets"] = datasets_species(REF / "screen-arms")
+    c4 = load_tsv(REF / "screen-arms" / "page-conditions.tsv")
+    c4_arms = sorted({r["arm"] for r in c4})
+    f["c4_arms"] = len(c4_arms)
+    f["c4_meet_1_2"] = sum(
+        1 for a in c4_arms
+        if all(r["met"] == "1" for r in c4 if r["arm"] == a and r["decides"] == "1" and r["condition"] in ("1", "2", "1 and 2")))
+    f["c5_sets"] = datasets_species(REF / "settings-arms")
+    f["c5_carry"] = {a: conditions(REF / "settings-arms", a) for a in ("search", "cutoff")}
+    f["c9_sets"] = datasets_species(REF / "served-pick")
+    f["c9"] = next(r for r in load_tsv(REF / "served-pick" / "page-count.tsv")
+                   if r["answer"] == "read" and r["split"] == "lineage" and r["measure"] == "balanced_accuracy")
+
+    # Plan readings D0 and C8
+    order = load_tsv(REF / "refit-result" / "page-d0-order.tsv")
+    f["d0"] = next(r for r in order if r["sets_the_order"] == "yes")
+    c8 = [r for r in load_tsv(REF / "refit-result" / "page-c8-summary.tsv")
+          if r["scheme"] == "lineage" and r["learner"] in f["learners"]]
+    f["c8_lo"] = min(float(r["median"]) for r in c8)
+    f["c8_hi"] = max(float(r["median"]) for r in c8)
+    f["c8_units"] = int(c8[0]["units"])
+
+    # Learner overlap
+    f["overlap"] = next(r for r in load_tsv(REF / "learner-overlap" / "pooled.tsv") if r["scope"] == "all")
+
+    # Matched comparison
+    f["matched"] = next(
+        r for r in load_tsv(REF / "matched-accuracy" / "stage2-rev14-274-20261112" / "measure.tsv")
+        if r["reading"] == "A" and r["level"] == "overall")
+
+    # Mechanism pages
+    m1 = load_tsv(REF / "mechanism-split" / "page-m1-datasets.tsv")
+    m1_kept = {(r["dataset"], r["species"]) for r in m1
+               if r["set"] == "primary" and r["split"] == "lineage" and r["point_only_resistant"]
+               and int(r["point_only_resistant"]) >= 10 and int(r["gene_only_resistant"]) >= 10}
+    f["m1_datasets"] = len(m1_kept)
+    f["m1_species"] = len({s for _, s in m1_kept})
+    m2 = [r for r in load_tsv(REF / "mechanism-split" / "page-m2-cells.tsv") if r["decides"] == "1"]
+    f["m2_cells"] = len(m2)
+    f["m2_pass"] = sum(1 for r in m2 if r["passes"] == "1")
+    f["m2_moves"] = sum(1 for r in m2 if r["moves_point"] == "1" or r["moves_tvd"] == "1")
+    years = {r["stratum"]: r for r in load_tsv(REF / "mechanism-year" / "totals.tsv")}
+    f["year_call"], f["year_no_call"] = years["reader_call"], years["reader_no_call"]
+    ends = [r for r in load_tsv(REF / "lineage-curve" / "page-endpoints.tsv") if r["catalogue_variants"] != ""]
+    f["curve_reports"] = len(ends)
+    f["curve_with"] = sum(1 for r in ends if int(r["catalogue_variants"]) > 0)
+    top = max(ends, key=lambda r: int(r["catalogue_variants"]))
+    f["curve_top"] = top
+    corr = [r for r in load_tsv(REF / "catalogue-size" / "correlations.tsv") if r["set"] == "rule" and r["decides"] == "yes"]
+    f["catalogue_n"] = int(corr[0]["n"])
+    f["catalogue_rho"] = {r["x"]: float(r["rho"]) for r in corr}
+
+    # Clindamycin labels
+    clinda = load_json(DATA / "clindamycin-labels.json")["datasets"]
+    f["clinda_n"] = len(clinda)
+    f["clinda_caveat"] = sum(1 for d in clinda.values() if d["kind"] != "no_dependence")
+
+    # Tie rule and lasso scan
+    tie = {r["key"]: r["value"] for r in load_tsv(REF / "tie-rule" / "summary.tsv")}
+    f["tie"] = tie
+    scan = load_json(REF / "lasso-scan" / "rev14-20261115" / "results" / "compare.json")
+    f["scan_n"] = len(scan)
+    f["scan_same"] = sum(1 for d in scan if d["same_as_release"])
+    return f
+
+
+def settings_value(directory, name):
+    """A value of a record's settings.tsv, whose first column is key or name."""
+    for r in load_tsv(directory / "settings.tsv"):
+        if r.get("key", r.get("name")) == name:
+            return r["value"]
+    raise AssertionError(f"{name} not found in {directory}/settings.tsv")
+
+
+def datasets_species(directory):
+    rows = load_tsv(directory / "page-datasets.tsv")
+    return len({r["dataset"] for r in rows}), len({r["species"] for r in rows})
+
+
+def conditions(directory, arm):
+    """The learners that carry an arm by ruling 15's conditions 1 and 2."""
+    row = next(r for r in load_tsv(directory / "page-conditions.tsv")
+               if r["arm"] == arm and r["reading"] == "ruling 15" and r["condition"] == "1 and 2")
+    return int(row["learners"])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The blocks of parts 1 to 8 that carry numbers
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def build_opening(f):
+    m = f["unc"]["medians"]
+    eb = f["unc"]["error_bars"]["rows"]["best:lineage"]
+    return (
+        f"The answer so far: on the easy test, a random split, the best of {len(f['learners'])} learners reaches a median "
+        f"balanced accuracy of {pct(m['best:random']['value'])} over {m['best:random']['n']} datasets. With whole lineages "
+        f"held out it reaches {pct(m['best:lineage']['value'])} over {m['best:lineage']['n']}, and holding out whole studies "
+        f"or later dates costs more. {eb['shown_to_meet_both']} of {eb['n']} datasets are shown to meet both error limits, "
+        f"so GRM stays a research tool."
     )
 
-    dense_totals = {r["key"]: r["value"] for r in load_tsv(ROOT / "reference" / "dense-network" / "totals.tsv")}
-    dense_outcome = next(
-        r["value"] for r in load_tsv(ROOT / "reference" / "dense-network" / "rule.tsv") if r["statistic"] == "outcome"
-    )
-    dense_best5 = next(
-        r
-        for r in load_tsv(ROOT / "reference" / "dense-network" / "summary.tsv")
-        if r["split"] == "lineage" and r["comparator"] == "best5" and r["measure"] == "balanced_accuracy"
-    )
 
-    amrf_sum = load_tsv(ROOT / "reference" / "amrfinderplus-comparison" / "summary.tsv")
-    amrf_rule = next(
-        r
-        for r in amrf_sum
-        if r["set"] == "primary-new-235" and r["measure"] == "ba" and r["contrast"] == "program_minus_known_gene_rule"
-    )
-    amrf_scm = next(
-        r
-        for r in amrf_sum
-        if r["set"] == "primary-new-235" and r["measure"] == "ba" and r["contrast"] == "learner_minus_program:lineage:scm"
-    )
-    amrf_figs = {r["key"]: r["value"] for r in load_tsv(ROOT / "reference" / "amrfinderplus-comparison" / "figures.tsv")}
-
-    tbp_sum = {r["name"]: r["value"] for r in load_tsv(ROOT / "reference" / "tbprofiler-comparison" / "summary.tsv")}
-    tbp_scm = next(
-        r
-        for r in load_tsv(ROOT / "reference" / "tbprofiler-comparison" / "comparisons.tsv")
-        if r["way"] == "who_assoc" and r["set"] == "graded" and r["caller"] == "scm:lineage"
-    )
-
-    m = unc["medians"]
-    g = unc["gaps"]
-    pl = unc["paired_lineage"]
-    eb = unc["error_bars"]["rows"]["best:lineage"]
-    gb = guid["rows"]["best:lineage"]
-    c_all = cat["bands"]["all"]
-    c_hi = cat["bands"]["0.85 and up"]
-    learner_ahead_over_2 = c_all["with_a_lineage_score"] - c_all["rule_ahead_or_within_2pt_lineage"]
-
+def build_numbers(f, rows):
+    """Part 2. rows: the README's own rows, counted by the caller."""
+    p = f["path"]
+    funnel, species = p["funnel"], p["species"]
     return [
-        "| Question | Revision 14 finding | Details |",
-        "| --- | --- | --- |",
-        f"| Coverage | {summary['datasets']} datasets across {summary['species']} species have a report "
-        f"({summary['best']['n_both']} with a lineage split) | [release-summary.md](docs/release-summary.md) |",
-        f"| Random vs. lineage split (best learner) | Median balanced accuracy {m['best:random']['value']:.4f} random "
-        f"({m['best:random']['n']}) vs. {m['best:lineage']['value']:.4f} lineage ({m['best:lineage']['n']}); "
-        f"paired median drop {g['best:gap']['value']:.4f}, {summary['best']['drop_over_5pt']} of "
-        f"{summary['best']['n_both']} lose >5 points | [release-summary.md](docs/release-summary.md) |",
-        f"| Five learners on unseen lineages | SCM {m['scm:lineage']['value']:.4f}, CART {m['cart:lineage']['value']:.4f}, "
-        f"lasso {m['lasso:lineage']['value']:.4f}, GBT {m['gbt:lineage']['value']:.4f}, RF {m['rf:lineage']['value']:.4f} "
-        f"({m['scm:lineage']['n']} datasets each); SCM's paired gap to CART ({pl['scm-cart:lineage']['value']:.4f}) "
-        f"and to lasso ({pl['scm-lasso:lineage']['value']:.4f}) does not clear zero | [release-summary.md](docs/release-summary.md) |",
-        f"| Adapted research error screen (lineage, best learner) | {eb['shown_to_meet_both']} of {eb['n']} shown to meet "
-        f"VME ≤1.5% and ME ≤3% by 95% intervals ({eb['shown_to_miss_one']} shown to miss, {eb['not_decided']} not decided); "
-        f"{gb['meets_wording']} of {gb['n']} meet FDA 2009 guidance wording | [release-summary.md](docs/release-summary.md) |",
-        f"| Known-gene rule vs. best learner (lineage) | Rule ahead or within 2 points on "
-        f"{c_all['rule_ahead_or_within_2pt_lineage']} of {c_all['with_a_lineage_score']} "
-        f"({c_hi['rule_ahead_or_within_2pt_lineage']} of {c_hi['with_a_lineage_score']} where rule ≥0.85); "
-        f"learner ahead by >2 points on {learner_ahead_over_2} of {c_all['with_a_lineage_score']} "
-        f"| [release-summary.md](docs/release-summary.md) |",
-        f"| Study split inside BV-BRC | Holding BioProjects whole scores worse than random folds for {study_ll_worse} of 5 "
-        f"learners on log loss and specificity across {study_sum['datasets']} datasets in {study_sum['species']} species "
-        f"(recall worse for RF and GBT) | [study-split.md](docs/study-split.md) |",
-        f"| Newly deposited BV-BRC studies | On {primary_frozen:,} unseen-study genomes (rev {outside['evaluation_revision']} "
-        f"reports), lineage figures hold on {scm_h} of {scm_n} datasets for SCM, {cart_h} of {cart_n} for CART, "
-        f"and {lasso_h} of {lasso_n} for lasso | [outside-study-results.md](docs/outside-study-results.md) |",
-        f"| Another public database (NCBI) | On {od_genomes:,} genomes ({len(od_species)} species), SCM meets the plan's "
-        f"rule in {od_totals['scm']['plan_meets']} of {od_totals['scm']['species']} species "
-        f"({od_totals['scm']['holds']} of {od_totals['scm']['estimable']} datasets; plus {ecoli_scm['holds']} of "
-        f"{ecoli_scm['estimable']} in *E. coli* pilot), CART in {od_totals['cart']['plan_meets']} of "
-        f"{od_totals['cart']['species']} ({od_totals['cart']['holds']} of {od_totals['cart']['estimable']}; plus "
-        f"{ecoli_cart['holds']} of {ecoli_cart['estimable']} in *E. coli* pilot), "
-        f"lasso in {od_totals['lasso']['plan_meets']} of the {lasso_assessable} species where it can be read "
-        f"({od_totals['lasso']['holds']} of its {od_totals['lasso']['estimable']} datasets across the eight) "
-        f"| [other-database-test.md](docs/other-database-test.md) |",
-        f"| Input settings ({len(inputs['species'])} species, H-1) | No single change shown better than default across "
-        f"{answered} answered datasets (cap-4000 better {arms['cap-4000']['better']} of {arms['cap-4000']['datasets']}; "
-        f"cap-1000 worse {arms['cap-1000']['worse']} of {arms['cap-1000']['datasets']}; "
-        f"budget-1000 worse {arms['budget-1000']['worse']} of {arms['budget-1000']['datasets']}) "
-        f"| [input-comparison-runner.md](docs/input-comparison-runner.md) |",
-        f"| First-public-day split | Training on earlier public dates scores worse than a size-matched random draw on "
-        f"log loss and balanced accuracy for {time_sum['total_log_loss_worse']} of {time_sum['learners']} learners "
-        f"across {time_sum['datasets']} datasets in {time_sum['species']} species "
-        f"(recall worse for {time_sum['total_recall_worse']} of {time_sum['learners']}) "
-        f"| [time-split.md](docs/time-split.md) |",
-        f"| Kover 2.0.7 vs. GRM SCM | On the {kover_cohort['datasets']} smallest lineage-split datasets "
-        f"({int(kover_cohort['genome_dataset_entries']):,} genome-dataset entries), Kover minus GRM SCM balanced "
-        f"accuracy is {float(kover_ba['value']):.4f} (lower on {kover_ba['datasets_lower']} of {kover_cohort['datasets']}, "
-        f"higher on {kover_ba['datasets_higher']}, equal on {kover_ba['datasets_equal']}) "
-        f"| [kover-comparison.md](docs/kover-comparison.md) |",
-        f"| Dense neural network | Across {dense_totals['datasets']} datasets in {dense_totals['species']} species "
-        f"(one setting on 4,000 screened features), {dense_outcome}: median "
-        f"{float(dense_best5['difference_median']):.4f} balanced accuracy vs. hindsight best of 5 learners "
-        f"(higher on {dense_best5['positive']} of {dense_totals['datasets']}) | [dense-network.md](docs/dense-network.md) |",
-        f"| AMRFinderPlus 4.2.7 program | Across {amrf_rule['datasets']} datasets in {amrf_rule['species']} species, "
-        f"the full program leads GRM's known-gene rule on {amrf_rule['ahead']} of {amrf_rule['datasets']} "
-        f"({amrf_figs['program_ahead_by_0.10_or_more']} by >=10 points, {amrf_figs['of_them_quinolone']} quinolones); "
-        f"SCM minus program median balanced accuracy is {float(amrf_scm['median']):+.4f} "
-        f"(95% species CI {float(amrf_scm['median_species_lo']):+.4f} to {float(amrf_scm['median_species_hi']):+.4f}) "
-        f"| [amrfinderplus-comparison.md](docs/amrfinderplus-comparison.md) |",
-        f"| TBProfiler 6.6.3 (*M. tuberculosis*) | On 2,000 assemblies across {tbp_sum['graded_endpoints']} graded TB drugs "
-        f"({tbp_sum['by_name_endpoints']} named endpoints, {tbp_sum['by_name_rows_without_call']} no-calls), TBProfiler "
-        f"scores higher than SCM on {tbp_scm['tool_higher']} of {tbp_scm['endpoints']} "
-        f"(SCM minus TBProfiler median {float(tbp_scm['median_minus_tool']):.4f}) "
-        f"| [tbprofiler-comparison.md](docs/tbprofiler-comparison.md) |",
+        "| Count | Number |",
+        "|---|---|",
+        f"| Lab records read | {n(funnel['records'])} |",
+        f"| Genomes analyzed | {n(species['genomes_analyzed'])} of the {n(funnel['genomes_with_a_record'])} genomes those records name |",
+        f"| Datasets, each 1 species and 1 antibiotic | {n(species['datasets_curated'])} made and "
+        f"{n(species['datasets_with_report'])} scored, in {f['summary']['species']} species |",
+        f"| Models | {len(f['learners'])} learners and 1 known-gene rule on every dataset |",
+        f"| Questions with a committed answer | {rows['answers']} |",
+        f"| Outside tools, learners, data and splits compared | {rows['compared']} |",
+        f"| Changes tested by the plan of 21 November | {rows['changes']} |",
+        f"| Tools built | {rows['tools']}: the pipeline with {rows['stages']} stages, the site and "
+        f"{rows['standalone']} standalone tools |",
+        f"| Checks | {n(rows['rust_tests'])} named Rust tests and {rows['python_suites']} Python suites on every change |",
     ]
 
 
-class ReadmeAndDocsIndex(unittest.TestCase):
-    def test_lead_paragraph_figures_match_committed_files(self):
-        text = README.read_text(encoding="utf-8")
-        self.assertIn(build_lead_paragraph() + "\n", text)
+def build_answers(f):
+    m = f["unc"]["medians"]
+    g = f["unc"]["gaps"]
+    pl = f["unc"]["paired_lineage"]
+    eb = f["unc"]["error_bars"]["rows"]["best:lineage"]
+    bars = f["unc"]["error_bars"]
+    gb = f["guid"]["rows"]["best:lineage"]
+    s = f["summary"]
+    c_all = f["cat"]["bands"]["all"]
+    c_hi = f["cat"]["bands"]["0.85 and up"]
+    a = f["h1_arms"]
+    ov = f["overlap"]
+    mt = f["matched"]
+    tie = f["tie"]
+    yc, yn = f["year_call"], f["year_no_call"]
+    rho = f["catalogue_rho"]
+    return [
+        "| Asked | Answer | So what | Page |",
+        "|---|---|---|---|",
+        f"| How well does the best learner do on genomes whose close relatives it never saw? | Median balanced accuracy "
+        f"{f4(m['best:random']['value'])} on a random split ({m['best:random']['n']} datasets) and "
+        f"{f4(m['best:lineage']['value'])} with lineages held out ({m['best:lineage']['n']}); the paired median drop is "
+        f"{f4(g['best:gap']['value'])}, and {s['best']['drop_over_5pt']} of {s['best']['n_both']} lose over 5 points "
+        f"| Trust the lineage figure; the random one leans on close relatives | [release-summary.md](docs/release-summary.md) |",
+        f"| Which learner is best? | On unseen lineages SCM {f4(m['scm:lineage']['value'])}, CART "
+        f"{f4(m['cart:lineage']['value'])}, lasso {f4(m['lasso:lineage']['value'])}, GBT {f4(m['gbt:lineage']['value'])}, "
+        f"RF {f4(m['rf:lineage']['value'])} ({m['scm:lineage']['n']} datasets each); SCM's paired gap to CART "
+        f"({f4(pl['scm-cart:lineage']['value'])}) and to lasso ({f4(pl['scm-lasso:lineage']['value'])}) does not clear zero "
+        f"| The top 3 cannot be told apart, so the learner is not the limit | [release-summary.md](docs/release-summary.md) |",
+        f"| Is any dataset good enough for a lab? | {eb['shown_to_meet_both']} of {eb['n']} are shown to meet VME "
+        f"≤{bars['vme_bar'] * 100:.1f}% and ME ≤{bars['me_bar'] * 100:.0f}% by 95% intervals ({eb['shown_to_miss_one']} "
+        f"shown to miss, {eb['not_decided']} not decided); {gb['meets_wording']} of {gb['n']} meet FDA 2009 guidance wording "
+        f"| Research use only | [release-summary.md](docs/release-summary.md) |",
+        f"| Does learning beat the known-gene rule? | The rule is ahead or within 2 points on "
+        f"{c_all['rule_ahead_or_within_2pt_lineage']} of {c_all['with_a_lineage_score']} datasets "
+        f"({c_hi['rule_ahead_or_within_2pt_lineage']} of {c_hi['with_a_lineage_score']} where the rule scores ≥0.85); the "
+        f"learner is ahead by over 2 points on {c_all['with_a_lineage_score'] - c_all['rule_ahead_or_within_2pt_lineage']} "
+        f"of {c_all['with_a_lineage_score']} | Each wins somewhere | [release-summary.md](docs/release-summary.md) |",
+        f"| Do other input settings help, in {f['h1_species']} species? | No single change is shown better than the default "
+        f"across {f['h1_answered']} answered datasets (cap-4000 better {a['cap-4000']['better']} of "
+        f"{a['cap-4000']['datasets']}; cap-1000 worse {a['cap-1000']['worse']} of {a['cap-1000']['datasets']}; budget-1000 "
+        f"worse {a['budget-1000']['worse']} of {a['budget-1000']['datasets']}) | The release keeps its settings "
+        f"| [input-comparison-runner.md](docs/input-comparison-runner.md) |",
+        f"| Where a learner misses and AMRFinderPlus does not, why? | The input lacks what the program reads on "
+        f"{f['d0']['miss_pairs_in_cause']} of {f['d0']['miss_pairs']} miss pairs; across lineage folds a learner's chosen "
+        f"features overlap by a median of {f3(f['c8_lo'])} to {f3(f['c8_hi'])} on {f['c8_units']} datasets "
+        f"| Other inputs were tested first; a model's features are not markers | [refit-result.md](docs/refit-result.md) |",
+        f"| Do the {len(f['learners'])} learners miss the same genomes? | All {len(f['learners'])} miss "
+        f"{n(ov['miss_all5'])} of {n(ov['resistant'])} resistant genomes on {ov['datasets']} datasets, where chance "
+        f"gives {round(float(ov['expected_all5']))} | The misses sit in the data, not in one learner "
+        f"| [learner-overlap-result.md](docs/learner-overlap-result.md) |",
+        f"| Is there signal beyond lineage and study? | Inside {n(mt['groups'])} matched groups the learners' mean ranks "
+        f"the resistant genome first in {int(mt['estimate_ppm']) / 10000:.1f}% of {n(mt['pairs'])} pairs "
+        f"| Real signal, smaller than the easy score | [matched-accuracy.md](docs/matched-accuracy.md) |",
+        f"| Do learners find resistance from acquired genes and from point mutations alike? | On {f['m1_datasets']} "
+        f"datasets in {f['m1_species']} species, no difference shown; {f['m2_pass']} of {f['m2_cells']} species and "
+        f"drug class cells pass the vote over collection years, and {f['m2_moves']} of them move "
+        f"| No mechanism is shown to be missed | [mechanism-split-result.md](docs/mechanism-split-result.md) |",
+        f"| Do learners find the resistance the known-gene rule cannot call? | Their mean finds {n(yc['resistant_called_mean5'])} "
+        f"of {n(yc['resistant'])} resistant genomes the rule calls and {n(yn['resistant_called_mean5'])} of "
+        f"{n(yn['resistant'])} it does not | Learning finds much of what the rule cannot call "
+        f"| [mechanism-year-result.md](docs/mechanism-year-result.md) |",
+        f"| How fast do *M. tuberculosis* lineages fill the catalogue? | Over {f['curve_reports']} reports, "
+        f"{f['curve_with']} antibiotics have a graded variant; {f['curve_top']['antibiotic']} has the most, "
+        f"{f['curve_top']['catalogue_variants']}, and {f['curve_top']['one_lineage_main']} of them sit in 1 main lineage "
+        f"only | Catalogue coverage depends on which lineages were deposited "
+        f"| [lineage-curve-result.md](docs/lineage-curve-result.md) |",
+        f"| Does catalogue size track the resistant share or the count of resistant genomes? | Over "
+        f"{f['catalogue_n']} antibiotics the rank correlations are {f3(rho['resistant_share'])} and "
+        f"{f3(rho['resistant'])} | These numbers cannot tell the two apart "
+        f"| [catalogue-size-result.md](docs/catalogue-size-result.md) |",
+        f"| Do clindamycin labels lean on single studies? | In each of the {f['clinda_n']} clindamycin datasets, 1 study "
+        f"holds a large share of the disagreements; the caveat rule returns a caveat for {f['clinda_caveat']} of "
+        f"{f['clinda_n']} | Labels cap the score; read those figures with their caveat "
+        f"| [clindamycin-labels.md](docs/clindamycin-labels.md) |",
+        "| Does the MIC model hold on new lineages? | Not shown: the release rule's condition holds, and the maintainer "
+        "rules what the site says | MIC stays open | [mic-comparison.md](docs/mic-comparison.md) |",
+        f"| How much does the tree learners' tie rule move the figures? | On {tie['datasets.run']} datasets, a metric "
+        f"changes for CART on {tie['cart.either.metrics_changed']}, RF on {tie['rf.either.metrics_changed']} and GBT on "
+        f"{tie['gbt.either.metrics_changed']} | A sensitivity, not a gain; the release keeps its rule "
+        f"| [tie-rule.md](docs/tie-rule.md) |",
+        "| Do tuned learner settings beat the fixed defaults? | No tuned setting replaces the default | The release keeps "
+        "its fixed defaults | [hyperopt-selection.md](docs/hyperopt-selection.md) |",
+        f"| Does the lasso converge on the largest datasets? | {f['scan_same']} of {f['scan_n']} datasets refit to the "
+        f"release's figures bit for bit | The released lasso figures are reproducible | "
+        f"[lasso-stopping.md](docs/lasso-stopping.md) |",
+    ]
 
-    def test_findings_table_matches_committed_files(self):
-        text = README.read_text(encoding="utf-8")
-        expected = "\n".join(build_findings_table()) + "\n"
-        self.assertIn(expected, text)
-        self.assertIn(
+
+def build_screen(f):
+    bars = f["unc"]["error_bars"]
+    return (
+        f"The VME ≤{bars['vme_bar'] * 100:.1f}% and ME ≤{bars['me_bar'] * 100:.0f}% limits are an adapted research screen. "
+        f"They are not an applicable FDA criterion, and meeting them does not make a learner fit for clinical use."
+    )
+
+
+def build_compared(f):
+    kc, kb = f["kover_cohort"], f["kover_ba"]
+    dt, db = f["dense_totals"], f["dense_best5"]
+    ar, asc = f["amrf_rule"], f["amrf_scm"]
+    tb, ts = f["tbp_sum"], f["tbp_scm"]
+    libs = f["c7_libs"]
+    c7 = f["c7_count"]
+    met = f["c7_met"]
+    c7_d, c7_s = f["c7_sets"]
+    oh = f["outside_holds"]
+    od = f["od_totals"]
+    t = f["time"]
+    ss = f["study_sum"]
+
+    def conds(arm):
+        got = met[arm]
+        return f"1 to {max(got)}" if got == list(range(1, max(got) + 1)) else ", ".join(map(str, got))
+
+    return [
+        "| Compared with | Version | Datasets | Result | So what | Page |",
+        "|---|---|---|---|---|---|",
+        f"| Kover, a published learner | {f['kover_version']} | {kc['datasets']} smallest lineage-split | Kover minus GRM's "
+        f"SCM balanced accuracy is {f4(kb['value'])}: lower on {kb['datasets_lower']} of {kc['datasets']}, higher on "
+        f"{kb['datasets_higher']} | GRM's SCM scores higher on most of them | [kover-comparison.md](docs/kover-comparison.md) |",
+        f"| AMRFinderPlus, the full program | {f['amrf_version']} | {ar['datasets']} in {ar['species']} species | It leads "
+        f"GRM's known-gene rule on {ar['ahead']} of {ar['datasets']}; SCM minus program is {float(asc['median']):+.4f} "
+        f"(95% species interval {float(asc['median_species_lo']):+.4f} to {float(asc['median_species_hi']):+.4f}) "
+        f"| The full program reads more than GRM's rule | [amrfinderplus-comparison.md](docs/amrfinderplus-comparison.md) |",
+        f"| TBProfiler, on *M. tuberculosis* | {f['tbp_version']} | {tb['graded_endpoints']} graded drugs | TBProfiler "
+        f"scores higher than SCM on {ts['tool_higher']} of {ts['endpoints']} (SCM minus TBProfiler median "
+        f"{f4(ts['median_minus_tool'])}) | Close; the tool leads on more drugs "
+        f"| [tbprofiler-comparison.md](docs/tbprofiler-comparison.md) |",
+        f"| XGBoost, LightGBM and an elastic net | {libs['xgboost']}, {libs['lightgbm']} and scikit-learn {libs['sklearn']} "
+        f"| {c7_d} in {c7_s} species | Better than GRM's own on {c7['xgboost-gbt']['better']}, "
+        f"{c7['lightgbm-gbt']['better']} and {c7['elasticnet-lasso']['better']} of {c7['xgboost-gbt']['entered']}, "
+        f"by medians of {f3(c7['xgboost-gbt']['median_difference'])}, {f3(c7['lightgbm-gbt']['median_difference'])} and "
+        f"{f3(c7['elasticnet-lasso']['median_difference'])}; conditions {conds('xgboost')}, {conds('lightgbm')} and "
+        f"{conds('elasticnet')} met | Small gains; the release keeps its learners until the maintainer rules "
+        f"| [outside-learners-result.md](docs/outside-learners-result.md) |",
+        f"| A dense neural network | 1 setting | {dt['datasets']} in {dt['species']} species | Median "
+        f"{f4(db['difference_median'])} balanced accuracy against the best of {len(f['learners'])} learners, higher on "
+        f"{db['positive']} of {dt['datasets']} | No gain | [dense-network.md](docs/dense-network.md) |",
+        f"| Newly deposited BV-BRC studies | Revision {f['outside_rev']} models | {n(f['outside_frozen'])} genomes "
+        f"| The lineage figure holds on {oh['scm'][0]} of {oh['scm'][1]} datasets for SCM, {oh['cart'][0]} of "
+        f"{oh['cart'][1]} for CART and {oh['lasso'][0]} of {oh['lasso'][1]} for lasso | New studies score below the "
+        f"lineage figure on most datasets | [outside-study-results.md](docs/outside-study-results.md), "
+        f"[by species](docs/outside-study-results-by-species.md) |",
+        f"| NCBI, another public database | Revision 14 models | {n(f['od_genomes'])} genomes in {f['od_species']} species "
+        f"| SCM meets the plan's rule in {od['scm']['plan_meets']} of {od['scm']['species']} species "
+        f"({od['scm']['holds']} of {od['scm']['estimable']} datasets), CART in {od['cart']['plan_meets']} of "
+        f"{od['cart']['species']} | Holds in most species, not all | [other-database-test.md](docs/other-database-test.md) |",
+        f"| Splits by study | BioProjects held whole | {ss['datasets']} in {ss['species']} species | Worse than random folds "
+        f"for {f['study_ll_worse']} of {len(f['learners'])} learners on log loss and specificity "
+        f"| Each step away from the training data costs accuracy | [study-split.md](docs/study-split.md) |",
+        f"| Splits by date | Earlier public dates train | {t['datasets']} in {t['species']} species | Worse than a "
+        f"size-matched random draw for {t['total_log_loss_worse']} of {t['learners']} learners on log loss and balanced "
+        f"accuracy | The same | [time-split.md](docs/time-split.md) |",
+    ]
+
+
+def build_changes(f):
+    l1 = f["c1_lines"]
+    c1d, c1s = f["c1_sets"]
+    c2d, c2s = f["c2_sets"]
+    c3d, c3s = f["c3_sets"]
+    c4d, c4s = f["c4_sets"]
+    c5d, c5s = f["c5_sets"]
+    c9d, c9s = f["c9_sets"]
+    c9 = f["c9"]
+    k = len(f["learners"])
+    passing = f["c3_passing"]
+    if passing != ["program"]:
+        raise AssertionError(f"C3 arms that pass changed: {passing}")
+    return [
+        "| Change | Datasets | Species | Result by the plan's rule | The release keeps | Page |",
+        "|---|---|---|---|---|---|",
+        f"| Fewer genomes a class: 10, 15 or 20 | {c1d} | {c1s} | No line is a candidate: {l1['10']}, {l1['15']} and "
+        f"{l1['20']} of {k} learners meet the release row | 25 genomes a class | [cohort-result.md](docs/cohort-result.md) |",
+        f"| More genomes a species: the top 4,096 | {c2d} | {c2s} | {f['c2_carry']} of {k} learners carry the change: no "
+        f"difference shown | 2,000 genomes a species | [cap-arms-result.md](docs/cap-arms-result.md) |",
+        f"| Other inputs: {f['c3_arms']} arms | {c3d} | {c3s} | 1 of {f['c3_arms']} passes: the AMRFinderPlus program's "
+        f"calls alone, carried by {f['c3_program']} of {k} learners "
+        f"| 31-mer presence, until the maintainer rules | [input-arms-result.md](docs/input-arms-result.md), "
+        f"[datasets of M](docs/input-arms-m-count.md) |",
+        f"| Another screen or floor: {f['c4_arms']} arms | {c4d} | {c4s} | {f['c4_meet_1_2']} of {f['c4_arms']} meet the "
+        f"first 2 conditions | Its screen, budget and floor | [screen-arms-result.md](docs/screen-arms-result.md) |",
+        f"| Tuned settings, or a tuned cutoff | {c5d} | {c5s} | {f['c5_carry']['search']} and {f['c5_carry']['cutoff']} of "
+        f"{k} learners carry them: no difference shown | Its settings and its 0.5 cutoff "
+        f"| [settings-arms-result.md](docs/settings-arms-result.md) |",
+        f"| A learner picked inside training | {c9d} | {c9s} | Better on {c9['better']} of {c9['entered']}, worse on "
+        f"{c9['worse']}: no difference shown | Its pick | [served-pick-result.md](docs/served-pick-result.md) |",
+    ]
+
+
+def build_takeaways(f, rows):
+    m = f["unc"]["medians"]
+    eb = f["unc"]["error_bars"]["rows"]["best:lineage"]
+    ov = f["overlap"]
+    return [
+        f"1. The easy test flatters: {pct(m['best:random']['value'])} on a random split falls to "
+        f"{pct(m['best:lineage']['value'])} on unseen lineages, and further on new studies and later dates.",
+        f"2. The learner is not the limit: the top 3 of {len(f['learners'])} cannot be told apart, and outside learners "
+        f"gain little.",
+        f"3. The data set the limit: all {len(f['learners'])} learners miss the same {n(ov['miss_all5'])} resistant "
+        f"genomes, and single studies shape the clindamycin labels.",
+        "4. The input matters: of the changes to GRM's own settings, only one passed, the AMRFinderPlus program's calls "
+        "as the input.",
+        "5. Known genes and learning each win somewhere, so neither replaces the other.",
+        f"6. No dataset is ready for a lab: {eb['shown_to_meet_both']} of {eb['n']} are shown to meet both error limits.",
+    ]
+
+
+def build_tools(rows):
+    return [
+        "| Tool | What it does | Size | Page |",
+        "|---|---|---|---|",
+        f"| Pipeline, `grm` | Downloads the lab records and genomes, builds the datasets, scores the learners and writes "
+        f"the reports | {rows['stages']} stages | [Stages](#stages) |",
+        "| Site | Shows each report: scores, gene and panel evidence, and MIC predictions | 1 site "
+        "| [genomicresistance.com](https://genomicresistance.com) |",
+        f"| Standalone tools | Run on their own inputs, apart from the pipeline | {rows['standalone']} tools "
+        f"| [Standalone tools](#standalone-tools) |",
+    ]
+
+
+def tree_counts(text):
+    """Counts the README states that are counted from its own rows or from the tree."""
+    rows = {
+        "answers": len(table_rows(part(text, "Answers"))),
+        "compared": len(table_rows(part(text, "Compared"))),
+        "changes": len(table_rows(part(text, "Changes"))),
+        "stages": len(table_rows(part(text, "Stages"))),
+        "standalone": len(table_rows(part(text, "Standalone tools"))),
+        "tools": len(table_rows(part(text, "Tools"))),
+    }
+    names = (ROOT / "tests" / "rust-test-names.txt").read_text(encoding="utf-8").splitlines()
+    rows["rust_tests"] = sum(1 for line in names if line and not line.startswith("#"))
+    ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    rows["python_suites"] = len(re.findall(r"^          - suite: ", ci_yml, re.M))
+    return rows
+
+
+def build_head(text):
+    """Every block of parts 1 to 8 that carries a number, rebuilt from committed files."""
+    f = figures()
+    rows = tree_counts(text)
+    return {
+        "opening": build_opening(f),
+        "Numbers": "\n".join(build_numbers(f, rows)),
+        "Answers": "\n".join(build_answers(f)),
+        "screen": build_screen(f),
+        "Compared": "\n".join(build_compared(f)),
+        "Changes": "\n".join(build_changes(f)),
+        "Takeaways": "\n".join(build_takeaways(f, rows)),
+        "Tools": "\n".join(build_tools(rows)),
+    }
+
+
+def tracked_text_files():
+    """Text files of the tree under docs/ and tests/, the barred pages left out."""
+    out = []
+    for top in ("docs", "tests"):
+        for p in sorted((ROOT / top).rglob("*")):
+            rel = p.relative_to(ROOT).as_posix()
+            if p.is_file() and rel not in BARRED and p.suffix in (".md", ".py", ".txt", ".tsv", ".json"):
+                out.append(rel)
+    return out
+
+
+# The pointer's own spelling, built so that this file holds no pointer.
+POINTER = re.compile("README" + r"\.md:(\d+)")
+
+
+class Head(unittest.TestCase):
+    """Parts 1 to 8 of README.md."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = readme_text()
+        cls.blocks = build_head(cls.text)
+
+    def test_the_parts_stand_in_order(self):
+        at = [self.text.index(f"\n## {h}\n") for h in PARTS + [FIRST_WORKING]]
+        self.assertEqual(at, sorted(at))
+        self.assertLess(self.text.index("</picture>"), at[0])
+
+    def test_every_block_matches_committed_files(self):
+        for name, block in self.blocks.items():
+            with self.subTest(block=name):
+                where = head(self.text) if name in ("opening", "screen") else part(self.text, name)
+                self.assertIn(block if name == "screen" else block + "\n", where)
+
+    def test_no_number_in_parts_1_to_8_lacks_a_pin(self):
+        rest = head(self.text)
+        for block in self.blocks.values():
+            rest = rest.replace(block, "")
+        rest = re.sub(r"\]\([^)]*\)", "]", rest)
+        self.assertEqual(re.findall(r".{0,30}\d.{0,30}", rest), [])
+
+    def test_the_three_statements_stand(self):
+        text = head(self.text)
+        for sentence in (
             "The VME ≤1.5% and ME ≤3% limits are an adapted research screen. They are not an applicable FDA criterion, "
             "and meeting them does not make a learner fit for clinical use.",
-            text,
-        )
+            "Every figure is retrospective.",
+            "No external or clinical validation has been done.",
+        ):
+            with self.subTest(sentence=sentence[:40]):
+                self.assertIn(sentence, text)
 
+    def test_no_folded_section(self):
+        self.assertNotIn("<details", self.text)
+
+
+class Rows(unittest.TestCase):
+    """Each result page has one row in parts 3 to 5, and the counts of part 2 are the README's own."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = readme_text()
+
+    def pages_of(self, heading):
+        got = []
+        for row in table_rows(part(self.text, heading)):
+            got.extend("docs/" + t.split("docs/", 1)[1] for t in links(row[-1]) if t.startswith("docs/"))
+        return got
+
+    def test_each_result_page_has_one_row(self):
+        seen = collections.Counter()
+        for heading, want in RESULT_PAGES.items():
+            got = self.pages_of(heading)
+            seen.update(got)
+            with self.subTest(part=heading):
+                self.assertEqual(sorted(set(got)), sorted(want))
+        for page, count in seen.items():
+            with self.subTest(page=page):
+                self.assertEqual(count, RELEASE_ROWS if page == RELEASE_PAGE else 1)
+
+    def test_every_row_has_a_consequence(self):
+        for heading in ("Answers", "Compared"):
+            for row in table_rows(part(self.text, heading)):
+                with self.subTest(row=row[0][:40]):
+                    self.assertTrue(row[-2])
+
+    def test_the_counts_are_the_readmes_own(self):
+        rows = tree_counts(self.text)
+        numbers = part(self.text, "Numbers")
+        self.assertIn(f"| Questions with a committed answer | {rows['answers']} |", numbers)
+        self.assertIn(f"| Outside tools, learners, data and splits compared | {rows['compared']} |", numbers)
+        self.assertIn(f"| Changes tested by the plan of 21 November | {rows['changes']} |", numbers)
+        self.assertLessEqual(len(table_rows(part(self.text, "Answers"))), 20)
+
+    def test_takeaways_are_six_or_fewer(self):
+        items = [line for line in part(self.text, "Takeaways").split("\n") if re.match(r"\d+\. ", line)]
+        self.assertTrue(0 < len(items) <= 6)
+
+
+class Links(unittest.TestCase):
+    """Every relative link of README.md reaches a file of the tree or a heading of the README."""
+
+    def test_every_relative_link_resolves(self):
+        text = readme_text()
+        anchors = {re.sub(r"[^a-z0-9 -]", "", h.lower()).replace(" ", "-")
+                   for h in re.findall(r"^#+ (.+)$", text, re.M)}
+        targets = re.findall(r"\]\(([^)\s]+)\)", text) + re.findall(r'(?:src|srcset)="([^"]+)"', text)
+        self.assertGreater(len(targets), 30)
+        for target in targets:
+            if re.match(r"[a-z]+:", target):
+                continue
+            with self.subTest(target=target):
+                file, _, anchor = target.partition("#")
+                if file:
+                    self.assertTrue((ROOT / file).exists(), f"missing: {file}")
+                else:
+                    self.assertIn(anchor, anchors)
+
+
+class Pointers(unittest.TestCase):
+    """A line pointer into README.md lands on its sentence, and the Givens quotes stand word for word."""
+
+    def test_every_pointer_lands_on_its_sentence(self):
+        lines = readme_text().split("\n")
+        found = {}
+        for rel in tracked_text_files():
+            hits = POINTER.findall((ROOT / rel).read_text(encoding="utf-8", errors="replace"))
+            if hits:
+                found[rel] = sorted(set(int(h) for h in hits))
+        self.assertEqual(sorted(found), sorted(POINTERS))
+        for rel, numbers in found.items():
+            for number in numbers:
+                with self.subTest(pointer=f"{rel} -> {number}"):
+                    self.assertTrue(any(q in lines[number - 1] for q in POINTERS[rel]))
+
+    def test_the_givens_quotes_stand(self):
+        text = readme_text()
+        quotes = set(re.findall(r'"path": "README\.md", "quote": "((?:[^"\\]|\\.)*)"', SPEC.read_text(encoding="utf-8")))
+        export = load_json(REF / "givens-export" / "grm.json")
+
+        def walk(x):
+            if isinstance(x, dict):
+                if x.get("path") == "README.md" or x.get("source") == "README.md" or x.get("document") == "README.md":
+                    if "quote" in x:
+                        quotes.add(x["quote"])
+                for v in x.values():
+                    walk(v)
+            elif isinstance(x, list):
+                for v in x:
+                    walk(v)
+
+        walk(export)
+        self.assertGreater(len(quotes), 10)
+        for quote in sorted(quotes):
+            with self.subTest(quote=quote[:40]):
+                self.assertIn(json.loads(f'"{quote}"') if "\\" in quote else quote, text)
+
+
+class DocsIndex(unittest.TestCase):
     def test_docs_index_covers_every_markdown_page_without_broken_links_or_em_dashes(self):
         index_text = INDEX.read_text(encoding="utf-8")
-        self.assertNotIn("\u2014", index_text)
+        self.assertNotIn("—", index_text)
         actual = sorted(p.relative_to(DOCS).as_posix() for p in DOCS.rglob("*.md") if p != INDEX)
         linked = sorted(set(re.findall(r"\]\(((?!\.\./|https?://)[^)#]+\.md)\)", index_text)))
         self.assertEqual(linked, actual)
@@ -240,12 +796,19 @@ class ReadmeAndDocsIndex(unittest.TestCase):
         g2p = (DOCS / "research" / "genotype-to-phenotype.md").read_text(encoding="utf-8")
         self.assertIn("> **Historical snapshot (October 2026, evaluation revision 7).**", g2p)
 
+
+CASES = (Head, Rows, Links, Pointers, DocsIndex)
+
+
+class Wiring(unittest.TestCase):
     def test_ci_and_docs_wire_this_suite(self):
         ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn("          - suite: tests/readme_summary\n            top: .\n", ci_yml)
-        n = len(unittest.defaultTestLoader.getTestCaseNames(ReadmeAndDocsIndex))
+        modules = sorted(p.name for p in pathlib.Path(__file__).parent.glob("test_*.py"))
+        self.assertEqual(modules, ["test_readme.py"])
+        count = sum(len(unittest.defaultTestLoader.getTestCaseNames(c)) for c in CASES + (Wiring,))
         ci_md = (DOCS / "ci.md").read_text(encoding="utf-8")
-        self.assertIn(f"`tests/readme_summary` {n}", ci_md)
+        self.assertIn(f"`tests/readme_summary` {count}", ci_md)
 
 
 if __name__ == "__main__":
