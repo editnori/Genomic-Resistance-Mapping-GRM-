@@ -132,9 +132,12 @@ def _known_id_spellings(known_genome_ids: set[str]) -> frozenset[str]:
     Level 1 is the ID's `_respellings`. Level 2 is the `_respellings` of each level 1 spelling: a `repr` of a `repr`,
     JSON inside JSON, and their mixes. Every other ID is spelled the same at both levels, so it gets none. A run reads
     every text against 1 set, so the spellings of the last set of plain `str` IDs are kept, and given again only for a
-    set that holds exactly the same IDs.
+    set that holds exactly the same IDs. Any other iterable of IDs is read once into a tuple first, so a generator
+    reaches the build whole, and a list may still hold a value that cannot be hashed.
     """
     global _last_spellings
+    if not isinstance(known_genome_ids, (set, frozenset)):
+        known_genome_ids = tuple(known_genome_ids)
     plain = all(type(gid) is str for gid in known_genome_ids)
     last = _last_spellings
     if plain and last is not None and known_genome_ids == last[0]:
@@ -459,8 +462,21 @@ def _canonical_payload_repr(obj: Any) -> Any:
 
 
 def hash_unit_payload(payload: Any) -> str:
-    """Compute a deterministic SHA-256 digest of a WorkUnit payload."""
-    return sha256_bytes(canonical_json_bytes(_canonical_payload_repr(payload)))
+    """Compute a deterministic SHA-256 digest of a WorkUnit payload.
+
+    Reading the payload runs its own code: a dict key's `str` and ordering, a dataclass field's read and a `repr`. An
+    OS error raised there stops as the env lock does, with the role, the error's type and plain reason, and no part of
+    a path. Any other error passes through.
+    """
+    canonical = b""
+    value_exc: OSError | None = None
+    try:
+        canonical = canonical_json_bytes(_canonical_payload_repr(payload))
+    except OSError as exc:
+        value_exc = exc
+    if value_exc is not None:
+        raise BenchError(_unreadable_stop("unit payload value", value_exc))
+    return sha256_bytes(canonical)
 
 
 def build_offline_env(base_env: dict[str, str] | None = None, *, offline: bool = True) -> dict[str, str]:
