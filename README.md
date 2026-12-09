@@ -17,7 +17,7 @@ Each count stands alone: the tests ran on separate sets of datasets, so their co
 | Genomes analyzed | 23,757 of the 123,503 genomes those records name |
 | Datasets, each 1 species and 1 antibiotic | 277 made and 274 scored, in 23 species |
 | Models | 5 learners and 1 known-gene rule on every dataset |
-| Questions with a committed answer | 32: 17 answers, 9 comparisons and 6 changes |
+| Questions with a committed answer | 45: 19 answers, 8 comparisons and 18 changes |
 | Outside tools and learners compared | 7: 3 published tools and 4 other learners |
 | Tools built | 3: the pipeline with 14 stages, the site and 6 standalone tools |
 | Checks | 1,303 named Rust tests and 43 Python suites on every change |
@@ -33,17 +33,19 @@ Scores are balanced accuracy, the mean of sensitivity and specificity, from cros
 | Is any dataset good enough for a lab? | 0 of 268 are shown to meet VME ≤1.5% and ME ≤3% by 95% intervals (239 shown to miss, 29 not decided); 14 of 268 meet FDA 2009 guidance wording | Research use only | [release-summary.md](docs/release-summary.md) |
 | Does learning beat the known-gene rule? | The rule is ahead or within 2 points on 108 of 249 datasets (74 of 80 where the rule scores ≥0.85); the learner is ahead by over 2 points on 141 of 249 | Each wins somewhere | [release-summary.md](docs/release-summary.md) |
 | Do other input settings help, in 4 species? | No single change is shown better than the default across 49 answered datasets (cap-4000 better 31 of 49; cap-1000 worse 25 of 33; budget-1000 worse 37 of 49) | The release keeps its settings | [input-comparison-runner.md](docs/input-comparison-runner.md) |
-| Where a learner misses and AMRFinderPlus does not, why? | The input lacks what the program reads on 107 of 177 miss pairs; across lineage folds a learner's chosen features overlap by a median of 0.050 to 0.183 on 238 datasets | Other inputs were tested first; a model's features are not markers | [refit-result.md](docs/refit-result.md) |
+| Where a learner misses and AMRFinderPlus does not, why? | The input lacks what the program reads on 107 of 177 miss pairs | Other inputs were tested first | [refit-result.md](docs/refit-result.md) |
+| Does a learner choose the same features from fold to fold? | Across lineage folds a learner's chosen features overlap by a median of 0.050 to 0.183 on 238 datasets | A model's features are not markers | [refit-result.md](docs/refit-result.md) |
 | Do the 5 learners miss the same genomes? | All 5 miss 6,316 of 93,786 resistant genomes on 268 datasets, where chance gives 657 | The misses sit in the data, not in one learner | [learner-overlap-result.md](docs/learner-overlap-result.md) |
 | Is there signal beyond lineage and study? | Inside 2,783 matched groups the learners' mean ranks the resistant genome first in 75.1% of 283,118 pairs | Real signal, smaller than the easy score | [matched-accuracy.md](docs/matched-accuracy.md) |
-| Do learners find resistance from acquired genes and from point mutations alike? | On 19 datasets in 5 species, no difference shown; 110 of 285 species and drug class cells pass the vote over collection years, and 0 of them move | Neither kind is shown to be missed more | [mechanism-split-result.md](docs/mechanism-split-result.md) |
+| Do learners find resistance from acquired genes and from point mutations alike? | On 19 datasets in 5 species, no difference shown | Neither kind is shown to be missed more | [mechanism-split-result.md](docs/mechanism-split-result.md) |
+| Does the mix of resistance calls move between collection years? | 110 of 285 species and drug class cells pass the vote over collection years, and 0 of them move | No move shown | [mechanism-split-result.md](docs/mechanism-split-result.md) |
 | Do learners find the resistance the known-gene rule cannot call? | Their mean finds 41,800 of 47,364 resistant genomes the rule calls and 11,989 of 15,514 it does not | Learning finds much of what the rule cannot call | [mechanism-year-result.md](docs/mechanism-year-result.md) |
 | How fast do *M. tuberculosis* lineages fill the catalogue? | Over 20 reports, 18 antibiotics have a graded variant; ethionamide has the most, 136, and 121 of them sit in 1 main lineage only | Catalogue coverage depends on which lineages were deposited | [lineage-curve-result.md](docs/lineage-curve-result.md) |
 | Does catalogue size track the resistant share or the count of resistant genomes? | Over 16 antibiotics the rank correlations are 0.522 and 0.470 | These numbers cannot tell the two apart | [catalogue-size-result.md](docs/catalogue-size-result.md) |
 | Do clindamycin labels lean on single studies? | In each of the 6 clindamycin datasets, 1 study holds a large share of the disagreements; the caveat rule returns a caveat for 5 of 6 | Labels cap the score; read those figures with their caveat | [clindamycin-labels.md](docs/clindamycin-labels.md) |
-| Does the MIC model hold on new lineages? | The release rule's condition holds, and the maintainer rules what the site says | MIC stays open | [mic-comparison.md](docs/mic-comparison.md) |
+| Does the MIC model beat the training median on new lineages? | Better on 47 of 100 datasets, the same on 19 and worse on 34; the maintainer rules what the site says | MIC stays open | [mic-comparison.md](docs/mic-comparison.md) |
 | How much does the tree learners' tie rule move the figures? | On 169 datasets, a metric changes for CART on 61, RF on 166 and GBT on 149 | A sensitivity, not a gain; the release keeps its rule | [tie-rule.md](docs/tie-rule.md) |
-| Do tuned learner settings beat the fixed defaults? | No tuned setting replaces the default | The release keeps its fixed defaults | [hyperopt-selection.md](docs/hyperopt-selection.md) |
+| Do tuned learner settings beat the fixed defaults? | On 200 synthetic cohorts the tuning rule lost 0.0126 against the default for SCM on the lineage split (95% interval 0.0088 to 0.0163) | The release keeps its fixed defaults | [hyperopt-selection.md](docs/hyperopt-selection.md) |
 | Does the lasso converge on the largest datasets? | 18 of 18 datasets refit to the release's figures bit for bit | The released lasso figures are reproducible | [lasso-stopping.md](docs/lasso-stopping.md) |
 
 The VME ≤1.5% and ME ≤3% limits are an adapted research screen. They are not an applicable FDA criterion, and meeting them does not make a learner fit for clinical use. Every figure is retrospective. No external or clinical validation has been done.
@@ -57,7 +59,6 @@ GRM set beside published tools, other learners, other data and other splits.
 | Kover | Published tool | 2.0.7 | 12 smallest lineage-split | Kover minus GRM's SCM balanced accuracy is -0.0516: lower on 8 of 12, higher on 2 | GRM's SCM scores higher on most of them | [kover-comparison.md](docs/kover-comparison.md) |
 | AMRFinderPlus | Published tool | 4.2.7 | 235 in 21 species | The full program leads GRM's known-gene rule on 94 of 235; SCM minus program is +0.0048 (95% species interval -0.0063 to +0.0466) | The full program reads more than GRM's rule | [amrfinderplus-comparison.md](docs/amrfinderplus-comparison.md) |
 | TBProfiler | Published tool | 6.6.3 | 14 graded *M. tuberculosis* drugs | TBProfiler scores higher than SCM on 8 of 14 (SCM minus TBProfiler median -0.0058) | Close; the tool leads on more drugs | [tbprofiler-comparison.md](docs/tbprofiler-comparison.md) |
-| XGBoost, LightGBM and an elastic net | Other learner | 3.0.5, 4.6.0 and scikit-learn 1.7.2 | 233 in 23 species | Better than GRM's own on 58, 62 and 71 of 232, by medians of 0.003, 0.003 and 0.006; conditions 1 to 4, 1 to 5 and 1 to 5 met | Small gains; the release keeps its learners until the maintainer rules | [outside-learners-result.md](docs/outside-learners-result.md) |
 | A dense neural network | Other learner | 1 setting | 24 in 12 species | Median -0.0593 balanced accuracy against the best of 5 learners, higher on 1 of 24 | No gain | [dense-network.md](docs/dense-network.md) |
 | Newly deposited BV-BRC studies | Other data | Revision 12 models | 7,258 genomes | The lineage figure holds on 32 of 81 datasets for SCM, 23 of 81 for CART and 7 of 25 for lasso | New studies score below the lineage figure on most datasets | [outside-study-results.md](docs/outside-study-results.md), [by species](docs/outside-study-results-by-species.md) |
 | NCBI | Other data | Revision 14 models | 13,377 genomes in 9 species | SCM meets the plan's rule in 6 of 8 species (52 of 84 datasets), CART in 5 of 8 | Holds in most species, not all | [other-database-test.md](docs/other-database-test.md) |
@@ -70,12 +71,24 @@ The assumption plan fixed a rule for each change before any fit. A change passes
 
 | Change | Datasets | Species | Result by the plan's rule | The release keeps | Page |
 |---|---|---|---|---|---|
-| Fewer genomes a class: 10, 15 or 20 | 89 | 10 | No line is a candidate: 0, 0 and 1 of 5 learners meet the release row | 25 genomes a class | [cohort-result.md](docs/cohort-result.md) |
-| More genomes a species: the top 4,096 | 143 | 8 | 0 of 5 learners carry the change: no difference shown | 2,000 genomes a species | [cap-arms-result.md](docs/cap-arms-result.md) |
-| Other inputs: 5 arms | 233 | 23 | 1 of 5 passes: the AMRFinderPlus program's calls alone, carried by 4 of 5 learners on 203 of 204 datasets in 21 species | 31-mer presence, until the maintainer rules | [input-arms-result.md](docs/input-arms-result.md), [datasets of M](docs/input-arms-m-count.md) |
-| Another screen or floor: 3 arms | 233 | 23 | 0 of 3 meet the first 2 conditions | Its screen, budget and floor | [screen-arms-result.md](docs/screen-arms-result.md) |
-| Tuned settings, or a tuned cutoff | 55 | 8 | 0 and 0 of 5 learners carry them: no difference shown | Its settings and its cutoff | [settings-arms-result.md](docs/settings-arms-result.md) |
-| A learner picked inside training | 233 | 23 | Better on 37 of 232, worse on 39: no difference shown | Its pick | [served-pick-result.md](docs/served-pick-result.md) |
+| 10 genomes a class, not 25 | 89 | 10 | 0 of 5 learners meet the release row: not a candidate | 25 genomes a class | [cohort-result.md](docs/cohort-result.md) |
+| 15 genomes a class, not 25 | 89 | 10 | 0 of 5 learners meet the release row: not a candidate | 25 genomes a class | [cohort-result.md](docs/cohort-result.md) |
+| 20 genomes a class, not 25 | 89 | 10 | 1 of 5 learners meet the release row: not a candidate | 25 genomes a class | [cohort-result.md](docs/cohort-result.md) |
+| The top 4,096 genomes a species, not 2,000 | 143 | 8 | 0 of 5 learners carry it: does not pass | 2,000 genomes a species | [cap-arms-result.md](docs/cap-arms-result.md) |
+| Unitigs, as the input | 233 | 23 | 0 of 5 learners carry it: does not pass | 31-mer presence | [input-arms-result.md](docs/input-arms-result.md) |
+| K31 plus k-mer counts, as the input | 233 | 23 | 0 of 5 learners carry it: does not pass | 31-mer presence | [input-arms-result.md](docs/input-arms-result.md) |
+| K31 plus amino-acid k-mers, as the input | 233 | 23 | 2 of 5 learners carry it: does not pass | 31-mer presence | [input-arms-result.md](docs/input-arms-result.md) |
+| The AMRFinderPlus program's calls alone, as the input | 204 | 21 | Carried by 4 of 5 learners on 203 of 204 datasets: passes conditions 1 to 5; the maintainer rules next | 31-mer presence, until the maintainer rules | [input-arms-result.md](docs/input-arms-result.md), [datasets of M](docs/input-arms-m-count.md), [datasets left out](docs/input-arms-m-left-out.md) |
+| K31 plus the AMRFinderPlus program's calls, as the input | 204 | 21 | 0 of 5 learners carry it: does not pass | 31-mer presence | [input-arms-result.md](docs/input-arms-result.md) |
+| A screen within lineages, keeping the top 4,000 | 233 | 23 | Meets conditions 3 to 5, not 1 and 2: does not pass | Its screen and budget | [screen-arms-result.md](docs/screen-arms-result.md) |
+| A screen within lineages, keeping the top 16,000 | 233 | 23 | Meets conditions 3 to 5, not 1 and 2: does not pass | Its screen and budget | [screen-arms-result.md](docs/screen-arms-result.md) |
+| A candidate floor fixed at 3 | 233 | 23 | 0 of 5 learners carry it: does not pass | Its floor | [screen-arms-result.md](docs/screen-arms-result.md) |
+| Each learner's settings searched inside each training fold | 55 | 8 | 0 of 5 learners carry it: does not pass | Its fixed settings | [settings-arms-result.md](docs/settings-arms-result.md) |
+| A call cutoff chosen inside each training fold | 55 | 8 | 0 of 5 learners carry it: does not pass | Its cutoff | [settings-arms-result.md](docs/settings-arms-result.md) |
+| A learner picked inside each training fold | 233 | 23 | Better on 37 of 232, worse on 39: no difference shown | Its pick | [served-pick-result.md](docs/served-pick-result.md) |
+| Outside learner: XGBoost 3.0.5, in place of GRM's boosted trees | 233 | 23 | Better on 58 of 232 datasets by a median of 0.003; meets conditions 1 to 4, not 5: does not pass | GRM's boosted trees | [outside-learners-result.md](docs/outside-learners-result.md) |
+| Outside learner: LightGBM 4.6.0, in place of GRM's boosted trees | 233 | 23 | Better on 62 of 232 datasets by a median of 0.003; passes conditions 1 to 5; the maintainer rules next | GRM's boosted trees, until the maintainer rules | [outside-learners-result.md](docs/outside-learners-result.md) |
+| Outside learner: an elastic net, scikit-learn 1.7.2, in place of GRM's lasso | 233 | 23 | Better on 71 of 232 datasets by a median of 0.006; passes conditions 1 to 5; the maintainer rules next | GRM's lasso, until the maintainer rules | [outside-learners-result.md](docs/outside-learners-result.md) |
 
 ## Takeaways
 
@@ -106,6 +119,11 @@ The assumption plan fixed a rule for each change before any fit. A change passes
 | Point mutations as input | Draft, not fixed by a lead ruling; not run yet | [point-mutation-plan.md](docs/point-mutation-plan.md) |
 | Association analysis | Planned; not run | [association-plan.md](docs/association-plan.md) |
 | The maintainer's rulings | The AMRFinderPlus program's calls as input, and LightGBM and the elastic net as learners, wait for the maintainer's ruling | [assumption-plan.md](docs/assumption-plan.md) |
+| No-genome baselines | Tool built; no result page reads it yet | [baselines.md](docs/baselines.md) |
+| MIC survival-model protocol | Standalone checks and contrasts built; no result page yet | [mic-aft-protocol.md](docs/mic-aft-protocol.md) |
+| Feature-block ablations | Runner and report format built; no result page yet | [ablation-runner.md](docs/ablation-runner.md), [report format](docs/ablation-report.md) |
+| Selective calling and abstention | Experimental, off by default; no result page yet | [selective-calling.md](docs/selective-calling.md) |
+| Null-fold refit | Experimental, off by default; no result page yet | [null-fold-refit.md](docs/null-fold-refit.md) |
 
 ## Use
 
