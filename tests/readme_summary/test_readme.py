@@ -83,8 +83,6 @@ OPEN_PAGES = [
     "docs/assumption-plan.md",
     "docs/baselines.md",
     "docs/mic-aft-protocol.md",
-    "docs/ablation-runner.md",
-    "docs/ablation-report.md",
     "docs/selective-calling.md",
     "docs/null-fold-refit.md",
 ]
@@ -105,6 +103,8 @@ NOT_RESULT = {
     "docs/served-pick.md": "the method whose reading is served-pick-result.md",
     "docs/mechanism-split.md": "the method whose reading is mechanism-split-result.md",
     "docs/input-configuration.md": "the default settings whose comparison is input-comparison-runner.md",
+    "docs/ablation-runner.md": "the runner of the block arms whose reading is input-comparison-runner.md",
+    "docs/ablation-report.md": "the report format of the block arms whose reading is input-comparison-runner.md",
 }
 METHOD_SECTIONS = ("Methodology, pipeline, and contracts", "Operations and hosting", "Historical snapshots")
 
@@ -409,8 +409,8 @@ def build_opening(f):
     return (
         f"The answer so far: on the easy test, a random split, the best of {len(f['learners'])} learners reaches a median "
         f"balanced accuracy of {pct(m['best:random']['value'])} over {m['best:random']['n']} datasets. With whole lineages "
-        f"held out it reaches {pct(m['best:lineage']['value'])} over {m['best:lineage']['n']}, and holding out whole studies "
-        f"or later dates costs more. {eb['shown_to_meet_both']} of {eb['n']} datasets are shown to meet both error limits, "
+        f"held out it reaches {pct(m['best:lineage']['value'])} over {m['best:lineage']['n']}. Holding out whole studies, "
+        f"or training on earlier dates alone, also reads worse than a random split. {eb['shown_to_meet_both']} of {eb['n']} datasets are shown to meet both error limits, "
         f"so GRM stays a research tool."
     )
 
@@ -426,13 +426,13 @@ def build_numbers(f, rows):
         f"| Genomes analyzed | {n(species['genomes_analyzed'])} of the {n(funnel['genomes_with_a_record'])} genomes those records name |",
         f"| Datasets, each 1 species and 1 antibiotic | {n(species['datasets_curated'])} made and "
         f"{n(species['datasets_with_report'])} scored, in {f['summary']['species']} species |",
-        f"| Models | {len(f['learners'])} learners and 1 known-gene rule on every dataset |",
+        f"| Models | {len(f['learners'])} learners on all {f['cat']['datasets']} datasets, and 1 known-gene rule on "
+        f"{f['cat']['rule']['with_an_entry']} |",
         f"| Questions with a committed answer | {rows['answers'] + rows['compared'] + rows['changes']}: {rows['answers']} "
         f"answers, {rows['compared']} comparisons and {rows['changes']} changes |",
         f"| Outside tools and learners compared | {rows['published'] + rows['learners']}: {rows['published']} published tools and "
         f"{rows['learners']} other learners |",
-        f"| Tools built | {rows['tools']}: the pipeline with {rows['stages']} stages, the site and "
-        f"{rows['standalone']} standalone tools |",
+        f"| Tools built | The pipeline ({rows['stages']} stages), the site and {rows['standalone']} standalone tools |",
         f"| Checks | {n(rows['rust_tests'])} named Rust tests and {rows['python_suites']} Python suites on every change |",
     ]
 
@@ -469,7 +469,7 @@ def build_answers(f):
         f"{f4(m['cart:lineage']['value'])}, lasso {f4(m['lasso:lineage']['value'])}, GBT {f4(m['gbt:lineage']['value'])}, "
         f"RF {f4(m['rf:lineage']['value'])} ({m['scm:lineage']['n']} datasets each); SCM's paired gap to CART "
         f"({f4(pl['scm-cart:lineage']['value'])}) and to lasso ({f4(pl['scm-lasso:lineage']['value'])}) does not clear zero "
-        f"| The top 3 cannot be told apart, so the learner is not the limit | [release-summary.md](docs/release-summary.md) |",
+        f"| The top 3 cannot be told apart | [release-summary.md](docs/release-summary.md) |",
         f"| Is any dataset good enough for a lab? | {eb['shown_to_meet_both']} of {eb['n']} are shown to meet VME "
         f"≤{bars['vme_bar'] * 100:.1f}% and ME ≤{bars['me_bar'] * 100:.0f}% by 95% intervals ({eb['shown_to_miss_one']} "
         f"shown to miss, {eb['not_decided']} undecided); {gb['meets_wording']} of {gb['n']} meet FDA 2009 guidance wording "
@@ -493,11 +493,11 @@ def build_answers(f):
         f"not markers | [refit-result.md](docs/refit-result.md) |",
         f"| Do the {len(f['learners'])} learners miss the same genomes? | All {len(f['learners'])} miss "
         f"{n(ov['miss_all5'])} of {n(ov['resistant'])} resistant genomes on {ov['datasets']} datasets, where chance "
-        f"gives {round(float(ov['expected_all5']))} | The misses sit in the data, not in one learner "
+        f"gives {round(float(ov['expected_all5']))} | No swap among the {len(f['learners'])} learners recovers these genomes "
         f"| [learner-overlap-result.md](docs/learner-overlap-result.md) |",
         f"| Is there signal beyond lineage and study? | Inside {n(mt['groups'])} matched groups the learners' mean ranks "
         f"the resistant genome first in {int(mt['estimate_ppm']) / 10000:.1f}% of {n(mt['pairs'])} pairs "
-        f"| Real signal, smaller than the easy score | [matched-accuracy.md](docs/matched-accuracy.md) |",
+        f"| Signal remains inside matched groups | [matched-accuracy.md](docs/matched-accuracy.md) |",
         f"| Do learners find resistance from acquired genes and from point mutations alike? | On {f['m1_datasets']} "
         f"datasets in {f['m1_species']} species, no difference shown | Neither kind is shown to be missed more "
         f"| [mechanism-split-result.md](docs/mechanism-split-result.md) |",
@@ -519,7 +519,7 @@ def build_answers(f):
         f"| [catalogue-size-result.md](docs/catalogue-size-result.md) |",
         f"| Do clindamycin labels lean on single studies? | In each of the {f['clinda_n']} clindamycin datasets, 1 study "
         f"holds a large share of the disagreements; the caveat rule returns a caveat for {f['clinda_caveat']} of "
-        f"{f['clinda_n']} | Labels cap the score; read those figures with their caveat "
+        f"{f['clinda_n']} | Read each clindamycin figure with its caveat "
         f"| [clindamycin-labels.md](docs/clindamycin-labels.md) |",
         f"| Does the MIC model beat the training median on new lineages? | Better on {mic[0]} of {mic[1]} datasets, the "
         f"same on {mic[2]} and worse on {mic[3]}; the maintainer rules what the site says | MIC stays open "
@@ -535,6 +535,32 @@ def build_answers(f):
         f"release's figures bit for bit | The released lasso figures are reproducible | "
         f"[lasso-stopping.md](docs/lasso-stopping.md) |",
     ]
+
+
+def build_answers_intro(f):
+    """The terms part 3 uses, each with a clause."""
+    return (
+        "Scores are balanced accuracy, the mean of the correct-call rates on resistant and on susceptible genomes, from "
+        "cross-validation on BV-BRC genomes. A lineage split holds out whole lineages, clusters of near-identical genomes. "
+        f"The {len(f['learners'])} learners are SCM (a short rule set), CART (one decision tree), lasso (a sparse logistic "
+        "regression), GBT (gradient-boosted trees) and RF (a random forest). VME is the share of resistant genomes called "
+        "susceptible, ME the reverse. The known-gene rule calls a genome resistant from the genes a catalog lists."
+    )
+
+
+def build_changes_intro(f):
+    """The terms part 5 uses, each with a clause."""
+    program = arm_reading(REF / "input-arms", "program")
+    first = next(r["condition"] for r in load_tsv(REF / "input-arms" / "page-conditions.tsv")
+                 if r["arm"] == "program" and r["decides"] == "1" and " and " in r["condition"])
+    rest = [c for c in program["met"] if str(c) not in first.split(" and ")]
+    return (
+        f"A learner carries a change when it meets conditions {first}: its lineage gain's interval lies above zero and a "
+        f"sign test favours it. Conditions {say_list(rest)} check a twin run, recall and the study split; a change meeting "
+        f"conditions {say_list(program['met'])} goes to the maintainer. A learner meets the release row when its error and "
+        f"coverage at a smaller class stay within margins of those at {f['c1_release_line']}. \"No difference shown\" "
+        f"keeps the release's setting; it does not mean equal."
+    )
 
 
 def build_screen(f):
@@ -575,7 +601,7 @@ def build_compared(f):
         f"| [tbprofiler-comparison.md](docs/tbprofiler-comparison.md) |",
         f"| A dense neural network | {LEARNER} | 1 setting | {dt['datasets']} in {dt['species']} species | Median "
         f"{f4(db['difference_median'])} balanced accuracy against the best of {len(f['learners'])} learners, higher on "
-        f"{db['positive']} of {dt['datasets']} | No gain | [dense-network.md](docs/dense-network.md) |",
+        f"{db['positive']} of {dt['datasets']} | No gain shown | [dense-network.md](docs/dense-network.md) |",
         f"| Newly deposited BV-BRC studies | Other data | Revision {f['outside_rev']} models | {n(f['outside_frozen'])} "
         f"genomes | The lineage figure holds on {oh['scm'][0]} of {oh['scm'][1]} datasets for SCM, {oh['cart'][0]} of "
         f"{oh['cart'][1]} for CART and {oh['lasso'][0]} of {oh['lasso'][1]} for lasso | New studies score below the "
@@ -587,10 +613,10 @@ def build_compared(f):
         f"{od['cart']['species']} | Holds in most species, not all | [other-database-test.md](docs/other-database-test.md) |",
         f"| Study | Other split | BioProjects held whole | {ss['datasets']} in {ss['species']} species | Worse than random "
         f"folds for {f['study_ll_worse']} of {len(f['learners'])} learners on log loss and specificity "
-        f"| Each step away from the training data costs accuracy | [study-split.md](docs/study-split.md) |",
+        f"| Random folds flatter: a held-out study reads worse | [study-split.md](docs/study-split.md) |",
         f"| Date | Other split | Earlier public dates train | {t['datasets']} in {t['species']} species | Worse than a "
         f"size-matched random draw for {t['total_log_loss_worse']} of {t['learners']} learners on log loss and balanced "
-        f"accuracy | The same | [time-split.md](docs/time-split.md) |",
+        f"accuracy | The same for later genomes | [time-split.md](docs/time-split.md) |",
     ]
 
 
@@ -654,11 +680,17 @@ def build_changes(f):
     for arm in ("cmh-4000", "cmh-16000", "floor-3"):
         r = arm_reading(REF / "screen-arms", arm)
         size = re.search(r"-(\d+)$", arm).group(1)
+        d, sp = c4d, c4s
         if arm.startswith("cmh"):
             name, keeps = f"A screen within lineages, keeping the top {n(int(size))}", "Its screen and budget"
         else:
             name, keeps = f"A candidate floor fixed at {size}", "Its floor"
-        rows.append(f"| {name} | {c4d} | {c4s} | {verdict(r).capitalize()} | {keeps} "
+            floor = {(r["datasets"], r["species"]) for r in load_tsv(REF / "screen-arms" / "page-count.tsv")
+                     if r["decides"] == "1" and r["pair"].startswith(arm + "-") and r["split"] == "lineage"}
+            if len(floor) != 1:
+                raise AssertionError(f"the floor's datasets differ by row: {floor}")
+            d, sp = floor.pop()
+        rows.append(f"| {name} | {d} | {sp} | {verdict(r).capitalize()} | {keeps} "
                     f"| [screen-arms-result.md](docs/screen-arms-result.md) |")
     for arm, name, keeps in (("search", "Each learner's settings searched inside each training fold", "Its fixed settings"),
                              ("cutoff", "A call cutoff chosen inside each training fold", "Its cutoff")):
@@ -683,18 +715,26 @@ def build_changes(f):
 
 
 def build_lessons(f, rows):
+    c7_reads = [arm_reading(REF / "outside-learners", arm) for arm in ("xgboost", "lightgbm", "elasticnet")]
+    c7_pass = [r for r in c7_reads if not r["missed"]]
+    program = arm_reading(REF / "input-arms", "program")
+    passing = [a for a in ("unitigs", "k31-counts", "k31-aa", "program", "k31-program")
+               if not arm_reading(REF / "input-arms", a)["missed"]]
+    if passing != ["program"] or not c7_pass or len({tuple(r["met"]) for r in c7_pass}) != 1:
+        raise AssertionError(f"the lessons' readings changed: {passing}, {c7_pass}")
     m = f["unc"]["medians"]
     eb = f["unc"]["error_bars"]["rows"]["best:lineage"]
     ov = f["overlap"]
     return [
         f"1. The easy test flatters: {pct(m['best:random']['value'])} on a random split falls to "
-        f"{pct(m['best:lineage']['value'])} on unseen lineages, and further on new studies and later dates.",
-        f"2. The learner is not the limit: the top 3 of {len(f['learners'])} cannot be told apart, and outside learners "
-        f"gain little.",
-        f"3. The data set the limit: all {len(f['learners'])} learners miss the same {n(ov['miss_all5'])} resistant "
-        f"genomes, and single studies shape the clindamycin labels.",
-        "4. The input matters: of the changes to GRM's own settings, only one passed, the AMRFinderPlus program's calls "
-        "as the input.",
+        f"{pct(m['best:lineage']['value'])} on unseen lineages; holding out whole studies, or training on earlier dates "
+        f"alone, also reads worse than a random split.",
+        f"2. Learners score alike: the top 3 of {len(f['learners'])} cannot be told apart, and {len(c7_pass)} of "
+        f"{len(c7_reads)} outside learners meet conditions {say_list(c7_pass[0]['met'])} and wait for the maintainer.",
+        f"3. Misses are shared: all {len(f['learners'])} learners miss the same {n(ov['miss_all5'])} resistant genomes, "
+        f"and in each of the {f['clinda_n']} clindamycin datasets 1 study holds a large share of the disagreements.",
+        f"4. The input matters: of the changes to GRM's own settings, only one met conditions "
+        f"{say_list(program['met'])}, the AMRFinderPlus program's calls as the input.",
         "5. Known genes and learning each win somewhere, so neither replaces the other.",
         f"6. No dataset is ready for a lab: {eb['shown_to_meet_both']} of {eb['n']} are shown to meet both error limits.",
     ]
@@ -741,9 +781,11 @@ def build_head(text):
     return {
         "opening": build_opening(f),
         "Numbers": "\n".join(build_numbers(f, rows)),
+        "answers_intro": build_answers_intro(f),
         "Answers": "\n".join(build_answers(f)),
         "screen": build_screen(f),
         "Compared": "\n".join(build_compared(f)),
+        "changes_intro": build_changes_intro(f),
         "Changes": "\n".join(build_changes(f)),
         "Lessons": "\n".join(build_lessons(f, rows)),
         "Tools": "\n".join(build_tools(rows)),
@@ -781,7 +823,9 @@ class Head(unittest.TestCase):
     def test_every_block_matches_committed_files(self):
         for name, block in self.blocks.items():
             with self.subTest(block=name):
-                where = head(self.text) if name in ("opening", "screen") else part(self.text, name)
+                where = (head(self.text) if name in ("opening", "screen")
+                         else part(self.text, name.split("_")[0].capitalize()) if name.endswith("_intro")
+                         else part(self.text, name))
                 self.assertIn(block if name == "screen" else block + "\n", where)
 
     def test_no_number_in_parts_1_to_8_lacks_a_pin(self):

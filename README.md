@@ -5,7 +5,7 @@
 
 GRM asks one question: can a bacterium's genome tell whether an antibiotic will work on it, as the lab's test would? It learns from public BV-BRC genomes the lab has already tested, one dataset per species and antibiotic, and it is scored on genomes it has not seen. The site is [genomicresistance.com](https://genomicresistance.com).
 
-The answer so far: on the easy test, a random split, the best of 5 learners reaches a median balanced accuracy of 92.9% over 274 datasets. With whole lineages held out it reaches 87.7% over 268, and holding out whole studies or later dates costs more. 0 of 268 datasets are shown to meet both error limits, so GRM stays a research tool.
+The answer so far: on the easy test, a random split, the best of 5 learners reaches a median balanced accuracy of 92.9% over 274 datasets. With whole lineages held out it reaches 87.7% over 268. Holding out whole studies, or training on earlier dates alone, also reads worse than a random split. 0 of 268 datasets are shown to meet both error limits, so GRM stays a research tool.
 
 ## Numbers
 
@@ -16,33 +16,33 @@ Each count stands alone: the tests ran on separate sets of datasets, so their co
 | Lab records read | 1,285,111 |
 | Genomes analyzed | 23,757 of the 123,503 genomes those records name |
 | Datasets, each 1 species and 1 antibiotic | 277 made and 274 scored, in 23 species |
-| Models | 5 learners and 1 known-gene rule on every dataset |
+| Models | 5 learners on all 274 datasets, and 1 known-gene rule on 253 |
 | Questions with a committed answer | 45: 19 answers, 8 comparisons and 18 changes |
 | Outside tools and learners compared | 7: 3 published tools and 4 other learners |
-| Tools built | 3: the pipeline with 14 stages, the site and 6 standalone tools |
+| Tools built | The pipeline (14 stages), the site and 6 standalone tools |
 | Checks | 1,303 named Rust tests and 43 Python suites on every change |
 
 ## Answers
 
-Scores are balanced accuracy, the mean of sensitivity and specificity, from cross-validation on public BV-BRC genomes. A lineage split holds out whole lineages, so a test genome has no near relative in training.
+Scores are balanced accuracy, the mean of the correct-call rates on resistant and on susceptible genomes, from cross-validation on BV-BRC genomes. A lineage split holds out whole lineages, clusters of near-identical genomes. The 5 learners are SCM (a short rule set), CART (one decision tree), lasso (a sparse logistic regression), GBT (gradient-boosted trees) and RF (a random forest). VME is the share of resistant genomes called susceptible, ME the reverse. The known-gene rule calls a genome resistant from the genes a catalog lists.
 
 | Asked | Answer | So what | Page |
 |---|---|---|---|
 | How well does the best learner do on genomes whose close relatives it never saw? | Median 0.9293 on a random split (274 datasets) and 0.8768 with lineages held out (268); paired median drop 0.0377; 116 of 268 lose over 5 points | Trust the lineage figure; the random one leans on close relatives | [release-summary.md](docs/release-summary.md) |
-| Which learner is best? | On unseen lineages SCM 0.8708, CART 0.8684, lasso 0.8565, GBT 0.8409, RF 0.8124 (268 datasets each); SCM's paired gap to CART (0.0026) and to lasso (0.0046) does not clear zero | The top 3 cannot be told apart, so the learner is not the limit | [release-summary.md](docs/release-summary.md) |
+| Which learner is best? | On unseen lineages SCM 0.8708, CART 0.8684, lasso 0.8565, GBT 0.8409, RF 0.8124 (268 datasets each); SCM's paired gap to CART (0.0026) and to lasso (0.0046) does not clear zero | The top 3 cannot be told apart | [release-summary.md](docs/release-summary.md) |
 | Is any dataset good enough for a lab? | 0 of 268 are shown to meet VME ≤1.5% and ME ≤3% by 95% intervals (239 shown to miss, 29 undecided); 14 of 268 meet FDA 2009 guidance wording | Research use only | [release-summary.md](docs/release-summary.md) |
 | Does learning beat the known-gene rule? | Rule ahead or within 2 points on 108 of 249 datasets (74 of 80 where it scores ≥0.85); learner ahead by over 2 points on 141 of 249 | Each wins somewhere | [release-summary.md](docs/release-summary.md) |
 | Do other input settings help, in 4 species? | No single change is shown better than the default across 49 answered datasets (cap-4000 better 31 of 49; cap-1000 worse 25 of 33; budget-1000 worse 37 of 49) | The release keeps its settings | [input-comparison-runner.md](docs/input-comparison-runner.md) |
 | Where a learner misses and AMRFinderPlus does not, why? | The input lacks what the program reads on 107 of 177 miss pairs | Other inputs were tested first | [refit-result.md](docs/refit-result.md) |
 | Does a learner choose the same features from fold to fold? | Across lineage folds a learner's chosen features overlap by a median of 0.050 to 0.183 on 238 datasets | A model's features are not markers | [refit-result.md](docs/refit-result.md) |
-| Do the 5 learners miss the same genomes? | All 5 miss 6,316 of 93,786 resistant genomes on 268 datasets, where chance gives 657 | The misses sit in the data, not in one learner | [learner-overlap-result.md](docs/learner-overlap-result.md) |
-| Is there signal beyond lineage and study? | Inside 2,783 matched groups the learners' mean ranks the resistant genome first in 75.1% of 283,118 pairs | Real signal, smaller than the easy score | [matched-accuracy.md](docs/matched-accuracy.md) |
+| Do the 5 learners miss the same genomes? | All 5 miss 6,316 of 93,786 resistant genomes on 268 datasets, where chance gives 657 | No swap among the 5 learners recovers these genomes | [learner-overlap-result.md](docs/learner-overlap-result.md) |
+| Is there signal beyond lineage and study? | Inside 2,783 matched groups the learners' mean ranks the resistant genome first in 75.1% of 283,118 pairs | Signal remains inside matched groups | [matched-accuracy.md](docs/matched-accuracy.md) |
 | Do learners find resistance from acquired genes and from point mutations alike? | On 19 datasets in 5 species, no difference shown | Neither kind is shown to be missed more | [mechanism-split-result.md](docs/mechanism-split-result.md) |
 | Does the mix of resistance calls move between collection years? | 110 of 285 species and drug class cells pass the vote over collection years, and 0 of them move | No move shown | [mechanism-split-result.md](docs/mechanism-split-result.md) |
 | Do learners find the resistance the known-gene rule cannot call? | Their mean finds 41,800 of 47,364 resistant genomes the rule calls and 11,989 of 15,514 it does not | Learning finds much of what the rule cannot call | [mechanism-year-result.md](docs/mechanism-year-result.md) |
 | How fast do *M. tuberculosis* lineages fill the catalogue? | Over 20 reports, 18 antibiotics have a graded variant; ethionamide has the most, 136, and 121 of them sit in 1 main lineage only | Catalogue coverage depends on which lineages were deposited | [lineage-curve-result.md](docs/lineage-curve-result.md) |
 | Does catalogue size track the resistant share or the count of resistant genomes? | Over 16 antibiotics the rank correlations are 0.522 and 0.470 | These numbers cannot tell the two apart | [catalogue-size-result.md](docs/catalogue-size-result.md) |
-| Do clindamycin labels lean on single studies? | In each of the 6 clindamycin datasets, 1 study holds a large share of the disagreements; the caveat rule returns a caveat for 5 of 6 | Labels cap the score; read those figures with their caveat | [clindamycin-labels.md](docs/clindamycin-labels.md) |
+| Do clindamycin labels lean on single studies? | In each of the 6 clindamycin datasets, 1 study holds a large share of the disagreements; the caveat rule returns a caveat for 5 of 6 | Read each clindamycin figure with its caveat | [clindamycin-labels.md](docs/clindamycin-labels.md) |
 | Does the MIC model beat the training median on new lineages? | Better on 47 of 100 datasets, the same on 19 and worse on 34; the maintainer rules what the site says | MIC stays open | [mic-comparison.md](docs/mic-comparison.md) |
 | How much does the tree learners' tie rule move the figures? | On 169 datasets, a metric changes for CART on 61, RF on 166 and GBT on 149 | A sensitivity, not a gain; the release keeps its rule | [tie-rule.md](docs/tie-rule.md) |
 | Do tuned learner settings beat the fixed defaults? | On 200 synthetic cohorts the tuning rule lost 0.0126 against the default for SCM on the lineage split (95% interval 0.0088 to 0.0163) | The release keeps its fixed defaults | [hyperopt-selection.md](docs/hyperopt-selection.md) |
@@ -59,15 +59,15 @@ GRM set beside published tools, other learners, other data and other splits.
 | Kover | Published tool | 2.0.7 | 12 smallest lineage-split | Kover minus GRM's SCM balanced accuracy is -0.0516: lower on 8 of 12, higher on 2 | GRM's SCM scores higher on most of them | [kover-comparison.md](docs/kover-comparison.md) |
 | AMRFinderPlus | Published tool | 4.2.7 | 235 in 21 species | The full program leads GRM's known-gene rule on 94 of 235; SCM minus program is +0.0048 (95% species interval -0.0063 to +0.0466) | The full program reads more than GRM's rule | [amrfinderplus-comparison.md](docs/amrfinderplus-comparison.md) |
 | TBProfiler | Published tool | 6.6.3 | 14 graded *M. tuberculosis* drugs | TBProfiler scores higher than SCM on 8 of 14 (SCM minus TBProfiler median -0.0058) | Close; the tool leads on more drugs | [tbprofiler-comparison.md](docs/tbprofiler-comparison.md) |
-| A dense neural network | Other learner | 1 setting | 24 in 12 species | Median -0.0593 balanced accuracy against the best of 5 learners, higher on 1 of 24 | No gain | [dense-network.md](docs/dense-network.md) |
+| A dense neural network | Other learner | 1 setting | 24 in 12 species | Median -0.0593 balanced accuracy against the best of 5 learners, higher on 1 of 24 | No gain shown | [dense-network.md](docs/dense-network.md) |
 | Newly deposited BV-BRC studies | Other data | Revision 12 models | 7,258 genomes | The lineage figure holds on 32 of 81 datasets for SCM, 23 of 81 for CART and 7 of 25 for lasso | New studies score below the lineage figure on most datasets | [outside-study-results.md](docs/outside-study-results.md), [by species](docs/outside-study-results-by-species.md) |
 | NCBI | Other data | Revision 14 models | 13,377 genomes in 9 species | SCM meets the plan's rule in 6 of 8 species (52 of 84 datasets), CART in 5 of 8 | Holds in most species, not all | [other-database-test.md](docs/other-database-test.md) |
-| Study | Other split | BioProjects held whole | 70 in 9 species | Worse than random folds for 5 of 5 learners on log loss and specificity | Each step away from the training data costs accuracy | [study-split.md](docs/study-split.md) |
-| Date | Other split | Earlier public dates train | 24 in 4 species | Worse than a size-matched random draw for 5 of 5 learners on log loss and balanced accuracy | The same | [time-split.md](docs/time-split.md) |
+| Study | Other split | BioProjects held whole | 70 in 9 species | Worse than random folds for 5 of 5 learners on log loss and specificity | Random folds flatter: a held-out study reads worse | [study-split.md](docs/study-split.md) |
+| Date | Other split | Earlier public dates train | 24 in 4 species | Worse than a size-matched random draw for 5 of 5 learners on log loss and balanced accuracy | The same for later genomes | [time-split.md](docs/time-split.md) |
 
 ## Changes
 
-The assumption plan fixed a rule for each change before any fit. A change passes only when it beats the release by that rule. "No difference shown" means the release keeps its setting, and it does not mean the two are equal.
+A learner carries a change when it meets conditions 1 and 2: its lineage gain's interval lies above zero and a sign test favours it. Conditions 3 to 5 check a twin run, recall and the study split; a change meeting conditions 1 to 5 goes to the maintainer. A learner meets the release row when its error and coverage at a smaller class stay within margins of those at 25. "No difference shown" keeps the release's setting; it does not mean equal.
 
 | Change | Datasets | Species | Result by the plan's rule | The release keeps | Page |
 |---|---|---|---|---|---|
@@ -82,7 +82,7 @@ The assumption plan fixed a rule for each change before any fit. A change passes
 | K31 plus the AMRFinderPlus program's calls, as the input | 204 | 21 | 0 of 5 learners carry it: does not pass | 31-mer presence | [input-arms-result.md](docs/input-arms-result.md) |
 | A screen within lineages, keeping the top 4,000 | 233 | 23 | Meets conditions 3 to 5, not 1 and 2: does not pass | Its screen and budget | [screen-arms-result.md](docs/screen-arms-result.md) |
 | A screen within lineages, keeping the top 16,000 | 233 | 23 | Meets conditions 3 to 5, not 1 and 2: does not pass | Its screen and budget | [screen-arms-result.md](docs/screen-arms-result.md) |
-| A candidate floor fixed at 3 | 233 | 23 | 0 of 5 learners carry it: does not pass | Its floor | [screen-arms-result.md](docs/screen-arms-result.md) |
+| A candidate floor fixed at 3 | 92 | 11 | 0 of 5 learners carry it: does not pass | Its floor | [screen-arms-result.md](docs/screen-arms-result.md) |
 | Each learner's settings searched inside each training fold | 55 | 8 | 0 of 5 learners carry it: does not pass | Its fixed settings | [settings-arms-result.md](docs/settings-arms-result.md) |
 | A call cutoff chosen inside each training fold | 55 | 8 | 0 of 5 learners carry it: does not pass | Its cutoff | [settings-arms-result.md](docs/settings-arms-result.md) |
 | A learner picked inside each training fold | 233 | 23 | Better on 37 of 232, worse on 39: no difference shown | Its pick | [served-pick-result.md](docs/served-pick-result.md) |
@@ -92,10 +92,10 @@ The assumption plan fixed a rule for each change before any fit. A change passes
 
 ## Lessons
 
-1. The easy test flatters: 92.9% on a random split falls to 87.7% on unseen lineages, and further on new studies and later dates.
-2. The learner is not the limit: the top 3 of 5 cannot be told apart, and outside learners gain little.
-3. The data set the limit: all 5 learners miss the same 6,316 resistant genomes, and single studies shape the clindamycin labels.
-4. The input matters: of the changes to GRM's own settings, only one passed, the AMRFinderPlus program's calls as the input.
+1. The easy test flatters: 92.9% on a random split falls to 87.7% on unseen lineages; holding out whole studies, or training on earlier dates alone, also reads worse than a random split.
+2. Learners score alike: the top 3 of 5 cannot be told apart, and 2 of 3 outside learners meet conditions 1 to 5 and wait for the maintainer.
+3. Misses are shared: all 5 learners miss the same 6,316 resistant genomes, and in each of the 6 clindamycin datasets 1 study holds a large share of the disagreements.
+4. The input matters: of the changes to GRM's own settings, only one met conditions 1 to 5, the AMRFinderPlus program's calls as the input.
 5. Known genes and learning each win somewhere, so neither replaces the other.
 6. No dataset is ready for a lab: 0 of 268 are shown to meet both error limits.
 
@@ -116,12 +116,11 @@ The assumption plan fixed a rule for each change before any fit. A change passes
 | Later lab records | Records set aside and counted with no fit; the test has not run | [assumption-plan-later-records.md](docs/assumption-plan-later-records.md) |
 | Published tools through one harness | Harness built; no tool run through it yet | [benchmark-harness.md](docs/benchmark-harness.md) |
 | Four tracks after revision fourteen | Draft, not fixed by a lead ruling; not run yet | [four-track-plan.md](docs/four-track-plan.md) |
-| Point mutations as input | Draft, not fixed by a lead ruling; not run yet | [point-mutation-plan.md](docs/point-mutation-plan.md) |
+| Point changes as input | Draft, not fixed by a lead ruling; not run yet | [point-mutation-plan.md](docs/point-mutation-plan.md) |
 | Association analysis | Planned; not run | [association-plan.md](docs/association-plan.md) |
 | The maintainer's rulings | The AMRFinderPlus program's calls as input, and LightGBM and the elastic net as learners, wait for the maintainer's ruling | [assumption-plan.md](docs/assumption-plan.md) |
 | No-genome baselines | Tool built; no result page reads it yet | [baselines.md](docs/baselines.md) |
 | MIC survival-model protocol | Standalone checks and contrasts built; no result page yet | [mic-aft-protocol.md](docs/mic-aft-protocol.md) |
-| Feature-block ablations | Runner and report format built; no result page yet | [ablation-runner.md](docs/ablation-runner.md), [report format](docs/ablation-report.md) |
 | Selective calling and abstention | Experimental, off by default; no result page yet | [selective-calling.md](docs/selective-calling.md) |
 | Null-fold refit | Experimental, off by default; no result page yet | [null-fold-refit.md](docs/null-fold-refit.md) |
 
