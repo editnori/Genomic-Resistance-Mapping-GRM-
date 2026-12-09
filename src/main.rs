@@ -376,7 +376,8 @@ enum Command {
         exp_pick: Option<PathBuf>,
         /// Inner folds per outer fold for --exp-pick: 3, the partition SCM
         /// and CART tune on, or 0 to write the release's pick and the outer
-        /// counts with no inner fit (the twin's runs).
+        /// counts with no inner fit (the twin's runs). Above 0, --exp-inputs
+        /// takes the arm program alone.
         #[arg(long, default_value_t = 3, requires = "exp_pick")]
         exp_pick_inner: usize,
         /// Where --exp-pick sends a tie in inner balanced accuracy: the
@@ -395,9 +396,12 @@ enum Command {
         /// alone (unitigs). A joined arm also writes each split's screen
         /// count, <exp-pick dir>/<dataset>.<split>-s<seed>.screen.json.
         /// Writes no report;
-        /// the results are --exp-pick's files, which needs
-        /// --exp-pick-inner 0, and <exp-pick dir>/<dataset>.<tag>.inputs.json
-        /// of column counts. Needs --force and one species. Refused beside
+        /// the results are --exp-pick's files and
+        /// <exp-pick dir>/<dataset>.<tag>.inputs.json of column counts.
+        /// Every arm but program needs --exp-pick-inner 0; program also
+        /// runs the inner folds, on its own matrix, and then writes
+        /// <dataset>.<split>-s<seed>.program.pick.json. Needs --force and
+        /// one species. Refused beside
         /// --learner-seed, the --exp-tie-* options, --exp-null-refit,
         /// --exp-mic and --exp-cohort.
         #[arg(
@@ -2404,7 +2408,9 @@ fn parse_non_empty(s: &str) -> std::result::Result<String, String> {
 }
 
 /// Turns the C3 input arm on (`input_arms::enable`), after checking what
-/// clap cannot: one species, and the C9 writer with no inner fit.
+/// clap cannot: one species, and the C9 writer with no inner fit unless the
+/// arm is `program` (`input_arm_inner`), whose inner fits are then named for
+/// it (`inner_pick::name_arm`).
 #[allow(clippy::too_many_arguments)]
 fn enable_input_arm(
     species: &[String],
@@ -2422,10 +2428,6 @@ fn enable_input_arm(
         "--exp-inputs reads one species' program tables or build, so it takes one species, not {}",
         species.len()
     );
-    anyhow::ensure!(
-        pick_inner == 0,
-        "--exp-inputs scores the arm's own outer fits only: give --exp-pick-inner 0"
-    );
     let arm = match arm {
         InputArmArg::Program => Arm::Program,
         InputArmArg::K31Program => Arm::K31Program,
@@ -2433,6 +2435,7 @@ fn enable_input_arm(
         InputArmArg::K31Aa => Arm::K31Aa,
         InputArmArg::Unitigs => Arm::Unitigs,
     };
+    let inner_arm = input_arm_inner(arm, pick_inner)?;
     let (tables, matrix) = if arm.is_program() {
         (
             Some(
@@ -2468,7 +2471,29 @@ fn enable_input_arm(
         out: pick_dir
             .context("--exp-inputs needs --exp-pick")?
             .to_path_buf(),
-    })
+    })?;
+    match inner_arm {
+        Some(name) => grm::learn::inner_pick::name_arm(name),
+        None => Ok(()),
+    }
+}
+
+/// Whether the C3 input arm `arm` may fit inner folds, and under what name
+/// its pick results go: the arm `program` alone runs them
+/// (docs/input-arms.md, Inside the folds), and its results then take its
+/// name, never the default run's. At 0 inner folds every arm runs as
+/// before and names nothing.
+fn input_arm_inner(arm: grm::input_arms::Arm, pick_inner: usize) -> Result<Option<&'static str>> {
+    use grm::input_arms::Arm;
+    if pick_inner == 0 {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        arm == Arm::Program,
+        "--exp-inputs {} scores the arm's own outer fits only: give --exp-pick-inner 0 (only --exp-inputs program fits inner folds)",
+        arm.name()
+    );
+    Ok(Some(arm.name()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -3894,6 +3919,33 @@ mod tests {
             let mut args = full.to_vec();
             args.extend_from_slice(other);
             assert_eq!(kind(&args), Some(ArgumentConflict), "{other:?}");
+        }
+    }
+
+    /// At 0 inner folds every C3 arm runs and names nothing. Above 0, the
+    /// arm `program` alone runs, under its own name; each other arm is
+    /// refused with a message that names it.
+    #[test]
+    fn only_the_program_arm_fits_inner_folds() {
+        use grm::input_arms::Arm;
+        let arms = [
+            Arm::Program,
+            Arm::K31Program,
+            Arm::K31Counts,
+            Arm::K31Aa,
+            Arm::Unitigs,
+        ];
+        for arm in arms {
+            assert_eq!(input_arm_inner(arm, 0).unwrap(), None, "{}", arm.name());
+        }
+        assert_eq!(input_arm_inner(Arm::Program, 3).unwrap(), Some("program"));
+        for arm in &arms[1..] {
+            let e = format!("{:#}", input_arm_inner(*arm, 3).unwrap_err());
+            assert!(
+                e.contains(&format!("--exp-inputs {} ", arm.name()))
+                    && e.contains("--exp-pick-inner 0"),
+                "{e}"
+            );
         }
     }
 

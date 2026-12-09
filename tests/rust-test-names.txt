@@ -646,13 +646,16 @@ src/lib.rs learn::gbt::tests::the_residual_screen_floors_each_working_hessian
 src/lib.rs learn::gbt::tests::the_residual_screen_keeps_a_child_hessian_equal_to_min_child_weight
 src/lib.rs learn::inner_pick::tests::a_supplied_split_writes_its_pick_with_no_default
 src/lib.rs learn::inner_pick::tests::a_tie_goes_where_the_rule_says_and_is_listed
+src/lib.rs learn::inner_pick::tests::an_inner_fit_keeps_its_calls_when_its_test_folds_labels_turn_round
 src/lib.rs learn::inner_pick::tests::an_unavailable_lineage_split_writes_its_reason_and_no_fold
 src/lib.rs learn::inner_pick::tests::each_inner_fit_learns_from_its_inner_training_part_alone
 src/lib.rs learn::inner_pick::tests::inner_folds_keep_each_lineage_whole_and_are_the_release_tuning_partition
+src/lib.rs learn::inner_pick::tests::no_outer_held_out_genome_reaches_the_program_arms_inner_fits
 src/lib.rs learn::inner_pick::tests::no_outer_test_genome_reaches_an_inner_fit
 src/lib.rs learn::inner_pick::tests::outer_calls_are_each_learners_report_row_fold_by_fold
 src/lib.rs learn::inner_pick::tests::the_default_pick_reads_the_random_split_as_the_release_does
 src/lib.rs learn::inner_pick::tests::the_flag_writes_its_own_file_and_changes_no_split
+src/lib.rs learn::inner_pick::tests::the_program_arm_fits_the_default_runs_inner_folds_under_a_name_of_its_own
 src/lib.rs learn::inner_pick::tests::the_seed_keys_every_inner_fit_and_partition
 src/lib.rs learn::inner_pick::tests::the_twin_runs_fit_no_inner_fold
 src/lib.rs learn::lasso::tests::a_coefficient_warm_started_with_the_wrong_sign_crosses_zero
@@ -1081,6 +1084,7 @@ src/main.rs tests::matrix_and_pipeline_keep_the_stock_path_unless_disk_sparse_is
 src/main.rs tests::matrix_column_blocks_reach_the_block_merge_through_run
 src/main.rs tests::matrix_takes_only_a_column_block_width_of_whole_words
 src/main.rs tests::only_the_disk_sparse_pipeline_refuses_a_linked_results_directory
+src/main.rs tests::only_the_program_arm_fits_inner_folds
 src/main.rs tests::pipeline_and_learn_take_a_k_and_a_retained_feature_budget
 src/main.rs tests::pipeline_refuses_a_missing_kover_file_with_its_own_remedy
 src/main.rs tests::predict_replays_the_final_models_on_their_own_cohort

@@ -22,6 +22,14 @@
 //!
 //! A result holds counts, rates, learner names, settings and reasons only:
 //! no genome id, no feature and no row per genome.
+//!
+//! With the C3 input arm `program` (`input_arms`, docs/input-arms.md) and
+//! inner folds, `evaluate` hands this writer the arm's matrix in place of
+//! K31's, and the inner fits run on it with the same partition, which reads
+//! the labels, lineages and seed and never a column. The arm's result keeps
+//! this format and takes a name of its own,
+//! `DIR/<dataset>.<scheme>-s<seed>.program.pick.json`, so it can never stand
+//! where the default run's is read (`name_arm`).
 
 use super::eval::{
     EvalConfig, LEARNERS, LassoContext, LearnerResult, SplitResult, check_tuning_seeded, fit_seeded,
@@ -48,9 +56,15 @@ pub struct Settings {
     /// outer counts and fits no inner fold (the twin's runs).
     pub inner_folds: usize,
     pub tie: PickTie,
+    /// The C3 input arm whose matrix the inner fits run on, which names the
+    /// result file (`arm_file_name`); None for K31, the default run.
+    pub arm: Option<&'static str>,
 }
 
 static SINK: OnceLock<Settings> = OnceLock::new();
+
+/// The C3 input arm `name_arm` set for this process.
+static ARM: OnceLock<&'static str> = OnceLock::new();
 
 /// Tests only: a capture's settings and its results, by file name.
 #[cfg(test)]
@@ -75,8 +89,21 @@ pub fn enable(dir: &Path, inner_folds: usize, tie: PickTie) -> Result<()> {
         dir: dir.to_path_buf(),
         inner_folds,
         tie,
+        arm: None,
     })
     .map_err(|_| anyhow::anyhow!("the C9 pick folder is already set"))
+}
+
+/// Names the C3 input arm whose matrix this process's inner fits run on, so
+/// that each result goes to `arm_file_name` and never to the default run's
+/// name. It needs `enable` with inner folds first; a second call fails.
+pub fn name_arm(arm: &'static str) -> Result<()> {
+    ensure!(
+        SINK.get().is_some_and(|s| s.inner_folds > 0),
+        "an input arm names its pick results only with inner folds"
+    );
+    ARM.set(arm)
+        .map_err(|_| anyhow::anyhow!("the C9 pick arm is already named"))
 }
 
 /// Whether `enable` has run in this process (or, in a unit test, whether
@@ -97,7 +124,10 @@ fn capturing() -> bool {
 
 #[cfg(not(test))]
 fn settings() -> Settings {
-    SINK.get().expect("enabled").clone()
+    Settings {
+        arm: ARM.get().copied(),
+        ..SINK.get().expect("enabled").clone()
+    }
 }
 
 #[cfg(test)]
@@ -117,10 +147,23 @@ pub(crate) fn capture<R>(
     tie: PickTie,
     f: impl FnOnce() -> R,
 ) -> (R, Vec<(String, String)>) {
+    capture_arm(None, inner_folds, tie, f)
+}
+
+/// Tests only: `capture` with the inner fits named for a C3 input arm, as
+/// `name_arm` names them.
+#[cfg(test)]
+pub(crate) fn capture_arm<R>(
+    arm: Option<&'static str>,
+    inner_folds: usize,
+    tie: PickTie,
+    f: impl FnOnce() -> R,
+) -> (R, Vec<(String, String)>) {
     let s = Settings {
         dir: PathBuf::new(),
         inner_folds,
         tie,
+        arm,
     };
     CAPTURED.with(|c| *c.borrow_mut() = Some((s, Vec::new())));
     let result = f();
@@ -262,6 +305,16 @@ pub fn file_name(dataset: &str, scheme: &str, seed: u64) -> String {
     format!("{dataset}.{scheme}-s{seed}.pick.json")
 }
 
+/// The result's name: `file_name` for the default run, and with an input
+/// arm's inner fits `<dataset>.<scheme>-s<seed>.<arm>.pick.json`, so the
+/// arm's counts never take the default run's name.
+pub fn arm_file_name(dataset: &str, scheme: &str, seed: u64, arm: Option<&str>) -> String {
+    match arm {
+        None => file_name(dataset, scheme, seed),
+        Some(arm) => format!("{dataset}.{scheme}-s{seed}.{arm}.pick.json"),
+    }
+}
+
 /// `evaluate`'s hook: the lineage split of `splits`, with the default's
 /// pick from the same splits.
 #[allow(clippy::too_many_arguments)]
@@ -311,7 +364,7 @@ pub(crate) fn record_drawn(
         cfg,
     )?;
     write(
-        &file_name(dataset, "lineage", cfg.seed),
+        &arm_file_name(dataset, "lineage", cfg.seed, settings().arm),
         serde_json::to_string(&result)?,
     )
 }
@@ -351,7 +404,7 @@ pub(crate) fn record_assigned(
         cfg,
     )?;
     write(
-        &file_name(dataset, scheme, cfg.seed),
+        &arm_file_name(dataset, scheme, cfg.seed, settings().arm),
         serde_json::to_string(&result)?,
     )
 }
@@ -524,22 +577,63 @@ fn inner_fold_pick(
     cfg: &EvalConfig,
     set: &Settings,
 ) -> InnerPick {
+    let k = set.inner_folds;
+    if k == 0 {
+        return InnerPick {
+            status: "not run".into(),
+            reason: None,
+            inner_folds: vec![],
+            learners: vec![],
+            tied: vec![],
+            pick: None,
+        };
+    }
+    let inner = inner_partition(y, train, lineage, k, cfg.seed, f);
+    inner_fits(
+        dataset,
+        scheme,
+        x,
+        y,
+        tuning,
+        train,
+        &inner,
+        f,
+        min_support,
+        cfg,
+        set,
+    )
+}
+
+/// The inner fits of outer fold `f` on the inner partition `inner` of its
+/// training samples `train`: fit j trains on `train` less inner fold j and
+/// is scored on inner fold j, with candidates from its own training samples
+/// at `min_support`. `inner_fold_pick` draws `inner` from the labels,
+/// lineages and seed alone.
+#[allow(clippy::too_many_arguments)]
+fn inner_fits(
+    dataset: &str,
+    scheme: &str,
+    x: &BitMatrix,
+    y: &Bits,
+    tuning: Option<&[u32]>,
+    train: &Bits,
+    inner: &[usize],
+    f: usize,
+    min_support: u32,
+    cfg: &EvalConfig,
+    set: &Settings,
+) -> InnerPick {
+    let k = set.inner_folds;
     let mut out = InnerPick {
-        status: "not run".into(),
+        status: "no pick".into(),
         reason: None,
         inner_folds: vec![],
         learners: vec![],
         tied: vec![],
         pick: None,
     };
-    let k = set.inner_folds;
-    if k == 0 {
-        return out;
-    }
-    out.status = "no pick".into();
     let n = x.cols;
-    let inner = inner_partition(y, train, lineage, k, cfg.seed, f);
-    if let Err(e) = validate_folds(y, train, &inner, k) {
+    if let Err(e) = validate_folds(y, train, inner, k) {
         out.reason = Some(format!("the inner folds: {e:#}"));
         return out;
     }
@@ -826,6 +920,7 @@ mod tests {
             dir: PathBuf::new(),
             inner_folds: 3,
             tie: PickTie::Later,
+            arm: None,
         };
         for (f, (train, test)) in fold_masks(&folds, cfg.folds).into_iter().enumerate() {
             let (x2, y2) = scrambled(&x, &y, &train);
@@ -874,6 +969,7 @@ mod tests {
             dir: PathBuf::new(),
             inner_folds: 3,
             tie: PickTie::Later,
+            arm: None,
         };
         let tuning = Some(groups.as_slice());
         for (f, (train, _)) in fold_masks(&folds, cfg.folds).into_iter().enumerate() {
@@ -1068,6 +1164,306 @@ mod tests {
             assert_eq!(f["outer"].as_array().unwrap().len(), 5);
         }
         assert!(r["default"]["learner"].is_string());
+    }
+
+    /// SYNTHETIC: made-up program calls for the fixture's 150 genomes. The
+    /// name geneA follows the label, 12% of genomes turned round; geneB to
+    /// geneF are drawn apart from the label. Each name in `extra` is given
+    /// to the genomes its set holds.
+    fn program_calls(
+        y: &Bits,
+        extra: &[(&str, Vec<usize>)],
+    ) -> Vec<std::collections::BTreeSet<String>> {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(20261209);
+        let others = [
+            ("geneB", 0.3),
+            ("geneC", 0.15),
+            ("geneD", 0.45),
+            ("geneE", 0.1),
+            ("geneF", 0.25),
+        ];
+        (0..y.len())
+            .map(|i| {
+                let mut c = std::collections::BTreeSet::new();
+                if y.contains(i) != rng.random_bool(0.12) {
+                    c.insert("geneA".to_string());
+                }
+                for (name, p) in others {
+                    if rng.random_bool(p) {
+                        c.insert(name.to_string());
+                    }
+                }
+                for (name, holders) in extra {
+                    if holders.contains(&i) {
+                        c.insert(name.to_string());
+                    }
+                }
+                c
+            })
+            .collect()
+    }
+
+    /// The arm `program`'s matrix over the fixture, as `input_arms::apply`
+    /// builds it: the program block at the floor of 3, which reads no label.
+    fn program_matrix(
+        calls: &[std::collections::BTreeSet<String>],
+        x: &BitMatrix,
+        y: &Bits,
+    ) -> BitMatrix {
+        use crate::input_arms::{Arm, arm_matrix, program_block};
+        let ds = crate::matrix::Dataset {
+            x: x.clone(),
+            y: y.clone(),
+            columns: (0..x.cols).collect(),
+            feature_offsets: vec![0; x.rows + 1],
+            feature_patterns: Vec::new(),
+        };
+        arm_matrix(Arm::Program, &ds, &program_block(calls, 3)).0
+    }
+
+    /// Every key path of a result, arrays read as one element.
+    fn key_paths(v: &Value, at: &str, out: &mut std::collections::BTreeSet<String>) {
+        match v {
+            Value::Object(m) => {
+                for (k, x) in m {
+                    let path = format!("{at}.{k}");
+                    out.insert(path.clone());
+                    key_paths(x, &path, out);
+                }
+            }
+            Value::Array(a) => {
+                for x in a {
+                    key_paths(x, &format!("{at}[]"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn the_program_arm_fits_the_default_runs_inner_folds_under_a_name_of_its_own() {
+        // SYNTHETIC: the K31 fixture, and the arm program's matrix over the
+        // same genomes. For each outer fold f of the lineage split, geneZ<f>
+        // is geneA turned round on inner fold 0 of f: inner fit 0 of f sees
+        // the two as one candidate, and a floor taken over all of f's
+        // training genomes would keep both.
+        let (x, y, groups) = fixture();
+        let cfg = config();
+        let folds = crate::learn::grouped_folds(&y, &groups, cfg.folds, cfg.seed);
+        let masks = fold_masks(&folds, cfg.folds);
+        let base = program_calls(&y, &[]);
+        let extra: Vec<(String, Vec<usize>)> = masks
+            .iter()
+            .enumerate()
+            .map(|(f, (train, _))| {
+                let part = inner_partition(&y, train, &groups, 3, cfg.seed, f);
+                let holders = (0..150)
+                    .filter(|&i| base[i].contains("geneA") != (train.contains(i) && part[i] == 0))
+                    .collect();
+                (format!("geneZ{f}"), holders)
+            })
+            .collect();
+        let named: Vec<(&str, Vec<usize>)> =
+            extra.iter().map(|(n, h)| (n.as_str(), h.clone())).collect();
+        let arm_x = program_matrix(&program_calls(&y, &named), &x, &y);
+        assert_eq!(arm_x.rows, 9, "geneA to geneF and the three geneZ rows");
+        let (k31, default_files) = capture(3, PickTie::Later, || {
+            evaluate("synthetic__drug", &x, &y, &groups, &[], 3, None, &cfg).unwrap()
+        });
+        let (_, arm_files) = capture_arm(Some("program"), 3, PickTie::Later, || {
+            evaluate("synthetic__drug", &arm_x, &y, &groups, &[], 3, None, &cfg).unwrap()
+        });
+        // Its own name, beside the default run's, in the same format.
+        assert_eq!(default_files[0].0, "synthetic__drug.lineage-s42.pick.json");
+        assert_eq!(
+            arm_files[0].0,
+            "synthetic__drug.lineage-s42.program.pick.json"
+        );
+        let (d, a) = (one(&default_files), one(&arm_files));
+        assert_eq!(a["format"], FORMAT);
+        assert_eq!(a["inner_folds"], 3);
+        let (mut dk, mut ak) = (Default::default(), Default::default());
+        key_paths(&d, "", &mut dk);
+        key_paths(&a, "", &mut ak);
+        assert_eq!(dk, ak, "the arm's result holds the default's fields alone");
+        // The outer folds are the default's, and so are the inner folds.
+        let lineage = k31.splits.iter().find(|s| s.scheme == "lineage").unwrap();
+        assert_eq!(lineage.test_fold, folds);
+        let counts = |r: &Value| -> Vec<Value> {
+            r["folds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| {
+                    serde_json::json!([
+                        f["train"],
+                        f["train_resistant"],
+                        f["test"],
+                        f["test_resistant"],
+                        f["inner"]["inner_folds"]
+                    ])
+                })
+                .collect()
+        };
+        assert_eq!(counts(&a), counts(&d));
+        // Genome for genome: each inner fit on the arm's matrix, recomputed
+        // from the partition of the labels, lineages and seed alone, trains on
+        // its outer training genomes less its inner fold, takes candidates
+        // from those genomes alone and gives the file's calls.
+        let tuning = Some(groups.as_slice());
+        let mut picked = 0;
+        for (f, (train, _)) in masks.iter().enumerate() {
+            let rec = &a["folds"][f]["inner"];
+            picked += (rec["status"] == "picked") as usize;
+            let part = inner_partition(&y, train, &groups, 3, cfg.seed, f);
+            for (li, &learner) in LEARNERS.iter().enumerate() {
+                let row = &rec["learners"][li];
+                assert!(
+                    row["error"].is_null(),
+                    "fold {f}, {learner}: {}",
+                    row["error"]
+                );
+                for j in 0..3 {
+                    let fit = Bits::from_indices(150, train.iter_ones().filter(|&i| part[i] != j));
+                    let members: Vec<usize> = train.iter_ones().filter(|&i| part[i] == j).collect();
+                    let cx = training_candidates(&arm_x, &fit, 3).0;
+                    let seed = inner_seed(cfg.seed, f, j);
+                    let context = LassoContext {
+                        dataset: "synthetic__drug",
+                        scheme: "lineage",
+                        outer_fold: Some(f),
+                    };
+                    let (scored, _) =
+                        fit_seeded(learner, &cx, &y, &fit, tuning, &cfg, seed, seed, context)
+                            .unwrap();
+                    let t: Vec<bool> = members.iter().map(|&i| y.contains(i)).collect();
+                    let sc: Vec<f64> = match &scored.scores {
+                        Some(all) => members.iter().map(|&i| all[i]).collect(),
+                        None => vec![train_prevalence(&y, &fit); members.len()],
+                    };
+                    let c = calls(&t, &sc);
+                    let had = &row["folds"][j];
+                    assert_eq!(
+                        [&had["n"], &had["tp"], &had["fp"], &had["tn"], &had["fn"]],
+                        [c.n, c.tp, c.fp, c.tn, c.fn_].map(Value::from).each_ref(),
+                        "fold {f}, {learner}, inner fold {j}"
+                    );
+                }
+            }
+        }
+        assert_eq!(picked, 3, "every fold's inner fits ran on the arm's matrix");
+        // A supplied split names the arm too.
+        let roles: Vec<Role> = groups
+            .iter()
+            .map(|&g| Role::Test((g % 3) as usize))
+            .collect();
+        let (_, supplied) = capture_arm(Some("program"), 3, PickTie::Later, || {
+            evaluate_assigned(
+                "synthetic__drug",
+                "study-whole",
+                &arm_x,
+                &y,
+                &groups,
+                &[],
+                &roles,
+                3,
+                &cfg,
+            )
+            .unwrap()
+        });
+        assert_eq!(
+            supplied[0].0,
+            "synthetic__drug.study-whole-s42.program.pick.json"
+        );
+        assert_eq!(one(&supplied)["inner_folds"], 3);
+    }
+
+    #[test]
+    fn no_outer_held_out_genome_reaches_the_program_arms_inner_fits() {
+        // SYNTHETIC: for each outer fold, every genome outside its training
+        // genomes has its label turned round and its program calls removed,
+        // then given every name. The arm's matrix is built again over the
+        // cohort each time; no inner fold, fit or pick of that fold moves.
+        let (x, y, groups) = fixture();
+        let cfg = config();
+        let set = Settings {
+            dir: PathBuf::new(),
+            inner_folds: 3,
+            tie: PickTie::Later,
+            arm: Some("program"),
+        };
+        let calls0 = program_calls(&y, &[]);
+        let every: std::collections::BTreeSet<String> = calls0.iter().flatten().cloned().collect();
+        let folds = crate::learn::grouped_folds(&y, &groups, cfg.folds, cfg.seed);
+        let tuning = Some(groups.as_slice());
+        for (f, (train, test)) in fold_masks(&folds, cfg.folds).into_iter().enumerate() {
+            let pick = |calls: &[std::collections::BTreeSet<String>], y: &Bits| {
+                let ax = program_matrix(calls, &x, y);
+                let p = inner_fold_pick(
+                    "d", "lineage", &ax, y, &groups, tuning, &train, f, 3, &cfg, &set,
+                );
+                serde_json::to_value(p).unwrap()
+            };
+            let want = pick(&calls0, &y);
+            assert_eq!(want["status"], "picked", "fold {f}: {want}");
+            let flipped =
+                Bits::from_indices(150, (0..150).filter(|&i| y.contains(i) != test.contains(i)));
+            for fill in [std::collections::BTreeSet::new(), every.clone()] {
+                let mut moved = calls0.clone();
+                for i in test.iter_ones() {
+                    moved[i] = fill.clone();
+                }
+                assert_eq!(
+                    pick(&moved, &flipped),
+                    want,
+                    "fold {f}: a held-out genome moved an inner fit"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_inner_fit_keeps_its_calls_when_its_test_folds_labels_turn_round() {
+        // SYNTHETIC: on the arm program's matrix, with each outer fold's inner
+        // partition held, the labels of inner fold j's genomes are turned
+        // round. Inner fit j never reads them, so each learner's call on each
+        // of those genomes stays: its true and false calls trade places.
+        let (x, y, groups) = fixture();
+        let cfg = config();
+        let set = Settings {
+            dir: PathBuf::new(),
+            inner_folds: 3,
+            tie: PickTie::Later,
+            arm: Some("program"),
+        };
+        let ax = program_matrix(&program_calls(&y, &[]), &x, &y);
+        let folds = crate::learn::grouped_folds(&y, &groups, cfg.folds, cfg.seed);
+        let tuning = Some(groups.as_slice());
+        for (f, (train, _)) in fold_masks(&folds, cfg.folds).into_iter().enumerate() {
+            let part = inner_partition(&y, &train, &groups, 3, cfg.seed, f);
+            let base = inner_fits(
+                "d", "lineage", &ax, &y, tuning, &train, &part, f, 3, &cfg, &set,
+            );
+            assert_eq!(base.status, "picked", "fold {f}: {:?}", base.reason);
+            for j in 0..3 {
+                let turned = Bits::from_indices(
+                    150,
+                    (0..150).filter(|&i| y.contains(i) != (train.contains(i) && part[i] == j)),
+                );
+                let got = inner_fits(
+                    "d", "lineage", &ax, &turned, tuning, &train, &part, f, 3, &cfg, &set,
+                );
+                for (li, &learner) in LEARNERS.iter().enumerate() {
+                    let (a, b) = (&base.learners[li].folds[j], &got.learners[li].folds[j]);
+                    assert_eq!(
+                        (b.n, b.tp, b.fp, b.tn, b.fn_),
+                        (a.n, a.fp, a.tp, a.fn_, a.tn),
+                        "fold {f}, {learner}, inner fold {j}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
