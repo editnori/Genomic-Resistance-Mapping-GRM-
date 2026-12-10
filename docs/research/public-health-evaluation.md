@@ -42,6 +42,10 @@ For random forest on *E. coli* ampicillin/sulbactam, draw 0, the public table gi
 
 In general, for A false calls under study testing, B under matched testing, and the same N susceptible observations, the shared-error count lies from `max(0, A + B - N)` to `min(A, B)`. Subtract that shared count from A and B to obtain newly false and corrected calls. This bound uses only the published margins.
 
+GRM [kept genomes from each archive project together](../study-split.md#folds), joining projects linked by recorded copy groups. The first random-forest comparison covered amikacin, ampicillin/sulbactam, aztreonam, cefazolin, cefepime and nitrofurantoin. Under study folds versus matched shuffles, 183 of 184 net extra false resistance calls were on tests with a BioProject ID. Of the 3,151 susceptible drug tests, 2,982 had an ID. [Public subset counts](../../reference/study-split/subsets.tsv).
+
+For ampicillin/sulbactam, false calls on the 126 susceptible tests with an ID rose from 13 to 108. That increase of 95 exceeds the largest project's 83 genomes, so at least two archive projects contributed to the net increase. They could belong to the same study. [Project sizes](../../reference/study-split/datasets.tsv).
+
 <a id="promis-paired-outcomes"></a>
 
 <details open>
