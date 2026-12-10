@@ -48,9 +48,21 @@ Evidence state: observed net error difference; directional pairing unresolved in
 
 Did a candidate improve on the current release on the same test lineages while keeping its correct resistant calls for each stated drug group? This uses SURV-T07 and SURV-T06.
 
-Evidence state: proposed paired assessment; no demonstrated gain claimed here. The public [stage 3 result](../stage3-result.md) is a negative comparison despite its positive pooled count. Its [source record](../../reference/stage3-decision/README.md) states the limits of public reproducibility. An answer needs a named candidate and reference, identical eligible cases and lineage assignments, the applicable outcome and uncertainty rules, and each drug group's paired counts and denominator. A claim that no previously correct call was lost requires zero new misses among the stated observations. Missing pairs cannot count as zero.
+Evidence state: retrospective aggregate comparison measured; reserved release test unmeasured. On the 242 species-and-drug datasets in the public stage-3 report, the reference is each dataset's revision 14 best learner, chosen by random-split balanced accuracy and scored on the lineage split. The candidate here excludes the rejected stage-3 step.
 
-For all four questions, a recorded laboratory label is the comparison target. Agreement with that label does not demonstrate a patient benefit. No new gain is established by this catalog.
+| Observation | Revision 14 | Revision 15 candidate |
+| --- | ---: | ---: |
+| Resistant tests called resistant | 69,110 of 81,900 | 71,545 of 81,900 |
+| Resistant tests missed | 12,790 of 81,900 | 10,355 of 81,900 |
+| Susceptible tests called resistant | 7,897 of 107,955 | Public count unavailable |
+
+The net difference is 2,435 fewer misses. The [stage-3 decision table](../../reference/stage3-decision/decision.tsv), primary row, reports 16 datasets with fewer correct resistant results for this candidate than for the reference. Each must contribute at least one new miss. Across these counted observations, that means at least 16 new misses and at least 2,451 corrected misses: corrected minus new equals 2,435. A new miss is a resistant observation the reference got right and the candidate missed; a corrected miss is the reverse. These are lower bounds. The public margins do not give exact paired totals. A genome tested for several drugs contributes to each drug dataset. The missing candidate false-call count leaves the susceptible-error comparison unresolved.
+
+The source is the [revision 14 release's `index.json`](https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/releases/tag/data-rev14-274-20261112), identified by its [published checksum](../../reference/release-summary/README.md#inputs). Match its `species` and `antibiotic` to the [public learner-overlap roster](../../reference/learner-overlap/datasets.tsv), then apply the [stage-3 coverage exclusions](../../reference/stage3-decision/coverage.tsv): *M. tuberculosis*, *S. haemolyticus*, and *S. aureus* rifampin. This leaves 242 datasets in 21 species. For each, use `best_learner`'s lineage sensitivity times `n_resistant` for correct calls and lineage `me` times `n - n_resistant` for false calls, rounding each product to its integer count before summing. The candidate counts come from `resistant_correct_without`, `resistant_total` and `fewer_resistant_without` in the decision table's primary row.
+
+The separate [net gain of 373 correct resistant calls](../stage3-result.md) compares the candidate with and without the optional stage-3 step. That step was rejected. Neither comparison supplies a result for the reserved release test. The public [source record](../../reference/stage3-decision/README.md) also explains why the full candidate construction and per-dataset results cannot be independently rebuilt from these aggregates.
+
+For all four questions, a recorded laboratory label is the comparison target. Agreement with that label does not demonstrate a patient benefit. No result on the reserved release test is established by this catalog.
 
 ## Worked example
 
