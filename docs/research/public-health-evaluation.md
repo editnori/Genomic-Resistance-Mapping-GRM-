@@ -72,6 +72,8 @@ The [study at Prof. Dr. Constantin Angelescu Hospital](https://www.mdpi.com/2076
 
 Enrollment required a susceptibility result. These denominators count enrolled isolates, not all hospital patients. They include urine and other specimens; the urine-only cefepime denominator is unknown.
 
+All enrolled, tested isolates enter the annual totals. The [methods and Table 3](https://www.mdpi.com/2076-0817/14/9/927#pathogens-14-00927-t003) give no separate intermediate or susceptible-dose-dependent counts and do not describe how those categories were coded for the resistance table. Subtracting resistant from total therefore does not yield a verified susceptible count.
+
 The paper cites CLSI criteria without identifying the local edition. [CLSI's breakpoint history](https://clsi.org/media/p3wpuzuh/2023_june_ast_meeting_agenda_summary_minutes.pdf#page=56) dates the cefepime Enterobacterales revision to 2014, before both years. That history does not establish the hospital's edition or adoption of that revision.
 
 This independent clinical observation belongs to none of GRM's six projects. It supplies no evidence about model performance or a GRM release gain.
