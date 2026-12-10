@@ -266,6 +266,40 @@ The source is the [revision 14 release's `index.json`](https://github.com/editno
 
 The separate [net gain of 373 correct resistant calls](../stage3-result.md) compares the candidate with and without the optional stage-3 step. That step was rejected. Neither comparison supplies a result for the reserved release test. The public [source record](../../reference/stage3-decision/README.md) also explains why the full candidate construction and per-dataset results cannot be independently rebuilt from these aggregates.
 
+<a id="independent-clinical-evaluation"></a>
+
+The [10 December 2026 search](#clinical-evaluation-search) found no public primary report evaluating released [revision 14](https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/releases/tag/data-rev14-274-20261112) in a clinical cohort independent of development. Unpublished or unindexed evaluations could be missed.
+
+GRM's [15 November archive test](../other-database-test.md) evaluated the set covering machine, decision tree and lasso on NCBI Pathogen Detection genomes. The [nine-species inventory](../../reference/other-database/species.tsv) totals 13,377 scored genomes, including at least 3,296 from projects that also supplied training genomes. Matching BioSample and assembly identifiers were excluded, with missing identifiers limiting the check. Project overlap alone cannot establish that the same patient was sampled twice.
+
+An independent clinical evaluation would identify the fixed release and evaluator, clinical sites and dates, separation of patients and samples from development, and laboratory reference methods. Each species and drug needs resistant totals and misses, plus susceptible totals and false resistance calls. Existing samples could support a retrospective evaluation. Prospective evidence also needs enrollment recorded as it happens and predictions recorded before clinical reference results become known.
+
+The [newly deposited studies](../outside-study-results.md#revision-14) used revision 12 reports. Their later comparison documents equivalence of the scored models with revision 14, without a new clinical evaluation. These archive and development results retain their original cohorts.
+
+<a id="clinical-evaluation-search"></a>
+
+<details>
+<summary>Search on 10 December 2026</summary>
+
+The identifier query used quoted project name, site, repository name and release tag, plus a title/abstract branch for GRM, revision 14 and antimicrobial or antibiotic. [PubMed][clinical-search-1] returned 0 records; [Europe PMC][clinical-search-2] returned 3.
+
+OpenAlex returned 4 records for the [quoted project name][clinical-search-3], 0 for the [site][clinical-search-4] and 0 for the [release tag][clinical-search-5]. The three Europe PMC records were among those four. [ClinicalTrials.gov][clinical-search-6] returned 0 registrations for the quoted name, site or release tag.
+
+The [pneumonia paper](https://pidjournal.com/doi/pdf/10.5005/jp-journals-10081-1532) proposes future genomic work; the [cholera paper](https://www.dovepress.com/article/download/122927) uses ResFinder. The other matches concern breast cancer and splicing. None evaluates this release.
+
+A separate title/abstract search for GRM, antimicrobial or antibiotic resistance, and clinical, diagnostic, validation or prediction terms returned 2 [PubMed records][clinical-search-7] and 1 [Europe PMC record][clinical-search-8]; both papers predate revision 14. The linked queries retain their exact syntax for a later search. Results can change as indexes update.
+
+</details>
+
+[clinical-search-1]: https://pubmed.ncbi.nlm.nih.gov/?term=%28%22Genomic%20Resistance%20Mapping%22%5BAll%20Fields%5D%20OR%20%22genomicresistance.com%22%5BAll%20Fields%5D%20OR%20%22Genomic-Resistance-Mapping-GRM-%22%5BAll%20Fields%5D%20OR%20%22data-rev14-274-20261112%22%5BAll%20Fields%5D%20OR%20%28GRM%5BTitle%2FAbstract%5D%20AND%20%22revision%2014%22%5BTitle%2FAbstract%5D%20AND%20%28antimicrobial%5BTitle%2FAbstract%5D%20OR%20antibiotic%5BTitle%2FAbstract%5D%29%29%29
+[clinical-search-2]: https://europepmc.org/search?query=%22Genomic%20Resistance%20Mapping%22%20OR%20%22genomicresistance.com%22%20OR%20%22Genomic-Resistance-Mapping-GRM-%22%20OR%20%22data-rev14-274-20261112%22%20OR%20%28TITLE_ABS%3AGRM%20AND%20TITLE_ABS%3A%22revision%2014%22%20AND%20%28TITLE_ABS%3Aantimicrobial%20OR%20TITLE_ABS%3Aantibiotic%29%29
+[clinical-search-3]: https://api.openalex.org/works?search=%22Genomic+Resistance+Mapping%22&per_page=100
+[clinical-search-4]: https://api.openalex.org/works?search=%22genomicresistance.com%22&per_page=100
+[clinical-search-5]: https://api.openalex.org/works?search=%22data-rev14-274-20261112%22&per_page=100
+[clinical-search-6]: https://clinicaltrials.gov/api/v2/studies?query.term=%22Genomic+Resistance+Mapping%22+OR+%22genomicresistance.com%22+OR+%22data-rev14-274-20261112%22&format=json&countTotal=true&pageSize=100
+[clinical-search-7]: https://pubmed.ncbi.nlm.nih.gov/?term=GRM%5BTitle%2FAbstract%5D%20AND%20%28%22antimicrobial%20resistance%22%5BTitle%2FAbstract%5D%20OR%20%22antibiotic%20resistance%22%5BTitle%2FAbstract%5D%29%20AND%20%28clinical%5BTitle%2FAbstract%5D%20OR%20diagnos%2A%5BTitle%2FAbstract%5D%20OR%20validat%2A%5BTitle%2FAbstract%5D%20OR%20predict%2A%5BTitle%2FAbstract%5D%29
+[clinical-search-8]: https://europepmc.org/search?query=TITLE_ABS%3AGRM%20AND%20%28TITLE_ABS%3A%22antimicrobial%20resistance%22%20OR%20TITLE_ABS%3A%22antibiotic%20resistance%22%29%20AND%20%28TITLE_ABS%3Aclinical%20OR%20TITLE_ABS%3Adiagnos%2A%20OR%20TITLE_ABS%3Avalidat%2A%20OR%20TITLE_ABS%3Apredict%2A%29
+
 #### Dataset coverage
 
 The [study inventory](../../reference/study-split/datasets.tsv) contains 70 datasets, the [time inventory](../../reference/time-split/datasets.tsv) 24, and the candidate roster above 242. Together they cover 244 distinct species and antibiotic combinations. Count each dataset once, regardless of models or draws. To compare keys, join the candidate roster to the [key registry](../../scripts/c3-inputs/lists.tsv) by `species` and `antibiotic`; the other two inventories already list dataset keys.
