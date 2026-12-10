@@ -364,6 +364,21 @@ Probability calibration compares predicted scores with observed resistant shares
 
 A full-range calibration comparison still needs band limits, test counts, resistant counts and sums of original scores for each dataset, arm and draw. The [time-split](../../reference/time-split/README.md#files) and [study-split](../../reference/study-split/README.md#files) tables lack those totals across the full score range.
 
+<a id="confirmed-resistant-calls"></a>
+
+Positive predictive value (PPV) is the share of the model's resistant calls that match a resistant lab label. At the [0.5 cutoff](../time-split.md#method), sum `tp` and `fp` over the 24 [random-forest fits](../../reference/time-split/fits.tsv) per arm and divide `tp` by `tp + fp`. The sums match the [published arm totals](../../reference/time-split/arms.tsv). The last column counts datasets with no resistant calls.
+
+| Training arm | PPV | Empty call groups |
+| --- | ---: | ---: |
+| Earlier only | 1,121 of 1,330 calls (84.3%) | 2 of 24 |
+| Mixed dates | 1,173 of 1,331 calls (88.1%) | 0 of 24 |
+
+Both arms tested the same 3,390 genome-and-drug observations: 1,729 lab-resistant and 1,661 lab-susceptible. Their sets of resistant calls can contain different observations. These proportions describe this test population; confirmation in clinical use would need evidence from that population.
+
+Earlier-only training made no resistant calls for *K. pneumoniae* tigecycline or *S. enterica* ciprofloxacin. An empty called-positive group has no measured PPV. A measured 0% would require at least one resistant call and no matching resistant labels. For tigecycline, earlier-only recall was a measured 0 of 45 resistant observations, while PPV was undefined. Mixed-date PPV was 16 of 20 calls.
+
+Recall uses the lab-resistant observations as its denominator, including those the model missed. [Calibration](#score-calibration) asks whether score values agree with observed resistant shares across score groups. PPV summarizes the calls at or above the cutoff and does not check the scores across their full range.
+
 ## Sources
 
 [Hu et al., 2024, *Assessing computational predictions of antimicrobial resistance phenotypes from microbial genomes*](https://doi.org/10.1093/bib/bbae206) provides the published comparison of evaluation partitions. [McNemar, 1947](https://doi.org/10.1007/BF02295996) provides the paired-proportion context. [WHO's 2023 GLASS manual](https://www.who.int/publications/i/item/9789240076600) and its [surveillance-capacity definitions](https://www.who.int/data/gho/data/themes/topics/global-antimicrobial-resistance-surveillance-system-glass/national-antimicrobial-resistance-amr-surveillance-systems-capacity) provide the surveillance and performing-lab context. [CDC's direct-standardization definition](https://www.cdc.gov/nchs/hus/sources-definitions/age-adjustment.htm) supplies the fixed-weight principle.
