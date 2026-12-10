@@ -156,6 +156,8 @@ The study counted one index urine culture per hospitalization. Using [Table 1](h
 
 Across all 101 earlier and 143 later isolates, the change in resistance from the earlier to the later period can range from -78.9 to +80.5 pp. The largest fall assigns all missing earlier results to resistant and all missing later results to susceptible; reversing those assignments gives the largest rise. These [selection bounds](https://www.irp.wisc.edu/publications/dps/pdfs/dp87388.pdf#page=6) vary the missing outcomes. The reported confidence interval above addresses sampling uncertainty among tested isolates. The direction across all eligible isolates remains unknown.
 
+For these cohorts, if at most 9 of the 89 earlier untested isolates were resistant, the later full-cohort rate must be higher, whatever the 102 missing later results. If at least 82 of the 89 were resistant, it must be lower. With 10 to 81 resistant, either direction remains possible and later outcomes matter too. Completing only the later group cannot settle the direction while all earlier missing outcomes remain unknown.
+
 This external example belongs to none of GRM's six reporting projects. GRM's 279/116 archive comparison remains unresolved, and the Istanbul results establish no GRM release gain.
 
 </details>
