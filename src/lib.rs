@@ -33,6 +33,7 @@ pub mod probes;
 pub mod provenance;
 pub mod report;
 pub mod research;
+pub mod saved_models;
 pub mod serve;
 pub mod species;
 pub mod species_check;

@@ -240,89 +240,10 @@ pub fn annotate_as(
         kmers_of.insert(f, ks);
     }
 
-    // Greedy choice of reference genomes: most uncovered features first,
-    // fewer contigs breaking ties.
-    let mut uncovered: BTreeSet<u32> = features.clone();
-    let mut references: Vec<(usize, Vec<u32>)> = Vec::new();
-    while !uncovered.is_empty() && references.len() < MAX_REFERENCES {
-        let best = (0..ds.n_samples())
-            .map(|s| {
-                let covers: Vec<u32> = uncovered
-                    .iter()
-                    .copied()
-                    .filter(|&f| ds.x.get(f as usize, s))
-                    .collect();
-                let genome = &matrix.summary.genomes[ds.columns[s]];
-                (
-                    covers.len(),
-                    std::cmp::Reverse(contigs_of.get(genome).copied().unwrap_or(u32::MAX)),
-                    s,
-                    covers,
-                )
-            })
-            .max_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(b.2.cmp(&a.2)));
-        let Some((n, _, s, covers)) = best else { break };
-        if n == 0 {
-            break;
-        }
-        for f in &covers {
-            uncovered.remove(f);
-        }
-        references.push((s, covers));
-    }
-
-    for (sample, covers) in references {
+    for (sample, covers) in references(matrix, ds, features, contigs_of) {
         let genome_id = matrix.summary.genomes[ds.columns[sample]].clone();
-        let mut wanted: HashMap<u64, Vec<u32>> = HashMap::new();
-        for &f in &covers {
-            for &k in &kmers_of[&f] {
-                wanted.entry(k).or_default().push(f);
-            }
-        }
-        let mut contig_names = Vec::new();
-        let mut contig_seqs: Vec<Vec<u8>> = Vec::new();
-        let mut hits: HashMap<u32, Vec<Hit>> = HashMap::new();
-        fasta::for_each_record(
-            &bvbrc::fasta_path(&layout.fasta_dir(), &genome_id),
-            |name, seq| {
-                let ci = contig_names.len();
-                contig_names.push(name.trim_start_matches("accn|").to_string());
-                let k = space.k as u64;
-                // Track positions: for_each_canonical skips windows over N, so
-                // walk the sequence to recover each k-mer's end coordinate.
-                let mut end_positions = Vec::new();
-                let mut filled = 0u64;
-                for (i, &b) in seq.iter().enumerate() {
-                    if crate::dna::CODE[b as usize] > 3 {
-                        filled = 0;
-                    } else {
-                        filled += 1;
-                        if filled >= k {
-                            end_positions.push(i as u64);
-                        }
-                    }
-                }
-                let mut idx = 0;
-                space.for_each_canonical(seq, |x| {
-                    if let Some(fs) = wanted.get(&space.mix(x)) {
-                        let pos = end_positions[idx] + 2 - k; // 1-based start
-                        let text = String::from_utf8_lossy(
-                            &seq[(pos - 1) as usize..(pos - 1 + k) as usize],
-                        )
-                        .to_uppercase();
-                        for &f in fs {
-                            hits.entry(f).or_default().push(Hit {
-                                contig: ci,
-                                pos,
-                                kmer: text.clone(),
-                            });
-                        }
-                    }
-                    idx += 1;
-                });
-                contig_seqs.push(seq.to_vec());
-            },
-        )?;
+        let (contig_names, contig_seqs, hits) =
+            scan_reference(layout, &space, &genome_id, &covers, &kmers_of)?;
         // A failed download leaves this genome's loci without gene or product.
         // Each records why, `grm learn` recomputes the report (see
         // `analysis::stale_reason`), and nothing is cached, so that run
@@ -338,18 +259,9 @@ pub fn annotate_as(
                 (Vec::new(), Some(format!("{e:#}")))
             }
         };
-        for (f, mut hs) in hits {
+        for (f, hs) in hits {
             // Densest contig, then the span of hits on it.
-            let mut per_contig: HashMap<usize, usize> = HashMap::new();
-            for h in &hs {
-                *per_contig.entry(h.contig).or_default() += 1;
-            }
-            let (&contig, &count) = per_contig
-                .iter()
-                .max_by_key(|(c, n)| (**n, std::cmp::Reverse(**c)))
-                .unwrap();
-            hs.retain(|h| h.contig == contig);
-            hs.sort_by_key(|h| h.pos);
+            let (contig, count, hs) = densest(hs);
             let start = hs.first().unwrap().pos;
             let end = hs.last().unwrap().pos + space.k as u64 - 1;
             let contig_name = &contig_names[contig];
@@ -444,6 +356,166 @@ pub fn annotate_as(
     let mut out: Vec<FeatureNote> = notes.into_values().collect();
     out.sort_by_key(|n| n.feature);
     Ok(out)
+}
+
+/// The k-mer `annotate` gives each of `features` (`FeatureNote::kmer`) and
+/// the count of k-mers its row covers (`FeatureNote::n_kmers`), by the same
+/// rule: the first hit on the densest contig of the reference genome the
+/// greedy choice places it on, as read on that contig, or else the first of
+/// its sampled k-mers in canonical form. The references are chosen for
+/// `features` as one set, as `annotate` chooses them for the set it is
+/// given. Reads the references' FASTA and no annotation, so it needs no
+/// network.
+pub fn feature_kmers_as_listed(
+    layout: &Layout,
+    matrix: &FeatureMatrix,
+    ds: &Dataset,
+    features: &BTreeSet<u32>,
+    contigs_of: &HashMap<String, u32>,
+) -> Result<std::collections::BTreeMap<u32, (usize, String)>> {
+    let space = KmerSpace::new(matrix.summary.k);
+    let mut kmers_of: HashMap<u32, Vec<u64>> = HashMap::new();
+    let mut out = std::collections::BTreeMap::new();
+    for &f in features {
+        let (total, ks) = feature_kmers(matrix, ds, f);
+        let first = ks
+            .first()
+            .map(|&k| space.decode(space.unmix(k)))
+            .unwrap_or_default();
+        out.insert(f, (total, first));
+        kmers_of.insert(f, ks);
+    }
+    for (sample, covers) in references(matrix, ds, features, contigs_of) {
+        let genome_id = &matrix.summary.genomes[ds.columns[sample]];
+        let (_, _, hits) = scan_reference(layout, &space, genome_id, &covers, &kmers_of)?;
+        for (f, hs) in hits {
+            let (_, _, hs) = densest(hs);
+            if let Some(entry) = out.get_mut(&f) {
+                entry.1 = hs[0].kmer.clone();
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Greedy choice of reference genomes: most uncovered features first,
+/// fewer contigs breaking ties, at most `MAX_REFERENCES`. Each is a sample
+/// of `ds` with the features it is chosen to place.
+fn references(
+    matrix: &FeatureMatrix,
+    ds: &Dataset,
+    features: &BTreeSet<u32>,
+    contigs_of: &HashMap<String, u32>,
+) -> Vec<(usize, Vec<u32>)> {
+    let mut uncovered: BTreeSet<u32> = features.clone();
+    let mut references: Vec<(usize, Vec<u32>)> = Vec::new();
+    while !uncovered.is_empty() && references.len() < MAX_REFERENCES {
+        let best = (0..ds.n_samples())
+            .map(|s| {
+                let covers: Vec<u32> = uncovered
+                    .iter()
+                    .copied()
+                    .filter(|&f| ds.x.get(f as usize, s))
+                    .collect();
+                let genome = &matrix.summary.genomes[ds.columns[s]];
+                (
+                    covers.len(),
+                    std::cmp::Reverse(contigs_of.get(genome).copied().unwrap_or(u32::MAX)),
+                    s,
+                    covers,
+                )
+            })
+            .max_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then(b.2.cmp(&a.2)));
+        let Some((n, _, s, covers)) = best else { break };
+        if n == 0 {
+            break;
+        }
+        for f in &covers {
+            uncovered.remove(f);
+        }
+        references.push((s, covers));
+    }
+    references
+}
+
+/// Contig names and sequences hold one entry per contig.
+type Scan = (Vec<String>, Vec<Vec<u8>>, HashMap<u32, Vec<Hit>>);
+
+/// Every place on `genome_id`'s contigs where a sampled k-mer of one of
+/// `covers` occurs, by feature, with the contigs' names and sequences.
+fn scan_reference(
+    layout: &Layout,
+    space: &KmerSpace,
+    genome_id: &str,
+    covers: &[u32],
+    kmers_of: &HashMap<u32, Vec<u64>>,
+) -> Result<Scan> {
+    let mut wanted: HashMap<u64, Vec<u32>> = HashMap::new();
+    for &f in covers {
+        for &k in &kmers_of[&f] {
+            wanted.entry(k).or_default().push(f);
+        }
+    }
+    let mut contig_names = Vec::new();
+    let mut contig_seqs: Vec<Vec<u8>> = Vec::new();
+    let mut hits: HashMap<u32, Vec<Hit>> = HashMap::new();
+    fasta::for_each_record(
+        &bvbrc::fasta_path(&layout.fasta_dir(), genome_id),
+        |name, seq| {
+            let ci = contig_names.len();
+            contig_names.push(name.trim_start_matches("accn|").to_string());
+            let k = space.k as u64;
+            // Track positions: for_each_canonical skips windows over N, so
+            // walk the sequence to recover each k-mer's end coordinate.
+            let mut end_positions = Vec::new();
+            let mut filled = 0u64;
+            for (i, &b) in seq.iter().enumerate() {
+                if crate::dna::CODE[b as usize] > 3 {
+                    filled = 0;
+                } else {
+                    filled += 1;
+                    if filled >= k {
+                        end_positions.push(i as u64);
+                    }
+                }
+            }
+            let mut idx = 0;
+            space.for_each_canonical(seq, |x| {
+                if let Some(fs) = wanted.get(&space.mix(x)) {
+                    let pos = end_positions[idx] + 2 - k; // 1-based start
+                    let text =
+                        String::from_utf8_lossy(&seq[(pos - 1) as usize..(pos - 1 + k) as usize])
+                            .to_uppercase();
+                    for &f in fs {
+                        hits.entry(f).or_default().push(Hit {
+                            contig: ci,
+                            pos,
+                            kmer: text.clone(),
+                        });
+                    }
+                }
+                idx += 1;
+            });
+            contig_seqs.push(seq.to_vec());
+        },
+    )?;
+    Ok((contig_names, contig_seqs, hits))
+}
+
+/// The contig with the most of `hs` (the first such contig), how many it
+/// holds, and its hits by position.
+fn densest(mut hs: Vec<Hit>) -> (usize, usize, Vec<Hit>) {
+    let mut per_contig: HashMap<usize, usize> = HashMap::new();
+    for h in &hs {
+        *per_contig.entry(h.contig).or_default() += 1;
+    }
+    let (&contig, &count) = per_contig
+        .iter()
+        .max_by_key(|(c, n)| (**n, std::cmp::Reverse(**c)))
+        .unwrap();
+    hs.retain(|h| h.contig == contig);
+    hs.sort_by_key(|h| h.pos);
+    (contig, count, hs)
 }
 
 #[cfg(test)]

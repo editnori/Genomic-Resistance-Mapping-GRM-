@@ -11,27 +11,37 @@
 //! Only learners whose published form is a complete model are applied: the
 //! SCM and CART always, the lasso when the report lists the feature of every
 //! nonzero coefficient. Forests and boosted models are published as
-//! importances only. Nothing is fitted, and calls use the cutoff the
-//! evaluation scores with (`CALL_CUTOFF`).
+//! importances only. A saved models file (`--models`, `crate::saved_models`)
+//! adds the final forest, boosted model and lasso whole, with a k-mer for
+//! every feature they use; it is held to its report before anything is
+//! scored. Nothing is fitted, and calls use the cutoff the evaluation scores
+//! with (`CALL_CUTOFF`).
 
 use crate::analysis::{REPORT_SCHEMA, base64};
 use crate::bits::BitMatrix;
 use crate::dna::{KmerSpace, MAX_K, MIN_K};
 use crate::fasta::{self, SeqStats};
 use crate::kset::{self, KsetReader};
+use crate::learn::eval::{WeightedFeature, gbt_scores};
+use crate::learn::gbt::Gbt;
 use crate::learn::lasso::LassoModel;
 use crate::learn::scm::ScmModel;
-use crate::learn::tree::Tree;
+use crate::learn::tree::{Forest, Tree};
 use crate::matrix::{Dataset, FeatureMatrix};
 use crate::research::sha256;
+use crate::saved_models::{self, SavedModels};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
-/// Names this contract in every prediction row.
+/// Names this contract in every prediction row made from a report alone.
 pub const CONTRACT: &str = "grm-predict-1";
+
+/// Names the contract of a row made with a saved models file: such a row
+/// also carries `models_sha256`, the file's identity.
+pub const CONTRACT_SAVED: &str = "grm-predict-2";
 
 /// A score at or above this is a resistant call: the cutoff every learner's
 /// metrics use (`binary_metrics(.., 0.5, ..)` in `learn::eval`).
@@ -42,16 +52,28 @@ pub const CALL_CUTOFF: f64 = 0.5;
 pub enum Learner {
     Scm,
     Cart,
+    /// The forest and the boosted model, applied from a saved models file.
+    Rf,
+    Gbt,
     Lasso,
 }
 
 impl Learner {
-    pub const ALL: [Learner; 3] = [Learner::Scm, Learner::Cart, Learner::Lasso];
+    /// In the order of a report's learners (`learn::eval::LEARNERS`).
+    pub const ALL: [Learner; 5] = [
+        Learner::Scm,
+        Learner::Cart,
+        Learner::Rf,
+        Learner::Gbt,
+        Learner::Lasso,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Learner::Scm => "scm",
             Learner::Cart => "cart",
+            Learner::Rf => "rf",
+            Learner::Gbt => "gbt",
             Learner::Lasso => "lasso",
         }
     }
@@ -63,6 +85,9 @@ impl Learner {
 struct Published {
     evaluation: PublishedEvaluation,
     input_fingerprint: String,
+    /// Read only to hold a saved models file to the report.
+    #[serde(default)]
+    eval_config: Option<PublishedConfig>,
     id: String,
     counts: PublishedCounts,
     samples: Vec<PublishedSample>,
@@ -74,6 +99,13 @@ struct Published {
 struct PublishedEvaluation {
     revision: u32,
     valid: bool,
+}
+
+#[derive(Deserialize)]
+struct PublishedConfig {
+    seed: u64,
+    #[serde(default)]
+    learner_seed: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -96,6 +128,11 @@ struct PublishedModels {
     cart: Tree,
     cart_depth: u32,
     lasso: Option<LassoModel>,
+    /// Read only to hold a saved models file to the report.
+    #[serde(default)]
+    rf_importance: Option<Vec<WeightedFeature>>,
+    #[serde(default)]
+    gbt_importance: Option<Vec<WeightedFeature>>,
 }
 
 #[derive(Deserialize)]
@@ -132,6 +169,12 @@ pub struct Model {
     cart: Tree,
     cart_depth: u32,
     lasso: Option<LassoModel>,
+    /// The saved forest and boosted model, splits renumbered as positions
+    /// in `features`; None without a saved models file.
+    forest: Option<Forest>,
+    gbt: Option<Gbt>,
+    /// SHA-256 of the saved models file's bytes, once one is attached.
+    pub models_sha256: Option<String>,
     /// Each learner's features as positions in `features`.
     uses: Vec<(Learner, Vec<usize>)>,
     /// Learners whose published form is not a complete model, and why.
@@ -165,6 +208,9 @@ pub struct Prediction {
     pub contract: &'static str,
     pub dataset: String,
     pub report_sha256: String,
+    /// The saved models file's SHA-256, in a `CONTRACT_SAVED` row alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub models_sha256: Option<String>,
     pub input_fingerprint: String,
     pub evaluation_revision: u32,
     pub k: usize,
@@ -174,7 +220,8 @@ pub struct Prediction {
     pub learner: Learner,
     /// "resistant" or "susceptible"; None for a null fit, which calls none.
     pub call: Option<&'static str>,
-    /// CART's leaf value or the lasso's probability; the SCM has no score.
+    /// CART's leaf value, the forest's mean leaf value, or the boosted
+    /// model's or the lasso's probability; the SCM has no score.
     pub score: Option<f64>,
     pub features: Vec<FeatureValue>,
     /// Features found in part: some of their k-mers but not all, where the
@@ -307,6 +354,9 @@ impl Model {
             scm,
             cart,
             lasso,
+            forest: None,
+            gbt: None,
+            models_sha256: None,
             uses,
             incomplete,
             published,
@@ -324,21 +374,276 @@ impl Model {
                     l.name()
                 );
             }
+            if !self.uses.iter().any(|(u, _)| u == l) {
+                bail!(
+                    "{}: the published {} is not a complete model: the report holds its importances alone; give its saved models with --models",
+                    self.dataset,
+                    l.name()
+                );
+            }
         }
-        let chosen: Vec<Learner> = if requested.is_empty() {
-            self.uses.iter().map(|(l, _)| *l).collect()
-        } else {
-            Learner::ALL
-                .into_iter()
-                .filter(|l| requested.contains(l))
-                .collect()
-        };
+        let chosen: Vec<Learner> = Learner::ALL
+            .into_iter()
+            .filter(|l| {
+                if requested.is_empty() {
+                    self.uses.iter().any(|(u, _)| u == l)
+                } else {
+                    requested.contains(l)
+                }
+            })
+            .collect();
         ensure!(
             !chosen.is_empty(),
             "{}: no learner is complete",
             self.dataset
         );
         Ok(chosen)
+    }
+
+    /// Reads a saved models file (`grm learn --save-models`) and holds it to
+    /// the report before anything is scored: the file must name the report's
+    /// dataset, evaluation revision, seeds, input fingerprint and k; its
+    /// forest and boosted model must give back the report's top importances,
+    /// feature, weight and order; its lasso must be the report's, intercept,
+    /// lambda and every weight; and every feature the three use must have a
+    /// k-mer of k ACGT letters, the report's own where the report lists the
+    /// feature; and each forest and boosted tree must be a tree, every child
+    /// after its parent and inside the tree, and every node but the root
+    /// reached once. A file that fails is refused with the learner and a
+    /// count.
+    /// Then the forest, the boosted model and the lasso are applied from
+    /// the file, with its k-mers.
+    pub fn attach_saved(&mut self, path: &Path) -> Result<()> {
+        let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        let saved: SavedModels = serde_json::from_slice(&bytes)
+            .with_context(|| format!("{} is not a saved models file", path.display()))?;
+        self.hold(&saved).with_context(|| {
+            format!(
+                "{}: the saved models are refused for the report of {}",
+                path.display(),
+                self.dataset
+            )
+        })?;
+        let entries: HashMap<u32, &saved_models::SavedFeature> =
+            saved.features.iter().map(|f| (f.feature, f)).collect();
+        let mut position: HashMap<u32, usize> = self
+            .features
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.id, i))
+            .collect();
+        let space = &self.space;
+        let features = &mut self.features;
+        let mut place = |id: u32| -> usize {
+            *position.entry(id).or_insert_with(|| {
+                let e = entries[&id];
+                features.push(Feature {
+                    id,
+                    kmer: e.kmer.clone(),
+                    value: space.mix(space.canonical(&e.kmer).unwrap()),
+                    n_kmers: e.n_kmers,
+                    pattern: None,
+                });
+                features.len() - 1
+            })
+        };
+        let rf_rows: Vec<usize> = saved_models::forest_features(&saved.forest)
+            .into_iter()
+            .map(&mut place)
+            .collect();
+        let gbt_rows: Vec<usize> = saved_models::gbt_features(&saved.gbt)
+            .into_iter()
+            .map(&mut place)
+            .collect();
+        let mut forest = Forest {
+            trees: saved.forest.clone(),
+        };
+        for node in forest.trees.iter_mut().flat_map(|t| t.nodes.iter_mut()) {
+            if let Some(s) = node.split.as_mut() {
+                s.feature = place(s.feature) as u32;
+            }
+        }
+        let mut gbt = saved.gbt.clone();
+        for node in gbt.trees.iter_mut().flat_map(|t| t.nodes.iter_mut()) {
+            if let Some(f) = node.feature.as_mut() {
+                *f = place(*f) as u32;
+            }
+        }
+        // The file's lasso is the report's, held bit for bit; read from the
+        // file, it is complete whether or not the report lists its features.
+        let lasso = saved.lasso.as_ref().map(|l| {
+            let mut l = l.clone();
+            let rows: Vec<usize> = l.coef.iter().map(|c| place(c.0)).collect();
+            for (c, &r) in l.coef.iter_mut().zip(&rows) {
+                c.0 = r as u32;
+            }
+            (l, rows)
+        });
+        self.uses
+            .retain(|(l, _)| *l != Learner::Lasso || lasso.is_none());
+        self.uses.push((Learner::Rf, rf_rows));
+        self.uses.push((Learner::Gbt, gbt_rows));
+        if let Some((l, rows)) = lasso {
+            self.incomplete.retain(|(i, _)| *i != Learner::Lasso);
+            self.uses.push((Learner::Lasso, rows));
+            self.lasso = Some(l);
+        }
+        self.forest = Some(forest);
+        self.gbt = Some(gbt);
+        self.models_sha256 = Some(sha256(&bytes));
+        Ok(())
+    }
+
+    /// Why `saved` is not the report's own final forest, boosted model and
+    /// lasso, if it is not. Names a learner and a count, never a feature.
+    fn hold(&self, saved: &SavedModels) -> Result<()> {
+        ensure!(
+            saved.format == saved_models::FORMAT,
+            "its format is not {}",
+            saved_models::FORMAT
+        );
+        let p = &self.published;
+        let config = p
+            .eval_config
+            .as_ref()
+            .context("the report records no eval_config")?;
+        for (what, same) in [
+            ("dataset", saved.dataset == p.id),
+            (
+                "evaluation revision",
+                saved.evaluation_revision == p.evaluation.revision,
+            ),
+            ("seed", saved.seed == config.seed),
+            ("learner seed", saved.learner_seed == config.learner_seed),
+            (
+                "input fingerprint",
+                saved.input_fingerprint == p.input_fingerprint,
+            ),
+            ("k", saved.k == self.space.k),
+        ] {
+            ensure!(same, "the file names another {what} than the report");
+        }
+        let (Some(rf), Some(gbt)) = (&p.models.rf_importance, &p.models.gbt_importance) else {
+            bail!("the report holds no forest or boosting importances");
+        };
+        for (learner, mine, theirs) in [
+            ("rf", saved.forest_importance(), rf),
+            ("gbt", saved.gbt_importance(), gbt),
+        ] {
+            let differ = differing(&mine, theirs);
+            ensure!(
+                differ == 0,
+                "{learner}: the saved model gives {differ} of the report's {} importances otherwise",
+                theirs.len()
+            );
+        }
+        match (&saved.lasso, &p.models.lasso) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                let same = a
+                    .coef
+                    .iter()
+                    .zip(&b.coef)
+                    .filter(|(x, y)| x.0 == y.0 && x.1.to_bits() == y.1.to_bits())
+                    .count();
+                let weights = a.coef.len().max(b.coef.len()) - same;
+                let others = (a.intercept.to_bits() != b.intercept.to_bits()) as usize
+                    + (a.lambda.to_bits() != b.lambda.to_bits()) as usize;
+                ensure!(
+                    weights + others == 0,
+                    "lasso: the saved model differs in {weights} of the report's {} weights and in {others} of its intercept and lambda",
+                    b.coef.len()
+                );
+            }
+            (a, b) => bail!(
+                "lasso: the saved file holds {} final lasso, the report {}",
+                a.is_some() as u8,
+                b.is_some() as u8
+            ),
+        }
+        let mut entries: HashMap<u32, &saved_models::SavedFeature> = HashMap::new();
+        let twice = saved
+            .features
+            .iter()
+            .filter(|f| entries.insert(f.feature, f).is_some())
+            .count();
+        let used = saved_models::used(&saved.forest, &saved.gbt, saved.lasso.as_ref());
+        let unused = entries.keys().filter(|f| !used.contains(f)).count();
+        ensure!(
+            twice + unused == 0,
+            "of the saved file's {} features, {twice} are listed twice and {unused} are used by no saved model",
+            saved.features.len()
+        );
+        let listed: HashMap<u32, &PublishedFeature> =
+            p.features.iter().map(|f| (f.feature, f)).collect();
+        let lasso_ids: Vec<u32> = saved
+            .lasso
+            .iter()
+            .flat_map(|l| l.coef.iter().map(|c| c.0))
+            .collect();
+        for (learner, ids) in [
+            ("rf", saved_models::forest_features(&saved.forest)),
+            ("gbt", saved_models::gbt_features(&saved.gbt)),
+            ("lasso", lasso_ids),
+        ] {
+            let missing = ids.iter().filter(|f| !entries.contains_key(f)).count();
+            let saved_entries: Vec<&saved_models::SavedFeature> =
+                ids.iter().filter_map(|f| entries.get(f).copied()).collect();
+            let unreadable = saved_entries
+                .iter()
+                .filter(|e| self.space.canonical(&e.kmer).is_none())
+                .count();
+            let other = saved_entries
+                .iter()
+                .filter(|e| {
+                    listed
+                        .get(&e.feature)
+                        .is_some_and(|l| l.kmer != e.kmer || l.n_kmers != e.n_kmers)
+                })
+                .count();
+            ensure!(
+                missing + unreadable + other == 0,
+                "{learner}: of its {} features, {missing} have no saved k-mer, {unreadable} a saved k-mer that is not {} ACGT letters, and {other} another k-mer or k-mer count than the report lists",
+                ids.len(),
+                self.space.k
+            );
+        }
+        // A tree walk follows `absent` and `present` with no bound, so a
+        // link that loops or leaves the tree would run without end or panic.
+        let forest_broken = saved
+            .forest
+            .iter()
+            .filter(|t| {
+                let links = t.nodes.iter().enumerate();
+                !links_hold(
+                    t.nodes.len(),
+                    links.filter_map(|(i, n)| n.split.as_ref().map(|s| (i, s.absent, s.present))),
+                )
+            })
+            .count();
+        ensure!(
+            forest_broken == 0,
+            "rf: {forest_broken} of its {} trees are not trees",
+            saved.forest.len()
+        );
+        let gbt_broken = saved
+            .gbt
+            .trees
+            .iter()
+            .filter(|t| {
+                let links = t.nodes.iter().enumerate();
+                !links_hold(
+                    t.nodes.len(),
+                    links.filter_map(|(i, n)| n.feature.map(|_| (i, n.absent, n.present))),
+                )
+            })
+            .count();
+        ensure!(
+            gbt_broken == 0,
+            "gbt: {gbt_broken} of its {} trees are not trees",
+            saved.gbt.trees.len()
+        );
+        Ok(())
     }
 
     /// Reads every k-mer of each model feature from the species matrix the
@@ -390,8 +695,11 @@ impl Model {
             .collect();
         for f in &mut self.features {
             let row = f.id as usize;
+            // A feature only a saved models file names has no bits in the
+            // report; its k-mers are still checked below.
             ensure!(
-                row < ds.n_features() && base64(ds.x.row(row)) == bits[&f.id],
+                row < ds.n_features()
+                    && bits.get(&f.id).is_none_or(|b| base64(ds.x.row(row)) == *b),
                 "feature {}: the matrix in {} gives other presence bits than the report",
                 f.id,
                 dir.display()
@@ -470,7 +778,8 @@ impl Model {
         })
     }
 
-    /// One row per learner in `learners` for `genome`.
+    /// One row per learner in `learners` for `genome`; `learners` are
+    /// those `learners` gives.
     pub fn predict(&self, genome: &Genome, learners: &[Learner]) -> Vec<Prediction> {
         let found: Vec<bool> = self
             .features
@@ -499,6 +808,12 @@ impl Model {
                 let score = match learner {
                     Learner::Scm => None,
                     Learner::Cart => Some(self.cart.predict(&x, self.cart_depth)[0]),
+                    Learner::Rf => self.forest.as_ref().map(|f| f.predict(&x)[0]),
+                    Learner::Gbt => self
+                        .gbt
+                        .as_ref()
+                        .and_then(|g| gbt_scores(g, &x))
+                        .map(|s| s[0]),
                     Learner::Lasso => self
                         .lasso
                         .as_ref()
@@ -524,9 +839,14 @@ impl Model {
                     .map(|f| f.kmers_found.map(|c| (0 < c && c < f.n_kmers) as usize))
                     .sum();
                 Prediction {
-                    contract: CONTRACT,
+                    contract: if self.models_sha256.is_some() {
+                        CONTRACT_SAVED
+                    } else {
+                        CONTRACT
+                    },
                     dataset: self.dataset.clone(),
                     report_sha256: self.report_sha256.clone(),
+                    models_sha256: self.models_sha256.clone(),
                     input_fingerprint: self.input_fingerprint.clone(),
                     evaluation_revision: self.evaluation_revision,
                     k: self.space.k,
@@ -542,6 +862,33 @@ impl Model {
             })
             .collect()
     }
+}
+
+/// How many places of two importance lists differ, in feature or weight
+/// bits, counting a place one list lacks.
+fn differing(a: &[WeightedFeature], b: &[WeightedFeature]) -> usize {
+    let same = a
+        .iter()
+        .zip(b)
+        .filter(|(x, y)| x.feature == y.feature && x.weight.to_bits() == y.weight.to_bits())
+        .count();
+    a.len().max(b.len()) - same
+}
+
+/// Whether a tree's links make a tree: each child after its parent and
+/// inside the tree, and each node but the root reached exactly once.
+/// `links` gives each split node's index and its 2 children.
+fn links_hold(len: usize, links: impl Iterator<Item = (usize, u32, u32)>) -> bool {
+    let mut reached = vec![0u32; len];
+    for (i, absent, present) in links {
+        for c in [absent as usize, present as usize] {
+            if c <= i || c >= len {
+                return false;
+            }
+            reached[c] += 1;
+        }
+    }
+    len > 0 && reached.iter().skip(1).all(|&r| r == 1)
 }
 
 /// Split features of the nodes a prediction at `depth` can reach, in node
@@ -746,7 +1093,10 @@ mod tests {
     fn the_cohort_genomes_get_their_own_bits_from_fasta_and_kset_alike() {
         let fx = fixture();
         let model = fx.model();
-        assert_eq!(model.learners(&[]).unwrap(), Learner::ALL);
+        assert_eq!(
+            model.learners(&[]).unwrap(),
+            [Learner::Scm, Learner::Cart, Learner::Lasso]
+        );
         for (id, want) in [
             ("g0", RESISTANT),
             ("g1", RESISTANT),
@@ -757,7 +1107,7 @@ mod tests {
             let from_kset = model.genome_from_kset(&fx.path(&format!("{id}.kset")));
             for genome in [from_fasta.unwrap(), from_kset.unwrap()] {
                 assert_eq!(genome.name, id);
-                let rows = model.predict(&genome, &Learner::ALL);
+                let rows = model.predict(&genome, &model.learners(&[]).unwrap());
                 assert_eq!(calls(&rows), want, "{id}");
                 assert_eq!(
                     rows[1].score,
@@ -794,6 +1144,7 @@ mod tests {
         assert_eq!(row["features"][0]["found"], true);
         assert_eq!(row["features"][0]["kmers_found"], Value::Null);
         assert_eq!(row["partial_features"], Value::Null);
+        assert_eq!(row.get("models_sha256"), None, "{row}");
     }
 
     #[test]
@@ -909,6 +1260,29 @@ mod tests {
         let rows = fx.rows(&model, &fx.block);
         assert_eq!((rows[2].call, rows[2].score), (None, None));
         assert!(rows[2].features.is_empty());
+    }
+
+    /// A report holds the forest and the boosted model as importances
+    /// alone: without `--models`, neither is applied, and either one named
+    /// is refused.
+    #[test]
+    fn rf_or_gbt_named_without_saved_models_is_refused() {
+        let fx = fixture();
+        let model = fx.model();
+        assert_eq!(
+            model.learners(&[]).unwrap(),
+            [Learner::Scm, Learner::Cart, Learner::Lasso]
+        );
+        for learner in [Learner::Rf, Learner::Gbt] {
+            for named in [vec![learner], vec![Learner::Scm, learner]] {
+                let err = model.learners(&named).unwrap_err().to_string();
+                let want = format!(
+                    "fixture__drug: the published {} is not a complete model: the report holds its importances alone; give its saved models with --models",
+                    learner.name()
+                );
+                assert_eq!(err, want);
+            }
+        }
     }
 
     #[test]

@@ -511,8 +511,23 @@ pub struct EvalOutput {
     pub fold_models: Vec<FoldSplit>,
     pub mic: Option<MicResult>,
     pub finals: FinalModels,
+    /// The final forest and boosted model whole, from the fits behind
+    /// `finals`. Never serialized: `grm learn --save-models` writes them
+    /// (`crate::saved_models`).
+    #[serde(skip)]
+    pub kept: Option<KeptModels>,
     pub lineage_threshold: Option<f64>,
     pub seconds: f64,
+}
+
+/// The final forest and boosted model whole, as `final_models` fitted them
+/// for `FinalModels::rf_importance` and `gbt_importance`, which keep only
+/// their top importances. The forest's splits name rows of the dataset
+/// matrix, as the importances do; the boosted model's already do.
+#[derive(Clone, Debug)]
+pub struct KeptModels {
+    pub forest: Vec<tree::Tree>,
+    pub gbt: gbt::Gbt,
 }
 
 pub struct MicInput<'a> {
@@ -601,6 +616,19 @@ pub(crate) fn fit_rf(
     cfg: &EvalConfig,
     seed: u64,
 ) -> (Scored, std::collections::HashMap<u32, f64>) {
+    let (scored, importance, _) = fit_rf_kept(x, y, train, cfg, seed);
+    (scored, importance)
+}
+
+/// `fit_rf` with its forest kept, each split renamed from its position in
+/// the screen to the row of `x` it reads, as the importances are.
+fn fit_rf_kept(
+    x: &BitMatrix,
+    y: &Bits,
+    train: &Bits,
+    cfg: &EvalConfig,
+    seed: u64,
+) -> (Scored, std::collections::HashMap<u32, f64>, Vec<tree::Tree>) {
     let feats = screen_arm::screen_fit(x, y, train, cfg.screened_features);
     let mut screened = BitMatrix::with_cols(x.cols);
     for &f in &feats {
@@ -617,14 +645,18 @@ pub(crate) fn fit_rf(
         .into_iter()
         .map(|(f, w)| (feats[f as usize], w))
         .collect();
-    (
-        Scored {
-            scores: Some(forest.predict(&screened)),
-            complexity: forest.trees.len() as f64,
-            lasso_fit: None,
-        },
-        importance,
-    )
+    let scored = Scored {
+        scores: Some(forest.predict(&screened)),
+        complexity: forest.trees.len() as f64,
+        lasso_fit: None,
+    };
+    let mut trees = forest.trees;
+    for node in trees.iter_mut().flat_map(|t| t.nodes.iter_mut()) {
+        if let Some(s) = node.split.as_mut() {
+            s.feature = feats[s.feature as usize];
+        }
+    }
+    (scored, importance, trees)
 }
 
 /// Scores from a boosted model, or None when early stopping kept no tree:
@@ -1240,7 +1272,7 @@ pub fn evaluate(
 
     let mic_result = mic.and_then(|m| evaluate_mic(x, y, min_support, &m, cfg));
     let tuning = final_tuning(groups, duplicates);
-    let finals = final_models(dataset, x, y, tuning.as_deref(), min_support, cfg)?;
+    let (finals, kept) = final_models(dataset, x, y, tuning.as_deref(), min_support, cfg)?;
     if arm.is_some() {
         screen_arm::finish(
             dataset,
@@ -1258,6 +1290,7 @@ pub fn evaluate(
         fold_models,
         mic: mic_result,
         finals,
+        kept: Some(kept),
         lineage_threshold: None,
         seconds: started.elapsed().as_secs_f64(),
     })
@@ -2062,7 +2095,10 @@ fn observed_lasso(
 
 /// The `k` heaviest features of `imp`, heaviest first, and among equal
 /// weights the lower feature first.
-fn top_weighted(imp: std::collections::HashMap<u32, f64>, k: usize) -> Vec<WeightedFeature> {
+pub(crate) fn top_weighted(
+    imp: std::collections::HashMap<u32, f64>,
+    k: usize,
+) -> Vec<WeightedFeature> {
     let mut v: Vec<WeightedFeature> = imp
         .into_iter()
         .map(|(feature, weight)| WeightedFeature { feature, weight })
@@ -2086,14 +2122,18 @@ fn final_tuning<'a>(groups: &'a [u32], duplicates: &[Vec<usize>]) -> Option<Cow<
     tuning_groups("random", groups, duplicates)
 }
 
-fn final_models(
+/// The final models on every sample of `x`, with the forest and the boosted
+/// model they were fitted with kept whole: a report keeps their importances
+/// alone, and `grm learn --save-models` writes them (`crate::saved_models`).
+/// Keeping them fits nothing again and moves no draw.
+pub(crate) fn final_models(
     dataset: &str,
     x: &BitMatrix,
     y: &Bits,
     tuning: Option<&[u32]>,
     min_support: u32,
     cfg: &EvalConfig,
-) -> Result<FinalModels> {
+) -> Result<(FinalModels, KeptModels)> {
     let all = Bits::ones(x.cols);
     let inner = final_plan(x, y, tuning, min_support, cfg)?;
     let choice = scm::select(x, y, &all, cfg.scm_max_rules, &inner, cfg.inner_folds);
@@ -2132,7 +2172,7 @@ fn final_models(
     )?;
     let draws = draw_seed(cfg);
     screen_arm::label("final", None, "rf");
-    let (_, rf_importance) = fit_rf(x, y, &all, cfg, draws.wrapping_add(17));
+    let (_, rf_importance, forest) = fit_rf_kept(x, y, &all, cfg, draws.wrapping_add(17));
     screen_arm::label("final", None, "gbt");
     let (_, gbt_model) = fit_gbt(
         x,
@@ -2144,7 +2184,7 @@ fn final_models(
         cfg.seed.wrapping_add(13),
         draws.wrapping_add(13),
     )?;
-    Ok(FinalModels {
+    let finals = FinalModels {
         scm: FinalScm {
             kind: model.kind,
             p: model.p,
@@ -2159,7 +2199,14 @@ fn final_models(
         lasso_fit: lasso_scored.lasso_fit,
         rf_importance: top_weighted(rf_importance, TOP_WEIGHTED),
         gbt_importance: top_weighted(gbt_model.importance(), TOP_WEIGHTED),
-    })
+    };
+    Ok((
+        finals,
+        KeptModels {
+            forest,
+            gbt: gbt_model,
+        },
+    ))
 }
 
 /// The final models `final_models` fits on every sample of `x`, kept whole
@@ -3155,8 +3202,9 @@ mod tests {
             serde_json::to_value(&out.finals.lasso_fit).unwrap(),
             grouped
         );
-        let direct =
-            final_models("fixture__fixturemycin", &x, &y, tuning.as_deref(), 1, &cfg).unwrap();
+        let direct = final_models("fixture__fixturemycin", &x, &y, tuning.as_deref(), 1, &cfg)
+            .unwrap()
+            .0;
         assert_eq!(
             serde_json::to_value(&out.finals).unwrap(),
             serde_json::to_value(&direct).unwrap()
@@ -4155,7 +4203,7 @@ mod tests {
         let cfg = small_config();
         let screened = screen(&x, &y, &Bits::ones(n), cfg.screened_features);
         assert_eq!(screened[0], 3);
-        let finals = final_models("fixture__fixturemycin", &x, &y, None, 3, &cfg).unwrap();
+        let (finals, _) = final_models("fixture__fixturemycin", &x, &y, None, 3, &cfg).unwrap();
         assert_eq!(finals.rf_importance[0].feature, 3);
         assert!(
             finals
