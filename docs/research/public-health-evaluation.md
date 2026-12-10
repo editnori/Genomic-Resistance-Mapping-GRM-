@@ -130,7 +130,19 @@ The counting unit is a genome and antibiotic observation within a dataset. The 2
 | Susceptible | Earlier only (`past`) | 1,452 | 209 | 1,661 |
 | Susceptible | Mixed dates (`study-out`) | 1,503 | 158 | 1,661 |
 
-The resistant rows sum `tp`, `fn` and `test_resistant` in [fits.tsv](../../reference/time-split/fits.tsv), restricted to `learner=rf` and the two named arms. They also match [arms.tsv](../../reference/time-split/arms.tsv). The miss counts are 1,729 minus 1,121 and 1,729 minus 1,173; their difference is 608 minus 556, or 52.
+<a id="dataset-error-directions"></a>
+
+For this fixed random forest, pair the [published rows](https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/blob/428ab2d49d8e294b6f86f22b0bdf56dd29e2b199/reference/time-split/fits.tsv) by dataset and subtract `past` from `study-out`. Rows classify the change in resistant misses (`fn`); columns classify the change in susceptible false resistance calls (`fp`). Each cell counts species-and-drug datasets tested on the same later observations.
+
+| Resistant misses | False calls fell | False calls tied | False calls rose |
+| --- | ---: | ---: | ---: |
+| Fell | 3 | 4 | 4 |
+| Tied | 3 | 2 | 0 |
+| Rose | 6 | 1 | 1 |
+
+Both error counts fell in 3 of 24 datasets, moved in opposite directions in 10 of 24, and rose together in 1 of 24. At least one count was unchanged in the remaining 10 datasets. These directions describe dataset totals across the two observed classes. They do not identify switches on the same individual test or measure a GRM release gain.
+
+For the resistant class, the pooled table sums `tp`, `fn` and `test_resistant` in [fits.tsv](../../reference/time-split/fits.tsv), restricted to `learner=rf` and the two named arms. These totals also match [arms.tsv](../../reference/time-split/arms.tsv). The miss counts are 1,729 minus 1,121 and 1,729 minus 1,173; their difference is 608 minus 556, or 52.
 
 Let A count observations missed only by earlier-only training, and B those missed only by mixed-date training. The pooled totals establish A minus B = 52. They do not determine A, B, or the number both arms missed.
 
