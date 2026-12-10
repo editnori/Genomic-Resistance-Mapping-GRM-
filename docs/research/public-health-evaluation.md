@@ -42,6 +42,26 @@ For random forest on *E. coli* ampicillin/sulbactam, draw 0, the public table gi
 
 In general, for A false calls under study testing, B under matched testing, and the same N susceptible observations, the shared-error count lies from `max(0, A + B - N)` to `min(A, B)`. Subtract that shared count from A and B to obtain newly false and corrected calls. This bound uses only the published margins.
 
+<a id="promis-paired-outcomes"></a>
+
+<details open>
+<summary>PROMIS paired clinical outcomes</summary>
+
+The [2018 PROMIS report](https://repository.icr.ac.uk/server/api/core/bitstreams/16c3a885-d869-4b2c-a066-dc4632f94907/content#page=55) compared multiparametric MRI with standard ultrasound-guided biopsy using template-mapping biopsy as the reference. The analysis included 576 of 740 enrolled men who completed all three tests. MRI scores of 3 to 5 were positive. Reference-positive meant a Gleason score of at least 4+3 or a cancer-core length of at least 6 mm; reference-negative included men with no cancer or with cancer meeting neither criterion.
+
+Each cell counts men. The middle columns count errors MRI corrected or introduced relative to standard biopsy; correctness means agreement with the reference.
+
+| Reference | Both correct | MRI corrected | MRI introduced | Both wrong | Men |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Positive | 105 | 108 | 6 | 11 | 230 |
+| Negative | 138 | 3 | 195 | 10 | 346 |
+
+These cells derive from [Table 9](https://repository.icr.ac.uk/server/api/core/bitstreams/16c3a885-d869-4b2c-a066-dc4632f94907/content#page=58), [Table 11](https://repository.icr.ac.uk/server/api/core/bitstreams/16c3a885-d869-4b2c-a066-dc4632f94907/content#page=60) and [Figure 44's observed biopsy counts without MRI guidance](https://repository.icr.ac.uk/server/api/core/bitstreams/16c3a885-d869-4b2c-a066-dc4632f94907/content#page=166), and reproduce [Table 46](https://repository.icr.ac.uk/server/api/core/bitstreams/16c3a885-d869-4b2c-a066-dc4632f94907/content#page=162).
+
+Standard biopsy versus MRI gives 119 versus 17 misses and 13 versus 205 false positives. The 102 fewer misses include 108 corrections and 6 new misses; the 192 more false positives include 195 new errors and 3 corrections. Marginal totals alone do not supply these directional counts. This outside example illustrates [Q01's reporting need](#surv-q01-study-errors); GRM's paired counts remain unresolved.
+
+</details>
+
 ### SURV-Q02: Repeat labs
 
 Did observed *E. coli* resistance to cefepime change within the same performing labs? This uses SURV-T04 and SURV-T05.
