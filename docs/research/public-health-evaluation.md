@@ -74,6 +74,24 @@ Testing, patient mix and each lab's share of observations can still change withi
 
 </details>
 
+<a id="repeat-cultures"></a>
+
+<details open>
+<summary>Repeat urine cultures in children</summary>
+
+[Baris Cetinkaya et al.](https://www.mdpi.com/2079-6382/15/12/1233) compared all positive urine cultures with each child's first positive culture across January 2023 to December 2025 at a hospital in Bandirma, Turkey. The cohort had 443 cultures from 305 children in inpatient and outpatient care. The first culture could grow another organism: only 193 first cultures grew *E. coli*, compared with 285 among all cultures. A later *E. coli* culture was excluded from the first-culture analysis if that child's first culture grew another organism.
+
+Each fraction below counts resistant *E. coli* results among isolates with a recorded result for that drug. The study grouped results marked susceptible at increased exposure with susceptible results and excluded missing results for these two drugs. Changes are all-culture minus first-culture percentages, calculated before rounding, in pp.
+
+| Drug | First cultures | All cultures | Change |
+| --- | ---: | ---: | ---: |
+| Ceftriaxone | 55/148 | 85/215 | +2.4 |
+| Nitrofurantoin | 9/180 | 12/263 | -0.4 |
+
+[Supplementary Tables S1 and S2](https://www.mdpi.com/article/10.3390/antibiotics15121233/s1) supply the first-culture counts; main Tables 4 and 5 reproduce the all-culture counts by year and care setting. These overlapping counts do not identify new infections or how many children acquired resistance. GRM's [public genome-by-drug counts](cefepime-surveillance.md) cannot identify each patient's first culture.
+
+</details>
+
 <details open>
 <summary>Istanbul example outside GRM</summary>
 
