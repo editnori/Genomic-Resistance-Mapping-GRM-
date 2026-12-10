@@ -63,6 +63,25 @@ Each error rate uses its own reference-class denominator. The 60 reference-inter
 
 </details>
 
+<a id="interpretation-editions"></a>
+
+<details open>
+<summary>The same results under revised interpretation rules</summary>
+
+[Hamada et al. (2015)](https://pmc.ncbi.nlm.nih.gov/articles/PMC4400738/) compared the same 1,327 nonurine *E. coli* isolates under pre-2014 CLSI cefepime rules and the January 2014 revision. They came from 49 US hospitals between June 2013 and July 2014. [Figure 2](https://pmc.ncbi.nlm.nih.gov/articles/PMC4400738/#F2) reports rounded shares per 100 isolates:
+
+| Classification | Before revision | After revision |
+| --- | ---: | ---: |
+| Susceptible | 88 | 87 |
+| Susceptible-dose-dependent | Category not yet defined | 1 |
+| Resistant | 12 | 12 |
+
+The figure shows no separate old intermediate share. Exact counts moving between categories need integer cells for each old/new classification pair. This outside study measures a change in interpretation rules, not a time trend or GRM model accuracy.
+
+The generic Enterobacteriaceae row has no separate denominator and differs from the abstract's figures. The caption names the full 2,596-isolate collection without establishing that row's denominator. We therefore use only the species-specific result above. [Figure and caption](https://pmc.ncbi.nlm.nih.gov/articles/PMC4400738/#F2) [Abstract](https://pubmed.ncbi.nlm.nih.gov/25694527/)
+
+</details>
+
 <details open>
 <summary>Archive extraction and lab linkage</summary>
 
