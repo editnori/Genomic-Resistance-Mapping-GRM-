@@ -2,7 +2,7 @@
 
 GRM's public time-split record shows 608 missed resistant observations with earlier-only training and 556 with mixed-date training, on the same 1,729 resistant observations. That is a net difference of 52 misses. It does not identify how many observations changed in each direction. The worked example below rebuilds these counts from the [committed table](../../reference/time-split/fits.tsv).
 
-This catalog connects eight evaluation methods to four questions about prediction errors and surveillance coverage. It distinguishes published observations from proposed comparisons. It adds no experiment or claim of improved clinical performance. For completed work beyond these questions, use the [research and result index](../INDEX.md).
+This catalog connects nine evaluation methods to four questions about prediction errors and surveillance coverage. It distinguishes published observations from proposed comparisons. It adds no experiment or claim of improved clinical performance. For completed work beyond these questions, use the [research and result index](../INDEX.md).
 
 ## Methods
 
@@ -18,6 +18,7 @@ The method IDs identify entries in this catalog. A method's use in a publication
 | SURV-T06 | Paired call discordance | Count errors by both arms, only the first, only the second, or neither on the same observations. These cells distinguish changes that separate totals cannot. [McNemar's original paper](https://doi.org/10.1007/BF02295996) concerns correlated proportions. |
 | SURV-T07 | Same-lineage candidate comparison | Compare a candidate and the current release on identical test lineages and observations, counting new resistant-case misses separately from recoveries. [Hu et al.](https://pmc.ncbi.nlm.nih.gov/articles/PMC11070729/) demonstrate the use of distinct evaluation partitions. |
 | SURV-T08 | [Adjustment for selective verification](#surv-t08-selective-verification) | Weight verified outcomes by the inverse chance of receiving a reference result within each group. For [Q02](#surv-q02-repeat-labs), this requires evidence about eligibility, selection and completion. The Zimbabwe example shows why grouping by one screening result can be insufficient. |
+| SURV-T09 | [Positive predictive value across clinics](#surv-t09-confirmation-across-clinics) | Apply one clinic's sensitivity and specificity to a second clinic's disease prevalence, then check the calculated confirmation rate against outcomes measured there. For [Q04](#surv-q04-candidate-comparison), this needs independent clinical outcomes. |
 
 The CDC source describes age standardization, not a validation of the proposed lab comparison. Patient mix and testing can still change within a lab. Hu et al.'s results belong to their study. Descriptive paired counts alone do not justify a significance test when observations share studies or genomes.
 
@@ -307,6 +308,26 @@ For *E. coli* cefazolin, SCM and CART miss 107 and 85 of the same 313 resistant 
 An independent clinical evaluation would identify the fixed release and evaluator, clinical sites and dates, separation of patients and samples from development, and laboratory reference methods. Each species and drug needs resistant totals and misses, plus susceptible totals and false resistance calls. Existing samples could support a retrospective evaluation. Prospective evidence also needs enrollment recorded as it happens and predictions recorded before clinical reference results become known.
 
 The [newly deposited studies](../outside-study-results.md#revision-14) used revision 12 reports. Their later comparison documents equivalence of the scored models with revision 14, without a new clinical evaluation. These archive and development results retain their original cohorts.
+
+<a id="surv-t09-confirmation-across-clinics"></a>
+
+<details open>
+<summary>Confirmation at a second clinic</summary>
+
+[Abeku et al. (2008)](https://link.springer.com/article/10.1186/1475-2875-7-202) compared Paracheck Pf rapid tests with blinded expert microscopy among clinically diagnosed malaria patients at two health centres, December 2005 through March 2006. Both clinics used the manufacturer's interpretation rule. The reference outcome was microscopically detected *P. falciparum* infection. The detailed Results give these cells:
+
+| Clinic | Both positive | Rapid only | Microscopy only | Both negative |
+| --- | ---: | ---: | ---: | ---: |
+| Kilibwoni, Kenya | 9 | 1 | 1 | 989 |
+| Kebisoni, Uganda | 554 | 220 | 55 | 408 |
+
+Kilibwoni's sensitivity was 9/10 and specificity 989/990. Applying those fractions to Kebisoni's 609 microscopy-positive and 628 microscopy-negative patients gives `(609 × 9/10) / [(609 × 9/10) + (628 × 1/990)] = 99.9%`. This retrospective calculation assumes both fractions apply at the second clinic. Microscopy actually confirmed 554 of 774 positive rapid tests there (71.6%), so the estimate exceeds the observed share by 28.3 pp. The source sensitivity rests on only ten reference-positive patients.
+
+The detailed cells total 2,237 patients; the abstract says 2,241. The later Results error counts identify 609 as microscopy-positive, despite the opening sentence's rapid-test label. The cells reproduce the rates in [Figure 3](https://link.springer.com/article/10.1186/1475-2875-7-202/figures/3).
+
+This checks performance in another clinical population, unlike [fixing the mix of existing datasets](#fixed-dataset-mix) or [weighting selective verification](#surv-t08-selective-verification). For GRM, the calculation needs the resistant share in an independent clinic, a fixed model and cutoff, comparable lab labels, and sensitivity and specificity that apply there. Checking it needs the clinic's positive-call total and confirmed count, verified completely or through a documented representative sample. This descriptive example establishes neither a cause for the mismatch nor a GRM accuracy gain.
+
+</details>
 
 <a id="clinical-evaluation-search"></a>
 
