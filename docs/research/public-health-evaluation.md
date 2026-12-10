@@ -50,6 +50,30 @@ Evidence state: proposed comparison; no matched-lab result supplied here. The [G
 
 The [cefepime paper evidence](cefepime-surveillance.md) documents assays and interpretation rules for reporting projects. It does not establish a performing lab in both periods, so the matched-lab comparison remains proposed. Its [assay-to-error check](cefepime-surveillance.md#assay-error-linkage) also explains why the published tables cannot identify which archive records were model errors under a verified assay and rule.
 
+<a id="continuous-reporting-labs"></a>
+
+<details open>
+<summary>Continuous reporting in European surveillance</summary>
+
+Four comparisons from three overlapping European Antimicrobial Resistance Surveillance Network (EARS-Net) reports keep the same trend direction when restricted to labs that reported throughout. Each full series includes its continuous subset. The magnitude changes, and the *E. coli* decline is smaller in the continuous-lab series.
+
+The first two rows pool bloodstream infections. The two ECDC rows use country-population weights for resistance percentages among invasive isolates from blood or cerebrospinal fluid. Entries are later-minus-earlier changes in resistance percentage, in pp.
+
+| Resistance | Period | All labs | Continuous labs |
+| --- | --- | ---: | ---: |
+| [S. aureus, meticillin](https://pmc.ncbi.nlm.nih.gov/articles/PMC8603406/) | 2005 to 2018 | -10.3 | -13.1 |
+| [Acinetobacter spp., carbapenems](https://pmc.ncbi.nlm.nih.gov/articles/PMC9673235/) | 2018-2019 to 2020-2021 | +12.4 | +17.4 |
+| K. pneumoniae, carbapenems (ECDC) | 2017 to 2021 | +3.6 | +5.6 |
+| E. coli, third-generation cephalosporins (ECDC) | 2017 to 2021 | -1.8 | -1.2 |
+
+The paper rows use their main tables; the *Acinetobacter* percentages pool resistant and tested counts within each two-year period before division. ECDC supplies [Table 3b for all labs](https://www.ecdc.europa.eu/sites/default/files/documents/AER-EARS-Net-2021_2022-final.pdf#page=15) and [Table 3c for continuous labs](https://www.ecdc.europa.eu/sites/default/files/documents/AER-EARS-Net-2021_2022-final.pdf#page=17). Its *E. coli* drug group comprises cefotaxime, ceftriaxone and ceftazidime.
+
+In the *Acinetobacter* report, 255 labs form a fixed set: each reported at least one blood isolate with a carbapenem susceptibility result every year from 2017 through 2021. An average of 826 labs reported each year across the full series. This comparison covers 28 countries, excluding France and the United Kingdom.
+
+Testing, patient mix and each lab's share of observations can still change within a fixed lab set. These comparisons do not isolate the effect of lab participation alone. GRM's cefepime question still requires verified labs in both periods and fixed first-period lab weights; it remains proposed. These external surveillance trends supply no GRM model-performance result.
+
+</details>
+
 <details open>
 <summary>Istanbul example outside GRM</summary>
 
