@@ -34,6 +34,22 @@ The [archive schema][archive] includes the isolate, drug, laboratory result, met
 
 </details>
 
+<a id="paired-laboratory-errors"></a>
+
+<details open>
+<summary>Paired laboratory results outside GRM</summary>
+
+[Rhodes et al. (2014)][rhodes] compared Vitek 2 with an agar-dilution reference on the same 304 selected *E. coli* isolates classified as extended-spectrum beta-lactamase (ESBL) producers. They came from Northwestern Memorial Hospital, collected from January 2003 through July 2009. Under Table 1's historical CLSI categories, the reference classified 87 resistant, 157 susceptible and 60 intermediate.
+
+| Reference class | Vitek 2 call | Count | Rate |
+| --- | --- | ---: | ---: |
+| Resistant | Susceptible | 20 of 87 | 23.0% |
+| Susceptible | Resistant | 8 of 157 | 5.1% |
+
+Each error rate uses its own reference-class denominator. The 60 reference-intermediate isolates are outside these two denominators. This is a comparison of two laboratory methods in a selected historical hospital cohort, outside GRM's six-project archive. These rates cannot stand in for GRM model errors or present-day laboratory performance.
+
+</details>
+
 <details open>
 <summary>Archive extraction and lab linkage</summary>
 
@@ -97,6 +113,7 @@ Eligible sources were linked primary papers or supplements reporting cefepime te
 [metadata]: https://www.bv-brc.org/api/doc/genome
 [releaseReport]: https://genomicresistance.com/data/datasets/escherichia_coli__cefepime.json
 [rochester]: https://www.frontiersin.org/journals/microbiology/articles/10.3389/fmicb.2020.01747/full
+[rhodes]: https://pmc.ncbi.nlm.nih.gov/articles/PMC4068587/#T1
 [pakistan]: https://www.frontiersin.org/journals/microbiology/articles/10.3389/fmicb.2019.03052/full
 [stlouis]: https://pmc.ncbi.nlm.nih.gov/articles/PMC6712402/
 [portugal]: https://pmc.ncbi.nlm.nih.gov/articles/PMC9694878/
