@@ -38,7 +38,7 @@ Use these links to find what each result counts and what information is still mi
 | --- | --- | --- | --- |
 | [Missing test results](#istanbul-missing-results), [Q02](#surv-q02-repeat-labs) | Outside GRM, one *E. coli* urine isolate per child's hospitalization in Istanbul: 101 eligible isolates in 2019-2020 and 143 in 2024-2025. | Missing-outcome bounds cover the eligible cohorts. The confidence interval addresses sampling uncertainty among only the 12 earlier and 41 later tested isolates. | Results under the same interpretation rule for the 89 earlier and 102 later isolates without cefepime results. |
 | [Score calibration](#score-calibration), [Q03](#surv-q03-time-split-errors) and [Q01](#surv-q01-study-errors) | Genome-and-drug observations in a score band. | For earlier-only *K. pneumoniae* tigecycline, the group with a score at or below 0.0001 contains one resistant lab result; its total is bounded at 4 to 55 observations. | Across the full score range: band limits, test counts, resistant counts and sums of original scores, per dataset, arm and draw. |
-| [Confirmed resistant calls](#confirmed-resistant-calls), [Q03](#surv-q03-time-split-errors) | Genome-and-drug observations called resistant at or above 0.5, separately in each arm. Recall uses all 1,729 lab-resistant observations. | Resistant labels match 1,121 of 1,330 earlier-only calls and 1,173 of 1,331 mixed-date calls. Two earlier-only datasets have no resistant calls and no measured confirmation percentage. | For another population: resistant-call totals and matching lab-label counts there. For Q03's exact miss switches: paired calls on the same lab-resistant observations. |
+| [Confirmed resistant calls](#confirmed-resistant-calls), [susceptible calls](#confirmed-susceptible-calls), [Q03](#surv-q03-time-split-errors) | Genome-and-drug observations called resistant at or above 0.5, or susceptible below 0.5, separately in each arm. Recall uses all 1,729 lab-resistant observations. | Resistant labels match 1,121 of 1,330 earlier-only calls and 1,173 of 1,331 mixed-date calls. Two earlier-only datasets have no resistant calls and no measured confirmation percentage. | For another population: totals and lab-label counts in each call group. For Q03's exact miss switches: paired calls on the same lab-resistant observations. |
 
 ## Questions
 
@@ -604,6 +604,23 @@ In a separate [coronary-disease example](https://pmc.ncbi.nlm.nih.gov/articles/P
 | Chest-pain history | 554 of 620 |
 
 Of the 871 patients, 495 were positive on both tests. [Kosinski's paired score test](https://pmc.ncbi.nlm.nih.gov/articles/PMC3756153/#S10) accounts for shared patients when testing equal PPVs, giving p = 0.37. It did not establish a PPV difference in that clinical sample.
+
+<a id="confirmed-susceptible-calls"></a>
+
+A score below 0.5 calls susceptible. In the same 24 [random-forest datasets](../../reference/time-split/fits.tsv), labs confirmed susceptibility in 1,452 of 2,060 earlier-only calls and 1,503 of 2,059 mixed-date calls. These fractions are the negative predictive values (NPVs). The table reports their complements: resistant lab labels among susceptible calls. The sums match the [published arm totals](../../reference/time-split/arms.tsv).
+
+All 24 datasets have susceptible calls in both arms. The primary comparison keeps each dataset's share of the 2,060 earlier susceptible calls as its weight in both arms. The last two rows are sensitivity analyses restricted to the 22 datasets with earlier resistant calls. The final row uses the previously published [resistant-call weights](#fixed-dataset-mix). Weighted rows are averages of rates. Only the pooled rows report observed counts. Changes use unrounded rates, mixed dates minus earlier only.
+
+| Summary | Earlier only | Mixed dates | Change in pp |
+| --- | ---: | ---: | ---: |
+| All 24, pooled | 608 of 2,060 (29.51%) | 556 of 2,059 (27.00%) | -2.51 |
+| All 24, fixed susceptible-call weights | 29.51% | 26.77% | -2.74 |
+| 22 with earlier resistant calls, pooled | 476 of 1,830 (26.01%) | 506 of 1,915 (26.42%) | +0.41 |
+| Same 22, fixed resistant-call weights | 27.97% | 28.23% | +0.26 |
+
+The restriction already reverses the sign before weighting. It excludes *K. pneumoniae* tigecycline and *S. enterica* ciprofloxacin, which contributed 132 resistant labels among 230 earlier susceptible calls and 50 among 144 mixed-date calls. Those groups are part of the full 2,060 and 2,059 call totals.
+
+Both arms tested the same 1,729 lab-resistant and 1,661 lab-susceptible genome-and-drug observations. Their susceptible-call groups can contain different observations, even with fixed dataset weights. A genome tested against several drugs counts under each drug. These descriptive results do not identify individual call switches or establish clinical performance elsewhere.
 
 ## Sources
 
