@@ -38,6 +38,22 @@ Evidence state: proposed comparison; no matched-lab result supplied here. The [G
 
 The [cefepime paper evidence](cefepime-surveillance.md) documents assays and interpretation rules for reporting projects. It does not establish a performing lab in both periods, so the matched-lab comparison remains proposed.
 
+<details open>
+<summary>Istanbul example outside GRM</summary>
+
+A [separate hospital study](https://www.mdpi.com/2079-6382/15/10/1031) reports cefepime results from children under five hospitalized with a first urinary tract infection. Kartal Dr. Lütfi Kırdar City Hospital's laboratory in Istanbul used Kirby-Bauer disk diffusion and EUCAST clinical breakpoints version 9.0 in both periods, with I results grouped as susceptible (Methods 4.1 and 4.3).
+
+| Period | Resistant/tested | Tested/all E. coli |
+| --- | ---: | ---: |
+| January 2019 to December 2020 | 2/12 | 12/101 |
+| January 2024 to December 2025 | 16/41 | 41/143 |
+
+Tables 1 and 4 supply these counts; [supplementary Table S2](https://www.mdpi.com/article/10.3390/antibiotics15101031/s1) addresses testing coverage. Table 4 reports a later-minus-earlier difference of +22.4 pp, with a Newcombe 95% confidence interval from -8.8 to +41.7 pp, crossing zero. Testing was selective, and original zone diameters and individual quality-control results were unavailable. The comparison describes tested isolates; it does not establish a population resistance trend.
+
+This external example belongs to none of GRM's six reporting projects. GRM's 279/116 archive comparison remains unresolved, and the Istanbul results establish no GRM release gain.
+
+</details>
+
 ### SURV-Q03: Time-split errors
 
 Which later resistant observations did earlier-only training miss that mixed-date training caught, and which went the other way? This uses SURV-T03 and SURV-T06.
