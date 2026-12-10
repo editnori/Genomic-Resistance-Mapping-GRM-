@@ -79,6 +79,7 @@ Every document under `docs/`, grouped by purpose. For the headline Revision 14 n
 
 | Document | Summary |
 | --- | --- |
+| [research/public-health-evaluation.md](research/public-health-evaluation.md) | Seven evaluation methods and four questions, with public evidence states, primary sources, and a worked time-split example separating a net error difference from paired changes. |
 | [duplicate-isolation.md](duplicate-isolation.md) | Keeping k-mer-identical duplicate genomes together in outer, inner, and final tuning folds (revisions 10 to 12). |
 | [dedup-tool.md](dedup-tool.md) | Cross-database deduplication CLI (`grm dedup index` and `grm dedup screen`), streaming FASTA fingerprinting, species-specific Mash thresholds, INSDC alias resolution, portal metadata adapters, and funnel codes. |
 | [equal-scoring.md](equal-scoring.md) | Scoring null fits at training prevalence so every learner covers every isolate (revision 14). |

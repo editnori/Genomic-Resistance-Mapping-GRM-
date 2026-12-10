@@ -1,0 +1,100 @@
+# Public-health evaluation catalog
+
+GRM's public time-split record shows 608 missed resistant observations with earlier-only training and 556 with mixed-date training, on the same 1,729 resistant observations. That is a net difference of 52 misses. It does not identify how many observations changed in each direction. The worked example below rebuilds these counts from the [committed table](../../reference/time-split/fits.tsv).
+
+This catalog connects seven evaluation methods to four questions about prediction errors and surveillance coverage. It distinguishes published observations from proposed comparisons. It adds no experiment or claim of improved clinical performance. For completed work beyond these questions, use the [research and result index](../INDEX.md).
+
+## Methods
+
+The method IDs identify entries in this catalog. A method's use in a publication does not establish a result for GRM.
+
+| ID | Method | Measure and evidence |
+| --- | --- | --- |
+| SURV-T01 | Whole-study holdout | Compare calls when every genome from a test study is excluded from training. GRM's [study-split evaluation](../study-split.md) uses BioProjects as approximate studies; they do not establish performing-lab identity. |
+| SURV-T02 | Fold-size and class matching | Compare the study split with random folds that copy its sizes and resistant counts. This controls those two properties, while study and lineage can remain related. GRM reports this comparison in the [same study-split record](../../reference/study-split/README.md). |
+| SURV-T03 | First-public-date drift contrast | Compare earlier-only and mixed-date training on the same later observations. GRM's [time-split evaluation](../time-split.md) uses first appearance in BV-BRC, which is not the specimen collection date. |
+| SURV-T04 | Performing-lab coverage | Count susceptibility records linked to the performing lab, over all eligible records per period. [WHO GLASS](https://www.who.int/data/gho/data/themes/topics/global-antimicrobial-resistance-surveillance-system-glass/national-antimicrobial-resistance-amr-surveillance-systems-capacity) distinguishes surveillance sites from testing labs. A sequencing centre or BioProject alone cannot supply this link. |
+| SURV-T05 | Direct standardization across repeat labs | Compare observed resistance within the same verified labs, using their first-period shares of tested observations as fixed weights in both periods. This proposed lab comparison applies the [direct-standardization principle](https://www.cdc.gov/nchs/hus/sources-definitions/age-adjustment.htm). |
+| SURV-T06 | Paired call discordance | Count errors by both arms, only the first, only the second, or neither on the same observations. These cells distinguish changes that separate totals cannot. [McNemar's original paper](https://doi.org/10.1007/BF02295996) concerns correlated proportions. |
+| SURV-T07 | Same-lineage candidate comparison | Compare a candidate and the current release on identical test lineages and observations, counting new resistant-case misses separately from recoveries. [Hu et al.](https://pmc.ncbi.nlm.nih.gov/articles/PMC11070729/) demonstrate the use of distinct evaluation partitions. |
+
+The CDC source describes age standardization, not a validation of the proposed lab comparison. Patient mix and testing can still change within a lab. Hu et al.'s results belong to their study. Descriptive paired counts alone do not justify a significance test when observations share studies or genomes.
+
+## Questions
+
+An observed error is a call that disagrees with a recorded laboratory label on a stated observation set. A proposed comparison specifies what must be compared but supplies no result by itself. A demonstrated gain requires a measured improvement for a named comparison under its stated outcome and uncertainty rules. A favourable pooled count alone does not establish that gain.
+
+### SURV-Q01: Study errors
+
+Did the whole-study and matched random splits wrongly call the same susceptible *E. coli* observations resistant? This uses SURV-T01, SURV-T02 and SURV-T06.
+
+Evidence state: published arm totals; paired comparison not established by the cited public record. The [study-split table](../../reference/study-split/fits.tsv) records each arm's confusion counts. An answer needs four joint error counts on the same susceptible observations per dataset and draw. They must sum to the susceptible denominator and reproduce both published false-resistant totals. A shared study key is needed to count study coverage; a fold number alone cannot do so.
+
+### SURV-Q02: Repeat labs
+
+Did observed *E. coli* resistance to cefepime change within the same performing labs? This uses SURV-T04 and SURV-T05.
+
+Evidence state: proposed comparison; no matched-lab result supplied here. The [GLASS manual](https://www.who.int/publications/i/item/9789240076600) supplies surveillance guidance. An answer needs verified lab identities in both collection periods, compatible counting and interpretation rules, resistant and susceptible counts, and linkage coverage. Keep the same labs and fixed weights in both periods. The result would describe those labs; population representativeness needs separate evidence.
+
+### SURV-Q03: Time-split errors
+
+Which later resistant observations did earlier-only training miss that mixed-date training caught, and which went the other way? This uses SURV-T03 and SURV-T06.
+
+Evidence state: observed net error difference; directional pairing unresolved in the cited public table. The [time-split counts](../../reference/time-split/arms.tsv) support the example below. An answer needs four joint counts per dataset on that exact later test set, reproducing both arms' denominators and correct-call totals. A paired study-split result on susceptible observations answers a different question.
+
+### SURV-Q04: Candidate comparison
+
+Did a candidate improve on the current release on the same test lineages while keeping its correct resistant calls for each stated drug group? This uses SURV-T07 and SURV-T06.
+
+Evidence state: proposed paired assessment; no demonstrated gain claimed here. The public [stage 3 result](../stage3-result.md) is a negative comparison despite its positive pooled count. Its [source record](../../reference/stage3-decision/README.md) states the limits of public reproducibility. An answer needs a named candidate and reference, identical eligible cases and lineage assignments, the applicable outcome and uncertainty rules, and each drug group's paired counts and denominator. A claim that no previously correct call was lost requires zero new misses among the stated observations. Missing pairs cannot count as zero.
+
+For all four questions, a recorded laboratory label is the comparison target. Agreement with that label does not demonstrate a patient benefit. No new gain is established by this catalog.
+
+## Worked example
+
+The random forest's two arms are `past`, trained on earlier public records, and `study-out`, trained on a size- and class-matched mix of earlier and later records. Both exclude the test studies from training and score the same later test set. See the [time-split method](../time-split.md#method).
+
+The counting unit is a genome and antibiotic observation within a dataset. The 24 datasets cover four species. A genome tested for several antibiotics contributes once to each corresponding dataset. The denominator below is 1,729 observed resistant genome-and-antibiotic pairs. It is not a count of independent patients.
+
+| Training arm | Called resistant | Missed resistant | Resistant total |
+| --- | ---: | ---: | ---: |
+| Earlier only (`past`) | 1,121 | 608 | 1,729 |
+| Mixed dates (`study-out`) | 1,173 | 556 | 1,729 |
+
+These are sums of `tp`, `fn` and `test_resistant` in [fits.tsv](../../reference/time-split/fits.tsv), restricted to `learner=rf` and the two named arms. They also match [arms.tsv](../../reference/time-split/arms.tsv). The miss counts are 1,729 minus 1,121 and 1,729 minus 1,173; their difference is 608 minus 556, or 52.
+
+Let A count observations missed only by earlier-only training, and B those missed only by mixed-date training. The public totals establish A minus B = 52. They do not determine A, B, or the number both arms missed. Calling this "52 newly missed observations" would wrongly assume B is zero.
+
+This pooled difference is descriptive. The original analysis summarizes differences over datasets, with uncertainty across species. First-public date, study composition, place and laboratory methods can vary together, so this contrast does not isolate a biological cause or establish prospective performance. Those limits are part of the [published evaluation](../time-split.md#limits).
+
+<details>
+<summary>Rebuild the example from public files</summary>
+
+Run from the repository root with Python's standard library. The columns printed are arm, dataset count, observed resistant count, correct resistant count and missed resistant count. This reads only the committed aggregate table.
+
+```sh
+python3 - <<'PY'
+import csv
+from pathlib import Path
+
+with Path('reference/time-split/fits.tsv').open() as source:
+    rows = list(csv.DictReader(source, delimiter='\t'))
+for arm in ('past', 'study-out'):
+    selected = [r for r in rows if r['learner'] == 'rf' and r['arm'] == arm]
+    assert len(selected) == len({r['dataset'] for r in selected}) == 24
+    totals = [sum(int(r[key]) for r in selected)
+              for key in ('test_resistant', 'tp', 'fn')]
+    assert totals[0] == totals[1] + totals[2]
+    print(arm, len(selected), *totals)
+PY
+```
+
+The public record's existing verification command is `python3 -I scripts/time-split/record.py --check reference/time-split`. It compares the aggregate files and checksums without opening per-genome inputs.
+
+</details>
+
+## Sources
+
+[Hu et al., 2024, *Assessing computational predictions of antimicrobial resistance phenotypes from microbial genomes*](https://doi.org/10.1093/bib/bbae206) provides the published comparison of evaluation partitions. [McNemar, 1947](https://doi.org/10.1007/BF02295996) provides the paired-proportion context. [WHO's 2023 GLASS manual](https://www.who.int/publications/i/item/9789240076600) and its [surveillance-capacity definitions](https://www.who.int/data/gho/data/themes/topics/global-antimicrobial-resistance-surveillance-system-glass/national-antimicrobial-resistance-amr-surveillance-systems-capacity) provide the surveillance and performing-lab context. [CDC's direct-standardization definition](https://www.cdc.gov/nchs/hus/sources-definitions/age-adjustment.htm) supplies the fixed-weight principle.
+
+These sources support the named methods and their limits. They do not establish which susceptibility-testing methods the labs behind GRM's observations used. That requires an explicit account from each relevant study or laboratory. The catalog makes no claim that a laboratory used an assay because a manual describes it.
