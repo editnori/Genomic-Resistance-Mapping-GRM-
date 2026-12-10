@@ -233,6 +233,37 @@ Leaving out one dataset at a time tests how much these summaries depend on a sin
 
 Removing *S. enterica* ciprofloxacin is the only omission that reverses the pooled drop in missed resistance: earlier-only training missed 521 of the remaining 1,642 resistant observations, and mixed-date training missed 535. In the omitted dataset, misses fell from 87 to 21 among 87 resistant observations. Those 66 fewer misses outweighed the 14 additional misses elsewhere. Pooled false resistance still falls after every omission, and both equal-weight error rates fall after all 24 omissions. These calculations reuse observed test results and establish no performance on future isolates.
 
+<a id="five-method-omission"></a>
+
+<details open>
+<summary>Same omission across five methods</summary>
+
+This follow-up selected *S. enterica* ciprofloxacin from the completed random-forest analysis above, then kept that omission fixed for the other four published methods. It compares the same `past` and `study-out` arms using [per-dataset counts](../../reference/time-split/fits.tsv), without refitting. Each cell gives earlier-only errors, mixed-date errors and their difference, mixed minus earlier. Negative differences mean fewer errors.
+
+Misses are lab-resistant observations called susceptible. Each count is out of 1,729 resistant observations across all 24 datasets or 1,642 across the remaining 23.
+
+| Method | All 24 | Remaining 23 |
+| --- | ---: | ---: |
+| Random forest | 608 to 556 (-52) | 521 to 535 (+14) |
+| Set covering machine | 478 to 429 (-49) | 458 to 408 (-50) |
+| Decision tree | 491 to 408 (-83) | 405 to 387 (-18) |
+| Boosted trees | 505 to 470 (-35) | 485 to 449 (-36) |
+| Lasso | 444 to 427 (-17) | 423 to 416 (-7) |
+
+False calls are lab-susceptible observations called resistant. Each count is out of 1,661 susceptible observations across all 24 datasets or 1,617 across the remaining 23.
+
+| Method | All 24 | Remaining 23 |
+| --- | ---: | ---: |
+| Random forest | 209 to 158 (-51) | 209 to 158 (-51) |
+| Set covering machine | 260 to 284 (+24) | 258 to 283 (+25) |
+| Decision tree | 391 to 313 (-78) | 388 to 311 (-77) |
+| Boosted trees | 217 to 194 (-23) | 215 to 193 (-22) |
+| Lasso | 214 to 215 (+1) | 213 to 202 (-11) |
+
+Only the random forest reverses direction for missed resistance. Only lasso reverses for false resistance: the omitted dataset had 1 then 13 false calls among 44 susceptible observations, offsetting 11 fewer elsewhere. All-24 totals match the [published arm totals](../../reference/time-split/arms.tsv); subtracting the omitted row reproduces each remaining-23 total. Methods reuse test observations, and a genome can enter several drug datasets. This observed sensitivity does not measure future performance.
+
+</details>
+
 As a separate methods example, [Austin et al. (2016), section 3.2 and Table 2](https://repub.eur.nl/pub/94857/REPUB_94857_OA.pdf#page=5), studied one-year mortality prediction after heart-failure admission across 90 hospitals. They measured risk ranking with the c-statistic and combined hospital-specific performance using random-effects meta-analysis. Their overall estimates were similar across approaches, while performance varied between hospitals. This illustrates why variation across settings matters. Their clinical endpoint, ranking measure and random-effects method differ from GRM's error rates and equal-weight average; their estimates do not measure a GRM gain.
 
 For the resistant class, the pooled table sums `tp`, `fn` and `test_resistant` in [fits.tsv](../../reference/time-split/fits.tsv), restricted to `learner=rf` and the two named arms. These totals also match [arms.tsv](../../reference/time-split/arms.tsv). The miss counts are 1,729 minus 1,121 and 1,729 minus 1,173; their difference is 608 minus 556, or 52.
