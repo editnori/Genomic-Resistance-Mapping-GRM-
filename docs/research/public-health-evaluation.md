@@ -153,6 +153,26 @@ This external example belongs to none of GRM's six reporting projects. GRM's 279
 
 </details>
 
+<a id="kenya-reference-sampling"></a>
+
+<details open>
+<summary>Sampling for reference tests in Kenya</summary>
+
+Using samples collected in October 2013, [Shah et al.](https://d-nb.info/1278756582/34#page=3) drew a random sample separately in three areas of western Kenya from participants whose rapid malaria test was negative. Counts below are people; completed means an individual PCR reference result was available. The [sampling supplement](https://static-content.springer.com/esm/art%3A10.1186%2Fs12936-022-04323-2/MediaObjects/12936_2022_4323_MOESM1_ESM.docx) gives eligible totals, and the paper's Methods and [Table 1](https://d-nb.info/1278756582/34#page=5) give selection and result counts.
+
+| Area | Eligible | Selected | Completed | Positive |
+| --- | ---: | ---: | ---: | ---: |
+| Asembo | 3,207 | 1,925 | 1,735 | 189 |
+| Gem | 6,680 | 2,228 | 2,145 | 303 |
+| Karemo | 3,552 | 825 | 790 | 145 |
+| Total | 13,439 | 4,978 | 4,670 | 637 |
+
+Of the 4,978 selected participants, 308 had no reference result; their outcomes remain unknown. Weighting each area's positive/completed fraction by its share of the 13,439 eligible participants gives 14.4721%, reported as 14.5%. This estimate assumes participants with completed results represent other eligible participants within each area.
+
+An analogous estimate for Istanbul would need known selection probabilities, selected and completed counts, and comparable resistant outcomes for its missing-result groups. Kenya's estimate applies only to its rapid-test-negative cohort and does not narrow the [Istanbul bounds](#istanbul-missing-results).
+
+</details>
+
 <a id="bucharest"></a>
 
 <details open>
