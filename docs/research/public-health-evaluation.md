@@ -99,29 +99,42 @@ The counting unit is a genome and antibiotic observation within a dataset. The 2
 
 These are sums of `tp`, `fn` and `test_resistant` in [fits.tsv](../../reference/time-split/fits.tsv), restricted to `learner=rf` and the two named arms. They also match [arms.tsv](../../reference/time-split/arms.tsv). The miss counts are 1,729 minus 1,121 and 1,729 minus 1,173; their difference is 608 minus 556, or 52.
 
-Let A count observations missed only by earlier-only training, and B those missed only by mixed-date training. The public totals establish A minus B = 52. They do not determine A, B, or the number both arms missed. Calling this "52 newly missed observations" would wrongly assume B is zero.
+Let A count observations missed only by earlier-only training, and B those missed only by mixed-date training. The pooled totals establish A minus B = 52. They do not determine A, B, or the number both arms missed.
+
+Using [each dataset's counts](../../reference/time-split/fits.tsv) gives tight feasible bounds of 119 to 376 observations missed only by earlier-only training and 67 to 324 missed only by mixed-date training. Both directions occurred among the 1,729 observations. These bounds carry no confidence level. The shared-miss count can range from 232 to 489. Subtracting that same count from 608 and 556 gives paired endpoints (119, 67) and (376, 324), each separated by 52. Exact pairing remains unknown.
 
 This pooled difference is descriptive. The original analysis summarizes differences over datasets, with uncertainty across species. First-public date, study composition, place and laboratory methods can vary together, so this contrast does not isolate a biological cause or establish prospective performance. Those limits are part of the [published evaluation](../time-split.md#limits).
 
 <details>
 <summary>Rebuild the example from public files</summary>
 
-Run from the repository root with Python's standard library. The columns printed are arm, dataset count, observed resistant count, correct resistant count and missed resistant count. This reads only the committed aggregate table.
+Run from the repository root with Python's standard library. The first two lines print arm, dataset count, observed resistant count, correct resistant count and missed resistant count. The remaining lines print the summed feasible bounds. Within each dataset, shared misses range from `max(0, past_misses + mixed_misses - resistant_total)` to `min(past_misses, mixed_misses)`. Both directional counts use that same overlap. This reads only the committed aggregate table.
 
 ```sh
 python3 - <<'PY'
 import csv
-from pathlib import Path
-
-with Path('reference/time-split/fits.tsv').open() as source:
+with open('reference/time-split/fits.tsv') as source:
     rows = list(csv.DictReader(source, delimiter='\t'))
+by_arm = {}
 for arm in ('past', 'study-out'):
     selected = [r for r in rows if r['learner'] == 'rf' and r['arm'] == arm]
     assert len(selected) == len({r['dataset'] for r in selected}) == 24
-    totals = [sum(int(r[key]) for r in selected)
-              for key in ('test_resistant', 'tp', 'fn')]
-    assert totals[0] == totals[1] + totals[2]
+    by_arm[arm] = {r['dataset']: r for r in selected}
+    totals = [sum(int(r[k]) for r in selected) for k in ('test_resistant', 'tp', 'fn')]
     print(arm, len(selected), *totals)
+assert by_arm['past'].keys() == by_arm['study-out'].keys()
+bounds = []
+for dataset, past in by_arm['past'].items():
+    mixed = by_arm['study-out'][dataset]
+    n, p, m = int(past['test_resistant']), int(past['fn']), int(mixed['fn'])
+    assert n == int(mixed['test_resistant']) == p + int(past['tp']) == m + int(mixed['tp'])
+    low, high = max(0, p + m - n), min(p, m)
+    bounds.append((n, p, m, low, high))
+n, p, m, low, high = map(sum, zip(*bounds))
+assert n == 1729 and p - m == 52
+print('missed by both', low, high)  # 232 489
+print('earlier only', p - high, p - low)  # 119 376
+print('mixed only', m - high, m - low)  # 67 324
 PY
 ```
 
