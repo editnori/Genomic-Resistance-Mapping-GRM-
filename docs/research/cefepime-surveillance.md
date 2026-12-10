@@ -57,7 +57,11 @@ Of the 54 pairs, 23 belong to six species and model groups that contain both fla
 
 On the first draw, the random forest made 134 false calls under the shuffle and 318 under whole-study testing on the same 2,056 susceptible tests across five flagged *E. coli* drugs. That is a net difference of 184 errors. Both splits made zero errors on 1,095 susceptible amikacin tests, the sole comparison drug. Drug datasets can share genomes. [Public fit totals][fits]
 
-All five models missed 17 to 83 more of 1,729 resistant tests across 24 datasets with earlier-only training. Both arms excluded the test studies and matched class sizes. Removing three datasets tested in one study left 18 to 82 extra misses among 1,644 resistant tests. Dates mark first public deposit. [Time comparison][time] [Fit counts][timeFits] [Study counts][timeData]
+<a id="time-study-coverage"></a>
+
+All five models missed 17 to 83 more of 1,729 resistant tests across 24 datasets with earlier-only training. Both arms excluded the test studies and matched class sizes. The coverage sensitivity removes rows with `studies_with_a_tested_genome == 1` from [the dataset table][timeData]: *E. coli* ceftazidime, *E. coli* sulfamethoxazole/trimethoprim, and *S. enterica* streptomycin. Match the retained dataset IDs to [the fit table][timeFits] and sum `fn` by `learner` and `arm`, comparing earlier-only `past` with mixed-date `study-out`.
+
+This leaves 21 datasets and 1,644 resistant observations per model. The extra misses under `past` are CART 82, GBT 36, lasso 18, random forest 52, and SCM 50. The direction therefore persists without the three single-study datasets. This is a sensitivity of aggregate errors, not independent replication or exact paired changes. Dates mark first public deposit. [Time comparison][time]
 
 These results describe errors in the existing evaluations. They use published per-arm totals, which leave changes to individual calls unresolved. A verified gain requires a candidate to improve on the release on the same reserved tests under an agreed rule. GRM's literature review links Hu and colleagues' evaluation of splits across 78 species and drug datasets. The public-health catalog connects split choice and lab coverage to different decisions. [Literature review][review] [Hu et al.][hu] [Repeat-lab question in the evaluation catalog][catalog]
 

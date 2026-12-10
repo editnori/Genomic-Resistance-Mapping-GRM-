@@ -30,6 +30,10 @@ Did the whole-study and matched random splits wrongly call the same susceptible 
 
 Evidence state: published arm totals; paired comparison not established by the cited public record. The [study-split table](../../reference/study-split/fits.tsv) records each arm's confusion counts. An answer needs four joint error counts on the same susceptible observations per dataset and draw. They must sum to the susceptible denominator and reproduce both published false-resistant totals. A shared study key is needed to count study coverage; a fold number alone cannot do so.
 
+For random forest on *E. coli* ampicillin/sulbactam, draw 0, the public table gives 108 false resistance calls under `study-d0` and 15 under `matched-d0`. Both have 141 susceptible observations (`fp + tn`). Taking the matched split as the reference, let O count observations called resistant by both arms. The margins allow O from 0 to 15. Newly false calls are 108 minus O, hence 93 to 108; corrected calls are 15 minus O, hence 0 to 15. Every feasible pairing has 93 net additional errors. These ranges are coupled through O; the public totals do not select an exact pairing.
+
+In general, for A false calls under study testing, B under matched testing, and the same N susceptible observations, the shared-error count lies from `max(0, A + B - N)` to `min(A, B)`. Subtract that shared count from A and B to obtain newly false and corrected calls. This bound uses only the published margins.
+
 ### SURV-Q02: Repeat labs
 
 Did observed *E. coli* resistance to cefepime change within the same performing labs? This uses SURV-T04 and SURV-T05.
@@ -59,6 +63,8 @@ This external example belongs to none of GRM's six reporting projects. GRM's 279
 Which later resistant observations did earlier-only training miss that mixed-date training caught, and which went the other way? This uses SURV-T03 and SURV-T06.
 
 Evidence state: observed net error difference; directional pairing unresolved in the cited public table. The [time-split counts](../../reference/time-split/arms.tsv) support the example below. An answer needs four joint counts per dataset on that exact later test set, reproducing both arms' denominators and correct-call totals. A paired study-split result on susceptible observations answers a different question.
+
+The existing [test-study coverage sensitivity](cefepime-surveillance.md#time-study-coverage) excludes the three datasets whose later test set came from one study. Earlier-only training still has more misses for each of the five models. That section gives the exact selection, arms and per-model counts from the public tables. The aggregate result persists under this exclusion; the exact paired-change question remains unresolved.
 
 ### SURV-Q04: Candidate comparison
 
