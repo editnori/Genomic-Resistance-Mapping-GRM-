@@ -28,9 +28,22 @@ The published aggregate tables identify zero of these 395 archive records as a s
 
 For *E. coli* cefepime, the random forest's first whole-study comparison (`plan=study-d0`, `learner=rf`) missed 61 of 211 resistant tests and called 69 of 913 susceptible tests resistant. The two denominators sum to 1,124 tests covering 29 recorded projects, with 77 tests lacking a project. The [fit table][fits] groups errors by dataset, model and draw; the [study-coverage table][studyData] does not assign those errors to the 395 archive records.
 
-The separate [time comparison][timeData] tests 118 observations from three studies, selected by first public deposit. Its denominator cannot identify the 116 later archive records selected by collection year. The archive's collection periods, its insertion cutoff and the model comparison's deposit dates remain distinct.
+The model's first-public dates and the archive's collection years describe different events. The [date comparison below](#collection-and-entry-dates) leaves their overlap and elapsed collection-to-entry time unmeasured.
 
 The [archive schema][archive] includes the isolate, drug, laboratory result, method, standard and standard year. GRM publishes method and standard totals across raw archive records. Its optional source files retain sets of methods, standards and years per isolate and drug, under a [rule that excludes them from publication](https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/commit/efb56c2329ca711c48776b170a42ea5454d4c29d#diff-4acca81a6654ff7573d3ac1fa9704ddf785cb180aaee175d7a9b85e68d5415a8). None appears among the 575 entries in the [revision 14 file list][releaseFiles]. The missing comparison would need tested and misclassified counts for the same group, assay and rule edition under one model and draw, with linkage coverage stated. Project membership cannot supply that assignment.
+
+</details>
+
+<a id="collection-and-entry-dates"></a>
+
+<details open>
+<summary>Collection dates and reporting delay</summary>
+
+The *E. coli*/cefepime [time-split row][timeData] has 118 tests from three studies whose genome records first became public in BV-BRC after 24 March 2019. The [method][timeMethod] uses entry into that database. The six-project audit instead counts 279 archive records from collection years 2016 through 2019 and 116 from 2020 through 2023. The published totals do not establish the overlap between the 118 tests and 116 later records, or elapsed collection-to-entry time in either group.
+
+In a broader review of genome records, the [collection-text audit][dateAudit] reports that 84 of 1,145 year-month-like entries could still denote a range of years. That measures ambiguity in collection dates. It supplies no elapsed-time estimate. A delay estimate needs an aggregate built from matched collection and entry dates, with the matched count, eligible total and precision of each date.
+
+As a separate surveillance example, [Enki et al. (2013)][enki] studied reports from England and Wales. Organism-specific median delays from specimen collection to reporting were typically 7 to 28 days. Batching of reports added variability to counts by report week. These are findings about that reporting system; they supply no delay estimate for GRM.
 
 </details>
 
@@ -135,6 +148,9 @@ Eligible sources were linked primary papers or supplements reporting cefepime te
 [time]: https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/blob/1a482004fb092f6b678151853f8151885a6c8fc9/docs/time-split.md
 [timeFits]: https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/blob/1a482004fb092f6b678151853f8151885a6c8fc9/reference/time-split/fits.tsv
 [timeData]: https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/blob/1a482004fb092f6b678151853f8151885a6c8fc9/reference/time-split/datasets.tsv
+[timeMethod]: ../time-split.md#method
+[dateAudit]: https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/commit/53c4387c39118187791c64c1d5ad5596599e8f6e#diff-4acca81a6654ff7573d3ac1fa9704ddf785cb180aaee175d7a9b85e68d5415a8R148
+[enki]: https://wwwnc.cdc.gov/eid/article/19/1/12-0493_article
 [review]: https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/blob/1a482004fb092f6b678151853f8151885a6c8fc9/docs/research/genotype-to-phenotype.md#model-comparison
 [hu]: https://pmc.ncbi.nlm.nih.gov/articles/PMC11070729/
 [catalog]: public-health-evaluation.md#surv-q02-repeat-labs
