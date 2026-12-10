@@ -391,6 +391,19 @@ Earlier-only training made no resistant calls for *K. pneumoniae* tigecycline or
 
 Recall uses the lab-resistant observations as its denominator, including those the model missed. [Calibration](#score-calibration) asks whether score values agree with observed resistant shares across score groups. PPV summarizes the calls at or above the cutoff and does not check the scores across their full range.
 
+<a id="fixed-dataset-mix"></a>
+
+Of the 24 datasets, 22 have resistant calls in both arms. Both arms tested the same 3,160 genome-and-drug observations in those 22 datasets. The [public fits](../../reference/time-split/fits.tsv) give the pooled counts below. To standardize, keep each dataset's share of the 1,330 earlier-only resistant calls as its weight in both arms, then take the weighted mean of dataset PPVs. Only the pooled row reports counts; the standardized row reports weighted averages.
+
+| Summary | Earlier only | Mixed dates | Change in pp |
+| --- | ---: | ---: | ---: |
+| Pooled calls | 1,121 of 1,330 (84.29%) | 1,091 of 1,245 (87.63%) | +3.34 |
+| Standardized rates | 84.29% | 86.44% | +2.16 |
+
+Differences use unrounded rates. The increase persists with fixed dataset weights, with a smaller magnitude than pooling. The two other datasets had no earlier resistant calls and therefore no earlier weight. They contributed 82 matching resistant labels among 86 mixed-date calls; those counts are outside both 22-dataset rows.
+
+This is a retrospective sensitivity check. Fixing dataset weights does not fix which observations each arm calls resistant within a dataset. It does not identify individual call switches or establish clinical performance elsewhere.
+
 ## Sources
 
 [Hu et al., 2024, *Assessing computational predictions of antimicrobial resistance phenotypes from microbial genomes*](https://doi.org/10.1093/bib/bbae206) provides the published comparison of evaluation partitions. [McNemar, 1947](https://doi.org/10.1007/BF02295996) provides the paired-proportion context. [WHO's 2023 GLASS manual](https://www.who.int/publications/i/item/9789240076600) and its [surveillance-capacity definitions](https://www.who.int/data/gho/data/themes/topics/global-antimicrobial-resistance-surveillance-system-glass/national-antimicrobial-resistance-amr-surveillance-systems-capacity) provide the surveillance and performing-lab context. [CDC's direct-standardization definition](https://www.cdc.gov/nchs/hus/sources-definitions/age-adjustment.htm) supplies the fixed-weight principle.
