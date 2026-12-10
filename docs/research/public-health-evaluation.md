@@ -28,6 +28,16 @@ A GRM species-and-drug dataset can span several studies; its error rate does not
 
 [Vali et al., Tables 4 and 5](https://onlinelibrary.wiley.com/doi/full/10.1002/jrsm.1469), illustrate this cross-classification: only 9 of 90 paired diagnostic studies supplied enough data for it. GRM's public totals below support bounds on these cells, but leave the exact paired counts unknown. Those feasible bounds have no confidence level; confidence intervals address sampling uncertainty.
 
+### Reader map
+
+Use these links to find what each result counts and what information is still missing.
+
+| Finding | Counted unit | Public result | Missing input |
+| --- | --- | --- | --- |
+| [Missing test results](#istanbul-missing-results), [Q02](#surv-q02-repeat-labs) | Outside GRM, one *E. coli* urine isolate per child's hospitalization in Istanbul: 101 eligible isolates in 2019-2020 and 143 in 2024-2025. | Missing-outcome bounds cover the eligible cohorts. The confidence interval addresses sampling uncertainty among only the 12 earlier and 41 later tested isolates. | Results under the same interpretation rule for the 89 earlier and 102 later isolates without cefepime results. |
+| [Score calibration](#score-calibration), [Q03](#surv-q03-time-split-errors) and [Q01](#surv-q01-study-errors) | Genome-and-drug observations in a score band. | For earlier-only *K. pneumoniae* tigecycline, the group with a score at or below 0.0001 contains one resistant lab result; its total is bounded at 4 to 55 observations. | Across the full score range: band limits, test counts, resistant counts and sums of original scores, per dataset, arm and draw. |
+| [Confirmed resistant calls](#confirmed-resistant-calls), [Q03](#surv-q03-time-split-errors) | Genome-and-drug observations called resistant at or above 0.5, separately in each arm. Recall uses all 1,729 lab-resistant observations. | Resistant labels match 1,121 of 1,330 earlier-only calls and 1,173 of 1,331 mixed-date calls. Two earlier-only datasets have no resistant calls and no measured confirmation percentage. | For another population: resistant-call totals and matching lab-label counts there. For Q03's exact miss switches: paired calls on the same lab-resistant observations. |
+
 ## Questions
 
 An observed error is a call that disagrees with a recorded laboratory label on a stated observation set. A proposed comparison specifies what must be compared but supplies no result by itself. A demonstrated gain requires a measured improvement for a named comparison under its stated outcome and uncertainty rules. A favourable pooled count alone does not establish that gain.
@@ -127,6 +137,8 @@ A [separate hospital study](https://www.mdpi.com/2079-6382/15/10/1031) reports c
 | January 2024 to December 2025 | 16/41 | 41/143 |
 
 Tables 1 and 4 supply these counts; [supplementary Table S2](https://www.mdpi.com/article/10.3390/antibiotics15101031/s1) addresses testing coverage. Table 4 reports a later-minus-earlier difference of +22.4 pp, with a Newcombe 95% confidence interval from -8.8 to +41.7 pp, crossing zero. Testing was selective, and original zone diameters and individual quality-control results were unavailable. The comparison describes tested isolates; it does not establish a population resistance trend.
+
+<a id="istanbul-missing-results"></a>
 
 The study counted one index urine culture per hospitalization. Using [Table 1](https://www.mdpi.com/2079-6382/15/10/1031#antibiotics-15-01031-t001) and [Table 4](https://www.mdpi.com/2079-6382/15/10/1031#antibiotics-15-01031-t004), keeping the reported results fixed and allowing each missing cefepime result to be resistant or susceptible gives these limits across all eligible *E. coli* isolates:
 
