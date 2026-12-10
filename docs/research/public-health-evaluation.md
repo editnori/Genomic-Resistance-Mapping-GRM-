@@ -495,6 +495,21 @@ Differences use unrounded rates. The increase persists with fixed dataset weight
 
 This is a retrospective sensitivity check. Fixing dataset weights does not fix which observations each arm calls resistant within a dataset. It does not identify individual call switches or establish clinical performance elsewhere.
 
+<a id="paired-confirmation-uncertainty"></a>
+
+The +2.16 pp difference across the 22 common datasets remains descriptive. The [public class totals](../../reference/time-split/fits.tsv) determine how many observations both arms called resistant in 4 of 44 dataset/class groups; 40 remain unresolved. One shared-call count per unresolved group would complete those paired tables.
+
+An interval must also account for [shared genomes and studies](../time-split.md#method). For uncertainty across genomes, keep all drug results for each genome together. For uncertainty across independent studies, keep each study's genomes and drug results together. The public margins supply neither these grouped paired counts nor the covariances needed for an interval. Keep the earlier-call weights fixed for uncertainty about this particular mix. If the mix is also sampled, recalculate weights within each sample.
+
+In a separate [coronary-disease example](https://pmc.ncbi.nlm.nih.gov/articles/PMC3756153/#T1), all 871 patients received both tests and angiography. Angiography confirmed disease in the following positive results:
+
+| Test | Confirmed positives |
+| --- | ---: |
+| Exercise stress test | 502 of 570 |
+| Chest-pain history | 554 of 620 |
+
+Of the 871 patients, 495 were positive on both tests. [Kosinski's paired score test](https://pmc.ncbi.nlm.nih.gov/articles/PMC3756153/#S10) accounts for shared patients when testing equal PPVs, giving p = 0.37. It did not establish a PPV difference in that clinical sample.
+
 ## Sources
 
 [Hu et al., 2024, *Assessing computational predictions of antimicrobial resistance phenotypes from microbial genomes*](https://doi.org/10.1093/bib/bbae206) provides the published comparison of evaluation partitions. [McNemar, 1947](https://doi.org/10.1007/BF02295996) provides the paired-proportion context. [WHO's 2023 GLASS manual](https://www.who.int/publications/i/item/9789240076600) and its [surveillance-capacity definitions](https://www.who.int/data/gho/data/themes/topics/global-antimicrobial-resistance-surveillance-system-glass/national-antimicrobial-resistance-amr-surveillance-systems-capacity) provide the surveillance and performing-lab context. [CDC's direct-standardization definition](https://www.cdc.gov/nchs/hus/sources-definitions/age-adjustment.htm) supplies the fixed-weight principle.
