@@ -2,7 +2,7 @@
 
 GRM's public time-split record shows 608 missed resistant observations with earlier-only training and 556 with mixed-date training, on the same 1,729 resistant observations. That is a net difference of 52 misses. It does not identify how many observations changed in each direction. The worked example below rebuilds these counts from the [committed table](../../reference/time-split/fits.tsv).
 
-This catalog connects nine evaluation methods to four questions about prediction errors and surveillance coverage. It distinguishes published observations from proposed comparisons. It adds no experiment or claim of improved clinical performance. For completed work beyond these questions, use the [research and result index](../INDEX.md).
+This catalog connects ten evaluation methods to four questions about prediction errors and surveillance coverage. It distinguishes published observations from proposed comparisons. It adds no experiment or claim of improved clinical performance. For completed work beyond these questions, use the [research and result index](../INDEX.md).
 
 ## Methods
 
@@ -19,6 +19,7 @@ The method IDs identify entries in this catalog. A method's use in a publication
 | SURV-T07 | Same-lineage candidate comparison | Compare a candidate and the current release on identical test lineages and observations, counting new resistant-case misses separately from recoveries. [Hu et al.](https://pmc.ncbi.nlm.nih.gov/articles/PMC11070729/) demonstrate the use of distinct evaluation partitions. |
 | SURV-T08 | [Adjustment for selective verification](#surv-t08-selective-verification) | Weight verified outcomes by the inverse chance of receiving a reference result within each group. For [Q02](#surv-q02-repeat-labs), this requires evidence about eligibility, selection and completion. The Zimbabwe example shows why grouping by one screening result can be insufficient. |
 | SURV-T09 | [Positive predictive value across clinics](#surv-t09-confirmation-across-clinics) | Apply one clinic's sensitivity and specificity to a second clinic's disease prevalence, then check the calculated confirmation rate against outcomes measured there. For [Q04](#surv-q04-candidate-comparison), this needs independent clinical outcomes. |
+| SURV-T10 | [Fixed-rule net benefit](#surv-t10-fixed-rule-net-benefit) | Value correct action flags and charge for unnecessary actions on the same observations. Compare fixed rules with acting on all or none, using an explicit common cost. The [Q03](#surv-q03-time-split-errors) example prices hypothetical laboratory reviews without changing the classification cutoff. |
 
 The CDC source describes age standardization, not a validation of the proposed lab comparison. Patient mix and testing can still change within a lab. Hu et al.'s results belong to their study. Descriptive paired counts alone do not justify a significance test when observations share studies or genomes.
 
@@ -621,6 +622,39 @@ All 24 datasets have susceptible calls in both arms. The primary comparison keep
 The restriction already reverses the sign before weighting. It excludes *K. pneumoniae* tigecycline and *S. enterica* ciprofloxacin, which contributed 132 resistant labels among 230 earlier susceptible calls and 50 among 144 mixed-date calls. Those groups are part of the full 2,060 and 2,059 call totals.
 
 Both arms tested the same 1,729 lab-resistant and 1,661 lab-susceptible genome-and-drug observations. Their susceptible-call groups can contain different observations, even with fixed dataset weights. A genome tested against several drugs counts under each drug. These descriptive results do not identify individual call switches or establish clinical performance elsewhere.
+
+<a id="surv-t10-fixed-rule-net-benefit"></a>
+
+<details open>
+<summary>Fixed rules and the cost of acting</summary>
+
+[Vickers, Cronin and Gönen's Table 1](https://pmc.ncbi.nlm.nih.gov/articles/PMC3531575/#T1) reports cancer in 192 of 740 biopsied men. The [cohort](https://link.springer.com/article/10.1186/1741-7015-6-19) included 740 of 858 biopsied men; 118 lacked measurements or examination findings. The authors' illustrative willingness to biopsy at a one-in-five cancer risk assigns an unnecessary biopsy a cost of one quarter of a cancer detection. That preference values acting; the test cutoffs below classify results.
+
+Net benefit per 100 men is `100 × (cancers flagged - other flags/4) / 740`, in cancer-detection equivalents. PSA means prostate-specific antigen.
+
+| Fixed biopsy rule | Flagged with cancer | Flagged without cancer | Net benefit |
+| --- | ---: | ---: | ---: |
+| Free-to-total PSA ratio below 0.20 | 174 | 330 | 12.36 |
+| Human kallikrein 2 above 0.075 ng/mL | 97 | 118 | 9.12 |
+
+All 740 men underwent biopsy. These are valued hypothetical referrals. From the paired table, a normal approximation assuming independent men gives a difference of 3.24 units per 100, with an approximate 95% confidence interval of 0.47 to 6.02. This interval is calculated here from the published cells.
+
+For GRM, suppose each fixed random-forest resistant call prompts an additional laboratory review. Relative to no review, credit one unit for a flag with a resistant lab label and charge `w ≥ 0` units for a flag with a susceptible label. Assume common values across drugs and equal operating costs for the two rules. The [classification cutoff](../../reference/time-split/README.md#rules) remains 0.5; changing the hypothetical cost does not change any call.
+
+The two fixed rules apply to the same 3,390 observations: 1,729 with resistant and 1,661 with susceptible lab labels. The table gives net benefit per observation.
+
+| Review rule | Lab-resistant flags | Lab-susceptible flags | Net benefit |
+| --- | ---: | ---: | --- |
+| Earlier only | 1,121 | 209 | `(1121 - 209w) / 3390` |
+| Mixed dates | 1,173 | 158 | `(1173 - 158w) / 3390` |
+| Review all | 1,729 | 1,661 | `(1729 - 1661w) / 3390` |
+| Review none | 0 | 0 | `0` |
+
+The [public arm totals](../../reference/time-split/arms.tsv) give a mixed-minus-earlier difference of `(52 + 51w) / 3390`. It is positive for every common nonnegative `w`. Mixed dates exceed both defaults when `556/1503 < w < 1173/158`, approximately 0.370 to 7.424; equality ties the corresponding default.
+
+This is retrospective arithmetic on archive labels. No review decision or patient outcome was measured. A genome can count under several drugs; uncertainty across studies needs paired study-level contrasts. A real review cost needs evidence about its incremental benefit and harm in the intended clinic.
+
+</details>
 
 ## Sources
 
