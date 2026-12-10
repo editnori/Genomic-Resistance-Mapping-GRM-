@@ -19,6 +19,21 @@ The Portuguese pork study used EUCAST epidemiological cutoffs for 139 isolates a
 
 An epidemiological cutoff marks results outside the usual bacterial range. A clinical breakpoint addresses expected treatment response. Rochester's antibiogram matched both the BioSample and cefepime result for 9 earlier records, linking them to the testing lab. Portugal's wildlife roster linked 51 later records to isolates and supplied no cefepime results per entry. Lab coverage was 9 of 279 and 0 of 116. Per-test assay and edition coverage, and the change within the same labs under one clinical rule, remain unknown. [EUCAST definitions][eucast] [Rochester workbook][rochesterTable] [Portuguese Table S2][ptRoster] [WHO surveillance manual][who]
 
+<a id="assay-error-linkage"></a>
+
+<details open>
+<summary>Assays and model errors</summary>
+
+The published aggregate tables identify zero of these 395 archive records as a specific GRM error linked to a verified assay and interpretation rule. This is a result about what the tables identify. The actual number of model errors among the six projects is unknown. Papers document assays and rules for projects contributing 312 records, and Rochester's workbook links nine earlier records to lab results. Rochester's paper names Vitek 2 and CLSI M100 edition 29. Those links do not identify which records were GRM errors. [Project evidence above](#cefepime-methods) [Rochester methods][rochester]
+
+For *E. coli* cefepime, the random forest's first whole-study comparison (`plan=study-d0`, `learner=rf`) missed 61 of 211 resistant tests and called 69 of 913 susceptible tests resistant. The two denominators sum to 1,124 tests covering 29 recorded projects, with 77 tests lacking a project. The [fit table][fits] groups errors by dataset, model and draw; the [study-coverage table][studyData] does not assign those errors to the 395 archive records.
+
+The separate [time comparison][timeData] tests 118 observations from three studies, selected by first public deposit. Its denominator cannot identify the 116 later archive records selected by collection year. The archive's collection periods, its insertion cutoff and the model comparison's deposit dates remain distinct.
+
+The [archive schema][archive] includes the isolate, drug, laboratory result, method, standard and standard year. GRM publishes method and standard totals across raw archive records. Its optional source files retain sets of methods, standards and years per isolate and drug, under a [rule that excludes them from publication](https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/commit/efb56c2329ca711c48776b170a42ea5454d4c29d#diff-4acca81a6654ff7573d3ac1fa9704ddf785cb180aaee175d7a9b85e68d5415a8). None appears among the 575 entries in the [revision 14 file list][releaseFiles]. The missing comparison would need tested and misclassified counts for the same group, assay and rule edition under one model and draw, with linkage coverage stated. Project membership cannot supply that assignment.
+
+</details>
+
 <details open>
 <summary>Archive extraction and lab linkage</summary>
 
@@ -98,6 +113,8 @@ Eligible sources were linked primary papers or supplements reporting cefepime te
 [diagnostic]: ../refit-result.md
 [flags]: https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/blob/1a482004fb092f6b678151853f8151885a6c8fc9/reference/refit-result/page-d0-datasets.tsv
 [fits]: https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/blob/1a482004fb092f6b678151853f8151885a6c8fc9/reference/study-split/fits.tsv
+[studyData]: ../../reference/study-split/datasets.tsv
+[releaseFiles]: https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/releases/download/data-rev14-274-20261112/rev14-274-20261112.sha256
 [time]: https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/blob/1a482004fb092f6b678151853f8151885a6c8fc9/docs/time-split.md
 [timeFits]: https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/blob/1a482004fb092f6b678151853f8151885a6c8fc9/reference/time-split/fits.tsv
 [timeData]: https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/blob/1a482004fb092f6b678151853f8151885a6c8fc9/reference/time-split/datasets.tsv

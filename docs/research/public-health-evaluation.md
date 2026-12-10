@@ -40,7 +40,7 @@ Did observed *E. coli* resistance to cefepime change within the same performing 
 
 Evidence state: proposed comparison; no matched-lab result supplied here. The [GLASS manual](https://www.who.int/publications/i/item/9789240076600) supplies surveillance guidance. An answer needs verified lab identities in both collection periods, compatible counting and interpretation rules, resistant and susceptible counts, and linkage coverage. Keep the same labs and fixed weights in both periods. The result would describe those labs; population representativeness needs separate evidence.
 
-The [cefepime paper evidence](cefepime-surveillance.md) documents assays and interpretation rules for reporting projects. It does not establish a performing lab in both periods, so the matched-lab comparison remains proposed.
+The [cefepime paper evidence](cefepime-surveillance.md) documents assays and interpretation rules for reporting projects. It does not establish a performing lab in both periods, so the matched-lab comparison remains proposed. Its [assay-to-error check](cefepime-surveillance.md#assay-error-linkage) also explains why the published tables cannot identify which archive records were model errors under a verified assay and rule.
 
 <details open>
 <summary>Istanbul example outside GRM</summary>
@@ -55,6 +55,17 @@ A [separate hospital study](https://www.mdpi.com/2079-6382/15/10/1031) reports c
 Tables 1 and 4 supply these counts; [supplementary Table S2](https://www.mdpi.com/article/10.3390/antibiotics15101031/s1) addresses testing coverage. Table 4 reports a later-minus-earlier difference of +22.4 pp, with a Newcombe 95% confidence interval from -8.8 to +41.7 pp, crossing zero. Testing was selective, and original zone diameters and individual quality-control results were unavailable. The comparison describes tested isolates; it does not establish a population resistance trend.
 
 This external example belongs to none of GRM's six reporting projects. GRM's 279/116 archive comparison remains unresolved, and the Istanbul results establish no GRM release gain.
+
+</details>
+
+<details open>
+<summary>Granada near match and focused-search limits</summary>
+
+Granada is a near match with verified yearly rates and unverified yearly counts. The Microbiology Laboratory at Hospital Universitario Virgen de las Nieves used MicroScan in 2021 and 2022. It reported 12.74 resistant results per 100 cefepime tests in 2021 and 11.21 per 100 in 2022 for *E. coli*. The paper used each year's EUCAST rules. The applicable [version 11.0](https://www.eucast.org/fileadmin/eucast/pdf/Document_Archive/bacteria/breakpoint_tables/v_11.0_Breakpoint_Tables.pdf) and [version 12.0](https://www.eucast.org/fileadmin/eucast/pdf/Document_Archive/bacteria/breakpoint_tables/v_12.0_Breakpoint_Tables.pdf) share the same cefepime MIC resistance cutoff for Enterobacterales. [Study methods and Table 2](https://pmc.ncbi.nlm.nih.gov/articles/PMC13529408/)
+
+Table 2's 17,603 isolates cover all five years, 2021 through 2025. That total cannot supply either year's cefepime-tested denominator. The [official Table S1 download](https://pmc.ncbi.nlm.nih.gov/articles/instance/13529408/bin/APM-134-0-s001.docx) returned a download challenge on 10 December 2026; the resistant and tested counts remain unverified. The paper also records new referrals from two primary care areas in January 2023 and a switch to Vitek in 2025. Granada therefore stays a near match, separate from both Istanbul and GRM's six-project archive comparison.
+
+Two other focused-search reports lack two dated cefepime counts: [Mexico City's La Raza study](https://www.mdpi.com/2076-2607/14/9/1946) compares adult inpatients and outpatients within calendar 2023, while the [South Korean veterinary study](https://www.mdpi.com/2306-7381/13/1/70) pools 11 *E. coli* isolates from hospitalized dogs across 2022 through 2024. The latter's Table 2 gives 18.2% cefepime resistance, corresponding to 2 of 11 over the combined period. Neither supplies the requested comparison between periods. This focused check is not a systematic review.
 
 </details>
 
