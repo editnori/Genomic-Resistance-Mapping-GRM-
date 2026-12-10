@@ -285,6 +285,21 @@ Each observation is one genome and drug after repeat lab reports are combined. [
 
 The four lab categories add to the scored total in each row; neither roster has conflicting labels. Miss rates use resistant observations and false-resistance rates use susceptible observations as their denominators.
 
+<a id="archive-shared-errors"></a>
+
+Summing the [published errors](../../reference/other-database/datasets.tsv) on the shared four-dataset pilot and 24-dataset extension rosters gives the following descriptive counts. Each fraction is errors out of the corresponding lab class.
+
+| Cohort | Method | Missed resistance | False resistance |
+| --- | --- | ---: | ---: |
+| *E. coli* pilot | Rule-based model | 123 of 693 | 96 of 1,423 |
+| *E. coli* pilot | Decision tree | 105 of 693 | 154 of 1,423 |
+| *E. coli* pilot | Lasso regression | 118 of 693 | 87 of 1,423 |
+| Extension | Rule-based model | 287 of 4,779 | 336 of 16,348 |
+| Extension | Decision tree | 341 of 4,779 | 273 of 16,348 |
+| Extension | Lasso regression | 229 of 4,779 | 316 of 16,348 |
+
+In the pilot, the tree missed 18 fewer of the 693 resistant observations than the rule-based model, while falsely calling 58 more of the 1,423 susceptible observations resistant.
+
 For *E. coli* cefazolin, SCM and CART miss 107 and 85 of the same 313 resistant observations. They falsely call 44 and 103 of the same 608 susceptible observations resistant. CART therefore has 22 fewer misses and 59 more false calls. To count corrected and introduced errors for either class, one more count is needed: observations both methods got wrong. The [public record](../../reference/other-database/README.md#files) has no individual labels or predictions to reconstruct those switches. These are comparisons within the archived tests.
 
 An independent clinical evaluation would identify the fixed release and evaluator, clinical sites and dates, separation of patients and samples from development, and laboratory reference methods. Each species and drug needs resistant totals and misses, plus susceptible totals and false resistance calls. Existing samples could support a retrospective evaluation. Prospective evidence also needs enrollment recorded as it happens and predictions recorded before clinical reference results become known.
