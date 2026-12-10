@@ -272,6 +272,21 @@ The [10 December 2026 search](#clinical-evaluation-search) found no public prima
 
 GRM's [15 November archive test](../other-database-test.md) evaluated the set covering machine, decision tree and lasso on NCBI Pathogen Detection genomes. The [nine-species inventory](../../reference/other-database/species.tsv) totals 13,377 scored genomes, including at least 3,296 from projects that also supplied training genomes. Matching BioSample and assembly identifiers were excluded, with missing identifiers limiting the check. Project overlap alone cannot establish that the same patient was sampled twice.
 
+<a id="archive-method-coverage"></a>
+
+The [pilot plan](../../reference/other-database/plan/PLAN.md#3-candidate-funnel-in-order-each-step-counted) gives available models the same genomes for each drug; the [extension](../../reference/other-database/plan/ADDENDUM.md) retains that rule. In the [public dataset table](../../reference/other-database/datasets.tsv), select lasso rows with `estimable=yes` for the shared three-method roster. Each also has SCM and CART results. All three rows agree on class counts, with no missing model calls on resistant or susceptible observations.
+
+Each observation is one genome and drug after repeat lab reports are combined. [Eligibility](../other-database-test.md#rule) requires at least 25 resistant and 25 susceptible observations with calls, plus a published lineage figure. The shared extension roster covers seven of its eight species. The [label rule](../../reference/other-database/plan/PLAN.md#4-labels) groups intermediate, susceptible-dose-dependent and reduced-susceptibility results as I.
+
+| Part | Datasets | Scored | Resistant | Susceptible | I only | No lab call |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| *E. coli* pilot | 4 | 3,378 | 693 | 1,423 | 122 | 1,140 |
+| Extension | 24 | 21,715 | 4,779 | 16,348 | 401 | 187 |
+
+The four lab categories add to the scored total in each row; neither roster has conflicting labels. Miss rates use resistant observations and false-resistance rates use susceptible observations as their denominators.
+
+For *E. coli* cefazolin, SCM and CART miss 107 and 85 of the same 313 resistant observations. They falsely call 44 and 103 of the same 608 susceptible observations resistant. CART therefore has 22 fewer misses and 59 more false calls. To count corrected and introduced errors for either class, one more count is needed: observations both methods got wrong. The [public record](../../reference/other-database/README.md#files) has no individual labels or predictions to reconstruct those switches. These are comparisons within the archived tests.
+
 An independent clinical evaluation would identify the fixed release and evaluator, clinical sites and dates, separation of patients and samples from development, and laboratory reference methods. Each species and drug needs resistant totals and misses, plus susceptible totals and false resistance calls. Existing samples could support a retrospective evaluation. Prospective evidence also needs enrollment recorded as it happens and predictions recorded before clinical reference results become known.
 
 The [newly deposited studies](../outside-study-results.md#revision-14) used revision 12 reports. Their later comparison documents equivalence of the scored models with revision 14, without a new clinical evaluation. These archive and development results retain their original cohorts.
