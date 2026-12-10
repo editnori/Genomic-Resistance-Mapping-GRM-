@@ -348,6 +348,22 @@ The public record's existing verification command is `python3 -I scripts/time-sp
 
 </details>
 
+<a id="score-calibration"></a>
+
+For *K. pneumoniae* tested against tigecycline, the earlier-only random forest called all 99 later observations susceptible: 45 were resistant and 54 susceptible. Its [published row](https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/blob/1a482004fb092f6b678151853f8151885a6c8fc9/reference/time-split/fits.tsv#L184) records four scores exactly 0 or 1. All scores were below 0.5, so those four were zeros.
+
+The [score definitions](https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/blob/1a482004fb092f6b678151853f8151885a6c8fc9/reference/time-split/README.md#L163) identify exactly one resistant observation with a score at most 0.0001. The four zeros give a minimum band size of four; that one resistant observation plus all 54 susceptible observations gives a maximum of 55.
+
+| Original score | Resistant observations | Possible band total | Observed resistant share |
+| --- | ---: | ---: | ---: |
+| 0 to 0.0001 | 1 | 4 to 55 | 1/55 to 1/4, or 1.8% to 25% |
+
+These are arithmetic bounds for this selected group and carry no confidence level. One resistant event in this band does not establish systematic or future miscalibration.
+
+Probability calibration compares predicted scores with observed resistant shares. The [random forest](../../src/learn/tree.rs) averages class-weighted tree scores. The [loss calculation](../../scripts/time-split/record.py) uses that score as a probability after clipping it to [0.0001, 0.9999]. Every score in this low band becomes 0.0001 for log loss. Clipping does not change the original score or measure a lab frequency.
+
+A full-range calibration comparison still needs band limits, test counts, resistant counts and sums of original scores for each dataset, arm and draw. The [time-split](../../reference/time-split/README.md#files) and [study-split](../../reference/study-split/README.md#files) tables lack those totals across the full score range.
+
 ## Sources
 
 [Hu et al., 2024, *Assessing computational predictions of antimicrobial resistance phenotypes from microbial genomes*](https://doi.org/10.1093/bib/bbae206) provides the published comparison of evaluation partitions. [McNemar, 1947](https://doi.org/10.1007/BF02295996) provides the paired-proportion context. [WHO's 2023 GLASS manual](https://www.who.int/publications/i/item/9789240076600) and its [surveillance-capacity definitions](https://www.who.int/data/gho/data/themes/topics/global-antimicrobial-resistance-surveillance-system-glass/national-antimicrobial-resistance-amr-surveillance-systems-capacity) provide the surveillance and performing-lab context. [CDC's direct-standardization definition](https://www.cdc.gov/nchs/hus/sources-definitions/age-adjustment.htm) supplies the fixed-weight principle.
