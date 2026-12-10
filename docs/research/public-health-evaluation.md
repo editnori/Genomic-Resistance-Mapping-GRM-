@@ -183,7 +183,7 @@ An analogous estimate for Istanbul would need known selection probabilities, sel
 <a id="surv-t08-selective-verification"></a>
 
 <details open>
-<summary>Selective-verification adjustment in Zimbabwe</summary>
+<summary>Selective-verification adjustment in Zimbabwe and Canada</summary>
 
 [Gaffikin et al.](https://pubmed.ncbi.nlm.nih.gov/18827042/) reanalysed a Zimbabwe clinic study of women aged 25 to 55. The reference outcome was a high-grade cervical lesion or cancer, assessed by colposcopy with biopsy when indicated. Sensitivity counts positive screens among reference-positive women; specificity counts negative screens among reference-negative women.
 
@@ -196,6 +196,12 @@ An analogous estimate for Istanbul would need known selection probabilities, sel
 [Trial Table 1](https://we.riseup.net/assets/360062/visual%2Binspection%2Bof%2Bcervix%2Bwith%2Bacetic%2Bacid.pdf#page=44) supplies the observed counts. Phase I verified 1,049 of 1,762 positive visual screens and 535 of 6,969 negative screens. Weights of 1,762/1,049 and 6,969/535 reproduce the reported adjusted estimates. Phase II is a separate cohort: 2,130 of 2,203 enrolled women had both results; 17 more had a reference result without a visual result.
 
 The [phase I plan](https://we.riseup.net/assets/360062/visual%2Binspection%2Bof%2Bcervix%2Bwith%2Bacetic%2Bacid.pdf#page=42) called for referral of every positive and every tenth negative visual screen, plus recall after an abnormal Pap result. Actual numbers selected through each route are not given in the cited table or abstract. Among negative visual screens, 254 of 715 Pap-positive women were verified, versus 255 of 5,967 Pap-negative women. This undermines treating verified women as representative based on visual status alone. The weighting calculation changes the estimated accuracy of the same screening test.
+
+<a id="canada-verification-attendance"></a>
+
+The [Canadian trial by Mayrand et al.](https://www.isdmguatemala.org/wp-content/uploads/2019/08/Human-Papillomavirus-DNA-versus-Papanicolaou-Screening-Tests-for-Cervical-Cancer.pdf#page=5) included an arm assigned human papillomavirus (HPV) testing first. Of its 4,600 women with negative HPV and Pap screens, 664 were randomly invited for colposcopy and 339 attended. Reproducing the weighting uses 4,600/339 for this group, based on completed verification.
+
+The [adjusted HPV sensitivity was 94.6%](https://www.isdmguatemala.org/wp-content/uploads/2019/08/Human-Papillomavirus-DNA-versus-Papanicolaou-Screening-Tests-for-Cervical-Cancer.pdf#page=7) under the conservative definition of high-grade cervical precancer or cancer confirmed at treatment. The [method](https://www.isdmguatemala.org/wp-content/uploads/2019/08/Human-Papillomavirus-DNA-versus-Papanicolaou-Screening-Tests-for-Cervical-Cancer.pdf#page=3) assumes equal disease rates among attendees and nonattendees within each pair of screen results. Random invitation alone does not establish that assumption. This Canadian estimate does not narrow the [Istanbul bounds](#istanbul-missing-results).
 
 For [Q02](#surv-q02-repeat-labs), adjustment needs eligibility rules and counts of eligible, selected and verified observations within each group and period, selection and completion probabilities, and comparable outcome counts. Every group needs a nonzero chance of verification and a defensible assumption that verified observations represent others in that group. [Istanbul](#istanbul-missing-results) lacks these ingredients for a defensible adjustment; its bounds and evidence state remain unchanged.
 
