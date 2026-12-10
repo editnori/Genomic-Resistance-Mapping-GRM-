@@ -101,51 +101,57 @@ For all four questions, a recorded laboratory label is the comparison target. Ag
 
 The random forest's two arms are `past`, trained on earlier public records, and `study-out`, trained on a size- and class-matched mix of earlier and later records. Both exclude the test studies from training and score the same later test set. See the [time-split method](../time-split.md#method).
 
-The counting unit is a genome and antibiotic observation within a dataset. The 24 datasets cover four species. A genome tested for several antibiotics contributes once to each corresponding dataset. The denominator below is 1,729 observed resistant genome-and-antibiotic pairs. It is not a count of independent patients.
+The counting unit is a genome and antibiotic observation within a dataset. The 24 datasets cover four species. A genome tested for several antibiotics contributes once to each corresponding dataset. The two observed classes have separate denominators: 1,729 resistant and 1,661 susceptible genome-and-antibiotic pairs. Neither is a count of independent patients.
 
-| Training arm | Called resistant | Missed resistant | Resistant total |
-| --- | ---: | ---: | ---: |
-| Earlier only (`past`) | 1,121 | 608 | 1,729 |
-| Mixed dates (`study-out`) | 1,173 | 556 | 1,729 |
+| Observed class | Training arm | Correct calls | Errors | Class total |
+| --- | --- | ---: | ---: | ---: |
+| Resistant | Earlier only (`past`) | 1,121 | 608 | 1,729 |
+| Resistant | Mixed dates (`study-out`) | 1,173 | 556 | 1,729 |
+| Susceptible | Earlier only (`past`) | 1,452 | 209 | 1,661 |
+| Susceptible | Mixed dates (`study-out`) | 1,503 | 158 | 1,661 |
 
-These are sums of `tp`, `fn` and `test_resistant` in [fits.tsv](../../reference/time-split/fits.tsv), restricted to `learner=rf` and the two named arms. They also match [arms.tsv](../../reference/time-split/arms.tsv). The miss counts are 1,729 minus 1,121 and 1,729 minus 1,173; their difference is 608 minus 556, or 52.
+The resistant rows sum `tp`, `fn` and `test_resistant` in [fits.tsv](../../reference/time-split/fits.tsv), restricted to `learner=rf` and the two named arms. They also match [arms.tsv](../../reference/time-split/arms.tsv). The miss counts are 1,729 minus 1,121 and 1,729 minus 1,173; their difference is 608 minus 556, or 52.
 
 Let A count observations missed only by earlier-only training, and B those missed only by mixed-date training. The pooled totals establish A minus B = 52. They do not determine A, B, or the number both arms missed.
 
 Using [each dataset's counts](../../reference/time-split/fits.tsv) gives tight feasible bounds of 119 to 376 observations missed only by earlier-only training and 67 to 324 missed only by mixed-date training. Both directions occurred among the 1,729 observations. These bounds carry no confidence level. The shared-miss count can range from 232 to 489. Subtracting that same count from 608 and 556 gives paired endpoints (119, 67) and (376, 324), each separated by 52. Exact pairing remains unknown.
 
-This pooled difference is descriptive. The original analysis summarizes differences over datasets, with uncertainty across species. First-public date, study composition, place and laboratory methods can vary together, so this contrast does not isolate a biological cause or establish prospective performance. Those limits are part of the [published evaluation](../time-split.md#limits).
+Among the 1,661 susceptible observations, mixed-date training made 51 fewer false resistance calls: 158 versus 209. The [existing per-arm counts](../time-split.md#per-arm) give the correct susceptible calls; `tn + fp` in each of the 24 paired dataset rows verifies the common susceptible denominator.
+
+The per-dataset margins give tight feasible bounds of 79 to 205 false calls only under earlier-only training and 28 to 154 only under mixed-date training. Thus both corrected and new false calls occurred. Shared false calls range from 4 to 130. Subtracting the same shared count from 209 and 158 gives paired endpoints (79, 28) and (205, 154), each separated by 51. These bounds carry no confidence level and leave the exact paired counts unknown.
+
+These pooled differences are descriptive. The original analysis summarizes differences over datasets, with uncertainty across species. First-public date, study composition, place and laboratory methods can vary together, so this contrast does not isolate a biological cause or establish prospective performance. Those limits are part of the [published evaluation](../time-split.md#limits).
 
 <details>
 <summary>Rebuild the example from public files</summary>
 
-Run from the repository root with Python's standard library. The first two lines print arm, dataset count, observed resistant count, correct resistant count and missed resistant count. The remaining lines print the summed feasible bounds. Within each dataset, shared misses range from `max(0, past_misses + mixed_misses - resistant_total)` to `min(past_misses, mixed_misses)`. Both directional counts use that same overlap. This reads only the committed aggregate table.
+Run from the repository root with Python's standard library. For each observed class, the first two lines print class, arm, dataset count, class denominator, correct calls and errors. The next three lines print the summed feasible bounds. Within each dataset and class, shared errors range from `max(0, past_errors + mixed_errors - class_total)` to `min(past_errors, mixed_errors)`. Both directional counts use that same overlap. This reads only the committed aggregate table.
 
 ```sh
 python3 - <<'PY'
 import csv
 with open('reference/time-split/fits.tsv') as source:
     rows = list(csv.DictReader(source, delimiter='\t'))
-by_arm = {}
-for arm in ('past', 'study-out'):
-    selected = [r for r in rows if r['learner'] == 'rf' and r['arm'] == arm]
-    assert len(selected) == len({r['dataset'] for r in selected}) == 24
-    by_arm[arm] = {r['dataset']: r for r in selected}
-    totals = [sum(int(r[k]) for r in selected) for k in ('test_resistant', 'tp', 'fn')]
-    print(arm, len(selected), *totals)
+selected = [r for r in rows if r['learner'] == 'rf' and r['arm'] in ('past', 'study-out')]
+by_arm = {arm: {r['dataset']: r for r in selected if r['arm'] == arm}
+          for arm in ('past', 'study-out')}
+assert len(selected) == 48 and len(by_arm['past']) == len(by_arm['study-out']) == 24
 assert by_arm['past'].keys() == by_arm['study-out'].keys()
-bounds = []
-for dataset, past in by_arm['past'].items():
-    mixed = by_arm['study-out'][dataset]
-    n, p, m = int(past['test_resistant']), int(past['fn']), int(mixed['fn'])
-    assert n == int(mixed['test_resistant']) == p + int(past['tp']) == m + int(mixed['tp'])
-    low, high = max(0, p + m - n), min(p, m)
-    bounds.append((n, p, m, low, high))
-n, p, m, low, high = map(sum, zip(*bounds))
-assert n == 1729 and p - m == 52
-print('missed by both', low, high)  # 232 489
-print('earlier only', p - high, p - low)  # 119 376
-print('mixed only', m - high, m - low)  # 67 324
+for label, right, wrong in (('resistant', 'tp', 'fn'), ('susceptible', 'tn', 'fp')):
+    bounds = []
+    for dataset, past in by_arm['past'].items():
+        mixed = by_arm['study-out'][dataset]
+        p, m = int(past[wrong]), int(mixed[wrong])
+        n = int(past[right]) + p
+        assert n == int(mixed[right]) + m
+        low, high = max(0, p + m - n), min(p, m)
+        bounds.append((n, p, m, low, high))
+    n, p, m, low, high = map(sum, zip(*bounds))
+    print(label, 'past', len(bounds), n, n - p, p)
+    print(label, 'study-out', len(bounds), n, n - m, m)
+    print(label, 'both', low, high)
+    print(label, 'past only', p - high, p - low)
+    print(label, 'mixed only', m - high, m - low)
 PY
 ```
 
