@@ -20,7 +20,7 @@ Each count stands alone: the tests ran on separate sets of datasets, so their co
 | Questions with a committed answer | 45: 19 answers, 8 comparisons and 18 changes |
 | Outside tools and learners compared | 7: 3 published tools and 4 other learners |
 | Tools built | The pipeline (14 stages), the site and 6 standalone tools |
-| Checks | 1,307 named Rust tests and 43 Python suites on every change |
+| Checks | 1,317 named Rust tests and 43 Python suites on every change |
 
 ## Answers
 

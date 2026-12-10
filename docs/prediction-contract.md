@@ -1,6 +1,6 @@
 # Prediction contract (grm-predict-1 and grm-predict-2)
 
-What a published dataset report's final model means on a genome outside its cohort, and what `grm predict` does with it. It scores genomes with a model exactly as `grm learn` fitted it: nothing is refitted, retuned or recalibrated. A row made from the report alone names `"contract": "grm-predict-1"`. A row made with the report's saved models file (`grm predict --models`, Saved models below) names `"contract": "grm-predict-2"`: it adds the field `models_sha256`, and its forest, boosted and lasso scores depend on that second file, so its rows are not grm-predict-1 rows.
+What a published dataset report's final model means on a genome outside its cohort, and what `grm predict` does with it. It scores genomes with a model exactly as `grm learn` fitted it: nothing is refitted, retuned or recalibrated. A row made from the report alone names `"contract": "grm-predict-1"`. A row made with the report's saved models file (`grm predict --models`, Saved models below) names `"contract": "grm-predict-2"`: it adds the field `models_sha256`, and its forest, boosted and lasso scores depend on that second file, so its rows are not grm-predict-1 rows. With `--models`, every row of the run names `grm-predict-2`, SCM and CART rows included.
 
 ## The published model
 
@@ -47,7 +47,7 @@ Inside the cohort every k-mer of a row has the same presence vector, by construc
 
 ## Saved models
 
-A report holds the forest and the boosted trees as importances alone, and lists a k-mer for some features only. `grm learn --save-models <dir>`, off by default, also writes each dataset's final forest, final boosted model and whole final lasso to `<dir>/<dataset>.models.json` (`src/saved_models.rs`). `grm predict --models <file>` applies them.
+A report holds the forest and the boosted trees as importances alone, and lists a k-mer for some features only. `grm learn --save-models <dir>`, off by default, also writes each dataset's final forest, final boosted model and whole final lasso to `<dir>/<dataset>.models.json` (`src/saved_models.rs`), and prints that file's SHA-256 on standard error as `<dataset>: saved models sha256 <hex>`. `grm predict --models <file>` applies them.
 
 **Which models.** The file holds the models `final_models` fits for that report, from the same calls, seeds and draws: the forest that `fit_rf_kept` returns with its splits renumbered from screened rows to dataset rows (`src/learn/eval.rs:625`), and the boosted model and lasso as fitted. Keeping them fits nothing again, and the report is the same, byte for byte, but for its `seconds` timers. The flag needs `--force`, so no kept report skips its file. It is refused beside `--fold-file`, `--exp-mic`, `--exp-cohort`, `--exp-inputs`, `--exp-screen`, `--exp-floor` and `--exp-settings`, which write no report or fit no report's final models. A dataset left with too few labels loses its earlier file, as it loses its report.
 
@@ -58,14 +58,16 @@ A report holds the forest and the boosted trees as importances alone, and lists 
 | `seed`, `learner_seed` | the report's `eval_config.seed` and `eval_config.learner_seed` |
 | `forest` | the trees: per node `value`, `n`, `n_resistant`, `depth` and `split` (`feature`, `gain`, `absent`, `present`) |
 | `gbt` | `base`, `logistic` and the trees: per node `feature`, `absent`, `present`, `value`, `gain` |
-| `lasso` | `intercept`, every nonzero `coef`, `lambda`; null when its tuning path was empty |
+| `lasso` | `intercept`; `coef`, a list of [feature, weight] pairs, one for every nonzero weight; `lambda`; null when its tuning path was empty |
 | `features` | for every feature the three models use, ascending: `feature`, `kmer`, `n_kmers` |
+
+Node 0 is each tree's root. `absent` and `present` are the indexes of the children for a genome without and with the feature. A node with a split is read as a leaf only at depth 4,294,967,295. `logistic` is not read.
 
 The file names no genome and holds no row per genome and no presence pattern over the cohort. A tree node's `n` and `n_resistant` count the training genomes that reach it, as the report's CART nodes do.
 
 **A feature's k-mer.** A feature the report lists keeps the report's `kmer` and `n_kmers`. Any other gets the same rule (`annotate::feature_kmers_as_listed`, `src/annotate.rs:369`) run on the set of unlisted features: a k-mer of its row, read on a reference genome that carries the row. The references are chosen for the set annotated, so had the report listed that feature, its k-mer could have been another k-mer of the same row.
 
-**Held to the report.** Before anything is scored, `grm predict --models` refuses a file that does not name the report's dataset, evaluation revision, seeds, input fingerprint and k; whose forest or boosted model does not give back the report's `rf_importance` or `gbt_importance`, feature, weight bits and order; whose lasso is not the report's, intercept, lambda and every weight bit for bit; or whose feature list is not one entry for each feature the three models use, each k letters long, all A, C, G or T, and, for a listed feature, the report's `kmer` and `n_kmers`. The refusal names the learner and a count, never a feature. The report holds no leaf value and no boosted base, so a tree with its children swapped, or another base, gives back the same importances; `models_sha256` in each row names the file's bytes, which are then the model's identity with `report_sha256`.
+**Held to the report.** Before anything is scored, `grm predict --models` refuses a file that does not name the report's dataset, evaluation revision, seeds, input fingerprint and k; whose forest or boosted model does not give back the report's `rf_importance` or `gbt_importance`, feature, weight bits and order; whose lasso is not the report's, intercept, lambda and every weight bit for bit; or whose feature list is not one entry for each feature the three models use, each k letters long, all A, C, G or T, and, for a listed feature, the report's `kmer` and `n_kmers`; or whose forest or boosted trees are not trees, where each child comes after its parent and inside its tree, and each node but the root is reached once. The refusal names the learner and a count, never a feature; the matrix check, with `--matrix`, names the feature. The report holds no leaf value and no boosted base, so a tree with its children swapped, or another base, gives back the same importances. A changed leaf value, node depth, unlisted k-mer or split outside the top 50 also passes; only the `models_sha256` that `grm learn` printed tells the file apart. `models_sha256` in each row names the file's bytes, which are then the model's identity with `report_sha256`.
 
 **Scores.** The forest's score is the mean of its trees' leaf values (`Forest::predict`, `src/learn/tree.rs:489`). The boosted model's score is the logistic function of its base plus its trees' leaf values (`Gbt::predict_proba`, `src/learn/gbt.rs:213`); one with no tree is the null fit (`gbt_scores`, `src/learn/eval.rs:665`), and `grm predict` makes no call for it. With a file, the lasso is read from it, with the file's k-mers; held to the report's, it is the same lasso, complete whether or not the report lists its features. These are the functions `final_scores` (`src/learn/eval.rs:2224`) scores a matrix column with, on a one-genome matrix of the features' values by the rule above.
 
@@ -75,7 +77,7 @@ One JSON line per genome and learner:
 
 | Field | Meaning |
 |---|---|
-| `contract` | `grm-predict-1`, or `grm-predict-2` with `--models` |
+| `contract` | `grm-predict-1`; with `--models`, every row of the run names `grm-predict-2`, SCM and CART rows included |
 | `dataset` | the report's `id` |
 | `report_sha256` | SHA-256 of the report file's bytes: the model's identity |
 | `models_sha256` | in a `grm-predict-2` row alone: SHA-256 of the saved models file's bytes |

@@ -883,6 +883,7 @@ src/lib.rs predict::tests::a_learner_with_an_unresolved_feature_is_left_out_and_
 src/lib.rs predict::tests::a_matrix_that_does_not_rebuild_the_report_is_refused
 src/lib.rs predict::tests::a_report_of_another_schema_or_an_invalid_evaluation_is_refused
 src/lib.rs predict::tests::a_row_names_the_model_and_the_genome
+src/lib.rs predict::tests::rf_or_gbt_named_without_saved_models_is_refused
 src/lib.rs predict::tests::the_cohort_genomes_get_their_own_bits_from_fasta_and_kset_alike
 src/lib.rs predict::tests::the_published_kmer_is_found_on_either_strand_and_not_across_a_non_acgt_byte
 src/lib.rs probes::tests::a_mutated_region_decides_the_assay_before_a_region_without_a_call
@@ -938,10 +939,13 @@ src/lib.rs research::tests::refuses_mic_differences_the_zone_fix_does_not_explai
 src/lib.rs research::tests::refuses_mic_rows_that_disagree_on_essential_agreement
 src/lib.rs research::tests::refuses_summary_rows_the_report_or_the_dashboard_would_reject
 src/lib.rs research::tests::withholds_any_model_that_scores_zone_diameters
+src/lib.rs saved_models::tests::a_dataset_left_with_too_few_labels_loses_its_saved_file
+src/lib.rs saved_models::tests::a_lasso_the_report_lists_in_part_is_applied_from_the_file
 src/lib.rs saved_models::tests::a_saved_file_that_is_not_the_reports_own_is_refused
 src/lib.rs saved_models::tests::every_saved_kmer_is_its_rows_and_an_unlisted_one_is_annotates
 src/lib.rs saved_models::tests::null_saved_models_call_nothing_and_a_cutoff_score_calls_resistant
 src/lib.rs saved_models::tests::replay_a_learned_data_root [ignored]
+src/lib.rs saved_models::tests::the_forest_is_read_in_the_files_tree_order
 src/lib.rs saved_models::tests::the_saved_models_score_genomes_as_the_final_models_do
 src/lib.rs serve::tests::a_slow_download_does_not_block_other_clients
 src/lib.rs serve::tests::applies_cache_policy_by_asset_lifetime

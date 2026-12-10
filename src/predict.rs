@@ -407,7 +407,10 @@ impl Model {
     /// feature, weight and order; its lasso must be the report's, intercept,
     /// lambda and every weight; and every feature the three use must have a
     /// k-mer of k ACGT letters, the report's own where the report lists the
-    /// feature. A file that fails is refused with the learner and a count.
+    /// feature; and each forest and boosted tree must be a tree, every child
+    /// after its parent and inside the tree, and every node but the root
+    /// reached once. A file that fails is refused with the learner and a
+    /// count.
     /// Then the forest, the boosted model and the lasso are applied from
     /// the file, with its k-mers.
     pub fn attach_saved(&mut self, path: &Path) -> Result<()> {
@@ -605,6 +608,41 @@ impl Model {
                 self.space.k
             );
         }
+        // A tree walk follows `absent` and `present` with no bound, so a
+        // link that loops or leaves the tree would run without end or panic.
+        let forest_broken = saved
+            .forest
+            .iter()
+            .filter(|t| {
+                let links = t.nodes.iter().enumerate();
+                !links_hold(
+                    t.nodes.len(),
+                    links.filter_map(|(i, n)| n.split.as_ref().map(|s| (i, s.absent, s.present))),
+                )
+            })
+            .count();
+        ensure!(
+            forest_broken == 0,
+            "rf: {forest_broken} of its {} trees are not trees",
+            saved.forest.len()
+        );
+        let gbt_broken = saved
+            .gbt
+            .trees
+            .iter()
+            .filter(|t| {
+                let links = t.nodes.iter().enumerate();
+                !links_hold(
+                    t.nodes.len(),
+                    links.filter_map(|(i, n)| n.feature.map(|_| (i, n.absent, n.present))),
+                )
+            })
+            .count();
+        ensure!(
+            gbt_broken == 0,
+            "gbt: {gbt_broken} of its {} trees are not trees",
+            saved.gbt.trees.len()
+        );
         Ok(())
     }
 
@@ -835,6 +873,22 @@ fn differing(a: &[WeightedFeature], b: &[WeightedFeature]) -> usize {
         .filter(|(x, y)| x.feature == y.feature && x.weight.to_bits() == y.weight.to_bits())
         .count();
     a.len().max(b.len()) - same
+}
+
+/// Whether a tree's links make a tree: each child after its parent and
+/// inside the tree, and each node but the root reached exactly once.
+/// `links` gives each split node's index and its 2 children.
+fn links_hold(len: usize, links: impl Iterator<Item = (usize, u32, u32)>) -> bool {
+    let mut reached = vec![0u32; len];
+    for (i, absent, present) in links {
+        for c in [absent as usize, present as usize] {
+            if c <= i || c >= len {
+                return false;
+            }
+            reached[c] += 1;
+        }
+    }
+    len > 0 && reached.iter().skip(1).all(|&r| r == 1)
 }
 
 /// Split features of the nodes a prediction at `depth` can reach, in node
@@ -1206,6 +1260,29 @@ mod tests {
         let rows = fx.rows(&model, &fx.block);
         assert_eq!((rows[2].call, rows[2].score), (None, None));
         assert!(rows[2].features.is_empty());
+    }
+
+    /// A report holds the forest and the boosted model as importances
+    /// alone: without `--models`, neither is applied, and either one named
+    /// is refused.
+    #[test]
+    fn rf_or_gbt_named_without_saved_models_is_refused() {
+        let fx = fixture();
+        let model = fx.model();
+        assert_eq!(
+            model.learners(&[]).unwrap(),
+            [Learner::Scm, Learner::Cart, Learner::Lasso]
+        );
+        for learner in [Learner::Rf, Learner::Gbt] {
+            for named in [vec![learner], vec![Learner::Scm, learner]] {
+                let err = model.learners(&named).unwrap_err().to_string();
+                let want = format!(
+                    "fixture__drug: the published {} is not a complete model: the report holds its importances alone; give its saved models with --models",
+                    learner.name()
+                );
+                assert_eq!(err, want);
+            }
+        }
     }
 
     #[test]

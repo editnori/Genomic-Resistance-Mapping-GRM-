@@ -1024,7 +1024,16 @@ pub(crate) fn save_models(
         lasso,
         &kmers,
     )?;
-    saved.write(dir)
+    // The release keeps this line: a check against the report cannot see
+    // a leaf value, a boosted base or an unlisted k-mer, and this SHA-256,
+    // which every `grm predict --models` row carries, can.
+    let path = saved.write(dir)?;
+    let bytes = std::fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+    eprintln!(
+        "    {dataset}: saved models sha256 {}",
+        crate::research::sha256(&bytes)
+    );
+    Ok(path)
 }
 
 /// What `evaluate` reads for one dataset.

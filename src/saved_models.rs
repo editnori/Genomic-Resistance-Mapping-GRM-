@@ -277,40 +277,89 @@ mod tests {
     }
 
     fn species() -> Species {
-        let dir = tempfile::tempdir().unwrap();
-        let layout = Layout::new(dir.path());
         let mut rng = ChaCha8Rng::seed_from_u64(11);
         let core = random(&mut rng, 1500);
         let lineages: Vec<String> = (0..4).map(|_| mutate(&mut rng, &core, 0.02)).collect();
         let label = random(&mut rng, 120);
         let noise: Vec<String> = (0..60).map(|_| random(&mut rng, 40)).collect();
         let lineage_blocks: Vec<String> = (0..2).map(|_| random(&mut rng, 80)).collect();
+        let mut carriers = 0;
+        let genomes: Vec<(Vec<String>, bool)> = (0..40)
+            .map(|i| {
+                let resistant = i % 5 < 2;
+                let mut contigs = vec![lineages[i % 4].clone()];
+                if rng.random::<f64>() < if resistant { 0.95 } else { 0.05 } {
+                    carriers += 1;
+                    contigs.push(if carriers % 2 == 0 {
+                        reverse_complement(&label)
+                    } else {
+                        label.clone()
+                    });
+                }
+                contigs.extend(noise.iter().filter(|_| rng.random::<f64>() < 0.5).cloned());
+                contigs.push(lineage_blocks[i % 4 / 2].clone());
+                (contigs, resistant)
+            })
+            .collect();
+        written(core, label, noise, &genomes)
+    }
+
+    /// A made-up species of 160 genomes in 4 lineages whose label follows
+    /// 100 marker blocks of 40 bases at once: each genome carries each block
+    /// at random, half the time, and is resistant when it carries more than
+    /// 50. Learned with `wide`'s 50 screened features, its final lasso keeps
+    /// more than 30 weights, so the report lists it in part, and some of
+    /// them are on features that no forest or boosted tree uses.
+    fn wide_species() -> Species {
+        let mut rng = ChaCha8Rng::seed_from_u64(47);
+        let core = random(&mut rng, 1500);
+        let lineages: Vec<String> = (0..4).map(|_| mutate(&mut rng, &core, 0.02)).collect();
+        let markers: Vec<String> = (0..100).map(|_| random(&mut rng, 40)).collect();
+        let genomes: Vec<(Vec<String>, bool)> = (0..160)
+            .map(|i| {
+                let carried: Vec<String> = markers
+                    .iter()
+                    .filter(|_| rng.random::<f64>() < 0.5)
+                    .cloned()
+                    .collect();
+                let resistant = carried.len() > 50;
+                let mut contigs = vec![lineages[i % 4].clone()];
+                contigs.extend(carried);
+                (contigs, resistant)
+            })
+            .collect();
+        written(core, markers[0].clone(), markers, &genomes)
+    }
+
+    /// The settings `wide_species` is learned with.
+    fn wide() -> EvalConfig {
+        EvalConfig {
+            screened_features: 50,
+            ..EvalConfig::default()
+        }
+    }
+
+    /// `genomes`, each its contigs and whether it is resistant, written as
+    /// genomes `mk000`, `mk001`, ... of one made-up dataset, then counted,
+    /// structured and matrixed at k 15.
+    fn written(
+        core: String,
+        label: String,
+        noise: Vec<String>,
+        genomes: &[(Vec<String>, bool)],
+    ) -> Species {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path());
         for d in [layout.fasta_dir(), layout.features_dir(), layout.curated()] {
             std::fs::create_dir_all(d).unwrap();
         }
         std::fs::create_dir_all(layout.species_dir(SLUG)).unwrap();
         let (mut ids, mut records, mut phenotypes) = (vec![], String::new(), String::new());
-        let mut carriers = 0;
-        for i in 0..40 {
+        for (i, (contigs, resistant)) in genomes.iter().enumerate() {
             let id = format!("mk{i:03}");
-            let resistant = i % 5 < 2;
-            let mut contigs = vec![lineages[i % 4].clone()];
-            if rng.random::<f64>() < if resistant { 0.95 } else { 0.05 } {
-                carriers += 1;
-                contigs.push(if carriers % 2 == 0 {
-                    reverse_complement(&label)
-                } else {
-                    label.clone()
-                });
-            }
-            contigs.extend(noise.iter().filter(|_| rng.random::<f64>() < 0.5).cloned());
-            contigs.push(lineage_blocks[i % 4 / 2].clone());
-            write_fasta(
-                &crate::bvbrc::fasta_path(&layout.fasta_dir(), &id),
-                &contigs,
-            );
+            write_fasta(&crate::bvbrc::fasta_path(&layout.fasta_dir(), &id), contigs);
             std::fs::write(layout.features_dir().join(format!("{id}.json")), "[]").unwrap();
-            let call = if resistant { "R" } else { "S" };
+            let call = if *resistant { "R" } else { "S" };
             records += &format!(
                 "{}\n",
                 json!({"genome_id": id, "species": "Madeup species"})
@@ -326,12 +375,14 @@ mod tests {
             );
             ids.push(id);
         }
+        let n_resistant = genomes.iter().filter(|g| g.1).count();
         std::fs::write(layout.genomes(), records).unwrap();
         std::fs::write(layout.curated().join("phenotypes.jsonl"), phenotypes).unwrap();
         let spec = json!([{
             "id": ID, "species": "Madeup species", "species_slug": SLUG,
             "antibiotic": "madeupmycin", "drug_class": "made-up class",
-            "n_resistant": 16, "n_susceptible": 24, "n_intermediate": 0, "n_with_mic": 0,
+            "n_resistant": n_resistant, "n_susceptible": genomes.len() - n_resistant,
+            "n_intermediate": 0, "n_with_mic": 0,
             "n_labels_from_mic": 0, "breakpoint": null, "min_class": 10,
         }]);
         std::fs::write(layout.curated().join("datasets.json"), spec.to_string()).unwrap();
@@ -365,6 +416,11 @@ mod tests {
         /// `save`: the report with its timers removed, and the forest and
         /// boosted fits this thread ran.
         fn learn(&self, save: bool) -> (Value, [usize; 2]) {
+            self.learn_with(save, &EvalConfig::default())
+        }
+
+        /// `learn`, with the settings `cfg`.
+        fn learn_with(&self, save: bool, cfg: &EvalConfig) -> (Value, [usize; 2]) {
             let fits = || {
                 [
                     tree::FOREST_FITS.with(|n| n.get()),
@@ -372,8 +428,7 @@ mod tests {
                 ]
             };
             let before = fits();
-            let run =
-                || analysis::analyze_species(&self.layout, SLUG, &[], true, &EvalConfig::default());
+            let run = || analysis::analyze_species(&self.layout, SLUG, &[], true, cfg);
             let done = if save {
                 with_dir(&self.saved_dir(), run)
             } else {
@@ -497,7 +552,24 @@ mod tests {
         SAVED
             .into_iter()
             .map(|learner| {
-                let want = of(&scores, learner).unwrap();
+                let Some(want) = of(&scores, learner) else {
+                    // A null fit: `grm predict` gives no score, or leaves
+                    // the learner out when the report has no final model.
+                    let none = if model.learners(&[learner]).is_err() {
+                        genomes.len()
+                    } else {
+                        genomes
+                            .iter()
+                            .filter(|g| model.predict(g, &[learner])[0].score.is_none())
+                            .count()
+                    };
+                    eprintln!(
+                        "replay {}: null fit, {none} of {} genomes get no score",
+                        learner.name(),
+                        genomes.len()
+                    );
+                    return (learner, none, genomes.len());
+                };
                 let equal = genomes
                     .iter()
                     .zip(want)
@@ -700,6 +772,31 @@ mod tests {
             err
         };
         let file = |edit: &dyn Fn(&mut Value)| refused(edit, &|_| {});
+        let weights = saved["lasso"]["coef"].as_array().unwrap().len();
+        let outside_lasso = saved["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["feature"].as_u64().unwrap())
+            .find(|f| {
+                !saved["lasso"]["coef"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c[0].as_u64() == Some(*f))
+            })
+            .unwrap();
+        let (n_forest, n_gbt) = (
+            saved["forest"].as_array().unwrap().len(),
+            saved["gbt"]["trees"].as_array().unwrap().len(),
+        );
+        let lasso_weights = format!(
+            "lasso: the saved model differs in 1 of the report's {weights} weights and in 0 of its intercept and lambda"
+        );
+        let (broken_forest, broken_gbt) = (
+            format!("rf: 1 of its {n_forest} trees are not trees"),
+            format!("gbt: 1 of its {n_gbt} trees are not trees"),
+        );
         for (edit, want) in [
             (
                 &(|s: &mut Value| s["format"] = json!("grm-models-0")) as &dyn Fn(&mut Value),
@@ -755,6 +852,37 @@ mod tests {
             (
                 &|s| s["lasso"] = Value::Null,
                 "lasso: the saved file holds 0 final lasso, the report 1",
+            ),
+            // A weight more or fewer at the end of the list.
+            (
+                &|s| {
+                    s["lasso"]["coef"].as_array_mut().unwrap().pop();
+                },
+                lasso_weights.as_str(),
+            ),
+            (
+                &|s| {
+                    let coef = s["lasso"]["coef"].as_array_mut().unwrap();
+                    coef.push(json!([outside_lasso, 0.25]));
+                },
+                lasso_weights.as_str(),
+            ),
+            // Tree links that loop back to the root or leave the tree.
+            (
+                &|s| s["forest"][0]["nodes"][0]["split"]["present"] = json!(0),
+                broken_forest.as_str(),
+            ),
+            (
+                &|s| s["forest"][0]["nodes"][0]["split"]["absent"] = json!(1_000_000),
+                broken_forest.as_str(),
+            ),
+            (
+                &|s| s["gbt"]["trees"][0]["nodes"][0]["present"] = json!(0),
+                broken_gbt.as_str(),
+            ),
+            (
+                &|s| s["gbt"]["trees"][0]["nodes"][0]["absent"] = json!(1_000_000),
+                broken_gbt.as_str(),
             ),
             (
                 &|s| {
@@ -886,6 +1014,100 @@ mod tests {
             assert_eq!((out[0].score, out[0].call), (Some(value), Some(call)));
             assert!(out[0].features.is_empty());
         }
+    }
+
+    /// A dataset that falls short of its class minimum loses its saved
+    /// file, as it loses its report.
+    #[test]
+    fn a_dataset_left_with_too_few_labels_loses_its_saved_file() {
+        let sp = species();
+        sp.learn(true);
+        let saved = path(&sp.saved_dir(), ID);
+        assert!(saved.exists() && sp.report().exists());
+        let specs = sp.layout.curated().join("datasets.json");
+        let mut spec: Value = serde_json::from_slice(&std::fs::read(&specs).unwrap()).unwrap();
+        spec[0]["min_class"] = json!(100);
+        std::fs::write(&specs, spec.to_string()).unwrap();
+        let run = || {
+            analysis::analyze_species(&sp.layout, SLUG, &[], true, &EvalConfig::default()).unwrap()
+        };
+        assert!(with_dir(&sp.saved_dir(), run).is_empty());
+        assert!(!saved.exists() && !sp.report().exists());
+    }
+
+    /// The case the file is for: a lasso of more than 30 weights, which the
+    /// report lists in part, so that from the report alone `grm predict`
+    /// leaves it out. With the file, the lasso, including weights on
+    /// features no tree uses, is applied and gives every cohort genome the
+    /// final lasso's score bit for bit, as the forest and boosted model do.
+    #[test]
+    fn a_lasso_the_report_lists_in_part_is_applied_from_the_file() {
+        let sp = wide_species();
+        let cfg = wide();
+        sp.learn_with(true, &cfg);
+        let (report, saved) = sp.files();
+        let file: SavedModels = serde_json::from_value(saved).unwrap();
+        let coef = &file.lasso.as_ref().unwrap().coef;
+        let listed: BTreeSet<u64> = report["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["feature"].as_u64().unwrap())
+            .collect();
+        let unlisted = coef
+            .iter()
+            .filter(|c| !listed.contains(&u64::from(c.0)))
+            .count();
+        let in_trees: BTreeSet<u32> = forest_features(&file.forest)
+            .into_iter()
+            .chain(gbt_features(&file.gbt))
+            .collect();
+        let lasso_alone = coef.iter().filter(|c| !in_trees.contains(&c.0)).count();
+        eprintln!(
+            "lasso: {} weights, {unlisted} on unlisted features, {lasso_alone} on features no tree uses",
+            coef.len()
+        );
+        assert!(coef.len() > 30 && unlisted > 0 && lasso_alone > 0);
+
+        let plain = Model::load(&sp.report()).unwrap();
+        assert_eq!(plain.learners(&[]).unwrap(), [Learner::Scm, Learner::Cart]);
+        assert!(plain.learners(&[Learner::Lasso]).is_err());
+        let model = sp.model();
+        assert_eq!(model.learners(&[]).unwrap(), Learner::ALL);
+        for (learner, equal, n) in replay(&sp.layout, SLUG, ID, &cfg, &model) {
+            assert_eq!((equal, n), (160, 160), "{}", learner.name());
+        }
+    }
+
+    /// The forest's trees are summed in the file's order: 3 one-leaf trees
+    /// whose values add to other bits in the reverse order give the mean
+    /// `Forest::predict` gives them in file order.
+    #[test]
+    fn the_forest_is_read_in_the_files_tree_order() {
+        let sp = species();
+        sp.learn(true);
+        let (report, saved) = sp.files();
+        let mut r = report.clone();
+        r["models"]["rf_importance"] = json!([]);
+        let trees: Vec<Tree> = [0.1, 0.2, 0.3]
+            .iter()
+            .map(|v| {
+                let leaf =
+                    json!({"value": v, "n": 40, "n_resistant": 16, "depth": 0, "split": null});
+                serde_json::from_value(json!({ "nodes": [leaf] })).unwrap()
+            })
+            .collect();
+        let column = BitMatrix::with_cols(1);
+        let mean = |trees: Vec<Tree>| Forest { trees }.predict(&column)[0];
+        let want = mean(trees.clone());
+        let reversed = mean(trees.iter().rev().cloned().collect());
+        assert_ne!(want.to_bits(), reversed.to_bits());
+        let s = trimmed(&saved, |f| f.forest = trees);
+        let model = sp.attach(&r, &s).unwrap();
+        let fasta = crate::bvbrc::fasta_path(&sp.layout.fasta_dir(), "mk000");
+        let genome = model.genome_from_fasta(&fasta).unwrap();
+        let row = &model.predict(&genome, &[Learner::Rf])[0];
+        assert_eq!(row.score.map(f64::to_bits), Some(want.to_bits()));
     }
 
     /// `replay` on a data root `grm learn --save-models` has run on, named
