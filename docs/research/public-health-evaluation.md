@@ -142,6 +142,19 @@ For this fixed random forest, pair the [published rows](https://github.com/editn
 
 Both error counts fell in 3 of 24 datasets, moved in opposite directions in 10 of 24, and rose together in 1 of 24. At least one count was unchanged in the remaining 10 datasets. These directions describe dataset totals across the two observed classes. They do not identify switches on the same individual test or measure a GRM release gain.
 
+<a id="dataset-weighting"></a>
+
+The same [public counts](../../reference/time-split/fits.tsv) support two summaries of the error-rate change, mixed-date minus earlier-only. The equal-weight mean averages all 24 dataset changes, including ties. All 24 datasets contain observations in both classes. Pooling divides the change in total errors by the class total, giving more weight to datasets with more observations in that class. Changes below are in pp; negative values mean lower error rates.
+
+| Error rate | Equal weight | Pooled |
+| --- | ---: | ---: |
+| Missed resistance | -4.65 | -3.01 |
+| False resistance | -4.15 | -3.07 |
+
+The pooled changes are `100 × (556 - 608) / 1,729` and `100 × (158 - 209) / 1,661`. Each dataset's change also matches [contrasts.tsv](../../reference/time-split/contrasts.tsv): its `time` contrast is earlier-only minus mixed-date for recall and specificity, which equals mixed-date minus earlier-only for the complementary error rates. These averages do not establish an improvement in every dataset or identify which individual tests changed.
+
+As a separate methods example, [Austin et al. (2016), section 3.2 and Table 2](https://repub.eur.nl/pub/94857/REPUB_94857_OA.pdf#page=5), studied one-year mortality prediction after heart-failure admission across 90 hospitals. They measured risk ranking with the c-statistic and combined hospital-specific performance using random-effects meta-analysis. Their overall estimates were similar across approaches, while performance varied between hospitals. This illustrates why variation across settings matters. Their clinical endpoint, ranking measure and random-effects method differ from GRM's error rates and equal-weight average; their estimates do not measure a GRM gain.
+
 For the resistant class, the pooled table sums `tp`, `fn` and `test_resistant` in [fits.tsv](../../reference/time-split/fits.tsv), restricted to `learner=rf` and the two named arms. These totals also match [arms.tsv](../../reference/time-split/arms.tsv). The miss counts are 1,729 minus 1,121 and 1,729 minus 1,173; their difference is 608 minus 556, or 52.
 
 Let A count observations missed only by earlier-only training, and B those missed only by mixed-date training. The pooled totals establish A minus B = 52. They do not determine A, B, or the number both arms missed.
@@ -152,7 +165,7 @@ Among the 1,661 susceptible observations, mixed-date training made 51 fewer fals
 
 The per-dataset margins give tight feasible bounds of 79 to 205 false calls only under earlier-only training and 28 to 154 only under mixed-date training. Thus both corrected and new false calls occurred. Shared false calls range from 4 to 130. Subtracting the same shared count from 209 and 158 gives paired endpoints (79, 28) and (205, 154), each separated by 51. These bounds carry no confidence level and leave the exact paired counts unknown.
 
-These pooled differences are descriptive. The original analysis summarizes differences over datasets, with uncertainty across species. First-public date, study composition, place and laboratory methods can vary together, so this contrast does not isolate a biological cause or establish prospective performance. Those limits are part of the [published evaluation](../time-split.md#limits).
+Both summaries are descriptive point estimates. The original analysis summarizes differences over datasets, with uncertainty across species. First-public date, study composition, place and laboratory methods can vary together, so this contrast does not isolate a biological cause or establish prospective performance. Those limits are part of the [published evaluation](../time-split.md#limits).
 
 <details>
 <summary>Rebuild the example from public files</summary>
