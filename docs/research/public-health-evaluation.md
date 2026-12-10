@@ -413,6 +413,14 @@ Two datasets in each arm require at least one low error. None requires a high er
 
 A full-range calibration comparison still needs band limits, test counts, resistant counts and mean original scores in each band, per dataset, arm and draw. The [time-split](../../reference/time-split/README.md#files) and [study-split](../../reference/study-split/README.md#files) tables lack those totals across the full score range.
 
+<a id="clinical-cefepime-calibration"></a>
+
+[Hebert et al. (2020)](https://journals.asm.org/doi/full/10.1128/aac.02236-19) predicted cefepime susceptibility in hospitalized adults with a urinary tract infection diagnosis. Each patient's first urine culture from their most recent qualifying admission counted once. The outcome was susceptible only when all included organisms were measured or assumed susceptible; intermediate results counted resistant. GRM instead labels one genome and drug.
+
+A random fifth of 6,366 adults was reserved for validation. [Table 2](https://pmc.ncbi.nlm.nih.gov/articles/PMC7318043/#T2) reports validation AUC 0.650 (95% CI 0.618 to 0.681), a measure of ranking. Its modified Hosmer-Lemeshow goodness-of-fit P = 0.09 has no separate validation label; goodness of fit also informed model selection.
+
+[Figure 2](https://pmc.ncbi.nlm.nih.gov/articles/PMC7318043/figure/F2/) shows predicted-score distributions and four constructed patient profiles, without observed outcomes by score band. The cefepime validation patient count and susceptible total are unreported. Reproducing a band's calibration needs its limits, patient count, observed susceptible count and mean predicted susceptibility. [Supplementary Tables S1 to S4](https://journals.asm.org/action/downloadSupplement?doi=10.1128/aac.02236-19&file=aac.02236-19-s0001.pdf) do not provide these validation quantities.
+
 <a id="confirmed-resistant-calls"></a>
 
 Positive predictive value (PPV) is the share of the model's resistant calls that match a resistant lab label. At the [0.5 cutoff](../time-split.md#method), sum `tp` and `fp` over the 24 [random-forest fits](../../reference/time-split/fits.tsv) per arm and divide `tp` by `tp + fp`. The sums match the [published arm totals](../../reference/time-split/arms.tsv). The last column counts datasets with no resistant calls.
