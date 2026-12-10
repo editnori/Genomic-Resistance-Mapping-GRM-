@@ -103,9 +103,9 @@ const Limits = ({ n, manifest, nav }: { n: number; manifest: Manifest; nav: Navi
             : "The genomes are a selection, reduced where genomes failed QC or had no FASTA file."}
         </li>
         <li>
-          No external, prospective, or clinical validation has been done: no test on another lab&apos;s genomes, on newly collected isolates or in a clinical study. The newly
-          deposited genomes come from the same database as the cohorts, and the NCBI Pathogen Detection set shares BioProjects with BV-BRC training in <em>S. enterica</em> and{" "}
-          <em>C. coli</em>, so neither test is external validation. {AUDIT_READING}
+          No external, prospective, or clinical validation has been done: the retrospective comparisons do not establish performance in an independent lab or in patient care.
+          The newly deposited genomes come from the same database as the cohorts, and the NCBI Pathogen Detection set shares BioProjects with BV-BRC training in <em>S. enterica</em> and{" "}
+          <em>C. coli</em>. The NCBI comparison&apos;s rule reads recall and log loss, not specificity, so meeting it does not mean a model met both research error limits. {AUDIT_READING}
         </li>
       </ul>
       <p className="mt-3 text-control">

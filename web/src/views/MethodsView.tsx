@@ -273,8 +273,8 @@ const Scope = ({ manifest }: { manifest: Manifest }) => {
   return (
     <MethodsSection id={METHODS_ANCHORS.limits} n={3} title="Scope, limitations and audit">
       <P>
-        Every number in this report measures agreement with lab calls already stored in BV-BRC. The models were never tried on new samples, in another lab, or in a
-        clinic.
+        The dataset reports measure agreement with lab calls stored in BV-BRC. Separate retrospective comparisons use newly deposited BV-BRC genomes and NCBI Pathogen
+        Detection genomes. None measures treatment outcomes in patients.
       </P>
       <Part id={METHODS_ANCHORS.audit} title="Evaluation audit">
         <P>The evaluation audit is a check, run on each dataset&apos;s report, that its scores were computed under the current evaluation rules.</P>
@@ -297,9 +297,10 @@ const Scope = ({ manifest }: { manifest: Manifest }) => {
       </Part>
       <Part title="Why this is not clinical validation">
         <P>
-          Every score is internal cross-validation: it measures agreement with the calls BV-BRC reports, on genomes from the same public collection. The genomes are a selection
+          The dataset reports use internal cross-validation: they measure agreement with the calls BV-BRC reports, on genomes from the same public collection. The genomes are a selection
           {capped ? `, at most ${int(cap)} per species in this run,` : ""} labeled by many laboratories with different methods and testing standards across years, while breakpoints
-          changed over time. No external, prospective, or clinical evaluation was done, so no number here is the performance of a diagnostic test.
+          changed over time. The later-genome comparisons are retrospective too. No independent external, prospective, or clinical validation has been done, so no number
+          here establishes the performance of a diagnostic test in clinical use.
         </P>
       </Part>
       <Part id="m-outside" title="Newly deposited genomes">
@@ -309,6 +310,14 @@ const Scope = ({ manifest }: { manifest: Manifest }) => {
           come from the same database, so it is a retrospective test and not external validation.
         </P>
         <DocNote href={`${routeHref({ view: "overview", species: null, dataset: null })}#outside`} section="New studies" plan="docs/outside-study-test.md" results="docs/outside-study-results.md" />
+      </Part>
+      <Part id="m-other-database" title="Another public database">
+        <P>
+          The released models were also scored on NCBI Pathogen Detection genomes outside BV-BRC&apos;s labelled set by BioSample and assembly accession. Some scored genomes
+          share BioProjects with training genomes, and missing identifiers limit overlap checks. A different database therefore does not establish an independent test population.
+          The comparison&apos;s rule reads recall and log loss, not specificity, so meeting it does not mean a model met both research error limits.
+        </P>
+        <DocNote href={`${routeHref({ view: "overview", species: null, dataset: null })}#other-database`} section="Another public database" plan="docs/other-database-test.md" />
       </Part>
       <Part id="m-inputs" title="Input settings against the default">
         <P>
@@ -413,7 +422,7 @@ const STUDY_STEPS: readonly { title: string; text: string; section: string; to: 
   },
   {
     title: "Read what the numbers support",
-    text: "Every number is agreement with lab results in one public database. No external, prospective or clinical validation has been done.",
+    text: "The reports and the separate comparisons with later genomes and another database measure agreement with recorded lab results. No independent external, prospective or clinical validation has been done.",
     section: "section 3, Scope, limitations and audit",
     to: METHODS_ANCHORS.limits,
   },

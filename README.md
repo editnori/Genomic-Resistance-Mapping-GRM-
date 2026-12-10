@@ -3,7 +3,7 @@
   <img src="assets/wordmark-light.svg" width="322" height="80" alt="GRM, Genomic Resistance Mapping. The mark is a cube seen from one corner. Each side face is a stack of three tiles in two blues that swap from row to row, and the top face is coral.">
 </picture>
 
-GRM asks one question: can a bacterium's genome tell whether an antibiotic will work on it, as the lab's test would? It learns from public BV-BRC genomes the lab has already tested, one dataset per species and antibiotic, and it is scored on genomes it has not seen. The site is [genomicresistance.com](https://genomicresistance.com).
+GRM asks one question: can a bacterium's genome predict whether a lab reported it resistant or susceptible to an antibiotic? It learns from public BV-BRC genomes with reported lab results, one dataset per species and antibiotic, and it is scored on genomes it has not seen. Agreement with those labels does not show whether a treatment will work for a patient. The site is [genomicresistance.com](https://genomicresistance.com).
 
 The answer so far: on the easy test, a random split, the best of 5 learners reaches a median balanced accuracy of 92.9% over 274 datasets. With whole lineages held out it reaches 87.7% over 268. Holding out whole studies, or training on earlier dates alone, also reads worse than a random split. With the best learner, 0 of 268 datasets are shown to meet both error limits, so GRM stays a research tool.
 
@@ -32,7 +32,7 @@ The best learner of a dataset is the one with the highest random-split score. Th
 |---|---|---|---|
 | How well does the best learner do on genomes whose close relatives it never saw? | Median 0.9293 on a random split (274 datasets) and 0.8768 with lineages held out (268); paired median drop 0.0377; 116 of 268 lose over 5 points | Trust the lineage figure; the random one leans on close relatives | [release-summary.md](docs/release-summary.md) |
 | Which learner is best? | On unseen lineages SCM 0.8708, CART 0.8684, lasso 0.8565, GBT 0.8409, RF 0.8124 (268 datasets each); SCM's paired gap to CART (0.0026) and to lasso (0.0046) does not clear zero | SCM is not shown ahead of CART or lasso | [release-summary.md](docs/release-summary.md) |
-| Is any dataset good enough for a lab? | For the best learner, 0 of 268 are shown to meet VME ≤1.5% and ME ≤3% by 95% intervals (239 shown to miss, 29 undecided) | Research use only; 14 of 268 meet FDA 2009 guidance wording, which is no regulatory test | [release-summary.md](docs/release-summary.md) |
+| Does any dataset meet both research error limits? | For the best learner, 0 of 268 are shown to meet VME ≤1.5% and ME ≤3% by 95% intervals (239 shown to miss, 29 undecided) | Research use only; 14 of 268 meet FDA 2009 guidance wording, which is no regulatory test | [release-summary.md](docs/release-summary.md) |
 | Does learning beat the known-gene rule? | Rule ahead or within 2 points on 108 of 249 datasets (74 of 80 where it scores ≥0.85); best learner ahead by over 2 points on 141 of 249 | Each wins somewhere | [release-summary.md](docs/release-summary.md) |
 | Do other input settings help, in 4 species? | No single change is shown better than the default across 49 answered datasets (cap-4000 better 31 of 49; cap-1000 worse 25 of 33; budget-1000 worse 37 of 49) | The release keeps its settings | [input-comparison-runner.md](docs/input-comparison-runner.md) |
 | Where a learner misses and AMRFinderPlus does not, why? | No single 31-mer row follows the program's call on the training genomes for 107 of 177 miss pairs | Other inputs were tested first | [refit-result.md](docs/refit-result.md) |
@@ -100,7 +100,7 @@ A learner carries a change when it meets conditions 1 and 2: its lineage gain's 
 3. Misses are shared: all 5 learners miss the same 6,316 resistant genomes, and in each of the 6 clindamycin datasets 1 study holds most or a large share of the known-gene rule's disagreements with the reported label.
 4. The input matters: of the changes to GRM's own settings, only one met conditions 1 to 5, the AMRFinderPlus program's calls as the input.
 5. Known genes and learning each win somewhere, so neither replaces the other.
-6. No dataset is ready for a lab: for the best learner, 0 of 268 are shown to meet both error limits.
+6. For the best learner, 0 of 268 datasets are shown to meet both research error limits. This screen does not validate use in a clinical lab.
 
 ## Tools
 

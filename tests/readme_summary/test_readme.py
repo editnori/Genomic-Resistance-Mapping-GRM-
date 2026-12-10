@@ -501,7 +501,7 @@ def build_answers(f):
         f"RF {f4(m['rf:lineage']['value'])} ({m['scm:lineage']['n']} datasets each); SCM's paired gap to CART "
         f"({f4(pl['scm-cart:lineage']['value'])}) and to lasso ({f4(pl['scm-lasso:lineage']['value'])}) does not clear zero "
         f"| SCM is not shown ahead of CART or lasso | [release-summary.md](docs/release-summary.md) |",
-        f"| Is any dataset good enough for a lab? | For the best learner, {eb['shown_to_meet_both']} of {eb['n']} are "
+        f"| Does any dataset meet both research error limits? | For the best learner, {eb['shown_to_meet_both']} of {eb['n']} are "
         f"shown to meet VME ≤{bars['vme_bar'] * 100:.1f}% and ME ≤{bars['me_bar'] * 100:.0f}% by 95% intervals "
         f"({eb['shown_to_miss_one']} shown to miss, {eb['not_decided']} undecided) | Research use only; "
         f"{gb['meets_wording']} of {gb['n']} meet FDA 2009 guidance wording, which is no regulatory test "
@@ -797,8 +797,8 @@ def build_lessons(f, rows):
         f"4. The input matters: of the changes to GRM's own settings, only one met conditions "
         f"{say_list(program['met'])}, the AMRFinderPlus program's calls as the input.",
         "5. Known genes and learning each win somewhere, so neither replaces the other.",
-        f"6. No dataset is ready for a lab: for the best learner, {eb['shown_to_meet_both']} of {eb['n']} are shown to "
-        f"meet both error limits.",
+        f"6. For the best learner, {eb['shown_to_meet_both']} of {eb['n']} datasets are shown to "
+        f"meet both research error limits. This screen does not validate use in a clinical lab.",
     ]
 
 
