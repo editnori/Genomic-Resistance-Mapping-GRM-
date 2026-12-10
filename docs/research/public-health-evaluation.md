@@ -400,7 +400,18 @@ These are arithmetic bounds for this selected group and carry no confidence leve
 
 Probability calibration compares predicted scores with observed resistant shares. The [random forest](../../src/learn/tree.rs) averages class-weighted tree scores. The [loss calculation](../../scripts/time-split/record.py) uses that score as a probability after clipping it to [0.0001, 0.9999]. Every score in this low band becomes 0.0001 for log loss. Clipping does not change the original score or measure a lab frequency.
 
-A full-range calibration comparison still needs band limits, test counts, resistant counts and sums of original scores for each dataset, arm and draw. The [time-split](../../reference/time-split/README.md#files) and [study-split](../../reference/study-split/README.md#files) tables lack those totals across the full score range.
+<a id="extreme-score-errors"></a>
+
+Across all 24 datasets, both random-forest arms scored the same 1,729 lab-resistant and 1,661 lab-susceptible genome-and-drug observations. A low error means a resistant observation scored at or below 0.0001. A high error means a susceptible observation scored at or above 0.9999. These use the original scores. The table counts errors and datasets with at least one such error. [Fit counts](../../reference/time-split/fits.tsv) [Arm totals](../../reference/time-split/arms.tsv)
+
+| Training arm | Affected datasets | Extreme errors | Low errors | High errors |
+| --- | ---: | ---: | ---: | ---: |
+| Earlier only | 4 of 24 | 5 | 2 to 5 | 0 to 3 |
+| Mixed dates | 3 of 24 | 9 | 5 to 9 | 0 to 4 |
+
+Two datasets in each arm require at least one low error. None requires a high error, but high errors remain possible in both arms. For each dataset, low errors range from `max(0, extreme errors - false calls)` to `min(extreme errors, misses)`. Sum these limits over the 24 datasets. High errors equal the extreme-error total minus the chosen low count, so the two ranges cannot be chosen independently. [Counting rule](../../scripts/time-split/record.py)
+
+A full-range calibration comparison still needs band limits, test counts, resistant counts and mean original scores in each band, per dataset, arm and draw. The [time-split](../../reference/time-split/README.md#files) and [study-split](../../reference/study-split/README.md#files) tables lack those totals across the full score range.
 
 <a id="confirmed-resistant-calls"></a>
 
