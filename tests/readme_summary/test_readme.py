@@ -68,6 +68,7 @@ RESULT_PAGES = {
         "docs/served-pick-result.md",
         "docs/outside-learners-result.md",
         "docs/input-arms-m-left-out.md",
+        "docs/stage3-result.md",
     ],
 }
 
@@ -601,7 +602,7 @@ def build_changes_intro(f):
         f"sign test favours it. Conditions {say_list(rest)} check a twin run, recall and the study split; a change meeting "
         f"conditions {say_list(program['met'])} goes to the maintainer. A learner meets the release row when its error and "
         f"coverage at a smaller class stay within margins of those at {f['c1_release_line']}. \"No difference shown\" "
-        f"keeps the release's setting; it does not mean equal."
+        f"keeps the release's setting; it does not mean equal. Stage 3 has its own four conditions."
     )
 
 
@@ -761,6 +762,15 @@ def build_changes(f):
             f"datasets and worse on {c['worse']}, median difference {f3(c['median_difference'])}; "
             f"{verdict(r, carried=False)} | {keeps} "
             f"| [outside-learners-result.md](docs/outside-learners-result.md) |")
+    stage3 = next(r for r in load_tsv(REF / "stage3-decision" / "decision.tsv") if r["reading"] == "primary")
+    before = int(stage3["fewer_resistant_without"])
+    after = int(stage3["fewer_resistant_with"])
+    if after <= before:
+        raise AssertionError("stage 3's fourth condition no longer fails on the primary reading")
+    rows.append(
+        f"| Stage 3 added to the revision 15 candidate | {stage3['datasets']} | {stage3['species']} | "
+        f"Datasets finding fewer resistant observations than the release learner rise from {before} to {after}: "
+        "does not pass | The revision 15 candidate without stage 3 | [stage3-result.md](docs/stage3-result.md) |")
     return rows
 
 
