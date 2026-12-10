@@ -296,6 +296,10 @@ The cells sum to 24 datasets. Four of the 14 datasets with fewer wrong calls had
 
 Log loss uses probabilities, with [clipping](#score-calibration), whereas calls use the 0.5 cutoff. Scores can change without crossing that cutoff. The published [`time` contrast](../../reference/time-split/contrasts.tsv) has the opposite sign: earlier-only minus mixed-date. These aggregate results leave individual score changes and future performance unresolved.
 
+<a id="loss-contributions"></a>
+
+In all four datasets, loss from the remaining scores increased. The [extreme-error](#extreme-score-errors) contribution was unchanged in three and fell in one. Both contributions use the full test count as their denominator. For *S. enterica* tetracycline, wrong calls fell from 60 to 48 among 218 tests. Extreme-error loss fell by 0.042249 per test; remaining loss rose by 0.079987, so mean loss rose by 0.037738. The remaining scores include correct calls at either extreme; the public totals do not divide their loss between correct and wrong calls. [Loss sums](../../reference/time-split/fits.tsv) and [component definition](../../scripts/time-split/record.py#L185-L196)
+
 <a id="dataset-weighting"></a>
 
 The same [public counts](../../reference/time-split/fits.tsv) support two summaries of the error-rate change, mixed-date minus earlier-only. The equal-weight mean averages all 24 dataset changes, including ties. All 24 datasets contain observations in both classes. Pooling divides the change in total errors by the class total, giving more weight to datasets with more observations in that class. Changes below are in pp; negative values mean lower error rates.
