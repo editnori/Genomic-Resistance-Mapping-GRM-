@@ -311,13 +311,13 @@ const Scope = ({ manifest }: { manifest: Manifest }) => {
         </P>
         <DocNote href={`${routeHref({ view: "overview", species: null, dataset: null })}#outside`} section="New studies" plan="docs/outside-study-test.md" results="docs/outside-study-results.md" />
       </Part>
-      <Part id="m-other-database" title="Another public database">
+      <Part id="m-other-database" title="NCBI database">
         <P>
-          The released models were also scored on NCBI Pathogen Detection genomes outside BV-BRC&apos;s labelled set by BioSample and assembly accession. Some scored genomes
-          share BioProjects with training genomes, and missing identifiers limit overlap checks. A different database therefore does not establish an independent test population.
-          The comparison&apos;s rule reads recall and log loss, not specificity, so meeting it does not mean a model met both research error limits.
+          The released models were also scored on NCBI Pathogen Detection genomes outside BV-BRC&apos;s labelled set by BioSample and assembly accession. In <em>S. enterica</em> and{" "}
+          <em>C. coli</em>, most scored genomes share BioProjects with training genomes. Missing identifiers limit overlap checks. A different database therefore does not
+          establish an independent test population. The rule compares recall and log loss with the lineage split. It assesses neither specificity nor the research error limits.
         </P>
-        <DocNote href={`${routeHref({ view: "overview", species: null, dataset: null })}#other-database`} section="Another public database" plan="docs/other-database-test.md" />
+        <DocNote href={`${routeHref({ view: "overview", species: null, dataset: null })}#other-database`} section="NCBI database" plan="docs/other-database-test.md" />
       </Part>
       <Part id="m-inputs" title="Input settings against the default">
         <P>

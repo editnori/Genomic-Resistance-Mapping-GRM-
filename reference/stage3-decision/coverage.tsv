@@ -1,0 +1,5 @@
+status	group	datasets	reason
+evaluated	21 species	242	Stage 3 result available
+excluded	Mycobacterium tuberculosis	22	No program organism option in this comparison
+excluded	Staphylococcus haemolyticus	3	No program organism option in this comparison
+excluded	Staphylococcus aureus rifampin	1	Stored program calls incomplete

@@ -91,7 +91,7 @@ A learner carries a change when it meets conditions 1 and 2: its lineage gain's 
 | Outside learner: XGBoost 3.0.5, in place of GRM's boosted trees | 233 | 23 | Better on 58 of 232 datasets and worse on 17, median difference 0.003; meets conditions 1 to 4, not 5: does not pass | GRM's boosted trees | [outside-learners-result.md](docs/outside-learners-result.md) |
 | Outside learner: LightGBM 4.6.0, in place of GRM's boosted trees | 233 | 23 | Better on 62 of 232 datasets and worse on 14, median difference 0.003; passes conditions 1 to 5; the maintainer rules next | GRM's boosted trees, until the maintainer rules | [outside-learners-result.md](docs/outside-learners-result.md) |
 | Outside learner: an elastic net, scikit-learn 1.7.2, in place of GRM's lasso | 233 | 23 | Better on 71 of 232 datasets and worse on 19, median difference 0.006; passes conditions 1 to 5; the maintainer rules next | GRM's lasso, until the maintainer rules | [outside-learners-result.md](docs/outside-learners-result.md) |
-| Stage 3 added to the revision 15 candidate | 242 | 21 | Datasets finding fewer resistant observations than the release learner rise from 16 to 45: does not pass | The revision 15 candidate without stage 3 | [stage3-result.md](docs/stage3-result.md) |
+| Stage 3 added to the revision 15 candidate | 242 | 21 | Datasets finding fewer resistant observations than the release's best learner rise from 16 to 45: does not pass | The revision 15 candidate without stage 3 | [stage3-result.md](docs/stage3-result.md) |
 
 ## Lessons
 

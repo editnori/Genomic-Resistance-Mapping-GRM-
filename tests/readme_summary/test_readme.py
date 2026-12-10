@@ -769,7 +769,7 @@ def build_changes(f):
         raise AssertionError("stage 3's fourth condition no longer fails on the primary reading")
     rows.append(
         f"| Stage 3 added to the revision 15 candidate | {stage3['datasets']} | {stage3['species']} | "
-        f"Datasets finding fewer resistant observations than the release learner rise from {before} to {after}: "
+        f"Datasets finding fewer resistant observations than the release's best learner rise from {before} to {after}: "
         "does not pass | The revision 15 candidate without stage 3 | [stage3-result.md](docs/stage3-result.md) |")
     return rows
 
