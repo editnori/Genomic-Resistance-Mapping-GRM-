@@ -128,6 +128,15 @@ A [separate hospital study](https://www.mdpi.com/2079-6382/15/10/1031) reports c
 
 Tables 1 and 4 supply these counts; [supplementary Table S2](https://www.mdpi.com/article/10.3390/antibiotics15101031/s1) addresses testing coverage. Table 4 reports a later-minus-earlier difference of +22.4 pp, with a Newcombe 95% confidence interval from -8.8 to +41.7 pp, crossing zero. Testing was selective, and original zone diameters and individual quality-control results were unavailable. The comparison describes tested isolates; it does not establish a population resistance trend.
 
+The study counted one index urine culture per hospitalization. Using [Table 1](https://www.mdpi.com/2079-6382/15/10/1031#antibiotics-15-01031-t001) and [Table 4](https://www.mdpi.com/2079-6382/15/10/1031#antibiotics-15-01031-t004), keeping the reported results fixed and allowing each missing cefepime result to be resistant or susceptible gives these limits across all eligible *E. coli* isolates:
+
+| Period | Missing results | Possible resistant | Cohort share |
+| --- | ---: | ---: | ---: |
+| 2019-2020 | 89 | 2 to 91 of 101 | 2.0% to 90.1% |
+| 2024-2025 | 102 | 16 to 118 of 143 | 11.2% to 82.5% |
+
+Across all 101 earlier and 143 later isolates, the change in resistance from the earlier to the later period can range from -78.9 to +80.5 pp. The largest fall assigns all missing earlier results to resistant and all missing later results to susceptible; reversing those assignments gives the largest rise. These [selection bounds](https://www.irp.wisc.edu/publications/dps/pdfs/dp87388.pdf#page=6) vary the missing outcomes. The reported confidence interval above addresses sampling uncertainty among tested isolates. The direction across all eligible isolates remains unknown.
+
 This external example belongs to none of GRM's six reporting projects. GRM's 279/116 archive comparison remains unresolved, and the Istanbul results establish no GRM release gain.
 
 </details>
