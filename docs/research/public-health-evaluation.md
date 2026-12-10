@@ -72,7 +72,7 @@ The [study at Prof. Dr. Constantin Angelescu Hospital](https://www.mdpi.com/2076
 
 Enrollment required a susceptibility result. These denominators count enrolled isolates, not all hospital patients. They include urine and other specimens; the urine-only cefepime denominator is unknown.
 
-All enrolled, tested isolates enter the annual totals. The [methods and Table 3](https://www.mdpi.com/2076-0817/14/9/927#pathogens-14-00927-t003) give no separate intermediate or susceptible-dose-dependent counts and do not describe how those categories were coded for the resistance table. Subtracting resistant from total therefore does not yield a verified susceptible count.
+All enrolled, tested isolates enter the annual totals. The [methods and Table 3](https://www.mdpi.com/2076-0817/14/9/927#pathogens-14-00927-t003) give no separate intermediate or susceptible-dose-dependent counts and do not describe how those categories were coded for the resistance table. The paper gives the number tested and the number resistant. Without counts for those middle categories, we cannot tell how many isolates tested susceptible.
 
 The paper cites CLSI criteria without identifying the local edition. [CLSI's breakpoint history](https://clsi.org/media/p3wpuzuh/2023_june_ast_meeting_agenda_summary_minutes.pdf#page=56) dates the cefepime Enterobacterales revision to 2014, before both years. That history does not establish the hospital's edition or adoption of that revision.
 
@@ -116,6 +116,23 @@ The net difference is 2,435 fewer misses. The [stage-3 decision table](../../ref
 The source is the [revision 14 release's `index.json`](https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/releases/tag/data-rev14-274-20261112), identified by its [published checksum](../../reference/release-summary/README.md#inputs). Match its `species` and `antibiotic` to the [public learner-overlap roster](../../reference/learner-overlap/datasets.tsv), then apply the [stage-3 coverage exclusions](../../reference/stage3-decision/coverage.tsv): *M. tuberculosis*, *S. haemolyticus*, and *S. aureus* rifampin. This leaves 242 datasets in 21 species. For each, use `best_learner`'s lineage sensitivity times `n_resistant` for correct calls and lineage `me` times `n - n_resistant` for false calls, rounding each product to its integer count before summing. The candidate counts come from `resistant_correct_without`, `resistant_total` and `fewer_resistant_without` in the decision table's primary row.
 
 The separate [net gain of 373 correct resistant calls](../stage3-result.md) compares the candidate with and without the optional stage-3 step. That step was rejected. Neither comparison supplies a result for the reserved release test. The public [source record](../../reference/stage3-decision/README.md) also explains why the full candidate construction and per-dataset results cannot be independently rebuilt from these aggregates.
+
+#### Dataset coverage
+
+The [study inventory](../../reference/study-split/datasets.tsv) contains 70 datasets, the [time inventory](../../reference/time-split/datasets.tsv) 24, and the candidate roster above 242. Together they cover 244 distinct species and antibiotic combinations. Count each dataset once, regardless of models or draws. To compare keys, join the candidate roster to the [key registry](../../scripts/c3-inputs/lists.tsv) by `species` and `antibiotic`; the other two inventories already list dataset keys.
+
+| Inventories | Shared datasets |
+| --- | ---: |
+| Study and time | 12 |
+| Study and candidate | 68 |
+| Time and candidate | 24 |
+| All three | 12 |
+
+The pairwise counts include the 12 datasets in all three. Every time-split dataset appears in the candidate roster. These overlaps do not establish which individual observations were scored across reports.
+
+Within each report, the [study arms](../study-split.md#folds) score the same cohort over a full draw, the [time arms](../time-split.md#method) score the same later tests, and the [stage-3 arms](../stage3-result.md) use the same observations and lineage folds. Comparing errors across reports on identical tests would require each method's counts on the same identified test set.
+
+The [secondary stage-3 reading](../../reference/stage3-decision/decision.tsv) reports 228 usable datasets after excluding observations flagged by intermediate lab records. Its dataset list is unpublished, so its overlap with these inventories cannot be calculated from the public record.
 
 For all four questions, a recorded laboratory label is the comparison target. Agreement with that label does not demonstrate a patient benefit. No result on the reserved release test is established by this catalog.
 
