@@ -2,7 +2,7 @@
 
 GRM's public time-split record shows 608 missed resistant observations with earlier-only training and 556 with mixed-date training, on the same 1,729 resistant observations. That is a net difference of 52 misses. It does not identify how many observations changed in each direction. The worked example below rebuilds these counts from the [committed table](../../reference/time-split/fits.tsv).
 
-This catalog connects seven evaluation methods to four questions about prediction errors and surveillance coverage. It distinguishes published observations from proposed comparisons. It adds no experiment or claim of improved clinical performance. For completed work beyond these questions, use the [research and result index](../INDEX.md).
+This catalog connects eight evaluation methods to four questions about prediction errors and surveillance coverage. It distinguishes published observations from proposed comparisons. It adds no experiment or claim of improved clinical performance. For completed work beyond these questions, use the [research and result index](../INDEX.md).
 
 ## Methods
 
@@ -17,6 +17,7 @@ The method IDs identify entries in this catalog. A method's use in a publication
 | SURV-T05 | Direct standardization across repeat labs | Compare observed resistance within the same verified labs, using their first-period shares of tested observations as fixed weights in both periods. This proposed lab comparison applies the [direct-standardization principle](https://www.cdc.gov/nchs/hus/sources-definitions/age-adjustment.htm). |
 | SURV-T06 | Paired call discordance | Count errors by both arms, only the first, only the second, or neither on the same observations. These cells distinguish changes that separate totals cannot. [McNemar's original paper](https://doi.org/10.1007/BF02295996) concerns correlated proportions. |
 | SURV-T07 | Same-lineage candidate comparison | Compare a candidate and the current release on identical test lineages and observations, counting new resistant-case misses separately from recoveries. [Hu et al.](https://pmc.ncbi.nlm.nih.gov/articles/PMC11070729/) demonstrate the use of distinct evaluation partitions. |
+| SURV-T08 | [Adjustment for selective verification](#surv-t08-selective-verification) | Weight verified outcomes by the inverse chance of receiving a reference result within each group. For [Q02](#surv-q02-repeat-labs), this requires evidence about eligibility, selection and completion. The Zimbabwe example shows why grouping by one screening result can be insufficient. |
 
 The CDC source describes age standardization, not a validation of the proposed lab comparison. Patient mix and testing can still change within a lab. Hu et al.'s results belong to their study. Descriptive paired counts alone do not justify a significance test when observations share studies or genomes.
 
@@ -176,6 +177,27 @@ Using samples collected in October 2013, [Shah et al.](https://d-nb.info/1278756
 Of the 4,978 selected participants, 308 had no reference result; their outcomes remain unknown. Weighting each area's positive/completed fraction by its share of the 13,439 eligible participants gives 14.4721%, reported as 14.5%. This estimate assumes participants with completed results represent other eligible participants within each area.
 
 An analogous estimate for Istanbul would need known selection probabilities, selected and completed counts, and comparable resistant outcomes for its missing-result groups. Kenya's estimate applies only to its rapid-test-negative cohort and does not narrow the [Istanbul bounds](#istanbul-missing-results).
+
+</details>
+
+<a id="surv-t08-selective-verification"></a>
+
+<details open>
+<summary>Selective-verification adjustment in Zimbabwe</summary>
+
+[Gaffikin et al.](https://pubmed.ncbi.nlm.nih.gov/18827042/) reanalysed a Zimbabwe clinic study of women aged 25 to 55. The reference outcome was a high-grade cervical lesion or cancer, assessed by colposcopy with biopsy when indicated. Sensitivity counts positive screens among reference-positive women; specificity counts negative screens among reference-negative women.
+
+| Cohort and analysis | Sensitivity | Specificity |
+| --- | ---: | ---: |
+| Phase I, verified | 272/415 = 0.66 | 392/1,169 = 0.34 |
+| Phase I, weighted estimate | 0.20 | 0.80 |
+| Phase II, verified | 158/206 = 0.77 | 1,233/1,924 = 0.64 |
+
+[Trial Table 1](https://we.riseup.net/assets/360062/visual%2Binspection%2Bof%2Bcervix%2Bwith%2Bacetic%2Bacid.pdf#page=44) supplies the observed counts. Phase I verified 1,049 of 1,762 positive visual screens and 535 of 6,969 negative screens. Weights of 1,762/1,049 and 6,969/535 reproduce the reported adjusted estimates. Phase II is a separate cohort: 2,130 of 2,203 enrolled women had both results; 17 more had a reference result without a visual result.
+
+The [phase I plan](https://we.riseup.net/assets/360062/visual%2Binspection%2Bof%2Bcervix%2Bwith%2Bacetic%2Bacid.pdf#page=42) called for referral of every positive and every tenth negative visual screen, plus recall after an abnormal Pap result. Actual numbers selected through each route are not given in the cited table or abstract. Among negative visual screens, 254 of 715 Pap-positive women were verified, versus 255 of 5,967 Pap-negative women. This undermines treating verified women as representative based on visual status alone. The weighting calculation changes the estimated accuracy of the same screening test.
+
+For [Q02](#surv-q02-repeat-labs), adjustment needs eligibility rules and counts of eligible, selected and verified observations within each group and period, selection and completion probabilities, and comparable outcome counts. Every group needs a nonzero chance of verification and a defensible assumption that verified observations represent others in that group. [Istanbul](#istanbul-missing-results) lacks these ingredients for a defensible adjustment; its bounds and evidence state remain unchanged.
 
 </details>
 
