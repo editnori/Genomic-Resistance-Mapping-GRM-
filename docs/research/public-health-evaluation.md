@@ -36,6 +36,8 @@ Did observed *E. coli* resistance to cefepime change within the same performing 
 
 Evidence state: proposed comparison; no matched-lab result supplied here. The [GLASS manual](https://www.who.int/publications/i/item/9789240076600) supplies surveillance guidance. An answer needs verified lab identities in both collection periods, compatible counting and interpretation rules, resistant and susceptible counts, and linkage coverage. Keep the same labs and fixed weights in both periods. The result would describe those labs; population representativeness needs separate evidence.
 
+The [cefepime paper evidence](cefepime-surveillance.md) documents assays and interpretation rules for reporting projects. It does not establish a performing lab in both periods, so the matched-lab comparison remains proposed.
+
 ### SURV-Q03: Time-split errors
 
 Which later resistant observations did earlier-only training miss that mixed-date training caught, and which went the other way? This uses SURV-T03 and SURV-T06.
