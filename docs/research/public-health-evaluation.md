@@ -56,6 +56,12 @@ GRM [kept genomes from each archive project together](../study-split.md#folds), 
 
 For ampicillin/sulbactam, false calls on the 126 susceptible tests with an ID rose from 13 to 108. That increase of 95 exceeds the largest project's 83 genomes, so at least two archive projects contributed to the net increase. They could belong to the same study. [Project sizes](../../reference/study-split/datasets.tsv).
 
+<a id="study-project-five-draws"></a>
+
+Across draws 0 to 4, the [public subset counts](../../reference/study-split/subsets.tsv) give 155 to 186 net extra false resistance calls under study folds versus matched random folds among the same 2,982 susceptible observations with a BioProject ID. For the 126 ampicillin/sulbactam observations with an ID, the increase ranges from 87 to 95. The increase exceeds the largest project's 83 genomes in every draw, so at least two archive projects contributed in each draw.
+
+The five draws rearrange the same 3,151 susceptible genome-and-drug observations. The 169 observations without an ID add one net false call in draw 0 and partly offset the increase in each other draw; both subsets sum to the [full fit counts](../../reference/study-split/fits.tsv). These are repeated assignments of the same observations, and two archive projects can belong to one study. The tables do not name the contributing projects.
+
 <a id="promis-paired-outcomes"></a>
 
 <details open>
