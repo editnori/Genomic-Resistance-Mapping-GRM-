@@ -282,6 +282,20 @@ For this fixed random forest, pair the [published rows](https://github.com/editn
 
 Both error counts fell in 3 of 24 datasets, moved in opposite directions in 10 of 24, and rose together in 1 of 24. At least one count was unchanged in the remaining 10 datasets. These directions describe dataset totals across the two observed classes. They do not identify switches on the same individual test or measure a GRM release gain.
 
+<a id="errors-and-log-loss"></a>
+
+On these same 24 datasets, compare the change in all wrong calls (misses plus false calls) with the change in mean log loss after switching from earlier-only to mixed-date training. Cells count datasets, using the unrounded [fit values](../../reference/time-split/fits.tsv). Lower log loss means a smaller average penalty for the probabilities assigned to the lab outcomes.
+
+| Wrong calls | Lower log loss | Same log loss | Higher log loss |
+| --- | ---: | ---: | ---: |
+| Fewer | 10 | 0 | 4 |
+| Same | 1 | 0 | 2 |
+| More | 1 | 0 | 6 |
+
+The cells sum to 24 datasets. Four of the 14 datasets with fewer wrong calls had higher log loss. For *S. enterica* chloramphenicol, misses fell from 34 to 33 among 82 resistant tests, and false calls from 18 to 17 among 142 susceptible tests. That is 52 to 50 wrong calls on the same 224 tests, while mean log loss rose from 0.6321 to 0.7379. [Public counts and loss sums](../../reference/time-split/fits.tsv)
+
+Log loss uses probabilities, with [clipping](#score-calibration), whereas calls use the 0.5 cutoff. Scores can change without crossing that cutoff. The published [`time` contrast](../../reference/time-split/contrasts.tsv) has the opposite sign: earlier-only minus mixed-date. These aggregate results leave individual score changes and future performance unresolved.
+
 <a id="dataset-weighting"></a>
 
 The same [public counts](../../reference/time-split/fits.tsv) support two summaries of the error-rate change, mixed-date minus earlier-only. The equal-weight mean averages all 24 dataset changes, including ties. All 24 datasets contain observations in both classes. Pooling divides the change in total errors by the class total, giving more weight to datasets with more observations in that class. Changes below are in pp; negative values mean lower error rates.
