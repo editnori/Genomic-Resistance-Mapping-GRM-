@@ -20,6 +20,14 @@ The method IDs identify entries in this catalog. A method's use in a publication
 
 The CDC source describes age standardization, not a validation of the proposed lab comparison. Patient mix and testing can still change within a lab. Hu et al.'s results belong to their study. Descriptive paired counts alone do not justify a significance test when observations share studies or genomes.
 
+### Reporting comparisons
+
+[TRIPOD+AI (items 12e, 21 and 23a)](https://www.tripod-statement.org/wp-content/uploads/2024/04/TRIPODAI-Supplement.pdf) asks authors to explain comparison measures and criteria for better performance, state each analysis's sample size and outcome-event count, and report performance estimates with confidence intervals, including for key subgroups. [TRIPOD-Cluster (items 8f, 13a and 13b)](https://www.tripod-statement.org/wp-content/uploads/2020/03/TRIPOD_CLUSTER-EE.pdf#page=6) asks how variation across clusters was assessed and for overall and cluster-specific performance with uncertainty.
+
+A GRM species-and-drug dataset can span several studies; its error rate does not describe one hospital. For each observed class, GRM asks for four counts: both models correct, both wrong, only the first wrong, and only the second wrong. This is GRM's reporting choice; neither checklist explicitly requests those four cells.
+
+[Vali et al., Tables 4 and 5](https://onlinelibrary.wiley.com/doi/full/10.1002/jrsm.1469), illustrate this cross-classification: only 9 of 90 paired diagnostic studies supplied enough data for it. GRM's public totals below support bounds on these cells, but leave the exact paired counts unknown. Those feasible bounds have no confidence level; confidence intervals address sampling uncertainty.
+
 ## Questions
 
 An observed error is a call that disagrees with a recorded laboratory label on a stated observation set. A proposed comparison specifies what must be compared but supplies no result by itself. A demonstrated gain requires a measured improvement for a named comparison under its stated outcome and uncertainty rules. A favourable pooled count alone does not establish that gain.
@@ -171,6 +179,17 @@ The same [public counts](../../reference/time-split/fits.tsv) support two summar
 | False resistance | -4.15 | -3.07 |
 
 The pooled changes are `100 × (556 - 608) / 1,729` and `100 × (158 - 209) / 1,661`. Each dataset's change also matches [contrasts.tsv](../../reference/time-split/contrasts.tsv): its `time` contrast is earlier-only minus mixed-date for recall and specificity, which equals mixed-date minus earlier-only for the complementary error rates. These averages do not establish an improvement in every dataset or identify which individual tests changed.
+
+<a id="single-dataset-sensitivity"></a>
+
+Leaving out one dataset at a time tests how much these summaries depend on a single dataset. For each of the 24 omissions, recompute both summaries from the remaining 23 datasets in the [same public RF rows](../../reference/time-split/fits.tsv), without refitting. For each class, the pooled change is `100 × (remaining mixed errors - remaining earlier errors) / remaining class total`; the equal-weight change averages the 23 dataset rate differences, including ties. Each range below gives the smallest and largest changes across omissions, in pp.
+
+| Error rate | Pooled range | Equal-weight range |
+| --- | ---: | ---: |
+| Missed resistance | -4.66 to +0.85 | -6.95 to -1.56 |
+| False resistance | -4.62 to -1.60 | -5.03 to -2.79 |
+
+Removing *S. enterica* ciprofloxacin is the only omission that reverses the pooled drop in missed resistance: earlier-only training missed 521 of the remaining 1,642 resistant observations, and mixed-date training missed 535. In the omitted dataset, misses fell from 87 to 21 among 87 resistant observations. Those 66 fewer misses outweighed the 14 additional misses elsewhere. Pooled false resistance still falls after every omission, and both equal-weight error rates fall after all 24 omissions. These calculations reuse observed test results and establish no performance on future isolates.
 
 As a separate methods example, [Austin et al. (2016), section 3.2 and Table 2](https://repub.eur.nl/pub/94857/REPUB_94857_OA.pdf#page=5), studied one-year mortality prediction after heart-failure admission across 90 hospitals. They measured risk ranking with the c-statistic and combined hospital-specific performance using random-effects meta-analysis. Their overall estimates were similar across approaches, while performance varied between hospitals. This illustrates why variation across settings matters. Their clinical endpoint, ranking measure and random-effects method differ from GRM's error rates and equal-weight average; their estimates do not measure a GRM gain.
 
