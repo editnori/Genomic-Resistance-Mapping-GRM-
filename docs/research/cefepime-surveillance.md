@@ -4,7 +4,7 @@ Eight papers from four of six reporting projects name both the cefepime test and
 
 ## Cefepime methods
 
-The archive count uses one unambiguous, lab-reported susceptible or resistant result per isolate and drug before GRM's species cap. The records are for *E. coli* and cefepime in the six listed projects, grouped by collection year: 2016 through 2019 and 2020 through 2023. The evidence column gives each paper's own cohort, which can differ from its archive count. [BV-BRC fields][archive]
+The archive count uses one unambiguous, lab-reported susceptible or resistant result per isolate and drug before GRM's species cap. The records are for *E. coli* and cefepime, grouped by collection year: 2016 through 2019 and 2020 through 2023. The six projects were found after selection; project membership was not an inclusion filter. The evidence column gives each paper's own cohort, which can differ from its archive count. [BV-BRC fields][archive]
 
 | Reporting project | 2016-2019 | 2020-2023 | Cefepime evidence |
 |---|---:|---:|---|
@@ -18,6 +18,35 @@ The archive count uses one unambiguous, lab-reported susceptible or resistant re
 The Portuguese pork study used EUCAST epidemiological cutoffs for 139 isolates and cited v13.1 (2023). Alentejo cheese used epidemiological cutoffs for 55 isolates. Beira Baixa cheese cited breakpoint tables for 91 isolates. The cheese papers give EUCAST access dates in 2022 and 2024, respectively, without an edition. [Pork][pork] [Alentejo][alentejo] [Beira Baixa][beira]
 
 An epidemiological cutoff marks results outside the usual bacterial range. A clinical breakpoint addresses expected treatment response. Rochester's antibiogram matched both the BioSample and cefepime result for 9 earlier records, linking them to the testing lab. Portugal's wildlife roster linked 51 later records to isolates and supplied no cefepime results per entry. Lab coverage was 9 of 279 and 0 of 116. Per-test assay and edition coverage, and the change within the same labs under one clinical rule, remain unknown. [EUCAST definitions][eucast] [Rochester workbook][rochesterTable] [Portuguese Table S2][ptRoster] [WHO surveillance manual][who]
+
+<details open>
+<summary>Archive extraction and lab linkage</summary>
+
+The public records were retrieved on 10 December 2026, with results written at `2026-12-10T16:31:35Z`. Both [susceptibility records][archive] and [genome metadata][metadata] used `date_inserted <= 2026-11-05T19:09:59.999Z`. This is the archive insertion cutoff. It is separate from the December retrieval date and from the collection years used to form the two periods.
+
+The decoded `genome_amr` query and paging controls were:
+
+```text
+and(eq(evidence,"Laboratory Method"),eq(antibiotic,cefepime),le(date_inserted,2026-11-05T19:09:59.999Z))
+sort(+id)
+limit(4000,offset)
+```
+
+Advance `offset` from zero in pages of 4,000 test rows. Reconcile the pages with `Content-Range` and check that test `id` values are unique. The extraction returned 18,560 cefepime test rows across all taxa.
+
+1. Select candidate test rows if `taxon_id` is 562, `genome_name` starts with `Escherichia coli` without regard to case, or `genome_id` belongs to the [public release's E. coli/cefepime report][releaseReport]. This broad selection retained 6,478 test rows. The report's SHA-256 was `d127e4bf73a277012f27788984087ba697a2063105283ee8d66fc4382e0b5be4`.
+2. Join genome metadata by `genome_id`, using the union of candidate and release genome IDs. Apply the same insertion cutoff to the metadata. The union contained 6,027 unique IDs; all 6,027 had metadata, with none missing.
+3. For the final species filter, read `genome.species`, falling back to `genome.genome_name` when absent. Lowercase it, split on whitespace, and retain only records whose first two words are exactly `escherichia coli`.
+4. Group the test rows by `genome_id` for this one drug. Trim and lowercase `resistant_phenotype`. Map `r` and `resistant` to R, and `s` and `susceptible` to S. Keep a genome only when exactly one of R or S is present. Exclude groups with both or neither. Other interpretations do not supply a class: an intermediate result alongside only R retains R, and alongside only S retains S.
+5. Use only a four-digit `genome.collection_year`. Assign 2016 through 2019 inclusive to the earlier period and 2020 through 2023 inclusive to the later period. Count each retained genome once for cefepime, before the release species cap, and group by `bioproject_accession`.
+
+The project counts above sum to 279 earlier and 116 later records. Their overlap with the capped public release is 277 earlier and 112 later records. Those overlap counts use a different denominator from this archive extraction.
+
+A performing-lab link requires a named lab that performed susceptibility testing, plus a link from the archive record to the tested isolate and its cefepime result. [Rochester's paper][rochester] names UR Medicine Central Laboratory Clinical Microbiology. Trim leading and trailing whitespace from Excel cell text before comparing keys or interpretations. In the [workbook][rochesterTable], the nine earlier records' BioSamples match column C of the `Accession` sheet; columns A and B match the strain and project. The strain then matches column B of the `Antibiogram` sheet, and the cefepime interpretation in column Y agrees with the archive. The workbook's SHA-256 is `98b8e584856baca4593686731e4ed2dab1d3b2bcc205e092ab0b2b6ddf98ef29`.
+
+[Portugal's Table S2][ptRoster] matches 51 later isolate IDs but supplies neither a per-entry cefepime result nor a performing-lab link. Collection centers, submitters and unique local isolate codes cannot establish which lab performed the test. The verified links therefore remain 9 of 279 earlier and 0 of 116 later records. Zero means no link was established by the checked sources; the actual overlap of performing labs remains unknown.
+
+</details>
 
 <details open>
 <summary>Published error comparisons</summary>
@@ -46,6 +75,8 @@ Eligible sources were linked primary papers or supplements reporting cefepime te
 </details>
 
 [archive]: https://www.bv-brc.org/api/doc/genome_amr
+[metadata]: https://www.bv-brc.org/api/doc/genome
+[releaseReport]: https://genomicresistance.com/data/datasets/escherichia_coli__cefepime.json
 [rochester]: https://www.frontiersin.org/journals/microbiology/articles/10.3389/fmicb.2020.01747/full
 [pakistan]: https://www.frontiersin.org/journals/microbiology/articles/10.3389/fmicb.2019.03052/full
 [stlouis]: https://pmc.ncbi.nlm.nih.gov/articles/PMC6712402/
