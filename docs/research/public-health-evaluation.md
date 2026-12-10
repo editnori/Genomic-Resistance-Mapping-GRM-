@@ -323,6 +323,14 @@ The [newly deposited studies](../outside-study-results.md#revision-14) used revi
 
 Kilibwoni's sensitivity was 9/10 and specificity 989/990. Applying those fractions to Kebisoni's 609 microscopy-positive and 628 microscopy-negative patients gives `(609 × 9/10) / [(609 × 9/10) + (628 × 1/990)] = 99.9%`. This retrospective calculation assumes both fractions apply at the second clinic. Microscopy actually confirmed 554 of 774 positive rapid tests there (71.6%), so the estimate exceeds the observed share by 28.3 pp. The source sensitivity rests on only ten reference-positive patients.
 
+<a id="clinic-confirmation-uncertainty"></a>
+
+Equal-tailed 97.5% [Clopper-Pearson intervals](https://barestatistics.nl/uploads/1/1/7/9/11797954/clopper__pearson_1934.pdf) for Kenya's 9/10 sensitivity and 989/990 specificity give at least 95% simultaneous coverage by [Bonferroni's inequality](https://itl.nist.gov/div898/handbook/prc/section4/prc473.htm).
+
+Fixing Uganda's microscopy-positive count at 609 of 1,237 patients and substituting both lower limits and then both upper limits into the formula above gives a 95% confidence interval for expected confirmation of 98.7% to just under 100%. This assumes both Kenyan accuracy rates apply in Uganda.
+
+For the 554 of 774 positive rapid tests confirmed in Uganda, the separate 95% exact binomial confidence interval is 68.3% to 74.7% ([method](https://stat.ethz.ch/R-manual/R-devel/library/stats/html/binom.test.html)). Both calculations assume independent presentations and a common probability within each source reference class or target positive-test group. The source sampling range remains above the local interval under those assumptions. These separate intervals do not give a joint interval for the between-clinic difference or allow for changes in accuracy between sites.
+
 The detailed cells total 2,237 patients; the abstract says 2,241. The later Results error counts identify 609 as microscopy-positive, despite the opening sentence's rapid-test label. The cells reproduce the rates in [Figure 3](https://link.springer.com/article/10.1186/1475-2875-7-202/figures/3).
 
 This checks performance in another clinical population, unlike [fixing the mix of existing datasets](#fixed-dataset-mix) or [weighting selective verification](#surv-t08-selective-verification). For GRM, the calculation needs the resistant share in an independent clinic, a fixed model and cutoff, comparable lab labels, and sensitivity and specificity that apply there. Checking it needs the clinic's positive-call total and confirmed count, verified completely or through a documented representative sample. This descriptive example establishes neither a cause for the mismatch nor a GRM accuracy gain.
