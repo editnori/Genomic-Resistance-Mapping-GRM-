@@ -116,9 +116,13 @@ A performing-lab link requires a named lab that performed susceptibility testing
 
 The [refit diagnostic][diagnostic] selected dataset and model pairs whose lineage score fell below the AMRFinderPlus reference program. Of those pairs, 54 also have [study-split counts][fits]. The flag here means that `cause` in the [diagnostic table][flags] includes `absent`: no feature matched the reference program's training calls at the diagnostic's 0.95 agreement threshold in the folds assigned that cause. It does not measure lab-method quality.
 
-Of the 54 pairs, 23 belong to six species and model groups that contain both flagged and unflagged pairs. For each draw, pool each group's false calls and susceptible totals to calculate its false-resistance rate; use misses and resistant totals for its miss rate. Compare each rate's change from matched shuffles to whole-study testing. The flagged group's rate worsened more in 21 of 30 comparisons for false resistance and in 6 for misses. These six groups each reuse their tests for five draws. Of the other 31 pairs, 12 had more misses on every draw, 9 had more false calls every time and 1 had both. These groups were selected from earlier results; this comparison does not independently validate the flag.
+Six combinations of species and model include both flagged and unflagged pairs. Together they account for 23 of the 54 pairs. Within each combination, pool flagged pairs separately from unflagged pairs for each draw and each split. In each pool, divide false resistance calls by the number of susceptible tests and misses by the number of resistant tests. For each rate, subtract the matched-shuffle rate from the whole-study rate. Compare the change for flagged pairs with the change for unflagged pairs in the same draw.
 
-On the first draw, the random forest made 134 false calls under the shuffle and 318 under whole-study testing on the same 2,056 susceptible tests across five flagged *E. coli* drugs. That is a net difference of 184 errors. Both splits made zero errors on 1,095 susceptible amikacin tests, the sole comparison drug. Drug datasets can share genomes. [Public fit totals][fits]
+Each of the six combinations reuses its tests across five draws, giving 30 comparisons. The false-resistance rate rose more for flagged pairs than for unflagged pairs in 21 of the 30 comparisons. The miss rate rose more for flagged pairs in 6 of the 30.
+
+Of the remaining 31 pairs, 12 had more misses on every draw and 9 had more false calls on every draw. One pair had both. All 54 pairs were selected using earlier results, so this comparison does not independently validate the flag.
+
+On the first draw, the random forest made 134 false calls under the shuffle and 318 under whole-study testing on the same 2,056 susceptible tests across five flagged *E. coli* drugs. That is a net difference of 184 errors. Amikacin was the only unflagged drug in that group. Both splits made zero errors on its 1,095 susceptible tests. Drug datasets can share genomes. [Public fit totals][fits]
 
 <a id="time-study-coverage"></a>
 
