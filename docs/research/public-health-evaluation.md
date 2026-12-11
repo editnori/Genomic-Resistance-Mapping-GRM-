@@ -2,7 +2,7 @@
 
 GRM's public time-split record shows 608 missed resistant observations with earlier-only training and 556 with mixed-date training, on the same 1,729 resistant observations. That is a net difference of 52 misses. It does not identify how many observations changed in each direction. The worked example below rebuilds these counts from the [committed table](../../reference/time-split/fits.tsv).
 
-This catalog connects ten evaluation methods to four questions about prediction errors and surveillance coverage. It distinguishes published observations from proposed comparisons. It adds no experiment or claim of improved clinical performance. For completed work beyond these questions, use the [research and result index](../INDEX.md).
+This catalog connects eleven evaluation methods to four questions about prediction errors and surveillance coverage. It distinguishes published observations from proposed comparisons. It adds no experiment or claim of improved clinical performance. For completed work beyond these questions, use the [research and result index](../INDEX.md).
 
 ## Methods
 
@@ -20,6 +20,7 @@ The method IDs identify entries in this catalog. A method's use in a publication
 | SURV-T08 | [Adjustment for selective verification](#surv-t08-selective-verification) | Weight verified outcomes by the inverse chance of receiving a reference result within each group. For [Q02](#surv-q02-repeat-labs), this requires evidence about eligibility, selection and completion. The Zimbabwe example shows why grouping by one screening result can be insufficient. |
 | SURV-T09 | [Positive predictive value across clinics](#surv-t09-confirmation-across-clinics) | Apply one clinic's sensitivity and specificity to a second clinic's disease prevalence, then check the calculated confirmation rate against outcomes measured there. For [Q04](#surv-q04-candidate-comparison), this needs independent clinical outcomes. |
 | SURV-T10 | [Fixed-rule net benefit](#surv-t10-fixed-rule-net-benefit) | Value correct action flags and charge for unnecessary actions on the same observations. Compare fixed rules with acting on all or none, using an explicit common cost. The [Q03](#surv-q03-time-split-errors) example prices hypothetical laboratory reviews without changing the classification cutoff. |
+| SURV-T11 | [Recall including unanswered tests](#surv-t11-unanswered-tests) | Count detections among all eligible reference-positive cases, including those without an answer from the test being evaluated. Report recall among classified cases separately. For [Q04](#surv-q04-candidate-comparison), distinguish an unanswered test from a missing reference result or absent drug coverage. |
 
 The CDC source describes age standardization, not a validation of the proposed lab comparison. Patient mix and testing can still change within a lab. Hu et al.'s results belong to their study. Descriptive paired counts alone do not justify a significance test when observations share studies or genomes.
 
@@ -653,6 +654,30 @@ The two fixed rules apply to the same 3,390 observations: 1,729 with resistant a
 The [public arm totals](../../reference/time-split/arms.tsv) give a mixed-minus-earlier difference of `(52 + 51w) / 3390`. It is positive for every common nonnegative `w`. Mixed dates exceed both defaults when `556/1503 < w < 1173/158`, approximately 0.370 to 7.424; equality ties the corresponding default.
 
 This is retrospective arithmetic on archive labels. No review decision or patient outcome was measured. A genome can count under several drugs; uncertainty across studies needs paired study-level contrasts. A real review cost needs evidence about its incremental benefit and harm in the intended clinic.
+
+</details>
+
+<a id="surv-t11-unanswered-tests"></a>
+
+<details open>
+<summary>Recall including unanswered tests</summary>
+
+[Badertscher et al.](https://pmc.ncbi.nlm.nih.gov/articles/PMC9043399/#fig1) studied 319 consecutive cardiology patients in Basel. A simultaneous 12-lead electrocardiogram, read by cardiologists, identified atrial fibrillation (AF) in 34 patients and no AF in 285. Figure 1 gives the automated watch results:
+
+| Watch result | Reference AF | Reference no AF |
+| --- | ---: | ---: |
+| AF detected | 19 | 3 |
+| Negative call | 6 | 247 |
+| No automated call | 9 | 35 |
+| All patients | 34 | 285 |
+
+Sensitivity among classified recordings was 19/25 (76.0%). Among all 34 confirmed cases, the watch detected 19/34 (55.9%). The nine cases without an automated call were not negative calls. Across both reference classes, the algorithm gave no classification for 44 recordings. The study also had cardiologists interpret the recordings, a separate step from automated classification. These are patient counts from one clinical study.
+
+In GRM's [shared pilot comparison](#archive-method-coverage), lasso detected 575 of 693 lab-resistant genome-and-drug observations (83.0%) and called the other 118 susceptible. All 693 resistant and 1,423 susceptible observations received calls, so both ways of counting give the same recall. The four drugs were cefazolin, cefpodoxime, cephalothin and levofloxacin. The [label categories](../../reference/other-database/plan/PLAN.md#4-labels) and observations without usable reference labels remain separate.
+
+The [public table](../../reference/other-database/datasets.tsv) contains 11 pilot lasso rows; four meet the [comparison rule](../other-database-test.md#rule). Among the 25 pilot drug datasets eligible for the rule-based model, 21 have no lasso row and account for 7,218 lab-resistant observations. All 377 published dataset-and-model rows have zero `null_calls`. That field [counts missing model calls on observed R/S labels](../../scripts/other-database/record.py); it does not count absent dataset rows. Attributing an absent row to failed test attempts requires an attempt record. A genome can count under more than one drug.
+
+For [Q04](#independent-clinical-evaluation), define eligible specimens before counting results. Within each reference class, record resistant calls, susceptible calls, attempted tests with no answer and tests not attempted. Report drug coverage and any second-reader results separately. Eligible reference-positive cases without an answer remain in the all-case denominator. [T08](#surv-t08-selective-verification) addresses missing reference outcomes.
 
 </details>
 
