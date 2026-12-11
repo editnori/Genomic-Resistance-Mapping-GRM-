@@ -269,6 +269,30 @@ See [SURV-T10: fixed-rule net benefit](#surv-t10-fixed-rule-net-benefit) for hyp
 
 The existing [test-study coverage sensitivity](cefepime-surveillance.md#time-study-coverage) excludes the three datasets whose later test set came from one study. Earlier-only training still has more misses for each of the five models. That section gives the exact selection, arms and per-model counts from the public tables. The aggregate result persists under this exclusion. The paired table above gives the directional changes for the random forest in each included dataset.
 
+#### Which studies appeared after both training sets ended?
+
+Across all 24 bacteria–drug pairs, mixed-date training had fewer misses with the same or fewer false alarms in 7, fewer misses with more false alarms in 4, unchanged misses in 5 and more misses in 8. Both arms trained on the same number of records within each pair. The mixed-date arm could include records deposited after some of the tests.
+
+We checked the deposit dates against the two saved sets of predictions. Of the 3,390 test observations, 221 had a genome record deposited strictly after the last training genome in either arm. Of those, 194 came from studies whose **first** genome record for that species in the archived cohort also came after that day. We then checked the training labels. Every training record had a dated lab result matching its recorded class. In 23 of the 24 datasets the last matching label came after the last training genome. Requiring the study to appear after both the training genomes and their matching labels kept exactly the same 194 observations.
+
+| Studies first appearing after both training sets | Resistant tests | Missed with earlier-only training | Missed with mixed-date training | Susceptible tests | False alarms with earlier-only training | False alarms with mixed-date training |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| *P. aeruginosa*, levofloxacin (2 studies) | 27 | 5 | 4 | 12 | 4 | 3 |
+| *S. enterica*, sulfamethoxazole/trimethoprim (1 study) | 37 | 34 | 25 | 118 | 5 | 25 |
+| Total | 64 | 39 | 29 | 130 | 9 | 28 |
+
+For levofloxacin, mixed-date training caught one more resistant result and removed one false alarm. For sulfamethoxazole/trimethoprim, it caught nine more resistant results on balance and raised 20 more false alarms. The other 22 datasets had no qualifying study. In particular, the *E. coli*/cefepime example above contributes zero observations under this rule. All dates here refer to database deposits. Specimen collection and clinical use have different clocks. [Download the paired counts, dates and denominators for all 24 datasets](../../reference/time-split-paired-errors/date-eligible.tsv)
+
+The download includes the original tests (`original_test`), tests deposited after both arms' last training genome (`record_after_both`), and tests from studies first appearing after that day (`study_after_both`). These are nested groups. Each group has separate rows for resistant and susceptible lab results, including zero denominators. We checked the dates and training membership against the original folds and reproduced the 48 published class rows from the saved predictions. We added the label-date check after counting the genome-date groups. One pair of saved fits per dataset supports this comparison. The [staggered evaluation](../time-split-stagger.md) requires predictions from successive training cutoffs on the same later windows.
+
+#### What would count as an improvement on a fresh test?
+
+The next comparison needs two identified scoring models and a new batch. Before enrollment, record each model's checksum, training-data cutoff and decision threshold. Fix the list of bacteria–drug pairs that both models cover and the studies already present for each species. Use the first 90 consecutive UTC days starting at midnight after both models are frozen. Enroll each newly deposited genome once per covered drug if its study first appears for that species during the window. Timestamp both predictions, including any missing call, before the scoring team can see the lab result. Reconcile later lab results against the whole enrollment list and report missing results and calls by drug. For a claim about future patients, also record specimen collection or enrollment dates.
+
+For each bacteria–drug pair, the research criterion is fewer missed resistant results with no increase in false alarms on the same observations. Show both denominators, both directions of error change and study counts. A tradeoff or a tie stays visible. With a missing class, the pair has no verdict. Incomplete outcomes or calls leave performance on the entire eligible group unresolved.
+
+The fresh comparison has no enrolled cohort or verified pair of model files. The November deposit batch was already used in the outside-study evaluation. The [November overlap correction](../assumption-plan-corrections.md#last-test) and the [prediction contract](../prediction-contract.md) explain what the existing records establish.
+
 ### SURV-Q04: Candidate comparison
 
 Did a candidate improve on the current release on the same test lineages while keeping its correct resistant calls for each stated drug group? This uses SURV-T07 and SURV-T06.
