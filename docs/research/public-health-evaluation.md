@@ -92,6 +92,8 @@ Did observed *E. coli* resistance to cefepime change within the same performing 
 
 Evidence state: proposed comparison; no matched-lab result supplied here. The [GLASS manual](https://www.who.int/publications/i/item/9789240076600) supplies surveillance guidance. An answer needs verified lab identities in both collection periods, compatible counting and interpretation rules, resistant and susceptible counts, and linkage coverage. Keep the same labs and fixed weights in both periods. The result would describe those labs; population representativeness needs separate evidence.
 
+See [SURV-T08: selective verification](#surv-t08-selective-verification) for the evidence an adjustment for missing reference results would require in the repeat-lab comparison.
+
 The [cefepime paper evidence](cefepime-surveillance.md) documents assays and interpretation rules for reporting projects. It does not establish a performing lab in both periods, so the matched-lab comparison remains proposed. Its [assay-to-error check](cefepime-surveillance.md#assay-error-linkage) also explains why the published tables cannot identify which archive records were model errors under a verified assay and rule.
 
 <a id="continuous-reporting-labs"></a>
@@ -251,6 +253,8 @@ Which later resistant observations did earlier-only training miss that mixed-dat
 
 Evidence state: observed net error difference; directional pairing unresolved in the cited public table. The [time-split counts](../../reference/time-split/arms.tsv) support the example below. An answer needs four joint counts per dataset on that exact later test set, reproducing both arms' denominators and correct-call totals. A paired study-split result on susceptible observations answers a different question.
 
+See [SURV-T10: fixed-rule net benefit](#surv-t10-fixed-rule-net-benefit) for hypothetical laboratory review values and costs applied to the fixed time-split counts.
+
 The existing [test-study coverage sensitivity](cefepime-surveillance.md#time-study-coverage) excludes the three datasets whose later test set came from one study. Earlier-only training still has more misses for each of the five models. That section gives the exact selection, arms and per-model counts from the public tables. The aggregate result persists under this exclusion; the exact paired-change question remains unresolved.
 
 ### SURV-Q04: Candidate comparison
@@ -258,6 +262,8 @@ The existing [test-study coverage sensitivity](cefepime-surveillance.md#time-stu
 Did a candidate improve on the current release on the same test lineages while keeping its correct resistant calls for each stated drug group? This uses SURV-T07 and SURV-T06.
 
 Evidence state: retrospective aggregate comparison measured; reserved release test unmeasured. On the 242 species-and-drug datasets in the public stage-3 report, the reference is each dataset's revision 14 best learner, chosen by random-split balanced accuracy and scored on the lineage split. The candidate here excludes the rejected stage-3 step.
+
+For external candidate evaluation, see [SURV-T09: confirmation across clinics](#surv-t09-confirmation-across-clinics) and [SURV-T11: recall including unanswered tests](#surv-t11-unanswered-tests). These paper examples do not establish a GRM result.
 
 | Observation | Revision 14 | Revision 15 candidate |
 | --- | ---: | ---: |
