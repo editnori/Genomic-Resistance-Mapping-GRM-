@@ -30,7 +30,7 @@ The CDC source describes age standardization, not a validation of the proposed l
 
 A GRM species-and-drug dataset can span several studies; its error rate does not describe one hospital. For each observed class, GRM asks for four counts: both models correct, both wrong, only the first wrong, and only the second wrong. This is GRM's reporting choice; neither checklist explicitly requests those four cells.
 
-[Vali et al., Tables 4 and 5](https://onlinelibrary.wiley.com/doi/full/10.1002/jrsm.1469), illustrate this cross-classification: only 9 of 90 paired diagnostic studies supplied enough data for it. GRM's public totals below support bounds on these cells, but leave the exact paired counts unknown. Those feasible bounds have no confidence level; confidence intervals address sampling uncertainty.
+[Vali et al., Tables 4 and 5](https://onlinelibrary.wiley.com/doi/full/10.1002/jrsm.1469), illustrate this cross-classification: only 9 of 90 paired diagnostic studies supplied enough data for it. The study and time-split totals below give bounds on these cells. The [candidate comparison](#surv-q04-candidate-comparison) reports all four cells from matched development observations. Those feasible bounds have no confidence level; confidence intervals address sampling uncertainty.
 
 ### Reader map
 
@@ -41,6 +41,7 @@ Use these links to find what each result counts and what information is still mi
 | [Missing test results](#istanbul-missing-results), [Q02](#surv-q02-repeat-labs) | Outside GRM, one *E. coli* urine isolate per child's hospitalization in Istanbul: 101 eligible isolates in 2019-2020 and 143 in 2024-2025. | Missing-outcome bounds cover the eligible cohorts. The confidence interval addresses sampling uncertainty among only the 12 earlier and 41 later tested isolates. | Results under the same interpretation rule for the 89 earlier and 102 later isolates without cefepime results. |
 | [Score calibration](#score-calibration), [Q03](#surv-q03-time-split-errors) and [Q01](#surv-q01-study-errors) | Genome-and-drug observations in a score band. | For earlier-only *K. pneumoniae* tigecycline, the group with a score at or below 0.0001 contains one resistant lab result; its total is bounded at 4 to 55 observations. | Across the full score range: band limits, test counts, resistant counts and sums of original scores, per dataset, arm and draw. |
 | [Confirmed resistant calls](#confirmed-resistant-calls), [susceptible calls](#confirmed-susceptible-calls), [Q03](#surv-q03-time-split-errors) | Genome-and-drug observations called resistant at or above 0.5, or susceptible below 0.5, separately in each arm. Recall uses all 1,729 lab-resistant observations. | Resistant labels match 1,121 of 1,330 earlier-only calls and 1,173 of 1,331 mixed-date calls. Two earlier-only datasets have no resistant calls and no measured confirmation percentage. | For another population: totals and lab-label counts in each call group. For Q03's exact miss switches: paired calls on the same lab-resistant observations. |
+| [Candidate errors](#surv-q04-candidate-comparison), Q04 | One genome and drug, scored by both versions on the same development fold. | Across 242 datasets the candidate corrected 2,873 resistant misses and introduced 438. It also corrected 1,489 false resistance calls and introduced 1,790. | The reserved release evaluation. |
 
 ## Questions
 
@@ -261,21 +262,26 @@ The existing [test-study coverage sensitivity](cefepime-surveillance.md#time-stu
 
 Did a candidate improve on the current release on the same test lineages while keeping its correct resistant calls for each stated drug group? This uses SURV-T07 and SURV-T06.
 
-Evidence state: retrospective aggregate comparison measured; reserved release test unmeasured. On the 242 species-and-drug datasets in the public stage-3 report, the reference is each dataset's revision 14 best learner, chosen by random-split balanced accuracy and scored on the lineage split. The candidate here excludes the rejected stage-3 step.
+Evidence state: paired development errors measured for both lab classes. The reserved release test remains unmeasured. On the 242 species-and-drug datasets in the public stage-3 report, the reference is each dataset's revision 14 best learner, chosen by random-split balanced accuracy and scored on the lineage split. The candidate here excludes the rejected stage-3 step.
 
 For external candidate evaluation, see [SURV-T09: confirmation across clinics](#surv-t09-confirmation-across-clinics) and [SURV-T11: recall including unanswered tests](#surv-t11-unanswered-tests). These paper examples do not establish a GRM result.
 
-| Observation | Revision 14 | Revision 15 candidate |
-| --- | ---: | ---: |
-| Resistant tests called resistant | 69,110 of 81,900 | 71,545 of 81,900 |
-| Resistant tests missed | 12,790 of 81,900 | 10,355 of 81,900 |
-| Susceptible tests called resistant | 7,897 of 107,955 | Public count unavailable |
+Across all 242 development datasets, revision 15 missed 2,435 fewer resistant observations and made 301 more false resistance calls than revision 14. The table counts errors that changed in each direction. A correction means only revision 14 was wrong. A new error means only revision 15 was wrong.
 
-The net difference is 2,435 fewer misses. The [stage-3 decision table](../../reference/stage3-decision/decision.tsv), primary row, reports 16 datasets with fewer correct resistant results for this candidate than for the reference. Each must contribute at least one new miss. Across these counted observations, that means at least 16 new misses and at least 2,451 corrected misses: corrected minus new equals 2,435. A new miss is a resistant observation the reference got right and the candidate missed; a corrected miss is the reverse. These are lower bounds. The public margins do not give exact paired totals. A genome tested for several drugs contributes to each drug dataset. The missing candidate false-call count leaves the susceptible-error comparison unresolved.
+| Development datasets | Lab result | Both correct | Corrected | New errors | Both wrong | Observations |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| All 242 | Resistant | 68,672 | 2,873 | 438 | 9,917 | 81,900 |
+| All 242 | Susceptible | 98,268 | 1,489 | 1,790 | 6,408 | 107,955 |
+| 34 covered last-line pairs | Resistant | 6,057 | 412 | 0 | 1,200 | 7,669 |
+| 34 covered last-line pairs | Susceptible | 13,482 | 0 | 495 | 1,219 | 15,196 |
 
-The source is the [revision 14 release's `index.json`](https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/releases/tag/data-rev14-274-20261112), identified by its [published checksum](../../reference/release-summary/README.md#inputs). Match its `species` and `antibiotic` to the [public learner-overlap roster](../../reference/learner-overlap/datasets.tsv), then apply the [stage-3 coverage exclusions](../../reference/stage3-decision/coverage.tsv): *M. tuberculosis*, *S. haemolyticus*, and *S. aureus* rifampin. This leaves 242 datasets in 21 species. For each, use `best_learner`'s lineage sensitivity times `n_resistant` for correct calls and lineage `me` times `n - n_resistant` for false calls, rounding each product to its integer count before summing. The candidate counts come from `resistant_correct_without`, `resistant_total` and `fewer_resistant_without` in the decision table's primary row.
+Across all 242 datasets, resistant misses fell from 12,790 to 10,355. False resistance calls rose from 7,897 to 8,198. Despite the pooled reduction in misses, 16 datasets had fewer correct resistant calls under the candidate, as recorded in the [stage-3 decision table](../../reference/stage3-decision/decision.tsv) under `fewer_resistant_without`. The four cells in each row sum to its class denominator. A genome tested for several drugs contributes to each drug dataset. [Counts by dataset and lab class](../../reference/candidate-paired-errors/development.tsv)
 
-The separate [net gain of 373 correct resistant calls](../stage3-result.md) compares the candidate with and without the optional stage-3 step. That step was rejected. Neither comparison supplies a result for the reserved release test. The public [source record](../../reference/stage3-decision/README.md) also explains why the full candidate construction and per-dataset results cannot be independently rebuilt from these aggregates.
+Within the covered last-line subset, the candidate kept all 6,057 resistant calls the release got right and corrected 412 earlier misses. It also introduced 495 false resistance calls and corrected none of the earlier 1,219. The subset is included in the full 242. It covers 34 of the project's 35 species-and-drug pairs and all 14 drugs. *M. tuberculosis* with linezolid was outside the comparison because the program had no organism option for that species. The project defined the roster after seeing earlier development results and before this paired comparison. [Counts for the covered last-line subset](../../reference/candidate-paired-errors/last-line.tsv) · [Coverage exclusions](../../reference/stage3-decision/coverage.tsv)
+
+The audit matched both versions on dataset, sample and outer lineage fold using the same recorded lab class. It reconstructed the candidate calls from the stored component calls and fold choices. All 189,855 eligible observations had both calls. Across all 484 dataset-and-class rows, both versions' error totals matched the recorded development results. The revision 14 errors and denominators also matched the [release index](https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/releases/tag/data-rev14-274-20261112) after applying the coverage exclusions to the [release roster](../../reference/learner-overlap/datasets.tsv). These counts measure agreement with recorded lab labels on development observations. They do not measure clinical benefit or performance on future samples.
+
+The separate [net gain of 373 correct resistant calls](../stage3-result.md) compares the candidate with and without the optional stage-3 step. That step was rejected. Neither comparison supplies a result for the reserved release test. The public [source record](../../reference/stage3-decision/README.md) also explains which inputs would be needed to reproduce the original stage-3 comparison.
 
 <a id="independent-clinical-evaluation"></a>
 
