@@ -30,7 +30,7 @@ The CDC source describes age standardization, not a validation of the proposed l
 
 A GRM species-and-drug dataset can span several studies; its error rate does not describe one hospital. For each observed class, GRM asks for four counts: both models correct, both wrong, only the first wrong, and only the second wrong. This is GRM's reporting choice; neither checklist explicitly requests those four cells.
 
-[Vali et al., Tables 4 and 5](https://onlinelibrary.wiley.com/doi/full/10.1002/jrsm.1469), illustrate this cross-classification: only 9 of 90 paired diagnostic studies supplied enough data for it. The study and time-split totals below give bounds on these cells. The [candidate comparison](#surv-q04-candidate-comparison) reports all four cells from matched development observations. Those feasible bounds have no confidence level; confidence intervals address sampling uncertainty.
+[Vali et al., Tables 4 and 5](https://onlinelibrary.wiley.com/doi/full/10.1002/jrsm.1469), illustrate this cross-classification: only 9 of 90 paired diagnostic studies supplied enough data for it. Separate arm totals give bounds on these cells, as in the time-split example below. The [study comparison](#surv-q01-study-errors) now reports the observed cells for six datasets. The [candidate comparison](#surv-q04-candidate-comparison) reports all four cells from matched development observations. Those feasible bounds have no confidence level; confidence intervals address sampling uncertainty.
 
 ### Reader map
 
@@ -51,9 +51,11 @@ An observed error is a call that disagrees with a recorded laboratory label on a
 
 Did the whole-study and matched random splits wrongly call the same susceptible *E. coli* observations resistant? This uses SURV-T01, SURV-T02 and SURV-T06.
 
-Evidence state: published arm totals; paired comparison not established by the cited public record. The [study-split table](../../reference/study-split/fits.tsv) records each arm's confusion counts. An answer needs four joint error counts on the same susceptible observations per dataset and draw. They must sum to the susceptible denominator and reproduce both published false-resistant totals. A shared study key is needed to count study coverage; a fold number alone cannot do so.
+Evidence state: paired errors measured for the random forest on six *E. coli* drug datasets in five draws. Each row counts the same lab-susceptible observations under whole-study folds and a matched random split. A resistant call on one of these observations is a false alarm. [Download all 30 paired rows](../../reference/study-split-paired-errors/counts.tsv)
 
-For random forest on *E. coli* ampicillin/sulbactam, draw 0, the public table gives 108 false resistance calls under `study-d0` and 15 under `matched-d0`. Both have 141 susceptible observations (`fp + tn`). Taking the matched split as the reference, let O count observations called resistant by both arms. The margins allow O from 0 to 15. Newly false calls are 108 minus O, hence 93 to 108; corrected calls are 15 minus O, hence 0 to 15. Every feasible pairing has 93 net additional errors. These ranges are coupled through O; the public totals do not select an exact pairing.
+For ampicillin/sulbactam in draw 0, both splits falsely called 11 of the 141 susceptible observations resistant. The study split alone made 97 false calls, the matched split alone made four, and both correctly called the remaining 29 susceptible. That gives 108 false calls under the study split and 15 under the matched split. The net increase of 93 includes errors that changed in both directions.
+
+The four cells in each row sum to the susceptible denominator and reproduce both [published false-call totals](../../reference/study-split/fits.tsv). Those totals determine the paired cells in nine of the 30 rows. Matching the saved calls on the same observations resolves the other 21. The five draws reuse observations and a genome can contribute under several drugs. A shared study key is needed to count study coverage.
 
 In general, for A false calls under study testing, B under matched testing, and the same N susceptible observations, the shared-error count lies from `max(0, A + B - N)` to `min(A, B)`. Subtract that shared count from A and B to obtain newly false and corrected calls. This bound uses only the published margins.
 
@@ -83,7 +85,7 @@ Each cell counts men. The middle columns count errors MRI corrected or introduce
 
 These cells derive from [Table 9](https://repository.icr.ac.uk/server/api/core/bitstreams/16c3a885-d869-4b2c-a066-dc4632f94907/content#page=58), [Table 11](https://repository.icr.ac.uk/server/api/core/bitstreams/16c3a885-d869-4b2c-a066-dc4632f94907/content#page=60) and [Figure 44's observed biopsy counts without MRI guidance](https://repository.icr.ac.uk/server/api/core/bitstreams/16c3a885-d869-4b2c-a066-dc4632f94907/content#page=166), and reproduce [Table 46](https://repository.icr.ac.uk/server/api/core/bitstreams/16c3a885-d869-4b2c-a066-dc4632f94907/content#page=162).
 
-Standard biopsy versus MRI gives 119 versus 17 misses and 13 versus 205 false positives. The 102 fewer misses include 108 corrections and 6 new misses; the 192 more false positives include 195 new errors and 3 corrections. Marginal totals alone do not supply these directional counts. This outside example illustrates [Q01's reporting need](#surv-q01-study-errors); GRM's paired counts remain unresolved.
+Standard biopsy versus MRI gives 119 versus 17 misses and 13 versus 205 false positives. The 102 fewer misses include 108 corrections and 6 new misses; the 192 more false positives include 195 new errors and 3 corrections. Marginal totals alone do not supply these directional counts. The [GRM study-split comparison](#surv-q01-study-errors) applies the same four-cell accounting to false resistance calls.
 
 </details>
 
