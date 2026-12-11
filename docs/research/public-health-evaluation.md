@@ -1,6 +1,6 @@
 # Public-health evaluation catalog
 
-GRM's public time-split record shows 608 missed resistant observations with earlier-only training and 556 with mixed-date training, on the same 1,729 resistant observations. That is a net difference of 52 misses. It does not identify how many observations changed in each direction. The worked example below rebuilds these counts from the [committed table](../../reference/time-split/fits.tsv).
+GRM's public time-split record shows 608 missed resistant observations with earlier-only training and 556 with mixed-date training, on the same 1,729 resistant observations. That is a net difference of 52 misses. The [paired counts](#surv-q03-time-split-errors) show that mixed-date training corrected 139 misses and introduced 87. The worked example below rebuilds the two arm totals from the [committed table](../../reference/time-split/fits.tsv).
 
 This catalog connects eleven evaluation methods to four questions about prediction errors and surveillance coverage. It distinguishes published observations from proposed comparisons. It adds no experiment or claim of improved clinical performance. For completed work beyond these questions, use the [research and result index](../INDEX.md).
 
@@ -40,7 +40,7 @@ Use these links to find what each result counts and what information is still mi
 | --- | --- | --- | --- |
 | [Missing test results](#istanbul-missing-results), [Q02](#surv-q02-repeat-labs) | Outside GRM, one *E. coli* urine isolate per child's hospitalization in Istanbul: 101 eligible isolates in 2019-2020 and 143 in 2024-2025. | Missing-outcome bounds cover the eligible cohorts. The confidence interval addresses sampling uncertainty among only the 12 earlier and 41 later tested isolates. | Results under the same interpretation rule for the 89 earlier and 102 later isolates without cefepime results. |
 | [Score calibration](#score-calibration), [Q03](#surv-q03-time-split-errors) and [Q01](#surv-q01-study-errors) | Genome-and-drug observations in a score band. | For earlier-only *K. pneumoniae* tigecycline, the group with a score at or below 0.0001 contains one resistant lab result; its total is bounded at 4 to 55 observations. | Across the full score range: band limits, test counts, resistant counts and sums of original scores, per dataset, arm and draw. |
-| [Confirmed resistant calls](#confirmed-resistant-calls), [susceptible calls](#confirmed-susceptible-calls), [Q03](#surv-q03-time-split-errors) | Genome-and-drug observations called resistant at or above 0.5, or susceptible below 0.5, separately in each arm. Recall uses all 1,729 lab-resistant observations. | Resistant labels match 1,121 of 1,330 earlier-only calls and 1,173 of 1,331 mixed-date calls. Two earlier-only datasets have no resistant calls and no measured confirmation percentage. | For another population: totals and lab-label counts in each call group. For Q03's exact miss switches: paired calls on the same lab-resistant observations. |
+| [Confirmed resistant calls](#confirmed-resistant-calls), [susceptible calls](#confirmed-susceptible-calls), [Q03](#surv-q03-time-split-errors) | Genome-and-drug observations called resistant at or above 0.5, or susceptible below 0.5, separately in each arm. Recall uses all 1,729 lab-resistant observations. | Resistant labels match 1,121 of 1,330 earlier-only calls and 1,173 of 1,331 mixed-date calls. Two earlier-only datasets have no resistant calls and no measured confirmation percentage. | For another population: totals and lab-label counts in each call group. |
 | [Candidate errors](#surv-q04-candidate-comparison) and [changes by dataset](#paired-errors-by-dataset), Q04 | One genome and drug, scored by both versions on the same development fold. | Across 242 datasets the candidate corrected 2,873 resistant misses and introduced 438. It also corrected 1,489 false resistance calls and introduced 1,790. | The reserved release evaluation. |
 
 ## Questions
@@ -254,11 +254,20 @@ Two other focused-search reports lack two dated cefepime counts: [Mexico City's 
 
 Which later resistant observations did earlier-only training miss that mixed-date training caught, and which went the other way? This uses SURV-T03 and SURV-T06.
 
-Evidence state: observed net error difference; directional pairing unresolved in the cited public table. The [time-split counts](../../reference/time-split/arms.tsv) support the example below. An answer needs four joint counts per dataset on that exact later test set, reproducing both arms' denominators and correct-call totals. A paired study-split result on susceptible observations answers a different question.
+Evidence state: paired errors measured for the random forest on all 3,390 later genome-and-drug observations. Both arms exclude the test studies. The earlier-only arm trains on earlier records, and the mixed-date arm trains on earlier and later records. Each row below compares their calls on the same observations against the recorded lab class. A correction means only the earlier-only arm was wrong. A new error means only the mixed-date arm was wrong. [Download the 48 dataset-and-class rows](../../reference/time-split-paired-errors/counts.tsv)
+
+| Lab class | Both correct | Corrected | New errors | Both wrong | Observations |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Resistant | 1,034 | 139 | 87 | 469 | 1,729 |
+| Susceptible | 1,410 | 93 | 42 | 116 | 1,661 |
+
+Mixed-date training corrected 139 misses and introduced 87, giving 52 fewer misses overall. It corrected 93 false resistance calls and introduced 42, giving 51 fewer false calls. These counts reproduce both [published arm totals](../../reference/time-split/arms.tsv). A genome tested for multiple drugs contributes under each drug.
+
+For *E. coli* and cefepime, both arms correctly called 12 of 26 resistant observations and missed five. Mixed-date training corrected the other nine misses and introduced none. Among the 92 susceptible observations, the two arms agreed on every call: both correctly called 89 susceptible and falsely called three resistant. These counts describe the saved calls on this retrospective test set.
 
 See [SURV-T10: fixed-rule net benefit](#surv-t10-fixed-rule-net-benefit) for hypothetical laboratory review values and costs applied to the fixed time-split counts.
 
-The existing [test-study coverage sensitivity](cefepime-surveillance.md#time-study-coverage) excludes the three datasets whose later test set came from one study. Earlier-only training still has more misses for each of the five models. That section gives the exact selection, arms and per-model counts from the public tables. The aggregate result persists under this exclusion; the exact paired-change question remains unresolved.
+The existing [test-study coverage sensitivity](cefepime-surveillance.md#time-study-coverage) excludes the three datasets whose later test set came from one study. Earlier-only training still has more misses for each of the five models. That section gives the exact selection, arms and per-model counts from the public tables. The aggregate result persists under this exclusion. The paired table above gives the directional changes for the random forest in each included dataset.
 
 ### SURV-Q04: Candidate comparison
 
@@ -440,7 +449,7 @@ For this fixed random forest, pair the [published rows](https://github.com/editn
 | Tied | 3 | 2 | 0 |
 | Rose | 6 | 1 | 1 |
 
-Both error counts fell in 3 of 24 datasets, moved in opposite directions in 10 of 24, and rose together in 1 of 24. At least one count was unchanged in the remaining 10 datasets. These directions describe dataset totals across the two observed classes. They do not identify switches on the same individual test or measure a GRM release gain.
+Both error counts fell in 3 of 24 datasets, moved in opposite directions in 10 of 24, and rose together in 1 of 24. At least one count was unchanged in the remaining 10 datasets. These directions describe dataset totals across the two observed classes. The [paired time-split table](#surv-q03-time-split-errors) counts switches on the same tests. This development comparison does not measure a release gain.
 
 <a id="errors-and-log-loss"></a>
 
@@ -519,11 +528,11 @@ For the resistant class, the pooled table sums `tp`, `fn` and `test_resistant` i
 
 Let A count observations missed only by earlier-only training, and B those missed only by mixed-date training. The pooled totals establish A minus B = 52. They do not determine A, B, or the number both arms missed.
 
-Using [each dataset's counts](../../reference/time-split/fits.tsv) gives tight feasible bounds of 119 to 376 observations missed only by earlier-only training and 67 to 324 missed only by mixed-date training. Both directions occurred among the 1,729 observations. These bounds carry no confidence level. The shared-miss count can range from 232 to 489. Subtracting that same count from 608 and 556 gives paired endpoints (119, 67) and (376, 324), each separated by 52. Exact pairing remains unknown.
+Using [each dataset's counts](../../reference/time-split/fits.tsv) gives tight feasible bounds of 119 to 376 observations missed only by earlier-only training and 67 to 324 missed only by mixed-date training. Both directions occurred among the 1,729 observations. These bounds carry no confidence level. The shared-miss count can range from 232 to 489. Subtracting that same count from 608 and 556 gives paired endpoints (119, 67) and (376, 324), each separated by 52. The [observed pairing](#surv-q03-time-split-errors) gives 139 earlier-only misses, 87 mixed-date-only misses and 469 shared misses.
 
 Among the 1,661 susceptible observations, mixed-date training made 51 fewer false resistance calls: 158 versus 209. The [existing per-arm counts](../time-split.md#per-arm) give the correct susceptible calls; `tn + fp` in each of the 24 paired dataset rows verifies the common susceptible denominator.
 
-The per-dataset margins give tight feasible bounds of 79 to 205 false calls only under earlier-only training and 28 to 154 only under mixed-date training. Thus both corrected and new false calls occurred. Shared false calls range from 4 to 130. Subtracting the same shared count from 209 and 158 gives paired endpoints (79, 28) and (205, 154), each separated by 51. These bounds carry no confidence level and leave the exact paired counts unknown.
+The per-dataset margins give tight feasible bounds of 79 to 205 false calls only under earlier-only training and 28 to 154 only under mixed-date training. Thus both corrected and new false calls occurred. Shared false calls range from 4 to 130. Subtracting the same shared count from 209 and 158 gives paired endpoints (79, 28) and (205, 154), each separated by 51. These bounds carry no confidence level. The [observed pairing](#surv-q03-time-split-errors) gives 93 earlier-only false calls, 42 mixed-date-only false calls and 116 shared false calls.
 
 Both summaries are descriptive point estimates. The original analysis summarizes differences over datasets, with uncertainty across species. First-public date, study composition, place and laboratory methods can vary together, so this contrast does not isolate a biological cause or establish prospective performance. Those limits are part of the [published evaluation](../time-split.md#limits).
 
@@ -629,7 +638,7 @@ This is a retrospective sensitivity check. Fixing dataset weights does not fix w
 
 <a id="paired-confirmation-uncertainty"></a>
 
-The +2.16 pp difference across the 22 common datasets remains descriptive. The [public class totals](../../reference/time-split/fits.tsv) determine how many observations both arms called resistant in 4 of 44 dataset/class groups; 40 remain unresolved. One shared-call count per unresolved group would complete those paired tables.
+The +2.16 pp difference across the 22 common datasets remains descriptive. The [public class totals](../../reference/time-split/fits.tsv) determine how many observations both arms called resistant in 4 of 44 dataset/class groups; the other 40 require paired observations. The [paired time-split table](#surv-q03-time-split-errors) now supplies every group: shared resistant calls are both correct in the resistant class and both wrong in the susceptible class.
 
 An interval must also account for [shared genomes and studies](../time-split.md#method). For uncertainty across genomes, keep all drug results for each genome together. For uncertainty across independent studies, keep each study's genomes and drug results together. The public margins supply neither these grouped paired counts nor the covariances needed for an interval. Keep the earlier-call weights fixed for uncertainty about this particular mix. If the mix is also sampled, recalculate weights within each sample.
 
@@ -657,7 +666,7 @@ All 24 datasets have susceptible calls in both arms. The primary comparison keep
 
 The restriction already reverses the sign before weighting. It excludes *K. pneumoniae* tigecycline and *S. enterica* ciprofloxacin, which contributed 132 resistant labels among 230 earlier susceptible calls and 50 among 144 mixed-date calls. Those groups are part of the full 2,060 and 2,059 call totals.
 
-Both arms tested the same 1,729 lab-resistant and 1,661 lab-susceptible genome-and-drug observations. Their susceptible-call groups can contain different observations, even with fixed dataset weights. A genome tested against several drugs counts under each drug. These descriptive results do not identify individual call switches or establish clinical performance elsewhere.
+Both arms tested the same 1,729 lab-resistant and 1,661 lab-susceptible genome-and-drug observations. Their susceptible-call groups can contain different observations, even with fixed dataset weights. A genome tested against several drugs counts under each drug. The [paired counts](#surv-q03-time-split-errors) report switches by dataset and class. Performance in another clinical population remains unmeasured.
 
 <a id="surv-t10-fixed-rule-net-benefit"></a>
 

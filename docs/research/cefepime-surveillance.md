@@ -126,7 +126,7 @@ All five models missed 17 to 83 more of 1,729 resistant tests across 24 datasets
 
 This leaves 21 datasets and 1,644 resistant observations per model. The extra misses under `past` are CART 82, GBT 36, lasso 18, random forest 52, and SCM 50. The direction therefore persists without the three single-study datasets. This is a sensitivity of aggregate errors, not independent replication or exact paired changes. Dates mark first public deposit. [Time comparison][time]
 
-These results describe errors in the existing evaluations. They use published per-arm totals, which leave changes to individual calls unresolved. A verified gain requires a candidate to improve on the release on the same reserved tests under an agreed rule. GRM's literature review links Hu and colleagues' evaluation of splits across 78 species and drug datasets. The public-health catalog connects split choice and lab coverage to different decisions. [Literature review][review] [Hu et al.][hu] [Repeat-lab question in the evaluation catalog][catalog]
+These results describe errors in the existing evaluations. The [paired time-split counts](public-health-evaluation.md#surv-q03-time-split-errors) also show how many false calls and misses changed in each direction for the random forest. A verified gain requires a candidate to improve on the release on the same reserved tests under an agreed rule. GRM's literature review links Hu and colleagues' evaluation of splits across 78 species and drug datasets. The public-health catalog connects split choice and lab coverage to different decisions. [Literature review][review] [Hu et al.][hu] [Repeat-lab question in the evaluation catalog][catalog]
 
 </details>
 
