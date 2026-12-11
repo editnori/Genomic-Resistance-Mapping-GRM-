@@ -655,6 +655,14 @@ The [public arm totals](../../reference/time-split/arms.tsv) give a mixed-minus-
 
 This is retrospective arithmetic on archive labels. No review decision or patient outcome was measured. A genome can count under several drugs; uncertainty across studies needs paired study-level contrasts. A real review cost needs evidence about its incremental benefit and harm in the intended clinic.
 
+<a id="measured-diagnostic-impact"></a>
+
+In [FAMOUS-NSTEMI (Table 3)](https://pmc.ncbi.nlm.nih.gov/articles/PMC4291317/#EHU338TB3), 350 patients with a recent non-ST-elevation heart attack were randomized at six UK hospitals. Both groups had fractional flow reserve measured, a test of how much a coronary narrowing limits blood flow. Clinicians saw the result with management guidance, or used usual angiographic care with the result concealed.
+
+During the index admission, medical treatment without a procedure to restore blood flow was chosen for 40 of 176 patients (22.7%) with disclosure and 23 of 174 (13.2%) with concealment: +9.5 pp, with a reported 95% confidence interval of +1.4 to +17.7 pp. The table retains all assigned patients, including decisions that did not follow the assigned strategy; 171 of 176 and 173 of 174 followed it, respectively.
+
+The trial recorded too few cardiac events over 12 months to establish a patient health benefit. GRM's flags are observed model outputs; the reviews and their assigned values above are hypothetical. No actual GRM reviews or patient outcomes were measured.
+
 </details>
 
 <a id="surv-t11-unanswered-tests"></a>
