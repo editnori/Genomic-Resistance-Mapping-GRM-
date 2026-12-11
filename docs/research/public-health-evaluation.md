@@ -283,6 +283,23 @@ The audit matched both versions on dataset, sample and outer lineage fold using 
 
 The separate [net gain of 373 correct resistant calls](../stage3-result.md) compares the candidate with and without the optional stage-3 step. That step was rejected. Neither comparison supplies a result for the reserved release test. The public [source record](../../reference/stage3-decision/README.md) also explains which inputs would be needed to reproduce the original stage-3 comparison.
 
+<a id="paired-errors-by-dataset"></a>
+
+**Changes by dataset**
+
+Count each of the 242 species-and-drug datasets once. Within each lab class, subtract corrected errors from new errors to compare the candidate with the release. A negative difference means fewer errors. The rows show changes in missed resistance and the columns show changes in false resistance calls. [Full paired counts](../../reference/candidate-paired-errors/development.tsv)
+
+| Missed resistance | Fewer false calls | Same number of false calls | More false calls | Datasets |
+| --- | ---: | ---: | ---: | ---: |
+| Fewer misses | 20 | 14 | 51 | 85 |
+| Same number of misses | 3 | 134 | 4 | 141 |
+| More misses | 10 | 1 | 5 | 16 |
+| All datasets | 33 | 149 | 60 | 242 |
+
+Both error counts fell in 20 datasets. In another 51, fewer resistant observations were missed but more susceptible observations were called resistant. The candidate introduced at least one new miss in 46 datasets. Of those, 26 had fewer misses overall, four had the same total, and 16 had more. A lower total can hide a previously correct call that was lost.
+
+Within the 34 covered last-line datasets, 19 had fewer misses. Of those 19, 13 also had more false resistance calls and six had the same number. The other 15 datasets had the same number of misses. None of the 34 introduced a new miss. These are counts of datasets in this development comparison; a large and a small dataset each contribute one. [Covered last-line counts](../../reference/candidate-paired-errors/last-line.tsv)
+
 <a id="independent-clinical-evaluation"></a>
 
 The [10 December 2026 search](#clinical-evaluation-search) found no public primary report evaluating released [revision 14](https://github.com/editnori/Genomic-Resistance-Mapping-GRM-/releases/tag/data-rev14-274-20261112) in a clinical cohort independent of development. Unpublished or unindexed evaluations could be missed.
