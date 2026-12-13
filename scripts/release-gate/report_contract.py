@@ -94,10 +94,13 @@ def feature_classes(bundles, band, fit):
             demand(count(row["peers"]) == total, "near_peer_count")
         unique = active > 0 and len(group) == 1 and rows[BANDS.index(band)]["peers"] == 0
         demand(item["identifiable_single_feature"] is unique, "unsupported_singleton")
+    # Intersection plus union counts the members of both sets, including repeats.
+    totals = classes.copy()
     for (a, b), (i, u) in similarities.items():
         if b in classes:
-            demand(similarities.get((b, a)) == (i, u) and classes[a] + classes[b] == i + u,
-                   "asymmetric_near_similarity")
+            demand(similarities.get((b, a)) == (i, u), "asymmetric_near_similarity")
+        implied = i + u - classes[a]
+        demand(totals.setdefault(b, implied) == implied, "inconsistent_peer_count")
     return by_name, classes, similarities
 
 
@@ -229,8 +232,13 @@ def validate_bundles(value):
             demand(len(report["displays"]) == len(first["displays"])
                    and all(report[key] == first[key] for key in common), "dictionary_mismatch")
             for bundle in report["exact_bundles"]:
-                for member in bundle["members"]:
-                    demand(declarations.setdefault(member, bundle) == bundle, "dictionary_mismatch")
+                key = frozenset(bundle["members"])
+                demand(declarations.setdefault(key, bundle) == bundle, "dictionary_mismatch")
+        # A peer listed only by one learner may be selected by another.
+        by_name, _, _ = feature_classes(list(declarations.values()), first["identifiability_band"],
+                                        first["fit_samples"])
+        demand(len(set(first["tied_universe"]).union(by_name)) <= first["feature_count"],
+               "feature_denominator")
         return results
     if type(value) is dict and "learner" in value:
         demand(set(value) == {"learner", "importance_limit", "report"}
@@ -263,11 +271,16 @@ def validate_members(bundle, fit_samples, quarantined=False):
             label(m["name"])
         if "complement" in m:
             demand(type(m["complement"]) is bool, "invalid_member_orientation")
-        if "hamming_on_fit" in m:
-            demand(count(m["hamming_on_fit"]) <= fit_samples, "invalid_member_count")
         for key in ("agreement_on_fit", "jaccard_to_rep"):
             if key in m:
                 fraction(m[key])
+        if "hamming_on_fit" in m:
+            differences = count(m["hamming_on_fit"])
+            demand(differences <= fit_samples and m["exact_tie"] == (differences == 0),
+                   "invalid_member_count")
+            if "agreement_on_fit" in m:
+                demand(fit_samples and near(m["agreement_on_fit"], 1 - differences / fit_samples),
+                       "inconsistent_agreement")
     exact = sum(m["exact_tie"] for m in members)
     total = count(bundle["total_members"])
     demand(count(bundle["exact_tie_count"]) == exact, "exact_tie_count")
@@ -286,13 +299,14 @@ def validate_members(bundle, fit_samples, quarantined=False):
         demand(kind == expected and any(m["feature_id"] == representative and m["exact_tie"] for m in members),
                "bundle_kind")
     unique = bundle["identifiable_single_locus"]
-    demand(type(unique) is bool and (not unique or (kind == "singleton" and exact == total == 1
+    demand(type(unique) is bool and (not unique or (fit_samples > 0 and kind == "singleton" and exact == total == 1
            and bundle.get("gate_audit", {}).get("interaction") is None)), "unsupported_singleton")
 
 
 def validate_staged(report):
     """Check the dataset-level projection. No sample-level payload is needed."""
-    demand(report["format"] == STAGED_FORMAT and report.keys() <= STAGED_FIELDS, "unexpected_schema")
+    demand(report["format"] == STAGED_FORMAT, "unsupported_staged_format")
+    demand(report.keys() <= STAGED_FIELDS, "unexpected_schema")
     label(report["stage1_model_kind"])
     for key in ("stage1_complexity", "stage2_unique_patterns", "stage2_gated_candidates",
                 "stage2_interaction_candidates"):
@@ -330,10 +344,15 @@ def validate_staged(report):
         if stage + "_val_loss" in guard:
             nonnegative(guard[stage + "_val_loss"])
     trees = count(report["stage2_trees"])
-    demand(count(guard["stage2_raw_trees"]) >= trees, "guardrail_tree_count")
+    raw = count(guard["stage2_raw_trees"])
+    demand(raw >= trees, "guardrail_tree_count")
+    demand(accepted or not raw or rollback, "missing_rollback")
     demand(accepted or (trees == 0 and not report["candidate_bundle"] and counts["candidate_bundle"] == 0),
            "refused_update_retained")
     candidates = report["candidate_bundle"]
+    demand(not counts["candidate_bundle"] or candidates, "missing_candidates")
+    demand(not candidates or (trees and report["stage2_unique_patterns"]
+                              and report["stage2_gated_candidates"]), "missing_candidate_support")
     demand(len({count(item["bundle_id"]) for item in candidates}) == len(candidates), "duplicate_bundle")
     for item in candidates:
         validate_members(item, report["fit_samples"])
@@ -355,7 +374,9 @@ def disclosures(document):
         demand(document.keys() <= {"report", "samples", *COMPANIONS}
                and document.get("samples", []) == [], "aggregate_only")
         inner = document["report"]
-        demand(type(inner) is dict and not (inner.keys() & document.keys() & COMPANIONS), "unexpected_schema")
+        # The envelope carries a staged report; companions alone go directly or under their own key.
+        demand(type(inner) is dict and "format" in inner
+               and not (inner.keys() & document.keys() & COMPANIONS), "unexpected_schema")
         document = {**inner, **{k: document[k] for k in COMPANIONS if k in document}}
     summary = {}
     if "format" in document:
@@ -370,9 +391,21 @@ def disclosures(document):
     return summary
 
 
+def check_aggregate_fields(value, *, root=False):
+    """Only the staged envelope can carry an empty samples list. Release is evaluator-owned."""
+    if type(value) is dict:
+        demand("release" not in value and (root or "samples" not in value), "aggregate_only")
+        for child in value.values():
+            check_aggregate_fields(child)
+    elif type(value) is list:
+        for child in value:
+            check_aggregate_fields(child)
+
+
 def validate_external(document):
     """A well-formed aggregate disclosure still lacks the evaluator's fixed challenge evidence."""
     try:
+        check_aggregate_fields(document, root=True)
         summary = disclosures(document)
         return dict(scope="aggregate_contract", contract_verdict="PASS", verdict="HOLD", failures=[],
                     report_sha256=digest(canonical(document)), disclosures=summary,

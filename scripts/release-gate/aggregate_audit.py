@@ -5,7 +5,7 @@ import io
 import math
 from collections import Counter, defaultdict
 from fractions import Fraction
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from statistics import mean, median
 
 from scorecard_common import canonical, demand, digest, exact_sign, near, performance
@@ -120,15 +120,17 @@ class AggregateAudit:
         self.detail = Counter()
 
     def read_bytes(self, name):
+        p = PurePosixPath(name)
         path = ROOT / name
-        demand(path.is_relative_to(ROOT) and ".." not in path.parts
+        demand(not p.is_absolute() and not PureWindowsPath(name).drive and "\\" not in name
+               and ".." not in p.parts and str(p) == name and path.is_relative_to(ROOT)
                and path.resolve(strict=True) == path and path.is_file(), "unsafe source " + name)
         return path.read_bytes()
 
     def pinned_bytes(self, name, expected):
         """Accept Git's uniform CRLF checkout only if it restores the exact pinned LF blob."""
         data = self.read_bytes(name)
-        if b"\r\n" in data:
+        if b"\r" in data:
             restored = data.replace(b"\r\n", b"\n")
             demand(b"\r" not in restored and restored.replace(b"\n", b"\r\n") == data,
                    "mixed line endings in " + name)
@@ -139,11 +141,20 @@ class AggregateAudit:
     def manifest(self, origin):
         if origin not in self.manifests:
             demand(origin in MANIFEST_PIN, "unknown manifest " + origin)
-            data = self.pinned_bytes(origin, MANIFEST_PIN[origin])
-            lines = data.decode("utf8").splitlines()
-            records = [line.split(None, 1) for line in lines if line.strip()]
-            files = {k.lstrip("*").removeprefix("./"): v for v, k in records}
-            demand(len(files) == len(records), "nonunique manifest")
+            text = self.pinned_bytes(origin, MANIFEST_PIN[origin]).decode("utf8")
+            lines = text[:-1].split("\n") if text.endswith("\n") else text.split("\n")
+            files = {}
+            for line in lines:
+                demand(len(line) > 66 and line[64:66] in ("  ", " *"), "malformed manifest " + origin)
+                sha, rel = line[:64], line[66:].removeprefix("./")
+                p = PurePosixPath(rel)
+                demand(all(c in "0123456789abcdef" for c in sha) and rel != "." and rel == rel.strip()
+                       and rel.isprintable() and not p.is_absolute() and not PureWindowsPath(rel).drive
+                       and not rel.startswith("*")
+                       and "\\" not in rel and ".." not in p.parts and str(p) == rel,
+                       "malformed manifest " + origin)
+                demand(rel not in files, "nonunique manifest")
+                files[rel] = sha
             self.manifests[origin] = files
         return self.manifests[origin]
 
@@ -155,11 +166,14 @@ class AggregateAudit:
     def rows(self, stem):
         """Only the explicit aggregate TSVs called below, no record or feature files."""
         name = stem + ".tsv"
+        p = PurePosixPath(name)
+        demand(not p.is_absolute() and "\\" not in name and ".." not in p.parts and str(p) == name,
+               "unsafe source " + name)
         if name.startswith("outside-study/"):
-            demand(PurePosixPath(name).name in {"groups.tsv", "datasets.tsv", "metrics.tsv",
-                                                "leave_one_study_out.tsv"}, "outside allowlist")
+            demand(p.name in {"groups.tsv", "datasets.tsv", "metrics.tsv",
+                              "leave_one_study_out.tsv"}, "outside allowlist")
         else:
-            demand(PurePosixPath(name).parts[0] in {
+            demand(p.parts[0] in {
                 "input-arms", "stage3-decision", "study-split", "matched-accuracy",
                 "learner-overlap", "refit-result", "tie-rule", "outside-study-models",
                 "amrfinderplus-comparison", "candidate-paired-errors"
@@ -170,21 +184,22 @@ class AggregateAudit:
         if name in PIN:
             expected = PIN[name]
         else:
-            parent = "outside-study" if name.startswith("outside-study/") else str(PurePosixPath(name).parent)
+            parent = "outside-study" if name.startswith("outside-study/") else str(p.parent)
             if name.startswith("input-arms/"):
                 parent = "input-arms"
             origin = parent + "/SHA256SUMS"
-            expected = self.manifest(origin)[str(PurePosixPath(name).relative_to(parent))]
+            expected = self.manifest(origin)[str(p.relative_to(parent))]
         data = self.pinned_bytes(name, expected)
-        table = csv.DictReader(io.StringIO(data.decode("utf8")), delimiter="\t", strict=True)
-        out = list(table)
-        cols = table.fieldnames
-        demand(cols and len(cols) == len(set(cols)) and out, "bad header " + name)
+        raw = list(csv.reader(io.StringIO(data.decode("utf8"), newline=""), delimiter="\t", strict=True))
+        demand(len(raw) >= 2 and raw[0] and all(c.strip() for c in raw[0])
+               and len(raw[0]) == len(set(raw[0])), "bad header " + name)
+        cols, body = raw[0], raw[1:]
         if stem in {M1 + "/inputs", M2 + "/inputs"}:
             marker = "scores opened: " + ("no" if stem.startswith(M1) else "yes")
-            demand(out[-1]["input"] == marker, "unexpected stage marker")
-            out.pop()
-        demand(all(None not in r and None not in r.values() for r in out), "ragged rows in " + name)
+            demand(cols[0] == "input" and len(body) >= 2 and body[-1] == [marker], "unexpected stage marker")
+            body.pop()
+        demand(all(len(r) == len(cols) for r in body), "ragged rows in " + name)
+        out = [dict(zip(cols, r)) for r in body]
         self.sources[name] = dict(sha256=expected, n_rows=len(out), verified_by=origin)
         return out
 

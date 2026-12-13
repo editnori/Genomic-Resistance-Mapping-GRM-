@@ -452,6 +452,15 @@ def staged_fixture():
 
 
 class StagedContract(unittest.TestCase):
+    def test_newer_staged_format_cannot_use_the_v1_contract(self):
+        # Even a complete v1 payload cannot qualify under a different version.
+        doc = {**staged_fixture(), "format": "grm-staged-resid-v3"}
+        for envelope in (doc, {"report": doc, "samples": []}):
+            with self.subTest(wrapped="report" in envelope):
+                result = json.loads(cli("--score-report", "-", data=audit.canonical(envelope), code=1))
+                self.assertEqual(result["failures"], ["unsupported_staged_format"])
+                self.assertEqual((result["contract_verdict"], result["release"]), ("FAIL", "HOLD"))
+
     def test_valid_staged_and_wrapped_aggregate_are_held(self):
         doc = staged_fixture()
         for envelope in (doc, {"report": doc}, {"report": doc, "samples": []}):
@@ -467,7 +476,9 @@ class StagedContract(unittest.TestCase):
             doc = staged_fixture()
             bundle = doc["candidate_bundle"][0]
             for i, member in enumerate(bundle["members"]):
-                member["exact_tie"] = i < exact
+                member.update(exact_tie=i < exact, hamming_on_fit=int(i >= exact),
+                              agreement_on_fit=1 if i < exact else .975,
+                              jaccard_to_rep=1 if i < exact else .95)
             bundle.update(exact_tie_count=exact, near_tie_count=4-exact,
                           bundle_kind="near_tie_bundle" if exact == 1 else "exact_tie_bundle")
             self.assertEqual(score(doc)["contract_verdict"], "PASS")
@@ -482,6 +493,20 @@ class StagedContract(unittest.TestCase):
         self.assertEqual(score(doc)["contract_verdict"], "PASS")
         item["identifiable_single_locus"] = True
         self.assertEqual(score(doc)["verdict"], "FAIL")
+
+    def test_inconsistent_disclosed_counts_fail_even_if_their_ranges_are_valid(self):
+        for patch, failure in (({"hamming_on_fit": 1}, "invalid_member_count"),
+                               ({"agreement_on_fit": .5}, "inconsistent_agreement")):
+            doc = staged_fixture()
+            doc["candidate_bundle"][0]["members"][0].update(patch)
+            self.assertEqual(score(doc)["failures"], [failure])
+        for field in ("stage2_trees", "stage2_unique_patterns", "stage2_gated_candidates"):
+            doc = staged_fixture()
+            doc[field] = 0
+            self.assertEqual(score(doc)["failures"], ["missing_candidate_support"])
+        doc = staged_fixture()
+        doc["candidate_bundle"].clear()
+        self.assertEqual(score(doc)["failures"], ["missing_candidates"])
 
     def test_denominators_and_omissions(self):
         for path, value in (
@@ -531,11 +556,40 @@ class StagedContract(unittest.TestCase):
         self.assertEqual(result["contract_verdict"], "PASS")
         self.assertEqual(result["disclosures"]["staged"]["full_update_gate"], "UNMEASURED")
         self.assertEqual(result["verdict"], "HOLD")
+        doc["ambiguous_abstention"]["guardrail_rolled_back"] = False
+        self.assertEqual(score(doc)["failures"], ["missing_rollback"])
 
     def test_reject_nonaggregate_envelopes(self):
         result = score({"report": staged_fixture(), "samples": [{}]})
         self.assertEqual(result["failures"], ["aggregate_only"])
         self.assertEqual(result["release"], "HOLD")
+
+    def test_only_a_staged_report_can_use_the_report_envelope(self):
+        for doc in ({"report": {}, "bundle_report": bundle_fixture()},
+                    {"report": {"bundle_report": bundle_fixture()}},
+                    {"report": {"bundle_report": split_fixture()}},
+                    {"report": {"tie_sensitivity_summary": sensitivity_fixture()}}):
+            for payload in (doc, {**doc, "samples": []}):
+                with self.subTest(fields=list(payload["report"]), samples="samples" in payload):
+                    result = score(payload)
+                    self.assertEqual(result["failures"], ["unexpected_schema"])
+                    self.assertEqual((result["verdict"], result["release"]), ("FAIL", "HOLD"))
+        self.assertEqual(score({**staged_fixture(), "samples": []})["verdict"], "FAIL")
+        for doc in ({"tie_sensitivity_summary": sensitivity_fixture()},
+                    {"report": {**staged_fixture(), "tie_sensitivity_summary": sensitivity_fixture()},
+                     "samples": []}):
+            self.assertEqual(score(doc)["verdict"], "HOLD")
+
+    def test_nested_records_and_release_claims_are_not_aggregate_metadata(self):
+        for key, value in (("samples", [{"raw_record": "example"}]), ("release", "PASS")):
+            staged, bundle = staged_fixture(), bundle_fixture()
+            staged["guardrail"][key] = value
+            bundle["displays"][0][key] = value
+            for doc in (staged, bundle, {"report": staged, "samples": []}):
+                with self.subTest(key=key, wrapped="report" in doc):
+                    result = score(doc)
+                    self.assertEqual(result["failures"], ["aggregate_only"])
+                    self.assertEqual(result["release"], "HOLD")
 
 
 def bundle_fixture():
@@ -581,6 +635,30 @@ def split_fixture():
 
 
 class BundleReportContract(unittest.TestCase):
+    def test_reports_share_one_feature_count(self):
+        split = split_fixture()
+        for index, item in enumerate(split["learners"]):
+            report = item["report"]
+            report["displays"][0]["names"][1] = f"u{index}"
+            report["exact_bundles"][-1]["members"] = [f"u{index}"]
+            self.assertEqual(score(report)["contract_verdict"], "PASS")
+        self.assertEqual(score(split)["failures"], ["feature_denominator"])
+        for item in split["learners"]:
+            item["report"]["feature_count"] = 8
+        self.assertEqual(score(split)["verdict"], "HOLD")
+
+    def test_unselected_peer_cannot_have_two_different_totals(self):
+        doc = bundle_fixture()
+        doc["feature_count"] = 5
+        for group in doc["exact_bundles"][:2]:
+            group["near_peers"].append(dict(members=["P"], similarity=dict(
+                intersection=19, union=20, jaccard=.95)))
+            for row in group["neighborhoods"]:
+                if row["band"] <= .95:
+                    row["peers"] += 1
+        # The two groups imply 19 and 20 active rows for the same third group.
+        self.assertEqual(score(doc)["failures"], ["inconsistent_peer_count"])
+
     def test_raw_wrapper_and_staged_companion(self):
         raw = bundle_fixture()
         for report in (raw, {"bundle_report": raw}, {**staged_fixture(), "bundle_report": raw},

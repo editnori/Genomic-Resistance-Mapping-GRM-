@@ -49,7 +49,8 @@ returns `verdict: FAIL` with failure codes.
 Exit **0** means verification succeeded, a synthetic submission passed, or an
 aggregate contract was valid. Exit **1** rejects a submitted report. Exit **2**
 indicates a usage error, unreadable input, pin mismatch, or failed audit
-invariant. A process exit code cannot authorize a release. Each claim needs its
+invariant. CLI errors omit local paths and the supplied input. A process
+exit code cannot authorize a release. Each claim needs its
 own evidence, and no weighted average can offset a failed gate.
 
 The historical Stage 3 comparison worsened from 16 to 45 datasets below the
@@ -148,10 +149,15 @@ examples in [the tests](../../tests/release_gate/test_scorecard_audit.py) use
 only switch labels and invented counts.
 
 * **Staged v1.** Submit the dataset-level object with
-  `"format": "grm-staged-resid-v1"` directly or under `report`. Omit `samples`
-  or leave it empty. The checked projection includes the four
+  `"format": "grm-staged-resid-v1"` directly or under `report`. Only the
+  outer wrapper may include `"samples": []`. A wrapper must contain a staged
+  report. Send standalone companion summaries under their own keys.
+  Nested `samples` fields and caller-supplied `release` decisions fail the audit.
+  A different format, including `grm-staged-resid-v3`, returns
+  `unsupported_staged_format` and keeps the release on hold. The check
+  covers the four buckets named
   `known_concept`, `candidate_bundle`, `ambiguous_abstention`, and `quarantined`
-  buckets, all/test counts, fit/validation/test denominators, guardrail,
+  along with all/test counts, fit/validation/test denominators, guardrail,
   and rollback disclosures. The representative counts toward the exact set.
   Exact or near peers and interactions rule out a unique attribution. A single
   accepted or refused validation update leaves full-roster utility unmeasured.
@@ -159,8 +165,10 @@ only switch labels and invented counts.
   `bundle_report`, or inside a `LearnerBundles` object or the five-learner
   array. A `SplitBundleReport` carries the scheme, fold count, five learners,
   and a nullable tie sensitivity summary. Missing perturbations stay null.
-  Learners must agree on their dictionary and number of displays. Random
-  forest and gradient boosting disclose the 50-name importance limit.
+  Learners must agree on their dictionary and number of displays. All names
+  together must fit the declared feature count. The same peer must have a
+  consistent size wherever it appears. Random forest and gradient boosting
+  disclose the 50-name importance limit.
   The verifier matches names to exact classes, checks near-peer counts
   and ratios at 0.975, 0.95, 0.90, and 0.85, and verifies each overlap's
   possible, defined, both-empty, and empty-display counts. It recomputes

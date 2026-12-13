@@ -7,8 +7,10 @@ requested check only. No mode authorizes a release or runs a model.
 
 import argparse
 import csv
+import errno
 import json
 from pathlib import Path
+import re
 import sys
 
 # Isolated Python (-I) omits the script directory. Only load our own siblings.
@@ -28,6 +30,7 @@ finally:
 SCHEMA = "grm-release-scorecard-v1"
 # SHA-256 of the complete default stdout, including the final LF.
 EXPECTED_SHA256 = "b1d4707392d5f30e3f94459cdf5862dabdcb3fd2c717d77bd6fc6088ced4f84f"
+KNOWN_FLAGS = frozenset({"-h/--help", "--aggregate", "--synthetic-gates", "--score-report", "--check"})
 
 
 def payload(value):
@@ -82,7 +85,21 @@ def read_report(source):
     elif source.lstrip().startswith(("{", "[")):
         raw = source.encode("utf8")
     else:
-        raw = Path(source).read_bytes()
+        if not source or "\x00" in source:
+            raise OSError(errno.EINVAL, "invalid path or argument")
+        path = Path(source)
+        try:
+            raw = path.read_bytes()
+        except PermissionError:
+            try:
+                is_dir = path.is_dir()
+            except OSError:
+                is_dir = False
+            if is_dir:
+                raise IsADirectoryError(errno.EISDIR, "path is a directory") from None
+            raise
+        except ValueError:
+            raise OSError(errno.EINVAL, "invalid path or argument") from None
     report = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique_object)
     canonical(report)  # Reject NaN, infinity, numeric overflow and invalid Unicode.
     return report
@@ -101,19 +118,97 @@ def score_report(report):
     return dict(schema=SCHEMA, mode="score-report", release="HOLD", **result)
 
 
+def sanitize_usage_error(message):
+    if message.startswith("unrecognized arguments:"):
+        return "unrecognized arguments"
+    if ": ignored explicit argument " in message:
+        head = message.split(": ignored explicit argument ", 1)[0]
+        if head.startswith("argument ") and head[len("argument "):] in KNOWN_FLAGS:
+            return f"{head}: does not take an argument"
+        return "invalid arguments"
+    if ": not allowed with argument " in message:
+        left, right = message.split(": not allowed with argument ", 1)
+        if left.startswith("argument ") and left[len("argument "):] in KNOWN_FLAGS and right in KNOWN_FLAGS:
+            return message
+        return "invalid arguments"
+    if message == "argument --score-report: expected one argument":
+        return message
+    return "invalid arguments"
+
+
+class PrivateArgumentParser(argparse.ArgumentParser):
+    """Keep argparse usage errors free of raw caller text and local paths."""
+
+    def error(self, message):
+        self.print_usage(sys.stderr)
+        self.exit(2, f"{self.prog}: error: {sanitize_usage_error(message)}\n")
+
+
+def format_os_error(exc, *, report_input=False):
+    prefix = "unreadable report" if report_input else "io error"
+    if isinstance(exc, FileNotFoundError):
+        reason = "file not found"
+    elif isinstance(exc, IsADirectoryError):
+        reason = "path is a directory"
+    elif isinstance(exc, PermissionError):
+        reason = "permission denied"
+    elif isinstance(exc, NotADirectoryError):
+        reason = "invalid directory component"
+    elif isinstance(exc, TimeoutError):
+        reason = "operation timed out"
+    elif isinstance(exc, BrokenPipeError):
+        reason = "broken pipe"
+    elif exc.errno == errno.ENAMETOOLONG:
+        reason = "path too long"
+    elif exc.errno == errno.EINVAL:
+        reason = "invalid path or argument"
+    else:
+        reason = "read failed" if report_input else "input/output failed"
+    return f"{prefix}: {reason}"
+
+
+def format_error(exc, *, report_input=False):
+    """Return a deterministic UTF-8 error string without paths or caller text."""
+    if isinstance(exc, OSError):
+        return format_os_error(exc, report_input=report_input)
+    if isinstance(exc, UnicodeError):
+        return "invalid UTF-8 encoding"
+    if isinstance(exc, KeyError):
+        return "missing required key"
+    if isinstance(exc, csv.Error):
+        return "malformed tabular input"
+    # Even a short string can contain private input. Only emit fixed diagnostics
+    # or the verified shape of the digest computed by check().
+    msg = str(exc)
+    if re.fullmatch(r"scorecard output SHA mismatch: [0-9a-f]{64}", msg):
+        return msg
+    if msg.startswith(("could not convert ", "invalid literal for ")):
+        return "invalid numeric value"
+    for prefix in ("SHA mismatch", "mixed line endings", "malformed manifest", "nonunique manifest",
+                   "bad header", "ragged rows", "unsafe source", "Aggregate invariant failed"):
+        if msg.startswith(prefix):
+            return prefix
+    return "audit check failed"
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser = PrivateArgumentParser(prog="scorecard_audit.py", description=__doc__, allow_abbrev=False)
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--aggregate", action="store_true", help="replay only the pinned reference tables")
     group.add_argument("--synthetic-gates", action="store_true", help="run only the artificial challenges")
     group.add_argument("--score-report", metavar="JSON", help="score a JSON file, inline object, or - for stdin")
     group.add_argument("--check", action="store_true", help="verify full output SHA-256 and print a short receipt")
     args = parser.parse_args(argv)
+    reading_report = False
     try:
         if args.score_report is not None:
             try:
-                result = score_report(read_report(args.score_report))
+                reading_report = True
+                report = read_report(args.score_report)
+                reading_report = False
+                result = score_report(report)
             except (ValueError, RecursionError):
+                reading_report = False
                 result = dict(schema=SCHEMA, mode="score-report", release="HOLD",
                               verdict="FAIL", failures=["malformed_report"])
         elif args.check:
@@ -124,7 +219,8 @@ def main(argv=None):
         sys.stdout.buffer.write(payload(result))
         return int(result["verdict"] == "FAIL")
     except (OSError, ValueError, KeyError, csv.Error) as exc:
-        sys.stderr.buffer.write(payload(dict(verdict="FAIL", release="HOLD", error=str(exc))))
+        sys.stderr.buffer.write(payload(dict(verdict="FAIL", release="HOLD",
+                                             error=format_error(exc, report_input=reading_report))))
         return 2
 
 

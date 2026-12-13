@@ -193,6 +193,11 @@ jobs:
       # Its 4 RealBinary tests skip here; scripts/lasso-scan/smoke.sh runs them.
       - name: Lasso scan tests
         run: python3 -I -B -W error scripts/lasso-scan/test_scan.py -v
+      # Stdlib-only aggregate release audit and synthetic scorecard checks.
+      - name: Release gate tests
+        run: |
+          python3 -I -S -B -W error -m unittest discover -s tests/release_gate -t . -v 2>&1 | tee "$RUNNER_TEMP/unittest.log"
+          test "$(tail -n 1 "$RUNNER_TEMP/unittest.log")" = OK || { echo "::error::tests/release_gate skipped or ran no tests"; exit 1; }
 
   python:
     name: Python ${{ matrix.suite }}
