@@ -29,7 +29,7 @@ use crate::bits::{self, BitMatrix, Bits};
 use crate::curate::{Call, Censor, Mic, call_from_mic};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::{FRAC_1_SQRT_2, LN_2};
 use std::time::Instant;
 
@@ -44,6 +44,10 @@ pub const BREAKPOINT_SHIFTS: [i32; 4] = [-2, -1, 0, 1];
 /// Format tag for standalone `grm tobit` CLI JSON reports.
 pub const TOBIT_REPORT_FORMAT: &str = "grm-tobit-report-v1";
 
+/// Maximum number of distinct active in-mask quality tier codes permitted in
+/// per-quality-tier scale estimation and standalone `grm tobit` specs.
+pub const MAX_DISTINCT_QUALITY_CODES: usize = 1024;
+
 const LOG_SIGMA_MIN: f64 = -4.0;
 const LOG_SIGMA_MAX: f64 = 4.0;
 
@@ -56,6 +60,7 @@ const RESID_VAR_MIN: f64 = RESID_SIGMA_MIN * RESID_SIGMA_MIN;
 const RESID_VAR_MAX: f64 = RESID_SIGMA_MAX * RESID_SIGMA_MAX;
 const RE_VAR_MIN: f64 = 1e-6;
 const RE_VAR_MAX: f64 = 64.0;
+const RE_SD_BOUNDARY_MULT: f64 = 1.05;
 const ALIASING_ASSOC_THRESH: f64 = 0.95;
 const COLLINEAR_R2_THRESH: f64 = 0.85;
 
@@ -1399,7 +1404,7 @@ pub fn fit_tobit_l2(
             sigma: 1.0,
             lambda,
             iterations: 0,
-            converged: true,
+            converged: false,
         };
     }
 
@@ -1538,7 +1543,7 @@ pub fn fit_tobit_l2_dense(
             sigma: 1.0,
             lambda,
             iterations: 0,
-            converged: true,
+            converged: false,
         };
     }
 
@@ -1707,18 +1712,129 @@ fn fit_scalar_sigma_penalized(
         .clamp(RESID_SIGMA_MIN, RESID_SIGMA_MAX)
 }
 
+/// Dense per-quality-tier residual scale estimates indexed by sorted unique
+/// active in-mask `quality_codes`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TobitQualityScales {
+    /// Sorted unique active in-mask quality tier codes (parallel to `sigmas`).
+    #[serde(default)]
+    pub quality_codes: Vec<usize>,
+    /// Fitted residual standard deviation per active quality tier.
+    pub sigmas: Vec<f64>,
+    /// Global pooled residual standard deviation across all active fit samples.
+    pub global_sigma: f64,
+}
+
+impl TobitQualityScales {
+    /// Looks up the fitted residual standard deviation for `raw_quality_id`,
+    /// mapping through `quality_codes` when present (or dense `0..K` indexing
+    /// when `quality_codes` is empty) and falling back to `self.global_sigma`
+    /// for unseen codes.
+    pub fn quality_sigma_for(&self, raw_quality_id: usize) -> f64 {
+        if !self.quality_codes.is_empty() {
+            self.quality_codes
+                .binary_search(&raw_quality_id)
+                .ok()
+                .and_then(|idx| self.sigmas.get(idx).copied())
+                .unwrap_or(self.global_sigma)
+        } else {
+            self.sigmas
+                .get(raw_quality_id)
+                .copied()
+                .unwrap_or(self.global_sigma)
+        }
+    }
+}
+
+/// Fits per-quality-tier residual scales `sigma_q` strictly on `mask` for fixed
+/// mean predictions `mu`, remapping active in-mask `quality_codes` densely via
+/// a sorted unique map (`O(distinct codes)` memory) and rejecting specs with
+/// more than [`MAX_DISTINCT_QUALITY_CODES`] distinct active in-mask codes.
+///
+/// Samples outside `mask` are never inspected. Any quality tier with fewer than
+/// `25` fit observations, fewer than `5` uncensored finite-interval observations,
+/// or fewer than `5` scale-informative observations (intervals not strictly
+/// containing `mu`) pools back to `global_sigma`. Qualifying tiers are estimated
+/// with Empirical Bayes log-scale shrinkage toward the global scale and clamped
+/// to `[0.05, 8.0]`.
+pub fn fit_tobit_quality_scales_mapped(
+    lo: &[f64],
+    hi: &[f64],
+    mu: &[f64],
+    quality_codes: &[usize],
+    mask: &Bits,
+) -> Result<TobitQualityScales> {
+    ensure!(
+        lo.len() == hi.len()
+            && lo.len() == mu.len()
+            && lo.len() == quality_codes.len()
+            && lo.len() == mask.len(),
+        "input slice lengths must match mask length"
+    );
+    let fit_all: Vec<usize> = mask.iter_ones().collect();
+    if fit_all.is_empty() {
+        return Ok(TobitQualityScales {
+            quality_codes: Vec::new(),
+            sigmas: Vec::new(),
+            global_sigma: 1.0,
+        });
+    }
+    let mut by_q: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &i in &fit_all {
+        let code = quality_codes[i];
+        if !by_q.contains_key(&code) && by_q.len() >= MAX_DISTINCT_QUALITY_CODES {
+            bail!("distinct in-mask quality_codes exceeds cap {MAX_DISTINCT_QUALITY_CODES}");
+        }
+        by_q.entry(code).or_default().push(i);
+    }
+    let global_sigma = fit_scalar_sigma_penalized(lo, hi, mu, &fit_all, None);
+    let global_ls = global_sigma.ln();
+    let mut codes = Vec::with_capacity(by_q.len());
+    let mut sigmas = Vec::with_capacity(by_q.len());
+    for (code, idxs) in &by_q {
+        let n_uncens = idxs
+            .iter()
+            .filter(|&&i| lo[i].is_finite() && hi[i].is_finite())
+            .count();
+        let n_informative = idxs
+            .iter()
+            .filter(|&&i| {
+                (lo[i].is_finite() && mu[i] <= lo[i]) || (hi[i].is_finite() && mu[i] >= hi[i])
+            })
+            .count();
+        let sigma = if idxs.len() < DEFAULT_MIN_QUALITY_COUNT
+            || n_uncens < MIN_QUALITY_UNCENSORED
+            || n_informative < MIN_QUALITY_UNCENSORED
+        {
+            global_sigma
+        } else {
+            fit_scalar_sigma_penalized(
+                lo,
+                hi,
+                mu,
+                idxs,
+                Some((global_ls, QUALITY_SCALE_PRIOR_WEIGHT)),
+            )
+        };
+        codes.push(*code);
+        sigmas.push(sigma);
+    }
+    Ok(TobitQualityScales {
+        quality_codes: codes,
+        sigmas,
+        global_sigma,
+    })
+}
+
 /// Fits per-quality-tier residual scales `sigma_q` strictly on `mask` for fixed
 /// mean predictions `mu`.
 ///
-/// Returns a vector of length `max_fit_code + 1` where `max_fit_code` is the
-/// maximum quality code observed among samples inside `mask` (empty when `mask`
-/// has no active samples). Samples outside `mask` are never inspected.
-/// Any quality tier with fewer than `25` fit observations, fewer than `5`
-/// uncensored finite-interval observations, or fewer than `5` scale-informative
-/// observations (intervals not strictly containing `mu`) pools back to the global
-/// scale fitted across all samples in `mask`. Qualifying tiers are estimated with
-/// Empirical Bayes log-scale shrinkage toward the global scale and clamped to
-/// `[0.05, 8.0]`.
+/// Remaps active in-mask quality codes densely in ascending sorted order
+/// (`O(distinct codes)` memory, matching dense `0..K` indexing when codes are
+/// contiguous `0..K`, and empty when `mask` has no active samples). Samples
+/// outside `mask` are never inspected. Use [`fit_tobit_quality_scales_mapped`]
+/// to retain the sorted `quality_codes` mapping and fallible cap check for
+/// arbitrary sparse quality IDs.
 pub fn fit_tobit_quality_scales(
     lo: &[f64],
     hi: &[f64],
@@ -1730,46 +1846,9 @@ pub fn fit_tobit_quality_scales(
     assert_eq!(lo.len(), mu.len());
     assert_eq!(lo.len(), quality_codes.len());
     assert_eq!(lo.len(), mask.len());
-    let fit_all: Vec<usize> = mask.iter_ones().collect();
-    if fit_all.is_empty() {
-        return Vec::new();
-    }
-    let max_q = fit_all.iter().map(|&i| quality_codes[i]).max().unwrap();
-    let n_qual = max_q + 1;
-    let global_sigma = fit_scalar_sigma_penalized(lo, hi, mu, &fit_all, None);
-    let global_ls = global_sigma.ln();
-    let mut by_q: Vec<Vec<usize>> = vec![Vec::new(); n_qual];
-    for &i in &fit_all {
-        by_q[quality_codes[i]].push(i);
-    }
-    by_q.iter()
-        .map(|idxs| {
-            let n_uncens = idxs
-                .iter()
-                .filter(|&&i| lo[i].is_finite() && hi[i].is_finite())
-                .count();
-            let n_informative = idxs
-                .iter()
-                .filter(|&&i| {
-                    (lo[i].is_finite() && mu[i] <= lo[i]) || (hi[i].is_finite() && mu[i] >= hi[i])
-                })
-                .count();
-            if idxs.len() < DEFAULT_MIN_QUALITY_COUNT
-                || n_uncens < MIN_QUALITY_UNCENSORED
-                || n_informative < MIN_QUALITY_UNCENSORED
-            {
-                global_sigma
-            } else {
-                fit_scalar_sigma_penalized(
-                    lo,
-                    hi,
-                    mu,
-                    idxs,
-                    Some((global_ls, QUALITY_SCALE_PRIOR_WEIGHT)),
-                )
-            }
-        })
-        .collect()
+    fit_tobit_quality_scales_mapped(lo, hi, mu, quality_codes, mask)
+        .expect("fit_tobit_quality_scales exceeded maximum distinct quality codes")
+        .sigmas
 }
 
 // ============================================================================
@@ -1881,19 +1960,17 @@ fn cholesky_inverse(l: &[f64], d: usize) -> Vec<f64> {
 // Laplace-EM Crossed Random-Effects Tobit (`CrossedReTobitModel`)
 // ============================================================================
 
-fn default_true() -> bool {
-    true
-}
-
 /// Configuration for Laplace-EM crossed random-effects Tobit (`fit_tobit_re_crossed`).
 ///
 /// When `x_fixed` has a constant `1.0` intercept in column 0 that is unpenalized
 /// (`unpenalized_intercept == true` or `fixed_ridge == 0.0`), the fitter applies
-/// fit-sample-weighted intercept centering after each mode update: the weighted
-/// means `sum_s n_s * u_s / m_fit` and `sum_l n_l * v_l / m_fit` on `fit_mask`
-/// are subtracted from `u_site` and `v_lin` and absorbed into `beta[0]`, keeping
-/// population predictions `X_fixed @ beta` unbiased on unbalanced designs while
-/// leaving conditional predictions unchanged.
+/// group-level (unweighted) intercept centering after each mode update: the
+/// unweighted group means `(1/S) * sum_s u_s` and `(1/L) * sum_l v_l` across
+/// distinct active groups on `fit_mask` are subtracted from `u_site` and `v_lin`
+/// and absorbed into `beta[0]`, enforcing the exact normal-equation prior-mean
+/// invariant `sum_s u_s = 0` and `sum_l v_l = 0` so unseen held-out sites and
+/// lineages receive exact `0.0` random offset while leaving conditional
+/// predictions unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CrossedReConfig {
@@ -1901,7 +1978,7 @@ pub struct CrossedReConfig {
     /// diagonals). Default `0.0` (exact unpenalized fixed effects).
     pub fixed_ridge: f64,
     /// If `true` and `fixed_ridge > 0`, column 0 of `x_fixed` (intercept) is
-    /// left unpenalized (which also enables fit-sample-weighted centering of
+    /// left unpenalized (which also enables group-level unweighted centering of
     /// `u_site` and `v_lin` into `beta[0]` when column 0 is constant `1.0`).
     /// Default `true`.
     pub unpenalized_intercept: bool,
@@ -1911,8 +1988,9 @@ pub struct CrossedReConfig {
     /// `m_fit * var_j * R^2 / max(1 - R^2, 1e-3)`) in addition to emitting
     /// `CrossedReTobitModel::collinear_fixed_warning`. When `false`, collinear
     /// columns are still detected and reported in `collinear_fixed_warning`,
-    /// but `fixed_ridge` is not overridden. Default `true`.
-    #[serde(default = "default_true")]
+    /// but `fixed_ridge` is not overridden so genuine single-lineage fixed
+    /// effects are preserved. Default `false`.
+    #[serde(default)]
     pub collinear_ridge: bool,
     /// Maximum Laplace-EM iterations. Default `200`.
     pub max_iters: usize,
@@ -1935,7 +2013,7 @@ impl Default for CrossedReConfig {
         Self {
             fixed_ridge: 0.0,
             unpenalized_intercept: true,
-            collinear_ridge: true,
+            collinear_ridge: false,
             max_iters: 200,
             tol: 1e-5,
             ll_tol: 1e-5,
@@ -1969,6 +2047,12 @@ pub struct CrossedReTobitModel {
     pub quality_pooled: Vec<bool>,
     pub sigma_site: f64,
     pub sigma_lineage: f64,
+    /// Whether `sigma_site` sits at the numerical variance floor (`SD <= floor * 1.05`).
+    #[serde(default)]
+    pub site_at_boundary: bool,
+    /// Whether `sigma_lineage` sits at the numerical variance floor (`SD <= floor * 1.05`).
+    #[serde(default)]
+    pub lineage_at_boundary: bool,
     pub sigma_resid: Vec<f64>,
     /// Pooled fit-weighted residual standard deviation used as fallback for unseen quality tiers.
     pub sigma_resid_pooled: f64,
@@ -2007,6 +2091,12 @@ impl CrossedReTobitModel {
         self.quality_levels
             .binary_search(&quality_code)
             .map_or(self.sigma_resid_pooled, |idx| self.sigma_resid[idx])
+    }
+
+    /// Alias for [`Self::resid_sigma`] mapping a raw quality ID back through
+    /// `quality_levels` with fallback to `sigma_resid_pooled`.
+    pub fn quality_sigma_for(&self, raw_quality_id: usize) -> f64 {
+        self.resid_sigma(raw_quality_id)
     }
 
     /// Population marginal standard deviation
@@ -2513,49 +2603,37 @@ fn harville_re_var(sq_sum: f64, tr_cov: f64, n_groups: usize, s2_old: f64) -> f6
     s2_em
 }
 
-/// Returns a copy of `theta_raw` with fit-sample weighted means of `u_site` and
-/// `v_lin` absorbed into `beta[0]` when an unpenalized intercept column exists.
+/// Returns a copy of `theta_raw` with group-level (unweighted) means of `u_site`
+/// and `v_lin` absorbed into `beta[0]` when an unpenalized intercept column exists,
+/// enforcing the exact prior-mean normal-equation invariant `sum_s u_s = 0` and
+/// `sum_l v_l = 0` so an unseen held-out site or lineage receives exact `0.0` offset.
 fn center_theta_into_intercept(
     theta_raw: &[f64],
     p_fix: usize,
-    site_counts: &[usize],
-    lin_counts: &[usize],
-    m_len: usize,
+    n_sites: usize,
+    n_lins: usize,
     center_intercept: bool,
 ) -> Vec<f64> {
     let mut centered = theta_raw.to_vec();
-    if !center_intercept || p_fix == 0 || m_len == 0 {
+    if !center_intercept || p_fix == 0 {
         return centered;
     }
-    let inv_m = 1.0 / m_len as f64;
     let off_u = p_fix;
-    let n_sites = site_counts.len();
     let off_v = off_u + n_sites;
-    let n_lins = lin_counts.len();
 
     if n_sites > 0 {
-        let u_wmean: f64 = site_counts
-            .iter()
-            .zip(&centered[off_u..off_v])
-            .map(|(&cnt, &u)| cnt as f64 * u)
-            .sum::<f64>()
-            * inv_m;
+        let u_mean = centered[off_u..off_v].iter().sum::<f64>() / n_sites as f64;
         for u in &mut centered[off_u..off_v] {
-            *u -= u_wmean;
+            *u -= u_mean;
         }
-        centered[0] += u_wmean;
+        centered[0] += u_mean;
     }
     if n_lins > 0 {
-        let v_wmean: f64 = lin_counts
-            .iter()
-            .zip(&centered[off_v..off_v + n_lins])
-            .map(|(&cnt, &v)| cnt as f64 * v)
-            .sum::<f64>()
-            * inv_m;
+        let v_mean = centered[off_v..off_v + n_lins].iter().sum::<f64>() / n_lins as f64;
         for v in &mut centered[off_v..off_v + n_lins] {
-            *v -= v_wmean;
+            *v -= v_mean;
         }
-        centered[0] += v_wmean;
+        centered[0] += v_mean;
     }
     centered
 }
@@ -2717,12 +2795,14 @@ pub fn fit_tobit_re_crossed_with_config(
             quality_pooled: vec![true],
             sigma_site: 0.0,
             sigma_lineage: 0.0,
+            site_at_boundary: false,
+            lineage_at_boundary: false,
             sigma_resid: vec![1.0],
             sigma_resid_pooled: 1.0,
             site_icc: 0.0,
             lineage_icc: 0.0,
             iters: 0,
-            converged: true,
+            converged: false,
             aliasing_warning: None,
             collinear_fixed_warning: None,
         };
@@ -2811,12 +2891,14 @@ pub fn fit_tobit_re_crossed_with_config(
             quality_pooled,
             sigma_site: 0.0,
             sigma_lineage: 0.0,
+            site_at_boundary: false,
+            lineage_at_boundary: false,
             sigma_resid: vec![init_sigma; n_quals],
             sigma_resid_pooled: init_sigma,
             site_icc: 0.0,
             lineage_icc: 0.0,
             iters: 0,
-            converged: true,
+            converged: false,
             aliasing_warning,
             collinear_fixed_warning,
         };
@@ -3222,15 +3304,9 @@ pub fn fit_tobit_re_crossed_with_config(
             out
         };
 
-        // 5. Center u_site and v_lin (fit-sample weighted mean 0) into beta[0].
-        let theta_new_cent = center_theta_into_intercept(
-            &theta_new_raw,
-            p_fix,
-            &site_counts,
-            &lin_counts,
-            m_len,
-            center_intercept,
-        );
+        // 5. Center u_site and v_lin to unweighted group mean 0 into beta[0].
+        let theta_new_cent =
+            center_theta_into_intercept(&theta_new_raw, p_fix, n_sites, n_lins, center_intercept);
 
         // 6. Convergence check: parameter step, Laplace marginal log-likelihood,
         // non-oscillating variance components, and no slow boundary crawl.
@@ -3299,6 +3375,9 @@ pub fn fit_tobit_re_crossed_with_config(
 
     let sigma_site = s2_site.sqrt();
     let sigma_lineage = s2_lin.sqrt();
+    let re_sd_boundary = RE_VAR_MIN.sqrt() * RE_SD_BOUNDARY_MULT;
+    let site_at_boundary = n_sites > 0 && sigma_site <= re_sd_boundary;
+    let lineage_at_boundary = n_lins > 0 && sigma_lineage <= re_sd_boundary;
     let sigma_resid: Vec<f64> = s2_res.iter().copied().map(f64::sqrt).collect();
     let s2_res_pooled: f64 = qual_counts
         .iter()
@@ -3326,6 +3405,8 @@ pub fn fit_tobit_re_crossed_with_config(
         quality_pooled,
         sigma_site,
         sigma_lineage,
+        site_at_boundary,
+        lineage_at_boundary,
         sigma_resid,
         sigma_resid_pooled,
         site_icc,
@@ -3434,12 +3515,35 @@ pub struct TobitCliL2Report {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_censored_rmse: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_codes: Option<Vec<usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality_sigmas: Option<Vec<f64>>,
     pub mu_pred: Vec<f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub prob_ge_by_breakpoint: BTreeMap<String, Vec<f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub breakpoint_portability: Vec<BreakpointShiftMetrics>,
+}
+
+impl TobitCliL2Report {
+    /// Looks up the per-quality residual standard deviation for
+    /// `raw_quality_id`, mapping through `quality_codes` when present (or
+    /// dense `0..K` indexing for legacy dense reports) and falling back to
+    /// `self.sigma` for unseen codes or when quality scales were not fitted.
+    pub fn quality_sigma_for(&self, raw_quality_id: usize) -> f64 {
+        let Some(ref sigmas) = self.quality_sigmas else {
+            return self.sigma;
+        };
+        if let Some(ref codes) = self.quality_codes {
+            codes
+                .binary_search(&raw_quality_id)
+                .ok()
+                .and_then(|idx| sigmas.get(idx).copied())
+                .unwrap_or(self.sigma)
+        } else {
+            sigmas.get(raw_quality_id).copied().unwrap_or(self.sigma)
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3457,6 +3561,12 @@ pub struct TobitCliReReport {
     pub quality_pooled: Vec<bool>,
     pub sigma_site: f64,
     pub sigma_lineage: f64,
+    /// Whether `sigma_site` sits at the numerical variance floor (`SD <= floor * 1.05`).
+    #[serde(default)]
+    pub site_at_boundary: bool,
+    /// Whether `sigma_lineage` sits at the numerical variance floor (`SD <= floor * 1.05`).
+    #[serde(default)]
+    pub lineage_at_boundary: bool,
     pub sigma_resid: Vec<f64>,
     pub sigma_resid_pooled: f64,
     pub marginal_sigma: f64,
@@ -3482,6 +3592,19 @@ pub struct TobitCliReReport {
     pub prob_ge_by_breakpoint: BTreeMap<String, Vec<f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub breakpoint_portability: Vec<BreakpointShiftMetrics>,
+}
+
+impl TobitCliReReport {
+    /// Looks up the fitted residual standard deviation for `raw_quality_id`,
+    /// mapping through `quality_levels` and falling back to
+    /// `self.sigma_resid_pooled` for unseen codes.
+    pub fn quality_sigma_for(&self, raw_quality_id: usize) -> f64 {
+        self.quality_levels
+            .binary_search(&raw_quality_id)
+            .ok()
+            .and_then(|idx| self.sigma_resid.get(idx).copied())
+            .unwrap_or(self.sigma_resid_pooled)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3646,6 +3769,14 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
     let quality_codes: Vec<usize> = match &spec.quality_codes {
         Some(q) => {
             ensure!(q.len() == n, "quality_codes length {} != {n}", q.len());
+            let mut seen_q = BTreeSet::new();
+            for i in fit_mask.iter_ones() {
+                seen_q.insert(q[i]);
+                ensure!(
+                    seen_q.len() <= MAX_DISTINCT_QUALITY_CODES,
+                    "distinct in-mask quality_codes exceeds maximum of {MAX_DISTINCT_QUALITY_CODES}"
+                );
+            }
             q.clone()
         }
         None => vec![0; n],
@@ -3683,8 +3814,17 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
                 .map(|v| mean_censored_nll(&lo, &hi, &mu, model.sigma, v));
             let better = match (&best, vnll) {
                 (None, _) => true,
-                (Some((_, _, Some(prev))), Some(cur)) => cur.is_finite() && cur < *prev,
-                _ => false,
+                (Some((prev_m, _, prev_v)), cur_v) => {
+                    if model.converged != prev_m.converged {
+                        model.converged
+                    } else {
+                        match (*prev_v, cur_v) {
+                            (Some(p), Some(c)) => c.is_finite() && (!p.is_finite() || c < p),
+                            (None, Some(c)) => c.is_finite(),
+                            _ => false,
+                        }
+                    }
+                }
             };
             if better {
                 best = Some((model, mu, vnll));
@@ -3710,10 +3850,13 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
                 _ => censored_rmse_bounds(&mu, &lo, &hi, t),
             }
         });
-        let quality_sigmas = spec
-            .quality_codes
-            .as_deref()
-            .map(|qc| fit_tobit_quality_scales(&lo, &hi, &mu, qc, &fit_mask));
+        let (quality_codes_out, quality_sigmas) = match spec.quality_codes.as_deref() {
+            Some(qc) => {
+                let qs = fit_tobit_quality_scales_mapped(&lo, &hi, &mu, qc, &fit_mask)?;
+                (Some(qs.quality_codes), Some(qs.sigmas))
+            }
+            None => (None, None),
+        };
 
         let mut prob_ge_by_breakpoint = BTreeMap::new();
         for &bp in &spec.breakpoints_log2 {
@@ -3751,6 +3894,7 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
             test_nll,
             test_ea_1dil,
             test_censored_rmse,
+            quality_codes: quality_codes_out,
             quality_sigmas,
             mu_pred: mu,
             prob_ge_by_breakpoint,
@@ -3828,8 +3972,17 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
                 .map(|v| mean_censored_nll(&lo, &hi, &mu_pop, sigma_marg, v));
             let better = match (&best, vnll) {
                 (None, _) => true,
-                (Some((_, _, _, Some(prev))), Some(cur)) => cur.is_finite() && cur < *prev,
-                _ => false,
+                (Some((prev_m, _, _, prev_v)), cur_v) => {
+                    if model.converged != prev_m.converged {
+                        model.converged
+                    } else {
+                        match (*prev_v, cur_v) {
+                            (Some(p), Some(c)) => c.is_finite() && (!p.is_finite() || c < p),
+                            (None, Some(c)) => c.is_finite(),
+                            _ => false,
+                        }
+                    }
+                }
             };
             if better {
                 best = Some((model, ridge, mu_pop, vnll));
@@ -3892,6 +4045,8 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
             quality_pooled: model.quality_pooled,
             sigma_site: model.sigma_site,
             sigma_lineage: model.sigma_lineage,
+            site_at_boundary: model.site_at_boundary,
+            lineage_at_boundary: model.lineage_at_boundary,
             sigma_resid: model.sigma_resid,
             sigma_resid_pooled: model.sigma_resid_pooled,
             marginal_sigma: sigma_marg,
@@ -4525,17 +4680,28 @@ mod tests {
         // Empty mask
         let empty = Bits::zeros(n);
         let me = fit_tobit_l2(&x, &lo, &hi, &empty, &[0, 1], 0.1);
-        assert!(me.features.is_empty() && me.iterations == 0 && me.sigma == 1.0);
+        assert!(me.features.is_empty() && me.iterations == 0 && me.sigma == 1.0 && !me.converged);
 
         // Constant features only -> optimizes null (intercept, log_sigma) cleanly
         let mc = fit_tobit_l2(&x, &lo, &hi, &fit_mask, &[2, 3], 0.1);
-        assert!(mc.features.is_empty() && mc.intercept.is_finite() && mc.sigma.is_finite());
+        assert!(
+            mc.features.is_empty()
+                && mc.converged
+                && mc.intercept.is_finite()
+                && mc.sigma.is_finite()
+        );
 
         // One-sided all-AtMost and all-Above folds stay finite without diverging
+        // and report non-converged.
         for c in [Censor::AtMost, Censor::Above] {
             let (lo1, hi1) = mics_to_intervals(&vec![1.0; n], &vec![c; n], false);
             let m1 = fit_tobit_l2(&x, &lo1, &hi1, &fit_mask, &[0, 1], 0.1);
-            assert!(m1.features.is_empty() && m1.iterations == 0 && m1.intercept.is_finite());
+            assert!(
+                m1.features.is_empty()
+                    && m1.iterations == 0
+                    && !m1.converged
+                    && m1.intercept.is_finite()
+            );
         }
 
         // L2 weight norm shrinks monotonically as lambda rises across TOBIT_LAMBDAS
@@ -4885,6 +5051,7 @@ mod tests {
         let mask = Bits::ones(n);
         let cfg = CrossedReConfig {
             fixed_ridge: 1.0,
+            collinear_ridge: true,
             ..CrossedReConfig::default()
         };
         let model = fit_tobit_re_crossed_with_config(
@@ -4909,13 +5076,11 @@ mod tests {
         );
         assert!(model.beta[2].abs() < 0.25, "beta[2]={}", model.beta[2]);
 
-        // Fit-sample weighted means of u_site and v_lin must be centered at 0.
-        let u_sum: f64 = site_ids.iter().map(|&s| model.site_effect(s)).sum();
-        let u_wmean = u_sum / n as f64;
-        let v_sum: f64 = lineage_ids.iter().map(|&l| model.lineage_effect(l)).sum();
-        let v_wmean = v_sum / n as f64;
-        assert!(u_wmean.abs() < 1e-10, "u_site weighted mean={u_wmean}");
-        assert!(v_wmean.abs() < 1e-10, "v_lin weighted mean={v_wmean}");
+        // Unweighted group-level means of u_site and v_lin must be centered at 0.
+        let u_mean: f64 = model.u_site.iter().sum::<f64>() / model.u_site.len() as f64;
+        let v_mean: f64 = model.v_lin.iter().sum::<f64>() / model.v_lin.len() as f64;
+        assert!(u_mean.abs() < 1e-10, "u_site group mean={u_mean}");
+        assert!(v_mean.abs() < 1e-10, "v_lin group mean={v_mean}");
 
         // Population predictions must NOT suffer a 2-dilution L4 vs non-L4 bias.
         let pop_pred = model.predict_population_mu(&x_fixed);
@@ -4957,11 +5122,11 @@ mod tests {
             assert!((lin_only[i] - expected_lin).abs() < 1e-12);
         }
 
-        // Explicit collinear_ridge toggle: default is true (including serde),
-        // and disabling it preserves warning emission without overriding fixed_ridge.
-        assert!(CrossedReConfig::default().collinear_ridge);
+        // Explicit collinear_ridge toggle: default is false (including serde),
+        // and enabling it explicitly adds extra ridge while both modes emit the warning.
+        assert!(!CrossedReConfig::default().collinear_ridge);
         let parsed_cfg: CrossedReConfig = serde_json::from_str("{}").unwrap();
-        assert!(parsed_cfg.collinear_ridge);
+        assert!(!parsed_cfg.collinear_ridge);
 
         let fit_x_refs: Vec<&[f64]> = x_fixed.iter().map(Vec::as_slice).collect();
         let site_counts = [n / 4; 4];
@@ -5402,5 +5567,544 @@ mod tests {
                 "expected Err for bad interval {label}: ({bad_lo:?}, {bad_hi:?})"
             );
         }
+    }
+
+    #[test]
+    fn tobit_re_default_preserves_single_lineage_causal_effect_and_warns() {
+        let mut rng = ChaCha8Rng::seed_from_u64(1101);
+        let n_lins = 5usize;
+        let per_lin = 100usize;
+        let n = n_lins * per_lin;
+        let u_true = [-0.30, -0.15, 0.0, 0.15, 0.30];
+        let v_true = [0.20, -0.30, 0.10, 0.25, -0.25];
+
+        let mut x_fixed = Vec::with_capacity(n);
+        let mut lo = Vec::with_capacity(n);
+        let mut hi = Vec::with_capacity(n);
+        let mut site_ids = Vec::with_capacity(n);
+        let mut lineage_ids = Vec::with_capacity(n);
+
+        for i in 0..n {
+            let lin = i / per_lin;
+            let site = i % 5;
+            // Causal +4.0 log2 resistance gene present in 97% of lineage 0, absent elsewhere.
+            let gene = if lin == 0 && (i % per_lin) < 97 {
+                1.0
+            } else {
+                0.0
+            };
+            let y = -1.0 + 4.0 * gene + u_true[site] + v_true[lin] + 0.5 * rand_normal(&mut rng);
+            let bin = y.round();
+            if bin <= -3.0 {
+                lo.push(f64::NEG_INFINITY);
+                hi.push(-2.5);
+            } else if bin >= 5.0 {
+                lo.push(4.5);
+                hi.push(f64::INFINITY);
+            } else {
+                lo.push(bin - 0.5);
+                hi.push(bin + 0.5);
+            }
+            x_fixed.push(vec![1.0, gene]);
+            site_ids.push(site);
+            lineage_ids.push(lin);
+        }
+
+        let quality_codes = vec![0usize; n];
+        let fit_mask = Bits::ones(n);
+        let model = fit_tobit_re_crossed(
+            &x_fixed,
+            &lo,
+            &hi,
+            &site_ids,
+            &lineage_ids,
+            &quality_codes,
+            &fit_mask,
+        );
+        assert!(model.converged, "default crossed-RE fit must converge");
+        assert!(
+            model.collinear_fixed_warning.is_some(),
+            "expected collinear_fixed_warning when R^2 > 0.90"
+        );
+        assert!(
+            (model.beta[1] - 4.0).abs() < 1.5 && model.beta[1] > 2.5,
+            "single-lineage +4.0 causal gene must not be crushed; got beta={:?}",
+            model.beta
+        );
+
+        // Held-out carrier in an unseen lineage and unseen site is predicted near true +3.0
+        // (well above baseline -1.0), not crushed near 0.01.
+        let held_out_x = [vec![1.0, 1.0], vec![1.0, 0.0]];
+        let pop = model.predict_population_mu(&held_out_x);
+        let cond = model.predict_conditional_mu(&held_out_x, &[999, 999], &[999, 999]);
+        assert_eq!(cond[0].to_bits(), pop[0].to_bits());
+        assert_eq!(cond[1].to_bits(), pop[1].to_bits());
+        assert!(
+            (cond[0] - 3.0).abs() < 1.5,
+            "held-out unseen-lineage carrier predicted {} vs true 3.0",
+            cond[0]
+        );
+        let lift = cond[0] - cond[1];
+        assert!(lift > 2.5, "carrier vs non-carrier lift {lift} too small");
+
+        // Opt-in collinear_ridge: true remains functional when requested explicitly.
+        let cfg_ridge = CrossedReConfig {
+            collinear_ridge: true,
+            ..CrossedReConfig::default()
+        };
+        let model_ridge = fit_tobit_re_crossed_with_config(
+            &x_fixed,
+            &lo,
+            &hi,
+            &site_ids,
+            &lineage_ids,
+            &quality_codes,
+            &fit_mask,
+            &cfg_ridge,
+        );
+        assert!(model_ridge.collinear_fixed_warning.is_some());
+        assert!(
+            model_ridge.beta[1] < 0.5,
+            "opt-in collinear_ridge=true should strongly shrink beta[1], got {}",
+            model_ridge.beta[1]
+        );
+    }
+
+    #[test]
+    fn tobit_re_unseen_lineage_gets_exact_zero_offset_under_imbalanced_sizes() {
+        let mut rng = ChaCha8Rng::seed_from_u64(1202);
+        // One huge lineage of 200 (v_0 = +2.0) and five small lineages of 10 (mean -0.4),
+        // so unweighted group prior mean is 0.0 while count-weighted mean is +1.52.
+        let mut lineage_ids = Vec::with_capacity(250);
+        lineage_ids.extend(std::iter::repeat_n(0usize, 200));
+        for lin in 1..=5 {
+            lineage_ids.extend(std::iter::repeat_n(lin, 10));
+        }
+        let n = lineage_ids.len();
+        let u_true = [-0.3, -0.1, 0.1, 0.3];
+        let v_true = [2.0, -0.8, -0.6, -0.4, -0.2, 0.0];
+
+        let mut x_fixed = Vec::with_capacity(n);
+        let mut lo = Vec::with_capacity(n);
+        let mut hi = Vec::with_capacity(n);
+        let mut site_ids = Vec::with_capacity(n);
+
+        for (i, &lin) in lineage_ids.iter().enumerate() {
+            let site = i % 4;
+            let x1 = if (i / 4) % 2 == 0 { 1.0 } else { 0.0 };
+            let y = 1.5 * x1 + u_true[site] + v_true[lin] + 0.4 * rand_normal(&mut rng);
+            let bin = y.round();
+            lo.push(bin - 0.5);
+            hi.push(bin + 0.5);
+            x_fixed.push(vec![1.0, x1]);
+            site_ids.push(site);
+        }
+
+        let quality_codes = vec![0usize; n];
+        let fit_mask = Bits::ones(n);
+        let model = fit_tobit_re_crossed(
+            &x_fixed,
+            &lo,
+            &hi,
+            &site_ids,
+            &lineage_ids,
+            &quality_codes,
+            &fit_mask,
+        );
+        assert!(model.converged, "imbalanced lineage RE fit must converge");
+
+        let u_mean = model.u_site.iter().sum::<f64>() / model.u_site.len() as f64;
+        let v_mean = model.v_lin.iter().sum::<f64>() / model.v_lin.len() as f64;
+        assert!(u_mean.abs() < 1e-12, "u_site unweighted mean={u_mean}");
+        assert!(v_mean.abs() < 1e-12, "v_lin unweighted mean={v_mean}");
+
+        // Unseen held-out lineage and site receive exact 0.0 random offset.
+        assert_eq!(model.lineage_effect(999).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(model.site_effect(999).to_bits(), 0.0_f64.to_bits());
+        let unseen_x = [vec![1.0, 0.0], vec![1.0, 1.0]];
+        let pop = model.predict_population_mu(&unseen_x);
+        let cond_unseen = model.predict_conditional_mu(&unseen_x, &[999, 999], &[999, 999]);
+        assert_eq!(cond_unseen[0].to_bits(), pop[0].to_bits());
+        assert_eq!(cond_unseen[1].to_bits(), pop[1].to_bits());
+        let cond_seen_site = model.predict_conditional_mu(&unseen_x, &[0, 0], &[999, 999]);
+        assert!((cond_seen_site[0] - (pop[0] + model.site_effect(0))).abs() < 1e-12);
+
+        // Grand intercept stays near 0.0 rather than absorbing the +1.52 count-weighted offset.
+        assert!(
+            model.beta[0].abs() < 0.5,
+            "beta[0]={} drifted toward the large lineage's offset",
+            model.beta[0]
+        );
+        assert!(
+            model.lineage_effect(0) > 1.2,
+            "large lineage random effect v_lin[0]={} should retain its +2.0 shift",
+            model.lineage_effect(0)
+        );
+    }
+
+    #[test]
+    fn tobit_re_reports_variance_floor_boundary_fits() {
+        let n = 288usize;
+        let v_true = [-1.2, -0.8, -0.4, -0.2, 0.2, 0.4, 0.8, 1.2];
+        let eps_tbl = [-0.6, 0.0, 0.6];
+
+        let mut x_fixed = Vec::with_capacity(n);
+        let mut x_cli = Vec::with_capacity(n);
+        let mut lo = Vec::with_capacity(n);
+        let mut hi = Vec::with_capacity(n);
+        let mut site_ids = Vec::with_capacity(n);
+        let mut lineage_ids = Vec::with_capacity(n);
+
+        for i in 0..n {
+            let site = i % 6;
+            let lin = (i / 6) % 8;
+            let rep = i / 48;
+            let x1: f64 = if rep % 2 == 0 { 1.0 } else { 0.0 };
+            let y: f64 = -0.5 + 2.0 * x1 + v_true[lin] + eps_tbl[rep / 2];
+            let bin = y.round();
+            lo.push(bin - 0.5);
+            hi.push(bin + 0.5);
+            x_fixed.push(vec![1.0, x1]);
+            x_cli.push(vec![x1]);
+            site_ids.push(site);
+            lineage_ids.push(lin);
+        }
+
+        let quality_codes = vec![0usize; n];
+        let fit_mask = Bits::ones(n);
+        let floor_hi = RE_VAR_MIN.sqrt() * RE_SD_BOUNDARY_MULT;
+
+        // Zero site variance, strong lineage variance -> site_at_boundary only.
+        let model = fit_tobit_re_crossed(
+            &x_fixed,
+            &lo,
+            &hi,
+            &site_ids,
+            &lineage_ids,
+            &quality_codes,
+            &fit_mask,
+        );
+        assert!(model.converged);
+        assert!(
+            model.site_at_boundary && model.sigma_site <= floor_hi,
+            "expected site_at_boundary=true, got flag={} sigma_site={}",
+            model.site_at_boundary,
+            model.sigma_site
+        );
+        assert!(
+            !model.lineage_at_boundary && model.sigma_lineage > 0.4,
+            "expected lineage off boundary, got flag={} sigma_lineage={}",
+            model.lineage_at_boundary,
+            model.sigma_lineage
+        );
+
+        // Swapped roles -> lineage_at_boundary only.
+        let swapped = fit_tobit_re_crossed(
+            &x_fixed,
+            &lo,
+            &hi,
+            &lineage_ids,
+            &site_ids,
+            &quality_codes,
+            &fit_mask,
+        );
+        assert!(swapped.converged);
+        assert!(!swapped.site_at_boundary && swapped.sigma_site > 0.4);
+        assert!(swapped.lineage_at_boundary && swapped.sigma_lineage <= floor_hi);
+
+        // Single uniform site (no site RE fitted) must not flag site_at_boundary.
+        let one_site = vec![0usize; n];
+        let no_site = fit_tobit_re_crossed(
+            &x_fixed,
+            &lo,
+            &hi,
+            &one_site,
+            &lineage_ids,
+            &quality_codes,
+            &fit_mask,
+        );
+        assert!(no_site.converged);
+        assert!(!no_site.site_at_boundary && !no_site.lineage_at_boundary);
+
+        // CLI report propagates boundary flags.
+        let spec = TobitCliSpec {
+            mode: "tobit-re".to_string(),
+            x: x_cli,
+            lo: Some(lo.iter().copied().map(Some).collect()),
+            hi: Some(hi.iter().copied().map(Some).collect()),
+            mic_log2: None,
+            censor: None,
+            point_exact: false,
+            fit_mask: None,
+            val_mask: None,
+            test_mask: None,
+            site_ids: Some(site_ids),
+            lineage_ids: Some(lineage_ids),
+            quality_codes: None,
+            lambda: None,
+            lambdas: None,
+            fixed_ridge: Some(0.0),
+            has_intercept: false,
+            max_iters: Some(200),
+            tol: Some(1e-5),
+            breakpoints_log2: Vec::new(),
+            fold_breakpoint_r_above: None,
+            feature_names: None,
+        };
+        let rep = run_cli_spec(&spec).unwrap();
+        let re = rep.tobit_re.unwrap();
+        assert!(re.site_at_boundary && !re.lineage_at_boundary);
+
+        // Serde backward compatibility: legacy JSON missing boundary fields defaults to false.
+        let mut val = serde_json::to_value(&model).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.remove("site_at_boundary");
+        obj.remove("lineage_at_boundary");
+        let parsed: CrossedReTobitModel = serde_json::from_value(val).unwrap();
+        assert!(!parsed.site_at_boundary && !parsed.lineage_at_boundary);
+    }
+
+    #[test]
+    fn tobit_handles_huge_sparse_quality_codes_without_oom_and_caps_distinct_codes() {
+        const HUGE_Q: usize = 1_000_000_000;
+        let mut rng = ChaCha8Rng::seed_from_u64(1505);
+        let n = 200usize;
+
+        let mut x_fixed = Vec::with_capacity(n);
+        let mut x_cli = Vec::with_capacity(n);
+        let mut lo = Vec::with_capacity(n);
+        let mut hi = Vec::with_capacity(n);
+        let mut site_ids = Vec::with_capacity(n);
+        let mut lineage_ids = Vec::with_capacity(n);
+        let mut quality_codes = Vec::with_capacity(n);
+
+        for i in 0..n {
+            let x1 = if (i / 2) % 2 == 0 { 1.0 } else { 0.0 };
+            let q = if i % 2 == 0 { 0 } else { HUGE_Q };
+            let sd = if q == 0 { 0.45 } else { 1.35 };
+            let y = -0.5 + 2.0 * x1 + sd * rand_normal(&mut rng);
+            let b = (y * 2.0).round() * 0.5;
+            lo.push(b - 0.25);
+            hi.push(b + 0.25);
+            x_fixed.push(vec![1.0, x1]);
+            x_cli.push(vec![x1]);
+            site_ids.push(i % 5);
+            lineage_ids.push((i / 5) % 8);
+            quality_codes.push(q);
+        }
+
+        let mask = Bits::ones(n);
+        let re_model = fit_tobit_re_crossed(
+            &x_fixed,
+            &lo,
+            &hi,
+            &site_ids,
+            &lineage_ids,
+            &quality_codes,
+            &mask,
+        );
+        assert!(re_model.converged);
+        assert_eq!(re_model.quality_levels, vec![0, HUGE_Q]);
+        assert_eq!(re_model.sigma_resid.len(), 2);
+        let q_sig_bits = re_model.sigma_resid[1].to_bits();
+        assert_eq!(re_model.resid_sigma(HUGE_Q).to_bits(), q_sig_bits);
+        assert_eq!(re_model.quality_sigma_for(HUGE_Q).to_bits(), q_sig_bits);
+        assert!(re_model.sigma_resid[1] > re_model.sigma_resid[0] + 0.4);
+
+        let mu_true: Vec<f64> = x_fixed.iter().map(|r| -0.5 + 2.0 * r[1]).collect();
+        let dense_sigmas = fit_tobit_quality_scales(&lo, &hi, &mu_true, &quality_codes, &mask);
+        assert_eq!(dense_sigmas.len(), 2);
+        let mapped =
+            fit_tobit_quality_scales_mapped(&lo, &hi, &mu_true, &quality_codes, &mask).unwrap();
+        assert_eq!(mapped.quality_codes, vec![0, HUGE_Q]);
+        assert_eq!(mapped.sigmas.len(), 2);
+        let map_hi = mapped.sigmas[1].to_bits();
+        let map_glob = mapped.global_sigma.to_bits();
+        assert_eq!(mapped.quality_sigma_for(HUGE_Q).to_bits(), map_hi);
+        assert_eq!(mapped.quality_sigma_for(42).to_bits(), map_glob);
+
+        let spec = TobitCliSpec {
+            mode: "both".to_string(),
+            x: x_cli,
+            lo: Some(lo.iter().copied().map(Some).collect()),
+            hi: Some(hi.iter().copied().map(Some).collect()),
+            mic_log2: None,
+            censor: None,
+            point_exact: false,
+            fit_mask: None,
+            val_mask: None,
+            test_mask: None,
+            site_ids: Some(site_ids),
+            lineage_ids: Some(lineage_ids),
+            quality_codes: Some(quality_codes),
+            lambda: Some(1e-2),
+            lambdas: None,
+            fixed_ridge: Some(0.0),
+            has_intercept: false,
+            max_iters: Some(150),
+            tol: Some(1e-5),
+            breakpoints_log2: Vec::new(),
+            fold_breakpoint_r_above: None,
+            feature_names: None,
+        };
+        let rep = run_cli_spec(&spec).unwrap();
+        let l2 = rep.tobit.as_ref().unwrap();
+        let re = rep.tobit_re.as_ref().unwrap();
+        assert_eq!(l2.quality_codes.as_deref(), Some(&[0, HUGE_Q][..]));
+        let l2_sigmas = l2.quality_sigmas.as_ref().unwrap();
+        assert_eq!(l2_sigmas.len(), 2);
+        let l2_hi = l2_sigmas[1].to_bits();
+        assert_eq!(l2.quality_sigma_for(HUGE_Q).to_bits(), l2_hi);
+        assert_eq!(re.quality_levels, vec![0, HUGE_Q]);
+        assert_eq!(re.sigma_resid.len(), 2);
+        let re_hi = re.sigma_resid[1].to_bits();
+        assert_eq!(re.quality_sigma_for(HUGE_Q).to_bits(), re_hi);
+
+        // Exceeding MAX_DISTINCT_QUALITY_CODES in-mask returns Err cleanly.
+        let n_over = MAX_DISTINCT_QUALITY_CODES + 1;
+        let lo_cap = vec![-0.5; n_over];
+        let hi_cap = vec![0.5; n_over];
+        let mu_cap = vec![0.0; n_over];
+        let q_over: Vec<usize> = (0..n_over).collect();
+        let cap_mask = Bits::ones(n_over);
+        let cap_res =
+            fit_tobit_quality_scales_mapped(&lo_cap, &hi_cap, &mu_cap, &q_over, &cap_mask);
+        assert!(cap_res.is_err());
+        let over_spec = TobitCliSpec {
+            mode: "tobit".to_string(),
+            x: (0..n_over).map(|i| vec![(i % 2) as f64]).collect(),
+            lo: Some(vec![Some(-0.5); n_over]),
+            hi: Some(vec![Some(0.5); n_over]),
+            mic_log2: None,
+            censor: None,
+            point_exact: false,
+            fit_mask: None,
+            val_mask: None,
+            test_mask: None,
+            site_ids: None,
+            lineage_ids: None,
+            quality_codes: Some(q_over.clone()),
+            lambda: Some(0.1),
+            lambdas: None,
+            fixed_ridge: None,
+            has_intercept: false,
+            max_iters: Some(10),
+            tol: Some(1e-5),
+            breakpoints_log2: Vec::new(),
+            fold_breakpoint_r_above: None,
+            feature_names: None,
+        };
+        assert!(run_cli_spec(&over_spec).is_err());
+        let mut over_re = over_spec.clone();
+        over_re.mode = "tobit-re".to_string();
+        assert!(run_cli_spec(&over_re).is_err());
+
+        // Distinct codes strictly outside fit_mask do not trip the in-mask cap.
+        let small_fit_mask = Bits::from_indices(n_over, 0..4);
+        let ok_mapped =
+            fit_tobit_quality_scales_mapped(&lo_cap, &hi_cap, &mu_cap, &q_over, &small_fit_mask)
+                .unwrap();
+        assert_eq!(ok_mapped.quality_codes, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn tobit_re_reports_not_converged_when_max_iters_is_one() {
+        let mut rng = ChaCha8Rng::seed_from_u64(1606);
+        let n = 240usize;
+        let u_true = [-0.5, -0.3, -0.1, 0.1, 0.3, 0.5];
+        let v_true = [-0.8, -0.6, -0.4, -0.2, -0.1, 0.1, 0.2, 0.4, 0.6, 0.8];
+
+        let mut x_fixed = Vec::with_capacity(n);
+        let mut x_cli = Vec::with_capacity(n);
+        let mut lo = Vec::with_capacity(n);
+        let mut hi = Vec::with_capacity(n);
+        let mut site_ids = Vec::with_capacity(n);
+        let mut lineage_ids = Vec::with_capacity(n);
+
+        for i in 0..n {
+            let site = i % 6;
+            let lin = (i / 6) % 10;
+            let x1 = if rng.random_bool(0.45) { 1.0 } else { 0.0 };
+            let y = -0.5 + 2.2 * x1 + u_true[site] + v_true[lin] + 0.6 * rand_normal(&mut rng);
+            let bin = y.round();
+            if bin <= -2.0 {
+                lo.push(f64::NEG_INFINITY);
+                hi.push(-1.5);
+            } else if bin >= 3.0 {
+                lo.push(2.5);
+                hi.push(f64::INFINITY);
+            } else {
+                lo.push(bin - 0.5);
+                hi.push(bin + 0.5);
+            }
+            x_fixed.push(vec![1.0, x1]);
+            x_cli.push(vec![x1]);
+            site_ids.push(site);
+            lineage_ids.push(lin);
+        }
+
+        let quality_codes = vec![0usize; n];
+        let fit_mask = Bits::ones(n);
+        let cfg_one = CrossedReConfig {
+            max_iters: 1,
+            ..CrossedReConfig::default()
+        };
+        let model_one = fit_tobit_re_crossed_with_config(
+            &x_fixed,
+            &lo,
+            &hi,
+            &site_ids,
+            &lineage_ids,
+            &quality_codes,
+            &fit_mask,
+            &cfg_one,
+        );
+        assert!(
+            !model_one.converged,
+            "max_iters=1 on non-trivial crossed-RE cohort must report converged=false"
+        );
+        assert_eq!(model_one.iters, 1);
+        assert!(model_one.beta.iter().all(|v| v.is_finite()));
+
+        let model_full = fit_tobit_re_crossed(
+            &x_fixed,
+            &lo,
+            &hi,
+            &site_ids,
+            &lineage_ids,
+            &quality_codes,
+            &fit_mask,
+        );
+        assert!(model_full.converged && model_full.iters >= 2);
+
+        let opt_bounds = |xs: &[f64]| -> Vec<Option<f64>> {
+            xs.iter().map(|&v| v.is_finite().then_some(v)).collect()
+        };
+        let cli_spec = TobitCliSpec {
+            mode: "tobit-re".to_string(),
+            x: x_cli,
+            lo: Some(opt_bounds(&lo)),
+            hi: Some(opt_bounds(&hi)),
+            mic_log2: None,
+            censor: None,
+            point_exact: false,
+            fit_mask: None,
+            val_mask: None,
+            test_mask: None,
+            site_ids: Some(site_ids),
+            lineage_ids: Some(lineage_ids),
+            quality_codes: None,
+            lambda: None,
+            lambdas: None,
+            fixed_ridge: Some(0.0),
+            has_intercept: false,
+            max_iters: Some(1),
+            tol: Some(1e-5),
+            breakpoints_log2: Vec::new(),
+            fold_breakpoint_r_above: None,
+            feature_names: None,
+        };
+        let cli_rep = run_cli_spec(&cli_spec).unwrap();
+        assert!(!cli_rep.tobit_re.unwrap().converged);
     }
 }
