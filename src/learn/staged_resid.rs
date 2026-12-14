@@ -21,10 +21,12 @@
 //!    through three explicit gates before invoking `gbt::fit_with_init_margin`:
 //!    - *Within-cluster/clade conditioning*: exact finite-sample permutation
 //!      variance stratified residual score (continuous generalization of CMH).
-//!      A column whose minor carrier count is at most 30 or under a tenth of
-//!      the fit rows also has to pass an exact stratified hypergeometric tail
-//!      at the same family-wise level, because the score's normal cut passes
-//!      such null columns far above its nominal rate.
+//!      A column whose minor carrier count is at most 30, under a tenth of
+//!      the fit rows, on a cohort with fewer than 25 cases or controls, or
+//!      with minimum expected 2x2 cell count under 10 also has to pass an exact
+//!      stratified hypergeometric tail at the same family-wise level, because
+//!      the score's normal cut passes such null columns far above its nominal
+//!      rate.
 //!    - *Collider explaining-away check*: when Stage 1 separates resistant
 //!      isolates, checks that `corr(x, base_margin | y = 1)` has opposite sign
 //!      to a positive residual effect (blocking pure post-outcome stamps
@@ -81,6 +83,24 @@ pub const NEAR_TIE_BANDS: [f64; 5] = [0.975, 0.95, 0.90, 0.85, 0.80];
 /// Absolute minor-support ceiling at or below which the exact stratified
 /// hypergeometric tail is always enforced (when `rare_minor_support_frac > 0`).
 const RARE_EXACT_TAIL_MAX_MINOR_SUPPORT: u32 = 30;
+
+/// Minimum case/control count in `fit_mask` below which the exact stratified
+/// hypergeometric tail is enforced (when `rare_minor_support_frac > 0`).
+const RARE_EXACT_TAIL_MIN_CLASS_COUNT: usize = 25;
+
+/// Minimum expected 2x2 cell count (`min(n_c, n - n_c) * min(n_r, n - n_r) / n`)
+/// below which the exact stratified hypergeometric tail is enforced
+/// (when `rare_minor_support_frac > 0`).
+const RARE_EXACT_TAIL_MIN_EXPECTED_CELL: f64 = 10.0;
+
+/// Minimum excess of the largest-signal study's chi-square share over its
+/// fit-sample share required to flag disproportionate concentration when
+/// `max_study_signal_share > cfg.max_study_signal_share`.
+const SINGLE_STUDY_DISPROPORTIONATE_SHARE_GAP: f64 = 0.15;
+
+/// Minimum combined carrier and non-carrier counts outside the largest-signal
+/// study required to flag zero/opposite-sign outside-study discordance.
+const SINGLE_STUDY_OUTSIDE_MIN_SUPPORT: usize = 5;
 
 /// Learner choice for the Stage-1 frozen concept bottleneck.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,9 +273,11 @@ pub struct StagedResidConfig {
     pub residual_screen_limit: usize,
 
     // --- Stage-1 Null-Fit Gate, Temperature Damping & Fixed-Rule Re-Calibration ---
-    /// Minimum grouped validation log-loss decrease vs 0-margin prior required to
-    /// accept a non-null Stage-1 concept fit (prevents noise concepts from turning
-    /// on the collider explaining-away gate when no concept signal exists).
+    /// Reference grouped validation log-loss decrease vs 0-margin prior at 50%
+    /// prevalence required to accept a non-null Stage-1 concept fit (scaled
+    /// proportionally to the unweighted null label entropy `H(p) / ln(2)` on
+    /// rare-prevalence cohorts so low-prevalence drugs do not collapse Stage 1
+    /// to zero complexity).
     pub min_stage1_val_loss_gain: f64,
     /// Fit a single positive damping temperature `alpha in [0.02, 1.0]` strictly on
     /// `fit_mask` when Stage 1 is overconfident/saturated (preserves every Stage-1
@@ -287,10 +309,11 @@ pub struct StagedResidConfig {
     pub min_informative_clusters: usize,
     /// Minimum fraction of informative clusters concordant with global residual sign.
     pub min_concordant_cluster_frac: f64,
-    /// A column whose minor carrier count is at most 30 or fewer than this
-    /// share of the fit rows is rare: its residual z is a sum over few rows,
-    /// the normal cut understates its tail, and it also has to pass the exact
-    /// stratified hypergeometric tail at the level the z floor stands for.
+    /// A column whose minor carrier count is at most 30, fewer than this share
+    /// of fit rows, on a cohort with fewer than 25 cases or controls, or with
+    /// minimum expected 2x2 cell count below 10 is rare: its residual z normal
+    /// cut understates its tail, so it also has to pass the exact stratified
+    /// hypergeometric tail at the level the z floor stands for.
     /// 0 turns the exact check off.
     pub rare_minor_support_frac: f64,
 
@@ -320,7 +343,10 @@ pub struct StagedResidConfig {
     pub min_concordant_studies: usize,
     /// Minimum signed per-study residual z-score to count as concordant.
     pub min_study_z: f64,
-    /// Maximum share of positive residual chi-square allowed from one study.
+    /// Share of positive residual chi-square above which single-study
+    /// concentration checks trigger (comparing against the study's sample share
+    /// and combined outside-study concordance so imbalanced multi-study cohorts
+    /// with equal-rate signals are not falsely quarantined).
     pub max_study_signal_share: f64,
     /// Minimum Leave-One-Study-Out residual z-score after dropping the strongest study.
     pub min_loso_z: f64,
@@ -795,6 +821,10 @@ pub struct DatasetAttributionReport {
     pub near_tie_threshold: f64,
     pub stage1_model_kind: String,
     pub stage1_complexity: usize,
+    /// `true` when Stage 1 produced zero complexity (`stage1_complexity == 0`),
+    /// either because no concepts were informative or the null-fit gate collapsed it.
+    #[serde(default)]
+    pub stage1_collapsed: bool,
     #[serde(default)]
     pub stage1_temp_scale: f64,
     #[serde(default)]
@@ -807,6 +837,10 @@ pub struct DatasetAttributionReport {
     pub fit_samples: usize,
     pub val_samples: usize,
     pub test_samples: usize,
+    /// Internal validation split mode inside `train`:
+    /// `"grouped_lineage"`, `"grouped_study_fallback"`, or `"stratified_ungrouped_fallback"`.
+    #[serde(default)]
+    pub holdout_mode: String,
     pub stage2_unique_patterns: usize,
     pub stage2_gated_candidates: usize,
     pub stage2_interaction_candidates: usize,
@@ -2138,10 +2172,39 @@ fn fit_stage1(
         }
     };
 
-    // Guard against Stage-1 overfitting random/null concepts: if Stage 1 fails to
-    // reduce grouped validation log-loss below the 0.0 prior by `min_stage1_val_loss_gain`,
-    // collapse cleanly to a null bottleneck so Stage 2 runs from an unbiased 0.0 margin.
-    if !val_loss.is_finite() || (prior_loss - val_loss) < cfg.min_stage1_val_loss_gain {
+    // Guard against Stage-1 overfitting random/null concepts: scale the required
+    // grouped validation log-loss reduction proportionally to the unweighted null
+    // prevalence entropy `base_loss = H(p)`. At 50% prevalence `base_loss == ln(2)`
+    // so `min_gain == cfg.min_stage1_val_loss_gain` (0.015 by default), while on
+    // rare-prevalence cohorts (1-2% resistant) it scales down proportionally to
+    // the available entropy instead of collapsing Stage 1 to zero complexity.
+    let val_n = val_mask.count();
+    let val_pos = val_mask.and(y).count();
+    let base_loss = {
+        let (pos, total) = if val_n > 0 && val_pos > 0 && val_pos < val_n {
+            (val_pos as f64, val_n as f64)
+        } else {
+            let fit_pos = fit_mask.and(y).count();
+            (fit_pos as f64, n_fit as f64)
+        };
+        if total > 0.0 && pos > 0.0 && pos < total {
+            let p = pos / total;
+            -(p * p.ln() + (1.0 - p) * (1.0 - p).ln())
+        } else {
+            0.0
+        }
+    };
+    let min_gain = if cfg.min_stage1_val_loss_gain <= 0.0 {
+        0.0
+    } else if !cfg.min_stage1_val_loss_gain.is_finite() {
+        cfg.min_stage1_val_loss_gain
+    } else {
+        let floor = 1e-4_f64.min(cfg.min_stage1_val_loss_gain);
+        (cfg.min_stage1_val_loss_gain * base_loss / std::f64::consts::LN_2)
+            .clamp(floor, cfg.min_stage1_val_loss_gain)
+    };
+
+    if !val_loss.is_finite() || (prior_loss - val_loss) < min_gain {
         let null_model = match model {
             Stage1Model::Gbt(_) => Stage1Model::Gbt(Gbt {
                 base: 0.0,
@@ -2213,6 +2276,14 @@ struct StudyInfo {
     /// clusters exist in this study, else one stratum holding the whole study).
     strata: Vec<StratumInfo>,
     samples: Vec<usize>,
+}
+
+struct StudyScore {
+    n: usize,
+    carriers: usize,
+    s: f64,
+    v: f64,
+    informative: bool,
 }
 
 struct ResidualGateContext {
@@ -2783,16 +2854,28 @@ impl ResidualGateContext {
             1.0
         };
 
-        // 1x. A rare column's z is a sum over few rows, and after a boosted
-        // stage 1 a few rows hold nearly all the residual, so its normal cut
-        // passes null columns far above the nominal rate. Such a column also
-        // has to pass the exact tail, at the level its z floor stands for.
-        // Trigger whenever minor support <= 30 OR minor fraction < rare_minor_support_frac
-        // (while rare_minor_support_frac == 0 disables the exact check).
+        // 1x. A rare column or rare-prevalence cohort has a small expected 2x2
+        // cell count, and after a boosted stage 1 a few rows hold nearly all
+        // the residual, so its normal cut passes null columns far above the
+        // nominal rate. Such a column also has to pass the exact tail, at the
+        // level its z floor stands for. Trigger whenever minor carrier support
+        // <= 30, minor carrier fraction < rare_minor_support_frac, minor class
+        // count < 25, or minimum expected 2x2 cell count < 10.0 (while
+        // rare_minor_support_frac == 0 disables the exact check).
         let minor_support = support_fit.min((n_fit as u32).saturating_sub(support_fit));
+        let n_r = self.y1_samples.len();
+        let n_s = self.y0_samples.len();
+        let minor_class = n_r.min(n_s);
+        let min_expected_cell = if n_fit > 0 {
+            (minor_support as f64) * (minor_class as f64) / (n_fit as f64)
+        } else {
+            0.0
+        };
         let rare = cfg.rare_minor_support_frac > 0.0
             && (minor_support <= RARE_EXACT_TAIL_MAX_MINOR_SUPPORT
-                || (minor_support as f64) < cfg.rare_minor_support_frac * n_fit as f64);
+                || (minor_support as f64) < cfg.rare_minor_support_frac * n_fit as f64
+                || minor_class < RARE_EXACT_TAIL_MIN_CLASS_COUNT
+                || min_expected_cell < RARE_EXACT_TAIL_MIN_EXPECTED_CELL);
         let (exact_tail_p, exact_tail_cut) = if rare && cluster_ok {
             (
                 Some(self.exact_stratified_tail(row, resid_sign > 0.0)),
@@ -2887,15 +2970,19 @@ impl ResidualGateContext {
         // 3. Gate (b): Multi-study non-concentration gate (within-cluster-within-study + LOSO).
         let n_studies_avail = self.studies.len();
         let mut carrier_studies = 0usize;
+        let mut study_scores: Vec<StudyScore> = Vec::with_capacity(n_studies_avail);
         let mut per_study_sv: Vec<(f64, f64, f64)> = Vec::new(); // (S_s, V_s, z_s)
+        let mut total_study_samples = 0usize;
         for st in &self.studies {
+            let n_st = st.samples.len();
+            total_study_samples += n_st;
             let mut m_study = 0usize;
             for &i in &st.samples {
                 if bits::get(row, i) {
                     m_study += 1;
                 }
             }
-            if m_study > 0 && m_study < st.samples.len() {
+            if m_study > 0 && m_study < n_st {
                 carrier_studies += 1;
             }
             let mut s_study = 0.0;
@@ -2909,6 +2996,21 @@ impl ResidualGateContext {
             if v_study > 1e-15 {
                 let z_s = s_study / v_study.sqrt();
                 per_study_sv.push((s_study, v_study, z_s));
+                study_scores.push(StudyScore {
+                    n: n_st,
+                    carriers: m_study,
+                    s: s_study,
+                    v: v_study,
+                    informative: true,
+                });
+            } else {
+                study_scores.push(StudyScore {
+                    n: n_st,
+                    carriers: m_study,
+                    s: 0.0,
+                    v: 0.0,
+                    informative: false,
+                });
             }
         }
 
@@ -2921,21 +3023,61 @@ impl ResidualGateContext {
             .map(|&(_, _, z_s)| z_s.abs())
             .fold(0.0f64, f64::max);
 
-        let pos_chis: Vec<f64> = per_study_sv
+        let pos_chis: Vec<f64> = study_scores
             .iter()
-            .map(|&(s, v, _)| {
-                if s * resid_sign > 0.0 {
-                    (s * s) / v
+            .map(|st| {
+                if st.informative && st.s * resid_sign > 0.0 {
+                    (st.s * st.s) / st.v
                 } else {
                     0.0
                 }
             })
             .collect();
         let total_pos_chi: f64 = pos_chis.iter().sum();
-        let max_study_signal_share = if total_pos_chi > 1e-12 {
-            pos_chis.iter().copied().fold(0.0f64, f64::max) / total_pos_chi
+        let (max_study_signal_share, signal_share_ok) = if total_pos_chi > 1e-12 {
+            let mut max_idx = 0usize;
+            let mut max_chi = -1.0f64;
+            for (idx, &chi) in pos_chis.iter().enumerate() {
+                if chi > max_chi {
+                    max_chi = chi;
+                    max_idx = idx;
+                }
+            }
+            let share = max_chi / total_pos_chi;
+            if share <= cfg.max_study_signal_share {
+                (share, true)
+            } else {
+                // Allow imbalanced multi-study cohorts where the largest study's
+                // signal share tracks its sample share and outside studies remain
+                // directionally concordant; still quarantine disproportionate
+                // concentration or outside-study zero/opposite-sign discordance.
+                let max_study_sample_share = if total_study_samples > 0 {
+                    study_scores[max_idx].n as f64 / total_study_samples as f64
+                } else {
+                    0.0
+                };
+                let mut outside_carriers = 0usize;
+                let mut outside_non_carriers = 0usize;
+                let mut outside_s = 0.0f64;
+                for (idx, st) in study_scores.iter().enumerate() {
+                    if idx == max_idx {
+                        continue;
+                    }
+                    outside_carriers += st.carriers;
+                    outside_non_carriers += st.n.saturating_sub(st.carriers);
+                    if st.informative {
+                        outside_s += st.s;
+                    }
+                }
+                let disproportionate_share = (share - max_study_sample_share)
+                    >= SINGLE_STUDY_DISPROPORTIONATE_SHARE_GAP - 1e-12;
+                let outside_discordant = outside_carriers >= SINGLE_STUDY_OUTSIDE_MIN_SUPPORT
+                    && outside_non_carriers >= SINGLE_STUDY_OUTSIDE_MIN_SUPPORT
+                    && (outside_s * resid_sign) <= 0.0;
+                (share, !(disproportionate_share || outside_discordant))
+            }
         } else {
-            1.0
+            (1.0, false)
         };
 
         // Leave-One-Study-Out residual z-score after removing the single strongest concordant study.
@@ -2970,7 +3112,7 @@ impl ResidualGateContext {
             let req_conc = cfg.min_concordant_studies.min(n_studies_avail);
             carrier_studies >= req_studies
                 && concordant_studies >= req_conc
-                && max_study_signal_share <= cfg.max_study_signal_share
+                && signal_share_ok
                 && loso_min_z >= cfg.min_loso_z
         };
 
@@ -3965,10 +4107,21 @@ fn fit_core(
     );
 
     // 1. Grouped validation holdout strictly inside `train` (never reads `!train`).
-    let (fit_mask, val_mask) =
-        tuning_holdout(train, y, Some(clusters), "cluster", cfg.val_frac, cfg.seed)
-            .or_else(|_| tuning_holdout(train, y, Some(studies), "study", cfg.val_frac, cfg.seed))
-            .unwrap_or_else(|_| holdout(train, y, cfg.val_frac, cfg.seed));
+    let (fit_mask, val_mask, holdout_mode) =
+        match tuning_holdout(train, y, Some(clusters), "cluster", cfg.val_frac, cfg.seed) {
+            Ok((f, v)) => (f, v, "grouped_lineage"),
+            Err(_) => {
+                let study_split =
+                    tuning_holdout(train, y, Some(studies), "study", cfg.val_frac, cfg.seed);
+                match study_split {
+                    Ok((f, v)) => (f, v, "grouped_study_fallback"),
+                    Err(_) => {
+                        let (f, v) = holdout(train, y, cfg.val_frac, cfg.seed);
+                        (f, v, "stratified_ungrouped_fallback")
+                    }
+                }
+            }
+        };
 
     let obj = Objective::Logistic { y };
     let weight = gbt::sample_weights(&obj, &fit_mask);
@@ -4215,82 +4368,29 @@ fn fit_core(
         )
     };
     let raw_stage2_trees = raw_stage2.trees.len();
-    let raw_final_margin = raw_stage2.margin_from(&x_gated, &base_margin);
-    remap_gbt_features(&mut raw_stage2, &gated_to_orig);
-    let stage2_val_loss = weighted_logistic_loss(y, &raw_final_margin, &val_mask, &weight);
-    let val_s2_proba: Vec<f64> = val_indices
-        .iter()
-        .map(|&i| sigmoid(raw_final_margin[i]))
-        .collect();
-    let val_s2_metrics = binary_metrics(&val_truth, &val_s2_proba, 0.5, true);
-
-    let (guardrail, guardrail_accepted) = evaluate_guardrail(
-        stage1_active,
-        stage1_val_loss,
-        stage2_val_loss,
-        &val_s1_metrics,
-        &val_s2_metrics,
-        raw_stage2_trees,
-        cfg,
-    );
-    let rollback_reason = guardrail.rollback_reason.clone();
-
-    let (stage2, mut final_margin) = if guardrail_accepted {
-        (raw_stage2, raw_final_margin)
+    let raw_rep_margin = if cfg.enable_bundle_consensus_inference && raw_stage2_trees > 0 {
+        None
     } else {
-        if rollback_reason.is_some() {
-            for (&fid, &gain) in &raw_stage2.importance() {
-                if gain > 0.0
-                    && let Some(mut audit) = audit_by_id.get(&fid).cloned()
-                {
-                    audit.passed = false;
-                    audit
-                        .quarantine_reasons
-                        .push(QuarantineReason::GuardrailRollback);
-                    quarantined_audits.push(audit);
-                }
-            }
-        }
-        (
-            Gbt {
-                base: 0.0,
-                trees: Vec::new(),
-                logistic: true,
-            },
-            base_margin.clone(),
-        )
+        Some(raw_stage2.margin_from(&x_gated, &base_margin))
     };
+    remap_gbt_features(&mut raw_stage2, &gated_to_orig);
 
-    // 5. STAGE 3: Honest 4-Bucket Attribution + Equivalence-Bundle Reporter + Consensus Bundles.
-    // 5a. Known concepts.
-    let s1_imp = stage1.importance();
-    let mut known_concept: Vec<ConceptAttribution> = s1_imp
+    // 5. STAGE 3 PREP (strictly on `fit_mask`) + Guardrail Evaluation:
+    // Expand equivalence and inference bundles for `raw_stage2` before running the
+    // guardrail so acceptance and reported validation metrics judge the exact same
+    // scoring function (bundle-consensus when enabled, rep-only otherwise) that is
+    // stored in `final_margin`.
+    let raw_s2_imp = raw_stage2.importance();
+    let mut selected_s2: Vec<(u32, f64)> = raw_s2_imp
         .iter()
-        .filter(|&(_, &w)| w > 0.0)
-        .map(|(&f, &w)| ConceptAttribution {
-            feature_id: f,
-            name: feat_name(concept_names, f, "concept"),
-            importance: w,
-        })
+        .filter_map(|(&fid, &gain)| (gain > 0.0).then_some((fid, gain)))
         .collect();
-    known_concept.sort_by(|a, b| {
-        b.importance
-            .total_cmp(&a.importance)
-            .then_with(|| a.feature_id.cmp(&b.feature_id))
-    });
-    let active_concept_ids: Vec<u32> = known_concept.iter().map(|c| c.feature_id).collect();
-
-    // 5b. Candidate equivalence bundles from Stage-2 splits (expanded on original `x_residual`
-    // strictly inside `fit_mask`, merging near-tied representatives into one honest bundle).
-    let s2_imp = stage2.importance();
-    let mut selected_s2: Vec<(u32, f64)> =
-        s2_imp.into_iter().filter(|&(_, gain)| gain > 0.0).collect();
     selected_s2.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let mut candidate_bundles: Vec<EquivalenceBundle> = Vec::new();
-    let mut bundle_row_lookup: Vec<Vec<u64>> = Vec::new();
+    let mut raw_candidate_bundles: Vec<EquivalenceBundle> = Vec::new();
+    let mut raw_bundle_row_lookup: Vec<Vec<u64>> = Vec::new();
     let mut assigned_member_to_bundle: FxHashMap<u32, usize> = FxHashMap::default();
-    let mut stage2_bundles: Vec<InferenceBundle> = Vec::new();
+    let mut raw_stage2_bundles: Vec<InferenceBundle> = Vec::new();
 
     for (fid, gain) in selected_s2 {
         let Some(audit) = audit_by_id.get(&fid).cloned() else {
@@ -4332,14 +4432,14 @@ fn fit_core(
                     .map(|m| (m.feature_id, m.complement))
                     .collect()
             };
-            stage2_bundles.push(InferenceBundle {
+            raw_stage2_bundles.push(InferenceBundle {
                 split_feature_id: fid,
                 members: inf_members,
             });
         }
 
         if !is_interaction && let Some(&existing_bid) = assigned_member_to_bundle.get(&fid) {
-            candidate_bundles[existing_bid].total_gain += gain;
+            raw_candidate_bundles[existing_bid].total_gain += gain;
             continue;
         }
 
@@ -4349,26 +4449,26 @@ fn fit_core(
                 .iter()
                 .find_map(|m| assigned_member_to_bundle.get(&m.feature_id).copied())
         {
-            candidate_bundles[existing_bid].total_gain += gain;
+            raw_candidate_bundles[existing_bid].total_gain += gain;
             for m in members {
                 if let std::collections::hash_map::Entry::Vacant(unassigned) =
                     assigned_member_to_bundle.entry(m.feature_id)
                 {
                     unassigned.insert(existing_bid);
                     if m.exact_tie {
-                        candidate_bundles[existing_bid].exact_tie_count += 1;
+                        raw_candidate_bundles[existing_bid].exact_tie_count += 1;
                     } else {
-                        candidate_bundles[existing_bid].near_tie_count += 1;
+                        raw_candidate_bundles[existing_bid].near_tie_count += 1;
                     }
-                    candidate_bundles[existing_bid].total_members += 1;
-                    candidate_bundles[existing_bid].identifiable_single_locus = false;
-                    candidate_bundles[existing_bid].members.push(m);
+                    raw_candidate_bundles[existing_bid].total_members += 1;
+                    raw_candidate_bundles[existing_bid].identifiable_single_locus = false;
+                    raw_candidate_bundles[existing_bid].members.push(m);
                 }
             }
             continue;
         }
 
-        let bid = candidate_bundles.len();
+        let bid = raw_candidate_bundles.len();
         let exact_tie_count = members.iter().filter(|m| m.exact_tie).count();
         let near_tie_count = members.len().saturating_sub(exact_tie_count);
         let total_members = if is_interaction {
@@ -4405,8 +4505,8 @@ fn fit_core(
         for m in &members {
             assigned_member_to_bundle.insert(m.feature_id, bid);
         }
-        bundle_row_lookup.push(rep_row.to_vec());
-        candidate_bundles.push(EquivalenceBundle {
+        raw_bundle_row_lookup.push(rep_row.to_vec());
+        raw_candidate_bundles.push(EquivalenceBundle {
             bundle_id: bid,
             representative: fid,
             representative_name: audit.name.clone(),
@@ -4462,18 +4562,89 @@ fn fit_core(
         })
         .collect();
 
-    // Apply LD-drift-resilient bundle-consensus scoring when enabled and Stage 2 is active.
-    if cfg.enable_bundle_consensus_inference && !stage2.trees.is_empty() {
-        final_margin = eval_gbt_with_consensus(
-            &stage2,
+    // Evaluate the exact candidate margin that will be stored and deployed if accepted.
+    let raw_final_margin = raw_rep_margin.unwrap_or_else(|| {
+        eval_gbt_with_consensus(
+            &raw_stage2,
             x_residual,
             &base_margin,
-            &stage2_bundles,
+            &raw_stage2_bundles,
             &interactions,
             &interaction_bundles,
-        );
-    }
+        )
+    });
+    let stage2_val_loss = weighted_logistic_loss(y, &raw_final_margin, &val_mask, &weight);
+    let val_s2_proba: Vec<f64> = val_indices
+        .iter()
+        .map(|&i| sigmoid(raw_final_margin[i]))
+        .collect();
+    let val_s2_metrics = binary_metrics(&val_truth, &val_s2_proba, 0.5, true);
+
+    let (guardrail, guardrail_accepted) = evaluate_guardrail(
+        stage1_active,
+        stage1_val_loss,
+        stage2_val_loss,
+        &val_s1_metrics,
+        &val_s2_metrics,
+        raw_stage2_trees,
+        cfg,
+    );
+    let rollback_reason = guardrail.rollback_reason.clone();
+
+    let (stage2, final_margin, candidate_bundles, bundle_row_lookup, stage2_bundles) =
+        if guardrail_accepted {
+            (
+                raw_stage2,
+                raw_final_margin,
+                raw_candidate_bundles,
+                raw_bundle_row_lookup,
+                raw_stage2_bundles,
+            )
+        } else {
+            if rollback_reason.is_some() {
+                for (&fid, &gain) in &raw_s2_imp {
+                    if gain > 0.0
+                        && let Some(mut audit) = audit_by_id.get(&fid).cloned()
+                    {
+                        audit.passed = false;
+                        audit
+                            .quarantine_reasons
+                            .push(QuarantineReason::GuardrailRollback);
+                        quarantined_audits.push(audit);
+                    }
+                }
+            }
+            (
+                Gbt {
+                    base: 0.0,
+                    trees: Vec::new(),
+                    logistic: true,
+                },
+                base_margin.clone(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            )
+        };
     let final_proba: Vec<f64> = final_margin.iter().map(|&m| sigmoid(m)).collect();
+
+    // 5a. Known concepts.
+    let s1_imp = stage1.importance();
+    let mut known_concept: Vec<ConceptAttribution> = s1_imp
+        .iter()
+        .filter(|&(_, &w)| w > 0.0)
+        .map(|(&f, &w)| ConceptAttribution {
+            feature_id: f,
+            name: feat_name(concept_names, f, "concept"),
+            importance: w,
+        })
+        .collect();
+    known_concept.sort_by(|a, b| {
+        b.importance
+            .total_cmp(&a.importance)
+            .then_with(|| a.feature_id.cmp(&b.feature_id))
+    });
+    let active_concept_ids: Vec<u32> = known_concept.iter().map(|c| c.feature_id).collect();
 
     // 5c. Quarantined bundles (high naive residual signal blocked by causal/study gates).
     quarantined_audits.sort_by(|a, b| {
@@ -4485,6 +4656,7 @@ fn fit_core(
     // Cap serialized/tracked quarantined bundles to prevent O(N * Q) RAM/JSON
     // blowup on clonal bacterial cohorts while preserving the full count in
     // `stage2_quarantined_patterns`.
+    let stage2_quarantined_patterns = quarantined_audits.len();
     quarantined_audits.truncate(128);
     let mut quarantined_bundles: Vec<QuarantinedBundle> = Vec::new();
     let mut seen_quarantined: FxHashSet<u32> = FxHashSet::default();
@@ -4620,6 +4792,7 @@ fn fit_core(
         near_tie_threshold: cfg.near_tie_threshold,
         stage1_model_kind: stage1.kind_name().to_string(),
         stage1_complexity: stage1.complexity(),
+        stage1_collapsed: stage1.complexity() == 0,
         stage1_temp_scale,
         stage1_recalib_trees,
         stage1_recalib_guardrail,
@@ -4628,10 +4801,11 @@ fn fit_core(
         fit_samples: fit_mask.count() as usize,
         val_samples: val_mask.count() as usize,
         test_samples: n - train.count() as usize,
+        holdout_mode: holdout_mode.to_string(),
         stage2_unique_patterns: unique_reps.len(),
         stage2_gated_candidates: gated_to_orig.len(),
         stage2_interaction_candidates: n_interaction_candidates,
-        stage2_quarantined_patterns: quarantined_bundles.len(),
+        stage2_quarantined_patterns,
         known_concept,
         candidate_bundle: candidate_bundles,
         ambiguous_abstention: AmbiguousSummary {
@@ -6319,5 +6493,516 @@ mod tests {
         assert_eq!(p_low.to_bits(), p_low_comp.to_bits());
         assert_eq!((p_low - p_low_comp).abs(), 0.0);
         assert_eq!(p_low.to_bits(), p_pos.to_bits());
+    }
+
+    #[test]
+    fn imbalanced_multi_study_equal_rate_signal_passes_single_study_mirage() {
+        let mut rng = ChaCha8Rng::seed_from_u64(3101);
+        // Part A: 85% / 15% two-study cohort with equal-rate biological signal.
+        let n = 1_000usize;
+        let clusters: Vec<u32> = (0..n).map(|i| (i / 25) as u32).collect(); // 40 clusters
+        let studies: Vec<u32> = clusters.iter().map(|&c| u32::from(c >= 34)).collect();
+
+        let c0 = bits_from_fn(n, |i| i.is_multiple_of(5));
+        let u_true = bits_from_fn(n, |i| i % 4 == 1);
+        let y = bits_from_fn(n, |i| {
+            (c0.contains(i) || u_true.contains(i)) ^ rng.random_bool(0.02)
+        });
+
+        let mut xc = BitMatrix::with_cols(n);
+        push_bits(&mut xc, &c0);
+        let mut xr = BitMatrix::with_cols(n);
+        push_bits(&mut xr, &u_true);
+        for _ in 0..30 {
+            push_bits(&mut xr, &bits_from_fn(n, |_| rng.random_bool(0.25)));
+        }
+
+        let train = Bits::ones(n);
+        let cfg = StagedResidConfig {
+            enable_interaction_rescue: false,
+            ..Default::default()
+        };
+        let res = fit(&xc, &xr, &y, &train, &clusters, &studies, None, None, &cfg).unwrap();
+        assert!(res.report.guardrail.accepted);
+        assert!(!res.stage2.trees.is_empty());
+        let bundle = res
+            .report
+            .candidate_bundle
+            .iter()
+            .find(|b| b.representative == 0)
+            .expect("equal-rate signal in 85/15 cohort must enter candidate_bundle");
+        assert!(
+            bundle.gate_audit.max_study_signal_share > cfg.max_study_signal_share,
+            "expected signal share > {}, got {}",
+            cfg.max_study_signal_share,
+            bundle.gate_audit.max_study_signal_share
+        );
+        assert!(bundle.gate_audit.passed);
+        let reasons = &bundle.gate_audit.quarantine_reasons;
+        assert!(!reasons.contains(&QuarantineReason::SingleStudyMirage));
+
+        // Part B: 80% / 7.5% / 7.5% / 5% four-study cohort with equal-rate signal.
+        let st4: Vec<u32> = clusters
+            .iter()
+            .map(|&c| {
+                if c < 32 {
+                    0
+                } else if c < 35 {
+                    1
+                } else if c < 38 {
+                    2
+                } else {
+                    3
+                }
+            })
+            .collect();
+        let cl = &clusters;
+        let fit_m = Bits::ones(n);
+        let base = vec![0.0; n];
+        let w = gbt::sample_weights(&Objective::Logistic { y: &u_true }, &fit_m);
+        let ctx4 = ResidualGateContext::new(&u_true, &fit_m, cl, &st4, &base, &w, false, 0.05);
+        let a4 = ctx4.evaluate_gate(0, "u_eq".to_string(), u_true.words(), None, 1, None, &cfg);
+        assert!(
+            a4.max_study_signal_share > cfg.max_study_signal_share,
+            "expected 80/7.5/7.5/5 signal share > {}, got {}",
+            cfg.max_study_signal_share,
+            a4.max_study_signal_share
+        );
+        assert!(a4.passed);
+        let reasons4 = &a4.quarantine_reasons;
+        assert!(!reasons4.contains(&QuarantineReason::SingleStudyMirage));
+    }
+
+    #[test]
+    fn single_study_batch_artifact_in_imbalanced_cohort_is_still_quarantined() {
+        let mut rng = ChaCha8Rng::seed_from_u64(3102);
+        let n = 1_000usize;
+        let clusters: Vec<u32> = (0..n).map(|i| (i / 25) as u32).collect(); // 40 clusters
+        let studies: Vec<u32> = clusters.iter().map(|&c| u32::from(c >= 34)).collect();
+
+        // Part A: End-to-end 85/15 cohort with a Study-0-only batch artifact.
+        let c0 = bits_from_fn(n, |i| i.is_multiple_of(5));
+        let unmod = bits_from_fn(n, |i| i % 4 == 1);
+        let y = bits_from_fn(n, |i| c0.contains(i) || unmod.contains(i));
+        let mirage = bits_from_fn(n, |i| {
+            if studies[i] == 0 {
+                if unmod.contains(i) && !c0.contains(i) {
+                    rng.random_bool(0.95)
+                } else {
+                    rng.random_bool(0.03)
+                }
+            } else {
+                rng.random_bool(0.15)
+            }
+        });
+        let mut xc = BitMatrix::with_cols(n);
+        push_bits(&mut xc, &c0);
+        let mut xr = BitMatrix::with_cols(n);
+        push_bits(&mut xr, &mirage);
+        for _ in 0..20 {
+            push_bits(&mut xr, &bits_from_fn(n, |_| rng.random_bool(0.25)));
+        }
+        let train = Bits::ones(n);
+        let cfg = StagedResidConfig {
+            enable_interaction_rescue: false,
+            ..Default::default()
+        };
+        let res = fit(&xc, &xr, &y, &train, &clusters, &studies, None, None, &cfg).unwrap();
+        assert_eq!(res.stage2.trees.len(), 0);
+        let bundles = &res.report.candidate_bundle;
+        assert!(bundles.iter().all(|b| b.representative != 0));
+        let q_mirage = res
+            .report
+            .quarantined
+            .iter()
+            .find(|q| q.representative == 0)
+            .expect("Study-0 batch artifact in 85/15 cohort must be quarantined");
+        let q_reasons = &q_mirage.gate_audit.quarantine_reasons;
+        assert!(q_reasons.contains(&QuarantineReason::SingleStudyMirage));
+
+        // Part B: Direct gate checks isolating both concentration triggers:
+        // (1) Clause (a): disproportionate share (`signal_share - sample_share >= 0.15`)
+        //     even when the smaller study is positively concordant and passes LOSO.
+        let y_d = bits_from_fn(n, |i| i % 4 == 1);
+        let cl = &clusters;
+        let fit_m = Bits::ones(n);
+        let base = vec![0.0; n];
+        let w = gbt::sample_weights(&Objective::Logistic { y: &y_d }, &fit_m);
+        let st60: Vec<u32> = clusters.iter().map(|&c| u32::from(c >= 24)).collect();
+        let ctx60 = ResidualGateContext::new(&y_d, &fit_m, cl, &st60, &base, &w, false, 0.05);
+        let col_a = bits_from_fn(n, |i| clusters[i] <= 24 && y_d.contains(i));
+        let a_dis = ctx60.evaluate_gate(0, "d".into(), col_a.words(), None, 1, None, &cfg);
+        assert!(a_dis.concordant_studies >= 2);
+        assert!(a_dis.loso_min_z >= cfg.min_loso_z);
+        assert!(!a_dis.passed);
+        assert_eq!(
+            a_dis.quarantine_reasons,
+            [QuarantineReason::SingleStudyMirage]
+        );
+
+        // (2) Clause (b): outside-study discordance (`outside_signal <= 0` with
+        //     >= 5 carriers and >= 5 non-carriers) in a 90/10 split where
+        //     `signal_share - sample_share = 0.10 < 0.15`.
+        let st90: Vec<u32> = clusters.iter().map(|&c| u32::from(c >= 36)).collect();
+        let ctx90 = ResidualGateContext::new(&y_d, &fit_m, cl, &st90, &base, &w, false, 0.05);
+        let col_b = bits_from_fn(n, |i| {
+            if st90[i] == 0 {
+                y_d.contains(i)
+            } else {
+                i % 4 == 2
+            }
+        });
+        let cfg_s = StagedResidConfig {
+            min_concordant_studies: 1,
+            min_loso_z: -10.0,
+            ..Default::default()
+        };
+        let a_disc = ctx90.evaluate_gate(1, "o".into(), col_b.words(), None, 1, None, &cfg_s);
+        assert!(!a_disc.passed);
+        assert_eq!(
+            a_disc.quarantine_reasons,
+            [QuarantineReason::SingleStudyMirage]
+        );
+    }
+
+    #[test]
+    fn joint_expected_cell_exact_tail_controls_fpr_at_1pct_resistant_12pct_carrier() {
+        // Part A: 100 deterministic cohorts x 200 null columns at 1% resistant
+        // and 12% carriers (60 of 500 > 30 and >= 10%, so only the new
+        // rare-class / expected-cell trigger activates the exact tail).
+        let n = 500usize;
+        let cl: Vec<u32> = (0..n).map(|i| u32::from(i >= 250)).collect();
+        let st = vec![0u32; n];
+        let y = bits_from_fn(n, |i| i < 3 || (250..252).contains(&i)); // 5 of 500 = 1.0% R
+        let fit_m = Bits::ones(n);
+        let base = vec![0.0; n];
+        let w = gbt::sample_weights(&Objective::Logistic { y: &y }, &fit_m);
+        let ctx = ResidualGateContext::new(&y, &fit_m, &cl, &st, &base, &w, false, 0.05);
+
+        let cfg_ex = StagedResidConfig::default();
+        let cfg_nm = StagedResidConfig {
+            rare_minor_support_frac: 0.0,
+            ..Default::default()
+        };
+        let m_cols = 200usize;
+        let zm = Some((2.0 * (2.0 * m_cols as f64 / cfg_ex.fwer_alpha).ln()).sqrt());
+
+        let mut exact_cohorts_with_fp = 0usize;
+        let mut normal_cohorts_with_fp = 0usize;
+        let mut exact_total_fp = 0usize;
+        let mut normal_total_fp = 0usize;
+
+        for seed in 0..100u64 {
+            let mut rng = ChaCha8Rng::seed_from_u64(3200 + seed);
+            let mut exact_fp = 0usize;
+            let mut normal_fp = 0usize;
+            for col_id in 0..m_cols {
+                let mut col = Bits::zeros(n);
+                for idx in sample_indices(250, 30, &mut rng) {
+                    col.insert(idx as usize);
+                }
+                for idx in sample_indices(250, 30, &mut rng) {
+                    col.insert(250 + idx as usize);
+                }
+                let id = col_id as u32;
+                let row = col.words();
+                let a_ex = ctx.evaluate_gate(id, String::new(), row, zm, 1, None, &cfg_ex);
+                if a_ex.passed {
+                    exact_fp += 1;
+                }
+                let a_nm = ctx.evaluate_gate(id, String::new(), row, zm, 1, None, &cfg_nm);
+                if a_nm.passed {
+                    normal_fp += 1;
+                }
+            }
+            exact_total_fp += exact_fp;
+            normal_total_fp += normal_fp;
+            if exact_fp > 0 {
+                exact_cohorts_with_fp += 1;
+            }
+            if normal_fp > 0 {
+                normal_cohorts_with_fp += 1;
+            }
+        }
+        assert!(
+            exact_cohorts_with_fp <= 5,
+            "exact tail FWER must stay <= 5%, got {exact_cohorts_with_fp}/100 (fp={exact_total_fp})"
+        );
+        assert!(
+            normal_cohorts_with_fp > 8,
+            "normal cut should inflate FPR on 1% R / 12% carrier, got {normal_cohorts_with_fp}/100"
+        );
+        assert!(exact_total_fp < normal_total_fp);
+
+        // Part B: Pure expected-cell witness where n_r = 30 >= 25, n_c = 360 > 30,
+        // and n_c / n = 0.12 >= 0.10, so ONLY min_expected_cell = 3.6 < 10.0 triggers.
+        let n_big = 3_000usize;
+        let cl_big: Vec<u32> = (0..n_big).map(|i| (i / 500) as u32).collect();
+        let st_big = vec![0u32; n_big];
+        let y_big = bits_from_fn(n_big, |i| i % 500 < 5); // 30 of 3000 = 1.0% R
+        let fit_big = Bits::ones(n_big);
+        let base_big = vec![0.0; n_big];
+        let w_big = gbt::sample_weights(&Objective::Logistic { y: &y_big }, &fit_big);
+        let ctx_big = ResidualGateContext::new(
+            &y_big, &fit_big, &cl_big, &st_big, &base_big, &w_big, false, 0.05,
+        );
+        // 60 carriers per cluster (2 of 5 R + 58 of 495 S) -> z = 4.74 >= 4.60,
+        // exact stratified hypergeometric tail ~ 8.5e-5 > floor_level(4.60) = 2.54e-5.
+        let col_witness = bits_from_fn(n_big, |i| {
+            let k = i % 500;
+            k < 2 || (5..63).contains(&k)
+        });
+        let w_row = col_witness.words();
+        let z_cut = Some(4.60);
+        let a_wit = ctx_big.evaluate_gate(0, "w".into(), w_row, z_cut, 1, None, &cfg_ex);
+        assert_eq!(a_wit.support_fit, 360);
+        assert!(a_wit.within_cluster_z >= 4.60);
+        let (Some(p_val), Some(p_cut)) = (a_wit.exact_tail_p, a_wit.exact_tail_cut) else {
+            panic!("min_expected_cell = 3.6 < 10.0 must trigger exact tail");
+        };
+        assert!(p_val > p_cut);
+        assert!(!a_wit.passed);
+        let wit_reasons = &a_wit.quarantine_reasons;
+        assert!(wit_reasons.contains(&QuarantineReason::RareColumnExactTail));
+
+        let a_off = ctx_big.evaluate_gate(0, "w".into(), w_row, z_cut, 1, None, &cfg_nm);
+        assert!(a_off.exact_tail_p.is_none());
+        assert!(a_off.passed);
+    }
+
+    #[test]
+    fn guardrail_judges_exact_same_consensus_margin_as_stored_final_margin() {
+        let mut rng = ChaCha8Rng::seed_from_u64(3303);
+        let n = 480usize;
+        let clusters: Vec<u32> = (0..n).map(|i| (i / 30) as u32).collect();
+        let studies: Vec<u32> = clusters.iter().map(|&c| c % 4).collect();
+        let train = Bits::ones(n);
+
+        let c0 = bits_from_fn(n, |i| i.is_multiple_of(5));
+        let u = bits_from_fn(n, |i| i % 4 == 1);
+        let y = bits_from_fn(n, |i| {
+            (c0.contains(i) || u.contains(i)) ^ rng.random_bool(0.02)
+        });
+
+        let cfg = StagedResidConfig {
+            enable_interaction_rescue: false,
+            ..Default::default()
+        };
+        let (vf, s) = (cfg.val_frac, cfg.seed);
+        let (fit_mask, val_mask) =
+            tuning_holdout(&train, &y, Some(&clusters), "cluster", vf, s).unwrap();
+
+        // Row 0 matches rows 1 and 2 identically on `fit_mask` (forming a 3-member
+        // exact-tie bundle with representative 0), but drifts on ~14% of `val_mask`
+        // so single-representative margin diverges strongly from bundle-consensus.
+        let mut rep_drifted = u.clone();
+        for (pos, idx) in val_mask.iter_ones().enumerate() {
+            if pos.is_multiple_of(7) {
+                if rep_drifted.contains(idx) {
+                    rep_drifted.remove(idx);
+                } else {
+                    rep_drifted.insert(idx);
+                }
+            }
+        }
+
+        let mut xc = BitMatrix::with_cols(n);
+        push_bits(&mut xc, &c0);
+        let mut xr = BitMatrix::with_cols(n);
+        push_bits(&mut xr, &rep_drifted);
+        push_bits(&mut xr, &u);
+        push_bits(&mut xr, &u);
+        for _ in 0..30 {
+            push_bits(&mut xr, &bits_from_fn(n, |_| rng.random_bool(0.25)));
+        }
+
+        let res = fit(&xc, &xr, &y, &train, &clusters, &studies, None, None, &cfg).unwrap();
+        assert!(res.report.guardrail.accepted);
+        assert!(!res.stage2.trees.is_empty());
+
+        let weight = gbt::sample_weights(&Objective::Logistic { y: &y }, &fit_mask);
+        let stored_val_loss = weighted_logistic_loss(&y, &res.final_margin, &val_mask, &weight);
+        let val_indices: Vec<usize> = val_mask.iter_ones().collect();
+        let val_truth: Vec<bool> = val_indices.iter().map(|&i| y.contains(i)).collect();
+        let stored_val_proba: Vec<f64> = val_indices
+            .iter()
+            .map(|&i| sigmoid(res.final_margin[i]))
+            .collect();
+        let stored_metrics = binary_metrics(&val_truth, &stored_val_proba, 0.5, true);
+
+        // Guardrail metrics must match the stored `final_margin` exactly.
+        let g = &res.report.guardrail;
+        assert_eq!(g.stage2_val_loss.to_bits(), stored_val_loss.to_bits());
+        assert!((g.val_loss_gain - (g.stage1_val_loss - stored_val_loss)).abs() < 1e-12);
+        assert!((g.stage2_val_recall - stored_metrics.sensitivity).abs() < 1e-12);
+        assert!((g.stage2_val_spec - stored_metrics.specificity).abs() < 1e-12);
+        assert!((g.stage2_val_bacc - stored_metrics.balanced_accuracy).abs() < 1e-12);
+        assert_eq!(
+            g.stage2_val_auroc.map(f64::to_bits),
+            stored_metrics.auroc.map(f64::to_bits)
+        );
+
+        // Confirm rep-only margin genuinely differed on `val_mask` from consensus.
+        let rep_only_margin = res.predict_margins_rep_only(&xc, &xr);
+        let rep_only_val_loss = weighted_logistic_loss(&y, &rep_only_margin, &val_mask, &weight);
+        assert!(
+            (rep_only_val_loss - stored_val_loss).abs() > 0.02,
+            "expected rep-only ({rep_only_val_loss}) != consensus ({stored_val_loss}) on val_mask"
+        );
+
+        let pred_margin = res.predict_margins(&xc, &xr);
+        for (&got, &want) in pred_margin.iter().zip(&res.final_margin) {
+            assert_eq!(got.to_bits(), want.to_bits());
+        }
+    }
+
+    #[test]
+    fn holdout_mode_explicitly_reports_grouped_study_and_ungrouped_fallback() {
+        let n = 240usize;
+        let c0 = bits_from_fn(n, |i| i.is_multiple_of(3));
+        let mut xc = BitMatrix::with_cols(n);
+        push_bits(&mut xc, &c0);
+        let xr = BitMatrix::with_cols(n);
+        let train = Bits::ones(n);
+        let cfg = StagedResidConfig::default();
+
+        let cl_m: Vec<u32> = (0..n).map(|i| (i / 20) as u32).collect();
+        let st_m: Vec<u32> = (0..n).map(|i| (i / 60) as u32).collect();
+        let one = vec![0u32; n];
+
+        let r_lin = fit(&xc, &xr, &c0, &train, &cl_m, &st_m, None, None, &cfg).unwrap();
+        assert_eq!(r_lin.report.holdout_mode, "grouped_lineage");
+
+        let r_study = fit(&xc, &xr, &c0, &train, &one, &st_m, None, None, &cfg).unwrap();
+        assert_eq!(r_study.report.holdout_mode, "grouped_study_fallback");
+
+        let r_ungrp = fit(&xc, &xr, &c0, &train, &one, &one, None, None, &cfg).unwrap();
+        assert_eq!(r_ungrp.report.holdout_mode, "stratified_ungrouped_fallback");
+
+        // Backward-compatible deserialization when newly added fields are absent.
+        let mut val = serde_json::to_value(&r_lin.report).unwrap();
+        assert_eq!(val["holdout_mode"], "grouped_lineage");
+        assert_eq!(val["stage1_collapsed"].as_bool(), Some(false));
+        let obj = val.as_object_mut().unwrap();
+        obj.remove("holdout_mode");
+        obj.remove("stage1_collapsed");
+        let back: DatasetAttributionReport = serde_json::from_value(val).unwrap();
+        assert_eq!(back.holdout_mode, "");
+        assert!(!back.stage1_collapsed);
+    }
+
+    #[test]
+    fn stage2_quarantined_patterns_counts_before_truncation_to_128() {
+        let n = 640usize;
+        let clusters: Vec<u32> = (0..n).map(|i| (i / 20) as u32).collect(); // 32 clusters
+        let studies: Vec<u32> = clusters.iter().map(|&c| c % 4).collect();
+        let y = bits_from_fn(n, |i| clusters[i] < 16);
+        let train = Bits::ones(n);
+        let cfg = StagedResidConfig {
+            enable_interaction_rescue: false,
+            ..Default::default()
+        };
+
+        let (vf, s) = (cfg.val_frac, cfg.seed);
+        let (fit_mask, _) = tuning_holdout(&train, &y, Some(&clusters), "cluster", vf, s).unwrap();
+        let fit_r_clusters: Vec<u32> = (0..16u32)
+            .filter(|&c| fit_mask.contains((c as usize) * 20))
+            .collect();
+        assert!(
+            fit_r_clusters.len() >= 10,
+            "expected >= 10 resistant clusters in fit_mask, got {}",
+            fit_r_clusters.len()
+        );
+
+        // Build 160 distinct 5-cluster clade-confounded patterns on `fit_mask`
+        // (pairwise Jaccard <= 4/6 = 0.667 < 0.95 so none merge into near-tie bundles).
+        let xc = BitMatrix::with_cols(n);
+        let mut xr = BitMatrix::with_cols(n);
+        let pool = &fit_r_clusters[..10];
+        'outer: for (a, &ca) in pool.iter().enumerate() {
+            for (b, &cb) in pool.iter().enumerate().skip(a + 1) {
+                for (c, &cc) in pool.iter().enumerate().skip(b + 1) {
+                    for (d, &cd) in pool.iter().enumerate().skip(c + 1) {
+                        for &ce in pool.iter().skip(d + 1) {
+                            let chosen = [ca, cb, cc, cd, ce];
+                            let row = bits_from_fn(n, |i| chosen.contains(&clusters[i]));
+                            push_bits(&mut xr, &row);
+                            if xr.rows == 160 {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(xr.rows, 160);
+
+        let res = fit(&xc, &xr, &y, &train, &clusters, &studies, None, None, &cfg).unwrap();
+        assert_eq!(res.stage2.trees.len(), 0);
+        assert!(res.report.stage1_collapsed);
+        assert_eq!(res.report.stage2_quarantined_patterns, 160);
+        assert_eq!(res.report.quarantined.len(), 128);
+    }
+
+    #[test]
+    fn stage1_does_not_collapse_at_2pct_prevalence_with_true_concept_marker() {
+        // 2.0% resistance prevalence (10 R and 490 S in each of 5 clusters of 500).
+        // True concept marker `c0` explains 10% of R (1 R + 15 S per cluster -> OR = 3.5),
+        // giving balanced holdout log-loss gain ~0.0103 (below old fixed 0.015, well
+        // above entropy-scaled 0.015 * H(0.02) / ln(2) = 0.00212).
+        let n = 2_500usize;
+        let clusters: Vec<u32> = (0..n).map(|i| (i / 500) as u32).collect();
+        let studies: Vec<u32> = clusters.iter().map(|&c| c % 2).collect();
+        let y = bits_from_fn(n, |i| i % 500 < 10);
+        let c0 = bits_from_fn(n, |i| {
+            let k = i % 500;
+            k == 0 || (10..25).contains(&k)
+        });
+
+        let mut xc = BitMatrix::with_cols(n);
+        push_bits(&mut xc, &c0);
+        let xr = BitMatrix::with_cols(n);
+        let train = Bits::ones(n);
+        let cl = &clusters;
+        let st = &studies;
+
+        for kind in [Stage1ModelKind::Gbt, Stage1ModelKind::L2Logistic] {
+            let cfg = StagedResidConfig {
+                stage1_kind: kind,
+                enable_interaction_rescue: false,
+                ..Default::default()
+            };
+            let res = fit(&xc, &xr, &y, &train, cl, st, None, None, &cfg).unwrap();
+            assert!(
+                !res.report.stage1_collapsed,
+                "Stage 1 ({kind:?}) must not collapse at 2% prevalence with true concept"
+            );
+            assert!(res.stage1.complexity() > 0);
+            assert_eq!(res.report.stage1_complexity, res.stage1.complexity());
+            let kc = &res.report.known_concept;
+            assert!(kc.iter().any(|c| c.feature_id == 0));
+            assert!(res.report.sample_bucket_counts_all.known_concept > 0);
+        }
+
+        // Empty concepts report explicit collapse (`stage1_collapsed == true`).
+        let xc0 = BitMatrix::with_cols(n);
+        let cfg = StagedResidConfig {
+            enable_interaction_rescue: false,
+            ..Default::default()
+        };
+        let res_empty = fit(&xc0, &xr, &y, &train, cl, st, None, None, &cfg).unwrap();
+        assert!(res_empty.report.stage1_collapsed);
+        assert_eq!(res_empty.report.stage1_complexity, 0);
+        assert_eq!(res_empty.stage1.complexity(), 0);
+
+        // Forcing an impossibly high gain threshold still collapses and sets `stage1_collapsed`.
+        let cfg_hi = StagedResidConfig {
+            min_stage1_val_loss_gain: 0.20,
+            enable_interaction_rescue: false,
+            ..Default::default()
+        };
+        let res_force = fit(&xc, &xr, &y, &train, cl, st, None, None, &cfg_hi).unwrap();
+        assert!(res_force.report.stage1_collapsed);
+        assert_eq!(res_force.report.stage1_complexity, 0);
     }
 }
