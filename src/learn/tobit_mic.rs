@@ -1982,14 +1982,15 @@ pub struct CrossedReConfig {
     /// `u_site` and `v_lin` into `beta[0]` when column 0 is constant `1.0`).
     /// Default `true`.
     pub unpenalized_intercept: bool,
-    /// If `true`, non-intercept fixed-effect columns that are near-collinear
+    /// If `true`, every non-intercept fixed-effect column near-collinear
     /// (`R^2 > 0.85`) with active lineage or site indicators on `fit_mask`
-    /// receive an automatic per-column L2 ridge penalty (at least
-    /// `m_fit * var_j * R^2 / max(1 - R^2, 1e-3)`) in addition to emitting
-    /// `CrossedReTobitModel::collinear_fixed_warning`. When `false`, collinear
-    /// columns are still detected and reported in `collinear_fixed_warning`,
-    /// but `fixed_ridge` is not overridden so genuine single-lineage fixed
-    /// effects are preserved. Default `false`.
+    /// unconditionally receives an automatic per-column L2 ridge penalty
+    /// (`m_fit * var_j * R^2 / max(1 - R^2, 1e-3)`). When `false` (default),
+    /// collinear columns are still detected and reported in
+    /// `CrossedReTobitModel::collinear_fixed_warning`, genuine single-lineage
+    /// fixed effects are preserved when random effects do not oppose them, and
+    /// the collinear ridge activates automatically only for columns that split
+    /// into opposite-sign canceling offsets with their group random effect.
     #[serde(default)]
     pub collinear_ridge: bool,
     /// Maximum Laplace-EM iterations. Default `200`.
@@ -2403,6 +2404,18 @@ fn detect_site_lineage_aliasing(
     }
 }
 
+/// Metadata for one fixed-effect column near-collinear (`R^2 > COLLINEAR_R2_THRESH`)
+/// with active lineage or site indicators on `fit_mask`.
+#[derive(Clone, Debug)]
+struct CollinearColumnInfo {
+    col: usize,
+    group_is_lineage: bool,
+    r2_max: f64,
+    extra_ridge: f64,
+    centered_group_means: Vec<f64>,
+    denom: f64,
+}
+
 /// Builds per-column fixed-effect ridge penalties and detects non-intercept
 /// columns near-collinear (`R^2 > COLLINEAR_R2_THRESH`) with active lineage or
 /// site indicators strictly on `fit_mask`.
@@ -2414,7 +2427,7 @@ fn build_fixed_ridges_and_collinearity_warning(
     lin_counts: &[usize],
     has_intercept_col0: bool,
     cfg: &CrossedReConfig,
-) -> (Vec<f64>, Option<String>) {
+) -> (Vec<f64>, Vec<CollinearColumnInfo>, Option<String>) {
     let m_len = fit_x.len();
     let p_fix = fit_x.first().map_or(0, |r| r.len());
     let mut fixed_ridges = vec![cfg.fixed_ridge; p_fix];
@@ -2424,11 +2437,12 @@ fn build_fixed_ridges_and_collinearity_warning(
     let n_sites = site_counts.len();
     let n_lins = lin_counts.len();
     if m_len == 0 || (n_sites < 2 && n_lins < 2) {
-        return (fixed_ridges, None);
+        return (fixed_ridges, Vec::new(), None);
     }
 
     let inv_m = 1.0 / m_len as f64;
     let start_col = usize::from(has_intercept_col0);
+    let mut infos: Vec<CollinearColumnInfo> = Vec::new();
     let mut flagged: Vec<String> = Vec::new();
     let mut site_sums = vec![0.0; n_sites];
     let mut lin_sums = vec![0.0; n_lins];
@@ -2486,27 +2500,57 @@ fn build_fixed_ridges_and_collinearity_warning(
         };
         let r2_max = r2_lin.max(r2_site);
         if r2_max > COLLINEAR_R2_THRESH {
+            let extra_ridge = m_len as f64 * var_j * (r2_max / (1.0 - r2_max).max(1e-3));
             if cfg.collinear_ridge {
-                let extra_ridge = m_len as f64 * var_j * (r2_max / (1.0 - r2_max).max(1e-3));
                 fixed_ridges[j] = fixed_ridges[j].max(extra_ridge);
             }
-            let group_kind = if r2_lin >= r2_site { "lineage" } else { "site" };
+            let group_is_lineage = r2_lin >= r2_site;
+            let (sums, counts) = if group_is_lineage {
+                (&lin_sums, lin_counts)
+            } else {
+                (&site_sums, site_counts)
+            };
+            let centered_group_means: Vec<f64> = sums
+                .iter()
+                .zip(counts)
+                .map(|(&sum, &cnt)| {
+                    if cnt > 0 {
+                        sum / cnt as f64 - mean_j
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let denom: f64 = centered_group_means
+                .iter()
+                .zip(counts)
+                .map(|(&cm, &cnt)| cnt as f64 * cm * cm)
+                .sum();
+            infos.push(CollinearColumnInfo {
+                col: j,
+                group_is_lineage,
+                r2_max,
+                extra_ridge,
+                centered_group_means,
+                denom,
+            });
+            let group_kind = if group_is_lineage { "lineage" } else { "site" };
             flagged.push(format!("col[{j}]({group_kind} R^2={r2_max:.3})"));
         }
     }
 
     let warning = (!flagged.is_empty()).then(|| {
         let action = if cfg.collinear_ridge {
-            "regularized"
+            "regularized (collinear_ridge=true)"
         } else {
-            "detected (collinear_ridge=false)"
+            "detected (no RE cancellation)"
         };
         format!(
             "near-collinear fixed-effect columns {action} on fit_mask: {}",
             flagged.join(", ")
         )
     });
-    (fixed_ridges, warning)
+    (fixed_ridges, infos, warning)
 }
 
 /// Per-variance-component log-space damping and safeguarded Aitken acceleration
@@ -2864,15 +2908,16 @@ pub fn fit_tobit_re_crossed_with_config(
     let has_intercept_col0 = p_fix > 0 && fit_x.iter().all(|row| (row[0] - 1.0).abs() <= 1e-12);
     let center_intercept =
         has_intercept_col0 && (cfg.unpenalized_intercept || cfg.fixed_ridge == 0.0);
-    let (fixed_ridges, collinear_fixed_warning) = build_fixed_ridges_and_collinearity_warning(
-        &fit_x,
-        &fit_site,
-        &fit_lin,
-        &site_counts,
-        &lin_counts,
-        has_intercept_col0,
-        cfg,
-    );
+    let (mut fixed_ridges, collinear_infos, mut collinear_fixed_warning) =
+        build_fixed_ridges_and_collinearity_warning(
+            &fit_x,
+            &fit_site,
+            &fit_lin,
+            &site_counts,
+            &lin_counts,
+            has_intercept_col0,
+            cfg,
+        );
 
     let off_u = p_fix;
     let off_v = p_fix + n_sites;
@@ -2904,24 +2949,26 @@ pub fn fit_tobit_re_crossed_with_config(
         };
     }
 
-    // Initial state
+    // Initial state & adaptive opposite-sign RE cancellation guard.
+    // Under the default `collinear_ridge = false`, run EM once with base
+    // `fixed_ridges`; if any collinear column splits into opposite-sign
+    // canceling offsets with its group random effect, regularize only those
+    // canceling columns and refit (preserving non-canceling single-lineage
+    // causal genes intact).
+    const MAX_CANCEL_REFITS: usize = 2;
+    const CANCEL_FRAC_THRESH: f64 = 0.35;
+    const CANCEL_MIN_ABS: f64 = 0.25;
+
     let init_var = (ls0.exp()).powi(2).max(0.25);
-    let mut theta_raw = vec![0.0; d];
-    if p_fix > 0 {
-        theta_raw[0] = mu0;
-    }
-    let mut theta_prev_cent = theta_raw.clone();
-    let mut s2_site = if n_sites > 0 {
-        (0.25 * init_var).clamp(0.05, RE_VAR_MAX)
-    } else {
-        0.0
-    };
-    let mut s2_lin = if n_lins > 0 {
-        (0.25 * init_var).clamp(0.05, RE_VAR_MAX)
-    } else {
-        0.0
-    };
+    let mut theta_prev_cent = vec![0.0; d];
+    let mut s2_site = 0.0_f64;
+    let mut s2_lin = 0.0_f64;
     let mut s2_res = vec![(0.5 * init_var).clamp(0.1, RESID_VAR_MAX); n_quals];
+    let mut iters = 0usize;
+    let mut converged = false;
+    let nu0 = cfg.min_quality_count as f64;
+    let mut cancel_regularized = vec![false; collinear_infos.len()];
+    let mut cancel_fracs = vec![0.0_f64; collinear_infos.len()];
 
     let mut m_vec = vec![0.0; m_len];
     let mut v_vec = vec![0.0; m_len];
@@ -2929,448 +2976,555 @@ pub fn fit_tobit_re_crossed_with_config(
     let mut w_obs = vec![0.0; m_len];
     let mut eta_cur = vec![0.0; m_len];
 
-    let mut ds_state = VarDampState::new();
-    let mut dl_state = VarDampState::new();
-    let mut dr_states: Vec<VarDampState> = (0..n_quals).map(|_| VarDampState::new()).collect();
-    let mut prev_ll: Option<f64> = None;
+    for _refit_round in 0..=MAX_CANCEL_REFITS {
+        let mut theta_raw = vec![0.0; d];
+        if p_fix > 0 {
+            theta_raw[0] = mu0;
+        }
+        theta_prev_cent = theta_raw.clone();
+        s2_site = if n_sites > 0 {
+            (0.25 * init_var).clamp(0.05, RE_VAR_MAX)
+        } else {
+            0.0
+        };
+        s2_lin = if n_lins > 0 {
+            (0.25 * init_var).clamp(0.05, RE_VAR_MAX)
+        } else {
+            0.0
+        };
+        s2_res.fill((0.5 * init_var).clamp(0.1, RESID_VAR_MAX));
 
-    let mut iters = 0usize;
-    let mut converged = false;
-    let nu0 = cfg.min_quality_count as f64;
+        let mut ds_state = VarDampState::new();
+        let mut dl_state = VarDampState::new();
+        let mut dr_states: Vec<VarDampState> = (0..n_quals).map(|_| VarDampState::new()).collect();
+        let mut prev_ll: Option<f64> = None;
 
-    for iter in 1..=cfg.max_iters {
-        iters = iter;
+        iters = 0;
+        converged = false;
 
-        // 1. E-step: truncated normal conditional moments strictly on fit_mask.
-        for k in 0..m_len {
-            let mut ek = dot(fit_x[k], &theta_raw[..p_fix]);
+        for iter in 1..=cfg.max_iters {
+            iters = iter;
+
+            // 1. E-step: truncated normal conditional moments strictly on fit_mask.
+            for k in 0..m_len {
+                let mut ek = dot(fit_x[k], &theta_raw[..p_fix]);
+                if n_sites > 0 {
+                    ek += theta_raw[off_u + fit_site[k]];
+                }
+                if n_lins > 0 {
+                    ek += theta_raw[off_v + fit_lin[k]];
+                }
+                eta_cur[k] = ek;
+                let s2q = s2_res[fit_qual[k]];
+                let (mk, vk) = truncated_normal_moments(fit_lo[k], fit_hi[k], ek, s2q.sqrt());
+                m_vec[k] = mk;
+                v_vec[k] = vk;
+                w_comp[k] = 1.0 / s2q;
+                w_obs[k] = ((1.0 - vk / s2q).max(1e-4)) / s2q;
+            }
+
+            // 2. Safeguarded Newton step on the concave penalized conditional
+            // log-likelihood using Louis' observed Hessian H_obs (with EM fallback).
+            let h_obs_cur = accumulate_precision(
+                &fit_x,
+                &fit_site,
+                &fit_lin,
+                &w_obs,
+                &fixed_ridges,
+                n_sites,
+                n_lins,
+                s2_site,
+                s2_lin,
+            );
+            let l_obs_cur = cholesky_with_jitter(&h_obs_cur, d);
+            let mut grad = vec![0.0; d];
+            for k in 0..m_len {
+                let r = w_comp[k] * (m_vec[k] - eta_cur[k]);
+                let xk = fit_x[k];
+                for a in 0..p_fix {
+                    grad[a] += r * xk[a];
+                }
+                if n_sites > 0 {
+                    grad[off_u + fit_site[k]] += r;
+                }
+                if n_lins > 0 {
+                    grad[off_v + fit_lin[k]] += r;
+                }
+            }
+            for (j, &ridge) in fixed_ridges.iter().enumerate() {
+                if ridge > 0.0 {
+                    grad[j] -= ridge * theta_raw[j];
+                }
+            }
             if n_sites > 0 {
-                ek += theta_raw[off_u + fit_site[k]];
+                let inv_s2_site = 1.0 / s2_site;
+                for s in 0..n_sites {
+                    let idx = off_u + s;
+                    grad[idx] -= theta_raw[idx] * inv_s2_site;
+                }
             }
             if n_lins > 0 {
-                ek += theta_raw[off_v + fit_lin[k]];
+                let inv_s2_lin = 1.0 / s2_lin;
+                for l in 0..n_lins {
+                    let idx = off_v + l;
+                    grad[idx] -= theta_raw[idx] * inv_s2_lin;
+                }
             }
-            eta_cur[k] = ek;
-            let s2q = s2_res[fit_qual[k]];
-            let (mk, vk) = truncated_normal_moments(fit_lo[k], fit_hi[k], ek, s2q.sqrt());
-            m_vec[k] = mk;
-            v_vec[k] = vk;
-            w_comp[k] = 1.0 / s2q;
-            w_obs[k] = ((1.0 - vk / s2q).max(1e-4)) / s2q;
-        }
 
-        // 2. Safeguarded Newton step on the concave penalized conditional
-        // log-likelihood using Louis' observed Hessian H_obs (with EM fallback).
-        let h_obs_cur = accumulate_precision(
-            &fit_x,
-            &fit_site,
-            &fit_lin,
-            &w_obs,
-            &fixed_ridges,
-            n_sites,
-            n_lins,
-            s2_site,
-            s2_lin,
-        );
-        let l_obs_cur = cholesky_with_jitter(&h_obs_cur, d);
-        let mut grad = vec![0.0; d];
-        for k in 0..m_len {
-            let r = w_comp[k] * (m_vec[k] - eta_cur[k]);
-            let xk = fit_x[k];
-            for a in 0..p_fix {
-                grad[a] += r * xk[a];
+            let step_dir = cholesky_solve(&l_obs_cur, &grad, d);
+            let mut theta_new_raw: Option<Vec<f64>> = None;
+            if step_dir.iter().all(|v| v.is_finite()) {
+                let j_cur = penalized_conditional_ll(
+                    &fit_x,
+                    &fit_lo,
+                    &fit_hi,
+                    &fit_site,
+                    &fit_lin,
+                    &fit_qual,
+                    &theta_raw,
+                    &fixed_ridges,
+                    n_sites,
+                    n_lins,
+                    s2_site,
+                    s2_lin,
+                    &s2_res,
+                );
+                let mut alpha = 1.0;
+                let mut cand = vec![0.0; d];
+                for _ in 0..12 {
+                    for i in 0..d {
+                        cand[i] = theta_raw[i] + alpha * step_dir[i];
+                    }
+                    if cand.iter().all(|v| v.is_finite()) {
+                        let j_cand = penalized_conditional_ll(
+                            &fit_x,
+                            &fit_lo,
+                            &fit_hi,
+                            &fit_site,
+                            &fit_lin,
+                            &fit_qual,
+                            &cand,
+                            &fixed_ridges,
+                            n_sites,
+                            n_lins,
+                            s2_site,
+                            s2_lin,
+                            &s2_res,
+                        );
+                        if j_cand.is_finite() && j_cand >= j_cur - 1e-10 {
+                            theta_new_raw = Some(cand);
+                            break;
+                        }
+                    }
+                    alpha *= 0.5;
+                }
+            }
+            let theta_new_raw = theta_new_raw.unwrap_or_else(|| {
+                let h_comp = accumulate_precision(
+                    &fit_x,
+                    &fit_site,
+                    &fit_lin,
+                    &w_comp,
+                    &fixed_ridges,
+                    n_sites,
+                    n_lins,
+                    s2_site,
+                    s2_lin,
+                );
+                let mut rhs = vec![0.0; d];
+                for k in 0..m_len {
+                    let wm = w_comp[k] * m_vec[k];
+                    let xk = fit_x[k];
+                    for a in 0..p_fix {
+                        rhs[a] += wm * xk[a];
+                    }
+                    if n_sites > 0 {
+                        rhs[off_u + fit_site[k]] += wm;
+                    }
+                    if n_lins > 0 {
+                        rhs[off_v + fit_lin[k]] += wm;
+                    }
+                }
+                let l_comp = cholesky_with_jitter(&h_comp, d);
+                cholesky_solve(&l_comp, &rhs, d)
+            });
+
+            // 3. Re-evaluate conditional moments and Louis observed information inverse
+            // at the updated mode `theta_new_raw`.
+            for k in 0..m_len {
+                let mut ek = dot(fit_x[k], &theta_new_raw[..p_fix]);
+                if n_sites > 0 {
+                    ek += theta_new_raw[off_u + fit_site[k]];
+                }
+                if n_lins > 0 {
+                    ek += theta_new_raw[off_v + fit_lin[k]];
+                }
+                eta_cur[k] = ek;
+                let s2q = s2_res[fit_qual[k]];
+                let (mk, vk) = truncated_normal_moments(fit_lo[k], fit_hi[k], ek, s2q.sqrt());
+                m_vec[k] = mk;
+                v_vec[k] = vk;
+                w_obs[k] = ((1.0 - vk / s2q).max(1e-4)) / s2q;
+            }
+            let h_obs = accumulate_precision(
+                &fit_x,
+                &fit_site,
+                &fit_lin,
+                &w_obs,
+                &fixed_ridges,
+                n_sites,
+                n_lins,
+                s2_site,
+                s2_lin,
+            );
+            let l_obs = cholesky_with_jitter(&h_obs, d);
+            let sigma_obs = cholesky_inverse(&l_obs, d);
+
+            // 4. Variance component updates (Harville effective-DF fixed-point +
+            // Empirical Bayes quality-stratum pooling/shrinkage + log-space damping).
+            let s2_site_raw = if n_sites > 0 {
+                let mut u_sq = 0.0;
+                let mut tr_uu = 0.0;
+                for s in 0..n_sites {
+                    let idx = off_u + s;
+                    let us = theta_new_raw[idx];
+                    u_sq += us * us;
+                    tr_uu += sigma_obs[idx * d + idx];
+                }
+                harville_re_var(u_sq, tr_uu, n_sites, s2_site)
+            } else {
+                0.0
+            };
+
+            let s2_lin_raw = if n_lins > 0 {
+                let mut v_sq = 0.0;
+                let mut tr_vv = 0.0;
+                for l in 0..n_lins {
+                    let idx = off_v + l;
+                    let vl = theta_new_raw[idx];
+                    v_sq += vl * vl;
+                    tr_vv += sigma_obs[idx * d + idx];
+                }
+                harville_re_var(v_sq, tr_vv, n_lins, s2_lin)
+            } else {
+                0.0
+            };
+
+            let mut res_em_acc = vec![0.0; n_quals];
+            let mut res_num_acc = vec![0.0; n_quals];
+            let mut res_df_acc = vec![0.0; n_quals];
+            for k in 0..m_len {
+                let xk = fit_x[k];
+                let s_idx = if n_sites > 0 {
+                    Some(off_u + fit_site[k])
+                } else {
+                    None
+                };
+                let l_idx = if n_lins > 0 {
+                    Some(off_v + fit_lin[k])
+                } else {
+                    None
+                };
+
+                // Compute a_k^T Sigma_obs a_k exploiting sparse one-hot Z_site, Z_lin.
+                let mut quad = 0.0;
+                for a in 0..p_fix {
+                    let xka = xk[a];
+                    if xka == 0.0 {
+                        continue;
+                    }
+                    let row_a = a * d;
+                    quad += xka * xka * sigma_obs[row_a + a];
+                    for b in (a + 1)..p_fix {
+                        let xkb = xk[b];
+                        if xkb != 0.0 {
+                            quad += 2.0 * xka * xkb * sigma_obs[row_a + b];
+                        }
+                    }
+                    if let Some(su) = s_idx {
+                        quad += 2.0 * xka * sigma_obs[row_a + su];
+                    }
+                    if let Some(lv) = l_idx {
+                        quad += 2.0 * xka * sigma_obs[row_a + lv];
+                    }
+                }
+                if let Some(su) = s_idx {
+                    quad += sigma_obs[su * d + su];
+                }
+                if let Some(lv) = l_idx {
+                    quad += sigma_obs[lv * d + lv];
+                }
+                if let (Some(su), Some(lv)) = (s_idx, l_idx) {
+                    quad += 2.0 * sigma_obs[su * d + lv];
+                }
+                let q = fit_qual[k];
+                let diff = m_vec[k] - eta_cur[k];
+                let dq = diff * diff + quad.max(0.0);
+                res_em_acc[q] += dq + v_vec[k];
+                res_num_acc[q] += dq;
+                res_df_acc[q] += (1.0 - v_vec[k] / s2_res[q]).max(0.0);
+            }
+
+            let mut oscillating = false;
+            let (s2_site_new, ds_raw) = if n_sites > 0 {
+                let (nv, d_raw, osc) =
+                    ds_state.update(s2_site, s2_site_raw, RE_VAR_MIN, RE_VAR_MAX, cfg.tol);
+                oscillating |= osc;
+                (nv, d_raw)
+            } else {
+                (0.0, 0.0)
+            };
+            let (s2_lin_new, dl_raw) = if n_lins > 0 {
+                let (nv, d_raw, osc) =
+                    dl_state.update(s2_lin, s2_lin_raw, RE_VAR_MIN, RE_VAR_MAX, cfg.tol);
+                oscillating |= osc;
+                (nv, d_raw)
+            } else {
+                (0.0, 0.0)
+            };
+
+            let s2_res_new = if n_unpooled == 0 {
+                let old_pooled: f64 = qual_counts
+                    .iter()
+                    .zip(&s2_res)
+                    .map(|(&c, &v)| c as f64 * v)
+                    .sum::<f64>()
+                    / m_len as f64;
+                let tot_em = res_em_acc.iter().sum::<f64>() / m_len as f64;
+                let tot_df: f64 = res_df_acc.iter().sum();
+                let s2_pooled_raw = if tot_df > 1e-6 {
+                    let s2_p_h = res_num_acc.iter().sum::<f64>() / tot_df;
+                    if (s2_p_h - old_pooled) * (tot_em - old_pooled) >= 0.0 {
+                        s2_p_h
+                    } else {
+                        tot_em
+                    }
+                } else {
+                    tot_em
+                };
+                let s2_pooled = s2_pooled_raw.clamp(RESID_VAR_MIN, RESID_VAR_MAX);
+                let (nv, _, osc) = dr_states[0].update(
+                    s2_res[0],
+                    s2_pooled,
+                    RESID_VAR_MIN,
+                    RESID_VAR_MAX,
+                    cfg.tol,
+                );
+                oscillating |= osc;
+                vec![nv; n_quals]
+            } else {
+                // Compute the empirical-Bayes shrinkage target strictly from
+                // well-supported (unpooled) strata so singleton or tiny censored
+                // outlier strata cannot distort the pooled variance estimate.
+                let mut unpooled_n = 0.0;
+                let mut pooled_sum = 0.0;
+                for q in 0..n_quals {
+                    if quality_pooled[q] {
+                        continue;
+                    }
+                    let nq = qual_counts[q] as f64;
+                    let vq_em_own = res_em_acc[q] / nq;
+                    let vq_own = if res_df_acc[q] > 1e-6 {
+                        let vq_h_own = res_num_acc[q] / res_df_acc[q];
+                        if (vq_h_own - s2_res[q]) * (vq_em_own - s2_res[q]) >= 0.0 {
+                            vq_h_own
+                        } else {
+                            vq_em_own
+                        }
+                    } else {
+                        vq_em_own
+                    };
+                    pooled_sum += nq * vq_own;
+                    unpooled_n += nq;
+                }
+                let s2_pooled = (pooled_sum / unpooled_n).clamp(RESID_VAR_MIN, RESID_VAR_MAX);
+
+                let mut out = vec![0.0; n_quals];
+                let mut weighted_unpooled_new = 0.0;
+                for q in 0..n_quals {
+                    if quality_pooled[q] {
+                        continue;
+                    }
+                    let vq_em = (res_em_acc[q] + nu0 * s2_pooled) / (qual_counts[q] as f64 + nu0);
+                    let vq = if res_df_acc[q] > 1e-6 {
+                        let vq_h = (res_num_acc[q] + nu0 * s2_pooled) / (res_df_acc[q] + nu0);
+                        if (vq_h - s2_res[q]) * (vq_em - s2_res[q]) >= 0.0 {
+                            vq_h
+                        } else {
+                            vq_em
+                        }
+                    } else {
+                        vq_em
+                    };
+                    let raw_q = vq.clamp(RESID_VAR_MIN, RESID_VAR_MAX);
+                    let (nv, _, osc) = dr_states[q].update(
+                        s2_res[q],
+                        raw_q,
+                        RESID_VAR_MIN,
+                        RESID_VAR_MAX,
+                        cfg.tol,
+                    );
+                    oscillating |= osc;
+                    out[q] = nv;
+                    weighted_unpooled_new += qual_counts[q] as f64 * nv;
+                }
+                let s2_pooled_new =
+                    (weighted_unpooled_new / unpooled_n).clamp(RESID_VAR_MIN, RESID_VAR_MAX);
+                for q in 0..n_quals {
+                    if quality_pooled[q] {
+                        out[q] = s2_pooled_new;
+                    }
+                }
+                out
+            };
+
+            // 5. Center u_site and v_lin to unweighted group mean 0 into beta[0].
+            let theta_new_cent = center_theta_into_intercept(
+                &theta_new_raw,
+                p_fix,
+                n_sites,
+                n_lins,
+                center_intercept,
+            );
+
+            // 6. Convergence check: parameter step, Laplace marginal log-likelihood,
+            // non-oscillating variance components, and no slow boundary crawl.
+            let mut max_diff = 0.0_f64;
+            for (&a, &b) in theta_new_cent[..p_fix]
+                .iter()
+                .zip(&theta_prev_cent[..p_fix])
+            {
+                max_diff = max_diff.max((a - b).abs());
             }
             if n_sites > 0 {
-                grad[off_u + fit_site[k]] += r;
+                max_diff = max_diff.max((s2_site_new.sqrt() - s2_site.sqrt()).abs());
             }
             if n_lins > 0 {
-                grad[off_v + fit_lin[k]] += r;
+                max_diff = max_diff.max((s2_lin_new.sqrt() - s2_lin.sqrt()).abs());
             }
-        }
-        for (j, &ridge) in fixed_ridges.iter().enumerate() {
-            if ridge > 0.0 {
-                grad[j] -= ridge * theta_raw[j];
+            for (&a, &b) in s2_res_new.iter().zip(&s2_res) {
+                max_diff = max_diff.max((a.sqrt() - b.sqrt()).abs());
             }
-        }
-        if n_sites > 0 {
-            let inv_s2_site = 1.0 / s2_site;
-            for s in 0..n_sites {
-                let idx = off_u + s;
-                grad[idx] -= theta_raw[idx] * inv_s2_site;
-            }
-        }
-        if n_lins > 0 {
-            let inv_s2_lin = 1.0 / s2_lin;
-            for l in 0..n_lins {
-                let idx = off_v + l;
-                grad[idx] -= theta_raw[idx] * inv_s2_lin;
-            }
-        }
 
-        let step_dir = cholesky_solve(&l_obs_cur, &grad, d);
-        let mut theta_new_raw: Option<Vec<f64>> = None;
-        if step_dir.iter().all(|v| v.is_finite()) {
-            let j_cur = penalized_conditional_ll(
+            let rel_var_moving =
+                (n_sites > 0 && s2_site_new > 2.0 * RE_VAR_MIN && ds_raw.abs() > 0.02)
+                    || (n_lins > 0 && s2_lin_new > 2.0 * RE_VAR_MIN && dl_raw.abs() > 0.02);
+
+            let mut cur_ll = penalized_conditional_ll(
                 &fit_x,
                 &fit_lo,
                 &fit_hi,
                 &fit_site,
                 &fit_lin,
                 &fit_qual,
-                &theta_raw,
+                &theta_new_raw,
                 &fixed_ridges,
                 n_sites,
                 n_lins,
-                s2_site,
-                s2_lin,
-                &s2_res,
+                s2_site_new,
+                s2_lin_new,
+                &s2_res_new,
             );
-            let mut alpha = 1.0;
-            let mut cand = vec![0.0; d];
-            for _ in 0..12 {
-                for i in 0..d {
-                    cand[i] = theta_raw[i] + alpha * step_dir[i];
-                }
-                if cand.iter().all(|v| v.is_finite()) {
-                    let j_cand = penalized_conditional_ll(
-                        &fit_x,
-                        &fit_lo,
-                        &fit_hi,
-                        &fit_site,
-                        &fit_lin,
-                        &fit_qual,
-                        &cand,
-                        &fixed_ridges,
-                        n_sites,
-                        n_lins,
-                        s2_site,
-                        s2_lin,
-                        &s2_res,
-                    );
-                    if j_cand.is_finite() && j_cand >= j_cur - 1e-10 {
-                        theta_new_raw = Some(cand);
-                        break;
-                    }
-                }
-                alpha *= 0.5;
-            }
-        }
-        let theta_new_raw = theta_new_raw.unwrap_or_else(|| {
-            let h_comp = accumulate_precision(
-                &fit_x,
-                &fit_site,
-                &fit_lin,
-                &w_comp,
-                &fixed_ridges,
-                n_sites,
-                n_lins,
-                s2_site,
-                s2_lin,
-            );
-            let mut rhs = vec![0.0; d];
-            for k in 0..m_len {
-                let wm = w_comp[k] * m_vec[k];
-                let xk = fit_x[k];
-                for a in 0..p_fix {
-                    rhs[a] += wm * xk[a];
-                }
-                if n_sites > 0 {
-                    rhs[off_u + fit_site[k]] += wm;
-                }
-                if n_lins > 0 {
-                    rhs[off_v + fit_lin[k]] += wm;
-                }
-            }
-            let l_comp = cholesky_with_jitter(&h_comp, d);
-            cholesky_solve(&l_comp, &rhs, d)
-        });
-
-        // 3. Re-evaluate conditional moments and Louis observed information inverse
-        // at the updated mode `theta_new_raw`.
-        for k in 0..m_len {
-            let mut ek = dot(fit_x[k], &theta_new_raw[..p_fix]);
             if n_sites > 0 {
-                ek += theta_new_raw[off_u + fit_site[k]];
+                cur_ll -= 0.5 * n_sites as f64 * s2_site_new.ln();
             }
             if n_lins > 0 {
-                ek += theta_new_raw[off_v + fit_lin[k]];
+                cur_ll -= 0.5 * n_lins as f64 * s2_lin_new.ln();
             }
-            eta_cur[k] = ek;
-            let s2q = s2_res[fit_qual[k]];
-            let (mk, vk) = truncated_normal_moments(fit_lo[k], fit_hi[k], ek, s2q.sqrt());
-            m_vec[k] = mk;
-            v_vec[k] = vk;
-            w_obs[k] = ((1.0 - vk / s2q).max(1e-4)) / s2q;
-        }
-        let h_obs = accumulate_precision(
-            &fit_x,
-            &fit_site,
-            &fit_lin,
-            &w_obs,
-            &fixed_ridges,
-            n_sites,
-            n_lins,
-            s2_site,
-            s2_lin,
-        );
-        let l_obs = cholesky_with_jitter(&h_obs, d);
-        let sigma_obs = cholesky_inverse(&l_obs, d);
+            for i in 0..d {
+                cur_ll -= l_obs[i * d + i].max(1e-15).ln();
+            }
+            let ll_ok = prev_ll.is_some_and(|prev| {
+                prev.is_finite()
+                    && cur_ll.is_finite()
+                    && (cur_ll - prev).abs() < cfg.ll_tol * (1.0 + prev.abs())
+            });
 
-        // 4. Variance component updates (Harville effective-DF fixed-point +
-        // Empirical Bayes quality-stratum pooling/shrinkage + log-space damping).
-        let s2_site_raw = if n_sites > 0 {
-            let mut u_sq = 0.0;
-            let mut tr_uu = 0.0;
-            for s in 0..n_sites {
-                let idx = off_u + s;
-                let us = theta_new_raw[idx];
-                u_sq += us * us;
-                tr_uu += sigma_obs[idx * d + idx];
-            }
-            harville_re_var(u_sq, tr_uu, n_sites, s2_site)
-        } else {
-            0.0
-        };
+            theta_raw = theta_new_raw;
+            theta_prev_cent = theta_new_cent;
+            s2_site = s2_site_new;
+            s2_lin = s2_lin_new;
+            s2_res = s2_res_new;
+            prev_ll = Some(cur_ll);
 
-        let s2_lin_raw = if n_lins > 0 {
-            let mut v_sq = 0.0;
-            let mut tr_vv = 0.0;
-            for l in 0..n_lins {
-                let idx = off_v + l;
-                let vl = theta_new_raw[idx];
-                v_sq += vl * vl;
-                tr_vv += sigma_obs[idx * d + idx];
+            if iter >= 2 && max_diff < cfg.tol && ll_ok && !oscillating && !rel_var_moving {
+                converged = true;
+                break;
             }
-            harville_re_var(v_sq, tr_vv, n_lins, s2_lin)
-        } else {
-            0.0
-        };
-
-        let mut res_em_acc = vec![0.0; n_quals];
-        let mut res_num_acc = vec![0.0; n_quals];
-        let mut res_df_acc = vec![0.0; n_quals];
-        for k in 0..m_len {
-            let xk = fit_x[k];
-            let s_idx = if n_sites > 0 {
-                Some(off_u + fit_site[k])
-            } else {
-                None
-            };
-            let l_idx = if n_lins > 0 {
-                Some(off_v + fit_lin[k])
-            } else {
-                None
-            };
-
-            // Compute a_k^T Sigma_obs a_k exploiting sparse one-hot Z_site, Z_lin.
-            let mut quad = 0.0;
-            for a in 0..p_fix {
-                let xka = xk[a];
-                if xka == 0.0 {
-                    continue;
-                }
-                let row_a = a * d;
-                quad += xka * xka * sigma_obs[row_a + a];
-                for b in (a + 1)..p_fix {
-                    let xkb = xk[b];
-                    if xkb != 0.0 {
-                        quad += 2.0 * xka * xkb * sigma_obs[row_a + b];
-                    }
-                }
-                if let Some(su) = s_idx {
-                    quad += 2.0 * xka * sigma_obs[row_a + su];
-                }
-                if let Some(lv) = l_idx {
-                    quad += 2.0 * xka * sigma_obs[row_a + lv];
-                }
-            }
-            if let Some(su) = s_idx {
-                quad += sigma_obs[su * d + su];
-            }
-            if let Some(lv) = l_idx {
-                quad += sigma_obs[lv * d + lv];
-            }
-            if let (Some(su), Some(lv)) = (s_idx, l_idx) {
-                quad += 2.0 * sigma_obs[su * d + lv];
-            }
-            let q = fit_qual[k];
-            let diff = m_vec[k] - eta_cur[k];
-            let dq = diff * diff + quad.max(0.0);
-            res_em_acc[q] += dq + v_vec[k];
-            res_num_acc[q] += dq;
-            res_df_acc[q] += (1.0 - v_vec[k] / s2_res[q]).max(0.0);
         }
 
-        let mut oscillating = false;
-        let (s2_site_new, ds_raw) = if n_sites > 0 {
-            let (nv, d_raw, osc) =
-                ds_state.update(s2_site, s2_site_raw, RE_VAR_MIN, RE_VAR_MAX, cfg.tol);
-            oscillating |= osc;
-            (nv, d_raw)
-        } else {
-            (0.0, 0.0)
-        };
-        let (s2_lin_new, dl_raw) = if n_lins > 0 {
-            let (nv, d_raw, osc) =
-                dl_state.update(s2_lin, s2_lin_raw, RE_VAR_MIN, RE_VAR_MAX, cfg.tol);
-            oscillating |= osc;
-            (nv, d_raw)
-        } else {
-            (0.0, 0.0)
-        };
-
-        let s2_res_new = if n_unpooled == 0 {
-            let old_pooled: f64 = qual_counts
-                .iter()
-                .zip(&s2_res)
-                .map(|(&c, &v)| c as f64 * v)
-                .sum::<f64>()
-                / m_len as f64;
-            let tot_em = res_em_acc.iter().sum::<f64>() / m_len as f64;
-            let tot_df: f64 = res_df_acc.iter().sum();
-            let s2_pooled_raw = if tot_df > 1e-6 {
-                let s2_p_h = res_num_acc.iter().sum::<f64>() / tot_df;
-                if (s2_p_h - old_pooled) * (tot_em - old_pooled) >= 0.0 {
-                    s2_p_h
-                } else {
-                    tot_em
-                }
-            } else {
-                tot_em
-            };
-            let s2_pooled = s2_pooled_raw.clamp(RESID_VAR_MIN, RESID_VAR_MAX);
-            let (nv, _, osc) =
-                dr_states[0].update(s2_res[0], s2_pooled, RESID_VAR_MIN, RESID_VAR_MAX, cfg.tol);
-            oscillating |= osc;
-            vec![nv; n_quals]
-        } else {
-            // Compute the empirical-Bayes shrinkage target strictly from
-            // well-supported (unpooled) strata so singleton or tiny censored
-            // outlier strata cannot distort the pooled variance estimate.
-            let mut unpooled_n = 0.0;
-            let mut pooled_sum = 0.0;
-            for q in 0..n_quals {
-                if quality_pooled[q] {
-                    continue;
-                }
-                let nq = qual_counts[q] as f64;
-                let vq_em_own = res_em_acc[q] / nq;
-                let vq_own = if res_df_acc[q] > 1e-6 {
-                    let vq_h_own = res_num_acc[q] / res_df_acc[q];
-                    if (vq_h_own - s2_res[q]) * (vq_em_own - s2_res[q]) >= 0.0 {
-                        vq_h_own
-                    } else {
-                        vq_em_own
-                    }
-                } else {
-                    vq_em_own
-                };
-                pooled_sum += nq * vq_own;
-                unpooled_n += nq;
-            }
-            let s2_pooled = (pooled_sum / unpooled_n).clamp(RESID_VAR_MIN, RESID_VAR_MAX);
-
-            let mut out = vec![0.0; n_quals];
-            let mut weighted_unpooled_new = 0.0;
-            for q in 0..n_quals {
-                if quality_pooled[q] {
-                    continue;
-                }
-                let vq_em = (res_em_acc[q] + nu0 * s2_pooled) / (qual_counts[q] as f64 + nu0);
-                let vq = if res_df_acc[q] > 1e-6 {
-                    let vq_h = (res_num_acc[q] + nu0 * s2_pooled) / (res_df_acc[q] + nu0);
-                    if (vq_h - s2_res[q]) * (vq_em - s2_res[q]) >= 0.0 {
-                        vq_h
-                    } else {
-                        vq_em
-                    }
-                } else {
-                    vq_em
-                };
-                let raw_q = vq.clamp(RESID_VAR_MIN, RESID_VAR_MAX);
-                let (nv, _, osc) =
-                    dr_states[q].update(s2_res[q], raw_q, RESID_VAR_MIN, RESID_VAR_MAX, cfg.tol);
-                oscillating |= osc;
-                out[q] = nv;
-                weighted_unpooled_new += qual_counts[q] as f64 * nv;
-            }
-            let s2_pooled_new =
-                (weighted_unpooled_new / unpooled_n).clamp(RESID_VAR_MIN, RESID_VAR_MAX);
-            for q in 0..n_quals {
-                if quality_pooled[q] {
-                    out[q] = s2_pooled_new;
-                }
-            }
-            out
-        };
-
-        // 5. Center u_site and v_lin to unweighted group mean 0 into beta[0].
-        let theta_new_cent =
-            center_theta_into_intercept(&theta_new_raw, p_fix, n_sites, n_lins, center_intercept);
-
-        // 6. Convergence check: parameter step, Laplace marginal log-likelihood,
-        // non-oscillating variance components, and no slow boundary crawl.
-        let mut max_diff = 0.0_f64;
-        for (&a, &b) in theta_new_cent[..p_fix]
-            .iter()
-            .zip(&theta_prev_cent[..p_fix])
-        {
-            max_diff = max_diff.max((a - b).abs());
-        }
-        if n_sites > 0 {
-            max_diff = max_diff.max((s2_site_new.sqrt() - s2_site.sqrt()).abs());
-        }
-        if n_lins > 0 {
-            max_diff = max_diff.max((s2_lin_new.sqrt() - s2_lin.sqrt()).abs());
-        }
-        for (&a, &b) in s2_res_new.iter().zip(&s2_res) {
-            max_diff = max_diff.max((a.sqrt() - b.sqrt()).abs());
-        }
-
-        let rel_var_moving = (n_sites > 0 && s2_site_new > 2.0 * RE_VAR_MIN && ds_raw.abs() > 0.02)
-            || (n_lins > 0 && s2_lin_new > 2.0 * RE_VAR_MIN && dl_raw.abs() > 0.02);
-
-        let mut cur_ll = penalized_conditional_ll(
-            &fit_x,
-            &fit_lo,
-            &fit_hi,
-            &fit_site,
-            &fit_lin,
-            &fit_qual,
-            &theta_new_raw,
-            &fixed_ridges,
-            n_sites,
-            n_lins,
-            s2_site_new,
-            s2_lin_new,
-            &s2_res_new,
-        );
-        if n_sites > 0 {
-            cur_ll -= 0.5 * n_sites as f64 * s2_site_new.ln();
-        }
-        if n_lins > 0 {
-            cur_ll -= 0.5 * n_lins as f64 * s2_lin_new.ln();
-        }
-        for i in 0..d {
-            cur_ll -= l_obs[i * d + i].max(1e-15).ln();
-        }
-        let ll_ok = prev_ll.is_some_and(|prev| {
-            prev.is_finite()
-                && cur_ll.is_finite()
-                && (cur_ll - prev).abs() < cfg.ll_tol * (1.0 + prev.abs())
-        });
-
-        theta_raw = theta_new_raw;
-        theta_prev_cent = theta_new_cent;
-        s2_site = s2_site_new;
-        s2_lin = s2_lin_new;
-        s2_res = s2_res_new;
-        prev_ll = Some(cur_ll);
-
-        if iter >= 2 && max_diff < cfg.tol && ll_ok && !oscillating && !rel_var_moving {
-            converged = true;
+        if cfg.collinear_ridge || collinear_infos.is_empty() || cfg.max_iters < 2 {
             break;
         }
+        let mut newly_flagged = false;
+        for (idx, info) in collinear_infos.iter().enumerate() {
+            if cancel_regularized[idx] || info.denom <= 1e-12 {
+                continue;
+            }
+            let beta_j = theta_prev_cent[info.col];
+            let (w_grp, grp_counts): (&[f64], &[usize]) = if info.group_is_lineage {
+                (&theta_prev_cent[off_v..d], &lin_counts)
+            } else {
+                (&theta_prev_cent[off_u..off_v], &site_counts)
+            };
+            let numer: f64 = info
+                .centered_group_means
+                .iter()
+                .zip(w_grp)
+                .zip(grp_counts)
+                .map(|((&cm, &wg), &cnt)| cnt as f64 * cm * wg)
+                .sum();
+            let p_j = numer / info.denom;
+            if beta_j.is_finite()
+                && p_j.is_finite()
+                && beta_j * p_j < 0.0
+                && beta_j.abs() >= CANCEL_MIN_ABS
+                && p_j.abs() >= CANCEL_MIN_ABS
+            {
+                let cancel_frac = (-p_j) / beta_j;
+                if cancel_frac >= CANCEL_FRAC_THRESH {
+                    fixed_ridges[info.col] = fixed_ridges[info.col].max(info.extra_ridge);
+                    cancel_regularized[idx] = true;
+                    cancel_fracs[idx] = cancel_frac;
+                    newly_flagged = true;
+                }
+            }
+        }
+        if !newly_flagged {
+            break;
+        }
+    }
+
+    if !cfg.collinear_ridge && !collinear_infos.is_empty() {
+        let any_canceled = cancel_regularized.iter().any(|&c| c);
+        let desc: Vec<String> = collinear_infos
+            .iter()
+            .enumerate()
+            .map(|(idx, info)| {
+                let kind = if info.group_is_lineage {
+                    "lineage"
+                } else {
+                    "site"
+                };
+                if cancel_regularized[idx] {
+                    format!(
+                        "col[{}]({} R^2={:.3}, cancel={:.2})",
+                        info.col, kind, info.r2_max, cancel_fracs[idx]
+                    )
+                } else {
+                    format!("col[{}]({} R^2={:.3})", info.col, kind, info.r2_max)
+                }
+            })
+            .collect();
+        let action = if any_canceled {
+            "regularized (opposite-sign RE cancellation)"
+        } else {
+            "detected (no RE cancellation)"
+        };
+        collinear_fixed_warning = Some(format!(
+            "near-collinear fixed-effect columns {action} on fit_mask: {}",
+            desc.join(", ")
+        ));
     }
 
     let sigma_site = s2_site.sqrt();
@@ -5049,11 +5203,14 @@ mod tests {
 
         let quals = vec![0usize; n];
         let mask = Bits::ones(n);
+        // Run with the exact default `collinear_ridge: false` used by `micplan`
+        // and the benchmark runner: opposite-sign RE cancellation must be caught
+        // and regularized automatically without needing `collinear_ridge: true`.
         let cfg = CrossedReConfig {
             fixed_ridge: 1.0,
-            collinear_ridge: true,
             ..CrossedReConfig::default()
         };
+        assert!(!cfg.collinear_ridge);
         let model = fit_tobit_re_crossed_with_config(
             &x_fixed,
             &lo,
@@ -5066,8 +5223,12 @@ mod tests {
         );
         assert!(model.converged, "collinear RE fit failed to converge");
         assert!(
-            model.collinear_fixed_warning.is_some(),
-            "expected collinear_fixed_warning for 99%/1% lineage-collinear column"
+            model
+                .collinear_fixed_warning
+                .as_deref()
+                .is_some_and(|w| w.contains("opposite-sign RE cancellation")),
+            "expected opposite-sign RE cancellation warning for 99%/1% lineage-collinear column, got {:?}",
+            model.collinear_fixed_warning
         );
         assert!(
             (model.beta[1] - 3.5).abs() < 0.25,
@@ -5122,8 +5283,10 @@ mod tests {
             assert!((lin_only[i] - expected_lin).abs() < 1e-12);
         }
 
-        // Explicit collinear_ridge toggle: default is false (including serde),
-        // and enabling it explicitly adds extra ridge while both modes emit the warning.
+        // Explicit collinear_ridge toggle: default is false (including serde);
+        // unconditional ridge adds extra_ridge immediately on Pass 1, while the
+        // default starts with base fixed_ridge and activates only on opposite-sign
+        // RE cancellation.
         assert!(!CrossedReConfig::default().collinear_ridge);
         let parsed_cfg: CrossedReConfig = serde_json::from_str("{}").unwrap();
         assert!(!parsed_cfg.collinear_ridge);
@@ -5134,7 +5297,21 @@ mod tests {
         for &l in &lineage_ids {
             lin_counts[l] += 1;
         }
-        let (ridges_on, warn_on) = build_fixed_ridges_and_collinearity_warning(
+        let cfg_uncond = CrossedReConfig {
+            fixed_ridge: 1.0,
+            collinear_ridge: true,
+            ..CrossedReConfig::default()
+        };
+        let (ridges_on, infos_on, warn_on) = build_fixed_ridges_and_collinearity_warning(
+            &fit_x_refs,
+            &site_ids,
+            &lineage_ids,
+            &site_counts,
+            &lin_counts,
+            true,
+            &cfg_uncond,
+        );
+        let (ridges_off, infos_off, warn_off) = build_fixed_ridges_and_collinearity_warning(
             &fit_x_refs,
             &site_ids,
             &lineage_ids,
@@ -5143,44 +5320,11 @@ mod tests {
             true,
             &cfg,
         );
-        let cfg_off = CrossedReConfig {
-            fixed_ridge: 1.0,
-            collinear_ridge: false,
-            ..CrossedReConfig::default()
-        };
-        let (ridges_off, warn_off) = build_fixed_ridges_and_collinearity_warning(
-            &fit_x_refs,
-            &site_ids,
-            &lineage_ids,
-            &site_counts,
-            &lin_counts,
-            true,
-            &cfg_off,
-        );
         assert!(warn_on.is_some() && warn_off.is_some());
+        assert_eq!(infos_on.len(), 1);
+        assert_eq!(infos_off.len(), 1);
         assert_eq!(ridges_off, [0.0, 1.0, 1.0]);
         assert!(ridges_on[2] > ridges_off[2]);
-
-        let model_off = fit_tobit_re_crossed_with_config(
-            &x_fixed,
-            &lo,
-            &hi,
-            &site_ids,
-            &lineage_ids,
-            &quals,
-            &mask,
-            &cfg_off,
-        );
-        assert!(
-            model_off.collinear_fixed_warning.is_some(),
-            "expected collinear_fixed_warning even when collinear_ridge = false"
-        );
-        assert!(
-            model_off.beta[2].abs() > model.beta[2].abs(),
-            "collinear_ridge=false beta[2]={} should not be auto-shrunk like {}",
-            model_off.beta[2],
-            model.beta[2]
-        );
     }
 
     #[test]
@@ -5646,6 +5790,29 @@ mod tests {
         );
         let lift = cond[0] - cond[1];
         assert!(lift > 2.5, "carrier vs non-carrier lift {lift} too small");
+
+        // Also verify with `fixed_ridge: 1.0` (the benchmark/micplan default):
+        // the real single-lineage causal gene must still survive intact.
+        let cfg_bench_default = CrossedReConfig {
+            fixed_ridge: 1.0,
+            ..CrossedReConfig::default()
+        };
+        let model_bench = fit_tobit_re_crossed_with_config(
+            &x_fixed,
+            &lo,
+            &hi,
+            &site_ids,
+            &lineage_ids,
+            &quality_codes,
+            &fit_mask,
+            &cfg_bench_default,
+        );
+        assert!(model_bench.converged);
+        assert!(
+            model_bench.beta[1] > 2.5 && (model_bench.beta[1] - 4.0).abs() < 1.5,
+            "benchmark-default single-lineage causal gene crushed: beta={:?}",
+            model_bench.beta
+        );
 
         // Opt-in collinear_ridge: true remains functional when requested explicitly.
         let cfg_ridge = CrossedReConfig {
