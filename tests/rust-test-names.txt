@@ -874,6 +874,8 @@ src/lib.rs mic_forensics::tests::clean_1x_broth_microdilution_produces_zero_fals
 src/lib.rs mic_forensics::tests::combined_surveillance_cohort_isolates_every_corruption_without_crosstalk
 src/lib.rs mic_forensics::tests::custom_scale_factors_propagate_to_disc_zone_and_implicit_ceiling_guards
 src/lib.rs mic_forensics::tests::detects_19x_and_1000x_scale_shifts_accurately
+src/lib.rs mic_forensics::tests::detects_and_quarantines_israel_mixed_623_zones_and_189_ordinal_at_low_wgs_agreement
+src/lib.rs mic_forensics::tests::detects_and_quarantines_nepal_explicit_disc_diffusion_including_values_at_or_below_5mm
 src/lib.rs mic_forensics::tests::detects_and_quarantines_poland_mislabeled_disc_zones
 src/lib.rs mic_forensics::tests::detects_and_recodes_etest_32_implicit_ceiling_pileup
 src/lib.rs mic_forensics::tests::detects_and_rescales_india_20x_vitek_tmp_smx
@@ -882,6 +884,7 @@ src/lib.rs mic_forensics::tests::ecoff_jitter_censored_classifies_above_at_ecoff
 src/lib.rs mic_forensics::tests::ecoff_jitter_ppv_models_lzd_085_dilution_ppv_collapse
 src/lib.rs mic_forensics::tests::normal_cdf_matches_high_precision_reference_values
 src/lib.rs mic_forensics::tests::parse_raw_mic_and_curate_mic_conversion
+src/lib.rs mic_forensics::tests::redacted_aggregate_prevents_algebraic_reconstruction_of_suppressed_counts
 src/lib.rs mic_forensics::tests::redacted_aggregate_strips_all_sample_ids_and_suppresses_small_cells
 src/lib.rs mic_forensics::tests::rescaled_inequality_signs_preserve_curate_mic_step_semantics
 src/lib.rs mic_forensics::tests::scale_multiplier_disambiguates_10x_vs_20x_using_clean_baseline
@@ -1111,6 +1114,7 @@ src/main.rs tests::matrix_and_pipeline_keep_the_stock_path_unless_disk_sparse_is
 src/main.rs tests::matrix_column_blocks_reach_the_block_merge_through_run
 src/main.rs tests::matrix_takes_only_a_column_block_width_of_whole_words
 src/main.rs tests::mic_audit_cli_jsonl_and_intermediate_collapse_comparison
+src/main.rs tests::mic_audit_cli_refuses_to_overwrite_input_or_compare_input
 src/main.rs tests::mic_audit_cli_rejects_invalid_ecoff_and_sigma
 src/main.rs tests::mic_audit_cli_tsv_ecoff_harmonized_and_compare_round_trip
 src/main.rs tests::only_the_disk_sparse_pipeline_refuses_a_linked_results_directory
