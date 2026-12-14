@@ -50,4 +50,4 @@ Committed zero-ID aggregate files behind [docs/lab-records-result.md](../../docs
 - `spn_gps_aggregate_audit_zero_id.json`: Zero-ID `grm mic-audit` output for GPS co-trimoxazole across all `54` country-by-method strata with no small-cell suppression.
 - `spn_south_africa_within_summary.json`: Within-country South Africa Etest vs. broth dilution `v16_tobit_re` fold summaries.
 - `provenance_mtb.json` & `provenance_spn.json`: Build provenance and binary SHA-256 digests from both run hosts.
-- `SHA256SUMS`: SHA-256 checksums for every JSON file and README in this folder (verified locally with `sha256sum -c reference/lab-records/SHA256SUMS`; not currently run in GitHub CI).
+- `SHA256SUMS`: SHA-256 checksums for every JSON file and README in this folder (verified locally with `(cd reference/lab-records && sha256sum -c SHA256SUMS)`; not currently run in GitHub CI).
