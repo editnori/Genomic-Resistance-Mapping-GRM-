@@ -530,6 +530,16 @@ pub fn decides(m: Mic, t: i32) -> Option<bool> {
     }
 }
 
+/// Bridges a curated [`Mic`] into a [`super::delta_mic_sister::MicInterval`]
+/// using the broth microdilution half-open well convention `(lo, hi]`
+/// (`Exact(v) -> (v - 1, v]`, `AtMost(v) -> (-inf, v]`, `Above(v) -> (v, +inf)`),
+/// which aligns with [`decides`] and is shift-equivalent (`-0.5` uniformly
+/// across all three censoring modes) to `AftInterval`'s centered bins for every
+/// ΔMIC contrast.
+pub fn mic_to_interval(m: Mic) -> super::delta_mic_sister::MicInterval {
+    super::delta_mic_sister::MicInterval::from_mic(m)
+}
+
 /// Pool-adjacent-violators with equal weights: the non-increasing sequence
 /// nearest to `q` in squared error, and whether it differs from `q`.
 pub fn non_increasing(q: &[f64]) -> (Vec<f64>, bool) {
@@ -836,16 +846,6 @@ impl GroupedWant {
     }
 }
 
-struct BestTobit {
-    lambda: f64,
-    sigma: f64,
-    val_nll: f64,
-    features_used: usize,
-    iterations: usize,
-    converged: bool,
-    pred: Vec<f64>,
-}
-
 /// Builds a dense fixed-effect design matrix `[1.0, x_std_1, ..., x_std_p]`
 /// from binary rows `feats` of `cx`, computing standardization statistics
 /// strictly on `fit_m` and dropping features constant on `fit_m`.
@@ -1044,40 +1044,36 @@ impl FoldCtx<'_> {
         if want.tobit {
             let cx = fit_cx.as_ref().unwrap();
             let (feats, screen_stats) = k31_screen.as_ref().unwrap();
-            let mut best_tobit: Option<BestTobit> = None;
+            type TobitCandidate = (f64, f64, f64, usize, usize, bool, Vec<f64>);
+            let mut best_tobit: Option<TobitCandidate> = None;
             for &lambda in &TOBIT_LAMBDAS {
                 let model = tobit_mic::fit_tobit_l2(cx, self.lo, self.hi, &fit_m, feats, lambda);
                 let pred = model.predict_mu(cx);
                 let val_nll = model.mean_censored_nll(self.lo, self.hi, &pred, &val);
-                if val_nll.is_finite() && best_tobit.as_ref().is_none_or(|b| val_nll < b.val_nll) {
-                    best_tobit = Some(BestTobit {
+                if val_nll.is_finite() && best_tobit.as_ref().is_none_or(|b| val_nll < b.2) {
+                    best_tobit = Some((
                         lambda,
-                        sigma: model.sigma,
+                        model.sigma,
                         val_nll,
-                        features_used: model.features.len(),
-                        iterations: model.iterations,
-                        converged: model.converged,
+                        model.features.len(),
+                        model.iterations,
+                        model.converged,
                         pred,
-                    });
+                    ));
                 }
             }
             match best_tobit {
-                Some(best) => {
-                    let test_nll = tobit_mic::mean_censored_nll(
-                        self.lo, self.hi, &best.pred, best.sigma, test,
-                    );
-                    let ea_1dil = tobit_mic::essential_agreement_1dil(
-                        &best.pred,
-                        self.value,
-                        self.censor,
-                        test,
-                    );
+                Some((lambda, sigma, val_nll, features_used, iterations, converged, pred)) => {
+                    let test_nll =
+                        tobit_mic::mean_censored_nll(self.lo, self.hi, &pred, sigma, test);
+                    let ea_1dil =
+                        tobit_mic::essential_agreement_1dil(&pred, self.value, self.censor, test);
                     let censored_rmse =
-                        tobit_mic::censored_rmse_mic(&best.pred, self.value, self.censor, test);
+                        tobit_mic::censored_rmse_mic(&pred, self.value, self.censor, test);
                     let breakpoint_portability = fold.breakpoint.map_or_else(Vec::new, |bp| {
                         tobit_mic::evaluate_breakpoint_portability(
-                            &best.pred,
-                            best.sigma,
+                            &pred,
+                            sigma,
                             self.value,
                             self.censor,
                             test,
@@ -1087,12 +1083,12 @@ impl FoldCtx<'_> {
                     });
                     fold.tobit = Some(TobitFold {
                         candidates: cx.rows,
-                        features_used: best.features_used,
-                        lambda: best.lambda,
-                        sigma: best.sigma,
-                        iterations: best.iterations,
-                        converged: best.converged,
-                        val_nll: best.val_nll,
+                        features_used,
+                        lambda,
+                        sigma,
+                        iterations,
+                        converged,
+                        val_nll,
                         test_nll,
                         ea_1dil,
                         censored_rmse,
@@ -1100,8 +1096,7 @@ impl FoldCtx<'_> {
                         holdout: holdout_info.clone(),
                         screen: Some(screen_stats.clone()),
                     });
-                    test.iter_ones()
-                        .for_each(|i| out.tobit[i] = Some(best.pred[i]));
+                    test.iter_ones().for_each(|i| out.tobit[i] = Some(pred[i]));
                 }
                 None => {
                     out.tobit_unavailable = Some(format!(
@@ -1319,44 +1314,43 @@ impl FoldCtx<'_> {
                     } else {
                         ((0..amr_cx.rows as u32).collect(), None)
                     };
-                let mut best_tobit_amr: Option<BestTobit> = None;
+                type TobitAmrCandidate = (f64, f64, f64, usize, usize, bool, Vec<f64>);
+                let mut best_tobit_amr: Option<TobitAmrCandidate> = None;
                 for &lambda in &TOBIT_LAMBDAS {
                     let model = tobit_mic::fit_tobit_l2(
                         amr_cx, self.lo, self.hi, &fit_m, &amr_feats, lambda,
                     );
                     let pred = model.predict_mu(amr_cx);
                     let val_nll = model.mean_censored_nll(self.lo, self.hi, &pred, &val);
-                    if val_nll.is_finite()
-                        && best_tobit_amr.as_ref().is_none_or(|b| val_nll < b.val_nll)
+                    if val_nll.is_finite() && best_tobit_amr.as_ref().is_none_or(|b| val_nll < b.2)
                     {
-                        best_tobit_amr = Some(BestTobit {
+                        best_tobit_amr = Some((
                             lambda,
-                            sigma: model.sigma,
+                            model.sigma,
                             val_nll,
-                            features_used: model.features.len(),
-                            iterations: model.iterations,
-                            converged: model.converged,
+                            model.features.len(),
+                            model.iterations,
+                            model.converged,
                             pred,
-                        });
+                        ));
                     }
                 }
                 match best_tobit_amr {
-                    Some(best) => {
-                        let test_nll = tobit_mic::mean_censored_nll(
-                            self.lo, self.hi, &best.pred, best.sigma, test,
-                        );
+                    Some((lambda, sigma, val_nll, features_used, iterations, converged, pred)) => {
+                        let test_nll =
+                            tobit_mic::mean_censored_nll(self.lo, self.hi, &pred, sigma, test);
                         let ea_1dil = tobit_mic::essential_agreement_1dil(
-                            &best.pred,
+                            &pred,
                             self.value,
                             self.censor,
                             test,
                         );
                         let censored_rmse =
-                            tobit_mic::censored_rmse_mic(&best.pred, self.value, self.censor, test);
+                            tobit_mic::censored_rmse_mic(&pred, self.value, self.censor, test);
                         let breakpoint_portability = fold.breakpoint.map_or_else(Vec::new, |bp| {
                             tobit_mic::evaluate_breakpoint_portability(
-                                &best.pred,
-                                best.sigma,
+                                &pred,
+                                sigma,
                                 self.value,
                                 self.censor,
                                 test,
@@ -1366,12 +1360,12 @@ impl FoldCtx<'_> {
                         });
                         fold.tobit_amr = Some(TobitFold {
                             candidates: amr_cx.rows,
-                            features_used: best.features_used,
-                            lambda: best.lambda,
-                            sigma: best.sigma,
-                            iterations: best.iterations,
-                            converged: best.converged,
-                            val_nll: best.val_nll,
+                            features_used,
+                            lambda,
+                            sigma,
+                            iterations,
+                            converged,
+                            val_nll,
                             test_nll,
                             ea_1dil,
                             censored_rmse,
@@ -1380,7 +1374,7 @@ impl FoldCtx<'_> {
                             screen: amr_screen_stats,
                         });
                         test.iter_ones()
-                            .for_each(|i| out.tobit_amr[i] = Some(best.pred[i]));
+                            .for_each(|i| out.tobit_amr[i] = Some(pred[i]));
                     }
                     None => {
                         out.tobit_amr_unavailable = Some(format!(
@@ -4031,6 +4025,56 @@ mod tests {
                 2,
                 "fold {f}"
             );
+        }
+    }
+
+    #[test]
+    fn mic_to_interval_aligns_with_decides_across_censoring_modes() {
+        for v in [-3, 0, 2, 5] {
+            let exact = mic_to_interval(Mic {
+                log2: v,
+                censor: Censor::Exact,
+            });
+            assert_eq!((exact.lo, exact.hi), (f64::from(v) - 1.0, f64::from(v)));
+            let at_most = mic_to_interval(Mic {
+                log2: v,
+                censor: Censor::AtMost,
+            });
+            assert_eq!((at_most.lo, at_most.hi), (f64::NEG_INFINITY, f64::from(v)));
+            let above = mic_to_interval(Mic {
+                log2: v,
+                censor: Censor::Above,
+            });
+            assert_eq!((above.lo, above.hi), (f64::from(v), f64::INFINITY));
+
+            // Every curated threshold decision matches interval inclusion:
+            // `lo >= t` <-> strictly above `t`, `hi <= t` <-> at most `t`.
+            for t in -4..=6 {
+                for m in [
+                    Mic {
+                        log2: v,
+                        censor: Censor::Exact,
+                    },
+                    Mic {
+                        log2: v,
+                        censor: Censor::AtMost,
+                    },
+                    Mic {
+                        log2: v,
+                        censor: Censor::Above,
+                    },
+                ] {
+                    let iv = mic_to_interval(m);
+                    let from_iv = if iv.lo >= f64::from(t) {
+                        Some(true)
+                    } else if iv.hi <= f64::from(t) {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    assert_eq!(decides(m, t), from_iv, "mic={m:?} t={t}");
+                }
+            }
         }
     }
 

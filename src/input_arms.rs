@@ -9,9 +9,12 @@
 //! matrix, and `evaluate` then fits and scores it with the release's own
 //! code: each fit's candidates at the dataset's support floor on its own
 //! training genomes (`learn::training_candidates`) and the chi-square screen
-//! on its own fitting genomes. An arm writes no report; its results are the
-//! C9 writer's per-fold counts (`--exp-pick DIR --exp-pick-inner 0`) and one
-//! `<dataset>.<tag>.inputs.json` of column counts in the same folder.
+//! on its own fitting genomes. An arm writes no report; with `--exp-pick` its
+//! results are the C9 writer's per-fold counts (`--exp-pick DIR --exp-pick-inner 0`)
+//! and one `<dataset>.<tag>.inputs.json` of column counts in the same folder,
+//! and beside `--exp-settings` it writes that same `.inputs.json` into
+//! `--fold-out` and exposes any program arm's leading concept-row count via
+//! `concept_rows`.
 //!
 //! The arms built here read the AMRFinderPlus program's per-genome tables
 //! (the program itself, not GRM's own reader of its catalog):
@@ -160,11 +163,19 @@ pub struct Settings {
     pub matrix: Option<PathBuf>,
     pub column: Column,
     pub rows: Rows,
-    /// Where `<dataset>.<tag>.inputs.json` goes: the `--exp-pick` folder.
+    /// Where `<dataset>.<tag>.inputs.json` goes: the `--exp-pick` folder, or
+    /// `--fold-out` when paired with `--exp-settings`.
     pub out: PathBuf,
 }
 
 static SINK: OnceLock<Settings> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SINK: std::cell::RefCell<Option<Settings>> = const { std::cell::RefCell::new(None) };
+    static TEST_JOINED: std::cell::RefCell<BTreeMap<String, usize>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+    static TEST_CONCEPTS: std::cell::RefCell<BTreeMap<String, usize>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+}
 
 /// A matrix arm's build: its matrix, its counts, and for the unitig arm each
 /// genome's unitigs held whole and in part.
@@ -178,6 +189,10 @@ static ADDED: OnceLock<Added> = OnceLock::new();
 
 /// Per dataset, the rows of a joined arm's first block, for the screen count.
 static JOINED: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+/// Per dataset, the leading program/concept rows of a program arm (`program`
+/// or `k31-program`), for `staged_resid`'s `"concept_rows": "auto"`.
+static CONCEPTS: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
 
 /// Turns the experiment on for this process. A second call fails.
 pub fn enable(settings: Settings) -> Result<()> {
@@ -227,12 +242,92 @@ pub fn enable(settings: Settings) -> Result<()> {
 /// A joined arm's first-block rows in `dataset`'s matrix, once `apply` made
 /// it; None for any other arm or none at all.
 pub fn joined_rows(dataset: &str) -> Option<usize> {
+    #[cfg(test)]
+    if TEST_SINK.with(|t| t.borrow().is_some()) {
+        return TEST_JOINED.with(|m| m.borrow().get(dataset).copied());
+    }
     JOINED.lock().ok()?.get(dataset).copied()
 }
 
+/// A program arm's (`program` or `k31-program`) leading concept-row count in
+/// `dataset`'s matrix, once `apply` made it; None for any non-program arm or
+/// when no input arm is active.
+pub fn concept_rows(dataset: &str) -> Option<usize> {
+    #[cfg(test)]
+    if TEST_SINK.with(|t| t.borrow().is_some()) {
+        return TEST_CONCEPTS.with(|m| m.borrow().get(dataset).copied());
+    }
+    CONCEPTS.lock().ok()?.get(dataset).copied()
+}
+
 /// The arm this process runs, if any.
-pub fn active() -> Option<&'static Settings> {
-    SINK.get()
+pub fn active() -> Option<Settings> {
+    #[cfg(test)]
+    if let Some(s) = TEST_SINK.with(|t| t.borrow().clone()) {
+        return Some(s);
+    }
+    SINK.get().cloned()
+}
+
+/// Runs `f` with `settings` as this thread's input arm: tests only.
+#[cfg(test)]
+pub(crate) fn with_settings<T>(settings: Settings, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SINK.with(|t| *t.borrow_mut() = None);
+            TEST_JOINED.with(|m| m.borrow_mut().clear());
+            TEST_CONCEPTS.with(|m| m.borrow_mut().clear());
+        }
+    }
+    std::fs::create_dir_all(&settings.out).expect("create test input_arms out dir");
+    TEST_SINK.with(|t| *t.borrow_mut() = Some(settings));
+    TEST_JOINED.with(|m| m.borrow_mut().clear());
+    TEST_CONCEPTS.with(|m| m.borrow_mut().clear());
+    let _reset = Reset;
+    f()
+}
+
+fn record_joined(dataset: &str, first: usize) -> Result<()> {
+    #[cfg(test)]
+    if TEST_SINK.with(|t| t.borrow().is_some()) {
+        TEST_JOINED.with(|m| {
+            m.borrow_mut().insert(dataset.to_string(), first);
+        });
+        return Ok(());
+    }
+    JOINED
+        .lock()
+        .map_err(|_| anyhow::anyhow!("the joined-rows lock is poisoned"))?
+        .insert(dataset.to_string(), first);
+    Ok(())
+}
+
+fn record_concepts(dataset: &str, concepts: Option<usize>) -> Result<()> {
+    #[cfg(test)]
+    if TEST_SINK.with(|t| t.borrow().is_some()) {
+        TEST_CONCEPTS.with(|m| match concepts {
+            Some(n) => {
+                m.borrow_mut().insert(dataset.to_string(), n);
+            }
+            None => {
+                m.borrow_mut().remove(dataset);
+            }
+        });
+        return Ok(());
+    }
+    let mut map = CONCEPTS
+        .lock()
+        .map_err(|_| anyhow::anyhow!("the concept-rows lock is poisoned"))?;
+    match concepts {
+        Some(n) => {
+            map.insert(dataset.to_string(), n);
+        }
+        None => {
+            map.remove(dataset);
+        }
+    }
+    Ok(())
 }
 
 /// One genome's program calls: each name `column` gives on a row that
@@ -616,11 +711,11 @@ pub fn apply(
         return Ok(ds);
     };
     let (ds, result) = if settings.arm.is_program() {
-        arm_dataset(settings, ds, dataset, tag, genome_ids, min_support)?
+        arm_dataset(&settings, ds, dataset, tag, genome_ids, min_support)?
     } else {
         let added = ADDED.get().context("the C3 input matrix is not loaded")?;
         matrix_dataset(
-            settings,
+            &settings,
             added,
             ds,
             dataset,
@@ -635,10 +730,15 @@ pub fn apply(
             .program_rows
             .or(result.added_rows)
             .context("a joined arm with no first block")?;
-        JOINED
-            .lock()
-            .map_err(|_| anyhow::anyhow!("the joined-rows lock is poisoned"))?
-            .insert(dataset.to_string(), first);
+        record_joined(dataset, first)?;
+    }
+    if settings.arm.is_program() {
+        let concepts = result
+            .program_rows
+            .context("a program arm with no program block")?;
+        record_concepts(dataset, Some(concepts))?;
+    } else {
+        record_concepts(dataset, None)?;
     }
     let path = settings.out.join(format!("{dataset}.{tag}.inputs.json"));
     let bytes = serde_json::to_vec_pretty(&result)?;
@@ -1447,5 +1547,50 @@ mod tests {
             assert_eq!(result.tables_read, Some(40));
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn apply_records_concept_rows_for_program_arms() {
+        let (calls, ds) = cohort(40, 10, 20, 19);
+        let dir = tempfile::tempdir().unwrap();
+        let tables_dir = dir.path().join("tables");
+        std::fs::create_dir_all(&tables_dir).unwrap();
+        let ids: Vec<String> = (0..40).map(|i| format!("syn{i}")).collect();
+        for (id, c) in ids.iter().zip(&calls) {
+            let rows: Vec<String> = c.iter().map(|s| row(s, "AMR", "B", "C")).collect();
+            std::fs::write(tables_dir.join(format!("{id}.tsv")), table(&rows)).unwrap();
+        }
+        let expected_p = program_block(&calls, 3).x.rows;
+        assert!(expected_p > 0);
+        for arm in [Arm::Program, Arm::K31Program] {
+            let out_dir = dir.path().join(arm.name());
+            let cfg = Settings {
+                arm,
+                tables: Some(tables_dir.clone()),
+                matrix: None,
+                column: Column::Symbol,
+                rows: Rows::Amr,
+                out: out_dir,
+            };
+            let copy = Dataset {
+                x: ds.x.clone(),
+                y: ds.y.clone(),
+                columns: ds.columns.clone(),
+                feature_offsets: ds.feature_offsets.clone(),
+                feature_patterns: Vec::new(),
+            };
+            with_settings(cfg, || {
+                let got = apply(copy, "syn__drug", "plan", &ids, &ids, 3).unwrap();
+                assert_eq!(concept_rows("syn__drug"), Some(expected_p));
+                if arm == Arm::K31Program {
+                    assert_eq!(joined_rows("syn__drug"), Some(expected_p));
+                    assert!(got.x.rows >= expected_p);
+                } else {
+                    assert_eq!(joined_rows("syn__drug"), None);
+                    assert_eq!(got.x.rows, expected_p);
+                }
+            });
+            assert_eq!(concept_rows("syn__drug"), None);
+        }
     }
 }

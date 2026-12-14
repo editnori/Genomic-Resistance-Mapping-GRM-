@@ -5,6 +5,7 @@
 //! may look at samples outside its training mask; that includes feature
 //! screening, which is why `screen` takes the mask.
 
+pub mod bundle_report;
 pub mod burden_neighborhood;
 pub mod delta_mic_sister;
 pub mod eval;

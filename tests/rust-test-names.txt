@@ -2,6 +2,7 @@
 doc src/ablate/blocks.rs - ablate::blocks::admit
 doc src/ablate/plan.rs - ablate::plan::GroupIds
 doc src/ablate/plan.rs - ablate::plan::GroupIds
+doc src/learn/bundle_report.rs - learn::bundle_report
 src/lib.rs ablate::arm::tests::a_c_and_k_fold_matrix_collapses_cross_block_twins_on_training_samples_only
 src/lib.rs ablate::arm::tests::a_cohort_arm_s_balance_seed_is_keyed_by_repeat
 src/lib.rs ablate::arm::tests::a_cohort_plan_keeps_its_held_out_genomes_in_run_arm
@@ -104,7 +105,10 @@ src/lib.rs analysis::tests::bcid2_and_ctx_m_rows_differ_on_a_kpc_carrier_without
 src/lib.rs analysis::tests::cached_ksets_give_probe_calls_in_genome_order
 src/lib.rs analysis::tests::cohorts_admit_a_class_of_exactly_min_class
 src/lib.rs analysis::tests::cohorts_gate_on_the_dataset_min_class_and_count_mic_labels_left_out
+src/lib.rs analysis::tests::evaluate_fold_file_with_studies_uses_external_study_file_and_rejects_zero_overlap
+src/lib.rs analysis::tests::evaluate_fold_file_with_studies_wires_k31_program_concepts_and_bioproject_studies
 src/lib.rs analysis::tests::every_available_split_needs_one_clean_lasso_record_per_fold
+src/lib.rs analysis::tests::exp_burden_preserves_rev14_report_and_writes_zero_id_outputs
 src/lib.rs analysis::tests::fingerprint_changes_with_every_input_the_evaluation_reads
 src/lib.rs analysis::tests::fingerprint_ignores_rows_and_fields_the_evaluation_does_not_read
 src/lib.rs analysis::tests::fingerprint_tracks_every_evaluation_config_field
@@ -143,6 +147,7 @@ src/lib.rs analysis::tests::the_c4_floor_arm_fixes_the_drawn_projections_floor_o
 src/lib.rs analysis::tests::the_committed_mic_writer_files_hold_every_key_path_the_writer_writes
 src/lib.rs analysis::tests::the_default_fingerprint_is_the_one_main_computes
 src/lib.rs analysis::tests::the_default_input_key_is_the_one_main_computes
+src/lib.rs analysis::tests::the_delta_mic_experiment_writes_one_result_per_dataset_and_preserves_rev14
 src/lib.rs analysis::tests::the_disk_sparse_learn_writes_reports_only_through_real_directories
 src/lib.rs analysis::tests::the_lasso_scan_fits_the_report_inputs_as_the_evaluator_does
 src/lib.rs analysis::tests::the_log_names_the_best_learner_scored_on_every_isolate
@@ -384,6 +389,7 @@ src/lib.rs input_arms::tests::a_matrix_arm_holds_each_block_once_the_added_first
 src/lib.rs input_arms::tests::a_table_gives_the_named_column_of_the_admitted_rows
 src/lib.rs input_arms::tests::a_unitig_arm_sums_its_cohorts_pairs_and_refuses_a_build_of_other_genomes
 src/lib.rs input_arms::tests::an_arm_matrix_does_not_change_with_the_labels
+src/lib.rs input_arms::tests::apply_records_concept_rows_for_program_arms
 src/lib.rs input_arms::tests::no_outer_test_genome_changes_a_fits_candidates
 src/lib.rs input_arms::tests::no_outer_test_genome_changes_a_matrix_arms_candidates
 src/lib.rs input_arms::tests::the_arm_dataset_keeps_labels_and_columns_and_counts_its_rows
@@ -539,6 +545,25 @@ src/lib.rs kset::tests::read_bucket_rejects_corrupt_payload
 src/lib.rs kset::tests::the_size_bound_holds_for_the_widest_gaps_at_every_k
 src/lib.rs kset::tests::write_checked_preflights_exact_bytes_before_creating_a_file
 src/lib.rs kset::tests::writes_refuse_links_at_the_kset_and_its_temporary
+src/lib.rs learn::bundle_report::tests::an_empty_pair_is_undefined_and_a_single_empty_display_scores_zero
+src/lib.rs learn::bundle_report::tests::exact_and_mixed_displays_reproduce_the_four_r2_scopes
+src/lib.rs learn::bundle_report::tests::invalid_dictionary_inputs_and_indices_are_rejected
+src/lib.rs learn::bundle_report::tests::masked_keys_agree_with_same_partition_and_ignore_held_out_bits
+src/lib.rs learn::bundle_report::tests::near_groups_are_complete_link_and_fixed_before_seeing_displays
+src/lib.rs learn::bundle_report::tests::near_scores_retain_exact_counts_and_bands_include_their_boundaries
+src/lib.rs learn::bundle_report::tests::optional_companions_read_all_five_displays_and_leave_model_json_untouched
+src/lib.rs learn::bundle_report::tests::sensitivity_companion_requires_the_same_display_roster
+src/lib.rs learn::bundle_report::tests::standalone_spec_is_row_permutation_invariant
+src/lib.rs learn::bundle_report::tests::standalone_spec_rejects_planted_faults
+src/lib.rs learn::bundle_report::tests::standalone_spec_supports_dense_sparse_and_base64_matrices_identically
+src/lib.rs learn::bundle_report::tests::ten_aliases_are_one_canonical_bundle_under_random_feature_permutations
+src/lib.rs learn::bundle_report::tests::the_primary_screen_requires_strictly_more_than_085_in_every_scope
+src/lib.rs learn::bundle_report::tests::tie_check_split_matches_exact_evaluate_and_populates_split_ties
+src/lib.rs learn::bundle_report::tests::tied_split_counts_are_pooled_by_rule_and_missing_counts_stay_missing
+src/lib.rs learn::bundle_report::tests::trace_round_trip_preserves_models_and_reports_actual_split_counts
+src/lib.rs learn::bundle_report::tests::unmatched_rosters_invalid_scores_and_impossible_tallies_are_rejected
+src/lib.rs learn::bundle_report::tests::winner_flip_and_positive_effect_at_least_gap_are_independent
+src/lib.rs learn::bundle_report::tests::zero_effect_at_zero_margin_does_not_count_and_winner_order_is_frozen
 src/lib.rs learn::burden_neighborhood::tests::collapse_and_dosage_give_the_hand_computed_values
 src/lib.rs learn::burden_neighborhood::tests::family_specific_silencing_is_recovered_without_subgroup_distortion
 src/lib.rs learn::burden_neighborhood::tests::global_silencing_is_recovered_and_no_dishonest_resistant_call_is_made
@@ -637,6 +662,15 @@ src/lib.rs learn::eval::tests::saved_scores_are_held_out_fits_that_reproduce_eve
 src/lib.rs learn::eval::tests::scm_cart_boosting_and_lasso_tune_on_the_splits_tuning_groups
 src/lib.rs learn::eval::tests::seed_sums_wrap_at_the_largest_seed
 src/lib.rs learn::eval::tests::serialized_scores_preserve_threshold_calls_and_ranks
+src/lib.rs learn::eval::tests::staged_resid_arm::a_real_rare_cause_passes_the_exact_tail
+src/lib.rs learn::eval::tests::staged_resid_arm::a_single_study_mirage_is_quarantined_when_studies_are_plumbed
+src/lib.rs learn::eval::tests::staged_resid_arm::a_true_multi_study_within_lineage_variant_passes_all_gates
+src/lib.rs learn::eval::tests::staged_resid_arm::an_xor_of_two_columns_is_reported_as_one_pair
+src/lib.rs learn::eval::tests::staged_resid_arm::concepts_that_explain_resistance_leave_stage_two_empty
+src/lib.rs learn::eval::tests::staged_resid_arm::lineage_markers_are_quarantined_and_change_no_call
+src/lib.rs learn::eval::tests::staged_resid_arm::near_ties_at_090_to_096_make_no_single_locus_claim_in_50_folds
+src/lib.rs learn::eval::tests::staged_resid_arm::null_rare_columns_pass_in_at_most_5_of_100_seeds
+src/lib.rs learn::eval::tests::staged_resid_arm::ten_identical_columns_are_one_bundle_and_no_single_locus
 src/lib.rs learn::eval::tests::the_c4_arms_leave_unflagged_fits_alone_and_screen_every_fit_by_their_rule
 src/lib.rs learn::eval::tests::the_features_and_labels_of_unused_samples_and_the_labels_of_tested_ones_cannot_change_a_folds_scores
 src/lib.rs learn::eval::tests::the_floor_arm_fixes_the_support_floor
@@ -681,6 +715,7 @@ src/lib.rs learn::gbt::tests::the_exact_rule_takes_the_same_groups_where_roundin
 src/lib.rs learn::gbt::tests::the_residual_screen_at_limit_0_reads_no_margin
 src/lib.rs learn::gbt::tests::the_residual_screen_floors_each_working_hessian
 src/lib.rs learn::gbt::tests::the_residual_screen_keeps_a_child_hessian_equal_to_min_child_weight
+src/lib.rs learn::gbt::tests::traced_partition_ties_include_an_unchanged_pick_but_exclude_empty_searches
 src/lib.rs learn::inner_pick::tests::a_supplied_split_writes_its_pick_with_no_default
 src/lib.rs learn::inner_pick::tests::a_tie_goes_where_the_rule_says_and_is_listed
 src/lib.rs learn::inner_pick::tests::an_inner_fit_keeps_its_calls_when_its_test_folds_labels_turn_round
@@ -745,6 +780,7 @@ src/lib.rs learn::micplan::tests::each_fold_draws_its_grouped_holdout_with_seed_
 src/lib.rs learn::micplan::tests::fold_breakpoints_and_medians_read_no_test_genome
 src/lib.rs learn::micplan::tests::grouped_arms_end_to_end_kill_val_candidate_screen_and_sigma_leaks
 src/lib.rs learn::micplan::tests::grouped_arms_split_before_screening_and_keep_released_and_ordered_bit_identical
+src/lib.rs learn::micplan::tests::mic_to_interval_aligns_with_decides_across_censoring_modes
 src/lib.rs learn::micplan::tests::one_dilution_step_gives_its_step_and_no_threshold
 src/lib.rs learn::micplan::tests::ordered_predictions_are_steps_inside_the_training_range
 src/lib.rs learn::micplan::tests::predictions_read_no_test_genome
@@ -827,11 +863,15 @@ src/lib.rs learn::selective::tests::unreadable_sketches_bin_directory_keeps_dist
 src/lib.rs learn::settings::tests::a_failed_partition_is_recorded_per_learner
 src/lib.rs learn::settings::tests::a_sampled_setting_is_fitted_as_given
 src/lib.rs learn::settings::tests::a_settings_file_outside_its_spaces_is_refused
+src/lib.rs learn::settings::tests::a_trial_fits_the_staged_residual_arm_and_writes_its_fold_reports
+src/lib.rs learn::settings::tests::auto_concept_rows_and_studies_plumb_through_run_trials_with
 src/lib.rs learn::settings::tests::each_sampled_value_reaches_its_learners_fit
 src/lib.rs learn::settings::tests::inner_folds_keep_lineages_whole_inside_the_outer_training_genomes
 src/lib.rs learn::settings::tests::no_test_genomes_label_reaches_its_folds_fit
+src/lib.rs learn::settings::tests::staged_resid_concept_rows_parses_auto_and_integers_and_rejects_invalid
 src/lib.rs learn::settings::tests::the_release_setting_is_the_fold_files_fit_and_a_cutoff_moves_only_the_calls
 src/lib.rs learn::settings::tests::the_release_setting_on_one_lineage_fold_reproduces_the_drawn_fold
+src/lib.rs learn::settings::tests::the_staged_residual_arm_needs_lineage_tuning_and_its_own_setting
 src/lib.rs learn::settings::tests::unused_genomes_change_no_trial
 src/lib.rs learn::staged_resid::tests::a_column_with_no_near_tie_keeps_its_single_locus_claim
 src/lib.rs learn::staged_resid::tests::a_refit_with_the_same_seed_is_bit_identical
@@ -877,6 +917,7 @@ src/lib.rs learn::tests::the_censored_screen_floor_admits_exactly_the_floor
 src/lib.rs learn::tests::training_candidates_filter_and_collapse_on_training_samples_only
 src/lib.rs learn::tests::training_candidates_matches_hashset_oracle
 src/lib.rs learn::tie::tests::a_split_and_its_mirror_have_equal_exact_impurity
+src/lib.rs learn::tie::tests::capture_splits_isolates_records_and_cleans_up_on_panic
 src/lib.rs learn::tie::tests::counts_just_under_the_bound_compare_exactly
 src/lib.rs learn::tie::tests::exact_choice_takes_the_lower_feature_of_equal_fractions
 src/lib.rs learn::tie::tests::exact_impurity_orders_splits_as_the_weighted_gini_does
@@ -909,6 +950,7 @@ src/lib.rs learn::tree::tests::pure_xor_has_no_positive_gain_split_so_the_tree_i
 src/lib.rs learn::tree::tests::rounding_puts_the_mirrored_feature_first_unless_the_rule_is_exact
 src/lib.rs learn::tree::tests::the_exact_rule_keeps_a_strictly_better_split
 src/lib.rs learn::tree::tests::the_exact_rule_weighs_every_node_by_the_fits_class_counts
+src/lib.rs learn::tree::tests::traced_split_counts_exclude_searches_that_kept_a_leaf
 src/lib.rs matrix::tests::a_failed_resave_leaves_no_summary
 src/lib.rs matrix::tests::a_kset_that_repeats_a_kmer_is_refused_by_every_path
 src/lib.rs matrix::tests::a_partial_that_fails_after_its_rename_is_removed_again
@@ -1133,6 +1175,7 @@ src/main.rs tests::an_exact_learn_refuses_results_under_another_spelling_before_
 src/main.rs tests::an_exact_learn_writes_to_a_folder_outside_the_data_root
 src/main.rs tests::an_export_that_fails_to_write_names_the_file_and_leaves_no_dataset_json
 src/main.rs tests::another_genome_selection_recounts_and_rebuilds_structure_and_matrix
+src/main.rs tests::burden_cli_runs_spec_and_writes_report_json
 src/main.rs tests::changed_ksets_rebuild_structure_and_matrix
 src/main.rs tests::collection_dates_leave_every_curated_file_as_it_was
 src/main.rs tests::collection_dates_leave_every_report_file_as_it_was
@@ -1150,6 +1193,7 @@ src/main.rs tests::curate_draws_round_robin_across_mlst_groups_and_records_the_p
 src/main.rs tests::curate_records_the_legacy_rule_and_its_cap_without_changing_its_choice
 src/main.rs tests::data_written_before_kset_digests_is_recounted_and_rebuilt
 src/main.rs tests::dedup_cli_index_and_screen_round_trip
+src/main.rs tests::delta_mic_subcommand_parses_required_and_optional_flags
 src/main.rs tests::direct_learn_refuses_added_removed_and_reordered_genome_selections
 src/main.rs tests::disk_sparse_matrix_command_counts_a_fresh_cohort_without_learning
 src/main.rs tests::disk_sparse_matrix_passes_the_catalog_gate_before_counting_or_deleting
@@ -1161,9 +1205,13 @@ src/main.rs tests::export_stops_at_a_dataset_directory_that_exists_unless_forced
 src/main.rs tests::export_stops_on_an_only_name_that_matches_no_dataset
 src/main.rs tests::export_without_a_seed_writes_the_bytes_it_wrote_before_the_flag
 src/main.rs tests::label_rule_names_on_the_command_line_are_the_names_qc_json_records
+src/main.rs tests::learn_bundle_report_cli_flags_and_conflicts
+src/main.rs tests::learn_bundle_report_with_tie_check_on_twin_tied_features_and_fold_file
+src/main.rs tests::learn_default_unchanged_and_exp_bundle_report_preserves_rev14
 src/main.rs tests::learn_ends_with_the_release_line_and_a_draw_with_a_line_of_its_own
 src/main.rs tests::learn_evaluates_with_the_budget_and_seeds_its_flags_give
 src/main.rs tests::learn_parses_amr_mic_arms_and_program_flags_and_rejects_missing_tables
+src/main.rs tests::learn_parses_exp_delta_mic_flags_and_enforces_conflicts
 src/main.rs tests::learn_parses_grouped_censored_and_aft_mic_arms_and_study_groups
 src/main.rs tests::learn_parses_tobit_arms_and_site_quality_flags_and_validates_upfront
 src/main.rs tests::learn_refuses_a_fold_file_beside_either_seed_flag
@@ -1174,6 +1222,7 @@ src/main.rs tests::learn_refuses_the_settings_flags_beside_the_c4_arms
 src/main.rs tests::learn_takes_a_c3_matrix_arm_with_its_build_only
 src/main.rs tests::learn_takes_a_fold_file_only_with_its_output_directory_and_one_species
 src/main.rs tests::learn_takes_a_seed_and_a_learner_seed_and_the_pipeline_takes_neither
+src/main.rs tests::learn_takes_the_burden_flags_only_when_asked
 src/main.rs tests::learn_takes_the_c3_input_arm_only_when_asked
 src/main.rs tests::learn_takes_the_c4_screen_and_floor_arms_only_when_asked
 src/main.rs tests::learn_takes_the_c9_pick_only_when_asked
@@ -1198,10 +1247,15 @@ src/main.rs tests::save_models_needs_force_and_is_refused_beside_the_reportless_
 src/main.rs tests::selection_flags_are_refused_where_they_do_not_apply
 src/main.rs tests::species_check_and_curate_reach_a_fixed_point
 src/main.rs tests::stages_built_by_hand_at_another_k_or_min_support_are_rebuilt
+src/main.rs tests::standalone_bundle_report_cli_permutation_invariance_tie_check_and_planted_faults
 src/main.rs tests::the_pipeline_command_counts_at_the_k_it_is_given
 src/main.rs tests::the_pipeline_counts_and_builds_at_the_k_it_is_given
 src/main.rs tests::tobit_cli_subcommand_parses_and_writes_report
 tests/ablation_composition.rs a_toy_k_arm_composes_the_plan_blocks_encoder_and_boosting
+tests/delta_mic_integration.rs planted_fault_four_plus_origins_plus_2_dilutions_detected_via_cli_newick_and_upgma
+tests/delta_mic_integration.rs planted_fault_lab_drift_controlled_and_flagged_when_lab_id_supplied
+tests/delta_mic_integration.rs planted_fault_mislabeled_tip_is_dropped_cleanly
+tests/delta_mic_integration.rs planted_fault_single_giant_clonal_expansion_does_not_inflate_significance
 tests/foldmask_extended.rs extended_foldmask_smoke
 tests/foldmask_extended.rs extended_foldmask_vectors [ignored]
 tests/kcount_archive.rs archive_bucket_count_guard_catches_count_two_with_lying_header_max_one
@@ -1413,3 +1467,6 @@ tests/selective.rs matched_layer_cap_ordering_differs_between_mash_and_joint_pol
 tests/selective.rs missing_sketches_fallback_and_zero_id_hygiene
 tests/selective.rs study_split_cap_shift_and_matched_layer_cap_behavior
 tests/selective.rs study_split_layouts_record_inner_folds_run_and_grouping_end_to_end
+tests/staged_resid_wiring.rs cli_exp_settings_with_k31_program_and_bioprojects_end_to_end
+tests/staged_resid_wiring.rs cli_exp_settings_with_program_only_and_plain_k31_auto_concept_rows
+tests/staged_resid_wiring.rs cli_exp_study_file_quarantines_mirage_and_single_study_fallback_control

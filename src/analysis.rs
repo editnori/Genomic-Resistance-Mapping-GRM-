@@ -681,6 +681,7 @@ fn analyze_dataset_as(
         ds,
         groups,
         duplicates,
+        concept_rows: _,
     }) = eval_inputs(input, spec)?
     else {
         return Ok(None);
@@ -711,6 +712,28 @@ fn analyze_dataset_as(
             probe_cache.insert(assay.id, set);
         }
     }
+
+    // Opt-in masked feature-bundle report (`grm learn --exp-bundle-report`):
+    // fix the dictionary from the dataset matrix, stable k-mer names, and
+    // cohort mask BEFORE fitting or inspecting any model display.
+    let bundle_cfg = (!experiment_arm_active())
+        .then(crate::learn::bundle_report::learn_config)
+        .flatten();
+    let bundle_inputs = bundle_cfg
+        .as_ref()
+        .map(|bcfg| {
+            crate::learn::bundle_report::PreparedDictionaryInputs::from_dataset(
+                &input.matrix,
+                &ds,
+                Bits::ones(n),
+                bcfg.band,
+            )
+        })
+        .transpose()?;
+    let bundle_dict = bundle_inputs
+        .as_ref()
+        .map(|inputs| inputs.dictionary(&ds.x))
+        .transpose()?;
 
     let mut out = eval::evaluate(
         &spec.id,
@@ -745,6 +768,29 @@ fn analyze_dataset_as(
     // too, and no report.
     if experiment_arm_active() {
         return Ok(None);
+    }
+    if let (Some(bcfg), Some(inputs), Some(dict)) = (
+        bundle_cfg.as_ref(),
+        bundle_inputs.as_ref(),
+        bundle_dict.as_ref(),
+    ) {
+        crate::learn::bundle_report::write_drawn_reports(
+            bcfg,
+            dict,
+            inputs.tied_universe_policy,
+            &spec.id,
+            &spec.species_slug,
+            &spec.antibiotic,
+            &ds.x,
+            &ds.y,
+            &groups,
+            &duplicates,
+            min_support,
+            cfg,
+            &out.splits,
+            &out.fold_models,
+            &out.finals,
+        )?;
     }
 
     // Catalog baseline: the same calls in every split, since nothing trains.
@@ -957,29 +1003,47 @@ fn analyze_dataset_as(
         fold_models: fold_models(out.fold_models, &ds.x),
         seconds: started.elapsed().as_secs_f64(),
     };
-    // Nested selective calling experiment, off by default (`learn::selective`):
-    // writes zero-ID `grm-selective-v1` files recording run settings and the
-    // companion report's seconds-stripped SHA-256, and changes no fit or report.
-    if crate::learn::selective::enabled() {
+    // Nested selective calling (`learn::selective`) and burden/neighborhood
+    // (`learn::burden_neighborhood`) experiments, both off by default: write
+    // zero-ID companion files recording run settings and the companion report's
+    // seconds-stripped SHA-256, and change no fit, report, or EVALUATION_REVISION.
+    if crate::learn::selective::enabled() || crate::learn::burden_neighborhood::exp_enabled() {
         let report_bytes = serde_json::to_vec(&report)?;
         let report_val: serde_json::Value = serde_json::from_slice(&report_bytes)?;
         let report_sha = crate::learn::selective::strip_seconds_sha256(&report_val);
         let genomes: Vec<String> = rows.iter().map(|p| p.genome_id.clone()).collect();
-        crate::learn::selective::record_drawn(
-            layout,
-            &spec.id,
-            &spec.species_slug,
-            &spec.antibiotic,
-            &genomes,
-            &ds.x,
-            &ds.y,
-            &groups,
-            &report.kset_duplicates,
-            min_support,
-            cfg,
-            &report.splits,
-            Some(report_sha),
-        )?;
+        if crate::learn::selective::enabled() {
+            crate::learn::selective::record_drawn(
+                layout,
+                &spec.id,
+                &spec.species_slug,
+                &spec.antibiotic,
+                &genomes,
+                &ds.x,
+                &ds.y,
+                &groups,
+                &report.kset_duplicates,
+                min_support,
+                cfg,
+                &report.splits,
+                Some(report_sha.clone()),
+            )?;
+        }
+        if crate::learn::burden_neighborhood::exp_enabled() {
+            crate::learn::burden_neighborhood::record_drawn(
+                &spec.id,
+                &spec.species_slug,
+                &spec.antibiotic,
+                &genomes,
+                &ds.x,
+                &ds.y,
+                &groups,
+                min_support,
+                cfg,
+                &report.splits,
+                Some(report_sha),
+            )?;
+        }
     }
     Ok(Some(report))
 }
@@ -1048,6 +1112,9 @@ struct EvalInputs<'a> {
     groups: Vec<u32>,
     /// The cohort's k-mer-identical duplicate groups (`kset_duplicates`).
     duplicates: Vec<Vec<usize>>,
+    /// Leading program/concept rows in `ds.x` when a program input arm
+    /// (`program` or `k31-program`) built `ds`, or 0 otherwise.
+    concept_rows: usize,
 }
 
 /// The dataset's cohort, its projection at the dataset's support floor, and
@@ -1087,18 +1154,20 @@ fn project_cohort<'a>(
         input.matrix.summary.min_support
     );
     let ds = Dataset::project(&input.matrix, c.columns.clone(), &resistant, min_support);
-    let ds = if crate::input_arms::active().is_some() {
+    let (ds, concept_rows) = if crate::input_arms::active().is_some() {
         let ids: Vec<String> = c.rows.iter().map(|p| p.genome_id.clone()).collect();
-        crate::input_arms::apply(
+        let ds = crate::input_arms::apply(
             ds,
             dataset,
             tag,
             &ids,
             &input.matrix.summary.genomes,
             min_support,
-        )?
+        )?;
+        let concepts = crate::input_arms::concept_rows(dataset).unwrap_or(0);
+        (ds, concepts)
     } else {
-        ds
+        (ds, 0)
     };
     let groups = c
         .columns
@@ -1113,6 +1182,7 @@ fn project_cohort<'a>(
         ds,
         groups,
         duplicates,
+        concept_rows,
     })
 }
 
@@ -1230,9 +1300,28 @@ pub fn evaluate_fold_file(
     force: bool,
     cfg: &EvalConfig,
 ) -> Result<std::path::PathBuf> {
+    evaluate_fold_file_with_studies(layout, slug, fold_file, out, force, cfg, None)
+}
+
+/// `evaluate_fold_file` with an optional genome-to-study/BioProject mapping
+/// file (`--exp-study-file`) for `--exp-settings` trials that run
+/// `staged_resid`. When `study_file` is `None`, `staged_resid` automatically
+/// reads `bioproject_accession` from `bvbrc/genomes.jsonl` if present, and
+/// falls back to a single study otherwise.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_fold_file_with_studies(
+    layout: &Layout,
+    slug: &str,
+    fold_file: &std::path::Path,
+    out: &std::path::Path,
+    force: bool,
+    cfg: &EvalConfig,
+    study_file: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf> {
     let started = Instant::now();
     // The file's own faults are reported before the species' inputs load.
     let loaded = crate::learn::foldfile::load(fold_file)?;
+    let external_groups = study_file.map(load_study_groups).transpose()?;
     let (input, catalog) = load_inputs(layout, slug)?;
     let file = &loaded.file;
     let spec = input
@@ -1302,17 +1391,32 @@ pub fn evaluate_fold_file(
     // its settings file on this partition, one result per trial, and no
     // fold file result.
     if let Some(settings) = crate::learn::settings::trials() {
-        let trials = crate::learn::settings::run_trials(
+        let studies = if let Some(ref map) = external_groups {
+            anyhow::ensure!(
+                sample_ids.iter().any(|id| map.contains_key(id)),
+                "study groups file {} matches 0 of {} cohort genomes for {}",
+                study_file.unwrap().display(),
+                sample_ids.len(),
+                spec.id
+            );
+            Some(study_base_groups(&sample_ids, map))
+        } else {
+            let bioprojects = cohort_bioprojects(&sample_ids, &input.genomes);
+            (!bioprojects.is_empty()).then(|| study_base_groups(&sample_ids, &bioprojects))
+        };
+        let trials = crate::learn::settings::run_trials_with(
             &spec.id,
             &file.scheme,
             &e.ds.x,
             &e.ds.y,
             &e.groups,
+            studies.as_deref(),
+            Some(e.concept_rows),
             &e.duplicates,
             &roles,
             file.folds(),
             cfg,
-            settings,
+            &settings,
             &loaded.sha256,
         )
         .with_context(|| format!("fold file {}", fold_file.display()))?;
@@ -1324,6 +1428,30 @@ pub fn evaluate_fold_file(
         }
         return Ok(written);
     }
+    // Opt-in masked feature-bundle report (`grm learn --exp-bundle-report`):
+    // fix the dictionary over active (non-unused) fold-file samples BEFORE
+    // fitting or inspecting any model display.
+    let bundle_cfg = crate::learn::bundle_report::learn_config();
+    let bundle_inputs = bundle_cfg
+        .as_ref()
+        .map(|bcfg| {
+            let active = Bits::from_indices(
+                e.ds.n_samples(),
+                (0..e.ds.n_samples()).filter(|&i| roles[i] != eval::Role::Unused),
+            );
+            crate::learn::bundle_report::PreparedDictionaryInputs::from_dataset(
+                &input.matrix,
+                &e.ds,
+                active,
+                bcfg.band,
+            )
+        })
+        .transpose()?;
+    let bundle_dict = bundle_inputs
+        .as_ref()
+        .map(|inputs| inputs.dictionary(&e.ds.x))
+        .transpose()?;
+
     let assigned = eval::evaluate_assigned(
         &spec.id,
         &file.scheme,
@@ -1336,6 +1464,28 @@ pub fn evaluate_fold_file(
         cfg,
     )
     .with_context(|| format!("fold file {}", fold_file.display()))?;
+    if let (Some(bcfg), Some(inputs), Some(dict)) = (
+        bundle_cfg.as_ref(),
+        bundle_inputs.as_ref(),
+        bundle_dict.as_ref(),
+    ) {
+        crate::learn::bundle_report::write_assigned_report(
+            bcfg,
+            dict,
+            inputs.tied_universe_policy,
+            &spec.id,
+            slug,
+            &spec.antibiotic,
+            &loaded.sha256,
+            &e.ds.x,
+            &e.ds.y,
+            &e.groups,
+            &e.duplicates,
+            &roles,
+            cfg,
+            &assigned,
+        )?;
+    }
     if let Some(dir) = crate::learn::settings::folds_dir() {
         crate::learn::settings::write_assigned_folds(
             dir,
@@ -1383,30 +1533,52 @@ pub fn evaluate_fold_file(
         seconds: started.elapsed().as_secs_f64(),
     };
     let result_bytes = serde_json::to_vec(&result)?;
-    if crate::learn::selective::enabled() {
+    if crate::learn::selective::enabled() || crate::learn::burden_neighborhood::exp_enabled() {
         let result_val: serde_json::Value = serde_json::from_slice(&result_bytes)?;
         let companion_sha = crate::learn::selective::strip_seconds_sha256(&result_val);
-        crate::learn::selective::record_assigned(
-            layout,
-            &spec.id,
-            slug,
-            &spec.antibiotic,
-            &file.scheme,
-            &loaded.sha256,
-            &sample_ids,
-            &e.ds.x,
-            &e.ds.y,
-            &e.groups,
-            &e.duplicates,
-            &roles,
-            file.folds(),
-            &assigned.tested,
-            &result.split.test_fold,
-            &result.split.learners,
-            result.min_support,
-            cfg,
-            Some(companion_sha),
-        )?;
+        if crate::learn::selective::enabled() {
+            crate::learn::selective::record_assigned(
+                layout,
+                &spec.id,
+                slug,
+                &spec.antibiotic,
+                &file.scheme,
+                &loaded.sha256,
+                &sample_ids,
+                &e.ds.x,
+                &e.ds.y,
+                &e.groups,
+                &e.duplicates,
+                &roles,
+                file.folds(),
+                &assigned.tested,
+                &result.split.test_fold,
+                &result.split.learners,
+                result.min_support,
+                cfg,
+                Some(companion_sha.clone()),
+            )?;
+        }
+        if crate::learn::burden_neighborhood::exp_enabled() {
+            crate::learn::burden_neighborhood::record_assigned(
+                &spec.id,
+                slug,
+                &spec.antibiotic,
+                &file.scheme,
+                &loaded.sha256,
+                &sample_ids,
+                &e.ds.x,
+                &e.ds.y,
+                &e.groups,
+                &roles,
+                file.folds(),
+                &assigned.tested,
+                &result.split.test_fold,
+                result.min_support,
+                cfg,
+                Some(companion_sha),
+            )?;
+        }
     }
     std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
     write_atomic(&path, &result_bytes)?;
@@ -1804,6 +1976,25 @@ fn load_study_groups(path: &std::path::Path) -> Result<HashMap<String, String>> 
         path.display()
     );
     Ok(map)
+}
+
+/// Extracts non-empty `bioproject_accession` labels for `sample_ids` from
+/// `genomes.jsonl` metadata.
+fn cohort_bioprojects(
+    sample_ids: &[String],
+    genomes: &HashMap<String, GenomeRecord>,
+) -> HashMap<String, String> {
+    sample_ids
+        .iter()
+        .filter_map(|id| {
+            genomes
+                .get(id)
+                .and_then(|g| g.bioproject_accession.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|bp| (id.clone(), bp.to_string()))
+        })
+        .collect()
 }
 
 /// Maps cohort `sample_ids` to deterministic base group ids from a study /
@@ -2535,18 +2726,7 @@ pub fn mic_plan_fold_file_with_tobit_options(
             quality_codes: quality_codes_owned.as_deref(),
         },
     );
-    let genome_bioprojects: HashMap<String, String> = sample_ids
-        .iter()
-        .filter_map(|id| {
-            input
-                .genomes
-                .get(id)
-                .and_then(|g| g.bioproject_accession.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|bp| (id.clone(), bp.to_string()))
-        })
-        .collect();
+    let genome_bioprojects = cohort_bioprojects(&sample_ids, &input.genomes);
     let (primary_groups, primary_unit, primary_note) = if let Some(ref map) = external_groups {
         anyhow::ensure!(
             sample_ids.iter().any(|id| map.contains_key(id)),
@@ -2613,6 +2793,282 @@ pub fn mic_plan_fold_file_with_tobit_options(
     std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
     write_atomic(&path, &serde_json::to_vec(&result)?)?;
     Ok(path)
+}
+
+/// Where `grm learn --exp-delta-mic` writes the sister-clade ΔMIC result for
+/// one dataset: `<out>/<dataset>.delta_mic.json`.
+pub fn delta_mic_path(out: &std::path::Path, dataset: &str) -> std::path::PathBuf {
+    out.join(format!("{dataset}.delta_mic.json"))
+}
+
+/// What `grm learn --exp-delta-mic` writes for one dataset
+/// (`learn::delta_mic_sister`). It is not a dataset report: no report is read
+/// or written, `grm report` does not read it, and `EVALUATION_REVISION` stays
+/// 14. Holds no genome IDs.
+#[derive(Clone, Debug, Serialize)]
+pub struct DeltaMicDatasetResult {
+    /// `delta_mic_sister::CONTRACT` (`"grm-delta-mic-sister-v1"`).
+    pub contract: &'static str,
+    pub evaluation_revision: u32,
+    pub input_fingerprint: String,
+    pub id: String,
+    pub species_slug: String,
+    pub antibiotic: String,
+    pub samples_cohort: usize,
+    pub samples_with_mic: usize,
+    pub n_tips: usize,
+    pub n_features: usize,
+    /// `"newick"` when `--exp-tree` is supplied, else `"upgma-jaccard"`.
+    pub tree_source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_polytomies: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lab_id_map: Option<BTreeMap<u32, String>>,
+    pub config: crate::learn::delta_mic_sister::DeltaMicConfig,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<crate::learn::delta_mic_sister::DeltaMicReport>,
+    pub seconds: f64,
+}
+
+/// `grm learn --exp-delta-mic`: runs the sister-clade interval-censored ΔMIC
+/// test (`learn::delta_mic_sister`) for each dataset of `slug` (or `only`),
+/// filtering each cohort strictly to genomes with curated MICs, aligning to
+/// `tree_path` (Newick) when provided or building a rooted binary UPGMA tree
+/// from the active MIC cohort's projected genotype matrix, and writing
+/// `<out>/<dataset>.delta_mic.json`. Does not alter any report or existing
+/// `micplan` output; refuses to overwrite existing files unless `force`.
+#[allow(clippy::too_many_arguments)]
+pub fn delta_mic_species(
+    layout: &Layout,
+    slug: &str,
+    only: &[String],
+    force: bool,
+    cfg: &EvalConfig,
+    out: &std::path::Path,
+    tree_path: Option<&std::path::Path>,
+    lab_file: Option<&std::path::Path>,
+) -> Result<Vec<std::path::PathBuf>> {
+    use crate::learn::delta_mic_sister::{self, DeltaMicConfig, MicInterval, MicObservation};
+    use crate::learn::phylogeny::{self, DistanceMetric};
+
+    // Validate external inputs before loading species matrices or creating output.
+    let parsed_tree = tree_path.map(phylogeny::load_newick).transpose()?;
+    let lab_records = lab_file.map(delta_mic_sister::load_lab_file).transpose()?;
+
+    let (input, catalog) = load_inputs(layout, slug)?;
+    let digest = matrix_digest(&input.matrix);
+    let specs: Vec<&DatasetSpec> = input
+        .datasets
+        .iter()
+        .filter(|d| only.is_empty() || only.iter().any(|o| *o == d.antibiotic || *o == d.id))
+        .collect();
+    let paths: Vec<_> = specs.iter().map(|s| delta_mic_path(out, &s.id)).collect();
+    for path in &paths {
+        anyhow::ensure!(
+            force || !path.exists(),
+            "{} exists; pass --force to replace it",
+            path.display()
+        );
+    }
+    std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
+
+    let mut written = Vec::new();
+    for (spec, path) in specs.into_iter().zip(paths) {
+        let started = Instant::now();
+        let fingerprint = input_fingerprint(&input, spec, catalog.as_ref(), cfg, digest);
+        let Some(e) = eval_inputs(&input, spec)? else {
+            eprintln!(
+                "    {}: too few labeled genomes after download, skipped",
+                spec.id
+            );
+            continue;
+        };
+
+        let samples_cohort = e.cohort.rows.len();
+        let mic_indices: Vec<usize> = e
+            .cohort
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| p.mic.map(|_| i))
+            .collect();
+        let dm_config = DeltaMicConfig::default();
+        let n_features = e.ds.x.rows;
+
+        let result = if mic_indices.len() < 2 {
+            DeltaMicDatasetResult {
+                contract: delta_mic_sister::CONTRACT,
+                evaluation_revision: EVALUATION_REVISION,
+                input_fingerprint: fingerprint,
+                id: spec.id.clone(),
+                species_slug: slug.to_string(),
+                antibiotic: spec.antibiotic.clone(),
+                samples_cohort,
+                samples_with_mic: mic_indices.len(),
+                n_tips: 0,
+                n_features,
+                tree_source: if parsed_tree.is_some() {
+                    "newick".to_string()
+                } else {
+                    DistanceMetric::Jaccard.name().to_string()
+                },
+                resolved_polytomies: parsed_tree.as_ref().map(|t| t.resolved_polytomies),
+                lab_id_map: None,
+                config: dm_config,
+                unavailable: Some(format!(
+                    "fewer than 2 cohort genomes have a curated MIC ({})",
+                    mic_indices.len()
+                )),
+                report: None,
+                seconds: started.elapsed().as_secs_f64(),
+            }
+        } else {
+            let active_mask = Bits::from_indices(e.ds.x.cols, mic_indices.iter().copied());
+            let mut sub_x = BitMatrix::with_cols(mic_indices.len());
+            for f in 0..e.ds.x.rows {
+                let row = e.ds.x.row(f);
+                let b = Bits::from_indices(
+                    mic_indices.len(),
+                    mic_indices
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(j, &col)| crate::bits::get(row, col).then_some(j)),
+                );
+                sub_x.push_row(b.words());
+            }
+
+            let tree_outcome = if let Some(ref parsed) = parsed_tree {
+                let sample_ids: Vec<String> = mic_indices
+                    .iter()
+                    .map(|&i| e.cohort.rows[i].genome_id.clone())
+                    .collect();
+                let aligned = parsed
+                    .align_samples(&sample_ids)
+                    .with_context(|| format!("{}: align MIC cohort to --exp-tree", spec.id))?;
+                Ok((
+                    aligned.tree,
+                    aligned.sample_tips,
+                    "newick".to_string(),
+                    Some(parsed.resolved_polytomies),
+                ))
+            } else {
+                phylogeny::upgma_tree_from_bitmatrix(&e.ds.x, &active_mask, DistanceMetric::Jaccard)
+                    .map(|upgma| {
+                        let tips: Vec<usize> = mic_indices
+                            .iter()
+                            .map(|&col| {
+                                upgma.sample_to_tip[col].expect("active MIC sample must have a tip")
+                            })
+                            .collect();
+                        (upgma.tree, tips, upgma.metric.name().to_string(), None)
+                    })
+            };
+
+            match tree_outcome {
+                Err(why) => DeltaMicDatasetResult {
+                    contract: delta_mic_sister::CONTRACT,
+                    evaluation_revision: EVALUATION_REVISION,
+                    input_fingerprint: fingerprint,
+                    id: spec.id.clone(),
+                    species_slug: slug.to_string(),
+                    antibiotic: spec.antibiotic.clone(),
+                    samples_cohort,
+                    samples_with_mic: mic_indices.len(),
+                    n_tips: 0,
+                    n_features,
+                    tree_source: DistanceMetric::Jaccard.name().to_string(),
+                    resolved_polytomies: None,
+                    lab_id_map: None,
+                    config: dm_config,
+                    unavailable: Some(format!("{why:#}")),
+                    report: None,
+                    seconds: started.elapsed().as_secs_f64(),
+                },
+                Ok((tree, sample_tips, tree_source, resolved_polytomies)) => {
+                    let raw_labs: Vec<Option<String>> = mic_indices
+                        .iter()
+                        .map(|&i| {
+                            lab_records
+                                .as_ref()
+                                .and_then(|m| m.get(&e.cohort.rows[i].genome_id))
+                                .and_then(|r| r.lab_id.clone())
+                        })
+                        .collect();
+                    let (lab_ids, lab_id_map) = delta_mic_sister::resolve_lab_ids(&raw_labs);
+                    let observations: Vec<MicObservation> = mic_indices
+                        .iter()
+                        .enumerate()
+                        .map(|(j, &i)| {
+                            let mic = MicInterval::from_mic(
+                                e.cohort.rows[i].mic.expect("filtered to MIC samples"),
+                            );
+                            let rep2 = lab_records
+                                .as_ref()
+                                .and_then(|m| m.get(&e.cohort.rows[i].genome_id))
+                                .and_then(|r| r.rep2);
+                            MicObservation {
+                                tip: sample_tips[j],
+                                mic,
+                                rep2,
+                                lab_id: lab_ids[j],
+                            }
+                        })
+                        .collect();
+                    let n_tips = tree.n_tips();
+                    match delta_mic_sister::analyze(&tree, &sub_x, &observations, &dm_config) {
+                        Ok(report) => DeltaMicDatasetResult {
+                            contract: delta_mic_sister::CONTRACT,
+                            evaluation_revision: EVALUATION_REVISION,
+                            input_fingerprint: fingerprint,
+                            id: spec.id.clone(),
+                            species_slug: slug.to_string(),
+                            antibiotic: spec.antibiotic.clone(),
+                            samples_cohort,
+                            samples_with_mic: mic_indices.len(),
+                            n_tips,
+                            n_features,
+                            tree_source,
+                            resolved_polytomies,
+                            lab_id_map,
+                            config: dm_config,
+                            unavailable: None,
+                            report: Some(report),
+                            seconds: started.elapsed().as_secs_f64(),
+                        },
+                        Err(why) => DeltaMicDatasetResult {
+                            contract: delta_mic_sister::CONTRACT,
+                            evaluation_revision: EVALUATION_REVISION,
+                            input_fingerprint: fingerprint,
+                            id: spec.id.clone(),
+                            species_slug: slug.to_string(),
+                            antibiotic: spec.antibiotic.clone(),
+                            samples_cohort,
+                            samples_with_mic: mic_indices.len(),
+                            n_tips,
+                            n_features,
+                            tree_source,
+                            resolved_polytomies,
+                            lab_id_map,
+                            config: dm_config,
+                            unavailable: Some(format!("{why:#}")),
+                            report: None,
+                            seconds: started.elapsed().as_secs_f64(),
+                        },
+                    }
+                }
+            }
+        };
+
+        write_atomic(&path, &serde_json::to_vec(&result)?)?;
+        eprintln!(
+            "    {}: delta-mic result ({} MIC samples, {} tips) in {:.1}s",
+            spec.id, result.samples_with_mic, result.n_tips, result.seconds
+        );
+        written.push(path);
+    }
+    Ok(written)
 }
 
 /// `grm learn --exp-cohort` (plan block C1 part B, docs/cohort-draw.md):
@@ -3027,55 +3483,144 @@ fn analyze_species_as(
         if path.exists() && !force {
             let existing: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
             match stale_reason(&existing, &fingerprint) {
-                None if crate::learn::selective::enabled() => {
+                None if crate::learn::selective::enabled()
+                    || crate::learn::burden_neighborhood::exp_enabled()
+                    || crate::learn::bundle_report::enabled() =>
+                {
                     let report_sha = crate::learn::selective::strip_seconds_sha256(&existing);
                     let report_min_support = existing["counts"]["min_support"]
                         .as_u64()
                         .and_then(|v| u32::try_from(v).ok());
                     let c = cohort(spec, &input.phenotypes, &input.matrix.summary.genomes);
-                    let up_to_date = c.meets_min_class
-                        && report_min_support.is_some_and(|ms| {
-                            let genomes: Vec<String> =
-                                c.rows.iter().map(|p| p.genome_id.clone()).collect();
-                            crate::learn::selective::outputs_exist_drawn(
+                    let need_selective = crate::learn::selective::enabled()
+                        && !(c.meets_min_class
+                            && report_min_support.is_some_and(|ms| {
+                                let genomes: Vec<String> =
+                                    c.rows.iter().map(|p| p.genome_id.clone()).collect();
+                                crate::learn::selective::outputs_exist_drawn(
+                                    layout,
+                                    &spec.id,
+                                    &spec.species_slug,
+                                    &genomes,
+                                    cfg,
+                                    ms,
+                                    &report_sha,
+                                )
+                            }));
+                    let need_burden = crate::learn::burden_neighborhood::exp_enabled()
+                        && !(c.meets_min_class
+                            && report_min_support.is_some_and(|ms| {
+                                crate::learn::burden_neighborhood::outputs_exist_drawn(
+                                    &spec.id,
+                                    cfg,
+                                    ms,
+                                    &report_sha,
+                                )
+                            }));
+                    let bundle_cfg = crate::learn::bundle_report::learn_config();
+                    if (need_selective || need_burden || bundle_cfg.is_some())
+                        && let Some(e) = eval_inputs(&input, spec)?
+                    {
+                        let genomes: Vec<String> =
+                            e.cohort.rows.iter().map(|p| p.genome_id.clone()).collect();
+                        let bundle_inputs = bundle_cfg
+                            .as_ref()
+                            .map(|bcfg| {
+                                crate::learn::bundle_report::PreparedDictionaryInputs::from_dataset(
+                                    &input.matrix,
+                                    &e.ds,
+                                    Bits::ones(e.ds.n_samples()),
+                                    bcfg.band,
+                                )
+                            })
+                            .transpose()?;
+                        let bundle_dict = bundle_inputs
+                            .as_ref()
+                            .map(|inputs| inputs.dictionary(&e.ds.x))
+                            .transpose()?;
+                        let evaluated = if need_selective || bundle_cfg.is_some() {
+                            Some(eval::evaluate(
+                                &spec.id,
+                                &e.ds.x,
+                                &e.ds.y,
+                                &e.groups,
+                                &e.duplicates,
+                                e.min_support,
+                                None,
+                                cfg,
+                            )?)
+                        } else {
+                            None
+                        };
+                        if let (Some(bcfg), Some(inputs), Some(dict), Some(out)) = (
+                            bundle_cfg.as_ref(),
+                            bundle_inputs.as_ref(),
+                            bundle_dict.as_ref(),
+                            evaluated.as_ref(),
+                        ) {
+                            crate::learn::bundle_report::write_drawn_reports(
+                                bcfg,
+                                dict,
+                                inputs.tied_universe_policy,
+                                &spec.id,
+                                &spec.species_slug,
+                                &spec.antibiotic,
+                                &e.ds.x,
+                                &e.ds.y,
+                                &e.groups,
+                                &e.duplicates,
+                                e.min_support,
+                                cfg,
+                                &out.splits,
+                                &out.fold_models,
+                                &out.finals,
+                            )?;
+                            eprintln!("    {}: report current, bundle reports written", spec.id);
+                        }
+                        if need_selective {
+                            let out = evaluated.as_ref().expect("evaluated when need_selective");
+                            crate::learn::selective::record_drawn(
                                 layout,
                                 &spec.id,
                                 &spec.species_slug,
+                                &spec.antibiotic,
                                 &genomes,
+                                &e.ds.x,
+                                &e.ds.y,
+                                &e.groups,
+                                &e.duplicates,
+                                e.min_support,
                                 cfg,
-                                ms,
-                                &report_sha,
-                            )
-                        });
-                    if !up_to_date && let Some(e) = eval_inputs(&input, spec)? {
-                        let out = eval::evaluate(
-                            &spec.id,
-                            &e.ds.x,
-                            &e.ds.y,
-                            &e.groups,
-                            &e.duplicates,
-                            e.min_support,
-                            None,
-                            cfg,
-                        )?;
-                        let genomes: Vec<String> =
-                            e.cohort.rows.iter().map(|p| p.genome_id.clone()).collect();
-                        crate::learn::selective::record_drawn(
-                            layout,
-                            &spec.id,
-                            &spec.species_slug,
-                            &spec.antibiotic,
-                            &genomes,
-                            &e.ds.x,
-                            &e.ds.y,
-                            &e.groups,
-                            &e.duplicates,
-                            e.min_support,
-                            cfg,
-                            &out.splits,
-                            Some(report_sha),
-                        )?;
-                        eprintln!("    {}: report current, selective results written", spec.id);
+                                &out.splits,
+                                Some(report_sha.clone()),
+                            )?;
+                            eprintln!("    {}: report current, selective results written", spec.id);
+                        }
+                        if need_burden {
+                            let splits_owned;
+                            let splits_ref: &[SplitResult] = if let Some(out) = evaluated.as_ref() {
+                                &out.splits
+                            } else {
+                                splits_owned = serde_json::from_value::<Vec<SplitResult>>(
+                                    existing["splits"].clone(),
+                                )?;
+                                &splits_owned
+                            };
+                            crate::learn::burden_neighborhood::record_drawn(
+                                &spec.id,
+                                &spec.species_slug,
+                                &spec.antibiotic,
+                                &genomes,
+                                &e.ds.x,
+                                &e.ds.y,
+                                &e.groups,
+                                e.min_support,
+                                cfg,
+                                splits_ref,
+                                Some(report_sha),
+                            )?;
+                            eprintln!("    {}: report current, burden results written", spec.id);
+                        }
                     }
                     continue;
                 }
@@ -3144,6 +3689,16 @@ fn analyze_species_as(
                         } else {
                             "files"
                         }
+                    );
+                }
+                let removed_burden =
+                    crate::learn::burden_neighborhood::remove_dataset_outputs(&spec.id)?;
+                if removed_burden > 0 {
+                    eprintln!(
+                        "    {}: removed {} earlier burden {}",
+                        spec.id,
+                        removed_burden,
+                        if removed_burden == 1 { "file" } else { "files" }
                     );
                 }
             }
@@ -8000,6 +8555,662 @@ mod tests {
         write_mic_writer_files(&dir);
     }
 
+    // --- Integrated tests from neon01 ---
+    /// SYNTHETIC cohort for staged-residual end-to-end wiring tests:
+    /// 480 genomes across 4 studies (120/study) and 16 lineages (each lineage
+    /// spanning all 4 studies). Writes AMRFinderPlus tables with 2 concepts
+    /// (`blaSYN_A` causes baseline resistance; `blaSYN_B` is inert), plus a
+    /// K31 matrix whose row 0 is a true multi-study within-lineage variant,
+    /// row 1 is a single-study mirage confined to study 0, and rows 2..32 are
+    /// noise.
+    fn staged_resid_fixture(
+        dir: &std::path::Path,
+        include_bioprojects: bool,
+    ) -> (Layout, std::path::PathBuf, std::path::PathBuf, Vec<String>) {
+        use rand::{Rng, SeedableRng};
+        use rand_chacha::ChaCha8Rng;
+
+        let n = 480usize;
+        let mut rng = ChaCha8Rng::seed_from_u64(9091);
+        let genomes: Vec<String> = (0..n).map(|i| format!("syn_{i:04}")).collect();
+        let kset_digests: Vec<String> = genomes.iter().map(|g| format!("kset_{g}")).collect();
+        let studies: Vec<usize> = (0..n).map(|i| i / 120).collect();
+        let lineages: Vec<u32> = (0..n).map(|i| (i % 16) as u32).collect();
+
+        let concept_a: Vec<bool> = (0..n).map(|_| rng.random_bool(0.20)).collect();
+        let concept_b: Vec<bool> = (0..n).map(|_| rng.random_bool(0.18)).collect();
+        let true_var: Vec<bool> = (0..n).map(|_| rng.random_bool(0.25)).collect();
+        let mirage: Vec<bool> = (0..n)
+            .map(|i| studies[i] == 0 && rng.random_bool(0.55))
+            .collect();
+        let resistant: Vec<bool> = (0..n)
+            .map(|i| (concept_a[i] || true_var[i] || mirage[i]) ^ rng.random_bool(0.02))
+            .collect();
+
+        let mut patterns = BitMatrix::with_cols(n);
+        let mut support = Vec::new();
+        let push_bools = |patterns: &mut BitMatrix, support: &mut Vec<u32>, v: &[bool]| {
+            let row = Bits::from_indices(n, (0..n).filter(|&i| v[i]));
+            support.push(row.count());
+            patterns.push_row(row.words());
+        };
+        push_bools(&mut patterns, &mut support, &true_var);
+        push_bools(&mut patterns, &mut support, &mirage);
+        for _ in 0..30 {
+            let noise: Vec<bool> = (0..n).map(|_| rng.random_bool(0.25)).collect();
+            push_bools(&mut patterns, &mut support, &noise);
+        }
+        let rows = patterns.rows;
+        let input = SpeciesInputs {
+            matrix: FeatureMatrix {
+                summary: MatrixSummary {
+                    k: 31,
+                    genomes: genomes.clone(),
+                    min_support: 1,
+                    n_patterns: rows,
+                    kmers_distinct: rows as u64,
+                    kmers_kept: rows as u64,
+                    kmers_rare: 0,
+                    kmers_core: 0,
+                    kset_digests: kset_digests.clone(),
+                },
+                patterns,
+                support,
+                kmer_offsets: (0..=rows as u64).collect(),
+                kmers: (0x100..0x100 + rows as u64).collect(),
+            },
+            structure: Structure {
+                genomes: genomes.clone(),
+                k: 31,
+                kset_digests,
+                lineages: crate::cluster::Lineages {
+                    threshold: 0.005,
+                    labels: lineages.clone(),
+                    n_clusters: 16,
+                    largest_share: 20.0 / n as f64,
+                },
+                merges: vec![],
+                leaf_order: vec![],
+                coords: vec![],
+                nearest: vec![],
+                sketch_size: species::SKETCH,
+            },
+            hits: HashMap::new(),
+            contigs: genomes.iter().map(|g| (g.clone(), 40)).collect(),
+            phenotypes: genomes
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    phenotype(
+                        g,
+                        "meropenem",
+                        if resistant[i] { Call::R } else { Call::S },
+                        None,
+                    )
+                })
+                .collect(),
+            genomes: genomes
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    let record = GenomeRecord {
+                        genome_id: g.clone(),
+                        bioproject_accession: include_bioprojects
+                            .then(|| format!("PRJNA_SYN{}", studies[i])),
+                        ..Default::default()
+                    };
+                    (g.clone(), record)
+                })
+                .collect(),
+            datasets: vec![dataset("meropenem")],
+        };
+
+        let root = dir.join("data");
+        let layout = Layout::new(&root);
+        write_inputs(&layout, &input, "");
+
+        // Write AMRFinderPlus per-genome program tables.
+        let tables_dir = dir.join("program_tables");
+        std::fs::create_dir_all(&tables_dir).unwrap();
+        let header = "Protein id\tContig id\tStart\tStop\tStrand\tElement symbol\tElement name\tScope\tType\tSubtype\tClass\tSubclass\tMethod\tTarget length\tReference sequence length\t% Coverage of reference\t% Identity to reference\tAlignment length\tClosest reference accession\tClosest reference name\tHMM accession\tHMM description";
+        let make_row = |sym: &str| {
+            format!(
+                "NA\tc1\t1\t90\t+\t{sym}\tsynthetic\tcore\tAMR\tAMR\tBETA-LACTAM\tCARBAPENEM\tEXACTX\t30\t30\t100.00\t100.00\t30\tNA\tsynthetic\tNA\tNA"
+            )
+        };
+        for (i, id) in genomes.iter().enumerate() {
+            let mut text = String::from(header);
+            text.push('\n');
+            if concept_a[i] {
+                text.push_str(&make_row("blaSYN_A"));
+                text.push('\n');
+            }
+            if concept_b[i] {
+                text.push_str(&make_row("blaSYN_B"));
+                text.push('\n');
+            }
+            std::fs::write(tables_dir.join(format!("{id}.tsv")), text).unwrap();
+        }
+
+        // Write a 2-fold lineage-grouped fold file (each fold keeps lineages whole
+        // and spans all 4 studies).
+        let mut test_folds = vec![Vec::new(), Vec::new()];
+        for (i, id) in genomes.iter().enumerate() {
+            let fold = usize::from(lineages[i] >= 8);
+            test_folds[fold].push(id.clone());
+        }
+        let fold_file = dir.join("folds.json");
+        let fold_doc = serde_json::json!({
+            "format": "grm-fold-file-v1",
+            "dataset": "fixture__meropenem",
+            "scheme": "lineage-two",
+            "test": test_folds,
+            "train": [],
+            "unused": [],
+        });
+        std::fs::write(&fold_file, serde_json::to_vec(&fold_doc).unwrap()).unwrap();
+        (layout, tables_dir, fold_file, genomes)
+    }
+
+    #[test]
+    fn evaluate_fold_file_with_studies_wires_k31_program_concepts_and_bioproject_studies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, tables_dir, fold_file, _genomes) = staged_resid_fixture(dir.path(), true);
+        let out = dir.path().join("out");
+        let settings_bytes = br#"{"format":"grm-c5-settings-1","seed":42,"tuning":"lineage","trials":[{"id":0,"learners":{"staged_resid":{"concept_rows":"auto","guardrail_policy":"zero_recall_regression","near_tie_threshold":0.8}}}]}"#;
+        let loaded = crate::learn::settings::parse(settings_bytes).unwrap();
+        let arm_cfg = crate::input_arms::Settings {
+            arm: crate::input_arms::Arm::K31Program,
+            tables: Some(tables_dir),
+            matrix: None,
+            column: crate::input_arms::Column::Symbol,
+            rows: crate::input_arms::Rows::Amr,
+            out: out.clone(),
+        };
+
+        let written = crate::input_arms::with_settings(arm_cfg, || {
+            crate::learn::settings::with_trials(loaded, || {
+                evaluate_fold_file_with_studies(
+                    &layout,
+                    "fixture",
+                    &fold_file,
+                    &out,
+                    true,
+                    &EvalConfig::default(),
+                    None,
+                )
+            })
+        })
+        .unwrap();
+
+        assert_eq!(written, out.join("fixture__meropenem.lineage-two.t0.json"));
+        let inputs_json: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(out.join("fixture__meropenem.lineage-two.inputs.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(inputs_json["arm"], "k31-program");
+        assert_eq!(inputs_json["program_rows"], 2);
+        // No C3 screen.json should be written on a settings trial run.
+        assert!(
+            !out.join("fixture__meropenem.lineage-two-s42.screen.json")
+                .exists()
+        );
+
+        let trial: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&written).unwrap()).unwrap();
+        let arm = &trial["learners"][0];
+        assert_eq!(arm["learner"], "staged_resid");
+        assert_eq!(arm["status"], "ok", "{arm}");
+        let reports = arm["staged_resid"].as_array().unwrap();
+        assert_eq!(reports.len(), 2);
+        for r in reports {
+            // Stage 1 fitted non-null model on the 2 program concept rows (0..2).
+            assert!(r["stage1_complexity"].as_u64().unwrap() > 0, "{r}");
+            let known = r["known_concept"].as_array().unwrap();
+            assert!(!known.is_empty(), "{r}");
+            assert!(
+                known.iter().all(|k| k["feature_id"].as_u64().unwrap() < 2),
+                "known_concept must name program concept rows < 2: {known:?}"
+            );
+            // Residual rows were offset by concept_rows = 2:
+            // row 2 is true_var (multi-study) -> passes into candidate_bundle;
+            // row 3 is mirage (study 0 only) -> quarantined as single_study_mirage.
+            let bundles = r["candidate_bundle"].as_array().unwrap();
+            assert!(
+                bundles.iter().any(|b| b["members"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["feature_id"] == 2)
+                    && b["gate_audit"]["carrier_studies"].as_u64().unwrap() >= 2),
+                "true multi-study variant (row 2) must pass: {bundles:?}"
+            );
+            assert!(
+                bundles.iter().all(|b| !b["members"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|m| m["feature_id"] == 3)),
+                "single-study mirage (row 3) must not enter candidate_bundle: {bundles:?}"
+            );
+            let quarantined = r["quarantined"].as_array().unwrap();
+            assert!(
+                quarantined.iter().any(|q| q["representative"] == 3
+                    && q["gate_audit"]["quarantine_reasons"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|reason| reason == "single_study_mirage")),
+                "single-study mirage (row 3) must be quarantined: {quarantined:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn evaluate_fold_file_with_studies_uses_external_study_file_and_rejects_zero_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        // genomes.jsonl carries NO bioproject_accession.
+        let (layout, tables_dir, fold_file, genomes) = staged_resid_fixture(dir.path(), false);
+        let study_tsv = dir.path().join("studies.tsv");
+        let mut tsv = String::from("genome_id\tstudy\n");
+        for (i, id) in genomes.iter().enumerate() {
+            tsv.push_str(&format!("{id}\tEXT_STUDY_{}\n", i / 120));
+        }
+        std::fs::write(&study_tsv, tsv).unwrap();
+
+        let settings_bytes = br#"{"format":"grm-c5-settings-1","seed":42,"tuning":"lineage","trials":[{"id":0,"learners":{"staged_resid":{"concept_rows":"auto","guardrail_policy":"zero_recall_regression","near_tie_threshold":0.8}}}]}"#;
+        let loaded = crate::learn::settings::parse(settings_bytes).unwrap();
+
+        // With external study TSV: mirage (row 3) is quarantined as single_study_mirage.
+        let out_with = dir.path().join("out_with");
+        let arm_with = crate::input_arms::Settings {
+            arm: crate::input_arms::Arm::K31Program,
+            tables: Some(tables_dir.clone()),
+            matrix: None,
+            column: crate::input_arms::Column::Symbol,
+            rows: crate::input_arms::Rows::Amr,
+            out: out_with.clone(),
+        };
+        let written = crate::input_arms::with_settings(arm_with, || {
+            crate::learn::settings::with_trials(loaded.clone(), || {
+                evaluate_fold_file_with_studies(
+                    &layout,
+                    "fixture",
+                    &fold_file,
+                    &out_with,
+                    true,
+                    &EvalConfig::default(),
+                    Some(&study_tsv),
+                )
+            })
+        })
+        .unwrap();
+        let trial: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&written).unwrap()).unwrap();
+        for r in trial["learners"][0]["staged_resid"].as_array().unwrap() {
+            assert!(
+                r["quarantined"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|q| q["representative"] == 3
+                        && q["gate_audit"]["quarantine_reasons"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|reason| reason == "single_study_mirage")),
+                "row 3 must be quarantined when --exp-study-file supplies 4 studies: {r}"
+            );
+        }
+
+        // Planted-fault control: with NO bioproject_accession and NO study file,
+        // single-study fallback does not trigger single_study_mirage on row 3.
+        let out_none = dir.path().join("out_none");
+        let arm_none = crate::input_arms::Settings {
+            arm: crate::input_arms::Arm::K31Program,
+            tables: Some(tables_dir.clone()),
+            matrix: None,
+            column: crate::input_arms::Column::Symbol,
+            rows: crate::input_arms::Rows::Amr,
+            out: out_none.clone(),
+        };
+        let written_none = crate::input_arms::with_settings(arm_none, || {
+            crate::learn::settings::with_trials(loaded.clone(), || {
+                evaluate_fold_file_with_studies(
+                    &layout,
+                    "fixture",
+                    &fold_file,
+                    &out_none,
+                    true,
+                    &EvalConfig::default(),
+                    None,
+                )
+            })
+        })
+        .unwrap();
+        let trial_none: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&written_none).unwrap()).unwrap();
+        for r in trial_none["learners"][0]["staged_resid"]
+            .as_array()
+            .unwrap()
+        {
+            assert!(
+                !r["quarantined"].as_array().unwrap().iter().any(|q| {
+                    q["gate_audit"]["quarantine_reasons"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|reason| reason == "single_study_mirage")
+                }),
+                "single-study fallback must not emit single_study_mirage: {r}"
+            );
+        }
+
+        // Non-overlapping external study file is refused with a clear error.
+        let bad_study = dir.path().join("wrong_studies.tsv");
+        std::fs::write(&bad_study, "genome_id\tstudy\nother_genome_1\tS0\n").unwrap();
+        let out_bad = dir.path().join("out_bad");
+        let arm_bad = crate::input_arms::Settings {
+            arm: crate::input_arms::Arm::K31Program,
+            tables: Some(tables_dir),
+            matrix: None,
+            column: crate::input_arms::Column::Symbol,
+            rows: crate::input_arms::Rows::Amr,
+            out: out_bad.clone(),
+        };
+        let err = crate::input_arms::with_settings(arm_bad, || {
+            crate::learn::settings::with_trials(loaded, || {
+                evaluate_fold_file_with_studies(
+                    &layout,
+                    "fixture",
+                    &fold_file,
+                    &out_bad,
+                    true,
+                    &EvalConfig::default(),
+                    Some(&bad_study),
+                )
+            })
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("matches 0 of"), "{err:#}");
+    }
+
+    // --- Integrated tests from neon02 ---
+    /// `--exp-burden` preserves `EVALUATION_REVISION == 14` and leaves rev14
+    /// `DatasetReport` and `FoldFileResult` outputs byte-for-byte unchanged
+    /// (seconds stripped), while emitting zero-ID companion burden JSON files
+    /// in both fallback mode and `--exp-burden-units` mode.
+    #[test]
+    fn exp_burden_preserves_rev14_report_and_writes_zero_id_outputs() {
+        use crate::learn::burden_neighborhood::{
+            BurdenUnitsFile, CONTRACT, EXP_FORMAT, NamedGenomeFeature, UnitDefinition, capture_exp,
+            exp_file_name,
+        };
+        use crate::learn::selective::strip_seconds_sha256;
+
+        assert_eq!(EVALUATION_REVISION, 14);
+        let input = rule_inputs("tobramycin", "GENTAMICIN", "GENTAMICIN/TOBRAMYCIN");
+        let cfg = quick_config();
+        let baseline = fixture_report(&input);
+        let baseline_val: serde_json::Value =
+            serde_json::from_slice(&serde_json::to_vec(&baseline).unwrap()).unwrap();
+        let baseline_sha = strip_seconds_sha256(&baseline_val);
+
+        // 1. Fallback mode (no --exp-burden-units): deterministic train-only partition.
+        let (with_fallback, fallback_files) = capture_exp(None, 0.05, || fixture_report(&input));
+        let fallback_val: serde_json::Value =
+            serde_json::from_slice(&serde_json::to_vec(&with_fallback).unwrap()).unwrap();
+        assert_eq!(
+            strip_seconds_sha256(&fallback_val),
+            baseline_sha,
+            "--exp-burden fallback must not alter rev14 DatasetReport"
+        );
+        assert_eq!(fallback_files.len(), 2);
+        let ds_id = &input.datasets[0].id;
+        let expected_names = [
+            exp_file_name(ds_id, "random", cfg.seed),
+            exp_file_name(ds_id, "lineage", cfg.seed),
+        ];
+        for ((name, text), expected) in fallback_files.iter().zip(&expected_names) {
+            assert_eq!(name, expected);
+            for gid in &input.matrix.summary.genomes {
+                assert!(
+                    !text.contains(&format!("\"{gid}\"")),
+                    "{name} leaked genome ID {gid}"
+                );
+            }
+            let doc: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert_eq!(doc["format"], EXP_FORMAT);
+            assert_eq!(doc["contract"], CONTRACT);
+            assert_eq!(doc["evaluation_revision"], 14);
+            assert_eq!(doc["mode"], "fallback");
+            assert_eq!(doc["alpha"], 0.05);
+            assert_eq!(doc["companion_report_sha256"], baseline_sha);
+            assert_eq!(doc["folds"].as_array().unwrap().len(), cfg.folds);
+            assert!(doc["pooled_all_metrics"]["balanced_accuracy"].is_f64());
+            let abs_rate = doc["abstention_rate"].as_f64().unwrap();
+            assert!((0.0..=1.0).contains(&abs_rate));
+        }
+
+        // 2. Units mode (--exp-burden-units supplied).
+        let resistant_ids: Vec<String> = input
+            .phenotypes
+            .iter()
+            .filter(|p| p.antibiotic == "tobramycin" && p.reported == Some(Call::R))
+            .map(|p| p.genome_id.clone())
+            .collect();
+        let mut sites: Vec<Vec<String>> = Vec::new();
+        for chunk in resistant_ids.chunks(2).take(12) {
+            sites.push(chunk.to_vec());
+        }
+        let mut fam_map = BTreeMap::new();
+        for gid in &resistant_ids {
+            fam_map.insert(gid.clone(), 1.0);
+        }
+        let units = BurdenUnitsFile {
+            dataset: Some(ds_id.clone()),
+            units: vec![
+                UnitDefinition {
+                    name: "syn_target".into(),
+                    sites,
+                    family: Some(0),
+                },
+                UnitDefinition {
+                    name: "syn_null".into(),
+                    sites: vec![vec!["g0".into(), "g1".into(), "g2".into()]],
+                    family: Some(1),
+                },
+            ],
+            aa_states: Vec::new(),
+            copy_number: Vec::new(),
+            familiar_features: vec![NamedGenomeFeature {
+                name: "syn_catalog".into(),
+                values: fam_map,
+                family: Some(2),
+            }],
+            familiar_matrix_rows: vec![0],
+            max_site_frequency: 0.5,
+            guard: None,
+            silencing: None,
+        };
+        let (with_units, unit_files) =
+            capture_exp(Some(units.clone()), 0.05, || fixture_report(&input));
+        let units_val: serde_json::Value =
+            serde_json::from_slice(&serde_json::to_vec(&with_units).unwrap()).unwrap();
+        assert_eq!(
+            strip_seconds_sha256(&units_val),
+            baseline_sha,
+            "--exp-burden with units must not alter rev14 DatasetReport"
+        );
+        assert_eq!(unit_files.len(), 2);
+        for (name, text) in &unit_files {
+            for gid in &input.matrix.summary.genomes {
+                assert!(
+                    !text.contains(&format!("\"{gid}\"")),
+                    "{name} leaked genome ID {gid}"
+                );
+            }
+            let doc: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert_eq!(doc["mode"], "units");
+            assert!(doc["units_sha256"].is_string());
+            assert_eq!(doc["companion_report_sha256"], baseline_sha);
+            assert!(doc["folds"][0]["burden_scan"].is_object());
+        }
+
+        // 3. Fold-file mode (`evaluate_fold_file`) leaves FoldFileResult unchanged
+        // and emits `<dataset>.<scheme>-s<seed>.burden.json`.
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        write_inputs(&layout, &input, "");
+        let folds: Vec<Vec<usize>> = (0..5)
+            .map(|f| (0..150).filter(|i| i % 5 == f).collect())
+            .collect();
+        let fpath = dir.path().join("folds.json");
+        let fold_json = serde_json::json!({
+            "format": "grm-fold-file-v1",
+            "dataset": ds_id,
+            "scheme": "study-burden",
+            "test": folds.iter().map(|fold| fold.iter().map(|i| format!("g{i}")).collect::<Vec<_>>()).collect::<Vec<_>>(),
+            "train": [],
+            "unused": [],
+        });
+        std::fs::write(&fpath, serde_json::to_vec(&fold_json).unwrap()).unwrap();
+        let out_plain = dir.path().join("ff_plain");
+        let out_burden = dir.path().join("ff_burden");
+        let plain_path =
+            evaluate_fold_file(&layout, "fixture", &fpath, &out_plain, false, &cfg).unwrap();
+        let (burden_path, ff_files) = capture_exp(Some(units), 0.05, || {
+            evaluate_fold_file(&layout, "fixture", &fpath, &out_burden, false, &cfg).unwrap()
+        });
+        let plain_val: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&plain_path).unwrap()).unwrap();
+        let burden_val: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&burden_path).unwrap()).unwrap();
+        let ff_sha = strip_seconds_sha256(&plain_val);
+        assert_eq!(
+            strip_seconds_sha256(&burden_val),
+            ff_sha,
+            "--exp-burden must not alter FoldFileResult"
+        );
+        assert_eq!(ff_files.len(), 1);
+        assert_eq!(
+            ff_files[0].0,
+            exp_file_name(ds_id, "study-burden", cfg.seed)
+        );
+        let ff_doc: serde_json::Value = serde_json::from_str(&ff_files[0].1).unwrap();
+        assert_eq!(ff_doc["companion_report_sha256"], ff_sha);
+        assert!(ff_doc["fold_file_sha256"].is_string());
+    }
+
+    // --- Integrated tests from neon03 ---
+    #[test]
+    fn the_delta_mic_experiment_writes_one_result_per_dataset_and_preserves_rev14() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let layout = Layout::new(&root);
+        let input = mic_inputs();
+        write_inputs(&layout, &input, "");
+        let cfg = fold_file_config();
+        let before = tree(&root);
+        let out = dir.path().join("delta_mic");
+
+        // 1. Default auto-UPGMA (no --exp-tree, no --exp-lab-file).
+        let written =
+            delta_mic_species(&layout, "fixture", &[], false, &cfg, &out, None, None).unwrap();
+        let path = delta_mic_path(&out, "fixture__meropenem");
+        assert_eq!(written, vec![path.clone()]);
+        assert_eq!(tree(&root), before);
+        assert!(!layout.results_dir("fixture").exists());
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["contract"], crate::learn::delta_mic_sister::CONTRACT);
+        assert_eq!(json["evaluation_revision"], EVALUATION_REVISION);
+        assert_eq!(EVALUATION_REVISION, 14);
+        assert_eq!(json["samples_cohort"], 150);
+        assert_eq!(json["samples_with_mic"], 135);
+        assert_eq!(json["tree_source"], "upgma-jaccard");
+        assert!(json["unavailable"].is_null());
+        assert_eq!(
+            json["report"]["contract"],
+            crate::learn::delta_mic_sister::CONTRACT
+        );
+        // No genome IDs leak into the output file.
+        assert!((0..150).all(|i| !text.contains(&format!("\"g{i}\""))));
+
+        // Existing output is refused without --force.
+        let err =
+            delta_mic_species(&layout, "fixture", &[], false, &cfg, &out, None, None).unwrap_err();
+        assert!(format!("{err:#}").contains("pass --force"));
+
+        // 2. With external Newick tree (--exp-tree) + lab/rep2 TSV (--exp-lab-file).
+        let mut nwk = String::new();
+        for _ in 0..149 {
+            nwk.push('(');
+        }
+        nwk.push_str("g0");
+        for i in 1..150 {
+            nwk.push_str(&format!(",g{i})"));
+        }
+        nwk.push(';');
+        let tree_path = dir.path().join("species.nwk");
+        std::fs::write(&tree_path, &nwk).unwrap();
+
+        let lab_path = dir.path().join("labs.tsv");
+        let mut lab_rows = String::from("genome_id\tlab_id\trep2\n");
+        for i in 0..150 {
+            let lab = if i % 2 == 0 { "LabA" } else { "LabB" };
+            let rep2 = if i % 3 == 0 { "2:Exact" } else { "-1:Exact" };
+            lab_rows.push_str(&format!("g{i}\t{lab}\t{rep2}\n"));
+        }
+        std::fs::write(&lab_path, lab_rows).unwrap();
+
+        let written_nwk = delta_mic_species(
+            &layout,
+            "fixture",
+            &[],
+            true,
+            &cfg,
+            &out,
+            Some(&tree_path),
+            Some(&lab_path),
+        )
+        .unwrap();
+        assert_eq!(written_nwk, vec![path.clone()]);
+        assert_eq!(tree(&root), before);
+        let json_nwk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(json_nwk["tree_source"], "newick");
+        assert_eq!(json_nwk["n_tips"], 135);
+        assert_eq!(json_nwk["lab_id_map"]["0"], "LabA");
+        assert_eq!(json_nwk["lab_id_map"]["1"], "LabB");
+        assert!(json_nwk["unavailable"].is_null());
+
+        // 3. Dataset with zero curated MICs records `unavailable` cleanly.
+        let mut no_mic_input = scan_inputs();
+        for p in &mut no_mic_input.phenotypes {
+            p.mic = None;
+        }
+        let dir2 = tempfile::tempdir().unwrap();
+        let layout2 = Layout::new(dir2.path().join("data"));
+        write_inputs(&layout2, &no_mic_input, "");
+        let out2 = dir2.path().join("delta_mic");
+        let written2 =
+            delta_mic_species(&layout2, "fixture", &[], false, &cfg, &out2, None, None).unwrap();
+        assert_eq!(written2.len(), 1);
+        let json2: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&written2[0]).unwrap()).unwrap();
+        assert_eq!(json2["samples_with_mic"], 0);
+        assert!(
+            json2["unavailable"]
+                .as_str()
+                .unwrap()
+                .contains("fewer than 2")
+        );
+        assert!(json2["report"].is_null());
+    }
+
+    // --- Integrated tests from neon05 ---
     #[test]
     fn tobit_plan_species_reads_site_and_quality_files_and_writes_report() {
         let dir = tempfile::tempdir().unwrap();

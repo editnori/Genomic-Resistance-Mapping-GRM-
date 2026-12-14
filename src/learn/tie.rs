@@ -40,18 +40,20 @@
 //! fit: its nodes searched, the nodes where the two rules pick different
 //! features, and a digest of each tree. Tracing computes both rules' picks
 //! at every searched node but splits on the configured rule's, so a traced
-//! fit is the same model as an untraced one.
+//! fit is the same model as an untraced one. The additional `split_ties`
+//! counts use actual splits, excluding searches that produced no split.
+//! [TraceSplits] reads just this part for a paired sensitivity report.
 
 use crate::bits::Bits;
 use crate::fnv::Fnv;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::io::Write;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 /// The tie rule of the tree learners. `Float` is production's.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TieRule {
     #[default]
@@ -188,6 +190,20 @@ pub(crate) fn same_partition(mask: &[u64], row: &[u64], present: &[u64]) -> bool
     true
 }
 
+/// The side of a partition that excludes a fixed fitting sample. Its
+/// masked words are an exact key for `same_partition`, even for complements.
+/// A common off sample also fixes the orientation of near comparisons.
+pub(crate) fn oriented_partition(mask: &Bits, row: &[u64], off: usize) -> Bits {
+    debug_assert!(mask.contains(off));
+    let active = if crate::bits::get(row, off) {
+        mask.and_not_slice(row)
+    } else {
+        mask.and_slice(row)
+    };
+    debug_assert!(same_partition(mask.words(), row, active.words()));
+    active
+}
+
 /// The lowest-numbered of `candidates` that divides `mask`'s samples into the
 /// same two groups as `pick` (`pick` itself when none is lower).
 pub(crate) fn lowest_same_partition<'a>(
@@ -264,6 +280,23 @@ impl Tally {
 static TRACING: AtomicBool = AtomicBool::new(false);
 static TRACE: Mutex<Option<std::io::BufWriter<std::fs::File>>> = Mutex::new(None);
 
+thread_local! {
+    static CAPTURED: std::cell::RefCell<Option<Vec<TraceSplits>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct CaptureGuard {
+    prev: Option<Vec<TraceSplits>>,
+}
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        CAPTURED.with(|c| {
+            *c.borrow_mut() = self.prev.take();
+        });
+    }
+}
+
 /// Starts writing one JSON line per tree-learner fit to `path`.
 pub fn start_trace(path: &std::path::Path) -> std::io::Result<()> {
     let file = std::fs::File::create(path)?;
@@ -272,8 +305,47 @@ pub fn start_trace(path: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Captures `TraceSplits` for every tree-learner fit executed on the current
+/// thread during `f`, without modifying any fit or process-wide trace file.
+pub fn capture_splits<R>(f: impl FnOnce() -> R) -> (R, Vec<TraceSplits>) {
+    let prev = CAPTURED.with(|c| c.borrow_mut().replace(Vec::new()));
+    let guard = CaptureGuard { prev };
+    let out = f();
+    let captured = CAPTURED.with(|c| c.borrow_mut().take()).unwrap_or_default();
+    drop(guard);
+    (out, captured)
+}
+
 pub(crate) fn tracing() -> bool {
-    TRACING.load(AtomicOrdering::Relaxed)
+    TRACING.load(AtomicOrdering::Relaxed) || CAPTURED.with(|c| c.borrow().is_some())
+}
+
+/// Equal best exact impurity for CART/RF, or the same two fitting
+/// groups as the winning split for GBT. These are different questions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TieBasis {
+    BestExactGain,
+    SamePartition,
+}
+
+/// One traced fit's split decisions, including boosting rounds grown
+/// before early stopping. A split with many alternatives counts once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SplitTies {
+    pub basis: TieBasis,
+    pub splits: u64,
+    pub tied_splits: u64,
+}
+
+/// Projection of one trace line. A legacy tally alone cannot recover
+/// the number of actual splits or unchanged GBT ties.
+#[derive(Clone, Debug, Deserialize)]
+pub struct TraceSplits {
+    pub learner: String,
+    pub objective: Option<String>,
+    pub rule: TieRule,
+    pub split_ties: SplitTies,
 }
 
 /// One traced fit.
@@ -294,14 +366,27 @@ pub(crate) struct FitRecord {
     /// FNV-1a digest of each tree kept, in order.
     pub trees: Vec<String>,
     pub tally: Tally,
+    pub split_ties: SplitTies,
 }
 
 pub(crate) fn record(rec: &FitRecord) {
-    let mut guard = TRACE.lock().unwrap();
-    if let Some(w) = guard.as_mut() {
-        serde_json::to_writer(&mut *w, rec).expect("trace record");
-        w.write_all(b"\n").expect("trace write");
-        w.flush().expect("trace flush");
+    CAPTURED.with(|c| {
+        if let Some(buf) = c.borrow_mut().as_mut() {
+            buf.push(TraceSplits {
+                learner: rec.learner.to_string(),
+                objective: rec.objective.map(str::to_string),
+                rule: rec.rule,
+                split_ties: rec.split_ties,
+            });
+        }
+    });
+    if TRACING.load(AtomicOrdering::Relaxed) {
+        let mut guard = TRACE.lock().unwrap();
+        if let Some(w) = guard.as_mut() {
+            serde_json::to_writer(&mut *w, rec).expect("trace record");
+            w.write_all(b"\n").expect("trace write");
+            w.flush().expect("trace flush");
+        }
     }
 }
 
@@ -527,5 +612,52 @@ mod tests {
                 differ_partition: 0
             }
         );
+    }
+
+    #[test]
+    fn capture_splits_isolates_records_and_cleans_up_on_panic() {
+        assert!(!tracing());
+        let (val, traces) = capture_splits(|| {
+            assert!(tracing());
+            record(&FitRecord {
+                learner: "cart",
+                objective: None,
+                rule: TieRule::Float,
+                seed: 1,
+                fit_samples: 10,
+                max_depth: 2,
+                rounds: None,
+                trees: vec![],
+                tally: Tally::default(),
+                split_ties: SplitTies {
+                    basis: TieBasis::BestExactGain,
+                    splits: 3,
+                    tied_splits: 2,
+                },
+            });
+            42
+        });
+        assert_eq!(val, 42);
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].learner, "cart");
+        assert_eq!(traces[0].rule, TieRule::Float);
+        assert_eq!(
+            traces[0].split_ties,
+            SplitTies {
+                basis: TieBasis::BestExactGain,
+                splits: 3,
+                tied_splits: 2,
+            }
+        );
+        assert!(!tracing());
+
+        let panicked = std::panic::catch_unwind(|| {
+            let _ = capture_splits(|| {
+                assert!(tracing());
+                panic!("simulated failure inside capture_splits");
+            });
+        });
+        assert!(panicked.is_err());
+        assert!(!tracing());
     }
 }
