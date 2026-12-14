@@ -1,0 +1,1496 @@
+{
+  "cohort": "GPS_S_pneumoniae_cotrimoxazole",
+  "total_raw_rows": 13574,
+  "non_empty_cot_rows": 13574,
+  "n_countries": 38,
+  "n_country_method_groups": 54,
+  "zero_sample_ids": true,
+  "forensics_report_redacted": {
+    "schema": "grm-mic-forensics-v1",
+    "summary": {
+      "total_records": 13574,
+      "numeric_records": 11567,
+      "groups_audited": 38,
+      "strata_audited": 54,
+      "disc_zone_findings": 23,
+      "disc_zone_records": 3081,
+      "scale_multiplier_findings": 1,
+      "scale_multiplier_records": 245,
+      "ordinal_sir_findings": 1,
+      "ordinal_sir_records": 189,
+      "implicit_ceiling_findings": 1,
+      "implicit_ceiling_records": 273,
+      "intermediate_collapse_detected": false,
+      "ecoff_high_jitter_risk": false,
+      "clean": false
+    },
+    "disc_zones": [
+      {
+        "group": "BENIN",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 2,
+        "n_zone_candidate_records": 2,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 1.0,
+        "distinct_non_mic_grid_ints": 1,
+        "min_val": 6.0,
+        "max_val": 17.0,
+        "pearson_r_wgs": null,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": 6.0,
+        "resistant_mean_val": null,
+        "inverted_polarity": false,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "BRAZIL",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 303,
+        "n_zone_candidate_records": 303,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 1.0,
+        "distinct_non_mic_grid_ints": 3,
+        "min_val": 15.0,
+        "max_val": 19.0,
+        "pearson_r_wgs": -0.7215728232332248,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": 18.854545454545455,
+        "resistant_mean_val": 15.81081081081081,
+        "inverted_polarity": true,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "CAMBODIA",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 894,
+        "n_zone_candidate_records": 894,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 0.9765100671140939,
+        "distinct_non_mic_grid_ints": 16,
+        "min_val": 6.0,
+        "max_val": 31.0,
+        "pearson_r_wgs": -0.6601193768807764,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": 19.796992481203006,
+        "resistant_mean_val": 13.642424242424243,
+        "inverted_polarity": true,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "CAMEROON",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 10,
+        "n_zone_candidate_records": 10,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 1.0,
+        "distinct_non_mic_grid_ints": 1,
+        "min_val": 6.0,
+        "max_val": 10.0,
+        "pearson_r_wgs": -1.0,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": null,
+        "resistant_mean_val": 6.0,
+        "inverted_polarity": true,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "CHINA",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 28,
+        "n_zone_candidate_records": 28,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 1.0,
+        "distinct_non_mic_grid_ints": 3,
+        "min_val": 15.0,
+        "max_val": 19.0,
+        "pearson_r_wgs": -1.0,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": 19.0,
+        "resistant_mean_val": 15.0,
+        "inverted_polarity": true,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "DR CONGO",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 1,
+        "n_zone_candidate_records": 1,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 1.0,
+        "distinct_non_mic_grid_ints": 1,
+        "min_val": 22.0,
+        "max_val": 22.0,
+        "pearson_r_wgs": null,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": 22.0,
+        "resistant_mean_val": null,
+        "inverted_polarity": false,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "FRANCE",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 217,
+        "n_zone_candidate_records": 217,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 1.0,
+        "distinct_non_mic_grid_ints": 3,
+        "min_val": 15.0,
+        "max_val": 19.0,
+        "pearson_r_wgs": -0.8102624655445685,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": 19.0,
+        "resistant_mean_val": 15.051282051282051,
+        "inverted_polarity": true,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "GHANA",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 7,
+        "n_zone_candidate_records": 7,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 0.8571428571428571,
+        "distinct_non_mic_grid_ints": 1,
+        "min_val": 6.0,
+        "max_val": 16.0,
+        "pearson_r_wgs": -0.7240661880382167,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": null,
+        "resistant_mean_val": 6.0,
+        "inverted_polarity": true,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "INDIA",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 14,
+        "n_zone_candidate_records": 14,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 1.0,
+        "distinct_non_mic_grid_ints": 3,
+        "min_val": 15.0,
+        "max_val": 20.0,
+        "pearson_r_wgs": -0.9129500992833284,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": null,
+        "resistant_mean_val": 15.571428571428571,
+        "inverted_polarity": true,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "ISRAEL",
+        "method": "",
+        "n_stratum_records": 812,
+        "n_zone_candidate_records": 623,
+        "zone_integer_fraction": 0.7672413793103449,
+        "non_power_of_two_fraction": 0.9486356340288925,
+        "distinct_non_mic_grid_ints": 19,
+        "min_val": 6.0,
+        "max_val": 32.0,
+        "pearson_r_wgs": -0.7721917127896092,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": 21.74515235457064,
+        "resistant_mean_val": 8.407407407407407,
+        "inverted_polarity": true,
+        "is_mixed_stratum": true
+      },
+      {
+        "group": "MALAYSIA",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 12,
+        "n_zone_candidate_records": 12,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 1.0,
+        "distinct_non_mic_grid_ints": 2,
+        "min_val": 15.0,
+        "max_val": 19.0,
+        "pearson_r_wgs": -0.5991712703227051,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": 17.666666666666668,
+        "resistant_mean_val": 15.0,
+        "inverted_polarity": true,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "MOROCCO",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 50,
+        "n_zone_candidate_records": 44,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 1.0,
+        "distinct_non_mic_grid_ints": 3,
+        "min_val": 15.0,
+        "max_val": 19.0,
+        "pearson_r_wgs": -0.6803494592609712,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": 18.789473684210527,
+        "resistant_mean_val": 15.875,
+        "inverted_polarity": true,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "NEPAL",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 425,
+        "n_zone_candidate_records": 425,
+        "zone_integer_fraction": 0.6023529411764705,
+        "non_power_of_two_fraction": 0.9458823529411765,
+        "distinct_non_mic_grid_ints": 18,
+        "min_val": 5.0,
+        "max_val": 28.0,
+        "pearson_r_wgs": -0.87271564664503,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": 21.145833333333332,
+        "resistant_mean_val": 6.079439252336448,
+        "inverted_polarity": true,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "NEW ZEALAND",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 78,
+        "n_zone_candidate_records": 78,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 1.0,
+        "distinct_non_mic_grid_ints": 19,
+        "min_val": 6.0,
+        "max_val": 30.0,
+        "pearson_r_wgs": -0.9374634915214238,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": 23.846153846153847,
+        "resistant_mean_val": 6.066666666666666,
+        "inverted_polarity": true,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "NIGER",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 13,
+        "n_zone_candidate_records": 13,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 1.0,
+        "distinct_non_mic_grid_ints": 2,
+        "min_val": 6.0,
+        "max_val": 14.0,
+        "pearson_r_wgs": -0.9882720345885414,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": null,
+        "resistant_mean_val": 6.0,
+        "inverted_polarity": true,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "PAKISTAN",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 168,
+        "n_zone_candidate_records": 141,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 0.9787234042553191,
+        "distinct_non_mic_grid_ints": 12,
+        "min_val": 6.0,
+        "max_val": 30.0,
+        "pearson_r_wgs": -0.5389397608529836,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": 21.0,
+        "resistant_mean_val": 9.375,
+        "inverted_polarity": true,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "POLAND",
+        "method": "AGAR DILUTION",
+        "n_stratum_records": 45,
+        "n_zone_candidate_records": 45,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 0.9111111111111111,
+        "distinct_non_mic_grid_ints": 12,
+        "min_val": 6.0,
+        "max_val": 36.0,
+        "pearson_r_wgs": -0.9386010568729198,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": 25.90909090909091,
+        "resistant_mean_val": 6.3125,
+        "inverted_polarity": true,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "POLAND",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 30,
+        "n_zone_candidate_records": 30,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 0.9666666666666667,
+        "distinct_non_mic_grid_ints": 10,
+        "min_val": 6.0,
+        "max_val": 33.0,
+        "pearson_r_wgs": -0.9075086242309975,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": 27.8,
+        "resistant_mean_val": 7.1875,
+        "inverted_polarity": true,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "RUSSIAN FEDERATION",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 87,
+        "n_zone_candidate_records": 87,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 0.9425287356321839,
+        "distinct_non_mic_grid_ints": 9,
+        "min_val": 6.0,
+        "max_val": 21.0,
+        "pearson_r_wgs": -0.5831852353416385,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": 11.425,
+        "resistant_mean_val": 6.166666666666667,
+        "inverted_polarity": true,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "SENEGAL",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 22,
+        "n_zone_candidate_records": 22,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 0.9090909090909091,
+        "distinct_non_mic_grid_ints": 6,
+        "min_val": 6.0,
+        "max_val": 25.0,
+        "pearson_r_wgs": -0.8235923578345585,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": 21.666666666666668,
+        "resistant_mean_val": 6.846153846153846,
+        "inverted_polarity": true,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "THAILAND",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 42,
+        "n_zone_candidate_records": 42,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 0.8333333333333334,
+        "distinct_non_mic_grid_ints": 8,
+        "min_val": 6.0,
+        "max_val": 24.0,
+        "pearson_r_wgs": -0.4358410877270562,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": 20.0,
+        "resistant_mean_val": 11.071428571428571,
+        "inverted_polarity": true,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "THE GAMBIA",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 36,
+        "n_zone_candidate_records": 36,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 0.9722222222222222,
+        "distinct_non_mic_grid_ints": 10,
+        "min_val": 6.0,
+        "max_val": 38.0,
+        "pearson_r_wgs": 0.05804239055227365,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": 12.583333333333334,
+        "resistant_mean_val": 13.277777777777779,
+        "inverted_polarity": false,
+        "is_mixed_stratum": false
+      },
+      {
+        "group": "TOGO",
+        "method": "DISC DIFFUSION",
+        "n_stratum_records": 7,
+        "n_zone_candidate_records": 7,
+        "zone_integer_fraction": 1.0,
+        "non_power_of_two_fraction": 1.0,
+        "distinct_non_mic_grid_ints": 0,
+        "min_val": 6.0,
+        "max_val": 6.0,
+        "pearson_r_wgs": null,
+        "pearson_r_reported": null,
+        "susceptible_mean_val": null,
+        "resistant_mean_val": 6.0,
+        "inverted_polarity": false,
+        "is_mixed_stratum": false
+      }
+    ],
+    "scale_multipliers": [
+      {
+        "group": "INDIA",
+        "method": "BROTH DILUTION",
+        "n_records": 245,
+        "n_numeric": 245,
+        "detected_factor": 20.0,
+        "raw_on_grid_fraction": 0.0,
+        "snapped_on_grid_fraction": 1.0,
+        "raw_mean_grid_dist": 0.3219280948873632,
+        "snapped_mean_grid_dist": 0.0,
+        "reference_offset_log2": 0.9999999999999998,
+        "reference_anchored": true,
+        "factor_ambiguous": false,
+        "alternative_factors": [
+          10.0
+        ],
+        "distinct_raw_values": [
+          10.0,
+          40.0,
+          80.0,
+          160.0,
+          320.0
+        ],
+        "distinct_harmonized_values": [
+          0.5,
+          2.0,
+          4.0,
+          8.0,
+          16.0
+        ]
+      }
+    ],
+    "ordinal_sir_codes": [
+      {
+        "group": "ISRAEL",
+        "method": "",
+        "n_stratum_records": 812,
+        "n_ordinal_records": 189,
+        "count_code_1": 127,
+        "count_code_2": 7,
+        "count_code_3": 55,
+        "ordinal_fraction_below_6": 1.0,
+        "coexists_with_disc_zones": true,
+        "inferred_mapping": "1=S,2=I,3=R",
+        "sir_concordance": 0.526595744680851
+      }
+    ],
+    "implicit_ceilings": [
+      {
+        "group": "SOUTH AFRICA",
+        "method": "ETEST",
+        "n_stratum_records": 1227,
+        "ceiling_val": 32.0,
+        "n_exact_at_ceiling": 273,
+        "n_explicit_above_at_ceiling": 0,
+        "n_penultimate_step": 17,
+        "pileup_ratio": 16.058823529411764,
+        "ceiling_exact_fraction": 0.22249388753056235,
+        "uncensored_share_at_ceiling": 1.0,
+        "resistant_saturation_fraction": 0.4819734345351044,
+        "is_gradient_strip_method": true
+      }
+    ],
+    "ecoff_jitter": {
+      "ecoff_log2": 0.0,
+      "ecoff_mg_l": 1.0,
+      "sigma_lab": 0.85,
+      "n_total": 8289,
+      "n_unresolvable_censored": 8,
+      "n_true_resistant": 3940,
+      "n_true_susceptible": 4349,
+      "n_within_1_dilution": 2066,
+      "fraction_within_1_dilution": 0.24924598865966943,
+      "observed_sd_log2": 2.3982163687813767,
+      "estimated_latent_sd_log2": 2.24253021194608,
+      "true_resistance_rate": 0.47532874894438415,
+      "apparent_resistance_rate": 0.472190971059704,
+      "expected_true_positive_rate": 0.4478089936802059,
+      "expected_false_positive_rate": 0.0243819773794981,
+      "expected_sensitivity": 0.942103743303357,
+      "expected_wt_false_positive_rate": 0.04647096125515285,
+      "inflation_ratio": 0.9933987205872807,
+      "single_test_ppv": 0.948364160109247,
+      "dual_test_ppv": 0.9872934149811752,
+      "continuous_single_test_ppv": 0.9001088027123597,
+      "deconvolved_apparent_resistance_rate": 0.46730247149446447,
+      "deconvolved_inflation_ratio": 0.9831142604613238,
+      "deconvolved_single_test_ppv": 0.9869372113110243,
+      "deconvolved_dual_test_ppv": 0.9995200997582344,
+      "high_jitter_risk": false
+    }
+  },
+  "groups_by_country_method": [
+    {
+      "country": "ARGENTINA",
+      "method": "BROTH DILUTION",
+      "n_rows": 412,
+      "values_as_written": {
+        "0.5": 103,
+        "0.25": 98,
+        "4": 52,
+        "8": 50,
+        "2": 38,
+        "1": 27,
+        "0.12": 16,
+        "0.06": 12,
+        "16": 10,
+        ">=32": 4,
+        "0.2": 1,
+        ">=16": 1
+      },
+      "audit_actions": {
+        "unchanged": 412
+      }
+    },
+    {
+      "country": "AUSTRALIA",
+      "method": "BROTH DILUTION",
+      "n_rows": 1467,
+      "values_as_written": {
+        "S": 1133,
+        "R": 199,
+        "I": 135
+      },
+      "audit_actions": {
+        "unchanged": 1467
+      }
+    },
+    {
+      "country": "BELARUS",
+      "method": "BROTH DILUTION",
+      "n_rows": 93,
+      "values_as_written": {
+        "0.25": 25,
+        "8": 15,
+        "0.5": 14,
+        "16": 12,
+        "2": 12,
+        "1": 6,
+        "4": 6,
+        "0.125": 3
+      },
+      "audit_actions": {
+        "unchanged": 93
+      }
+    },
+    {
+      "country": "BENIN",
+      "method": "DISC DIFFUSION",
+      "n_rows": 2,
+      "values_as_written": {
+        "17": 1,
+        "6": 1
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 2
+      }
+    },
+    {
+      "country": "BRAZIL",
+      "method": "BROTH DILUTION",
+      "n_rows": 206,
+      "values_as_written": {
+        "8": 74,
+        "4": 40,
+        "16": 26,
+        "0.25": 14,
+        "1": 13,
+        "0.5": 12,
+        ">32": 10,
+        "2": 7,
+        "0.125": 5,
+        "32": 5
+      },
+      "audit_actions": {
+        "unchanged": 206
+      }
+    },
+    {
+      "country": "BRAZIL",
+      "method": "DISC DIFFUSION",
+      "n_rows": 303,
+      "values_as_written": {
+        ">=19": 208,
+        "<=15": 76,
+        "17": 19
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 303
+      }
+    },
+    {
+      "country": "CAMBODIA",
+      "method": "DISC DIFFUSION",
+      "n_rows": 894,
+      "values_as_written": {
+        "<=15": 456,
+        ">=19": 128,
+        "17": 42,
+        "6": 40,
+        "12": 36,
+        "13": 26,
+        "9": 24,
+        "11": 21,
+        "10": 20,
+        "14": 12,
+        "15": 12,
+        "8": 11,
+        "16": 10,
+        "24": 10,
+        "19": 7,
+        "20": 7,
+        "23": 7,
+        "21": 6,
+        "22": 6,
+        "18": 5,
+        "7": 4,
+        "25": 3,
+        "31": 1
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 894
+      }
+    },
+    {
+      "country": "CAMEROON",
+      "method": "DISC DIFFUSION",
+      "n_rows": 10,
+      "values_as_written": {
+        "6": 9,
+        "10": 1
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 10
+      }
+    },
+    {
+      "country": "CHINA",
+      "method": "BROTH DILUTION",
+      "n_rows": 416,
+      "values_as_written": {
+        "8": 149,
+        "4": 141,
+        "<=0.25": 57,
+        "2": 28,
+        "0.5": 20,
+        "1": 16,
+        ">8": 5
+      },
+      "audit_actions": {
+        "unchanged": 416
+      }
+    },
+    {
+      "country": "CHINA",
+      "method": "DISC DIFFUSION",
+      "n_rows": 28,
+      "values_as_written": {
+        "<=15": 15,
+        ">=19": 10,
+        "17": 3
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 28
+      }
+    },
+    {
+      "country": "DR CONGO",
+      "method": "DISC DIFFUSION",
+      "n_rows": 1,
+      "values_as_written": {
+        "22": 1
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 1
+      }
+    },
+    {
+      "country": "EGYPT",
+      "method": "BROTH DILUTION",
+      "n_rows": 15,
+      "values_as_written": {
+        "0.5": 7,
+        "1": 4,
+        "4": 3,
+        ">4": 1
+      },
+      "audit_actions": {
+        "unchanged": 15
+      }
+    },
+    {
+      "country": "FRANCE",
+      "method": "DISC DIFFUSION",
+      "n_rows": 217,
+      "values_as_written": {
+        ">=19": 111,
+        "<=15": 87,
+        "17": 19
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 217
+      }
+    },
+    {
+      "country": "GHANA",
+      "method": "DISC DIFFUSION",
+      "n_rows": 7,
+      "values_as_written": {
+        "6": 5,
+        "14": 1,
+        "16": 1
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 7
+      }
+    },
+    {
+      "country": "GHANA",
+      "method": "ETEST",
+      "n_rows": 2,
+      "values_as_written": {
+        "6": 2
+      },
+      "audit_actions": {
+        "unchanged": 2
+      }
+    },
+    {
+      "country": "INDIA",
+      "method": "",
+      "n_rows": 32,
+      "values_as_written": {
+        "160": 19,
+        ">8": 3,
+        "320": 2,
+        "4": 2,
+        "8": 2,
+        "1": 1,
+        "10": 1,
+        "2": 1,
+        "40": 1
+      },
+      "audit_actions": {
+        "unchanged": 32
+      }
+    },
+    {
+      "country": "INDIA",
+      "method": "AGAR DILUTION",
+      "n_rows": 1,
+      "values_as_written": {
+        ">8": 1
+      },
+      "audit_actions": {
+        "unchanged": 1
+      }
+    },
+    {
+      "country": "INDIA",
+      "method": "BROTH DILUTION",
+      "n_rows": 245,
+      "values_as_written": {
+        "160": 80,
+        "80": 75,
+        "<10": 75,
+        "40": 9,
+        ">320": 4,
+        "<=10": 2
+      },
+      "audit_actions": {
+        "rescaled_mic": 245
+      }
+    },
+    {
+      "country": "INDIA",
+      "method": "DISC DIFFUSION",
+      "n_rows": 14,
+      "values_as_written": {
+        "20": 7,
+        "<=15": 6,
+        ">=19": 1
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 14
+      }
+    },
+    {
+      "country": "INDIA",
+      "method": "OTHER",
+      "n_rows": 37,
+      "values_as_written": {
+        "80": 11,
+        "160": 9,
+        "<10": 8,
+        ">8": 8,
+        "20": 1
+      },
+      "audit_actions": {
+        "unchanged": 37
+      }
+    },
+    {
+      "country": "ISRAEL",
+      "method": "",
+      "n_rows": 812,
+      "values_as_written": {
+        "1": 127,
+        "21": 89,
+        "22": 70,
+        "3": 55,
+        "18": 45,
+        "6": 42,
+        "23": 40,
+        "24": 40,
+        "13": 39,
+        "17": 34,
+        "19": 33,
+        "16": 28,
+        "14": 25,
+        "15": 23,
+        "25": 21,
+        "20": 20,
+        "11": 15,
+        "28": 13,
+        "26": 12,
+        "12": 11,
+        "10": 7,
+        "2": 7,
+        "27": 6,
+        "30": 4,
+        "8": 3,
+        "29": 1,
+        "32": 1,
+        "9": 1
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 623,
+        "quarantined_ordinal_code": 189
+      }
+    },
+    {
+      "country": "IVORY COAST",
+      "method": "ETEST",
+      "n_rows": 2,
+      "values_as_written": {
+        "1.5": 1,
+        "4": 1
+      },
+      "audit_actions": {
+        "unchanged": 2
+      }
+    },
+    {
+      "country": "KUWAIT",
+      "method": "BROTH DILUTION",
+      "n_rows": 4,
+      "values_as_written": {
+        "0.25": 3,
+        "4": 1
+      },
+      "audit_actions": {
+        "unchanged": 4
+      }
+    },
+    {
+      "country": "MALAWI",
+      "method": "DISC DIFFUSION",
+      "n_rows": 350,
+      "values_as_written": {
+        "R": 330,
+        "S": 15,
+        "I": 5
+      },
+      "audit_actions": {
+        "unchanged": 350
+      }
+    },
+    {
+      "country": "MALAYSIA",
+      "method": "DISC DIFFUSION",
+      "n_rows": 12,
+      "values_as_written": {
+        "<=15": 7,
+        ">=19": 5
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 12
+      }
+    },
+    {
+      "country": "MONGOLIA",
+      "method": "BROTH DILUTION",
+      "n_rows": 1,
+      "values_as_written": {
+        "2": 1
+      },
+      "audit_actions": {
+        "unchanged": 1
+      }
+    },
+    {
+      "country": "MOROCCO",
+      "method": "DISC DIFFUSION",
+      "n_rows": 50,
+      "values_as_written": {
+        ">=19": 28,
+        "<=15": 15,
+        "S": 6,
+        "17": 1
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 44,
+        "unchanged": 6
+      }
+    },
+    {
+      "country": "MOZAMBIQUE",
+      "method": "BROTH DILUTION",
+      "n_rows": 203,
+      "values_as_written": {
+        "4": 58,
+        ">4": 52,
+        "1": 45,
+        "0.5": 18,
+        "0.25": 17,
+        "2": 12,
+        "<=0.12": 1
+      },
+      "audit_actions": {
+        "unchanged": 203
+      }
+    },
+    {
+      "country": "NEPAL",
+      "method": "DISC DIFFUSION",
+      "n_rows": 425,
+      "values_as_written": {
+        "5": 169,
+        "20": 34,
+        "22": 25,
+        "7": 23,
+        "15": 20,
+        "8": 15,
+        "9": 15,
+        "21": 14,
+        "14": 12,
+        "17": 12,
+        "10": 11,
+        "19": 9,
+        "23": 9,
+        "16": 8,
+        "11": 7,
+        "12": 7,
+        "13": 7,
+        "18": 7,
+        "24": 7,
+        "26": 7,
+        "28": 3,
+        "25": 2,
+        "6": 2
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 425
+      }
+    },
+    {
+      "country": "NEW ZEALAND",
+      "method": "DISC DIFFUSION",
+      "n_rows": 78,
+      "values_as_written": {
+        "6": 15,
+        "21": 8,
+        "23": 8,
+        "25": 7,
+        "24": 6,
+        "27": 6,
+        "22": 4,
+        "12": 3,
+        "20": 3,
+        "26": 3,
+        "28": 2,
+        "29": 2,
+        "9": 2,
+        "10": 1,
+        "11": 1,
+        "13": 1,
+        "14": 1,
+        "15": 1,
+        "18": 1,
+        "19": 1,
+        "30": 1,
+        "7": 1
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 78
+      }
+    },
+    {
+      "country": "NIGER",
+      "method": "DISC DIFFUSION",
+      "n_rows": 13,
+      "values_as_written": {
+        "6": 8,
+        "12": 3,
+        "13": 1,
+        "14": 1
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 13
+      }
+    },
+    {
+      "country": "NIGER",
+      "method": "ETEST",
+      "n_rows": 3,
+      "values_as_written": {
+        "8": 2,
+        "6": 1
+      },
+      "audit_actions": {
+        "unchanged": 3
+      }
+    },
+    {
+      "country": "OMAN",
+      "method": "BROTH DILUTION",
+      "n_rows": 1,
+      "values_as_written": {
+        ">4": 1
+      },
+      "audit_actions": {
+        "unchanged": 1
+      }
+    },
+    {
+      "country": "PAKISTAN",
+      "method": "DISC DIFFUSION",
+      "n_rows": 168,
+      "values_as_written": {
+        "6": 71,
+        "0": 27,
+        "<=15": 13,
+        ">=19": 10,
+        "10": 8,
+        "13": 6,
+        "11": 5,
+        "12": 5,
+        "18": 5,
+        "14": 3,
+        "15": 3,
+        "19": 2,
+        "21": 2,
+        "30": 2,
+        "8": 2,
+        "16": 1,
+        "17": 1,
+        "25": 1,
+        "9": 1
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 141,
+        "unchanged": 27
+      }
+    },
+    {
+      "country": "PERU",
+      "method": "BROTH DILUTION",
+      "n_rows": 18,
+      "values_as_written": {
+        ">4": 9,
+        "4": 8,
+        "0.5": 1
+      },
+      "audit_actions": {
+        "unchanged": 18
+      }
+    },
+    {
+      "country": "POLAND",
+      "method": "AGAR DILUTION",
+      "n_rows": 45,
+      "values_as_written": {
+        "6": 15,
+        "24": 5,
+        "25": 5,
+        "26": 3,
+        "28": 3,
+        "8": 3,
+        "22": 2,
+        "11": 1,
+        "14": 1,
+        "16": 1,
+        "21": 1,
+        "23": 1,
+        "29": 1,
+        "31": 1,
+        "36": 1,
+        "9": 1
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 45
+      }
+    },
+    {
+      "country": "POLAND",
+      "method": "BROTH DILUTION",
+      "n_rows": 48,
+      "values_as_written": {
+        "0.25": 11,
+        ">8": 9,
+        "0.5": 6,
+        "4": 6,
+        "0.12": 4,
+        "1": 4,
+        "2": 4,
+        "8": 4
+      },
+      "audit_actions": {
+        "unchanged": 48
+      }
+    },
+    {
+      "country": "POLAND",
+      "method": "DISC DIFFUSION",
+      "n_rows": 30,
+      "values_as_written": {
+        "6": 15,
+        "27": 3,
+        "14": 2,
+        "31": 2,
+        "21": 1,
+        "22": 1,
+        "23": 1,
+        "25": 1,
+        "26": 1,
+        "30": 1,
+        "33": 1,
+        "8": 1
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 30
+      }
+    },
+    {
+      "country": "QATAR",
+      "method": "BROTH DILUTION",
+      "n_rows": 36,
+      "values_as_written": {
+        "0.25": 14,
+        ">4": 10,
+        "0.5": 4,
+        "4": 4,
+        "1": 2,
+        "2": 1,
+        "<0.12": 1
+      },
+      "audit_actions": {
+        "unchanged": 36
+      }
+    },
+    {
+      "country": "RUSSIAN FEDERATION",
+      "method": "DISC DIFFUSION",
+      "n_rows": 87,
+      "values_as_written": {
+        "6": 55,
+        "10": 10,
+        "15": 4,
+        "14": 3,
+        "16": 3,
+        "12": 2,
+        "13": 2,
+        "18": 2,
+        "8": 2,
+        "11": 1,
+        "17": 1,
+        "20": 1,
+        "21": 1
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 87
+      }
+    },
+    {
+      "country": "SENEGAL",
+      "method": "DISC DIFFUSION",
+      "n_rows": 22,
+      "values_as_written": {
+        "6": 12,
+        "16": 2,
+        "10": 1,
+        "12": 1,
+        "13": 1,
+        "15": 1,
+        "23": 1,
+        "24": 1,
+        "25": 1,
+        "9": 1
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 22
+      }
+    },
+    {
+      "country": "SENEGAL",
+      "method": "ETEST",
+      "n_rows": 13,
+      "values_as_written": {
+        "3": 3,
+        "1": 2,
+        "4": 2,
+        "8": 2,
+        "0.19": 1,
+        "0.75": 1,
+        "1.5": 1,
+        "12": 1
+      },
+      "audit_actions": {
+        "unchanged": 13
+      }
+    },
+    {
+      "country": "SLOVENIA",
+      "method": "ETEST",
+      "n_rows": 93,
+      "values_as_written": {
+        "0.19": 30,
+        "0.125": 19,
+        "0.25": 19,
+        "1": 4,
+        "8": 4,
+        "0.094": 3,
+        "0.38": 3,
+        ">=32": 3,
+        "4": 2,
+        "0.5": 1,
+        "0.75": 1,
+        "1.5": 1,
+        "2": 1,
+        "32": 1,
+        "6": 1
+      },
+      "audit_actions": {
+        "unchanged": 93
+      }
+    },
+    {
+      "country": "SOUTH AFRICA",
+      "method": "",
+      "n_rows": 2,
+      "values_as_written": {
+        "0.5": 1,
+        "32": 1
+      },
+      "audit_actions": {
+        "unchanged": 2
+      }
+    },
+    {
+      "country": "SOUTH AFRICA",
+      "method": "BROTH DILUTION",
+      "n_rows": 3581,
+      "values_as_written": {
+        "4": 886,
+        "0.25": 865,
+        "0.5": 557,
+        "8": 403,
+        "1": 290,
+        "2": 214,
+        "0.12": 110,
+        "16": 98,
+        "0.125": 38,
+        "32": 37,
+        "0.094": 15,
+        "0.064": 14,
+        "0.19": 14,
+        "0.38": 8,
+        "3": 8,
+        "12": 7,
+        "0.047": 4,
+        "0.75": 3,
+        "1.5": 3,
+        "6": 3,
+        "0.032": 2,
+        "0.023": 1,
+        "0.03": 1
+      },
+      "audit_actions": {
+        "unchanged": 3581
+      }
+    },
+    {
+      "country": "SOUTH AFRICA",
+      "method": "ETEST",
+      "n_rows": 1227,
+      "values_as_written": {
+        "32": 273,
+        "0.25": 131,
+        "0.38": 91,
+        "0.19": 89,
+        "4": 84,
+        "0.125": 76,
+        "0.5": 68,
+        "2": 61,
+        "1": 45,
+        "1.5": 45,
+        "8": 45,
+        "12": 44,
+        "6": 43,
+        "3": 38,
+        "0.75": 36,
+        "0.094": 23,
+        "0.064": 13,
+        "16": 10,
+        "24": 7,
+        "0.032": 2,
+        "0.047": 2,
+        "0.012": 1
+      },
+      "audit_actions": {
+        "recoded_implicit_ceiling": 273,
+        "unchanged": 954
+      }
+    },
+    {
+      "country": "THAILAND",
+      "method": "DISC DIFFUSION",
+      "n_rows": 42,
+      "values_as_written": {
+        "10": 6,
+        "19": 6,
+        "6": 6,
+        "16": 5,
+        "14": 4,
+        "15": 4,
+        "13": 2,
+        "20": 2,
+        "24": 2,
+        "8": 2,
+        "9": 2,
+        "11": 1
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 42
+      }
+    },
+    {
+      "country": "THE GAMBIA",
+      "method": "DISC DIFFUSION",
+      "n_rows": 36,
+      "values_as_written": {
+        "6": 16,
+        "15": 4,
+        "12": 3,
+        "13": 3,
+        "11": 2,
+        "18": 1,
+        "19": 1,
+        "20": 1,
+        "22": 1,
+        "23": 1,
+        "37": 1,
+        "38": 1,
+        "8": 1
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 36
+      }
+    },
+    {
+      "country": "THE GAMBIA",
+      "method": "ETEST",
+      "n_rows": 75,
+      "values_as_written": {
+        "0.19": 9,
+        "0.5": 9,
+        "0.125": 8,
+        "1": 8,
+        "4": 7,
+        "1.5": 6,
+        "8": 6,
+        "0.75": 5,
+        "2": 4,
+        "0.25": 3,
+        "0.38": 3,
+        "6": 3,
+        "3": 2,
+        "12": 1,
+        ">32": 1
+      },
+      "audit_actions": {
+        "unchanged": 75
+      }
+    },
+    {
+      "country": "TOGO",
+      "method": "BROTH DILUTION",
+      "n_rows": 99,
+      "values_as_written": {
+        "1": 25,
+        "8": 25,
+        "4": 20,
+        "0.25": 12,
+        "2": 12,
+        "0.5": 5
+      },
+      "audit_actions": {
+        "unchanged": 99
+      }
+    },
+    {
+      "country": "TOGO",
+      "method": "DISC DIFFUSION",
+      "n_rows": 7,
+      "values_as_written": {
+        "6": 7
+      },
+      "audit_actions": {
+        "quarantined_disc_zone": 7
+      }
+    },
+    {
+      "country": "TOGO",
+      "method": "ETEST",
+      "n_rows": 9,
+      "values_as_written": {
+        "1": 2,
+        "1.5": 2,
+        "6": 2,
+        "2": 1,
+        "3": 1,
+        "4": 1
+      },
+      "audit_actions": {
+        "unchanged": 9
+      }
+    },
+    {
+      "country": "TUNISIA",
+      "method": "DISC DIFFUSION",
+      "n_rows": 148,
+      "values_as_written": {
+        "S": 112,
+        "R": 26,
+        "I": 10
+      },
+      "audit_actions": {
+        "unchanged": 148
+      }
+    },
+    {
+      "country": "UNITED STATES",
+      "method": "BROTH DILUTION",
+      "n_rows": 1432,
+      "values_as_written": {
+        "0.25": 653,
+        "4": 162,
+        "0.5": 99,
+        "0.12": 90,
+        "8": 87,
+        "<=0.12": 81,
+        "2": 72,
+        "1": 64,
+        ">4": 56,
+        ">8": 32,
+        "<0.12": 26,
+        "S": 9,
+        "<0.25": 1
+      },
+      "audit_actions": {
+        "unchanged": 1432
+      }
+    }
+  ]
+}
