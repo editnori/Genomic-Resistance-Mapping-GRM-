@@ -3742,9 +3742,10 @@ fn analyze_species_as(
                     );
                 }
                 if let Some(bcfg) = crate::learn::bundle_report::learn_config() {
-                    let removed = crate::learn::bundle_report::remove_dataset_outputs(
+                    let removed = crate::learn::bundle_report::remove_dataset_outputs_for_seed(
                         &bcfg.out_dir,
                         &spec.id,
+                        cfg.seed,
                     )?;
                     if removed > 0 {
                         eprintln!(

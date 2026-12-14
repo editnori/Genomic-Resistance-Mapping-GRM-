@@ -330,12 +330,19 @@ pub fn remove_assigned_output(
 }
 
 /// Removes only this run's drawn bundle-report outputs (`random`, `lineage`,
+/// `final`) for `(dataset, seed)` from `dir`, verifying `format == FORMAT` and
+/// matching metadata before deleting each file.
+pub fn remove_dataset_outputs_for_seed(dir: &Path, dataset: &str, seed: u64) -> Result<usize> {
+    remove_dataset_outputs_for(dir, dataset, seed, &DRAWN_SCHEMES)
+}
+
+/// Removes only this run's drawn bundle-report outputs (`random`, `lineage`,
 /// `final`) for `dataset` at the active evaluation seed (defaulting to
 /// `EvalConfig::default().seed` when no run seed was recorded) from `dir`,
 /// verifying `format == FORMAT` and matching metadata before deleting each
 /// file.
 pub fn remove_dataset_outputs(dir: &Path, dataset: &str) -> Result<usize> {
-    remove_dataset_outputs_for(dir, dataset, active_seed(), &DRAWN_SCHEMES)
+    remove_dataset_outputs_for_seed(dir, dataset, active_seed())
 }
 
 /// Stable, unique, permutation-invariant canonical k-mer name for each row of

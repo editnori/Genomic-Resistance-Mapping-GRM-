@@ -876,8 +876,9 @@ pub use cli::{
     assigned_file_name, dataset_feature_names, enabled, file_name, install_learn_config,
     is_exact_twin_filter_active, learn_config, outputs_exist_drawn, outputs_exist_drawn_matching,
     prespecified_tied_universe, remove_assigned_output, remove_dataset_outputs,
-    remove_dataset_outputs_for, run_standalone, run_standalone_spec, set_active_seed,
-    validate_band, write_assigned_report, write_drawn_reports,
+    remove_dataset_outputs_for, remove_dataset_outputs_for_seed, run_standalone,
+    run_standalone_spec, set_active_seed, validate_band, write_assigned_report,
+    write_drawn_reports,
 };
 
 #[cfg(test)]

@@ -555,6 +555,7 @@ src/lib.rs learn::bundle_report::tests::near_scores_retain_exact_counts_and_band
 src/lib.rs learn::bundle_report::tests::optional_companions_read_all_five_displays_and_leave_model_json_untouched
 src/lib.rs learn::bundle_report::tests::outputs_exist_drawn_and_assigned_file_name_behavior
 src/lib.rs learn::bundle_report::tests::outputs_exist_drawn_matching_validates_provenance_and_writer_round_trip
+src/lib.rs learn::bundle_report::tests::remove_dataset_outputs_for_seed_drops_only_active_seed_without_prior_write
 src/lib.rs learn::bundle_report::tests::remove_dataset_outputs_prunes_only_matching_dataset_bundle_files
 src/lib.rs learn::bundle_report::tests::renaming_features_produces_identical_bundle_partitions
 src/lib.rs learn::bundle_report::tests::sensitivity_companion_requires_the_same_display_roster

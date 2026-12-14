@@ -1779,6 +1779,44 @@ fn remove_dataset_outputs_prunes_only_matching_dataset_bundle_files() {
 }
 
 #[test]
+fn remove_dataset_outputs_for_seed_drops_only_active_seed_without_prior_write() {
+    let dir = tempfile::tempdir().unwrap();
+    // Simulate a `--seed 7 --exp-bundle-report DIR` run where a dataset is
+    // dropped before any write path sets the thread-local ACTIVE_SEED.
+    let _guard = install_learn_config(LearnBundleConfig {
+        out_dir: dir.path().to_path_buf(),
+        band: 0.95,
+        tie_check: false,
+    })
+    .unwrap();
+    let write_bundle = |name: &str, scheme: &str, seed: u64| {
+        let val = serde_json::json!({
+            "format": FORMAT,
+            "dataset": "sp__abx",
+            "scheme": scheme,
+            "seed": seed,
+            "fold_file_sha256": serde_json::Value::Null,
+        });
+        std::fs::write(dir.path().join(name), serde_json::to_vec(&val).unwrap()).unwrap();
+    };
+    let s42_random = file_name("sp__abx", "random", 42);
+    let s42_final = file_name("sp__abx", "final", 42);
+    let s7_random = file_name("sp__abx", "random", 7);
+    let s7_final = file_name("sp__abx", "final", 7);
+    write_bundle(&s42_random, "random", 42);
+    write_bundle(&s42_final, "final", 42);
+    write_bundle(&s7_random, "random", 7);
+    write_bundle(&s7_final, "final", 7);
+
+    let removed = remove_dataset_outputs_for_seed(dir.path(), "sp__abx", 7).unwrap();
+    assert_eq!(removed, 2);
+    assert!(!dir.path().join(&s7_random).exists());
+    assert!(!dir.path().join(&s7_final).exists());
+    assert!(dir.path().join(&s42_random).exists());
+    assert!(dir.path().join(&s42_final).exists());
+}
+
+#[test]
 fn complete_linkage_near_groups_prevent_chaining_and_report_min_similarity() {
     // 6-node chain on 120 samples: row k is active on (1 + k)..=(40 + k).
     // Pairwise minority Jaccard for distance d = |a - b| is (40 - d) / (40 + d):
