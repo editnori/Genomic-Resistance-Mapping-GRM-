@@ -27,6 +27,7 @@ pub mod kset;
 pub mod layout;
 pub mod learn;
 pub mod matrix;
+pub mod mic_forensics;
 pub mod panels;
 pub mod predict;
 pub mod probes;

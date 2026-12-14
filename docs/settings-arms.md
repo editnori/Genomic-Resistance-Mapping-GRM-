@@ -45,9 +45,43 @@ Each inner fit is a fold file fit, so its candidates come from its own inner tra
 ## The flags
 
 - `--exp-settings FILE` (with `--fold-file`): fits the trials of FILE, format `grm-c5-settings-1`, on the fold file's partition, each trial's learners at their own settings, and writes per trial `<fold-out>/<dataset>.<scheme>.t<trial>.json`, format `grm-c5-trial-1`: the fold file result's fields for the learners fitted, the trial's settings, and each learner's calls per fold at 0.5 and at every cutoff FILE gives. FILE also gives the fits' base seed and the groups the fits' own tuning keeps whole, `lineage` or `copies`. A learner whose fit fails is written as failed with its reason, and the others go on.
+- `--exp-study-file FILE` (optional, with `--exp-settings`): genome-to-study/BioProject mapping file for `staged_resid`'s multi-study non-concentration gate, either JSONL (plain or `.gz`, reading `genome_id` and `bioproject_accession` / `study` / `group`) or two-column TSV (`genome_id\tgroup`). When omitted, `staged_resid` automatically extracts `bioproject_accession` from `bvbrc/genomes.jsonl` when present, falling back to a single study only when no cohort genome carries one.
 - `--exp-settings-folds DIR`: after a dataset's evaluation, writes `DIR/<dataset>.<scheme>-s<seed>.folds.json`, format `grm-c5-folds-1`: each genome's outer fold and, per outer fold, its inner fold inside T_f, with each genome's lineage and class. It changes no fit, score or report; it stands beside `--exp-pick`.
 
-Both need `--force`, so a kept report can never skip them. Each refuses beside the other and beside `--learner-seed`, the `--exp-tie-*` options, `--exp-null-refit`, `--exp-mic`, `--exp-cohort`, `--exp-inputs` and block C4's `--exp-screen` and `--exp-floor`; `--exp-settings` also refuses `--exp-pick`. Both files hold genome ids, as the reviewed study plans do, and stay on the machine that made them.
+Both need `--force`, so a kept report can never skip them. Each refuses beside the other and beside `--learner-seed`, the `--exp-tie-*` options, `--exp-null-refit`, `--exp-mic`, `--exp-cohort` and block C4's `--exp-screen` and `--exp-floor`; `--exp-settings-folds` also refuses `--exp-inputs`, while `--exp-settings` refuses `--exp-pick` and may stand beside `--exp-inputs` (writing `<fold-out>/<dataset>.<scheme>.inputs.json` without `--exp-pick`) and `--exp-study-file`. The folds file and study mapping files hold genome ids, as the reviewed study plans do, and stay on the machine that made them.
+
+## The staged-residual arm
+
+A trial may also name `staged_resid`, beside the five learners or alone. It is no learner of the release. `grm learn` without `--exp-settings`, every report, every fold file result and a trial that does not name it are unchanged, and it has no `release` setting. Its code is `src/learn/staged_resid.rs`.
+
+```json
+"staged_resid": {"concept_rows": "auto", "guardrail_policy": "zero_recall_regression", "near_tie_threshold": 0.8}
+```
+
+| Value | Meaning |
+|---|---|
+| `concept_rows` | Either a non-negative integer or `"auto"`: how many leading rows of the matrix are known-concept columns. `"auto"` takes the active program input arm's leading program-row count (`--exp-inputs k31-program` or `--exp-inputs program`, where `input_arms` places program rows first before deduplicated K31 rows), or `0` on plain K31 and non-program arms (`k31-counts`, `k31-aa`, `unitigs`). Explicit integer counts remain accepted (0 for a plain K31 matrix). Stage 1 fits those rows alone. Stage 2 fits the other rows on what stage 1 leaves unexplained, and only the rows that pass its gates |
+| `guardrail_policy` | `zero_recall_regression` keeps stage 2 only when it catches no fewer resistant genomes on the fit's own holdout. `{"balanced_utility": {"max_recall_drop": 0.15, "min_spec_to_recall_ratio": 2.0, "min_bacc_gain": 0.015}}` allows a bounded drop that a larger specificity gain pays for |
+| `near_tie_threshold` | 0.5 to 1. A column makes no single-locus claim while another column's carriers have at least this Jaccard similarity to its own on the fit's genomes |
+
+The file's `tuning` has to be `lineage`: the arm's within-lineage gate and its holdout read the lineage groups. The arm reads the whole matrix and not the fold's candidates, because the candidates keep one row of each training pattern and the arm has to report the rows that are tied.
+
+Its row of a trial result holds what any learner's row holds, and `staged_resid`: one report per outer fold, format `grm-staged-resid-v3`. A report names matrix rows as `row_<n>` and holds no genome id and no score per genome:
+
+- `known_concept`: the concept rows stage 1 uses;
+- `candidate_bundle`: each column stage 2 splits on, with its exact ties, `identifiable_single_locus`, `near_tie_neighbors` (every other column at Jaccard 0.80 or more, most similar first) and `near_tie_bands` (how many of them reach 0.975, 0.95, 0.90, 0.85 and 0.80);
+- `ambiguous_abstention`: how many genomes get no call, and whether the guardrail removed stage 2;
+- `quarantined`: columns with a strong raw signal that a gate stopped, each with the gate;
+- `guardrail`: the policy and the holdout figures it judged.
+
+Two checks hold a column back that the first version let through. Both are tested on generated cohorts in `src/learn/eval.rs`, through the fit a trial runs.
+
+| Check | Without it | With it |
+|---|---|---|
+| A column carried by, or absent from, under a tenth of the fit's genomes also has to pass an exact stratified hypergeometric tail, at the level its z floor stands for | A noise column passed every gate in 35 of 100 null cohorts of 600 training genomes and 800 rare noise columns | 2 of 100, under the nominal 5 |
+| A bundle lists its near ties down to Jaccard 0.80 and claims a single locus only with none | With the claim cut at 0.95, 327 single-locus claims on columns at Jaccard 0.90 to 0.96 to a cause, in 50 of 50 folds | 0 claims in 50 folds |
+
+Wiring and limits in `grm learn`: `--exp-settings` may be paired with `--exp-inputs` (for example `--exp-inputs k31-program --exp-program-tables DIR`) without `--exp-pick`; `input_arms` places the program concept rows first (`0..program_rows`) and deduplicated K31 rows after, so `"concept_rows": "auto"` routes program columns to Stage 1 (`x_concepts`) and K31 columns to Stage 2 (`x_residual`). Per-genome study ids are read from `--exp-study-file` when supplied or from `bioproject_accession` in `bvbrc/genomes.jsonl` otherwise (falling back to a single study only when no study ids exist), so the multi-study non-concentration gate and Leave-One-Study-Out residual z-score run whenever at least two studies with at least two fitting genomes exist in `train`. With a concept block the arm still copies the residual rows once per fit. Passing synthetic software and planted-fault tests checks implementation wiring and synthetic gate behavior only; it is neither retrospective real-data validation nor biological or causal proof, and no real-data evaluation of `staged_resid` has been read.
 
 ## The driver
 
@@ -81,7 +115,7 @@ The run script was rehearsed on the same box with *Pseudomonas aeruginosa* and p
 
 ## Tests and planted faults
 
-`src/learn/settings.rs` holds 9 SYNTHETIC tests and `src/main.rs` two more on the flags. `tests/c5_settings` holds 39 SYNTHETIC tests of the driver (against a fake `grm`), the scorer, the lists, the expected results and the texts the fault runner plants in, each of which must occur once in its file. `scripts/c5-settings/planted_faults.py` plants each fault below in a copy of the tree and runs the test meant to catch it, which must fail.
+`src/learn/settings.rs` holds 11 SYNTHETIC tests and `src/main.rs` two more on the flags. `tests/c5_settings` holds 39 SYNTHETIC tests of the driver (against a fake `grm`), the scorer, the lists, the expected results and the texts the fault runner plants in, each of which must occur once in its file. `scripts/c5-settings/planted_faults.py` plants each fault below in a copy of the tree and runs the test meant to catch it, which must fail.
 
 | Fault | Caught by |
 |---|---|
@@ -101,4 +135,4 @@ All 14 plants were caught on 23 Nov 2026, and each test passes with no fault pla
 
 ## What it does not do
 
-It reads no sealed, held-out, clinical or spent test set: neither the outside-study genomes, nor the other-database genomes, nor the later-records set. It finds, names and ranks no resistance marker; a choices file holds settings and counts only. It changes no default, report, release rule or the site.
+It reads no sealed, held-out, clinical or spent test set: neither the outside-study genomes, nor the other-database genomes, nor the later-records set. The search and the cutoff find, name and rank no resistance marker; a choices file holds settings and counts only. A trial that names the staged-residual arm does list matrix rows in its fold reports, as associations with the reported label inside one public database and not as causes. It changes no default, report, release rule or the site.

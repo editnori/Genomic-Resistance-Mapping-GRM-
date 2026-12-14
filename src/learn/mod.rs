@@ -5,6 +5,9 @@
 //! may look at samples outside its training mask; that includes feature
 //! screening, which is why `screen` takes the mask.
 
+pub mod bundle_report;
+pub mod burden_neighborhood;
+pub mod delta_mic_sister;
 pub mod eval;
 pub mod foldfile;
 pub mod gbt;
@@ -13,12 +16,15 @@ pub mod lasso;
 pub mod mic_aft_linear;
 pub mod micplan;
 pub mod null_refit;
+pub mod phylogeny;
 pub mod planned;
 pub mod scm;
 pub mod screen_arm;
 pub mod selective;
 pub mod settings;
+pub mod staged_resid;
 pub mod tie;
+pub mod tobit_mic;
 pub mod tree;
 
 use crate::bits::{self, BitMatrix, Bits};

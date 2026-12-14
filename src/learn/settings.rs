@@ -31,12 +31,25 @@
 //! under, and the lasso's path of `n_lambdas` points with its holdout
 //! choosing the penalty. The forest, boosting and the lasso screen their own
 //! fitting genomes to `screened_features`, as the release does.
+//!
+//! A trial may also name `staged_resid`, the staged-residual arm
+//! (`staged_resid`), which is no learner of the release and has no `release`
+//! setting. Its setting gives the count of leading matrix rows that are
+//! known-concept columns (either an integer or `"auto"`, which takes the active
+//! program input arm's leading program block size, or 0 on plain K31), the
+//! guardrail policy and the near-tie threshold. It reads the lineage groups,
+//! so its file's `tuning` is `lineage`, and receives per-genome study ids when
+//! supplied so the multi-study non-concentration gate runs when at least two
+//! studies are present on training genomes. Its row of a trial result also
+//! holds one report per outer fold, which names matrix rows: known concepts,
+//! candidate bundles with their near ties, abstentions and quarantined columns.
 
 use super::eval::{
     self, AssignedPlan, EvalConfig, FitFn, FoldModel, FoldScm, LEARNERS, LassoContext, Role,
-    Scored, SplitResult,
+    STAGED_RESID, Scored, SplitResult,
 };
 use super::scm::{self, Kind};
+use super::staged_resid::{DatasetAttributionReport, GuardrailPolicy, StagedResidConfig};
 use super::training_folds;
 use super::tree::{self, ForestParams, TreeParams};
 use crate::bits::{BitMatrix, Bits};
@@ -92,6 +105,68 @@ pub struct SettingsFile {
     pub trials: Vec<Trial>,
 }
 
+/// How many leading matrix rows `staged_resid` treats as its Stage-1
+/// known-concept block: either a fixed integer count (0 for a plain K31
+/// matrix) or `"auto"`, which picks the active program input arm's leading
+/// program/concept block size (`input_arms::concept_rows`), or 0 when running
+/// on plain K31 or a non-program arm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConceptRows {
+    Auto,
+    Fixed(usize),
+}
+
+impl ConceptRows {
+    pub fn resolve(self, auto_concept_rows: usize) -> usize {
+        match self {
+            ConceptRows::Auto => auto_concept_rows,
+            ConceptRows::Fixed(n) => n,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ConceptRows {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = ConceptRows;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a non-negative integer or \"auto\"")
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                let n = usize::try_from(v)
+                    .map_err(|_| E::custom(format!("concept_rows {v} overflows usize")))?;
+                Ok(ConceptRows::Fixed(n))
+            }
+
+            fn visit_str<E>(self, s: &str) -> std::result::Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                if s == "auto" {
+                    Ok(ConceptRows::Auto)
+                } else {
+                    Err(E::invalid_value(
+                        serde::de::Unexpected::Str(s),
+                        &"a non-negative integer or \"auto\"",
+                    ))
+                }
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
 /// One learner's setting, checked against its space.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Setting {
@@ -123,6 +198,23 @@ pub enum Setting {
     Lasso {
         n_lambdas: usize,
     },
+    /// The staged-residual arm (`staged_resid`).
+    StagedResid {
+        /// The matrix's leading rows that are known-concept columns: a fixed
+        /// count (0 for a K31 matrix) or `Auto` to pick the program block size
+        /// from `input_arms`.
+        concept_rows: ConceptRows,
+        guardrail_policy: GuardrailPolicy,
+        near_tie_threshold: f64,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StagedResidIn {
+    concept_rows: ConceptRows,
+    guardrail_policy: GuardrailPolicy,
+    near_tie_threshold: f64,
 }
 
 #[derive(Deserialize)]
@@ -176,12 +268,47 @@ fn within<T: PartialOrd + std::fmt::Display + Copy>(name: &str, v: T, lo: T, hi:
 
 /// `learner`'s setting from `value`: the text `release`, or every value of
 /// the learner's space in `scripts/hyperopt/protocol.py`, each inside it.
+/// The staged-residual arm has no release setting and takes its own three
+/// values.
 pub fn parse_setting(learner: &str, value: &serde_json::Value) -> Result<Setting> {
     if value.as_str() == Some("release") {
+        ensure!(
+            learner != STAGED_RESID,
+            "{STAGED_RESID} is no learner of the release and has no release setting"
+        );
         return Ok(Setting::Release);
     }
     let v = value.clone();
     let parsed = match learner {
+        STAGED_RESID => {
+            let s: StagedResidIn = serde_json::from_value(v)?;
+            within(
+                "staged_resid near_tie_threshold",
+                s.near_tie_threshold,
+                0.5,
+                1.0,
+            )?;
+            if let GuardrailPolicy::BalancedUtility {
+                max_recall_drop,
+                min_spec_to_recall_ratio,
+                min_bacc_gain,
+            } = s.guardrail_policy
+            {
+                within("staged_resid max_recall_drop", max_recall_drop, 0.0, 1.0)?;
+                within(
+                    "staged_resid min_spec_to_recall_ratio",
+                    min_spec_to_recall_ratio,
+                    0.0,
+                    100.0,
+                )?;
+                within("staged_resid min_bacc_gain", min_bacc_gain, 0.0, 1.0)?;
+            }
+            Setting::StagedResid {
+                concept_rows: s.concept_rows,
+                guardrail_policy: s.guardrail_policy,
+                near_tie_threshold: s.near_tie_threshold,
+            }
+        }
         "scm" => {
             let s: ScmIn = serde_json::from_value(v)?;
             within("scm p", s.p, 0.1, 10.0)?;
@@ -257,9 +384,11 @@ fn good_cutoff(c: f64) -> bool {
 }
 
 /// Reads and checks a settings file: its format, at least one trial, trial
-/// ids each once, each learner a learner of the release with a setting
-/// inside its space, and each cutoff inside (0, 1) and of a learner the
-/// trial fits.
+/// ids each once, each learner a learner of the release or the
+/// staged-residual arm with a setting inside its space, and each cutoff
+/// inside (0, 1) and of a learner the trial fits. A file that names the
+/// staged-residual arm has `tuning` `lineage`, since the arm's within-lineage
+/// gate reads the lineage groups.
 pub fn parse(bytes: &[u8]) -> Result<Loaded> {
     let file: SettingsFile = serde_json::from_slice(bytes).context("settings file")?;
     ensure!(
@@ -283,11 +412,16 @@ pub fn parse(bytes: &[u8]) -> Result<Loaded> {
         );
         for name in trial.learners.keys() {
             ensure!(
-                LEARNERS.contains(&name.as_str()),
+                LEARNERS.contains(&name.as_str()) || name == STAGED_RESID,
                 "trial {}: {name:?} is not a learner",
                 trial.id
             );
         }
+        ensure!(
+            !trial.learners.contains_key(STAGED_RESID) || file.tuning == Tuning::Lineage,
+            "trial {}: {STAGED_RESID} needs tuning \"lineage\"",
+            trial.id
+        );
         for (name, &c) in &trial.cutoffs {
             ensure!(
                 trial.learners.contains_key(name),
@@ -301,7 +435,7 @@ pub fn parse(bytes: &[u8]) -> Result<Loaded> {
             );
         }
         let mut row = Vec::new();
-        for learner in LEARNERS {
+        for learner in LEARNERS.into_iter().chain([STAGED_RESID]) {
             if let Some(value) = trial.learners.get(learner) {
                 let s = parse_setting(learner, value)
                     .with_context(|| format!("trial {} {learner}", trial.id))?;
@@ -320,6 +454,11 @@ pub fn parse(bytes: &[u8]) -> Result<Loaded> {
 static TRIALS: OnceLock<Loaded> = OnceLock::new();
 static FOLDS: OnceLock<PathBuf> = OnceLock::new();
 
+#[cfg(test)]
+thread_local! {
+    static TEST_TRIALS: std::cell::RefCell<Option<Loaded>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Turns the trials on for this process from the settings file at `path`.
 pub fn enable_trials(path: &Path) -> Result<()> {
     let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
@@ -330,8 +469,26 @@ pub fn enable_trials(path: &Path) -> Result<()> {
 }
 
 /// The settings file `enable_trials` loaded, when on.
-pub fn trials() -> Option<&'static Loaded> {
-    TRIALS.get()
+pub fn trials() -> Option<Loaded> {
+    #[cfg(test)]
+    if let Some(loaded) = TEST_TRIALS.with(|t| t.borrow().clone()) {
+        return Some(loaded);
+    }
+    TRIALS.get().cloned()
+}
+
+/// Runs `f` with `loaded` as this thread's settings trials: tests only.
+#[cfg(test)]
+pub(crate) fn with_trials<T>(loaded: Loaded, f: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_TRIALS.with(|t| *t.borrow_mut() = None);
+        }
+    }
+    TEST_TRIALS.with(|t| *t.borrow_mut() = Some(loaded));
+    let _reset = Reset;
+    f()
 }
 
 /// Turns the folds writer on for this process; `dir` is created if missing.
@@ -349,14 +506,19 @@ pub fn folds_dir() -> Option<&'static Path> {
 
 /// One learner's fit at `setting` on one outer fold, seeded as `fit_fold`
 /// seeds it: every partition and draw from `fold_seed(cfg.seed, fold)`.
+/// `x` holds the fold's candidates and `dataset` the matrix they were chosen
+/// from, which the staged-residual arm fits (`eval::fit_staged_resid`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fit_setting(
     setting: &Setting,
     learner: &str,
     x: &BitMatrix,
+    dataset: &BitMatrix,
     y: &Bits,
     train: &Bits,
     groups: Option<&[u32]>,
+    studies: Option<&[u32]>,
+    auto_concept_rows: usize,
     cfg: &EvalConfig,
     context: LassoContext<'_>,
 ) -> Result<(Scored, FoldModel)> {
@@ -367,6 +529,25 @@ pub(crate) fn fit_setting(
     match (learner, setting) {
         (_, Setting::Release) => {
             eval::fit_seeded(learner, x, y, train, groups, cfg, seed, seed, context)
+        }
+        (
+            STAGED_RESID,
+            &Setting::StagedResid {
+                concept_rows,
+                guardrail_policy,
+                near_tie_threshold,
+            },
+        ) => {
+            let concept_rows = concept_rows.resolve(auto_concept_rows);
+            let base = StagedResidConfig::default();
+            let arm = StagedResidConfig {
+                seed,
+                guardrail_policy,
+                near_tie_threshold,
+                near_tie_report_floor: base.near_tie_report_floor.min(near_tie_threshold),
+                ..base
+            };
+            eval::fit_staged_resid(dataset, concept_rows, y, train, groups, studies, &arm)
         }
         ("scm", &Setting::Scm { kind, p, max_rules }) => {
             let m = scm::fit(x, y, train, kind, p, max_rules, false);
@@ -488,6 +669,10 @@ pub struct TrialLearner {
     /// Calls per fold at 0.5 and at every cutoff named, cutoffs ascending.
     pub calls: Vec<CutoffCalls>,
     pub seconds: f64,
+    /// The staged-residual arm's report per outer fold, which names matrix
+    /// rows. Absent on every other learner's row and on a failed fit's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged_resid: Option<Vec<DatasetAttributionReport>>,
 }
 
 /// What one trial writes: counts, settings and reasons, no genome id.
@@ -549,6 +734,54 @@ pub fn run_trials(
     loaded: &Loaded,
     fold_file_sha256: &str,
 ) -> Result<Vec<TrialResult>> {
+    run_trials_with(
+        dataset,
+        scheme,
+        x,
+        y,
+        groups,
+        None,
+        None,
+        duplicates,
+        roles,
+        folds,
+        base,
+        loaded,
+        fold_file_sha256,
+    )
+}
+
+/// `run_trials` with optional per-genome study ids (`studies`, plumbed into
+/// `staged_resid`'s multi-study non-concentration gate) and optional
+/// `auto_concept_rows` count (used when `staged_resid` sets
+/// `"concept_rows": "auto"`; when `None`, falls back to
+/// `input_arms::concept_rows(dataset).unwrap_or(0)`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_trials_with(
+    dataset: &str,
+    scheme: &str,
+    x: &BitMatrix,
+    y: &Bits,
+    groups: &[u32],
+    studies: Option<&[u32]>,
+    auto_concept_rows: Option<usize>,
+    duplicates: &[Vec<usize>],
+    roles: &[Role],
+    folds: usize,
+    base: &EvalConfig,
+    loaded: &Loaded,
+    fold_file_sha256: &str,
+) -> Result<Vec<TrialResult>> {
+    if let Some(s) = studies {
+        ensure!(
+            s.len() == x.cols,
+            "studies length {} differs from {} samples",
+            s.len(),
+            x.cols
+        );
+    }
+    let resolved_auto =
+        auto_concept_rows.unwrap_or_else(|| crate::input_arms::concept_rows(dataset).unwrap_or(0));
     let file = &loaded.file;
     let cfg = EvalConfig {
         seed: file.seed,
@@ -571,8 +804,21 @@ pub fn run_trials(
                 .collect();
             cutoffs.sort_by(f64::total_cmp);
             cutoffs.dedup();
-            let fit: FitFn<'_> =
-                &|l, x, y, train, g, c, ctx| fit_setting(setting, l, x, y, train, g, c, ctx);
+            let fit: FitFn<'_> = &|l, x, dataset, y, train, g, c, ctx| {
+                fit_setting(
+                    setting,
+                    l,
+                    x,
+                    dataset,
+                    y,
+                    train,
+                    g,
+                    studies,
+                    resolved_auto,
+                    c,
+                    ctx,
+                )
+            };
             let names = [*learner];
             let plan = AssignedPlan {
                 learners: &names,
@@ -619,6 +865,7 @@ pub fn run_trials(
                             &cutoffs,
                         ),
                         seconds,
+                        staged_resid: (!a.staged_resid.is_empty()).then_some(a.staged_resid),
                     }
                 }
                 Err(e) => TrialLearner {
@@ -633,6 +880,7 @@ pub fn run_trials(
                     no_call_susceptible: 0,
                     calls: vec![],
                     seconds,
+                    staged_resid: None,
                 },
             });
         }
@@ -1311,5 +1559,254 @@ mod tests {
         }
         assert!(parse(br#"{"format":"x","seed":1,"tuning":"copies","trials":[{"id":0,"learners":{"rf":"release"}}]}"#).is_err());
         assert!(parse(&settings_json(1, "copies", SAMPLED)).is_ok());
+    }
+
+    const STAGED: &str = r#"[{"id":3,"learners":{
+        "gbt":"release",
+        "staged_resid":{"concept_rows":2,"guardrail_policy":"zero_recall_regression","near_tie_threshold":0.8}}},
+        {"id":4,"learners":{
+        "staged_resid":{"concept_rows":0,"guardrail_policy":"zero_recall_regression","near_tie_threshold":0.8}}}]"#;
+
+    /// A trial that names the staged-residual arm fits it after the
+    /// release's learners and writes its report per fold; a row of any other
+    /// learner has no such field.
+    #[test]
+    fn a_trial_fits_the_staged_residual_arm_and_writes_its_fold_reports() {
+        let (x, y, groups) = fixture();
+        let folds: Vec<usize> = (0..96).map(|i| (i / 4) % 3).collect();
+        let trials = run(
+            &x,
+            &y,
+            &groups,
+            &roles_from(&folds),
+            3,
+            &settings_json(5, "lineage", STAGED),
+        );
+        // With no concept block, as on a K31 matrix, stage 1 is empty and
+        // the report lists no known concept.
+        let k31 = &trials[1].learners[0];
+        assert_eq!(k31.status, "ok", "{:?}", k31.reason);
+        for r in k31.staged_resid.as_ref().unwrap() {
+            assert!(r.known_concept.is_empty());
+            assert_eq!(r.stage1_complexity, 0);
+        }
+        let trial = &trials[0];
+        let names: Vec<&str> = trial.learners.iter().map(|l| l.learner.as_str()).collect();
+        assert_eq!(names, ["gbt", STAGED_RESID]);
+        let arm = &trial.learners[1];
+        assert_eq!(arm.status, "ok", "{:?}", arm.reason);
+        assert_eq!(arm.fold_balanced_accuracy.len(), 3);
+        let reports = arm.staged_resid.as_ref().unwrap();
+        assert_eq!(reports.len(), 3);
+        for r in reports {
+            assert_eq!(r.guardrail.policy, "zero_recall_regression");
+            assert_eq!(r.near_tie_threshold, 0.8);
+            // Rows 0 and 1 are the concept block and carry the label.
+            assert!(r.known_concept.iter().all(|c| c.feature_id < 2));
+            assert!(!r.known_concept.is_empty());
+        }
+        let json = serde_json::to_value(trial).unwrap();
+        assert!(json["learners"][0].get("staged_resid").is_none());
+        let written = &json["learners"][1]["staged_resid"][0];
+        for key in [
+            "known_concept",
+            "candidate_bundle",
+            "ambiguous_abstention",
+            "quarantined",
+        ] {
+            assert!(written.get(key).is_some(), "{key}");
+        }
+    }
+
+    #[test]
+    fn the_staged_residual_arm_needs_lineage_tuning_and_its_own_setting() {
+        let copies = parse(&settings_json(5, "copies", STAGED)).unwrap_err();
+        assert!(format!("{copies:#}").contains("needs tuning"), "{copies:#}");
+        let release = r#"[{"id":0,"learners":{"staged_resid":"release"}}]"#;
+        let refused = parse(&settings_json(5, "lineage", release)).unwrap_err();
+        assert!(
+            format!("{refused:#}").contains("no release setting"),
+            "{refused:#}"
+        );
+        let low = r#"[{"id":0,"learners":{"staged_resid":{"concept_rows":0,"guardrail_policy":"zero_recall_regression","near_tie_threshold":0.3}}}]"#;
+        let outside = parse(&settings_json(5, "lineage", low)).unwrap_err();
+        assert!(
+            format!("{outside:#}").contains("outside its space"),
+            "{outside:#}"
+        );
+        let balanced = r#"[{"id":0,"learners":{"staged_resid":{"concept_rows":0,"guardrail_policy":{"balanced_utility":{"max_recall_drop":0.15,"min_spec_to_recall_ratio":2.0,"min_bacc_gain":0.015}},"near_tie_threshold":0.8}}}]"#;
+        let loaded = parse(&settings_json(5, "lineage", balanced)).unwrap();
+        assert!(matches!(
+            loaded.settings[0][0],
+            (
+                STAGED_RESID,
+                Setting::StagedResid {
+                    concept_rows: ConceptRows::Fixed(0),
+                    guardrail_policy: GuardrailPolicy::BalancedUtility { .. },
+                    ..
+                }
+            )
+        ));
+    }
+
+    #[test]
+    fn staged_resid_concept_rows_parses_auto_and_integers_and_rejects_invalid() {
+        let auto_json = r#"[{"id":0,"learners":{"staged_resid":{"concept_rows":"auto","guardrail_policy":"zero_recall_regression","near_tie_threshold":0.8}}}]"#;
+        let loaded = parse(&settings_json(5, "lineage", auto_json)).unwrap();
+        assert!(matches!(
+            loaded.settings[0][0],
+            (
+                STAGED_RESID,
+                Setting::StagedResid {
+                    concept_rows: ConceptRows::Auto,
+                    ..
+                }
+            )
+        ));
+        assert_eq!(ConceptRows::Auto.resolve(7), 7);
+        assert_eq!(ConceptRows::Auto.resolve(0), 0);
+        assert_eq!(ConceptRows::Fixed(3).resolve(7), 3);
+
+        for bad in [r#""manual""#, r#""""#, "-1", "1.5", "true", "null"] {
+            let s = format!(
+                r#"[{{"id":0,"learners":{{"staged_resid":{{"concept_rows":{bad},"guardrail_policy":"zero_recall_regression","near_tie_threshold":0.8}}}}}}]"#
+            );
+            assert!(
+                parse(&settings_json(5, "lineage", &s)).is_err(),
+                "expected concept_rows={bad} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_concept_rows_and_studies_plumb_through_run_trials_with() {
+        use crate::learn::staged_resid::QuarantineReason;
+        use rand::{Rng, SeedableRng};
+        use rand_chacha::ChaCha8Rng;
+
+        let mut rng = ChaCha8Rng::seed_from_u64(8181);
+        let n = 480;
+        let studies: Vec<u32> = (0..n).map(|i| (i / 120) as u32).collect();
+        let groups: Vec<u32> = (0..n).map(|i| (i % 16) as u32).collect();
+        fn make_col(n: usize, mut f: impl FnMut(usize) -> bool) -> Bits {
+            Bits::from_indices(n, (0..n).filter(|&i| f(i)))
+        }
+        let c0 = make_col(n, |_| rng.random_bool(0.20));
+        let c1 = make_col(n, |_| rng.random_bool(0.18));
+        let true_var = make_col(n, |_| rng.random_bool(0.25));
+        let mirage = make_col(n, |i| studies[i] == 0 && rng.random_bool(0.50));
+        let y = make_col(n, |i| {
+            (c0.contains(i) || true_var.contains(i) || mirage.contains(i)) ^ rng.random_bool(0.02)
+        });
+        let mut x = BitMatrix::with_cols(n);
+        for row in [&c0, &c1, &true_var, &mirage] {
+            x.push_row(row.words());
+        }
+        for _ in 0..40 {
+            let noise = make_col(n, |_| rng.random_bool(0.25));
+            x.push_row(noise.words());
+        }
+        let folds = crate::learn::grouped_folds(&y, &groups, 4, 7);
+        let roles = roles_from(&folds);
+        let auto_trial = r#"[{"id":1,"learners":{"staged_resid":{"concept_rows":"auto","guardrail_policy":"zero_recall_regression","near_tie_threshold":0.8}}}]"#;
+        let loaded = parse(&settings_json(42, "lineage", auto_trial)).unwrap();
+
+        // With auto_concept_rows = Some(2) and studies = Some(&studies):
+        // Stage 1 fits rows 0..2, true multi-study variant (row 2) passes, and
+        // single-study mirage (row 3) is quarantined as SingleStudyMirage.
+        let got = run_trials_with(
+            "fixture__staged",
+            "plan",
+            &x,
+            &y,
+            &groups,
+            Some(&studies),
+            Some(2),
+            &[],
+            &roles,
+            4,
+            &EvalConfig::default(),
+            &loaded,
+            "0",
+        )
+        .unwrap();
+        let arm = &got[0].learners[0];
+        assert_eq!(arm.status, "ok", "{:?}", arm.reason);
+        let reports = arm.staged_resid.as_ref().unwrap();
+        assert_eq!(reports.len(), 4);
+        for r in reports {
+            assert!(r.stage1_complexity > 0);
+            assert!(
+                r.known_concept.iter().any(|k| k.feature_id == 0)
+                    && r.known_concept.iter().all(|k| k.feature_id < 2),
+                "Stage 1 must fit leading concept rows only: {:?}",
+                r.known_concept
+            );
+            assert!(
+                r.candidate_bundle
+                    .iter()
+                    .any(|b| b.members.iter().any(|m| m.feature_id == 2)
+                        && b.gate_audit.carrier_studies >= 2),
+                "true multi-study variant row 2 must enter candidate_bundle"
+            );
+            assert!(
+                r.candidate_bundle
+                    .iter()
+                    .all(|b| !b.members.iter().any(|m| m.feature_id == 3)),
+                "single-study mirage row 3 must not enter candidate_bundle"
+            );
+            assert!(
+                r.quarantined.iter().any(|q| {
+                    q.representative == 3
+                        && q.gate_audit
+                            .quarantine_reasons
+                            .contains(&QuarantineReason::SingleStudyMirage)
+                }),
+                "single-study mirage row 3 must be quarantined as SingleStudyMirage"
+            );
+        }
+
+        // Plain K31 (`auto_concept_rows = None` with no active input arm) resolves
+        // `"auto"` to 0 so Stage 1 stays empty.
+        let plain = run_trials_with(
+            "fixture__plain_k31",
+            "plan",
+            &x,
+            &y,
+            &groups,
+            Some(&studies),
+            None,
+            &[],
+            &roles,
+            4,
+            &EvalConfig::default(),
+            &loaded,
+            "0",
+        )
+        .unwrap();
+        for r in plain[0].learners[0].staged_resid.as_ref().unwrap() {
+            assert_eq!(r.stage1_complexity, 0);
+            assert!(r.known_concept.is_empty());
+        }
+
+        // Mismatched studies length is refused before any fit runs.
+        let bad_studies = vec![0u32; n - 1];
+        let err = run_trials_with(
+            "fixture__staged",
+            "plan",
+            &x,
+            &y,
+            &groups,
+            Some(&bad_studies),
+            Some(2),
+            &[],
+            &roles,
+            4,
+            &EvalConfig::default(),
+            &loaded,
+            "0",
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("studies length"), "{err:#}");
     }
 }
