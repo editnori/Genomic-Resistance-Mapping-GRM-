@@ -168,27 +168,52 @@ fn near_scores_retain_exact_counts_and_bands_include_their_boundaries() {
 }
 
 #[test]
-fn near_groups_are_connected_components_and_fixed_before_seeing_displays() {
+fn near_groups_are_complete_link_and_fixed_before_seeing_displays() {
     // B bridges A and C at 0.95 (sim(A, B) = sim(B, C) = 19/20 = 0.95,
-    // sim(A, C) = 18/20 = 0.90). Connected components merge {A, B, C} at 0.95
-    // regardless of name order or whether B is displayed, while excluding B
-    // from `tied` keeps A and C apart at 0.95 and merges them at 0.90.
+    // sim(A, C) = 18/20 = 0.90). Complete-linkage grouping keeps A and C apart
+    // at 0.95 even when B is in the frozen tied universe, and merges all three
+    // only at 0.90 where every pair satisfies >= 0.90.
     let mut x = BitMatrix::with_cols(41);
     for r in [2..=20, 1..=20, 1..=19] {
         x.push_row(Bits::from_indices(41, r).words());
     }
     let labels = ["C".into(), "B".into(), "A".into()];
     let d = BundleDictionary::new(&x, &Bits::ones(41), &labels, 0, &[0, 1, 2], 0.95).unwrap();
-    // Displaying only C and A (without B) still sees them connected at 0.95
-    // because B is in the frozen tied universe, and separate at 0.975.
+    // Displaying C and A stays apart at 0.975 and 0.95, and merges at 0.90.
     let r = d.report(&[vec![0], vec![2]]).unwrap();
     assert_eq!(r.near_bundle_jaccard[0].overlap.mean, Some(0.0));
-    assert_eq!(r.near_bundle_jaccard[1].overlap.mean, Some(1.0));
-    // Without B in `tied`, A and C are 18/20 = 0.90: apart at 0.95, merged at 0.90.
-    let d_no_b = BundleDictionary::new(&x, &Bits::ones(41), &labels, 0, &[0, 2], 0.95).unwrap();
-    let r_no_b = d_no_b.report(&[vec![0], vec![2]]).unwrap();
-    assert_eq!(r_no_b.near_bundle_jaccard[1].overlap.mean, Some(0.0));
-    assert_eq!(r_no_b.near_bundle_jaccard[2].overlap.mean, Some(1.0));
+    assert_eq!(r.near_bundle_jaccard[1].overlap.mean, Some(0.0));
+    assert_eq!(r.near_bundle_jaccard[2].overlap.mean, Some(1.0));
+    assert_eq!(r.near_bundle_jaccard[0].min_pairwise_similarity, Some(1.0));
+    approx(r.near_bundle_jaccard[1].min_pairwise_similarity, 0.95);
+    approx(r.near_bundle_jaccard[2].min_pairwise_similarity, 0.90);
+    // At 0.95, B pairs with A (min pairwise sim = 0.95) and C stays a singleton (1.0).
+    assert_eq!(r.near_bundles.len(), 2);
+    assert_eq!(r.near_bundles[0].members, ["A", "B"]);
+    assert_eq!(r.near_bundles[0].exact_classes, 2);
+    approx(Some(r.near_bundles[0].min_pairwise_similarity), 0.95);
+    assert_eq!(r.near_bundles[1].members, ["C"]);
+    assert_eq!(r.near_bundles[1].exact_classes, 1);
+    assert_eq!(r.near_bundles[1].min_pairwise_similarity, 1.0);
+    // B joins A at 0.95, leaving C out even when A is not displayed.
+    assert_eq!(
+        d.report(&[vec![1], vec![0]]).unwrap().near_bundle_jaccard[1]
+            .overlap
+            .mean,
+        Some(0.0)
+    );
+    assert_eq!(
+        d.report(&[vec![1], vec![0]]).unwrap().near_bundle_jaccard[2]
+            .overlap
+            .mean,
+        Some(1.0)
+    );
+    assert_eq!(
+        d.report(&[vec![1], vec![2]]).unwrap().near_bundle_jaccard[1]
+            .overlap
+            .mean,
+        Some(1.0)
+    );
     // Pairwise neighborhoods still disclose both close peers for B.
     assert_eq!(d.bundles(&[1]).unwrap()[0].neighborhoods[1].peers, 2);
 }
@@ -563,7 +588,8 @@ fn trace(learner: &'static str, rule: TieRule, splits: u64, tied_splits: u64) ->
             },
         },
     };
-    serde_json::from_slice(&serde_json::to_vec(&rec).unwrap()).unwrap()
+    let (_, mut captured) = tie::capture_splits(|| tie::record(&rec));
+    captured.pop().unwrap()
 }
 
 #[test]
@@ -678,12 +704,20 @@ fn trace_round_trip_preserves_models_and_reports_actual_split_counts() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("trace.jsonl");
     tie::start_trace(&file).unwrap();
-    assert_eq!(rules.map(run), plain);
+    let (traced, traces) = tie::capture_splits(|| rules.map(run));
+    assert_eq!(traced, plain);
     let lines = std::fs::read_to_string(file).unwrap();
-    let traces = lines
+    let json_lines: Vec<serde_json::Value> = lines
         .lines()
-        .map(|line| serde_json::from_str::<TraceSplits>(line).unwrap())
-        .collect::<Vec<_>>();
+        .map(|line| {
+            assert!(
+                !line.contains("split_ties"),
+                "legacy trace line must not contain split_ties: {line}"
+            );
+            serde_json::from_str::<serde_json::Value>(line).unwrap()
+        })
+        .collect();
+    assert_eq!(json_lines.len(), 6);
     assert_eq!(traces.len(), 6);
     for rule in rules {
         for (name, n) in [("cart", 1), ("rf", 3), ("gbt", 2)] {
@@ -759,6 +793,8 @@ fn standalone_spec_supports_dense_sparse_and_base64_matrices_identically() {
         learners: None,
         scheme: Some("synthetic".into()),
         tie_sensitivity: None,
+        cohort_feature_count: None,
+        subset_note: None,
     });
     let sparse_out = run(BundleReportSpec {
         n_samples: x.cols,
@@ -776,6 +812,8 @@ fn standalone_spec_supports_dense_sparse_and_base64_matrices_identically() {
         learners: None,
         scheme: Some("synthetic".into()),
         tie_sensitivity: None,
+        cohort_feature_count: None,
+        subset_note: None,
     });
     let b64_out = run(BundleReportSpec {
         n_samples: x.cols,
@@ -793,6 +831,8 @@ fn standalone_spec_supports_dense_sparse_and_base64_matrices_identically() {
         learners: None,
         scheme: Some("synthetic".into()),
         tie_sensitivity: None,
+        cohort_feature_count: None,
+        subset_note: None,
     });
     assert_eq!(dense_out, sparse_out);
     assert_eq!(dense_out, b64_out);
@@ -838,6 +878,8 @@ fn standalone_spec_is_row_permutation_invariant() {
                 learners: None,
                 scheme: None,
                 tie_sensitivity: None,
+                cohort_feature_count: None,
+                subset_note: None,
             },
             None,
         )
@@ -1540,6 +1582,8 @@ fn standalone_spec_accepts_six_learner_splits_with_catalog() {
                     ],
                     trace_files: vec![],
                 }),
+                cohort_feature_count: None,
+                subset_note: None,
             },
             None,
         )
@@ -1565,33 +1609,428 @@ fn standalone_spec_accepts_six_learner_splits_with_catalog() {
 
 #[test]
 fn remove_dataset_outputs_prunes_only_matching_dataset_bundle_files() {
+    fn write_bundle(
+        dir: &std::path::Path,
+        name: &str,
+        format: &str,
+        dataset: &str,
+        scheme: &str,
+        seed: u64,
+        fold_sha: Option<&str>,
+    ) {
+        let mut doc = serde_json::json!({
+            "format": format,
+            "dataset": dataset,
+            "scheme": scheme,
+            "seed": seed,
+            "learners": [],
+        });
+        if let Some(sha) = fold_sha {
+            let obj = doc.as_object_mut().unwrap();
+            obj.insert("fold_file_sha256".into(), sha.into());
+        }
+        std::fs::write(dir.join(name), serde_json::to_vec(&doc).unwrap()).unwrap();
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("does_not_exist");
     assert_eq!(remove_dataset_outputs(&missing, "sp__abx").unwrap(), 0);
 
-    let to_remove = [
-        file_name("sp__abx", "random", 42),
-        file_name("sp__abx", "final", 42),
-        assigned_file_name("sp__abx", "study", 42, "0123456789abcdef"),
-    ];
-    let to_keep = [
-        file_name("sp__abx2", "random", 42),
-        "sp__abx.random-s42.selective.json".to_string(),
-        "sp__abx.extra.dot-s42.bundles.json".to_string(),
-        "README.txt".to_string(),
-    ];
-    for name in to_remove.iter().chain(&to_keep) {
+    // (a) Real FORMAT bundles matching the active default seed (42): DELETED.
+    let active_random = file_name("sp__abx", "random", 42);
+    let active_final = file_name("sp__abx", "final", 42);
+    write_bundle(
+        dir.path(),
+        &active_random,
+        FORMAT,
+        "sp__abx",
+        "random",
+        42,
+        None,
+    );
+    write_bundle(
+        dir.path(),
+        &active_final,
+        FORMAT,
+        "sp__abx",
+        "final",
+        42,
+        None,
+    );
+
+    // (b) Another seed's real FORMAT bundle (seed 7): PRESERVED.
+    let other_seed = file_name("sp__abx", "random", 7);
+    write_bundle(
+        dir.path(),
+        &other_seed,
+        FORMAT,
+        "sp__abx",
+        "random",
+        7,
+        None,
+    );
+
+    // (c) Fold-file real FORMAT bundles (seed 42): PRESERVED.
+    let fold_file_study = assigned_file_name("sp__abx", "study", 42, "0123456789abcdef");
+    let fold_file_random = assigned_file_name("sp__abx", "random", 42, "0123456789abcdef");
+    write_bundle(
+        dir.path(),
+        &fold_file_study,
+        FORMAT,
+        "sp__abx",
+        "study",
+        42,
+        Some("0123456789abcdef"),
+    );
+    write_bundle(
+        dir.path(),
+        &fold_file_random,
+        FORMAT,
+        "sp__abx",
+        "random",
+        42,
+        Some("0123456789abcdef"),
+    );
+
+    // (d) Standalone `{}` file at a matching drawn filename and a standalone-format
+    // bundle: BOTH PRESERVED.
+    let empty_lineage = file_name("sp__abx", "lineage", 42);
+    std::fs::write(dir.path().join(&empty_lineage), b"{}").unwrap();
+    let standalone_other = "sp__abx.custom-s42.bundles.json".to_string();
+    write_bundle(
+        dir.path(),
+        &standalone_other,
+        STANDALONE_FORMAT,
+        "sp__abx",
+        "custom",
+        42,
+        None,
+    );
+
+    // Unrelated dataset and non-bundle files: PRESERVED.
+    let other_dataset = file_name("sp__abx2", "random", 42);
+    write_bundle(
+        dir.path(),
+        &other_dataset,
+        FORMAT,
+        "sp__abx2",
+        "random",
+        42,
+        None,
+    );
+    let selective_file = "sp__abx.random-s42.selective.json".to_string();
+    let extra_dot_file = "sp__abx.extra.dot-s42.bundles.json".to_string();
+    let readme_file = "README.txt".to_string();
+    for name in [&selective_file, &extra_dot_file, &readme_file] {
         std::fs::write(dir.path().join(name), b"{}").unwrap();
     }
 
     let removed = remove_dataset_outputs(dir.path(), "sp__abx").unwrap();
-    assert_eq!(removed, 3);
-    for name in &to_remove {
-        assert!(!dir.path().join(name).exists(), "{name} still exists");
+    assert_eq!(removed, 2);
+    assert!(!dir.path().join(&active_random).exists());
+    assert!(!dir.path().join(&active_final).exists());
+
+    for keep in [
+        &other_seed,
+        &fold_file_study,
+        &fold_file_random,
+        &empty_lineage,
+        &standalone_other,
+        &other_dataset,
+        &selective_file,
+        &extra_dot_file,
+        &readme_file,
+    ] {
+        assert!(dir.path().join(keep).exists(), "{keep} should stay");
     }
-    for name in &to_keep {
-        assert!(dir.path().join(name).exists(), "{name} should stay");
+    assert_eq!(remove_dataset_outputs(dir.path(), "sp__abx").unwrap(), 0);
+
+    // Replacing lineage s42 with a STANDALONE_FORMAT file still preserves it.
+    write_bundle(
+        dir.path(),
+        &empty_lineage,
+        STANDALONE_FORMAT,
+        "sp__abx",
+        "lineage",
+        42,
+        None,
+    );
+    assert_eq!(remove_dataset_outputs(dir.path(), "sp__abx").unwrap(), 0);
+    assert!(dir.path().join(&empty_lineage).exists());
+
+    // Scoped seed-7 cleanup deletes only seed-7's drawn bundle and keeps
+    // fold-file and other-dataset outputs intact.
+    let removed_s7 = remove_dataset_outputs_for(dir.path(), "sp__abx", 7, &DRAWN_SCHEMES).unwrap();
+    assert_eq!(removed_s7, 1);
+    assert!(!dir.path().join(&other_seed).exists());
+    assert!(dir.path().join(&fold_file_study).exists());
+    assert!(dir.path().join(&other_dataset).exists());
+
+    // Assigned cleanup deletes only the exact matching fold-file bundle.
+    assert!(
+        !remove_assigned_output(dir.path(), "sp__abx", "study", 42, "wrongsha00000000").unwrap()
+    );
+    assert!(dir.path().join(&fold_file_study).exists());
+    assert!(
+        remove_assigned_output(dir.path(), "sp__abx", "study", 42, "0123456789abcdef").unwrap()
+    );
+    assert!(!dir.path().join(&fold_file_study).exists());
+    assert!(dir.path().join(&fold_file_random).exists());
+}
+
+#[test]
+fn complete_linkage_near_groups_prevent_chaining_and_report_min_similarity() {
+    // 6-node chain on 120 samples: row k is active on (1 + k)..=(40 + k).
+    // Pairwise minority Jaccard for distance d = |a - b| is (40 - d) / (40 + d):
+    //   d = 1: 39/41 = 0.9512 >= 0.95
+    //   d = 2: 38/42 = 0.9048 >= 0.90 (< 0.95)
+    //   d = 3: 37/43 = 0.8605 >= 0.85 (< 0.90)
+    //   d = 4: 36/44 = 0.8182 < 0.85
+    //   d = 5: 35/45 = 0.7778 < 0.85
+    let n = 120;
+    let mut x = BitMatrix::with_cols(n);
+    for k in 0..6usize {
+        x.push_row(Bits::from_indices(n, (1 + k)..=(40 + k)).words());
     }
-    let removed_again = remove_dataset_outputs(dir.path(), "sp__abx").unwrap();
-    assert_eq!(removed_again, 0);
+    let labels = names(x.rows);
+    let fit = Bits::ones(n);
+    let tied: Vec<u32> = (0..x.rows as u32).collect();
+    let d = BundleDictionary::new(&x, &fit, &labels, 0, &tied, 0.95).unwrap();
+
+    // Endpoints r0 and r5 have similarity 35/45 < 0.85 and must never merge at any band.
+    let end_rep = d.report(&[vec![0], vec![5]]).unwrap();
+    for bo in &end_rep.near_bundle_jaccard {
+        assert_eq!(bo.overlap.mean, Some(0.0), "band {}", bo.band);
+    }
+
+    // Every near group at every band must satisfy complete-linkage diameter >= band
+    // and report its exact min_pairwise_similarity (1.0 for singletons).
+    for band in BANDS {
+        let groups = d.near_bundles(band).unwrap();
+        let total_members: usize = groups.iter().map(|g| g.members.len()).sum();
+        assert_eq!(total_members, x.rows);
+        for g in &groups {
+            if g.exact_classes == 1 {
+                assert_eq!(g.min_pairwise_similarity, 1.0);
+            } else {
+                assert!(
+                    g.min_pairwise_similarity >= band,
+                    "band {band}: group {:?} min_sim {} < band",
+                    g.members,
+                    g.min_pairwise_similarity
+                );
+                let mut observed_min = 1.0_f64;
+                for (ai, a_name) in g.members.iter().enumerate() {
+                    let a_idx = labels.iter().position(|s| s == a_name).unwrap();
+                    let pa = &d.partitions[d.class[a_idx]];
+                    for b_name in &g.members[(ai + 1)..] {
+                        let b_idx = labels.iter().position(|s| s == b_name).unwrap();
+                        let pb = &d.partitions[d.class[b_idx]];
+                        let sim = pa.similarity(pb, n as u32).unwrap().jaccard;
+                        assert!(
+                            sim >= band,
+                            "band {band}: pair ({a_name}, {b_name}) sim {sim} < band"
+                        );
+                        observed_min = observed_min.min(sim);
+                    }
+                }
+                approx(Some(g.min_pairwise_similarity), observed_min);
+            }
+        }
+    }
+
+    // Complete-linkage groups are invariant to off_sample.
+    let ref_groups = d.near_bundles(0.95).unwrap();
+    for off in [1usize, 20, 45, 119] {
+        let d_off = BundleDictionary::new(&x, &fit, &labels, off, &tied, 0.95).unwrap();
+        assert_eq!(d_off.near_bundles(0.95).unwrap(), ref_groups);
+    }
+}
+
+#[test]
+fn tied_universe_policy_exposes_exact_twin_filter_and_cap_above_4096() {
+    use crate::learn::eval::{EvalConfig, Role};
+
+    let n = 16usize;
+    let fit = Bits::ones(n);
+
+    // 1. At or below TIED_UNIVERSE_CAP (4096): all_features, filter inactive.
+    let mut x_small = BitMatrix::with_cols(n);
+    for i in 1..=10u64 {
+        x_small.push_row(&[i << 1]);
+    }
+    let (tied_small, policy_small) = prespecified_tied_universe(&x_small, &fit, 0);
+    assert_eq!(policy_small, "all_features");
+    assert_eq!(tied_small.len(), 10);
+    assert!(!is_exact_twin_filter_active(policy_small));
+
+    // 2. Above TIED_UNIVERSE_CAP with <= 4096 exact-twin classes: exact_ties_only, filter active.
+    let mut x_above = BitMatrix::with_cols(n);
+    x_above.push_row(&[1u64 << 1]);
+    x_above.push_row(&[1u64 << 1]);
+    for i in 2..=(TIED_UNIVERSE_CAP as u64) {
+        x_above.push_row(&[i << 1]);
+    }
+    assert_eq!(x_above.rows, TIED_UNIVERSE_CAP + 1);
+    let (tied_above, policy_above) = prespecified_tied_universe(&x_above, &fit, 0);
+    assert_eq!(policy_above, "exact_ties_only");
+    assert_eq!(tied_above, vec![0, 1]);
+    assert!(is_exact_twin_filter_active(policy_above));
+
+    // 3. Above TIED_UNIVERSE_CAP with > 4096 exact-twin classes: empty_above_cap, filter active.
+    let mut x_huge = BitMatrix::with_cols(n);
+    for i in 1..=(TIED_UNIVERSE_CAP as u64 + 1) {
+        x_huge.push_row(&[i << 1]);
+        x_huge.push_row(&[i << 1]);
+    }
+    let (tied_huge, policy_huge) = prespecified_tied_universe(&x_huge, &fit, 0);
+    assert_eq!(policy_huge, "empty_above_cap");
+    assert!(tied_huge.is_empty());
+    assert!(is_exact_twin_filter_active(policy_huge));
+
+    // 4. Written DatasetBundleReport JSON carries exact_twin_filter_active and tied_universe_cap.
+    let x = board();
+    let y = Bits::from_indices(x.cols, 0..20);
+    let groups = vec![0u32; x.cols];
+    let labels = names(x.rows);
+    let dict = dictionary(&x, &labels);
+    let models = fold_models();
+    let finals = FinalModels {
+        scm: FinalScm {
+            kind: Kind::Conjunction,
+            p: 1.0,
+            cv_error: 0.0,
+            rules: models.scm[0].rules.clone(),
+            steps: vec![],
+            importance: vec![1.0],
+        },
+        cart: models.cart[0].clone(),
+        cart_depth: 1,
+        lasso: models.lasso[0].clone(),
+        lasso_fit: None,
+        rf_importance: models.rf[0].clone(),
+        gbt_importance: models.gbt[0].clone(),
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let bcfg = LearnBundleConfig {
+        out_dir: dir.path().to_path_buf(),
+        band: 0.95,
+        tie_check: false,
+    };
+    let cfg = EvalConfig {
+        seed: 42,
+        ..Default::default()
+    };
+
+    let drawn_paths = write_drawn_reports(
+        &bcfg,
+        &dict,
+        "exact_ties_only",
+        "sp__abx",
+        "sp",
+        "abx",
+        &x,
+        &y,
+        &groups,
+        &[],
+        3,
+        &cfg,
+        &[],
+        std::slice::from_ref(&models),
+        &finals,
+        None,
+    )
+    .unwrap();
+    for path in &drawn_paths {
+        let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(doc["tied_universe_policy"], "exact_ties_only");
+        assert_eq!(doc["exact_twin_filter_active"], true);
+        assert_eq!(doc["tied_universe_cap"], TIED_UNIVERSE_CAP);
+    }
+
+    let roles = vec![Role::Train; x.cols];
+    let assigned_path = write_assigned_report(
+        &bcfg,
+        &dict,
+        "all_features",
+        "sp__abx",
+        "sp",
+        "abx",
+        "0123456789abcdef",
+        &x,
+        &y,
+        &groups,
+        &[],
+        &roles,
+        &models,
+        &scored([0.5; 5]),
+        &[],
+        3,
+        &cfg,
+        None,
+    )
+    .unwrap();
+    let assigned_doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&assigned_path).unwrap()).unwrap();
+    assert_eq!(assigned_doc["tied_universe_policy"], "all_features");
+    assert_eq!(assigned_doc["exact_twin_filter_active"], false);
+    assert_eq!(assigned_doc["tied_universe_cap"], TIED_UNIVERSE_CAP);
+}
+
+#[test]
+fn standalone_spec_discloses_subset_cohort_feature_count_and_rejects_invalid() {
+    let base_json = || {
+        serde_json::json!({
+            "n_samples": 4,
+            "names": ["f0", "f1"],
+            "matrix_rows": [[1, 1, 0, 0], [0, 0, 1, 1]],
+            "displays": [[0], [1]]
+        })
+    };
+
+    // Without cohort_feature_count, subset fields are omitted cleanly.
+    let plain_spec: BundleReportSpec = serde_json::from_value(base_json()).unwrap();
+    let plain = run_standalone_spec(plain_spec, None).unwrap();
+    assert_eq!(plain.cohort_feature_count, None);
+    assert!(!plain.is_subset);
+    assert_eq!(plain.subset_note, None);
+    let plain_val = serde_json::to_value(&plain).unwrap();
+    assert!(plain_val.get("cohort_feature_count").is_none());
+    assert!(plain_val.get("is_subset").is_none());
+    assert!(plain_val.get("subset_note").is_none());
+
+    // Equal cohort_feature_count == names.len() is not a subset.
+    let mut full_json = base_json();
+    full_json["cohort_feature_count"] = 2.into();
+    let full_spec: BundleReportSpec = serde_json::from_value(full_json).unwrap();
+    let full = run_standalone_spec(full_spec, None).unwrap();
+    assert_eq!(full.cohort_feature_count, Some(2));
+    assert!(!full.is_subset);
+    let full_val = serde_json::to_value(&full).unwrap();
+    assert_eq!(full_val["cohort_feature_count"], 2);
+    assert!(full_val.get("is_subset").is_none());
+
+    // Larger cohort_feature_count discloses is_subset: true and carries subset_note.
+    let mut sub_json = base_json();
+    sub_json["cohort_feature_count"] = 203_131.into();
+    sub_json["subset_note"] = "top screened subset of full cohort".into();
+    let sub_spec: BundleReportSpec = serde_json::from_value(sub_json).unwrap();
+    let sub = run_standalone_spec(sub_spec, None).unwrap();
+    assert_eq!(sub.cohort_feature_count, Some(203_131));
+    assert!(sub.is_subset);
+    assert_eq!(
+        sub.subset_note.as_deref(),
+        Some("top screened subset of full cohort")
+    );
+    let sub_val = serde_json::to_value(&sub).unwrap();
+    assert_eq!(sub_val["feature_count"], 2);
+    assert_eq!(sub_val["cohort_feature_count"], 203_131);
+    assert_eq!(sub_val["is_subset"], true);
+    assert_eq!(sub_val["subset_note"], "top screened subset of full cohort");
+
+    // cohort_feature_count < names.len() is rejected.
+    let mut bad_json = base_json();
+    bad_json["cohort_feature_count"] = 1.into();
+    let bad_spec: BundleReportSpec = serde_json::from_value(bad_json).unwrap();
+    assert!(run_standalone_spec(bad_spec, None).is_err());
 }

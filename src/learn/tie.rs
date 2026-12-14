@@ -40,9 +40,11 @@
 //! fit: its nodes searched, the nodes where the two rules pick different
 //! features, and a digest of each tree. Tracing computes both rules' picks
 //! at every searched node but splits on the configured rule's, so a traced
-//! fit is the same model as an untraced one. The additional `split_ties`
-//! counts use actual splits, excluding searches that produced no split.
-//! [TraceSplits] reads just this part for a paired sensitivity report.
+//! fit is the same model as an untraced one. `FitRecord::split_ties` is
+//! skipped during JSON serialization so `--exp-tie-trace` lines stay
+//! byte-identical to the legacy trace format; [capture_splits] captures
+//! [TraceSplits] (including `split_ties`) in memory for paired sensitivity
+//! reports.
 
 use crate::bits::Bits;
 use crate::fnv::Fnv;
@@ -366,6 +368,9 @@ pub(crate) struct FitRecord {
     /// FNV-1a digest of each tree kept, in order.
     pub trees: Vec<String>,
     pub tally: Tally,
+    /// Captured in memory by `capture_splits`; skipped when serializing so
+    /// `--exp-tie-trace` lines remain byte-identical to the legacy trace format.
+    #[serde(skip_serializing)]
     pub split_ties: SplitTies,
 }
 
@@ -659,5 +664,46 @@ mod tests {
         });
         assert!(panicked.is_err());
         assert!(!tracing());
+    }
+
+    #[test]
+    fn fit_record_serialization_omits_split_ties() {
+        let rec = FitRecord {
+            learner: "cart",
+            objective: None,
+            rule: TieRule::Float,
+            seed: 42,
+            fit_samples: 120,
+            max_depth: 4,
+            rounds: None,
+            trees: vec!["0123456789abcdef".into()],
+            tally: Tally {
+                searched: 7,
+                exact_tied: 2,
+                differ_tie: 1,
+                differ_order: 0,
+                differ_partition: 0,
+            },
+            split_ties: SplitTies {
+                basis: TieBasis::BestExactGain,
+                splits: 5,
+                tied_splits: 2,
+            },
+        };
+        let json = serde_json::to_string(&rec).unwrap();
+        assert!(
+            !json.contains("split_ties"),
+            "FitRecord must not serialize split_ties: {json}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["learner"], "cart");
+        assert_eq!(parsed["rule"], "float");
+        assert_eq!(parsed["tally"]["searched"], 7);
+        assert!(parsed.get("split_ties").is_none());
+
+        // In-memory capture still preserves split_ties.
+        let (_, captured) = capture_splits(|| record(&rec));
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].split_ties, rec.split_ties);
     }
 }

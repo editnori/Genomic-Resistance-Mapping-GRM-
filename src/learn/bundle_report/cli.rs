@@ -22,7 +22,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -35,10 +35,20 @@ pub const STANDALONE_FORMAT: &str = "grm-bundle-report-standalone-v1";
 /// Default near-tie identifiability band for `--exp-bundle-band` and standalone specs.
 pub const DEFAULT_BAND: f64 = 0.95;
 
-/// Upper bound on prespecified tied partition classes for pairwise near-group
-/// clustering inside `grm learn --exp-bundle-report`. Exact bundles, near peers,
+/// Upper bound (4096) on prespecified tied partition classes for pairwise
+/// near-group clustering inside `grm learn --exp-bundle-report`.
+///
+/// When `x.rows <= TIED_UNIVERSE_CAP`, all matrix rows enter the tied universe
+/// (`tied_universe_policy = "all_features"`, `exact_twin_filter_active = false`).
+/// When `x.rows > TIED_UNIVERSE_CAP`, rows without an exact twin are excluded
+/// (`exact_twin_filter_active = true`): if at most 4096 exact-twin classes
+/// remain they form the tied universe (`"exact_ties_only"`), otherwise the tied
+/// universe is left empty (`"empty_above_cap"`). Exact bundles, near peers,
 /// neighborhoods, and all-name overlap scores still cover every matrix row.
 pub const TIED_UNIVERSE_CAP: usize = 4096;
+
+/// Drawn split schemes written by `grm learn --exp-bundle-report`.
+pub const DRAWN_SCHEMES: [&str; 3] = ["random", "lineage", "final"];
 
 /// Settings for an active `grm learn --exp-bundle-report` run.
 #[derive(Clone, Debug, PartialEq)]
@@ -50,18 +60,23 @@ pub struct LearnBundleConfig {
 
 thread_local! {
     static LEARN_CONFIG: RefCell<Option<LearnBundleConfig>> = const { RefCell::new(None) };
+    static ACTIVE_SEED: RefCell<Option<u64>> = const { RefCell::new(None) };
 }
 
 /// RAII guard that keeps a `grm learn --exp-bundle-report` configuration active
 /// on the current thread and restores the previous state on drop.
 pub struct LearnBundleGuard {
     prev: Option<LearnBundleConfig>,
+    prev_seed: Option<u64>,
 }
 
 impl Drop for LearnBundleGuard {
     fn drop(&mut self) {
         LEARN_CONFIG.with(|cell| {
             *cell.borrow_mut() = self.prev.take();
+        });
+        ACTIVE_SEED.with(|cell| {
+            *cell.borrow_mut() = self.prev_seed.take();
         });
     }
 }
@@ -81,7 +96,24 @@ pub fn install_learn_config(cfg: LearnBundleConfig) -> Result<LearnBundleGuard> 
     std::fs::create_dir_all(&cfg.out_dir)
         .with_context(|| format!("create {}", cfg.out_dir.display()))?;
     let prev = LEARN_CONFIG.with(|cell| cell.borrow_mut().replace(cfg));
-    Ok(LearnBundleGuard { prev })
+    let prev_seed = ACTIVE_SEED.with(|cell| cell.borrow_mut().take());
+    Ok(LearnBundleGuard { prev, prev_seed })
+}
+
+/// Records the active evaluation seed on this thread for scoped bundle cleanup
+/// when a [`LearnBundleConfig`] is installed.
+pub fn set_active_seed(seed: u64) {
+    if enabled() {
+        ACTIVE_SEED.with(|cell| {
+            *cell.borrow_mut() = Some(seed);
+        });
+    }
+}
+
+fn active_seed() -> u64 {
+    ACTIVE_SEED
+        .with(|cell| *cell.borrow())
+        .unwrap_or_else(|| EvalConfig::default().seed)
 }
 
 /// Active `grm learn --exp-bundle-report` configuration on this thread, if any.
@@ -192,6 +224,7 @@ pub fn outputs_exist_drawn_matching(
     screened_features: usize,
     min_support: usize,
 ) -> bool {
+    set_active_seed(seed);
     check_drawn_outputs(
         dir,
         dataset,
@@ -205,39 +238,104 @@ pub fn outputs_exist_drawn_matching(
     )
 }
 
-/// Removes all `<dataset>.<scheme>-s<seed>*.bundles.json` outputs for
-/// `dataset` from `dir`, returning how many files were removed.
-pub fn remove_dataset_outputs(dir: &Path, dataset: &str) -> Result<usize> {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-        Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
+fn is_writer_bundle_report(
+    path: &Path,
+    dataset: &str,
+    scheme: &str,
+    seed: u64,
+    expected_fold_sha: Option<&str>,
+) -> Result<bool> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),
     };
-    let prefix = format!("{dataset}.");
-    let suffix = ".bundles.json";
-    let mut matches = Vec::new();
-    for entry in entries {
-        let entry = entry.with_context(|| format!("read {}", dir.display()))?;
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if let Some(rest) = name_str.strip_prefix(&prefix)
-            && let Some(middle) = rest.strip_suffix(suffix)
-            && !middle.is_empty()
-            && !middle.contains('.')
-        {
-            matches.push(entry.path());
-        }
+    if !meta.file_type().is_file() {
+        return Ok(false);
     }
-    matches.sort();
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return Ok(false);
+    };
+    let fold_sha_matches = match expected_fold_sha {
+        Some(sha) => val["fold_file_sha256"].as_str() == Some(sha),
+        None => val["fold_file_sha256"].is_null(),
+    };
+    Ok(val["format"].as_str() == Some(FORMAT)
+        && val["dataset"].as_str() == Some(dataset)
+        && val["scheme"].as_str() == Some(scheme)
+        && val["seed"].as_u64() == Some(seed)
+        && fold_sha_matches)
+}
+
+/// Removes only drawn bundle-report files in `dir` matching exact
+/// `file_name(dataset, scheme, seed)` for `schemes`, after verifying each file
+/// parses as JSON with `format == FORMAT`, matching `(dataset, scheme, seed)`,
+/// and a null `fold_file_sha256`.
+///
+/// Preserves other seeds' bundles, `--fold-file` bundles, standalone outputs,
+/// non-matching JSON, and unrelated files.
+pub fn remove_dataset_outputs_for(
+    dir: &Path,
+    dataset: &str,
+    seed: u64,
+    schemes: &[&str],
+) -> Result<usize> {
+    match std::fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => bail!("{} is not a directory", dir.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e).with_context(|| format!("stat {}", dir.display())),
+    }
+    let unique_schemes: BTreeSet<&str> = schemes.iter().copied().collect();
     let mut removed = 0usize;
-    for path in matches {
-        if remove_if_present(&path).with_context(|| format!("remove {}", path.display()))? {
+    for scheme in unique_schemes {
+        let path = dir.join(file_name(dataset, scheme, seed));
+        if is_writer_bundle_report(&path, dataset, scheme, seed, None)?
+            && remove_if_present(&path).with_context(|| format!("remove {}", path.display()))?
+        {
             removed += 1;
         }
     }
     Ok(removed)
+}
+
+/// Removes the exact `--fold-file` bundle-report file matching
+/// `assigned_file_name(dataset, scheme, seed, fold_file_sha256)` in `dir` only
+/// after verifying its JSON has `format == FORMAT` and matching
+/// `(dataset, scheme, seed, fold_file_sha256)`.
+pub fn remove_assigned_output(
+    dir: &Path,
+    dataset: &str,
+    scheme: &str,
+    seed: u64,
+    fold_file_sha256: &str,
+) -> Result<bool> {
+    match std::fs::metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => bail!("{} is not a directory", dir.display()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(|| format!("stat {}", dir.display())),
+    }
+    let path = dir.join(assigned_file_name(dataset, scheme, seed, fold_file_sha256));
+    if is_writer_bundle_report(&path, dataset, scheme, seed, Some(fold_file_sha256))? {
+        remove_if_present(&path).with_context(|| format!("remove {}", path.display()))
+    } else {
+        Ok(false)
+    }
+}
+
+/// Removes only this run's drawn bundle-report outputs (`random`, `lineage`,
+/// `final`) for `dataset` at the active evaluation seed (defaulting to
+/// `EvalConfig::default().seed` when no run seed was recorded) from `dir`,
+/// verifying `format == FORMAT` and matching metadata before deleting each
+/// file.
+pub fn remove_dataset_outputs(dir: &Path, dataset: &str) -> Result<usize> {
+    remove_dataset_outputs_for(dir, dataset, active_seed(), &DRAWN_SCHEMES)
 }
 
 /// Stable, unique, permutation-invariant canonical k-mer name for each row of
@@ -264,8 +362,20 @@ pub fn dataset_feature_names(matrix: &FeatureMatrix, ds: &Dataset) -> Result<Vec
     Ok(names)
 }
 
+/// Returns `true` when `tied_universe_policy` indicates the `> TIED_UNIVERSE_CAP`
+/// (4096) exact-twin filter excluded rows without an exact twin from the
+/// prespecified tied universe.
+pub fn is_exact_twin_filter_active(tied_universe_policy: &str) -> bool {
+    tied_universe_policy != "all_features"
+}
+
 /// Label-free, permutation-invariant tied-universe selection fixed purely from
 /// `(x, fit, off_sample)` before any model is fitted or inspected.
+///
+/// Above [`TIED_UNIVERSE_CAP`] (4096) rows, the exact-twin filter activates and
+/// restricts the tied universe to rows belonging to an exact-twin class of size
+/// greater than 1 (`"exact_ties_only"`), or an empty universe if more than 4096
+/// exact-twin classes exist (`"empty_above_cap"`).
 pub fn prespecified_tied_universe(
     x: &BitMatrix,
     fit: &Bits,
@@ -297,6 +407,8 @@ pub struct PreparedDictionaryInputs {
     pub off_sample: usize,
     pub tied: Vec<u32>,
     pub tied_universe_policy: &'static str,
+    pub exact_twin_filter_active: bool,
+    pub tied_universe_cap: usize,
     pub band: f64,
 }
 
@@ -316,12 +428,15 @@ impl PreparedDictionaryInputs {
             .context("bundle report requires at least one sample in the reference mask")?;
         let names = dataset_feature_names(matrix, ds)?;
         let (tied, tied_universe_policy) = prespecified_tied_universe(&ds.x, &fit, off_sample);
+        let exact_twin_filter_active = is_exact_twin_filter_active(tied_universe_policy);
         Ok(Self {
             names,
             fit,
             off_sample,
             tied,
             tied_universe_policy,
+            exact_twin_filter_active,
+            tied_universe_cap: TIED_UNIVERSE_CAP,
             band,
         })
     }
@@ -354,6 +469,14 @@ pub struct DatasetBundleReport {
     pub tie_rule: TieRule,
     pub identifiability_band: f64,
     pub tied_universe_policy: &'static str,
+    /// True when the matrix exceeded `tied_universe_cap` (4096) and rows
+    /// without an exact twin were excluded from the prespecified tied universe.
+    #[serde(default)]
+    pub exact_twin_filter_active: bool,
+    /// Partition-class cap (`TIED_UNIVERSE_CAP`, 4096) governing when
+    /// `exact_twin_filter_active` triggers.
+    #[serde(default)]
+    pub tied_universe_cap: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fold_file_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -411,6 +534,7 @@ pub fn write_drawn_reports(
     finals: &FinalModels,
     companion_report_sha256: Option<String>,
 ) -> Result<Vec<PathBuf>> {
+    set_active_seed(cfg.seed);
     std::fs::create_dir_all(&bcfg.out_dir)
         .with_context(|| format!("create {}", bcfg.out_dir.display()))?;
     let mut written = Vec::with_capacity(fold_models.len() + 1);
@@ -458,6 +582,8 @@ pub fn write_drawn_reports(
             tie_rule: cfg.tie_rule,
             identifiability_band: bcfg.band,
             tied_universe_policy,
+            exact_twin_filter_active: is_exact_twin_filter_active(tied_universe_policy),
+            tied_universe_cap: TIED_UNIVERSE_CAP,
             fold_file_sha256: None,
             companion_report_sha256: companion_report_sha256.clone(),
             screened_features: Some(cfg.screened_features),
@@ -483,6 +609,8 @@ pub fn write_drawn_reports(
         tie_rule: cfg.tie_rule,
         identifiability_band: bcfg.band,
         tied_universe_policy,
+        exact_twin_filter_active: is_exact_twin_filter_active(tied_universe_policy),
+        tied_universe_cap: TIED_UNIVERSE_CAP,
         fold_file_sha256: None,
         companion_report_sha256,
         screened_features: Some(cfg.screened_features),
@@ -524,6 +652,7 @@ pub fn write_assigned_report(
     cfg: &EvalConfig,
     companion_report_sha256: Option<String>,
 ) -> Result<PathBuf> {
+    set_active_seed(cfg.seed);
     std::fs::create_dir_all(&bcfg.out_dir)
         .with_context(|| format!("create {}", bcfg.out_dir.display()))?;
     let mut split_report = fold_models.bundle_report(dictionary)?;
@@ -579,6 +708,8 @@ pub fn write_assigned_report(
         tie_rule: cfg.tie_rule,
         identifiability_band: bcfg.band,
         tied_universe_policy,
+        exact_twin_filter_active: is_exact_twin_filter_active(tied_universe_policy),
+        tied_universe_cap: TIED_UNIVERSE_CAP,
         fold_file_sha256: Some(fold_file_sha256.to_string()),
         companion_report_sha256,
         screened_features: Some(cfg.screened_features),
@@ -596,6 +727,10 @@ pub fn write_assigned_report(
 
 fn default_band() -> f64 {
     DEFAULT_BAND
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 /// One learner's fold displays in a standalone `grm bundle-report` spec.
@@ -619,8 +754,8 @@ pub struct TieSensitivitySpec {
     pub exact: SplitResult,
     #[serde(default)]
     pub traces: Vec<TraceSplits>,
-    /// Optional JSONL trace files (as `grm learn --exp-tie-trace` writes).
-    /// Relative paths resolve against the spec file's parent directory.
+    /// Optional JSONL files of `TraceSplits` records carrying `split_ties`
+    /// counts. Relative paths resolve against the spec file's parent directory.
     #[serde(default)]
     pub trace_files: Vec<PathBuf>,
 }
@@ -674,6 +809,13 @@ pub struct BundleReportSpec {
     /// Optional matched Float vs Exact split comparison and split-tie traces.
     #[serde(default)]
     pub tie_sensitivity: Option<TieSensitivitySpec>,
+    /// Optional total feature count of the full cohort when `names` supplies
+    /// only a subset of cohort features (must be `>= names.len()`).
+    #[serde(default)]
+    pub cohort_feature_count: Option<usize>,
+    /// Optional note explaining how a feature subset was constructed.
+    #[serde(default)]
+    pub subset_note: Option<String>,
 }
 
 /// One learner entry in a standalone multi-learner `grm bundle-report` output.
@@ -690,6 +832,12 @@ pub struct StandaloneBundleReport {
     pub format: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scheme: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cohort_feature_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_subset: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subset_note: Option<String>,
     #[serde(flatten)]
     pub report: Option<BundleReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -719,6 +867,15 @@ pub fn run_standalone_spec(
 ) -> Result<StandaloneBundleReport> {
     ensure!(spec.n_samples > 0, "n_samples must be at least 1");
     validate_band(spec.band)?;
+    if let Some(total) = spec.cohort_feature_count {
+        ensure!(
+            total >= spec.names.len(),
+            "cohort_feature_count ({total}) must be at least names length ({})",
+            spec.names.len()
+        );
+    }
+    let cohort_feature_count = spec.cohort_feature_count;
+    let is_subset = cohort_feature_count.is_some_and(|c| c > spec.names.len());
 
     let x = build_matrix(&spec)?;
     let fit = match &spec.fit_mask {
@@ -873,6 +1030,9 @@ pub fn run_standalone_spec(
     Ok(StandaloneBundleReport {
         format: STANDALONE_FORMAT.into(),
         scheme,
+        cohort_feature_count,
+        is_subset,
+        subset_note: spec.subset_note,
         report,
         learners,
         tie_sensitivity_summary,

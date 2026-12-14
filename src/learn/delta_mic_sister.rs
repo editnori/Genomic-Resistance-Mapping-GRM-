@@ -57,6 +57,12 @@ const FIT_PASSES: usize = 10;
 const MIN_RESIDUAL_DF: f64 = 8.0;
 /// Other tips a sample is compared with in the tree, when that many exist.
 const TREE_NEIGHBORS: usize = 3;
+/// Minimum carrier-tip Jaccard overlap for tagging a weaker declared finding
+/// as co-occurring with a stronger declared finding.
+const CO_OCCUR_JACCARD: f64 = 0.70;
+/// Minimum fraction of a weaker declared finding's contrast carrier tips
+/// covered by a stronger declared finding across shared origin subtrees.
+const CO_OCCUR_COVERAGE: f64 = 0.80;
 
 /// A log2 MIC known to lie in `(lo, hi]`. `lo` is `-inf` for a reading at or
 /// below the lowest well and `hi` is `+inf` for growth in the highest well.
@@ -170,6 +176,8 @@ pub struct PhylogenyTree {
     root: usize,
     /// Every node after its children.
     postorder: Vec<usize>,
+    /// Index of each node in `postorder`.
+    postorder_rank: Vec<usize>,
     /// Tips in depth-first order, so every clade is one run of it.
     tip_order: Vec<usize>,
     /// The run of `tip_order` under each node.
@@ -256,12 +264,17 @@ impl PhylogenyTree {
             postorder.len() == n_nodes,
             "the parents do not connect every node to the root"
         );
+        let mut postorder_rank = vec![0usize; n_nodes];
+        for (rank, &node) in postorder.iter().enumerate() {
+            postorder_rank[node] = rank;
+        }
         Ok(PhylogenyTree {
             n_tips,
             parent: parents.to_vec(),
             children,
             root,
             postorder,
+            postorder_rank,
             tip_order,
             span,
         })
@@ -350,6 +363,7 @@ impl PhylogenyTree {
         self.fitch_origins_with(|tip| carrier.contains(tip))
     }
 
+    #[cfg(test)]
     fn sides_with(
         &self,
         origin: Origin,
@@ -383,6 +397,7 @@ impl PhylogenyTree {
     }
 
     /// Bit-packed variant of `sides` backed by a [`Bits`] mask over tips.
+    #[cfg(test)]
     fn sides_bits(&self, origin: Origin, carrier: &Bits) -> Option<(Vec<usize>, Vec<usize>)> {
         assert!(
             carrier.len() >= self.n_tips,
@@ -391,6 +406,67 @@ impl PhylogenyTree {
             self.n_tips
         );
         self.sides_with(origin, |tip| carrier.contains(tip))
+    }
+
+    /// Tip-disjoint carrier and control sides across a feature's Fitch origins.
+    ///
+    /// Origins are processed bottom-up in post-order of each origin's parent
+    /// clade (deepest and smallest contrast clades first) while maintaining a
+    /// per-feature `used_tip` mask. Each origin may only draw unclaimed carrier
+    /// tips from its carrier subtree and unclaimed non-carrier tips from its
+    /// sister clade. Once an origin has at least one carrier tip and one
+    /// control tip, every tip used in that contrast is marked used so no
+    /// enclosing ancestor origin can reuse it.
+    fn disjoint_sides_for_origins(
+        &self,
+        mut origins: Vec<Origin>,
+        is_carrier: impl Fn(usize) -> bool,
+    ) -> Vec<(Origin, Vec<usize>, Vec<usize>)> {
+        origins.sort_by_key(|origin| {
+            let parent_rank =
+                self.parent[origin.node].map_or(usize::MAX, |parent| self.postorder_rank[parent]);
+            (parent_rank, self.tips_under(origin.node).len(), origin.node)
+        });
+        let mut used_tip = vec![false; self.n_tips];
+        let mut out = Vec::with_capacity(origins.len());
+        for origin in origins {
+            let Some(sister) = self.sibling(origin.node) else {
+                continue;
+            };
+            let (with_node, without_node) = match origin.kind {
+                OriginKind::Gain => (origin.node, sister),
+                OriginKind::Loss => (sister, origin.node),
+            };
+            let pick = |node: usize, state: bool| -> Vec<usize> {
+                let mut tips: Vec<usize> = self
+                    .tips_under(node)
+                    .iter()
+                    .copied()
+                    .filter(|&tip| !used_tip[tip] && is_carrier(tip) == state)
+                    .collect();
+                tips.sort_unstable();
+                tips
+            };
+            let carriers = pick(with_node, true);
+            let controls = pick(without_node, false);
+            if !carriers.is_empty() && !controls.is_empty() {
+                for &tip in &carriers {
+                    used_tip[tip] = true;
+                }
+                for &tip in &controls {
+                    used_tip[tip] = true;
+                }
+                out.push((origin, carriers, controls));
+            }
+        }
+        out
+    }
+
+    /// Tip-disjoint origin sides backed by a [`Bits`] mask over tips.
+    #[cfg(test)]
+    fn disjoint_origin_sides_bits(&self, carrier: &Bits) -> Vec<(Origin, Vec<usize>, Vec<usize>)> {
+        let origins = self.fitch_origins_bits(carrier);
+        self.disjoint_sides_for_origins(origins, |tip| carrier.contains(tip))
     }
 
     /// The tree with only the tips where `keep` is true. A node left with
@@ -541,6 +617,27 @@ pub struct DeltaMicFinding {
     /// read the carriers without lab confounding, `None` without observed
     /// carrier lab ids.
     pub cross_lab_replicated: Option<bool>,
+    /// Number of origin contrasts averaged into `delta_mic_log2` that used a
+    /// one-sided conservative plate-edge bound because at least one side lay
+    /// completely off the plate.
+    #[serde(default)]
+    pub n_censored_bound_contrasts: usize,
+    /// True when `n_censored_bound_contrasts > 0`, meaning `delta_mic_log2`
+    /// averages in one-sided conservative plate-edge bounds.
+    #[serde(default)]
+    pub delta_mic_is_bound: bool,
+    /// Stronger declared finding (larger `|t_stat|`, same direction) whose
+    /// carrier tips overlap heavily with this finding (`Jaccard >= 0.70` or
+    /// `>= 0.80` coverage of this finding's contrast carrier tips across shared
+    /// origin subtrees). Set to the feature index string by [`analyze`] and
+    /// resolved to the feature name by [`run_standalone_spec`].
+    #[serde(default)]
+    pub co_occurring_stronger_feature: Option<String>,
+    /// Overlap score in `[0.0, 1.0]` with `co_occurring_stronger_feature`
+    /// (maximum of carrier-tip Jaccard and shared-origin carrier coverage), or
+    /// `0.0` when `co_occurring_stronger_feature` is `None`.
+    #[serde(default)]
+    pub origin_overlap_with_stronger: f64,
 }
 
 /// Features with one and the same single origin. One origin cannot be
@@ -606,6 +703,10 @@ pub struct DeltaMicReport {
     pub n_downweighted_readings: usize,
     /// Assay standard deviation used, in dilutions.
     pub sigma_log2: f64,
+    /// True when `sigma_log2` hits the upper cap (`MAX_SIGMA = 3.0`, within
+    /// `1e-6`), flagging unusually high within-tip dispersion.
+    #[serde(default)]
+    pub assay_sd_at_cap: bool,
     pub n_features_tested: usize,
     /// Origin contrasts over all tested features.
     pub n_origins_tested: usize,
@@ -868,6 +969,7 @@ struct Readings {
 struct Contrast {
     delta: f64,
     variance: f64,
+    is_bound: bool,
 }
 
 impl Readings {
@@ -1046,7 +1148,8 @@ impl Readings {
         if !ordered {
             return None;
         }
-        let delta = if with.off_plate != No || without.off_plate != No {
+        let is_bound = with.off_plate != No || without.off_plate != No;
+        let delta = if is_bound {
             with.plate_edge - without.plate_edge
         } else {
             with.value - without.value
@@ -1054,6 +1157,7 @@ impl Readings {
         Some(Contrast {
             delta,
             variance: with.variance + without.variance,
+            is_bound,
         })
     }
 }
@@ -1196,6 +1300,7 @@ struct OriginTest {
     t: f64,
     p: f64,
     n_origins: usize,
+    n_censored_bound_contrasts: usize,
 }
 
 fn origin_test(feature: usize, contrasts: &[Contrast]) -> OriginTest {
@@ -1211,6 +1316,7 @@ fn origin_test(feature: usize, contrasts: &[Contrast]) -> OriginTest {
     let within = contrasts.iter().map(|c| c.variance).sum::<f64>() / k;
     let se = (between.max(within) / k).sqrt();
     let t = delta / se;
+    let n_censored_bound_contrasts = contrasts.iter().filter(|c| c.is_bound).count();
     OriginTest {
         feature,
         delta,
@@ -1218,6 +1324,68 @@ fn origin_test(feature: usize, contrasts: &[Contrast]) -> OriginTest {
         t,
         p: student_t_two_sided(t, k - 1.0),
         n_origins: contrasts.len(),
+        n_censored_bound_contrasts,
+    }
+}
+
+/// Tags declared findings that co-occur heavily with a stronger-`|t_stat|`
+/// declared finding in the same direction (e.g., MDR co-selected markers whose
+/// splits are not 100% identical to the primary locus).
+fn tag_co_occurring_findings(
+    findings: &mut [DeltaMicFinding],
+    carrier_bits: &[Bits],
+    contrast_carriers: &BTreeMap<usize, Bits>,
+) {
+    let ratio = |num: f64, den: f64| if den > 0.0 { num / den } else { 0.0 };
+    let tags: Vec<(Option<String>, f64)> = findings
+        .iter()
+        .map(|f| {
+            let f_all = &carrier_bits[f.feature];
+            let f_con = &contrast_carriers[&f.feature];
+            let f_t = f.t_stat.abs();
+            let mut best: Option<(f64, f64, f64, usize)> = None;
+            for other in findings.iter() {
+                if other.feature == f.feature || other.direction != f.direction {
+                    continue;
+                }
+                let o_t = other.t_stat.abs();
+                let strictly_stronger =
+                    o_t > f_t + 1e-12 || ((o_t - f_t).abs() <= 1e-12 && other.p_value < f.p_value);
+                if !strictly_stronger {
+                    continue;
+                }
+                let o_all = &carrier_bits[other.feature];
+                let o_con = &contrast_carriers[&other.feature];
+
+                let inter_all = f64::from(bits::and_count(f_all.words(), o_all.words()));
+                let union_all = f64::from(f_all.count()) + f64::from(o_all.count()) - inter_all;
+                let inter_con = f64::from(bits::and_count(f_con.words(), o_con.words()));
+                let union_con = f64::from(f_con.count()) + f64::from(o_con.count()) - inter_con;
+                let jaccard = ratio(inter_all, union_all).max(ratio(inter_con, union_con));
+                let coverage = ratio(inter_con, f64::from(f_con.count()));
+
+                if jaccard >= CO_OCCUR_JACCARD || coverage >= CO_OCCUR_COVERAGE {
+                    let overlap = jaccard.max(coverage);
+                    let ord = best.map(|(bt, bo, bp, bf)| {
+                        o_t.total_cmp(&bt)
+                            .then_with(|| overlap.total_cmp(&bo))
+                            .then_with(|| bp.total_cmp(&other.p_value))
+                            .then_with(|| bf.cmp(&other.feature))
+                    });
+                    if ord.is_none_or(std::cmp::Ordering::is_gt) {
+                        best = Some((o_t, overlap, other.p_value, other.feature));
+                    }
+                }
+            }
+            match best {
+                Some((_, overlap, _, feature)) => (Some(feature.to_string()), overlap),
+                None => (None, 0.0),
+            }
+        })
+        .collect();
+    for (finding, (co_feature, overlap)) in findings.iter_mut().zip(tags) {
+        finding.co_occurring_stronger_feature = co_feature;
+        finding.origin_overlap_with_stronger = overlap;
     }
 }
 
@@ -1310,15 +1478,13 @@ pub fn analyze(
             mask
         })
         .collect();
-    let origin_sides = |feature: usize| -> Vec<(Origin, Vec<usize>, Vec<usize>)> {
+    type DisjointOriginSides = Vec<(Origin, Vec<usize>, Vec<usize>)>;
+    let origin_sides = |feature: usize| -> (usize, DisjointOriginSides) {
         let carrier = &carrier_bits[feature];
-        tree.fitch_origins_bits(carrier)
-            .into_iter()
-            .filter_map(|origin| {
-                let (with, without) = tree.sides_bits(origin, carrier)?;
-                Some((origin, with, without))
-            })
-            .collect()
+        let origins = tree.fitch_origins_bits(carrier);
+        let n_raw = origins.len();
+        let sides = tree.disjoint_sides_for_origins(origins, |tip| carrier.contains(tip));
+        (n_raw, sides)
     };
 
     let fit = |reading: &dyn Fn(usize) -> MicInterval| {
@@ -1334,13 +1500,15 @@ pub fn analyze(
     let mut single: BTreeMap<(Vec<usize>, Vec<usize>), SingleOriginBundle> = BTreeMap::new();
     let mut n_origins_saturated = 0;
     for feature in 0..genotypes.rows {
-        let sides = origin_sides(feature);
+        let (n_raw_origins, sides) = origin_sides(feature);
         let contrasts: Vec<Contrast> = sides
             .iter()
             .filter_map(|(_, with, without)| primary.contrast(with, without))
             .collect();
         n_origins_saturated += sides.len() - contrasts.len();
-        if let ([(_, with, without)], [contrast]) = (sides.as_slice(), contrasts.as_slice()) {
+        if n_raw_origins == 1
+            && let ([(_, with, without)], [contrast]) = (sides.as_slice(), contrasts.as_slice())
+        {
             single
                 .entry((with.clone(), without.clone()))
                 .or_insert_with(|| SingleOriginBundle {
@@ -1353,7 +1521,7 @@ pub fn analyze(
                 })
                 .bundle_members
                 .push(feature);
-        } else if sides.len() > 1 && contrasts.len() >= config.min_origins {
+        } else if n_raw_origins > 1 && contrasts.len() >= config.min_origins {
             tests.push(origin_test(feature, &contrasts));
         }
     }
@@ -1397,13 +1565,15 @@ pub fn analyze(
 
     let mut findings = Vec::new();
     let mut lab_confounded_findings = Vec::new();
+    let mut contrast_carriers: BTreeMap<usize, Bits> = BTreeMap::new();
     let mut summary = Explanation1Vs2Summary::default();
     for test in tests
         .iter()
         .zip(&passes)
         .filter_map(|(t, &pass)| pass.then_some(t))
     {
-        let sides: Vec<_> = origin_sides(test.feature)
+        let (_, raw_sides) = origin_sides(test.feature);
+        let sides: Vec<_> = raw_sides
             .into_iter()
             .filter_map(|(origin, with, without)| {
                 let contrast = primary.contrast(&with, &without)?;
@@ -1430,6 +1600,7 @@ pub fn analyze(
             .collect();
         all_with.sort_unstable();
         all_with.dedup();
+        contrast_carriers.insert(test.feature, tip_bits(&all_with));
         let mut all_without: Vec<usize> = sides
             .iter()
             .flat_map(|(_, _, without, _)| without.iter().copied())
@@ -1543,6 +1714,10 @@ pub fn analyze(
             bundle_members,
             direction: Direction::of(test.delta),
             cross_lab_replicated,
+            n_censored_bound_contrasts: test.n_censored_bound_contrasts,
+            delta_mic_is_bound: test.n_censored_bound_contrasts > 0,
+            co_occurring_stronger_feature: None,
+            origin_overlap_with_stronger: 0.0,
         };
         if lab_confounded {
             lab_confounded_findings.push(finding);
@@ -1550,6 +1725,12 @@ pub fn analyze(
             findings.push(finding);
         }
     }
+    tag_co_occurring_findings(&mut findings, &carrier_bits, &contrast_carriers);
+    tag_co_occurring_findings(
+        &mut lab_confounded_findings,
+        &carrier_bits,
+        &contrast_carriers,
+    );
     findings.sort_by(|a, b| {
         a.p_value
             .total_cmp(&b.p_value)
@@ -1584,6 +1765,7 @@ pub fn analyze(
         pruned_tips,
         n_downweighted_readings: primary.n_downweighted(),
         sigma_log2: primary.sigma,
+        assay_sd_at_cap: primary.sigma >= MAX_SIGMA - 1e-6,
         n_features_tested: tests.len(),
         n_origins_tested: tests.iter().map(|t| t.n_origins).sum(),
         n_origins_saturated,
@@ -2448,7 +2630,20 @@ pub fn run_standalone_spec(
         None => DeltaMicConfig::default(),
     };
     let n_tips = tree.n_tips();
-    let report = analyze(&tree, &matrix, &observations, &config)?;
+    let mut report = analyze(&tree, &matrix, &observations, &config)?;
+    for list in [&mut report.findings, &mut report.lab_confounded_findings] {
+        for finding in list.iter_mut() {
+            let resolved = finding
+                .co_occurring_stronger_feature
+                .as_deref()
+                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|idx| feature_names.get(idx))
+                .cloned();
+            if let Some(name) = resolved {
+                finding.co_occurring_stronger_feature = Some(name);
+            }
+        }
+    }
     Ok(StandaloneDeltaMicReport {
         report,
         feature_names,
@@ -3150,13 +3345,14 @@ mod tests {
         // difference toward zero. On partially censored origins where at least
         // one counted control reading falls on the plate, the censored fit
         // recovers the true -3.8 shift; on completely off-plate control clades,
-        // `contrast` returns the conservative plate-edge bound without
-        // extrapolating past the ceiling.
+        // `contrast` returns a conservative bound flagged by
+        // `delta_mic_is_bound` with the right sign and magnitude <= 3.8.
         let options = Options {
             ceiling: 2.0,
             ..Options::default()
         };
-        let (mut censored, mut identifiable_step, mut all_next_step) = (0.0, 0.0, 0.0);
+        let (mut censored, mut identifiable_step, mut all_next_step, mut bound_sum) =
+            (0.0, 0.0, 0.0, 0.0);
         let (mut n_identifiable, mut n_saturated_bound) = (0usize, 0usize);
         for seed in SEEDS {
             let sim = simulate(seed, &options);
@@ -3181,6 +3377,7 @@ mod tests {
                 });
                 steps.sum::<f64>() / readings.len() as f64
             };
+            let mut seed_bound = 0usize;
             for start in F12_STARTS {
                 let carriers = [start, start + 1];
                 let controls = [start + 2, start + 3];
@@ -3189,32 +3386,177 @@ mod tests {
                 let contrast = readings
                     .contrast(&carriers, &controls)
                     .expect("the carriers read on the plate");
+                assert_eq!(
+                    contrast.is_bound,
+                    with.off_plate != OffPlate::No || without.off_plate != OffPlate::No
+                );
                 let step = step_mean(start..start + 2) - step_mean(start + 2..start + 4);
                 all_next_step += step;
-                if with.off_plate == OffPlate::No && without.off_plate == OffPlate::No {
+                if !contrast.is_bound {
                     censored += contrast.delta;
                     identifiable_step += step;
                     n_identifiable += 1;
                 } else {
                     assert_eq!(without.off_plate, OffPlate::AllAbove);
-                    let expected = with.plate_edge - without.plate_edge;
-                    assert!(close(contrast.delta, expected, 1e-12));
-                    assert!(contrast.delta < 0.0);
+                    assert!(
+                        contrast.delta < 0.0 && contrast.delta.abs() <= 3.8,
+                        "seed {seed} origin {start}: bound contrast {} not negative/conservative",
+                        contrast.delta
+                    );
+                    bound_sum += contrast.delta;
                     n_saturated_bound += 1;
+                    seed_bound += 1;
                 }
+            }
+            if let Some(f12) = report.findings.iter().find(|f| f.feature == F12) {
+                assert_eq!(f12.n_censored_bound_contrasts, seed_bound);
+                assert_eq!(f12.delta_mic_is_bound, seed_bound > 0);
             }
         }
         let origins = (SEEDS.len() * F12_STARTS.len()) as f64;
         assert!(n_identifiable >= 5 && n_saturated_bound >= 1);
         let censored = censored / n_identifiable as f64;
+        let bound_mean = bound_sum / n_saturated_bound as f64;
         let identifiable_step = identifiable_step / n_identifiable as f64;
         let all_next_step = all_next_step / origins;
         assert!(close(censored, -3.8, 0.3), "censored {censored}");
+        assert!(
+            bound_mean < 0.0 && bound_mean.abs() < 3.8,
+            "bound mean {bound_mean} must be negative and strictly conservative"
+        );
         assert!(
             identifiable_step > censored,
             "next-step mean {identifiable_step} was not pulled closer to zero than {censored}"
         );
         assert!(all_next_step > -3.4, "next step {all_next_step}");
+
+        // Controlled 8-origin non-ceiling-saturated cohort (true shift -3.8):
+        // ~70% of control readings exceed the ceiling of 2.0, yet every origin
+        // retains on-plate control readings so all 8 contrasts are identifiable
+        // (`delta_mic_is_bound == false`) and recover -3.8 +/- 0.3.
+        let tree = PhylogenyTree::balanced(32).unwrap();
+        let cfg = DeltaMicConfig {
+            enable_outlier_pruning: false,
+            ..DeltaMicConfig::default()
+        };
+        fn build_cohort(
+            per_tip: usize,
+            sigma: f64,
+            means: &dyn Fn(usize, bool) -> f64,
+            seed: u64,
+        ) -> (BitMatrix, Vec<MicObservation>) {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            let n_samples = 32 * per_tip;
+            let carriers = (0..n_samples).filter(|&s| (s / per_tip) % 4 < 2);
+            let mut matrix = BitMatrix::with_cols(n_samples);
+            matrix.push_row(Bits::from_indices(n_samples, carriers).words());
+            let mut obs = Vec::with_capacity(n_samples);
+            for tip in 0..32 {
+                let origin_idx = tip / 4;
+                let is_carrier = tip % 4 < 2;
+                let mu = means(origin_idx, is_carrier);
+                for _ in 0..per_tip {
+                    let y = mu + sigma * normal(&mut rng);
+                    obs.push(MicObservation {
+                        tip,
+                        mic: quantize_wide(y, -6.0, 2.0),
+                        rep2: None,
+                        lab_id: None,
+                    });
+                }
+            }
+            (matrix, obs)
+        }
+
+        let (mat_nc, obs_nc) = build_cohort(
+            16,
+            SIGMA_LAB,
+            &|_origin, is_carrier| if is_carrier { -1.4 } else { 2.4 },
+            0xCE11,
+        );
+        let rep_nc = analyze(&tree, &mat_nc, &obs_nc, &cfg).unwrap();
+        let f_nc = finding(&rep_nc, 0);
+        assert_eq!(f_nc.n_origins, 8);
+        assert_eq!(f_nc.n_censored_bound_contrasts, 0);
+        assert!(!f_nc.delta_mic_is_bound);
+        assert_eq!(f_nc.direction, Direction::Negative);
+        assert!(
+            close(f_nc.delta_mic_log2, -3.8, 0.3),
+            "8-origin partially censored delta {}",
+            f_nc.delta_mic_log2
+        );
+        let step_of = |o: &MicObservation| {
+            if o.mic.hi.is_finite() {
+                o.mic.hi
+            } else {
+                o.mic.lo + 1.0
+            }
+        };
+        let naive_step: f64 = (0..8)
+            .map(|origin| {
+                let mean_side = |lo_tip: usize, hi_tip: usize| -> f64 {
+                    let slice = &obs_nc[lo_tip * 16..hi_tip * 16];
+                    slice.iter().map(step_of).sum::<f64>() / slice.len() as f64
+                };
+                mean_side(origin * 4, origin * 4 + 2) - mean_side(origin * 4 + 2, origin * 4 + 4)
+            })
+            .sum::<f64>()
+            / 8.0;
+        assert!(
+            naive_step > f_nc.delta_mic_log2 + 0.1,
+            "naive step {naive_step} was not pulled closer to zero than {}",
+            f_nc.delta_mic_log2
+        );
+
+        // Controlled 8-origin ceiling-saturated cohort (controls at +4.2 above
+        // ceiling 2.0, carriers at +0.4, true shift -3.8): every origin uses a
+        // conservative plate-edge bound and flags `delta_mic_is_bound == true`.
+        let (mat_sat, obs_sat) = build_cohort(
+            8,
+            0.4,
+            &|_origin, is_carrier| if is_carrier { 0.4 } else { 4.2 },
+            0xCE12,
+        );
+        let rep_sat = analyze(&tree, &mat_sat, &obs_sat, &cfg).unwrap();
+        let f_sat = finding(&rep_sat, 0);
+        assert_eq!(f_sat.n_origins, 8);
+        assert_eq!(f_sat.n_censored_bound_contrasts, 8);
+        assert!(f_sat.delta_mic_is_bound);
+        assert_eq!(f_sat.direction, Direction::Negative);
+        assert!(
+            f_sat.delta_mic_log2 < 0.0 && f_sat.delta_mic_log2.abs() < 3.8,
+            "fully censored delta {} must be negative and strictly smaller in magnitude than 3.8",
+            f_sat.delta_mic_log2
+        );
+
+        // Mixed 8-origin cohort (4 on-plate origins + 4 ceiling-saturated
+        // origins, true shift -3.8 throughout): reports 4 bound contrasts and
+        // sets `delta_mic_is_bound == true` with conservative magnitude < 3.8.
+        let (mat_mix, obs_mix) = build_cohort(
+            8,
+            0.4,
+            &|origin, is_carrier| {
+                if origin < 4 {
+                    if is_carrier { -3.0 } else { 0.8 }
+                } else if is_carrier {
+                    0.4
+                } else {
+                    4.2
+                }
+            },
+            0xCE13,
+        );
+        let rep_mix = analyze(&tree, &mat_mix, &obs_mix, &cfg).unwrap();
+        let f_mix = finding(&rep_mix, 0);
+        assert_eq!(f_mix.n_origins, 8);
+        assert_eq!(f_mix.n_censored_bound_contrasts, 4);
+        assert!(f_mix.delta_mic_is_bound);
+        assert_eq!(f_mix.direction, Direction::Negative);
+        assert!(
+            f_mix.delta_mic_log2 < 0.0 && f_mix.delta_mic_log2.abs() < 3.8,
+            "mixed bound delta {} must be negative and strictly smaller in magnitude than 3.8",
+            f_mix.delta_mic_log2
+        );
     }
 
     #[test]
@@ -3801,5 +4143,454 @@ mod tests {
         let empty = dir.path().join("empty.tsv");
         std::fs::write(&empty, "genome_id\tlab_id\n").unwrap();
         assert!(load_lab_file(&empty).is_err());
+    }
+
+    fn quantize_wide(y: f64, floor: f64, ceiling: f64) -> MicInterval {
+        let (lo, hi) = if y <= floor {
+            (f64::NEG_INFINITY, floor)
+        } else if y > ceiling {
+            (ceiling, f64::INFINITY)
+        } else {
+            (y.ceil() - 1.0, y.ceil())
+        };
+        MicInterval { lo, hi }
+    }
+
+    fn ladder_tree(n_tips: usize) -> PhylogenyTree {
+        let mut parents = vec![None; 2 * n_tips - 1];
+        parents[0] = Some(n_tips);
+        parents[1] = Some(n_tips);
+        for tip in 2..n_tips {
+            let node = n_tips + tip - 1;
+            parents[tip] = Some(node);
+            parents[node - 1] = Some(node);
+        }
+        PhylogenyTree::from_parents(n_tips, &parents).unwrap()
+    }
+
+    /// Builds a rooted binary tree from the Aldous beta-splitting model
+    /// (beta = -1, split weights proportional to `1 / (i * (m - i))`).
+    fn aldous_tree(n_tips: usize, seed: u64) -> PhylogenyTree {
+        fn split(
+            tips: &[usize],
+            parents: &mut [Option<usize>],
+            next_internal: &mut usize,
+            rng: &mut ChaCha8Rng,
+        ) -> usize {
+            if tips.len() == 1 {
+                return tips[0];
+            }
+            let m = tips.len();
+            let total: f64 = (1..m).map(|i| 1.0 / (i * (m - i)) as f64).sum();
+            let target = rng.random::<f64>() * total;
+            let mut acc = 0.0;
+            let mut k = m - 1;
+            for i in 1..m {
+                acc += 1.0 / (i * (m - i)) as f64;
+                if target <= acc {
+                    k = i;
+                    break;
+                }
+            }
+            let node = *next_internal;
+            *next_internal += 1;
+            let left = split(&tips[..k], parents, next_internal, rng);
+            let right = split(&tips[k..], parents, next_internal, rng);
+            parents[left] = Some(node);
+            parents[right] = Some(node);
+            node
+        }
+
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut parents = vec![None; 2 * n_tips - 1];
+        let mut next_internal = n_tips;
+        let tips: Vec<usize> = (0..n_tips).collect();
+        split(&tips, &mut parents, &mut next_internal, &mut rng);
+        PhylogenyTree::from_parents(n_tips, &parents).unwrap()
+    }
+
+    fn brownian_tip_baselines(
+        tree: &PhylogenyTree,
+        edge_sd: f64,
+        rng: &mut ChaCha8Rng,
+    ) -> Vec<f64> {
+        let mut val = vec![0.0; tree.parent.len()];
+        for &node in tree.postorder.iter().rev() {
+            if let Some(parent) = tree.parent[node] {
+                val[node] = val[parent] + edge_sd * normal(rng);
+            }
+        }
+        val.truncate(tree.n_tips());
+        val
+    }
+
+    fn balanced_newick(start: usize, end: usize) -> String {
+        if start + 1 == end {
+            format!("t{start}")
+        } else {
+            let mid = (start + end) / 2;
+            format!(
+                "({},{})",
+                balanced_newick(start, mid),
+                balanced_newick(mid, end)
+            )
+        }
+    }
+
+    #[test]
+    fn disjoint_origin_sides_never_reuse_any_tip_across_origins() {
+        let assert_zero_overlap = |tree: &PhylogenyTree, carrier: &Bits| {
+            let sides = tree.disjoint_origin_sides_bits(carrier);
+            let mut seen = BTreeSet::new();
+            let mut total_tips = 0usize;
+            for (_, with, without) in &sides {
+                assert!(!with.is_empty() && !without.is_empty());
+                for &tip in with {
+                    assert!(carrier.contains(tip));
+                    assert!(seen.insert(tip), "carrier tip {tip} reused: {sides:?}");
+                    total_tips += 1;
+                }
+                for &tip in without {
+                    assert!(!carrier.contains(tip));
+                    assert!(seen.insert(tip), "control tip {tip} reused: {sides:?}");
+                    total_tips += 1;
+                }
+            }
+            assert_eq!(seen.len(), total_tips);
+        };
+
+        // Exhaustive check across all 64 subsets on a 6-tip ladder tree.
+        let ladder6 = ladder_tree(6);
+        for mask in 0usize..64 {
+            let bits = Bits::from_indices(6, (0..6).filter(|&t| (mask >> t) & 1 == 1));
+            assert_zero_overlap(&ladder6, &bits);
+        }
+        // Nested Loss inside Gain on the 6-tip ladder: tip 0 is claimed by the
+        // deeper Loss (tip 0 vs tip 1) and must not be reused by the ancestor
+        // Gain (tips 2, 3 vs tip 4).
+        let nested = Bits::from_indices(6, [0, 2, 3]);
+        let nested_sides = ladder6.disjoint_origin_sides_bits(&nested);
+        assert_eq!(nested_sides.len(), 2);
+        assert_eq!(nested_sides[0].1, vec![0]);
+        assert_eq!(nested_sides[0].2, vec![1]);
+        assert_eq!(nested_sides[1].1, vec![2, 3]);
+        assert_eq!(nested_sides[1].2, vec![4]);
+
+        // 96-tip ladder, 96-tip Aldous tree, and 64-tip balanced tree across
+        // random densities and adversarial alternating patterns.
+        let ladder96 = ladder_tree(96);
+        let aldous96 = aldous_tree(96, 0xA1D0);
+        let balanced64 = PhylogenyTree::balanced(64).unwrap();
+        let mut rng = ChaCha8Rng::seed_from_u64(0xD150);
+        for tree in [&ladder96, &aldous96, &balanced64] {
+            let n = tree.n_tips();
+            for step in [2usize, 3, 4] {
+                let alt = Bits::from_indices(n, (0..n).step_by(step));
+                assert_zero_overlap(tree, &alt);
+            }
+            for density in [0.10, 0.25, 0.50, 0.75] {
+                for _ in 0..25 {
+                    let bits = Bits::from_indices(n, (0..n).filter(|_| rng.random_bool(density)));
+                    assert_zero_overlap(tree, &bits);
+                }
+            }
+        }
+
+        // Balanced tree with independent origins preserves full origin count.
+        let bal256 = PhylogenyTree::balanced(N_TIPS).unwrap();
+        let f11_bits = Bits::from_indices(N_TIPS, F11_STARTS.into_iter().flat_map(|s| [s, s + 1]));
+        let f12_bits = Bits::from_indices(N_TIPS, F12_STARTS.into_iter().flat_map(|s| [s, s + 1]));
+        let f13_bits = Bits::from_indices(N_TIPS, F13_TIPS);
+        assert_eq!(bal256.disjoint_origin_sides_bits(&f11_bits).len(), 5);
+        assert_eq!(bal256.disjoint_origin_sides_bits(&f12_bits).len(), 4);
+        assert_eq!(bal256.disjoint_origin_sides_bits(&f13_bits).len(), 6);
+    }
+
+    #[test]
+    fn null_calibration_on_96_tip_ladder_controls_fpr() {
+        let tree = ladder_tree(96);
+        let mut rng = ChaCha8Rng::seed_from_u64(0xB101);
+        let cfg = DeltaMicConfig {
+            alpha: 0.05,
+            robust_weighting: false,
+            enable_outlier_pruning: false,
+            assay_sd_log2: 0.5,
+            ..DeltaMicConfig::default()
+        };
+        let n_reps = 400usize;
+        let (mut tested, mut false_positives) = (0usize, 0usize);
+        for rep in 0..n_reps {
+            let base = brownian_tip_baselines(&tree, 0.45, &mut rng);
+            let obs: Vec<MicObservation> = base
+                .iter()
+                .enumerate()
+                .map(|(tip, &b)| MicObservation {
+                    tip,
+                    mic: quantize_wide(b + 0.5 * normal(&mut rng), -20.0, 20.0),
+                    rep2: None,
+                    lab_id: None,
+                })
+                .collect();
+            let prob = [0.25, 0.35][rep % 2];
+            let carriers = Bits::from_indices(96, (0..96).filter(|_| rng.random_bool(prob)));
+            let mut matrix = BitMatrix::with_cols(96);
+            matrix.push_row(carriers.words());
+            let report = analyze(&tree, &matrix, &obs, &cfg).unwrap();
+            if report.n_features_tested == 1 {
+                tested += 1;
+                if !report.findings.is_empty() {
+                    false_positives += 1;
+                }
+            }
+        }
+        assert!(
+            tested >= 350,
+            "expected >= 350 tested null replicates, got {tested}"
+        );
+        let fpr = false_positives as f64 / tested as f64;
+        assert!(
+            fpr <= 0.08,
+            "96-tip ladder null FPR was {fpr:.4} ({false_positives}/{tested}), expected <= 0.08"
+        );
+    }
+
+    #[test]
+    fn null_calibration_on_96_tip_aldous_tree_controls_fpr() {
+        let tree = aldous_tree(96, 0xA1D0);
+        let mut rng = ChaCha8Rng::seed_from_u64(0xB102);
+        let cfg = DeltaMicConfig {
+            alpha: 0.05,
+            robust_weighting: false,
+            enable_outlier_pruning: false,
+            assay_sd_log2: 0.5,
+            ..DeltaMicConfig::default()
+        };
+        let n_reps = 400usize;
+        let (mut tested, mut false_positives) = (0usize, 0usize);
+        for rep in 0..n_reps {
+            let base = brownian_tip_baselines(&tree, 0.45, &mut rng);
+            let obs: Vec<MicObservation> = base
+                .iter()
+                .enumerate()
+                .map(|(tip, &b)| MicObservation {
+                    tip,
+                    mic: quantize_wide(b + 0.5 * normal(&mut rng), -20.0, 20.0),
+                    rep2: None,
+                    lab_id: None,
+                })
+                .collect();
+            let prob = [0.25, 0.35][rep % 2];
+            let carriers = Bits::from_indices(96, (0..96).filter(|_| rng.random_bool(prob)));
+            let mut matrix = BitMatrix::with_cols(96);
+            matrix.push_row(carriers.words());
+            let report = analyze(&tree, &matrix, &obs, &cfg).unwrap();
+            if report.n_features_tested == 1 {
+                tested += 1;
+                if !report.findings.is_empty() {
+                    false_positives += 1;
+                }
+            }
+        }
+        assert!(
+            tested >= 350,
+            "expected >= 350 tested null replicates, got {tested}"
+        );
+        let fpr = false_positives as f64 / tested as f64;
+        assert!(
+            fpr <= 0.08,
+            "96-tip Aldous null FPR was {fpr:.4} ({false_positives}/{tested}), expected <= 0.08"
+        );
+    }
+
+    #[test]
+    fn assay_sd_at_cap_flags_saturated_within_tip_dispersion() {
+        let tree = PhylogenyTree::balanced(8).unwrap();
+        let per_tip = 4usize;
+        let n_samples = 8 * per_tip;
+        let mut matrix = BitMatrix::with_cols(n_samples);
+        let carriers = Bits::from_indices(
+            n_samples,
+            (0..n_samples).filter(|&s| [0, 2, 4].contains(&(s / per_tip))),
+        );
+        matrix.push_row(carriers.words());
+
+        let normal_pair = [
+            MicInterval { lo: 0.0, hi: 1.0 },
+            MicInterval { lo: 1.0, hi: 2.0 },
+        ];
+        let normal_obs: Vec<MicObservation> = (0..n_samples)
+            .map(|s| MicObservation {
+                tip: s / per_tip,
+                mic: normal_pair[s & 1],
+                rep2: None,
+                lab_id: None,
+            })
+            .collect();
+        let cfg = DeltaMicConfig {
+            robust_weighting: false,
+            enable_outlier_pruning: false,
+            ..DeltaMicConfig::default()
+        };
+        let normal_report = analyze(&tree, &matrix, &normal_obs, &cfg).unwrap();
+        assert!(!normal_report.assay_sd_at_cap);
+        assert!(normal_report.sigma_log2 < 1.5);
+        let normal_json = serde_json::to_string(&normal_report).unwrap();
+        assert!(normal_json.contains("\"assay_sd_at_cap\":false"));
+
+        // Extreme within-tip spread (+/- 5 dilutions around 0.5) pushes the
+        // fitted assay SD to `MAX_SIGMA = 3.0`.
+        let wide_pair = [
+            MicInterval { lo: -5.0, hi: -4.0 },
+            MicInterval { lo: 5.0, hi: 6.0 },
+        ];
+        let wide_obs: Vec<MicObservation> = (0..n_samples)
+            .map(|s| MicObservation {
+                tip: s / per_tip,
+                mic: wide_pair[s & 1],
+                rep2: None,
+                lab_id: None,
+            })
+            .collect();
+        let capped_report = analyze(&tree, &matrix, &wide_obs, &cfg).unwrap();
+        assert!(capped_report.assay_sd_at_cap);
+        assert!(close(capped_report.sigma_log2, MAX_SIGMA, 1e-6));
+        let capped_json = serde_json::to_string(&capped_report).unwrap();
+        assert!(capped_json.contains("\"assay_sd_at_cap\":true"));
+    }
+
+    #[test]
+    fn co_occurring_stronger_feature_tags_mdr_co_travelers() {
+        let n_tips = 64usize;
+        let per_tip = 4usize;
+        let n_samples = n_tips * per_tip;
+        let tree = PhylogenyTree::balanced(n_tips).unwrap();
+
+        // Feature 0: primary causal locus (+4.0) across 6 two-tip clades.
+        let f0_tips: BTreeSet<usize> = [0, 8, 16, 24, 32, 40]
+            .into_iter()
+            .flat_map(|s| [s, s + 1])
+            .collect();
+        // Feature 1: broader MDR co-traveler sharing all 6 clades of feature 0
+        // plus 2 neutral clades (Jaccard = 12/16 = 0.75 >= 0.70, coverage = 0.75).
+        let f1_tips: BTreeSet<usize> = [0, 8, 16, 24, 32, 40, 48, 60]
+            .into_iter()
+            .flat_map(|s| [s, s + 1])
+            .collect();
+        // Feature 2: narrower MDR co-traveler sharing 4 clades of feature 0
+        // plus 1 neutral tip (Jaccard = 8/13 = 0.615 < 0.70, coverage = 8/9 >= 0.80).
+        let mut f2_tips: BTreeSet<usize> = [0, 8, 16, 24]
+            .into_iter()
+            .flat_map(|s| [s, s + 1])
+            .collect();
+        f2_tips.insert(52);
+        // Feature 3: independent second causal locus (+3.0) on disjoint clades.
+        let f3_tips: BTreeSet<usize> = [4, 12, 20, 28, 56]
+            .into_iter()
+            .flat_map(|s| [s, s + 1])
+            .collect();
+        // Feature 4: genuine attenuator (-2.0) nested inside feature 0's
+        // clades with 100% tip coverage but opposite direction.
+        let f4_tips: BTreeSet<usize> = BTreeSet::from([0, 8, 16, 24]);
+
+        let feature_sets = [&f0_tips, &f1_tips, &f2_tips, &f3_tips, &f4_tips];
+        let mut matrix = BitMatrix::with_cols(n_samples);
+        for set in feature_sets {
+            let bits = Bits::from_indices(
+                n_samples,
+                (0..n_samples).filter(|&s| set.contains(&(s / per_tip))),
+            );
+            matrix.push_row(bits.words());
+        }
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0xC00C);
+        let mut obs = Vec::with_capacity(n_samples);
+        for tip in 0..n_tips {
+            let mu = if f0_tips.contains(&tip) { 4.0 } else { 0.0 }
+                + if f3_tips.contains(&tip) { 3.0 } else { 0.0 }
+                + if f4_tips.contains(&tip) { -2.0 } else { 0.0 };
+            for _ in 0..per_tip {
+                obs.push(MicObservation {
+                    tip,
+                    mic: quantize_wide(mu + 0.35 * normal(&mut rng), -10.0, 10.0),
+                    rep2: None,
+                    lab_id: None,
+                });
+            }
+        }
+
+        let cfg = DeltaMicConfig {
+            enable_outlier_pruning: false,
+            ..DeltaMicConfig::default()
+        };
+        let report = analyze(&tree, &matrix, &obs, &cfg).unwrap();
+        assert_eq!(called(&report), vec![0, 1, 2, 3, 4]);
+
+        let f0 = finding(&report, 0);
+        let f1 = finding(&report, 1);
+        let f2 = finding(&report, 2);
+        let f3 = finding(&report, 3);
+        let f4 = finding(&report, 4);
+
+        assert_eq!(f0.co_occurring_stronger_feature, None);
+        assert_eq!(f0.origin_overlap_with_stronger, 0.0);
+
+        assert_eq!(f1.co_occurring_stronger_feature.as_deref(), Some("0"));
+        assert!(close(f1.origin_overlap_with_stronger, 0.75, 1e-9));
+
+        assert_eq!(f2.co_occurring_stronger_feature.as_deref(), Some("0"));
+        assert!(close(f2.origin_overlap_with_stronger, 8.0 / 9.0, 1e-9));
+
+        assert_eq!(f3.co_occurring_stronger_feature, None);
+        assert_eq!(f3.origin_overlap_with_stronger, 0.0);
+
+        assert_eq!(f4.direction, Direction::Negative);
+        assert_eq!(f4.co_occurring_stronger_feature, None);
+        assert_eq!(f4.origin_overlap_with_stronger, 0.0);
+
+        // Standalone spec resolves `co_occurring_stronger_feature` to the
+        // primary finding's feature name.
+        let names = vec![
+            "rrs@a1401g".to_string(),
+            "rpoB@S450L".to_string(),
+            "gyrA@D94G".to_string(),
+            "embB@M306V".to_string(),
+            "attenuator".to_string(),
+        ];
+        let spec = DeltaMicSpec {
+            sample_ids: (0..n_samples).map(|s| format!("s{s}")).collect(),
+            feature_names: Some(names),
+            features: feature_sets
+                .iter()
+                .map(|set| {
+                    (0..n_samples)
+                        .map(|s| BinaryCell(set.contains(&(s / per_tip))))
+                        .collect()
+                })
+                .collect(),
+            mics: obs
+                .iter()
+                .map(|o| serde_json::json!([o.mic.lo, o.mic.hi]))
+                .collect(),
+            rep2: None,
+            lab_ids: None,
+            tip_ids: Some(obs.iter().map(|o| format!("t{}", o.tip)).collect()),
+            newick: Some(format!("{};", balanced_newick(0, n_tips))),
+            distance_metric: None,
+            config: Some(DeltaMicConfigSpec {
+                enable_outlier_pruning: Some(false),
+                ..DeltaMicConfigSpec::default()
+            }),
+        };
+        let standalone = run_standalone_spec(&spec, None).unwrap();
+        let sf1 = finding(&standalone.report, 1);
+        let sf2 = finding(&standalone.report, 2);
+        assert_eq!(
+            sf1.co_occurring_stronger_feature.as_deref(),
+            Some("rrs@a1401g")
+        );
+        assert_eq!(
+            sf2.co_occurring_stronger_feature.as_deref(),
+            Some("rrs@a1401g")
+        );
     }
 }
