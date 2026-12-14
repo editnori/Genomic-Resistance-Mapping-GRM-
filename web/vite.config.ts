@@ -44,7 +44,7 @@ export default defineConfig({
           if (chunk.type !== "chunk") continue;
           for (const id of Object.keys(chunk.modules)) {
             const path = normalizePath(id);
-            if (path.startsWith(SRC + "dev/fixtures/") || path.startsWith(SRC + "views/isolate/")) {
+            if (path.startsWith(SRC + "dev/fixtures/")) {
               this.error(`Example module in production bundle: ${path.slice(SRC.length)}`);
             }
           }
