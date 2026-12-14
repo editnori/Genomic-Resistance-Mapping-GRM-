@@ -252,12 +252,20 @@ pub struct TobitReFold {
     pub sigma_site: f64,
     pub sigma_lineage: f64,
     pub sigma_resid: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quality_counts: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quality_pooled: Vec<bool>,
     pub site_icc: f64,
     pub lineage_icc: f64,
     pub n_sites_fit: usize,
     pub n_lineages_fit: usize,
     pub iterations: usize,
     pub converged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aliasing_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collinear_fixed_warning: Option<String>,
     pub val_nll: f64,
     pub test_nll: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1518,12 +1526,16 @@ impl FoldCtx<'_> {
                         sigma_site: model.sigma_site,
                         sigma_lineage: model.sigma_lineage,
                         sigma_resid: model.sigma_resid,
+                        quality_counts: model.quality_counts,
+                        quality_pooled: model.quality_pooled,
                         site_icc: model.site_icc,
                         lineage_icc: model.lineage_icc,
                         n_sites_fit: model.site_levels.len(),
                         n_lineages_fit: model.lineage_levels.len(),
                         iterations: model.iters,
                         converged: model.converged,
+                        aliasing_warning: model.aliasing_warning,
+                        collinear_fixed_warning: model.collinear_fixed_warning,
                         val_nll,
                         test_nll,
                         ea_1dil,
@@ -1727,7 +1739,13 @@ pub fn fit_plan_with_options(
     let censor: Vec<Censor> = (0..n)
         .map(|i| mic[i].map_or(Censor::Exact, |v| v.censor))
         .collect();
-    let (lo, hi) = tobit_mic::mics_to_intervals(&value, &censor, false);
+    let need_tobit =
+        arms.contains(&Arm::Tobit) || arms.contains(&Arm::TobitAmr) || arms.contains(&Arm::TobitRe);
+    let (lo, hi) = if need_tobit {
+        tobit_mic::mics_to_intervals(&value, &censor, false)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let ctx = FoldCtx {
         x,
         program_x,

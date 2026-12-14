@@ -1587,6 +1587,7 @@ fn mic_audit_cmd(
         candidate_scale_factors: scale_factors,
         ecoff_mg_l: ecoff,
         sigma_lab,
+        ..Default::default()
     };
     let report =
         grm::mic_forensics::run_forensics_audit(&records, compare_records.as_deref(), &cfg)?;

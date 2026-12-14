@@ -47,8 +47,22 @@ pub const TOBIT_REPORT_FORMAT: &str = "grm-tobit-report-v1";
 const LOG_SIGMA_MIN: f64 = -4.0;
 const LOG_SIGMA_MAX: f64 = 4.0;
 
+const DEFAULT_MIN_QUALITY_COUNT: usize = 25;
+const MIN_QUALITY_UNCENSORED: usize = 5;
+const QUALITY_SCALE_PRIOR_WEIGHT: f64 = 8.0;
+const RESID_SIGMA_MIN: f64 = 0.05;
+const RESID_SIGMA_MAX: f64 = 8.0;
+const RESID_VAR_MIN: f64 = RESID_SIGMA_MIN * RESID_SIGMA_MIN;
+const RESID_VAR_MAX: f64 = RESID_SIGMA_MAX * RESID_SIGMA_MAX;
+const RE_VAR_MIN: f64 = 1e-6;
+const RE_VAR_MAX: f64 = 64.0;
+const ALIASING_ASSOC_THRESH: f64 = 0.95;
+const COLLINEAR_R2_THRESH: f64 = 0.85;
+
 const LN_2PI: f64 = 1.837_877_066_409_345_6;
 const INV_SQRT_2PI: f64 = 0.398_942_280_401_432_7;
+const SQRT_2_OVER_PI: f64 = 2.0 * INV_SQRT_2PI;
+const MAX_FINITE_GRAD: f64 = 1e150;
 
 const LBFGS_HISTORY: usize = 10;
 const LBFGS_MAX_ITERS: usize = 250;
@@ -207,7 +221,14 @@ pub fn norm_pdf(z: f64) -> f64 {
 /// Standard normal log probability density `ln phi(z)`.
 #[inline]
 pub fn norm_logpdf(z: f64) -> f64 {
-    -0.5 * LN_2PI - 0.5 * z * z
+    if z.is_nan() {
+        return f64::NAN;
+    }
+    let half_z2 = 0.5 * z * z;
+    if !half_z2.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    -0.5 * LN_2PI - half_z2
 }
 
 /// Standard normal cumulative distribution function `Phi(z)`.
@@ -230,8 +251,12 @@ pub fn norm_logcdf(z: f64) -> f64 {
         return 0.0;
     }
     if z <= 0.0 {
+        let half_z2 = 0.5 * z * z;
+        if !half_z2.is_finite() {
+            return f64::NEG_INFINITY;
+        }
         let x = -z * FRAC_1_SQRT_2;
-        (0.5 * erfcx_nonneg(x)).ln() - 0.5 * z * z
+        (0.5 * erfcx_nonneg(x)).ln() - half_z2
     } else {
         (-0.5 * erfc(z * FRAC_1_SQRT_2)).ln_1p()
     }
@@ -251,6 +276,64 @@ fn log1mexp(u: f64) -> f64 {
     } else {
         (-(-u).exp()).ln_1p()
     }
+}
+
+/// Clamps a non-NaN gradient quantity to `[-MAX_FINITE_GRAD, MAX_FINITE_GRAD]`
+/// so extreme finite tails (`|z| > 1e150`) never overflow to `+/-inf`.
+#[inline]
+fn clamp_grad(v: f64) -> f64 {
+    v.clamp(-MAX_FINITE_GRAD, MAX_FINITE_GRAD)
+}
+
+/// Overflow-safe product clamped to `[-MAX_FINITE_GRAD, MAX_FINITE_GRAD]`,
+/// returning `0.0` immediately when either factor is `0.0` (avoiding `0.0 * inf = NaN`).
+#[inline]
+fn safe_mul_grad(x: f64, y: f64) -> f64 {
+    if x == 0.0 || y == 0.0 {
+        0.0
+    } else {
+        clamp_grad(x * y)
+    }
+}
+
+/// Overflow-free left inverse Mills ratio `phi(z) / Phi(z)` across the full
+/// `f64` range (including extreme tails `|z| > 1e154` where `0.5 * z * z`
+/// overflows `f64::MAX`), avoiding `(-inf) - (-inf) = NaN`.
+#[inline]
+fn inv_mills_left(z: f64) -> f64 {
+    if z < -30.0 {
+        if !z.is_finite() {
+            return MAX_FINITE_GRAD;
+        }
+        let inv_z = 1.0 / z;
+        let inv_z2 = inv_z * inv_z;
+        let r = -z - inv_z * (1.0 - inv_z2 * (2.0 - inv_z2 * (10.0 - 74.0 * inv_z2)));
+        if r.is_finite() { r } else { MAX_FINITE_GRAD }
+    } else if z <= 0.0 {
+        SQRT_2_OVER_PI / erfcx_nonneg(-z * FRAC_1_SQRT_2)
+    } else if z <= 40.0 {
+        norm_pdf(z) / norm_cdf(z)
+    } else {
+        0.0
+    }
+}
+
+/// Overflow-free right inverse Mills ratio `phi(z) / Phi(-z) = inv_mills_left(-z)`.
+#[inline]
+fn inv_mills_right(z: f64) -> f64 {
+    inv_mills_left(-z)
+}
+
+/// Cancellation-free excess `inv_mills_right(t) - t = phi(t) / Phi(-t) - t`
+/// for deep tails `t > 30.0` (`1/t - 2/t^3 + 10/t^5 - 74/t^7`).
+#[inline]
+fn inv_mills_excess(t: f64) -> f64 {
+    if !t.is_finite() {
+        return 0.0;
+    }
+    let inv_t = 1.0 / t;
+    let inv_t2 = inv_t * inv_t;
+    (inv_t * (1.0 - inv_t2 * (2.0 - inv_t2 * (10.0 - 74.0 * inv_t2)))).max(0.0)
 }
 
 /// Converts a rounded log2 MIC value and censoring flag to latent interval
@@ -319,6 +402,91 @@ pub fn interval_logprob_and_grad(lo: f64, hi: f64, mu: f64, sigma: f64) -> (f64,
     interval_logprob_and_grad_with_mode(lo, hi, mu, sigma, true)
 }
 
+/// Deep right-tail (`a > 30.0`) interval log-probability and gradients for
+/// `a <= b` with standardized interval width `w = (hi - lo) / sigma >= 0`.
+/// Avoids catastrophic cancellation and `(-inf) - (-inf) = NaN` even when
+/// `a, b > 1e154`.
+fn deep_right_interval_logprob_and_grad(a: f64, b: f64, w: f64, sigma: f64) -> (f64, f64, f64) {
+    if !a.is_finite() {
+        return (f64::NEG_INFINITY, MAX_FINITE_GRAD, MAX_FINITE_GRAD);
+    }
+    if !b.is_finite() || !w.is_finite() {
+        let lp = norm_logsf(a);
+        let ra = inv_mills_right(a);
+        return (lp, clamp_grad(ra / sigma), safe_mul_grad(ra, a));
+    }
+    let m = 0.5 * a + 0.5 * b;
+    let delta = w * m;
+    let ra_mills = inv_mills_right(a);
+    let inv_a = 1.0 / a;
+    let inv_b = 1.0 / b;
+    let inv_ab = inv_a * inv_b;
+    let d_mills = w * (1.0 - inv_ab + 2.0 * inv_ab * (inv_a * inv_a + inv_ab + inv_b * inv_b));
+    let eps = (d_mills / ra_mills).max(0.0).ln_1p();
+    let u = delta + eps;
+    if u < 1e-6 {
+        let lp = if w > 0.0 {
+            norm_logpdf(m) + w.ln() + (delta * delta - w * w) / 24.0
+        } else {
+            f64::NEG_INFINITY
+        };
+        let e_z = m - delta * w / 12.0;
+        let d_mu = clamp_grad(e_z / sigma);
+        let raw_d_ls = safe_mul_grad(m, m) - 1.0 - (2.0 * delta * delta - w * w) / 12.0;
+        let d_ls = clamp_grad(raw_d_ls);
+        return (lp, d_mu, d_ls);
+    }
+    let lp = norm_logsf(a) + log1mexp(u);
+    let denom = -(-u).exp_m1();
+    let num_diff = -(-delta).exp_m1();
+    let r_diff = ra_mills * (num_diff / denom);
+    let exp_neg_delta = (-delta).exp();
+    let w_rb = if exp_neg_delta == 0.0 {
+        0.0
+    } else {
+        (w * ra_mills) * (exp_neg_delta / denom)
+    };
+    let d_mu = clamp_grad(r_diff / sigma);
+    let d_ls = clamp_grad(safe_mul_grad(a, r_diff) - w_rb);
+    (lp, d_mu, d_ls)
+}
+
+/// Deep right-tail (`a > 30.0`) conditional moments `(E[Z - a], Var[Z])` for
+/// `a <= b` with standardized width `w = (hi - lo) / sigma >= 0`.
+fn deep_right_interval_moments(a: f64, b: f64, w: f64) -> (f64, f64) {
+    if !a.is_finite() {
+        return (0.0, 1e-8);
+    }
+    if !b.is_finite() || !w.is_finite() {
+        let inv_a = 1.0 / a;
+        let inv_a2 = inv_a * inv_a;
+        let var_z = (inv_a2 * (1.0 - 4.0 * inv_a2)).clamp(1e-8, 1.0);
+        return (inv_mills_excess(a), var_z);
+    }
+    let m = 0.5 * a + 0.5 * b;
+    let delta = w * m;
+    let ez_offset = if delta < 1e-4 {
+        (w * (0.5 - delta / 12.0)).clamp(0.0, w)
+    } else if delta > 40.0 {
+        inv_mills_excess(a).clamp(0.0, w)
+    } else {
+        let ra_mills = inv_mills_right(a);
+        let rb_mills = inv_mills_right(b);
+        let excess = inv_mills_excess(a);
+        let inv_a = 1.0 / a;
+        let inv_b = 1.0 / b;
+        let inv_ab = inv_a * inv_b;
+        let d_mills = w * (1.0 - inv_ab + 2.0 * inv_ab * (inv_a * inv_a + inv_ab + inv_b * inv_b));
+        let eps = (d_mills / ra_mills).max(0.0).ln_1p();
+        let u = delta + eps;
+        let denom = -(-u).exp_m1();
+        let num = excess * (-(-delta).exp_m1()) - (a / rb_mills) * d_mills * (-delta).exp();
+        (num / denom).clamp(0.0, w)
+    };
+    let var_z = truncated_exp_var(a, w).clamp(1e-8, 1.0);
+    (ez_offset, var_z)
+}
+
 /// Like `interval_logprob_and_grad`, with an explicit `point_exact` toggle
 /// controlling whether finite `lo == hi` evaluates the point Gaussian density.
 pub fn interval_logprob_and_grad_with_mode(
@@ -338,6 +506,10 @@ pub fn interval_logprob_and_grad_with_mode(
         lo <= hi,
         "lower bound {lo} must not exceed upper bound {hi}"
     );
+    assert!(
+        !(lo.is_infinite() && lo == hi),
+        "degenerate infinite interval ({lo}, {hi})"
+    );
 
     let lo_inf = lo.is_infinite() && lo.is_sign_negative();
     let hi_inf = hi.is_infinite() && hi.is_sign_positive();
@@ -348,14 +520,14 @@ pub fn interval_logprob_and_grad_with_mode(
     if lo_inf {
         let b = (hi - mu) / sigma;
         let lp = norm_logcdf(b);
-        let r = (norm_logpdf(b) - lp).clamp(-700.0, 50.0).exp();
-        return (lp, -r / sigma, -r * b);
+        let r = inv_mills_left(b);
+        return (lp, clamp_grad(-r / sigma), safe_mul_grad(-r, b));
     }
     if hi_inf {
         let a = (lo - mu) / sigma;
         let lp = norm_logsf(a);
-        let r = (norm_logpdf(a) - lp).clamp(-700.0, 50.0).exp();
-        return (lp, r / sigma, r * a);
+        let r = inv_mills_right(a);
+        return (lp, clamp_grad(r / sigma), safe_mul_grad(r, a));
     }
     if lo == hi {
         assert!(
@@ -364,11 +536,35 @@ pub fn interval_logprob_and_grad_with_mode(
         );
         let z = (lo - mu) / sigma;
         let lp = norm_logpdf(z) - sigma.ln();
-        return (lp, z / sigma, z * z - 1.0);
+        return (
+            lp,
+            clamp_grad(z / sigma),
+            clamp_grad(safe_mul_grad(z, z) - 1.0),
+        );
     }
 
     let a = (lo - mu) / sigma;
     let b = (hi - mu) / sigma;
+    let w = (hi - lo) / sigma;
+    if a > 30.0 {
+        return deep_right_interval_logprob_and_grad(a, b, w, sigma);
+    }
+    if b < -30.0 {
+        let (lp, d_mu_mir, d_ls) = deep_right_interval_logprob_and_grad(-b, -a, w, sigma);
+        return (lp, -d_mu_mir, d_ls);
+    }
+    if w < 1e-5 {
+        let m = 0.5 * a + 0.5 * b;
+        let lp = if w > 0.0 {
+            norm_logpdf(m) + w.ln() + (m * m - 1.0) * w * w / 24.0
+        } else {
+            f64::NEG_INFINITY
+        };
+        let d_mu = clamp_grad((m - m * w * w / 12.0) / sigma);
+        let d_ls = clamp_grad(m * m - 1.0 - (2.0 * m * m - 1.0) * w * w / 12.0);
+        return (lp, d_mu, d_ls);
+    }
+
     let lp = if a <= 0.0 {
         let lc_a = norm_logcdf(a);
         let lc_b = norm_logcdf(b);
@@ -376,8 +572,13 @@ pub fn interval_logprob_and_grad_with_mode(
         if u > 1e-12 {
             lc_b + log1mexp(u)
         } else {
-            let m = 0.5 * (a + b);
-            return (norm_logpdf(m) + (b - a).ln(), m / sigma, m * m - 1.0);
+            let m = 0.5 * a + 0.5 * b;
+            let lp = if w > 0.0 {
+                norm_logpdf(m) + w.ln()
+            } else {
+                f64::NEG_INFINITY
+            };
+            return (lp, clamp_grad(m / sigma), clamp_grad(m * m - 1.0));
         }
     } else {
         let ls_a = norm_logsf(a);
@@ -386,14 +587,27 @@ pub fn interval_logprob_and_grad_with_mode(
         if u > 1e-12 {
             ls_a + log1mexp(u)
         } else {
-            let m = 0.5 * (a + b);
-            return (norm_logpdf(m) + (b - a).ln(), m / sigma, m * m - 1.0);
+            let m = 0.5 * a + 0.5 * b;
+            let lp = if w > 0.0 {
+                norm_logpdf(m) + w.ln()
+            } else {
+                f64::NEG_INFINITY
+            };
+            return (lp, clamp_grad(m / sigma), clamp_grad(m * m - 1.0));
         }
     };
-    let ra = (norm_logpdf(a) - lp).clamp(-700.0, 50.0).exp();
-    let rb = (norm_logpdf(b) - lp).clamp(-700.0, 50.0).exp();
-    let d_mu = (ra - rb) / sigma;
-    let d_ls = ra * a - rb * b;
+    let ra = if a < -50.0 {
+        0.0
+    } else {
+        (norm_logpdf(a) - lp).clamp(-700.0, 50.0).exp()
+    };
+    let rb = if b > 50.0 {
+        0.0
+    } else {
+        (norm_logpdf(b) - lp).clamp(-700.0, 50.0).exp()
+    };
+    let d_mu = clamp_grad((ra - rb) / sigma);
+    let d_ls = clamp_grad(safe_mul_grad(ra, a) - safe_mul_grad(rb, b));
     (lp, d_mu, d_ls)
 }
 
@@ -411,6 +625,10 @@ pub fn truncated_normal_moments(lo: f64, hi: f64, mu: f64, sigma: f64) -> (f64, 
         lo <= hi,
         "lower bound {lo} must not exceed upper bound {hi}"
     );
+    assert!(
+        !(lo.is_infinite() && lo == hi),
+        "degenerate infinite interval ({lo}, {hi})"
+    );
 
     let lo_inf = lo.is_infinite() && lo.is_sign_negative();
     let hi_inf = hi.is_infinite() && hi.is_sign_positive();
@@ -424,41 +642,91 @@ pub fn truncated_normal_moments(lo: f64, hi: f64, mu: f64, sigma: f64) -> (f64, 
     }
     if lo_inf {
         let b = (hi - mu) / sigma;
-        let lp = norm_logcdf(b);
-        let rb = (norm_logpdf(b) - lp).clamp(-700.0, 50.0).exp();
+        if b < -30.0 {
+            let excess = inv_mills_excess(-b);
+            let raw_mean = hi - sigma * excess;
+            let mean = if raw_mean.is_finite() {
+                raw_mean.min(hi)
+            } else {
+                hi
+            };
+            let inv_b = 1.0 / (-b);
+            let inv_b2 = inv_b * inv_b;
+            let var_z = (inv_b2 * (1.0 - 4.0 * inv_b2)).clamp(1e-8, 1.0);
+            return (mean, s2 * var_z);
+        }
+        let rb = inv_mills_left(b);
         let e_z = (-rb).min(b);
         let var_z = if b < -25.0 {
-            let inv_b2 = 1.0 / (b * b);
+            let inv_b = 1.0 / (-b);
+            let inv_b2 = inv_b * inv_b;
             inv_b2 * (1.0 - 4.0 * inv_b2)
+        } else if rb == 0.0 {
+            1.0
         } else {
             1.0 - rb * (rb + b)
         }
         .clamp(1e-8, 1.0);
-        return (mu + sigma * e_z, s2 * var_z);
+        return ((mu + sigma * e_z).min(hi), s2 * var_z);
     }
     if hi_inf {
         let a = (lo - mu) / sigma;
-        let lp = norm_logsf(a);
-        let ra = (norm_logpdf(a) - lp).clamp(-700.0, 50.0).exp();
+        if a > 30.0 {
+            let excess = inv_mills_excess(a);
+            let raw_mean = lo + sigma * excess;
+            let mean = if raw_mean.is_finite() {
+                raw_mean.max(lo)
+            } else {
+                lo
+            };
+            let inv_a = 1.0 / a;
+            let inv_a2 = inv_a * inv_a;
+            let var_z = (inv_a2 * (1.0 - 4.0 * inv_a2)).clamp(1e-8, 1.0);
+            return (mean, s2 * var_z);
+        }
+        let ra = inv_mills_right(a);
         let e_z = ra.max(a);
         let var_z = if a > 25.0 {
-            let inv_a2 = 1.0 / (a * a);
+            let inv_a = 1.0 / a;
+            let inv_a2 = inv_a * inv_a;
             inv_a2 * (1.0 - 4.0 * inv_a2)
+        } else if ra == 0.0 {
+            1.0
         } else {
             1.0 - ra * (ra - a)
         }
         .clamp(1e-8, 1.0);
-        return (mu + sigma * e_z, s2 * var_z);
+        return ((mu + sigma * e_z).max(lo), s2 * var_z);
     }
 
     let a = (lo - mu) / sigma;
     let b = (hi - mu) / sigma;
-    let w = b - a;
+    let w = (hi - lo) / sigma;
+    if a > 30.0 {
+        let (ez_offset, var_z) = deep_right_interval_moments(a, b, w);
+        let raw_mean = lo + sigma * ez_offset;
+        let mean = if raw_mean.is_finite() {
+            raw_mean.clamp(lo, hi)
+        } else {
+            lo
+        };
+        return (mean, s2 * var_z);
+    }
+    if b < -30.0 {
+        let (ez_offset, var_z) = deep_right_interval_moments(-b, -a, w);
+        let raw_mean = hi - sigma * ez_offset;
+        let mean = if raw_mean.is_finite() {
+            raw_mean.clamp(lo, hi)
+        } else {
+            hi
+        };
+        return (mean, s2 * var_z);
+    }
     if w < 1e-5 {
-        let m = 0.5 * (a + b);
+        let m = 0.5 * a + 0.5 * b;
         let e_z = (m - m * w * w / 12.0).clamp(a, b);
         let var_z = (w * w / 12.0).clamp(1e-8, 1.0);
-        return (mu + sigma * e_z, s2 * var_z);
+        return ((mu + sigma * e_z).clamp(lo, hi), s2 * var_z);
     }
 
     let (lp, ok) = if a <= 0.0 {
@@ -482,39 +750,50 @@ pub fn truncated_normal_moments(lo: f64, hi: f64, mu: f64, sigma: f64) -> (f64, 
     };
 
     if !ok {
-        let m = 0.5 * (a + b);
+        let m = 0.5 * a + 0.5 * b;
         let e_z = (m - m * w * w / 12.0).clamp(a, b);
         let var_z = (w * w / 12.0).clamp(1e-8, 1.0);
-        return (mu + sigma * e_z, s2 * var_z);
+        return ((mu + sigma * e_z).clamp(lo, hi), s2 * var_z);
     }
 
-    let ra = (norm_logpdf(a) - lp).clamp(-700.0, 50.0).exp();
-    let rb = (norm_logpdf(b) - lp).clamp(-700.0, 50.0).exp();
+    let ra = if a < -50.0 {
+        0.0
+    } else {
+        (norm_logpdf(a) - lp).clamp(-700.0, 50.0).exp()
+    };
+    let rb = if b > 50.0 {
+        0.0
+    } else {
+        (norm_logpdf(b) - lp).clamp(-700.0, 50.0).exp()
+    };
     let e_z = (ra - rb).clamp(a, b);
+    let term_a = if ra == 0.0 { 0.0 } else { ra * (ra - a) };
+    let term_b = if rb == 0.0 { 0.0 } else { rb * (rb + b) };
     // Algebraically identical to `1 + a*ra - b*rb - (ra - rb)^2`, rearranged
     // to preserve digits when `ra ~ a` (deep right tail) or `rb ~ -b` (deep left tail).
-    let var_z = if a > 30.0 {
-        truncated_exp_var(a, w)
-    } else if b < -30.0 {
-        truncated_exp_var(-b, w)
-    } else {
-        1.0 - ra * (ra - a) - rb * (rb + b) + 2.0 * ra * rb
-    }
-    .clamp(1e-8, 1.0);
+    let var_z = (1.0 - term_a - term_b + 2.0 * ra * rb).clamp(1e-8, 1.0);
 
-    (mu + sigma * e_z, s2 * var_z)
+    ((mu + sigma * e_z).clamp(lo, hi), s2 * var_z)
 }
 
 /// Variance of `Exp(rate)` truncated to `[0, w]`, used for deep-tail finite
 /// intervals where `Z - a | a < Z <= a + w` approaches `TruncExp(a, w)`.
 fn truncated_exp_var(rate: f64, w: f64) -> f64 {
+    if !rate.is_finite() || w <= 0.0 {
+        return 0.0;
+    }
     let rw = rate * w;
     if rw > 50.0 {
-        1.0 / (rate * rate)
+        let inv_r = 1.0 / rate;
+        inv_r * inv_r
+    } else if rw < 1e-4 {
+        (w * w / 12.0) * (1.0 - (rw * rw) / 20.0)
     } else {
+        let inv_r = 1.0 / rate;
         let e = (-rw).exp();
-        let denom = (-(-rw).exp_m1()).max(1e-15);
-        1.0 / (rate * rate) - (w * w * e) / (denom * denom)
+        let denom = -(-rw).exp_m1();
+        let ratio = w / denom;
+        (inv_r * inv_r - ratio * ratio * e).max(0.0)
     }
 }
 
@@ -861,6 +1140,10 @@ fn init_bounds_stats(lo: &[f64], hi: &[f64]) -> (f64, f64, bool, bool) {
         assert!(
             l <= h,
             "lower bound {l} exceeds upper bound {h} on fit_mask"
+        );
+        assert!(
+            !(l.is_infinite() && l == h),
+            "degenerate infinite interval ({l}, {h}) on fit_mask"
         );
         let lf = l.is_finite();
         let hf = h.is_finite();
@@ -1367,15 +1650,24 @@ pub fn fit_tobit_l2_dense(
     }
 }
 
-/// Optimizes a scalar `log_sigma in [LOG_SIGMA_MIN, LOG_SIGMA_MAX]` minimizing
-/// mean interval-censored NLL for fixed `mu` over the provided sample indices.
-fn fit_scalar_sigma(lo: &[f64], hi: &[f64], mu: &[f64], indices: &[usize]) -> f64 {
+/// Optimizes a scalar `log_sigma` minimizing mean interval-censored NLL (with an
+/// optional Gaussian Empirical Bayes prior on `log_sigma` around `prior_ls` with
+/// effective pseudo-count `prior_weight`) over the provided sample indices,
+/// returning `sigma` clamped to `[RESID_SIGMA_MIN, RESID_SIGMA_MAX]`.
+fn fit_scalar_sigma_penalized(
+    lo: &[f64],
+    hi: &[f64],
+    mu: &[f64],
+    indices: &[usize],
+    prior_log_sigma: Option<(f64, f64)>,
+) -> f64 {
     if indices.is_empty() {
         return 1.0;
     }
     let inv_m = 1.0 / indices.len() as f64;
     let eval = |ls: f64| -> (f64, f64) {
-        let s = ls.clamp(LOG_SIGMA_MIN, LOG_SIGMA_MAX).exp();
+        let ls_c = ls.clamp(LOG_SIGMA_MIN, LOG_SIGMA_MAX);
+        let s = ls_c.exp();
         let mut nll = 0.0;
         let mut grad = 0.0;
         for &i in indices {
@@ -1383,13 +1675,20 @@ fn fit_scalar_sigma(lo: &[f64], hi: &[f64], mu: &[f64], indices: &[usize]) -> f6
             nll -= lp;
             grad -= d_ls;
         }
+        if let Some((prior_ls, prior_weight)) = prior_log_sigma
+            && prior_weight > 0.0
+        {
+            let diff = ls_c - prior_ls;
+            nll += prior_weight * diff * diff;
+            grad += 2.0 * prior_weight * diff;
+        }
         (nll * inv_m, grad * inv_m)
     };
 
-    // Coarse scan over [-3, 3] to pick a strong basin before 1D polishing.
-    let mut best_ls = 0.0;
+    // Coarse scan over [-3, 2] to pick a strong basin before 1D polishing.
+    let mut best_ls = prior_log_sigma.map_or(0.0, |(pls, _)| pls);
     let mut best_f = f64::INFINITY;
-    for step in -12..=12 {
+    for step in -12..=8 {
         let ls = step as f64 * 0.25;
         let (fv, _) = eval(ls);
         if fv.is_finite() && fv < best_f {
@@ -1402,15 +1701,24 @@ fn fit_scalar_sigma(lo: &[f64], hi: &[f64], mu: &[f64], indices: &[usize]) -> f6
         let (fv, gv) = eval(p[0]);
         (fv, vec![gv])
     });
-    theta[0].clamp(LOG_SIGMA_MIN, LOG_SIGMA_MAX).exp()
+    theta[0]
+        .clamp(LOG_SIGMA_MIN, LOG_SIGMA_MAX)
+        .exp()
+        .clamp(RESID_SIGMA_MIN, RESID_SIGMA_MAX)
 }
 
 /// Fits per-quality-tier residual scales `sigma_q` strictly on `mask` for fixed
 /// mean predictions `mu`.
 ///
-/// Returns a vector of length `max_code + 1` (empty when `quality_codes` is empty).
-/// Any quality tier absent from `mask` (or with fewer than 2 observations on `mask`)
-/// inherits the global scale fitted across all samples in `mask`.
+/// Returns a vector of length `max_fit_code + 1` where `max_fit_code` is the
+/// maximum quality code observed among samples inside `mask` (empty when `mask`
+/// has no active samples). Samples outside `mask` are never inspected.
+/// Any quality tier with fewer than `25` fit observations, fewer than `5`
+/// uncensored finite-interval observations, or fewer than `5` scale-informative
+/// observations (intervals not strictly containing `mu`) pools back to the global
+/// scale fitted across all samples in `mask`. Qualifying tiers are estimated with
+/// Empirical Bayes log-scale shrinkage toward the global scale and clamped to
+/// `[0.05, 8.0]`.
 pub fn fit_tobit_quality_scales(
     lo: &[f64],
     hi: &[f64],
@@ -1422,25 +1730,43 @@ pub fn fit_tobit_quality_scales(
     assert_eq!(lo.len(), mu.len());
     assert_eq!(lo.len(), quality_codes.len());
     assert_eq!(lo.len(), mask.len());
-    if quality_codes.is_empty() {
-        return Vec::new();
-    }
-    let n_qual = quality_codes.iter().copied().max().unwrap() + 1;
     let fit_all: Vec<usize> = mask.iter_ones().collect();
     if fit_all.is_empty() {
-        return vec![1.0; n_qual];
+        return Vec::new();
     }
-    let global_sigma = fit_scalar_sigma(lo, hi, mu, &fit_all);
+    let max_q = fit_all.iter().map(|&i| quality_codes[i]).max().unwrap();
+    let n_qual = max_q + 1;
+    let global_sigma = fit_scalar_sigma_penalized(lo, hi, mu, &fit_all, None);
+    let global_ls = global_sigma.ln();
     let mut by_q: Vec<Vec<usize>> = vec![Vec::new(); n_qual];
     for &i in &fit_all {
         by_q[quality_codes[i]].push(i);
     }
     by_q.iter()
         .map(|idxs| {
-            if idxs.len() < 2 {
+            let n_uncens = idxs
+                .iter()
+                .filter(|&&i| lo[i].is_finite() && hi[i].is_finite())
+                .count();
+            let n_informative = idxs
+                .iter()
+                .filter(|&&i| {
+                    (lo[i].is_finite() && mu[i] <= lo[i]) || (hi[i].is_finite() && mu[i] >= hi[i])
+                })
+                .count();
+            if idxs.len() < DEFAULT_MIN_QUALITY_COUNT
+                || n_uncens < MIN_QUALITY_UNCENSORED
+                || n_informative < MIN_QUALITY_UNCENSORED
+            {
                 global_sigma
             } else {
-                fit_scalar_sigma(lo, hi, mu, idxs)
+                fit_scalar_sigma_penalized(
+                    lo,
+                    hi,
+                    mu,
+                    idxs,
+                    Some((global_ls, QUALITY_SCALE_PRIOR_WEIGHT)),
+                )
             }
         })
         .collect()
@@ -1555,20 +1881,53 @@ fn cholesky_inverse(l: &[f64], d: usize) -> Vec<f64> {
 // Laplace-EM Crossed Random-Effects Tobit (`CrossedReTobitModel`)
 // ============================================================================
 
+fn default_true() -> bool {
+    true
+}
+
 /// Configuration for Laplace-EM crossed random-effects Tobit (`fit_tobit_re_crossed`).
-#[derive(Clone, Copy, Debug)]
+///
+/// When `x_fixed` has a constant `1.0` intercept in column 0 that is unpenalized
+/// (`unpenalized_intercept == true` or `fixed_ridge == 0.0`), the fitter applies
+/// fit-sample-weighted intercept centering after each mode update: the weighted
+/// means `sum_s n_s * u_s / m_fit` and `sum_l n_l * v_l / m_fit` on `fit_mask`
+/// are subtracted from `u_site` and `v_lin` and absorbed into `beta[0]`, keeping
+/// population predictions `X_fixed @ beta` unbiased on unbalanced designs while
+/// leaving conditional predictions unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CrossedReConfig {
     /// Optional L2 ridge penalty on fixed effects (added to `H_comp` and `H_obs`
     /// diagonals). Default `0.0` (exact unpenalized fixed effects).
     pub fixed_ridge: f64,
     /// If `true` and `fixed_ridge > 0`, column 0 of `x_fixed` (intercept) is
-    /// left unpenalized. Default `true`.
+    /// left unpenalized (which also enables fit-sample-weighted centering of
+    /// `u_site` and `v_lin` into `beta[0]` when column 0 is constant `1.0`).
+    /// Default `true`.
     pub unpenalized_intercept: bool,
+    /// If `true`, non-intercept fixed-effect columns that are near-collinear
+    /// (`R^2 > 0.85`) with active lineage or site indicators on `fit_mask`
+    /// receive an automatic per-column L2 ridge penalty (at least
+    /// `m_fit * var_j * R^2 / max(1 - R^2, 1e-3)`) in addition to emitting
+    /// `CrossedReTobitModel::collinear_fixed_warning`. When `false`, collinear
+    /// columns are still detected and reported in `collinear_fixed_warning`,
+    /// but `fixed_ridge` is not overridden. Default `true`.
+    #[serde(default = "default_true")]
+    pub collinear_ridge: bool,
     /// Maximum Laplace-EM iterations. Default `200`.
     pub max_iters: usize,
     /// Stopping tolerance on max change in fixed effects and variance-component
     /// standard deviations. Default `1e-5`.
     pub tol: f64,
+    /// Stopping tolerance on relative/absolute change in the Laplace marginal
+    /// log-likelihood (`|ll_new - ll_old| / (1 + |ll_old|) < ll_tol`).
+    /// Default `1e-5`.
+    pub ll_tol: f64,
+    /// Minimum number of fit observations in a quality tier before estimating
+    /// an independent heteroskedastic residual scale. Tiers with fewer fit
+    /// observations (or fewer than 5 uncensored observations) are pooled into
+    /// `sigma_resid_pooled`. Default `25`.
+    pub min_quality_count: usize,
 }
 
 impl Default for CrossedReConfig {
@@ -1576,8 +1935,11 @@ impl Default for CrossedReConfig {
         Self {
             fixed_ridge: 0.0,
             unpenalized_intercept: true,
+            collinear_ridge: true,
             max_iters: 200,
             tol: 1e-5,
+            ll_tol: 1e-5,
+            min_quality_count: DEFAULT_MIN_QUALITY_COUNT,
         }
     }
 }
@@ -1598,6 +1960,13 @@ pub struct CrossedReTobitModel {
     pub v_lin: Vec<f64>,
     /// Active quality tier codes seen on `fit_mask`, sorted ascending (parallel to `sigma_resid`).
     pub quality_levels: Vec<usize>,
+    /// Fit observation counts per active quality tier (parallel to `quality_levels`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quality_counts: Vec<usize>,
+    /// Whether each active quality tier was pooled into `sigma_resid_pooled`
+    /// (parallel to `quality_levels`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quality_pooled: Vec<bool>,
     pub sigma_site: f64,
     pub sigma_lineage: f64,
     pub sigma_resid: Vec<f64>,
@@ -1607,6 +1976,14 @@ pub struct CrossedReTobitModel {
     pub lineage_icc: f64,
     pub iters: usize,
     pub converged: bool,
+    /// Diagnostic warning when active `site_ids` and `lineage_ids` are aliased or
+    /// nested on `fit_mask`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aliasing_warning: Option<String>,
+    /// Diagnostic warning when non-intercept fixed-effect columns are near-collinear (`R^2 > 0.85`)
+    /// with active lineage or site indicators on `fit_mask`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collinear_fixed_warning: Option<String>,
 }
 
 impl CrossedReTobitModel {
@@ -1675,16 +2052,43 @@ impl CrossedReTobitModel {
         site_ids: &[usize],
         lineage_ids: &[usize],
     ) -> Vec<f64> {
-        assert_eq!(x_fixed.len(), site_ids.len());
-        assert_eq!(x_fixed.len(), lineage_ids.len());
+        self.predict_mu_with_groups(x_fixed, Some(site_ids), Some(lineage_ids))
+    }
+
+    /// Flexible group-aware prediction `X_fixed @ beta + u_{site} + v_{lin}`,
+    /// selectively including random-effect BLUPs for provided group slices and
+    /// setting omitted or unseen groups to `0.0` (e.g., pass `site_ids = None`
+    /// and `lineage_ids = Some(lins)` for site-averaged within-lineage
+    /// prediction).
+    pub fn predict_mu_with_groups(
+        &self,
+        x_fixed: &[Vec<f64>],
+        site_ids: Option<&[usize]>,
+        lineage_ids: Option<&[usize]>,
+    ) -> Vec<f64> {
+        if let Some(sites) = site_ids {
+            assert_eq!(x_fixed.len(), sites.len());
+        }
+        if let Some(lins) = lineage_ids {
+            assert_eq!(x_fixed.len(), lins.len());
+        }
         x_fixed
             .iter()
             .enumerate()
             .map(|(i, row)| {
-                assert_eq!(row.len(), self.beta.len());
-                dot(row, &self.beta)
-                    + self.site_effect(site_ids[i])
-                    + self.lineage_effect(lineage_ids[i])
+                assert_eq!(
+                    row.len(),
+                    self.beta.len(),
+                    "x_fixed column width must match beta length"
+                );
+                let mut mu = dot(row, &self.beta);
+                if let Some(sites) = site_ids {
+                    mu += self.site_effect(sites[i]);
+                }
+                if let Some(lins) = lineage_ids {
+                    mu += self.lineage_effect(lins[i]);
+                }
+                mu
             })
             .collect()
     }
@@ -1735,21 +2139,21 @@ fn compact_active_levels(ids: &[usize], fit_indices: &[usize]) -> (Vec<usize>, V
 }
 
 /// Accumulates symmetric matrix `H = A^T W A + G_inv` (flat `d x d`) exploiting
-/// sparse one-hot `Z_site` and `Z_lin`.
+/// sparse one-hot `Z_site` and `Z_lin`, using per-column fixed-effect ridge
+/// penalties `fixed_ridges` (length `p_fix`).
 #[allow(clippy::too_many_arguments)]
 fn accumulate_precision(
     fit_x: &[&[f64]],
     fit_site: &[usize],
     fit_lin: &[usize],
     weights: &[f64],
-    p_fix: usize,
+    fixed_ridges: &[f64],
     n_sites: usize,
     n_lins: usize,
     s2_site: f64,
     s2_lin: f64,
-    fixed_ridge: f64,
-    unpenalized_intercept: bool,
 ) -> Vec<f64> {
+    let p_fix = fixed_ridges.len();
     let off_u = p_fix;
     let off_v = p_fix + n_sites;
     let d = off_v + n_lins;
@@ -1801,10 +2205,9 @@ fn accumulate_precision(
     }
 
     // Add G_inv on the diagonal
-    if fixed_ridge > 0.0 {
-        let start = usize::from(unpenalized_intercept && p_fix > 0);
-        for j in start..p_fix {
-            h[j * d + j] += fixed_ridge;
+    for (j, &ridge) in fixed_ridges.iter().enumerate() {
+        if ridge > 0.0 {
+            h[j * d + j] += ridge;
         }
     }
     if n_sites > 0 {
@@ -1831,12 +2234,390 @@ fn accumulate_precision(
     h
 }
 
+/// Checks whether active `site_ids` and `lineage_ids` on `fit_mask` are nested
+/// or near-perfectly aliased (`cramers_v > 0.95` or `nmi > 0.95`).
+fn detect_site_lineage_aliasing(
+    fit_site: &[usize],
+    fit_lin: &[usize],
+    n_sites: usize,
+    n_lins: usize,
+) -> Option<String> {
+    if n_sites < 2 || n_lins < 2 || fit_site.is_empty() {
+        return None;
+    }
+    let m = fit_site.len() as f64;
+    let mut cell_counts: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    let mut row_sums = vec![0usize; n_sites];
+    let mut col_sums = vec![0usize; n_lins];
+    for (&s, &l) in fit_site.iter().zip(fit_lin) {
+        *cell_counts.entry((s, l)).or_insert(0) += 1;
+        row_sums[s] += 1;
+        col_sums[l] += 1;
+    }
+
+    let mut lins_per_site = vec![0usize; n_sites];
+    let mut sites_per_lin = vec![0usize; n_lins];
+    let mut chi2_pos = 0.0;
+    let mut mi = 0.0;
+    for (&(s, l), &cnt) in &cell_counts {
+        lins_per_site[s] += 1;
+        sites_per_lin[l] += 1;
+        let c = cnt as f64;
+        let rs = row_sums[s] as f64;
+        let cs = col_sums[l] as f64;
+        let expected = rs * cs / m;
+        chi2_pos += (c * c) / expected;
+        mi += (c / m) * ((c * m) / (rs * cs)).ln();
+    }
+
+    let every_lin_one_site = sites_per_lin.iter().all(|&k| k <= 1);
+    let every_site_one_lin = lins_per_site.iter().all(|&k| k <= 1);
+    let chi2 = (chi2_pos - m).max(0.0);
+    let min_dim = (n_sites.min(n_lins) - 1) as f64;
+    let cramers_v = (chi2 / (m * min_dim)).max(0.0).sqrt().min(1.0);
+
+    let entropy = |sums: &[usize]| -> f64 {
+        sums.iter()
+            .filter(|&&cnt| cnt > 0)
+            .map(|&cnt| {
+                let p = cnt as f64 / m;
+                -p * p.ln()
+            })
+            .sum()
+    };
+    let h_site = entropy(&row_sums);
+    let h_lin = entropy(&col_sums);
+    let nmi = if h_site > 1e-12 && h_lin > 1e-12 {
+        (mi / (h_site * h_lin).sqrt()).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    if every_lin_one_site
+        || every_site_one_lin
+        || cramers_v > ALIASING_ASSOC_THRESH
+        || nmi > ALIASING_ASSOC_THRESH
+    {
+        let reason = match (every_lin_one_site, every_site_one_lin) {
+            (true, true) => "1-to-1 site/lineage aliasing",
+            (true, false) => "every lineage occurs in a single site",
+            (false, true) => "every site contains a single lineage",
+            (false, false) => "near-perfect site/lineage association",
+        };
+        Some(format!(
+            "site ({n_sites} levels) and lineage ({n_lins} levels) aliased on fit_mask: \
+             {reason} (cramers_v={cramers_v:.3}, nmi={nmi:.3})"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Builds per-column fixed-effect ridge penalties and detects non-intercept
+/// columns near-collinear (`R^2 > COLLINEAR_R2_THRESH`) with active lineage or
+/// site indicators strictly on `fit_mask`.
+fn build_fixed_ridges_and_collinearity_warning(
+    fit_x: &[&[f64]],
+    fit_site: &[usize],
+    fit_lin: &[usize],
+    site_counts: &[usize],
+    lin_counts: &[usize],
+    has_intercept_col0: bool,
+    cfg: &CrossedReConfig,
+) -> (Vec<f64>, Option<String>) {
+    let m_len = fit_x.len();
+    let p_fix = fit_x.first().map_or(0, |r| r.len());
+    let mut fixed_ridges = vec![cfg.fixed_ridge; p_fix];
+    if cfg.unpenalized_intercept && p_fix > 0 {
+        fixed_ridges[0] = 0.0;
+    }
+    let n_sites = site_counts.len();
+    let n_lins = lin_counts.len();
+    if m_len == 0 || (n_sites < 2 && n_lins < 2) {
+        return (fixed_ridges, None);
+    }
+
+    let inv_m = 1.0 / m_len as f64;
+    let start_col = usize::from(has_intercept_col0);
+    let mut flagged: Vec<String> = Vec::new();
+    let mut site_sums = vec![0.0; n_sites];
+    let mut lin_sums = vec![0.0; n_lins];
+
+    for j in start_col..p_fix {
+        let mean_j = fit_x.iter().map(|row| row[j]).sum::<f64>() * inv_m;
+        let var_j = fit_x
+            .iter()
+            .map(|row| {
+                let d = row[j] - mean_j;
+                d * d
+            })
+            .sum::<f64>()
+            * inv_m;
+        if !var_j.is_finite() || var_j <= 1e-12 {
+            continue;
+        }
+        let r2_lin = if n_lins >= 2 {
+            lin_sums.fill(0.0);
+            for (row, &l) in fit_x.iter().zip(fit_lin) {
+                lin_sums[l] += row[j];
+            }
+            let var_between: f64 = lin_sums
+                .iter()
+                .zip(lin_counts)
+                .filter(|&(_, &cnt)| cnt > 0)
+                .map(|(&sum, &cnt)| {
+                    let diff = sum / cnt as f64 - mean_j;
+                    cnt as f64 * diff * diff
+                })
+                .sum::<f64>()
+                * inv_m;
+            (var_between / var_j).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let r2_site = if n_sites >= 2 {
+            site_sums.fill(0.0);
+            for (row, &s) in fit_x.iter().zip(fit_site) {
+                site_sums[s] += row[j];
+            }
+            let var_between: f64 = site_sums
+                .iter()
+                .zip(site_counts)
+                .filter(|&(_, &cnt)| cnt > 0)
+                .map(|(&sum, &cnt)| {
+                    let diff = sum / cnt as f64 - mean_j;
+                    cnt as f64 * diff * diff
+                })
+                .sum::<f64>()
+                * inv_m;
+            (var_between / var_j).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let r2_max = r2_lin.max(r2_site);
+        if r2_max > COLLINEAR_R2_THRESH {
+            if cfg.collinear_ridge {
+                let extra_ridge = m_len as f64 * var_j * (r2_max / (1.0 - r2_max).max(1e-3));
+                fixed_ridges[j] = fixed_ridges[j].max(extra_ridge);
+            }
+            let group_kind = if r2_lin >= r2_site { "lineage" } else { "site" };
+            flagged.push(format!("col[{j}]({group_kind} R^2={r2_max:.3})"));
+        }
+    }
+
+    let warning = (!flagged.is_empty()).then(|| {
+        let action = if cfg.collinear_ridge {
+            "regularized"
+        } else {
+            "detected (collinear_ridge=false)"
+        };
+        format!(
+            "near-collinear fixed-effect columns {action} on fit_mask: {}",
+            flagged.join(", ")
+        )
+    });
+    (fixed_ridges, warning)
+}
+
+/// Per-variance-component log-space damping and safeguarded Aitken acceleration
+/// state for Laplace-EM updates.
+struct VarDampState {
+    prev_delta: f64,
+    damp: f64,
+    just_accel: bool,
+}
+
+impl VarDampState {
+    fn new() -> Self {
+        Self {
+            prev_delta: 0.0,
+            damp: 1.0,
+            just_accel: false,
+        }
+    }
+
+    /// Updates a positive variance component in log-space, returning
+    /// `(new_var, raw_log_delta, oscillating)`.
+    fn update(
+        &mut self,
+        old_v: f64,
+        raw_v: f64,
+        lo_v: f64,
+        hi_v: f64,
+        tol: f64,
+    ) -> (f64, f64, bool) {
+        if old_v <= 0.0 {
+            return (raw_v, 0.0, false);
+        }
+        let old_c = old_v.max(lo_v);
+        let raw_c = raw_v.max(lo_v);
+        let lv_old = old_c.ln();
+        let delta = raw_c.ln() - lv_old;
+        let sd_jump = (raw_c.sqrt() - old_c.sqrt()).abs();
+        let mut oscillating = false;
+
+        let step = if self.just_accel {
+            if self.prev_delta * delta < 0.0 && delta.abs() > 1e-6 {
+                self.damp = (self.damp * 0.5).max(0.2);
+                oscillating = sd_jump > 0.5 * tol;
+            } else if self.prev_delta * delta > 0.0 {
+                self.damp = (self.damp * 1.15).min(1.0);
+            }
+            self.just_accel = false;
+            self.prev_delta = delta;
+            (self.damp * delta).clamp(-1.5, 1.0)
+        } else if self.prev_delta * delta < 0.0 && delta.abs() > 1e-6 {
+            self.damp = (self.damp * 0.5).max(0.15);
+            oscillating = sd_jump > 0.5 * tol;
+            self.prev_delta = delta;
+            (self.damp * delta).clamp(-1.5, 1.0)
+        } else if self.prev_delta * delta > 0.0 && delta.abs() > 1e-6 && self.damp >= 0.5 {
+            let r = delta / self.prev_delta;
+            if (0.25..1.0).contains(&r) {
+                let accel = (1.0 / (1.0 - r).max(5e-3)).min(200.0);
+                self.just_accel = true;
+                (accel * self.damp * delta).clamp(-2.5, 1.5)
+            } else if r >= 1.0 && delta < 0.0 {
+                self.just_accel = true;
+                (16.0 * self.damp * delta).clamp(-2.5, 0.0)
+            } else {
+                self.damp = (self.damp * 1.15).min(1.0);
+                self.prev_delta = delta;
+                (self.damp * delta).clamp(-1.5, 1.0)
+            }
+        } else {
+            if self.prev_delta * delta > 0.0 {
+                self.damp = (self.damp * 1.15).min(1.0);
+            }
+            self.prev_delta = delta;
+            (self.damp * delta).clamp(-1.5, 1.0)
+        };
+
+        let new_v = (lv_old + step).exp().clamp(lo_v, hi_v);
+        (new_v, delta, oscillating)
+    }
+}
+
+/// Harville effective-degrees-of-freedom fixed-point update for a random-effect
+/// variance component, sharing the exact fixed point of `(sq_sum + tr_cov) / n`
+/// while avoiding sublinear stall under heavy censoring or near-zero variance.
+fn harville_re_var(sq_sum: f64, tr_cov: f64, n_groups: usize, s2_old: f64) -> f64 {
+    let s2_em = ((sq_sum + tr_cov) / n_groups as f64).max(RE_VAR_MIN);
+    let df_eff = n_groups as f64 - tr_cov / s2_old;
+    if df_eff > 1e-9 {
+        let s2_h = (sq_sum / df_eff).max(RE_VAR_MIN);
+        if (s2_h - s2_old) * (s2_em - s2_old) >= 0.0 {
+            return s2_h;
+        }
+    }
+    s2_em
+}
+
+/// Returns a copy of `theta_raw` with fit-sample weighted means of `u_site` and
+/// `v_lin` absorbed into `beta[0]` when an unpenalized intercept column exists.
+fn center_theta_into_intercept(
+    theta_raw: &[f64],
+    p_fix: usize,
+    site_counts: &[usize],
+    lin_counts: &[usize],
+    m_len: usize,
+    center_intercept: bool,
+) -> Vec<f64> {
+    let mut centered = theta_raw.to_vec();
+    if !center_intercept || p_fix == 0 || m_len == 0 {
+        return centered;
+    }
+    let inv_m = 1.0 / m_len as f64;
+    let off_u = p_fix;
+    let n_sites = site_counts.len();
+    let off_v = off_u + n_sites;
+    let n_lins = lin_counts.len();
+
+    if n_sites > 0 {
+        let u_wmean: f64 = site_counts
+            .iter()
+            .zip(&centered[off_u..off_v])
+            .map(|(&cnt, &u)| cnt as f64 * u)
+            .sum::<f64>()
+            * inv_m;
+        for u in &mut centered[off_u..off_v] {
+            *u -= u_wmean;
+        }
+        centered[0] += u_wmean;
+    }
+    if n_lins > 0 {
+        let v_wmean: f64 = lin_counts
+            .iter()
+            .zip(&centered[off_v..off_v + n_lins])
+            .map(|(&cnt, &v)| cnt as f64 * v)
+            .sum::<f64>()
+            * inv_m;
+        for v in &mut centered[off_v..off_v + n_lins] {
+            *v -= v_wmean;
+        }
+        centered[0] += v_wmean;
+    }
+    centered
+}
+
+/// Evaluates the penalized conditional log-likelihood
+/// `sum_k log P(lo_k < Y_k* <= hi_k | eta_k, sigma_q) - 0.5 * theta^T G_inv theta`
+/// on `fit_mask` for canonical parameter vector `theta_raw`.
+#[allow(clippy::too_many_arguments)]
+fn penalized_conditional_ll(
+    fit_x: &[&[f64]],
+    fit_lo: &[f64],
+    fit_hi: &[f64],
+    fit_site: &[usize],
+    fit_lin: &[usize],
+    fit_qual: &[usize],
+    theta_raw: &[f64],
+    fixed_ridges: &[f64],
+    n_sites: usize,
+    n_lins: usize,
+    s2_site: f64,
+    s2_lin: f64,
+    s2_res: &[f64],
+) -> f64 {
+    let p_fix = fixed_ridges.len();
+    let off_u = p_fix;
+    let off_v = p_fix + n_sites;
+    let mut ll = 0.0;
+    for k in 0..fit_x.len() {
+        let mut eta = dot(fit_x[k], &theta_raw[..p_fix]);
+        if n_sites > 0 {
+            eta += theta_raw[off_u + fit_site[k]];
+        }
+        if n_lins > 0 {
+            eta += theta_raw[off_v + fit_lin[k]];
+        }
+        let sigma_q = s2_res[fit_qual[k]].sqrt();
+        ll += interval_logprob_and_grad(fit_lo[k], fit_hi[k], eta, sigma_q).0;
+    }
+    for (&r, &b) in fixed_ridges.iter().zip(&theta_raw[..p_fix]) {
+        if r > 0.0 {
+            ll -= 0.5 * r * b * b;
+        }
+    }
+    if n_sites > 0 {
+        let u_sq: f64 = theta_raw[off_u..off_v].iter().map(|&u| u * u).sum();
+        ll -= 0.5 * u_sq / s2_site;
+    }
+    if n_lins > 0 {
+        let d_end = off_v + n_lins;
+        let v_sq: f64 = theta_raw[off_v..d_end].iter().map(|&v| v * v).sum();
+        ll -= 0.5 * v_sq / s2_lin;
+    }
+    ll
+}
+
 /// Fits a Laplace-EM crossed site/plate + lineage random-effects interval-censored
 /// Tobit model strictly on `fit_mask`.
 ///
 /// Uses default `CrossedReConfig` (unpenalized fixed effects, 200 max iterations,
-/// `tol = 1e-5`). Call `fit_tobit_re_crossed_with_config` for custom fixed-effect
-/// ridge regularization or iteration budgets.
+/// `tol = 1e-5`, `ll_tol = 1e-5`, `min_quality_count = 25`). Call
+/// `fit_tobit_re_crossed_with_config` for custom fixed-effect ridge regularization
+/// or iteration budgets.
 pub fn fit_tobit_re_crossed(
     x_fixed: &[Vec<f64>],
     lo: &[f64],
@@ -1890,6 +2671,14 @@ pub fn fit_tobit_re_crossed_with_config(
         cfg.fixed_ridge.is_finite() && cfg.fixed_ridge >= 0.0,
         "fixed_ridge must be finite and non-negative"
     );
+    assert!(
+        cfg.tol.is_finite() && cfg.tol >= 0.0,
+        "tol must be finite and non-negative"
+    );
+    assert!(
+        cfg.ll_tol.is_finite() && cfg.ll_tol >= 0.0,
+        "ll_tol must be finite and non-negative"
+    );
 
     let fit_indices: Vec<usize> = fit_mask.iter_ones().collect();
     let fit_lo: Vec<f64> = fit_indices.iter().map(|&i| lo[i]).collect();
@@ -1924,6 +2713,8 @@ pub fn fit_tobit_re_crossed_with_config(
             lineage_levels: Vec::new(),
             v_lin: Vec::new(),
             quality_levels: vec![0],
+            quality_counts: vec![fit_indices.len()],
+            quality_pooled: vec![true],
             sigma_site: 0.0,
             sigma_lineage: 0.0,
             sigma_resid: vec![1.0],
@@ -1932,6 +2723,8 @@ pub fn fit_tobit_re_crossed_with_config(
             lineage_icc: 0.0,
             iters: 0,
             converged: true,
+            aliasing_warning: None,
+            collinear_fixed_warning: None,
         };
     }
 
@@ -1958,140 +2751,322 @@ pub fn fit_tobit_re_crossed_with_config(
     };
     let n_quals = quality_levels.len();
 
-    let mut qual_counts = vec![0usize; n_quals];
-    for &q in &fit_qual {
-        qual_counts[q] += 1;
+    let mut site_counts = vec![0usize; n_sites];
+    if n_sites > 0 {
+        for &s in &fit_site {
+            site_counts[s] += 1;
+        }
     }
+    let mut lin_counts = vec![0usize; n_lins];
+    if n_lins > 0 {
+        for &l in &fit_lin {
+            lin_counts[l] += 1;
+        }
+    }
+
+    let mut qual_counts = vec![0usize; n_quals];
+    let mut qual_uncensored = vec![0usize; n_quals];
+    for k in 0..m_len {
+        let q = fit_qual[k];
+        qual_counts[q] += 1;
+        if fit_lo[k].is_finite() && fit_hi[k].is_finite() {
+            qual_uncensored[q] += 1;
+        }
+    }
+    let quality_pooled: Vec<bool> = qual_counts
+        .iter()
+        .zip(&qual_uncensored)
+        .map(|(&cnt, &unc)| cnt < cfg.min_quality_count || unc < MIN_QUALITY_UNCENSORED)
+        .collect();
+    let n_unpooled = quality_pooled.iter().filter(|&&pooled| !pooled).count();
+
+    let aliasing_warning = detect_site_lineage_aliasing(&fit_site, &fit_lin, n_sites, n_lins);
+    let has_intercept_col0 = p_fix > 0 && fit_x.iter().all(|row| (row[0] - 1.0).abs() <= 1e-12);
+    let center_intercept =
+        has_intercept_col0 && (cfg.unpenalized_intercept || cfg.fixed_ridge == 0.0);
+    let (fixed_ridges, collinear_fixed_warning) = build_fixed_ridges_and_collinearity_warning(
+        &fit_x,
+        &fit_site,
+        &fit_lin,
+        &site_counts,
+        &lin_counts,
+        has_intercept_col0,
+        cfg,
+    );
 
     let off_u = p_fix;
     let off_v = p_fix + n_sites;
     let d = off_v + n_lins;
 
+    if d == 0 {
+        let init_sigma = ls0.exp().clamp(RESID_SIGMA_MIN, RESID_SIGMA_MAX);
+        return CrossedReTobitModel {
+            beta: Vec::new(),
+            site_levels,
+            u_site: Vec::new(),
+            lineage_levels,
+            v_lin: Vec::new(),
+            quality_levels,
+            quality_counts: qual_counts,
+            quality_pooled,
+            sigma_site: 0.0,
+            sigma_lineage: 0.0,
+            sigma_resid: vec![init_sigma; n_quals],
+            sigma_resid_pooled: init_sigma,
+            site_icc: 0.0,
+            lineage_icc: 0.0,
+            iters: 0,
+            converged: true,
+            aliasing_warning,
+            collinear_fixed_warning,
+        };
+    }
+
     // Initial state
     let init_var = (ls0.exp()).powi(2).max(0.25);
-    let mut theta = vec![0.0; d];
+    let mut theta_raw = vec![0.0; d];
     if p_fix > 0 {
-        theta[0] = mu0;
+        theta_raw[0] = mu0;
     }
+    let mut theta_prev_cent = theta_raw.clone();
     let mut s2_site = if n_sites > 0 {
-        (0.25 * init_var).max(0.05)
+        (0.25 * init_var).clamp(0.05, RE_VAR_MAX)
     } else {
         0.0
     };
     let mut s2_lin = if n_lins > 0 {
-        (0.25 * init_var).max(0.05)
+        (0.25 * init_var).clamp(0.05, RE_VAR_MAX)
     } else {
         0.0
     };
-    let mut s2_res = vec![(0.5 * init_var).max(0.1); n_quals];
+    let mut s2_res = vec![(0.5 * init_var).clamp(0.1, RESID_VAR_MAX); n_quals];
 
     let mut m_vec = vec![0.0; m_len];
     let mut v_vec = vec![0.0; m_len];
     let mut w_comp = vec![0.0; m_len];
     let mut w_obs = vec![0.0; m_len];
+    let mut eta_cur = vec![0.0; m_len];
+
+    let mut ds_state = VarDampState::new();
+    let mut dl_state = VarDampState::new();
+    let mut dr_states: Vec<VarDampState> = (0..n_quals).map(|_| VarDampState::new()).collect();
+    let mut prev_ll: Option<f64> = None;
 
     let mut iters = 0usize;
     let mut converged = false;
+    let nu0 = cfg.min_quality_count as f64;
 
     for iter in 1..=cfg.max_iters {
         iters = iter;
 
         // 1. E-step: truncated normal conditional moments strictly on fit_mask.
         for k in 0..m_len {
-            let mut eta_k = dot(fit_x[k], &theta[..p_fix]);
+            let mut ek = dot(fit_x[k], &theta_raw[..p_fix]);
             if n_sites > 0 {
-                eta_k += theta[off_u + fit_site[k]];
+                ek += theta_raw[off_u + fit_site[k]];
             }
             if n_lins > 0 {
-                eta_k += theta[off_v + fit_lin[k]];
+                ek += theta_raw[off_v + fit_lin[k]];
             }
-            let q = fit_qual[k];
-            let s2q = s2_res[q];
-            let (mk, vk) = truncated_normal_moments(fit_lo[k], fit_hi[k], eta_k, s2q.sqrt());
+            eta_cur[k] = ek;
+            let s2q = s2_res[fit_qual[k]];
+            let (mk, vk) = truncated_normal_moments(fit_lo[k], fit_hi[k], ek, s2q.sqrt());
             m_vec[k] = mk;
             v_vec[k] = vk;
             w_comp[k] = 1.0 / s2q;
             w_obs[k] = ((1.0 - vk / s2q).max(1e-4)) / s2q;
         }
 
-        // 2. M-step linear solve: H_comp * theta_new = A^T W_comp m
-        let h_comp = accumulate_precision(
+        // 2. Safeguarded Newton step on the concave penalized conditional
+        // log-likelihood using Louis' observed Hessian H_obs (with EM fallback).
+        let h_obs_cur = accumulate_precision(
             &fit_x,
             &fit_site,
             &fit_lin,
-            &w_comp,
-            p_fix,
+            &w_obs,
+            &fixed_ridges,
             n_sites,
             n_lins,
             s2_site,
             s2_lin,
-            cfg.fixed_ridge,
-            cfg.unpenalized_intercept,
         );
-        let mut rhs = vec![0.0; d];
+        let l_obs_cur = cholesky_with_jitter(&h_obs_cur, d);
+        let mut grad = vec![0.0; d];
         for k in 0..m_len {
-            let wm = w_comp[k] * m_vec[k];
+            let r = w_comp[k] * (m_vec[k] - eta_cur[k]);
             let xk = fit_x[k];
             for a in 0..p_fix {
-                rhs[a] += wm * xk[a];
+                grad[a] += r * xk[a];
             }
             if n_sites > 0 {
-                rhs[off_u + fit_site[k]] += wm;
+                grad[off_u + fit_site[k]] += r;
             }
             if n_lins > 0 {
-                rhs[off_v + fit_lin[k]] += wm;
+                grad[off_v + fit_lin[k]] += r;
             }
         }
-        let l_comp = cholesky_with_jitter(&h_comp, d);
-        let theta_new = cholesky_solve(&l_comp, &rhs, d);
+        for (j, &ridge) in fixed_ridges.iter().enumerate() {
+            if ridge > 0.0 {
+                grad[j] -= ridge * theta_raw[j];
+            }
+        }
+        if n_sites > 0 {
+            let inv_s2_site = 1.0 / s2_site;
+            for s in 0..n_sites {
+                let idx = off_u + s;
+                grad[idx] -= theta_raw[idx] * inv_s2_site;
+            }
+        }
+        if n_lins > 0 {
+            let inv_s2_lin = 1.0 / s2_lin;
+            for l in 0..n_lins {
+                let idx = off_v + l;
+                grad[idx] -= theta_raw[idx] * inv_s2_lin;
+            }
+        }
 
-        // 3. Louis observed information inverse: Sigma_obs = H_obs^{-1}
+        let step_dir = cholesky_solve(&l_obs_cur, &grad, d);
+        let mut theta_new_raw: Option<Vec<f64>> = None;
+        if step_dir.iter().all(|v| v.is_finite()) {
+            let j_cur = penalized_conditional_ll(
+                &fit_x,
+                &fit_lo,
+                &fit_hi,
+                &fit_site,
+                &fit_lin,
+                &fit_qual,
+                &theta_raw,
+                &fixed_ridges,
+                n_sites,
+                n_lins,
+                s2_site,
+                s2_lin,
+                &s2_res,
+            );
+            let mut alpha = 1.0;
+            let mut cand = vec![0.0; d];
+            for _ in 0..12 {
+                for i in 0..d {
+                    cand[i] = theta_raw[i] + alpha * step_dir[i];
+                }
+                if cand.iter().all(|v| v.is_finite()) {
+                    let j_cand = penalized_conditional_ll(
+                        &fit_x,
+                        &fit_lo,
+                        &fit_hi,
+                        &fit_site,
+                        &fit_lin,
+                        &fit_qual,
+                        &cand,
+                        &fixed_ridges,
+                        n_sites,
+                        n_lins,
+                        s2_site,
+                        s2_lin,
+                        &s2_res,
+                    );
+                    if j_cand.is_finite() && j_cand >= j_cur - 1e-10 {
+                        theta_new_raw = Some(cand);
+                        break;
+                    }
+                }
+                alpha *= 0.5;
+            }
+        }
+        let theta_new_raw = theta_new_raw.unwrap_or_else(|| {
+            let h_comp = accumulate_precision(
+                &fit_x,
+                &fit_site,
+                &fit_lin,
+                &w_comp,
+                &fixed_ridges,
+                n_sites,
+                n_lins,
+                s2_site,
+                s2_lin,
+            );
+            let mut rhs = vec![0.0; d];
+            for k in 0..m_len {
+                let wm = w_comp[k] * m_vec[k];
+                let xk = fit_x[k];
+                for a in 0..p_fix {
+                    rhs[a] += wm * xk[a];
+                }
+                if n_sites > 0 {
+                    rhs[off_u + fit_site[k]] += wm;
+                }
+                if n_lins > 0 {
+                    rhs[off_v + fit_lin[k]] += wm;
+                }
+            }
+            let l_comp = cholesky_with_jitter(&h_comp, d);
+            cholesky_solve(&l_comp, &rhs, d)
+        });
+
+        // 3. Re-evaluate conditional moments and Louis observed information inverse
+        // at the updated mode `theta_new_raw`.
+        for k in 0..m_len {
+            let mut ek = dot(fit_x[k], &theta_new_raw[..p_fix]);
+            if n_sites > 0 {
+                ek += theta_new_raw[off_u + fit_site[k]];
+            }
+            if n_lins > 0 {
+                ek += theta_new_raw[off_v + fit_lin[k]];
+            }
+            eta_cur[k] = ek;
+            let s2q = s2_res[fit_qual[k]];
+            let (mk, vk) = truncated_normal_moments(fit_lo[k], fit_hi[k], ek, s2q.sqrt());
+            m_vec[k] = mk;
+            v_vec[k] = vk;
+            w_obs[k] = ((1.0 - vk / s2q).max(1e-4)) / s2q;
+        }
         let h_obs = accumulate_precision(
             &fit_x,
             &fit_site,
             &fit_lin,
             &w_obs,
-            p_fix,
+            &fixed_ridges,
             n_sites,
             n_lins,
             s2_site,
             s2_lin,
-            cfg.fixed_ridge,
-            cfg.unpenalized_intercept,
         );
         let l_obs = cholesky_with_jitter(&h_obs, d);
         let sigma_obs = cholesky_inverse(&l_obs, d);
 
-        // 4. Variance component updates
-        let s2_site_new = if n_sites > 0 {
+        // 4. Variance component updates (Harville effective-DF fixed-point +
+        // Empirical Bayes quality-stratum pooling/shrinkage + log-space damping).
+        let s2_site_raw = if n_sites > 0 {
             let mut u_sq = 0.0;
             let mut tr_uu = 0.0;
             for s in 0..n_sites {
                 let idx = off_u + s;
-                let us = theta_new[idx];
+                let us = theta_new_raw[idx];
                 u_sq += us * us;
                 tr_uu += sigma_obs[idx * d + idx];
             }
-            ((u_sq + tr_uu) / n_sites as f64).max(1e-6)
+            harville_re_var(u_sq, tr_uu, n_sites, s2_site)
         } else {
             0.0
         };
 
-        let s2_lin_new = if n_lins > 0 {
+        let s2_lin_raw = if n_lins > 0 {
             let mut v_sq = 0.0;
             let mut tr_vv = 0.0;
             for l in 0..n_lins {
                 let idx = off_v + l;
-                let vl = theta_new[idx];
+                let vl = theta_new_raw[idx];
                 v_sq += vl * vl;
                 tr_vv += sigma_obs[idx * d + idx];
             }
-            ((v_sq + tr_vv) / n_lins as f64).max(1e-6)
+            harville_re_var(v_sq, tr_vv, n_lins, s2_lin)
         } else {
             0.0
         };
 
-        let mut res_acc = vec![0.0; n_quals];
+        let mut res_em_acc = vec![0.0; n_quals];
+        let mut res_num_acc = vec![0.0; n_quals];
+        let mut res_df_acc = vec![0.0; n_quals];
         for k in 0..m_len {
             let xk = fit_x[k];
             let s_idx = if n_sites > 0 {
@@ -2104,14 +3079,6 @@ pub fn fit_tobit_re_crossed_with_config(
             } else {
                 None
             };
-
-            let mut ek = dot(xk, &theta_new[..p_fix]);
-            if let Some(su) = s_idx {
-                ek += theta_new[su];
-            }
-            if let Some(lv) = l_idx {
-                ek += theta_new[lv];
-            }
 
             // Compute a_k^T Sigma_obs a_k exploiting sparse one-hot Z_site, Z_lin.
             let mut quad = 0.0;
@@ -2144,18 +3111,134 @@ pub fn fit_tobit_re_crossed_with_config(
             if let (Some(su), Some(lv)) = (s_idx, l_idx) {
                 quad += 2.0 * sigma_obs[su * d + lv];
             }
-            let diff = m_vec[k] - ek;
-            res_acc[fit_qual[k]] += diff * diff + v_vec[k] + quad.max(0.0);
+            let q = fit_qual[k];
+            let diff = m_vec[k] - eta_cur[k];
+            let dq = diff * diff + quad.max(0.0);
+            res_em_acc[q] += dq + v_vec[k];
+            res_num_acc[q] += dq;
+            res_df_acc[q] += (1.0 - v_vec[k] / s2_res[q]).max(0.0);
         }
 
-        let mut s2_res_new = vec![0.0; n_quals];
-        for q in 0..n_quals {
-            s2_res_new[q] = (res_acc[q] / qual_counts[q] as f64).max(1e-4);
-        }
+        let mut oscillating = false;
+        let (s2_site_new, ds_raw) = if n_sites > 0 {
+            let (nv, d_raw, osc) =
+                ds_state.update(s2_site, s2_site_raw, RE_VAR_MIN, RE_VAR_MAX, cfg.tol);
+            oscillating |= osc;
+            (nv, d_raw)
+        } else {
+            (0.0, 0.0)
+        };
+        let (s2_lin_new, dl_raw) = if n_lins > 0 {
+            let (nv, d_raw, osc) =
+                dl_state.update(s2_lin, s2_lin_raw, RE_VAR_MIN, RE_VAR_MAX, cfg.tol);
+            oscillating |= osc;
+            (nv, d_raw)
+        } else {
+            (0.0, 0.0)
+        };
 
-        // 5. Convergence check
+        let s2_res_new = if n_unpooled == 0 {
+            let old_pooled: f64 = qual_counts
+                .iter()
+                .zip(&s2_res)
+                .map(|(&c, &v)| c as f64 * v)
+                .sum::<f64>()
+                / m_len as f64;
+            let tot_em = res_em_acc.iter().sum::<f64>() / m_len as f64;
+            let tot_df: f64 = res_df_acc.iter().sum();
+            let s2_pooled_raw = if tot_df > 1e-6 {
+                let s2_p_h = res_num_acc.iter().sum::<f64>() / tot_df;
+                if (s2_p_h - old_pooled) * (tot_em - old_pooled) >= 0.0 {
+                    s2_p_h
+                } else {
+                    tot_em
+                }
+            } else {
+                tot_em
+            };
+            let s2_pooled = s2_pooled_raw.clamp(RESID_VAR_MIN, RESID_VAR_MAX);
+            let (nv, _, osc) =
+                dr_states[0].update(s2_res[0], s2_pooled, RESID_VAR_MIN, RESID_VAR_MAX, cfg.tol);
+            oscillating |= osc;
+            vec![nv; n_quals]
+        } else {
+            // Compute the empirical-Bayes shrinkage target strictly from
+            // well-supported (unpooled) strata so singleton or tiny censored
+            // outlier strata cannot distort the pooled variance estimate.
+            let mut unpooled_n = 0.0;
+            let mut pooled_sum = 0.0;
+            for q in 0..n_quals {
+                if quality_pooled[q] {
+                    continue;
+                }
+                let nq = qual_counts[q] as f64;
+                let vq_em_own = res_em_acc[q] / nq;
+                let vq_own = if res_df_acc[q] > 1e-6 {
+                    let vq_h_own = res_num_acc[q] / res_df_acc[q];
+                    if (vq_h_own - s2_res[q]) * (vq_em_own - s2_res[q]) >= 0.0 {
+                        vq_h_own
+                    } else {
+                        vq_em_own
+                    }
+                } else {
+                    vq_em_own
+                };
+                pooled_sum += nq * vq_own;
+                unpooled_n += nq;
+            }
+            let s2_pooled = (pooled_sum / unpooled_n).clamp(RESID_VAR_MIN, RESID_VAR_MAX);
+
+            let mut out = vec![0.0; n_quals];
+            let mut weighted_unpooled_new = 0.0;
+            for q in 0..n_quals {
+                if quality_pooled[q] {
+                    continue;
+                }
+                let vq_em = (res_em_acc[q] + nu0 * s2_pooled) / (qual_counts[q] as f64 + nu0);
+                let vq = if res_df_acc[q] > 1e-6 {
+                    let vq_h = (res_num_acc[q] + nu0 * s2_pooled) / (res_df_acc[q] + nu0);
+                    if (vq_h - s2_res[q]) * (vq_em - s2_res[q]) >= 0.0 {
+                        vq_h
+                    } else {
+                        vq_em
+                    }
+                } else {
+                    vq_em
+                };
+                let raw_q = vq.clamp(RESID_VAR_MIN, RESID_VAR_MAX);
+                let (nv, _, osc) =
+                    dr_states[q].update(s2_res[q], raw_q, RESID_VAR_MIN, RESID_VAR_MAX, cfg.tol);
+                oscillating |= osc;
+                out[q] = nv;
+                weighted_unpooled_new += qual_counts[q] as f64 * nv;
+            }
+            let s2_pooled_new =
+                (weighted_unpooled_new / unpooled_n).clamp(RESID_VAR_MIN, RESID_VAR_MAX);
+            for q in 0..n_quals {
+                if quality_pooled[q] {
+                    out[q] = s2_pooled_new;
+                }
+            }
+            out
+        };
+
+        // 5. Center u_site and v_lin (fit-sample weighted mean 0) into beta[0].
+        let theta_new_cent = center_theta_into_intercept(
+            &theta_new_raw,
+            p_fix,
+            &site_counts,
+            &lin_counts,
+            m_len,
+            center_intercept,
+        );
+
+        // 6. Convergence check: parameter step, Laplace marginal log-likelihood,
+        // non-oscillating variance components, and no slow boundary crawl.
         let mut max_diff = 0.0_f64;
-        for (&a, &b) in theta_new[..p_fix].iter().zip(&theta[..p_fix]) {
+        for (&a, &b) in theta_new_cent[..p_fix]
+            .iter()
+            .zip(&theta_prev_cent[..p_fix])
+        {
             max_diff = max_diff.max((a - b).abs());
         }
         if n_sites > 0 {
@@ -2168,12 +3251,47 @@ pub fn fit_tobit_re_crossed_with_config(
             max_diff = max_diff.max((a.sqrt() - b.sqrt()).abs());
         }
 
-        theta = theta_new;
+        let rel_var_moving = (n_sites > 0 && s2_site_new > 2.0 * RE_VAR_MIN && ds_raw.abs() > 0.02)
+            || (n_lins > 0 && s2_lin_new > 2.0 * RE_VAR_MIN && dl_raw.abs() > 0.02);
+
+        let mut cur_ll = penalized_conditional_ll(
+            &fit_x,
+            &fit_lo,
+            &fit_hi,
+            &fit_site,
+            &fit_lin,
+            &fit_qual,
+            &theta_new_raw,
+            &fixed_ridges,
+            n_sites,
+            n_lins,
+            s2_site_new,
+            s2_lin_new,
+            &s2_res_new,
+        );
+        if n_sites > 0 {
+            cur_ll -= 0.5 * n_sites as f64 * s2_site_new.ln();
+        }
+        if n_lins > 0 {
+            cur_ll -= 0.5 * n_lins as f64 * s2_lin_new.ln();
+        }
+        for i in 0..d {
+            cur_ll -= l_obs[i * d + i].max(1e-15).ln();
+        }
+        let ll_ok = prev_ll.is_some_and(|prev| {
+            prev.is_finite()
+                && cur_ll.is_finite()
+                && (cur_ll - prev).abs() < cfg.ll_tol * (1.0 + prev.abs())
+        });
+
+        theta_raw = theta_new_raw;
+        theta_prev_cent = theta_new_cent;
         s2_site = s2_site_new;
         s2_lin = s2_lin_new;
         s2_res = s2_res_new;
+        prev_ll = Some(cur_ll);
 
-        if max_diff < cfg.tol {
+        if iter >= 2 && max_diff < cfg.tol && ll_ok && !oscillating && !rel_var_moving {
             converged = true;
             break;
         }
@@ -2181,14 +3299,15 @@ pub fn fit_tobit_re_crossed_with_config(
 
     let sigma_site = s2_site.sqrt();
     let sigma_lineage = s2_lin.sqrt();
-    let sigma_resid: Vec<f64> = s2_res.iter().map(|v| v.sqrt()).collect();
+    let sigma_resid: Vec<f64> = s2_res.iter().copied().map(f64::sqrt).collect();
     let s2_res_pooled: f64 = qual_counts
         .iter()
         .zip(&s2_res)
         .map(|(&c, &v)| c as f64 * v)
         .sum::<f64>()
         / m_len as f64;
-    let sigma_resid_pooled = s2_res_pooled.sqrt();
+    let pooled_sd = s2_res_pooled.sqrt();
+    let sigma_resid_pooled = pooled_sd.clamp(RESID_SIGMA_MIN, RESID_SIGMA_MAX);
     let total_var = s2_site + s2_lin + s2_res_pooled;
     let (site_icc, lineage_icc) = if total_var > 0.0 {
         (s2_site / total_var, s2_lin / total_var)
@@ -2197,12 +3316,14 @@ pub fn fit_tobit_re_crossed_with_config(
     };
 
     CrossedReTobitModel {
-        beta: theta[..p_fix].to_vec(),
+        beta: theta_prev_cent[..p_fix].to_vec(),
         site_levels,
-        u_site: theta[off_u..off_v].to_vec(),
+        u_site: theta_prev_cent[off_u..off_v].to_vec(),
         lineage_levels,
-        v_lin: theta[off_v..d].to_vec(),
+        v_lin: theta_prev_cent[off_v..d].to_vec(),
         quality_levels,
+        quality_counts: qual_counts,
+        quality_pooled,
         sigma_site,
         sigma_lineage,
         sigma_resid,
@@ -2211,6 +3332,8 @@ pub fn fit_tobit_re_crossed_with_config(
         lineage_icc,
         iters,
         converged,
+        aliasing_warning,
+        collinear_fixed_warning,
     }
 }
 
@@ -2328,6 +3451,10 @@ pub struct TobitCliReReport {
     pub lineage_levels: Vec<usize>,
     pub v_lin: Vec<f64>,
     pub quality_levels: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quality_counts: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quality_pooled: Vec<bool>,
     pub sigma_site: f64,
     pub sigma_lineage: f64,
     pub sigma_resid: Vec<f64>,
@@ -2337,6 +3464,10 @@ pub struct TobitCliReReport {
     pub lineage_icc: f64,
     pub iters: usize,
     pub converged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aliasing_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collinear_fixed_warning: Option<String>,
     pub fit_nll: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub val_nll: Option<f64>,
@@ -2423,6 +3554,24 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
             names.len()
         );
     }
+    if let Some(tol) = spec.tol {
+        ensure!(
+            tol.is_finite() && tol >= 0.0,
+            "tol {tol} must be finite and >= 0"
+        );
+    }
+    if let Some(r) = spec.fixed_ridge {
+        ensure!(
+            r.is_finite() && r >= 0.0,
+            "fixed_ridge {r} must be finite and >= 0"
+        );
+    }
+    for (i, &bp) in spec.breakpoints_log2.iter().enumerate() {
+        ensure!(
+            bp.is_finite(),
+            "breakpoints_log2[{i}] ({bp}) must be finite"
+        );
+    }
 
     let parsed_censor: Option<Vec<Censor>> = match (&spec.mic_log2, &spec.censor) {
         (Some(vals), Some(cens)) => {
@@ -2454,6 +3603,10 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
                 let h = hi_opt[i].unwrap_or(f64::INFINITY);
                 ensure!(!l.is_nan() && !h.is_nan(), "bounds at index {i} are NaN");
                 ensure!(l <= h, "lo[{i}] ({l}) > hi[{i}] ({h})");
+                ensure!(
+                    !(l.is_infinite() && l == h),
+                    "degenerate infinite interval at index {i}: ({l}, {h})"
+                );
                 lo_v.push(l);
                 hi_v.push(h);
             }
@@ -2638,10 +3791,6 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
 
         let m_fit = fit_mask.count().max(1) as f64;
         let ridges: Vec<f64> = if let Some(r) = spec.fixed_ridge {
-            ensure!(
-                r.is_finite() && r >= 0.0,
-                "fixed_ridge must be finite and >= 0"
-            );
             vec![r]
         } else if val_mask.as_ref().is_some_and(|v| v.count() > 0) {
             lambdas.iter().map(|&l| l * m_fit).collect()
@@ -2659,6 +3808,7 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
                 unpenalized_intercept: true,
                 max_iters,
                 tol,
+                ..CrossedReConfig::default()
             };
             let model = fit_tobit_re_crossed_with_config(
                 &x_fixed,
@@ -2738,6 +3888,8 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
             lineage_levels: model.lineage_levels,
             v_lin: model.v_lin,
             quality_levels: model.quality_levels,
+            quality_counts: model.quality_counts,
+            quality_pooled: model.quality_pooled,
             sigma_site: model.sigma_site,
             sigma_lineage: model.sigma_lineage,
             sigma_resid: model.sigma_resid,
@@ -2747,6 +3899,8 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
             lineage_icc: model.lineage_icc,
             iters: model.iters,
             converged: model.converged,
+            aliasing_warning: model.aliasing_warning,
+            collinear_fixed_warning: model.collinear_fixed_warning,
             fit_nll,
             val_nll,
             test_nll,
@@ -3475,6 +4629,778 @@ mod tests {
         assert_eq!(re.site_levels.len(), 6);
         assert_eq!(re.lineage_levels.len(), 10);
         assert_eq!(re.sigma_resid.len(), 2);
+        assert_eq!(re.quality_counts.len(), 2);
+        assert_eq!(re.quality_pooled.len(), 2);
         assert_eq!(re.breakpoint_portability.len(), 4);
+    }
+
+    #[test]
+    fn tobit_re_and_quality_scales_pool_singleton_and_tiny_quality_strata() {
+        let mut rng = ChaCha8Rng::seed_from_u64(404);
+        let n_main = 200;
+        let n = n_main + 3;
+        let mut x_fixed = Vec::with_capacity(n);
+        let mut lo = Vec::with_capacity(n);
+        let mut hi = Vec::with_capacity(n);
+        let mut site_ids = Vec::with_capacity(n);
+        let mut lineage_ids = Vec::with_capacity(n);
+        let mut quality_codes = Vec::with_capacity(n);
+
+        for i in 0..n_main {
+            let f1 = if i % 2 == 0 { 1.0 } else { 0.0 };
+            let s = i % 6;
+            let l = i % 10;
+            let y = -1.0
+                + 2.2 * f1
+                + 0.35 * (s as f64 - 2.5)
+                + 0.25 * (l as f64 - 4.5)
+                + 0.65 * rand_normal(&mut rng);
+            let bin = y.round();
+            if bin <= -2.0 {
+                lo.push(f64::NEG_INFINITY);
+                hi.push(-1.5);
+            } else if bin >= 3.0 {
+                lo.push(2.5);
+                hi.push(f64::INFINITY);
+            } else {
+                lo.push(bin - 0.5);
+                hi.push(bin + 0.5);
+            }
+            x_fixed.push(vec![1.0, f1]);
+            site_ids.push(s);
+            lineage_ids.push(l);
+            quality_codes.push(0);
+        }
+
+        // Singleton (n=1) right-censored extreme outlier quality stratum (agar-like).
+        x_fixed.push(vec![1.0, 0.0]);
+        lo.push(6.5);
+        hi.push(f64::INFINITY);
+        site_ids.push(0);
+        lineage_ids.push(0);
+        quality_codes.push(1);
+
+        // Tiny (n=2) quality stratum whose wide intervals both contain mu.
+        for k in 0..2 {
+            x_fixed.push(vec![1.0, 0.0]);
+            lo.push(-2.0);
+            hi.push(2.0);
+            site_ids.push(k + 1);
+            lineage_ids.push(k + 1);
+            quality_codes.push(2);
+        }
+
+        let fit_mask = Bits::ones(n);
+        let model = fit_tobit_re_crossed(
+            &x_fixed,
+            &lo,
+            &hi,
+            &site_ids,
+            &lineage_ids,
+            &quality_codes,
+            &fit_mask,
+        );
+        assert!(
+            model.converged,
+            "RE fit with singleton stratum did not converge in {} iters",
+            model.iters
+        );
+        assert_eq!(model.quality_levels, vec![0, 1, 2]);
+        assert_eq!(model.quality_counts, vec![n_main, 1, 2]);
+        assert_eq!(model.quality_pooled, vec![false, true, true]);
+        assert!(
+            (0.2..=2.0).contains(&model.sigma_resid_pooled),
+            "pooled sigma out of range: {}",
+            model.sigma_resid_pooled
+        );
+        for (idx, &s) in model.sigma_resid.iter().enumerate() {
+            assert!(
+                s.is_finite() && (0.2..=2.0).contains(&s),
+                "quality tier {idx} sigma={s} blew up or collapsed"
+            );
+            if model.quality_pooled[idx] {
+                assert!(
+                    (s - model.sigma_resid_pooled).abs() < 0.05,
+                    "pooled tier {idx} sigma={s} drifted from pooled={}",
+                    model.sigma_resid_pooled
+                );
+            }
+        }
+
+        // Also check fit_tobit_quality_scales on singleton, tiny, and all-containing-mu strata.
+        let mut q_lo = Vec::with_capacity(233);
+        let mut q_hi = Vec::with_capacity(233);
+        let mut q_mu = Vec::with_capacity(233);
+        let mut q_codes = Vec::with_capacity(233);
+        for _ in 0..200 {
+            let b = (0.8 * rand_normal(&mut rng)).round();
+            q_lo.push(b - 0.5);
+            q_hi.push(b + 0.5);
+            q_mu.push(0.0);
+            q_codes.push(0);
+        }
+        // Singleton censored outlier
+        q_lo.push(10.0);
+        q_hi.push(f64::INFINITY);
+        q_mu.push(0.0);
+        q_codes.push(1);
+        // Tiny (n=2) all-containing-mu
+        for _ in 0..2 {
+            q_lo.push(-0.5);
+            q_hi.push(0.5);
+            q_mu.push(0.0);
+            q_codes.push(2);
+        }
+        // Medium (n=30) all-containing-mu (would collapse to e^-4 = 0.018 without guard)
+        for _ in 0..30 {
+            q_lo.push(-0.5);
+            q_hi.push(0.5);
+            q_mu.push(0.0);
+            q_codes.push(3);
+        }
+        let q_sigmas = fit_tobit_quality_scales(&q_lo, &q_hi, &q_mu, &q_codes, &Bits::ones(233));
+        assert_eq!(q_sigmas.len(), 4);
+        for (idx, &s) in q_sigmas.iter().enumerate() {
+            assert!(
+                s.is_finite() && (0.2..=2.0).contains(&s),
+                "fit_tobit_quality_scales tier {idx}: sigma={s}"
+            );
+        }
+        assert!((q_sigmas[1] - q_sigmas[2]).abs() < 1e-12);
+        assert!((q_sigmas[3] - q_sigmas[1]).abs() < 1e-12);
+    }
+
+    #[test]
+    fn tobit_re_detects_aliased_and_nested_site_lineage_designs() {
+        let mut rng = ChaCha8Rng::seed_from_u64(505);
+        let n = 120;
+        let mut x_fixed = Vec::with_capacity(n);
+        let mut lo = Vec::with_capacity(n);
+        let mut hi = Vec::with_capacity(n);
+        for _ in 0..n {
+            let x1 = rand_normal(&mut rng);
+            let y = 0.5 + 1.5 * x1 + 0.6 * rand_normal(&mut rng);
+            let b = y.round();
+            x_fixed.push(vec![1.0, x1]);
+            lo.push(b - 0.5);
+            hi.push(b + 0.5);
+        }
+        let quals = vec![0usize; n];
+        let mask = Bits::ones(n);
+
+        // 1-to-1 aliased site == lineage.
+        let alias_ids: Vec<usize> = (0..n).map(|i| i % 6).collect();
+        let m_alias =
+            fit_tobit_re_crossed(&x_fixed, &lo, &hi, &alias_ids, &alias_ids, &quals, &mask);
+        assert!(
+            m_alias.aliasing_warning.is_some(),
+            "expected aliasing_warning for 1-to-1 site==lineage"
+        );
+
+        // Nested: every lineage appears in exactly one site.
+        let lineage_nested_ids: Vec<usize> = (0..n).map(|i| i % 6).collect();
+        let site_nested_ids: Vec<usize> = (0..n).map(|i| (i % 6) / 2).collect();
+        let m_nested = fit_tobit_re_crossed(
+            &x_fixed,
+            &lo,
+            &hi,
+            &site_nested_ids,
+            &lineage_nested_ids,
+            &quals,
+            &mask,
+        );
+        assert!(
+            m_nested.aliasing_warning.is_some(),
+            "expected aliasing_warning for lineages nested inside sites"
+        );
+
+        // Properly crossed site and lineage design.
+        let site_crossed_ids: Vec<usize> = (0..n).map(|i| i % 4).collect();
+        let lineage_crossed_ids: Vec<usize> = (0..n).map(|i| i % 5).collect();
+        let m_crossed = fit_tobit_re_crossed(
+            &x_fixed,
+            &lo,
+            &hi,
+            &site_crossed_ids,
+            &lineage_crossed_ids,
+            &quals,
+            &mask,
+        );
+        assert!(
+            m_crossed.aliasing_warning.is_none(),
+            "unexpected aliasing_warning for crossed design: {:?}",
+            m_crossed.aliasing_warning
+        );
+    }
+
+    #[test]
+    fn tobit_re_collinear_fixed_vs_lineage_avoids_population_bias_and_supports_group_prediction() {
+        let mut rng = ChaCha8Rng::seed_from_u64(606);
+        let n = 800;
+        let true_u = [0.3, -0.2, 0.1, -0.2];
+        let true_v = [0.1, 0.2, -0.1, -0.2];
+
+        let mut x_fixed = Vec::with_capacity(n);
+        let mut lo = Vec::with_capacity(n);
+        let mut hi = Vec::with_capacity(n);
+        let mut site_ids = Vec::with_capacity(n);
+        let mut lineage_ids = Vec::with_capacity(n);
+        let mut true_pop = Vec::with_capacity(n);
+
+        for i in 0..n {
+            // Lineage 3 = L4 (50%), Lineages 0..3 = non-L4 (50%).
+            let lin = if i < n / 2 { 3 } else { i % 3 };
+            let site = i % 4;
+            // Neutral lineage-defining marker (mimicking katG@R463L): 99% non-L4 vs 1% L4.
+            let discordant = i % 100 == 0;
+            let r463l = if (lin == 3) == discordant { 1.0 } else { 0.0 };
+            // True causal mutation (mimicking katG@S315T): +3.5 dilutions across all lineages.
+            let s315t = if rng.random_bool(0.30) { 1.0 } else { 0.0 };
+
+            let pop_mu = -2.0 + 3.5 * s315t;
+            let mut y = pop_mu + true_u[site] + true_v[lin] + 0.6 * rand_normal(&mut rng);
+            if discordant {
+                // Confounded discordant isolates that previously caused beta[2] and v_lin[L4]
+                // to split into canceling +2 / -2 opposites.
+                y += if r463l > 0.5 { 2.0 } else { -2.0 };
+            }
+            let bin = y.round();
+            if bin <= -3.0 {
+                lo.push(f64::NEG_INFINITY);
+                hi.push(-2.5);
+            } else if bin >= 3.0 {
+                lo.push(2.5);
+                hi.push(f64::INFINITY);
+            } else {
+                lo.push(bin - 0.5);
+                hi.push(bin + 0.5);
+            }
+            x_fixed.push(vec![1.0, s315t, r463l]);
+            site_ids.push(site);
+            lineage_ids.push(lin);
+            true_pop.push(pop_mu);
+        }
+
+        let quals = vec![0usize; n];
+        let mask = Bits::ones(n);
+        let cfg = CrossedReConfig {
+            fixed_ridge: 1.0,
+            ..CrossedReConfig::default()
+        };
+        let model = fit_tobit_re_crossed_with_config(
+            &x_fixed,
+            &lo,
+            &hi,
+            &site_ids,
+            &lineage_ids,
+            &quals,
+            &mask,
+            &cfg,
+        );
+        assert!(model.converged, "collinear RE fit failed to converge");
+        assert!(
+            model.collinear_fixed_warning.is_some(),
+            "expected collinear_fixed_warning for 99%/1% lineage-collinear column"
+        );
+        assert!(
+            (model.beta[1] - 3.5).abs() < 0.25,
+            "beta[1]={}",
+            model.beta[1]
+        );
+        assert!(model.beta[2].abs() < 0.25, "beta[2]={}", model.beta[2]);
+
+        // Fit-sample weighted means of u_site and v_lin must be centered at 0.
+        let u_sum: f64 = site_ids.iter().map(|&s| model.site_effect(s)).sum();
+        let u_wmean = u_sum / n as f64;
+        let v_sum: f64 = lineage_ids.iter().map(|&l| model.lineage_effect(l)).sum();
+        let v_wmean = v_sum / n as f64;
+        assert!(u_wmean.abs() < 1e-10, "u_site weighted mean={u_wmean}");
+        assert!(v_wmean.abs() < 1e-10, "v_lin weighted mean={v_wmean}");
+
+        // Population predictions must NOT suffer a 2-dilution L4 vs non-L4 bias.
+        let pop_pred = model.predict_population_mu(&x_fixed);
+        let mae = pop_pred
+            .iter()
+            .zip(&true_pop)
+            .map(|(p, t)| (p - t).abs())
+            .sum::<f64>()
+            / n as f64;
+        let half = n / 2;
+        let l4_bias = pop_pred[..half]
+            .iter()
+            .zip(&true_pop[..half])
+            .map(|(p, t)| p - t)
+            .sum::<f64>()
+            / half as f64;
+        let non_l4_bias = pop_pred[half..]
+            .iter()
+            .zip(&true_pop[half..])
+            .map(|(p, t)| p - t)
+            .sum::<f64>()
+            / half as f64;
+        assert!(mae < 0.35, "population MAE too large: {mae}");
+        assert!(l4_bias.abs() < 0.35, "L4 population bias={l4_bias}");
+        assert!(
+            non_l4_bias.abs() < 0.35,
+            "non-L4 population bias={non_l4_bias}"
+        );
+
+        // Group-aware prediction helper matches population, conditional, and within-lineage modes.
+        let none_pred = model.predict_mu_with_groups(&x_fixed, None, None);
+        let cond_pred = model.predict_conditional_mu(&x_fixed, &site_ids, &lineage_ids);
+        let both_pred = model.predict_mu_with_groups(&x_fixed, Some(&site_ids), Some(&lineage_ids));
+        let lin_only = model.predict_mu_with_groups(&x_fixed, None, Some(&lineage_ids));
+        for i in 0..n {
+            assert_eq!(none_pred[i].to_bits(), pop_pred[i].to_bits());
+            assert_eq!(both_pred[i].to_bits(), cond_pred[i].to_bits());
+            let expected_lin = pop_pred[i] + model.lineage_effect(lineage_ids[i]);
+            assert!((lin_only[i] - expected_lin).abs() < 1e-12);
+        }
+
+        // Explicit collinear_ridge toggle: default is true (including serde),
+        // and disabling it preserves warning emission without overriding fixed_ridge.
+        assert!(CrossedReConfig::default().collinear_ridge);
+        let parsed_cfg: CrossedReConfig = serde_json::from_str("{}").unwrap();
+        assert!(parsed_cfg.collinear_ridge);
+
+        let fit_x_refs: Vec<&[f64]> = x_fixed.iter().map(Vec::as_slice).collect();
+        let site_counts = [n / 4; 4];
+        let mut lin_counts = [0usize; 4];
+        for &l in &lineage_ids {
+            lin_counts[l] += 1;
+        }
+        let (ridges_on, warn_on) = build_fixed_ridges_and_collinearity_warning(
+            &fit_x_refs,
+            &site_ids,
+            &lineage_ids,
+            &site_counts,
+            &lin_counts,
+            true,
+            &cfg,
+        );
+        let cfg_off = CrossedReConfig {
+            fixed_ridge: 1.0,
+            collinear_ridge: false,
+            ..CrossedReConfig::default()
+        };
+        let (ridges_off, warn_off) = build_fixed_ridges_and_collinearity_warning(
+            &fit_x_refs,
+            &site_ids,
+            &lineage_ids,
+            &site_counts,
+            &lin_counts,
+            true,
+            &cfg_off,
+        );
+        assert!(warn_on.is_some() && warn_off.is_some());
+        assert_eq!(ridges_off, [0.0, 1.0, 1.0]);
+        assert!(ridges_on[2] > ridges_off[2]);
+
+        let model_off = fit_tobit_re_crossed_with_config(
+            &x_fixed,
+            &lo,
+            &hi,
+            &site_ids,
+            &lineage_ids,
+            &quals,
+            &mask,
+            &cfg_off,
+        );
+        assert!(
+            model_off.collinear_fixed_warning.is_some(),
+            "expected collinear_fixed_warning even when collinear_ridge = false"
+        );
+        assert!(
+            model_off.beta[2].abs() > model.beta[2].abs(),
+            "collinear_ridge=false beta[2]={} should not be auto-shrunk like {}",
+            model_off.beta[2],
+            model.beta[2]
+        );
+    }
+
+    #[test]
+    fn tobit_re_converges_on_heavily_censored_unbalanced_multisite_data() {
+        for (case_idx, true_site_sd) in [(0u64, 0.35_f64), (1u64, 0.0_f64)] {
+            let mut rng = ChaCha8Rng::seed_from_u64(808 + case_idx);
+            let n = 360;
+            let p_feat = 10;
+            let n_sites = 20;
+            let n_lins = 20;
+
+            let true_lin_sd = 0.45_f64;
+            let true_u: Vec<f64> = (0..n_sites)
+                .map(|_| true_site_sd * rand_normal(&mut rng))
+                .collect();
+            let true_v: Vec<f64> = (0..n_lins)
+                .map(|_| true_lin_sd * rand_normal(&mut rng))
+                .collect();
+            let true_b = [2.5, -1.8, 1.5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+
+            let mut x_fixed = Vec::with_capacity(n);
+            let mut lo = Vec::with_capacity(n);
+            let mut hi = Vec::with_capacity(n);
+            let mut site_ids = Vec::with_capacity(n);
+            let mut lineage_ids = Vec::with_capacity(n);
+            let mut quality_codes = Vec::with_capacity(n);
+
+            for i in 0..n {
+                let mut row = Vec::with_capacity(1 + p_feat);
+                row.push(1.0);
+                let mut lin_pred = -2.5;
+                for &bj in &true_b {
+                    let xij = if rng.random_bool(0.22) { 1.0 } else { 0.0 };
+                    row.push(xij);
+                    lin_pred += bj * xij;
+                }
+                let u_draw: f64 = rng.random_range(0.0_f64..1.0_f64);
+                let v_draw: f64 = rng.random_range(0.0_f64..1.0_f64);
+                let s = ((u_draw.powf(2.2) * n_sites as f64) as usize).min(n_sites - 1);
+                let l = ((v_draw.powf(2.0) * n_lins as f64) as usize).min(n_lins - 1);
+                let q = usize::from(i >= n - 4);
+                let y = lin_pred + true_u[s] + true_v[l] + 0.65 * rand_normal(&mut rng);
+                if y <= -1.5 {
+                    lo.push(f64::NEG_INFINITY);
+                    hi.push(-1.5);
+                } else if y >= 1.5 {
+                    lo.push(1.5);
+                    hi.push(f64::INFINITY);
+                } else {
+                    let bin = y.round();
+                    lo.push(bin - 0.5);
+                    hi.push(bin + 0.5);
+                }
+                x_fixed.push(row);
+                site_ids.push(s);
+                lineage_ids.push(l);
+                quality_codes.push(q);
+            }
+
+            let cfg = CrossedReConfig {
+                fixed_ridge: 1.0,
+                max_iters: 100,
+                tol: 1e-4,
+                ..CrossedReConfig::default()
+            };
+            let model = fit_tobit_re_crossed_with_config(
+                &x_fixed,
+                &lo,
+                &hi,
+                &site_ids,
+                &lineage_ids,
+                &quality_codes,
+                &Bits::ones(n),
+                &cfg,
+            );
+            assert!(
+                model.converged && (2..=100).contains(&model.iters),
+                "case {case_idx} failed to converge: iters={}",
+                model.iters
+            );
+            assert_eq!(model.quality_pooled, vec![false, true]);
+            assert!(model.beta.iter().all(|v| v.is_finite()));
+            for &s in &model.sigma_resid {
+                assert!(s.is_finite() && (0.1..=3.0).contains(&s), "sigma={s}");
+            }
+            if true_site_sd == 0.0 {
+                assert!(
+                    model.sigma_site < 0.15,
+                    "zero-variance site SD stayed too high: {}",
+                    model.sigma_site
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interval_logprob_rejects_degenerate_infinite_intervals() {
+        for &(lo, hi) in &[
+            (f64::NEG_INFINITY, f64::NEG_INFINITY),
+            (f64::INFINITY, f64::INFINITY),
+        ] {
+            for point_exact in [false, true] {
+                assert!(
+                    std::panic::catch_unwind(|| {
+                        interval_logprob_and_grad_with_mode(lo, hi, 0.0, 1.0, point_exact)
+                    })
+                    .is_err(),
+                    "expected panic for degenerate ({lo}, {hi}) with point_exact={point_exact}"
+                );
+            }
+            assert!(
+                std::panic::catch_unwind(|| truncated_normal_moments(lo, hi, 0.0, 1.0)).is_err(),
+                "expected panic in truncated_normal_moments for degenerate ({lo}, {hi})"
+            );
+
+            // Fitting entry points must also reject degenerate infinite intervals on fit_mask.
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let x_bm = matrix(&[vec![0]], 2);
+                    let mask = Bits::ones(2);
+                    fit_tobit_l2(&x_bm, &[lo, 0.0], &[hi, 1.0], &mask, &[0], 0.1)
+                })
+                .is_err(),
+                "expected panic in fit_tobit_l2 for degenerate ({lo}, {hi})"
+            );
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let x_dense = [vec![0.0], vec![1.0]];
+                    let mask = Bits::ones(2);
+                    fit_tobit_l2_dense(&x_dense, &[lo, 0.0], &[hi, 1.0], &mask, 0.1)
+                })
+                .is_err(),
+                "expected panic in fit_tobit_l2_dense for degenerate ({lo}, {hi})"
+            );
+            assert!(
+                std::panic::catch_unwind(|| {
+                    let x_fixed = [vec![1.0, 0.0], vec![1.0, 1.0]];
+                    let mask = Bits::ones(2);
+                    fit_tobit_re_crossed_with_config(
+                        &x_fixed,
+                        &[lo, 0.0],
+                        &[hi, 1.0],
+                        &[0, 1],
+                        &[0, 1],
+                        &[0, 0],
+                        &mask,
+                        &CrossedReConfig::default(),
+                    )
+                })
+                .is_err(),
+                "expected panic in fit_tobit_re_crossed_with_config for degenerate ({lo}, {hi})"
+            );
+
+            // CLI spec runner must return Err rather than panicking.
+            let spec = TobitCliSpec {
+                mode: "both".to_string(),
+                x: vec![vec![0.0], vec![1.0]],
+                lo: Some(vec![Some(lo), Some(0.0)]),
+                hi: Some(vec![Some(hi), Some(1.0)]),
+                mic_log2: None,
+                censor: None,
+                point_exact: false,
+                fit_mask: None,
+                val_mask: None,
+                test_mask: None,
+                site_ids: None,
+                lineage_ids: None,
+                quality_codes: None,
+                lambda: None,
+                lambdas: None,
+                fixed_ridge: None,
+                has_intercept: false,
+                max_iters: Some(10),
+                tol: Some(1e-5),
+                breakpoints_log2: Vec::new(),
+                fold_breakpoint_r_above: None,
+                feature_names: None,
+            };
+            assert!(
+                run_cli_spec(&spec).is_err(),
+                "expected Err in run_cli_spec for degenerate ({lo}, {hi})"
+            );
+        }
+
+        // Unconstrained (-inf, +inf) remains valid.
+        let unc_lp =
+            interval_logprob_and_grad_with_mode(f64::NEG_INFINITY, f64::INFINITY, 1.5, 2.0, false);
+        assert_eq!(unc_lp, (0.0, 0.0, 0.0));
+        let unc_mom = truncated_normal_moments(f64::NEG_INFINITY, f64::INFINITY, 1.5, 2.0);
+        assert_eq!(unc_mom, (1.5, 4.0));
+    }
+
+    #[test]
+    fn extreme_finite_tails_produce_zero_nans_and_finite_gradients() {
+        let zs = [30.0, 100.0, 1e6, 1e155, 1e160];
+        let sigmas = [1.0, 0.25, 2.5];
+
+        for &z in &zs {
+            assert!(inv_mills_left(-z).is_finite() && inv_mills_left(-z) > 0.0);
+            assert!(inv_mills_right(z).is_finite() && inv_mills_right(z) > 0.0);
+            assert!(!norm_logpdf(z).is_nan() && !norm_logpdf(-z).is_nan());
+            assert!(!norm_logcdf(-z).is_nan() && !norm_logsf(z).is_nan());
+
+            for &sigma in &sigmas {
+                let cases = [
+                    // Left-censored in deep negative and positive tails
+                    (f64::NEG_INFINITY, -z * sigma, 0.0),
+                    (f64::NEG_INFINITY, z * sigma, 0.0),
+                    // Right-censored in deep positive and negative tails
+                    (z * sigma, f64::INFINITY, 0.0),
+                    (-z * sigma, f64::INFINITY, 0.0),
+                    // Wide finite intervals in deep right and deep left tails
+                    (z * sigma, 1.1 * z * sigma, 0.0),
+                    (-1.1 * z * sigma, -z * sigma, 0.0),
+                    // Unit-width finite intervals shifted into deep tails via mu
+                    (0.0, sigma, -z * sigma),
+                    (-sigma, 0.0, z * sigma),
+                    // Straddling extreme finite intervals
+                    (-z * sigma, z * sigma, 0.0),
+                    (-z * sigma, 0.0, 0.0),
+                    (0.0, z * sigma, 0.0),
+                ];
+
+                for &(lo, hi, mu) in &cases {
+                    let (lp, d_mu, d_ls) =
+                        interval_logprob_and_grad_with_mode(lo, hi, mu, sigma, false);
+                    assert!(
+                        !lp.is_nan() && lp <= 0.0,
+                        "bad lp={lp} for ({lo}, {hi}, mu={mu}, sigma={sigma})"
+                    );
+                    assert!(
+                        d_mu.is_finite() && d_ls.is_finite(),
+                        "non-finite grad ({d_mu}, {d_ls}) for ({lo}, {hi}, mu={mu}, s={sigma})"
+                    );
+                    if z <= 1e6 {
+                        assert!(
+                            lp.is_finite(),
+                            "expected finite lp={lp} for z={z} ({lo}, {hi}, mu={mu})"
+                        );
+                    }
+
+                    let (mean, var) = truncated_normal_moments(lo, hi, mu, sigma);
+                    assert!(
+                        mean.is_finite() && var.is_finite(),
+                        "non-finite moments ({mean}, {var}) for ({lo}, {hi}, mu={mu}, s={sigma})"
+                    );
+                    assert!(
+                        (lo..=hi).contains(&mean),
+                        "mean={mean} outside [{lo}, {hi}] for mu={mu}, sigma={sigma}"
+                    );
+                    let s2 = sigma * sigma;
+                    assert!(
+                        (0.0..=s2 * (1.0 + 1e-12)).contains(&var),
+                        "var={var} out of range for ({lo}, {hi}, mu={mu}, sigma={sigma})"
+                    );
+                }
+
+                // Check non-zero gradient directions in deep left/right censored tails.
+                let (_, d_mu_l, d_ls_l) = interval_logprob_and_grad_with_mode(
+                    f64::NEG_INFINITY,
+                    -z * sigma,
+                    0.0,
+                    sigma,
+                    false,
+                );
+                assert!(d_mu_l < 0.0 && d_ls_l > 0.0);
+                let (_, d_mu_r, d_ls_r) = interval_logprob_and_grad_with_mode(
+                    z * sigma,
+                    f64::INFINITY,
+                    0.0,
+                    sigma,
+                    false,
+                );
+                assert!(d_mu_r > 0.0 && d_ls_r > 0.0);
+
+                // Point-exact observations in deep positive and negative tails.
+                for &pt in &[z * sigma, -z * sigma] {
+                    let (lp, d_mu, d_ls) =
+                        interval_logprob_and_grad_with_mode(pt, pt, 0.0, sigma, true);
+                    assert!(!lp.is_nan(), "NaN point-exact lp for z={z}");
+                    assert!(
+                        d_mu.is_finite() && d_ls.is_finite(),
+                        "non-finite point-exact grad ({d_mu}, {d_ls}) for pt={pt}"
+                    );
+                    let (mean, var) = truncated_normal_moments(pt, pt, 0.0, sigma);
+                    assert_eq!((mean, var), (pt, 0.0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fit_tobit_quality_scales_ignores_out_of_mask_quality_codes() {
+        let mut rng = ChaCha8Rng::seed_from_u64(909);
+        let n_fit = 120;
+        let n = n_fit + 10;
+        let mu = vec![0.0; n];
+        let mut lo = Vec::with_capacity(n);
+        let mut hi = Vec::with_capacity(n);
+        let mut q_clean = Vec::with_capacity(n);
+        let mut q_poisoned = Vec::with_capacity(n);
+
+        for i in 0..n {
+            let qi = i % 2;
+            let sd = if qi == 0 { 0.45 } else { 1.35 };
+            let y = sd * rand_normal(&mut rng);
+            let b = (y * 2.0).round() * 0.5;
+            lo.push(b - 0.25);
+            hi.push(b + 0.25);
+            q_clean.push(qi);
+            q_poisoned.push(if i < n_fit { qi } else { 999_999 });
+        }
+
+        let mask = Bits::from_indices(n, 0..n_fit);
+        let sigmas_clean = fit_tobit_quality_scales(&lo, &hi, &mu, &q_clean, &mask);
+        let sigmas_poisoned = fit_tobit_quality_scales(&lo, &hi, &mu, &q_poisoned, &mask);
+
+        assert_eq!(sigmas_clean.len(), 2);
+        assert_eq!(sigmas_poisoned.len(), 2);
+        for (&a, &b) in sigmas_clean.iter().zip(&sigmas_poisoned) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        // Empty mask must also ignore out-of-mask quality codes completely.
+        let empty = Bits::zeros(n);
+        let empty_sigmas = fit_tobit_quality_scales(&lo, &hi, &mu, &q_poisoned, &empty);
+        assert!(empty_sigmas.is_empty());
+    }
+
+    #[test]
+    fn run_cli_spec_rejects_negative_tol_and_degenerate_intervals() {
+        let base_spec = TobitCliSpec {
+            mode: "both".to_string(),
+            x: vec![vec![0.0], vec![1.0], vec![0.0], vec![1.0]],
+            lo: Some(vec![Some(-1.0), Some(0.0), Some(-0.5), Some(0.5)]),
+            hi: Some(vec![Some(0.0), Some(1.0), Some(0.5), Some(1.5)]),
+            mic_log2: None,
+            censor: None,
+            point_exact: false,
+            fit_mask: None,
+            val_mask: None,
+            test_mask: None,
+            site_ids: None,
+            lineage_ids: None,
+            quality_codes: None,
+            lambda: Some(0.1),
+            lambdas: None,
+            fixed_ridge: None,
+            has_intercept: false,
+            max_iters: Some(50),
+            tol: Some(1e-5),
+            breakpoints_log2: Vec::new(),
+            fold_breakpoint_r_above: None,
+            feature_names: None,
+        };
+        assert!(run_cli_spec(&base_spec).is_ok());
+
+        for bad_tol in [-1e-6, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut spec = base_spec.clone();
+            spec.tol = Some(bad_tol);
+            assert!(
+                run_cli_spec(&spec).is_err(),
+                "expected Err for bad tol={bad_tol}"
+            );
+        }
+
+        let neg_inf = f64::NEG_INFINITY;
+        let pos_inf = f64::INFINITY;
+        let bad_intervals: &[(&str, Option<f64>, Option<f64>)] = &[
+            ("neg_inf_pair", Some(neg_inf), Some(neg_inf)),
+            ("none_neg_inf", None, Some(neg_inf)),
+            ("pos_inf_pair", Some(pos_inf), Some(pos_inf)),
+            ("pos_inf_none", Some(pos_inf), None),
+            ("inverted", Some(2.0), Some(1.0)),
+            ("nan_lo", Some(f64::NAN), Some(1.0)),
+            ("nan_hi", Some(0.0), Some(f64::NAN)),
+        ];
+        for &(label, bad_lo, bad_hi) in bad_intervals {
+            let mut spec = base_spec.clone();
+            spec.lo.as_mut().unwrap()[1] = bad_lo;
+            spec.hi.as_mut().unwrap()[1] = bad_hi;
+            assert!(
+                run_cli_spec(&spec).is_err(),
+                "expected Err for bad interval {label}: ({bad_lo:?}, {bad_hi:?})"
+            );
+        }
     }
 }
