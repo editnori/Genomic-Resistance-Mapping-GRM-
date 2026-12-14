@@ -1570,6 +1570,118 @@ fn run_tobit(input: &std::path::Path, out: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+fn lexically_clean_path(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let mut comps: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match comps.last() {
+                Some(Component::Normal(_)) => {
+                    comps.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => comps.push(comp),
+            },
+            other => comps.push(other),
+        }
+    }
+    let mut out = PathBuf::new();
+    for comp in comps {
+        out.push(comp.as_os_str());
+    }
+    out
+}
+
+fn resolve_path_for_collision_check(path: &std::path::Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return canon;
+    }
+    let cleaned = lexically_clean_path(&abs);
+    if let Ok(canon) = std::fs::canonicalize(&cleaned) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = cleaned.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                if let Ok(mut canon) = std::fs::canonicalize(parent) {
+                    for part in tail.into_iter().rev() {
+                        canon.push(part);
+                    }
+                    return canon;
+                }
+                cur = parent;
+            }
+            _ => break,
+        }
+    }
+    cleaned
+}
+
+fn same_resolved_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let ra = resolve_path_for_collision_check(a);
+    let rb = resolve_path_for_collision_check(b);
+    #[cfg(windows)]
+    {
+        let norm = |p: &std::path::Path| -> String {
+            let s = p.to_string_lossy();
+            let stripped = s.strip_prefix(r"\\?\").unwrap_or(s.as_ref());
+            stripped.to_lowercase()
+        };
+        norm(&ra) == norm(&rb)
+    }
+    #[cfg(not(windows))]
+    {
+        ra == rb
+    }
+}
+
+fn check_mic_audit_output_paths(
+    input: &std::path::Path,
+    out: &std::path::Path,
+    compare_input: Option<&std::path::Path>,
+    harmonized_out: Option<&std::path::Path>,
+) -> Result<()> {
+    let inputs: Vec<(&str, &std::path::Path)> = std::iter::once(("--input", input))
+        .chain(compare_input.map(|p| ("--compare-input", p)))
+        .collect();
+    let outputs: Vec<(&str, &std::path::Path)> = std::iter::once(("--out", out))
+        .chain(harmonized_out.map(|p| ("--harmonized-out", p)))
+        .collect();
+
+    for &(out_flag, out_path) in &outputs {
+        for &(in_flag, in_path) in &inputs {
+            if same_resolved_path(out_path, in_path) {
+                anyhow::bail!(
+                    "mic-audit refused to overwrite {in_flag} ({}) with {out_flag} ({}); choose a distinct output path",
+                    in_path.display(),
+                    out_path.display()
+                );
+            }
+        }
+    }
+    if let Some(harm_path) = harmonized_out
+        && same_resolved_path(out, harm_path)
+    {
+        anyhow::bail!(
+            "mic-audit refused to write --out ({}) and --harmonized-out ({}) to the same file; choose distinct output paths",
+            out.display(),
+            harm_path.display()
+        );
+    }
+    Ok(())
+}
+
 fn mic_audit_cmd(
     input: &std::path::Path,
     out: &std::path::Path,
@@ -1579,6 +1691,7 @@ fn mic_audit_cmd(
     harmonized_out: Option<&std::path::Path>,
     scale_factors: Vec<f64>,
 ) -> Result<()> {
+    check_mic_audit_output_paths(input, out, compare_input, harmonized_out)?;
     let records = grm::mic_forensics::read_audit_records(input)?;
     let compare_records = compare_input
         .map(grm::mic_forensics::read_audit_records)
@@ -8539,6 +8652,114 @@ mod tests {
         ])
         .unwrap());
         assert!(bad_sigma.is_err());
+    }
+
+    #[test]
+    fn mic_audit_cli_refuses_to_overwrite_input_or_compare_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let input_path = dir.path().join("input.tsv");
+        let compare_path = dir.path().join("compare.tsv");
+        let report_path = dir.path().join("report.json");
+        let input_body = "sample_id\tmic\treported_sir\ns1\t1\tS\n";
+        let compare_body = "sample_id\tmic\treported_sir\ns1\t1\tR\n";
+        std::fs::write(&input_path, input_body).unwrap();
+        std::fs::write(&compare_path, compare_body).unwrap();
+
+        // Direct `--out == --input` must fail without touching the input file.
+        let err_out_in = run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            input_path.to_str().unwrap(),
+            "--out",
+            input_path.to_str().unwrap(),
+        ])
+        .unwrap())
+        .unwrap_err();
+        assert!(
+            err_out_in.to_string().contains("overwrite"),
+            "unexpected error: {err_out_in}"
+        );
+        assert_eq!(std::fs::read_to_string(&input_path).unwrap(), input_body);
+
+        // Non-canonical path via missing subdirectory (`missing/../input.tsv`) is also blocked.
+        let dotdot_input = dir.path().join("missing").join("..").join("input.tsv");
+        let err_dotdot = run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            input_path.to_str().unwrap(),
+            "--out",
+            dotdot_input.to_str().unwrap(),
+        ])
+        .unwrap());
+        assert!(err_dotdot.is_err());
+        assert_eq!(std::fs::read_to_string(&input_path).unwrap(), input_body);
+
+        // `--harmonized-out == --input` fails before writing `--out` or overwriting input.
+        let err_harm_in = run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            input_path.to_str().unwrap(),
+            "--out",
+            report_path.to_str().unwrap(),
+            "--harmonized-out",
+            input_path.to_str().unwrap(),
+        ])
+        .unwrap());
+        assert!(err_harm_in.is_err());
+        assert_eq!(std::fs::read_to_string(&input_path).unwrap(), input_body);
+        assert!(!report_path.exists());
+
+        // `--out == --compare-input` and `--harmonized-out == --compare-input` are also refused.
+        let err_out_cmp = run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            input_path.to_str().unwrap(),
+            "--compare-input",
+            compare_path.to_str().unwrap(),
+            "--out",
+            compare_path.to_str().unwrap(),
+        ])
+        .unwrap());
+        assert!(err_out_cmp.is_err());
+        let got_cmp = std::fs::read_to_string(&compare_path).unwrap();
+        assert_eq!(got_cmp, compare_body);
+
+        let err_harm_cmp = run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            input_path.to_str().unwrap(),
+            "--compare-input",
+            compare_path.to_str().unwrap(),
+            "--out",
+            report_path.to_str().unwrap(),
+            "--harmonized-out",
+            compare_path.to_str().unwrap(),
+        ])
+        .unwrap());
+        assert!(err_harm_cmp.is_err());
+        let got_cmp = std::fs::read_to_string(&compare_path).unwrap();
+        assert_eq!(got_cmp, compare_body);
+        assert!(!report_path.exists());
+
+        // `--out == --harmonized-out` is also refused before touching disk.
+        let err_same_out = run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            input_path.to_str().unwrap(),
+            "--out",
+            report_path.to_str().unwrap(),
+            "--harmonized-out",
+            report_path.to_str().unwrap(),
+        ])
+        .unwrap());
+        assert!(err_same_out.is_err());
+        assert!(!report_path.exists());
     }
 
     #[test]
