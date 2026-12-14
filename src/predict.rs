@@ -177,6 +177,8 @@ pub struct Model {
     pub models_sha256: Option<String>,
     /// Each learner's features as positions in `features`.
     uses: Vec<(Learner, Vec<usize>)>,
+    /// True once `attach_matrix` has loaded full feature k-mer patterns.
+    matrix_attached: bool,
     /// Learners whose published form is not a complete model, and why.
     pub incomplete: Vec<(Learner, String)>,
     published: Published,
@@ -358,6 +360,7 @@ impl Model {
             gbt: None,
             models_sha256: None,
             uses,
+            matrix_attached: false,
             incomplete,
             published,
         })
@@ -610,6 +613,10 @@ impl Model {
         }
         // A tree walk follows `absent` and `present` with no bound, so a
         // link that loops or leaves the tree would run without end or panic.
+        ensure!(
+            !saved.forest.is_empty(),
+            "rf: saved models file holds 0 trees"
+        );
         let forest_broken = saved
             .forest
             .iter()
@@ -721,6 +728,7 @@ impl Model {
             );
             f.pattern = Some(pattern);
         }
+        self.matrix_attached = true;
         Ok(())
     }
 
@@ -834,10 +842,14 @@ impl Model {
                         kmers_found: carried[r],
                     })
                     .collect();
-                let partial_features = features
-                    .iter()
-                    .map(|f| f.kmers_found.map(|c| (0 < c && c < f.n_kmers) as usize))
-                    .sum();
+                let partial_features = if self.matrix_attached {
+                    features
+                        .iter()
+                        .map(|f| f.kmers_found.map(|c| (0 < c && c < f.n_kmers) as usize))
+                        .sum()
+                } else {
+                    None
+                };
                 Prediction {
                     contract: if self.models_sha256.is_some() {
                         CONTRACT_SAVED
@@ -1260,6 +1272,43 @@ mod tests {
         let rows = fx.rows(&model, &fx.block);
         assert_eq!((rows[2].call, rows[2].score), (None, None));
         assert!(rows[2].features.is_empty());
+        assert_eq!(
+            rows[2].partial_features, None,
+            "without --matrix, partial_features must be None even when features is empty"
+        );
+        let mut with_matrix = model;
+        with_matrix.attach_matrix(&fx.path("matrix")).unwrap();
+        let rows_with_matrix = fx.rows(&with_matrix, &fx.block);
+        assert_eq!(rows_with_matrix[2].partial_features, Some(0));
+    }
+
+    #[test]
+    fn empty_saved_forest_is_refused() {
+        let fx = fixture();
+        let mut report = fx.report.clone();
+        report["eval_config"] = json!({ "seed": 42, "learner_seed": Value::Null });
+        report["models"]["rf_importance"] = json!([]);
+        report["models"]["gbt_importance"] = json!([]);
+        report["models"]["lasso"] = Value::Null;
+        let report_path = fx.write_report(&report);
+        let mut model = Model::load(&report_path).unwrap();
+        let saved_path = fx.path("empty-forest.models.json");
+        let saved = json!({
+            "format": saved_models::FORMAT,
+            "dataset": report["id"],
+            "evaluation_revision": report["evaluation"]["revision"],
+            "seed": 42,
+            "learner_seed": Value::Null,
+            "input_fingerprint": report["input_fingerprint"],
+            "k": report["counts"]["k"],
+            "forest": [],
+            "gbt": { "base": 0.0, "trees": [], "logistic": true },
+            "lasso": Value::Null,
+            "features": []
+        });
+        std::fs::write(&saved_path, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let err = format!("{:#}", model.attach_saved(&saved_path).unwrap_err());
+        assert!(err.contains("rf: saved models file holds 0 trees"), "{err}");
     }
 
     /// A report holds the forest and the boosted model as importances

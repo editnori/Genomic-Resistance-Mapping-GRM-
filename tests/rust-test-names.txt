@@ -883,6 +883,7 @@ src/lib.rs predict::tests::a_learner_with_an_unresolved_feature_is_left_out_and_
 src/lib.rs predict::tests::a_matrix_that_does_not_rebuild_the_report_is_refused
 src/lib.rs predict::tests::a_report_of_another_schema_or_an_invalid_evaluation_is_refused
 src/lib.rs predict::tests::a_row_names_the_model_and_the_genome
+src/lib.rs predict::tests::empty_saved_forest_is_refused
 src/lib.rs predict::tests::rf_or_gbt_named_without_saved_models_is_refused
 src/lib.rs predict::tests::the_cohort_genomes_get_their_own_bits_from_fasta_and_kset_alike
 src/lib.rs predict::tests::the_published_kmer_is_found_on_either_strand_and_not_across_a_non_acgt_byte
