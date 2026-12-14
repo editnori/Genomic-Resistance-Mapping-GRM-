@@ -52,28 +52,26 @@ struct Partition {
 impl Partition {
     fn similarity(&self, other: &Self, fit_samples: u32) -> Option<Similarity> {
         let (a, b) = (self.count, other.count);
-        let b_comp = fit_samples.saturating_sub(b);
-        let direct_possible = u64::from(a.min(b)) * 100 >= u64::from(a.max(b)) * 85;
-        let flipped_possible = u64::from(a.min(b_comp)) * 100 >= u64::from(a.max(b_comp)) * 85;
-        if !direct_possible && !flipped_possible {
+        let a_min = a.min(fit_samples - a);
+        let b_min = b.min(fit_samples - b);
+        if u64::from(a_min.min(b_min)) * 100 < u64::from(a_min.max(b_min)) * 85 {
             return None;
         }
         let n11 = bits::and_count(self.active.words(), other.active.words());
         let n10 = a - n11;
         let n01 = b - n11;
+        let n00 = (fit_samples - a) - n01;
         let d_dir = n10 + n01;
-        let d_flip = fit_samples.saturating_sub(d_dir);
-        // If `off_sample` sits inside the symmetric difference of two near-twin
-        // columns, `oriented_partition` flips one of them relative to the other
-        // (`d_flip < d_dir`). Evaluate the flipped orientation symmetrically on
-        // the minority side so near-tie identifiability never depends on which
-        // sample was designated `off_sample`.
-        let (intersection, union) = if d_flip < d_dir {
-            let inter = n10.min(n01);
-            (inter, inter + d_flip)
+        let d_flip = n11 + n00;
+        // Evaluate similarity on the true minority side under the closer
+        // orientation so near-tie identifiability is invariant to both
+        // column complementation and the choice of `off_sample`.
+        let (intersection, d_min) = if d_flip < d_dir {
+            (n10.min(n01), d_flip)
         } else {
-            (n11, n11 + d_dir)
+            (n11.min(n00), d_dir)
         };
+        let union = intersection + d_min;
         if union == 0 {
             return None;
         }
@@ -292,8 +290,9 @@ impl<'a> BundleDictionary<'a> {
     }
 }
 
-/// First qualifying group in lexical insertion order. Testing every
-/// member prevents an A~B~C chain from merging incompatible A and C.
+/// Connected components at `band` via deterministic union-find.
+/// Membership depends only on pairwise partition similarities, so near-bundle
+/// grouping is invariant to feature names, row order, and column order.
 /// Only the prespecified tied classes incur this pairwise cost.
 fn near_groups(
     partitions: &[Partition],
@@ -301,24 +300,36 @@ fn near_groups(
     band: f64,
     fit_samples: u32,
 ) -> BTreeMap<usize, usize> {
-    let mut groups: Vec<Vec<usize>> = Vec::new();
+    fn find(parent: &mut [usize], mut x: usize) -> usize {
+        while parent[x] != x {
+            parent[x] = parent[parent[x]];
+            x = parent[x];
+        }
+        x
+    }
+
+    let n = classes.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let ri = find(&mut parent, i);
+            let rj = find(&mut parent, j);
+            if ri != rj
+                && partitions[classes[i]]
+                    .similarity(&partitions[classes[j]], fit_samples)
+                    .is_some_and(|s| s.jaccard >= band)
+            {
+                if ri < rj {
+                    parent[rj] = ri;
+                } else {
+                    parent[ri] = rj;
+                }
+            }
+        }
+    }
     let mut assignment = BTreeMap::new();
-    for &c in classes {
-        let group = groups
-            .iter()
-            .position(|g| {
-                g.iter().all(|&other| {
-                    partitions[c]
-                        .similarity(&partitions[other], fit_samples)
-                        .is_some_and(|s| s.jaccard >= band)
-                })
-            })
-            .unwrap_or_else(|| {
-                groups.push(Vec::new());
-                groups.len() - 1
-            });
-        groups[group].push(c);
-        assignment.insert(c, group);
+    for (i, &c) in classes.iter().enumerate() {
+        assignment.insert(c, find(&mut parent, i));
     }
     assignment
 }
@@ -623,8 +634,9 @@ pub use cli::{
     BundleReportSpec, DEFAULT_BAND, DatasetBundleReport, FORMAT, LearnBundleConfig,
     LearnBundleGuard, LearnerDisplaysSpec, PreparedDictionaryInputs, STANDALONE_FORMAT,
     StandaloneBundleReport, StandaloneLearnerBundles, TIED_UNIVERSE_CAP, TieSensitivitySpec,
-    dataset_feature_names, enabled, file_name, install_learn_config, learn_config,
-    prespecified_tied_universe, run_standalone, run_standalone_spec, validate_band,
+    assigned_file_name, dataset_feature_names, enabled, file_name, install_learn_config,
+    learn_config, outputs_exist_drawn, outputs_exist_drawn_matching, prespecified_tied_universe,
+    remove_dataset_outputs, run_standalone, run_standalone_spec, validate_band,
     write_assigned_report, write_drawn_reports,
 };
 

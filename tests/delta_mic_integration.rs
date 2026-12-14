@@ -439,11 +439,17 @@ fn planted_fault_lab_drift_controlled_and_flagged_when_lab_id_supplied() {
         .expect("causal feature detected");
     assert_eq!(causal_row["cross_lab_replicated"], true);
 
-    // Lab-confounded marker is explicitly flagged in Explanation 1 vs 2 summary.
-    let lab_row = findings
+    // Lab-confounded marker is excluded from `findings`, routed to
+    // `lab_confounded_findings`, and explicitly flagged in Explanation 1 vs 2.
+    assert!(
+        !called.contains(&f_lab_confounded),
+        "lab-confounded marker must be excluded from primary findings"
+    );
+    let confounded_findings = report["lab_confounded_findings"].as_array().unwrap();
+    let lab_row = confounded_findings
         .iter()
         .find(|f| f["feature"].as_u64() == Some(f_lab_confounded as u64))
-        .expect("confounded lab marker detected so it can be flagged");
+        .expect("confounded lab marker routed to lab_confounded_findings");
     assert_eq!(lab_row["cross_lab_replicated"], false);
     assert_eq!(
         report["explanation1_vs_2_summary"]["single_lab_features"],

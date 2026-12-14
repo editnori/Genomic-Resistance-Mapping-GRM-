@@ -11,10 +11,9 @@ use super::{
 use crate::analysis::EVALUATION_REVISION;
 use crate::bits::{self, BitMatrix, Bits};
 use crate::dna::KmerSpace;
-use crate::layout::ensure_parent;
+use crate::layout::{ensure_parent, remove_if_present};
 use crate::learn::eval::{
-    self, AssignedSplit, EvalConfig, FinalModels, FoldSplit, LEARNERS, Role, SplitBundleReport,
-    SplitResult,
+    self, EvalConfig, FinalModels, FoldSplit, LEARNERS, Role, SplitBundleReport, SplitResult,
 };
 use crate::learn::fold_masks;
 use crate::learn::tie::{self, TieRule, TraceSplits};
@@ -98,6 +97,147 @@ pub fn enabled() -> bool {
 /// Output filename for one dataset, split scheme, and evaluation seed.
 pub fn file_name(dataset: &str, scheme: &str, seed: u64) -> String {
     format!("{dataset}.{scheme}-s{seed}.bundles.json")
+}
+
+/// Output filename for one `--fold-file` split, suffixed with a short prefix of
+/// `fold_file_sha256` so two fold files sharing a scheme name (or naming a
+/// scheme `random`, `lineage`, or `final`) never overwrite each other.
+pub fn assigned_file_name(
+    dataset: &str,
+    scheme: &str,
+    seed: u64,
+    fold_file_sha256: &str,
+) -> String {
+    let tag: String = fold_file_sha256.chars().take(12).collect();
+    format!("{dataset}.{scheme}-s{seed}-f{tag}.bundles.json")
+}
+
+#[derive(Clone, Copy)]
+struct DrawnProvenance<'a> {
+    companion_report_sha256: &'a str,
+    screened_features: usize,
+    min_support: usize,
+}
+
+fn check_drawn_outputs(
+    dir: &Path,
+    dataset: &str,
+    seed: u64,
+    schemes: &[&str],
+    provenance: Option<DrawnProvenance<'_>>,
+) -> bool {
+    if schemes.is_empty() {
+        return false;
+    }
+    let active_cfg = learn_config();
+    schemes.iter().all(|&scheme| {
+        let path = dir.join(file_name(dataset, scheme, seed));
+        let Ok(bytes) = std::fs::read(&path) else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return false;
+        };
+        let base_ok = val["format"].as_str() == Some(FORMAT)
+            && val["evaluation_revision"].as_u64() == Some(u64::from(EVALUATION_REVISION))
+            && val["dataset"].as_str() == Some(dataset)
+            && val["scheme"].as_str() == Some(scheme)
+            && val["seed"].as_u64() == Some(seed)
+            && val["learner_seed"].is_null()
+            && val["tie_rule"].as_str() == Some("float")
+            && val["fold_file_sha256"].is_null()
+            && val["learners"].is_array();
+        if !base_ok {
+            return false;
+        }
+        if let Some(prov) = provenance
+            && (val["companion_report_sha256"].as_str() != Some(prov.companion_report_sha256)
+                || val["screened_features"].as_u64() != Some(prov.screened_features as u64)
+                || val["min_support"].as_u64() != Some(prov.min_support as u64))
+        {
+            return false;
+        }
+        let Some(cfg) = &active_cfg else {
+            return true;
+        };
+        if val["identifiability_band"].as_f64() != Some(cfg.band) {
+            return false;
+        }
+        scheme == "final" || val["tie_sensitivity_summary"].is_object() == cfg.tie_check
+    })
+}
+
+/// Checks whether drawn split bundle reports for all `schemes` already exist in
+/// `dir`, parse as valid [`DatasetBundleReport`] JSON for `(dataset, seed)`,
+/// and match the active [`LearnBundleConfig`] (if one is installed on this
+/// thread).
+///
+/// For resume cache validation against a specific companion report and run
+/// settings, use [`outputs_exist_drawn_matching`].
+pub fn outputs_exist_drawn(dir: &Path, dataset: &str, seed: u64, schemes: &[&str]) -> bool {
+    check_drawn_outputs(dir, dataset, seed, schemes, None)
+}
+
+/// Checks whether drawn split bundle reports for all `schemes` already exist in
+/// `dir`, parse as valid [`DatasetBundleReport`] JSON for `(dataset, seed)`,
+/// match the active [`LearnBundleConfig`] (if one is installed on this thread),
+/// and match the current run's `companion_report_sha256`, `screened_features`,
+/// and `min_support`.
+pub fn outputs_exist_drawn_matching(
+    dir: &Path,
+    dataset: &str,
+    seed: u64,
+    schemes: &[&str],
+    companion_report_sha256: &str,
+    screened_features: usize,
+    min_support: usize,
+) -> bool {
+    check_drawn_outputs(
+        dir,
+        dataset,
+        seed,
+        schemes,
+        Some(DrawnProvenance {
+            companion_report_sha256,
+            screened_features,
+            min_support,
+        }),
+    )
+}
+
+/// Removes all `<dataset>.<scheme>-s<seed>*.bundles.json` outputs for
+/// `dataset` from `dir`, returning how many files were removed.
+pub fn remove_dataset_outputs(dir: &Path, dataset: &str) -> Result<usize> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e).with_context(|| format!("read {}", dir.display())),
+    };
+    let prefix = format!("{dataset}.");
+    let suffix = ".bundles.json";
+    let mut matches = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read {}", dir.display()))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if let Some(rest) = name_str.strip_prefix(&prefix)
+            && let Some(middle) = rest.strip_suffix(suffix)
+            && !middle.is_empty()
+            && !middle.contains('.')
+        {
+            matches.push(entry.path());
+        }
+    }
+    matches.sort();
+    let mut removed = 0usize;
+    for path in matches {
+        if remove_if_present(&path).with_context(|| format!("remove {}", path.display()))? {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// Stable, unique, permutation-invariant canonical k-mer name for each row of
@@ -216,6 +356,12 @@ pub struct DatasetBundleReport {
     pub tied_universe_policy: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fold_file_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_report_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screened_features: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_support: Option<usize>,
     #[serde(flatten)]
     pub split: SplitBundleReport,
 }
@@ -263,6 +409,7 @@ pub fn write_drawn_reports(
     splits: &[SplitResult],
     fold_models: &[FoldSplit],
     finals: &FinalModels,
+    companion_report_sha256: Option<String>,
 ) -> Result<Vec<PathBuf>> {
     std::fs::create_dir_all(&bcfg.out_dir)
         .with_context(|| format!("create {}", bcfg.out_dir.display()))?;
@@ -312,6 +459,9 @@ pub fn write_drawn_reports(
             identifiability_band: bcfg.band,
             tied_universe_policy,
             fold_file_sha256: None,
+            companion_report_sha256: companion_report_sha256.clone(),
+            screened_features: Some(cfg.screened_features),
+            min_support: Some(min_support as usize),
             split: split_report,
         };
         let path = bcfg
@@ -334,6 +484,9 @@ pub fn write_drawn_reports(
         identifiability_band: bcfg.band,
         tied_universe_policy,
         fold_file_sha256: None,
+        companion_report_sha256,
+        screened_features: Some(cfg.screened_features),
+        min_support: Some(min_support as usize),
         split: SplitBundleReport {
             scheme: "final".into(),
             folds: 1,
@@ -348,7 +501,7 @@ pub fn write_drawn_reports(
     Ok(written)
 }
 
-/// Writes `<OUT_DIR>/<dataset>.<scheme>-s<seed>.bundles.json` for a
+/// Writes `<OUT_DIR>/<dataset>.<scheme>-s<seed>-f<sha12>.bundles.json` for a
 /// `--fold-file` split, using a dictionary frozen before model inspection.
 #[allow(clippy::too_many_arguments)]
 pub fn write_assigned_report(
@@ -364,14 +517,18 @@ pub fn write_assigned_report(
     groups: &[u32],
     duplicates: &[Vec<usize>],
     roles: &[Role],
+    fold_models: &FoldSplit,
+    split: &SplitResult,
+    tested: &[usize],
+    min_support: u32,
     cfg: &EvalConfig,
-    assigned: &AssignedSplit,
+    companion_report_sha256: Option<String>,
 ) -> Result<PathBuf> {
     std::fs::create_dir_all(&bcfg.out_dir)
         .with_context(|| format!("create {}", bcfg.out_dir.display()))?;
-    let mut split_report = assigned.fold_models.bundle_report(dictionary)?;
+    let mut split_report = fold_models.bundle_report(dictionary)?;
     if bcfg.tie_check {
-        let folds = assigned.result.folds;
+        let folds = split.folds;
         let trains: Vec<Bits> = (0..folds)
             .map(|f| {
                 Bits::from_indices(
@@ -395,17 +552,17 @@ pub fn write_assigned_report(
             })
             .filter(|group| group.len() > 1)
             .collect();
-        let tuning = eval::tuning_groups(&assigned.result.scheme, groups, &used_duplicates);
-        let original = five_learner_split(&assigned.result);
+        let tuning = eval::tuning_groups(&split.scheme, groups, &used_duplicates);
+        let original = five_learner_split(split);
         let (exact, traces) = eval::tie_check_split(
             dataset,
             &original,
             x,
             y,
             &trains,
-            &assigned.tested,
+            tested,
             tuning.as_deref(),
-            assigned.min_support,
+            min_support,
             cfg,
         )?;
         split_report = split_report.with_tie_sensitivity(&original, &exact, &traces)?;
@@ -423,11 +580,14 @@ pub fn write_assigned_report(
         identifiability_band: bcfg.band,
         tied_universe_policy,
         fold_file_sha256: Some(fold_file_sha256.to_string()),
+        companion_report_sha256,
+        screened_features: Some(cfg.screened_features),
+        min_support: Some(min_support as usize),
         split: split_report,
     };
-    let path = bcfg
-        .out_dir
-        .join(file_name(dataset, &assigned.result.scheme, cfg.seed));
+    let scheme = &split.scheme;
+    let name = assigned_file_name(dataset, scheme, cfg.seed, fold_file_sha256);
+    let path = bcfg.out_dir.join(name);
     write_atomic(&path, &serde_json::to_vec_pretty(&doc)?)?;
     Ok(path)
 }
@@ -702,7 +862,9 @@ pub fn run_standalone_spec(
                     all_traces.push(parsed);
                 }
             }
-            let summary = tie_sensitivity_summary(&ts.original, &ts.exact, &all_traces)?;
+            let original = five_learner_split(&ts.original);
+            let exact = five_learner_split(&ts.exact);
+            let summary = tie_sensitivity_summary(&original, &exact, &all_traces)?;
             (Some(summary.scheme.clone()), Some(summary))
         }
         None => (spec.scheme, None),

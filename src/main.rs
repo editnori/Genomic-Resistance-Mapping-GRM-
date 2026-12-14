@@ -712,14 +712,25 @@ enum Command {
         /// label-free `BundleDictionary` from the dataset matrix, stable
         /// canonical k-mer names, and reference mask before inspecting any
         /// model display, and write `<dir>/<dataset>.<scheme>-s<seed>.bundles.json`
-        /// for each outer split (`random`, `lineage`, or `--fold-file`'s
-        /// scheme) and for fitted final models (`final`). Leaves every rev14
-        /// report, saved model, feature order, and score unchanged.
+        /// for each outer split (`random`, `lineage`) and for fitted final
+        /// models (`final`), or
+        /// `<dir>/<dataset>.<scheme>-s<seed>-f<sha12>.bundles.json` with
+        /// `--fold-file`. Leaves every rev14 report, saved model, feature
+        /// order, and score unchanged. Refused beside `--learner-seed`, the
+        /// `--exp-tie-*` options, `--exp-null-refit`, `--exp-mic`,
+        /// `--exp-cohort`, `--exp-pick`, `--exp-inputs`, `--exp-screen`,
+        /// `--exp-floor`, and `--exp-settings`.
         #[arg(
             long,
             conflicts_with_all = [
+                "learner_seed",
+                "exp_tie_rule",
+                "exp_tie_trace",
+                "exp_tie_out",
+                "exp_null_refit",
                 "exp_mic",
                 "exp_cohort",
+                "exp_pick",
                 "exp_inputs",
                 "exp_screen",
                 "exp_floor",
@@ -1851,6 +1862,7 @@ fn mic_audit_cmd(
         candidate_scale_factors: scale_factors,
         ecoff_mg_l: ecoff,
         sigma_lab,
+        ..Default::default()
     };
     let report =
         grm::mic_forensics::run_forensics_audit(&records, compare_records.as_deref(), &cfg)?;
@@ -8803,7 +8815,7 @@ mod tests {
         }
     }
 
-    // --- Integrated tests from neon02 ---
+    // --- Integrated v16 burden CLI tests ---
     /// `--exp-burden` is off unless given, works on both drawn and
     /// `--fold-file` runs, gates `--exp-burden-units` and `--exp-burden-alpha`,
     /// validates alpha in (0, 1), and conflicts with fit-altering experiments.
@@ -9032,7 +9044,7 @@ mod tests {
         assert!(held["all_metrics"]["auroc"].as_f64().unwrap() > 0.85);
     }
 
-    // --- Integrated tests from neon03 ---
+    // --- Integrated v16 delta-mic CLI tests ---
     #[test]
     fn learn_parses_exp_delta_mic_flags_and_enforces_conflicts() {
         let parse = |rest: &[&str]| {
@@ -9155,7 +9167,7 @@ mod tests {
         assert!(Cli::try_parse_from(["grm", "delta-mic", "--out", "report.json"]).is_err());
     }
 
-    // --- Integrated tests from neon04 ---
+    // --- Integrated v16 bundle-report CLI tests ---
     #[test]
     fn learn_bundle_report_cli_flags_and_conflicts() {
         use clap::error::ErrorKind::{ArgumentConflict, MissingRequiredArgument, ValueValidation};
@@ -9213,18 +9225,6 @@ mod tests {
             ])
             .is_ok()
         );
-        // Without --exp-bundle-tie-check, --exp-bundle-report works with --exp-tie-rule.
-        assert!(
-            parse(&[
-                "--exp-bundle-report",
-                "bundles",
-                "--exp-tie-rule",
-                "exact",
-                "--exp-tie-out",
-                "exact_out",
-            ])
-            .is_ok()
-        );
 
         // Band and tie-check require --exp-bundle-report.
         assert_eq!(
@@ -9249,8 +9249,15 @@ mod tests {
             );
         }
 
-        // Reportless/non-k31 modes conflict with --exp-bundle-report.
+        // Conflicting draw/tie/reportless/non-k31 modes refuse --exp-bundle-report.
         for conflict in [
+            &["--learner-seed", "7"][..],
+            &["--exp-tie-rule", "exact"][..],
+            &["--exp-tie-rule", "float"][..],
+            &["--exp-tie-trace", "t.jsonl"][..],
+            &["--exp-tie-out", "to"][..],
+            &["--exp-null-refit", "nr.jsonl"][..],
+            &["--exp-pick", "p"][..],
             &["--exp-mic", "released", "--exp-mic-out", "m"][..],
             &["--exp-cohort", "c", "--exp-cohort-out", "co"][..],
             &[
@@ -9397,6 +9404,117 @@ mod tests {
                 std::fs::read(bundle_dir_2.join(format!("{dataset}.{scheme}-s42.bundles.json")))
                     .unwrap();
             assert_eq!(a, b, "cached vs fresh bundle report differed for {scheme}");
+        }
+    }
+
+    /// Second `grm learn --exp-bundle-report` run without `--force` skips
+    /// re-evaluation when valid bundle outputs already exist, while changing
+    /// `--exp-bundle-band` or passing `--force` rewrites them.
+    #[test]
+    fn learn_bundle_report_skips_reevaluation_when_outputs_exist_without_force() {
+        use grm::learn::bundle_report;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, _) = replay_fixture(dir.path());
+        let data = dir.path().to_str().unwrap();
+        let grm = |args: &[&str]| {
+            let all = [&["grm", "--data", data][..], args].concat();
+            run(Cli::try_parse_from(all).unwrap()).unwrap();
+        };
+        grm(&["count", "--species", SLUG]);
+        grm(&["structure", "--species", SLUG]);
+        grm(&["matrix", "--species", SLUG]);
+
+        let dataset = format!("{SLUG}__fixturemycin");
+        let report_path = layout.results_dir(SLUG).join(format!("{dataset}.json"));
+        let bundle_dir = dir.path().join("bundles");
+        let bundle_arg = bundle_dir.to_str().unwrap();
+
+        // First run writes both the rev14 report and drawn bundle reports.
+        grm(&[
+            "learn",
+            "--species",
+            SLUG,
+            "--exp-bundle-report",
+            bundle_arg,
+        ]);
+        let report_before = std::fs::read(&report_path).unwrap();
+        let schemes = ["random", "final"];
+        let paths: Vec<PathBuf> = schemes
+            .into_iter()
+            .map(|scheme| bundle_dir.join(bundle_report::file_name(&dataset, scheme, 42)))
+            .collect();
+        assert!(bundle_report::outputs_exist_drawn(
+            &bundle_dir,
+            &dataset,
+            42,
+            &schemes
+        ));
+
+        // Stamp a harmless sentinel field into each existing bundle JSON.
+        let stamp_sentinel = |paths: &[PathBuf]| {
+            for path in paths {
+                let mut doc: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                let obj = doc.as_object_mut().unwrap();
+                obj.insert("_skip_sentinel".into(), true.into());
+                std::fs::write(path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+            }
+        };
+        stamp_sentinel(&paths);
+
+        // Second run without --force and matching settings must short-circuit
+        // and leave both the rev14 report and the sentinel-stamped files intact.
+        grm(&[
+            "learn",
+            "--species",
+            SLUG,
+            "--exp-bundle-report",
+            bundle_arg,
+        ]);
+        assert_eq!(std::fs::read(&report_path).unwrap(), report_before);
+        for path in &paths {
+            let doc: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(doc["_skip_sentinel"], true, "{}", path.display());
+        }
+
+        // Changing --exp-bundle-band invalidates outputs_exist_drawn and rewrites
+        // the bundle reports even without --force (leaving rev14 report untouched).
+        grm(&[
+            "learn",
+            "--species",
+            SLUG,
+            "--exp-bundle-report",
+            bundle_arg,
+            "--exp-bundle-band",
+            "0.90",
+        ]);
+        assert_eq!(std::fs::read(&report_path).unwrap(), report_before);
+        for path in &paths {
+            let doc: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert!(doc.get("_skip_sentinel").is_none());
+            assert_eq!(doc["identifiability_band"], 0.90);
+        }
+
+        // Re-stamping and passing --force always recomputes and rewrites.
+        stamp_sentinel(&paths);
+        grm(&[
+            "learn",
+            "--species",
+            SLUG,
+            "--force",
+            "--exp-bundle-report",
+            bundle_arg,
+            "--exp-bundle-band",
+            "0.90",
+        ]);
+        for path in &paths {
+            let doc: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert!(doc.get("_skip_sentinel").is_none());
+            assert_eq!(doc["identifiability_band"], 0.90);
         }
     }
 
@@ -9655,13 +9773,20 @@ mod tests {
             std::fs::read(fold_out_bundle.join(format!("{dataset}.twin-fold-split.json"))).unwrap();
         assert_eq!(without_clocks(&plain_ff), without_clocks(&bundle_ff));
 
-        let ff_bundle_path =
-            ff_bundle_dir.join(format!("{dataset}.twin-fold-split-s42.bundles.json"));
+        let bundle_ff_val: serde_json::Value = serde_json::from_slice(&bundle_ff).unwrap();
+        let fold_sha_1 = bundle_ff_val["fold_file_sha256"].as_str().unwrap();
+        let ff_name_1 = grm::learn::bundle_report::assigned_file_name(
+            &dataset,
+            "twin-fold-split",
+            42,
+            fold_sha_1,
+        );
+        let ff_bundle_path = ff_bundle_dir.join(&ff_name_1);
         let ff_doc: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&ff_bundle_path).unwrap()).unwrap();
         assert_eq!(ff_doc["scheme"], "twin-fold-split");
         assert_eq!(ff_doc["folds"], 3);
-        assert!(ff_doc["fold_file_sha256"].is_string());
+        assert_eq!(ff_doc["fold_file_sha256"], fold_sha_1);
         // The 1 unused genome is masked out of BundleDictionary (59 active samples).
         assert_eq!(ff_doc["learners"][0]["report"]["fit_samples"], 59);
         assert_eq!(
@@ -9679,6 +9804,57 @@ mod tests {
                 .unwrap()
                 > 0
         );
+
+        // A second fold file reusing the same scheme name writes a distinct
+        // hash-suffixed bundle report instead of silently overwriting the first.
+        let mut test_folds_2 = vec![Vec::new(); 3];
+        for (idx, id) in ids[1..60].iter().enumerate() {
+            test_folds_2[idx % 3].push(id.clone());
+        }
+        let fold_file_2 = dir.path().join("custom_folds_2.json");
+        std::fs::write(
+            &fold_file_2,
+            serde_json::to_vec(&serde_json::json!({
+                "format": "grm-fold-file-v1",
+                "dataset": dataset,
+                "scheme": "twin-fold-split",
+                "test": test_folds_2,
+                "train": [],
+                "unused": [ids[0]],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let fold_out_bundle_2 = dir.path().join("fold_out_bundle_2");
+        grm(&[
+            "learn",
+            "--species",
+            SLUG,
+            "--fold-file",
+            fold_file_2.to_str().unwrap(),
+            "--fold-out",
+            fold_out_bundle_2.to_str().unwrap(),
+            "--exp-bundle-report",
+            ff_bundle_dir.to_str().unwrap(),
+        ]);
+        let bundle_ff_2_path = fold_out_bundle_2.join(format!("{dataset}.twin-fold-split.json"));
+        let bundle_ff_2: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&bundle_ff_2_path).unwrap()).unwrap();
+        let fold_sha_2 = bundle_ff_2["fold_file_sha256"].as_str().unwrap();
+        assert_ne!(fold_sha_1, fold_sha_2);
+        let ff_name_2 = grm::learn::bundle_report::assigned_file_name(
+            &dataset,
+            "twin-fold-split",
+            42,
+            fold_sha_2,
+        );
+        assert_ne!(ff_name_1, ff_name_2);
+        let ff_bundle_path_2 = ff_bundle_dir.join(&ff_name_2);
+        assert!(ff_bundle_path.exists());
+        assert!(ff_bundle_path_2.exists());
+        let ff_doc_2: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ff_bundle_path_2).unwrap()).unwrap();
+        assert_eq!(ff_doc_2["fold_file_sha256"], fold_sha_2);
     }
 
     #[test]
@@ -9697,9 +9873,9 @@ mod tests {
             .unwrap())
         };
 
-        // 25 samples: f0/f1/f2 are exact aliases (f2 inverted), f3 is a 19/20
+        // 45 samples: f0/f1/f2 are exact aliases (f2 inverted), f3 is a 19/20
         // near peer, f4 is an identifiable singleton.
-        let n_samples = 25usize;
+        let n_samples = 45usize;
         let orig_names = ["kmer_a", "kmer_b", "kmer_c_inv", "kmer_near", "kmer_unique"];
         let orig_rows: Vec<Vec<u8>> = vec![
             (0..n_samples)
@@ -9881,7 +10057,7 @@ mod tests {
         assert!(!bad_out.exists());
     }
 
-    // --- Integrated tests from neon11 ---
+    // --- Integrated v16 mic-forensics CLI tests ---
     #[test]
     fn mic_audit_cli_tsv_ecoff_harmonized_and_compare_round_trip() {
         let dir = tempfile::tempdir().unwrap();
