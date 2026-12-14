@@ -6,6 +6,7 @@
 //! screening, which is why `screen` takes the mask.
 
 pub mod burden_neighborhood;
+pub mod delta_mic_sister;
 pub mod eval;
 pub mod foldfile;
 pub mod gbt;
@@ -14,6 +15,7 @@ pub mod lasso;
 pub mod mic_aft_linear;
 pub mod micplan;
 pub mod null_refit;
+pub mod phylogeny;
 pub mod planned;
 pub mod scm;
 pub mod screen_arm;
