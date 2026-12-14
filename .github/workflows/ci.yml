@@ -353,6 +353,9 @@ jobs:
           # SYNTHETIC parser outputs, exports, fold files, cohorts, and mock databases built in the test (plus the committed adapter tables and src/drugs.rs vocabulary); it runs scripts/bench/ using Python stdlib + numpy only, executes the docs/benchmark-harness.md preflight command, reads no real genome or score, and checks docs/ci.md wiring.
           - suite: tests/bench
             top: .
+          # Reads tracked source, docs, and synthetic planted-fault fixtures using the standard library alone; enforces governance laws, anti-stub, ignored-test baseline, and task-contract checks (docs/agent-laws.md).
+          - suite: tests/agent_guardrails
+            top: .
     env:
       SUITE: ${{ matrix.suite }}
       TOP: ${{ matrix.top }}

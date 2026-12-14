@@ -1,0 +1,26 @@
+{
+  "rust_ignore": {
+    "src/ablate/blocks.rs": 1,
+    "src/analysis.rs": 3,
+    "src/learn/lasso.rs": 1,
+    "src/matrix.rs": 4,
+    "src/report.rs": 1,
+    "src/saved_models.rs": 1,
+    "src/species.rs": 1,
+    "src/species/sparse_tests.rs": 2,
+    "tests/foldmask_extended.rs": 1,
+    "tests/kmer_space_extended.rs": 1
+  },
+  "python_skip": {
+    "scripts/lasso-scan/test_scan.py": 2,
+    "tests/ablation/test_stats.py": 1,
+    "tests/ablation/test_synthetic.py": 1,
+    "tests/c2_cap/test_tools.py": 2,
+    "tests/c3_inputs/test_m_run_script.py": 1,
+    "tests/c3_inputs/test_run_script.py": 1,
+    "tests/input_comparison/test_h1.py": 1,
+    "tests/input_comparison/test_run.py": 1,
+    "tests/point_mutations/test_compare.py": 1,
+    "tests/temporal/test_canaries.py": 2
+  }
+}
