@@ -19,6 +19,7 @@ pub mod screen_arm;
 pub mod selective;
 pub mod settings;
 pub mod tie;
+pub mod tobit_mic;
 pub mod tree;
 
 use crate::bits::{self, BitMatrix, Bits};

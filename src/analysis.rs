@@ -1427,13 +1427,20 @@ pub enum MicPlan {
 }
 
 /// Program-table options for AMRFinderPlus-backed `--exp-mic` arms
-/// (`aft-amr`, `linear-aft-amr`, `amr-plus-k31-resid`).
+/// (`aft-amr`, `linear-aft-amr`, `amr-plus-k31-resid`, `tobit-amr`, and optional `tobit-re`).
 #[derive(Clone, Debug)]
 pub struct MicProgramConfig {
     pub tables: std::path::PathBuf,
     pub column: crate::input_arms::Column,
     pub rows: crate::input_arms::Rows,
     pub catalog_version: Option<String>,
+}
+
+/// Optional site/plate and assay-quality mapping files for `--exp-mic tobit-re`.
+#[derive(Clone, Debug, Default)]
+pub struct MicTobitReConfig {
+    pub site_file: Option<std::path::PathBuf>,
+    pub quality_file: Option<std::path::PathBuf>,
 }
 
 /// Provenance and counts for AMRFinderPlus program tables read by `--exp-mic`
@@ -1501,6 +1508,12 @@ pub struct MicPlanResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub amr_plus_k31_resid_unavailable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tobit_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tobit_amr_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tobit_re_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_inputs: Option<MicProgramInputs>,
     pub folds: Vec<micplan::FoldFit>,
     pub tested: Vec<micplan::TestedMic>,
@@ -1514,14 +1527,15 @@ pub fn validate_mic_program_config(
     program: Option<&MicProgramConfig>,
 ) -> Result<()> {
     let needs_program = arms.iter().any(|a| a.requires_program_tables());
+    let accepts_program = arms.iter().any(|a| a.accepts_program_tables());
     if needs_program && program.is_none() {
         anyhow::bail!(
-            "--exp-mic arms aft-amr, linear-aft-amr, and amr-plus-k31-resid require --exp-mic-program-tables DIR"
+            "--exp-mic arms aft-amr, linear-aft-amr, amr-plus-k31-resid, and tobit-amr require --exp-mic-program-tables DIR"
         );
     }
-    if !needs_program && program.is_some() {
+    if !accepts_program && program.is_some() {
         anyhow::bail!(
-            "--exp-mic-program-tables requires at least one AMR arm (aft-amr, linear-aft-amr, or amr-plus-k31-resid)"
+            "--exp-mic-program-tables requires at least one AMR arm (aft-amr, linear-aft-amr, amr-plus-k31-resid, tobit-amr, or tobit-re)"
         );
     }
     if let Some(cfg) = program {
@@ -1536,6 +1550,39 @@ pub fn validate_mic_program_config(
                 "--exp-mic-program-version must be non-empty"
             );
         }
+    }
+    Ok(())
+}
+
+/// Validates `--exp-mic-site-file` and `--exp-mic-quality-file` against the
+/// requested MIC arms before loading species inputs.
+pub fn validate_mic_tobit_re_config(
+    arms: &[micplan::Arm],
+    re: Option<&MicTobitReConfig>,
+) -> Result<()> {
+    let Some(cfg) = re else {
+        return Ok(());
+    };
+    if cfg.site_file.is_none() && cfg.quality_file.is_none() {
+        return Ok(());
+    }
+    anyhow::ensure!(
+        arms.contains(&micplan::Arm::TobitRe),
+        "--exp-mic-site-file and --exp-mic-quality-file require the tobit-re arm"
+    );
+    if let Some(ref p) = cfg.site_file {
+        anyhow::ensure!(
+            p.is_file(),
+            "--exp-mic-site-file {} is not a file",
+            p.display()
+        );
+    }
+    if let Some(ref p) = cfg.quality_file {
+        anyhow::ensure!(
+            p.is_file(),
+            "--exp-mic-quality-file {} is not a file",
+            p.display()
+        );
     }
     Ok(())
 }
@@ -1784,6 +1831,175 @@ fn study_base_groups(sample_ids: &[String], by_id: &HashMap<String, String>) -> 
         .collect()
 }
 
+/// Loads a genome-to-label mapping (site/plate or quality tier) from JSONL
+/// (plain or `.gz`, reading `genome_id` and the first present key in `keys`) or
+/// strict two-column TSV (`genome_id\tvalue`, skipping an optional header).
+fn load_genome_label_map(
+    path: &std::path::Path,
+    keys: &[&str],
+    kind: &str,
+) -> Result<HashMap<String, String>> {
+    use std::io::{BufRead, BufReader};
+    let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let reader: Box<dyn BufRead> = if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gz"))
+    {
+        Box::new(BufReader::new(flate2::read::MultiGzDecoder::new(file)))
+    } else {
+        Box::new(BufReader::new(file))
+    };
+    let insert_unique = |map: &mut HashMap<String, String>,
+                         line_no: usize,
+                         id: String,
+                         val: String|
+     -> Result<()> {
+        if let Some(prev) = map.insert(id.clone(), val.clone()) {
+            anyhow::ensure!(
+                prev == val,
+                "{} line {line_no}: conflicting {kind} for genome_id {id:?}: {prev:?} vs {val:?}",
+                path.display()
+            );
+        }
+        Ok(())
+    };
+    let mut map = HashMap::new();
+    let mut jsonl = None;
+    let mut first_non_empty = true;
+    for (idx, line) in reader.lines().enumerate() {
+        let line_no = idx + 1;
+        let mut line = line.with_context(|| format!("read {} line {line_no}", path.display()))?;
+        if idx == 0 && line.starts_with('\u{feff}') {
+            line.drain(..'\u{feff}'.len_utf8());
+        }
+        let raw = line.trim_end_matches(&['\r', '\n'][..]);
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_first = std::mem::replace(&mut first_non_empty, false);
+        if *jsonl.get_or_insert_with(|| trimmed.starts_with('{')) {
+            let v: serde_json::Value = serde_json::from_str(trimmed)
+                .with_context(|| format!("parse {} line {line_no}", path.display()))?;
+            let id = v
+                .get("genome_id")
+                .cloned()
+                .and_then(crate::bvbrc::value_text)
+                .with_context(|| format!("{} line {line_no}: missing genome_id", path.display()))?;
+            let label = keys
+                .iter()
+                .find_map(|k| {
+                    v.get(*k).and_then(|val| {
+                        crate::bvbrc::value_text(val.clone())
+                            .or_else(|| val.as_u64().map(|n| n.to_string()))
+                            .or_else(|| val.as_i64().map(|n| n.to_string()))
+                    })
+                })
+                .with_context(|| {
+                    format!(
+                        "{} line {line_no}: missing {kind} (expected one of {:?})",
+                        path.display(),
+                        keys
+                    )
+                })?;
+            insert_unique(&mut map, line_no, id, label)?;
+        } else {
+            let cols: Vec<&str> = raw.split('\t').collect();
+            anyhow::ensure!(
+                cols.len() == 2,
+                "{} line {line_no}: expected 2 tab-separated columns, got {}",
+                path.display(),
+                cols.len()
+            );
+            let (id, val) = (cols[0].trim(), cols[1].trim());
+            anyhow::ensure!(
+                !id.is_empty() && !val.is_empty(),
+                "{} line {line_no}: empty genome_id or {kind}",
+                path.display()
+            );
+            if is_first && id.eq_ignore_ascii_case("genome_id") {
+                continue;
+            }
+            insert_unique(&mut map, line_no, id.to_string(), val.to_string())?;
+        }
+    }
+    anyhow::ensure!(
+        !map.is_empty(),
+        "{}: no genome-to-{kind} entries found",
+        path.display()
+    );
+    Ok(map)
+}
+
+/// Maps cohort `sample_ids` to deterministic site IDs `0..` (shared labels share
+/// an id; any unmatched genomes share a single trailing unassigned bucket).
+fn map_site_ids(sample_ids: &[String], by_id: &HashMap<String, String>) -> Vec<usize> {
+    let mut labels: BTreeSet<&str> = BTreeSet::new();
+    for gid in sample_ids {
+        if let Some(lbl) = by_id.get(gid).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            labels.insert(lbl);
+        }
+    }
+    let id_of: BTreeMap<&str, usize> = labels
+        .into_iter()
+        .enumerate()
+        .map(|(idx, lbl)| (lbl, idx))
+        .collect();
+    let fallback = id_of.len();
+    sample_ids
+        .iter()
+        .map(|gid| {
+            by_id
+                .get(gid)
+                .map(|s| s.trim())
+                .and_then(|lbl| id_of.get(lbl).copied())
+                .unwrap_or(fallback)
+        })
+        .collect()
+}
+
+/// Maps cohort `sample_ids` to deterministic assay quality codes `0..` (preserving
+/// numeric order when all matched labels parse as `usize`, otherwise sorting
+/// lexicographically; unmatched genomes share a trailing bucket).
+fn map_quality_codes(sample_ids: &[String], by_id: &HashMap<String, String>) -> Vec<usize> {
+    let mut labels: BTreeSet<&str> = BTreeSet::new();
+    for gid in sample_ids {
+        if let Some(lbl) = by_id.get(gid).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            labels.insert(lbl);
+        }
+    }
+    let all_numeric = !labels.is_empty() && labels.iter().all(|s| s.parse::<usize>().is_ok());
+    let id_of: BTreeMap<&str, usize> = if all_numeric {
+        let mut parsed: Vec<(usize, &str)> = labels
+            .into_iter()
+            .map(|s| (s.parse::<usize>().unwrap(), s))
+            .collect();
+        parsed.sort_unstable();
+        parsed
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (_, s))| (s, idx))
+            .collect()
+    } else {
+        labels
+            .into_iter()
+            .enumerate()
+            .map(|(idx, s)| (s, idx))
+            .collect()
+    };
+    let fallback = id_of.len();
+    sample_ids
+        .iter()
+        .map(|gid| {
+            by_id
+                .get(gid)
+                .map(|s| s.trim())
+                .and_then(|lbl| id_of.get(lbl).copied())
+                .unwrap_or(fallback)
+        })
+        .collect()
+}
+
 /// Where `grm learn --exp-mic` writes the result for a dataset and plan
 /// name: `<dataset>.lineage-s<seed>.mic.json` or `<dataset>.<scheme>.mic.json`.
 pub fn mic_plan_path(out: &std::path::Path, dataset: &str, plan: &str) -> std::path::PathBuf {
@@ -1806,6 +2022,7 @@ fn mic_plan_result(
     grouping: Option<&micplan::HoldoutGrouping<'_>>,
     program_x: Option<&BitMatrix>,
     program_inputs: Option<MicProgramInputs>,
+    tobit_re: Option<&micplan::TobitReInputs<'_>>,
     started: Instant,
 ) -> MicPlanResult {
     let mics: Vec<Option<Mic>> = e.cohort.rows.iter().map(|p| p.mic).collect();
@@ -1814,7 +2031,7 @@ fn mic_plan_result(
         .map(|i| e.groups[i])
         .collect();
     let fit = match refusal {
-        None => micplan::fit_plan_with_programs(
+        None => micplan::fit_plan_with_options(
             &e.ds.x,
             &e.ds.y,
             &mics,
@@ -1825,6 +2042,7 @@ fn mic_plan_result(
             arms,
             grouping,
             program_x,
+            tobit_re,
         ),
         Some(why) => micplan::refused(why, arms, &mics, roles),
     };
@@ -1856,6 +2074,9 @@ fn mic_plan_result(
         aft_amr_unavailable: fit.aft_amr_unavailable,
         linear_aft_amr_unavailable: fit.linear_aft_amr_unavailable,
         amr_plus_k31_resid_unavailable: fit.amr_plus_k31_resid_unavailable,
+        tobit_unavailable: fit.tobit_unavailable,
+        tobit_amr_unavailable: fit.tobit_amr_unavailable,
+        tobit_re_unavailable: fit.tobit_re_unavailable,
         program_inputs,
         folds: fit.folds,
         seconds: started.elapsed().as_secs_f64(),
@@ -1881,7 +2102,7 @@ pub fn mic_plan_species(
 }
 
 /// `mic_plan_species` with optional AMRFinderPlus program-table options for
-/// `aft-amr`, `linear-aft-amr`, and `amr-plus-k31-resid`.
+/// `aft-amr`, `linear-aft-amr`, `amr-plus-k31-resid`, `tobit-amr`, and `tobit-re`.
 #[allow(clippy::too_many_arguments)]
 pub fn mic_plan_species_with_options(
     layout: &Layout,
@@ -1893,7 +2114,59 @@ pub fn mic_plan_species_with_options(
     out: &std::path::Path,
     program: Option<&MicProgramConfig>,
 ) -> Result<Vec<std::path::PathBuf>> {
+    mic_plan_species_with_tobit_options(layout, slug, only, force, cfg, arms, out, program, None)
+}
+
+/// `mic_plan_species_with_options` with optional `--exp-mic-site-file` and
+/// `--exp-mic-quality-file` inputs for `tobit-re`.
+#[allow(clippy::too_many_arguments)]
+pub fn mic_plan_species_with_tobit_options(
+    layout: &Layout,
+    slug: &str,
+    only: &[String],
+    force: bool,
+    cfg: &EvalConfig,
+    arms: &[micplan::Arm],
+    out: &std::path::Path,
+    program: Option<&MicProgramConfig>,
+    tobit_re_cfg: Option<&MicTobitReConfig>,
+) -> Result<Vec<std::path::PathBuf>> {
     validate_mic_program_config(arms, program)?;
+    validate_mic_tobit_re_config(arms, tobit_re_cfg)?;
+    let external_sites = tobit_re_cfg
+        .and_then(|c| c.site_file.as_deref())
+        .map(|p| {
+            load_genome_label_map(
+                p,
+                &[
+                    "site",
+                    "plate",
+                    "lab",
+                    "bioproject_accession",
+                    "study",
+                    "group",
+                ],
+                "site",
+            )
+        })
+        .transpose()?;
+    let external_quality = tobit_re_cfg
+        .and_then(|c| c.quality_file.as_deref())
+        .map(|p| {
+            load_genome_label_map(
+                p,
+                &[
+                    "quality",
+                    "quality_code",
+                    "tier",
+                    "method",
+                    "platform",
+                    "group",
+                ],
+                "quality",
+            )
+        })
+        .transpose()?;
     let (input, catalog) = load_inputs(layout, slug)?;
     let digest = matrix_digest(&input.matrix);
     let specs: Vec<&DatasetSpec> = input
@@ -1929,6 +2202,55 @@ pub fn mic_plan_species_with_options(
         let loaded_program = program
             .map(|pcfg| load_mic_program_block(pcfg, &sample_ids, e.min_support))
             .transpose()?;
+        let site_ids_owned: Option<Vec<usize>> = if let Some(ref map) = external_sites {
+            anyhow::ensure!(
+                sample_ids.iter().any(|id| map.contains_key(id)),
+                "site file {} matches 0 of {} cohort genomes for {}",
+                tobit_re_cfg.unwrap().site_file.as_ref().unwrap().display(),
+                sample_ids.len(),
+                spec.id
+            );
+            Some(map_site_ids(&sample_ids, map))
+        } else if arms.contains(&micplan::Arm::TobitRe) {
+            let genome_bps: HashMap<String, String> = sample_ids
+                .iter()
+                .filter_map(|id| {
+                    input
+                        .genomes
+                        .get(id)
+                        .and_then(|g| g.bioproject_accession.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|bp| (id.clone(), bp.to_string()))
+                })
+                .collect();
+            (!genome_bps.is_empty()).then(|| map_site_ids(&sample_ids, &genome_bps))
+        } else {
+            None
+        };
+        let quality_codes_owned: Option<Vec<usize>> = if let Some(ref map) = external_quality {
+            anyhow::ensure!(
+                sample_ids.iter().any(|id| map.contains_key(id)),
+                "quality file {} matches 0 of {} cohort genomes for {}",
+                tobit_re_cfg
+                    .unwrap()
+                    .quality_file
+                    .as_ref()
+                    .unwrap()
+                    .display(),
+                sample_ids.len(),
+                spec.id
+            );
+            Some(map_quality_codes(&sample_ids, map))
+        } else {
+            None
+        };
+        let tobit_re_inputs = (site_ids_owned.is_some() || quality_codes_owned.is_some())
+            .then_some(micplan::TobitReInputs {
+                site_ids: site_ids_owned.as_deref(),
+                lineage_ids: None,
+                quality_codes: quality_codes_owned.as_deref(),
+            });
         let roles = micplan::lineage_roles(&e.ds.y, &e.groups, cfg);
         // The lineage split's own rules: `eval::check_split_plan`'s count of
         // lineages, and `eval::check_inputs`' rule that k-mer-identical
@@ -1971,6 +2293,7 @@ pub fn mic_plan_species_with_options(
             Some(&grouping),
             program_x.as_ref(),
             program_inputs,
+            tobit_re_inputs.as_ref(),
             started,
         );
         write_atomic(&path, &serde_json::to_vec(&result)?)?;
@@ -2030,7 +2353,8 @@ pub fn mic_plan_fold_file_with_groups(
 }
 
 /// `mic_plan_fold_file_with_groups` with optional AMRFinderPlus program-table
-/// options for `aft-amr`, `linear-aft-amr`, and `amr-plus-k31-resid`.
+/// options for `aft-amr`, `linear-aft-amr`, `amr-plus-k31-resid`, `tobit-amr`,
+/// and `tobit-re`.
 #[allow(clippy::too_many_arguments)]
 pub fn mic_plan_fold_file_with_options(
     layout: &Layout,
@@ -2043,10 +2367,74 @@ pub fn mic_plan_fold_file_with_options(
     study_groups_path: Option<&std::path::Path>,
     program: Option<&MicProgramConfig>,
 ) -> Result<std::path::PathBuf> {
+    mic_plan_fold_file_with_tobit_options(
+        layout,
+        slug,
+        fold_file,
+        out,
+        force,
+        cfg,
+        arms,
+        study_groups_path,
+        program,
+        None,
+    )
+}
+
+/// `mic_plan_fold_file_with_options` with optional `--exp-mic-site-file` and
+/// `--exp-mic-quality-file` inputs for `tobit-re`.
+#[allow(clippy::too_many_arguments)]
+pub fn mic_plan_fold_file_with_tobit_options(
+    layout: &Layout,
+    slug: &str,
+    fold_file: &std::path::Path,
+    out: &std::path::Path,
+    force: bool,
+    cfg: &EvalConfig,
+    arms: &[micplan::Arm],
+    study_groups_path: Option<&std::path::Path>,
+    program: Option<&MicProgramConfig>,
+    tobit_re_cfg: Option<&MicTobitReConfig>,
+) -> Result<std::path::PathBuf> {
     validate_mic_program_config(arms, program)?;
+    validate_mic_tobit_re_config(arms, tobit_re_cfg)?;
     let started = Instant::now();
     let loaded = crate::learn::foldfile::load(fold_file)?;
     let external_groups = study_groups_path.map(load_study_groups).transpose()?;
+    let external_sites = tobit_re_cfg
+        .and_then(|c| c.site_file.as_deref())
+        .map(|p| {
+            load_genome_label_map(
+                p,
+                &[
+                    "site",
+                    "plate",
+                    "lab",
+                    "bioproject_accession",
+                    "study",
+                    "group",
+                ],
+                "site",
+            )
+        })
+        .transpose()?;
+    let external_quality = tobit_re_cfg
+        .and_then(|c| c.quality_file.as_deref())
+        .map(|p| {
+            load_genome_label_map(
+                p,
+                &[
+                    "quality",
+                    "quality_code",
+                    "tier",
+                    "method",
+                    "platform",
+                    "group",
+                ],
+                "quality",
+            )
+        })
+        .transpose()?;
     let (input, catalog) = load_inputs(layout, slug)?;
     let file = &loaded.file;
     let spec = input
@@ -2111,6 +2499,42 @@ pub fn mic_plan_fold_file_with_options(
     let loaded_program = program
         .map(|pcfg| load_mic_program_block(pcfg, &sample_ids, e.min_support))
         .transpose()?;
+    let site_ids_owned: Option<Vec<usize>> = if let Some(ref map) = external_sites {
+        anyhow::ensure!(
+            sample_ids.iter().any(|id| map.contains_key(id)),
+            "site file {} matches 0 of {} cohort genomes for {}",
+            tobit_re_cfg.unwrap().site_file.as_ref().unwrap().display(),
+            sample_ids.len(),
+            spec.id
+        );
+        Some(map_site_ids(&sample_ids, map))
+    } else {
+        None
+    };
+    let quality_codes_owned: Option<Vec<usize>> = if let Some(ref map) = external_quality {
+        anyhow::ensure!(
+            sample_ids.iter().any(|id| map.contains_key(id)),
+            "quality file {} matches 0 of {} cohort genomes for {}",
+            tobit_re_cfg
+                .unwrap()
+                .quality_file
+                .as_ref()
+                .unwrap()
+                .display(),
+            sample_ids.len(),
+            spec.id
+        );
+        Some(map_quality_codes(&sample_ids, map))
+    } else {
+        None
+    };
+    let tobit_re_inputs = (site_ids_owned.is_some() || quality_codes_owned.is_some()).then_some(
+        micplan::TobitReInputs {
+            site_ids: site_ids_owned.as_deref(),
+            lineage_ids: None,
+            quality_codes: quality_codes_owned.as_deref(),
+        },
+    );
     let genome_bioprojects: HashMap<String, String> = sample_ids
         .iter()
         .filter_map(|id| {
@@ -2183,6 +2607,7 @@ pub fn mic_plan_fold_file_with_options(
         Some(&grouping),
         program_x.as_ref(),
         program_inputs,
+        tobit_re_inputs.as_ref(),
         started,
     );
     std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
@@ -7573,5 +7998,61 @@ mod tests {
             dir.display()
         );
         write_mic_writer_files(&dir);
+    }
+
+    #[test]
+    fn tobit_plan_species_reads_site_and_quality_files_and_writes_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        let layout = Layout::new(&root);
+        let input = mic_inputs();
+        write_inputs(&layout, &input, "");
+        let cfg = fold_file_config();
+
+        let site_tsv = dir.path().join("sites.tsv");
+        let qual_jsonl = dir.path().join("qual.jsonl");
+        let mut site_lines = String::from("genome_id\tsite\n");
+        let mut qual_lines = String::new();
+        for (idx, gid) in input.matrix.summary.genomes.iter().enumerate() {
+            site_lines.push_str(&format!("{gid}\tsite_{}\n", idx % 5));
+            qual_lines.push_str(&format!(
+                "{{\"genome_id\":\"{gid}\",\"quality\":{}}}\n",
+                idx % 2
+            ));
+        }
+        std::fs::write(&site_tsv, site_lines).unwrap();
+        std::fs::write(&qual_jsonl, qual_lines).unwrap();
+
+        let re_cfg = MicTobitReConfig {
+            site_file: Some(site_tsv),
+            quality_file: Some(qual_jsonl),
+        };
+        let out = dir.path().join("tobit-out");
+        let written = mic_plan_species_with_tobit_options(
+            &layout,
+            "fixture",
+            &[],
+            false,
+            &cfg,
+            &[micplan::Arm::Tobit, micplan::Arm::TobitRe],
+            &out,
+            None,
+            Some(&re_cfg),
+        )
+        .unwrap();
+        assert_eq!(written.len(), 1);
+        let val: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&written[0]).unwrap()).unwrap();
+        assert_eq!(val["evaluation_revision"], EVALUATION_REVISION);
+        assert!(val["tobit_unavailable"].is_null());
+        assert!(val["tobit_re_unavailable"].is_null());
+        let folds = val["folds"].as_array().unwrap();
+        assert!(!folds.is_empty());
+        for fold in folds {
+            assert!(fold["tobit"]["sigma"].as_f64().unwrap() > 0.0);
+            assert!(fold["tobit_re"]["sigma"].as_f64().unwrap() > 0.0);
+            assert!(fold["tobit_re"]["n_sites_fit"].as_u64().unwrap() >= 2);
+            assert_eq!(fold["tobit_re"]["sigma_resid"].as_array().unwrap().len(), 2);
+        }
     }
 }

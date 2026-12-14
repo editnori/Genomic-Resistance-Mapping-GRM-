@@ -324,6 +324,14 @@ enum Command {
         /// `program_inputs.catalog_version_sha256`, never the text itself.
         #[arg(long, requires = "exp_mic_program_tables", value_parser = parse_non_empty)]
         exp_mic_program_version: Option<String>,
+        /// Optional genome-to-site/plate mapping file (TSV or JSONL[.gz]) for
+        /// `--exp-mic tobit-re`.
+        #[arg(long, requires = "exp_mic")]
+        exp_mic_site_file: Option<PathBuf>,
+        /// Optional genome-to-assay-quality mapping file (TSV or JSONL[.gz]) for
+        /// heteroskedastic residual scales in `--exp-mic tobit-re`.
+        #[arg(long, requires = "exp_mic")]
+        exp_mic_quality_file: Option<PathBuf>,
         /// Experiment, off by default (docs/cohort-draw.md, plan block C1
         /// part B): for each drawn cohort file in this folder
         /// (<dataset>.r<r>.d<draw>.cohort.json) of the species' datasets, or
@@ -888,6 +896,16 @@ enum Command {
     /// and `matrix-export` refuse unchecked `.kset` v1 without
     /// `--allow-unchecked-kset`).
     Kcount(grm::kcount::KcountArgs),
+    /// Fit interval-censored Tobit L2 MLE and/or Laplace-EM crossed random-effects
+    /// Tobit models from a JSON specification and write a JSON report.
+    Tobit {
+        /// Input JSON specification (`grm::learn::tobit_mic::TobitCliSpec`).
+        #[arg(long)]
+        input: PathBuf,
+        /// Output JSON report path.
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1121,6 +1139,8 @@ fn run(cli: Cli) -> Result<()> {
             exp_mic_program_column,
             exp_mic_program_rows,
             exp_mic_program_version,
+            exp_mic_site_file,
+            exp_mic_quality_file,
             ..
         } if !exp_mic.is_empty() => {
             let program = exp_mic_program_tables.map(|tables| grm::analysis::MicProgramConfig {
@@ -1129,7 +1149,15 @@ fn run(cli: Cli) -> Result<()> {
                 rows: exp_mic_program_rows.into(),
                 catalog_version: exp_mic_program_version,
             });
-            learn_mic(
+            let tobit_re = if exp_mic_site_file.is_some() || exp_mic_quality_file.is_some() {
+                Some(grm::analysis::MicTobitReConfig {
+                    site_file: exp_mic_site_file,
+                    quality_file: exp_mic_quality_file,
+                })
+            } else {
+                None
+            };
+            learn_mic_with_tobit(
                 &layout,
                 &species,
                 &only,
@@ -1140,6 +1168,7 @@ fn run(cli: Cli) -> Result<()> {
                 exp_mic_out.as_deref(),
                 exp_mic_groups.as_deref(),
                 program.as_ref(),
+                tobit_re.as_ref(),
                 &exp_mic,
             )
         }
@@ -1515,7 +1544,30 @@ fn run(cli: Cli) -> Result<()> {
             scale_factors,
         ),
         Command::Kcount(args) => grm::kcount::run_cli(args),
+        Command::Tobit { input, out } => run_tobit(&input, &out),
     }
+}
+
+fn run_tobit(input: &std::path::Path, out: &std::path::Path) -> Result<()> {
+    let raw = std::fs::read(input).with_context(|| format!("read {}", input.display()))?;
+    let spec: grm::learn::tobit_mic::TobitCliSpec = serde_json::from_slice(&raw)
+        .with_context(|| format!("parse Tobit CLI spec {}", input.display()))?;
+    let report = grm::learn::tobit_mic::run_cli_spec(&spec)?;
+    ensure_parent(out)?;
+    let bytes = serde_json::to_vec_pretty(&report)?;
+    std::fs::write(out, bytes).with_context(|| format!("write {}", out.display()))?;
+    eprintln!(
+        "tobit ({}): n={} p={} fit={} val={} test={} -> {} in {:.2}s",
+        report.mode,
+        report.n_samples,
+        report.n_features,
+        report.n_fit,
+        report.n_val,
+        report.n_test,
+        out.display(),
+        report.seconds
+    );
+    Ok(())
 }
 
 fn mic_audit_cmd(
@@ -2139,6 +2191,7 @@ fn learn_fold_file(
 /// refuses `--seed` beside `--fold-file`). Ends with lines of its own, which
 /// do not begin with the release line `learn_end_line` writes.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn learn_mic(
     layout: &Layout,
     species: &[String],
@@ -2152,8 +2205,40 @@ fn learn_mic(
     program: Option<&grm::analysis::MicProgramConfig>,
     arms: &[MicArmArg],
 ) -> Result<()> {
+    learn_mic_with_tobit(
+        layout,
+        species,
+        only,
+        force,
+        screened_features,
+        seed,
+        fold_file,
+        exp_mic_out,
+        exp_mic_groups,
+        program,
+        None,
+        arms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn learn_mic_with_tobit(
+    layout: &Layout,
+    species: &[String],
+    only: &[String],
+    force: bool,
+    screened_features: usize,
+    seed: u64,
+    fold_file: Option<(&std::path::Path, &std::path::Path)>,
+    exp_mic_out: Option<&std::path::Path>,
+    exp_mic_groups: Option<&std::path::Path>,
+    program: Option<&grm::analysis::MicProgramConfig>,
+    tobit_re: Option<&grm::analysis::MicTobitReConfig>,
+    arms: &[MicArmArg],
+) -> Result<()> {
     let arms: Vec<grm::learn::micplan::Arm> = arms.iter().map(|&a| a.into()).collect();
     grm::analysis::validate_mic_program_config(&arms, program)?;
+    grm::analysis::validate_mic_tobit_re_config(&arms, tobit_re)?;
     let cfg = learn_config(
         screened_features,
         seed,
@@ -2168,7 +2253,7 @@ fn learn_mic(
             );
         };
         grm::species::ensure_selection_counted(layout, slug)?;
-        let written = grm::analysis::mic_plan_fold_file_with_options(
+        let written = grm::analysis::mic_plan_fold_file_with_tobit_options(
             layout,
             slug,
             file,
@@ -2178,6 +2263,7 @@ fn learn_mic(
             &arms,
             exp_mic_groups,
             program,
+            tobit_re,
         )?;
         eprintln!("{slug}: MIC plan result written to {}", written.display());
         return Ok(());
@@ -2188,8 +2274,8 @@ fn learn_mic(
         grm::species::ensure_selection_counted(layout, slug)?;
     }
     for slug in species {
-        let written = grm::analysis::mic_plan_species_with_options(
-            layout, slug, only, force, &cfg, &arms, out, program,
+        let written = grm::analysis::mic_plan_species_with_tobit_options(
+            layout, slug, only, force, &cfg, &arms, out, program, tobit_re,
         )?;
         eprintln!(
             "{slug}: {} MIC plan results written to {}",
@@ -2698,6 +2784,9 @@ enum MicArmArg {
     AftAmr,
     LinearAftAmr,
     AmrPlusK31Resid,
+    Tobit,
+    TobitAmr,
+    TobitRe,
 }
 
 impl From<MicArmArg> for grm::learn::micplan::Arm {
@@ -2711,6 +2800,9 @@ impl From<MicArmArg> for grm::learn::micplan::Arm {
             MicArmArg::AftAmr => Self::AftAmr,
             MicArmArg::LinearAftAmr => Self::LinearAftAmr,
             MicArmArg::AmrPlusK31Resid => Self::AmrPlusK31Resid,
+            MicArmArg::Tobit => Self::Tobit,
+            MicArmArg::TobitAmr => Self::TobitAmr,
+            MicArmArg::TobitRe => Self::TobitRe,
         }
     }
 }
@@ -5618,6 +5710,204 @@ mod tests {
             );
             assert!(!dir.path().join("data").exists());
         }
+    }
+
+    #[test]
+    fn learn_parses_tobit_arms_and_site_quality_flags_and_validates_upfront() {
+        let parse = |rest: &[&str]| {
+            Cli::try_parse_from(["grm", "learn", "--species", "s"].iter().chain(rest))
+        };
+        let Command::Learn {
+            exp_mic,
+            exp_mic_out,
+            exp_mic_program_tables,
+            exp_mic_site_file,
+            exp_mic_quality_file,
+            ..
+        } = parse(&[
+            "--exp-mic",
+            "tobit,tobit-amr,tobit-re",
+            "--exp-mic-out",
+            "o",
+            "--exp-mic-program-tables",
+            "tables",
+            "--exp-mic-site-file",
+            "sites.tsv",
+            "--exp-mic-quality-file",
+            "qual.tsv",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!(
+            exp_mic,
+            vec![MicArmArg::Tobit, MicArmArg::TobitAmr, MicArmArg::TobitRe]
+        );
+        assert_eq!(exp_mic_out, Some("o".into()));
+        assert_eq!(exp_mic_program_tables, Some("tables".into()));
+        assert_eq!(exp_mic_site_file, Some("sites.tsv".into()));
+        assert_eq!(exp_mic_quality_file, Some("qual.tsv".into()));
+
+        // Site and quality flags require --exp-mic.
+        assert!(parse(&["--exp-mic-site-file", "sites.tsv"]).is_err());
+        assert!(parse(&["--exp-mic-quality-file", "qual.tsv"]).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        let species = ["s".to_string()];
+        let out_dir = dir.path().join("out");
+        let site_file = dir.path().join("sites.tsv");
+        let qual_file = dir.path().join("qual.tsv");
+        std::fs::write(&site_file, "genome_id\tsite\ng1\ts1\n").unwrap();
+        std::fs::write(&qual_file, "genome_id\tquality\ng1\t0\n").unwrap();
+
+        // tobit-amr without --exp-mic-program-tables fails before reading data.
+        let err = learn_mic_with_tobit(
+            &layout,
+            &species,
+            &[],
+            false,
+            10,
+            42,
+            None,
+            Some(&out_dir),
+            None,
+            None,
+            None,
+            &[MicArmArg::TobitAmr],
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("--exp-mic-program-tables"));
+        assert!(!dir.path().join("data").exists());
+
+        // Site/quality files require tobit-re.
+        let re_cfg = grm::analysis::MicTobitReConfig {
+            site_file: Some(site_file.clone()),
+            quality_file: Some(qual_file.clone()),
+        };
+        let err = learn_mic_with_tobit(
+            &layout,
+            &species,
+            &[],
+            false,
+            10,
+            42,
+            None,
+            Some(&out_dir),
+            None,
+            None,
+            Some(&re_cfg),
+            &[MicArmArg::Tobit],
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("tobit-re"));
+        assert!(!dir.path().join("data").exists());
+
+        // Non-existent site file fails upfront.
+        let missing_cfg = grm::analysis::MicTobitReConfig {
+            site_file: Some(dir.path().join("missing_sites.tsv")),
+            quality_file: None,
+        };
+        let err = learn_mic_with_tobit(
+            &layout,
+            &species,
+            &[],
+            false,
+            10,
+            42,
+            None,
+            Some(&out_dir),
+            None,
+            None,
+            Some(&missing_cfg),
+            &[MicArmArg::TobitRe],
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("--exp-mic-site-file"));
+        assert!(!dir.path().join("data").exists());
+    }
+
+    #[test]
+    fn tobit_cli_subcommand_parses_and_writes_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec_path = dir.path().join("spec.json");
+        let out_path = dir.path().join("report.json");
+
+        let mut rows = Vec::new();
+        let mut mic_log2 = Vec::new();
+        let mut censor = Vec::new();
+        let mut site_ids = Vec::new();
+        let mut lineage_ids = Vec::new();
+        let mut quality_codes = Vec::new();
+        let mut fit_mask = Vec::new();
+        let mut val_mask = Vec::new();
+        let mut test_mask = Vec::new();
+        for i in 0..120 {
+            let a = if i % 2 == 0 { 1.0 } else { 0.0 };
+            let b = if i % 3 == 0 { 1.0 } else { 0.0 };
+            let v = -1.0 + 2.0 * a + 2.0 * b + if i % 5 == 0 { 1.0 } else { 0.0 };
+            rows.push(vec![a, b]);
+            if v <= -1.0 {
+                mic_log2.push(-1.0);
+                censor.push("<=");
+            } else if v >= 3.0 {
+                mic_log2.push(2.0);
+                censor.push(">");
+            } else {
+                mic_log2.push(v);
+                censor.push("exact");
+            }
+            site_ids.push(i % 4);
+            lineage_ids.push(i % 6);
+            quality_codes.push(i % 2);
+            fit_mask.push(i < 80);
+            val_mask.push((80..100).contains(&i));
+            test_mask.push(i >= 100);
+        }
+        let spec = serde_json::json!({
+            "mode": "both",
+            "x": rows,
+            "mic_log2": mic_log2,
+            "censor": censor,
+            "fit_mask": fit_mask,
+            "val_mask": val_mask,
+            "test_mask": test_mask,
+            "site_ids": site_ids,
+            "lineage_ids": lineage_ids,
+            "quality_codes": quality_codes,
+            "lambdas": [0.001, 0.1, 1.0],
+            "breakpoints_log2": [-0.5, 0.5, 1.5],
+            "fold_breakpoint_r_above": 1,
+            "feature_names": ["bla", "gyrA"]
+        });
+        std::fs::write(&spec_path, serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
+
+        let cli = Cli::try_parse_from([
+            "grm",
+            "tobit",
+            "--input",
+            spec_path.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        run(cli).unwrap();
+
+        let report: grm::learn::tobit_mic::TobitCliReport =
+            serde_json::from_slice(&std::fs::read(&out_path).unwrap()).unwrap();
+        assert_eq!(report.format, grm::learn::tobit_mic::TOBIT_REPORT_FORMAT);
+        assert_eq!(report.mode, "both");
+        assert_eq!((report.n_samples, report.n_features), (120, 2));
+        let l2 = report.tobit.expect("tobit block");
+        let re = report.tobit_re.expect("tobit_re block");
+        assert!(l2.sigma > 0.0 && l2.test_nll.unwrap().is_finite());
+        assert_eq!(l2.mu_pred.len(), 120);
+        assert_eq!(l2.breakpoint_portability.len(), 4);
+        assert!(re.marginal_sigma > 0.0 && re.test_nll.unwrap().is_finite());
+        assert_eq!(re.mu_population.len(), 120);
+        assert_eq!(re.breakpoint_portability.len(), 4);
     }
 
     #[test]
