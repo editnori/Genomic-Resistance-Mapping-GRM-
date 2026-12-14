@@ -191,6 +191,7 @@ pub struct BinaryArmReport {
     pub all_folds_converged: Option<bool>,
     pub no_call_r: usize,
     pub no_call_s: usize,
+    pub no_call_total: usize,
     pub failed_folds: usize,
     pub fallback_folds: usize,
     pub fold_ba: Vec<Option<f64>>,
@@ -476,6 +477,7 @@ pub fn evaluate_binary_arm(
             all_folds_converged,
             no_call_r: 0,
             no_call_s: 0,
+            no_call_total: 0,
             failed_folds: 0,
             fallback_folds: output.fallback_folds,
             fold_ba: Vec::new(),
@@ -543,6 +545,7 @@ pub fn evaluate_binary_arm(
             all_folds_converged,
             no_call_r,
             no_call_s,
+            no_call_total: no_call_r + no_call_s,
             failed_folds: output.failed_folds,
             fallback_folds: output.fallback_folds,
             fold_ba,
@@ -610,6 +613,7 @@ pub fn evaluate_binary_arm(
         all_folds_converged,
         no_call_r,
         no_call_s,
+        no_call_total: no_call_r + no_call_s,
         failed_folds: 0,
         fallback_folds: output.fallback_folds,
         fold_ba,
@@ -1871,10 +1875,22 @@ pub fn evaluate_paired_comparisons(
 
     // 2. MIC-assisted binary ΔBA comparison (`v16_unified_binary` vs apples-to-apples
     // `rev14_mic_plus_binary` S/R+MIC blend AND MIC-only `rev14_mic_aft` / `rev14_mic_linear_aft`).
+    // Exclude any arm with fallback folds or a null S/R half from headline selection.
+    let has_null_sr_half = |r: &BinaryArmReport| -> bool {
+        r.fold_meta
+            .iter()
+            .any(|fm| fm.get("sr_half_null").and_then(serde_json::Value::as_bool) == Some(true))
+    };
     let v16_ma_cands: Vec<(usize, f64)> = binary_reports
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.family == "v16" && r.status == "ok" && r.supervision == "mic_assisted")
+        .filter(|(_, r)| {
+            r.family == "v16"
+                && r.status == "ok"
+                && r.fallback_folds == 0
+                && !has_null_sr_half(r)
+                && r.supervision == "mic_assisted"
+        })
         .filter_map(|(i, r)| r.metrics.as_ref().map(|m| (i, m.ba)))
         .collect();
 

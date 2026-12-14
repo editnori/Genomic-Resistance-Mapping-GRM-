@@ -283,28 +283,37 @@ pub fn render_summary_markdown(report: &BenchmarkReport) -> String {
         let _ = writeln!(s);
         let _ = writeln!(
             s,
-            "| Arm | Supervision | Block | Status | BA | AUROC | AUPRC | F1 | Sens | Spec | VME | ME | MCC | Fit (ms) |"
+            "| Arm | Supervision | Block | Status | No-Calls | BA | AUROC | AUPRC | F1 | Sens | Spec | VME | ME | MCC | Fit (ms) |"
         );
         let _ = writeln!(
             s,
-            "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+            "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
         );
         let mut disqualified_bin: Vec<String> = Vec::new();
         for row in ok_bin {
             let m = row.metrics.as_ref().expect("filtered");
-            if row.status != "ok" || row.fallback_folds > 0 {
+            let nc_total = row.no_call_r + row.no_call_s;
+            if row.status != "ok" || row.fallback_folds > 0 || nc_total > 0 {
                 disqualified_bin.push(format!(
-                    "`{}` ({}, {} fallback fold(s), no_call={}/{})",
-                    row.arm, row.status, row.fallback_folds, row.no_call_r, row.no_call_s
+                    "`{}` ({}, {} fallback fold(s), no_call={}/{} [R={}, S={}])",
+                    row.arm,
+                    row.status,
+                    row.fallback_folds,
+                    nc_total,
+                    m.n,
+                    row.no_call_r,
+                    row.no_call_s
                 ));
             }
             let _ = writeln!(
                 s,
-                "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                "| `{}` | {} | {} | {} | {}/{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                 row.arm,
                 row.supervision,
                 row.feature_block,
                 row.status,
+                nc_total,
+                m.n,
                 fmt_f(m.ba),
                 fmt_opt(m.auroc),
                 fmt_opt(m.auprc),
@@ -321,9 +330,9 @@ pub fn render_summary_markdown(report: &BenchmarkReport) -> String {
         if !disqualified_bin.is_empty() {
             let _ = writeln!(
                 s,
-                "> **Status note:** {} had non-ok status; arms with `status` in \
-                 `no_call`, `fallback`, `partial_fallback`, or `unconverged` are excluded \
-                 from Best v16 selection.",
+                "> **Status note:** {} had non-ok status or partial no-calls; arms with `status` in \
+                 `no_call`, `fallback`, `partial_fallback`, or `unconverged` (including any \
+                 MIC-assisted blend whose S/R half is null) are excluded from Best v16 selection.",
                 disqualified_bin.join(", ")
             );
             let _ = writeln!(s);

@@ -2948,4 +2948,175 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn binary_no_call_count_and_null_sr_half_headline_exclusion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("m3_no_call");
+        write_synthetic_bundle(&dir, 90, false);
+        let bundle = CohortBundle::load(&dir, "fold").unwrap();
+        let plan = bundle.build_fold_plan(None, 42, Some(42), None).unwrap();
+        let n = bundle.samples.len();
+
+        // 1. Partial no-call arm (1 of 3 folds null): exact n/N reported in JSON and Markdown.
+        let mut partial_scores = vec![None; n];
+        for (i, s) in bundle.samples.iter().enumerate() {
+            if let Some(y) = s.y_binary {
+                partial_scores[i] = Some(if y { 0.85 } else { 0.15 });
+            }
+        }
+        let n_fold0 = plan.binary_folds[0].test.count() as usize;
+        let partial_out = BinaryArmOutput {
+            arm_name: "v16_staged_resid".to_string(),
+            family: "v16".to_string(),
+            feature_block: "concept+residual".to_string(),
+            supervision: "binary_only".to_string(),
+            oof_scores: partial_scores.clone(),
+            ranked: true,
+            eval_at_shift_breakpoints: false,
+            fold_null: vec![true, false, false],
+            fold_complexity: vec![0.0, 2.0, 2.0],
+            fold_fit_ms: vec![1.0; 3],
+            failed_folds: 0,
+            fallback_folds: 0,
+            fold_meta: Vec::new(),
+            unavailable_reason: None,
+        };
+        let partial_rep = evaluate_binary_arm(&partial_out, &bundle, &plan);
+        assert_eq!(partial_rep.status, "ok");
+        assert_eq!(partial_rep.no_call_total, n_fold0);
+        assert_eq!(
+            partial_rep.no_call_r + partial_rep.no_call_s,
+            partial_rep.no_call_total
+        );
+
+        // 2. MIC-assisted blend whose S/R half is null on all folds must be marked
+        //    `fallback` and excluded from BOTH MIC-assisted headline comparisons.
+        let null_sr_unified = BinaryArmOutput {
+            arm_name: "v16_unified_binary".to_string(),
+            family: "v16".to_string(),
+            feature_block: "staged_resid+tobit".to_string(),
+            supervision: "mic_assisted".to_string(),
+            oof_scores: partial_scores.clone(),
+            ranked: true,
+            eval_at_shift_breakpoints: false,
+            fold_null: vec![false; 3],
+            fold_complexity: vec![1.0; 3],
+            fold_fit_ms: vec![1.0; 3],
+            failed_folds: 0,
+            fallback_folds: 3,
+            fold_meta: (0..3)
+                .map(|fid| serde_json::json!({ "fold_id": fid, "sr_half_null": true, "status": "fallback" }))
+                .collect(),
+            unavailable_reason: None,
+        };
+        let null_sr_rep = evaluate_binary_arm(&null_sr_unified, &bundle, &plan);
+        assert_eq!(null_sr_rep.status, "fallback");
+
+        // Even if a caller forged `fallback_folds = 0` while recording `sr_half_null: true`,
+        // headline selection still excludes it.
+        let mut forged_rep = null_sr_rep.clone();
+        forged_rep.status = "ok".to_string();
+        forged_rep.fallback_folds = 0;
+
+        let rev14_bin = BinaryArmOutput {
+            arm_name: "rev14_rf".to_string(),
+            family: "rev14".to_string(),
+            feature_block: "full".to_string(),
+            supervision: "binary_only".to_string(),
+            oof_scores: partial_scores,
+            ranked: true,
+            eval_at_shift_breakpoints: false,
+            fold_null: vec![false; 3],
+            fold_complexity: vec![3.0; 3],
+            fold_fit_ms: vec![1.0; 3],
+            failed_folds: 0,
+            fallback_folds: 0,
+            fold_meta: Vec::new(),
+            unavailable_reason: None,
+        };
+        let rev14_rep = evaluate_binary_arm(&rev14_bin, &bundle, &plan);
+
+        let aft_mic = MicArmOutput {
+            arm_name: "rev14_mic_aft".to_string(),
+            family: "rev14".to_string(),
+            feature_block: "full".to_string(),
+            oof_pred_log2: (0..n)
+                .map(|i| {
+                    Some(if bundle.samples[i].y_binary == Some(true) {
+                        3.0
+                    } else {
+                        -2.0
+                    })
+                })
+                .collect(),
+            oof_sigma: vec![Some(0.5); n],
+            cutoff_offset: 0.0,
+            use_normal_cdf: false,
+            fold_complexity: vec![2.0; 3],
+            fold_fit_ms: vec![1.0; 3],
+            failed_folds: 0,
+            fallback_folds: 0,
+            fold_meta: Vec::new(),
+            unavailable_reason: None,
+        };
+        let aft_rep = evaluate_mic_arm(&aft_mic, &bundle, &plan);
+
+        let paired = evaluate_paired_comparisons(
+            &bundle,
+            &plan,
+            &[
+                rev14_bin.clone(),
+                partial_out.clone(),
+                null_sr_unified.clone(),
+            ],
+            &[rev14_rep.clone(), partial_rep.clone(), forged_rep],
+            &[aft_mic],
+            &[aft_rep],
+            42,
+        );
+        assert!(
+            paired.best_mic_assisted_binary_vs_rev14_aft.is_none(),
+            "null-S/R-half MIC-assisted arm must be excluded from AFT headline"
+        );
+        assert!(
+            paired
+                .best_mic_assisted_binary_vs_rev14_mic_plus_binary
+                .is_none(),
+            "null-S/R-half MIC-assisted arm must be excluded from S/R+MIC headline"
+        );
+
+        let bench_rep = BenchmarkReport {
+            schema: SCHEMA.to_string(),
+            evaluation_revision: grm::analysis::EVALUATION_REVISION,
+            cohort: build_cohort_stats(&bundle, &plan, &[]),
+            config: RunConfigSummary {
+                arms_requested: vec!["all".to_string()],
+                seed: 42,
+                screened_features: 4000,
+                min_support_override: None,
+                tuning_groups: "auto".to_string(),
+                concept_only_mode: "auto".to_string(),
+                eval_config: fast_eval_cfg(42),
+            },
+            binary_results: vec![rev14_rep, partial_rep, null_sr_rep],
+            mic_results: Vec::new(),
+            breakpoint_shift_results: Vec::new(),
+            paired_comparisons: paired,
+            total_elapsed_ms: 5.0,
+        };
+        let md = report::render_summary_markdown(&bench_rep);
+        assert!(
+            md.contains("| Status | No-Calls |"),
+            "missing No-Calls column beside Status in markdown:\n{md}"
+        );
+        assert!(
+            md.contains(&format!("| ok | {n_fold0}/{n} |")),
+            "missing partial no-call count {n_fold0}/{n} beside ok status:\n{md}"
+        );
+        assert!(
+            md.contains("| `v16_unified_binary` | mic_assisted | staged_resid+tobit | fallback |"),
+            "missing fallback status for null-S/R-half unified binary:\n{md}"
+        );
+    }
 }

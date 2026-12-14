@@ -1634,7 +1634,7 @@ fn run_bundle(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> Res
     // Collect per-fold GBT top displays to evaluate label-free BundleDictionary identifiability.
     let mut displays: Vec<Vec<u32>> = Vec::with_capacity(plan.binary_folds.len());
     let mut oof_scores = vec![None; n];
-    let fold_null = vec![false; plan.binary_folds.len()];
+    let mut fold_null = vec![false; plan.binary_folds.len()];
     let mut fold_complexity = vec![0.0; plan.binary_folds.len()];
     let mut fold_fit_ms = vec![0.0; plan.binary_folds.len()];
     let mut fold_meta = Vec::with_capacity(plan.binary_folds.len());
@@ -1695,9 +1695,16 @@ fn run_bundle(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> Res
             Some(&residual_names),
             &sr_cfg,
         );
-        let (sr_probs, sr_err) = match &sr_res {
-            Ok(m) => (Some(m.predict_proba(&x_concepts, &x_residual)), None),
-            Err(e) => (None, Some(format!("{e:#}"))),
+        let (sr_probs, sr_is_null, sr_err) = match &sr_res {
+            Ok(m) => {
+                let is_null = m.stage1.complexity() == 0 && m.stage2.trees.is_empty();
+                (
+                    Some(m.predict_proba(&x_concepts, &x_residual)),
+                    is_null,
+                    None,
+                )
+            }
+            Err(e) => (None, true, Some(format!("{e:#}"))),
         };
 
         let (tobit_probs, tobit_thr) = if has_mic_and_bp && !concept_feats.is_empty() {
@@ -1739,10 +1746,12 @@ fn run_bundle(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> Res
             }));
             continue;
         }
-        let fell_back_to_tobit_only = sr_probs.is_none();
+        let fell_back_to_tobit_only = sr_probs.is_none() || sr_is_null;
         if fell_back_to_tobit_only {
             fallback_folds += 1;
         }
+        let mut lo_p = f64::INFINITY;
+        let mut hi_p = f64::NEG_INFINITY;
         for i in fold.test.iter_ones() {
             let p = match (&sr_probs, &tobit_probs) {
                 (Some(a), Some(b)) => 0.5 * (a[i] + b[i]),
@@ -1750,15 +1759,22 @@ fn run_bundle(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> Res
                 (None, Some(b)) => b[i],
                 (None, None) => unreachable!("checked above"),
             };
+            if p.is_finite() {
+                lo_p = lo_p.min(p);
+                hi_p = hi_p.max(p);
+            }
             oof_scores[i] = Some(p);
         }
+        let fold_is_constant = !lo_p.is_finite() || !hi_p.is_finite() || (hi_p - lo_p) <= 1e-12;
+        fold_null[fold.fold_idx] = fold_is_constant || (sr_is_null && tobit_probs.is_none());
         fold_complexity[fold.fold_idx] = displays.last().map_or(0.0, |d| d.len() as f64);
         fold_meta.push(json!({
             "fold_id": fold.fold_id,
             "status": if fell_back_to_tobit_only { "fallback" } else { "ok" },
             "breakpoint_inclusive": bundle.breakpoint_inclusive,
             "tobit_threshold_log2": tobit_thr,
-            "used_staged_resid": sr_probs.is_some(),
+            "used_staged_resid": sr_probs.is_some() && !sr_is_null,
+            "sr_half_null": sr_is_null,
             "used_tobit": tobit_probs.is_some(),
             "fell_back_to_tobit_only": fell_back_to_tobit_only,
             "staged_resid_error": sr_err,

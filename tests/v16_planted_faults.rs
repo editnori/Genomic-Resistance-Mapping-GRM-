@@ -2634,98 +2634,183 @@ fn e1_tobit_singleton_quality_stratum_and_aliasing() {
     assert!(model_aliased.sigma_site.is_finite() && model_aliased.sigma_lineage.is_finite());
 }
 
-/// E2: Collinear lineage-defining fixed covariate (`katG@R463L`, 99% in non-L4 vs 1% in L4,
-/// true effect = 0.0) under a strong nonzero non-L4 vs L4 lineage effect AND discordant
-/// confounding shifts must emit `collinear_fixed_warning`, keep `beta[r463l]` bounded, and
-/// avoid collapsing `predict_population_mu`.
+/// E2: Under the exact default `CrossedReConfig` used by `micplan` and `v16_arms`
+/// (`collinear_ridge = false`, `fixed_ridge = 1.0`), crossed-RE Tobit must handle
+/// all three collinearity regimes simultaneously:
+/// 1. Harmless 99%/1% lineage marker (`katG@R463L`, true beta = 0) under strong
+///    lineage shift (`v_lin = [0.6, 0.8, 0.7, -1.2]`): must not drift population predictions.
+/// 2. Harmless 99%/1% lineage marker with confounded discordant perturbation (`±2.0`)
+///    under moderate lineage spread (`v_lin = [0.3, 0.1, -0.2, -0.2]`): opposite-sign RE
+///    cancellation guard must catch and regularize `beta[r463l]` automatically.
+/// 3. Real `+4.0` single-lineage causal resistance gene (97% of Lineage 0, 0% elsewhere):
+///    must preserve `beta[gene]` and lift held-out unseen-lineage carriers cleanly.
 #[test]
 fn e2_tobit_collinear_fixed_vs_lineage_no_drift() {
-    let mut rng = ChaCha8Rng::seed_from_u64(0xE202);
     let per_lin = 300usize;
     let n_lins = 4usize; // 0, 1, 2 = non-L4; 3 = L4
     let n = per_lin * n_lins;
     let lineages: Vec<usize> = (0..n).map(|i| i / per_lin).collect();
     let sites: Vec<usize> = (0..n).map(|i| i % 8).collect();
     let quals = vec![0usize; n];
-
     let u_site = [-0.35, -0.25, -0.15, -0.05, 0.05, 0.15, 0.25, 0.35];
-    let v_lin = [0.6, 0.8, 0.7, -1.2];
-    let v_lin_mean = v_lin.iter().sum::<f64>() / n_lins as f64;
 
-    let mut x_fixed = Vec::with_capacity(n);
-    let mut pop_true = Vec::with_capacity(n);
-    let mut lo = Vec::with_capacity(n);
-    let mut hi = Vec::with_capacity(n);
-
-    for i in 0..n {
-        let lin = lineages[i];
-        let pos_in_lin = i % per_lin;
-        let katg_s315t = f64::from(u8::from(rng.random_bool(0.25)));
-        // 99% present in non-L4 (297/300 per lineage) vs 1% present in L4 (3/300).
-        let discordant = pos_in_lin < 3;
-        let katg_r463l = if (lin < 3) != discordant { 1.0 } else { 0.0 };
-        x_fixed.push(vec![1.0, katg_s315t, katg_r463l]);
-        let true_pop = -2.0 + v_lin_mean + 3.0 * katg_s315t;
-        pop_true.push(true_pop);
-
-        let mut y_star =
-            -2.0 + 3.0 * katg_s315t + u_site[sites[i]] + v_lin[lin] + 0.35 * std_normal(&mut rng);
-        if discordant {
-            y_star += if katg_r463l > 0.5 { 2.0 } else { -2.0 };
-        }
-        let (censor, step) = if y_star <= -3.5 {
-            (Censor::AtMost, -4.0)
-        } else if y_star > 4.5 {
-            (Censor::Above, 4.0)
-        } else {
-            (Censor::Exact, y_star.round().clamp(-3.0, 4.0))
-        };
-        let (a, b) = tobit_mic::mic_to_interval(step, censor, false);
-        lo.push(a);
-        hi.push(b);
-    }
-
-    let mask = Bits::ones(n);
+    // Exact default used by `micplan` and `v16_arms` (`collinear_ridge: false`).
     let cfg = CrossedReConfig {
         fixed_ridge: 1.0,
-        collinear_ridge: true,
         max_iters: 200,
         tol: 1e-4,
         ..CrossedReConfig::default()
     };
-    let model = tobit_mic::fit_tobit_re_crossed_with_config(
-        &x_fixed, &lo, &hi, &sites, &lineages, &quals, &mask, &cfg,
-    );
-    assert!(
-        model.converged,
-        "collinear fixed vs lineage RE Tobit must converge"
-    );
-    assert!(
-        model.collinear_fixed_warning.is_some(),
-        "expected collinear_fixed_warning for 99%/1% lineage-collinear katG@R463L"
-    );
+    assert!(!cfg.collinear_ridge);
+    let mask = Bits::ones(n);
 
-    let pop_pred = model.predict_population_mu(&x_fixed);
-    let max_err = pop_pred
-        .iter()
-        .zip(&pop_true)
-        .map(|(p, t)| (p - t).abs())
-        .fold(0.0_f64, f64::max);
-    let mean_err = pop_pred
-        .iter()
-        .zip(&pop_true)
-        .map(|(p, t)| (p - t).abs())
-        .sum::<f64>()
-        / n as f64;
+    // Case 1: Pure harmless lineage marker under strong non-L4 vs L4 lineage shift.
+    // Case 2: Confounded discordant perturbation (+/-2.0) triggering opposite-sign RE cancellation.
+    for (label, seed, v_lin, discordant_bump) in [
+        (
+            "pure_harmless_strong_lineage",
+            0xE202_u64,
+            [0.6, 0.8, 0.7, -1.2],
+            0.0_f64,
+        ),
+        (
+            "confounded_discordant_cancellation",
+            0xE203_u64,
+            [0.3, 0.1, -0.2, -0.2],
+            2.0_f64,
+        ),
+    ] {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let v_lin_mean = v_lin.iter().sum::<f64>() / n_lins as f64;
+        let mut x_fixed = Vec::with_capacity(n);
+        let mut pop_true = Vec::with_capacity(n);
+        let mut lo = Vec::with_capacity(n);
+        let mut hi = Vec::with_capacity(n);
+
+        for i in 0..n {
+            let lin = lineages[i];
+            let pos_in_lin = i % per_lin;
+            let katg_s315t = f64::from(u8::from(rng.random_bool(0.25)));
+            let discordant = pos_in_lin < 3;
+            let katg_r463l = if (lin < 3) != discordant { 1.0 } else { 0.0 };
+            x_fixed.push(vec![1.0, katg_s315t, katg_r463l]);
+            pop_true.push(-2.0 + v_lin_mean + 3.0 * katg_s315t);
+
+            let mut y_star = -2.0
+                + 3.0 * katg_s315t
+                + u_site[sites[i]]
+                + v_lin[lin]
+                + 0.35 * std_normal(&mut rng);
+            if discordant && discordant_bump > 0.0 {
+                y_star += if katg_r463l > 0.5 {
+                    discordant_bump
+                } else {
+                    -discordant_bump
+                };
+            }
+            let (censor, step) = if y_star <= -3.5 {
+                (Censor::AtMost, -4.0)
+            } else if y_star > 4.5 {
+                (Censor::Above, 4.0)
+            } else {
+                (Censor::Exact, y_star.round().clamp(-3.0, 4.0))
+            };
+            let (a, b) = tobit_mic::mic_to_interval(step, censor, false);
+            lo.push(a);
+            hi.push(b);
+        }
+
+        let model = tobit_mic::fit_tobit_re_crossed_with_config(
+            &x_fixed, &lo, &hi, &sites, &lineages, &quals, &mask, &cfg,
+        );
+        assert!(model.converged, "{label}: crossed-RE Tobit must converge");
+        assert!(
+            model.collinear_fixed_warning.is_some(),
+            "{label}: expected collinear_fixed_warning for 99%/1% lineage-collinear katG@R463L"
+        );
+
+        let pop_pred = model.predict_population_mu(&x_fixed);
+        let max_err = pop_pred
+            .iter()
+            .zip(&pop_true)
+            .map(|(p, t)| (p - t).abs())
+            .fold(0.0_f64, f64::max);
+        let mean_err = pop_pred
+            .iter()
+            .zip(&pop_true)
+            .map(|(p, t)| (p - t).abs())
+            .sum::<f64>()
+            / n as f64;
+        assert!(
+            max_err < 0.5 && mean_err < 0.35,
+            "{label}: katG@R463L drifted predict_population_mu under default cfg: max_err={max_err:.3}, mean_err={mean_err:.3}, beta={:?}, v_lin={:?}",
+            model.beta,
+            model.v_lin
+        );
+        assert!(
+            (model.beta[1] - 3.0).abs() < 0.4 && model.beta[2].abs() < 0.50,
+            "{label}: expected beta[s315t]~3.0 and |beta[r463l]|<0.50 under default cfg, got beta={:?}",
+            model.beta
+        );
+    }
+
+    // Case 3 under the EXACT same default `cfg`: a real +4.0 resistance
+    // gene concentrated in 97% of Lineage 0 (0% elsewhere) must keep its effect
+    // and lift unseen-lineage carriers cleanly above baseline.
+    let mut rng2 = ChaCha8Rng::seed_from_u64(0xE202_0002);
+    let n2 = 500usize;
+    let per_lin2 = 100usize;
+    let u2 = [-0.30, -0.15, 0.0, 0.15, 0.30];
+    let v2 = [0.20, -0.30, 0.10, 0.25, -0.25];
+    let mut x2 = Vec::with_capacity(n2);
+    let mut lo2 = Vec::with_capacity(n2);
+    let mut hi2 = Vec::with_capacity(n2);
+    let mut sites2 = Vec::with_capacity(n2);
+    let mut lins2 = Vec::with_capacity(n2);
+    for i in 0..n2 {
+        let lin = i / per_lin2;
+        let site = i % 5;
+        let gene = if lin == 0 && (i % per_lin2) < 97 {
+            1.0
+        } else {
+            0.0
+        };
+        let y = -1.0 + 4.0 * gene + u2[site] + v2[lin] + 0.5 * std_normal(&mut rng2);
+        let (censor, step) = if y <= -3.5 {
+            (Censor::AtMost, -3.0)
+        } else if y > 4.5 {
+            (Censor::Above, 4.0)
+        } else {
+            (Censor::Exact, y.round().clamp(-2.0, 4.0))
+        };
+        let (a, b) = tobit_mic::mic_to_interval(step, censor, false);
+        lo2.push(a);
+        hi2.push(b);
+        x2.push(vec![1.0, gene]);
+        sites2.push(site);
+        lins2.push(lin);
+    }
+    let quals2 = vec![0usize; n2];
+    let mask2 = Bits::ones(n2);
+    let model2 = tobit_mic::fit_tobit_re_crossed_with_config(
+        &x2, &lo2, &hi2, &sites2, &lins2, &quals2, &mask2, &cfg,
+    );
+    assert!(model2.converged, "single-lineage causal fit must converge");
     assert!(
-        max_err < 0.5 && mean_err < 0.35,
-        "collinear katG@R463L drifted predict_population_mu: max_err={max_err:.3}, mean_err={mean_err:.3}, beta={:?}",
-        model.beta
+        model2.collinear_fixed_warning.is_some(),
+        "expected collinear_fixed_warning for 97% single-lineage gene"
     );
     assert!(
-        (model.beta[1] - 3.0).abs() < 0.4 && model.beta[2].abs() < 0.75,
-        "expected beta[s315t]~3.0 and |beta[r463l]|<0.75, got beta={:?}",
-        model.beta
+        model2.beta[1] > 2.5 && (model2.beta[1] - 4.0).abs() < 1.5,
+        "default cfg must preserve real single-lineage causal gene; got beta={:?}",
+        model2.beta
+    );
+    let unseen =
+        model2.predict_conditional_mu(&[vec![1.0, 1.0], vec![1.0, 0.0]], &[99, 99], &[99, 99]);
+    assert!(
+        unseen[0] - unseen[1] > 2.5,
+        "held-out unseen-lineage carrier lift {} too small",
+        unseen[0] - unseen[1]
     );
 }
 
