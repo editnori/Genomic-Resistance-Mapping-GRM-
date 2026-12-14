@@ -60,6 +60,12 @@ pub const EXP_FORMAT: &str = "grm-burden-exp-v1";
 /// Maximum carried silencing families per isolate supported by exact subset enumeration.
 pub const MAX_SILENCING_FAMILIES: usize = 16;
 
+/// Hard upper bound on distinct silencing families per isolate or composite fit.
+/// Isolates carrying more than `MAX_SILENCING_FAMILIES` families are evaluated via
+/// exact subset enumeration of the highest-impact families plus a deterministic
+/// mean-field tail.
+pub const MAX_TOTAL_SILENCING_FAMILIES: usize = 4096;
+
 /// Default cap on automatically assigned silencing families in composite fits.
 pub const DEFAULT_MAX_SILENCING_FAMILIES: usize = 8;
 
@@ -216,27 +222,60 @@ fn dot(a: &[f64], b: &[f64]) -> f64 {
 struct Cholesky {
     n: usize,
     l: Vec<f64>,
+    jittered: bool,
 }
 
 impl Cholesky {
-    fn factor(a: &[f64], n: usize) -> Cholesky {
+    /// Strict Cholesky factorization of `a + jitter * I`. Returns `None` if
+    /// any pivot is non-finite or non-positive.
+    fn factor_strict(a: &[f64], n: usize, jitter: f64) -> Option<Cholesky> {
+        if n.checked_mul(n) != Some(a.len()) || !jitter.is_finite() || jitter < 0.0 {
+            return None;
+        }
         let mut l = vec![0.0; n * n];
         for j in 0..n {
-            let mut d = a[j * n + j];
+            let mut d = a[j * n + j] + jitter;
             for k in 0..j {
                 d -= l[j * n + k] * l[j * n + k];
             }
-            let d = d.max(1e-12).sqrt();
+            if !d.is_finite() || d <= 0.0 {
+                return None;
+            }
+            let d = d.sqrt();
             l[j * n + j] = d;
             for i in j + 1..n {
                 let mut s = a[i * n + j];
                 for k in 0..j {
                     s -= l[i * n + k] * l[j * n + k];
                 }
-                l[i * n + j] = s / d;
+                let entry = s / d;
+                if !entry.is_finite() {
+                    return None;
+                }
+                l[i * n + j] = entry;
             }
         }
-        Cholesky { n, l }
+        Some(Cholesky {
+            n,
+            l,
+            jittered: jitter > 0.0,
+        })
+    }
+
+    /// Factors a symmetric positive definite matrix, retrying with escalating
+    /// diagonal jitter (`1e-10`, `1e-8`, `1e-6`, `1e-4`) and flagging
+    /// `jittered = true` if raw factorization fails. Returns `None` if the
+    /// matrix remains non-PSD.
+    fn factor(a: &[f64], n: usize) -> Option<Cholesky> {
+        if let Some(chol) = Self::factor_strict(a, n, 0.0) {
+            return Some(chol);
+        }
+        for jitter in [1e-10, 1e-8, 1e-6, 1e-4] {
+            if let Some(chol) = Self::factor_strict(a, n, jitter) {
+                return Some(chol);
+            }
+        }
+        None
     }
 
     fn solve(&self, b: &mut [f64]) {
@@ -431,18 +470,411 @@ struct SparseCol {
 struct ScoreStat {
     z: f64,
     p: f64,
+    spa_fallback: bool,
+}
+
+/// Penalized Newton/IRLS maximization with backtracking line search.
+///
+/// Sets `converged = true` only when a stationary condition holds
+/// (`grad_norm < 1e-10`, an accepted full Newton step with `largest < 1e-8`,
+/// or a valid accepted step with `0 <= gain < 1e-10` and `grad_norm < 1e-5`).
+/// A stalled or failed line search or non-PSD Hessian never sets `converged = true`.
+fn run_newton_irls<F, H>(p: usize, max_iters: usize, loglik: F, hessian: H) -> (Vec<f64>, bool)
+where
+    F: Fn(&[f64]) -> f64,
+    H: Fn(&[f64], &mut [f64]) -> Vec<f64>,
+{
+    let mut beta = vec![0.0; p];
+    let mut ll = loglik(&beta);
+    if !ll.is_finite() {
+        return (beta, false);
+    }
+    let mut converged = false;
+    let mut check_small_gain = false;
+    for _ in 0..max_iters {
+        let mut grad = vec![0.0; p];
+        let hess = hessian(&beta, &mut grad);
+        let grad_norm = grad.iter().fold(0.0f64, |m, g| m.max(g.abs()));
+        if !grad_norm.is_finite() {
+            break;
+        }
+        if check_small_gain && grad_norm < 1e-5 {
+            converged = true;
+            break;
+        }
+        check_small_gain = false;
+
+        if grad_norm < 1e-10 {
+            converged = true;
+            break;
+        }
+        let Some(chol) = Cholesky::factor(&hess, p) else {
+            break;
+        };
+        let mut step = grad.clone();
+        chol.solve(&mut step);
+        let raw_step_norm = step.iter().fold(0.0f64, |m, s| m.max(s.abs()));
+        if !raw_step_norm.is_finite() {
+            break;
+        }
+        if raw_step_norm < 1e-8 && grad_norm < 1e-5 {
+            converged = true;
+            break;
+        }
+        let dir = dot(&grad, &step);
+        if !dir.is_finite() || dir <= 0.0 {
+            break;
+        }
+
+        let mut scale = 1.0;
+        let mut moved = None;
+        for _ in 0..30 {
+            let cand: Vec<f64> = beta.iter().zip(&step).map(|(b, s)| b + scale * s).collect();
+            let ll_cand = loglik(&cand);
+            if ll_cand.is_finite() && ll_cand > ll {
+                moved = Some((cand, ll_cand, scale));
+                break;
+            }
+            if scale == 1.0
+                && ll_cand.is_finite()
+                && ll_cand >= ll
+                && !chol.jittered
+                && (raw_step_norm < 1e-8 || (grad_norm < 1e-5 && raw_step_norm < 1e-6))
+            {
+                moved = Some((cand, ll_cand, scale));
+                break;
+            }
+            scale *= 0.5;
+        }
+        let Some((cand, ll_cand, accepted_scale)) = moved else {
+            break;
+        };
+        let largest = accepted_scale * raw_step_norm;
+        let gain = ll_cand - ll;
+        beta = cand;
+        ll = ll_cand;
+        if accepted_scale == 1.0 && largest < 1e-8 {
+            converged = true;
+            break;
+        }
+        if (0.0..1e-10).contains(&gain) {
+            check_small_gain = true;
+        }
+    }
+    if !converged && check_small_gain {
+        let mut grad = vec![0.0; p];
+        let _ = hessian(&beta, &mut grad);
+        let grad_norm = grad.iter().fold(0.0f64, |m, g| m.max(g.abs()));
+        if grad_norm.is_finite() && grad_norm < 1e-5 {
+            converged = true;
+        }
+    }
+    (beta, converged)
+}
+
+/// Whether a cluster of `nc` active samples and `mc` cases under a pure
+/// cluster-intercept null has a small exact conditional hypergeometric
+/// support (`nc <= 4`, or a single case/control `mc == 1 || mc + 1 == nc`).
+fn is_exact_small_cluster(nc: usize, mc: usize) -> bool {
+    nc >= 2 && mc > 0 && mc < nc && (nc <= 4 || mc == 1 || mc + 1 == nc)
+}
+
+/// Exact conditional score outcomes of one cluster under fixed case count `m_c`.
+struct ExactCluster {
+    /// Distinct score outcomes sorted ascending, paired with multiplicity.
+    outcomes: Vec<(f64, usize)>,
+    /// Total equiprobable subsets (`sum` of multiplicities).
+    total: usize,
+}
+
+fn build_exact_cluster(
+    members: &[usize],
+    adjusted: &[f64],
+    mean_g: f64,
+    mc: usize,
+) -> Option<ExactCluster> {
+    let nc = members.len();
+    let mut raw: Vec<f64> = if mc == 1 {
+        members.iter().map(|&i| adjusted[i] - mean_g).collect()
+    } else if mc + 1 == nc {
+        members.iter().map(|&i| mean_g - adjusted[i]).collect()
+    } else {
+        debug_assert!(nc == 4 && mc == 2);
+        let mut pairs = Vec::with_capacity(6);
+        for a in 0..4 {
+            let ga = adjusted[members[a]] - mean_g;
+            for b in a + 1..4 {
+                let gb = adjusted[members[b]] - mean_g;
+                pairs.push(ga + gb);
+            }
+        }
+        pairs
+    };
+    raw.sort_by(f64::total_cmp);
+    let total = raw.len();
+    if total < 2 {
+        return None;
+    }
+    let scale = raw[0].abs().max(raw[total - 1].abs());
+    let tol = 1e-12 * (1.0 + scale);
+    if raw[total - 1] - raw[0] <= tol {
+        return None;
+    }
+    let mut outcomes: Vec<(f64, usize)> = Vec::new();
+    let mut run_start = raw[0];
+    let mut run_sum = raw[0];
+    let mut run_cnt = 1usize;
+    for &x in &raw[1..] {
+        if (x - run_start).abs() <= tol {
+            run_sum += x;
+            run_cnt += 1;
+        } else {
+            outcomes.push((run_sum / run_cnt as f64, run_cnt));
+            run_start = x;
+            run_sum = x;
+            run_cnt = 1;
+        }
+    }
+    outcomes.push((run_sum / run_cnt as f64, run_cnt));
+    if outcomes.len() < 2 {
+        return None;
+    }
+    Some(ExactCluster { outcomes, total })
+}
+
+fn approx_gcd(mut a: f64, mut b: f64, scale: f64) -> Option<f64> {
+    let tol = 1e-8 * scale.max(1.0);
+    for _ in 0..32 {
+        if a < b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        if b <= tol {
+            return Some(a);
+        }
+        let rem = a % b;
+        let rem = if b - rem <= tol { 0.0 } else { rem };
+        a = b;
+        b = rem;
+    }
+    None
+}
+
+fn detect_lattice_step(clusters: &[ExactCluster]) -> Option<f64> {
+    let mut step: Option<f64> = None;
+    let mut max_gap = 0.0f64;
+    for c in clusters {
+        let base = c.outcomes[0].0;
+        for &(val, _) in &c.outcomes[1..] {
+            let gap = val - base;
+            if !gap.is_finite() || gap <= 0.0 {
+                return None;
+            }
+            max_gap = max_gap.max(gap);
+            step = Some(match step {
+                None => gap,
+                Some(cur) => approx_gcd(cur, gap, max_gap)?,
+            });
+        }
+    }
+    let h = step?;
+    if !h.is_finite() || h <= 0.0 || max_gap / h > 64.0 {
+        return None;
+    }
+    for c in clusters {
+        let base = c.outcomes[0].0;
+        for &(val, _) in &c.outcomes[1..] {
+            let ratio = (val - base) / h;
+            if (ratio - ratio.round()).abs() > 1e-7 * ratio.abs().max(1.0) {
+                return None;
+            }
+        }
+    }
+    Some(h)
+}
+
+/// Lugannani-Rice tail `P(sign * S >= q)` for `q > 0`, summing exact
+/// conditional hypergeometric CGFs for small/skewed clusters and
+/// independent-Bernoulli CGFs for remaining large clusters.
+fn saddlepoint_exact_tail(
+    exact_clusters: &[ExactCluster],
+    bernoulli_terms: &[(f64, f64, f64)],
+    q: f64,
+    sign: f64,
+    lattice_h: Option<f64>,
+) -> Option<f64> {
+    if !q.is_finite() || q <= 0.0 {
+        return None;
+    }
+    let mut sup_tail = 0.0;
+    let mut boundary_log_p = 0.0;
+    let mut largest = 0.0f64;
+    for c in exact_clusters {
+        let (lo_val, lo_cnt) = c.outcomes[0];
+        let (hi_val, hi_cnt) = c.outcomes[c.outcomes.len() - 1];
+        largest = largest.max(lo_val.abs()).max(hi_val.abs());
+        let (max_signed, max_cnt) = if sign > 0.0 {
+            (hi_val, hi_cnt)
+        } else {
+            (-lo_val, lo_cnt)
+        };
+        sup_tail += max_signed;
+        boundary_log_p += (max_cnt as f64 / c.total as f64).ln();
+    }
+    for &(g_scaled, _, mu_i) in bernoulli_terms {
+        largest = largest.max(g_scaled.abs());
+        let g = sign * g_scaled;
+        if g > 0.0 {
+            sup_tail += g * (1.0 - mu_i);
+            boundary_log_p += mu_i.max(PROB_EPS).ln();
+        } else if g < 0.0 {
+            sup_tail += -g * mu_i;
+            boundary_log_p += (1.0 - mu_i).max(PROB_EPS).ln();
+        }
+    }
+    if !largest.is_finite() || largest <= 0.0 || !sup_tail.is_finite() {
+        return None;
+    }
+    let sup_tol = 1e-12 * (1.0 + sup_tail.abs());
+    let q = match lattice_h {
+        Some(h) if q <= sup_tail + sup_tol => {
+            let steps_down = ((sup_tail - q) / h + 1e-7).floor().max(0.0);
+            let snapped = sup_tail - steps_down * h;
+            if snapped > 0.0 { snapped } else { q }
+        }
+        _ => q,
+    };
+    if q > sup_tail + sup_tol {
+        return Some(0.0);
+    }
+    if q >= sup_tail - sup_tol {
+        return Some(boundary_log_p.exp().clamp(0.0, 1.0));
+    }
+    let mut weights: Vec<f64> = Vec::new();
+    let mut cgf = |t: f64| -> (f64, f64, f64) {
+        let (mut k0, mut k1, mut k2) = (0.0, 0.0, 0.0);
+        for c in exact_clusters {
+            let mut m = f64::NEG_INFINITY;
+            for &(s, _) in &c.outcomes {
+                m = m.max(t * sign * s);
+            }
+            weights.clear();
+            let mut z_sum = 0.0;
+            let mut s_sum = 0.0;
+            for &(s, cnt) in &c.outcomes {
+                let xs = sign * s;
+                let w = cnt as f64 * (t * xs - m).exp();
+                weights.push(w);
+                z_sum += w;
+                s_sum += w * xs;
+            }
+            let c0 = m + (z_sum / c.total as f64).ln();
+            let c1 = s_sum / z_sum;
+            let mut s2_sum = 0.0;
+            for (&(s, _), &w) in c.outcomes.iter().zip(&weights) {
+                let d = sign * s - c1;
+                s2_sum += w * d * d;
+            }
+            let c2 = s2_sum / z_sum;
+            k0 += c0;
+            k1 += c1;
+            k2 += c2;
+        }
+        for &(g_scaled, eta_i, mu_i) in bernoulli_terms {
+            let g = sign * g_scaled;
+            let shifted = eta_i + g * t;
+            let pi = sigmoid(shifted);
+            k0 += softplus(shifted) - softplus(eta_i) - mu_i * g * t;
+            k1 += g * (pi - mu_i);
+            k2 += g * g * pi * (1.0 - pi);
+        }
+        (k0, k1, k2)
+    };
+    let mut lo = 0.0;
+    let mut hi = 1.0 / largest;
+    let mut bracketed = false;
+    for _ in 0..80 {
+        if !hi.is_finite() {
+            break;
+        }
+        if cgf(hi).1 >= q {
+            bracketed = true;
+            break;
+        }
+        lo = hi;
+        hi *= 2.0;
+    }
+    if !bracketed {
+        return None;
+    }
+    let mut t = 0.5 * (lo + hi);
+    for _ in 0..100 {
+        let (_, k1, k2) = cgf(t);
+        let f = k1 - q;
+        if f.abs() < 1e-10 * (1.0 + q) {
+            break;
+        }
+        if f > 0.0 {
+            hi = t;
+        } else {
+            lo = t;
+        }
+        let newton = t - f / k2;
+        t = if k2 > 0.0 && newton > lo && newton < hi {
+            newton
+        } else {
+            0.5 * (lo + hi)
+        };
+        if hi - lo < 1e-12 * (1.0 + hi) {
+            break;
+        }
+    }
+    let (k0, _, k2) = cgf(t);
+    let w2 = 2.0 * (t * q - k0);
+    if w2.is_nan() || w2 <= 1e-12 {
+        return None;
+    }
+    if w2 > 1450.0 {
+        return Some(0.0);
+    }
+    if k2.is_nan() || k2 <= 0.0 {
+        return None;
+    }
+    let w = w2.sqrt();
+    let v = match lattice_h {
+        Some(h) if h > 0.0 => (-(-h * t).exp_m1() / h) * k2.sqrt(),
+        _ => t * k2.sqrt(),
+    };
+    if !v.is_finite() || v <= 0.0 {
+        return None;
+    }
+    let p = normal_sf(w + (v / w).ln() / w);
+    (p.is_finite() && (0.0..1.0).contains(&p)).then_some(p)
 }
 
 /// Fitted logistic null model, held at its optimum for score tests.
 struct NullModel {
     design: Design,
     active: Vec<bool>,
+    cluster: Vec<u32>,
+    /// Active sample count `n_c` per cluster `c` in `0..n_clusters`.
+    cluster_sizes: Vec<usize>,
+    /// True when `design` contains only one indicator intercept per cluster
+    /// and no extra factors or dense covariates.
+    pure_cluster_design: bool,
+    /// Active sample indices per cluster (populated only when
+    /// `pure_cluster_design` has at least one exact small/skewed cluster).
+    cluster_members: Vec<Vec<usize>>,
+    /// Active case count `m_c` per cluster (populated only when
+    /// `pure_cluster_design` is true).
+    cluster_cases: Vec<usize>,
     beta: Vec<f64>,
     eta: Vec<f64>,
     mu: Vec<f64>,
-    w: Vec<f64>,
+    /// Finite-population adjusted score weights `w_eff[i] = w[i] * n_c / (n_c - 1)`.
+    w_eff: Vec<f64>,
     resid: Vec<f64>,
-    chol: Cholesky,
+    /// Cholesky factor of `X' W_eff X + NULL_RIDGE * I`, or `None` if non-PSD.
+    chol_eff: Option<Cholesky>,
     converged: bool,
 }
 
@@ -483,88 +915,172 @@ impl NullModel {
             hess
         };
 
-        let mut beta = vec![0.0; p];
-        let mut ll = loglik(&beta);
-        let mut converged = false;
-        for _ in 0..NULL_MAX_ITERS {
-            let mut step = vec![0.0; p];
-            let hess = hessian(&beta, &mut step);
-            Cholesky::factor(&hess, p).solve(&mut step);
-            let mut scale = 1.0;
-            let mut moved = None;
-            for _ in 0..30 {
-                let cand: Vec<f64> = beta.iter().zip(&step).map(|(b, s)| b + scale * s).collect();
-                let ll_cand = loglik(&cand);
-                if ll_cand >= ll {
-                    moved = Some((cand, ll_cand));
-                    break;
-                }
-                scale *= 0.5;
-            }
-            let Some((cand, ll_cand)) = moved else {
-                break;
-            };
-            let largest = step.iter().fold(0.0f64, |m, s| m.max((scale * s).abs()));
-            let gain = ll_cand - ll;
-            beta = cand;
-            ll = ll_cand;
-            if largest < 1e-8 || gain < 1e-10 {
-                converged = true;
-                break;
+        let (beta, mut converged) = run_newton_irls(p, NULL_MAX_ITERS, loglik, hessian);
+
+        let mut cluster_sizes = vec![0usize; frame.n_clusters];
+        let mut cluster_cases = vec![0usize; frame.n_clusters];
+        for i in 0..n {
+            if active[i] {
+                let c = frame.cluster[i] as usize;
+                cluster_sizes[c] += 1;
+                cluster_cases[c] += usize::from(y[i]);
             }
         }
-
-        let mut grad = vec![0.0; p];
-        let hess = hessian(&beta, &mut grad);
-        let chol = Cholesky::factor(&hess, p);
+        let pure_cluster_design = design.p == frame.n_clusters
+            && (0..n).all(|i| {
+                if !active[i] {
+                    return true;
+                }
+                let start = design.start[i];
+                let end = design.start[i + 1];
+                end == start + 1
+                    && design.col[start] == frame.cluster[i]
+                    && design.val[start] == 1.0
+            });
+        let has_exact_small = pure_cluster_design
+            && cluster_sizes
+                .iter()
+                .zip(&cluster_cases)
+                .any(|(&nc, &mc)| is_exact_small_cluster(nc, mc));
+        let cluster_members = if has_exact_small {
+            let mut members: Vec<Vec<usize>> = cluster_sizes
+                .iter()
+                .map(|&nc| Vec::with_capacity(nc))
+                .collect();
+            for i in 0..n {
+                if active[i] {
+                    members[frame.cluster[i] as usize].push(i);
+                }
+            }
+            members
+        } else {
+            Vec::new()
+        };
+        if !pure_cluster_design {
+            cluster_cases.clear();
+        }
         let mut eta = vec![0.0; n];
         let mut mu = vec![0.0; n];
-        let mut w = vec![0.0; n];
+        let mut w_eff = vec![0.0; n];
         let mut resid = vec![0.0; n];
+        let mut hess_eff = vec![0.0; p * p];
         for i in 0..n {
             if active[i] {
                 eta[i] = design.row_dot(i, &beta);
                 mu[i] = sigmoid(eta[i]);
-                w[i] = mu[i] * (1.0 - mu[i]);
+                let w = mu[i] * (1.0 - mu[i]);
+                let nc = cluster_sizes[frame.cluster[i] as usize];
+                let fpc = if nc >= 2 {
+                    nc as f64 / (nc - 1) as f64
+                } else {
+                    1.0
+                };
+                w_eff[i] = w * fpc;
                 resid[i] = f64::from(u8::from(y[i])) - mu[i];
+                for (c, x) in design.row(i) {
+                    for (c2, x2) in design.row(i) {
+                        hess_eff[c * p + c2] += w_eff[i] * x * x2;
+                    }
+                }
             }
+        }
+        for j in 0..p {
+            hess_eff[j * p + j] += NULL_RIDGE;
+        }
+        let chol_eff = Cholesky::factor(&hess_eff, p);
+        if chol_eff.as_ref().is_none_or(|c| c.jittered) {
+            converged = false;
         }
         NullModel {
             design,
             active: active.clone(),
+            cluster: frame.cluster.clone(),
+            cluster_sizes,
+            pure_cluster_design,
+            cluster_members,
+            cluster_cases,
             beta,
             eta,
             mu,
-            w,
+            w_eff,
             resid,
-            chol,
+            chol_eff,
             converged,
+        }
+    }
+
+    fn has_exact_small_clusters(&self) -> bool {
+        self.pure_cluster_design && !self.cluster_members.is_empty()
+    }
+
+    /// Exact ridge-free conditional score `sum_c sum_{i in c} (g_i - gbar_c) * resid[i]`
+    /// for a pure cluster-intercept design. Because `sum_{i in c} (g_i - gbar_c) == 0`,
+    /// this equals `sum_c sum_{i in c} (g_i - gbar_c) * (Y_i - m_c / n_c)` identically,
+    /// eliminating the O(NULL_RIDGE) drift between `s` and the exact conditional support.
+    fn conditional_cluster_score(&self, adjusted: &[f64]) -> f64 {
+        let mut total = 0.0;
+        for members in &self.cluster_members {
+            let nc = members.len();
+            if nc < 2 {
+                continue;
+            }
+            let mean_g = members.iter().map(|&i| adjusted[i]).sum::<f64>() / nc as f64;
+            for &i in members {
+                total += (adjusted[i] - mean_g) * self.resid[i];
+            }
+        }
+        total
+    }
+
+    /// Within-cluster finite-population variance factor `n_c / (n_c - 1)` for
+    /// active sample `i` in a cluster of size `n_c >= 2`, or `1.0` otherwise.
+    fn sample_fpc(&self, i: usize) -> f64 {
+        if !self.active[i] {
+            return 1.0;
+        }
+        let nc = self.cluster_sizes[self.cluster[i] as usize];
+        if nc >= 2 {
+            nc as f64 / (nc - 1) as f64
+        } else {
+            1.0
         }
     }
 
     /// Score test of one feature given the null covariates. The p-value is
     /// the saddlepoint one from `SPA_Z_CUTOFF` up, normal below it.
     fn score(&self, col: &SparseCol) -> ScoreStat {
+        let Some(chol) = self.chol_eff.as_ref() else {
+            return ScoreStat {
+                z: 0.0,
+                p: 1.0,
+                spa_fallback: false,
+            };
+        };
         let p = self.design.p;
         let mut u = vec![0.0; p];
         let (mut s, mut gwg) = (0.0, 0.0);
         for (&i, &g) in col.idx.iter().zip(&col.val) {
             let i = i as usize;
             s += g * self.resid[i];
-            let wg = self.w[i] * g;
+            let wg = self.w_eff[i] * g;
             gwg += wg * g;
             for (c, x) in self.design.row(i) {
                 u[c] += wg * x;
             }
         }
         let mut a = u.clone();
-        self.chol.solve(&mut a);
+        chol.solve(&mut a);
         let var = gwg - dot(&u, &a);
-        if var <= 1e-10 {
-            return ScoreStat { z: 0.0, p: 1.0 };
+        if !var.is_finite() || var <= 1e-10 {
+            return ScoreStat {
+                z: 0.0,
+                p: 1.0,
+                spa_fallback: false,
+            };
         }
         let z = s / var.sqrt();
         let mut p_value = (2.0 * normal_sf(z.abs())).min(1.0);
+        let mut spa_fallback = false;
         if z.abs() >= SPA_Z_CUTOFF {
             let mut adjusted = vec![0.0; self.active.len()];
             for i in 0..adjusted.len() {
@@ -575,16 +1091,90 @@ impl NullModel {
             for (&i, &g) in col.idx.iter().zip(&col.val) {
                 adjusted[i as usize] += g;
             }
-            if let Some(spa) = self.saddlepoint_two_sided(&adjusted, s) {
+            let s_spa = if self.has_exact_small_clusters() {
+                self.conditional_cluster_score(&adjusted)
+            } else {
+                s
+            };
+            if let Some(spa) = self.saddlepoint_two_sided(&adjusted, s_spa) {
                 p_value = spa;
+            } else {
+                spa_fallback = true;
             }
         }
-        ScoreStat { z, p: p_value }
+        ScoreStat {
+            z,
+            p: p_value,
+            spa_fallback,
+        }
+    }
+
+    fn saddlepoint_exact_small_clusters(&self, adjusted: &[f64], s: f64) -> Option<f64> {
+        if adjusted.len() < self.active.len() {
+            return None;
+        }
+        let mut exact: Vec<ExactCluster> = Vec::new();
+        let mut bern: Vec<(f64, f64, f64)> = Vec::new();
+        for (c, members) in self.cluster_members.iter().enumerate() {
+            let nc = members.len();
+            if nc < 2 {
+                continue;
+            }
+            for &i in members {
+                if !adjusted[i].is_finite() || !self.eta[i].is_finite() || !self.mu[i].is_finite() {
+                    return None;
+                }
+            }
+            let mc = self.cluster_cases[c];
+            let mean_g = members.iter().map(|&i| adjusted[i]).sum::<f64>() / nc as f64;
+            if is_exact_small_cluster(nc, mc) {
+                if let Some(ec) = build_exact_cluster(members, adjusted, mean_g, mc) {
+                    exact.push(ec);
+                }
+            } else {
+                let fpc_sqrt = (nc as f64 / (nc - 1) as f64).sqrt();
+                for &i in members {
+                    let g_tilde = adjusted[i] - mean_g;
+                    if g_tilde != 0.0 {
+                        bern.push((g_tilde * fpc_sqrt, self.eta[i], self.mu[i]));
+                    }
+                }
+            }
+        }
+        if exact.is_empty() && bern.is_empty() {
+            return None;
+        }
+        let lattice_h = if bern.is_empty() {
+            detect_lattice_step(&exact)
+        } else {
+            None
+        };
+        let q = s.abs();
+        let upper = saddlepoint_exact_tail(&exact, &bern, q, 1.0, lattice_h)?;
+        let lower = saddlepoint_exact_tail(&exact, &bern, q, -1.0, lattice_h)?;
+        let p = upper + lower;
+        (p.is_finite() && p >= 0.0).then_some(p.clamp(f64::MIN_POSITIVE, 1.0))
     }
 
     fn saddlepoint_two_sided(&self, adjusted: &[f64], s: f64) -> Option<f64> {
-        let upper = self.saddlepoint_tail(adjusted, s.abs(), 1.0)?;
-        let lower = self.saddlepoint_tail(adjusted, s.abs(), -1.0)?;
+        if !s.is_finite() {
+            return None;
+        }
+        if self.has_exact_small_clusters() {
+            return self.saddlepoint_exact_small_clusters(adjusted, s);
+        }
+        let n = adjusted.len().min(self.active.len());
+        let scaled: Vec<f64> = (0..n)
+            .map(|i| {
+                if self.active[i] {
+                    adjusted[i] * self.sample_fpc(i).sqrt()
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let upper = self.saddlepoint_tail(&scaled, s.abs(), 1.0)?;
+        let lower = self.saddlepoint_tail(&scaled, s.abs(), -1.0)?;
         let p = upper + lower;
         (p.is_finite() && p >= 0.0).then_some(p.clamp(f64::MIN_POSITIVE, 1.0))
     }
@@ -902,6 +1492,8 @@ pub struct UnitTest {
     /// Smallest of `p_lof`, `p_vc_perp` and `p_aa`, times their number.
     pub p_omnibus: f64,
     pub declared_round: Option<u32>,
+    /// True when any saddlepoint p-value for this unit fell back to the normal p-value.
+    pub spa_fallback: bool,
 }
 
 /// How the undeclared units behave after the last round. Their z values
@@ -1185,10 +1777,12 @@ fn test_unit(
         aa_state: None,
         p_omnibus: 1.0,
         declared_round: None,
+        spa_fallback: false,
     };
     if carriers >= min_carriers && frame.n_active - carriers >= min_carriers {
         let lof = null.score(&any);
         (test.z_lof, test.p_lof) = (lof.z, lof.p);
+        test.spa_fallback |= lof.spa_fallback;
         let count = SparseCol {
             val: any
                 .idx
@@ -1199,6 +1793,7 @@ fn test_unit(
         };
         let burden = null.score(&count);
         (test.z_count, test.p_count) = (burden.z, burden.p);
+        test.spa_fallback |= burden.spa_fallback;
         let cols: Vec<SparseCol> = units.sites_of_unit[unit]
             .iter()
             .map(|&s| frame.sparse_bits(sites.row(s as usize)))
@@ -1216,22 +1811,23 @@ fn test_unit(
         let states: Vec<usize> = (0..aa.unit_of_state.len())
             .filter(|&s| aa.unit_of_state[s] as usize == unit)
             .collect();
-        let mut best: Option<(f64, usize)> = None;
+        let mut best: Option<(f64, usize, bool)> = None;
         for &s in &states {
             let col = frame.sparse_bits(aa.states.row(s));
             let k = col.idx.len();
             if k < min_carriers || frame.n_active - k < min_carriers {
                 continue;
             }
-            let p = null.score(&col).p;
-            if best.is_none_or(|(b, _)| p < b) {
-                best = Some((p, s));
+            let stat = null.score(&col);
+            if best.is_none_or(|(b, _, _)| stat.p < b) {
+                best = Some((stat.p, s, stat.spa_fallback));
             }
         }
-        if let Some((p, s)) = best {
+        if let Some((p, s, aa_fallback)) = best {
             let p_aa = (p * states.len() as f64).min(1.0);
             test.p_aa = Some(p_aa);
             test.aa_state = Some(s as u32);
+            test.spa_fallback |= aa_fallback;
             components.push(p_aa);
         }
     }
@@ -1249,9 +1845,9 @@ struct KernelTests {
 
 /// SKAT, the SKAT-O grid and the burden-orthogonal variance component for
 /// one unit's sites, with flat site weights. The site scores have
-/// covariance `K = G'WG - G'WX (X'WX)^-1 X'WG`; each statistic is a
-/// quadratic form in the scores and its p-value comes from the traces of
-/// the powers of its kernel.
+/// covariance `K = G' W_eff G - G' W_eff X (X' W_eff X)^-1 X' W_eff G`; each
+/// statistic is a quadratic form in the scores and its p-value comes from the
+/// traces of the powers of its kernel.
 fn kernel_tests(null: &NullModel, cols: &[SparseCol]) -> KernelTests {
     let m = cols.len();
     let p = null.design.p;
@@ -1264,6 +1860,9 @@ fn kernel_tests(null: &NullModel, cols: &[SparseCol]) -> KernelTests {
     if m == 0 {
         return out;
     }
+    let Some(chol) = null.chol_eff.as_ref() else {
+        return out;
+    };
     let mut score = vec![0.0; m];
     let mut u = vec![0.0; m * p];
     let mut a = vec![0.0; m * p];
@@ -1271,14 +1870,14 @@ fn kernel_tests(null: &NullModel, cols: &[SparseCol]) -> KernelTests {
     for (j, col) in cols.iter().enumerate() {
         for (&i, &g) in col.idx.iter().zip(&col.val) {
             score[j] += g * null.resid[i as usize];
-            let wg = null.w[i as usize] * g;
+            let wg = null.w_eff[i as usize] * g;
             for (c, x) in null.design.row(i as usize) {
                 u[j * p + c] += wg * x;
             }
             hits.push((i, j as u32, g));
         }
         a[j * p..(j + 1) * p].copy_from_slice(&u[j * p..(j + 1) * p]);
-        null.chol.solve(&mut a[j * p..(j + 1) * p]);
+        chol.solve(&mut a[j * p..(j + 1) * p]);
     }
     let mut kern = vec![0.0; m * m];
     hits.sort_unstable_by_key(|h| (h.0, h.1));
@@ -1288,7 +1887,7 @@ fn kernel_tests(null: &NullModel, cols: &[SparseCol]) -> KernelTests {
         while hi < hits.len() && hits[hi].0 == hits[lo].0 {
             hi += 1;
         }
-        let w = null.w[hits[lo].0 as usize];
+        let w = null.w_eff[hits[lo].0 as usize];
         for x in &hits[lo..hi] {
             for z in &hits[lo..hi] {
                 kern[x.1 as usize * m + z.1 as usize] += w * x.2 * z.2;
@@ -1389,6 +1988,8 @@ pub struct ColumnScore {
     pub carriers: u32,
     pub z: f64,
     pub p: f64,
+    /// True when the saddlepoint p-value fell back to the normal p-value.
+    pub spa_fallback: bool,
 }
 
 /// Tests every row of `features` given one intercept per cluster. Rows with
@@ -1420,13 +2021,18 @@ fn sweep(
             let stat = if testable {
                 null.score(&col)
             } else {
-                ScoreStat { z: 0.0, p: 1.0 }
+                ScoreStat {
+                    z: 0.0,
+                    p: 1.0,
+                    spa_fallback: false,
+                }
             };
             ColumnScore {
                 column: r as u32,
                 carriers: carriers as u32,
                 z: stat.z,
                 p: stat.p,
+                spa_fallback: stat.spa_fallback,
             }
         })
         .collect()
@@ -1475,6 +2081,8 @@ pub struct PairHit {
     pub z: f64,
     pub chi_square: f64,
     pub p: f64,
+    /// True when the saddlepoint p-value fell back to the normal p-value.
+    pub spa_fallback: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1483,6 +2091,8 @@ pub struct BlockKHit {
     pub carriers: u32,
     pub z: f64,
     pub p: f64,
+    /// True when the saddlepoint p-value fell back to the normal p-value.
+    pub spa_fallback: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1586,6 +2196,7 @@ pub fn familiar_neighborhood_search(
             z: stat.z,
             chi_square: stat.z * stat.z,
             p: stat.p,
+            spa_fallback: stat.spa_fallback,
         });
         terms.push(format!("{} x {}", mains[a].name, mains[b].name));
         columns.push(product);
@@ -1622,6 +2233,7 @@ pub fn familiar_neighborhood_search(
             carriers: hit.carriers,
             z: hit.z,
             p: hit.p,
+            spa_fallback: hit.spa_fallback,
         });
         null = fit(&columns);
     }
@@ -1737,6 +2349,19 @@ pub struct SilencingModel {
     pub converged: bool,
 }
 
+/// Number of highest-impact carried families enumerated exactly when an
+/// isolate carries more than `MAX_SILENCING_FAMILIES` families; remaining
+/// carried families are absorbed via deterministic mean-field survival.
+const OVERFLOW_EXACT_FAMILIES: usize = 6;
+
+/// Split of one pattern's carried families into an exact subset-enumerated
+/// core and a deterministic mean-field tail (empty when `carried.len() <= 16`).
+struct PatternPartition {
+    enum_slots: Vec<usize>,
+    tail_slots: Vec<usize>,
+    effects: Vec<f64>,
+}
+
 /// One distinct feature row with its outcome counts.
 struct Pattern {
     x: Vec<f64>,
@@ -1756,10 +2381,6 @@ impl Pattern {
             .collect();
         carried.sort_unstable();
         carried.dedup();
-        assert!(
-            carried.len() <= 16,
-            "at most 16 carried families per isolate"
-        );
         let columns = carried
             .iter()
             .map(|&g| {
@@ -1777,42 +2398,98 @@ impl Pattern {
         }
     }
 
-    /// Every subset of the carried families that can stay active, as
-    /// (subset mask, its probability given no global silencing, P(resistant)).
-    fn configurations(
-        &self,
-        intercept: f64,
-        weights: &[f64],
-        r_family: &[f64],
-    ) -> Vec<(u32, f64, f64)> {
+    /// Partitions carried families into exact subset-enumerated slots and
+    /// mean-field tail slots. When at most `MAX_SILENCING_FAMILIES` families
+    /// are carried, every carried family is enumerated exactly.
+    fn partition(&self, weights: &[f64], r_family: &[f64]) -> PatternPartition {
         let k = self.carried.len();
-        let effect: Vec<f64> = self
+        let effects: Vec<f64> = self
             .columns
             .iter()
             .map(|cols| cols.iter().map(|&c| self.x[c] * weights[c]).sum())
             .collect();
+        if k <= MAX_SILENCING_FAMILIES {
+            return PatternPartition {
+                enum_slots: (0..k).collect(),
+                tail_slots: Vec::new(),
+                effects,
+            };
+        }
+        let mut ranked: Vec<_> = (0..k)
+            .filter_map(|slot| {
+                let g = self.carried[slot];
+                let r = r_family[g as usize];
+                if !r.is_finite() || r <= 0.0 || r >= 1.0 {
+                    return None;
+                }
+                let e = effects[slot];
+                let impact = r * (1.0 - r) * e * e;
+                let cols = &self.columns[slot];
+                let x_norm: f64 = cols.iter().map(|&c| self.x[c].abs()).sum();
+                Some((impact, e.abs(), x_norm, g, slot))
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| b.2.total_cmp(&a.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        let mut in_enum = vec![false; k];
+        let mut enum_slots: Vec<usize> = ranked
+            .into_iter()
+            .take(OVERFLOW_EXACT_FAMILIES)
+            .map(|(_, _, _, _, slot)| {
+                in_enum[slot] = true;
+                slot
+            })
+            .collect();
+        enum_slots.sort_unstable();
+        let tail_slots: Vec<usize> = (0..k).filter(|&slot| !in_enum[slot]).collect();
+        PatternPartition {
+            enum_slots,
+            tail_slots,
+            effects,
+        }
+    }
+
+    /// Every subset of the enumerated carried families that can stay active, as
+    /// `(subset mask, prior probability given no global silencing, eta, P(resistant))`.
+    fn configurations(
+        &self,
+        intercept: f64,
+        r_family: &[f64],
+        part: &PatternPartition,
+    ) -> Vec<(u32, f64, f64, f64)> {
+        let k = part.enum_slots.len();
+        let eta_tail: f64 = part
+            .tail_slots
+            .iter()
+            .map(|&slot| (1.0 - r_family[self.carried[slot] as usize]) * part.effects[slot])
+            .sum();
         (0..1u32 << k)
             .map(|mask| {
-                let (mut prior, mut eta) = (1.0, intercept);
-                for slot in 0..k {
+                let (mut prior, mut eta) = (1.0, intercept + eta_tail);
+                for (bit, &slot) in part.enum_slots.iter().enumerate() {
                     let r = r_family[self.carried[slot] as usize];
-                    if mask >> slot & 1 == 1 {
+                    if mask >> bit & 1 == 1 {
                         prior *= 1.0 - r;
-                        eta += effect[slot];
+                        eta += part.effects[slot];
                     } else {
                         prior *= r;
                     }
                 }
-                (mask, prior, sigmoid(eta))
+                (mask, prior, eta, sigmoid(eta))
             })
             .collect()
     }
 
     /// P(resistant) when the isolate is not globally silenced.
     fn unsilenced_probability(&self, model: &SilencingModel) -> f64 {
-        self.configurations(model.intercept, &model.weights, &model.r_family)
+        let part = self.partition(&model.weights, &model.r_family);
+        self.configurations(model.intercept, &model.r_family, &part)
             .iter()
-            .map(|&(_, prior, p)| prior * p)
+            .map(|&(_, prior, _, p)| prior * p)
             .sum()
     }
 }
@@ -1889,32 +2566,53 @@ pub fn fit_hierarchical_r(
         let before = model.clone();
         // E-step: posterior weight of each configuration of each pattern.
         let baseline = sigmoid(model.intercept);
-        let mut pseudo: Vec<(usize, u32, f64, f64)> = Vec::new();
+        let partitions: Vec<PatternPartition> = patterns
+            .iter()
+            .map(|pat| pat.partition(&model.weights, &model.r_family))
+            .collect();
+        let mut pseudo: Vec<(usize, Option<u32>, f64, f64)> = Vec::new();
         let (mut global_num, mut global_den) = (0.0, 0.0);
         let mut family_num = vec![0.0; n_families];
         let mut family_den = vec![0.0; n_families];
-        for (index, pat) in patterns.iter().enumerate() {
-            let configs = pat.configurations(model.intercept, &model.weights, &model.r_family);
-            let unsilenced: f64 = configs.iter().map(|&(_, prior, p)| prior * p).sum();
+        for (index, (pat, part)) in patterns.iter().zip(&partitions).enumerate() {
+            let configs = pat.configurations(model.intercept, &model.r_family, part);
+            let unsilenced: f64 = configs.iter().map(|&(_, prior, _, p)| prior * p).sum();
             let p = (model.r_global * baseline + (1.0 - model.r_global) * unsilenced)
                 .clamp(PROB_EPS, 1.0 - PROB_EPS);
             let global_r = pat.resistant * model.r_global * baseline / p;
             let global_s = pat.susceptible * model.r_global * (1.0 - baseline) / (1.0 - p);
-            for &(mask, prior, p_config) in &configs {
+            for &(mask, prior, eta, p_config) in &configs {
                 let share = (1.0 - model.r_global) * prior;
                 let mut w_r = pat.resistant * share * p_config / p;
                 let mut w_s = pat.susceptible * share * (1.0 - p_config) / (1.0 - p);
-                for (slot, &g) in pat.carried.iter().enumerate() {
-                    family_den[g as usize] += w_r + w_s;
-                    if mask >> slot & 1 == 0 {
-                        family_num[g as usize] += w_r + w_s;
+                for (bit, &slot) in part.enum_slots.iter().enumerate() {
+                    let g = pat.carried[slot] as usize;
+                    family_den[g] += w_r + w_s;
+                    if mask >> bit & 1 == 0 {
+                        family_num[g] += w_r + w_s;
                     }
                 }
-                if mask == 0 {
+                for &slot in &part.tail_slots {
+                    let g = pat.carried[slot] as usize;
+                    let r = model.r_family[g];
+                    let e = part.effects[slot];
+                    let p1 = sigmoid(eta + r * e);
+                    let p0 = sigmoid(eta - (1.0 - r) * e);
+                    let dr = r * p0 + (1.0 - r) * p1;
+                    let ds = r * (1.0 - p0) + (1.0 - r) * (1.0 - p1);
+                    let psil_r = if dr > 0.0 { r * p0 / dr } else { r };
+                    let psil_s = if ds > 0.0 { r * (1.0 - p0) / ds } else { r };
+                    family_den[g] += w_r + w_s;
+                    family_num[g] += w_r * psil_r + w_s * psil_s;
+                }
+                if mask == 0 && part.tail_slots.is_empty() {
                     w_r += global_r;
                     w_s += global_s;
                 }
-                pseudo.push((index, mask, w_r, w_s));
+                pseudo.push((index, Some(mask), w_r, w_s));
+            }
+            if !part.tail_slots.is_empty() && (global_r > 0.0 || global_s > 0.0) {
+                pseudo.push((index, None, global_r, global_s));
             }
             if !pat.carried.is_empty() {
                 global_num += global_r + global_s;
@@ -1933,17 +2631,29 @@ pub fn fit_hierarchical_r(
                 }
             }
         }
+        let mut newton_failed = false;
         for _ in 0..3 {
             let mut grad = vec![0.0; d];
             let mut hess = vec![0.0; d * d];
             let mut entries: Vec<(usize, f64)> = Vec::new();
             for &(index, mask, w_r, w_s) in &pseudo {
                 let pat = &patterns[index];
+                let part = &partitions[index];
                 entries.clear();
                 entries.push((0, 1.0));
-                for slot in 0..pat.carried.len() {
-                    if mask >> slot & 1 == 1 {
-                        entries.extend(pat.columns[slot].iter().map(|&c| (1 + c, pat.x[c])));
+                if let Some(mask) = mask {
+                    for (bit, &slot) in part.enum_slots.iter().enumerate() {
+                        if mask >> bit & 1 == 1 {
+                            entries.extend(pat.columns[slot].iter().map(|&c| (1 + c, pat.x[c])));
+                        }
+                    }
+                    for &slot in &part.tail_slots {
+                        let keep = 1.0 - before.r_family[pat.carried[slot] as usize];
+                        if keep > 0.0 {
+                            for &c in &pat.columns[slot] {
+                                entries.push((1 + c, keep * pat.x[c]));
+                            }
+                        }
                     }
                 }
                 let eta: f64 = entries
@@ -1970,9 +2680,22 @@ pub fn fit_hierarchical_r(
                 grad[1 + c] -= cfg.l2 * model.weights[c];
                 hess[(1 + c) * d + 1 + c] += cfg.l2;
             }
-            Cholesky::factor(&hess, d).solve(&mut grad);
+            let Some(chol) = Cholesky::factor(&hess, d) else {
+                newton_failed = true;
+                break;
+            };
+            chol.solve(&mut grad);
             let largest = grad.iter().fold(0.0f64, |m, s| m.max(s.abs()));
-            let scale = if largest > 2.0 { 2.0 / largest } else { 1.0 };
+            if !largest.is_finite() {
+                newton_failed = true;
+                break;
+            }
+            let step_cap = if chol.jittered { 0.5 } else { 2.0 };
+            let scale = if largest > step_cap {
+                step_cap / largest
+            } else {
+                1.0
+            };
             model.intercept += scale * grad[0];
             for c in 0..n_cols {
                 model.weights[c] += scale * grad[1 + c];
@@ -1989,7 +2712,11 @@ pub fn fit_hierarchical_r(
         for (a, b) in model.r_family.iter().zip(&before.r_family) {
             change = change.max((a - b).abs());
         }
-        if change < cfg.tol {
+        let params_finite = model.intercept.is_finite()
+            && model.r_global.is_finite()
+            && model.weights.iter().all(|w| w.is_finite())
+            && model.r_family.iter().all(|r| r.is_finite());
+        if !newton_failed && params_finite && change < cfg.tol {
             model.converged = true;
             break;
         }
@@ -2437,7 +3164,8 @@ pub struct BurdenNeighborhoodConfig {
     pub burden: BurdenScanConfig,
     pub neighborhood: NeighborhoodConfig,
     pub silencing: SilencingConfig,
-    /// Cap on distinct silencing families automatically assigned (`1..=16`).
+    /// Cap on distinct silencing families automatically assigned
+    /// (`1..=MAX_TOTAL_SILENCING_FAMILIES`).
     pub max_silencing_families: usize,
     /// Cap on total predictive columns passed to `fit_hierarchical_r`.
     pub max_silencing_features: usize,
@@ -2529,8 +3257,8 @@ fn check_carried_family_cap(rows: &[Vec<f64>], family_of_column: &[u32]) -> Resu
         carried.sort_unstable();
         carried.dedup();
         ensure!(
-            carried.len() <= MAX_SILENCING_FAMILIES,
-            "isolate {row_idx} carries {} distinct silencing families (max {MAX_SILENCING_FAMILIES})",
+            carried.len() <= MAX_TOTAL_SILENCING_FAMILIES,
+            "isolate {row_idx} carries {} distinct silencing families (max {MAX_TOTAL_SILENCING_FAMILIES})",
             carried.len()
         );
     }
@@ -2545,7 +3273,7 @@ fn assign_silencing_families(
     entries: &[(ModelFeature, Option<u32>)],
     max_families: usize,
 ) -> (Vec<u32>, Vec<String>) {
-    let cap = max_families.clamp(1, MAX_SILENCING_FAMILIES);
+    let cap = max_families.clamp(1, MAX_TOTAL_SILENCING_FAMILIES);
     let mut name_to_id: HashMap<String, u32> = HashMap::new();
     let mut family_names: Vec<String> = Vec::new();
     let mut overflow_id: Option<u32> = None;
@@ -2653,8 +3381,8 @@ impl BurdenNeighborhoodModel {
         );
         validate_silencing_config(&cfg.silencing)?;
         ensure!(
-            cfg.max_silencing_families >= 1 && cfg.max_silencing_families <= MAX_SILENCING_FAMILIES,
-            "max_silencing_families must be in 1..={MAX_SILENCING_FAMILIES}"
+            (1..=MAX_TOTAL_SILENCING_FAMILIES).contains(&cfg.max_silencing_families),
+            "max_silencing_families must be in 1..={MAX_TOTAL_SILENCING_FAMILIES}"
         );
         if let Some(ff) = familiar_families {
             ensure!(
@@ -6402,8 +7130,9 @@ mod tests {
     }
 
     /// Validates `BinaryMatrixSpec` encodings (`Dense`, `Carriers`, `SparseList`),
-    /// `copy_number`, `familiar_indices`, overlap rejection, >16 carried family
-    /// guard (no panic), and empty-feature intercept-only fallback.
+    /// `copy_number`, `familiar_indices`, overlap rejection,
+    /// `> MAX_TOTAL_SILENCING_FAMILIES` carried-family guard (no panic), and
+    /// empty-feature intercept-only fallback.
     #[test]
     fn run_spec_supports_matrix_encodings_copy_number_familiar_indices_and_validation_guards() {
         let n = 40usize;
@@ -6464,7 +7193,8 @@ mod tests {
         overlap.test_mask = Some(vec![true; n]);
         assert!(run_spec(&overlap).is_err());
 
-        // > 16 carried families in silencing_rows must return Err cleanly (no panic).
+        // > MAX_TOTAL_SILENCING_FAMILIES carried families must return Err cleanly.
+        let over_n = MAX_TOTAL_SILENCING_FAMILIES + 1;
         let over_cap = BurdenSpec {
             resistant: vec![true, false, true, false],
             clusters: vec![0; 4],
@@ -6477,8 +7207,8 @@ mod tests {
             familiar: Vec::new(),
             block_k: None,
             familiar_indices: Vec::new(),
-            silencing_rows: Some(vec![vec![1.0; 17]; 4]),
-            silencing_families: Some((0..17).collect()),
+            silencing_rows: Some(vec![vec![1.0; over_n]; 4]),
+            silencing_families: Some((0..over_n as u32).collect()),
             burden_config: BurdenScanConfig::default(),
             neighborhood_config: NeighborhoodConfig::default(),
             silencing_config: SilencingConfig::default(),
@@ -6486,7 +7216,8 @@ mod tests {
             max_silencing_features: None,
         };
         let err = run_spec(&over_cap).unwrap_err();
-        assert!(format!("{err:#}").contains("max 16"), "{err:#}");
+        let want_cap = format!("max {MAX_TOTAL_SILENCING_FAMILIES}");
+        assert!(format!("{err:#}").contains(&want_cap), "{err:#}");
 
         // Empty-feature cohort predicts exact training prevalence with r_global = 0.
         let empty = BurdenSpec {
@@ -6521,5 +7252,567 @@ mod tests {
                 s.probability
             );
         }
+    }
+
+    /// Small-cluster within-cluster finite-population variance (`n_c = 2` pairs
+    /// and `n_c = 3` triples) matches the exact hypergeometric variance
+    /// `m_c (n_c - m_c) / (n_c (n_c - 1)) * sum (g_i - gbar_c)^2`, keeps null
+    /// type-I error controlled at 0.05 (no +41% / +22% z inflation), and
+    /// flags `spa_fallback` whenever SPA returns `None`.
+    #[test]
+    fn small_cluster_null_calibration_matches_hypergeometric_variance() {
+        // 1. Exact z agreement with Mantel-Haenszel / hypergeometric variance on
+        //    mixed n_c = 2 pairs and n_c = 3 triples (matching staged_resid.rs).
+        let clusters: [u32; 17] = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6];
+        let n = clusters.len();
+        let y_vec = [
+            true, false, false, true, true, false, false, true, true, false, false, false, true,
+            false, true, true, false,
+        ];
+        let g_vec = [
+            1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0,
+        ];
+        let y = Bits::from_indices(n, (0..n).filter(|&i| y_vec[i]));
+        let mask = Bits::ones(n);
+        let frame = Frame::new(&cohort(&y, &clusters, &mask));
+        let mut null = NullModel::fit(Design::build(n, &[frame.cluster_factor()], &[]), &frame);
+        assert!(null.converged);
+        let col = frame.sparse_dense(&g_vec);
+        let stat = null.score(&col);
+
+        let mut s_exact = 0.0;
+        let mut v_exact = 0.0;
+        for c in 0..7u32 {
+            let idx: Vec<usize> = (0..n).filter(|&i| clusters[i] == c).collect();
+            let nc = idx.len() as f64;
+            let mc = idx.iter().filter(|&&i| y_vec[i]).count() as f64;
+            let pc = mc / nc;
+            let gbar = idx.iter().map(|&i| g_vec[i]).sum::<f64>() / nc;
+            let sum_dg2: f64 = idx.iter().map(|&i| (g_vec[i] - gbar).powi(2)).sum();
+            for &i in &idx {
+                s_exact += g_vec[i] * (f64::from(u8::from(y_vec[i])) - pc);
+            }
+            v_exact += (mc * (nc - mc)) / (nc * (nc - 1.0)) * sum_dg2;
+        }
+        let z_exact = s_exact / v_exact.sqrt();
+        assert!(
+            (stat.z - z_exact).abs() < 1e-4,
+            "z {} vs exact hypergeometric {z_exact}",
+            stat.z
+        );
+        assert!(!stat.spa_fallback);
+
+        // Verify `spa_fallback` flips true and falls back to normal p when SPA fails.
+        let mut high_z_g = vec![0.0; n];
+        for i in 0..n {
+            if y_vec[i] {
+                high_z_g[i] = 1.0;
+            }
+        }
+        let high_col = frame.sparse_dense(&high_z_g);
+        let clean = null.score(&high_col);
+        assert!(clean.z.abs() >= SPA_Z_CUTOFF && !clean.spa_fallback);
+        null.eta[0] = f64::NAN;
+        let fallback = null.score(&high_col);
+        let expected_norm = (2.0 * normal_sf(fallback.z.abs())).min(1.0);
+        assert!(fallback.spa_fallback);
+        assert!((fallback.p - expected_norm).abs() < 1e-12);
+
+        // 2. Multi-seed null calibration for pairs (n_c = 2) and triples (n_c = 3).
+        for (nc, n_clusters, seed_base) in [(2, 100, 7100u64), (3, 80, 7200)] {
+            let total_n = nc * n_clusters;
+            let clusters: Vec<u32> = (0..total_n).map(|i| (i / nc) as u32).collect();
+            let mask = Bits::ones(total_n);
+            let mut tested = 0usize;
+            let mut rejected = 0usize;
+            let mut sum_z2 = 0.0;
+            for seed in seed_base..seed_base + 8 {
+                let mut rng = ChaCha8Rng::seed_from_u64(seed);
+                let mut pos_idx = Vec::with_capacity(n_clusters);
+                for c in 0..n_clusters {
+                    let offset = rng.random_range(0..nc);
+                    pos_idx.push(c * nc + offset);
+                }
+                let y = Bits::from_indices(total_n, pos_idx);
+                let rows: Vec<Vec<usize>> = (0..100)
+                    .map(|_| draw_carriers(&mut rng, total_n, |_| 0.25))
+                    .collect();
+                let features = rows_of(total_n, &rows);
+                let c = cohort(&y, &clusters, &mask);
+                let scores = cluster_conditioned_scores(&c, &features, 5);
+                for sc in scores {
+                    if sc.carriers >= 5 && total_n - sc.carriers as usize >= 5 {
+                        tested += 1;
+                        sum_z2 += sc.z * sc.z;
+                        rejected += usize::from(sc.p < 0.05);
+                        assert!(!sc.spa_fallback);
+                    }
+                }
+            }
+            let mean_z2 = sum_z2 / tested as f64;
+            let t1e = rejected as f64 / tested as f64;
+            assert!(
+                (0.75..=1.25).contains(&mean_z2),
+                "n_c={nc}: mean z^2 {mean_z2:.3} out of [0.75, 1.25] (tested={tested})"
+            );
+            assert!(
+                t1e <= 0.085,
+                "n_c={nc}: null type-I error {t1e:.4} inflated ({rejected}/{tested})"
+            );
+        }
+    }
+
+    /// Isolates carrying more than `MAX_SILENCING_FAMILIES` (`K = 24` and
+    /// `K = 50`) succeed cleanly across `fit_hierarchical_r`, `predict`,
+    /// `recalibrate_global_r`, and `silencing_report` with finite probabilities
+    /// and zero panic or shift overflow.
+    #[test]
+    fn silencing_handles_more_than_16_carried_families_without_panic() {
+        for k in [24usize, 50usize] {
+            let mut rng = ChaCha8Rng::seed_from_u64(8200 + k as u64);
+            let families: Vec<u32> = (0..k as u32).collect();
+            let mut rows = Vec::new();
+            let mut y = Vec::new();
+            for _ in 0..30 {
+                rows.push(vec![0.0; k]);
+                y.push(rng.random_bool(0.08));
+            }
+            for _ in 0..30 {
+                rows.push(vec![1.0; k]);
+                y.push(rng.random_bool(0.85));
+            }
+            for g in 0..k {
+                for _ in 0..4 {
+                    let mut row = vec![0.0; k];
+                    row[g] = 1.0;
+                    rows.push(row);
+                    y.push(rng.random_bool(if g < 3 { 0.8 } else { 0.2 }));
+                }
+            }
+            let cfg = SilencingConfig {
+                max_iters: 120,
+                ..SilencingConfig::default()
+            };
+            let model = fit_hierarchical_r(&rows, &y, &families, &cfg);
+            assert!(model.intercept.is_finite());
+            assert!(model.r_global.is_finite());
+            assert!((0.0..=cfg.r_max).contains(&model.r_global));
+            assert!(model.weights.iter().all(|w| w.is_finite()));
+            for &r in &model.r_family {
+                assert!(r.is_finite() && (0.0..=cfg.r_max).contains(&r));
+            }
+            let all_row = vec![1.0; k];
+            let zero_row = vec![0.0; k];
+            let p_all = model.predict(&all_row);
+            let p_none = model.predict(&zero_row);
+            assert!(p_all.is_finite() && (0.0..=1.0).contains(&p_all));
+            assert!(p_none.is_finite() && (0.0..=1.0).contains(&p_none));
+            assert!(
+                p_all > p_none,
+                "k={k}: all-carrier p {p_all:.4} should exceed baseline {p_none:.4}"
+            );
+
+            let recal = model.recalibrate_global_r(&rows, &y, &cfg);
+            assert!(recal.r_global.is_finite());
+            assert!((0.0..=cfg.r_max).contains(&recal.r_global));
+
+            let report = silencing_report(&model, &rows, &y, &cfg);
+            assert_eq!(report.isolates, rows.len());
+            assert!(report.log_loss.is_finite() && report.ece.is_finite());
+        }
+    }
+
+    /// `Cholesky::factor` succeeds without jitter on SPD matrices, flags
+    /// `jittered = true` on rank-deficient PSD matrices, and returns `None`
+    /// on strongly non-PSD, indefinite, or non-finite matrices instead of
+    /// silently clamping pivots.
+    #[test]
+    fn cholesky_factor_flags_jitter_and_rejects_non_psd() {
+        let spd = [4.0, 1.0, 0.5, 1.0, 3.0, 0.2, 0.5, 0.2, 2.0];
+        let chol = Cholesky::factor(&spd, 3).expect("SPD matrix must factor");
+        assert!(!chol.jittered);
+        let rhs = [1.0, -2.0, 3.0];
+        let mut x = rhs;
+        chol.solve(&mut x);
+        for i in 0..3 {
+            let ax: f64 = (0..3).map(|j| spd[i * 3 + j] * x[j]).sum();
+            assert!((ax - rhs[i]).abs() < 1e-12);
+        }
+
+        // Singular rank-1 PSD matrix: strict fails, jittered fallback flags `jittered`.
+        let singular_psd = [1.0, 1.0, 1.0, 1.0];
+        let strict = Cholesky::factor_strict(&singular_psd, 2, 0.0);
+        assert!(strict.is_none());
+        let reg = Cholesky::factor(&singular_psd, 2).expect("PSD matrix recovers");
+        assert!(reg.jittered);
+
+        // Indefinite and negative-definite matrices must return `None`.
+        let neg_diag = [1.0, 0.0, 0.0, -1.0];
+        assert!(Cholesky::factor(&neg_diag, 2).is_none());
+        let indef = [1.0, 2.0, 2.0, 1.0];
+        assert!(Cholesky::factor(&indef, 2).is_none());
+        let non_finite = [1.0, 0.0, 0.0, f64::NAN];
+        assert!(Cholesky::factor(&non_finite, 2).is_none());
+    }
+
+    /// Stalled or non-improving Newton/IRLS line searches and non-PSD Hessians
+    /// must not falsely report `converged = true`, while genuine stationary
+    /// points (including balanced clusters starting at the optimum) converge.
+    #[test]
+    fn stalled_line_search_does_not_report_converged() {
+        // 1. Flat log-likelihood with non-zero gradient: line search cannot improve.
+        let (_, conv_flat) = run_newton_irls(
+            2,
+            10,
+            |_| 0.0,
+            |_, grad| {
+                grad[0] = 1.0;
+                grad[1] = -0.5;
+                vec![2.0, 0.0, 0.0, 2.0]
+            },
+        );
+        assert!(!conv_flat);
+
+        // 2. Tiny backtracked gain (< 1e-10) while gradient remains large (1.0).
+        let (_, conv_tiny) = run_newton_irls(
+            1,
+            5,
+            |beta| {
+                let x = beta[0];
+                if x <= 0.0 {
+                    0.0
+                } else if x <= 1e-7 {
+                    1e-12 * x
+                } else {
+                    -1.0
+                }
+            },
+            |_, grad| {
+                grad[0] = 1.0;
+                vec![1.0]
+            },
+        );
+        assert!(!conv_tiny);
+
+        // 3. Non-PSD Hessian aborts without reporting convergence.
+        let (_, conv_non_psd) = run_newton_irls(
+            2,
+            10,
+            |_| 0.0,
+            |_, grad| {
+                grad[0] = 1.0;
+                grad[1] = 1.0;
+                vec![1.0, 2.0, 2.0, 1.0]
+            },
+        );
+        assert!(!conv_non_psd);
+
+        // 4. Strictly concave quadratic converges cleanly to the exact optimum.
+        let (beta, conv_ok) = run_newton_irls(
+            2,
+            20,
+            |b| -0.5 * ((b[0] - 2.0).powi(2) + 3.0 * (b[1] + 1.0).powi(2)),
+            |b, grad| {
+                grad[0] = -(b[0] - 2.0);
+                grad[1] = -3.0 * (b[1] + 1.0);
+                vec![1.0, 0.0, 0.0, 3.0]
+            },
+        );
+        assert!(conv_ok);
+        assert!((beta[0] - 2.0).abs() < 1e-10);
+        assert!((beta[1] + 1.0).abs() < 1e-10);
+    }
+
+    /// Both `BurdenNeighborhoodModel::fit` (with `max_silencing_families = 20`)
+    /// and `run_spec` (direct `silencing_rows` and composite paths) cleanly
+    /// handle isolates carrying > 16 (20) distinct silencing families while
+    /// rejecting configurations outside `1..=MAX_TOTAL_SILENCING_FAMILIES`.
+    #[test]
+    fn burden_model_and_run_spec_handle_more_than_16_silencing_families() {
+        let k = 20usize;
+        let n_train = 160usize;
+        let n_test = 40usize;
+        let n = n_train + n_test;
+        let mut rng = ChaCha8Rng::seed_from_u64(8301);
+
+        let mut rows = vec![vec![0.0; k]; n];
+        let mut resistant = vec![false; n];
+        // Train isolates 0..20 carry all 20 families; 20..40 carry 0 families.
+        for i in 0..20 {
+            rows[i].fill(1.0);
+            resistant[i] = rng.random_bool(0.90);
+        }
+        for i in 20..40 {
+            resistant[i] = rng.random_bool(0.08);
+        }
+        // Train isolates 40..160 give full-rank coverage of all 20 families.
+        for i in 40..n_train {
+            let primary = (i - 40) % k;
+            rows[i][primary] = 1.0;
+            for g in 0..k {
+                if g != primary && rng.random_bool(0.12) {
+                    rows[i][g] = 1.0;
+                }
+            }
+            let strong: f64 = (0..5).map(|g| rows[i][g]).sum();
+            let mild: f64 = (5..k).map(|g| rows[i][g]).sum();
+            let logit = -2.2 + 2.4 * strong + 0.25 * mild;
+            resistant[i] = rng.random::<f64>() < sigmoid(logit);
+        }
+        // Held-out isolates: index n_train carries all 20 families, n_train + 1 carries 0.
+        rows[n_train].fill(1.0);
+        resistant[n_train] = true;
+        resistant[n_train + 1] = false;
+        for i in n_train + 2..n {
+            for g in 0..k {
+                if rng.random_bool(0.20) {
+                    rows[i][g] = 1.0;
+                }
+            }
+            let strong: f64 = (0..5).map(|g| rows[i][g]).sum();
+            let mild: f64 = (5..k).map(|g| rows[i][g]).sum();
+            let logit = -2.2 + 2.4 * strong + 0.25 * mild;
+            resistant[i] = rng.random::<f64>() < sigmoid(logit);
+        }
+
+        let clusters = vec![0u32; n];
+        let y_bits = Bits::from_indices(n, (0..n).filter(|&i| resistant[i]));
+        let train_bits = Bits::from_indices(n, 0..n_train);
+        let test_indices: Vec<usize> = (n_train..n).collect();
+        let test_truth: Vec<bool> = test_indices.iter().map(|&i| resistant[i]).collect();
+        let fam: Vec<FamiliarFeature> = (0..k)
+            .map(|g| FamiliarFeature {
+                name: format!("fam_{g}"),
+                values: rows.iter().map(|r| r[g]).collect(),
+            })
+            .collect();
+        let bk = BitMatrix::with_cols(n);
+        let train = cohort(&y_bits, &clusters, &train_bits);
+
+        let cfg = BurdenNeighborhoodConfig {
+            neighborhood: NeighborhoodConfig {
+                max_pairs: 0,
+                max_block_k_hits: 0,
+                ..NeighborhoodConfig::default()
+            },
+            silencing: SilencingConfig {
+                max_iters: 150,
+                ..SilencingConfig::default()
+            },
+            max_silencing_families: k,
+            max_silencing_features: k,
+            ..BurdenNeighborhoodConfig::default()
+        };
+        let model = BurdenNeighborhoodModel::fit(&train, None, &fam, None, &bk, &cfg).unwrap();
+        assert_eq!(model.features.len(), k);
+        assert_eq!(model.family_names.len(), k);
+        assert_eq!(model.silencing.r_family.len(), k);
+        assert!(model.silencing.intercept.is_finite());
+        assert!(model.silencing.r_global.is_finite());
+        assert!(model.silencing.weights.iter().all(|w| w.is_finite()));
+        assert!(model.silencing.r_family.iter().all(|r| r.is_finite()));
+
+        let held = model.score_held_out(
+            &test_indices,
+            Some(&test_truth),
+            None,
+            None,
+            &fam,
+            &bk,
+            true,
+        );
+        assert_eq!(held.samples.len(), n_test);
+        for s in &held.samples {
+            assert!(s.probability.is_finite() && (0.0..=1.0).contains(&s.probability));
+        }
+        assert!(
+            held.samples[0].probability > held.samples[1].probability,
+            "all-20 carrier ({}) should outscore zero carrier ({})",
+            held.samples[0].probability,
+            held.samples[1].probability
+        );
+
+        // Exceeding MAX_TOTAL_SILENCING_FAMILIES in config must still return Err.
+        let mut bad_cfg = cfg;
+        bad_cfg.max_silencing_families = MAX_TOTAL_SILENCING_FAMILIES + 1;
+        let bad_fit = BurdenNeighborhoodModel::fit(&train, None, &fam, None, &bk, &bad_cfg);
+        assert!(bad_fit.is_err());
+
+        // `run_spec` direct `silencing_rows` path with isolates carrying 20 families.
+        let train_mask: Vec<bool> = (0..n).map(|i| i < n_train).collect();
+        let test_mask: Vec<bool> = (0..n).map(|i| i >= n_train).collect();
+        let direct_spec = BurdenSpec {
+            resistant,
+            clusters,
+            train_mask: Some(train_mask),
+            test_mask: Some(test_mask),
+            recalibration_mask: None,
+            lof: None,
+            aa: None,
+            copy_number: Vec::new(),
+            familiar: Vec::new(),
+            block_k: None,
+            familiar_indices: Vec::new(),
+            silencing_rows: Some(rows),
+            silencing_families: Some((0..k as u32).collect()),
+            burden_config: BurdenScanConfig::default(),
+            neighborhood_config: NeighborhoodConfig::default(),
+            silencing_config: SilencingConfig {
+                max_iters: 150,
+                ..SilencingConfig::default()
+            },
+            max_silencing_families: None,
+            max_silencing_features: None,
+        };
+        let direct_rep = run_spec(&direct_spec).unwrap();
+        let sm = &direct_rep.silencing_model;
+        assert_eq!(direct_rep.family_names.len(), k);
+        assert_eq!(sm.r_family.len(), k);
+        assert!(sm.weights.iter().all(|w| w.is_finite()));
+        let direct_held = direct_rep.held_out.as_ref().unwrap();
+        assert_eq!(direct_held.samples.len(), n_test);
+        for s in &direct_held.samples {
+            assert!(s.probability.is_finite() && (0.0..=1.0).contains(&s.probability));
+        }
+        assert!(
+            direct_held.samples[0].probability > direct_held.samples[1].probability,
+            "direct all-20 carrier ({}) should outscore zero carrier ({})",
+            direct_held.samples[0].probability,
+            direct_held.samples[1].probability
+        );
+
+        // `run_spec` composite path with `max_silencing_families = Some(20)`.
+        let comp_spec = BurdenSpec {
+            familiar: fam,
+            silencing_rows: None,
+            silencing_families: None,
+            neighborhood_config: NeighborhoodConfig {
+                max_pairs: 0,
+                max_block_k_hits: 0,
+                ..NeighborhoodConfig::default()
+            },
+            max_silencing_families: Some(k),
+            max_silencing_features: Some(k),
+            ..direct_spec
+        };
+        let comp_rep = run_spec(&comp_spec).unwrap();
+        assert_eq!(comp_rep.family_names.len(), k);
+        assert_eq!(comp_rep.silencing_model.r_family.len(), k);
+    }
+
+    /// Exact conditional hypergeometric SPA on skewed small clusters
+    /// (`K = 30`, `n_c = 3`, `m_c = 1`, `g = [1, 0, 0]`) matches the exact
+    /// two-sided `Binom(30, 1/3)` p-value within `1.5x` at both `b = 25/30`
+    /// (`2.444e-8`) and `b = 29/30` (`2.963e-13`), hits the exact boundary at
+    /// `b = 30/30` (`(1/3)^30`), and handles `m_c = 2` (`beta_c > 0`) cleanly.
+    #[test]
+    fn small_cluster_skewed_hypergeometric_spa_matches_exact_binomial() {
+        let exact_binom_two_sided = |k_trials: usize, p: f64, b: usize| -> f64 {
+            let mean = k_trials as f64 * p;
+            let obs_dev = (b as f64 - mean).abs();
+            let mut total = 0.0;
+            let mut prob = (1.0 - p).powi(k_trials as i32);
+            for k in 0..=k_trials {
+                if (k as f64 - mean).abs() >= obs_dev - 1e-12 {
+                    total += prob;
+                }
+                if k < k_trials {
+                    prob *= (k_trials - k) as f64 / (k + 1) as f64 * (p / (1.0 - p));
+                }
+            }
+            total
+        };
+
+        let k_clusters = 30usize;
+        let nc = 3usize;
+        let n = k_clusters * nc;
+        let clusters: Vec<u32> = (0..n).map(|i| (i / nc) as u32).collect();
+        let mask = Bits::ones(n);
+        let carriers: Vec<usize> = (0..k_clusters).map(|c| c * nc).collect();
+        let features = rows_of(n, &[carriers]);
+
+        // Audit witness: K=30, n_c=3, m_c=1, g=[1,0,0] at b=25/30, b=29/30, and b=30/30.
+        for b in [25usize, 29, 30] {
+            let y_cases: Vec<usize> = (0..k_clusters)
+                .map(|c| if c < b { c * nc } else { c * nc + 1 })
+                .collect();
+            let y = Bits::from_indices(n, y_cases);
+            let c_obs = cohort(&y, &clusters, &mask);
+            let scores = cluster_conditioned_scores(&c_obs, &features, 1);
+            let sc = &scores[0];
+            assert!(!sc.spa_fallback, "b={b}: unexpected SPA fallback");
+            let exact = exact_binom_two_sided(k_clusters, 1.0 / 3.0, b);
+            let ratio = sc.p / exact;
+            assert!(
+                ratio > 1.0 / 1.5 && ratio < 1.5,
+                "b={b}/30: SPA p {:.4e} vs exact {exact:.4e} (ratio {ratio:.3})",
+                sc.p
+            );
+        }
+
+        // Skewed upper boundary with m_c = 2 (positive cluster intercept, beta_c > 0):
+        // g = [1, 1, 0], Y = [1, 1, 0] in all 30 clusters -> exact p = (1/3)^30.
+        let mut pair_hits = Vec::with_capacity(2 * k_clusters);
+        for c in 0..k_clusters {
+            pair_hits.push(c * nc);
+            pair_hits.push(c * nc + 1);
+        }
+        let y_two = Bits::from_indices(n, pair_hits.iter().copied());
+        let feats_two = rows_of(n, &[pair_hits]);
+        let c_two = cohort(&y_two, &clusters, &mask);
+        let scores_two = cluster_conditioned_scores(&c_two, &feats_two, 1);
+        let sc_two = &scores_two[0];
+        assert!(!sc_two.spa_fallback);
+        let exact_bound = (1.0f64 / 3.0).powi(k_clusters as i32);
+        let ratio_two = sc_two.p / exact_bound;
+        assert!(
+            (0.99..=1.01).contains(&ratio_two),
+            "m_c=2 boundary: SPA p {:.4e} vs exact {exact_bound:.4e} (ratio {ratio_two:.4})",
+            sc_two.p
+        );
+    }
+
+    /// `fit_hierarchical_r` must never report `converged = true` when Cholesky
+    /// factorization fails (indefinite or non-finite Hessian), even when the
+    /// parameter vector does not move (`change == 0.0 < cfg.tol`).
+    #[test]
+    fn hierarchical_r_does_not_claim_converged_on_non_psd_hessian() {
+        let rows = vec![vec![1.0], vec![0.0], vec![1.0], vec![0.0]];
+        let resistant = vec![true, false, true, false];
+        let families = [0u32];
+
+        // 1. Indefinite Hessian (negative L2 penalty makes diagonal strongly negative).
+        let bad_l2_cfg = SilencingConfig {
+            fit_global: false,
+            fit_family: false,
+            l2: -10.0,
+            max_iters: 5,
+            ..SilencingConfig::default()
+        };
+        let non_psd = fit_hierarchical_r(&rows, &resistant, &families, &bad_l2_cfg);
+        assert!(!non_psd.converged);
+        assert_eq!(non_psd.iterations, bad_l2_cfg.max_iters);
+
+        // 2. Overflowing feature values produce a non-finite Hessian (Cholesky returns None).
+        let huge_rows = vec![vec![1e200], vec![0.0], vec![1e200], vec![0.0]];
+        let huge_cfg = SilencingConfig {
+            fit_global: false,
+            fit_family: false,
+            max_iters: 5,
+            ..SilencingConfig::default()
+        };
+        let non_finite = fit_hierarchical_r(&huge_rows, &resistant, &families, &huge_cfg);
+        assert!(!non_finite.converged);
+        assert_eq!(non_finite.iterations, huge_cfg.max_iters);
+
+        // 3. Well-conditioned positive control converges cleanly.
+        let ok_cfg = SilencingConfig {
+            fit_global: false,
+            fit_family: false,
+            max_iters: 50,
+            ..SilencingConfig::default()
+        };
+        let ok = fit_hierarchical_r(&rows, &resistant, &families, &ok_cfg);
+        assert!(ok.converged);
     }
 }

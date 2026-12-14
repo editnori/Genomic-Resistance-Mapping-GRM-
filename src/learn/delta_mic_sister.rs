@@ -283,17 +283,13 @@ impl PhylogenyTree {
         &self.tip_order[start..end]
     }
 
-    /// The gains and losses of a feature under Fitch parsimony, in node
-    /// order. `carrier[t]` says whether tip `t` has the feature. Where
-    /// presence and absence cost the same, a node takes its parent's state,
-    /// and the root is absent.
-    pub fn fitch_origins(&self, carrier: &[bool]) -> Vec<Origin> {
+    fn fitch_origins_with(&self, is_carrier: impl Fn(usize) -> bool) -> Vec<Origin> {
         const ABSENT: u8 = 1;
         const PRESENT: u8 = 2;
         let mut allowed = vec![0u8; self.parent.len()];
         for &node in &self.postorder {
             allowed[node] = if node < self.n_tips {
-                if carrier[node] { PRESENT } else { ABSENT }
+                if is_carrier(node) { PRESENT } else { ABSENT }
             } else {
                 let [left, right] = self.children[node - self.n_tips];
                 let both = allowed[left] & allowed[right];
@@ -334,10 +330,31 @@ impl PhylogenyTree {
             .collect()
     }
 
-    /// The two sides of an origin's contrast: the carrier tips and the
-    /// non-carrier tips, one side under the origin and one under its sister,
-    /// each in tip order.
-    fn sides(&self, origin: Origin, carrier: &[bool]) -> Option<(Vec<usize>, Vec<usize>)> {
+    /// The gains and losses of a feature under Fitch parsimony, in node
+    /// order. `carrier[t]` says whether tip `t` has the feature. Where
+    /// presence and absence cost the same, a node takes its parent's state,
+    /// and the root is absent.
+    pub fn fitch_origins(&self, carrier: &[bool]) -> Vec<Origin> {
+        self.fitch_origins_with(|tip| carrier[tip])
+    }
+
+    /// Bit-packed variant of [`PhylogenyTree::fitch_origins`] backed by a
+    /// [`Bits`] mask over tips.
+    pub fn fitch_origins_bits(&self, carrier: &Bits) -> Vec<Origin> {
+        assert!(
+            carrier.len() >= self.n_tips,
+            "carrier bitset has {} tips, tree has {}",
+            carrier.len(),
+            self.n_tips
+        );
+        self.fitch_origins_with(|tip| carrier.contains(tip))
+    }
+
+    fn sides_with(
+        &self,
+        origin: Origin,
+        is_carrier: impl Fn(usize) -> bool,
+    ) -> Option<(Vec<usize>, Vec<usize>)> {
         let sister = self.sibling(origin.node)?;
         let (with, without) = match origin.kind {
             OriginKind::Gain => (origin.node, sister),
@@ -348,13 +365,32 @@ impl PhylogenyTree {
                 .tips_under(node)
                 .iter()
                 .copied()
-                .filter(|&tip| carrier[tip] == state)
+                .filter(|&tip| is_carrier(tip) == state)
                 .collect();
             tips.sort_unstable();
             tips
         };
         let (carriers, controls) = (pick(with, true), pick(without, false));
         (!carriers.is_empty() && !controls.is_empty()).then_some((carriers, controls))
+    }
+
+    /// The two sides of an origin's contrast: the carrier tips and the
+    /// non-carrier tips, one side under the origin and one under its sister,
+    /// each in tip order.
+    #[cfg(test)]
+    fn sides(&self, origin: Origin, carrier: &[bool]) -> Option<(Vec<usize>, Vec<usize>)> {
+        self.sides_with(origin, |tip| carrier[tip])
+    }
+
+    /// Bit-packed variant of `sides` backed by a [`Bits`] mask over tips.
+    fn sides_bits(&self, origin: Origin, carrier: &Bits) -> Option<(Vec<usize>, Vec<usize>)> {
+        assert!(
+            carrier.len() >= self.n_tips,
+            "carrier bitset has {} tips, tree has {}",
+            carrier.len(),
+            self.n_tips
+        );
+        self.sides_with(origin, |tip| carrier.contains(tip))
     }
 
     /// The tree with only the tips where `keep` is true. A node left with
@@ -500,8 +536,10 @@ pub struct DeltaMicFinding {
     /// True when the bundle is this feature alone.
     pub identifiable_single_locus: bool,
     pub direction: Direction,
-    /// `Some(false)` when one lab read the carriers of every origin,
-    /// `Some(true)` when at least two labs did, `None` without lab ids.
+    /// `Some(false)` when one lab read the carriers of every origin or when
+    /// the feature is lab-confounded, `Some(true)` when at least two labs
+    /// read the carriers without lab confounding, `None` without observed
+    /// carrier lab ids.
     pub cross_lab_replicated: Option<bool>,
 }
 
@@ -537,8 +575,11 @@ pub struct RepeatPlateCheck {
 pub struct Explanation1Vs2Summary {
     /// Findings whose carriers were read at one lab at every origin.
     pub single_lab_features: Vec<usize>,
-    /// The single-lab findings whose lab read none of the comparison
-    /// clades. A calibration shift at that lab gives the same data.
+    /// Findings whose carrier-vs-control contrast is confounded by lab
+    /// assignment (either one lab read all observed carriers and none of the
+    /// observed comparison clades, or at least half of lab-annotated origins
+    /// compare disjoint labs without `min_origins` concordant within-lab
+    /// origins). Routed to [`DeltaMicReport::lab_confounded_findings`].
     pub lab_confounded_features: Vec<usize>,
     /// Present when every kept sample has a second plate. A repeat at the
     /// same lab repeats that lab's shift, so it cannot clear a
@@ -551,6 +592,11 @@ pub struct Explanation1Vs2Summary {
 pub struct DeltaMicReport {
     pub contract: &'static str,
     pub findings: Vec<DeltaMicFinding>,
+    /// Significant features whose carrier-vs-control contrast is confounded by
+    /// laboratory assignment, separated from `findings` so callers do not treat
+    /// lab artifacts as replicated biological hits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lab_confounded_findings: Vec<DeltaMicFinding>,
     pub single_origin_bundles: Vec<SingleOriginBundle>,
     /// Samples dropped because their genotype disagrees with their tip.
     pub pruned_samples: Vec<usize>,
@@ -563,8 +609,9 @@ pub struct DeltaMicReport {
     pub n_features_tested: usize,
     /// Origin contrasts over all tested features.
     pub n_origins_tested: usize,
-    /// Origins with no contrast because both sides read entirely above the
-    /// plate or entirely below it.
+    /// Origins with no contrast because censoring leaves the carrier and
+    /// non-carrier clades unordered (both sides off the same end of the plate,
+    /// or an off-plate bound overlapping the opposite side).
     pub n_origins_saturated: usize,
     pub explanation1_vs_2_summary: Explanation1Vs2Summary,
 }
@@ -676,6 +723,9 @@ enum OffPlate {
 #[derive(Clone, Copy, Debug)]
 struct Estimate {
     value: f64,
+    /// Conservative observed plate edge for off-plate sides (`min lo` for
+    /// `AllAbove`, `max hi` for `AllBelow`), or `value` when `OffPlate::No`.
+    plate_edge: f64,
     variance: f64,
     off_plate: OffPlate,
 }
@@ -703,10 +753,16 @@ fn censored_mean(readings: &[Weighted], sigma: f64) -> Estimate {
     let all_above = counted().all(|r| r.hi == f64::INFINITY);
     let all_below = counted().all(|r| r.lo == f64::NEG_INFINITY);
     if counted().next().is_some() && (all_above || all_below) {
-        let edge = if all_above {
-            counted().map(|r| r.lo).fold(f64::NEG_INFINITY, f64::max)
+        let (edge, plate_edge) = if all_above {
+            (
+                counted().map(|r| r.lo).fold(f64::NEG_INFINITY, f64::max),
+                counted().map(|r| r.lo).fold(f64::INFINITY, f64::min),
+            )
         } else {
-            counted().map(|r| r.hi).fold(f64::INFINITY, f64::min)
+            (
+                counted().map(|r| r.hi).fold(f64::INFINITY, f64::min),
+                counted().map(|r| r.hi).fold(f64::NEG_INFINITY, f64::max),
+            )
         };
         let (mut low, mut high) = (edge - 10.0 * sigma, edge + 10.0 * sigma);
         for _ in 0..80 {
@@ -727,6 +783,7 @@ fn censored_mean(readings: &[Weighted], sigma: f64) -> Estimate {
         }
         return Estimate {
             value: 0.5 * (low + high),
+            plate_edge,
             variance: sigma * sigma,
             off_plate: if all_above {
                 OffPlate::AllAbove
@@ -780,6 +837,7 @@ fn censored_mean(readings: &[Weighted], sigma: f64) -> Estimate {
     let (_, curvature) = derivatives(mu);
     Estimate {
         value: mu,
+        plate_edge: mu,
         variance: if curvature < 0.0 {
             -1.0 / curvature
         } else {
@@ -969,15 +1027,32 @@ impl Readings {
         censored_mean(&readings, self.sigma)
     }
 
-    /// Carriers minus non-carriers, or `None` when both sides are off the
-    /// same end of the plate and the readings cannot order them.
+    /// Carriers minus non-carriers, or `None` when censoring leaves the two
+    /// sides unordered (both sides off the same end of the plate, or an
+    /// off-plate bound overlapping the opposite side). When strictly ordered
+    /// with at least one side completely off the plate, returns the
+    /// conservative plate-edge bound `with.plate_edge - without.plate_edge`
+    /// rather than a clade-size-dependent tail extrapolation.
     fn contrast(&self, carriers: &[usize], controls: &[usize]) -> Option<Contrast> {
+        use OffPlate::{AllAbove, AllBelow, No};
+
         let (with, without) = (self.side(carriers), self.side(controls));
-        if with.off_plate != OffPlate::No && with.off_plate == without.off_plate {
+        let ordered = match (with.off_plate, without.off_plate) {
+            (No, No) => true,
+            (AllAbove, AllAbove) | (AllBelow, AllBelow) => false,
+            (AllAbove, No | AllBelow) | (No, AllBelow) => with.plate_edge > without.plate_edge,
+            (AllBelow, No | AllAbove) | (No, AllAbove) => with.plate_edge < without.plate_edge,
+        };
+        if !ordered {
             return None;
         }
+        let delta = if with.off_plate != No || without.off_plate != No {
+            with.plate_edge - without.plate_edge
+        } else {
+            with.value - without.value
+        };
         Some(Contrast {
-            delta: with.value - without.value,
+            delta,
             variance: with.variance + without.variance,
         })
     }
@@ -1222,22 +1297,25 @@ pub fn analyze(
     }
 
     // A tip has a feature when more than half of its samples do.
-    let carriers: Vec<Vec<bool>> = (0..genotypes.rows)
+    let carrier_bits: Vec<Bits> = (0..genotypes.rows)
         .map(|feature| {
             let row = genotypes.row(feature);
-            samples_by_tip
-                .iter()
-                .map(|samples| {
-                    2 * samples.iter().filter(|&&s| bits::get(row, s)).count() > samples.len()
-                })
-                .collect()
+            let mut mask = Bits::zeros(n_tips);
+            for (tip, samples) in samples_by_tip.iter().enumerate() {
+                let present = samples.iter().filter(|&&s| bits::get(row, s)).count();
+                if 2 * present > samples.len() {
+                    mask.insert(tip);
+                }
+            }
+            mask
         })
         .collect();
     let origin_sides = |feature: usize| -> Vec<(Origin, Vec<usize>, Vec<usize>)> {
-        tree.fitch_origins(&carriers[feature])
+        let carrier = &carrier_bits[feature];
+        tree.fitch_origins_bits(carrier)
             .into_iter()
             .filter_map(|origin| {
-                let (with, without) = tree.sides(origin, &carriers[feature])?;
+                let (with, without) = tree.sides_bits(origin, carrier)?;
                 Some((origin, with, without))
             })
             .collect()
@@ -1298,18 +1376,27 @@ pub fn analyze(
         });
 
     let tip_bits = |tips: &[usize]| Bits::from_indices(n_tips, tips.iter().copied());
-    let carrier_bits: Vec<Bits> = carriers
+    let cohort_has_labs = observations
         .iter()
-        .map(|c| Bits::from_indices(n_tips, (0..n_tips).filter(|&tip| c[tip])))
-        .collect();
-    let labs = |tips: &[usize]| -> Option<BTreeSet<u32>> {
-        tips.iter()
-            .flat_map(|&tip| &samples_by_tip[tip])
-            .map(|&sample| observations[sample].lab_id)
-            .collect()
+        .zip(&kept)
+        .any(|(o, &is_kept)| is_kept && o.lab_id.is_some());
+    let labs = |tips: &[usize]| -> (BTreeSet<u32>, usize) {
+        let mut observed = BTreeSet::new();
+        let mut missing = 0usize;
+        for &tip in tips {
+            for &sample in &samples_by_tip[tip] {
+                if let Some(lab) = observations[sample].lab_id {
+                    observed.insert(lab);
+                } else {
+                    missing += 1;
+                }
+            }
+        }
+        (observed, missing)
     };
 
     let mut findings = Vec::new();
+    let mut lab_confounded_findings = Vec::new();
     let mut summary = Explanation1Vs2Summary::default();
     for test in tests
         .iter()
@@ -1318,11 +1405,14 @@ pub fn analyze(
     {
         let sides: Vec<_> = origin_sides(test.feature)
             .into_iter()
-            .filter(|(_, with, without)| primary.contrast(with, without).is_some())
+            .filter_map(|(origin, with, without)| {
+                let contrast = primary.contrast(&with, &without)?;
+                Some((origin, with, without, contrast))
+            })
             .collect();
         let masks: Vec<(Bits, Bits)> = sides
             .iter()
-            .map(|(_, with, without)| (tip_bits(with), tip_bits(without)))
+            .map(|(_, with, without, _)| (tip_bits(with), tip_bits(without)))
             .collect();
         let bundle_members: Vec<usize> = (0..genotypes.rows)
             .filter(|&other| {
@@ -1334,68 +1424,103 @@ pub fn analyze(
             })
             .collect();
 
-        let all_with: Vec<usize> = sides.iter().flat_map(|s| s.1.iter().copied()).collect();
-        let all_without: Vec<usize> = sides.iter().flat_map(|s| s.2.iter().copied()).collect();
-        let mut cross_lab_replicated = labs(&all_with).map(|with_labs| with_labs.len() > 1);
+        let mut all_with: Vec<usize> = sides
+            .iter()
+            .flat_map(|(_, with, _, _)| with.iter().copied())
+            .collect();
+        all_with.sort_unstable();
+        all_with.dedup();
+        let mut all_without: Vec<usize> = sides
+            .iter()
+            .flat_map(|(_, _, without, _)| without.iter().copied())
+            .collect();
+        all_without.sort_unstable();
+        all_without.dedup();
+
+        let mut cross_lab_replicated = None;
         let mut lab_confounded = false;
-        if cross_lab_replicated == Some(false) {
-            summary.single_lab_features.push(test.feature);
-            let lab = labs(&all_with).and_then(|l| l.first().copied());
-            if let (Some(lab), Some(without_labs)) = (lab, labs(&all_without))
-                && !without_labs.contains(&lab)
-            {
-                lab_confounded = true;
-                summary.lab_confounded_features.push(test.feature);
+        if cohort_has_labs {
+            let (with_labs, with_missing) = labs(&all_with);
+            let (without_labs, without_missing) = labs(&all_without);
+            let n_missing_lab_samples = with_missing + without_missing;
+            if n_missing_lab_samples > 0 {
                 summary.warnings.push(format!(
-                    "feature {}: lab {lab} read the carriers at all {} origins and none of the \
-                     comparison clades, so a calibration shift at that lab gives the same result",
-                    test.feature,
-                    sides.len()
+                    "feature {}: {n_missing_lab_samples} sample(s) in carrier/control tips \
+                     ({with_missing} carrier, {without_missing} control) lack lab_id; \
+                     lab-confounding checks ran on samples with known lab_id",
+                    test.feature
                 ));
             }
-        }
-        // Also catch partial cross-lab confounding where >50% of origins compare
-        // carriers and controls from disjoint labs and the remaining shared-lab
-        // origins do not independently replicate the shift across at least
-        // `config.min_origins` origins in the same direction.
-        if !lab_confounded && cross_lab_replicated == Some(true) {
-            let mut labeled_origins = 0usize;
-            let mut disjoint_origins = 0usize;
-            let mut shared_deltas = Vec::new();
-            for (_, with, without) in &sides {
-                if let (Some(wl), Some(wol)) = (labs(with), labs(without)) {
-                    labeled_origins += 1;
-                    let overlaps = wl.iter().any(|l| wol.contains(l));
-                    if !overlaps {
-                        disjoint_origins += 1;
-                    } else if let Some(c) = primary.contrast(with, without) {
-                        shared_deltas.push(c.delta);
+            if !with_labs.is_empty() {
+                cross_lab_replicated = Some(with_labs.len() > 1);
+                if with_labs.len() == 1 {
+                    summary.single_lab_features.push(test.feature);
+                    if let Some(&lab) = with_labs.first()
+                        && !without_labs.is_empty()
+                        && !without_labs.contains(&lab)
+                    {
+                        lab_confounded = true;
+                        summary.lab_confounded_features.push(test.feature);
+                        summary.warnings.push(format!(
+                            "feature {}: lab {lab} read the carriers at all {} origins and none \
+                             of the comparison clades, so a calibration shift at that lab gives \
+                             the same result",
+                            test.feature,
+                            sides.len()
+                        ));
                     }
                 }
-            }
-            if labeled_origins > 0 && disjoint_origins * 2 > labeled_origins {
-                let shared_replicated = shared_deltas.len() >= config.min_origins
-                    && (shared_deltas.iter().sum::<f64>() / shared_deltas.len() as f64)
-                        * test.delta
-                        > 0.0;
-                if !shared_replicated {
-                    cross_lab_replicated = Some(false);
-                    summary.lab_confounded_features.push(test.feature);
-                    summary.warnings.push(format!(
-                        "feature {}: {disjoint_origins} of {labeled_origins} origins compare \
-                         carriers and controls from disjoint labs without sufficient within-lab \
-                         replication ({} shared-lab origin(s)), so inter-lab calibration drift \
-                         cannot be ruled out",
-                        test.feature,
-                        shared_deltas.len()
-                    ));
+                // Also catch partial cross-lab confounding where >=50% of
+                // lab-annotated origins compare carriers and controls from
+                // disjoint labs and the remaining shared-lab origins do not
+                // independently replicate the shift across at least
+                // `config.min_origins` concordant origins.
+                if !lab_confounded {
+                    let mut total_lab_origins = 0usize;
+                    let mut disjoint_origins = 0usize;
+                    let mut shared_deltas = Vec::new();
+                    for (_, with, without, contrast) in &sides {
+                        let (wl, _) = labs(with);
+                        let (wol, _) = labs(without);
+                        if !wl.is_empty() && !wol.is_empty() {
+                            total_lab_origins += 1;
+                            let overlaps = wl.iter().any(|l| wol.contains(l));
+                            if !overlaps {
+                                disjoint_origins += 1;
+                            } else {
+                                shared_deltas.push(contrast.delta);
+                            }
+                        }
+                    }
+                    if total_lab_origins > 0 && disjoint_origins * 2 >= total_lab_origins {
+                        let concordant_shared = shared_deltas
+                            .iter()
+                            .filter(|&&d| d * test.delta > 0.0)
+                            .count();
+                        let shared_replicated = concordant_shared >= config.min_origins
+                            && shared_deltas.iter().sum::<f64>() * test.delta > 0.0;
+                        if !shared_replicated {
+                            lab_confounded = true;
+                            cross_lab_replicated = Some(false);
+                            summary.lab_confounded_features.push(test.feature);
+                            summary.warnings.push(format!(
+                                "feature {}: {disjoint_origins} of {total_lab_origins} origins \
+                                 compare carriers and controls from disjoint labs without \
+                                 sufficient concordant within-lab replication \
+                                 ({concordant_shared} concordant of {} shared-lab origin(s)), so \
+                                 inter-lab calibration drift cannot be ruled out",
+                                test.feature,
+                                shared_deltas.len()
+                            ));
+                        }
+                    }
                 }
             }
         }
         if let Some(repeat) = &repeat {
             let deltas: Vec<f64> = sides
                 .iter()
-                .filter_map(|(_, with, without)| repeat.contrast(with, without))
+                .filter_map(|(_, with, without, _)| repeat.contrast(with, without))
                 .map(|c| c.delta)
                 .collect();
             let delta = (deltas.len() >= config.min_origins)
@@ -1406,7 +1531,7 @@ pub fn analyze(
                 same_direction: delta.is_some_and(|d| d * test.delta > 0.0),
             });
         }
-        findings.push(DeltaMicFinding {
+        let finding = DeltaMicFinding {
             feature: test.feature,
             delta_mic_log2: test.delta,
             se: test.se,
@@ -1418,9 +1543,19 @@ pub fn analyze(
             bundle_members,
             direction: Direction::of(test.delta),
             cross_lab_replicated,
-        });
+        };
+        if lab_confounded {
+            lab_confounded_findings.push(finding);
+        } else {
+            findings.push(finding);
+        }
     }
     findings.sort_by(|a, b| {
+        a.p_value
+            .total_cmp(&b.p_value)
+            .then(a.feature.cmp(&b.feature))
+    });
+    lab_confounded_findings.sort_by(|a, b| {
         a.p_value
             .total_cmp(&b.p_value)
             .then(a.feature.cmp(&b.feature))
@@ -1443,6 +1578,7 @@ pub fn analyze(
     Ok(DeltaMicReport {
         contract: CONTRACT,
         findings,
+        lab_confounded_findings,
         single_origin_bundles,
         pruned_samples,
         pruned_tips,
@@ -3011,12 +3147,17 @@ mod tests {
     fn lowered_plate_ceiling_keeps_the_attenuator_effect_size() {
         // With the top well at 2, most readings of the resistant clade are
         // "above 2". Counting those as 3, the next step up, pulls the
-        // difference toward zero. The censored fit does not.
+        // difference toward zero. On partially censored origins where at least
+        // one counted control reading falls on the plate, the censored fit
+        // recovers the true -3.8 shift; on completely off-plate control clades,
+        // `contrast` returns the conservative plate-edge bound without
+        // extrapolating past the ceiling.
         let options = Options {
             ceiling: 2.0,
             ..Options::default()
         };
-        let (mut censored, mut next_step) = (0.0, 0.0);
+        let (mut censored, mut identifiable_step, mut all_next_step) = (0.0, 0.0, 0.0);
+        let (mut n_identifiable, mut n_saturated_bound) = (0usize, 0usize);
         for seed in SEEDS {
             let sim = simulate(seed, &options);
             let report = sim.report(&DeltaMicConfig::default());
@@ -3041,17 +3182,139 @@ mod tests {
                 steps.sum::<f64>() / readings.len() as f64
             };
             for start in F12_STARTS {
+                let carriers = [start, start + 1];
+                let controls = [start + 2, start + 3];
+                let with = readings.side(&carriers);
+                let without = readings.side(&controls);
                 let contrast = readings
-                    .contrast(&[start, start + 1], &[start + 2, start + 3])
+                    .contrast(&carriers, &controls)
                     .expect("the carriers read on the plate");
-                censored += contrast.delta;
-                next_step += step_mean(start..start + 2) - step_mean(start + 2..start + 4);
+                let step = step_mean(start..start + 2) - step_mean(start + 2..start + 4);
+                all_next_step += step;
+                if with.off_plate == OffPlate::No && without.off_plate == OffPlate::No {
+                    censored += contrast.delta;
+                    identifiable_step += step;
+                    n_identifiable += 1;
+                } else {
+                    assert_eq!(without.off_plate, OffPlate::AllAbove);
+                    let expected = with.plate_edge - without.plate_edge;
+                    assert!(close(contrast.delta, expected, 1e-12));
+                    assert!(contrast.delta < 0.0);
+                    n_saturated_bound += 1;
+                }
             }
         }
         let origins = (SEEDS.len() * F12_STARTS.len()) as f64;
-        let (censored, next_step) = (censored / origins, next_step / origins);
+        assert!(n_identifiable >= 5 && n_saturated_bound >= 1);
+        let censored = censored / n_identifiable as f64;
+        let identifiable_step = identifiable_step / n_identifiable as f64;
+        let all_next_step = all_next_step / origins;
         assert!(close(censored, -3.8, 0.3), "censored {censored}");
-        assert!(next_step > -3.4, "next step {next_step}");
+        assert!(
+            identifiable_step > censored,
+            "next-step mean {identifiable_step} was not pulled closer to zero than {censored}"
+        );
+        assert!(all_next_step > -3.4, "next step {all_next_step}");
+    }
+
+    #[test]
+    fn contrast_rejects_overlapping_one_sided_censored_intervals() {
+        let above_2 = MicInterval {
+            lo: 2.0,
+            hi: f64::INFINITY,
+        };
+        let exact_3_4 = MicInterval { lo: 3.0, hi: 4.0 };
+        let at_most_8 = MicInterval {
+            lo: f64::NEG_INFINITY,
+            hi: 8.0,
+        };
+        let exact_1_2 = MicInterval { lo: 1.0, hi: 2.0 };
+        let at_most_4 = MicInterval {
+            lo: f64::NEG_INFINITY,
+            hi: 4.0,
+        };
+        let at_most_2 = MicInterval {
+            lo: f64::NEG_INFINITY,
+            hi: 2.0,
+        };
+        let readings = Readings {
+            by_tip: vec![
+                vec![(above_2, 1.0)],
+                vec![(exact_3_4, 1.0)],
+                vec![(at_most_8, 1.0)],
+                vec![(exact_1_2, 1.0)],
+                vec![(at_most_4, 1.0)],
+                vec![(at_most_2, 1.0)],
+                vec![(above_2, 1.0); 10],
+            ],
+            sigma: 0.7,
+        };
+
+        // Carrier (2.0, +inf) vs control (3.0, 4.0] overlaps and must return None.
+        assert!(readings.contrast(&[0], &[1]).is_none());
+        // Carrier (-inf, 8.0] vs control (1.0, 2.0] overlaps and must return None.
+        assert!(readings.contrast(&[2], &[3]).is_none());
+        // Symmetric reversals must also return None.
+        assert!(readings.contrast(&[1], &[0]).is_none());
+        assert!(readings.contrast(&[3], &[2]).is_none());
+        // Overlapping opposite-end censored clades: (2.0, +inf) vs (-inf, 4.0].
+        assert!(readings.contrast(&[0], &[4]).is_none());
+        assert!(readings.contrast(&[4], &[0]).is_none());
+        // Touching opposite-end boundary (2.0, +inf) vs (-inf, 2.0] has zero gap.
+        assert!(readings.contrast(&[0], &[5]).is_none());
+        // Larger off-plate clade (k = 10) still cannot override interval overlap.
+        assert!(readings.contrast(&[6], &[1]).is_none());
+    }
+
+    #[test]
+    fn contrast_strictly_ordered_one_sided_uses_conservative_plate_edge_bound() {
+        let above_8 = MicInterval {
+            lo: 8.0,
+            hi: f64::INFINITY,
+        };
+        let above_10 = MicInterval {
+            lo: 10.0,
+            hi: f64::INFINITY,
+        };
+        let exact_1_2 = MicInterval { lo: 1.0, hi: 2.0 };
+        let above_2_2 = MicInterval {
+            lo: 2.2,
+            hi: f64::INFINITY,
+        };
+        let at_most_neg_1_2 = MicInterval {
+            lo: f64::NEG_INFINITY,
+            hi: -1.2,
+        };
+        let readings = Readings {
+            by_tip: vec![
+                vec![(above_8, 1.0)],
+                vec![(above_8, 1.0); 10],
+                vec![(exact_1_2, 1.0)],
+                vec![(above_2_2, 1.0); 5],
+                vec![(at_most_neg_1_2, 1.0); 5],
+                vec![(above_8, 1.0), (above_10, 1.0)],
+            ],
+            sigma: 0.7,
+        };
+
+        let c1 = readings.contrast(&[0], &[2]).expect("k=1 ordered");
+        let c10 = readings.contrast(&[1], &[2]).expect("k=10 ordered");
+        assert!(close(c1.delta, 6.5, 1e-9));
+        assert!(close(c10.delta, 6.5, 1e-9));
+        assert!(close(c1.delta, c10.delta, 1e-12));
+        assert!(close(c1.variance, c10.variance, 1e-12));
+
+        // Reversing carrier and control flips the conservative bound cleanly.
+        let rev = readings.contrast(&[2], &[1]).expect("reversed ordered");
+        assert!(close(rev.delta, -6.5, 1e-9));
+
+        // Strictly ordered opposite-end clades use the exact plate-edge gap.
+        let opp = readings.contrast(&[3], &[4]).expect("opposite ends");
+        assert!(close(opp.delta, 3.4, 1e-9));
+
+        // Heterogeneous AllAbove plate edges use the conservative minimum lower bound.
+        let het = readings.contrast(&[5], &[2]).expect("mixed edges");
+        assert!(close(het.delta, 6.5, 1e-9));
     }
 
     #[test]
@@ -3108,8 +3371,13 @@ mod tests {
             let report = simulate(seed, &options).report(&DeltaMicConfig::default());
             // The marker has no effect. Lab 9 read all eight of its carrier
             // clades 1.5 dilutions high, and the data cannot tell that from
-            // a real shift, so it is called and flagged.
-            let marker = finding(&report, F_LAB);
+            // a real shift, so it is flagged and routed to
+            // `lab_confounded_findings` (excluded from `findings`).
+            let marker = report
+                .lab_confounded_findings
+                .iter()
+                .find(|f| f.feature == F_LAB)
+                .unwrap_or_else(|| panic!("seed {seed}: F_LAB was not routed to lab_confounded"));
             assert!(close(marker.delta_mic_log2, 1.5, 0.5), "seed {seed}");
             assert_eq!(marker.cross_lab_replicated, Some(false));
             let summary = &report.explanation1_vs_2_summary;
@@ -3121,11 +3389,256 @@ mod tests {
             let repeat = summary.repeat_plate.iter().find(|c| c.feature == F_LAB);
             assert!(repeat.is_some_and(|c| c.same_direction));
 
-            // The true features have origins at two labs and no warning.
+            // The true features have origins at two labs and no warning;
+            // F_LAB is excluded from `report.findings`.
             for feature in [F11, F12, F13] {
                 assert_eq!(finding(&report, feature).cross_lab_replicated, Some(true));
             }
-            assert_eq!(called(&report), vec![F11, F12, F13, F_LAB], "seed {seed}");
+            assert_eq!(called(&report), vec![F11, F12, F13], "seed {seed}");
+        }
+    }
+
+    #[test]
+    fn missing_lab_id_on_one_carrier_sample_keeps_lab_guard_active_and_warns() {
+        let options = Options {
+            lab_marker: true,
+            ..Options::default()
+        };
+        let mut sim = simulate(901, &options);
+        // Drop lab_id on a single carrier sample of F_LAB; the lab-confounding
+        // guard must still run on the remaining known lab_ids and emit an
+        // explicit missing-lab warning naming the missing-lab sample count.
+        sim.observations[F_LAB_STARTS[0] * PER_TIP].lab_id = None;
+        let report = sim.report(&DeltaMicConfig::default());
+
+        assert_eq!(called(&report), vec![F11, F12, F13]);
+        assert_eq!(report.lab_confounded_findings.len(), 1);
+        let marker = &report.lab_confounded_findings[0];
+        assert_eq!(marker.feature, F_LAB);
+        assert_eq!(marker.cross_lab_replicated, Some(false));
+        let summary = &report.explanation1_vs_2_summary;
+        assert_eq!(summary.single_lab_features, vec![F_LAB]);
+        assert_eq!(summary.lab_confounded_features, vec![F_LAB]);
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .any(|w| w.contains("feature 220: 1 sample(s)") && w.contains("lack lab_id")),
+            "expected missing-lab warning for 1 sample, got {:?}",
+            summary.warnings
+        );
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("feature 220: lab 9 read the carriers")),
+            "expected lab-confounding warning, got {:?}",
+            summary.warnings
+        );
+
+        // Also dropping lab_id on one control sample must still catch F_LAB and
+        // report 2 missing-lab samples.
+        sim.observations[(F_LAB_STARTS[0] + 2) * PER_TIP].lab_id = None;
+        let report2 = sim.report(&DeltaMicConfig::default());
+        assert_eq!(called(&report2), vec![F11, F12, F13]);
+        assert_eq!(report2.lab_confounded_findings.len(), 1);
+        assert_eq!(report2.lab_confounded_findings[0].feature, F_LAB);
+        assert!(
+            report2
+                .explanation1_vs_2_summary
+                .warnings
+                .iter()
+                .any(|w| w.contains("feature 220: 2 sample(s)") && w.contains("lack lab_id")),
+            "expected missing-lab warning for 2 samples, got {:?}",
+            report2.explanation1_vs_2_summary.warnings
+        );
+    }
+
+    #[test]
+    fn fifty_percent_lab_disjoint_origins_without_min_concordant_is_lab_confounded() {
+        // Balanced 8-tip tree: 4 sister pairs (0,1), (2,3), (4,5), (6,7).
+        // Feature 0 is gained independently at tips 0, 2, 4, 6 (4 origins):
+        //   - Origins 0 & 1 (tips 0 vs 1, 2 vs 3): carrier in Lab 1, control in Lab 0 (2 disjoint)
+        //   - Origin 2 (tips 4 vs 5): both in Lab 0 (shared-lab, concordant +5.0)
+        //   - Origin 3 (tips 6 vs 7): both in Lab 0 (shared-lab, discordant -0.1)
+        // Exactly 2 of 4 (50%) origins are lab-disjoint, with only 1 concordant
+        // within-lab origin (< min_origins = 2).
+        let tree = PhylogenyTree::balanced(8).unwrap();
+        let mut matrix = BitMatrix::with_cols(8);
+        matrix.push_row(Bits::from_indices(8, [0, 2, 4, 6]).words());
+
+        let obs = [
+            MicObservation {
+                tip: 0,
+                mic: MicInterval { lo: 4.0, hi: 5.0 },
+                rep2: None,
+                lab_id: Some(1),
+            },
+            MicObservation {
+                tip: 1,
+                mic: MicInterval { lo: -1.0, hi: 0.0 },
+                rep2: None,
+                lab_id: Some(0),
+            },
+            MicObservation {
+                tip: 2,
+                mic: MicInterval { lo: 4.0, hi: 5.0 },
+                rep2: None,
+                lab_id: Some(1),
+            },
+            MicObservation {
+                tip: 3,
+                mic: MicInterval { lo: -1.0, hi: 0.0 },
+                rep2: None,
+                lab_id: Some(0),
+            },
+            MicObservation {
+                tip: 4,
+                mic: MicInterval { lo: 4.0, hi: 5.0 },
+                rep2: None,
+                lab_id: Some(0),
+            },
+            MicObservation {
+                tip: 5,
+                mic: MicInterval { lo: -1.0, hi: 0.0 },
+                rep2: None,
+                lab_id: Some(0),
+            },
+            MicObservation {
+                tip: 6,
+                mic: MicInterval { lo: -1.1, hi: -0.1 },
+                rep2: None,
+                lab_id: Some(0),
+            },
+            MicObservation {
+                tip: 7,
+                mic: MicInterval { lo: -1.0, hi: 0.0 },
+                rep2: None,
+                lab_id: Some(0),
+            },
+        ];
+        let cfg = DeltaMicConfig {
+            min_origins: 2,
+            alpha: 0.10,
+            enable_outlier_pruning: false,
+            ..DeltaMicConfig::default()
+        };
+        let report = analyze(&tree, &matrix, &obs, &cfg).unwrap();
+
+        assert!(
+            report.findings.is_empty(),
+            "50%-disjoint lab-confounded feature must be excluded from report.findings, got {:?}",
+            report.findings
+        );
+        assert_eq!(report.lab_confounded_findings.len(), 1);
+        let confounded = &report.lab_confounded_findings[0];
+        assert_eq!(confounded.feature, 0);
+        assert_eq!(confounded.n_origins, 4);
+        assert_eq!(confounded.cross_lab_replicated, Some(false));
+        let summary = &report.explanation1_vs_2_summary;
+        assert_eq!(summary.lab_confounded_features, vec![0]);
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .any(|w| w.contains("2 of 4 origins compare")),
+            "expected 2 of 4 disjoint-origin warning, got {:?}",
+            summary.warnings
+        );
+
+        // Making the 2nd shared-lab origin concordant (+5.0) satisfies
+        // min_origins = 2 concordant within-lab origins, clearing it; raising
+        // min_origins to 3 catches it again at default alpha = 0.05.
+        let mut obs_replicated = obs;
+        obs_replicated[6].mic = MicInterval { lo: 4.0, hi: 5.0 };
+        let clear = analyze(&tree, &matrix, &obs_replicated, &cfg).unwrap();
+        assert_eq!(called(&clear), vec![0]);
+        assert!(clear.lab_confounded_findings.is_empty());
+        assert_eq!(clear.findings[0].cross_lab_replicated, Some(true));
+
+        let stricter_cfg = DeltaMicConfig {
+            min_origins: 3,
+            enable_outlier_pruning: false,
+            ..DeltaMicConfig::default()
+        };
+        let caught_at_3 = analyze(&tree, &matrix, &obs_replicated, &stricter_cfg).unwrap();
+        assert!(caught_at_3.findings.is_empty());
+        assert_eq!(caught_at_3.lab_confounded_findings.len(), 1);
+        let caught = &caught_at_3.lab_confounded_findings[0];
+        assert_eq!(caught.feature, 0);
+        assert_eq!(caught.cross_lab_replicated, Some(false));
+        let caught_summary = &caught_at_3.explanation1_vs_2_summary;
+        assert_eq!(caught_summary.lab_confounded_features, vec![0]);
+    }
+
+    #[test]
+    fn bit_packed_carrier_bits_match_slice_fitch_origins_and_sides() {
+        let check_all = |tree: &PhylogenyTree, carrier_bool: &[bool]| {
+            let carrier_bits = Bits::from_indices(
+                tree.n_tips(),
+                (0..tree.n_tips()).filter(|&tip| carrier_bool[tip]),
+            );
+            let from_slice = tree.fitch_origins(carrier_bool);
+            let from_bits = tree.fitch_origins_bits(&carrier_bits);
+            assert_eq!(from_bits, from_slice);
+            for origin in from_slice {
+                assert_eq!(
+                    tree.sides_bits(origin, &carrier_bits),
+                    tree.sides(origin, carrier_bool)
+                );
+            }
+        };
+
+        // Exhaustive check on balanced 4-tip tree (all 16 subsets).
+        let balanced4 = PhylogenyTree::balanced(4).unwrap();
+        for mask in 0usize..16 {
+            let carrier: Vec<bool> = (0..4).map(|tip| (mask >> tip) & 1 == 1).collect();
+            check_all(&balanced4, &carrier);
+        }
+
+        // Exhaustive check on 6-tip ladder tree (all 64 subsets).
+        let ladder6 = PhylogenyTree::from_parents(
+            6,
+            &[
+                Some(6),
+                Some(6),
+                Some(7),
+                Some(8),
+                Some(9),
+                Some(10),
+                Some(7),
+                Some(8),
+                Some(9),
+                Some(10),
+                None,
+            ],
+        )
+        .unwrap();
+        for mask in 0usize..64 {
+            let carrier: Vec<bool> = (0..6).map(|tip| (mask >> tip) & 1 == 1).collect();
+            check_all(&ladder6, &carrier);
+        }
+
+        // Multi-word (70 tips -> 2 u64 words with partial tail) boundary and
+        // random patterns.
+        let keep: Vec<bool> = (0..128).map(|tip| tip < 70).collect();
+        let full128 = PhylogenyTree::balanced(128).unwrap();
+        let (tree70, _) = full128.restrict(&keep).unwrap();
+        assert_eq!(tree70.n_tips(), 70);
+        check_all(&tree70, &[false; 70]);
+        check_all(&tree70, &[true; 70]);
+        let mut boundary = [false; 70];
+        for tip in [0, 63, 64, 69] {
+            boundary[tip] = true;
+        }
+        check_all(&tree70, &boundary);
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0xB175);
+        for density in [0.1, 0.3, 0.5, 0.8] {
+            for _ in 0..8 {
+                let carrier: Vec<bool> = (0..70).map(|_| rng.random_bool(density)).collect();
+                check_all(&tree70, &carrier);
+            }
         }
     }
 
@@ -3144,6 +3657,7 @@ mod tests {
         assert_eq!(first, run());
         assert_eq!(first, run());
         assert!(first.starts_with("{\"contract\":\"grm-delta-mic-sister-v1\",\"findings\":["));
+        assert!(first.contains("\"lab_confounded_findings\":["));
         assert!(first.contains("\"single_origin_bundles\":["));
         assert!(first.contains("\"identifiable_single_locus\":false"));
     }

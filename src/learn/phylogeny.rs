@@ -125,6 +125,23 @@ enum RawNode {
     Internal(Vec<RawNode>),
 }
 
+impl Drop for RawNode {
+    fn drop(&mut self) {
+        let RawNode::Internal(children) = self else {
+            return;
+        };
+        if children.is_empty() {
+            return;
+        }
+        let mut stack = std::mem::take(children);
+        while let Some(mut node) = stack.pop() {
+            if let RawNode::Internal(grandchildren) = &mut node {
+                stack.append(grandchildren);
+            }
+        }
+    }
+}
+
 struct NewickParser<'a> {
     src: &'a str,
     pos: usize,
@@ -223,8 +240,8 @@ impl<'a> NewickParser<'a> {
         Ok(Some(self.src[start..self.pos].to_string()))
     }
 
-    /// Parses an optional `:branch_length` and validates that it is a finite
-    /// floating-point number.
+    /// Parses an optional `:branch_length` and validates that it is a finite,
+    /// non-negative floating-point number.
     fn parse_optional_branch_length(&mut self) -> Result<Option<f64>> {
         self.skip_ws_and_comments()?;
         if self.peek() != Some(':') {
@@ -249,8 +266,8 @@ impl<'a> NewickParser<'a> {
             format!("invalid branch length {raw:?} after ':' at byte {colon_pos}")
         })?;
         ensure!(
-            value.is_finite(),
-            "non-finite branch length {raw:?} after ':' at byte {colon_pos}"
+            value.is_finite() && value >= 0.0,
+            "negative or non-finite branch length {raw:?} after ':' at byte {colon_pos}"
         );
         Ok(Some(value))
     }
@@ -789,6 +806,57 @@ mod tests {
         assert_eq!(parsed.tree.n_tips(), n);
         assert_eq!(parsed.resolved_polytomies, 0);
         assert_eq!(parsed.tree.sibling(0), Some(1));
+    }
+
+    #[test]
+    fn parse_newick_deep_caterpillar_parses_and_drops_without_stack_overflow() {
+        use std::fmt::Write as _;
+
+        let n = 20_000;
+        let mut s = String::with_capacity(n * 8);
+        for _ in 0..n - 1 {
+            s.push('(');
+        }
+        s.push_str("t0");
+        for i in 1..n {
+            write!(s, ",t{i})").unwrap();
+        }
+        s.push(';');
+        let raw = NewickParser::new(&s).parse_root().unwrap();
+        drop(raw);
+        let parsed = parse_newick(&s).unwrap();
+        assert_eq!(parsed.tree.n_tips(), n);
+        assert_eq!(parsed.resolved_polytomies, 0);
+        assert_eq!(parsed.tree.sibling(0), Some(1));
+        drop(parsed);
+    }
+
+    #[test]
+    fn parse_newick_rejects_negative_branch_lengths_and_accepts_zero() {
+        for (label, bad) in [
+            ("negative_leaf_branch_len", "(A:-0.1,B:0.1);"),
+            (
+                "negative_internal_branch_len",
+                "((A:0.1,B:0.1):-0.2,C:0.3);",
+            ),
+            ("negative_sci_branch_len", "(A:-1e-6,B:0.1);"),
+            ("neg_inf_branch_len", "(A:-inf,B:0.1);"),
+        ] {
+            let err = parse_newick(bad).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("negative or non-finite branch length"),
+                "expected negative branch length error for {label}, got {msg:?}"
+            );
+        }
+
+        let zero_leaf = parse_newick("(A:0.0,B:0.0);").unwrap();
+        assert_eq!(zero_leaf.tree.n_tips(), 2);
+        assert_eq!(zero_leaf.tip_names, vec!["A", "B"]);
+
+        let zero_internal = parse_newick("((A:0.0,B:0.0):0.0,C:0.0);").unwrap();
+        assert_eq!(zero_internal.tree.n_tips(), 3);
+        assert_eq!(zero_internal.tip_names, vec!["A", "B", "C"]);
     }
 
     #[test]
