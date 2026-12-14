@@ -840,6 +840,46 @@ enum Command {
         #[arg(long, default_value_t = 8640)]
         port: u16,
     },
+    /// Run opt-in clinical MIC data-forensics audit (mislabeled disc zones,
+    /// constant scale multipliers, ordinal SIR codes, implicit strip ceilings,
+    /// silent intermediate collapse, and ECOFF borderline jitter PPV) and
+    /// optionally write harmonized 1x MIC records.
+    MicAudit {
+        /// Input MIC records file (TSV with header or JSONL, plain or `.gz`).
+        #[arg(long)]
+        input: PathBuf,
+        /// Output path for the deterministic `ForensicsReport` JSON.
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional second TSV/JSONL cohort (e.g. binary-collapsed downstream
+        /// calls) matched on `sample_id` to audit silent `I -> R`/`I -> S`
+        /// collapse against `--input`.
+        #[arg(long)]
+        compare_input: Option<PathBuf>,
+        /// Optional ECOFF concentration in mg/L (positive finite float) to run
+        /// the borderline jitter and single-test PPV inflation audit.
+        #[arg(long, allow_negative_numbers = true)]
+        ecoff: Option<f64>,
+        /// Laboratory repeatability jitter standard deviation in log2
+        /// dilutions (used with `--ecoff`).
+        #[arg(
+            long,
+            default_value_t = grm::mic_forensics::DEFAULT_SIGMA_LAB,
+            allow_negative_numbers = true
+        )]
+        sigma_lab: f64,
+        /// Optional output TSV path for harmonized MIC records.
+        #[arg(long)]
+        harmonized_out: Option<PathBuf>,
+        /// Comma-separated candidate scale multipliers tested for constant
+        /// scale-shift detection.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_values_t = grm::mic_forensics::DEFAULT_SCALE_FACTORS.to_vec()
+        )]
+        scale_factors: Vec<f64>,
+    },
     /// Count canonical k-mers (`k = 5..=64`) and archive, expand, preflight,
     /// inspect, convert (`convert-v1`), combine (`op`), export
     /// (`matrix-export`), build core panels (`build-core-panel`), and extract
@@ -1457,8 +1497,66 @@ fn run(cli: Cli) -> Result<()> {
         } => research(&layout, &revision5_reports, &out),
         Command::Dedup { what } => dedup_cmd(what),
         Command::Serve { app, port } => grm::serve::serve(&app, &layout.root.join("report"), port),
+        Command::MicAudit {
+            input,
+            out,
+            compare_input,
+            ecoff,
+            sigma_lab,
+            harmonized_out,
+            scale_factors,
+        } => mic_audit_cmd(
+            &input,
+            &out,
+            compare_input.as_deref(),
+            ecoff,
+            sigma_lab,
+            harmonized_out.as_deref(),
+            scale_factors,
+        ),
         Command::Kcount(args) => grm::kcount::run_cli(args),
     }
+}
+
+fn mic_audit_cmd(
+    input: &std::path::Path,
+    out: &std::path::Path,
+    compare_input: Option<&std::path::Path>,
+    ecoff: Option<f64>,
+    sigma_lab: f64,
+    harmonized_out: Option<&std::path::Path>,
+    scale_factors: Vec<f64>,
+) -> Result<()> {
+    let records = grm::mic_forensics::read_audit_records(input)?;
+    let compare_records = compare_input
+        .map(grm::mic_forensics::read_audit_records)
+        .transpose()?;
+    let cfg = grm::mic_forensics::AuditConfig {
+        candidate_scale_factors: scale_factors,
+        ecoff_mg_l: ecoff,
+        sigma_lab,
+    };
+    let report =
+        grm::mic_forensics::run_forensics_audit(&records, compare_records.as_deref(), &cfg)?;
+    grm::mic_forensics::write_forensics_report(out, &report)?;
+    if let Some(harm_path) = harmonized_out {
+        let harmonized = grm::mic_forensics::harmonize_mic_records(&records, &report);
+        grm::mic_forensics::write_harmonized_tsv(harm_path, &harmonized)?;
+    }
+    let s = &report.summary;
+    eprintln!(
+        "mic-audit: {} records across {} strata -> clean={} (disc_zones={}, scale_shifts={}, ordinal_sir={}, implicit_ceilings={}, i_collapse={}) written to {}",
+        s.total_records,
+        s.strata_audited,
+        s.clean,
+        s.disc_zone_findings,
+        s.scale_multiplier_findings,
+        s.ordinal_sir_findings,
+        s.implicit_ceiling_findings,
+        s.intermediate_collapse_detected,
+        out.display()
+    );
+    Ok(())
 }
 
 fn dedup_cmd(what: Dedup) -> Result<()> {
@@ -7929,6 +8027,227 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mic_audit_cli_tsv_ecoff_harmonized_and_compare_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let tsv_path = dir.path().join("surveillance.tsv");
+        let mut tsv =
+            String::from("sample_id\tcountry\tmethod\traw_mic_str\treported_sir\twgs_sir\n");
+        // Clean USA 1x broth microdilution around ECOFF=1.0 mg/L
+        for (i, &(mic, call)) in [
+            ("0.25", "S"),
+            ("0.5", "S"),
+            ("0.5", "S"),
+            ("0.5", "S"),
+            ("1", "S"),
+            ("1", "S"),
+            ("2", "R"),
+            ("4", "R"),
+        ]
+        .iter()
+        .cycle()
+        .take(40)
+        .enumerate()
+        {
+            tsv.push_str(&format!(
+                "USA_{i:03}\tUSA\tBROTH MICRODILUTION\t{mic}\t{call}\t{call}\n"
+            ));
+        }
+        // India 20x VITEK-2 scale shift
+        for (i, &(mic, call)) in [
+            ("<10", "S"),
+            ("20", "S"),
+            ("40", "R"),
+            ("80", "R"),
+            ("160", "R"),
+            (">320", "R"),
+        ]
+        .iter()
+        .cycle()
+        .take(24)
+        .enumerate()
+        {
+            tsv.push_str(&format!(
+                "IND_{i:03}\tIndia\tVITEK 2\t{mic}\t{call}\t{call}\n"
+            ));
+        }
+        // Poland mislabeled disc-diffusion zone diameters
+        for (i, &(mm, call)) in [
+            ("6", "R"),
+            ("7", "R"),
+            ("9", "R"),
+            ("10", "R"),
+            ("11", "R"),
+            ("26", "S"),
+            ("27", "S"),
+            ("29", "S"),
+            ("31", "S"),
+            ("34", "S"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            tsv.push_str(&format!(
+                "POL_{i:02}\tPoland\tAGAR DILUTION\t{mm}\t{call}\t{call}\n"
+            ));
+        }
+        std::fs::write(&tsv_path, &tsv).unwrap();
+
+        let report_path = dir.path().join("out/report.json");
+        let harm_path = dir.path().join("out/harmonized.tsv");
+
+        run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            tsv_path.to_str().unwrap(),
+            "--out",
+            report_path.to_str().unwrap(),
+            "--ecoff",
+            "1.0",
+            "--sigma-lab",
+            "0.85",
+            "--harmonized-out",
+            harm_path.to_str().unwrap(),
+        ])
+        .unwrap())
+        .unwrap();
+
+        let report_bytes_1 = std::fs::read(&report_path).unwrap();
+        let report: grm::mic_forensics::ForensicsReport =
+            serde_json::from_slice(&report_bytes_1).unwrap();
+        assert_eq!(report.schema, grm::mic_forensics::REPORT_SCHEMA);
+        assert!(!report.summary.clean);
+        assert_eq!(report.summary.disc_zone_findings, 1);
+        assert_eq!(report.summary.scale_multiplier_findings, 1);
+        assert!((report.scale_multipliers[0].detected_factor - 20.0).abs() < 1e-9);
+        let ecoff = report.ecoff_jitter.as_ref().expect("ecoff_jitter");
+        // Poland's 10 quarantined rows are excluded from ECOFF audit (40 USA + 24 rescaled India = 64).
+        assert_eq!(ecoff.n_total, 64);
+        assert!((ecoff.sigma_lab - 0.85).abs() < 1e-9);
+        assert!(ecoff.single_test_ppv.unwrap() < 1.0);
+
+        // Harmonized TSV exists with header + 74 rows.
+        let harm_text = std::fs::read_to_string(&harm_path).unwrap();
+        let harm_lines: Vec<&str> = harm_text.lines().collect();
+        assert_eq!(harm_lines.len(), 1 + 40 + 24 + 10);
+        assert!(harm_text.contains("quarantined_disc_zone"));
+        assert!(harm_text.contains("rescaled_mic"));
+
+        // Re-running produces byte-identical JSON.
+        run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            tsv_path.to_str().unwrap(),
+            "--out",
+            report_path.to_str().unwrap(),
+            "--ecoff",
+            "1.0",
+            "--sigma-lab",
+            "0.85",
+        ])
+        .unwrap())
+        .unwrap();
+        let report_bytes_2 = std::fs::read(&report_path).unwrap();
+        assert_eq!(report_bytes_1, report_bytes_2);
+    }
+
+    #[test]
+    fn mic_audit_cli_jsonl_and_intermediate_collapse_comparison() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig_path = dir.path().join("cryptic_orig.jsonl");
+        let coll_path = dir.path().join("cryptic_collapsed.jsonl");
+        let report_path = dir.path().join("collapse_report.json");
+
+        let mut orig = String::new();
+        let mut coll = String::new();
+        for i in 0..20 {
+            orig.push_str(&format!(
+                "{{\"sample_id\":\"S_{i:02}\",\"group\":\"CRyPTIC\",\"method\":\"UKMYC\",\"raw_mic_str\":\"0.05\",\"reported_sir\":\"S\"}}\n"
+            ));
+            coll.push_str(&format!(
+                "{{\"sample_id\":\"S_{i:02}\",\"group\":\"CRyPTIC\",\"method\":\"UKMYC\",\"raw_mic_str\":\"0.05\",\"reported_sir\":\"S\"}}\n"
+            ));
+        }
+        for i in 0..12 {
+            let mic = if i % 2 == 0 { "0.2" } else { "0.4" };
+            orig.push_str(&format!(
+                "{{\"sample_id\":\"I_{i:02}\",\"group\":\"CRyPTIC\",\"method\":\"UKMYC\",\"raw_mic_str\":\"{mic}\",\"reported_sir\":\"I\"}}\n"
+            ));
+            coll.push_str(&format!(
+                "{{\"sample_id\":\"I_{i:02}\",\"group\":\"CRyPTIC\",\"method\":\"UKMYC\",\"raw_mic_str\":\"{mic}\",\"reported_sir\":\"R\"}}\n"
+            ));
+        }
+        for i in 0..20 {
+            orig.push_str(&format!(
+                "{{\"sample_id\":\"R_{i:02}\",\"group\":\"CRyPTIC\",\"method\":\"UKMYC\",\"raw_mic_str\":\"3.2\",\"reported_sir\":\"R\"}}\n"
+            ));
+            coll.push_str(&format!(
+                "{{\"sample_id\":\"R_{i:02}\",\"group\":\"CRyPTIC\",\"method\":\"UKMYC\",\"raw_mic_str\":\"3.2\",\"reported_sir\":\"R\"}}\n"
+            ));
+        }
+        std::fs::write(&orig_path, orig).unwrap();
+        std::fs::write(&coll_path, coll).unwrap();
+
+        run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            orig_path.to_str().unwrap(),
+            "--compare-input",
+            coll_path.to_str().unwrap(),
+            "--out",
+            report_path.to_str().unwrap(),
+        ])
+        .unwrap())
+        .unwrap();
+
+        let report: grm::mic_forensics::ForensicsReport =
+            serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
+        assert!(report.summary.intermediate_collapse_detected);
+        let ic = report.intermediate_collapse.as_ref().unwrap();
+        assert_eq!(ic.n_i_collapsed_to_r, 12);
+        assert!(ic.silent_i_to_r_collapse);
+        assert!((ic.i_to_r_collapse_rate - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn mic_audit_cli_rejects_invalid_ecoff_and_sigma() {
+        let dir = tempfile::tempdir().unwrap();
+        let tsv_path = dir.path().join("tiny.tsv");
+        let report_path = dir.path().join("out.json");
+        std::fs::write(&tsv_path, "sample_id\tmic\ns1\t1\n").unwrap();
+
+        let bad_ecoff = run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            tsv_path.to_str().unwrap(),
+            "--out",
+            report_path.to_str().unwrap(),
+            "--ecoff",
+            "0.0",
+        ])
+        .unwrap());
+        assert!(bad_ecoff.is_err());
+
+        let bad_sigma = run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            tsv_path.to_str().unwrap(),
+            "--out",
+            report_path.to_str().unwrap(),
+            "--ecoff",
+            "1.0",
+            "--sigma-lab",
+            "-0.5",
+        ])
+        .unwrap());
+        assert!(bad_sigma.is_err());
     }
 
     #[test]
