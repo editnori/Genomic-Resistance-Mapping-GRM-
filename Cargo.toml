@@ -39,6 +39,11 @@ path = "scripts/lasso-scan/main.rs"
 name = "learner-crosscheck"
 path = "scripts/learner-crosscheck/main.rs"
 
+# Real-cohort head-to-head benchmark runner comparing rev14 baselines and v16 arms.
+[[example]]
+name = "v16-bench"
+path = "scripts/v16-bench/main.rs"
+
 [profile.release]
 opt-level = 3
 lto = "thin"
