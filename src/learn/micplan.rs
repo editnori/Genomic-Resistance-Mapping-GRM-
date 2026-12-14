@@ -251,6 +251,10 @@ pub struct TobitReFold {
     pub sigma: f64,
     pub sigma_site: f64,
     pub sigma_lineage: f64,
+    #[serde(default)]
+    pub site_at_boundary: bool,
+    #[serde(default)]
+    pub lineage_at_boundary: bool,
     pub sigma_resid: Vec<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub quality_counts: Vec<usize>,
@@ -894,6 +898,40 @@ fn build_standardized_fixed_matrix(
     (x_fixed, p)
 }
 
+fn is_valid_tobit_l2(model: &tobit_mic::TobitL2Model) -> bool {
+    model.converged
+        && model.intercept.is_finite()
+        && model.log_sigma.is_finite()
+        && model.sigma.is_finite()
+        && model.sigma > 0.0
+        && model.weights.iter().all(|v| v.is_finite())
+        && model.means.iter().all(|v| v.is_finite())
+        && model.inv_stds.iter().all(|v| v.is_finite())
+}
+
+fn is_valid_tobit_re(model: &tobit_mic::CrossedReTobitModel) -> bool {
+    let marginal = model.marginal_sigma();
+    let s_res = &model.sigma_resid;
+    model.converged
+        && model.beta.iter().all(|v| v.is_finite())
+        && model.u_site.iter().all(|v| v.is_finite())
+        && model.v_lin.iter().all(|v| v.is_finite())
+        && model.sigma_site.is_finite()
+        && model.sigma_site >= 0.0
+        && model.sigma_lineage.is_finite()
+        && model.sigma_lineage >= 0.0
+        && model.sigma_resid_pooled.is_finite()
+        && model.sigma_resid_pooled > 0.0
+        && !s_res.is_empty()
+        && s_res.iter().all(|&s| s.is_finite() && s > 0.0)
+        && marginal.is_finite()
+        && marginal > 0.0
+}
+
+fn finite_on_mask(pred: &[f64], mask: &Bits) -> bool {
+    mask.iter_ones().all(|i| pred[i].is_finite())
+}
+
 impl FoldCtx<'_> {
     fn fit_censored(
         &self,
@@ -1056,7 +1094,13 @@ impl FoldCtx<'_> {
             let mut best_tobit: Option<TobitCandidate> = None;
             for &lambda in &TOBIT_LAMBDAS {
                 let model = tobit_mic::fit_tobit_l2(cx, self.lo, self.hi, &fit_m, feats, lambda);
+                if !is_valid_tobit_l2(&model) {
+                    continue;
+                }
                 let pred = model.predict_mu(cx);
+                if !finite_on_mask(&pred, &val) {
+                    continue;
+                }
                 let val_nll = model.mean_censored_nll(self.lo, self.hi, &pred, &val);
                 if val_nll.is_finite() && best_tobit.as_ref().is_none_or(|b| val_nll < b.2) {
                     best_tobit = Some((
@@ -1072,43 +1116,57 @@ impl FoldCtx<'_> {
             }
             match best_tobit {
                 Some((lambda, sigma, val_nll, features_used, iterations, converged, pred)) => {
-                    let test_nll =
-                        tobit_mic::mean_censored_nll(self.lo, self.hi, &pred, sigma, test);
-                    let ea_1dil =
-                        tobit_mic::essential_agreement_1dil(&pred, self.value, self.censor, test);
-                    let censored_rmse =
-                        tobit_mic::censored_rmse_mic(&pred, self.value, self.censor, test);
-                    let breakpoint_portability = fold.breakpoint.map_or_else(Vec::new, |bp| {
-                        tobit_mic::evaluate_breakpoint_portability(
+                    let test_finite = finite_on_mask(&pred, test);
+                    let test_nll = if test_finite {
+                        tobit_mic::mean_censored_nll(self.lo, self.hi, &pred, sigma, test)
+                    } else {
+                        f64::NAN
+                    };
+                    if !test_finite || !test_nll.is_finite() {
+                        out.tobit_unavailable = Some(format!(
+                            "fold {f}'s Tobit fit produced non-finite test output"
+                        ));
+                    } else {
+                        let ea_1dil = tobit_mic::essential_agreement_1dil(
                             &pred,
-                            sigma,
                             self.value,
                             self.censor,
                             test,
-                            bp.r_above,
-                            &BREAKPOINT_SHIFTS,
-                        )
-                    });
-                    fold.tobit = Some(TobitFold {
-                        candidates: cx.rows,
-                        features_used,
-                        lambda,
-                        sigma,
-                        iterations,
-                        converged,
-                        val_nll,
-                        test_nll,
-                        ea_1dil,
-                        censored_rmse,
-                        breakpoint_portability,
-                        holdout: holdout_info.clone(),
-                        screen: Some(screen_stats.clone()),
-                    });
-                    test.iter_ones().for_each(|i| out.tobit[i] = Some(pred[i]));
+                        );
+                        let censored_rmse =
+                            tobit_mic::censored_rmse_mic(&pred, self.value, self.censor, test);
+                        let breakpoint_portability = fold.breakpoint.map_or_else(Vec::new, |bp| {
+                            tobit_mic::evaluate_breakpoint_portability(
+                                &pred,
+                                sigma,
+                                self.value,
+                                self.censor,
+                                test,
+                                bp.r_above,
+                                &BREAKPOINT_SHIFTS,
+                            )
+                        });
+                        fold.tobit = Some(TobitFold {
+                            candidates: cx.rows,
+                            features_used,
+                            lambda,
+                            sigma,
+                            iterations,
+                            converged,
+                            val_nll,
+                            test_nll,
+                            ea_1dil,
+                            censored_rmse,
+                            breakpoint_portability,
+                            holdout: holdout_info.clone(),
+                            screen: Some(screen_stats.clone()),
+                        });
+                        test.iter_ones().for_each(|i| out.tobit[i] = Some(pred[i]));
+                    }
                 }
                 None => {
                     out.tobit_unavailable = Some(format!(
-                        "fold {f}'s Tobit fits produced no finite validation NLL"
+                        "fold {f}'s Tobit fits produced no converged finite model"
                     ));
                 }
             }
@@ -1328,7 +1386,13 @@ impl FoldCtx<'_> {
                     let model = tobit_mic::fit_tobit_l2(
                         amr_cx, self.lo, self.hi, &fit_m, &amr_feats, lambda,
                     );
+                    if !is_valid_tobit_l2(&model) {
+                        continue;
+                    }
                     let pred = model.predict_mu(amr_cx);
+                    if !finite_on_mask(&pred, &val) {
+                        continue;
+                    }
                     let val_nll = model.mean_censored_nll(self.lo, self.hi, &pred, &val);
                     if val_nll.is_finite() && best_tobit_amr.as_ref().is_none_or(|b| val_nll < b.2)
                     {
@@ -1345,48 +1409,59 @@ impl FoldCtx<'_> {
                 }
                 match best_tobit_amr {
                     Some((lambda, sigma, val_nll, features_used, iterations, converged, pred)) => {
-                        let test_nll =
-                            tobit_mic::mean_censored_nll(self.lo, self.hi, &pred, sigma, test);
-                        let ea_1dil = tobit_mic::essential_agreement_1dil(
-                            &pred,
-                            self.value,
-                            self.censor,
-                            test,
-                        );
-                        let censored_rmse =
-                            tobit_mic::censored_rmse_mic(&pred, self.value, self.censor, test);
-                        let breakpoint_portability = fold.breakpoint.map_or_else(Vec::new, |bp| {
-                            tobit_mic::evaluate_breakpoint_portability(
+                        let test_finite = finite_on_mask(&pred, test);
+                        let test_nll = if test_finite {
+                            tobit_mic::mean_censored_nll(self.lo, self.hi, &pred, sigma, test)
+                        } else {
+                            f64::NAN
+                        };
+                        if !test_finite || !test_nll.is_finite() {
+                            out.tobit_amr_unavailable = Some(format!(
+                                "fold {f}'s Tobit-AMR fit produced non-finite test output"
+                            ));
+                        } else {
+                            let ea_1dil = tobit_mic::essential_agreement_1dil(
                                 &pred,
-                                sigma,
                                 self.value,
                                 self.censor,
                                 test,
-                                bp.r_above,
-                                &BREAKPOINT_SHIFTS,
-                            )
-                        });
-                        fold.tobit_amr = Some(TobitFold {
-                            candidates: amr_cx.rows,
-                            features_used,
-                            lambda,
-                            sigma,
-                            iterations,
-                            converged,
-                            val_nll,
-                            test_nll,
-                            ea_1dil,
-                            censored_rmse,
-                            breakpoint_portability,
-                            holdout: holdout_info.clone(),
-                            screen: amr_screen_stats,
-                        });
-                        test.iter_ones()
-                            .for_each(|i| out.tobit_amr[i] = Some(pred[i]));
+                            );
+                            let censored_rmse =
+                                tobit_mic::censored_rmse_mic(&pred, self.value, self.censor, test);
+                            let breakpoint_portability =
+                                fold.breakpoint.map_or_else(Vec::new, |bp| {
+                                    tobit_mic::evaluate_breakpoint_portability(
+                                        &pred,
+                                        sigma,
+                                        self.value,
+                                        self.censor,
+                                        test,
+                                        bp.r_above,
+                                        &BREAKPOINT_SHIFTS,
+                                    )
+                                });
+                            fold.tobit_amr = Some(TobitFold {
+                                candidates: amr_cx.rows,
+                                features_used,
+                                lambda,
+                                sigma,
+                                iterations,
+                                converged,
+                                val_nll,
+                                test_nll,
+                                ea_1dil,
+                                censored_rmse,
+                                breakpoint_portability,
+                                holdout: holdout_info.clone(),
+                                screen: amr_screen_stats,
+                            });
+                            test.iter_ones()
+                                .for_each(|i| out.tobit_amr[i] = Some(pred[i]));
+                        }
                     }
                     None => {
                         out.tobit_amr_unavailable = Some(format!(
-                            "fold {f}'s Tobit-AMR fits produced no finite validation NLL"
+                            "fold {f}'s Tobit-AMR fits produced no converged finite model"
                         ));
                     }
                 }
@@ -1449,6 +1524,7 @@ impl FoldCtx<'_> {
                 let re_cfg = CrossedReConfig {
                     fixed_ridge: lambda * m_fit,
                     unpenalized_intercept: true,
+                    collinear_ridge: false,
                     ..Default::default()
                 };
                 let model = tobit_mic::fit_tobit_re_crossed_with_config(
@@ -1461,7 +1537,13 @@ impl FoldCtx<'_> {
                     &fit_m,
                     &re_cfg,
                 );
+                if !is_valid_tobit_re(&model) {
+                    continue;
+                }
                 let pred = model.predict_population_mu(&x_fixed);
+                if !finite_on_mask(&pred, &val) {
+                    continue;
+                }
                 let val_nll = if model.sigma_resid.len() > 1 {
                     let sigmas: Vec<f64> = quality_codes
                         .iter()
@@ -1486,7 +1568,10 @@ impl FoldCtx<'_> {
             match best_re {
                 Some((lambda, val_nll, model, pred)) => {
                     let sigma_marg = model.marginal_sigma();
-                    let test_nll = if model.sigma_resid.len() > 1 {
+                    let test_finite = finite_on_mask(&pred, test);
+                    let test_nll = if !test_finite {
+                        f64::NAN
+                    } else if model.sigma_resid.len() > 1 {
                         let sigmas: Vec<f64> = quality_codes
                             .iter()
                             .map(|&q| model.marginal_sigma_for_quality(q))
@@ -1497,53 +1582,65 @@ impl FoldCtx<'_> {
                     } else {
                         tobit_mic::mean_censored_nll(self.lo, self.hi, &pred, sigma_marg, test)
                     };
-                    let ea_1dil =
-                        tobit_mic::essential_agreement_1dil(&pred, self.value, self.censor, test);
-                    let censored_rmse =
-                        tobit_mic::censored_rmse_mic(&pred, self.value, self.censor, test);
-                    let breakpoint_portability = fold.breakpoint.map_or_else(Vec::new, |bp| {
-                        tobit_mic::evaluate_breakpoint_portability(
+                    if !test_finite || !test_nll.is_finite() {
+                        out.tobit_re_unavailable = Some(format!(
+                            "fold {f}'s Tobit-RE fit produced non-finite test output"
+                        ));
+                    } else {
+                        let ea_1dil = tobit_mic::essential_agreement_1dil(
                             &pred,
-                            sigma_marg,
                             self.value,
                             self.censor,
                             test,
-                            bp.r_above,
-                            &BREAKPOINT_SHIFTS,
-                        )
-                    });
-                    fold.tobit_re = Some(TobitReFold {
-                        candidates: src_cx.rows,
-                        features_used,
-                        lambda,
-                        sigma: sigma_marg,
-                        sigma_site: model.sigma_site,
-                        sigma_lineage: model.sigma_lineage,
-                        sigma_resid: model.sigma_resid,
-                        quality_counts: model.quality_counts,
-                        quality_pooled: model.quality_pooled,
-                        site_icc: model.site_icc,
-                        lineage_icc: model.lineage_icc,
-                        n_sites_fit: model.site_levels.len(),
-                        n_lineages_fit: model.lineage_levels.len(),
-                        iterations: model.iters,
-                        converged: model.converged,
-                        aliasing_warning: model.aliasing_warning,
-                        collinear_fixed_warning: model.collinear_fixed_warning,
-                        val_nll,
-                        test_nll,
-                        ea_1dil,
-                        censored_rmse,
-                        breakpoint_portability,
-                        holdout: holdout_info,
-                        screen: re_screen_stats,
-                    });
-                    test.iter_ones()
-                        .for_each(|i| out.tobit_re[i] = Some(pred[i]));
+                        );
+                        let censored_rmse =
+                            tobit_mic::censored_rmse_mic(&pred, self.value, self.censor, test);
+                        let breakpoint_portability = fold.breakpoint.map_or_else(Vec::new, |bp| {
+                            tobit_mic::evaluate_breakpoint_portability(
+                                &pred,
+                                sigma_marg,
+                                self.value,
+                                self.censor,
+                                test,
+                                bp.r_above,
+                                &BREAKPOINT_SHIFTS,
+                            )
+                        });
+                        fold.tobit_re = Some(TobitReFold {
+                            candidates: src_cx.rows,
+                            features_used,
+                            lambda,
+                            sigma: sigma_marg,
+                            sigma_site: model.sigma_site,
+                            sigma_lineage: model.sigma_lineage,
+                            site_at_boundary: model.site_at_boundary,
+                            lineage_at_boundary: model.lineage_at_boundary,
+                            sigma_resid: model.sigma_resid,
+                            quality_counts: model.quality_counts,
+                            quality_pooled: model.quality_pooled,
+                            site_icc: model.site_icc,
+                            lineage_icc: model.lineage_icc,
+                            n_sites_fit: model.site_levels.len(),
+                            n_lineages_fit: model.lineage_levels.len(),
+                            iterations: model.iters,
+                            converged: model.converged,
+                            aliasing_warning: model.aliasing_warning,
+                            collinear_fixed_warning: model.collinear_fixed_warning,
+                            val_nll,
+                            test_nll,
+                            ea_1dil,
+                            censored_rmse,
+                            breakpoint_portability,
+                            holdout: holdout_info,
+                            screen: re_screen_stats,
+                        });
+                        test.iter_ones()
+                            .for_each(|i| out.tobit_re[i] = Some(pred[i]));
+                    }
                 }
                 None => {
                     out.tobit_re_unavailable = Some(format!(
-                        "fold {f}'s Tobit-RE fits produced no finite validation NLL"
+                        "fold {f}'s Tobit-RE fits produced no converged finite model"
                     ));
                 }
             }
@@ -4352,5 +4449,191 @@ mod tests {
             fa.tobit_re.as_ref().unwrap().val_nll.to_bits(),
             fb.tobit_re.as_ref().unwrap().val_nll.to_bits()
         );
+    }
+
+    #[test]
+    fn tobit_arms_mark_degenerate_and_non_converged_fits_unavailable_and_report_boundary() {
+        // 1. Degenerate all-one-sided training fold (60 Exact test rows clear MIN_EXACT=50,
+        // 100 AtMost(-2) training rows have no finite Tobit MLE) must mark tobit, tobit-amr,
+        // and tobit-re unavailable instead of scoring invalid predictions.
+        let n = 160usize;
+        let (x, y, _, g) = fixture(n);
+        let roles: Vec<Role> = (0..n)
+            .map(|i| if i < 60 { Role::Test(0) } else { Role::Train })
+            .collect();
+        let mics: Vec<Option<Mic>> = (0..n)
+            .map(|i| {
+                Some(if i < 60 {
+                    mic((i % 4) as i32 - 1, Censor::Exact)
+                } else {
+                    mic(-2, Censor::AtMost)
+                })
+            })
+            .collect();
+        let grouping = HoldoutGrouping {
+            primary: &g,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &[],
+        };
+        let site_ids: Vec<usize> = (0..n).map(|i| i % 5).collect();
+        let lin_usize: Vec<usize> = g.iter().map(|&v| v as usize).collect();
+        let re_inputs = TobitReInputs {
+            site_ids: Some(&site_ids),
+            lineage_ids: Some(&lin_usize),
+            quality_codes: None,
+        };
+        let deg_fit = fit_plan_with_options(
+            &x,
+            &y,
+            &mics,
+            &roles,
+            1,
+            3,
+            &config(42),
+            &[Arm::Tobit, Arm::TobitAmr, Arm::TobitRe],
+            Some(&grouping),
+            Some(&x),
+            Some(&re_inputs),
+        );
+        assert_eq!(deg_fit.unavailable, None);
+        assert!(deg_fit.tobit_unavailable.is_some());
+        assert!(deg_fit.tobit_amr_unavailable.is_some());
+        assert!(deg_fit.tobit_re_unavailable.is_some());
+        assert!(deg_fit.folds[0].tobit.is_none());
+        assert!(deg_fit.folds[0].tobit_amr.is_none());
+        assert!(deg_fit.folds[0].tobit_re.is_none());
+        assert!(deg_fit.tobit.iter().all(Option::is_none));
+        assert!(deg_fit.tobit_amr.iter().all(Option::is_none));
+        assert!(deg_fit.tobit_re.iter().all(Option::is_none));
+
+        // 2. Direct validator checks reject non-converged and non-finite models.
+        let mut l2 = tobit_mic::TobitL2Model {
+            intercept: 0.0,
+            features: vec![0],
+            means: vec![0.5],
+            inv_stds: vec![2.0],
+            weights: vec![1.0],
+            log_sigma: 0.0,
+            sigma: 1.0,
+            lambda: 0.1,
+            iterations: 10,
+            converged: true,
+        };
+        assert!(is_valid_tobit_l2(&l2));
+        l2.converged = false;
+        assert!(!is_valid_tobit_l2(&l2));
+        l2.converged = true;
+        l2.sigma = f64::NAN;
+        assert!(!is_valid_tobit_l2(&l2));
+        l2.sigma = 1.0;
+        l2.weights[0] = f64::INFINITY;
+        assert!(!is_valid_tobit_l2(&l2));
+
+        let mut re = tobit_mic::CrossedReTobitModel {
+            beta: vec![0.0, 1.0],
+            site_levels: vec![0, 1],
+            u_site: vec![0.1, -0.1],
+            lineage_levels: vec![0, 1],
+            v_lin: vec![0.2, -0.2],
+            quality_levels: vec![0],
+            quality_counts: vec![100],
+            quality_pooled: vec![false],
+            sigma_site: 0.5,
+            sigma_lineage: 0.5,
+            site_at_boundary: false,
+            lineage_at_boundary: false,
+            sigma_resid: vec![0.7],
+            sigma_resid_pooled: 0.7,
+            site_icc: 0.25,
+            lineage_icc: 0.25,
+            iters: 10,
+            converged: true,
+            aliasing_warning: None,
+            collinear_fixed_warning: None,
+        };
+        assert!(is_valid_tobit_re(&re));
+        re.converged = false;
+        assert!(!is_valid_tobit_re(&re));
+        re.converged = true;
+        re.beta[1] = f64::NAN;
+        assert!(!is_valid_tobit_re(&re));
+        re.beta[1] = 1.0;
+        re.sigma_resid[0] = f64::NAN;
+        assert!(!is_valid_tobit_re(&re));
+
+        // 3. Variance-floor boundary metadata propagates through TobitReFold.
+        // 12 lineages x 4 reps x 6 sites = 288 samples with zero site variance and strong
+        // lineage variance; keeping whole lineages in fit_m preserves exact zero site spread.
+        let n_b = 288usize;
+        let v_lin = [-2, -2, -2, -1, -1, -1, 1, 1, 1, 2, 2, 2];
+        let mut lin_b = Vec::with_capacity(n_b);
+        let mut site_b = Vec::with_capacity(n_b);
+        let mut x1_idx = Vec::new();
+        let mut mics_b = Vec::with_capacity(n_b);
+        let mut y_idx = Vec::new();
+        let mut roles_b = Vec::with_capacity(n_b);
+        let mut idx = 0usize;
+        for (l, &vl) in v_lin.iter().enumerate() {
+            for rep in 0..4usize {
+                let x1 = rep % 2 == 0;
+                let eps = if rep < 2 { -1 } else { 0 };
+                for s in 0..6usize {
+                    let v = if x1 { 2 } else { 0 } + vl + eps;
+                    lin_b.push(l as u32);
+                    site_b.push(s);
+                    if x1 {
+                        x1_idx.push(idx);
+                    }
+                    if v > 0 {
+                        y_idx.push(idx);
+                    }
+                    mics_b.push(Some(mic(v, Censor::Exact)));
+                    roles_b.push(if l < 2 { Role::Test(0) } else { Role::Train });
+                    idx += 1;
+                }
+            }
+        }
+        let mut x_b = BitMatrix::with_cols(n_b);
+        x_b.push_row(Bits::from_indices(n_b, x1_idx).words());
+        let y_b = Bits::from_indices(n_b, y_idx);
+        let lin_b_usize: Vec<usize> = lin_b.iter().map(|&l| l as usize).collect();
+        let grouping_b = HoldoutGrouping {
+            primary: &lin_b,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &[],
+        };
+        let re_inputs_b = TobitReInputs {
+            site_ids: Some(&site_b),
+            lineage_ids: Some(&lin_b_usize),
+            quality_codes: None,
+        };
+        let bnd_fit = fit_plan_with_options(
+            &x_b,
+            &y_b,
+            &mics_b,
+            &roles_b,
+            1,
+            3,
+            &config(42),
+            &[Arm::TobitRe],
+            Some(&grouping_b),
+            Some(&x_b),
+            Some(&re_inputs_b),
+        );
+        assert_eq!(bnd_fit.tobit_re_unavailable, None);
+        let tr = bnd_fit.folds[0]
+            .tobit_re
+            .as_ref()
+            .expect("tobit_re fold present");
+        assert!(tr.converged);
+        assert!(tr.site_at_boundary, "expected site_at_boundary=true");
+        assert!(!tr.lineage_at_boundary, "expected lineage off boundary");
+        let fold_json = serde_json::to_string(tr).unwrap();
+        assert!(fold_json.contains("\"site_at_boundary\":true"));
+        assert!(fold_json.contains("\"lineage_at_boundary\":false"));
     }
 }

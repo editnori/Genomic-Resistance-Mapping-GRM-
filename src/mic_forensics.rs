@@ -288,6 +288,50 @@ fn is_integer_value(val: f64) -> Option<i32> {
     }
 }
 
+fn is_zero(v: &usize) -> bool {
+    *v == 0
+}
+
+fn is_exact_zero_mic_str(rec: &AuditRecord) -> bool {
+    if rec.parsed_val.is_some() || rec.censor != Censor::Exact {
+        return false;
+    }
+    let (sign, rest) = split_mic_sign(&rec.raw_mic_str);
+    if !sign.is_empty() && sign != "=" {
+        return false;
+    }
+    let first = rest.split('/').next().map_or("", str::trim);
+    if first.is_empty() {
+        return false;
+    }
+    first
+        .parse::<f64>()
+        .is_ok_and(|v| v.is_finite() && v.abs() <= 1e-12)
+}
+
+/// Return `true` when `method` explicitly labels a disc-diffusion assay (e.g.
+/// `DISC DIFFUSION`, `Disk diffusion`, `Kirby-Bauer`, `DD`, `KB`, `zone`),
+/// matching `crate::curate::parse_mic` while excluding gradient-strip MIC
+/// methods (e.g. `Etest`, `Gradient diffusion`).
+pub fn is_disc_diffusion_method(method: &str) -> bool {
+    let upper = method.trim().to_ascii_uppercase();
+    if upper.is_empty() || is_gradient_strip_method(&upper) {
+        return false;
+    }
+    if upper.contains("DISC")
+        || upper.contains("DISK")
+        || upper.contains("KIRBY")
+        || upper.contains("BAUER")
+        || upper.contains("DIFFUSION")
+        || upper.contains("ZONE")
+    {
+        return true;
+    }
+    upper
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| matches!(tok, "DD" | "KB"))
+}
+
 fn is_disc_zone_int(val: f64) -> Option<i32> {
     let iv = is_integer_value(val)?;
     (DISC_ZONE_MIN_MM..=DISC_ZONE_MAX_MM)
@@ -476,6 +520,64 @@ pub fn detect_mislabeled_disc_zones_with_factors(
             .copied()
             .filter(|r| r.parsed_val.is_some_and(|v| v > 0.0 && v.is_finite()))
             .collect();
+        let explicit_disc_method = is_disc_diffusion_method(&method);
+        if explicit_disc_method {
+            if numeric.is_empty() {
+                continue;
+            }
+            let all_vals: Vec<f64> = numeric.iter().filter_map(|r| r.parsed_val).collect();
+            let zone_rows_count = numeric
+                .iter()
+                .filter(|r| r.parsed_val.and_then(is_disc_zone_int).is_some())
+                .count();
+            let zone_fraction = zone_rows_count as f64 / numeric.len() as f64;
+            let non_pow2_count = all_vals
+                .iter()
+                .filter(|&&v| {
+                    is_integer_value(v).is_none_or(|iv| !(iv > 0 && (iv & (iv - 1)) == 0))
+                })
+                .count();
+            let non_pow2_fraction = non_pow2_count as f64 / all_vals.len() as f64;
+            let distinct_non_mic_grid_ints = all_vals
+                .iter()
+                .filter_map(|&v| is_integer_value(v))
+                .filter(|&iv| {
+                    !(iv > 0 && (iv & (iv - 1)) == 0) && !ETEST_HALF_STEP_INTS.contains(&iv)
+                })
+                .collect::<BTreeSet<i32>>()
+                .len();
+            let r_wgs = correlation_vs_call(&numeric, |r| r.wgs_sir);
+            let r_rep = correlation_vs_call(&numeric, |r| r.reported_sir);
+            let inverted_polarity =
+                r_wgs.is_some_and(|r| r <= -0.30) || r_rep.is_some_and(|r| r <= -0.30);
+            let (s_mean, r_mean) = mean_by_call(&numeric);
+            let min_val = all_vals.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_val = all_vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mut affected_sample_ids: Vec<String> =
+                numeric.iter().map(|r| r.sample_id.clone()).collect();
+            affected_sample_ids.sort();
+            affected_sample_ids.dedup();
+
+            findings.push(DiscZoneFinding {
+                group,
+                method,
+                n_stratum_records: rows.len(),
+                n_zone_candidate_records: numeric.len(),
+                zone_integer_fraction: zone_fraction,
+                non_power_of_two_fraction: non_pow2_fraction,
+                distinct_non_mic_grid_ints,
+                min_val,
+                max_val,
+                pearson_r_wgs: r_wgs,
+                pearson_r_reported: r_rep,
+                susceptible_mean_val: s_mean,
+                resistant_mean_val: r_mean,
+                inverted_polarity,
+                is_mixed_stratum: false,
+                affected_sample_ids,
+            });
+            continue;
+        }
         if numeric.len() < MIN_STRATUM_RECORDS {
             continue;
         }
@@ -522,10 +624,10 @@ pub fn detect_mislabeled_disc_zones_with_factors(
                 / non_zone_rows.len() as f64
                 >= 0.85;
 
-        let eval_rows = if zone_fraction >= 0.70 {
-            &numeric
-        } else if non_zone_are_ordinal {
+        let eval_rows = if non_zone_are_ordinal {
             &zone_rows
+        } else if zone_fraction >= 0.70 {
+            &numeric
         } else {
             continue;
         };
@@ -550,8 +652,9 @@ pub fn detect_mislabeled_disc_zones_with_factors(
             continue;
         }
 
-        let is_mixed_stratum = zone_fraction < 0.70;
-        let triggered = if !is_mixed_stratum {
+        let is_mixed_stratum = zone_fraction < 0.70
+            || (non_zone_are_ordinal && non_zone_rows.len() >= MIN_STRATUM_RECORDS);
+        let triggered = if zone_fraction >= 0.70 {
             non_pow2_fraction >= 0.35
                 && (inverted_polarity
                     || (distinct_non_mic_grid_ints >= 3 && best_r.is_none_or(|r| r < 0.20)))
@@ -647,8 +750,19 @@ pub struct ScaleMultiplierFinding {
     /// Median log2 offset relative to clean 1x baseline strata after dividing
     /// by `detected_factor`, when clean 1x reference strata exist in the input.
     pub reference_offset_log2: Option<f64>,
+    /// True when a clean 1x reference stratum anchored factor selection.
+    #[serde(default)]
+    pub reference_anchored: bool,
+    /// True when no clean 1x reference stratum was available and multiple
+    /// candidate factors tied on 2-fold grid fit (e.g. `10x` vs `20x`, which
+    /// differ by an exact power of 2), making automatic rescaling unsafe
+    /// without a clean 1x reference stratum or an explicit single factor.
+    #[serde(default)]
+    pub factor_ambiguous: bool,
     /// Other candidate factors that also snapped onto the 2-fold grid (e.g.
-    /// `10.0` when `20.0` is selected, since `20 = 2 * 10`).
+    /// `10.0` when `20.0` is selected, since `20 = 2 * 10`). When
+    /// `factor_ambiguous` is `true`, lists all tied unanchored grid-fit
+    /// factors in ascending order (e.g. `[10.0, 20.0]`).
     pub alternative_factors: Vec<f64>,
     pub distinct_raw_values: Vec<f64>,
     pub distinct_harmonized_values: Vec<f64>,
@@ -703,21 +817,22 @@ impl ReferenceBaseline {
 /// `candidate_factors` (default [`DEFAULT_SCALE_FACTORS`] = `[20.0, 19.0, 10.0, 1000.0]`),
 /// snapping cleanly onto the standard 1x two-fold dilution grid after division.
 ///
-/// When clean 1x baseline strata are present in `records`, power-of-2
-/// equivalent candidates (such as `20.0` vs `10.0`) are disambiguated by
-/// minimizing log2 median offset against the clean baseline (matched by SIR
-/// class when available). Without a clean baseline, candidates are ranked
-/// deterministically by 2-fold grid alignment (snapped share, median and mean
-/// distance to canonical `2^k` dilutions), alignment with the plausible
-/// clinical 1x MIC range (`[-6, 6]` log2, i.e. `0.015625..=64` mg/L), and
-/// parsimony (preferring the smaller multiplier such as `10.0` over `20.0`
-/// when `val / 10` already lands cleanly on exact powers of 2 within clinical
-/// range) before falling back to `candidate_factors` order.
+/// When clean 1x baseline strata are present in `records`
+/// (`reference_anchored = true`), power-of-2 equivalent candidates (such as
+/// `20.0` vs `10.0`) are disambiguated by minimizing log2 median offset
+/// against the clean baseline (matched by SIR class when available), with
+/// `factor_ambiguous = false`. Without a clean baseline
+/// (`reference_anchored = false`), candidates are ranked deterministically by
+/// 2-fold grid alignment, clinical 1x MIC range (`[-6, 6]` log2), and
+/// parsimony; whenever multiple candidates tie on grid fit (e.g. `10.0` and
+/// `20.0`), `factor_ambiguous` is set to `true`, all tied factors are recorded
+/// in `alternative_factors`, and [`harmonize_mic_records`] leaves the stratum
+/// `Unchanged` instead of silently applying an unanchored multiplier.
 pub fn detect_scale_multiplier(
     records: &[AuditRecord],
     candidate_factors: &[f64],
 ) -> Vec<ScaleMultiplierFinding> {
-    let factors: Vec<f64> = if candidate_factors.is_empty() {
+    let raw_factors: Vec<f64> = if candidate_factors.is_empty() {
         DEFAULT_SCALE_FACTORS.to_vec()
     } else {
         candidate_factors
@@ -726,6 +841,12 @@ pub fn detect_scale_multiplier(
             .filter(|f| *f > 0.0 && f.is_finite() && (*f - 1.0).abs() > 1e-9)
             .collect()
     };
+    let mut factors = Vec::with_capacity(raw_factors.len());
+    for f in raw_factors {
+        if !factors.iter().any(|&prev: &f64| (prev - f).abs() <= 1e-9) {
+            factors.push(f);
+        }
+    }
     if factors.is_empty() {
         return Vec::new();
     }
@@ -736,8 +857,9 @@ pub fn detect_scale_multiplier(
     }
 
     // Pass 1: build clean 1x reference baseline from on-grid strata,
-    // excluding strata already flagged for implicit ceiling pileups or ordinal
-    // SIR codes so one corruption cannot bias baseline disambiguation for another.
+    // excluding explicit disc-diffusion methods and strata already flagged
+    // for implicit ceiling pileups or ordinal SIR codes so one corruption
+    // cannot bias baseline disambiguation for another.
     let corrupted_baseline_strata: BTreeSet<(String, String)> =
         detect_implicit_ceiling_with_factors(records, &factors)
             .into_iter()
@@ -752,7 +874,7 @@ pub fn detect_scale_multiplier(
     let mut ref_s = Vec::new();
     let mut ref_r = Vec::new();
     for (key, rows) in &strata {
-        if corrupted_baseline_strata.contains(key) {
+        if is_disc_diffusion_method(&key.1) || corrupted_baseline_strata.contains(key) {
             continue;
         }
         let numeric: Vec<&AuditRecord> = rows
@@ -798,6 +920,9 @@ pub fn detect_scale_multiplier(
     // Pass 2: audit each off-grid stratum against candidate multipliers.
     let mut findings = Vec::new();
     for ((group, method), rows) in strata {
+        if is_disc_diffusion_method(&method) {
+            continue;
+        }
         let numeric: Vec<&AuditRecord> = rows
             .iter()
             .copied()
@@ -929,9 +1054,12 @@ pub fn detect_scale_multiplier(
         // When clean 1x reference offsets exist, retain only candidates within
         // 0.15 log2 dilutions of the closest baseline match.
         let min_ref_offset = top.iter().filter_map(|c| c.ref_offset).reduce(f64::min);
+        let reference_anchored = min_ref_offset.is_some();
         if let Some(best_ref) = min_ref_offset {
             top.retain(|c| c.ref_offset.is_some_and(|o| o - best_ref <= 0.15));
         }
+
+        let factor_ambiguous = !reference_anchored && top.len() > 1;
 
         top.sort_by(|a, b| {
             a.rank_key()
@@ -941,11 +1069,17 @@ pub fn detect_scale_multiplier(
         });
 
         let best = top[0];
-        let alternative_factors: Vec<f64> = candidates
-            .iter()
-            .filter(|c| (c.factor - best.factor).abs() > 1e-9)
-            .map(|c| c.factor)
-            .collect();
+        let alternative_factors: Vec<f64> = if factor_ambiguous {
+            let mut tied: Vec<f64> = top.iter().map(|c| c.factor).collect();
+            tied.sort_by(f64::total_cmp);
+            tied
+        } else {
+            candidates
+                .iter()
+                .filter(|c| (c.factor - best.factor).abs() > 1e-9)
+                .map(|c| c.factor)
+                .collect()
+        };
 
         let distinct_raw_values = unique_sorted_f64(&vals);
         let harmonized_vals: Vec<f64> = vals.iter().map(|&v| v / best.factor).collect();
@@ -966,6 +1100,8 @@ pub fn detect_scale_multiplier(
             raw_mean_grid_dist: raw_mean_dist,
             snapped_mean_grid_dist: best.snapped_mean_dist,
             reference_offset_log2: best.ref_offset,
+            reference_anchored,
+            factor_ambiguous,
             alternative_factors,
             distinct_raw_values,
             distinct_harmonized_values,
@@ -980,34 +1116,39 @@ pub fn detect_scale_multiplier(
 // 3. Ordinal SIR codes (1/2/3) in numeric MIC columns
 // =========================================================================
 
-/// Detected stratum containing ordinal S/I/R integer codes (`1/2/3`) in a
-/// numeric MIC column (optionally mixed with unlabeled `6..=50` mm disc zones).
+/// Detected stratum containing ordinal S/I/R integer codes (`1/2/3` or
+/// `0/1/2`) in a numeric MIC column (optionally mixed with unlabeled
+/// `6..=50` mm disc zones).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OrdinalSirFinding {
     pub group: String,
     pub method: String,
     pub n_stratum_records: usize,
     pub n_ordinal_records: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub count_code_0: usize,
     pub count_code_1: usize,
     pub count_code_2: usize,
     pub count_code_3: usize,
     /// Fraction of non-zone (`< 6`) numeric records that are exact uncensored
-    /// integers in `{1, 2, 3}`.
+    /// integers in `{1, 2, 3}` (or `{0, 1, 2}`).
     pub ordinal_fraction_below_6: f64,
     /// True when unlabeled disc-zone-like integers (`6..=50`) also coexist in
     /// this stratum (e.g. Israel blank-method `1/2/3` + `6..32` mm).
     pub coexists_with_disc_zones: bool,
-    /// Best inferred ordinal mapping (e.g. `"1=S,2=I,3=R"` or `"1=R,2=I,3=S"`),
-    /// when `reported_sir` or `wgs_sir` labels are available.
+    /// Best inferred ordinal mapping (e.g. `"1=S,2=I,3=R"` or `"1=R,2=I,3=S"`,
+    /// or `"0=S,1=I,2=R"` / `"0=R,1=I,2=S"`), when `reported_sir` or `wgs_sir`
+    /// labels are available.
     pub inferred_mapping: Option<String>,
-    /// Concordance of `{1, 2, 3}` with `inferred_mapping` against available SIR calls.
+    /// Concordance of `{1, 2, 3}` (or `{0, 1, 2}`) with `inferred_mapping`
+    /// against available SIR calls.
     pub sir_concordance: Option<f64>,
     pub affected_sample_ids: Vec<String>,
 }
 
-/// Detect ordinal S/I/R codes (`1/2/3`) entered into numeric MIC columns (e.g.
-/// Israel blank-method `1/2/3` codes, standalone or co-occurring with unlabeled
-/// `6..32` mm disc zones).
+/// Detect ordinal S/I/R codes (`1/2/3` or `0/1/2`) entered into numeric MIC
+/// columns (e.g. Israel blank-method `1/2/3` codes, standalone or co-occurring
+/// with unlabeled `6..32` mm disc zones).
 pub fn detect_ordinal_sir_codes(records: &[AuditRecord]) -> Vec<OrdinalSirFinding> {
     let mut strata: BTreeMap<(String, String), Vec<&AuditRecord>> = BTreeMap::new();
     for rec in records {
@@ -1016,33 +1157,39 @@ pub fn detect_ordinal_sir_codes(records: &[AuditRecord]) -> Vec<OrdinalSirFindin
 
     let mut findings = Vec::new();
     for ((group, method), rows) in strata {
-        let numeric: Vec<&AuditRecord> = rows
-            .iter()
-            .copied()
-            .filter(|r| r.parsed_val.is_some_and(|v| v > 0.0 && v.is_finite()))
-            .collect();
-        if numeric.len() < MIN_STRATUM_RECORDS {
+        if is_disc_diffusion_method(&method) {
             continue;
         }
 
         let mut below_6 = Vec::new();
         let mut zone_ints = Vec::new();
         let mut other_ge_6 = 0usize;
+        let mut numeric_or_zero_count = 0usize;
 
-        for rec in &numeric {
-            let v = rec.parsed_val.unwrap();
-            if v < DISC_ZONE_MIN_MM as f64 {
-                below_6.push(*rec);
-            } else if let Some(iv) = is_disc_zone_int(v) {
-                zone_ints.push(iv);
-            } else {
-                other_ge_6 += 1;
+        for &rec in &rows {
+            if let Some(v) = rec.parsed_val.filter(|v| *v > 0.0 && v.is_finite()) {
+                numeric_or_zero_count += 1;
+                if v < DISC_ZONE_MIN_MM as f64 {
+                    below_6.push(rec);
+                } else if let Some(iv) = is_disc_zone_int(v) {
+                    zone_ints.push(iv);
+                } else {
+                    other_ge_6 += 1;
+                }
+            } else if is_exact_zero_mic_str(rec) {
+                numeric_or_zero_count += 1;
+                below_6.push(rec);
             }
         }
 
-        if below_6.len() < MIN_STRATUM_RECORDS || other_ge_6 > 0 {
+        if numeric_or_zero_count < MIN_STRATUM_RECORDS
+            || below_6.len() < MIN_STRATUM_RECORDS
+            || other_ge_6 > 0
+        {
             continue;
         }
+
+        let is_etest = is_gradient_strip_method(&method);
 
         // If >=6 values exist in the same stratum, require them to be
         // non-power-of-2 disc-zone-like integers rather than clean 2-fold MICs.
@@ -1055,51 +1202,94 @@ pub fn detect_ordinal_sir_codes(records: &[AuditRecord]) -> Vec<OrdinalSirFindin
             if non_pow2 == 0 {
                 continue;
             }
+            if is_etest && !zone_ints.iter().any(|&iv| is_non_mic_grid_zone_int(iv)) {
+                continue;
+            }
         }
 
-        let mut ordinal_rows = Vec::new();
+        let mut ordinal_rows: Vec<(i32, &AuditRecord)> = Vec::new();
+        let mut c0 = 0usize;
         let mut c1 = 0usize;
         let mut c2 = 0usize;
         let mut c3 = 0usize;
-        for rec in &below_6 {
-            if rec.censor == Censor::Exact
-                && let Some(iv) = rec.parsed_val.and_then(is_integer_value)
-            {
-                match iv {
-                    1 => {
-                        c1 += 1;
-                        ordinal_rows.push(*rec);
-                    }
-                    2 => {
-                        c2 += 1;
-                        ordinal_rows.push(*rec);
-                    }
-                    3 => {
-                        c3 += 1;
-                        ordinal_rows.push(*rec);
-                    }
-                    _ => {}
+        let mut has_fractional_below_1 = false;
+        let mut has_non_integer_below_6 = false;
+        let mut has_ge_4_below_6 = false;
+
+        for &rec in &below_6 {
+            if is_exact_zero_mic_str(rec) {
+                c0 += 1;
+                ordinal_rows.push((0, rec));
+                continue;
+            }
+            let Some(v) = rec.parsed_val else {
+                continue;
+            };
+            if v < 1.0 - 1e-6 {
+                has_fractional_below_1 = true;
+            }
+            if v >= 4.0 - 1e-6 {
+                has_ge_4_below_6 = true;
+            }
+            match is_integer_value(v) {
+                Some(1) if rec.censor == Censor::Exact => {
+                    c1 += 1;
+                    ordinal_rows.push((1, rec));
+                }
+                Some(2) if rec.censor == Censor::Exact => {
+                    c2 += 1;
+                    ordinal_rows.push((2, rec));
+                }
+                Some(3) if rec.censor == Censor::Exact => {
+                    c3 += 1;
+                    ordinal_rows.push((3, rec));
+                }
+                Some(_) => {}
+                None => {
+                    has_non_integer_below_6 = true;
                 }
             }
         }
 
-        let distinct_codes = usize::from(c1 > 0) + usize::from(c2 > 0) + usize::from(c3 > 0);
+        // Require an off-grid ordinal sentinel (`3` for `{1, 2, 3}` or `0` for
+        // `{0, 1, 2}`) plus >= 2 distinct codes and >= 90% concentration in
+        // exact ordinal codes to avoid false alarms on genuine `1/2` or `1/2/4`
+        // broth MICs or Etest (`0.5, 0.75, 1, 1.5, 2, 3, 4`).
+        let is_one_based = c3 > 0 && c0 == 0;
+        let is_zero_based = c0 > 0 && c3 == 0;
+        if !is_one_based && !is_zero_based {
+            continue;
+        }
+        let distinct_codes = if is_one_based {
+            usize::from(c1 > 0) + usize::from(c2 > 0) + usize::from(c3 > 0)
+        } else {
+            usize::from(c0 > 0) + usize::from(c1 > 0) + usize::from(c2 > 0)
+        };
         let ordinal_fraction_below_6 = ordinal_rows.len() as f64 / below_6.len() as f64;
-
-        // Require `3` (off the 2-fold MIC grid) plus >= 2 distinct codes and
-        // >= 90% concentration in exact `{1, 2, 3}` to avoid false alarms on
-        // clean 1x MICs (`1, 2`) or Etest (`0.5, 0.75, 1, 1.5, 2, 3, 4`).
-        if c3 == 0 || distinct_codes < 2 || ordinal_fraction_below_6 < 0.90 {
+        if distinct_codes < 2 || ordinal_fraction_below_6 < 0.90 {
             continue;
         }
 
-        let (inferred_mapping, sir_concordance) = evaluate_ordinal_mapping(&ordinal_rows);
-        if sir_concordance.is_some_and(|acc| acc < 0.70) {
+        let strictly_integer_non_etest =
+            !is_etest && !has_fractional_below_1 && !has_non_integer_below_6 && !has_ge_4_below_6;
+
+        let (inferred_mapping, sir_concordance, ordinal_r) =
+            evaluate_ordinal_mapping(&ordinal_rows, is_zero_based);
+        let passes_call_gate = match sir_concordance {
+            None => true,
+            Some(acc) if strictly_integer_non_etest => {
+                acc >= 0.50 || ordinal_r.is_some_and(|r| r.abs() >= 0.25)
+            }
+            Some(acc) => acc >= 0.70,
+        };
+        if !passes_call_gate {
             continue;
         }
 
-        let mut affected_sample_ids: Vec<String> =
-            ordinal_rows.iter().map(|r| r.sample_id.clone()).collect();
+        let mut affected_sample_ids: Vec<String> = ordinal_rows
+            .iter()
+            .map(|(_, r)| r.sample_id.clone())
+            .collect();
         affected_sample_ids.sort();
         affected_sample_ids.dedup();
 
@@ -1108,6 +1298,7 @@ pub fn detect_ordinal_sir_codes(records: &[AuditRecord]) -> Vec<OrdinalSirFindin
             method,
             n_stratum_records: rows.len(),
             n_ordinal_records: ordinal_rows.len(),
+            count_code_0: c0,
             count_code_1: c1,
             count_code_2: c2,
             count_code_3: c3,
@@ -1122,34 +1313,52 @@ pub fn detect_ordinal_sir_codes(records: &[AuditRecord]) -> Vec<OrdinalSirFindin
     findings
 }
 
-fn evaluate_ordinal_mapping(rows: &[&AuditRecord]) -> (Option<String>, Option<f64>) {
+fn evaluate_ordinal_mapping(
+    rows: &[(i32, &AuditRecord)],
+    zero_based: bool,
+) -> (Option<String>, Option<f64>, Option<f64>) {
     let mut labeled = Vec::new();
-    for rec in rows {
-        if let (Some(iv), Some(call)) = (
-            rec.parsed_val.and_then(is_integer_value),
-            rec.reported_sir.or(rec.wgs_sir),
-        ) {
-            labeled.push((iv, call));
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for &(code, rec) in rows {
+        if let Some(call) = rec.reported_sir.or(rec.wgs_sir) {
+            labeled.push((code, call));
+            xs.push(code as f64);
+            ys.push(call_to_resistance_num(call));
         }
     }
     if labeled.len() < 4 {
-        return (None, None);
+        return (None, None, None);
     }
+    let r = pearson_r(&xs, &ys);
+    let (low, mid, high, asc_label, desc_label) = if zero_based {
+        (0, 1, 2, "0=S,1=I,2=R", "0=R,1=I,2=S")
+    } else {
+        (1, 2, 3, "1=S,2=I,3=R", "1=R,2=I,3=S")
+    };
     let asc = labeled
         .iter()
-        .filter(|&&(iv, c)| matches!((iv, c), (1, Call::S) | (2, Call::I) | (3, Call::R)))
+        .filter(|&&(iv, c)| {
+            (iv == low && c == Call::S)
+                || (iv == mid && c == Call::I)
+                || (iv == high && c == Call::R)
+        })
         .count() as f64
         / labeled.len() as f64;
     let desc = labeled
         .iter()
-        .filter(|&&(iv, c)| matches!((iv, c), (1, Call::R) | (2, Call::I) | (3, Call::S)))
+        .filter(|&&(iv, c)| {
+            (iv == low && c == Call::R)
+                || (iv == mid && c == Call::I)
+                || (iv == high && c == Call::S)
+        })
         .count() as f64
         / labeled.len() as f64;
 
     if asc >= desc {
-        (Some("1=S,2=I,3=R".to_string()), Some(asc))
+        (Some(asc_label.to_string()), Some(asc), r)
     } else {
-        (Some("1=R,2=I,3=S".to_string()), Some(desc))
+        (Some(desc_label.to_string()), Some(desc), r)
     }
 }
 
@@ -1217,6 +1426,9 @@ pub fn detect_implicit_ceiling_with_factors(
 
     let mut findings = Vec::new();
     for ((group, method), rows) in strata {
+        if is_disc_diffusion_method(&method) {
+            continue;
+        }
         let numeric: Vec<&AuditRecord> = rows
             .iter()
             .copied()
@@ -2026,6 +2238,11 @@ fn redact_disc_zone(finding: &DiscZoneFinding, min_cell: usize) -> Option<DiscZo
         if (1..min_cell).contains(&non_zone) {
             f.n_stratum_records = f.n_zone_candidate_records;
             f.zone_integer_fraction = 1.0;
+            f.is_mixed_stratum = false;
+            f.pearson_r_wgs = None;
+            f.pearson_r_reported = None;
+            f.susceptible_mean_val = None;
+            f.resistant_mean_val = None;
         }
     }
     Some(f)
@@ -2056,15 +2273,17 @@ fn redact_ordinal_sir(finding: &OrdinalSirFinding, min_cell: usize) -> Option<Or
         if f.n_stratum_records < min_cell || f.n_ordinal_records < min_cell {
             return None;
         }
-        let orig_sum = f.count_code_1 + f.count_code_2 + f.count_code_3;
+        let orig_sum = f.count_code_0 + f.count_code_1 + f.count_code_2 + f.count_code_3;
+        f.count_code_0 = suppress_small_cell(f.count_code_0, min_cell);
         f.count_code_1 = suppress_small_cell(f.count_code_1, min_cell);
         f.count_code_2 = suppress_small_cell(f.count_code_2, min_cell);
         f.count_code_3 = suppress_small_cell(f.count_code_3, min_cell);
-        let new_sum = f.count_code_1 + f.count_code_2 + f.count_code_3;
+        let new_sum = f.count_code_0 + f.count_code_1 + f.count_code_2 + f.count_code_3;
         let suppressed = orig_sum.saturating_sub(new_sum);
         if suppressed > 0 {
             f.n_ordinal_records = f.n_ordinal_records.saturating_sub(suppressed);
             f.n_stratum_records = f.n_stratum_records.saturating_sub(suppressed);
+            f.sir_concordance = None;
         }
         if f.n_stratum_records < min_cell || f.n_ordinal_records < min_cell {
             return None;
@@ -2072,6 +2291,15 @@ fn redact_ordinal_sir(finding: &OrdinalSirFinding, min_cell: usize) -> Option<Or
         let non_ord = f.n_stratum_records.saturating_sub(f.n_ordinal_records);
         if (1..min_cell).contains(&non_ord) {
             f.n_stratum_records = f.n_ordinal_records;
+            f.ordinal_fraction_below_6 = 1.0;
+            f.coexists_with_disc_zones = false;
+            f.sir_concordance = None;
+        } else if suppressed > 0 {
+            f.ordinal_fraction_below_6 = if f.coexists_with_disc_zones {
+                0.0
+            } else {
+                (f.n_ordinal_records as f64 / f.n_stratum_records.max(1) as f64).min(1.0)
+            };
         }
     }
     Some(f)
@@ -2111,9 +2339,13 @@ fn redact_implicit_ceiling(
             f.ceiling_exact_fraction = (n_exact / f.n_stratum_records.max(1) as f64).min(1.0);
         }
         let remainder = f.n_stratum_records.saturating_sub(f.n_exact_at_ceiling);
-        if (1..min_cell).contains(&remainder) {
+        let remainder_suppressed = (1..min_cell).contains(&remainder);
+        if remainder_suppressed {
             f.n_stratum_records = f.n_exact_at_ceiling;
             f.ceiling_exact_fraction = 1.0;
+        }
+        if sup_above > 0 || sup_penult > 0 || remainder_suppressed {
+            f.resistant_saturation_fraction = None;
         }
     }
     Some(f)
@@ -2207,15 +2439,33 @@ fn redact_ecoff_jitter(
             suppress_small_cell(ecoff.n_unresolvable_censored, min_cell);
         let orig_r = ecoff.n_true_resistant;
         let orig_s = ecoff.n_true_susceptible;
-        ecoff.n_true_resistant = suppress_small_cell(orig_r, min_cell);
-        ecoff.n_true_susceptible = suppress_small_cell(orig_s, min_cell);
-        if (ecoff.n_true_resistant != orig_r) ^ (ecoff.n_true_susceptible != orig_s) {
+        if (1..min_cell).contains(&orig_r) || (1..min_cell).contains(&orig_s) {
+            // Suppress both complementary counts and every derived rate,
+            // ratio, PPV, and dispersion metric so neither count can be
+            // algebraically reconstructed from `n_total`.
             ecoff.n_true_resistant = 0;
             ecoff.n_true_susceptible = 0;
+            ecoff.true_resistance_rate = 0.0;
+            ecoff.apparent_resistance_rate = 0.0;
+            ecoff.expected_true_positive_rate = 0.0;
+            ecoff.expected_false_positive_rate = 0.0;
+            ecoff.expected_sensitivity = None;
+            ecoff.expected_wt_false_positive_rate = None;
+            ecoff.inflation_ratio = None;
+            ecoff.single_test_ppv = None;
+            ecoff.dual_test_ppv = None;
+            ecoff.continuous_single_test_ppv = None;
+            ecoff.deconvolved_apparent_resistance_rate = 0.0;
+            ecoff.deconvolved_inflation_ratio = None;
+            ecoff.deconvolved_single_test_ppv = None;
+            ecoff.deconvolved_dual_test_ppv = None;
+            ecoff.observed_sd_log2 = 0.0;
+            ecoff.estimated_latent_sd_log2 = 0.0;
         }
         let orig_w1 = ecoff.n_within_1_dilution;
-        ecoff.n_within_1_dilution = suppress_small_cell(orig_w1, min_cell);
-        if ecoff.n_within_1_dilution != orig_w1 {
+        let orig_outside_w1 = ecoff.n_total.saturating_sub(orig_w1);
+        if (1..min_cell).contains(&orig_w1) || (1..min_cell).contains(&orig_outside_w1) {
+            ecoff.n_within_1_dilution = 0;
             ecoff.fraction_within_1_dilution = 0.0;
         }
     }
@@ -2273,6 +2523,35 @@ impl ForensicsReport {
             intermediate_collapse.as_ref().is_some_and(|r| r.detected);
 
         let mut summary = self.summary.clone();
+        if min_cell > 0 {
+            let orig_unres = self
+                .ecoff_jitter
+                .as_ref()
+                .map_or(0, |e| e.n_unresolvable_censored);
+            let red_unres = ecoff_jitter
+                .as_ref()
+                .map_or(0, |e| e.n_unresolvable_censored);
+            let sup_unres = orig_unres.saturating_sub(red_unres);
+            let orig_disc = self.summary.disc_zone_records;
+            let sup_disc = orig_disc.saturating_sub(disc_zone_records);
+            let orig_ord = self.summary.ordinal_sir_records;
+            let sup_ord = orig_ord.saturating_sub(ordinal_sir_records);
+            let orig_ord_zero: usize = self.ordinal_sir_codes.iter().map(|f| f.count_code_0).sum();
+            let red_ord_zero: usize = ordinal_sir_codes.iter().map(|f| f.count_code_0).sum();
+            let sup_ord_zero = orig_ord_zero.saturating_sub(red_ord_zero);
+            let sup_ord_positive = sup_ord.saturating_sub(sup_ord_zero);
+
+            let sup_total = sup_unres + sup_disc + sup_ord;
+            let sup_numeric = sup_unres + sup_disc + sup_ord_positive;
+            summary.total_records = summary.total_records.saturating_sub(sup_total);
+            summary.numeric_records = summary.numeric_records.saturating_sub(sup_numeric);
+            let non_num = summary
+                .total_records
+                .saturating_sub(summary.numeric_records);
+            if (1..min_cell).contains(&non_num) {
+                summary.total_records = summary.numeric_records;
+            }
+        }
         summary.total_records = suppress_small_cell(summary.total_records, min_cell);
         summary.numeric_records = suppress_small_cell(summary.numeric_records, min_cell);
         summary.disc_zone_findings = disc_zones.len();
@@ -2569,9 +2848,9 @@ pub fn harmonize_mic_records(
         }
     }
 
-    let mut scale_map: BTreeMap<(String, String), f64> = BTreeMap::new();
+    let mut scale_map: BTreeMap<(String, String), &ScaleMultiplierFinding> = BTreeMap::new();
     for f in &report.scale_multipliers {
-        scale_map.insert((f.group.clone(), f.method.clone()), f.detected_factor);
+        scale_map.insert((f.group.clone(), f.method.clone()), f);
     }
 
     let mut ceiling_map: BTreeMap<(String, String), f64> = BTreeMap::new();
@@ -2586,6 +2865,17 @@ pub fn harmonize_mic_records(
             let triple = (group.clone(), method.clone(), rec.sample_id.clone());
 
             if disc_quarantine.contains(&triple) {
+                let note = if is_disc_diffusion_method(&method) {
+                    format!(
+                        "quarantined disc-diffusion zone ({} mm) in {group}/{method}",
+                        rec.raw_mic_str
+                    )
+                } else {
+                    format!(
+                        "quarantined mislabeled disc-diffusion zone ({} mm) in {group}/{method}",
+                        rec.raw_mic_str
+                    )
+                };
                 return HarmonizedRecord {
                     original: rec.clone(),
                     action: HarmonizeAction::QuarantinedDiscZone,
@@ -2594,10 +2884,7 @@ pub fn harmonize_mic_records(
                     harmonized_mic_str: String::new(),
                     harmonized_mic: None,
                     scale_factor_applied: None,
-                    note: format!(
-                        "quarantined mislabeled disc-diffusion zone ({} mm) in {}/{}",
-                        rec.raw_mic_str, group, method
-                    ),
+                    note,
                 };
             }
 
@@ -2617,10 +2904,37 @@ pub fn harmonize_mic_records(
                 };
             }
 
-            if let (Some(&factor), Some(val)) = (
+            if let (Some(scale_finding), Some(val)) = (
                 scale_map.get(&(group.clone(), method.clone())),
                 rec.parsed_val,
             ) {
+                if scale_finding.factor_ambiguous {
+                    let mut tied = vec![scale_finding.detected_factor];
+                    for &f in &scale_finding.alternative_factors {
+                        if !tied.iter().any(|&prev| (prev - f).abs() <= 1e-9) {
+                            tied.push(f);
+                        }
+                    }
+                    tied.sort_by(f64::total_cmp);
+                    let tied_str = tied
+                        .iter()
+                        .map(|&f| format!("{}x", format_mic_number(f)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return HarmonizedRecord {
+                        original: rec.clone(),
+                        action: HarmonizeAction::Unchanged,
+                        harmonized_val: rec.parsed_val,
+                        harmonized_censor: rec.censor,
+                        harmonized_mic_str: rec.raw_mic_str.clone(),
+                        harmonized_mic: rec.to_curate_mic(),
+                        scale_factor_applied: None,
+                        note: format!(
+                            "unanchored scale-factor ambiguity between tied factors ({tied_str}) in {group}/{method}; supply a clean 1x reference stratum or explicit factor to rescale"
+                        ),
+                    };
+                }
+                let factor = scale_finding.detected_factor;
                 let rescaled = val / factor;
                 let (raw_sign, _) = split_mic_sign(&rec.raw_mic_str);
                 let strict_at_most = rec.censor == Censor::AtMost && raw_sign == "<";
@@ -4191,14 +4505,106 @@ mod tests {
         assert_eq!(f10.len(), 1, "{f10:?}");
         assert!((f10[0].detected_factor - 10.0).abs() < 1e-9);
         assert_eq!(f10[0].reference_offset_log2, None);
-        assert!(f10[0].alternative_factors.contains(&20.0));
+        assert!(!f10[0].reference_anchored);
+        assert!(f10[0].factor_ambiguous);
+        assert_eq!(f10[0].alternative_factors, vec![10.0, 20.0]);
         assert_eq!(
             f10[0].distinct_harmonized_values,
             vec![0.5, 1.0, 2.0, 4.0, 8.0]
         );
+        // Unanchored ambiguous strata must NOT be silently rescaled in harmonization.
+        let rep10 = run_forensics_audit(&records_10x, None, &AuditConfig::default()).unwrap();
+        let harm10 = harmonize_mic_records(&records_10x, &rep10);
+        for h in &harm10 {
+            assert_eq!(h.action, HarmonizeAction::Unchanged);
+            assert_eq!(h.scale_factor_applied, None);
+            assert!(h.note.contains("ambig"), "unexpected note: {}", h.note);
+        }
+
+        // India 20x VITEK-2 rows (`10, 40, 80, 160, 320`) audited ALONE without a
+        // 1x reference stratum tie on 10x vs 20x and must NOT be corrupted by
+        // blindly dividing 160 by 10 into 16.
+        let mut india_alone = Vec::new();
+        for (i, &(raw, call)) in [
+            ("10", Call::S),
+            ("40", Call::R),
+            ("80", Call::R),
+            ("160", Call::R),
+            ("320", Call::R),
+        ]
+        .iter()
+        .cycle()
+        .take(25)
+        .enumerate()
+        {
+            india_alone.push(AuditRecord::new(
+                format!("IND_SOLO_{i:02}"),
+                "India",
+                "VITEK 2",
+                raw,
+                Some(call),
+                Some(call),
+            ));
+        }
+        let solo_rep = run_forensics_audit(&india_alone, None, &AuditConfig::default()).unwrap();
+        assert_eq!(solo_rep.scale_multipliers.len(), 1);
+        let solo_scale = &solo_rep.scale_multipliers[0];
+        assert!(!solo_scale.reference_anchored);
+        assert!(solo_scale.factor_ambiguous);
+        assert_eq!(solo_scale.alternative_factors, vec![10.0, 20.0]);
+        let solo_harm = harmonize_mic_records(&india_alone, &solo_rep);
+        for h in &solo_harm {
+            assert_eq!(h.action, HarmonizeAction::Unchanged);
+            assert_eq!(h.scale_factor_applied, None);
+        }
+        let solo_160 = solo_harm
+            .iter()
+            .find(|h| h.original.raw_mic_str == "160")
+            .unwrap();
+        assert_eq!(solo_160.harmonized_val, Some(160.0));
+        assert!(solo_160.note.contains("10x, 20x"));
+
+        // Adding a clean 1x reference stratum anchors India to exact 20x rescaling
+        // (`160 -> 8`, `[0.5, 2, 4, 8, 16]`).
+        let mut india_with_ref = clean_broth_records("USA", 10);
+        india_with_ref.extend(india_alone.iter().cloned());
+        let anchored_rep =
+            run_forensics_audit(&india_with_ref, None, &AuditConfig::default()).unwrap();
+        assert_eq!(anchored_rep.scale_multipliers.len(), 1);
+        assert!(anchored_rep.scale_multipliers[0].reference_anchored);
+        assert!(!anchored_rep.scale_multipliers[0].factor_ambiguous);
+        assert!((anchored_rep.scale_multipliers[0].detected_factor - 20.0).abs() < 1e-9);
+        let anchored_harm = harmonize_mic_records(&india_with_ref, &anchored_rep);
+        let anchored_160 = anchored_harm
+            .iter()
+            .find(|h| h.original.group == "India" && h.original.raw_mic_str == "160")
+            .unwrap();
+        assert_eq!(anchored_160.action, HarmonizeAction::RescaledMic);
+        assert_eq!(anchored_160.harmonized_val, Some(8.0));
+
+        // Explicit single factor (`20.0`) without baseline is unambiguous and rescales.
+        let explicit_cfg = AuditConfig {
+            candidate_scale_factors: vec![20.0],
+            ..AuditConfig::default()
+        };
+        let explicit_rep = run_forensics_audit(&india_alone, None, &explicit_cfg).unwrap();
+        assert!(!explicit_rep.scale_multipliers[0].reference_anchored);
+        assert!(!explicit_rep.scale_multipliers[0].factor_ambiguous);
+        let explicit_harm = harmonize_mic_records(&india_alone, &explicit_rep);
+        assert!(
+            explicit_harm
+                .iter()
+                .all(|h| h.action == HarmonizeAction::RescaledMic)
+        );
+        let explicit_160 = explicit_harm
+            .iter()
+            .find(|h| h.original.raw_mic_str == "160")
+            .unwrap();
+        assert_eq!(explicit_160.harmonized_val, Some(8.0));
 
         // Low-MIC 10x stratum (`0.15625..2.5` => `0.015625..0.25`, `log2 = -6..-2`) with NO
-        // baseline: `/10` stays inside clinical `[-6, 6]` whereas `/20` pushes to `-7`.
+        // baseline: `/10` orders ahead of `/20` via clinical `[-6, 6]`, while remaining
+        // marked unanchored/ambiguous because 10x and 20x tie on grid fit.
         let mut records_low_10x = Vec::new();
         for (i, &raw) in ["0.15625", "0.3125", "0.625", "1.25", "2.5"]
             .iter()
@@ -4218,9 +4624,12 @@ mod tests {
         let flow = detect_scale_multiplier(&records_low_10x, DEFAULT_SCALE_FACTORS);
         assert_eq!(flow.len(), 1, "{flow:?}");
         assert!((flow[0].detected_factor - 10.0).abs() < 1e-9);
+        assert!(!flow[0].reference_anchored);
+        assert!(flow[0].factor_ambiguous);
 
         // High-MIC 20x stratum (`160..2560` => `8..128`, `log2 = 3..7`) with NO baseline:
-        // `/20` fits plausible clinical range `[-6, 6]` better than `/10` (`16..256`, `4..8`).
+        // `/20` orders ahead of `/10` via clinical `[-6, 6]`, while remaining marked
+        // unanchored/ambiguous because 10x and 20x tie on grid fit.
         let mut records_high_20x = Vec::new();
         for (i, &raw) in ["160", "320", "640", "1280", "2560"]
             .iter()
@@ -4240,6 +4649,8 @@ mod tests {
         let fhigh = detect_scale_multiplier(&records_high_20x, DEFAULT_SCALE_FACTORS);
         assert_eq!(fhigh.len(), 1, "{fhigh:?}");
         assert!((fhigh[0].detected_factor - 20.0).abs() < 1e-9);
+        assert!(!fhigh[0].reference_anchored);
+        assert!(fhigh[0].factor_ambiguous);
     }
 
     #[test]
@@ -4691,5 +5102,490 @@ mod tests {
                 .iter()
                 .all(|f| (f.detected_factor - 7.0).abs() < 1e-9)
         );
+    }
+
+    #[test]
+    fn detects_and_quarantines_israel_mixed_623_zones_and_189_ordinal_at_low_wgs_agreement() {
+        let mut records = Vec::new();
+
+        // Real GPS SPN Israel blank-method mixed stratum (`ISRAEL / ""`):
+        // 623 disc zones in 6..=32 mm (280 R in 6..=15 mm, 343 S in 19..=32 mm).
+        let r_zones = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+        for (i, &mm) in r_zones.iter().cycle().take(280).enumerate() {
+            records.push(AuditRecord::new(
+                format!("ISR_Z_R_{i:03}"),
+                "ISRAEL",
+                "",
+                mm.to_string(),
+                None,
+                Some(Call::R),
+            ));
+        }
+        let s_zones = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32];
+        for (i, &mm) in s_zones.iter().cycle().take(343).enumerate() {
+            records.push(AuditRecord::new(
+                format!("ISR_Z_S_{i:03}"),
+                "ISRAEL",
+                "",
+                mm.to_string(),
+                None,
+                Some(Call::S),
+            ));
+        }
+
+        // 189 ordinal `{1, 2, 3}` rows in the same `ISRAEL / ""` stratum with ~52.9%
+        // exact `(1,S)|(2,I)|(3,R)` WGS agreement (binary WGS S/R calls + noise).
+        for i in 0..70 {
+            let wgs = if i < 60 { Call::S } else { Call::R };
+            records.push(AuditRecord::new(
+                format!("ISR_O1_{i:03}"),
+                "ISRAEL",
+                "",
+                "1",
+                None,
+                Some(wgs),
+            ));
+        }
+        for i in 0..59 {
+            let wgs = if i < 30 { Call::S } else { Call::R };
+            records.push(AuditRecord::new(
+                format!("ISR_O2_{i:03}"),
+                "ISRAEL",
+                "",
+                "2",
+                None,
+                Some(wgs),
+            ));
+        }
+        for i in 0..60 {
+            let wgs = if i < 20 { Call::S } else { Call::R };
+            records.push(AuditRecord::new(
+                format!("ISR_O3_{i:03}"),
+                "ISRAEL",
+                "",
+                "3",
+                None,
+                Some(wgs),
+            ));
+        }
+
+        // Clean negative controls: genuine 1/2/4 broth MICs, genuine 1/2 broth MICs,
+        // and genuine Etest (1.5, 3, 6) strata must NOT false-positive.
+        for (i, &(raw, call)) in [("1", Call::S), ("2", Call::S), ("4", Call::R)]
+            .iter()
+            .cycle()
+            .take(30)
+            .enumerate()
+        {
+            records.push(AuditRecord::new(
+                format!("BROTH124_{i:02}"),
+                "USA",
+                "BROTH MICRODILUTION",
+                raw,
+                Some(call),
+                Some(call),
+            ));
+        }
+        for (i, &(raw, call)) in [("1", Call::S), ("2", Call::R)]
+            .iter()
+            .cycle()
+            .take(20)
+            .enumerate()
+        {
+            records.push(AuditRecord::new(
+                format!("BROTH12_{i:02}"),
+                "UK",
+                "BROTH MICRODILUTION",
+                raw,
+                Some(call),
+                Some(call),
+            ));
+        }
+        for (i, &(raw, call)) in [
+            ("1.5", Call::S),
+            ("3", Call::I),
+            ("6", Call::R),
+            ("1.5", Call::S),
+            ("3", Call::R),
+        ]
+        .iter()
+        .cycle()
+        .take(25)
+        .enumerate()
+        {
+            records.push(AuditRecord::new(
+                format!("ET1536_{i:02}"),
+                "Canada",
+                "Etest",
+                raw,
+                Some(call),
+                Some(call),
+            ));
+        }
+
+        let report = run_forensics_audit(&records, None, &AuditConfig::default()).unwrap();
+        assert_eq!(report.disc_zones.len(), 1, "{:?}", report.disc_zones);
+        assert_eq!(report.disc_zones[0].group, "ISRAEL");
+        assert_eq!(report.disc_zones[0].n_zone_candidate_records, 623);
+        assert!(report.disc_zones[0].is_mixed_stratum);
+        assert!(report.disc_zones[0].inverted_polarity);
+
+        assert_eq!(
+            report.ordinal_sir_codes.len(),
+            1,
+            "{:?}",
+            report.ordinal_sir_codes
+        );
+        let ord = &report.ordinal_sir_codes[0];
+        assert_eq!(ord.group, "ISRAEL");
+        assert_eq!(ord.n_ordinal_records, 189);
+        assert_eq!(ord.count_code_1, 70);
+        assert_eq!(ord.count_code_2, 59);
+        assert_eq!(ord.count_code_3, 60);
+        assert!(ord.coexists_with_disc_zones);
+        let conc = ord.sir_concordance.expect("sir_concordance");
+        assert!(
+            (0.50..0.60).contains(&conc),
+            "expected ~52.9% WGS concordance, got {conc}"
+        );
+
+        let harmonized = harmonize_mic_records(&records, &report);
+        let isr_zones = harmonized
+            .iter()
+            .filter(|h| {
+                h.original.group == "ISRAEL" && h.action == HarmonizeAction::QuarantinedDiscZone
+            })
+            .count();
+        let isr_ord = harmonized
+            .iter()
+            .filter(|h| {
+                h.original.group == "ISRAEL" && h.action == HarmonizeAction::QuarantinedOrdinalCode
+            })
+            .count();
+        let isr_unchanged = harmonized
+            .iter()
+            .filter(|h| h.original.group == "ISRAEL" && h.action == HarmonizeAction::Unchanged)
+            .count();
+        assert_eq!(isr_zones, 623);
+        assert_eq!(isr_ord, 189);
+        assert_eq!(isr_unchanged, 0);
+
+        // Negative controls remain completely untouched.
+        assert_eq!(
+            harmonized
+                .iter()
+                .filter(|h| h.original.group != "ISRAEL" && h.action == HarmonizeAction::Unchanged)
+                .count(),
+            30 + 20 + 25
+        );
+
+        // Also verify 0-based `{0, 1, 2}` ordinal codes at ~53% binary WGS agreement.
+        let mut zero_ord = Vec::new();
+        for i in 0..20 {
+            let wgs = if i < 17 { Call::S } else { Call::R };
+            zero_ord.push(AuditRecord::new(
+                format!("Z0_{i:02}"),
+                "ZeroSite",
+                "",
+                "0",
+                None,
+                Some(wgs),
+            ));
+        }
+        for i in 0..20 {
+            let wgs = if i < 10 { Call::S } else { Call::R };
+            zero_ord.push(AuditRecord::new(
+                format!("Z1_{i:02}"),
+                "ZeroSite",
+                "",
+                "1",
+                None,
+                Some(wgs),
+            ));
+        }
+        for i in 0..20 {
+            let wgs = if i < 5 { Call::S } else { Call::R };
+            zero_ord.push(AuditRecord::new(
+                format!("Z2_{i:02}"),
+                "ZeroSite",
+                "",
+                "2",
+                None,
+                Some(wgs),
+            ));
+        }
+        let zrep = run_forensics_audit(&zero_ord, None, &AuditConfig::default()).unwrap();
+        assert_eq!(zrep.ordinal_sir_codes.len(), 1);
+        assert_eq!(zrep.ordinal_sir_codes[0].count_code_0, 20);
+        assert_eq!(zrep.ordinal_sir_codes[0].n_ordinal_records, 60);
+        assert_eq!(
+            zrep.ordinal_sir_codes[0].inferred_mapping.as_deref(),
+            Some("0=S,1=I,2=R")
+        );
+        let zharm = harmonize_mic_records(&zero_ord, &zrep);
+        assert!(
+            zharm
+                .iter()
+                .all(|h| h.action == HarmonizeAction::QuarantinedOrdinalCode)
+        );
+    }
+
+    #[test]
+    fn detects_and_quarantines_nepal_explicit_disc_diffusion_including_values_at_or_below_5mm() {
+        // Method classifier parity checks.
+        for positive in [
+            "DISC DIFFUSION",
+            "Disk diffusion",
+            "Kirby-Bauer",
+            "KB",
+            "DD",
+            "DD (CLSI)",
+            "zone diameter",
+            "disc",
+        ] {
+            assert!(
+                is_disc_diffusion_method(positive),
+                "expected {positive:?} to be recognized as disc diffusion"
+            );
+        }
+        for negative in [
+            "BROTH MICRODILUTION",
+            "AGAR DILUTION",
+            "VITEK 2",
+            "Etest",
+            "E-test",
+            "GRADIENT DIFFUSION",
+            "MIDDLEBROOK 7H10",
+            "",
+        ] {
+            assert!(
+                !is_disc_diffusion_method(negative),
+                "expected {negative:?} NOT to be classified as disc diffusion"
+            );
+        }
+
+        // Clean USA 1x broth reference (40 rows) + 425 Nepal `DISC DIFFUSION` rows
+        // including 169 values <= 5 mm (below the 6 mm heuristic zone floor).
+        let mut records = clean_broth_records("USA", 5);
+        for i in 0..169 {
+            let raw = match i % 10 {
+                0 => "<=5",
+                1 => "4",
+                _ => "5",
+            };
+            records.push(AuditRecord::new(
+                format!("NPL_LOW_{i:03}"),
+                "Nepal",
+                "DISC DIFFUSION",
+                raw,
+                Some(Call::R),
+                Some(Call::R),
+            ));
+        }
+        let standard_zones = [6, 8, 10, 12, 15, 18, 20, 22, 25, 28, 30, 32, 35];
+        for (i, &mm) in standard_zones.iter().cycle().take(256).enumerate() {
+            let call = if mm <= 15 { Call::R } else { Call::S };
+            records.push(AuditRecord::new(
+                format!("NPL_HI_{i:03}"),
+                "Nepal",
+                "DISC DIFFUSION",
+                mm.to_string(),
+                Some(call),
+                Some(call),
+            ));
+        }
+
+        let report = run_forensics_audit(&records, None, &AuditConfig::default()).unwrap();
+        assert!(!report.summary.clean);
+        assert_eq!(report.disc_zones.len(), 1, "{:?}", report.disc_zones);
+        let dz = &report.disc_zones[0];
+        assert_eq!(dz.group, "Nepal");
+        assert_eq!(dz.method, "DISC DIFFUSION");
+        assert_eq!(dz.n_stratum_records, 425);
+        assert_eq!(dz.n_zone_candidate_records, 425);
+        assert!(dz.min_val <= 5.0);
+        assert!(report.scale_multipliers.is_empty());
+        assert!(report.ordinal_sir_codes.is_empty());
+        assert!(report.implicit_ceilings.is_empty());
+
+        let harmonized = harmonize_mic_records(&records, &report);
+        let nepal_quar = harmonized
+            .iter()
+            .filter(|h| {
+                h.original.group == "Nepal"
+                    && h.action == HarmonizeAction::QuarantinedDiscZone
+                    && h.harmonized_val.is_none()
+                    && h.harmonized_mic.is_none()
+            })
+            .count();
+        let nepal_unchanged = harmonized
+            .iter()
+            .filter(|h| h.original.group == "Nepal" && h.action == HarmonizeAction::Unchanged)
+            .count();
+        let usa_unchanged = harmonized
+            .iter()
+            .filter(|h| h.original.group == "USA" && h.action == HarmonizeAction::Unchanged)
+            .count();
+        assert_eq!(nepal_quar, 425);
+        assert_eq!(nepal_unchanged, 0);
+        assert_eq!(usa_unchanged, 40);
+    }
+
+    #[test]
+    fn redacted_aggregate_prevents_algebraic_reconstruction_of_suppressed_counts() {
+        let make_cohort = |n_r: usize, n_unres: usize| -> Vec<AuditRecord> {
+            let mut recs = Vec::new();
+            let n_wt_far = 40usize;
+            let n_wt_bdr = 60usize - n_r;
+            for i in 0..n_wt_far {
+                recs.push(AuditRecord::new(
+                    format!("WT_FAR_{i:03}"),
+                    "SiteX",
+                    "BROTH MICRODILUTION",
+                    "0.125",
+                    Some(Call::S),
+                    Some(Call::S),
+                ));
+            }
+            for i in 0..n_wt_bdr {
+                recs.push(AuditRecord::new(
+                    format!("WT_BDR_{i:03}"),
+                    "SiteX",
+                    "BROTH MICRODILUTION",
+                    "1",
+                    Some(Call::S),
+                    Some(Call::S),
+                ));
+            }
+            for i in 0..n_r {
+                recs.push(AuditRecord::new(
+                    format!("RES_{i:03}"),
+                    "SiteX",
+                    "BROTH MICRODILUTION",
+                    "2",
+                    Some(Call::R),
+                    Some(Call::R),
+                ));
+            }
+            for i in 0..n_unres {
+                recs.push(AuditRecord::new(
+                    format!("UNRES_{i:03}"),
+                    "SiteX",
+                    "BROTH MICRODILUTION",
+                    "<=4",
+                    None,
+                    None,
+                ));
+            }
+            recs
+        };
+
+        let cfg = AuditConfig {
+            ecoff_mg_l: Some(1.0),
+            sigma_lab: 0.85,
+            ..AuditConfig::default()
+        };
+
+        // Two cohorts with identical `n_total = 100` and `n_within_1_dilution = 60`
+        // but different suppressed counts: `(n_r = 2, unres = 3)` vs `(n_r = 4, unres = 1)`.
+        let diag_a = run_forensics_audit(&make_cohort(2, 3), None, &cfg).unwrap();
+        let diag_b = run_forensics_audit(&make_cohort(4, 1), None, &cfg).unwrap();
+        let diag_a_ecoff = diag_a.ecoff_jitter.as_ref().unwrap();
+        let diag_b_ecoff = diag_b.ecoff_jitter.as_ref().unwrap();
+        assert_eq!(diag_a_ecoff.n_true_resistant, 2);
+        assert_eq!(diag_b_ecoff.n_true_resistant, 4);
+        assert!(diag_a_ecoff.true_resistance_rate > 0.0);
+        assert!(diag_a_ecoff.single_test_ppv.is_some());
+
+        let red_a = diag_a.redacted_aggregate(5);
+        let red_b = diag_b.redacted_aggregate(5);
+        let json_a = serde_json::to_string_pretty(&red_a).unwrap();
+        let json_b = serde_json::to_string_pretty(&red_b).unwrap();
+
+        // Identical redacted JSON proves suppressed counts cannot be algebraically
+        // reconstructed from `n_total` or any remaining field.
+        assert_eq!(
+            json_a, json_b,
+            "redacted JSON must not distinguish suppressed small-cell counts"
+        );
+
+        let val: serde_json::Value = serde_json::from_str(&json_a).unwrap();
+        let ecoff = &val["ecoff_jitter"];
+        assert_eq!(ecoff["n_total"], 100);
+        assert_eq!(ecoff["n_true_resistant"], 0);
+        assert_eq!(ecoff["n_true_susceptible"], 0);
+        assert_eq!(ecoff["n_unresolvable_censored"], 0);
+        assert_eq!(ecoff["true_resistance_rate"], 0.0);
+        assert_eq!(ecoff["apparent_resistance_rate"], 0.0);
+        assert_eq!(ecoff["expected_true_positive_rate"], 0.0);
+        assert_eq!(ecoff["expected_false_positive_rate"], 0.0);
+        assert_eq!(ecoff["deconvolved_apparent_resistance_rate"], 0.0);
+        assert_eq!(ecoff["observed_sd_log2"], 0.0);
+        assert_eq!(ecoff["estimated_latent_sd_log2"], 0.0);
+        for nulled_field in [
+            "expected_sensitivity",
+            "expected_wt_false_positive_rate",
+            "inflation_ratio",
+            "single_test_ppv",
+            "dual_test_ppv",
+            "continuous_single_test_ppv",
+            "deconvolved_inflation_ratio",
+            "deconvolved_single_test_ppv",
+            "deconvolved_dual_test_ppv",
+        ] {
+            assert!(
+                ecoff[nulled_field].is_null(),
+                "expected {nulled_field} to be null after small-cell suppression, got {}",
+                ecoff[nulled_field]
+            );
+        }
+        // Summary totals also exclude suppressed unresolvable counts so differencing
+        // `numeric_records - ecoff.n_total` yields 0 instead of leaking `n_unresolvable_censored`.
+        assert_eq!(val["summary"]["total_records"], 100);
+        assert_eq!(val["summary"]["numeric_records"], 100);
+
+        // Complementary `n_within_1_dilution` leak check: `48 / 50` leaves `2 < min_cell`
+        // outside `+-1` dilution, so `n_within_1_dilution` and its fraction must be suppressed.
+        let mut comp_recs = Vec::new();
+        for i in 0..2 {
+            comp_recs.push(AuditRecord::new(
+                format!("OUT_{i:02}"),
+                "SiteY",
+                "BROTH MICRODILUTION",
+                "0.125",
+                Some(Call::S),
+                Some(Call::S),
+            ));
+        }
+        for i in 0..28 {
+            comp_recs.push(AuditRecord::new(
+                format!("IN_S_{i:02}"),
+                "SiteY",
+                "BROTH MICRODILUTION",
+                "1",
+                Some(Call::S),
+                Some(Call::S),
+            ));
+        }
+        for i in 0..20 {
+            comp_recs.push(AuditRecord::new(
+                format!("IN_R_{i:02}"),
+                "SiteY",
+                "BROTH MICRODILUTION",
+                "2",
+                Some(Call::R),
+                Some(Call::R),
+            ));
+        }
+        let comp_diag = run_forensics_audit(&comp_recs, None, &cfg).unwrap();
+        let comp_diag_ecoff = comp_diag.ecoff_jitter.as_ref().unwrap();
+        assert_eq!(comp_diag_ecoff.n_within_1_dilution, 48);
+        let comp_red = comp_diag.redacted_aggregate(5);
+        let comp_ecoff = comp_red.ecoff_jitter.as_ref().unwrap();
+        assert_eq!(comp_ecoff.n_total, 50);
+        assert_eq!(comp_ecoff.n_true_resistant, 20);
+        assert_eq!(comp_ecoff.n_true_susceptible, 30);
+        assert_eq!(comp_ecoff.n_within_1_dilution, 0);
+        assert!((comp_ecoff.fraction_within_1_dilution - 0.0).abs() < 1e-12);
     }
 }

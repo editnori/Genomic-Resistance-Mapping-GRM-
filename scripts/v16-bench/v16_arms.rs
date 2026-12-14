@@ -29,6 +29,7 @@ use std::time::Instant;
 
 const DELTA_MIC_MAX_SUB: usize = 1024;
 const DELTA_MIC_MAX_POS: usize = 512;
+const DELTA_MIC_MAX_RESID_SCAN: usize = 120;
 const MIN_NEUTRAL_BG_FEATURES: usize = 20;
 const MAX_NEUTRAL_BG_FEATURES: usize = 2048;
 
@@ -187,12 +188,12 @@ fn resolve_inner_holdout(
 /// Dense-remaps arbitrary integer IDs into `0..K`, pooling rare categories with
 /// fewer than `min_count` training samples into a single overflow cluster so
 /// crossed random-effects / cluster-intercept Cholesky stays well-conditioned.
-fn compact_ids_on_train(
+fn compact_ids_on_train_with_map(
     raw: &[u32],
     train: &Bits,
     min_count: usize,
     max_groups: usize,
-) -> Vec<usize> {
+) -> (Vec<usize>, Vec<Option<u32>>) {
     let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
     for i in train.iter_ones() {
         *counts.entry(raw[i]).or_insert(0) += 1;
@@ -206,13 +207,36 @@ fn compact_ids_on_train(
     ranked.truncate(max_groups.saturating_sub(1).max(1));
 
     let mut map: HashMap<u32, usize> = HashMap::new();
+    let mut raw_ids: Vec<Option<u32>> = Vec::with_capacity(ranked.len() + 1);
     for (idx, (_, id)) in ranked.into_iter().enumerate() {
         map.insert(id, idx);
+        raw_ids.push(Some(id));
     }
     let overflow = map.len();
-    raw.iter()
-        .map(|id| map.get(id).copied().unwrap_or(overflow))
-        .collect()
+    let mut any_overflow = false;
+    let compacted: Vec<usize> = raw
+        .iter()
+        .map(|id| match map.get(id) {
+            Some(&idx) => idx,
+            None => {
+                any_overflow = true;
+                overflow
+            }
+        })
+        .collect();
+    if any_overflow {
+        raw_ids.push(None);
+    }
+    (compacted, raw_ids)
+}
+
+fn compact_ids_on_train(
+    raw: &[u32],
+    train: &Bits,
+    min_count: usize,
+    max_groups: usize,
+) -> Vec<usize> {
+    compact_ids_on_train_with_map(raw, train, min_count, max_groups).0
 }
 
 fn staged_resid_fold_meta(
@@ -780,6 +804,46 @@ fn run_burden(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> Res
     Ok(out)
 }
 
+/// Picks the candidate `(lambda, val_nll)` with the smallest finite `val_nll`,
+/// returning `None` when no candidate produces a finite validation NLL.
+pub(crate) fn pick_finite_lambda(candidates: &[(f64, f64)]) -> Option<(f64, f64)> {
+    let mut best: Option<(f64, f64)> = None;
+    for &(lam, val_nll) in candidates {
+        if val_nll.is_finite() && best.is_none_or(|(_, b)| val_nll < b) {
+            best = Some((lam, val_nll));
+        }
+    }
+    best
+}
+
+/// Tunes L2 penalty over `TOBIT_LAMBDAS` on `(fit_m, val_m)` and returns
+/// `Some((best_lambda, best_val_nll))` strictly when `val_m` is non-empty and
+/// at least one lambda yields a finite validation NLL (returning `None` instead
+/// of silently falling back to `TOBIT_LAMBDAS[0]`).
+pub(crate) fn select_tobit_lambda(
+    x: &BitMatrix,
+    lo: &[f64],
+    hi: &[f64],
+    fit_m: &Bits,
+    val_m: &Bits,
+    feats: &[u32],
+) -> Option<(f64, f64)> {
+    if val_m.count() == 0 {
+        return None;
+    }
+    let mut scored: Vec<(f64, f64)> = Vec::with_capacity(TOBIT_LAMBDAS.len());
+    for &lam in &TOBIT_LAMBDAS {
+        let m = tobit_mic::fit_tobit_l2(x, lo, hi, fit_m, feats, lam);
+        if !m.sigma.is_finite() || m.sigma <= 0.0 || !m.intercept.is_finite() {
+            continue;
+        }
+        let val_mu = m.predict_mu(x);
+        let val_nll = tobit_mic::mean_censored_nll(lo, hi, &val_mu, m.sigma.max(0.5), val_m);
+        scored.push((lam, val_nll));
+    }
+    pick_finite_lambda(&scored)
+}
+
 /// Interval-Censored Tobit MLE (`v16_tobit_concept`, `v16_tobit_full`) +
 /// Laplace-EM Crossed Site/Plate + Lineage Random-Effects Tobit (`v16_tobit_re`).
 fn run_tobit(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> Result<ArmOutputs> {
@@ -814,6 +878,8 @@ fn run_tobit(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> Resu
         let mut fold_complexity = Vec::with_capacity(plan.mic_folds.len());
         let mut fold_fit_ms = Vec::with_capacity(plan.mic_folds.len());
         let mut fold_meta = Vec::with_capacity(plan.mic_folds.len());
+        let mut failed_folds = 0usize;
+        let mut fold_errors: Vec<String> = Vec::new();
 
         for fold in &plan.mic_folds {
             let t0 = Instant::now();
@@ -831,26 +897,53 @@ fn run_tobit(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> Resu
                 screen_mic_censored(&bundle.x, &mic_values, &mic_censors, &fit_m, 128, 20).0
             };
 
-            let mut best_lambda = TOBIT_LAMBDAS[0];
-            let mut best_val_nll = f64::INFINITY;
-            for &lam in &TOBIT_LAMBDAS {
-                let m = tobit_mic::fit_tobit_l2(&bundle.x, &lo, &hi, &fit_m, &feats, lam);
-                let val_mu = m.predict_mu(&bundle.x);
-                let val_nll =
-                    tobit_mic::mean_censored_nll(&lo, &hi, &val_mu, m.sigma.max(0.5), &val_m);
-                if val_nll.is_finite() && val_nll < best_val_nll {
-                    best_val_nll = val_nll;
-                    best_lambda = lam;
-                }
-            }
+            let Some((best_lambda, best_val_nll)) =
+                select_tobit_lambda(&bundle.x, &lo, &hi, &fit_m, &val_m, &feats)
+            else {
+                failed_folds += 1;
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                fold_fit_ms.push(elapsed_ms);
+                let err_msg = format!(
+                    "fold {}: no lambda produced a finite validation NLL",
+                    fold.fold_id
+                );
+                fold_errors.push(err_msg.clone());
+                fold_meta.push(json!({
+                    "fold_id": fold.fold_id,
+                    "status": "unavailable",
+                    "reason": err_msg,
+                    "n_features": feats.len(),
+                    "cutoff_offset": cutoff_offset,
+                }));
+                continue;
+            };
+
             let model =
                 tobit_mic::fit_tobit_l2(&bundle.x, &lo, &hi, &fold.train, &feats, best_lambda);
-            let preds = model.predict_mu(&bundle.x);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             fold_fit_ms.push(elapsed_ms);
+            if !model.sigma.is_finite() || model.sigma <= 0.0 || !model.intercept.is_finite() {
+                failed_folds += 1;
+                let err_msg = format!(
+                    "fold {}: refit produced non-finite Tobit parameters (sigma={})",
+                    fold.fold_id, model.sigma
+                );
+                fold_errors.push(err_msg.clone());
+                fold_meta.push(json!({
+                    "fold_id": fold.fold_id,
+                    "status": "unavailable",
+                    "reason": err_msg,
+                    "lambda": best_lambda,
+                    "n_features": feats.len(),
+                    "cutoff_offset": cutoff_offset,
+                }));
+                continue;
+            }
+            let preds = model.predict_mu(&bundle.x);
             fold_complexity.push(model.features.len() as f64);
             fold_meta.push(json!({
                 "fold_id": fold.fold_id,
+                "status": "ok",
                 "lambda": best_lambda,
                 "sigma": model.sigma,
                 "val_nll": best_val_nll,
@@ -862,6 +955,7 @@ fn run_tobit(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> Resu
                 oof_sig[i] = Some(model.sigma);
             }
         }
+        let unavailable_reason = (!fold_errors.is_empty()).then(|| fold_errors.join("; "));
         out.mic.push(MicArmOutput {
             arm_name: "v16_tobit_concept".to_string(),
             family: "v16".to_string(),
@@ -876,9 +970,10 @@ fn run_tobit(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> Resu
             use_normal_cdf: true,
             fold_complexity,
             fold_fit_ms,
+            failed_folds,
             fallback_folds: 0,
             fold_meta,
-            unavailable_reason: None,
+            unavailable_reason,
         });
     }
 
@@ -889,6 +984,8 @@ fn run_tobit(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> Resu
         let mut fold_complexity = Vec::with_capacity(plan.mic_folds.len());
         let mut fold_fit_ms = Vec::with_capacity(plan.mic_folds.len());
         let mut fold_meta = Vec::with_capacity(plan.mic_folds.len());
+        let mut failed_folds = 0usize;
+        let mut fold_errors: Vec<String> = Vec::new();
 
         for fold in &plan.mic_folds {
             let t0 = Instant::now();
@@ -912,26 +1009,51 @@ fn run_tobit(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> Resu
                 }
             }
 
-            let mut best_lambda = TOBIT_LAMBDAS[0];
-            let mut best_val_nll = f64::INFINITY;
-            for &lam in &TOBIT_LAMBDAS {
-                let m = tobit_mic::fit_tobit_l2(&bundle.x, &lo, &hi, &fit_m, &feats, lam);
-                let val_mu = m.predict_mu(&bundle.x);
-                let val_nll =
-                    tobit_mic::mean_censored_nll(&lo, &hi, &val_mu, m.sigma.max(0.5), &val_m);
-                if val_nll.is_finite() && val_nll < best_val_nll {
-                    best_val_nll = val_nll;
-                    best_lambda = lam;
-                }
-            }
+            let Some((best_lambda, best_val_nll)) =
+                select_tobit_lambda(&bundle.x, &lo, &hi, &fit_m, &val_m, &feats)
+            else {
+                failed_folds += 1;
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                fold_fit_ms.push(elapsed_ms);
+                let err_msg = format!(
+                    "fold {}: no lambda produced a finite validation NLL",
+                    fold.fold_id
+                );
+                fold_errors.push(err_msg.clone());
+                fold_meta.push(json!({
+                    "fold_id": fold.fold_id,
+                    "status": "unavailable",
+                    "reason": err_msg,
+                    "n_features": feats.len(),
+                }));
+                continue;
+            };
+
             let model =
                 tobit_mic::fit_tobit_l2(&bundle.x, &lo, &hi, &fold.train, &feats, best_lambda);
-            let preds = model.predict_mu(&bundle.x);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             fold_fit_ms.push(elapsed_ms);
+            if !model.sigma.is_finite() || model.sigma <= 0.0 || !model.intercept.is_finite() {
+                failed_folds += 1;
+                let err_msg = format!(
+                    "fold {}: refit produced non-finite Tobit parameters (sigma={})",
+                    fold.fold_id, model.sigma
+                );
+                fold_errors.push(err_msg.clone());
+                fold_meta.push(json!({
+                    "fold_id": fold.fold_id,
+                    "status": "unavailable",
+                    "reason": err_msg,
+                    "lambda": best_lambda,
+                    "n_features": feats.len(),
+                }));
+                continue;
+            }
+            let preds = model.predict_mu(&bundle.x);
             fold_complexity.push(model.features.len() as f64);
             fold_meta.push(json!({
                 "fold_id": fold.fold_id,
+                "status": "ok",
                 "lambda": best_lambda,
                 "sigma": model.sigma,
                 "val_nll": best_val_nll,
@@ -942,6 +1064,7 @@ fn run_tobit(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> Resu
                 oof_sig[i] = Some(model.sigma);
             }
         }
+        let unavailable_reason = (!fold_errors.is_empty()).then(|| fold_errors.join("; "));
         out.mic.push(MicArmOutput {
             arm_name: "v16_tobit_full".to_string(),
             family: "v16".to_string(),
@@ -952,9 +1075,10 @@ fn run_tobit(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> Resu
             use_normal_cdf: true,
             fold_complexity,
             fold_fit_ms,
+            failed_folds,
             fallback_folds: 0,
             fold_meta,
-            unavailable_reason: None,
+            unavailable_reason,
         });
     }
 
@@ -993,7 +1117,8 @@ fn run_tobit(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> Resu
                 .collect();
             let sites = compact_ids_on_train(&bundle.site_ids, &fold.train, 5, 48);
             let lins = compact_ids_on_train(&bundle.lineage_ids, &fold.train, 5, 48);
-            let quals = compact_ids_on_train(&bundle.quality_ids, &fold.train, 5, 8);
+            let (quals, qual_raw_ids) =
+                compact_ids_on_train_with_map(&bundle.quality_ids, &fold.train, 5, 8);
             let re_cfg = CrossedReConfig {
                 fixed_ridge: 1.0,
                 max_iters: 120,
@@ -1019,9 +1144,16 @@ fn run_tobit(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> Resu
                 "sigma_site": re_model.sigma_site,
                 "sigma_lineage": re_model.sigma_lineage,
                 "sigma_resid": re_model.sigma_resid,
+                "quality_raw_ids": qual_raw_ids,
                 "sigma_resid_pooled": re_model.sigma_resid_pooled,
                 "site_icc": re_model.site_icc,
                 "lineage_icc": re_model.lineage_icc,
+                "n_sites": re_model.u_site.len(),
+                "n_lineages": re_model.v_lin.len(),
+                "site_at_boundary": re_model.site_at_boundary,
+                "lineage_at_boundary": re_model.lineage_at_boundary,
+                "collinear_fixed_warning": re_model.collinear_fixed_warning.is_some(),
+                "aliasing_warning": re_model.aliasing_warning.is_some(),
                 "iters": re_model.iters,
                 "converged": re_model.converged,
             }));
@@ -1041,6 +1173,7 @@ fn run_tobit(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> Resu
             use_normal_cdf: true,
             fold_complexity,
             fold_fit_ms,
+            failed_folds: 0,
             fallback_folds: 0,
             fold_meta,
             unavailable_reason: None,
@@ -1123,10 +1256,69 @@ fn run_delta_mic(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> 
 
     for fold in &plan.mic_folds {
         let t0 = Instant::now();
-        // Resistance-stratified sampling up to 1,024 isolates (retaining ALL resistant
-        // isolates up to 512 + lineage-matched susceptible controls, or full fold <= 1,024).
+        let n_train = fold.train.count() as usize;
+        let min_poly_train = if n_train >= 10 { 2 } else { 1 };
+        let poly_residual_train: Vec<(usize, usize)> = residual_feature_indices
+            .iter()
+            .copied()
+            .filter_map(|fi| {
+                let cnt = bits::and_count(bundle.x.row(fi), fold.train.words()) as usize;
+                (cnt >= min_poly_train && cnt + min_poly_train <= n_train).then_some((fi, cnt))
+            })
+            .collect();
+
+        let train_has_newick = parsed_newick.as_ref().is_some_and(|p| {
+            let ids: Vec<String> = fold
+                .train
+                .iter_ones()
+                .map(|s| bundle.samples[s].sample_id.clone())
+                .collect();
+            p.align_samples(&ids).is_ok()
+        });
+        let bg_reserve = if train_has_newick {
+            0
+        } else {
+            MIN_NEUTRAL_BG_FEATURES
+        };
+
+        // Zero outcome peeking on the inference sample:
+        // - Low-dimensional (`poly_residual <= max_resid_scan + bg_reserve`): rank
+        //   residual candidates strictly unsupervised by minor-allele variance `p*(1-p)`
+        //   on `fold.train` only (`screen_mode = "unsupervised"`).
+        // - High-dimensional (`poly_residual > max_resid_scan + bg_reserve`): split
+        //   `fold.train` deterministically by lineage (~35% screen / ~65% infer), run
+        //   `screen_mic_censored` strictly on `screen_mask`, and run
+        //   `delta_mic_sister::analyze` strictly on the disjoint `infer_mask`
+        //   (`screen_mode = "lineage_split_screen"`).
+        let (screen_mode, infer_mask, screen_mask) =
+            if poly_residual_train.len() > DELTA_MIC_MAX_RESID_SCAN + bg_reserve {
+                let (cand_infer, cand_screen) = resolve_inner_holdout(
+                    &fold.train,
+                    &plan.y_for_mic,
+                    bundle,
+                    cfg.tuning_groups,
+                    0.35,
+                    fold.fold_seed.wrapping_add(0xD317_A001),
+                );
+                if cand_screen.count() >= 4
+                    && cand_infer.count() >= 4
+                    && cand_screen.and(&cand_infer).count() == 0
+                {
+                    ("lineage_split_screen", cand_infer, Some(cand_screen))
+                } else {
+                    ("unsupervised", fold.train.clone(), None)
+                }
+            } else {
+                ("unsupervised", fold.train.clone(), None)
+            };
+        let n_screen_samples = screen_mask.as_ref().map_or(0, |m| m.count() as usize);
+        let n_infer_samples = infer_mask.count() as usize;
+
+        // Resistance-stratified sampling up to 1,024 isolates strictly inside `infer_mask`
+        // (retaining ALL resistant isolates up to 512 + lineage-matched susceptible controls,
+        // or full `infer_mask` when <= 1,024).
         let sub_idx = stratified_delta_mic_subset(
-            &fold.train,
+            &infer_mask,
             &plan.y_for_mic,
             &bundle.lineage_ids,
             DELTA_MIC_MAX_SUB,
@@ -1170,43 +1362,90 @@ fn run_delta_mic(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> 
                 "fold_id": fold.fold_id,
                 "status": "unavailable",
                 "reason": "no neutral phylogeny or background markers available",
+                "screen_mode": screen_mode,
+                "n_screen_samples": n_screen_samples,
+                "n_infer_samples": n_infer_samples,
                 "n_sub_tree": m_sub,
                 "n_poly_residual": poly_residual.len(),
             }));
             continue;
         }
 
-        // Candidate features to scan: concepts + censored-screened features, reserving
-        // at least `MIN_NEUTRAL_BG_FEATURES` disjoint residual markers for UPGMA when
+        // Candidate features to scan: concepts + residual candidates selected either
+        // strictly unsupervised (ranked by `p * (1 - p)` on `fold.train`) or via
+        // `screen_mic_censored` strictly on the disjoint `screen_mask`, reserving at
+        // least `MIN_NEUTRAL_BG_FEATURES` disjoint residual markers for UPGMA when
         // no Newick tree is supplied.
         let max_resid_scan = if aligned_newick.is_some() {
-            120
+            DELTA_MIC_MAX_RESID_SCAN
         } else {
             poly_residual
                 .len()
                 .saturating_sub(MIN_NEUTRAL_BG_FEATURES)
-                .min(120)
+                .min(DELTA_MIC_MAX_RESID_SCAN)
         };
         let concept_rows = bundle.manifest.concept_rows.min(bundle.x.rows);
         let mut scan_feats: Vec<usize> = (0..concept_rows).collect();
         let mut resid_added = 0usize;
         if max_resid_scan > 0 {
-            let (screened, _) =
-                screen_mic_censored(&bundle.x, &mic_values, &mic_censors, &fold.train, 120, 20);
-            for f in screened {
-                let fi = f as usize;
-                if scan_feats.contains(&fi) {
-                    continue;
-                }
-                if bundle.features[fi].block == FeatureBlock::Residual {
-                    if resid_added >= max_resid_scan {
+            if let Some(s_mask) = &screen_mask {
+                let (screened, _) = screen_mic_censored(
+                    &bundle.x,
+                    &mic_values,
+                    &mic_censors,
+                    s_mask,
+                    DELTA_MIC_MAX_RESID_SCAN,
+                    20,
+                );
+                for f in screened {
+                    let fi = f as usize;
+                    if scan_feats.contains(&fi) {
                         continue;
                     }
-                    resid_added += 1;
+                    if bundle.features[fi].block == FeatureBlock::Residual {
+                        if resid_added >= max_resid_scan {
+                            continue;
+                        }
+                        resid_added += 1;
+                    }
+                    scan_feats.push(fi);
+                    if scan_feats.len() >= 160 {
+                        break;
+                    }
                 }
-                scan_feats.push(fi);
-                if scan_feats.len() >= 160 {
-                    break;
+            } else {
+                let inv_n = 1.0 / n_train.max(1) as f64;
+                let mut ranked: Vec<(f64, usize)> = if aligned_newick.is_some() {
+                    poly_residual_train
+                        .iter()
+                        .map(|&(fi, cnt)| {
+                            let p = cnt as f64 * inv_n;
+                            (p * (1.0 - p), fi)
+                        })
+                        .collect()
+                } else {
+                    poly_residual
+                        .iter()
+                        .map(|&fi| {
+                            let cnt = bits::and_count(bundle.x.row(fi), fold.train.words()) as f64;
+                            let p = cnt * inv_n;
+                            (p * (1.0 - p), fi)
+                        })
+                        .collect()
+                };
+                ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, fi) in ranked {
+                    if scan_feats.contains(&fi) {
+                        continue;
+                    }
+                    if resid_added >= max_resid_scan {
+                        break;
+                    }
+                    resid_added += 1;
+                    scan_feats.push(fi);
+                    if scan_feats.len() >= 160 {
+                        break;
+                    }
                 }
             }
         }
@@ -1331,6 +1570,9 @@ fn run_delta_mic(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> 
         fold_complexity.push(selected_global.len() as f64);
         fold_meta.push(json!({
             "fold_id": fold.fold_id,
+            "screen_mode": screen_mode,
+            "n_screen_samples": n_screen_samples,
+            "n_infer_samples": n_infer_samples,
             "tree_source": tree_source,
             "n_bg_features": n_bg_features,
             "n_sub_tree": m_sub,
@@ -1372,6 +1614,7 @@ fn run_delta_mic(bundle: &CohortBundle, plan: &FoldPlan, cfg: &V16RunConfig) -> 
         use_normal_cdf: true,
         fold_complexity,
         fold_fit_ms,
+        failed_folds: 0,
         fallback_folds,
         fold_meta,
         unavailable_reason: None,

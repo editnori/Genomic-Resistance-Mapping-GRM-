@@ -12,10 +12,14 @@ use grm::learn::tobit_mic;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Number of paired stratified-by-fold isolate bootstrap replicates for 95% CIs.
+/// Number of paired stratified-by-fold bootstrap replicates for 95% CIs.
 pub const BOOTSTRAP_REPLICATES: usize = 1000;
+
+/// Minimum distinct lineage clusters required before a cluster-bootstrap CI may
+/// be declared statistically significant.
+pub const MIN_VALID_BOOTSTRAP_CLUSTERS: usize = 10;
 
 /// Standardized out-of-fold binary predictions returned by any arm (rev14 or v16).
 #[derive(Clone, Debug)]
@@ -99,6 +103,8 @@ pub struct MicArmOutput {
     pub fold_complexity: Vec<f64>,
     /// Per-fold fit duration in milliseconds.
     pub fold_fit_ms: Vec<f64>,
+    /// Number of outer folds that failed or produced no finite validation NLL.
+    pub failed_folds: usize,
     /// Number of outer folds that fell back to an auxiliary baseline (e.g., concept Tobit).
     pub fallback_folds: usize,
     /// Optional fold-level diagnostics (sigma, lambda, holdout unit, etc.).
@@ -124,6 +130,7 @@ impl MicArmOutput {
             use_normal_cdf: false,
             fold_complexity: Vec::new(),
             fold_fit_ms: Vec::new(),
+            failed_folds: 0,
             fallback_folds: 0,
             fold_meta: Vec::new(),
             unavailable_reason: Some(reason.into()),
@@ -177,6 +184,11 @@ pub struct BinaryArmReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unavailable_reason: Option<String>,
     pub metrics: Option<BinarySummary>,
+    /// For iterative binary arms tracking convergence (e.g. `silencing_converged`
+    /// or `converged` in `fold_meta`), `Some(true)` iff every outer fold converged
+    /// and `Some(false)` if any fold failed to converge; `None` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_folds_converged: Option<bool>,
     pub no_call_r: usize,
     pub no_call_s: usize,
     pub failed_folds: usize,
@@ -235,6 +247,7 @@ pub struct MicArmReport {
     /// for arms without EM convergence tracking.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub all_folds_converged: Option<bool>,
+    pub failed_folds: usize,
     pub fallback_folds: usize,
     pub mean_complexity: Option<f64>,
     pub fit_ms: f64,
@@ -251,9 +264,16 @@ pub struct PairedDeltaReport {
     pub n_paired: usize,
     pub n_folds: usize,
     pub n_bootstrap: usize,
-    /// Bootstrap resampling unit (`"lineage_cluster"` when folds have >= 2 distinct
-    /// lineages; `"isolate"` fallback when no lineage grouping exists).
+    /// Number of distinct lineage clusters resampled across evaluated folds
+    /// (0 or 1 when isolate-level fallback occurred).
+    pub n_clusters: usize,
+    /// Bootstrap resampling unit: `"lineage_cluster"` when every evaluated fold
+    /// uses lineage clusters and `n_clusters >= 10`, `"lineage_cluster_low_k"`
+    /// when clustered with `< 10` distinct clusters, or `"isolate_unclustered"`
+    /// when any evaluated fold fell back to isolate-level resampling.
     pub resampling_unit: String,
+    /// `true` iff `resampling_unit == "lineage_cluster" && n_clusters >= 10`.
+    pub cluster_inference_valid: bool,
     /// Whether the bootstrap CI re-selected winning arms inside each replicate to
     /// account for post-selection winner's curse.
     pub post_selection_adjusted: bool,
@@ -264,7 +284,11 @@ pub struct PairedDeltaReport {
     pub delta: f64,
     pub ci95_low: f64,
     pub ci95_high: f64,
-    /// `true` when the 95% paired bootstrap CI strictly excludes `0.0`.
+    /// Unconditional interval check: `true` when `[ci95_low, ci95_high]` strictly
+    /// excludes `0.0`, before gating on cluster validity.
+    pub ci_excludes_zero_raw: bool,
+    /// Gated significance indicator: `true` iff `cluster_inference_valid && ci_excludes_zero_raw`.
+    /// Isolate-resampled and `< 10`-cluster intervals are never called significant.
     pub excludes_zero: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub v16_all_folds_converged: Option<bool>,
@@ -278,6 +302,8 @@ pub type PairedBootstrapComparison = PairedDeltaReport;
 pub struct PairedComparisons {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub best_v16_binary_vs_best_rev14: Option<PairedDeltaReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_mic_assisted_binary_vs_rev14_mic_plus_binary: Option<PairedDeltaReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub best_mic_assisted_binary_vs_rev14_aft: Option<PairedDeltaReport>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -413,11 +439,19 @@ fn censored_mic_error_and_ea(sample: &Sample, pred: f64, cutoff_offset: f64) -> 
 }
 
 fn all_folds_converged_from_meta(fold_meta: &[serde_json::Value]) -> Option<bool> {
-    let flags: Vec<bool> = fold_meta
-        .iter()
-        .filter_map(|m| m.get("converged").and_then(serde_json::Value::as_bool))
-        .collect();
-    (!flags.is_empty()).then(|| flags.iter().all(|&c| c))
+    let mut seen = false;
+    let mut all_ok = true;
+    for m in fold_meta {
+        for key in ["converged", "silencing_converged"] {
+            if let Some(flag) = m.get(key).and_then(serde_json::Value::as_bool) {
+                seen = true;
+                if !flag {
+                    all_ok = false;
+                }
+            }
+        }
+    }
+    seen.then_some(all_ok)
 }
 
 /// Evaluates a `BinaryArmOutput` over all tested binary-labeled samples in `plan`.
@@ -427,6 +461,7 @@ pub fn evaluate_binary_arm(
     plan: &FoldPlan,
 ) -> BinaryArmReport {
     let fit_ms: f64 = output.fold_fit_ms.iter().sum();
+    let all_folds_converged = all_folds_converged_from_meta(&output.fold_meta);
     if output.failed_folds == 0
         && let Some(why) = &output.unavailable_reason
     {
@@ -438,6 +473,7 @@ pub fn evaluate_binary_arm(
             status: "unavailable".to_string(),
             unavailable_reason: Some(why.clone()),
             metrics: None,
+            all_folds_converged,
             no_call_r: 0,
             no_call_s: 0,
             failed_folds: 0,
@@ -504,6 +540,7 @@ pub fn evaluate_binary_arm(
             status: "error".to_string(),
             unavailable_reason: Some(reason),
             metrics: None,
+            all_folds_converged,
             no_call_r,
             no_call_s,
             failed_folds: output.failed_folds,
@@ -539,12 +576,21 @@ pub fn evaluate_binary_arm(
         }
     });
 
+    let all_no_call = !truth.is_empty() && (no_call_r + no_call_s) >= truth.len();
     let all_fallback =
         !plan.binary_folds.is_empty() && output.fallback_folds >= plan.binary_folds.len();
     let status = if metrics.is_none() {
         "unavailable".to_string()
-    } else if all_fallback {
-        "fallback".to_string()
+    } else if all_no_call {
+        "no_call".to_string()
+    } else if output.fallback_folds > 0 {
+        if all_fallback {
+            "fallback".to_string()
+        } else {
+            "partial_fallback".to_string()
+        }
+    } else if all_folds_converged == Some(false) {
+        "unconverged".to_string()
     } else {
         "ok".to_string()
     };
@@ -561,6 +607,7 @@ pub fn evaluate_binary_arm(
             None
         },
         metrics,
+        all_folds_converged,
         no_call_r,
         no_call_s,
         failed_folds: 0,
@@ -580,7 +627,10 @@ pub fn evaluate_mic_arm(
     plan: &FoldPlan,
 ) -> MicArmReport {
     let fit_ms: f64 = output.fold_fit_ms.iter().sum();
-    if let Some(why) = &output.unavailable_reason {
+    let all_folds_converged = all_folds_converged_from_meta(&output.fold_meta);
+    if output.failed_folds == 0
+        && let Some(why) = &output.unavailable_reason
+    {
         return MicArmReport {
             arm: output.arm_name.clone(),
             family: output.family.clone(),
@@ -588,9 +638,35 @@ pub fn evaluate_mic_arm(
             status: "unavailable".to_string(),
             unavailable_reason: Some(why.clone()),
             metrics: None,
-            all_folds_converged: None,
+            all_folds_converged,
+            failed_folds: 0,
             fallback_folds: output.fallback_folds,
             mean_complexity: None,
+            fit_ms,
+            fold_fit_ms: output.fold_fit_ms.clone(),
+            fold_meta: output.fold_meta.clone(),
+        };
+    }
+
+    if output.failed_folds > 0 {
+        let reason = output.unavailable_reason.clone().unwrap_or_else(|| {
+            format!(
+                "{}/{} outer fold(s) failed with an error",
+                output.failed_folds,
+                plan.mic_folds.len()
+            )
+        });
+        return MicArmReport {
+            arm: output.arm_name.clone(),
+            family: output.family.clone(),
+            feature_block: output.feature_block.clone(),
+            status: "error".to_string(),
+            unavailable_reason: Some(reason),
+            metrics: None,
+            all_folds_converged,
+            failed_folds: output.failed_folds,
+            fallback_folds: output.fallback_folds,
+            mean_complexity: mean_opt(&output.fold_complexity),
             fit_ms,
             fold_fit_ms: output.fold_fit_ms.clone(),
             fold_meta: output.fold_meta.clone(),
@@ -723,8 +799,14 @@ pub fn evaluate_mic_arm(
     let all_fallback = !plan.mic_folds.is_empty() && output.fallback_folds >= plan.mic_folds.len();
     let status = if metrics.is_none() {
         "unavailable".to_string()
-    } else if all_fallback {
-        "fallback".to_string()
+    } else if output.fallback_folds > 0 {
+        if all_fallback {
+            "fallback".to_string()
+        } else {
+            "partial_fallback".to_string()
+        }
+    } else if all_folds_converged == Some(false) {
+        "unconverged".to_string()
     } else {
         "ok".to_string()
     };
@@ -740,7 +822,8 @@ pub fn evaluate_mic_arm(
             None
         },
         metrics,
-        all_folds_converged: all_folds_converged_from_meta(&output.fold_meta),
+        all_folds_converged,
+        failed_folds: 0,
         fallback_folds: output.fallback_folds,
         mean_complexity: mean_opt(&output.fold_complexity),
         fit_ms,
@@ -792,7 +875,7 @@ pub fn evaluate_breakpoint_shifts(
 
         // 1. Quantitative MIC arms (zero retraining: shift decision boundary to `bp_log2`).
         for arm in mic_outputs {
-            if arm.unavailable_reason.is_some() {
+            if arm.unavailable_reason.is_some() || arm.failed_folds > 0 {
                 continue;
             }
             let mut truth = Vec::with_capacity(n_evaluable);
@@ -1011,6 +1094,30 @@ fn build_fold_resample_plan(indices: &[usize], lineage_ids: &[u32]) -> FoldResam
     }
 }
 
+/// Classifies bootstrap clustering validity across all non-empty evaluated folds:
+/// - `"lineage_cluster"` when every evaluated fold used lineage clusters AND at least
+///   `MIN_VALID_BOOTSTRAP_CLUSTERS` (10) distinct lineages were resampled.
+/// - `"lineage_cluster_low_k"` when every evaluated fold used lineage clusters but
+///   fewer than 10 distinct lineages were present across evaluated samples.
+/// - `"isolate_unclustered"` when any evaluated fold fell back to isolate resampling.
+fn classify_bootstrap_clustering(
+    all_folds_clustered: bool,
+    distinct_lineages: usize,
+) -> (&'static str, usize, bool) {
+    if !all_folds_clustered {
+        let n_clusters = if distinct_lineages <= 1 {
+            distinct_lineages
+        } else {
+            0
+        };
+        ("isolate_unclustered", n_clusters, false)
+    } else if distinct_lineages >= MIN_VALID_BOOTSTRAP_CLUSTERS {
+        ("lineage_cluster", distinct_lineages, true)
+    } else {
+        ("lineage_cluster_low_k", distinct_lineages, false)
+    }
+}
+
 /// Computes a deterministic paired stratified-by-fold bootstrap 95% CI for
 /// `ΔBA = BA(v16) - BA(rev14)` over all tested isolates scored by both arms,
 /// resampling by `lineage_id` cluster within each fold whenever >= 2 distinct
@@ -1028,7 +1135,8 @@ pub fn paired_binary_ba_bootstrap(
     let mut tot_v = ConfCounts::default();
     let mut tot_r = ConfCounts::default();
     let mut n_paired = 0usize;
-    let mut any_cluster = false;
+    let mut all_folds_clustered = true;
+    let mut distinct_lineages: BTreeSet<u32> = BTreeSet::new();
 
     for fold in &plan.binary_folds {
         let mut f_indices = Vec::new();
@@ -1053,9 +1161,12 @@ pub fn paired_binary_ba_bootstrap(
         }
         fold_deltas.push((!f_indices.is_empty()).then(|| fv.ba() - fr.ba()));
         if !f_indices.is_empty() {
+            for &i in &f_indices {
+                distinct_lineages.insert(bundle.lineage_ids[i]);
+            }
             let rplan = build_fold_resample_plan(&f_indices, &bundle.lineage_ids);
-            if rplan.is_cluster {
-                any_cluster = true;
+            if !rplan.is_cluster {
+                all_folds_clustered = false;
             }
             let units: Vec<(ConfCounts, ConfCounts)> = rplan
                 .units
@@ -1103,6 +1214,10 @@ pub fn paired_binary_ba_bootstrap(
     boot_deltas.sort_by(f64::total_cmp);
     let ci95_low = quantile_sorted(&boot_deltas, 0.025);
     let ci95_high = quantile_sorted(&boot_deltas, 0.975);
+    let (resampling_unit, n_clusters, cluster_inference_valid) =
+        classify_bootstrap_clustering(all_folds_clustered, distinct_lineages.len());
+    let ci_excludes_zero_raw = ci95_low > 0.0 || ci95_high < 0.0;
+    let excludes_zero = cluster_inference_valid && ci_excludes_zero_raw;
 
     Some(PairedDeltaReport {
         metric: "ba".to_string(),
@@ -1111,18 +1226,17 @@ pub fn paired_binary_ba_bootstrap(
         n_paired,
         n_folds: fold_units.len(),
         n_bootstrap: BOOTSTRAP_REPLICATES,
-        resampling_unit: if any_cluster {
-            "lineage_cluster".to_string()
-        } else {
-            "isolate".to_string()
-        },
+        n_clusters,
+        resampling_unit: resampling_unit.to_string(),
+        cluster_inference_valid,
         post_selection_adjusted: false,
         v16_value: v16_ba,
         rev14_value: rev14_ba,
         delta,
         ci95_low,
         ci95_high,
-        excludes_zero: ci95_low > 0.0 || ci95_high < 0.0,
+        ci_excludes_zero_raw,
+        excludes_zero,
         v16_all_folds_converged: None,
         fold_deltas,
     })
@@ -1153,7 +1267,8 @@ fn post_selection_binary_ba_bootstrap(
     let mut tot_v = ConfCounts::default();
     let mut tot_r = ConfCounts::default();
     let mut n_paired = 0usize;
-    let mut any_cluster = false;
+    let mut all_folds_clustered = true;
+    let mut distinct_lineages: BTreeSet<u32> = BTreeSet::new();
 
     for fold in &plan.binary_folds {
         let mut f_indices = Vec::new();
@@ -1178,9 +1293,12 @@ fn post_selection_binary_ba_bootstrap(
         }
         fold_deltas.push((!f_indices.is_empty()).then(|| fv.ba() - fr.ba()));
         if !f_indices.is_empty() {
+            for &i in &f_indices {
+                distinct_lineages.insert(bundle.lineage_ids[i]);
+            }
             let rplan = build_fold_resample_plan(&f_indices, &bundle.lineage_ids);
-            if rplan.is_cluster {
-                any_cluster = true;
+            if !rplan.is_cluster {
+                all_folds_clustered = false;
             }
             let units: Vec<MultiBinUnit> = rplan
                 .units
@@ -1252,6 +1370,10 @@ fn post_selection_binary_ba_bootstrap(
     boot_deltas.sort_by(f64::total_cmp);
     let ci95_low = quantile_sorted(&boot_deltas, 0.025);
     let ci95_high = quantile_sorted(&boot_deltas, 0.975);
+    let (resampling_unit, n_clusters, cluster_inference_valid) =
+        classify_bootstrap_clustering(all_folds_clustered, distinct_lineages.len());
+    let ci_excludes_zero_raw = ci95_low > 0.0 || ci95_high < 0.0;
+    let excludes_zero = cluster_inference_valid && ci_excludes_zero_raw;
 
     Some(PairedDeltaReport {
         metric: "ba".to_string(),
@@ -1260,18 +1382,17 @@ fn post_selection_binary_ba_bootstrap(
         n_paired,
         n_folds: fold_units.len(),
         n_bootstrap: BOOTSTRAP_REPLICATES,
-        resampling_unit: if any_cluster {
-            "lineage_cluster".to_string()
-        } else {
-            "isolate".to_string()
-        },
+        n_clusters,
+        resampling_unit: resampling_unit.to_string(),
+        cluster_inference_valid,
         post_selection_adjusted: true,
         v16_value: v16_ba,
         rev14_value: rev14_ba,
         delta,
         ci95_low,
         ci95_high,
-        excludes_zero: ci95_low > 0.0 || ci95_high < 0.0,
+        ci_excludes_zero_raw,
+        excludes_zero,
         v16_all_folds_converged: None,
         fold_deltas,
     })
@@ -1295,7 +1416,8 @@ pub fn paired_mic_rmse_bootstrap(
     let mut fold_deltas: Vec<Option<f64>> = Vec::with_capacity(plan.mic_folds.len());
     let mut tot_v = SqErrAccum::default();
     let mut tot_r = SqErrAccum::default();
-    let mut any_cluster = false;
+    let mut all_folds_clustered = true;
+    let mut distinct_lineages: BTreeSet<u32> = BTreeSet::new();
 
     for fold in &plan.mic_folds {
         let mut f_indices = Vec::new();
@@ -1319,9 +1441,12 @@ pub fn paired_mic_rmse_bootstrap(
         }
         fold_deltas.push((!f_indices.is_empty()).then(|| fv.rmse() - fr.rmse()));
         if !f_indices.is_empty() {
+            for &i in &f_indices {
+                distinct_lineages.insert(bundle.lineage_ids[i]);
+            }
             let rplan = build_fold_resample_plan(&f_indices, &bundle.lineage_ids);
-            if rplan.is_cluster {
-                any_cluster = true;
+            if !rplan.is_cluster {
+                all_folds_clustered = false;
             }
             let units: Vec<(SqErrAccum, SqErrAccum)> = rplan
                 .units
@@ -1371,6 +1496,10 @@ pub fn paired_mic_rmse_bootstrap(
     boot_deltas.sort_by(f64::total_cmp);
     let ci95_low = quantile_sorted(&boot_deltas, 0.025);
     let ci95_high = quantile_sorted(&boot_deltas, 0.975);
+    let (resampling_unit, n_clusters, cluster_inference_valid) =
+        classify_bootstrap_clustering(all_folds_clustered, distinct_lineages.len());
+    let ci_excludes_zero_raw = ci95_low > 0.0 || ci95_high < 0.0;
+    let excludes_zero = cluster_inference_valid && ci_excludes_zero_raw;
 
     Some(PairedDeltaReport {
         metric: "rmse_censored".to_string(),
@@ -1379,18 +1508,17 @@ pub fn paired_mic_rmse_bootstrap(
         n_paired: tot_v.n,
         n_folds: fold_units.len(),
         n_bootstrap: BOOTSTRAP_REPLICATES,
-        resampling_unit: if any_cluster {
-            "lineage_cluster".to_string()
-        } else {
-            "isolate".to_string()
-        },
+        n_clusters,
+        resampling_unit: resampling_unit.to_string(),
+        cluster_inference_valid,
         post_selection_adjusted: false,
         v16_value: v16_rmse,
         rev14_value: rev14_rmse,
         delta,
         ci95_low,
         ci95_high,
-        excludes_zero: ci95_low > 0.0 || ci95_high < 0.0,
+        ci_excludes_zero_raw,
+        excludes_zero,
         v16_all_folds_converged,
         fold_deltas,
     })
@@ -1420,7 +1548,8 @@ fn post_selection_mic_rmse_bootstrap(
     let mut fold_deltas: Vec<Option<f64>> = Vec::with_capacity(plan.mic_folds.len());
     let mut tot_v = SqErrAccum::default();
     let mut tot_r = SqErrAccum::default();
-    let mut any_cluster = false;
+    let mut all_folds_clustered = true;
+    let mut distinct_lineages: BTreeSet<u32> = BTreeSet::new();
 
     for fold in &plan.mic_folds {
         let mut f_indices = Vec::new();
@@ -1444,9 +1573,12 @@ fn post_selection_mic_rmse_bootstrap(
         }
         fold_deltas.push((!f_indices.is_empty()).then(|| fv.rmse() - fr.rmse()));
         if !f_indices.is_empty() {
+            for &i in &f_indices {
+                distinct_lineages.insert(bundle.lineage_ids[i]);
+            }
             let rplan = build_fold_resample_plan(&f_indices, &bundle.lineage_ids);
-            if rplan.is_cluster {
-                any_cluster = true;
+            if !rplan.is_cluster {
+                all_folds_clustered = false;
             }
             let units: Vec<MultiMicUnit> = rplan
                 .units
@@ -1522,6 +1654,10 @@ fn post_selection_mic_rmse_bootstrap(
     boot_deltas.sort_by(f64::total_cmp);
     let ci95_low = quantile_sorted(&boot_deltas, 0.025);
     let ci95_high = quantile_sorted(&boot_deltas, 0.975);
+    let (resampling_unit, n_clusters, cluster_inference_valid) =
+        classify_bootstrap_clustering(all_folds_clustered, distinct_lineages.len());
+    let ci_excludes_zero_raw = ci95_low > 0.0 || ci95_high < 0.0;
+    let excludes_zero = cluster_inference_valid && ci_excludes_zero_raw;
 
     Some(PairedDeltaReport {
         metric: "rmse_censored".to_string(),
@@ -1530,18 +1666,17 @@ fn post_selection_mic_rmse_bootstrap(
         n_paired: tot_v.n,
         n_folds: fold_units.len(),
         n_bootstrap: BOOTSTRAP_REPLICATES,
-        resampling_unit: if any_cluster {
-            "lineage_cluster".to_string()
-        } else {
-            "isolate".to_string()
-        },
+        n_clusters,
+        resampling_unit: resampling_unit.to_string(),
+        cluster_inference_valid,
         post_selection_adjusted: true,
         v16_value: v16_rmse,
         rev14_value: rev14_rmse,
         delta,
         ci95_low,
         ci95_high,
-        excludes_zero: ci95_low > 0.0 || ci95_high < 0.0,
+        ci_excludes_zero_raw,
+        excludes_zero,
         v16_all_folds_converged: None,
         fold_deltas,
     })
@@ -1579,10 +1714,59 @@ fn rev14_aft_breakpoint_binary_output(
         fold_null: vec![false; mic_arm.fold_fit_ms.len()],
         fold_complexity: mic_arm.fold_complexity.clone(),
         fold_fit_ms: mic_arm.fold_fit_ms.clone(),
-        failed_folds: 0,
+        failed_folds: mic_arm.failed_folds,
         fallback_folds: mic_arm.fallback_folds,
         fold_meta: Vec::new(),
         unavailable_reason: mic_arm.unavailable_reason.clone(),
+    }
+}
+
+/// Builds an apples-to-apples `rev14_mic_plus_binary` composite baseline blending
+/// a ranked `rev14` binary arm's OOF probabilities with a `rev14` AFT primary-breakpoint
+/// probability via the exact same `0.5 * p_bin + 0.5 * p_mic` blend as `v16_unified_binary`.
+fn rev14_mic_plus_binary_output(
+    bin_arm: &BinaryArmOutput,
+    aft_bin_arm: &BinaryArmOutput,
+) -> BinaryArmOutput {
+    let oof_scores: Vec<Option<f64>> = bin_arm
+        .oof_scores
+        .iter()
+        .zip(&aft_bin_arm.oof_scores)
+        .map(|(pb_opt, pm_opt)| {
+            let pb = (*pb_opt).filter(|p| p.is_finite());
+            let pm = (*pm_opt).filter(|p| p.is_finite());
+            match (pb, pm) {
+                (Some(a), Some(b)) => Some(0.5 * (a + b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+        })
+        .collect();
+    let fold_fit_ms: Vec<f64> = bin_arm
+        .fold_fit_ms
+        .iter()
+        .enumerate()
+        .map(|(k, &ms)| ms + aft_bin_arm.fold_fit_ms.get(k).copied().unwrap_or(0.0))
+        .collect();
+    BinaryArmOutput {
+        arm_name: format!(
+            "rev14_mic_plus_binary({}+{})",
+            bin_arm.arm_name, aft_bin_arm.arm_name
+        ),
+        family: "rev14".to_string(),
+        feature_block: format!("{}+{}", bin_arm.feature_block, aft_bin_arm.feature_block),
+        supervision: "mic_assisted".to_string(),
+        ranked: true,
+        eval_at_shift_breakpoints: false,
+        oof_scores,
+        fold_null: vec![false; bin_arm.fold_null.len()],
+        fold_complexity: bin_arm.fold_complexity.clone(),
+        fold_fit_ms,
+        failed_folds: bin_arm.failed_folds.max(aft_bin_arm.failed_folds),
+        fallback_folds: bin_arm.fallback_folds.max(aft_bin_arm.fallback_folds),
+        fold_meta: Vec::new(),
+        unavailable_reason: None,
     }
 }
 
@@ -1685,7 +1869,8 @@ pub fn evaluate_paired_comparisons(
         }
     }
 
-    // 2. MIC-assisted binary ΔBA comparison (`v16_unified_binary` vs `rev14_mic_aft` / `rev14_mic_linear_aft`).
+    // 2. MIC-assisted binary ΔBA comparison (`v16_unified_binary` vs apples-to-apples
+    // `rev14_mic_plus_binary` S/R+MIC blend AND MIC-only `rev14_mic_aft` / `rev14_mic_linear_aft`).
     let v16_ma_cands: Vec<(usize, f64)> = binary_reports
         .iter()
         .enumerate()
@@ -1720,12 +1905,12 @@ pub fn evaluate_paired_comparisons(
         }
         let best_v16_ma_pos = argmax_pos(v16_ma_cands.iter().map(|&(_, ba)| ba));
         let best_rev14_aft_pos = argmax_pos(rev14_aft_bas.iter().copied());
+        let v_refs: Vec<&BinaryArmOutput> = v16_ma_cands
+            .iter()
+            .map(|&(i, _)| &binary_outputs[i])
+            .collect();
 
         if let (Some(v_pos), Some(r_pos)) = (best_v16_ma_pos, best_rev14_aft_pos) {
-            let v_refs: Vec<&BinaryArmOutput> = v16_ma_cands
-                .iter()
-                .map(|&(i, _)| &binary_outputs[i])
-                .collect();
             let r_refs: Vec<&BinaryArmOutput> = rev14_aft_bin_outputs.iter().collect();
             out.best_mic_assisted_binary_vs_rev14_aft = post_selection_binary_ba_bootstrap(
                 &v_refs,
@@ -1737,11 +1922,57 @@ pub fn evaluate_paired_comparisons(
                 seed.wrapping_add(0xBA00_F002),
             );
         }
+
+        // Apples-to-apples S/R+MIC baseline: blend the best ranked `rev14` binary_only arm
+        // with each `rev14` AFT primary-breakpoint probability via `0.5 * p_bin + 0.5 * p_mic`.
+        let rev14_ranked_bin_cands: Vec<(usize, f64)> = binary_reports
+            .iter()
+            .enumerate()
+            .filter(|(i, r)| {
+                r.family == "rev14"
+                    && r.status == "ok"
+                    && r.supervision == "binary_only"
+                    && binary_outputs[*i].ranked
+            })
+            .filter_map(|(i, r)| r.metrics.as_ref().map(|m| (i, m.ba)))
+            .collect();
+        if let Some(rb_pos) = argmax_pos(rev14_ranked_bin_cands.iter().map(|&(_, ba)| ba)) {
+            let best_ranked_bin = &binary_outputs[rev14_ranked_bin_cands[rb_pos].0];
+            let mut rev14_mpb_outputs: Vec<BinaryArmOutput> = Vec::new();
+            let mut rev14_mpb_bas: Vec<f64> = Vec::new();
+            for aft_bin in &rev14_aft_bin_outputs {
+                let mpb_out = rev14_mic_plus_binary_output(best_ranked_bin, aft_bin);
+                let mpb_rep = evaluate_binary_arm(&mpb_out, bundle, plan);
+                if mpb_rep.status == "ok"
+                    && let Some(m) = mpb_rep.metrics
+                {
+                    rev14_mpb_outputs.push(mpb_out);
+                    rev14_mpb_bas.push(m.ba);
+                }
+            }
+            let best_mpb_pos = argmax_pos(rev14_mpb_bas.iter().copied());
+            if let (Some(v_pos), Some(mpb_pos)) = (best_v16_ma_pos, best_mpb_pos) {
+                let mpb_refs: Vec<&BinaryArmOutput> = rev14_mpb_outputs.iter().collect();
+                out.best_mic_assisted_binary_vs_rev14_mic_plus_binary =
+                    post_selection_binary_ba_bootstrap(
+                        &v_refs,
+                        v_pos,
+                        &mpb_refs,
+                        mpb_pos,
+                        bundle,
+                        plan,
+                        seed.wrapping_add(0xBA00_F003),
+                    );
+            }
+        }
     }
 
     // 3. Quantitative MIC ΔRMSE(c) comparisons (converged `status == "ok"` v16 vs best rev14).
     for rep in mic_reports {
-        if rep.family == "v16" && rep.status == "ok" && rep.all_folds_converged == Some(false) {
+        if rep.family == "v16"
+            && matches!(rep.status.as_str(), "ok" | "unconverged")
+            && rep.all_folds_converged == Some(false)
+        {
             out.disqualified_non_converged_mic_arms
                 .push(rep.arm.clone());
         }

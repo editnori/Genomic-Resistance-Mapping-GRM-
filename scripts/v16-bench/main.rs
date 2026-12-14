@@ -477,15 +477,23 @@ mod tests {
         FeatureBlock, breakpoint_threshold, mic_truth_at_breakpoint,
         mic_truth_at_breakpoint_with_rule,
     };
-    use crate::metrics::{BinaryArmOutput, MicArmOutput};
-    use crate::v16_arms::stratified_delta_mic_subset;
+    use crate::metrics::{
+        BinaryArmOutput, MicArmOutput, align_mic_pred_to_well, paired_binary_ba_bootstrap,
+        paired_mic_rmse_bootstrap,
+    };
+    use crate::rev14::select_and_refit_lasso_from_path;
+    use crate::v16_arms::{pick_finite_lambda, select_tobit_lambda, stratified_delta_mic_subset};
     use flate2::Compression;
     use flate2::write::GzEncoder;
-    use grm::bits::Bits;
+    use grm::bits::{BitMatrix, Bits};
     use grm::curate::Censor;
     use grm::dna::KmerSpace;
-    use grm::learn::gbt::GbtParams;
-    use grm::learn::tree::ForestParams;
+    use grm::learn::eval::{evaluate_assigned, supplied_support_floor};
+    use grm::learn::gbt::{self, GbtParams, Objective};
+    use grm::learn::lasso::{self, Convergence, LassoFit, LassoModel};
+    use grm::learn::scm;
+    use grm::learn::tree::{self, ForestParams, TreeParams};
+    use grm::learn::{screen, training_candidates, training_folds, tuning_holdout};
     use rand::Rng;
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
@@ -528,7 +536,7 @@ mod tests {
 
     /// Generates a synthetic quantitative cohort bundle on disk with strong
     /// additive concept markers (+2 and +3 log2 MIC), one residual marker (+1),
-    /// noise features, mixed censoring (exact / at_most / above), 6 lineages,
+    /// noise features, mixed censoring (exact / at_most / above), 12 lineages,
     /// both a 3-fold `fold` column and an extra `l4_holdout_fold` column,
     /// an extra unknown column `extra_note`, and an optional `tree.nwk`.
     fn write_synthetic_bundle(dir: &Path, n_samples: usize, gzip_coo: bool) {
@@ -563,7 +571,7 @@ mod tests {
             "sample_idx\tsample_id\ty_binary\tmic_lo\tmic_hi\tmic_val\tmic_censor\tlineage_id\tstudy_id\tsite_id\tquality_id\tfold\tl4_holdout_fold\textra_note\n",
         );
         for s in 0..n_samples {
-            let lin = (s % 6) as u32;
+            let lin = (s % 12) as u32;
             let study = (s % 3) as u32;
             let site = (s % 2) as u32;
             let qual = 1u32;
@@ -689,8 +697,8 @@ mod tests {
         let plan_l4 = b_l4.build_fold_plan(None, 42, None, None).unwrap();
         assert_eq!(plan_l4.fold_ids, vec![0]);
         assert_eq!(plan_l4.binary_folds.len(), 1);
-        assert_eq!(plan_l4.binary_folds[0].test.count(), 8);
-        assert_eq!(plan_l4.binary_folds[0].train.count(), 40);
+        assert_eq!(plan_l4.binary_folds[0].test.count(), 4);
+        assert_eq!(plan_l4.binary_folds[0].train.count(), 44);
         for i in plan_l4.binary_folds[0].test.iter_ones() {
             assert_eq!(b_l4.lineage_ids[i], 4);
         }
@@ -995,6 +1003,7 @@ mod tests {
         }
 
         // Verify live v16 MIC arms succeeded, recorded convergence/fallback metadata, and recovered MIC.
+        let bundle = CohortBundle::load(&bundle_dir, "fold").unwrap();
         for name in [
             "v16_delta_mic_tobit",
             "v16_tobit_concept",
@@ -1006,20 +1015,11 @@ mod tests {
                 .iter()
                 .find(|x| x.arm == name)
                 .unwrap_or_else(|| panic!("missing v16 mic arm {name}"));
-            if name == "v16_delta_mic_tobit" {
-                assert!(
-                    r.status == "ok" || r.status == "fallback",
-                    "{name}: unexpected status {} ({:?})",
-                    r.status,
-                    r.unavailable_reason
-                );
-            } else {
-                assert_eq!(r.status, "ok", "{name}: {:?}", r.unavailable_reason);
-            }
+            assert_eq!(r.status, "ok", "{name}: {:?}", r.unavailable_reason);
             let m = r.metrics.as_ref().unwrap();
             assert_eq!(m.n, 144);
             assert!(
-                m.rmse_censored.is_finite() && m.rmse_censored < 1.5,
+                m.rmse_censored.is_finite() && m.rmse_censored < 0.85,
                 "{name} rmse={}",
                 m.rmse_censored
             );
@@ -1029,23 +1029,55 @@ mod tests {
                 "{name}"
             );
             assert!(
-                m.ea_exact.unwrap() > 0.70,
+                m.ea_exact.unwrap() > 0.80,
                 "{name} ea_exact={:?}",
                 m.ea_exact
             );
-            assert!(m.ea_all > 0.70, "{name} ea_all={}", m.ea_all);
+            assert!(m.ea_all > 0.80, "{name} ea_all={}", m.ea_all);
+
+            let arm_out = out1
+                .mic
+                .iter()
+                .find(|o| o.arm_name == name)
+                .unwrap_or_else(|| panic!("missing v16 mic output {name}"));
+            let mut sum_bias = 0.0;
+            let mut n_exact_bias = 0usize;
+            for (i, s) in bundle.samples.iter().enumerate() {
+                if let Some(mic) = s.mic
+                    && mic.censor == Censor::Exact
+                    && let Some(pred) = arm_out.oof_pred_log2[i]
+                {
+                    let truth = s.mic_log2_cont.unwrap_or(f64::from(mic.log2));
+                    let pred_aligned = align_mic_pred_to_well(pred, arm_out.cutoff_offset);
+                    sum_bias += pred_aligned - truth;
+                    n_exact_bias += 1;
+                }
+            }
+            assert!(n_exact_bias > 0, "{name}: expected exact MIC samples");
+            let mean_bias = sum_bias / n_exact_bias as f64;
+            assert!(
+                mean_bias.abs() < 0.35,
+                "{name} mean signed bias {mean_bias:+.4} on exact MICs exceeds +-0.35"
+            );
+
             if name == "v16_tobit_re" {
                 assert_eq!(r.all_folds_converged, Some(true));
             } else {
                 assert_eq!(r.all_folds_converged, None);
             }
             if name == "v16_delta_mic_tobit" {
+                assert_eq!(
+                    r.fallback_folds, 0,
+                    "{name} must not fall back on planted cohort"
+                );
                 assert!(
+                    r.fold_meta.iter().all(|fm| {
+                        fm["tree_source"].as_str() == Some("upgma_neutral_bg")
+                            && fm["fell_back_to_concept_tobit"].as_bool() == Some(false)
+                            && fm["screen_mode"].as_str() == Some("unsupervised")
+                    }),
+                    "{name} unexpected fold_meta: {:?}",
                     r.fold_meta
-                        .iter()
-                        .all(|fm| fm.get("tree_source").and_then(|v| v.as_str())
-                            == Some("upgma_neutral_bg")
-                            && fm.get("fell_back_to_concept_tobit").is_some())
                 );
             }
         }
@@ -1063,11 +1095,36 @@ mod tests {
             .unwrap();
         assert_ne!(bin_cmp1.v16_arm, "v16_unified_binary");
         assert_eq!(bin_cmp1.resampling_unit, "lineage_cluster");
+        assert_eq!(bin_cmp1.n_clusters, 12);
+        assert!(bin_cmp1.cluster_inference_valid);
         assert!(bin_cmp1.post_selection_adjusted);
         assert_eq!(bin_cmp1.n_paired, 144);
         assert!(bin_cmp1.ci95_low <= bin_cmp1.ci95_high);
         assert_eq!(bin_cmp1.ci95_low.to_bits(), bin_cmp2.ci95_low.to_bits());
         assert_eq!(bin_cmp1.ci95_high.to_bits(), bin_cmp2.ci95_high.to_bits());
+
+        let mpb_cmp1 = rep1
+            .paired_comparisons
+            .best_mic_assisted_binary_vs_rev14_mic_plus_binary
+            .as_ref()
+            .expect("apples-to-apples mic_assisted paired comparison present");
+        let mpb_cmp2 = rep2
+            .paired_comparisons
+            .best_mic_assisted_binary_vs_rev14_mic_plus_binary
+            .as_ref()
+            .unwrap();
+        assert_eq!(mpb_cmp1.v16_arm, "v16_unified_binary");
+        assert!(
+            mpb_cmp1.rev14_arm.starts_with("rev14_mic_plus_binary("),
+            "unexpected rev14 composite arm: {}",
+            mpb_cmp1.rev14_arm
+        );
+        assert_eq!(mpb_cmp1.resampling_unit, "lineage_cluster");
+        assert_eq!(mpb_cmp1.n_clusters, 12);
+        assert!(mpb_cmp1.cluster_inference_valid);
+        assert!(mpb_cmp1.post_selection_adjusted);
+        assert_eq!(mpb_cmp1.ci95_low.to_bits(), mpb_cmp2.ci95_low.to_bits());
+        assert_eq!(mpb_cmp1.ci95_high.to_bits(), mpb_cmp2.ci95_high.to_bits());
 
         let ma_cmp1 = rep1
             .paired_comparisons
@@ -1089,6 +1146,8 @@ mod tests {
             ma_cmp1.rev14_arm
         );
         assert_eq!(ma_cmp1.resampling_unit, "lineage_cluster");
+        assert_eq!(ma_cmp1.n_clusters, 12);
+        assert!(ma_cmp1.cluster_inference_valid);
         assert!(ma_cmp1.post_selection_adjusted);
         assert_eq!(ma_cmp1.ci95_low.to_bits(), ma_cmp2.ci95_low.to_bits());
         assert_eq!(ma_cmp1.ci95_high.to_bits(), ma_cmp2.ci95_high.to_bits());
@@ -1104,6 +1163,8 @@ mod tests {
             .as_ref()
             .unwrap();
         assert_eq!(mic_cmp1.resampling_unit, "lineage_cluster");
+        assert_eq!(mic_cmp1.n_clusters, 12);
+        assert!(mic_cmp1.cluster_inference_valid);
         assert!(mic_cmp1.post_selection_adjusted);
         assert_eq!(mic_cmp1.n_paired, 144);
         assert!(mic_cmp1.ci95_low <= mic_cmp1.ci95_high);
@@ -1166,6 +1227,8 @@ mod tests {
         let md = std::fs::read_to_string(out_dir_1.join("benchmark_summary.md")).unwrap();
         assert!(md.contains("Retrospective Head-to-Head Benchmark"));
         assert!(md.contains("Zero-Retraining Breakpoint Portability"));
+        assert!(md.contains("Best MIC-Assisted v16 Binary vs rev14 S/R+MIC Blend"));
+        assert!(md.contains("n_clusters=12"));
         assert!(md.contains("rev14_mic_aft"));
         assert!(md.contains("rev14_gbt"));
 
@@ -1292,6 +1355,7 @@ mod tests {
             use_normal_cdf: false,
             fold_complexity: vec![1.0],
             fold_fit_ms: vec![1.0],
+            failed_folds: 0,
             fallback_folds: 0,
             fold_meta: vec![],
             unavailable_reason: None,
@@ -1323,7 +1387,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let bundle_dir = tmp.path().join("cohort_l4");
         let out_dir = tmp.path().join("out_l4");
-        write_synthetic_bundle(&bundle_dir, 144, true);
+        write_synthetic_bundle(&bundle_dir, 288, true);
 
         let opts = BenchmarkRunOpts {
             bundle_dir,
@@ -1409,6 +1473,7 @@ mod tests {
             use_normal_cdf: false,
             fold_complexity: vec![1.0],
             fold_fit_ms: vec![1.0],
+            failed_folds: 0,
             fallback_folds: 0,
             fold_meta: vec![],
             unavailable_reason: None,
@@ -1424,6 +1489,7 @@ mod tests {
             use_normal_cdf: true,
             fold_complexity: vec![1.0],
             fold_fit_ms: vec![1.0],
+            failed_folds: 0,
             fallback_folds: 0,
             fold_meta: vec![],
             unavailable_reason: None,
@@ -1549,6 +1615,7 @@ mod tests {
                 use_normal_cdf: family == "v16",
                 fold_complexity: vec![1.0; 3],
                 fold_fit_ms: vec![1.0; 3],
+                failed_folds: 0,
                 fallback_folds: fb,
                 fold_meta: meta,
                 unavailable_reason: None,
@@ -1569,8 +1636,9 @@ mod tests {
             ],
         );
         let delta_fallback = make_mic("v16_delta_mic_tobit", "v16", 0.0, 3, vec![]);
+        let delta_partial_fb = make_mic("v16_delta_mic_partial", "v16", 0.05, 1, vec![]);
 
-        let mic_outputs = vec![rev14, tobit_c, tobit_re, delta_fallback];
+        let mic_outputs = vec![rev14, tobit_c, tobit_re, delta_fallback, delta_partial_fb];
         let mic_reports: Vec<_> = mic_outputs
             .iter()
             .map(|o| evaluate_mic_arm(o, &bundle, &plan))
@@ -1578,8 +1646,11 @@ mod tests {
         assert_eq!(mic_reports[0].all_folds_converged, None);
         assert_eq!(mic_reports[1].all_folds_converged, None);
         assert_eq!(mic_reports[2].all_folds_converged, Some(false));
+        assert_eq!(mic_reports[2].status, "unconverged");
         assert_eq!(mic_reports[3].status, "fallback");
         assert_eq!(mic_reports[3].fallback_folds, 3);
+        assert_eq!(mic_reports[4].status, "partial_fallback");
+        assert_eq!(mic_reports[4].fallback_folds, 1);
 
         let cmp =
             evaluate_paired_comparisons(&bundle, &plan, &[], &[], &mic_outputs, &mic_reports, 42);
@@ -1590,8 +1661,10 @@ mod tests {
         let best = cmp.best_v16_mic_vs_best_rev14.expect("converged best");
         assert_eq!(best.v16_arm, "v16_tobit_concept");
         assert_eq!(best.resampling_unit, "lineage_cluster");
+        assert_eq!(best.n_clusters, 12);
+        assert!(best.cluster_inference_valid);
         assert!(best.post_selection_adjusted);
-        assert!(best.delta < 0.0 && best.excludes_zero);
+        assert!(best.delta < 0.0 && best.ci_excludes_zero_raw && best.excludes_zero);
     }
 
     #[test]
@@ -1983,6 +2056,7 @@ mod tests {
                 use_normal_cdf: false,
                 fold_complexity: vec![1.0; 3],
                 fold_fit_ms: vec![1.0; 3],
+                failed_folds: 0,
                 fallback_folds: 0,
                 fold_meta: Vec::new(),
                 unavailable_reason: None,
@@ -2028,12 +2102,28 @@ mod tests {
         assert_eq!(best_bin.v16_arm, "v16_staged_resid");
         assert_eq!(best_bin.rev14_arm, "rev14_gbt");
         assert_eq!(best_bin.resampling_unit, "lineage_cluster");
+        assert_eq!(best_bin.n_clusters, 12);
+        assert!(best_bin.cluster_inference_valid);
         assert!(best_bin.post_selection_adjusted);
         assert!(
             cmp.binary_vs_best_rev14
                 .iter()
                 .all(|r| r.v16_arm != "v16_unified_binary" && !r.post_selection_adjusted)
         );
+
+        let mpb_cmp = cmp
+            .best_mic_assisted_binary_vs_rev14_mic_plus_binary
+            .as_ref()
+            .expect("apples-to-apples MIC-assisted paired comparison present");
+        assert_eq!(mpb_cmp.v16_arm, "v16_unified_binary");
+        assert_eq!(
+            mpb_cmp.rev14_arm,
+            "rev14_mic_plus_binary(rev14_gbt+rev14_mic_aft)"
+        );
+        assert_eq!(mpb_cmp.resampling_unit, "lineage_cluster");
+        assert_eq!(mpb_cmp.n_clusters, 12);
+        assert!(mpb_cmp.cluster_inference_valid);
+        assert!(mpb_cmp.post_selection_adjusted);
 
         let ma_cmp = cmp
             .best_mic_assisted_binary_vs_rev14_aft
@@ -2042,6 +2132,8 @@ mod tests {
         assert_eq!(ma_cmp.v16_arm, "v16_unified_binary");
         assert_eq!(ma_cmp.rev14_arm, "rev14_mic_aft");
         assert_eq!(ma_cmp.resampling_unit, "lineage_cluster");
+        assert_eq!(ma_cmp.n_clusters, 12);
+        assert!(ma_cmp.cluster_inference_valid);
         assert!(ma_cmp.post_selection_adjusted);
         assert!(
             ma_cmp.delta > 0.0,
@@ -2072,6 +2164,788 @@ mod tests {
         assert!(md.contains("| Arm | Supervision | Block |"));
         assert!(md.contains("mic_assisted"));
         assert!(md.contains("binary_only"));
+        assert!(md.contains("Best MIC-Assisted v16 Binary vs rev14 S/R+MIC Blend"));
         assert!(md.contains("Best MIC-Assisted v16 Binary vs Best rev14 AFT"));
+        assert!(md.contains("n_clusters=12"));
+    }
+
+    #[test]
+    fn a4_truthful_arm_status_disqualifies_no_call_partial_fallback_and_unconverged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("status_test");
+        write_synthetic_bundle(&dir, 48, false);
+        let bundle = CohortBundle::load(&dir, "fold").unwrap();
+        let plan = bundle.build_fold_plan(None, 42, None, None).unwrap();
+
+        let perfect_scores: Vec<Option<f64>> = bundle
+            .samples
+            .iter()
+            .map(|s| s.y_binary.map(|y| if y { 0.95 } else { 0.05 }))
+            .collect();
+        let good_scores: Vec<Option<f64>> = bundle
+            .samples
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let y = s.y_binary?;
+                let pred_r = y ^ i.is_multiple_of(8);
+                Some(if pred_r { 0.90 } else { 0.10 })
+            })
+            .collect();
+        let rev14_scores: Vec<Option<f64>> = bundle
+            .samples
+            .iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let y = s.y_binary?;
+                let pred_r = y ^ i.is_multiple_of(5);
+                Some(if pred_r { 0.85 } else { 0.15 })
+            })
+            .collect();
+
+        let make_bin = |name: &str,
+                        family: &str,
+                        scores: Vec<Option<f64>>,
+                        fold_null: Vec<bool>,
+                        fallback_folds: usize,
+                        fold_meta: Vec<serde_json::Value>| {
+            BinaryArmOutput {
+                arm_name: name.to_string(),
+                family: family.to_string(),
+                feature_block: "full".to_string(),
+                supervision: "binary_only".to_string(),
+                ranked: true,
+                eval_at_shift_breakpoints: true,
+                oof_scores: scores,
+                fold_null,
+                fold_complexity: vec![1.0; 3],
+                fold_fit_ms: vec![1.0; 3],
+                failed_folds: 0,
+                fallback_folds,
+                fold_meta,
+                unavailable_reason: None,
+            }
+        };
+
+        let bin_outputs = vec![
+            make_bin(
+                "rev14_gbt",
+                "rev14",
+                rev14_scores,
+                vec![false; 3],
+                0,
+                vec![],
+            ),
+            make_bin(
+                "v16_no_call",
+                "v16",
+                perfect_scores.clone(),
+                vec![true; 3],
+                0,
+                vec![],
+            ),
+            make_bin(
+                "v16_partial_fb",
+                "v16",
+                perfect_scores.clone(),
+                vec![false; 3],
+                1,
+                vec![],
+            ),
+            make_bin(
+                "v16_silencing_unconv",
+                "v16",
+                perfect_scores,
+                vec![false; 3],
+                0,
+                vec![
+                    json!({"fold_id": 0, "silencing_converged": true}),
+                    json!({"fold_id": 1, "silencing_converged": false}),
+                    json!({"fold_id": 2, "silencing_converged": true}),
+                ],
+            ),
+            make_bin("v16_valid", "v16", good_scores, vec![false; 3], 0, vec![]),
+        ];
+        let bin_reports: Vec<_> = bin_outputs
+            .iter()
+            .map(|o| evaluate_binary_arm(o, &bundle, &plan))
+            .collect();
+
+        assert_eq!(bin_reports[0].status, "ok");
+        assert_eq!(bin_reports[1].status, "no_call");
+        assert_eq!(bin_reports[2].status, "partial_fallback");
+        assert_eq!(bin_reports[3].status, "unconverged");
+        assert_eq!(bin_reports[3].all_folds_converged, Some(false));
+        assert_eq!(bin_reports[4].status, "ok");
+
+        let cmp =
+            evaluate_paired_comparisons(&bundle, &plan, &bin_outputs, &bin_reports, &[], &[], 42);
+        let best = cmp
+            .best_v16_binary_vs_best_rev14
+            .expect("valid v16 binary arm selected");
+        assert_eq!(best.v16_arm, "v16_valid");
+        assert_eq!(cmp.binary_vs_best_rev14.len(), 1);
+        assert_eq!(cmp.binary_vs_best_rev14[0].v16_arm, "v16_valid");
+
+        // Verify MicArmOutput with failed_folds > 0 becomes status="error" with metrics=None.
+        let failed_mic = MicArmOutput {
+            arm_name: "v16_tobit_concept".to_string(),
+            family: "v16".to_string(),
+            feature_block: "concept".to_string(),
+            oof_pred_log2: vec![None; 48],
+            oof_sigma: vec![None; 48],
+            cutoff_offset: 0.5,
+            use_normal_cdf: true,
+            fold_complexity: vec![],
+            fold_fit_ms: vec![1.0; 3],
+            failed_folds: 1,
+            fallback_folds: 0,
+            fold_meta: vec![json!({"fold_id": 0, "status": "unavailable"})],
+            unavailable_reason: Some("fold 0: no lambda produced a finite validation NLL".into()),
+        };
+        let failed_mic_rep = evaluate_mic_arm(&failed_mic, &bundle, &plan);
+        assert_eq!(failed_mic_rep.status, "error");
+        assert_eq!(failed_mic_rep.failed_folds, 1);
+        assert!(failed_mic_rep.metrics.is_none());
+    }
+
+    #[test]
+    fn a5_cluster_bootstrap_gates_low_k_and_isolate_fallback_significance() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Helper writing a bundle with controlled number of distinct lineages (`n_lin`).
+        let write_lin_bundle = |dir: &Path, n_lin: usize| {
+            std::fs::create_dir_all(dir).unwrap();
+            let n = 60usize;
+            let mut samples = String::from(
+                "sample_idx\tsample_id\ty_binary\tmic_lo\tmic_hi\tmic_val\tmic_censor\tlineage_id\tstudy_id\tsite_id\tquality_id\tfold\n",
+            );
+            for i in 0..n {
+                let y = i32::from(i.is_multiple_of(2));
+                let (lo, hi, val) = if y == 1 {
+                    ("1.5", "2.5", 4.0)
+                } else {
+                    ("-1.5", "-0.5", 0.5)
+                };
+                let lin = i % n_lin;
+                let fold = if n_lin == 1 { 0 } else { i % 3 };
+                samples.push_str(&format!(
+                    "{i}\tS{i:03}\t{y}\t{lo}\t{hi}\t{val}\texact\t{lin}\t0\t0\t1\t{fold}\n"
+                ));
+            }
+            std::fs::write(dir.join("samples.tsv"), samples).unwrap();
+            std::fs::write(
+                dir.join("features.tsv"),
+                "feature_idx\tname\tblock\tunit_name\tvariant_class\taa_state\n0\tf0\tconcept\tg\tamr\tNA\n",
+            )
+            .unwrap();
+            std::fs::write(dir.join("matrix.coo"), "0\t0\n0\t2\n0\t4\n").unwrap();
+            std::fs::write(
+                dir.join("manifest.json"),
+                format!(
+                    r#"{{"species":"tb","drug":"inh","cohort_name":"lin_{n_lin}","breakpoint_log2":0.0,"shift_breakpoints_log2":[],"concept_rows":1,"n_samples":{n},"n_features":1}}"#
+                ),
+            )
+            .unwrap();
+        };
+
+        for (n_lin, expected_unit, expected_k) in [
+            (5usize, "lineage_cluster_low_k", 5usize),
+            (1usize, "isolate_unclustered", 1usize),
+        ] {
+            let dir = tmp.path().join(format!("lin_{n_lin}"));
+            write_lin_bundle(&dir, n_lin);
+            let bundle = CohortBundle::load(&dir, "fold").unwrap();
+            let plan = bundle.build_fold_plan(None, 42, None, None).unwrap();
+
+            // Construct a huge deterministic delta (v16 BA = 1.0 vs rev14 BA = 0.0,
+            // v16 RMSE = 0.1 vs rev14 RMSE = 1.5) so raw CI strictly excludes zero.
+            let v16_bin = BinaryArmOutput {
+                arm_name: "v16_staged_resid".into(),
+                family: "v16".into(),
+                feature_block: "full".into(),
+                supervision: "binary_only".into(),
+                ranked: true,
+                eval_at_shift_breakpoints: false,
+                oof_scores: bundle
+                    .samples
+                    .iter()
+                    .map(|s| s.y_binary.map(|y| if y { 0.95 } else { 0.05 }))
+                    .collect(),
+                fold_null: vec![false; plan.binary_folds.len()],
+                fold_complexity: vec![1.0; plan.binary_folds.len()],
+                fold_fit_ms: vec![1.0; plan.binary_folds.len()],
+                failed_folds: 0,
+                fallback_folds: 0,
+                fold_meta: vec![],
+                unavailable_reason: None,
+            };
+            let rev14_bin = BinaryArmOutput {
+                arm_name: "rev14_gbt".into(),
+                family: "rev14".into(),
+                feature_block: "full".into(),
+                supervision: "binary_only".into(),
+                ranked: true,
+                eval_at_shift_breakpoints: false,
+                oof_scores: bundle
+                    .samples
+                    .iter()
+                    .map(|s| s.y_binary.map(|y| if y { 0.05 } else { 0.95 }))
+                    .collect(),
+                fold_null: vec![false; plan.binary_folds.len()],
+                fold_complexity: vec![1.0; plan.binary_folds.len()],
+                fold_fit_ms: vec![1.0; plan.binary_folds.len()],
+                failed_folds: 0,
+                fallback_folds: 0,
+                fold_meta: vec![],
+                unavailable_reason: None,
+            };
+
+            let bin_delta = paired_binary_ba_bootstrap(&v16_bin, &rev14_bin, &bundle, &plan, 42)
+                .expect("binary paired delta");
+            assert_eq!(bin_delta.resampling_unit, expected_unit);
+            assert_eq!(bin_delta.n_clusters, expected_k);
+            assert!(!bin_delta.cluster_inference_valid);
+            assert!(bin_delta.ci_excludes_zero_raw);
+            assert!(
+                !bin_delta.excludes_zero,
+                "n_lin={n_lin} must NEVER mark low-k/unclustered CI significant"
+            );
+
+            let make_mic = |name: &str, family: &str, err: f64| MicArmOutput {
+                arm_name: name.into(),
+                family: family.into(),
+                feature_block: "concept".into(),
+                oof_pred_log2: bundle
+                    .samples
+                    .iter()
+                    .map(|s| s.mic_log2_cont.map(|v| v + err))
+                    .collect(),
+                oof_sigma: vec![Some(1.0); bundle.samples.len()],
+                cutoff_offset: 0.5,
+                use_normal_cdf: family == "v16",
+                fold_complexity: vec![1.0; plan.mic_folds.len()],
+                fold_fit_ms: vec![1.0; plan.mic_folds.len()],
+                failed_folds: 0,
+                fallback_folds: 0,
+                fold_meta: vec![],
+                unavailable_reason: None,
+            };
+            let v16_mic = make_mic("v16_tobit_concept", "v16", 0.1);
+            let rev14_mic = make_mic("rev14_mic_aft", "rev14", 1.5);
+            let mic_delta =
+                paired_mic_rmse_bootstrap(&v16_mic, &rev14_mic, None, &bundle, &plan, 42)
+                    .expect("mic paired delta");
+            assert_eq!(mic_delta.resampling_unit, expected_unit);
+            assert_eq!(mic_delta.n_clusters, expected_k);
+            assert!(!mic_delta.cluster_inference_valid);
+            assert!(mic_delta.ci_excludes_zero_raw);
+            assert!(!mic_delta.excludes_zero);
+
+            let bin_outputs = vec![rev14_bin, v16_bin];
+            let bin_reports: Vec<_> = bin_outputs
+                .iter()
+                .map(|o| evaluate_binary_arm(o, &bundle, &plan))
+                .collect();
+            let mic_outputs = vec![rev14_mic, v16_mic];
+            let mic_reports: Vec<_> = mic_outputs
+                .iter()
+                .map(|o| evaluate_mic_arm(o, &bundle, &plan))
+                .collect();
+            let cmp = evaluate_paired_comparisons(
+                &bundle,
+                &plan,
+                &bin_outputs,
+                &bin_reports,
+                &mic_outputs,
+                &mic_reports,
+                42,
+            );
+            let best_bin = cmp.best_v16_binary_vs_best_rev14.as_ref().unwrap();
+            assert_eq!(best_bin.resampling_unit, expected_unit);
+            assert_eq!(best_bin.n_clusters, expected_k);
+            assert!(!best_bin.cluster_inference_valid);
+            assert!(!best_bin.excludes_zero);
+
+            let report = BenchmarkReport {
+                schema: SCHEMA.to_string(),
+                evaluation_revision: grm::analysis::EVALUATION_REVISION,
+                cohort: build_cohort_stats(&bundle, &plan, &[]),
+                config: RunConfigSummary {
+                    arms_requested: vec!["rev14".into(), "staged_resid".into(), "tobit".into()],
+                    seed: 42,
+                    screened_features: 4000,
+                    min_support_override: None,
+                    tuning_groups: "auto".into(),
+                    concept_only_mode: "auto".into(),
+                    eval_config: fast_eval_cfg(42),
+                },
+                binary_results: bin_reports,
+                mic_results: mic_reports,
+                breakpoint_shift_results: Vec::new(),
+                paired_comparisons: cmp,
+                total_elapsed_ms: 1.0,
+            };
+            let md = report::render_summary_markdown(&report);
+            assert!(
+                md.contains(&format!("n_clusters={expected_k}")),
+                "summary must print n_clusters={expected_k}"
+            );
+            assert!(
+                md.contains("[unclustered / low-k: not significant]"),
+                "summary must flag low-k/unclustered intervals as not significant"
+            );
+        }
+    }
+
+    #[test]
+    fn b1_bench_delta_mic_high_dim_uses_disjoint_lineage_split_screen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("hd_delta_mic");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let n_samples = 144usize;
+        let concept_rows = 4usize;
+        let residual_rows = 180usize; // > 120 + 20 = 140 -> triggers lineage_split_screen
+        let n_features = concept_rows + residual_rows;
+
+        let mut rng = ChaCha8Rng::seed_from_u64(0xB1D3);
+        let mut mat: Vec<Vec<bool>> = vec![vec![false; n_samples]; n_features];
+        for s in 0..n_samples {
+            mat[0][s] = rng.random_bool(0.35);
+            mat[1][s] = rng.random_bool(0.30);
+            for f in 2..n_features {
+                mat[f][s] = rng.random_bool(0.28);
+            }
+        }
+
+        let mut samples = String::from(
+            "sample_idx\tsample_id\ty_binary\tmic_lo\tmic_hi\tmic_val\tmic_censor\tlineage_id\tstudy_id\tsite_id\tquality_id\tfold\n",
+        );
+        for s in 0..n_samples {
+            let lin = (s % 12) as u32;
+            let cv_fold = s % 3;
+            let step: i32 = -2 + if mat[0][s] { 3 } else { 0 } + if mat[1][s] { 2 } else { 0 };
+            let mg_l = 2.0_f64.powi(step);
+            let yb = i32::from(step > 0);
+            samples.push_str(&format!(
+                "{s}\tH{s:04}\t{yb}\t{:.1}\t{:.1}\t{mg_l}\texact\t{lin}\t0\t0\t1\t{cv_fold}\n",
+                step as f64 - 0.5,
+                step as f64 + 0.5
+            ));
+        }
+        std::fs::write(dir.join("samples.tsv"), samples).unwrap();
+
+        let mut feats =
+            String::from("feature_idx\tname\tblock\tunit_name\tvariant_class\taa_state\n");
+        for f in 0..n_features {
+            if f < concept_rows {
+                feats.push_str(&format!("{f}\tc_{f}\tconcept\tgC\tmissense\tM{f}V\n"));
+            } else {
+                feats.push_str(&format!("{f}\tr_{f}\tresidual\tk31\tkmer\tNA\n"));
+            }
+        }
+        std::fs::write(dir.join("features.tsv"), feats).unwrap();
+
+        let mut coo = String::new();
+        for (f, row) in mat.iter().enumerate() {
+            for (s, &present) in row.iter().enumerate() {
+                if present {
+                    coo.push_str(&format!("{f}\t{s}\n"));
+                }
+            }
+        }
+        std::fs::write(dir.join("matrix.coo"), coo).unwrap();
+        std::fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_string_pretty(&json!({
+                "species": "spn",
+                "drug": "tmp",
+                "cohort_name": "hd_delta_mic",
+                "breakpoint_log2": 0.0,
+                "shift_breakpoints_log2": [],
+                "concept_rows": concept_rows,
+                "n_samples": n_samples,
+                "n_features": n_features,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let bundle = CohortBundle::load(&dir, "fold").unwrap();
+        let plan = bundle.build_fold_plan(None, 42, None, None).unwrap();
+        let cfg = V16RunConfig {
+            eval: fast_eval_cfg(42),
+            tuning_groups: TuningGroupsMode::Lineage,
+            run_binary: false,
+            run_mic: true,
+        };
+        let outs = run_v16_arm(V16Arm::DeltaMic, &bundle, &plan, &cfg).unwrap();
+        assert_eq!(outs.mic.len(), 1);
+        let rep = evaluate_mic_arm(&outs.mic[0], &bundle, &plan);
+        assert_eq!(rep.fold_meta.len(), 3);
+        for (fm, fold) in rep.fold_meta.iter().zip(&plan.mic_folds) {
+            assert_eq!(
+                fm.get("screen_mode").and_then(|v| v.as_str()),
+                Some("lineage_split_screen"),
+                "high-dim cohort must use lineage_split_screen: {fm}"
+            );
+            let n_screen = fm["n_screen_samples"].as_u64().unwrap() as usize;
+            let n_infer = fm["n_infer_samples"].as_u64().unwrap() as usize;
+            assert!(n_screen > 0 && n_infer > 0);
+            assert_eq!(n_screen + n_infer, fold.train.count() as usize);
+        }
+    }
+
+    #[test]
+    fn b6_rev14_lasso_unconverged_and_tobit_nonfinite_val_nll_fail_closed() {
+        let mut x = BitMatrix::with_cols(8);
+        x.push_row(Bits::from_indices(8, [0, 1, 2, 3]).words());
+        let y = Bits::from_indices(8, [0, 1, 2, 3]);
+        let val = Bits::ones(8);
+
+        let dummy_model = LassoModel {
+            intercept: 0.0,
+            coef: vec![(0, 1.0)],
+            lambda: 0.1,
+        };
+        let unconverged = Convergence {
+            irls_steps: 100,
+            sweep_cap_hits: 5,
+            converged: false,
+        };
+        let converged = Convergence {
+            irls_steps: 3,
+            sweep_cap_hits: 0,
+            converged: true,
+        };
+
+        // 1. Non-empty tuning path with zero converged points MUST fail (not silently return null).
+        let err_path = select_and_refit_lasso_from_path(
+            &x,
+            &y,
+            &val,
+            vec![LassoFit {
+                model: dummy_model.clone(),
+                convergence: unconverged,
+            }],
+            |_| unreachable!("refit must not run when tuning path has no converged point"),
+        );
+        assert!(err_path.is_err());
+
+        // 2. Converged tuning path whose final refit point fails to converge MUST fail
+        //    (never silently falling back to an earlier refit or sub-fold model).
+        let err_refit = select_and_refit_lasso_from_path(
+            &x,
+            &y,
+            &val,
+            vec![
+                LassoFit {
+                    model: LassoModel {
+                        lambda: 0.2,
+                        ..dummy_model.clone()
+                    },
+                    convergence: converged,
+                },
+                LassoFit {
+                    model: dummy_model.clone(),
+                    convergence: converged,
+                },
+            ],
+            |_| {
+                vec![
+                    LassoFit {
+                        model: LassoModel {
+                            lambda: 0.2,
+                            ..dummy_model.clone()
+                        },
+                        convergence: converged,
+                    },
+                    LassoFit {
+                        model: dummy_model.clone(),
+                        convergence: unconverged,
+                    },
+                ]
+            },
+        );
+        assert!(err_refit.is_err());
+
+        // 3. Empty tuning path remains an intentional null fit (`Ok` with `scores: None`).
+        let (empty_out, empty_meta) =
+            select_and_refit_lasso_from_path(&x, &y, &val, vec![], |_| vec![]).unwrap();
+        assert!(empty_out.scores.is_none());
+        assert!(empty_meta.null_fit);
+
+        // 4. Tobit lambda tuning with no finite validation NLL or empty val mask returns None.
+        assert_eq!(
+            pick_finite_lambda(&[(1e-3, f64::NAN), (1e-2, f64::INFINITY)]),
+            None
+        );
+        assert_eq!(
+            pick_finite_lambda(&[(1e-3, f64::NAN), (1e-2, 1.25), (1e-1, 0.90)]),
+            Some((1e-1, 0.90))
+        );
+        let lo = vec![-1.5, -1.5, -1.5, -1.5, 0.5, 0.5, 0.5, 0.5];
+        let hi = vec![-0.5, -0.5, -0.5, -0.5, 1.5, 1.5, 1.5, 1.5];
+        assert_eq!(
+            select_tobit_lambda(&x, &lo, &hi, &Bits::ones(8), &Bits::zeros(8), &[0]),
+            None
+        );
+    }
+
+    #[test]
+    fn rev14_harness_matches_core_grm_learners_bit_for_bit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("rev14_parity");
+        write_synthetic_bundle(&dir, 144, false);
+        let bundle = CohortBundle::load(&dir, "fold").unwrap();
+        let eval_cfg = fast_eval_cfg(42);
+        let raw_plan = bundle
+            .build_fold_plan(None, eval_cfg.seed, eval_cfg.learner_seed, None)
+            .unwrap();
+        let min_sup = supplied_support_floor(&raw_plan.roles);
+        let plan = bundle
+            .build_fold_plan(None, eval_cfg.seed, eval_cfg.learner_seed, Some(min_sup))
+            .unwrap();
+
+        // 1. End-to-end 3-fold parity against `grm::learn::eval::evaluate_assigned`
+        //    (ungrouped inner tuning matching `duplicates = &[]`).
+        let harness_ungrouped = run_rev14_baselines(
+            &bundle,
+            &plan,
+            &Rev14RunConfig {
+                eval: eval_cfg.clone(),
+                tuning_groups: TuningGroupsMode::None,
+                concept_only: ConceptOnlyMode::Never,
+                run_binary: true,
+                run_mic: false,
+            },
+        )
+        .unwrap();
+        let core_assigned = evaluate_assigned(
+            "rev14_parity",
+            "assigned_3fold",
+            &bundle.x,
+            &plan.y_binary,
+            &bundle.lineage_ids,
+            &[],
+            &plan.roles,
+            plan.fold_ids.len(),
+            &eval_cfg,
+        )
+        .unwrap();
+
+        for (arm_name, core_name) in [
+            ("rev14_scm", "scm"),
+            ("rev14_cart", "cart"),
+            ("rev14_rf", "rf"),
+            ("rev14_gbt", "gbt"),
+            ("rev14_lasso", "lasso"),
+        ] {
+            let h_arm = harness_ungrouped
+                .binary
+                .iter()
+                .find(|a| a.arm_name == arm_name)
+                .unwrap_or_else(|| panic!("missing harness arm {arm_name}"));
+            let c_row = core_assigned
+                .result
+                .learners
+                .iter()
+                .find(|l| l.learner == core_name)
+                .unwrap_or_else(|| panic!("missing core learner {core_name}"));
+            assert_eq!(h_arm.failed_folds, 0, "{arm_name} failed_folds");
+            assert_eq!(
+                h_arm.fold_complexity, c_row.fold_complexity,
+                "{arm_name} fold_complexity mismatch vs core {core_name}"
+            );
+            for (pos, &sample_idx) in core_assigned.tested.iter().enumerate() {
+                let h_score = h_arm.oof_scores[sample_idx]
+                    .unwrap_or_else(|| panic!("{arm_name} missing OOF score at {sample_idx}"));
+                let c_score = c_row.scores[pos];
+                assert_eq!(
+                    h_score.to_bits(),
+                    c_score.to_bits(),
+                    "{arm_name} vs core {core_name} diverged at sample {sample_idx}: {h_score} != {c_score}"
+                );
+            }
+        }
+
+        // 2. Direct per-learner parity against `grm::learn::{scm, tree, gbt, lasso}` on
+        //    fold 0 with lineage-grouped inner tuning (`TuningGroupsMode::Lineage`).
+        let harness_grouped = run_rev14_baselines(
+            &bundle,
+            &plan,
+            &Rev14RunConfig {
+                eval: eval_cfg.clone(),
+                tuning_groups: TuningGroupsMode::Lineage,
+                concept_only: ConceptOnlyMode::Never,
+                run_binary: true,
+                run_mic: false,
+            },
+        )
+        .unwrap();
+        let f0 = &plan.binary_folds[0];
+        let (cx, _) = training_candidates(&bundle.x, &f0.train, f0.min_support);
+        let groups = Some(bundle.lineage_ids.as_slice());
+        let inner = training_folds(
+            &plan.y_binary,
+            &f0.train,
+            groups,
+            eval_cfg.inner_folds,
+            f0.fold_seed,
+        );
+
+        let scm_c = scm::select(
+            &cx,
+            &plan.y_binary,
+            &f0.train,
+            eval_cfg.scm_max_rules,
+            &inner,
+            eval_cfg.inner_folds,
+        );
+        let scm_model = scm::fit(
+            &cx,
+            &plan.y_binary,
+            &f0.train,
+            scm_c.kind,
+            scm_c.p,
+            scm_c.n_rules,
+            false,
+        );
+        let scm_pred = scm_model.predict(&cx);
+        let scm_scores: Vec<f64> = (0..cx.cols)
+            .map(|i| scm_pred.contains(i) as u8 as f64)
+            .collect();
+
+        let (cart_depth, _) = tree::select_depth(
+            &cx,
+            &plan.y_binary,
+            &f0.train,
+            &inner,
+            eval_cfg.inner_folds,
+            eval_cfg.cart_max_depth,
+            eval_cfg.tie_rule,
+        );
+        let cart_scores = tree::fit_tree(
+            &cx,
+            &plan.y_binary,
+            &f0.train,
+            &TreeParams {
+                max_depth: cart_depth,
+                min_leaf: 1,
+                max_features: None,
+                seed: 0,
+                tie: eval_cfg.tie_rule,
+            },
+        )
+        .predict(&cx, cart_depth);
+
+        let rf_feats = screen(&cx, &plan.y_binary, &f0.train, eval_cfg.screened_features);
+        let mut rf_screened = BitMatrix::with_cols(cx.cols);
+        for &feat in &rf_feats {
+            rf_screened.push_row(cx.row(feat as usize));
+        }
+        let rf_scores = tree::fit_forest(
+            &rf_screened,
+            &plan.y_binary,
+            &f0.train,
+            &ForestParams {
+                seed: f0.draw_seed,
+                tie: eval_cfg.tie_rule,
+                ..eval_cfg.forest
+            },
+        )
+        .predict(&rf_screened);
+
+        let (gbt_fit, gbt_val) = tuning_holdout(
+            &f0.train,
+            &plan.y_binary,
+            groups,
+            "lineage",
+            0.15,
+            f0.fold_seed,
+        )
+        .unwrap();
+        let gbt_feats = screen(&cx, &plan.y_binary, &gbt_fit, eval_cfg.screened_features);
+        let gbt_scores = gbt::fit(
+            &cx,
+            &Objective::Logistic { y: &plan.y_binary },
+            &gbt_fit,
+            &gbt_val,
+            &gbt_feats,
+            &GbtParams {
+                seed: f0.draw_seed,
+                tie: eval_cfg.tie_rule,
+                ..eval_cfg.gbt
+            },
+        )
+        .predict_proba(&cx);
+
+        let (las_fit, las_val) = tuning_holdout(
+            &f0.train,
+            &plan.y_binary,
+            groups,
+            "lineage",
+            0.20,
+            f0.fold_seed,
+        )
+        .unwrap();
+        let las_feats = screen(&cx, &plan.y_binary, &las_fit, eval_cfg.screened_features);
+        let las_path = lasso::fit_path_with_status(
+            &cx,
+            &plan.y_binary,
+            &las_fit,
+            &las_feats,
+            eval_cfg.lasso_lambdas,
+            400,
+            &mut |_| {},
+        );
+        let (best_idx, _) = las_path
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.convergence.converged)
+            .map(|(i, f)| {
+                let probs = f.model.predict_proba(&cx);
+                (i, lasso::log_loss(&probs, &plan.y_binary, &las_val))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        let lambdas: Vec<f64> = las_path[..=best_idx]
+            .iter()
+            .map(|f| f.model.lambda)
+            .collect();
+        let refit = lasso::refit_path_with_status(
+            &cx,
+            &plan.y_binary,
+            &f0.train,
+            &las_feats,
+            &lambdas,
+            &mut |_| {},
+        );
+        let lasso_scores = refit.last().unwrap().model.predict_proba(&cx);
+
+        for (arm_name, expected) in [
+            ("rev14_scm", &scm_scores),
+            ("rev14_cart", &cart_scores),
+            ("rev14_rf", &rf_scores),
+            ("rev14_gbt", &gbt_scores),
+            ("rev14_lasso", &lasso_scores),
+        ] {
+            let h_arm = harness_grouped
+                .binary
+                .iter()
+                .find(|a| a.arm_name == arm_name)
+                .unwrap();
+            assert_eq!(h_arm.failed_folds, 0, "{arm_name} grouped failed_folds");
+            for i in f0.test.iter_ones() {
+                let h_score = h_arm.oof_scores[i].unwrap();
+                assert_eq!(
+                    h_score.to_bits(),
+                    expected[i].to_bits(),
+                    "grouped {arm_name} fold 0 diverged at sample {i}: {h_score} != {}",
+                    expected[i]
+                );
+            }
+        }
     }
 }

@@ -11,7 +11,7 @@
 
 use crate::bundle::{CohortBundle, FoldPlan};
 use crate::metrics::{ArmOutputs, BinaryArmOutput, MicArmOutput};
-use anyhow::{Context, Result};
+use anyhow::{Result, bail};
 use grm::bits::{BitMatrix, Bits};
 use grm::curate::Mic;
 use grm::learn::eval::{EvalConfig, Role};
@@ -215,9 +215,18 @@ fn resolve_tuning_holdout(
     }
 }
 
-struct FoldFitOut {
-    scores: Option<Vec<f64>>,
-    complexity: f64,
+pub(crate) struct FoldFitOut {
+    pub(crate) scores: Option<Vec<f64>>,
+    pub(crate) complexity: f64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LassoFoldMeta {
+    pub(crate) path_points: usize,
+    pub(crate) path_unconverged: usize,
+    pub(crate) selected_point: Option<usize>,
+    pub(crate) refit_converged: Option<bool>,
+    pub(crate) null_fit: bool,
 }
 
 fn fit_rev14_scm(
@@ -353,6 +362,82 @@ fn fit_rev14_gbt(
     }
 }
 
+/// Selects the minimum validation log-loss converged point on a solved lasso path
+/// and refits on the full outer training fold, matching `grm::learn::eval::fit_lasso_from_path`:
+/// - An empty path is an intentional null fit (not a solver error).
+/// - A non-empty path with no converged candidate is a solver error.
+/// - An empty or unconverged final refit point is a solver error (never silently
+///   substituted with an earlier point or sub-fold fit).
+pub(crate) fn select_and_refit_lasso_from_path(
+    cx: &BitMatrix,
+    y: &Bits,
+    val: &Bits,
+    path: Vec<lasso::LassoFit>,
+    refit: impl FnOnce(&[f64]) -> Vec<lasso::LassoFit>,
+) -> Result<(FoldFitOut, LassoFoldMeta)> {
+    let path_points = path.len();
+    let path_unconverged = path.iter().filter(|f| !f.convergence.converged).count();
+    if path.is_empty() {
+        return Ok((
+            FoldFitOut {
+                scores: None,
+                complexity: 0.0,
+            },
+            LassoFoldMeta {
+                path_points: 0,
+                path_unconverged: 0,
+                selected_point: None,
+                refit_converged: None,
+                null_fit: true,
+            },
+        ));
+    }
+    let Some((best_idx, _)) = path
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.convergence.converged)
+        .map(|(i, f)| (i, lasso::log_loss(&f.model.predict_proba(cx), y, val)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+    else {
+        bail!("lasso path failure: no converged candidate among {path_points} points");
+    };
+
+    let lambdas: Vec<f64> = path[..=best_idx].iter().map(|f| f.model.lambda).collect();
+    let refit_path = refit(&lambdas);
+    let Some(final_fit) = refit_path.last() else {
+        bail!("lasso refit failure: selected point {best_idx} returned an empty refit path");
+    };
+    if !final_fit.convergence.converged {
+        bail!(
+            "lasso refit failure: selected point {best_idx} is unconverged ({:?})",
+            final_fit.convergence
+        );
+    }
+    let model = &final_fit.model;
+    let null_fit = model.coef.is_empty();
+    let out = if null_fit {
+        FoldFitOut {
+            scores: None,
+            complexity: 0.0,
+        }
+    } else {
+        FoldFitOut {
+            scores: Some(model.predict_proba(cx)),
+            complexity: model.coef.len() as f64,
+        }
+    };
+    Ok((
+        out,
+        LassoFoldMeta {
+            path_points,
+            path_unconverged,
+            selected_point: Some(best_idx),
+            refit_converged: Some(true),
+            null_fit,
+        },
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fit_rev14_lasso(
     cx: &BitMatrix,
@@ -362,14 +447,11 @@ fn fit_rev14_lasso(
     unit: &str,
     cfg: &EvalConfig,
     fold_seed: u64,
-) -> Result<FoldFitOut> {
+) -> Result<(FoldFitOut, LassoFoldMeta)> {
     let Some((fit_m, val)) =
         resolve_tuning_holdout(train, y, groups, unit, LASSO_HOLDOUT, fold_seed)
     else {
-        return Ok(FoldFitOut {
-            scores: None,
-            complexity: 0.0,
-        });
+        bail!("no two-class tuning holdout available");
     };
     let feats = screen(cx, y, &fit_m, cfg.screened_features);
     let path = lasso::fit_path_with_status(
@@ -381,50 +463,9 @@ fn fit_rev14_lasso(
         LASSO_MAX_NONZERO,
         &mut |_| {},
     );
-    if path.is_empty() {
-        return Ok(FoldFitOut {
-            scores: None,
-            complexity: 0.0,
-        });
-    }
-    let Some((best_idx, _)) = path
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| f.convergence.converged)
-        .map(|(i, f)| (i, lasso::log_loss(&f.model.predict_proba(cx), y, &val)))
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-    else {
-        return Ok(FoldFitOut {
-            scores: None,
-            complexity: 0.0,
-        });
-    };
-
-    let lambdas: Vec<f64> = path[..=best_idx].iter().map(|f| f.model.lambda).collect();
-    let refit_path = lasso::refit_path_with_status(cx, y, train, &feats, &lambdas, &mut |_| {});
-    let chosen = refit_path
-        .iter()
-        .rev()
-        .find(|f| f.convergence.converged)
-        .or_else(|| Some(&path[best_idx]));
-    let Some(final_fit) = chosen else {
-        return Ok(FoldFitOut {
-            scores: None,
-            complexity: 0.0,
-        });
-    };
-    let model = &final_fit.model;
-    if model.coef.is_empty() {
-        Ok(FoldFitOut {
-            scores: None,
-            complexity: 0.0,
-        })
-    } else {
-        Ok(FoldFitOut {
-            scores: Some(model.predict_proba(cx)),
-            complexity: model.coef.len() as f64,
-        })
-    }
+    select_and_refit_lasso_from_path(cx, y, &val, path, |lambdas| {
+        lasso::refit_path_with_status(cx, y, train, &feats, lambdas, &mut |_| {})
+    })
 }
 
 fn run_rev14_binary_block(
@@ -486,6 +527,8 @@ fn run_rev14_binary_block(
         })
         .collect();
 
+    let mut fold_errors: Vec<Vec<String>> = vec![Vec::new(); learner_specs.len()];
+
     for fold in &plan.binary_folds {
         if fold.test.count() == 0 {
             continue;
@@ -519,6 +562,64 @@ fn run_rev14_binary_block(
 
         for (li, (base, _, _)) in learner_specs.iter().enumerate() {
             let t0 = Instant::now();
+            let dst = &mut outputs[li];
+            if *base == "rev14_lasso" && valid_two_class && cx.rows > 0 {
+                let res = fit_rev14_lasso(
+                    &cx,
+                    &plan.y_binary,
+                    &fold.train,
+                    groups,
+                    unit,
+                    cfg,
+                    fold.fold_seed,
+                );
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                dst.fold_fit_ms[fold.fold_idx] = elapsed_ms;
+                match res {
+                    Ok((fit_out, meta)) => {
+                        dst.fold_complexity[fold.fold_idx] = fit_out.complexity;
+                        dst.fold_meta.push(json!({
+                            "fold_id": fold.fold_id,
+                            "status": "ok",
+                            "converged": true,
+                            "path_points": meta.path_points,
+                            "path_unconverged": meta.path_unconverged,
+                            "selected_point": meta.selected_point,
+                            "refit_converged": meta.refit_converged,
+                            "null_fit": meta.null_fit,
+                        }));
+                        match fit_out.scores {
+                            Some(scores) => {
+                                for i in fold.test.iter_ones() {
+                                    dst.oof_scores[i] = Some(scores[i]);
+                                }
+                            }
+                            None => {
+                                dst.fold_null[fold.fold_idx] = true;
+                                for i in fold.test.iter_ones() {
+                                    dst.oof_scores[i] = Some(prevalence);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        dst.failed_folds += 1;
+                        let err_str = format!("{e:#}");
+                        fold_errors[li].push(format!(
+                            "rev14_lasso ({block_label}) outer fold {}: {err_str}",
+                            fold.fold_id
+                        ));
+                        dst.fold_meta.push(json!({
+                            "fold_id": fold.fold_id,
+                            "status": "error",
+                            "converged": false,
+                            "error": err_str,
+                        }));
+                    }
+                }
+                continue;
+            }
+
             let fit_out = if !valid_two_class || cx.rows == 0 {
                 FoldFitOut {
                     scores: None,
@@ -553,24 +654,11 @@ fn run_rev14_binary_block(
                         fold.fold_seed,
                         fold.draw_seed,
                     ),
-                    "rev14_lasso" => fit_rev14_lasso(
-                        &cx,
-                        &plan.y_binary,
-                        &fold.train,
-                        groups,
-                        unit,
-                        cfg,
-                        fold.fold_seed,
-                    )
-                    .with_context(|| {
-                        format!("rev14_lasso ({block_label}) outer fold {}", fold.fold_id)
-                    })?,
                     _ => unreachable!(),
                 }
             };
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-            let dst = &mut outputs[li];
             dst.fold_fit_ms[fold.fold_idx] = elapsed_ms;
             dst.fold_complexity[fold.fold_idx] = fit_out.complexity;
             match fit_out.scores {
@@ -586,6 +674,12 @@ fn run_rev14_binary_block(
                     }
                 }
             }
+        }
+    }
+
+    for (dst, errs) in outputs.iter_mut().zip(fold_errors) {
+        if !errs.is_empty() {
+            dst.unavailable_reason = Some(errs.join("; "));
         }
     }
 
@@ -831,6 +925,7 @@ fn run_rev14_mic_arms(
                 use_normal_cdf: false,
                 fold_complexity,
                 fold_fit_ms,
+                failed_folds: 0,
                 fallback_folds: 0,
                 fold_meta,
                 unavailable_reason: None,

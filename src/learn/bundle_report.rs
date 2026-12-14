@@ -35,7 +35,8 @@ use super::tie::{self, TieBasis, TieRule, TraceSplits};
 use crate::bits::{self, BitMatrix, Bits};
 use anyhow::{Context, Result, ensure};
 use rustc_hash::FxHashMap;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Inclusive thresholds, from strictest to most permissive.
@@ -82,6 +83,30 @@ impl Partition {
             jaccard,
         })
     }
+
+    /// Canonical minority-side bit words over `fit`, invariant to feature
+    /// names, row order, column complementation, and the choice of
+    /// `off_sample`. Pairwise distinct across distinct exact partitions.
+    fn canonical_minority_words(&self, fit: &Bits, fit_samples: u32) -> Vec<u64> {
+        let comp_count = fit_samples - self.count;
+        match self.count.cmp(&comp_count) {
+            Ordering::Less => self.active.words().to_vec(),
+            Ordering::Greater => fit.and_not(&self.active).words().to_vec(),
+            Ordering::Equal => {
+                let comp = fit.and_not(&self.active);
+                if self.active.words() <= comp.words() {
+                    self.active.words().to_vec()
+                } else {
+                    comp.words().to_vec()
+                }
+            }
+        }
+    }
+}
+
+struct NearGroupMeta {
+    classes: Vec<usize>,
+    min_pairwise_similarity: f64,
 }
 
 /// Fixed mappings for a single comparison. Matrix indices are local to
@@ -95,6 +120,7 @@ pub struct BundleDictionary<'a> {
     class: Vec<usize>,
     tied: BTreeSet<u32>,
     near: [BTreeMap<usize, usize>; 4],
+    near_groups: [Vec<NearGroupMeta>; 4],
 }
 
 impl<'a> BundleDictionary<'a> {
@@ -172,7 +198,11 @@ impl<'a> BundleDictionary<'a> {
             .filter(|&c| seen.insert(c))
             .collect();
         let fit_samples = fit.count();
-        let near = BANDS.map(|cut| near_groups(&partitions, &tied_classes, cut, fit_samples));
+        let adj = build_similarity_graph(&partitions, &tied_classes, fit_samples);
+        let f = |cut| near_groups(&partitions, &tied_classes, &adj, cut, fit, fit_samples);
+        let [(n0, g0), (n1, g1), (n2, g2), (n3, g3)] = BANDS.map(f);
+        let near = [n0, n1, n2, n3];
+        let near_groups = [g0, g1, g2, g3];
         Ok(Self {
             names,
             fit_samples,
@@ -182,6 +212,7 @@ impl<'a> BundleDictionary<'a> {
             class,
             tied,
             near,
+            near_groups,
         })
     }
 
@@ -243,6 +274,34 @@ impl<'a> BundleDictionary<'a> {
         Ok(ids.into_iter().map(|id| self.describe(id)).collect())
     }
 
+    fn near_bundle_from_meta(&self, meta: &NearGroupMeta) -> NearBundle {
+        let mut members = Vec::new();
+        for &c in &meta.classes {
+            members.extend(self.names_of(&self.partitions[c].rows));
+        }
+        members.sort();
+        NearBundle {
+            members,
+            exact_classes: meta.classes.len(),
+            min_pairwise_similarity: meta.min_pairwise_similarity,
+        }
+    }
+
+    /// All complete-linkage near-tie groups formed over the prespecified tied
+    /// universe at `band`, sorted lexically by member names.
+    pub fn near_bundles(&self, band: f64) -> Result<Vec<NearBundle>> {
+        let idx = BANDS
+            .iter()
+            .position(|&b| b == band)
+            .context("unknown near-tie band")?;
+        let mut out: Vec<NearBundle> = self.near_groups[idx]
+            .iter()
+            .map(|meta| self.near_bundle_from_meta(meta))
+            .collect();
+        out.sort_by(|a, b| a.members.cmp(&b.members));
+        Ok(out)
+    }
+
     /// Compare complete fold displays under this one, frozen dictionary.
     /// Repeated uses of a feature count once per display. Empty displays
     /// remain in the roster, including those empty only after restriction.
@@ -270,6 +329,20 @@ impl<'a> BundleDictionary<'a> {
                 }
             })
             .collect();
+        let band_idx = BANDS
+            .iter()
+            .position(|&b| b == self.band)
+            .expect("validated identifiability band");
+        let touched_near: BTreeSet<usize> = tied_exact
+            .iter()
+            .flatten()
+            .map(|c| self.near[band_idx][c])
+            .collect();
+        let mut near_bundles: Vec<NearBundle> = touched_near
+            .into_iter()
+            .map(|gid| self.near_bundle_from_meta(&self.near_groups[band_idx][gid]))
+            .collect();
+        near_bundles.sort_by(|a, b| a.members.cmp(&b.members));
         Ok(BundleReport {
             fit_samples: self.fit_samples,
             off_sample: self.off_sample,
@@ -285,53 +358,193 @@ impl<'a> BundleDictionary<'a> {
             near_bundle_jaccard: std::array::from_fn(|i| BandOverlap {
                 band: BANDS[i],
                 overlap: overlap(&map_sets(&tied_exact, |c| self.near[i][c])),
+                min_pairwise_similarity: self.near_groups[i]
+                    .iter()
+                    .map(|g| g.min_pairwise_similarity)
+                    .reduce(f64::min),
             }),
+            near_bundles,
         })
     }
 }
 
-/// Connected components at `band` via deterministic union-find.
-/// Membership depends only on pairwise partition similarities, so near-bundle
-/// grouping is invariant to feature names, row order, and column order.
-/// Only the prespecified tied classes incur this pairwise cost.
-fn near_groups(
+/// Sparse undirected similarity graph over `classes` at the most permissive
+/// band (`BANDS[3] = 0.85`). Computed once and reused across all four bands.
+fn build_similarity_graph(
     partitions: &[Partition],
     classes: &[usize],
-    band: f64,
     fit_samples: u32,
-) -> BTreeMap<usize, usize> {
-    fn find(parent: &mut [usize], mut x: usize) -> usize {
-        while parent[x] != x {
-            parent[x] = parent[parent[x]];
-            x = parent[x];
-        }
-        x
-    }
-
+) -> Vec<Vec<(usize, f64)>> {
     let n = classes.len();
-    let mut parent: Vec<usize> = (0..n).collect();
+    let mut adj = vec![Vec::new(); n];
     for i in 0..n {
+        let pi = &partitions[classes[i]];
         for j in (i + 1)..n {
-            let ri = find(&mut parent, i);
-            let rj = find(&mut parent, j);
-            if ri != rj
-                && partitions[classes[i]]
-                    .similarity(&partitions[classes[j]], fit_samples)
-                    .is_some_and(|s| s.jaccard >= band)
-            {
-                if ri < rj {
-                    parent[rj] = ri;
-                } else {
-                    parent[ri] = rj;
-                }
+            if let Some(sim) = pi.similarity(&partitions[classes[j]], fit_samples) {
+                adj[i].push((j, sim.jaccard));
+                adj[j].push((i, sim.jaccard));
             }
         }
     }
-    let mut assignment = BTreeMap::new();
-    for (i, &c) in classes.iter().enumerate() {
-        assignment.insert(c, find(&mut parent, i));
+    adj
+}
+
+/// Diameter-bounded, complete-linkage near-tie groups at `band`.
+///
+/// Every pair of exact classes assigned to the same group satisfies
+/// `similarity(u, v) >= band`, preventing single-linkage chaining across
+/// intermediate bridges. Nodes are ordered strictly by canonical partition
+/// signature (descending degree at `band`, descending sorted neighbor
+/// similarities, descending minority support, descending exact alias count,
+/// then ascending canonical minority bit-pattern words) so grouping is
+/// deterministic and invariant to feature names, row order, complementation,
+/// and `off_sample`. Only the prespecified tied classes incur this cost.
+fn near_groups(
+    partitions: &[Partition],
+    classes: &[usize],
+    adj_85: &[Vec<(usize, f64)>],
+    band: f64,
+    fit: &Bits,
+    fit_samples: u32,
+) -> (BTreeMap<usize, usize>, Vec<NearGroupMeta>) {
+    let n = classes.len();
+    let adj_band: Vec<Vec<(usize, f64)>> = adj_85
+        .iter()
+        .map(|nbrs| {
+            let mut filtered: Vec<(usize, f64)> = nbrs
+                .iter()
+                .copied()
+                .filter(|&(_, sim)| sim >= band)
+                .collect();
+            filtered.sort_unstable_by_key(|&(j, _)| j);
+            filtered
+        })
+        .collect();
+
+    struct NodeKey {
+        local_idx: usize,
+        deg: usize,
+        sim_profile: Vec<u64>,
+        minority_count: u32,
+        alias_count: usize,
+        canonical_words: Vec<u64>,
     }
-    assignment
+
+    let mut keys: Vec<NodeKey> = Vec::new();
+    for (i, nbrs) in adj_band.iter().enumerate() {
+        if nbrs.is_empty() {
+            continue;
+        }
+        let p = &partitions[classes[i]];
+        let mut sim_profile: Vec<u64> = nbrs.iter().map(|&(_, s)| s.to_bits()).collect();
+        sim_profile.sort_unstable_by(|a, b| b.cmp(a));
+        keys.push(NodeKey {
+            local_idx: i,
+            deg: nbrs.len(),
+            sim_profile,
+            minority_count: p.count.min(fit_samples - p.count),
+            alias_count: p.rows.len(),
+            canonical_words: p.canonical_minority_words(fit, fit_samples),
+        });
+    }
+    keys.sort_unstable_by(|a, b| {
+        b.deg
+            .cmp(&a.deg)
+            .then_with(|| b.sim_profile.cmp(&a.sim_profile))
+            .then_with(|| b.minority_count.cmp(&a.minority_count))
+            .then_with(|| b.alias_count.cmp(&a.alias_count))
+            .then_with(|| a.canonical_words.cmp(&b.canonical_words))
+    });
+
+    let mut groups: Vec<NearGroupMeta> = Vec::new();
+    let mut group_local_members: Vec<Vec<usize>> = Vec::new();
+    let mut group_of: Vec<Option<usize>> = vec![None; n];
+    let mut cand_groups: Vec<usize> = Vec::new();
+
+    for key in &keys {
+        let u = key.local_idx;
+        cand_groups.clear();
+        for &(v, _) in &adj_band[u] {
+            if let Some(gid) = group_of[v] {
+                cand_groups.push(gid);
+            }
+        }
+        cand_groups.sort_unstable();
+        cand_groups.dedup();
+
+        // Pick the eligible complete-linkage group with highest average
+        // similarity to `u`, tie-breaking by highest resulting minimum pairwise
+        // similarity and then smallest canonical group index.
+        let mut best: Option<(usize, f64, f64)> = None;
+        for &gid in &cand_groups {
+            let members = &group_local_members[gid];
+            let mut sum_sim = 0.0_f64;
+            let mut min_to_u = 1.0_f64;
+            let mut all_ok = true;
+            for &v in members {
+                if let Ok(pos) = adj_band[u].binary_search_by_key(&v, |&(nbr, _)| nbr) {
+                    let s = adj_band[u][pos].1;
+                    sum_sim += s;
+                    if s < min_to_u {
+                        min_to_u = s;
+                    }
+                } else {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if !all_ok {
+                continue;
+            }
+            let avg_sim = sum_sim / members.len() as f64;
+            let new_min_sim = groups[gid].min_pairwise_similarity.min(min_to_u);
+            let is_better = match best {
+                None => true,
+                Some((_, best_avg, best_min)) => match avg_sim.total_cmp(&best_avg) {
+                    Ordering::Greater => true,
+                    Ordering::Less => false,
+                    Ordering::Equal => new_min_sim.total_cmp(&best_min).is_gt(),
+                },
+            };
+            if is_better {
+                best = Some((gid, avg_sim, new_min_sim));
+            }
+        }
+
+        if let Some((gid, _, new_min_sim)) = best {
+            group_local_members[gid].push(u);
+            groups[gid].classes.push(classes[u]);
+            groups[gid].min_pairwise_similarity = new_min_sim;
+            group_of[u] = Some(gid);
+        } else {
+            let gid = groups.len();
+            group_local_members.push(vec![u]);
+            groups.push(NearGroupMeta {
+                classes: vec![classes[u]],
+                min_pairwise_similarity: 1.0,
+            });
+            group_of[u] = Some(gid);
+        }
+    }
+
+    // Isolated nodes (degree 0 at `band`) form singleton groups with unit
+    // pairwise similarity.
+    for (slot, &c) in group_of.iter_mut().zip(classes) {
+        if slot.is_none() {
+            let gid = groups.len();
+            groups.push(NearGroupMeta {
+                classes: vec![c],
+                min_pairwise_similarity: 1.0,
+            });
+            *slot = Some(gid);
+        }
+    }
+
+    let mut assignment = BTreeMap::new();
+    for (&c, &gid) in classes.iter().zip(&group_of) {
+        assignment.insert(c, gid.expect("every tied class assigned"));
+    }
+    (assignment, groups)
 }
 
 fn map_sets<T, U: Ord>(sets: &[BTreeSet<T>], key: impl Fn(&T) -> U) -> Vec<BTreeSet<U>> {
@@ -414,10 +627,32 @@ pub struct Overlap {
     pub empty_displays: usize,
 }
 
+/// One complete-linkage near-tie group at a given band, restricted to exact
+/// classes in the prespecified tied universe. Every pair of member partitions
+/// in the group has minority-side Jaccard similarity at least the band
+/// threshold.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NearBundle {
+    /// All feature names in this near group, sorted lexically.
+    pub members: Vec<String>,
+    /// Number of distinct exact equivalence classes in this near group.
+    pub exact_classes: usize,
+    /// Minimum pairwise minority-side Jaccard similarity among exact classes
+    /// in this group (1.0 for a single exact class, and >= band otherwise).
+    #[serde(default)]
+    pub min_pairwise_similarity: f64,
+}
+
 #[derive(Debug, PartialEq, Serialize)]
 pub struct BandOverlap {
     pub band: f64,
     pub overlap: Overlap,
+    /// Minimum pairwise similarity across all complete-linkage near groups
+    /// formed at this band (1.0 when all groups are singletons, >= band when
+    /// any distinct exact classes merge, and None when the tied universe is
+    /// empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_pairwise_similarity: Option<f64>,
 }
 
 #[derive(Debug, PartialEq, Serialize)]
@@ -435,6 +670,10 @@ pub struct BundleReport {
     pub tied_only_exact_bundle_jaccard: Overlap,
     /// Restricted to the same tied universe at every band.
     pub near_bundle_jaccard: [BandOverlap; 4],
+    /// Complete-linkage near-tie groups touched by the restricted displays at
+    /// `identifiability_band`, each exposing its exact `min_pairwise_similarity`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub near_bundles: Vec<NearBundle>,
 }
 
 impl BundleReport {
@@ -631,13 +870,14 @@ pub fn tie_sensitivity_summary(
 pub mod cli;
 
 pub use cli::{
-    BundleReportSpec, DEFAULT_BAND, DatasetBundleReport, FORMAT, LearnBundleConfig,
+    BundleReportSpec, DEFAULT_BAND, DRAWN_SCHEMES, DatasetBundleReport, FORMAT, LearnBundleConfig,
     LearnBundleGuard, LearnerDisplaysSpec, PreparedDictionaryInputs, STANDALONE_FORMAT,
     StandaloneBundleReport, StandaloneLearnerBundles, TIED_UNIVERSE_CAP, TieSensitivitySpec,
     assigned_file_name, dataset_feature_names, enabled, file_name, install_learn_config,
-    learn_config, outputs_exist_drawn, outputs_exist_drawn_matching, prespecified_tied_universe,
-    remove_dataset_outputs, run_standalone, run_standalone_spec, validate_band,
-    write_assigned_report, write_drawn_reports,
+    is_exact_twin_filter_active, learn_config, outputs_exist_drawn, outputs_exist_drawn_matching,
+    prespecified_tied_universe, remove_assigned_output, remove_dataset_outputs,
+    remove_dataset_outputs_for, run_standalone, run_standalone_spec, set_active_seed,
+    validate_band, write_assigned_report, write_drawn_reports,
 };
 
 #[cfg(test)]
