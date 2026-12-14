@@ -21,10 +21,10 @@
 //!    through three explicit gates before invoking `gbt::fit_with_init_margin`:
 //!    - *Within-cluster/clade conditioning*: exact finite-sample permutation
 //!      variance stratified residual score (continuous generalization of CMH).
-//!      A column carried by, or absent from, under a tenth of the fit rows
-//!      also has to pass an exact stratified hypergeometric tail at the same
-//!      family-wise level, because the score's normal cut passes such null
-//!      columns far above its nominal rate.
+//!      A column whose minor carrier count is at most 30 or under a tenth of
+//!      the fit rows also has to pass an exact stratified hypergeometric tail
+//!      at the same family-wise level, because the score's normal cut passes
+//!      such null columns far above its nominal rate.
 //!    - *Collider explaining-away check*: when Stage 1 separates resistant
 //!      isolates, checks that `corr(x, base_margin | y = 1)` has opposite sign
 //!      to a positive residual effect (blocking pure post-outcome stamps
@@ -77,6 +77,10 @@ pub const FORMAT: &str = "grm-staged-resid-v3";
 /// The Jaccard levels a bundle's near-tie counts are reported at, high first
 /// (`EquivalenceBundle::near_tie_bands`).
 pub const NEAR_TIE_BANDS: [f64; 5] = [0.975, 0.95, 0.90, 0.85, 0.80];
+
+/// Absolute minor-support ceiling at or below which the exact stratified
+/// hypergeometric tail is always enforced (when `rare_minor_support_frac > 0`).
+const RARE_EXACT_TAIL_MAX_MINOR_SUPPORT: u32 = 30;
 
 /// Learner choice for the Stage-1 frozen concept bottleneck.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -283,11 +287,11 @@ pub struct StagedResidConfig {
     pub min_informative_clusters: usize,
     /// Minimum fraction of informative clusters concordant with global residual sign.
     pub min_concordant_cluster_frac: f64,
-    /// A column carried by, or absent from, fewer than this share of the fit
-    /// rows is rare: its residual z is a sum over few rows, the normal cut
-    /// understates its tail, and it also has to pass the exact stratified
-    /// hypergeometric tail at the level the z floor stands for. 0 turns the
-    /// exact check off.
+    /// A column whose minor carrier count is at most 30 or fewer than this
+    /// share of the fit rows is rare: its residual z is a sum over few rows,
+    /// the normal cut understates its tail, and it also has to pass the exact
+    /// stratified hypergeometric tail at the level the z floor stands for.
+    /// 0 turns the exact check off.
     pub rare_minor_support_frac: f64,
 
     // --- Stage-2 Gate (a2): Multiplicity-Safe Dual-Sided Collider Explaining-Away ---
@@ -607,6 +611,10 @@ pub struct GateAudit {
     pub within_cluster_z: f64,
     pub informative_clusters: usize,
     pub concordant_cluster_frac: f64,
+    /// `true` when `fit_mask` contained zero multi-sample clusters (`n_c >= 2`),
+    /// so no within-cluster stratification was possible (`informative_clusters == 0`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unstratified_clusters: bool,
     /// A rare column whose z passed the floor: the exact probability, with
     /// the column's carriers shuffled inside each lineage, of at least as
     /// many carriers among the rows stage 1 calls wrong in the column's
@@ -810,6 +818,11 @@ pub struct DatasetAttributionReport {
     pub guardrail: GuardrailAudit,
     pub sample_bucket_counts_all: BucketCounts,
     pub sample_bucket_counts_test: BucketCounts,
+    /// Warning recorded when `fit_mask` contains zero multi-sample clusters
+    /// (`n_c >= 2`, all singletons), so within-cluster stratification could
+    /// not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_stratification_warning: Option<String>,
 }
 
 impl DatasetAttributionReport {
@@ -897,6 +910,10 @@ fn default_one() -> f64 {
     1.0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 impl StagedResidFit {
     fn score_stage2_from_base(
         &self,
@@ -923,8 +940,7 @@ impl StagedResidFit {
         if self.interactions.is_empty() {
             self.stage2.margin_from(x_residual, base)
         } else {
-            let aug = build_augmented_matrix(x_residual, &self.interactions);
-            self.stage2.margin_from(&aug, base)
+            margin_from_with_interactions(&self.stage2, x_residual, &self.interactions, base)
         }
     }
 
@@ -1256,11 +1272,13 @@ fn stage2_masked_sums(mask: &[u64], row: &[u64], grad: &Stage2Grad) -> (f64, f64
     (gs, hs, cnt)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn grow_stage2_tree(
     x: &BitMatrix,
     fit: &Bits,
     grad: &Stage2Grad,
     candidates: &[u32],
+    orig_ids: Option<&[u32]>,
     p: &GbtParams,
     min_child_samples: u32,
 ) -> GTree {
@@ -1273,6 +1291,7 @@ fn grow_stage2_tree(
         value: 0.0,
         gain: 0.0,
     });
+    let orig_of = |c: u32| orig_ids.map_or(c, |m| m[c as usize]);
     while let Some((id, mask, depth)) = stack.pop() {
         let mut gt = 0.0;
         let mut ht = 0.0;
@@ -1307,7 +1326,7 @@ fn grow_stage2_tree(
                 (gain > 1e-9).then_some((gain, f))
             })
             .reduce_with(|a, b| {
-                if a.0 > b.0 || (a.0 == b.0 && a.1 < b.1) {
+                if a.0 > b.0 || (a.0 == b.0 && orig_of(a.1) < orig_of(b.1)) {
                     a
                 } else {
                     b
@@ -1317,7 +1336,23 @@ fn grow_stage2_tree(
             best
         } else {
             let lowest = best.map(|(_, f)| {
-                tie::lowest_same_partition(&mask, |g| x.row(g as usize), candidates, f)
+                if let Some(map) = orig_ids {
+                    let pick_orig = map[f as usize];
+                    let present = mask.and_slice(x.row(f as usize));
+                    let m_words = mask.words();
+                    let p_words = present.words();
+                    candidates
+                        .iter()
+                        .copied()
+                        .filter(|&g| {
+                            map[g as usize] < pick_orig
+                                && same_partition(m_words, x.row(g as usize), p_words)
+                        })
+                        .min_by_key(|&g| map[g as usize])
+                        .unwrap_or(f)
+                } else {
+                    tie::lowest_same_partition(&mask, |g| x.row(g as usize), candidates, f)
+                }
             });
             match (p.tie, best, lowest) {
                 (TieRule::Exact, Some((_, f)), Some(g)) if g != f => {
@@ -1377,6 +1412,68 @@ fn add_tree_to_margin(tree: &GTree, x: &BitMatrix, out: &mut [f64]) {
     }
 }
 
+fn remap_gbt_features(model: &mut Gbt, row_to_orig: &[u32]) {
+    for tree in &mut model.trees {
+        for node in &mut tree.nodes {
+            if let Some(f) = &mut node.feature {
+                *f = row_to_orig[*f as usize];
+            }
+        }
+    }
+}
+
+fn margin_from_with_interactions(
+    model: &Gbt,
+    x_residual: &BitMatrix,
+    interactions: &[InteractionSpec],
+    init_margin: &[f64],
+) -> Vec<f64> {
+    assert_eq!(
+        init_margin.len(),
+        x_residual.cols,
+        "init_margin length must match sample count"
+    );
+    let mut out = init_margin.to_vec();
+    if model.trees.is_empty() {
+        return out;
+    }
+    let base_rows = x_residual.rows;
+    let mut inter_rows: Vec<Option<Vec<u64>>> = vec![None; interactions.len()];
+    for tree in &model.trees {
+        for node in &tree.nodes {
+            let feat = node.feature;
+            if let Some(k) = feat.and_then(|f| (f as usize).checked_sub(base_rows)) {
+                let spec = interactions[k];
+                inter_rows[k].get_or_insert_with(|| spec.materialize_row(x_residual));
+            }
+        }
+    }
+    for tree in &model.trees {
+        let mut stack = vec![(0usize, Bits::ones(x_residual.cols))];
+        while let Some((id, mask)) = stack.pop() {
+            let node = &tree.nodes[id];
+            match node.feature {
+                Some(f) => {
+                    let idx = f as usize;
+                    let row = if idx < base_rows {
+                        x_residual.row(idx)
+                    } else {
+                        inter_rows[idx - base_rows].as_deref().expect("row")
+                    };
+                    stack.push((node.absent as usize, mask.and_not_slice(row)));
+                    stack.push((node.present as usize, mask.and_slice(row)));
+                }
+                None => {
+                    for i in mask.iter_ones() {
+                        out[i] += node.value;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Stabilized residual logistic GBT booster starting from `init_margin` with a
 /// strictly positive working Hessian floor `hessian_floor` (convex majorizer
 /// analogous to GRM's `aft_working_hessian_floor`) and explicit `min_child_samples`.
@@ -1390,6 +1487,33 @@ pub fn fit_stage2_stabilized_gbt(
     fit_mask: &Bits,
     valid: &Bits,
     features: &[u32],
+    params: &GbtParams,
+    init_margin: &[f64],
+    hessian_floor: f64,
+    min_child_samples: u32,
+) -> Gbt {
+    fit_stage2_stabilized_gbt_mapped(
+        x,
+        y,
+        fit_mask,
+        valid,
+        features,
+        None,
+        params,
+        init_margin,
+        hessian_floor,
+        min_child_samples,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_stage2_stabilized_gbt_mapped(
+    x: &BitMatrix,
+    y: &Bits,
+    fit_mask: &Bits,
+    valid: &Bits,
+    features: &[u32],
+    orig_ids: Option<&[u32]>,
     params: &GbtParams,
     init_margin: &[f64],
     hessian_floor: f64,
@@ -1433,7 +1557,15 @@ pub fn fit_stage2_stabilized_gbt(
             .into_iter()
             .map(|i| features[i as usize])
             .collect();
-        let tree = grow_stage2_tree(x, fit_mask, &grad, &candidates, params, min_child_samples);
+        let tree = grow_stage2_tree(
+            x,
+            fit_mask,
+            &grad,
+            &candidates,
+            orig_ids,
+            params,
+            min_child_samples,
+        );
         if tree.nodes[0].feature.is_none() {
             since_best += 1;
             if since_best >= params.patience {
@@ -2335,10 +2467,12 @@ impl ResidualGateContext {
             } else {
                 0.0
             }
-        } else {
+        } else if cfg.min_informative_clusters == 0 {
             Self::stratum_score_custom(row, &self.fit_samples, custom_e)
                 .map(|(s, v)| s / v.sqrt())
                 .unwrap_or(0.0)
+        } else {
+            0.0
         };
         let sign = if cluster_z >= 0.0 { 1.0 } else { -1.0 };
 
@@ -2423,13 +2557,37 @@ impl ResidualGateContext {
     /// the labels and stage 1 only, never the column, so the probability is
     /// exact for a column that is exchangeable inside each lineage. A column
     /// with no stratum that can tell gets 1.
+    ///
+    /// To preserve exact bit-complement invariance (`(row, raises)` vs
+    /// `(!row, !raises)`), the strictly minor allele orientation is tested
+    /// when `support_fit != neg_support`; on an exact 50/50 split
+    /// (`support_fit == neg_support`), both orientations are evaluated and the
+    /// minimum tail is returned.
     fn exact_stratified_tail(&self, row: &[u64], raises: bool) -> f64 {
+        use std::cmp::Ordering;
         let support_fit = bits::and_count(row, self.fit_mask.words());
-        let flip_to_minor =
-            support_fit > (self.fit_samples.len() as u32).saturating_sub(support_fit);
-        let effective_raises = raises ^ flip_to_minor;
+        let neg_support = (self.fit_samples.len() as u32).saturating_sub(support_fit);
+        match support_fit.cmp(&neg_support) {
+            Ordering::Less => self.exact_stratified_tail_oriented(row, false, raises),
+            Ordering::Greater => self.exact_stratified_tail_oriented(row, true, !raises),
+            Ordering::Equal => {
+                let p_dir = self.exact_stratified_tail_oriented(row, false, raises);
+                let p_flip = self.exact_stratified_tail_oriented(row, true, !raises);
+                p_dir.min(p_flip)
+            }
+        }
+    }
+
+    /// Evaluates the exact stratified hypergeometric tail for one explicit
+    /// `(flip_row, mark_unexplained_r)` orientation.
+    fn exact_stratified_tail_oriented(
+        &self,
+        row: &[u64],
+        flip_row: bool,
+        mark_unexplained_r: bool,
+    ) -> f64 {
         let marked = |i: usize| {
-            if effective_raises {
+            if mark_unexplained_r {
                 self.y.contains(i) && self.base_margin[i] <= 0.0
             } else {
                 !self.y.contains(i) && self.base_margin[i] >= 0.0
@@ -2453,7 +2611,7 @@ impl ResidualGateContext {
             let n = samples.len();
             let (mut k, mut m, mut t) = (0usize, 0usize, 0usize);
             for &i in samples {
-                let (mark, carried) = (marked(i), bits::get(row, i) ^ flip_to_minor);
+                let (mark, carried) = (marked(i), bits::get(row, i) ^ flip_row);
                 k += mark as usize;
                 m += carried as usize;
                 t += (mark && carried) as usize;
@@ -2576,6 +2734,7 @@ impl ResidualGateContext {
 
         // 1. Gate (a1): Within-cluster / clade conditioned residual score.
         let z_req = min_cluster_z_override.unwrap_or(cfg.min_cluster_z);
+        let unstratified_clusters = !self.has_multi_sample_clusters;
         let (within_cluster_z, informative_clusters, concordant_cluster_frac, cluster_ok) = if self
             .has_multi_sample_clusters
         {
@@ -2607,7 +2766,13 @@ impl ResidualGateContext {
                 z.abs() >= z_req && inf >= min_inf && conc_frac >= cfg.min_concordant_cluster_frac;
             (z, inf, conc_frac, ok)
         } else {
-            (naive_resid_z, 1, 1.0, naive_resid_z.abs() >= z_req)
+            // Zero multi-sample clusters (n_c >= 2) exist in `fit_mask` (all singletons):
+            // never claim `informative_clusters = 1` or silently pass unstratified z as
+            // cluster-controlled. Only allow unstratified admission if the caller
+            // explicitly set `min_informative_clusters == 0`, while still reporting 0
+            // informative clusters and marking the audit as unstratified.
+            let ok = cfg.min_informative_clusters == 0 && naive_resid_z.abs() >= z_req;
+            (0.0, 0, 0.0, ok)
         };
 
         let resid_sign = if within_cluster_z.abs() > 1e-12 {
@@ -2622,8 +2787,12 @@ impl ResidualGateContext {
         // stage 1 a few rows hold nearly all the residual, so its normal cut
         // passes null columns far above the nominal rate. Such a column also
         // has to pass the exact tail, at the level its z floor stands for.
+        // Trigger whenever minor support <= 30 OR minor fraction < rare_minor_support_frac
+        // (while rare_minor_support_frac == 0 disables the exact check).
         let minor_support = support_fit.min((n_fit as u32).saturating_sub(support_fit));
-        let rare = (minor_support as f64) < cfg.rare_minor_support_frac * n_fit as f64;
+        let rare = cfg.rare_minor_support_frac > 0.0
+            && (minor_support <= RARE_EXACT_TAIL_MAX_MINOR_SUPPORT
+                || (minor_support as f64) < cfg.rare_minor_support_frac * n_fit as f64);
         let (exact_tail_p, exact_tail_cut) = if rare && cluster_ok {
             (
                 Some(self.exact_stratified_tail(row, resid_sign > 0.0)),
@@ -2828,6 +2997,7 @@ impl ResidualGateContext {
             within_cluster_z,
             informative_clusters,
             concordant_cluster_frac,
+            unstratified_clusters,
             exact_tail_p,
             exact_tail_cut,
             explaining_away_applicable,
@@ -3024,6 +3194,9 @@ fn discover_gated_interactions(
     cfg: &StagedResidConfig,
 ) -> Vec<(InteractionSpec, Vec<u64>, GateAudit)> {
     if !cfg.enable_interaction_rescue || cfg.interaction_max_pairs == 0 || unique_reps.len() < 2 {
+        return Vec::new();
+    }
+    if !ctx.has_multi_sample_clusters && cfg.min_informative_clusters > 0 {
         return Vec::new();
     }
 
@@ -3409,13 +3582,143 @@ fn discover_gated_interactions(
     accepted
 }
 
-fn build_augmented_matrix(x_residual: &BitMatrix, interactions: &[InteractionSpec]) -> BitMatrix {
-    let mut aug = x_residual.clone();
-    for spec in interactions {
-        let row = spec.materialize_row(x_residual);
-        aug.push_row(&row);
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Computes a zero-allocation streaming 128-bit fingerprint of `row & mask`
+/// using two independent 64-bit accumulators.
+#[inline]
+fn masked_row_fingerprint(row: &[u64], mask: &[u64]) -> (u64, u64) {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
+    for (wi, (&r, &m)) in row.iter().zip(mask).enumerate() {
+        let w = r & m;
+        h1 ^= w.wrapping_add((wi as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = splitmix64(h2.rotate_left(17) ^ w ^ (wi as u64).wrapping_add(1));
     }
-    aug
+    (splitmix64(h1), splitmix64(h2))
+}
+
+/// Exact zero-allocation word-by-word equality of `row_a` and `row_b` inside `mask`.
+#[inline]
+fn masked_rows_equal(row_a: &[u64], row_b: &[u64], mask: &[u64]) -> bool {
+    for ((&a, &b), &m) in row_a.iter().zip(row_b).zip(mask) {
+        if (a & m) != (b & m) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Inline single-representative bucket avoiding a per-pattern `Vec<u32>` heap
+/// allocation in the common collision-free case.
+enum RepBucket {
+    Single(u32),
+    Multi(Vec<u32>),
+}
+
+impl RepBucket {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            RepBucket::Single(r) => std::slice::from_ref(r),
+            RepBucket::Multi(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, rep: u32) {
+        match self {
+            RepBucket::Single(first) => {
+                let a = *first;
+                *self = RepBucket::Multi(vec![a, rep]);
+            }
+            RepBucket::Multi(v) => v.push(rep),
+        }
+    }
+}
+
+/// Deduplicates rows of `x_residual` strictly inside `mask_words` using a
+/// streaming 128-bit fingerprint and exact word-by-word verification against
+/// candidate representatives (zero `Vec<u64>` key allocations).
+fn deduplicate_masked_rows(
+    x_residual: &BitMatrix,
+    mask_words: &[u64],
+    min_support: u32,
+    max_support: u32,
+) -> (Vec<u32>, FxHashMap<u32, Vec<u32>>) {
+    deduplicate_masked_rows_with_hash(
+        x_residual,
+        mask_words,
+        min_support,
+        max_support,
+        masked_row_fingerprint,
+    )
+}
+
+fn deduplicate_masked_rows_with_hash(
+    x_residual: &BitMatrix,
+    mask_words: &[u64],
+    min_support: u32,
+    max_support: u32,
+    hash_row: impl Fn(&[u64], &[u64]) -> (u64, u64),
+) -> (Vec<u32>, FxHashMap<u32, Vec<u32>>) {
+    let mut fp_to_reps: FxHashMap<(u64, u64), RepBucket> = FxHashMap::default();
+    let mut exact_groups: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+    let mut unique_reps: Vec<u32> = Vec::new();
+
+    for f in 0..x_residual.rows as u32 {
+        let row = x_residual.row(f as usize);
+        let sup = bits::and_count(row, mask_words);
+        if sup < min_support || sup > max_support {
+            continue;
+        }
+        let fp = hash_row(row, mask_words);
+        match fp_to_reps.entry(fp) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                let mut matched_rep = None;
+                for &rep in occ.get().as_slice() {
+                    if masked_rows_equal(row, x_residual.row(rep as usize), mask_words) {
+                        matched_rep = Some(rep);
+                        break;
+                    }
+                }
+                if let Some(rep) = matched_rep {
+                    let grp = exact_groups.entry(rep).or_insert_with(|| vec![rep]);
+                    grp.push(f);
+                } else {
+                    occ.get_mut().push(f);
+                    unique_reps.push(f);
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                vac.insert(RepBucket::Single(f));
+                unique_reps.push(f);
+            }
+        }
+    }
+    (unique_reps, exact_groups)
+}
+
+#[inline]
+fn resid_or_interaction_row<'a>(
+    x_residual: &'a BitMatrix,
+    x_gated: &'a BitMatrix,
+    passed_single_count: usize,
+    fid: u32,
+) -> &'a [u64] {
+    let idx = fid as usize;
+    if idx < x_residual.rows {
+        x_residual.row(idx)
+    } else {
+        x_gated.row(passed_single_count + (idx - x_residual.rows))
+    }
 }
 
 fn feat_name(names: Option<&[String]>, idx: u32, prefix: &str) -> String {
@@ -3771,28 +4074,8 @@ fn fit_core(
     // for Stage 3) and evaluate within-cluster + dual-sided FWER collider + multi-study gates.
     let n_fit = fit_mask.count();
     let max_sup = n_fit.saturating_sub(cfg.min_support);
-    let mut pattern_to_rep: FxHashMap<Vec<u64>, u32> = FxHashMap::default();
-    let mut exact_groups: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-    let mut unique_reps: Vec<u32> = Vec::new();
-    for f in 0..x_residual.rows as u32 {
-        let row = x_residual.row(f as usize);
-        let masked: Vec<u64> = row
-            .iter()
-            .zip(fit_mask.words())
-            .map(|(&r, &m)| r & m)
-            .collect();
-        let sup = bits::count(&masked);
-        if sup < cfg.min_support || sup > max_sup {
-            continue;
-        }
-        if let Some(&rep) = pattern_to_rep.get(&masked) {
-            exact_groups.entry(rep).or_default().push(f);
-        } else {
-            pattern_to_rep.insert(masked, f);
-            exact_groups.insert(f, vec![f]);
-            unique_reps.push(f);
-        }
-    }
+    let (unique_reps, exact_groups) =
+        deduplicate_masked_rows(x_residual, fit_mask.words(), cfg.min_support, max_sup);
 
     let stage1_active = stage1.complexity() > 0;
     let gate_ctx = ResidualGateContext::new(
@@ -3865,6 +4148,7 @@ fn fit_core(
         b.within_cluster_z
             .abs()
             .total_cmp(&a.within_cluster_z.abs())
+            .then_with(|| b.naive_resid_z.abs().total_cmp(&a.naive_resid_z.abs()))
             .then_with(|| a.feature_id.cmp(&b.feature_id))
     });
     passed_audits.truncate(cfg.residual_screen_limit);
@@ -3881,23 +4165,27 @@ fn fit_core(
     );
     let n_interaction_candidates = rescued_interactions.len();
 
+    let base_rows = x_residual.rows as u32;
     let mut interactions: Vec<InteractionSpec> = Vec::with_capacity(n_interaction_candidates);
-    let mut x_resid_aug = x_residual.clone();
-    let mut gated_feature_ids: Vec<u32> =
+    let mut x_gated = BitMatrix::with_cols(n);
+    let mut gated_to_orig: Vec<u32> =
         Vec::with_capacity(passed_audits.len() + n_interaction_candidates);
 
     for audit in passed_audits {
-        gated_feature_ids.push(audit.feature_id);
-        audit_by_id.insert(audit.feature_id, audit);
+        let orig_fid = audit.feature_id;
+        x_gated.push_row(x_residual.row(orig_fid as usize));
+        gated_to_orig.push(orig_fid);
+        audit_by_id.insert(orig_fid, audit);
     }
+    let passed_single_count = x_gated.rows;
     for (spec, row, audit) in rescued_interactions {
-        let fid = x_resid_aug.rows as u32;
-        x_resid_aug.push_row(&row);
+        let orig_fid = base_rows + interactions.len() as u32;
+        x_gated.push_row(&row);
+        gated_to_orig.push(orig_fid);
         interactions.push(spec);
-        gated_feature_ids.push(fid);
         let mut audit = audit;
-        audit.feature_id = fid;
-        audit_by_id.insert(fid, audit);
+        audit.feature_id = orig_fid;
+        audit_by_id.insert(orig_fid, audit);
     }
 
     // 4. STAGE 2 FIT via stabilized logistic residual GBT + Non-Regression Guardrail.
@@ -3905,19 +4193,21 @@ fn fit_core(
         seed: cfg.seed.wrapping_add(1_000_003),
         ..cfg.stage2_gbt
     };
-    let raw_stage2 = if gated_feature_ids.is_empty() {
+    let compact_features: Vec<u32> = (0..gated_to_orig.len() as u32).collect();
+    let mut raw_stage2 = if compact_features.is_empty() {
         Gbt {
             base: 0.0,
             trees: Vec::new(),
             logistic: true,
         }
     } else {
-        fit_stage2_stabilized_gbt(
-            &x_resid_aug,
+        fit_stage2_stabilized_gbt_mapped(
+            &x_gated,
             y,
             &fit_mask,
             &val_mask,
-            &gated_feature_ids,
+            &compact_features,
+            Some(&gated_to_orig),
             &stage2_params,
             &base_margin,
             cfg.stage2_logistic_hessian_floor,
@@ -3925,7 +4215,8 @@ fn fit_core(
         )
     };
     let raw_stage2_trees = raw_stage2.trees.len();
-    let raw_final_margin = raw_stage2.margin_from(&x_resid_aug, &base_margin);
+    let raw_final_margin = raw_stage2.margin_from(&x_gated, &base_margin);
+    remap_gbt_features(&mut raw_stage2, &gated_to_orig);
     let stage2_val_loss = weighted_logistic_loss(y, &raw_final_margin, &val_mask, &weight);
     let val_s2_proba: Vec<f64> = val_indices
         .iter()
@@ -4006,7 +4297,7 @@ fn fit_core(
             continue;
         };
         let is_interaction = (fid as usize) >= x_residual.rows;
-        let rep_row = x_resid_aug.row(fid as usize);
+        let rep_row = resid_or_interaction_row(x_residual, &x_gated, passed_single_count, fid);
         // One scan down to the report floor gives the bundle's members and
         // the near ties under the bundle threshold.
         let similar = similar_rows(
@@ -4203,27 +4494,27 @@ fn fit_core(
         if (fid as usize) < x_residual.rows && seen_quarantined.contains(&fid) {
             continue;
         }
-        let rep_row = x_resid_aug.row(fid as usize);
+        let rep_row = resid_or_interaction_row(x_residual, &x_gated, passed_single_count, fid);
         let members = if (fid as usize) < x_residual.rows {
             if quarantined_bundles.len() < 64 {
                 find_bundle_members(x_residual, &fit_mask, rep_row, residual_names, cfg)
             } else {
-                exact_groups
-                    .get(&fid)
-                    .map(|grp| {
-                        grp.iter()
-                            .map(|&m| BundleMember {
-                                feature_id: m,
-                                name: feat_name(residual_names, m, "k31"),
-                                jaccard_to_rep: 1.0,
-                                agreement_on_fit: 1.0,
-                                hamming_on_fit: 0,
-                                exact_tie: true,
-                                complement: false,
-                            })
-                            .collect()
+                let grp = if let Some(v) = exact_groups.get(&fid) {
+                    v.as_slice()
+                } else {
+                    std::slice::from_ref(&fid)
+                };
+                grp.iter()
+                    .map(|&m| BundleMember {
+                        feature_id: m,
+                        name: feat_name(residual_names, m, "k31"),
+                        jaccard_to_rep: 1.0,
+                        agreement_on_fit: 1.0,
+                        hamming_on_fit: 0,
+                        exact_tie: true,
+                        complement: false,
                     })
-                    .unwrap_or_default()
+                    .collect()
             }
         } else {
             Vec::new()
@@ -4317,6 +4608,13 @@ fn fit_core(
         });
     }
 
+    let cluster_stratification_warning = if gate_ctx.has_multi_sample_clusters {
+        None
+    } else {
+        let msg = "zero multi-sample clusters (size >= 2) in fit_mask; unstratified";
+        Some(msg.to_string())
+    };
+
     let report = DatasetAttributionReport {
         format: FORMAT.to_string(),
         near_tie_threshold: cfg.near_tie_threshold,
@@ -4331,7 +4629,7 @@ fn fit_core(
         val_samples: val_mask.count() as usize,
         test_samples: n - train.count() as usize,
         stage2_unique_patterns: unique_reps.len(),
-        stage2_gated_candidates: gated_feature_ids.len(),
+        stage2_gated_candidates: gated_to_orig.len(),
         stage2_interaction_candidates: n_interaction_candidates,
         stage2_quarantined_patterns: quarantined_bundles.len(),
         known_concept,
@@ -4346,6 +4644,7 @@ fn fit_core(
         guardrail,
         sample_bucket_counts_all: counts_all,
         sample_bucket_counts_test: counts_test,
+        cluster_stratification_warning,
     };
 
     Ok(StagedResidFit {
@@ -5658,5 +5957,367 @@ mod tests {
             !false_xor_on_causes,
             "independent sufficient causes (u0 OR u1) must not emit a false XOR interaction"
         );
+    }
+
+    #[test]
+    fn streaming_fingerprint_dedup_handles_duplicates_and_hash_collisions() {
+        let n = 192usize;
+        let fit_mask = bits_from_fn(n, |i| i < 140);
+        let row_a = bits_from_fn(n, |i| i < 140 && i.is_multiple_of(3));
+        let row_a_ext = bits_from_fn(n, |i| (i < 140 && i.is_multiple_of(3)) || i >= 140);
+        let row_b = bits_from_fn(n, |i| i < 140 && i % 3 == 1);
+        let row_c = bits_from_fn(n, |i| i < 140 && i % 3 == 2);
+        let row_b_dup = bits_from_fn(n, |i| (i < 140 && i % 3 == 1) || i == 150);
+        let row_rare = bits_from_fn(n, |i| i == 0 || i == 1);
+        let row_common = bits_from_fn(n, |i| i < 138);
+        let mut row_a_one_flip = row_a.clone();
+        row_a_one_flip.insert(64);
+
+        let mut xr = BitMatrix::with_cols(n);
+        push_bits(&mut xr, &row_a); // 0: rep A
+        push_bits(&mut xr, &row_a_ext); // 1: dup of A on fit_mask
+        push_bits(&mut xr, &row_b); // 2: rep B
+        push_bits(&mut xr, &row_c); // 3: rep C
+        push_bits(&mut xr, &row_b_dup); // 4: dup of B on fit_mask
+        push_bits(&mut xr, &row_a); // 5: dup of A
+        push_bits(&mut xr, &row_rare); // 6: support 2 < 5 (filtered)
+        push_bits(&mut xr, &row_common); // 7: support 138 > 135 (filtered)
+        push_bits(&mut xr, &row_a_one_flip); // 8: differs from A by 1 bit in word 1
+
+        let (reps_fp, groups_fp) = deduplicate_masked_rows(&xr, fit_mask.words(), 5, 135);
+        assert_eq!(reps_fp, [0, 2, 3, 8]);
+        assert_eq!(groups_fp[&0], [0, 1, 5]);
+        assert_eq!(groups_fp[&2], [2, 4]);
+        assert!(!groups_fp.contains_key(&3));
+        assert!(!groups_fp.contains_key(&8));
+        let fp0 = masked_row_fingerprint(xr.row(0), fit_mask.words());
+        let fp1 = masked_row_fingerprint(xr.row(1), fit_mask.words());
+        let fp8 = masked_row_fingerprint(xr.row(8), fit_mask.words());
+        assert_eq!(fp0, fp1);
+        assert_ne!(fp0, fp8);
+
+        // Force every row into one identical hash bucket so exact word-by-word
+        // equality verification inside `RepBucket::Multi` is exercised directly.
+        let (reps_col, groups_col) =
+            deduplicate_masked_rows_with_hash(&xr, fit_mask.words(), 5, 135, |_, _| {
+                (0xdead_beef, 0xcafe_babe)
+            });
+        assert_eq!(reps_col, reps_fp);
+        assert_eq!(groups_col, groups_fp);
+    }
+
+    #[test]
+    fn compact_x_gated_preserves_residual_and_interaction_ids_and_predictions() {
+        let mut rng = ChaCha8Rng::seed_from_u64(2650);
+        let n = 640usize;
+        let cl: Vec<u32> = (0..n).map(|i| (i / 40) as u32).collect();
+        let st: Vec<u32> = cl.iter().map(|&c| c % 4).collect();
+        let train = bits_from_fn(n, |i| cl[i] < 12);
+        let test = train.not();
+
+        // Part A: single residual feature at offset row 100 + XOR pair at rows 121, 122.
+        let u_single = bits_from_fn(n, |i| (i / 4).is_multiple_of(4));
+        let a_xor = bits_from_fn(n, |i| (i & 1) == 1);
+        let b_xor = bits_from_fn(n, |i| (i & 2) == 2);
+        let y_xor = bits_from_fn(n, |i| {
+            u_single.contains(i) || (a_xor.contains(i) ^ b_xor.contains(i))
+        });
+        let mut xc = BitMatrix::with_cols(n);
+        push_bits(&mut xc, &bits_from_fn(n, |_| rng.random_bool(0.3)));
+
+        let mut xr = BitMatrix::with_cols(n);
+        for _ in 0..100 {
+            push_bits(&mut xr, &bits_from_fn(n, |_| rng.random_bool(0.3)));
+        }
+        push_bits(&mut xr, &u_single);
+        for _ in 0..20 {
+            push_bits(&mut xr, &bits_from_fn(n, |_| rng.random_bool(0.3)));
+        }
+        push_bits(&mut xr, &a_xor);
+        push_bits(&mut xr, &b_xor);
+        for _ in 0..20 {
+            push_bits(&mut xr, &bits_from_fn(n, |_| rng.random_bool(0.3)));
+        }
+        assert_eq!(xr.rows, 143);
+
+        let cfg = StagedResidConfig::default();
+        let res = fit(&xc, &xr, &y_xor, &train, &cl, &st, None, None, &cfg).unwrap();
+        assert!(res.report.guardrail.accepted);
+        let imp = res.stage2.importance();
+        assert!(
+            imp.contains_key(&100),
+            "compact x_gated must remap single residual split back to row 100: {imp:?}"
+        );
+        let inter_fid = xr.rows as u32;
+        assert!(
+            imp.keys().any(|&f| f >= inter_fid),
+            "compact x_gated must remap XOR interaction split to >= {inter_fid}: {imp:?}"
+        );
+        let has_xor = res.interactions.iter().any(|s| {
+            s.op == PairOp::Xor
+                && ((s.left == 121 && s.right == 122) || (s.left == 122 && s.right == 121))
+        });
+        assert!(has_xor);
+        let bundles = &res.report.candidate_bundle;
+        assert!(bundles.iter().any(|b| b.representative == 100));
+        let is_inter = |b: &EquivalenceBundle| b.bundle_kind == BundleKind::InteractionBundle;
+        assert!(bundles.iter().any(is_inter));
+
+        let pred_con = res.predict_margins(&xc, &xr);
+        let pred_rep = res.predict_margins_rep_only(&xc, &xr);
+        for (&got, &want) in pred_con.iter().zip(&res.final_margin) {
+            assert!((got - want).abs() < 1e-12);
+        }
+        let test_idx: Vec<usize> = test.iter_ones().collect();
+        let ty: Vec<bool> = test_idx.iter().map(|&i| y_xor.contains(i)).collect();
+        let p_con: Vec<f64> = test_idx.iter().map(|&i| sigmoid(pred_con[i])).collect();
+        let p_rep: Vec<f64> = test_idx.iter().map(|&i| sigmoid(pred_rep[i])).collect();
+        let ba_con = binary_metrics(&ty, &p_con, 0.5, true).balanced_accuracy;
+        let ba_rep = binary_metrics(&ty, &p_rep, 0.5, true).balanced_accuracy;
+        assert!(ba_con >= 0.98);
+        assert!(ba_rep >= 0.98);
+
+        // Part B: AND interaction at offset rows 20, 21 -> interaction ID >= 22.
+        let y_and = bits_from_fn(n, |i| a_xor.contains(i) && b_xor.contains(i));
+        let mut xr_and = BitMatrix::with_cols(n);
+        for _ in 0..20 {
+            push_bits(&mut xr_and, &bits_from_fn(n, |_| rng.random_bool(0.3)));
+        }
+        push_bits(&mut xr_and, &a_xor);
+        push_bits(&mut xr_and, &b_xor);
+        assert_eq!(xr_and.rows, 22);
+
+        let res_and = fit(&xc, &xr_and, &y_and, &train, &cl, &st, None, None, &cfg).unwrap();
+        assert!(res_and.report.guardrail.accepted);
+        let has_and = res_and.interactions.iter().any(|s| {
+            s.op == PairOp::And
+                && ((s.left == 20 && s.right == 21) || (s.left == 21 && s.right == 20))
+        });
+        assert!(has_and);
+        let imp_and = res_and.stage2.importance();
+        assert!(
+            imp_and.keys().any(|&f| f >= xr_and.rows as u32),
+            "compact x_gated must remap AND interaction split to >= {}: {imp_and:?}",
+            xr_and.rows
+        );
+        let m_and_c = res_and.predict_margins(&xc, &xr_and);
+        let m_and_r = res_and.predict_margins_rep_only(&xc, &xr_and);
+        let ty_and: Vec<bool> = test_idx.iter().map(|&i| y_and.contains(i)).collect();
+        let p_and_c: Vec<f64> = test_idx.iter().map(|&i| sigmoid(m_and_c[i])).collect();
+        let p_and_r: Vec<f64> = test_idx.iter().map(|&i| sigmoid(m_and_r[i])).collect();
+        let ba_and_c = binary_metrics(&ty_and, &p_and_c, 0.5, true).balanced_accuracy;
+        let ba_and_r = binary_metrics(&ty_and, &p_and_r, 0.5, true).balanced_accuracy;
+        assert!(ba_and_c >= 0.95);
+        assert!(ba_and_r >= 0.95);
+    }
+
+    #[test]
+    fn all_singleton_clusters_reports_zero_informative_clusters_and_unstratified() {
+        let mut rng = ChaCha8Rng::seed_from_u64(2651);
+        let n = 240usize;
+        let cl: Vec<u32> = (0..n as u32).collect();
+        let one_cl: Vec<u32> = vec![0; n];
+        let st: Vec<u32> = (0..n).map(|i| (i % 4) as u32).collect();
+        let u0 = bits_from_fn(n, |i| i.is_multiple_of(3));
+        let y = bits_from_fn(n, |i| u0.contains(i) ^ rng.random_bool(0.02));
+        let fit_m = Bits::ones(n);
+        let base = vec![0.0; n];
+        let w = vec![1.0; n];
+
+        let ctx_sing = ResidualGateContext::new(&y, &fit_m, &cl, &st, &base, &w, false, 0.05);
+        let cfg = StagedResidConfig::default();
+        let u0_name = || "u0".to_string();
+        let a_def = ctx_sing.evaluate_gate(0, u0_name(), u0.words(), None, 1, None, &cfg);
+        assert_eq!(a_def.informative_clusters, 0);
+        assert_eq!(a_def.within_cluster_z, 0.0);
+        assert_eq!(a_def.concordant_cluster_frac, 0.0);
+        assert!(a_def.naive_resid_z.abs() > 5.0);
+        assert!(a_def.unstratified_clusters);
+        assert!(!a_def.passed);
+        let reasons = &a_def.quarantine_reasons;
+        assert!(reasons.contains(&QuarantineReason::CladeConfounded));
+
+        // Explicit opt-out (`min_informative_clusters == 0`) still reports 0
+        // informative clusters and flags the audit as unstratified.
+        let cfg_u = StagedResidConfig {
+            min_informative_clusters: 0,
+            ..Default::default()
+        };
+        let a_opt = ctx_sing.evaluate_gate(0, u0_name(), u0.words(), None, 1, None, &cfg_u);
+        assert_eq!(a_opt.informative_clusters, 0);
+        assert!(a_opt.unstratified_clusters);
+        assert!(a_opt.passed);
+
+        // Contrast: one real multi-sample cluster (`n_c = n >= 2`) reports 1.
+        let ctx_one = ResidualGateContext::new(&y, &fit_m, &one_cl, &st, &base, &w, false, 0.05);
+        let a_one = ctx_one.evaluate_gate(0, u0_name(), u0.words(), None, 1, None, &cfg);
+        assert_eq!(a_one.informative_clusters, 1);
+        assert!(!a_one.unstratified_clusters);
+
+        // End-to-end `fit` with all-singleton clusters refuses to certify Stage 2
+        // by default and records both the warning and `informative_clusters == 0`.
+        let mut xc = BitMatrix::with_cols(n);
+        push_bits(&mut xc, &bits_from_fn(n, |_| rng.random_bool(0.3)));
+        let mut xr = BitMatrix::with_cols(n);
+        push_bits(&mut xr, &u0);
+        for _ in 0..10 {
+            push_bits(&mut xr, &bits_from_fn(n, |_| rng.random_bool(0.3)));
+        }
+        let train = bits_from_fn(n, |i| i < 200);
+        let res = fit(&xc, &xr, &y, &train, &cl, &st, None, None, &cfg).unwrap();
+        assert_eq!(res.stage2.trees.len(), 0);
+        assert!(res.report.cluster_stratification_warning.is_some());
+        let quar = &res.report.quarantined;
+        assert!(!quar.is_empty());
+        for q in quar {
+            assert_eq!(q.gate_audit.informative_clusters, 0);
+            assert!(q.gate_audit.unstratified_clusters);
+        }
+        let json = res.to_json_pretty().unwrap();
+        assert!(json.contains("\"unstratified_clusters\": true"));
+        assert!(json.contains("\"cluster_stratification_warning\""));
+    }
+
+    #[test]
+    fn small_cohort_exact_tail_runs_for_ten_to_twelve_carriers_at_n_fit_100() {
+        let n = 100usize;
+        let cl: Vec<u32> = (0..n).map(|i| (i / 25) as u32).collect();
+        let st = vec![0u32; n];
+        // 5 resistant samples in each of 4 clusters of 25 (20 resistant total).
+        let y = bits_from_fn(n, |i| i % 25 < 5);
+        let fit_m = Bits::ones(n);
+        let base = vec![0.0; n];
+        let w = vec![1.0; n];
+        let ctx = ResidualGateContext::new(&y, &fit_m, &cl, &st, &base, &w, false, 0.05);
+        let cfg = StagedResidConfig::default();
+        let cfg_off = StagedResidConfig {
+            rare_minor_support_frac: 0.0,
+            ..Default::default()
+        };
+
+        for carriers in [10usize, 11, 12] {
+            // Spread `carriers` (10%-12% of n_fit=100) across all 4 clusters inside y=1.
+            let idx = (0..carriers).map(|k| (k % 4) * 25 + (k / 4));
+            let col = Bits::from_indices(n, idx);
+            let name = format!("c{carriers}");
+            let audit = ctx.evaluate_gate(0, name.clone(), col.words(), None, 1, None, &cfg);
+            assert_eq!(audit.support_fit, carriers as u32);
+            assert!(
+                audit.exact_tail_p.is_some() && audit.exact_tail_cut.is_some(),
+                "n_fit=100 with {carriers} carriers must run exact stratified tail"
+            );
+            let p_val = audit.exact_tail_p.unwrap();
+            let p_cut = audit.exact_tail_cut.unwrap();
+            assert!(p_val <= p_cut);
+            assert!(audit.passed);
+
+            // Complement column (88-90 carriers -> minor_support 10-12) also runs exact tail.
+            let comp = col.not();
+            let comp_a = ctx.evaluate_gate(1, name.clone(), comp.words(), None, 1, None, &cfg);
+            assert!(
+                comp_a.exact_tail_p.is_some() && comp_a.exact_tail_cut.is_some(),
+                "n_fit=100 complement with minor_support={carriers} must run exact tail"
+            );
+            let p_comp = comp_a.exact_tail_p.unwrap();
+            assert!((p_comp - p_val).abs() < 1e-12);
+
+            // Setting `rare_minor_support_frac: 0.0` still disables the exact check.
+            let off_a = ctx.evaluate_gate(2, name, col.words(), None, 1, None, &cfg_off);
+            assert!(off_a.exact_tail_p.is_none());
+            assert!(off_a.exact_tail_cut.is_none());
+        }
+
+        // Large cohort (n_fit=400) with 60 carriers (> 30 and >= 10%) skips the exact tail.
+        let n_big = 400usize;
+        let cl_big: Vec<u32> = (0..n_big).map(|i| (i / 100) as u32).collect();
+        let st_big = vec![0u32; n_big];
+        let y_big = bits_from_fn(n_big, |i| i % 100 < 20);
+        let fit_big = Bits::ones(n_big);
+        let base_big = vec![0.0; n_big];
+        let w_big = vec![1.0; n_big];
+        let ctx_big = ResidualGateContext::new(
+            &y_big, &fit_big, &cl_big, &st_big, &base_big, &w_big, false, 0.05,
+        );
+        let col_big = Bits::from_indices(n_big, (0..60).map(|k| (k % 4) * 100 + (k / 4)));
+        let name60 = "c60".to_string();
+        let big_a = ctx_big.evaluate_gate(0, name60, col_big.words(), None, 1, None, &cfg);
+        assert_eq!(big_a.support_fit, 60);
+        assert!(big_a.exact_tail_p.is_none());
+        assert!(big_a.passed);
+    }
+
+    #[test]
+    fn exact_stratified_tail_is_bit_invariant_on_50_50_split_with_active_stage1() {
+        let n = 40usize;
+        let cl: Vec<u32> = (0..n).map(|i| (i / 20) as u32).collect();
+        let st = vec![0u32; n];
+        let fit_m = Bits::ones(n);
+        let w = vec![1.0; n];
+
+        // Active Stage 1 with 5 unexplained R per cluster (k in 0..5, y=1, margin=-2.0),
+        // 5 explained R per cluster (k in 10..15, y=1, margin=+2.0), and 10 explained S
+        // per cluster (y=0, margin=-2.0 -> 0 false-positive S).
+        let y_r = bits_from_fn(n, |i| {
+            let k = i % 20;
+            k < 5 || (10..15).contains(&k)
+        });
+        let mut base_r = vec![-2.0; n];
+        for (i, v) in base_r.iter_mut().enumerate() {
+            if (10..15).contains(&(i % 20)) {
+                *v = 2.0;
+            }
+        }
+        let ctx_r = ResidualGateContext::new(&y_r, &fit_m, &cl, &st, &base_r, &w, true, 0.05);
+
+        // Exact 50/50 split on fit_mask: 10 carriers/cluster (20 of 40) holding all
+        // 5 unexplained R per cluster.
+        let row = bits_from_fn(n, |i| i % 20 < 10);
+        let comp = row.not();
+        assert_eq!(bits::and_count(row.words(), fit_m.words()), 20);
+        assert_eq!(bits::and_count(comp.words(), fit_m.words()), 20);
+
+        let p_pos = ctx_r.exact_stratified_tail(row.words(), true);
+        let p_neg = ctx_r.exact_stratified_tail(comp.words(), false);
+        assert_eq!(p_pos.to_bits(), p_neg.to_bits());
+        assert_eq!((p_pos - p_neg).abs(), 0.0);
+        assert!(
+            (p_pos - 2.641_883e-4).abs() < 1e-6,
+            "expected ~2.641883e-4, got {p_pos}"
+        );
+
+        // Opposite sign pair `(row, false)` vs `(!row, true)` is also bit-identical.
+        let p_opp_pos = ctx_r.exact_stratified_tail(row.words(), false);
+        let p_opp_neg = ctx_r.exact_stratified_tail(comp.words(), true);
+        assert_eq!(p_opp_pos.to_bits(), p_opp_neg.to_bits());
+        assert_eq!(p_opp_pos, 1.0);
+
+        // Full Stage-2 gate evaluation must match across `row` and `!row`.
+        let cfg = StagedResidConfig::default();
+        let a_pos = ctx_r.evaluate_gate(0, "r".to_string(), row.words(), None, 1, None, &cfg);
+        let a_neg = ctx_r.evaluate_gate(1, "c".to_string(), comp.words(), None, 1, None, &cfg);
+        assert!(a_pos.passed && a_neg.passed);
+        let tp_pos = a_pos.exact_tail_p.unwrap();
+        let tp_neg = a_neg.exact_tail_p.unwrap();
+        assert_eq!(tp_pos.to_bits(), tp_neg.to_bits());
+        assert_eq!(tp_pos.to_bits(), p_pos.to_bits());
+
+        // Symmetric resistance-lowering witness: 5 false-positive S per cluster
+        // carried by `row` and 0 unexplained R.
+        let y_s = bits_from_fn(n, |i| {
+            let k = i % 20;
+            (5..10).contains(&k) || k >= 15
+        });
+        let mut base_s = vec![2.0; n];
+        for (i, v) in base_s.iter_mut().enumerate() {
+            if (10..15).contains(&(i % 20)) {
+                *v = -2.0;
+            }
+        }
+        let ctx_s = ResidualGateContext::new(&y_s, &fit_m, &cl, &st, &base_s, &w, true, 0.05);
+        let p_low = ctx_s.exact_stratified_tail(row.words(), false);
+        let p_low_comp = ctx_s.exact_stratified_tail(comp.words(), true);
+        assert_eq!(p_low.to_bits(), p_low_comp.to_bits());
+        assert_eq!((p_low - p_low_comp).abs(), 0.0);
+        assert_eq!(p_low.to_bits(), p_pos.to_bits());
     }
 }
