@@ -5,6 +5,7 @@
 //! may look at samples outside its training mask; that includes feature
 //! screening, which is why `screen` takes the mask.
 
+pub mod burden_neighborhood;
 pub mod eval;
 pub mod foldfile;
 pub mod gbt;
