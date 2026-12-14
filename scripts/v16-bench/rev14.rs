@@ -472,12 +472,16 @@ fn run_rev14_binary_block(
             arm_name: format!("{base}{name_suffix}"),
             family: "rev14".to_string(),
             feature_block: block_label.to_string(),
+            supervision: "binary_only".to_string(),
             ranked: *ranked,
             eval_at_shift_breakpoints: *shift_eval,
             oof_scores: vec![None; n],
             fold_null: vec![false; n_folds],
             fold_complexity: vec![0.0; n_folds],
             fold_fit_ms: vec![0.0; n_folds],
+            failed_folds: 0,
+            fallback_folds: 0,
+            fold_meta: Vec::new(),
             unavailable_reason: None,
         })
         .collect();
@@ -586,6 +590,42 @@ fn run_rev14_binary_block(
     }
 
     Ok(outputs)
+}
+
+/// Estimates a uniform non-dyadic dilution-plate log2 offset (such as `-0.321928`
+/// for `0.05 * 2^k` plates) strictly from `train` samples with both rounded `mic`
+/// and continuous `mic_log2_cont` values. Returns `0.0` on standard dyadic plates
+/// or mixed-plate cohorts so zero test-fold leakage can occur.
+fn training_plate_offset_log2(bundle: &CohortBundle, train: &Bits) -> f64 {
+    let mut offsets: Vec<f64> = train
+        .iter_ones()
+        .filter_map(|i| {
+            let s = &bundle.samples[i];
+            match (s.mic, s.mic_log2_cont) {
+                (Some(m), Some(cont)) if cont.is_finite() => Some(cont - f64::from(m.log2)),
+                _ => None,
+            }
+        })
+        .collect();
+    if offsets.is_empty() {
+        return 0.0;
+    }
+    offsets.sort_by(f64::total_cmp);
+    let mid = offsets.len() / 2;
+    let med = if offsets.len().is_multiple_of(2) {
+        0.5 * (offsets[mid - 1] + offsets[mid])
+    } else {
+        offsets[mid]
+    };
+    let max_dev = offsets
+        .iter()
+        .map(|&o| (o - med).abs())
+        .fold(0.0_f64, f64::max);
+    if med.abs() > 1e-4 && max_dev < 0.05 {
+        med
+    } else {
+        0.0
+    }
 }
 
 fn run_rev14_mic_arms(
@@ -699,6 +739,9 @@ fn run_rev14_mic_arms(
                 break;
             }
             let f0 = &fit.folds[0];
+            let plate_offset = training_plate_offset_log2(bundle, &fold.train);
+            let off = plate_offset;
+            let align_pred = |p: f64| if off != 0.0 { p + off } else { p };
             match arm_enum {
                 MicArm::Released => {
                     let trees = f0.released_trees.unwrap_or(0);
@@ -707,9 +750,10 @@ fn run_rev14_mic_arms(
                         "fold_id": fold.fold_id,
                         "trees": trees,
                         "min_support": fold.min_support,
+                        "plate_offset_log2": plate_offset,
                     }));
                     for i in fold.test.iter_ones() {
-                        oof_pred_log2[i] = fit.released[i];
+                        oof_pred_log2[i] = fit.released[i].map(align_pred);
                     }
                 }
                 MicArm::Aft => {
@@ -729,10 +773,11 @@ fn run_rev14_mic_arms(
                             "holdout_unit": a.holdout.unit,
                             "holdout_groups": a.holdout.groups,
                             "holdout_fallback": a.holdout.fallback,
+                            "plate_offset_log2": plate_offset,
                         }));
                     }
                     for i in fold.test.iter_ones() {
-                        oof_pred_log2[i] = fit.aft[i];
+                        oof_pred_log2[i] = fit.aft[i].map(align_pred);
                         oof_sigma[i] = sigma;
                     }
                 }
@@ -755,10 +800,11 @@ fn run_rev14_mic_arms(
                             "holdout_unit": l.holdout.unit,
                             "holdout_groups": l.holdout.groups,
                             "holdout_fallback": l.holdout.fallback,
+                            "plate_offset_log2": plate_offset,
                         }));
                     }
                     for i in fold.test.iter_ones() {
-                        oof_pred_log2[i] = fit.linear_aft_amr[i];
+                        oof_pred_log2[i] = fit.linear_aft_amr[i].map(align_pred);
                         oof_sigma[i] = sigma;
                     }
                 }
@@ -785,6 +831,7 @@ fn run_rev14_mic_arms(
                 use_normal_cdf: false,
                 fold_complexity,
                 fold_fit_ms,
+                fallback_folds: 0,
                 fold_meta,
                 unavailable_reason: None,
             });

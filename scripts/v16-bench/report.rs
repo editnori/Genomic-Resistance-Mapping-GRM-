@@ -4,6 +4,7 @@
 use crate::bundle::{CohortBundle, FoldPlan, FoldSummary};
 use crate::metrics::{
     BinaryArmOutput, BinaryArmReport, BreakpointShiftTable, MicArmOutput, MicArmReport,
+    PairedComparisons, PairedDeltaReport,
 };
 use anyhow::{Context, Result};
 use flate2::Compression;
@@ -48,6 +49,7 @@ pub struct CohortStats {
     pub n_sites: usize,
     pub has_tree: bool,
     pub breakpoint_log2: Option<f64>,
+    pub breakpoint_inclusive: bool,
     pub shift_breakpoints_log2: Vec<f64>,
     pub folds: Vec<FoldSummary>,
 }
@@ -72,6 +74,7 @@ pub struct BenchmarkReport {
     pub binary_results: Vec<BinaryArmReport>,
     pub mic_results: Vec<MicArmReport>,
     pub breakpoint_shift_results: Vec<BreakpointShiftTable>,
+    pub paired_comparisons: PairedComparisons,
     pub total_elapsed_ms: f64,
 }
 
@@ -160,6 +163,7 @@ pub fn build_cohort_stats(
         n_sites,
         has_tree: bundle.tree_newick.is_some(),
         breakpoint_log2: bundle.manifest.breakpoint_log2,
+        breakpoint_inclusive: bundle.breakpoint_inclusive,
         shift_breakpoints_log2: shift_breakpoints.to_vec(),
         folds: bundle.fold_summaries(plan),
     }
@@ -249,10 +253,12 @@ pub fn render_summary_markdown(report: &BenchmarkReport) -> String {
         );
     }
     if let Some(bp) = c.breakpoint_log2 {
+        let op = if c.breakpoint_inclusive { ">=" } else { ">" };
         let _ = writeln!(
             s,
-            "- **Primary breakpoint:** log2 = {:.3} ({:.4} mg/L)",
+            "- **Primary breakpoint:** log2 = {:.3} (`MIC {} {:.4} mg/L`)",
             bp,
+            op,
             2.0_f64.powf(bp)
         );
     }
@@ -277,18 +283,26 @@ pub fn render_summary_markdown(report: &BenchmarkReport) -> String {
         let _ = writeln!(s);
         let _ = writeln!(
             s,
-            "| Arm | Block | BA | AUROC | AUPRC | F1 | Sens | Spec | VME | ME | MCC | Fit (ms) |"
+            "| Arm | Supervision | Block | BA | AUROC | AUPRC | F1 | Sens | Spec | VME | ME | MCC | Fit (ms) |"
         );
         let _ = writeln!(
             s,
-            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+            "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
         );
+        let mut fallback_bin: Vec<String> = Vec::new();
         for row in ok_bin {
             let m = row.metrics.as_ref().expect("filtered");
+            if row.fallback_folds > 0 || row.status == "fallback" {
+                fallback_bin.push(format!(
+                    "`{}` ({}, {} fallback fold(s))",
+                    row.arm, row.status, row.fallback_folds
+                ));
+            }
             let _ = writeln!(
                 s,
-                "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
                 row.arm,
+                row.supervision,
                 row.feature_block,
                 fmt_f(m.ba),
                 fmt_opt(m.auroc),
@@ -303,6 +317,15 @@ pub fn render_summary_markdown(report: &BenchmarkReport) -> String {
             );
         }
         let _ = writeln!(s);
+        if !fallback_bin.is_empty() {
+            let _ = writeln!(
+                s,
+                "> **Fallback note:** {} fell back on one or more outer folds; arms with \
+                 `status=fallback` (all folds fell back) are excluded from Best v16 selection.",
+                fallback_bin.join(", ")
+            );
+            let _ = writeln!(s);
+        }
     }
 
     // Table 2: Quantitative MIC regression.
@@ -312,31 +335,245 @@ pub fn render_summary_markdown(report: &BenchmarkReport) -> String {
         .filter(|r| r.metrics.is_some())
         .collect();
     if !ok_mic.is_empty() {
+        let has_int_grid = ok_mic.iter().any(|r| {
+            r.metrics
+                .as_ref()
+                .is_some_and(|m| m.rmse_censored_integer_grid.is_some())
+        });
         let _ = writeln!(s, "## Quantitative MIC Regression (Out-of-Fold)");
+        let _ = writeln!(s);
+        if has_int_grid {
+            let _ = writeln!(
+                s,
+                "| Arm | Block | RMSE (cens) | RMSE (int) | RMSE (exact) | RMSE (>right) | EA±1 (exact) | EA±1 (all) | EA±1 (int) | Interval NLL | NLL Family | Conv | Fit (ms) |"
+            );
+            let _ = writeln!(
+                s,
+                "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :---: | ---: |"
+            );
+        } else {
+            let _ = writeln!(
+                s,
+                "| Arm | Block | RMSE (cens) | RMSE (exact) | RMSE (>right) | EA±1 (exact) | EA±1 (all) | Interval NLL | NLL Family | Conv | Fit (ms) |"
+            );
+            let _ = writeln!(
+                s,
+                "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- | :---: | ---: |"
+            );
+        }
+        let mut any_non_converged = false;
+        let mut any_interval_nll = false;
+        let mut fallback_mic: Vec<String> = Vec::new();
+        for row in ok_mic {
+            let m = row.metrics.as_ref().expect("filtered");
+            if m.interval_nll.is_some() {
+                any_interval_nll = true;
+            }
+            if row.fallback_folds > 0 || row.status == "fallback" {
+                fallback_mic.push(format!(
+                    "`{}` ({}, {} fallback fold(s))",
+                    row.arm, row.status, row.fallback_folds
+                ));
+            }
+            let conv_cell = match row.all_folds_converged {
+                Some(true) => "yes",
+                Some(false) => {
+                    any_non_converged = true;
+                    "NO (!)"
+                }
+                None => "—",
+            };
+            let nll_fam = m.interval_nll_family.as_deref().unwrap_or("—");
+            if has_int_grid {
+                let _ = writeln!(
+                    s,
+                    "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                    row.arm,
+                    row.feature_block,
+                    fmt_f(m.rmse_censored),
+                    fmt_opt(m.rmse_censored_integer_grid),
+                    fmt_opt(m.rmse_exact),
+                    fmt_opt(m.rmse_right_censored),
+                    fmt_opt(m.ea_exact),
+                    fmt_f(m.ea_all),
+                    fmt_opt(m.ea_all_integer_grid),
+                    fmt_opt(m.interval_nll),
+                    nll_fam,
+                    conv_cell,
+                    fmt_ms(row.fit_ms),
+                );
+            } else {
+                let _ = writeln!(
+                    s,
+                    "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                    row.arm,
+                    row.feature_block,
+                    fmt_f(m.rmse_censored),
+                    fmt_opt(m.rmse_exact),
+                    fmt_opt(m.rmse_right_censored),
+                    fmt_opt(m.ea_exact),
+                    fmt_f(m.ea_all),
+                    fmt_opt(m.interval_nll),
+                    nll_fam,
+                    conv_cell,
+                    fmt_ms(row.fit_ms),
+                );
+            }
+        }
+        let _ = writeln!(s);
+        if any_interval_nll {
+            let _ = writeln!(
+                s,
+                "> **Interval NLL note:** `interval_nll` is only comparable within the same \
+                 likelihood family (`gaussian_continuous` vs `logistic_integer`)."
+            );
+            let _ = writeln!(s);
+        }
+        if any_non_converged {
+            let _ = writeln!(
+                s,
+                "> **Convergence note:** Arms marked `NO (!)` did not converge on all outer folds \
+                 and are excluded from Best v16 selection."
+            );
+            let _ = writeln!(s);
+        }
+        if !fallback_mic.is_empty() {
+            let _ = writeln!(
+                s,
+                "> **Fallback note:** {} fell back to an auxiliary baseline on one or more outer \
+                 folds; arms with `status=fallback` (all folds fell back) are excluded from Best \
+                 v16 selection.",
+                fallback_mic.join(", ")
+            );
+            let _ = writeln!(s);
+        }
+    }
+
+    // Paired v16 vs rev14 bootstrap 95% CI comparisons.
+    let pc = &report.paired_comparisons;
+    if !pc.binary_vs_best_rev14.is_empty()
+        || pc.best_mic_assisted_binary_vs_rev14_aft.is_some()
+        || !pc.mic_vs_best_rev14.is_empty()
+    {
+        let _ = writeln!(
+            s,
+            "## Paired Head-to-Head Comparisons (Stratified 95% Bootstrap CI)"
+        );
+        let _ = writeln!(s);
+        if let Some(b) = &pc.best_v16_binary_vs_best_rev14 {
+            let ps = if b.post_selection_adjusted {
+                ", post-selection adjusted"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                s,
+                "- **Best Binary-Only v16 vs Best rev14:** `{}` vs `{}` — ΔBA = {:+.4} (95% CI [{:+.4}, {:+.4}], n={}, {} replicates, unit={}{ps})",
+                b.v16_arm,
+                b.rev14_arm,
+                b.delta,
+                b.ci95_low,
+                b.ci95_high,
+                b.n_paired,
+                b.n_bootstrap,
+                b.resampling_unit,
+            );
+        }
+        if let Some(ma) = &pc.best_mic_assisted_binary_vs_rev14_aft {
+            let ps = if ma.post_selection_adjusted {
+                ", post-selection adjusted"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                s,
+                "- **Best MIC-Assisted v16 Binary vs Best rev14 AFT:** `{}` vs `{}` — ΔBA = {:+.4} (95% CI [{:+.4}, {:+.4}], n={}, {} replicates, unit={}{ps})",
+                ma.v16_arm,
+                ma.rev14_arm,
+                ma.delta,
+                ma.ci95_low,
+                ma.ci95_high,
+                ma.n_paired,
+                ma.n_bootstrap,
+                ma.resampling_unit,
+            );
+        }
+        if let Some(m) = &pc.best_v16_mic_vs_best_rev14 {
+            let ps = if m.post_selection_adjusted {
+                ", post-selection adjusted"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                s,
+                "- **Best Converged v16 MIC vs Best rev14:** `{}` vs `{}` — ΔRMSE(c) = {:+.4} (95% CI [{:+.4}, {:+.4}], n={}, {} replicates, unit={}{ps}; negative favors v16)",
+                m.v16_arm,
+                m.rev14_arm,
+                m.delta,
+                m.ci95_low,
+                m.ci95_high,
+                m.n_paired,
+                m.n_bootstrap,
+                m.resampling_unit,
+            );
+        }
+        if !pc.disqualified_non_converged_mic_arms.is_empty() {
+            let _ = writeln!(
+                s,
+                "- **Disqualified non-converged MIC arm(s):** {}",
+                pc.disqualified_non_converged_mic_arms
+                    .iter()
+                    .map(|a| format!("`{a}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         let _ = writeln!(s);
         let _ = writeln!(
             s,
-            "| Arm | Block | RMSE (cens) | RMSE (exact) | RMSE (>right) | EA±1 (exact) | EA±1 (all) | Interval NLL | Fit (ms) |"
+            "| Metric | v16 Arm | rev14 Baseline | v16 | rev14 | Δ (v16 − rev14) | 95% Bootstrap CI | 0 Excluded | Unit | Post-Sel | Conv |"
         );
         let _ = writeln!(
             s,
-            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+            "| :--- | :--- | :--- | ---: | ---: | ---: | :---: | :---: | :--- | :---: | :---: |"
         );
-        for row in ok_mic {
-            let m = row.metrics.as_ref().expect("filtered");
+        let write_delta_row = |dst: &mut String, label: &str, r: &PairedDeltaReport| {
+            let conv = match r.v16_all_folds_converged {
+                Some(true) => "yes",
+                Some(false) => "NO (!)",
+                None => "—",
+            };
+            let sig = if r.excludes_zero { "yes" } else { "no" };
+            let ps = if r.post_selection_adjusted {
+                "yes"
+            } else {
+                "no"
+            };
             let _ = writeln!(
-                s,
-                "| `{}` | {} | {} | {} | {} | {} | {} | {} | {} |",
-                row.arm,
-                row.feature_block,
-                fmt_f(m.rmse_censored),
-                fmt_opt(m.rmse_exact),
-                fmt_opt(m.rmse_right_censored),
-                fmt_opt(m.ea_exact),
-                fmt_f(m.ea_all),
-                fmt_opt(m.interval_nll),
-                fmt_ms(row.fit_ms),
+                dst,
+                "| {} | `{}` | `{}` | {} | {} | {:+.4} | [{:+.4}, {:+.4}] | {} | {} | {} | {} |",
+                label,
+                r.v16_arm,
+                r.rev14_arm,
+                fmt_f(r.v16_value),
+                fmt_f(r.rev14_value),
+                r.delta,
+                r.ci95_low,
+                r.ci95_high,
+                sig,
+                r.resampling_unit,
+                ps,
+                conv,
             );
+        };
+        for r in &pc.binary_vs_best_rev14 {
+            write_delta_row(&mut s, "ΔBA (binary-only)", r);
+        }
+        if let Some(ma) = &pc.best_mic_assisted_binary_vs_rev14_aft {
+            write_delta_row(&mut s, "ΔBA (MIC-assisted)", ma);
+        }
+        for r in &pc.mic_vs_best_rev14 {
+            write_delta_row(&mut s, "ΔRMSE(c)", r);
         }
         let _ = writeln!(s);
     }
@@ -405,12 +642,17 @@ pub fn render_summary_markdown(report: &BenchmarkReport) -> String {
         .filter(|r| r.metrics.is_none())
         .collect();
     if !unavail_bin.is_empty() || !unavail_mic.is_empty() {
-        let _ = writeln!(s, "## Unavailable / Pending Arms");
+        let _ = writeln!(s, "## Unavailable / Errored / Pending Arms");
         let _ = writeln!(s);
         for row in unavail_bin {
+            let tag = if row.status == "error" {
+                format!("ERROR, {} failed fold(s)", row.failed_folds)
+            } else {
+                row.status.clone()
+            };
             let _ = writeln!(
                 s,
-                "- `{}` (binary, {}): {}",
+                "- `{}` (binary, {}, {tag}): {}",
                 row.arm,
                 row.feature_block,
                 row.unavailable_reason.as_deref().unwrap_or("unavailable")
@@ -419,9 +661,10 @@ pub fn render_summary_markdown(report: &BenchmarkReport) -> String {
         for row in unavail_mic {
             let _ = writeln!(
                 s,
-                "- `{}` (mic, {}): {}",
+                "- `{}` (mic, {}, {}): {}",
                 row.arm,
                 row.feature_block,
+                row.status,
                 row.unavailable_reason.as_deref().unwrap_or("unavailable")
             );
         }
@@ -446,7 +689,7 @@ pub fn write_oof_predictions(
 
     let active_bin: Vec<&BinaryArmOutput> = binary_outputs
         .iter()
-        .filter(|a| a.unavailable_reason.is_none())
+        .filter(|a| a.unavailable_reason.is_none() && a.failed_folds == 0)
         .collect();
     let active_mic: Vec<&MicArmOutput> = mic_outputs
         .iter()

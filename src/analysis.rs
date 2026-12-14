@@ -769,29 +769,6 @@ fn analyze_dataset_as(
     if experiment_arm_active() {
         return Ok(None);
     }
-    if let (Some(bcfg), Some(inputs), Some(dict)) = (
-        bundle_cfg.as_ref(),
-        bundle_inputs.as_ref(),
-        bundle_dict.as_ref(),
-    ) {
-        crate::learn::bundle_report::write_drawn_reports(
-            bcfg,
-            dict,
-            inputs.tied_universe_policy,
-            &spec.id,
-            &spec.species_slug,
-            &spec.antibiotic,
-            &ds.x,
-            &ds.y,
-            &groups,
-            &duplicates,
-            min_support,
-            cfg,
-            &out.splits,
-            &out.fold_models,
-            &out.finals,
-        )?;
-    }
 
     // Catalog baseline: the same calls in every split, since nothing trains.
     let truth = &resistant;
@@ -1003,22 +980,30 @@ fn analyze_dataset_as(
         fold_models: fold_models(out.fold_models, &ds.x),
         seconds: started.elapsed().as_secs_f64(),
     };
-    // Nested selective calling (`learn::selective`) and burden/neighborhood
-    // (`learn::burden_neighborhood`) experiments, both off by default: write
-    // zero-ID companion files recording run settings and the companion report's
+    // Nested selective calling (`learn::selective`), burden/neighborhood
+    // (`learn::burden_neighborhood`), and masked feature-bundle
+    // (`learn::bundle_report`) experiments, all off by default: write zero-ID
+    // companion files recording run settings and the companion report's
     // seconds-stripped SHA-256, and change no fit, report, or EVALUATION_REVISION.
-    if crate::learn::selective::enabled() || crate::learn::burden_neighborhood::exp_enabled() {
+    if crate::learn::selective::enabled()
+        || crate::learn::burden_neighborhood::exp_enabled()
+        || bundle_cfg.is_some()
+    {
         let report_bytes = serde_json::to_vec(&report)?;
         let report_val: serde_json::Value = serde_json::from_slice(&report_bytes)?;
         let report_sha = crate::learn::selective::strip_seconds_sha256(&report_val);
-        let genomes: Vec<String> = rows.iter().map(|p| p.genome_id.clone()).collect();
-        if crate::learn::selective::enabled() {
-            crate::learn::selective::record_drawn(
-                layout,
+        if let (Some(bcfg), Some(inputs), Some(dict)) = (
+            bundle_cfg.as_ref(),
+            bundle_inputs.as_ref(),
+            bundle_dict.as_ref(),
+        ) {
+            crate::learn::bundle_report::write_drawn_reports(
+                bcfg,
+                dict,
+                inputs.tied_universe_policy,
                 &spec.id,
                 &spec.species_slug,
                 &spec.antibiotic,
-                &genomes,
                 &ds.x,
                 &ds.y,
                 &groups,
@@ -1026,23 +1011,45 @@ fn analyze_dataset_as(
                 min_support,
                 cfg,
                 &report.splits,
+                &report.fold_models.splits,
+                &report.models,
                 Some(report_sha.clone()),
             )?;
         }
-        if crate::learn::burden_neighborhood::exp_enabled() {
-            crate::learn::burden_neighborhood::record_drawn(
-                &spec.id,
-                &spec.species_slug,
-                &spec.antibiotic,
-                &genomes,
-                &ds.x,
-                &ds.y,
-                &groups,
-                min_support,
-                cfg,
-                &report.splits,
-                Some(report_sha),
-            )?;
+        if crate::learn::selective::enabled() || crate::learn::burden_neighborhood::exp_enabled() {
+            let genomes: Vec<String> = rows.iter().map(|p| p.genome_id.clone()).collect();
+            if crate::learn::selective::enabled() {
+                crate::learn::selective::record_drawn(
+                    layout,
+                    &spec.id,
+                    &spec.species_slug,
+                    &spec.antibiotic,
+                    &genomes,
+                    &ds.x,
+                    &ds.y,
+                    &groups,
+                    &report.kset_duplicates,
+                    min_support,
+                    cfg,
+                    &report.splits,
+                    Some(report_sha.clone()),
+                )?;
+            }
+            if crate::learn::burden_neighborhood::exp_enabled() {
+                crate::learn::burden_neighborhood::record_drawn(
+                    &spec.id,
+                    &spec.species_slug,
+                    &spec.antibiotic,
+                    &genomes,
+                    &ds.x,
+                    &ds.y,
+                    &groups,
+                    min_support,
+                    cfg,
+                    &report.splits,
+                    Some(report_sha),
+                )?;
+            }
         }
     }
     Ok(Some(report))
@@ -1464,28 +1471,6 @@ pub fn evaluate_fold_file_with_studies(
         cfg,
     )
     .with_context(|| format!("fold file {}", fold_file.display()))?;
-    if let (Some(bcfg), Some(inputs), Some(dict)) = (
-        bundle_cfg.as_ref(),
-        bundle_inputs.as_ref(),
-        bundle_dict.as_ref(),
-    ) {
-        crate::learn::bundle_report::write_assigned_report(
-            bcfg,
-            dict,
-            inputs.tied_universe_policy,
-            &spec.id,
-            slug,
-            &spec.antibiotic,
-            &loaded.sha256,
-            &e.ds.x,
-            &e.ds.y,
-            &e.groups,
-            &e.duplicates,
-            &roles,
-            cfg,
-            &assigned,
-        )?;
-    }
     if let Some(dir) = crate::learn::settings::folds_dir() {
         crate::learn::settings::write_assigned_folds(
             dir,
@@ -1533,9 +1518,38 @@ pub fn evaluate_fold_file_with_studies(
         seconds: started.elapsed().as_secs_f64(),
     };
     let result_bytes = serde_json::to_vec(&result)?;
-    if crate::learn::selective::enabled() || crate::learn::burden_neighborhood::exp_enabled() {
+    if crate::learn::selective::enabled()
+        || crate::learn::burden_neighborhood::exp_enabled()
+        || bundle_cfg.is_some()
+    {
         let result_val: serde_json::Value = serde_json::from_slice(&result_bytes)?;
         let companion_sha = crate::learn::selective::strip_seconds_sha256(&result_val);
+        if let (Some(bcfg), Some(inputs), Some(dict)) = (
+            bundle_cfg.as_ref(),
+            bundle_inputs.as_ref(),
+            bundle_dict.as_ref(),
+        ) {
+            crate::learn::bundle_report::write_assigned_report(
+                bcfg,
+                dict,
+                inputs.tied_universe_policy,
+                &spec.id,
+                slug,
+                &spec.antibiotic,
+                &loaded.sha256,
+                &e.ds.x,
+                &e.ds.y,
+                &e.groups,
+                &e.duplicates,
+                &roles,
+                &assigned.fold_models,
+                &result.split,
+                &assigned.tested,
+                result.min_support,
+                cfg,
+                Some(companion_sha.clone()),
+            )?;
+        }
         if crate::learn::selective::enabled() {
             crate::learn::selective::record_assigned(
                 layout,
@@ -3518,7 +3532,32 @@ fn analyze_species_as(
                                 )
                             }));
                     let bundle_cfg = crate::learn::bundle_report::learn_config();
-                    if (need_selective || need_burden || bundle_cfg.is_some())
+                    let need_bundle = bundle_cfg.as_ref().is_some_and(|bcfg| {
+                        let mut schemes: Vec<&str> = existing["splits"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|s| s["unavailable_reason"].is_null())
+                            .filter_map(|s| s["scheme"].as_str())
+                            .collect();
+                        if !c.meets_min_class || schemes.is_empty() {
+                            return true;
+                        }
+                        schemes.push("final");
+                        !report_min_support.is_some_and(|ms| {
+                            crate::learn::bundle_report::outputs_exist_drawn_matching(
+                                &bcfg.out_dir,
+                                &spec.id,
+                                cfg.seed,
+                                &schemes,
+                                &report_sha,
+                                cfg.screened_features,
+                                ms as usize,
+                            )
+                        })
+                    });
+                    let bundle_cfg = bundle_cfg.filter(|_| need_bundle);
+                    if (need_selective || need_burden || need_bundle)
                         && let Some(e) = eval_inputs(&input, spec)?
                     {
                         let genomes: Vec<String> =
@@ -3538,7 +3577,7 @@ fn analyze_species_as(
                             .as_ref()
                             .map(|inputs| inputs.dictionary(&e.ds.x))
                             .transpose()?;
-                        let evaluated = if need_selective || bundle_cfg.is_some() {
+                        let evaluated = if need_selective || need_bundle {
                             Some(eval::evaluate(
                                 &spec.id,
                                 &e.ds.x,
@@ -3574,6 +3613,7 @@ fn analyze_species_as(
                                 &out.splits,
                                 &out.fold_models,
                                 &out.finals,
+                                Some(report_sha.clone()),
                             )?;
                             eprintln!("    {}: report current, bundle reports written", spec.id);
                         }
@@ -3700,6 +3740,20 @@ fn analyze_species_as(
                         removed_burden,
                         if removed_burden == 1 { "file" } else { "files" }
                     );
+                }
+                if let Some(bcfg) = crate::learn::bundle_report::learn_config() {
+                    let removed = crate::learn::bundle_report::remove_dataset_outputs(
+                        &bcfg.out_dir,
+                        &spec.id,
+                    )?;
+                    if removed > 0 {
+                        eprintln!(
+                            "    {}: removed {} earlier bundle {}",
+                            spec.id,
+                            removed,
+                            if removed == 1 { "file" } else { "files" }
+                        );
+                    }
                 }
             }
         }
@@ -8555,7 +8609,7 @@ mod tests {
         write_mic_writer_files(&dir);
     }
 
-    // --- Integrated tests from neon01 ---
+    // --- Integrated v16 staged-resid tests ---
     /// SYNTHETIC cohort for staged-residual end-to-end wiring tests:
     /// 480 genomes across 4 studies (120/study) and 16 lineages (each lineage
     /// spanning all 4 studies). Writes AMRFinderPlus tables with 2 concepts
@@ -8935,7 +8989,7 @@ mod tests {
         assert!(format!("{err:#}").contains("matches 0 of"), "{err:#}");
     }
 
-    // --- Integrated tests from neon02 ---
+    // --- Integrated v16 burden-neighborhood tests ---
     /// `--exp-burden` preserves `EVALUATION_REVISION == 14` and leaves rev14
     /// `DatasetReport` and `FoldFileResult` outputs byte-for-byte unchanged
     /// (seconds stripped), while emitting zero-ID companion burden JSON files
@@ -9102,7 +9156,7 @@ mod tests {
         assert!(ff_doc["fold_file_sha256"].is_string());
     }
 
-    // --- Integrated tests from neon03 ---
+    // --- Integrated v16 delta-mic-sister tests ---
     #[test]
     fn the_delta_mic_experiment_writes_one_result_per_dataset_and_preserves_rev14() {
         let dir = tempfile::tempdir().unwrap();
@@ -9210,7 +9264,7 @@ mod tests {
         assert!(json2["report"].is_null());
     }
 
-    // --- Integrated tests from neon05 ---
+    // --- Integrated v16 tobit-mic tests ---
     #[test]
     fn tobit_plan_species_reads_site_and_quality_files_and_writes_report() {
         let dir = tempfile::tempdir().unwrap();

@@ -56,6 +56,10 @@ pub const DEFAULT_SCALE_FACTORS: &[f64] = &[20.0, 19.0, 10.0, 1000.0];
 /// for reserve-drug ECOFF PPV audits (CRyPTIC UKMYC empirical repeatability).
 pub const DEFAULT_SIGMA_LAB: f64 = 0.85;
 
+/// Default minimum-cell suppression threshold applied by
+/// [`ForensicsReport::redacted_aggregate`] and [`AuditConfig::redact_ids`].
+pub const DEFAULT_MIN_CELL: usize = 5;
+
 const MIN_STRATUM_RECORDS: usize = 5;
 const DISC_ZONE_MIN_MM: i32 = 6;
 const DISC_ZONE_MAX_MM: i32 = 50;
@@ -66,6 +70,11 @@ const ETEST_HALF_STEP_INTS: &[i32] = &[6, 12, 24, 48];
 
 /// Standard power-of-2 panel or gradient-strip ceiling concentrations (mg/L).
 const STANDARD_CEILINGS: &[f64] = &[8.0, 16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0];
+
+/// Plausible clinical 1x log2 MIC range (`[-6, 6]`, i.e. `0.015625..=64` mg/L)
+/// used to score scale-multiplier candidates when no clean 1x baseline exists.
+const CLINICAL_MIC_LOG2_MIN: f64 = -6.0;
+const CLINICAL_MIC_LOG2_MAX: f64 = 6.0;
 
 fn default_censor() -> Censor {
     Censor::Exact
@@ -135,34 +144,9 @@ impl AuditRecord {
     /// censoring-step semantics of `crate::curate::parse_mic` (`<=` at `step`,
     /// `<` at `step - 1`, `>` at `step`, `>=` at `step - 1`).
     pub fn to_curate_mic(&self) -> Option<Mic> {
-        let val = self.parsed_val.filter(|v| *v > 0.0 && v.is_finite())?;
-        let step = val.log2().round() as i32;
+        let val = self.parsed_val?;
         let (sign, _) = split_mic_sign(&self.raw_mic_str);
-        let mic = match self.censor {
-            Censor::Exact => Mic {
-                log2: step,
-                censor: Censor::Exact,
-            },
-            Censor::AtMost => {
-                let adj = if sign == "<" { step - 1 } else { step };
-                Mic {
-                    log2: adj,
-                    censor: Censor::AtMost,
-                }
-            }
-            Censor::Above => {
-                let adj = if matches!(sign, ">=" | "=>" | "≥") {
-                    step - 1
-                } else {
-                    step
-                };
-                Mic {
-                    log2: adj,
-                    censor: Censor::Above,
-                }
-            }
-        };
-        Some(mic)
+        curate_mic_from_val(val, self.censor, sign)
     }
 
     fn normalized_method(&self) -> String {
@@ -172,6 +156,42 @@ impl AuditRecord {
     fn stratum_key(&self) -> (String, String) {
         (self.group.trim().to_string(), self.normalized_method())
     }
+}
+
+/// Convert a positive finite MIC value, [`crate::curate::Censor`], and raw
+/// inequality sign into [`crate::curate::Mic`] using the exact step rules of
+/// `crate::curate::parse_mic` (`<=` at `step`, `<` at `step - 1`, `>` at
+/// `step`, `>=` at `step - 1`).
+fn curate_mic_from_val(val: f64, censor: Censor, raw_sign: &str) -> Option<Mic> {
+    if !(val > 0.0 && val.is_finite()) {
+        return None;
+    }
+    let step = val.log2().round() as i32;
+    let mic = match censor {
+        Censor::Exact => Mic {
+            log2: step,
+            censor: Censor::Exact,
+        },
+        Censor::AtMost => {
+            let adj = if raw_sign == "<" { step - 1 } else { step };
+            Mic {
+                log2: adj,
+                censor: Censor::AtMost,
+            }
+        }
+        Censor::Above => {
+            let adj = if matches!(raw_sign, ">=" | "=>" | "≥") {
+                step - 1
+            } else {
+                step
+            };
+            Mic {
+                log2: adj,
+                censor: Censor::Above,
+            }
+        }
+    };
+    Some(mic)
 }
 
 /// Split an optional leading inequality operator from a raw MIC string.
@@ -354,10 +374,20 @@ fn unique_sorted_f64(vals: &[f64]) -> Vec<f64> {
     out
 }
 
+#[cfg(test)]
 fn is_explained_by_scale_shift(vals: &[f64]) -> bool {
+    is_explained_by_scale_shift_with_factors(vals, DEFAULT_SCALE_FACTORS)
+}
+
+fn is_explained_by_scale_shift_with_factors(vals: &[f64], candidate_factors: &[f64]) -> bool {
     if vals.len() < MIN_STRATUM_RECORDS {
         return false;
     }
+    let factors: &[f64] = if candidate_factors.is_empty() {
+        DEFAULT_SCALE_FACTORS
+    } else {
+        candidate_factors
+    };
     let raw_on_grid = vals
         .iter()
         .filter(|&&v| is_standard_power_of_two_mic(v))
@@ -366,7 +396,10 @@ fn is_explained_by_scale_shift(vals: &[f64]) -> bool {
     if raw_on_grid >= 0.85 {
         return false;
     }
-    for &f in DEFAULT_SCALE_FACTORS {
+    for &f in factors {
+        if !(f > 0.0 && f.is_finite() && (f - 1.0).abs() > 1e-9) {
+            continue;
+        }
         let snapped = vals
             .iter()
             .filter(|&&v| is_standard_power_of_two_mic(v / f))
@@ -418,8 +451,19 @@ pub struct DiscZoneFinding {
 /// Detect strata where disc-diffusion zone diameters (integers in `6..=50` mm)
 /// were entered into a numeric MIC column (e.g. Poland `AGAR DILUTION` rows
 /// with integer `6..36` mm zones and `r = -0.955` vs WGS resistance, or
-/// unlabeled `6..32` mm zones mixed into blank-method cohorts).
+/// unlabeled `6..32` mm zones mixed into blank-method cohorts), using
+/// [`DEFAULT_SCALE_FACTORS`] to avoid confusing scale-shifted MICs for zones.
 pub fn detect_mislabeled_disc_zones(records: &[AuditRecord]) -> Vec<DiscZoneFinding> {
+    detect_mislabeled_disc_zones_with_factors(records, DEFAULT_SCALE_FACTORS)
+}
+
+/// Detect strata where disc-diffusion zone diameters were entered into a
+/// numeric MIC column, excluding strata explained by any multiplier in
+/// `candidate_factors` (defaulting to [`DEFAULT_SCALE_FACTORS`] when empty).
+pub fn detect_mislabeled_disc_zones_with_factors(
+    records: &[AuditRecord],
+    candidate_factors: &[f64],
+) -> Vec<DiscZoneFinding> {
     let mut strata: BTreeMap<(String, String), Vec<&AuditRecord>> = BTreeMap::new();
     for rec in records {
         strata.entry(rec.stratum_key()).or_default().push(rec);
@@ -500,7 +544,9 @@ pub fn detect_mislabeled_disc_zones(records: &[AuditRecord]) -> Vec<DiscZoneFind
 
         // Do not confuse clean scale-shifted MICs (e.g. 10, 20, 40) without
         // inverted polarity for disc zones.
-        if !inverted_polarity && is_explained_by_scale_shift(&all_vals) {
+        if !inverted_polarity
+            && is_explained_by_scale_shift_with_factors(&all_vals, candidate_factors)
+        {
             continue;
         }
 
@@ -660,7 +706,13 @@ impl ReferenceBaseline {
 /// When clean 1x baseline strata are present in `records`, power-of-2
 /// equivalent candidates (such as `20.0` vs `10.0`) are disambiguated by
 /// minimizing log2 median offset against the clean baseline (matched by SIR
-/// class when available). Otherwise ties break by `candidate_factors` order.
+/// class when available). Without a clean baseline, candidates are ranked
+/// deterministically by 2-fold grid alignment (snapped share, median and mean
+/// distance to canonical `2^k` dilutions), alignment with the plausible
+/// clinical 1x MIC range (`[-6, 6]` log2, i.e. `0.015625..=64` mg/L), and
+/// parsimony (preferring the smaller multiplier such as `10.0` over `20.0`
+/// when `val / 10` already lands cleanly on exact powers of 2 within clinical
+/// range) before falling back to `candidate_factors` order.
 pub fn detect_scale_multiplier(
     records: &[AuditRecord],
     candidate_factors: &[f64],
@@ -683,11 +735,26 @@ pub fn detect_scale_multiplier(
         strata.entry(rec.stratum_key()).or_default().push(rec);
     }
 
-    // Pass 1: build clean 1x reference baseline from on-grid strata.
+    // Pass 1: build clean 1x reference baseline from on-grid strata,
+    // excluding strata already flagged for implicit ceiling pileups or ordinal
+    // SIR codes so one corruption cannot bias baseline disambiguation for another.
+    let corrupted_baseline_strata: BTreeSet<(String, String)> =
+        detect_implicit_ceiling_with_factors(records, &factors)
+            .into_iter()
+            .map(|f| (f.group, f.method))
+            .chain(
+                detect_ordinal_sir_codes(records)
+                    .into_iter()
+                    .map(|f| (f.group, f.method)),
+            )
+            .collect();
     let mut ref_all = Vec::new();
     let mut ref_s = Vec::new();
     let mut ref_r = Vec::new();
-    for rows in strata.values() {
+    for (key, rows) in &strata {
+        if corrupted_baseline_strata.contains(key) {
+            continue;
+        }
         let numeric: Vec<&AuditRecord> = rows
             .iter()
             .copied()
@@ -759,35 +826,80 @@ pub fn detect_scale_multiplier(
         let raw_mean_dist =
             vals.iter().map(|&v| log2_grid_distance(v)).sum::<f64>() / vals.len() as f64;
 
+        fn quant_score(x: f64) -> i64 {
+            (x * 1e6).round() as i64
+        }
+
         struct CandidateEval {
             idx: usize,
             factor: f64,
             snapped_fraction: f64,
+            snapped_median_dist: f64,
             snapped_mean_dist: f64,
+            in_range_fraction: f64,
+            out_of_range_penalty: f64,
             ref_offset: Option<f64>,
+        }
+
+        impl CandidateEval {
+            fn rank_key(&self) -> (i64, i64, i64, i64, i64, u8, i64) {
+                let (ref_miss, ref_q) = match self.ref_offset {
+                    Some(o) => (0, quant_score(o)),
+                    None => (1, i64::MAX),
+                };
+                (
+                    -quant_score(self.snapped_fraction),
+                    quant_score(self.snapped_median_dist),
+                    quant_score(self.snapped_mean_dist),
+                    -quant_score(self.in_range_fraction),
+                    quant_score(self.out_of_range_penalty),
+                    ref_miss,
+                    ref_q,
+                )
+            }
         }
 
         let mut candidates = Vec::new();
         for (idx, &factor) in factors.iter().enumerate() {
             let shifted: Vec<f64> = vals.iter().map(|&v| v / factor).collect();
+            let dists: Vec<f64> = shifted.iter().map(|&v| log2_grid_distance(v)).collect();
             let snapped_fraction = shifted
                 .iter()
                 .filter(|&&v| is_standard_power_of_two_mic(v))
                 .count() as f64
                 / shifted.len() as f64;
-            let snapped_mean_dist =
-                shifted.iter().map(|&v| log2_grid_distance(v)).sum::<f64>() / shifted.len() as f64;
+            let snapped_mean_dist = dists.iter().sum::<f64>() / dists.len() as f64;
+            let snapped_median_dist = median_f64(&dists).unwrap_or(snapped_mean_dist);
 
             if snapped_fraction >= 0.85
                 && snapped_fraction - raw_on_grid >= 0.40
                 && snapped_mean_dist < raw_mean_dist * 0.5
                 && snapped_mean_dist <= 0.05
             {
+                let lo = CLINICAL_MIC_LOG2_MIN - 1e-9;
+                let hi = CLINICAL_MIC_LOG2_MAX + 1e-9;
+                let mut in_range_count = 0usize;
+                let mut penalty_sum = 0.0;
+                for &v in &shifted {
+                    let lv = v.log2();
+                    if (lo..=hi).contains(&lv) {
+                        in_range_count += 1;
+                    } else {
+                        penalty_sum += (CLINICAL_MIC_LOG2_MIN - lv).max(0.0)
+                            + (lv - CLINICAL_MIC_LOG2_MAX).max(0.0);
+                    }
+                }
+                let in_range_fraction = in_range_count as f64 / shifted.len() as f64;
+                let out_of_range_penalty = penalty_sum / shifted.len() as f64;
+
                 candidates.push(CandidateEval {
                     idx,
                     factor,
                     snapped_fraction,
+                    snapped_median_dist,
                     snapped_mean_dist,
+                    in_range_fraction,
+                    out_of_range_penalty,
                     ref_offset: baseline.offset_for(&numeric, factor),
                 });
             }
@@ -814,9 +926,18 @@ pub fn detect_scale_multiplier(
             })
             .collect();
 
-        top.sort_by(|a, b| match (a.ref_offset, b.ref_offset) {
-            (Some(oa), Some(ob)) if (oa - ob).abs() > 0.15 => oa.total_cmp(&ob),
-            _ => a.idx.cmp(&b.idx),
+        // When clean 1x reference offsets exist, retain only candidates within
+        // 0.15 log2 dilutions of the closest baseline match.
+        let min_ref_offset = top.iter().filter_map(|c| c.ref_offset).reduce(f64::min);
+        if let Some(best_ref) = min_ref_offset {
+            top.retain(|c| c.ref_offset.is_some_and(|o| o - best_ref <= 0.15));
+        }
+
+        top.sort_by(|a, b| {
+            a.rank_key()
+                .cmp(&b.rank_key())
+                .then_with(|| a.factor.total_cmp(&b.factor))
+                .then_with(|| a.idx.cmp(&b.idx))
         });
 
         let best = top[0];
@@ -1077,8 +1198,18 @@ fn is_gradient_strip_method(method_upper: &str) -> bool {
 
 /// Detect implicit strip- or panel-ceiling right-censoring pileups (e.g. 274
 /// Etest rows piled at exact `32 mg/L` without `>=`, representing censored
-/// `>= 32 mg/L`).
+/// `>= 32 mg/L`), using [`DEFAULT_SCALE_FACTORS`] to skip scale-shifted strata.
 pub fn detect_implicit_ceiling(records: &[AuditRecord]) -> Vec<ImplicitCeilingFinding> {
+    detect_implicit_ceiling_with_factors(records, DEFAULT_SCALE_FACTORS)
+}
+
+/// Detect implicit strip- or panel-ceiling right-censoring pileups, excluding
+/// strata explained by any multiplier in `candidate_factors` (defaulting to
+/// [`DEFAULT_SCALE_FACTORS`] when empty).
+pub fn detect_implicit_ceiling_with_factors(
+    records: &[AuditRecord],
+    candidate_factors: &[f64],
+) -> Vec<ImplicitCeilingFinding> {
     let mut strata: BTreeMap<(String, String), Vec<&AuditRecord>> = BTreeMap::new();
     for rec in records {
         strata.entry(rec.stratum_key()).or_default().push(rec);
@@ -1112,7 +1243,7 @@ pub fn detect_implicit_ceiling(records: &[AuditRecord]) -> Vec<ImplicitCeilingFi
         if r_pol.is_some_and(|r| r <= -0.30) {
             continue;
         }
-        if is_explained_by_scale_shift(&vals) {
+        if is_explained_by_scale_shift_with_factors(&vals, candidate_factors) {
             continue;
         }
 
@@ -1462,20 +1593,54 @@ pub fn normal_cdf(z: f64) -> f64 {
 /// `eps ~ Normal(0, sigma_lab^2)`, with continuity-corrected 2-fold call
 /// boundary `Y > ecoff_log2 + 0.5` (equivalently `round(Y) > ecoff_log2`,
 /// recovering exact true rates continuously as `sigma_lab -> 0+`).
+///
+/// Two complementary views are reported:
+/// - **Forward jitter (`apparent_resistance_rate`, `single_test_ppv`,
+///   `dual_test_ppv`, `inflation_ratio`)**: treats supplied log2 MICs as the
+///   noiseless latent distribution `X` and convolves once with
+///   `Normal(0, sigma_lab^2)`. Exact for known latent distributions, and a
+///   conservative upper bound on jitter inflation when applied to already-noisy
+///   observed MICs. [`Self::high_jitter_risk`] triggers on these observed
+///   forward-convolved metrics (`single_test_ppv < 0.80` or
+///   `inflation_ratio >= 1.50`).
+/// - **Deconvolved baseline (`observed_sd_log2`, `estimated_latent_sd_log2`,
+///   `deconvolved_apparent_resistance_rate`, `deconvolved_inflation_ratio`,
+///   `deconvolved_single_test_ppv`, `deconvolved_dual_test_ppv`)**: accounts
+///   for assay repeatability variance already embedded in observed single-test
+///   MICs via `sigma_latent = sqrt((obs_var - sigma_lab^2).max(0.0))` and
+///   within-class (`WT` / `R`) variance shrinkage prior to convolving with
+///   `Normal(0, sigma_lab^2)`, preventing silent double-counting of
+///   `sigma_lab^2`. `deconvolved_single_test_ppv` and
+///   `deconvolved_inflation_ratio` provide within-class variance-shrunk lower
+///   bounds on jitter inflation and do not deconvolve `true_resistance_rate`
+///   itself (which remains the observed resolved non-WT proportion).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EcoffJitterPpvReport {
     pub ecoff_log2: f64,
     pub ecoff_mg_l: f64,
     pub sigma_lab: f64,
     pub n_total: usize,
+    /// Censored records whose relation to `ecoff_log2` is unresolvable
+    /// (`AtMost` above ECOFF or `Above` below ECOFF), excluded from `n_total`.
+    #[serde(default)]
+    pub n_unresolvable_censored: usize,
     pub n_true_resistant: usize,
     pub n_true_susceptible: usize,
     pub n_within_1_dilution: usize,
-    /// Exact fraction of isolates with `|mic_log2 - ecoff_log2| <= 1.0`.
+    /// Exact fraction of resolved isolates with `|eff_mic_log2 - ecoff_log2| <= 1.0`.
     pub fraction_within_1_dilution: f64,
-    /// True non-wild-type (`mic_log2 > ecoff_log2`) prevalence.
+    /// Empirical standard deviation (`sqrt(obs_var)`) of resolved effective
+    /// log2 MICs.
+    #[serde(default)]
+    pub observed_sd_log2: f64,
+    /// Deconvolved latent spread `sqrt((obs_var - sigma_lab^2).max(0.0))` in
+    /// log2 dilutions.
+    #[serde(default)]
+    pub estimated_latent_sd_log2: f64,
+    /// True non-wild-type (`Exact` with `x > ecoff_log2` or `Above` with
+    /// `x >= ecoff_log2`) prevalence among resolved isolates.
     pub true_resistance_rate: f64,
-    /// Jitter-inflated apparent resistance rate on a single AST test.
+    /// Forward-convolved apparent resistance rate on a single AST test.
     pub apparent_resistance_rate: f64,
     /// Expected true-positive share of the total cohort (`P(called R, true R)`).
     pub expected_true_positive_rate: f64,
@@ -1487,27 +1652,74 @@ pub struct EcoffJitterPpvReport {
     pub expected_wt_false_positive_rate: Option<f64>,
     /// Ratio `apparent_resistance_rate / true_resistance_rate`.
     pub inflation_ratio: Option<f64>,
-    /// Single-test positive predictive value (`P(true R | single test > ECOFF)`).
+    /// Forward-convolved single-test positive predictive value
+    /// (`P(true R | single test > ECOFF)`).
     pub single_test_ppv: Option<f64>,
-    /// Dual-test confirmatory PPV (`P(true R | two independent tests > ECOFF)`).
+    /// Forward-convolved dual-test confirmatory PPV
+    /// (`P(true R | two independent tests > ECOFF)`).
     pub dual_test_ppv: Option<f64>,
     /// Unrounded continuous-boundary (`Y > ecoff_log2`) single-test PPV for reference.
     pub continuous_single_test_ppv: Option<f64>,
-    /// True when borderline jitter materially inflates apparent resistance or
-    /// degrades single-test PPV (`single_test_ppv < 0.80` or `inflation_ratio >= 1.5`).
+    /// Deconvolved apparent resistance rate on a single AST test after
+    /// subtracting `sigma_lab^2` from within-class observed variance.
+    #[serde(default)]
+    pub deconvolved_apparent_resistance_rate: f64,
+    /// Within-class variance-shrunk lower bound on the jitter inflation ratio
+    /// (`deconvolved_apparent_resistance_rate / true_resistance_rate`; does
+    /// not deconvolve `true_resistance_rate`).
+    #[serde(default)]
+    pub deconvolved_inflation_ratio: Option<f64>,
+    /// Within-class variance-shrunk single-test PPV lower-inflation bound
+    /// (`P(true R | single test > ECOFF)` without double-counting
+    /// `sigma_lab^2` on already-observed single-test MICs; does not deconvolve
+    /// `true_resistance_rate`).
+    #[serde(default)]
+    pub deconvolved_single_test_ppv: Option<f64>,
+    /// Deconvolved dual-test confirmatory PPV.
+    #[serde(default)]
+    pub deconvolved_dual_test_ppv: Option<f64>,
+    /// True when the observed forward-convolved jitter audit indicates
+    /// material apparent resistance inflation or degraded single-test PPV
+    /// (`single_test_ppv < 0.80` or `inflation_ratio >= 1.50`).
     pub high_jitter_risk: bool,
 }
 
-/// Analytically compute borderline density within `±1` dilution of `ecoff_log2`,
-/// true vs jitter-inflated apparent resistance rate, inflation ratio, and
-/// single-test (plus confirmatory dual-test) PPV via the exact Gaussian CDF.
-pub fn ecoff_jitter_ppv_audit(
-    mic_log2: &[f64],
+fn class_deconvolve_shrink(values: &[f64], sigma_lab: f64) -> (f64, f64) {
+    if values.is_empty() {
+        return (0.0, 1.0);
+    }
+    let nf = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / nf;
+    let var = values.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / nf;
+    if var <= 1e-18 || sigma_lab <= 0.0 {
+        return (mean, 1.0);
+    }
+    let latent_var = (var - sigma_lab * sigma_lab).max(0.0);
+    let shrink = (latent_var / var).sqrt();
+    (mean, shrink)
+}
+
+/// Censor-aware analytical ECOFF borderline jitter and single-test PPV audit.
+///
+/// Respects [`crate::curate::Censor`] bounds consistent with
+/// `crate::curate::call_from_mic`:
+/// - `Censor::Exact`: true resistant iff `x > ecoff_log2`, modeled at `x`.
+/// - `Censor::Above` (`MIC > 2^x`): true resistant when `x >= ecoff_log2`
+///   (e.g. `>16` at ECOFF `16`), modeled at the minimum consistent 2-fold
+///   dilution step `x + 1.0` so `round(Y) > ecoff_log2` converges continuously
+///   to `1.0` as `sigma_lab -> 0+`. Records with `x < ecoff_log2` are
+///   unresolvable against the ECOFF and counted in `n_unresolvable_censored`.
+/// - `Censor::AtMost` (`MIC <= 2^x`): true susceptible when `x <= ecoff_log2`,
+///   modeled conservatively at `x - 0.5`. Records with `x > ecoff_log2` are
+///   unresolvable against the ECOFF and counted in `n_unresolvable_censored`.
+///
+/// See [`EcoffJitterPpvReport`] for the distinction between forward-convolved
+/// and variance-deconvolved metrics.
+pub fn ecoff_jitter_ppv_audit_censored(
+    mics: &[(f64, Censor)],
     ecoff_log2: f64,
     sigma_lab: f64,
 ) -> EcoffJitterPpvReport {
-    let valid: Vec<f64> = mic_log2.iter().copied().filter(|v| v.is_finite()).collect();
-    let n_total = valid.len();
     let sigma = if sigma_lab.is_finite() && sigma_lab > 0.0 {
         sigma_lab
     } else {
@@ -1515,16 +1727,48 @@ pub fn ecoff_jitter_ppv_audit(
     };
     let ecoff_mg_l = 2.0_f64.powf(ecoff_log2);
 
+    let mut resolved: Vec<(f64, bool)> = Vec::with_capacity(mics.len());
+    let mut n_unresolvable_censored = 0usize;
+    for &(x, censor) in mics {
+        if !x.is_finite() {
+            continue;
+        }
+        match censor {
+            Censor::Exact => {
+                let is_true_r = x > ecoff_log2 + 1e-9;
+                resolved.push((x, is_true_r));
+            }
+            Censor::Above => {
+                if x >= ecoff_log2 - 1e-9 {
+                    resolved.push((x + 1.0, true));
+                } else {
+                    n_unresolvable_censored += 1;
+                }
+            }
+            Censor::AtMost => {
+                if x <= ecoff_log2 + 1e-9 {
+                    resolved.push((x - 0.5, false));
+                } else {
+                    n_unresolvable_censored += 1;
+                }
+            }
+        }
+    }
+
+    let n_total = resolved.len();
     if n_total == 0 {
         return EcoffJitterPpvReport {
             ecoff_log2,
             ecoff_mg_l,
             sigma_lab: sigma,
             n_total: 0,
+            n_unresolvable_censored,
             n_true_resistant: 0,
             n_true_susceptible: 0,
             n_within_1_dilution: 0,
             fraction_within_1_dilution: 0.0,
+            observed_sd_log2: 0.0,
+            estimated_latent_sd_log2: 0.0,
             true_resistance_rate: 0.0,
             apparent_resistance_rate: 0.0,
             expected_true_positive_rate: 0.0,
@@ -1535,9 +1779,35 @@ pub fn ecoff_jitter_ppv_audit(
             single_test_ppv: None,
             dual_test_ppv: None,
             continuous_single_test_ppv: None,
+            deconvolved_apparent_resistance_rate: 0.0,
+            deconvolved_inflation_ratio: None,
+            deconvolved_single_test_ppv: None,
+            deconvolved_dual_test_ppv: None,
             high_jitter_risk: false,
         };
     }
+
+    let nf = n_total as f64;
+    let obs_mean = resolved.iter().map(|&(x, _)| x).sum::<f64>() / nf;
+    let obs_var = resolved
+        .iter()
+        .map(|&(x, _)| (x - obs_mean).powi(2))
+        .sum::<f64>()
+        / nf;
+    let observed_sd_log2 = obs_var.sqrt();
+    let estimated_latent_sd_log2 = (obs_var - sigma * sigma).max(0.0).sqrt();
+
+    let mut wt_vals = Vec::new();
+    let mut r_vals = Vec::new();
+    for &(x, is_r) in &resolved {
+        if is_r {
+            r_vals.push(x);
+        } else {
+            wt_vals.push(x);
+        }
+    }
+    let (wt_mean, wt_shrink) = class_deconvolve_shrink(&wt_vals, sigma);
+    let (r_mean, r_shrink) = class_deconvolve_shrink(&r_vals, sigma);
 
     let mut n_true_r = 0usize;
     let mut n_within_1 = 0usize;
@@ -1547,12 +1817,15 @@ pub fn ecoff_jitter_ppv_audit(
     let mut sum_fp_dual = 0.0;
     let mut sum_tp_cont = 0.0;
     let mut sum_fp_cont = 0.0;
+    let mut sum_tp_deconv = 0.0;
+    let mut sum_fp_deconv = 0.0;
+    let mut sum_tp_deconv_dual = 0.0;
+    let mut sum_fp_deconv_dual = 0.0;
 
     // Continuity-corrected 2-fold dilution threshold (`round(Y) > ecoff_log2`).
     let cut_discrete = ecoff_log2 + 0.5;
 
-    for &x in &valid {
-        let is_true_r = x > ecoff_log2 + 1e-9;
+    for &(x, is_true_r) in &resolved {
         if is_true_r {
             n_true_r += 1;
         }
@@ -1560,27 +1833,37 @@ pub fn ecoff_jitter_ppv_audit(
             n_within_1 += 1;
         }
 
-        let (p_disc, p_cont) = if sigma == 0.0 {
+        let x_deconv = if is_true_r {
+            r_mean + r_shrink * (x - r_mean)
+        } else {
+            wt_mean + wt_shrink * (x - wt_mean)
+        };
+
+        let (p_disc, p_cont, p_deconv) = if sigma == 0.0 {
             let p = if is_true_r { 1.0 } else { 0.0 };
-            (p, p)
+            (p, p, p)
         } else {
             let pd = normal_cdf((x - cut_discrete) / sigma);
             let pc = normal_cdf((x - ecoff_log2) / sigma);
-            (pd, pc)
+            let pdec = normal_cdf((x_deconv - cut_discrete) / sigma);
+            (pd, pc, pdec)
         };
 
         if is_true_r {
             sum_tp += p_disc;
             sum_tp_dual += p_disc * p_disc;
             sum_tp_cont += p_cont;
+            sum_tp_deconv += p_deconv;
+            sum_tp_deconv_dual += p_deconv * p_deconv;
         } else {
             sum_fp += p_disc;
             sum_fp_dual += p_disc * p_disc;
             sum_fp_cont += p_cont;
+            sum_fp_deconv += p_deconv;
+            sum_fp_deconv_dual += p_deconv * p_deconv;
         }
     }
 
-    let nf = n_total as f64;
     let n_true_s = n_total - n_true_r;
     let fraction_within_1_dilution = n_within_1 as f64 / nf;
     let true_resistance_rate = n_true_r as f64 / nf;
@@ -1599,6 +1882,17 @@ pub fn ecoff_jitter_ppv_audit(
     let cont_denom = sum_tp_cont + sum_fp_cont;
     let continuous_single_test_ppv = (cont_denom > 0.0).then(|| sum_tp_cont / cont_denom);
 
+    let deconv_tp_rate = sum_tp_deconv / nf;
+    let deconv_fp_rate = sum_fp_deconv / nf;
+    let deconvolved_apparent_resistance_rate = deconv_tp_rate + deconv_fp_rate;
+    let deconvolved_inflation_ratio = (true_resistance_rate > 0.0)
+        .then(|| deconvolved_apparent_resistance_rate / true_resistance_rate);
+    let deconvolved_single_test_ppv = (deconvolved_apparent_resistance_rate > 0.0)
+        .then(|| deconv_tp_rate / deconvolved_apparent_resistance_rate);
+    let deconv_dual_denom = sum_tp_deconv_dual + sum_fp_deconv_dual;
+    let deconvolved_dual_test_ppv =
+        (deconv_dual_denom > 0.0).then(|| sum_tp_deconv_dual / deconv_dual_denom);
+
     let high_jitter_risk = single_test_ppv.is_some_and(|ppv| ppv < 0.80)
         || inflation_ratio.is_some_and(|ratio| ratio >= 1.50);
 
@@ -1607,10 +1901,13 @@ pub fn ecoff_jitter_ppv_audit(
         ecoff_mg_l,
         sigma_lab: sigma,
         n_total,
+        n_unresolvable_censored,
         n_true_resistant: n_true_r,
         n_true_susceptible: n_true_s,
         n_within_1_dilution: n_within_1,
         fraction_within_1_dilution,
+        observed_sd_log2,
+        estimated_latent_sd_log2,
         true_resistance_rate,
         apparent_resistance_rate,
         expected_true_positive_rate,
@@ -1621,13 +1918,57 @@ pub fn ecoff_jitter_ppv_audit(
         single_test_ppv,
         dual_test_ppv,
         continuous_single_test_ppv,
+        deconvolved_apparent_resistance_rate,
+        deconvolved_inflation_ratio,
+        deconvolved_single_test_ppv,
+        deconvolved_dual_test_ppv,
         high_jitter_risk,
     }
+}
+
+/// Analytically compute borderline density within `±1` dilution of `ecoff_log2`,
+/// true vs jitter-inflated apparent resistance rate, inflation ratio, and
+/// single-test (plus confirmatory dual-test) PPV via the exact Gaussian CDF,
+/// treating every supplied log2 MIC as [`crate::curate::Censor::Exact`].
+///
+/// For cohorts containing censored readings (`<`, `<=`, `>`, `>=`), prefer
+/// [`ecoff_jitter_ppv_audit_censored`].
+pub fn ecoff_jitter_ppv_audit(
+    mic_log2: &[f64],
+    ecoff_log2: f64,
+    sigma_lab: f64,
+) -> EcoffJitterPpvReport {
+    let entries: Vec<(f64, Censor)> = mic_log2.iter().map(|&v| (v, Censor::Exact)).collect();
+    ecoff_jitter_ppv_audit_censored(&entries, ecoff_log2, sigma_lab)
 }
 
 // =========================================================================
 // Unified ForensicsReport & Opt-In Harmonization
 // =========================================================================
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+fn default_scale_factors() -> Vec<f64> {
+    DEFAULT_SCALE_FACTORS.to_vec()
+}
+
+fn default_sigma_lab() -> f64 {
+    DEFAULT_SIGMA_LAB
+}
+
+fn default_min_cell() -> usize {
+    DEFAULT_MIN_CELL
+}
+
+fn suppress_small_cell(count: usize, min_cell: usize) -> usize {
+    if (1..min_cell).contains(&count) {
+        0
+    } else {
+        count
+    }
+}
 
 /// Summary counts and clean-cohort verdict inside [`ForensicsReport`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1648,6 +1989,14 @@ pub struct ForensicsSummary {
     pub ecoff_high_jitter_risk: Option<bool>,
     /// True when zero corruption findings were detected across all active checks.
     pub clean: bool,
+    /// True when isolate-level sample IDs have been stripped and small cells
+    /// below `suppressed_min_cell` suppressed for shareable aggregate reporting.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ids_redacted: bool,
+    /// Minimum-cell suppression threshold applied when `ids_redacted` is `true`
+    /// (`None` when unredacted or when `min_cell == 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressed_min_cell: Option<usize>,
 }
 
 /// Complete deterministic MIC forensics audit report.
@@ -1665,12 +2014,311 @@ pub struct ForensicsReport {
     pub ecoff_jitter: Option<EcoffJitterPpvReport>,
 }
 
+fn redact_disc_zone(finding: &DiscZoneFinding, min_cell: usize) -> Option<DiscZoneFinding> {
+    let mut f = finding.clone();
+    f.affected_sample_ids.clear();
+    if min_cell > 0 {
+        if f.n_stratum_records < min_cell || f.n_zone_candidate_records < min_cell {
+            return None;
+        }
+        let stratum_n = f.n_stratum_records;
+        let non_zone = stratum_n.saturating_sub(f.n_zone_candidate_records);
+        if (1..min_cell).contains(&non_zone) {
+            f.n_stratum_records = f.n_zone_candidate_records;
+            f.zone_integer_fraction = 1.0;
+        }
+    }
+    Some(f)
+}
+
+fn redact_scale_multiplier(
+    finding: &ScaleMultiplierFinding,
+    min_cell: usize,
+) -> Option<ScaleMultiplierFinding> {
+    let mut f = finding.clone();
+    f.affected_sample_ids.clear();
+    if min_cell > 0 {
+        if f.n_records < min_cell || f.n_numeric < min_cell {
+            return None;
+        }
+        let non_num = f.n_records.saturating_sub(f.n_numeric);
+        if (1..min_cell).contains(&non_num) {
+            f.n_records = f.n_numeric;
+        }
+    }
+    Some(f)
+}
+
+fn redact_ordinal_sir(finding: &OrdinalSirFinding, min_cell: usize) -> Option<OrdinalSirFinding> {
+    let mut f = finding.clone();
+    f.affected_sample_ids.clear();
+    if min_cell > 0 {
+        if f.n_stratum_records < min_cell || f.n_ordinal_records < min_cell {
+            return None;
+        }
+        let orig_sum = f.count_code_1 + f.count_code_2 + f.count_code_3;
+        f.count_code_1 = suppress_small_cell(f.count_code_1, min_cell);
+        f.count_code_2 = suppress_small_cell(f.count_code_2, min_cell);
+        f.count_code_3 = suppress_small_cell(f.count_code_3, min_cell);
+        let new_sum = f.count_code_1 + f.count_code_2 + f.count_code_3;
+        let suppressed = orig_sum.saturating_sub(new_sum);
+        if suppressed > 0 {
+            f.n_ordinal_records = f.n_ordinal_records.saturating_sub(suppressed);
+            f.n_stratum_records = f.n_stratum_records.saturating_sub(suppressed);
+        }
+        if f.n_stratum_records < min_cell || f.n_ordinal_records < min_cell {
+            return None;
+        }
+        let non_ord = f.n_stratum_records.saturating_sub(f.n_ordinal_records);
+        if (1..min_cell).contains(&non_ord) {
+            f.n_stratum_records = f.n_ordinal_records;
+        }
+    }
+    Some(f)
+}
+
+fn redact_implicit_ceiling(
+    finding: &ImplicitCeilingFinding,
+    min_cell: usize,
+) -> Option<ImplicitCeilingFinding> {
+    let mut f = finding.clone();
+    f.affected_sample_ids.clear();
+    if min_cell > 0 {
+        if f.n_stratum_records < min_cell || f.n_exact_at_ceiling < min_cell {
+            return None;
+        }
+        let orig_above = f.n_explicit_above_at_ceiling;
+        let orig_penult = f.n_penultimate_step;
+        f.n_explicit_above_at_ceiling = suppress_small_cell(orig_above, min_cell);
+        f.n_penultimate_step = suppress_small_cell(orig_penult, min_cell);
+        let sup_above = orig_above.saturating_sub(f.n_explicit_above_at_ceiling);
+        let sup_penult = orig_penult.saturating_sub(f.n_penultimate_step);
+        if sup_above > 0 {
+            f.n_stratum_records = f.n_stratum_records.saturating_sub(sup_above);
+            let n_exact = f.n_exact_at_ceiling as f64;
+            let denom = (f.n_exact_at_ceiling + f.n_explicit_above_at_ceiling).max(1);
+            f.uncensored_share_at_ceiling = n_exact / denom as f64;
+        }
+        if sup_penult > 0 {
+            f.n_stratum_records = f.n_stratum_records.saturating_sub(sup_penult);
+            f.pileup_ratio = f.n_exact_at_ceiling as f64 / f.n_penultimate_step.max(1) as f64;
+        }
+        if f.n_stratum_records < min_cell {
+            return None;
+        }
+        if sup_above > 0 || sup_penult > 0 {
+            let n_exact = f.n_exact_at_ceiling as f64;
+            f.ceiling_exact_fraction = (n_exact / f.n_stratum_records.max(1) as f64).min(1.0);
+        }
+        let remainder = f.n_stratum_records.saturating_sub(f.n_exact_at_ceiling);
+        if (1..min_cell).contains(&remainder) {
+            f.n_stratum_records = f.n_exact_at_ceiling;
+            f.ceiling_exact_fraction = 1.0;
+        }
+    }
+    Some(f)
+}
+
+fn redact_intermediate_collapse(
+    report: &IntermediateCollapseReport,
+    min_cell: usize,
+) -> Option<IntermediateCollapseReport> {
+    let mut ic = report.clone();
+    ic.collapsed_i_to_r_sample_ids.clear();
+    ic.collapsed_i_to_s_sample_ids.clear();
+    if min_cell > 0 {
+        {
+            let t = &mut ic.transitions;
+            t.s_to_s = suppress_small_cell(t.s_to_s, min_cell);
+            t.s_to_i = suppress_small_cell(t.s_to_i, min_cell);
+            t.s_to_r = suppress_small_cell(t.s_to_r, min_cell);
+            t.i_to_s = suppress_small_cell(t.i_to_s, min_cell);
+            t.i_to_i = suppress_small_cell(t.i_to_i, min_cell);
+            t.i_to_r = suppress_small_cell(t.i_to_r, min_cell);
+            t.r_to_s = suppress_small_cell(t.r_to_s, min_cell);
+            t.r_to_i = suppress_small_cell(t.r_to_i, min_cell);
+            t.r_to_r = suppress_small_cell(t.r_to_r, min_cell);
+        }
+        let t = ic.transitions.clone();
+
+        ic.n_a_susceptible = t.s_to_s + t.s_to_i + t.s_to_r;
+        ic.n_a_intermediate = t.i_to_s + t.i_to_i + t.i_to_r;
+        ic.n_a_resistant = t.r_to_s + t.r_to_i + t.r_to_r;
+        ic.n_b_susceptible = t.s_to_s + t.i_to_s + t.r_to_s;
+        ic.n_b_intermediate = t.s_to_i + t.i_to_i + t.r_to_i;
+        ic.n_b_resistant = t.s_to_r + t.i_to_r + t.r_to_r;
+        ic.n_matched_samples = ic.n_a_susceptible + ic.n_a_intermediate + ic.n_a_resistant;
+        ic.n_i_collapsed_to_r = t.i_to_r;
+        ic.n_i_collapsed_to_s = t.i_to_s;
+        ic.n_i_preserved = t.i_to_i;
+
+        if ic.n_matched_samples < min_cell {
+            return None;
+        }
+
+        ic.i_to_r_collapse_rate = if ic.n_a_intermediate > 0 {
+            t.i_to_r as f64 / ic.n_a_intermediate as f64
+        } else {
+            0.0
+        };
+        ic.i_to_s_collapse_rate = if ic.n_a_intermediate > 0 {
+            t.i_to_s as f64 / ic.n_a_intermediate as f64
+        } else {
+            0.0
+        };
+        ic.apparent_r_contamination_fraction = if ic.n_b_resistant > 0 {
+            t.i_to_r as f64 / ic.n_b_resistant as f64
+        } else {
+            0.0
+        };
+        ic.apparent_r_inflation_ratio =
+            (ic.n_a_resistant > 0).then(|| ic.n_b_resistant as f64 / ic.n_a_resistant as f64);
+
+        if t.i_to_r == 0 {
+            ic.i_to_r_mic_median = None;
+            ic.i_to_r_mic_min = None;
+            ic.i_to_r_mic_max = None;
+            ic.mic_separation_log2 = None;
+            ic.distinct_i_to_r_mics.clear();
+            ic.silent_i_to_r_collapse = false;
+        }
+        if t.r_to_r == 0 {
+            ic.true_r_mic_median = None;
+            ic.mic_separation_log2 = None;
+        }
+        if t.i_to_s == 0 {
+            ic.silent_i_to_s_collapse = false;
+        }
+        ic.detected = ic.silent_i_to_r_collapse || ic.silent_i_to_s_collapse;
+    }
+    Some(ic)
+}
+
+fn redact_ecoff_jitter(
+    report: &EcoffJitterPpvReport,
+    min_cell: usize,
+) -> Option<EcoffJitterPpvReport> {
+    let mut ecoff = report.clone();
+    if min_cell > 0 {
+        if ecoff.n_total < min_cell {
+            return None;
+        }
+        ecoff.n_unresolvable_censored =
+            suppress_small_cell(ecoff.n_unresolvable_censored, min_cell);
+        let orig_r = ecoff.n_true_resistant;
+        let orig_s = ecoff.n_true_susceptible;
+        ecoff.n_true_resistant = suppress_small_cell(orig_r, min_cell);
+        ecoff.n_true_susceptible = suppress_small_cell(orig_s, min_cell);
+        if (ecoff.n_true_resistant != orig_r) ^ (ecoff.n_true_susceptible != orig_s) {
+            ecoff.n_true_resistant = 0;
+            ecoff.n_true_susceptible = 0;
+        }
+        let orig_w1 = ecoff.n_within_1_dilution;
+        ecoff.n_within_1_dilution = suppress_small_cell(orig_w1, min_cell);
+        if ecoff.n_within_1_dilution != orig_w1 {
+            ecoff.fraction_within_1_dilution = 0.0;
+        }
+    }
+    Some(ecoff)
+}
+
+impl ForensicsReport {
+    /// Return a shareable zero-ID aggregate copy of this report with all
+    /// isolate-level sample ID lists cleared (`affected_sample_ids`,
+    /// `collapsed_i_to_r_sample_ids`, `collapsed_i_to_s_sample_ids`) and
+    /// small-cell counts below `min_cell` suppressed (when `min_cell > 0`) so
+    /// individual isolates cannot be reconstructed by differencing.
+    ///
+    /// Sets `summary.ids_redacted = true` and
+    /// `summary.suppressed_min_cell = (min_cell > 0).then_some(min_cell)`.
+    /// Preserves `summary.clean` from the underlying audit so suppressing
+    /// small cells never falsely marks a corrupted cohort as clean.
+    pub fn redacted_aggregate(&self, min_cell: usize) -> ForensicsReport {
+        let disc_zones: Vec<_> = self
+            .disc_zones
+            .iter()
+            .filter_map(|f| redact_disc_zone(f, min_cell))
+            .collect();
+        let scale_multipliers: Vec<_> = self
+            .scale_multipliers
+            .iter()
+            .filter_map(|f| redact_scale_multiplier(f, min_cell))
+            .collect();
+        let ordinal_sir_codes: Vec<_> = self
+            .ordinal_sir_codes
+            .iter()
+            .filter_map(|f| redact_ordinal_sir(f, min_cell))
+            .collect();
+        let implicit_ceilings: Vec<_> = self
+            .implicit_ceilings
+            .iter()
+            .filter_map(|f| redact_implicit_ceiling(f, min_cell))
+            .collect();
+        let intermediate_collapse = self
+            .intermediate_collapse
+            .as_ref()
+            .and_then(|ic| redact_intermediate_collapse(ic, min_cell));
+        let ecoff_jitter = self
+            .ecoff_jitter
+            .as_ref()
+            .and_then(|e| redact_ecoff_jitter(e, min_cell));
+
+        let disc_zone_records: usize = disc_zones.iter().map(|f| f.n_zone_candidate_records).sum();
+        let scale_multiplier_records: usize = scale_multipliers.iter().map(|f| f.n_numeric).sum();
+        let ordinal_sir_records: usize =
+            ordinal_sir_codes.iter().map(|f| f.n_ordinal_records).sum();
+        let implicit_ceiling_records: usize =
+            implicit_ceilings.iter().map(|f| f.n_exact_at_ceiling).sum();
+        let intermediate_collapse_detected =
+            intermediate_collapse.as_ref().is_some_and(|r| r.detected);
+
+        let mut summary = self.summary.clone();
+        summary.total_records = suppress_small_cell(summary.total_records, min_cell);
+        summary.numeric_records = suppress_small_cell(summary.numeric_records, min_cell);
+        summary.disc_zone_findings = disc_zones.len();
+        summary.disc_zone_records = suppress_small_cell(disc_zone_records, min_cell);
+        summary.scale_multiplier_findings = scale_multipliers.len();
+        summary.scale_multiplier_records = suppress_small_cell(scale_multiplier_records, min_cell);
+        summary.ordinal_sir_findings = ordinal_sir_codes.len();
+        summary.ordinal_sir_records = suppress_small_cell(ordinal_sir_records, min_cell);
+        summary.implicit_ceiling_findings = implicit_ceilings.len();
+        summary.implicit_ceiling_records = suppress_small_cell(implicit_ceiling_records, min_cell);
+        summary.intermediate_collapse_detected = intermediate_collapse_detected;
+        summary.ecoff_high_jitter_risk = ecoff_jitter.as_ref().map(|e| e.high_jitter_risk);
+        summary.ids_redacted = true;
+        summary.suppressed_min_cell = (min_cell > 0).then_some(min_cell);
+
+        ForensicsReport {
+            schema: self.schema.clone(),
+            summary,
+            disc_zones,
+            scale_multipliers,
+            ordinal_sir_codes,
+            implicit_ceilings,
+            intermediate_collapse,
+            ecoff_jitter,
+        }
+    }
+}
+
 /// Configuration for running the full forensics audit pipeline.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AuditConfig {
+    #[serde(default = "default_scale_factors")]
     pub candidate_scale_factors: Vec<f64>,
+    #[serde(default)]
     pub ecoff_mg_l: Option<f64>,
+    #[serde(default = "default_sigma_lab")]
     pub sigma_lab: f64,
+    /// When `true`, [`run_forensics_audit`] returns a shareable zero-ID
+    /// aggregate report via [`ForensicsReport::redacted_aggregate`] instead of
+    /// diagnostic isolate-level ID lists. Defaults to `false`.
+    #[serde(default)]
+    pub redact_ids: bool,
+    /// Minimum-cell suppression threshold applied when `redact_ids` is `true`
+    /// (default `5`; set to `0` to strip sample IDs without cell suppression).
+    #[serde(default = "default_min_cell")]
+    pub min_cell: usize,
 }
 
 impl Default for AuditConfig {
@@ -1679,6 +2327,8 @@ impl Default for AuditConfig {
             candidate_scale_factors: DEFAULT_SCALE_FACTORS.to_vec(),
             ecoff_mg_l: None,
             sigma_lab: DEFAULT_SIGMA_LAB,
+            redact_ids: false,
+            min_cell: DEFAULT_MIN_CELL,
         }
     }
 }
@@ -1688,9 +2338,12 @@ impl Default for AuditConfig {
 ///
 /// When `compare_records` is supplied, [`audit_intermediate_collapse`] runs on
 /// `(records, compare_records)`. When `cfg.ecoff_mg_l` is supplied,
-/// [`ecoff_jitter_ppv_audit`] runs on the harmonized 1x `log2` MICs so
-/// quarantined disc zones, ordinal codes, and unscaled concentrations do not
-/// distort the ECOFF borderline calculation.
+/// [`ecoff_jitter_ppv_audit_censored`] runs on the harmonized 1x `(log2, Censor)`
+/// MICs so quarantined disc zones, ordinal codes, unscaled concentrations, and
+/// censoring bounds are respected in the ECOFF borderline calculation. When
+/// `cfg.redact_ids` is `true`, [`ForensicsReport::redacted_aggregate`] is
+/// applied at the end with `cfg.min_cell` to return a shareable zero-ID
+/// aggregate report.
 pub fn run_forensics_audit(
     records: &[AuditRecord],
     compare_records: Option<&[AuditRecord]>,
@@ -1708,10 +2361,12 @@ pub fn run_forensics_audit(
         cfg.sigma_lab
     );
 
-    let disc_zones = detect_mislabeled_disc_zones(records);
+    let disc_zones =
+        detect_mislabeled_disc_zones_with_factors(records, &cfg.candidate_scale_factors);
     let scale_multipliers = detect_scale_multiplier(records, &cfg.candidate_scale_factors);
     let ordinal_sir_codes = detect_ordinal_sir_codes(records);
-    let implicit_ceilings = detect_implicit_ceiling(records);
+    let implicit_ceilings =
+        detect_implicit_ceiling_with_factors(records, &cfg.candidate_scale_factors);
     let intermediate_collapse = compare_records.map(|b| audit_intermediate_collapse(records, b));
 
     let groups: BTreeSet<&str> = records.iter().map(|r| r.group.trim()).collect();
@@ -1750,6 +2405,8 @@ pub fn run_forensics_audit(
                 && ordinal_sir_codes.is_empty()
                 && implicit_ceilings.is_empty()
                 && !intermediate_collapse_detected,
+            ids_redacted: false,
+            suppressed_min_cell: None,
         },
         disc_zones,
         scale_multipliers,
@@ -1761,14 +2418,18 @@ pub fn run_forensics_audit(
 
     if let Some(ecoff_mg_l) = cfg.ecoff_mg_l {
         let harmonized = harmonize_mic_records(records, &report);
-        let mic_log2: Vec<f64> = harmonized
+        let censored_mics: Vec<(f64, Censor)> = harmonized
             .iter()
-            .filter_map(|h| h.harmonized_val.filter(|v| *v > 0.0 && v.is_finite()))
-            .map(f64::log2)
+            .filter_map(harmonized_ecoff_entry)
             .collect();
-        let ecoff_report = ecoff_jitter_ppv_audit(&mic_log2, ecoff_mg_l.log2(), cfg.sigma_lab);
+        let ecoff_report =
+            ecoff_jitter_ppv_audit_censored(&censored_mics, ecoff_mg_l.log2(), cfg.sigma_lab);
         report.summary.ecoff_high_jitter_risk = Some(ecoff_report.high_jitter_risk);
         report.ecoff_jitter = Some(ecoff_report);
+    }
+
+    if cfg.redact_ids {
+        report = report.redacted_aggregate(cfg.min_cell);
     }
 
     Ok(report)
@@ -1835,18 +2496,55 @@ pub fn format_mic_number(val: f64) -> String {
     }
 }
 
-fn format_harmonized_mic_str(val: f64, censor: Censor, inclusive_above: bool) -> String {
+fn format_harmonized_mic_str(
+    val: f64,
+    censor: Censor,
+    strict_at_most: bool,
+    inclusive_above: bool,
+) -> String {
     let num = format_mic_number(val);
     match censor {
         Censor::Exact => num,
+        Censor::AtMost if strict_at_most => format!("<{num}"),
         Censor::AtMost => format!("<={num}"),
         Censor::Above if inclusive_above => format!(">={num}"),
         Censor::Above => format!(">{num}"),
     }
 }
 
+/// Map a harmonized record into `(log2, Censor)` under GRM's strict censoring
+/// convention (`AtMost` = `<= 2^x`, `Above` = `> 2^x`), preserving unrounded
+/// `f64` `log2` precision while shifting strict `<` and inclusive `>=` by `-1`.
+fn harmonized_ecoff_entry(h: &HarmonizedRecord) -> Option<(f64, Censor)> {
+    let val = h.harmonized_val.filter(|v| *v > 0.0 && v.is_finite())?;
+    let base = val.log2();
+    let (sign, _) = split_mic_sign(&h.harmonized_mic_str);
+    let adj = match h.harmonized_censor {
+        Censor::Exact => base,
+        Censor::AtMost => {
+            if sign == "<" {
+                base - 1.0
+            } else {
+                base
+            }
+        }
+        Censor::Above => {
+            if matches!(sign, ">=" | "=>" | "≥") {
+                base - 1.0
+            } else {
+                base
+            }
+        }
+    };
+    Some((adj, h.harmonized_censor))
+}
+
 /// Apply the findings in `report` to harmonize `records` deterministically
 /// without mutating inputs.
+///
+/// Expects an unredacted diagnostic [`ForensicsReport`] (`!report.summary.ids_redacted`)
+/// because disc-zone and ordinal-code quarantining matches isolate-level
+/// `affected_sample_ids`.
 ///
 /// Precedence:
 /// 1. Disc-zone and ordinal-code quarantines strip invalid quantitative MICs.
@@ -1924,18 +2622,24 @@ pub fn harmonize_mic_records(
                 rec.parsed_val,
             ) {
                 let rescaled = val / factor;
-                let step = rescaled.log2().round() as i32;
-                let mic_str = format_harmonized_mic_str(rescaled, rec.censor, false);
+                let (raw_sign, _) = split_mic_sign(&rec.raw_mic_str);
+                let strict_at_most = rec.censor == Censor::AtMost && raw_sign == "<";
+                let inclusive_above =
+                    rec.censor == Censor::Above && matches!(raw_sign, ">=" | "=>" | "≥");
+                let mic_str = format_harmonized_mic_str(
+                    rescaled,
+                    rec.censor,
+                    strict_at_most,
+                    inclusive_above,
+                );
+                let harmonized_mic = curate_mic_from_val(rescaled, rec.censor, raw_sign);
                 return HarmonizedRecord {
                     original: rec.clone(),
                     action: HarmonizeAction::RescaledMic,
                     harmonized_val: Some(rescaled),
                     harmonized_censor: rec.censor,
                     harmonized_mic_str: mic_str,
-                    harmonized_mic: Some(Mic {
-                        log2: step,
-                        censor: rec.censor,
-                    }),
+                    harmonized_mic,
                     scale_factor_applied: Some(factor),
                     note: format!(
                         "divided raw value {} by {}x scale multiplier",
@@ -1952,7 +2656,7 @@ pub fn harmonize_mic_records(
                 && (val - ceil).abs() <= 1e-6 * ceil
             {
                 let step = val.log2().round() as i32;
-                let mic_str = format_harmonized_mic_str(val, Censor::Above, true);
+                let mic_str = format_harmonized_mic_str(val, Censor::Above, false, true);
                 return HarmonizedRecord {
                     original: rec.clone(),
                     action: HarmonizeAction::RecodedImplicitCeiling,
@@ -2532,17 +3236,18 @@ mod tests {
                 .iter()
                 .all(|h| h.action == HarmonizeAction::RescaledMic)
         );
-        // Verify `<10` -> `<=0.5` (`log2 = -1, AtMost`) and `>320` -> `>16` (`log2 = 4, Above`).
+        // Verify `<10` -> `<0.5` (`log2 = -2, AtMost`, i.e. `<=0.25`) and
+        // `>320` -> `>16` (`log2 = 4, Above`).
         let first_low = india_harm
             .iter()
             .find(|h| h.original.raw_mic_str == "<10")
             .unwrap();
         assert_eq!(first_low.harmonized_val, Some(0.5));
-        assert_eq!(first_low.harmonized_mic_str, "<=0.5");
+        assert_eq!(first_low.harmonized_mic_str, "<0.5");
         assert_eq!(
             first_low.harmonized_mic,
             Some(Mic {
-                log2: -1,
+                log2: -2,
                 censor: Censor::AtMost
             })
         );
@@ -3260,5 +3965,731 @@ mod tests {
         assert_eq!(from_jsonl[0].wgs_sir, Some(Call::S));
         assert_eq!(from_jsonl[1].sample_id, "g2");
         assert_eq!(from_jsonl[1].parsed_val, Some(6.0));
+    }
+
+    #[test]
+    fn rescaled_inequality_signs_preserve_curate_mic_step_semantics() {
+        let mut records = clean_broth_records("USA", 10);
+        let shifted: &[(&str, Call)] = &[
+            ("<10", Call::S),
+            ("<=10", Call::S),
+            ("20", Call::S),
+            ("40", Call::R),
+            ("80", Call::R),
+            ("160", Call::R),
+            (">=320", Call::R),
+            ("≥320", Call::R),
+            (">320", Call::R),
+        ];
+        for (i, &(raw, call)) in shifted.iter().cycle().take(27).enumerate() {
+            records.push(AuditRecord::new(
+                format!("SIGN_{i:02}"),
+                "Site20x",
+                "VITEK 2",
+                raw,
+                Some(call),
+                Some(call),
+            ));
+        }
+
+        let report = run_forensics_audit(&records, None, &AuditConfig::default()).unwrap();
+        assert_eq!(report.scale_multipliers.len(), 1);
+        assert!((report.scale_multipliers[0].detected_factor - 20.0).abs() < 1e-9);
+
+        let harmonized = harmonize_mic_records(&records, &report);
+        let find_raw = |raw: &str| {
+            harmonized
+                .iter()
+                .find(|h| h.original.group == "Site20x" && h.original.raw_mic_str == raw)
+                .unwrap()
+        };
+
+        // `>=320` at 20x is `>=16`, which in GRM's `Above` (`> 2^log2`)
+        // convention is `log2 = 3` (`>8`), not `4`.
+        let ge = find_raw(">=320");
+        assert_eq!(ge.harmonized_val, Some(16.0));
+        assert_eq!(ge.harmonized_mic_str, ">=16");
+        assert_eq!(
+            ge.harmonized_mic,
+            Some(Mic {
+                log2: 3,
+                censor: Censor::Above
+            })
+        );
+
+        let ge_unicode = find_raw("≥320");
+        assert_eq!(ge_unicode.harmonized_mic_str, ">=16");
+        assert_eq!(
+            ge_unicode.harmonized_mic,
+            Some(Mic {
+                log2: 3,
+                censor: Censor::Above
+            })
+        );
+
+        // Strict `>320` at 20x is `>16` -> `log2 = 4, Above`.
+        let gt = find_raw(">320");
+        assert_eq!(gt.harmonized_mic_str, ">16");
+        assert_eq!(
+            gt.harmonized_mic,
+            Some(Mic {
+                log2: 4,
+                censor: Censor::Above
+            })
+        );
+
+        // Strict `<10` at 20x is `<0.5` -> `<=0.25` (`log2 = -2, AtMost`).
+        let lt = find_raw("<10");
+        assert_eq!(lt.harmonized_val, Some(0.5));
+        assert_eq!(lt.harmonized_mic_str, "<0.5");
+        assert_eq!(
+            lt.harmonized_mic,
+            Some(Mic {
+                log2: -2,
+                censor: Censor::AtMost
+            })
+        );
+
+        // Inclusive `<=10` at 20x is `<=0.5` -> `log2 = -1, AtMost`.
+        let le = find_raw("<=10");
+        assert_eq!(le.harmonized_mic_str, "<=0.5");
+        assert_eq!(
+            le.harmonized_mic,
+            Some(Mic {
+                log2: -1,
+                censor: Censor::AtMost
+            })
+        );
+
+        // Round-trip consistency: re-parsing every rescaled string yields the exact same `Mic`.
+        for h in harmonized.iter().filter(|h| h.original.group == "Site20x") {
+            let reparsed = AuditRecord::new("rt", "g", "m", &h.harmonized_mic_str, None, None);
+            assert_eq!(reparsed.to_curate_mic(), h.harmonized_mic);
+        }
+    }
+
+    #[test]
+    fn ecoff_jitter_censored_classifies_above_at_ecoff_and_deconvolves_noise() {
+        // Direct censor-aware audit at ECOFF = 16 mg/L (`ecoff_log2 = 4.0`).
+        let mut censored = Vec::new();
+        // 40 true-WT `<=16` (4.0, AtMost), 40 true-WT exact `8` (3.0, Exact),
+        // 20 true-R `>16` (4.0, Above), plus 2 unresolvable censored records
+        // (`>8` at 3.0 Above and `<=32` at 5.0 AtMost).
+        censored.extend(std::iter::repeat_n((4.0, Censor::AtMost), 40));
+        censored.extend(std::iter::repeat_n((3.0, Censor::Exact), 40));
+        censored.extend(std::iter::repeat_n((4.0, Censor::Above), 20));
+        censored.push((3.0, Censor::Above));
+        censored.push((5.0, Censor::AtMost));
+
+        let audit = ecoff_jitter_ppv_audit_censored(&censored, 4.0, 0.85);
+        assert_eq!(audit.n_total, 100);
+        assert_eq!(audit.n_unresolvable_censored, 2);
+        assert_eq!(audit.n_true_resistant, 20);
+        assert_eq!(audit.n_true_susceptible, 80);
+        assert!((audit.true_resistance_rate - 0.20).abs() < 1e-12);
+        assert!(audit.observed_sd_log2.is_finite() && audit.observed_sd_log2 > 0.0);
+        assert!(audit.estimated_latent_sd_log2.is_finite());
+        assert!(audit.estimated_latent_sd_log2 <= audit.observed_sd_log2);
+        assert!(audit.deconvolved_apparent_resistance_rate.is_finite());
+        assert!(audit.deconvolved_single_test_ppv.unwrap().is_finite());
+
+        // Zero-jitter and tiny-jitter continuity check: `>16` at ECOFF 16 converges to sens = 1.0.
+        let tiny = ecoff_jitter_ppv_audit_censored(&[(4.0, Censor::Above)], 4.0, 1e-6);
+        assert_eq!(tiny.n_true_resistant, 1);
+        assert!((tiny.expected_sensitivity.unwrap() - 1.0).abs() < 1e-12);
+        assert!((tiny.single_test_ppv.unwrap() - 1.0).abs() < 1e-12);
+
+        // `<=16` at ECOFF 16 has strictly lower WT false-positive rate than exact `16`.
+        let at_most_16 = ecoff_jitter_ppv_audit_censored(&[(4.0, Censor::AtMost)], 4.0, 0.85);
+        let exact_16 = ecoff_jitter_ppv_audit_censored(&[(4.0, Censor::Exact)], 4.0, 0.85);
+        assert_eq!(at_most_16.n_true_susceptible, 1);
+        assert!(
+            at_most_16.expected_wt_false_positive_rate.unwrap()
+                < exact_16.expected_wt_false_positive_rate.unwrap()
+        );
+
+        // Deconvolution reduces double-counted jitter inflation on a noisy borderline cohort.
+        let mut noisy_obs = Vec::new();
+        noisy_obs.extend(std::iter::repeat_n((-2.0, Censor::Exact), 150));
+        noisy_obs.extend(std::iter::repeat_n((-1.0, Censor::Exact), 550));
+        noisy_obs.extend(std::iter::repeat_n((0.0, Censor::Exact), 285));
+        noisy_obs.extend(std::iter::repeat_n((1.0, Censor::Exact), 8));
+        noisy_obs.extend(std::iter::repeat_n((2.0, Censor::Exact), 5));
+        noisy_obs.extend(std::iter::repeat_n((3.0, Censor::Exact), 2));
+        let lzd = ecoff_jitter_ppv_audit_censored(&noisy_obs, 0.0, 0.85);
+        assert!(lzd.deconvolved_apparent_resistance_rate < lzd.apparent_resistance_rate);
+        assert!(lzd.deconvolved_single_test_ppv.unwrap() > lzd.single_test_ppv.unwrap());
+
+        // End-to-end `run_forensics_audit` preserves `Censor::Above` for `>16` at ECOFF = 16 mg/L.
+        let mut recs = Vec::new();
+        for i in 0..10 {
+            recs.push(AuditRecord::new(
+                format!("WT_{i:02}"),
+                "SiteA",
+                "BMD",
+                "<=8",
+                Some(Call::S),
+                None,
+            ));
+            recs.push(AuditRecord::new(
+                format!("BDR_{i:02}"),
+                "SiteA",
+                "BMD",
+                "16",
+                Some(Call::S),
+                None,
+            ));
+            recs.push(AuditRecord::new(
+                format!("RES_{i:02}"),
+                "SiteA",
+                "BMD",
+                ">16",
+                Some(Call::R),
+                None,
+            ));
+        }
+        let cfg = AuditConfig {
+            ecoff_mg_l: Some(16.0),
+            sigma_lab: 0.85,
+            ..AuditConfig::default()
+        };
+        let full = run_forensics_audit(&recs, None, &cfg).unwrap();
+        let ecoff = full.ecoff_jitter.expect("ecoff_jitter");
+        assert_eq!(ecoff.n_total, 30);
+        assert_eq!(ecoff.n_true_resistant, 10);
+        assert_eq!(ecoff.n_true_susceptible, 20);
+        assert!((ecoff.true_resistance_rate - (10.0 / 30.0)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn scale_multiplier_without_baseline_prefers_10x_over_20x_and_uses_clinical_range() {
+        // Pure 10x stratum (`5, 10, 20, 40, 80` => true 1x `0.5..8`) with NO clean baseline:
+        // must choose 10.0 instead of list-order 20.0.
+        let mut records_10x = Vec::new();
+        for (i, &(raw, call)) in [
+            ("5", Call::S),
+            ("10", Call::S),
+            ("20", Call::R),
+            ("40", Call::R),
+            ("80", Call::R),
+        ]
+        .iter()
+        .cycle()
+        .take(25)
+        .enumerate()
+        {
+            records_10x.push(AuditRecord::new(
+                format!("NB10_{i:02}"),
+                "NoBase10x",
+                "BMD",
+                raw,
+                Some(call),
+                None,
+            ));
+        }
+        let f10 = detect_scale_multiplier(&records_10x, DEFAULT_SCALE_FACTORS);
+        assert_eq!(f10.len(), 1, "{f10:?}");
+        assert!((f10[0].detected_factor - 10.0).abs() < 1e-9);
+        assert_eq!(f10[0].reference_offset_log2, None);
+        assert!(f10[0].alternative_factors.contains(&20.0));
+        assert_eq!(
+            f10[0].distinct_harmonized_values,
+            vec![0.5, 1.0, 2.0, 4.0, 8.0]
+        );
+
+        // Low-MIC 10x stratum (`0.15625..2.5` => `0.015625..0.25`, `log2 = -6..-2`) with NO
+        // baseline: `/10` stays inside clinical `[-6, 6]` whereas `/20` pushes to `-7`.
+        let mut records_low_10x = Vec::new();
+        for (i, &raw) in ["0.15625", "0.3125", "0.625", "1.25", "2.5"]
+            .iter()
+            .cycle()
+            .take(20)
+            .enumerate()
+        {
+            records_low_10x.push(AuditRecord::new(
+                format!("LOW10_{i:02}"),
+                "Low10x",
+                "BMD",
+                raw,
+                Some(Call::S),
+                None,
+            ));
+        }
+        let flow = detect_scale_multiplier(&records_low_10x, DEFAULT_SCALE_FACTORS);
+        assert_eq!(flow.len(), 1, "{flow:?}");
+        assert!((flow[0].detected_factor - 10.0).abs() < 1e-9);
+
+        // High-MIC 20x stratum (`160..2560` => `8..128`, `log2 = 3..7`) with NO baseline:
+        // `/20` fits plausible clinical range `[-6, 6]` better than `/10` (`16..256`, `4..8`).
+        let mut records_high_20x = Vec::new();
+        for (i, &raw) in ["160", "320", "640", "1280", "2560"]
+            .iter()
+            .cycle()
+            .take(25)
+            .enumerate()
+        {
+            records_high_20x.push(AuditRecord::new(
+                format!("HI20_{i:02}"),
+                "High20x",
+                "BMD",
+                raw,
+                Some(Call::R),
+                None,
+            ));
+        }
+        let fhigh = detect_scale_multiplier(&records_high_20x, DEFAULT_SCALE_FACTORS);
+        assert_eq!(fhigh.len(), 1, "{fhigh:?}");
+        assert!((fhigh[0].detected_factor - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn redacted_aggregate_strips_all_sample_ids_and_suppresses_small_cells() {
+        let mut records = clean_broth_records("USA", 6); // 48 clean rows
+
+        // Poland disc zones: 10 rows (retained at min_cell = 5, dropped at min_cell = 15).
+        for (i, &mm) in [6, 7, 9, 10, 11].iter().enumerate() {
+            records.push(AuditRecord::new(
+                format!("POL_ZONE_R_{i:02}"),
+                "Poland",
+                "AGAR DILUTION",
+                mm.to_string(),
+                Some(Call::R),
+                Some(Call::R),
+            ));
+        }
+        for (i, &mm) in [25, 27, 29, 31, 35].iter().enumerate() {
+            records.push(AuditRecord::new(
+                format!("POL_ZONE_S_{i:02}"),
+                "Poland",
+                "AGAR DILUTION",
+                mm.to_string(),
+                Some(Call::S),
+                Some(Call::S),
+            ));
+        }
+
+        // India 20x VITEK-2 scale shift: 12 rows.
+        for (i, &(raw, c)) in [
+            ("<10", Call::S),
+            ("20", Call::S),
+            ("40", Call::R),
+            ("80", Call::R),
+            ("160", Call::R),
+            (">320", Call::R),
+        ]
+        .iter()
+        .cycle()
+        .take(12)
+        .enumerate()
+        {
+            records.push(AuditRecord::new(
+                format!("IND_20X_{i:02}"),
+                "India",
+                "VITEK 2",
+                raw,
+                Some(c),
+                Some(c),
+            ));
+        }
+
+        // Israel ordinal SIR (1/2/3): count_code_2 == 3 (in 1..=4, must be suppressed).
+        for i in 0..8 {
+            records.push(AuditRecord::new(
+                format!("ISR_ORD_1_{i:02}"),
+                "Israel",
+                "",
+                "1",
+                Some(Call::S),
+                Some(Call::S),
+            ));
+        }
+        for i in 0..3 {
+            records.push(AuditRecord::new(
+                format!("ISR_ORD_2_{i:02}"),
+                "Israel",
+                "",
+                "2",
+                Some(Call::I),
+                None,
+            ));
+        }
+        for i in 0..7 {
+            records.push(AuditRecord::new(
+                format!("ISR_ORD_3_{i:02}"),
+                "Israel",
+                "",
+                "3",
+                Some(Call::R),
+                Some(Call::R),
+            ));
+        }
+
+        // Brazil Etest 32 ceiling: n_explicit_above_at_ceiling == 2, n_penultimate_step == 3.
+        for (i, &(val, c)) in [
+            ("0.25", Call::S),
+            ("0.5", Call::S),
+            ("1", Call::S),
+            ("2", Call::R),
+            ("4", Call::R),
+            ("8", Call::R),
+        ]
+        .iter()
+        .cycle()
+        .take(12)
+        .enumerate()
+        {
+            records.push(AuditRecord::new(
+                format!("BRZ_LO_{i:02}"),
+                "Brazil",
+                "Etest",
+                val,
+                Some(c),
+                None,
+            ));
+        }
+        for i in 0..3 {
+            records.push(AuditRecord::new(
+                format!("BRZ_PEN_{i:02}"),
+                "Brazil",
+                "Etest",
+                "16",
+                Some(Call::R),
+                None,
+            ));
+        }
+        for i in 0..20 {
+            records.push(AuditRecord::new(
+                format!("BRZ_CEIL_{i:02}"),
+                "Brazil",
+                "Etest",
+                "32",
+                Some(Call::R),
+                None,
+            ));
+        }
+        for i in 0..2 {
+            records.push(AuditRecord::new(
+                format!("BRZ_GT_{i:02}"),
+                "Brazil",
+                "Etest",
+                ">32",
+                Some(Call::R),
+                None,
+            ));
+        }
+
+        // Matched comparison cohort with small transition cells (s_to_r=1, i_to_s=2, i_to_i=1)
+        // plus 2 unresolvable `<=32` rows at ECOFF = 16 mg/L.
+        let mut compare = Vec::new();
+        for i in 0..20 {
+            let sid = format!("CMP_SS_{i:02}");
+            records.push(AuditRecord::new(
+                &sid,
+                "CompareSite",
+                "BROTH MICRODILUTION",
+                "0.5",
+                Some(Call::S),
+                None,
+            ));
+            compare.push(AuditRecord::new(
+                &sid,
+                "CompareSite",
+                "BROTH MICRODILUTION",
+                "0.5",
+                Some(Call::S),
+                None,
+            ));
+        }
+        records.push(AuditRecord::new(
+            "CMP_SR_00",
+            "CompareSite",
+            "BROTH MICRODILUTION",
+            "0.5",
+            Some(Call::S),
+            None,
+        ));
+        compare.push(AuditRecord::new(
+            "CMP_SR_00",
+            "CompareSite",
+            "BROTH MICRODILUTION",
+            "0.5",
+            Some(Call::R),
+            None,
+        ));
+        for i in 0..10 {
+            let sid = format!("CMP_IR_{i:02}");
+            records.push(AuditRecord::new(
+                &sid,
+                "CompareSite",
+                "BROTH MICRODILUTION",
+                "1",
+                Some(Call::I),
+                None,
+            ));
+            compare.push(AuditRecord::new(
+                &sid,
+                "CompareSite",
+                "BROTH MICRODILUTION",
+                "1",
+                Some(Call::R),
+                None,
+            ));
+        }
+        for i in 0..2 {
+            let sid = format!("CMP_IS_{i:02}");
+            records.push(AuditRecord::new(
+                &sid,
+                "CompareSite",
+                "BROTH MICRODILUTION",
+                "1",
+                Some(Call::I),
+                None,
+            ));
+            compare.push(AuditRecord::new(
+                &sid,
+                "CompareSite",
+                "BROTH MICRODILUTION",
+                "1",
+                Some(Call::S),
+                None,
+            ));
+        }
+        records.push(AuditRecord::new(
+            "CMP_II_00",
+            "CompareSite",
+            "BROTH MICRODILUTION",
+            "1",
+            Some(Call::I),
+            None,
+        ));
+        compare.push(AuditRecord::new(
+            "CMP_II_00",
+            "CompareSite",
+            "BROTH MICRODILUTION",
+            "1",
+            Some(Call::I),
+            None,
+        ));
+        for i in 0..15 {
+            let sid = format!("CMP_RR_{i:02}");
+            records.push(AuditRecord::new(
+                &sid,
+                "CompareSite",
+                "BROTH MICRODILUTION",
+                "4",
+                Some(Call::R),
+                None,
+            ));
+            compare.push(AuditRecord::new(
+                &sid,
+                "CompareSite",
+                "BROTH MICRODILUTION",
+                "4",
+                Some(Call::R),
+                None,
+            ));
+        }
+        for i in 0..2 {
+            records.push(AuditRecord::new(
+                format!("CMP_UNRES_{i:02}"),
+                "CompareSite",
+                "BROTH MICRODILUTION",
+                "<=32",
+                None,
+                None,
+            ));
+        }
+
+        let diag_cfg = AuditConfig {
+            ecoff_mg_l: Some(16.0),
+            sigma_lab: 0.85,
+            ..AuditConfig::default()
+        };
+        let diag = run_forensics_audit(&records, Some(&compare), &diag_cfg).unwrap();
+        assert!(!diag.summary.ids_redacted);
+        assert_eq!(diag.summary.suppressed_min_cell, None);
+        let diag_json = serde_json::to_string_pretty(&diag).unwrap();
+        assert!(!diag_json.contains("ids_redacted"));
+        assert!(!diag_json.contains("suppressed_min_cell"));
+        assert_eq!(diag.disc_zones.len(), 1);
+        assert_eq!(diag.scale_multipliers.len(), 1);
+        assert_eq!(diag.ordinal_sir_codes.len(), 1);
+        assert_eq!(diag.ordinal_sir_codes[0].count_code_2, 3);
+        assert_eq!(diag.implicit_ceilings.len(), 1);
+        let diag_ceil = &diag.implicit_ceilings[0];
+        assert_eq!(diag_ceil.n_explicit_above_at_ceiling, 2);
+        assert_eq!(diag_ceil.n_penultimate_step, 3);
+        let diag_ic = diag.intermediate_collapse.as_ref().unwrap();
+        assert_eq!(diag_ic.transitions.s_to_r, 1);
+        assert_eq!(diag_ic.transitions.i_to_s, 2);
+        assert_eq!(diag_ic.transitions.i_to_i, 1);
+        assert_eq!(diag_ic.n_i_collapsed_to_r, 10);
+        let diag_ecoff = diag.ecoff_jitter.as_ref().unwrap();
+        assert_eq!(diag_ecoff.n_unresolvable_censored, 2);
+
+        // Both direct `redacted_aggregate(5)` and `AuditConfig { redact_ids: true, min_cell: 5 }`
+        // must produce identical zero-ID aggregate reports.
+        let redacted = diag.redacted_aggregate(5);
+        let auto_cfg = AuditConfig {
+            redact_ids: true,
+            min_cell: 5,
+            ..diag_cfg
+        };
+        let redacted_auto = run_forensics_audit(&records, Some(&compare), &auto_cfg).unwrap();
+        assert_eq!(redacted, redacted_auto);
+
+        assert!(redacted.summary.ids_redacted);
+        assert_eq!(redacted.summary.suppressed_min_cell, Some(5));
+        assert!(!redacted.summary.clean);
+
+        // All sample ID vectors are empty.
+        assert!(redacted.disc_zones[0].affected_sample_ids.is_empty());
+        assert!(redacted.scale_multipliers[0].affected_sample_ids.is_empty());
+        assert!(redacted.ordinal_sir_codes[0].affected_sample_ids.is_empty());
+        assert!(redacted.implicit_ceilings[0].affected_sample_ids.is_empty());
+
+        // Small counts in 1..=4 are suppressed to 0 with consistent totals.
+        let ord = &redacted.ordinal_sir_codes[0];
+        assert_eq!(ord.count_code_1, 8);
+        assert_eq!(ord.count_code_2, 0);
+        assert_eq!(ord.count_code_3, 7);
+        assert_eq!(ord.n_ordinal_records, 15);
+        assert_eq!(ord.n_stratum_records, 15);
+
+        let ceil = &redacted.implicit_ceilings[0];
+        assert_eq!(ceil.n_exact_at_ceiling, 20);
+        assert_eq!(ceil.n_explicit_above_at_ceiling, 0);
+        assert_eq!(ceil.n_penultimate_step, 0);
+        assert_eq!(ceil.n_stratum_records, 32);
+        assert!((ceil.uncensored_share_at_ceiling - 1.0).abs() < 1e-12);
+        assert!((ceil.pileup_ratio - 20.0).abs() < 1e-12);
+
+        let ic = redacted.intermediate_collapse.as_ref().unwrap();
+        assert!(ic.collapsed_i_to_r_sample_ids.is_empty());
+        assert!(ic.collapsed_i_to_s_sample_ids.is_empty());
+        assert_eq!(ic.transitions.s_to_r, 0);
+        assert_eq!(ic.transitions.i_to_s, 0);
+        assert_eq!(ic.transitions.i_to_i, 0);
+        assert_eq!(ic.transitions.i_to_r, 10);
+        assert_eq!(ic.n_i_collapsed_to_r, 10);
+        assert_eq!(ic.n_i_collapsed_to_s, 0);
+        assert_eq!(ic.n_i_preserved, 0);
+        assert_eq!(ic.n_a_intermediate, 10);
+        assert_eq!(ic.n_b_intermediate, 0);
+        assert_eq!(ic.n_matched_samples, 45);
+        assert!(ic.detected);
+
+        let ecoff = redacted.ecoff_jitter.as_ref().unwrap();
+        assert_eq!(ecoff.n_unresolvable_censored, 0);
+        assert_eq!(ecoff.n_true_resistant, 30);
+        assert_eq!(ecoff.n_true_susceptible, 116);
+
+        // Zero sample IDs anywhere in serialized JSON, and clean serde round-trip.
+        let redacted_json = serde_json::to_string_pretty(&redacted).unwrap();
+        for rec in records.iter().chain(compare.iter()) {
+            assert!(
+                !redacted_json.contains(&rec.sample_id),
+                "leaked sample_id {:?} in redacted JSON",
+                rec.sample_id
+            );
+        }
+        let round_trip: ForensicsReport = serde_json::from_str(&redacted_json).unwrap();
+        assert_eq!(round_trip, redacted);
+
+        // Higher threshold drops entire findings whose primary count falls below `min_cell`,
+        // without falsely turning `summary.clean` to true.
+        let strict = diag.redacted_aggregate(15);
+        assert!(strict.disc_zones.is_empty());
+        assert!(strict.scale_multipliers.is_empty());
+        assert!(strict.ordinal_sir_codes.is_empty());
+        assert_eq!(strict.implicit_ceilings.len(), 1);
+        assert_eq!(strict.summary.disc_zone_findings, 0);
+        assert_eq!(strict.summary.scale_multiplier_findings, 0);
+        assert_eq!(strict.summary.ordinal_sir_findings, 0);
+        assert_eq!(strict.summary.suppressed_min_cell, Some(15));
+        assert!(!strict.summary.clean);
+
+        // `min_cell = 0` strips all sample IDs without suppressing counts.
+        let ids_only = diag.redacted_aggregate(0);
+        assert!(ids_only.summary.ids_redacted);
+        assert_eq!(ids_only.summary.suppressed_min_cell, None);
+        assert_eq!(ids_only.ordinal_sir_codes[0].count_code_2, 3);
+        assert!(ids_only.ordinal_sir_codes[0].affected_sample_ids.is_empty());
+
+        // `AuditConfig` serde defaults preserve backward compatibility.
+        let cfg_default: AuditConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg_default, AuditConfig::default());
+        assert!(!cfg_default.redact_ids);
+        assert_eq!(cfg_default.min_cell, 5);
+    }
+
+    #[test]
+    fn custom_scale_factors_propagate_to_disc_zone_and_implicit_ceiling_guards() {
+        // 1) Custom 7x-shifted unlabeled MICs `{7, 14, 28}` sit in the `6..=50` integer
+        //    zone range and are not explained by DEFAULT_SCALE_FACTORS.
+        let mut zone_like_7x = Vec::new();
+        for (i, &raw) in ["7", "14", "28"].iter().cycle().take(15).enumerate() {
+            zone_like_7x.push(AuditRecord::new(
+                format!("Z7X_{i:02}"),
+                "Site7xZone",
+                "AGAR DILUTION",
+                raw,
+                None,
+                None,
+            ));
+        }
+        let zone_vals: Vec<f64> = zone_like_7x.iter().filter_map(|r| r.parsed_val).collect();
+        assert!(!is_explained_by_scale_shift(&zone_vals));
+        assert!(is_explained_by_scale_shift_with_factors(&zone_vals, &[7.0]));
+        assert_eq!(detect_mislabeled_disc_zones(&zone_like_7x).len(), 1);
+        assert!(detect_mislabeled_disc_zones_with_factors(&zone_like_7x, &[7.0]).is_empty());
+
+        // 2) Custom 7x-shifted Etest stratum with 12 rows at `32` (standard ceiling) and
+        //    88 rows on the 7x grid (`1.75, 3.5, 7, 14`): triggers implicit-ceiling under
+        //    default factors, but is skipped once `7.0` is supplied in `candidate_scale_factors`.
+        let mut ceil_like_7x = Vec::new();
+        let spec: &[(&str, usize, Call)] = &[
+            ("1.75", 30, Call::S),
+            ("3.5", 30, Call::S),
+            ("7", 26, Call::R),
+            ("14", 2, Call::R),
+            ("32", 12, Call::R),
+        ];
+        let mut idx = 0usize;
+        for &(raw, count, call) in spec {
+            for _ in 0..count {
+                idx += 1;
+                ceil_like_7x.push(AuditRecord::new(
+                    format!("C7X_{idx:03}"),
+                    "Site7xCeil",
+                    "Etest",
+                    raw,
+                    Some(call),
+                    Some(call),
+                ));
+            }
+        }
+        let ceil_vals: Vec<f64> = ceil_like_7x.iter().filter_map(|r| r.parsed_val).collect();
+        assert!(!is_explained_by_scale_shift(&ceil_vals));
+        assert!(is_explained_by_scale_shift_with_factors(&ceil_vals, &[7.0]));
+        assert_eq!(detect_implicit_ceiling(&ceil_like_7x).len(), 1);
+        assert!(detect_implicit_ceiling_with_factors(&ceil_like_7x, &[7.0]).is_empty());
+
+        let mut combined = zone_like_7x;
+        combined.extend(ceil_like_7x);
+        let cfg = AuditConfig {
+            candidate_scale_factors: vec![7.0],
+            ..AuditConfig::default()
+        };
+        let report = run_forensics_audit(&combined, None, &cfg).unwrap();
+        assert!(report.disc_zones.is_empty());
+        assert!(report.implicit_ceilings.is_empty());
+        assert_eq!(report.scale_multipliers.len(), 2);
+        assert!(
+            report
+                .scale_multipliers
+                .iter()
+                .all(|f| (f.detected_factor - 7.0).abs() < 1e-9)
+        );
     }
 }

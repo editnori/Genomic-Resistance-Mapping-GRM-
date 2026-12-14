@@ -25,6 +25,12 @@ pub struct Manifest {
     pub cohort_name: String,
     #[serde(default)]
     pub breakpoint_log2: Option<f64>,
+    /// Whether `breakpoint_log2` (and `shift_breakpoints_log2`) classifies
+    /// resistant as `MIC >= 2^bp` (`Some(true)`) vs `MIC > 2^bp` (`Some(false)`).
+    /// When omitted in `manifest.json`, inferred and validated against `y_binary`
+    /// at load time (defaulting to `false` when `y_binary` is absent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breakpoint_inclusive: Option<bool>,
     #[serde(default)]
     pub shift_breakpoints_log2: Vec<f64>,
     #[serde(default)]
@@ -103,6 +109,9 @@ pub struct CohortBundle {
     pub quality_ids: Vec<u32>,
     /// Row indices belonging to `FeatureBlock::Concept` (sorted ascending).
     pub concept_feature_indices: Vec<usize>,
+    /// Resolved breakpoint semantics (`true` for `MIC >= 2^bp`, `false` for `MIC > 2^bp`),
+    /// validated against `y_binary` when present.
+    pub breakpoint_inclusive: bool,
 }
 
 /// One outer fold's train/test masks and deterministic seeds.
@@ -176,6 +185,7 @@ impl CohortBundle {
 
         let samples_path = dir.join("samples.tsv");
         let samples = read_samples_tsv(&samples_path, manifest.n_samples, fold_col)?;
+        let breakpoint_inclusive = resolve_breakpoint_inclusive(&manifest, &samples)?;
 
         let features_path = dir.join("features.tsv");
         let features = read_features_tsv(&features_path, manifest.n_features)?;
@@ -244,6 +254,7 @@ impl CohortBundle {
             site_ids,
             quality_ids,
             concept_feature_indices,
+            breakpoint_inclusive,
         })
     }
 
@@ -285,16 +296,13 @@ impl CohortBundle {
                     y_binary.insert(i);
                     y_for_mic.insert(i);
                 }
-            } else if let (Some(bp), Some(truth)) = (
-                self.manifest.breakpoint_log2,
-                self.manifest
-                    .breakpoint_log2
-                    .and_then(|bp| mic_truth_at_breakpoint(s, bp)),
-            ) {
-                let _ = bp;
-                if truth {
-                    y_for_mic.insert(i);
-                }
+            } else if self
+                .manifest
+                .breakpoint_log2
+                .and_then(|bp| mic_truth_at_breakpoint_with_rule(s, bp, self.breakpoint_inclusive))
+                == Some(true)
+            {
+                y_for_mic.insert(i);
             }
             if s.mic.is_some() {
                 has_mic.insert(i);
@@ -398,14 +406,111 @@ impl CohortBundle {
 /// (`S <= bp_log2`, `R > bp_log2`), matching `grm::curate::call_from_mic`.
 /// Returns `None` when a sample lacks an MIC or its censoring interval crosses `bp_log2`.
 pub fn mic_truth_at_breakpoint(sample: &Sample, bp_log2: f64) -> Option<bool> {
+    mic_truth_at_breakpoint_with_rule(sample, bp_log2, false)
+}
+
+/// Unambiguous binary resistance ground truth at log2 breakpoint `bp_log2`
+/// under either inclusive (`inclusive = true`: `S < 2^bp`, `R >= 2^bp`) or
+/// strict (`inclusive = false`: `S <= 2^bp`, `R > 2^bp`) breakpoint semantics.
+/// Returns `None` when a sample lacks an MIC or its censoring interval crosses the cutoff.
+pub fn mic_truth_at_breakpoint_with_rule(
+    sample: &Sample,
+    bp_log2: f64,
+    inclusive: bool,
+) -> Option<bool> {
     let mic = sample.mic?;
     let v = sample.mic_log2_cont.unwrap_or(mic.log2 as f64);
     const EPS: f64 = 1e-9;
-    match mic.censor {
-        Censor::Exact => Some(v > bp_log2 + EPS),
-        Censor::AtMost => (v <= bp_log2 + EPS).then_some(false),
-        Censor::Above => (v >= bp_log2 - EPS).then_some(true),
+    if inclusive {
+        match mic.censor {
+            Censor::Exact => Some(v >= bp_log2 - EPS),
+            Censor::AtMost => (v < bp_log2 - EPS).then_some(false),
+            Censor::Above => (v >= bp_log2 - 1.0 - EPS).then_some(true),
+        }
+    } else {
+        match mic.censor {
+            Censor::Exact => Some(v > bp_log2 + EPS),
+            Censor::AtMost => (v <= bp_log2 + EPS).then_some(false),
+            Censor::Above => (v >= bp_log2 - EPS).then_some(true),
+        }
     }
+}
+
+/// Continuous latent log2 MIC decision threshold separating susceptible from
+/// resistant at `bp_log2` for a model with `cutoff_offset` (`0.5` for centered
+/// `[v - 0.5, v + 0.5]` bins, `0.0` for upper-edge `(v - 1.0, v]` bins).
+pub fn breakpoint_threshold(bp_log2: f64, cutoff_offset: f64, inclusive: bool) -> f64 {
+    let effective_r_above = if inclusive { bp_log2 - 1.0 } else { bp_log2 };
+    effective_r_above + cutoff_offset
+}
+
+fn resolve_breakpoint_inclusive(manifest: &Manifest, samples: &[Sample]) -> Result<bool> {
+    let Some(bp) = manifest.breakpoint_log2 else {
+        return Ok(manifest.breakpoint_inclusive.unwrap_or(false));
+    };
+
+    let mut n_both = 0usize;
+    let mut agree_gt = 0usize;
+    let mut eval_gt = 0usize;
+    let mut agree_ge = 0usize;
+    let mut eval_ge = 0usize;
+
+    for s in samples {
+        let Some(yb) = s.y_binary else {
+            continue;
+        };
+        if s.mic.is_none() {
+            continue;
+        }
+        n_both += 1;
+        if let Some(t) = mic_truth_at_breakpoint(s, bp) {
+            eval_gt += 1;
+            if t == yb {
+                agree_gt += 1;
+            }
+        }
+        if let Some(t) = mic_truth_at_breakpoint_with_rule(s, bp, true) {
+            eval_ge += 1;
+            if t == yb {
+                agree_ge += 1;
+            }
+        }
+    }
+
+    if n_both == 0 {
+        return Ok(manifest.breakpoint_inclusive.unwrap_or(false));
+    }
+
+    let rate_gt = agree_gt as f64 / n_both as f64;
+    let rate_ge = agree_ge as f64 / n_both as f64;
+
+    if let Some(explicit) = manifest.breakpoint_inclusive {
+        let (declared_rate, other_rate) = if explicit {
+            (rate_ge, rate_gt)
+        } else {
+            (rate_gt, rate_ge)
+        };
+        if n_both >= 10 && other_rate >= 0.90 && declared_rate + 0.05 < other_rate {
+            bail!(
+                "manifest breakpoint_log2={bp} with breakpoint_inclusive={explicit} contradicts \
+                 y_binary (declared agreement={declared_rate:.3} vs opposite={other_rate:.3} \
+                 across {n_both} samples with both y_binary and MIC)"
+            );
+        }
+        return Ok(explicit);
+    }
+
+    if agree_ge > agree_gt {
+        return Ok(true);
+    }
+    if agree_ge == agree_gt && eval_ge > 0 && eval_gt > 0 {
+        let cond_ge = agree_ge as f64 / eval_ge as f64;
+        let cond_gt = agree_gt as f64 / eval_gt as f64;
+        if cond_ge > cond_gt + 1e-12 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn validate_manifest(m: &Manifest) -> Result<()> {

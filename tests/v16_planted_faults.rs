@@ -1,5 +1,5 @@
 //! Adversarial Planted-Fault & Statistical Invariance Integration Test Suite
-//! covering the four GRM v16 algorithm modules via public library APIs only:
+//! covering the GRM v16 algorithm and forensics modules via public library APIs only:
 //!
 //! - Group A (`grm::learn::staged_resid`):
 //!   A1. Zero test-fold leakage (labels, clusters/studies, and test features)
@@ -20,15 +20,28 @@
 //! - Group C (`grm::learn::delta_mic_sister`):
 //!   C1. Planted single-origin giant clonal expansion (40 R vs 40 S sisters = 1 origin)
 //!   C2. Planted mislabeled tips (3 swapped-genotype samples dropped cleanly)
-//!   C3. Planted lab-drift nuisance (Lab 1 shifted +2 dilutions globally; `lab_id` control)
+//!   C3. Planted lab-drift nuisance (Lab 1 shifted +2 dilutions globally; routed out of `findings`)
 //!   C4. Planted multi-origin true +2.0-dilution shift across 6 censored sister clades
+//!   C5. Single carrier with `lab_id: None` still catches lab confounding and emits a warning
 //!
 //! - Group D (`grm::learn::bundle_report` & `grm::learn::eval`):
 //!   D1. Row/name & sample-column permutation invariance
 //!   D2. Twin-column masking (`all_named_raw_jaccard = 0.0`, exact bundle = 1.0, non-identifiable)
 //!   D3. Adversarial near-tie pair disagreeing at `off_sample` must not claim identifiable
+//!   D4. Unrelated rare variants sharing `off_sample` are NOT grouped into a near-tie bundle
+//!
+//! - Group E (`grm::learn::tobit_mic`):
+//!   E1. Singleton (`n = 1`) quality stratum bounded near pooled SD + aliased site/lineage warning
+//!   E2. Collinear lineage-fixed marker (`katG@R463L` 99% non-L4 vs 1% L4) keeps population mu stable
+//!
+//! - Group F (`grm::mic_forensics`):
+//!   F1. Rescaled `>=320` at 20x codes `Mic { log2: 3, Above }` and `>16` at ECOFF 16 counts as R
+//!
+//! - Group G (`grm::learn::burden_neighborhood` small-cluster calibration):
+//!   G1. Pure-null calibration across 20 seeds with `n_c = 2..3` clusters (no 41% z-inflation)
 
 use grm::bits::{self, BitMatrix, Bits};
+use grm::curate::{Call, Censor, Mic};
 use grm::learn::binary_metrics;
 use grm::learn::bundle_report::{BANDS, BundleDictionary};
 use grm::learn::burden_neighborhood::{
@@ -45,11 +58,31 @@ use grm::learn::staged_resid::{
     self, BundleKind, NEAR_TIE_BANDS, PairOp, QuarantineReason, Stage1Model, Stage1ModelKind,
     StagedResidConfig,
 };
+use grm::learn::tobit_mic::{self, CrossedReConfig};
 use grm::learn::tree::{Node, Split, Tree};
+use grm::mic_forensics::{
+    AuditConfig, AuditRecord, HarmonizeAction, harmonize_mic_records, run_forensics_audit,
+};
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use std::collections::BTreeSet;
+
+trait WarningFlag {
+    fn is_set(&self) -> bool;
+}
+
+impl WarningFlag for bool {
+    fn is_set(&self) -> bool {
+        *self
+    }
+}
+
+impl WarningFlag for Option<String> {
+    fn is_set(&self) -> bool {
+        self.as_deref().is_some_and(|s| !s.is_empty())
+    }
+}
 
 // ============================================================================
 // Shared Synthetic-Data Helpers
@@ -1051,6 +1084,10 @@ fn b1_burden_planted_neutral_hypermutator_5x() {
         );
         naive_false_units_total += naive_false.len();
 
+        // At default alpha=0.05 across 10 total cohorts (6 null + 4 causal), a well-calibrated
+        // Bonferroni test has expected FWER 0.50 cohorts; verify causal unit 0 is always declared,
+        // the 4x high-rate neutral decoy unit 1 is always blocked, and NeutralPool shows no
+        // hypermutator drift.
         let rep_guard = scan_units(&cohort, &sites, &units, None, &neutral_pool);
         assert!(
             rep_guard.declared_units.contains(&0),
@@ -1059,14 +1096,53 @@ fn b1_burden_planted_neutral_hypermutator_5x() {
         );
         assert!(
             !rep_guard.declared_units.contains(&1),
-            "seed {seed}: NeutralPool must block high-rate decoy unit 1; got {:?}",
+            "seed {seed}: NeutralPool must block 4x high-rate decoy unit 1; got {:?}",
             rep_guard.declared_units
         );
+        let diag = rep_guard
+            .neutral_pool
+            .as_ref()
+            .expect("NeutralPool diagnostics");
+        assert!(
+            diag.drift_z.abs() <= 2.5,
+            "seed {seed}: NeutralPool residual drift_z={} indicates hypermutator leakage",
+            diag.drift_z
+        );
         guard_false_units_total += rep_guard.declared_units.iter().filter(|&&u| u != 0).count();
+
+        // At alpha=0.01 (4-seed FWER <= 0.04), NeutralPool must declare strictly ONLY causal
+        // unit 0 with 0 false units on every seed, while ClusterOnly still makes false calls.
+        let cluster_only_01 = BurdenScanConfig {
+            guard: HypermutatorGuard::ClusterOnly,
+            alpha: 0.01,
+            ..Default::default()
+        };
+        let neutral_pool_01 = BurdenScanConfig {
+            guard: HypermutatorGuard::NeutralPool,
+            alpha: 0.01,
+            ..Default::default()
+        };
+        let rep_naive_01 = scan_units(&cohort, &sites, &units, None, &cluster_only_01);
+        assert!(
+            rep_naive_01.declared_units.iter().any(|&u| u != 0),
+            "seed {seed}: unguarded scan at alpha=0.01 should still falsely declare a decoy unit; got {:?}",
+            rep_naive_01.declared_units
+        );
+        let rep_guard_01 = scan_units(&cohort, &sites, &units, None, &neutral_pool_01);
+        assert_eq!(
+            rep_guard_01.declared_units,
+            vec![0],
+            "seed {seed}: NeutralPool at alpha=0.01 must declare ONLY causal unit 0; got {:?}",
+            rep_guard_01.declared_units
+        );
     }
     assert!(
-        guard_false_units_total <= 1 && naive_false_units_total >= 4,
-        "NeutralPool FWER across 4 seeds must stay <= 1 random null (got {guard_false_units_total}) while unguarded makes >= 4 false calls (got {naive_false_units_total})"
+        guard_false_units_total <= 1,
+        "NeutralPool at default alpha=0.05 across 4 seeds must stay <= 1 random null (got {guard_false_units_total})"
+    );
+    assert!(
+        naive_false_units_total >= 4,
+        "unguarded scan must make >= 4 false calls across 4 seeds, got {naive_false_units_total}"
     );
 }
 
@@ -1844,27 +1920,47 @@ fn c3_delta_mic_planted_lab_drift_nuisance() {
         f0.delta_mic_log2
     );
 
-    // Passing `lab_id` must control the false global +2.0 Lab-1 shift:
-    // neither null feature 1 (pure Lab 1) nor null feature 2 (7/8 Lab 1, 1/8 Lab 0) may stand
-    // as an uncontrolled / unflagged cross-lab replicated finding!
+    // Passing `lab_id` must strictly route lab-confounded calls out of `report.findings`:
+    // neither null feature 1 (pure Lab 1) nor null feature 2 (7/8 Lab 1, 1/8 Lab 0) may appear
+    // in `rep_with_lab.findings` — both MUST be routed to `rep_with_lab.lab_confounded_findings`
+    // and listed in `rep_with_lab.explanation1_vs_2_summary.lab_confounded_features`.
     assert_eq!(f0.cross_lab_replicated, Some(true));
-    let f1_finding = rep_with_lab.findings.iter().find(|f| f.feature == 1);
-    let f2_finding = rep_with_lab.findings.iter().find(|f| f.feature == 2);
-    let f1_controlled = f1_finding.is_none()
-        || (f1_finding.is_some_and(|f| f.cross_lab_replicated == Some(false))
-            && rep_with_lab
-                .explanation1_vs_2_summary
-                .lab_confounded_features
-                .contains(&1));
-    let f2_controlled = f2_finding.is_none()
-        || (f2_finding.is_some_and(|f| f.cross_lab_replicated == Some(false))
-            && rep_with_lab
-                .explanation1_vs_2_summary
-                .lab_confounded_features
-                .contains(&2));
     assert!(
-        f1_controlled && f2_controlled,
-        "passing lab_id failed to control global +2.0 Lab-1 drift: f1={f1_finding:?}, f2={f2_finding:?}, lab_summary={:?}",
+        !rep_with_lab.findings.iter().any(|f| f.feature == 1),
+        "lab-confounded pure-Lab-1 feature 1 must NOT appear in report.findings; got {:?}",
+        rep_with_lab.findings
+    );
+    assert!(
+        !rep_with_lab.findings.iter().any(|f| f.feature == 2),
+        "lab-confounded 7/8-Lab-1 feature 2 must NOT appear in report.findings; got {:?}",
+        rep_with_lab.findings
+    );
+    assert!(
+        rep_with_lab
+            .lab_confounded_findings
+            .iter()
+            .any(|f| f.feature == 1 && f.cross_lab_replicated == Some(false)),
+        "feature 1 must be routed to report.lab_confounded_findings; got {:?}",
+        rep_with_lab.lab_confounded_findings
+    );
+    assert!(
+        rep_with_lab
+            .lab_confounded_findings
+            .iter()
+            .any(|f| f.feature == 2 && f.cross_lab_replicated == Some(false)),
+        "feature 2 must be routed to report.lab_confounded_findings; got {:?}",
+        rep_with_lab.lab_confounded_findings
+    );
+    assert!(
+        rep_with_lab
+            .explanation1_vs_2_summary
+            .lab_confounded_features
+            .contains(&1)
+            && rep_with_lab
+                .explanation1_vs_2_summary
+                .lab_confounded_features
+                .contains(&2),
+        "both feature 1 and feature 2 must appear in explanation1_vs_2_summary.lab_confounded_features; got {:?}",
         rep_with_lab.explanation1_vs_2_summary
     );
 }
@@ -1968,6 +2064,123 @@ fn c4_delta_mic_multi_origin_true_plus2_censored() {
         (f0.delta_mic_log2 - 2.0).abs() < 0.35,
         "expected censored delta_mic_log2 near +2.0, got {:.3}",
         f0.delta_mic_log2
+    );
+}
+
+/// C5: Single carrier sample with `lab_id: None` must NOT disable the lab-confounding guard.
+/// When 23 of 24 carriers across 6 origins are read in Lab 1 (+2.0 global lab shift),
+/// 1 carrier has `lab_id: None`, and all comparison clades are read in Lab 0,
+/// `delta_mic_sister::analyze` must still catch lab confounding (excluding feature 1
+/// from `findings`, routing it to `lab_confounded_findings` / `lab_confounded_features`)
+/// and emit a warning.
+#[test]
+fn c5_delta_mic_missing_single_lab_id_still_catches_confounding() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0xC505);
+    let n_tips = 64;
+    let per_tip = 4;
+    let n_samples = n_tips * per_tip;
+    let tree = PhylogenyTree::balanced(n_tips).unwrap();
+
+    // Feature 0: true causal +2.0 shift across 6 origins (3 in Lab 0, 3 in Lab 1).
+    let true_tips = [0usize, 4, 8, 32, 36, 40];
+    // Feature 1: null marker with 0 true effect, 6 origins where carriers are in Lab 1 (+2.0 shift)
+    // and sisters are in Lab 0 — except 1 carrier sample on tip 12 has `lab_id: None`.
+    let lab_confounded_tips = [12usize, 16, 20, 24, 28, 44];
+
+    let mut tip_lab = vec![0u32; n_tips];
+    tip_lab[32..44].fill(1);
+    tip_lab[52..64].fill(1);
+    for &t in &lab_confounded_tips {
+        tip_lab[t] = 1;
+    }
+
+    let mut feat_rows: Vec<Vec<usize>> = Vec::new();
+    for tip_list in [true_tips.as_slice(), lab_confounded_tips.as_slice()] {
+        let set: BTreeSet<usize> = tip_list.iter().copied().collect();
+        feat_rows.push(
+            (0..n_samples)
+                .filter(|&s| set.contains(&(s / per_tip)))
+                .collect(),
+        );
+    }
+    for _ in 0..25 {
+        let mut tips: Vec<usize> = (0..n_tips).collect();
+        tips.shuffle(&mut rng);
+        let chosen: BTreeSet<usize> = tips.into_iter().take(6).collect();
+        feat_rows.push(
+            (0..n_samples)
+                .filter(|&s| chosen.contains(&(s / per_tip)))
+                .collect(),
+        );
+    }
+    let genotypes = matrix_from_indices(n_samples, &feat_rows);
+
+    let true_set: BTreeSet<usize> = true_tips.iter().copied().collect();
+    let missing_lab_sample = lab_confounded_tips[0] * per_tip;
+    let mut observations = Vec::with_capacity(n_samples);
+    for sample in 0..n_samples {
+        let tip = sample / per_tip;
+        let lab = tip_lab[tip];
+        let true_eff = if true_set.contains(&tip) { 2.0 } else { 0.0 };
+        let lab_shift = if lab == 1 { 2.0 } else { 0.0 };
+        let y = -1.5 + true_eff + lab_shift + 0.45 * std_normal(&mut rng);
+        observations.push(MicObservation {
+            tip,
+            mic: quantize_mic(y, -4.0, 6.0),
+            rep2: None,
+            lab_id: if sample == missing_lab_sample {
+                None
+            } else {
+                Some(lab)
+            },
+        });
+    }
+
+    let cfg = DeltaMicConfig {
+        enable_outlier_pruning: false,
+        ..Default::default()
+    };
+    let report = delta_mic_sister::analyze(&tree, &genotypes, &observations, &cfg).unwrap();
+
+    // True causal feature 0 must still be called cleanly.
+    let f0 = report
+        .findings
+        .iter()
+        .find(|f| f.feature == 0)
+        .expect("true causal feature 0 must be recovered");
+    assert_eq!(f0.cross_lab_replicated, Some(true));
+    assert!((f0.delta_mic_log2 - 2.0).abs() < 0.45);
+
+    // Feature 1 with one carrier missing `lab_id` must STILL be caught as lab-confounded.
+    assert!(
+        !report.findings.iter().any(|f| f.feature == 1),
+        "single missing lab_id must NOT let lab-confounded feature 1 slip into report.findings; got {:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .lab_confounded_findings
+            .iter()
+            .any(|f| f.feature == 1 && f.cross_lab_replicated == Some(false)),
+        "feature 1 must be routed to report.lab_confounded_findings; got {:?}",
+        report.lab_confounded_findings
+    );
+    assert!(
+        report
+            .explanation1_vs_2_summary
+            .lab_confounded_features
+            .contains(&1),
+        "feature 1 must appear in lab_confounded_features; got {:?}",
+        report.explanation1_vs_2_summary
+    );
+    assert!(
+        report
+            .explanation1_vs_2_summary
+            .warnings
+            .iter()
+            .any(|w| w.contains("lab_id")),
+        "missing lab_id must emit an explicit lab_id warning; got {:?}",
+        report.explanation1_vs_2_summary.warnings
     );
 }
 
@@ -2248,5 +2461,468 @@ fn d3_bundle_report_near_tie_disagreeing_at_off_sample() {
     assert!(
         !b_0.identifiable_single_feature && b_0.near_peers.len() == 1,
         "99%-agreeing near-twin (Jaccard 20/21 = 0.9524) must NOT become identifiable_single_feature=true when off_sample is its 1 differing sample; got {b_0:?}"
+    );
+}
+
+/// D4: Two unrelated rare variants both carrying `off_sample` must NOT be grouped into a
+/// near-tie bundle merely because `oriented_partition` complements both to 97%-active vectors.
+#[test]
+fn d4_bundle_unrelated_rare_rows_sharing_off_sample_not_grouped() {
+    let n = 100;
+    let mut x = BitMatrix::with_cols(n);
+    // Rare variant A: active on {0, 1, 2} (3 carriers, includes off_sample = 0).
+    push_bits(&mut x, &Bits::from_indices(n, [0, 1, 2]));
+    // Unrelated rare variant B: active on {0, 50, 51} (3 carriers, shares ONLY off_sample = 0).
+    // True direct Jaccard = 1 / 5 = 0.20 (far below every near-tie band >= 0.85).
+    push_bits(&mut x, &Bits::from_indices(n, [0, 50, 51]));
+    let names = vec!["rare_a".to_string(), "rare_b".to_string()];
+    let fit = Bits::ones(n);
+
+    for off_sample in [0usize, 99usize] {
+        let dict = BundleDictionary::new(&x, &fit, &names, off_sample, &[0, 1], 0.95).unwrap();
+        let b0 = dict.bundles(&[0]).unwrap().pop().unwrap();
+        let b1 = dict.bundles(&[1]).unwrap().pop().unwrap();
+        assert!(
+            b0.identifiable_single_feature && b0.near_peers.is_empty(),
+            "off_sample={off_sample}: unrelated rare_a must remain identifiable with 0 near peers; got {b0:?}"
+        );
+        assert!(
+            b1.identifiable_single_feature && b1.near_peers.is_empty(),
+            "off_sample={off_sample}: unrelated rare_b must remain identifiable with 0 near peers; got {b1:?}"
+        );
+
+        let rep = dict.report(&[vec![0], vec![1]]).unwrap();
+        assert_eq!(rep.all_named_exact_bundle_jaccard.mean, Some(0.0));
+        for bo in &rep.near_bundle_jaccard {
+            assert_eq!(
+                bo.overlap.mean,
+                Some(0.0),
+                "off_sample={off_sample}: unrelated rare variants must NOT merge at band {}",
+                bo.band
+            );
+        }
+    }
+}
+
+// ============================================================================
+// GROUP E: grm::learn::tobit_mic
+// ============================================================================
+
+/// E1: Singleton (`n = 1`) quality stratum stays bounded near the pooled residual SD
+/// (no blowup to 20+, no collapse to 0.01), and perfectly aliased site/lineage sets
+/// `aliasing_warning`.
+#[test]
+fn e1_tobit_singleton_quality_stratum_and_aliasing() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0xE101);
+    let n = 240usize;
+    let sites: Vec<usize> = (0..n).map(|i| i % 6).collect();
+    let lineages: Vec<usize> = (0..n).map(|i| (i / 6) % 6).collect();
+    let u_site = [-0.40, -0.25, -0.10, 0.10, 0.25, 0.40];
+    let v_lin = [-0.30, -0.15, -0.05, 0.05, 0.15, 0.30];
+
+    let mut x_fixed = Vec::with_capacity(n);
+    let mut lo = Vec::with_capacity(n);
+    let mut hi = Vec::with_capacity(n);
+    for i in 0..n {
+        let x1 = f64::from(u8::from(rng.random_bool(0.35)));
+        x_fixed.push(vec![1.0, x1]);
+        let y_star =
+            -1.0 + 2.0 * x1 + u_site[sites[i]] + v_lin[lineages[i]] + 0.6 * std_normal(&mut rng);
+        let (censor, step) = if y_star <= -3.5 {
+            (Censor::AtMost, -4.0)
+        } else if y_star > 4.5 {
+            (Censor::Above, 4.0)
+        } else {
+            (Censor::Exact, y_star.round().clamp(-3.0, 4.0))
+        };
+        let (a, b) = tobit_mic::mic_to_interval(step, censor, false);
+        lo.push(a);
+        hi.push(b);
+    }
+
+    // Quality tier 1 has strictly n = 1 singleton sample; tier 0 has 239 samples.
+    let mut quals = vec![0usize; n];
+    quals[0] = 1;
+    let mask = Bits::ones(n);
+
+    let model =
+        tobit_mic::fit_tobit_re_crossed(&x_fixed, &lo, &hi, &sites, &lineages, &quals, &mask);
+    assert!(model.converged, "crossed RE Tobit must converge");
+    assert!(
+        model.sigma_resid_pooled.is_finite() && (0.25..=1.5).contains(&model.sigma_resid_pooled),
+        "pooled residual SD should be reasonable, got {}",
+        model.sigma_resid_pooled
+    );
+    let s_singleton = model.resid_sigma(1);
+    assert!(
+        s_singleton.is_finite() && (0.20..=2.5).contains(&s_singleton),
+        "singleton n=1 quality tier SD must not blow up or collapse; got {s_singleton}"
+    );
+    assert!(
+        (s_singleton - model.sigma_resid_pooled).abs() <= 0.35,
+        "singleton n=1 quality tier SD ({s_singleton:.4}) must stay bounded near pooled SD ({:.4})",
+        model.sigma_resid_pooled
+    );
+    assert!(
+        model
+            .sigma_resid
+            .iter()
+            .all(|&s| s.is_finite() && (0.20..=2.5).contains(&s)),
+        "all quality tier SDs must stay bounded, got {:?}",
+        model.sigma_resid
+    );
+    assert!(
+        !model.aliasing_warning.is_set(),
+        "fully crossed 6x6 site/lineage design must NOT set aliasing_warning"
+    );
+
+    // Perfectly aliased site == lineage design MUST set `aliasing_warning`.
+    let quals_uniform = vec![0usize; n];
+    let model_aliased =
+        tobit_mic::fit_tobit_re_crossed(&x_fixed, &lo, &hi, &sites, &sites, &quals_uniform, &mask);
+    assert!(
+        model_aliased.aliasing_warning.is_set(),
+        "perfectly aliased site == lineage design must set aliasing_warning"
+    );
+    assert!(model_aliased.beta.iter().all(|v| v.is_finite()));
+    assert!(model_aliased.sigma_site.is_finite() && model_aliased.sigma_lineage.is_finite());
+}
+
+/// E2: Collinear lineage-defining fixed covariate (`katG@R463L`, 99% in non-L4 vs 1% in L4,
+/// true effect = 0.0) under a strong nonzero non-L4 vs L4 lineage effect AND discordant
+/// confounding shifts must emit `collinear_fixed_warning`, keep `beta[r463l]` bounded, and
+/// avoid collapsing `predict_population_mu`.
+#[test]
+fn e2_tobit_collinear_fixed_vs_lineage_no_drift() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0xE202);
+    let per_lin = 300usize;
+    let n_lins = 4usize; // 0, 1, 2 = non-L4; 3 = L4
+    let n = per_lin * n_lins;
+    let lineages: Vec<usize> = (0..n).map(|i| i / per_lin).collect();
+    let sites: Vec<usize> = (0..n).map(|i| i % 8).collect();
+    let quals = vec![0usize; n];
+
+    let u_site = [-0.35, -0.25, -0.15, -0.05, 0.05, 0.15, 0.25, 0.35];
+    let v_lin = [0.6, 0.8, 0.7, -1.2];
+    let v_lin_mean = v_lin.iter().sum::<f64>() / n_lins as f64;
+
+    let mut x_fixed = Vec::with_capacity(n);
+    let mut pop_true = Vec::with_capacity(n);
+    let mut lo = Vec::with_capacity(n);
+    let mut hi = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let lin = lineages[i];
+        let pos_in_lin = i % per_lin;
+        let katg_s315t = f64::from(u8::from(rng.random_bool(0.25)));
+        // 99% present in non-L4 (297/300 per lineage) vs 1% present in L4 (3/300).
+        let discordant = pos_in_lin < 3;
+        let katg_r463l = if (lin < 3) != discordant { 1.0 } else { 0.0 };
+        x_fixed.push(vec![1.0, katg_s315t, katg_r463l]);
+        let true_pop = -2.0 + v_lin_mean + 3.0 * katg_s315t;
+        pop_true.push(true_pop);
+
+        let mut y_star =
+            -2.0 + 3.0 * katg_s315t + u_site[sites[i]] + v_lin[lin] + 0.35 * std_normal(&mut rng);
+        if discordant {
+            y_star += if katg_r463l > 0.5 { 2.0 } else { -2.0 };
+        }
+        let (censor, step) = if y_star <= -3.5 {
+            (Censor::AtMost, -4.0)
+        } else if y_star > 4.5 {
+            (Censor::Above, 4.0)
+        } else {
+            (Censor::Exact, y_star.round().clamp(-3.0, 4.0))
+        };
+        let (a, b) = tobit_mic::mic_to_interval(step, censor, false);
+        lo.push(a);
+        hi.push(b);
+    }
+
+    let mask = Bits::ones(n);
+    let cfg = CrossedReConfig {
+        fixed_ridge: 1.0,
+        max_iters: 200,
+        tol: 1e-4,
+        ..CrossedReConfig::default()
+    };
+    let model = tobit_mic::fit_tobit_re_crossed_with_config(
+        &x_fixed, &lo, &hi, &sites, &lineages, &quals, &mask, &cfg,
+    );
+    assert!(
+        model.converged,
+        "collinear fixed vs lineage RE Tobit must converge"
+    );
+    assert!(
+        model.collinear_fixed_warning.is_some(),
+        "expected collinear_fixed_warning for 99%/1% lineage-collinear katG@R463L"
+    );
+
+    let pop_pred = model.predict_population_mu(&x_fixed);
+    let max_err = pop_pred
+        .iter()
+        .zip(&pop_true)
+        .map(|(p, t)| (p - t).abs())
+        .fold(0.0_f64, f64::max);
+    let mean_err = pop_pred
+        .iter()
+        .zip(&pop_true)
+        .map(|(p, t)| (p - t).abs())
+        .sum::<f64>()
+        / n as f64;
+    assert!(
+        max_err < 0.5 && mean_err < 0.35,
+        "collinear katG@R463L drifted predict_population_mu: max_err={max_err:.3}, mean_err={mean_err:.3}, beta={:?}",
+        model.beta
+    );
+    assert!(
+        (model.beta[1] - 3.0).abs() < 0.4 && model.beta[2].abs() < 0.75,
+        "expected beta[s315t]~3.0 and |beta[r463l]|<0.75, got beta={:?}",
+        model.beta
+    );
+}
+
+// ============================================================================
+// GROUP F: grm::mic_forensics
+// ============================================================================
+
+/// F1: Rescaled `>=320` in a 20x stratum codes `Mic { log2: 3, censor: Censor::Above }`
+/// (not `4`), and right-censored `>16` at ECOFF `16` counts as true resistant in the
+/// ECOFF jitter audit.
+#[test]
+fn f1_forensics_rescaled_ge_and_ecoff_censored_truth() {
+    // Part 1: 20x VITEK-2 scale shift (`>=320` -> `>=16` -> `Mic { log2: 3, Above }`).
+    let mut records = Vec::new();
+    let ref_vals: [(&str, Call); 12] = [
+        ("<=0.5", Call::S),
+        ("<=0.5", Call::S),
+        ("1", Call::S),
+        ("1", Call::S),
+        ("2", Call::S),
+        ("2", Call::S),
+        ("4", Call::R),
+        ("4", Call::R),
+        ("8", Call::R),
+        ("8", Call::R),
+        (">16", Call::R),
+        (">16", Call::R),
+    ];
+    for (idx, &(raw, sir)) in ref_vals.iter().enumerate() {
+        records.push(AuditRecord::new(
+            format!("ref_{idx}"),
+            "Ref",
+            "BROTH MICRODILUTION",
+            raw,
+            Some(sir),
+            Some(sir),
+        ));
+    }
+    let shifted_vals: [(&str, Call); 12] = [
+        ("<10", Call::S),
+        ("<=10", Call::S),
+        ("20", Call::S),
+        ("20", Call::S),
+        ("40", Call::S),
+        ("40", Call::S),
+        ("80", Call::R),
+        ("80", Call::R),
+        ("160", Call::R),
+        ("160", Call::R),
+        (">=320", Call::R),
+        (">320", Call::R),
+    ];
+    for (idx, &(raw, sir)) in shifted_vals.iter().enumerate() {
+        records.push(AuditRecord::new(
+            format!("s20x_{idx}"),
+            "Site20x",
+            "VITEK 2",
+            raw,
+            Some(sir),
+            Some(sir),
+        ));
+    }
+
+    let report = run_forensics_audit(&records, None, &AuditConfig::default()).unwrap();
+    assert_eq!(report.scale_multipliers.len(), 1);
+    assert!(
+        (report.scale_multipliers[0].detected_factor - 20.0).abs() < 1e-9,
+        "expected 20x scale factor, got {}",
+        report.scale_multipliers[0].detected_factor
+    );
+    let harmonized = harmonize_mic_records(&records, &report);
+
+    let ge_rec = harmonized
+        .iter()
+        .find(|h| h.original.sample_id == "s20x_10")
+        .expect(">=320 record present");
+    assert_eq!(ge_rec.action, HarmonizeAction::RescaledMic);
+    assert_eq!(ge_rec.harmonized_val, Some(16.0));
+    assert_eq!(
+        ge_rec.harmonized_mic,
+        Some(Mic {
+            log2: 3,
+            censor: Censor::Above,
+        }),
+        ">=320 at 20x (>=16) must code Mic {{ log2: 3, Above }} (not log2: 4)"
+    );
+
+    let gt_rec = harmonized
+        .iter()
+        .find(|h| h.original.sample_id == "s20x_11")
+        .expect(">320 record present");
+    assert_eq!(gt_rec.action, HarmonizeAction::RescaledMic);
+    assert_eq!(
+        gt_rec.harmonized_mic,
+        Some(Mic {
+            log2: 4,
+            censor: Censor::Above,
+        })
+    );
+
+    // Part 2: Right-censored `>16` at ECOFF 16 mg/L MUST count as true resistant.
+    let mut ecoff_records = Vec::new();
+    for i in 0..4 {
+        for (j, raw) in ["<=1", "2", "4", "8", "16"].iter().enumerate() {
+            ecoff_records.push(AuditRecord::new(
+                format!("wt_{i}_{j}"),
+                "Clean",
+                "BROTH MICRODILUTION",
+                *raw,
+                Some(Call::S),
+                Some(Call::S),
+            ));
+        }
+    }
+    for i in 0..5 {
+        ecoff_records.push(AuditRecord::new(
+            format!("above16_{i}"),
+            "Clean",
+            "BROTH MICRODILUTION",
+            ">16",
+            Some(Call::R),
+            Some(Call::R),
+        ));
+    }
+    for i in 0..3 {
+        ecoff_records.push(AuditRecord::new(
+            format!("exact32_{i}"),
+            "Clean",
+            "BROTH MICRODILUTION",
+            "32",
+            Some(Call::R),
+            Some(Call::R),
+        ));
+    }
+    let ecoff_cfg = AuditConfig {
+        ecoff_mg_l: Some(16.0),
+        sigma_lab: 0.85,
+        ..Default::default()
+    };
+    let ecoff_rep = run_forensics_audit(&ecoff_records, None, &ecoff_cfg).unwrap();
+    let ej = ecoff_rep
+        .ecoff_jitter
+        .expect("ecoff_jitter must be computed when ecoff_mg_l is set");
+    assert_eq!(ej.n_total, 28);
+    assert_eq!(
+        ej.n_true_resistant, 8,
+        "all 5 '>16' right-censored records + 3 exact '32' records at ECOFF 16 must count as true resistant (8 total), got {}",
+        ej.n_true_resistant
+    );
+    assert_eq!(ej.n_true_susceptible, 20);
+}
+
+// ============================================================================
+// GROUP G: Small-cluster null calibration (`grm::learn::burden_neighborhood`)
+// ============================================================================
+
+/// G1: Runs `burden_neighborhood::scan_units` across 20 random seeds with pure null `y`
+/// and small clusters (`n_c = 2..3`), verifying that empirical false-discovery rate and
+/// z-statistic variance stay calibrated (no 41% z-inflation).
+#[test]
+fn g1_null_calibration_small_clusters_across_seeds() {
+    let n_size2 = 80usize;
+    let n_size3 = 40usize;
+    let n = n_size2 * 2 + n_size3 * 3; // 280 samples across 120 small clusters (n_c in 2..=3)
+    let mut clusters = Vec::with_capacity(n);
+    for c in 0..n_size2 {
+        clusters.push(c as u32);
+        clusters.push(c as u32);
+    }
+    for c in 0..n_size3 {
+        let cid = (n_size2 + c) as u32;
+        clusters.push(cid);
+        clusters.push(cid);
+        clusters.push(cid);
+    }
+    assert_eq!(clusters.len(), n);
+
+    let n_units = 10usize;
+    let sites_per_unit = 8usize;
+    let cfg = BurdenScanConfig {
+        guard: HypermutatorGuard::ClusterOnly,
+        alpha: 0.05,
+        ..Default::default()
+    };
+
+    let mut false_discovery_seeds = 0usize;
+    let mut total_tested_units = 0usize;
+    let mut nominal_p05_hits = 0usize;
+    let mut sum_z2 = 0.0;
+
+    for seed in 0x6100..0x6114u64 {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let y = bits_from_fn(n, |_| rng.random_bool(0.50));
+        let mut rows: Vec<Vec<usize>> = Vec::with_capacity(n_units * sites_per_unit);
+        let mut unit_of_site: Vec<u32> = Vec::with_capacity(n_units * sites_per_unit);
+        for u in 0..n_units {
+            for _ in 0..sites_per_unit {
+                let carriers: Vec<usize> = (0..n).filter(|_| rng.random_bool(0.05)).collect();
+                rows.push(carriers);
+                unit_of_site.push(u as u32);
+            }
+        }
+        let sites = matrix_from_indices(n, &rows);
+        let mask = Bits::ones(n);
+        let units = collapse_lof_units(&sites, &unit_of_site, n_units, &mask, 0.5);
+        let cohort = Cohort {
+            resistant: &y,
+            clusters: &clusters,
+            mask: &mask,
+        };
+        let rep = scan_units(&cohort, &sites, &units, None, &cfg);
+        if !rep.declared_units.is_empty() {
+            false_discovery_seeds += 1;
+        }
+        for u in &rep.units {
+            let carriers = u.carriers as usize;
+            if carriers >= cfg.min_carriers
+                && rep.informative_samples.saturating_sub(carriers) >= cfg.min_carriers
+            {
+                total_tested_units += 1;
+                sum_z2 += u.z_lof * u.z_lof;
+                if u.p_lof < 0.05 {
+                    nominal_p05_hits += 1;
+                }
+            }
+        }
+    }
+
+    assert!(
+        total_tested_units >= 180,
+        "expected >= 180 tested null units across 20 seeds, got {total_tested_units}"
+    );
+    let empirical_p05_rate = nominal_p05_hits as f64 / total_tested_units as f64;
+    let mean_z2 = sum_z2 / total_tested_units as f64;
+    assert!(
+        false_discovery_seeds <= 4,
+        "small-cluster (n_c=2..3) null false-discovery rate inflated: {false_discovery_seeds}/20 seeds had false calls (expected <= 4)"
+    );
+    assert!(
+        empirical_p05_rate <= 0.10,
+        "small-cluster (n_c=2..3) nominal p<0.05 rate inflated to {empirical_p05_rate:.3} ({nominal_p05_hits}/{total_tested_units})"
+    );
+    assert!(
+        mean_z2 <= 1.30,
+        "small-cluster (n_c=2..3) z_lof variance inflated: mean(z^2)={mean_z2:.3} (expected ~1.0, not ~1.7 from 41% z-inflation)"
     );
 }

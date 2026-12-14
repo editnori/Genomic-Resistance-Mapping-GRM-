@@ -126,7 +126,7 @@ A report fitted under the exact rule carries `eval_config.tie_rule: "exact"`, an
 
 The first guard compares the two directories as places. A relative path, a link or a `..` names the same directory, whether or not it exists yet.
 
-`--exp-tie-trace FILE` writes one JSON line per tree-learner fit: its nodes searched, the nodes where the two rules pick different features, and a digest of each tree. The fits are the same as without it. A cart or rf fit that is exact or traced first checks that each class has fewer than `2^31` fitting samples, the bound its integer arithmetic needs.
+`--exp-tie-trace FILE` writes one JSON line per tree-learner fit: its nodes searched, the nodes where the two rules pick different features, a digest of each tree, and an additive `split_ties` object (`basis`, `splits`, and `tied_splits`). `split_ties` counts actual splits made during the fit rather than every searched node, recording ties under `best_exact_gain` for cart and rf and under `same_partition` for gbt. The fits are the same as without it. A cart or rf fit that is exact or traced first checks that each class has fewer than `2^31` fitting samples, the bound its integer arithmetic needs.
 
 `--fold-file` runs at the release's seeds and the present rule, and the null-fold refit ([null-fold-refit.md](null-fold-refit.md)) fits its fallbacks under the present rule. Each refuses the experiment's options beside it.
 
