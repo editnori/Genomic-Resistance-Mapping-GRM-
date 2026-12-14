@@ -15,17 +15,19 @@ Committed zero-ID aggregate files behind [docs/lab-records-result.md](../../docs
 ## Runner commands
 
 1. **CRyPTIC *Mycobacterium tuberculosis* (`13` drugs x 5-fold CV and Lineage 4 holdout):**
-   - `v16-bench --cohort <DRUG_DIR> --fold-col fold --seed 42 --arms rev14,staged_resid,burden,delta_mic,tobit,bundle --out <OUT_DIR>/cv5_<DRUG>`
-   - `v16-bench --cohort <DRUG_DIR> --fold-col l4_holdout_fold --seed 42 --arms rev14,staged_resid,burden,delta_mic,tobit,bundle --out <OUT_DIR>/l4_<DRUG>`
-   - `grm mic-audit --input <UKMYC_INH_TSV> --compare <REUSE_INH_TSV> --out <OUT_DIR>/mic_audit/mtb_inh_mic_audit.json` (redacted here via the `ForensicsReport::redacted_aggregate(0)` contract to `mtb_inh_mic_audit_zero_id.json`, stripping the `673` `collapsed_i_to_r_sample_ids` and setting `ids_redacted: true`).
+   - `v16-bench run --bundle <DRUG_DIR> --fold-col fold --seed 42 --arms rev14,staged_resid,burden,delta_mic,tobit,bundle --out-dir <OUT_DIR>/cv5_<DRUG>`
+   - `v16-bench run --bundle <DRUG_DIR> --fold-col l4_holdout_fold --test-fold 1 --seed 42 --arms rev14,staged_resid,burden,delta_mic,tobit,bundle --out-dir <OUT_DIR>/l4_<DRUG>`
+   - `grm mic-audit --input <UKMYC_INH_TSV> --compare-input <REUSE_INH_TSV> --out <OUT_DIR>/mic_audit/mtb_inh_mic_audit.json`
+   - Redaction note: at `cd2b0862`, `grm mic-audit` does not expose a CLI redaction flag. `mtb_inh_mic_audit_zero_id.json` was produced from `mtb_inh_mic_audit.json` in a post-processing script by emptying `collapsed_i_to_r_sample_ids`, `collapsed_i_to_s_sample_ids`, and any `affected_sample_ids` arrays and setting `summary.ids_redacted = true` (matching the `ForensicsReport::redacted_aggregate(0)` data layout).
 2. **GPS *Streptococcus pneumoniae* co-trimoxazole (`8,225` harmonized + `234` WGS k31 + South Africa within-country Etest vs. broth dilution):**
-   - `v16-bench --cohort <SPN_8225_DIR> --fold-col fold --seed 42 --arms rev14,staged_resid,burden,delta_mic,tobit,bundle --out <OUT_DIR>/spn_gps_8225`
-   - `v16-bench --cohort <SPN_234_DIR> --fold-col fold --seed 42 --arms rev14,staged_resid,burden,delta_mic,tobit,bundle --out <OUT_DIR>/spn_234_wgs_k31`
-   - `v16-bench --cohort <SA_WITHIN_DIR> --fold-col fold --seed 42 --arms tobit --out <OUT_DIR>/sa_within_<variant>`
-   - `grm mic-audit --input <GPS_RAW_COT_TSV> --out <OUT_DIR>/spn_raw_mic_audit.json` (stored here as `spn_gps_aggregate_audit_zero_id.json` with all sample IDs stripped and no small-cell count cut).
+   - `v16-bench run --bundle <SPN_8225_DIR> --fold-col fold --seed 42 --arms rev14,staged_resid,burden,delta_mic,tobit,bundle --out-dir <OUT_DIR>/spn_gps_8225`
+   - `v16-bench run --bundle <SPN_234_DIR> --fold-col fold --seed 42 --arms rev14,staged_resid,burden,delta_mic,tobit,bundle --out-dir <OUT_DIR>/spn_234_wgs_k31`
+   - `v16-bench run --bundle <SA_WITHIN_DIR> --fold-col fold --seed 42 --arms tobit --out-dir <OUT_DIR>/sa_within_<variant>`
+   - `grm mic-audit --input <GPS_RAW_COT_TSV> --out <OUT_DIR>/spn_raw_mic_audit.json` (aggregated into `spn_gps_aggregate_audit_zero_id.json` with all sample IDs stripped and no small-cell count cut).
 3. **Raw public table counts (`lab-records-counts.json`):**
-   - `python3 scripts/lab-records/lab_records_counts.py --gps <gps_monocle_published_isolates.csv.gz> --ukmyc <UKMYC_PHENOTYPES.csv.gz> --reuse <CRyPTIC_reuse_table_20240917.csv.gz> --samples <SAMPLES.csv.gz> --sites <SITES.csv.gz> --effects <EFFECTS.parquet> --bvbrc-amr <genome_amr.jsonl> --out reference/lab-records/lab-records-counts.json` (the full invocation is in `lab_records_counts.py`'s docstring; `--effects` requires `pyarrow`).
-   - Verified with `python3 scripts/lab-records/check_page_numbers.py reference/lab-records/lab-records-counts.json` (`61` checks passed; byte-for-byte SHA-256 `582bd5615fdbe0a742b567a097cd47ce20ce480a8ccdb3009b998d8344ea0c95`).
+   - `python3 scripts/lab-records/lab_records_counts.py --gps <gps_monocle_published_isolates.csv.gz> --ukmyc <UKMYC_PHENOTYPES.csv.gz> --reuse <CRyPTIC_reuse_table_20240917.csv.gz> --samples <SAMPLES.csv.gz> --sites <SITES.csv.gz> --effects <EFFECTS.parquet> --bvbrc-amr <genome_amr.jsonl> --out reference/lab-records/lab-records-counts.json` (the full invocation is in `lab_records_counts.py`'s docstring; `--effects` requires `pyarrow`; committed byte-for-byte with LF line endings, SHA-256 `582bd5615fdbe0a742b567a097cd47ce20ce480a8ccdb3009b998d8344ea0c95`).
+
+**Generator availability note:** Only `scripts/lab-records/lab_records_counts.py` (which produces `lab-records-counts.json`) is committed in this repository. The external cohort-bundle export scripts and the aggregation/redaction scripts that generated `cd2b0862_lab_variance_zero_id.json`, `spn_gps_aggregate_audit_zero_id.json`, `mtb_cryptic_aggregate_audit_zero_id.json`, `mtb_inh_mic_audit_zero_id.json`, and `spn_south_africa_within_summary.json` are not in this repository.
 
 ## Input files (name, bytes, SHA-256)
 
@@ -41,11 +43,11 @@ Committed zero-ID aggregate files behind [docs/lab-records-result.md](../../docs
 
 ## Files in this folder
 
-- `cd2b0862_lab_variance_zero_id.json` — Five-fold and Lineage 4 CRyPTIC TB + GPS pneumococcus crossed random-effects Tobit (`v16_tobit_re`) variance shares, named quality-grade left-over spreads (`HIGH`, `MEDIUM`, `LOW`, `BROTH DILUTION`, `ETEST`), convergence counts, flagged collinear-marker fold counts, and redacted `mic-audit` totals (no accuracy columns).
-- `lab-records-counts.json` — Raw-table counts for GPS co-trimoxazole, CRyPTIC reading grades, isoniazid table comparison, per-well delamanid counts by plate design and lab, and BV-BRC vs. CRyPTIC delamanid cross-check.
-- `mtb_cryptic_aggregate_audit_zero_id.json` — Zero-ID CRyPTIC TB aggregate audit by reader grade, lab, plate design, and isoniazid table comparison.
-- `mtb_inh_mic_audit_zero_id.json` — Redacted (`ids_redacted: true`) `grm mic-audit` output for CRyPTIC isoniazid (`673` `I` to `R` collapses, zero isolate IDs).
-- `spn_gps_aggregate_audit_zero_id.json` — Zero-ID `grm mic-audit` output for GPS co-trimoxazole across all `54` country-by-method strata with no small-cell suppression.
-- `spn_south_africa_within_summary.json` — Within-country South Africa Etest vs. broth dilution `v16_tobit_re` fold summaries.
-- `provenance_mtb.json` & `provenance_spn.json` — Build provenance and binary SHA-256 digests from both run hosts.
-- `SHA256SUMS` — SHA-256 checksums for every JSON file and README in this folder.
+- `cd2b0862_lab_variance_zero_id.json`: Five-fold and Lineage 4 CRyPTIC TB + GPS pneumococcus crossed random-effects Tobit (`v16_tobit_re`) full-precision mean variance shares, named quality-grade left-over spreads (`HIGH`, `MEDIUM`, `LOW`, `BROTH DILUTION`, `ETEST`), convergence counts, flagged collinear-marker fold counts, site/lineage compaction metadata, `n_mic_tested` counts (where `n_mic_exact + n_mic_at_most + n_mic_above = n_mic_tested`), and redacted `mic-audit` totals (no accuracy columns).
+- `lab-records-counts.json`: Raw-table counts for GPS co-trimoxazole, CRyPTIC reading grades, isoniazid table comparison, per-well delamanid counts by plate design and lab, and BV-BRC vs. CRyPTIC delamanid cross-check.
+- `mtb_cryptic_aggregate_audit_zero_id.json`: Zero-ID CRyPTIC TB aggregate audit by reader grade, lab, plate design, and isoniazid table comparison.
+- `mtb_inh_mic_audit_zero_id.json`: Redacted (`ids_redacted: true`) `grm mic-audit` output for CRyPTIC isoniazid (`673` `I` to `R` collapses, zero isolate IDs).
+- `spn_gps_aggregate_audit_zero_id.json`: Zero-ID `grm mic-audit` output for GPS co-trimoxazole across all `54` country-by-method strata with no small-cell suppression.
+- `spn_south_africa_within_summary.json`: Within-country South Africa Etest vs. broth dilution `v16_tobit_re` fold summaries.
+- `provenance_mtb.json` & `provenance_spn.json`: Build provenance and binary SHA-256 digests from both run hosts.
+- `SHA256SUMS`: SHA-256 checksums for every JSON file and README in this folder (verified locally with `sha256sum -c reference/lab-records/SHA256SUMS`; not currently run in GitHub CI).
