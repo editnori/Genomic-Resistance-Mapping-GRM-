@@ -39,6 +39,12 @@ path = "scripts/lasso-scan/main.rs"
 name = "learner-crosscheck"
 path = "scripts/learner-crosscheck/main.rs"
 
+# Aggregate laboratory records without invoking the prediction pipeline.
+[[example]]
+name = "lab-distribution"
+path = "scripts/lab-records/distribution.rs"
+test = true
+
 # Real-cohort head-to-head benchmark runner comparing rev14 baselines and v16 arms.
 [[example]]
 name = "v16-bench"

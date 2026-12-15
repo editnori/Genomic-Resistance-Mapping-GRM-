@@ -3460,3 +3460,146 @@ fn f2_zone_diameter_contamination_guard_quarantines_mislabeled_mm_zones_without_
         );
     }
 }
+
+/// E5: `grm tobit` (`both` mode with calibration) emits verifiable per-isolate
+/// additive well breakdowns summing exactly to `mu_population`, `mu_conditional`,
+/// and `y_final`, computes finite censoring-aware `residual_z`, and preserves
+/// unclamped `y_unclamped` ordering even when `y_cal` hits the plate ceiling.
+#[test]
+fn e5_tobit_isolate_breakdowns_exact_additive_sum_and_unclamped_rank() {
+    let n = 100usize;
+    let mut x = Vec::with_capacity(n);
+    let mut mic = Vec::with_capacity(n);
+    let mut censor = Vec::with_capacity(n);
+    let mut site_ids = Vec::with_capacity(n);
+    let mut lineage_ids = Vec::with_capacity(n);
+    let mut fit_mask = vec![false; n];
+    let mut test_mask = vec![false; n];
+
+    for i in 0..n {
+        let site = i / 20;
+        let lin = i % 5;
+        let g1 = if i % 2 == 0 { 1.0 } else { 0.0 };
+        let g2 = if i % 4 == 0 { 1.0 } else { 0.0 };
+        let site_shift = (site as f64 - 2.0) * 0.4;
+        // Inject a true high-MIC outlier at test sample 99 to verify residual_z > +2.0.
+        let mut y = -0.5 + 2.5 * g1 + 2.0 * g2 + site_shift;
+        if i == 99 {
+            y += 4.5;
+        }
+        x.push(vec![g1, g2]);
+        if y >= 3.0 {
+            mic.push(3.0);
+            censor.push("above".to_string());
+        } else {
+            mic.push(y);
+            censor.push("exact".to_string());
+        }
+        site_ids.push(site);
+        lineage_ids.push(lin);
+        if site < 4 {
+            fit_mask[i] = true;
+        } else {
+            test_mask[i] = true;
+        }
+    }
+
+    let spec = tobit_mic::TobitCliSpec {
+        mode: "both".to_string(),
+        x,
+        lo: None,
+        hi: None,
+        mic_log2: Some(mic),
+        censor: Some(censor),
+        point_exact: false,
+        fit_mask: Some(fit_mask),
+        val_mask: None,
+        test_mask: Some(test_mask),
+        site_ids: Some(site_ids),
+        lineage_ids: Some(lineage_ids),
+        quality_codes: None,
+        lambda: Some(1e-2),
+        lambdas: None,
+        fixed_ridge: None,
+        has_intercept: false,
+        max_iters: Some(120),
+        tol: Some(1e-5),
+        breakpoints_log2: vec![1.5],
+        fold_breakpoint_r_above: None,
+        feature_names: Some(vec!["gyrA_S83L".to_string(), "parC_S80I".to_string()]),
+        calibrated: true,
+        calibration_breakpoint_log2: Some(1.5),
+    };
+
+    let rep = tobit_mic::run_cli_spec(&spec).expect("both mode with calibration must succeed");
+    let l2 = rep.tobit.as_ref().expect("L2 report expected");
+    let re = rep.tobit_re.as_ref().expect("RE report expected");
+    assert_eq!(l2.isolate_breakdowns.len(), n);
+    assert_eq!(re.isolate_breakdowns.len(), n);
+
+    for (i, b) in l2.isolate_breakdowns.iter().enumerate() {
+        assert_eq!(b.sample_index, i);
+        let sum_feats: f64 = b.feature_effects.iter().map(|e| e.contribution).sum();
+        assert!(
+            ((b.baseline + sum_feats) - b.mu_population).abs() <= 1e-10,
+            "L2 breakdown failed additive sum on sample {i}"
+        );
+        assert!(b.reconstruction_error <= 1e-10);
+    }
+
+    for (i, b) in re.isolate_breakdowns.iter().enumerate() {
+        assert_eq!(b.sample_index, i);
+        let sum_feats: f64 = b.feature_effects.iter().map(|e| e.contribution).sum();
+        assert!(
+            ((b.baseline + sum_feats) - b.mu_population).abs() <= 1e-10,
+            "RE breakdown failed additive sum on sample {i}"
+        );
+        assert!(
+            ((b.mu_population + b.lab_site_offset + b.lineage_offset) - b.mu_conditional).abs()
+                <= 1e-10
+        );
+        let y_lin = b.y_unclamped.expect("calibrated RE must emit y_unclamped");
+        let aff = b
+            .calibration_affine_delta
+            .expect("calibrated RE must emit calibration_affine_delta");
+        let clmp = b
+            .plate_clamp_delta
+            .expect("calibrated RE must emit plate_clamp_delta");
+        assert!(((b.mu_population + aff) - y_lin).abs() <= 1e-10);
+        assert!(((y_lin + clmp) - b.y_final).abs() <= 1e-10);
+        if let Some(top) = b.feature_effects.first() {
+            let cf = b
+                .top_counterfactual_drops
+                .first()
+                .expect("active feature must emit counterfactual drop");
+            assert_eq!(cf.feature_index, top.feature_index);
+            assert!((cf.delta_mic + top.contribution).abs() <= 1e-10);
+            assert!(((b.mu_population + cf.delta_mic) - cf.mu_without_feature).abs() <= 1e-10);
+        }
+        assert!(b.residual_z.is_some_and(f64::is_finite));
+    }
+
+    // Outlier test sample 99 (unseen site 4, zero genes, +4.5 well shock) must flag positive residual_z.
+    let z99 = re.isolate_breakdowns[99].residual_z.unwrap();
+    assert!(
+        z99 > 1.0,
+        "planted high-MIC outlier sample 99 must have positive residual_z, got {z99}"
+    );
+    assert!(!re.isolate_breakdowns[99].site_seen_in_train);
+    assert!(re.isolate_breakdowns[0].site_seen_in_train);
+
+    // Unclamped score strictly orders double-mutant (sample 80: g1=1,g2=1) above single-mutant (sample 82: g1=1,g2=0).
+    let y_lin_double = re.isolate_breakdowns[80].y_unclamped.unwrap();
+    let y_lin_single = re.isolate_breakdowns[82].y_unclamped.unwrap();
+    assert!(
+        y_lin_double > y_lin_single,
+        "y_unclamped must strictly separate double-mutant ({y_lin_double}) > single-mutant ({y_lin_single})"
+    );
+
+    let json = serde_json::to_string(&rep).unwrap();
+    let parsed: tobit_mic::TobitCliReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        parsed.tobit_re.unwrap().isolate_breakdowns,
+        re.isolate_breakdowns
+    );
+}

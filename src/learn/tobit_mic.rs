@@ -3982,6 +3982,7 @@ impl TobitCalibration {
         CalibratedPrediction {
             mu_raw,
             y_cal,
+            y_unclamped: Some(y_lin),
             sigma_eff,
             lo80: y_cal - half80,
             hi80: y_cal + half80,
@@ -3999,6 +4000,11 @@ impl TobitCalibration {
 pub struct CalibratedPrediction {
     pub mu_raw: f64,
     pub y_cal: f64,
+    /// Unclamped affine recalibrated score `slope * mu_raw + intercept` used for
+    /// order-preserving binary S/R ranking (AUC) and Platt probability scaling
+    /// so plate-boundary clamping on `y_cal` never creates flat ceiling ties.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y_unclamped: Option<f64>,
     pub sigma_eff: f64,
     pub lo80: f64,
     pub hi80: f64,
@@ -4008,6 +4014,306 @@ pub struct CalibratedPrediction {
     pub prob_r: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call_r: Option<bool>,
+}
+
+/// One active feature's exact additive well contribution on a single isolate.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FeatureContribution {
+    pub feature_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub value: f64,
+    pub weight: f64,
+    pub contribution: f64,
+}
+
+/// Exact counterfactual shift from dropping one active feature on a single isolate.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CounterfactualDrop {
+    pub feature_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Change in predicted log2(MIC) caused by removing this feature (`-contribution`).
+    pub delta_mic: f64,
+    /// Population log2(MIC) prediction with this feature set to zero.
+    pub mu_without_feature: f64,
+}
+
+/// Verifiable per-isolate additive well breakdown for Tobit MIC predictions.
+///
+/// Exact additive invariants:
+/// - `baseline + sum(feature_effects.contribution) == mu_population` (within `reconstruction_error`)
+/// - `mu_population + lab_site_offset + lineage_offset == mu_conditional`
+/// - When calibrated: `mu_population + calibration_affine_delta == y_unclamped`
+///   and `y_unclamped + plate_clamp_delta == y_final`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IsolateTobitBreakdown {
+    pub sample_index: usize,
+    pub baseline: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feature_effects: Vec<FeatureContribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_id: Option<usize>,
+    #[serde(default)]
+    pub site_seen_in_train: bool,
+    pub lab_site_offset: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lab_site_offset_z: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_id: Option<usize>,
+    #[serde(default)]
+    pub lineage_seen_in_train: bool,
+    pub lineage_offset: f64,
+    pub mu_population: f64,
+    pub mu_conditional: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_affine_delta: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y_unclamped: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plate_clamp_delta: Option<f64>,
+    pub y_final: f64,
+    pub sigma_eff: f64,
+    /// Censoring-aware standardized residual `E[(Y* - y_final) / sigma_eff | lo < Y* <= hi]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_z: Option<f64>,
+    /// Absolute difference `|(baseline + sum(feature_effects)) - mu_population|`.
+    pub reconstruction_error: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_counterfactual_drops: Vec<CounterfactualDrop>,
+}
+
+fn censoring_aware_residual_z(lo: f64, hi: f64, y_final: f64, sigma_eff: f64) -> Option<f64> {
+    if !y_final.is_finite() || !sigma_eff.is_finite() || sigma_eff <= 0.0 {
+        return None;
+    }
+    if lo.is_nan() || hi.is_nan() || lo > hi {
+        return None;
+    }
+    if lo.is_infinite() && lo.is_sign_negative() && hi.is_infinite() && hi.is_sign_positive() {
+        return None;
+    }
+    let (e_y, _) = truncated_normal_moments(lo, hi, y_final, sigma_eff);
+    let z = (e_y - y_final) / sigma_eff;
+    z.is_finite().then_some(z)
+}
+
+/// Builds verifiable per-isolate additive well breakdowns for a dense L2 Tobit model.
+#[allow(clippy::too_many_arguments)]
+pub fn explain_l2_predictions(
+    model: &TobitL2Model,
+    x: &[Vec<f64>],
+    mu: &[f64],
+    lo: &[f64],
+    hi: &[f64],
+    feature_names: Option<&[String]>,
+    quality_codes: Option<&[usize]>,
+    quality_levels: Option<&[usize]>,
+    quality_sigmas: Option<&[f64]>,
+) -> Vec<IsolateTobitBreakdown> {
+    let n = x.len();
+    let p = x.first().map_or(0, Vec::len);
+    let baseline = model.raw_intercept();
+    let raw_beta = model.raw_beta(p);
+    let mut out = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let mut effects = Vec::new();
+        let mut sum_eff = 0.0;
+        for j in 0..p {
+            let val = x[i][j];
+            let w = raw_beta[j];
+            let contrib = val * w;
+            if contrib.abs() > 1e-12 {
+                sum_eff += contrib;
+                effects.push(FeatureContribution {
+                    feature_index: j,
+                    name: feature_names.and_then(|ns| ns.get(j).cloned()),
+                    value: val,
+                    weight: w,
+                    contribution: contrib,
+                });
+            }
+        }
+        effects.sort_by(|a, b| {
+            b.contribution
+                .abs()
+                .total_cmp(&a.contribution.abs())
+                .then_with(|| a.feature_index.cmp(&b.feature_index))
+        });
+
+        let mu_pop = mu[i];
+        let reconstruction_error = ((baseline + sum_eff) - mu_pop).abs();
+        let sigma_eff = match (quality_codes, quality_levels, quality_sigmas) {
+            (Some(qcs), Some(lvls), Some(sigs)) => lvls
+                .binary_search(&qcs[i])
+                .ok()
+                .and_then(|idx| sigs.get(idx).copied())
+                .unwrap_or(model.sigma),
+            _ => model.sigma,
+        };
+        let residual_z = censoring_aware_residual_z(lo[i], hi[i], mu_pop, sigma_eff);
+        let top_counterfactual_drops = effects
+            .iter()
+            .take(5)
+            .map(|e| CounterfactualDrop {
+                feature_index: e.feature_index,
+                name: e.name.clone(),
+                delta_mic: -e.contribution,
+                mu_without_feature: mu_pop - e.contribution,
+            })
+            .collect();
+
+        out.push(IsolateTobitBreakdown {
+            sample_index: i,
+            baseline,
+            feature_effects: effects,
+            site_id: None,
+            site_seen_in_train: false,
+            lab_site_offset: 0.0,
+            lab_site_offset_z: None,
+            lineage_id: None,
+            lineage_seen_in_train: false,
+            lineage_offset: 0.0,
+            mu_population: mu_pop,
+            mu_conditional: mu_pop,
+            calibration_affine_delta: None,
+            y_unclamped: None,
+            plate_clamp_delta: None,
+            y_final: mu_pop,
+            sigma_eff,
+            residual_z,
+            reconstruction_error,
+            top_counterfactual_drops,
+        });
+    }
+    out
+}
+
+/// Builds verifiable per-isolate additive well breakdowns for a crossed random-effects
+/// Tobit model (optionally paired with LOSO [`CalibratedPrediction`] outputs).
+#[allow(clippy::too_many_arguments)]
+pub fn explain_re_predictions(
+    model: &CrossedReTobitModel,
+    x_fixed: &[Vec<f64>],
+    has_intercept_in_input: bool,
+    mu_population: &[f64],
+    site_ids: &[usize],
+    lineage_ids: &[usize],
+    quality_codes: &[usize],
+    lo: &[f64],
+    hi: &[f64],
+    feature_names: Option<&[String]>,
+    calibrated_predictions: Option<&[CalibratedPrediction]>,
+) -> Vec<IsolateTobitBreakdown> {
+    let n = x_fixed.len();
+    let p_fixed = model.beta.len();
+    let mut out = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let row = &x_fixed[i];
+        let baseline = if p_fixed > 0 {
+            row[0] * model.beta[0]
+        } else {
+            0.0
+        };
+        let mut effects = Vec::new();
+        let mut sum_eff = 0.0;
+        for (col, (&val, &w)) in row.iter().zip(model.beta.iter()).enumerate().skip(1) {
+            let contrib = val * w;
+            if contrib.abs() > 1e-12 {
+                sum_eff += contrib;
+                let feat_idx = if has_intercept_in_input { col } else { col - 1 };
+                effects.push(FeatureContribution {
+                    feature_index: feat_idx,
+                    name: feature_names.and_then(|ns| ns.get(feat_idx).cloned()),
+                    value: val,
+                    weight: w,
+                    contribution: contrib,
+                });
+            }
+        }
+        effects.sort_by(|a, b| {
+            b.contribution
+                .abs()
+                .total_cmp(&a.contribution.abs())
+                .then_with(|| a.feature_index.cmp(&b.feature_index))
+        });
+
+        let site_id = site_ids[i];
+        let site_seen = model.site_levels.binary_search(&site_id).is_ok();
+        let lab_site_offset = model.site_effect(site_id);
+        let lab_site_offset_z = if site_seen && model.sigma_site > 1e-9 {
+            Some(lab_site_offset / model.sigma_site)
+        } else {
+            None
+        };
+
+        let lineage_id = lineage_ids[i];
+        let lineage_seen = model.lineage_levels.binary_search(&lineage_id).is_ok();
+        let lineage_offset = model.lineage_effect(lineage_id);
+
+        let mu_pop = mu_population[i];
+        let mu_cond = mu_pop + lab_site_offset + lineage_offset;
+        let reconstruction_error = ((baseline + sum_eff) - mu_pop).abs();
+
+        let (cal_aff_delta, y_unclamped, plate_clamp_delta, y_final, sigma_eff) =
+            if let Some(cal_preds) = calibrated_predictions {
+                let cp = &cal_preds[i];
+                let y_lin = cp.y_unclamped.unwrap_or(cp.y_cal);
+                (
+                    Some(y_lin - mu_pop),
+                    Some(y_lin),
+                    Some(cp.y_cal - y_lin),
+                    cp.y_cal,
+                    cp.sigma_eff,
+                )
+            } else {
+                (
+                    None,
+                    None,
+                    None,
+                    mu_pop,
+                    model.marginal_sigma_for_quality(quality_codes[i]),
+                )
+            };
+
+        let residual_z = censoring_aware_residual_z(lo[i], hi[i], y_final, sigma_eff);
+        let top_counterfactual_drops = effects
+            .iter()
+            .take(5)
+            .map(|e| CounterfactualDrop {
+                feature_index: e.feature_index,
+                name: e.name.clone(),
+                delta_mic: -e.contribution,
+                mu_without_feature: mu_pop - e.contribution,
+            })
+            .collect();
+
+        out.push(IsolateTobitBreakdown {
+            sample_index: i,
+            baseline,
+            feature_effects: effects,
+            site_id: Some(site_id),
+            site_seen_in_train: site_seen,
+            lab_site_offset,
+            lab_site_offset_z,
+            lineage_id: Some(lineage_id),
+            lineage_seen_in_train: lineage_seen,
+            lineage_offset,
+            mu_population: mu_pop,
+            mu_conditional: mu_cond,
+            calibration_affine_delta: cal_aff_delta,
+            y_unclamped,
+            plate_clamp_delta,
+            y_final,
+            sigma_eff,
+            residual_z,
+            reconstruction_error,
+            top_counterfactual_drops,
+        });
+    }
+    out
 }
 
 /// Crossed random-effects Tobit model paired with its training-only LOSO
@@ -4800,6 +5106,8 @@ pub struct TobitCliL2Report {
     pub prob_ge_by_breakpoint: BTreeMap<String, Vec<f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub breakpoint_portability: Vec<BreakpointShiftMetrics>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isolate_breakdowns: Vec<IsolateTobitBreakdown>,
 }
 
 impl TobitCliL2Report {
@@ -4879,6 +5187,8 @@ pub struct TobitCliReReport {
     pub test_cov80: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_cov90: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isolate_breakdowns: Vec<IsolateTobitBreakdown>,
 }
 
 impl TobitCliReReport {
@@ -5174,6 +5484,18 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
             _ => Vec::new(),
         };
 
+        let isolate_breakdowns = explain_l2_predictions(
+            &model,
+            &spec.x,
+            &mu,
+            &lo,
+            &hi,
+            spec.feature_names.as_deref(),
+            spec.quality_codes.as_deref(),
+            quality_codes_out.as_deref(),
+            quality_sigmas.as_deref(),
+        );
+
         Some(TobitCliL2Report {
             lambda: model.lambda,
             intercept: model.raw_intercept(),
@@ -5192,6 +5514,7 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
             mu_pred: mu,
             prob_ge_by_breakpoint,
             breakpoint_portability,
+            isolate_breakdowns,
         })
     } else {
         None
@@ -5384,6 +5707,20 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
             _ => Vec::new(),
         };
 
+        let isolate_breakdowns = explain_re_predictions(
+            &model,
+            &x_fixed,
+            spec.has_intercept,
+            &mu_pop,
+            &site_ids,
+            &lineage_ids,
+            &quality_codes,
+            &lo,
+            &hi,
+            spec.feature_names.as_deref(),
+            calibrated_predictions.as_deref(),
+        );
+
         Some(TobitCliReReport {
             fixed_ridge,
             beta: model.beta,
@@ -5420,6 +5757,7 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
             test_interval_mae,
             test_cov80,
             test_cov90,
+            isolate_breakdowns,
         })
     } else {
         None
