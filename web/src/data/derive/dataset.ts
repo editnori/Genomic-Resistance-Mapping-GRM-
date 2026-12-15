@@ -175,6 +175,31 @@ export const termLabel = (card: FeatureCard | undefined, id: number, unnamed = `
 export const ruleWords = (rule: Rule, features: Map<number, FeatureCard>): string =>
   `${rule.presence ? "Presence" : "Absence"} of ${termLabel(features.get(rule.feature), rule.feature)}`;
 
+/** Whether the report recorded outer-fold SCM models beside its final models. */
+export const hasFoldScmRules = (r: DatasetReport): boolean =>
+  r.fold_models?.splits.some((s) => s.scm.length > 0) ?? false;
+
+/** Why the rule that made out-of-fold predictions stays marked unverified. */
+export const testRuleStatusNote = (r: DatasetReport): string =>
+  hasFoldScmRules(r)
+    ? "Fold model rules are saved in this report, but this view does not compare them with the final model rule yet."
+    : "This report did not save fold model rules, so it cannot verify whether out-of-fold predictions used the final model rule.";
+
+/** The final SCM rules as plain-word lines, in the model's order. */
+export const finalScmRuleLines = (r: DatasetReport): string[] => {
+  const features = featureIndex(r);
+  return r.models.scm.rules.map((rule) => ruleWords(rule, features));
+};
+
+/** One compact line summarizing the final SCM rule set, for narrow tooltips. */
+export const finalScmRuleSummary = (r: DatasetReport): string => {
+  const lines = finalScmRuleLines(r);
+  if (lines.length === 0) return `No rule found (fitted on all ${int(r.counts.samples)} isolates).`;
+  if (lines.length === 1) return `${lines[0]} (fitted on all ${int(r.counts.samples)} isolates).`;
+  const mode = r.models.scm.kind === "disjunction" ? "any" : "all";
+  return `${lines[0]} (+${lines.length - 1} more, ${mode} of ${lines.length} rules fitted on all ${int(r.counts.samples)} isolates).`;
+};
+
 /** What a rule term's ties add to its words (`report::tie_words`), or null
  *  when nothing ties it. `nEquivalent` counts the other rules with the same
  *  covered and lost counts at the term's greedy step, so the term is one of

@@ -37,6 +37,9 @@ describe("methods rule words", () => {
     expect(page({ ...manifest, evaluation_revision: 14, rule_text_version: undefined })).toContain(
       `come from this release's index (evaluation revision 14, rule wording 2 or earlier: the index gives no number). ${tail}`,
     );
+    expect(page({ ...manifest, evaluation_revision: 14, rule_text_version: 3 })).toContain(
+      "Every rule shown in the Datasets table and each dataset report comes from the final model fitted on all isolates; separate fold models made the out-of-fold test predictions, and their rules stay unverified.",
+    );
   });
 });
 
