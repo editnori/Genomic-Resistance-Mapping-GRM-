@@ -303,6 +303,8 @@ describe("continuation slides", () => {
     expect(outside).toMatch(/(Presence|Absence) of k-mers 46 bp from the nearest annotated protein-coding gene, mgrB/);
     expect(outside).not.toMatch(/(Presence|Absence) of mgrB/);
     expect(outside).toContain("outside protein-coding genes, 46 bp from mgrB");
+    expect(outside).toContain("Final model, rule 1 of");
+    expect(outside).toContain("Test model rule: Unverified");
   });
 
   it("moves the rule's sequence onto its own slide only when the two do not fit together", async () => {

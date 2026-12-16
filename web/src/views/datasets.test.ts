@@ -176,4 +176,18 @@ describe("dataset catalog", () => {
     expect(cell).toContain("Staph ·</span>");
     expect(cell).not.toContain("<i>");
   });
+
+  it("labels the rule column under Final model beside test scores and marks the test rule unverified", () => {
+    const ruleCol = datasetColumns(false, undefined).find((c) => c.id === "rule")!;
+    expect(ruleCol.header).toBe("Final model");
+    expect(ruleCol.unit).toBe("SCM · test rule unverified");
+    const tipText = (ruleCol.tip ?? []).map((l) => `${l.term ?? ""} ${l.text ?? ""}`).join(" ");
+    expect(tipText).toContain("Final model");
+    expect(tipText).toContain("fitted on all isolates");
+    expect(tipText).toContain("unverified");
+
+    const page = text(render(manifest.datasets));
+    expect(page).toContain("Final modelSCM · test rule unverified");
+    expect(page).toContain("Final model all-isolates SCM rule; test rule unverified");
+  });
 });

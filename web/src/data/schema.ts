@@ -319,6 +319,21 @@ export interface EvalConfig {
   seed: number;
 }
 
+export interface FoldScm {
+  kind: "conjunction" | "disjunction";
+  p: number;
+  rules: Rule[];
+}
+
+export interface FoldSplitModels {
+  scheme: Scheme;
+  scm: FoldScm[];
+}
+
+export interface FoldModels {
+  splits: FoldSplitModels[];
+}
+
 export interface DatasetReport {
   schema: number;
   id: string;
@@ -365,6 +380,9 @@ export interface DatasetReport {
   mic: MicResult | null;
   models: FinalModels;
   features: FeatureCard[];
+  /** Outer-fold models recorded after revision 14 (docs/report-rule-fields.md).
+   *  Absent in all 274 revision 14 release reports. */
+  fold_models?: FoldModels;
   seconds: number;
 }
 

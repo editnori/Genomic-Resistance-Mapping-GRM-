@@ -48,8 +48,9 @@ export const RuleFigure = ({ manifest, page = 0, pages }: { manifest: Manifest; 
   const split = pages !== undefined && pages > 1 && context !== "";
   const header = (
     <>
-      <p className="text-note text-muted-text">
-        {datasetTitle(r)} · rule 1 of {r.models.scm.rules.length}
+      <p className="text-note text-muted-text" data-test-rule-status="">
+        {datasetTitle(r)} · Final model, rule 1 of {r.models.scm.rules.length} ·{" "}
+        <strong className="font-semibold text-coral-text">Test model rule: Unverified</strong>
       </p>
       {/* The rule as the inspector words it (ruleWords, the index's termLabel): k-mers that lie in no
           protein-coding gene are named by their distance from the nearest one, not by its bare name. */}

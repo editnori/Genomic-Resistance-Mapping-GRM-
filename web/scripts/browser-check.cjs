@@ -1400,7 +1400,7 @@ async function interactions(page, tag, width) {
     return { rows: rows.length, vme: rows.filter(r => v(r, 5) === 'meets').length, me: rows.filter(r => v(r, 6) === 'meets').length, mic: rows.filter(r => v(r, 8) === 'meets').length, headers: [...region.querySelectorAll('thead th')].map(e => e.textContent), scope: [...region.querySelectorAll('thead th')].every(e => e.scope === 'col') };
   });
   check(tag + ' judged thresholds and counts', status.rows === expected.datasets && status.vme === expected.stats.vmeMeets && status.me === expected.stats.meMeets && status.mic === expected.stats.micAbove90 && status.scope, status);
-  check(tag + ' table headers', JSON.stringify(status.headers) === JSON.stringify(['Dataset', 'Random', 'Lineage', 'Gappoints', 'Isolates', 'VME≤1.5%', 'ME≤3%', 'Catalog', 'MIC≥90%', 'Ruleset covering machine']), status.headers);
+  check(tag + ' table headers', JSON.stringify(status.headers) === JSON.stringify(['Dataset', 'Random', 'Lineage', 'Gappoints', 'Isolates', 'VME≤1.5%', 'ME≤3%', 'Catalog', 'MIC≥90%', 'Final modelSCM · test rule unverified']), status.headers);
   await judgedCheck(page, tag);
   const classes = await page.getByRole('region', { name: 'Datasets', exact: true }).evaluate(region => {
     const rows = [...region.querySelectorAll('tbody tr')];
@@ -1583,6 +1583,11 @@ async function interactions(page, tag, width) {
   check(tag + ' inspector names the drug class with its family mark', head.classMark !== null, head.classMark);
   const seg = await page.getByRole('group', { name: 'Errors measured under' }).evaluate(g => [...g.querySelectorAll('button')].map(b => ({ text: b.textContent, pressed: b.getAttribute('aria-pressed'), fill: getComputedStyle(b).backgroundColor, ink: 'rgb(' + getComputedStyle(document.documentElement).getPropertyValue('--ink').trim().split(/\s+/).join(', ') + ')' })));
   check(tag + ' ink segmented errors switch', seg.length === 2 && seg[0].text === 'Errors, random split' && seg[1].text === 'Errors, lineages held out' && seg[0].pressed === 'true' && seg[0].fill === seg[0].ink, seg);
+  const prov = await page.locator('[data-rule-provenance]').evaluate(el => {
+    const terms = [...el.querySelectorAll('dt')].map(d => d.textContent);
+    return { terms, text: el.textContent ?? '' };
+  });
+  check(tag + ' inspector shows Final model beside test prediction with unverified test rule', JSON.stringify(prov.terms) === JSON.stringify(['Test prediction', 'Test model rule', 'Final model']) && prov.text.includes('Unverified'), prov);
   if (width >= 1280) {
     const frames = await page.evaluate(() => [...document.querySelectorAll('dialog [role="region"]')].filter(e => e.getClientRects().length > 0).map(e => ({ label: e.getAttribute('aria-label'), scroll: e.scrollWidth, client: e.clientWidth })).filter(f => f.scroll > f.client + 1));
     check(tag + ' inspector tables fit without sideways scroll', frames.length === 0, frames);

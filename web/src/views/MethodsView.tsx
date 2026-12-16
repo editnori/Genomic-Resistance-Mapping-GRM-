@@ -84,7 +84,7 @@ const Models = ({ manifest }: { manifest: Manifest }) => (
           K-mers with the same presence pattern across a species&apos; genomes are one feature, kept when enough isolates carry it.
         </Def>
         <Def term="Set covering machine (SCM)" plain="A learner that writes a few short yes-or-no rules a person can read.">
-          A short set of presence and absence rules, chosen greedily as Kover does; it calls resistant when its rules hold and is read as written. {ruleWordingNote(manifest)}
+          A short set of presence and absence rules, chosen greedily as Kover does; it calls resistant when its rules hold and is read as written. {ruleWordingNote(manifest)} Every rule shown in the Datasets table and each dataset report comes from the final model fitted on all isolates; separate fold models made the out-of-fold test predictions, and their rules stay unverified.
         </Def>
         <Def term="Decision tree (CART)" plain="A learner that asks one yes-or-no question after another, like a flowchart.">A class-balanced tree of presence and absence splits.</Def>
         <Def term="Random forest" plain="A learner that grows many different decision trees and lets them vote.">Many randomized trees whose votes score each isolate between 0 and 1.</Def>
