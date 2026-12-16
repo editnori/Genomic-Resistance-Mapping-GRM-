@@ -64,6 +64,15 @@ const MIN_STRATUM_RECORDS: usize = 5;
 const DISC_ZONE_MIN_MM: i32 = 6;
 const DISC_ZONE_MAX_MM: i32 = 50;
 
+/// Default minimum fraction of numeric records in a `(group, method)` stratum
+/// that must be integers in `[6, 50]` mm to trigger the dedicated zone-diameter
+/// contamination guard.
+pub const DEFAULT_ZONE_CONTAM_MIN_FRACTION: f64 = 0.75;
+
+/// Default maximum fraction of numeric records `< 1.0` mg/L permitted before
+/// the dedicated zone-diameter contamination guard rules out a genuine MIC plate.
+pub const DEFAULT_ZONE_CONTAM_MAX_BELOW_ONE: f64 = 0.05;
+
 /// Standard Etest / gradient-strip half-dilution integer concentrations in
 /// `6..=50` mg/L (in addition to exact powers of 2 `{8, 16, 32}`).
 const ETEST_HALF_STEP_INTS: &[i32] = &[6, 12, 24, 48];
@@ -728,6 +737,249 @@ fn mean_by_call(rows: &[&AuditRecord]) -> (Option<f64>, Option<f64>) {
         }
     }
     (mean_f64(&s_vals), mean_f64(&r_vals))
+}
+
+// =========================================================================
+// 1b. Dedicated mm zone-diameter contamination guard
+// =========================================================================
+
+/// Threshold configuration for [`detect_zone_diameter_contamination_with_config`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ZoneDiameterGuardConfig {
+    /// Minimum numeric records required to audit a `(group, method)` stratum.
+    /// Default `5`.
+    pub min_stratum_records: usize,
+    /// Minimum share of numeric values that must be integers in
+    /// `[min_zone_mm, max_zone_mm]`. Default `0.75`.
+    pub min_zone_integer_fraction: f64,
+    /// Strict upper bound on the share of numeric values `< 1.0` mg/L.
+    /// Default `0.05`.
+    pub max_below_one_fraction: f64,
+    /// Inclusive lower integer bound for disk zone diameters (mm). Default `6`.
+    pub min_zone_mm: i32,
+    /// Inclusive upper integer bound for disk zone diameters (mm). Default `50`.
+    pub max_zone_mm: i32,
+}
+
+impl Default for ZoneDiameterGuardConfig {
+    fn default() -> Self {
+        Self {
+            min_stratum_records: MIN_STRATUM_RECORDS,
+            min_zone_integer_fraction: DEFAULT_ZONE_CONTAM_MIN_FRACTION,
+            max_below_one_fraction: DEFAULT_ZONE_CONTAM_MAX_BELOW_ONE,
+            min_zone_mm: DISC_ZONE_MIN_MM,
+            max_zone_mm: DISC_ZONE_MAX_MM,
+        }
+    }
+}
+
+/// Detected `(group, method)` stratum suspected of containing millimeter
+/// disc-diffusion zone diameters stored in a quantitative mg/L MIC column.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ZoneDiameterSuspectGroup {
+    pub group: String,
+    pub method: String,
+    pub n_stratum_records: usize,
+    pub n_numeric_records: usize,
+    pub n_zone_int_records: usize,
+    pub n_below_one_records: usize,
+    /// Share of numeric stratum records that are integers in `[6, 50]`.
+    pub zone_integer_fraction: f64,
+    /// Share of numeric stratum records strictly `< 1.0`.
+    pub below_one_fraction: f64,
+    /// Share of numeric stratum records that are not exact integer powers of 2.
+    pub non_power_of_two_fraction: f64,
+    /// Count of distinct integers in `[6, 50]` outside both 2-fold powers of 2
+    /// (`8, 16, 32`) and Etest half-steps (`6, 12, 24, 48`).
+    pub distinct_non_mic_grid_ints: usize,
+    pub min_val: f64,
+    pub max_val: f64,
+    /// True when `method` explicitly labels a disk/disc-diffusion or zone assay.
+    pub is_disc_method: bool,
+    /// True when numeric values show inverted polarity (`r <= -0.30`) against
+    /// resistance calls (`wgs_sir` or `reported_sir`).
+    pub inverted_polarity: bool,
+    /// True when numeric values sit inside a tight non-MIC-grid integer band
+    /// characteristic of millimeter zone-diameter readings.
+    pub tight_integer_band: bool,
+    pub pearson_r_wgs: Option<f64>,
+    pub pearson_r_reported: Option<f64>,
+    pub diagnostic_reasons: Vec<String>,
+    pub affected_sample_ids: Vec<String>,
+}
+
+/// Detect `(group, method)` strata claiming mg/L MICs that match the empirical
+/// millimeter zone-diameter contamination signature: `>= 75%` of numeric values
+/// are integers in `[6, 50]` and `< 5%` are `< 1.0` mg/L, confirmed by either an
+/// explicit disk/disc method label, inverted resistance polarity, or a tight
+/// non-MIC-grid integer band (excluding clean power-of-2 broth microdilution,
+/// Etest half-step plates, and scale-shifted strata).
+pub fn detect_zone_diameter_contamination(
+    records: &[AuditRecord],
+) -> Vec<ZoneDiameterSuspectGroup> {
+    detect_zone_diameter_contamination_with_config(
+        records,
+        DEFAULT_SCALE_FACTORS,
+        &ZoneDiameterGuardConfig::default(),
+    )
+}
+
+/// Detect mm zone-diameter contamination while skipping strata explained by any
+/// constant scale multiplier in `candidate_factors`.
+pub fn detect_zone_diameter_contamination_with_factors(
+    records: &[AuditRecord],
+    candidate_factors: &[f64],
+) -> Vec<ZoneDiameterSuspectGroup> {
+    detect_zone_diameter_contamination_with_config(
+        records,
+        candidate_factors,
+        &ZoneDiameterGuardConfig::default(),
+    )
+}
+
+/// Detect mm zone-diameter contamination with explicit [`ZoneDiameterGuardConfig`].
+pub fn detect_zone_diameter_contamination_with_config(
+    records: &[AuditRecord],
+    candidate_factors: &[f64],
+    cfg: &ZoneDiameterGuardConfig,
+) -> Vec<ZoneDiameterSuspectGroup> {
+    let min_records = cfg.min_stratum_records.max(1);
+    let mut strata: BTreeMap<(String, String), Vec<&AuditRecord>> = BTreeMap::new();
+    for rec in records {
+        strata.entry(rec.stratum_key()).or_default().push(rec);
+    }
+
+    let mut suspects = Vec::new();
+    for ((group, method), rows) in strata {
+        let numeric: Vec<&AuditRecord> = rows
+            .iter()
+            .copied()
+            .filter(|r| r.parsed_val.is_some_and(|v| v > 0.0 && v.is_finite()))
+            .collect();
+        if numeric.len() < min_records {
+            continue;
+        }
+
+        let all_vals: Vec<f64> = numeric.iter().filter_map(|r| r.parsed_val).collect();
+        let n_numeric = numeric.len();
+        let n_num_f = n_numeric as f64;
+
+        let zone_rows: Vec<&AuditRecord> = numeric
+            .iter()
+            .copied()
+            .filter(|r| {
+                r.parsed_val
+                    .and_then(is_integer_value)
+                    .is_some_and(|iv| (cfg.min_zone_mm..=cfg.max_zone_mm).contains(&iv))
+            })
+            .collect();
+        let n_zone_int = zone_rows.len();
+        let zone_integer_fraction = n_zone_int as f64 / n_num_f;
+
+        let n_below_one = all_vals.iter().filter(|&&v| v < 1.0 - 1e-9).count();
+        let below_one_fraction = n_below_one as f64 / n_num_f;
+
+        if zone_integer_fraction < cfg.min_zone_integer_fraction
+            || below_one_fraction >= cfg.max_below_one_fraction
+        {
+            continue;
+        }
+
+        let is_disc_method = is_disc_diffusion_method(&method);
+        let non_pow2_count = all_vals
+            .iter()
+            .filter(|&&v| is_integer_value(v).is_none_or(|iv| !(iv > 0 && (iv & (iv - 1)) == 0)))
+            .count();
+        let non_power_of_two_fraction = non_pow2_count as f64 / n_num_f;
+
+        let distinct_non_mic_grid_ints = zone_rows
+            .iter()
+            .filter_map(|r| r.parsed_val.and_then(is_integer_value))
+            .filter(|&iv| is_non_mic_grid_zone_int(iv))
+            .collect::<BTreeSet<i32>>()
+            .len();
+
+        let r_wgs = correlation_vs_call(&numeric, |r| r.wgs_sir);
+        let r_rep = correlation_vs_call(&numeric, |r| r.reported_sir);
+        let best_r = r_wgs.or(r_rep);
+        let inverted_polarity =
+            r_wgs.is_some_and(|r| r <= -0.30) || r_rep.is_some_and(|r| r <= -0.30);
+
+        let tight_integer_band =
+            non_power_of_two_fraction >= 0.25 && distinct_non_mic_grid_ints >= 2;
+
+        if !is_disc_method {
+            if !inverted_polarity
+                && is_explained_by_scale_shift_with_factors(&all_vals, candidate_factors)
+            {
+                continue;
+            }
+            if !inverted_polarity && best_r.is_some_and(|r| r >= 0.25) {
+                continue;
+            }
+            if !inverted_polarity && !tight_integer_band {
+                continue;
+            }
+        }
+
+        let min_val = all_vals.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_val = all_vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+
+        let mut diagnostic_reasons = vec![
+            format!(
+                "zone_int_band_{}_{}:{:.1}%",
+                cfg.min_zone_mm,
+                cfg.max_zone_mm,
+                zone_integer_fraction * 100.0
+            ),
+            format!("sub_1_mg_l_depleted:{:.1}%", below_one_fraction * 100.0),
+        ];
+        if is_disc_method {
+            diagnostic_reasons.push("explicit_disc_method".to_string());
+        }
+        if inverted_polarity {
+            diagnostic_reasons.push("inverted_resistance_polarity".to_string());
+        }
+        if tight_integer_band {
+            diagnostic_reasons.push(format!(
+                "tight_non_mic_integer_band:{}distinct",
+                distinct_non_mic_grid_ints
+            ));
+        }
+
+        let affected_source = if is_disc_method { &numeric } else { &zone_rows };
+        let mut affected_sample_ids: Vec<String> = affected_source
+            .iter()
+            .map(|r| r.sample_id.clone())
+            .collect();
+        affected_sample_ids.sort();
+        affected_sample_ids.dedup();
+
+        suspects.push(ZoneDiameterSuspectGroup {
+            group,
+            method,
+            n_stratum_records: rows.len(),
+            n_numeric_records: n_numeric,
+            n_zone_int_records: n_zone_int,
+            n_below_one_records: n_below_one,
+            zone_integer_fraction,
+            below_one_fraction,
+            non_power_of_two_fraction,
+            distinct_non_mic_grid_ints,
+            min_val,
+            max_val,
+            is_disc_method,
+            inverted_polarity,
+            tight_integer_band,
+            pearson_r_wgs: r_wgs,
+            pearson_r_reported: r_rep,
+            diagnostic_reasons,
+            affected_sample_ids,
+        });
+    }
+
+    suspects
 }
 
 // =========================================================================
@@ -2191,6 +2443,10 @@ pub struct ForensicsSummary {
     pub strata_audited: usize,
     pub disc_zone_findings: usize,
     pub disc_zone_records: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub zone_diameter_suspect_groups: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub zone_diameter_suspect_records: usize,
     pub scale_multiplier_findings: usize,
     pub scale_multiplier_records: usize,
     pub ordinal_sir_findings: usize,
@@ -2217,6 +2473,8 @@ pub struct ForensicsReport {
     pub schema: String,
     pub summary: ForensicsSummary,
     pub disc_zones: Vec<DiscZoneFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub zone_diameter_suspects: Vec<ZoneDiameterSuspectGroup>,
     pub scale_multipliers: Vec<ScaleMultiplierFinding>,
     pub ordinal_sir_codes: Vec<OrdinalSirFinding>,
     pub implicit_ceilings: Vec<ImplicitCeilingFinding>,
@@ -2243,6 +2501,42 @@ fn redact_disc_zone(finding: &DiscZoneFinding, min_cell: usize) -> Option<DiscZo
             f.pearson_r_reported = None;
             f.susceptible_mean_val = None;
             f.resistant_mean_val = None;
+        }
+    }
+    Some(f)
+}
+
+fn redact_zone_diameter_suspect(
+    finding: &ZoneDiameterSuspectGroup,
+    min_cell: usize,
+) -> Option<ZoneDiameterSuspectGroup> {
+    let mut f = finding.clone();
+    f.affected_sample_ids.clear();
+    if min_cell > 0 {
+        if f.n_stratum_records < min_cell
+            || f.n_numeric_records < min_cell
+            || f.n_zone_int_records < min_cell
+        {
+            return None;
+        }
+        let non_num = f.n_stratum_records.saturating_sub(f.n_numeric_records);
+        if (1..min_cell).contains(&non_num) {
+            f.n_stratum_records = f.n_numeric_records;
+        }
+        if (1..min_cell).contains(&f.n_below_one_records) {
+            f.n_below_one_records = 0;
+            f.below_one_fraction = 0.0;
+        }
+        let non_zone = f.n_numeric_records.saturating_sub(f.n_zone_int_records);
+        if (1..min_cell).contains(&non_zone) {
+            f.n_numeric_records = f.n_zone_int_records;
+            f.n_stratum_records = f.n_stratum_records.saturating_sub(non_zone);
+            if (1..min_cell).contains(&f.n_stratum_records.saturating_sub(f.n_numeric_records)) {
+                f.n_stratum_records = f.n_numeric_records;
+            }
+            f.zone_integer_fraction = 1.0;
+            f.pearson_r_wgs = None;
+            f.pearson_r_reported = None;
         }
     }
     Some(f)
@@ -2489,6 +2783,11 @@ impl ForensicsReport {
             .iter()
             .filter_map(|f| redact_disc_zone(f, min_cell))
             .collect();
+        let zone_diameter_suspects: Vec<_> = self
+            .zone_diameter_suspects
+            .iter()
+            .filter_map(|f| redact_zone_diameter_suspect(f, min_cell))
+            .collect();
         let scale_multipliers: Vec<_> = self
             .scale_multipliers
             .iter()
@@ -2514,6 +2813,10 @@ impl ForensicsReport {
             .and_then(|e| redact_ecoff_jitter(e, min_cell));
 
         let disc_zone_records: usize = disc_zones.iter().map(|f| f.n_zone_candidate_records).sum();
+        let zone_diameter_suspect_records: usize = zone_diameter_suspects
+            .iter()
+            .map(|f| f.n_numeric_records)
+            .sum();
         let scale_multiplier_records: usize = scale_multipliers.iter().map(|f| f.n_numeric).sum();
         let ordinal_sir_records: usize =
             ordinal_sir_codes.iter().map(|f| f.n_ordinal_records).sum();
@@ -2556,6 +2859,9 @@ impl ForensicsReport {
         summary.numeric_records = suppress_small_cell(summary.numeric_records, min_cell);
         summary.disc_zone_findings = disc_zones.len();
         summary.disc_zone_records = suppress_small_cell(disc_zone_records, min_cell);
+        summary.zone_diameter_suspect_groups = zone_diameter_suspects.len();
+        summary.zone_diameter_suspect_records =
+            suppress_small_cell(zone_diameter_suspect_records, min_cell);
         summary.scale_multiplier_findings = scale_multipliers.len();
         summary.scale_multiplier_records = suppress_small_cell(scale_multiplier_records, min_cell);
         summary.ordinal_sir_findings = ordinal_sir_codes.len();
@@ -2571,6 +2877,7 @@ impl ForensicsReport {
             schema: self.schema.clone(),
             summary,
             disc_zones,
+            zone_diameter_suspects,
             scale_multipliers,
             ordinal_sir_codes,
             implicit_ceilings,
@@ -2642,6 +2949,8 @@ pub fn run_forensics_audit(
 
     let disc_zones =
         detect_mislabeled_disc_zones_with_factors(records, &cfg.candidate_scale_factors);
+    let zone_diameter_suspects =
+        detect_zone_diameter_contamination_with_factors(records, &cfg.candidate_scale_factors);
     let scale_multipliers = detect_scale_multiplier(records, &cfg.candidate_scale_factors);
     let ordinal_sir_codes = detect_ordinal_sir_codes(records);
     let implicit_ceilings =
@@ -2656,6 +2965,10 @@ pub fn run_forensics_audit(
         .count();
 
     let disc_zone_records: usize = disc_zones.iter().map(|f| f.n_zone_candidate_records).sum();
+    let zone_diameter_suspect_records: usize = zone_diameter_suspects
+        .iter()
+        .map(|f| f.n_numeric_records)
+        .sum();
     let scale_multiplier_records: usize = scale_multipliers.iter().map(|f| f.n_numeric).sum();
     let ordinal_sir_records: usize = ordinal_sir_codes.iter().map(|f| f.n_ordinal_records).sum();
     let implicit_ceiling_records: usize =
@@ -2671,6 +2984,8 @@ pub fn run_forensics_audit(
             strata_audited: strata.len(),
             disc_zone_findings: disc_zones.len(),
             disc_zone_records,
+            zone_diameter_suspect_groups: zone_diameter_suspects.len(),
+            zone_diameter_suspect_records,
             scale_multiplier_findings: scale_multipliers.len(),
             scale_multiplier_records,
             ordinal_sir_findings: ordinal_sir_codes.len(),
@@ -2680,6 +2995,7 @@ pub fn run_forensics_audit(
             intermediate_collapse_detected,
             ecoff_high_jitter_risk: None,
             clean: disc_zones.is_empty()
+                && zone_diameter_suspects.is_empty()
                 && scale_multipliers.is_empty()
                 && ordinal_sir_codes.is_empty()
                 && implicit_ceilings.is_empty()
@@ -2688,6 +3004,7 @@ pub fn run_forensics_audit(
             suppressed_min_cell: None,
         },
         disc_zones,
+        zone_diameter_suspects,
         scale_multipliers,
         ordinal_sir_codes,
         implicit_ceilings,
@@ -2848,6 +3165,13 @@ pub fn harmonize_mic_records(
         }
     }
 
+    let mut zone_suspect_quarantine: BTreeSet<(String, String, String)> = BTreeSet::new();
+    for f in &report.zone_diameter_suspects {
+        for sid in &f.affected_sample_ids {
+            zone_suspect_quarantine.insert((f.group.clone(), f.method.clone(), sid.clone()));
+        }
+    }
+
     let mut scale_map: BTreeMap<(String, String), &ScaleMultiplierFinding> = BTreeMap::new();
     for f in &report.scale_multipliers {
         scale_map.insert((f.group.clone(), f.method.clone()), f);
@@ -2900,6 +3224,22 @@ pub fn harmonize_mic_records(
                     note: format!(
                         "quarantined ordinal SIR code ({}) in {}/{}",
                         rec.raw_mic_str, group, method
+                    ),
+                };
+            }
+
+            if zone_suspect_quarantine.contains(&triple) {
+                return HarmonizedRecord {
+                    original: rec.clone(),
+                    action: HarmonizeAction::QuarantinedDiscZone,
+                    harmonized_val: None,
+                    harmonized_censor: Censor::Exact,
+                    harmonized_mic_str: String::new(),
+                    harmonized_mic: None,
+                    scale_factor_applied: None,
+                    note: format!(
+                        "quarantined mm zone-diameter suspect ({} mm) in {group}/{method}",
+                        rec.raw_mic_str
                     ),
                 };
             }
@@ -5587,5 +5927,172 @@ mod tests {
         assert_eq!(comp_ecoff.n_true_susceptible, 30);
         assert_eq!(comp_ecoff.n_within_1_dilution, 0);
         assert!((comp_ecoff.fraction_within_1_dilution - 0.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn zone_diameter_contamination_detects_6_to_40_mm_and_spares_high_mic_broth() {
+        let mut records = Vec::new();
+
+        // 1. Legitimate high-MIC broth microdilution plate covering full 0.06..64 doubling series.
+        let broth_series: &[(&str, Call)] = &[
+            ("<=0.06", Call::S),
+            ("0.125", Call::S),
+            ("0.25", Call::S),
+            ("0.5", Call::S),
+            ("1", Call::S),
+            ("2", Call::S),
+            ("4", Call::I),
+            ("8", Call::R),
+            ("16", Call::R),
+            ("32", Call::R),
+            ("64", Call::R),
+        ];
+        for (i, &(raw, call)) in broth_series.iter().cycle().take(55).enumerate() {
+            records.push(AuditRecord::new(
+                format!("BMD_FULL_{i:03}"),
+                "CleanHospitalA",
+                "BROTH MICRODILUTION",
+                raw,
+                Some(call),
+                Some(call),
+            ));
+        }
+
+        // 2. Legitimate resistant-only high-MIC broth microdilution plate (`8, 16, 32, 64` mg/L):
+        //    0% < 1.0 and 75% integers in [6, 50], yet 100% standard 2-fold powers of 2.
+        for (i, &raw) in ["8", "16", "32", "64"].iter().cycle().take(40).enumerate() {
+            records.push(AuditRecord::new(
+                format!("BMD_RES_{i:03}"),
+                "CleanHighMicB",
+                "BROTH MICRODILUTION",
+                raw,
+                Some(Call::R),
+                Some(Call::R),
+            ));
+        }
+
+        // 3. Corrupted study A: 6..40 mm disk-diffusion zones mislabeled as BROTH MICRODILUTION
+        //    with inverted polarity (small zone = R, large zone = S).
+        let corrupted_r = [6, 7, 9, 10, 11, 13, 14, 15, 16, 17, 18];
+        let corrupted_s = [22, 24, 25, 27, 28, 30, 31, 33, 35, 38, 40];
+        for (i, &mm) in corrupted_r.iter().enumerate() {
+            records.push(AuditRecord::new(
+                format!("MM_R_{i:02}"),
+                "CorruptStudyA",
+                "BROTH MICRODILUTION",
+                mm.to_string(),
+                Some(Call::R),
+                Some(Call::R),
+            ));
+        }
+        for (i, &mm) in corrupted_s.iter().enumerate() {
+            records.push(AuditRecord::new(
+                format!("MM_S_{i:02}"),
+                "CorruptStudyA",
+                "BROTH MICRODILUTION",
+                mm.to_string(),
+                Some(Call::S),
+                Some(Call::S),
+            ));
+        }
+
+        // 4. Corrupted study B: tight unlabeled 6..40 mm integer band (no SIR labels at all,
+        //    even just 2 distinct non-MIC-grid integers `[14, 19]` claimed as AGAR DILUTION).
+        for (i, &mm) in [14, 19].iter().cycle().take(16).enumerate() {
+            records.push(AuditRecord::new(
+                format!("MM_UNLAB_{i:02}"),
+                "CorruptStudyB",
+                "AGAR DILUTION",
+                mm.to_string(),
+                None,
+                None,
+            ));
+        }
+
+        // 5. Corrupted study C: explicit DISK DIFFUSION rows with 6..36 mm values.
+        for (i, &mm) in [6, 8, 12, 16, 20, 24, 28, 32, 36]
+            .iter()
+            .cycle()
+            .take(18)
+            .enumerate()
+        {
+            records.push(AuditRecord::new(
+                format!("MM_DISK_{i:02}"),
+                "CorruptStudyC",
+                "DISK DIFFUSION",
+                mm.to_string(),
+                None,
+                None,
+            ));
+        }
+
+        let suspects = detect_zone_diameter_contamination(&records);
+        let flagged_groups: BTreeSet<&str> = suspects.iter().map(|s| s.group.as_str()).collect();
+        assert_eq!(
+            flagged_groups,
+            BTreeSet::from(["CorruptStudyA", "CorruptStudyB", "CorruptStudyC"]),
+            "unexpected suspect set: {suspects:#?}"
+        );
+        assert!(!flagged_groups.contains("CleanHospitalA"));
+        assert!(!flagged_groups.contains("CleanHighMicB"));
+
+        let s_a = suspects
+            .iter()
+            .find(|s| s.group == "CorruptStudyA")
+            .unwrap();
+        assert!(s_a.zone_integer_fraction >= 0.75);
+        assert!(s_a.below_one_fraction < 0.05);
+        assert!(s_a.inverted_polarity);
+        assert!(s_a.tight_integer_band);
+        assert!((s_a.min_val - 6.0).abs() < 1e-9);
+        assert!((s_a.max_val - 40.0).abs() < 1e-9);
+
+        let s_b = suspects
+            .iter()
+            .find(|s| s.group == "CorruptStudyB")
+            .unwrap();
+        assert!(s_b.tight_integer_band);
+        assert_eq!(s_b.distinct_non_mic_grid_ints, 2);
+
+        let s_c = suspects
+            .iter()
+            .find(|s| s.group == "CorruptStudyC")
+            .unwrap();
+        assert!(s_c.is_disc_method);
+
+        // Full audit + harmonization quarantines all 3 corrupted studies and leaves clean broth untouched.
+        let report = run_forensics_audit(&records, None, &AuditConfig::default()).unwrap();
+        assert!(!report.summary.clean);
+        assert_eq!(report.summary.zone_diameter_suspect_groups, 3);
+        assert_eq!(report.zone_diameter_suspects.len(), 3);
+
+        let harmonized = harmonize_mic_records(&records, &report);
+        assert!(harmonized.iter().all(|h| {
+            if h.original.group.starts_with("Clean") {
+                h.action == HarmonizeAction::Unchanged
+            } else {
+                h.action == HarmonizeAction::QuarantinedDiscZone && h.harmonized_val.is_none()
+            }
+        }));
+
+        // Redaction strips all sample IDs cleanly.
+        let redacted = report.redacted_aggregate(5);
+        let redacted_json = serde_json::to_string_pretty(&redacted).unwrap();
+        for rec in &records {
+            assert!(!redacted_json.contains(&rec.sample_id));
+        }
+        let round_trip: ForensicsReport = serde_json::from_str(&redacted_json).unwrap();
+        assert_eq!(round_trip, redacted);
+
+        // Backward compatibility: legacy ForensicsReport JSON missing zone_diameter_suspects deserializes.
+        let mut legacy = serde_json::to_value(&report).unwrap();
+        let obj = legacy.as_object_mut().unwrap();
+        obj.remove("zone_diameter_suspects");
+        let sum_obj = obj["summary"].as_object_mut().unwrap();
+        sum_obj.remove("zone_diameter_suspect_groups");
+        sum_obj.remove("zone_diameter_suspect_records");
+        let parsed_legacy: ForensicsReport = serde_json::from_value(legacy).unwrap();
+        assert!(parsed_legacy.zone_diameter_suspects.is_empty());
+        assert_eq!(parsed_legacy.summary.zone_diameter_suspect_groups, 0);
     }
 }

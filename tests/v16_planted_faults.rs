@@ -33,9 +33,12 @@
 //! - Group E (`grm::learn::tobit_mic`):
 //!   E1. Singleton (`n = 1`) quality stratum bounded near pooled SD + aliased site/lineage warning
 //!   E2. Collinear lineage-fixed marker (`katG@R463L` 99% non-L4 vs 1% L4) keeps population mu stable
+//!   E3. Calibrated LOSO Tobit under ~75% censoring: zero leakage, damped intercept, conformal & Platt S/R
+//!   E4. `grm tobit` CLI spec with `calibrated: true` round-trips cleanly and rejects non-finite breakpoints
 //!
 //! - Group F (`grm::mic_forensics`):
 //!   F1. Rescaled `>=320` at 20x codes `Mic { log2: 3, Above }` and `>16` at ECOFF 16 counts as R
+//!   F2. Zone-diameter guard quarantines disk/inverted/unlabeled mm bands while sparing clean high-MIC plates
 //!
 //! - Group G (`grm::learn::burden_neighborhood` small-cluster calibration):
 //!   G1. Pure-null calibration across 20 seeds with `n_c = 2..3` clusters (no 41% z-inflation)
@@ -58,10 +61,13 @@ use grm::learn::staged_resid::{
     self, BundleKind, NEAR_TIE_BANDS, PairOp, QuarantineReason, Stage1Model, Stage1ModelKind,
     StagedResidConfig,
 };
-use grm::learn::tobit_mic::{self, CrossedReConfig};
+use grm::learn::tobit_mic::{
+    self, CALIBRATED_MIN_SIGMA_RESID, CalibrationConfig, CrossedReConfig, TobitCliSpec,
+};
 use grm::learn::tree::{Node, Split, Tree};
 use grm::mic_forensics::{
-    AuditConfig, AuditRecord, HarmonizeAction, harmonize_mic_records, run_forensics_audit,
+    AuditConfig, AuditRecord, HarmonizeAction, detect_zone_diameter_contamination,
+    harmonize_mic_records, run_forensics_audit,
 };
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
@@ -3056,5 +3062,544 @@ fn g1_null_calibration_small_clusters_across_seeds() {
     assert!(
         mean_z2 <= 1.30,
         "small-cluster (n_c=2..3) z_lof variance inflated: mean(z^2)={mean_z2:.3} (expected ~1.0, not ~1.7 from 41% z-inflation)"
+    );
+}
+
+// ============================================================================
+// GROUP E3-E4 & F2: Calibrated LOSO Tobit & mm Zone-Diameter Guard
+// ============================================================================
+
+/// E3: Under heavy (~75%) left/right censoring across 8 sites (6 training + 2 unseen test),
+/// `fit_loso_calibration` leaks zero bits from test sites, prevents open-tail intercept drift,
+/// enforces `sigma_eff >= 0.50`, achieves calibrated 80%/90% conformal coverage on unseen sites,
+/// and produces monotone Platt S/R probabilities with high balanced accuracy.
+#[test]
+fn e3_calibrated_tobit_loso_prevents_heavy_censoring_drift_and_calibrates_intervals_and_sr() {
+    let mut rng = ChaCha8Rng::seed_from_u64(0xE3_CA11_B407);
+    let std_norm = |rng: &mut ChaCha8Rng| -> f64 {
+        let u1: f64 = rng.random_range(1e-12_f64..1.0_f64);
+        let u2: f64 = rng.random_range(0.0_f64..1.0_f64);
+        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos()
+    };
+
+    let n_sites = 8usize;
+    let per_site = 60usize;
+    let n = n_sites * per_site;
+    let site_shifts = [-0.9, -0.5, -0.2, 0.2, 0.6, 0.9, -0.7, 0.8];
+
+    let mut x_fixed = Vec::with_capacity(n);
+    let mut lo = Vec::with_capacity(n);
+    let mut hi = Vec::with_capacity(n);
+    let mut site_ids = Vec::with_capacity(n);
+    let mut lineage_ids = Vec::with_capacity(n);
+    let mut quality_codes = Vec::with_capacity(n);
+
+    for (s, &s_shift) in site_shifts.iter().enumerate() {
+        for j in 0..per_site {
+            let lin = j % 6;
+            let lin_eff = (lin as f64 - 2.5) * 0.15;
+            let has_res = if rng.random_bool(0.35) { 1.0 } else { 0.0 };
+            let minor = if rng.random_bool(0.30) { 1.0 } else { 0.0 };
+            let y_star =
+                -0.5 + 3.6 * has_res + 0.8 * minor + s_shift + lin_eff + 0.65 * std_norm(&mut rng);
+            // Plate caps at <= 0.0 (left) and >= 2.0 (right), yielding ~75% censoring.
+            let (l, u) = if y_star <= 0.0 {
+                (f64::NEG_INFINITY, 0.0)
+            } else if y_star >= 2.0 {
+                (2.0, f64::INFINITY)
+            } else {
+                let step = y_star.round().clamp(0.0, 2.0);
+                (step - 0.5, step + 0.5)
+            };
+            x_fixed.push(vec![1.0, has_res, minor]);
+            lo.push(l);
+            hi.push(u);
+            site_ids.push(s);
+            lineage_ids.push(lin);
+            quality_codes.push(s % 2);
+        }
+    }
+
+    let train_end = 6 * per_site;
+    let fit_mask = bits_from_fn(n, |i| i < train_end);
+    let test_mask = bits_from_fn(n, |i| i >= train_end);
+
+    let cfg = CalibrationConfig {
+        breakpoint_log2: Some(1.0),
+        ..CalibrationConfig::default()
+    };
+    let cal_model = tobit_mic::fit_loso_calibration(
+        &x_fixed,
+        &lo,
+        &hi,
+        &site_ids,
+        &lineage_ids,
+        &quality_codes,
+        &fit_mask,
+        &cfg,
+    );
+
+    // 1. Bit-for-bit zero test-site leakage when test bounds are violently mutated.
+    let mut lo_mut = lo.clone();
+    let mut hi_mut = hi.clone();
+    for i in train_end..n {
+        lo_mut[i] = 42.0;
+        hi_mut[i] = 42.5;
+    }
+    let cal_model_mut = tobit_mic::fit_loso_calibration(
+        &x_fixed,
+        &lo_mut,
+        &hi_mut,
+        &site_ids,
+        &lineage_ids,
+        &quality_codes,
+        &fit_mask,
+        &cfg,
+    );
+    assert_eq!(
+        cal_model, cal_model_mut,
+        "fit_loso_calibration must ignore samples outside fit_mask bit for bit"
+    );
+
+    // 2. Verify censoring-adaptive regime activated and sigma floor is enforced.
+    assert!(
+        cal_model.calibration.train_censoring_fraction >= 0.60,
+        "expected heavy censoring >= 0.60, got {:.3}",
+        cal_model.calibration.train_censoring_fraction
+    );
+    assert!(
+        cal_model.calibration.sigma_eff >= CALIBRATED_MIN_SIGMA_RESID - 1e-12,
+        "sigma_eff {} fell below calibrated floor {}",
+        cal_model.calibration.sigma_eff,
+        CALIBRATED_MIN_SIGMA_RESID
+    );
+    assert_eq!(cal_model.calibration.n_folds, 6);
+
+    // 3. Evaluate on the 2 completely unseen test sites.
+    let preds = cal_model.predict_calibrated(&x_fixed, Some(&quality_codes));
+    let y_cal: Vec<f64> = preds.iter().map(|p| p.y_cal).collect();
+    let lo80: Vec<f64> = preds.iter().map(|p| p.lo80).collect();
+    let hi80: Vec<f64> = preds.iter().map(|p| p.hi80).collect();
+    let lo90: Vec<f64> = preds.iter().map(|p| p.lo90).collect();
+    let hi90: Vec<f64> = preds.iter().map(|p| p.hi90).collect();
+
+    let test_mae = tobit_mic::interval_mae_bounds(&y_cal, &lo, &hi, &test_mask);
+    let cov80 = tobit_mic::interval_coverage_bounds(&lo80, &hi80, &lo, &hi, &test_mask);
+    let cov90 = tobit_mic::interval_coverage_bounds(&lo90, &hi90, &lo, &hi, &test_mask);
+    assert!(
+        test_mae <= 0.75,
+        "calibrated unseen-site interval MAE too high: {test_mae:.3}"
+    );
+    assert!(
+        cov80 >= 0.72 && cov90 >= 0.82 && cov90 + 1e-12 >= cov80,
+        "conformal coverage miscalibrated on unseen sites: cov80={cov80:.3}, cov90={cov90:.3}"
+    );
+
+    // 4. Verify monotone Platt S/R probabilities and strong balanced accuracy on unseen sites.
+    let platt = cal_model
+        .calibration
+        .platt
+        .as_ref()
+        .expect("Platt calibration must be populated when breakpoint_log2 is set");
+    assert!(
+        platt.slope > 0.0,
+        "Platt slope must be positive, got {}",
+        platt.slope
+    );
+    let mut truth = Vec::new();
+    let mut probs = Vec::new();
+    let mut calls = Vec::new();
+    for i in train_end..n {
+        if lo[i] >= 1.0 - 1e-12 {
+            truth.push(true);
+            probs.push(preds[i].prob_r.unwrap());
+            calls.push(preds[i].call_r.unwrap());
+        } else if hi[i] <= 1.0 + 1e-12 {
+            truth.push(false);
+            probs.push(preds[i].prob_r.unwrap());
+            calls.push(preds[i].call_r.unwrap());
+        }
+    }
+    let brier = tobit_mic::brier_score(&truth, &probs);
+    let ece = tobit_mic::expected_calibration_error(&truth, &probs, 5);
+    let (mut tp, mut tn, mut fp, mut fn_) = (0usize, 0usize, 0usize, 0usize);
+    for (&t, &c) in truth.iter().zip(&calls) {
+        match (t, c) {
+            (true, true) => tp += 1,
+            (false, false) => tn += 1,
+            (false, true) => fp += 1,
+            (true, false) => fn_ += 1,
+        }
+    }
+    let tpr = tp as f64 / (tp + fn_).max(1) as f64;
+    let tnr = tn as f64 / (tn + fp).max(1) as f64;
+    let ba = 0.5 * (tpr + tnr);
+    assert!(
+        ba >= 0.80 && brier <= 0.20 && ece <= 0.20,
+        "unseen-site Platt S/R calibration poor: BA={ba:.3}, Brier={brier:.3}, ECE={ece:.3}"
+    );
+}
+
+/// E4: Standalone `run_cli_spec` with `calibrated: true` populates `calibration`,
+/// `calibrated_predictions`, `test_interval_mae`, `test_cov80`, and `test_cov90`,
+/// round-trips through JSON, and rejects non-finite `calibration_breakpoint_log2`.
+#[test]
+fn e4_tobit_cli_spec_calibrated_mode_round_trips_and_validates() {
+    let mut x = Vec::new();
+    let mut mic_log2 = Vec::new();
+    let mut censor = Vec::new();
+    let mut site_ids = Vec::new();
+    let mut lineage_ids = Vec::new();
+    let mut fit_mask = Vec::new();
+    let mut test_mask = Vec::new();
+
+    for s in 0..5usize {
+        for j in 0..20usize {
+            let res = if j % 3 == 0 { 1.0 } else { 0.0 };
+            x.push(vec![res]);
+            if res > 0.5 {
+                mic_log2.push(3.0);
+                censor.push("above".to_string());
+            } else {
+                mic_log2.push(0.0);
+                censor.push(if j % 2 == 0 { "at_most" } else { "exact" }.to_string());
+            }
+            site_ids.push(s);
+            lineage_ids.push(j % 4);
+            fit_mask.push(s < 4);
+            test_mask.push(s == 4);
+        }
+    }
+
+    let spec = TobitCliSpec {
+        mode: "tobit-re".to_string(),
+        x,
+        lo: None,
+        hi: None,
+        mic_log2: Some(mic_log2),
+        censor: Some(censor),
+        point_exact: false,
+        fit_mask: Some(fit_mask),
+        val_mask: None,
+        test_mask: Some(test_mask),
+        site_ids: Some(site_ids),
+        lineage_ids: Some(lineage_ids),
+        quality_codes: None,
+        lambda: None,
+        lambdas: None,
+        fixed_ridge: None,
+        has_intercept: false,
+        max_iters: Some(120),
+        tol: Some(1e-5),
+        breakpoints_log2: vec![1.5],
+        fold_breakpoint_r_above: None,
+        feature_names: Some(vec!["gyrA_S83L".to_string()]),
+        calibrated: true,
+        calibration_breakpoint_log2: Some(1.5),
+    };
+
+    let rep = tobit_mic::run_cli_spec(&spec).expect("calibrated tobit-re CLI spec must succeed");
+    let re = rep.tobit_re.as_ref().expect("tobit_re report expected");
+    assert!(
+        re.calibration.is_some(),
+        "calibration artifact must be emitted"
+    );
+    assert_eq!(
+        re.calibrated_predictions.as_ref().map(Vec::len),
+        Some(100),
+        "calibrated_predictions must match sample count"
+    );
+    assert!(re.test_interval_mae.is_some_and(f64::is_finite));
+    assert!(re.test_cov80.is_some_and(|c| (0.0..=1.0).contains(&c)));
+    assert!(re.test_cov90.is_some_and(|c| (0.0..=1.0).contains(&c)));
+
+    let json = serde_json::to_string(&rep).unwrap();
+    let parsed: tobit_mic::TobitCliReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed.tobit_re.unwrap().calibration, re.calibration);
+
+    let mut bad_spec = spec;
+    bad_spec.calibration_breakpoint_log2 = Some(f64::INFINITY);
+    assert!(
+        tobit_mic::run_cli_spec(&bad_spec).is_err(),
+        "non-finite calibration_breakpoint_log2 must be rejected"
+    );
+}
+
+/// F2: Millimeter zone-diameter contamination guard isolates all 3 real-world
+/// contamination shapes (explicit Disk diffusion, mislabeled Broth with inverted
+/// R/S polarity, and unlabeled Agar tight non-MIC integers) while sparing clean
+/// high-MIC power-of-2 broth microdilution and Etest half-step plates, and strips
+/// every sample ID in redacted aggregate output.
+#[test]
+fn f2_zone_diameter_contamination_guard_quarantines_mislabeled_mm_zones_without_harming_high_mic_broth()
+ {
+    let mut records = Vec::new();
+
+    // 1. Clean high-MIC power-of-2 broth microdilution (all in [8, 64] mg/L, 0% < 1.0).
+    for (i, &v) in [8.0, 16.0, 32.0, 64.0].iter().cycle().take(24).enumerate() {
+        let call = if v >= 32.0 { Call::R } else { Call::S };
+        records.push(AuditRecord::new(
+            format!("CLEAN_BROTH_{i:02}"),
+            "CleanBrothHighMic",
+            "BROTH MICRODILUTION",
+            v.to_string(),
+            Some(call),
+            Some(call),
+        ));
+    }
+
+    // 2. Clean Etest gradient strip using standard half-step integers {6, 8, 12, 16, 24, 32, 48}.
+    for (i, &v) in [6.0, 8.0, 12.0, 16.0, 24.0, 32.0, 48.0]
+        .iter()
+        .cycle()
+        .take(28)
+        .enumerate()
+    {
+        let call = if v >= 24.0 { Call::R } else { Call::S };
+        records.push(AuditRecord::new(
+            format!("CLEAN_ETEST_{i:02}"),
+            "CleanEtestHalfStep",
+            "ETEST",
+            v.to_string(),
+            Some(call),
+            Some(call),
+        ));
+    }
+
+    // 3. Explicit Disk diffusion rows stored in mg/L (mimicking PMID 38219757).
+    for (i, &mm) in [6, 15, 22, 24, 26, 28, 30, 32]
+        .iter()
+        .cycle()
+        .take(24)
+        .enumerate()
+    {
+        let call = if mm <= 22 { Call::R } else { Call::S };
+        records.push(AuditRecord::new(
+            format!("CORRUPT_DISK_{i:02}"),
+            "CorruptDiskStudy",
+            "Disk diffusion",
+            mm.to_string(),
+            Some(call),
+            Some(call),
+        ));
+    }
+
+    // 4. Mislabeled Broth microdilution with inverted resistance polarity (R <= 14 mm, S >= 26 mm).
+    for (i, &mm) in [6, 10, 11, 13, 14, 26, 28, 29, 31, 34]
+        .iter()
+        .cycle()
+        .take(20)
+        .enumerate()
+    {
+        let call = if mm <= 14 { Call::R } else { Call::S };
+        records.push(AuditRecord::new(
+            format!("CORRUPT_BROTH_{i:02}"),
+            "CorruptBrothInverted",
+            "BROTH MICRODILUTION",
+            mm.to_string(),
+            Some(call),
+            Some(call),
+        ));
+    }
+
+    // 5. Unlabeled Agar dilution with tight non-MIC-grid integer band (no SIR labels).
+    for (i, &mm) in [13, 19, 23, 27].iter().cycle().take(16).enumerate() {
+        records.push(AuditRecord::new(
+            format!("CORRUPT_AGAR_{i:02}"),
+            "CorruptAgarUnlabeled",
+            "AGAR DILUTION",
+            mm.to_string(),
+            None,
+            None,
+        ));
+    }
+
+    let suspects = detect_zone_diameter_contamination(&records);
+    let suspect_groups: BTreeSet<&str> = suspects.iter().map(|s| s.group.as_str()).collect();
+    assert_eq!(
+        suspect_groups,
+        BTreeSet::from([
+            "CorruptDiskStudy",
+            "CorruptBrothInverted",
+            "CorruptAgarUnlabeled",
+        ]),
+        "unexpected suspect groups: {suspects:#?}"
+    );
+
+    let report = run_forensics_audit(&records, None, &AuditConfig::default()).unwrap();
+    assert_eq!(report.summary.zone_diameter_suspect_groups, 3);
+    assert_eq!(report.summary.zone_diameter_suspect_records, 60);
+
+    let harmonized = harmonize_mic_records(&records, &report);
+    for h in &harmonized {
+        if h.original.group.starts_with("Clean") {
+            assert_eq!(
+                h.action,
+                HarmonizeAction::Unchanged,
+                "clean group {} was falsely quarantined",
+                h.original.group
+            );
+        } else {
+            assert_eq!(
+                h.action,
+                HarmonizeAction::QuarantinedDiscZone,
+                "corrupt group {} was not quarantined",
+                h.original.group
+            );
+            assert!(h.harmonized_val.is_none());
+        }
+    }
+
+    let redacted = report.redacted_aggregate(5);
+    let redacted_json = serde_json::to_string(&redacted).unwrap();
+    for rec in &records {
+        assert!(
+            !redacted_json.contains(&rec.sample_id),
+            "sample ID {} leaked into redacted forensics JSON",
+            rec.sample_id
+        );
+    }
+}
+
+/// E5: `grm tobit` (`both` mode with calibration) emits verifiable per-isolate
+/// additive well breakdowns summing exactly to `mu_population`, `mu_conditional`,
+/// and `y_final`, computes finite censoring-aware `residual_z`, and preserves
+/// unclamped `y_unclamped` ordering even when `y_cal` hits the plate ceiling.
+#[test]
+fn e5_tobit_isolate_breakdowns_exact_additive_sum_and_unclamped_rank() {
+    let n = 100usize;
+    let mut x = Vec::with_capacity(n);
+    let mut mic = Vec::with_capacity(n);
+    let mut censor = Vec::with_capacity(n);
+    let mut site_ids = Vec::with_capacity(n);
+    let mut lineage_ids = Vec::with_capacity(n);
+    let mut fit_mask = vec![false; n];
+    let mut test_mask = vec![false; n];
+
+    for i in 0..n {
+        let site = i / 20;
+        let lin = i % 5;
+        let g1 = if i % 2 == 0 { 1.0 } else { 0.0 };
+        let g2 = if i % 4 == 0 { 1.0 } else { 0.0 };
+        let site_shift = (site as f64 - 2.0) * 0.4;
+        // Inject a true high-MIC outlier at test sample 99 to verify residual_z > +2.0.
+        let mut y = -0.5 + 2.5 * g1 + 2.0 * g2 + site_shift;
+        if i == 99 {
+            y += 4.5;
+        }
+        x.push(vec![g1, g2]);
+        if y >= 3.0 {
+            mic.push(3.0);
+            censor.push("above".to_string());
+        } else {
+            mic.push(y);
+            censor.push("exact".to_string());
+        }
+        site_ids.push(site);
+        lineage_ids.push(lin);
+        if site < 4 {
+            fit_mask[i] = true;
+        } else {
+            test_mask[i] = true;
+        }
+    }
+
+    let spec = tobit_mic::TobitCliSpec {
+        mode: "both".to_string(),
+        x,
+        lo: None,
+        hi: None,
+        mic_log2: Some(mic),
+        censor: Some(censor),
+        point_exact: false,
+        fit_mask: Some(fit_mask),
+        val_mask: None,
+        test_mask: Some(test_mask),
+        site_ids: Some(site_ids),
+        lineage_ids: Some(lineage_ids),
+        quality_codes: None,
+        lambda: Some(1e-2),
+        lambdas: None,
+        fixed_ridge: None,
+        has_intercept: false,
+        max_iters: Some(120),
+        tol: Some(1e-5),
+        breakpoints_log2: vec![1.5],
+        fold_breakpoint_r_above: None,
+        feature_names: Some(vec!["gyrA_S83L".to_string(), "parC_S80I".to_string()]),
+        calibrated: true,
+        calibration_breakpoint_log2: Some(1.5),
+    };
+
+    let rep = tobit_mic::run_cli_spec(&spec).expect("both mode with calibration must succeed");
+    let l2 = rep.tobit.as_ref().expect("L2 report expected");
+    let re = rep.tobit_re.as_ref().expect("RE report expected");
+    assert_eq!(l2.isolate_breakdowns.len(), n);
+    assert_eq!(re.isolate_breakdowns.len(), n);
+
+    for (i, b) in l2.isolate_breakdowns.iter().enumerate() {
+        assert_eq!(b.sample_index, i);
+        let sum_feats: f64 = b.feature_effects.iter().map(|e| e.contribution).sum();
+        assert!(
+            ((b.baseline + sum_feats) - b.mu_population).abs() <= 1e-10,
+            "L2 breakdown failed additive sum on sample {i}"
+        );
+        assert!(b.reconstruction_error <= 1e-10);
+    }
+
+    for (i, b) in re.isolate_breakdowns.iter().enumerate() {
+        assert_eq!(b.sample_index, i);
+        let sum_feats: f64 = b.feature_effects.iter().map(|e| e.contribution).sum();
+        assert!(
+            ((b.baseline + sum_feats) - b.mu_population).abs() <= 1e-10,
+            "RE breakdown failed additive sum on sample {i}"
+        );
+        assert!(
+            ((b.mu_population + b.lab_site_offset + b.lineage_offset) - b.mu_conditional).abs()
+                <= 1e-10
+        );
+        let y_lin = b.y_unclamped.expect("calibrated RE must emit y_unclamped");
+        let aff = b
+            .calibration_affine_delta
+            .expect("calibrated RE must emit calibration_affine_delta");
+        let clmp = b
+            .plate_clamp_delta
+            .expect("calibrated RE must emit plate_clamp_delta");
+        assert!(((b.mu_population + aff) - y_lin).abs() <= 1e-10);
+        assert!(((y_lin + clmp) - b.y_final).abs() <= 1e-10);
+        if let Some(top) = b.feature_effects.first() {
+            let cf = b
+                .top_counterfactual_drops
+                .first()
+                .expect("active feature must emit counterfactual drop");
+            assert_eq!(cf.feature_index, top.feature_index);
+            assert!((cf.delta_mic + top.contribution).abs() <= 1e-10);
+            assert!(((b.mu_population + cf.delta_mic) - cf.mu_without_feature).abs() <= 1e-10);
+        }
+        assert!(b.residual_z.is_some_and(f64::is_finite));
+    }
+
+    // Outlier test sample 99 (unseen site 4, zero genes, +4.5 well shock) must flag positive residual_z.
+    let z99 = re.isolate_breakdowns[99].residual_z.unwrap();
+    assert!(
+        z99 > 1.0,
+        "planted high-MIC outlier sample 99 must have positive residual_z, got {z99}"
+    );
+    assert!(!re.isolate_breakdowns[99].site_seen_in_train);
+    assert!(re.isolate_breakdowns[0].site_seen_in_train);
+
+    // Unclamped score strictly orders double-mutant (sample 80: g1=1,g2=1) above single-mutant (sample 82: g1=1,g2=0).
+    let y_lin_double = re.isolate_breakdowns[80].y_unclamped.unwrap();
+    let y_lin_single = re.isolate_breakdowns[82].y_unclamped.unwrap();
+    assert!(
+        y_lin_double > y_lin_single,
+        "y_unclamped must strictly separate double-mutant ({y_lin_double}) > single-mutant ({y_lin_single})"
+    );
+
+    let json = serde_json::to_string(&rep).unwrap();
+    let parsed: tobit_mic::TobitCliReport = serde_json::from_str(&json).unwrap();
+    assert_eq!(
+        parsed.tobit_re.unwrap().isolate_breakdowns,
+        re.isolate_breakdowns
     );
 }

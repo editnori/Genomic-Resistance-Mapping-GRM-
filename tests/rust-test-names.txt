@@ -3,6 +3,10 @@ doc src/ablate/blocks.rs - ablate::blocks::admit
 doc src/ablate/plan.rs - ablate::plan::GroupIds
 doc src/ablate/plan.rs - ablate::plan::GroupIds
 doc src/learn/bundle_report.rs - learn::bundle_report
+scripts/lab-records/distribution.rs tests::exclusions_do_not_add_ids_or_measurements
+scripts/lab-records/distribution.rs tests::invalid_input_fails_with_a_line_number_only
+scripts/lab-records/distribution.rs tests::output_is_sorted_and_independent_of_input_order
+scripts/lab-records/distribution.rs tests::signs_and_duplicate_ids_are_counted_separately
 src/lib.rs ablate::arm::tests::a_c_and_k_fold_matrix_collapses_cross_block_twins_on_training_samples_only
 src/lib.rs ablate::arm::tests::a_cohort_arm_s_balance_seed_is_keyed_by_repeat
 src/lib.rs ablate::arm::tests::a_cohort_plan_keeps_its_held_out_genomes_in_run_arm
@@ -975,12 +979,14 @@ src/lib.rs learn::tie::tests::same_partition_sees_equal_and_mirrored_sides_only
 src/lib.rs learn::tie::tests::tally_counts_ties_at_the_best_exact_impurity
 src/lib.rs learn::tie::tests::tally_sorts_differences_into_ties_and_rounding_order
 src/lib.rs learn::tie::tests::the_count_bound_stops_a_fit_at_two_to_the_31
+src/lib.rs learn::tobit_mic::tests::censoring_adaptive_reg_and_sigma_floor_prevent_open_tail_drift
 src/lib.rs learn::tobit_mic::tests::cli_spec_runner_supports_both_modes_and_breakpoint_shifts
 src/lib.rs learn::tobit_mic::tests::cody_erfc_erfcx_and_gaussian_tails_are_accurate_and_underflow_free
 src/lib.rs learn::tobit_mic::tests::extreme_finite_tails_produce_zero_nans_and_finite_gradients
 src/lib.rs learn::tobit_mic::tests::fit_tobit_quality_scales_ignores_out_of_mask_quality_codes
 src/lib.rs learn::tobit_mic::tests::interval_logprob_and_grad_matches_central_finite_differences
 src/lib.rs learn::tobit_mic::tests::interval_logprob_rejects_degenerate_infinite_intervals
+src/lib.rs learn::tobit_mic::tests::platt_calibration_brier_and_ece_helpers_are_monotone_and_accurate
 src/lib.rs learn::tobit_mic::tests::quality_scales_recover_heteroskedastic_noise_levels
 src/lib.rs learn::tobit_mic::tests::run_cli_spec_rejects_negative_tol_and_degenerate_intervals
 src/lib.rs learn::tobit_mic::tests::tobit_bitmatrix_and_re_ignore_samples_outside_fit_mask_bit_for_bit
@@ -1072,6 +1078,7 @@ src/lib.rs mic_forensics::tests::rescaled_inequality_signs_preserve_curate_mic_s
 src/lib.rs mic_forensics::tests::scale_multiplier_disambiguates_10x_vs_20x_using_clean_baseline
 src/lib.rs mic_forensics::tests::scale_multiplier_without_baseline_prefers_10x_over_20x_and_uses_clinical_range
 src/lib.rs mic_forensics::tests::tsv_and_jsonl_round_trip_io
+src/lib.rs mic_forensics::tests::zone_diameter_contamination_detects_6_to_40_mm_and_spares_high_mic_broth
 src/lib.rs panels::tests::a_panel_reports_only_for_the_organisms_its_assay_names
 src/lib.rs panels::tests::bcid2_reads_a_carbapenemase_for_the_drugs_the_enzyme_hydrolyses
 src/lib.rs panels::tests::ctx_m_is_not_read_as_a_carbapenem_call
@@ -1581,5 +1588,9 @@ tests/v16_planted_faults.rs d3_bundle_report_near_tie_disagreeing_at_off_sample
 tests/v16_planted_faults.rs d4_bundle_unrelated_rare_rows_sharing_off_sample_not_grouped
 tests/v16_planted_faults.rs e1_tobit_singleton_quality_stratum_and_aliasing
 tests/v16_planted_faults.rs e2_tobit_collinear_fixed_vs_lineage_no_drift
+tests/v16_planted_faults.rs e3_calibrated_tobit_loso_prevents_heavy_censoring_drift_and_calibrates_intervals_and_sr
+tests/v16_planted_faults.rs e4_tobit_cli_spec_calibrated_mode_round_trips_and_validates
+tests/v16_planted_faults.rs e5_tobit_isolate_breakdowns_exact_additive_sum_and_unclamped_rank
 tests/v16_planted_faults.rs f1_forensics_rescaled_ge_and_ecoff_censored_truth
+tests/v16_planted_faults.rs f2_zone_diameter_contamination_guard_quarantines_mislabeled_mm_zones_without_harming_high_mic_broth
 tests/v16_planted_faults.rs g1_null_calibration_small_clusters_across_seeds

@@ -56,8 +56,19 @@ const MIN_QUALITY_UNCENSORED: usize = 5;
 const QUALITY_SCALE_PRIOR_WEIGHT: f64 = 8.0;
 const RESID_SIGMA_MIN: f64 = 0.05;
 const RESID_SIGMA_MAX: f64 = 8.0;
-const RESID_VAR_MIN: f64 = RESID_SIGMA_MIN * RESID_SIGMA_MIN;
 const RESID_VAR_MAX: f64 = RESID_SIGMA_MAX * RESID_SIGMA_MAX;
+
+/// Recommended minimum residual SD floor (`>= 0.50` log2 dilutions) in
+/// calibrated / heavy-censoring Tobit mode.
+pub const CALIBRATED_MIN_SIGMA_RESID: f64 = 0.50;
+
+/// Default censoring fraction threshold (`60%`) above which censoring-adaptive
+/// intercept and site regularization ramps up smoothly.
+pub const DEFAULT_CENSORING_REG_THRESHOLD: f64 = 0.60;
+
+/// Default lower and upper bounds on damped LOSO affine recalibration slope.
+pub const DEFAULT_CALIBRATION_SLOPE_MIN: f64 = 0.50;
+pub const DEFAULT_CALIBRATION_SLOPE_MAX: f64 = 1.50;
 const RE_VAR_MIN: f64 = 1e-6;
 const RE_VAR_MAX: f64 = 64.0;
 const RE_SD_BOUNDARY_MULT: f64 = 1.05;
@@ -910,6 +921,131 @@ pub fn essential_agreement_1dil(
         }
     }
     (exact > 0).then(|| hit as f64 / exact as f64)
+}
+
+/// Mean interval-violation MAE on `mask` for general `(lo, hi)` bounds:
+/// `0.0` whenever `lo <= pred <= hi`, and `max(lo - pred, pred - hi)` outside.
+pub fn interval_mae_bounds(pred: &[f64], lo: &[f64], hi: &[f64], mask: &Bits) -> f64 {
+    assert_eq!(pred.len(), lo.len());
+    assert_eq!(pred.len(), hi.len());
+    assert_eq!(pred.len(), mask.len());
+    let (mut sum, mut count) = (0.0, 0usize);
+    for i in mask.iter_ones() {
+        let viol_lo = if lo[i].is_finite() {
+            (lo[i] - pred[i]).max(0.0)
+        } else {
+            0.0
+        };
+        let viol_hi = if hi[i].is_finite() {
+            (pred[i] - hi[i]).max(0.0)
+        } else {
+            0.0
+        };
+        sum += viol_lo.max(viol_hi);
+        count += 1;
+    }
+    if count == 0 { 0.0 } else { sum / count as f64 }
+}
+
+/// Censored MAE on `mask` (L1 analogue of [`censored_rmse_bounds`]): finite
+/// `[lo, hi]` uses `|pred - 0.5*(lo + hi)|`, left-censored `(-inf, hi]` uses
+/// `max(pred - hi, 0)`, right-censored `[lo, +inf)` uses `max(lo - pred, 0)`.
+pub fn censored_mae_bounds(pred: &[f64], lo: &[f64], hi: &[f64], mask: &Bits) -> f64 {
+    assert_eq!(pred.len(), lo.len());
+    assert_eq!(pred.len(), hi.len());
+    assert_eq!(pred.len(), mask.len());
+    let (mut sum, mut count) = (0.0, 0usize);
+    for i in mask.iter_ones() {
+        let d = match (lo[i].is_finite(), hi[i].is_finite()) {
+            (true, true) => (pred[i] - 0.5 * (lo[i] + hi[i])).abs(),
+            (false, true) => (pred[i] - hi[i]).max(0.0),
+            (true, false) => (lo[i] - pred[i]).max(0.0),
+            (false, false) => 0.0,
+        };
+        sum += d;
+        count += 1;
+    }
+    if count == 0 { 0.0 } else { sum / count as f64 }
+}
+
+/// Empirical interval coverage on `mask`: share of isolates whose predictive
+/// interval `[lo_pred[i], hi_pred[i]]` intersects the observed MIC interval
+/// `[lo_obs[i], hi_obs[i]]` (`lo_pred <= hi_obs && hi_pred >= lo_obs`).
+pub fn interval_coverage_bounds(
+    lo_pred: &[f64],
+    hi_pred: &[f64],
+    lo_obs: &[f64],
+    hi_obs: &[f64],
+    mask: &Bits,
+) -> f64 {
+    assert_eq!(lo_pred.len(), hi_pred.len());
+    assert_eq!(lo_pred.len(), lo_obs.len());
+    assert_eq!(lo_pred.len(), hi_obs.len());
+    assert_eq!(lo_pred.len(), mask.len());
+    let (mut hit, mut count) = (0usize, 0usize);
+    for i in mask.iter_ones() {
+        let lo_ok = !hi_obs[i].is_finite() || lo_pred[i] <= hi_obs[i] + 1e-12;
+        let hi_ok = !lo_obs[i].is_finite() || hi_pred[i] >= lo_obs[i] - 1e-12;
+        if lo_ok && hi_ok {
+            hit += 1;
+        }
+        count += 1;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        hit as f64 / count as f64
+    }
+}
+
+/// Mean Brier score `mean((p_i - y_i)^2)` for binary outcomes `truth` and
+/// predicted resistance probabilities `probs`.
+pub fn brier_score(truth: &[bool], probs: &[f64]) -> f64 {
+    assert_eq!(truth.len(), probs.len());
+    if truth.is_empty() {
+        return 0.0;
+    }
+    let sum: f64 = truth
+        .iter()
+        .zip(probs)
+        .map(|(&t, &p)| {
+            let y = if t { 1.0 } else { 0.0 };
+            let d = p.clamp(0.0, 1.0) - y;
+            d * d
+        })
+        .sum();
+    sum / truth.len() as f64
+}
+
+/// Equal-width Expected Calibration Error (ECE) over `n_bins` probability bins
+/// in `[0, 1]`.
+pub fn expected_calibration_error(truth: &[bool], probs: &[f64], n_bins: usize) -> f64 {
+    assert_eq!(truth.len(), probs.len());
+    if truth.is_empty() {
+        return 0.0;
+    }
+    let bins = n_bins.max(1);
+    let mut counts = vec![0usize; bins];
+    let mut sum_p = vec![0.0; bins];
+    let mut sum_y = vec![0.0; bins];
+    for (&t, &p_raw) in truth.iter().zip(probs) {
+        let p = p_raw.clamp(0.0, 1.0);
+        let b = ((p * bins as f64).floor() as usize).min(bins - 1);
+        counts[b] += 1;
+        sum_p[b] += p;
+        if t {
+            sum_y[b] += 1.0;
+        }
+    }
+    let n = truth.len() as f64;
+    let mut ece = 0.0;
+    for b in 0..bins {
+        if counts[b] > 0 {
+            let c = counts[b] as f64;
+            ece += (c / n) * (sum_y[b] / c - sum_p[b] / c).abs();
+        }
+    }
+    ece
 }
 
 /// Zero-retraining classification and probabilistic calibration metrics at a
@@ -2007,6 +2143,21 @@ pub struct CrossedReConfig {
     /// observations (or fewer than 5 uncensored observations) are pooled into
     /// `sigma_resid_pooled`. Default `25`.
     pub min_quality_count: usize,
+    /// Minimum residual standard deviation floor (`>= 0.05`, e.g. `0.50` in
+    /// calibrated mode). Default `0.05` preserves exact backward compatibility.
+    pub min_sigma_resid: f64,
+    /// When `true`, enables censoring-adaptive regularization of `beta[0]`
+    /// (anchored to training `mu0`) and site random effects when the training
+    /// censoring fraction exceeds `censoring_reg_threshold`, preventing
+    /// open-tail drift under heavy (`>= 60%`) left/right censoring.
+    /// Default `false` preserves exact backward compatibility.
+    pub censoring_adaptive_reg: bool,
+    /// Training censoring fraction threshold above which censoring-adaptive
+    /// regularization smoothly activates. Default `0.60`.
+    pub censoring_reg_threshold: f64,
+    /// Strength multiplier for censoring-adaptive intercept and site ridge
+    /// regularization when `censoring_adaptive_reg` is `true`. Default `1.0`.
+    pub censoring_reg_strength: f64,
 }
 
 impl Default for CrossedReConfig {
@@ -2019,6 +2170,26 @@ impl Default for CrossedReConfig {
             tol: 1e-5,
             ll_tol: 1e-5,
             min_quality_count: DEFAULT_MIN_QUALITY_COUNT,
+            min_sigma_resid: RESID_SIGMA_MIN,
+            censoring_adaptive_reg: false,
+            censoring_reg_threshold: DEFAULT_CENSORING_REG_THRESHOLD,
+            censoring_reg_strength: 1.0,
+        }
+    }
+}
+
+impl CrossedReConfig {
+    /// Returns a calibration-hardened configuration with `min_sigma_resid = 0.50`,
+    /// `fixed_ridge = 1.0`, and censoring-adaptive regularization enabled
+    /// (`censoring_reg_threshold = 0.60`, `censoring_reg_strength = 1.0`).
+    pub fn calibrated() -> Self {
+        Self {
+            fixed_ridge: 1.0,
+            min_sigma_resid: CALIBRATED_MIN_SIGMA_RESID,
+            censoring_adaptive_reg: true,
+            censoring_reg_threshold: DEFAULT_CENSORING_REG_THRESHOLD,
+            censoring_reg_strength: 1.0,
+            ..Self::default()
         }
     }
 }
@@ -2242,6 +2413,7 @@ fn accumulate_precision(
     n_sites: usize,
     n_lins: usize,
     s2_site: f64,
+    site_extra_ridge: f64,
     s2_lin: f64,
 ) -> Vec<f64> {
     let p_fix = fixed_ridges.len();
@@ -2302,7 +2474,7 @@ fn accumulate_precision(
         }
     }
     if n_sites > 0 {
-        let inv_s2_site = 1.0 / s2_site;
+        let inv_s2_site = 1.0 / s2_site + site_extra_ridge;
         for s in 0..n_sites {
             let idx = off_u + s;
             h[idx * d + idx] += inv_s2_site;
@@ -2695,9 +2867,11 @@ fn penalized_conditional_ll(
     fit_qual: &[usize],
     theta_raw: &[f64],
     fixed_ridges: &[f64],
+    intercept_anchor: Option<f64>,
     n_sites: usize,
     n_lins: usize,
     s2_site: f64,
+    site_extra_ridge: f64,
     s2_lin: f64,
     s2_res: &[f64],
 ) -> f64 {
@@ -2716,14 +2890,24 @@ fn penalized_conditional_ll(
         let sigma_q = s2_res[fit_qual[k]].sqrt();
         ll += interval_logprob_and_grad(fit_lo[k], fit_hi[k], eta, sigma_q).0;
     }
-    for (&r, &b) in fixed_ridges.iter().zip(&theta_raw[..p_fix]) {
+    for (j, (&r, &b)) in fixed_ridges.iter().zip(&theta_raw[..p_fix]).enumerate() {
         if r > 0.0 {
-            ll -= 0.5 * r * b * b;
+            let diff = if j == 0 {
+                if let Some(target) = intercept_anchor {
+                    b - target
+                } else {
+                    b
+                }
+            } else {
+                b
+            };
+            ll -= 0.5 * r * diff * diff;
         }
     }
     if n_sites > 0 {
+        let inv_s2_site = 1.0 / s2_site + site_extra_ridge;
         let u_sq: f64 = theta_raw[off_u..off_v].iter().map(|&u| u * u).sum();
-        ll -= 0.5 * u_sq / s2_site;
+        ll -= 0.5 * u_sq * inv_s2_site;
     }
     if n_lins > 0 {
         let d_end = off_v + n_lins;
@@ -2801,6 +2985,24 @@ pub fn fit_tobit_re_crossed_with_config(
         cfg.ll_tol.is_finite() && cfg.ll_tol >= 0.0,
         "ll_tol must be finite and non-negative"
     );
+    assert!(
+        cfg.min_sigma_resid.is_finite()
+            && cfg.min_sigma_resid >= 0.0
+            && cfg.min_sigma_resid <= RESID_SIGMA_MAX,
+        "min_sigma_resid must be finite and in [0, {RESID_SIGMA_MAX}]"
+    );
+    assert!(
+        cfg.censoring_reg_threshold.is_finite()
+            && (0.0..1.0).contains(&cfg.censoring_reg_threshold),
+        "censoring_reg_threshold must be finite and in [0, 1)"
+    );
+    assert!(
+        cfg.censoring_reg_strength.is_finite() && cfg.censoring_reg_strength >= 0.0,
+        "censoring_reg_strength must be finite and non-negative"
+    );
+
+    let sigma_resid_min = cfg.min_sigma_resid.max(RESID_SIGMA_MIN);
+    let var_resid_min = sigma_resid_min * sigma_resid_min;
 
     let fit_indices: Vec<usize> = fit_mask.iter_ones().collect();
     let fit_lo: Vec<f64> = fit_indices.iter().map(|&i| lo[i]).collect();
@@ -2841,8 +3043,8 @@ pub fn fit_tobit_re_crossed_with_config(
             sigma_lineage: 0.0,
             site_at_boundary: false,
             lineage_at_boundary: false,
-            sigma_resid: vec![1.0],
-            sigma_resid_pooled: 1.0,
+            sigma_resid: vec![1.0_f64.max(sigma_resid_min)],
+            sigma_resid_pooled: 1.0_f64.max(sigma_resid_min),
             site_icc: 0.0,
             lineage_icc: 0.0,
             iters: 0,
@@ -2906,8 +3108,6 @@ pub fn fit_tobit_re_crossed_with_config(
 
     let aliasing_warning = detect_site_lineage_aliasing(&fit_site, &fit_lin, n_sites, n_lins);
     let has_intercept_col0 = p_fix > 0 && fit_x.iter().all(|row| (row[0] - 1.0).abs() <= 1e-12);
-    let center_intercept =
-        has_intercept_col0 && (cfg.unpenalized_intercept || cfg.fixed_ridge == 0.0);
     let (mut fixed_ridges, collinear_infos, mut collinear_fixed_warning) =
         build_fixed_ridges_and_collinearity_warning(
             &fit_x,
@@ -2919,12 +3119,56 @@ pub fn fit_tobit_re_crossed_with_config(
             cfg,
         );
 
+    let n_censored = fit_lo
+        .iter()
+        .zip(&fit_hi)
+        .filter(|&(&l, &h)| !l.is_finite() || !h.is_finite())
+        .count();
+    let censor_frac = n_censored as f64 / m_len.max(1) as f64;
+    let censor_excess = if cfg.censoring_adaptive_reg
+        && cfg.censoring_reg_strength > 0.0
+        && censor_frac > cfg.censoring_reg_threshold
+    {
+        ((censor_frac - cfg.censoring_reg_threshold) / (1.0 - cfg.censoring_reg_threshold))
+            .clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let censor_ramp = if censor_excess > 0.0 {
+        cfg.censoring_reg_strength * (0.25 * censor_excess + 0.75 * censor_excess * censor_excess)
+    } else {
+        0.0
+    };
+    let intercept_anchor = if has_intercept_col0 && censor_ramp > 0.0 {
+        fixed_ridges[0] = fixed_ridges[0].max(m_len as f64 * 0.12 * censor_ramp);
+        Some(mu0)
+    } else {
+        None
+    };
+    if censor_ramp > 0.0 {
+        let slope_extra_ridge = m_len as f64 * 0.04 * censor_ramp;
+        for ridge in fixed_ridges
+            .iter_mut()
+            .skip(usize::from(has_intercept_col0))
+        {
+            *ridge = ridge.max(slope_extra_ridge);
+        }
+    }
+    let site_extra_ridge = if n_sites > 0 && censor_ramp > 0.0 {
+        (m_len as f64 / n_sites as f64).max(1.0) * 0.30 * censor_ramp
+    } else {
+        0.0
+    };
+    let center_intercept = has_intercept_col0
+        && (cfg.unpenalized_intercept || cfg.fixed_ridge == 0.0)
+        && intercept_anchor.is_none();
+
     let off_u = p_fix;
     let off_v = p_fix + n_sites;
     let d = off_v + n_lins;
 
     if d == 0 {
-        let init_sigma = ls0.exp().clamp(RESID_SIGMA_MIN, RESID_SIGMA_MAX);
+        let init_sigma = ls0.exp().clamp(sigma_resid_min, RESID_SIGMA_MAX);
         return CrossedReTobitModel {
             beta: Vec::new(),
             site_levels,
@@ -2960,10 +3204,11 @@ pub fn fit_tobit_re_crossed_with_config(
     const CANCEL_MIN_ABS: f64 = 0.25;
 
     let init_var = (ls0.exp()).powi(2).max(0.25);
+    let init_res_var = (0.5 * init_var).clamp(var_resid_min.max(0.1), RESID_VAR_MAX);
     let mut theta_prev_cent = vec![0.0; d];
     let mut s2_site = 0.0_f64;
     let mut s2_lin = 0.0_f64;
-    let mut s2_res = vec![(0.5 * init_var).clamp(0.1, RESID_VAR_MAX); n_quals];
+    let mut s2_res = vec![init_res_var; n_quals];
     let mut iters = 0usize;
     let mut converged = false;
     let nu0 = cfg.min_quality_count as f64;
@@ -2992,7 +3237,7 @@ pub fn fit_tobit_re_crossed_with_config(
         } else {
             0.0
         };
-        s2_res.fill((0.5 * init_var).clamp(0.1, RESID_VAR_MAX));
+        s2_res.fill(init_res_var);
 
         let mut ds_state = VarDampState::new();
         let mut dl_state = VarDampState::new();
@@ -3034,6 +3279,7 @@ pub fn fit_tobit_re_crossed_with_config(
                 n_sites,
                 n_lins,
                 s2_site,
+                site_extra_ridge,
                 s2_lin,
             );
             let l_obs_cur = cholesky_with_jitter(&h_obs_cur, d);
@@ -3053,11 +3299,16 @@ pub fn fit_tobit_re_crossed_with_config(
             }
             for (j, &ridge) in fixed_ridges.iter().enumerate() {
                 if ridge > 0.0 {
-                    grad[j] -= ridge * theta_raw[j];
+                    let target = if j == 0 {
+                        intercept_anchor.unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    grad[j] -= ridge * (theta_raw[j] - target);
                 }
             }
             if n_sites > 0 {
-                let inv_s2_site = 1.0 / s2_site;
+                let inv_s2_site = 1.0 / s2_site + site_extra_ridge;
                 for s in 0..n_sites {
                     let idx = off_u + s;
                     grad[idx] -= theta_raw[idx] * inv_s2_site;
@@ -3083,9 +3334,11 @@ pub fn fit_tobit_re_crossed_with_config(
                     &fit_qual,
                     &theta_raw,
                     &fixed_ridges,
+                    intercept_anchor,
                     n_sites,
                     n_lins,
                     s2_site,
+                    site_extra_ridge,
                     s2_lin,
                     &s2_res,
                 );
@@ -3105,9 +3358,11 @@ pub fn fit_tobit_re_crossed_with_config(
                             &fit_qual,
                             &cand,
                             &fixed_ridges,
+                            intercept_anchor,
                             n_sites,
                             n_lins,
                             s2_site,
+                            site_extra_ridge,
                             s2_lin,
                             &s2_res,
                         );
@@ -3129,6 +3384,7 @@ pub fn fit_tobit_re_crossed_with_config(
                     n_sites,
                     n_lins,
                     s2_site,
+                    site_extra_ridge,
                     s2_lin,
                 );
                 let mut rhs = vec![0.0; d];
@@ -3144,6 +3400,12 @@ pub fn fit_tobit_re_crossed_with_config(
                     if n_lins > 0 {
                         rhs[off_v + fit_lin[k]] += wm;
                     }
+                }
+                if let Some(target) = intercept_anchor
+                    && p_fix > 0
+                    && fixed_ridges[0] > 0.0
+                {
+                    rhs[0] += fixed_ridges[0] * target;
                 }
                 let l_comp = cholesky_with_jitter(&h_comp, d);
                 cholesky_solve(&l_comp, &rhs, d)
@@ -3175,6 +3437,7 @@ pub fn fit_tobit_re_crossed_with_config(
                 n_sites,
                 n_lins,
                 s2_site,
+                site_extra_ridge,
                 s2_lin,
             );
             let l_obs = cholesky_with_jitter(&h_obs, d);
@@ -3191,7 +3454,8 @@ pub fn fit_tobit_re_crossed_with_config(
                     u_sq += us * us;
                     tr_uu += sigma_obs[idx * d + idx];
                 }
-                harville_re_var(u_sq, tr_uu, n_sites, s2_site)
+                let s2_site_eff = 1.0 / (1.0 / s2_site + site_extra_ridge);
+                harville_re_var(u_sq, tr_uu, n_sites, s2_site_eff)
             } else {
                 0.0
             };
@@ -3302,11 +3566,11 @@ pub fn fit_tobit_re_crossed_with_config(
                 } else {
                     tot_em
                 };
-                let s2_pooled = s2_pooled_raw.clamp(RESID_VAR_MIN, RESID_VAR_MAX);
+                let s2_pooled = s2_pooled_raw.clamp(var_resid_min, RESID_VAR_MAX);
                 let (nv, _, osc) = dr_states[0].update(
                     s2_res[0],
                     s2_pooled,
-                    RESID_VAR_MIN,
+                    var_resid_min,
                     RESID_VAR_MAX,
                     cfg.tol,
                 );
@@ -3337,7 +3601,7 @@ pub fn fit_tobit_re_crossed_with_config(
                     pooled_sum += nq * vq_own;
                     unpooled_n += nq;
                 }
-                let s2_pooled = (pooled_sum / unpooled_n).clamp(RESID_VAR_MIN, RESID_VAR_MAX);
+                let s2_pooled = (pooled_sum / unpooled_n).clamp(var_resid_min, RESID_VAR_MAX);
 
                 let mut out = vec![0.0; n_quals];
                 let mut weighted_unpooled_new = 0.0;
@@ -3356,11 +3620,11 @@ pub fn fit_tobit_re_crossed_with_config(
                     } else {
                         vq_em
                     };
-                    let raw_q = vq.clamp(RESID_VAR_MIN, RESID_VAR_MAX);
+                    let raw_q = vq.clamp(var_resid_min, RESID_VAR_MAX);
                     let (nv, _, osc) = dr_states[q].update(
                         s2_res[q],
                         raw_q,
-                        RESID_VAR_MIN,
+                        var_resid_min,
                         RESID_VAR_MAX,
                         cfg.tol,
                     );
@@ -3369,7 +3633,7 @@ pub fn fit_tobit_re_crossed_with_config(
                     weighted_unpooled_new += qual_counts[q] as f64 * nv;
                 }
                 let s2_pooled_new =
-                    (weighted_unpooled_new / unpooled_n).clamp(RESID_VAR_MIN, RESID_VAR_MAX);
+                    (weighted_unpooled_new / unpooled_n).clamp(var_resid_min, RESID_VAR_MAX);
                 for q in 0..n_quals {
                     if quality_pooled[q] {
                         out[q] = s2_pooled_new;
@@ -3419,14 +3683,20 @@ pub fn fit_tobit_re_crossed_with_config(
                 &fit_qual,
                 &theta_new_raw,
                 &fixed_ridges,
+                intercept_anchor,
                 n_sites,
                 n_lins,
                 s2_site_new,
+                site_extra_ridge,
                 s2_lin_new,
                 &s2_res_new,
             );
             if n_sites > 0 {
-                cur_ll -= 0.5 * n_sites as f64 * s2_site_new.ln();
+                if site_extra_ridge > 0.0 {
+                    cur_ll += 0.5 * n_sites as f64 * (1.0 / s2_site_new + site_extra_ridge).ln();
+                } else {
+                    cur_ll -= 0.5 * n_sites as f64 * s2_site_new.ln();
+                }
             }
             if n_lins > 0 {
                 cur_ll -= 0.5 * n_lins as f64 * s2_lin_new.ln();
@@ -3540,7 +3810,7 @@ pub fn fit_tobit_re_crossed_with_config(
         .sum::<f64>()
         / m_len as f64;
     let pooled_sd = s2_res_pooled.sqrt();
-    let sigma_resid_pooled = pooled_sd.clamp(RESID_SIGMA_MIN, RESID_SIGMA_MAX);
+    let sigma_resid_pooled = pooled_sd.clamp(sigma_resid_min, RESID_SIGMA_MAX);
     let total_var = s2_site + s2_lin + s2_res_pooled;
     let (site_icc, lineage_icc) = if total_var > 0.0 {
         (s2_site / total_var, s2_lin / total_var)
@@ -3570,6 +3840,1156 @@ pub fn fit_tobit_re_crossed_with_config(
         aliasing_warning,
         collinear_fixed_warning,
     }
+}
+
+// ============================================================================
+// LOSO Post-Hoc Calibration Suite (`TobitCalibration`, `fit_loso_calibration`)
+// ============================================================================
+
+/// Configuration for leave-one-site-out (LOSO) post-hoc Tobit calibration:
+/// censoring-adaptive crossed-RE fitting, damped affine point recalibration
+/// with training plate-range clamping, finite-sample conformal predictive
+/// intervals (`q80`, `q90`), and optional monotone Platt S/R probability &
+/// balanced-accuracy threshold calibration.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CalibrationConfig {
+    /// Crossed-RE Tobit configuration used for both the full training fit and
+    /// each internal LOSO fold fit. Defaults to [`CrossedReConfig::calibrated`].
+    pub re_config: CrossedReConfig,
+    /// Lower bound on damped affine point recalibration slope `a`. Default `0.50`.
+    pub slope_min: f64,
+    /// Upper bound on damped affine point recalibration slope `a`. Default `1.50`.
+    pub slope_max: f64,
+    /// Quadratic ridge damping pulling `(a, b)` smoothly toward identity
+    /// `(1.0, 0.0)` in censored least-squares recalibration. Default `10.0`.
+    pub affine_ridge: f64,
+    /// Minimum effective scale floor `sigma_eff` (`>= 0.50` default) used to
+    /// normalize conformal interval-conformity scores and emit predictive bands.
+    pub min_sigma_eff: f64,
+    /// Margin (in log2 dilutions) outside observed finite training bounds
+    /// `[obs_min, obs_max]` defining `[plate_lo, plate_hi]`. Default `0.50`.
+    pub plate_range_margin: f64,
+    /// Optional continuous log2 clinical breakpoint (`e.g. r_above + 0.5`).
+    /// When `Some(bp)`, fits monotone Platt S/R probabilities and optimal
+    /// balanced-accuracy threshold strictly on training LOSO predictions.
+    pub breakpoint_log2: Option<f64>,
+    /// L2 regularization on centered Platt slope `w` (and `0.01 * platt_ridge`
+    /// on centered intercept). Default `1e-2`.
+    pub platt_ridge: f64,
+    /// Maximum number of site-disjoint LOSO folds executed during calibration.
+    /// When active training sites `<= max_loso_folds`, exact leave-one-site-out
+    /// is performed. Default `12`.
+    pub max_loso_folds: usize,
+}
+
+impl Default for CalibrationConfig {
+    fn default() -> Self {
+        Self {
+            re_config: CrossedReConfig::calibrated(),
+            slope_min: DEFAULT_CALIBRATION_SLOPE_MIN,
+            slope_max: DEFAULT_CALIBRATION_SLOPE_MAX,
+            affine_ridge: 10.0,
+            min_sigma_eff: CALIBRATED_MIN_SIGMA_RESID,
+            plate_range_margin: 0.50,
+            breakpoint_log2: None,
+            platt_ridge: 1e-2,
+            max_loso_folds: 12,
+        }
+    }
+}
+
+/// Monotone Platt logistic S/R probability calibration
+/// (`p_R = sigmoid(slope * y_cal + intercept)`, `slope >= 0.0`) and
+/// balanced-accuracy optimal decision cutoff `threshold_p`, fitted strictly on
+/// training LOSO out-of-site predictions.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlattCalibration {
+    pub breakpoint_log2: f64,
+    pub slope: f64,
+    pub intercept: f64,
+    pub threshold_p: f64,
+    pub n_decided: usize,
+    pub oof_brier: f64,
+    pub oof_ece: f64,
+    pub oof_balanced_accuracy: f64,
+}
+
+impl PlattCalibration {
+    /// Calibrated probability of resistance `P(R) = sigmoid(slope * y_cal + intercept)`.
+    #[inline]
+    pub fn predict_prob(&self, y_cal: f64) -> f64 {
+        sigmoid_stable(self.slope * y_cal + self.intercept)
+    }
+
+    /// Calibrated binary resistance call (`predict_prob(y_cal) >= threshold_p`).
+    #[inline]
+    pub fn predict_call(&self, y_cal: f64) -> bool {
+        self.predict_prob(y_cal) >= self.threshold_p
+    }
+}
+
+/// Training-only LOSO post-hoc calibration artifact for a Tobit MIC model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TobitCalibration {
+    pub slope: f64,
+    pub intercept: f64,
+    pub plate_lo: f64,
+    pub plate_hi: f64,
+    pub min_sigma_eff: f64,
+    pub sigma_eff: f64,
+    pub q80: f64,
+    pub q90: f64,
+    pub n_oof: usize,
+    pub n_folds: usize,
+    pub train_censoring_fraction: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platt: Option<PlattCalibration>,
+}
+
+impl TobitCalibration {
+    /// Applies affine point recalibration and training plate-range clamping to
+    /// a raw population prediction `mu_raw`.
+    #[inline]
+    pub fn recalibrate_point(&self, mu_raw: f64) -> f64 {
+        (self.slope * mu_raw + self.intercept).clamp(self.plate_lo, self.plate_hi)
+    }
+
+    /// Applies full post-hoc calibration (point recalibration + clamping,
+    /// 80%/90% conformal predictive intervals, and optional monotone Platt S/R
+    /// probability & binary call) to `(mu_raw, sigma_raw)`.
+    ///
+    /// Platt S/R probabilities are evaluated on the unclamped affine score
+    /// `slope * mu_raw + intercept` so plate-boundary clamping of `y_cal`
+    /// never creates flat ties that collapse binary S/R ranking AUC.
+    pub fn apply(&self, mu_raw: f64, sigma_raw: f64) -> CalibratedPrediction {
+        let y_lin = self.slope * mu_raw + self.intercept;
+        let y_cal = y_lin.clamp(self.plate_lo, self.plate_hi);
+        let sigma_eff = if sigma_raw.is_finite() && sigma_raw > 0.0 {
+            sigma_raw.max(self.min_sigma_eff)
+        } else {
+            self.sigma_eff.max(self.min_sigma_eff)
+        };
+        let half80 = self.q80 * sigma_eff;
+        let half90 = self.q90 * sigma_eff;
+        let (prob_r, call_r) = match &self.platt {
+            Some(platt) => {
+                let p = platt.predict_prob(y_lin);
+                (Some(p), Some(p >= platt.threshold_p))
+            }
+            None => (None, None),
+        };
+        CalibratedPrediction {
+            mu_raw,
+            y_cal,
+            y_unclamped: Some(y_lin),
+            sigma_eff,
+            lo80: y_cal - half80,
+            hi80: y_cal + half80,
+            lo90: y_cal - half90,
+            hi90: y_cal + half90,
+            prob_r,
+            call_r,
+        }
+    }
+}
+
+/// Calibrated point, conformal interval, and optional S/R probability
+/// prediction for one isolate.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CalibratedPrediction {
+    pub mu_raw: f64,
+    pub y_cal: f64,
+    /// Unclamped affine recalibrated score `slope * mu_raw + intercept` used for
+    /// order-preserving binary S/R ranking (AUC) and Platt probability scaling
+    /// so plate-boundary clamping on `y_cal` never creates flat ceiling ties.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y_unclamped: Option<f64>,
+    pub sigma_eff: f64,
+    pub lo80: f64,
+    pub hi80: f64,
+    pub lo90: f64,
+    pub hi90: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prob_r: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_r: Option<bool>,
+}
+
+/// One active feature's exact additive well contribution on a single isolate.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FeatureContribution {
+    pub feature_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub value: f64,
+    pub weight: f64,
+    pub contribution: f64,
+}
+
+/// Exact counterfactual shift from dropping one active feature on a single isolate.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CounterfactualDrop {
+    pub feature_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Change in predicted log2(MIC) caused by removing this feature (`-contribution`).
+    pub delta_mic: f64,
+    /// Population log2(MIC) prediction with this feature set to zero.
+    pub mu_without_feature: f64,
+}
+
+/// Verifiable per-isolate additive well breakdown for Tobit MIC predictions.
+///
+/// Exact additive invariants:
+/// - `baseline + sum(feature_effects.contribution) == mu_population` (within `reconstruction_error`)
+/// - `mu_population + lab_site_offset + lineage_offset == mu_conditional`
+/// - When calibrated: `mu_population + calibration_affine_delta == y_unclamped`
+///   and `y_unclamped + plate_clamp_delta == y_final`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IsolateTobitBreakdown {
+    pub sample_index: usize,
+    pub baseline: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub feature_effects: Vec<FeatureContribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_id: Option<usize>,
+    #[serde(default)]
+    pub site_seen_in_train: bool,
+    pub lab_site_offset: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lab_site_offset_z: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lineage_id: Option<usize>,
+    #[serde(default)]
+    pub lineage_seen_in_train: bool,
+    pub lineage_offset: f64,
+    pub mu_population: f64,
+    pub mu_conditional: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_affine_delta: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y_unclamped: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plate_clamp_delta: Option<f64>,
+    pub y_final: f64,
+    pub sigma_eff: f64,
+    /// Censoring-aware standardized residual `E[(Y* - y_final) / sigma_eff | lo < Y* <= hi]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub residual_z: Option<f64>,
+    /// Absolute difference `|(baseline + sum(feature_effects)) - mu_population|`.
+    pub reconstruction_error: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_counterfactual_drops: Vec<CounterfactualDrop>,
+}
+
+fn censoring_aware_residual_z(lo: f64, hi: f64, y_final: f64, sigma_eff: f64) -> Option<f64> {
+    if !y_final.is_finite() || !sigma_eff.is_finite() || sigma_eff <= 0.0 {
+        return None;
+    }
+    if lo.is_nan() || hi.is_nan() || lo > hi {
+        return None;
+    }
+    if lo.is_infinite() && lo.is_sign_negative() && hi.is_infinite() && hi.is_sign_positive() {
+        return None;
+    }
+    let (e_y, _) = truncated_normal_moments(lo, hi, y_final, sigma_eff);
+    let z = (e_y - y_final) / sigma_eff;
+    z.is_finite().then_some(z)
+}
+
+/// Builds verifiable per-isolate additive well breakdowns for a dense L2 Tobit model.
+#[allow(clippy::too_many_arguments)]
+pub fn explain_l2_predictions(
+    model: &TobitL2Model,
+    x: &[Vec<f64>],
+    mu: &[f64],
+    lo: &[f64],
+    hi: &[f64],
+    feature_names: Option<&[String]>,
+    quality_codes: Option<&[usize]>,
+    quality_levels: Option<&[usize]>,
+    quality_sigmas: Option<&[f64]>,
+) -> Vec<IsolateTobitBreakdown> {
+    let n = x.len();
+    let p = x.first().map_or(0, Vec::len);
+    let baseline = model.raw_intercept();
+    let raw_beta = model.raw_beta(p);
+    let mut out = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let mut effects = Vec::new();
+        let mut sum_eff = 0.0;
+        for j in 0..p {
+            let val = x[i][j];
+            let w = raw_beta[j];
+            let contrib = val * w;
+            if contrib.abs() > 1e-12 {
+                sum_eff += contrib;
+                effects.push(FeatureContribution {
+                    feature_index: j,
+                    name: feature_names.and_then(|ns| ns.get(j).cloned()),
+                    value: val,
+                    weight: w,
+                    contribution: contrib,
+                });
+            }
+        }
+        effects.sort_by(|a, b| {
+            b.contribution
+                .abs()
+                .total_cmp(&a.contribution.abs())
+                .then_with(|| a.feature_index.cmp(&b.feature_index))
+        });
+
+        let mu_pop = mu[i];
+        let reconstruction_error = ((baseline + sum_eff) - mu_pop).abs();
+        let sigma_eff = match (quality_codes, quality_levels, quality_sigmas) {
+            (Some(qcs), Some(lvls), Some(sigs)) => lvls
+                .binary_search(&qcs[i])
+                .ok()
+                .and_then(|idx| sigs.get(idx).copied())
+                .unwrap_or(model.sigma),
+            _ => model.sigma,
+        };
+        let residual_z = censoring_aware_residual_z(lo[i], hi[i], mu_pop, sigma_eff);
+        let top_counterfactual_drops = effects
+            .iter()
+            .take(5)
+            .map(|e| CounterfactualDrop {
+                feature_index: e.feature_index,
+                name: e.name.clone(),
+                delta_mic: -e.contribution,
+                mu_without_feature: mu_pop - e.contribution,
+            })
+            .collect();
+
+        out.push(IsolateTobitBreakdown {
+            sample_index: i,
+            baseline,
+            feature_effects: effects,
+            site_id: None,
+            site_seen_in_train: false,
+            lab_site_offset: 0.0,
+            lab_site_offset_z: None,
+            lineage_id: None,
+            lineage_seen_in_train: false,
+            lineage_offset: 0.0,
+            mu_population: mu_pop,
+            mu_conditional: mu_pop,
+            calibration_affine_delta: None,
+            y_unclamped: None,
+            plate_clamp_delta: None,
+            y_final: mu_pop,
+            sigma_eff,
+            residual_z,
+            reconstruction_error,
+            top_counterfactual_drops,
+        });
+    }
+    out
+}
+
+/// Builds verifiable per-isolate additive well breakdowns for a crossed random-effects
+/// Tobit model (optionally paired with LOSO [`CalibratedPrediction`] outputs).
+#[allow(clippy::too_many_arguments)]
+pub fn explain_re_predictions(
+    model: &CrossedReTobitModel,
+    x_fixed: &[Vec<f64>],
+    has_intercept_in_input: bool,
+    mu_population: &[f64],
+    site_ids: &[usize],
+    lineage_ids: &[usize],
+    quality_codes: &[usize],
+    lo: &[f64],
+    hi: &[f64],
+    feature_names: Option<&[String]>,
+    calibrated_predictions: Option<&[CalibratedPrediction]>,
+) -> Vec<IsolateTobitBreakdown> {
+    let n = x_fixed.len();
+    let p_fixed = model.beta.len();
+    let mut out = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let row = &x_fixed[i];
+        let baseline = if p_fixed > 0 {
+            row[0] * model.beta[0]
+        } else {
+            0.0
+        };
+        let mut effects = Vec::new();
+        let mut sum_eff = 0.0;
+        for (col, (&val, &w)) in row.iter().zip(model.beta.iter()).enumerate().skip(1) {
+            let contrib = val * w;
+            if contrib.abs() > 1e-12 {
+                sum_eff += contrib;
+                let feat_idx = if has_intercept_in_input { col } else { col - 1 };
+                effects.push(FeatureContribution {
+                    feature_index: feat_idx,
+                    name: feature_names.and_then(|ns| ns.get(feat_idx).cloned()),
+                    value: val,
+                    weight: w,
+                    contribution: contrib,
+                });
+            }
+        }
+        effects.sort_by(|a, b| {
+            b.contribution
+                .abs()
+                .total_cmp(&a.contribution.abs())
+                .then_with(|| a.feature_index.cmp(&b.feature_index))
+        });
+
+        let site_id = site_ids[i];
+        let site_seen = model.site_levels.binary_search(&site_id).is_ok();
+        let lab_site_offset = model.site_effect(site_id);
+        let lab_site_offset_z = if site_seen && model.sigma_site > 1e-9 {
+            Some(lab_site_offset / model.sigma_site)
+        } else {
+            None
+        };
+
+        let lineage_id = lineage_ids[i];
+        let lineage_seen = model.lineage_levels.binary_search(&lineage_id).is_ok();
+        let lineage_offset = model.lineage_effect(lineage_id);
+
+        let mu_pop = mu_population[i];
+        let mu_cond = mu_pop + lab_site_offset + lineage_offset;
+        let reconstruction_error = ((baseline + sum_eff) - mu_pop).abs();
+
+        let (cal_aff_delta, y_unclamped, plate_clamp_delta, y_final, sigma_eff) =
+            if let Some(cal_preds) = calibrated_predictions {
+                let cp = &cal_preds[i];
+                let y_lin = cp.y_unclamped.unwrap_or(cp.y_cal);
+                (
+                    Some(y_lin - mu_pop),
+                    Some(y_lin),
+                    Some(cp.y_cal - y_lin),
+                    cp.y_cal,
+                    cp.sigma_eff,
+                )
+            } else {
+                (
+                    None,
+                    None,
+                    None,
+                    mu_pop,
+                    model.marginal_sigma_for_quality(quality_codes[i]),
+                )
+            };
+
+        let residual_z = censoring_aware_residual_z(lo[i], hi[i], y_final, sigma_eff);
+        let top_counterfactual_drops = effects
+            .iter()
+            .take(5)
+            .map(|e| CounterfactualDrop {
+                feature_index: e.feature_index,
+                name: e.name.clone(),
+                delta_mic: -e.contribution,
+                mu_without_feature: mu_pop - e.contribution,
+            })
+            .collect();
+
+        out.push(IsolateTobitBreakdown {
+            sample_index: i,
+            baseline,
+            feature_effects: effects,
+            site_id: Some(site_id),
+            site_seen_in_train: site_seen,
+            lab_site_offset,
+            lab_site_offset_z,
+            lineage_id: Some(lineage_id),
+            lineage_seen_in_train: lineage_seen,
+            lineage_offset,
+            mu_population: mu_pop,
+            mu_conditional: mu_cond,
+            calibration_affine_delta: cal_aff_delta,
+            y_unclamped,
+            plate_clamp_delta,
+            y_final,
+            sigma_eff,
+            residual_z,
+            reconstruction_error,
+            top_counterfactual_drops,
+        });
+    }
+    out
+}
+
+/// Crossed random-effects Tobit model paired with its training-only LOSO
+/// [`TobitCalibration`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CalibratedTobitModel {
+    pub model: CrossedReTobitModel,
+    pub calibration: TobitCalibration,
+}
+
+impl CalibratedTobitModel {
+    /// Produces calibrated population predictions, 80%/90% conformal intervals,
+    /// and optional Platt S/R probabilities and binary calls for `x_fixed`.
+    pub fn predict_calibrated(
+        &self,
+        x_fixed: &[Vec<f64>],
+        quality_codes: Option<&[usize]>,
+    ) -> Vec<CalibratedPrediction> {
+        predict_calibrated(&self.model, &self.calibration, x_fixed, quality_codes)
+    }
+}
+
+#[inline]
+fn sigmoid_stable(z: f64) -> f64 {
+    if z >= 0.0 {
+        1.0 / (1.0 + (-z).exp())
+    } else {
+        let e = z.exp();
+        e / (1.0 + e)
+    }
+}
+
+#[inline]
+fn softplus_stable(z: f64) -> f64 {
+    if z > 0.0 {
+        z + (-z).exp().ln_1p()
+    } else {
+        z.exp().ln_1p()
+    }
+}
+
+/// Finite-sample conformal quantile `ceil((n + 1) * level)` over non-negative
+/// interval-conformity scores, falling back to Gaussian z-quantiles when empty.
+fn conformal_quantile(scores: &[f64], level: f64) -> f64 {
+    let mut sorted: Vec<f64> = scores
+        .iter()
+        .copied()
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .collect();
+    if sorted.is_empty() {
+        return if level >= 0.85 {
+            1.644_853_626_951_472_2
+        } else {
+            1.281_551_565_544_600_4
+        };
+    }
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    let rank = (((n + 1) as f64) * level.clamp(0.0, 1.0)).ceil() as usize;
+    let idx = rank.saturating_sub(1).min(n - 1);
+    sorted[idx]
+}
+
+/// Fits damped censor-aware affine point recalibration `(a, b)` with
+/// `a in [slope_min, slope_max]` minimizing censored squared error on
+/// `(mu_oof, lo, hi)` plus `0.5 * ridge * ((a - 1)^2 + b^2)`.
+fn fit_damped_affine_censored(
+    mu_oof: &[f64],
+    lo: &[f64],
+    hi: &[f64],
+    slope_min: f64,
+    slope_max: f64,
+    ridge: f64,
+) -> (f64, f64) {
+    if mu_oof.is_empty() {
+        return (1.0_f64.clamp(slope_min, slope_max), 0.0);
+    }
+    let r = ridge.max(1e-6);
+    let eval = |a: f64, b: f64| -> (f64, f64, f64, f64, f64, f64) {
+        let mut loss = 0.5 * r * ((a - 1.0) * (a - 1.0) + b * b);
+        let mut g_a = r * (a - 1.0);
+        let mut g_b = r * b;
+        let mut h_aa = r;
+        let mut h_ab = 0.0;
+        let mut h_bb = r;
+        for ((&m, &l), &u) in mu_oof.iter().zip(lo).zip(hi) {
+            if !m.is_finite() {
+                continue;
+            }
+            let y = a * m + b;
+            let res_opt = match (l.is_finite(), u.is_finite()) {
+                (true, true) => Some(y - 0.5 * (l + u)),
+                (false, true) => (y > u).then_some(y - u),
+                (true, false) => (y < l).then_some(y - l),
+                (false, false) => None,
+            };
+            if let Some(res) = res_opt {
+                loss += 0.5 * res * res;
+                g_a += res * m;
+                g_b += res;
+                h_aa += m * m;
+                h_ab += m;
+                h_bb += 1.0;
+            }
+        }
+        (loss, g_a, g_b, h_aa, h_ab, h_bb)
+    };
+
+    let mut a = 1.0_f64.clamp(slope_min, slope_max);
+    let mut b = 0.0_f64;
+
+    for _ in 0..80 {
+        let (loss, g_a, g_b, h_aa, h_ab, h_bb) = eval(a, b);
+        let a_pinned =
+            (a <= slope_min + 1e-12 && g_a > 0.0) || (a >= slope_max - 1e-12 && g_a < 0.0);
+        let pg_norm = (if a_pinned { 0.0 } else { g_a.abs() }).max(g_b.abs());
+        if pg_norm <= 1e-10 {
+            break;
+        }
+
+        let (mut da, mut db) = if a_pinned {
+            (0.0, -g_b / h_bb)
+        } else {
+            let det = h_aa * h_bb - h_ab * h_ab;
+            if det > 1e-12 {
+                (
+                    (-h_bb * g_a + h_ab * g_b) / det,
+                    (h_ab * g_a - h_aa * g_b) / det,
+                )
+            } else {
+                (-g_a / h_aa, -g_b / h_bb)
+            }
+        };
+
+        let mut step = 1.0;
+        let mut accepted = false;
+        for _ in 0..30 {
+            let a_try = (a + step * da).clamp(slope_min, slope_max);
+            let b_try = b + step * db;
+            let g_dot = g_a * (a_try - a) + g_b * (b_try - b);
+            if g_dot < 0.0 {
+                let (loss_try, _, _, _, _, _) = eval(a_try, b_try);
+                if loss_try.is_finite() && loss_try <= loss + 1e-4 * g_dot {
+                    a = a_try;
+                    b = b_try;
+                    accepted = true;
+                    break;
+                }
+            }
+            step *= 0.5;
+        }
+        if !accepted {
+            da = if a_pinned { 0.0 } else { -g_a };
+            db = -g_b;
+            let mut sd_step = 1.0 / (h_aa.max(h_bb)).max(1.0);
+            for _ in 0..30 {
+                let a_try = (a + sd_step * da).clamp(slope_min, slope_max);
+                let b_try = b + sd_step * db;
+                let (loss_try, _, _, _, _, _) = eval(a_try, b_try);
+                if loss_try.is_finite() && loss_try < loss {
+                    a = a_try;
+                    b = b_try;
+                    accepted = true;
+                    break;
+                }
+                sd_step *= 0.5;
+            }
+            if !accepted {
+                break;
+            }
+        }
+    }
+
+    (a.clamp(slope_min, slope_max), b)
+}
+
+/// Fits shift-invariant monotone Platt logistic regression
+/// `p_R = sigmoid(w * y_cal + c)` subject to `w >= 0.0` via exact 2D damped
+/// Newton with boundary check at `w = 0.0`.
+fn fit_monotone_platt(
+    y_cal: &[f64],
+    truth: &[bool],
+    ridge: f64,
+    fallback_bp: f64,
+    fallback_sigma: f64,
+) -> (f64, f64) {
+    let n = y_cal.len();
+    if n == 0 {
+        let w = (1.0 / fallback_sigma.max(0.5)).clamp(0.25, 4.0);
+        return (w, -w * fallback_bp);
+    }
+    let n_pos = truth.iter().filter(|&&t| t).count();
+    let n_neg = n - n_pos;
+    if n_pos == 0 || n_neg == 0 {
+        let p0 = (n_pos as f64 + 0.5) / (n as f64 + 1.0);
+        return (0.0, (p0 / (1.0 - p0)).ln());
+    }
+
+    let y_mean = y_cal.iter().sum::<f64>() / n as f64;
+    let dy: Vec<f64> = y_cal.iter().map(|&y| y - y_mean).collect();
+    let rw = ridge.max(1e-4);
+    let rc = (ridge * 1e-2).clamp(1e-6, 1e-2);
+
+    let eval_2d = |w: f64, c0: f64| -> (f64, f64, f64, f64, f64, f64) {
+        let mut loss = 0.5 * rw * w * w + 0.5 * rc * c0 * c0;
+        let mut g_w = rw * w;
+        let mut g_c = rc * c0;
+        let mut h_ww = rw;
+        let mut h_wc = 0.0;
+        let mut h_cc = rc;
+        for (&d, &t) in dy.iter().zip(truth) {
+            let z = w * d + c0;
+            let p = sigmoid_stable(z);
+            let y = if t { 1.0 } else { 0.0 };
+            loss += softplus_stable(z) - y * z;
+            let err = p - y;
+            g_w += err * d;
+            g_c += err;
+            let v = (p * (1.0 - p)).max(1e-12);
+            h_ww += v * d * d;
+            h_wc += v * d;
+            h_cc += v;
+        }
+        (loss, g_w, g_c, h_ww, h_wc, h_cc)
+    };
+
+    let p_base = (n_pos as f64 / n as f64).clamp(1e-4, 1.0 - 1e-4);
+    let mut w = (1.0 / fallback_sigma.max(0.5)).clamp(0.1, 2.0);
+    let mut c0 = (p_base / (1.0 - p_base)).ln();
+
+    for _ in 0..80 {
+        let (loss, g_w, g_c, h_ww, h_wc, h_cc) = eval_2d(w, c0);
+        if g_w.abs().max(g_c.abs()) <= 1e-10 {
+            break;
+        }
+        let det = h_ww * h_cc - h_wc * h_wc;
+        let (dw, dc) = if det > 1e-12 {
+            (
+                (-h_cc * g_w + h_wc * g_c) / det,
+                (h_wc * g_w - h_ww * g_c) / det,
+            )
+        } else {
+            (-g_w / h_ww, -g_c / h_cc)
+        };
+        let mut step = 1.0;
+        let mut accepted = false;
+        for _ in 0..40 {
+            let w_try = w + step * dw;
+            let c_try = c0 + step * dc;
+            let g_dot = g_w * (w_try - w) + g_c * (c_try - c0);
+            if g_dot < 0.0 {
+                let (loss_try, _, _, _, _, _) = eval_2d(w_try, c_try);
+                if loss_try.is_finite() && loss_try <= loss + 1e-4 * g_dot {
+                    w = w_try;
+                    c0 = c_try;
+                    accepted = true;
+                    break;
+                }
+            }
+            step *= 0.5;
+        }
+        if !accepted {
+            break;
+        }
+    }
+
+    // Enforce monotonicity `w >= 0.0`; by convexity, if the unconstrained
+    // optimum sits at `w < 0.0`, the constrained global minimum is at `w = 0.0`.
+    if w < 0.0 {
+        w = 0.0;
+        c0 = (p_base / (1.0 - p_base)).ln();
+        for _ in 0..40 {
+            let (_, _, g_c, _, _, h_cc) = eval_2d(0.0, c0);
+            if g_c.abs() <= 1e-10 {
+                break;
+            }
+            c0 -= g_c / h_cc;
+        }
+    }
+
+    let c = c0 - w * y_mean;
+    (w.max(0.0), c)
+}
+
+/// Selects the probability cutoff `thr_p in (0, 1)` maximizing balanced
+/// accuracy `0.5 * (TPR + TNR)` strictly on training LOSO `(probs, truth)`.
+fn select_optimal_ba_threshold(probs: &[f64], truth: &[bool]) -> (f64, f64) {
+    let n = probs.len();
+    if n == 0 {
+        return (0.5, 0.5);
+    }
+    let n_pos = truth.iter().filter(|&&t| t).count();
+    let n_neg = n - n_pos;
+    if n_pos == 0 || n_neg == 0 {
+        return (0.5, 0.5);
+    }
+
+    let mut pairs: Vec<(f64, bool)> = probs
+        .iter()
+        .copied()
+        .zip(truth.iter().copied())
+        .map(|(p, t)| (p.clamp(0.0, 1.0), t))
+        .collect();
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let inv_pos = 1.0 / n_pos as f64;
+    let inv_neg = 1.0 / n_neg as f64;
+
+    // Evaluate default 0.5 cutoff first as the reference candidate.
+    let mut tp_05 = 0usize;
+    let mut tn_05 = 0usize;
+    for &(p, t) in &pairs {
+        if p >= 0.5 {
+            if t {
+                tp_05 += 1;
+            }
+        } else if !t {
+            tn_05 += 1;
+        }
+    }
+    let mut best_thr = 0.5_f64;
+    let mut best_ba = 0.5 * (tp_05 as f64 * inv_pos + tn_05 as f64 * inv_neg);
+
+    let mut tp = n_pos;
+    let mut tn = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let p_cur = pairs[i].0;
+        while i < n && (pairs[i].0 - p_cur).abs() <= 1e-15 {
+            if pairs[i].1 {
+                tp -= 1;
+            } else {
+                tn += 1;
+            }
+            i += 1;
+        }
+        if i < n {
+            let thr = (0.5 * (p_cur + pairs[i].0)).clamp(1e-6, 1.0 - 1e-6);
+            let ba = 0.5 * (tp as f64 * inv_pos + tn as f64 * inv_neg);
+            let better = ba > best_ba + 1e-12
+                || ((ba - best_ba).abs() <= 1e-12
+                    && ((thr - 0.5).abs() < (best_thr - 0.5).abs() - 1e-12
+                        || (((thr - 0.5).abs() - (best_thr - 0.5).abs()).abs() <= 1e-12
+                            && thr < best_thr)));
+            if better {
+                best_ba = ba;
+                best_thr = thr;
+            }
+        }
+    }
+
+    (best_thr.clamp(1e-6, 1.0 - 1e-6), best_ba)
+}
+
+/// Fits a [`TobitCalibration`] directly from training out-of-site predictions
+/// `(mu_oof, sigma_oof)` and training interval bounds `(lo, hi)`.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_calibration_from_oof(
+    mu_oof: &[f64],
+    sigma_oof: &[f64],
+    lo: &[f64],
+    hi: &[f64],
+    full_model_sigma: f64,
+    n_folds: usize,
+    cfg: &CalibrationConfig,
+) -> TobitCalibration {
+    assert_eq!(mu_oof.len(), sigma_oof.len());
+    assert_eq!(mu_oof.len(), lo.len());
+    assert_eq!(mu_oof.len(), hi.len());
+    assert!(
+        cfg.slope_min.is_finite()
+            && cfg.slope_max.is_finite()
+            && cfg.slope_min > 0.0
+            && cfg.slope_min <= cfg.slope_max,
+        "slope bounds must be finite, positive, and ordered"
+    );
+    assert!(
+        cfg.min_sigma_eff.is_finite() && cfg.min_sigma_eff > 0.0,
+        "min_sigma_eff must be finite and positive"
+    );
+    assert!(
+        cfg.affine_ridge.is_finite() && cfg.affine_ridge >= 0.0,
+        "affine_ridge must be finite and non-negative"
+    );
+    assert!(
+        cfg.plate_range_margin.is_finite() && cfg.plate_range_margin >= 0.0,
+        "plate_range_margin must be finite and non-negative"
+    );
+    assert!(
+        cfg.platt_ridge.is_finite() && cfg.platt_ridge >= 0.0,
+        "platt_ridge must be finite and non-negative"
+    );
+
+    let m = mu_oof.len();
+    let n_cens = lo
+        .iter()
+        .zip(hi)
+        .filter(|&(&l, &u)| !l.is_finite() || !u.is_finite())
+        .count();
+    let train_censoring_fraction = if m == 0 {
+        0.0
+    } else {
+        n_cens as f64 / m as f64
+    };
+
+    let mut obs_min = f64::INFINITY;
+    let mut obs_max = f64::NEG_INFINITY;
+    for (&l, &u) in lo.iter().zip(hi) {
+        if l.is_finite() {
+            obs_min = obs_min.min(l);
+            obs_max = obs_max.max(l);
+        }
+        if u.is_finite() {
+            obs_min = obs_min.min(u);
+            obs_max = obs_max.max(u);
+        }
+    }
+    let (plate_lo, plate_hi) = if obs_min.is_finite() && obs_max.is_finite() {
+        (
+            obs_min - cfg.plate_range_margin,
+            obs_max + cfg.plate_range_margin,
+        )
+    } else {
+        (-10.0, 10.0)
+    };
+
+    let (slope, intercept) = fit_damped_affine_censored(
+        mu_oof,
+        lo,
+        hi,
+        cfg.slope_min,
+        cfg.slope_max,
+        cfg.affine_ridge,
+    );
+
+    let y_lin_oof: Vec<f64> = mu_oof.iter().map(|&m_i| slope * m_i + intercept).collect();
+    let y_cal_oof: Vec<f64> = y_lin_oof
+        .iter()
+        .map(|&y| y.clamp(plate_lo, plate_hi))
+        .collect();
+
+    let scores: Vec<f64> = (0..m)
+        .map(|k| {
+            let s_eff = if sigma_oof[k].is_finite() && sigma_oof[k] > 0.0 {
+                sigma_oof[k].max(cfg.min_sigma_eff)
+            } else {
+                full_model_sigma.max(cfg.min_sigma_eff)
+            };
+            let viol_lo = if lo[k].is_finite() {
+                (lo[k] - y_cal_oof[k]).max(0.0)
+            } else {
+                0.0
+            };
+            let viol_hi = if hi[k].is_finite() {
+                (y_cal_oof[k] - hi[k]).max(0.0)
+            } else {
+                0.0
+            };
+            viol_lo.max(viol_hi) / s_eff
+        })
+        .collect();
+
+    let q80 = conformal_quantile(&scores, 0.80);
+    let q90 = conformal_quantile(&scores, 0.90).max(q80);
+    let sigma_eff = if full_model_sigma.is_finite() && full_model_sigma > 0.0 {
+        full_model_sigma.max(cfg.min_sigma_eff)
+    } else {
+        cfg.min_sigma_eff
+    };
+
+    let platt = cfg.breakpoint_log2.map(|bp| {
+        assert!(bp.is_finite(), "breakpoint_log2 must be finite");
+        let mut decided_y = Vec::new();
+        let mut decided_r = Vec::new();
+        for k in 0..m {
+            if lo[k] >= bp - 1e-12 {
+                decided_y.push(y_lin_oof[k]);
+                decided_r.push(true);
+            } else if hi[k] <= bp + 1e-12 {
+                decided_y.push(y_lin_oof[k]);
+                decided_r.push(false);
+            }
+        }
+        let (w, c) = fit_monotone_platt(&decided_y, &decided_r, cfg.platt_ridge, bp, sigma_eff);
+        let oof_probs: Vec<f64> = decided_y
+            .iter()
+            .map(|&y| sigmoid_stable(w * y + c))
+            .collect();
+        let (threshold_p, oof_ba) = select_optimal_ba_threshold(&oof_probs, &decided_r);
+        let oof_brier = brier_score(&decided_r, &oof_probs);
+        let oof_ece = expected_calibration_error(&decided_r, &oof_probs, 10);
+        PlattCalibration {
+            breakpoint_log2: bp,
+            slope: w,
+            intercept: c,
+            threshold_p,
+            n_decided: decided_r.len(),
+            oof_brier,
+            oof_ece,
+            oof_balanced_accuracy: oof_ba,
+        }
+    });
+
+    TobitCalibration {
+        slope,
+        intercept,
+        plate_lo,
+        plate_hi,
+        min_sigma_eff: cfg.min_sigma_eff,
+        sigma_eff,
+        q80,
+        q90,
+        n_oof: m,
+        n_folds,
+        train_censoring_fraction,
+        platt,
+    }
+}
+
+/// Fits a crossed random-effects Tobit model and its leave-one-site-out (LOSO)
+/// post-hoc calibration suite strictly on `fit_mask` (zero test-site leakage:
+/// samples outside `fit_mask` are never read).
+#[allow(clippy::too_many_arguments)]
+pub fn fit_loso_calibration(
+    x_fixed: &[Vec<f64>],
+    lo: &[f64],
+    hi: &[f64],
+    site_ids: &[usize],
+    lineage_ids: &[usize],
+    quality_codes: &[usize],
+    fit_mask: &Bits,
+    cfg: &CalibrationConfig,
+) -> CalibratedTobitModel {
+    let n = x_fixed.len();
+    assert_eq!(lo.len(), n, "lo length must match sample count");
+    assert_eq!(hi.len(), n, "hi length must match sample count");
+    assert_eq!(site_ids.len(), n, "site_ids length must match sample count");
+    assert_eq!(
+        lineage_ids.len(),
+        n,
+        "lineage_ids length must match sample count"
+    );
+    assert_eq!(
+        quality_codes.len(),
+        n,
+        "quality_codes length must match sample count"
+    );
+    assert_eq!(fit_mask.len(), n, "fit_mask length must match sample count");
+
+    let model = fit_tobit_re_crossed_with_config(
+        x_fixed,
+        lo,
+        hi,
+        site_ids,
+        lineage_ids,
+        quality_codes,
+        fit_mask,
+        &cfg.re_config,
+    );
+
+    let fit_indices: Vec<usize> = fit_mask.iter_ones().collect();
+    let m = fit_indices.len();
+    let fit_lo: Vec<f64> = fit_indices.iter().map(|&i| lo[i]).collect();
+    let fit_hi: Vec<f64> = fit_indices.iter().map(|&i| hi[i]).collect();
+
+    if m == 0 {
+        let calibration =
+            fit_calibration_from_oof(&[], &[], &[], &[], model.marginal_sigma(), 0, cfg);
+        return CalibratedTobitModel { model, calibration };
+    }
+
+    // Build site-disjoint folds strictly over active sites on `fit_mask`.
+    let mut active_sites: Vec<usize> = fit_indices.iter().map(|&i| site_ids[i]).collect();
+    active_sites.sort_unstable();
+    active_sites.dedup();
+
+    let (n_folds, fold_of_local): (usize, Vec<usize>) = if active_sites.len() >= 2 {
+        let k_folds = active_sites.len().min(cfg.max_loso_folds.max(2));
+        let assign: Vec<usize> = fit_indices
+            .iter()
+            .map(|&i| {
+                let s_rank = active_sites.binary_search(&site_ids[i]).unwrap();
+                s_rank % k_folds
+            })
+            .collect();
+        (k_folds, assign)
+    } else {
+        let k_folds = m.clamp(1, 5);
+        let assign: Vec<usize> = (0..m).map(|pos| pos % k_folds).collect();
+        (k_folds, assign)
+    };
+
+    let mut mu_oof = vec![0.0; m];
+    let mut sigma_oof = vec![model.marginal_sigma().max(cfg.min_sigma_eff); m];
+
+    if n_folds <= 1 {
+        for (local_k, &gi) in fit_indices.iter().enumerate() {
+            mu_oof[local_k] = dot(&x_fixed[gi], &model.beta);
+            sigma_oof[local_k] = model
+                .marginal_sigma_for_quality(quality_codes[gi])
+                .max(cfg.min_sigma_eff);
+        }
+    } else {
+        for fold in 0..n_folds {
+            let fold_train_indices: Vec<usize> = fit_indices
+                .iter()
+                .enumerate()
+                .filter_map(|(local_k, &gi)| (fold_of_local[local_k] != fold).then_some(gi))
+                .collect();
+            let fold_model = if fold_train_indices.is_empty() {
+                model.clone()
+            } else {
+                let fold_mask = Bits::from_indices(n, fold_train_indices);
+                fit_tobit_re_crossed_with_config(
+                    x_fixed,
+                    lo,
+                    hi,
+                    site_ids,
+                    lineage_ids,
+                    quality_codes,
+                    &fold_mask,
+                    &cfg.re_config,
+                )
+            };
+            for (local_k, &gi) in fit_indices.iter().enumerate() {
+                if fold_of_local[local_k] == fold {
+                    mu_oof[local_k] = dot(&x_fixed[gi], &fold_model.beta);
+                    sigma_oof[local_k] = fold_model
+                        .marginal_sigma_for_quality(quality_codes[gi])
+                        .max(cfg.min_sigma_eff);
+                }
+            }
+        }
+    }
+
+    let calibration = fit_calibration_from_oof(
+        &mu_oof,
+        &sigma_oof,
+        &fit_lo,
+        &fit_hi,
+        model.marginal_sigma(),
+        n_folds,
+        cfg,
+    );
+
+    CalibratedTobitModel { model, calibration }
+}
+
+/// Applies a fitted [`TobitCalibration`] to population predictions from
+/// `model` on `x_fixed`, returning calibrated point predictions, 80%/90%
+/// conformal intervals, and optional monotone Platt S/R probabilities & calls.
+pub fn predict_calibrated(
+    model: &CrossedReTobitModel,
+    calibration: &TobitCalibration,
+    x_fixed: &[Vec<f64>],
+    quality_codes: Option<&[usize]>,
+) -> Vec<CalibratedPrediction> {
+    if let Some(qs) = quality_codes {
+        assert_eq!(
+            x_fixed.len(),
+            qs.len(),
+            "quality_codes length must match x_fixed row count"
+        );
+    }
+    let mu_pop = model.predict_population_mu(x_fixed);
+    mu_pop
+        .into_iter()
+        .enumerate()
+        .map(|(i, mu_raw)| {
+            let sigma_raw = match quality_codes {
+                Some(qs) => model.marginal_sigma_for_quality(qs[i]),
+                None => model.marginal_sigma(),
+            };
+            calibration.apply(mu_raw, sigma_raw)
+        })
+        .collect()
 }
 
 // ============================================================================
@@ -3648,6 +5068,15 @@ pub struct TobitCliSpec {
     /// Optional feature names (length `p`) echoed in the output report.
     #[serde(default)]
     pub feature_names: Option<Vec<String>>,
+    /// Enable training-only LOSO post-hoc calibration (censoring-adaptive RE,
+    /// damped affine recalibration + plate clamp, conformal 80%/90% intervals,
+    /// and optional monotone Platt S/R scaling) in `tobit-re` / `both` modes.
+    #[serde(default)]
+    pub calibrated: bool,
+    /// Optional continuous log2 clinical breakpoint for monotone Platt S/R
+    /// calibration when `calibrated` is `true`.
+    #[serde(default)]
+    pub calibration_breakpoint_log2: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3677,6 +5106,8 @@ pub struct TobitCliL2Report {
     pub prob_ge_by_breakpoint: BTreeMap<String, Vec<f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub breakpoint_portability: Vec<BreakpointShiftMetrics>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isolate_breakdowns: Vec<IsolateTobitBreakdown>,
 }
 
 impl TobitCliL2Report {
@@ -3746,6 +5177,18 @@ pub struct TobitCliReReport {
     pub prob_ge_by_breakpoint: BTreeMap<String, Vec<f64>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub breakpoint_portability: Vec<BreakpointShiftMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<TobitCalibration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrated_predictions: Option<Vec<CalibratedPrediction>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_interval_mae: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_cov80: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_cov90: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub isolate_breakdowns: Vec<IsolateTobitBreakdown>,
 }
 
 impl TobitCliReReport {
@@ -3847,6 +5290,12 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
         ensure!(
             bp.is_finite(),
             "breakpoints_log2[{i}] ({bp}) must be finite"
+        );
+    }
+    if let Some(bp) = spec.calibration_breakpoint_log2 {
+        ensure!(
+            bp.is_finite(),
+            "calibration_breakpoint_log2 ({bp}) must be finite"
         );
     }
 
@@ -4035,6 +5484,18 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
             _ => Vec::new(),
         };
 
+        let isolate_breakdowns = explain_l2_predictions(
+            &model,
+            &spec.x,
+            &mu,
+            &lo,
+            &hi,
+            spec.feature_names.as_deref(),
+            spec.quality_codes.as_deref(),
+            quality_codes_out.as_deref(),
+            quality_sigmas.as_deref(),
+        );
+
         Some(TobitCliL2Report {
             lambda: model.lambda,
             intercept: model.raw_intercept(),
@@ -4053,6 +5514,7 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
             mu_pred: mu,
             prob_ge_by_breakpoint,
             breakpoint_portability,
+            isolate_breakdowns,
         })
     } else {
         None
@@ -4092,12 +5554,19 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
             vec![r]
         } else if val_mask.as_ref().is_some_and(|v| v.count() > 0) {
             lambdas.iter().map(|&l| l * m_fit).collect()
+        } else if spec.calibrated {
+            vec![CrossedReConfig::calibrated().fixed_ridge]
         } else {
             vec![0.0]
         };
 
         let max_iters = spec.max_iters.unwrap_or(200);
         let tol = spec.tol.unwrap_or(1e-5);
+        let base_re_cfg = if spec.calibrated {
+            CrossedReConfig::calibrated()
+        } else {
+            CrossedReConfig::default()
+        };
 
         let mut best: Option<(CrossedReTobitModel, f64, Vec<f64>, Option<f64>)> = None;
         for &ridge in &ridges {
@@ -4106,7 +5575,7 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
                 unpenalized_intercept: true,
                 max_iters,
                 tol,
-                ..CrossedReConfig::default()
+                ..base_re_cfg
             };
             let model = fit_tobit_re_crossed_with_config(
                 &x_fixed,
@@ -4143,6 +5612,57 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
             }
         }
         let (model, fixed_ridge, mu_pop, val_nll) = best.unwrap();
+        let (calibration, calibrated_predictions, test_interval_mae, test_cov80, test_cov90) =
+            if spec.calibrated {
+                let cal_cfg = CalibrationConfig {
+                    re_config: CrossedReConfig {
+                        fixed_ridge,
+                        unpenalized_intercept: true,
+                        max_iters,
+                        tol,
+                        ..base_re_cfg
+                    },
+                    breakpoint_log2: spec.calibration_breakpoint_log2,
+                    ..CalibrationConfig::default()
+                };
+                let cal_model = fit_loso_calibration(
+                    &x_fixed,
+                    &lo,
+                    &hi,
+                    &site_ids,
+                    &lineage_ids,
+                    &quality_codes,
+                    &fit_mask,
+                    &cal_cfg,
+                );
+                let preds = cal_model.predict_calibrated(&x_fixed, Some(&quality_codes));
+                let y_cal: Vec<f64> = preds.iter().map(|p| p.y_cal).collect();
+                let lo80: Vec<f64> = preds.iter().map(|p| p.lo80).collect();
+                let hi80: Vec<f64> = preds.iter().map(|p| p.hi80).collect();
+                let lo90: Vec<f64> = preds.iter().map(|p| p.lo90).collect();
+                let hi90: Vec<f64> = preds.iter().map(|p| p.hi90).collect();
+                let t_mae = test_mask
+                    .as_ref()
+                    .filter(|t| t.count() > 0)
+                    .map(|t| interval_mae_bounds(&y_cal, &lo, &hi, t));
+                let t_c80 = test_mask
+                    .as_ref()
+                    .filter(|t| t.count() > 0)
+                    .map(|t| interval_coverage_bounds(&lo80, &hi80, &lo, &hi, t));
+                let t_c90 = test_mask
+                    .as_ref()
+                    .filter(|t| t.count() > 0)
+                    .map(|t| interval_coverage_bounds(&lo90, &hi90, &lo, &hi, t));
+                (
+                    Some(cal_model.calibration),
+                    Some(preds),
+                    t_mae,
+                    t_c80,
+                    t_c90,
+                )
+            } else {
+                (None, None, None, None, None)
+            };
         let sigma_marg = model.marginal_sigma();
         let fit_nll = mean_censored_nll(&lo, &hi, &mu_pop, sigma_marg, &fit_mask);
         let test_nll = test_mask
@@ -4187,6 +5707,20 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
             _ => Vec::new(),
         };
 
+        let isolate_breakdowns = explain_re_predictions(
+            &model,
+            &x_fixed,
+            spec.has_intercept,
+            &mu_pop,
+            &site_ids,
+            &lineage_ids,
+            &quality_codes,
+            &lo,
+            &hi,
+            spec.feature_names.as_deref(),
+            calibrated_predictions.as_deref(),
+        );
+
         Some(TobitCliReReport {
             fixed_ridge,
             beta: model.beta,
@@ -4218,6 +5752,12 @@ pub fn run_cli_spec(spec: &TobitCliSpec) -> Result<TobitCliReport> {
             mu_population: mu_pop,
             prob_ge_by_breakpoint,
             breakpoint_portability,
+            calibration,
+            calibrated_predictions,
+            test_interval_mae,
+            test_cov80,
+            test_cov90,
+            isolate_breakdowns,
         })
     } else {
         None
@@ -4935,6 +6475,8 @@ mod tests {
             breakpoints_log2: vec![-0.5, 0.5, 1.5],
             fold_breakpoint_r_above: Some(1),
             feature_names: Some(vec!["gene_a".to_string(), "gene_b".to_string()]),
+            calibrated: false,
+            calibration_breakpoint_log2: None,
         };
         let rep = run_cli_spec(&spec).unwrap();
         assert_eq!(rep.format, TOBIT_REPORT_FORMAT);
@@ -5502,6 +7044,8 @@ mod tests {
                 breakpoints_log2: Vec::new(),
                 fold_breakpoint_r_above: None,
                 feature_names: None,
+                calibrated: false,
+                calibration_breakpoint_log2: None,
             };
             assert!(
                 run_cli_spec(&spec).is_err(),
@@ -5679,6 +7223,8 @@ mod tests {
             breakpoints_log2: Vec::new(),
             fold_breakpoint_r_above: None,
             feature_names: None,
+            calibrated: false,
+            calibration_breakpoint_log2: None,
         };
         assert!(run_cli_spec(&base_spec).is_ok());
 
@@ -6017,6 +7563,8 @@ mod tests {
             breakpoints_log2: Vec::new(),
             fold_breakpoint_r_above: None,
             feature_names: None,
+            calibrated: false,
+            calibration_breakpoint_log2: None,
         };
         let rep = run_cli_spec(&spec).unwrap();
         let re = rep.tobit_re.unwrap();
@@ -6113,6 +7661,8 @@ mod tests {
             breakpoints_log2: Vec::new(),
             fold_breakpoint_r_above: None,
             feature_names: None,
+            calibrated: false,
+            calibration_breakpoint_log2: None,
         };
         let rep = run_cli_spec(&spec).unwrap();
         let l2 = rep.tobit.as_ref().unwrap();
@@ -6160,6 +7710,8 @@ mod tests {
             breakpoints_log2: Vec::new(),
             fold_breakpoint_r_above: None,
             feature_names: None,
+            calibrated: false,
+            calibration_breakpoint_log2: None,
         };
         assert!(run_cli_spec(&over_spec).is_err());
         let mut over_re = over_spec.clone();
@@ -6270,8 +7822,134 @@ mod tests {
             breakpoints_log2: Vec::new(),
             fold_breakpoint_r_above: None,
             feature_names: None,
+            calibrated: false,
+            calibration_breakpoint_log2: None,
         };
         let cli_rep = run_cli_spec(&cli_spec).unwrap();
         assert!(!cli_rep.tobit_re.unwrap().converged);
+    }
+
+    #[test]
+    fn censoring_adaptive_reg_and_sigma_floor_prevent_open_tail_drift() {
+        let mut rng = ChaCha8Rng::seed_from_u64(2101);
+        let n_sites = 10usize;
+        let per_site = 50usize;
+        let n = n_sites * per_site;
+        let u_site = [
+            -0.45, -0.35, -0.25, -0.15, -0.05, 0.05, 0.15, 0.25, 0.35, 0.45,
+        ];
+        let v_lin = [-0.25, -0.15, -0.05, 0.05, 0.15, 0.25];
+
+        let mut x_fixed = Vec::with_capacity(n);
+        let mut lo = Vec::with_capacity(n);
+        let mut hi = Vec::with_capacity(n);
+        let mut site_ids = Vec::with_capacity(n);
+        let mut lineage_ids = Vec::with_capacity(n);
+
+        for i in 0..n {
+            let site = i / per_site;
+            let lin = i % v_lin.len();
+            let gene_r = if rng.random_bool(0.14) { 1.0 } else { 0.0 };
+            let y_star =
+                -2.0 + 3.8 * gene_r + u_site[site] + v_lin[lin] + 0.55 * rand_normal(&mut rng);
+            // Training sites (0..6): high plate floor at -0.5 -> ~85% left-censored.
+            // Unseen test sites (6..10): deeper reference plate floor at -4.5.
+            if site < 6 {
+                if y_star <= -0.5 {
+                    lo.push(f64::NEG_INFINITY);
+                    hi.push(-0.5);
+                } else if y_star > 4.5 {
+                    lo.push(4.5);
+                    hi.push(f64::INFINITY);
+                } else {
+                    let b = y_star.round();
+                    lo.push(b - 0.5);
+                    hi.push(b + 0.5);
+                }
+            } else if y_star <= -4.5 {
+                lo.push(f64::NEG_INFINITY);
+                hi.push(-4.5);
+            } else if y_star > 4.5 {
+                lo.push(4.5);
+                hi.push(f64::INFINITY);
+            } else {
+                let b = y_star.round();
+                lo.push(b - 0.5);
+                hi.push(b + 0.5);
+            }
+            x_fixed.push(vec![1.0, gene_r]);
+            site_ids.push(site);
+            lineage_ids.push(lin);
+        }
+
+        let quality_codes = vec![0usize; n];
+        let train_mask = Bits::from_indices(n, 0..(6 * per_site));
+        let test_mask = Bits::from_indices(n, (6 * per_site)..n);
+
+        let raw_model = fit_tobit_re_crossed(
+            &x_fixed,
+            &lo,
+            &hi,
+            &site_ids,
+            &lineage_ids,
+            &quality_codes,
+            &train_mask,
+        );
+        let cal_cfg = CalibrationConfig::default();
+        let cal_model = fit_loso_calibration(
+            &x_fixed,
+            &lo,
+            &hi,
+            &site_ids,
+            &lineage_ids,
+            &quality_codes,
+            &train_mask,
+            &cal_cfg,
+        );
+
+        assert!(cal_model.calibration.train_censoring_fraction >= 0.75);
+        assert!(
+            cal_model.model.sigma_resid_pooled >= CALIBRATED_MIN_SIGMA_RESID - 1e-12,
+            "calibrated sigma floor violated: {}",
+            cal_model.model.sigma_resid_pooled
+        );
+        assert!(
+            (cal_cfg.slope_min..=cal_cfg.slope_max).contains(&cal_model.calibration.slope),
+            "affine slope out of bounds: {}",
+            cal_model.calibration.slope
+        );
+
+        let raw_pred = raw_model.predict_population_mu(&x_fixed);
+        let cal_preds = cal_model.predict_calibrated(&x_fixed, None);
+        let cal_y: Vec<f64> = cal_preds.iter().map(|p| p.y_cal).collect();
+
+        let raw_mae = interval_mae_bounds(&raw_pred, &lo, &hi, &test_mask);
+        let cal_mae = interval_mae_bounds(&cal_y, &lo, &hi, &test_mask);
+        assert!(
+            cal_mae < raw_mae,
+            "calibrated Tobit should lower unseen-site interval MAE under heavy left censoring: raw={raw_mae:.4} cal={cal_mae:.4}, raw_beta={:?}, cal_beta={:?}",
+            raw_model.beta,
+            cal_model.model.beta
+        );
+    }
+
+    #[test]
+    fn platt_calibration_brier_and_ece_helpers_are_monotone_and_accurate() {
+        // Exact ECE/Brier sanity checks.
+        let truth = vec![false, false, true, true];
+        let perfect = vec![0.0, 0.0, 1.0, 1.0];
+        assert!(brier_score(&truth, &perfect).abs() < 1e-12);
+        assert!(expected_calibration_error(&truth, &perfect, 10).abs() < 1e-12);
+
+        let inverted = vec![0.9, 0.9, 0.1, 0.1];
+        assert!((brier_score(&truth, &inverted) - 0.81).abs() < 1e-12);
+        assert!((expected_calibration_error(&truth, &inverted, 10) - 0.9).abs() < 1e-12);
+
+        // Monotonicity guard: even when y_cal is negatively correlated with truth,
+        // `fit_monotone_platt` enforces `slope >= 0.0`.
+        let neg_y = vec![3.0, 2.5, 2.0, -2.0, -2.5, -3.0];
+        let neg_t = vec![false, false, false, true, true, true];
+        let (w_neg, _) = fit_monotone_platt(&neg_y, &neg_t, 1e-2, 0.0, 1.0);
+        assert!(w_neg >= 0.0, "monotone Platt violated w >= 0: {w_neg}");
     }
 }
