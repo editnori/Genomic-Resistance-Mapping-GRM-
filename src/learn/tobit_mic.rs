@@ -9608,20 +9608,18 @@ mod tests {
 
     #[test]
     fn v17_2_prob_gated_calibration_preserves_default_and_matches_endpoints() {
-        let cal = LosoCalibration {
+        let cal = TobitCalibration {
             slope: 1.0,
             intercept: 0.0,
-            sigma_eff: 1.4,
-            min_sigma_eff: 0.5,
-            q80: 1.28,
-            q90: 1.645,
             plate_lo: -2.0,
             plate_hi: 3.0,
+            min_sigma_eff: 0.5,
+            sigma_eff: 1.4,
+            q80: 1.28,
+            q90: 1.645,
             n_oof: 100,
-            oof_mae_raw: 0.6,
-            oof_mae_cal: 0.5,
-            oof_cov80: 0.8,
-            oof_cov90: 0.9,
+            n_folds: 5,
+            train_censoring_fraction: 0.4,
             platt: None,
         };
         for &mu in &[-4.0, -2.0, -0.5, 0.5, 2.5, 5.0] {
