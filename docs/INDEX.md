@@ -104,6 +104,7 @@ Every document under `docs/`, grouped by purpose. For the headline Revision 14 n
 | [rule-words.md](rule-words.md) | Plain-language wording rules for Set Covering Machine rules on the site. |
 | [synthetic-assurance.md](synthetic-assurance.md) | Extended synthetic fold-mask and k-mer assurance suites. |
 | [assurance-open-proofs.md](assurance-open-proofs.md) | Open equivalence targets in the Bend2 fold-mask proofs. |
+| [agent-laws.md](agent-laws.md) | Standing engineering governance laws, CI anti-misalignment checks, typed task contracts, and the Rust, Kani, and Lean formal-assurance law map. |
 | [givens-export.md](givens-export.md) | Export contract for `reference/givens-export/grm.json`. |
 | [givens-terms.md](givens-terms.md) | Generated readable summary of GRM's Givens definitions, assumptions, and counts. |
 
