@@ -23,7 +23,8 @@ _FORBIDDEN_ID_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "bvbrc_genome_id",
         re.compile(
-            r"(?<![A-Za-z0-9])(?<!\d\.)(?:\d{3,7}\.\d{3,6}|\d{5,7}\.\d{1,6})(?![A-Za-z0-9]|\.\d)"
+            r"(?<![A-Za-z0-9])(?<!\d\.)(?<!GC[AF]_)(?:\d{3,7}\.\d{3,6}|\d{5,7}\.\d{1,6})(?![A-Za-z0-9]|\.\d)",
+            re.IGNORECASE,
         ),
     ),
 )
@@ -33,10 +34,11 @@ _FORBIDDEN_ID_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 # multi-ID lists) or identifier field names.
 _PORTAL_ID_CORE = r"(?<![A-Za-z0-9])(?<!\d\.)(?<!GC[AF]_)\d{3,7}\.\d{1,6}(?![A-Za-z0-9]|\.\d)"
 _MD_WRAP = r"['\"`*_~]*"
-_OPEN_WRAP = r"['\"`*_~\(\[]*"
-_CLOSE_WRAP = r"['\"`*_~\)\]]*"
+_OPEN_WRAP = r"[ \t'\"`*_~\(\[\{<]*"
+_CLOSE_WRAP = r"[ \t'\"`*_~\)\]\}>]*"
+_LINE_BULLET = r"(?:\r?\n[ \t]*(?:[-*+][ \t]+)?)?"
 _CONTEXTUAL_PORTAL_LABEL = (
-    r"\b(?:"
+    r"(?<![A-Za-z0-9])(?:"
     r"portal(?:[\s_-]+genomes?)?(?:[\s_-]*ids?)?|"
     r"genomes?(?:[\s_-]*ids?)?|"
     r"bv[\s_-]*brc(?:[\s_-]*(?:genomes?[\s_-]*)?ids?)?|"
@@ -46,7 +48,7 @@ _CONTEXTUAL_PORTAL_LABEL = (
     r"strains?(?:[\s_-]*ids?)?|"
     r"accessions?"
     r")"
-    rf"{_MD_WRAP}\s*(?:[:=#|]\s*{_MD_WRAP}\s*{_OPEN_WRAP}|\s+{_OPEN_WRAP})"
+    rf"{_MD_WRAP}[ \t]*(?:[:=#|]{_OPEN_WRAP}{_LINE_BULLET}{_OPEN_WRAP}|[ \t]+{_OPEN_WRAP})"
 )
 _CONTEXTUAL_LIST_ITEM = (
     r"(?:"
@@ -57,13 +59,21 @@ _CONTEXTUAL_LIST_ITEM = (
     + _PORTAL_ID_CORE
     + r")"
 )
-_PORTAL_LIST_SEP = rf"{_CLOSE_WRAP}\s*(?:[,;/]|\band\b)\s*{_OPEN_WRAP}"
+_PORTAL_LIST_SEP = (
+    rf"{_CLOSE_WRAP}"
+    rf"(?:"
+    rf"[,;/](?:[ \t]*(?:(?:and|or)\b|&))?(?:\r?\n[ \t]*(?:[-*+][ \t]+)?)?"
+    rf"|(?:\b(?:and|or)\b|&)"
+    rf"|\r?\n[ \t]*[-*+][ \t]+"
+    rf")"
+    rf"{_OPEN_WRAP}"
+)
 _CONTEXTUAL_PORTAL_LIST_RE = re.compile(
     rf"(?P<prefix>{_CONTEXTUAL_PORTAL_LABEL})"
     rf"(?P<ids>{_CONTEXTUAL_LIST_ITEM}(?:{_PORTAL_LIST_SEP}{_CONTEXTUAL_LIST_ITEM})*)",
     re.IGNORECASE,
 )
-_STRICT_PORTAL_FIELD_ID_RE = re.compile(_PORTAL_ID_CORE)
+_STRICT_PORTAL_FIELD_ID_RE = re.compile(_PORTAL_ID_CORE, re.IGNORECASE)
 _ID_SUFFIX_ATTACHED_RE = re.compile(r"(?<=[A-Za-z0-9])ID(s?)(?=$|[^A-Za-z0-9])")
 _ID_SUFFIX_SEPARATE_RE = re.compile(r"(?<![A-Za-z0-9])ID(s?)(?=$|[^A-Za-z0-9])")
 _CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")

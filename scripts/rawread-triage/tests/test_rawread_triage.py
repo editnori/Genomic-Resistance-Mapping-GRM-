@@ -600,6 +600,64 @@ class TestZeroIdExportSanitization(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(cli_main(["sanitize", "--input", str(out_norm), "--strict"]), 0, msg=fname)
 
+    def test_underscore_markdown_spaced_brackets_oxford_comma_and_lowercase_assembly(self) -> None:
+        id1 = "562" + ".11"
+        id2 = "1280" + ".4"
+        id3 = "990001" + ".11"
+        id4 = "562" + ".12"
+        low_asm = "gca_" + "123456.1"
+        cases = [
+            ("italic_u.md", f"_Genome ID:_ `{id1}`\n", "_Genome ID:_ `[REDACTED_ID]`\n"),
+            ("bold_u.md", f"__Genome IDs:__ `{id1}`, `{id2}`\n", "__Genome IDs:__ `[REDACTED_ID]`, `[REDACTED_ID]`\n"),
+            ("spaced_sq.txt", f"Genome IDs: [ {id1}, {id2} ]\n", "Genome IDs: [ [REDACTED_ID], [REDACTED_ID] ]\n"),
+            ("spaced_paren.txt", f"Genome ID: ( {id1} )\n", "Genome ID: ( [REDACTED_ID] )\n"),
+            (
+                "oxford_plain.txt",
+                f"Genome IDs: {id3}, {id1}, and {id2}\n",
+                "Genome IDs: [REDACTED_ID], [REDACTED_ID], and [REDACTED_ID]\n",
+            ),
+            (
+                "oxford_bt.md",
+                f"Genome IDs: `{id1}`, `{id2}`, and `{id4}`\n",
+                "Genome IDs: `[REDACTED_ID]`, `[REDACTED_ID]`, and `[REDACTED_ID]`\n",
+            ),
+            (
+                "lower_asm.txt",
+                f"Genome IDs: {low_asm}, {id1}\n",
+                "Genome IDs: [REDACTED_ID], [REDACTED_ID]\n",
+            ),
+            (
+                "bullet_list.md",
+                f"Genome IDs:\n- `{id1}`\n- `{id2}`\n",
+                "Genome IDs:\n- `[REDACTED_ID]`\n- `[REDACTED_ID]`\n",
+            ),
+            (
+                "multiline_array.txt",
+                f"Genome IDs: [\n  {id1},\n  {id2}\n]\n",
+                "Genome IDs: [\n  [REDACTED_ID],\n  [REDACTED_ID]\n]\n",
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            for fname, body, expected in cases:
+                p = tmp / fname
+                p.write_text(body, encoding="utf-8")
+                err = io.StringIO()
+                out_strict = tmp / f"strict_{fname}"
+                with contextlib.redirect_stderr(err):
+                    rc_s = cli_main(["sanitize", "--input", str(p), "--out", str(out_strict), "--strict"])
+                self.assertEqual(rc_s, 2, msg=fname)
+                self.assertFalse(out_strict.exists(), msg=fname)
+                for tok in (id1, id2, id3, id4, low_asm):
+                    self.assertNotIn(tok, err.getvalue(), msg=fname)
+
+                out_norm = tmp / f"norm_{fname}"
+                self.assertEqual(cli_main(["sanitize", "--input", str(p), "--out", str(out_norm)]), 0, msg=fname)
+                cleaned = out_norm.read_text(encoding="utf-8")
+                self.assertEqual(cleaned, expected, msg=fname)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli_main(["sanitize", "--input", str(out_norm), "--strict"]), 0, msg=fname)
+
     def test_cli_sanitize_top_level_escaped_json_string_and_duplicate_keys(self) -> None:
         secret_bs = "SAMN" + "77776666"
         top_level_escaped = '"\\u0053AMN77776666"'
