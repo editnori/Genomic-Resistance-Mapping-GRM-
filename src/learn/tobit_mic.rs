@@ -866,6 +866,352 @@ pub fn truncated_normal_median(lo: f64, hi: f64, mu: f64, sigma: f64) -> f64 {
     (mu + sigma * z_med).clamp(lo, hi)
 }
 
+/// Default 21-point descending probability threshold grid (`1.00` down to `0.00`
+/// in steps of `0.05`) used by [`fit_tobit_prob_gate_default`].
+pub const DEFAULT_TOBIT_GATE_TAU_GRID: [f64; 21] = [
+    1.00, 0.95, 0.90, 0.85, 0.80, 0.75, 0.70, 0.65, 0.60, 0.55, 0.50, 0.45, 0.40, 0.35, 0.30, 0.25,
+    0.20, 0.15, 0.10, 0.05, 0.00,
+];
+
+/// Default minimum all-row censored-hinge MAE improvement (in log2 dilutions)
+/// required before [`fit_tobit_prob_gate_default`] activates a threshold
+/// `tau < 1.0` instead of keeping conservative `hard_plate_clamp` (`tau = 1.0`).
+pub const DEFAULT_TOBIT_GATE_MIN_IMPROVEMENT: f64 = 1e-4;
+
+/// Probability `P(lo < Y* < hi | Y* ~ N(mu, sigma^2))` that a latent MIC falls
+/// strictly inside measurable plate bounds `(lo, hi)`.
+///
+/// Uses complementary-tail reflection in both tails to prevent catastrophic
+/// `1.0 - 1.0` cancellation when `a, b > 0`. Returns `0.0` when `lo >= hi`
+/// (including degenerate intervals), handles infinite one-sided or two-sided
+/// bounds cleanly, and returns `NaN` if any input is `NaN`.
+#[inline]
+pub fn tobit_exact_interval_prob(lo: f64, hi: f64, mu: f64, sigma: f64) -> f64 {
+    if lo.is_nan() || hi.is_nan() || mu.is_nan() || sigma.is_nan() {
+        return f64::NAN;
+    }
+    if lo >= hi {
+        return 0.0;
+    }
+    if !mu.is_finite() || !sigma.is_finite() || sigma <= 0.0 {
+        return if mu > lo && mu < hi { 1.0 } else { 0.0 };
+    }
+    let lo_inf = lo.is_infinite() && lo.is_sign_negative();
+    let hi_inf = hi.is_infinite() && hi.is_sign_positive();
+    if lo_inf && hi_inf {
+        return 1.0;
+    }
+    if lo_inf {
+        return norm_cdf((hi - mu) / sigma).clamp(0.0, 1.0);
+    }
+    if hi_inf {
+        return norm_cdf((mu - lo) / sigma).clamp(0.0, 1.0);
+    }
+    let a = (lo - mu) / sigma;
+    let b = (hi - mu) / sigma;
+    let p = if a >= 0.0 {
+        // Both endpoints in the right tail: Phi(-a) - Phi(-b) avoids 1 - 1 cancellation.
+        norm_cdf(-a) - norm_cdf(-b)
+    } else if b <= 0.0 {
+        // Both endpoints in the left tail.
+        norm_cdf(b) - norm_cdf(a)
+    } else {
+        // Straddling zero (`a < 0 < b`): 1 - Phi(a) - Phi(-b).
+        1.0 - norm_cdf(a) - norm_cdf(-b)
+    };
+    p.clamp(0.0, 1.0)
+}
+
+/// Censored-hinge L1 absolute error (in log2 dilutions) of point prediction
+/// `pred` against an observed censoring interval `[obs_lo, obs_hi]`:
+/// - Exact (`obs_lo == obs_hi`, finite): `|pred - obs_lo|`
+/// - Interval (`obs_lo < obs_hi`, both finite): `0.0` inside `[obs_lo, obs_hi]`,
+///   else distance to nearest endpoint
+/// - Left-censored (`obs_lo = -inf`, `obs_hi` finite): `max(0.0, pred - obs_hi)`
+/// - Right-censored (`obs_lo` finite, `obs_hi = +inf`): `max(0.0, obs_lo - pred)`
+/// - Unconstrained (`obs_lo = -inf`, `obs_hi = +inf`): `0.0`
+#[inline]
+pub fn censored_hinge_l1_error(pred: f64, obs_lo: f64, obs_hi: f64) -> f64 {
+    if pred.is_nan() || obs_lo.is_nan() || obs_hi.is_nan() {
+        return f64::NAN;
+    }
+    let (lo, hi) = if obs_lo <= obs_hi {
+        (obs_lo, obs_hi)
+    } else {
+        (obs_hi, obs_lo)
+    };
+    let lower_pen = if lo.is_finite() {
+        (lo - pred).max(0.0)
+    } else {
+        0.0
+    };
+    let upper_pen = if hi.is_finite() {
+        (pred - hi).max(0.0)
+    } else {
+        0.0
+    };
+    lower_pen.max(upper_pen)
+}
+
+/// Structured output of [`tobit_prob_gated_point_prediction`], an opt-in
+/// leakage-free two-stage point predictor that routes isolates predicted to
+/// fall inside the measurable plate (`p_exact >= tau`) to
+/// [`truncated_normal_median`] and routes likely-censored isolates to
+/// `hard_plate_clamp`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TobitGateDecision {
+    /// Final gated point prediction in log2 dilutions.
+    pub y_pred: f64,
+    /// Latent Tobit probability `P(lo < Y* < hi | mu, sigma)`.
+    pub p_exact: f64,
+    /// Whether this isolate was routed to [`truncated_normal_median`] (`true`)
+    /// or kept at `hard_plate_clamp` (`false`).
+    pub used_truncated_median: bool,
+    /// Hard-clamped point prediction `mu.clamp(lo, hi)`.
+    pub y_hard_clamp: f64,
+    /// Interior conditional median `truncated_normal_median(lo, hi, mu, sigma)`.
+    pub y_truncated_median: f64,
+    /// Gate threshold `tau` applied (`>= 1.0` disables gating completely).
+    pub tau: f64,
+}
+
+/// Opt-in two-stage Tobit probability-gated point predictor (`v17.2`).
+///
+/// Computes `p_exact = P(lo < Y* < hi | mu, sigma)` strictly from the latent
+/// Tobit distribution (zero extra classifier and zero test-outcome leakage):
+/// - When `tau >= 1.0`: always returns `hard_plate_clamp` (`used_truncated_median = false`),
+///   guaranteeing exact fallback parity with default Revision 14 clamping.
+/// - When `tau <= 0.0`: always returns [`truncated_normal_median`] (`used_truncated_median = true`).
+/// - Otherwise: returns [`truncated_normal_median`] iff `p_exact >= tau`, else
+///   `hard_plate_clamp`.
+#[inline]
+pub fn tobit_prob_gated_point_prediction(
+    lo: f64,
+    hi: f64,
+    mu: f64,
+    sigma: f64,
+    tau: f64,
+) -> TobitGateDecision {
+    assert!(tau.is_finite(), "tau must be finite");
+    let (p_lo, p_hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+    let y_hard_clamp = if mu.is_nan() || p_lo.is_nan() || p_hi.is_nan() {
+        f64::NAN
+    } else {
+        mu.clamp(p_lo, p_hi)
+    };
+    let y_truncated_median = truncated_normal_median(p_lo, p_hi, mu, sigma);
+    let p_exact = tobit_exact_interval_prob(p_lo, p_hi, mu, sigma);
+    let used_truncated_median = if tau >= 1.0 {
+        false
+    } else if tau <= 0.0 {
+        true
+    } else {
+        p_exact.is_finite() && p_exact >= tau
+    };
+    let y_pred = if used_truncated_median {
+        y_truncated_median
+    } else {
+        y_hard_clamp
+    };
+    TobitGateDecision {
+        y_pred,
+        p_exact,
+        used_truncated_median,
+        y_hard_clamp,
+        y_truncated_median,
+        tau,
+    }
+}
+
+/// Fitted opt-in Tobit exact-probability gate threshold selected strictly on
+/// inner out-of-fold (OOF) training predictions to minimize all-row
+/// censored-hinge L1 MAE.
+///
+/// When `hard_plate_clamp` is already Bayes-optimal (well-calibrated Tobit) or
+/// when `sigma` is over-inflated relative to plate width, [`fit_tobit_prob_gate_threshold`]
+/// automatically selects `selected_tau = 1.0`, cleanly disabling gating with
+/// zero degradation relative to `hard_plate_clamp`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TobitGateCalibration {
+    /// Selected probability cutoff `tau` (`1.0` = gate disabled / pure hard clamp).
+    pub selected_tau: f64,
+    /// OOF all-row censored-hinge MAE of `hard_plate_clamp` (`tau = 1.0`).
+    pub oof_hard_clamp_mae: f64,
+    /// OOF all-row censored-hinge MAE at `selected_tau`.
+    pub oof_selected_mae: f64,
+    /// OOF all-row censored-hinge MAE of unconditional `truncated_normal_median` (`tau = 0.0`).
+    pub oof_trunc_median_mae: f64,
+    /// Fraction of OOF isolates routed to `truncated_normal_median` at `selected_tau`.
+    pub oof_routed_fraction: f64,
+    /// Minimum OOF MAE improvement margin required to beat `hard_plate_clamp`.
+    pub min_improvement_margin: f64,
+    /// Number of OOF training observations evaluated.
+    pub n_oof: usize,
+}
+
+impl TobitGateCalibration {
+    /// Returns `true` iff inner-CV tuning activated gating (`selected_tau < 1.0`).
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.selected_tau < 1.0
+    }
+
+    /// Applies the fitted gate threshold to a new isolate's `(mu, sigma)` on
+    /// plate bounds `(lo, hi)`.
+    #[inline]
+    pub fn apply(&self, lo: f64, hi: f64, mu: f64, sigma: f64) -> TobitGateDecision {
+        tobit_prob_gated_point_prediction(lo, hi, mu, sigma, self.selected_tau)
+    }
+}
+
+/// Selects the scalar probability gate threshold `tau` strictly on inner
+/// out-of-fold (OOF) training predictions `(oof_mu, oof_sigma)` and true
+/// training censoring intervals `(obs_lo, obs_hi)` to minimize all-row
+/// censored-hinge MAE.
+///
+/// Conservative tie-breaking: `tau = 1.0` (`hard_plate_clamp`) is always
+/// evaluated as the baseline anchor, and a candidate `tau < 1.0` replaces the
+/// current best only when its OOF MAE beats the baseline (and prior best) by
+/// strictly more than `min_improvement_margin` (`>= 0.0`). Passing test-fold
+/// observations to this function violates zero-leakage validation; always pass
+/// strictly training inner-CV predictions.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_tobit_prob_gate_threshold(
+    oof_mu: &[f64],
+    oof_sigma: &[f64],
+    oof_plate_lo: &[f64],
+    oof_plate_hi: &[f64],
+    obs_lo: &[f64],
+    obs_hi: &[f64],
+    tau_grid: &[f64],
+    min_improvement_margin: f64,
+) -> TobitGateCalibration {
+    let n = oof_mu.len();
+    assert_eq!(oof_sigma.len(), n, "oof_sigma length mismatch");
+    assert_eq!(oof_plate_lo.len(), n, "oof_plate_lo length mismatch");
+    assert_eq!(oof_plate_hi.len(), n, "oof_plate_hi length mismatch");
+    assert_eq!(obs_lo.len(), n, "obs_lo length mismatch");
+    assert_eq!(obs_hi.len(), n, "obs_hi length mismatch");
+    assert!(
+        min_improvement_margin.is_finite() && min_improvement_margin >= 0.0,
+        "min_improvement_margin must be finite and non-negative"
+    );
+    if n == 0 {
+        return TobitGateCalibration {
+            selected_tau: 1.0,
+            oof_hard_clamp_mae: 0.0,
+            oof_selected_mae: 0.0,
+            oof_trunc_median_mae: 0.0,
+            oof_routed_fraction: 0.0,
+            min_improvement_margin,
+            n_oof: 0,
+        };
+    }
+
+    let mut p_ex = Vec::with_capacity(n);
+    let mut err_hc = Vec::with_capacity(n);
+    let mut err_tm = Vec::with_capacity(n);
+    let mut sum_hc = 0.0;
+    let mut sum_tm = 0.0;
+
+    for i in 0..n {
+        let dec = tobit_prob_gated_point_prediction(
+            oof_plate_lo[i],
+            oof_plate_hi[i],
+            oof_mu[i],
+            oof_sigma[i],
+            1.0,
+        );
+        let eh = censored_hinge_l1_error(dec.y_hard_clamp, obs_lo[i], obs_hi[i]);
+        let et = censored_hinge_l1_error(dec.y_truncated_median, obs_lo[i], obs_hi[i]);
+        p_ex.push(dec.p_exact);
+        err_hc.push(eh);
+        err_tm.push(et);
+        sum_hc += eh;
+        sum_tm += et;
+    }
+
+    let inv_n = 1.0 / n as f64;
+    let oof_hard_clamp_mae = sum_hc * inv_n;
+    let oof_trunc_median_mae = sum_tm * inv_n;
+
+    // Sort candidate thresholds descending (most conservative -> most aggressive).
+    let mut candidates: Vec<f64> = tau_grid
+        .iter()
+        .copied()
+        .filter(|t| t.is_finite() && *t < 1.0)
+        .collect();
+    candidates.sort_by(|a, b| b.total_cmp(a));
+    candidates.dedup();
+
+    let mut best_tau = 1.0;
+    let mut best_mae = oof_hard_clamp_mae;
+    let mut best_routed = 0.0;
+
+    for tau in candidates {
+        let mut sum_err = 0.0;
+        let mut routed = 0usize;
+        for ((&pe, &et), &eh) in p_ex.iter().zip(&err_tm).zip(&err_hc) {
+            let use_tm = if tau <= 0.0 {
+                true
+            } else {
+                pe.is_finite() && pe >= tau
+            };
+            if use_tm {
+                sum_err += et;
+                routed += 1;
+            } else {
+                sum_err += eh;
+            }
+        }
+        let mae = sum_err * inv_n;
+        let beats_baseline = mae + min_improvement_margin < oof_hard_clamp_mae;
+        let beats_current = if best_tau >= 1.0 {
+            beats_baseline
+        } else {
+            mae + 1e-12 < best_mae
+        };
+        if mae.is_finite() && beats_baseline && beats_current {
+            best_tau = tau;
+            best_mae = mae;
+            best_routed = routed as f64 * inv_n;
+        }
+    }
+
+    TobitGateCalibration {
+        selected_tau: best_tau,
+        oof_hard_clamp_mae,
+        oof_selected_mae: best_mae,
+        oof_trunc_median_mae,
+        oof_routed_fraction: best_routed,
+        min_improvement_margin,
+        n_oof: n,
+    }
+}
+
+/// Convenience wrapper around [`fit_tobit_prob_gate_threshold`] using
+/// [`DEFAULT_TOBIT_GATE_TAU_GRID`] (`1.00..=0.00` in steps of `0.05`) and
+/// [`DEFAULT_TOBIT_GATE_MIN_IMPROVEMENT`] (`1e-4` log2 dilutions).
+pub fn fit_tobit_prob_gate_default(
+    oof_mu: &[f64],
+    oof_sigma: &[f64],
+    oof_plate_lo: &[f64],
+    oof_plate_hi: &[f64],
+    obs_lo: &[f64],
+    obs_hi: &[f64],
+) -> TobitGateCalibration {
+    fit_tobit_prob_gate_threshold(
+        oof_mu,
+        oof_sigma,
+        oof_plate_lo,
+        oof_plate_hi,
+        obs_lo,
+        obs_hi,
+        &DEFAULT_TOBIT_GATE_TAU_GRID,
+        DEFAULT_TOBIT_GATE_MIN_IMPROVEMENT,
+    )
+}
+
 /// Log-probability and analytic gradients `(logp, d_mu, d_log_sigma)` of a
 /// Gaussian observation `Y* ~ N(mu, sigma^2)` constrained to `(lo, hi]`:
 /// - Left-censored (`lo = -inf`, `hi` finite): `P(Y* <= hi) = Phi(b)`.
@@ -4609,6 +4955,33 @@ impl TobitCalibration {
             prob_r,
             call_r,
         }
+    }
+
+    /// Opt-in `v17.2` point recalibration using [`tobit_prob_gated_point_prediction`]
+    /// on `[self.plate_lo, self.plate_hi]`:
+    /// - `tau >= 1.0` matches default [`Self::recalibrate_point`] (`hard_plate_clamp`).
+    /// - `tau <= 0.0` matches [`Self::recalibrate_point_truncated_median`].
+    #[inline]
+    pub fn recalibrate_point_prob_gated(&self, mu_raw: f64, sigma_raw: f64, tau: f64) -> f64 {
+        let y_lin = self.slope * mu_raw + self.intercept;
+        let sigma_eff = if sigma_raw.is_finite() && sigma_raw > 0.0 {
+            sigma_raw.max(self.min_sigma_eff)
+        } else {
+            self.sigma_eff.max(self.min_sigma_eff)
+        };
+        tobit_prob_gated_point_prediction(self.plate_lo, self.plate_hi, y_lin, sigma_eff, tau)
+            .y_pred
+    }
+
+    /// Opt-in `v17.2` post-hoc calibration variant gating `y_cal` between
+    /// default hard plate clamping and [`truncated_normal_median`] using
+    /// `P(plate_lo < Y* < plate_hi | y_lin, sigma_eff) >= tau`, while preserving
+    /// default [`Self::apply`] `y_unclamped`, `sigma_eff`, conformal predictive
+    /// bands (`lo80`/`hi80`/`lo90`/`hi90`), and Platt calls.
+    pub fn apply_prob_gated(&self, mu_raw: f64, sigma_raw: f64, tau: f64) -> CalibratedPrediction {
+        let mut pred = self.apply(mu_raw, sigma_raw);
+        pred.y_cal = self.recalibrate_point_prob_gated(mu_raw, sigma_raw, tau);
+        pred
     }
 }
 
@@ -9020,6 +9393,230 @@ mod tests {
                     .calibration
                     .recalibrate_point_truncated_median(mu_raw, sigma_raw)
             );
+        }
+    }
+
+    #[test]
+    fn tobit_exact_interval_prob_matches_analytic_and_handles_tails_and_bounds() {
+        // Symmetric central 1-sigma interval: P(-1 < Z < 1) = erf(1/sqrt(2)) ~ 0.682689492137
+        let p_1sig = tobit_exact_interval_prob(-1.0, 1.0, 0.0, 1.0);
+        assert!(
+            (p_1sig - 0.6826894921370859).abs() < 1e-12,
+            "p_1sig={p_1sig}"
+        );
+        // Symmetry under sign flip / right-tail reflection (no 1 - 1 cancellation)
+        let p_left = tobit_exact_interval_prob(-8.0, -6.0, 0.0, 1.0);
+        let p_right = tobit_exact_interval_prob(6.0, 8.0, 0.0, 1.0);
+        assert!(p_left > 0.0 && p_right > 0.0);
+        assert!(
+            (p_left - p_right).abs() < 1e-15,
+            "left/right tail mismatch: {p_left} vs {p_right}"
+        );
+        // Infinite bounds
+        assert_eq!(
+            tobit_exact_interval_prob(f64::NEG_INFINITY, f64::INFINITY, 2.0, 1.5),
+            1.0
+        );
+        assert!((tobit_exact_interval_prob(f64::NEG_INFINITY, 2.0, 2.0, 1.5) - 0.5).abs() < 1e-12);
+        assert!((tobit_exact_interval_prob(2.0, f64::INFINITY, 2.0, 1.5) - 0.5).abs() < 1e-12);
+        // Degenerate / inverted / zero-sigma / NaN edge cases
+        assert_eq!(tobit_exact_interval_prob(2.0, 2.0, 2.0, 1.0), 0.0);
+        assert_eq!(tobit_exact_interval_prob(3.0, 1.0, 2.0, 1.0), 0.0);
+        assert_eq!(tobit_exact_interval_prob(-1.0, 2.0, 0.5, 0.0), 1.0);
+        assert_eq!(tobit_exact_interval_prob(-1.0, 2.0, 2.5, 0.0), 0.0);
+        assert!(tobit_exact_interval_prob(f64::NAN, 2.0, 0.0, 1.0).is_nan());
+    }
+
+    #[test]
+    fn censored_hinge_l1_error_handles_exact_interval_and_sided_bounds() {
+        // Exact reading
+        assert!((censored_hinge_l1_error(1.5, 2.0, 2.0) - 0.5).abs() < 1e-12);
+        // Interval reading: 0 inside, nearest edge outside
+        assert_eq!(censored_hinge_l1_error(1.2, 1.0, 2.0), 0.0);
+        assert!((censored_hinge_l1_error(0.3, 1.0, 2.0) - 0.7).abs() < 1e-12);
+        assert!((censored_hinge_l1_error(2.8, 1.0, 2.0) - 0.8).abs() < 1e-12);
+        // Left-censored (<= -1.0): 0 at or below -1.0, positive above
+        assert_eq!(censored_hinge_l1_error(-2.5, f64::NEG_INFINITY, -1.0), 0.0);
+        assert_eq!(censored_hinge_l1_error(-1.0, f64::NEG_INFINITY, -1.0), 0.0);
+        assert!((censored_hinge_l1_error(0.5, f64::NEG_INFINITY, -1.0) - 1.5).abs() < 1e-12);
+        // Right-censored (> 4.0): 0 at or above 4.0, positive below
+        assert_eq!(censored_hinge_l1_error(5.5, 4.0, f64::INFINITY), 0.0);
+        assert!((censored_hinge_l1_error(2.5, 4.0, f64::INFINITY) - 1.5).abs() < 1e-12);
+        // Unconstrained & NaN
+        assert_eq!(
+            censored_hinge_l1_error(99.0, f64::NEG_INFINITY, f64::INFINITY),
+            0.0
+        );
+        assert!(censored_hinge_l1_error(f64::NAN, 1.0, 2.0).is_nan());
+    }
+
+    #[test]
+    fn tobit_prob_gated_point_prediction_respects_tau_endpoints_and_monotonicity() {
+        let (lo, hi, mu, sigma) = (-1.0, 2.0, -1.5, 1.4);
+        let d_off = tobit_prob_gated_point_prediction(lo, hi, mu, sigma, 1.0);
+        assert!(!d_off.used_truncated_median);
+        assert_eq!(d_off.y_pred, d_off.y_hard_clamp);
+        assert_eq!(d_off.y_hard_clamp, -1.0);
+
+        // Even if p_exact == 1.0 (e.g., sigma=0 strictly inside), tau=1.0 stays pure hard clamp.
+        let d_off_full = tobit_prob_gated_point_prediction(-1.0, 2.0, 0.5, 0.0, 1.0);
+        assert!(!d_off_full.used_truncated_median);
+        assert_eq!(d_off_full.y_pred, 0.5);
+
+        let d_all = tobit_prob_gated_point_prediction(lo, hi, mu, sigma, 0.0);
+        assert!(d_all.used_truncated_median);
+        assert_eq!(d_all.y_pred, d_all.y_truncated_median);
+        assert!(d_all.y_pred > lo && d_all.y_pred < hi);
+
+        // Routing indicator is monotone non-increasing in tau.
+        let mut saw_false = false;
+        for &tau in &[0.0, 0.1, 0.25, 0.4, 0.6, 0.8, 1.0] {
+            let d = tobit_prob_gated_point_prediction(lo, hi, mu, sigma, tau);
+            if saw_false {
+                assert!(
+                    !d.used_truncated_median,
+                    "gate switched back on at larger tau={tau}"
+                );
+            }
+            if !d.used_truncated_median {
+                saw_false = true;
+            }
+        }
+        assert!(saw_false);
+    }
+
+    #[test]
+    fn fit_tobit_prob_gate_auto_disables_on_calibrated_tobit_and_activates_on_overshoot() {
+        // 1. Empty slice safely returns tau = 1.0 without NaN.
+        let empty = fit_tobit_prob_gate_default(&[], &[], &[], &[], &[], &[]);
+        assert_eq!(empty.selected_tau, 1.0);
+        assert!(!empty.is_active());
+        assert_eq!(empty.n_oof, 0);
+
+        // 2. Well-calibrated Gaussian Tobit (two-sided censored on [-1, 2]):
+        // hard_plate_clamp is Bayes-optimal for censored-hinge L1 loss, so gate MUST auto-disable.
+        let mut rng = ChaCha8Rng::seed_from_u64(17201);
+        let n = 2500usize;
+        let mut mu = Vec::with_capacity(n);
+        let mut sig = Vec::with_capacity(n);
+        let mut plo = Vec::with_capacity(n);
+        let mut phi = Vec::with_capacity(n);
+        let mut olo = Vec::with_capacity(n);
+        let mut ohi = Vec::with_capacity(n);
+        for _ in 0..n {
+            let g = if rng.random_bool(0.3) { 1.0 } else { 0.0 };
+            let m = -1.6 + 2.8 * g + 0.6 * rand_normal(&mut rng);
+            let s = 1.5;
+            let y_star = m + s * rand_normal(&mut rng);
+            mu.push(m);
+            sig.push(s);
+            plo.push(-1.0);
+            phi.push(2.0);
+            if y_star <= -1.0 {
+                olo.push(f64::NEG_INFINITY);
+                ohi.push(-1.0);
+            } else if y_star > 2.0 {
+                olo.push(2.0);
+                ohi.push(f64::INFINITY);
+            } else {
+                olo.push(y_star);
+                ohi.push(y_star);
+            }
+        }
+        let cal_ok = fit_tobit_prob_gate_default(&mu, &sig, &plo, &phi, &olo, &ohi);
+        assert_eq!(
+            cal_ok.selected_tau, 1.0,
+            "calibrated Tobit should auto-disable gate: {cal_ok:?}"
+        );
+        assert!(!cal_ok.is_active());
+        assert_eq!(cal_ok.oof_routed_fraction, 0.0);
+        assert!(cal_ok.oof_trunc_median_mae > cal_ok.oof_hard_clamp_mae);
+
+        // 3. Misspecified overshoot regime (extreme pinned predictions on exact interior readings
+        // mixed with confident far-out-of-plate limits): gate activates (tau < 1.0) and strictly
+        // beats BOTH hard_plate_clamp AND unconditional truncated_normal_median!
+        let mut m_mu = Vec::new();
+        let mut m_sig = Vec::new();
+        let mut m_plo = Vec::new();
+        let mut m_phi = Vec::new();
+        let mut m_olo = Vec::new();
+        let mut m_ohi = Vec::new();
+        // Confident true left-censored limits (mu = -8.0, sigma = 1.2 -> p_exact ~ 0)
+        for _ in 0..300 {
+            m_mu.push(-8.0);
+            m_sig.push(1.2);
+            m_plo.push(-2.0);
+            m_phi.push(3.0);
+            m_olo.push(f64::NEG_INFINITY);
+            m_ohi.push(-2.0);
+        }
+        // Uncertain misspecified exact interior readings pinned at lower boundary
+        // (mu = -2.2, sigma = 2.5 -> p_exact ~ 0.45, true exact y = 0.0)
+        for _ in 0..300 {
+            m_mu.push(-2.2);
+            m_sig.push(2.5);
+            m_plo.push(-2.0);
+            m_phi.push(3.0);
+            m_olo.push(0.0);
+            m_ohi.push(0.0);
+        }
+        let cal_mis = fit_tobit_prob_gate_default(&m_mu, &m_sig, &m_plo, &m_phi, &m_olo, &m_ohi);
+        assert!(
+            cal_mis.is_active() && cal_mis.selected_tau < 1.0,
+            "misspecified overshoot should activate gate: {cal_mis:?}"
+        );
+        assert!(
+            cal_mis.oof_selected_mae + 0.25 < cal_mis.oof_hard_clamp_mae,
+            "gated MAE must beat hard clamp substantially: {cal_mis:?}"
+        );
+        assert!(
+            cal_mis.oof_selected_mae + 0.05 < cal_mis.oof_trunc_median_mae,
+            "gated MAE must also beat unconditional truncated median: {cal_mis:?}"
+        );
+        let d_lim = cal_mis.apply(-2.0, 3.0, -8.0, 1.2);
+        let d_ex = cal_mis.apply(-2.0, 3.0, -2.2, 2.5);
+        assert!(!d_lim.used_truncated_median);
+        assert!(d_ex.used_truncated_median);
+    }
+
+    #[test]
+    fn v17_2_prob_gated_calibration_preserves_default_and_matches_endpoints() {
+        let cal = TobitCalibration {
+            slope: 1.0,
+            intercept: 0.0,
+            plate_lo: -2.0,
+            plate_hi: 3.0,
+            min_sigma_eff: 0.5,
+            sigma_eff: 1.4,
+            q80: 1.28,
+            q90: 1.645,
+            n_oof: 100,
+            n_folds: 5,
+            train_censoring_fraction: 0.4,
+            platt: None,
+        };
+        for &mu in &[-4.0, -2.0, -0.5, 0.5, 2.5, 5.0] {
+            let def = cal.apply(mu, 1.4);
+            let tm = cal.apply_truncated_median(mu, 1.4);
+            let g_off = cal.apply_prob_gated(mu, 1.4, 1.0);
+            let g_all = cal.apply_prob_gated(mu, 1.4, 0.0);
+            let g_mid = cal.apply_prob_gated(mu, 1.4, 0.5);
+            assert_eq!(g_off, def, "tau=1.0 must match default apply bit-for-bit");
+            assert_eq!(
+                g_all.y_cal, tm.y_cal,
+                "tau=0.0 point must match apply_truncated_median().y_cal"
+            );
+            assert_eq!(g_all.lo80, def.lo80);
+            assert_eq!(g_all.hi80, def.hi80);
+            assert_eq!(g_all.lo90, def.lo90);
+            assert_eq!(g_all.hi90, def.hi90);
+            assert_eq!(g_mid.y_unclamped, def.y_unclamped);
+            assert_eq!(g_mid.sigma_eff, def.sigma_eff);
+            assert_eq!(g_mid.lo80, def.lo80);
+            assert_eq!(g_mid.hi80, def.hi80);
+            assert_eq!(g_mid.lo90, def.lo90);
+            assert_eq!(g_mid.hi90, def.hi90);
+            assert_eq!(g_mid.y_cal, cal.recalibrate_point_prob_gated(mu, 1.4, 0.5));
         }
     }
 }

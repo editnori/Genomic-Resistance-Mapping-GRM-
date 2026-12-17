@@ -980,10 +980,12 @@ src/lib.rs learn::tie::tests::tally_counts_ties_at_the_best_exact_impurity
 src/lib.rs learn::tie::tests::tally_sorts_differences_into_ties_and_rounding_order
 src/lib.rs learn::tie::tests::the_count_bound_stops_a_fit_at_two_to_the_31
 src/lib.rs learn::tobit_mic::tests::asymmetric_bayes_vme_rule_math_and_monotonicity
+src/lib.rs learn::tobit_mic::tests::censored_hinge_l1_error_handles_exact_interval_and_sided_bounds
 src/lib.rs learn::tobit_mic::tests::censoring_adaptive_reg_and_sigma_floor_prevent_open_tail_drift
 src/lib.rs learn::tobit_mic::tests::cli_spec_runner_supports_both_modes_and_breakpoint_shifts
 src/lib.rs learn::tobit_mic::tests::cody_erfc_erfcx_and_gaussian_tails_are_accurate_and_underflow_free
 src/lib.rs learn::tobit_mic::tests::extreme_finite_tails_produce_zero_nans_and_finite_gradients
+src/lib.rs learn::tobit_mic::tests::fit_tobit_prob_gate_auto_disables_on_calibrated_tobit_and_activates_on_overshoot
 src/lib.rs learn::tobit_mic::tests::fit_tobit_quality_scales_ignores_out_of_mask_quality_codes
 src/lib.rs learn::tobit_mic::tests::interval_logprob_and_grad_matches_central_finite_differences
 src/lib.rs learn::tobit_mic::tests::interval_logprob_rejects_degenerate_infinite_intervals
@@ -992,9 +994,11 @@ src/lib.rs learn::tobit_mic::tests::platt_calibration_brier_and_ece_helpers_are_
 src/lib.rs learn::tobit_mic::tests::quality_scales_recover_heteroskedastic_noise_levels
 src/lib.rs learn::tobit_mic::tests::run_cli_spec_rejects_negative_tol_and_degenerate_intervals
 src/lib.rs learn::tobit_mic::tests::tobit_bitmatrix_and_re_ignore_samples_outside_fit_mask_bit_for_bit
+src/lib.rs learn::tobit_mic::tests::tobit_exact_interval_prob_matches_analytic_and_handles_tails_and_bounds
 src/lib.rs learn::tobit_mic::tests::tobit_handles_empty_constant_one_sided_and_lambda_shrinkage
 src/lib.rs learn::tobit_mic::tests::tobit_handles_huge_sparse_quality_codes_without_oom_and_caps_distinct_codes
 src/lib.rs learn::tobit_mic::tests::tobit_l2_recovers_beta_and_sigma_under_heavy_censoring_and_shifts_breakpoints
+src/lib.rs learn::tobit_mic::tests::tobit_prob_gated_point_prediction_respects_tau_endpoints_and_monotonicity
 src/lib.rs learn::tobit_mic::tests::tobit_re_and_quality_scales_pool_singleton_and_tiny_quality_strata
 src/lib.rs learn::tobit_mic::tests::tobit_re_collinear_fixed_vs_lineage_avoids_population_bias_and_supports_group_prediction
 src/lib.rs learn::tobit_mic::tests::tobit_re_converges_on_heavily_censored_unbalanced_multisite_data
@@ -1009,6 +1013,7 @@ src/lib.rs learn::tobit_mic::tests::truncated_normal_median_extreme_tail_stabili
 src/lib.rs learn::tobit_mic::tests::truncated_normal_median_interiority_symmetry_and_fallbacks
 src/lib.rs learn::tobit_mic::tests::truncated_normal_moments_match_analytic_identities
 src/lib.rs learn::tobit_mic::tests::v17_1_opt_in_helpers_preserve_default_tobit_predictions
+src/lib.rs learn::tobit_mic::tests::v17_2_prob_gated_calibration_preserves_default_and_matches_endpoints
 src/lib.rs learn::tree::tests::a_traced_fit_is_the_untraced_fit_and_counts_its_nodes
 src/lib.rs learn::tree::tests::a_tree_digest_changes_with_any_node_field
 src/lib.rs learn::tree::tests::a_tree_draws_node_features_independently_of_its_subsample
