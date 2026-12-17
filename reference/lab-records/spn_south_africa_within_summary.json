@@ -1,0 +1,272 @@
+{
+  "raw_south_africa_non_empty_cot_by_method": {
+    "BROTH DILUTION": 3581,
+    "ETEST": 1227,
+    "(blank)": 2
+  },
+  "harmonized_south_africa_etest_broth_counts": {
+    "BROTH DILUTION (q=0)": 3581,
+    "ETEST (q=1)": 1227
+  },
+  "n_harmonized_sa_samples": 4808,
+  "quality_id_labels": {
+    "0": "BROTH DILUTION",
+    "1": "ETEST"
+  },
+  "variants": {
+    "sa_within_method_offset": {
+      "status": "ok",
+      "fold_meta": [
+        {
+          "aliasing_warning": false,
+          "collinear_fixed_warning": true,
+          "converged": true,
+          "fold_id": 0,
+          "iters": 14,
+          "lineage_at_boundary": false,
+          "lineage_icc": 0.01929621646640344,
+          "n_lineages": 48,
+          "n_sites": 2,
+          "quality_raw_ids": [
+            0,
+            1
+          ],
+          "sigma_lineage": 0.19913175551067577,
+          "sigma_resid": [
+            0.9340462470908729,
+            1.9849902714589862
+          ],
+          "sigma_resid_pooled": 1.315135264851429,
+          "sigma_site": 0.534557620505705,
+          "site_at_boundary": false,
+          "site_icc": 0.139052937504504
+        },
+        {
+          "aliasing_warning": false,
+          "collinear_fixed_warning": true,
+          "converged": true,
+          "fold_id": 1,
+          "iters": 13,
+          "lineage_at_boundary": false,
+          "lineage_icc": 0.03635485421819102,
+          "n_lineages": 48,
+          "n_sites": 2,
+          "quality_raw_ids": [
+            0,
+            1
+          ],
+          "sigma_lineage": 0.24988567352178698,
+          "sigma_resid": [
+            0.9085112778090256,
+            1.8656787239460968
+          ],
+          "sigma_resid_pooled": 1.2283172389423962,
+          "sigma_site": 0.3826056654860082,
+          "site_at_boundary": false,
+          "site_icc": 0.0852280368695602
+        },
+        {
+          "aliasing_warning": false,
+          "collinear_fixed_warning": true,
+          "converged": true,
+          "fold_id": 2,
+          "iters": 13,
+          "lineage_at_boundary": false,
+          "lineage_icc": 0.04315440870075565,
+          "n_lineages": 48,
+          "n_sites": 2,
+          "quality_raw_ids": [
+            0,
+            1
+          ],
+          "sigma_lineage": 0.27493555837536665,
+          "sigma_resid": [
+            0.9187550545898452,
+            1.9149556550520188
+          ],
+          "sigma_resid_pooled": 1.2218045885428874,
+          "sigma_site": 0.42803144075707855,
+          "site_at_boundary": false,
+          "site_icc": 0.10459590638477256
+        },
+        {
+          "aliasing_warning": false,
+          "collinear_fixed_warning": true,
+          "converged": true,
+          "fold_id": 3,
+          "iters": 20,
+          "lineage_at_boundary": false,
+          "lineage_icc": 0.042324047497940144,
+          "n_lineages": 48,
+          "n_sites": 2,
+          "quality_raw_ids": [
+            0,
+            1
+          ],
+          "sigma_lineage": 0.2640001521419124,
+          "sigma_resid": [
+            0.8758291015562757,
+            1.8272260914190166
+          ],
+          "sigma_resid_pooled": 1.1984150988206945,
+          "sigma_site": 0.37527387708084303,
+          "site_at_boundary": false,
+          "site_icc": 0.08552153888278616
+        },
+        {
+          "aliasing_warning": false,
+          "collinear_fixed_warning": false,
+          "converged": true,
+          "fold_id": 4,
+          "iters": 20,
+          "lineage_at_boundary": false,
+          "lineage_icc": 0.04029531478957196,
+          "n_lineages": 48,
+          "n_sites": 2,
+          "quality_raw_ids": [
+            0,
+            1
+          ],
+          "sigma_lineage": 0.26923926903053397,
+          "sigma_resid": [
+            0.9282249882202142,
+            1.907097662393657
+          ],
+          "sigma_resid_pooled": 1.2472548996175703,
+          "sigma_site": 0.4133140705787138,
+          "site_at_boundary": false,
+          "site_icc": 0.0949594363169576
+        }
+      ],
+      "ea_1dil": null,
+      "censor_rmse": null
+    },
+    "sa_within_single_site": {
+      "status": "ok",
+      "fold_meta": [
+        {
+          "aliasing_warning": false,
+          "collinear_fixed_warning": true,
+          "converged": true,
+          "fold_id": 0,
+          "iters": 15,
+          "lineage_at_boundary": false,
+          "lineage_icc": 0.024188703019063326,
+          "n_lineages": 48,
+          "n_sites": 0,
+          "quality_raw_ids": [
+            0,
+            1
+          ],
+          "sigma_lineage": 0.2122646518447562,
+          "sigma_resid": [
+            0.9356365373869948,
+            2.060994374980112
+          ],
+          "sigma_resid_pooled": 1.3481999518745218,
+          "sigma_site": 0.0,
+          "site_at_boundary": false,
+          "site_icc": 0.0
+        },
+        {
+          "aliasing_warning": false,
+          "collinear_fixed_warning": true,
+          "converged": true,
+          "fold_id": 1,
+          "iters": 21,
+          "lineage_at_boundary": false,
+          "lineage_icc": 0.03812600690634433,
+          "n_lineages": 48,
+          "n_sites": 0,
+          "quality_raw_ids": [
+            0,
+            1
+          ],
+          "sigma_lineage": 0.2473547377865477,
+          "sigma_resid": [
+            0.9100467624291118,
+            1.899499745616061
+          ],
+          "sigma_resid_pooled": 1.2424206564457883,
+          "sigma_site": 0.0,
+          "site_at_boundary": false,
+          "site_icc": 0.0
+        },
+        {
+          "aliasing_warning": false,
+          "collinear_fixed_warning": true,
+          "converged": true,
+          "fold_id": 2,
+          "iters": 15,
+          "lineage_at_boundary": false,
+          "lineage_icc": 0.046258458059651696,
+          "n_lineages": 48,
+          "n_sites": 0,
+          "quality_raw_ids": [
+            0,
+            1
+          ],
+          "sigma_lineage": 0.2724694376767942,
+          "sigma_resid": [
+            0.9206340399813239,
+            1.9545188766747639
+          ],
+          "sigma_resid_pooled": 1.2371933274995017,
+          "sigma_site": 0.0,
+          "site_at_boundary": false,
+          "site_icc": 0.0
+        },
+        {
+          "aliasing_warning": false,
+          "collinear_fixed_warning": true,
+          "converged": true,
+          "fold_id": 3,
+          "iters": 14,
+          "lineage_at_boundary": false,
+          "lineage_icc": 0.04616737102626816,
+          "n_lineages": 48,
+          "n_sites": 0,
+          "quality_raw_ids": [
+            0,
+            1
+          ],
+          "sigma_lineage": 0.2667049679982501,
+          "sigma_resid": [
+            0.8770108108906721,
+            1.8604408000918864
+          ],
+          "sigma_resid_pooled": 1.2122707335240768,
+          "sigma_site": 0.0,
+          "site_at_boundary": false,
+          "site_icc": 0.0
+        },
+        {
+          "aliasing_warning": false,
+          "collinear_fixed_warning": false,
+          "converged": true,
+          "fold_id": 4,
+          "iters": 14,
+          "lineage_at_boundary": false,
+          "lineage_icc": 0.04471068914314527,
+          "n_lineages": 48,
+          "n_sites": 0,
+          "quality_raw_ids": [
+            0,
+            1
+          ],
+          "sigma_lineage": 0.2730212325628496,
+          "sigma_resid": [
+            0.9293691866570248,
+            1.9438544940614289
+          ],
+          "sigma_resid_pooled": 1.2619966444643156,
+          "sigma_site": 0.0,
+          "site_at_boundary": false,
+          "site_icc": 0.0
+        }
+      ],
+      "ea_1dil": null,
+      "censor_rmse": null
+    }
+  }
+}

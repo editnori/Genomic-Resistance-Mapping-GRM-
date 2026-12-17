@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { CatalogRow, DatasetReport, FeatureCard, Rule } from "../../data/schema";
 import { int, pct, plural } from "../../data/format";
-import { familyNotes, featureIndex, featureLabel, featureWhere, ruleWords } from "../../data/derive/dataset";
+import { familyNotes, featureIndex, featureLabel, featureWhere, ruleWords, testRuleStatusNote } from "../../data/derive/dataset";
 import { LINEAGE_CONTROL, lineageMethod, lineageSentences, lineageVerdicts, type LineageControl } from "../../data/derive/lineage";
 import { TreeDiagram } from "../../charts/TreeDiagram";
 import { Section, Segmented } from "../../ui/primitives";
@@ -83,11 +83,17 @@ export const ModelSection = ({ r, row, lineageTable = LINEAGE_CONTROL }: { r: Da
       question="The set covering machine and the decision tree are the two learners a person can read. Each rule or split asks whether a genome carries one piece of DNA."
       answer={
         scm.rules.length === 0
-          ? "The set covering machine found no rule that beats calling every isolate one way."
-          : `The set covering machine uses ${plural(scm.rules.length, "rule")}. It calls resistant when ${scm.kind === "disjunction" ? "any" : "every"} rule holds.`
+          ? "The final set covering machine found no rule that beats calling every isolate one way."
+          : `The final set covering machine uses ${plural(scm.rules.length, "rule")} fitted on all ${int(r.counts.samples)} isolates. It calls resistant when ${scm.kind === "disjunction" ? "any" : "every"} rule holds.`
       }
     >
       <div>
+        <div className="mb-3">
+          <h3 className="text-control font-semibold text-ink">Final model · Set covering machine</h3>
+          <p className="mt-1 text-note text-ink" data-test-rule-status="">
+            <strong className="font-semibold text-coral-text">Test model rule: Unverified.</strong> {testRuleStatusNote(r)}
+          </p>
+        </div>
         {scm.rules.map((rule, i) => (
           <RuleBlock key={`${rule.feature}-${i}`} index={i} rule={rule} card={features.get(rule.feature)} r={r} />
         ))}
@@ -106,7 +112,7 @@ export const ModelSection = ({ r, row, lineageTable = LINEAGE_CONTROL }: { r: Da
       <div className="mt-8">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
-            <h3 className="text-control font-semibold text-ink">Decision tree (CART), depth {r.models.cart_depth}</h3>
+            <h3 className="text-control font-semibold text-ink">Final model · Decision tree (CART), depth {r.models.cart_depth}</h3>
             {split !== null && present !== undefined && absent !== undefined ? (
               <p className="mt-1 text-note text-ink">
                 The first split is on {featureLabel(features.get(split.feature), split.feature)}: {pct(present.n === 0 ? 0 : present.n_resistant / present.n)} of the {int(present.n)} isolates carrying it are resistant, against {pct(absent.n === 0 ? 0 : absent.n_resistant / absent.n)} of the {int(absent.n)} without.

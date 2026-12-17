@@ -10,6 +10,7 @@ import type { CatalogRow, DatasetReport, Manifest } from "../../data/schema";
 import type { Navigator } from "../../app/router";
 import { ThemeProvider } from "../../theme/ThemeProvider";
 import { DatasetInspector } from "./DatasetInspector";
+import { LineageSection } from "./LineageSection";
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
@@ -181,5 +182,71 @@ describe("dataset inspector MIC-inferred labels", () => {
     // Its samples include MIC-inferred labels, so the minimum claims no reported calls.
     expect(text).toContain("Class minimum25 resistant and 25 susceptible isolates");
     expect(text).not.toContain("isolates with a reported call");
+  });
+});
+
+describe("dataset inspector final rule beside test prediction", () => {
+  it("switches the SCM test prediction with the error split toggle while keeping Test model rule unverified and Final model visible", async () => {
+    const withLineage = manifest.datasets.find((d) => d.best_lineage !== null)!;
+    const raw = fixtureFile(`/data/datasets/${withLineage.id}.json`) as DatasetReport;
+    const id = "rule-provenance-toggle";
+    await mount(id, { ...raw, id }, { ...manifest, datasets: [{ ...withLineage, id }] });
+
+    const block = () => document.querySelector("[data-rule-provenance]")?.textContent ?? "";
+    expect(block()).toContain("Test predictionSet covering machine, random split:");
+    expect(block()).toContain("Test model ruleUnverified.");
+    expect(block()).toContain("Final model");
+
+    const lineageBtn = [...document.querySelectorAll("button")].find((b) => b.textContent === "Errors, lineages held out")!;
+    await act(async () => lineageBtn.click());
+    expect(block()).toContain("Test predictionSet covering machine, lineages held out:");
+    expect(block()).toContain("Test model ruleUnverified.");
+    expect(block()).toContain("Final model");
+  });
+
+  it("shows Test model rule Unverified and Final model on pinned isolate tooltips when SCM is best, and omits them for other learners", async () => {
+    const baseRow = manifest.datasets[0]!;
+    const raw = fixtureFile(`/data/datasets/${baseRow.id}.json`) as DatasetReport;
+    const speciesRaw = fixtureFile(`/data/species/${raw.species_slug}.json`) as { genomes: { id: string }[] };
+    const testedId = raw.samples[0]!.id;
+    const speciesOne = { ...speciesRaw, genomes: [speciesRaw.genomes.find((g) => g.id === testedId)!], leaf_order: [0], merges: [] };
+
+    const withWinner = (winner: "scm" | "rf", slug: string): DatasetReport => ({
+      ...raw,
+      species_slug: slug,
+      splits: raw.splits.map((s) => ({
+        ...s,
+        learners: s.learners.map((l) =>
+          l.learner === "catalog" || l.metrics === null
+            ? l
+            : { ...l, metrics: { ...l.metrics, balanced_accuracy: l.learner === winner ? 0.99 : 0.7 } },
+        ),
+      })),
+    });
+
+    const mountLineage = async (r: DatasetReport) => {
+      vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ ...speciesOne, slug: r.species_slug }), { headers: { "Content-Type": "application/json" } }));
+      act(() => root?.unmount());
+      const host = document.createElement("div");
+      document.body.replaceChildren(host);
+      const mounted = createRoot(host);
+      root = mounted;
+      await act(async () => {
+        mounted.render(createElement(ThemeProvider, { children: createElement(LineageSection, { r }) }));
+      });
+      await act(async () => {
+        await new Promise((done) => setTimeout(done, 0));
+      });
+      return document.querySelector('[role="option"]')?.textContent ?? "";
+    };
+
+    const scmTip = await mountLineage(withWinner("scm", "scm-tip-species"));
+    expect(scmTip).toContain("Test model rule, Unverified.");
+    expect(scmTip).toContain("Final model,");
+    expect(scmTip).toContain(`fitted on all ${int(raw.counts.samples)} isolates`);
+
+    const rfTip = await mountLineage(withWinner("rf", "rf-tip-species"));
+    expect(rfTip).not.toContain("Test model rule,");
+    expect(rfTip).not.toContain("Final model,");
   });
 });

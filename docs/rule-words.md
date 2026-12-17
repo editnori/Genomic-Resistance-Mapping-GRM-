@@ -4,11 +4,13 @@ A set covering machine rule term is the presence or absence of one feature: a se
 
 A term names a marker. Its k-mers go with the lab calls in the dataset's isolates. A gene name or a catalog family in the words says where the k-mers lie or what they match. It does not say why they predict, and annotation does not establish mechanism.
 
+Every rule printed in the datasets table, dataset inspector and rule slide comes from the final model fitted on all isolates (`models.scm.rules`). Separate outer-fold models made the out-of-fold test predictions, and the web app labels the listed rules under "Final model" beside the test predictions while keeping the test model rule marked unverified.
+
 ## Where the words are written
 
 | Words | Written by | Changes when |
 | --- | --- | --- |
-| The Rule column of the datasets table, and its search text | `grm report`, into `scm_rules` of `index.json` (`report::rule_text` in `src/report.rs`) | a new release is built |
+| The Final model column of the datasets table, and its search text | `grm report`, into `scm_rules` of `index.json` (`report::rule_text` in `src/report.rs`) | a new release is built |
 | The note under a rule that names several catalog families | the web app, from the index's words | the app is deployed |
 | Each rule's heading and notes in the dataset inspector, and the rule slide's heading and notes | the web app, from the dataset's report (`web/src/data/derive/dataset.ts`) | the app is deployed |
 | The within-lineage sentences under the inspector's rules | the web app, from `web/src/data/lineage-control.json` | the app is deployed, for the release the table was computed on |

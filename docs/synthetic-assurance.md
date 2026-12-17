@@ -2,7 +2,7 @@
 
 Two integration test targets check the fold-mask and k-mer code against specifications computed inside the tests, using seeded synthetic integers and byte strings only. They call the public `grm` functions directly (`grm::learn::{fold_masks, training_folds, validate_folds}`, `grm::bits`, `grm::dna::KmerSpace`) and write every input and output as evidence for an independent oracle and for the offline Bend2 checks below. No genome, phenotype or report data is read.
 
-The full runs were recorded on 2026-10-27 against source commit 9f193bf (archive sha256 `2c32a295…a691a2`) with Rust 1.98.1, `--locked --offline`, in `/root/grm-synthetic-assurance-20261027-cont-yAuKsr` on Vast; its `receipts/VERDICT.md`, `final-results.json` and `output-files.sha256` are the authority for the numbers here. That folder is historical: it was on the Vast host, which was destroyed on 2026-10-31, and is no longer available. `src/` has not changed since that commit.
+The full runs were recorded on 2026-10-27 against source commit 9f193bf (archive sha256 `2c32a295…a691a2`) with Rust 1.98.1, `--locked --offline`, in `/root/grm-synthetic-assurance-20261027-cont-yAuKsr` on Vast; its `receipts/VERDICT.md`, `final-results.json` and `output-files.sha256` are the authority for the numbers here. That folder is historical: it was on the Vast host, which was destroyed on 2026-10-31, and is no longer available. Subsequent commits have modified `src/` (including a SWAR rewrite of `KmerSpace::reverse_complement` in `src/dna.rs`); running `scripts/synthetic-assurance/run-full.sh` verifies that current code reproduces `expected-release.sha256` byte for byte.
 
 ## Tests
 

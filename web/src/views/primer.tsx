@@ -335,7 +335,7 @@ export const primerSteps = (m: Manifest, ex: PrimerExample | null = primerExampl
           {ex === null ? null : (
             <p className="mt-2">
               {name} has {int(ex.row.features)} features.
-              {rule === undefined ? "" : ` One learner, the set covering machine (SCM), writes short yes-or-no rules; its first rule here is “${rule}”.`}
+              {rule === undefined ? "" : ` One learner, the set covering machine (SCM), writes short yes-or-no rules; its first final-model rule here is “${rule}” (fold rules used for test scores stay unverified).`}
             </p>
           )}
         </>

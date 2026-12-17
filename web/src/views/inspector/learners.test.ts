@@ -228,3 +228,47 @@ describe("offline intervals (X2)", () => {
     expect(render(randomOnly)).toContain("No lineage-held-out result: Fewer than 10 lineages");
   });
 });
+
+describe("final rule beside test prediction", () => {
+  it("shows the SCM test prediction, marks the test model rule unverified, and lists the final rule under Final model", () => {
+    const html = render(report);
+    const scmRandom = report.splits.find((s) => s.scheme === "random")!.learners.find((l) => l.learner === "scm")!.metrics!;
+    expect(html).toContain('data-rule-provenance=""');
+    expect(html).toContain(">Test prediction<");
+    expect(html).toContain(
+      `Set covering machine, random split: ${pct(scmRandom.balanced_accuracy)} balanced accuracy (${int(scmRandom.fn)} of ${int(scmRandom.tp + scmRandom.fn)} resistant called susceptible, ${int(scmRandom.fp)} of ${int(scmRandom.tn + scmRandom.fp)} susceptible called resistant).`,
+    );
+    expect(html).toContain(">Test model rule<");
+    expect(html).toContain(">Unverified<");
+    expect(html).toContain("This report did not save fold model rules");
+    expect(html).toContain(">Final model<");
+    expect(html).toContain(`fitted on all ${int(report.counts.samples)} isolates`);
+  });
+
+  it("keeps the test model rule marked unverified even when fold_models are present, with accurate wording", () => {
+    const withFolds: DatasetReport = {
+      ...report,
+      fold_models: { splits: [{ scheme: "random", scm: [{ kind: "disjunction", p: 1, rules: report.models.scm.rules.slice(0, 1) }] }] },
+    };
+    const html = render(withFolds);
+    expect(html).toContain(">Unverified<");
+    expect(html).toContain("Fold model rules are saved in this report, but this view does not compare them with the final model rule yet.");
+    expect(html).not.toContain("did not save fold model rules");
+  });
+
+  it("handles an empty final SCM rule list cleanly", () => {
+    const empty: DatasetReport = { ...report, models: { ...report.models, scm: { ...report.models.scm, rules: [] } } };
+    const html = render(empty);
+    expect(html).toContain(`No rule found (fitted on all ${int(report.counts.samples)} isolates).`);
+  });
+
+  it("phrases multi-rule conjunctions grammatically under Final model", () => {
+    const first = report.models.scm.rules[0]!;
+    const conj: DatasetReport = {
+      ...report,
+      models: { ...report.models, scm: { ...report.models.scm, kind: "conjunction", rules: [first, first] } },
+    };
+    const html = render(conj);
+    expect(html).toContain(`Calls resistant when all 2 rules hold (fitted on all ${int(report.counts.samples)} isolates):`);
+  });
+});

@@ -1,0 +1,576 @@
+{
+  "cohort": "CRyPTIC_M_tuberculosis",
+  "zero_sample_ids": true,
+  "quality_id_labels": {
+    "0": "HIGH",
+    "1": "MEDIUM",
+    "2": "LOW"
+  },
+  "plate_table_readings_by_quality_overall": {
+    "HIGH": 156746,
+    "MEDIUM": 26427,
+    "LOW": 45477
+  },
+  "plate_table_readings_by_drug_and_quality": {
+    "AMI": {
+      "HIGH": 12673,
+      "MEDIUM": 1917,
+      "LOW": 2460
+    },
+    "BDQ": {
+      "MEDIUM": 1921,
+      "HIGH": 11845,
+      "LOW": 3280
+    },
+    "CFZ": {
+      "HIGH": 11035,
+      "MEDIUM": 1920,
+      "LOW": 4093
+    },
+    "DLM": {
+      "HIGH": 11704,
+      "MEDIUM": 1919,
+      "LOW": 3425
+    },
+    "EMB": {
+      "LOW": 4532,
+      "HIGH": 10594,
+      "MEDIUM": 1920
+    },
+    "ETH": {
+      "HIGH": 12351,
+      "LOW": 2775,
+      "MEDIUM": 1920
+    },
+    "INH": {
+      "HIGH": 13501,
+      "LOW": 1626,
+      "MEDIUM": 1920
+    },
+    "KAN": {
+      "HIGH": 12986,
+      "MEDIUM": 1922,
+      "LOW": 2141
+    },
+    "LEV": {
+      "LOW": 4184,
+      "HIGH": 10942,
+      "MEDIUM": 1920
+    },
+    "LZD": {
+      "HIGH": 10110,
+      "MEDIUM": 1920,
+      "LOW": 5016
+    },
+    "MXF": {
+      "HIGH": 9452,
+      "LOW": 5675,
+      "MEDIUM": 1919
+    },
+    "PAS": {
+      "LOW": 2298,
+      "HIGH": 3271,
+      "MEDIUM": 1470
+    },
+    "RFB": {
+      "HIGH": 13945,
+      "LOW": 1184,
+      "MEDIUM": 1918
+    },
+    "RIF": {
+      "LOW": 2788,
+      "HIGH": 12337,
+      "MEDIUM": 1921
+    }
+  },
+  "dlm_readings_by_lab_plate_quality": [
+    {
+      "lab": "site.01",
+      "plate_design": "UKMYC5",
+      "quality": "MEDIUM",
+      "count": 1
+    },
+    {
+      "lab": "site.01",
+      "plate_design": "UKMYC6",
+      "quality": "HIGH",
+      "count": 74
+    },
+    {
+      "lab": "site.01",
+      "plate_design": "UKMYC6",
+      "quality": "LOW",
+      "count": 58
+    },
+    {
+      "lab": "site.01",
+      "plate_design": "UKMYC6",
+      "quality": "MEDIUM",
+      "count": 3
+    },
+    {
+      "lab": "site.02",
+      "plate_design": "UKMYC5",
+      "quality": "HIGH",
+      "count": 1080
+    },
+    {
+      "lab": "site.02",
+      "plate_design": "UKMYC5",
+      "quality": "LOW",
+      "count": 98
+    },
+    {
+      "lab": "site.02",
+      "plate_design": "UKMYC5",
+      "quality": "MEDIUM",
+      "count": 231
+    },
+    {
+      "lab": "site.02",
+      "plate_design": "UKMYC6",
+      "quality": "HIGH",
+      "count": 1123
+    },
+    {
+      "lab": "site.02",
+      "plate_design": "UKMYC6",
+      "quality": "LOW",
+      "count": 208
+    },
+    {
+      "lab": "site.02",
+      "plate_design": "UKMYC6",
+      "quality": "MEDIUM",
+      "count": 28
+    },
+    {
+      "lab": "site.03",
+      "plate_design": "UKMYC5",
+      "quality": "HIGH",
+      "count": 99
+    },
+    {
+      "lab": "site.03",
+      "plate_design": "UKMYC5",
+      "quality": "LOW",
+      "count": 3
+    },
+    {
+      "lab": "site.03",
+      "plate_design": "UKMYC5",
+      "quality": "MEDIUM",
+      "count": 2
+    },
+    {
+      "lab": "site.03",
+      "plate_design": "UKMYC6",
+      "quality": "HIGH",
+      "count": 1596
+    },
+    {
+      "lab": "site.03",
+      "plate_design": "UKMYC6",
+      "quality": "LOW",
+      "count": 62
+    },
+    {
+      "lab": "site.03",
+      "plate_design": "UKMYC6",
+      "quality": "MEDIUM",
+      "count": 11
+    },
+    {
+      "lab": "site.04",
+      "plate_design": "UKMYC5",
+      "quality": "HIGH",
+      "count": 955
+    },
+    {
+      "lab": "site.04",
+      "plate_design": "UKMYC5",
+      "quality": "LOW",
+      "count": 397
+    },
+    {
+      "lab": "site.04",
+      "plate_design": "UKMYC5",
+      "quality": "MEDIUM",
+      "count": 224
+    },
+    {
+      "lab": "site.04",
+      "plate_design": "UKMYC6",
+      "quality": "HIGH",
+      "count": 1
+    },
+    {
+      "lab": "site.04",
+      "plate_design": "UKMYC6",
+      "quality": "LOW",
+      "count": 2
+    },
+    {
+      "lab": "site.05",
+      "plate_design": "UKMYC5",
+      "quality": "HIGH",
+      "count": 1030
+    },
+    {
+      "lab": "site.05",
+      "plate_design": "UKMYC5",
+      "quality": "LOW",
+      "count": 42
+    },
+    {
+      "lab": "site.05",
+      "plate_design": "UKMYC5",
+      "quality": "MEDIUM",
+      "count": 5
+    },
+    {
+      "lab": "site.05",
+      "plate_design": "UKMYC6",
+      "quality": "HIGH",
+      "count": 1755
+    },
+    {
+      "lab": "site.05",
+      "plate_design": "UKMYC6",
+      "quality": "LOW",
+      "count": 614
+    },
+    {
+      "lab": "site.05",
+      "plate_design": "UKMYC6",
+      "quality": "MEDIUM",
+      "count": 5
+    },
+    {
+      "lab": "site.06",
+      "plate_design": "UKMYC5",
+      "quality": "HIGH",
+      "count": 510
+    },
+    {
+      "lab": "site.06",
+      "plate_design": "UKMYC5",
+      "quality": "LOW",
+      "count": 90
+    },
+    {
+      "lab": "site.06",
+      "plate_design": "UKMYC5",
+      "quality": "MEDIUM",
+      "count": 532
+    },
+    {
+      "lab": "site.06",
+      "plate_design": "UKMYC6",
+      "quality": "HIGH",
+      "count": 531
+    },
+    {
+      "lab": "site.06",
+      "plate_design": "UKMYC6",
+      "quality": "LOW",
+      "count": 671
+    },
+    {
+      "lab": "site.06",
+      "plate_design": "UKMYC6",
+      "quality": "MEDIUM",
+      "count": 31
+    },
+    {
+      "lab": "site.08",
+      "plate_design": "UKMYC5",
+      "quality": "HIGH",
+      "count": 630
+    },
+    {
+      "lab": "site.08",
+      "plate_design": "UKMYC5",
+      "quality": "LOW",
+      "count": 46
+    },
+    {
+      "lab": "site.08",
+      "plate_design": "UKMYC5",
+      "quality": "MEDIUM",
+      "count": 3
+    },
+    {
+      "lab": "site.08",
+      "plate_design": "UKMYC6",
+      "quality": "HIGH",
+      "count": 659
+    },
+    {
+      "lab": "site.08",
+      "plate_design": "UKMYC6",
+      "quality": "LOW",
+      "count": 163
+    },
+    {
+      "lab": "site.08",
+      "plate_design": "UKMYC6",
+      "quality": "MEDIUM",
+      "count": 8
+    },
+    {
+      "lab": "site.10",
+      "plate_design": "UKMYC5",
+      "quality": "HIGH",
+      "count": 712
+    },
+    {
+      "lab": "site.10",
+      "plate_design": "UKMYC5",
+      "quality": "LOW",
+      "count": 101
+    },
+    {
+      "lab": "site.10",
+      "plate_design": "UKMYC5",
+      "quality": "MEDIUM",
+      "count": 81
+    },
+    {
+      "lab": "site.10",
+      "plate_design": "UKMYC6",
+      "quality": "HIGH",
+      "count": 544
+    },
+    {
+      "lab": "site.10",
+      "plate_design": "UKMYC6",
+      "quality": "LOW",
+      "count": 460
+    },
+    {
+      "lab": "site.10",
+      "plate_design": "UKMYC6",
+      "quality": "MEDIUM",
+      "count": 12
+    },
+    {
+      "lab": "site.11",
+      "plate_design": "UKMYC5",
+      "quality": "MEDIUM",
+      "count": 100
+    },
+    {
+      "lab": "site.11",
+      "plate_design": "UKMYC6",
+      "quality": "HIGH",
+      "count": 5
+    },
+    {
+      "lab": "site.11",
+      "plate_design": "UKMYC6",
+      "quality": "LOW",
+      "count": 1
+    },
+    {
+      "lab": "site.11",
+      "plate_design": "UKMYC6",
+      "quality": "MEDIUM",
+      "count": 351
+    },
+    {
+      "lab": "site.14",
+      "plate_design": "UKMYC5",
+      "quality": "HIGH",
+      "count": 51
+    },
+    {
+      "lab": "site.14",
+      "plate_design": "UKMYC5",
+      "quality": "LOW",
+      "count": 17
+    },
+    {
+      "lab": "site.14",
+      "plate_design": "UKMYC6",
+      "quality": "HIGH",
+      "count": 139
+    },
+    {
+      "lab": "site.14",
+      "plate_design": "UKMYC6",
+      "quality": "LOW",
+      "count": 149
+    },
+    {
+      "lab": "site.14",
+      "plate_design": "UKMYC6",
+      "quality": "MEDIUM",
+      "count": 12
+    },
+    {
+      "lab": "site.16",
+      "plate_design": "UKMYC6",
+      "quality": "MEDIUM",
+      "count": 147
+    },
+    {
+      "lab": "site.17",
+      "plate_design": "UKMYC6",
+      "quality": "MEDIUM",
+      "count": 124
+    },
+    {
+      "lab": "site.20",
+      "plate_design": "UKMYC6",
+      "quality": "HIGH",
+      "count": 210
+    },
+    {
+      "lab": "site.20",
+      "plate_design": "UKMYC6",
+      "quality": "LOW",
+      "count": 243
+    },
+    {
+      "lab": "site.20",
+      "plate_design": "UKMYC6",
+      "quality": "MEDIUM",
+      "count": 8
+    }
+  ],
+  "dlm_mics_by_plate_design": {
+    "UKMYC5": {
+      "<=0.015": 5355,
+      "0.06": 375,
+      "0.03": 746,
+      "0.12": 142,
+      ">1": 74,
+      "(blank)": 283,
+      "1.0": 17,
+      "0.5": 27,
+      "0.25": 21
+    },
+    "UKMYC6": {
+      "<=0.008": 5245,
+      "0.03": 915,
+      "(blank)": 353,
+      "0.015": 2685,
+      ">0.5": 102,
+      "0.12": 169,
+      "0.06": 428,
+      "0.5": 50,
+      "0.25": 61
+    }
+  },
+  "inh_clean_table_counts": {
+    "S": 8794,
+    "I": 943,
+    "R": 6856
+  },
+  "inh_reuse_table_counts": {
+    "S": 6161,
+    "R": 5907,
+    "NA": 218
+  },
+  "inh_overlap_transitions": {
+    "S->S": 6161,
+    "I->R": 673,
+    "R->R": 5234
+  },
+  "inh_collapsed_intermediate_mics": {
+    "0.2": 366,
+    "0.4": 307
+  },
+  "inh_forensics_report_redacted": {
+    "schema": "grm-mic-forensics-v1",
+    "summary": {
+      "total_records": 16593,
+      "numeric_records": 16593,
+      "groups_audited": 2,
+      "strata_audited": 6,
+      "disc_zone_findings": 0,
+      "disc_zone_records": 0,
+      "scale_multiplier_findings": 0,
+      "scale_multiplier_records": 0,
+      "ordinal_sir_findings": 0,
+      "ordinal_sir_records": 0,
+      "implicit_ceiling_findings": 0,
+      "implicit_ceiling_records": 0,
+      "intermediate_collapse_detected": true,
+      "ecoff_high_jitter_risk": false,
+      "clean": false
+    },
+    "disc_zones": [],
+    "scale_multipliers": [],
+    "ordinal_sir_codes": [],
+    "implicit_ceilings": [],
+    "intermediate_collapse": {
+      "n_matched_samples": 12068,
+      "n_a_susceptible": 6161,
+      "n_a_intermediate": 673,
+      "n_a_resistant": 5234,
+      "n_b_susceptible": 6161,
+      "n_b_intermediate": 0,
+      "n_b_resistant": 5907,
+      "transitions": {
+        "s_to_s": 6161,
+        "s_to_i": 0,
+        "s_to_r": 0,
+        "i_to_s": 0,
+        "i_to_i": 0,
+        "i_to_r": 673,
+        "r_to_s": 0,
+        "r_to_i": 0,
+        "r_to_r": 5234
+      },
+      "n_i_collapsed_to_r": 673,
+      "n_i_collapsed_to_s": 0,
+      "n_i_preserved": 0,
+      "i_to_r_collapse_rate": 1.0,
+      "i_to_s_collapse_rate": 0.0,
+      "apparent_r_contamination_fraction": 0.11393262231251058,
+      "apparent_r_inflation_ratio": 1.1285823461979365,
+      "i_to_r_mic_median": 0.2,
+      "i_to_r_mic_min": 0.2,
+      "i_to_r_mic_max": 0.4,
+      "true_r_mic_median": 1.6,
+      "mic_separation_log2": 3.0,
+      "distinct_i_to_r_mics": [
+        0.2,
+        0.4
+      ],
+      "silent_i_to_r_collapse": true,
+      "silent_i_to_s_collapse": false,
+      "detected": true
+    },
+    "ecoff_jitter": {
+      "ecoff_log2": -3.321928094887362,
+      "ecoff_mg_l": 0.1,
+      "sigma_lab": 0.85,
+      "n_total": 16593,
+      "n_unresolvable_censored": 0,
+      "n_true_resistant": 7799,
+      "n_true_susceptible": 8794,
+      "n_within_1_dilution": 5759,
+      "fraction_within_1_dilution": 0.34707406737780994,
+      "observed_sd_log2": 3.2879016192862762,
+      "estimated_latent_sd_log2": 3.1761292571470254,
+      "true_resistance_rate": 0.47001747724944254,
+      "apparent_resistance_rate": 0.4776176886347144,
+      "expected_true_positive_rate": 0.45995932332692485,
+      "expected_false_positive_rate": 0.017658365307789515,
+      "expected_sensitivity": 0.9786004682605031,
+      "expected_wt_false_positive_rate": 0.033318769109864844,
+      "inflation_ratio": 1.0161700612278262,
+      "single_test_ppv": 0.96302824261332,
+      "dual_test_ppv": 0.9951863685636165,
+      "continuous_single_test_ppv": 0.9090876821803473,
+      "deconvolved_apparent_resistance_rate": 0.4699787842963035,
+      "deconvolved_inflation_ratio": 0.9999176776289992,
+      "deconvolved_single_test_ppv": 0.9915368556038081,
+      "deconvolved_dual_test_ppv": 0.9999354479307587,
+      "high_jitter_risk": false
+    }
+  }
+}

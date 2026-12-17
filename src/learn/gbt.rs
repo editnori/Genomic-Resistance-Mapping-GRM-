@@ -37,7 +37,7 @@
 //! rounding (`tie`).
 
 use super::sample_indices;
-use super::tie::{self, Tally, TieRule};
+use super::tie::{self, TieRule};
 use crate::bits::{BitMatrix, Bits};
 use crate::curate::Censor;
 use rand::SeedableRng;
@@ -462,6 +462,30 @@ fn masked_sums(mask: &[u64], row: &[u64], grad: &Grad) -> (f64, f64) {
     (gs, hs)
 }
 
+/// Keep partition ties separate from the exact-gain field in the legacy
+/// trace. A candidate above the pick can be tied without moving it.
+#[derive(Default)]
+struct Tally {
+    searched: u64,
+    differ_partition: u64,
+    splits: u64,
+    tied_splits: u64,
+}
+
+impl Tally {
+    fn node(&mut self, x: &BitMatrix, mask: &Bits, candidates: &[u32], pick: u32, lowest: u32) {
+        self.splits += 1;
+        self.differ_partition += u64::from(lowest != pick);
+        let tied = lowest != pick || {
+            let present = mask.and_slice(x.row(pick as usize));
+            candidates.iter().any(|&g| {
+                g > pick && tie::same_partition(mask.words(), x.row(g as usize), present.words())
+            })
+        };
+        self.tied_splits += u64::from(tied);
+    }
+}
+
 /// One tree. When `traced`, every searched node also finds the exact rule's
 /// pick and counts it in `tally`; the split follows `p.tie`.
 fn grow(
@@ -518,7 +542,9 @@ fn grow(
             });
             if traced {
                 tally.searched += 1;
-                tally.differ_partition += (lowest != best.map(|b| b.1)) as u64;
+                if let (Some((_, pick)), Some(lowest)) = (best, lowest) {
+                    tally.node(x, &mask, candidates, pick, lowest);
+                }
             }
             // The move is decided on the two groups alone. A lower feature
             // with the same groups has the same child sums in exact
@@ -764,7 +790,16 @@ fn fit_inner(
             max_depth: params.max_depth,
             rounds: Some(grown),
             trees: trees.iter().map(GTree::digest).collect(),
-            tally,
+            tally: tie::Tally {
+                searched: tally.searched,
+                differ_partition: tally.differ_partition,
+                ..Default::default()
+            },
+            split_ties: tie::SplitTies {
+                basis: tie::TieBasis::SamePartition,
+                splits: tally.splits,
+                tied_splits: tally.tied_splits,
+            },
         });
     }
     (
@@ -1245,6 +1280,45 @@ mod tests {
             let (traced, tally) = stump(&[1, 0, 2], tie, true);
             assert_eq!(plain.digest(), traced.digest(), "{tie:?}");
             assert_eq!((tally.searched, tally.differ_partition), (1, 1), "{tie:?}");
+        }
+    }
+
+    #[test]
+    fn traced_partition_ties_include_an_unchanged_pick_but_exclude_empty_searches() {
+        let (mut x, grad) = mirrored_gradients();
+        let duplicate = x.row(0).to_vec();
+        x.push_row(&duplicate);
+        let fit = Bits::from_indices(5, 0..4);
+        for rule in [TieRule::Float, TieRule::Exact] {
+            let params = GbtParams {
+                max_depth: 1,
+                tie: rule,
+                ..Default::default()
+            };
+            let mut tally = Tally::default();
+            let plain = grow(
+                &x,
+                &fit,
+                &grad,
+                &[3, 0],
+                &params,
+                false,
+                &mut Tally::default(),
+            );
+            let traced = grow(&x, &fit, &grad, &[3, 0], &params, true, &mut tally);
+            assert_eq!(plain.digest(), traced.digest());
+            assert_eq!(traced.nodes[0].feature, Some(0));
+            assert_eq!(
+                (tally.splits, tally.tied_splits, tally.differ_partition),
+                (1, 1, 0)
+            );
+            grow(&x, &fit, &grad, &[], &params, true, &mut tally);
+            assert_eq!((tally.searched, tally.splits, tally.tied_splits), (2, 1, 1));
+            grow(&x, &fit, &grad, &[0, 1, 2], &params, true, &mut tally);
+            assert_eq!(
+                (tally.splits, tally.tied_splits, tally.differ_partition),
+                (2, 2, 1)
+            );
         }
     }
 

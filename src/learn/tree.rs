@@ -92,9 +92,22 @@ pub fn fit_tree(x: &BitMatrix, y: &Bits, train: &Bits, params: &TreeParams) -> T
             rounds: None,
             trees: vec![tree.digest()],
             tally,
+            split_ties: split_ties(std::slice::from_ref(&tree), tally),
         });
     }
     tree
+}
+
+fn split_ties(trees: &[Tree], tally: Tally) -> tie::SplitTies {
+    tie::SplitTies {
+        basis: tie::TieBasis::BestExactGain,
+        splits: trees
+            .iter()
+            .flat_map(|t| &t.nodes)
+            .filter(|n| n.split.is_some())
+            .count() as u64,
+        tied_splits: tally.exact_tied,
+    }
 }
 
 /// One tree. When `traced`, every searched node finds both rules' picks and
@@ -480,6 +493,7 @@ pub fn fit_forest(x: &BitMatrix, y: &Bits, train: &Bits, params: &ForestParams) 
             rounds: None,
             trees: trees.iter().map(Tree::digest).collect(),
             tally,
+            split_ties: split_ties(&trees, tally),
         });
     }
     Forest { trees }
@@ -639,6 +653,20 @@ mod tests {
         for t in split {
             assert_eq!(t.nodes[0].split.as_ref().unwrap().feature, 0);
         }
+    }
+
+    #[test]
+    fn traced_split_counts_exclude_searches_that_kept_a_leaf() {
+        let (x, y, train) = mirrored_pair();
+        let mut tally = Tally::default();
+        let params = stump(TieRule::Float);
+        let tied = grow_tree(&x, &y, &train, &params, true, &mut tally);
+        let constant = BitMatrix::with_cols(x.cols);
+        let unsplit = grow_tree(&constant, &y, &train, &params, true, &mut tally);
+        assert_eq!(tally.searched, 2);
+        let counts = split_ties(&[tied, unsplit], tally);
+        assert_eq!(counts.basis, tie::TieBasis::BestExactGain);
+        assert_eq!((counts.splits, counts.tied_splits), (1, 1));
     }
 
     #[test]

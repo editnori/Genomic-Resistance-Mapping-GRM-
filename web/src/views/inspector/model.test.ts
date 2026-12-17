@@ -120,3 +120,18 @@ describe("the causal caveat and the within-lineage result", () => {
     expect(page).not.toContain("For rule 1 ");
   });
 });
+
+describe("final model heading and unverified test model rule", () => {
+  it("labels the SCM rules and decision tree as Final model and marks the test model rule unverified", () => {
+    const page = render(base);
+    expect(page).toContain("Final model · Set covering machine");
+    expect(page).toContain("Test model rule: Unverified. This report did not save fold model rules");
+    expect(page).toContain(`Final model · Decision tree (CART), depth ${base.models.cart_depth}`);
+
+    const withFolds: DatasetReport = {
+      ...base,
+      fold_models: { splits: [{ scheme: "random", scm: [{ kind: "disjunction", p: 1, rules: base.models.scm.rules.slice(0, 1) }] }] },
+    };
+    expect(render(withFolds)).toContain("Test model rule: Unverified. Fold model rules are saved in this report");
+  });
+});

@@ -441,10 +441,15 @@ export const datasetColumns = (markProvisional: boolean, current: number | undef
   },
   {
     id: "rule",
-    header: "Rule",
-    unit: "set covering machine",
+    header: "Final model",
+    unit: "SCM · test rule unverified",
     minWidth: DATASET_WIDTHS.ruleFloor,
-    tip: [{ term: "Set covering machine", text: "The learner a person can read: a short list of rules on pieces of DNA. The first rule shows here with how many more; a clipped rule opens in place, and the inspector places each rule's k-mers." }],
+    tip: [
+      {
+        term: "Final model",
+        text: "Set covering machine rules fitted on all isolates. Separate fold models made the Random and Lineage predictions; their rules stay unverified. Expand +N or click a clipped rule to read all of it.",
+      },
+    ],
     cell: (r) => <RuleCell rules={r.scm_rules} />,
   },
 ];
@@ -471,7 +476,8 @@ const ReadingNote = () => {
           Each row shows the best random-split learner. Random and Lineage are its balanced accuracy: the average of the share of resistant and the share of susceptible genomes it
           calls right, where 50% is a coin toss. Random tests it on genomes picked at random, most with close relatives in training; Lineage tests it on whole lineages of close
           relatives it never saw. VME is resistant genomes called susceptible (≤1.5%); ME is susceptible genomes called resistant (≤3%), limits adapted from FDA&apos;s 2009 guidance
-          for growth-based susceptibility test systems as a research screen.
+          for growth-based susceptibility test systems as a research screen. Final model lists the set covering machine&apos;s rules fitted on all isolates; separate fold models made
+          the Random and Lineage predictions, and their rules stay unverified.
         </p>
       ) : null}
     </div>
@@ -495,6 +501,9 @@ const TableKey = () => (
     </span>
     <span>
       <span className="font-medium text-blue">Catalog</span> within 2 points of Lineage, or ahead
+    </span>
+    <span>
+      <span className="font-medium text-ink">Final model</span> all-isolates SCM rule; test rule unverified
     </span>
     <ClassKey className="basis-full" />
   </p>
