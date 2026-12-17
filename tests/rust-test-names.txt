@@ -979,6 +979,7 @@ src/lib.rs learn::tie::tests::same_partition_sees_equal_and_mirrored_sides_only
 src/lib.rs learn::tie::tests::tally_counts_ties_at_the_best_exact_impurity
 src/lib.rs learn::tie::tests::tally_sorts_differences_into_ties_and_rounding_order
 src/lib.rs learn::tie::tests::the_count_bound_stops_a_fit_at_two_to_the_31
+src/lib.rs learn::tobit_mic::tests::asymmetric_bayes_vme_rule_math_and_monotonicity
 src/lib.rs learn::tobit_mic::tests::censoring_adaptive_reg_and_sigma_floor_prevent_open_tail_drift
 src/lib.rs learn::tobit_mic::tests::cli_spec_runner_supports_both_modes_and_breakpoint_shifts
 src/lib.rs learn::tobit_mic::tests::cody_erfc_erfcx_and_gaussian_tails_are_accurate_and_underflow_free
@@ -986,6 +987,7 @@ src/lib.rs learn::tobit_mic::tests::extreme_finite_tails_produce_zero_nans_and_f
 src/lib.rs learn::tobit_mic::tests::fit_tobit_quality_scales_ignores_out_of_mask_quality_codes
 src/lib.rs learn::tobit_mic::tests::interval_logprob_and_grad_matches_central_finite_differences
 src/lib.rs learn::tobit_mic::tests::interval_logprob_rejects_degenerate_infinite_intervals
+src/lib.rs learn::tobit_mic::tests::norm_inv_cdf_accuracy_and_tail_safety
 src/lib.rs learn::tobit_mic::tests::platt_calibration_brier_and_ece_helpers_are_monotone_and_accurate
 src/lib.rs learn::tobit_mic::tests::quality_scales_recover_heteroskedastic_noise_levels
 src/lib.rs learn::tobit_mic::tests::run_cli_spec_rejects_negative_tol_and_degenerate_intervals
@@ -1002,7 +1004,11 @@ src/lib.rs learn::tobit_mic::tests::tobit_re_detects_aliased_and_nested_site_lin
 src/lib.rs learn::tobit_mic::tests::tobit_re_reports_not_converged_when_max_iters_is_one
 src/lib.rs learn::tobit_mic::tests::tobit_re_reports_variance_floor_boundary_fits
 src/lib.rs learn::tobit_mic::tests::tobit_re_unseen_lineage_gets_exact_zero_offset_under_imbalanced_sizes
+src/lib.rs learn::tobit_mic::tests::truncated_normal_median_beats_hard_clamping_in_l1_mae
+src/lib.rs learn::tobit_mic::tests::truncated_normal_median_extreme_tail_stability
+src/lib.rs learn::tobit_mic::tests::truncated_normal_median_interiority_symmetry_and_fallbacks
 src/lib.rs learn::tobit_mic::tests::truncated_normal_moments_match_analytic_identities
+src/lib.rs learn::tobit_mic::tests::v17_1_opt_in_helpers_preserve_default_tobit_predictions
 src/lib.rs learn::tree::tests::a_traced_fit_is_the_untraced_fit_and_counts_its_nodes
 src/lib.rs learn::tree::tests::a_tree_digest_changes_with_any_node_field
 src/lib.rs learn::tree::tests::a_tree_draws_node_features_independently_of_its_subsample
@@ -1079,6 +1085,13 @@ src/lib.rs mic_forensics::tests::scale_multiplier_disambiguates_10x_vs_20x_using
 src/lib.rs mic_forensics::tests::scale_multiplier_without_baseline_prefers_10x_over_20x_and_uses_clinical_range
 src/lib.rs mic_forensics::tests::tsv_and_jsonl_round_trip_io
 src/lib.rs mic_forensics::tests::zone_diameter_contamination_detects_6_to_40_mm_and_spares_high_mic_broth
+src/lib.rs multidrug_qa::tests::empty_input_and_zero_id_guard_behave_cleanly
+src/lib.rs multidrug_qa::tests::tier1_same_class_sister_conflict_and_censoring_edge_cases
+src/lib.rs multidrug_qa::tests::tier2_and_tier3_edge_cases_censoring_class_averaging_and_diagnoses
+src/lib.rs multidrug_qa::tests::tier2_linkage_quarantine_and_bucket_asymmetry_diagnoses
+src/lib.rs multidrug_qa::tests::tier3_triage_routes_all_four_mutually_exclusive_buckets
+src/lib.rs multidrug_qa::tests::wt_centering_fallback_hierarchy_and_deduplication
+src/lib.rs multidrug_qa::tests::wt_centering_removes_study_platform_assay_floor_inflation
 src/lib.rs panels::tests::a_panel_reports_only_for_the_organisms_its_assay_names
 src/lib.rs panels::tests::bcid2_reads_a_carbapenemase_for_the_drugs_the_enzyme_hydrolyses
 src/lib.rs panels::tests::ctx_m_is_not_read_as_a_carbapenem_call

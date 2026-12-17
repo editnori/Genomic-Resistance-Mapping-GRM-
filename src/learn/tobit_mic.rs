@@ -4,15 +4,19 @@
 //!
 //! Pure Rust `f64` implementation with zero external numerical crates:
 //! - High-accuracy Gaussian primitives (`erfc`, `erfcx`, `norm_pdf`,
-//!   `norm_logpdf`, `norm_cdf`, `norm_logcdf`, `norm_logsf`) using Cody's (1969)
-//!   rational Chebyshev approximation, accurate to `< 1e-15` relative error
-//!   across the full `f64` range and deep tails (`|z| >= 30`) without underflow
-//!   or NaN.
+//!   `norm_logpdf`, `norm_cdf`, `norm_logcdf`, `norm_logsf`, `norm_inv_cdf`,
+//!   `norm_inv_logcdf`) using Cody's (1969) rational Chebyshev approximation
+//!   and Acklam's rational quantile approximation with Halley refinement,
+//!   accurate deep into both tails (`|z| >= 30`) without underflow or NaN.
 //! - Exact interval-censored Gaussian log-probability and analytic gradients
 //!   `(logp, d_mu, d_log_sigma)` supporting left-censored, right-censored,
 //!   interval-censored, and point-exact observations.
 //! - Exact conditional moments `(E[Y* | lo < Y* <= hi], Var[Y* | lo < Y* <= hi])`
-//!   for truncated normals with tail-stable clamping.
+//!   and opt-in L1-optimal closed-form truncated conditional median
+//!   (`truncated_normal_median`) for truncated normals with tail-stable clamping.
+//! - Opt-in asymmetric uncertainty-aware Bayes VME/ME decision calibration
+//!   (`asymmetric_bayes_vme_decision`) pairing `(mu, sigma)` with clinical
+//!   breakpoints and explicit VME-to-ME cost ratios.
 //! - L2-regularized interval-censored Tobit MLE (`TobitL2Model`, `fit_tobit_l2`,
 //!   `fit_tobit_l2_dense`) jointly optimizing `(intercept, weights, log_sigma)`
 //!   via deterministic L-BFGS with safeguarded Armijo backtracking.
@@ -69,6 +73,10 @@ pub const DEFAULT_CENSORING_REG_THRESHOLD: f64 = 0.60;
 /// Default lower and upper bounds on damped LOSO affine recalibration slope.
 pub const DEFAULT_CALIBRATION_SLOPE_MIN: f64 = 0.50;
 pub const DEFAULT_CALIBRATION_SLOPE_MAX: f64 = 1.50;
+
+/// Default symmetric VME-to-ME cost ratio (`1.0`, equal VME and ME weights)
+/// for [`asymmetric_bayes_vme_decision`].
+pub const DEFAULT_VME_WEIGHT: f64 = 1.0;
 const RE_VAR_MIN: f64 = 1e-6;
 const RE_VAR_MAX: f64 = 64.0;
 const RE_SD_BOUNDARY_MULT: f64 = 1.05;
@@ -284,6 +292,189 @@ pub fn norm_logsf(z: f64) -> f64 {
     norm_logcdf(-z)
 }
 
+// Acklam (2003) rational approximation constants for the standard normal quantile
+// function (`< 1.15e-9` relative error before Halley refinement, `< 1e-14` after).
+const ACKLAM_A: [f64; 6] = [
+    -3.969_683_028_665_376e+01,
+    2.209_460_984_245_205e+02,
+    -2.759_285_104_469_687e+02,
+    1.383_577_518_672_69e2,
+    -3.066_479_806_614_716e+01,
+    2.506_628_277_459_239e+00,
+];
+const ACKLAM_B: [f64; 5] = [
+    -5.447_609_879_822_406e+01,
+    1.615_858_368_580_409e+02,
+    -1.556_989_798_598_866e+02,
+    6.680_131_188_771_972e+01,
+    -1.328_068_155_288_572e+01,
+];
+const ACKLAM_C: [f64; 6] = [
+    -7.784_894_002_430_293e-03,
+    -3.223_964_580_411_365e-01,
+    -2.400_758_277_161_838e+00,
+    -2.549_732_539_343_734e+00,
+    4.374_664_141_464_968e+00,
+    2.938_163_982_698_783e+00,
+];
+const ACKLAM_D: [f64; 4] = [
+    7.784_695_709_041_462e-03,
+    3.224_671_290_700_398e-01,
+    2.445_134_137_142_996e+00,
+    3.754_408_661_907_416e+00,
+];
+const ACKLAM_P_LOW: f64 = 0.02425;
+
+/// Left-half inverse standard normal CDF `Phi^{-1}(p)` for `0.0 < p <= 0.5`.
+fn norm_inv_cdf_left(p: f64) -> f64 {
+    if p == 0.5 {
+        return 0.0;
+    }
+    if p < 1e-12 {
+        return norm_inv_logcdf(p.ln());
+    }
+    let mut z = if p < ACKLAM_P_LOW {
+        let q = (-2.0 * p.ln()).sqrt();
+        let num = ((((ACKLAM_C[0] * q + ACKLAM_C[1]) * q + ACKLAM_C[2]) * q + ACKLAM_C[3]) * q
+            + ACKLAM_C[4])
+            * q
+            + ACKLAM_C[5];
+        let den = (((ACKLAM_D[0] * q + ACKLAM_D[1]) * q + ACKLAM_D[2]) * q + ACKLAM_D[3]) * q + 1.0;
+        num / den
+    } else {
+        let q = p - 0.5;
+        let r = q * q;
+        let num = (((((ACKLAM_A[0] * r + ACKLAM_A[1]) * r + ACKLAM_A[2]) * r + ACKLAM_A[3]) * r
+            + ACKLAM_A[4])
+            * r
+            + ACKLAM_A[5])
+            * q;
+        let den = ((((ACKLAM_B[0] * r + ACKLAM_B[1]) * r + ACKLAM_B[2]) * r + ACKLAM_B[3]) * r
+            + ACKLAM_B[4])
+            * r
+            + 1.0;
+        num / den
+    };
+    // Halley refinement against Cody's 15-digit `norm_cdf` / `norm_pdf`.
+    for _ in 0..2 {
+        let err = norm_cdf(z) - p;
+        let pdf = norm_pdf(z);
+        if pdf == 0.0 || !err.is_finite() {
+            break;
+        }
+        let u = err / pdf;
+        let denom = 1.0 + 0.5 * z * u;
+        if denom > 0.25 && denom.is_finite() {
+            z -= u / denom;
+        } else {
+            z -= u;
+        }
+    }
+    z
+}
+
+/// Inverse standard normal log-CDF solving `norm_logcdf(z) = log_p` for
+/// `log_p <= 0.0`, accurate deep into the tails (`|z| >= 30`) where
+/// `exp(log_p)` would underflow to `0.0`.
+pub fn norm_inv_logcdf(log_p: f64) -> f64 {
+    if log_p.is_nan() || log_p > 0.0 {
+        return f64::NAN;
+    }
+    if log_p == 0.0 {
+        return f64::INFINITY;
+    }
+    if log_p == f64::NEG_INFINITY {
+        return f64::NEG_INFINITY;
+    }
+    if log_p == -LN_2 {
+        return 0.0;
+    }
+    if log_p > -LN_2 {
+        let q = -log_p.exp_m1();
+        return if q > 0.0 && q < 0.5 {
+            -norm_inv_cdf_left(q)
+        } else if q == 0.0 {
+            f64::INFINITY
+        } else {
+            0.0
+        };
+    }
+    if log_p >= -27.0 {
+        return norm_inv_cdf_left(log_p.exp());
+    }
+
+    // Asymptotic initialization + Halley refinement in log-CDF space.
+    let t = -2.0 * log_p;
+    let mut z = if t.is_finite() {
+        let inner = t - t.ln() - LN_2PI;
+        if inner > 1.0 {
+            -inner.sqrt()
+        } else {
+            -t.sqrt()
+        }
+    } else {
+        -(-log_p).sqrt() * std::f64::consts::SQRT_2
+    };
+    for _ in 0..8 {
+        let f = norm_logcdf(z) - log_p;
+        if !f.is_finite() || f == 0.0 {
+            break;
+        }
+        let r = inv_mills_left(z);
+        if r <= 0.0 || !r.is_finite() {
+            break;
+        }
+        let dz = f / r;
+        let excess = if z < -30.0 {
+            inv_mills_excess(-z)
+        } else {
+            (z + r).max(0.0)
+        };
+        let denom = 1.0 + 0.5 * dz * excess;
+        let step = if denom > 0.25 && denom.is_finite() {
+            dz / denom
+        } else {
+            dz
+        };
+        let z_next = z - step;
+        if !z_next.is_finite() {
+            break;
+        }
+        let done = step.abs() <= 1e-14 * z.abs().max(1.0);
+        z = z_next;
+        if done {
+            break;
+        }
+    }
+    z
+}
+
+/// Inverse standard normal cumulative distribution function `Phi^{-1}(p)` using
+/// Acklam's rational approximation refined with Halley iterations against Cody's
+/// 15-digit `norm_cdf` (and log-space refinement in deep tails), achieving
+/// `< 1e-13` error across `[1e-12, 1 - 1e-12]` and remaining finite with zero
+/// `NaN`/`inf` for all `0.0 < p < 1.0`.
+#[inline]
+pub fn norm_inv_cdf(p: f64) -> f64 {
+    if p.is_nan() || !(0.0..=1.0).contains(&p) {
+        return f64::NAN;
+    }
+    if p == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if p == 1.0 {
+        return f64::INFINITY;
+    }
+    if p == 0.5 {
+        return 0.0;
+    }
+    if p < 0.5 {
+        norm_inv_cdf_left(p)
+    } else {
+        -norm_inv_cdf_left(1.0 - p)
+    }
+}
+
 /// Computes `ln(1 - exp(-u))` accurately for any `u > 0` (Maechler 2012).
 #[inline]
 fn log1mexp(u: f64) -> f64 {
@@ -405,6 +596,274 @@ pub fn prob_ge(mu: f64, sigma: f64, threshold_log2: f64) -> f64 {
         "sigma must be finite and positive"
     );
     norm_cdf((mu - threshold_log2) / sigma)
+}
+
+/// Structured output of the opt-in asymmetric uncertainty-aware Bayes VME/ME
+/// decision rule for `Y* ~ N(mu, sigma^2)` at a clinical log2 breakpoint.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AsymmetricBayesDecision {
+    /// Posterior probability of resistance `P(Y* >= breakpoint_log2 | mu, sigma)`.
+    pub p_resistant: f64,
+    /// Bayes-optimal resistant call (`p_resistant >= prob_threshold`).
+    pub is_resistant: bool,
+    /// Bayes probability cutoff `1 / (1 + vme_weight)`.
+    pub prob_threshold: f64,
+    /// Applied VME-to-ME cost ratio (`vme_weight > 0`; `1.0` = symmetric).
+    pub vme_weight: f64,
+    /// Nominal clinical breakpoint in log2 dilutions.
+    pub breakpoint_log2: f64,
+    /// Effective uncertainty-shifted location threshold on `mu`:
+    /// `breakpoint_log2 + sigma * Phi^{-1}(1 / (1 + vme_weight))`.
+    pub effective_threshold_log2: f64,
+}
+
+/// Opt-in asymmetric uncertainty-aware Bayes VME/ME decision rule.
+///
+/// Given predictive latent log2 MIC parameters `(mu, sigma)`, clinical
+/// `breakpoint_log2`, and asymmetric cost ratio `vme_weight = C_VME / C_ME`
+/// (`vme_weight > 0`; default `1.0`, values `> 1.0` penalize missed Resistant
+/// calls more heavily than false Resistant calls), computes:
+/// - `p_resistant = 1 - Phi((breakpoint_log2 - mu) / sigma) = Phi((mu - breakpoint_log2) / sigma)`
+/// - `prob_threshold = 1 / (1 + vme_weight)`
+/// - `is_resistant = p_resistant >= prob_threshold`
+/// - `effective_threshold_log2 = breakpoint_log2 + sigma * Phi^{-1}(prob_threshold)`
+///
+/// Under higher predictive uncertainty `sigma` (e.g., unseen lineages or OOD
+/// studies), `vme_weight > 1.0` smoothly shifts `effective_threshold_log2`
+/// below `breakpoint_log2`, counteracting OOD tail compression without
+/// retraining the underlying Tobit model.
+pub fn asymmetric_bayes_vme_decision(
+    mu: f64,
+    sigma: f64,
+    breakpoint_log2: f64,
+    vme_weight: f64,
+) -> AsymmetricBayesDecision {
+    assert!(mu.is_finite(), "mu must be finite");
+    assert!(
+        sigma.is_finite() && sigma > 0.0,
+        "sigma must be finite and positive"
+    );
+    assert!(
+        breakpoint_log2.is_finite(),
+        "breakpoint_log2 must be finite"
+    );
+    assert!(
+        vme_weight.is_finite() && vme_weight > 0.0,
+        "vme_weight must be finite and positive"
+    );
+    let p_resistant = prob_ge(mu, sigma, breakpoint_log2);
+    let prob_threshold = 1.0 / (1.0 + vme_weight);
+    let z_thr = norm_inv_cdf(prob_threshold);
+    let effective_threshold_log2 = breakpoint_log2 + sigma * z_thr;
+    let is_resistant = p_resistant >= prob_threshold;
+    AsymmetricBayesDecision {
+        p_resistant,
+        is_resistant,
+        prob_threshold,
+        vme_weight,
+        breakpoint_log2,
+        effective_threshold_log2,
+    }
+}
+
+/// Batch helper evaluating [`asymmetric_bayes_vme_decision`] over parallel
+/// `(mu, sigmas)` slices.
+pub fn asymmetric_bayes_vme_decisions(
+    mu: &[f64],
+    sigmas: &[f64],
+    breakpoint_log2: f64,
+    vme_weight: f64,
+) -> Vec<AsymmetricBayesDecision> {
+    assert_eq!(mu.len(), sigmas.len(), "mu and sigmas lengths must match");
+    mu.iter()
+        .zip(sigmas)
+        .map(|(&m, &s)| asymmetric_bayes_vme_decision(m, s, breakpoint_log2, vme_weight))
+        .collect()
+}
+
+/// Cancellation-free log survival ratio `ln(Phi(-t1) / Phi(-(t1 + d)))` for
+/// deep right-tail `t1 > 30.0` and offset `d >= 0.0`.
+#[inline]
+fn deep_tail_log_ratio(t1: f64, d: f64) -> f64 {
+    let t2 = t1 + d;
+    let r1 = inv_mills_right(t1);
+    let e1 = inv_mills_excess(t1);
+    let e2 = inv_mills_excess(t2);
+    let mill_log = ((d + e2 - e1) / r1).max(-0.5).ln_1p();
+    d * (t1 + 0.5 * d) + mill_log
+}
+
+/// Solves for the exact standardized median offset `delta in (0, w)` of
+/// `Z | t1 <= Z <= t1 + w` when `t1 > 30.0` (`w = +inf` allowed for one-sided
+/// truncation), without subtracting large log-tail probabilities.
+fn deep_right_tail_median_offset(t1: f64, w: f64) -> f64 {
+    if !t1.is_finite() || w <= 0.0 {
+        return 0.0;
+    }
+    let target = if !w.is_finite() {
+        LN_2
+    } else {
+        let u = deep_tail_log_ratio(t1, w);
+        if !u.is_finite() || u > 50.0 {
+            LN_2
+        } else {
+            -(0.5 * (-u).exp_m1()).ln_1p()
+        }
+    };
+    let disc = (t1 * t1 + 2.0 * target).sqrt();
+    let mut delta = if disc.is_finite() {
+        (2.0 * target) / (t1 + disc)
+    } else {
+        target / t1
+    };
+    if w.is_finite() {
+        delta = delta.clamp(0.0, w);
+    } else {
+        delta = delta.max(0.0);
+    }
+
+    let mut lo_d: f64 = 0.0;
+    let mut hi_d = w;
+    for _ in 0..8 {
+        let g = deep_tail_log_ratio(t1, delta);
+        if !g.is_finite() {
+            break;
+        }
+        let err = g - target;
+        if err < 0.0 {
+            lo_d = lo_d.max(delta);
+        } else {
+            hi_d = hi_d.min(delta);
+        }
+        if err.abs() <= 1e-14 * target.max(1.0) {
+            break;
+        }
+        let gp = inv_mills_right(t1 + delta);
+        if gp <= 0.0 || !gp.is_finite() {
+            break;
+        }
+        let mut cand = delta - err / gp;
+        if !cand.is_finite() || cand <= lo_d || (hi_d.is_finite() && cand >= hi_d) {
+            if hi_d.is_finite() {
+                cand = 0.5 * (lo_d + hi_d);
+            } else {
+                break;
+            }
+        }
+        let done = (cand - delta).abs() <= 1e-14 * delta.abs().max(1e-15);
+        delta = cand;
+        if done {
+            break;
+        }
+    }
+    if w.is_finite() {
+        delta.clamp(0.0, w)
+    } else {
+        delta.max(0.0)
+    }
+}
+
+/// Opt-in L1-optimal closed-form **Truncated Conditional Median** for a latent
+/// normal variable `Y* ~ N(mu, sigma^2)` conditioned on measurable plate bounds
+/// `lo <= Y* <= hi`:
+///
+/// `y_hat_exact = mu + sigma * Phi^{-1}(0.5 * (Phi((lo - mu)/sigma) + Phi((hi - mu)/sigma)))`
+///
+/// Numerically stable across central, narrow, one-sided, and extreme same-tail
+/// regimes (`|z| >= 30`) via complementary-tail symmetry reflection and
+/// log-space inverse-CDF refinement (never returning `NaN`/`inf` for finite
+/// inputs). Falls back cleanly to clamped `mu` when `sigma <= 0`, `!sigma.is_finite()`,
+/// or `lo >= hi`.
+///
+/// Use this opt-in point estimator strictly for on-scale measurable well point
+/// prediction; keep unclamped `(mu, sigma)` intact for censored NLL, conformal
+/// intervals, and breakpoint exceedance `P(Y* >= breakpoint)`.
+pub fn truncated_normal_median(lo: f64, hi: f64, mu: f64, sigma: f64) -> f64 {
+    if mu.is_nan() || lo.is_nan() || hi.is_nan() || sigma.is_nan() {
+        return f64::NAN;
+    }
+    if lo >= hi {
+        if lo == hi {
+            return if lo.is_finite() { lo } else { mu };
+        }
+        return mu.clamp(hi, lo);
+    }
+    if !mu.is_finite() || !sigma.is_finite() || sigma <= 0.0 {
+        return mu.clamp(lo, hi);
+    }
+
+    let lo_inf = lo.is_infinite() && lo.is_sign_negative();
+    let hi_inf = hi.is_infinite() && hi.is_sign_positive();
+    if lo_inf && hi_inf {
+        return mu;
+    }
+    if lo_inf {
+        let b = (hi - mu) / sigma;
+        if b < -30.0 {
+            let delta = deep_right_tail_median_offset(-b, f64::INFINITY);
+            let y = hi - sigma * delta;
+            return if y.is_finite() { y.min(hi) } else { hi };
+        }
+        let log_m = norm_logcdf(b) - LN_2;
+        return (mu + sigma * norm_inv_logcdf(log_m)).min(hi);
+    }
+    if hi_inf {
+        let a = (lo - mu) / sigma;
+        if a > 30.0 {
+            let delta = deep_right_tail_median_offset(a, f64::INFINITY);
+            let y = lo + sigma * delta;
+            return if y.is_finite() { y.max(lo) } else { lo };
+        }
+        let log_sf = norm_logsf(a) - LN_2;
+        return (mu - sigma * norm_inv_logcdf(log_sf)).max(lo);
+    }
+
+    let a = (lo - mu) / sigma;
+    let b = (hi - mu) / sigma;
+    let w = (hi - lo) / sigma;
+    if !a.is_finite() || !b.is_finite() || !w.is_finite() {
+        return mu.clamp(lo, hi);
+    }
+    if a > 30.0 {
+        let delta = deep_right_tail_median_offset(a, w);
+        let y = lo + sigma * delta;
+        return if y.is_finite() { y.clamp(lo, hi) } else { lo };
+    }
+    if b < -30.0 {
+        let delta = deep_right_tail_median_offset(-b, w);
+        let y = hi - sigma * delta;
+        return if y.is_finite() { y.clamp(lo, hi) } else { hi };
+    }
+    if w < 1e-5 {
+        let m = 0.5 * (a + b);
+        let z_med = (m - 0.125 * m * w * w).clamp(a, b);
+        return (mu + sigma * z_med).clamp(lo, hi);
+    }
+    if b <= 0.0 {
+        let lc_a = norm_logcdf(a);
+        let lc_b = norm_logcdf(b);
+        let log_m = lc_b + (lc_a - lc_b).exp().ln_1p() - LN_2;
+        let z_med = norm_inv_logcdf(log_m).clamp(a, b);
+        return (mu + sigma * z_med).clamp(lo, hi);
+    }
+    if a >= 0.0 {
+        let ls_a = norm_logsf(a);
+        let ls_b = norm_logsf(b);
+        let log_sf = ls_a + (ls_b - ls_a).exp().ln_1p() - LN_2;
+        let z_med = (-norm_inv_logcdf(log_sf)).clamp(a, b);
+        return (mu + sigma * z_med).clamp(lo, hi);
+    }
+
+    // Straddling zero (`a < 0.0 < b`): `p_mid` is guaranteed in `(0.25, 0.75)`.
+    let xa = -a * FRAC_1_SQRT_2;
+    let xb = b * FRAC_1_SQRT_2;
+    let p_mid = if xa <= CODY_THRESH && xb <= CODY_THRESH {
+        0.5 + 0.25 * (cody_erf_small(xb) - cody_erf_small(xa))
+    } else {
+        0.5 + 0.25 * (erfc(xa) - erfc(xb))
+    };
+    let z_med = norm_inv_cdf(p_mid).clamp(a, b);
+    (mu + sigma * z_med).clamp(lo, hi)
 }
 
 /// Log-probability and analytic gradients `(logp, d_mu, d_log_sigma)` of a
@@ -1253,6 +1712,61 @@ impl TobitL2Model {
         self.predict_mu_dense(x)
             .into_iter()
             .map(|mu| prob_ge(mu, self.sigma, threshold_log2))
+            .collect()
+    }
+
+    /// Opt-in L1-optimal truncated conditional median point predictions inside
+    /// measurable plate bounds `[plate_lo, plate_hi]` on a `BitMatrix`,
+    /// leaving unclamped `predict_mu` and `predict_prob_ge` unchanged.
+    pub fn predict_truncated_median(
+        &self,
+        x: &BitMatrix,
+        plate_lo: f64,
+        plate_hi: f64,
+    ) -> Vec<f64> {
+        self.predict_mu(x)
+            .into_iter()
+            .map(|mu| truncated_normal_median(plate_lo, plate_hi, mu, self.sigma))
+            .collect()
+    }
+
+    /// Opt-in L1-optimal truncated conditional median point predictions inside
+    /// measurable plate bounds `[plate_lo, plate_hi]` on a dense matrix.
+    pub fn predict_truncated_median_dense(
+        &self,
+        x: &[Vec<f64>],
+        plate_lo: f64,
+        plate_hi: f64,
+    ) -> Vec<f64> {
+        self.predict_mu_dense(x)
+            .into_iter()
+            .map(|mu| truncated_normal_median(plate_lo, plate_hi, mu, self.sigma))
+            .collect()
+    }
+
+    /// Opt-in asymmetric uncertainty-aware Bayes VME/ME decisions on a `BitMatrix`.
+    pub fn predict_asymmetric_bayes_decisions(
+        &self,
+        x: &BitMatrix,
+        breakpoint_log2: f64,
+        vme_weight: f64,
+    ) -> Vec<AsymmetricBayesDecision> {
+        self.predict_mu(x)
+            .into_iter()
+            .map(|mu| asymmetric_bayes_vme_decision(mu, self.sigma, breakpoint_log2, vme_weight))
+            .collect()
+    }
+
+    /// Opt-in asymmetric uncertainty-aware Bayes VME/ME decisions on a dense matrix.
+    pub fn predict_asymmetric_bayes_decisions_dense(
+        &self,
+        x: &[Vec<f64>],
+        breakpoint_log2: f64,
+        vme_weight: f64,
+    ) -> Vec<AsymmetricBayesDecision> {
+        self.predict_mu_dense(x)
+            .into_iter()
+            .map(|mu| asymmetric_bayes_vme_decision(mu, self.sigma, breakpoint_log2, vme_weight))
             .collect()
     }
 
@@ -2383,6 +2897,60 @@ impl CrossedReTobitModel {
             .into_iter()
             .zip(quality_codes)
             .map(|(mu, &q)| prob_ge(mu, self.marginal_sigma_for_quality(q), threshold_log2))
+            .collect()
+    }
+
+    /// Opt-in L1-optimal truncated conditional median population predictions
+    /// inside measurable plate bounds `[plate_lo, plate_hi]` (using
+    /// `marginal_sigma_for_quality` when `quality_codes` is provided, else
+    /// `marginal_sigma()`), leaving unclamped `predict_population_mu` unchanged.
+    pub fn predict_population_truncated_median(
+        &self,
+        x_fixed: &[Vec<f64>],
+        quality_codes: Option<&[usize]>,
+        plate_lo: f64,
+        plate_hi: f64,
+    ) -> Vec<f64> {
+        if let Some(qs) = quality_codes {
+            assert_eq!(x_fixed.len(), qs.len());
+        }
+        let mu_pop = self.predict_population_mu(x_fixed);
+        mu_pop
+            .into_iter()
+            .enumerate()
+            .map(|(i, mu)| {
+                let sigma = match quality_codes {
+                    Some(qs) => self.marginal_sigma_for_quality(qs[i]),
+                    None => self.marginal_sigma(),
+                };
+                truncated_normal_median(plate_lo, plate_hi, mu, sigma)
+            })
+            .collect()
+    }
+
+    /// Opt-in asymmetric uncertainty-aware Bayes VME/ME population decisions
+    /// marginalized over site and lineage random effects.
+    pub fn predict_population_asymmetric_bayes_decisions(
+        &self,
+        x_fixed: &[Vec<f64>],
+        quality_codes: Option<&[usize]>,
+        breakpoint_log2: f64,
+        vme_weight: f64,
+    ) -> Vec<AsymmetricBayesDecision> {
+        if let Some(qs) = quality_codes {
+            assert_eq!(x_fixed.len(), qs.len());
+        }
+        let mu_pop = self.predict_population_mu(x_fixed);
+        mu_pop
+            .into_iter()
+            .enumerate()
+            .map(|(i, mu)| {
+                let sigma = match quality_codes {
+                    Some(qs) => self.marginal_sigma_for_quality(qs[i]),
+                    None => self.marginal_sigma(),
+                };
+                asymmetric_bayes_vme_decision(mu, sigma, breakpoint_log2, vme_weight)
+            })
             .collect()
     }
 }
@@ -3988,6 +4556,56 @@ impl TobitCalibration {
             hi80: y_cal + half80,
             lo90: y_cal - half90,
             hi90: y_cal + half90,
+            prob_r,
+            call_r,
+        }
+    }
+
+    /// Opt-in L1-optimal truncated conditional median point recalibration inside
+    /// `[self.plate_lo, self.plate_hi]`, avoiding hard boundary pinning while
+    /// leaving default [`Self::recalibrate_point`] unchanged.
+    #[inline]
+    pub fn recalibrate_point_truncated_median(&self, mu_raw: f64, sigma_raw: f64) -> f64 {
+        let y_lin = self.slope * mu_raw + self.intercept;
+        let sigma_eff = if sigma_raw.is_finite() && sigma_raw > 0.0 {
+            sigma_raw.max(self.min_sigma_eff)
+        } else {
+            self.sigma_eff.max(self.min_sigma_eff)
+        };
+        truncated_normal_median(self.plate_lo, self.plate_hi, y_lin, sigma_eff)
+    }
+
+    /// Opt-in post-hoc calibration variant using [`truncated_normal_median`] for
+    /// the on-scale point estimate `y_cal` inside `[plate_lo, plate_hi]`, while
+    /// preserving unclamped `y_unclamped = Some(slope * mu_raw + intercept)`,
+    /// `sigma_eff`, conformal predictive bands, and unclamped Platt S/R
+    /// probabilities & calls.
+    pub fn apply_truncated_median(&self, mu_raw: f64, sigma_raw: f64) -> CalibratedPrediction {
+        let y_lin = self.slope * mu_raw + self.intercept;
+        let sigma_eff = if sigma_raw.is_finite() && sigma_raw > 0.0 {
+            sigma_raw.max(self.min_sigma_eff)
+        } else {
+            self.sigma_eff.max(self.min_sigma_eff)
+        };
+        let y_cal = truncated_normal_median(self.plate_lo, self.plate_hi, y_lin, sigma_eff);
+        let half80 = self.q80 * sigma_eff;
+        let half90 = self.q90 * sigma_eff;
+        let (prob_r, call_r) = match &self.platt {
+            Some(platt) => {
+                let p = platt.predict_prob(y_lin);
+                (Some(p), Some(p >= platt.threshold_p))
+            }
+            None => (None, None),
+        };
+        CalibratedPrediction {
+            mu_raw,
+            y_cal,
+            y_unclamped: Some(y_lin),
+            sigma_eff,
+            lo80: y_lin - half80,
+            hi80: y_lin + half80,
+            lo90: y_lin - half90,
+            hi90: y_lin + half90,
             prob_r,
             call_r,
         }
@@ -7951,5 +8569,457 @@ mod tests {
         let neg_t = vec![false, false, false, true, true, true];
         let (w_neg, _) = fit_monotone_platt(&neg_y, &neg_t, 1e-2, 0.0, 1.0);
         assert!(w_neg >= 0.0, "monotone Platt violated w >= 0: {w_neg}");
+    }
+
+    #[test]
+    fn norm_inv_cdf_accuracy_and_tail_safety() {
+        assert_eq!(norm_inv_cdf(0.5), 0.0);
+        assert_eq!(norm_inv_cdf(0.0), f64::NEG_INFINITY);
+        assert_eq!(norm_inv_cdf(1.0), f64::INFINITY);
+        assert!(norm_inv_cdf(f64::NAN).is_nan());
+        assert!(norm_inv_cdf(-1e-6).is_nan());
+        assert!(norm_inv_cdf(1.0 + 1e-6).is_nan());
+
+        // Dense grid across [1e-12, 1 - 1e-12] verifying < 1e-9 accuracy (in fact < 1e-12).
+        let probs = [
+            1e-12,
+            1e-11,
+            1e-10,
+            1e-9,
+            1e-8,
+            1e-6,
+            1e-4,
+            1e-3,
+            0.01,
+            0.02424,
+            0.02425,
+            0.02426,
+            0.05,
+            0.1,
+            0.25,
+            0.4,
+            0.5,
+            0.6,
+            0.75,
+            0.9,
+            0.95,
+            0.97575,
+            0.99,
+            1.0 - 1e-4,
+            1.0 - 1e-6,
+            1.0 - 1e-8,
+            1.0 - 1e-10,
+            1.0 - 1e-12,
+        ];
+        let mut prev_z = f64::NEG_INFINITY;
+        for &p in &probs {
+            let z = norm_inv_cdf(p);
+            assert!(z.is_finite(), "norm_inv_cdf({p:e}) was not finite: {z}");
+            assert!(z > prev_z, "norm_inv_cdf not strictly monotone at {p:e}");
+            prev_z = z;
+            // Exact mathematical accuracy check without `1.0 - small` cancellation in the oracle.
+            let prob_err = if p <= 0.5 {
+                (norm_cdf(z) - p).abs()
+            } else {
+                (0.5 * erfc(z * FRAC_1_SQRT_2) - (1.0 - p)).abs()
+            };
+            let z_err = prob_err / norm_pdf(z);
+            assert!(
+                z_err < 1e-12,
+                "norm_inv_cdf({p:e}) z-equivalent error {z_err:e} >= 1e-12 (z={z})"
+            );
+            // Exact bit-for-bit antisymmetry for representable complementary pairs `p_exact + q == 1.0`.
+            if p < 0.5 {
+                let q = 1.0 - p;
+                let p_exact = 1.0 - q;
+                let sym = norm_inv_cdf(q);
+                assert_eq!(
+                    norm_inv_cdf(p_exact),
+                    -sym,
+                    "antisymmetry broken at complementary pair ({p_exact:e}, {q:e})"
+                );
+            }
+        }
+
+        // Round-trip accuracy across z in [-6.5, 6.5]:
+        // Left tail (z <= 0) has full 53-bit mantissa; right tail above z ~ 5.5 is bounded by
+        // IEEE-754 f64 quantization of `norm_cdf(z)` near 1.0 (`eps / phi(z)`).
+        for k in -65..=65 {
+            let z = k as f64 * 0.1;
+            let p = norm_cdf(z);
+            let z_rt = norm_inv_cdf(p);
+            let tol = if z <= 5.5 {
+                1e-9
+            } else {
+                1e-9 + f64::EPSILON / norm_pdf(z)
+            };
+            assert!(
+                (z_rt - z).abs() < tol,
+                "round-trip error at z={z}: got {z_rt} (tol={tol:e})"
+            );
+            if z <= 0.0 {
+                assert!(
+                    (z_rt - z).abs() < 1e-12,
+                    "left-tail round-trip error at z={z}: got {z_rt}"
+                );
+            }
+        }
+
+        // Deep tails beyond 1e-12 (no NaN / inf) and log-space inverse CDF at |z| >= 30.
+        for &p in &[1e-15, 1e-50, 1e-150, 1e-300, 1.0 - 1e-15] {
+            let z = norm_inv_cdf(p);
+            assert!(z.is_finite(), "deep tail p={p:e} gave non-finite {z}");
+            let lp_rt = if p < 0.5 {
+                norm_logcdf(z)
+            } else {
+                norm_logsf(z)
+            };
+            let lp_ref = if p < 0.5 { p.ln() } else { (1.0 - p).ln() };
+            assert!(
+                (lp_rt - lp_ref).abs() < 1e-9 * lp_ref.abs().max(1.0),
+                "deep tail log-prob mismatch at p={p:e}: {lp_rt} vs {lp_ref}"
+            );
+        }
+        for &z_true in &[-100.0, -50.0, -30.0, -15.0, -5.0, -1.0, 0.0, 2.0, 6.0] {
+            let lp = norm_logcdf(z_true);
+            let z_est = norm_inv_logcdf(lp);
+            assert!(
+                (z_est - z_true).abs() < 1e-10 * z_true.abs().max(1.0),
+                "norm_inv_logcdf round-trip failed at z={z_true}: got {z_est}"
+            );
+        }
+    }
+
+    #[test]
+    fn truncated_normal_median_interiority_symmetry_and_fallbacks() {
+        let lo = -2.0;
+        let hi = 4.0;
+        let mid = 0.5 * (lo + hi);
+
+        // Exact midpoint symmetry.
+        for &sigma in &[0.1, 0.5, 1.0, 2.5, 10.0] {
+            let med = truncated_normal_median(lo, hi, mid, sigma);
+            assert_eq!(med, mid, "midpoint symmetry failed for sigma={sigma}");
+        }
+
+        // Strict interiority, CDF-halving identity, reflection symmetry, and monotonicity.
+        let mus = [-8.0, -4.0, -2.0, -1.5, 0.0, 1.0, 2.5, 4.0, 6.0, 10.0];
+        for &sigma in &[0.5, 1.5, 3.0] {
+            let mut prev = f64::NEG_INFINITY;
+            for &mu in &mus {
+                let med = truncated_normal_median(lo, hi, mu, sigma);
+                assert!(med.is_finite());
+                assert!(
+                    med > lo && med < hi,
+                    "median must be strictly interior ({lo}, {hi}) for mu={mu}, sigma={sigma}, got {med}"
+                );
+                assert!(
+                    med > prev,
+                    "median must be strictly increasing in mu: prev={prev}, cur={med} at mu={mu}"
+                );
+                prev = med;
+
+                // Verify exact CDF-halving identity in moderate regime.
+                if ((lo - mu) / sigma).abs() < 6.0 && ((hi - mu) / sigma).abs() < 6.0 {
+                    let target_cdf =
+                        0.5 * (norm_cdf((lo - mu) / sigma) + norm_cdf((hi - mu) / sigma));
+                    let actual_cdf = norm_cdf((med - mu) / sigma);
+                    assert!(
+                        (actual_cdf - target_cdf).abs() < 1e-12,
+                        "CDF halving violated at mu={mu}, sigma={sigma}: {actual_cdf} vs {target_cdf}"
+                    );
+                }
+
+                // Reflection symmetry around midpoint.
+                let d = mu - mid;
+                let med_sym = truncated_normal_median(lo, hi, mid - d, sigma);
+                assert!(
+                    ((med + med_sym) - 2.0 * mid).abs() < 1e-11,
+                    "reflection symmetry failed at mu={mu}, sigma={sigma}: {med} + {med_sym}"
+                );
+            }
+        }
+
+        // Avoids boundary pinning when mu sits directly on L or U with sigma > 0.
+        assert!(truncated_normal_median(lo, hi, lo, 1.0) > lo + 0.5);
+        assert!(truncated_normal_median(lo, hi, hi, 1.0) < hi - 0.5);
+
+        // Clean fallbacks when sigma <= 0, sigma infinite, or L >= U.
+        assert_eq!(truncated_normal_median(lo, hi, -5.0, 0.0), lo);
+        assert_eq!(truncated_normal_median(lo, hi, 1.5, 0.0), 1.5);
+        assert_eq!(truncated_normal_median(lo, hi, 9.0, -1.0), hi);
+        assert_eq!(truncated_normal_median(lo, hi, 9.0, f64::INFINITY), hi);
+        assert_eq!(truncated_normal_median(2.0, 2.0, 0.0, 1.0), 2.0);
+        assert_eq!(truncated_normal_median(4.0, -2.0, 10.0, 1.0), 4.0);
+        assert_eq!(truncated_normal_median(4.0, -2.0, -10.0, 1.0), -2.0);
+        assert_eq!(
+            truncated_normal_median(f64::NEG_INFINITY, f64::INFINITY, 1.25, 1.0),
+            1.25
+        );
+
+        // One-sided truncation halving checks.
+        let med_left = truncated_normal_median(f64::NEG_INFINITY, 0.0, 0.0, 1.0);
+        assert!((med_left - norm_inv_cdf(0.25)).abs() < 1e-12);
+        let med_right = truncated_normal_median(0.0, f64::INFINITY, 0.0, 1.0);
+        assert!((med_right - norm_inv_cdf(0.75)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn truncated_normal_median_extreme_tail_stability() {
+        let lo = -2.0;
+        let hi = 4.0;
+        let sigma = 1.0;
+
+        // Both z_L, z_U deep in right tail (mu << lo, z ~ +30, +50, +100)
+        // and deep in left tail (mu >> hi, z ~ -30, -50, -100).
+        for &z_shift in &[30.0, 35.0, 50.0, 100.0, 500.0] {
+            let mu_low = lo - z_shift * sigma; // a = +z_shift, b = +z_shift + 6
+            let med_r = truncated_normal_median(lo, hi, mu_low, sigma);
+            assert!(med_r.is_finite(), "right deep tail z={z_shift} non-finite");
+            assert!(
+                med_r > lo && med_r < hi,
+                "right deep tail z={z_shift} not strictly interior: {med_r}"
+            );
+            // Asymptotic truncated-exponential check: med - lo ~ sigma * ln(2) / z_shift.
+            let approx_offset = sigma * LN_2 / z_shift;
+            assert!(
+                ((med_r - lo) - approx_offset).abs() < 0.05 * approx_offset,
+                "right deep tail z={z_shift} offset {} far from {approx_offset}",
+                med_r - lo
+            );
+
+            let mu_high = hi + z_shift * sigma; // b = -z_shift, a = -z_shift - 6
+            let med_l = truncated_normal_median(lo, hi, mu_high, sigma);
+            assert!(med_l.is_finite(), "left deep tail z=-{z_shift} non-finite");
+            assert!(
+                med_l > lo && med_l < hi,
+                "left deep tail z=-{z_shift} not strictly interior: {med_l}"
+            );
+            assert!(
+                ((med_r - lo) - (hi - med_l)).abs() < 1e-12,
+                "deep-tail mirror symmetry mismatch at z=±{z_shift}"
+            );
+        }
+
+        // Narrow intervals in central, moderate, and deep tails.
+        for &(mu, w) in &[(0.0, 1e-7), (10.0, 1e-7), (-40.0, 1e-6), (40.0, 1e-6)] {
+            let med = truncated_normal_median(0.0, w, mu, 1.0);
+            assert!(med.is_finite() && (0.0..=w).contains(&med));
+        }
+
+        // One-sided extreme tails (z = ±35).
+        let med_l_inf = truncated_normal_median(f64::NEG_INFINITY, 0.0, 35.0, 1.0);
+        assert!(med_l_inf.is_finite() && med_l_inf < 0.0);
+        assert!(((-med_l_inf) - LN_2 / 35.0).abs() < 1e-3);
+        let med_r_inf = truncated_normal_median(0.0, f64::INFINITY, -35.0, 1.0);
+        assert!(med_r_inf.is_finite() && med_r_inf > 0.0);
+        assert!((med_r_inf + med_l_inf).abs() < 1e-12);
+    }
+
+    #[test]
+    fn truncated_normal_median_beats_hard_clamping_in_l1_mae() {
+        let mut rng = ChaCha8Rng::seed_from_u64(17101);
+        let lo = -2.0;
+        let hi = 4.0;
+        let sigma = 1.6;
+
+        // Draw exact on-scale MIC observations Y | lo <= Y <= hi across a heavily
+        // two-sided censored population where latent mu frequently falls near or
+        // outside [lo, hi] (mirroring TMP-SMX plates).
+        let mut mae_clamp = 0.0;
+        let mut mae_trunc_med = 0.0;
+        let mut n_exact = 0usize;
+        let mut clamp_pinned = 0usize;
+        let mut med_pinned = 0usize;
+
+        for _ in 0..40_000 {
+            let mu = -4.5 + 11.0 * rng.random::<f64>(); // spans [-4.5, +6.5] around [-2, 4]
+            let y_star = mu + sigma * rand_normal(&mut rng);
+            if !(lo..=hi).contains(&y_star) {
+                continue;
+            }
+            n_exact += 1;
+            let pred_clamp = mu.clamp(lo, hi);
+            let pred_tmed = truncated_normal_median(lo, hi, mu, sigma);
+            if pred_clamp == lo || pred_clamp == hi {
+                clamp_pinned += 1;
+            }
+            if pred_tmed == lo || pred_tmed == hi {
+                med_pinned += 1;
+            }
+            mae_clamp += (pred_clamp - y_star).abs();
+            mae_trunc_med += (pred_tmed - y_star).abs();
+        }
+        assert!(n_exact > 10_000);
+        mae_clamp /= n_exact as f64;
+        mae_trunc_med /= n_exact as f64;
+        assert!(
+            mae_trunc_med < mae_clamp - 0.05,
+            "truncated conditional median must strictly beat hard clamping in L1 MAE: tmed={mae_trunc_med:.4} vs clamp={mae_clamp:.4}"
+        );
+        assert!(
+            clamp_pinned > 1_000,
+            "expected substantial boundary pinning under hard clamp"
+        );
+        assert_eq!(
+            med_pinned, 0,
+            "truncated conditional median must avoid boundary pinning"
+        );
+    }
+
+    #[test]
+    fn asymmetric_bayes_vme_rule_math_and_monotonicity() {
+        let bp = 1.5;
+
+        // Symmetric default (vme_weight = 1.0): threshold = 0.5, effective_threshold == bp.
+        for &sigma in &[0.25, 1.0, 2.5] {
+            let dec_eq = asymmetric_bayes_vme_decision(bp, sigma, bp, DEFAULT_VME_WEIGHT);
+            assert!((dec_eq.p_resistant - 0.5).abs() < 1e-12);
+            assert!((dec_eq.prob_threshold - 0.5).abs() < 1e-12);
+            assert!((dec_eq.effective_threshold_log2 - bp).abs() < 1e-12);
+            assert!(dec_eq.is_resistant);
+        }
+
+        // Exact Bayes math for vme_weight = 3.0 -> prob_threshold = 0.25.
+        let dec = asymmetric_bayes_vme_decision(1.0, 1.2, bp, 3.0);
+        let expected_p = 1.0 - norm_cdf((bp - 1.0) / 1.2);
+        let expected_eff = bp + 1.2 * norm_inv_cdf(0.25);
+        assert!((dec.p_resistant - expected_p).abs() < 1e-12);
+        assert!((dec.prob_threshold - 0.25).abs() < 1e-12);
+        assert!((dec.effective_threshold_log2 - expected_eff).abs() < 1e-12);
+        assert_eq!(dec.is_resistant, expected_p >= 0.25);
+        assert!(dec.is_resistant); // mu=1.0 > expected_eff ≈ 0.6906
+
+        // Monotonicity in sigma when vme_weight > 1.0 (larger uncertainty lowers effective threshold).
+        let sigmas = [0.3, 0.8, 1.5, 2.5];
+        let eff_vme_heavy: Vec<f64> = sigmas
+            .iter()
+            .map(|&s| asymmetric_bayes_vme_decision(1.0, s, bp, 4.0).effective_threshold_log2)
+            .collect();
+        for w in eff_vme_heavy.windows(2) {
+            assert!(
+                w[1] < w[0],
+                "effective_threshold must decrease with sigma when vme_weight > 1: {eff_vme_heavy:?}"
+            );
+        }
+
+        // Opposite monotonicity in sigma when vme_weight < 1.0 (ME-averse raises effective threshold).
+        let eff_me_heavy: Vec<f64> = sigmas
+            .iter()
+            .map(|&s| asymmetric_bayes_vme_decision(1.0, s, bp, 0.25).effective_threshold_log2)
+            .collect();
+        for w in eff_me_heavy.windows(2) {
+            assert!(
+                w[1] > w[0],
+                "effective_threshold must increase with sigma when vme_weight < 1: {eff_me_heavy:?}"
+            );
+        }
+
+        // Monotonicity in vme_weight (higher VME weight lowers threshold and never flips R -> S).
+        let weights = [0.25, 0.5, 1.0, 2.0, 4.0, 9.0];
+        let mut prev_eff = f64::INFINITY;
+        let mut seen_r = false;
+        for &wt in &weights {
+            let d = asymmetric_bayes_vme_decision(0.8, 1.0, bp, wt);
+            assert!(d.effective_threshold_log2 < prev_eff);
+            prev_eff = d.effective_threshold_log2;
+            if seen_r {
+                assert!(
+                    d.is_resistant,
+                    "resistant call must stay monotone in vme_weight"
+                );
+            }
+            seen_r |= d.is_resistant;
+        }
+        assert!(seen_r);
+
+        // Batch helper parity with scalar call.
+        let batch = asymmetric_bayes_vme_decisions(&[0.5, 1.5, 2.5], &[1.0, 1.5, 0.8], bp, 3.0);
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[1], asymmetric_bayes_vme_decision(1.5, 1.5, bp, 3.0));
+    }
+
+    #[test]
+    fn v17_1_opt_in_helpers_preserve_default_tobit_predictions() {
+        let mut rng = ChaCha8Rng::seed_from_u64(17102);
+        let n = 160usize;
+        let mut x_fixed = Vec::with_capacity(n);
+        let mut x_dense = Vec::with_capacity(n);
+        let mut lo = Vec::with_capacity(n);
+        let mut hi = Vec::with_capacity(n);
+        let mut site_ids = Vec::with_capacity(n);
+        let mut lineage_ids = Vec::with_capacity(n);
+        for i in 0..n {
+            let g = if rng.random_bool(0.35) { 1.0 } else { 0.0 };
+            let y_star = -1.8 + 4.2 * g + 0.9 * rand_normal(&mut rng);
+            if y_star <= -1.5 {
+                lo.push(f64::NEG_INFINITY);
+                hi.push(-1.5);
+            } else if y_star > 3.5 {
+                lo.push(3.5);
+                hi.push(f64::INFINITY);
+            } else {
+                let b = y_star.round();
+                lo.push(b - 0.5);
+                hi.push(b + 0.5);
+            }
+            x_fixed.push(vec![1.0, g]);
+            x_dense.push(vec![g]);
+            site_ids.push(i % 4);
+            lineage_ids.push((i / 4) % 8);
+        }
+        let quality_codes = vec![0usize; n];
+        let mask = Bits::ones(n);
+
+        let l2 = fit_tobit_l2_dense(&x_dense, &lo, &hi, &mask, 1e-2);
+        let mu_l2_before = l2.predict_mu_dense(&x_dense);
+        let prob_l2_before = l2.predict_prob_ge_dense(&x_dense, 1.5);
+        let tmed_l2 = l2.predict_truncated_median_dense(&x_dense, -1.5, 3.5);
+        let bayes_l2 = l2.predict_asymmetric_bayes_decisions_dense(&x_dense, 1.5, 1.0);
+        // Default predictions are unchanged; symmetric Bayes matches prob_ge >= 0.5.
+        assert_eq!(l2.predict_mu_dense(&x_dense), mu_l2_before);
+        for i in 0..n {
+            assert!(tmed_l2[i] > -1.5 && tmed_l2[i] < 3.5);
+            assert!((bayes_l2[i].p_resistant - prob_l2_before[i]).abs() < 1e-12);
+            assert_eq!(bayes_l2[i].is_resistant, prob_l2_before[i] >= 0.5);
+        }
+
+        let cal_cfg = CalibrationConfig {
+            breakpoint_log2: Some(1.5),
+            ..CalibrationConfig::default()
+        };
+        let cal_model = fit_loso_calibration(
+            &x_fixed,
+            &lo,
+            &hi,
+            &site_ids,
+            &lineage_ids,
+            &quality_codes,
+            &mask,
+            &cal_cfg,
+        );
+        let default_preds = cal_model.predict_calibrated(&x_fixed, None);
+        for (i, row) in x_fixed.iter().enumerate() {
+            let mu_raw = dot(row, &cal_model.model.beta);
+            let sigma_raw = cal_model.model.marginal_sigma();
+            let def = cal_model.calibration.apply(mu_raw, sigma_raw);
+            let opt = cal_model
+                .calibration
+                .apply_truncated_median(mu_raw, sigma_raw);
+            assert_eq!(def, default_preds[i]);
+            // Opt-in truncated median preserves unclamped score, sigma, and Platt probabilities.
+            assert_eq!(opt.y_unclamped, def.y_unclamped);
+            assert_eq!(opt.sigma_eff, def.sigma_eff);
+            assert_eq!(opt.prob_r, def.prob_r);
+            assert_eq!(opt.call_r, def.call_r);
+            assert!(opt.y_cal > cal_model.calibration.plate_lo);
+            assert!(opt.y_cal < cal_model.calibration.plate_hi);
+            assert_eq!(
+                opt.y_cal,
+                cal_model
+                    .calibration
+                    .recalibrate_point_truncated_median(mu_raw, sigma_raw)
+            );
+        }
     }
 }
