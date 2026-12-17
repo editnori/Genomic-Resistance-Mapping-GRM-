@@ -566,10 +566,10 @@ def detect_tmp_smx_ratio_mix(
         return normalized
 
     def _parse_mic_and_censor(rec: Mapping[str, Any]) -> tuple[float | None, str]:
+        explicit_censor = _normalize_censor_token(rec.get("censor"))
         raw_mic = rec.get("mic")
         if raw_mic is None or isinstance(raw_mic, bool):
-            return None, "exact"
-        explicit_censor = _normalize_censor_token(rec.get("censor"))
+            return None, explicit_censor or "exact"
         if isinstance(raw_mic, (int, float)):
             val = float(raw_mic)
             return (

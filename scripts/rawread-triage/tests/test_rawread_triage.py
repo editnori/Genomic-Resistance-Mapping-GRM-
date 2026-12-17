@@ -473,6 +473,73 @@ class TestZeroIdExportSanitization(unittest.TestCase):
             self.assertEqual(cleaned["genome_id"], "[REDACTED_ID]")
             self.assertEqual(cleaned["median_depth"], 340.12)
 
+    def test_backticks_camelcase_strain_list_and_utf8_bom_json(self) -> None:
+        low_id = "562" + ".11"
+        secret_bs = "SAMN" + "77776666"
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+
+            # Markdown backtick-wrapped portal IDs
+            p_md = tmp / "backtick.md"
+            p_md.write_text(f"Genome ID: `{low_id}`\n", encoding="utf-8")
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(cli_main(["sanitize", "--input", str(p_md), "--strict"]), 2)
+            self.assertNotIn(low_id, err.getvalue())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli_main(["sanitize", "--input", str(p_md)]), 0)
+            self.assertEqual(out.getvalue(), "Genome ID: `[REDACTED_ID]`\n")
+
+            # Unified field policy across strain_id list and camelCase genomeId
+            for fname, payload in [
+                ("strain_list.json", '{"strain_id": [' + low_id + '], "medianDepth": 340.12}'),
+                ("camel.json", '{"genomeId": ' + low_id + ', "medianDepth": 340.12}'),
+            ]:
+                p_f = tmp / fname
+                p_f.write_text(payload, encoding="utf-8")
+                err = io.StringIO()
+                with contextlib.redirect_stderr(err):
+                    self.assertEqual(cli_main(["sanitize", "--input", str(p_f), "--strict"]), 2)
+                self.assertNotIn(low_id, err.getvalue())
+
+                out_p = tmp / f"out_{fname}"
+                self.assertEqual(
+                    cli_main(["sanitize", "--input", str(p_f), "--out", str(out_p)]), 0
+                )
+                cleaned = json.loads(out_p.read_text(encoding="utf-8"))
+                self.assertEqual(cleaned["medianDepth"], 340.12)
+                self.assertNotIn(low_id, out_p.read_text(encoding="utf-8"))
+                # Strict check must pass on normal-mode output
+                out_strict = io.StringIO()
+                with contextlib.redirect_stdout(out_strict):
+                    self.assertEqual(
+                        cli_main(["sanitize", "--input", str(out_p), "--strict"]), 0
+                    )
+
+            # UTF-8 BOM prefixed JSON: escaped top-level string and duplicate keys
+            p_bom_str = tmp / "bom_str.json"
+            p_bom_str.write_bytes(b'\xef\xbb\xbf"\\u0053AMN77776666"')
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(cli_main(["sanitize", "--input", str(p_bom_str), "--strict"]), 2)
+            self.assertNotIn(secret_bs, err.getvalue())
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cli_main(["sanitize", "--input", str(p_bom_str)]), 0)
+            self.assertEqual(json.loads(out.getvalue()), "[REDACTED_ID]")
+
+            p_bom_dup = tmp / "bom_dup.json"
+            p_bom_dup.write_bytes(b'\xef\xbb\xbf{"note":"\\u0053AMN77776666","note":"safe"}')
+            for extra in ([], ["--strict"]):
+                err = io.StringIO()
+                out_f = tmp / f"out_bom_dup_{len(extra)}.json"
+                with contextlib.redirect_stderr(err):
+                    rc = cli_main(["sanitize", "--input", str(p_bom_dup), "--out", str(out_f), *extra])
+                self.assertEqual(rc, 2)
+                self.assertNotIn(secret_bs, err.getvalue())
+                self.assertFalse(out_f.exists())
+
     def test_cli_sanitize_top_level_escaped_json_string_and_duplicate_keys(self) -> None:
         secret_bs = "SAMN" + "77776666"
         top_level_escaped = '"\\u0053AMN77776666"'
@@ -611,11 +678,17 @@ class TestHygieneGuardsAndCliRoundTrip(unittest.TestCase):
         self.assertTrue(unicode_right.high_mic_susceptible_conflict)
         self.assertEqual(unicode_right.n_high_mic_susceptible, 1)
 
-        # Unrecognized explicit censor fails closed rather than degrading to exact.
+        # Unrecognized explicit censor fails closed even when MIC is missing, null, or bool.
+        for mic_case in ("<=64", None, True):
+            rec: dict[str, object] = {"censor": "approx", "reported_sir": "S"}
+            if mic_case is not None:
+                rec["mic"] = mic_case
+            with self.assertRaises(ValueError):
+                detect_tmp_smx_ratio_mix("TMP-SMX", [rec])
         with self.assertRaises(ValueError):
             detect_tmp_smx_ratio_mix(
                 "TMP-SMX",
-                [{"mic": "<=64", "censor": "approx", "reported_sir": "S"}],
+                [{"mic": None, "censor": "approx", "reported_sir": "S"}],
             )
 
         # Conflicting explicit vs inline censor fails closed.

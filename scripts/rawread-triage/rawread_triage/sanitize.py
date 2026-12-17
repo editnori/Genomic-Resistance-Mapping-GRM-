@@ -39,36 +39,53 @@ _CONTEXTUAL_PORTAL_ID_RE = re.compile(
     r"isolate(?:[\s_-]*id)?|"
     r"sample(?:[\s_-]*id)?|"
     r"strain(?:[\s_-]*id)?"
-    r")['\"]?\s*(?:[:=#]\s*['\"]?|\s+))"
+    r")['\"`]?\s*(?:[:=#]\s*['\"`(\[]?|\s+['\"`(\[]?))"
     r"(?P<id>\d{3,7}\.\d{1,6})(?![A-Za-z0-9]|\.\d)",
     re.IGNORECASE,
 )
 _STRICT_PORTAL_FIELD_ID_RE = re.compile(
     r"(?<![A-Za-z0-9])(?<!\d\.)\d{3,7}\.\d{1,6}(?![A-Za-z0-9]|\.\d)"
 )
+_CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 _PORTAL_ID_FIELD_NAMES = frozenset(
     {
+        "portal",
+        "portals",
+        "portal_id",
+        "portal_ids",
+        "portal_genome",
+        "portal_genomes",
+        "portal_genome_id",
+        "portal_genome_ids",
         "genome",
         "genomes",
         "genome_id",
         "genome_ids",
-        "portal_id",
-        "portal_ids",
-        "portal_genome",
-        "portal_genome_id",
-        "portal_genome_ids",
+        "bvbrc",
         "bvbrc_id",
         "bvbrc_ids",
+        "bvbrc_genome",
         "bvbrc_genome_id",
         "bvbrc_genome_ids",
+        "patric",
         "patric_id",
         "patric_ids",
+        "patric_genome",
         "patric_genome_id",
         "patric_genome_ids",
+        "isolate",
+        "isolates",
         "isolate_id",
         "isolate_ids",
+        "sample",
+        "samples",
         "sample_id",
         "sample_ids",
+        "strain",
+        "strains",
+        "strain_id",
+        "strain_ids",
         "accession",
         "accessions",
     }
@@ -98,7 +115,9 @@ class ZeroIdViolationError(ValueError):
 def _is_portal_id_field(field_name: str | None) -> bool:
     if not field_name:
         return False
-    low = re.sub(r"[\s\-]+", "_", field_name.strip().lower())
+    step1 = _CAMEL_ACRONYM_RE.sub(r"\1_\2", field_name.strip())
+    snake = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", step1)
+    low = re.sub(r"[\s\-]+", "_", snake).lower().strip("_")
     return (
         low in _PORTAL_ID_FIELD_NAMES
         or low.endswith(
@@ -107,10 +126,16 @@ def _is_portal_id_field(field_name: str | None) -> bool:
                 "_genome_ids",
                 "_portal_id",
                 "_portal_ids",
+                "_bvbrc_id",
+                "_bvbrc_ids",
+                "_patric_id",
+                "_patric_ids",
                 "_isolate_id",
                 "_isolate_ids",
                 "_sample_id",
                 "_sample_ids",
+                "_strain_id",
+                "_strain_ids",
             )
         )
     )

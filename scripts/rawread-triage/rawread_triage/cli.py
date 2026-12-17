@@ -48,7 +48,7 @@ def _loads_json_strict_keys(text: str) -> Any:
 
 
 def _load_json(path: pathlib.Path) -> Any:
-    return _loads_json_strict_keys(path.read_text(encoding="utf-8"))
+    return _loads_json_strict_keys(path.read_text(encoding="utf-8-sig").lstrip("\ufeff"))
 
 
 def _write_json(path: pathlib.Path | None, payload: Any, *, sanitize: bool = True) -> None:
@@ -227,7 +227,7 @@ def _cmd_audit_cohort(args: argparse.Namespace) -> int:
 
 def _cmd_sanitize(args: argparse.Namespace) -> int:
     in_path = pathlib.Path(args.input)
-    text = in_path.read_text(encoding="utf-8")
+    text = in_path.read_text(encoding="utf-8-sig").lstrip("\ufeff")
     parsed_json: Any = None
     is_json_value = False
     try:
@@ -254,10 +254,12 @@ def _cmd_sanitize(args: argparse.Namespace) -> int:
                 cleaned_obj = sanitize_payload(parsed_json)
                 assert_zero_id_payload(cleaned_obj)
                 cleaned = json.dumps(cleaned_obj, indent=2, sort_keys=True) + "\n"
+                assert_zero_id_payload(cleaned)
             elif is_json_value and isinstance(parsed_json, str):
                 cleaned_str = sanitize_text(parsed_json)
                 assert_zero_id_payload(cleaned_str)
                 cleaned = json.dumps(cleaned_str) + "\n"
+                assert_zero_id_payload(cleaned)
             else:
                 cleaned = sanitize_text(text)
                 assert_zero_id_payload(cleaned)
