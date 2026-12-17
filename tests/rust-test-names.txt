@@ -1086,6 +1086,7 @@ src/lib.rs mic_forensics::tests::scale_multiplier_without_baseline_prefers_10x_o
 src/lib.rs mic_forensics::tests::tsv_and_jsonl_round_trip_io
 src/lib.rs mic_forensics::tests::zone_diameter_contamination_detects_6_to_40_mm_and_spares_high_mic_broth
 src/lib.rs multidrug_qa::tests::empty_input_and_zero_id_guard_behave_cleanly
+src/lib.rs multidrug_qa::tests::mixed_direction_dedup_embedded_ids_and_censored_efflux_guards
 src/lib.rs multidrug_qa::tests::tier1_same_class_sister_conflict_and_censoring_edge_cases
 src/lib.rs multidrug_qa::tests::tier2_and_tier3_edge_cases_censoring_class_averaging_and_diagnoses
 src/lib.rs multidrug_qa::tests::tier2_linkage_quarantine_and_bucket_asymmetry_diagnoses

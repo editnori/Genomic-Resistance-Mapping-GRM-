@@ -246,8 +246,23 @@ pub fn contains_disallowed_identifier(text: &str) -> bool {
             while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            if token_is_disallowed_identifier(&text[start..i]) {
+            let tok = &text[start..i];
+            if token_is_disallowed_identifier(tok) {
                 return true;
+            }
+            if tok.contains('_') {
+                let parts: Vec<&str> = tok.split('_').filter(|s| !s.is_empty()).collect();
+                for part in &parts {
+                    if token_is_disallowed_identifier(part) {
+                        return true;
+                    }
+                }
+                for pair in parts.windows(2) {
+                    let joined = format!("{}_{}", pair[0], pair[1]);
+                    if token_is_disallowed_identifier(&joined) {
+                        return true;
+                    }
+                }
             }
         } else {
             i += 1;
@@ -494,8 +509,55 @@ pub struct CenteredMeasurement {
     pub wt_baseline_log2: f64,
     /// Centered shift `log2_mic - wt_baseline_log2` in doubling dilutions (wells).
     pub delta_wells: f64,
+    /// Conservative supported lower bound on centered shift (`delta_wells`), when established
+    /// by `Exact`, `Above`, or consistent mixed-direction (`Above` + `AtMost`) duplicates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_min_delta: Option<f64>,
+    /// Conservative supported upper bound on centered shift (`delta_wells`), when established
+    /// by `Exact`, `AtMost`, or consistent mixed-direction (`Above` + `AtMost`) duplicates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supported_max_delta: Option<f64>,
     /// Stratum granularity used to estimate `wt_baseline_log2`.
     pub baseline_source: WtBaselineSource,
+}
+
+impl CenteredMeasurement {
+    /// Returns `true` iff the measurement's supported lower bound establishes an
+    /// elevation of at least `min_wells` above its wild-type baseline.
+    #[must_use]
+    pub fn is_supported_elevated(&self, min_wells: f64) -> bool {
+        self.supported_min_delta
+            .is_some_and(|d| d.is_finite() && d >= min_wells)
+    }
+
+    /// Returns `true` iff the measurement's supported upper bound establishes a
+    /// wild-type MIC at or below `max_wt_wells` above baseline.
+    #[must_use]
+    pub fn is_supported_wt(&self, max_wt_wells: f64) -> bool {
+        self.supported_max_delta
+            .is_some_and(|d| d.is_finite() && d <= max_wt_wells)
+    }
+
+    /// Returns a censor-safe shift for cross-class elevation averages: uses the
+    /// supported lower bound when available (`Exact`, `Above`, or consistent
+    /// mixed interval), uses the upper bound when left-censored at or below WT
+    /// (`<= 0.0`), and returns `None` for uninformative left-censored positive
+    /// upper bounds (e.g., `AtMost(+2)`) or contradictory mixed bounds.
+    #[must_use]
+    fn censor_safe_elevation_shift(&self) -> Option<f64> {
+        if let Some(min_d) = self.supported_min_delta
+            && min_d.is_finite()
+        {
+            return Some(min_d);
+        }
+        if let Some(max_d) = self.supported_max_delta
+            && max_d.is_finite()
+            && max_d <= 0.0
+        {
+            return Some(max_d);
+        }
+        None
+    }
 }
 
 /// Aggregate summary of within-`(study, platform)` WT centering.
@@ -562,6 +624,9 @@ pub fn center_wt_log2_mics(
         pharm_class: String,
         log2_mic: f64,
         censor: Censor,
+        lower_bound_log2: Option<f64>,
+        upper_bound_log2: Option<f64>,
+        include_in_wt_pool: bool,
         has_class_amr: bool,
         is_canonical_high_penetrance: bool,
     }
@@ -583,12 +648,41 @@ pub fn center_wt_log2_mics(
             .filter(|r| r.censor == Censor::Exact)
             .map(|r| r.log2_mic)
             .collect();
-        let (log2_mic, censor) = if !exact_vals.is_empty() {
-            (median_f64(&exact_vals).unwrap(), Censor::Exact)
-        } else {
-            let all_vals: Vec<f64> = rows.iter().map(|r| r.log2_mic).collect();
-            (median_f64(&all_vals).unwrap(), first.censor)
-        };
+        let (log2_mic, censor, lower_bound_log2, upper_bound_log2, include_in_wt_pool) =
+            if !exact_vals.is_empty() {
+                let m = median_f64(&exact_vals).unwrap();
+                (m, Censor::Exact, Some(m), Some(m), true)
+            } else {
+                let above_vals: Vec<f64> = rows
+                    .iter()
+                    .filter(|r| r.censor == Censor::Above)
+                    .map(|r| r.log2_mic)
+                    .collect();
+                let at_most_vals: Vec<f64> = rows
+                    .iter()
+                    .filter(|r| r.censor == Censor::AtMost)
+                    .map(|r| r.log2_mic)
+                    .collect();
+                if above_vals.is_empty() {
+                    let u = median_f64(&at_most_vals).unwrap();
+                    (u, Censor::AtMost, None, Some(u), true)
+                } else if at_most_vals.is_empty() {
+                    let l = median_f64(&above_vals).unwrap();
+                    (l, Censor::Above, Some(l), None, true)
+                } else {
+                    // Mixed censoring directions (`Above` and `AtMost`, no exact value):
+                    // preserve the exact supported interval `(lower, upper]` when consistent
+                    // instead of inventing an unsupported one-sided bound at the median, and
+                    // drop both bounds when duplicates contradict (`lower > upper`).
+                    let lower = above_vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let upper = at_most_vals.iter().copied().fold(f64::INFINITY, f64::min);
+                    if lower <= upper {
+                        (upper, Censor::AtMost, Some(lower), Some(upper), false)
+                    } else {
+                        (0.5 * (lower + upper), Censor::AtMost, None, None, false)
+                    }
+                }
+            };
         let has_class_amr = rows.iter().any(|r| r.has_class_amr);
         let is_canonical_high_penetrance = rows.iter().any(|r| r.is_canonical_high_penetrance);
         let pharm_class = resolve_pharm_class(&drug, &first.pharm_class);
@@ -601,6 +695,9 @@ pub fn center_wt_log2_mics(
             pharm_class,
             log2_mic,
             censor,
+            lower_bound_log2,
+            upper_bound_log2,
+            include_in_wt_pool,
             has_class_amr,
             is_canonical_high_penetrance,
         });
@@ -620,7 +717,7 @@ pub fn center_wt_log2_mics(
         distinct_isolates.insert(r.isolate_idx);
         distinct_drugs.insert(r.drug.clone());
         distinct_sp_strata.insert((r.study_group.clone(), r.platform.clone()));
-        if !r.has_class_amr {
+        if !r.has_class_amr && r.include_in_wt_pool {
             wt_sp
                 .entry((r.drug.clone(), r.study_group.clone(), r.platform.clone()))
                 .or_default()
@@ -685,6 +782,8 @@ pub fn center_wt_log2_mics(
             (0.0, WtBaselineSource::FallbackZero)
         };
         let delta_wells = r.log2_mic - wt_baseline_log2;
+        let supported_min_delta = r.lower_bound_log2.map(|b| b - wt_baseline_log2);
+        let supported_max_delta = r.upper_bound_log2.map(|b| b - wt_baseline_log2);
         centered.push(CenteredMeasurement {
             isolate_idx: r.isolate_idx,
             study_group: r.study_group,
@@ -698,6 +797,8 @@ pub fn center_wt_log2_mics(
             is_canonical_high_penetrance: r.is_canonical_high_penetrance,
             wt_baseline_log2,
             delta_wells,
+            supported_min_delta,
+            supported_max_delta,
             baseline_source,
         });
     }
@@ -771,10 +872,7 @@ pub struct Tier1AggregateSummary {
 }
 
 fn is_unexplained_spike(m: &CenteredMeasurement, cfg: &MultiDrugQaConfig) -> bool {
-    !m.has_class_amr
-        && m.delta_wells.is_finite()
-        && m.delta_wells >= cfg.discordant_shift_wells
-        && m.censor != Censor::AtMost
+    !m.has_class_amr && m.is_supported_elevated(cfg.discordant_shift_wells)
 }
 
 /// Evaluates **Tier 1 — Same-Class Sister Conflict Flag** across WT-centered
@@ -815,13 +913,14 @@ pub fn evaluate_tier1_sister_conflicts(
 
             let status = if sisters.is_empty() {
                 SisterConflictStatus::NoSisterTested
-            } else if sisters.iter().any(|s| {
-                s.delta_wells >= cfg.sister_corroboration_wells && s.censor != Censor::AtMost
-            }) {
+            } else if sisters
+                .iter()
+                .any(|s| s.is_supported_elevated(cfg.sister_corroboration_wells))
+            {
                 SisterConflictStatus::Corroborated
             } else if sisters
                 .iter()
-                .all(|s| s.delta_wells <= cfg.wt_max_shift_wells && s.censor != Censor::Above)
+                .all(|s| s.is_supported_wt(cfg.wt_max_shift_wells))
             {
                 SisterConflictStatus::SameClassSisterConflict
             } else {
@@ -1125,23 +1224,23 @@ pub fn evaluate_tier2_linkage_audit(
 
         for clist in by_cls.values() {
             // Forward discordant in class: zero canonical AMR across class AND at least one
-            // canonical drug shifted >= discordant_shift_wells (non-left-censored).
+            // canonical drug has a supported elevation >= discordant_shift_wells.
             if clist.iter().all(|m| !m.has_class_amr)
-                && clist.iter().any(|m| {
-                    m.delta_wells >= cfg.discordant_shift_wells && m.censor != Censor::AtMost
-                })
+                && clist
+                    .iter()
+                    .any(|m| m.is_supported_elevated(cfg.discordant_shift_wells))
             {
                 n_forward_discordant_classes += 1;
             }
             // Reverse discordant in class: >= 1 drug has canonical AMR AND every AMR-positive
-            // drug in the class sits <= wt_max_shift_wells (non-right-censored).
+            // drug in the class has a supported upper bound <= wt_max_shift_wells.
             let amr_drugs: Vec<&CenteredMeasurement> =
                 clist.iter().copied().filter(|m| m.has_class_amr).collect();
             if !amr_drugs.is_empty() {
                 n_canonical_amr_classes += 1;
                 if amr_drugs
                     .iter()
-                    .all(|m| m.delta_wells <= cfg.wt_max_shift_wells && m.censor != Censor::Above)
+                    .all(|m| m.is_supported_wt(cfg.wt_max_shift_wells))
                 {
                     n_reverse_discordant_classes += 1;
                 }
@@ -1387,47 +1486,51 @@ pub fn evaluate_tier3_triage(
                 n_sufficient_panel_context += 1;
             }
 
-            // Class-averaged shifts across other AMR-negative classes.
+            // Censor-aware class-averaged shifts across other AMR-negative classes:
+            // exclude unsupported positive left-censored upper bounds (e.g. `AtMost(+2)`)
+            // and contradictory mixed bounds so efflux routing only reflects supported shifts.
             let mut cls_means_amrneg = Vec::with_capacity(n_other_amr_neg_classes);
             let mut n_ge1 = 0usize;
             let mut n_ge2 = 0usize;
             let mut n_ge3 = 0usize;
             for clist in other_amrneg_by_cls.values() {
-                let vals: Vec<f64> = clist.iter().map(|x| x.delta_wells).collect();
+                let vals: Vec<f64> = clist
+                    .iter()
+                    .filter_map(|x| x.censor_safe_elevation_shift())
+                    .collect();
                 if let Some(cm) = mean_f64(&vals) {
                     cls_means_amrneg.push(cm);
                 }
-                if clist
-                    .iter()
-                    .any(|x| x.delta_wells >= 1.0 && x.censor != Censor::AtMost)
-                {
+                if clist.iter().any(|x| x.is_supported_elevated(1.0)) {
                     n_ge1 += 1;
                 }
-                if clist
-                    .iter()
-                    .any(|x| x.delta_wells >= 2.0 && x.censor != Censor::AtMost)
-                {
+                if clist.iter().any(|x| x.is_supported_elevated(2.0)) {
                     n_ge2 += 1;
                 }
-                if clist.iter().any(|x| {
-                    x.delta_wells >= cfg.discordant_shift_wells && x.censor != Censor::AtMost
-                }) {
+                if clist
+                    .iter()
+                    .any(|x| x.is_supported_elevated(cfg.discordant_shift_wells))
+                {
                     n_ge3 += 1;
                 }
             }
             let mean_other_amr_neg_shift = mean_f64(&cls_means_amrneg);
 
-            // Class-averaged shifts across ALL other tested classes.
+            // Censor-aware class-averaged shifts across ALL other tested classes.
             let mut cls_means_all = Vec::with_capacity(n_other_classes_tested);
             let mut n_all_ge3 = 0usize;
             for clist in other_all_by_cls.values() {
-                let vals: Vec<f64> = clist.iter().map(|x| x.delta_wells).collect();
+                let vals: Vec<f64> = clist
+                    .iter()
+                    .filter_map(|x| x.censor_safe_elevation_shift())
+                    .collect();
                 if let Some(cm) = mean_f64(&vals) {
                     cls_means_all.push(cm);
                 }
-                if clist.iter().any(|x| {
-                    x.delta_wells >= cfg.discordant_shift_wells && x.censor != Censor::AtMost
-                }) {
+                if clist
+                    .iter()
+                    .any(|x| x.is_supported_elevated(cfg.discordant_shift_wells))
+                {
                     n_all_ge3 += 1;
                 }
             }
@@ -2907,5 +3010,225 @@ mod tests {
         assert_eq!(t27.features.mean_other_amr_neg_shift, None);
         assert_eq!(t27.features.mean_other_all_shift, None);
         assert_eq!(t27.bucket, TriageBucket::IsolatedSpikeCleanBackbone);
+    }
+
+    #[test]
+    fn mixed_direction_dedup_embedded_ids_and_censored_efflux_guards() {
+        // 1. Embedded accession IDs inside compound underscore-delimited labels must be rejected.
+        let embedded_bs = format!("study_{}00012345", "SAMN");
+        let embedded_asm = format!("grp_{}_000123456", "GCA");
+        let embedded_prj = format!("cohort_{}12345_v1", "PRJNA");
+        let embedded_sra = format!("run_{}9876543", "SRR");
+        assert!(contains_disallowed_identifier(&embedded_bs));
+        assert!(contains_disallowed_identifier(&embedded_asm));
+        assert!(contains_disallowed_identifier(&embedded_prj));
+        assert!(contains_disallowed_identifier(&embedded_sra));
+        assert!(!contains_disallowed_identifier("PATRIC_MICROREACT"));
+        assert!(!contains_disallowed_identifier("NCBI_NDARO"));
+        assert!(!contains_disallowed_identifier("S001_BATCH_A"));
+
+        let cfg = MultiDrugQaConfig {
+            min_wt_stratum: 3,
+            min_bucket_isolates: 1,
+            ..MultiDrugQaConfig::default()
+        };
+
+        // Embedded BioSample in study_group must fail closed in zero-ID audit.
+        let mut leak_rows = Vec::new();
+        for iso in 0..4 {
+            for drug in [
+                "gentamicin",
+                "ciprofloxacin",
+                "tetracycline",
+                "chloramphenicol",
+            ] {
+                leak_rows.push(pm(
+                    iso,
+                    &embedded_bs,
+                    "NARMS",
+                    "Sensititre",
+                    drug,
+                    0.0,
+                    Censor::Exact,
+                    false,
+                    true,
+                ));
+            }
+        }
+        assert!(audit_multidrug_panel_zero_id(&leak_rows, None, &cfg).is_err());
+
+        // 2. Mixed-direction duplicates (`Above(0)` + `AtMost(8)`) must NOT manufacture an
+        // unsupported `Above(4)` high-MIC spike, whereas supported (`Above(4)` + `AtMost(8)`)
+        // preserves the supported +4w lower bound, and contradictory (`Above(4)` + `AtMost(0)`)
+        // triggers neither forward spike nor reverse WT discordance.
+        let mut rows = Vec::new();
+        for iso in 0..4 {
+            for drug in [
+                "gentamicin",
+                "ciprofloxacin",
+                "tetracycline",
+                "chloramphenicol",
+            ] {
+                rows.push(pm(
+                    iso,
+                    "S001",
+                    "NARMS",
+                    "Sensititre",
+                    drug,
+                    0.0,
+                    Censor::Exact,
+                    false,
+                    true,
+                ));
+            }
+        }
+        // Isolate 10: duplicate `>0` and `<=8` on gentamicin (WT=0) -> interval (0, 8], NO spike.
+        rows.push(pm(
+            10,
+            "S001",
+            "NARMS",
+            "Sensititre",
+            "gentamicin",
+            0.0,
+            Censor::Above,
+            false,
+            true,
+        ));
+        rows.push(pm(
+            10,
+            "S001",
+            "NARMS",
+            "Sensititre",
+            "gentamicin",
+            8.0,
+            Censor::AtMost,
+            false,
+            true,
+        ));
+        // Isolate 11: duplicate `>4` and `<=8` on gentamicin -> interval (4, 8], valid +4w spike.
+        rows.push(pm(
+            11,
+            "S001",
+            "NARMS",
+            "Sensititre",
+            "gentamicin",
+            4.0,
+            Censor::Above,
+            false,
+            true,
+        ));
+        rows.push(pm(
+            11,
+            "S001",
+            "NARMS",
+            "Sensititre",
+            "gentamicin",
+            8.0,
+            Censor::AtMost,
+            false,
+            true,
+        ));
+        // Isolate 12: contradictory `>4` and `<=0` -> neither forward spike nor reverse WT.
+        rows.push(pm(
+            12,
+            "S001",
+            "NARMS",
+            "Sensititre",
+            "gentamicin",
+            4.0,
+            Censor::Above,
+            false,
+            true,
+        ));
+        rows.push(pm(
+            12,
+            "S001",
+            "NARMS",
+            "Sensititre",
+            "gentamicin",
+            0.0,
+            Censor::AtMost,
+            false,
+            true,
+        ));
+        rows.push(pm(
+            12,
+            "S001",
+            "NARMS",
+            "Sensititre",
+            "tetracycline",
+            4.0,
+            Censor::Above,
+            true,
+            true,
+        ));
+        rows.push(pm(
+            12,
+            "S001",
+            "NARMS",
+            "Sensititre",
+            "tetracycline",
+            0.0,
+            Censor::AtMost,
+            true,
+            true,
+        ));
+
+        // 3. Left-censored positive upper bounds (`AtMost(+2)`) on other AMR-negative classes
+        // must NOT inflate `mean_other_amr_neg_shift` into `BroadEffluxOrPorinShift`.
+        rows.push(pm(
+            13,
+            "S001",
+            "NARMS",
+            "Sensititre",
+            "gentamicin",
+            4.0,
+            Censor::Exact,
+            false,
+            true,
+        ));
+        rows.push(pm(
+            13,
+            "S001",
+            "NARMS",
+            "Sensititre",
+            "ciprofloxacin",
+            2.0,
+            Censor::AtMost,
+            false,
+            true,
+        ));
+        rows.push(pm(
+            13,
+            "S001",
+            "NARMS",
+            "Sensititre",
+            "tetracycline",
+            2.0,
+            Censor::AtMost,
+            false,
+            true,
+        ));
+
+        let _agg = audit_multidrug_panel_zero_id(&rows, None, &cfg).expect("zero-ID clean");
+        let res = audit_multidrug_panel(&rows, None, &cfg);
+        assert!(!res.tier1.iter().any(|e| e.isolate_idx == 10));
+        assert!(
+            res.tier1
+                .iter()
+                .any(|e| e.isolate_idx == 11 && e.drug == "gentamicin")
+        );
+        assert!(!res.tier1.iter().any(|e| e.isolate_idx == 12));
+        let t2_12 = res.tier2.iter().find(|e| e.isolate_idx == 12).unwrap();
+        assert_eq!(t2_12.n_forward_discordant_classes, 0);
+        assert_eq!(t2_12.n_reverse_discordant_classes, 0);
+
+        let t3_13 = res
+            .tier3
+            .iter()
+            .find(|t| t.isolate_idx == 13 && t.drug == "gentamicin")
+            .unwrap();
+        assert_eq!(t3_13.features.mean_other_amr_neg_shift, None);
+        assert_eq!(t3_13.bucket, TriageBucket::IsolatedSpikeCleanBackbone);
     }
 }
