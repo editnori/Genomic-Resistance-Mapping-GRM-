@@ -38,3 +38,4 @@ pub mod saved_models;
 pub mod serve;
 pub mod species;
 pub mod species_check;
+pub mod surveillance_pipeline;

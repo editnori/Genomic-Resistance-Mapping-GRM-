@@ -1094,6 +1094,18 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Run the four-layer surveillance pipeline (Layer 1 wild-type baseline
+    /// recalibration, Layer 2 intactness/on-switch/epistasis encoding, Layer 3
+    /// raw-read triage, and Layer 4 joint two-sideways historical monitoring)
+    /// from a JSON specification and write a JSON report.
+    Surveillance {
+        /// Input JSON specification (`grm::surveillance_pipeline::SurveillanceCliSpec`).
+        #[arg(long)]
+        input: PathBuf,
+        /// Output JSON report path.
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1820,7 +1832,28 @@ fn run(cli: Cli) -> Result<()> {
             delta_mic_standalone(&input, tree.as_deref(), &out)
         }
         Command::Tobit { input, out } => run_tobit(&input, &out),
+        Command::Surveillance { input, out } => run_surveillance(&input, &out),
     }
+}
+
+fn run_surveillance(input: &std::path::Path, out: &std::path::Path) -> Result<()> {
+    let raw = std::fs::read(input).with_context(|| format!("read {}", input.display()))?;
+    let spec: grm::surveillance_pipeline::SurveillanceCliSpec = serde_json::from_slice(&raw)
+        .with_context(|| format!("parse Surveillance CLI spec {}", input.display()))?;
+    let report = grm::surveillance_pipeline::run_cli_spec(&spec)?;
+    ensure_parent(out)?;
+    let bytes = serde_json::to_vec_pretty(&report)?;
+    std::fs::write(out, bytes).with_context(|| format!("write {}", out.display()))?;
+    eprintln!(
+        "surveillance ({}): L1={} L2={} L3={} L4={} -> {}",
+        report.label,
+        report.layer1_calibration.is_some(),
+        report.layer2_assembly.is_some(),
+        report.layer3_raw_read.is_some(),
+        report.layer4_surveillance.is_some(),
+        out.display()
+    );
+    Ok(())
 }
 
 fn run_tobit(input: &std::path::Path, out: &std::path::Path) -> Result<()> {
@@ -6409,6 +6442,173 @@ mod tests {
         assert!(re.marginal_sigma > 0.0 && re.test_nll.unwrap().is_finite());
         assert_eq!(re.mu_population.len(), 120);
         assert_eq!(re.breakpoint_portability.len(), 4);
+    }
+
+    #[test]
+    fn surveillance_cli_subcommand_parses_and_writes_all_four_layers() {
+        use grm::curate::Censor;
+        use grm::surveillance_pipeline::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let spec_path = dir.path().join("surveillance_spec.json");
+        let out_path = dir.path().join("surveillance_report.json");
+
+        let mut cal = vec![
+            CalibrationSample {
+                observed_log2_mic: -6.0,
+                raw_predicted_log2_mic: -2.0,
+                censor: Censor::AtMost,
+                is_wild_type: true,
+            };
+            5
+        ];
+        cal.push(CalibrationSample {
+            observed_log2_mic: -2.0,
+            raw_predicted_log2_mic: 2.0,
+            censor: Censor::Exact,
+            is_wild_type: false,
+        });
+        cal.push(CalibrationSample {
+            observed_log2_mic: 2.0,
+            raw_predicted_log2_mic: 6.0,
+            censor: Censor::Above,
+            is_wild_type: false,
+        });
+
+        let spec = SurveillanceCliSpec {
+            label: "four-layer-smoke".to_string(),
+            calibration_samples: Some(cal),
+            min_wt_anchor: DEFAULT_MIN_WT_ANCHOR,
+            assembly_loci: Some(vec![
+                AssemblyLocusCall {
+                    locus: "dfr".to_string(),
+                    state: IntactnessState::Intact,
+                    polarity: LocusPolarity::Effector,
+                    promoter_breadth_pct: None,
+                    step_wells: 0.5,
+                },
+                AssemblyLocusCall {
+                    locus: "sul".to_string(),
+                    state: IntactnessState::Intact,
+                    polarity: LocusPolarity::Effector,
+                    promoter_breadth_pct: None,
+                    step_wells: 0.5,
+                },
+                AssemblyLocusCall {
+                    locus: "tet(M)".to_string(),
+                    state: IntactnessState::Intact,
+                    polarity: LocusPolarity::Effector,
+                    promoter_breadth_pct: Some(60.0),
+                    step_wells: 4.0,
+                },
+            ]),
+            epistasis_rules: None,
+            private_burden: None,
+            min_promoter_breadth_pct: DEFAULT_MIN_PROMOTER_BREADTH_PCT,
+            raw_read_triage: Some(RawReadTriageInput {
+                platform: RawReadPlatform::IlluminaShortRead,
+                qc: HousekeepingQc {
+                    core_depth: 22.0,
+                    neg_ctrl_cn: 1.05,
+                    hk_lof_count: 0,
+                    hk_minor_sites: 0,
+                },
+                loci: vec![RawReadLocusEvidence {
+                    locus: "qnrB19".to_string(),
+                    polarity: LocusPolarity::Effector,
+                    assembly_state: IntactnessState::Absent,
+                    raw_breadth_5x_pct: 100.0,
+                    short_read_cn: 50.2,
+                    ont_read_cn: None,
+                    replicon_len_kb: Some(2.7),
+                    ont_multicopy_reads: 0,
+                    ont_pct_with_is26: None,
+                    minor_allele_af: None,
+                    minor_allele_alt_reads: 0,
+                    raw_internal_stop_or_frameshift: false,
+                    raw_promoter_breadth_pct: None,
+                }],
+            }),
+            historical_series: Some(vec![
+                YearCohortPoint {
+                    year: 2015,
+                    n_isolates: 500,
+                    wt_median_log2_mic: -6.0,
+                    pct_cal_elev_ge2_5w: 3.0,
+                    pct_stepping_stone: 3.0,
+                    pct_high_state: 0.2,
+                    pct_binary_r: 0.4,
+                },
+                YearCohortPoint {
+                    year: 2016,
+                    n_isolates: 500,
+                    wt_median_log2_mic: -6.0,
+                    pct_cal_elev_ge2_5w: 3.2,
+                    pct_stepping_stone: 3.1,
+                    pct_high_state: 0.2,
+                    pct_binary_r: 0.4,
+                },
+                YearCohortPoint {
+                    year: 2017,
+                    n_isolates: 500,
+                    wt_median_log2_mic: -6.0,
+                    pct_cal_elev_ge2_5w: 3.1,
+                    pct_stepping_stone: 3.0,
+                    pct_high_state: 0.3,
+                    pct_binary_r: 0.5,
+                },
+                YearCohortPoint {
+                    year: 2018,
+                    n_isolates: 500,
+                    wt_median_log2_mic: -6.0,
+                    pct_cal_elev_ge2_5w: 12.5,
+                    pct_stepping_stone: 11.8,
+                    pct_high_state: 0.6,
+                    pct_binary_r: 0.9,
+                },
+            ]),
+            surveillance_config: TwoSidewaysConfig::default(),
+        };
+        std::fs::write(&spec_path, serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
+
+        let cli = Cli::try_parse_from([
+            "grm",
+            "surveillance",
+            "--input",
+            spec_path.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Surveillance { input, out } => run_surveillance(&input, &out).unwrap(),
+            _ => panic!("expected Command::Surveillance"),
+        }
+
+        let report: SurveillanceCliReport =
+            serde_json::from_slice(&std::fs::read(&out_path).unwrap()).unwrap();
+        assert_eq!(report.format, SURVEILLANCE_PIPELINE_FORMAT);
+        assert_eq!(
+            report
+                .layer1_calibration
+                .as_ref()
+                .unwrap()
+                .wt_recalibrated
+                .ea_pct,
+            100.0
+        );
+        assert_eq!(
+            report.layer2_assembly.as_ref().unwrap().triggered_epistasis,
+            vec!["tmp_smx_dfr_x_sul_and_gate"]
+        );
+        assert_eq!(
+            report.layer3_raw_read.as_ref().unwrap().primary_mechanism,
+            RawReadMechanism::UnassembledDroppedPlasmid
+        );
+        assert_eq!(
+            report.layer4_surveillance.as_ref().unwrap().yearly[3].state,
+            SurveillanceAlertState::ConfirmedWave
+        );
     }
 
     #[test]
