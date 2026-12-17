@@ -422,6 +422,106 @@ class TestZeroIdExportSanitization(unittest.TestCase):
             self.assertIn("biosample=1", err_buf.getvalue())
             self.assertNotIn(secret_bs, err_buf.getvalue())
 
+    def test_portal_ids_with_trailing_punctuation_spaced_labels_and_numeric_fields(self) -> None:
+        low_id = "562" + ".11"
+        high_id = "990001" + ".11"
+        text_probes = [
+            f"portal genome {low_id}.",
+            f"portal genome {high_id}.",
+            f"Genome ID: {low_id}",
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            for idx, probe in enumerate(text_probes):
+                p = tmp / f"probe_{idx}.txt"
+                p.write_text(probe + "\n", encoding="utf-8")
+
+                err_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf):
+                    rc_strict = cli_main(["sanitize", "--input", str(p), "--strict"])
+                self.assertEqual(rc_strict, 2, msg=f"strict missed: {probe}")
+                self.assertNotIn(low_id, err_buf.getvalue())
+                self.assertNotIn(high_id, err_buf.getvalue())
+
+                out_buf = io.StringIO()
+                with contextlib.redirect_stdout(out_buf):
+                    rc_norm = cli_main(["sanitize", "--input", str(p)])
+                self.assertEqual(rc_norm, 0, msg=f"normal failed: {probe}")
+                self.assertIn("[REDACTED_ID]", out_buf.getvalue())
+                self.assertNotIn(low_id, out_buf.getvalue())
+                self.assertNotIn(high_id, out_buf.getvalue())
+
+            # Numeric portal ID inside identifier field must be rejected/redacted
+            # while ordinary numeric measurements stay intact.
+            num_json = tmp / "numeric_portal.json"
+            num_json.write_text(
+                '{"genome_id": ' + low_id + ', "median_depth": 340.12}\n',
+                encoding="utf-8",
+            )
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc_num_strict = cli_main(["sanitize", "--input", str(num_json), "--strict"])
+            self.assertEqual(rc_num_strict, 2)
+            self.assertIn("bvbrc_genome_id=1", err_buf.getvalue())
+            self.assertNotIn(low_id, err_buf.getvalue())
+
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                rc_num_norm = cli_main(["sanitize", "--input", str(num_json)])
+            self.assertEqual(rc_num_norm, 0)
+            cleaned = json.loads(out_buf.getvalue())
+            self.assertEqual(cleaned["genome_id"], "[REDACTED_ID]")
+            self.assertEqual(cleaned["median_depth"], 340.12)
+
+    def test_cli_sanitize_top_level_escaped_json_string_and_duplicate_keys(self) -> None:
+        secret_bs = "SAMN" + "77776666"
+        top_level_escaped = '"\\u0053AMN77776666"'
+        dup_key_json = '{"note": "\\u0053AMN77776666", "note": "safe"}'
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+
+            p_str = tmp / "top_level_str.json"
+            p_str.write_text(top_level_escaped, encoding="utf-8")
+
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc_str_strict = cli_main(["sanitize", "--input", str(p_str), "--strict"])
+            self.assertEqual(rc_str_strict, 2)
+            self.assertIn("biosample=1", err_buf.getvalue())
+            self.assertNotIn(secret_bs, err_buf.getvalue())
+
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                rc_str_norm = cli_main(["sanitize", "--input", str(p_str)])
+            self.assertEqual(rc_str_norm, 0)
+            self.assertEqual(json.loads(out_buf.getvalue()), "[REDACTED_ID]")
+            self.assertNotIn(secret_bs, out_buf.getvalue())
+
+            p_dup = tmp / "dup_keys.json"
+            p_dup.write_text(dup_key_json, encoding="utf-8")
+            for extra in ([], ["--strict"]):
+                err_buf = io.StringIO()
+                out_buf = io.StringIO()
+                with contextlib.redirect_stderr(err_buf), contextlib.redirect_stdout(out_buf):
+                    rc_dup = cli_main(["sanitize", "--input", str(p_dup), *extra])
+                self.assertEqual(rc_dup, 2)
+                self.assertIn("duplicate", err_buf.getvalue().lower())
+                self.assertNotIn(secret_bs, err_buf.getvalue())
+                self.assertEqual(out_buf.getvalue(), "")
+
+            # Key-collision failure in CLI normal mode exits 2 cleanly without echoing IDs
+            id_a = "SAMN" + "11111111"
+            id_b = "SAMN" + "22222222"
+            p_col = tmp / "key_collision.json"
+            p_col.write_text(json.dumps({id_a: 1, id_b: 2}), encoding="utf-8")
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc_col = cli_main(["sanitize", "--input", str(p_col)])
+            self.assertEqual(rc_col, 2)
+            self.assertIn("collision", err_buf.getvalue().lower())
+            self.assertNotIn(id_a, err_buf.getvalue())
+            self.assertNotIn(id_b, err_buf.getvalue())
+
 
 class TestHygieneGuardsAndCliRoundTrip(unittest.TestCase):
     """Verify TMP-SMX guard, study concentration guard, and offline CLI commands."""
@@ -481,6 +581,54 @@ class TestHygieneGuardsAndCliRoundTrip(unittest.TestCase):
         self.assertTrue(st_res.single_study_concentration_warning)
         self.assertTrue(st_res.low_study_overlap_warning)
         self.assertTrue(st_res.host_imbalance_warning)
+
+    def test_tmp_smx_censor_unicode_normalization_and_conflict_rejection(self) -> None:
+        # Unicode <= / >= in explicit censor field matches inline signs identically.
+        unicode_left = detect_tmp_smx_ratio_mix(
+            "TMP-SMX",
+            [
+                {"mic": "<=0.5", "censor": "≤", "reported_sir": "S"},
+                {"mic": "1", "censor": "=", "reported_sir": "S"},
+                {"mic": 2.0, "censor": "==", "reported_sir": "S"},
+                {"mic": "<=64", "censor": "≤", "reported_sir": "S"},
+                {"mic": 64.0, "censor": "≤", "reported_sir": "S"},
+            ],
+        )
+        self.assertFalse(unicode_left.detected)
+        self.assertEqual(unicode_left.n_high_combined, 0)
+        self.assertEqual(unicode_left.n_high_mic_susceptible, 0)
+
+        unicode_right = detect_tmp_smx_ratio_mix(
+            "TMP-SMX",
+            [
+                {"mic": "≥64", "censor": ">=", "reported_sir": "S"},
+                {"mic": 128.0, "censor": "≥", "reported_sir": "R"},
+                {"mic": "64", "censor": "exact", "reported_sir": "R"},
+                {"mic": ">64", "censor": "above", "reported_sir": "R"},
+                {"mic": ">=128", "censor": "≥", "reported_sir": "R"},
+            ],
+        )
+        self.assertTrue(unicode_right.high_mic_susceptible_conflict)
+        self.assertEqual(unicode_right.n_high_mic_susceptible, 1)
+
+        # Unrecognized explicit censor fails closed rather than degrading to exact.
+        with self.assertRaises(ValueError):
+            detect_tmp_smx_ratio_mix(
+                "TMP-SMX",
+                [{"mic": "<=64", "censor": "approx", "reported_sir": "S"}],
+            )
+
+        # Conflicting explicit vs inline censor fails closed.
+        with self.assertRaises(ValueError):
+            detect_tmp_smx_ratio_mix(
+                "TMP-SMX",
+                [{"mic": "<=64", "censor": "exact", "reported_sir": "S"}],
+            )
+        with self.assertRaises(ValueError):
+            detect_tmp_smx_ratio_mix(
+                "TMP-SMX",
+                [{"mic": "<=64", "censor": ">=", "reported_sir": "S"}],
+            )
 
     def test_cli_audit_cohort_and_strict_sanitize(self) -> None:
         fake_bs = "SAMN" + "09998888"

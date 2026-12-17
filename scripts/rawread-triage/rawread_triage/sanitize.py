@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import math
 import re
 from typing import Any
 
@@ -22,7 +23,7 @@ _FORBIDDEN_ID_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "bvbrc_genome_id",
         re.compile(
-            r"(?<![A-Za-z0-9.])(?:\d{3,7}\.\d{3,6}|\d{5,7}\.\d{1,6})(?![A-Za-z0-9.])"
+            r"(?<![A-Za-z0-9])(?<!\d\.)(?:\d{3,7}\.\d{3,6}|\d{5,7}\.\d{1,6})(?![A-Za-z0-9]|\.\d)"
         ),
     ),
 )
@@ -30,25 +31,46 @@ _FORBIDDEN_ID_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 # Short-suffix portal genome IDs (e.g. 562.11 or 1280.4) recognized when paired
 # with portal/genome/isolate text context or identifier field names.
 _CONTEXTUAL_PORTAL_ID_RE = re.compile(
-    r"(?P<prefix>\b(?:portal(?:\s+genome)?|genome(?:_?id)?|bvbrc(?:_?id)?|patric(?:_?id)?|isolate(?:_?id)?|sample(?:_?id)?|strain(?:_?id)?)\s*(?:[:=#]\s*|\s+))"
-    r"(?P<id>\d{3,7}\.\d{1,6})(?![A-Za-z0-9.])",
+    r"(?P<prefix>\b(?:"
+    r"portal(?:\s+genome)?(?:[\s_-]*id)?|"
+    r"genome(?:[\s_-]*id)?|"
+    r"bvbrc(?:[\s_-]*(?:genome[\s_-]*)?id)?|"
+    r"patric(?:[\s_-]*(?:genome[\s_-]*)?id)?|"
+    r"isolate(?:[\s_-]*id)?|"
+    r"sample(?:[\s_-]*id)?|"
+    r"strain(?:[\s_-]*id)?"
+    r")['\"]?\s*(?:[:=#]\s*['\"]?|\s+))"
+    r"(?P<id>\d{3,7}\.\d{1,6})(?![A-Za-z0-9]|\.\d)",
     re.IGNORECASE,
 )
-_STRICT_PORTAL_FIELD_ID_RE = re.compile(r"(?<![A-Za-z0-9.])\d{3,7}\.\d{1,6}(?![A-Za-z0-9.])")
+_STRICT_PORTAL_FIELD_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?<!\d\.)\d{3,7}\.\d{1,6}(?![A-Za-z0-9]|\.\d)"
+)
 _PORTAL_ID_FIELD_NAMES = frozenset(
     {
         "genome",
+        "genomes",
         "genome_id",
+        "genome_ids",
         "portal_id",
+        "portal_ids",
         "portal_genome",
         "portal_genome_id",
+        "portal_genome_ids",
         "bvbrc_id",
+        "bvbrc_ids",
         "bvbrc_genome_id",
+        "bvbrc_genome_ids",
         "patric_id",
+        "patric_ids",
         "patric_genome_id",
+        "patric_genome_ids",
         "isolate_id",
+        "isolate_ids",
         "sample_id",
+        "sample_ids",
         "accession",
+        "accessions",
     }
 )
 
@@ -76,8 +98,33 @@ class ZeroIdViolationError(ValueError):
 def _is_portal_id_field(field_name: str | None) -> bool:
     if not field_name:
         return False
-    low = field_name.strip().lower()
-    return low in _PORTAL_ID_FIELD_NAMES or low.endswith("_genome_id") or low.endswith("_portal_id")
+    low = re.sub(r"[\s\-]+", "_", field_name.strip().lower())
+    return (
+        low in _PORTAL_ID_FIELD_NAMES
+        or low.endswith(
+            (
+                "_genome_id",
+                "_genome_ids",
+                "_portal_id",
+                "_portal_ids",
+                "_isolate_id",
+                "_isolate_ids",
+                "_sample_id",
+                "_sample_ids",
+            )
+        )
+    )
+
+
+def _numeric_portal_id_text(obj: Any, field_name: str | None) -> str | None:
+    """Return string form if ``obj`` is a finite numeric value inside an ID field."""
+    if not _is_portal_id_field(field_name):
+        return None
+    if isinstance(obj, bool) or not isinstance(obj, (int, float)):
+        return None
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return None
+    return str(obj)
 
 
 def find_forbidden_ids(text: str, *, field_name: str | None = None) -> list[tuple[str, str]]:
@@ -134,6 +181,9 @@ def sanitize_payload(
     """
     if isinstance(obj, str):
         return sanitize_text(obj, replacement=replacement, field_name=_field_name)
+    num_text = _numeric_portal_id_text(obj, _field_name)
+    if num_text is not None and find_forbidden_ids(num_text, field_name=_field_name):
+        return replacement
     if isinstance(obj, list):
         return [
             sanitize_payload(item, replacement=replacement, _field_name=_field_name)
@@ -169,6 +219,8 @@ def _collect_payload_findings(
 ) -> None:
     if isinstance(obj, str):
         out.extend(find_forbidden_ids(obj, field_name=field_name))
+    elif (num_text := _numeric_portal_id_text(obj, field_name)) is not None:
+        out.extend(find_forbidden_ids(num_text, field_name=field_name))
     elif isinstance(obj, dict):
         for k, v in obj.items():
             key_str = str(k)

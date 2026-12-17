@@ -535,20 +535,49 @@ def detect_tmp_smx_ratio_mix(
             warnings=(),
         )
 
+    _CENSOR_ALIASES = {
+        "exact": "exact",
+        "=": "exact",
+        "==": "exact",
+        "at_most": "at_most",
+        "atmost": "at_most",
+        "left": "at_most",
+        "<=": "at_most",
+        "=<": "at_most",
+        "≤": "at_most",
+        "<": "at_most",
+        "above": "above",
+        "right": "above",
+        ">=": "above",
+        "=>": "above",
+        "≥": "above",
+        ">": "above",
+    }
+
+    def _normalize_censor_token(raw_censor: Any) -> str | None:
+        if raw_censor is None:
+            return None
+        token = str(raw_censor).strip().lower()
+        if not token:
+            return None
+        normalized = _CENSOR_ALIASES.get(token)
+        if normalized is None:
+            raise ValueError(f"unrecognized MIC censor bound: {raw_censor!r}")
+        return normalized
+
     def _parse_mic_and_censor(rec: Mapping[str, Any]) -> tuple[float | None, str]:
         raw_mic = rec.get("mic")
-        if raw_mic is None:
+        if raw_mic is None or isinstance(raw_mic, bool):
             return None, "exact"
-        explicit_censor = str(rec.get("censor") or "").strip().lower()
-        censor = "exact"
-        if explicit_censor in {"at_most", "atmost", "left", "<=", "<"}:
-            censor = "at_most"
-        elif explicit_censor in {"above", "right", ">=", ">"}:
-            censor = "above"
+        explicit_censor = _normalize_censor_token(rec.get("censor"))
         if isinstance(raw_mic, (int, float)):
             val = float(raw_mic)
-            return (val if val > 0.0 and math.isfinite(val) else None), censor
+            return (
+                (val if val > 0.0 and math.isfinite(val) else None),
+                explicit_censor or "exact",
+            )
         text = str(raw_mic).strip()
+        inline_censor: str | None = None
         for sign, c_tag in (
             ("<=", "at_most"),
             ("=<", "at_most"),
@@ -556,15 +585,20 @@ def detect_tmp_smx_ratio_mix(
             (">=", "above"),
             ("=>", "above"),
             ("≥", "above"),
+            ("==", "exact"),
             ("<", "at_most"),
             (">", "above"),
             ("=", "exact"),
         ):
             if text.startswith(sign):
-                if not explicit_censor:
-                    censor = c_tag
+                inline_censor = c_tag
                 text = text[len(sign) :].strip()
                 break
+        if explicit_censor is not None and inline_censor is not None and explicit_censor != inline_censor:
+            raise ValueError(
+                f"conflicting MIC censor bounds: explicit {explicit_censor!r} vs inline {inline_censor!r}"
+            )
+        censor = explicit_censor or inline_censor or "exact"
         first = text.split("/", 1)[0].strip()
         try:
             val = float(first)

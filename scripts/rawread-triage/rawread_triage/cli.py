@@ -28,8 +28,27 @@ from .sanitize import (
 from .stats import AssociationFeature, evaluate_association_scan
 
 
+class _DuplicateJsonKeyError(ValueError):
+    """Raised when a JSON object contains duplicate keys before dict construction."""
+
+
+def _reject_duplicate_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, val in pairs:
+        if key in out:
+            raise _DuplicateJsonKeyError(
+                "duplicate JSON object key detected; deduplicate keys before exporting"
+            )
+        out[key] = val
+    return out
+
+
+def _loads_json_strict_keys(text: str) -> Any:
+    return json.loads(text, object_pairs_hook=_reject_duplicate_json_pairs)
+
+
 def _load_json(path: pathlib.Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))
+    return _loads_json_strict_keys(path.read_text(encoding="utf-8"))
 
 
 def _write_json(path: pathlib.Path | None, payload: Any, *, sanitize: bool = True) -> None:
@@ -210,29 +229,41 @@ def _cmd_sanitize(args: argparse.Namespace) -> int:
     in_path = pathlib.Path(args.input)
     text = in_path.read_text(encoding="utf-8")
     parsed_json: Any = None
-    is_json = False
+    is_json_value = False
     try:
-        parsed_json = json.loads(text)
-        is_json = isinstance(parsed_json, (dict, list))
+        parsed_json = _loads_json_strict_keys(text)
+        is_json_value = isinstance(parsed_json, (dict, list, str))
+    except _DuplicateJsonKeyError as exc:
+        sys.stderr.write(f"ERROR: {exc}\n")
+        return 2
     except json.JSONDecodeError:
-        is_json = False
+        is_json_value = False
 
     if args.strict:
         try:
             assert_zero_id_payload(text)
-            if is_json:
+            if is_json_value:
                 assert_zero_id_payload(parsed_json)
         except ZeroIdViolationError as exc:
             sys.stderr.write(f"ERROR: {exc}\n")
             return 2
         cleaned = text
     else:
-        if is_json:
-            cleaned_obj = sanitize_payload(parsed_json)
-            assert_zero_id_payload(cleaned_obj)
-            cleaned = json.dumps(cleaned_obj, indent=2, sort_keys=True) + "\n"
-        else:
-            cleaned = sanitize_text(text)
+        try:
+            if isinstance(parsed_json, (dict, list)):
+                cleaned_obj = sanitize_payload(parsed_json)
+                assert_zero_id_payload(cleaned_obj)
+                cleaned = json.dumps(cleaned_obj, indent=2, sort_keys=True) + "\n"
+            elif is_json_value and isinstance(parsed_json, str):
+                cleaned_str = sanitize_text(parsed_json)
+                assert_zero_id_payload(cleaned_str)
+                cleaned = json.dumps(cleaned_str) + "\n"
+            else:
+                cleaned = sanitize_text(text)
+                assert_zero_id_payload(cleaned)
+        except (ZeroIdViolationError, ValueError) as exc:
+            sys.stderr.write(f"ERROR: {exc}\n")
+            return 2
 
     if args.out:
         out_path = pathlib.Path(args.out)
