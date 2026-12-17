@@ -264,8 +264,16 @@ def _md_link_url_span(text: str, start: int, end: int) -> tuple[int, int]:
     if i >= end:
         return i, i
     if text[i] == "<":
-        gt = text.find(">", i + 1, end)
-        return (i + 1, gt) if gt != -1 else (i + 1, end)
+        j = i + 1
+        while j < end:
+            ch = text[j]
+            if ch == "\\" and j + 1 < end and text[j + 1] not in "\r\n":
+                j += 2
+                continue
+            if ch == ">":
+                return i + 1, j
+            j += 1
+        return i + 1, end
     j = i
     while j < end and text[j] not in " \t\r\n":
         j += 1
