@@ -65,15 +65,15 @@ _ANY_GAP_RE = re.compile(r"[ \t]*(?:\r?\n(?:[ \t]*>)*[ \t]*)+|[ \t]+")
 _LABEL_DELIM_RE = re.compile(r"[:=|]|#+")
 _SETEXT_UNDERLINE_RE = re.compile(r"(?:={3,}|-{3,})[ \t]*(?=\r?\n)")
 _FENCE_OPEN_RE = re.compile(r"(`{3,}|~{3,})[^\r\n]*(?=\r?\n)")
-_LIST_MARKER_RE = re.compile(r"(?:[-*+:]|~(?=[ \t])|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?")
+_LIST_MARKER_RE = re.compile(
+    r"(?:(?:[-*+]|~(?=[ \t])|\d+[.)])[ \t]+|:[ \t]*)(?:\[[ xX]\][ \t]+)?"
+)
 _OPEN_WRAP_RE = re.compile(r"(?:['\"`*_~\(\{<]|\[(?!REDACTED_ID\]))+")
 _CLOSE_WRAP_RE = re.compile(r"(?:[ \t]*['\"`*_~\)\]\}>])+")
-_MD_LINK_DEST_RE = re.compile(r"\((?:[^()\r\n\\]|\\.|\([^()\r\n]*\))*\)|\[[^\[\]\r\n]*\]")
 _PUNCT_SEP_RE = re.compile(r"[,;/]")
 _CONJ_WORD_RE = re.compile(r"(?:and|or)(?![A-Za-z0-9])", re.IGNORECASE)
 _MD_TABLE_QUOTE_PREFIX_RE = re.compile(r"^(?:[ \t]*>[ \t]*)*[ \t]*")
 _MD_TABLE_SEP_CELL_RE = re.compile(r"^:?-+:?$")
-_MD_HEADER_LINK_RE = re.compile(r"^\[([^\]]+)\](?:\([^)]*\)|\[[^\]]*\])$")
 _MD_HEADER_STRIP_RE = re.compile(r"^[\s'\"`*_~:#=]+|[\s'\"`*_~:#=]+$")
 _ID_SUFFIX_ATTACHED_RE = re.compile(r"(?<=[A-Za-z0-9])ID(s?)(?=$|[^A-Za-z0-9])")
 _ID_SUFFIX_SEPARATE_RE = re.compile(r"(?<![A-Za-z0-9])ID(s?)(?=$|[^A-Za-z0-9])")
@@ -196,6 +196,105 @@ def _numeric_portal_id_text(obj: Any, field_name: str | None) -> str | None:
     return str(obj)
 
 
+def _match_md_link_dest(text: str, pos: int, end: int) -> tuple[int, int] | None:
+    """Match a Markdown inline ``(...)`` (with balanced parens) or reference ``[...]`` target."""
+    if pos >= end:
+        return None
+    if text[pos] == "(":
+        depth = 0
+        i = pos
+        in_angle = False
+        in_quote: str | None = None
+        while i < end:
+            ch = text[i]
+            if ch == "\\" and i + 1 < end and text[i + 1] not in "\r\n":
+                i += 2
+                continue
+            if ch in "\r\n":
+                if text[i : i + 2] == "\r\n":
+                    i += 2
+                else:
+                    i += 1
+                if i < end and text[i] in "\r\n":
+                    return None
+                continue
+            if in_angle:
+                if ch == ">":
+                    in_angle = False
+                i += 1
+                continue
+            if in_quote is not None:
+                if ch == in_quote:
+                    in_quote = None
+                i += 1
+                continue
+            if ch == "<" and depth == 1 and all(c in " \t\r\n" for c in text[pos + 1 : i]):
+                in_angle = True
+            elif ch in ('"', "'") and depth == 1 and i > pos + 1 and text[i - 1] in " \t\r\n":
+                in_quote = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return (pos, i + 1)
+            i += 1
+        return None
+    if text[pos] == "[":
+        i = pos + 1
+        while i < end:
+            ch = text[i]
+            if ch == "\\" and i + 1 < end and text[i + 1] not in "\r\n":
+                i += 2
+                continue
+            if ch in "\r\n[":
+                return None
+            if ch == "]":
+                return (pos, i + 1)
+            i += 1
+        return None
+    return None
+
+
+def _md_link_url_span(text: str, start: int, end: int) -> tuple[int, int]:
+    """Return ``(url_start, url_end)`` inside a Markdown ``(...)`` destination, excluding any title."""
+    i = start
+    while i < end and text[i] in " \t\r\n":
+        i += 1
+    if i >= end:
+        return i, i
+    if text[i] == "<":
+        gt = text.find(">", i + 1, end)
+        return (i + 1, gt) if gt != -1 else (i + 1, end)
+    j = i
+    while j < end and text[j] not in " \t\r\n":
+        j += 1
+    return i, j
+
+
+def _unwrap_md_header_text(raw_header: str) -> str:
+    """Strip Markdown wrappers, punctuation, and linked-header targets from a table column name."""
+    hdr = _MD_HEADER_STRIP_RE.sub("", raw_header)
+    while hdr.startswith("["):
+        close_br = -1
+        i = 1
+        while i < len(hdr):
+            if hdr[i] == "\\" and i + 1 < len(hdr):
+                i += 2
+                continue
+            if hdr[i] == "]":
+                close_br = i
+                break
+            i += 1
+        if close_br == -1:
+            break
+        dest = _match_md_link_dest(hdr, close_br + 1, len(hdr))
+        if dest is None or dest[1] != len(hdr):
+            break
+        hdr = _MD_HEADER_STRIP_RE.sub("", hdr[1:close_br])
+    return hdr
+
+
 def _split_md_table_cells(line: str, line_offset: int) -> list[tuple[int, int]] | None:
     """Return ``(start, end)`` absolute text offsets for cells in a Markdown pipe-table row."""
     quote_match = _MD_TABLE_QUOTE_PREFIX_RE.match(line)
@@ -254,10 +353,7 @@ def _scan_markdown_table_portal_spans(text: str) -> list[tuple[int, int]]:
         ):
             portal_cols: list[int] = []
             for col_idx, (hs, he) in enumerate(hdr_cells):
-                hdr_text = _MD_HEADER_STRIP_RE.sub("", text[hs:he])
-                link_m = _MD_HEADER_LINK_RE.fullmatch(hdr_text)
-                if link_m is not None:
-                    hdr_text = _MD_HEADER_STRIP_RE.sub("", link_m.group(1))
+                hdr_text = _unwrap_md_header_text(text[hs:he])
                 if _is_portal_id_field(hdr_text) or (
                     _CONTEXTUAL_LABEL_RE.fullmatch(hdr_text) is not None
                 ):
@@ -294,9 +390,9 @@ def _consume_prefix_to_first_item(
     if em:
         pos = em.end()
     if pos < scan_end and text[pos] == "]":
-        ld = _MD_LINK_DEST_RE.match(text, pos + 1, scan_end)
-        if ld:
-            pos = ld.end()
+        ld = _match_md_link_dest(text, pos + 1, scan_end)
+        if ld is not None:
+            pos = ld[1]
             em_link = _EMPHASIS_WRAP_RE.match(text, pos, scan_end)
             if em_link:
                 pos = em_link.end()
@@ -420,18 +516,18 @@ def _consume_item_separator(
             )
             pos = cw.end()
             if closed_text.endswith("]"):
-                ld = _MD_LINK_DEST_RE.match(text, pos, end)
-                if ld:
-                    if extra_spans is not None and ld.group(0).startswith("("):
-                        dest_start = ld.start() + 1
-                        dest_end = ld.end() - 1
-                        ws_m = re.search(r"\s", text[dest_start:dest_end])
-                        url_end = dest_start + ws_m.start() if ws_m else dest_end
+                ld = _match_md_link_dest(text, pos, end)
+                if ld is not None:
+                    ld_start, ld_end = ld
+                    if extra_spans is not None and text[ld_start] == "(":
+                        url_start, url_end = _md_link_url_span(
+                            text, ld_start + 1, ld_end - 1
+                        )
                         for id_m in _STRICT_PORTAL_FIELD_ID_RE.finditer(
-                            text, dest_start, url_end
+                            text, url_start, url_end
                         ):
                             extra_spans.append(id_m.span())
-                    pos = ld.end()
+                    pos = ld_end
                     continue
         break
 
