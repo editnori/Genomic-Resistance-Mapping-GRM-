@@ -63,17 +63,18 @@ _HORIZ_SPACE_RE = re.compile(r"[ \t]+")
 _LINE_GAP_RE = re.compile(r"[ \t]*(?:\r?\n(?:[ \t]*>)*[ \t]*)+")
 _ANY_GAP_RE = re.compile(r"[ \t]*(?:\r?\n(?:[ \t]*>)*[ \t]*)+|[ \t]+")
 _LABEL_DELIM_RE = re.compile(r"[:=|]|#+")
-_DEF_LIST_COLON_RE = re.compile(r"[ \t]*\r?\n(?:[ \t]*>)*[ \t]*:[ \t]*")
 _SETEXT_UNDERLINE_RE = re.compile(r"(?:={3,}|-{3,})[ \t]*(?=\r?\n)")
 _FENCE_OPEN_RE = re.compile(r"(`{3,}|~{3,})[^\r\n]*(?=\r?\n)")
-_LIST_MARKER_RE = re.compile(r"(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?")
+_LIST_MARKER_RE = re.compile(r"(?:[-*+:]|~(?=[ \t])|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?")
 _OPEN_WRAP_RE = re.compile(r"(?:['\"`*_~\(\{<]|\[(?!REDACTED_ID\]))+")
 _CLOSE_WRAP_RE = re.compile(r"(?:[ \t]*['\"`*_~\)\]\}>])+")
+_MD_LINK_DEST_RE = re.compile(r"\((?:[^()\r\n\\]|\\.|\([^()\r\n]*\))*\)|\[[^\[\]\r\n]*\]")
 _PUNCT_SEP_RE = re.compile(r"[,;/]")
 _CONJ_WORD_RE = re.compile(r"(?:and|or)(?![A-Za-z0-9])", re.IGNORECASE)
-_MD_TABLE_QUOTE_PREFIX_RE = re.compile(r"^(?:[ \t]*>[ \t]*)*")
-_MD_TABLE_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
-_MD_HEADER_STRIP_RE = re.compile(r"^[\s'\"`*_~]+|[\s'\"`*_~]+$")
+_MD_TABLE_QUOTE_PREFIX_RE = re.compile(r"^(?:[ \t]*>[ \t]*)*[ \t]*")
+_MD_TABLE_SEP_CELL_RE = re.compile(r"^:?-+:?$")
+_MD_HEADER_LINK_RE = re.compile(r"^\[([^\]]+)\](?:\([^)]*\)|\[[^\]]*\])$")
+_MD_HEADER_STRIP_RE = re.compile(r"^[\s'\"`*_~:#=]+|[\s'\"`*_~:#=]+$")
 _ID_SUFFIX_ATTACHED_RE = re.compile(r"(?<=[A-Za-z0-9])ID(s?)(?=$|[^A-Za-z0-9])")
 _ID_SUFFIX_SEPARATE_RE = re.compile(r"(?<![A-Za-z0-9])ID(s?)(?=$|[^A-Za-z0-9])")
 _CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
@@ -205,11 +206,16 @@ def _split_md_table_cells(line: str, line_offset: int) -> list[tuple[int, int]] 
     body = line[body_start:body_end]
     if "|" not in body:
         return None
-    pipes = [
-        idx
-        for idx, ch in enumerate(body)
-        if ch == "|" and (idx == 0 or body[idx - 1] != "\\")
-    ]
+    pipes: list[int] = []
+    for idx, ch in enumerate(body):
+        if ch == "|":
+            bs = 0
+            k = idx - 1
+            while k >= 0 and body[k] == "\\":
+                bs += 1
+                k -= 1
+            if bs % 2 == 0:
+                pipes.append(idx)
     if not pipes:
         return None
     bounds = [-1, *pipes, len(body)]
@@ -249,6 +255,9 @@ def _scan_markdown_table_portal_spans(text: str) -> list[tuple[int, int]]:
             portal_cols: list[int] = []
             for col_idx, (hs, he) in enumerate(hdr_cells):
                 hdr_text = _MD_HEADER_STRIP_RE.sub("", text[hs:he])
+                link_m = _MD_HEADER_LINK_RE.fullmatch(hdr_text)
+                if link_m is not None:
+                    hdr_text = _MD_HEADER_STRIP_RE.sub("", link_m.group(1))
                 if _is_portal_id_field(hdr_text) or (
                     _CONTEXTUAL_LABEL_RE.fullmatch(hdr_text) is not None
                 ):
@@ -284,6 +293,13 @@ def _consume_prefix_to_first_item(
     em = _EMPHASIS_WRAP_RE.match(text, pos, scan_end)
     if em:
         pos = em.end()
+    if pos < scan_end and text[pos] == "]":
+        ld = _MD_LINK_DEST_RE.match(text, pos + 1, scan_end)
+        if ld:
+            pos = ld.end()
+            em_link = _EMPHASIS_WRAP_RE.match(text, pos, scan_end)
+            if em_link:
+                pos = em_link.end()
     sp = _HORIZ_SPACE_RE.match(text, pos, scan_end)
     if sp:
         pos = sp.end()
@@ -296,11 +312,6 @@ def _consume_prefix_to_first_item(
         em2 = _EMPHASIS_WRAP_RE.match(text, pos, scan_end)
         if em2:
             pos = em2.end()
-    else:
-        dl = _DEF_LIST_COLON_RE.match(text, pos, scan_end)
-        if dl:
-            pos = dl.end()
-            saw_boundary = True
 
     while pos < scan_end:
         prev = pos
@@ -396,13 +407,33 @@ def _consume_item_separator(
     in_fence: bool,
     bracket_depth: int,
     in_list_items: bool,
+    extra_spans: list[tuple[int, int]] | None = None,
 ) -> tuple[int, int, bool] | None:
-    """Advance past closing wrappers and a valid list separator to the next item."""
+    """Advance past closing wrappers, optional Markdown link targets, and a valid list separator."""
     item_end = pos
-    cw = _CLOSE_WRAP_RE.match(text, pos, end)
-    if cw:
-        bracket_depth = max(0, bracket_depth - sum(1 for ch in cw.group(0) if ch in ")]}"))
-        pos = cw.end()
+    while pos < end:
+        cw = _CLOSE_WRAP_RE.match(text, pos, end)
+        if cw:
+            closed_text = cw.group(0)
+            bracket_depth = max(
+                0, bracket_depth - sum(1 for ch in closed_text if ch in ")]}")
+            )
+            pos = cw.end()
+            if closed_text.endswith("]"):
+                ld = _MD_LINK_DEST_RE.match(text, pos, end)
+                if ld:
+                    if extra_spans is not None and ld.group(0).startswith("("):
+                        dest_start = ld.start() + 1
+                        dest_end = ld.end() - 1
+                        ws_m = re.search(r"\s", text[dest_start:dest_end])
+                        url_end = dest_start + ws_m.start() if ws_m else dest_end
+                        for id_m in _STRICT_PORTAL_FIELD_ID_RE.finditer(
+                            text, dest_start, url_end
+                        ):
+                            extra_spans.append(id_m.span())
+                    pos = ld.end()
+                    continue
+        break
 
     # 1. Punctuation separator: ',', ';', '/' (optionally followed by 'and'/'or'/'&' across lines)
     p1 = pos
@@ -516,6 +547,7 @@ def _scan_labeled_portal_spans(text: str) -> list[tuple[int, int]]:
                 in_fence=in_fence,
                 bracket_depth=bracket_depth,
                 in_list_items=in_list_items,
+                extra_spans=spans,
             )
             if sep is None:
                 break
