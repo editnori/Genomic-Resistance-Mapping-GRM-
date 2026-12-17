@@ -1078,6 +1078,8 @@ src/lib.rs mic_forensics::tests::rescaled_inequality_signs_preserve_curate_mic_s
 src/lib.rs mic_forensics::tests::scale_multiplier_disambiguates_10x_vs_20x_using_clean_baseline
 src/lib.rs mic_forensics::tests::scale_multiplier_without_baseline_prefers_10x_over_20x_and_uses_clinical_range
 src/lib.rs mic_forensics::tests::tsv_and_jsonl_round_trip_io
+src/lib.rs mic_forensics::tests::v17_study_concentration_and_host_imbalance_guard
+src/lib.rs mic_forensics::tests::v17_tmp_smx_ratio_mix_detects_mixed_scales_and_susceptible_conflict
 src/lib.rs mic_forensics::tests::zone_diameter_contamination_detects_6_to_40_mm_and_spares_high_mic_broth
 src/lib.rs panels::tests::a_panel_reports_only_for_the_organisms_its_assay_names
 src/lib.rs panels::tests::bcid2_reads_a_carbapenemase_for_the_drugs_the_enzyme_hydrolyses
@@ -1241,6 +1243,8 @@ src/lib.rs surveillance_pipeline::tests::layer1_wt_recalibration_rescues_panel_f
 src/lib.rs surveillance_pipeline::tests::layer2_intactness_promoter_repressor_and_epistasis_rules
 src/lib.rs surveillance_pipeline::tests::layer3_triage_separates_qnrb19_tandem_free_ring_superinfection_and_silencing
 src/lib.rs surveillance_pipeline::tests::layer4_two_sideways_distinguishes_calm_wave_unexplained_and_priming
+src/lib.rs surveillance_pipeline::tests::v17_drug_gated_rrna_blocks_non_ribosomal_and_out_of_range_calls
+src/lib.rs surveillance_pipeline::tests::v17_two_tier_plasmid_separates_confirmed_trace_with_scars_and_absent
 src/main.rs tests::a_catalog_that_no_longer_loads_stops_learning_and_recounting
 src/main.rs tests::a_count_at_another_k_is_redone_and_rebuilds_only_stages_built_at_that_k
 src/main.rs tests::a_curate_run_under_another_label_rule_records_it_in_qc_json
