@@ -29,25 +29,46 @@ _FORBIDDEN_ID_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 # Short-suffix portal genome IDs (e.g. 562.11 or 1280.4) recognized when paired
-# with portal/genome/isolate text context or identifier field names.
-_CONTEXTUAL_PORTAL_ID_RE = re.compile(
-    r"(?P<prefix>\b(?:"
-    r"portal(?:\s+genome)?(?:[\s_-]*id)?|"
-    r"genome(?:[\s_-]*id)?|"
-    r"bvbrc(?:[\s_-]*(?:genome[\s_-]*)?id)?|"
-    r"patric(?:[\s_-]*(?:genome[\s_-]*)?id)?|"
-    r"isolate(?:[\s_-]*id)?|"
-    r"sample(?:[\s_-]*id)?|"
-    r"strain(?:[\s_-]*id)?"
-    r")['\"`]?\s*(?:[:=#]\s*['\"`(\[]?|\s+['\"`(\[]?))"
-    r"(?P<id>\d{3,7}\.\d{1,6})(?![A-Za-z0-9]|\.\d)",
+# with portal/genome/isolate text context (including Markdown wrappers and
+# multi-ID lists) or identifier field names.
+_PORTAL_ID_CORE = r"(?<![A-Za-z0-9])(?<!\d\.)(?<!GC[AF]_)\d{3,7}\.\d{1,6}(?![A-Za-z0-9]|\.\d)"
+_MD_WRAP = r"['\"`*_~]*"
+_OPEN_WRAP = r"['\"`*_~\(\[]*"
+_CLOSE_WRAP = r"['\"`*_~\)\]]*"
+_CONTEXTUAL_PORTAL_LABEL = (
+    r"\b(?:"
+    r"portal(?:[\s_-]+genomes?)?(?:[\s_-]*ids?)?|"
+    r"genomes?(?:[\s_-]*ids?)?|"
+    r"bv[\s_-]*brc(?:[\s_-]*(?:genomes?[\s_-]*)?ids?)?|"
+    r"patric(?:[\s_-]*(?:genomes?[\s_-]*)?ids?)?|"
+    r"isolates?(?:[\s_-]*ids?)?|"
+    r"samples?(?:[\s_-]*ids?)?|"
+    r"strains?(?:[\s_-]*ids?)?|"
+    r"accessions?"
+    r")"
+    rf"{_MD_WRAP}\s*(?:[:=#|]\s*{_MD_WRAP}\s*{_OPEN_WRAP}|\s+{_OPEN_WRAP})"
+)
+_CONTEXTUAL_LIST_ITEM = (
+    r"(?:"
+    r"SAM[NED]A?\d{5,}(?![A-Za-z0-9])|"
+    r"[SED]R[RSXP]\d{5,}(?![A-Za-z0-9])|"
+    r"PRJ[NED][A-Z]\d{3,}(?![A-Za-z0-9])|"
+    r"GC[AF]_\d{6,}(?:\.\d+)?(?![A-Za-z0-9])|"
+    + _PORTAL_ID_CORE
+    + r")"
+)
+_PORTAL_LIST_SEP = rf"{_CLOSE_WRAP}\s*(?:[,;/]|\band\b)\s*{_OPEN_WRAP}"
+_CONTEXTUAL_PORTAL_LIST_RE = re.compile(
+    rf"(?P<prefix>{_CONTEXTUAL_PORTAL_LABEL})"
+    rf"(?P<ids>{_CONTEXTUAL_LIST_ITEM}(?:{_PORTAL_LIST_SEP}{_CONTEXTUAL_LIST_ITEM})*)",
     re.IGNORECASE,
 )
-_STRICT_PORTAL_FIELD_ID_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?<!\d\.)\d{3,7}\.\d{1,6}(?![A-Za-z0-9]|\.\d)"
-)
+_STRICT_PORTAL_FIELD_ID_RE = re.compile(_PORTAL_ID_CORE)
+_ID_SUFFIX_ATTACHED_RE = re.compile(r"(?<=[A-Za-z0-9])ID(s?)(?=$|[^A-Za-z0-9])")
+_ID_SUFFIX_SEPARATE_RE = re.compile(r"(?<![A-Za-z0-9])ID(s?)(?=$|[^A-Za-z0-9])")
 _CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_BV_BRC_NORMALIZE_RE = re.compile(r"(?:^|_)bv_brc(?=$|_)")
 _PORTAL_ID_FIELD_NAMES = frozenset(
     {
         "portal",
@@ -112,12 +133,24 @@ class ZeroIdViolationError(ValueError):
         )
 
 
+def _normalize_field_name(field_name: str) -> str:
+    s = field_name.strip()
+    s = _ID_SUFFIX_ATTACHED_RE.sub(r"_id\1", s)
+    s = _ID_SUFFIX_SEPARATE_RE.sub(r"id\1", s)
+    s = _CAMEL_ACRONYM_RE.sub(r"\1_\2", s)
+    s = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", s)
+    low = re.sub(r"[\s\-]+", "_", s).lower().strip("_")
+    low = re.sub(r"_+", "_", low)
+    low = _BV_BRC_NORMALIZE_RE.sub(
+        lambda m: "_bvbrc" if m.group(0).startswith("_") else "bvbrc", low
+    )
+    return low
+
+
 def _is_portal_id_field(field_name: str | None) -> bool:
     if not field_name:
         return False
-    step1 = _CAMEL_ACRONYM_RE.sub(r"\1_\2", field_name.strip())
-    snake = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", step1)
-    low = re.sub(r"[\s\-]+", "_", snake).lower().strip("_")
+    low = _normalize_field_name(field_name)
     return (
         low in _PORTAL_ID_FIELD_NAMES
         or low.endswith(
@@ -161,11 +194,13 @@ def find_forbidden_ids(text: str, *, field_name: str | None = None) -> list[tupl
             span = match.span()
             seen_spans.add(span)
             found.append((kind, match.group(0)))
-    for match in _CONTEXTUAL_PORTAL_ID_RE.finditer(text):
-        span = match.span("id")
-        if span not in seen_spans:
-            seen_spans.add(span)
-            found.append(("bvbrc_genome_id", match.group("id")))
+    for match in _CONTEXTUAL_PORTAL_LIST_RE.finditer(text):
+        ids_start, ids_end = match.span("ids")
+        for id_match in _STRICT_PORTAL_FIELD_ID_RE.finditer(text, ids_start, ids_end):
+            span = id_match.span()
+            if span not in seen_spans:
+                seen_spans.add(span)
+                found.append(("bvbrc_genome_id", id_match.group(0)))
     if _is_portal_id_field(field_name):
         for match in _STRICT_PORTAL_FIELD_ID_RE.finditer(text):
             span = match.span()
@@ -182,12 +217,15 @@ def sanitize_text(
     field_name: str | None = None,
 ) -> str:
     """Replace every forbidden BioSample/SRA/BioProject/assembly/genome ID in ``text``."""
-    cleaned = text
+    cleaned = _CONTEXTUAL_PORTAL_LIST_RE.sub(
+        lambda m: (
+            f"{m.group('prefix')}"
+            f"{_STRICT_PORTAL_FIELD_ID_RE.sub(replacement, m.group('ids'))}"
+        ),
+        text,
+    )
     for _, pattern in _FORBIDDEN_ID_PATTERNS:
         cleaned = pattern.sub(replacement, cleaned)
-    cleaned = _CONTEXTUAL_PORTAL_ID_RE.sub(
-        lambda m: f"{m.group('prefix')}{replacement}", cleaned
-    )
     if _is_portal_id_field(field_name):
         cleaned = _STRICT_PORTAL_FIELD_ID_RE.sub(replacement, cleaned)
     return cleaned

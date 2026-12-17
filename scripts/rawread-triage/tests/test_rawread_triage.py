@@ -540,6 +540,66 @@ class TestZeroIdExportSanitization(unittest.TestCase):
                 self.assertNotIn(secret_bs, err.getvalue())
                 self.assertFalse(out_f.exists())
 
+    def test_plural_ids_bvbrc_hyphen_markdown_bold_and_multi_id_lists(self) -> None:
+        id1 = "562" + ".11"
+        id2 = "1280" + ".4"
+        id3 = "990001" + ".11"
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+
+            # JSON field names with plural IDs and hyphenated BV-BRC
+            json_cases = [
+                ("genome_IDs.json", '{"genome_IDs":[' + id1 + ']}'),
+                ("genomeIDs.json", '{"genomeIDs":[' + id1 + ',"' + id2 + '"]}'),
+                ("BVBRCIDs.json", '{"BVBRCIDs":[' + id1 + ']}'),
+                ("strainIDs.json", '{"strainIDs":[' + id1 + ']}'),
+                ("bvbrc_hyphen.json", '{"BV-BRC ID":' + id1 + ',"median_depth":340.12}'),
+            ]
+            for fname, body in json_cases:
+                p = tmp / fname
+                p.write_text(body + "\n", encoding="utf-8")
+                err = io.StringIO()
+                out_strict = tmp / f"strict_{fname}"
+                with contextlib.redirect_stderr(err):
+                    rc_s = cli_main(["sanitize", "--input", str(p), "--out", str(out_strict), "--strict"])
+                self.assertEqual(rc_s, 2, msg=fname)
+                self.assertFalse(out_strict.exists(), msg=fname)
+                self.assertNotIn(id1, err.getvalue())
+                self.assertNotIn(id2, err.getvalue())
+
+                out_norm = tmp / f"norm_{fname}"
+                self.assertEqual(cli_main(["sanitize", "--input", str(p), "--out", str(out_norm)]), 0, msg=fname)
+                txt = out_norm.read_text(encoding="utf-8")
+                self.assertNotIn(id1, txt, msg=fname)
+                self.assertNotIn(id2, txt, msg=fname)
+                self.assertIn("[REDACTED_ID]", txt, msg=fname)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli_main(["sanitize", "--input", str(out_norm), "--strict"]), 0, msg=fname)
+
+            # Markdown bold/code labels and multi-ID lists (including mixed long/short/accession)
+            md_cases = [
+                ("list_brackets.txt", f"Genome ID: [{id1}, {id2}]\n", f"Genome ID: [[REDACTED_ID], [REDACTED_ID]]\n"),
+                ("list_backticks.md", f"Genome IDs: `{id1}`, `{id2}`\n", "Genome IDs: `[REDACTED_ID]`, `[REDACTED_ID]`\n"),
+                ("bold_colon.md", f"**Genome ID:** `{id1}`\n", "**Genome ID:** `[REDACTED_ID]`\n"),
+                ("mixed_list.md", f"**BV-BRC IDs:** [`{id3}`, `{id1}`, `{id2}`]\n", "**BV-BRC IDs:** [`[REDACTED_ID]`, `[REDACTED_ID]`, `[REDACTED_ID]`]\n"),
+                ("table_row.md", f"| **Genome ID** | `{id1}` |\n", "| **Genome ID** | `[REDACTED_ID]` |\n"),
+            ]
+            for fname, body, expected in md_cases:
+                p = tmp / fname
+                p.write_text(body, encoding="utf-8")
+                err = io.StringIO()
+                out_strict = tmp / f"strict_{fname}"
+                with contextlib.redirect_stderr(err):
+                    rc_s = cli_main(["sanitize", "--input", str(p), "--out", str(out_strict), "--strict"])
+                self.assertEqual(rc_s, 2, msg=fname)
+                self.assertFalse(out_strict.exists(), msg=fname)
+
+                out_norm = tmp / f"norm_{fname}"
+                self.assertEqual(cli_main(["sanitize", "--input", str(p), "--out", str(out_norm)]), 0, msg=fname)
+                self.assertEqual(out_norm.read_text(encoding="utf-8"), expected, msg=fname)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli_main(["sanitize", "--input", str(out_norm), "--strict"]), 0, msg=fname)
+
     def test_cli_sanitize_top_level_escaped_json_string_and_duplicate_keys(self) -> None:
         secret_bs = "SAMN" + "77776666"
         top_level_escaped = '"\\u0053AMN77776666"'
