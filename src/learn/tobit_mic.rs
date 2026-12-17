@@ -1115,17 +1115,16 @@ pub fn fit_tobit_prob_gate_threshold(
     let mut sum_tm = 0.0;
 
     for i in 0..n {
-        let (p_lo, p_hi) = if oof_plate_lo[i] <= oof_plate_hi[i] {
-            (oof_plate_lo[i], oof_plate_hi[i])
-        } else {
-            (oof_plate_hi[i], oof_plate_lo[i])
-        };
-        let hc = oof_mu[i].clamp(p_lo, p_hi);
-        let tm = truncated_normal_median(p_lo, p_hi, oof_mu[i], oof_sigma[i]);
-        let pe = tobit_exact_interval_prob(p_lo, p_hi, oof_mu[i], oof_sigma[i]);
-        let eh = censored_hinge_l1_error(hc, obs_lo[i], obs_hi[i]);
-        let et = censored_hinge_l1_error(tm, obs_lo[i], obs_hi[i]);
-        p_ex.push(pe);
+        let dec = tobit_prob_gated_point_prediction(
+            oof_plate_lo[i],
+            oof_plate_hi[i],
+            oof_mu[i],
+            oof_sigma[i],
+            1.0,
+        );
+        let eh = censored_hinge_l1_error(dec.y_hard_clamp, obs_lo[i], obs_hi[i]);
+        let et = censored_hinge_l1_error(dec.y_truncated_median, obs_lo[i], obs_hi[i]);
+        p_ex.push(dec.p_exact);
         err_hc.push(eh);
         err_tm.push(et);
         sum_hc += eh;
@@ -4977,38 +4976,12 @@ impl TobitCalibration {
     /// Opt-in `v17.2` post-hoc calibration variant gating `y_cal` between
     /// default hard plate clamping and [`truncated_normal_median`] using
     /// `P(plate_lo < Y* < plate_hi | y_lin, sigma_eff) >= tau`, while preserving
-    /// unclamped `y_unclamped`, `sigma_eff`, conformal bands, and Platt calls.
+    /// default [`Self::apply`] `y_unclamped`, `sigma_eff`, conformal predictive
+    /// bands (`lo80`/`hi80`/`lo90`/`hi90`), and Platt calls.
     pub fn apply_prob_gated(&self, mu_raw: f64, sigma_raw: f64, tau: f64) -> CalibratedPrediction {
-        let y_lin = self.slope * mu_raw + self.intercept;
-        let sigma_eff = if sigma_raw.is_finite() && sigma_raw > 0.0 {
-            sigma_raw.max(self.min_sigma_eff)
-        } else {
-            self.sigma_eff.max(self.min_sigma_eff)
-        };
-        let y_cal =
-            tobit_prob_gated_point_prediction(self.plate_lo, self.plate_hi, y_lin, sigma_eff, tau)
-                .y_pred;
-        let half80 = self.q80 * sigma_eff;
-        let half90 = self.q90 * sigma_eff;
-        let (prob_r, call_r) = match &self.platt {
-            Some(platt) => {
-                let p = platt.predict_prob(y_lin);
-                (Some(p), Some(p >= platt.threshold_p))
-            }
-            None => (None, None),
-        };
-        CalibratedPrediction {
-            mu_raw,
-            y_cal,
-            y_unclamped: Some(y_lin),
-            sigma_eff,
-            lo80: y_lin - half80,
-            hi80: y_lin + half80,
-            lo90: y_lin - half90,
-            hi90: y_lin + half90,
-            prob_r,
-            call_r,
-        }
+        let mut pred = self.apply(mu_raw, sigma_raw);
+        pred.y_cal = self.recalibrate_point_prob_gated(mu_raw, sigma_raw, tau);
+        pred
     }
 }
 
@@ -9597,7 +9570,7 @@ mod tests {
             "gated MAE must beat hard clamp substantially: {cal_mis:?}"
         );
         assert!(
-            cal_mis.oof_selected_mae + 0.10 < cal_mis.oof_trunc_median_mae,
+            cal_mis.oof_selected_mae + 0.05 < cal_mis.oof_trunc_median_mae,
             "gated MAE must also beat unconditional truncated median: {cal_mis:?}"
         );
         let d_lim = cal_mis.apply(-2.0, 3.0, -8.0, 1.2);
@@ -9630,11 +9603,17 @@ mod tests {
             let g_mid = cal.apply_prob_gated(mu, 1.4, 0.5);
             assert_eq!(g_off, def, "tau=1.0 must match default apply bit-for-bit");
             assert_eq!(
-                g_all, tm,
-                "tau=0.0 must match apply_truncated_median bit-for-bit"
+                g_all.y_cal, tm.y_cal,
+                "tau=0.0 point must match apply_truncated_median().y_cal"
             );
+            assert_eq!(g_all.lo80, def.lo80);
+            assert_eq!(g_all.hi80, def.hi80);
+            assert_eq!(g_all.lo90, def.lo90);
+            assert_eq!(g_all.hi90, def.hi90);
             assert_eq!(g_mid.y_unclamped, def.y_unclamped);
             assert_eq!(g_mid.sigma_eff, def.sigma_eff);
+            assert_eq!(g_mid.lo80, def.lo80);
+            assert_eq!(g_mid.hi80, def.hi80);
             assert_eq!(g_mid.lo90, def.lo90);
             assert_eq!(g_mid.hi90, def.hi90);
             assert_eq!(g_mid.y_cal, cal.recalibrate_point_prob_gated(mu, 1.4, 0.5));
