@@ -1,0 +1,497 @@
+"""Comprehensive offline unit tests for GRM v17 raw-read triage & hygiene guards.
+
+Requires Python standard library only: zero network access, zero external
+binaries, and deterministic output across hash seeds.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import pathlib
+import sys
+import tempfile
+import unittest
+
+_PKG_ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(_PKG_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PKG_ROOT))
+
+from rawread_triage import (  # noqa: E402
+    AssociationFeature,
+    PlasmidEvidence,
+    PlasmidTriageState,
+    RrnaTargetRange,
+    RrnaVariantCall,
+    ZeroIdViolationError,
+    assert_zero_id_payload,
+    audit_study_concentration,
+    benjamini_hochberg_fdr,
+    classify_plasmid_hit,
+    default_rrna_targets,
+    detect_coding_indels,
+    detect_tmp_smx_ratio_mix,
+    evaluate_association_scan,
+    filter_rrna_calls,
+    find_forbidden_ids,
+    fisher_exact_greater,
+    render_zero_id_markdown,
+    sanitize_payload,
+    sanitize_text,
+)
+from rawread_triage.cli import main as cli_main  # noqa: E402
+
+
+class TestTwoTierPlasmidClassification(unittest.TestCase):
+    """1. Two-tier relative-depth & breadth classification."""
+
+    def test_confirmed_dropped_plasmid_meets_both_floors(self) -> None:
+        ev = PlasmidEvidence(
+            locus="qnrB19",
+            coverage_breadth=0.96,
+            relative_depth=5.44,
+            mapped_reads=512,
+        )
+        dec = classify_plasmid_hit(ev)
+        self.assertEqual(dec.state, PlasmidTriageState.CONFIRMED_DROPPED_PLASMID)
+        self.assertTrue(dec.hard_label_flip_eligible)
+        self.assertFalse(dec.index_hopping_review_required)
+
+    def test_exact_confirmed_boundary_is_confirmed(self) -> None:
+        dec = classify_plasmid_hit(
+            PlasmidEvidence(locus="dfrA16", coverage_breadth=0.85, relative_depth=0.25)
+        )
+        self.assertEqual(dec.state, PlasmidTriageState.CONFIRMED_DROPPED_PLASMID)
+        self.assertTrue(dec.hard_label_flip_eligible)
+
+    def test_trace_low_depth_with_integron_scars_triggers_review_not_flip(self) -> None:
+        ev = PlasmidEvidence(
+            locus="sul2",
+            coverage_breadth=0.91,
+            relative_depth=0.05,
+            mapped_reads=14,
+            integron_scar_loci=("qacE", "intI1", "qacE"),
+        )
+        dec = classify_plasmid_hit(ev)
+        self.assertEqual(dec.state, PlasmidTriageState.TRACE_PLASMID_REVIEW_FLAG)
+        self.assertFalse(dec.hard_label_flip_eligible)
+        self.assertTrue(dec.index_hopping_review_required)
+        self.assertEqual(dec.integron_scar_cooccurrence, ("intI1", "qacE"))
+
+    def test_trace_partial_breadth_triggers_review_flag(self) -> None:
+        ev = PlasmidEvidence(
+            locus="aac(3)-VIa",
+            coverage_breadth=0.38,
+            relative_depth=0.11,
+            mapped_reads=9,
+        )
+        dec = classify_plasmid_hit(ev)
+        self.assertEqual(dec.state, PlasmidTriageState.TRACE_PLASMID_REVIEW_FLAG)
+        self.assertFalse(dec.hard_label_flip_eligible)
+        self.assertTrue(dec.index_hopping_review_required)
+
+    def test_below_trace_floors_or_already_assembled_is_absent(self) -> None:
+        low = classify_plasmid_hit(
+            PlasmidEvidence(locus="dfrA17", coverage_breadth=0.05, relative_depth=0.01)
+        )
+        self.assertEqual(low.state, PlasmidTriageState.ABSENT)
+        self.assertFalse(low.hard_label_flip_eligible)
+        self.assertFalse(low.index_hopping_review_required)
+
+        assembled = classify_plasmid_hit(
+            PlasmidEvidence(
+                locus="sul1",
+                coverage_breadth=1.0,
+                relative_depth=1.8,
+                assembly_present=True,
+            )
+        )
+        self.assertEqual(assembled.state, PlasmidTriageState.ABSENT)
+
+        nan_ev = classify_plasmid_hit(
+            PlasmidEvidence(locus="tet(O)", coverage_breadth=float("nan"), relative_depth=1.0)
+        )
+        self.assertEqual(nan_ev.state, PlasmidTriageState.ABSENT)
+
+
+class TestDrugGatedRrnaFiltering(unittest.TestCase):
+    """2. Drug-gated rRNA target range filtering."""
+
+    def setUp(self) -> None:
+        self.sample_calls = [
+            RrnaVariantCall("23S_rRNA", 2075, "A", "G", allele_fraction=0.31, total_depth=120, alt_reads=37),
+            RrnaVariantCall("23S_rRNA", 2080, "A", "G", allele_fraction=0.15, total_depth=40, alt_reads=6),
+            RrnaVariantCall("23S_rRNA", 2080, "A", "T", allele_fraction=0.10, total_depth=80, alt_reads=8),
+            RrnaVariantCall("23S_rRNA", 620, "C", "T", allele_fraction=0.50, total_depth=100, alt_reads=50),
+            RrnaVariantCall("16S_rRNA", 997, "T", "A", allele_fraction=0.80, total_depth=150, alt_reads=120),
+        ]
+
+    def test_macrolide_keeps_in_range_high_enough_af_calls_only(self) -> None:
+        dec = filter_rrna_calls("azithromycin", self.sample_calls)
+        self.assertTrue(dec.drug_is_ribosomal)
+        self.assertEqual([c.label for c in dec.eligible_calls], ["A2075G", "A2080G"])
+        self.assertEqual(dec.rejected_non_ribosomal_drug, 0)
+        self.assertEqual(dec.rejected_out_of_target_range, 2)
+        self.assertEqual(dec.rejected_below_af_or_depth, 1)
+
+    def test_non_ribosomal_drugs_never_trigger_rrna_attribution(self) -> None:
+        for drug in (
+            "trimethoprim-sulfamethoxazole",
+            "TMP-SMX",
+            "ciprofloxacin",
+            "ceftriaxone",
+            "ampicillin",
+            "meropenem",
+            "vancomycin",
+        ):
+            with self.subTest(drug=drug):
+                self.assertEqual(default_rrna_targets(drug), ())
+                dec = filter_rrna_calls(drug, self.sample_calls)
+                self.assertFalse(dec.drug_is_ribosomal)
+                self.assertEqual(dec.eligible_calls, ())
+                self.assertEqual(dec.rejected_non_ribosomal_drug, len(self.sample_calls))
+
+    def test_custom_target_override_works_cleanly(self) -> None:
+        dec = filter_rrna_calls(
+            "custom_macrolide",
+            self.sample_calls,
+            targets=[RrnaTargetRange("23S_rRNA", 2070, 2078)],
+        )
+        self.assertTrue(dec.drug_is_ribosomal)
+        self.assertEqual([c.label for c in dec.eligible_calls], ["A2075G"])
+
+
+class TestInFrameCodingIndelDetection(unittest.TestCase):
+    """3. In-frame coding indel detection helper (e.g. 3-6 bp insertions in window)."""
+
+    def test_detects_folp_inframe_insertions_inside_codon_window_plus_strand(self) -> None:
+        # CDS starts at 1001, ends at 1900 (+ strand): codon 67 starts at 1001 + 66*3 = 1199
+        variants = [
+            (1199, "A", "AAGG"),       # +3 bp in-frame insertion at codon 67 (inside 67-75)
+            (1214, "G", "GTTCCAG"),    # +6 bp in-frame insertion at codon 72 (inside 67-75)
+            (1217, "C", "CA"),         # +1 bp frameshift at codon 73 (excluded by in_frame_only)
+            (1205, "T", "A"),          # SNP (delta=0, excluded)
+            (1400, "A", "AGGG"),       # +3 bp in-frame insertion at codon 134 (outside 67-75)
+            (1208, "ACCG", "A"),       # -3 bp deletion at codon 70 (excluded when insertions_only=True)
+        ]
+        ins_hits = detect_coding_indels(
+            "folP",
+            cds_start=1001,
+            cds_end=1900,
+            strand="+",
+            variants=variants,
+            codon_window=(67, 75),
+            min_abs_bp=3,
+            max_abs_bp=6,
+            in_frame_only=True,
+            insertions_only=True,
+        )
+        self.assertEqual([(h.codon_pos, h.delta_bp, h.label) for h in ins_hits], [
+            (67, 3, "inframe_aa67:+3bp"),
+            (72, 6, "inframe_aa72:+6bp"),
+        ])
+        self.assertTrue(all(h.is_in_frame and h.is_insertion and h.in_target_window for h in ins_hits))
+
+    def test_minus_strand_and_frameshift_inclusion(self) -> None:
+        # CDS 2001..2900 on "-" strand: codon 1 is at 2900, codon 68 is at 2900 - 67*3 = 2699
+        variants = [
+            (2699, "T", "TCCA"),   # +3 bp insertion at codon 68
+            (2690, "G", "GT"),     # +1 bp frameshift at codon 71
+        ]
+        all_hits = detect_coding_indels(
+            "folP_rev",
+            cds_start=2001,
+            cds_end=2900,
+            strand="-",
+            variants=variants,
+            codon_window=(67, 75),
+            min_abs_bp=1,
+            max_abs_bp=9,
+            in_frame_only=False,
+        )
+        self.assertEqual([(h.codon_pos, h.is_in_frame, h.label) for h in all_hits], [
+            (71, False, "fs_aa71:+1bp"),
+            (68, True, "inframe_aa68:+3bp"),
+        ])
+
+
+class TestBenjaminiHochbergAndReverseNullCheck(unittest.TestCase):
+    """4. BH FDR + reverse-control null check."""
+
+    def test_bh_fdr_monotonicity_and_exact_values(self) -> None:
+        # Sorted p: (0.001, r=1) -> 0.004; (0.03, r=2) -> min(0.05333..., 0.06);
+        # (0.04, r=3) -> 0.05333...; (0.50, r=4) -> 0.50
+        q = benjamini_hochberg_fdr([0.001, 0.04, 0.03, 0.50])
+        self.assertAlmostEqual(q[0], 0.004, places=9)
+        self.assertAlmostEqual(q[2], 0.16 / 3.0, places=9)
+        self.assertAlmostEqual(q[1], 0.16 / 3.0, places=9)
+        self.assertAlmostEqual(q[3], 0.50, places=9)
+
+    def test_fdr_ge_005_is_never_marked_explained(self) -> None:
+        # Small-n / weak signal cohort: none clears BH FDR < 0.05
+        features = [
+            AssociationFeature("gene_weak_1", cases_pos=4, ctrls_pos=1),
+            AssociationFeature("gene_weak_2", cases_pos=3, ctrls_pos=1),
+            AssociationFeature("gene_null_1", cases_pos=2, ctrls_pos=2),
+            AssociationFeature("gene_null_2", cases_pos=1, ctrls_pos=2),
+        ]
+        res = evaluate_association_scan(features, n_cases=8, n_controls=8, fdr_threshold=0.05)
+        self.assertEqual(res.n_forward_fdr_significant, 0)
+        self.assertEqual(res.explained_feature_ids, ())
+        for hit in res.hits:
+            self.assertGreaterEqual(hit.fdr_forward, 0.05)
+            self.assertFalse(hit.explained_hit)
+
+    def test_clean_true_signal_with_zero_reverse_nulls_is_explained(self) -> None:
+        features = [
+            AssociationFeature("23S_A2075G", cases_pos=28, ctrls_pos=0),
+            AssociationFeature("bg_1", cases_pos=5, ctrls_pos=5),
+            AssociationFeature("bg_2", cases_pos=2, ctrls_pos=3),
+            AssociationFeature("bg_3", cases_pos=4, ctrls_pos=4),
+        ]
+        res = evaluate_association_scan(features, n_cases=30, n_controls=30, fdr_threshold=0.05)
+        self.assertEqual(res.n_forward_fdr_significant, 1)
+        self.assertEqual(res.n_reverse_ctrl_fdr_significant, 0)
+        self.assertFalse(res.reverse_null_inflation_warning)
+        self.assertEqual(res.explained_feature_ids, ("23S_A2075G",))
+
+    def test_reverse_control_null_inflation_blocks_spurious_explanation(self) -> None:
+        # Mirrors a clade/serovar-skewed scan where reverse-control hits match forward hits
+        features = [
+            AssociationFeature("clade_fwd_1", cases_pos=20, ctrls_pos=2),
+            AssociationFeature("clade_rev_1", cases_pos=1, ctrls_pos=22),
+            AssociationFeature("clade_rev_2", cases_pos=2, ctrls_pos=21),
+            AssociationFeature("bg_null", cases_pos=4, ctrls_pos=5),
+        ]
+        res = evaluate_association_scan(features, n_cases=30, n_controls=30, fdr_threshold=0.05)
+        self.assertEqual(res.n_forward_fdr_significant, 1)
+        self.assertEqual(res.n_reverse_ctrl_fdr_significant, 2)
+        self.assertTrue(res.reverse_null_inflation_warning)
+        self.assertEqual(res.explained_feature_ids, ())
+        self.assertTrue(all(not h.explained_hit for h in res.hits))
+
+    def test_fisher_exact_greater_matches_known_identity(self) -> None:
+        # 2x2 table [[3, 0], [0, 3]] -> 1 / C(6, 3) = 1/20 = 0.05
+        self.assertAlmostEqual(fisher_exact_greater(3, 3, 0, 3), 0.05, places=12)
+
+
+class TestZeroIdExportSanitization(unittest.TestCase):
+    """5. Zero-ID export sanitization for public JSON/Markdown reports."""
+
+    def setUp(self) -> None:
+        # Build synthetic accession strings at runtime for sanitizer testing
+        self.biosample = "SAMN" + "01234567"
+        self.sra_run = "SRR" + "9876543"
+        self.ena_sample = "ERS" + "1122334"
+        self.bioproject = "PRJNA" + "000123"
+        self.assembly = "GCA_" + "000123456.1"
+        self.bvbrc_id = "562" + ".12345"
+
+    def test_find_and_strip_all_forbidden_identifier_shapes(self) -> None:
+        raw = (
+            f"Isolate {self.biosample} run {self.sra_run} ena {self.ena_sample} "
+            f"project {self.bioproject} asm {self.assembly} portal {self.bvbrc_id} "
+            "kept_anon=ANON-C01"
+        )
+        found = find_forbidden_ids(raw)
+        found_tokens = {tok for _, tok in found}
+        for tok in (
+            self.biosample,
+            self.sra_run,
+            self.ena_sample,
+            self.bioproject,
+            self.assembly,
+            self.bvbrc_id,
+        ):
+            self.assertIn(tok, found_tokens)
+
+        with self.assertRaises(ZeroIdViolationError):
+            assert_zero_id_payload({"note": raw})
+
+        cleaned = sanitize_text(raw)
+        self.assertEqual(find_forbidden_ids(cleaned), [])
+        self.assertIn("ANON-C01", cleaned)
+        assert_zero_id_payload(cleaned)
+
+    def test_recursive_json_and_markdown_sanitization(self) -> None:
+        dirty = {
+            "cohort": f"Cohort {self.bioproject}",
+            "cases": [
+                {"anon_id": "SYN-C01", "leak": self.biosample, "run": self.sra_run},
+            ],
+            "plasmid_triage": [
+                {"locus": "sul2", "state": "trace_plasmid_review_flag"},
+            ],
+        }
+        clean = sanitize_payload(dirty)
+        assert_zero_id_payload(clean)
+        md = render_zero_id_markdown(dirty)
+        self.assertEqual(find_forbidden_ids(md), [])
+        self.assertNotIn(self.bioproject, md)
+        self.assertNotIn(self.biosample, md)
+
+
+class TestHygieneGuardsAndCliRoundTrip(unittest.TestCase):
+    """Verify TMP-SMX guard, study concentration guard, and offline CLI commands."""
+
+    def test_tmp_smx_and_study_concentration_guards(self) -> None:
+        tmp_res = detect_tmp_smx_ratio_mix(
+            "trimethoprim-sulfamethoxazole",
+            [
+                {"mic": 0.5, "reported_sir": "S"},
+                {"mic": 2.0, "reported_sir": "S"},
+                {"mic": 4.0, "reported_sir": "R"},
+                {"mic": 64.0, "reported_sir": "S"},
+                {"mic": 128.0, "reported_sir": "R"},
+            ],
+        )
+        self.assertTrue(tmp_res.detected)
+        self.assertTrue(tmp_res.mixed_scale_detected)
+        self.assertTrue(tmp_res.high_mic_susceptible_conflict)
+
+        study_recs = (
+            [{"is_case": True, "study_id": "STUDY_1", "host": "Gallus gallus"}] * 16
+            + [{"is_case": True, "study_id": "STUDY_SHARED", "host": "Gallus gallus"}] * 2
+            + [{"is_case": False, "study_id": "STUDY_2", "host": "Canis lupus"}] * 16
+            + [{"is_case": False, "study_id": "STUDY_SHARED", "host": "Canis lupus"}] * 2
+        )
+        st_res = audit_study_concentration(study_recs)
+        self.assertTrue(st_res.detected)
+        self.assertTrue(st_res.single_study_concentration_warning)
+        self.assertTrue(st_res.low_study_overlap_warning)
+        self.assertTrue(st_res.host_imbalance_warning)
+
+    def test_cli_audit_cohort_and_strict_sanitize(self) -> None:
+        fake_bs = "SAMN" + "09998888"
+        fake_sra = "ERR" + "5554443"
+        bundle = {
+            "cohort": f"synthetic_cohort_{fake_bs}",
+            "drug": "trimethoprim-sulfamethoxazole",
+            "mic_records": [
+                {"mic": 0.5, "reported_sir": "S"},
+                {"mic": 2.0, "reported_sir": "S"},
+                {"mic": 4.0, "reported_sir": "R"},
+                {"mic": 64.0, "reported_sir": "S"},
+                {"mic": 128.0, "reported_sir": "R"},
+            ],
+            "plasmid_hits": [
+                {
+                    "locus": "dfrA17",
+                    "coverage_breadth": 0.95,
+                    "relative_depth": 1.20,
+                },
+                {
+                    "locus": "sul2",
+                    "coverage_breadth": 0.88,
+                    "relative_depth": 0.04,
+                    "integron_scar_loci": ["qacE", "intI1"],
+                },
+            ],
+            "rrna_calls": [
+                {
+                    "rrna_locus": "16S_rRNA",
+                    "position": 997,
+                    "ref_base": "T",
+                    "alt_base": "A",
+                    "allele_fraction": 0.50,
+                    "total_depth": 100,
+                    "alt_reads": 50,
+                }
+            ],
+            "n_cases": 20,
+            "n_controls": 20,
+            "association_features": [
+                {"feature_id": f"feat_{fake_sra}", "cases_pos": 18, "ctrls_pos": 0},
+                {"feature_id": "bg_1", "cases_pos": 2, "ctrls_pos": 3},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            in_path = tmp / "cohort.json"
+            out_json = tmp / "report.json"
+            out_md = tmp / "report.md"
+            in_path.write_text(json.dumps(bundle), encoding="utf-8")
+
+            rc = cli_main(
+                [
+                    "audit-cohort",
+                    "--input",
+                    str(in_path),
+                    "--out-json",
+                    str(out_json),
+                    "--out-md",
+                    str(out_md),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            rep_text = out_json.read_text(encoding="utf-8")
+            md_text = out_md.read_text(encoding="utf-8")
+            self.assertEqual(find_forbidden_ids(rep_text), [])
+            self.assertEqual(find_forbidden_ids(md_text), [])
+
+            parsed = json.loads(rep_text)
+            self.assertTrue(parsed["tmp_smx_ratio_mix"]["detected"])
+            self.assertFalse(parsed["rrna_gate"]["drug_is_ribosomal"])
+            self.assertEqual(parsed["rrna_gate"]["eligible_calls"], [])
+            self.assertEqual(
+                [p["state"] for p in parsed["plasmid_triage"]],
+                ["confirmed_dropped_plasmid", "trace_plasmid_review_flag"],
+            )
+
+            # Strict sanitize rejects dirty input (exit code 2) and accepts clean output (exit code 0)
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc_dirty = cli_main(["sanitize", "--input", str(in_path), "--strict"])
+            self.assertEqual(rc_dirty, 2)
+            self.assertIn("zero-ID export violation", err_buf.getvalue())
+
+            out_buf = io.StringIO()
+            with contextlib.redirect_stdout(out_buf):
+                rc_clean = cli_main(["sanitize", "--input", str(out_json), "--strict"])
+            self.assertEqual(rc_clean, 0)
+            self.assertEqual(find_forbidden_ids(out_buf.getvalue()), [])
+
+            # Also test classify-plasmids, filter-rrna, and detect-indels subcommands
+            pl_in = tmp / "pl.json"
+            pl_in.write_text(json.dumps(bundle["plasmid_hits"]), encoding="utf-8")
+            pl_buf = io.StringIO()
+            with contextlib.redirect_stdout(pl_buf):
+                self.assertEqual(cli_main(["classify-plasmids", "--input", str(pl_in)]), 0)
+            self.assertEqual(len(json.loads(pl_buf.getvalue())["decisions"]), 2)
+
+            rr_in = tmp / "rr.json"
+            rr_in.write_text(json.dumps(bundle["rrna_calls"]), encoding="utf-8")
+            rr_buf = io.StringIO()
+            with contextlib.redirect_stdout(rr_buf):
+                self.assertEqual(
+                    cli_main(["filter-rrna", "--drug", "ciprofloxacin", "--input", str(rr_in)]),
+                    0,
+                )
+            self.assertFalse(json.loads(rr_buf.getvalue())["drug_is_ribosomal"])
+
+            in_in = tmp / "indels.json"
+            in_in.write_text(
+                json.dumps(
+                    {
+                        "gene": "folP",
+                        "cds_start": 1001,
+                        "cds_end": 1900,
+                        "strand": "+",
+                        "codon_window": [67, 75],
+                        "min_abs_bp": 3,
+                        "max_abs_bp": 6,
+                        "insertions_only": True,
+                        "variants": [[1199, "A", "AAGG"]],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            in_buf = io.StringIO()
+            with contextlib.redirect_stdout(in_buf):
+                self.assertEqual(cli_main(["detect-indels", "--input", str(in_in)]), 0)
+            self.assertEqual(len(json.loads(in_buf.getvalue())["indels"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
