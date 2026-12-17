@@ -727,7 +727,19 @@ pub fn triage_raw_read_sample(input: &RawReadTriageInput) -> RawReadTriageReport
         };
     }
 
-    // 4. Free small circular plasmid (<20 kb high-CN with no tandem reads) vs generic high-CN
+    // 4. Free small circular plasmid (<20 kb high-CN with informative ONT architecture
+    // evidence ruling out collapsed tandem repeats) vs generic high-CN
+    let has_ont_arch_evidence = |l: &RawReadLocusEvidence| -> bool {
+        let platform_has_ont = matches!(
+            input.platform,
+            RawReadPlatform::PairedIlluminaAndOnt | RawReadPlatform::OntLongReadOnly
+        );
+        let ont_dropout_signal = l
+            .ont_read_cn
+            .is_some_and(|ont_cn| l.short_read_cn > 0.0 && ont_cn / l.short_read_cn < 0.25);
+        let is26_measured_low = l.ont_pct_with_is26.is_some_and(|pct| pct < 50.0);
+        platform_has_ont && (ont_dropout_signal || is26_measured_low)
+    };
     let free_small: Vec<String> = input
         .loci
         .iter()
@@ -736,6 +748,7 @@ pub fn triage_raw_read_sample(input: &RawReadTriageInput) -> RawReadTriageReport
                 && l.replicon_len_kb.is_some_and(|kb| kb > 0.0 && kb < 20.0)
                 && l.ont_multicopy_reads < 3
                 && l.ont_pct_with_is26.unwrap_or(0.0) < 50.0
+                && has_ont_arch_evidence(l)
         })
         .map(|l| l.locus.clone())
         .collect();
@@ -932,7 +945,11 @@ pub struct YearSurveillanceAlert {
     pub year: i32,
     pub state: SurveillanceAlertState,
     pub delta_cal_mic_pp: Option<f64>,
+    /// Effective marker delta (`max(delta_combined_pp, delta_high_state_pp)`) so
+    /// stepping-stone-to-high-state replacements are never canceled out.
     pub delta_marker_pp: Option<f64>,
+    #[serde(default)]
+    pub delta_high_state_pp: Option<f64>,
     pub pct_binary_r: f64,
 }
 
@@ -966,6 +983,7 @@ pub fn evaluate_two_sideways_series(
     sorted.sort_by_key(|p| p.year);
 
     let side_a: Vec<f64> = sorted.iter().map(|p| p.pct_cal_elev_ge2_5w).collect();
+    let side_high: Vec<f64> = sorted.iter().map(|p| p.pct_high_state).collect();
     let side_b: Vec<f64> = sorted
         .iter()
         .map(|p| p.pct_stepping_stone + p.pct_high_state)
@@ -977,27 +995,36 @@ pub fn evaluate_two_sideways_series(
 
     for i in 0..sorted.len() {
         let cur = sorted[i];
-        let (state, d_cal, d_mk) = if i < cfg.trailing_years {
-            (SurveillanceAlertState::BaselineWarmup, None, None)
+        let (state, d_cal, d_mk, d_high) = if i < cfg.trailing_years {
+            (SurveillanceAlertState::BaselineWarmup, None, None, None)
         } else {
             let prev_a =
                 side_a[i - cfg.trailing_years..i].iter().sum::<f64>() / cfg.trailing_years as f64;
             let prev_b =
                 side_b[i - cfg.trailing_years..i].iter().sum::<f64>() / cfg.trailing_years as f64;
+            let prev_high = side_high[i - cfg.trailing_years..i].iter().sum::<f64>()
+                / cfg.trailing_years as f64;
             let da = side_a[i] - prev_a;
-            let db = side_b[i] - prev_b;
+            let db_combined = side_b[i] - prev_b;
+            let db_high = side_high[i] - prev_high;
+            let db_effective = db_combined.max(db_high);
 
             let a_on = da >= cfg.min_cal_mic_step_pp;
-            let b_on = db >= cfg.min_marker_step_pp;
+            let b_on = db_effective >= cfg.min_marker_step_pp;
             let st = match (a_on, b_on) {
                 (true, true) => SurveillanceAlertState::ConfirmedWave,
                 (true, false) => SurveillanceAlertState::UnexplainedMicCreep,
-                (false, true) if db >= cfg.min_priming_only_step_pp => {
+                (false, true) if db_effective >= cfg.min_priming_only_step_pp => {
                     SurveillanceAlertState::SilentGenotypicPriming
                 }
                 _ => SurveillanceAlertState::Calm,
             };
-            (st, Some(round4(da)), Some(round4(db)))
+            (
+                st,
+                Some(round4(da)),
+                Some(round4(db_effective)),
+                Some(round4(db_high)),
+            )
         };
 
         let key = format!("{state:?}");
@@ -1007,6 +1034,7 @@ pub fn evaluate_two_sideways_series(
             state,
             delta_cal_mic_pp: d_cal,
             delta_marker_pp: d_mk,
+            delta_high_state_pp: d_high,
             pct_binary_r: round4(cur.pct_binary_r),
         });
     }
@@ -1391,6 +1419,33 @@ mod tests {
         );
         assert!(free_ring_res.ont_small_plasmid_dropout_warning);
 
+        // 2b. Illumina-only high-CN short replicon without ONT architecture evidence
+        // must NOT claim FreeSmallCircularPlasmid (could be a collapsed tandem repeat).
+        let illumina_only_short = triage_raw_read_sample(&RawReadTriageInput {
+            platform: RawReadPlatform::IlluminaShortRead,
+            qc: clean_qc.clone(),
+            loci: vec![RawReadLocusEvidence {
+                locus: "blaTEM".to_string(),
+                polarity: LocusPolarity::Effector,
+                assembly_state: IntactnessState::Intact,
+                raw_breadth_5x_pct: 100.0,
+                short_read_cn: 28.0,
+                ont_read_cn: None,
+                replicon_len_kb: Some(7.94),
+                ont_multicopy_reads: 0,
+                ont_pct_with_is26: None,
+                minor_allele_af: None,
+                minor_allele_alt_reads: 0,
+                raw_internal_stop_or_frameshift: false,
+                raw_promoter_breadth_pct: None,
+            }],
+        });
+        assert_eq!(
+            illumina_only_short.primary_mechanism,
+            RawReadMechanism::HighCopyAmplification
+        );
+        assert!(!illumina_only_short.ont_small_plasmid_dropout_warning);
+
         // 3. Mixed-strain superinfection blocked by HK negative-control gate
         let mixed_res = triage_raw_read_sample(&RawReadTriageInput {
             platform: RawReadPlatform::IlluminaShortRead,
@@ -1482,5 +1537,70 @@ mod tests {
         );
         assert_eq!(rep.yearly[5].state, SurveillanceAlertState::ConfirmedWave);
         assert!(rep.sideways_a_vs_b_pearson_r.unwrap() > 0.85);
+
+        // Replacement transition: stepping-stone falls 10%->0% while high-state climbs 0%->10%.
+        // Summing both would yield db=0; tracking high-state separately preserves the alert.
+        let replacement_flat_mic = vec![
+            YearCohortPoint {
+                year: 2010,
+                n_isolates: 300,
+                wt_median_log2_mic: -2.0,
+                pct_cal_elev_ge2_5w: 10.0,
+                pct_stepping_stone: 10.0,
+                pct_high_state: 0.0,
+                pct_binary_r: 10.0,
+            },
+            YearCohortPoint {
+                year: 2011,
+                n_isolates: 300,
+                wt_median_log2_mic: -2.0,
+                pct_cal_elev_ge2_5w: 10.0,
+                pct_stepping_stone: 10.0,
+                pct_high_state: 0.0,
+                pct_binary_r: 10.0,
+            },
+            YearCohortPoint {
+                year: 2012,
+                n_isolates: 300,
+                wt_median_log2_mic: -2.0,
+                pct_cal_elev_ge2_5w: 10.0,
+                pct_stepping_stone: 10.0,
+                pct_high_state: 0.0,
+                pct_binary_r: 10.0,
+            },
+            YearCohortPoint {
+                year: 2013,
+                n_isolates: 300,
+                wt_median_log2_mic: -2.0,
+                pct_cal_elev_ge2_5w: 10.0,
+                pct_stepping_stone: 0.0,
+                pct_high_state: 10.0,
+                pct_binary_r: 10.0,
+            },
+            YearCohortPoint {
+                year: 2014,
+                n_isolates: 300,
+                wt_median_log2_mic: -2.0,
+                pct_cal_elev_ge2_5w: 16.0,
+                pct_stepping_stone: 0.0,
+                pct_high_state: 12.0,
+                pct_binary_r: 12.0,
+            },
+        ];
+        let rep_swap = evaluate_two_sideways_series(
+            "S. enterica CRO replacement",
+            &replacement_flat_mic,
+            &TwoSidewaysConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            rep_swap.yearly[3].state,
+            SurveillanceAlertState::SilentGenotypicPriming
+        );
+        assert_eq!(rep_swap.yearly[3].delta_high_state_pp, Some(10.0));
+        assert_eq!(
+            rep_swap.yearly[4].state,
+            SurveillanceAlertState::ConfirmedWave
+        );
     }
 }
