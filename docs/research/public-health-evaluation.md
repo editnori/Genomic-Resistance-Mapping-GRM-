@@ -333,7 +333,7 @@ Count each of the 242 species-and-drug datasets once. Within each lab class, sub
 
 Both error counts fell in 20 datasets. In another 51, fewer resistant observations were missed but more susceptible observations were called resistant. The candidate introduced at least one new miss in 46 datasets. Of those, 26 had fewer misses overall, four had the same total, and 16 had more. A lower total can hide a previously correct call that was lost.
 
-Within the 34 covered last-line datasets, 19 had fewer misses. Of those 19, 13 also had more false resistance calls and six had the same number. The other 15 datasets had the same number of misses. None of the 34 introduced a new miss. These are counts of datasets in this development comparison; a large and a small dataset each contribute one. [Covered last-line counts](../../reference/candidate-paired-errors/last-line.tsv)
+Within the 34 covered last-line datasets, 19 had fewer misses. Of those 19, 13 also had more false resistance calls and six had the same number. The other 15 datasets had the same number of misses, and one of those 15 (`escherichia_coli__colistin`) introduced 7 false resistance calls with 0 corrections (making 14 of 34 datasets with more false calls overall). None of the 34 introduced a new miss. These are counts of datasets in this development comparison; a large and a small dataset each contribute one. [Covered last-line counts](../../reference/candidate-paired-errors/last-line.tsv)
 
 **Does one dataset determine the result?** Across all 242 datasets, the candidate had 2,435 fewer misses and 301 more false resistance calls. Leaving out each dataset in turn gave 1,843 to 2,481 fewer misses and 130 to 633 more false calls. Both directions held in all 242 omissions. These ranges describe sensitivity to the included datasets. They are not confidence intervals.
 
@@ -433,7 +433,7 @@ A separate title/abstract search for GRM, antimicrobial or antibiotic resistance
 
 #### Dataset coverage
 
-The [study inventory](../../reference/study-split/datasets.tsv) contains 70 datasets, the [time inventory](../../reference/time-split/datasets.tsv) 24, and the candidate roster above 242. Together they cover 244 distinct species and antibiotic combinations. Count each dataset once, regardless of models or draws. To compare keys, join the candidate roster to the [key registry](../../scripts/c3-inputs/lists.tsv) by `species` and `antibiotic`; the other two inventories already list dataset keys.
+The [study inventory](../../reference/study-split/datasets.tsv) contains 70 datasets, the [time inventory](../../reference/time-split/datasets.tsv) 24, and the candidate roster above 242. Together they cover 244 distinct species and antibiotic combinations. Count each dataset once, regardless of models or draws. All three inventories list `dataset` slug keys directly, so they join by `dataset` (and match the keys in the [key registry](../../scripts/c3-inputs/lists.tsv)).
 
 | Inventories | Shared datasets |
 | --- | ---: |

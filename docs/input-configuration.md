@@ -58,7 +58,7 @@ Legacy with `--selection-seed` or `--stratum`, or the group rule without a seed,
 | X | genome context | `ContextSource` | unavailable: no reviewed genome-context source |
 | K | k-mer patterns | `KmerSource` over the species matrix | present |
 
-A block whose source is unavailable makes the arm's runs `unavailable` with that reason. Building an N or X source is biological feature engineering and out of scope; the conditions a future one must meet are in `src/ablate/blocks.rs` (reviewed, sealed adapter, label-free, proxy refusal, no filled rows, `version` and `source_sha256`).
+A block whose source is unavailable makes the arm's runs `unavailable` with that reason. No N or X source is wired into `grm arm` yet; the conditions a future one must meet are in `src/ablate/blocks.rs` (reviewed, sealed adapter, label-free, proxy refusal, no filled rows, `version` and `source_sha256`).
 
 ## Retained-feature budget
 
