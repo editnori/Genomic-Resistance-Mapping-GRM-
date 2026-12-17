@@ -3636,6 +3636,505 @@ pub fn write_harmonized_tsv(path: &Path, harmonized: &[HarmonizedRecord]) -> Res
 }
 
 // =========================================================================
+// 7. Opt-in TMP-SMX 1:19 ratio / unit-mix guard (v17)
+// =========================================================================
+
+/// Default upper bound (mg/L) for trimethoprim-component MIC readings in a
+/// trimethoprim-sulfamethoxazole (1:19) cohort.
+pub const DEFAULT_TMP_SMX_LOW_MAX_MG_L: f64 = 4.0;
+
+/// Default lower bound (mg/L) for combined-ratio or sulfamethoxazole-component
+/// MIC readings in a trimethoprim-sulfamethoxazole (1:19) cohort.
+pub const DEFAULT_TMP_SMX_HIGH_MIN_MG_L: f64 = 64.0;
+
+/// Threshold configuration for [`audit_tmp_smx_ratio_mix_with_config`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TmpSmxRatioMixConfig {
+    /// Upper MIC threshold (mg/L) identifying trimethoprim-component readings.
+    /// Default `4.0`.
+    pub low_component_max_mg_l: f64,
+    /// Lower MIC threshold (mg/L) identifying suspected 1:19 combined or
+    /// sulfamethoxazole-component readings. Default `64.0`.
+    pub high_combined_min_mg_l: f64,
+    /// Minimum numeric records required before emitting a mixed-scale finding.
+    /// Default `5`.
+    pub min_records: usize,
+}
+
+impl Default for TmpSmxRatioMixConfig {
+    fn default() -> Self {
+        Self {
+            low_component_max_mg_l: DEFAULT_TMP_SMX_LOW_MAX_MG_L,
+            high_combined_min_mg_l: DEFAULT_TMP_SMX_HIGH_MIN_MG_L,
+            min_records: MIN_STRATUM_RECORDS,
+        }
+    }
+}
+
+/// Structured diagnostic produced by [`audit_tmp_smx_ratio_mix_with_config`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TmpSmxRatioMixFinding {
+    pub drug: String,
+    pub is_tmp_smx: bool,
+    pub n_numeric_records: usize,
+    pub n_low_component_records: usize,
+    pub n_high_combined_records: usize,
+    pub n_high_mic_susceptible: usize,
+    pub min_mic_mg_l: Option<f64>,
+    pub max_mic_mg_l: Option<f64>,
+    /// True when the cohort mixes trimethoprim-component MICs (`<= 4 mg/L`)
+    /// with combined-ratio MICs (`>= 64 mg/L`).
+    pub mixed_scale_detected: bool,
+    /// True when any high-MIC record (`>= 64 mg/L`) is simultaneously reported
+    /// clinically susceptible (`S`).
+    pub high_mic_susceptible_conflict: bool,
+    /// True when either mixed-scale reporting or a high-MIC susceptible
+    /// breakpoint contradiction is detected.
+    pub detected: bool,
+    pub warnings: Vec<String>,
+    pub affected_sample_ids: Vec<String>,
+}
+
+impl TmpSmxRatioMixFinding {
+    /// Return a zero-ID copy with isolate-level `affected_sample_ids` cleared.
+    pub fn redacted_zero_id(&self) -> Self {
+        let mut out = self.clone();
+        out.affected_sample_ids.clear();
+        out
+    }
+}
+
+/// Return `true` when `drug` refers to trimethoprim-sulfamethoxazole
+/// (co-trimoxazole / TMP-SMX / SXT).
+pub fn is_tmp_smx_drug(drug: &str) -> bool {
+    let lower = drug.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if lower.contains("trimethoprim") && lower.contains("sulfamethoxazole") {
+        return true;
+    }
+    let compact: String = lower
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    matches!(
+        compact.as_str(),
+        "tmpsmx" | "smxtmp" | "sxt" | "cotrimoxazole" | "cotrim" | "bactrim"
+    )
+}
+
+/// Audit a cohort's quantitative MIC records for trimethoprim-sulfamethoxazole
+/// (1:19) ratio/unit mixing and high-MIC susceptible breakpoint contradictions.
+///
+/// This guard is strictly opt-in and emits a structured diagnostic rather than
+/// silently mixing trimethoprim-component (`<= 4 mg/L`) and combined-ratio
+/// (`>= 64 mg/L`) scales. Non-TMP-SMX drug names always return a clean
+/// non-detected report (`is_tmp_smx = false`, `detected = false`).
+pub fn audit_tmp_smx_ratio_mix_with_config(
+    drug: &str,
+    records: &[AuditRecord],
+    cfg: &TmpSmxRatioMixConfig,
+) -> TmpSmxRatioMixFinding {
+    if !is_tmp_smx_drug(drug) {
+        return TmpSmxRatioMixFinding {
+            drug: drug.to_string(),
+            is_tmp_smx: false,
+            n_numeric_records: 0,
+            n_low_component_records: 0,
+            n_high_combined_records: 0,
+            n_high_mic_susceptible: 0,
+            min_mic_mg_l: None,
+            max_mic_mg_l: None,
+            mixed_scale_detected: false,
+            high_mic_susceptible_conflict: false,
+            detected: false,
+            warnings: Vec::new(),
+            affected_sample_ids: Vec::new(),
+        };
+    }
+
+    let low_max = cfg.low_component_max_mg_l;
+    let high_min = cfg.high_combined_min_mg_l;
+
+    let mut n_numeric = 0usize;
+    let mut n_low = 0usize;
+    let mut n_high = 0usize;
+    let mut n_high_s = 0usize;
+    let mut min_val = f64::INFINITY;
+    let mut max_val = f64::NEG_INFINITY;
+    let mut affected_sample_ids = Vec::new();
+
+    for rec in records {
+        let Some(val) = rec.parsed_val.filter(|v| *v > 0.0 && v.is_finite()) else {
+            continue;
+        };
+        n_numeric += 1;
+        min_val = min_val.min(val);
+        max_val = max_val.max(val);
+
+        // Respect censoring comparator semantics:
+        // - Only exact (`=`) or left-censored (`<=`, `<`) bounds establish MIC <= low_max.
+        // - Only exact (`=`) or right-censored (`>=`, `>`) bounds establish MIC >= high_min.
+        let establishes_low =
+            matches!(rec.censor, Censor::Exact | Censor::AtMost) && val <= low_max + 1e-12;
+        let establishes_high =
+            matches!(rec.censor, Censor::Exact | Censor::Above) && val >= high_min - 1e-12;
+
+        if establishes_low {
+            n_low += 1;
+        }
+        if establishes_high {
+            n_high += 1;
+            affected_sample_ids.push(rec.sample_id.clone());
+            if rec.reported_sir == Some(Call::S) {
+                n_high_s += 1;
+            }
+        }
+    }
+
+    affected_sample_ids.sort();
+    affected_sample_ids.dedup();
+
+    let mixed_scale_detected = n_numeric >= cfg.min_records.max(2) && n_low > 0 && n_high > 0;
+    let high_mic_susceptible_conflict = n_high_s > 0;
+    let detected = mixed_scale_detected || high_mic_susceptible_conflict;
+
+    let mut warnings = Vec::new();
+    if mixed_scale_detected {
+        warnings.push(format!(
+            "suspected TMP-SMX 1:19 ratio/unit mix: {n_low}/{n_numeric} records <= {} mg/L (trimethoprim component) coexist with {n_high}/{n_numeric} records >= {} mg/L (combined/sulfamethoxazole scale)",
+            format_mic_number(low_max),
+            format_mic_number(high_min),
+        ));
+    }
+    if high_mic_susceptible_conflict {
+        warnings.push(format!(
+            "high-MIC clinical susceptible contradiction: {n_high_s}/{n_high} records >= {} mg/L are flagged susceptible (S)",
+            format_mic_number(high_min),
+        ));
+    }
+
+    if !detected {
+        affected_sample_ids.clear();
+    }
+
+    TmpSmxRatioMixFinding {
+        drug: drug.to_string(),
+        is_tmp_smx: true,
+        n_numeric_records: n_numeric,
+        n_low_component_records: n_low,
+        n_high_combined_records: n_high,
+        n_high_mic_susceptible: n_high_s,
+        min_mic_mg_l: (n_numeric > 0).then_some(min_val),
+        max_mic_mg_l: (n_numeric > 0).then_some(max_val),
+        mixed_scale_detected,
+        high_mic_susceptible_conflict,
+        detected,
+        warnings,
+        affected_sample_ids,
+    }
+}
+
+/// Convenience wrapper for [`audit_tmp_smx_ratio_mix_with_config`] with default
+/// thresholds, returning `Some(finding)` only when a ratio/unit mix or high-MIC
+/// susceptible contradiction is detected.
+pub fn detect_tmp_smx_ratio_mix(
+    drug: &str,
+    records: &[AuditRecord],
+) -> Option<TmpSmxRatioMixFinding> {
+    let finding =
+        audit_tmp_smx_ratio_mix_with_config(drug, records, &TmpSmxRatioMixConfig::default());
+    finding.detected.then_some(finding)
+}
+
+// =========================================================================
+// 8. Opt-in Single-Study / BioProject Concentration & Host-Imbalance Guard
+// =========================================================================
+
+/// Default maximum fraction of cases permitted from a single study/BioProject
+/// before emitting a single-study concentration warning (`>= 0.75`).
+pub const DEFAULT_MAX_TOP1_STUDY_SHARE: f64 = 0.75;
+
+/// Default minimum fraction of cases that must share a study/BioProject with at
+/// least one susceptible control before emitting a low-overlap warning (`< 0.20`).
+pub const DEFAULT_MIN_SHARED_STUDY_CASE_FRACTION: f64 = 0.20;
+
+/// Default maximum host-distribution total variation distance (TVD in `[0, 1]`)
+/// between cases and controls before emitting a host-imbalance warning.
+pub const DEFAULT_MAX_HOST_IMBALANCE_TVD: f64 = 0.50;
+
+/// Per-sample study/BioProject and host metadata record for
+/// [`audit_study_and_host_concentration`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudyMetadataRecord {
+    pub sample_id: String,
+    /// `true` for resistant / high-MIC cases, `false` for susceptible controls.
+    pub is_case: bool,
+    /// Optional BioProject or study identifier (`None` or `"UNKNOWN"` treated
+    /// as unassigned).
+    #[serde(default)]
+    pub study_id: Option<String>,
+    /// Optional host organism / source label (`None` or `"UNKNOWN"` treated as
+    /// unassigned).
+    #[serde(default)]
+    pub host: Option<String>,
+}
+
+/// Threshold configuration for [`audit_study_and_host_concentration`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StudyConcentrationConfig {
+    /// Warn when the top-1 study supplies `>= max_top1_study_share` of cases
+    /// with study metadata. Default `0.75`.
+    pub max_top1_study_share: f64,
+    /// Warn when `< min_shared_study_case_fraction` of cases with study metadata
+    /// belong to a study that also contributes susceptible controls. Default `0.20`.
+    pub min_shared_study_case_fraction: f64,
+    /// Warn when host-distribution total variation distance between cases and
+    /// controls is `>= max_host_imbalance_tvd`. Default `0.50`.
+    pub max_host_imbalance_tvd: f64,
+    /// Minimum cases with metadata required to fire concentration or overlap
+    /// warnings. Default `5`.
+    pub min_cases: usize,
+}
+
+impl Default for StudyConcentrationConfig {
+    fn default() -> Self {
+        Self {
+            max_top1_study_share: DEFAULT_MAX_TOP1_STUDY_SHARE,
+            min_shared_study_case_fraction: DEFAULT_MIN_SHARED_STUDY_CASE_FRACTION,
+            max_host_imbalance_tvd: DEFAULT_MAX_HOST_IMBALANCE_TVD,
+            min_cases: MIN_STRATUM_RECORDS,
+        }
+    }
+}
+
+/// Structured diagnostic produced by [`audit_study_and_host_concentration`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StudyConcentrationReport {
+    pub n_cases: usize,
+    pub n_controls: usize,
+    pub n_cases_with_study: usize,
+    pub n_controls_with_study: usize,
+    pub top1_study: Option<String>,
+    pub top1_study_case_count: usize,
+    pub top1_study_case_fraction: f64,
+    pub n_shared_studies: usize,
+    pub n_cases_in_shared_study: usize,
+    pub case_control_study_overlap_fraction: f64,
+    pub n_cases_with_host: usize,
+    pub n_controls_with_host: usize,
+    pub top_case_host: Option<String>,
+    pub top_control_host: Option<String>,
+    /// Total variation distance `0.5 * sum_h |p_case(h) - p_ctrl(h)|` across
+    /// non-missing host labels (`0.0` = identical host mix, `1.0` = disjoint hosts).
+    pub host_distribution_tvd: Option<f64>,
+    /// Overlap coefficient `sum_h min(p_case(h), p_ctrl(h)) = 1.0 - tvd`.
+    pub host_overlap_fraction: Option<f64>,
+    pub single_study_concentration_warning: bool,
+    pub low_study_overlap_warning: bool,
+    pub host_imbalance_warning: bool,
+    pub detected: bool,
+    pub warnings: Vec<String>,
+}
+
+impl StudyConcentrationReport {
+    /// Return a shareable zero-ID copy with `top1_study` cleared.
+    pub fn redacted_zero_id(&self) -> Self {
+        let mut out = self.clone();
+        out.top1_study = None;
+        out
+    }
+}
+
+fn normalize_optional_label(raw: Option<&str>, lowercase: bool) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let low = s.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "unknown" | "na" | "n/a" | "none" | "null" | "missing" | "-" | "."
+    ) {
+        return None;
+    }
+    if lowercase {
+        Some(low)
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn top_count_entry(counts: &BTreeMap<String, usize>) -> Option<(String, usize)> {
+    let mut best: Option<(&String, usize)> = None;
+    for (k, &v) in counts {
+        match best {
+            None => best = Some((k, v)),
+            Some((_, bv)) if v > bv => best = Some((k, v)),
+            _ => {}
+        }
+    }
+    best.map(|(k, v)| (k.clone(), v))
+}
+
+/// Audit a case-control cohort for single-study / BioProject concentration,
+/// insufficient case-control study overlap, and case-vs-control host imbalance.
+///
+/// Emits structured warnings when:
+/// - the top-1 study supplies `>= max_top1_study_share` (default `75%`) of cases,
+/// - `< min_shared_study_case_fraction` (default `20%`) of cases share a study
+///   with susceptible controls, or
+/// - host-distribution total variation distance is `>= max_host_imbalance_tvd`
+///   (default `0.50`).
+pub fn audit_study_and_host_concentration(
+    records: &[StudyMetadataRecord],
+    cfg: &StudyConcentrationConfig,
+) -> StudyConcentrationReport {
+    let mut n_cases = 0usize;
+    let mut n_controls = 0usize;
+    let mut case_studies: BTreeMap<String, usize> = BTreeMap::new();
+    let mut ctrl_studies: BTreeMap<String, usize> = BTreeMap::new();
+    let mut case_hosts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut ctrl_hosts: BTreeMap<String, usize> = BTreeMap::new();
+
+    for rec in records {
+        if rec.is_case {
+            n_cases += 1;
+            if let Some(st) = normalize_optional_label(rec.study_id.as_deref(), false) {
+                *case_studies.entry(st).or_insert(0) += 1;
+            }
+            if let Some(h) = normalize_optional_label(rec.host.as_deref(), true) {
+                *case_hosts.entry(h).or_insert(0) += 1;
+            }
+        } else {
+            n_controls += 1;
+            if let Some(st) = normalize_optional_label(rec.study_id.as_deref(), false) {
+                *ctrl_studies.entry(st).or_insert(0) += 1;
+            }
+            if let Some(h) = normalize_optional_label(rec.host.as_deref(), true) {
+                *ctrl_hosts.entry(h).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let n_cases_with_study: usize = case_studies.values().sum();
+    let n_controls_with_study: usize = ctrl_studies.values().sum();
+    let (top1_study, top1_study_case_count) = match top_count_entry(&case_studies) {
+        Some((k, v)) => (Some(k), v),
+        None => (None, 0),
+    };
+    let top1_study_case_fraction = if n_cases_with_study > 0 {
+        top1_study_case_count as f64 / n_cases_with_study as f64
+    } else {
+        0.0
+    };
+
+    let shared_studies: BTreeSet<&String> = case_studies
+        .keys()
+        .filter(|st| ctrl_studies.contains_key(*st))
+        .collect();
+    let n_shared_studies = shared_studies.len();
+    let n_cases_in_shared_study: usize = shared_studies.iter().map(|st| case_studies[*st]).sum();
+    let case_control_study_overlap_fraction = if n_cases_with_study > 0 {
+        n_cases_in_shared_study as f64 / n_cases_with_study as f64
+    } else {
+        0.0
+    };
+
+    let n_cases_with_host: usize = case_hosts.values().sum();
+    let n_controls_with_host: usize = ctrl_hosts.values().sum();
+    let top_case_host = top_count_entry(&case_hosts).map(|(k, _)| k);
+    let top_control_host = top_count_entry(&ctrl_hosts).map(|(k, _)| k);
+
+    let (host_distribution_tvd, host_overlap_fraction) = if n_cases_with_host > 0
+        && n_controls_with_host > 0
+    {
+        let all_hosts: BTreeSet<&String> = case_hosts.keys().chain(ctrl_hosts.keys()).collect();
+        let mut l1 = 0.0_f64;
+        for h in all_hosts {
+            let pc = case_hosts.get(h).copied().unwrap_or(0) as f64 / n_cases_with_host as f64;
+            let ps = ctrl_hosts.get(h).copied().unwrap_or(0) as f64 / n_controls_with_host as f64;
+            l1 += (pc - ps).abs();
+        }
+        let tvd = (0.5 * l1).clamp(0.0, 1.0);
+        (Some(tvd), Some((1.0 - tvd).clamp(0.0, 1.0)))
+    } else {
+        (None, None)
+    };
+
+    let min_cases = cfg.min_cases.max(1);
+    let single_study_concentration_warning = n_cases_with_study >= min_cases
+        && top1_study_case_fraction >= cfg.max_top1_study_share - 1e-12;
+    let low_study_overlap_warning = n_cases_with_study >= min_cases
+        && n_controls_with_study > 0
+        && case_control_study_overlap_fraction < cfg.min_shared_study_case_fraction - 1e-12;
+    let host_imbalance_warning = n_cases_with_host >= min_cases
+        && n_controls_with_host >= min_cases
+        && host_distribution_tvd.is_some_and(|tvd| tvd >= cfg.max_host_imbalance_tvd - 1e-12);
+
+    let mut warnings = Vec::new();
+    if single_study_concentration_warning {
+        warnings.push(format!(
+            "single-study concentration: top-1 study supplies {:.1}% ({top1_study_case_count}/{n_cases_with_study}) of cases (>= {:.1}% threshold)",
+            top1_study_case_fraction * 100.0,
+            cfg.max_top1_study_share * 100.0,
+        ));
+    }
+    if low_study_overlap_warning {
+        warnings.push(format!(
+            "low case-control study overlap: only {:.1}% ({n_cases_in_shared_study}/{n_cases_with_study}) of cases share a study with susceptible controls (< {:.1}% threshold across {n_shared_studies} shared studies)",
+            case_control_study_overlap_fraction * 100.0,
+            cfg.min_shared_study_case_fraction * 100.0,
+        ));
+    }
+    if host_imbalance_warning {
+        let tvd = host_distribution_tvd.unwrap_or(0.0);
+        warnings.push(format!(
+            "host distribution skew: case-vs-control host TVD = {:.3} (>= {:.3} threshold; top case host={:?}, top control host={:?})",
+            tvd, cfg.max_host_imbalance_tvd, top_case_host, top_control_host
+        ));
+    }
+
+    let detected =
+        single_study_concentration_warning || low_study_overlap_warning || host_imbalance_warning;
+
+    StudyConcentrationReport {
+        n_cases,
+        n_controls,
+        n_cases_with_study,
+        n_controls_with_study,
+        top1_study,
+        top1_study_case_count,
+        top1_study_case_fraction,
+        n_shared_studies,
+        n_cases_in_shared_study,
+        case_control_study_overlap_fraction,
+        n_cases_with_host,
+        n_controls_with_host,
+        top_case_host,
+        top_control_host,
+        host_distribution_tvd,
+        host_overlap_fraction,
+        single_study_concentration_warning,
+        low_study_overlap_warning,
+        host_imbalance_warning,
+        detected,
+        warnings,
+    }
+}
+
+/// Convenience wrapper for [`audit_study_and_host_concentration`] using
+/// [`StudyConcentrationConfig::default`].
+pub fn detect_study_and_host_concentration(
+    records: &[StudyMetadataRecord],
+) -> StudyConcentrationReport {
+    audit_study_and_host_concentration(records, &StudyConcentrationConfig::default())
+}
+
+// =========================================================================
 // Tests: planted real-world clinical corruptions + clean negative controls
 // =========================================================================
 
@@ -6094,5 +6593,192 @@ mod tests {
         let parsed_legacy: ForensicsReport = serde_json::from_value(legacy).unwrap();
         assert!(parsed_legacy.zone_diameter_suspects.is_empty());
         assert_eq!(parsed_legacy.summary.zone_diameter_suspect_groups, 0);
+    }
+
+    #[test]
+    fn v17_tmp_smx_ratio_mix_detects_mixed_scales_and_susceptible_conflict() {
+        assert!(is_tmp_smx_drug("trimethoprim-sulfamethoxazole"));
+        assert!(is_tmp_smx_drug("TMP/SMX"));
+        assert!(is_tmp_smx_drug("SXT"));
+        assert!(is_tmp_smx_drug("co-trimoxazole"));
+        assert!(!is_tmp_smx_drug("ciprofloxacin"));
+        assert!(!is_tmp_smx_drug("gentamicin"));
+
+        // 1. Mixed 1x TMP-component (<=4 mg/L) and 1:19 combined (>=64 mg/L) with high-MIC S conflict
+        let mixed = vec![
+            AuditRecord::new("TMP_01", "LabA", "Sensititre", "0.5", Some(Call::S), None),
+            AuditRecord::new("TMP_02", "LabA", "Sensititre", "2", Some(Call::S), None),
+            AuditRecord::new("TMP_03", "LabA", "Sensititre", "4", Some(Call::R), None),
+            AuditRecord::new("TMP_04", "LabB", "UNKNOWN", "64", Some(Call::S), None),
+            AuditRecord::new("TMP_05", "LabB", "UNKNOWN", "128", Some(Call::R), None),
+            AuditRecord::new("TMP_06", "LabB", "UNKNOWN", ">320", Some(Call::R), None),
+        ];
+        let finding = detect_tmp_smx_ratio_mix("trimethoprim-sulfamethoxazole", &mixed)
+            .expect("expected mixed TMP-SMX scale finding");
+        assert!(finding.is_tmp_smx);
+        assert!(finding.mixed_scale_detected);
+        assert!(finding.high_mic_susceptible_conflict);
+        assert!(finding.detected);
+        assert_eq!(finding.n_numeric_records, 6);
+        assert_eq!(finding.n_low_component_records, 3);
+        assert_eq!(finding.n_high_combined_records, 3);
+        assert_eq!(finding.n_high_mic_susceptible, 1);
+        assert_eq!(finding.warnings.len(), 2);
+        assert_eq!(
+            finding.affected_sample_ids,
+            vec!["TMP_04", "TMP_05", "TMP_06"]
+        );
+
+        let redacted = finding.redacted_zero_id();
+        assert!(redacted.affected_sample_ids.is_empty());
+        assert!(redacted.detected);
+
+        // 2. Clean 1x TMP-SMX cohort (<= 0.5..=16 mg/L, no combined >=64 mg/L) stays clean
+        let clean_1x = vec![
+            AuditRecord::new("C1", "LabA", "Sensititre", "<=0.5", Some(Call::S), None),
+            AuditRecord::new("C2", "LabA", "Sensititre", "1", Some(Call::S), None),
+            AuditRecord::new("C3", "LabA", "Sensititre", "2", Some(Call::S), None),
+            AuditRecord::new("C4", "LabA", "Sensititre", "4", Some(Call::R), None),
+            AuditRecord::new("C5", "LabA", "Sensititre", "16", Some(Call::R), None),
+        ];
+        assert!(detect_tmp_smx_ratio_mix("TMP-SMX", &clean_1x).is_none());
+
+        // 3. High-MIC-only cohort with a clinical susceptible call still flags conflict
+        let high_s_only = vec![
+            AuditRecord::new("H1", "LabB", "UNKNOWN", "64", Some(Call::S), None),
+            AuditRecord::new("H2", "LabB", "UNKNOWN", "128", Some(Call::R), None),
+            AuditRecord::new("H3", "LabB", "UNKNOWN", "256", Some(Call::R), None),
+        ];
+        let conflict = detect_tmp_smx_ratio_mix("SXT", &high_s_only).unwrap();
+        assert!(!conflict.mixed_scale_detected);
+        assert!(conflict.high_mic_susceptible_conflict);
+        assert!(conflict.detected);
+
+        // 4. Non-TMP-SMX drugs are never flagged by the TMP-SMX ratio guard
+        assert!(detect_tmp_smx_ratio_mix("gentamicin", &mixed).is_none());
+
+        // 5. Censoring semantics: left-censored `<=64` with Call::S does NOT establish
+        //    MIC >= 64 (nor high-MIC contradiction), and right-censored `>4` does NOT
+        //    establish MIC <= 4.
+        let censored_safe = vec![
+            AuditRecord::new("CS1", "LabA", "Sensititre", "<=0.5", Some(Call::S), None),
+            AuditRecord::new("CS2", "LabA", "Sensititre", "1", Some(Call::S), None),
+            AuditRecord::new("CS3", "LabA", "Sensititre", "2", Some(Call::S), None),
+            AuditRecord::new("CS4", "LabB", "UNKNOWN", "<=64", Some(Call::S), None),
+            AuditRecord::new("CS5", "LabB", "UNKNOWN", "<128", Some(Call::S), None),
+        ];
+        assert!(detect_tmp_smx_ratio_mix("TMP-SMX", &censored_safe).is_none());
+
+        let right_censored_low_not_mixed = vec![
+            AuditRecord::new("RC1", "LabA", "Sensititre", ">4", Some(Call::R), None),
+            AuditRecord::new("RC2", "LabA", "Sensititre", ">=4", Some(Call::R), None),
+            AuditRecord::new("RC3", "LabB", "UNKNOWN", "64", Some(Call::R), None),
+            AuditRecord::new("RC4", "LabB", "UNKNOWN", "128", Some(Call::R), None),
+            AuditRecord::new("RC5", "LabB", "UNKNOWN", ">320", Some(Call::R), None),
+        ];
+        assert!(detect_tmp_smx_ratio_mix("TMP-SMX", &right_censored_low_not_mixed).is_none());
+    }
+
+    #[test]
+    fn v17_study_concentration_and_host_imbalance_guard() {
+        // 1. Single-study dominated cases (85% in STUDY_A), 10% shared study overlap,
+        //    and stark poultry-vs-canine host skew.
+        let mut skewed = Vec::new();
+        for i in 0..17 {
+            skewed.push(StudyMetadataRecord {
+                sample_id: format!("CASE_A_{i:02}"),
+                is_case: true,
+                study_id: Some("STUDY_A".to_string()),
+                host: Some("Gallus gallus".to_string()),
+            });
+        }
+        for i in 0..3 {
+            skewed.push(StudyMetadataRecord {
+                sample_id: format!("CASE_B_{i:02}"),
+                is_case: true,
+                study_id: Some("STUDY_SHARED".to_string()),
+                host: Some("Gallus gallus".to_string()),
+            });
+        }
+        // Controls come almost entirely from disjoint STUDY_C and a canine host
+        for i in 0..18 {
+            skewed.push(StudyMetadataRecord {
+                sample_id: format!("CTRL_C_{i:02}"),
+                is_case: false,
+                study_id: Some("STUDY_C".to_string()),
+                host: Some("Canis lupus familiaris".to_string()),
+            });
+        }
+        for i in 0..2 {
+            skewed.push(StudyMetadataRecord {
+                sample_id: format!("CTRL_S_{i:02}"),
+                is_case: false,
+                study_id: Some("STUDY_SHARED".to_string()),
+                host: Some("Canis lupus familiaris".to_string()),
+            });
+        }
+        // UNKNOWN study strings must NOT be counted as shared studies
+        skewed.push(StudyMetadataRecord {
+            sample_id: "CASE_UNK".to_string(),
+            is_case: true,
+            study_id: Some("UNKNOWN".to_string()),
+            host: Some("unknown".to_string()),
+        });
+        skewed.push(StudyMetadataRecord {
+            sample_id: "CTRL_UNK".to_string(),
+            is_case: false,
+            study_id: Some("UNKNOWN".to_string()),
+            host: None,
+        });
+
+        let rep = detect_study_and_host_concentration(&skewed);
+        assert!(rep.detected);
+        assert!(rep.single_study_concentration_warning);
+        assert!(rep.low_study_overlap_warning);
+        assert!(rep.host_imbalance_warning);
+        assert_eq!(rep.n_cases_with_study, 20);
+        assert_eq!(rep.n_controls_with_study, 20);
+        assert_eq!(rep.top1_study.as_deref(), Some("STUDY_A"));
+        assert!((rep.top1_study_case_fraction - 0.85).abs() < 1e-9);
+        assert_eq!(rep.n_shared_studies, 1);
+        assert!((rep.case_control_study_overlap_fraction - 0.15).abs() < 1e-9);
+        assert!((rep.host_distribution_tvd.unwrap() - 1.0).abs() < 1e-9);
+        assert!((rep.host_overlap_fraction.unwrap() - 0.0).abs() < 1e-9);
+        assert_eq!(rep.warnings.len(), 3);
+
+        // Zero-ID redaction removes top1_study while preserving warnings & metrics
+        let redacted = rep.redacted_zero_id();
+        assert!(redacted.top1_study.is_none());
+        let json = serde_json::to_string(&redacted).unwrap();
+        assert!(!json.contains("STUDY_A"));
+
+        // 2. Balanced multi-study cohort with matched hosts stays clean
+        let mut balanced = Vec::new();
+        for s_idx in 0..4 {
+            let study = format!("BAL_STUDY_{s_idx}");
+            for i in 0..5 {
+                balanced.push(StudyMetadataRecord {
+                    sample_id: format!("BC_{s_idx}_{i}"),
+                    is_case: true,
+                    study_id: Some(study.clone()),
+                    host: Some("Homo sapiens".to_string()),
+                });
+                balanced.push(StudyMetadataRecord {
+                    sample_id: format!("BS_{s_idx}_{i}"),
+                    is_case: false,
+                    study_id: Some(study.clone()),
+                    host: Some("Homo sapiens".to_string()),
+                });
+            }
+        }
+        let clean_rep = detect_study_and_host_concentration(&balanced);
+        assert!(!clean_rep.detected);
+        assert!(!clean_rep.single_study_concentration_warning);
+        assert!(!clean_rep.low_study_overlap_warning);
+        assert!(!clean_rep.host_imbalance_warning);
+        assert!((clean_rep.top1_study_case_fraction - 0.25).abs() < 1e-9);
+        assert!((clean_rep.case_control_study_overlap_fraction - 1.0).abs() < 1e-9);
+        assert!((clean_rep.host_distribution_tvd.unwrap() - 0.0).abs() < 1e-9);
+        assert!(clean_rep.warnings.is_empty());
     }
 }

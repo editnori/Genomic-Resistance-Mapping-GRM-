@@ -876,6 +876,433 @@ pub fn triage_raw_read_sample(input: &RawReadTriageInput) -> RawReadTriageReport
 }
 
 // ============================================================================
+// Layer 3b (v17 Opt-In): Two-Tier Raw-Read Plasmid State & Drug-Gated rRNA
+// ============================================================================
+
+/// Default minimum gene coverage breadth (`0.0..=1.0`) for a confirmed dropped
+/// plasmid locus (`>= 0.85`).
+pub const DEFAULT_CONFIRMED_PLASMID_MIN_BREADTH: f64 = 0.85;
+
+/// Default minimum depth relative to chromosomal median (`depth / core_median`)
+/// for a confirmed dropped plasmid locus (`>= 0.25`).
+pub const DEFAULT_CONFIRMED_PLASMID_MIN_REL_DEPTH: f64 = 0.25;
+
+/// Default minimum gene coverage breadth (`0.0..=1.0`) for a trace plasmid
+/// review flag (`0.10..0.85`).
+pub const DEFAULT_TRACE_PLASMID_MIN_BREADTH: f64 = 0.10;
+
+/// Default minimum depth relative to chromosomal median for a trace plasmid
+/// review flag (`0.02..0.25`).
+pub const DEFAULT_TRACE_PLASMID_MIN_REL_DEPTH: f64 = 0.02;
+
+/// Default minimum minor-allele fraction (`AF >= 0.15`) for multi-copy rRNA
+/// variant calling under drug-gated ribosomal target filtering.
+pub const DEFAULT_MIN_RRNA_AF: f64 = 0.15;
+
+/// Default minimum supporting alternate reads for a multi-copy rRNA variant.
+pub const DEFAULT_MIN_RRNA_ALT_READS: usize = 6;
+
+/// Default minimum total read depth for a multi-copy rRNA variant site.
+pub const DEFAULT_MIN_RRNA_DEPTH: usize = 20;
+
+fn default_absent_intactness() -> IntactnessState {
+    IntactnessState::Absent
+}
+
+/// Two-tier raw-read plasmid classification separating confirmed assembly
+/// dropouts from trace hits requiring index-hopping / heteroresistance review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TwoTierPlasmidState {
+    /// No raw-read plasmid evidence above trace thresholds (or locus already
+    /// present in consensus assembly).
+    Absent,
+    /// Full-breadth (`>= 0.85`) and substantial-depth (`>= 0.25` of chromosomal
+    /// median) dropped plasmid locus absent from the consensus assembly.
+    ConfirmedDroppedPlasmid,
+    /// Sub-threshold trace plasmid hit (`breadth` in `0.10..0.85` OR
+    /// `relative_depth` in `0.02..0.25`), requiring index-hopping / plasmid-loss
+    /// review rather than a hard binary label flip.
+    TracePlasmidReviewFlag,
+}
+
+/// Threshold configuration for [`classify_two_tier_plasmid_hit_with_config`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TwoTierPlasmidConfig {
+    pub confirmed_min_breadth: f64,
+    pub confirmed_min_rel_depth: f64,
+    pub trace_min_breadth: f64,
+    pub trace_min_rel_depth: f64,
+}
+
+impl Default for TwoTierPlasmidConfig {
+    fn default() -> Self {
+        Self {
+            confirmed_min_breadth: DEFAULT_CONFIRMED_PLASMID_MIN_BREADTH,
+            confirmed_min_rel_depth: DEFAULT_CONFIRMED_PLASMID_MIN_REL_DEPTH,
+            trace_min_breadth: DEFAULT_TRACE_PLASMID_MIN_BREADTH,
+            trace_min_rel_depth: DEFAULT_TRACE_PLASMID_MIN_REL_DEPTH,
+        }
+    }
+}
+
+/// Per-locus raw-read plasmid evidence evaluated by
+/// [`classify_two_tier_plasmid_hit`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TwoTierPlasmidEvidence {
+    pub locus: String,
+    /// Assembly state prior to raw-read triage (defaults to `Absent`).
+    #[serde(default = "default_absent_intactness")]
+    pub assembly_state: IntactnessState,
+    /// Fraction of reference coding sequence covered (`0.0..=1.0`).
+    pub coverage_breadth: f64,
+    /// Mean locus depth divided by chromosomal median depth.
+    pub relative_depth: f64,
+    /// Optional count of mapped reads supporting this locus.
+    #[serde(default)]
+    pub mapped_reads: usize,
+    /// Optional co-occurring integron or plasmid-loss scar loci detected in the
+    /// same isolate (e.g. `qacE`, `intI1`, `sul1`).
+    #[serde(default)]
+    pub integron_scar_loci: Vec<String>,
+}
+
+/// Classification result emitted by [`classify_two_tier_plasmid_hit`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TwoTierPlasmidDecision {
+    pub locus: String,
+    pub state: TwoTierPlasmidState,
+    /// `true` only for [`TwoTierPlasmidState::ConfirmedDroppedPlasmid`]; trace
+    /// hits never authorize a hard binary label flip.
+    pub hard_label_flip_eligible: bool,
+    /// `true` for [`TwoTierPlasmidState::TracePlasmidReviewFlag`], signaling an
+    /// index-hopping / minor-subpopulation review check.
+    pub index_hopping_review_required: bool,
+    /// Deduplicated co-occurring integron/scar annotations (e.g. `qacE`, `intI1`).
+    pub integron_scar_cooccurrence: Vec<String>,
+    pub note: String,
+}
+
+/// Classify a single raw-read plasmid locus hit into
+/// [`TwoTierPlasmidState::ConfirmedDroppedPlasmid`],
+/// [`TwoTierPlasmidState::TracePlasmidReviewFlag`], or
+/// [`TwoTierPlasmidState::Absent`].
+pub fn classify_two_tier_plasmid_hit_with_config(
+    ev: &TwoTierPlasmidEvidence,
+    cfg: &TwoTierPlasmidConfig,
+) -> TwoTierPlasmidDecision {
+    let mut scars: Vec<String> = ev
+        .integron_scar_loci
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    scars.sort();
+    scars.dedup();
+
+    if !matches!(ev.assembly_state, IntactnessState::Absent)
+        || !ev.coverage_breadth.is_finite()
+        || !ev.relative_depth.is_finite()
+        || ev.coverage_breadth < 0.0
+        || ev.relative_depth < 0.0
+    {
+        return TwoTierPlasmidDecision {
+            locus: ev.locus.clone(),
+            state: TwoTierPlasmidState::Absent,
+            hard_label_flip_eligible: false,
+            index_hopping_review_required: false,
+            integron_scar_cooccurrence: scars,
+            note: "no dropped-plasmid triage event (already assembled or invalid metrics)"
+                .to_string(),
+        };
+    }
+
+    let breadth = ev.coverage_breadth;
+    let rel_depth = ev.relative_depth;
+
+    if breadth >= cfg.confirmed_min_breadth - 1e-12
+        && rel_depth >= cfg.confirmed_min_rel_depth - 1e-12
+    {
+        let scar_suffix = if scars.is_empty() {
+            String::new()
+        } else {
+            format!("; integron scars: {}", scars.join(", "))
+        };
+        return TwoTierPlasmidDecision {
+            locus: ev.locus.clone(),
+            state: TwoTierPlasmidState::ConfirmedDroppedPlasmid,
+            hard_label_flip_eligible: true,
+            index_hopping_review_required: false,
+            integron_scar_cooccurrence: scars,
+            note: format!(
+                "confirmed dropped plasmid locus {} (breadth={:.2}, rel_depth={:.3}{scar_suffix})",
+                ev.locus, breadth, rel_depth
+            ),
+        };
+    }
+
+    let trace_breadth =
+        breadth >= cfg.trace_min_breadth - 1e-12 && breadth < cfg.confirmed_min_breadth - 1e-12;
+    let trace_depth = rel_depth >= cfg.trace_min_rel_depth - 1e-12
+        && rel_depth < cfg.confirmed_min_rel_depth - 1e-12;
+
+    if trace_breadth || trace_depth {
+        let scar_suffix = if scars.is_empty() {
+            String::new()
+        } else {
+            format!("; integron-scar co-occurrence: {}", scars.join(", "))
+        };
+        return TwoTierPlasmidDecision {
+            locus: ev.locus.clone(),
+            state: TwoTierPlasmidState::TracePlasmidReviewFlag,
+            hard_label_flip_eligible: false,
+            index_hopping_review_required: true,
+            integron_scar_cooccurrence: scars,
+            note: format!(
+                "trace plasmid review flag on {} (breadth={:.2}, rel_depth={:.3}{scar_suffix}); requires index-hopping / plasmid-loss check instead of binary label flip",
+                ev.locus, breadth, rel_depth
+            ),
+        };
+    }
+
+    TwoTierPlasmidDecision {
+        locus: ev.locus.clone(),
+        state: TwoTierPlasmidState::Absent,
+        hard_label_flip_eligible: false,
+        index_hopping_review_required: false,
+        integron_scar_cooccurrence: scars,
+        note: format!(
+            "below trace thresholds on {} (breadth={:.2}, rel_depth={:.3})",
+            ev.locus, breadth, rel_depth
+        ),
+    }
+}
+
+/// Convenience wrapper for [`classify_two_tier_plasmid_hit_with_config`] using
+/// [`TwoTierPlasmidConfig::default`].
+pub fn classify_two_tier_plasmid_hit(ev: &TwoTierPlasmidEvidence) -> TwoTierPlasmidDecision {
+    classify_two_tier_plasmid_hit_with_config(ev, &TwoTierPlasmidConfig::default())
+}
+
+/// Allowed inclusive 1-based coordinate interval on an rRNA gene for a
+/// ribosomal-targeting antibiotic.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RrnaTargetRange {
+    /// Canonical rRNA locus label (e.g. `"23S_rRNA"`, `"16S_rRNA"`).
+    pub rrna_locus: String,
+    /// Inclusive 1-based start coordinate.
+    pub start_pos: u32,
+    /// Inclusive 1-based end coordinate.
+    pub end_pos: u32,
+}
+
+/// One candidate multi-copy rRNA variant call measured from raw reads.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RrnaVariantCall {
+    pub rrna_locus: String,
+    pub position: u32,
+    pub ref_base: String,
+    pub alt_base: String,
+    pub allele_fraction: f64,
+    pub total_depth: usize,
+    pub alt_reads: usize,
+}
+
+/// Threshold configuration for [`filter_drug_gated_rrna_calls_with_targets`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RrnaGateConfig {
+    /// Minimum alternate allele fraction (`AF >= 0.15` for multi-copy operons).
+    pub min_allele_fraction: f64,
+    /// Minimum supporting alternate read count (default `6`).
+    pub min_alt_reads: usize,
+    /// Minimum total read depth at the rRNA position (default `20`).
+    pub min_total_depth: usize,
+}
+
+impl Default for RrnaGateConfig {
+    fn default() -> Self {
+        Self {
+            min_allele_fraction: DEFAULT_MIN_RRNA_AF,
+            min_alt_reads: DEFAULT_MIN_RRNA_ALT_READS,
+            min_total_depth: DEFAULT_MIN_RRNA_DEPTH,
+        }
+    }
+}
+
+/// Result of drug-gated ribosomal rRNA target filtering.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RrnaGateDecision {
+    pub drug: String,
+    /// `true` iff `drug` explicitly maps to at least one known ribosomal target
+    /// range.
+    pub drug_is_ribosomal: bool,
+    pub eligible_calls: Vec<RrnaVariantCall>,
+    pub rejected_non_ribosomal_drug: usize,
+    pub rejected_out_of_target_range: usize,
+    pub rejected_below_af_or_depth: usize,
+}
+
+fn normalize_rrna_locus(raw: &str) -> String {
+    let compact: String = raw
+        .trim()
+        .to_ascii_uppercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if compact.starts_with("23S") {
+        "23S_RRNA".to_string()
+    } else if compact.starts_with("16S") {
+        "16S_RRNA".to_string()
+    } else {
+        compact
+    }
+}
+
+/// Return curated ribosomal rRNA target ranges for drugs whose mechanism of
+/// action directly targets the bacterial ribosome.
+///
+/// Non-ribosomal drug classes (e.g. folate antagonists such as
+/// trimethoprim-sulfamethoxazole, fluoroquinolones, beta-lactams,
+/// glycopeptides, polymyxins, rifamycins) return an empty vector so low-AF rRNA
+/// polymorphisms are never falsely attributed to them.
+pub fn default_ribosomal_rrna_targets(drug: &str) -> Vec<RrnaTargetRange> {
+    let key: String = drug
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    match key.as_str() {
+        // Macrolides and lincosamides: 23S rRNA domain V (e.g. A2058/A2059,
+        // Campylobacter A2075G / A2080G, and C2611T).
+        "azithromycin" | "erythromycin" | "clarithromycin" | "telithromycin" | "tilmicosin"
+        | "tulathromycin" | "tylosin" | "clindamycin" | "lincomycin" => vec![
+            RrnaTargetRange {
+                rrna_locus: "23S_rRNA".to_string(),
+                start_pos: 2040,
+                end_pos: 2110,
+            },
+            RrnaTargetRange {
+                rrna_locus: "23S_rRNA".to_string(),
+                start_pos: 2600,
+                end_pos: 2625,
+            },
+        ],
+        // Oxazolidinones: 23S rRNA peptidyl transferase center (G2576T, G2505A).
+        "linezolid" | "tedizolid" => vec![RrnaTargetRange {
+            rrna_locus: "23S_rRNA".to_string(),
+            start_pos: 2440,
+            end_pos: 2585,
+        }],
+        // Aminoglycosides: 16S rRNA decoding A-site & 530-loop.
+        "amikacin" | "kanamycin" | "gentamicin" | "tobramycin" | "neomycin" | "apramycin" => {
+            vec![RrnaTargetRange {
+                rrna_locus: "16S_rRNA".to_string(),
+                start_pos: 1400,
+                end_pos: 1500,
+            }]
+        }
+        "streptomycin" => vec![
+            RrnaTargetRange {
+                rrna_locus: "16S_rRNA".to_string(),
+                start_pos: 500,
+                end_pos: 540,
+            },
+            RrnaTargetRange {
+                rrna_locus: "16S_rRNA".to_string(),
+                start_pos: 880,
+                end_pos: 920,
+            },
+        ],
+        "spectinomycin" => vec![RrnaTargetRange {
+            rrna_locus: "16S_rRNA".to_string(),
+            start_pos: 1185,
+            end_pos: 1205,
+        }],
+        // Tetracyclines: 16S rRNA primary Tet-1 binding pocket (965-967, G1058C).
+        "tetracycline" | "doxycycline" | "minocycline" | "tigecycline" => {
+            vec![RrnaTargetRange {
+                rrna_locus: "16S_rRNA".to_string(),
+                start_pos: 960,
+                end_pos: 1065,
+            }]
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Filter candidate low-AF rRNA variant calls using an explicit slice of
+/// allowed ribosomal target ranges (`targets`).
+///
+/// When `targets` is empty (non-ribosomal drug class), every call is rejected
+/// with `drug_is_ribosomal = false`.
+pub fn filter_drug_gated_rrna_calls_with_targets(
+    drug: &str,
+    calls: &[RrnaVariantCall],
+    targets: &[RrnaTargetRange],
+    cfg: &RrnaGateConfig,
+) -> RrnaGateDecision {
+    if targets.is_empty() {
+        return RrnaGateDecision {
+            drug: drug.to_string(),
+            drug_is_ribosomal: false,
+            eligible_calls: Vec::new(),
+            rejected_non_ribosomal_drug: calls.len(),
+            rejected_out_of_target_range: 0,
+            rejected_below_af_or_depth: 0,
+        };
+    }
+
+    let norm_targets: Vec<(String, u32, u32)> = targets
+        .iter()
+        .map(|t| (normalize_rrna_locus(&t.rrna_locus), t.start_pos, t.end_pos))
+        .collect();
+
+    let mut eligible = Vec::new();
+    let mut rejected_range = 0usize;
+    let mut rejected_af_depth = 0usize;
+
+    for call in calls {
+        let locus_key = normalize_rrna_locus(&call.rrna_locus);
+        let in_range = norm_targets.iter().any(|(t_loc, lo, hi)| {
+            *t_loc == locus_key && call.position >= *lo && call.position <= *hi
+        });
+        if !in_range {
+            rejected_range += 1;
+            continue;
+        }
+        let passes_qc = call.allele_fraction.is_finite()
+            && call.allele_fraction >= cfg.min_allele_fraction - 1e-12
+            && call.allele_fraction <= 1.0 + 1e-12
+            && call.alt_reads >= cfg.min_alt_reads
+            && call.total_depth >= cfg.min_total_depth;
+        if !passes_qc {
+            rejected_af_depth += 1;
+            continue;
+        }
+        eligible.push(call.clone());
+    }
+
+    RrnaGateDecision {
+        drug: drug.to_string(),
+        drug_is_ribosomal: true,
+        eligible_calls: eligible,
+        rejected_non_ribosomal_drug: 0,
+        rejected_out_of_target_range: rejected_range,
+        rejected_below_af_or_depth: rejected_af_depth,
+    }
+}
+
+/// Filter candidate low-AF rRNA variant calls using the built-in curated
+/// [`default_ribosomal_rrna_targets`] map and [`RrnaGateConfig::default`].
+pub fn filter_drug_gated_rrna_calls(drug: &str, calls: &[RrnaVariantCall]) -> RrnaGateDecision {
+    let targets = default_ribosomal_rrna_targets(drug);
+    filter_drug_gated_rrna_calls_with_targets(drug, calls, &targets, &RrnaGateConfig::default())
+}
+
+// ============================================================================
 // Layer 4: Zero-FPR Joint Two-Sideways Historical Surveillance Monitor
 // ============================================================================
 
@@ -1602,5 +2029,152 @@ mod tests {
             rep_swap.yearly[4].state,
             SurveillanceAlertState::ConfirmedWave
         );
+    }
+
+    #[test]
+    fn v17_two_tier_plasmid_separates_confirmed_trace_with_scars_and_absent() {
+        // 1. Confirmed dropped plasmid: breadth >= 0.85 AND rel_depth >= 0.25
+        let confirmed = classify_two_tier_plasmid_hit(&TwoTierPlasmidEvidence {
+            locus: "qnrB19".to_string(),
+            assembly_state: IntactnessState::Absent,
+            coverage_breadth: 0.98,
+            relative_depth: 5.44,
+            mapped_reads: 420,
+            integron_scar_loci: Vec::new(),
+        });
+        assert_eq!(
+            confirmed.state,
+            TwoTierPlasmidState::ConfirmedDroppedPlasmid
+        );
+        assert!(confirmed.hard_label_flip_eligible);
+        assert!(!confirmed.index_hopping_review_required);
+
+        // 2. Trace plasmid review flag (low relative depth 0.05 with full breadth, plus qacE/intI1 scars)
+        let trace_depth = classify_two_tier_plasmid_hit(&TwoTierPlasmidEvidence {
+            locus: "sul2".to_string(),
+            assembly_state: IntactnessState::Absent,
+            coverage_breadth: 0.92,
+            relative_depth: 0.05,
+            mapped_reads: 12,
+            integron_scar_loci: vec!["qacE".to_string(), "intI1".to_string(), "qacE".to_string()],
+        });
+        assert_eq!(
+            trace_depth.state,
+            TwoTierPlasmidState::TracePlasmidReviewFlag
+        );
+        assert!(!trace_depth.hard_label_flip_eligible);
+        assert!(trace_depth.index_hopping_review_required);
+        assert_eq!(
+            trace_depth.integron_scar_cooccurrence,
+            vec!["intI1", "qacE"]
+        );
+
+        // 3. Trace plasmid review flag via partial breadth (0.35 in 0.10..0.85)
+        let trace_breadth = classify_two_tier_plasmid_hit(&TwoTierPlasmidEvidence {
+            locus: "aac(3)-VIa".to_string(),
+            assembly_state: IntactnessState::Absent,
+            coverage_breadth: 0.35,
+            relative_depth: 0.11,
+            mapped_reads: 8,
+            integron_scar_loci: Vec::new(),
+        });
+        assert_eq!(
+            trace_breadth.state,
+            TwoTierPlasmidState::TracePlasmidReviewFlag
+        );
+        assert!(!trace_breadth.hard_label_flip_eligible);
+        assert!(trace_breadth.index_hopping_review_required);
+
+        // 4. Below trace floor -> Absent
+        let absent = classify_two_tier_plasmid_hit(&TwoTierPlasmidEvidence {
+            locus: "dfrA17".to_string(),
+            assembly_state: IntactnessState::Absent,
+            coverage_breadth: 0.04,
+            relative_depth: 0.005,
+            mapped_reads: 1,
+            integron_scar_loci: Vec::new(),
+        });
+        assert_eq!(absent.state, TwoTierPlasmidState::Absent);
+        assert!(!absent.hard_label_flip_eligible);
+        assert!(!absent.index_hopping_review_required);
+
+        // 5. Already intact in assembly -> Absent (not a dropped plasmid)
+        let intact = classify_two_tier_plasmid_hit(&TwoTierPlasmidEvidence {
+            locus: "sul1".to_string(),
+            assembly_state: IntactnessState::Intact,
+            coverage_breadth: 1.0,
+            relative_depth: 1.5,
+            mapped_reads: 300,
+            integron_scar_loci: Vec::new(),
+        });
+        assert_eq!(intact.state, TwoTierPlasmidState::Absent);
+    }
+
+    #[test]
+    fn v17_drug_gated_rrna_blocks_non_ribosomal_and_out_of_range_calls() {
+        let calls = vec![
+            // Valid macrolide 23S domain V call at low multi-copy AF (0.28 >= 0.15)
+            RrnaVariantCall {
+                rrna_locus: "23S_rRNA".to_string(),
+                position: 2075,
+                ref_base: "A".to_string(),
+                alt_base: "G".to_string(),
+                allele_fraction: 0.28,
+                total_depth: 120,
+                alt_reads: 34,
+            },
+            // Out-of-range 23S polymorphism
+            RrnaVariantCall {
+                rrna_locus: "23S_rRNA".to_string(),
+                position: 500,
+                ref_base: "C".to_string(),
+                alt_base: "T".to_string(),
+                allele_fraction: 0.50,
+                total_depth: 100,
+                alt_reads: 50,
+            },
+            // In-range 23S call but below AF floor (0.08 < 0.15)
+            RrnaVariantCall {
+                rrna_locus: "23S_rRNA".to_string(),
+                position: 2080,
+                ref_base: "A".to_string(),
+                alt_base: "G".to_string(),
+                allele_fraction: 0.08,
+                total_depth: 100,
+                alt_reads: 8,
+            },
+            // Spurious 16S serovar polymorphism (e.g. T997A)
+            RrnaVariantCall {
+                rrna_locus: "16S_rRNA".to_string(),
+                position: 997,
+                ref_base: "T".to_string(),
+                alt_base: "A".to_string(),
+                allele_fraction: 0.65,
+                total_depth: 150,
+                alt_reads: 98,
+            },
+        ];
+
+        // 1. Azithromycin (macrolide): keeps ONLY 23S A2075G
+        let azm = filter_drug_gated_rrna_calls("azithromycin", &calls);
+        assert!(azm.drug_is_ribosomal);
+        assert_eq!(azm.eligible_calls.len(), 1);
+        assert_eq!(azm.eligible_calls[0].position, 2075);
+        assert_eq!(azm.rejected_non_ribosomal_drug, 0);
+        assert_eq!(azm.rejected_out_of_target_range, 2);
+        assert_eq!(azm.rejected_below_af_or_depth, 1);
+
+        // 2. Non-ribosomal drugs (TMP-SMX, ciprofloxacin, ceftriaxone): reject ALL calls
+        for non_ribo in [
+            "trimethoprim-sulfamethoxazole",
+            "ciprofloxacin",
+            "ceftriaxone",
+            "ampicillin",
+        ] {
+            let dec = filter_drug_gated_rrna_calls(non_ribo, &calls);
+            assert!(!dec.drug_is_ribosomal, "{non_ribo} must not be ribosomal");
+            assert!(dec.eligible_calls.is_empty());
+            assert_eq!(dec.rejected_non_ribosomal_drug, calls.len());
+        }
     }
 }

@@ -356,6 +356,9 @@ jobs:
           # Reads tracked source, docs, and synthetic planted-fault fixtures using the standard library alone; enforces governance laws, anti-stub, ignored-test baseline, and task-contract checks (docs/agent-laws.md).
           - suite: tests/agent_guardrails
             top: .
+          # Pure-Python offline unit tests for v17 raw-read triage and data-hygiene guards (scripts/rawread-triage/).
+          - suite: scripts/rawread-triage/tests
+            top: ""
     env:
       SUITE: ${{ matrix.suite }}
       TOP: ${{ matrix.top }}
