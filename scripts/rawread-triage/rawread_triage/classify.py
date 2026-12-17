@@ -395,8 +395,6 @@ def detect_coding_indels(
 
     hits: list[CodingIndelCall] = []
     for pos, ref, alt in sorted(variants, key=lambda v: (v[0], v[1], v[2])):
-        if pos < cds_start or pos > cds_end:
-            continue
         delta = len(alt) - len(ref)
         if delta == 0:
             continue
@@ -410,19 +408,59 @@ def detect_coding_indels(
         if insertions_only and not is_ins:
             continue
 
-        if strand == "+":
-            aa_pos = (pos - cds_start) // 3 + 1
+        # Trim shared VCF allele prefix and suffix so anchored deletions/complex
+        # indels assign codons from the actually changed reference bases rather
+        # than the retained left anchor base.
+        r_str = ref.upper()
+        a_str = alt.upper()
+        prefix = 0
+        max_pref = min(len(r_str), len(a_str))
+        while prefix < max_pref and r_str[prefix] == a_str[prefix]:
+            prefix += 1
+        r_rem = r_str[prefix:]
+        a_rem = a_str[prefix:]
+        suffix = 0
+        max_suf = min(len(r_rem), len(a_rem))
+        while (
+            suffix < max_suf
+            and r_rem[len(r_rem) - 1 - suffix] == a_rem[len(a_rem) - 1 - suffix]
+        ):
+            suffix += 1
+        r_core = r_rem[: len(r_rem) - suffix] if suffix else r_rem
+
+        if r_core:
+            changed_start = pos + prefix
+            changed_end = changed_start + len(r_core) - 1
+            if changed_end < cds_start or changed_start > cds_end:
+                continue
+            ov_start = max(changed_start, cds_start)
+            ov_end = min(changed_end, cds_end)
+            if strand == "+":
+                codon_lo = (ov_start - cds_start) // 3 + 1
+                codon_hi = (ov_end - cds_start) // 3 + 1
+            else:
+                codon_lo = (cds_end - ov_end) // 3 + 1
+                codon_hi = (cds_end - ov_start) // 3 + 1
+            aa_pos = codon_lo
         else:
-            aa_pos = (cds_end - pos) // 3 + 1
+            anchor_pos = pos + prefix - 1 if prefix > 0 else pos
+            if anchor_pos < cds_start or anchor_pos > cds_end:
+                continue
+            if strand == "+":
+                aa_pos = (anchor_pos - cds_start) // 3 + 1
+            else:
+                aa_pos = (cds_end - anchor_pos) // 3 + 1
+            codon_lo = aa_pos
+            codon_hi = aa_pos
 
         in_window = True
         if codon_window is not None:
-            in_window = codon_window[0] <= aa_pos <= codon_window[1]
+            in_window = codon_lo <= codon_window[1] and codon_hi >= codon_window[0]
             if not in_window:
                 continue
 
-        prefix = "inframe" if is_in_frame else "fs"
-        label = f"{prefix}_aa{aa_pos}:{delta:+d}bp"
+        prefix_tag = "inframe" if is_in_frame else "fs"
+        label = f"{prefix_tag}_aa{aa_pos}:{delta:+d}bp"
         hits.append(
             CodingIndelCall(
                 gene=gene,
@@ -497,24 +535,55 @@ def detect_tmp_smx_ratio_mix(
             warnings=(),
         )
 
+    def _parse_mic_and_censor(rec: Mapping[str, Any]) -> tuple[float | None, str]:
+        raw_mic = rec.get("mic")
+        if raw_mic is None:
+            return None, "exact"
+        explicit_censor = str(rec.get("censor") or "").strip().lower()
+        censor = "exact"
+        if explicit_censor in {"at_most", "atmost", "left", "<=", "<"}:
+            censor = "at_most"
+        elif explicit_censor in {"above", "right", ">=", ">"}:
+            censor = "above"
+        if isinstance(raw_mic, (int, float)):
+            val = float(raw_mic)
+            return (val if val > 0.0 and math.isfinite(val) else None), censor
+        text = str(raw_mic).strip()
+        for sign, c_tag in (
+            ("<=", "at_most"),
+            ("=<", "at_most"),
+            ("≤", "at_most"),
+            (">=", "above"),
+            ("=>", "above"),
+            ("≥", "above"),
+            ("<", "at_most"),
+            (">", "above"),
+            ("=", "exact"),
+        ):
+            if text.startswith(sign):
+                if not explicit_censor:
+                    censor = c_tag
+                text = text[len(sign) :].strip()
+                break
+        first = text.split("/", 1)[0].strip()
+        try:
+            val = float(first)
+        except (TypeError, ValueError):
+            return None, censor
+        return (val if val > 0.0 and math.isfinite(val) else None), censor
+
     n_num = 0
     n_low = 0
     n_high = 0
     n_high_s = 0
     for rec in records:
-        raw_mic = rec.get("mic")
-        if raw_mic is None:
-            continue
-        try:
-            val = float(raw_mic)
-        except (TypeError, ValueError):
-            continue
-        if not (val > 0.0 and math.isfinite(val)):
+        val, censor = _parse_mic_and_censor(rec)
+        if val is None:
             continue
         n_num += 1
-        if val <= low_max_mg_l + 1e-12:
+        if censor in {"exact", "at_most"} and val <= low_max_mg_l + 1e-12:
             n_low += 1
-        if val >= high_min_mg_l - 1e-12:
+        if censor in {"exact", "above"} and val >= high_min_mg_l - 1e-12:
             n_high += 1
             sir = str(rec.get("reported_sir") or rec.get("clsi") or "").strip().lower()
             if sir in {"s", "susceptible"}:

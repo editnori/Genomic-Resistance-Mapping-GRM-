@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import json
+from collections import Counter
 import re
 from typing import Any
 
@@ -15,60 +15,178 @@ _FORBIDDEN_ID_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("sra_ena_run_or_sample", re.compile(r"(?<![A-Za-z0-9])[SED]R[RSXP]\d{5,}(?![A-Za-z0-9])", re.IGNORECASE)),
     ("bioproject", re.compile(r"(?<![A-Za-z0-9])PRJ[NED][A-Z]\d{3,}(?![A-Za-z0-9])", re.IGNORECASE)),
     ("assembly_accession", re.compile(r"(?<![A-Za-z0-9])GC[AF]_\d{6,}(?:\.\d+)?(?![A-Za-z0-9])", re.IGNORECASE)),
-    ("bvbrc_genome_id", re.compile(r"(?<![A-Za-z0-9.])\d{3,7}\.\d{3,6}(?![A-Za-z0-9.])")),
+    # BV-BRC / PATRIC portal genome IDs:
+    # - 3..7 digit taxon ID with 3..6 digit suffix (e.g. 562.12345), OR
+    # - 5..7 digit taxon ID with 1..6 digit suffix (e.g. 990001.11) to avoid
+    #   colliding with ordinary decimal measurements like 340.5 or 99.12.
+    (
+        "bvbrc_genome_id",
+        re.compile(
+            r"(?<![A-Za-z0-9.])(?:\d{3,7}\.\d{3,6}|\d{5,7}\.\d{1,6})(?![A-Za-z0-9.])"
+        ),
+    ),
+)
+
+# Short-suffix portal genome IDs (e.g. 562.11 or 1280.4) recognized when paired
+# with portal/genome/isolate text context or identifier field names.
+_CONTEXTUAL_PORTAL_ID_RE = re.compile(
+    r"(?P<prefix>\b(?:portal(?:\s+genome)?|genome(?:_?id)?|bvbrc(?:_?id)?|patric(?:_?id)?|isolate(?:_?id)?|sample(?:_?id)?|strain(?:_?id)?)\s*(?:[:=#]\s*|\s+))"
+    r"(?P<id>\d{3,7}\.\d{1,6})(?![A-Za-z0-9.])",
+    re.IGNORECASE,
+)
+_STRICT_PORTAL_FIELD_ID_RE = re.compile(r"(?<![A-Za-z0-9.])\d{3,7}\.\d{1,6}(?![A-Za-z0-9.])")
+_PORTAL_ID_FIELD_NAMES = frozenset(
+    {
+        "genome",
+        "genome_id",
+        "portal_id",
+        "portal_genome",
+        "portal_genome_id",
+        "bvbrc_id",
+        "bvbrc_genome_id",
+        "patric_id",
+        "patric_genome_id",
+        "isolate_id",
+        "sample_id",
+        "accession",
+    }
 )
 
 REDACTED_TOKEN = "[REDACTED_ID]"
 
 
 class ZeroIdViolationError(ValueError):
-    """Raised when a strict zero-ID check detects forbidden accession/sample strings."""
+    """Raised when a strict zero-ID check detects forbidden accession/sample strings.
+
+    Never embeds raw matched identifier values in its exception message so
+    rejected accessions cannot leak into stderr or logs.
+    """
 
     def __init__(self, findings: list[tuple[str, str]]) -> None:
-        self.findings = findings
-        summary = ", ".join(f"{kind}:{val}" for kind, val in findings[:8])
-        super().__init__(f"zero-ID export violation ({len(findings)} matches): {summary}")
+        counts = Counter(kind for kind, _ in findings)
+        self.total_matches: int = len(findings)
+        self.match_counts: dict[str, int] = dict(sorted(counts.items()))
+        self.kinds: tuple[str, ...] = tuple(sorted(counts))
+        summary = ", ".join(f"{kind}={cnt}" for kind, cnt in self.match_counts.items())
+        super().__init__(
+            f"zero-ID export violation ({self.total_matches} matches): {summary}"
+        )
 
 
-def find_forbidden_ids(text: str) -> list[tuple[str, str]]:
+def _is_portal_id_field(field_name: str | None) -> bool:
+    if not field_name:
+        return False
+    low = field_name.strip().lower()
+    return low in _PORTAL_ID_FIELD_NAMES or low.endswith("_genome_id") or low.endswith("_portal_id")
+
+
+def find_forbidden_ids(text: str, *, field_name: str | None = None) -> list[tuple[str, str]]:
     """Return all ``(kind, matched_token)`` forbidden identifier occurrences in ``text``."""
     found: list[tuple[str, str]] = []
+    seen_spans: set[tuple[int, int]] = set()
     for kind, pattern in _FORBIDDEN_ID_PATTERNS:
         for match in pattern.finditer(text):
+            span = match.span()
+            seen_spans.add(span)
             found.append((kind, match.group(0)))
+    for match in _CONTEXTUAL_PORTAL_ID_RE.finditer(text):
+        span = match.span("id")
+        if span not in seen_spans:
+            seen_spans.add(span)
+            found.append(("bvbrc_genome_id", match.group("id")))
+    if _is_portal_id_field(field_name):
+        for match in _STRICT_PORTAL_FIELD_ID_RE.finditer(text):
+            span = match.span()
+            if span not in seen_spans:
+                seen_spans.add(span)
+                found.append(("bvbrc_genome_id", match.group(0)))
     return found
 
 
-def sanitize_text(text: str, *, replacement: str = REDACTED_TOKEN) -> str:
+def sanitize_text(
+    text: str,
+    *,
+    replacement: str = REDACTED_TOKEN,
+    field_name: str | None = None,
+) -> str:
     """Replace every forbidden BioSample/SRA/BioProject/assembly/genome ID in ``text``."""
     cleaned = text
     for _, pattern in _FORBIDDEN_ID_PATTERNS:
         cleaned = pattern.sub(replacement, cleaned)
+    cleaned = _CONTEXTUAL_PORTAL_ID_RE.sub(
+        lambda m: f"{m.group('prefix')}{replacement}", cleaned
+    )
+    if _is_portal_id_field(field_name):
+        cleaned = _STRICT_PORTAL_FIELD_ID_RE.sub(replacement, cleaned)
     return cleaned
 
 
-def sanitize_payload(obj: Any, *, replacement: str = REDACTED_TOKEN) -> Any:
-    """Recursively sanitize every string key and value inside a JSON-compatible object."""
+def sanitize_payload(
+    obj: Any,
+    *,
+    replacement: str = REDACTED_TOKEN,
+    _field_name: str | None = None,
+) -> Any:
+    """Recursively sanitize every string key and value inside a JSON-compatible object.
+
+    Raises :class:`ValueError` if two distinct dictionary keys sanitize to the
+    same key (preventing silent record loss).
+    """
     if isinstance(obj, str):
-        return sanitize_text(obj, replacement=replacement)
+        return sanitize_text(obj, replacement=replacement, field_name=_field_name)
     if isinstance(obj, list):
-        return [sanitize_payload(item, replacement=replacement) for item in obj]
+        return [
+            sanitize_payload(item, replacement=replacement, _field_name=_field_name)
+            for item in obj
+        ]
     if isinstance(obj, tuple):
-        return [sanitize_payload(item, replacement=replacement) for item in obj]
+        return [
+            sanitize_payload(item, replacement=replacement, _field_name=_field_name)
+            for item in obj
+        ]
     if isinstance(obj, dict):
-        return {
-            sanitize_text(str(k), replacement=replacement): sanitize_payload(
-                v, replacement=replacement
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            raw_key = str(k)
+            clean_key = sanitize_text(raw_key, replacement=replacement)
+            if clean_key in out:
+                raise ValueError(
+                    "zero-ID sanitization key collision: distinct dictionary keys "
+                    "redacted to the same output key; anonymize keys before exporting"
+                )
+            out[clean_key] = sanitize_payload(
+                v, replacement=replacement, _field_name=raw_key
             )
-            for k, v in obj.items()
-        }
+        return out
     return obj
 
 
+def _collect_payload_findings(
+    obj: Any,
+    out: list[tuple[str, str]],
+    *,
+    field_name: str | None = None,
+) -> None:
+    if isinstance(obj, str):
+        out.extend(find_forbidden_ids(obj, field_name=field_name))
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            key_str = str(k)
+            out.extend(find_forbidden_ids(key_str))
+            _collect_payload_findings(v, out, field_name=key_str)
+    elif isinstance(obj, (list, tuple)):
+        for item in obj:
+            _collect_payload_findings(item, out, field_name=field_name)
+
+
 def assert_zero_id_payload(obj: Any) -> None:
-    """Fail closed with :class:`ZeroIdViolationError` if ``obj`` contains forbidden IDs."""
-    serialized = obj if isinstance(obj, str) else json.dumps(obj, sort_keys=True)
-    findings = find_forbidden_ids(serialized)
+    """Fail closed with :class:`ZeroIdViolationError` if ``obj`` contains forbidden IDs.
+
+    Walks decoded keys and values directly rather than scanning JSON-escaped
+    text so Unicode escapes cannot obscure identifier boundaries.
+    """
+    findings: list[tuple[str, str]] = []
+    _collect_payload_findings(obj, findings)
     if findings:
         raise ZeroIdViolationError(findings)
 

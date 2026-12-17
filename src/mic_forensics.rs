@@ -3774,10 +3774,18 @@ pub fn audit_tmp_smx_ratio_mix_with_config(
         min_val = min_val.min(val);
         max_val = max_val.max(val);
 
-        if val <= low_max + 1e-12 {
+        // Respect censoring comparator semantics:
+        // - Only exact (`=`) or left-censored (`<=`, `<`) bounds establish MIC <= low_max.
+        // - Only exact (`=`) or right-censored (`>=`, `>`) bounds establish MIC >= high_min.
+        let establishes_low =
+            matches!(rec.censor, Censor::Exact | Censor::AtMost) && val <= low_max + 1e-12;
+        let establishes_high =
+            matches!(rec.censor, Censor::Exact | Censor::Above) && val >= high_min - 1e-12;
+
+        if establishes_low {
             n_low += 1;
         }
-        if val >= high_min - 1e-12 {
+        if establishes_high {
             n_high += 1;
             affected_sample_ids.push(rec.sample_id.clone());
             if rec.reported_sir == Some(Call::S) {
@@ -6648,6 +6656,27 @@ mod tests {
 
         // 4. Non-TMP-SMX drugs are never flagged by the TMP-SMX ratio guard
         assert!(detect_tmp_smx_ratio_mix("gentamicin", &mixed).is_none());
+
+        // 5. Censoring semantics: left-censored `<=64` with Call::S does NOT establish
+        //    MIC >= 64 (nor high-MIC contradiction), and right-censored `>4` does NOT
+        //    establish MIC <= 4.
+        let censored_safe = vec![
+            AuditRecord::new("CS1", "LabA", "Sensititre", "<=0.5", Some(Call::S), None),
+            AuditRecord::new("CS2", "LabA", "Sensititre", "1", Some(Call::S), None),
+            AuditRecord::new("CS3", "LabA", "Sensititre", "2", Some(Call::S), None),
+            AuditRecord::new("CS4", "LabB", "UNKNOWN", "<=64", Some(Call::S), None),
+            AuditRecord::new("CS5", "LabB", "UNKNOWN", "<128", Some(Call::S), None),
+        ];
+        assert!(detect_tmp_smx_ratio_mix("TMP-SMX", &censored_safe).is_none());
+
+        let right_censored_low_not_mixed = vec![
+            AuditRecord::new("RC1", "LabA", "Sensititre", ">4", Some(Call::R), None),
+            AuditRecord::new("RC2", "LabA", "Sensititre", ">=4", Some(Call::R), None),
+            AuditRecord::new("RC3", "LabB", "UNKNOWN", "64", Some(Call::R), None),
+            AuditRecord::new("RC4", "LabB", "UNKNOWN", "128", Some(Call::R), None),
+            AuditRecord::new("RC5", "LabB", "UNKNOWN", ">320", Some(Call::R), None),
+        ];
+        assert!(detect_tmp_smx_ratio_mix("TMP-SMX", &right_censored_low_not_mixed).is_none());
     }
 
     #[test]

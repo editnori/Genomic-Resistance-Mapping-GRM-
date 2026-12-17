@@ -209,15 +209,30 @@ def _cmd_audit_cohort(args: argparse.Namespace) -> int:
 def _cmd_sanitize(args: argparse.Namespace) -> int:
     in_path = pathlib.Path(args.input)
     text = in_path.read_text(encoding="utf-8")
+    parsed_json: Any = None
+    is_json = False
+    try:
+        parsed_json = json.loads(text)
+        is_json = isinstance(parsed_json, (dict, list))
+    except json.JSONDecodeError:
+        is_json = False
+
     if args.strict:
         try:
             assert_zero_id_payload(text)
+            if is_json:
+                assert_zero_id_payload(parsed_json)
         except ZeroIdViolationError as exc:
             sys.stderr.write(f"ERROR: {exc}\n")
             return 2
         cleaned = text
     else:
-        cleaned = sanitize_text(text)
+        if is_json:
+            cleaned_obj = sanitize_payload(parsed_json)
+            assert_zero_id_payload(cleaned_obj)
+            cleaned = json.dumps(cleaned_obj, indent=2, sort_keys=True) + "\n"
+        else:
+            cleaned = sanitize_text(text)
 
     if args.out:
         out_path = pathlib.Path(args.out)

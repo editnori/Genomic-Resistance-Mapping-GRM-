@@ -215,6 +215,44 @@ class TestInFrameCodingIndelDetection(unittest.TestCase):
             (68, True, "inframe_aa68:+3bp"),
         ])
 
+    def test_anchored_deletion_computes_codon_from_changed_bases_not_anchor(self) -> None:
+        # Plus-strand CDS 1001..1900: codon 67 is 1199..1201.
+        # VCF anchored deletion (1198, "ACGT", "A") retains anchor 1198 (codon 66)
+        # and deletes 1199..1201 (exactly codon 67), so it MUST be included in (67, 75).
+        plus_hits = detect_coding_indels(
+            "folP",
+            cds_start=1001,
+            cds_end=1900,
+            strand="+",
+            variants=[(1198, "ACGT", "A")],
+            codon_window=(67, 75),
+            min_abs_bp=3,
+            max_abs_bp=6,
+            in_frame_only=True,
+            insertions_only=False,
+        )
+        self.assertEqual([(h.codon_pos, h.delta_bp, h.label) for h in plus_hits], [
+            (67, -3, "inframe_aa67:-3bp"),
+        ])
+
+        # Minus-strand CDS 2001..2900: codon 68 is 2697..2699.
+        # Anchored deletion (2696, "ACGT", "A") deletes 2697..2699 (codon 68).
+        minus_hits = detect_coding_indels(
+            "folP_rev",
+            cds_start=2001,
+            cds_end=2900,
+            strand="-",
+            variants=[(2696, "ACGT", "A")],
+            codon_window=(67, 75),
+            min_abs_bp=3,
+            max_abs_bp=6,
+            in_frame_only=True,
+            insertions_only=False,
+        )
+        self.assertEqual([(h.codon_pos, h.delta_bp, h.label) for h in minus_hits], [
+            (68, -3, "inframe_aa68:-3bp"),
+        ])
+
 
 class TestBenjaminiHochbergAndReverseNullCheck(unittest.TestCase):
     """4. BH FDR + reverse-control null check."""
@@ -331,6 +369,59 @@ class TestZeroIdExportSanitization(unittest.TestCase):
         self.assertNotIn(self.bioproject, md)
         self.assertNotIn(self.biosample, md)
 
+    def test_short_suffix_portal_ids_and_ordinary_decimals(self) -> None:
+        short_high_tax = "990001" + ".11"
+        short_low_tax = "562" + ".11"
+
+        # 6-digit taxon + 2-digit suffix caught directly in text
+        self.assertIn(short_high_tax, {tok for _, tok in find_forbidden_ids(f"portal genome {short_high_tax}")})
+        self.assertNotIn(short_high_tax, sanitize_text(f"portal genome {short_high_tax}"))
+        with self.assertRaises(ZeroIdViolationError):
+            assert_zero_id_payload({"note": f"portal genome {short_high_tax}"})
+
+        # Short-suffix 3-digit taxon ID caught via text context or identifier field name
+        self.assertNotIn(short_low_tax, sanitize_text(f"genome_id={short_low_tax}"))
+        with self.assertRaises(ZeroIdViolationError):
+            assert_zero_id_payload({"genome_id": short_low_tax})
+        clean_field = sanitize_payload({"genome_id": short_low_tax, "median_depth": "340.12"})
+        self.assertEqual(clean_field["genome_id"], "[REDACTED_ID]")
+        self.assertEqual(clean_field["median_depth"], "340.12")
+
+        # Ordinary decimal measurements are NOT false-positived
+        measurement_note = "median depth 340.12x, breadth 99.5%, MIC 128.0 mg/L, score 125.25"
+        self.assertEqual(find_forbidden_ids(measurement_note), [])
+        assert_zero_id_payload({"summary": measurement_note, "median_depth": "340.12"})
+
+    def test_sanitize_payload_rejects_dict_key_collisions(self) -> None:
+        id_a = "SAMN" + "11111111"
+        id_b = "SAMN" + "22222222"
+        with self.assertRaises(ValueError) as ctx:
+            sanitize_payload({id_a: {"val": 1}, id_b: {"val": 2}})
+        # Must reject collision without leaking raw IDs
+        self.assertIn("collision", str(ctx.exception).lower())
+        self.assertNotIn(id_a, str(ctx.exception))
+        self.assertNotIn(id_b, str(ctx.exception))
+
+    def test_zero_id_error_never_echoes_raw_identifiers_and_validates_decoded_json(self) -> None:
+        secret_bs = "SAMN" + "77776666"
+        with self.assertRaises(ZeroIdViolationError) as ctx:
+            assert_zero_id_payload({"note": secret_bs})
+        msg = str(ctx.exception)
+        self.assertIn("biosample=1", msg)
+        self.assertNotIn(secret_bs, msg)
+
+        # Unicode-escaped JSON string must be caught once decoded by CLI --strict
+        escaped_json = '{"note": "\\u0053AMN77776666"}'
+        with tempfile.TemporaryDirectory() as td:
+            p = pathlib.Path(td) / "escaped.json"
+            p.write_text(escaped_json, encoding="utf-8")
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc = cli_main(["sanitize", "--input", str(p), "--strict"])
+            self.assertEqual(rc, 2)
+            self.assertIn("biosample=1", err_buf.getvalue())
+            self.assertNotIn(secret_bs, err_buf.getvalue())
+
 
 class TestHygieneGuardsAndCliRoundTrip(unittest.TestCase):
     """Verify TMP-SMX guard, study concentration guard, and offline CLI commands."""
@@ -349,6 +440,35 @@ class TestHygieneGuardsAndCliRoundTrip(unittest.TestCase):
         self.assertTrue(tmp_res.detected)
         self.assertTrue(tmp_res.mixed_scale_detected)
         self.assertTrue(tmp_res.high_mic_susceptible_conflict)
+
+        # Censoring semantics: left-censored <=64 S does NOT trigger high-MIC conflict;
+        # right-censored >4 does NOT count as low-component.
+        censored_ok = detect_tmp_smx_ratio_mix(
+            "TMP-SMX",
+            [
+                {"mic": "<=0.5", "reported_sir": "S"},
+                {"mic": "1", "reported_sir": "S"},
+                {"mic": "2", "reported_sir": "S"},
+                {"mic": "<=64", "reported_sir": "S"},
+                {"mic": "<128", "reported_sir": "S"},
+            ],
+        )
+        self.assertFalse(censored_ok.detected)
+        self.assertEqual(censored_ok.n_high_combined, 0)
+        self.assertEqual(censored_ok.n_high_mic_susceptible, 0)
+
+        right_low_ok = detect_tmp_smx_ratio_mix(
+            "TMP-SMX",
+            [
+                {"mic": ">4", "reported_sir": "R"},
+                {"mic": ">=4", "reported_sir": "R"},
+                {"mic": "64", "reported_sir": "R"},
+                {"mic": "128", "reported_sir": "R"},
+                {"mic": ">320", "reported_sir": "R"},
+            ],
+        )
+        self.assertFalse(right_low_ok.detected)
+        self.assertEqual(right_low_ok.n_low_component, 0)
 
         study_recs = (
             [{"is_case": True, "study_id": "STUDY_1", "host": "Gallus gallus"}] * 16
@@ -439,12 +559,14 @@ class TestHygieneGuardsAndCliRoundTrip(unittest.TestCase):
                 ["confirmed_dropped_plasmid", "trace_plasmid_review_flag"],
             )
 
-            # Strict sanitize rejects dirty input (exit code 2) and accepts clean output (exit code 0)
+            # Strict sanitize rejects dirty input (exit code 2) without echoing raw IDs
             err_buf = io.StringIO()
             with contextlib.redirect_stderr(err_buf):
                 rc_dirty = cli_main(["sanitize", "--input", str(in_path), "--strict"])
             self.assertEqual(rc_dirty, 2)
             self.assertIn("zero-ID export violation", err_buf.getvalue())
+            self.assertNotIn(fake_bs, err_buf.getvalue())
+            self.assertNotIn(fake_sra, err_buf.getvalue())
 
             out_buf = io.StringIO()
             with contextlib.redirect_stdout(out_buf):
