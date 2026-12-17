@@ -1,0 +1,1116 @@
+{
+  "schema": "grm-lab-records-variance-v1",
+  "scope_note": "Retrospective variance-component and quality-grade residual spread record from one clean build of main cd2b08627a07c6c9088aebf18886e0c65a22b0ce. Contains zero isolate IDs and no model-accuracy comparison columns (see docs/v16-algorithms.md: no real-cohort accuracy claim is made without a fixed evaluation plan). All fold means are stored at full IEEE-754 float64 precision.",
+  "field_notes": {
+    "n_mic_tested": "n_mic_exact + n_mic_at_most + n_mic_above equals n_mic_tested (all isolates in 5-fold CV; the held-out Lineage 4 test fold only in cryptic_tb_l4_holdout).",
+    "gps_site_id_definition": "In gps_spn_8225, site_id is the (country, AST method) pair (25 pairs across 22 countries). Per training fold, scripts/v16-bench/v16_arms.rs keeps site groups with at least 5 training isolates (plus one pooled group for smaller sites, giving 17 to 19 site groups per fold) and keeps the 47 largest lineages plus one pooled group for the rest (48 groups per fold out of 319 GPSCs).",
+    "sa_within_definition": "South Africa within-country (4,808 isolates, 187 GPSCs compacted to 48 lineage groups per fold, 25 concept-block folate DNA features out of 144 total features): method_offset uses 2 site IDs (BROTH DILUTION vs ETEST) and single_site uses 1 site ID (no site random effect)."
+  },
+  "provenance": {
+    "commit": "cd2b08627a07c6c9088aebf18886e0c65a22b0ce",
+    "tree": "4997c40583de5dc02d41bb1ecc4e7c8bf2ee21c4",
+    "source_archive": "git archive cd2b08627a07c6c9088aebf18886e0c65a22b0ce",
+    "build_cmd": "cargo build --release --locked --bin grm --example v16-bench",
+    "grm_sha256": "3abcdbb3a799ab29d8eee811f188030a489f42d4b8265a43ce0c705c23dedf77",
+    "v16_bench_sha256": "10768e27e736e7a307bd7068fec54b4fc6dd631d5829abcb7c222a058e2bd720",
+    "binary_hashes_match_across_both_sandboxes": true,
+    "mtb_completed_utc": "2026-12-14T15:32:23Z",
+    "spn_completed_utc": "2026-12-14T15:24:33Z"
+  },
+  "lineage_interval_note": "CRyPTIC TB has 5 lineage groups, which is too few for a lineage-share interval.",
+  "cryptic_tb_cv5": [
+    {
+      "cohort": "cv5_AMI",
+      "n_samples": 11887,
+      "n_mic_tested": 11887,
+      "n_mic_exact": 4277,
+      "n_mic_at_most": 6962,
+      "n_mic_above": 648,
+      "n_features": 6756,
+      "concept_rows": 38,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11,
+        11,
+        11,
+        11,
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        5,
+        5,
+        5,
+        5,
+        5
+      ],
+      "n_folds": 5,
+      "n_converged": 5,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 0,
+      "mean_site_icc": 0.21894980129726074,
+      "mean_lineage_icc": 0.05144527508011139,
+      "mean_sigma_site": 0.7396977244329903,
+      "mean_sigma_lineage": 0.3583950958619984,
+      "mean_sigma_resid_pooled": 1.3502774267902755,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 1.2081033968057284,
+        "LOW": 1.457752473741802,
+        "MEDIUM": 1.9818278828670344
+      }
+    },
+    {
+      "cohort": "cv5_BDQ",
+      "n_samples": 11885,
+      "n_mic_tested": 11885,
+      "n_mic_exact": 10024,
+      "n_mic_at_most": 1848,
+      "n_mic_above": 13,
+      "n_features": 6721,
+      "concept_rows": 45,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11,
+        11,
+        11,
+        11,
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        5,
+        5,
+        5,
+        5,
+        5
+      ],
+      "n_folds": 5,
+      "n_converged": 5,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 0,
+      "mean_site_icc": 0.17903305062964675,
+      "mean_lineage_icc": 0.058744875462980975,
+      "mean_sigma_site": 0.4750567450425258,
+      "mean_sigma_lineage": 0.27207345395539406,
+      "mean_sigma_resid_pooled": 0.9802954568241965,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 0.9363594792068808,
+        "LOW": 1.047003523336429,
+        "MEDIUM": 1.1340932828957933
+      }
+    },
+    {
+      "cohort": "cv5_CFZ",
+      "n_samples": 11864,
+      "n_mic_tested": 11864,
+      "n_mic_exact": 6595,
+      "n_mic_at_most": 5255,
+      "n_mic_above": 14,
+      "n_features": 6741,
+      "concept_rows": 45,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11,
+        11,
+        11,
+        11,
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        5,
+        5,
+        5,
+        5,
+        5
+      ],
+      "n_folds": 5,
+      "n_converged": 5,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 0,
+      "mean_site_icc": 0.15489779692925845,
+      "mean_lineage_icc": 0.07623573253772989,
+      "mean_sigma_site": 0.5002841546991956,
+      "mean_sigma_lineage": 0.3508334522680914,
+      "mean_sigma_resid_pooled": 1.114885566508399,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 0.9112251376096688,
+        "LOW": 1.5515175961046501,
+        "MEDIUM": 1.0334582564105461
+      }
+    },
+    {
+      "cohort": "cv5_DLM",
+      "n_samples": 11742,
+      "n_mic_tested": 11742,
+      "n_mic_exact": 4110,
+      "n_mic_at_most": 7552,
+      "n_mic_above": 80,
+      "n_features": 6701,
+      "concept_rows": 53,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11,
+        11,
+        11,
+        11,
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        5,
+        5,
+        5,
+        5,
+        5
+      ],
+      "n_folds": 5,
+      "n_converged": 5,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 0,
+      "mean_site_icc": 0.31409447420387,
+      "mean_lineage_icc": 0.009950238261046044,
+      "mean_sigma_site": 1.0558123757671458,
+      "mean_sigma_lineage": 0.18762849591052527,
+      "mean_sigma_resid_pooled": 1.548912044759724,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 1.456087328786669,
+        "LOW": 1.7945779278136917,
+        "MEDIUM": 1.5990488561124028
+      }
+    },
+    {
+      "cohort": "cv5_EMB",
+      "n_samples": 11971,
+      "n_mic_tested": 11971,
+      "n_mic_exact": 11429,
+      "n_mic_at_most": 62,
+      "n_mic_above": 480,
+      "n_features": 6781,
+      "concept_rows": 55,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11,
+        11,
+        11,
+        11,
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        5,
+        5,
+        5,
+        5,
+        5
+      ],
+      "n_folds": 5,
+      "n_converged": 5,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 5,
+      "mean_site_icc": 0.09272522590790797,
+      "mean_lineage_icc": 0.013871270696551951,
+      "mean_sigma_site": 0.3033311626302937,
+      "mean_sigma_lineage": 0.11682572896008178,
+      "mean_sigma_resid_pooled": 0.9417319307388248,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 0.9004199303002519,
+        "LOW": 0.9826736631815682,
+        "MEDIUM": 1.0602057320309004
+      }
+    },
+    {
+      "cohort": "cv5_ETH",
+      "n_samples": 11946,
+      "n_mic_tested": 11946,
+      "n_mic_exact": 10743,
+      "n_mic_at_most": 265,
+      "n_mic_above": 938,
+      "n_features": 6773,
+      "concept_rows": 108,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11,
+        11,
+        11,
+        11,
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        5,
+        5,
+        5,
+        5,
+        5
+      ],
+      "n_folds": 5,
+      "n_converged": 5,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 0,
+      "mean_site_icc": 0.01683139706574882,
+      "mean_lineage_icc": 0.0862917302896393,
+      "mean_sigma_site": 0.14151623041357617,
+      "mean_sigma_lineage": 0.3210270454904724,
+      "mean_sigma_resid_pooled": 1.0354003518428894,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 1.0251801849705493,
+        "LOW": 1.0028966986134267,
+        "MEDIUM": 1.1465364783813756
+      }
+    },
+    {
+      "cohort": "cv5_INH",
+      "n_samples": 11885,
+      "n_mic_tested": 11885,
+      "n_mic_exact": 7578,
+      "n_mic_at_most": 2446,
+      "n_mic_above": 1861,
+      "n_features": 6756,
+      "concept_rows": 45,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11,
+        11,
+        11,
+        11,
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        5,
+        5,
+        5,
+        5,
+        5
+      ],
+      "n_folds": 5,
+      "n_converged": 5,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 5,
+      "mean_site_icc": 0.08565369319872447,
+      "mean_lineage_icc": 0.02687319782777055,
+      "mean_sigma_site": 0.5241626046031179,
+      "mean_sigma_lineage": 0.29370597680083305,
+      "mean_sigma_resid_pooled": 1.6878150169896102,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 1.628062826664954,
+        "MEDIUM": 1.7924039192764063,
+        "LOW": 2.0046434266220072
+      }
+    },
+    {
+      "cohort": "cv5_KAN",
+      "n_samples": 11946,
+      "n_mic_tested": 11946,
+      "n_mic_exact": 7742,
+      "n_mic_at_most": 3497,
+      "n_mic_above": 707,
+      "n_features": 6762,
+      "concept_rows": 38,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11,
+        11,
+        11,
+        11,
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        5,
+        5,
+        5,
+        5,
+        5
+      ],
+      "n_folds": 5,
+      "n_converged": 5,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 0,
+      "mean_site_icc": 0.12878477934507881,
+      "mean_lineage_icc": 0.0524181381241392,
+      "mean_sigma_site": 0.3355489973365841,
+      "mean_sigma_lineage": 0.2140622606348229,
+      "mean_sigma_resid_pooled": 0.8462234348729218,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 0.7749402130247237,
+        "LOW": 0.9300691162818984,
+        "MEDIUM": 1.1745719993220594
+      }
+    },
+    {
+      "cohort": "cv5_LEV",
+      "n_samples": 11976,
+      "n_mic_tested": 11976,
+      "n_mic_exact": 11237,
+      "n_mic_at_most": 429,
+      "n_mic_above": 310,
+      "n_features": 6776,
+      "concept_rows": 81,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11,
+        11,
+        11,
+        11,
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        5,
+        5,
+        5,
+        5,
+        5
+      ],
+      "n_folds": 5,
+      "n_converged": 5,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 5,
+      "mean_site_icc": 0.08066672285775697,
+      "mean_lineage_icc": 0.007741584697056722,
+      "mean_sigma_site": 0.2851761521583309,
+      "mean_sigma_lineage": 0.08737865006942974,
+      "mean_sigma_resid_pooled": 0.9589809621574366,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 0.8865529296676071,
+        "LOW": 0.9652956414009873,
+        "MEDIUM": 1.299872568946776
+      }
+    },
+    {
+      "cohort": "cv5_LZD",
+      "n_samples": 12002,
+      "n_mic_tested": 12002,
+      "n_mic_exact": 11821,
+      "n_mic_at_most": 122,
+      "n_mic_above": 59,
+      "n_features": 6794,
+      "concept_rows": 32,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11,
+        11,
+        11,
+        11,
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        5,
+        5,
+        5,
+        5,
+        5
+      ],
+      "n_folds": 5,
+      "n_converged": 5,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 0,
+      "mean_site_icc": 0.148264569563698,
+      "mean_lineage_icc": 0.00881825953075476,
+      "mean_sigma_site": 0.3585476740727443,
+      "mean_sigma_lineage": 0.0869894849310984,
+      "mean_sigma_resid_pooled": 0.8549437127772073,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 0.8281254659590342,
+        "LOW": 0.9049804186268835,
+        "MEDIUM": 0.8528322642589201
+      }
+    },
+    {
+      "cohort": "cv5_MXF",
+      "n_samples": 12007,
+      "n_mic_tested": 12007,
+      "n_mic_exact": 10473,
+      "n_mic_at_most": 953,
+      "n_mic_above": 581,
+      "n_features": 6772,
+      "concept_rows": 81,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11,
+        11,
+        11,
+        11,
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        5,
+        5,
+        5,
+        5,
+        5
+      ],
+      "n_folds": 5,
+      "n_converged": 5,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 5,
+      "mean_site_icc": 0.09968797035715216,
+      "mean_lineage_icc": 0.1694620280298345,
+      "mean_sigma_site": 0.4143250166943281,
+      "mean_sigma_lineage": 0.5402828686133343,
+      "mean_sigma_resid_pooled": 1.1220411213716428,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 1.1096992572528026,
+        "LOW": 0.9670215410253691,
+        "MEDIUM": 1.5553883513702274
+      }
+    },
+    {
+      "cohort": "cv5_RFB",
+      "n_samples": 11964,
+      "n_mic_tested": 11964,
+      "n_mic_exact": 1799,
+      "n_mic_at_most": 7157,
+      "n_mic_above": 3008,
+      "n_features": 6762,
+      "concept_rows": 92,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11,
+        11,
+        11,
+        11,
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        5,
+        5,
+        5,
+        5,
+        5
+      ],
+      "n_folds": 5,
+      "n_converged": 5,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 5,
+      "mean_site_icc": 0.1042631144013632,
+      "mean_lineage_icc": 0.012838095101936828,
+      "mean_sigma_site": 0.9092289196500992,
+      "mean_sigma_lineage": 0.3188217924464331,
+      "mean_sigma_resid_pooled": 2.6463987691926834,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 2.5033902816041307,
+        "MEDIUM": 3.256022523394474,
+        "LOW": 3.2559711667323645
+      }
+    },
+    {
+      "cohort": "cv5_RIF",
+      "n_samples": 11914,
+      "n_mic_tested": 11914,
+      "n_mic_exact": 4982,
+      "n_mic_at_most": 3041,
+      "n_mic_above": 3891,
+      "n_features": 6749,
+      "concept_rows": 92,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11,
+        11,
+        11,
+        11,
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        5,
+        5,
+        5,
+        5,
+        5
+      ],
+      "n_folds": 5,
+      "n_converged": 5,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 5,
+      "mean_site_icc": 0.05996207342416219,
+      "mean_lineage_icc": 0.015645881235197553,
+      "mean_sigma_site": 0.5608604260007269,
+      "mean_sigma_lineage": 0.28549891495614527,
+      "mean_sigma_resid_pooled": 2.202290877450214,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 2.0438286967682133,
+        "LOW": 2.16091977869796,
+        "MEDIUM": 3.1173653065502402
+      }
+    }
+  ],
+  "cryptic_tb_l4_holdout": [
+    {
+      "cohort": "l4_AMI",
+      "n_samples": 11887,
+      "n_mic_tested": 5815,
+      "n_mic_exact": 2568,
+      "n_mic_at_most": 3059,
+      "n_mic_above": 188,
+      "n_features": 6756,
+      "concept_rows": 38,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        4
+      ],
+      "n_folds": 1,
+      "n_converged": 1,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 0,
+      "mean_site_icc": 0.2096751795729328,
+      "mean_lineage_icc": 0.04958501322742265,
+      "mean_sigma_site": 0.9750829083447734,
+      "mean_sigma_lineage": 0.4741800181067615,
+      "mean_sigma_resid_pooled": 1.8327400664332247,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 1.6211848942214417,
+        "LOW": 1.9877450789508475,
+        "MEDIUM": 2.6807860763380744
+      }
+    },
+    {
+      "cohort": "l4_BDQ",
+      "n_samples": 11885,
+      "n_mic_tested": 5842,
+      "n_mic_exact": 5257,
+      "n_mic_at_most": 579,
+      "n_mic_above": 6,
+      "n_features": 6721,
+      "concept_rows": 45,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        4
+      ],
+      "n_folds": 1,
+      "n_converged": 1,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 0,
+      "mean_site_icc": 0.17504206727089844,
+      "mean_lineage_icc": 0.05366454840304985,
+      "mean_sigma_site": 0.49685465113013366,
+      "mean_sigma_lineage": 0.2751071528613442,
+      "mean_sigma_resid_pooled": 1.042960704618387,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 0.9922916741495426,
+        "LOW": 1.167898450242959,
+        "MEDIUM": 1.1591649616912663
+      }
+    },
+    {
+      "cohort": "l4_CFZ",
+      "n_samples": 11864,
+      "n_mic_tested": 5804,
+      "n_mic_exact": 3170,
+      "n_mic_at_most": 2626,
+      "n_mic_above": 8,
+      "n_features": 6741,
+      "concept_rows": 45,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        4
+      ],
+      "n_folds": 1,
+      "n_converged": 1,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 0,
+      "mean_site_icc": 0.11394244044242735,
+      "mean_lineage_icc": 0.07610298747148128,
+      "mean_sigma_site": 0.43020871295060475,
+      "mean_sigma_lineage": 0.35159063296266396,
+      "mean_sigma_resid_pooled": 1.1470088636336395,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 0.8795486806505393,
+        "LOW": 1.701566393768906,
+        "MEDIUM": 1.0823909768688385
+      }
+    },
+    {
+      "cohort": "l4_DLM",
+      "n_samples": 11742,
+      "n_mic_tested": 5728,
+      "n_mic_exact": 2196,
+      "n_mic_at_most": 3507,
+      "n_mic_above": 25,
+      "n_features": 6701,
+      "concept_rows": 53,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        4
+      ],
+      "n_folds": 1,
+      "n_converged": 1,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 0,
+      "mean_site_icc": 0.2983962683796802,
+      "mean_lineage_icc": 0.009063730953270432,
+      "mean_sigma_site": 1.1414350024560602,
+      "mean_sigma_lineage": 0.19893353274229725,
+      "mean_sigma_resid_pooled": 1.738909274668564,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 1.6273839461235209,
+        "LOW": 2.1551957243059787,
+        "MEDIUM": 1.722268430650285
+      }
+    },
+    {
+      "cohort": "l4_EMB",
+      "n_samples": 11971,
+      "n_mic_tested": 5879,
+      "n_mic_exact": 5700,
+      "n_mic_at_most": 18,
+      "n_mic_above": 161,
+      "n_features": 6781,
+      "concept_rows": 55,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        4
+      ],
+      "n_folds": 1,
+      "n_converged": 1,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 1,
+      "mean_site_icc": 0.08466419627428878,
+      "mean_lineage_icc": 0.012854466256938172,
+      "mean_sigma_site": 0.3160753996776665,
+      "mean_sigma_lineage": 0.12315947391157706,
+      "mean_sigma_resid_pooled": 1.0319529947826107,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 0.9870448629215505,
+        "LOW": 1.1146810326648902,
+        "MEDIUM": 1.066471812875707
+      }
+    },
+    {
+      "cohort": "l4_ETH",
+      "n_samples": 11946,
+      "n_mic_tested": 5873,
+      "n_mic_exact": 5311,
+      "n_mic_at_most": 97,
+      "n_mic_above": 465,
+      "n_features": 6773,
+      "concept_rows": 108,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        4
+      ],
+      "n_folds": 1,
+      "n_converged": 1,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 0,
+      "mean_site_icc": 0.038102574404665066,
+      "mean_lineage_icc": 0.10554321557511619,
+      "mean_sigma_site": 0.23114116915709648,
+      "mean_sigma_lineage": 0.38469390597979236,
+      "mean_sigma_resid_pooled": 1.0957888180094315,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 1.0702388351376273,
+        "LOW": 1.0960276673584932,
+        "MEDIUM": 1.2372081817264189
+      }
+    },
+    {
+      "cohort": "l4_INH",
+      "n_samples": 11885,
+      "n_mic_tested": 5808,
+      "n_mic_exact": 3878,
+      "n_mic_at_most": 1236,
+      "n_mic_above": 694,
+      "n_features": 6756,
+      "concept_rows": 45,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        4
+      ],
+      "n_folds": 1,
+      "n_converged": 1,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 0,
+      "mean_site_icc": 0.06926272209699971,
+      "mean_lineage_icc": 0.03450146435762713,
+      "mean_sigma_site": 0.516562678141533,
+      "mean_sigma_lineage": 0.3645793038422544,
+      "mean_sigma_resid_pooled": 1.858165508093298,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 1.814247833359095,
+        "MEDIUM": 1.8534830324431664,
+        "LOW": 2.166477206590227
+      }
+    },
+    {
+      "cohort": "l4_KAN",
+      "n_samples": 11946,
+      "n_mic_tested": 5870,
+      "n_mic_exact": 4630,
+      "n_mic_at_most": 1028,
+      "n_mic_above": 212,
+      "n_features": 6762,
+      "concept_rows": 38,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        4
+      ],
+      "n_folds": 1,
+      "n_converged": 1,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 0,
+      "mean_site_icc": 0.13108744236626602,
+      "mean_lineage_icc": 0.030271767923402294,
+      "mean_sigma_site": 0.4118713381707792,
+      "mean_sigma_lineage": 0.19792466491471944,
+      "mean_sigma_resid_pooled": 1.0417632109647463,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 0.9404915920647507,
+        "MEDIUM": 1.5246935225205225,
+        "LOW": 1.0581376936592866
+      }
+    },
+    {
+      "cohort": "l4_LEV",
+      "n_samples": 11976,
+      "n_mic_tested": 5872,
+      "n_mic_exact": 5662,
+      "n_mic_at_most": 103,
+      "n_mic_above": 107,
+      "n_features": 6776,
+      "concept_rows": 81,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        4
+      ],
+      "n_folds": 1,
+      "n_converged": 1,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 1,
+      "mean_site_icc": 0.10072586409156337,
+      "mean_lineage_icc": 0.0014255324981588353,
+      "mean_sigma_site": 0.3699988685914346,
+      "mean_sigma_lineage": 0.04401679899134569,
+      "mean_sigma_resid_pooled": 1.1046671793162692,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 1.0552914132283426,
+        "LOW": 1.0757596960723805,
+        "MEDIUM": 1.381626830337448
+      }
+    },
+    {
+      "cohort": "l4_LZD",
+      "n_samples": 12002,
+      "n_mic_tested": 5898,
+      "n_mic_exact": 5834,
+      "n_mic_at_most": 44,
+      "n_mic_above": 20,
+      "n_features": 6794,
+      "concept_rows": 32,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        4
+      ],
+      "n_folds": 1,
+      "n_converged": 1,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 0,
+      "mean_site_icc": 0.17337448899924493,
+      "mean_lineage_icc": 0.015319937765664118,
+      "mean_sigma_site": 0.41494040129295345,
+      "mean_sigma_lineage": 0.12334502181489476,
+      "mean_sigma_resid_pooled": 0.8976051904971131,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 0.860911935765527,
+        "LOW": 0.9812398213584202,
+        "MEDIUM": 0.8781747839505697
+      }
+    },
+    {
+      "cohort": "l4_MXF",
+      "n_samples": 12007,
+      "n_mic_tested": 5893,
+      "n_mic_exact": 5551,
+      "n_mic_at_most": 159,
+      "n_mic_above": 183,
+      "n_features": 6772,
+      "concept_rows": 81,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        4
+      ],
+      "n_folds": 1,
+      "n_converged": 1,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 1,
+      "mean_site_icc": 0.1072175802400375,
+      "mean_lineage_icc": 0.13469414528124907,
+      "mean_sigma_site": 0.48862338416369133,
+      "mean_sigma_lineage": 0.547665780349973,
+      "mean_sigma_resid_pooled": 1.2992751619212652,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 1.2862875312995103,
+        "LOW": 1.1484463466514263,
+        "MEDIUM": 1.677735336760991
+      }
+    },
+    {
+      "cohort": "l4_RFB",
+      "n_samples": 11964,
+      "n_mic_tested": 5854,
+      "n_mic_exact": 776,
+      "n_mic_at_most": 3966,
+      "n_mic_above": 1112,
+      "n_features": 6762,
+      "concept_rows": 92,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        4
+      ],
+      "n_folds": 1,
+      "n_converged": 1,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 1,
+      "mean_site_icc": 0.11303570408201269,
+      "mean_lineage_icc": 0.003946860434070194,
+      "mean_sigma_site": 1.0313270643730386,
+      "mean_sigma_lineage": 0.1927145377371785,
+      "mean_sigma_resid_pooled": 2.8825259939484327,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 2.704311667257064,
+        "MEDIUM": 3.5962067234543804,
+        "LOW": 3.523972720580368
+      }
+    },
+    {
+      "cohort": "l4_RIF",
+      "n_samples": 11914,
+      "n_mic_tested": 5845,
+      "n_mic_exact": 2987,
+      "n_mic_at_most": 1320,
+      "n_mic_above": 1538,
+      "n_features": 6749,
+      "concept_rows": 92,
+      "n_studies_total": 21,
+      "n_sites_total": 11,
+      "n_sites_per_fold": [
+        11
+      ],
+      "n_lineages_total": 5,
+      "n_lineages_per_fold": [
+        4
+      ],
+      "n_folds": 1,
+      "n_converged": 1,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 1,
+      "mean_site_icc": 0.04674368431130783,
+      "mean_lineage_icc": 0.02842878278879009,
+      "mean_sigma_site": 0.6223485192939332,
+      "mean_sigma_lineage": 0.4853458529195257,
+      "mean_sigma_resid_pooled": 2.7682325169546105,
+      "sigma_resid_by_grade_mean": {
+        "HIGH": 2.543311870748107,
+        "MEDIUM": 3.688452413845832,
+        "LOW": 3.0458766921684703
+      }
+    }
+  ],
+  "gps_spn": [
+    {
+      "cohort": "spn_gps_8225",
+      "n_samples": 8225,
+      "n_mic_tested": 8225,
+      "n_mic_exact": 7509,
+      "n_mic_at_most": 243,
+      "n_mic_above": 473,
+      "n_features": 144,
+      "concept_rows": 25,
+      "n_studies_total": 22,
+      "n_sites_total": 25,
+      "n_sites_per_fold": [
+        19,
+        19,
+        17,
+        19,
+        19
+      ],
+      "n_lineages_total": 319,
+      "n_lineages_per_fold": [
+        48,
+        48,
+        48,
+        48,
+        48
+      ],
+      "n_folds": 5,
+      "n_converged": 5,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 2,
+      "mean_site_icc": 0.07844742306850924,
+      "mean_lineage_icc": 0.04135116346197813,
+      "mean_sigma_site": 0.3309472972004993,
+      "mean_sigma_lineage": 0.24101594595119985,
+      "mean_sigma_resid_pooled": 1.1130149845069777,
+      "sigma_resid_by_grade_mean": {
+        "BROTH DILUTION": 0.9002069434553013,
+        "ETEST": 1.8134842198919947,
+        "OTHER_OR_UNSPECIFIED": 1.1137506469719232
+      }
+    },
+    {
+      "cohort": "spn_234_wgs_k31",
+      "n_samples": 234,
+      "n_mic_tested": 234,
+      "n_mic_exact": 221,
+      "n_mic_at_most": 0,
+      "n_mic_above": 13,
+      "n_features": 203131,
+      "concept_rows": 20,
+      "n_studies_total": 11,
+      "n_sites_total": 12,
+      "n_sites_per_fold": [
+        8,
+        8,
+        7,
+        8,
+        8
+      ],
+      "n_lineages_total": 20,
+      "n_lineages_per_fold": [
+        16,
+        16,
+        16,
+        16,
+        16
+      ],
+      "n_folds": 5,
+      "n_converged": 5,
+      "all_folds_converged": true,
+      "collinear_fixed_warning_folds": 0,
+      "mean_site_icc": 0.0039757059551917395,
+      "mean_lineage_icc": 5.633707762360077e-07,
+      "mean_sigma_site": 0.035259633418518024,
+      "mean_sigma_lineage": 0.0010000000000000002,
+      "mean_sigma_resid_pooled": 1.3352509411025701,
+      "sigma_resid_by_grade_mean": {
+        "BROTH DILUTION": 1.2777784101894087,
+        "ETEST": 1.562596634272832
+      }
+    }
+  ],
+  "south_africa_within_country_etest_vs_broth": {
+    "n_samples": 4808,
+    "n_broth": 3581,
+    "n_etest": 1227,
+    "n_features": 144,
+    "concept_rows": 25,
+    "n_lineages_total": 187,
+    "n_lineages_per_fold": [
+      48,
+      48,
+      48,
+      48,
+      48
+    ],
+    "method_offset_collinear_fixed_warning_folds": 4,
+    "single_site_collinear_fixed_warning_folds": 4,
+    "method_offset_mean_sigma_broth": 0.9130733338532467,
+    "method_offset_mean_sigma_etest": 1.8999896808539554,
+    "single_site_mean_sigma_broth": 0.9145394674690255,
+    "single_site_mean_sigma_etest": 1.9438616582848502
+  },
+  "mic_audits": {
+    "spn_gps_cotrimoxazole": {
+      "total_records": 13574,
+      "groups_audited": 38,
+      "strata_audited": 54,
+      "disc_zone_findings": 23,
+      "disc_zone_records": 3081,
+      "scale_multiplier_findings": 1,
+      "scale_multiplier_records": 245,
+      "ordinal_sir_findings": 1,
+      "ordinal_sir_records": 189,
+      "implicit_ceiling_findings": 1,
+      "implicit_ceiling_records": 273,
+      "left_as_written_records": 9786,
+      "ids_redacted": true
+    },
+    "mtb_cryptic_isoniazid": {
+      "total_records": 16593,
+      "strata_audited": 6,
+      "intermediate_collapse_detected": true,
+      "n_matched_samples": 12068,
+      "n_i_collapsed_to_r": 673,
+      "ids_redacted": true
+    }
+  }
+}

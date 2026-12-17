@@ -14,6 +14,9 @@ import {
   featureLabel,
   featurePlace,
   featureWhere,
+  finalScmRuleLines,
+  finalScmRuleSummary,
+  hasFoldScmRules,
   indexRuleWords,
   NO_BEST_LEARNER,
   RULE_TEXT_VERSION,
@@ -24,6 +27,7 @@ import {
   ruleWords,
   SEVERAL_FAMILIES_NOTE,
   termLabel,
+  testRuleStatusNote,
   tieWords,
   unexplained,
 } from "./dataset";
@@ -423,5 +427,33 @@ describe("featureWhere", () => {
     });
     expect(featureWhere(card({ gene: "gyrA", codons: [83, 87] }), 1)).toBe("Codons 83–87");
     expect(featureWhere(card({ gene: "ompK36", codons: [1, 9] }, ["blaKPC"]), 1)).toBe("ompK36 codons 1–9");
+  });
+});
+
+describe("final rule and unverified test rule helpers", () => {
+  it("distinguishes reports without fold_models from reports that saved fold SCM rules", () => {
+    expect(hasFoldScmRules(report)).toBe(false);
+    expect(testRuleStatusNote(report)).toContain("did not save fold model rules");
+    const withFolds: DatasetReport = {
+      ...report,
+      fold_models: { splits: [{ scheme: "random", scm: [{ kind: "disjunction", p: 1, rules: report.models.scm.rules.slice(0, 1) }] }] },
+    };
+    expect(hasFoldScmRules(withFolds)).toBe(true);
+    expect(testRuleStatusNote(withFolds)).toContain("Fold model rules are saved");
+    expect(testRuleStatusNote(withFolds)).toContain("does not compare them");
+  });
+
+  it("summarizes empty, single, and multi-rule final SCM models with the isolate count", () => {
+    const empty: DatasetReport = { ...report, models: { ...report.models, scm: { ...report.models.scm, rules: [] } } };
+    expect(finalScmRuleLines(empty)).toEqual([]);
+    expect(finalScmRuleSummary(empty)).toBe(`No rule found (fitted on all ${report.counts.samples.toLocaleString("en-US")} isolates).`);
+
+    const oneRule = report.models.scm.rules.slice(0, 1);
+    const single: DatasetReport = { ...report, models: { ...report.models, scm: { ...report.models.scm, rules: oneRule } } };
+    const [first] = finalScmRuleLines(single);
+    expect(finalScmRuleSummary(single)).toBe(`${first} (fitted on all ${report.counts.samples.toLocaleString("en-US")} isolates).`);
+
+    const two = { ...report, models: { ...report.models, scm: { ...report.models.scm, kind: "conjunction" as const, rules: [oneRule[0]!, oneRule[0]!] } } };
+    expect(finalScmRuleSummary(two)).toBe(`${first} (+1 more, all of 2 rules fitted on all ${report.counts.samples.toLocaleString("en-US")} isolates).`);
   });
 });

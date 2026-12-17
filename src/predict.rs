@@ -406,8 +406,9 @@ impl Model {
     /// Reads a saved models file (`grm learn --save-models`) and holds it to
     /// the report before anything is scored: the file must name the report's
     /// dataset, evaluation revision, seeds, input fingerprint and k; its
-    /// forest and boosted model must give back the report's top importances,
-    /// feature, weight and order; its lasso must be the report's, intercept,
+    /// forest must contain at least one tree. The forest and boosted model
+    /// must reproduce the report's top importances in feature, weight and
+    /// order. The lasso must be the report's, intercept,
     /// lambda and every weight; and every feature the three use must have a
     /// k-mer of k ACGT letters, the report's own where the report lists the
     /// feature; and each forest and boosted tree must be a tree, every child
@@ -529,6 +530,11 @@ impl Model {
         let (Some(rf), Some(gbt)) = (&p.models.rf_importance, &p.models.gbt_importance) else {
             bail!("the report holds no forest or boosting importances");
         };
+        // A valid tree with no splits and an empty forest both have no importances.
+        ensure!(
+            !saved.forest.is_empty(),
+            "rf: saved models file holds 0 trees"
+        );
         for (learner, mine, theirs) in [
             ("rf", saved.forest_importance(), rf),
             ("gbt", saved.gbt_importance(), gbt),
@@ -613,10 +619,6 @@ impl Model {
         }
         // A tree walk follows `absent` and `present` with no bound, so a
         // link that loops or leaves the tree would run without end or panic.
-        ensure!(
-            !saved.forest.is_empty(),
-            "rf: saved models file holds 0 trees"
-        );
         let forest_broken = saved
             .forest
             .iter()
@@ -1287,11 +1289,8 @@ mod tests {
         let fx = fixture();
         let mut report = fx.report.clone();
         report["eval_config"] = json!({ "seed": 42, "learner_seed": Value::Null });
-        report["models"]["rf_importance"] = json!([]);
         report["models"]["gbt_importance"] = json!([]);
         report["models"]["lasso"] = Value::Null;
-        let report_path = fx.write_report(&report);
-        let mut model = Model::load(&report_path).unwrap();
         let saved_path = fx.path("empty-forest.models.json");
         let saved = json!({
             "format": saved_models::FORMAT,
@@ -1307,8 +1306,17 @@ mod tests {
             "features": []
         });
         std::fs::write(&saved_path, serde_json::to_vec(&saved).unwrap()).unwrap();
-        let err = format!("{:#}", model.attach_saved(&saved_path).unwrap_err());
-        assert!(err.contains("rf: saved models file holds 0 trees"), "{err}");
+        for importance in [json!([]), json!([{"feature": 0, "weight": 1.0}])] {
+            report["models"]["rf_importance"] = importance;
+            let mut model = Model::load(&fx.write_report(&report)).unwrap();
+            let err = model.attach_saved(&saved_path).unwrap_err();
+            assert_eq!(
+                err.root_cause().to_string(),
+                "rf: saved models file holds 0 trees"
+            );
+            assert!(model.learners(&[Learner::Rf]).is_err());
+            assert!(model.models_sha256.is_none());
+        }
     }
 
     /// A report holds the forest and the boosted model as importances

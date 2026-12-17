@@ -50,13 +50,17 @@
 //! fold models are what shows whether the folds chose the same features.
 //! They record fits `evaluate` already makes and change no score.
 
+use super::bundle_report::{
+    BundleDictionary, BundleReport, TieSensitivitySummary, tie_sensitivity_summary,
+};
 use super::gbt::{self, GbtParams, Objective};
 use super::inner_pick;
 use super::lasso;
 use super::null_refit;
 use super::scm::{self, Kind, Rule};
 use super::screen_arm;
-use super::tie::TieRule;
+use super::staged_resid;
+use super::tie::{TieRule, TraceSplits};
 use super::tree::{self, ForestParams, TreeParams};
 use super::{
     BinaryMetrics, NoCall, any_training_candidate, binary_metrics, fold_masks, grouped_folds,
@@ -118,6 +122,12 @@ impl Default for EvalConfig {
 }
 
 pub const LEARNERS: [&str; 5] = ["scm", "cart", "rf", "gbt", "lasso"];
+
+/// The staged-residual arm's learner name (`staged_resid`). It is off by
+/// default and is no learner of `LEARNERS`: only a settings trial that names
+/// it fits it (`settings`), so `evaluate`, a fold file result and every
+/// report hold the five learners they held before.
+pub const STAGED_RESID: &str = "staged_resid";
 
 /// Solver evidence for one two-class lasso fit. `selected_point` and both
 /// convergence records are present whenever the tuning path is non-empty;
@@ -369,6 +379,233 @@ pub struct FinalModels {
 /// keeps: the final models' lists and each fold model's.
 pub const TOP_WEIGHTED: usize = 50;
 
+/// Optional companion to the stored feature lists. Forest and boosting
+/// expose their reported importance lists, not every split of every tree.
+#[derive(Debug, Serialize)]
+pub struct LearnerBundles {
+    pub learner: &'static str,
+    pub importance_limit: Option<usize>,
+    pub report: BundleReport,
+}
+
+/// Independent JSON companion. A missing perturbation stays null.
+#[derive(Debug, Serialize)]
+pub struct SplitBundleReport {
+    pub scheme: String,
+    pub folds: usize,
+    pub learners: Vec<LearnerBundles>,
+    pub tie_sensitivity_summary: Option<TieSensitivitySummary>,
+}
+
+impl SplitBundleReport {
+    /// Add the score comparison for this split and any measured split ties.
+    pub fn with_tie_sensitivity(
+        mut self,
+        original: &SplitResult,
+        exact: &SplitResult,
+        traces: &[TraceSplits],
+    ) -> Result<Self> {
+        ensure!(
+            self.scheme == original.scheme && self.folds == original.folds,
+            "feature displays and scores must cover the same split"
+        );
+        self.tie_sensitivity_summary = Some(tie_sensitivity_summary(original, exact, traces)?);
+        Ok(self)
+    }
+}
+
+/// Re-fits the three tree learners (`cart`, `rf`, `gbt`) on the exact same
+/// outer training masks under `TieRule::Float` (for split-tie traces) and
+/// `TieRule::Exact` (for matched exact scores and traces), returning the
+/// matched `Exact` `SplitResult` and combined `TraceSplits`. Leaves `original`
+/// and every saved report untouched.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tie_check_split(
+    dataset: &str,
+    original: &SplitResult,
+    x: &BitMatrix,
+    y: &Bits,
+    trains: &[Bits],
+    tested: &[usize],
+    tuning: Option<&[u32]>,
+    min_support: u32,
+    cfg: &EvalConfig,
+) -> Result<(SplitResult, Vec<TraceSplits>)> {
+    const TREE_LEARNERS: [&str; 3] = ["cart", "rf", "gbt"];
+    ensure!(
+        cfg.tie_rule.is_float(),
+        "tie sensitivity comparison requires a baseline Float evaluation"
+    );
+    ensure!(
+        original.unavailable_reason.is_none(),
+        "{}: cannot run tie sensitivity on an unavailable split",
+        original.scheme
+    );
+    ensure!(
+        trains.len() == original.folds,
+        "{}: expected {} outer training masks, got {}",
+        original.scheme,
+        original.folds,
+        trains.len()
+    );
+
+    let fit_tree: FitFn<'_> = &|learner, cx, _full_x, y, train, groups, cfg, context| {
+        fit_fold(learner, cx, y, train, groups, cfg, context)
+    };
+    let float_cfg = EvalConfig {
+        tie_rule: TieRule::Float,
+        ..cfg.clone()
+    };
+    let (float_fits, float_traces) = super::tie::capture_splits(|| {
+        fit_outer_folds(
+            dataset,
+            &original.scheme,
+            x,
+            y,
+            trains,
+            tuning,
+            min_support,
+            &float_cfg,
+            &TREE_LEARNERS,
+            fit_tree,
+            false,
+        )
+    });
+    let _ = float_fits?;
+
+    let exact_cfg = EvalConfig {
+        tie_rule: TieRule::Exact,
+        ..cfg.clone()
+    };
+    let (exact_fits, exact_traces) = super::tie::capture_splits(|| {
+        fit_outer_folds(
+            dataset,
+            &original.scheme,
+            x,
+            y,
+            trains,
+            tuning,
+            min_support,
+            &exact_cfg,
+            &TREE_LEARNERS,
+            fit_tree,
+            false,
+        )
+    });
+    let OuterFits {
+        fits,
+        seconds,
+        prevalence,
+        ..
+    } = exact_fits?;
+
+    let truth: Vec<bool> = tested.iter().map(|&i| y.contains(i)).collect();
+    let mut exact_trees = std::collections::HashMap::with_capacity(TREE_LEARNERS.len());
+    for ((&name, fold_fits), secs) in TREE_LEARNERS.iter().zip(fits).zip(seconds) {
+        let sliced: Vec<Scored> = fold_fits
+            .into_iter()
+            .map(|s| Scored {
+                scores: s.scores.map(|all| tested.iter().map(|&i| all[i]).collect()),
+                ..s
+            })
+            .collect();
+        let pooled = pool_folds(
+            name,
+            &truth,
+            &original.test_fold,
+            &sliced,
+            &prevalence,
+            secs,
+        )
+        .with_context(|| format!("{} split exact tie check", original.scheme))?;
+        exact_trees.insert(name, pooled);
+    }
+
+    let mut learners = Vec::with_capacity(LEARNERS.len());
+    for learner in LEARNERS {
+        if let Some(exact_row) = exact_trees.remove(learner) {
+            learners.push(exact_row);
+        } else {
+            let orig_row = original
+                .learners
+                .iter()
+                .find(|r| r.learner == learner)
+                .with_context(|| format!("{}: missing {learner} baseline row", original.scheme))?;
+            learners.push(orig_row.clone());
+        }
+    }
+
+    let mut traces = float_traces;
+    traces.extend(exact_traces);
+    let exact_split = SplitResult {
+        learners,
+        ..original.clone()
+    };
+    Ok((exact_split, traces))
+}
+
+/// Features actually named by each model in LEARNERS order. In particular
+/// an SCM step's same-count alternatives are not additional selected rules.
+fn displayed_features(
+    rules: &[Rule],
+    cart: &tree::Tree,
+    rf: &[WeightedFeature],
+    gbt: &[WeightedFeature],
+    lasso: Option<&lasso::LassoModel>,
+) -> [Vec<u32>; LEARNERS.len()] {
+    [
+        rules.iter().map(|r| r.feature).collect(),
+        cart.nodes
+            .iter()
+            .filter_map(|n| n.split.as_ref().map(|s| s.feature))
+            .collect(),
+        rf.iter().map(|f| f.feature).collect(),
+        gbt.iter().map(|f| f.feature).collect(),
+        lasso
+            .into_iter()
+            .flat_map(|m| &m.coef)
+            .map(|c| c.0)
+            .collect(),
+    ]
+}
+
+fn learner_bundles(
+    dictionary: &BundleDictionary<'_>,
+    displays: impl Iterator<Item = [Vec<u32>; LEARNERS.len()]>,
+) -> Result<Vec<LearnerBundles>> {
+    let mut by_learner: [Vec<Vec<u32>>; LEARNERS.len()] = Default::default();
+    for fold in displays {
+        for (folds, names) in by_learner.iter_mut().zip(fold) {
+            folds.push(names);
+        }
+    }
+    LEARNERS
+        .into_iter()
+        .zip(by_learner)
+        .map(|(learner, folds)| {
+            Ok(LearnerBundles {
+                learner,
+                importance_limit: matches!(learner, "rf" | "gbt").then_some(TOP_WEIGHTED),
+                report: dictionary.report(&folds)?,
+            })
+        })
+        .collect()
+}
+
+impl FinalModels {
+    /// One display per learner. There is no pairwise overlap for one model.
+    pub fn bundle_report(&self, dictionary: &BundleDictionary<'_>) -> Result<Vec<LearnerBundles>> {
+        let features = displayed_features(
+            &self.scm.rules,
+            &self.cart,
+            &self.rf_importance,
+            &self.gbt_importance,
+            self.lasso.as_ref(),
+        );
+        learner_bundles(dictionary, std::iter::once(features))
+    }
+}
+
 /// One outer fold's set covering machine: the kind and trade-off its inner
 /// folds chose, and its rules in the order the greedy fit added them. The
 /// fold fits list no tied rules (`scm::fit` without `track_equivalent`).
@@ -420,6 +657,44 @@ pub struct FoldSplit {
 }
 
 impl FoldSplit {
+    /// Read the existing dataset-row lists against one prespecified
+    /// reference dictionary. Each fold gets a display, even a null fit.
+    /// This does not reinterpret forest or boosted importances as splits.
+    pub fn bundle_report(&self, dictionary: &BundleDictionary<'_>) -> Result<SplitBundleReport> {
+        let folds = self.scm.len();
+        ensure!(
+            folds > 0
+                && [
+                    self.cart.len(),
+                    self.rf.len(),
+                    self.gbt.len(),
+                    self.lasso.len()
+                ]
+                .into_iter()
+                .all(|n| n == folds),
+            "{}: incomplete fold model roster",
+            self.scheme
+        );
+        let learners = learner_bundles(
+            dictionary,
+            (0..folds).map(|i| {
+                displayed_features(
+                    &self.scm[i].rules,
+                    &self.cart[i],
+                    &self.rf[i],
+                    &self.gbt[i],
+                    self.lasso[i].as_ref(),
+                )
+            }),
+        )?;
+        Ok(SplitBundleReport {
+            scheme: self.scheme.clone(),
+            folds,
+            learners,
+            tie_sensitivity_summary: None,
+        })
+    }
+
     fn new(scheme: &str) -> Self {
         FoldSplit {
             scheme: scheme.to_string(),
@@ -465,6 +740,9 @@ impl FoldSplit {
                 }
                 self.lasso.push(m);
             }
+            // A report's fold models are the five learners'. The arm's fold
+            // reports go to `OuterFits::staged_resid`.
+            FoldModel::StagedResid(_) => {}
         }
     }
 
@@ -500,6 +778,9 @@ pub(crate) enum FoldModel {
     Rf(Vec<WeightedFeature>),
     Gbt(Vec<WeightedFeature>),
     Lasso(Option<lasso::LassoModel>),
+    /// The staged-residual arm's report of its fit, already under dataset
+    /// row numbers (`fit_staged_resid`).
+    StagedResid(Box<staged_resid::DatasetAttributionReport>),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -933,10 +1214,13 @@ fn fold_draw_seed(cfg: &EvalConfig, fold: usize) -> u64 {
 }
 
 /// One learner's fit on one outer fold, as `fit_fold` makes it:
-/// (learner, candidates, labels, training samples, tuning groups, config,
-/// context naming the fold).
+/// (learner, candidates, the dataset matrix they were chosen from, labels,
+/// training samples, tuning groups, config, context naming the fold). The
+/// five learners fit the candidates; the staged-residual arm reads the
+/// dataset matrix (`fit_staged_resid`).
 pub(crate) type FitFn<'a> = &'a dyn Fn(
     &str,
+    &BitMatrix,
     &BitMatrix,
     &Bits,
     &Bits,
@@ -1007,6 +1291,89 @@ pub(crate) fn fit_seeded(
         }
         _ => unreachable!(),
     })
+}
+
+/// The staged-residual arm's fit on one outer fold's training samples
+/// (`staged_resid::fit`), scoring every sample. `x` is the dataset matrix:
+/// its rows below `concept_rows` are the known-concept block that stage 1
+/// fits, and the rest are the residual block that stage 2 gates.
+///
+/// The arm reads the dataset matrix and not the fold's candidates, because
+/// `training_candidates` keeps one row of each pattern on the training
+/// samples and the arm has to report the rows it would drop: a column tied
+/// with another on the fit is no single locus. The arm keeps its own support
+/// floor (`StagedResidConfig::min_support`) on its own fitting samples. With
+/// a concept block the residual block is copied once per fit.
+///
+/// `groups` are the lineage groups, which the within-lineage gate and the
+/// fit's own holdout keep whole. `studies` carries per-genome study/BioProject
+/// ids when supplied (from `--exp-study-file` or `bvbrc/genomes.jsonl`
+/// `bioproject_accession`), so the multi-study non-concentration gate and
+/// Leave-One-Study-Out residual z-score run whenever two or more studies are
+/// present on the fit samples; when `studies` is `None`, every sample shares
+/// one study and the single-study gate does not run.
+///
+/// A fit with no stage-1 model and no stage-2 tree scores every sample 0.5
+/// and is a null fit. The report names dataset rows.
+pub(crate) fn fit_staged_resid(
+    x: &BitMatrix,
+    concept_rows: usize,
+    y: &Bits,
+    train: &Bits,
+    groups: Option<&[u32]>,
+    studies: Option<&[u32]>,
+    arm: &staged_resid::StagedResidConfig,
+) -> Result<(Scored, FoldModel)> {
+    let clusters = groups.context("staged_resid needs the lineage groups as its tuning groups")?;
+    ensure!(
+        concept_rows <= x.rows,
+        "staged_resid concept_rows {concept_rows} exceeds the matrix's {} rows",
+        x.rows
+    );
+    let single_study;
+    let studies = match studies {
+        Some(s) => {
+            ensure!(
+                s.len() == x.cols,
+                "staged_resid studies length {} differs from {} samples",
+                s.len(),
+                x.cols
+            );
+            s
+        }
+        None => {
+            single_study = vec![0u32; x.cols];
+            &single_study
+        }
+    };
+    let block = |range: std::ops::Range<usize>| {
+        let mut m = BitMatrix::with_cols(x.cols);
+        for r in range {
+            m.push_row(x.row(r));
+        }
+        m
+    };
+    let concepts = block(0..concept_rows);
+    let residual = if concept_rows == 0 {
+        Cow::Borrowed(x)
+    } else {
+        Cow::Owned(block(concept_rows..x.rows))
+    };
+    let fit = staged_resid::fit(
+        &concepts, &residual, y, train, clusters, studies, None, None, arm,
+    )?;
+    let null = fit.stage1.complexity() == 0 && fit.stage2.trees.is_empty();
+    let complexity = (fit.stage1.complexity() + fit.stage2.trees.len()) as f64;
+    let mut report = fit.report;
+    report.renumber(concept_rows as u32);
+    Ok((
+        Scored {
+            scores: (!null).then_some(fit.final_proba),
+            complexity,
+            lasso_fit: None,
+        },
+        FoldModel::StagedResid(Box::new(report)),
+    ))
 }
 
 /// Pools one learner's outer-fold fits, in fold order. Sample i takes its
@@ -1242,7 +1609,10 @@ pub fn evaluate(
             min_support,
             cfg,
             &LEARNERS,
-            &fit_fold,
+            &|learner, cx, _, y, train, tuning, cfg, context| {
+                fit_fold(learner, cx, y, train, tuning, cfg, context)
+            },
+            true,
         )?;
         let learners = LEARNERS
             .iter()
@@ -1509,6 +1879,9 @@ struct OuterFits {
     prevalence: Vec<f64>,
     /// Per outer fold, the candidate features its fits chose from.
     candidates: Vec<usize>,
+    /// Per outer fold, the staged-residual arm's report, when a plan fitted
+    /// that arm (`STAGED_RESID`); else empty.
+    staged_resid: Vec<staged_resid::DatasetAttributionReport>,
 }
 
 /// Fits every learner on each of `trains`, outer fold `fi` on `trains[fi]`:
@@ -1539,15 +1912,20 @@ fn fit_outer_folds(
     cfg: &EvalConfig,
     learners: &[&str],
     fit: FitFn<'_>,
+    record_screen: bool,
 ) -> Result<OuterFits> {
     let mut fits: Vec<Vec<Scored>> = learners.iter().map(|_| Vec::new()).collect();
     let mut models = FoldSplit::new(scheme);
     let mut seconds = vec![0.0; learners.len()];
     let mut prevalence = Vec::with_capacity(trains.len());
     let mut candidates = Vec::with_capacity(trains.len());
+    let mut staged_resid = Vec::new();
     // The C3 experiment's screen count, off by default: a joined arm's
-    // first-block rows in `x`, when `input_arms` made it.
-    let joined = crate::input_arms::joined_rows(dataset);
+    // first-block rows in `x`, when `input_arms` made it. Skipped on
+    // settings trials (`record_screen == false`), which fit learners apart.
+    let joined = record_screen
+        .then(|| crate::input_arms::joined_rows(dataset))
+        .flatten();
     let mut screens = Vec::new();
     for (fi, train) in trains.iter().enumerate() {
         prevalence.push(train_prevalence(y, train));
@@ -1570,7 +1948,7 @@ fn fit_outer_folds(
                 scheme,
                 outer_fold: Some(fi),
             };
-            let (fit, model) = fit(learner, &cx, y, train, tuning, cfg, context)?;
+            let (fit, model) = fit(learner, &cx, x, y, train, tuning, cfg, context)?;
             seconds[li] += t0.elapsed().as_secs_f64();
             screen_arm::end_fit(clock, scheme, fi, learner);
             // The null-fold experiment, off by default, writes only its
@@ -1589,9 +1967,12 @@ fn fit_outer_folds(
                 )?;
             }
             fits[li].push(fit);
-            // The fold fitted on its candidates; the report names
-            // dataset rows.
-            models.push(model, &rows);
+            match model {
+                FoldModel::StagedResid(report) => staged_resid.push(*report),
+                // The fold fitted on its candidates; the report names
+                // dataset rows.
+                model => models.push(model, &rows),
+            }
         }
     }
     if joined.is_some() {
@@ -1609,6 +1990,7 @@ fn fit_outer_folds(
         seconds,
         prevalence,
         candidates,
+        staged_resid,
     })
 }
 
@@ -1692,12 +2074,19 @@ pub struct FoldCounts {
 pub struct AssignedSplit {
     /// `test_fold` and each learner's `scores` are over `tested`, in order.
     pub result: SplitResult,
+    /// The outer-fold models of this supplied partition, numbered as dataset
+    /// rows. Never serialized into `FoldFileResult`, which keeps its fields;
+    /// read by the opt-in `--exp-bundle-report` companion only.
+    pub fold_models: FoldSplit,
     /// The scored samples, in sample order.
     pub tested: Vec<usize>,
     pub folds: Vec<FoldCounts>,
     /// The support floor every fold's candidates were chosen at
     /// (`supplied_support_floor`).
     pub min_support: u32,
+    /// Per outer fold, the staged-residual arm's report, when a settings
+    /// trial fitted that arm; else empty.
+    pub staged_resid: Vec<staged_resid::DatasetAttributionReport>,
 }
 
 /// The per-fit support floor of a cohort of `samples` samples: a candidate
@@ -1878,13 +2267,15 @@ pub(crate) fn evaluate_assigned_with(
         });
         trains.push(train);
     }
-    // The fold models are dropped: a fold file result keeps its fields.
+    // Kept on `AssignedSplit` for the opt-in bundle report; `FoldFileResult`
+    // does not serialize it and keeps its fields unchanged.
     let OuterFits {
         fits,
-        models: _,
+        models,
         seconds,
         prevalence,
         candidates,
+        staged_resid,
     } = fit_outer_folds(
         dataset,
         scheme,
@@ -1897,8 +2288,11 @@ pub(crate) fn evaluate_assigned_with(
         plan.map_or(&LEARNERS[..], |p| p.learners),
         match plan {
             Some(p) => p.fit,
-            None => &fit_fold,
+            None => &|learner, cx, _, y, train, tuning, cfg, context| {
+                fit_fold(learner, cx, y, train, tuning, cfg, context)
+            },
         },
+        plan.is_none(),
     )?;
     for (count, candidates) in counts.iter_mut().zip(candidates) {
         count.candidates = candidates;
@@ -1970,9 +2364,11 @@ pub(crate) fn evaluate_assigned_with(
             learners,
             unavailable_reason: None,
         },
+        fold_models: models,
         tested,
         folds: counts,
         min_support,
+        staged_resid,
     })
 }
 
@@ -6781,5 +7177,592 @@ mod tests {
         assert_eq!((fixed, supplied), (3, 3));
         assert_eq!(support_floor(1600), 8);
         assert_eq!(support_floor(400), 3);
+    }
+
+    /// The staged-residual arm, fitted on a supplied partition through
+    /// `evaluate_assigned_with` as a settings trial fits it, on generated
+    /// cohorts whose cause is known. Row 0 up to `concept_rows` of each
+    /// matrix is the concept block.
+    mod staged_resid_arm {
+        use super::*;
+        use crate::learn::staged_resid::{
+            BundleKind, DatasetAttributionReport, PairOp, QuarantineReason, StagedResidConfig,
+        };
+        use rand::{Rng, SeedableRng};
+        use rand_chacha::ChaCha8Rng;
+        use rayon::prelude::*;
+
+        struct Cohort {
+            x: BitMatrix,
+            concept_rows: usize,
+            y: Bits,
+            groups: Vec<u32>,
+        }
+
+        fn column(n: usize, mut on: impl FnMut(usize) -> bool) -> Bits {
+            Bits::from_indices(n, (0..n).filter(|&i| on(i)))
+        }
+
+        fn cohort(concepts: &[Bits], residual: &[Bits], y: Bits, groups: Vec<u32>) -> Cohort {
+            let mut x = BitMatrix::with_cols(y.len());
+            for c in concepts.iter().chain(residual) {
+                x.push_row(c.words());
+            }
+            Cohort {
+                x,
+                concept_rows: concepts.len(),
+                y,
+                groups,
+            }
+        }
+
+        /// The arm on `roles`, each fold seeded as a settings trial seeds it.
+        fn arm_on(
+            c: &Cohort,
+            roles: &[Role],
+            folds: usize,
+            arm: &StagedResidConfig,
+        ) -> AssignedSplit {
+            arm_on_with_studies(c, roles, folds, None, arm)
+        }
+
+        /// `arm_on` with optional per-genome study IDs plumbed into `fit_staged_resid`.
+        fn arm_on_with_studies(
+            c: &Cohort,
+            roles: &[Role],
+            folds: usize,
+            studies: Option<&[u32]>,
+            arm: &StagedResidConfig,
+        ) -> AssignedSplit {
+            let fit: FitFn<'_> = &|_, _, x, y, train, groups, cfg, context| {
+                let seed = fold_seed(cfg, context.outer_fold.unwrap());
+                fit_staged_resid(
+                    x,
+                    c.concept_rows,
+                    y,
+                    train,
+                    groups,
+                    studies,
+                    &StagedResidConfig {
+                        seed,
+                        ..arm.clone()
+                    },
+                )
+            };
+            let plan = AssignedPlan {
+                learners: &[STAGED_RESID],
+                fit,
+                tuning_scheme: "lineage",
+            };
+            evaluate_assigned_with(
+                "synthetic__arm",
+                "plan",
+                &c.x,
+                &c.y,
+                &c.groups,
+                &[],
+                roles,
+                folds,
+                &EvalConfig::default(),
+                Some(&plan),
+            )
+            .unwrap()
+        }
+
+        /// `k` outer folds that keep each lineage whole.
+        fn lineage_roles(c: &Cohort, k: usize, seed: u64) -> Vec<Role> {
+            grouped_folds(&c.y, &c.groups, k, seed)
+                .into_iter()
+                .map(Role::Test)
+                .collect()
+        }
+
+        fn balanced_accuracy(split: &AssignedSplit) -> f64 {
+            let row = &split.result.learners[0];
+            assert_eq!(row.learner, STAGED_RESID);
+            row.metrics.as_ref().unwrap().balanced_accuracy
+        }
+
+        /// Single columns that passed every gate of a fit.
+        fn passed_columns(r: &DatasetAttributionReport) -> usize {
+            r.stage2_gated_candidates - r.stage2_interaction_candidates
+        }
+
+        /// Null: two concepts cause all resistance, and 120 columns are noise.
+        #[test]
+        fn concepts_that_explain_resistance_leave_stage_two_empty() {
+            let mut rng = ChaCha8Rng::seed_from_u64(101);
+            let n = 480;
+            let groups: Vec<u32> = (0..n).map(|i| (i / 30) as u32).collect();
+            let c0 = column(n, |_| rng.random_bool(0.25));
+            let c1 = column(n, |_| rng.random_bool(0.25));
+            let y = column(n, |i| {
+                (c0.contains(i) || c1.contains(i)) ^ rng.random_bool(0.03)
+            });
+            let noise: Vec<Bits> = (0..120)
+                .map(|_| column(n, |_| rng.random_bool(0.3)))
+                .collect();
+            let c = cohort(&[c0, c1], &noise, y, groups);
+            let split = arm_on(
+                &c,
+                &lineage_roles(&c, 5, 7),
+                5,
+                &StagedResidConfig::default(),
+            );
+            assert_eq!(split.staged_resid.len(), 5);
+            for r in &split.staged_resid {
+                assert_eq!(r.stage2_trees, 0);
+                assert!(r.candidate_bundle.is_empty());
+                let concepts: Vec<u32> = r.known_concept.iter().map(|k| k.feature_id).collect();
+                assert!(
+                    concepts.contains(&0) && concepts.contains(&1),
+                    "{concepts:?}"
+                );
+                assert_eq!(r.guardrail.policy, "zero_recall_regression");
+            }
+            assert!(balanced_accuracy(&split) > 0.93);
+            // The report's fields, as a trial result writes them.
+            let json = serde_json::to_value(&split.staged_resid[0]).unwrap();
+            for key in [
+                "known_concept",
+                "candidate_bundle",
+                "ambiguous_abstention",
+                "quarantined",
+                "guardrail",
+                "near_tie_threshold",
+            ] {
+                assert!(json.get(key).is_some(), "{key}");
+            }
+            assert_eq!(json["format"], "grm-staged-resid-v3");
+        }
+
+        /// Clonal drowning: a concept causes resistance, eight lineages carry
+        /// extra resistance no column explains, and 300 columns mark those
+        /// lineages. The markers track the leftover resistance across
+        /// lineages and not inside one.
+        #[test]
+        fn lineage_markers_are_quarantined_and_change_no_call() {
+            let mut rng = ChaCha8Rng::seed_from_u64(303);
+            let n = 480;
+            let groups: Vec<u32> = (0..n).map(|i| (i / 30) as u32).collect();
+            let c0 = column(n, |_| rng.random_bool(0.3));
+            let y = column(n, |i| {
+                c0.contains(i) || (groups[i] < 8 && rng.random_bool(0.35))
+            });
+            let markers: Vec<Bits> = (0..300)
+                .map(|_| column(n, |i| (groups[i] < 8) ^ rng.random_bool(0.01)))
+                .collect();
+            let c = cohort(&[c0], &markers, y, groups);
+            let split = arm_on(
+                &c,
+                &lineage_roles(&c, 4, 7),
+                4,
+                &StagedResidConfig::default(),
+            );
+            for r in &split.staged_resid {
+                assert_eq!(r.stage2_trees, 0);
+                assert!(
+                    r.quarantined.iter().any(|q| q
+                        .gate_audit
+                        .quarantine_reasons
+                        .contains(&QuarantineReason::CladeConfounded)),
+                    "no marker was quarantined as lineage-confounded"
+                );
+            }
+            assert!(balanced_accuracy(&split) > 0.8);
+        }
+
+        /// Exact ties: a second cause outside the concepts, in ten identical
+        /// columns.
+        #[test]
+        fn ten_identical_columns_are_one_bundle_and_no_single_locus() {
+            let mut rng = ChaCha8Rng::seed_from_u64(202);
+            let n = 480;
+            let groups: Vec<u32> = (0..n).map(|i| (i / 30) as u32).collect();
+            let c0 = column(n, |_| rng.random_bool(0.25));
+            let plasmid = column(n, |_| rng.random_bool(0.28));
+            let y = column(n, |i| {
+                (c0.contains(i) || plasmid.contains(i)) ^ rng.random_bool(0.02)
+            });
+            let mut residual: Vec<Bits> = vec![plasmid; 10];
+            residual.extend((0..80).map(|_| column(n, |_| rng.random_bool(0.25))));
+            let c = cohort(&[c0], &residual, y, groups);
+            let split = arm_on(
+                &c,
+                &lineage_roles(&c, 5, 7),
+                5,
+                &StagedResidConfig::default(),
+            );
+            for r in &split.staged_resid {
+                assert!(r.stage2_trees > 0);
+                let tied: Vec<_> = r
+                    .candidate_bundle
+                    .iter()
+                    .filter(|b| b.members.iter().any(|m| (1..=10).contains(&m.feature_id)))
+                    .collect();
+                assert_eq!(tied.len(), 1, "the ten copies are one bundle");
+                let b = tied[0];
+                assert_eq!(b.bundle_kind, BundleKind::ExactTieBundle);
+                assert_eq!(b.exact_tie_count, 10);
+                assert!(!b.identifiable_single_locus);
+                // Dataset rows 1 to 10, named as rows.
+                let mut rows: Vec<u32> = b.members.iter().map(|m| m.feature_id).collect();
+                rows.sort_unstable();
+                assert_eq!(rows, (1..=10).collect::<Vec<u32>>());
+                assert_eq!(b.representative_name, format!("row_{}", b.representative));
+            }
+            assert!(balanced_accuracy(&split) > 0.95);
+        }
+
+        /// Near ties: two causes, each a column, each with 11 columns at
+        /// Jaccard 0.90 to 0.96 to it, among 100 noise columns. 10 cohorts of
+        /// 5 lineage folds are 50 fits.
+        fn near_tie_claims(arm: &StagedResidConfig) -> (usize, usize, usize) {
+            let per_seed: Vec<(usize, usize, usize)> = (0..10u64)
+                .into_par_iter()
+                .map(|seed| {
+                    let mut rng = ChaCha8Rng::seed_from_u64(6100 + seed);
+                    let n = 600;
+                    let groups: Vec<u32> = (0..n).map(|_| rng.random_range(0..16u32)).collect();
+                    let causes: Vec<Bits> = (0..2)
+                        .map(|_| {
+                            let p = 0.15 + 0.1 * rng.random::<f64>();
+                            column(n, |_| rng.random_bool(p))
+                        })
+                        .collect();
+                    let y = column(n, |i| {
+                        causes.iter().any(|c| c.contains(i)) ^ rng.random_bool(0.05)
+                    });
+                    let mut residual = Vec::new();
+                    for cause in &causes {
+                        let carriers: Vec<usize> = cause.iter_ones().collect();
+                        let others: Vec<usize> = (0..n).filter(|&i| !cause.contains(i)).collect();
+                        residual.push(cause.clone());
+                        for _ in 0..11 {
+                            let target = 0.90 + 0.06 * rng.random::<f64>();
+                            let s = carriers.len() as f64;
+                            let moved =
+                                ((s * (1.0 - target) / (1.0 + target)).round() as usize).max(1);
+                            let mut near = cause.clone();
+                            for _ in 0..moved {
+                                near.remove(carriers[rng.random_range(0..carriers.len())]);
+                                near.insert(others[rng.random_range(0..others.len())]);
+                            }
+                            residual.push(near);
+                        }
+                    }
+                    let tied_rows = 1..=residual.len() as u32;
+                    residual.extend((0..100).map(|_| {
+                        let p = 0.05 + 0.45 * rng.random::<f64>();
+                        column(n, |_| rng.random_bool(p))
+                    }));
+                    let concept = column(n, |_| rng.random_bool(0.2));
+                    let c = cohort(&[concept], &residual, y, groups);
+                    let split = arm_on(&c, &lineage_roles(&c, 5, seed), 5, arm);
+                    let (mut folds_claiming, mut claims, mut folds_naming) = (0, 0, 0);
+                    for r in &split.staged_resid {
+                        let on_tied = |b: &&crate::learn::staged_resid::EquivalenceBundle| {
+                            b.members.iter().any(|m| tied_rows.contains(&m.feature_id))
+                        };
+                        let here = r
+                            .candidate_bundle
+                            .iter()
+                            .filter(on_tied)
+                            .filter(|b| b.identifiable_single_locus)
+                            .count();
+                        claims += here;
+                        folds_claiming += usize::from(here > 0);
+                        folds_naming += usize::from(r.candidate_bundle.iter().any(|b| on_tied(&b)));
+                    }
+                    (folds_claiming, claims, folds_naming)
+                })
+                .collect();
+            per_seed
+                .into_iter()
+                .fold((0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2))
+        }
+
+        #[test]
+        fn near_ties_at_090_to_096_make_no_single_locus_claim_in_50_folds() {
+            let (folds_claiming, claims, folds_naming) =
+                near_tie_claims(&StagedResidConfig::default());
+            // With the claim cut where the bundle threshold is, 0.95, the
+            // same fits claim single loci on tied columns.
+            let cliff = StagedResidConfig {
+                near_tie_threshold: 0.95,
+                ..Default::default()
+            };
+            let at_cliff = near_tie_claims(&cliff);
+            assert_eq!((folds_claiming, claims), (0, 0));
+            assert!(
+                folds_naming >= 45,
+                "{folds_naming} of 50 folds named a tied column"
+            );
+            assert!(at_cliff.0 >= 40, "{at_cliff:?}");
+        }
+
+        /// Rare-column null: three concepts cause all resistance and 800
+        /// columns are noise carried by 0.4% to 3% of genomes. Per seed, how
+        /// many noise columns passed every gate of the fit.
+        fn rare_null_passes(arm: &StagedResidConfig) -> Vec<usize> {
+            (0..100u64)
+                .into_par_iter()
+                .map(|seed| {
+                    let mut rng = ChaCha8Rng::seed_from_u64(13_000 + seed);
+                    let (n_train, n) = (600, 660);
+                    let groups: Vec<u32> = (0..n)
+                        .map(|i| {
+                            if i < n_train {
+                                rng.random_range(0..20u32)
+                            } else {
+                                20 + rng.random_range(0..4u32)
+                            }
+                        })
+                        .collect();
+                    let mut concepts: Vec<Bits> = (0..3)
+                        .map(|_| column(n, |_| rng.random_bool(0.2)))
+                        .collect();
+                    let y = column(n, |i| {
+                        concepts.iter().any(|c| c.contains(i)) ^ rng.random_bool(0.03)
+                    });
+                    concepts.extend((0..3).map(|_| column(n, |_| rng.random_bool(0.25))));
+                    let rare: Vec<Bits> = (0..800)
+                        .map(|_| {
+                            let p = 0.004 + 0.026 * rng.random::<f64>();
+                            column(n, |_| rng.random_bool(p))
+                        })
+                        .collect();
+                    let c = cohort(&concepts, &rare, y, groups);
+                    let roles: Vec<Role> = (0..n)
+                        .map(|i| {
+                            if i < n_train {
+                                Role::Train
+                            } else {
+                                Role::Test(0)
+                            }
+                        })
+                        .collect();
+                    passed_columns(&arm_on(&c, &roles, 1, arm).staged_resid[0])
+                })
+                .collect()
+        }
+
+        #[test]
+        fn null_rare_columns_pass_in_at_most_5_of_100_seeds() {
+            let exact = rare_null_passes(&StagedResidConfig::default());
+            let seeds_with_a_pass = exact.iter().filter(|&&p| p > 0).count();
+            // The same fits on the normal cut alone, the exact tail off.
+            let normal_only = rare_null_passes(&StagedResidConfig {
+                rare_minor_support_frac: 0.0,
+                ..Default::default()
+            });
+            let normal_seeds = normal_only.iter().filter(|&&p| p > 0).count();
+            assert!(seeds_with_a_pass <= 5, "{seeds_with_a_pass} of 100 seeds");
+            assert!(normal_seeds > 5, "{normal_seeds} of 100 seeds");
+        }
+
+        /// A real rare cause, carried by 3% of genomes and outside the
+        /// concepts, still passes the exact tail and enters the model.
+        #[test]
+        fn a_real_rare_cause_passes_the_exact_tail() {
+            let mut rng = ChaCha8Rng::seed_from_u64(1717);
+            let n = 900;
+            let groups: Vec<u32> = (0..n).map(|i| (i / 45) as u32).collect();
+            let c0 = column(n, |_| rng.random_bool(0.2));
+            let rare_cause = column(n, |i| i % 33 == 5);
+            let y = column(n, |i| {
+                (c0.contains(i) || rare_cause.contains(i)) ^ rng.random_bool(0.02)
+            });
+            let mut residual = vec![rare_cause];
+            residual.extend((0..200).map(|_| {
+                let p = 0.004 + 0.026 * rng.random::<f64>();
+                column(n, |_| rng.random_bool(p))
+            }));
+            let c = cohort(&[c0], &residual, y, groups);
+            let split = arm_on(
+                &c,
+                &lineage_roles(&c, 4, 7),
+                4,
+                &StagedResidConfig::default(),
+            );
+            let mut folds = 0;
+            for r in &split.staged_resid {
+                if let Some(b) = r.candidate_bundle.iter().find(|b| b.representative == 1) {
+                    let audit = &b.gate_audit;
+                    assert!(audit.exact_tail_p.unwrap() <= audit.exact_tail_cut.unwrap());
+                    folds += 1;
+                }
+            }
+            assert!(
+                folds >= 3,
+                "the rare cause entered the model in {folds} of 4 folds"
+            );
+        }
+
+        /// XOR: resistance is one column XOR another, each alone carrying no
+        /// signal in any lineage, with one uninformative concept.
+        #[test]
+        fn an_xor_of_two_columns_is_reported_as_one_pair() {
+            let mut rng = ChaCha8Rng::seed_from_u64(606);
+            let n = 480;
+            let groups: Vec<u32> = (0..n).map(|i| (i / 30) as u32).collect();
+            let a = column(n, |i| (i % 4) & 1 == 1);
+            let b = column(n, |i| (i % 4) & 2 == 2);
+            let y = column(n, |i| {
+                (a.contains(i) ^ b.contains(i)) ^ rng.random_bool(0.02)
+            });
+            let concept = column(n, |_| rng.random_bool(0.3));
+            let mut residual = vec![a, b];
+            residual.extend((0..40).map(|_| column(n, |_| rng.random_bool(0.3))));
+            let c = cohort(&[concept], &residual, y, groups);
+            let split = arm_on(
+                &c,
+                &lineage_roles(&c, 4, 7),
+                4,
+                &StagedResidConfig::default(),
+            );
+            let mut folds = 0;
+            for r in &split.staged_resid {
+                let pair = r.candidate_bundle.iter().find(|b| {
+                    b.gate_audit
+                        .interaction
+                        .as_ref()
+                        .is_some_and(|p| p.op == PairOp::Xor && (p.left, p.right) == (1, 2))
+                });
+                if let Some(b) = pair {
+                    assert_eq!(b.bundle_kind, BundleKind::InteractionBundle);
+                    assert!(!b.identifiable_single_locus);
+                    assert_eq!(b.representative_name, "(row_1 XOR row_2)");
+                    folds += 1;
+                }
+            }
+            assert_eq!(folds, 4);
+            assert!(balanced_accuracy(&split) > 0.9);
+        }
+
+        /// Single-study mirage planted in 1 of 4 studies (spanning multiple
+        /// lineages inside that study): quarantined as `SingleStudyMirage`
+        /// when study IDs are plumbed into `fit_staged_resid`, while the
+        /// single-study fallback (`studies = None`) lets the same column enter
+        /// Stage 2.
+        #[test]
+        fn a_single_study_mirage_is_quarantined_when_studies_are_plumbed() {
+            let mut rng = ChaCha8Rng::seed_from_u64(4242);
+            let n = 480;
+            // 4 studies of 120 genomes each; 16 lineages evenly distributed
+            // across all 4 studies so study 0 has within-lineage variation.
+            let studies: Vec<u32> = (0..n).map(|i| (i / 120) as u32).collect();
+            let groups: Vec<u32> = (0..n).map(|i| (i % 16) as u32).collect();
+            let c0 = column(n, |_| rng.random_bool(0.22));
+            let mirage = column(n, |i| studies[i] == 0 && rng.random_bool(0.45));
+            let y = column(n, |i| {
+                (c0.contains(i) || mirage.contains(i)) ^ rng.random_bool(0.02)
+            });
+            let mut residual = vec![mirage];
+            residual.extend((0..60).map(|_| column(n, |_| rng.random_bool(0.25))));
+            let c = cohort(&[c0], &residual, y, groups);
+            let roles = lineage_roles(&c, 4, 7);
+
+            // With real multi-study IDs plumbed: row 1 is quarantined as a
+            // single-study mirage in every outer fold and never enters Stage 2.
+            let with_studies =
+                arm_on_with_studies(&c, &roles, 4, Some(&studies), &StagedResidConfig::default());
+            for r in &with_studies.staged_resid {
+                assert!(
+                    !r.known_concept.is_empty() && r.known_concept.iter().all(|k| k.feature_id < 1),
+                    "Stage 1 should record concept row 0: {:?}",
+                    r.known_concept
+                );
+                assert!(
+                    r.candidate_bundle
+                        .iter()
+                        .all(|b| !b.members.iter().any(|m| m.feature_id == 1)),
+                    "single-study mirage row 1 must not enter candidate_bundle"
+                );
+                assert!(
+                    r.quarantined.iter().any(|q| {
+                        q.representative == 1
+                            && q.gate_audit
+                                .quarantine_reasons
+                                .contains(&QuarantineReason::SingleStudyMirage)
+                    }),
+                    "row 1 must be quarantined as SingleStudyMirage: {:?}",
+                    r.quarantined
+                );
+            }
+
+            // Planted-fault control: without study IDs (`None`), the multi-study
+            // gate is inactive and the same single-study mirage leaks into Stage 2.
+            let without_studies =
+                arm_on_with_studies(&c, &roles, 4, None, &StagedResidConfig::default());
+            let leaked_folds = without_studies
+                .staged_resid
+                .iter()
+                .filter(|r| {
+                    r.candidate_bundle
+                        .iter()
+                        .any(|b| b.members.iter().any(|m| m.feature_id == 1))
+                })
+                .count();
+            assert!(
+                leaked_folds >= 3,
+                "expected single-study fallback to admit row 1 in >=3/4 folds, got {leaked_folds}"
+            );
+        }
+
+        /// True multi-study within-lineage variant replicated across all 4
+        /// studies passes all gates alongside a Stage-1 concept, while a
+        /// co-occurring single-study mirage is quarantined.
+        #[test]
+        fn a_true_multi_study_within_lineage_variant_passes_all_gates() {
+            let mut rng = ChaCha8Rng::seed_from_u64(5151);
+            let n = 480;
+            let studies: Vec<u32> = (0..n).map(|i| (i / 120) as u32).collect();
+            let groups: Vec<u32> = (0..n).map(|i| (i % 16) as u32).collect();
+            let c0 = column(n, |_| rng.random_bool(0.20));
+            let true_var = column(n, |_| rng.random_bool(0.25));
+            let mirage = column(n, |i| studies[i] == 0 && rng.random_bool(0.50));
+            let y = column(n, |i| {
+                (c0.contains(i) || true_var.contains(i) || mirage.contains(i))
+                    ^ rng.random_bool(0.02)
+            });
+            let mut residual = vec![true_var, mirage];
+            residual.extend((0..60).map(|_| column(n, |_| rng.random_bool(0.25))));
+            let c = cohort(&[c0], &residual, y, groups);
+            let roles = lineage_roles(&c, 4, 7);
+
+            let split =
+                arm_on_with_studies(&c, &roles, 4, Some(&studies), &StagedResidConfig::default());
+            for r in &split.staged_resid {
+                assert!(
+                    r.known_concept.iter().any(|k| k.feature_id == 0),
+                    "Stage 1 should record concept row 0"
+                );
+                let true_bundle = r
+                    .candidate_bundle
+                    .iter()
+                    .find(|b| b.members.iter().any(|m| m.feature_id == 1))
+                    .expect("true multi-study variant row 1 must pass all gates");
+                assert!(true_bundle.gate_audit.passed);
+                assert!(true_bundle.gate_audit.carrier_studies >= 2);
+                assert!(true_bundle.gate_audit.concordant_studies >= 2);
+                assert!(
+                    r.candidate_bundle
+                        .iter()
+                        .all(|b| !b.members.iter().any(|m| m.feature_id == 2)),
+                    "single-study mirage row 2 must not enter candidate_bundle"
+                );
+                assert!(
+                    r.quarantined.iter().any(|q| {
+                        q.representative == 2
+                            && q.gate_audit
+                                .quarantine_reasons
+                                .contains(&QuarantineReason::SingleStudyMirage)
+                    }),
+                    "row 2 must be quarantined as SingleStudyMirage"
+                );
+            }
+            assert!(balanced_accuracy(&split) > 0.85);
+        }
     }
 }

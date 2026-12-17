@@ -2,7 +2,7 @@ import { useState } from "react";
 import type { DatasetReport } from "../../data/schema";
 import { distance, int, LEARNER_NAME, pct, plural, stLabel } from "../../data/format";
 import { loadErrorText, useSpecies } from "../../data/load";
-import { bestLearner, oofErrors } from "../../data/derive/dataset";
+import { bestLearner, finalScmRuleSummary, oofErrors } from "../../data/derive/dataset";
 import { ScatterMap, type MapPoint } from "../../charts/ScatterMap";
 import { Dot, LegendItem, PanelState, Section } from "../../ui/primitives";
 
@@ -26,6 +26,7 @@ export const LineageSection = ({ r }: { r: DatasetReport }) => {
   const spread = topThreeShare(r);
 
   const sampleIndex = new Map(r.samples.map((s, i) => [s.id, i]));
+  const finalRuleText = best?.learner === "scm" ? finalScmRuleSummary(r) : null;
   const points: MapPoint[] =
     species.status !== "ready"
       ? []
@@ -40,6 +41,12 @@ export const LineageSection = ({ r }: { r: DatasetReport }) => {
             flag: showErrors && i !== undefined && errors[i] === true,
             tip: () => [
               { term: g.id, text: s === undefined ? `Not tested for ${r.antibiotic}.` : `${s.resistant ? "Resistant" : "Susceptible"}${best !== undefined && i !== undefined ? `; ${LEARNER_NAME[best.learner]} scored ${pct(best.scores[i] ?? 0, 0)} resistant out of fold` : ""}.` },
+              ...(s !== undefined && finalRuleText !== null
+                ? [
+                    { term: "Test model rule", text: "Unverified." },
+                    { term: "Final model", text: finalRuleText },
+                  ]
+                : []),
               { source: `Lineage ${g.lineage}${g.mlst !== null ? ` · ${stLabel(g.mlst)}` : ""}${g.country !== null ? ` · ${g.country}` : ""}${g.year !== null ? ` ${g.year}` : ""}` },
             ],
           };

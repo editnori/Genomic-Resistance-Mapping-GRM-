@@ -324,6 +324,14 @@ enum Command {
         /// `program_inputs.catalog_version_sha256`, never the text itself.
         #[arg(long, requires = "exp_mic_program_tables", value_parser = parse_non_empty)]
         exp_mic_program_version: Option<String>,
+        /// Optional genome-to-site/plate mapping file (TSV or JSONL[.gz]) for
+        /// `--exp-mic tobit-re`.
+        #[arg(long, requires = "exp_mic")]
+        exp_mic_site_file: Option<PathBuf>,
+        /// Optional genome-to-assay-quality mapping file (TSV or JSONL[.gz]) for
+        /// heteroskedastic residual scales in `--exp-mic tobit-re`.
+        #[arg(long, requires = "exp_mic")]
+        exp_mic_quality_file: Option<PathBuf>,
         /// Experiment, off by default (docs/cohort-draw.md, plan block C1
         /// part B): for each drawn cohort file in this folder
         /// (<dataset>.r<r>.d<draw>.cohort.json) of the species' datasets, or
@@ -363,6 +371,7 @@ enum Command {
         /// --exp-null-refit, --exp-mic and --exp-cohort.
         #[arg(
             long,
+            group = "exp_inputs_sink",
             conflicts_with_all = [
                 "learner_seed",
                 "exp_tie_rule",
@@ -398,16 +407,18 @@ enum Command {
         /// Writes no report;
         /// the results are --exp-pick's files and
         /// <exp-pick dir>/<dataset>.<tag>.inputs.json of column counts.
-        /// Every arm but program needs --exp-pick-inner 0; program also
-        /// runs the inner folds, on its own matrix, and then writes
-        /// <dataset>.<split>-s<seed>.program.pick.json. Needs --force and
-        /// one species. Refused beside
-        /// --learner-seed, the --exp-tie-* options, --exp-null-refit,
+        /// Every arm but program needs --exp-pick-inner 0 when paired with
+        /// --exp-pick; program also runs the inner folds, on its own matrix,
+        /// and then writes <dataset>.<split>-s<seed>.program.pick.json. May
+        /// also stand beside --exp-settings (without --exp-pick), writing
+        /// <fold-out>/<dataset>.<scheme>.inputs.json and supplying program
+        /// concept rows to `staged_resid`. Needs --force and one species.
+        /// Refused beside --learner-seed, the --exp-tie-* options, --exp-null-refit,
         /// --exp-mic and --exp-cohort.
         #[arg(
             long,
             value_enum,
-            requires_all = ["exp_pick", "force"],
+            requires_all = ["exp_inputs_sink", "force"],
             conflicts_with_all = [
                 "learner_seed",
                 "exp_tie_rule",
@@ -509,11 +520,13 @@ enum Command {
         /// each learner's balanced accuracy per fold and its calls per fold
         /// at 0.5 and at each cutoff the file names, no genome id. Writes
         /// no fold file result and no report. Needs --fold-file and
-        /// --force. Refused beside --learner-seed, the --exp-tie-* options,
-        /// --exp-null-refit, --exp-mic, --exp-cohort, --exp-pick,
-        /// --exp-inputs, --exp-settings-folds, --exp-screen and --exp-floor.
+        /// --force. May stand beside --exp-inputs (without --exp-pick) and
+        /// --exp-study-file. Refused beside --learner-seed, the --exp-tie-*
+        /// options, --exp-null-refit, --exp-mic, --exp-cohort, --exp-pick,
+        /// --exp-settings-folds, --exp-screen and --exp-floor.
         #[arg(
             long,
+            group = "exp_inputs_sink",
             requires_all = ["fold_file", "force"],
             conflicts_with_all = [
                 "learner_seed",
@@ -524,13 +537,20 @@ enum Command {
                 "exp_mic",
                 "exp_cohort",
                 "exp_pick",
-                "exp_inputs",
                 "exp_settings_folds",
                 "exp_screen",
                 "exp_floor",
             ]
         )]
         exp_settings: Option<PathBuf>,
+        /// Optional genome-to-study/BioProject mapping file for `--exp-settings`
+        /// (`staged_resid` multi-study non-concentration gate): JSONL (plain or
+        /// `.gz`, reading `genome_id` and `bioproject_accession` / `study` /
+        /// `group`) or two-column TSV (`genome_id\tgroup`). When omitted,
+        /// `staged_resid` reads `bioproject_accession` from `bvbrc/genomes.jsonl`
+        /// if present and falls back to a single study otherwise.
+        #[arg(long, requires = "exp_settings")]
+        exp_study_file: Option<PathBuf>,
         /// Experiment, off by default (docs/settings-arms.md, plan block
         /// C5): after each dataset's evaluation, write the lineage split's
         /// outer folds, or with --fold-file the file's, and inside each
@@ -584,6 +604,47 @@ enum Command {
             ]
         )]
         exp_selective: Option<PathBuf>,
+        /// Experiment, off by default (`grm::learn::burden_neighborhood`):
+        /// after each dataset's evaluation, run burden unit collapse/scan +
+        /// familiar neighborhood search + HierarchicalR silencing strictly
+        /// inside each outer training fold (using lineage clusters as cluster
+        /// intercepts) and write <dir>/<dataset>.<scheme>-s<seed>.burden.json.
+        /// Reports, fold file results, EVALUATION_REVISION (14) and every fit
+        /// are those of a run without it.
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "learner_seed",
+                "exp_tie_rule",
+                "exp_tie_trace",
+                "exp_tie_out",
+                "exp_null_refit",
+                "exp_mic",
+                "exp_cohort",
+                "exp_inputs",
+                "exp_screen",
+                "exp_floor",
+                "exp_settings",
+            ]
+        )]
+        exp_burden: Option<PathBuf>,
+        /// Optional JSON unit/LoF/AA/copy-number/familiar-catalog definitions
+        /// (`BurdenUnitsFile`) for `--exp-burden`. When omitted, derives a
+        /// deterministic fallback partition strictly on each outer fold's
+        /// training set (top screened features as familiar set + remaining
+        /// matrix rows as Block K).
+        #[arg(long, requires = "exp_burden")]
+        exp_burden_units: Option<PathBuf>,
+        /// Family-wise significance level for `--exp-burden` unit scan and
+        /// familiar-neighborhood search (default 0.05).
+        #[arg(
+            long,
+            default_value_t = 0.05,
+            requires = "exp_burden",
+            allow_negative_numbers = true,
+            value_parser = parse_unit_alpha
+        )]
+        exp_burden_alpha: f64,
         /// Off by default (docs/prediction-contract.md, Saved models): write
         /// each dataset's final forest, boosted model and lasso whole, with a
         /// k-mer for every feature they use, to <dir>/<dataset>.models.json,
@@ -606,6 +667,101 @@ enum Command {
             ]
         )]
         save_models: Option<PathBuf>,
+        /// Experiment, off by default: run the sister-clade interval-censored
+        /// ΔMIC test across independent origins (`grm::learn::delta_mic_sister`)
+        /// on each dataset's curated MIC cohort and write
+        /// `<dir>/<dataset>.delta_mic.json`. Uses `--exp-tree` when supplied, or
+        /// builds a rooted binary UPGMA tree from the active MIC cohort's
+        /// projected genotype matrix. Does not alter default `grm learn`,
+        /// existing `micplan` arms, or `EVALUATION_REVISION = 14`.
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "fold_file",
+                "learner_seed",
+                "exp_tie_rule",
+                "exp_tie_trace",
+                "exp_tie_out",
+                "exp_null_refit",
+                "exp_mic",
+                "exp_cohort",
+                "exp_pick",
+                "exp_inputs",
+                "exp_screen",
+                "exp_floor",
+                "exp_settings",
+                "exp_settings_folds",
+                "exp_selective",
+                "save_models",
+                "exp_burden",
+                "exp_bundle_report",
+            ]
+        )]
+        exp_delta_mic: Option<PathBuf>,
+        /// Optional rooted Newick tree file for `--exp-delta-mic`. When omitted,
+        /// a rooted binary UPGMA tree is built from the active MIC cohort's
+        /// genotype matrix.
+        #[arg(long, requires = "exp_delta_mic")]
+        exp_tree: Option<PathBuf>,
+        /// Optional TSV or JSONL (plain or `.gz`) mapping `genome_id` to
+        /// `lab_id` and optional `rep2` repeat-plate MIC reading for
+        /// `--exp-delta-mic`.
+        #[arg(long, requires = "exp_delta_mic")]
+        exp_lab_file: Option<PathBuf>,
+        /// Experiment, off by default (`grm::learn::bundle_report`): freeze a
+        /// label-free `BundleDictionary` from the dataset matrix, stable
+        /// canonical k-mer names, and reference mask before inspecting any
+        /// model display, and write `<dir>/<dataset>.<scheme>-s<seed>.bundles.json`
+        /// for each outer split (`random`, `lineage`) and for fitted final
+        /// models (`final`), or
+        /// `<dir>/<dataset>.<scheme>-s<seed>-f<sha12>.bundles.json` with
+        /// `--fold-file`. Leaves every rev14 report, saved model, feature
+        /// order, and score unchanged. Refused beside `--learner-seed`, the
+        /// `--exp-tie-*` options, `--exp-null-refit`, `--exp-mic`,
+        /// `--exp-cohort`, `--exp-pick`, `--exp-inputs`, `--exp-screen`,
+        /// `--exp-floor`, and `--exp-settings`.
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "learner_seed",
+                "exp_tie_rule",
+                "exp_tie_trace",
+                "exp_tie_out",
+                "exp_null_refit",
+                "exp_mic",
+                "exp_cohort",
+                "exp_pick",
+                "exp_inputs",
+                "exp_screen",
+                "exp_floor",
+                "exp_settings",
+            ]
+        )]
+        exp_bundle_report: Option<PathBuf>,
+        /// Near-tie identifiability band for `--exp-bundle-report`: one of
+        /// `0.975`, `0.95` (default), `0.90`, or `0.85`.
+        #[arg(
+            long,
+            default_value_t = grm::learn::bundle_report::DEFAULT_BAND,
+            value_parser = parse_bundle_band,
+            requires = "exp_bundle_report"
+        )]
+        exp_bundle_band: f64,
+        /// With `--exp-bundle-report`, run the matched `TieRule::Float` vs
+        /// `TieRule::Exact` tree-learner comparison with `TraceSplits` on each
+        /// outer split and attach `tie_sensitivity_summary`. Refused beside
+        /// `--exp-tie-*` and `--exp-null-refit`.
+        #[arg(
+            long,
+            requires = "exp_bundle_report",
+            conflicts_with_all = [
+                "exp_tie_rule",
+                "exp_tie_trace",
+                "exp_tie_out",
+                "exp_null_refit",
+            ]
+        )]
+        exp_bundle_tie_check: bool,
     },
     /// Run fetch, count, structure, matrix, and learn for each species, then
     /// build the report. Stages skip work that is already on disk.
@@ -840,6 +996,69 @@ enum Command {
         #[arg(long, default_value_t = 8640)]
         port: u16,
     },
+    /// Run burden unit collapse/scan, familiar-neighborhood search, and
+    /// HierarchicalR silencing on a structured JSON specification
+    /// (`grm::learn::burden_neighborhood::run_spec`).
+    Burden {
+        /// Path to the JSON specification (`BurdenSpec`).
+        #[arg(long)]
+        input: PathBuf,
+        /// Path to write the JSON report (`BurdenSpecReport`).
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Build a masked feature-bundle and optional tie-sensitivity report from
+    /// a JSON specification (`grm::learn::bundle_report`). Fits no model and
+    /// modifies no existing report.
+    BundleReport {
+        /// Input JSON specification: binary matrix, unique stable feature
+        /// names, display sets, and optional matched Float/Exact split results.
+        #[arg(long)]
+        input: PathBuf,
+        /// Output JSON report path.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Run opt-in clinical MIC data-forensics audit (mislabeled disc zones,
+    /// constant scale multipliers, ordinal SIR codes, implicit strip ceilings,
+    /// silent intermediate collapse, and ECOFF borderline jitter PPV) and
+    /// optionally write harmonized 1x MIC records.
+    MicAudit {
+        /// Input MIC records file (TSV with header or JSONL, plain or `.gz`).
+        #[arg(long)]
+        input: PathBuf,
+        /// Output path for the deterministic `ForensicsReport` JSON.
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional second TSV/JSONL cohort (e.g. binary-collapsed downstream
+        /// calls) matched on `sample_id` to audit silent `I -> R`/`I -> S`
+        /// collapse against `--input`.
+        #[arg(long)]
+        compare_input: Option<PathBuf>,
+        /// Optional ECOFF concentration in mg/L (positive finite float) to run
+        /// the borderline jitter and single-test PPV inflation audit.
+        #[arg(long, allow_negative_numbers = true)]
+        ecoff: Option<f64>,
+        /// Laboratory repeatability jitter standard deviation in log2
+        /// dilutions (used with `--ecoff`).
+        #[arg(
+            long,
+            default_value_t = grm::mic_forensics::DEFAULT_SIGMA_LAB,
+            allow_negative_numbers = true
+        )]
+        sigma_lab: f64,
+        /// Optional output TSV path for harmonized MIC records.
+        #[arg(long)]
+        harmonized_out: Option<PathBuf>,
+        /// Comma-separated candidate scale multipliers tested for constant
+        /// scale-shift detection.
+        #[arg(
+            long,
+            value_delimiter = ',',
+            default_values_t = grm::mic_forensics::DEFAULT_SCALE_FACTORS.to_vec()
+        )]
+        scale_factors: Vec<f64>,
+    },
     /// Count canonical k-mers (`k = 5..=64`) and archive, expand, preflight,
     /// inspect, convert (`convert-v1`), combine (`op`), export
     /// (`matrix-export`), build core panels (`build-core-panel`), and extract
@@ -848,6 +1067,45 @@ enum Command {
     /// and `matrix-export` refuse unchecked `.kset` v1 without
     /// `--allow-unchecked-kset`).
     Kcount(grm::kcount::KcountArgs),
+    /// Run the sister-clade interval-censored ΔMIC test across independent
+    /// origins (`grm::learn::delta_mic_sister`) on a standalone JSON bundle.
+    DeltaMic {
+        /// Input JSON bundle (`sample_ids`, binary `features` matrix + optional
+        /// `feature_names`, interval-censored `mics`, optional `rep2`,
+        /// `lab_ids`, `tip_ids`, `newick`, `distance_metric`, `config`).
+        #[arg(long)]
+        input: PathBuf,
+        /// Output path for the complete `delta_mic_sister` report JSON.
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional rooted Newick tree file (overrides any `newick` field in
+        /// `--input`; when neither is supplied, builds a rooted binary UPGMA
+        /// tree from the feature matrix).
+        #[arg(long)]
+        tree: Option<PathBuf>,
+    },
+    /// Fit interval-censored Tobit L2 MLE and/or Laplace-EM crossed random-effects
+    /// Tobit models from a JSON specification and write a JSON report.
+    Tobit {
+        /// Input JSON specification (`grm::learn::tobit_mic::TobitCliSpec`).
+        #[arg(long)]
+        input: PathBuf,
+        /// Output JSON report path.
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Run the four-layer surveillance pipeline (Layer 1 wild-type baseline
+    /// recalibration, Layer 2 intactness/on-switch/epistasis encoding, Layer 3
+    /// raw-read triage, and Layer 4 joint two-sideways historical monitoring)
+    /// from a JSON specification and write a JSON report.
+    Surveillance {
+        /// Input JSON specification (`grm::surveillance_pipeline::SurveillanceCliSpec`).
+        #[arg(long)]
+        input: PathBuf,
+        /// Output JSON report path.
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1081,6 +1339,8 @@ fn run(cli: Cli) -> Result<()> {
             exp_mic_program_column,
             exp_mic_program_rows,
             exp_mic_program_version,
+            exp_mic_site_file,
+            exp_mic_quality_file,
             ..
         } if !exp_mic.is_empty() => {
             let program = exp_mic_program_tables.map(|tables| grm::analysis::MicProgramConfig {
@@ -1089,7 +1349,12 @@ fn run(cli: Cli) -> Result<()> {
                 rows: exp_mic_program_rows.into(),
                 catalog_version: exp_mic_program_version,
             });
-            learn_mic(
+            let tobit_re = (exp_mic_site_file.is_some() || exp_mic_quality_file.is_some())
+                .then_some(grm::analysis::MicTobitReConfig {
+                    site_file: exp_mic_site_file,
+                    quality_file: exp_mic_quality_file,
+                });
+            learn_mic_with_tobit(
                 &layout,
                 &species,
                 &only,
@@ -1100,9 +1365,31 @@ fn run(cli: Cli) -> Result<()> {
                 exp_mic_out.as_deref(),
                 exp_mic_groups.as_deref(),
                 program.as_ref(),
+                tobit_re.as_ref(),
                 &exp_mic,
             )
         }
+        Command::Learn {
+            species,
+            only,
+            force,
+            screened_features,
+            seed,
+            exp_delta_mic: Some(out),
+            exp_tree,
+            exp_lab_file,
+            ..
+        } => learn_delta_mic(
+            &layout,
+            &species,
+            &only,
+            force,
+            screened_features,
+            seed,
+            &out,
+            exp_tree.as_deref(),
+            exp_lab_file.as_deref(),
+        ),
         Command::Learn {
             species,
             only,
@@ -1139,8 +1426,15 @@ fn run(cli: Cli) -> Result<()> {
             exp_screen,
             exp_floor,
             exp_settings,
+            exp_study_file,
             exp_settings_folds,
             exp_selective,
+            exp_burden,
+            exp_burden_units,
+            exp_burden_alpha,
+            exp_bundle_report,
+            exp_bundle_band,
+            exp_bundle_tie_check,
             ..
         } => {
             if let Some(dir) = &exp_pick {
@@ -1156,6 +1450,7 @@ fn run(cli: Cli) -> Result<()> {
                     exp_program_rows,
                     exp_pick.as_deref(),
                     exp_pick_inner,
+                    exp_settings.is_some().then_some(fold_out.as_path()),
                 )?;
             }
             enable_screen_arm(
@@ -1174,6 +1469,24 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(dir) = &exp_selective {
                 grm::learn::selective::enable(dir)?;
             }
+            if let Some(dir) = &exp_burden {
+                grm::learn::burden_neighborhood::enable_exp(
+                    dir,
+                    exp_burden_units.as_deref(),
+                    exp_burden_alpha,
+                )?;
+            }
+            let _bundle_guard = exp_bundle_report
+                .map(|out_dir| {
+                    grm::learn::bundle_report::install_learn_config(
+                        grm::learn::bundle_report::LearnBundleConfig {
+                            out_dir,
+                            band: exp_bundle_band,
+                            tie_check: exp_bundle_tie_check,
+                        },
+                    )
+                })
+                .transpose()?;
             learn_fold_file(
                 &layout,
                 &species,
@@ -1181,6 +1494,7 @@ fn run(cli: Cli) -> Result<()> {
                 &fold_out,
                 force,
                 screened_features,
+                exp_study_file.as_deref(),
             )
         }
         Command::Learn {
@@ -1206,7 +1520,13 @@ fn run(cli: Cli) -> Result<()> {
             exp_floor,
             exp_settings_folds,
             exp_selective,
+            exp_burden,
+            exp_burden_units,
+            exp_burden_alpha,
             save_models,
+            exp_bundle_report,
+            exp_bundle_band,
+            exp_bundle_tie_check,
             ..
         } => {
             if let Some(dir) = &save_models {
@@ -1237,6 +1557,7 @@ fn run(cli: Cli) -> Result<()> {
                     exp_program_rows,
                     exp_pick.as_deref(),
                     exp_pick_inner,
+                    None,
                 )?;
             }
             enable_screen_arm(
@@ -1252,6 +1573,24 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(dir) = &exp_selective {
                 grm::learn::selective::enable(dir)?;
             }
+            if let Some(dir) = &exp_burden {
+                grm::learn::burden_neighborhood::enable_exp(
+                    dir,
+                    exp_burden_units.as_deref(),
+                    exp_burden_alpha,
+                )?;
+            }
+            let _bundle_guard = exp_bundle_report
+                .map(|out_dir| {
+                    grm::learn::bundle_report::install_learn_config(
+                        grm::learn::bundle_report::LearnBundleConfig {
+                            out_dir,
+                            band: exp_bundle_band,
+                            tie_check: exp_bundle_tie_check,
+                        },
+                    )
+                })
+                .transpose()?;
             species
                 .iter()
                 .try_for_each(|s| learn_in(&layout, s, &only, force, &cfg, exp_tie_out.as_deref()))
@@ -1457,8 +1796,241 @@ fn run(cli: Cli) -> Result<()> {
         } => research(&layout, &revision5_reports, &out),
         Command::Dedup { what } => dedup_cmd(what),
         Command::Serve { app, port } => grm::serve::serve(&app, &layout.root.join("report"), port),
+        Command::Burden { input, out } => {
+            let report = grm::learn::burden_neighborhood::run_spec_file(&input, &out)?;
+            eprintln!(
+                "burden: {} samples ({} train, {} test), {} model features, r_global {:.3} written to {}",
+                report.samples,
+                report.train_samples,
+                report.test_samples,
+                report.model_features.len(),
+                report.silencing_model.r_global,
+                out.display()
+            );
+            Ok(())
+        }
+        Command::BundleReport { input, out } => bundle_report_cmd(&input, &out),
+        Command::MicAudit {
+            input,
+            out,
+            compare_input,
+            ecoff,
+            sigma_lab,
+            harmonized_out,
+            scale_factors,
+        } => mic_audit_cmd(
+            &input,
+            &out,
+            compare_input.as_deref(),
+            ecoff,
+            sigma_lab,
+            harmonized_out.as_deref(),
+            scale_factors,
+        ),
         Command::Kcount(args) => grm::kcount::run_cli(args),
+        Command::DeltaMic { input, out, tree } => {
+            delta_mic_standalone(&input, tree.as_deref(), &out)
+        }
+        Command::Tobit { input, out } => run_tobit(&input, &out),
+        Command::Surveillance { input, out } => run_surveillance(&input, &out),
     }
+}
+
+fn run_surveillance(input: &std::path::Path, out: &std::path::Path) -> Result<()> {
+    let raw = std::fs::read(input).with_context(|| format!("read {}", input.display()))?;
+    let spec: grm::surveillance_pipeline::SurveillanceCliSpec = serde_json::from_slice(&raw)
+        .with_context(|| format!("parse Surveillance CLI spec {}", input.display()))?;
+    let report = grm::surveillance_pipeline::run_cli_spec(&spec)?;
+    ensure_parent(out)?;
+    let bytes = serde_json::to_vec_pretty(&report)?;
+    std::fs::write(out, bytes).with_context(|| format!("write {}", out.display()))?;
+    eprintln!(
+        "surveillance ({}): L1={} L2={} L3={} L4={} -> {}",
+        report.label,
+        report.layer1_calibration.is_some(),
+        report.layer2_assembly.is_some(),
+        report.layer3_raw_read.is_some(),
+        report.layer4_surveillance.is_some(),
+        out.display()
+    );
+    Ok(())
+}
+
+fn run_tobit(input: &std::path::Path, out: &std::path::Path) -> Result<()> {
+    let raw = std::fs::read(input).with_context(|| format!("read {}", input.display()))?;
+    let spec: grm::learn::tobit_mic::TobitCliSpec = serde_json::from_slice(&raw)
+        .with_context(|| format!("parse Tobit CLI spec {}", input.display()))?;
+    let report = grm::learn::tobit_mic::run_cli_spec(&spec)?;
+    ensure_parent(out)?;
+    let bytes = serde_json::to_vec_pretty(&report)?;
+    std::fs::write(out, bytes).with_context(|| format!("write {}", out.display()))?;
+    eprintln!(
+        "tobit ({}): n={} p={} fit={} val={} test={} -> {} in {:.2}s",
+        report.mode,
+        report.n_samples,
+        report.n_features,
+        report.n_fit,
+        report.n_val,
+        report.n_test,
+        out.display(),
+        report.seconds
+    );
+    Ok(())
+}
+
+fn lexically_clean_path(path: &std::path::Path) -> PathBuf {
+    use std::path::Component;
+    let mut comps: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match comps.last() {
+                Some(Component::Normal(_)) => {
+                    comps.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => comps.push(comp),
+            },
+            other => comps.push(other),
+        }
+    }
+    let mut out = PathBuf::new();
+    for comp in comps {
+        out.push(comp.as_os_str());
+    }
+    out
+}
+
+fn resolve_path_for_collision_check(path: &std::path::Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return canon;
+    }
+    let cleaned = lexically_clean_path(&abs);
+    if let Ok(canon) = std::fs::canonicalize(&cleaned) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = cleaned.as_path();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                if let Ok(mut canon) = std::fs::canonicalize(parent) {
+                    for part in tail.into_iter().rev() {
+                        canon.push(part);
+                    }
+                    return canon;
+                }
+                cur = parent;
+            }
+            _ => break,
+        }
+    }
+    cleaned
+}
+
+fn same_resolved_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let ra = resolve_path_for_collision_check(a);
+    let rb = resolve_path_for_collision_check(b);
+    #[cfg(windows)]
+    {
+        let norm = |p: &std::path::Path| -> String {
+            let s = p.to_string_lossy();
+            let stripped = s.strip_prefix(r"\\?\").unwrap_or(s.as_ref());
+            stripped.to_lowercase()
+        };
+        norm(&ra) == norm(&rb)
+    }
+    #[cfg(not(windows))]
+    {
+        ra == rb
+    }
+}
+
+fn check_mic_audit_output_paths(
+    input: &std::path::Path,
+    out: &std::path::Path,
+    compare_input: Option<&std::path::Path>,
+    harmonized_out: Option<&std::path::Path>,
+) -> Result<()> {
+    let inputs: Vec<(&str, &std::path::Path)> = std::iter::once(("--input", input))
+        .chain(compare_input.map(|p| ("--compare-input", p)))
+        .collect();
+    let outputs: Vec<(&str, &std::path::Path)> = std::iter::once(("--out", out))
+        .chain(harmonized_out.map(|p| ("--harmonized-out", p)))
+        .collect();
+
+    for &(out_flag, out_path) in &outputs {
+        for &(in_flag, in_path) in &inputs {
+            if same_resolved_path(out_path, in_path) {
+                anyhow::bail!(
+                    "mic-audit refused to overwrite {in_flag} ({}) with {out_flag} ({}); choose a distinct output path",
+                    in_path.display(),
+                    out_path.display()
+                );
+            }
+        }
+    }
+    if let Some(harm_path) = harmonized_out
+        && same_resolved_path(out, harm_path)
+    {
+        anyhow::bail!(
+            "mic-audit refused to write --out ({}) and --harmonized-out ({}) to the same file; choose distinct output paths",
+            out.display(),
+            harm_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn mic_audit_cmd(
+    input: &std::path::Path,
+    out: &std::path::Path,
+    compare_input: Option<&std::path::Path>,
+    ecoff: Option<f64>,
+    sigma_lab: f64,
+    harmonized_out: Option<&std::path::Path>,
+    scale_factors: Vec<f64>,
+) -> Result<()> {
+    check_mic_audit_output_paths(input, out, compare_input, harmonized_out)?;
+    let records = grm::mic_forensics::read_audit_records(input)?;
+    let compare_records = compare_input
+        .map(grm::mic_forensics::read_audit_records)
+        .transpose()?;
+    let cfg = grm::mic_forensics::AuditConfig {
+        candidate_scale_factors: scale_factors,
+        ecoff_mg_l: ecoff,
+        sigma_lab,
+        ..Default::default()
+    };
+    let report =
+        grm::mic_forensics::run_forensics_audit(&records, compare_records.as_deref(), &cfg)?;
+    grm::mic_forensics::write_forensics_report(out, &report)?;
+    if let Some(harm_path) = harmonized_out {
+        let harmonized = grm::mic_forensics::harmonize_mic_records(&records, &report);
+        grm::mic_forensics::write_harmonized_tsv(harm_path, &harmonized)?;
+    }
+    let s = &report.summary;
+    eprintln!(
+        "mic-audit: {} records across {} strata -> clean={} (disc_zones={}, scale_shifts={}, ordinal_sir={}, implicit_ceilings={}, i_collapse={}) written to {}",
+        s.total_records,
+        s.strata_audited,
+        s.clean,
+        s.disc_zone_findings,
+        s.scale_multiplier_findings,
+        s.ordinal_sir_findings,
+        s.implicit_ceiling_findings,
+        s.intermediate_collapse_detected,
+        out.display()
+    );
+    Ok(())
 }
 
 fn dedup_cmd(what: Dedup) -> Result<()> {
@@ -1604,6 +2176,34 @@ fn parse_block_width(raw: &str) -> std::result::Result<usize, String> {
             grm::matrix::REVIEWED_COLUMNS
         ))
     }
+}
+
+fn parse_bundle_band(raw: &str) -> std::result::Result<f64, String> {
+    let band: f64 = raw
+        .parse()
+        .map_err(|_| format!("near-tie band must be a number, not {raw:?}"))?;
+    grm::learn::bundle_report::validate_band(band).map_err(|e| e.to_string())
+}
+
+fn bundle_report_cmd(input: &std::path::Path, out: &std::path::Path) -> Result<()> {
+    let report = grm::learn::bundle_report::run_standalone(input, out)?;
+    let n_bundles = report
+        .report
+        .as_ref()
+        .map(|r| r.exact_bundles.len())
+        .or_else(|| {
+            report
+                .learners
+                .as_ref()
+                .map(|ls| ls.iter().map(|l| l.report.exact_bundles.len()).sum())
+        })
+        .unwrap_or(0);
+    eprintln!(
+        "bundle report written to {} ({n_bundles} exact bundles, tie_sensitivity={})",
+        out.display(),
+        report.tie_sensitivity_summary.is_some()
+    );
+    Ok(())
 }
 
 /// Count, structure, and matrix at `k`, each rerun only when `stale_stages`
@@ -2010,6 +2610,7 @@ fn learn_fold_file(
     fold_out: &std::path::Path,
     force: bool,
     screened_features: usize,
+    study_file: Option<&std::path::Path>,
 ) -> Result<()> {
     let [slug] = species else {
         anyhow::bail!(
@@ -2022,8 +2623,9 @@ fn learn_fold_file(
         screened_features,
         ..Default::default()
     };
-    let written =
-        grm::analysis::evaluate_fold_file(layout, slug, fold_file, fold_out, force, &cfg)?;
+    let written = grm::analysis::evaluate_fold_file_with_studies(
+        layout, slug, fold_file, fold_out, force, &cfg, study_file,
+    )?;
     if grm::learn::settings::trials().is_some() {
         eprintln!(
             "{slug}: settings trials written, the last to {}",
@@ -2041,6 +2643,7 @@ fn learn_fold_file(
 /// refuses `--seed` beside `--fold-file`). Ends with lines of its own, which
 /// do not begin with the release line `learn_end_line` writes.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
 fn learn_mic(
     layout: &Layout,
     species: &[String],
@@ -2054,8 +2657,40 @@ fn learn_mic(
     program: Option<&grm::analysis::MicProgramConfig>,
     arms: &[MicArmArg],
 ) -> Result<()> {
+    learn_mic_with_tobit(
+        layout,
+        species,
+        only,
+        force,
+        screened_features,
+        seed,
+        fold_file,
+        exp_mic_out,
+        exp_mic_groups,
+        program,
+        None,
+        arms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn learn_mic_with_tobit(
+    layout: &Layout,
+    species: &[String],
+    only: &[String],
+    force: bool,
+    screened_features: usize,
+    seed: u64,
+    fold_file: Option<(&std::path::Path, &std::path::Path)>,
+    exp_mic_out: Option<&std::path::Path>,
+    exp_mic_groups: Option<&std::path::Path>,
+    program: Option<&grm::analysis::MicProgramConfig>,
+    tobit_re: Option<&grm::analysis::MicTobitReConfig>,
+    arms: &[MicArmArg],
+) -> Result<()> {
     let arms: Vec<grm::learn::micplan::Arm> = arms.iter().map(|&a| a.into()).collect();
     grm::analysis::validate_mic_program_config(&arms, program)?;
+    grm::analysis::validate_mic_tobit_re_config(&arms, tobit_re)?;
     let cfg = learn_config(
         screened_features,
         seed,
@@ -2070,7 +2705,7 @@ fn learn_mic(
             );
         };
         grm::species::ensure_selection_counted(layout, slug)?;
-        let written = grm::analysis::mic_plan_fold_file_with_options(
+        let written = grm::analysis::mic_plan_fold_file_with_tobit_options(
             layout,
             slug,
             file,
@@ -2080,6 +2715,7 @@ fn learn_mic(
             &arms,
             exp_mic_groups,
             program,
+            tobit_re,
         )?;
         eprintln!("{slug}: MIC plan result written to {}", written.display());
         return Ok(());
@@ -2090,8 +2726,8 @@ fn learn_mic(
         grm::species::ensure_selection_counted(layout, slug)?;
     }
     for slug in species {
-        let written = grm::analysis::mic_plan_species_with_options(
-            layout, slug, only, force, &cfg, &arms, out, program,
+        let written = grm::analysis::mic_plan_species_with_tobit_options(
+            layout, slug, only, force, &cfg, &arms, out, program, tobit_re,
         )?;
         eprintln!(
             "{slug}: {} MIC plan results written to {}",
@@ -2134,6 +2770,68 @@ fn learn_cohorts(
             out.display()
         );
     }
+    Ok(())
+}
+
+/// `grm learn --exp-delta-mic`: runs the sister-clade interval-censored ΔMIC
+/// test across independent origins on each dataset's curated MIC cohort and
+/// writes `<out>/<dataset>.delta_mic.json`.
+#[allow(clippy::too_many_arguments)]
+fn learn_delta_mic(
+    layout: &Layout,
+    species: &[String],
+    only: &[String],
+    force: bool,
+    screened_features: usize,
+    seed: u64,
+    out: &std::path::Path,
+    tree: Option<&std::path::Path>,
+    lab_file: Option<&std::path::Path>,
+) -> Result<()> {
+    // Validate external files before checking or reading the data root.
+    if let Some(path) = tree {
+        grm::learn::phylogeny::load_newick(path)?;
+    }
+    if let Some(path) = lab_file {
+        grm::learn::delta_mic_sister::load_lab_file(path)?;
+    }
+    let cfg = learn_config(
+        screened_features,
+        seed,
+        None,
+        grm::learn::tie::TieRule::Float,
+    );
+    for slug in species {
+        grm::species::ensure_selection_counted(layout, slug)?;
+    }
+    for slug in species {
+        let written =
+            grm::analysis::delta_mic_species(layout, slug, only, force, &cfg, out, tree, lab_file)?;
+        eprintln!(
+            "{slug}: {} delta-mic results written to {}",
+            written.len(),
+            out.display()
+        );
+    }
+    Ok(())
+}
+
+/// `grm delta-mic`: standalone sister-clade ΔMIC analysis on a JSON bundle.
+fn delta_mic_standalone(
+    input: &std::path::Path,
+    tree: Option<&std::path::Path>,
+    out: &std::path::Path,
+) -> Result<()> {
+    let report = grm::learn::delta_mic_sister::run_standalone_file(input, tree, out)?;
+    eprintln!(
+        "delta-mic: {} findings ({} features tested across {} origins, {} tips, tree={}) written to {}",
+        report.report.findings.len(),
+        report.report.n_features_tested,
+        report.report.n_origins_tested,
+        report.n_tips,
+        report.tree_source,
+        out.display()
+    );
     Ok(())
 }
 
@@ -2447,10 +3145,22 @@ fn parse_non_empty(s: &str) -> std::result::Result<String, String> {
     }
 }
 
+fn parse_unit_alpha(s: &str) -> std::result::Result<f64, String> {
+    let v: f64 = s.parse().map_err(|e| format!("invalid float {s:?}: {e}"))?;
+    if v.is_finite() && v > 0.0 && v < 1.0 {
+        Ok(v)
+    } else {
+        Err(format!(
+            "alpha must be finite and strictly between 0 and 1, got {v}"
+        ))
+    }
+}
+
 /// Turns the C3 input arm on (`input_arms::enable`), after checking what
-/// clap cannot: one species, and the C9 writer with no inner fit unless the
-/// arm is `program` (`input_arm_inner`), whose inner fits are then named for
-/// it (`inner_pick::name_arm`).
+/// clap cannot: one species, and when paired with `--exp-pick` (not
+/// `--exp-settings`) the C9 writer with no inner fit unless the arm is
+/// `program` (`input_arm_inner`), whose inner fits are then named for it
+/// (`inner_pick::name_arm`).
 #[allow(clippy::too_many_arguments)]
 fn enable_input_arm(
     species: &[String],
@@ -2461,6 +3171,7 @@ fn enable_input_arm(
     rows: ProgramRowsArg,
     pick_dir: Option<&std::path::Path>,
     pick_inner: usize,
+    settings_out: Option<&std::path::Path>,
 ) -> Result<()> {
     use grm::input_arms::{Arm, Column, Rows, Settings};
     anyhow::ensure!(
@@ -2475,7 +3186,16 @@ fn enable_input_arm(
         InputArmArg::K31Aa => Arm::K31Aa,
         InputArmArg::Unitigs => Arm::Unitigs,
     };
-    let inner_arm = input_arm_inner(arm, pick_inner)?;
+    let (out, inner_arm) = match (pick_dir, settings_out) {
+        (Some(dir), None) => (dir.to_path_buf(), input_arm_inner(arm, pick_inner)?),
+        (None, Some(dir)) => (dir.to_path_buf(), None),
+        (Some(_), Some(_)) => {
+            anyhow::bail!("--exp-inputs cannot run with both --exp-pick and --exp-settings")
+        }
+        (None, None) => {
+            anyhow::bail!("--exp-inputs needs --exp-pick or --exp-settings")
+        }
+    };
     let (tables, matrix) = if arm.is_program() {
         (
             Some(
@@ -2508,9 +3228,7 @@ fn enable_input_arm(
             ProgramRowsArg::Amr => Rows::Amr,
             ProgramRowsArg::All => Rows::All,
         },
-        out: pick_dir
-            .context("--exp-inputs needs --exp-pick")?
-            .to_path_buf(),
+        out,
     })?;
     match inner_arm {
         Some(name) => grm::learn::inner_pick::name_arm(name),
@@ -2600,6 +3318,9 @@ enum MicArmArg {
     AftAmr,
     LinearAftAmr,
     AmrPlusK31Resid,
+    Tobit,
+    TobitAmr,
+    TobitRe,
 }
 
 impl From<MicArmArg> for grm::learn::micplan::Arm {
@@ -2613,6 +3334,9 @@ impl From<MicArmArg> for grm::learn::micplan::Arm {
             MicArmArg::AftAmr => Self::AftAmr,
             MicArmArg::LinearAftAmr => Self::LinearAftAmr,
             MicArmArg::AmrPlusK31Resid => Self::AmrPlusK31Resid,
+            MicArmArg::Tobit => Self::Tobit,
+            MicArmArg::TobitAmr => Self::TobitAmr,
+            MicArmArg::TobitRe => Self::TobitRe,
         }
     }
 }
@@ -5523,6 +6247,371 @@ mod tests {
     }
 
     #[test]
+    fn learn_parses_tobit_arms_and_site_quality_flags_and_validates_upfront() {
+        let parse = |rest: &[&str]| {
+            Cli::try_parse_from(["grm", "learn", "--species", "s"].iter().chain(rest))
+        };
+        let Command::Learn {
+            exp_mic,
+            exp_mic_out,
+            exp_mic_program_tables,
+            exp_mic_site_file,
+            exp_mic_quality_file,
+            ..
+        } = parse(&[
+            "--exp-mic",
+            "tobit,tobit-amr,tobit-re",
+            "--exp-mic-out",
+            "o",
+            "--exp-mic-program-tables",
+            "tables",
+            "--exp-mic-site-file",
+            "sites.tsv",
+            "--exp-mic-quality-file",
+            "qual.tsv",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!(
+            exp_mic,
+            vec![MicArmArg::Tobit, MicArmArg::TobitAmr, MicArmArg::TobitRe]
+        );
+        assert_eq!(exp_mic_out, Some("o".into()));
+        assert_eq!(exp_mic_program_tables, Some("tables".into()));
+        assert_eq!(exp_mic_site_file, Some("sites.tsv".into()));
+        assert_eq!(exp_mic_quality_file, Some("qual.tsv".into()));
+
+        // Site and quality flags require --exp-mic.
+        assert!(parse(&["--exp-mic-site-file", "sites.tsv"]).is_err());
+        assert!(parse(&["--exp-mic-quality-file", "qual.tsv"]).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = Layout::new(dir.path().join("data"));
+        let species = ["s".to_string()];
+        let out_dir = dir.path().join("out");
+        let site_file = dir.path().join("sites.tsv");
+        let qual_file = dir.path().join("qual.tsv");
+        std::fs::write(&site_file, "genome_id\tsite\ng1\ts1\n").unwrap();
+        std::fs::write(&qual_file, "genome_id\tquality\ng1\t0\n").unwrap();
+
+        // tobit-amr without --exp-mic-program-tables fails before reading data.
+        let err = learn_mic_with_tobit(
+            &layout,
+            &species,
+            &[],
+            false,
+            10,
+            42,
+            None,
+            Some(&out_dir),
+            None,
+            None,
+            None,
+            &[MicArmArg::TobitAmr],
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("--exp-mic-program-tables"));
+        assert!(!dir.path().join("data").exists());
+
+        // Site/quality files require tobit-re.
+        let re_cfg = grm::analysis::MicTobitReConfig {
+            site_file: Some(site_file.clone()),
+            quality_file: Some(qual_file.clone()),
+        };
+        let err = learn_mic_with_tobit(
+            &layout,
+            &species,
+            &[],
+            false,
+            10,
+            42,
+            None,
+            Some(&out_dir),
+            None,
+            None,
+            Some(&re_cfg),
+            &[MicArmArg::Tobit],
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("tobit-re"));
+        assert!(!dir.path().join("data").exists());
+
+        // Non-existent site file fails upfront.
+        let missing_cfg = grm::analysis::MicTobitReConfig {
+            site_file: Some(dir.path().join("missing_sites.tsv")),
+            quality_file: None,
+        };
+        let err = learn_mic_with_tobit(
+            &layout,
+            &species,
+            &[],
+            false,
+            10,
+            42,
+            None,
+            Some(&out_dir),
+            None,
+            None,
+            Some(&missing_cfg),
+            &[MicArmArg::TobitRe],
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("--exp-mic-site-file"));
+        assert!(!dir.path().join("data").exists());
+    }
+
+    #[test]
+    fn tobit_cli_subcommand_parses_and_writes_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec_path = dir.path().join("spec.json");
+        let out_path = dir.path().join("report.json");
+
+        let mut rows = Vec::new();
+        let mut mic_log2 = Vec::new();
+        let mut censor = Vec::new();
+        let mut site_ids = Vec::new();
+        let mut lineage_ids = Vec::new();
+        let mut quality_codes = Vec::new();
+        let mut fit_mask = Vec::new();
+        let mut val_mask = Vec::new();
+        let mut test_mask = Vec::new();
+        for i in 0..120 {
+            let a = if i % 2 == 0 { 1.0 } else { 0.0 };
+            let b = if i % 3 == 0 { 1.0 } else { 0.0 };
+            let v = -1.0 + 2.0 * a + 2.0 * b + if i % 5 == 0 { 1.0 } else { 0.0 };
+            rows.push(vec![a, b]);
+            if v <= -1.0 {
+                mic_log2.push(-1.0);
+                censor.push("<=");
+            } else if v >= 3.0 {
+                mic_log2.push(2.0);
+                censor.push(">");
+            } else {
+                mic_log2.push(v);
+                censor.push("exact");
+            }
+            site_ids.push(i % 4);
+            lineage_ids.push(i % 6);
+            quality_codes.push(i % 2);
+            fit_mask.push(i < 80);
+            val_mask.push((80..100).contains(&i));
+            test_mask.push(i >= 100);
+        }
+        let spec = serde_json::json!({
+            "mode": "both",
+            "x": rows,
+            "mic_log2": mic_log2,
+            "censor": censor,
+            "fit_mask": fit_mask,
+            "val_mask": val_mask,
+            "test_mask": test_mask,
+            "site_ids": site_ids,
+            "lineage_ids": lineage_ids,
+            "quality_codes": quality_codes,
+            "lambdas": [0.001, 0.1, 1.0],
+            "breakpoints_log2": [-0.5, 0.5, 1.5],
+            "fold_breakpoint_r_above": 1,
+            "feature_names": ["bla", "gyrA"]
+        });
+        std::fs::write(&spec_path, serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
+
+        let cli = Cli::try_parse_from([
+            "grm",
+            "tobit",
+            "--input",
+            spec_path.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        run(cli).unwrap();
+
+        let report: grm::learn::tobit_mic::TobitCliReport =
+            serde_json::from_slice(&std::fs::read(&out_path).unwrap()).unwrap();
+        assert_eq!(report.format, grm::learn::tobit_mic::TOBIT_REPORT_FORMAT);
+        assert_eq!(report.mode, "both");
+        assert_eq!((report.n_samples, report.n_features), (120, 2));
+        let l2 = report.tobit.expect("tobit block");
+        let re = report.tobit_re.expect("tobit_re block");
+        assert!(l2.sigma > 0.0 && l2.test_nll.unwrap().is_finite());
+        assert_eq!(l2.mu_pred.len(), 120);
+        assert_eq!(l2.breakpoint_portability.len(), 4);
+        assert!(re.marginal_sigma > 0.0 && re.test_nll.unwrap().is_finite());
+        assert_eq!(re.mu_population.len(), 120);
+        assert_eq!(re.breakpoint_portability.len(), 4);
+    }
+
+    #[test]
+    fn surveillance_cli_subcommand_parses_and_writes_all_four_layers() {
+        use grm::curate::Censor;
+        use grm::surveillance_pipeline::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let spec_path = dir.path().join("surveillance_spec.json");
+        let out_path = dir.path().join("surveillance_report.json");
+
+        let mut cal = vec![
+            CalibrationSample {
+                observed_log2_mic: -6.0,
+                raw_predicted_log2_mic: -2.0,
+                censor: Censor::AtMost,
+                is_wild_type: true,
+            };
+            5
+        ];
+        cal.push(CalibrationSample {
+            observed_log2_mic: -2.0,
+            raw_predicted_log2_mic: 2.0,
+            censor: Censor::Exact,
+            is_wild_type: false,
+        });
+        cal.push(CalibrationSample {
+            observed_log2_mic: 2.0,
+            raw_predicted_log2_mic: 6.0,
+            censor: Censor::Above,
+            is_wild_type: false,
+        });
+
+        let spec = SurveillanceCliSpec {
+            label: "four-layer-smoke".to_string(),
+            calibration_samples: Some(cal),
+            min_wt_anchor: DEFAULT_MIN_WT_ANCHOR,
+            assembly_loci: Some(vec![
+                AssemblyLocusCall {
+                    locus: "dfr".to_string(),
+                    state: IntactnessState::Intact,
+                    polarity: LocusPolarity::Effector,
+                    promoter_breadth_pct: None,
+                    step_wells: 0.5,
+                },
+                AssemblyLocusCall {
+                    locus: "sul".to_string(),
+                    state: IntactnessState::Intact,
+                    polarity: LocusPolarity::Effector,
+                    promoter_breadth_pct: None,
+                    step_wells: 0.5,
+                },
+                AssemblyLocusCall {
+                    locus: "tet(M)".to_string(),
+                    state: IntactnessState::Intact,
+                    polarity: LocusPolarity::Effector,
+                    promoter_breadth_pct: Some(60.0),
+                    step_wells: 4.0,
+                },
+            ]),
+            epistasis_rules: None,
+            private_burden: None,
+            min_promoter_breadth_pct: DEFAULT_MIN_PROMOTER_BREADTH_PCT,
+            raw_read_triage: Some(RawReadTriageInput {
+                platform: RawReadPlatform::IlluminaShortRead,
+                qc: HousekeepingQc {
+                    core_depth: 22.0,
+                    neg_ctrl_cn: 1.05,
+                    hk_lof_count: 0,
+                    hk_minor_sites: 0,
+                },
+                loci: vec![RawReadLocusEvidence {
+                    locus: "qnrB19".to_string(),
+                    polarity: LocusPolarity::Effector,
+                    assembly_state: IntactnessState::Absent,
+                    raw_breadth_5x_pct: 100.0,
+                    short_read_cn: 50.2,
+                    ont_read_cn: None,
+                    replicon_len_kb: Some(2.7),
+                    ont_multicopy_reads: 0,
+                    ont_pct_with_is26: None,
+                    minor_allele_af: None,
+                    minor_allele_alt_reads: 0,
+                    raw_internal_stop_or_frameshift: false,
+                    raw_promoter_breadth_pct: None,
+                }],
+            }),
+            historical_series: Some(vec![
+                YearCohortPoint {
+                    year: 2015,
+                    n_isolates: 500,
+                    wt_median_log2_mic: -6.0,
+                    pct_cal_elev_ge2_5w: 3.0,
+                    pct_stepping_stone: 3.0,
+                    pct_high_state: 0.2,
+                    pct_binary_r: 0.4,
+                },
+                YearCohortPoint {
+                    year: 2016,
+                    n_isolates: 500,
+                    wt_median_log2_mic: -6.0,
+                    pct_cal_elev_ge2_5w: 3.2,
+                    pct_stepping_stone: 3.1,
+                    pct_high_state: 0.2,
+                    pct_binary_r: 0.4,
+                },
+                YearCohortPoint {
+                    year: 2017,
+                    n_isolates: 500,
+                    wt_median_log2_mic: -6.0,
+                    pct_cal_elev_ge2_5w: 3.1,
+                    pct_stepping_stone: 3.0,
+                    pct_high_state: 0.3,
+                    pct_binary_r: 0.5,
+                },
+                YearCohortPoint {
+                    year: 2018,
+                    n_isolates: 500,
+                    wt_median_log2_mic: -6.0,
+                    pct_cal_elev_ge2_5w: 12.5,
+                    pct_stepping_stone: 11.8,
+                    pct_high_state: 0.6,
+                    pct_binary_r: 0.9,
+                },
+            ]),
+            surveillance_config: TwoSidewaysConfig::default(),
+        };
+        std::fs::write(&spec_path, serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
+
+        let cli = Cli::try_parse_from([
+            "grm",
+            "surveillance",
+            "--input",
+            spec_path.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Surveillance { input, out } => run_surveillance(&input, &out).unwrap(),
+            _ => panic!("expected Command::Surveillance"),
+        }
+
+        let report: SurveillanceCliReport =
+            serde_json::from_slice(&std::fs::read(&out_path).unwrap()).unwrap();
+        assert_eq!(report.format, SURVEILLANCE_PIPELINE_FORMAT);
+        assert_eq!(
+            report
+                .layer1_calibration
+                .as_ref()
+                .unwrap()
+                .wt_recalibrated
+                .ea_pct,
+            100.0
+        );
+        assert_eq!(
+            report.layer2_assembly.as_ref().unwrap().triggered_epistasis,
+            vec!["tmp_smx_dfr_x_sul_and_gate"]
+        );
+        assert_eq!(
+            report.layer3_raw_read.as_ref().unwrap().primary_mechanism,
+            RawReadMechanism::UnassembledDroppedPlasmid
+        );
+        assert_eq!(
+            report.layer4_surveillance.as_ref().unwrap().yearly[3].state,
+            SurveillanceAlertState::ConfirmedWave
+        );
+    }
+
+    #[test]
     fn learn_takes_the_cohort_experiment_only_with_an_output_and_no_other_experiment() {
         let parse = |rest: &[&str]| {
             Cli::try_parse_from(["grm", "learn", "--species", "s"].iter().chain(rest))
@@ -5642,6 +6731,7 @@ mod tests {
             &dir.path().join("o"),
             false,
             DEFAULT_SCREENED_FEATURES,
+            None,
         )
         .unwrap_err();
         assert_eq!(
@@ -5735,8 +6825,10 @@ mod tests {
     }
 
     /// The C5 experiment's flags are off by default, need `--force` as
-    /// `--exp-inputs` does, `--exp-settings` needs `--fold-file`, and each
-    /// is refused beside the flags it cannot stand with, in either order.
+    /// `--exp-inputs` does, `--exp-settings` needs `--fold-file`, stands
+    /// beside `--exp-inputs` (without `--exp-pick`) and `--exp-study-file`,
+    /// and each is refused beside the flags it cannot stand with, in either
+    /// order.
     #[test]
     fn learn_takes_the_settings_flags_only_with_force_and_alone() {
         let parse = |args: &[&str]| {
@@ -5745,18 +6837,94 @@ mod tests {
         };
         let Command::Learn {
             exp_settings,
+            exp_study_file,
             exp_settings_folds,
             ..
         } = parse(&[]).unwrap().command
         else {
             panic!("parsed another command");
         };
-        assert_eq!((exp_settings, exp_settings_folds), (None, None));
+        assert_eq!(
+            (exp_settings, exp_study_file, exp_settings_folds),
+            (None, None, None)
+        );
         let file = ["--fold-file", "f.json", "--fold-out", "o"];
         let trials = ["--exp-settings", "s.json"];
         let folds = ["--exp-settings-folds", "d"];
         let ok = [
             [&file[..], &trials[..], &["--force"][..]].concat(),
+            [
+                &file[..],
+                &trials[..],
+                &["--force", "--exp-study-file", "studies.tsv"][..],
+            ]
+            .concat(),
+            [
+                &file[..],
+                &trials[..],
+                &[
+                    "--force",
+                    "--exp-inputs",
+                    "program",
+                    "--exp-program-tables",
+                    "t",
+                ][..],
+            ]
+            .concat(),
+            [
+                &file[..],
+                &trials[..],
+                &[
+                    "--force",
+                    "--exp-inputs",
+                    "k31-program",
+                    "--exp-program-tables",
+                    "t",
+                    "--exp-program-column",
+                    "subclass",
+                    "--exp-program-rows",
+                    "all",
+                    "--exp-study-file",
+                    "studies.jsonl",
+                ][..],
+            ]
+            .concat(),
+            [
+                &file[..],
+                &trials[..],
+                &[
+                    "--force",
+                    "--exp-inputs",
+                    "k31-counts",
+                    "--exp-input-matrix",
+                    "m",
+                ][..],
+            ]
+            .concat(),
+            [
+                &file[..],
+                &trials[..],
+                &[
+                    "--force",
+                    "--exp-inputs",
+                    "k31-aa",
+                    "--exp-input-matrix",
+                    "m",
+                ][..],
+            ]
+            .concat(),
+            [
+                &file[..],
+                &trials[..],
+                &[
+                    "--force",
+                    "--exp-inputs",
+                    "unitigs",
+                    "--exp-input-matrix",
+                    "m",
+                ][..],
+            ]
+            .concat(),
             [&folds[..], &["--force"][..]].concat(),
             [&folds[..], &["--force", "--seed", "43"][..]].concat(),
             [
@@ -5773,6 +6941,25 @@ mod tests {
             [&trials[..], &["--force"][..]].concat(),
             [&file[..], &trials[..]].concat(),
             folds.to_vec(),
+            vec!["--exp-study-file", "studies.tsv"],
+            [
+                &file[..],
+                &["--force", "--exp-study-file", "studies.tsv"][..],
+            ]
+            .concat(),
+            [
+                &file[..],
+                &trials[..],
+                &["--exp-inputs", "k31-program", "--exp-program-tables", "t"][..],
+            ]
+            .concat(),
+            vec![
+                "--force",
+                "--exp-inputs",
+                "k31-program",
+                "--exp-program-tables",
+                "t",
+            ],
         ] {
             let error = parse(&missing)
                 .err()
@@ -5824,6 +7011,16 @@ mod tests {
                 );
             }
         }
+        // `--exp-settings-folds` still refuses `--exp-inputs` even without `--exp-pick`.
+        let folds_inputs = [
+            &base_folds[..],
+            &["--exp-inputs", "k31-program", "--exp-program-tables", "t"][..],
+        ]
+        .concat();
+        assert_eq!(
+            parse(&folds_inputs).err().map(|e| e.kind()),
+            Some(clap::error::ErrorKind::ArgumentConflict)
+        );
         let both = [&base_trials[..], &folds[..]].concat();
         assert_eq!(
             parse(&both).err().map(|e| e.kind()),
@@ -7929,6 +9126,1578 @@ mod tests {
                 }
             }
         }
+    }
+
+    // --- Integrated v16 burden CLI tests ---
+    /// `--exp-burden` is off unless given, works on both drawn and
+    /// `--fold-file` runs, gates `--exp-burden-units` and `--exp-burden-alpha`,
+    /// validates alpha in (0, 1), and conflicts with fit-altering experiments.
+    #[test]
+    fn learn_takes_the_burden_flags_only_when_asked() {
+        use clap::error::ErrorKind::{ArgumentConflict, MissingRequiredArgument, ValueValidation};
+        let parse = |args: &[&str]| Cli::try_parse_from(args.iter().copied());
+        let Command::Learn {
+            exp_burden,
+            exp_burden_units,
+            exp_burden_alpha,
+            ..
+        } = parse(&["grm", "learn", "--species", "s"]).unwrap().command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!(exp_burden, None);
+        assert_eq!(exp_burden_units, None);
+        assert_eq!(exp_burden_alpha, 0.05);
+
+        let Command::Learn {
+            exp_burden,
+            exp_burden_units,
+            exp_burden_alpha,
+            ..
+        } = parse(&[
+            "grm",
+            "learn",
+            "--species",
+            "s",
+            "--exp-burden",
+            "burden-out",
+            "--exp-burden-units",
+            "units.json",
+            "--exp-burden-alpha",
+            "0.01",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!(exp_burden, Some(PathBuf::from("burden-out")));
+        assert_eq!(exp_burden_units, Some(PathBuf::from("units.json")));
+        assert_eq!(exp_burden_alpha, 0.01);
+
+        assert!(
+            parse(&[
+                "grm",
+                "learn",
+                "--species",
+                "s",
+                "--fold-file",
+                "f.json",
+                "--fold-out",
+                "o",
+                "--exp-burden",
+                "burden-out",
+            ])
+            .is_ok()
+        );
+
+        let kind = |args: &[&str]| parse(args).err().map(|e| e.kind());
+        assert_eq!(
+            kind(&[
+                "grm",
+                "learn",
+                "--species",
+                "s",
+                "--exp-burden-units",
+                "u.json"
+            ]),
+            Some(MissingRequiredArgument)
+        );
+        assert_eq!(
+            kind(&[
+                "grm",
+                "learn",
+                "--species",
+                "s",
+                "--exp-burden-alpha",
+                "0.01"
+            ]),
+            Some(MissingRequiredArgument)
+        );
+        for bad_alpha in ["0.0", "1.0", "-0.05", "1.5", "NaN"] {
+            assert_eq!(
+                kind(&[
+                    "grm",
+                    "learn",
+                    "--species",
+                    "s",
+                    "--exp-burden",
+                    "out",
+                    "--exp-burden-alpha",
+                    bad_alpha,
+                ]),
+                Some(ValueValidation),
+                "alpha {bad_alpha}"
+            );
+        }
+        for other in [
+            &["--learner-seed", "7"][..],
+            &["--exp-tie-rule", "exact"][..],
+            &["--exp-tie-trace", "t.jsonl"][..],
+            &["--exp-tie-out", "x"][..],
+            &["--exp-null-refit", "n"][..],
+            &["--exp-mic", "released"][..],
+            &["--exp-cohort", "c", "--exp-cohort-out", "co"][..],
+            &[
+                "--exp-inputs",
+                "program",
+                "--exp-program-tables",
+                "pt",
+                "--exp-pick",
+                "p",
+                "--force",
+            ][..],
+            &["--exp-screen", "cmh", "--exp-pick", "p", "--force"][..],
+            &["--exp-floor", "3", "--exp-pick", "p", "--force"][..],
+            &[
+                "--fold-file",
+                "f.json",
+                "--fold-out",
+                "o",
+                "--exp-settings",
+                "s.json",
+                "--force",
+            ][..],
+        ] {
+            let mut args = vec!["grm", "learn", "--species", "s", "--exp-burden", "bout"];
+            args.extend_from_slice(other);
+            assert_eq!(kind(&args), Some(ArgumentConflict), "{other:?}");
+        }
+    }
+
+    /// End-to-end CLI integration test for `grm burden --input <SPEC_JSON> --out <REPORT_JSON>`.
+    #[test]
+    fn burden_cli_runs_spec_and_writes_report_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec_path = dir.path().join("spec.json");
+        let out_path = dir.path().join("nested").join("report.json");
+
+        // Synthetic 200-sample cohort with rare LoF unit 0, familiar feature,
+        // copy-number locus, and train/test split.
+        let n = 200usize;
+        let clusters: Vec<u32> = (0..n).map(|i| (i % 5) as u32).collect();
+        let train_mask: Vec<bool> = (0..n).map(|i| i % 5 != 0).collect();
+        let test_mask: Vec<bool> = train_mask.iter().map(|&t| !t).collect();
+        let mut carriers: Vec<Vec<usize>> = Vec::new();
+        let mut unit_of_site: Vec<u32> = Vec::new();
+        let mut hit0 = vec![false; n];
+        // 16 non-overlapping rare LoF sites in unit 0 hitting 2 isolates each.
+        for s in 0..16 {
+            let a = s * 6;
+            let b = s * 6 + 1;
+            hit0[a] = true;
+            hit0[b] = true;
+            carriers.push(vec![a, b]);
+            unit_of_site.push(0);
+        }
+        // Null unit 1.
+        for s in 0..8 {
+            carriers.push(vec![100 + s * 2, 100 + s * 2 + 1]);
+            unit_of_site.push(1);
+        }
+        let fam_a: Vec<f64> = (0..n).map(|i| f64::from(u8::from(i % 4 == 0))).collect();
+        let copy: Vec<f64> = (0..n).map(|i| if i % 4 == 0 { 4.0 } else { 0.0 }).collect();
+        let resistant: Vec<bool> = (0..n).map(|i| hit0[i] || fam_a[i] == 1.0).collect();
+
+        let spec = serde_json::json!({
+            "resistant": resistant,
+            "clusters": clusters,
+            "train_mask": train_mask,
+            "test_mask": test_mask,
+            "lof": {
+                "n_units": 2,
+                "unit_names": ["causal_gene", "null_gene"],
+                "sites": { "carriers": carriers },
+                "unit_of_site": unit_of_site,
+                "max_site_frequency": 0.5
+            },
+            "copy_number": [
+                { "name": "amp_a", "copy": copy }
+            ],
+            "familiar": [
+                { "name": "fam_a", "values": fam_a }
+            ],
+            "burden_config": { "min_carriers": 3 },
+            "neighborhood_config": { "min_cell": 3 }
+        });
+        std::fs::write(&spec_path, serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
+
+        run(Cli::try_parse_from([
+            "grm",
+            "burden",
+            "--input",
+            spec_path.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+        ])
+        .unwrap())
+        .unwrap();
+
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&out_path).unwrap()).unwrap();
+        assert_eq!(
+            report["contract"],
+            grm::learn::burden_neighborhood::CONTRACT
+        );
+        assert_eq!(report["samples"], n);
+        assert_eq!(report["train_samples"], 160);
+        assert_eq!(report["test_samples"], 40);
+        assert_eq!(report["copy_number_loci"], serde_json::json!(["amp_a"]));
+        assert!(
+            report["burden_scan"]["declared_units"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!(0))
+        );
+        assert!(report["silencing_model"]["r_global"].is_f64());
+        let held = &report["held_out"];
+        assert_eq!(held["n"], 40);
+        assert_eq!(held["samples"].as_array().unwrap().len(), 40);
+        assert!(held["abstention_rate"].as_f64().is_some());
+        assert!(held["all_metrics"]["auroc"].as_f64().unwrap() > 0.85);
+    }
+
+    // --- Integrated v16 delta-mic CLI tests ---
+    #[test]
+    fn learn_parses_exp_delta_mic_flags_and_enforces_conflicts() {
+        let parse = |rest: &[&str]| {
+            Cli::try_parse_from(["grm", "learn", "--species", "s"].iter().chain(rest))
+        };
+        // Off by default.
+        let Command::Learn {
+            exp_delta_mic,
+            exp_tree,
+            exp_lab_file,
+            ..
+        } = parse(&[]).unwrap().command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!((exp_delta_mic, exp_tree, exp_lab_file), (None, None, None));
+
+        let Command::Learn {
+            exp_delta_mic,
+            exp_tree,
+            exp_lab_file,
+            force,
+            only,
+            ..
+        } = parse(&[
+            "--exp-delta-mic",
+            "out_dm",
+            "--exp-tree",
+            "species.nwk",
+            "--exp-lab-file",
+            "labs.tsv",
+            "--only",
+            "meropenem",
+            "--force",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!(exp_delta_mic, Some("out_dm".into()));
+        assert_eq!(exp_tree, Some("species.nwk".into()));
+        assert_eq!(exp_lab_file, Some("labs.tsv".into()));
+        assert!(force);
+        assert_eq!(only, vec!["meropenem"]);
+
+        for bad in [
+            &["--exp-tree", "t.nwk"][..],
+            &["--exp-lab-file", "labs.tsv"],
+            &[
+                "--exp-delta-mic",
+                "o",
+                "--exp-mic",
+                "released",
+                "--exp-mic-out",
+                "m",
+            ],
+            &[
+                "--exp-delta-mic",
+                "o",
+                "--fold-file",
+                "f",
+                "--fold-out",
+                "d",
+            ],
+            &[
+                "--exp-delta-mic",
+                "o",
+                "--exp-cohort",
+                "c",
+                "--exp-cohort-out",
+                "d",
+            ],
+            &["--exp-delta-mic", "o", "--exp-pick", "p"],
+            &["--exp-delta-mic", "o", "--save-models", "m", "--force"],
+            &["--exp-delta-mic", "o", "--exp-tie-rule", "exact"],
+            &["--exp-delta-mic", "o", "--exp-null-refit", "r"],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn delta_mic_subcommand_parses_required_and_optional_flags() {
+        let Command::DeltaMic { input, out, tree } = Cli::try_parse_from([
+            "grm",
+            "delta-mic",
+            "--input",
+            "spec.json",
+            "--out",
+            "report.json",
+            "--tree",
+            "tree.nwk",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!(input, PathBuf::from("spec.json"));
+        assert_eq!(out, PathBuf::from("report.json"));
+        assert_eq!(tree, Some(PathBuf::from("tree.nwk")));
+
+        let Command::DeltaMic { tree, .. } = Cli::try_parse_from([
+            "grm",
+            "delta-mic",
+            "--input",
+            "spec.json",
+            "--out",
+            "report.json",
+        ])
+        .unwrap()
+        .command
+        else {
+            panic!("parsed another command");
+        };
+        assert_eq!(tree, None);
+
+        assert!(Cli::try_parse_from(["grm", "delta-mic", "--input", "spec.json"]).is_err());
+        assert!(Cli::try_parse_from(["grm", "delta-mic", "--out", "report.json"]).is_err());
+    }
+
+    // --- Integrated v16 bundle-report CLI tests ---
+    #[test]
+    fn learn_bundle_report_cli_flags_and_conflicts() {
+        use clap::error::ErrorKind::{ArgumentConflict, MissingRequiredArgument, ValueValidation};
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(["grm", "learn", "--species", "s"].iter().chain(extra))
+        };
+
+        // Off by default.
+        let Command::Learn {
+            exp_bundle_report,
+            exp_bundle_band,
+            exp_bundle_tie_check,
+            ..
+        } = parse(&[]).unwrap().command
+        else {
+            panic!("not learn");
+        };
+        assert_eq!(
+            (exp_bundle_report, exp_bundle_band, exp_bundle_tie_check),
+            (None, 0.95, false)
+        );
+
+        // Valid combinations, including all four bands and --fold-file.
+        for band in ["0.975", "0.95", "0.90", "0.85"] {
+            let Command::Learn {
+                exp_bundle_report,
+                exp_bundle_band,
+                exp_bundle_tie_check,
+                ..
+            } = parse(&[
+                "--exp-bundle-report",
+                "bundles",
+                "--exp-bundle-band",
+                band,
+                "--exp-bundle-tie-check",
+            ])
+            .unwrap()
+            .command
+            else {
+                panic!("not learn");
+            };
+            assert_eq!(exp_bundle_report, Some(PathBuf::from("bundles")));
+            assert_eq!(exp_bundle_band, band.parse::<f64>().unwrap());
+            assert!(exp_bundle_tie_check);
+        }
+        assert!(
+            parse(&[
+                "--fold-file",
+                "f.json",
+                "--fold-out",
+                "fo",
+                "--exp-bundle-report",
+                "bundles",
+                "--exp-bundle-tie-check",
+            ])
+            .is_ok()
+        );
+
+        // Band and tie-check require --exp-bundle-report.
+        assert_eq!(
+            parse(&["--exp-bundle-band", "0.90"])
+                .err()
+                .map(|e| e.kind()),
+            Some(MissingRequiredArgument)
+        );
+        assert_eq!(
+            parse(&["--exp-bundle-tie-check"]).err().map(|e| e.kind()),
+            Some(MissingRequiredArgument)
+        );
+
+        // Invalid bands fail at parse time.
+        for bad in ["0.5", "1.0", "NaN", "not-a-number"] {
+            assert_eq!(
+                parse(&["--exp-bundle-report", "b", "--exp-bundle-band", bad])
+                    .err()
+                    .map(|e| e.kind()),
+                Some(ValueValidation),
+                "band {bad}"
+            );
+        }
+
+        // Conflicting draw/tie/reportless/non-k31 modes refuse --exp-bundle-report.
+        for conflict in [
+            &["--learner-seed", "7"][..],
+            &["--exp-tie-rule", "exact"][..],
+            &["--exp-tie-rule", "float"][..],
+            &["--exp-tie-trace", "t.jsonl"][..],
+            &["--exp-tie-out", "to"][..],
+            &["--exp-null-refit", "nr.jsonl"][..],
+            &["--exp-pick", "p"][..],
+            &["--exp-mic", "released", "--exp-mic-out", "m"][..],
+            &["--exp-cohort", "c", "--exp-cohort-out", "co"][..],
+            &[
+                "--force",
+                "--exp-pick",
+                "p",
+                "--exp-inputs",
+                "program",
+                "--exp-program-tables",
+                "t",
+            ][..],
+            &["--force", "--exp-pick", "p", "--exp-screen", "cmh"][..],
+            &["--force", "--exp-pick", "p", "--exp-floor", "3"][..],
+            &[
+                "--force",
+                "--fold-file",
+                "f",
+                "--fold-out",
+                "fo",
+                "--exp-settings",
+                "s.json",
+            ][..],
+        ] {
+            let args = [&["--exp-bundle-report", "b"][..], conflict].concat();
+            assert_eq!(
+                parse(&args).err().map(|e| e.kind()),
+                Some(ArgumentConflict),
+                "{conflict:?}"
+            );
+        }
+
+        // --exp-bundle-tie-check conflicts with --exp-tie-* and --exp-null-refit.
+        for conflict in [
+            &["--exp-tie-rule", "exact"][..],
+            &["--exp-tie-rule", "float"][..],
+            &["--exp-tie-trace", "t.jsonl"][..],
+            &["--exp-tie-out", "to"][..],
+            &["--exp-null-refit", "nr.jsonl"][..],
+        ] {
+            let args = [
+                &["--exp-bundle-report", "b", "--exp-bundle-tie-check"][..],
+                conflict,
+            ]
+            .concat();
+            assert_eq!(
+                parse(&args).err().map(|e| e.kind()),
+                Some(ArgumentConflict),
+                "{conflict:?}"
+            );
+        }
+    }
+
+    /// Default `grm learn` without `--exp-bundle-report` is unchanged, and
+    /// enabling `--exp-bundle-report` writes valid companion JSON without
+    /// modifying the rev14 dataset report (neither on fresh fit nor when
+    /// running against a current saved report without `--force`).
+    #[test]
+    fn learn_default_unchanged_and_exp_bundle_report_preserves_rev14() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let (layout_a, _) = replay_fixture(dir_a.path());
+        let (layout_b, _) = replay_fixture(dir_b.path());
+        let run_in = |root: &Path, args: &[&str]| {
+            let all = [&["grm", "--data", root.to_str().unwrap()][..], args].concat();
+            run(Cli::try_parse_from(all).unwrap()).unwrap();
+        };
+        for root in [dir_a.path(), dir_b.path()] {
+            run_in(root, &["count", "--species", SLUG]);
+            run_in(root, &["structure", "--species", SLUG]);
+            run_in(root, &["matrix", "--species", SLUG]);
+        }
+
+        let dataset = format!("{SLUG}__fixturemycin");
+        let report_a_path = layout_a.results_dir(SLUG).join(format!("{dataset}.json"));
+        let report_b_path = layout_b.results_dir(SLUG).join(format!("{dataset}.json"));
+        let bundle_dir = dir_b.path().join("bundles");
+
+        // Run A: default `grm learn` without --exp-bundle-report.
+        run_in(dir_a.path(), &["learn", "--species", SLUG]);
+        // Run B: `grm learn --exp-bundle-report <OUT_DIR>`.
+        run_in(
+            dir_b.path(),
+            &[
+                "learn",
+                "--species",
+                SLUG,
+                "--exp-bundle-report",
+                bundle_dir.to_str().unwrap(),
+            ],
+        );
+
+        let bytes_a = std::fs::read(&report_a_path).unwrap();
+        let bytes_b = std::fs::read(&report_b_path).unwrap();
+        assert_eq!(without_clocks(&bytes_a), without_clocks(&bytes_b));
+        let parsed_b: serde_json::Value = serde_json::from_slice(&bytes_b).unwrap();
+        assert_eq!(parsed_b["evaluation"]["revision"], 14);
+        assert!(!dir_a.path().join("bundles").exists());
+
+        // Inspect written bundle reports for random and final.
+        for scheme in ["random", "final"] {
+            let path = bundle_dir.join(format!("{dataset}.{scheme}-s42.bundles.json"));
+            assert!(path.exists(), "missing {}", path.display());
+            let doc: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(doc["format"], grm::learn::bundle_report::FORMAT);
+            assert_eq!(doc["evaluation_revision"], 14);
+            assert_eq!(doc["dataset"], dataset);
+            assert_eq!(doc["scheme"], scheme);
+            assert_eq!(doc["identifiability_band"], 0.95);
+            assert!(doc["tie_sensitivity_summary"].is_null());
+            let learners = doc["learners"].as_array().unwrap();
+            assert_eq!(learners.len(), 5);
+            for l in learners {
+                let r = &l["report"];
+                assert!(r["exact_bundles"].is_array());
+                for b in r["exact_bundles"].as_array().unwrap() {
+                    assert!(b["identifiable_single_feature"].is_boolean());
+                    assert!(!b["members"].as_array().unwrap().is_empty());
+                }
+                assert!(r["all_named_raw_jaccard"].is_object());
+                assert!(r["all_named_exact_bundle_jaccard"].is_object());
+            }
+        }
+
+        // Re-running with --exp-bundle-report on an already-current report (no --force)
+        // must leave the existing rev14 report byte-for-byte untouched and still write
+        // identical bundle reports.
+        let bundle_dir_2 = dir_a.path().join("bundles_cached");
+        run_in(
+            dir_a.path(),
+            &[
+                "learn",
+                "--species",
+                SLUG,
+                "--exp-bundle-report",
+                bundle_dir_2.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(std::fs::read(&report_a_path).unwrap(), bytes_a);
+        for scheme in ["random", "final"] {
+            let a = std::fs::read(bundle_dir.join(format!("{dataset}.{scheme}-s42.bundles.json")))
+                .unwrap();
+            let b =
+                std::fs::read(bundle_dir_2.join(format!("{dataset}.{scheme}-s42.bundles.json")))
+                    .unwrap();
+            assert_eq!(a, b, "cached vs fresh bundle report differed for {scheme}");
+        }
+    }
+
+    /// Second `grm learn --exp-bundle-report` run without `--force` skips
+    /// re-evaluation when valid bundle outputs already exist, while changing
+    /// `--exp-bundle-band` or passing `--force` rewrites them.
+    #[test]
+    fn learn_bundle_report_skips_reevaluation_when_outputs_exist_without_force() {
+        use grm::learn::bundle_report;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, _) = replay_fixture(dir.path());
+        let data = dir.path().to_str().unwrap();
+        let grm = |args: &[&str]| {
+            let all = [&["grm", "--data", data][..], args].concat();
+            run(Cli::try_parse_from(all).unwrap()).unwrap();
+        };
+        grm(&["count", "--species", SLUG]);
+        grm(&["structure", "--species", SLUG]);
+        grm(&["matrix", "--species", SLUG]);
+
+        let dataset = format!("{SLUG}__fixturemycin");
+        let report_path = layout.results_dir(SLUG).join(format!("{dataset}.json"));
+        let bundle_dir = dir.path().join("bundles");
+        let bundle_arg = bundle_dir.to_str().unwrap();
+
+        // First run writes both the rev14 report and drawn bundle reports.
+        grm(&[
+            "learn",
+            "--species",
+            SLUG,
+            "--exp-bundle-report",
+            bundle_arg,
+        ]);
+        let report_before = std::fs::read(&report_path).unwrap();
+        let schemes = ["random", "final"];
+        let paths: Vec<PathBuf> = schemes
+            .into_iter()
+            .map(|scheme| bundle_dir.join(bundle_report::file_name(&dataset, scheme, 42)))
+            .collect();
+        assert!(bundle_report::outputs_exist_drawn(
+            &bundle_dir,
+            &dataset,
+            42,
+            &schemes
+        ));
+
+        // Stamp a harmless sentinel field into each existing bundle JSON.
+        let stamp_sentinel = |paths: &[PathBuf]| {
+            for path in paths {
+                let mut doc: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                let obj = doc.as_object_mut().unwrap();
+                obj.insert("_skip_sentinel".into(), true.into());
+                std::fs::write(path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+            }
+        };
+        stamp_sentinel(&paths);
+
+        // Second run without --force and matching settings must short-circuit
+        // and leave both the rev14 report and the sentinel-stamped files intact.
+        grm(&[
+            "learn",
+            "--species",
+            SLUG,
+            "--exp-bundle-report",
+            bundle_arg,
+        ]);
+        assert_eq!(std::fs::read(&report_path).unwrap(), report_before);
+        for path in &paths {
+            let doc: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert_eq!(doc["_skip_sentinel"], true, "{}", path.display());
+        }
+
+        // Changing --exp-bundle-band invalidates outputs_exist_drawn and rewrites
+        // the bundle reports even without --force (leaving rev14 report untouched).
+        grm(&[
+            "learn",
+            "--species",
+            SLUG,
+            "--exp-bundle-report",
+            bundle_arg,
+            "--exp-bundle-band",
+            "0.90",
+        ]);
+        assert_eq!(std::fs::read(&report_path).unwrap(), report_before);
+        for path in &paths {
+            let doc: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert!(doc.get("_skip_sentinel").is_none());
+            assert_eq!(doc["identifiability_band"], 0.90);
+        }
+
+        // Re-stamping and passing --force always recomputes and rewrites.
+        stamp_sentinel(&paths);
+        grm(&[
+            "learn",
+            "--species",
+            SLUG,
+            "--force",
+            "--exp-bundle-report",
+            bundle_arg,
+            "--exp-bundle-band",
+            "0.90",
+        ]);
+        for path in &paths {
+            let doc: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert!(doc.get("_skip_sentinel").is_none());
+            assert_eq!(doc["identifiability_band"], 0.90);
+        }
+    }
+
+    /// Synthetic 60-genome species with 12 distinct lineages (so both random
+    /// and lineage 5-fold splits run) and an exact complement pair (`twin_pos`
+    /// in all 30 resistant genomes, `twin_neg` in all 30 susceptible genomes)
+    /// so every tree learner hits tied splits and `BundleDictionary` collapses
+    /// the twin pair into one non-identifiable exact bundle.
+    fn twin_tied_fixture(root: &Path) -> (Layout, Vec<String>) {
+        let layout = fixture(root);
+        let mut rng = ChaCha8Rng::seed_from_u64(97);
+        let random_seq = |rng: &mut ChaCha8Rng, n: usize| -> String {
+            (0..n)
+                .map(|_| b"ACGT"[rng.random_range(0..4)] as char)
+                .collect()
+        };
+        let core = random_seq(&mut rng, 4000);
+        let lineage_cores: Vec<String> = (0..12)
+            .map(|_| {
+                core.bytes()
+                    .map(|b| {
+                        if rng.random_bool(0.03) {
+                            b"ACGT"[rng.random_range(0..4)] as char
+                        } else {
+                            b as char
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let twin_pos = random_seq(&mut rng, 150);
+        let twin_neg = random_seq(&mut rng, 150);
+        let noise: Vec<String> = (0..10).map(|_| random_seq(&mut rng, 100)).collect();
+        let mut draw = ChaCha8Rng::seed_from_u64(101);
+        let ids: Vec<String> = (0..60).map(|i| format!("t{i}")).collect();
+        let mut phenotypes = Vec::new();
+        for (i, id) in ids.iter().enumerate() {
+            // 12 lineages of 5 genomes; within each lineage, even positions are R
+            // and odd positions alternate so every lineage carries both classes
+            // (30 R and 30 S overall).
+            let lineage = i / 5;
+            let resistant = i % 2 == 0;
+            let mut seq = lineage_cores[lineage].clone();
+            seq += "N";
+            seq += if resistant { &twin_pos } else { &twin_neg };
+            for block in &noise {
+                if draw.random_bool(0.5) {
+                    seq += "N";
+                    seq += block;
+                }
+            }
+            let path = bvbrc::fasta_path(&layout.fasta_dir(), id);
+            std::fs::write(path, format!(">c\n{seq}\n")).unwrap();
+            let features = layout.features_dir().join(format!("{id}.json"));
+            ensure_parent(&features).unwrap();
+            std::fs::write(features, "[]").unwrap();
+            let call = if resistant {
+                curate::Call::R
+            } else {
+                curate::Call::S
+            };
+            phenotypes.push(curate::Phenotype {
+                genome_id: id.clone(),
+                species: "Fixture species".into(),
+                antibiotic: "fixturemycin".into(),
+                reported: Some(call),
+                conflict: false,
+                mic: None,
+                mic_spread: 0,
+                label: Some(call),
+                label_from_mic: false,
+                methods: vec![],
+                standards: vec![],
+                n_records: 1,
+                public_mic_call: None,
+                public_mic_atu: None,
+                public_mic_status: None,
+            });
+        }
+        let names: Vec<&str> = ids.iter().map(String::as_str).collect();
+        write_genome_list(&layout, &names);
+        let spec = curate::DatasetSpec {
+            id: format!("{SLUG}__fixturemycin"),
+            species: "Fixture species".into(),
+            species_slug: SLUG.into(),
+            antibiotic: "fixturemycin".into(),
+            drug_class: "fixture class".into(),
+            n_resistant: 30,
+            n_susceptible: 30,
+            n_intermediate: 0,
+            n_with_mic: 0,
+            n_labels_from_mic: 0,
+            breakpoint: None,
+            min_class: 25,
+            selection: None,
+        };
+        std::fs::write(
+            layout.curated().join("datasets.json"),
+            serde_json::to_vec(&[spec]).unwrap(),
+        )
+        .unwrap();
+        let lines: Vec<String> = phenotypes
+            .iter()
+            .map(|p| serde_json::to_string(p).unwrap())
+            .collect();
+        std::fs::write(
+            layout.curated().join("phenotypes.jsonl"),
+            lines.join("\n") + "\n",
+        )
+        .unwrap();
+        std::fs::write(layout.genomes(), "").unwrap();
+        (layout, ids)
+    }
+
+    #[test]
+    fn learn_bundle_report_with_tie_check_on_twin_tied_features_and_fold_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (layout, ids) = twin_tied_fixture(dir.path());
+        let data = dir.path().to_str().unwrap();
+        let grm = |args: &[&str]| {
+            let all = [&["grm", "--data", data][..], args].concat();
+            run(Cli::try_parse_from(all).unwrap()).unwrap();
+        };
+        grm(&["count", "--species", SLUG]);
+        grm(&["structure", "--species", SLUG]);
+        grm(&["matrix", "--species", SLUG]);
+
+        let dataset = format!("{SLUG}__fixturemycin");
+        let report_path = layout.results_dir(SLUG).join(format!("{dataset}.json"));
+
+        // Baseline rev14 report without bundle flags.
+        grm(&["learn", "--species", SLUG]);
+        let baseline_report = std::fs::read(&report_path).unwrap();
+
+        // Forced rerun with --exp-bundle-report and --exp-bundle-tie-check.
+        let bundle_dir = dir.path().join("bundles_tie");
+        grm(&[
+            "learn",
+            "--species",
+            SLUG,
+            "--force",
+            "--exp-bundle-report",
+            bundle_dir.to_str().unwrap(),
+            "--exp-bundle-tie-check",
+        ]);
+
+        // Rev14 report must stay identical (modulo clocks).
+        let after_report = std::fs::read(&report_path).unwrap();
+        assert_eq!(
+            without_clocks(&after_report),
+            without_clocks(&baseline_report)
+        );
+
+        // Both random and lineage outer splits AND final models are written.
+        for scheme in ["random", "lineage"] {
+            let path = bundle_dir.join(format!("{dataset}.{scheme}-s42.bundles.json"));
+            assert!(path.exists(), "missing {}", path.display());
+            let doc: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(doc["scheme"], scheme);
+            assert_eq!(doc["folds"], 5);
+            // Twin complement features appear as a 2-member non-identifiable exact bundle.
+            let cart_bundles = doc["learners"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|l| l["learner"] == "cart")
+                .unwrap()["report"]["exact_bundles"]
+                .as_array()
+                .unwrap();
+            assert!(
+                cart_bundles.iter().any(|b| {
+                    b["members"].as_array().unwrap().len() >= 2
+                        && b["identifiable_single_feature"] == false
+                }),
+                "{scheme}: expected non-identifiable twin complement bundle, got {cart_bundles:?}"
+            );
+            // Tie sensitivity summary is populated cleanly with real split ties.
+            let ts = &doc["tie_sensitivity_summary"];
+            assert!(ts.is_object(), "{scheme}: missing tie_sensitivity_summary");
+            assert_eq!(ts["scheme"], scheme);
+            let ts_learners = ts["learners"].as_array().unwrap();
+            assert_eq!(ts_learners.len(), 5);
+            for learner in ["cart", "rf", "gbt"] {
+                let row = ts_learners
+                    .iter()
+                    .find(|l| l["learner"] == learner)
+                    .unwrap();
+                let orig_ties = &row["original_split_ties"];
+                let exact_ties = &row["exact_split_ties"];
+                assert!(
+                    orig_ties["splits"].as_u64().unwrap() > 0
+                        && orig_ties["tied_splits"].as_u64().unwrap() > 0,
+                    "{scheme} {learner} orig: {orig_ties}"
+                );
+                assert!(
+                    exact_ties["splits"].as_u64().unwrap() > 0
+                        && exact_ties["tied_splits"].as_u64().unwrap() > 0,
+                    "{scheme} {learner} exact: {exact_ties}"
+                );
+            }
+        }
+        let final_path = bundle_dir.join(format!("{dataset}.final-s42.bundles.json"));
+        let final_doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&final_path).unwrap()).unwrap();
+        assert_eq!(final_doc["scheme"], "final");
+        assert_eq!(final_doc["folds"], 1);
+        assert!(final_doc["tie_sensitivity_summary"].is_null());
+
+        // Also test --fold-file (with 1 unused genome) + --exp-bundle-report + --exp-bundle-tie-check.
+        let mut test_folds = vec![Vec::new(); 3];
+        for (idx, id) in ids[..59].iter().enumerate() {
+            test_folds[idx % 3].push(id.clone());
+        }
+        let fold_file = dir.path().join("custom_folds.json");
+        std::fs::write(
+            &fold_file,
+            serde_json::to_vec(&serde_json::json!({
+                "format": "grm-fold-file-v1",
+                "dataset": dataset,
+                "scheme": "twin-fold-split",
+                "test": test_folds,
+                "train": [],
+                "unused": [ids[59]],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let fold_out_plain = dir.path().join("fold_out_plain");
+        let fold_out_bundle = dir.path().join("fold_out_bundle");
+        let ff_bundle_dir = dir.path().join("ff_bundles");
+        grm(&[
+            "learn",
+            "--species",
+            SLUG,
+            "--fold-file",
+            fold_file.to_str().unwrap(),
+            "--fold-out",
+            fold_out_plain.to_str().unwrap(),
+        ]);
+        grm(&[
+            "learn",
+            "--species",
+            SLUG,
+            "--fold-file",
+            fold_file.to_str().unwrap(),
+            "--fold-out",
+            fold_out_bundle.to_str().unwrap(),
+            "--exp-bundle-report",
+            ff_bundle_dir.to_str().unwrap(),
+            "--exp-bundle-tie-check",
+        ]);
+        let plain_ff =
+            std::fs::read(fold_out_plain.join(format!("{dataset}.twin-fold-split.json"))).unwrap();
+        let bundle_ff =
+            std::fs::read(fold_out_bundle.join(format!("{dataset}.twin-fold-split.json"))).unwrap();
+        assert_eq!(without_clocks(&plain_ff), without_clocks(&bundle_ff));
+
+        let bundle_ff_val: serde_json::Value = serde_json::from_slice(&bundle_ff).unwrap();
+        let fold_sha_1 = bundle_ff_val["fold_file_sha256"].as_str().unwrap();
+        let ff_name_1 = grm::learn::bundle_report::assigned_file_name(
+            &dataset,
+            "twin-fold-split",
+            42,
+            fold_sha_1,
+        );
+        let ff_bundle_path = ff_bundle_dir.join(&ff_name_1);
+        let ff_doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ff_bundle_path).unwrap()).unwrap();
+        assert_eq!(ff_doc["scheme"], "twin-fold-split");
+        assert_eq!(ff_doc["folds"], 3);
+        assert_eq!(ff_doc["fold_file_sha256"], fold_sha_1);
+        // The 1 unused genome is masked out of BundleDictionary (59 active samples).
+        assert_eq!(ff_doc["learners"][0]["report"]["fit_samples"], 59);
+        assert_eq!(
+            ff_doc["tie_sensitivity_summary"]["scheme"],
+            "twin-fold-split"
+        );
+        assert!(
+            ff_doc["tie_sensitivity_summary"]["learners"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|l| l["learner"] == "cart")
+                .unwrap()["original_split_ties"]["tied_splits"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
+
+        // A second fold file reusing the same scheme name writes a distinct
+        // hash-suffixed bundle report instead of silently overwriting the first.
+        let mut test_folds_2 = vec![Vec::new(); 3];
+        for (idx, id) in ids[1..60].iter().enumerate() {
+            test_folds_2[idx % 3].push(id.clone());
+        }
+        let fold_file_2 = dir.path().join("custom_folds_2.json");
+        std::fs::write(
+            &fold_file_2,
+            serde_json::to_vec(&serde_json::json!({
+                "format": "grm-fold-file-v1",
+                "dataset": dataset,
+                "scheme": "twin-fold-split",
+                "test": test_folds_2,
+                "train": [],
+                "unused": [ids[0]],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let fold_out_bundle_2 = dir.path().join("fold_out_bundle_2");
+        grm(&[
+            "learn",
+            "--species",
+            SLUG,
+            "--fold-file",
+            fold_file_2.to_str().unwrap(),
+            "--fold-out",
+            fold_out_bundle_2.to_str().unwrap(),
+            "--exp-bundle-report",
+            ff_bundle_dir.to_str().unwrap(),
+        ]);
+        let bundle_ff_2_path = fold_out_bundle_2.join(format!("{dataset}.twin-fold-split.json"));
+        let bundle_ff_2: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&bundle_ff_2_path).unwrap()).unwrap();
+        let fold_sha_2 = bundle_ff_2["fold_file_sha256"].as_str().unwrap();
+        assert_ne!(fold_sha_1, fold_sha_2);
+        let ff_name_2 = grm::learn::bundle_report::assigned_file_name(
+            &dataset,
+            "twin-fold-split",
+            42,
+            fold_sha_2,
+        );
+        assert_ne!(ff_name_1, ff_name_2);
+        let ff_bundle_path_2 = ff_bundle_dir.join(&ff_name_2);
+        assert!(ff_bundle_path.exists());
+        assert!(ff_bundle_path_2.exists());
+        let ff_doc_2: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ff_bundle_path_2).unwrap()).unwrap();
+        assert_eq!(ff_doc_2["fold_file_sha256"], fold_sha_2);
+    }
+
+    #[test]
+    fn standalone_bundle_report_cli_permutation_invariance_tie_check_and_planted_faults() {
+        use rand::seq::SliceRandom;
+        let dir = tempfile::tempdir().unwrap();
+        let run_cli = |input: &Path, out: &Path| {
+            run(Cli::try_parse_from([
+                "grm",
+                "bundle-report",
+                "--input",
+                input.to_str().unwrap(),
+                "--out",
+                out.to_str().unwrap(),
+            ])
+            .unwrap())
+        };
+
+        // 45 samples: f0/f1/f2 are exact aliases (f2 inverted), f3 is a 19/20
+        // near peer, f4 is an identifiable singleton.
+        let n_samples = 45usize;
+        let orig_names = ["kmer_a", "kmer_b", "kmer_c_inv", "kmer_near", "kmer_unique"];
+        let orig_rows: Vec<Vec<u8>> = vec![
+            (0..n_samples)
+                .map(|i| u8::from((1..=20).contains(&i)))
+                .collect(),
+            (0..n_samples)
+                .map(|i| u8::from((1..=20).contains(&i)))
+                .collect(),
+            (0..n_samples)
+                .map(|i| u8::from(!(1..=20).contains(&i)))
+                .collect(),
+            (0..n_samples)
+                .map(|i| u8::from((1..=19).contains(&i)))
+                .collect(),
+            (0..n_samples).map(|i| u8::from(i == 22)).collect(),
+        ];
+
+        // Matched Float vs Exact SplitResult + JSONL trace file.
+        let trace_path = dir.path().join("split_trace.jsonl");
+        let trace_lines = [
+            serde_json::json!({
+                "learner": "cart", "rule": "float",
+                "split_ties": { "basis": "best_exact_gain", "splits": 4, "tied_splits": 3 }
+            }),
+            serde_json::json!({
+                "learner": "cart", "rule": "exact",
+                "split_ties": { "basis": "best_exact_gain", "splits": 4, "tied_splits": 3 }
+            }),
+            serde_json::json!({
+                "learner": "gbt", "objective": "logistic", "rule": "float",
+                "split_ties": { "basis": "same_partition", "splits": 5, "tied_splits": 2 }
+            }),
+        ];
+        std::fs::write(
+            &trace_path,
+            trace_lines
+                .iter()
+                .map(|v| v.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let make_split = |ba: [f64; 5]| {
+            let learners: Vec<serde_json::Value> = grm::learn::eval::LEARNERS
+                .into_iter()
+                .zip(ba)
+                .map(|(name, balanced_accuracy)| {
+                    serde_json::json!({
+                        "learner": name,
+                        "metrics": {
+                            "n": 10, "tp": 4, "fp": 1, "tn": 4, "fn": 1,
+                            "accuracy": balanced_accuracy,
+                            "balanced_accuracy": balanced_accuracy,
+                            "sensitivity": balanced_accuracy,
+                            "specificity": balanced_accuracy,
+                            "precision": balanced_accuracy,
+                            "f1": balanced_accuracy,
+                            "mcc": 0.0, "vme": 0.0, "me": 0.0,
+                            "auroc": null, "auprc": null
+                        },
+                        "fold_balanced_accuracy": [balanced_accuracy, balanced_accuracy],
+                        "roc": [],
+                        "scores": vec![0.5; 10],
+                        "conformal": [],
+                        "fold_complexity": [1.0, 1.0],
+                        "seconds": 0.0
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "scheme": "lineage",
+                "folds": 2,
+                "n_groups": 4,
+                "test_fold": [0, 1, 0, 1, 0, 1, 0, 1, 0, 1],
+                "learners": learners
+            })
+        };
+        let split_orig = make_split([0.5, 0.75, 0.6875, 0.375, 0.25]);
+        let split_exact = make_split([0.5, 0.703125, 0.734375, 0.375, 0.25]);
+
+        let write_and_run = |tag: &str, perm: &[usize]| -> Vec<u8> {
+            let p_names: Vec<&str> = perm.iter().map(|&i| orig_names[i]).collect();
+            let p_rows: Vec<&Vec<u8>> = perm.iter().map(|&i| &orig_rows[i]).collect();
+            let mut inv = vec![0u32; perm.len()];
+            for (new_idx, &old_idx) in perm.iter().enumerate() {
+                inv[old_idx] = new_idx as u32;
+            }
+            // Fold 0 displays [kmer_a, kmer_unique], Fold 1 displays [kmer_c_inv, kmer_unique].
+            let displays = vec![vec![inv[0], inv[4]], vec![inv[2], inv[4]]];
+            let tied = vec![inv[0], inv[1], inv[2], inv[3]];
+            let spec_path = dir.path().join(format!("spec_{tag}.json"));
+            let out_path = dir.path().join(format!("report_{tag}.json"));
+            std::fs::write(
+                &spec_path,
+                serde_json::to_vec_pretty(&serde_json::json!({
+                    "n_samples": n_samples,
+                    "names": p_names,
+                    "matrix_rows": p_rows,
+                    "off_sample": 0,
+                    "tied": tied,
+                    "band": 0.95,
+                    "scheme": "lineage",
+                    "displays": displays,
+                    "tie_sensitivity": {
+                        "original": split_orig,
+                        "exact": split_exact,
+                        "trace_files": ["split_trace.jsonl"]
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            run_cli(&spec_path, &out_path).unwrap();
+            std::fs::read(&out_path).unwrap()
+        };
+
+        let base_bytes = write_and_run("base", &[0, 1, 2, 3, 4]);
+        let base_json: serde_json::Value = serde_json::from_slice(&base_bytes).unwrap();
+        assert_eq!(
+            base_json["format"],
+            grm::learn::bundle_report::STANDALONE_FORMAT
+        );
+        // Raw Jaccard = 1/3 (only kmer_unique shared), exact bundle Jaccard = 1.0!
+        assert!(
+            (base_json["all_named_raw_jaccard"]["mean"].as_f64().unwrap() - 1.0 / 3.0).abs()
+                < 1e-12
+        );
+        assert_eq!(base_json["all_named_exact_bundle_jaccard"]["mean"], 1.0);
+        let bundles = base_json["exact_bundles"].as_array().unwrap();
+        assert_eq!(bundles.len(), 2);
+        let alias_bundle = bundles
+            .iter()
+            .find(|b| b["members"].as_array().unwrap().len() == 3)
+            .unwrap();
+        assert_eq!(alias_bundle["identifiable_single_feature"], false);
+        let unique_bundle = bundles
+            .iter()
+            .find(|b| b["members"] == serde_json::json!(["kmer_unique"]))
+            .unwrap();
+        assert_eq!(unique_bundle["identifiable_single_feature"], true);
+        // Tie sensitivity populated cleanly via trace_files.
+        let ts = &base_json["tie_sensitivity_summary"];
+        assert_eq!(ts["winner_changed"], true);
+        assert_eq!(ts["withhold_decisive_winner"], true);
+        assert_eq!(ts["learners"][1]["original_split_ties"]["tied_splits"], 3);
+        assert_eq!(ts["learners"][1]["exact_split_ties"]["tied_splits"], 3);
+        assert_eq!(ts["learners"][3]["original_split_ties"]["tied_splits"], 2);
+
+        // Permuting matrix rows & names yields byte-identical output JSON!
+        let mut rng = ChaCha8Rng::seed_from_u64(404);
+        let mut perm = vec![0, 1, 2, 3, 4];
+        for i in 0..8 {
+            perm.shuffle(&mut rng);
+            let perm_bytes = write_and_run(&format!("perm_{i}"), &perm);
+            assert_eq!(
+                perm_bytes, base_bytes,
+                "permutation {perm:?} changed report"
+            );
+        }
+
+        // Planted fault: invalid band must fail and write no output file.
+        let bad_spec = dir.path().join("bad_spec.json");
+        let bad_out = dir.path().join("bad_out.json");
+        std::fs::write(
+            &bad_spec,
+            serde_json::to_vec(&serde_json::json!({
+                "n_samples": 4,
+                "names": ["a", "b"],
+                "matrix_rows": [[1, 0, 1, 0], [0, 1, 0, 1]],
+                "band": 0.42,
+                "displays": [[0], [1]]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(run_cli(&bad_spec, &bad_out).is_err());
+        assert!(!bad_out.exists());
+    }
+
+    // --- Integrated v16 mic-forensics CLI tests ---
+    #[test]
+    fn mic_audit_cli_tsv_ecoff_harmonized_and_compare_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let tsv_path = dir.path().join("surveillance.tsv");
+        let mut tsv =
+            String::from("sample_id\tcountry\tmethod\traw_mic_str\treported_sir\twgs_sir\n");
+        // Clean USA 1x broth microdilution around ECOFF=1.0 mg/L
+        for (i, &(mic, call)) in [
+            ("0.25", "S"),
+            ("0.5", "S"),
+            ("0.5", "S"),
+            ("0.5", "S"),
+            ("1", "S"),
+            ("1", "S"),
+            ("2", "R"),
+            ("4", "R"),
+        ]
+        .iter()
+        .cycle()
+        .take(40)
+        .enumerate()
+        {
+            tsv.push_str(&format!(
+                "USA_{i:03}\tUSA\tBROTH MICRODILUTION\t{mic}\t{call}\t{call}\n"
+            ));
+        }
+        // India 20x VITEK-2 scale shift
+        for (i, &(mic, call)) in [
+            ("<10", "S"),
+            ("20", "S"),
+            ("40", "R"),
+            ("80", "R"),
+            ("160", "R"),
+            (">320", "R"),
+        ]
+        .iter()
+        .cycle()
+        .take(24)
+        .enumerate()
+        {
+            tsv.push_str(&format!(
+                "IND_{i:03}\tIndia\tVITEK 2\t{mic}\t{call}\t{call}\n"
+            ));
+        }
+        // Poland mislabeled disc-diffusion zone diameters
+        for (i, &(mm, call)) in [
+            ("6", "R"),
+            ("7", "R"),
+            ("9", "R"),
+            ("10", "R"),
+            ("11", "R"),
+            ("26", "S"),
+            ("27", "S"),
+            ("29", "S"),
+            ("31", "S"),
+            ("34", "S"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            tsv.push_str(&format!(
+                "POL_{i:02}\tPoland\tAGAR DILUTION\t{mm}\t{call}\t{call}\n"
+            ));
+        }
+        std::fs::write(&tsv_path, &tsv).unwrap();
+
+        let report_path = dir.path().join("out/report.json");
+        let harm_path = dir.path().join("out/harmonized.tsv");
+
+        run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            tsv_path.to_str().unwrap(),
+            "--out",
+            report_path.to_str().unwrap(),
+            "--ecoff",
+            "1.0",
+            "--sigma-lab",
+            "0.85",
+            "--harmonized-out",
+            harm_path.to_str().unwrap(),
+        ])
+        .unwrap())
+        .unwrap();
+
+        let report_bytes_1 = std::fs::read(&report_path).unwrap();
+        let report: grm::mic_forensics::ForensicsReport =
+            serde_json::from_slice(&report_bytes_1).unwrap();
+        assert_eq!(report.schema, grm::mic_forensics::REPORT_SCHEMA);
+        assert!(!report.summary.clean);
+        assert_eq!(report.summary.disc_zone_findings, 1);
+        assert_eq!(report.summary.scale_multiplier_findings, 1);
+        assert!((report.scale_multipliers[0].detected_factor - 20.0).abs() < 1e-9);
+        let ecoff = report.ecoff_jitter.as_ref().expect("ecoff_jitter");
+        // Poland's 10 quarantined rows are excluded from ECOFF audit (40 USA + 24 rescaled India = 64).
+        assert_eq!(ecoff.n_total, 64);
+        assert!((ecoff.sigma_lab - 0.85).abs() < 1e-9);
+        assert!(ecoff.single_test_ppv.unwrap() < 1.0);
+
+        // Harmonized TSV exists with header + 74 rows.
+        let harm_text = std::fs::read_to_string(&harm_path).unwrap();
+        let harm_lines: Vec<&str> = harm_text.lines().collect();
+        assert_eq!(harm_lines.len(), 1 + 40 + 24 + 10);
+        assert!(harm_text.contains("quarantined_disc_zone"));
+        assert!(harm_text.contains("rescaled_mic"));
+
+        // Re-running produces byte-identical JSON.
+        run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            tsv_path.to_str().unwrap(),
+            "--out",
+            report_path.to_str().unwrap(),
+            "--ecoff",
+            "1.0",
+            "--sigma-lab",
+            "0.85",
+        ])
+        .unwrap())
+        .unwrap();
+        let report_bytes_2 = std::fs::read(&report_path).unwrap();
+        assert_eq!(report_bytes_1, report_bytes_2);
+    }
+
+    #[test]
+    fn mic_audit_cli_jsonl_and_intermediate_collapse_comparison() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig_path = dir.path().join("cryptic_orig.jsonl");
+        let coll_path = dir.path().join("cryptic_collapsed.jsonl");
+        let report_path = dir.path().join("collapse_report.json");
+
+        let mut orig = String::new();
+        let mut coll = String::new();
+        for i in 0..20 {
+            orig.push_str(&format!(
+                "{{\"sample_id\":\"S_{i:02}\",\"group\":\"CRyPTIC\",\"method\":\"UKMYC\",\"raw_mic_str\":\"0.05\",\"reported_sir\":\"S\"}}\n"
+            ));
+            coll.push_str(&format!(
+                "{{\"sample_id\":\"S_{i:02}\",\"group\":\"CRyPTIC\",\"method\":\"UKMYC\",\"raw_mic_str\":\"0.05\",\"reported_sir\":\"S\"}}\n"
+            ));
+        }
+        for i in 0..12 {
+            let mic = if i % 2 == 0 { "0.2" } else { "0.4" };
+            orig.push_str(&format!(
+                "{{\"sample_id\":\"I_{i:02}\",\"group\":\"CRyPTIC\",\"method\":\"UKMYC\",\"raw_mic_str\":\"{mic}\",\"reported_sir\":\"I\"}}\n"
+            ));
+            coll.push_str(&format!(
+                "{{\"sample_id\":\"I_{i:02}\",\"group\":\"CRyPTIC\",\"method\":\"UKMYC\",\"raw_mic_str\":\"{mic}\",\"reported_sir\":\"R\"}}\n"
+            ));
+        }
+        for i in 0..20 {
+            orig.push_str(&format!(
+                "{{\"sample_id\":\"R_{i:02}\",\"group\":\"CRyPTIC\",\"method\":\"UKMYC\",\"raw_mic_str\":\"3.2\",\"reported_sir\":\"R\"}}\n"
+            ));
+            coll.push_str(&format!(
+                "{{\"sample_id\":\"R_{i:02}\",\"group\":\"CRyPTIC\",\"method\":\"UKMYC\",\"raw_mic_str\":\"3.2\",\"reported_sir\":\"R\"}}\n"
+            ));
+        }
+        std::fs::write(&orig_path, orig).unwrap();
+        std::fs::write(&coll_path, coll).unwrap();
+
+        run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            orig_path.to_str().unwrap(),
+            "--compare-input",
+            coll_path.to_str().unwrap(),
+            "--out",
+            report_path.to_str().unwrap(),
+        ])
+        .unwrap())
+        .unwrap();
+
+        let report: grm::mic_forensics::ForensicsReport =
+            serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
+        assert!(report.summary.intermediate_collapse_detected);
+        let ic = report.intermediate_collapse.as_ref().unwrap();
+        assert_eq!(ic.n_i_collapsed_to_r, 12);
+        assert!(ic.silent_i_to_r_collapse);
+        assert!((ic.i_to_r_collapse_rate - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn mic_audit_cli_rejects_invalid_ecoff_and_sigma() {
+        let dir = tempfile::tempdir().unwrap();
+        let tsv_path = dir.path().join("tiny.tsv");
+        let report_path = dir.path().join("out.json");
+        std::fs::write(&tsv_path, "sample_id\tmic\ns1\t1\n").unwrap();
+
+        let bad_ecoff = run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            tsv_path.to_str().unwrap(),
+            "--out",
+            report_path.to_str().unwrap(),
+            "--ecoff",
+            "0.0",
+        ])
+        .unwrap());
+        assert!(bad_ecoff.is_err());
+
+        let bad_sigma = run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            tsv_path.to_str().unwrap(),
+            "--out",
+            report_path.to_str().unwrap(),
+            "--ecoff",
+            "1.0",
+            "--sigma-lab",
+            "-0.5",
+        ])
+        .unwrap());
+        assert!(bad_sigma.is_err());
+    }
+
+    #[test]
+    fn mic_audit_cli_refuses_to_overwrite_input_or_compare_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let input_path = dir.path().join("input.tsv");
+        let compare_path = dir.path().join("compare.tsv");
+        let report_path = dir.path().join("report.json");
+        let input_body = "sample_id\tmic\treported_sir\ns1\t1\tS\n";
+        let compare_body = "sample_id\tmic\treported_sir\ns1\t1\tR\n";
+        std::fs::write(&input_path, input_body).unwrap();
+        std::fs::write(&compare_path, compare_body).unwrap();
+
+        // Direct `--out == --input` must fail without touching the input file.
+        let err_out_in = run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            input_path.to_str().unwrap(),
+            "--out",
+            input_path.to_str().unwrap(),
+        ])
+        .unwrap())
+        .unwrap_err();
+        assert!(
+            err_out_in.to_string().contains("overwrite"),
+            "unexpected error: {err_out_in}"
+        );
+        assert_eq!(std::fs::read_to_string(&input_path).unwrap(), input_body);
+
+        // Non-canonical path via missing subdirectory (`missing/../input.tsv`) is also blocked.
+        let dotdot_input = dir.path().join("missing").join("..").join("input.tsv");
+        let err_dotdot = run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            input_path.to_str().unwrap(),
+            "--out",
+            dotdot_input.to_str().unwrap(),
+        ])
+        .unwrap());
+        assert!(err_dotdot.is_err());
+        assert_eq!(std::fs::read_to_string(&input_path).unwrap(), input_body);
+
+        // `--harmonized-out == --input` fails before writing `--out` or overwriting input.
+        let err_harm_in = run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            input_path.to_str().unwrap(),
+            "--out",
+            report_path.to_str().unwrap(),
+            "--harmonized-out",
+            input_path.to_str().unwrap(),
+        ])
+        .unwrap());
+        assert!(err_harm_in.is_err());
+        assert_eq!(std::fs::read_to_string(&input_path).unwrap(), input_body);
+        assert!(!report_path.exists());
+
+        // `--out == --compare-input` and `--harmonized-out == --compare-input` are also refused.
+        let err_out_cmp = run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            input_path.to_str().unwrap(),
+            "--compare-input",
+            compare_path.to_str().unwrap(),
+            "--out",
+            compare_path.to_str().unwrap(),
+        ])
+        .unwrap());
+        assert!(err_out_cmp.is_err());
+        let got_cmp = std::fs::read_to_string(&compare_path).unwrap();
+        assert_eq!(got_cmp, compare_body);
+
+        let err_harm_cmp = run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            input_path.to_str().unwrap(),
+            "--compare-input",
+            compare_path.to_str().unwrap(),
+            "--out",
+            report_path.to_str().unwrap(),
+            "--harmonized-out",
+            compare_path.to_str().unwrap(),
+        ])
+        .unwrap());
+        assert!(err_harm_cmp.is_err());
+        let got_cmp = std::fs::read_to_string(&compare_path).unwrap();
+        assert_eq!(got_cmp, compare_body);
+        assert!(!report_path.exists());
+
+        // `--out == --harmonized-out` is also refused before touching disk.
+        let err_same_out = run(Cli::try_parse_from([
+            "grm",
+            "mic-audit",
+            "--input",
+            input_path.to_str().unwrap(),
+            "--out",
+            report_path.to_str().unwrap(),
+            "--harmonized-out",
+            report_path.to_str().unwrap(),
+        ])
+        .unwrap());
+        assert!(err_same_out.is_err());
+        assert!(!report_path.exists());
     }
 
     #[test]

@@ -2,11 +2,11 @@ import { useRef, useState } from "react";
 import type { DatasetReport, Learner, LearnerResult, Research, Scheme } from "../../data/schema";
 import { int, LEARNER_NAME, LEARNER_ORDER, learnerInSentence, pct } from "../../data/format";
 import { BARS } from "../../data/metrics";
-import { bestLearner, countsNoCalls, learnerOf, NO_BEST_LEARNER, nullFolds, outscoringPartial, scoresNullFits, splitAbsence, splitOf, uncalledOf } from "../../data/derive/dataset";
+import { bestLearner, countsNoCalls, finalScmRuleLines, learnerOf, NO_BEST_LEARNER, nullFolds, outscoringPartial, scoresNullFits, splitAbsence, splitOf, testRuleStatusNote, uncalledOf } from "../../data/derive/dataset";
 import { linear, useWidth } from "../../charts/kit";
 import { LearnerStripRow, StripAxis } from "../../charts/LearnerStrip";
 import { AmrPeerStrip, ErrorLimitGauge } from "../../charts/amr";
-import { BarPill, Disclosure, Dot, LegendItem, ScrollFrame, Section, Segmented } from "../../ui/primitives";
+import { BarPill, Disclosure, Dot, FactRows, FOCUS_RING, LegendItem, ScrollFrame, Section, Segmented } from "../../ui/primitives";
 
 import type { Resource } from "../../data/load";
 import { intervalKey, type RateInterval, type RowIntervals } from "../../data/intervals";
@@ -191,6 +191,25 @@ export const LearnerSection = ({
   const bestLineageBa = baOf(bestLineage);
   const bestForErrors = best === undefined ? undefined : errorsOf(best.learner);
   const bestCi = best === undefined ? undefined : ciOf(best.learner);
+  const scmForScheme = learnerOf(r, scheme, "scm");
+  const scmTest = scmForScheme ?? learnerOf(r, "random", "scm");
+  const scmSplitLabel = scmForScheme !== undefined ? (scheme === "random" ? "random split" : "lineages held out") : "random split";
+  const finalRules = finalScmRuleLines(r);
+  const jumpToModel = (
+    <button
+      type="button"
+      onClick={() => document.getElementById("ds-model")?.scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" })}
+      className={`ui-control-target rounded-sm text-tiny font-medium text-blue hover:underline ${FOCUS_RING}`}
+    >
+      {finalRules.length === 1 ? "Rule location and sequence ↓" : "Rule locations and sequences ↓"}
+    </button>
+  );
+  const scmPredictionText =
+    scmTest === undefined
+      ? "Not run."
+      : scmTest.metrics === null
+        ? `Set covering machine, ${scmSplitLabel}: No call.`
+        : `Set covering machine, ${scmSplitLabel}: ${pct(scmTest.metrics.balanced_accuracy)} balanced accuracy (${int(scmTest.metrics.fn)} of ${int(scmTest.metrics.tp + scmTest.metrics.fn)} resistant called susceptible, ${int(scmTest.metrics.fp)} of ${int(scmTest.metrics.tn + scmTest.metrics.fp)} susceptible called resistant).`;
 
   return (
     <Section
@@ -345,6 +364,51 @@ export const LearnerSection = ({
         </table>
       </ScrollFrame>
       </div>
+      {scmTest !== undefined || finalRules.length > 0 ? (
+        <div data-rule-provenance="" className="mt-4 border-t border-hair pt-3">
+          <FactRows
+            rows={[
+              { label: "Test prediction", value: scmPredictionText },
+              {
+                label: "Test model rule",
+                value: (
+                  <>
+                    <strong className="font-semibold text-coral-text">Unverified</strong>. {testRuleStatusNote(r)}
+                  </>
+                ),
+              },
+              {
+                label: "Final model",
+                value:
+                  finalRules.length === 0 ? (
+                    `No rule found (fitted on all ${int(r.counts.samples)} isolates).`
+                  ) : finalRules.length === 1 ? (
+                    <div className="space-y-1">
+                      <p>
+                        {finalRules[0]} (fitted on all {int(r.counts.samples)} isolates).
+                      </p>
+                      {jumpToModel}
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      <p>
+                        Calls resistant when {r.models.scm.kind === "disjunction" ? `any of ${finalRules.length} rules holds` : `all ${finalRules.length} rules hold`} (fitted on all {int(r.counts.samples)} isolates):
+                      </p>
+                      <ol className="list-decimal space-y-0.5 pl-5">
+                        {finalRules.map((line, i) => (
+                          <li key={`${i}-${line}`} className="break-words">
+                            {line}
+                          </li>
+                        ))}
+                      </ol>
+                      {jumpToModel}
+                    </div>
+                  ),
+              },
+            ]}
+          />
+        </div>
+      ) : null}
       {anyUncalled || anyWithoutCall || anyInterval || anyNullFold ? (
         <p className="type-note mt-2">
           {anyUncalled

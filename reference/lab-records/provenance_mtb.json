@@ -1,0 +1,10 @@
+{
+  "commit": "cd2b08627a07c6c9088aebf18886e0c65a22b0ce",
+  "tree": "4997c40583de5dc02d41bb1ecc4e7c8bf2ee21c4",
+  "source_archive": "git archive cd2b08627a07c6c9088aebf18886e0c65a22b0ce",
+  "build_cmd": "cargo build --release --locked --bin grm --example v16-bench",
+  "grm_sha256": "3abcdbb3a799ab29d8eee811f188030a489f42d4b8265a43ce0c705c23dedf77",
+  "v16_bench_sha256": "10768e27e736e7a307bd7068fec54b4fc6dd631d5829abcb7c222a058e2bd720",
+  "runner": "run_mtb_cd2b0862.py (13 CRyPTIC MTB drugs x cv5 and l4 + mic-audit + bundle-report)",
+  "completed_utc": "2026-12-14T15:32:23Z"
+}

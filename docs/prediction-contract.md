@@ -102,7 +102,7 @@ The null fit is the one case where the two differ. From evaluation revision 14, 
 - A report whose `schema` is not 2, whose own evaluation audit is not valid, or whose k is outside 5..=32.
 - A learner whose published form is not complete: a rule, split (above `cart_depth`) or nonzero coefficient on a feature the report does not list, or whose listed `kmer` is not k letters of A, C, G and T. Without `--learners`, such a learner is left out with its reason on standard error; named in `--learners`, it is refused. A report with no complete learner is refused.
 - `rf` or `gbt` named in `--learners` without `--models`: the report holds their importances alone.
-- A saved models file that is not the report's own (Saved models, above).
+- A saved models file that does not match the report, or one whose random forest contains zero trees. An empty forest stops prediction even if the report lists no feature importances.
 - A kset counted at another k, a FASTQ file, a genome with no k-mer.
 - A matrix that does not rebuild the report's dataset (above).
 
