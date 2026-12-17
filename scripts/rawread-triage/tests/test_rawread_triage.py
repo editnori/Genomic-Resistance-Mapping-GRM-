@@ -658,6 +658,63 @@ class TestZeroIdExportSanitization(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(cli_main(["sanitize", "--input", str(out_norm), "--strict"]), 0, msg=fname)
 
+    def test_multiline_markdown_blocks_lists_blockquotes_fences_and_tables(self) -> None:
+        id1 = "562" + ".11"
+        id2 = "1280" + ".4"
+        cases = [
+            ("blank_before_bullet.md", f"Genome IDs:\n\n- {id1}\n- {id2}\n", "Genome IDs:\n\n- [REDACTED_ID]\n- [REDACTED_ID]\n"),
+            ("blank_between_bullets.md", f"Genome IDs:\n- {id1}\n\n- {id2}\n", "Genome IDs:\n- [REDACTED_ID]\n\n- [REDACTED_ID]\n"),
+            ("ordered_dot.md", f"Genome IDs:\n1. {id1}\n2. {id2}\n", "Genome IDs:\n1. [REDACTED_ID]\n2. [REDACTED_ID]\n"),
+            ("ordered_paren.md", f"Genome IDs:\n1) {id1}\n2) {id2}\n", "Genome IDs:\n1) [REDACTED_ID]\n2) [REDACTED_ID]\n"),
+            ("blank_after_colon.md", f"Genome ID:\n\n{id1}\n", "Genome ID:\n\n[REDACTED_ID]\n"),
+            ("unpunct_newline.md", f"Genome ID\n{id1}\n", "Genome ID\n[REDACTED_ID]\n"),
+            ("comma_nl_and.md", f"Genome IDs: {id1},\nand {id2}\n", "Genome IDs: [REDACTED_ID],\nand [REDACTED_ID]\n"),
+            ("bracket_own_line.md", f"Genome IDs:\n[\n  {id1},\n  {id2}\n]\n", "Genome IDs:\n[\n  [REDACTED_ID],\n  [REDACTED_ID]\n]\n"),
+            ("blockquote_bullets.md", f"> Genome IDs:\n> - {id1}\n> - {id2}\n", "> Genome IDs:\n> - [REDACTED_ID]\n> - [REDACTED_ID]\n"),
+            ("fenced_block.md", f"Genome IDs:\n```\n{id1}\n{id2}\n```\n", "Genome IDs:\n```\n[REDACTED_ID]\n[REDACTED_ID]\n```\n"),
+            ("blockquote_fence.md", f"> Genome IDs:\n> ```text\n> {id1}\n> {id2}\n> ```\n", "> Genome IDs:\n> ```text\n> [REDACTED_ID]\n> [REDACTED_ID]\n> ```\n"),
+            ("task_checkbox.md", f"Genome IDs:\n- [ ] {id1}\n- [x] {id2}\n", "Genome IDs:\n- [ ] [REDACTED_ID]\n- [x] [REDACTED_ID]\n"),
+            ("heading_list.md", f"### Genome IDs\n\n{id1}\n{id2}\n", "### Genome IDs\n\n[REDACTED_ID]\n[REDACTED_ID]\n"),
+            ("setext_heading.md", f"Genome IDs\n----------\n{id1}\n{id2}\n", "Genome IDs\n----------\n[REDACTED_ID]\n[REDACTED_ID]\n"),
+            ("def_list.md", f"Genome ID\n: {id1}\n", "Genome ID\n: [REDACTED_ID]\n"),
+            ("md_table.md", f"| Genome ID | Mean |\n| --- | --- |\n| {id1} | 340.5 |\n| `{id2}` | {id1} |\n", f"| Genome ID | Mean |\n| --- | --- |\n| [REDACTED_ID] | 340.5 |\n| `[REDACTED_ID]` | {id1} |\n"),
+            ("spaced_bt_list.md", f"Genome IDs: ` {id1} `, ` {id2} `\n", "Genome IDs: ` [REDACTED_ID] `, ` [REDACTED_ID] `\n"),
+            ("annotated_bullets.md", f"Genome IDs:\n- {id1} (depth 340.5)\n- {id2} (depth 120.2)\n", "Genome IDs:\n- [REDACTED_ID] (depth 340.5)\n- [REDACTED_ID] (depth 120.2)\n"),
+            ("partial_redacted.md", f"Genome IDs: [REDACTED_ID], {id1}\n", "Genome IDs: [REDACTED_ID], [REDACTED_ID]\n"),
+        ]
+        controls = [
+            ("ctrl_measurements.md", "Measurement 340.5, version 1.2.3, IP 192.168.0.1, n=120.\n"),
+            ("ctrl_mean.md", f"Mean: {id1}, {id2}\n"),
+            ("ctrl_isolated_word.md", "The isolated value was 340.5.\n"),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            tmp = pathlib.Path(td)
+            for fname, body, expected in cases:
+                p = tmp / fname
+                p.write_text(body, encoding="utf-8")
+                err = io.StringIO()
+                out_strict = tmp / f"strict_{fname}"
+                with contextlib.redirect_stderr(err):
+                    rc_s = cli_main(["sanitize", "--input", str(p), "--out", str(out_strict), "--strict"])
+                self.assertEqual(rc_s, 2, msg=fname)
+                self.assertFalse(out_strict.exists(), msg=fname)
+                self.assertNotIn(id1, err.getvalue(), msg=fname)
+                self.assertNotIn(id2, err.getvalue(), msg=fname)
+
+                out_norm = tmp / f"norm_{fname}"
+                self.assertEqual(cli_main(["sanitize", "--input", str(p), "--out", str(out_norm)]), 0, msg=fname)
+                cleaned = out_norm.read_text(encoding="utf-8")
+                self.assertEqual(cleaned, expected, msg=fname)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(cli_main(["sanitize", "--input", str(out_norm), "--strict"]), 0, msg=fname)
+
+            for fname, body in controls:
+                p = tmp / fname
+                p.write_text(body, encoding="utf-8")
+                out_s = tmp / f"strict_{fname}"
+                self.assertEqual(cli_main(["sanitize", "--input", str(p), "--out", str(out_s), "--strict"]), 0, msg=fname)
+                self.assertEqual(out_s.read_text(encoding="utf-8"), body, msg=fname)
+
     def test_cli_sanitize_top_level_escaped_json_string_and_duplicate_keys(self) -> None:
         secret_bs = "SAMN" + "77776666"
         top_level_escaped = '"\\u0053AMN77776666"'

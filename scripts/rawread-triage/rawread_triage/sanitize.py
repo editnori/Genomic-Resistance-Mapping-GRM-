@@ -30,14 +30,11 @@ _FORBIDDEN_ID_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 # Short-suffix portal genome IDs (e.g. 562.11 or 1280.4) recognized when paired
-# with portal/genome/isolate text context (including Markdown wrappers and
-# multi-ID lists) or identifier field names.
+# with portal/genome/isolate text context (including Markdown wrappers, lists,
+# blockquotes, fenced code blocks, and pipe tables) or identifier field names.
 _PORTAL_ID_CORE = r"(?<![A-Za-z0-9])(?<!\d\.)(?<!GC[AF]_)\d{3,7}\.\d{1,6}(?![A-Za-z0-9]|\.\d)"
-_MD_WRAP = r"['\"`*_~]*"
-_OPEN_WRAP = r"[ \t'\"`*_~\(\[\{<]*"
-_CLOSE_WRAP = r"[ \t'\"`*_~\)\]\}>]*"
-_LINE_BULLET = r"(?:\r?\n[ \t]*(?:[-*+][ \t]+)?)?"
-_CONTEXTUAL_PORTAL_LABEL = (
+_STRICT_PORTAL_FIELD_ID_RE = re.compile(_PORTAL_ID_CORE, re.IGNORECASE)
+_CONTEXTUAL_LABEL_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:"
     r"portal(?:[\s_-]+genomes?)?(?:[\s_-]*ids?)?|"
     r"genomes?(?:[\s_-]*ids?)?|"
@@ -47,33 +44,36 @@ _CONTEXTUAL_PORTAL_LABEL = (
     r"samples?(?:[\s_-]*ids?)?|"
     r"strains?(?:[\s_-]*ids?)?|"
     r"accessions?"
-    r")"
-    rf"{_MD_WRAP}[ \t]*(?:[:=#|]{_OPEN_WRAP}{_LINE_BULLET}{_OPEN_WRAP}|[ \t]+{_OPEN_WRAP})"
+    r")(?![A-Za-z0-9])",
+    re.IGNORECASE,
 )
-_CONTEXTUAL_LIST_ITEM = (
+_CONTEXTUAL_ITEM_RE = re.compile(
     r"(?:"
     r"SAM[NED]A?\d{5,}(?![A-Za-z0-9])|"
     r"[SED]R[RSXP]\d{5,}(?![A-Za-z0-9])|"
     r"PRJ[NED][A-Z]\d{3,}(?![A-Za-z0-9])|"
     r"GC[AF]_\d{6,}(?:\.\d+)?(?![A-Za-z0-9])|"
+    r"\[REDACTED_ID\]|"
     + _PORTAL_ID_CORE
-    + r")"
-)
-_PORTAL_LIST_SEP = (
-    rf"{_CLOSE_WRAP}"
-    rf"(?:"
-    rf"[,;/](?:[ \t]*(?:(?:and|or)\b|&))?(?:\r?\n[ \t]*(?:[-*+][ \t]+)?)?"
-    rf"|(?:\b(?:and|or)\b|&)"
-    rf"|\r?\n[ \t]*[-*+][ \t]+"
-    rf")"
-    rf"{_OPEN_WRAP}"
-)
-_CONTEXTUAL_PORTAL_LIST_RE = re.compile(
-    rf"(?P<prefix>{_CONTEXTUAL_PORTAL_LABEL})"
-    rf"(?P<ids>{_CONTEXTUAL_LIST_ITEM}(?:{_PORTAL_LIST_SEP}{_CONTEXTUAL_LIST_ITEM})*)",
+    + r")",
     re.IGNORECASE,
 )
-_STRICT_PORTAL_FIELD_ID_RE = re.compile(_PORTAL_ID_CORE, re.IGNORECASE)
+_EMPHASIS_WRAP_RE = re.compile(r"['\"`*_~]+")
+_HORIZ_SPACE_RE = re.compile(r"[ \t]+")
+_LINE_GAP_RE = re.compile(r"[ \t]*(?:\r?\n(?:[ \t]*>)*[ \t]*)+")
+_ANY_GAP_RE = re.compile(r"[ \t]*(?:\r?\n(?:[ \t]*>)*[ \t]*)+|[ \t]+")
+_LABEL_DELIM_RE = re.compile(r"[:=|]|#+")
+_DEF_LIST_COLON_RE = re.compile(r"[ \t]*\r?\n(?:[ \t]*>)*[ \t]*:[ \t]*")
+_SETEXT_UNDERLINE_RE = re.compile(r"(?:={3,}|-{3,})[ \t]*(?=\r?\n)")
+_FENCE_OPEN_RE = re.compile(r"(`{3,}|~{3,})[^\r\n]*(?=\r?\n)")
+_LIST_MARKER_RE = re.compile(r"(?:[-*+]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?")
+_OPEN_WRAP_RE = re.compile(r"(?:['\"`*_~\(\{<]|\[(?!REDACTED_ID\]))+")
+_CLOSE_WRAP_RE = re.compile(r"(?:[ \t]*['\"`*_~\)\]\}>])+")
+_PUNCT_SEP_RE = re.compile(r"[,;/]")
+_CONJ_WORD_RE = re.compile(r"(?:and|or)(?![A-Za-z0-9])", re.IGNORECASE)
+_MD_TABLE_QUOTE_PREFIX_RE = re.compile(r"^(?:[ \t]*>[ \t]*)*")
+_MD_TABLE_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
+_MD_HEADER_STRIP_RE = re.compile(r"^[\s'\"`*_~]+|[\s'\"`*_~]+$")
 _ID_SUFFIX_ATTACHED_RE = re.compile(r"(?<=[A-Za-z0-9])ID(s?)(?=$|[^A-Za-z0-9])")
 _ID_SUFFIX_SEPARATE_RE = re.compile(r"(?<![A-Za-z0-9])ID(s?)(?=$|[^A-Za-z0-9])")
 _CAMEL_ACRONYM_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
@@ -195,29 +195,374 @@ def _numeric_portal_id_text(obj: Any, field_name: str | None) -> str | None:
     return str(obj)
 
 
-def find_forbidden_ids(text: str, *, field_name: str | None = None) -> list[tuple[str, str]]:
-    """Return all ``(kind, matched_token)`` forbidden identifier occurrences in ``text``."""
-    found: list[tuple[str, str]] = []
-    seen_spans: set[tuple[int, int]] = set()
+def _split_md_table_cells(line: str, line_offset: int) -> list[tuple[int, int]] | None:
+    """Return ``(start, end)`` absolute text offsets for cells in a Markdown pipe-table row."""
+    quote_match = _MD_TABLE_QUOTE_PREFIX_RE.match(line)
+    body_start = quote_match.end() if quote_match else 0
+    body_end = len(line)
+    while body_end > body_start and line[body_end - 1] in "\r\n \t":
+        body_end -= 1
+    body = line[body_start:body_end]
+    if "|" not in body:
+        return None
+    pipes = [
+        idx
+        for idx, ch in enumerate(body)
+        if ch == "|" and (idx == 0 or body[idx - 1] != "\\")
+    ]
+    if not pipes:
+        return None
+    bounds = [-1, *pipes, len(body)]
+    cells = [(bounds[i] + 1, bounds[i + 1]) for i in range(len(bounds) - 1)]
+    if pipes[0] == 0:
+        cells = cells[1:]
+    if pipes[-1] == len(body) - 1:
+        cells = cells[:-1]
+    if not cells:
+        return None
+    base = line_offset + body_start
+    return [(base + s, base + e) for s, e in cells]
+
+
+def _scan_markdown_table_portal_spans(text: str) -> list[tuple[int, int]]:
+    """Find short portal IDs inside columns of Markdown pipe tables whose header is an ID label."""
+    spans: list[tuple[int, int]] = []
+    lines: list[tuple[int, str]] = []
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        lines.append((offset, line))
+        offset += len(line)
+
+    i = 0
+    while i + 1 < len(lines):
+        hdr_cells = _split_md_table_cells(lines[i][1], lines[i][0])
+        sep_cells = _split_md_table_cells(lines[i + 1][1], lines[i + 1][0])
+        if (
+            hdr_cells is not None
+            and sep_cells is not None
+            and len(hdr_cells) == len(sep_cells)
+            and all(
+                _MD_TABLE_SEP_CELL_RE.match(text[s:e].strip()) is not None
+                for s, e in sep_cells
+            )
+        ):
+            portal_cols: list[int] = []
+            for col_idx, (hs, he) in enumerate(hdr_cells):
+                hdr_text = _MD_HEADER_STRIP_RE.sub("", text[hs:he])
+                if _is_portal_id_field(hdr_text) or (
+                    _CONTEXTUAL_LABEL_RE.fullmatch(hdr_text) is not None
+                ):
+                    portal_cols.append(col_idx)
+            row_i = i + 2
+            while row_i < len(lines):
+                row_cells = _split_md_table_cells(lines[row_i][1], lines[row_i][0])
+                if row_cells is None:
+                    break
+                for col_idx in portal_cols:
+                    if col_idx < len(row_cells):
+                        cs, ce = row_cells[col_idx]
+                        for id_m in _STRICT_PORTAL_FIELD_ID_RE.finditer(text, cs, ce):
+                            spans.append(id_m.span())
+                row_i += 1
+            i = row_i
+        else:
+            i += 1
+    return spans
+
+
+def _consume_prefix_to_first_item(
+    text: str, pos: int, end: int
+) -> tuple[int, int, bool, int, bool] | None:
+    """Advance from the end of a contextual portal label to its first list/value item."""
+    saw_boundary = False
+    at_line_start = False
+    in_fence = False
+    consumed_list_marker = False
+    bracket_depth = 0
+    scan_end = end
+
+    em = _EMPHASIS_WRAP_RE.match(text, pos, scan_end)
+    if em:
+        pos = em.end()
+    sp = _HORIZ_SPACE_RE.match(text, pos, scan_end)
+    if sp:
+        pos = sp.end()
+        saw_boundary = True
+
+    dm = _LABEL_DELIM_RE.match(text, pos, scan_end)
+    if dm:
+        pos = dm.end()
+        saw_boundary = True
+        em2 = _EMPHASIS_WRAP_RE.match(text, pos, scan_end)
+        if em2:
+            pos = em2.end()
+    else:
+        dl = _DEF_LIST_COLON_RE.match(text, pos, scan_end)
+        if dl:
+            pos = dl.end()
+            saw_boundary = True
+
+    while pos < scan_end:
+        prev = pos
+        lg = _LINE_GAP_RE.match(text, pos, scan_end)
+        if lg:
+            pos = lg.end()
+            saw_boundary = True
+            at_line_start = True
+            if not in_fence:
+                su = _SETEXT_UNDERLINE_RE.match(text, pos, scan_end)
+                if su:
+                    pos = su.end()
+                    continue
+                fo = _FENCE_OPEN_RE.match(text, pos, scan_end)
+                if fo:
+                    fence_tok = fo.group(1)
+                    fence_char = fence_tok[0]
+                    fence_len = len(fence_tok)
+                    pos = fo.end()
+                    in_fence = True
+                    close_re = re.compile(
+                        rf"\r?\n(?:[ \t]*>)*[ \t]*{re.escape(fence_char)}{{{fence_len},}}[ \t]*(?=\r?\n|$)"
+                    )
+                    cm = close_re.search(text, pos, end)
+                    if cm:
+                        scan_end = cm.start()
+                    continue
+        hs = _HORIZ_SPACE_RE.match(text, pos, scan_end)
+        if hs:
+            pos = hs.end()
+            saw_boundary = True
+        if at_line_start and not consumed_list_marker:
+            lm = _LIST_MARKER_RE.match(text, pos, scan_end)
+            if lm:
+                pos = lm.end()
+                consumed_list_marker = True
+                saw_boundary = True
+                at_line_start = False
+                continue
+        ow = _OPEN_WRAP_RE.match(text, pos, scan_end)
+        if ow and (saw_boundary or any(ch in "([<{" for ch in ow.group(0))):
+            bracket_depth += sum(1 for ch in ow.group(0) if ch in "([{")
+            pos = ow.end()
+            saw_boundary = True
+            at_line_start = False
+            continue
+        if pos == prev:
+            break
+
+    if not saw_boundary:
+        return None
+    return pos, scan_end, in_fence, bracket_depth, consumed_list_marker
+
+
+def _consume_after_separator(
+    text: str, pos: int, end: int, *, crossed_nl: bool, bracket_depth: int
+) -> tuple[int, int]:
+    """Consume whitespace, blockquotes, optional list markers, and opening wrappers after a separator."""
+    at_line_start = crossed_nl
+    consumed_marker = False
+    while pos < end:
+        prev = pos
+        lg = _LINE_GAP_RE.match(text, pos, end)
+        if lg:
+            pos = lg.end()
+            at_line_start = True
+        hs = _HORIZ_SPACE_RE.match(text, pos, end)
+        if hs:
+            pos = hs.end()
+        if at_line_start and not consumed_marker:
+            lm = _LIST_MARKER_RE.match(text, pos, end)
+            if lm:
+                pos = lm.end()
+                consumed_marker = True
+                at_line_start = False
+                continue
+        ow = _OPEN_WRAP_RE.match(text, pos, end)
+        if ow:
+            bracket_depth += sum(1 for ch in ow.group(0) if ch in "([{")
+            pos = ow.end()
+            at_line_start = False
+            continue
+        if pos == prev:
+            break
+    return pos, bracket_depth
+
+
+def _consume_item_separator(
+    text: str,
+    pos: int,
+    end: int,
+    *,
+    in_fence: bool,
+    bracket_depth: int,
+    in_list_items: bool,
+) -> tuple[int, int, bool] | None:
+    """Advance past closing wrappers and a valid list separator to the next item."""
+    item_end = pos
+    cw = _CLOSE_WRAP_RE.match(text, pos, end)
+    if cw:
+        bracket_depth = max(0, bracket_depth - sum(1 for ch in cw.group(0) if ch in ")]}"))
+        pos = cw.end()
+
+    # 1. Punctuation separator: ',', ';', '/' (optionally followed by 'and'/'or'/'&' across lines)
+    p1 = pos
+    g1 = _ANY_GAP_RE.match(text, p1, end)
+    if g1:
+        p1 = g1.end()
+    if p1 < end and _PUNCT_SEP_RE.match(text, p1, end):
+        p1 += 1
+        crossed_nl = False
+        p_after = p1
+        g2 = _ANY_GAP_RE.match(text, p_after, end)
+        if g2:
+            p_after = g2.end()
+            crossed_nl = "\n" in g2.group(0)
+        mc = _CONJ_WORD_RE.match(text, p_after, end)
+        if mc:
+            p1 = mc.end()
+            crossed_nl = False
+        elif p_after < end and text[p_after] == "&":
+            p1 = p_after + 1
+            crossed_nl = False
+        next_pos, next_depth = _consume_after_separator(
+            text, p1, end, crossed_nl=crossed_nl, bracket_depth=bracket_depth
+        )
+        return next_pos, next_depth, in_list_items
+
+    # 2. Standalone conjunction separator: 'and', 'or', '&'
+    p2 = pos
+    g_conj = _ANY_GAP_RE.match(text, p2, end)
+    had_gap = g_conj is not None
+    if g_conj:
+        p2 = g_conj.end()
+    mc2 = _CONJ_WORD_RE.match(text, p2, end) if (had_gap or pos > item_end) else None
+    if mc2:
+        after_conj = mc2.end()
+        if _ANY_GAP_RE.match(text, after_conj, end) or _OPEN_WRAP_RE.match(text, after_conj, end):
+            next_pos, next_depth = _consume_after_separator(
+                text, after_conj, end, crossed_nl=False, bracket_depth=bracket_depth
+            )
+            return next_pos, next_depth, in_list_items
+    elif p2 < end and text[p2] == "&":
+        next_pos, next_depth = _consume_after_separator(
+            text, p2 + 1, end, crossed_nl=False, bracket_depth=bracket_depth
+        )
+        return next_pos, next_depth, in_list_items
+
+    # 3. Newline-based list continuation (bullets, ordered lists, checkboxes, or next-line items)
+    ml = _LINE_GAP_RE.match(text, pos, end)
+    if ml:
+        nl_count = ml.group(0).count("\n")
+        p3 = ml.end()
+        lm = _LIST_MARKER_RE.match(text, p3, end)
+        if lm:
+            next_pos, next_depth = _consume_after_separator(
+                text, lm.end(), end, crossed_nl=False, bracket_depth=bracket_depth
+            )
+            return next_pos, next_depth, True
+        if nl_count == 1 or in_fence or bracket_depth > 0:
+            next_pos, next_depth = _consume_after_separator(
+                text, p3, end, crossed_nl=False, bracket_depth=bracket_depth
+            )
+            return next_pos, next_depth, in_list_items
+
+    # 4. Annotated bullet/ordered list item: skip same-line trailing note only if the
+    #    next list line starts with another list marker (never crossing non-list paragraphs).
+    if in_list_items:
+        eol = text.find("\n", pos, end)
+        if eol != -1:
+            line_start = eol - 1 if eol > pos and text[eol - 1] == "\r" else eol
+            ml_next = _LINE_GAP_RE.match(text, line_start, end)
+            if ml_next:
+                lm_next = _LIST_MARKER_RE.match(text, ml_next.end(), end)
+                if lm_next:
+                    next_pos, next_depth = _consume_after_separator(
+                        text, lm_next.end(), end, crossed_nl=False, bracket_depth=bracket_depth
+                    )
+                    return next_pos, next_depth, True
+
+    # 5. Horizontal whitespace-separated items inside a fenced code block
+    if in_fence:
+        mh = _HORIZ_SPACE_RE.match(text, pos, end)
+        if mh:
+            next_pos, next_depth = _consume_after_separator(
+                text, mh.end(), end, crossed_nl=False, bracket_depth=bracket_depth
+            )
+            return next_pos, next_depth, in_list_items
+
+    return None
+
+
+def _scan_labeled_portal_spans(text: str) -> list[tuple[int, int]]:
+    """Find short portal IDs in labeled inline/multiline values, lists, quotes, and fences."""
+    spans: list[tuple[int, int]] = []
+    text_len = len(text)
+    for label_m in _CONTEXTUAL_LABEL_RE.finditer(text):
+        prefix = _consume_prefix_to_first_item(text, label_m.end(), text_len)
+        if prefix is None:
+            continue
+        pos, scan_end, in_fence, bracket_depth, in_list_items = prefix
+        while pos < scan_end:
+            item_m = _CONTEXTUAL_ITEM_RE.match(text, pos, scan_end)
+            if item_m is None:
+                break
+            item_start, item_end = item_m.span()
+            if _STRICT_PORTAL_FIELD_ID_RE.fullmatch(text, item_start, item_end) is not None:
+                spans.append((item_start, item_end))
+            sep = _consume_item_separator(
+                text,
+                item_end,
+                scan_end,
+                in_fence=in_fence,
+                bracket_depth=bracket_depth,
+                in_list_items=in_list_items,
+            )
+            if sep is None:
+                break
+            next_pos, bracket_depth, in_list_items = sep
+            if next_pos <= item_end:
+                break
+            pos = next_pos
+    return spans
+
+
+def _has_overlapping_span(
+    spans: list[tuple[str, int, int]], start: int, end: int
+) -> bool:
+    return any(not (end <= s or start >= e) for _, s, e in spans)
+
+
+def _find_all_forbidden_spans(
+    text: str, *, field_name: str | None = None
+) -> list[tuple[str, int, int]]:
+    """Return non-overlapping ``(kind, start, end)`` spans of all forbidden IDs in ``text``."""
+    spans: list[tuple[str, int, int]] = []
     for kind, pattern in _FORBIDDEN_ID_PATTERNS:
         for match in pattern.finditer(text):
-            span = match.span()
-            seen_spans.add(span)
-            found.append((kind, match.group(0)))
-    for match in _CONTEXTUAL_PORTAL_LIST_RE.finditer(text):
-        ids_start, ids_end = match.span("ids")
-        for id_match in _STRICT_PORTAL_FIELD_ID_RE.finditer(text, ids_start, ids_end):
-            span = id_match.span()
-            if span not in seen_spans:
-                seen_spans.add(span)
-                found.append(("bvbrc_genome_id", id_match.group(0)))
+            s, e = match.span()
+            if not _has_overlapping_span(spans, s, e):
+                spans.append((kind, s, e))
+    for s, e in _scan_labeled_portal_spans(text):
+        if not _has_overlapping_span(spans, s, e):
+            spans.append(("bvbrc_genome_id", s, e))
+    for s, e in _scan_markdown_table_portal_spans(text):
+        if not _has_overlapping_span(spans, s, e):
+            spans.append(("bvbrc_genome_id", s, e))
     if _is_portal_id_field(field_name):
         for match in _STRICT_PORTAL_FIELD_ID_RE.finditer(text):
-            span = match.span()
-            if span not in seen_spans:
-                seen_spans.add(span)
-                found.append(("bvbrc_genome_id", match.group(0)))
-    return found
+            s, e = match.span()
+            if not _has_overlapping_span(spans, s, e):
+                spans.append(("bvbrc_genome_id", s, e))
+    spans.sort(key=lambda item: (item[1], item[2]))
+    return spans
+
+
+def find_forbidden_ids(text: str, *, field_name: str | None = None) -> list[tuple[str, str]]:
+    """Return all ``(kind, matched_token)`` forbidden identifier occurrences in ``text``."""
+    return [
+        (kind, text[s:e])
+        for kind, s, e in _find_all_forbidden_spans(text, field_name=field_name)
+    ]
 
 
 def sanitize_text(
@@ -227,18 +572,17 @@ def sanitize_text(
     field_name: str | None = None,
 ) -> str:
     """Replace every forbidden BioSample/SRA/BioProject/assembly/genome ID in ``text``."""
-    cleaned = _CONTEXTUAL_PORTAL_LIST_RE.sub(
-        lambda m: (
-            f"{m.group('prefix')}"
-            f"{_STRICT_PORTAL_FIELD_ID_RE.sub(replacement, m.group('ids'))}"
-        ),
-        text,
-    )
-    for _, pattern in _FORBIDDEN_ID_PATTERNS:
-        cleaned = pattern.sub(replacement, cleaned)
-    if _is_portal_id_field(field_name):
-        cleaned = _STRICT_PORTAL_FIELD_ID_RE.sub(replacement, cleaned)
-    return cleaned
+    spans = _find_all_forbidden_spans(text, field_name=field_name)
+    if not spans:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for _, s, e in spans:
+        parts.append(text[cursor:s])
+        parts.append(replacement)
+        cursor = e
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def sanitize_payload(
