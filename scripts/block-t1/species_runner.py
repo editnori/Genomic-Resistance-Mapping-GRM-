@@ -907,22 +907,37 @@ def _run_calibrated_dedup(
         return set(), {"n_screened": 0}
     idx_dir = work_dir / "dedup_ref_idx"
     screen_dir = work_dir / "dedup_screen_out"
+    sp_display = species.replace("_", " ").capitalize()
     query_jsonl = work_dir / "dedup_query.jsonl"
     with open(query_jsonl, "wt", encoding="utf-8") as qf:
         for gid in t1_gids:
-            qf.write(json.dumps({"genome_id": gid, "species": species.replace("_", " ").capitalize()}) + "\n")
+            qf.write(json.dumps({"genome_id": gid, "species": sp_display}) + "\n")
+
+    # Build reference metadata JSONL from train_fasta_dir if bvbrc/genomes.jsonl is absent or empty.
+    ref_meta_path = train_genomes_path
+    if not ref_meta_path.exists() or ref_meta_path.stat().st_size == 0:
+        ref_meta_path = work_dir / "dedup_ref_meta.jsonl"
+        with open(ref_meta_path, "wt", encoding="utf-8") as rf:
+            for fa in sorted(train_fasta_dir.glob("*.fna.gz")):
+                gid = fa.name[:-7]
+                rf.write(json.dumps({"genome_id": gid, "species": sp_display}) + "\n")
 
     cmd_idx = [
         str(grm_bin), "dedup", "index",
+        "--metadata", str(ref_meta_path),
         "--fasta-dir", str(train_fasta_dir),
         "--sketch-size", "10000",
         "--k-sketch", "21",
         "--threads", str(threads),
         "--out", str(idx_dir),
     ]
-    if train_genomes_path.exists():
-        cmd_idx.extend(["--metadata", str(train_genomes_path)])
     subprocess.run(cmd_idx, check=True)
+    # Fail closed if reference index contains zero records.
+    manifest_p = idx_dir / "manifest.json"
+    if manifest_p.exists():
+        m_doc = json.loads(manifest_p.read_text(encoding="utf-8"))
+        if int(m_doc.get("record_count", m_doc.get("n_records", 1))) == 0:
+            raise RuntimeError(f"grm dedup index wrote 0 reference records from {train_fasta_dir}")
 
     cmd_scr = [
         str(grm_bin), "dedup", "screen",
@@ -999,6 +1014,9 @@ def _run_amrfinder_batch(
 
     org = AMRFINDER_ORGANISM.get(species)
     todo = [g for g in gids if not (out_dir / f"{g}.tsv").exists()]
+    amr_env = os.environ.copy()
+    bin_dir = str(Path(bin_p).resolve().parent)
+    amr_env["PATH"] = f"{bin_dir}:{amr_env.get('PATH', '')}"
 
     def _one(gid: str) -> None:
         gz_fa = fasta_dir / f"{gid}.fna.gz"
@@ -1012,7 +1030,7 @@ def _run_amrfinder_batch(
                 cmd.extend(["-d", str(db_p)])
             if org:
                 cmd.extend(["-O", org])
-            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(cmd, check=True, env=amr_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         finally:
             if tmp_fa.exists():
                 tmp_fa.unlink()
