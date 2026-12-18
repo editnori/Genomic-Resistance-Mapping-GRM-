@@ -841,7 +841,10 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             "n_t1_second_look_20261112_clean": int(np.sum(clean_mask & second_look_mask)),
             "block_names": list(fit_full.block_names),
             "block_widths": list(fit_full.block_widths),
-            "picked_lambdas": list(fit_full.picked_lambdas),
+            "picked_lambdas": [
+                int(round(x)) if abs(x - round(x)) < 1e-12 else round(float(x), 6)
+                for x in fit_full.picked_lambdas
+            ],
             "state_fingerprints": fit_full.state_fingerprints,
             "dedup_clean": _eval_subset(clean_mask),
             "full_unfiltered": _eval_subset(np.ones(len(te_gids), dtype=bool)),
@@ -873,7 +876,7 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     out_doc = {
         "schema": "grm-area4b-block-t1-species-v1",
         "species": species,
-        "elapsed_sec": round(time.time() - t0, 2),
+        "elapsed_sec": int(round(time.time() - t0)),
         "curate_audit": curate_audit,
         "dedup_summary": dedup_summary,
         "n_t1_unique_genomes": len(t1_unique_gids),
