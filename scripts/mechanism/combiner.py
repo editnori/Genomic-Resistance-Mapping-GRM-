@@ -64,6 +64,15 @@ write reads stops write with a line naming the report. Print reads SHA256SUMS fi
 the file when a listed file's bytes give another sha256, when a record file is not listed, or when the list is
 missing.
 
+R47 (17 Dec 2026) decouples gate 5 and gate 6 halting ONLY for the descriptive-only logistic arm when one or more of
+a report's logistic folds end in no_finite_first_step. Such folds remain unscored (no fallback scores are invented),
+the report is named in gate 5's fit-end audit and marked unscored_no_finite_first_step for the logistic arm alone,
+and it is excluded from the logistic arm's descriptive pooled, rule and transition aggregates while exact
+scored_reports and unscored_no_finite_first_step_reports counts are recorded in reading.json, gates.txt, rule.tsv
+and pooled.tsv. The weighted mean's math, denominators, and gate 5/6 protection remain unchanged: any
+no_finite_first_step, non-finite score, or unscored genome on the weighted mean, and any non-finite score or
+unexpected unscored genome on the logistic arm not caused by no_finite_first_step, still hard-stop atomically.
+
 `read` runs the learner overlap's checks through learner_overlap.read_reports, which drops every key named `id`
 as a file is parsed, then gates 1 to 6, and writes reading.json: per report, counts only. `write` checks the
 reading's sha256, runs gates 7 and 8 and writes datasets.tsv, pooled.tsv, rule.tsv, transitions.tsv, gates.txt and
@@ -103,8 +112,8 @@ ALPHA_FLOOR = 1e-20             # its backtracking search halves the step down t
 L_CAP, L_TOL, L_STEP = 100, 1e-10, 1e-8   # the logistic fit: at most L_CAP Newton steps, to a gradient and a step under these
 PIVOT = 1e-13                   # a Newton system with a pivot under this has no finite solution
 ENDS = {"weighted": ("converged", "cap"), "logistic": ("converged", "cap", "no_finite_step")}
-NO_FIRST_STEP = "no_finite_first_step"   # a logistic fold whose first Newton step has no finite solution: not scored,
-                                         # and gate 5 stops the read (R30 item 1)
+NO_FIRST_STEP = "no_finite_first_step"   # a fold whose first step has no finite solution: never scored; stops gate 5
+                                         # for keepable arms (weighted) and marks descriptive-only logistic unscored (R30, R47)
 COUNTS_OF_RULE = ("all", "without_marked", "without_flagged")
 BESIDE = "decides nothing"
 FLAG_FOLD = 2                   # a report is flagged when a learner gives every genome of a fold this size or more one score
@@ -133,11 +142,15 @@ DATASET_COLUMNS = (["species", "antibiotic", "genomes", "resistant", "susceptibl
                     "mean_miss_by_all5"]
                    + [f"{f}_{c}" for f in FORMS for c in COUNTS + ("log_loss",)]
                    + [f"{a}_{t}" for a in ARMS for t in TRANSITIONS]
-                   + [f"{a}_folds_{e}" for a in ARMS for e in ENDS[a]] + ["logistic_folds_aside_or_shared",
-                                                                           "logistic_folds_coefficient_under_0"]
-                   + [f"{a}_marked" for a in ARMS] + list(FLAG_NAMES))
-POOLED_COLUMNS = ["scope", "species", "arm", "measure", "datasets", "median", "lo", "hi", "better", "worse", "same"]
-RULE_COLUMNS = ["arm", "count", "decides", "datasets", "species", "median_gain", "gain_lo", "gain_hi", "vme_median", "vme_lo", "vme_hi",
+                   + [f"{a}_folds_{e}" for a in ARMS for e in ENDS[a]]
+                   + ["logistic_folds_no_finite_first_step", "logistic_folds_aside_or_shared",
+                      "logistic_folds_coefficient_under_0"]
+                   + [f"{a}_marked" for a in ARMS] + ["logistic_unscored_no_finite_first_step"]
+                   + list(FLAG_NAMES))
+POOLED_COLUMNS = ["scope", "species", "arm", "measure", "datasets", "scored_reports",
+                  "unscored_no_finite_first_step_reports", "median", "lo", "hi", "better", "worse", "same"]
+RULE_COLUMNS = ["arm", "count", "decides", "datasets", "scored_reports", "unscored_no_finite_first_step_reports",
+                "species", "median_gain", "gain_lo", "gain_hi", "vme_median", "vme_lo", "vme_hi",
                 "gain_at_least_margin", "outcome", "reading"]
 TRANSITION_COLUMNS = ["scope", "species", "arm", "datasets", "resistant", "mean_miss", "mean_miss_by_1to4",
                       "mean_miss_by_all5", "susceptible", "mean_wrong"] + list(TRANSITIONS)
@@ -463,6 +476,11 @@ def marked(recs):
     return any(r["end"] != "converged" for r in recs)
 
 
+def unscored_from_folds(recs):
+    """Whether a report's fold records hold at least one fold whose first step had no finite solution (R47)."""
+    return any(r["end"] == NO_FIRST_STEP for r in recs)
+
+
 def aside_or_shared(rec):
     """A logistic fold fit with a score column set aside or shared."""
     return rec.get("columns_aside", 0) > 0 or rec.get("columns_shared", 0) > 0
@@ -549,6 +567,8 @@ def transitions(labels, mean_calls, arm_calls, called_by):
     genomes it calls resistant that the arm does not; susceptible genomes the arm newly calls resistant."""
     out = {t: 0 for t in TRANSITIONS}
     for t, m, a, k in zip(labels, mean_calls, arm_calls, called_by):
+        if a is None:
+            continue
         if t and not m and a:
             out["recovered_all5" if k == 0 else "recovered_1to4"] += 1
         elif t and m and not a:
@@ -560,6 +580,23 @@ def transitions(labels, mean_calls, arm_calls, called_by):
     return out
 
 
+def form_uncovered(form, labels, calls, folds, fold_recs, logistic_unscored):
+    """Gate 6 coverage check for one form on one report: True when a genome that should be called is given no call.
+    Under R47, for the descriptive-only logistic arm on a report marked unscored_no_finite_first_step, genomes in
+    folds ending in NO_FIRST_STEP are legitimately unscored; every genome in any other fold must still be called, and
+    no NO_FIRST_STEP fold may be scored."""
+    if form == "logistic" and not can_be_kept("logistic") and logistic_unscored:
+        skip = {r["fold"] for r in fold_recs if r["end"] == NO_FIRST_STEP}
+        if any(calls[i] is not None for i, g in enumerate(folds) if g in skip):
+            return True
+        scored_idx = [i for i, g in enumerate(folds) if g not in skip]
+        if not scored_idx:
+            return False
+        c = confusion([labels[i] for i in scored_idx], [calls[i] for i in scored_idx])
+        return coverage(c, len(scored_idx)) != 1
+    return coverage(confusion(labels, calls), len(labels)) != 1
+
+
 def report_counts(labels, S, folds):
     """Every count of one report, and its gate counts."""
     n = len(labels)
@@ -569,7 +606,7 @@ def report_counts(labels, S, folds):
     calls = {"mean": mean_calls}
     gate = {"leaky": 0, "bound_called": 0, "bound_missed": 0, "bad_weights": 0, "uncovered": 0, "not_finite": 0,
             "ends": {a: {e: 0 for e in ENDS[a]} for a in ARMS}, "fits": {a: 0 for a in ARMS},
-            "marked": {a: 0 for a in ARMS}, "no_first_step": 0, "aside_or_shared": 0}
+            "marked": {a: 0 for a in ARMS}, "no_first_step": 0, "blocking_no_first_step": 0, "aside_or_shared": 0}
     row = {"genomes": n, "resistant": sum(labels), "susceptible": n - sum(labels),
            "mean_miss_by_1to4": sum(1 for t, m, k in zip(labels, mean_calls, called_by) if t and not m and k > 0),
            "mean_miss_by_all5": sum(1 for t, m, k in zip(labels, mean_calls, called_by) if t and not m and k == 0),
@@ -580,8 +617,11 @@ def report_counts(labels, S, folds):
         for r in recs:
             gate["fits"][arm] += 1
             gate["leaky"] += not fold_ok(r, n)
-            if arm == "logistic" and r["end"] == NO_FIRST_STEP:
-                gate["no_first_step"] += 1
+            if r["end"] == NO_FIRST_STEP:
+                if can_be_kept(arm):
+                    gate["blocking_no_first_step"] += 1
+                else:
+                    gate["no_first_step"] += 1
             else:
                 gate["ends"][arm][r["end"]] += 1
             gate["not_finite"] += r["not_finite"]
@@ -593,18 +633,27 @@ def report_counts(labels, S, folds):
         row[f"{arm}_marked"] = marked(recs)
         gate["marked"][arm] += row[f"{arm}_marked"]
     row["coefficient_under_0"] = coefficient_under_0(row["logistic_folds"])
+    logistic_unscored = unscored_from_folds(row["logistic_folds"])
+    row["logistic_unscored_no_finite_first_step"] = logistic_unscored
     for k, a in zip(called_by, calls["weighted"]):
         gate["bound_called"] += k == 0 and a is True
         gate["bound_missed"] += k == len(FIVE) and a is False
     for form in FORMS:
-        c = confusion(labels, calls[form])
-        if coverage(c, n) != 1:
+        fold_recs = row[f"{form}_folds"] if form in ARMS else None
+        if form_uncovered(form, labels, calls[form], folds, fold_recs, logistic_unscored):
             gate["uncovered"] += 1
-        given = [(t, x) for t, x in zip(labels, probs[form]) if x is not None]
-        c["log_loss"] = log_loss([t for t, _ in given], [x for _, x in given]) if given else None
-        row[form] = c
+        if form == "logistic" and not can_be_kept("logistic") and logistic_unscored:
+            row[form] = {"tp": 0, "fn": 0, "fp": 0, "tn": 0, "called": 0, "log_loss": None}
+        else:
+            c = confusion(labels, calls[form])
+            given = [(t, x) for t, x in zip(labels, probs[form]) if x is not None]
+            c["log_loss"] = log_loss([t for t, _ in given], [x for _, x in given]) if given else None
+            row[form] = c
     for arm in ARMS:
-        row[f"{arm}_transitions"] = transitions(labels, mean_calls, calls[arm], called_by)
+        if arm == "logistic" and not can_be_kept("logistic") and logistic_unscored:
+            row[f"{arm}_transitions"] = {t: 0 for t in TRANSITIONS}
+        else:
+            row[f"{arm}_transitions"] = transitions(labels, mean_calls, calls[arm], called_by)
     return row, gate
 
 
@@ -641,13 +690,33 @@ def side(d, name):
     return "better" if d >= MARGIN else ("worse" if d <= -MARGIN else "same")
 
 
-def pooled_row(rows, arm, name, scope, species=""):
-    diffs = [difference(r, arm, name) for r in rows]
-    out = {"scope": scope, "species": species, "arm": arm, "measure": name, "datasets": len(rows),
+def unscored_no_first_step(row, arm):
+    """R47: for a descriptive-only arm, a report marked unscored_no_finite_first_step is excluded from its descriptive
+    aggregates. An arm the rule can keep is never excluded."""
+    return not can_be_kept(arm) and row.get(f"{arm}_unscored_no_finite_first_step") == "yes"
+
+
+def scored_for_arm(rows, arm):
+    """The reports scored for `arm`: every report for an arm the rule can keep, and for a descriptive-only arm those
+    not marked unscored_no_finite_first_step under R47."""
+    return [r for r in rows if not unscored_no_first_step(r, arm)]
+
+
+def pooled_row(rows, arm, name, scope, species="", unscored=None):
+    scored_rows = scored_for_arm(rows, arm)
+    if unscored is None:
+        unscored = len(rows) - len(scored_rows)
+    if not scored_rows:
+        return {"scope": scope, "species": species, "arm": arm, "measure": name, "datasets": 0, "scored_reports": 0,
+                "unscored_no_finite_first_step_reports": unscored, "median": None, "lo": None, "hi": None,
+                "better": 0, "worse": 0, "same": 0}
+    diffs = [difference(r, arm, name) for r in scored_rows]
+    out = {"scope": scope, "species": species, "arm": arm, "measure": name, "datasets": len(scored_rows),
+           "scored_reports": len(scored_rows), "unscored_no_finite_first_step_reports": unscored,
            "median": common.r12(statistics.median(diffs)), "lo": None, "hi": None}
     if scope == "all":
         by = collections.defaultdict(list)
-        for r, d in zip(rows, diffs):
+        for r, d in zip(scored_rows, diffs):
             by[r["species"]].append(d)
         out["lo"], out["hi"] = interval(dict(by), f"combiner|{arm}|{name}")
     for k in ("better", "worse", "same"):
@@ -663,13 +732,16 @@ def keep(median_gain, gain_lo, vme_lo):
 
 
 def rule(rows, arm):
-    if not rows:
-        return {"arm": arm, "datasets": 0, "species": 0, "median_gain": None, "gain_lo": None, "gain_hi": None,
-                "vme_median": None, "vme_lo": None, "vme_hi": None, "gain_at_least_margin": 0,
-                "reading": "no difference shown"}
-    ba = pooled_row(rows, arm, "balanced_accuracy", "all")
-    vme = pooled_row(rows, arm, "vme", "all")
-    return {"arm": arm, "datasets": len(rows), "species": len({r["species"] for r in rows}),
+    scored_rows = scored_for_arm(rows, arm)
+    unscored = len(rows) - len(scored_rows)
+    if not scored_rows:
+        return {"arm": arm, "datasets": 0, "scored_reports": 0, "unscored_no_finite_first_step_reports": unscored,
+                "species": 0, "median_gain": None, "gain_lo": None, "gain_hi": None, "vme_median": None,
+                "vme_lo": None, "vme_hi": None, "gain_at_least_margin": 0, "reading": "no difference shown"}
+    ba = pooled_row(scored_rows, arm, "balanced_accuracy", "all", unscored=unscored)
+    vme = pooled_row(scored_rows, arm, "vme", "all", unscored=unscored)
+    return {"arm": arm, "datasets": len(scored_rows), "scored_reports": len(scored_rows),
+            "unscored_no_finite_first_step_reports": unscored, "species": len({r["species"] for r in scored_rows}),
             "median_gain": ba["median"], "gain_lo": ba["lo"], "gain_hi": ba["hi"], "vme_median": vme["median"],
             "vme_lo": vme["lo"], "vme_hi": vme["hi"], "gain_at_least_margin": ba["better"],
             "reading": "kept" if keep(ba["median"], ba["lo"], vme["lo"]) else "no difference shown"}
@@ -699,8 +771,8 @@ def incumbent_agrees(row, vote):
 
 
 def ends_pass(not_finite, no_first_step, fits):
-    """Gate 5: fold fits were made, no held-out score is not finite, and no logistic fold fit's first Newton step had
-    no finite solution (R30)."""
+    """Gate 5: fold fits were made, no held-out score is not finite, and no fold fit of an arm the rule can keep
+    (the weighted mean) had no finite first step (R30, R47)."""
     return not_finite == 0 and no_first_step == 0 and fits > 0
 
 
@@ -738,7 +810,7 @@ def read(directory, first_record, second_record, expect=lo.EXPECT_FILES, reports
     votes = {(r["species"], r["antibiotic"]): r for r in lo.read_tsv(os.path.join(second_record, "vote.tsv"))}
     total = collections.Counter()
     fits, ends, marks = collections.Counter(), collections.Counter(), collections.Counter()
-    rows, differ, first_step = [], [], []
+    rows, differ, first_step, blocking_first_step = [], [], [], []
     for name in lo.report_files(directory):
         report = load_report(os.path.join(directory, name))
         key = (report.get("species"), report.get("antibiotic"))
@@ -754,7 +826,7 @@ def read(directory, first_record, second_record, expect=lo.EXPECT_FILES, reports
         row, gate = report_counts(labels, S, split["test_fold"])
         del report, entries, S
         for k in ("leaky", "bound_called", "bound_missed", "bad_weights", "uncovered", "not_finite", "no_first_step",
-                  "aside_or_shared"):
+                  "blocking_no_first_step", "aside_or_shared"):
             total[k] += gate[k]
         fits.update(gate["fits"])
         marks.update(gate["marked"])
@@ -763,6 +835,8 @@ def read(directory, first_record, second_record, expect=lo.EXPECT_FILES, reports
             differ.append(f"{key[0]} with {key[1]}")
         if first_step_named(gate):
             first_step.append(f"{key[0]} with {key[1]}")
+        if gate["blocking_no_first_step"] > 0:
+            blocking_first_step.append(f"{key[0]} with {key[1]}")
         rows.append(dict(row, species=key[0], antibiotic=key[1]))
     keys = {(r["species"], r["antibiotic"]) for r in rows}
     lines = [
@@ -784,12 +858,25 @@ def read(directory, first_record, second_record, expect=lo.EXPECT_FILES, reports
         f"no finite solution, {total['no_first_step']} whose first Newton step has no finite solution, "
         f"{total['aside_or_shared']} with a score column set aside or shared; {marks['weighted']} reports marked for "
         f"the weighted arm, {marks['logistic']} for the logistic arm; {total['not_finite']} held-out scores not "
-        f"finite: " + ("pass" if ends_pass(total["not_finite"], total["no_first_step"], sum(fits.values())) else "STOP"),
+        f"finite: " + ("pass" if ends_pass(total["not_finite"], total["blocking_no_first_step"], sum(fits.values())) else "STOP"),
         f"gate 6 cutoff: every form called at {CUTOFF}; {total['uncovered']} form and report pairs with a genome "
         f"given no call: " + ("pass" if total["uncovered"] == 0 and CUTOFF == 0.5 else "STOP"),
     ]
     lines += [f"  gate 3 differs: {d}" for d in sorted(differ)]
     lines += [f"  gate 5 no finite first step: {d}" for d in sorted(first_step)]
+    lines += [f"  gate 5 weighted no finite first step: {d}" for d in sorted(blocking_first_step)]
+    unscored_logistic = sum(1 for r in rows if r["logistic_unscored_no_finite_first_step"])
+    report_counts_summary = {
+        a: {"scored_reports": len(rows) - (0 if can_be_kept(a) else unscored_logistic),
+            "unscored_no_finite_first_step_reports": 0 if can_be_kept(a) else unscored_logistic}
+        for a in ARMS
+    }
+    lines.append(
+        f"r47 audit: weighted scored_reports={report_counts_summary['weighted']['scored_reports']} "
+        f"unscored_no_finite_first_step_reports={report_counts_summary['weighted']['unscored_no_finite_first_step_reports']}; "
+        f"logistic scored_reports={report_counts_summary['logistic']['scored_reports']} "
+        f"unscored_no_finite_first_step_reports={report_counts_summary['logistic']['unscored_no_finite_first_step_reports']}"
+    )
     one_score, under, both = flag_counts(rows)
     share, share_only = share_counts(rows)
     lines.append(f"flags: {len(rows)} reports; {one_score} where a learner gives every genome of a fold one score, "
@@ -802,7 +889,7 @@ def read(directory, first_record, second_record, expect=lo.EXPECT_FILES, reports
     return {"cutoff": CUTOFF, "forms": list(FORMS), "five": list(FIVE), "clip": CLIP, "margin": MARGIN,
             "counts_of_rule": list(COUNTS_OF_RULE), "flag_fold": FLAG_FOLD, "share_genomes": SHARE_GENOMES,
             "flags": {a: list(FLAGS[a]) for a in ARMS}, "can_be_kept": list(CAN_BE_KEPT),
-            "first_checks": first["checks"], "checks": lines,
+            "report_counts": report_counts_summary, "first_checks": first["checks"], "checks": lines,
             "datasets": sorted(rows, key=lambda r: (r["species"], r["antibiotic"]))}
 
 
@@ -878,8 +965,10 @@ def dataset_row(r):
         for e in ENDS[a]:
             out[f"{a}_folds_{e}"] = sum(1 for x in r[f"{a}_folds"] if x["end"] == e)
         out[f"{a}_marked"] = "yes" if r[f"{a}_marked"] else "no"
+    out["logistic_folds_no_finite_first_step"] = sum(1 for x in r["logistic_folds"] if x["end"] == NO_FIRST_STEP)
     out["logistic_folds_aside_or_shared"] = sum(1 for x in r["logistic_folds"] if aside_or_shared(x))
     out["logistic_folds_coefficient_under_0"] = under_0_folds(r["logistic_folds"])
+    out["logistic_unscored_no_finite_first_step"] = "yes" if r["logistic_unscored_no_finite_first_step"] else "no"
     for flag in FLAG_NAMES:
         out[flag] = "yes" if r[flag] else "no"
     return out
@@ -966,21 +1055,30 @@ def transition_rows(rows):
     out = []
     for scope, sp, kept in scopes(rows):
         for arm in ARMS:
-            t = {"scope": scope, "species": sp, "arm": arm, "datasets": len(kept)}
+            scored_kept = scored_for_arm(kept, arm)
+            t = {"scope": scope, "species": sp, "arm": arm, "datasets": len(scored_kept)}
             for col, src in (("resistant", "resistant"), ("mean_miss", "mean_fn"),
                              ("mean_miss_by_1to4", "mean_miss_by_1to4"), ("mean_miss_by_all5", "mean_miss_by_all5"),
                              ("susceptible", "susceptible"), ("mean_wrong", "mean_fp")):
-                t[col] = sum(int(r[src]) for r in kept)
+                t[col] = sum(int(r[src]) for r in scored_kept)
             for k in TRANSITIONS:
-                t[k] = sum(int(r[f"{arm}_{k}"]) for r in kept)
+                t[k] = sum(int(r[f"{arm}_{k}"]) for r in scored_kept)
             out.append(t)
     return out
 
 
 def arithmetic_holds(r):
     """An arm's resistant calls are the incumbent's, plus those it recovers, less those it loses; its susceptible
-    genomes called resistant are the incumbent's, less those it clears, plus those it newly calls."""
+    genomes called resistant are the incumbent's, less those it clears, plus those it newly calls. Under R47, a
+    report marked unscored_no_finite_first_step for a descriptive-only arm holds zero counts, zero transitions and
+    no log loss for that arm."""
     for a in ARMS:
+        if unscored_no_first_step(r, a):
+            if (any(int(r[f"{a}_{k}"]) != 0 for k in COUNTS)
+                    or any(int(r[f"{a}_{t}"]) != 0 for t in TRANSITIONS)
+                    or r[f"{a}_log_loss"] != ""):
+                return False
+            continue
         if int(r[f"{a}_tp"]) != (int(r["mean_tp"]) + int(r[f"{a}_recovered_1to4"]) + int(r[f"{a}_recovered_all5"])
                                  - int(r[f"{a}_lost"])):
             return False
@@ -1035,16 +1133,39 @@ def share_condition_written(reading):
             and all(isinstance(d.get("training_share_fold"), bool) for d in reading.get("datasets") or []))
 
 
+def r47_written(reading):
+    """The reading was made under R47: it records scored_reports and unscored_no_finite_first_step_reports per arm,
+    and every report carries logistic_unscored_no_finite_first_step as true or false."""
+    datasets = reading.get("datasets") or []
+    rc = reading.get("report_counts")
+    if not isinstance(rc, dict) or set(rc) != set(ARMS):
+        return False
+    if not all(isinstance(d.get("logistic_unscored_no_finite_first_step"), bool) for d in datasets):
+        return False
+    for a in ARMS:
+        entry = rc.get(a)
+        if not isinstance(entry, dict):
+            return False
+        s, u = entry.get("scored_reports"), entry.get("unscored_no_finite_first_step_reports")
+        if type(s) is not int or type(u) is not int:
+            return False
+        want_u = sum(1 for d in datasets if not can_be_kept(a) and d["logistic_unscored_no_finite_first_step"])
+        if (s, u) != (len(datasets) - want_u, want_u):
+            return False
+    return True
+
+
 def same_rules(reading):
     """The reading was made under this script's rules: its cutoff, forms, five learners and clip, the rule's three
-    counts and the flag's fold size, R30's flag on every report, R46's, R37's flags, and R43's arms that can be
-    kept."""
+    counts and the flag's fold size, R30's flag on every report, R46's, R37's flags, R43's arms that can be kept,
+    and R47's report counts and unscored flag."""
     return ((reading.get("cutoff"), reading.get("forms"), reading.get("five"), reading.get("clip"),
              reading.get("counts_of_rule"), reading.get("flag_fold"))
             == (CUTOFF, list(FORMS), list(FIVE), CLIP, list(COUNTS_OF_RULE), FLAG_FOLD)
             and all(isinstance(d.get("one_score_fold"), bool) for d in reading.get("datasets") or [])
             and share_condition_written(reading)
-            and second_condition_written(reading) and kept_arms_written(reading))
+            and second_condition_written(reading) and kept_arms_written(reading)
+            and r47_written(reading))
 
 
 def missing_fold_key(d):
@@ -1075,11 +1196,13 @@ def fold_keys_missing(reading):
 
 
 def worked_out(d):
-    """What of a report's sign flag and logistic mark, as the reading gives them, differs from what write works out
-    again from the report's logistic fold records (R43): none, one or both, by name."""
+    """What of a report's sign flag, logistic mark and R47 unscored flag, as the reading gives them, differs from
+    what write works out again from the report's logistic fold records (R43, R47): none or more, by name."""
     recs = d.get("logistic_folds") or []
     given = (("its sign flag", d.get("coefficient_under_0"), coefficient_under_0(recs)),
-             ("its logistic mark", d.get("logistic_marked"), marked(recs)))
+             ("its logistic mark", d.get("logistic_marked"), marked(recs)),
+             ("its unscored_no_finite_first_step flag", d.get("logistic_unscored_no_finite_first_step"),
+              unscored_from_folds(recs)))
     return [what for what, as_read, found in given if as_read is not found]
 
 
@@ -1271,6 +1394,10 @@ def tables(record):
         + [f"| *{p['species']}* | {p['arm']} | {c(p['datasets'])} | {dec(p['median'], 4)} | {c(p['better'])} "
            f"| {c(p['worse'])} | {c(p['same'])} |"
            for p in pooled if p["scope"] == "species" and p["measure"] == "balanced_accuracy"],
+        "r47_audit": ["| Arm | Scored reports | Unscored (no finite first step) |",
+                      "|---|---:|---:|"]
+        + [f"| {r['arm']} | {c(r['scored_reports'])} | {c(r['unscored_no_finite_first_step_reports'])} |"
+           for r in rules if r["count"] == "all"],
     }
 
 
@@ -1300,6 +1427,8 @@ def plan():
             "print_checks": SUMS,
             "counts": {"all": "decides", "without_marked": BESIDE, "without_flagged": "decides"},
             "can_be_kept": list(CAN_BE_KEPT), "descriptive_only": [a for a in ARMS if not can_be_kept(a)],
+            "r47": {"descriptive_no_finite_first_step": "unscored_no_finite_first_step",
+                    "weighted_no_finite_first_step": "stops_read"},
             "vme_rule": VME_RULE,
             "measures": list(MEASURES), "lower_better": list(LOWER_BETTER), "datasets_columns": DATASET_COLUMNS,
             "pooled_columns": POOLED_COLUMNS, "rule_columns": RULE_COLUMNS, "transition_columns": TRANSITION_COLUMNS}

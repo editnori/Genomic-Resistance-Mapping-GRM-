@@ -16,6 +16,43 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static CATALOG_V2: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CATALOG_V2: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Enable opt-in `--catalog-v2` Wave 8E mapping fixes (space/underscore token
+/// normalization + verified species/gene-scoped overrides). Default rev14 mode
+/// remains untouched when this is never called.
+pub fn enable_catalog_v2() {
+    CATALOG_V2.store(true, Ordering::SeqCst);
+}
+
+/// Whether opt-in `--catalog-v2` mapping fixes are active.
+pub fn catalog_v2_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_CATALOG_V2.with(|c| c.get()) {
+        return v;
+    }
+    CATALOG_V2.load(Ordering::SeqCst)
+}
+
+#[cfg(test)]
+pub(crate) fn with_catalog_v2<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<bool>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_CATALOG_V2.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_CATALOG_V2.with(|c| c.replace(Some(enabled)));
+    let _reset = Reset(prev);
+    f()
+}
 
 pub const CATALOG_URL: &str =
     "https://ftp.ncbi.nlm.nih.gov/pathogen/Antimicrobial_resistance/AMRFinderPlus/database/latest";
@@ -377,6 +414,77 @@ pub fn explain(rule: &[Vec<&str>], hits: &[FamilyHit]) -> (bool, Vec<String>) {
         let matching: Vec<&FamilyHit> = hits
             .iter()
             .filter(|h| group.iter().any(|t| token_match(t, &h.class, &h.subclass)))
+            .collect();
+        if matching.is_empty() {
+            all = false;
+        }
+        used.extend(matching.into_iter().map(|h| h.group.clone()));
+    }
+    used.sort();
+    used.dedup();
+    (all, used)
+}
+
+fn fold_v2_token(s: &str) -> String {
+    s.trim().replace('_', " ")
+}
+
+/// Opt-in Wave 8E `--catalog-v2` token matcher: folds underscores to spaces so
+/// `FUSIDIC_ACID` matches `C:FUSIDIC ACID` (and vice versa) while preserving
+/// exact token semantics everywhere else.
+pub fn token_match_v2(token: &str, class: &str, subclass: &str) -> bool {
+    let (kind, want) = token.split_at(2);
+    let field = if kind == "C:" { class } else { subclass };
+    let want_norm = fold_v2_token(want);
+    field.split('/').any(|t| fold_v2_token(t) == want_norm)
+}
+
+/// Opt-in Wave 8E `--catalog-v2` verified species/gene-scoped overrides
+/// (Gates 1-4 verified on BV-BRC cohorts with 0 false positives):
+/// - `escherichia_coli` + `tobramycin`: `aac(3)-IId`
+/// - `streptococcus_pneumoniae` + `cefuroxime`: `pbp2x_I371T`, `pbp2x_N605T`
+/// - `streptococcus_pneumoniae` + `meropenem`: `pbp2x_I371T`
+pub fn v2_species_gene_override(species: &str, drug: &str, hit: &FamilyHit) -> bool {
+    let sp = crate::curate::slug(species);
+    let d = drug.trim().to_ascii_lowercase();
+    let matches_sym = |sym: &str| hit.allele == sym || hit.group == sym || hit.family == sym;
+    match (sp.as_str(), d.as_str()) {
+        ("escherichia_coli", "tobramycin") => matches_sym("aac(3)-IId"),
+        ("streptococcus_pneumoniae", "cefuroxime") => {
+            matches_sym("pbp2x_I371T") || matches_sym("pbp2x_N605T")
+        }
+        ("streptococcus_pneumoniae", "meropenem") => matches_sym("pbp2x_I371T"),
+        _ => false,
+    }
+}
+
+/// Opt-in Wave 8E `--catalog-v2` analogue of [`counts_for`].
+pub fn counts_for_v2(rule: &[Vec<&str>], hit: &FamilyHit, species: &str, drug: &str) -> bool {
+    rule.iter()
+        .flatten()
+        .any(|t| token_match_v2(t, &hit.class, &hit.subclass))
+        || v2_species_gene_override(species, drug, hit)
+}
+
+/// Opt-in Wave 8E `--catalog-v2` analogue of [`explain`].
+pub fn explain_v2(
+    rule: &[Vec<&str>],
+    hits: &[FamilyHit],
+    species: &str,
+    drug: &str,
+) -> (bool, Vec<String>) {
+    let mut used = Vec::new();
+    let mut all = true;
+    let single_group = rule.len() == 1;
+    for group in rule {
+        let matching: Vec<&FamilyHit> = hits
+            .iter()
+            .filter(|h| {
+                group
+                    .iter()
+                    .any(|t| token_match_v2(t, &h.class, &h.subclass))
+                    || (single_group && v2_species_gene_override(species, drug, h))
+            })
             .collect();
         if matching.is_empty() {
             all = false;
@@ -755,5 +863,161 @@ mod tests {
         let fams = family_calls(&cat, &hits);
         assert_eq!(fams[0].family, "blaX");
         assert!(explain(&drug_rule("meropenem").unwrap(), &fams).0);
+    }
+
+    #[test]
+    fn catalog_v2_opt_in_catches_all_seven_verified_wave8e_gaps_and_preserves_rev14_default() {
+        let make_hit = |sym: &str, fam: &str, class: &str, subclass: &str| FamilyHit {
+            family: fam.into(),
+            group: sym.into(),
+            allele: sym.into(),
+            containment: 1.0,
+            class: class.into(),
+            subclass: subclass.into(),
+        };
+
+        // Default process state must remain rev14 (catalog_v2 disabled).
+        assert!(!catalog_v2_enabled());
+
+        // 1-3: FUSIDIC_ACID vs C:FUSIDIC ACID (3 verified fusA point mutations).
+        let fus_rule = drug_rule("fusidic acid").unwrap();
+        for sym in ["fusA_L461K", "fusA_L461S", "fusA_H457Y"] {
+            let h = make_hit(sym, "fusA", "FUSIDIC_ACID", "FUSIDIC_ACID");
+            // Rev14 stays untouched (unmatched on underscore token).
+            assert!(!counts_for(&fus_rule, &h));
+            assert!(!explain(&fus_rule, std::slice::from_ref(&h)).0);
+            // Catalog-v2 catches all 3 cleanly.
+            assert!(counts_for_v2(
+                &fus_rule,
+                &h,
+                "staphylococcus_aureus",
+                "fusidic acid"
+            ));
+            let (called, used) = explain_v2(
+                &fus_rule,
+                std::slice::from_ref(&h),
+                "staphylococcus_aureus",
+                "fusidic acid",
+            );
+            assert!(called);
+            assert_eq!(used, vec![sym.to_string()]);
+        }
+
+        // 4: E. coli tobramycin aac(3)-IId (annotated GENTAMICIN only).
+        let tob_rule = drug_rule("tobramycin").unwrap();
+        let aac_iid = make_hit("aac(3)-IId", "aac(3)-IId", "AMINOGLYCOSIDE", "GENTAMICIN");
+        assert!(!counts_for(&tob_rule, &aac_iid));
+        assert!(!explain(&tob_rule, std::slice::from_ref(&aac_iid)).0);
+        assert!(counts_for_v2(
+            &tob_rule,
+            &aac_iid,
+            "escherichia_coli",
+            "tobramycin"
+        ));
+        assert!(
+            explain_v2(
+                &tob_rule,
+                std::slice::from_ref(&aac_iid),
+                "escherichia_coli",
+                "tobramycin"
+            )
+            .0
+        );
+        // Zero false positives: wrong species or wrong drug must NOT match.
+        assert!(!counts_for_v2(
+            &tob_rule,
+            &aac_iid,
+            "staphylococcus_aureus",
+            "tobramycin"
+        ));
+        let ert_rule = drug_rule("ertapenem").unwrap();
+        assert!(!counts_for_v2(
+            &ert_rule,
+            &aac_iid,
+            "escherichia_coli",
+            "ertapenem"
+        ));
+
+        // 5-7: S. pneumoniae pbp2x_I371T (cefuroxime & meropenem) and pbp2x_N605T (cefuroxime).
+        let cxm_rule = drug_rule("cefuroxime").unwrap();
+        let mem_rule = drug_rule("meropenem").unwrap();
+        let pbp_i371t = make_hit("pbp2x_I371T", "pbp2x", "BETA-LACTAM", "BETA-LACTAM");
+        let pbp_n605t = make_hit("pbp2x_N605T", "pbp2x", "BETA-LACTAM", "BETA-LACTAM");
+        // Rev14 default untouched.
+        assert!(!explain(&cxm_rule, std::slice::from_ref(&pbp_i371t)).0);
+        assert!(!explain(&cxm_rule, std::slice::from_ref(&pbp_n605t)).0);
+        assert!(!explain(&mem_rule, std::slice::from_ref(&pbp_i371t)).0);
+        // Catalog-v2 catches all 3 verified pbp2x cases.
+        assert!(
+            explain_v2(
+                &cxm_rule,
+                std::slice::from_ref(&pbp_i371t),
+                "streptococcus_pneumoniae",
+                "cefuroxime"
+            )
+            .0
+        );
+        assert!(
+            explain_v2(
+                &cxm_rule,
+                std::slice::from_ref(&pbp_n605t),
+                "streptococcus_pneumoniae",
+                "cefuroxime"
+            )
+            .0
+        );
+        assert!(
+            explain_v2(
+                &mem_rule,
+                std::slice::from_ref(&pbp_i371t),
+                "streptococcus_pneumoniae",
+                "meropenem"
+            )
+            .0
+        );
+        // Zero false positives: pbp2x_N605T on meropenem (failed Wave 8E Gate 4), pbp2b hitchhiker,
+        // and wrong-species or wrong-drug SXT must NOT trigger overrides.
+        assert!(
+            !explain_v2(
+                &mem_rule,
+                std::slice::from_ref(&pbp_n605t),
+                "streptococcus_pneumoniae",
+                "meropenem"
+            )
+            .0
+        );
+        let pbp2b = make_hit("pbp2b_E476G", "pbp2b", "BETA-LACTAM", "BETA-LACTAM");
+        assert!(
+            !explain_v2(
+                &cxm_rule,
+                std::slice::from_ref(&pbp2b),
+                "streptococcus_pneumoniae",
+                "cefuroxime"
+            )
+            .0
+        );
+        let sxt_rule = drug_rule("sulfamethoxazole/trimethoprim").unwrap();
+        assert!(
+            !explain_v2(
+                &sxt_rule,
+                std::slice::from_ref(&pbp_i371t),
+                "streptococcus_pneumoniae",
+                "sulfamethoxazole/trimethoprim"
+            )
+            .0
+        );
+        assert!(
+            !explain_v2(
+                &cxm_rule,
+                std::slice::from_ref(&pbp_i371t),
+                "escherichia_coli",
+                "cefuroxime"
+            )
+            .0
+        );
+
+        // Verify thread-local opt-in toggle helper.
+        with_catalog_v2(true, || assert!(catalog_v2_enabled()));
+        assert!(!catalog_v2_enabled());
     }
 }

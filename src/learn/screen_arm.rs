@@ -136,6 +136,42 @@ pub struct Screened {
     pub informative: usize,
 }
 
+/// Result of Wave 8B union lineage-stratified CMH screening over a joined
+/// `[first_block | K31]` candidate matrix (`--exp-inputs k15-k31`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct UnionCmhScreened {
+    pub screened: Screened,
+    /// Kept features drawn from the leading block (`row < first_block_rows`, i.e. `k=15`).
+    pub passed_first: usize,
+    /// Kept features drawn from the trailing `k=31` block (`row >= first_block_rows`).
+    pub passed_k31: usize,
+}
+
+/// Ranks a joined `[K15 | K31]` union matrix strictly on `fit` samples using
+/// lineage-stratified Cochran-Mantel-Haenszel statistics and partitions the
+/// kept budget by source block (`first_block_rows`).
+pub fn union_cmh_screen(
+    x: &BitMatrix,
+    y: &Bits,
+    fit: &Bits,
+    lineage: &[u32],
+    first_block_rows: usize,
+    k: usize,
+) -> UnionCmhScreened {
+    let screened = cmh_screen(x, y, fit, lineage, k);
+    let passed_first = screened
+        .feats
+        .iter()
+        .filter(|&&f| (f as usize) < first_block_rows)
+        .count();
+    let passed_k31 = screened.feats.len() - passed_first;
+    UnionCmhScreened {
+        screened,
+        passed_first,
+        passed_k31,
+    }
+}
+
 /// The strata of the fitting samples `fit`: for each sample, the index of
 /// its informative stratum (two or more fitting samples, both classes) in
 /// ascending order of the lineage id, or None; and the (n, r) of each
@@ -299,6 +335,7 @@ pub struct FitTime {
 
 struct ArmContext {
     rule: Rule,
+    from_input_arm: bool,
     lineage: Vec<u32>,
     label: (String, Option<usize>, String),
     folds: Vec<FoldNote>,
@@ -319,14 +356,21 @@ impl Drop for Installed {
     }
 }
 
-/// Installs a context for one dataset's fits on this thread when an arm is
-/// active, with each sample's lineage; None otherwise, and then nothing
-/// here is called.
+/// Installs a context for one dataset's fits on this thread when a C4 screen arm
+/// OR the opt-in Wave 8B `k15-k31` union CMH input arm is active; None otherwise,
+/// leaving unflagged default rev14 runs completely untouched.
 pub fn install(lineage: &[u32]) -> Option<Installed> {
-    let settings = active()?;
+    let (rule, from_input_arm) = if let Some(settings) = active() {
+        (settings.rule, false)
+    } else if crate::input_arms::union_cmh_active() {
+        (Rule::Cmh, true)
+    } else {
+        return None;
+    };
     CONTEXT.with(|c| {
         *c.borrow_mut() = Some(ArmContext {
-            rule: settings.rule,
+            rule,
+            from_input_arm,
             lineage: lineage.to_vec(),
             label: (String::new(), None, String::new()),
             folds: Vec::new(),
@@ -335,6 +379,26 @@ pub fn install(lineage: &[u32]) -> Option<Installed> {
         })
     });
     Some(Installed(()))
+}
+
+/// Read-only audit helper for `eval::screen_fold`: when the Wave 8B `k15-k31`
+/// union CMH input arm is active, screens `cx` with the exact same lineage-stratified
+/// CMH rule used inside `screen_fit` without mutating C4 screen logs; otherwise
+/// delegates directly to `learn::screen`.
+pub fn screen_for_audit(x: &BitMatrix, y: &Bits, fit: &Bits, k: usize) -> Vec<u32> {
+    let union_cmh = CONTEXT.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|ctx| ctx.from_input_arm && ctx.rule == Rule::Cmh)
+    });
+    if !union_cmh {
+        return super::screen(x, y, fit, k);
+    }
+    CONTEXT.with(|c| {
+        let ctx = c.borrow();
+        let ctx = ctx.as_ref().expect("installed");
+        cmh_screen(x, y, fit, &ctx.lineage, k).feats
+    })
 }
 
 fn installed() -> bool {
@@ -972,5 +1036,69 @@ mod tests {
             }
         }
         0
+    }
+
+    #[test]
+    fn union_cmh_screen_is_deterministic_and_zero_leakage_under_outer_label_poisoning() {
+        // Synthetic 64-sample cohort across 4 lineages (32 fit + 32 outer test).
+        // First 4 rows represent K15 block (row 0 = true within-lineage signal);
+        // Trailing 4 rows represent K31 block (row 4 = secondary signal, row 5 = lineage-confounded decoy).
+        let n = 64usize;
+        let lineage: Vec<u32> = (0..n).map(|i| (i % 4) as u32).collect();
+        let fit = Bits::from_indices(n, 0..32);
+        let y_clean = Bits::from_indices(n, (0..n).filter(|&i| (i / 4) % 2 == 0));
+
+        let mut x = BitMatrix::with_cols(n);
+        // Row 0 (K15): matches resistance strongly across all 4 lineages.
+        x.push_row(Bits::from_indices(n, (0..n).filter(|&i| (i / 4) % 2 == 0 && i != 0)).words());
+        // Row 1..3 (K15 noise).
+        for r in 1..4usize {
+            x.push_row(Bits::from_indices(n, (0..n).filter(|&i| (i + r) % 3 == 0)).words());
+        }
+        // Row 4 (K31): moderate within-lineage resistance marker.
+        x.push_row(
+            Bits::from_indices(
+                n,
+                (0..n).filter(|&i| ((i / 4) % 2 == 0 && i % 8 != 1) || i == 7),
+            )
+            .words(),
+        );
+        // Row 5 (K31): pure lineage marker (present only in lineages 0 & 1 -> zero within-stratum variance).
+        x.push_row(Bits::from_indices(n, (0..n).filter(|&i| lineage[i] < 2)).words());
+        // Row 6..7 (K31 noise).
+        for r in 6..8usize {
+            x.push_row(Bits::from_indices(n, (0..n).filter(|&i| (i + r) % 5 == 0)).words());
+        }
+
+        let res_a = union_cmh_screen(&x, &y_clean, &fit, &lineage, 4, 3);
+        let res_a2 = union_cmh_screen(&x, &y_clean, &fit, &lineage, 4, 3);
+        assert_eq!(res_a, res_a2);
+        assert_eq!(res_a.screened.feats[0], 0);
+        assert_eq!(res_a.passed_first + res_a.passed_k31, 3);
+        assert!(res_a.passed_first >= 1 && res_a.passed_k31 >= 1);
+
+        // Gate 4 Outer-Label & Outer-Lineage Poisoning Proof: invert EVERY outer test label
+        // (indices 32..64) and scramble outer lineages -> stats and kept features must be identical!
+        let mut y_poison = y_clean.clone();
+        let mut lin_poison = lineage.clone();
+        for (i, lin_slot) in lin_poison.iter_mut().enumerate().skip(32) {
+            if y_poison.contains(i) {
+                y_poison = y_poison.and_not(&Bits::from_indices(n, [i]));
+            } else {
+                y_poison.insert(i);
+            }
+            *lin_slot = 999;
+        }
+        let (stats_a, _, _) = cmh_statistics(&x, &y_clean, &fit, &lineage);
+        let (stats_b, _, _) = cmh_statistics(&x, &y_poison, &fit, &lin_poison);
+        let max_diff = stats_a
+            .iter()
+            .zip(&stats_b)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f64, f64::max);
+        assert_eq!(max_diff, 0.0);
+
+        let res_b = union_cmh_screen(&x, &y_poison, &fit, &lin_poison, 4, 3);
+        assert_eq!(res_a, res_b);
     }
 }

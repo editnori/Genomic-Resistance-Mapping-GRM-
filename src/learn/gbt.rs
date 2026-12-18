@@ -65,6 +65,14 @@ pub(crate) fn aft_working_hessian_floor(sigma: f64) -> f64 {
     (0.25 / sigma).max(AFT_H_MIN)
 }
 
+/// Default exact-row anchoring weight (`w_exact = 1.0`) for Wave 9A
+/// `Objective::AugLagCensored`.
+pub const AUGLAG_W_EXACT: f64 = 1.0;
+
+/// Inner-validation grid for the controllable bound-deficit multiplier
+/// `lambda_cens` in Wave 9A `censoradmet_auglag`, in deterministic ascending order.
+pub const AUGLAG_LAMBDAS: [f64; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
+
 pub enum Objective<'a> {
     Logistic {
         y: &'a Bits,
@@ -89,6 +97,14 @@ pub enum Objective<'a> {
         value: &'a [f64],
         censor: &'a [Censor],
         sigma: f64,
+    },
+    /// Opt-in Wave 9A exact-anchored augmented-Lagrangian censored MIC objective
+    /// (`w_exact = 1.0` exact anchor + controllable bound-deficit multiplier `lambda_cens`).
+    AugLagCensored {
+        value: &'a [f64],
+        censor: &'a [Censor],
+        w_exact: f64,
+        lambda_cens: f64,
     },
 }
 
@@ -373,6 +389,207 @@ pub(crate) fn aft_interval_base(
     0.5 * (lo + hi)
 }
 
+/// Exact-anchored augmented-Lagrangian censored MIC loss (`Wave 9A`).
+///
+/// Anchors `Censor::Exact` rows with weight `w_exact` (`0.5 * w_exact * (f - v)^2`)
+/// and penalizes bound violations on `Censor::AtMost` (`f > v`) and
+/// `Censor::Above` (`f < v + 1`) with multiplier `lambda_cens`.
+pub fn auglag_censored_loss(
+    f: f64,
+    value: f64,
+    censor: Censor,
+    w_exact: f64,
+    lambda_cens: f64,
+) -> f64 {
+    assert!(
+        w_exact.is_finite() && w_exact > 0.0 && lambda_cens.is_finite() && lambda_cens >= 0.0,
+        "auglag weights must be finite with w_exact > 0 and lambda_cens >= 0"
+    );
+    match censor {
+        Censor::Exact => {
+            let d = f - value;
+            0.5 * w_exact * d * d
+        }
+        Censor::AtMost => {
+            let d = (f - value).max(0.0);
+            0.5 * lambda_cens * d * d
+        }
+        Censor::Above => {
+            let d = ((value + 1.0) - f).max(0.0);
+            0.5 * lambda_cens * d * d
+        }
+    }
+}
+
+/// Exact analytic `(d loss / df, d^2 loss / df^2)` of `auglag_censored_loss`.
+pub fn auglag_censored_grad_hess(
+    f: f64,
+    value: f64,
+    censor: Censor,
+    w_exact: f64,
+    lambda_cens: f64,
+) -> (f64, f64) {
+    assert!(
+        w_exact.is_finite() && w_exact > 0.0 && lambda_cens.is_finite() && lambda_cens >= 0.0,
+        "auglag weights must be finite with w_exact > 0 and lambda_cens >= 0"
+    );
+    match censor {
+        Censor::Exact => (w_exact * (f - value), w_exact),
+        Censor::AtMost if f > value => (lambda_cens * (f - value), lambda_cens),
+        Censor::Above if f < value + 1.0 => (lambda_cens * (f - (value + 1.0)), lambda_cens),
+        _ => (0.0, 0.0),
+    }
+}
+
+/// Finite convex intercept initialization for `Objective::AugLagCensored` on `fit_mask`.
+pub(crate) fn auglag_censored_base(
+    value: &[f64],
+    censor: &[Censor],
+    w_exact: f64,
+    lambda_cens: f64,
+    fit_mask: &Bits,
+) -> f64 {
+    let items: Vec<(f64, Censor)> = fit_mask
+        .iter_ones()
+        .map(|i| (value[i], censor[i]))
+        .collect();
+    if items.is_empty() {
+        return 0.0;
+    }
+    let has_exact = items.iter().any(|&(_, c)| c == Censor::Exact);
+    let has_lower = items
+        .iter()
+        .any(|&(_, c)| matches!(c, Censor::Exact | Censor::Above));
+    let has_upper = items
+        .iter()
+        .any(|&(_, c)| matches!(c, Censor::Exact | Censor::AtMost));
+    if !has_exact && (!has_lower || !has_upper) {
+        let mut bounds: Vec<f64> = items
+            .iter()
+            .map(|&(v, c)| if c == Censor::Above { v + 1.0 } else { v })
+            .collect();
+        bounds.sort_by(f64::total_cmp);
+        return bounds[bounds.len() / 2];
+    }
+    let (mut lo, mut hi) =
+        items
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &(v, c)| {
+                let hi_v = if c == Censor::Above { v + 1.0 } else { v };
+                (a.min(v), b.max(hi_v))
+            });
+    lo -= 1.0;
+    hi += 1.0;
+    let grad_sum = |c: f64| -> f64 {
+        items
+            .iter()
+            .map(|&(v, ce)| auglag_censored_grad_hess(c, v, ce, w_exact, lambda_cens).0)
+            .sum()
+    };
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        if grad_sum(mid) < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Strictly training-derived, clinical-breakpoint-guarded assay plate bounds
+/// `[l_plate, u_plate]` for Wave 9A dual-head `plate_clamped_sigma15_clip`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlateBounds {
+    pub l_plate: f64,
+    pub u_plate: f64,
+}
+
+/// Dual-head Wave 9A MIC prediction separating the unclamped latent survival
+/// head `(mu_latent, sigma)` (used for interval NLL and clinical breakpoint
+/// calls with zero disagreement vs `aft-amr`) from the breakpoint-guarded
+/// assay-bounded point dilution estimate `mu_point_clamped`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DualHeadMicPrediction {
+    pub mu_latent: f64,
+    pub sigma: f64,
+    pub mu_point_clamped: f64,
+}
+
+impl DualHeadMicPrediction {
+    /// Clinical resistant call (`true` iff latent MIC lies strictly above `r_above + 0.5`).
+    pub fn clinical_resistant(&self, r_above: i32) -> bool {
+        self.mu_latent > r_above as f64 + 0.5
+    }
+
+    /// Clinical resistant call computed from the clamped point head; guaranteed
+    /// mathematically identical to `clinical_resistant(r_above)` whenever
+    /// `PlateBounds` was constructed with `breakpoint_r_above = Some(r_above)`.
+    pub fn clamped_clinical_resistant(&self, r_above: i32) -> bool {
+        self.mu_point_clamped > r_above as f64 + 0.5
+    }
+}
+
+impl PlateBounds {
+    /// Clamp a latent log2 MIC prediction to `[l_plate, u_plate]`.
+    pub fn clamp(&self, mu_latent: f64) -> f64 {
+        mu_latent.clamp(self.l_plate, self.u_plate)
+    }
+
+    /// Emit both unclamped latent head `(mu_latent, sigma)` and clamped point head.
+    pub fn dual_head_predict(&self, mu_latent: f64, sigma: f64) -> DualHeadMicPrediction {
+        DualHeadMicPrediction {
+            mu_latent,
+            sigma,
+            mu_point_clamped: self.clamp(mu_latent),
+        }
+    }
+}
+
+/// Computes strictly training-derived assay plate bounds `[l_plate, u_plate]`
+/// over `train_mask` ONLY, guarded around the training clinical breakpoint
+/// `r_above` so `l_plate <= r_above < r_above + 1 <= u_plate` always holds.
+pub fn compute_guarded_plate_bounds(
+    value: &[f64],
+    censor: &[Censor],
+    train_mask: &Bits,
+    breakpoint_r_above: Option<i32>,
+) -> PlateBounds {
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for i in train_mask.iter_ones() {
+        let v = value[i];
+        let v_hi = if censor[i] == Censor::Above {
+            v + 1.0
+        } else {
+            v
+        };
+        if v < lo {
+            lo = v;
+        }
+        if v_hi > hi {
+            hi = v_hi;
+        }
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        lo = 0.0;
+        hi = 0.0;
+    }
+    if let Some(r_above) = breakpoint_r_above {
+        let bp_lo = r_above as f64;
+        let bp_hi = (r_above + 1) as f64;
+        lo = lo.min(bp_lo);
+        hi = hi.max(bp_hi);
+    }
+    if lo > hi {
+        std::mem::swap(&mut lo, &mut hi);
+    }
+    PlateBounds {
+        l_plate: lo,
+        u_plate: hi,
+    }
+}
+
 struct Grad {
     g: Vec<f64>,
     h: Vec<f64>,
@@ -406,6 +623,12 @@ fn gradients(obj: &Objective, f: &[f64], weight: &[f64]) -> Grad {
                 let (gi, hi) = aft_interval_grad_hess(f[i], value[i], censor[i], *sigma);
                 (gi, hi.max(aft_working_hessian_floor(*sigma)))
             }
+            Objective::AugLagCensored {
+                value,
+                censor,
+                w_exact,
+                lambda_cens,
+            } => auglag_censored_grad_hess(f[i], value[i], censor[i], *w_exact, *lambda_cens),
         };
         g[i] = gi * weight[i];
         h[i] = hi * weight[i];
@@ -440,6 +663,12 @@ fn loss(obj: &Objective, f: &[f64], mask: &Bits, weight: &[f64]) -> f64 {
                 censor,
                 sigma,
             } => aft_interval_nll(f[i], value[i], censor[i], *sigma),
+            Objective::AugLagCensored {
+                value,
+                censor,
+                w_exact,
+                lambda_cens,
+            } => auglag_censored_loss(f[i], value[i], censor[i], *w_exact, *lambda_cens),
         };
         total += l * weight[i];
         wsum += weight[i];
@@ -608,7 +837,9 @@ pub fn sample_weights(obj: &Objective, fit: &Bits) -> Vec<f64> {
                 })
                 .collect()
         }
-        Objective::Censored { .. } | Objective::AftInterval { .. } => vec![1.0; n],
+        Objective::Censored { .. }
+        | Objective::AftInterval { .. }
+        | Objective::AugLagCensored { .. } => vec![1.0; n],
     }
 }
 
@@ -724,6 +955,12 @@ fn fit_inner(
                     censor,
                     sigma,
                 } => aft_interval_base(value, censor, *sigma, fit_mask),
+                Objective::AugLagCensored {
+                    value,
+                    censor,
+                    w_exact,
+                    lambda_cens,
+                } => auglag_censored_base(value, censor, *w_exact, *lambda_cens, fit_mask),
             };
             (base, vec![base; x.cols])
         }
@@ -783,6 +1020,7 @@ fn fit_inner(
                 Objective::Logistic { .. } => "logistic",
                 Objective::Censored { .. } => "censored",
                 Objective::AftInterval { .. } => "aft-interval",
+                Objective::AugLagCensored { .. } => "auglag-censored",
             }),
             rule: params.tie,
             seed: params.seed,
@@ -2140,5 +2378,105 @@ mod tests {
             4,
         );
         assert_eq!(ranked, ranked_mut);
+    }
+
+    #[test]
+    fn auglag_censored_grad_hess_matches_central_finite_differences_and_reduces_to_censored() {
+        let eps = 1e-6;
+        for &w_exact in &[0.5, 1.0, 2.0] {
+            for &lambda_cens in &AUGLAG_LAMBDAS {
+                for &(censor, v, fs) in &[
+                    (Censor::Exact, 2.0, [-1.5, 0.0, 2.0, 4.25]),
+                    (Censor::AtMost, 1.0, [-1.0, 0.5, 1.5, 3.25]),
+                    (Censor::Above, 3.0, [0.5, 2.5, 4.5, 6.0]),
+                ] {
+                    for &f in &fs {
+                        let (g, h) = auglag_censored_grad_hess(f, v, censor, w_exact, lambda_cens);
+                        let lp = auglag_censored_loss(f + eps, v, censor, w_exact, lambda_cens);
+                        let lm = auglag_censored_loss(f - eps, v, censor, w_exact, lambda_cens);
+                        let gp =
+                            auglag_censored_grad_hess(f + eps, v, censor, w_exact, lambda_cens).0;
+                        let gm =
+                            auglag_censored_grad_hess(f - eps, v, censor, w_exact, lambda_cens).0;
+                        let fd_g = (lp - lm) / (2.0 * eps);
+                        let fd_h = (gp - gm) / (2.0 * eps);
+                        assert!(
+                            (g - fd_g).abs() < 1e-6,
+                            "grad mismatch for {censor:?} f={f} w={w_exact} lam={lambda_cens}: analytic={g}, fd={fd_g}"
+                        );
+                        assert!(
+                            (h - fd_h).abs() < 1e-6,
+                            "hess mismatch for {censor:?} f={f} w={w_exact} lam={lambda_cens}: analytic={h}, fd={fd_h}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Exact parity with Objective::Censored when w_exact == 1.0 && lambda_cens == 1.0.
+        let value = vec![-2.0, 0.0, 1.0, 3.0, 4.0];
+        let censor = vec![
+            Censor::AtMost,
+            Censor::Exact,
+            Censor::Exact,
+            Censor::Above,
+            Censor::Above,
+        ];
+        let f = vec![-1.0, 0.5, 0.25, 2.0, 6.0];
+        let w = vec![1.0; 5];
+        let mask = Bits::ones(5);
+        let obj_c = Objective::Censored {
+            value: &value,
+            censor: &censor,
+        };
+        let obj_a = Objective::AugLagCensored {
+            value: &value,
+            censor: &censor,
+            w_exact: 1.0,
+            lambda_cens: 1.0,
+        };
+        let gc = gradients(&obj_c, &f, &w);
+        let ga = gradients(&obj_a, &f, &w);
+        assert_eq!(gc.g, ga.g);
+        assert_eq!(gc.h, ga.h);
+        assert!((loss(&obj_c, &f, &mask, &w) - loss(&obj_a, &f, &mask, &w)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn dual_head_guarded_plate_bounds_guarantee_zero_clinical_disagreement_and_zero_leakage() {
+        let value = vec![-2.0, -1.0, 0.0, 1.0, 2.0, 999.0, -999.0];
+        let censor = vec![
+            Censor::AtMost,
+            Censor::Exact,
+            Censor::Exact,
+            Censor::Exact,
+            Censor::Above,
+            Censor::Exact,
+            Censor::Exact,
+        ];
+        let train_mask = Bits::from_indices(7, 0..5);
+        // Even if breakpoint r_above lies outside training MIC range (e.g. r_above = 4),
+        // the guard guarantees l_plate <= r_above < r_above + 1 <= u_plate.
+        for r_above in [-3, 0, 2, 4] {
+            let bounds = compute_guarded_plate_bounds(&value, &censor, &train_mask, Some(r_above));
+            assert!(bounds.l_plate <= r_above as f64);
+            assert!(bounds.u_plate >= (r_above + 1) as f64);
+            for k in -200..=200 {
+                let mu = k as f64 * 0.1;
+                let pred = bounds.dual_head_predict(mu, 1.0);
+                assert_eq!(
+                    pred.clinical_resistant(r_above),
+                    pred.clamped_clinical_resistant(r_above),
+                    "zero clinical disagreement violated at mu={mu}, r_above={r_above}, bounds={bounds:?}"
+                );
+                assert!(pred.mu_point_clamped >= bounds.l_plate);
+                assert!(pred.mu_point_clamped <= bounds.u_plate);
+            }
+        }
+        // Gate 4 outer poisoning proof: mutating test indices 5,6 does not move bounds at all.
+        let value_clean = vec![-2.0, -1.0, 0.0, 1.0, 2.0, 0.0, 0.0];
+        let b_clean = compute_guarded_plate_bounds(&value_clean, &censor, &train_mask, Some(1));
+        let b_poison = compute_guarded_plate_bounds(&value, &censor, &train_mask, Some(1));
+        assert_eq!(b_clean, b_poison);
     }
 }

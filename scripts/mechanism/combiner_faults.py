@@ -1,7 +1,7 @@
-"""combiner_faults.py: the faults of the combiner reading's script (combiner.py, C1 to C123), each planted in turn, and
+"""combiner_faults.py: the faults of the combiner reading's script (combiner.py, C1 to C131), each planted in turn, and
 the SYNTHETIC test that must catch it. C39 to C60 are the rules of ruling R30, C61 to C74 those of ruling R37, C75 to
-C91 those of ruling R43, the last four the third review's N11, N12, N15 and N16, and C92 to C123 those of ruling R46,
-the last four the fourth review's M5, M6, M7 and M22.
+C91 those of ruling R43, the last four the third review's N11, N12, N15 and N16, C92 to C123 those of ruling R46,
+the last four the fourth review's M5, M6, M7 and M22, and C124 to C131 those of ruling R47.
 
     python3 -I scripts/mechanism/combiner_faults.py [--out faults.tsv]
 
@@ -464,6 +464,32 @@ def plain_load(path):
         return json.load(f)
 
 
+def skip_all_logistic_unscored_coverage(form, labels, calls, folds, fold_recs, logistic_unscored,
+                                        _orig=cb.form_uncovered):
+    # fault C127: gate 6 blind to an unexpected unscored genome in a converged fold of an unscored_no_finite_first_step report
+    if form == "logistic" and logistic_unscored:
+        return False
+    return _orig(form, labels, calls, folds, fold_recs, logistic_unscored)
+
+
+def worked_out_without_r47(d, _orig=cb.worked_out):
+    # fault C129: write not working the R47 unscored flag out again from the logistic fold records
+    return [what for what in _orig(d) if what != "its unscored_no_finite_first_step flag"]
+
+
+def arithmetic_skips_unscored_check(r, _orig=cb.arithmetic_holds):
+    # fault C130: gate 7 letting invented logistic fallback counts through on an unscored_no_finite_first_step report
+    for a in cb.ARMS:
+        if cb.unscored_no_first_step(r, a):
+            continue
+        if int(r[f"{a}_tp"]) != (int(r["mean_tp"]) + int(r[f"{a}_recovered_1to4"]) + int(r[f"{a}_recovered_all5"])
+                                 - int(r[f"{a}_lost"])):
+            return False
+        if int(r[f"{a}_fp"]) != int(r["mean_fp"]) - int(r[f"{a}_cleared"]) + int(r[f"{a}_new_wrong"]):
+            return False
+    return True
+
+
 FAULTS = [
     ("C1", "each fold's arm fitted on every genome, its own held-out genomes among them",
      T + "Crossfit.test_gate_2_counts_no_shared_genome_on_the_standard_read",
@@ -822,6 +848,33 @@ FAULTS = [
     ("C123", "print checking the rule rows of the count over all alone",
      T + "Descriptive.test_print_stops_on_one_field_of_a_logistic_rule_row_changed",
      lambda: mock.patch.object(cb, "tables", tables_all_count_only)),
+    ("C124", "a report with a logistic first Newton step with no finite solution kept in the logistic pooled counts",
+     T + "R47.test_logistic_no_finite_first_step_completes_and_excludes_only_logistic",
+     lambda: mock.patch.object(cb, "unscored_no_first_step", lambda row, arm: False)),
+    ("C125", "a report with a logistic first Newton step with no finite solution also dropped from the weighted mean",
+     T + "R47.test_logistic_no_finite_first_step_completes_and_excludes_only_logistic",
+     lambda: mock.patch.object(cb, "unscored_no_first_step",
+                               lambda row, arm: row.get("logistic_unscored_no_finite_first_step") == "yes")),
+    ("C126", "a weighted fold with no finite first step let past gate 5",
+     T + "R47.test_weighted_no_finite_first_step_still_hard_stops_gates_5_and_6",
+     lambda: mock.patch.object(cb, "ends_pass", lambda not_finite, no_first_step, fits: not_finite == 0 and fits > 0)),
+    ("C127", "gate 6 blind to an unexpected unscored genome in a converged logistic fold of a report with another fold "
+             "at no finite first step",
+     T + "R47.test_logistic_non_finite_or_unexpected_unscored_still_hard_stops",
+     lambda: mock.patch.object(cb, "form_uncovered", skip_all_logistic_unscored_coverage)),
+    ("C128", "write blind to a reading missing R47's report counts or unscored flag",
+     T + "R47.test_write_rejects_tampered_r47_fields_or_invented_fallback_scores",
+     lambda: mock.patch.object(cb, "r47_written", lambda reading: True)),
+    ("C129", "write not working the R47 unscored flag out again from the logistic fold records",
+     T + "R47.test_write_rejects_tampered_r47_fields_or_invented_fallback_scores",
+     lambda: mock.patch.object(cb, "worked_out", worked_out_without_r47)),
+    ("C130", "gate 7 letting invented logistic fallback counts through on an unscored_no_finite_first_step report",
+     T + "R47.test_write_rejects_tampered_r47_fields_or_invented_fallback_scores",
+     lambda: mock.patch.object(cb, "arithmetic_holds", arithmetic_skips_unscored_check)),
+    ("C131", "a single logistic fold with no finite first step not marking the report unscored",
+     T + "R47.test_single_logistic_no_finite_first_step_fold_marks_whole_report_unscored",
+     lambda: mock.patch.object(cb, "unscored_from_folds",
+                               lambda recs: all(r["end"] == cb.NO_FIRST_STEP for r in recs))),
 ]
 
 

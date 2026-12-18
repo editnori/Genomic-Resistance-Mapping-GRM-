@@ -1012,6 +1012,8 @@ pub struct SpeciesThresholds {
     pub near_dup_threshold: f64,
     pub close_relative_threshold: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sketch_size: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis: Option<String>,
 }
 
@@ -1027,6 +1029,12 @@ impl SpeciesThresholds {
             self.near_dup_threshold,
             self.close_relative_threshold
         );
+        if let Some(s) = self.sketch_size {
+            ensure!(
+                s >= 1,
+                "invalid sketch_size for {label}: require sketch_size >= 1, got {s}"
+            );
+        }
         Ok(())
     }
 }
@@ -1036,6 +1044,12 @@ impl SpeciesThresholds {
 pub struct ThresholdFile {
     #[serde(default = "default_thresholds_schema")]
     pub schema: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k_sketch: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wilson_z: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_default_sketch_size: Option<usize>,
     #[serde(default)]
     pub default: Option<SpeciesThresholds>,
     #[serde(default)]
@@ -1054,6 +1068,10 @@ pub struct ThresholdPolicy {
     /// Map keyed by normalized species slug (`curate::slug`).
     pub species: BTreeMap<String, SpeciesThresholds>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_sketch_size: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_k_sketch: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_sha256: Option<String>,
 }
 
@@ -1070,6 +1088,7 @@ impl ThresholdPolicy {
         let default = SpeciesThresholds {
             near_dup_threshold: near_dup,
             close_relative_threshold: close_relative,
+            sketch_size: None,
             basis: Some(
                 "unvalidated default cut-offs; sourcing validated cut-offs on real records requires a separate approved protocol"
                     .to_string(),
@@ -1079,6 +1098,8 @@ impl ThresholdPolicy {
         Ok(ThresholdPolicy {
             default,
             species: BTreeMap::new(),
+            required_sketch_size: None,
+            required_k_sketch: None,
             config_sha256: None,
         })
     }
@@ -1102,8 +1123,35 @@ impl ThresholdPolicy {
             path.display(),
             file.schema
         );
+        if let Some(ks) = file.k_sketch {
+            ensure!(
+                (MIN_K..=MAX_K).contains(&ks),
+                "{}: invalid k_sketch {ks}, expected in {MIN_K}..={MAX_K}",
+                path.display()
+            );
+            policy.required_k_sketch = Some(ks);
+        }
+        if let Some(s) = file.recommended_default_sketch_size {
+            ensure!(
+                s >= 1,
+                "{}: invalid recommended_default_sketch_size {s}",
+                path.display()
+            );
+            policy.required_sketch_size = Some(s);
+        }
         if let Some(d) = file.default {
             d.validate("default")?;
+            if let Some(ds) = d.sketch_size {
+                if let Some(req) = policy.required_sketch_size {
+                    ensure!(
+                        ds == req,
+                        "{}: default.sketch_size ({ds}) disagrees with recommended_default_sketch_size ({req})",
+                        path.display()
+                    );
+                } else {
+                    policy.required_sketch_size = Some(ds);
+                }
+            }
             policy.default = d;
         }
         for (name, t) in file.species {
@@ -1118,6 +1166,32 @@ impl ThresholdPolicy {
         }
         policy.config_sha256 = Some(sha256(&bytes));
         Ok(policy)
+    }
+
+    /// Fail-closed check ensuring the active `(k_sketch, sketch_size)` match
+    /// any `k_sketch` / `sketch_size` pinned in the threshold configuration.
+    pub fn validate_sketch_params(&self, k_sketch: usize, sketch_size: usize) -> Result<()> {
+        if let Some(req_k) = self.required_k_sketch {
+            ensure!(
+                k_sketch == req_k,
+                "thresholds file requires k_sketch={req_k}, but active k_sketch is {k_sketch}"
+            );
+        }
+        if let Some(req_s) = self.required_sketch_size {
+            ensure!(
+                sketch_size == req_s,
+                "thresholds file requires sketch_size={req_s}, but active sketch_size is {sketch_size}; pass --sketch-size {req_s} (or rebuild reference index at s={req_s})"
+            );
+        }
+        for (slug, t) in &self.species {
+            if let Some(sp_s) = t.sketch_size {
+                ensure!(
+                    sketch_size == sp_s,
+                    "thresholds file species {slug:?} requires sketch_size={sp_s}, but active sketch_size is {sketch_size}"
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn for_species(&self, species_slug: Option<&str>) -> ResolvedThresholds {
@@ -2812,6 +2886,12 @@ pub struct ScreenConfig {
     pub k_sketch: usize,
     pub sketch_size: usize,
     pub index_hashes: usize,
+    /// Opt-in Stage-2 exact k-mer tie-break FASTA directory for reference
+    /// genomes when a pair lands inside the ambiguous Wilson error band
+    /// (Wave 8E ultra-clonal M. tuberculosis tie-breaker). Off (`None`) by default.
+    pub stage2_exact_ref_fasta_dir: Option<PathBuf>,
+    /// Exact k-mer length for Stage-2 tie-break (`21` or `31`; default `21`).
+    pub stage2_exact_k: usize,
     pub threads: Option<usize>,
     pub out_dir: PathBuf,
 }
@@ -2831,10 +2911,100 @@ impl Default for ScreenConfig {
             k_sketch: DEFAULT_K_SKETCH,
             sketch_size: DEFAULT_SKETCH_SIZE,
             index_hashes: DEFAULT_INDEX_HASHES,
+            stage2_exact_ref_fasta_dir: None,
+            stage2_exact_k: DEFAULT_K_SKETCH,
             threads: None,
             out_dir: PathBuf::new(),
         }
     }
+}
+
+/// Exact Stage-2 classification for a query-reference pair that fell inside
+/// the ambiguous Stage-1 MinHash Wilson error band.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Stage2Outcome {
+    NearDup,
+    CloseRelative,
+    Clean,
+}
+
+/// Full exact canonical k-mer Jaccard and Mash distance summary computed by
+/// Stage-2 tie-breaking on an ambiguous Wilson-band pair.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExactKmerTieBreak {
+    pub k: usize,
+    pub shared_kmers: u64,
+    pub union_kmers: u64,
+    pub jaccard: f64,
+    pub exact_mash_distance: f64,
+    pub outcome: Stage2Outcome,
+}
+
+/// Extract sorted, deduplicated canonical k-mer hashes for exact Stage-2
+/// Jaccard comparison (`k = 21` or `k = 31`).
+pub fn exact_canonical_kmers(path: &Path, k: usize) -> Result<Vec<u64>> {
+    ensure!(
+        k == 21 || k == 31,
+        "Stage-2 exact k-mer tie-break supports k=21 or k=31, got k={k}"
+    );
+    let space = crate::dna::KmerSpace::new(k);
+    let (kmers, _) = kset::count_file(path, &space, 1)?;
+    Ok(kmers)
+}
+
+/// Exact two-pointer sorted set intersection / union Jaccard and exact Mash
+/// distance between two canonical k-mer sets (zero MinHash sampling error).
+pub fn exact_kmer_jaccard_and_distance(a: &[u64], b: &[u64], k: usize) -> (u64, u64, f64, f64) {
+    let (mut i, mut j) = (0usize, 0usize);
+    let mut shared = 0u64;
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            Ordering::Equal => {
+                shared += 1;
+                i += 1;
+                j += 1;
+            }
+            Ordering::Less => i += 1,
+            Ordering::Greater => j += 1,
+        }
+    }
+    let union = (a.len() as u64) + (b.len() as u64) - shared;
+    let jaccard = if union == 0 {
+        0.0
+    } else {
+        shared as f64 / union as f64
+    };
+    let dist = cluster::mash_distance(jaccard, k);
+    (shared, union, jaccard, dist)
+}
+
+/// Resolve a Stage-1 Wilson-band pair using exact full-genome `k=21` or `k=31`
+/// k-mer Jaccard distance against `thresholds` (zero sampling variance).
+pub fn resolve_wilson_band_exact(
+    query_fasta: &Path,
+    ref_fasta: &Path,
+    k: usize,
+    thresholds: &ResolvedThresholds,
+) -> Result<ExactKmerTieBreak> {
+    let qa = exact_canonical_kmers(query_fasta, k)?;
+    let rb = exact_canonical_kmers(ref_fasta, k)?;
+    let (shared_kmers, union_kmers, jaccard, exact_mash_distance) =
+        exact_kmer_jaccard_and_distance(&qa, &rb, k);
+    let outcome = if exact_mash_distance <= thresholds.near_dup_threshold {
+        Stage2Outcome::NearDup
+    } else if exact_mash_distance <= thresholds.close_relative_threshold {
+        Stage2Outcome::CloseRelative
+    } else {
+        Stage2Outcome::Clean
+    };
+    Ok(ExactKmerTieBreak {
+        k,
+        shared_kmers,
+        union_kmers,
+        jaccard,
+        exact_mash_distance,
+        outcome,
+    })
 }
 
 /// Primary disposition assigned to each query genome in the sequential funnel.
@@ -3483,12 +3653,16 @@ impl RefTables {
             .collect()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn match_query(
         &self,
         q: &IndexRecord,
         synonyms: &SynonymMap,
         thresholds: &ResolvedThresholds,
         scratch: &mut QueryScratch,
+        query_fasta: Option<&Path>,
+        stage2_ref_fasta_dir: Option<&Path>,
+        stage2_k: usize,
     ) -> QueryRefMatch {
         let cap = MAX_HITS_PER_LAYER;
         let mut out = RefMatchLayers::default();
@@ -3675,6 +3849,8 @@ impl RefTables {
             let mut top_near: Vec<DistCand> = Vec::new();
             let mut top_close: Vec<DistCand> = Vec::new();
             let mut top_band: Vec<DistCand> = Vec::new();
+            let mut stage2_query_kmers: Option<Option<Vec<u64>>> = None;
+            let stage2_active = query_fasta.is_some() && stage2_ref_fasta_dir.is_some();
             self.sketch_index.for_each_hit_with_scratch(
                 sketch,
                 max_search,
@@ -3688,6 +3864,69 @@ impl RefTables {
                         seen == self.sketch_size,
                     );
                     let rank = self.entry_rank[ri];
+                    let in_near_band = !((dist == 0.0 && dist <= thresholds.near_dup_threshold)
+                        || d_hi <= thresholds.near_dup_threshold)
+                        && d_lo <= thresholds.near_dup_threshold;
+                    let in_close_band = !in_near_band
+                        && d_lo > thresholds.near_dup_threshold
+                        && d_hi > thresholds.close_relative_threshold
+                        && d_lo <= thresholds.close_relative_threshold;
+
+                    if (in_near_band || in_close_band) && stage2_active {
+                        let q_kmers = stage2_query_kmers.get_or_insert_with(|| {
+                            query_fasta.and_then(|qp| exact_canonical_kmers(qp, stage2_k).ok())
+                        });
+                        let ref_id = &self.entries[ri].rec.genome_id;
+                        let ref_fasta = resolve_fasta_for(
+                            ref_id,
+                            None,
+                            stage2_ref_fasta_dir,
+                            "--stage2-exact-ref-fasta-dir",
+                        )
+                        .ok()
+                        .flatten();
+                        if let (Some(qa), Some(rf)) = (q_kmers.as_deref(), ref_fasta.as_deref())
+                            && let Ok(rb) = exact_canonical_kmers(rf, stage2_k)
+                        {
+                            let (_, _, _, d_exact) =
+                                exact_kmer_jaccard_and_distance(qa, &rb, stage2_k);
+                            if d_exact <= thresholds.near_dup_threshold {
+                                out.total_hits.near_dup += 1;
+                                push_top_k_dist(
+                                    &mut top_near,
+                                    DistCand {
+                                        dist: d_exact,
+                                        rank,
+                                        ri,
+                                        d_lo: d_exact,
+                                        d_hi: d_exact,
+                                        band: None,
+                                    },
+                                    cap,
+                                );
+                            } else if d_exact <= thresholds.close_relative_threshold {
+                                out.total_hits.close_relative += 1;
+                                if self.entries[ri].rec.missing_accessions() {
+                                    has_close_relative_unaccessioned_ref = true;
+                                }
+                                push_top_k_dist(
+                                    &mut top_close,
+                                    DistCand {
+                                        dist: d_exact,
+                                        rank,
+                                        ri,
+                                        d_lo: d_exact,
+                                        d_hi: d_exact,
+                                        band: None,
+                                    },
+                                    cap,
+                                );
+                            }
+                            return;
+                        }
+                        // Missing or unreadable FASTA in Stage-2 fails closed into cutoff_band.
+                    }
+
                     if (dist == 0.0 && dist <= thresholds.near_dup_threshold)
                         || d_hi <= thresholds.near_dup_threshold
                     {
@@ -4155,6 +4394,18 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
         .as_deref()
         .map(|d| canonical_allowed_dir(d, "--query-sketches-dir"))
         .transpose()?;
+    let canon_stage2_ref_fasta_dir = cfg
+        .stage2_exact_ref_fasta_dir
+        .as_deref()
+        .map(|d| canonical_allowed_dir(d, "--stage2-exact-ref-fasta-dir"))
+        .transpose()?;
+    if canon_stage2_ref_fasta_dir.is_some() {
+        ensure!(
+            cfg.stage2_exact_k == 21 || cfg.stage2_exact_k == 31,
+            "--stage2-exact-k must be 21 or 31, got {}",
+            cfg.stage2_exact_k
+        );
+    }
 
     let loaded_refs: Vec<LoadedIndex> = cfg
         .references
@@ -4193,6 +4444,7 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
         cfg.fallback_near_dup,
         cfg.fallback_close_relative,
     )?;
+    thresholds.validate_sketch_params(k_sketch, sketch_size)?;
 
     let ref_summaries: Vec<ReferenceSummary> = loaded_refs
         .iter()
@@ -4308,9 +4560,9 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
                                     canon_query_fasta_dir.as_deref(),
                                     "--query-fasta-dir",
                                 )?;
-                                if let Some(path) = fasta {
+                                if let Some(ref path) = fasta {
                                     let fp = kset::fingerprint_fasta_into(
-                                        &path,
+                                        path,
                                         k_digest,
                                         k_sketch,
                                         sketch_size,
@@ -4371,8 +4623,15 @@ pub fn screen(cfg: &ScreenConfig) -> Result<ScreenResult> {
                                     "query record",
                                 )?;
                                 let t_used = thresholds.for_species(q.species_slug.as_deref());
-                                let q_match =
-                                    ref_tables.match_query(&q, &synonyms, &t_used, q_scratch);
+                                let q_match = ref_tables.match_query(
+                                    &q,
+                                    &synonyms,
+                                    &t_used,
+                                    q_scratch,
+                                    fasta.as_deref(),
+                                    canon_stage2_ref_fasta_dir.as_deref(),
+                                    cfg.stage2_exact_k,
+                                );
                                 Ok((q_idx, q, t_used, q_match))
                             },
                         )
@@ -10540,7 +10799,15 @@ mod tests {
             );
             let t_used = thresholds.for_species(q_rec.species_slug.as_deref());
             let mut scratch = QueryScratch::new(ref_tables.entries.len());
-            let q_match = ref_tables.match_query(&q_rec, &synonyms, &t_used, &mut scratch);
+            let q_match = ref_tables.match_query(
+                &q_rec,
+                &synonyms,
+                &t_used,
+                &mut scratch,
+                None,
+                None,
+                DEFAULT_K_SKETCH,
+            );
             let (disp, unresolved_reasons) = match stage14_disposition(&q_match.layers) {
                 Some(disp) => (disp, Vec::new()),
                 None => {
@@ -13028,5 +13295,187 @@ mod tests {
             }),
             (Some(id_9), Some(0.0005))
         );
+    }
+
+    #[test]
+    fn recommended_thresholds_file_parses_and_fails_closed_on_sketch_size_mismatch() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("reference/dedup/dedup_recommended_thresholds.json");
+        let policy = ThresholdPolicy::load(
+            Some(&path),
+            DEFAULT_NEAR_DUP_THRESHOLD,
+            DEFAULT_CLOSE_RELATIVE_THRESHOLD,
+        )
+        .expect("load reference/dedup/dedup_recommended_thresholds.json");
+        assert_eq!(policy.required_sketch_size, Some(10_000));
+        assert_eq!(policy.required_k_sketch, Some(21));
+        assert_eq!(
+            policy
+                .for_species(Some("staphylococcus_aureus"))
+                .near_dup_threshold,
+            5e-5
+        );
+        assert_eq!(
+            policy
+                .for_species(Some("mycobacterium_tuberculosis"))
+                .near_dup_threshold,
+            2e-5
+        );
+        // Matching (k=21, s=10000) succeeds; mismatched sketch_size or k_sketch fails closed.
+        policy.validate_sketch_params(21, 10_000).unwrap();
+        let err_s = policy.validate_sketch_params(21, 1_000).unwrap_err();
+        assert!(err_s.to_string().contains("10000"));
+        let err_k = policy.validate_sketch_params(31, 10_000).unwrap_err();
+        assert!(err_k.to_string().contains("k_sketch=21"));
+
+        // End-to-end screen() fails closed when --thresholds requires s=10000 and index/cfg uses s=1000.
+        let dir = tempfile::tempdir().unwrap();
+        let mut g = SynGen::new(20261217);
+        let q_id = g.genome_id("q");
+        let q_meta = dir.path().join("q.jsonl");
+        write_jsonl_rows(&q_meta, &[serde_json::json!({"genome_id": q_id})]);
+        let err = screen(&ScreenConfig {
+            query: q_meta,
+            thresholds: Some(path),
+            sketch_size: 1_000,
+            out_dir: dir.path().join("out"),
+            ..Default::default()
+        })
+        .err()
+        .expect("mismatched sketch_size must fail closed");
+        assert!(err.to_string().contains("sketch_size=10000"));
+    }
+
+    #[test]
+    fn stage2_exact_tie_break_resolves_wilson_band_with_zero_duplicate_leakage() {
+        // Synthetic clonal M. tuberculosis fixture with small sketch_size (s=200) so pairs around
+        // thresholds (near_dup=0.001, close_rel=0.003) fall into the ambiguous Stage-1 Wilson band.
+        let dir = tempfile::tempdir().unwrap();
+        let ref_fa = dir.path().join("ref_fa");
+        let q_fa = dir.path().join("q_fa");
+        std::fs::create_dir_all(&ref_fa).unwrap();
+        std::fs::create_dir_all(&q_fa).unwrap();
+
+        let mut g = SynGen::new(20261218);
+        let ref_id = g.genome_id("ref");
+        let dup_id = g.genome_id("dup");
+        let clean_id = g.genome_id("clean");
+        let (ref_asm, _, _) = g.asm_pair();
+        let (dup_asm, _, _) = g.asm_pair();
+        let (clean_asm, _, _) = g.asm_pair();
+
+        let seq_ref = g.dna(80_000);
+        // True near-duplicate: ~40 SNPs in 80kb -> exact Mash d ~ 0.0005 <= 0.001 (near_dup).
+        let seq_dup = g.mutate_exact(&seq_ref, 40);
+        // Distinct isolate: ~360 SNPs in 80kb -> exact Mash d ~ 0.0045 > 0.003 (clean).
+        let seq_clean = g.mutate_exact(&seq_ref, 360);
+
+        let ref_path = write_fasta(&ref_fa, &ref_id, &[&seq_ref]);
+        let dup_path = write_fasta(&q_fa, &dup_id, &[&seq_dup]);
+        let clean_path = write_fasta(&q_fa, &clean_id, &[&seq_clean]);
+
+        let th = ResolvedThresholds {
+            near_dup_threshold: 0.001,
+            close_relative_threshold: 0.003,
+            source: "species".to_string(),
+        };
+        // Direct Stage-2 exact tie-break verification for both k=21 and k=31.
+        for &k in &[21usize, 31usize] {
+            let tb_dup = resolve_wilson_band_exact(&dup_path, &ref_path, k, &th).unwrap();
+            assert_eq!(tb_dup.outcome, Stage2Outcome::NearDup);
+            assert!(tb_dup.exact_mash_distance <= th.near_dup_threshold);
+
+            let tb_clean = resolve_wilson_band_exact(&clean_path, &ref_path, k, &th).unwrap();
+            assert_eq!(tb_clean.outcome, Stage2Outcome::Clean);
+            assert!(tb_clean.exact_mash_distance > th.close_relative_threshold);
+        }
+
+        // Build Stage-1 index at s=200 where both pairs straddle the wide Wilson error band.
+        let ref_meta = dir.path().join("ref.jsonl");
+        write_jsonl_rows(
+            &ref_meta,
+            &[serde_json::json!({
+                "genome_id": ref_id,
+                "species": "Mycobacterium tuberculosis",
+                "assembly_accession": ref_asm,
+            })],
+        );
+        let idx_dir = dir.path().join("idx");
+        build_index(&IndexConfig {
+            metadata: vec![ref_meta],
+            fasta_dir: Some(ref_fa.clone()),
+            sketch_size: 200,
+            out_dir: idx_dir.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let q_meta = dir.path().join("q.jsonl");
+        write_jsonl_rows(
+            &q_meta,
+            &[
+                serde_json::json!({
+                    "genome_id": dup_id,
+                    "species": "Mycobacterium tuberculosis",
+                    "assembly_accession": dup_asm,
+                }),
+                serde_json::json!({
+                    "genome_id": clean_id,
+                    "species": "Mycobacterium tuberculosis",
+                    "assembly_accession": clean_asm,
+                }),
+            ],
+        );
+
+        // Without Stage-2: both sit in the Wilson band -> UNRESOLVED_OVERLAP.
+        let res_no_s2 = screen(&ScreenConfig {
+            references: vec![idx_dir.clone()],
+            query: q_meta.clone(),
+            query_fasta_dir: Some(q_fa.clone()),
+            fallback_near_dup: 0.001,
+            fallback_close_relative: 0.003,
+            sketch_size: 200,
+            out_dir: dir.path().join("out_s1"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(res_no_s2.summary.funnel.UNRESOLVED_OVERLAP, 2);
+
+        // With Stage-2 exact k=21 tie-break: true near-dup -> D3_mash_near_dup (0 leakage), distinct -> certified_clean!
+        let res_s2 = screen(&ScreenConfig {
+            references: vec![idx_dir.clone()],
+            query: q_meta.clone(),
+            query_fasta_dir: Some(q_fa.clone()),
+            fallback_near_dup: 0.001,
+            fallback_close_relative: 0.003,
+            sketch_size: 200,
+            stage2_exact_ref_fasta_dir: Some(ref_fa),
+            stage2_exact_k: 21,
+            out_dir: dir.path().join("out_s2"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(res_s2.summary.funnel.D3_mash_near_dup, 1);
+        assert_eq!(res_s2.summary.funnel.certified_clean, 1);
+        assert_eq!(res_s2.summary.funnel.UNRESOLVED_OVERLAP, 0);
+
+        // Missing reference FASTA in Stage-2 fails closed into UNRESOLVED_OVERLAP (zero duplicate leakage).
+        let empty_ref_dir = dir.path().join("empty_ref_fa");
+        std::fs::create_dir_all(&empty_ref_dir).unwrap();
+        let res_missing = screen(&ScreenConfig {
+            references: vec![idx_dir],
+            query: q_meta,
+            query_fasta_dir: Some(q_fa),
+            fallback_near_dup: 0.001,
+            fallback_close_relative: 0.003,
+            sketch_size: 200,
+            stage2_exact_ref_fasta_dir: Some(empty_ref_dir),
+            stage2_exact_k: 21,
+            out_dir: dir.path().join("out_missing"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(res_missing.summary.funnel.UNRESOLVED_OVERLAP, 2);
+        assert_eq!(res_missing.summary.funnel.certified_clean, 0);
     }
 }

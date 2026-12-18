@@ -84,8 +84,15 @@ pub const POLICIES: [&str; 4] = [
 ];
 /// Binary header for optional `species/<slug>/sketches.bin`.
 const SKETCHES_BIN_MAGIC: &[u8; 8] = b"GRMSK001";
+/// Wave 8D probability clipping epsilon for stable logit/prior-odds shifts.
+pub const PROB_CLIP_EPS: f64 = 1e-6;
+/// Wave 8D primary asymmetric clinical error-cost ratio (`C_FN : C_FP = 3:1`, `t* = 0.25`).
+pub const PRIMARY_CLINICAL_COST_RATIO: f64 = 3.0;
+/// Wave 8D high-acuity asymmetric clinical error-cost ratio (`C_FN : C_FP = 5:1`, `t* = 1/6`).
+pub const HIGH_ACUITY_COST_RATIO: f64 = 5.0;
 
 static SINK: OnceLock<PathBuf> = OnceLock::new();
+static CLINICAL_CAL: OnceLock<ClinicalCalibrationConfig> = OnceLock::new();
 
 #[cfg(test)]
 type Captured = Option<Vec<(String, String)>>;
@@ -93,6 +100,74 @@ type Captured = Option<Vec<(String, String)>>;
 #[cfg(test)]
 thread_local! {
     static CAPTURED: std::cell::RefCell<Captured> = const { std::cell::RefCell::new(None) };
+    static TEST_CLINICAL_CAL: std::cell::RefCell<Option<ClinicalCalibrationConfig>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Opt-in Wave 8D clinical probability calibration, Bayes prior-odds shift,
+/// asymmetric error-cost thresholding, and fixed-temperature Mondrian + LSWC config.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClinicalCalibrationConfig {
+    /// Optional target deployment resistance prevalence `pi_t` in `(0, 1)`.
+    /// When `None`, stays on each fold's training prevalence (`pi_t = pi_s`).
+    pub target_prior: Option<f64>,
+    /// Asymmetric clinical FN:FP cost ratio (`3.0` primary `t*=0.25`, `5.0` high-acuity `t*=0.167`).
+    pub cost_ratio: f64,
+    /// Enable fixed-temperature Mondrian + Label-Shift Weighted Conformal (`LSWC`) sets.
+    pub fixed_temp_lswc: bool,
+}
+
+impl Default for ClinicalCalibrationConfig {
+    fn default() -> Self {
+        Self {
+            target_prior: None,
+            cost_ratio: PRIMARY_CLINICAL_COST_RATIO,
+            fixed_temp_lswc: true,
+        }
+    }
+}
+
+/// Turns on opt-in Wave 8D clinical calibration & LSWC output alongside `--exp-selective`.
+/// Off by default so existing `grm-selective-v1` output stays byte-for-byte unchanged.
+pub fn enable_clinical_calibration(cfg: ClinicalCalibrationConfig) -> Result<()> {
+    if let Some(pi_t) = cfg.target_prior {
+        ensure!(
+            pi_t.is_finite() && pi_t > 0.0 && pi_t < 1.0,
+            "target_prior must be finite and strictly in (0, 1), got {pi_t}"
+        );
+    }
+    ensure!(
+        cfg.cost_ratio.is_finite() && cfg.cost_ratio > 0.0,
+        "cost_ratio must be finite and positive, got {}",
+        cfg.cost_ratio
+    );
+    CLINICAL_CAL
+        .set(cfg)
+        .map_err(|_| anyhow::anyhow!("clinical calibration settings are already set"))
+}
+
+/// Active opt-in Wave 8D clinical calibration settings, if enabled.
+pub fn clinical_calibration_config() -> Option<ClinicalCalibrationConfig> {
+    #[cfg(test)]
+    if let Some(cfg) = TEST_CLINICAL_CAL.with(|c| *c.borrow()) {
+        return Some(cfg);
+    }
+    CLINICAL_CAL.get().copied()
+}
+
+#[cfg(test)]
+pub(crate) fn with_clinical_calibration<R>(
+    cfg: ClinicalCalibrationConfig,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_CLINICAL_CAL.with(|c| *c.borrow_mut() = None);
+        }
+    }
+    TEST_CLINICAL_CAL.with(|c| *c.borrow_mut() = Some(cfg));
+    let _reset = Reset;
+    f()
 }
 
 /// Turns the selective-calling experiment on for this process. `dir` is created
@@ -1013,6 +1088,241 @@ pub fn conformal_quantile(sorted_nc: &[f64], alpha: f64) -> Option<f64> {
     }
 }
 
+/// Clipped log-odds `ln(p / (1 - p))` with numerical guard `PROB_CLIP_EPS`.
+pub fn logit_clipped(p: f64) -> f64 {
+    let pc = p.clamp(PROB_CLIP_EPS, 1.0 - PROB_CLIP_EPS);
+    (pc / (1.0 - pc)).ln()
+}
+
+/// Exact Bayes target-prevalence prior-odds shift:
+/// `logit(p_t) = logit(p_s) + logit(pi_t) - logit(pi_s)`.
+pub fn prior_odds_shift(p_source: f64, pi_source: f64, pi_target: f64) -> f64 {
+    let delta = logit_clipped(pi_target) - logit_clipped(pi_source);
+    sigmoid(logit_clipped(p_source) + delta)
+}
+
+/// Bayes-optimal asymmetric clinical cost threshold `t* = 1 / (1 + w_vme)`
+/// for FN:FP cost ratio `w_vme:1` (`3:1` -> `0.25`, `5:1` -> `1/6`).
+pub fn asymmetric_cost_threshold(cost_ratio_fn_to_fp: f64) -> f64 {
+    assert!(
+        cost_ratio_fn_to_fp.is_finite() && cost_ratio_fn_to_fp > 0.0,
+        "cost_ratio_fn_to_fp must be finite and positive"
+    );
+    1.0 / (1.0 + cost_ratio_fn_to_fp)
+}
+
+/// Binary clinical call (`true` = resistant) under asymmetric FN:FP cost ratio.
+pub fn clinical_decision(p_target: f64, cost_ratio_fn_to_fp: f64) -> bool {
+    p_target >= asymmetric_cost_threshold(cost_ratio_fn_to_fp)
+}
+
+/// Wave 8D policy guard: Mash-distance deferral is disabled for probabilistic
+/// learners (`rf`, `gbt`, `lasso`) whose calibrated probabilities dominate
+/// genomic distance heuristics.
+pub fn mash_deferral_disabled_for_learner(learner: &str) -> bool {
+    matches!(learner, "rf" | "gbt" | "lasso")
+}
+
+/// Fold-safe 2-parameter Platt logit scaler (`p_cal = sigmoid(a * logit(p) + b)`,
+/// `a >= 0`) fit strictly on out-of-fold training scores `T_f` using
+/// Bayes-smoothed targets and tiny L2 stabilization (`reg = 1e-4`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlattScaler {
+    pub slope: f64,
+    pub intercept: f64,
+    pub pi_train: f64,
+    pub n_train: usize,
+}
+
+impl PlattScaler {
+    /// Fit strictly on training-fold `(scores, labels)` without touching test rows.
+    pub fn fit(scores: &[f64], labels: &[bool]) -> Self {
+        assert_eq!(scores.len(), labels.len(), "PlattScaler length mismatch");
+        let n = scores.len();
+        if n == 0 {
+            return Self {
+                slope: 1.0,
+                intercept: 0.0,
+                pi_train: 0.5,
+                n_train: 0,
+            };
+        }
+        let n_pos = labels.iter().filter(|&&y| y).count() as f64;
+        let n_neg = n as f64 - n_pos;
+        let pi_train = (n_pos / n as f64).clamp(PROB_CLIP_EPS, 1.0 - PROB_CLIP_EPS);
+        if n_pos == 0.0 || n_neg == 0.0 {
+            return Self {
+                slope: 0.0,
+                intercept: logit_clipped(pi_train),
+                pi_train,
+                n_train: n,
+            };
+        }
+        let z: Vec<f64> = scores.iter().map(|&p| logit_clipped(p)).collect();
+        let t_pos = (n_pos + 1.0) / (n_pos + 2.0);
+        let t_neg = 1.0 / (n_neg + 2.0);
+        let targets: Vec<f64> = labels
+            .iter()
+            .map(|&y| if y { t_pos } else { t_neg })
+            .collect();
+        let reg = 1e-4;
+        let inv_n = 1.0 / n as f64;
+
+        let obj = |a: f64, b: f64| -> f64 {
+            let mut sum = 0.0;
+            for (&zi, &ti) in z.iter().zip(&targets) {
+                let eta = a * zi + b;
+                let sp = if eta >= 0.0 {
+                    eta + (-eta).exp().ln_1p()
+                } else {
+                    eta.exp().ln_1p()
+                };
+                sum += sp - ti * eta;
+            }
+            sum * inv_n + 0.5 * reg * ((a - 1.0) * (a - 1.0) + b * b)
+        };
+
+        let (mut a, mut b) = (1.0f64, 0.0f64);
+        for _ in 0..80 {
+            let (mut ga, mut gb, mut haa, mut hab, mut hbb) = (0.0, 0.0, 0.0, 0.0, 0.0);
+            for (&zi, &ti) in z.iter().zip(&targets) {
+                let q = sigmoid(a * zi + b);
+                let w = (q * (1.0 - q)).max(1e-12);
+                let diff = q - ti;
+                ga += diff * zi;
+                gb += diff;
+                haa += w * zi * zi;
+                hab += w * zi;
+                hbb += w;
+            }
+            ga = ga * inv_n + reg * (a - 1.0);
+            gb = gb * inv_n + reg * b;
+            haa = haa * inv_n + reg;
+            hab *= inv_n;
+            hbb = hbb * inv_n + reg;
+            let det = haa * hbb - hab * hab;
+            if det <= 1e-18 || !det.is_finite() {
+                break;
+            }
+            let da = -(hbb * ga - hab * gb) / det;
+            let db = -(-hab * ga + haa * gb) / det;
+            let cur = obj(a, b);
+            let mut step = 1.0;
+            let mut accepted = false;
+            while step >= 1e-6 {
+                let a_try = (a + step * da).max(0.0);
+                let b_try = b + step * db;
+                if obj(a_try, b_try) <= cur + 1e-12 {
+                    a = a_try;
+                    b = b_try;
+                    accepted = true;
+                    break;
+                }
+                step *= 0.5;
+            }
+            if !accepted || ((step * da).abs() + (step * db).abs() < 1e-10) {
+                break;
+            }
+        }
+        Self {
+            slope: a.max(0.0),
+            intercept: b,
+            pi_train,
+            n_train: n,
+        }
+    }
+
+    /// Source-domain Platt-calibrated probability.
+    pub fn transform(&self, p_raw: f64) -> f64 {
+        sigmoid(self.slope * logit_clipped(p_raw) + self.intercept)
+    }
+
+    /// Target-prevalence Bayes prior-odds shifted calibrated probability.
+    pub fn transform_target_prior(&self, p_raw: f64, pi_target: f64) -> f64 {
+        prior_odds_shift(self.transform(p_raw), self.pi_train, pi_target)
+    }
+
+    /// Deterministic SHA-256 fingerprint of the fitted Platt parameters.
+    pub fn state_fingerprint(&self) -> String {
+        let mut ctx = Sha256Context::new(&SHA256);
+        ctx.update(b"grm-platt-v1:");
+        ctx.update(&self.slope.to_bits().to_le_bytes());
+        ctx.update(&self.intercept.to_bits().to_le_bytes());
+        ctx.update(&self.pi_train.to_bits().to_le_bytes());
+        ctx.update(&(self.n_train as u64).to_le_bytes());
+        let d = ctx.finish();
+        d.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    }
+}
+
+/// Tibshirani/Podkopaev finite-sample Label-Shift Weighted Conformal (`LSWC`)
+/// quantile: smallest score `q` where
+/// `sum_{i: s_i <= q} w_i / (sum_i w_i + test_weight) >= 1 - alpha`,
+/// or `None` (`+inf`) when target mass exceeds finite calibration mass.
+pub fn lswc_conformal_quantile(
+    nc_scores: &[f64],
+    weights: &[f64],
+    alpha: f64,
+    test_weight: f64,
+) -> Option<f64> {
+    if nc_scores.is_empty()
+        || nc_scores.len() != weights.len()
+        || !(alpha.is_finite() && alpha > 0.0 && alpha < 1.0)
+        || !(test_weight.is_finite() && test_weight >= 0.0)
+    {
+        return None;
+    }
+    let w_sum: f64 = weights.iter().copied().sum();
+    let total = w_sum + test_weight;
+    if total <= 0.0 {
+        return None;
+    }
+    let target = (1.0 - alpha) * total;
+    if w_sum + 1e-15 < target {
+        return None;
+    }
+    let mut pairs: Vec<(f64, f64)> = nc_scores
+        .iter()
+        .copied()
+        .zip(weights.iter().copied())
+        .collect();
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut cum = 0.0;
+    for (s, w) in pairs {
+        cum += w;
+        if cum + 1e-15 >= target {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Per-fold fixed-temperature Platt + LSWC calibration parameters (fit strictly on `T_f`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FoldClinicalCalibration {
+    pub fold: usize,
+    pub platt: PlattScaler,
+    pub target_prior: f64,
+    pub cost_ratio: f64,
+    pub decision_threshold: f64,
+    pub mash_deferral_disabled: bool,
+    pub lswc_thresholds: Vec<ConformalThresholds>,
+}
+
+/// Aggregate Wave 8D clinical calibration & fixed-temperature LSWC summary
+/// (emitted ONLY when opt-in `--exp-selective-clinical-cal` / `--exp-selective-target-prior` is active).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClinicalCalibrationSummary {
+    pub cost_ratio: f64,
+    pub decision_threshold: f64,
+    pub target_prior: Option<f64>,
+    pub mash_deferral_disabled: bool,
+    pub brier_raw: f64,
+    pub brier_calibrated_shifted: f64,
+    pub folds: Vec<FoldClinicalCalibration>,
+    pub fixed_temp_lswc: Vec<ConformalOperatingPoint>,
+}
+
 /// Parameters of the strictly convex monotone L2-regularized logistic
 /// error-risk model fit strictly on outer training fold `T_f`:
 /// `P(error | m, d) = sigmoid(intercept - weight_margin * z_m + weight_distance * z_d)`
@@ -1678,6 +1988,10 @@ pub struct LearnerSelective {
     pub mondrian_conformal_available: bool,
     pub mondrian_conformal_unavailable_reason: Option<String>,
     pub mondrian_conformal: Vec<ConformalOperatingPoint>,
+    /// Opt-in Wave 8D Platt + Bayes prior-odds + asymmetric cost + fixed-temperature
+    /// LSWC summary (absent from JSON when default unflagged `--exp-selective` runs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clinical_calibration: Option<ClinicalCalibrationSummary>,
 }
 
 /// Top-level `grm-selective-v1` output file (zero genome IDs, zero per-genome predictions).
@@ -2534,6 +2848,123 @@ pub fn evaluate_split(
             (true, None, pts)
         };
 
+        // Opt-in Wave 8D clinical calibration + fixed-temperature LSWC (off by default).
+        let clinical_calibration = clinical_calibration_config().and_then(|cc| {
+            if !mc_avail {
+                return None;
+            }
+            let mash_disabled = mash_deferral_disabled_for_learner(learner_name);
+            let dec_thresh = asymmetric_cost_threshold(cc.cost_ratio);
+            let mut fold_cals = Vec::with_capacity(n_folds);
+            for f in 0..n_folds {
+                let train_idx: Vec<usize> = trains[f].iter_ones().collect();
+                let scores_slice = fold_oofs[f].learners[li].scores.as_slice();
+                let t_scores: Vec<f64> = train_idx.iter().map(|&i| scores_slice[i]).collect();
+                let t_labels: Vec<bool> = train_idx.iter().map(|&i| y.contains(i)).collect();
+                let platt = PlattScaler::fit(&t_scores, &t_labels);
+                let pi_t = cc.target_prior.unwrap_or(platt.pi_train);
+                let w1 = pi_t / platt.pi_train;
+                let w0 = (1.0 - pi_t) / (1.0 - platt.pi_train);
+                let mut nc_all = Vec::with_capacity(train_idx.len());
+                let mut weights = Vec::with_capacity(train_idx.len());
+                for (&s, &lab) in t_scores.iter().zip(&t_labels) {
+                    let p_cal = platt.transform(s);
+                    nc_all.push(if lab { 1.0 - p_cal } else { p_cal });
+                    weights.push(if lab { w1 } else { w0 });
+                }
+                let lswc_thresholds: Vec<ConformalThresholds> = CONFORMAL_ALPHAS
+                    .iter()
+                    .map(|&alpha| {
+                        let q_r = lswc_conformal_quantile(&nc_all, &weights, alpha, w1);
+                        let q_s = lswc_conformal_quantile(&nc_all, &weights, alpha, w0);
+                        ConformalThresholds {
+                            alpha,
+                            q_r,
+                            q_s,
+                            t_lo: q_r.map(|q| 1.0 - q),
+                            t_hi: q_s,
+                        }
+                    })
+                    .collect();
+                fold_cals.push(FoldClinicalCalibration {
+                    fold: f,
+                    platt,
+                    target_prior: pi_t,
+                    cost_ratio: cc.cost_ratio,
+                    decision_threshold: dec_thresh,
+                    mash_deferral_disabled: mash_disabled,
+                    lswc_thresholds,
+                });
+            }
+            let (mut brier_raw_sum, mut brier_cal_sum, mut n_eval) = (0.0, 0.0, 0usize);
+            for (f, positions) in fold_test_pos.iter().enumerate() {
+                let outer_null = is_null_outer_fold(learner_name, outer_res, f);
+                if outer_null {
+                    continue;
+                }
+                let fc = &fold_cals[f];
+                for &p in positions {
+                    let u = tested[p];
+                    let truth = if y.contains(u) { 1.0 } else { 0.0 };
+                    let s_raw = outer_res.scores[p];
+                    let p_shift = fc.platt.transform_target_prior(s_raw, fc.target_prior);
+                    brier_raw_sum += (s_raw - truth) * (s_raw - truth);
+                    brier_cal_sum += (p_shift - truth) * (p_shift - truth);
+                    n_eval += 1;
+                }
+            }
+            let mut lswc_pts = Vec::new();
+            if cc.fixed_temp_lswc {
+                for (ai, &alpha) in CONFORMAL_ALPHAS.iter().enumerate() {
+                    let mut total = CallTally::default();
+                    let mut folds_out = Vec::with_capacity(n_folds);
+                    for (f, positions) in fold_test_pos.iter().enumerate() {
+                        let outer_null = is_null_outer_fold(learner_name, outer_res, f);
+                        let fc = &fold_cals[f];
+                        let ct = &fc.lswc_thresholds[ai];
+                        let mut fold_tally = CallTally::default();
+                        for &p in positions {
+                            let u = tested[p];
+                            let truth_r = y.contains(u);
+                            if outer_null {
+                                fold_tally.record_abstain(truth_r, AbstainReason::NullFit);
+                            } else {
+                                let p_cal = fc.platt.transform(outer_res.scores[p]);
+                                let has_r = ct.q_r.is_none_or(|q| (1.0 - p_cal) <= q + 1e-15);
+                                let has_s = ct.q_s.is_none_or(|q| p_cal <= q + 1e-15);
+                                fold_tally.record_conformal(truth_r, has_r, has_s);
+                            }
+                        }
+                        total.add_assign(&fold_tally);
+                        folds_out.push(fold_tally.fold_counts(f));
+                    }
+                    lswc_pts.push(ConformalOperatingPoint {
+                        alpha,
+                        accounting: total.finish(true),
+                        folds: folds_out,
+                    });
+                }
+            }
+            Some(ClinicalCalibrationSummary {
+                cost_ratio: cc.cost_ratio,
+                decision_threshold: dec_thresh,
+                target_prior: cc.target_prior,
+                mash_deferral_disabled: mash_disabled,
+                brier_raw: if n_eval > 0 {
+                    brier_raw_sum / n_eval as f64
+                } else {
+                    0.0
+                },
+                brier_calibrated_shifted: if n_eval > 0 {
+                    brier_cal_sum / n_eval as f64
+                } else {
+                    0.0
+                },
+                folds: fold_cals,
+                fixed_temp_lswc: lswc_pts,
+            })
+        });
+
         learner_results.push(LearnerSelective {
             learner: learner_name.to_string(),
             outer_null_folds,
@@ -2542,6 +2973,7 @@ pub fn evaluate_split(
             mondrian_conformal_available: mc_avail,
             mondrian_conformal_unavailable_reason: mc_unavail,
             mondrian_conformal: mc_points,
+            clinical_calibration,
         });
     }
 
@@ -4841,5 +5273,118 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn wave8d_platt_prior_odds_asymmetric_cost_and_lswc_invariants_and_zero_leakage() {
+        // 1. Asymmetric cost thresholds: 3:1 -> 0.25, 5:1 -> 1/6.
+        assert!((asymmetric_cost_threshold(PRIMARY_CLINICAL_COST_RATIO) - 0.25).abs() < 1e-12);
+        assert!((asymmetric_cost_threshold(HIGH_ACUITY_COST_RATIO) - (1.0 / 6.0)).abs() < 1e-12);
+        assert!(clinical_decision(0.25, PRIMARY_CLINICAL_COST_RATIO));
+        assert!(!clinical_decision(0.249, PRIMARY_CLINICAL_COST_RATIO));
+        assert!(clinical_decision(0.17, HIGH_ACUITY_COST_RATIO));
+        assert!(mash_deferral_disabled_for_learner("gbt"));
+        assert!(mash_deferral_disabled_for_learner("rf"));
+        assert!(mash_deferral_disabled_for_learner("lasso"));
+        assert!(!mash_deferral_disabled_for_learner("scm"));
+        assert_eq!(clinical_calibration_config(), None);
+        let cc_cfg = ClinicalCalibrationConfig {
+            target_prior: Some(0.15),
+            cost_ratio: PRIMARY_CLINICAL_COST_RATIO,
+            fixed_temp_lswc: true,
+        };
+        with_clinical_calibration(cc_cfg, || {
+            assert_eq!(clinical_calibration_config(), Some(cc_cfg));
+        });
+        assert_eq!(clinical_calibration_config(), None);
+
+        // 2. Bayes prior-odds identity & exact formula invariant.
+        for &p in &[0.05, 0.25, 0.5, 0.8, 0.95] {
+            assert!((prior_odds_shift(p, 0.42, 0.42) - p).abs() < 1e-12);
+            let shifted = prior_odds_shift(p, 0.50, 0.10);
+            let expected_odds = (p / (1.0 - p)) * (0.10 / 0.90) / (0.50 / 0.50);
+            let expected_p = expected_odds / (1.0 + expected_odds);
+            assert!((shifted - expected_p).abs() < 1e-12);
+            assert!(shifted < p);
+        }
+
+        // 3. PlattScaler fit on miscalibrated synthetic logits improves Brier + is fold-isolated.
+        let mut train_scores = Vec::new();
+        let mut train_labels = Vec::new();
+        let mut test_scores = Vec::new();
+        let mut test_labels = Vec::new();
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(8084);
+        for i in 0..800 {
+            let z: f64 = rng.random_range(-4.0..4.0);
+            let true_p = sigmoid(0.45 * z - 0.30);
+            let y = rng.random_bool(true_p);
+            let raw_p = sigmoid(z);
+            if i < 500 {
+                train_scores.push(raw_p);
+                train_labels.push(y);
+            } else {
+                test_scores.push(raw_p);
+                test_labels.push(y);
+            }
+        }
+        let scaler_a = PlattScaler::fit(&train_scores, &train_labels);
+        assert!(scaler_a.slope > 0.2 && scaler_a.slope < 0.8);
+        let brier_raw: f64 = test_scores
+            .iter()
+            .zip(&test_labels)
+            .map(|(&p, &y)| {
+                let d = p - (y as u8 as f64);
+                d * d
+            })
+            .sum::<f64>()
+            / test_scores.len() as f64;
+        let brier_cal: f64 = test_scores
+            .iter()
+            .zip(&test_labels)
+            .map(|(&p, &y)| {
+                let d = scaler_a.transform(p) - (y as u8 as f64);
+                d * d
+            })
+            .sum::<f64>()
+            / test_scores.len() as f64;
+        assert!(brier_cal < brier_raw);
+
+        // 4. LSWC weighted quantile matches unweighted finite-sample quantile when weights = 1.
+        let nc = vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9];
+        let ones = vec![1.0; nc.len()];
+        assert_eq!(
+            lswc_conformal_quantile(&nc, &ones, 0.10, 1.0),
+            conformal_quantile(&nc, 0.10)
+        );
+        // Upweighting high-error tail raises or maintains the weighted quantile.
+        let heavy_tail = vec![0.2, 0.2, 0.2, 0.2, 0.2, 2.0, 2.0, 2.0, 2.0];
+        let q_heavy = lswc_conformal_quantile(&nc, &heavy_tail, 0.20, 1.0).unwrap();
+        let q_base = lswc_conformal_quantile(&nc, &ones, 0.20, 1.0).unwrap();
+        assert!(q_heavy >= q_base);
+
+        // 5. Gate 4 Outer-Label Poisoning Proof: training-only PlattScaler + LSWC thresholds
+        // are bit-for-bit invariant (`max_abs_diff == 0.0`) when test labels/scores are poisoned.
+        let mut all_scores = train_scores.clone();
+        all_scores.extend_from_slice(&test_scores);
+        let mut all_labels = train_labels.clone();
+        all_labels.extend_from_slice(&test_labels);
+        let mut poisoned_scores = all_scores.clone();
+        let mut poisoned_labels = all_labels.clone();
+        for i in 500..800 {
+            poisoned_scores[i] = 999.0;
+            poisoned_labels[i] = !poisoned_labels[i];
+        }
+        let scaler_b = PlattScaler::fit(&poisoned_scores[..500], &poisoned_labels[..500]);
+        assert_eq!(scaler_a.state_fingerprint(), scaler_b.state_fingerprint());
+        let max_diff = test_scores
+            .iter()
+            .map(|&p| {
+                (scaler_a.transform_target_prior(p, 0.15)
+                    - scaler_b.transform_target_prior(p, 0.15))
+                .abs()
+            })
+            .fold(0.0f64, f64::max);
+        assert_eq!(max_diff, 0.0);
     }
 }

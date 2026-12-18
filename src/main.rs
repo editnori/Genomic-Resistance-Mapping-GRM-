@@ -439,7 +439,7 @@ enum Command {
         )]
         exp_program_tables: Option<PathBuf>,
         /// The folder `grm exp-input-build` wrote, for --exp-inputs
-        /// k31-counts, k31-aa and unitigs.
+        /// k31-counts, k31-aa, unitigs and k15-k31.
         #[arg(
             long,
             requires = "exp_inputs",
@@ -448,6 +448,7 @@ enum Command {
                 ("exp_inputs", "k31-counts"),
                 ("exp_inputs", "k31-aa"),
                 ("exp_inputs", "unitigs"),
+                ("exp_inputs", "k15-k31"),
             ]
         )]
         exp_input_matrix: Option<PathBuf>,
@@ -604,6 +605,23 @@ enum Command {
             ]
         )]
         exp_selective: Option<PathBuf>,
+        /// Opt-in Wave 8D clinical calibration layer beside `--exp-selective`:
+        /// fold-safe Platt scaling, Bayes target-prevalence prior-odds shift,
+        /// asymmetric clinical cost thresholding, and fixed-temperature LSWC sets.
+        #[arg(long, requires = "exp_selective")]
+        exp_selective_clinical_cal: bool,
+        /// Optional target deployment resistance prevalence in `(0, 1)` for
+        /// Wave 8D Bayes prior-odds shift & LSWC under `--exp-selective`.
+        #[arg(long, requires = "exp_selective", value_parser = parse_unit_alpha)]
+        exp_selective_target_prior: Option<f64>,
+        /// Asymmetric clinical FN:FP cost ratio for Wave 8D clinical calling
+        /// under `--exp-selective` (`3.0` primary `t*=0.25`, `5.0` high-acuity `t*=0.167`).
+        #[arg(
+            long,
+            requires = "exp_selective",
+            default_value_t = grm::learn::selective::PRIMARY_CLINICAL_COST_RATIO
+        )]
+        exp_selective_cost_ratio: f64,
         /// Experiment, off by default (`grm::learn::burden_neighborhood`):
         /// after each dataset's evaluation, run burden unit collapse/scan +
         /// familiar neighborhood search + HierarchicalR silencing strictly
@@ -762,6 +780,14 @@ enum Command {
             ]
         )]
         exp_bundle_tie_check: bool,
+        /// Opt-in Wave 8E `--catalog-v2` rule fixes: folds space/underscore
+        /// tokens (`FUSIDIC_ACID` <-> `FUSIDIC ACID`) and enables the verified
+        /// species/gene-scoped overrides (`aac(3)-IId` -> tobramycin in E. coli;
+        /// `pbp2x_I371T`/`pbp2x_N605T` -> cefuroxime & `pbp2x_I371T` ->
+        /// meropenem in S. pneumoniae). Off by default so rev14 reports remain
+        /// byte-for-byte identical.
+        #[arg(long)]
+        catalog_v2: bool,
     },
     /// Run fetch, count, structure, matrix, and learn for each species, then
     /// build the report. Stages skip work that is already on disk.
@@ -1225,6 +1251,18 @@ enum Dedup {
             value_parser = RangedU64ValueParser::<usize>::new().range(1..)
         )]
         index_hashes: usize,
+        /// Opt-in Stage-2 exact canonical k-mer Jaccard tie-break directory of
+        /// reference FASTA assemblies for pairs inside the ambiguous Wilson
+        /// error band (Wave 8E ultra-clonal M. tuberculosis tie-break).
+        #[arg(long)]
+        stage2_exact_ref_fasta_dir: Option<PathBuf>,
+        /// Exact canonical k-mer length for Stage-2 tie-break (`21` or `31`; default `21`).
+        #[arg(
+            long,
+            requires = "stage2_exact_ref_fasta_dir",
+            value_parser = ["21", "31"]
+        )]
+        stage2_exact_k: Option<String>,
         /// Optional worker thread count (defaults to Rayon global pool / RAYON_NUM_THREADS).
         #[arg(
             long,
@@ -1429,14 +1467,21 @@ fn run(cli: Cli) -> Result<()> {
             exp_study_file,
             exp_settings_folds,
             exp_selective,
+            exp_selective_clinical_cal,
+            exp_selective_target_prior,
+            exp_selective_cost_ratio,
             exp_burden,
             exp_burden_units,
             exp_burden_alpha,
             exp_bundle_report,
             exp_bundle_band,
             exp_bundle_tie_check,
+            catalog_v2,
             ..
         } => {
+            if catalog_v2 {
+                grm::catalog::enable_catalog_v2();
+            }
             if let Some(dir) = &exp_pick {
                 grm::learn::inner_pick::enable(dir, exp_pick_inner, exp_pick_tie.into())?;
             }
@@ -1468,6 +1513,15 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(dir) = &exp_selective {
                 grm::learn::selective::enable(dir)?;
+                if exp_selective_clinical_cal || exp_selective_target_prior.is_some() {
+                    grm::learn::selective::enable_clinical_calibration(
+                        grm::learn::selective::ClinicalCalibrationConfig {
+                            target_prior: exp_selective_target_prior,
+                            cost_ratio: exp_selective_cost_ratio,
+                            fixed_temp_lswc: true,
+                        },
+                    )?;
+                }
             }
             if let Some(dir) = &exp_burden {
                 grm::learn::burden_neighborhood::enable_exp(
@@ -1520,6 +1574,9 @@ fn run(cli: Cli) -> Result<()> {
             exp_floor,
             exp_settings_folds,
             exp_selective,
+            exp_selective_clinical_cal,
+            exp_selective_target_prior,
+            exp_selective_cost_ratio,
             exp_burden,
             exp_burden_units,
             exp_burden_alpha,
@@ -1527,8 +1584,12 @@ fn run(cli: Cli) -> Result<()> {
             exp_bundle_report,
             exp_bundle_band,
             exp_bundle_tie_check,
+            catalog_v2,
             ..
         } => {
+            if catalog_v2 {
+                grm::catalog::enable_catalog_v2();
+            }
             if let Some(dir) = &save_models {
                 grm::saved_models::enable(dir)?;
             }
@@ -1572,6 +1633,15 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(dir) = &exp_selective {
                 grm::learn::selective::enable(dir)?;
+                if exp_selective_clinical_cal || exp_selective_target_prior.is_some() {
+                    grm::learn::selective::enable_clinical_calibration(
+                        grm::learn::selective::ClinicalCalibrationConfig {
+                            target_prior: exp_selective_target_prior,
+                            cost_ratio: exp_selective_cost_ratio,
+                            fixed_temp_lswc: true,
+                        },
+                    )?;
+                }
             }
             if let Some(dir) = &exp_burden {
                 grm::learn::burden_neighborhood::enable_exp(
@@ -2086,9 +2156,16 @@ fn dedup_cmd(what: Dedup) -> Result<()> {
             k_sketch,
             sketch_size,
             index_hashes,
+            stage2_exact_ref_fasta_dir,
+            stage2_exact_k,
             threads,
             out,
         } => {
+            let stage2_k: usize = stage2_exact_k
+                .as_deref()
+                .unwrap_or("21")
+                .parse()
+                .context("parse --stage2-exact-k")?;
             let res = grm::dedup::screen(&grm::dedup::ScreenConfig {
                 references: reference,
                 query,
@@ -2102,6 +2179,8 @@ fn dedup_cmd(what: Dedup) -> Result<()> {
                 k_sketch,
                 sketch_size,
                 index_hashes,
+                stage2_exact_ref_fasta_dir,
+                stage2_exact_k: stage2_k,
                 threads,
                 out_dir: out.clone(),
             })?;
@@ -3033,6 +3112,8 @@ enum InputArmArg {
     K31Counts,
     K31Aa,
     Unitigs,
+    #[value(name = "k15-k31")]
+    K15K31,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -3040,6 +3121,7 @@ enum BuildKindArg {
     Counts,
     Aa,
     Unitigs,
+    K15,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -3063,6 +3145,7 @@ fn exp_input_build(
         BuildKindArg::Counts => Kind::Counts,
         BuildKindArg::Aa => Kind::Aa,
         BuildKindArg::Unitigs => Kind::Unitigs,
+        BuildKindArg::K15 => Kind::K15,
     };
     anyhow::ensure!(
         (kind == Kind::Aa) == proteins.is_some(),
@@ -3185,6 +3268,7 @@ fn enable_input_arm(
         InputArmArg::K31Counts => Arm::K31Counts,
         InputArmArg::K31Aa => Arm::K31Aa,
         InputArmArg::Unitigs => Arm::Unitigs,
+        InputArmArg::K15K31 => Arm::K15K31Union,
     };
     let (out, inner_arm) = match (pick_dir, settings_out) {
         (Some(dir), None) => (dir.to_path_buf(), input_arm_inner(arm, pick_inner)?),
@@ -3321,6 +3405,12 @@ enum MicArmArg {
     Tobit,
     TobitAmr,
     TobitRe,
+    /// Opt-in Wave 9A dual-head breakpoint-guarded plate-clamped Logistic-AFT (`sigma <= 1.5`).
+    #[value(name = "plate-clamped-sigma15-clip")]
+    PlateClampedSigma15Clip,
+    /// Opt-in Wave 9A exact-anchored augmented-Lagrangian censored MIC GBT.
+    #[value(name = "censoradmet-auglag")]
+    CensorAdmetAugLag,
 }
 
 impl From<MicArmArg> for grm::learn::micplan::Arm {
@@ -3337,6 +3427,8 @@ impl From<MicArmArg> for grm::learn::micplan::Arm {
             MicArmArg::Tobit => Self::Tobit,
             MicArmArg::TobitAmr => Self::TobitAmr,
             MicArmArg::TobitRe => Self::TobitRe,
+            MicArmArg::PlateClampedSigma15Clip => Self::PlateClampedSigma15Clip,
+            MicArmArg::CensorAdmetAugLag => Self::CensorAdmetAugLag,
         }
     }
 }

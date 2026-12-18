@@ -98,6 +98,12 @@ pub enum Arm {
     Tobit,
     TobitAmr,
     TobitRe,
+    /// Opt-in Wave 9A dual-head breakpoint-guarded plate-clamped Logistic-AFT (`sigma <= 1.5`).
+    #[serde(rename = "plate-clamped-sigma15-clip")]
+    PlateClampedSigma15Clip,
+    /// Opt-in Wave 9A exact-anchored augmented-Lagrangian censored MIC GBT.
+    #[serde(rename = "censoradmet-auglag")]
+    CensorAdmetAugLag,
 }
 
 impl Arm {
@@ -110,9 +116,14 @@ impl Arm {
     }
 
     /// Whether this arm accepts optional AMRFinderPlus program tables
-    /// (`TobitRe` uses them when supplied, else falls back to K31 features).
+    /// (`TobitRe`, `PlateClampedSigma15Clip`, and `CensorAdmetAugLag` use them
+    /// when supplied, else fall back to K31 features).
     pub fn accepts_program_tables(self) -> bool {
-        self.requires_program_tables() || matches!(self, Arm::TobitRe)
+        self.requires_program_tables()
+            || matches!(
+                self,
+                Arm::TobitRe | Arm::PlateClampedSigma15Clip | Arm::CensorAdmetAugLag
+            )
     }
 }
 
@@ -282,6 +293,35 @@ pub struct TobitReFold {
     pub screen: Option<CensoredScreenStats>,
 }
 
+/// One fold's summary for Wave 9A dual-head `plate-clamped-sigma15-clip`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct PlateClampedFold {
+    pub trees: usize,
+    pub candidates: usize,
+    pub sigma: f64,
+    pub l_plate: f64,
+    pub u_plate: f64,
+    pub val_nll_latent: f64,
+    pub test_nll_latent: f64,
+    /// Number of test isolates where clamped point head disagrees with unclamped
+    /// latent head at the training clinical breakpoint (mathematically 0).
+    pub clinical_disagreements_vs_latent: usize,
+    pub holdout: HoldoutInfo,
+    pub screen: CensoredScreenStats,
+}
+
+/// One fold's summary for Wave 9A exact-anchored `censoradmet-auglag`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct AugLagFold {
+    pub trees: usize,
+    pub candidates: usize,
+    pub w_exact: f64,
+    pub lambda_cens: f64,
+    pub val_censored_mae: f64,
+    pub holdout: HoldoutInfo,
+    pub screen: CensoredScreenStats,
+}
+
 /// One fold of a plan as the MIC arms see it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct FoldFit {
@@ -317,6 +357,10 @@ pub struct FoldFit {
     pub tobit_amr: Option<TobitFold>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tobit_re: Option<TobitReFold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plate_clamped_sigma15_clip: Option<PlateClampedFold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub censoradmet_auglag: Option<AugLagFold>,
 }
 
 /// The ordered model in one fold.
@@ -379,6 +423,16 @@ pub struct TestedMic {
     /// The Laplace-EM crossed random-effects Tobit population prediction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tobit_re: Option<f64>,
+    /// Wave 9A dual-head `plate-clamped-sigma15-clip` on-plate point dilution estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plate_clamped_sigma15_clip: Option<f64>,
+    /// Wave 9A dual-head `plate-clamped-sigma15-clip` unclamped latent survival head
+    /// (for interval NLL & clinical breakpoint calls; 0 clinical disagreements vs `aft-amr`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plate_clamped_sigma15_latent: Option<f64>,
+    /// Wave 9A exact-anchored augmented-Lagrangian censored MIC prediction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub censoradmet_auglag: Option<f64>,
 }
 
 /// The arms on one plan. Per-sample vectors are in sample order; None for a
@@ -400,6 +454,8 @@ pub struct PlanFit {
     pub tobit_unavailable: Option<String>,
     pub tobit_amr_unavailable: Option<String>,
     pub tobit_re_unavailable: Option<String>,
+    pub plate_clamped_sigma15_clip_unavailable: Option<String>,
+    pub censoradmet_auglag_unavailable: Option<String>,
     /// Genomes with an MIC that the plan tests or trains, and exact ones.
     pub n_mic: usize,
     pub n_exact: usize,
@@ -417,6 +473,9 @@ pub struct PlanFit {
     pub tobit: Vec<Option<f64>>,
     pub tobit_amr: Vec<Option<f64>>,
     pub tobit_re: Vec<Option<f64>>,
+    pub plate_clamped_sigma15_clip: Vec<Option<f64>>,
+    pub plate_clamped_sigma15_latent: Vec<Option<f64>>,
+    pub censoradmet_auglag: Vec<Option<f64>>,
 }
 
 impl PlanFit {
@@ -442,6 +501,9 @@ impl PlanFit {
                     tobit: self.tobit[i],
                     tobit_amr: self.tobit_amr[i],
                     tobit_re: self.tobit_re[i],
+                    plate_clamped_sigma15_clip: self.plate_clamped_sigma15_clip[i],
+                    plate_clamped_sigma15_latent: self.plate_clamped_sigma15_latent[i],
+                    censoradmet_auglag: self.censoradmet_auglag[i],
                 })
             })
             .collect()
@@ -501,6 +563,8 @@ pub fn refused(why: String, arms: &[Arm], mic: &[Option<Mic>], roles: &[Role]) -
         tobit_unavailable: None,
         tobit_amr_unavailable: None,
         tobit_re_unavailable: None,
+        plate_clamped_sigma15_clip_unavailable: None,
+        censoradmet_auglag_unavailable: None,
         n_mic: (0..n).filter(used).count(),
         n_exact: (0..n)
             .filter(used)
@@ -520,6 +584,9 @@ pub fn refused(why: String, arms: &[Arm], mic: &[Option<Mic>], roles: &[Role]) -
         tobit: vec![None; n],
         tobit_amr: vec![None; n],
         tobit_re: vec![None; n],
+        plate_clamped_sigma15_clip: vec![None; n],
+        plate_clamped_sigma15_latent: vec![None; n],
+        censoradmet_auglag: vec![None; n],
     }
 }
 
@@ -842,6 +909,8 @@ struct GroupedWant {
     tobit: bool,
     tobit_amr: bool,
     tobit_re: bool,
+    plate_clamped_sigma15_clip: bool,
+    censoradmet_auglag: bool,
 }
 
 impl GroupedWant {
@@ -855,6 +924,8 @@ impl GroupedWant {
             || self.tobit
             || self.tobit_amr
             || self.tobit_re
+            || self.plate_clamped_sigma15_clip
+            || self.censoradmet_auglag
     }
 }
 
@@ -995,7 +1066,13 @@ impl FoldCtx<'_> {
                     out.tobit_amr_unavailable = Some(msg.clone());
                 }
                 if want.tobit_re {
-                    out.tobit_re_unavailable = Some(msg);
+                    out.tobit_re_unavailable = Some(msg.clone());
+                }
+                if want.plate_clamped_sigma15_clip {
+                    out.plate_clamped_sigma15_clip_unavailable = Some(msg.clone());
+                }
+                if want.censoradmet_auglag {
+                    out.censoradmet_auglag_unavailable = Some(msg);
                 }
                 return;
             }
@@ -1003,13 +1080,18 @@ impl FoldCtx<'_> {
         let min_comp = (2 * self.min_support as usize).max(2);
         let tobit_re_uses_amr = want.tobit_re && self.program_x.is_some();
         let tobit_re_uses_k31 = want.tobit_re && self.program_x.is_none();
+        let wave9a_uses_amr = (want.plate_clamped_sigma15_clip || want.censoradmet_auglag)
+            && self.program_x.is_some();
+        let wave9a_uses_k31 = (want.plate_clamped_sigma15_clip || want.censoradmet_auglag)
+            && self.program_x.is_none();
         // Split BEFORE screening: candidates and feature screening read strictly `fit_m`.
         let fit_cx = (want.grouped_holdout
             || want.censored_screen
             || want.aft
             || want.amr_plus_k31_resid
             || want.tobit
-            || tobit_re_uses_k31)
+            || tobit_re_uses_k31
+            || wave9a_uses_k31)
             .then(|| training_candidates(self.x, &fit_m, self.min_support).0);
         if want.grouped_holdout {
             let cx = fit_cx.as_ref().unwrap();
@@ -1023,7 +1105,11 @@ impl FoldCtx<'_> {
             test.iter_ones()
                 .for_each(|i| out.grouped_holdout[i] = Some(pred[i]));
         }
-        let k31_screen = (want.censored_screen || want.aft || want.tobit || tobit_re_uses_k31)
+        let k31_screen = (want.censored_screen
+            || want.aft
+            || want.tobit
+            || tobit_re_uses_k31
+            || wave9a_uses_k31)
             .then(|| {
                 let cx = fit_cx.as_ref().unwrap();
                 screen_mic_censored(
@@ -1175,7 +1261,8 @@ impl FoldCtx<'_> {
             || want.linear_aft_amr
             || want.amr_plus_k31_resid
             || want.tobit_amr
-            || tobit_re_uses_amr;
+            || tobit_re_uses_amr
+            || wave9a_uses_amr;
         let amr_cx_opt = if need_amr {
             self.program_x
                 .map(|px| training_candidates(px, &fit_m, self.min_support).0)
@@ -1186,6 +1273,7 @@ impl FoldCtx<'_> {
         let amr_screen = amr_cx_opt.as_ref().and_then(|amr_cx| {
             let need_amr_screen = want.aft_amr
                 || want.amr_plus_k31_resid
+                || wave9a_uses_amr
                 || (want.linear_aft_amr && amr_cx.rows > self.cfg.screened_features)
                 || (want.tobit_amr && amr_cx.rows > self.cfg.screened_features)
                 || (tobit_re_uses_amr && amr_cx.rows > re_fixed_cap);
@@ -1631,7 +1719,7 @@ impl FoldCtx<'_> {
                             ea_1dil,
                             censored_rmse,
                             breakpoint_portability,
-                            holdout: holdout_info,
+                            holdout: holdout_info.clone(),
                             screen: re_screen_stats,
                         });
                         test.iter_ones()
@@ -1642,6 +1730,129 @@ impl FoldCtx<'_> {
                     out.tobit_re_unavailable = Some(format!(
                         "fold {f}'s Tobit-RE fits produced no converged finite model"
                     ));
+                }
+            }
+        }
+        // Wave 9A opt-in arms: Dual-Head `plate-clamped-sigma15-clip` & `censoradmet-auglag`.
+        if want.plate_clamped_sigma15_clip || want.censoradmet_auglag {
+            let (src_cx, src_feats, src_screen_stats) = if wave9a_uses_amr {
+                let cx = amr_cx_opt.as_ref().unwrap();
+                let (fs, st) = amr_screen.as_ref().unwrap();
+                (cx, fs.as_slice(), st.clone())
+            } else {
+                let cx = fit_cx.as_ref().unwrap();
+                let (fs, st) = k31_screen.as_ref().unwrap();
+                (cx, fs.as_slice(), st.clone())
+            };
+            if want.plate_clamped_sigma15_clip {
+                let mut best_pc: Option<(f64, f64, usize, Vec<f64>)> = None;
+                for &sigma in &AFT_SIGMAS {
+                    let obj = Objective::AftInterval {
+                        value: self.value,
+                        censor: self.censor,
+                        sigma,
+                    };
+                    let m = gbt::fit(src_cx, &obj, &fit_m, &val, src_feats, p);
+                    let pred = m.margin(src_cx);
+                    let val_nll = mean_interval_nll(&pred, self.value, self.censor, &val, sigma);
+                    if val_nll.is_finite() && best_pc.as_ref().is_none_or(|b| val_nll < b.1) {
+                        best_pc = Some((sigma, val_nll, m.trees.len(), pred));
+                    }
+                }
+                match best_pc {
+                    Some((sigma, val_nll_latent, trees, pred_latent)) => {
+                        let bounds = gbt::compute_guarded_plate_bounds(
+                            self.value,
+                            self.censor,
+                            train,
+                            fold.breakpoint.map(|b| b.r_above),
+                        );
+                        let test_nll_latent =
+                            mean_interval_nll(&pred_latent, self.value, self.censor, test, sigma);
+                        let mut disagreements = 0usize;
+                        for i in test.iter_ones() {
+                            let dh = bounds.dual_head_predict(pred_latent[i], sigma);
+                            if let Some(bp) = fold.breakpoint
+                                && dh.clinical_resistant(bp.r_above)
+                                    != dh.clamped_clinical_resistant(bp.r_above)
+                            {
+                                disagreements += 1;
+                            }
+                            out.plate_clamped_sigma15_latent[i] = Some(dh.mu_latent);
+                            out.plate_clamped_sigma15_clip[i] = Some(dh.mu_point_clamped);
+                        }
+                        fold.plate_clamped_sigma15_clip = Some(PlateClampedFold {
+                            trees,
+                            candidates: src_cx.rows,
+                            sigma,
+                            l_plate: bounds.l_plate,
+                            u_plate: bounds.u_plate,
+                            val_nll_latent,
+                            test_nll_latent,
+                            clinical_disagreements_vs_latent: disagreements,
+                            holdout: holdout_info.clone(),
+                            screen: src_screen_stats.clone(),
+                        });
+                    }
+                    None => {
+                        out.plate_clamped_sigma15_clip_unavailable = Some(format!(
+                            "fold {f}'s dual-head plate-clamped AFT fits produced no finite validation NLL"
+                        ));
+                    }
+                }
+            }
+            if want.censoradmet_auglag {
+                let censored_mae = |pred: &[f64], mask: &Bits| -> f64 {
+                    let (mut sum, mut count) = (0.0, 0usize);
+                    for i in mask.iter_ones() {
+                        let err = match self.censor[i] {
+                            Censor::Exact => (pred[i] - self.value[i]).abs(),
+                            Censor::AtMost => (pred[i] - self.value[i]).max(0.0),
+                            Censor::Above => ((self.value[i] + 1.0) - pred[i]).max(0.0),
+                        };
+                        sum += err;
+                        count += 1;
+                    }
+                    if count == 0 {
+                        f64::INFINITY
+                    } else {
+                        sum / count as f64
+                    }
+                };
+                let mut best_al: Option<(f64, f64, usize, Vec<f64>)> = None;
+                for &lambda_cens in &gbt::AUGLAG_LAMBDAS {
+                    let obj = Objective::AugLagCensored {
+                        value: self.value,
+                        censor: self.censor,
+                        w_exact: gbt::AUGLAG_W_EXACT,
+                        lambda_cens,
+                    };
+                    let m = gbt::fit(src_cx, &obj, &fit_m, &val, src_feats, p);
+                    let pred = m.margin(src_cx);
+                    let val_cmae = censored_mae(&pred, &val);
+                    if val_cmae.is_finite() && best_al.as_ref().is_none_or(|b| val_cmae < b.1) {
+                        best_al = Some((lambda_cens, val_cmae, m.trees.len(), pred));
+                    }
+                }
+                match best_al {
+                    Some((lambda_cens, val_censored_mae, trees, pred)) => {
+                        fold.censoradmet_auglag = Some(AugLagFold {
+                            trees,
+                            candidates: src_cx.rows,
+                            w_exact: gbt::AUGLAG_W_EXACT,
+                            lambda_cens,
+                            val_censored_mae,
+                            holdout: holdout_info,
+                            screen: src_screen_stats,
+                        });
+                        test.iter_ones()
+                            .for_each(|i| out.censoradmet_auglag[i] = Some(pred[i]));
+                    }
+                    None => {
+                        out.censoradmet_auglag_unavailable = Some(format!(
+                            "fold {f}'s censoradmet-auglag fits produced no finite validation error"
+                        ));
+                    }
                 }
             }
         }
@@ -1784,6 +1995,8 @@ pub fn fit_plan_with_options(
         tobit_unavailable: None,
         tobit_amr_unavailable: None,
         tobit_re_unavailable: None,
+        plate_clamped_sigma15_clip_unavailable: None,
+        censoradmet_auglag_unavailable: None,
         n_mic,
         n_exact,
         folds: Vec::new(),
@@ -1800,6 +2013,9 @@ pub fn fit_plan_with_options(
         tobit: vec![None; n],
         tobit_amr: vec![None; n],
         tobit_re: vec![None; n],
+        plate_clamped_sigma15_clip: vec![None; n],
+        plate_clamped_sigma15_latent: vec![None; n],
+        censoradmet_auglag: vec![None; n],
     };
     if n_mic < MIN_MIC || n_exact < MIN_EXACT {
         out.unavailable = Some(format!(
@@ -1926,6 +2142,14 @@ pub fn fit_plan_with_options(
                 (Arm::Tobit, &mut out.tobit_unavailable),
                 (Arm::TobitAmr, &mut out.tobit_amr_unavailable),
                 (Arm::TobitRe, &mut out.tobit_re_unavailable),
+                (
+                    Arm::PlateClampedSigma15Clip,
+                    &mut out.plate_clamped_sigma15_clip_unavailable,
+                ),
+                (
+                    Arm::CensorAdmetAugLag,
+                    &mut out.censoradmet_auglag_unavailable,
+                ),
             ] {
                 if arms.contains(&arm) {
                     slot.get_or_insert_with(|| why.clone());
@@ -1981,6 +2205,10 @@ pub fn fit_plan_with_options(
             tobit: arms.contains(&Arm::Tobit) && out.tobit_unavailable.is_none(),
             tobit_amr: arms.contains(&Arm::TobitAmr) && out.tobit_amr_unavailable.is_none(),
             tobit_re: arms.contains(&Arm::TobitRe) && out.tobit_re_unavailable.is_none(),
+            plate_clamped_sigma15_clip: arms.contains(&Arm::PlateClampedSigma15Clip)
+                && out.plate_clamped_sigma15_clip_unavailable.is_none(),
+            censoradmet_auglag: arms.contains(&Arm::CensorAdmetAugLag)
+                && out.censoradmet_auglag_unavailable.is_none(),
         };
         if want.any() {
             ctx.fit_grouped_arms(&train, &test, f, &gbt_params, want, &mut fold, &mut out);
@@ -2027,6 +2255,16 @@ pub fn fit_plan_with_options(
             &mut out.tobit_re_unavailable,
             &mut out.tobit_re,
         ),
+        (
+            Arm::PlateClampedSigma15Clip,
+            &mut out.plate_clamped_sigma15_clip_unavailable,
+            &mut out.plate_clamped_sigma15_clip,
+        ),
+        (
+            Arm::CensorAdmetAugLag,
+            &mut out.censoradmet_auglag_unavailable,
+            &mut out.censoradmet_auglag,
+        ),
     ] {
         if arms.contains(&arm)
             && slot.is_none()
@@ -2039,6 +2277,11 @@ pub fn fit_plan_with_options(
         if slot.is_some() {
             preds.iter_mut().for_each(|p| *p = None);
         }
+    }
+    if out.plate_clamped_sigma15_clip_unavailable.is_some() {
+        out.plate_clamped_sigma15_latent
+            .iter_mut()
+            .for_each(|p| *p = None);
     }
     if tested.is_empty() {
         out.unavailable = Some("the plan tests no genome with an MIC".into());
@@ -4635,5 +4878,187 @@ mod tests {
         let fold_json = serde_json::to_string(tr).unwrap();
         assert!(fold_json.contains("\"site_at_boundary\":true"));
         assert!(fold_json.contains("\"lineage_at_boundary\":false"));
+    }
+
+    #[test]
+    fn wave9a_dual_head_plate_clamped_and_auglag_zero_disagreement_and_outer_poisoning_parity() {
+        // Synthetic 140-sample cohort across 10 lineages with mixed exact, left, and right censoring.
+        let n = 140usize;
+        let groups: Vec<u32> = (0..n).map(|i| (i % 10) as u32).collect();
+        let roles: Vec<Role> = (0..n)
+            .map(|i| {
+                if groups[i] < 2 {
+                    Role::Test(0)
+                } else {
+                    Role::Train
+                }
+            })
+            .collect();
+        let mut x = BitMatrix::with_cols(n);
+        let f0_idx: Vec<usize> = (0..n).filter(|&i| (i / 10) % 2 == 0).collect();
+        let f1_idx: Vec<usize> = (0..n).filter(|&i| i % 4 == 0).collect();
+        let f2_idx: Vec<usize> = (0..n).filter(|&i| i % 5 == 0).collect();
+        x.push_row(Bits::from_indices(n, f0_idx.iter().copied()).words());
+        x.push_row(Bits::from_indices(n, f1_idx.iter().copied()).words());
+        x.push_row(Bits::from_indices(n, f2_idx.iter().copied()).words());
+
+        let mut mics = Vec::with_capacity(n);
+        let mut y_idx = Vec::new();
+        for i in 0..n {
+            let has0 = (i / 10) % 2 == 0;
+            let has1 = i % 4 == 0;
+            let (log2, censor, res) = if has0 && has1 {
+                (4, Censor::Above, true)
+            } else if has0 {
+                (3, Censor::Exact, true)
+            } else if has1 {
+                (0, Censor::Exact, false)
+            } else {
+                (-2, Censor::AtMost, false)
+            };
+            mics.push(Some(Mic { log2, censor }));
+            if res {
+                y_idx.push(i);
+            }
+        }
+        let y = Bits::from_indices(n, y_idx);
+        let grouping = HoldoutGrouping {
+            primary: &groups,
+            primary_unit: "lineage",
+            primary_note: None,
+            lineages: None,
+            duplicates: &[],
+        };
+
+        // 1. Run AftAmr alongside both Wave 9A arms on identical program matrix `x`.
+        let fit_a = fit_plan_with_options(
+            &x,
+            &y,
+            &mics,
+            &roles,
+            1,
+            3,
+            &config(42),
+            &[
+                Arm::AftAmr,
+                Arm::PlateClampedSigma15Clip,
+                Arm::CensorAdmetAugLag,
+            ],
+            Some(&grouping),
+            Some(&x),
+            None,
+        );
+        assert_eq!(fit_a.aft_amr_unavailable, None);
+        assert_eq!(fit_a.plate_clamped_sigma15_clip_unavailable, None);
+        assert_eq!(fit_a.censoradmet_auglag_unavailable, None);
+
+        let pc = fit_a.folds[0]
+            .plate_clamped_sigma15_clip
+            .as_ref()
+            .expect("plate_clamped fold present");
+        let al = fit_a.folds[0]
+            .censoradmet_auglag
+            .as_ref()
+            .expect("auglag fold present");
+        // Mathematically ZERO clinical breakpoint disagreements between unclamped latent and clamped point head!
+        assert_eq!(pc.clinical_disagreements_vs_latent, 0);
+        assert!(gbt::AUGLAG_LAMBDAS.contains(&al.lambda_cens));
+        assert_eq!(al.w_exact, gbt::AUGLAG_W_EXACT);
+
+        // Unclamped latent head matches `aft-amr` bit-for-bit (`max_abs_diff == 0.0`),
+        // while clamped point head stays strictly inside `[l_plate, u_plate]`.
+        let mut max_latent_vs_aft_amr = 0.0f64;
+        for (i, &role) in roles.iter().enumerate() {
+            if role == Role::Test(0) {
+                let mu_aft = fit_a.aft_amr[i].unwrap();
+                let mu_lat = fit_a.plate_clamped_sigma15_latent[i].unwrap();
+                let mu_clp = fit_a.plate_clamped_sigma15_clip[i].unwrap();
+                let mu_al = fit_a.censoradmet_auglag[i].unwrap();
+                max_latent_vs_aft_amr = max_latent_vs_aft_amr.max((mu_aft - mu_lat).abs());
+                assert!(mu_clp >= pc.l_plate && mu_clp <= pc.u_plate);
+                assert!(mu_al.is_finite());
+            }
+        }
+        assert_eq!(max_latent_vs_aft_amr, 0.0);
+
+        // 2. Gate 4 Outer-Label Poisoning Proof: poisoning outer test MIC values (`log2 = 999`)
+        // and outer test binary labels leaves ALL predictions and fold parameters bit-for-bit identical!
+        let mut mics_poison = mics.clone();
+        let mut y_poison_idx = Vec::new();
+        for i in 0..n {
+            if roles[i] == Role::Test(0) {
+                mics_poison[i] = Some(Mic {
+                    log2: 999,
+                    censor: Censor::Above,
+                });
+                if !y.contains(i) {
+                    y_poison_idx.push(i);
+                }
+            } else if y.contains(i) {
+                y_poison_idx.push(i);
+            }
+        }
+        let y_poison = Bits::from_indices(n, y_poison_idx);
+        let fit_b = fit_plan_with_options(
+            &x,
+            &y_poison,
+            &mics_poison,
+            &roles,
+            1,
+            3,
+            &config(42),
+            &[
+                Arm::AftAmr,
+                Arm::PlateClampedSigma15Clip,
+                Arm::CensorAdmetAugLag,
+            ],
+            Some(&grouping),
+            Some(&x),
+            None,
+        );
+        assert_eq!(
+            fit_a.plate_clamped_sigma15_clip,
+            fit_b.plate_clamped_sigma15_clip
+        );
+        assert_eq!(
+            fit_a.plate_clamped_sigma15_latent,
+            fit_b.plate_clamped_sigma15_latent
+        );
+        assert_eq!(fit_a.censoradmet_auglag, fit_b.censoradmet_auglag);
+        let pc_b = fit_b.folds[0].plate_clamped_sigma15_clip.as_ref().unwrap();
+        let al_b = fit_b.folds[0].censoradmet_auglag.as_ref().unwrap();
+        assert_eq!(
+            (pc.sigma, pc.l_plate, pc.u_plate),
+            (pc_b.sigma, pc_b.l_plate, pc_b.u_plate)
+        );
+        assert_eq!(al.lambda_cens, al_b.lambda_cens);
+
+        // 3. Rev14 / existing golden JSON parity: running `[Arm::Released, Arm::Aft]` emits ZERO Wave 9A JSON keys.
+        let fit_legacy = fit_plan_with_options(
+            &x,
+            &y,
+            &mics,
+            &roles,
+            1,
+            3,
+            &config(42),
+            &[Arm::Released, Arm::Aft],
+            Some(&grouping),
+            None,
+            None,
+        );
+        let fold_json = serde_json::to_string(&fit_legacy.folds).unwrap();
+        let tested_json = serde_json::to_string(&fit_legacy.tested(&mics, &y)).unwrap();
+        for key in [
+            "plate_clamped_sigma15_clip",
+            "plate_clamped_sigma15_latent",
+            "censoradmet_auglag",
+        ] {
+            assert!(!fold_json.contains(key), "legacy fold JSON leaked {key}");
+            assert!(
+                !tested_json.contains(key),
+                "legacy tested JSON leaked {key}"
+            );
+        }
     }
 }

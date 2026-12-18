@@ -58,14 +58,16 @@ use super::inner_pick;
 use super::lasso;
 use super::null_refit;
 use super::scm::{self, Kind, Rule};
+#[cfg(test)]
+use super::screen;
 use super::screen_arm;
 use super::staged_resid;
 use super::tie::{TieRule, TraceSplits};
 use super::tree::{self, ForestParams, TreeParams};
 use super::{
     BinaryMetrics, NoCall, any_training_candidate, binary_metrics, fold_masks, grouped_folds,
-    holdout, isolate_groups, roc_curve, screen, stratified_folds, train_prevalence,
-    training_candidates, training_folds, tuning_holdout, validate_folds,
+    holdout, isolate_groups, roc_curve, stratified_folds, train_prevalence, training_candidates,
+    training_folds, tuning_holdout, validate_folds,
 };
 use crate::bits::{BitMatrix, Bits};
 use crate::curate::{Breakpoint, Call, Censor, Mic, infer_breakpoint};
@@ -2029,7 +2031,7 @@ pub(crate) fn screen_fold(
             tuning_holdout(train, y, groups, unit, LASSO_HOLDOUT, seed)?.0,
         ),
     ] {
-        let feats = screen(cx, y, &fit, cfg.screened_features);
+        let feats = screen_arm::screen_for_audit(cx, y, &fit, cfg.screened_features);
         let passed_first = feats.iter().filter(|&&f| in_first(f)).count();
         learners.push(crate::input_arms::ScreenLearner {
             learner,
