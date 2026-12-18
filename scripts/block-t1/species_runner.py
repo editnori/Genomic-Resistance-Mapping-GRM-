@@ -1208,8 +1208,8 @@ _TB_DRUG_SUBCLASSES: Dict[str, Tuple[str, ...]] = {
 
 
 def tbprofiler_json_to_amr_tsv(json_path: Path, out_tsv: Path) -> None:
-    """Convert one pinned TB-Profiler 6.6.3 `.results.json` into standard AMRFinderPlus 4.x TSV schema."""
-    header = "Element symbol\tScope\tElement type\tElement subtype\tClass\tSubclass\tMethod\n"
+    """Convert one pinned TB-Profiler 6.6.3 `.results.json` into standard AMRFinderPlus TSV schema."""
+    header = "Element symbol\tScope\tType\tSubtype\tClass\tSubclass\tMethod\n"
     if not json_path.exists():
         out_tsv.write_text(header, encoding="utf-8")
         return
