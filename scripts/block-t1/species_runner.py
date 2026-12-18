@@ -675,9 +675,9 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     t0 = time.time()
     species = args.species
     refit_root = Path(args.refit_root)
-    train_amr_dir = Path(args.train_amr_dir) if args.train_amr_dir else (work_dir / "train_tb_amr")
     work_dir = Path(args.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
+    train_amr_dir = Path(args.train_amr_dir) if args.train_amr_dir else (work_dir / "train_tb_amr")
     grm_bin = Path(args.grm_bin)
 
     # 1. Load pre-cut corpus metadata (strictly pre-cut!)
