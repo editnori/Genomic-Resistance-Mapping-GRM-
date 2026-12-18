@@ -979,13 +979,27 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     for pl in ds_payloads:
         pl["scan_threads"] = scan_threads
 
-    if ds_workers <= 1 or len(ds_payloads) <= 1:
-        dataset_results = [_eval_one_dataset_worker(pl) for pl in ds_payloads]
+    step8_cache_path = work_dir / "step8_datasets_cache.json"
+    if step8_cache_path.exists() and step8_cache_path.stat().st_size > 100:
+        cached = json.loads(step8_cache_path.read_text(encoding="utf-8"))
+        cached_ids = {r.get("dataset") for r in cached if isinstance(r, dict)}
+        want_ids = {pl["ds_id"] for pl in ds_payloads}
+        if cached_ids == want_ids:
+            dataset_results = cached
+        else:
+            dataset_results = []
     else:
-        ds_order = {ds_id: idx for idx, ds_id in enumerate(scorable_ds)}
-        with concurrent.futures.ProcessPoolExecutor(max_workers=ds_workers) as ex:
-            dataset_results = list(ex.map(_eval_one_dataset_worker, ds_payloads))
-        dataset_results.sort(key=lambda r: ds_order.get(r["dataset"], 0))
+        dataset_results = []
+
+    if not dataset_results:
+        if ds_workers <= 1 or len(ds_payloads) <= 1:
+            dataset_results = [_eval_one_dataset_worker(pl) for pl in ds_payloads]
+        else:
+            ds_order = {ds_id: idx for idx, ds_id in enumerate(scorable_ds)}
+            with concurrent.futures.ProcessPoolExecutor(max_workers=ds_workers) as ex:
+                dataset_results = list(ex.map(_eval_one_dataset_worker, ds_payloads))
+            dataset_results.sort(key=lambda r: ds_order.get(r["dataset"], 0))
+        step8_cache_path.write_text(json.dumps(dataset_results, indent=2, sort_keys=True), encoding="utf-8")
 
     # 9. Quantitative MIC Evaluation (`P3`) via Native Audited Rust `grm learn --exp-mic --fold-file`
     mic_results = _run_native_rust_mic_t1(
@@ -1446,14 +1460,17 @@ def _run_native_rust_mic_t1(
         return []
 
     # Run per-dataset (and chunk T1 if train+T1 > 4000) to strictly respect `src/matrix.rs::REVIEWED_COLUMNS = 4096`.
+    # Copy real files (NOT symlinks!) because `src/analysis.rs::load_mic_program_block` explicitly refuses symlinks.
     amr_all = work_dir / "mic_amr_all"
     amr_all.mkdir(parents=True, exist_ok=True)
     for src_d in (train_amr_dir, t1_amr_dir):
         if src_d.exists():
             for p_tsv in src_d.glob("*.tsv"):
                 dst = amr_all / p_tsv.name
+                if dst.is_symlink():
+                    dst.unlink()
                 if not dst.exists():
-                    os.symlink(p_tsv.resolve(), dst)
+                    shutil.copy2(p_tsv.resolve(), dst)
 
     orig_ds = json.loads((refit_root / "curated" / "datasets.json").read_text(encoding="utf-8"))
     orig_entries = orig_ds.get("datasets", orig_ds) if isinstance(orig_ds, dict) else orig_ds
@@ -1507,9 +1524,12 @@ def _run_native_rust_mic_t1(
             fa_dir = ch_root / "fasta"
             sp_dir = ch_root / "species" / species
             cur_dir = ch_root / "curated"
+            bvbrc_dir = ch_root / "bvbrc"
             mic_out_dir = ch_root / "mic_out"
-            for d in (fa_dir, sp_dir, cur_dir, mic_out_dir):
+            for d in (fa_dir, sp_dir, cur_dir, bvbrc_dir, mic_out_dir):
                 d.mkdir(parents=True, exist_ok=True)
+            # `src/analysis.rs::load_inputs` requires `bvbrc/genomes.jsonl` to exist (empty is valid).
+            (bvbrc_dir / "genomes.jsonl").write_text("", encoding="utf-8")
 
             present_ids: List[str] = []
             for gid in tr_ids_all:
@@ -1566,30 +1586,48 @@ def _run_native_rust_mic_t1(
                 for i, gid in enumerate(chunk_ids):
                     gfh.write(f"{gid}\tt1_singleton_{i}\n")
 
-            fold_doc = {
-                "format": "grm-fold-file-v1",
-                "dataset": ds_id,
-                "scheme": "block-t1-dedup-clean",
-                "test": [chunk_ids],
-                "train": tr_ids_all,
-                "unused": [],
-            }
-            fold_path = ch_root / "fold.json"
-            fold_path.write_text(json.dumps(fold_doc), encoding="utf-8")
+            test_ids_active = list(chunk_ids)
+            unused_ids: List[str] = []
+            copy_re = re.compile(r"tests genome\s+([^\s]+)\s+and trains on genome\s+([^\s,]+),\s+its k-mer-identical copy")
+            for _attempt in range(32):
+                if not test_ids_active:
+                    break
+                fold_doc = {
+                    "format": "grm-fold-file-v1",
+                    "dataset": ds_id,
+                    "scheme": "block-t1-dedup-clean",
+                    "test": [test_ids_active],
+                    "train": tr_ids_all,
+                    "unused": unused_ids,
+                }
+                fold_path = ch_root / "fold.json"
+                fold_path.write_text(json.dumps(fold_doc), encoding="utf-8")
 
-            subprocess.run(
-                [
-                    str(grm_bin), "--data", str(ch_root),
-                    "learn", "--species", species,
-                    "--fold-file", str(fold_path),
-                    "--fold-out", str(mic_out_dir),
-                    "--exp-mic", arms_arg,
-                    "--exp-mic-program-tables", str(amr_all),
-                    "--exp-mic-groups", str(groups_tsv),
-                    "--force",
-                ],
-                check=True,
-            )
+                proc = subprocess.run(
+                    [
+                        str(grm_bin), "--data", str(ch_root),
+                        "learn", "--species", species,
+                        "--fold-file", str(fold_path),
+                        "--fold-out", str(mic_out_dir),
+                        "--exp-mic", arms_arg,
+                        "--exp-mic-program-tables", str(amr_all),
+                        "--exp-mic-groups", str(groups_tsv),
+                        "--force",
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                if proc.returncode == 0:
+                    break
+                m_dup = copy_re.search(proc.stderr or "")
+                if m_dup and m_dup.group(1) in test_ids_active:
+                    dup_gid = m_dup.group(1)
+                    test_ids_active.remove(dup_gid)
+                    unused_ids.append(dup_gid)
+                    continue
+                raise RuntimeError(
+                    f"grm learn --exp-mic failed for {ds_id} rc={proc.returncode}: {(proc.stderr or '')[-800:]}"
+                )
 
             res_file = mic_out_dir / f"{ds_id}.block-t1-dedup-clean.mic.json"
             if not res_file.exists():
