@@ -1769,30 +1769,36 @@ impl FoldCtx<'_> {
                         );
                         let test_nll_latent =
                             mean_interval_nll(&pred_latent, self.value, self.censor, test, sigma);
-                        let mut disagreements = 0usize;
-                        for i in test.iter_ones() {
-                            let dh = bounds.dual_head_predict(pred_latent[i], sigma);
-                            if let Some(bp) = fold.breakpoint
-                                && dh.clinical_resistant(bp.r_above)
-                                    != dh.clamped_clinical_resistant(bp.r_above)
-                            {
-                                disagreements += 1;
+                        if !test_nll_latent.is_finite() {
+                            out.plate_clamped_sigma15_clip_unavailable = Some(format!(
+                                "fold {f}'s dual-head plate-clamped AFT fit produced a non-finite test interval NLL"
+                            ));
+                        } else {
+                            let mut disagreements = 0usize;
+                            for i in test.iter_ones() {
+                                let dh = bounds.dual_head_predict(pred_latent[i], sigma);
+                                if let Some(bp) = fold.breakpoint
+                                    && dh.clinical_resistant(bp.r_above)
+                                        != dh.clamped_clinical_resistant(bp.r_above)
+                                {
+                                    disagreements += 1;
+                                }
+                                out.plate_clamped_sigma15_latent[i] = Some(dh.mu_latent);
+                                out.plate_clamped_sigma15_clip[i] = Some(dh.mu_point_clamped);
                             }
-                            out.plate_clamped_sigma15_latent[i] = Some(dh.mu_latent);
-                            out.plate_clamped_sigma15_clip[i] = Some(dh.mu_point_clamped);
+                            fold.plate_clamped_sigma15_clip = Some(PlateClampedFold {
+                                trees,
+                                candidates: src_cx.rows,
+                                sigma,
+                                l_plate: bounds.l_plate,
+                                u_plate: bounds.u_plate,
+                                val_nll_latent,
+                                test_nll_latent,
+                                clinical_disagreements_vs_latent: disagreements,
+                                holdout: holdout_info.clone(),
+                                screen: src_screen_stats.clone(),
+                            });
                         }
-                        fold.plate_clamped_sigma15_clip = Some(PlateClampedFold {
-                            trees,
-                            candidates: src_cx.rows,
-                            sigma,
-                            l_plate: bounds.l_plate,
-                            u_plate: bounds.u_plate,
-                            val_nll_latent,
-                            test_nll_latent,
-                            clinical_disagreements_vs_latent: disagreements,
-                            holdout: holdout_info.clone(),
-                            screen: src_screen_stats.clone(),
-                        });
                     }
                     None => {
                         out.plate_clamped_sigma15_clip_unavailable = Some(format!(
@@ -2277,6 +2283,18 @@ pub fn fit_plan_with_options(
         if slot.is_some() {
             preds.iter_mut().for_each(|p| *p = None);
         }
+    }
+    if arms.contains(&Arm::PlateClampedSigma15Clip)
+        && out.plate_clamped_sigma15_clip_unavailable.is_none()
+        && tested
+            .iter()
+            .any(|&i| !out.plate_clamped_sigma15_latent[i].is_some_and(f64::is_finite))
+    {
+        out.plate_clamped_sigma15_clip_unavailable =
+            Some("a latent prediction is not a finite number".into());
+        out.plate_clamped_sigma15_clip
+            .iter_mut()
+            .for_each(|p| *p = None);
     }
     if out.plate_clamped_sigma15_clip_unavailable.is_some() {
         out.plate_clamped_sigma15_latent

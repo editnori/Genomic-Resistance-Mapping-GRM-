@@ -2949,6 +2949,11 @@ pub fn exact_canonical_kmers(path: &Path, k: usize) -> Result<Vec<u64>> {
     );
     let space = crate::dna::KmerSpace::new(k);
     let (kmers, _) = kset::count_file(path, &space, 1)?;
+    ensure!(
+        !kmers.is_empty(),
+        "Stage-2 FASTA {} yielded 0 canonical {k}-mers",
+        path.display()
+    );
     Ok(kmers)
 }
 
@@ -13463,9 +13468,9 @@ mod tests {
         let empty_ref_dir = dir.path().join("empty_ref_fa");
         std::fs::create_dir_all(&empty_ref_dir).unwrap();
         let res_missing = screen(&ScreenConfig {
-            references: vec![idx_dir],
-            query: q_meta,
-            query_fasta_dir: Some(q_fa),
+            references: vec![idx_dir.clone()],
+            query: q_meta.clone(),
+            query_fasta_dir: Some(q_fa.clone()),
             fallback_near_dup: 0.001,
             fallback_close_relative: 0.003,
             sketch_size: 200,
@@ -13477,5 +13482,32 @@ mod tests {
         .unwrap();
         assert_eq!(res_missing.summary.funnel.UNRESOLVED_OVERLAP, 2);
         assert_eq!(res_missing.summary.funnel.certified_clean, 0);
+
+        // 0-byte or all-N reference FASTA in Stage-2 must also fail closed into UNRESOLVED_OVERLAP (never false clean).
+        let zero_kmer_ref_dir = dir.path().join("zero_kmer_ref_fa");
+        std::fs::create_dir_all(&zero_kmer_ref_dir).unwrap();
+        std::fs::write(
+            zero_kmer_ref_dir.join(format!("{ref_id}.fna")),
+            b">c1\nNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN\n",
+        )
+        .unwrap();
+        assert!(
+            exact_canonical_kmers(&zero_kmer_ref_dir.join(format!("{ref_id}.fna")), 21).is_err()
+        );
+        let res_zero = screen(&ScreenConfig {
+            references: vec![idx_dir],
+            query: q_meta,
+            query_fasta_dir: Some(q_fa),
+            fallback_near_dup: 0.001,
+            fallback_close_relative: 0.003,
+            sketch_size: 200,
+            stage2_exact_ref_fasta_dir: Some(zero_kmer_ref_dir),
+            stage2_exact_k: 21,
+            out_dir: dir.path().join("out_zero_kmer"),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(res_zero.summary.funnel.UNRESOLVED_OVERLAP, 2);
+        assert_eq!(res_zero.summary.funnel.certified_clean, 0);
     }
 }

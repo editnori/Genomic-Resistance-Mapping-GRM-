@@ -170,6 +170,26 @@ class TestReg7cStrictSchemaAndGuards(unittest.TestCase):
         self.assertEqual(float(np.max(np.abs(Z_train_a - Z_train_b))), 0.0)
         self.assertEqual(float(np.max(np.abs(Z_test_a - Z_test_b))), 0.0)
 
+    def test_orientator_preserves_susceptible_anchor_on_high_resistance_cohort(self):
+        # 60% resistant cohort (40 S, 60 R):
+        # Col 0: True causal allele (2.5% in S, 95% in R -> 58% overall). MUST NOT flip!
+        # Col 1: Reference-inverted allele (90% in S, 5% in R -> 39% overall). MUST flip!
+        y_susc = np.array([True] * 40 + [False] * 60, dtype=bool)
+        col0 = np.array([1.0] * 1 + [0.0] * 39 + [1.0] * 57 + [0.0] * 3, dtype=np.float64)
+        col1 = np.array([1.0] * 36 + [0.0] * 4 + [1.0] * 3 + [0.0] * 57, dtype=np.float64)
+        X = np.column_stack([col0, col1])
+
+        ori = FoldSafeConsensusOrientator(core_presence_min=0.80, minority_freq_max=0.50)
+        ori.fit(X, y_train_susceptible=y_susc)
+        self.assertFalse(bool(ori.flipped_[0]))
+        self.assertTrue(bool(ori.flipped_[1]))
+        Z = ori.transform(X)
+        # In both columns, resistant carriers are now encoded as 1 and susceptible WT as 0.
+        self.assertAlmostEqual(float(Z[:40, 0].mean()), 0.025, places=6)
+        self.assertAlmostEqual(float(Z[40:, 0].mean()), 0.95, places=6)
+        self.assertAlmostEqual(float(Z[:40, 1].mean()), 0.10, places=6)
+        self.assertAlmostEqual(float(Z[40:, 1].mean()), 0.95, places=6)
+
 
 class TestFourGateSnpGrmSieve(unittest.TestCase):
     def _synthetic_clonal_cohort(self, seed: int, include_true_causal: bool):

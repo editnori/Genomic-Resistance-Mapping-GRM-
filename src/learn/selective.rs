@@ -1204,8 +1204,12 @@ impl PlattScaler {
             if det <= 1e-18 || !det.is_finite() {
                 break;
             }
-            let da = -(hbb * ga - hab * gb) / det;
-            let db = -(-hab * ga + haa * gb) / det;
+            let mut da = -(hbb * ga - hab * gb) / det;
+            let mut db = -(-hab * ga + haa * gb) / det;
+            if a <= 0.0 && da < 0.0 {
+                da = 0.0;
+                db = -gb / hbb;
+            }
             let cur = obj(a, b);
             let mut step = 1.0;
             let mut accepted = false;
@@ -1269,6 +1273,8 @@ pub fn lswc_conformal_quantile(
         || nc_scores.len() != weights.len()
         || !(alpha.is_finite() && alpha > 0.0 && alpha < 1.0)
         || !(test_weight.is_finite() && test_weight >= 0.0)
+        || !nc_scores.iter().all(|s| s.is_finite())
+        || !weights.iter().all(|w| w.is_finite() && *w >= 0.0)
     {
         return None;
     }

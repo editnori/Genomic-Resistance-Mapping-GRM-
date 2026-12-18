@@ -136,6 +136,9 @@ class PlattScaler:
                 break
             da = -(hbb * ga - hab * gb) / det
             db = -(-hab * ga + haa * gb) / det
+            if a <= 0.0 and da < 0.0:
+                da = 0.0
+                db = -gb / hbb
 
             cur_obj = objective(a, b)
             step = 1.0
@@ -201,8 +204,10 @@ def lswc_weighted_quantile(
         raise ValueError("nc_scores and weights must have equal length")
     if not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must lie in (0, 1), got {alpha}")
-    if scores.size == 0 or test_weight < 0.0:
+    if scores.size == 0 or not np.isfinite(test_weight) or test_weight < 0.0:
         return None
+    if not (np.all(np.isfinite(scores)) and np.all(np.isfinite(w))):
+        raise ValueError("nc_scores and weights must be finite")
     if np.any(w < 0.0):
         raise ValueError("weights must be non-negative")
 
@@ -358,7 +363,7 @@ class FixedTempConformalPredictor:
             "scaler_fp": self.scaler.state_fingerprint(),
             "n_r": int(self.nc_r_.size),
             "n_s": int(self.nc_s_.size),
-            "nc_r_head": [round(float(v), 10) for v in self.nc_r_[:8].tolist()],
-            "nc_s_head": [round(float(v), 10) for v in self.nc_s_[:8].tolist()],
+            "nc_r_sha256": hashlib.sha256(np.round(self.nc_r_, 10).tobytes()).hexdigest(),
+            "nc_s_sha256": hashlib.sha256(np.round(self.nc_s_, 10).tobytes()).hexdigest(),
         }
         return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()

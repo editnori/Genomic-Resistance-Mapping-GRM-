@@ -229,8 +229,10 @@ class FoldSafeConsensusOrientator:
             s_mask = np.asarray(y_train_susceptible, dtype=bool)
             if s_mask.shape != (n_train,):
                 raise ValueError("y_train_susceptible shape mismatch")
-            anchor_mask = s_mask if int(s_mask.sum()) >= 2 else np.ones(n_train, dtype=bool)
+            used_susc_anchor = int(s_mask.sum()) >= 2
+            anchor_mask = s_mask if used_susc_anchor else np.ones(n_train, dtype=bool)
         else:
+            used_susc_anchor = False
             anchor_mask = np.ones(n_train, dtype=bool)
 
         flipped = np.zeros(p, dtype=bool)
@@ -252,8 +254,8 @@ class FoldSafeConsensusOrientator:
             if flip_j:
                 all_vals = 1 - all_vals
             freq_all = float(all_vals.mean()) if all_vals.size > 0 else 0.0
-            # Secondary safety guard: ensure overall training frequency <= 0.50 as well.
-            if freq_all > self.minority_freq_max:
+            # Secondary safety guard when no susceptible anchor was supplied.
+            if not used_susc_anchor and freq_all > self.minority_freq_max:
                 flip_j = not flip_j
                 all_vals = 1 - all_vals
                 freq_all = float(all_vals.mean())

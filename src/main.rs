@@ -616,12 +616,8 @@ enum Command {
         exp_selective_target_prior: Option<f64>,
         /// Asymmetric clinical FN:FP cost ratio for Wave 8D clinical calling
         /// under `--exp-selective` (`3.0` primary `t*=0.25`, `5.0` high-acuity `t*=0.167`).
-        #[arg(
-            long,
-            requires = "exp_selective",
-            default_value_t = grm::learn::selective::PRIMARY_CLINICAL_COST_RATIO
-        )]
-        exp_selective_cost_ratio: f64,
+        #[arg(long, requires = "exp_selective")]
+        exp_selective_cost_ratio: Option<f64>,
         /// Experiment, off by default (`grm::learn::burden_neighborhood`):
         /// after each dataset's evaluation, run burden unit collapse/scan +
         /// familiar neighborhood search + HierarchicalR silencing strictly
@@ -1513,11 +1509,15 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(dir) = &exp_selective {
                 grm::learn::selective::enable(dir)?;
-                if exp_selective_clinical_cal || exp_selective_target_prior.is_some() {
+                if exp_selective_clinical_cal
+                    || exp_selective_target_prior.is_some()
+                    || exp_selective_cost_ratio.is_some()
+                {
                     grm::learn::selective::enable_clinical_calibration(
                         grm::learn::selective::ClinicalCalibrationConfig {
                             target_prior: exp_selective_target_prior,
-                            cost_ratio: exp_selective_cost_ratio,
+                            cost_ratio: exp_selective_cost_ratio
+                                .unwrap_or(grm::learn::selective::PRIMARY_CLINICAL_COST_RATIO),
                             fixed_temp_lswc: true,
                         },
                     )?;
@@ -1633,11 +1633,15 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(dir) = &exp_selective {
                 grm::learn::selective::enable(dir)?;
-                if exp_selective_clinical_cal || exp_selective_target_prior.is_some() {
+                if exp_selective_clinical_cal
+                    || exp_selective_target_prior.is_some()
+                    || exp_selective_cost_ratio.is_some()
+                {
                     grm::learn::selective::enable_clinical_calibration(
                         grm::learn::selective::ClinicalCalibrationConfig {
                             target_prior: exp_selective_target_prior,
-                            cost_ratio: exp_selective_cost_ratio,
+                            cost_ratio: exp_selective_cost_ratio
+                                .unwrap_or(grm::learn::selective::PRIMARY_CLINICAL_COST_RATIO),
                             fixed_temp_lswc: true,
                         },
                     )?;
