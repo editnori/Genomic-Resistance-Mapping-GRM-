@@ -213,7 +213,9 @@ def score_mic_predictions(
             nll_cnt += 1
 
         if breakpoint_step is not None:
-            pred_r = lat_f >= float(breakpoint_step) - 1e-9
+            # Exact parity with `src/learn/gbt.rs::DualHeadMicPrediction::clinical_resistant(r_above)`
+            # and `src/curate.rs::call_from_mic`: integer step <= r_above is S, >= r_above + 1 is R.
+            pred_r = lat_f > float(breakpoint_step) + 0.5
             ca_tot += 1
             if pred_r == res:
                 ca_ok += 1

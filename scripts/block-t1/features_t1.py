@@ -347,6 +347,7 @@ def cmh_screen_scores(
 
     num = np.zeros(p, dtype=np.float64)
     den = np.zeros(p, dtype=np.float64)
+    used_strata = 0
     for s_id in np.unique(strata):
         mask = strata == s_id
         n_k = int(mask.sum())
@@ -357,6 +358,7 @@ def cmh_screen_scores(
         m0 = float(n_k) - m1
         if m1 <= 0.0 or m0 <= 0.0:
             continue
+        used_strata += 1
         Xk = x_f[mask]
         n1 = Xk.sum(axis=0)
         n0 = float(n_k) - n1
@@ -365,6 +367,17 @@ def cmh_screen_scores(
         v_a = (n1 * n0 * m1 * m0) / (float(n_k) * float(n_k) * float(n_k - 1))
         num += a - e_a
         den += v_a
+
+    # Fallback to unstratified Pearson chi-square when every lineage cluster is monomorphic.
+    if used_strata == 0 and n >= 2:
+        m1 = float(y_f.sum())
+        m0 = float(n) - m1
+        if m1 > 0.0 and m0 > 0.0:
+            n1 = x_f.sum(axis=0)
+            n0 = float(n) - n1
+            a = x_f.T @ y_f
+            num = a - (n1 * m1) / float(n)
+            den = (n1 * n0 * m1 * m0) / (float(n) * float(n) * float(n - 1))
 
     stat = np.zeros(p, dtype=np.float64)
     pos = valid & (den > 1e-12)

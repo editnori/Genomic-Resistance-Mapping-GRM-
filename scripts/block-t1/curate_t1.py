@@ -239,9 +239,12 @@ def aggregate_mics(mics: Sequence[Tuple[int, str]]) -> Optional[Tuple[int, str]]
 
 
 def load_drug_map(drug_names_path: Path) -> Dict[str, str]:
-    """Load `raw_lower -> canonical` map from `drug_names.json` or `corpus.json`."""
+    """Load `raw_lower -> canonical` map from `drug_names.json` (`names` or `drug_names` key) or `corpus.json`."""
     doc = json.loads(drug_names_path.read_text(encoding="utf-8"))
-    entries = doc.get("drug_names", doc) if isinstance(doc, dict) else doc
+    if isinstance(doc, dict):
+        entries = doc.get("names", doc.get("drug_names", doc))
+    else:
+        entries = doc
     out: Dict[str, str] = {}
     if isinstance(entries, list):
         for item in entries:

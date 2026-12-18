@@ -342,6 +342,12 @@ def load_species_matrix_train_cmh(
         m0 = float(n_k) - m1
         if n_k >= 2 and m1 > 0.0 and m0 > 0.0:
             strata_masks.append((m, n_k, m1, m0, y_f[m]))
+    # Fallback to unstratified Pearson chi-square if every lineage cluster is monomorphic.
+    if not strata_masks and n_tr >= 2:
+        m1 = float(y_f.sum())
+        m0 = float(n_tr) - m1
+        if m1 > 0.0 and m0 > 0.0:
+            strata_masks.append((np.ones(n_tr, dtype=bool), n_tr, m1, m0, y_f))
 
     chunk_rows = 8192
     all_scores = np.zeros(n_patterns, dtype=np.float64)
@@ -539,8 +545,16 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     )
     eligible_set = set(sp_datasets)
 
-    # Collect pre-cut release genome IDs and BioSamples for this species.
-    release_gids: Set[str] = set()
+    # Collect pre-cut species selected genomes (covers BOTH non-M and M-set datasets!)
+    selected_genomes_file = refit_root / "species" / species / "genomes.txt"
+    selected_gids: Set[str] = set()
+    if selected_genomes_file.exists():
+        for line in selected_genomes_file.read_text(encoding="utf-8").splitlines():
+            g = line.strip()
+            if g:
+                selected_gids.add(g)
+
+    release_gids: Set[str] = set(selected_gids)
     train_samples_by_ds: Dict[str, List[Tuple[str, bool]]] = {}
     for rep_path in sorted(train_results_dir.glob(f"{species}__*.json")):
         rep = json.loads(rep_path.read_text(encoding="utf-8"))
@@ -551,6 +565,36 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
             release_gids.add(gid)
             slist.append((gid, str(s.get("label", "")).upper() == "R"))
         train_samples_by_ds[ds_id] = slist
+
+    # Also populate any dataset missing from `results/` (e.g. M-set datasets) from `curated/phenotypes.jsonl`
+    # restricted to `selected_gids` (exact parity with `src/analysis.rs::cohort` reported R/S labels).
+    pheno_samples_by_ds: Dict[str, List[Tuple[str, bool]]] = collections.defaultdict(list)
+    if pheno_path.exists() and selected_gids:
+        with cur.open_jsonl(pheno_path) as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                gid = cur.value_text(row.get("genome_id"))
+                if not gid or gid not in selected_gids:
+                    continue
+                drug = cur.slug(cur.value_text(row.get("antibiotic")) or cur.value_text(row.get("drug")) or "")
+                ds_id = f"{species}__{drug}"
+                if ds_id not in eligible_set:
+                    continue
+                rep_call = (cur.value_text(row.get("reported")) or "").upper()
+                if rep_call in ("R", "S"):
+                    pheno_samples_by_ds[ds_id].append((gid, rep_call == "R"))
+    for ds_id, slist in pheno_samples_by_ds.items():
+        if ds_id not in train_samples_by_ds:
+            # Deterministic order matching species matrix order
+            seen_g: Set[str] = set()
+            deduped = []
+            for g, lbl in sorted(slist, key=lambda x: x[0]):
+                if g not in seen_g:
+                    seen_g.add(g)
+                    deduped.append((g, lbl))
+            train_samples_by_ds[ds_id] = deduped
 
     # Map pre-cut BioSamples per dataset
     gid_to_bs: Dict[str, str] = {}
@@ -692,13 +736,17 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         )
 
     # 6. Pre-Cut Rev14 Baseline Models (`grm learn --save-models` strictly on pre-cut root -> `grm predict --models`)
+    t1_gids_by_ds = {
+        ds_id: sorted({p.genome_id for p in pairs_by_ds[ds_id] if p.genome_id in fetched_ok})
+        for ds_id in scorable_ds
+    }
     rev14_preds_by_ds = _run_rev14_refit_and_predict(
         grm_bin,
         refit_root,
         species,
         scorable_ds,
         t1_fasta_dir,
-        sorted(fetched_ok),
+        t1_gids_by_ds,
         work_dir,
     )
 
@@ -1048,7 +1096,7 @@ def _run_rev14_refit_and_predict(
     species: str,
     scorable_ds: Sequence[str],
     t1_fasta_dir: Path,
-    t1_gids: Sequence[str],
+    t1_gids_by_ds: Dict[str, List[str]],
     work_dir: Path,
 ) -> Dict[str, Dict[str, Dict[str, float]]]:
     """Fit rev14 saved models strictly on pre-cut root and score Block T1 FASTAs via `grm predict --models`."""
@@ -1068,15 +1116,19 @@ def _run_rev14_refit_and_predict(
         )
 
     preds: Dict[str, Dict[str, Dict[str, float]]] = {}
-    t1_fastas = [t1_fasta_dir / f"{g}.fna.gz" for g in t1_gids if (t1_fasta_dir / f"{g}.fna.gz").exists()]
-    if not t1_fastas:
-        return preds
 
-    # Predict in batches of 128 FASTAs to avoid ARG_MAX limits.
+    # Predict in batches of 128 FASTAs to avoid ARG_MAX limits (only genomes labeled for `ds_id`).
     for ds_id in scorable_ds:
         rep_path = refit_root / "species" / species / "results" / f"{ds_id}.json"
         mod_path = models_dir / f"{ds_id}.models.json"
         if not rep_path.exists() or not mod_path.exists():
+            continue
+        t1_fastas = [
+            t1_fasta_dir / f"{g}.fna.gz"
+            for g in t1_gids_by_ds.get(ds_id, [])
+            if (t1_fasta_dir / f"{g}.fna.gz").exists()
+        ]
+        if not t1_fastas:
             continue
         ds_map: Dict[str, Dict[str, float]] = collections.defaultdict(dict)
         for start in range(0, len(t1_fastas), 128):
@@ -1163,31 +1215,44 @@ def _run_native_rust_mic_t1(
     orig_entries = orig_ds.get("datasets", orig_ds) if isinstance(orig_ds, dict) else orig_ds
     ds_entry_by_id = {d["id"]: d for d in orig_entries if isinstance(d, dict) and "id" in d}
 
-    # Index pre-cut phenotypes lines by (genome_id, drug_slug) for fast per-dataset MIC root builds.
-    precut_pheno_lines: Dict[str, List[str]] = collections.defaultdict(list)
+    # Index pre-cut reported R/S phenotype lines by (ds_id, genome_id) for exact `cohort()` & `FoldFile::roles()` parity.
+    precut_pheno_by_ds_gid: Dict[str, Dict[str, str]] = collections.defaultdict(dict)
     with open(refit_root / "curated" / "phenotypes.jsonl", "rt", encoding="utf-8") as src_p:
         for line in src_p:
             if not line.strip():
                 continue
             r = json.loads(line)
             gid = cur.value_text(r.get("genome_id"))
-            dr = cur.slug(cur.value_text(r.get("drug")) or cur.value_text(r.get("antibiotic")) or "")
-            if gid and dr:
-                precut_pheno_lines[f"{species}__{dr}"].append(line)
+            dr = cur.slug(cur.value_text(r.get("antibiotic")) or cur.value_text(r.get("drug")) or "")
+            rep_call = (cur.value_text(r.get("reported")) or "").upper()
+            if gid and dr and rep_call in ("R", "S"):
+                precut_pheno_by_ds_gid[f"{species}__{dr}"][gid] = line
 
     arms_arg = "released,aft-amr,amr-plus-k31-resid,plate-clamped-sigma15-clip,censoradmet-auglag"
     mic_summaries: List[Dict[str, Any]] = []
 
     for ds_id, is_primary_p3 in eligible_mic_ds:
         drug_sl = ds_id.split("__", 1)[1]
-        tr_ids = [g for g, _ in train_samples_by_ds.get(ds_id, [])]
-        t1_clean = [p for p in pairs_by_ds[ds_id] if p.genome_id in fetched_ok and p.genome_id in dedup_clean_gids]
-        max_chunk = max(1, 4000 - len(tr_ids))
+        ds_pheno_map = precut_pheno_by_ds_gid.get(ds_id, {})
+        tr_ids_all = [
+            g for g, _ in train_samples_by_ds.get(ds_id, [])
+            if g in ds_pheno_map and (train_fasta_dir / f"{g}.fna.gz").exists()
+        ]
+        t1_clean = [
+            p for p in pairs_by_ds[ds_id]
+            if p.genome_id in fetched_ok
+            and p.genome_id in dedup_clean_gids
+            and (t1_fasta_dir / f"{p.genome_id}.fna.gz").exists()
+        ]
+        if not tr_ids_all or not t1_clean:
+            continue
+        max_chunk = max(1, 4000 - len(tr_ids_all))
 
         all_tested: List[Dict[str, Any]] = []
         bp: Optional[int] = None
         sigma_aft = 1.0
         sigma_dual = 1.0
+        dual_clin_disagreements = 0
 
         for ch_idx, start in enumerate(range(0, len(t1_clean), max_chunk)):
             chunk_pairs = t1_clean[start : start + max_chunk]
@@ -1203,27 +1268,25 @@ def _run_native_rust_mic_t1(
                 d.mkdir(parents=True, exist_ok=True)
 
             present_ids: List[str] = []
-            for gid in tr_ids:
+            for gid in tr_ids_all:
                 src_fa = train_fasta_dir / f"{gid}.fna.gz"
-                if src_fa.exists():
-                    os.symlink(src_fa.resolve(), fa_dir / f"{gid}.fna.gz")
-                    present_ids.append(gid)
+                os.symlink(src_fa.resolve(), fa_dir / f"{gid}.fna.gz")
+                present_ids.append(gid)
             for gid in chunk_ids:
                 src_fa = t1_fasta_dir / f"{gid}.fna.gz"
-                if src_fa.exists():
-                    os.symlink(src_fa.resolve(), fa_dir / f"{gid}.fna.gz")
-                    present_ids.append(gid)
+                os.symlink(src_fa.resolve(), fa_dir / f"{gid}.fna.gz")
+                present_ids.append(gid)
             (sp_dir / "genomes.txt").write_text("\n".join(present_ids) + "\n", encoding="utf-8")
 
             shutil.copy2(refit_root / "curated" / "drug_names.json", cur_dir / "drug_names.json")
             ds_entry = ds_entry_by_id.get(ds_id)
             if ds_entry is None:
                 continue
-            (cur_dir / "datasets.json").write_text(json.dumps({"datasets": [ds_entry]}, indent=2), encoding="utf-8")
+            (cur_dir / "datasets.json").write_text(json.dumps([ds_entry], indent=2), encoding="utf-8")
 
             with open(cur_dir / "phenotypes.jsonl", "wt", encoding="utf-8") as pfh:
-                for line in precut_pheno_lines.get(ds_id, []):
-                    pfh.write(line)
+                for gid in tr_ids_all:
+                    pfh.write(ds_pheno_map[gid])
                 ab_name = str(ds_entry.get("antibiotic") or drug_sl.replace("_", " "))
                 sp_name = str(ds_entry.get("species") or species.replace("_", " ").capitalize())
                 censor_to_rust = {"exact": "Exact", "left": "AtMost", "right": "Above"}
@@ -1254,7 +1317,7 @@ def _run_native_rust_mic_t1(
 
             groups_tsv = ch_root / "train_groups.tsv"
             with open(groups_tsv, "wt", encoding="utf-8") as gfh:
-                for gid in tr_ids:
+                for gid in tr_ids_all:
                     gfh.write(f"{gid}\ttrain_lin_{train_lineage_of.get(gid, 0)}\n")
                 for i, gid in enumerate(chunk_ids):
                     gfh.write(f"{gid}\tt1_singleton_{i}\n")
@@ -1264,7 +1327,7 @@ def _run_native_rust_mic_t1(
                 "dataset": ds_id,
                 "scheme": "block-t1-dedup-clean",
                 "test": [chunk_ids],
-                "train": tr_ids,
+                "train": tr_ids_all,
                 "unused": [],
             }
             fold_path = ch_root / "fold.json"
@@ -1293,14 +1356,22 @@ def _run_native_rust_mic_t1(
                 mdoc = json.loads(res_file.read_text(encoding="utf-8"))
                 folds = mdoc.get("folds", [])
                 all_tested.extend(mdoc.get("tested", []))
-                if folds and bp is None:
-                    bp_obj = folds[0].get("breakpoint")
-                    if isinstance(bp_obj, dict) and bp_obj.get("step") is not None:
-                        bp = int(bp_obj["step"])
-                    if isinstance(folds[0].get("aft_amr"), dict) and folds[0]["aft_amr"].get("sigma"):
-                        sigma_aft = float(folds[0]["aft_amr"]["sigma"])
-                    if isinstance(folds[0].get("plate_clamped_sigma15_clip"), dict) and folds[0]["plate_clamped_sigma15_clip"].get("sigma"):
-                        sigma_dual = float(folds[0]["plate_clamped_sigma15_clip"]["sigma"])
+                if folds:
+                    f0 = folds[0]
+                    if bp is None:
+                        bp_obj = f0.get("breakpoint")
+                        if isinstance(bp_obj, dict):
+                            bp_val = bp_obj.get("r_above")
+                            if bp_val is None:
+                                bp_val = bp_obj.get("step")
+                            if bp_val is not None:
+                                bp = int(bp_val)
+                        if isinstance(f0.get("aft_amr"), dict) and f0["aft_amr"].get("sigma"):
+                            sigma_aft = float(f0["aft_amr"]["sigma"])
+                        if isinstance(f0.get("plate_clamped_sigma15_clip"), dict) and f0["plate_clamped_sigma15_clip"].get("sigma"):
+                            sigma_dual = float(f0["plate_clamped_sigma15_clip"]["sigma"])
+                    if isinstance(f0.get("plate_clamped_sigma15_clip"), dict):
+                        dual_clin_disagreements += int(f0["plate_clamped_sigma15_clip"].get("clinical_disagreements_vs_latent", 0))
             shutil.rmtree(ch_root, ignore_errors=True)
 
         if not all_tested:
@@ -1314,7 +1385,8 @@ def _run_native_rust_mic_t1(
             "primary_p3_eligible": is_primary_p3,
             "n_test_mic": len(tested),
             "n_test_exact": sum(1 for t in tested if str(t.get("censor", "")).lower() == "exact"),
-            "breakpoint_step": bp,
+            "breakpoint_r_above": bp,
+            "dual_head_clinical_disagreements": dual_clin_disagreements,
             "arms": {
                 "released": agg.score_mic_predictions(tested, "released", sigma=1.0, breakpoint_step=bp),
                 "median": agg.score_mic_predictions(tested, "median", sigma=1.0, breakpoint_step=bp),

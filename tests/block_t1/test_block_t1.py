@@ -97,6 +97,17 @@ class TestBlockT1CurationAndHashes(unittest.TestCase):
             self.assertFalse(by_g["g_new2"].has_i_record)
             self.assertTrue(by_g["g_new2"].in_outside_study_20261112)
 
+    def test_load_drug_map_supports_real_names_key(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "drug_names.json"
+            p.write_text(
+                json.dumps({"names": [{"raw": "Cefoxitin", "canonical": "cefoxitin"}, {"raw": "TMP/SMX", "canonical": "trimethoprim/sulfamethoxazole"}]}),
+                encoding="utf-8",
+            )
+            dmap = cur.load_drug_map(p)
+            self.assertEqual(dmap["cefoxitin"], "cefoxitin")
+            self.assertEqual(dmap["tmp/smx"], "trimethoprim/sulfamethoxazole")
+
 
 class TestBlockT1FeaturesLeakageAndControls(unittest.TestCase):
     def _synthetic_cohort(self, seed: int = 7, *, null_labels: bool = False):
@@ -185,6 +196,19 @@ class TestBlockT1FeaturesLeakageAndControls(unittest.TestCase):
             self.assertEqual(len(vals), 256)
             self.assertTrue(all(0 <= v <= mask for v in vals))
 
+    def test_cmh_screen_monomorphic_strata_unstratified_fallback(self) -> None:
+        # Every lineage cluster is purely R or purely S -> CMH strata are all monomorphic;
+        # fallback must still rank the causal column > 0 instead of returning all zeros.
+        y = np.array([True] * 20 + [False] * 20, dtype=bool)
+        strata = np.array([0] * 10 + [1] * 10 + [2] * 10 + [3] * 10, dtype=np.int64)
+        X = np.zeros((40, 3), dtype=np.float64)
+        X[:, 0] = y.astype(np.float64)
+        X[::2, 1] = 1.0  # balanced decoy
+        X[:5, 2] = 1.0
+        scores = feat.cmh_screen_scores(X, y, strata, min_support=2)
+        self.assertGreater(float(scores[0]), 20.0)
+        self.assertGreater(float(scores[0]), float(scores[1]))
+
 
 class TestBlockT1AggregationHolmAndSanitizer(unittest.TestCase):
     def test_holm_bonferroni_and_mic_scoring(self) -> None:
@@ -211,6 +235,16 @@ class TestBlockT1AggregationHolmAndSanitizer(unittest.TestCase):
         self.assertEqual(ms["ca"], 1.0)
         self.assertEqual(ms["vme"], 0.0)
         self.assertTrue(math.isfinite(ms["interval_nll"]))
+
+        # Verify exact Rust `clinical_resistant(r_above)` boundary parity: lat > r_above + 0.5
+        boundary_rows = [
+            {"fold": 0, "log2": 1, "censor": "Exact", "resistant": False, "pred": 1.4},
+            {"fold": 0, "log2": 2, "censor": "Exact", "resistant": True, "pred": 1.6},
+        ]
+        ms_b = agg.score_mic_predictions(boundary_rows, "pred", sigma=1.0, breakpoint_step=1)
+        self.assertEqual(ms_b["ca"], 1.0)
+        self.assertEqual(ms_b["vme"], 0.0)
+        self.assertEqual(ms_b["me"], 0.0)
 
     def test_aggregate_reports_and_strict_sanitizer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
