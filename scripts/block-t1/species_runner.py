@@ -310,7 +310,7 @@ def load_species_matrix_train_cmh(
     Returns `(X_tr_selected [n_train x p], rep_mixed_u64_kmers [p])`.
     Reads ONLY pre-cut training genomes; zero unseen genomes exist in `matrix_dir`.
     """
-    meta = json.loads((matrix_dir / "meta.json").read_text(encoding="utf-8"))
+    meta = json.loads((matrix_dir / "matrix.json").read_text(encoding="utf-8"))
     mat_genomes: List[str] = list(meta["genomes"])
     n_patterns = int(meta["n_patterns"])
     words = int(meta.get("words") or ((len(mat_genomes) + 63) // 64))
@@ -704,7 +704,7 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
 
     # 7. Build pre-cut k=15 training matrix strictly on pre-cut root (air-gapped from Block T1!)
     k15_dir = work_dir / "k15_train"
-    if not (k15_dir / "matrix" / "meta.json").exists():
+    if not (k15_dir / "matrix" / "matrix.json").exists():
         subprocess.run(
             [str(grm_bin), "--data", str(refit_root), "exp-input-build", "k15", "--species", species, "--out", str(k15_dir)],
             check=True,
