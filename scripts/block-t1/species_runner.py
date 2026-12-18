@@ -18,6 +18,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -51,7 +52,6 @@ AMRFINDER_ORGANISM: Dict[str, str] = {
     "escherichia_coli": "Escherichia",
     "klebsiella_oxytoca": "Klebsiella_oxytoca",
     "klebsiella_pneumoniae": "Klebsiella_pneumoniae",
-    "mycobacterium_tuberculosis": "Mycobacterium_tuberculosis",
     "neisseria_gonorrhoeae": "Neisseria_gonorrhoeae",
     "pseudomonas_aeruginosa": "Pseudomonas_aeruginosa",
     "salmonella_enterica": "Salmonella",
@@ -255,22 +255,28 @@ def scan_kmers_in_fastas(
     work_dir: Path,
     *,
     threads: int = 16,
+    tag: str = "",
 ) -> np.ndarray:
     """Scan exact canonical k-mers (`KmerSpace::mix`) across FASTA(.gz) files -> `(n_genomes, n_targets)` uint8."""
     if not target_mixed_u64s or not fasta_paths:
         return np.zeros((len(fasta_paths), len(target_mixed_u64s)), dtype=np.float64)
-    t_file = work_dir / f"scan_k{k}_targets.txt"
-    f_file = work_dir / f"scan_k{k}_fastas.txt"
-    o_file = work_dir / f"scan_k{k}_out.bin"
-    t_file.write_text("\n".join(str(int(v)) for v in target_mixed_u64s) + "\n", encoding="utf-8")
-    f_file.write_text("\n".join(str(p) for p in fasta_paths) + "\n", encoding="utf-8")
-    subprocess.run(
-        [str(scanner_bin), str(k), str(t_file), str(f_file), str(o_file), str(threads)],
-        check=True,
-    )
-    raw = np.fromfile(o_file, dtype=np.uint8)
-    mat = raw.reshape((len(fasta_paths), len(target_mixed_u64s))).astype(np.float64)
-    return mat
+    suf = f"_{tag}" if tag else ""
+    t_file = work_dir / f"scan_k{k}{suf}_targets.txt"
+    f_file = work_dir / f"scan_k{k}{suf}_fastas.txt"
+    o_file = work_dir / f"scan_k{k}{suf}_out.bin"
+    try:
+        t_file.write_text("\n".join(str(int(v)) for v in target_mixed_u64s) + "\n", encoding="utf-8")
+        f_file.write_text("\n".join(str(p) for p in fasta_paths) + "\n", encoding="utf-8")
+        subprocess.run(
+            [str(scanner_bin), str(k), str(t_file), str(f_file), str(o_file), str(threads)],
+            check=True,
+        )
+        raw = np.fromfile(o_file, dtype=np.uint8)
+        mat = raw.reshape((len(fasta_paths), len(target_mixed_u64s))).astype(np.float64)
+        return mat
+    finally:
+        for p in (t_file, f_file, o_file):
+            p.unlink(missing_ok=True)
 
 
 def fetch_bvbrc_assembly(genome_id: str, out_path: Path, *, max_retries: int = 4) -> Tuple[bool, int]:
@@ -515,12 +521,161 @@ def _summarize_conformal_sets_weighted(yb: np.ndarray, in_r: np.ndarray, in_s: n
     }
 
 
+def _eval_one_dataset_worker(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Fit & score Area 4B multi-block logistic + ablations + Wave 8D calibration for one dataset."""
+    ds_id = str(payload["ds_id"])
+    species = str(payload["species"])
+    drug_slug = ds_id.split("__", 1)[1]
+    tr_samples: List[Tuple[str, bool]] = payload["tr_samples"]
+    t1_rows: List[Tuple[str, bool, bool, bool, bool]] = payload["t1_pairs_all"]
+    train_lineage_of: Dict[str, int] = payload["train_lineage_of"]
+    k15_matrix_dir = Path(payload["k15_matrix_dir"])
+    train_matrix_dir = Path(payload["train_matrix_dir"])
+    t1_fasta_dir = Path(payload["t1_fasta_dir"])
+    scanner_bin = Path(payload["scanner_bin"])
+    work_dir = Path(payload["work_dir"])
+    amr_slice: Dict[str, List[Dict[str, str]]] = payload["amr_slice"]
+    rev14_ds: Dict[str, Dict[str, float]] = payload["rev14_ds"]
+    vivli_priors: Dict[str, Dict[str, Dict[str, float]]] = payload["vivli_priors"]
+    scan_threads = int(payload.get("scan_threads", 1))
+
+    tr_gids = [g for g, _ in tr_samples]
+    y_tr = np.array([lbl for _, lbl in tr_samples], dtype=bool)
+    n_tr_r = int(y_tr.sum())
+    if n_tr_r == 0 or n_tr_r == len(y_tr):
+        raise RuntimeError(
+            f"Fail-closed: pre-cut training labels for {ds_id} are single-class ({n_tr_r}/{len(y_tr)})"
+        )
+    tr_groups = np.array([train_lineage_of.get(g, i + 100000) for i, g in enumerate(tr_gids)], dtype=np.int64)
+
+    te_gids = [r[0] for r in t1_rows]
+    y_te = np.array([r[1] for r in t1_rows], dtype=bool)
+    clean_mask = np.array([r[2] for r in t1_rows], dtype=bool)
+    no_i_mask = np.array([r[3] for r in t1_rows], dtype=bool)
+    first_look_mask = np.array([r[4] for r in t1_rows], dtype=bool)
+    second_look_mask = ~first_look_mask
+
+    # Screen top k=15 and k=31 CMH k-mers STRICTLY on pre-cut training genomes, then scan ONLY those on T1 FASTAs.
+    X_k15_tr, km_k15 = load_species_matrix_train_cmh(k15_matrix_dir, tr_gids, y_tr, tr_groups, top_n=4000)
+    X_k31_tr, km_k31 = load_species_matrix_train_cmh(train_matrix_dir, tr_gids, y_tr, tr_groups, top_n=4000)
+    if X_k31_tr.shape[1] == 0:
+        raise RuntimeError(
+            f"Fail-closed: pre-cut k=31 CMH screening returned 0 features for {ds_id} "
+            f"(n_tr={len(tr_gids)}, n_tr_r={n_tr_r})"
+        )
+    te_fastas = [t1_fasta_dir / f"{g}.fna.gz" for g in te_gids]
+    X_k15_te = scan_kmers_in_fastas(scanner_bin, 15, km_k15, te_fastas, work_dir, threads=scan_threads, tag=ds_id)
+    X_k31_te = scan_kmers_in_fastas(scanner_bin, 31, km_k31, te_fastas, work_dir, threads=scan_threads, tag=ds_id)
+
+    X_k15_all = np.vstack([X_k15_tr, X_k15_te]) if X_k15_tr.shape[1] > 0 else None
+    X_k31_all = np.vstack([X_k31_tr, X_k31_te]) if X_k31_tr.shape[1] > 0 else None
+
+    all_gids = tr_gids + te_gids
+    all_amr = [amr_slice.get(g, []) for g in all_gids]
+    y_all = np.concatenate([y_tr, y_te])
+    tr_idx = np.arange(len(tr_gids), dtype=np.int64)
+    te_idx = np.arange(len(tr_gids), len(all_gids), dtype=np.int64)
+    strata_all = np.concatenate([tr_groups, np.full(len(te_gids), -1, dtype=np.int64)])
+
+    block_specs = feat.build_area4b_block_specs(
+        all_amr,
+        species,
+        drug_slug,
+        X_k15_all=X_k15_all,
+        X_k31_all=X_k31_all,
+        strata_all=strata_all,
+        kmer_budget=4000,
+    )
+    fit_full = feat.fit_and_score_area4b_binary(block_specs, y_all, tr_idx, te_idx, tr_groups, inner_k=5)
+
+    # Ablation arms (Block 1 alone, Block 1+2)
+    fit_b1 = feat.fit_and_score_area4b_binary(block_specs[:1], y_all, tr_idx, te_idx, tr_groups, inner_k=5)
+    fit_b12 = (
+        feat.fit_and_score_area4b_binary(block_specs[:2], y_all, tr_idx, te_idx, tr_groups, inner_k=5)
+        if len(block_specs) >= 2
+        else fit_b1
+    )
+
+    # Known-gene v1 vs Wave 8E catalog-v2 standalone calls on Block T1
+    kg_v1 = np.array([feat.evaluate_catalog_rule(amr_slice.get(g, []), species, drug_slug, catalog_v2=False) for g in te_gids], dtype=np.float64)
+    kg_v2 = np.array([feat.evaluate_catalog_rule(amr_slice.get(g, []), species, drug_slug, catalog_v2=True) for g in te_gids], dtype=np.float64)
+
+    # Assemble rev14 predictions in te_gids order
+    rev14_scores: Dict[str, Optional[np.ndarray]] = {}
+    for lrn in ("scm", "cart", "rf", "gbt", "lasso"):
+        lmap = rev14_ds.get(lrn, {})
+        if lmap and all(g in lmap for g in te_gids):
+            rev14_scores[lrn] = np.array([lmap[g] for g in te_gids], dtype=np.float64)
+        else:
+            rev14_scores[lrn] = None
+
+    def _eval_subset(mask: np.ndarray) -> Dict[str, Any]:
+        if int(mask.sum()) == 0:
+            return {"n": 0}
+        ym = y_te[mask]
+        out_s: Dict[str, Any] = {
+            "n": int(mask.sum()),
+            "n_r": int(ym.sum()),
+            "n_s": int((~ym).sum()),
+            "area4b_full_050": agg.binary_metrics(ym, fit_full.test_probs_raw[mask], threshold=0.50),
+            "area4b_platt_050": agg.binary_metrics(ym, fit_full.test_probs_platt[mask], threshold=0.50),
+            "area4b_block1_050": agg.binary_metrics(ym, fit_b1.test_probs_raw[mask], threshold=0.50),
+            "area4b_block12_050": agg.binary_metrics(ym, fit_b12.test_probs_raw[mask], threshold=0.50),
+            "known_gene_v1": agg.binary_metrics(ym, kg_v1[mask], threshold=0.50),
+            "known_gene_v2": agg.binary_metrics(ym, kg_v2[mask], threshold=0.50),
+            "catalog_v2_reclassified_n": int(np.sum(kg_v1[mask] != kg_v2[mask])),
+            "catalog_v2_net_tp_gain": int(np.sum((kg_v2[mask] > 0.5) & ym)) - int(np.sum((kg_v1[mask] > 0.5) & ym)),
+            "catalog_v2_net_fp_change": int(np.sum((kg_v2[mask] > 0.5) & (~ym))) - int(np.sum((kg_v1[mask] > 0.5) & (~ym))),
+        }
+        for lrn, vec in rev14_scores.items():
+            if vec is not None:
+                out_s[f"rev14_{lrn}"] = agg.binary_metrics(ym, vec[mask], threshold=0.50)
+        return out_s
+
+    cal_clean = evaluate_clinical_calibration_suite(
+        y_te[clean_mask],
+        fit_full.test_probs_raw[clean_mask],
+        fit_full.test_probs_platt[clean_mask],
+        fit_full.conformal,
+        fit_full.pi_train,
+        ds_id,
+        vivli_priors,
+    )
+
+    return {
+        "dataset": ds_id,
+        "species": species,
+        "drug": drug_slug,
+        "single_study_caveat": ds_id in cur.SINGLE_STUDY_CAVEAT_DATASETS,
+        "n_train": len(tr_gids),
+        "n_train_r": int(y_tr.sum()),
+        "n_t1_fetched": len(te_gids),
+        "n_t1_dedup_clean": int(clean_mask.sum()),
+        "n_t1_with_i_record_clean": int(np.sum(clean_mask & (~no_i_mask))),
+        "n_t1_first_look_clean": int(np.sum(clean_mask & first_look_mask)),
+        "n_t1_second_look_20261112_clean": int(np.sum(clean_mask & second_look_mask)),
+        "block_names": list(fit_full.block_names),
+        "block_widths": list(fit_full.block_widths),
+        "picked_lambdas": [
+            int(round(x)) if abs(x - round(x)) < 1e-12 else round(float(x), 6)
+            for x in fit_full.picked_lambdas
+        ],
+        "state_fingerprints": fit_full.state_fingerprints,
+        "dedup_clean": _eval_subset(clean_mask),
+        "full_unfiltered": _eval_subset(np.ones(len(te_gids), dtype=bool)),
+        "dedup_clean_without_i": _eval_subset(clean_mask & no_i_mask),
+        "dedup_clean_first_look": _eval_subset(clean_mask & first_look_mask),
+        "dedup_clean_second_look_20261112": _eval_subset(clean_mask & second_look_mask),
+        "clinical_calibration": cal_clean,
+    }
+
+
 def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     """Execute full one-shot Area 4B Block T1 scoring for one species."""
     t0 = time.time()
     species = args.species
     refit_root = Path(args.refit_root)
-    train_amr_dir = Path(args.train_amr_dir)
+    train_amr_dir = Path(args.train_amr_dir) if args.train_amr_dir else (work_dir / "train_tb_amr")
     work_dir = Path(args.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
     grm_bin = Path(args.grm_bin)
@@ -715,10 +870,24 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         threads=args.jobs,
     )
 
-    # 5. Run pinned AMRFinderPlus on all fetched Block T1 assemblies
+    # 5. Run pinned AMRFinderPlus (or pinned TB-Profiler 6.6.3 for M. tuberculosis) on Block T1 assemblies
     t1_amr_dir = work_dir / "t1_amr"
     t1_amr_dir.mkdir(parents=True, exist_ok=True)
-    if args.t1_amr_dir:
+    if args.tbprofiler_bin:
+        # Convert pre-cut TB-Profiler JSONs into standard TSVs if provided
+        if args.train_tbprofiler_dir:
+            train_amr_dir = work_dir / "train_tb_amr"
+            train_amr_dir.mkdir(parents=True, exist_ok=True)
+            _convert_tbprofiler_dir(Path(args.train_tbprofiler_dir), release_gids, train_amr_dir)
+        _run_tbprofiler_batch(
+            sorted(fetched_ok),
+            t1_fasta_dir,
+            t1_amr_dir,
+            tbprofiler_bin=args.tbprofiler_bin,
+            work_dir=work_dir,
+            jobs=args.jobs,
+        )
+    elif args.t1_amr_dir:
         src_amr = Path(args.t1_amr_dir)
         for gid in sorted(fetched_ok):
             cand = src_amr / f"{gid}.tsv"
@@ -774,147 +943,49 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         amr_cache[gid] = feat.parse_amr_tsv(t1_amr_dir / f"{gid}.tsv")
 
     # 8. Fit & Score Area 4B Binary (`block_l2_full` + Ablations + Wave 8D Calibration) per scorable dataset
-    dataset_results: List[Dict[str, Any]] = []
+    # Parallelized across datasets (bit-for-bit deterministic; avoids single-threaded BLAS bottleneck).
+    ds_payloads: List[Dict[str, Any]] = []
     for ds_id in scorable_ds:
-        drug_slug = ds_id.split("__", 1)[1]
         tr_samples = train_samples_by_ds.get(ds_id, [])
         t1_pairs_all = [p for p in pairs_by_ds[ds_id] if p.genome_id in fetched_ok]
         t1_pairs_clean = [p for p in t1_pairs_all if p.genome_id in dedup_clean_gids]
-
         if not tr_samples or not t1_pairs_clean:
             continue
-
         tr_gids = [g for g, _ in tr_samples]
-        y_tr = np.array([lbl for _, lbl in tr_samples], dtype=bool)
-        n_tr_r = int(y_tr.sum())
-        if n_tr_r == 0 or n_tr_r == len(y_tr):
-            raise RuntimeError(
-                f"Fail-closed: pre-cut training labels for {ds_id} are single-class ({n_tr_r}/{len(y_tr)})"
-            )
-        tr_groups = np.array([train_lineage_of.get(g, i + 100000) for i, g in enumerate(tr_gids)], dtype=np.int64)
-
         te_gids = [p.genome_id for p in t1_pairs_all]
-        y_te = np.array([p.label == "R" for p in t1_pairs_all], dtype=bool)
-        clean_mask = np.array([p.genome_id in dedup_clean_gids for p in t1_pairs_all], dtype=bool)
-        no_i_mask = np.array([not p.has_i_record for p in t1_pairs_all], dtype=bool)
-        first_look_mask = np.array([not p.in_outside_study_20261112 for p in t1_pairs_all], dtype=bool)
-        second_look_mask = ~first_look_mask
-
-        # Screen top k=15 and k=31 CMH k-mers STRICTLY on pre-cut training genomes, then scan ONLY those on T1 FASTAs.
-        X_k15_tr, km_k15 = load_species_matrix_train_cmh(k15_matrix_dir, tr_gids, y_tr, tr_groups, top_n=4000)
-        X_k31_tr, km_k31 = load_species_matrix_train_cmh(train_matrix_dir, tr_gids, y_tr, tr_groups, top_n=4000)
-        if X_k31_tr.shape[1] == 0:
-            raise RuntimeError(
-                f"Fail-closed: pre-cut k=31 CMH screening returned 0 features for {ds_id} "
-                f"(n_tr={len(tr_gids)}, n_tr_r={n_tr_r})"
-            )
-        te_fastas = [t1_fasta_dir / f"{g}.fna.gz" for g in te_gids]
-        X_k15_te = scan_kmers_in_fastas(scanner_bin, 15, km_k15, te_fastas, work_dir, threads=args.jobs)
-        X_k31_te = scan_kmers_in_fastas(scanner_bin, 31, km_k31, te_fastas, work_dir, threads=args.jobs)
-
-        X_k15_all = np.vstack([X_k15_tr, X_k15_te]) if X_k15_tr.shape[1] > 0 else None
-        X_k31_all = np.vstack([X_k31_tr, X_k31_te]) if X_k31_tr.shape[1] > 0 else None
-
-        all_gids = tr_gids + te_gids
-        all_amr = [amr_cache.get(g, []) for g in all_gids]
-        y_all = np.concatenate([y_tr, y_te])
-        tr_idx = np.arange(len(tr_gids), dtype=np.int64)
-        te_idx = np.arange(len(tr_gids), len(all_gids), dtype=np.int64)
-        strata_all = np.concatenate([tr_groups, np.full(len(te_gids), -1, dtype=np.int64)])
-
-        block_specs = feat.build_area4b_block_specs(
-            all_amr,
-            species,
-            drug_slug,
-            X_k15_all=X_k15_all,
-            X_k31_all=X_k31_all,
-            strata_all=strata_all,
-            kmer_budget=4000,
-        )
-        fit_full = feat.fit_and_score_area4b_binary(block_specs, y_all, tr_idx, te_idx, tr_groups, inner_k=5)
-
-        # Ablation arms (Block 1 alone, Block 1+2)
-        fit_b1 = feat.fit_and_score_area4b_binary(block_specs[:1], y_all, tr_idx, te_idx, tr_groups, inner_k=5)
-        fit_b12 = (
-            feat.fit_and_score_area4b_binary(block_specs[:2], y_all, tr_idx, te_idx, tr_groups, inner_k=5)
-            if len(block_specs) >= 2
-            else fit_b1
-        )
-
-        # Known-gene v1 vs Wave 8E catalog-v2 standalone calls on Block T1
-        kg_v1 = np.array([feat.evaluate_catalog_rule(amr_cache.get(g, []), species, drug_slug, catalog_v2=False) for g in te_gids], dtype=np.float64)
-        kg_v2 = np.array([feat.evaluate_catalog_rule(amr_cache.get(g, []), species, drug_slug, catalog_v2=True) for g in te_gids], dtype=np.float64)
-
-        # Assemble rev14 predictions in te_gids order
-        rev14_ds = rev14_preds_by_ds.get(ds_id, {})
-        rev14_scores: Dict[str, Optional[np.ndarray]] = {}
-        for lrn in ("scm", "cart", "rf", "gbt", "lasso"):
-            lmap = rev14_ds.get(lrn, {})
-            if lmap and all(g in lmap for g in te_gids):
-                rev14_scores[lrn] = np.array([lmap[g] for g in te_gids], dtype=np.float64)
-            else:
-                rev14_scores[lrn] = None
-
-        # Evaluate across masks: dedup_clean (primary), full_unfiltered, clean_without_i, first_look, second_look
-        def _eval_subset(mask: np.ndarray) -> Dict[str, Any]:
-            if int(mask.sum()) == 0:
-                return {"n": 0}
-            ym = y_te[mask]
-            out_s: Dict[str, Any] = {
-                "n": int(mask.sum()),
-                "n_r": int(ym.sum()),
-                "n_s": int((~ym).sum()),
-                "area4b_full_050": agg.binary_metrics(ym, fit_full.test_probs_raw[mask], threshold=0.50),
-                "area4b_platt_050": agg.binary_metrics(ym, fit_full.test_probs_platt[mask], threshold=0.50),
-                "area4b_block1_050": agg.binary_metrics(ym, fit_b1.test_probs_raw[mask], threshold=0.50),
-                "area4b_block12_050": agg.binary_metrics(ym, fit_b12.test_probs_raw[mask], threshold=0.50),
-                "known_gene_v1": agg.binary_metrics(ym, kg_v1[mask], threshold=0.50),
-                "known_gene_v2": agg.binary_metrics(ym, kg_v2[mask], threshold=0.50),
-                "catalog_v2_reclassified_n": int(np.sum(kg_v1[mask] != kg_v2[mask])),
-                "catalog_v2_net_tp_gain": int(np.sum((kg_v2[mask] > 0.5) & ym)) - int(np.sum((kg_v1[mask] > 0.5) & ym)),
-                "catalog_v2_net_fp_change": int(np.sum((kg_v2[mask] > 0.5) & (~ym))) - int(np.sum((kg_v1[mask] > 0.5) & (~ym))),
-            }
-            for lrn, vec in rev14_scores.items():
-                if vec is not None:
-                    out_s[f"rev14_{lrn}"] = agg.binary_metrics(ym, vec[mask], threshold=0.50)
-            return out_s
-
-        cal_clean = evaluate_clinical_calibration_suite(
-            y_te[clean_mask],
-            fit_full.test_probs_raw[clean_mask],
-            fit_full.test_probs_platt[clean_mask],
-            fit_full.conformal,
-            fit_full.pi_train,
-            ds_id,
-            vivli_priors,
-        )
-
-        dataset_results.append({
-            "dataset": ds_id,
+        needed_gids = set(tr_gids) | set(te_gids)
+        ds_amr_slice = {g: amr_cache.get(g, []) for g in needed_gids}
+        ds_payloads.append({
+            "ds_id": ds_id,
             "species": species,
-            "drug": drug_slug,
-            "single_study_caveat": ds_id in cur.SINGLE_STUDY_CAVEAT_DATASETS,
-            "n_train": len(tr_gids),
-            "n_train_r": int(y_tr.sum()),
-            "n_t1_fetched": len(te_gids),
-            "n_t1_dedup_clean": int(clean_mask.sum()),
-            "n_t1_with_i_record_clean": int(np.sum(clean_mask & (~no_i_mask))),
-            "n_t1_first_look_clean": int(np.sum(clean_mask & first_look_mask)),
-            "n_t1_second_look_20261112_clean": int(np.sum(clean_mask & second_look_mask)),
-            "block_names": list(fit_full.block_names),
-            "block_widths": list(fit_full.block_widths),
-            "picked_lambdas": [
-                int(round(x)) if abs(x - round(x)) < 1e-12 else round(float(x), 6)
-                for x in fit_full.picked_lambdas
+            "tr_samples": tr_samples,
+            "t1_pairs_all": [
+                (p.genome_id, p.label == "R", p.genome_id in dedup_clean_gids, not p.has_i_record, not p.in_outside_study_20261112)
+                for p in t1_pairs_all
             ],
-            "state_fingerprints": fit_full.state_fingerprints,
-            "dedup_clean": _eval_subset(clean_mask),
-            "full_unfiltered": _eval_subset(np.ones(len(te_gids), dtype=bool)),
-            "dedup_clean_without_i": _eval_subset(clean_mask & no_i_mask),
-            "dedup_clean_first_look": _eval_subset(clean_mask & first_look_mask),
-            "dedup_clean_second_look_20261112": _eval_subset(clean_mask & second_look_mask),
-            "clinical_calibration": cal_clean,
+            "train_lineage_of": {g: train_lineage_of[g] for g in tr_gids if g in train_lineage_of},
+            "k15_matrix_dir": str(k15_matrix_dir),
+            "train_matrix_dir": str(train_matrix_dir),
+            "t1_fasta_dir": str(t1_fasta_dir),
+            "scanner_bin": str(scanner_bin),
+            "work_dir": str(work_dir),
+            "amr_slice": ds_amr_slice,
+            "rev14_ds": rev14_preds_by_ds.get(ds_id, {}),
+            "vivli_priors": vivli_priors,
         })
+
+    ds_workers = max(1, min(int(args.ds_workers), len(ds_payloads)))
+    scan_threads = 1 if ds_workers > 1 else max(1, int(args.jobs))
+    for pl in ds_payloads:
+        pl["scan_threads"] = scan_threads
+
+    if ds_workers <= 1 or len(ds_payloads) <= 1:
+        dataset_results = [_eval_one_dataset_worker(pl) for pl in ds_payloads]
+    else:
+        ds_order = {ds_id: idx for idx, ds_id in enumerate(scorable_ds)}
+        with concurrent.futures.ProcessPoolExecutor(max_workers=ds_workers) as ex:
+            dataset_results = list(ex.map(_eval_one_dataset_worker, ds_payloads))
+        dataset_results.sort(key=lambda r: ds_order.get(r["dataset"], 0))
 
     # 9. Quantitative MIC Evaluation (`P3`) via Native Audited Rust `grm learn --exp-mic --fold-file`
     mic_results = _run_native_rust_mic_t1(
@@ -1104,6 +1175,162 @@ def _run_amrfinder_batch(
         list(ex.map(_one, todo))
 
 
+_AA3_TO_1: Dict[str, str] = {
+    "Ala": "A", "Arg": "R", "Asn": "N", "Asp": "D", "Cys": "C",
+    "Gln": "Q", "Glu": "E", "Gly": "G", "His": "H", "Ile": "I",
+    "Leu": "L", "Lys": "K", "Met": "M", "Phe": "F", "Pro": "P",
+    "Ser": "S", "Thr": "T", "Trp": "W", "Tyr": "Y", "Val": "V",
+    "Ter": "*", "Stop": "*", "*": "*",
+}
+_HGVS_PROT_RE = re.compile(r"^p\.([A-Z][a-z]{2})(\d+)([A-Z][a-z]{2}|\*|fs)$")
+_HGVS_PROM_RE = re.compile(r"^[cn]\.(-?\d+)([ACGT])>([ACGT])$")
+_TB_WHO_COUNTED = {"Assoc w R", "Assoc w R - Interim"}
+_TB_DRUG_SUBCLASSES: Dict[str, Tuple[str, ...]] = {
+    "rifampicin": ("RIFAMPIN", "RIFAMPICIN", "RIFABUTIN"),
+    "levofloxacin": ("LEVOFLOXACIN", "OFLOXACIN", "CIPROFLOXACIN", "QUINOLONE"),
+    "moxifloxacin": ("MOXIFLOXACIN", "OFLOXACIN", "CIPROFLOXACIN", "QUINOLONE"),
+    "ethionamide": ("ETHIONAMIDE", "PROTHIONAMIDE"),
+}
+
+
+def tbprofiler_json_to_amr_tsv(json_path: Path, out_tsv: Path) -> None:
+    """Convert one pinned TB-Profiler 6.6.3 `.results.json` into standard AMRFinderPlus 4.x TSV schema."""
+    header = "Element symbol\tScope\tElement type\tElement subtype\tClass\tSubclass\tMethod\n"
+    if not json_path.exists():
+        out_tsv.write_text(header, encoding="utf-8")
+        return
+    try:
+        doc = json.loads(json_path.read_text(encoding="utf-8"))
+    except Exception:
+        out_tsv.write_text(header, encoding="utf-8")
+        return
+
+    rows_out: List[str] = [header]
+    seen: Set[Tuple[str, str, str, str]] = set()
+    for is_dr, key in ((True, "dr_variants"), (False, "other_variants")):
+        for v in doc.get(key, []):
+            if str(v.get("filter", "pass")).lower() != "pass":
+                continue
+            gene = str(v.get("gene_name") or v.get("gene") or "").strip()
+            chg = str(v.get("change") or "").strip()
+            vtype = str(v.get("type") or "").lower()
+            if not gene or not chg:
+                continue
+
+            # Normalize HGVS change into AMRFinderPlus symbol convention for Blocks 1/3/4/5
+            m_p = _HGVS_PROT_RE.match(chg)
+            m_n = _HGVS_PROM_RE.match(chg)
+            method = "POINTX"
+            subtype = "POINT"
+            if m_p:
+                r1 = _AA3_TO_1.get(m_p.group(1), "")
+                pos = m_p.group(2)
+                alt_tok = m_p.group(3)
+                if alt_tok == "fs":
+                    sym = f"{gene}_{r1}{pos}fs"
+                    method = "POINT_FRAMESHIFT"
+                    subtype = "POINT_DISRUPT"
+                else:
+                    a1 = _AA3_TO_1.get(alt_tok, "")
+                    if not r1 or not a1:
+                        continue
+                    if r1 == a1:
+                        continue  # skip synonymous variants (Wave 7B parity)
+                    sym = f"{gene}_{r1}{pos}{a1}"
+                    if a1 == "*":
+                        method = "INTERNAL_STOP"
+                        subtype = "POINT_DISRUPT"
+            elif m_n:
+                sym = f"{gene}_{m_n.group(2)}{m_n.group(1)}{m_n.group(3)}"
+                method = "POINTX"
+            elif "frameshift" in vtype or "stop_gained" in vtype or "ablation" in vtype or "large_deletion" in vtype:
+                clean_chg = re.sub(r"[^A-Za-z0-9._*-]", "_", chg)
+                sym = f"{gene}_{clean_chg}"
+                method = "INTERNAL_STOP" if "stop" in vtype else "POINT_FRAMESHIFT"
+                subtype = "POINT_DISRUPT"
+            else:
+                clean_chg = re.sub(r"[^A-Za-z0-9._*-]", "_", chg)
+                sym = f"{gene}_{clean_chg}"
+
+            subclasses: List[str] = []
+            if is_dr:
+                for d_ent in v.get("drugs", []):
+                    if d_ent.get("type") != "drug_resistance":
+                        continue
+                    if d_ent.get("confidence") in _TB_WHO_COUNTED:
+                        dlow = str(d_ent.get("drug") or "").strip().lower()
+                        for sc in _TB_DRUG_SUBCLASSES.get(dlow, (cur.slug(dlow).upper(),)):
+                            if sc and sc not in subclasses:
+                                subclasses.append(sc)
+            sc_str = "/".join(subclasses) if subclasses else "VARIANT_ONLY"
+            cls_str = "TB_DRUG" if subclasses else "VARIANT_ONLY"
+            sig = (sym, subtype, sc_str, method)
+            if sig in seen:
+                continue
+            seen.add(sig)
+            rows_out.append(f"{sym}\tcore\tAMR\t{subtype}\t{cls_str}\t{sc_str}\t{method}\n")
+
+    out_tsv.write_text("".join(rows_out), encoding="utf-8")
+
+
+def _convert_tbprofiler_dir(json_dir: Path, gids: Set[str], out_tsv_dir: Path) -> None:
+    out_tsv_dir.mkdir(parents=True, exist_ok=True)
+    for gid in sorted(gids):
+        dst = out_tsv_dir / f"{gid}.tsv"
+        if dst.exists() and dst.stat().st_size > 0:
+            continue
+        tbprofiler_json_to_amr_tsv(json_dir / f"{gid}.results.json", dst)
+
+
+def _run_tbprofiler_batch(
+    gids: Sequence[str],
+    fasta_dir: Path,
+    out_tsv_dir: Path,
+    *,
+    tbprofiler_bin: str,
+    work_dir: Path,
+    jobs: int = 16,
+) -> None:
+    """Run pinned TB-Profiler 6.6.3 (`tbdb 3ed1cb99`) on unseen MTB assemblies and emit standard TSVs."""
+    tb_out_json = work_dir / "t1_tbprofiler_json"
+    tb_out_json.mkdir(parents=True, exist_ok=True)
+    out_tsv_dir.mkdir(parents=True, exist_ok=True)
+    bin_dir = str(Path(tbprofiler_bin).resolve().parent)
+    tb_env = os.environ.copy()
+    tb_env["PATH"] = f"{bin_dir}:{tb_env.get('PATH', '')}"
+
+    todo = [g for g in gids if not (out_tsv_dir / f"{g}.tsv").exists()]
+
+    def _one(gid: str) -> None:
+        res_json = tb_out_json / f"{gid}.results.json"
+        out_tsv = out_tsv_dir / f"{gid}.tsv"
+        if not res_json.exists():
+            gz_fa = fasta_dir / f"{gid}.fna.gz"
+            tmp_dir = Path(tempfile.mkdtemp(prefix=f"tb_{gid}_", dir=str(work_dir)))
+            try:
+                tmp_fa = tmp_dir / f"{gid}.fa"
+                with gzip.open(gz_fa, "rb") as src, open(tmp_fa, "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                out_sub = tmp_dir / "out"
+                cmd = [
+                    tbprofiler_bin, "profile",
+                    "--fasta", str(tmp_fa),
+                    "--prefix", gid,
+                    "--dir", str(out_sub),
+                    "--threads", "1",
+                ]
+                subprocess.run(cmd, check=False, env=tb_env, cwd=str(tmp_dir), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=600)
+                cand = out_sub / "results" / f"{gid}.results.json"
+                if cand.exists():
+                    shutil.copy2(cand, res_json)
+            finally:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+        tbprofiler_json_to_amr_tsv(res_json, out_tsv)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(jobs, 14))) as ex:
+        list(ex.map(_one, todo))
+
+
 def _run_rev14_refit_and_predict(
     grm_bin: Path,
     refit_root: Path,
@@ -1116,13 +1343,16 @@ def _run_rev14_refit_and_predict(
     """Fit rev14 saved models strictly on pre-cut root and score Block T1 FASTAs via `grm predict --models`."""
     models_dir = work_dir / "rev14_models"
     models_dir.mkdir(parents=True, exist_ok=True)
-    only_arg = ",".join(scorable_ds)
-    if scorable_ds:
+    missing_ds = [
+        ds_id for ds_id in scorable_ds
+        if not ((models_dir / f"{ds_id}.models.json").exists() and (refit_root / "species" / species / "results" / f"{ds_id}.json").exists())
+    ]
+    if missing_ds:
         subprocess.run(
             [
                 str(grm_bin), "--data", str(refit_root),
                 "learn", "--species", species,
-                "--only", only_arg,
+                "--only", ",".join(missing_ds),
                 "--force",
                 "--save-models", str(models_dir),
             ],
@@ -1425,7 +1655,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--species", required=True)
     ap.add_argument("--grm-bin", required=True)
     ap.add_argument("--refit-root", required=True)
-    ap.add_argument("--train-amr-dir", required=True)
+    ap.add_argument("--train-amr-dir", default=None)
     ap.add_argument("--later-records", required=True)
     ap.add_argument("--later-genomes", default=None)
     ap.add_argument("--outside-study-candidates", default=None)
@@ -1433,12 +1663,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--amrkit-tar", default=None)
     ap.add_argument("--amrfinder-bin", default=None)
     ap.add_argument("--amrfinder-db", default=None)
+    ap.add_argument("--tbprofiler-bin", default=None, help="Pinned TB-Profiler 6.6.3 binary (for M. tuberculosis)")
+    ap.add_argument("--train-tbprofiler-dir", default=None, help="Pre-cut TB-Profiler *.results.json dir")
     ap.add_argument("--vivli-priors-tsv", default=None)
     ap.add_argument("--t1-fasta-dir", default=None, help="Optional pre-fetched T1 FASTA dir")
     ap.add_argument("--t1-amr-dir", default=None, help="Optional pre-computed T1 AMRFinderPlus TSV dir")
     ap.add_argument("--work-dir", required=True)
     ap.add_argument("--out-json", required=True)
     ap.add_argument("--jobs", type=int, default=16)
+    ap.add_argument("--ds-workers", type=int, default=8, help="Parallel dataset workers for Step 8 multi-block L2")
     ap.add_argument("--allow-synthetic-hashes", action="store_true")
     args = ap.parse_args(argv)
     run_species_pipeline(args)

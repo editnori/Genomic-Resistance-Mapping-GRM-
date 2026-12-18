@@ -209,6 +209,41 @@ class TestBlockT1FeaturesLeakageAndControls(unittest.TestCase):
         self.assertGreater(float(scores[0]), 20.0)
         self.assertGreater(float(scores[0]), float(scores[1]))
 
+    def test_tbprofiler_json_to_amr_tsv_conversion(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            jp = td / "g1.results.json"
+            tp = td / "g1.tsv"
+            jp.write_text(
+                json.dumps({
+                    "id": "g1",
+                    "dr_variants": [
+                        {"gene_name": "rpoB", "change": "p.Ser450Leu", "type": "missense_variant", "filter": "pass",
+                         "drugs": [{"type": "drug_resistance", "drug": "rifampicin", "confidence": "Assoc w R"}]},
+                        {"gene_name": "fabG1", "change": "c.-15C>T", "type": "upstream_gene_variant", "filter": "pass",
+                         "drugs": [{"type": "drug_resistance", "drug": "isoniazid", "confidence": "Assoc w R"}]},
+                    ],
+                    "other_variants": [
+                        {"gene_name": "pncA", "change": "p.Gln20Ter", "type": "stop_gained", "filter": "pass"},
+                        {"gene_name": "rpoB", "change": "p.Leu452Leu", "type": "synonymous_variant", "filter": "pass"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            spr.tbprofiler_json_to_amr_tsv(jp, tp)
+            rows = feat.parse_amr_tsv(tp)
+            syms = {r["symbol"]: r for r in rows}
+            self.assertIn("rpoB_S450L", syms)
+            self.assertIn("RIFAMPIN", syms["rpoB_S450L"]["subclass"])
+            self.assertIn("fabG1_C-15T", syms)
+            self.assertIn("ISONIAZID", syms["fabG1_C-15T"]["subclass"])
+            self.assertIn("pncA_Q20*", syms)
+            self.assertEqual(syms["pncA_Q20*"]["method"], "INTERNAL_STOP")
+            self.assertNotIn("rpoB_L452L", syms)
+            self.assertEqual(feat.evaluate_catalog_rule(rows, "mycobacterium_tuberculosis", "rifampin"), 1)
+            self.assertEqual(feat.evaluate_catalog_rule(rows, "mycobacterium_tuberculosis", "isoniazid"), 1)
+            self.assertEqual(feat.evaluate_catalog_rule(rows, "mycobacterium_tuberculosis", "pyrazinamide"), 0)
+
 
 class TestBlockT1AggregationHolmAndSanitizer(unittest.TestCase):
     def test_holm_bonferroni_and_mic_scoring(self) -> None:
