@@ -558,12 +558,16 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
     train_samples_by_ds: Dict[str, List[Tuple[str, bool]]] = {}
     for rep_path in sorted(train_results_dir.glob(f"{species}__*.json")):
         rep = json.loads(rep_path.read_text(encoding="utf-8"))
-        ds_id = rep.get("dataset") or rep_path.stem
+        ds_id = rep.get("id") or rep.get("dataset") or rep_path.stem
         slist = []
         for s in rep.get("samples", []):
             gid = str(s["id"])
             release_gids.add(gid)
-            slist.append((gid, str(s.get("label", "")).upper() == "R"))
+            if "resistant" in s:
+                is_res = bool(s["resistant"])
+            else:
+                is_res = str(s.get("label", "")).upper() == "R"
+            slist.append((gid, is_res))
         train_samples_by_ds[ds_id] = slist
 
     # Also populate any dataset missing from `results/` (e.g. M-set datasets) from `curated/phenotypes.jsonl`
@@ -782,6 +786,11 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
 
         tr_gids = [g for g, _ in tr_samples]
         y_tr = np.array([lbl for _, lbl in tr_samples], dtype=bool)
+        n_tr_r = int(y_tr.sum())
+        if n_tr_r == 0 or n_tr_r == len(y_tr):
+            raise RuntimeError(
+                f"Fail-closed: pre-cut training labels for {ds_id} are single-class ({n_tr_r}/{len(y_tr)})"
+            )
         tr_groups = np.array([train_lineage_of.get(g, i + 100000) for i, g in enumerate(tr_gids)], dtype=np.int64)
 
         te_gids = [p.genome_id for p in t1_pairs_all]
@@ -794,6 +803,11 @@ def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
         # Screen top k=15 and k=31 CMH k-mers STRICTLY on pre-cut training genomes, then scan ONLY those on T1 FASTAs.
         X_k15_tr, km_k15 = load_species_matrix_train_cmh(k15_matrix_dir, tr_gids, y_tr, tr_groups, top_n=4000)
         X_k31_tr, km_k31 = load_species_matrix_train_cmh(train_matrix_dir, tr_gids, y_tr, tr_groups, top_n=4000)
+        if X_k31_tr.shape[1] == 0:
+            raise RuntimeError(
+                f"Fail-closed: pre-cut k=31 CMH screening returned 0 features for {ds_id} "
+                f"(n_tr={len(tr_gids)}, n_tr_r={n_tr_r})"
+            )
         te_fastas = [t1_fasta_dir / f"{g}.fna.gz" for g in te_gids]
         X_k15_te = scan_kmers_in_fastas(scanner_bin, 15, km_k15, te_fastas, work_dir, threads=args.jobs)
         X_k31_te = scan_kmers_in_fastas(scanner_bin, 31, km_k31, te_fastas, work_dir, threads=args.jobs)
