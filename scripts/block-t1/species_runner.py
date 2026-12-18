@@ -1,0 +1,1342 @@
+#!/usr/bin/env python3
+"""Per-species one-shot Area 4B Block T1 evaluation driver.
+
+Executes the pre-registered Block T1 evaluation for one species strictly using
+pre-cut training data for all feature screening, encoder fitting, hyperparameter
+selection, Platt scaling, and fixed-temperature conformal calibration, and
+scores unseen Block T1 genomes once. Emits ONLY strictly sanitized zero-ID
+aggregate JSON summaries (`triage_cli.py sanitize --strict` verified).
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import concurrent.futures
+import gzip
+import hashlib
+import json
+import math
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+
+import numpy as np
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import aggregate_t1 as agg  # noqa: E402
+import curate_t1 as cur  # noqa: E402
+import features_t1 as feat  # noqa: E402
+
+# AMRFinderPlus `--organism` flag per species slug (exact C3 parity).
+AMRFINDER_ORGANISM: Dict[str, str] = {
+    "acinetobacter_baumannii": "Acinetobacter_baumannii",
+    "campylobacter_coli": "Campylobacter",
+    "campylobacter_jejuni": "Campylobacter",
+    "clostridioides_difficile": "Clostridioides_difficile",
+    "enterobacter_cloacae": "Enterobacter_cloacae",
+    "enterococcus_faecium": "Enterococcus_faecium",
+    "escherichia_coli": "Escherichia",
+    "klebsiella_oxytoca": "Klebsiella_oxytoca",
+    "klebsiella_pneumoniae": "Klebsiella_pneumoniae",
+    "mycobacterium_tuberculosis": "Mycobacterium_tuberculosis",
+    "neisseria_gonorrhoeae": "Neisseria_gonorrhoeae",
+    "pseudomonas_aeruginosa": "Pseudomonas_aeruginosa",
+    "salmonella_enterica": "Salmonella",
+    "shigella_flexneri": "Escherichia",
+    "shigella_sonnei": "Escherichia",
+    "staphylococcus_aureus": "Staphylococcus_aureus",
+    "streptococcus_agalactiae": "Streptococcus_agalactiae",
+    "streptococcus_pneumoniae": "Streptococcus_pneumoniae",
+    "vibrio_cholerae": "Vibrio_cholerae",
+}
+
+BVBRC_API = "https://www.bv-brc.org/api"
+
+
+def kmer_space_params(k: int) -> Tuple[int, int, Tuple[int, int, int], Tuple[int, int]]:
+    """Exact bit-for-bit parity with `src/dna.rs::KmerSpace::new(k)`."""
+    bits = 2 * k
+    mask = (1 << 64) - 1 if bits == 64 else ((1 << bits) - 1)
+    s1 = max(1, (30 * bits) // 64)
+    s2 = max(1, (27 * bits) // 64)
+    s3 = max(1, (31 * bits) // 64)
+    m0 = (0xBF58476D1CE4E5B9 & mask) | 1
+    m1 = (0x94D049BB133111EB & mask) | 1
+    return bits, mask, (s1, s2, s3), (m0, m1)
+
+
+def kmer_mix(x: int, k: int) -> int:
+    """Exact bit-for-bit parity with `src/dna.rs::KmerSpace::mix`."""
+    _, mask, (s1, s2, s3), (m0, m1) = kmer_space_params(k)
+    x &= mask
+    x ^= x >> s1
+    x = (x * m0) & mask
+    x ^= x >> s2
+    x = (x * m1) & mask
+    return (x ^ (x >> s3)) & mask
+
+
+_CPP_KMER_SCANNER = r"""
+#include <zlib.h>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+#include <thread>
+#include <atomic>
+
+struct KmerSpace {
+    int k;
+    uint32_t bits;
+    uint64_t mask;
+    uint32_t s1, s2, s3;
+    uint64_t m0, m1;
+    explicit KmerSpace(int k_) : k(k_), bits(2 * k_) {
+        mask = (bits == 64) ? ~uint64_t(0) : ((uint64_t(1) << bits) - 1);
+        auto sc = [&](uint32_t s) { uint32_t v = (s * bits) / 64; return v < 1 ? 1u : v; };
+        s1 = sc(30); s2 = sc(27); s3 = sc(31);
+        m0 = (0xbf58476d1ce4e5b9ULL & mask) | 1ULL;
+        m1 = (0x94d049bb133111ebULL & mask) | 1ULL;
+    }
+    inline uint64_t mix(uint64_t x) const {
+        x ^= x >> s1;
+        x = (x * m0) & mask;
+        x ^= x >> s2;
+        x = (x * m1) & mask;
+        return (x ^ (x >> s3)) & mask;
+    }
+};
+
+static uint8_t CODE[256];
+static void init_code() {
+    std::memset(CODE, 4, sizeof(CODE));
+    CODE['A'] = CODE['a'] = 0;
+    CODE['C'] = CODE['c'] = 1;
+    CODE['G'] = CODE['g'] = 2;
+    CODE['T'] = CODE['t'] = 3;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 6) {
+        std::cerr << "usage: kscan <k> <targets_u64.txt> <fastas.txt> <out.bin> <threads>\n";
+        return 2;
+    }
+    init_code();
+    int k = std::atoi(argv[1]);
+    std::string targets_path = argv[2];
+    std::string fastas_path = argv[3];
+    std::string out_path = argv[4];
+    int n_threads = std::max(1, std::atoi(argv[5]));
+
+    KmerSpace sp(k);
+    uint32_t rc_shift = 2 * (k - 1);
+
+    std::unordered_map<uint64_t, uint32_t> target_col;
+    uint32_t n_targets = 0;
+    {
+        std::ifstream tf(targets_path);
+        uint64_t v = 0;
+        while (tf >> v) {
+            if (target_col.find(v) == target_col.end()) {
+                target_col.emplace(v, n_targets);
+            }
+            n_targets++;
+        }
+    }
+    // Map each unique hash to all columns sharing it (in case of duplicates)
+    std::unordered_map<uint64_t, std::vector<uint32_t>> col_lists;
+    {
+        std::ifstream tf(targets_path);
+        uint64_t v = 0;
+        uint32_t c = 0;
+        while (tf >> v) {
+            col_lists[v].push_back(c++);
+        }
+    }
+
+    std::vector<std::string> fastas;
+    {
+        std::ifstream ff(fastas_path);
+        std::string line;
+        while (std::getline(ff, line)) {
+            if (!line.empty()) fastas.push_back(line);
+        }
+    }
+
+    size_t n_genomes = fastas.size();
+    std::vector<uint8_t> out(n_genomes * n_targets, 0);
+    std::atomic<size_t> next_idx(0);
+
+    auto worker = [&]() {
+        std::vector<char> buf(1 << 20);
+        while (true) {
+            size_t gi = next_idx.fetch_add(1);
+            if (gi >= n_genomes) break;
+            gzFile gz = gzopen(fastas[gi].c_str(), "rb");
+            if (!gz) continue;
+            uint8_t* row = out.data() + gi * n_targets;
+            bool in_hdr = false;
+            uint64_t fwd = 0, rev = 0;
+            int run = 0;
+            int nread = 0;
+            while ((nread = gzread(gz, buf.data(), (unsigned)buf.size())) > 0) {
+                for (int i = 0; i < nread; ++i) {
+                    unsigned char ch = (unsigned char)buf[i];
+                    if (ch == '>') { in_hdr = true; run = 0; fwd = 0; rev = 0; continue; }
+                    if (ch == '\n' || ch == '\r') { if (in_hdr) in_hdr = false; continue; }
+                    if (in_hdr) continue;
+                    uint8_t b = CODE[ch];
+                    if (b >= 4) { run = 0; fwd = 0; rev = 0; continue; }
+                    fwd = ((fwd << 2) | uint64_t(b)) & sp.mask;
+                    rev = (rev >> 2) | (uint64_t(3 - b) << rc_shift);
+                    if (++run >= k) {
+                        uint64_t can = (fwd < rev) ? fwd : rev;
+                        uint64_t h = sp.mix(can);
+                        auto it = col_lists.find(h);
+                        if (it != col_lists.end()) {
+                            for (uint32_t col : it->second) row[col] = 1;
+                        }
+                    }
+                }
+            }
+            gzclose(gz);
+        }
+    };
+
+    std::vector<std::thread> pool;
+    for (int t = 0; t < n_threads; ++t) pool.emplace_back(worker);
+    for (auto& th : pool) th.join();
+
+    std::ofstream of(out_path, std::ios::binary);
+    of.write(reinterpret_cast<const char*>(out.data()), (std::streamsize)out.size());
+    return of.good() ? 0 : 1;
+}
+"""
+
+
+def compile_kmer_scanner(work_dir: Path) -> Path:
+    """Compile the bit-exact `KmerSpace::mix` C++ FASTA scanner once per run."""
+    bin_path = work_dir / "kscan"
+    if bin_path.exists():
+        return bin_path
+    src_path = work_dir / "kscan.cpp"
+    src_path.write_text(_CPP_KMER_SCANNER, encoding="utf-8")
+    subprocess.run(
+        ["g++", "-O3", "-std=c++17", "-pthread", str(src_path), "-lz", "-o", str(bin_path)],
+        check=True,
+    )
+    return bin_path
+
+
+def scan_kmers_in_fastas(
+    scanner_bin: Path,
+    k: int,
+    target_mixed_u64s: Sequence[int],
+    fasta_paths: Sequence[Path],
+    work_dir: Path,
+    *,
+    threads: int = 16,
+) -> np.ndarray:
+    """Scan exact canonical k-mers (`KmerSpace::mix`) across FASTA(.gz) files -> `(n_genomes, n_targets)` uint8."""
+    if not target_mixed_u64s or not fasta_paths:
+        return np.zeros((len(fasta_paths), len(target_mixed_u64s)), dtype=np.float64)
+    t_file = work_dir / f"scan_k{k}_targets.txt"
+    f_file = work_dir / f"scan_k{k}_fastas.txt"
+    o_file = work_dir / f"scan_k{k}_out.bin"
+    t_file.write_text("\n".join(str(int(v)) for v in target_mixed_u64s) + "\n", encoding="utf-8")
+    f_file.write_text("\n".join(str(p) for p in fasta_paths) + "\n", encoding="utf-8")
+    subprocess.run(
+        [str(scanner_bin), str(k), str(t_file), str(f_file), str(o_file), str(threads)],
+        check=True,
+    )
+    raw = np.fromfile(o_file, dtype=np.uint8)
+    mat = raw.reshape((len(fasta_paths), len(target_mixed_u64s))).astype(np.float64)
+    return mat
+
+
+def fetch_bvbrc_assembly(genome_id: str, out_path: Path, *, max_retries: int = 4) -> Tuple[bool, int]:
+    """Fetch one assembly from BV-BRC `genome_sequence` REST API as `.fna.gz` (parity with `src/bvbrc.rs`)."""
+    if out_path.exists() and out_path.stat().st_size > 100:
+        return True, int(out_path.stat().st_size)
+    url = f"{BVBRC_API}/genome_sequence/?eq(genome_id,{urllib.parse.quote(genome_id)})&limit(25000)&http_accept=application/dna+fasta"
+    part = out_path.with_suffix(out_path.suffix + ".part")
+    for attempt in range(max_retries):
+        try:
+            req = urllib.request.Request(url, headers={"Accept": "application/dna+fasta", "User-Agent": "grm-block-t1/1.0"})
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                data = resp.read()
+            if not data or b">" not in data[:4096]:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            with gzip.open(part, "wb", compresslevel=6) as gz:
+                gz.write(data)
+            part.replace(out_path)
+            return True, len(data)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            time.sleep(2.0 * (attempt + 1))
+    return False, 0
+
+
+def load_species_matrix_train_cmh(
+    matrix_dir: Path,
+    train_genome_ids: Sequence[str],
+    y_train: np.ndarray,
+    strata_train: np.ndarray,
+    *,
+    top_n: int = 4000,
+    min_support: Optional[int] = None,
+) -> Tuple[np.ndarray, List[int]]:
+    """Read a pre-cut GRM `matrix/` directory, screen top CMH patterns strictly on `train_genome_ids`.
+
+    Returns `(X_tr_selected [n_train x p], rep_mixed_u64_kmers [p])`.
+    Reads ONLY pre-cut training genomes; zero unseen genomes exist in `matrix_dir`.
+    """
+    meta = json.loads((matrix_dir / "meta.json").read_text(encoding="utf-8"))
+    mat_genomes: List[str] = list(meta["genomes"])
+    n_patterns = int(meta["n_patterns"])
+    words = int(meta.get("words") or ((len(mat_genomes) + 63) // 64))
+    col_of = {g: idx for idx, g in enumerate(mat_genomes)}
+
+    keep_cols = [col_of[g] for g in train_genome_ids if g in col_of]
+    if len(keep_cols) != len(train_genome_ids):
+        missing = len(train_genome_ids) - len(keep_cols)
+        raise ValueError(f"Training matrix {matrix_dir} missing {missing} of {len(train_genome_ids)} training genomes")
+
+    n_tr = len(train_genome_ids)
+    sup = max(3, n_tr // 200) if min_support is None else int(min_support)
+
+    # Stream patterns.bin in chunks to cap RAM strictly under 1 GB even on large matrices.
+    pat_path = matrix_dir / "patterns.bin"
+    off_path = matrix_dir / "kmer_offsets.bin"
+    km_path = matrix_dir / "kmers.bin"
+
+    word_idx = np.array([c // 64 for c in keep_cols], dtype=np.int64)
+    bit_mask = np.array([1 << (c % 64) for c in keep_cols], dtype=np.uint64)
+
+    y_f = np.asarray(y_train, dtype=bool).astype(np.float64)
+    uniq_strata = np.unique(strata_train)
+    strata_masks = []
+    for s_id in uniq_strata:
+        m = strata_train == s_id
+        n_k = int(m.sum())
+        m1 = float(y_f[m].sum())
+        m0 = float(n_k) - m1
+        if n_k >= 2 and m1 > 0.0 and m0 > 0.0:
+            strata_masks.append((m, n_k, m1, m0, y_f[m]))
+
+    chunk_rows = 8192
+    all_scores = np.zeros(n_patterns, dtype=np.float64)
+    with open(pat_path, "rb") as pf:
+        for start in range(0, n_patterns, chunk_rows):
+            cnt = min(chunk_rows, n_patterns - start)
+            raw_w = np.fromfile(pf, dtype="<u8", count=cnt * words).reshape((cnt, words))
+            sub = ((raw_w[:, word_idx] & bit_mask[None, :]) != 0).astype(np.float64)
+            s_tot = sub.sum(axis=1)
+            valid = (s_tot >= float(sup)) & (s_tot <= float(n_tr - sup))
+            if not np.any(valid):
+                continue
+            num = np.zeros(cnt, dtype=np.float64)
+            den = np.zeros(cnt, dtype=np.float64)
+            for m, n_k, m1, m0, yk in strata_masks:
+                Xk = sub[:, m]
+                n1 = Xk.sum(axis=1)
+                n0 = float(n_k) - n1
+                a = Xk @ yk
+                num += a - (n1 * m1) / float(n_k)
+                den += (n1 * n0 * m1 * m0) / (float(n_k) * float(n_k) * float(n_k - 1))
+            pos = valid & (den > 1e-12)
+            all_scores[start : start + cnt][pos] = (num[pos] * num[pos]) / den[pos]
+
+    # Pick top `top_n` patterns deterministically.
+    pos_idx = np.flatnonzero(all_scores > 0.0)
+    if pos_idx.size == 0:
+        return np.zeros((n_tr, 0), dtype=np.float64), []
+    order = sorted(pos_idx.tolist(), key=lambda r: (-round(float(all_scores[r]), 10), r))
+    chosen = order[:top_n]
+
+    # Extract exact training binary columns and first representative mixed u64 k-mer for each chosen pattern.
+    X_sel = np.zeros((n_tr, len(chosen)), dtype=np.float64)
+    rep_kmers: List[int] = []
+    offsets = np.memmap(off_path, dtype="<u8", mode="r")
+    kmers = np.memmap(km_path, dtype="<u8", mode="r")
+    row_bytes = words * 8
+    with open(pat_path, "rb") as pf:
+        for j, pat_id in enumerate(chosen):
+            pf.seek(pat_id * row_bytes)
+            w = np.frombuffer(pf.read(row_bytes), dtype="<u8")
+            X_sel[:, j] = ((w[word_idx] & bit_mask) != 0).astype(np.float64)
+            rep_kmers.append(int(kmers[int(offsets[pat_id])]))
+
+    return np.ascontiguousarray(X_sel, dtype=np.float64), rep_kmers
+
+
+def evaluate_clinical_calibration_suite(
+    y_true: np.ndarray,
+    probs_raw: np.ndarray,
+    probs_platt: np.ndarray,
+    conformal_obj: Any,
+    pi_train: float,
+    dataset: str,
+    vivli_priors_by_program: Dict[str, Dict[str, float]],
+) -> Dict[str, Any]:
+    """Evaluate Wave 8D Platt + Bayes prior-odds + fixed-temp LSWC on native, canonical grid, and unpooled Vivli priors."""
+    yb = np.asarray(y_true, dtype=bool).ravel()
+    pi_t1 = float(np.clip(np.mean(yb), 1e-4, 1.0 - 1e-4))
+    t_3to1 = feat.sel_cal.asymmetric_cost_threshold(agg.PRIMARY_COST_RATIO)
+    t_5to1 = feat.sel_cal.asymmetric_cost_threshold(agg.HIGH_ACUITY_COST_RATIO)
+
+    # 1. Native Block T1 evaluation
+    raw_050 = agg.binary_metrics(yb, probs_raw, threshold=0.50)
+    platt_050 = agg.binary_metrics(yb, probs_platt, threshold=0.50)
+    probs_native_bayes = feat.sel_cal.bayes_prior_odds_shift(probs_platt, pi_train, pi_t1)
+    bayes_native_3to1 = agg.binary_metrics(yb, probs_native_bayes, threshold=t_3to1)
+    bayes_native_5to1 = agg.binary_metrics(yb, probs_native_bayes, threshold=t_5to1)
+
+    # Fixed-temperature Mondrian & LSWC conformal at alpha in {0.05, 0.10, 0.20} on native T1 shift.
+    # Note: FixedTempConformalPredictor applies its internal PlattScaler to raw scores.
+    conformal_native: Dict[str, Any] = {}
+    for alpha in agg.CONFORMAL_ALPHAS:
+        m_r, m_s = conformal_obj.predict_sets(probs_raw, mode="mondrian", alpha_r=alpha, alpha_s=alpha)
+        l_r, l_s = conformal_obj.predict_sets(probs_raw, mode="lswc", alpha=alpha, pi_target=pi_t1)
+        key = f"a{int(round(alpha * 100)):02d}"
+        conformal_native[key] = {
+            "mondrian": _summarize_conformal_sets(yb, m_r, m_s),
+            "lswc": _summarize_conformal_sets(yb, l_r, l_s),
+        }
+
+    # 2. Canonical clinical prevalence grid {1%, 5%, 10%, 25%, 50%}
+    canonical_grid: Dict[str, Any] = {}
+    for pi_t in agg.CANONICAL_PREVALENCE_GRID:
+        p_shift = feat.sel_cal.bayes_prior_odds_shift(probs_platt, pi_train, pi_t)
+        m_raw = agg.target_prevalence_ece_and_metrics(yb, probs_raw, probs_raw, pi_t1, pi_t, threshold=0.50)
+        m_cal_3 = agg.target_prevalence_ece_and_metrics(yb, probs_platt, p_shift, pi_t1, pi_t, threshold=t_3to1)
+        m_cal_5 = agg.target_prevalence_ece_and_metrics(yb, probs_platt, p_shift, pi_t1, pi_t, threshold=t_5to1)
+        l_r, l_s = conformal_obj.predict_sets(probs_raw, mode="lswc", alpha=agg.PRIMARY_ALPHA, pi_target=pi_t)
+        canonical_grid[f"pi_{int(round(pi_t * 100)):02d}pct"] = {
+            "pi_target": pi_t,
+            "raw_t050": m_raw,
+            "platt_bayes_3to1": m_cal_3,
+            "platt_bayes_5to1": m_cal_5,
+            "lswc_a10": _summarize_conformal_sets_weighted(yb, l_r, l_s, pi_t),
+        }
+
+    # 3. Unpooled per-program Vivli reference priors (strictly separate per program, NEVER pooled!)
+    vivli_by_program: Dict[str, Any] = {}
+    for prog, ds_map in sorted(vivli_priors_by_program.items()):
+        if dataset not in ds_map:
+            continue
+        pi_prog = ds_map[dataset]
+        p_shift = feat.sel_cal.bayes_prior_odds_shift(probs_platt, pi_train, pi_prog)
+        m_raw = agg.target_prevalence_ece_and_metrics(yb, probs_raw, probs_raw, pi_t1, pi_prog, threshold=0.50)
+        m_cal_3 = agg.target_prevalence_ece_and_metrics(yb, probs_platt, p_shift, pi_t1, pi_prog, threshold=t_3to1)
+        m_cal_5 = agg.target_prevalence_ece_and_metrics(yb, probs_platt, p_shift, pi_t1, pi_prog, threshold=t_5to1)
+        l_r, l_s = conformal_obj.predict_sets(probs_raw, mode="lswc", alpha=agg.PRIMARY_ALPHA, pi_target=pi_prog)
+        vivli_by_program[prog] = {
+            "pi_program_clsi": pi_prog,
+            "raw_t050": m_raw,
+            "platt_bayes_3to1": m_cal_3,
+            "platt_bayes_5to1": m_cal_5,
+            "lswc_a10": _summarize_conformal_sets_weighted(yb, l_r, l_s, pi_prog),
+        }
+
+    return {
+        "pi_train": pi_train,
+        "pi_t1": pi_t1,
+        "raw_050": raw_050,
+        "platt_050": platt_050,
+        "platt_bayes_native_3to1": bayes_native_3to1,
+        "platt_bayes_native_5to1": bayes_native_5to1,
+        "conformal_native": conformal_native,
+        "canonical_grid": canonical_grid,
+        "vivli_unpooled_by_program": vivli_by_program,
+    }
+
+
+def _summarize_conformal_sets(yb: np.ndarray, in_r: np.ndarray, in_s: np.ndarray) -> Dict[str, float]:
+    inc_r = np.asarray(in_r, dtype=bool)
+    inc_s = np.asarray(in_s, dtype=bool)
+    covered = np.where(yb, inc_r, inc_s)
+    cov_r = float(np.mean(covered[yb])) if np.any(yb) else float("nan")
+    cov_s = float(np.mean(covered[~yb])) if np.any(~yb) else float("nan")
+    size = inc_r.astype(int) + inc_s.astype(int)
+    return {
+        "marginal_cov": float(np.mean(covered)) if yb.size > 0 else float("nan"),
+        "cov_r": cov_r,
+        "cov_s": cov_s,
+        "mondrian_abs_gap": abs(cov_r - cov_s) if (math.isfinite(cov_r) and math.isfinite(cov_s)) else float("nan"),
+        "singleton_rate": float(np.mean(size == 1)),
+        "abstention_rate": float(np.mean(size == 2)),
+        "empty_rate": float(np.mean(size == 0)),
+    }
+
+
+def _summarize_conformal_sets_weighted(yb: np.ndarray, in_r: np.ndarray, in_s: np.ndarray, pi_target: float) -> Dict[str, float]:
+    inc_r = np.asarray(in_r, dtype=bool)
+    inc_s = np.asarray(in_s, dtype=bool)
+    covered = np.where(yb, inc_r, inc_s)
+    size = inc_r.astype(int) + inc_s.astype(int)
+    n_r = int(np.sum(yb))
+    n_s = int(np.sum(~yb))
+    if n_r == 0 or n_s == 0:
+        return {"weighted_cov": float("nan"), "cov_r": float("nan"), "cov_s": float("nan"), "singleton_rate": float("nan"), "abstention_rate": float("nan")}
+    w = np.where(yb, pi_target / float(n_r), (1.0 - pi_target) / float(n_s))
+    return {
+        "weighted_cov": float(np.sum(w * covered)),
+        "cov_r": float(np.mean(covered[yb])),
+        "cov_s": float(np.mean(covered[~yb])),
+        "singleton_rate": float(np.sum(w * (size == 1))),
+        "abstention_rate": float(np.sum(w * (size == 2))),
+        "empty_rate": float(np.sum(w * (size == 0))),
+    }
+
+
+def run_species_pipeline(args: argparse.Namespace) -> Dict[str, Any]:
+    """Execute full one-shot Area 4B Block T1 scoring for one species."""
+    t0 = time.time()
+    species = args.species
+    refit_root = Path(args.refit_root)
+    train_amr_dir = Path(args.train_amr_dir)
+    work_dir = Path(args.work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    grm_bin = Path(args.grm_bin)
+
+    # 1. Load pre-cut corpus metadata (strictly pre-cut!)
+    drug_names_path = refit_root / "curated" / "drug_names.json"
+    datasets_path = refit_root / "curated" / "datasets.json"
+    pheno_path = refit_root / "curated" / "phenotypes.jsonl"
+    train_genomes_path = refit_root / "bvbrc" / "genomes.jsonl"
+    train_fasta_dir = refit_root / "fasta"
+    if not train_fasta_dir.exists():
+        train_fasta_dir = refit_root / "species" / species / "fasta"
+    train_results_dir = refit_root / "species" / species / "results"
+    train_matrix_dir = refit_root / "species" / species / "matrix"
+    train_struct_path = refit_root / "species" / species / "structure.json"
+
+    drug_map = cur.load_drug_map(drug_names_path)
+    ds_doc = json.loads(datasets_path.read_text(encoding="utf-8"))
+    ds_entries = ds_doc.get("datasets", ds_doc) if isinstance(ds_doc, dict) else ds_doc
+    sp_datasets = sorted(
+        d["id"] for d in ds_entries if isinstance(d, dict) and d.get("id", "").startswith(f"{species}__")
+    )
+    eligible_set = set(sp_datasets)
+
+    # Collect pre-cut release genome IDs and BioSamples for this species.
+    release_gids: Set[str] = set()
+    train_samples_by_ds: Dict[str, List[Tuple[str, bool]]] = {}
+    for rep_path in sorted(train_results_dir.glob(f"{species}__*.json")):
+        rep = json.loads(rep_path.read_text(encoding="utf-8"))
+        ds_id = rep.get("dataset") or rep_path.stem
+        slist = []
+        for s in rep.get("samples", []):
+            gid = str(s["id"])
+            release_gids.add(gid)
+            slist.append((gid, str(s.get("label", "")).upper() == "R"))
+        train_samples_by_ds[ds_id] = slist
+
+    # Map pre-cut BioSamples per dataset
+    gid_to_bs: Dict[str, str] = {}
+    train_lengths: List[int] = []
+    if train_genomes_path.exists():
+        with cur.open_jsonl(train_genomes_path) as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                gid = cur.value_text(row.get("genome_id"))
+                if gid in release_gids:
+                    bs = (cur.value_text(row.get("biosample_accession")) or "").upper()
+                    if bs:
+                        gid_to_bs[gid] = bs
+                    gl = row.get("genome_length")
+                    if isinstance(gl, (int, float)) and gl > 0:
+                        train_lengths.append(int(gl))
+    release_bs_by_ds: Dict[str, Set[str]] = {}
+    for ds_id, slist in train_samples_by_ds.items():
+        release_bs_by_ds[ds_id] = {gid_to_bs[g] for g, _ in slist if g in gid_to_bs}
+
+    # Load pre-cut lineage clusters (strictly train-only: `src/species.rs::Structure`)
+    struct_doc = json.loads(train_struct_path.read_text(encoding="utf-8"))
+    train_lineage_of: Dict[str, int] = {}
+    s_genomes = struct_doc.get("genomes", [])
+    s_labels = struct_doc.get("lineages", {}).get("labels", []) if isinstance(struct_doc.get("lineages"), dict) else []
+    if s_genomes and len(s_genomes) == len(s_labels):
+        for gid, cl in zip(s_genomes, s_labels):
+            train_lineage_of[str(gid)] = int(cl)
+    elif isinstance(struct_doc.get("clusters"), list):
+        for cl_id, members in enumerate(struct_doc["clusters"]):
+            if isinstance(members, list):
+                for gid in members:
+                    train_lineage_of[str(gid)] = cl_id
+
+    # Load pre-cut MICs from phenotypes.jsonl
+    train_mic_by_ds: Dict[str, Dict[str, Tuple[int, str]]] = collections.defaultdict(dict)
+    if pheno_path.exists():
+        with cur.open_jsonl(pheno_path) as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                gid = cur.value_text(row.get("genome_id"))
+                if not gid or gid not in release_gids:
+                    continue
+                drug = cur.slug(cur.value_text(row.get("antibiotic")) or cur.value_text(row.get("drug")) or "")
+                ds_id = f"{species}__{drug}"
+                if ds_id not in eligible_set:
+                    continue
+                mic_obj = row.get("mic")
+                if isinstance(mic_obj, dict) and mic_obj.get("log2") is not None:
+                    c_raw = str(mic_obj.get("censor", "Exact")).lower()
+                    c_norm = "exact" if c_raw == "exact" else ("left" if c_raw in ("atmost", "at_most", "left") else "right")
+                    train_mic_by_ds[ds_id][gid] = (int(mic_obj["log2"]), c_norm)
+
+    # 2. Curate sealed Block T1 records (SHA-256 verified before reading!)
+    outside_gids = cur.load_outside_study_genomes(Path(args.outside_study_candidates) if args.outside_study_candidates else None)
+    pairs, curate_audit = cur.curate_later_records(
+        Path(args.later_records),
+        Path(args.later_genomes) if args.later_genomes else None,
+        drug_map,
+        eligible_set,
+        release_gids,
+        release_bs_by_ds,
+        outside_gids,
+        allow_synthetic_hashes=args.allow_synthetic_hashes,
+    )
+
+    scorable_ds = curate_audit["scorable_ge25_datasets"]
+    pairs_by_ds: Dict[str, List[cur.CuratedPair]] = collections.defaultdict(list)
+    for p in pairs:
+        if p.dataset in scorable_ds:
+            pairs_by_ds[p.dataset].append(p)
+
+    t1_unique_gids = sorted({p.genome_id for ds in scorable_ds for p in pairs_by_ds[ds]})
+    t1_fasta_dir = work_dir / "t1_fasta"
+    t1_fasta_dir.mkdir(parents=True, exist_ok=True)
+
+    # 3. Fetch unseen Block T1 assemblies
+    fetched_ok: Set[str] = set()
+    if args.t1_fasta_dir:
+        src_dir = Path(args.t1_fasta_dir)
+        for gid in t1_unique_gids:
+            cand = src_dir / f"{gid}.fna.gz"
+            if cand.exists():
+                dst = t1_fasta_dir / f"{gid}.fna.gz"
+                if not dst.exists():
+                    os.symlink(cand.resolve(), dst)
+                fetched_ok.add(gid)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
+            futs = {
+                ex.submit(fetch_bvbrc_assembly, gid, t1_fasta_dir / f"{gid}.fna.gz"): gid
+                for gid in t1_unique_gids
+            }
+            for fut in concurrent.futures.as_completed(futs):
+                gid = futs[fut]
+                ok, _ = fut.result()
+                if ok:
+                    fetched_ok.add(gid)
+
+    # 4. Calibrated `grm dedup` Quarantine (s=10,000, k=21, + Stage-2 MTB exact tie-break)
+    dedup_clean_gids, dedup_summary = _run_calibrated_dedup(
+        grm_bin,
+        species,
+        train_fasta_dir,
+        train_genomes_path,
+        t1_fasta_dir,
+        sorted(fetched_ok),
+        Path(args.dedup_thresholds),
+        work_dir,
+        threads=args.jobs,
+    )
+
+    # 5. Run pinned AMRFinderPlus on all fetched Block T1 assemblies
+    t1_amr_dir = work_dir / "t1_amr"
+    t1_amr_dir.mkdir(parents=True, exist_ok=True)
+    if args.t1_amr_dir:
+        src_amr = Path(args.t1_amr_dir)
+        for gid in sorted(fetched_ok):
+            cand = src_amr / f"{gid}.tsv"
+            if cand.exists():
+                dst = t1_amr_dir / f"{gid}.tsv"
+                if not dst.exists():
+                    os.symlink(cand.resolve(), dst)
+    else:
+        _run_amrfinder_batch(
+            species,
+            sorted(fetched_ok),
+            t1_fasta_dir,
+            t1_amr_dir,
+            amrkit_tar=Path(args.amrkit_tar) if args.amrkit_tar else None,
+            amrfinder_bin=args.amrfinder_bin,
+            amrfinder_db=args.amrfinder_db,
+            work_dir=work_dir,
+            jobs=args.jobs,
+        )
+
+    # 6. Pre-Cut Rev14 Baseline Models (`grm learn --save-models` strictly on pre-cut root -> `grm predict --models`)
+    rev14_preds_by_ds = _run_rev14_refit_and_predict(
+        grm_bin,
+        refit_root,
+        species,
+        scorable_ds,
+        t1_fasta_dir,
+        sorted(fetched_ok),
+        work_dir,
+    )
+
+    # 7. Build pre-cut k=15 training matrix strictly on pre-cut root (air-gapped from Block T1!)
+    k15_dir = work_dir / "k15_train"
+    if not (k15_dir / "matrix" / "meta.json").exists():
+        subprocess.run(
+            [str(grm_bin), "--data", str(refit_root), "exp-input-build", "k15", "--species", species, "--out", str(k15_dir)],
+            check=True,
+        )
+    k15_matrix_dir = k15_dir / "matrix"
+
+    scanner_bin = compile_kmer_scanner(work_dir)
+    vivli_priors = agg.load_vivli_unpooled_priors(Path(args.vivli_priors_tsv) if args.vivli_priors_tsv else None)
+
+    # Load AMRFinderPlus rows for all train & test genomes once into memory
+    amr_cache: Dict[str, List[Dict[str, str]]] = {}
+    for gid in release_gids:
+        amr_cache[gid] = feat.parse_amr_tsv(train_amr_dir / f"{gid}.tsv")
+    for gid in fetched_ok:
+        amr_cache[gid] = feat.parse_amr_tsv(t1_amr_dir / f"{gid}.tsv")
+
+    # 8. Fit & Score Area 4B Binary (`block_l2_full` + Ablations + Wave 8D Calibration) per scorable dataset
+    dataset_results: List[Dict[str, Any]] = []
+    for ds_id in scorable_ds:
+        drug_slug = ds_id.split("__", 1)[1]
+        tr_samples = train_samples_by_ds.get(ds_id, [])
+        t1_pairs_all = [p for p in pairs_by_ds[ds_id] if p.genome_id in fetched_ok]
+        t1_pairs_clean = [p for p in t1_pairs_all if p.genome_id in dedup_clean_gids]
+
+        if not tr_samples or not t1_pairs_clean:
+            continue
+
+        tr_gids = [g for g, _ in tr_samples]
+        y_tr = np.array([lbl for _, lbl in tr_samples], dtype=bool)
+        tr_groups = np.array([train_lineage_of.get(g, i + 100000) for i, g in enumerate(tr_gids)], dtype=np.int64)
+
+        te_gids = [p.genome_id for p in t1_pairs_all]
+        y_te = np.array([p.label == "R" for p in t1_pairs_all], dtype=bool)
+        clean_mask = np.array([p.genome_id in dedup_clean_gids for p in t1_pairs_all], dtype=bool)
+        no_i_mask = np.array([not p.has_i_record for p in t1_pairs_all], dtype=bool)
+        first_look_mask = np.array([not p.in_outside_study_20261112 for p in t1_pairs_all], dtype=bool)
+        second_look_mask = ~first_look_mask
+
+        # Screen top k=15 and k=31 CMH k-mers STRICTLY on pre-cut training genomes, then scan ONLY those on T1 FASTAs.
+        X_k15_tr, km_k15 = load_species_matrix_train_cmh(k15_matrix_dir, tr_gids, y_tr, tr_groups, top_n=4000)
+        X_k31_tr, km_k31 = load_species_matrix_train_cmh(train_matrix_dir, tr_gids, y_tr, tr_groups, top_n=4000)
+        te_fastas = [t1_fasta_dir / f"{g}.fna.gz" for g in te_gids]
+        X_k15_te = scan_kmers_in_fastas(scanner_bin, 15, km_k15, te_fastas, work_dir, threads=args.jobs)
+        X_k31_te = scan_kmers_in_fastas(scanner_bin, 31, km_k31, te_fastas, work_dir, threads=args.jobs)
+
+        X_k15_all = np.vstack([X_k15_tr, X_k15_te]) if X_k15_tr.shape[1] > 0 else None
+        X_k31_all = np.vstack([X_k31_tr, X_k31_te]) if X_k31_tr.shape[1] > 0 else None
+
+        all_gids = tr_gids + te_gids
+        all_amr = [amr_cache.get(g, []) for g in all_gids]
+        y_all = np.concatenate([y_tr, y_te])
+        tr_idx = np.arange(len(tr_gids), dtype=np.int64)
+        te_idx = np.arange(len(tr_gids), len(all_gids), dtype=np.int64)
+        strata_all = np.concatenate([tr_groups, np.full(len(te_gids), -1, dtype=np.int64)])
+
+        block_specs = feat.build_area4b_block_specs(
+            all_amr,
+            species,
+            drug_slug,
+            X_k15_all=X_k15_all,
+            X_k31_all=X_k31_all,
+            strata_all=strata_all,
+            kmer_budget=4000,
+        )
+        fit_full = feat.fit_and_score_area4b_binary(block_specs, y_all, tr_idx, te_idx, tr_groups, inner_k=5)
+
+        # Ablation arms (Block 1 alone, Block 1+2)
+        fit_b1 = feat.fit_and_score_area4b_binary(block_specs[:1], y_all, tr_idx, te_idx, tr_groups, inner_k=5)
+        fit_b12 = (
+            feat.fit_and_score_area4b_binary(block_specs[:2], y_all, tr_idx, te_idx, tr_groups, inner_k=5)
+            if len(block_specs) >= 2
+            else fit_b1
+        )
+
+        # Known-gene v1 vs Wave 8E catalog-v2 standalone calls on Block T1
+        kg_v1 = np.array([feat.evaluate_catalog_rule(amr_cache.get(g, []), species, drug_slug, catalog_v2=False) for g in te_gids], dtype=np.float64)
+        kg_v2 = np.array([feat.evaluate_catalog_rule(amr_cache.get(g, []), species, drug_slug, catalog_v2=True) for g in te_gids], dtype=np.float64)
+
+        # Assemble rev14 predictions in te_gids order
+        rev14_ds = rev14_preds_by_ds.get(ds_id, {})
+        rev14_scores: Dict[str, Optional[np.ndarray]] = {}
+        for lrn in ("scm", "cart", "rf", "gbt", "lasso"):
+            lmap = rev14_ds.get(lrn, {})
+            if lmap and all(g in lmap for g in te_gids):
+                rev14_scores[lrn] = np.array([lmap[g] for g in te_gids], dtype=np.float64)
+            else:
+                rev14_scores[lrn] = None
+
+        # Evaluate across masks: dedup_clean (primary), full_unfiltered, clean_without_i, first_look, second_look
+        def _eval_subset(mask: np.ndarray) -> Dict[str, Any]:
+            if int(mask.sum()) == 0:
+                return {"n": 0}
+            ym = y_te[mask]
+            out_s: Dict[str, Any] = {
+                "n": int(mask.sum()),
+                "n_r": int(ym.sum()),
+                "n_s": int((~ym).sum()),
+                "area4b_full_050": agg.binary_metrics(ym, fit_full.test_probs_raw[mask], threshold=0.50),
+                "area4b_platt_050": agg.binary_metrics(ym, fit_full.test_probs_platt[mask], threshold=0.50),
+                "area4b_block1_050": agg.binary_metrics(ym, fit_b1.test_probs_raw[mask], threshold=0.50),
+                "area4b_block12_050": agg.binary_metrics(ym, fit_b12.test_probs_raw[mask], threshold=0.50),
+                "known_gene_v1": agg.binary_metrics(ym, kg_v1[mask], threshold=0.50),
+                "known_gene_v2": agg.binary_metrics(ym, kg_v2[mask], threshold=0.50),
+                "catalog_v2_reclassified_n": int(np.sum(kg_v1[mask] != kg_v2[mask])),
+                "catalog_v2_net_tp_gain": int(np.sum((kg_v2[mask] > 0.5) & ym)) - int(np.sum((kg_v1[mask] > 0.5) & ym)),
+                "catalog_v2_net_fp_change": int(np.sum((kg_v2[mask] > 0.5) & (~ym))) - int(np.sum((kg_v1[mask] > 0.5) & (~ym))),
+            }
+            for lrn, vec in rev14_scores.items():
+                if vec is not None:
+                    out_s[f"rev14_{lrn}"] = agg.binary_metrics(ym, vec[mask], threshold=0.50)
+            return out_s
+
+        cal_clean = evaluate_clinical_calibration_suite(
+            y_te[clean_mask],
+            fit_full.test_probs_raw[clean_mask],
+            fit_full.test_probs_platt[clean_mask],
+            fit_full.conformal,
+            fit_full.pi_train,
+            ds_id,
+            vivli_priors,
+        )
+
+        dataset_results.append({
+            "dataset": ds_id,
+            "species": species,
+            "drug": drug_slug,
+            "single_study_caveat": ds_id in cur.SINGLE_STUDY_CAVEAT_DATASETS,
+            "n_train": len(tr_gids),
+            "n_train_r": int(y_tr.sum()),
+            "n_t1_fetched": len(te_gids),
+            "n_t1_dedup_clean": int(clean_mask.sum()),
+            "n_t1_with_i_record_clean": int(np.sum(clean_mask & (~no_i_mask))),
+            "n_t1_first_look_clean": int(np.sum(clean_mask & first_look_mask)),
+            "n_t1_second_look_20261112_clean": int(np.sum(clean_mask & second_look_mask)),
+            "block_names": list(fit_full.block_names),
+            "block_widths": list(fit_full.block_widths),
+            "picked_lambdas": list(fit_full.picked_lambdas),
+            "state_fingerprints": fit_full.state_fingerprints,
+            "dedup_clean": _eval_subset(clean_mask),
+            "full_unfiltered": _eval_subset(np.ones(len(te_gids), dtype=bool)),
+            "dedup_clean_without_i": _eval_subset(clean_mask & no_i_mask),
+            "dedup_clean_first_look": _eval_subset(clean_mask & first_look_mask),
+            "dedup_clean_second_look_20261112": _eval_subset(clean_mask & second_look_mask),
+            "clinical_calibration": cal_clean,
+        })
+
+    # 9. Quantitative MIC Evaluation (`P3`) via Native Audited Rust `grm learn --exp-mic --fold-file`
+    mic_results = _run_native_rust_mic_t1(
+        grm_bin,
+        refit_root,
+        species,
+        scorable_ds,
+        train_samples_by_ds,
+        train_mic_by_ds,
+        train_lineage_of,
+        pairs_by_ds,
+        dedup_clean_gids,
+        fetched_ok,
+        train_fasta_dir,
+        t1_fasta_dir,
+        train_amr_dir,
+        t1_amr_dir,
+        work_dir,
+    )
+
+    out_doc = {
+        "schema": "grm-area4b-block-t1-species-v1",
+        "species": species,
+        "elapsed_sec": round(time.time() - t0, 2),
+        "curate_audit": curate_audit,
+        "dedup_summary": dedup_summary,
+        "n_t1_unique_genomes": len(t1_unique_gids),
+        "n_t1_fetched": len(fetched_ok),
+        "n_t1_dedup_clean_genomes": len(dedup_clean_gids),
+        "datasets": dataset_results,
+        "mic_datasets": mic_results,
+        "vivli_acknowledgment": agg.VIVLI_ACKNOWLEDGMENT,
+    }
+    out_path = Path(args.out_json)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(out_doc, indent=2, sort_keys=True), encoding="utf-8")
+    agg.sanitize_files_strict([out_path])
+    return out_doc
+
+
+def _run_calibrated_dedup(
+    grm_bin: Path,
+    species: str,
+    train_fasta_dir: Path,
+    train_genomes_path: Path,
+    t1_fasta_dir: Path,
+    t1_gids: Sequence[str],
+    thresholds_path: Path,
+    work_dir: Path,
+    *,
+    threads: int = 16,
+) -> Tuple[Set[str], Dict[str, Any]]:
+    """Run Wave 8E calibrated `grm dedup` (`s=10000`, `k=21`, + Stage-2 MTB exact tie-break)."""
+    if not t1_gids:
+        return set(), {"n_screened": 0}
+    idx_dir = work_dir / "dedup_ref_idx"
+    screen_dir = work_dir / "dedup_screen_out"
+    query_jsonl = work_dir / "dedup_query.jsonl"
+    with open(query_jsonl, "wt", encoding="utf-8") as qf:
+        for gid in t1_gids:
+            qf.write(json.dumps({"genome_id": gid, "species": species.replace("_", " ").capitalize()}) + "\n")
+
+    cmd_idx = [
+        str(grm_bin), "dedup", "index",
+        "--fasta-dir", str(train_fasta_dir),
+        "--sketch-size", "10000",
+        "--k-sketch", "21",
+        "--threads", str(threads),
+        "--out", str(idx_dir),
+    ]
+    if train_genomes_path.exists():
+        cmd_idx.extend(["--metadata", str(train_genomes_path)])
+    subprocess.run(cmd_idx, check=True)
+
+    cmd_scr = [
+        str(grm_bin), "dedup", "screen",
+        "--reference", str(idx_dir),
+        "--query", str(query_jsonl),
+        "--query-fasta-dir", str(t1_fasta_dir),
+        "--thresholds", str(thresholds_path),
+        "--sketch-size", "10000",
+        "--k-sketch", "21",
+        "--threads", str(threads),
+        "--out", str(screen_dir),
+    ]
+    if species == "mycobacterium_tuberculosis":
+        cmd_scr.extend(["--stage2-exact-ref-fasta-dir", str(train_fasta_dir), "--stage2-exact-k", "21"])
+    subprocess.run(cmd_scr, check=True)
+
+    # Parse per-genome `QueryDecision` verdicts internally (`decisions.jsonl`; NEVER emit genome IDs).
+    counts: Dict[str, int] = collections.Counter()
+    clean_gids: Set[str] = set()
+    verdicts_path = screen_dir / "decisions.jsonl"
+    if not verdicts_path.exists():
+        for cand in sorted(screen_dir.glob("*.jsonl")):
+            verdicts_path = cand
+            break
+    if verdicts_path.exists():
+        with open(verdicts_path, "rt", encoding="utf-8") as vf:
+            for line in vf:
+                if not line.strip():
+                    continue
+                row = json.loads(line)
+                gid = str(row.get("genome_id") or row.get("query_id") or "")
+                disp = str(row.get("disposition") or "certified_clean")
+                is_clean = bool(row.get("certified_clean", disp == "certified_clean"))
+                counts[disp] += 1
+                if gid and is_clean:
+                    clean_gids.add(gid)
+    else:
+        raise RuntimeError(f"grm dedup screen did not write decisions.jsonl under {screen_dir}")
+
+    return clean_gids, {"n_screened": len(t1_gids), "n_clean": len(clean_gids), "counts_by_class": dict(counts)}
+
+
+def _run_amrfinder_batch(
+    species: str,
+    gids: Sequence[str],
+    fasta_dir: Path,
+    out_dir: Path,
+    *,
+    amrkit_tar: Optional[Path],
+    amrfinder_bin: Optional[str],
+    amrfinder_db: Optional[str],
+    work_dir: Path,
+    jobs: int = 16,
+) -> None:
+    """Run pinned AMRFinderPlus across unseen Block T1 assemblies in parallel."""
+    bin_p = amrfinder_bin
+    db_p = amrfinder_db
+    if amrkit_tar is not None and amrkit_tar.exists() and not bin_p:
+        kit_dir = work_dir / "amrkit"
+        if not kit_dir.exists():
+            kit_dir.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["tar", "-xf", str(amrkit_tar), "-C", str(kit_dir)], check=True)
+        for cand in kit_dir.rglob("amrfinder"):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                bin_p = str(cand)
+                break
+        for cand in kit_dir.rglob("AMRProt*"):
+            db_p = str(cand.parent)
+            break
+    if not bin_p:
+        bin_p = shutil.which("amrfinder")
+    if not bin_p:
+        raise RuntimeError("AMRFinderPlus binary not found (provide --amrkit-tar or --amrfinder-bin)")
+
+    org = AMRFINDER_ORGANISM.get(species)
+    todo = [g for g in gids if not (out_dir / f"{g}.tsv").exists()]
+
+    def _one(gid: str) -> None:
+        gz_fa = fasta_dir / f"{gid}.fna.gz"
+        tmp_fa = work_dir / f"tmp_amr_{gid}.fna"
+        out_tsv = out_dir / f"{gid}.tsv"
+        try:
+            with gzip.open(gz_fa, "rb") as src, open(tmp_fa, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            cmd = [bin_p, "-n", str(tmp_fa), "--plus", "--threads", "1", "-o", str(out_tsv)]
+            if db_p:
+                cmd.extend(["-d", str(db_p)])
+            if org:
+                cmd.extend(["-O", org])
+            subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        finally:
+            if tmp_fa.exists():
+                tmp_fa.unlink()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as ex:
+        list(ex.map(_one, todo))
+
+
+def _run_rev14_refit_and_predict(
+    grm_bin: Path,
+    refit_root: Path,
+    species: str,
+    scorable_ds: Sequence[str],
+    t1_fasta_dir: Path,
+    t1_gids: Sequence[str],
+    work_dir: Path,
+) -> Dict[str, Dict[str, Dict[str, float]]]:
+    """Fit rev14 saved models strictly on pre-cut root and score Block T1 FASTAs via `grm predict --models`."""
+    models_dir = work_dir / "rev14_models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    only_arg = ",".join(scorable_ds)
+    if scorable_ds:
+        subprocess.run(
+            [
+                str(grm_bin), "--data", str(refit_root),
+                "learn", "--species", species,
+                "--only", only_arg,
+                "--force",
+                "--save-models", str(models_dir),
+            ],
+            check=True,
+        )
+
+    preds: Dict[str, Dict[str, Dict[str, float]]] = {}
+    t1_fastas = [t1_fasta_dir / f"{g}.fna.gz" for g in t1_gids if (t1_fasta_dir / f"{g}.fna.gz").exists()]
+    if not t1_fastas:
+        return preds
+
+    # Predict in batches of 128 FASTAs to avoid ARG_MAX limits.
+    for ds_id in scorable_ds:
+        rep_path = refit_root / "species" / species / "results" / f"{ds_id}.json"
+        mod_path = models_dir / f"{ds_id}.models.json"
+        if not rep_path.exists() or not mod_path.exists():
+            continue
+        ds_map: Dict[str, Dict[str, float]] = collections.defaultdict(dict)
+        for start in range(0, len(t1_fastas), 128):
+            batch = t1_fastas[start : start + 128]
+            out_jsonl = work_dir / f"pred_{ds_id}_{start}.jsonl"
+            subprocess.run(
+                [
+                    str(grm_bin), "predict",
+                    "--report", str(rep_path),
+                    "--models", str(mod_path),
+                    "--fasta", ",".join(str(p) for p in batch),
+                    "--out", str(out_jsonl),
+                ],
+                check=True,
+            )
+            with open(out_jsonl, "rt", encoding="utf-8") as pf:
+                for line in pf:
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    lrn = str(row.get("learner", "")).lower()
+                    raw_id = str(row.get("genome") or row.get("sample") or row.get("input") or "")
+                    gid = Path(raw_id).name.replace(".fna.gz", "").replace(".fna", "")
+                    score = row.get("score")
+                    if score is None:
+                        call = str(row.get("call") or "").strip().lower()
+                        if call in ("resistant", "r"):
+                            score = 1.0
+                        elif call in ("susceptible", "s"):
+                            score = 0.0
+                        else:
+                            continue
+                    ds_map[lrn][gid] = float(score)
+            out_jsonl.unlink(missing_ok=True)
+        preds[ds_id] = dict(ds_map)
+    return preds
+
+
+def _run_native_rust_mic_t1(
+    grm_bin: Path,
+    refit_root: Path,
+    species: str,
+    scorable_ds: Sequence[str],
+    train_samples_by_ds: Dict[str, List[Tuple[str, bool]]],
+    train_mic_by_ds: Dict[str, Dict[str, Tuple[int, str]]],
+    train_lineage_of: Dict[str, int],
+    pairs_by_ds: Dict[str, List[cur.CuratedPair]],
+    dedup_clean_gids: Set[str],
+    fetched_ok: Set[str],
+    train_fasta_dir: Path,
+    t1_fasta_dir: Path,
+    train_amr_dir: Path,
+    t1_amr_dir: Path,
+    work_dir: Path,
+) -> List[Dict[str, Any]]:
+    """Run native audited Rust `grm learn --exp-mic --fold-file` on all scorable Block T1 MIC datasets."""
+    eligible_mic_ds: List[Tuple[str, bool]] = []
+    for ds_id in scorable_ds:
+        tr_mics = train_mic_by_ds.get(ds_id, {})
+        tr_ex = sum(1 for _, c in tr_mics.values() if c == "exact")
+        t1_clean_mics = [
+            p for p in pairs_by_ds[ds_id]
+            if p.genome_id in fetched_ok and p.genome_id in dedup_clean_gids and p.mic_log2 is not None
+        ]
+        t1_ex = sum(1 for p in t1_clean_mics if p.mic_censor == "exact")
+        if len(tr_mics) >= 100 and tr_ex >= 50 and len(t1_clean_mics) >= 25:
+            is_primary_p3 = (len(t1_clean_mics) >= 100 and t1_ex >= 50)
+            eligible_mic_ds.append((ds_id, is_primary_p3))
+
+    if not eligible_mic_ds:
+        return []
+
+    # Run per-dataset (and chunk T1 if train+T1 > 4000) to strictly respect `src/matrix.rs::REVIEWED_COLUMNS = 4096`.
+    amr_all = work_dir / "mic_amr_all"
+    amr_all.mkdir(parents=True, exist_ok=True)
+    for src_d in (train_amr_dir, t1_amr_dir):
+        if src_d.exists():
+            for p_tsv in src_d.glob("*.tsv"):
+                dst = amr_all / p_tsv.name
+                if not dst.exists():
+                    os.symlink(p_tsv.resolve(), dst)
+
+    orig_ds = json.loads((refit_root / "curated" / "datasets.json").read_text(encoding="utf-8"))
+    orig_entries = orig_ds.get("datasets", orig_ds) if isinstance(orig_ds, dict) else orig_ds
+    ds_entry_by_id = {d["id"]: d for d in orig_entries if isinstance(d, dict) and "id" in d}
+
+    # Index pre-cut phenotypes lines by (genome_id, drug_slug) for fast per-dataset MIC root builds.
+    precut_pheno_lines: Dict[str, List[str]] = collections.defaultdict(list)
+    with open(refit_root / "curated" / "phenotypes.jsonl", "rt", encoding="utf-8") as src_p:
+        for line in src_p:
+            if not line.strip():
+                continue
+            r = json.loads(line)
+            gid = cur.value_text(r.get("genome_id"))
+            dr = cur.slug(cur.value_text(r.get("drug")) or cur.value_text(r.get("antibiotic")) or "")
+            if gid and dr:
+                precut_pheno_lines[f"{species}__{dr}"].append(line)
+
+    arms_arg = "released,aft-amr,amr-plus-k31-resid,plate-clamped-sigma15-clip,censoradmet-auglag"
+    mic_summaries: List[Dict[str, Any]] = []
+
+    for ds_id, is_primary_p3 in eligible_mic_ds:
+        drug_sl = ds_id.split("__", 1)[1]
+        tr_ids = [g for g, _ in train_samples_by_ds.get(ds_id, [])]
+        t1_clean = [p for p in pairs_by_ds[ds_id] if p.genome_id in fetched_ok and p.genome_id in dedup_clean_gids]
+        max_chunk = max(1, 4000 - len(tr_ids))
+
+        all_tested: List[Dict[str, Any]] = []
+        bp: Optional[int] = None
+        sigma_aft = 1.0
+        sigma_dual = 1.0
+
+        for ch_idx, start in enumerate(range(0, len(t1_clean), max_chunk)):
+            chunk_pairs = t1_clean[start : start + max_chunk]
+            chunk_ids = [p.genome_id for p in chunk_pairs]
+            ch_root = work_dir / f"mic_root_{ds_id}_c{ch_idx}"
+            if ch_root.exists():
+                shutil.rmtree(ch_root)
+            fa_dir = ch_root / "fasta"
+            sp_dir = ch_root / "species" / species
+            cur_dir = ch_root / "curated"
+            mic_out_dir = ch_root / "mic_out"
+            for d in (fa_dir, sp_dir, cur_dir, mic_out_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            present_ids: List[str] = []
+            for gid in tr_ids:
+                src_fa = train_fasta_dir / f"{gid}.fna.gz"
+                if src_fa.exists():
+                    os.symlink(src_fa.resolve(), fa_dir / f"{gid}.fna.gz")
+                    present_ids.append(gid)
+            for gid in chunk_ids:
+                src_fa = t1_fasta_dir / f"{gid}.fna.gz"
+                if src_fa.exists():
+                    os.symlink(src_fa.resolve(), fa_dir / f"{gid}.fna.gz")
+                    present_ids.append(gid)
+            (sp_dir / "genomes.txt").write_text("\n".join(present_ids) + "\n", encoding="utf-8")
+
+            shutil.copy2(refit_root / "curated" / "drug_names.json", cur_dir / "drug_names.json")
+            ds_entry = ds_entry_by_id.get(ds_id)
+            if ds_entry is None:
+                continue
+            (cur_dir / "datasets.json").write_text(json.dumps({"datasets": [ds_entry]}, indent=2), encoding="utf-8")
+
+            with open(cur_dir / "phenotypes.jsonl", "wt", encoding="utf-8") as pfh:
+                for line in precut_pheno_lines.get(ds_id, []):
+                    pfh.write(line)
+                ab_name = str(ds_entry.get("antibiotic") or drug_sl.replace("_", " "))
+                sp_name = str(ds_entry.get("species") or species.replace("_", " ").capitalize())
+                censor_to_rust = {"exact": "Exact", "left": "AtMost", "right": "Above"}
+                for p in chunk_pairs:
+                    rec: Dict[str, Any] = {
+                        "genome_id": p.genome_id,
+                        "species": sp_name,
+                        "antibiotic": ab_name,
+                        "reported": p.label,
+                        "conflict": False,
+                        "mic": (
+                            {"log2": int(p.mic_log2), "censor": censor_to_rust[p.mic_censor]}
+                            if (p.mic_log2 is not None and p.mic_censor in censor_to_rust)
+                            else None
+                        ),
+                        "mic_spread": 0,
+                        "label": p.label,
+                        "label_from_mic": False,
+                        "methods": [],
+                        "standards": [],
+                        "n_records": 1,
+                    }
+                    pfh.write(json.dumps(rec) + "\n")
+
+            subprocess.run([str(grm_bin), "--data", str(ch_root), "count", "--species", species, "--allow-missing-catalog"], check=True)
+            subprocess.run([str(grm_bin), "--data", str(ch_root), "structure", "--species", species], check=True)
+            subprocess.run([str(grm_bin), "--data", str(ch_root), "matrix", "--species", species], check=True)
+
+            groups_tsv = ch_root / "train_groups.tsv"
+            with open(groups_tsv, "wt", encoding="utf-8") as gfh:
+                for gid in tr_ids:
+                    gfh.write(f"{gid}\ttrain_lin_{train_lineage_of.get(gid, 0)}\n")
+                for i, gid in enumerate(chunk_ids):
+                    gfh.write(f"{gid}\tt1_singleton_{i}\n")
+
+            fold_doc = {
+                "format": "grm-fold-file-v1",
+                "dataset": ds_id,
+                "scheme": "block-t1-dedup-clean",
+                "test": [chunk_ids],
+                "train": tr_ids,
+                "unused": [],
+            }
+            fold_path = ch_root / "fold.json"
+            fold_path.write_text(json.dumps(fold_doc), encoding="utf-8")
+
+            subprocess.run(
+                [
+                    str(grm_bin), "--data", str(ch_root),
+                    "learn", "--species", species,
+                    "--fold-file", str(fold_path),
+                    "--fold-out", str(mic_out_dir),
+                    "--exp-mic", arms_arg,
+                    "--exp-mic-program-tables", str(amr_all),
+                    "--exp-mic-groups", str(groups_tsv),
+                    "--force",
+                ],
+                check=True,
+            )
+
+            res_file = mic_out_dir / f"{ds_id}.block-t1-dedup-clean.mic.json"
+            if not res_file.exists():
+                cands = list(mic_out_dir.glob(f"{ds_id}*.mic.json"))
+                if cands:
+                    res_file = cands[0]
+            if res_file.exists():
+                mdoc = json.loads(res_file.read_text(encoding="utf-8"))
+                folds = mdoc.get("folds", [])
+                all_tested.extend(mdoc.get("tested", []))
+                if folds and bp is None:
+                    bp_obj = folds[0].get("breakpoint")
+                    if isinstance(bp_obj, dict) and bp_obj.get("step") is not None:
+                        bp = int(bp_obj["step"])
+                    if isinstance(folds[0].get("aft_amr"), dict) and folds[0]["aft_amr"].get("sigma"):
+                        sigma_aft = float(folds[0]["aft_amr"]["sigma"])
+                    if isinstance(folds[0].get("plate_clamped_sigma15_clip"), dict) and folds[0]["plate_clamped_sigma15_clip"].get("sigma"):
+                        sigma_dual = float(folds[0]["plate_clamped_sigma15_clip"]["sigma"])
+            shutil.rmtree(ch_root, ignore_errors=True)
+
+        if not all_tested:
+            continue
+        tested = all_tested
+
+        mic_summaries.append({
+            "dataset": ds_id,
+            "species": species,
+            "drug": drug_sl,
+            "primary_p3_eligible": is_primary_p3,
+            "n_test_mic": len(tested),
+            "n_test_exact": sum(1 for t in tested if str(t.get("censor", "")).lower() == "exact"),
+            "breakpoint_step": bp,
+            "arms": {
+                "released": agg.score_mic_predictions(tested, "released", sigma=1.0, breakpoint_step=bp),
+                "median": agg.score_mic_predictions(tested, "median", sigma=1.0, breakpoint_step=bp),
+                "aft_amr": agg.score_mic_predictions(tested, "aft_amr", sigma=sigma_aft, breakpoint_step=bp),
+                "amr_plus_k31_resid": agg.score_mic_predictions(tested, "amr_plus_k31_resid", sigma=sigma_aft, breakpoint_step=bp),
+                "plate_clamped_sigma15_clip": agg.score_mic_predictions(
+                    tested,
+                    "plate_clamped_sigma15_clip",
+                    latent_field="plate_clamped_sigma15_latent",
+                    sigma=sigma_dual,
+                    breakpoint_step=bp,
+                ),
+                "censoradmet_auglag": agg.score_mic_predictions(tested, "censoradmet_auglag", sigma=1.0, breakpoint_step=bp),
+            },
+        })
+
+    return mic_summaries
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Area 4B Block T1 per-species frozen evaluation runner")
+    ap.add_argument("--species", required=True)
+    ap.add_argument("--grm-bin", required=True)
+    ap.add_argument("--refit-root", required=True)
+    ap.add_argument("--train-amr-dir", required=True)
+    ap.add_argument("--later-records", required=True)
+    ap.add_argument("--later-genomes", default=None)
+    ap.add_argument("--outside-study-candidates", default=None)
+    ap.add_argument("--dedup-thresholds", required=True)
+    ap.add_argument("--amrkit-tar", default=None)
+    ap.add_argument("--amrfinder-bin", default=None)
+    ap.add_argument("--amrfinder-db", default=None)
+    ap.add_argument("--vivli-priors-tsv", default=None)
+    ap.add_argument("--t1-fasta-dir", default=None, help="Optional pre-fetched T1 FASTA dir")
+    ap.add_argument("--t1-amr-dir", default=None, help="Optional pre-computed T1 AMRFinderPlus TSV dir")
+    ap.add_argument("--work-dir", required=True)
+    ap.add_argument("--out-json", required=True)
+    ap.add_argument("--jobs", type=int, default=16)
+    ap.add_argument("--allow-synthetic-hashes", action="store_true")
+    args = ap.parse_args(argv)
+    run_species_pipeline(args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
