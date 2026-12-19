@@ -569,6 +569,8 @@ def parse_amrfinderplus_tsv(
     output_byte_count: int | None = None,
     output_sha256: str | None = None,
     finished_mark: FinishedRunMark | dict[str, Any] | None = None,
+    catalog_v2: bool = False,
+    species_symbol_overrides: dict[tuple[str, str], tuple[str, ...]] | None = None,
 ) -> list[dict[str, Any]]:
     """Parse AMRFinderPlus TSV output into canonical genome_calls records.
 
@@ -623,7 +625,19 @@ def parse_amrfinderplus_tsv(
                     t = tok.strip().upper()
                     if t:
                         row_tokens.add(t)
+                        if catalog_v2:
+                            row_tokens.add(t.replace("_", " "))
                 row_tokens.add(val.upper())
+                if catalog_v2:
+                    row_tokens.add(val.upper().replace("_", " "))
+        if catalog_v2 and species_symbol_overrides:
+            sym = (row.get("Element symbol") or row.get("Gene symbol") or "").strip()
+            if sym:
+                for extra_td in species_symbol_overrides.get((species_slug, sym), ()):
+                    et = extra_td.strip().upper()
+                    if et:
+                        row_tokens.add(et)
+                        row_tokens.add(et.replace("_", " "))
 
         if etype in ("ERROR", "FAILURE", "FAILED") or method in ("ERROR", "FAILURE", "FAILED"):
             if row_tokens:
@@ -671,7 +685,7 @@ def parse_amrfinderplus_tsv(
     out: list[dict[str, Any]] = []
     for td in sorted(set(expected_tool_drugs)):
         unsup = _unsupported_reason_for_tool_drug("amrfinderplus", species_slug, td)
-        tdu = td.upper()
+        tdu = td.upper().replace("_", " ") if catalog_v2 else td.upper()
         if unsup is not None:
             rec: dict[str, Any] = {
                 "genome_id": genome_id,

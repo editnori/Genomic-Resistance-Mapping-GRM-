@@ -208,7 +208,32 @@ class BurdenEncoderTests(unittest.TestCase):
                 {"gene": loc_3, "change": synthetic_change("syn", 61), "pos": 61, "kind": "synonymous"},
             ],
         ]
-        enc_raw = FT.BurdenEncoder(target_genes=[loc_3], regions=regions, standardize=False)
+        # Default include_synonymous=False omits synonymous counts (eliminating clonal synonymous leverage).
+        enc_default = FT.BurdenEncoder(target_genes=[loc_3], regions=regions, standardize=False)
+        X_default = enc_default.fit_transform(train)
+        self.assertEqual(
+            enc_default.feature_names_,
+            (
+                f"gene:{loc_3}:nonsynonymous",
+                f"gene:{loc_3}:truncating",
+                f"gene:{loc_3}:indel",
+                f"region:{loc_3}:{reg_3}:nonsynonymous",
+                f"region:{loc_3}:{reg_3}:truncating",
+                f"region:{loc_3}:{reg_3}:indel",
+            ),
+        )
+        expected_default = np.array([
+            [1.0, 1.0, 0.0, 1.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+        ])
+        np.testing.assert_array_equal(X_default, expected_default)
+
+        enc_raw = FT.BurdenEncoder(
+            target_genes=[loc_3],
+            regions=regions,
+            standardize=False,
+            include_synonymous=True,
+        )
         X_raw = enc_raw.fit_transform(train)
         self.assertEqual(
             enc_raw.feature_names_,
@@ -234,7 +259,12 @@ class BurdenEncoderTests(unittest.TestCase):
         np.testing.assert_array_equal(X_raw, expected)
 
         # Standardizer uses population SD (ddof=0): for column [1.0, 0.0], mean=0.5, pop sd=0.5, scale=2.0.
-        enc_std = FT.BurdenEncoder(target_genes=[loc_3], regions=regions, standardize=True)
+        enc_std = FT.BurdenEncoder(
+            target_genes=[loc_3],
+            regions=regions,
+            standardize=True,
+            include_synonymous=True,
+        )
         X_std = enc_std.fit_transform(train)
         self.assertAlmostEqual(float(enc_std.mean_[1]), 0.5, places=12)
         self.assertAlmostEqual(float(enc_std.scale_[1]), 2.0, places=12)

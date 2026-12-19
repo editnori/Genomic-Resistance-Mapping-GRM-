@@ -783,10 +783,17 @@ fn analyze_dataset_as(
                 .unwrap_or(&[])
         })
         .collect();
+    let catalog_v2 = catalog::catalog_v2_enabled();
     let catalog_calls: Option<Vec<bool>> = rule.as_ref().map(|r| {
         sample_hits
             .iter()
-            .map(|h| catalog::explain(r, h).0)
+            .map(|h| {
+                if catalog_v2 {
+                    catalog::explain_v2(r, h, &spec.species, &spec.antibiotic).0
+                } else {
+                    catalog::explain(r, h).0
+                }
+            })
             .collect()
     });
     let catalog_baseline = match (&rule, &catalog_calls, catalog) {
@@ -818,7 +825,11 @@ fn analyze_dataset_as(
                         group: hit.group.clone(),
                         class: hit.class.clone(),
                         subclass: hit.subclass.clone(),
-                        counts_for_rule: catalog::counts_for(r, hit),
+                        counts_for_rule: if catalog_v2 {
+                            catalog::counts_for_v2(r, hit, &spec.species, &spec.antibiotic)
+                        } else {
+                            catalog::counts_for(r, hit)
+                        },
                         n_resistant: 0,
                         n_susceptible: 0,
                     });
@@ -880,7 +891,13 @@ fn analyze_dataset_as(
                 rule_groups: rule.as_ref().map(|r| {
                     sample_hits[i]
                         .iter()
-                        .filter(|h| catalog::counts_for(r, h))
+                        .filter(|h| {
+                            if catalog_v2 {
+                                catalog::counts_for_v2(r, h, &spec.species, &spec.antibiotic)
+                            } else {
+                                catalog::counts_for(r, h)
+                            }
+                        })
                         .map(|h| dict[&h.group])
                         .collect()
                 }),
@@ -1700,6 +1717,10 @@ pub struct MicPlanResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tobit_re_unavailable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plate_clamped_sigma15_clip_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub censoradmet_auglag_unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_inputs: Option<MicProgramInputs>,
     pub folds: Vec<micplan::FoldFit>,
     pub tested: Vec<micplan::TestedMic>,
@@ -2282,6 +2303,8 @@ fn mic_plan_result(
         tobit_unavailable: fit.tobit_unavailable,
         tobit_amr_unavailable: fit.tobit_amr_unavailable,
         tobit_re_unavailable: fit.tobit_re_unavailable,
+        plate_clamped_sigma15_clip_unavailable: fit.plate_clamped_sigma15_clip_unavailable,
+        censoradmet_auglag_unavailable: fit.censoradmet_auglag_unavailable,
         program_inputs,
         folds: fit.folds,
         seconds: started.elapsed().as_secs_f64(),

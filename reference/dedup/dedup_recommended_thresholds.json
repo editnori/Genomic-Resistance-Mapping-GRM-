@@ -1,0 +1,92 @@
+{
+  "schema": "grm-dedup-thresholds-v1",
+  "calibration_study": "wave8-8e-v2-minhash-calibration",
+  "k_sketch": 21,
+  "wilson_z": 3.5,
+  "recommended_default_sketch_size": 10000,
+  "compact_nonclonal_sketch_size": 4000,
+  "default": {
+    "sketch_size": 10000,
+    "near_dup_threshold": 0.0002,
+    "close_relative_threshold": 0.0005,
+    "prefix_len_effective": 257,
+    "basis": "Calibrated cross-species fallback at k=21, s=10000, z=3.5: guarantees 0.0% false-clean leakage across all 133 real accession/kset duplicate pairs (E. coli, S. enterica, P. aeruginosa) and 7,000 real-assembly technical perturbations while cutting UNRESOLVED_OVERLAP 2-5x vs unvalidated s=1000 defaults (0.0005/0.001). Clonal species require tighter overrides below."
+  },
+  "species": {
+    "staphylococcus_aureus": {
+      "sketch_size": 10000,
+      "near_dup_threshold": 5e-05,
+      "close_relative_threshold": 0.0002,
+      "prefix_len_effective": 116,
+      "bytes_per_ref_est": 80482,
+      "unresolved_rate_default_s1000": 0.84195,
+      "unresolved_rate_recommended": 0.08409,
+      "clean_rate_default_s1000": 0.15198,
+      "clean_rate_recommended": 0.91489,
+      "real_dup_false_clean_rate": 0.0,
+      "pert_max_false_clean_rate": 0.0,
+      "clonality_tier": "clonal_cc",
+      "basis": "Clonal complex structure puts distinct-study median NN at d=0.00083 (q05=0.00022, min=0.00011). s=10000 with 0.00005/0.0002 cuts distinct-study UNRESOLVED_OVERLAP from 84.2% to 8.4% (10.0x reduction), lifts CLEAN from 15.2% to 91.5%, calls 0/1974 distinct-study isolates NEAR_DUP, retains 100% (200/200) NEAR_DUP recall on 5-SNP+5-split assembly replicates, and maintains 0.0% false-clean leakage through d<=5e-5."
+    },
+    "escherichia_coli": {
+      "sketch_size": 10000,
+      "near_dup_threshold": 0.0002,
+      "close_relative_threshold": 0.0005,
+      "prefix_len_effective": 257,
+      "bytes_per_ref_est": 81141,
+      "unresolved_rate_default_s1000": 0.2305,
+      "unresolved_rate_recommended": 0.06221,
+      "clean_rate_default_s1000": 0.76135,
+      "clean_rate_recommended": 0.92555,
+      "real_dup_false_clean_rate": 0.0,
+      "pert_max_false_clean_rate": 0.0,
+      "clonality_tier": "diverse_enterobacterales",
+      "basis": "Diverse population structure (distinct-study median NN d=0.00328, q05=0.00054). s=10000 with 0.0002/0.0005 cuts distinct-study UNRESOLVED_OVERLAP from 23.0% to 6.2% (3.7x reduction; s=4000 achieves 8.3% at 32.9 KB/ref as a compact alternative), lifts CLEAN from 76.1% to 92.6%, preserves plasmid-variation tolerance matching Enterobacterales BioSample duplicates, and achieves 0/2 real duplicate leakage and 0.0% technical perturbation leakage through d<=2e-4."
+    },
+    "salmonella_enterica": {
+      "sketch_size": 10000,
+      "near_dup_threshold": 0.0002,
+      "close_relative_threshold": 0.0005,
+      "prefix_len_effective": 257,
+      "bytes_per_ref_est": 81074,
+      "unresolved_rate_default_s1000": 0.66085,
+      "unresolved_rate_recommended": 0.37301,
+      "clean_rate_default_s1000": 0.20472,
+      "clean_rate_recommended": 0.48743,
+      "real_dup_false_clean_rate": 0.0,
+      "pert_max_false_clean_rate": 0.0,
+      "clonality_tier": "clonal_serovar",
+      "basis": "Serovar-clonal structure (distinct-study median NN d=0.00061) plus 56 real exact-accession duplicate pairs spanning d=0.00005..0.00045 (median 0.00010, q95=0.00020) due to plasmid/assembly coverage differences. s=10000 with 0.0002/0.0005 is the tightest tested band preserving 0/56 (0.0%) real accession-duplicate false-clean leakage while cutting UNRESOLVED_OVERLAP from 66.1% to 37.3% (-28.8 pp) and more than doubling CLEAN yield from 20.5% to 48.7%."
+    },
+    "pseudomonas_aeruginosa": {
+      "sketch_size": 10000,
+      "near_dup_threshold": 0.0001,
+      "close_relative_threshold": 0.0003,
+      "prefix_len_effective": 164,
+      "bytes_per_ref_est": 80718,
+      "unresolved_rate_default_s1000": 0.40738,
+      "unresolved_rate_recommended": 0.08538,
+      "clean_rate_default_s1000": 0.48336,
+      "clean_rate_recommended": 0.81259,
+      "real_dup_false_clean_rate": 0.0,
+      "pert_max_false_clean_rate": 0.0,
+      "clonality_tier": "moderate_epidemic_clones",
+      "basis": "Moderate diversity with epidemic clones and 75 real exact-accession/kset duplicate pairs (75/75 at d=0.0). s=10000 with 0.0001/0.0003 cuts distinct-study UNRESOLVED_OVERLAP from 40.7% to 8.5% (4.8x reduction), lifts CLEAN from 48.3% to 81.3% (+33.0 pp), maintains 0/75 (0.0%) real duplicate leakage, 100% (200/200) NEAR_DUP recall on 5-SNP+5-split replicates, and 0.0% technical perturbation leakage through d<=1e-4."
+    },
+    "mycobacterium_tuberculosis": {
+      "sketch_size": 10000,
+      "near_dup_threshold": 2e-05,
+      "close_relative_threshold": 0.0001,
+      "prefix_len_effective": 65,
+      "bytes_per_ref_est": 80264,
+      "unresolved_rate_default_s1000": 0.415,
+      "unresolved_rate_recommended": 0.637,
+      "clean_rate_default_s1000": 0.0035,
+      "clean_rate_recommended": 0.363,
+      "real_dup_false_clean_rate": 0.0,
+      "pert_max_false_clean_rate": 0.0,
+      "clonality_tier": "ultra_clonal_two_stage_recommended",
+      "basis": "Ultra-clonal species (distinct-cluster median NN d=0.000129, q05=0.000038 across 881 clusters; 97.8%<=0.0005). Default 0.0005/0.001 at s=1000 misclassifies 58.2% of distinct-cluster isolates as NEAR_DUP and leaves only 0.35% CLEAN. s=10000 with 0.00002/0.0001 eliminates distinct-cluster NEAR_DUP false calls (0/2000), raises CLEAN 104x to 36.3% with 0.0% false-clean leakage through d<=2e-5; remaining 63.7% in the 0.00002..0.00016 Wilson band reflects the fundamental s=10000 sampling floor (1 hash = 4.76e-6) and motivates a stage-2 exact k=21/k=31 k-mer verification pass for Mtb pairs inside the band."
+    }
+  }
+}

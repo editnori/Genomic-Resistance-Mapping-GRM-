@@ -60,7 +60,9 @@ FOUNDATION_MANIFEST_FORMAT = "grm-rep-foundation-v1"
 ALLOWED_FOUNDATION_KINDS = frozenset({"zero_shot_llr", "embedding", "combined"})
 ALLOWED_VOCAB_MODES = frozenset({"train_only", "catalogue_only", "train_union_catalogue"})
 
-BURDEN_CONSEQUENCES = ("synonymous", "nonsynonymous", "truncating", "indel")
+BURDEN_CONSEQUENCES_ALL = ("synonymous", "nonsynonymous", "truncating", "indel")
+BURDEN_CONSEQUENCES_NONSYN = ("nonsynonymous", "truncating", "indel")
+BURDEN_CONSEQUENCES = BURDEN_CONSEQUENCES_ALL
 
 KIND_TO_BURDEN = {
     "synonymous": "synonymous",
@@ -352,12 +354,15 @@ class ProteinVariantEncoder:
 class BurdenEncoder:
     """Gene and predefined-region variant burden summarizer.
 
-    Aggregates per-gene and per-predefined-region counts across canonical
-    consequence classes (`synonymous`, `nonsynonymous`, `truncating`, `indel`).
-    Target genes and active-site/region coordinates are supplied prior to fitting;
-    standardization parameters are fit strictly on training rows.
-    When wrapped by `compare.py` (`make_burden_arm`), the caller's per-isolate
-    list follows `export.samples` order with length `len(export.samples)`.
+    Aggregates per-gene and per-predefined-region counts across coding
+    consequence classes (`nonsynonymous`, `truncating`, `indel`, plus
+    `synonymous` only when `include_synonymous=True`). Synonymous counts are
+    excluded by default to eliminate clonal background-divergence leverage
+    in mixed-phylogroup cohorts. Target genes and active-site/region
+    coordinates are supplied prior to fitting; standardization parameters are
+    fit strictly on training rows. When wrapped by `compare.py`
+    (`make_burden_arm`), the caller's per-isolate list follows `export.samples`
+    order with length `len(export.samples)`.
     """
 
     def __init__(
@@ -365,6 +370,7 @@ class BurdenEncoder:
         target_genes: Iterable[str],
         regions: Sequence[dict[str, Any]] | None = None,
         standardize: bool = True,
+        include_synonymous: bool = False,
     ) -> None:
         _need(
             not isinstance(target_genes, (str, bytes, dict)),
@@ -426,13 +432,17 @@ class BurdenEncoder:
             parsed_regions.append((key[0], key[1], start, end))
         self.regions: tuple[tuple[str, str, int, int], ...] = tuple(sorted(parsed_regions))
         self.standardize = bool(standardize)
+        self.include_synonymous = bool(include_synonymous)
+        self.consequences_: tuple[str, ...] = (
+            BURDEN_CONSEQUENCES_ALL if self.include_synonymous else BURDEN_CONSEQUENCES_NONSYN
+        )
 
         names: list[str] = []
         for g in self.target_genes:
-            for cons in BURDEN_CONSEQUENCES:
+            for cons in self.consequences_:
                 names.append(f"gene:{g}:{cons}")
         for g, rname, _, _ in self.regions:
-            for cons in BURDEN_CONSEQUENCES:
+            for cons in self.consequences_:
                 names.append(f"region:{g}:{rname}:{cons}")
         self.feature_names_: tuple[str, ...] = tuple(names)
         self._gene_index = {g: i for i, g in enumerate(self.target_genes)}
@@ -447,8 +457,8 @@ class BurdenEncoder:
     def _raw_counts(self, isolates: Sequence[Sequence[dict[str, Any]]]) -> np.ndarray:
         n = len(isolates)
         n_genes = len(self.target_genes)
-        n_cons = len(BURDEN_CONSEQUENCES)
-        cons_idx = {c: i for i, c in enumerate(BURDEN_CONSEQUENCES)}
+        n_cons = len(self.consequences_)
+        cons_idx = {c: i for i, c in enumerate(self.consequences_)}
         X = np.zeros((n, len(self.feature_names_)), dtype=np.float64)
         region_base = n_genes * n_cons
         for row_i, iso in enumerate(isolates):
@@ -465,6 +475,8 @@ class BurdenEncoder:
                     f"entry {entry_i} of {len(iso)}",
                 )
                 bucket = KIND_TO_BURDEN[kind]
+                if bucket not in cons_idx:
+                    continue
                 ci = cons_idx[bucket]
                 g_key = (gene, change, bucket)
                 if g_key not in seen_gene_variants:
@@ -507,9 +519,927 @@ class BurdenEncoder:
         _need(self.fitted_ and self.mean_ is not None and self.scale_ is not None,
               "BurdenEncoder must be fitted before fingerprinting")
         h = hashlib.sha256()
-        h.update(_canonical_json_bytes({"feature_names": list(self.feature_names_), "standardize": self.standardize}))
+        h.update(_canonical_json_bytes({
+            "feature_names": list(self.feature_names_),
+            "standardize": self.standardize,
+            "include_synonymous": self.include_synonymous,
+        }))
         h.update(np.ascontiguousarray(self.mean_, dtype="<f8").tobytes())
         h.update(np.ascontiguousarray(self.scale_, dtype="<f8").tobytes())
+        return h.hexdigest()
+
+
+class SiteContextEncoder:
+    """Fold-leak-free residue-site and fixed-window sequence context encoder.
+
+    Collapses protein-aligned coding variants on caller-supplied target genes
+    into two coordinate-only feature sets fit strictly on training rows:
+    1. Per-site residue indicators `(gene, pos)` capturing alternate amino-acid
+       substitutions at training-observed mutated sites (enabling OOV recall
+       for unseen residue changes at active-site positions).
+    2. Half-overlapping fixed-width coordinate windows `(gene, window_index)`
+       of width `window_size` and stride `window_stride`, capturing local
+       pocket clustering purely from residue coordinates without external
+       catalogues or phenotype supervision.
+    3. Optional `unseen_site_count` side-feature counting distinct mutated
+       `(gene, pos)` sites absent from the training site vocabulary.
+    """
+
+    def __init__(
+        self,
+        target_genes: Iterable[str],
+        *,
+        window_size: int = 20,
+        window_stride: int = 10,
+        min_site_support: int = 2,
+        min_window_support: int = 2,
+        max_support_margin: int = 0,
+        include_synonymous: bool = False,
+        include_unseen_side_feature: bool = True,
+        standardize: bool = True,
+    ) -> None:
+        _need(
+            not isinstance(target_genes, (str, bytes, dict)),
+            "SiteContextEncoder target_genes must be a sequence of gene names",
+        )
+        try:
+            raw_tg = list(target_genes)
+        except TypeError as exc:
+            raise FeatureError("SiteContextEncoder target_genes must be a sequence of gene names") from exc
+        _need(
+            bool(raw_tg) and all(isinstance(g, str) and bool(g.strip()) for g in raw_tg),
+            "SiteContextEncoder requires non-empty target_genes strings",
+        )
+        _need(_is_strict_int(window_size) and window_size >= 1, "window_size must be an integer >= 1")
+        _need(
+            _is_strict_int(window_stride) and 1 <= window_stride <= window_size,
+            "window_stride must be an integer in [1, window_size]",
+        )
+        _need(_is_strict_int(min_site_support) and min_site_support >= 1, "min_site_support must be >= 1")
+        _need(_is_strict_int(min_window_support) and min_window_support >= 1, "min_window_support must be >= 1")
+        _need(_is_strict_int(max_support_margin) and max_support_margin >= 0, "max_support_margin must be >= 0")
+
+        genes = sorted({g.strip() for g in raw_tg})
+        self.target_genes: tuple[str, ...] = tuple(genes)
+        self._gene_set: frozenset[str] = frozenset(genes)
+        self.window_size = int(window_size)
+        self.window_stride = int(window_stride)
+        self.min_site_support = int(min_site_support)
+        self.min_window_support = int(min_window_support)
+        self.max_support_margin = int(max_support_margin)
+        self.include_synonymous = bool(include_synonymous)
+        self.include_unseen_side_feature = bool(include_unseen_side_feature)
+        self.standardize = bool(standardize)
+
+        self.fitted_: bool = False
+        self.site_vocab_: tuple[tuple[str, int], ...] = ()
+        self.window_vocab_: tuple[tuple[str, int], ...] = ()
+        self._site_index: dict[tuple[str, int], int] = {}
+        self._window_index: dict[tuple[str, int], int] = {}
+        self.feature_names_: tuple[str, ...] = ()
+        self.mean_: np.ndarray | None = None
+        self.scale_: np.ndarray | None = None
+
+    def _window_indices_for_pos(self, pos: int) -> list[int]:
+        """Return all coordinate window indices k where k*stride + 1 <= pos <= k*stride + window_size."""
+        p_zero = pos - 1
+        k_lo = max(0, (p_zero - self.window_size + self.window_stride) // self.window_stride)
+        k_hi = p_zero // self.window_stride
+        out: list[int] = []
+        for k in range(k_lo, k_hi + 1):
+            w_start = k * self.window_stride + 1
+            w_end = w_start + self.window_size - 1
+            if w_start <= pos <= w_end:
+                out.append(k)
+        return out
+
+    def _extract_isolate_sites_and_windows(
+        self,
+        isolate_variants: Sequence[dict[str, Any]],
+    ) -> tuple[set[tuple[str, int]], dict[tuple[str, int], int]]:
+        _need(isinstance(isolate_variants, (list, tuple)), "isolate variant list must be a list")
+        sites: set[tuple[str, int]] = set()
+        win_variants: dict[tuple[str, int], set[str]] = {}
+        for entry in isolate_variants:
+            gene, change, pos_start, pos_end, kind = _parse_variant_entry(entry)
+            if gene not in self._gene_set:
+                continue
+            if not self.include_synonymous and kind == "synonymous":
+                continue
+            if pos_start is None:
+                continue
+            span_end = pos_end if pos_end is not None else pos_start
+            # Cap span traversal for large deletions while keeping start and end positions represented.
+            if span_end - pos_start <= 10:
+                positions = range(pos_start, span_end + 1)
+            else:
+                positions = (pos_start, span_end)
+            for p in positions:
+                sites.add((gene, p))
+                for w_idx in self._window_indices_for_pos(p):
+                    win_variants.setdefault((gene, w_idx), set()).add(change)
+        win_counts = {key: len(changes) for key, changes in win_variants.items()}
+        return sites, win_counts
+
+    def _raw_matrix(self, isolates: Sequence[Sequence[dict[str, Any]]]) -> np.ndarray:
+        n = len(isolates)
+        n_sites = len(self.site_vocab_)
+        n_wins = len(self.window_vocab_)
+        n_cols = n_sites + n_wins + (1 if self.include_unseen_side_feature else 0)
+        X = np.zeros((n, n_cols), dtype=np.float64)
+        for row_i, iso in enumerate(isolates):
+            sites, win_counts = self._extract_isolate_sites_and_windows(iso)
+            unseen = 0
+            for skey in sites:
+                col = self._site_index.get(skey)
+                if col is not None:
+                    X[row_i, col] = 1.0
+                else:
+                    unseen += 1
+            for wkey, cnt in win_counts.items():
+                wcol = self._window_index.get(wkey)
+                if wcol is not None:
+                    X[row_i, n_sites + wcol] = float(cnt)
+            if self.include_unseen_side_feature:
+                X[row_i, n_sites + n_wins] = float(unseen)
+        return X
+
+    def fit(self, train_isolates: Sequence[Sequence[dict[str, Any]]]) -> "SiteContextEncoder":
+        n_train = len(train_isolates)
+        _need(n_train > 0, "SiteContextEncoder.fit requires at least one training isolate")
+        site_counts: dict[tuple[str, int], int] = {}
+        win_iso_counts: dict[tuple[str, int], int] = {}
+        for iso in train_isolates:
+            sites, win_counts = self._extract_isolate_sites_and_windows(iso)
+            for skey in sites:
+                site_counts[skey] = site_counts.get(skey, 0) + 1
+            for wkey in win_counts:
+                win_iso_counts[wkey] = win_iso_counts.get(wkey, 0) + 1
+
+        hi = n_train - self.max_support_margin
+        self.site_vocab_ = tuple(
+            sorted(k for k, cnt in site_counts.items() if self.min_site_support <= cnt <= hi)
+        )
+        self.window_vocab_ = tuple(
+            sorted(k for k, cnt in win_iso_counts.items() if self.min_window_support <= cnt <= hi)
+        )
+        self._site_index = {k: i for i, k in enumerate(self.site_vocab_)}
+        self._window_index = {k: i for i, k in enumerate(self.window_vocab_)}
+
+        names: list[str] = [f"site:{g}:{p}" for g, p in self.site_vocab_]
+        for g, w_idx in self.window_vocab_:
+            w_start = w_idx * self.window_stride + 1
+            w_end = w_start + self.window_size - 1
+            names.append(f"win:{g}:{w_start}_{w_end}")
+        if self.include_unseen_side_feature:
+            names.append("unseen_site_count")
+        self.feature_names_ = tuple(names)
+
+        raw = self._raw_matrix(train_isolates)
+        if raw.shape[1] == 0:
+            self.mean_ = np.zeros(0, dtype=np.float64)
+            self.scale_ = np.zeros(0, dtype=np.float64)
+        elif self.standardize:
+            self.mean_, self.scale_ = _fit_standardizer(raw)
+        else:
+            self.mean_ = np.zeros(raw.shape[1], dtype=np.float64)
+            self.scale_ = np.ones(raw.shape[1], dtype=np.float64)
+        self.fitted_ = True
+        return self
+
+    def transform(self, isolates: Sequence[Sequence[dict[str, Any]]]) -> np.ndarray:
+        _need(
+            self.fitted_ and self.mean_ is not None and self.scale_ is not None,
+            "SiteContextEncoder must be fitted before transform",
+        )
+        raw = self._raw_matrix(isolates)
+        if raw.shape[1] == 0 or not self.standardize:
+            return raw
+        return _apply_standardizer(raw, self.mean_, self.scale_)
+
+    def fit_transform(self, train_isolates: Sequence[Sequence[dict[str, Any]]]) -> np.ndarray:
+        return self.fit(train_isolates).transform(train_isolates)
+
+    def state_fingerprint(self) -> str:
+        _need(
+            self.fitted_ and self.mean_ is not None and self.scale_ is not None,
+            "SiteContextEncoder must be fitted before fingerprinting",
+        )
+        h = hashlib.sha256()
+        h.update(_canonical_json_bytes({
+            "site_vocab": list(self.site_vocab_),
+            "window_vocab": list(self.window_vocab_),
+            "feature_names": list(self.feature_names_),
+            "standardize": self.standardize,
+            "window_size": self.window_size,
+            "window_stride": self.window_stride,
+        }))
+        h.update(np.ascontiguousarray(self.mean_, dtype="<f8").tobytes())
+        h.update(np.ascontiguousarray(self.scale_, dtype="<f8").tobytes())
+        return h.hexdigest()
+
+
+class SitePositionContextEncoder:
+    """Fold-leak-free Block 5 residue-site, coordinate-window, and positional context encoder.
+
+    Extends coordinate-only site and half-overlapping window indicators with
+    per-gene positional context summaries and optional precomputed residue
+    conservation sidecars, fitted strictly on training isolates with a
+    deterministic SHA-256 `state_fingerprint`.
+    """
+
+    def __init__(
+        self,
+        target_genes: Iterable[str],
+        *,
+        window_size: int = 20,
+        window_stride: int = 10,
+        min_site_support: int = 2,
+        min_window_support: int = 2,
+        max_support_margin: int = 0,
+        gene_lengths: dict[str, int] | None = None,
+        site_conservation: dict[tuple[str, int], float] | None = None,
+        include_synonymous: bool = False,
+        include_unseen_side_feature: bool = True,
+        standardize: bool = True,
+    ) -> None:
+        self._base = SiteContextEncoder(
+            target_genes=target_genes,
+            window_size=window_size,
+            window_stride=window_stride,
+            min_site_support=min_site_support,
+            min_window_support=min_window_support,
+            max_support_margin=max_support_margin,
+            include_synonymous=include_synonymous,
+            include_unseen_side_feature=include_unseen_side_feature,
+            standardize=False,
+        )
+        self.target_genes: tuple[str, ...] = self._base.target_genes
+        self._gene_set: frozenset[str] = self._base._gene_set
+        self.standardize = bool(standardize)
+        self.include_synonymous = bool(include_synonymous)
+
+        clean_lengths: dict[str, int] = {}
+        if gene_lengths is not None:
+            _need(isinstance(gene_lengths, dict), "gene_lengths must be a dict mapping gene to positive int")
+            for g, length in gene_lengths.items():
+                _need(isinstance(g, str) and bool(g.strip()), "gene_lengths keys must be non-empty strings")
+                _need(_is_strict_int(length) and length >= 1, "gene_lengths values must be integers >= 1")
+                gs = g.strip()
+                if gs in self._gene_set:
+                    clean_lengths[gs] = int(length)
+        self.gene_lengths: dict[str, int] = dict(sorted(clean_lengths.items()))
+
+        clean_cons: dict[tuple[str, int], float] = {}
+        if site_conservation is not None:
+            _need(isinstance(site_conservation, dict), "site_conservation must be a dict mapping (gene, pos) to float")
+            for key, val in site_conservation.items():
+                _need(
+                    isinstance(key, (tuple, list)) and len(key) == 2
+                    and isinstance(key[0], str) and bool(key[0].strip())
+                    and _is_strict_int(key[1]) and key[1] >= 1,
+                    "site_conservation keys must be (gene, pos >= 1) pairs",
+                )
+                _need(
+                    isinstance(val, (int, float)) and not isinstance(val, bool) and np.isfinite(val),
+                    "site_conservation values must be finite numbers",
+                )
+                gs = key[0].strip()
+                if gs in self._gene_set:
+                    clean_cons[(gs, int(key[1]))] = float(val)
+        self.site_conservation: dict[tuple[str, int], float] = dict(sorted(clean_cons.items()))
+        self._has_conservation: bool = bool(self.site_conservation)
+
+        self.fitted_: bool = False
+        self.feature_names_: tuple[str, ...] = ()
+        self.mean_: np.ndarray | None = None
+        self.scale_: np.ndarray | None = None
+
+    def _positional_summary_matrix(self, isolates: Sequence[Sequence[dict[str, Any]]]) -> np.ndarray:
+        n = len(isolates)
+        per_gene_cols = 5 if self._has_conservation else 3
+        n_genes = len(self.target_genes)
+        X = np.zeros((n, n_genes * per_gene_cols), dtype=np.float64)
+        gene_idx = {g: i for i, g in enumerate(self.target_genes)}
+        for row_i, iso in enumerate(isolates):
+            sites, _ = self._base._extract_isolate_sites_and_windows(iso)
+            by_gene: dict[str, list[int]] = {}
+            for g, pos in sites:
+                by_gene.setdefault(g, []).append(pos)
+            for g, positions in by_gene.items():
+                gi = gene_idx[g]
+                base_col = gi * per_gene_cols
+                denom = float(self.gene_lengths.get(g, 1))
+                p_min = float(min(positions))
+                p_max = float(max(positions))
+                X[row_i, base_col] = float(len(positions))
+                X[row_i, base_col + 1] = (0.5 * (p_min + p_max)) / denom
+                X[row_i, base_col + 2] = (p_max - p_min) / denom
+                if self._has_conservation:
+                    vals = [self.site_conservation[(g, p)] for p in positions if (g, p) in self.site_conservation]
+                    if vals:
+                        X[row_i, base_col + 3] = float(max(vals))
+                        X[row_i, base_col + 4] = float(sum(vals))
+        return X
+
+    def fit(self, train_isolates: Sequence[Sequence[dict[str, Any]]]) -> "SitePositionContextEncoder":
+        _need(len(train_isolates) > 0, "SitePositionContextEncoder.fit requires at least one training isolate")
+        self._base.fit(train_isolates)
+        names = list(self._base.feature_names_)
+        for g in self.target_genes:
+            names.append(f"posctx:{g}:site_count")
+            names.append(f"posctx:{g}:mean_rel_pos")
+            names.append(f"posctx:{g}:span_rel_pos")
+            if self._has_conservation:
+                names.append(f"posctx:{g}:max_site_cons")
+                names.append(f"posctx:{g}:sum_site_cons")
+        self.feature_names_ = tuple(names)
+        raw_base = self._base.transform(train_isolates)
+        raw_pos = self._positional_summary_matrix(train_isolates)
+        raw = np.concatenate([raw_base, raw_pos], axis=1)
+        if self.standardize and raw.shape[1] > 0:
+            self.mean_, self.scale_ = _fit_standardizer(raw)
+        else:
+            self.mean_ = np.zeros(raw.shape[1], dtype=np.float64)
+            self.scale_ = np.ones(raw.shape[1], dtype=np.float64)
+        self.fitted_ = True
+        return self
+
+    def transform(self, isolates: Sequence[Sequence[dict[str, Any]]]) -> np.ndarray:
+        _need(
+            self.fitted_ and self.mean_ is not None and self.scale_ is not None,
+            "SitePositionContextEncoder must be fitted before transform",
+        )
+        raw_base = self._base.transform(isolates)
+        raw_pos = self._positional_summary_matrix(isolates)
+        raw = np.concatenate([raw_base, raw_pos], axis=1)
+        if not self.standardize or raw.shape[1] == 0:
+            return raw
+        return _apply_standardizer(raw, self.mean_, self.scale_)
+
+    def fit_transform(self, train_isolates: Sequence[Sequence[dict[str, Any]]]) -> np.ndarray:
+        return self.fit(train_isolates).transform(train_isolates)
+
+    def state_fingerprint(self) -> str:
+        _need(
+            self.fitted_ and self.mean_ is not None and self.scale_ is not None,
+            "SitePositionContextEncoder must be fitted before fingerprinting",
+        )
+        h = hashlib.sha256()
+        h.update(self._base.state_fingerprint().encode("ascii"))
+        h.update(_canonical_json_bytes({
+            "feature_names": list(self.feature_names_),
+            "standardize": self.standardize,
+            "gene_lengths": self.gene_lengths,
+            "has_conservation": self._has_conservation,
+        }))
+        h.update(np.ascontiguousarray(self.mean_, dtype="<f8").tobytes())
+        h.update(np.ascontiguousarray(self.scale_, dtype="<f8").tobytes())
+        return h.hexdigest()
+
+
+# ---------------------------------------------------------------- Wave 9B Block 6: 3D structural encoders
+
+
+STATIC_3D_METRICS = (
+    "min_ligand_dist",
+    "max_inv_ligand_dist",
+    "pocket_hit_count",
+    "min_rsa",
+    "mean_rsa",
+    "max_contact_density",
+    "mean_plddt",
+    "buried_nonsyn_count",
+    "exposed_pocket_count",
+)
+
+
+def _permute_gene_residue_map(
+    per_gene: dict[str, dict[int, Any]],
+    seed: int,
+) -> dict[str, dict[int, Any]]:
+    """Deterministically shuffle residue keys within each protein for permuted-3D negative controls."""
+    out: dict[str, dict[int, Any]] = {}
+    for gene in sorted(per_gene):
+        entries = per_gene[gene]
+        positions = sorted(entries)
+        if len(positions) <= 1:
+            out[gene] = dict(entries)
+            continue
+        gene_hash = hashlib.sha256(f"{seed}:{gene}".encode("utf-8")).digest()
+        sub_seed = int.from_bytes(gene_hash[:8], "little")
+        rng = np.random.default_rng(sub_seed)
+        perm_idx = rng.permutation(len(positions))
+        out[gene] = {positions[i]: entries[positions[int(perm_idx[i])]] for i in range(len(positions))}
+    return out
+
+
+def load_structure_sidecar(path_or_doc: dict[str, Any] | str | Path) -> dict[str, Any]:
+    """Load and validate a precomputed wild-type 3D structural sidecar JSON document."""
+    if isinstance(path_or_doc, (str, Path)):
+        p = Path(path_or_doc)
+        try:
+            doc = EA.loads_json_strict(p.read_text(encoding="utf-8"))
+        except AuditError:
+            raise
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
+            raise FeatureError(f"cannot read 3D structure sidecar ({type(exc).__name__})") from exc
+    else:
+        doc = path_or_doc
+    _need(isinstance(doc, dict), "3D structure sidecar must be a JSON object")
+    _need(
+        doc.get("format") == "grm-rep-structure-3d-v1",
+        "3D structure sidecar format must be 'grm-rep-structure-3d-v1'",
+    )
+    genes = doc.get("genes")
+    _need(isinstance(genes, dict) and len(genes) > 0, "3D structure sidecar requires non-empty 'genes' mapping")
+    return doc
+
+
+class Static3DPocketEncoder:
+    """Fold-leak-free wild-type 3D pocket-proximity and residue-burial encoder (Wave 9B Block 6).
+
+    Reads precomputed wild-type crystal/predicted per-residue structural profiles
+    (ligand distance in Angstroms, relative solvent accessibility `rsa`, local
+    contact density, and confidence `plddt`), strictly excludes synonymous
+    substitutions by default, and fits training-fold standardization parameters
+    with zero outer-test reads. Passing `permute_coords_seed` constructs the
+    matched permuted-3D negative control by shuffling residue structural
+    annotations within each target protein.
+    """
+
+    def __init__(
+        self,
+        target_genes: Iterable[str],
+        structure_profiles: dict[str, dict[int, dict[str, float]]] | str | Path,
+        *,
+        pocket_cutoff: float = 6.0,
+        buried_rsa_cutoff: float = 0.20,
+        default_ligand_dist: float = 30.0,
+        default_rsa: float = 0.50,
+        default_plddt: float = 80.0,
+        include_synonymous: bool = False,
+        standardize: bool = True,
+        permute_coords_seed: int | None = None,
+    ) -> None:
+        _need(
+            not isinstance(target_genes, (str, bytes, dict)),
+            "Static3DPocketEncoder target_genes must be a sequence of gene names",
+        )
+        raw_tg = list(target_genes)
+        _need(
+            bool(raw_tg) and all(isinstance(g, str) and bool(g.strip()) for g in raw_tg),
+            "Static3DPocketEncoder requires non-empty target_genes strings",
+        )
+        _need(
+            isinstance(pocket_cutoff, (int, float)) and not isinstance(pocket_cutoff, bool)
+            and np.isfinite(pocket_cutoff) and pocket_cutoff > 0.0,
+            "pocket_cutoff must be finite and > 0",
+        )
+        _need(
+            isinstance(buried_rsa_cutoff, (int, float)) and not isinstance(buried_rsa_cutoff, bool)
+            and 0.0 <= buried_rsa_cutoff <= 1.0,
+            "buried_rsa_cutoff must be in [0, 1]",
+        )
+        if permute_coords_seed is not None:
+            _need(_is_strict_int(permute_coords_seed) and permute_coords_seed >= 0,
+                  "permute_coords_seed must be an integer >= 0")
+
+        self.target_genes: tuple[str, ...] = tuple(sorted({g.strip() for g in raw_tg}))
+        self._gene_set: frozenset[str] = frozenset(self.target_genes)
+        self.pocket_cutoff = float(pocket_cutoff)
+        self.buried_rsa_cutoff = float(buried_rsa_cutoff)
+        self.default_ligand_dist = float(default_ligand_dist)
+        self.default_rsa = float(default_rsa)
+        self.default_plddt = float(default_plddt)
+        self.include_synonymous = bool(include_synonymous)
+        self.standardize = bool(standardize)
+        self.permute_coords_seed = permute_coords_seed
+
+        if isinstance(structure_profiles, (str, Path)) or (
+            isinstance(structure_profiles, dict) and structure_profiles.get("format") == "grm-rep-structure-3d-v1"
+        ):
+            sidecar = load_structure_sidecar(structure_profiles)
+            raw_profiles: dict[str, Any] = {}
+            for g, gdoc in sidecar["genes"].items():
+                _need(isinstance(gdoc, dict), "structure sidecar gene entry must be a dict")
+                res_map = gdoc.get("residues", {})
+                _need(isinstance(res_map, dict), "structure sidecar residues must be a dict")
+                raw_profiles[g] = res_map
+        else:
+            _need(isinstance(structure_profiles, dict), "structure_profiles must be a dict or sidecar path")
+            raw_profiles = structure_profiles
+
+        parsed: dict[str, dict[int, dict[str, float]]] = {}
+        for g, res_map in raw_profiles.items():
+            if not isinstance(g, str) or g.strip() not in self._gene_set:
+                continue
+            gs = g.strip()
+            _need(isinstance(res_map, dict), "gene structural profile must map residue position to feature dict")
+            gene_dict: dict[int, dict[str, float]] = {}
+            for raw_pos, metrics in res_map.items():
+                pos = int(raw_pos) if isinstance(raw_pos, str) and raw_pos.isdigit() else raw_pos
+                _need(_is_strict_int(pos) and pos >= 1, "residue position must be integer >= 1")
+                _need(isinstance(metrics, dict), "residue structural metrics must be a dict")
+                clean_m: dict[str, float] = {}
+                for mk in ("ligand_dist", "rsa", "contact_density", "plddt"):
+                    if mk in metrics and metrics[mk] is not None:
+                        val = metrics[mk]
+                        _need(
+                            isinstance(val, (int, float)) and not isinstance(val, bool) and np.isfinite(val),
+                            f"residue structural metric '{mk}' must be finite",
+                        )
+                        clean_m[mk] = float(val)
+                gene_dict[int(pos)] = clean_m
+            parsed[gs] = gene_dict
+
+        if self.permute_coords_seed is not None:
+            parsed = _permute_gene_residue_map(parsed, self.permute_coords_seed)
+        self._profiles: dict[str, dict[int, dict[str, float]]] = parsed
+
+        names: list[str] = []
+        for g in self.target_genes:
+            for metric in STATIC_3D_METRICS:
+                names.append(f"static_3d:{g}:{metric}")
+        self.feature_names_: tuple[str, ...] = tuple(names)
+        self._gene_index = {g: i for i, g in enumerate(self.target_genes)}
+
+        self.fitted_: bool = False
+        self.mean_: np.ndarray | None = None
+        self.scale_: np.ndarray | None = None
+
+    def _raw_matrix(self, isolates: Sequence[Sequence[dict[str, Any]]]) -> np.ndarray:
+        n = len(isolates)
+        n_metrics = len(STATIC_3D_METRICS)
+        X = np.zeros((n, len(self.feature_names_)), dtype=np.float64)
+        for row_i, iso in enumerate(isolates):
+            _need(isinstance(iso, (list, tuple)), f"isolate {row_i} of {n} variant list must be a list")
+            by_gene: dict[str, set[int]] = {}
+            for entry in iso:
+                gene, _, pos_start, pos_end, kind = _parse_variant_entry(entry)
+                if gene not in self._gene_set:
+                    continue
+                if not self.include_synonymous and kind == "synonymous":
+                    continue
+                if pos_start is None:
+                    continue
+                span_end = pos_end if pos_end is not None else pos_start
+                positions = range(pos_start, span_end + 1) if (span_end - pos_start <= 10) else (pos_start, span_end)
+                slot = by_gene.setdefault(gene, set())
+                for p in positions:
+                    slot.add(p)
+
+            for g, gi in self._gene_index.items():
+                base = gi * n_metrics
+                positions = by_gene.get(g)
+                g_prof = self._profiles.get(g, {})
+                if not positions:
+                    X[row_i, base + 0] = self.default_ligand_dist
+                    X[row_i, base + 1] = 0.0
+                    X[row_i, base + 2] = 0.0
+                    X[row_i, base + 3] = self.default_rsa
+                    X[row_i, base + 4] = self.default_rsa
+                    X[row_i, base + 5] = 0.0
+                    X[row_i, base + 6] = self.default_plddt
+                    X[row_i, base + 7] = 0.0
+                    X[row_i, base + 8] = 0.0
+                    continue
+                dists: list[float] = []
+                rsas: list[float] = []
+                contacts: list[float] = []
+                plddts: list[float] = []
+                pocket_hits = 0
+                buried_cnt = 0
+                exposed_pocket = 0
+                for p in sorted(positions):
+                    m = g_prof.get(p)
+                    if m is None:
+                        continue
+                    d = max(0.0, m.get("ligand_dist", self.default_ligand_dist))
+                    r = min(1.0, max(0.0, m.get("rsa", self.default_rsa)))
+                    c = max(0.0, m.get("contact_density", 0.0))
+                    q = m.get("plddt", self.default_plddt)
+                    dists.append(d)
+                    rsas.append(r)
+                    contacts.append(c)
+                    plddts.append(q)
+                    if d <= self.pocket_cutoff:
+                        pocket_hits += 1
+                        if r > self.buried_rsa_cutoff:
+                            exposed_pocket += 1
+                    if r <= self.buried_rsa_cutoff:
+                        buried_cnt += 1
+                if not dists:
+                    X[row_i, base + 0] = self.default_ligand_dist
+                    X[row_i, base + 3] = self.default_rsa
+                    X[row_i, base + 4] = self.default_rsa
+                    X[row_i, base + 6] = self.default_plddt
+                else:
+                    min_d = float(min(dists))
+                    X[row_i, base + 0] = min_d
+                    X[row_i, base + 1] = float(max(1.0 / (1.0 + d) for d in dists))
+                    X[row_i, base + 2] = float(pocket_hits)
+                    X[row_i, base + 3] = float(min(rsas))
+                    X[row_i, base + 4] = float(sum(rsas) / len(rsas))
+                    X[row_i, base + 5] = float(max(contacts))
+                    X[row_i, base + 6] = float(sum(plddts) / len(plddts))
+                    X[row_i, base + 7] = float(buried_cnt)
+                    X[row_i, base + 8] = float(exposed_pocket)
+        return X
+
+    def fit(self, train_isolates: Sequence[Sequence[dict[str, Any]]]) -> "Static3DPocketEncoder":
+        _need(len(train_isolates) > 0, "Static3DPocketEncoder.fit requires at least one training isolate")
+        raw = self._raw_matrix(train_isolates)
+        if self.standardize and raw.shape[1] > 0:
+            self.mean_, self.scale_ = _fit_standardizer(raw)
+        else:
+            self.mean_ = np.zeros(raw.shape[1], dtype=np.float64)
+            self.scale_ = np.ones(raw.shape[1], dtype=np.float64)
+        self.fitted_ = True
+        return self
+
+    def transform(self, isolates: Sequence[Sequence[dict[str, Any]]]) -> np.ndarray:
+        _need(
+            self.fitted_ and self.mean_ is not None and self.scale_ is not None,
+            "Static3DPocketEncoder must be fitted before transform",
+        )
+        raw = self._raw_matrix(isolates)
+        if not self.standardize or raw.shape[1] == 0:
+            return raw
+        return _apply_standardizer(raw, self.mean_, self.scale_)
+
+    def fit_transform(self, train_isolates: Sequence[Sequence[dict[str, Any]]]) -> np.ndarray:
+        return self.fit(train_isolates).transform(train_isolates)
+
+    def state_fingerprint(self) -> str:
+        _need(
+            self.fitted_ and self.mean_ is not None and self.scale_ is not None,
+            "Static3DPocketEncoder must be fitted before fingerprinting",
+        )
+        h = hashlib.sha256()
+        h.update(_canonical_json_bytes({
+            "feature_names": list(self.feature_names_),
+            "pocket_cutoff": self.pocket_cutoff,
+            "buried_rsa_cutoff": self.buried_rsa_cutoff,
+            "standardize": self.standardize,
+            "include_synonymous": self.include_synonymous,
+            "permute_coords_seed": self.permute_coords_seed,
+        }))
+        h.update(np.ascontiguousarray(self.mean_, dtype="<f8").tobytes())
+        h.update(np.ascontiguousarray(self.scale_, dtype="<f8").tobytes())
+        return h.hexdigest()
+
+
+class Spatial3DKernelEncoder:
+    """Fold-leak-free 3D spatial Gaussian-kernel residue-smoothing encoder (Wave 9B Block 6).
+
+    Projects each isolate's nonsynonymous target-gene mutations onto training-only
+    observed 3D anchor residues `(gene, pos)` using isotropic Euclidean Gaussian
+    kernels `exp(-||x_i - x_a||^2 / (2 * bw^2))` over wild-type 3D atomic
+    coordinates. Supports compact bandwidths (`<= 10` Angstroms by default) and
+    optional per-gene row centering so spatial kernel activations stay orthogonal
+    to gene-level mutation presence on compact globular proteins. Passing
+    `permute_coords_seed` constructs the matched permuted-3D negative control.
+    """
+
+    def __init__(
+        self,
+        target_genes: Iterable[str],
+        residue_coords: dict[str, dict[int, Sequence[float]]] | str | Path,
+        *,
+        bandwidths: Sequence[float] = (6.0, 10.0),
+        min_anchor_support: int = 2,
+        max_support_margin: int = 0,
+        row_center_by_gene: bool = True,
+        include_synonymous: bool = False,
+        standardize: bool = True,
+        pca_components: int | None = None,
+        permute_coords_seed: int | None = None,
+    ) -> None:
+        _need(
+            not isinstance(target_genes, (str, bytes, dict)),
+            "Spatial3DKernelEncoder target_genes must be a sequence of gene names",
+        )
+        raw_tg = list(target_genes)
+        _need(
+            bool(raw_tg) and all(isinstance(g, str) and bool(g.strip()) for g in raw_tg),
+            "Spatial3DKernelEncoder requires non-empty target_genes strings",
+        )
+        bw_list = [float(b) for b in bandwidths]
+        _need(
+            len(bw_list) >= 1 and all(np.isfinite(b) and b > 0.0 for b in bw_list),
+            "bandwidths must be a non-empty sequence of finite positive numbers",
+        )
+        _need(_is_strict_int(min_anchor_support) and min_anchor_support >= 1, "min_anchor_support must be >= 1")
+        _need(_is_strict_int(max_support_margin) and max_support_margin >= 0, "max_support_margin must be >= 0")
+        if pca_components is not None:
+            _need(_is_strict_int(pca_components) and pca_components >= 1, "pca_components must be >= 1")
+        if permute_coords_seed is not None:
+            _need(_is_strict_int(permute_coords_seed) and permute_coords_seed >= 0,
+                  "permute_coords_seed must be an integer >= 0")
+
+        self.target_genes: tuple[str, ...] = tuple(sorted({g.strip() for g in raw_tg}))
+        self._gene_set: frozenset[str] = frozenset(self.target_genes)
+        self.bandwidths: tuple[float, ...] = tuple(bw_list)
+        self.min_anchor_support = int(min_anchor_support)
+        self.max_support_margin = int(max_support_margin)
+        self.row_center_by_gene = bool(row_center_by_gene)
+        self.include_synonymous = bool(include_synonymous)
+        self.standardize = bool(standardize)
+        self.pca_components = pca_components
+        self.permute_coords_seed = permute_coords_seed
+
+        if isinstance(residue_coords, (str, Path)) or (
+            isinstance(residue_coords, dict) and residue_coords.get("format") == "grm-rep-structure-3d-v1"
+        ):
+            sidecar = load_structure_sidecar(residue_coords)
+            raw_coords: dict[str, Any] = {}
+            for g, gdoc in sidecar["genes"].items():
+                _need(isinstance(gdoc, dict), "structure sidecar gene entry must be a dict")
+                cmap = gdoc.get("coords", {})
+                _need(isinstance(cmap, dict), "structure sidecar coords must be a dict")
+                raw_coords[g] = cmap
+        else:
+            _need(isinstance(residue_coords, dict), "residue_coords must be a dict or sidecar path")
+            raw_coords = residue_coords
+
+        parsed: dict[str, dict[int, tuple[float, float, float]]] = {}
+        for g, cmap in raw_coords.items():
+            if not isinstance(g, str) or g.strip() not in self._gene_set:
+                continue
+            gs = g.strip()
+            _need(isinstance(cmap, dict), "gene residue_coords must map residue position to 3D coordinate")
+            gene_coords: dict[int, tuple[float, float, float]] = {}
+            for raw_pos, xyz in cmap.items():
+                pos = int(raw_pos) if isinstance(raw_pos, str) and raw_pos.isdigit() else raw_pos
+                _need(_is_strict_int(pos) and pos >= 1, "residue position must be integer >= 1")
+                _need(isinstance(xyz, (list, tuple, np.ndarray)) and len(xyz) == 3,
+                      "3D residue coordinate must have length 3")
+                coords = tuple(float(v) for v in xyz)
+                _need(all(np.isfinite(v) for v in coords), "3D residue coordinate values must be finite")
+                gene_coords[int(pos)] = (coords[0], coords[1], coords[2])
+            parsed[gs] = gene_coords
+
+        if self.permute_coords_seed is not None:
+            parsed = _permute_gene_residue_map(parsed, self.permute_coords_seed)
+        self._coords: dict[str, dict[int, tuple[float, float, float]]] = parsed
+
+        self.fitted_: bool = False
+        self.anchors_: tuple[tuple[str, int], ...] = ()
+        self._anchors_by_gene: dict[str, tuple[list[int], np.ndarray]] = {}
+        self.feature_names_: tuple[str, ...] = ()
+        self.mean_: np.ndarray | None = None
+        self.scale_: np.ndarray | None = None
+        self.pca_center_: np.ndarray | None = None
+        self.components_: np.ndarray | None = None
+
+    def _extract_sites(self, iso: Sequence[dict[str, Any]]) -> dict[str, set[int]]:
+        _need(isinstance(iso, (list, tuple)), "isolate variant list must be a list")
+        by_gene: dict[str, set[int]] = {}
+        for entry in iso:
+            gene, _, pos_start, pos_end, kind = _parse_variant_entry(entry)
+            if gene not in self._gene_set:
+                continue
+            if not self.include_synonymous and kind == "synonymous":
+                continue
+            if pos_start is None:
+                continue
+            g_coords = self._coords.get(gene)
+            if not g_coords:
+                continue
+            span_end = pos_end if pos_end is not None else pos_start
+            positions = range(pos_start, span_end + 1) if (span_end - pos_start <= 10) else (pos_start, span_end)
+            for p in positions:
+                if p in g_coords:
+                    by_gene.setdefault(gene, set()).add(p)
+        return by_gene
+
+    def _raw_matrix(self, isolates: Sequence[Sequence[dict[str, Any]]]) -> np.ndarray:
+        n = len(isolates)
+        n_anchors = len(self.anchors_)
+        n_bw = len(self.bandwidths)
+        n_cols = n_anchors * n_bw
+        X = np.zeros((n, n_cols), dtype=np.float64)
+        if n_cols == 0:
+            return X
+        for row_i, iso in enumerate(isolates):
+            by_gene = self._extract_sites(iso)
+            for gene, positions in by_gene.items():
+                if gene not in self._anchors_by_gene:
+                    continue
+                col_indices, anchor_xyz = self._anchors_by_gene[gene]
+                g_coords = self._coords[gene]
+                mut_xyz = np.asarray([g_coords[p] for p in sorted(positions)], dtype=np.float64)
+                diff = mut_xyz[:, None, :] - anchor_xyz[None, :, :]
+                sq_dist = np.sum(diff * diff, axis=2)
+                for bi, bw in enumerate(self.bandwidths):
+                    inv_two_bw2 = 1.0 / (2.0 * bw * bw)
+                    k_mat = np.exp(-sq_dist * inv_two_bw2)
+                    act = np.max(k_mat, axis=0)
+                    if self.row_center_by_gene and act.shape[0] > 1:
+                        act = act - float(np.mean(act))
+                    for local_j, anchor_idx in enumerate(col_indices):
+                        X[row_i, bi * n_anchors + anchor_idx] = float(act[local_j])
+        return X
+
+    def fit(self, train_isolates: Sequence[Sequence[dict[str, Any]]]) -> "Spatial3DKernelEncoder":
+        n_train = len(train_isolates)
+        _need(n_train > 0, "Spatial3DKernelEncoder.fit requires at least one training isolate")
+        site_counts: dict[tuple[str, int], int] = {}
+        for iso in train_isolates:
+            by_gene = self._extract_sites(iso)
+            for g, positions in by_gene.items():
+                for p in positions:
+                    key = (g, p)
+                    site_counts[key] = site_counts.get(key, 0) + 1
+        hi = n_train - self.max_support_margin
+        self.anchors_ = tuple(
+            sorted(k for k, cnt in site_counts.items() if self.min_anchor_support <= cnt <= hi)
+        )
+        by_gene_idx: dict[str, list[int]] = {}
+        by_gene_xyz: dict[str, list[tuple[float, float, float]]] = {}
+        for idx, (g, p) in enumerate(self.anchors_):
+            by_gene_idx.setdefault(g, []).append(idx)
+            by_gene_xyz.setdefault(g, []).append(self._coords[g][p])
+        self._anchors_by_gene = {
+            g: (by_gene_idx[g], np.asarray(by_gene_xyz[g], dtype=np.float64))
+            for g in sorted(by_gene_idx)
+        }
+
+        raw_names = [
+            f"spatial_3d:bw_{bw:g}:{g}:{p}"
+            for bw in self.bandwidths
+            for g, p in self.anchors_
+        ]
+        raw = self._raw_matrix(train_isolates)
+        if raw.shape[1] == 0:
+            self.mean_ = np.zeros(0, dtype=np.float64)
+            self.scale_ = np.zeros(0, dtype=np.float64)
+            self.pca_center_ = None
+            self.components_ = None
+            self.feature_names_ = ()
+            self.fitted_ = True
+            return self
+
+        if self.standardize:
+            self.mean_, self.scale_ = _fit_standardizer(raw)
+            Xs = _apply_standardizer(raw, self.mean_, self.scale_)
+        else:
+            self.mean_ = np.zeros(raw.shape[1], dtype=np.float64)
+            self.scale_ = np.ones(raw.shape[1], dtype=np.float64)
+            Xs = raw
+
+        if self.pca_components is not None:
+            self.pca_center_ = np.mean(Xs, axis=0, dtype=np.float64)
+            self.components_ = _deterministic_pca_components(Xs, self.pca_components)
+            self.feature_names_ = tuple(f"spatial_3d_pc_{i}" for i in range(self.components_.shape[0]))
+        else:
+            self.pca_center_ = None
+            self.components_ = None
+            self.feature_names_ = tuple(raw_names)
+
+        self.fitted_ = True
+        return self
+
+    def transform(self, isolates: Sequence[Sequence[dict[str, Any]]]) -> np.ndarray:
+        _need(
+            self.fitted_ and self.mean_ is not None and self.scale_ is not None,
+            "Spatial3DKernelEncoder must be fitted before transform",
+        )
+        raw = self._raw_matrix(isolates)
+        if raw.shape[1] == 0:
+            return raw
+        Xs = _apply_standardizer(raw, self.mean_, self.scale_) if self.standardize else raw
+        if self.components_ is not None and self.pca_center_ is not None:
+            out = (Xs - self.pca_center_) @ self.components_.T
+        else:
+            out = Xs
+        return np.where(out == 0.0, 0.0, out)
+
+    def fit_transform(self, train_isolates: Sequence[Sequence[dict[str, Any]]]) -> np.ndarray:
+        return self.fit(train_isolates).transform(train_isolates)
+
+    def state_fingerprint(self) -> str:
+        _need(
+            self.fitted_ and self.mean_ is not None and self.scale_ is not None,
+            "Spatial3DKernelEncoder must be fitted before fingerprinting",
+        )
+        h = hashlib.sha256()
+        h.update(_canonical_json_bytes({
+            "anchors": list(self.anchors_),
+            "bandwidths": list(self.bandwidths),
+            "feature_names": list(self.feature_names_),
+            "row_center_by_gene": self.row_center_by_gene,
+            "standardize": self.standardize,
+            "pca_components": self.pca_components,
+            "permute_coords_seed": self.permute_coords_seed,
+        }))
+        h.update(np.ascontiguousarray(self.mean_, dtype="<f8").tobytes())
+        h.update(np.ascontiguousarray(self.scale_, dtype="<f8").tobytes())
+        if self.pca_center_ is not None:
+            h.update(np.ascontiguousarray(self.pca_center_, dtype="<f8").tobytes())
+        if self.components_ is not None:
+            h.update(np.ascontiguousarray(self.components_, dtype="<f8").tobytes())
         return h.hexdigest()
 
 
@@ -1110,3 +2040,48 @@ class FoundationScoreAdapter:
         if self.components_ is not None:
             h.update(np.ascontiguousarray(self.components_, dtype="<f8").tobytes())
         return h.hexdigest()
+
+
+class SaProtAdapter(FoundationScoreAdapter):
+    """Fold-safe adapter for precomputed structure-aware protein LM sidecars (Wave 9B Block 6).
+
+    Enforces a validated `grm-rep-exposure-v1` audit record restricted to the
+    `saprot` model family and inherits `FoundationScoreAdapter`'s strict sample
+    alignment, fold-isolated mean imputation, standardization, deterministic
+    sign-canonical PCA, snapshot isolation, and SHA-256 `state_fingerprint`.
+    """
+
+    def __init__(
+        self,
+        manifest_or_path: dict[str, Any] | str | Path,
+        *,
+        export_meta: dict[str, Any] | None = None,
+        fold_doc: dict[str, Any] | None = None,
+        sample_order: Sequence[str] | None = None,
+        base_dir: str | Path | None = None,
+        standardize: bool = True,
+        pca_components: int | None = None,
+        impute_missing: bool = False,
+    ) -> None:
+        super().__init__(
+            manifest_or_path,
+            export_meta=export_meta,
+            fold_doc=fold_doc,
+            sample_order=sample_order,
+            base_dir=base_dir,
+            standardize=standardize,
+            pca_components=pca_components,
+            impute_missing=impute_missing,
+        )
+        if self.exposure_audit_["model_family"] != "saprot":
+            raise AuditError("SaProtAdapter requires exposure_audit.model_family == 'saprot'")
+
+    def clone_unfitted(self) -> "SaProtAdapter":
+        obj = super().clone_unfitted()
+        obj.__class__ = SaProtAdapter
+        return obj
+
+    def snapshot(self) -> "SaProtAdapter":
+        obj = super().snapshot()
+        obj.__class__ = SaProtAdapter
+        return obj

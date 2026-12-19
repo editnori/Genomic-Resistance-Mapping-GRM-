@@ -320,6 +320,21 @@ class Page(unittest.TestCase):
         self.assertIn(f"`tests/mechanism/test_combiner_page.py` holds {page} tests of this page against the script.",
                       method)
 
+    def test_the_plan_states_r47s_rules(self):
+        plan = self.sections["Plan"]
+        self.assertEqual(cb.plan()["r47"], {"descriptive_no_finite_first_step": "unscored_no_finite_first_step",
+                                            "weighted_no_finite_first_step": "stops_read"})
+        for words in ("**First step (R47).**",
+                      "decouples gates 5 and 6 halting only for the descriptive-only logistic arm",
+                      "`unscored_no_finite_first_step`",
+                      "`scored_reports` and `unscored_no_finite_first_step_reports`",
+                      "still hard-stop the read"):
+            self.assertIn(words, plan)
+        for col in ("scored_reports", "unscored_no_finite_first_step_reports"):
+            self.assertIn(col, cb.POOLED_COLUMNS)
+            self.assertIn(col, cb.RULE_COLUMNS)
+        self.assertIn("logistic_unscored_no_finite_first_step", cb.DATASET_COLUMNS)
+
 
 if __name__ == "__main__":
     unittest.main()

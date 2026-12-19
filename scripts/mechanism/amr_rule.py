@@ -100,36 +100,75 @@ def hits_for(rows, variant):
     return [{"group": r["symbol"], "class": r["class"], "subclass": r["subclass"]} for r in counted(rows, variant)]
 
 
-def token_match(token, cls, subclass):
+V2_SPECIES_GENE_OVERRIDES = {
+    ("escherichia_coli", "tobramycin"): frozenset(("aac(3)-IId",)),
+    ("streptococcus_pneumoniae", "cefuroxime"): frozenset(("pbp2x_I371T", "pbp2x_N605T")),
+    ("streptococcus_pneumoniae", "meropenem"): frozenset(("pbp2x_I371T",)),
+}
+
+
+def _fold_v2_token(text):
+    return text.strip().replace("_", " ")
+
+
+def v2_species_gene_override(species_slug, drug, symbol):
+    """Opt-in Wave 8E verified species/gene-scoped overrides."""
+    if not species_slug or not drug or not symbol:
+        return False
+    sp = species_slug.strip().lower().replace(" ", "_")
+    d = drug.strip().lower()
+    return symbol.strip() in V2_SPECIES_GENE_OVERRIDES.get((sp, d), frozenset())
+
+
+def token_match(token, cls, subclass, *, catalog_v2=False):
     kind, want = token[:2], token[2:]
     if kind not in ("C:", "S:"):
         refuse(f"rule token {token!r} is neither C: nor S:")
     field = cls if kind == "C:" else subclass
+    if catalog_v2:
+        want_norm = _fold_v2_token(want)
+        return any(_fold_v2_token(t) == want_norm for t in field.split("/"))
     return any(t.strip() == want for t in field.split("/"))
 
 
-def explain(rule, hits):
+def explain(rule, hits, *, catalog_v2=False, species_slug=None, drug=None):
     """(every rule group met, names of the hits used). `hits` are dicts
     with `group`, `class` and `subclass`."""
     used, met = set(), True
+    single_group = len(rule) == 1
     for group in rule:
-        matching = [h for h in hits if any(token_match(t, h["class"], h["subclass"]) for t in group)]
+        matching = [
+            h for h in hits
+            if any(token_match(t, h["class"], h["subclass"], catalog_v2=catalog_v2) for t in group)
+            or (catalog_v2 and single_group and v2_species_gene_override(species_slug, drug, h.get("group", "")))
+        ]
         if not matching:
             met = False
         used.update(h["group"] for h in matching)
     return met, sorted(used)
 
 
-def program_call(rows, rule, variant="tool_default"):
+def program_call(rows, rule, variant="tool_default", *, catalog_v2=False, species_slug=None, drug=None):
     """The program's call for a dataset, as the comparison read it."""
-    return explain(rule, hits_for(rows, variant))[0]
+    return explain(
+        rule,
+        hits_for(rows, variant),
+        catalog_v2=catalog_v2,
+        species_slug=species_slug,
+        drug=drug,
+    )[0]
 
 
-def rule_rows(rows, rule, variant="tool_default"):
+def rule_rows(rows, rule, variant="tool_default", *, catalog_v2=False, species_slug=None, drug=None):
     """The counted rows that meet any token of any group of the rule: the
     rows `explain` uses, whole."""
     tokens = [t for group in rule for t in group]
-    return [r for r in counted(rows, variant) if any(token_match(t, r["class"], r["subclass"]) for t in tokens)]
+    single_group = len(rule) == 1
+    return [
+        r for r in counted(rows, variant)
+        if any(token_match(t, r["class"], r["subclass"], catalog_v2=catalog_v2) for t in tokens)
+        or (catalog_v2 and single_group and v2_species_gene_override(species_slug, drug, r.get("symbol", "")))
+    ]
 
 
 def classes_of(row):
