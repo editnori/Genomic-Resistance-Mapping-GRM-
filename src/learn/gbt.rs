@@ -73,6 +73,21 @@ pub const AUGLAG_W_EXACT: f64 = 1.0;
 /// `lambda_cens` in Wave 9A `censoradmet_auglag`, in deterministic ascending order.
 pub const AUGLAG_LAMBDAS: [f64; 5] = [0.25, 0.5, 1.0, 2.0, 4.0];
 
+/// Default transition scale `delta = 1.0` (1 two-fold dilution) for Wave 12B
+/// `Objective::PseudoHuberCensored`.
+pub const PSEUDO_HUBER_DELTA: f64 = 1.0;
+
+/// Strictly positive working Hessian floor for `Objective::PseudoHuberCensored`
+/// so second-order boosting steps remain bounded in heavy tails.
+pub const PSEUDO_HUBER_H_MIN: f64 = 0.05;
+
+/// Default smoothing radius `eps = 0.15` for Wave 12B `Objective::L1Censored`
+/// (tight-delta Huber-L1).
+pub const L1_CENSORED_EPS: f64 = 0.15;
+
+/// Strictly positive working Hessian floor for `Objective::L1Censored`.
+pub const L1_CENSORED_H_MIN: f64 = 0.25;
+
 /// Lower bound on the predictive Logistic residual scale `sigma` calibrated by
 /// grouped inner-OOF exact-row interval NLL (`oof-auglag-b1`).
 pub const OOF_SIGMA_MIN: f64 = 0.25;
@@ -116,6 +131,26 @@ pub enum Objective<'a> {
         value: &'a [f64],
         censor: &'a [Censor],
         w_exact: f64,
+        lambda_cens: f64,
+    },
+    /// Opt-in Wave 12B heavy-tail-robust smooth Pseudo-Huber censored MIC
+    /// objective (`delta^2 * (sqrt(1 + (r/delta)^2) - 1)` on exact rows and
+    /// `lambda_cens`-scaled Pseudo-Huber hinge on violated censored bounds)
+    /// with strictly positive working Hessian floor `PSEUDO_HUBER_H_MIN`.
+    PseudoHuberCensored {
+        value: &'a [f64],
+        censor: &'a [Censor],
+        delta: f64,
+        lambda_cens: f64,
+    },
+    /// Opt-in Wave 12B tight-delta smooth L1 (Huber-L1, `eps = 0.15`) censored
+    /// MIC objective on exact rows + `lambda_cens`-weighted one-sided smooth L1
+    /// bound deficit on `AtMost` / `Above` rows, with IRLS working Hessian
+    /// floored at `L1_CENSORED_H_MIN`.
+    L1Censored {
+        value: &'a [f64],
+        censor: &'a [Censor],
+        eps: f64,
         lambda_cens: f64,
     },
 }
@@ -509,6 +544,338 @@ pub(crate) fn auglag_censored_base(
     0.5 * (lo + hi)
 }
 
+fn pseudo_huber_scalar_loss(r: f64, delta: f64) -> f64 {
+    let u = r / delta;
+    let s = 1.0_f64.hypot(u);
+    if u.abs() <= 1.0 {
+        delta * delta * (u * u) / (s + 1.0)
+    } else {
+        delta * delta * (s - 1.0)
+    }
+}
+
+fn pseudo_huber_scalar_grad_hess(r: f64, delta: f64) -> (f64, f64) {
+    let u = r / delta;
+    let s = 1.0_f64.hypot(u);
+    let g = delta * (u / s);
+    let h_exact = 1.0 / (s * s * s);
+    let h = if h_exact.is_nan() {
+        f64::NAN
+    } else {
+        h_exact.max(PSEUDO_HUBER_H_MIN)
+    };
+    (g, h)
+}
+
+/// Wave 12B heavy-tail-robust smooth Pseudo-Huber censored MIC loss.
+///
+/// - `Censor::Exact`: `delta^2 * (sqrt(1 + (r/delta)^2) - 1)` for `r = f - value`.
+/// - `Censor::AtMost`: `lambda_cens * delta^2 * (sqrt(1 + (v/delta)^2) - 1)` for
+///   bound violation `v = (f - value).max(0.0)`.
+/// - `Censor::Above`: `lambda_cens * delta^2 * (sqrt(1 + (v/delta)^2) - 1)` for
+///   bound violation `v = ((value + 1.0) - f).max(0.0)`.
+pub fn pseudo_huber_censored_loss(
+    f: f64,
+    value: f64,
+    censor: Censor,
+    delta: f64,
+    lambda_cens: f64,
+) -> f64 {
+    assert!(
+        delta.is_finite() && delta > 0.0 && lambda_cens.is_finite() && lambda_cens >= 0.0,
+        "pseudo-huber parameters must be finite with delta > 0 and lambda_cens >= 0"
+    );
+    match censor {
+        Censor::Exact => pseudo_huber_scalar_loss(f - value, delta),
+        Censor::AtMost => {
+            let v = f - value;
+            if v.is_nan() {
+                f64::NAN
+            } else if v > 0.0 {
+                lambda_cens * pseudo_huber_scalar_loss(v, delta)
+            } else {
+                0.0
+            }
+        }
+        Censor::Above => {
+            let v = (value + 1.0) - f;
+            if v.is_nan() {
+                f64::NAN
+            } else if v > 0.0 {
+                lambda_cens * pseudo_huber_scalar_loss(v, delta)
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+/// Exact analytic gradient and strictly positive floored working Hessian
+/// `(d loss / df, h_work)` of `pseudo_huber_censored_loss`.
+///
+/// For `Exact` and violated censored bounds, `h_work` floors the exact second
+/// derivative `(1 + (r/delta)^2)^(-3/2)` at `PSEUDO_HUBER_H_MIN` (scaled by
+/// `lambda_cens` on violated censored bounds). Satisfied censored bounds have
+/// identically `(0.0, 0.0)`.
+pub fn pseudo_huber_censored_grad_hess(
+    f: f64,
+    value: f64,
+    censor: Censor,
+    delta: f64,
+    lambda_cens: f64,
+) -> (f64, f64) {
+    assert!(
+        delta.is_finite() && delta > 0.0 && lambda_cens.is_finite() && lambda_cens >= 0.0,
+        "pseudo-huber parameters must be finite with delta > 0 and lambda_cens >= 0"
+    );
+    match censor {
+        Censor::Exact => pseudo_huber_scalar_grad_hess(f - value, delta),
+        Censor::AtMost => {
+            let v = f - value;
+            if v.is_nan() {
+                (f64::NAN, f64::NAN)
+            } else if v > 0.0 {
+                let (g, h) = pseudo_huber_scalar_grad_hess(v, delta);
+                (lambda_cens * g, lambda_cens * h)
+            } else {
+                (0.0, 0.0)
+            }
+        }
+        Censor::Above => {
+            let v = (value + 1.0) - f;
+            if v.is_nan() {
+                (f64::NAN, f64::NAN)
+            } else if v > 0.0 {
+                let (g, h) = pseudo_huber_scalar_grad_hess(v, delta);
+                (-lambda_cens * g, lambda_cens * h)
+            } else {
+                (0.0, 0.0)
+            }
+        }
+    }
+}
+
+/// Finite convex intercept initialization for `Objective::PseudoHuberCensored` on `fit_mask`.
+pub(crate) fn pseudo_huber_censored_base(
+    value: &[f64],
+    censor: &[Censor],
+    delta: f64,
+    lambda_cens: f64,
+    fit_mask: &Bits,
+) -> f64 {
+    let items: Vec<(f64, Censor)> = fit_mask
+        .iter_ones()
+        .map(|i| (value[i], censor[i]))
+        .collect();
+    if items.is_empty() {
+        return 0.0;
+    }
+    let has_exact = items.iter().any(|&(_, c)| c == Censor::Exact);
+    let has_lower = items
+        .iter()
+        .any(|&(_, c)| matches!(c, Censor::Exact | Censor::Above));
+    let has_upper = items
+        .iter()
+        .any(|&(_, c)| matches!(c, Censor::Exact | Censor::AtMost));
+    if !has_exact && (lambda_cens == 0.0 || !has_lower || !has_upper) {
+        let mut bounds: Vec<f64> = items
+            .iter()
+            .map(|&(v, c)| if c == Censor::Above { v + 1.0 } else { v })
+            .collect();
+        bounds.sort_by(f64::total_cmp);
+        return bounds[bounds.len() / 2];
+    }
+    let (mut lo, mut hi) =
+        items
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &(v, c)| {
+                let hi_v = if c == Censor::Above { v + 1.0 } else { v };
+                (a.min(v), b.max(hi_v))
+            });
+    let pad = delta.max(1.0);
+    lo -= pad;
+    hi += pad;
+    let grad_sum = |c: f64| -> f64 {
+        items
+            .iter()
+            .map(|&(v, ce)| pseudo_huber_censored_grad_hess(c, v, ce, delta, lambda_cens).0)
+            .sum()
+    };
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        if grad_sum(mid) < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+fn huber_l1_scalar_loss(r: f64, eps: f64) -> f64 {
+    let a = r.abs();
+    if a.is_nan() {
+        f64::NAN
+    } else if a <= eps {
+        0.5 * r * r / eps
+    } else {
+        a - 0.5 * eps
+    }
+}
+
+fn huber_l1_scalar_grad_hess(r: f64, eps: f64) -> (f64, f64) {
+    let a = r.abs();
+    if a.is_nan() {
+        return (f64::NAN, f64::NAN);
+    }
+    let g = if a <= eps {
+        r / eps
+    } else if r > 0.0 {
+        1.0
+    } else {
+        -1.0
+    };
+    // Smooth IRLS convex quadratic majorizer curvature `1 / max(|r|, eps)` floored
+    // at `L1_CENSORED_H_MIN`: exact `1 / eps` inside `|r| <= eps`, continuous at
+    // `|r| == eps`, and strictly positive in heavy tails.
+    let h = (1.0 / a.max(eps)).max(L1_CENSORED_H_MIN);
+    (g, h)
+}
+
+/// Wave 12B tight-delta smooth L1 (Huber-L1) censored MIC loss.
+///
+/// Uses `0.5 * r^2 / eps` for `|r| <= eps` and `|r| - 0.5 * eps` for `|r| > eps`
+/// on `Censor::Exact` rows, plus `lambda_cens`-weighted one-sided Huber-L1 bound
+/// deficit on `Censor::AtMost` (`f > value`) and `Censor::Above` (`f < value + 1`).
+pub fn l1_censored_loss(f: f64, value: f64, censor: Censor, eps: f64, lambda_cens: f64) -> f64 {
+    assert!(
+        eps.is_finite() && eps > 0.0 && lambda_cens.is_finite() && lambda_cens >= 0.0,
+        "l1-censored parameters must be finite with eps > 0 and lambda_cens >= 0"
+    );
+    match censor {
+        Censor::Exact => huber_l1_scalar_loss(f - value, eps),
+        Censor::AtMost => {
+            let v = f - value;
+            if v.is_nan() {
+                f64::NAN
+            } else if v > 0.0 {
+                lambda_cens * huber_l1_scalar_loss(v, eps)
+            } else {
+                0.0
+            }
+        }
+        Censor::Above => {
+            let v = (value + 1.0) - f;
+            if v.is_nan() {
+                f64::NAN
+            } else if v > 0.0 {
+                lambda_cens * huber_l1_scalar_loss(v, eps)
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
+/// Exact analytic gradient and strictly positive IRLS working Hessian
+/// `(d loss / df, h_work)` of `l1_censored_loss`.
+///
+/// Satisfied censored bounds have identically `(0.0, 0.0)`.
+pub fn l1_censored_grad_hess(
+    f: f64,
+    value: f64,
+    censor: Censor,
+    eps: f64,
+    lambda_cens: f64,
+) -> (f64, f64) {
+    assert!(
+        eps.is_finite() && eps > 0.0 && lambda_cens.is_finite() && lambda_cens >= 0.0,
+        "l1-censored parameters must be finite with eps > 0 and lambda_cens >= 0"
+    );
+    match censor {
+        Censor::Exact => huber_l1_scalar_grad_hess(f - value, eps),
+        Censor::AtMost => {
+            let v = f - value;
+            if v.is_nan() {
+                (f64::NAN, f64::NAN)
+            } else if v > 0.0 {
+                let (g, h) = huber_l1_scalar_grad_hess(v, eps);
+                (lambda_cens * g, lambda_cens * h)
+            } else {
+                (0.0, 0.0)
+            }
+        }
+        Censor::Above => {
+            let v = (value + 1.0) - f;
+            if v.is_nan() {
+                (f64::NAN, f64::NAN)
+            } else if v > 0.0 {
+                let (g, h) = huber_l1_scalar_grad_hess(v, eps);
+                (-lambda_cens * g, lambda_cens * h)
+            } else {
+                (0.0, 0.0)
+            }
+        }
+    }
+}
+
+/// Finite convex intercept initialization for `Objective::L1Censored` on `fit_mask`.
+pub(crate) fn l1_censored_base(
+    value: &[f64],
+    censor: &[Censor],
+    eps: f64,
+    lambda_cens: f64,
+    fit_mask: &Bits,
+) -> f64 {
+    let items: Vec<(f64, Censor)> = fit_mask
+        .iter_ones()
+        .map(|i| (value[i], censor[i]))
+        .collect();
+    if items.is_empty() {
+        return 0.0;
+    }
+    let has_exact = items.iter().any(|&(_, c)| c == Censor::Exact);
+    let has_lower = items
+        .iter()
+        .any(|&(_, c)| matches!(c, Censor::Exact | Censor::Above));
+    let has_upper = items
+        .iter()
+        .any(|&(_, c)| matches!(c, Censor::Exact | Censor::AtMost));
+    if !has_exact && (lambda_cens == 0.0 || !has_lower || !has_upper) {
+        let mut bounds: Vec<f64> = items
+            .iter()
+            .map(|&(v, c)| if c == Censor::Above { v + 1.0 } else { v })
+            .collect();
+        bounds.sort_by(f64::total_cmp);
+        return bounds[bounds.len() / 2];
+    }
+    let (mut lo, mut hi) =
+        items
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &(v, c)| {
+                let hi_v = if c == Censor::Above { v + 1.0 } else { v };
+                (a.min(v), b.max(hi_v))
+            });
+    let pad = eps.max(1.0);
+    lo -= pad;
+    hi += pad;
+    let grad_sum = |c: f64| -> f64 {
+        items
+            .iter()
+            .map(|&(v, ce)| l1_censored_grad_hess(c, v, ce, eps, lambda_cens).0)
+            .sum()
+    };
+    for _ in 0..64 {
+        let mid = 0.5 * (lo + hi);
+        if grad_sum(mid) < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
 /// Strictly training-derived, clinical-breakpoint-guarded assay plate bounds
 /// `[l_plate, u_plate]` for Wave 9A dual-head `plate_clamped_sigma15_clip`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -734,6 +1101,18 @@ fn gradients(obj: &Objective, f: &[f64], weight: &[f64]) -> Grad {
                 w_exact,
                 lambda_cens,
             } => auglag_censored_grad_hess(f[i], value[i], censor[i], *w_exact, *lambda_cens),
+            Objective::PseudoHuberCensored {
+                value,
+                censor,
+                delta,
+                lambda_cens,
+            } => pseudo_huber_censored_grad_hess(f[i], value[i], censor[i], *delta, *lambda_cens),
+            Objective::L1Censored {
+                value,
+                censor,
+                eps,
+                lambda_cens,
+            } => l1_censored_grad_hess(f[i], value[i], censor[i], *eps, *lambda_cens),
         };
         g[i] = gi * weight[i];
         h[i] = hi * weight[i];
@@ -774,6 +1153,18 @@ fn loss(obj: &Objective, f: &[f64], mask: &Bits, weight: &[f64]) -> f64 {
                 w_exact,
                 lambda_cens,
             } => auglag_censored_loss(f[i], value[i], censor[i], *w_exact, *lambda_cens),
+            Objective::PseudoHuberCensored {
+                value,
+                censor,
+                delta,
+                lambda_cens,
+            } => pseudo_huber_censored_loss(f[i], value[i], censor[i], *delta, *lambda_cens),
+            Objective::L1Censored {
+                value,
+                censor,
+                eps,
+                lambda_cens,
+            } => l1_censored_loss(f[i], value[i], censor[i], *eps, *lambda_cens),
         };
         total += l * weight[i];
         wsum += weight[i];
@@ -944,7 +1335,9 @@ pub fn sample_weights(obj: &Objective, fit: &Bits) -> Vec<f64> {
         }
         Objective::Censored { .. }
         | Objective::AftInterval { .. }
-        | Objective::AugLagCensored { .. } => vec![1.0; n],
+        | Objective::AugLagCensored { .. }
+        | Objective::PseudoHuberCensored { .. }
+        | Objective::L1Censored { .. } => vec![1.0; n],
     }
 }
 
@@ -1023,11 +1416,30 @@ fn fit_inner(
 ) -> (Gbt, Vec<f64>) {
     #[cfg(test)]
     GBT_FITS.with(|n| n.set(n.get() + 1));
-    if let Objective::AftInterval { sigma, .. } = obj {
-        assert!(
-            sigma.is_finite() && *sigma > 0.0,
-            "sigma must be finite and positive"
-        );
+    match obj {
+        Objective::AftInterval { sigma, .. } => {
+            assert!(
+                sigma.is_finite() && *sigma > 0.0,
+                "sigma must be finite and positive"
+            );
+        }
+        Objective::PseudoHuberCensored {
+            delta, lambda_cens, ..
+        } => {
+            assert!(
+                delta.is_finite() && *delta > 0.0 && lambda_cens.is_finite() && *lambda_cens >= 0.0,
+                "pseudo-huber parameters must be finite with delta > 0 and lambda_cens >= 0"
+            );
+        }
+        Objective::L1Censored {
+            eps, lambda_cens, ..
+        } => {
+            assert!(
+                eps.is_finite() && *eps > 0.0 && lambda_cens.is_finite() && *lambda_cens >= 0.0,
+                "l1-censored parameters must be finite with eps > 0 and lambda_cens >= 0"
+            );
+        }
+        _ => {}
     }
     let weight = sample_weights(obj, fit_mask);
     let (base, mut f) = match init {
@@ -1066,6 +1478,18 @@ fn fit_inner(
                     w_exact,
                     lambda_cens,
                 } => auglag_censored_base(value, censor, *w_exact, *lambda_cens, fit_mask),
+                Objective::PseudoHuberCensored {
+                    value,
+                    censor,
+                    delta,
+                    lambda_cens,
+                } => pseudo_huber_censored_base(value, censor, *delta, *lambda_cens, fit_mask),
+                Objective::L1Censored {
+                    value,
+                    censor,
+                    eps,
+                    lambda_cens,
+                } => l1_censored_base(value, censor, *eps, *lambda_cens, fit_mask),
             };
             (base, vec![base; x.cols])
         }
@@ -1126,6 +1550,8 @@ fn fit_inner(
                 Objective::Censored { .. } => "censored",
                 Objective::AftInterval { .. } => "aft-interval",
                 Objective::AugLagCensored { .. } => "auglag-censored",
+                Objective::PseudoHuberCensored { .. } => "pseudo-huber-censored",
+                Objective::L1Censored { .. } => "l1-censored",
             }),
             rule: params.tie,
             seed: params.seed,
@@ -2748,5 +3174,297 @@ mod tests {
         let dh_hi = bounds.dual_head_predict(6.0, s_large);
         assert!((dh_hi.median_mg_per_l() - 64.0).abs() < 1e-12);
         assert!((dh_hi.clamped_median_mg_per_l() - 16.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn pseudo_huber_censored_grad_hess_finite_diff_bounds_and_tail_floor() {
+        let eps = 1e-6;
+        for &delta in &[0.5, PSEUDO_HUBER_DELTA, 2.0] {
+            for &lambda_cens in &[0.0, 0.25, 1.0, 4.0] {
+                for &(censor, v, fs) in &[
+                    (Censor::Exact, 2.0, &[-10.0, 0.5, 2.0, 3.25, 12.0][..]),
+                    (Censor::AtMost, 1.0, &[-5.0, 0.5, 1.5, 6.0][..]),
+                    (Censor::Above, 3.0, &[-2.0, 2.5, 4.5, 10.0][..]),
+                ] {
+                    for &f in fs {
+                        let l = pseudo_huber_censored_loss(f, v, censor, delta, lambda_cens);
+                        let (g, h) =
+                            pseudo_huber_censored_grad_hess(f, v, censor, delta, lambda_cens);
+                        assert!(l.is_finite() && l >= 0.0);
+                        assert!(g.is_finite() && h.is_finite() && h >= 0.0);
+
+                        // Central finite-difference check on gradient at C^2 interior points.
+                        let lp = pseudo_huber_censored_loss(f + eps, v, censor, delta, lambda_cens);
+                        let lm = pseudo_huber_censored_loss(f - eps, v, censor, delta, lambda_cens);
+                        let fd_g = (lp - lm) / (2.0 * eps);
+                        assert!(
+                            (g - fd_g).abs() < 1e-6,
+                            "pseudo-huber grad mismatch {censor:?} f={f} v={v} d={delta} lam={lambda_cens}: analytic={g} fd={fd_g}"
+                        );
+
+                        // Exact second derivative matches inside the unfloored core |r|/delta <= 2.0.
+                        if censor == Censor::Exact && (f - v).abs() <= 2.0 * delta {
+                            let gp = pseudo_huber_censored_grad_hess(
+                                f + eps,
+                                v,
+                                censor,
+                                delta,
+                                lambda_cens,
+                            )
+                            .0;
+                            let gm = pseudo_huber_censored_grad_hess(
+                                f - eps,
+                                v,
+                                censor,
+                                delta,
+                                lambda_cens,
+                            )
+                            .0;
+                            let fd_h = (gp - gm) / (2.0 * eps);
+                            assert!(
+                                (h - fd_h).abs() < 1e-5,
+                                "pseudo-huber core hess mismatch f={f} v={v} d={delta}: analytic={h} fd={fd_h}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exact zero gradient/Hessian on satisfied censored bounds & directional sign on violations.
+        for &lambda_cens in &[0.5, 2.0] {
+            for &f_ok in &[-5.0, 0.0, 1.0] {
+                assert_eq!(
+                    pseudo_huber_censored_loss(f_ok, 1.0, Censor::AtMost, 1.0, lambda_cens),
+                    0.0
+                );
+                assert_eq!(
+                    pseudo_huber_censored_grad_hess(f_ok, 1.0, Censor::AtMost, 1.0, lambda_cens),
+                    (0.0, 0.0)
+                );
+            }
+            let (g_atmost_v, h_atmost_v) =
+                pseudo_huber_censored_grad_hess(3.5, 1.0, Censor::AtMost, 1.0, lambda_cens);
+            assert!(g_atmost_v > 0.0 && h_atmost_v >= lambda_cens * PSEUDO_HUBER_H_MIN);
+
+            for &f_ok in &[4.0, 4.5, 10.0] {
+                assert_eq!(
+                    pseudo_huber_censored_loss(f_ok, 3.0, Censor::Above, 1.0, lambda_cens),
+                    0.0
+                );
+                assert_eq!(
+                    pseudo_huber_censored_grad_hess(f_ok, 3.0, Censor::Above, 1.0, lambda_cens),
+                    (0.0, 0.0)
+                );
+            }
+            let (g_above_v, h_above_v) =
+                pseudo_huber_censored_grad_hess(1.5, 3.0, Censor::Above, 1.0, lambda_cens);
+            assert!(g_above_v < 0.0 && h_above_v >= lambda_cens * PSEUDO_HUBER_H_MIN);
+        }
+
+        // Extreme heavy tails stay finite and floor working Hessian at PSEUDO_HUBER_H_MIN.
+        for &f_ext in &[-1e6, -500.0, 500.0, 1e6] {
+            let l = pseudo_huber_censored_loss(f_ext, 0.0, Censor::Exact, PSEUDO_HUBER_DELTA, 1.0);
+            let (g, h) =
+                pseudo_huber_censored_grad_hess(f_ext, 0.0, Censor::Exact, PSEUDO_HUBER_DELTA, 1.0);
+            assert!(l.is_finite() && l > 0.0);
+            assert!(g.is_finite() && g.abs() <= PSEUDO_HUBER_DELTA + 1e-12);
+            assert_eq!(h, PSEUDO_HUBER_H_MIN);
+        }
+        // NaN propagation.
+        for c in [Censor::Exact, Censor::AtMost, Censor::Above] {
+            assert!(pseudo_huber_censored_loss(f64::NAN, 0.0, c, 1.0, 1.0).is_nan());
+            let (g, h) = pseudo_huber_censored_grad_hess(f64::NAN, 0.0, c, 1.0, 1.0);
+            assert!(g.is_nan() && h.is_nan());
+        }
+    }
+
+    #[test]
+    fn l1_censored_grad_hess_finite_diff_bounds_and_tail_floor() {
+        let step = 1e-6;
+        for &eps in &[0.05, L1_CENSORED_EPS, 0.5] {
+            for &lambda_cens in &[0.0, 0.25, 1.0, 4.0] {
+                for &(censor, v, fs) in &[
+                    (
+                        Censor::Exact,
+                        2.0,
+                        &[-10.0, 1.5, 1.97, 2.0, 2.03, 2.5, 12.0][..],
+                    ),
+                    (Censor::AtMost, 1.0, &[-5.0, 0.5, 1.03, 1.5, 6.0][..]),
+                    (Censor::Above, 3.0, &[-2.0, 2.5, 3.97, 4.5, 10.0][..]),
+                ] {
+                    for &f in fs {
+                        let l = l1_censored_loss(f, v, censor, eps, lambda_cens);
+                        let (g, h) = l1_censored_grad_hess(f, v, censor, eps, lambda_cens);
+                        assert!(l.is_finite() && l >= 0.0);
+                        assert!(g.is_finite() && h.is_finite() && h >= 0.0);
+
+                        let lp = l1_censored_loss(f + step, v, censor, eps, lambda_cens);
+                        let lm = l1_censored_loss(f - step, v, censor, eps, lambda_cens);
+                        let fd_g = (lp - lm) / (2.0 * step);
+                        assert!(
+                            (g - fd_g).abs() < 1e-5,
+                            "l1-censored grad mismatch {censor:?} f={f} v={v} eps={eps} lam={lambda_cens}: analytic={g} fd={fd_g}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Exact zero on satisfied censored bounds & directional sign on violated bounds.
+        for &lambda_cens in &[0.5, 2.0] {
+            for &f_ok in &[-5.0, 0.0, 1.0] {
+                assert_eq!(
+                    l1_censored_loss(f_ok, 1.0, Censor::AtMost, L1_CENSORED_EPS, lambda_cens),
+                    0.0
+                );
+                assert_eq!(
+                    l1_censored_grad_hess(f_ok, 1.0, Censor::AtMost, L1_CENSORED_EPS, lambda_cens),
+                    (0.0, 0.0)
+                );
+            }
+            let (g_am, h_am) =
+                l1_censored_grad_hess(3.5, 1.0, Censor::AtMost, L1_CENSORED_EPS, lambda_cens);
+            assert!((g_am - lambda_cens).abs() < 1e-12);
+            assert!(h_am >= lambda_cens * L1_CENSORED_H_MIN);
+
+            for &f_ok in &[4.0, 4.5, 10.0] {
+                assert_eq!(
+                    l1_censored_loss(f_ok, 3.0, Censor::Above, L1_CENSORED_EPS, lambda_cens),
+                    0.0
+                );
+                assert_eq!(
+                    l1_censored_grad_hess(f_ok, 3.0, Censor::Above, L1_CENSORED_EPS, lambda_cens),
+                    (0.0, 0.0)
+                );
+            }
+            let (g_ab, h_ab) =
+                l1_censored_grad_hess(1.5, 3.0, Censor::Above, L1_CENSORED_EPS, lambda_cens);
+            assert!((g_ab + lambda_cens).abs() < 1e-12);
+            assert!(h_ab >= lambda_cens * L1_CENSORED_H_MIN);
+        }
+
+        // Extreme heavy tails stay finite and floor working Hessian at L1_CENSORED_H_MIN.
+        for &f_ext in &[-1e6, -500.0, 500.0, 1e6] {
+            let l = l1_censored_loss(f_ext, 0.0, Censor::Exact, L1_CENSORED_EPS, 1.0);
+            let (g, h) = l1_censored_grad_hess(f_ext, 0.0, Censor::Exact, L1_CENSORED_EPS, 1.0);
+            assert!(l.is_finite() && l > 0.0);
+            assert_eq!(g, f_ext.signum());
+            assert_eq!(h, L1_CENSORED_H_MIN);
+        }
+        // NaN propagation.
+        for c in [Censor::Exact, Censor::AtMost, Censor::Above] {
+            assert!(l1_censored_loss(f64::NAN, 0.0, c, L1_CENSORED_EPS, 1.0).is_nan());
+            let (g, h) = l1_censored_grad_hess(f64::NAN, 0.0, c, L1_CENSORED_EPS, 1.0);
+            assert!(g.is_nan() && h.is_nan());
+        }
+    }
+
+    #[test]
+    fn pseudo_huber_and_l1_censored_converge_deterministically_on_heavy_tailed_censored_regression()
+    {
+        // Synthetic heavy-tailed censored dataset:
+        // Carriers of f0 have true log2 MIC = +3.0, non-carriers have true log2 MIC = -2.0.
+        // 10% of exact fitting samples suffer extreme +25 / -25 log2 outliers;
+        // 25% are AtMost(-2) or Above(2) censored.
+        let n = 200usize;
+        let carriers: Vec<usize> = (0..n).filter(|i| i % 2 == 0).collect();
+        let noise_f: Vec<usize> = (0..n).filter(|i| i % 7 == 0).collect();
+        let x = matrix(&[carriers, noise_f], n);
+
+        let mut value = vec![0.0; n];
+        let mut censor = vec![Censor::Exact; n];
+        for i in 0..n {
+            let carrier = i % 2 == 0;
+            let truth = if carrier { 3.0 } else { -2.0 };
+            if i < 160 && i % 20 == 1 {
+                // Heavy-tailed extreme exact outlier on training split only.
+                value[i] = truth + if carrier { -25.0 } else { 25.0 };
+                censor[i] = Censor::Exact;
+            } else if i % 8 == 0 && carrier {
+                value[i] = 2.0; // Above(2) => true step >= 3
+                censor[i] = Censor::Above;
+            } else if i % 8 == 3 && !carrier {
+                value[i] = -2.0; // AtMost(-2) => true step <= -2
+                censor[i] = Censor::AtMost;
+            } else {
+                value[i] = truth;
+                censor[i] = Censor::Exact;
+            }
+        }
+        let fit_m = Bits::from_indices(n, 0..120);
+        let val = Bits::from_indices(n, 120..160);
+        let params = GbtParams {
+            rounds: 80,
+            max_depth: 2,
+            colsample: 1.0,
+            patience: 25,
+            seed: 77,
+            ..Default::default()
+        };
+
+        let obj_al = Objective::AugLagCensored {
+            value: &value,
+            censor: &censor,
+            w_exact: AUGLAG_W_EXACT,
+            lambda_cens: 1.0,
+        };
+        let obj_ph = Objective::PseudoHuberCensored {
+            value: &value,
+            censor: &censor,
+            delta: PSEUDO_HUBER_DELTA,
+            lambda_cens: 1.0,
+        };
+        let obj_l1 = Objective::L1Censored {
+            value: &value,
+            censor: &censor,
+            eps: L1_CENSORED_EPS,
+            lambda_cens: 1.0,
+        };
+
+        let m_al = fit(&x, &obj_al, &fit_m, &val, &[0, 1], &params);
+        let m_ph_1 = fit(&x, &obj_ph, &fit_m, &val, &[0, 1], &params);
+        let m_ph_2 = fit(&x, &obj_ph, &fit_m, &val, &[0, 1], &params);
+        let m_l1_1 = fit(&x, &obj_l1, &fit_m, &val, &[0, 1], &params);
+        let m_l1_2 = fit(&x, &obj_l1, &fit_m, &val, &[0, 1], &params);
+
+        assert!(!m_ph_1.trees.is_empty());
+        assert!(!m_l1_1.trees.is_empty());
+
+        let pred_al = m_al.margin(&x);
+        let pred_ph_1 = m_ph_1.margin(&x);
+        let pred_ph_2 = m_ph_2.margin(&x);
+        let pred_l1_1 = m_l1_1.margin(&x);
+        let pred_l1_2 = m_l1_2.margin(&x);
+
+        // Bit-for-bit determinism.
+        for i in 0..n {
+            assert!(pred_ph_1[i].is_finite() && pred_l1_1[i].is_finite());
+            assert_eq!(pred_ph_1[i].to_bits(), pred_ph_2[i].to_bits());
+            assert_eq!(pred_l1_1[i].to_bits(), pred_l1_2[i].to_bits());
+        }
+
+        // Clean held-out test MAE (samples 160..200): both heavy-tail objectives recover
+        // truth accurately (< 0.35 dilutions) and strictly beat squared AugLag under outliers.
+        let clean_mae = |pred: &[f64]| -> f64 {
+            let (mut s, mut c) = (0.0, 0usize);
+            for (i, &p) in pred.iter().enumerate().take(n).skip(160) {
+                let truth = if i % 2 == 0 { 3.0 } else { -2.0 };
+                s += (p - truth).abs();
+                c += 1;
+            }
+            s / c as f64
+        };
+        let mae_al = clean_mae(&pred_al);
+        let mae_ph = clean_mae(&pred_ph_1);
+        let mae_l1 = clean_mae(&pred_l1_1);
+        assert!(
+            mae_ph < 0.35 && mae_l1 < 0.35,
+            "heavy-tail heads failed to converge accurately: ph={mae_ph}, l1={mae_l1}"
+        );
+        assert!(
+            mae_ph < mae_al && mae_l1 < mae_al,
+            "heavy-tail heads must resist extreme outliers better than squared loss: ph={mae_ph}, l1={mae_l1}, al={mae_al}"
+        );
     }
 }
